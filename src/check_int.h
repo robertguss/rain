@@ -8,7 +8,8 @@ typedef struct {
     TypeRef *type_ref;
     uint32_t scope_depth;
     char owner_region_param[RAIN_IDENT_LEN_MAX];
-    char borrows_owner[RAIN_IDENT_LEN_MAX];
+    char borrows_owners[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t borrows_owner_count;
     bool is_mut;
     bool is_linear;
     bool is_free;
@@ -54,6 +55,8 @@ typedef struct {
     uint32_t when_base_env;
     uint32_t spawn_depth;
     uint32_t spawn_min_scope;
+    uint32_t pending_linear_temps;
+    uint32_t managed_depth;
     BlockSlice block_stack[RAIN_AST_DEPTH_MAX];
     uint32_t block_depth;
     const Stmt *cur_stmt;
@@ -74,8 +77,9 @@ void env_push(Checker *ck, Env *env, VarBind bind, uint32_t line);
 Env *env_clone(Checker *ck, const Env *src);
 VarBind make_local_bind(const Program *prog, const Env *env, const char *name,
                         TypeRef *ty, bool is_mut, bool is_managed, uint32_t scope_depth);
-void resolve_borrow_owner(const Program *prog, const Env *env, const TypeRef *ty,
-                          char out[RAIN_IDENT_LEN_MAX]);
+void resolve_borrow_owners(const Program *prog, const Env *env, const TypeRef *ty,
+                           char out[][RAIN_IDENT_LEN_MAX], uint32_t *out_count);
+void add_borrow_owner(char out[][RAIN_IDENT_LEN_MAX], uint32_t *out_count, const char *owner);
 void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
                       bool is_take, bool is_reassign, uint32_t line, uint32_t col);
 void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,

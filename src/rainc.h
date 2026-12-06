@@ -24,10 +24,10 @@ enum {
     RAIN_TEST_COUNT_MAX = 64,
     RAIN_DECL_COUNT_MAX = 512,
     RAIN_BLOCK_STMT_MAX = 512,
-    RAIN_MANAGED_COUNT_MAX = 32,
+    RAIN_MANAGED_COUNT_MAX = 128,
     RAIN_RESULT_TYPE_MAX = 128,
     RAIN_ARENA_TYPE_MAX = 64,
-    RAIN_COWN_TYPE_MAX = 32,
+    RAIN_COWN_TYPE_MAX = 64,
     RAIN_WHEN_COWN_MAX = 8,
     RAIN_WHEN_ARM_MAX = 8,
     RAIN_SCOPE_SPAWN_MAX = 16,
@@ -43,6 +43,7 @@ _Static_assert(RAIN_AST_DEPTH_MAX >= 64, "minimum AST depth invariant");
 _Static_assert(RAIN_ARENA_CAP_BYTES > RAIN_SOURCE_BYTES_MAX, "arena exceeds max source");
 _Static_assert(RAIN_ARG_COUNT_MAX <= 64, "argument bound invariant");
 _Static_assert(RAIN_REGION_PARAM_MAX <= 16, "region param bound invariant");
+_Static_assert(RAIN_MANAGED_COUNT_MAX >= RAIN_ENV_COUNT_MAX, "managed cleanup bound invariant");
 
 typedef struct {
     uint8_t *base;
@@ -171,6 +172,8 @@ struct TypeRef {
     char name[RAIN_IDENT_LEN_MAX];
     TypeRef *arg0;
     TypeRef *arg1;
+    TypeRef *extra_args[RAIN_REGION_PARAM_MAX];
+    uint32_t extra_arg_count;
 };
 
 typedef struct {
@@ -601,6 +604,13 @@ bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t dept
 bool type_has_cown(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_forbidden_in_container(const Program *prog, const TypeRef *ty);
 const char *type_extract_region(const Program *prog, const TypeRef *ty, uint32_t depth);
+const char *type_find_local_region(const Program *prog, const TypeRef *ty, uint32_t depth);
+bool type_has_any_region(const Program *prog, const TypeRef *ty);
+void type_collect_regions(const Program *prog, const TypeRef *ty,
+                          char out[][RAIN_IDENT_LEN_MAX], uint32_t *count, uint32_t depth);
+uint32_t type_arg_count(const TypeRef *ty);
+TypeRef *type_arg_at(const TypeRef *ty, uint32_t idx);
+void type_set_arg(TypeRef *ty, uint32_t idx, TypeRef *val);
 TypeRef *type_subst_region(RainArena *arena, const TypeRef *ty, const RegionMap *rmap,
                            uint32_t depth);
 TypeRef *type_make(RainArena *arena, const char *name, TypeRef *arg0, TypeRef *arg1);

@@ -382,7 +382,7 @@ static void emit_bytes_runtime(FILE *o) {
 
 static void emit_arena_ops_for(FILE *o, const char *tn) {
     char ct[128];
-    TypeRef et = {"", NULL, NULL};
+    TypeRef et = {"", NULL, NULL, {NULL}, 0u};
     strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
     c_type_name(&et, ct);
     fprintf(o, "\nstatic inline RainRes_Arena_%s_Int rain_arena_new_%s(int64_t cap) {\n", tn, tn);
@@ -446,7 +446,7 @@ static void emit_arena_ops_for(FILE *o, const char *tn) {
 
 static void emit_pool_ops_for(FILE *o, const char *tn) {
     char ct[128];
-    TypeRef et = {"", NULL, NULL};
+    TypeRef et = {"", NULL, NULL, {NULL}, 0u};
     strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
     c_type_name(&et, ct);
     fprintf(o, "\nstatic inline RainRes_Pool_%s_Int rain_pool_new_%s(int64_t cap) {\n", tn, tn);
@@ -576,7 +576,7 @@ static void emit_list_typedefs(FILE *o, const TypeCollector *tc) {
     for (uint32_t i = 0u; i < tc->list_count; i++) {
         const char *tn = tc->lists[i];
         char ct[128];
-        TypeRef et = {"", NULL, NULL};
+        TypeRef et = {"", NULL, NULL, {NULL}, 0u};
         strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
         c_type_name(&et, ct);
         fprintf(o, "typedef struct { %s *items; uint32_t len; uint32_t cap; } Rain_List_%s;\n",
@@ -586,49 +586,49 @@ static void emit_list_typedefs(FILE *o, const TypeCollector *tc) {
 
 static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
     (void)o;
-    TypeRef ti = {"Int", NULL, NULL};
-    TypeRef tbb = {"ByteBuf", NULL, NULL};
-    TypeRef ttl = {"TcpListener", NULL, NULL};
-    TypeRef tts = {"TcpStream", NULL, NULL};
-    TypeRef trbb = {"Result", &tbb, &ti};
-    TypeRef trtl = {"Result", &ttl, &ti};
-    TypeRef trts = {"Result", &tts, &ti};
+    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
+    TypeRef tbb = {"ByteBuf", NULL, NULL, {NULL}, 0u};
+    TypeRef ttl = {"TcpListener", NULL, NULL, {NULL}, 0u};
+    TypeRef tts = {"TcpStream", NULL, NULL, {NULL}, 0u};
+    TypeRef trbb = {"Result", &tbb, &ti, {NULL}, 0u};
+    TypeRef trtl = {"Result", &ttl, &ti, {NULL}, 0u};
+    TypeRef trts = {"Result", &tts, &ti, {NULL}, 0u};
     emit_result_typedef(tc, &trbb);
     emit_result_typedef(tc, &trtl);
     emit_result_typedef(tc, &trts);
     for (uint32_t i = 0u; i < tc->list_count; i++) {
-        TypeRef et = {"", NULL, NULL};
+        TypeRef et = {"", NULL, NULL, {NULL}, 0u};
         strncpy(et.name, tc->lists[i], RAIN_IDENT_LEN_MAX - 1u);
-        TypeRef lt = {"List", &et, NULL};
-        TypeRef rl = {"Result", &lt, &ti};
-        TypeRef re = {"Result", &et, &ti};
+        TypeRef lt = {"List", &et, NULL, {NULL}, 0u};
+        TypeRef rl = {"Result", &lt, &ti, {NULL}, 0u};
+        TypeRef re = {"Result", &et, &ti, {NULL}, 0u};
         emit_result_typedef(tc, &rl);
         emit_result_typedef(tc, &re);
     }
 }
 
 static void emit_slab_result_typedefs(TypeCollector *tc) {
-    TypeRef ti = {"Int", NULL, NULL};
+    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
     for (uint32_t i = 0u; i < tc->arena_count; i++) {
-        TypeRef et = {"", NULL, NULL};
+        TypeRef et = {"", NULL, NULL, {NULL}, 0u};
         strncpy(et.name, tc->arenas[i], RAIN_IDENT_LEN_MAX - 1u);
-        TypeRef at = {"Arena", &et, NULL};
-        TypeRef ht = {"Handle", &et, NULL};
-        TypeRef ra = {"Result", &at, &ti};
-        TypeRef rh = {"Result", &ht, &ti};
-        TypeRef re = {"Result", &et, &ti};
+        TypeRef at = {"Arena", &et, NULL, {NULL}, 0u};
+        TypeRef ht = {"Handle", &et, NULL, {NULL}, 0u};
+        TypeRef ra = {"Result", &at, &ti, {NULL}, 0u};
+        TypeRef rh = {"Result", &ht, &ti, {NULL}, 0u};
+        TypeRef re = {"Result", &et, &ti, {NULL}, 0u};
         emit_result_typedef(tc, &ra);
         emit_result_typedef(tc, &rh);
         emit_result_typedef(tc, &re);
     }
     for (uint32_t i = 0u; i < tc->pool_count; i++) {
-        TypeRef et = {"", NULL, NULL};
+        TypeRef et = {"", NULL, NULL, {NULL}, 0u};
         strncpy(et.name, tc->pools[i], RAIN_IDENT_LEN_MAX - 1u);
-        TypeRef pt = {"Pool", &et, NULL};
-        TypeRef ht = {"PoolHandle", &et, NULL};
-        TypeRef rp = {"Result", &pt, &ti};
-        TypeRef rh = {"Result", &ht, &ti};
-        TypeRef re = {"Result", &et, &ti};
+        TypeRef pt = {"Pool", &et, NULL, {NULL}, 0u};
+        TypeRef ht = {"PoolHandle", &et, NULL, {NULL}, 0u};
+        TypeRef rp = {"Result", &pt, &ti, {NULL}, 0u};
+        TypeRef rh = {"Result", &ht, &ti, {NULL}, 0u};
+        TypeRef re = {"Result", &et, &ti, {NULL}, 0u};
         emit_result_typedef(tc, &rp);
         emit_result_typedef(tc, &rh);
         emit_result_typedef(tc, &re);
@@ -649,7 +649,7 @@ static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollec
     for (uint32_t i = 0u; i < tc->arena_count; i++) {
         const char *tn = tc->arenas[i];
         char ct[128];
-        TypeRef et = {"", NULL, NULL};
+        TypeRef et = {"", NULL, NULL, {NULL}, 0u};
         strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
         c_type_name(&et, ct);
         fprintf(o, "typedef struct { uint32_t index; uint32_t gen; } Rain_Handle_%s;\n", tn);
@@ -661,7 +661,7 @@ static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollec
     for (uint32_t i = 0u; i < tc->pool_count; i++) {
         const char *tn = tc->pools[i];
         char ct[128];
-        TypeRef et = {"", NULL, NULL};
+        TypeRef et = {"", NULL, NULL, {NULL}, 0u};
         strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
         c_type_name(&et, ct);
         fprintf(o, "typedef struct { uint32_t index; uint32_t gen; } Rain_PoolHandle_%s;\n", tn);
@@ -673,14 +673,14 @@ static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollec
     if (tc->cown_count > 0u) {
         emit_cown_runtime(o, tc);
     }
-    TypeRef ti = {"Int", NULL, NULL};
-    TypeRef tu = {"Unit", NULL, NULL};
-    TypeRef ts = {"Slice", NULL, NULL};
-    TypeRef tb = {"Bytes", NULL, NULL};
-    TypeRef tri = {"Result", &ti, &ti};
-    TypeRef tru = {"Result", &tu, &ti};
-    TypeRef trs = {"Result", &ts, &ti};
-    TypeRef trb = {"Result", &tb, &ti};
+    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
+    TypeRef tu = {"Unit", NULL, NULL, {NULL}, 0u};
+    TypeRef ts = {"Slice", NULL, NULL, {NULL}, 0u};
+    TypeRef tb = {"Bytes", NULL, NULL, {NULL}, 0u};
+    TypeRef tri = {"Result", &ti, &ti, {NULL}, 0u};
+    TypeRef tru = {"Result", &tu, &ti, {NULL}, 0u};
+    TypeRef trs = {"Result", &ts, &ti, {NULL}, 0u};
+    TypeRef trb = {"Result", &tb, &ti, {NULL}, 0u};
     emit_result_typedef(tc, &tri);
     emit_result_typedef(tc, &tru);
     emit_result_typedef(tc, &trs);

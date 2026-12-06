@@ -103,10 +103,18 @@ static TypeRef *parse_type(Parser *p) {
         return ty;
     }
     if (match_tok(p, TK_LPAREN)) {
-        ty->arg0 = parse_type(p);
-        if (match_tok(p, TK_COMMA)) {
-            ty->arg1 = parse_type(p);
-        }
+        uint32_t ac = 0u;
+        do {
+            if (ac >= RAIN_REGION_PARAM_MAX) {
+                diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                         "too many type arguments", "keep type/region parameters <= 8");
+                p->failed = true;
+                break;
+            }
+            TypeRef *sub = parse_type(p);
+            type_set_arg(ty, ac, sub);
+            ac += 1u;
+        } while (match_tok(p, TK_COMMA));
         (void)expect_tok(p, TK_RPAREN, "')'");
     }
     leave_depth(p);

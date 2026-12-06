@@ -1200,9 +1200,9 @@ static void emit_fn_sig(FILE *o, const Program *prog, const FnDef *fn) {
 
 static void emit_test_runner(Emitter *em, const Program *prog) {
     FILE *o = em->out;
-    TypeRef tu = {"Unit", NULL, NULL};
-    TypeRef ti = {"Int", NULL, NULL};
-    TypeRef tres = {"Result", &tu, &ti};
+    TypeRef tu = {"Unit", NULL, NULL, {NULL}, 0u};
+    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
+    TypeRef tres = {"Result", &tu, &ti, {NULL}, 0u};
     FnDef synth;
     memset(&synth, 0, sizeof(synth));
     synth.ret_type = &tres;

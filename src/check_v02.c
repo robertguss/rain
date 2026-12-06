@@ -3,6 +3,8 @@
 #include <string.h>
 
 static bool eval_const_int(const Program *prog, const Expr *e, int64_t *out) {
+    assert(prog != NULL);
+    assert(out != NULL);
     if (e == NULL) { return false; }
     if (e->kind == EX_INT) { *out = e->u.int_value; return true; }
     if (e->kind == EX_TYPE_ARG || e->kind == EX_VAR) {
@@ -104,6 +106,8 @@ void check_consts(Checker *ck) {
 }
 
 TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    assert(ck != NULL);
+    assert(e != NULL);
     const EnumDef *ed = find_enum_def(ck->prog, e->u.elit.enum_name);
     if (ed == NULL) {
         char msg[160];
@@ -131,23 +135,27 @@ TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, ui
                  "pass exact number of fields declared by variant");
     }
     uint32_t n = e->u.elit.arg_count < vd->field_count ? e->u.elit.arg_count : vd->field_count;
+    uint32_t saved_pend = ck->pending_linear_temps;
     for (uint32_t i = 0u; i < n; i++) {
         TypeRef *at = check_expr(ck, e->u.elit.args[i], env, ret_ty, effs, MODE_TAKE);
-        const char *areg = type_extract_region(ck->prog, at, 0u);
-        if (areg != NULL && areg[0] == '@') {
+        if (type_is_linear(ck->prog, at, 0u)) { ck->pending_linear_temps += 1u; }
+        if (type_has_any_region(ck->prog, at)) {
             diag_add(ck->dl, "R101", e->u.elit.args[i]->line, e->u.elit.args[i]->col,
-                     "region escape: cannot store local borrow or scoped cown in enum",
-                     "store owned values or keep scoped cowns local");
+                     "region escape: cannot store borrowed view, handle, or scoped cown in enum",
+                     "store owned values or keep region-bound values outside enums");
         } else if (!type_assignable(at, vd->fields[i])) {
             diag_add(ck->dl, "R303", e->u.elit.args[i]->line, e->u.elit.args[i]->col,
                      "enum variant payload type mismatch", "pass matching payload type");
         }
     }
+    ck->pending_linear_temps = saved_pend;
     return type_make(ck->arena, ed->name, NULL, NULL);
 }
 
 static TypeRef *check_lvalue_arena_index(Checker *ck, Expr *lhs, TypeRef *bt,
                                          TypeRef *it, Env *env) {
+    assert(ck != NULL);
+    assert(lhs != NULL);
     char areg[RAIN_IDENT_LEN_MAX] = "@tmp";
     if (lhs->u.index_expr.base->kind == EX_VAR) {
         VarBind *vb = env_find(env, lhs->u.index_expr.base->u.var_name);
@@ -173,6 +181,8 @@ static TypeRef *check_lvalue_arena_index(Checker *ck, Expr *lhs, TypeRef *bt,
 
 static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
                                   TypeRef *ret_ty, uint32_t effs) {
+    assert(ck != NULL);
+    assert(lhs != NULL);
     if (lhs->kind == EX_VAR) {
         VarBind *b = env_find(env, lhs->u.var_name);
         lhs->resolved_type = (b != NULL) ? b->type_ref : &TY_UNIT;
@@ -228,6 +238,8 @@ static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
 
 static bool check_assign_target_access(Checker *ck, const Stmt *st, const Expr *lhs,
                                        const VarBind *b) {
+    assert(ck != NULL);
+    assert(b != NULL);
     if (ck->spawn_depth > 0u && b->scope_depth < ck->spawn_min_scope) {
         diag_add(ck->dl, "R604", st->line, st->col,
                  "cannot assign unlisted outer variable inside spawn",
@@ -256,7 +268,26 @@ static bool check_assign_target_access(Checker *ck, const Stmt *st, const Expr *
     return true;
 }
 
+static void clear_var_cown_neqs(Env *env, const char *name) {
+    assert(env != NULL);
+    assert(name != NULL);
+    uint32_t out = 0u;
+    for (uint32_t k = 0u; k < env->cown_neq_count; k++) {
+        if (strcmp(env->cown_neq_a[k], name) != 0 &&
+            strcmp(env->cown_neq_b[k], name) != 0) {
+            if (out != k) {
+                memcpy(env->cown_neq_a[out], env->cown_neq_a[k], RAIN_IDENT_LEN_MAX);
+                memcpy(env->cown_neq_b[out], env->cown_neq_b[k], RAIN_IDENT_LEN_MAX);
+            }
+            out += 1u;
+        }
+    }
+    env->cown_neq_count = out;
+}
+
 void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    assert(ck != NULL);
+    assert(st != NULL);
     Expr *lhs = st->u.assign_st.lhs;
     const char *root = expr_root_var(lhs);
     VarBind *b = (root != NULL) ? env_find(env, root) : NULL;
@@ -283,8 +314,9 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
         }
         return;
     }
-    char new_owner[RAIN_IDENT_LEN_MAX];
-    resolve_borrow_owner(ck->prog, env, rt, new_owner);
+    char new_owners[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t new_cnt = 0u;
+    resolve_borrow_owners(ck->prog, env, rt, new_owners, &new_cnt);
     if (strcmp(rt->name, "Cown") == 0 && rt->arg1 != NULL &&
         (lhs->kind != EX_VAR || lt->arg1 == NULL)) {
         diag_add(ck->dl, "R101", st->line, st->col,
@@ -292,8 +324,8 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
                  "keep scoped cowns local to their 'with cown' block");
         return;
     }
-    if (new_owner[0] != '\0') {
-        VarBind *ob = env_find(env, new_owner);
+    for (uint32_t oi = 0u; oi < new_cnt; oi++) {
+        VarBind *ob = env_find(env, new_owners[oi]);
         if (ob != NULL && ob->scope_depth > b->scope_depth) {
             diag_add(ck->dl, "R101", st->line, st->col,
                      "region escape: borrowed value outlives its owner",
@@ -307,26 +339,22 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
     }
     if (lhs->kind == EX_VAR) {
         b->moved = false;
-        uint32_t out = 0u;
-        for (uint32_t k = 0u; k < env->cown_neq_count; k++) {
-            if (strcmp(env->cown_neq_a[k], b->name) != 0 &&
-                strcmp(env->cown_neq_b[k], b->name) != 0) {
-                if (out != k) {
-                    memcpy(env->cown_neq_a[out], env->cown_neq_a[k], RAIN_IDENT_LEN_MAX);
-                    memcpy(env->cown_neq_b[out], env->cown_neq_b[k], RAIN_IDENT_LEN_MAX);
-                }
-                out += 1u;
-            }
-        }
-        env->cown_neq_count = out;
-        if (new_owner[0] != '\0') {
-            strncpy(b->borrows_owner, new_owner, RAIN_IDENT_LEN_MAX - 1u);
-            b->borrows_owner[RAIN_IDENT_LEN_MAX - 1u] = '\0';
+        clear_var_cown_neqs(env, b->name);
+        for (uint32_t oi = 0u; oi < new_cnt; oi++) {
+            add_borrow_owner(b->borrows_owners, &b->borrows_owner_count, new_owners[oi]);
         }
     }
 }
 
 void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t scope_depth) {
+    assert(ck != NULL);
+    assert(st != NULL);
+    if (ck->managed_depth >= RAIN_MANAGED_COUNT_MAX) {
+        diag_add(ck->dl, "R003", st->line, st->col,
+                 "too many active with/defer/handle cleanups", "split into smaller functions");
+    } else {
+        ck->managed_depth += 1u;
+    }
     VarBind *bind = env_find(env, st->u.defer_st.close_arg);
     if (bind == NULL) {
         diag_add(ck->dl, "R301", st->line, st->col, "unknown variable in defer",
@@ -523,6 +551,8 @@ static void check_match_exhaustive(Checker *ck, const Stmt *st, const TypeRef *s
 
 bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                       uint32_t effs, uint32_t scope_depth) {
+    assert(ck != NULL);
+    assert(st != NULL);
     TypeRef *sty = check_expr(ck, st->u.match_st.scrutinee, env, ret_ty, effs, MODE_TAKE);
     MatchCov cov;
     memset(&cov, 0, sizeof(cov));
@@ -620,9 +650,11 @@ static void check_cown_closer(Checker *ck, const Stmt *st, const TypeRef *pt, ui
 
 bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                           uint32_t effs, uint32_t scope_depth) {
+    assert(ck != NULL);
+    assert(st != NULL);
     TypeRef *pt = check_expr(ck, st->u.with_cown_st.init, env, ret_ty, effs, MODE_TAKE);
     if (type_has_ptr_view(ck->prog, pt, 0u) || type_has_arena_handle(ck->prog, pt, 0u) ||
-        type_extract_region(ck->prog, pt, 0u) != NULL) {
+        type_has_any_region(ck->prog, pt)) {
         diag_add(ck->dl, "R602", st->line, st->col,
                  "cown payload cannot contain region-borrowed views or handles",
                  "wrap owned, value, or linear data in with cown");
@@ -644,8 +676,14 @@ bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     VarBind b = make_local_bind(ck->prog, wenv, st->u.with_cown_st.name, cty,
                                 false, true, scope_depth + 1u);
     env_push(ck, wenv, b, st->line);
+    if (ck->managed_depth >= RAIN_MANAGED_COUNT_MAX) {
+        diag_add(ck->dl, "R003", st->line, st->col,
+                 "too many active with/defer/handle cleanups", "split into smaller functions");
+    }
+    ck->managed_depth += 1u;
     bool bret = check_block(ck, st->u.with_cown_st.body, st->u.with_cown_st.body_count,
                             wenv, ret_ty, effs, scope_depth + 1u);
+    ck->managed_depth -= 1u;
     if (!bret) {
         check_unconsumed_from(ck, wenv, env->count, st->line, "with cown exit");
     }
@@ -654,10 +692,13 @@ bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
 }
 
 static bool cowns_proved_distinct(const Env *env, const VarBind *a, const VarBind *b) {
+    assert(env != NULL);
     if (a == NULL || b == NULL) { return true; }
-    if (a->type_ref->arg1 != NULL || b->type_ref->arg1 != NULL) {
-        if (a->type_ref->arg1 == NULL || b->type_ref->arg1 == NULL) { return true; }
-        return strcmp(a->type_ref->arg1->name, b->type_ref->arg1->name) != 0;
+    if (a->type_ref->arg1 != NULL && b->type_ref->arg1 != NULL &&
+        a->type_ref->arg1->name[0] == '@' && b->type_ref->arg1->name[0] == '@') {
+        if (strcmp(a->type_ref->arg1->name, b->type_ref->arg1->name) != 0) {
+            return true;
+        }
     }
     for (uint32_t k = 0u; k < env->cown_neq_count; k++) {
         bool match = (strcmp(env->cown_neq_a[k], a->name) == 0 &&
@@ -671,7 +712,10 @@ static bool cowns_proved_distinct(const Env *env, const VarBind *a, const VarBin
 
 static void check_when_arm_bind(Checker *ck, WhenArm *arm, Env *env, Env *wenv,
                                 uint32_t scope_depth) {
-    assert(arm->cown_count > 0u && arm->cown_count <= RAIN_WHEN_COWN_MAX);
+    assert(ck != NULL);
+    assert(arm != NULL);
+    assert(arm->cown_count > 0u);
+    assert(arm->cown_count <= RAIN_WHEN_COWN_MAX);
     VarBind *cbs[RAIN_WHEN_COWN_MAX];
     memset(cbs, 0, sizeof(cbs));
     for (uint32_t i = 0u; i < arm->cown_count; i++) {
@@ -767,6 +811,8 @@ TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *
 }
 
 bool check_stmt_retry(Checker *ck, Stmt *st, Env *env) {
+    assert(ck != NULL);
+    assert(st != NULL);
     if (ck->when_depth == 0u) {
         diag_add(ck->dl, "R607", st->line, st->col,
                  "'retry' is only valid inside a 'when' arm",
@@ -784,6 +830,8 @@ bool check_stmt_retry(Checker *ck, Stmt *st, Env *env) {
 }
 
 bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    assert(ck != NULL);
+    assert(st != NULL);
     if (!ck->in_when_expr) {
         diag_add(ck->dl, "R605", st->line, st->col,
                  "'yield' is only valid inside a value-producing 'when' expression",
@@ -791,8 +839,8 @@ bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t
         return true;
     }
     TypeRef *yt = check_expr(ck, st->u.yield_st.value, env, ret_ty, effs, MODE_TAKE);
-    const char *yreg = type_extract_region(ck->prog, yt, 0u);
-    if (yreg != NULL && yreg[0] == '@') {
+    const char *yreg = type_find_local_region(ck->prog, yt, 0u);
+    if (yreg != NULL) {
         diag_add(ck->dl, "R101", st->line, st->col,
                  "region escape: cannot yield value borrowing a local or cown",
                  "yield an owned or value copy from the when expression");

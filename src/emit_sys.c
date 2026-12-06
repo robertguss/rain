@@ -252,7 +252,7 @@ void emit_list_ops_for(FILE *o, const char *tn) {
     assert(o != NULL);
     assert(tn != NULL);
     char ct[128];
-    TypeRef et = {"", NULL, NULL};
+    TypeRef et = {"", NULL, NULL, {NULL}, 0u};
     strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
     c_type_name(&et, ct);
     fprintf(o, "\nstatic inline RainRes_List_%s_Int rain_list_new_%s(int64_t cap) {\n", tn, tn);

@@ -31,6 +31,13 @@ static bool lookup_math_builtin(const char *name, TypeRef **out_ret,
 
 static TypeRef *check_test_builtin(Checker *ck, Expr *e, Env *env,
                                    TypeRef *ret_ty, uint32_t effs) {
+    assert(ck != NULL);
+    assert(e != NULL);
+    if (ck->spawn_depth > 0u) {
+        diag_add(ck->dl, "R605", e->line, e->col,
+                 "cannot call expect/expect_eq directly inside spawn block",
+                 "store spawn result in a captured var or cown and assert after scope");
+    }
     bool valid_ret = (strcmp(ret_ty->name, "Result") == 0) &&
                      (ret_ty->arg1 != NULL) && type_eq(ret_ty->arg1, &TY_INT);
     if (!valid_ret) {
