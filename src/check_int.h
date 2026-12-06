@@ -44,6 +44,7 @@ typedef struct {
 
 typedef struct {
     RainArena *arena;
+    RainArena env_arena;
     Program *prog;
     DiagList *dl;
     uint32_t when_depth;

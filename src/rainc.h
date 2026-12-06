@@ -34,7 +34,8 @@ enum {
     RAIN_SPAWN_CAP_MAX = 16,
     RAIN_DIAG_COUNT_MAX = 256,
     RAIN_SOURCE_BYTES_MAX = 4 * 1024 * 1024,
-    RAIN_ARENA_CAP_BYTES = 64 * 1024 * 1024
+    RAIN_ENV_SCRATCH_BYTES = 32 * 1024 * 1024,
+    RAIN_ARENA_CAP_BYTES = 96 * 1024 * 1024
 };
 
 _Static_assert(RAIN_IDENT_LEN_MAX == 64, "identifier buffer size invariant");

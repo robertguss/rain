@@ -1125,7 +1125,7 @@ static void check_stmt_unpack(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
 Env *env_clone(Checker *ck, const Env *src) {
     assert(ck != NULL);
     assert(src != NULL);
-    Env *copy = (Env *)arena_alloc(ck->arena, sizeof(Env));
+    Env *copy = (Env *)arena_alloc(&ck->env_arena, sizeof(Env));
     *copy = *src;
     return copy;
 }
@@ -1893,59 +1893,71 @@ static void check_type_decls(Checker *ck) {
     }
 }
 
+static void check_one_fn(Checker *ck, FnDef *fn) {
+    assert(ck != NULL);
+    assert(fn != NULL);
+    if (fn->is_extern) {
+        if (is_c_ffi_fn(ck->prog, fn)) {
+            check_ffi_extern_sig(ck, fn);
+        }
+        return;
+    }
+    ck->env_arena.offset_bytes = 0u;
+    Env env;
+    memset(&env, 0, sizeof(env));
+    for (uint32_t p = 0u; p < fn->param_count; p++) {
+        VarBind b;
+        memset(&b, 0, sizeof(b));
+        strncpy(b.name, fn->params[p].name, RAIN_IDENT_LEN_MAX - 1u);
+        b.type_ref = fn->params[p].type_ref;
+        b.scope_depth = 0u;
+        strncpy(b.owner_region_param, fn->params[p].mode_region, RAIN_IDENT_LEN_MAX - 1u);
+        b.is_mut = (fn->params[p].mode == MODE_INOUT);
+        b.is_linear = (fn->params[p].mode == MODE_TAKE) &&
+                      type_is_linear(ck->prog, fn->params[p].type_ref, 0u);
+        b.is_free = type_is_free(ck->prog, fn->params[p].type_ref, 0u);
+        b.is_ptr_view = type_has_ptr_view(ck->prog, fn->params[p].type_ref, 0u);
+        b.is_arena_handle = type_has_arena_handle(ck->prog, fn->params[p].type_ref, 0u);
+        b.param_mode = fn->params[p].mode;
+        b.is_param = true;
+        resolve_borrow_owners(ck->prog, &env, b.type_ref,
+                              b.borrows_owners, &b.borrows_owner_count);
+        env_push(ck, &env, b, fn->params[p].line);
+    }
+    bool ret = check_block(ck, fn->body, fn->body_count, &env, fn->ret_type, fn->effects, 1u);
+    if (!ret) {
+        check_unconsumed_from(ck, &env, 0u, fn->line, "function exit");
+        if (!type_eq(fn->ret_type, &TY_UNIT)) {
+            diag_add(ck->dl, "R311", fn->line, 1u,
+                     "non-Unit function may exit without returning a value",
+                     "add an explicit return statement on all paths");
+        }
+    }
+}
+
 void check_program(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
+    assert(arena->capacity_bytes > arena->offset_bytes + (size_t)RAIN_ENV_SCRATCH_BYTES);
     compute_sync_callgraph(prog);
+    size_t orig_cap = arena->capacity_bytes;
+    arena->capacity_bytes = orig_cap - (size_t)RAIN_ENV_SCRATCH_BYTES;
     Checker ck;
     memset(&ck, 0, sizeof(ck));
     ck.arena = arena;
+    ck.env_arena.base = arena->base + arena->capacity_bytes;
+    ck.env_arena.offset_bytes = 0u;
+    ck.env_arena.capacity_bytes = (size_t)RAIN_ENV_SCRATCH_BYTES;
     ck.prog = prog;
     ck.dl = dl;
     check_type_decls(&ck);
     check_consts(&ck);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
-        FnDef *fn = &prog->fns[i];
-        if (fn->is_extern) {
-            if (is_c_ffi_fn(prog, fn)) {
-                check_ffi_extern_sig(&ck, fn);
-            }
-            continue;
-        }
-        Env env;
-        memset(&env, 0, sizeof(env));
-        for (uint32_t p = 0u; p < fn->param_count; p++) {
-            VarBind b;
-            memset(&b, 0, sizeof(b));
-            strncpy(b.name, fn->params[p].name, RAIN_IDENT_LEN_MAX - 1u);
-            b.type_ref = fn->params[p].type_ref;
-            b.scope_depth = 0u;
-            strncpy(b.owner_region_param, fn->params[p].mode_region, RAIN_IDENT_LEN_MAX - 1u);
-            b.is_mut = (fn->params[p].mode == MODE_INOUT);
-            b.is_linear = (fn->params[p].mode == MODE_TAKE) &&
-                          type_is_linear(prog, fn->params[p].type_ref, 0u);
-            b.is_free = type_is_free(prog, fn->params[p].type_ref, 0u);
-            b.is_ptr_view = type_has_ptr_view(prog, fn->params[p].type_ref, 0u);
-            b.is_arena_handle = type_has_arena_handle(prog, fn->params[p].type_ref, 0u);
-            b.param_mode = fn->params[p].mode;
-            b.is_param = true;
-            resolve_borrow_owners(prog, &env, b.type_ref,
-                                  b.borrows_owners, &b.borrows_owner_count);
-            env_push(&ck, &env, b, fn->params[p].line);
-        }
-        bool ret = check_block(&ck, fn->body, fn->body_count, &env,
-                               fn->ret_type, fn->effects, 1u);
-        if (!ret) {
-            check_unconsumed_from(&ck, &env, 0u, fn->line, "function exit");
-            if (!type_eq(fn->ret_type, &TY_UNIT)) {
-                diag_add(dl, "R311", fn->line, 1u,
-                         "non-Unit function may exit without returning a value",
-                         "add an explicit return statement on all paths");
-            }
-        }
+        check_one_fn(&ck, &prog->fns[i]);
     }
     for (uint32_t t = 0u; t < prog->test_count; t++) {
+        ck.env_arena.offset_bytes = 0u;
         Env env;
         memset(&env, 0, sizeof(env));
         bool ret = check_block(&ck, prog->tests[t].body, prog->tests[t].body_count,
@@ -1954,6 +1966,7 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
             check_unconsumed_from(&ck, &env, 0u, prog->tests[t].line, "test block exit");
         }
     }
+    arena->capacity_bytes = orig_cap;
     if (dl->count == 0u) {
         check_intervals_and_bounds(arena, prog, dl);
     }

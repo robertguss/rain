@@ -485,10 +485,21 @@ static uint32_t decoded_str_len(const char *s, uint32_t raw_len) {
     return n;
 }
 
+static void emit_i64_lit(FILE *o, int64_t v) {
+    assert(o != NULL);
+    if (v == INT64_MIN) {
+        fprintf(o, "INT64_MIN");
+    } else {
+        fprintf(o, "%lldLL", (long long)v);
+    }
+}
+
 static void emit_const_value(Emitter *em, const ConstDef *cd, const char *ct, const char *out_var) {
     FILE *o = em->out;
     if (strcmp(cd->type_ref->name, "Int") == 0) {
-        fprintf(o, "    int64_t %s = %lldLL;\n", out_var, (long long)cd->int_val);
+        fprintf(o, "    int64_t %s = ", out_var);
+        emit_i64_lit(o, cd->int_val);
+        fprintf(o, ";\n");
     } else if (strcmp(cd->type_ref->name, "Bool") == 0) {
         fprintf(o, "    bool %s = %s;\n", out_var, cd->bool_val ? "true" : "false");
     } else if (cd->init->kind == EX_STR) {
@@ -519,7 +530,9 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
     c_type_name(e->resolved_type, ct);
     switch (e->kind) {
         case EX_INT:
-            fprintf(o, "    int64_t %s = %lldLL;\n", out_var, (long long)e->u.int_value);
+            fprintf(o, "    int64_t %s = ", out_var);
+            emit_i64_lit(o, e->u.int_value);
+            fprintf(o, ";\n");
             return;
         case EX_BOOL:
             fprintf(o, "    bool %s = %s;\n", out_var, e->u.bool_value ? "true" : "false");
@@ -952,7 +965,9 @@ static void emit_stmt_match(Emitter *em, const Stmt *st) {
             has_wild = true;
             fprintf(o, "    %s {\n", i == 0u ? "if (true)" : "else");
         } else if (arm->kind == PAT_INT) {
-            fprintf(o, "    %s (%s == %lldLL) {\n", pfx, sv, (long long)arm->int_val);
+            fprintf(o, "    %s (%s == ", pfx, sv);
+            emit_i64_lit(o, arm->int_val);
+            fprintf(o, ") {\n");
         } else if (arm->kind == PAT_BOOL) {
             fprintf(o, "    %s (%s == %s) {\n", pfx, sv, arm->bool_val ? "true" : "false");
         } else if (arm->kind == PAT_OK || arm->kind == PAT_ERR) {
@@ -1341,6 +1356,27 @@ static void emit_all_spawn_helpers(Emitter *em, const Program *prog, EmitMode mo
     }
 }
 
+static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
+    assert(em != NULL);
+    assert(fn != NULL);
+    FILE *o = em->out;
+    em->cur_fn = fn;
+    em->managed_count = 0u;
+    bool exported = fn->is_pub && strcmp(fn->name, "main") != 0;
+    fprintf(o, "%s", exported ? "" : "static ");
+    emit_fn_sig(o, em->prog, fn);
+    fprintf(o, " {\n");
+    for (uint32_t p = 0u; p < fn->param_count; p++) {
+        fprintf(o, "    (void)%s;\n", fn->params[p].name);
+    }
+    emit_block(em, fn->body, fn->body_count);
+    assert(em->managed_count == 0u);
+    if (strcmp(fn->ret_type->name, "Unit") == 0) {
+        fprintf(o, "    return 0;\n");
+    }
+    fprintf(o, "}\n\n");
+}
+
 bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl) {
     assert(prog != NULL);
     assert(out_path != NULL);
@@ -1381,20 +1417,9 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList
     em.out = o;
     emit_all_spawn_helpers(&em, prog, mode);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
-        const FnDef *fn = &prog->fns[i];
-        if (fn->is_extern) { continue; }
-        em.cur_fn = fn;
-        em.managed_count = 0u;
-        bool exported = fn->is_pub && strcmp(fn->name, "main") != 0;
-        fprintf(o, "%s", exported ? "" : "static ");
-        emit_fn_sig(o, prog, fn);
-        fprintf(o, " {\n");
-        emit_block(&em, fn->body, fn->body_count);
-        assert(em.managed_count == 0u);
-        if (strcmp(fn->ret_type->name, "Unit") == 0) {
-            fprintf(o, "    return 0;\n");
+        if (!prog->fns[i].is_extern) {
+            emit_user_fn_def(&em, &prog->fns[i]);
         }
-        fprintf(o, "}\n\n");
     }
     if (mode == EMIT_TEST) {
         emit_test_runner(&em, prog);
