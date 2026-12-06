@@ -48,7 +48,18 @@ uint32_t effect_bit_by_name(const char *name) {
     if (strcmp(name, "Clock") == 0) { return EFF_CLOCK; }
     if (strcmp(name, "Env") == 0) { return EFF_ENV; }
     if (strcmp(name, "Stdio") == 0) { return EFF_STDIO; }
+    if (strcmp(name, "Ffi") == 0) { return EFF_FFI; }
     return 0u;
+}
+
+bool is_c_ffi_fn(const Program *prog, const FnDef *fn) {
+    assert(prog != NULL);
+    assert(fn != NULL);
+    if (!fn->is_extern || (fn->effects & EFF_FFI) == 0u) {
+        return false;
+    }
+    return fn->origin_module[0] == '\0' ||
+           strcmp(fn->origin_module, prog->module_name) == 0;
 }
 
 bool type_eq(const TypeRef *a, const TypeRef *b) {

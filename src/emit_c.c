@@ -231,14 +231,24 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
         }
     }
     char sym[160];
-    if (fn != NULL) {
+    bool is_ffi = (fn != NULL && is_c_ffi_fn(em->prog, fn));
+    if (is_ffi) {
+        strncpy(sym, fn->name, sizeof(sym) - 1u);
+        sym[sizeof(sym) - 1u] = '\0';
+    } else if (fn != NULL) {
         c_fn_symbol(em->prog, fn->origin_module, fn->name, sym);
     } else {
         snprintf(sym, sizeof(sym), "rain_%s", e->u.call.callee);
     }
     fprintf(o, "    %s %s = %s(", ct, out_var, sym);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
-        fprintf(o, "%s%s", i == 0u ? "" : ", ", avars[i]);
+        bool ffi_bytes = is_ffi && fn->params[i].mode == MODE_READ &&
+                         strcmp(fn->params[i].type_ref->name, "Bytes") == 0;
+        if (ffi_bytes) {
+            fprintf(o, "%s(%s)->data, (%s)->len", i == 0u ? "" : ", ", avars[i], avars[i]);
+        } else {
+            fprintf(o, "%s%s", i == 0u ? "" : ", ", avars[i]);
+        }
     }
     fprintf(o, ");\n");
 }
@@ -597,6 +607,35 @@ static void emit_block(Emitter *em, Stmt *const *stmts, uint32_t count) {
     }
 }
 
+static void emit_ffi_sig(FILE *o, const FnDef *fn) {
+    assert(fn != NULL);
+    char rct[128];
+    c_type_name(fn->ret_type, rct);
+    fprintf(o, "%s %s(", rct, fn->name);
+    if (fn->param_count == 0u) {
+        fprintf(o, "void");
+    } else {
+        for (uint32_t p = 0u; p < fn->param_count; p++) {
+            const ParamDef *pd = &fn->params[p];
+            const char *sep = (p == 0u) ? "" : ", ";
+            if (pd->mode == MODE_READ && strcmp(pd->type_ref->name, "Bytes") == 0) {
+                fprintf(o, "%sconst uint8_t *%s_ptr, uint32_t %s_len", sep, pd->name, pd->name);
+                continue;
+            }
+            char pct[128];
+            c_type_name(pd->type_ref, pct);
+            if (pd->mode == MODE_READ) {
+                fprintf(o, "%sconst %s *%s", sep, pct, pd->name);
+            } else if (pd->mode == MODE_INOUT) {
+                fprintf(o, "%s%s *%s", sep, pct, pd->name);
+            } else {
+                fprintf(o, "%s%s %s", sep, pct, pd->name);
+            }
+        }
+    }
+    fprintf(o, ")");
+}
+
 static void emit_fn_sig(FILE *o, const Program *prog, const FnDef *fn) {
     assert(fn != NULL);
     char rct[128];
@@ -739,6 +778,10 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList
         if (is_imported) {
             fprintf(o, "extern ");
             emit_fn_sig(o, prog, fn);
+            fprintf(o, ";\n");
+        } else if (is_c_ffi_fn(prog, fn)) {
+            fprintf(o, "extern ");
+            emit_ffi_sig(o, fn);
             fprintf(o, ";\n");
         } else if (!fn->is_extern) {
             bool exported = fn->is_pub && strcmp(fn->name, "main") != 0;

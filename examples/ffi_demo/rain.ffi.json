@@ -1,0 +1,14 @@
+{
+  "libraries": [
+    {
+      "name": "native_codec",
+      "source": "native_codec.c",
+      "sha256": "5700d75fb449aedf7ea780c1e09b11e9036cdd755b73ded5706a627ef6af7beb",
+      "symbols": [
+        "rain_native_crc32",
+        "rain_native_fnv1a32",
+        "rain_native_popcount"
+      ]
+    }
+  ]
+}

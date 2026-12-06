@@ -25,6 +25,10 @@ SRC_FILES = [
     REPO_ROOT / "src" / "main.c",
 ]
 IMPORT_RE = re.compile(r"^\s*import\s+([A-Z][A-Za-z0-9_]*)\s*$", re.MULTILINE)
+FFI_EXTERN_RE = re.compile(
+    r"^\s*(?:pub\s+)?extern\s+fn\s+([a-z][A-Za-z0-9_]*)\s*\([^)]*\)\s*->\s*[^\n]*\bwith\b[^\n]*\bFfi\b",
+    re.MULTILINE,
+)
 
 
 def cache_root() -> pathlib.Path:
@@ -219,6 +223,105 @@ def build_module_obj(
     return obj_path, hit
 
 
+def collect_ffi_symbols(mods: List[pathlib.Path]) -> List[str]:
+    syms: List[str] = []
+    for mp in mods:
+        for name in FFI_EXTERN_RE.findall(mp.read_text()):
+            if name not in syms:
+                syms.append(name)
+    return syms
+
+
+def resolve_ffi_archives(
+    root: pathlib.Path,
+    entry_path: pathlib.Path,
+    mods: List[pathlib.Path],
+    manifest_arg: pathlib.Path | None,
+    release: bool,
+    sanitize: bool,
+    pinned: Set[str],
+) -> Tuple[List[pathlib.Path], List[str]]:
+    needed = collect_ffi_symbols(mods)
+    manifest_path = manifest_arg
+    if manifest_path is None:
+        auto_manifest = entry_path.resolve().parent / "rain.ffi.json"
+        if auto_manifest.is_file():
+            manifest_path = auto_manifest
+    if not needed and manifest_path is None:
+        return [], []
+    if manifest_path is None or not manifest_path.is_file():
+        print(
+            f"FFI extern(s) {needed} require a SHA-256-pinned rain.ffi.json manifest",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    spec = json.loads(manifest_path.read_text())
+    libs = spec.get("libraries", [])
+    base_dir = manifest_path.resolve().parent
+    ffi_dir = root / "ffi"
+    ffi_dir.mkdir(parents=True, exist_ok=True)
+    cc = find_cc()
+    opt = "-O3" if release else ("-O1" if sanitize else "-O0")
+    allowed: Set[str] = set()
+    archives: List[pathlib.Path] = []
+    hashes: List[str] = []
+    for lib in libs:
+        name = lib["name"]
+        want_sha = lib["sha256"].lower()
+        rel_src = lib.get("source")
+        rel_arc = lib.get("archive")
+        target = base_dir / (rel_src if rel_src else rel_arc)
+        if not target.is_file():
+            print(f"FFI library '{name}' file not found: {target}", file=sys.stderr)
+            raise SystemExit(1)
+        raw = target.read_bytes()
+        got_sha = hashlib.sha256(raw).hexdigest().lower()
+        if got_sha != want_sha:
+            print(
+                f"FFI SHA-256 mismatch for '{name}': expected {want_sha}, got {got_sha}",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        for s in lib.get("symbols", []):
+            allowed.add(s)
+        hashes.append(got_sha)
+        if rel_arc:
+            archives.append(target)
+            continue
+        akey = hash_parts([cc.encode(), opt.encode(), b"san" if sanitize else b"std", got_sha.encode()])
+        arc_path = ffi_dir / f"{name}-{akey[:16]}.a"
+        if not arc_path.is_file():
+            o_tmp = ffi_dir / f"{name}-{akey[:16]}.{os.getpid()}.o"
+            a_tmp = ffi_dir / f"{name}-{akey[:16]}.{os.getpid()}.a"
+            extra = ["-flto=thin"] if release else (["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sanitize else [])
+            cres = subprocess.run(
+                [cc, "-std=c17", "-Wall", "-Wextra", "-Werror", opt] + extra + ["-c", str(target), "-o", str(o_tmp)],
+                text=True,
+                capture_output=True,
+            )
+            if cres.returncode != 0:
+                o_tmp.unlink(missing_ok=True)
+                sys.stderr.write(cres.stderr)
+                raise SystemExit(1)
+            ares = subprocess.run(["ar", "rcs", str(a_tmp), str(o_tmp)], text=True, capture_output=True)
+            o_tmp.unlink(missing_ok=True)
+            if ares.returncode != 0:
+                a_tmp.unlink(missing_ok=True)
+                sys.stderr.write(ares.stderr)
+                raise SystemExit(1)
+            a_tmp.replace(arc_path)
+        pinned.add(f"ffi/{arc_path.name}")
+        archives.append(arc_path)
+    missing = [s for s in needed if s not in allowed]
+    if missing:
+        print(
+            f"FFI symbol(s) {missing} not audited/pinned in {manifest_path.name}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    return archives, hashes
+
+
 def build_rain_target(
     rainc: pathlib.Path,
     root: pathlib.Path,
@@ -226,11 +329,15 @@ def build_rain_target(
     entry_mode: str,
     release: bool,
     sanitize: bool,
+    ffi_manifest: pathlib.Path | None = None,
 ) -> pathlib.Path:
     bins_dir = root / "bins"
     bins_dir.mkdir(parents=True, exist_ok=True)
     pinned: Set[str] = {f"toolchain/{rainc.name}"}
     order, deps_map = collect_module_order(entry_path)
+    ffi_archives, ffi_hashes = resolve_ffi_archives(
+        root, entry_path, order, ffi_manifest, release, sanitize, pinned
+    )
     iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
     objs: List[pathlib.Path] = []
     hits = 0
@@ -247,12 +354,20 @@ def build_rain_target(
             hits += 1
         else:
             misses += 1
-    link_key = hash_parts([rainc.name.encode(), entry_mode.encode(), b"rel" if release else b"dev", b"san" if sanitize else b"std"] + [o.name.encode() for o in objs])
+    link_key = hash_parts(
+        [rainc.name.encode(), entry_mode.encode(), b"rel" if release else b"dev", b"san" if sanitize else b"std"]
+        + [o.name.encode() for o in objs]
+        + [h.encode() for h in ffi_hashes]
+    )
     bin_path = bins_dir / link_key[:24]
     if not bin_path.is_file():
         b_tmp = bins_dir / f"{link_key[:24]}.{os.getpid()}.bin"
         extra = ["-flto=thin"] if release else (["-fsanitize=address,undefined"] if sanitize else [])
-        lres = subprocess.run([find_cc(), "-pthread"] + extra + [str(o) for o in objs] + ["-o", str(b_tmp)], text=True, capture_output=True)
+        lres = subprocess.run(
+            [find_cc(), "-pthread"] + extra + [str(o) for o in objs] + [str(a) for a in ffi_archives] + ["-o", str(b_tmp)],
+            text=True,
+            capture_output=True,
+        )
         if lres.returncode != 0:
             sys.stderr.write(lres.stderr)
             raise SystemExit(1)
@@ -291,6 +406,7 @@ def main() -> int:
     release = "--release" in rest
     as_json = "--json" in rest
     out_path = None
+    ffi_manifest = None
     files: List[str] = []
     i = 0
     while i < len(rest):
@@ -298,6 +414,9 @@ def main() -> int:
             i += 1
         elif rest[i] == "-o" and i + 1 < len(rest):
             out_path = pathlib.Path(rest[i + 1])
+            i += 2
+        elif rest[i] == "--ffi" and i + 1 < len(rest):
+            ffi_manifest = pathlib.Path(rest[i + 1])
             i += 2
         else:
             files.append(rest[i])
@@ -310,7 +429,9 @@ def main() -> int:
     if cmd == "check":
         return run_check(rainc, root, src_path, as_json)
     if cmd == "build":
-        b = build_rain_target(rainc, root, src_path, "bin", release=release, sanitize=sanitize)
+        b = build_rain_target(
+            rainc, root, src_path, "bin", release=release, sanitize=sanitize, ffi_manifest=ffi_manifest
+        )
         if out_path:
             shutil.copy2(b, out_path)
             print(f"BUILT {out_path}")
@@ -318,10 +439,14 @@ def main() -> int:
             print(f"BUILT {b}")
         return 0
     if cmd == "run":
-        b = build_rain_target(rainc, root, src_path, "bin", release=release, sanitize=sanitize)
+        b = build_rain_target(
+            rainc, root, src_path, "bin", release=release, sanitize=sanitize, ffi_manifest=ffi_manifest
+        )
         return subprocess.run([str(b)]).returncode
     if cmd == "test":
-        b = build_rain_target(rainc, root, src_path, "test", release=release, sanitize=sanitize)
+        b = build_rain_target(
+            rainc, root, src_path, "test", release=release, sanitize=sanitize, ffi_manifest=ffi_manifest
+        )
         res = subprocess.run([str(b)], text=True, capture_output=True)
         if as_json:
             sys.stdout.write(res.stdout)

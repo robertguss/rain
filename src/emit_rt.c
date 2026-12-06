@@ -470,6 +470,25 @@ static void emit_rain_type(FILE *o, const TypeRef *ty) {
     }
 }
 
+static void emit_iface_effects(FILE *o, uint32_t effs) {
+    static const struct { uint32_t bit; const char *name; } map[] = {
+        {EFF_NET, "Net"}, {EFF_ALLOC, "Alloc"}, {EFF_PANIC, "Panic"},
+        {EFF_FILES, "Files"}, {EFF_CLOCK, "Clock"}, {EFF_ENV, "Env"},
+        {EFF_STDIO, "Stdio"}, {EFF_FFI, "Ffi"}
+    };
+    if (effs == 0u) {
+        return;
+    }
+    fprintf(o, " with ");
+    bool first = true;
+    for (size_t i = 0u; i < sizeof(map) / sizeof(map[0]); i++) {
+        if ((effs & map[i].bit) != 0u) {
+            fprintf(o, "%s%s", first ? "" : ", ", map[i].name);
+            first = false;
+        }
+    }
+}
+
 static void emit_iface_fn(FILE *o, const FnDef *fn) {
     fprintf(o, "extern fn %s", fn->name);
     if (fn->region_param_count > 0u) {
@@ -492,32 +511,7 @@ static void emit_iface_fn(FILE *o, const FnDef *fn) {
     }
     fprintf(o, ") -> ");
     emit_rain_type(o, fn->ret_type);
-    if (fn->effects != 0u) {
-        fprintf(o, " with ");
-        bool first = true;
-        if ((fn->effects & EFF_NET) != 0u) { fprintf(o, "Net"); first = false; }
-        if ((fn->effects & EFF_ALLOC) != 0u) {
-            fprintf(o, "%sAlloc", first ? "" : ", ");
-            first = false;
-        }
-        if ((fn->effects & EFF_PANIC) != 0u) {
-            fprintf(o, "%sPanic", first ? "" : ", ");
-            first = false;
-        }
-        if ((fn->effects & EFF_FILES) != 0u) {
-            fprintf(o, "%sFiles", first ? "" : ", ");
-            first = false;
-        }
-        if ((fn->effects & EFF_CLOCK) != 0u) {
-            fprintf(o, "%sClock", first ? "" : ", ");
-            first = false;
-        }
-        if ((fn->effects & EFF_ENV) != 0u) {
-            fprintf(o, "%sEnv", first ? "" : ", ");
-            first = false;
-        }
-        if ((fn->effects & EFF_STDIO) != 0u) { fprintf(o, "%sStdio", first ? "" : ", "); }
-    }
+    emit_iface_effects(o, fn->effects);
     fprintf(o, "\n");
 }
 

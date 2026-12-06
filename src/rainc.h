@@ -367,7 +367,8 @@ enum {
     EFF_FILES = 1u << 3,
     EFF_CLOCK = 1u << 4,
     EFF_ENV = 1u << 5,
-    EFF_STDIO = 1u << 6
+    EFF_STDIO = 1u << 6,
+    EFF_FFI = 1u << 7
 };
 
 typedef struct {
@@ -439,6 +440,7 @@ const StructDef *find_struct_def(const Program *prog, const char *name);
 const FnDef *find_fn_def(const Program *prog, const char *mod_name, const char *name);
 bool program_has_import(const Program *prog, const char *mod_name);
 uint32_t effect_bit_by_name(const char *name);
+bool is_c_ffi_fn(const Program *prog, const FnDef *fn);
 bool type_eq(const TypeRef *a, const TypeRef *b);
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);

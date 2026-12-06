@@ -1051,6 +1051,38 @@ static bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,
     return returned;
 }
 
+static bool is_ffi_scalar_type(const TypeRef *ty) {
+    if (ty == NULL || ty->arg0 != NULL || ty->arg1 != NULL) {
+        return false;
+    }
+    return strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
+           strcmp(ty->name, "Unit") == 0;
+}
+
+static void check_ffi_extern_sig(Checker *ck, const FnDef *fn) {
+    assert(ck != NULL);
+    assert(fn != NULL);
+    for (uint32_t p = 0u; p < fn->param_count; p++) {
+        const ParamDef *pd = &fn->params[p];
+        bool ok_bytes = (pd->mode == MODE_READ) && type_eq(pd->type_ref, &TY_BYTES);
+        if (!is_ffi_scalar_type(pd->type_ref) && !ok_bytes) {
+            char msg[180];
+            snprintf(msg, sizeof(msg),
+                     "parameter '%s' of type '%s' cannot cross C-ABI FFI boundary",
+                     pd->name, pd->type_ref->name);
+            diag_add(ck->dl, "R502", pd->line, 1u, msg,
+                     "use Int, Bool, Unit, or read Bytes in extern fn ... with Ffi");
+        }
+    }
+    if (!is_ffi_scalar_type(fn->ret_type)) {
+        char msg[180];
+        snprintf(msg, sizeof(msg),
+                 "return type '%s' cannot cross C-ABI FFI boundary", fn->ret_type->name);
+        diag_add(ck->dl, "R502", fn->line, 1u, msg,
+                 "return Int, Bool, or Unit from extern fn ... with Ffi");
+    }
+}
+
 void check_program(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
@@ -1059,6 +1091,9 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         FnDef *fn = &prog->fns[i];
         if (fn->is_extern) {
+            if (is_c_ffi_fn(prog, fn)) {
+                check_ffi_extern_sig(&ck, fn);
+            }
             continue;
         }
         Env env;

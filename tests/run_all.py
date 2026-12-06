@@ -172,6 +172,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/boc_parallel.rain", ["6000", "3000"]),
         ("examples/net_effects.rain", ["109", "209", "309", "418"]),
         ("examples/os_capabilities.rain", ["1000", "1250", "34", "8", "audit-ok", "34"]),
+        ("examples/ffi_demo/app.rain", ["3421780262", "2309207507", "10"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -490,6 +491,26 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R501",
         ),
         (
+            "reject_ffi_call_without_effect",
+            "module T\nextern fn ext_add(a: Int, b: Int) -> Int with Ffi\nfn bad() -> Int { return ext_add(1, 2) }\n",
+            "R501",
+        ),
+        (
+            "reject_ffi_linear_param",
+            "module T\nlinear struct Secret { k: Int }\nextern fn leak_it(s: take Secret) -> Int with Ffi\nfn main() -> Int { return 0 }\n",
+            "R502",
+        ),
+        (
+            "reject_ffi_slice_param",
+            "module T\nextern fn bad_slice[r](s: Slice(r)) -> Int with Ffi\nfn main() -> Int { return 0 }\n",
+            "R502",
+        ),
+        (
+            "reject_ffi_linear_return",
+            "module T\nlinear struct Secret { k: Int }\nextern fn forge_it() -> Secret with Ffi\nfn main() -> Int { return 0 }\n",
+            "R502",
+        ),
+        (
             "accept_arena_mutation_with_live_handle",
             "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v + handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
             None,
@@ -530,6 +551,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/boc_parallel.rain", 1),
         ("examples/net_effects.rain", 1),
         ("examples/os_capabilities.rain", 1),
+        ("examples/ffi_demo/app.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         if res.returncode != 0:
@@ -537,7 +559,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 9/9 inline tests across 7 modules")
+    print("PASS [rain test --json --sanitize] 10/10 inline tests across 8 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -668,6 +690,40 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
     print("PASS [M3.1 & M3.2 TSan + ASan/UBSan] 8-thread BoC + pure-Rain 4-thread scope/spawn: 0 deadlocks, 0 races")
 
 
+def check_ffi_security_gates(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir)}
+    with tempfile.TemporaryDirectory(prefix="rain-ffi-sec-") as tmpd:
+        td = pathlib.Path(tmpd)
+        proj = td / "ffi_demo"
+        shutil.copytree(REPO_ROOT / "examples" / "ffi_demo", proj)
+        app = proj / "app.rain"
+        c_src = proj / "native_codec.c"
+        manifest = proj / "rain.ffi.json"
+
+        orig_c = c_src.read_text()
+        c_src.write_text(orig_c + "\n")
+        tamper = run_cmd([sys.executable, str(RAIN_CLI), "build", str(app)], env=env)
+        if tamper.returncode == 0 or "FFI SHA-256 mismatch" not in tamper.stderr:
+            raise AssertionError(f"expected SHA-256 tamper rejection, got rc={tamper.returncode} err={tamper.stderr!r}")
+        c_src.write_text(orig_c)
+
+        orig_app = app.read_text()
+        app.write_text(orig_app.replace(
+            "extern fn rain_native_popcount(x: Int) -> Int with Ffi",
+            "extern fn rain_native_popcount(x: Int) -> Int with Ffi\nextern fn rain_unlisted_fn(x: Int) -> Int with Ffi",
+        ))
+        unlisted = run_cmd([sys.executable, str(RAIN_CLI), "build", str(app)], env=env)
+        if unlisted.returncode == 0 or "not audited/pinned" not in unlisted.stderr:
+            raise AssertionError(f"expected unlisted FFI symbol rejection, got rc={unlisted.returncode} err={unlisted.stderr!r}")
+        app.write_text(orig_app)
+
+        manifest.unlink()
+        missing = run_cmd([sys.executable, str(RAIN_CLI), "build", str(app)], env=env)
+        if missing.returncode == 0 or "require a SHA-256-pinned" not in missing.stderr:
+            raise AssertionError(f"expected missing manifest rejection, got rc={missing.returncode} err={missing.stderr!r}")
+    print("PASS [M4.2 audited FFI security gates] SHA-256 tamper, unlisted symbol, and missing manifest rejected")
+
+
 def check_lru_cache_eviction() -> None:
     lru_dir = pathlib.Path(tempfile.mkdtemp(prefix="rain-lru-test-"))
     try:
@@ -754,6 +810,7 @@ def main() -> int:
         check_examples(cache_dir)
         check_negative_and_positive_cases(cache_dir)
         check_multi_module_and_tests(cache_dir)
+        check_ffi_security_gates(cache_dir)
         check_boc_multithread_tsan(cache_dir)
     finally:
         shutil.rmtree(cache_dir, ignore_errors=True)

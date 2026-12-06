@@ -1,0 +1,40 @@
+module FfiDemo
+
+extern fn rain_native_crc32(seed: Int, data: read Bytes) -> Int with Ffi
+extern fn rain_native_fnv1a32(data: read Bytes) -> Int with Ffi
+extern fn rain_native_popcount(x: Int) -> Int with Ffi
+
+pub fn compute_crc32(data: read Bytes) -> Int with Ffi {
+    return rain_native_crc32(0, read data)
+}
+
+pub fn compute_fnv1a(data: read Bytes) -> Int with Ffi {
+    return rain_native_fnv1a32(read data)
+}
+
+fn main() -> Int {
+    let vec = "123456789"
+    let tag = "rain"
+    var crc = 0
+    var h = 0
+    var bits = 0
+    handle Ffi with AuditedFfi {
+        crc = compute_crc32(read vec)
+        h = compute_fnv1a(read tag)
+        bits = rain_native_popcount(1023)
+    }
+    print_int(crc)
+    print_int(h)
+    print_int(bits)
+    return 0
+}
+
+test "audited C-ABI FFI computes IEEE CRC-32 and FNV-1a-32" {
+    let vec = "123456789"
+    let tag = "rain"
+    handle Ffi with AuditedFfi {
+        expect_eq(compute_crc32(read vec), 3421780262)
+        expect_eq(compute_fnv1a(read tag), 2309207507)
+        expect_eq(rain_native_popcount(255), 8)
+    }
+}
