@@ -10,13 +10,15 @@ static TypeRef *check_list_basic(Checker *ck, Expr *e, Env *env,
                      "call list_new(Int, 64)");
             return &TY_RES_INT;
         }
-        const char *tn = e->u.call.args[0].expr->u.type_arg_name;
-        e->u.call.args[0].expr->resolved_type = type_make(ck->arena, tn, NULL, NULL);
+        Expr *ta = e->u.call.args[0].expr;
+        TypeRef *et = ta->type_arg_ref != NULL ? ta->type_arg_ref
+                                               : type_make(ck->arena, ta->u.type_arg_name,
+                                                           NULL, NULL);
+        ta->resolved_type = et;
         TypeRef *ct = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
         if (!type_eq(ct, &TY_INT)) {
             diag_add(ck->dl, "R303", e->line, e->col, "list_new cap must be Int", "pass Int");
         }
-        TypeRef *et = type_make(ck->arena, tn, NULL, NULL);
         if (type_forbidden_in_container(ck->prog, et)) {
             diag_add(ck->dl, "R303", e->line, e->col,
                      "List element cannot be linear or region-borrowed",
@@ -25,23 +27,28 @@ static TypeRef *check_list_basic(Checker *ck, Expr *e, Env *env,
         return type_make(ck->arena, "Result", type_make(ck->arena, "List", et, NULL), &TY_INT);
     }
     bool is_free = strcmp(c, "list_free") == 0;
+    bool is_clear = strcmp(c, "list_clear") == 0;
     if (e->u.call.arg_count != 1u) {
         diag_add(ck->dl, "R309", e->line, e->col, "expected 1 List argument", "pass List");
-        return is_free ? &TY_UNIT : &TY_INT;
+        return (is_free || is_clear) ? &TY_UNIT : &TY_INT;
     }
-    TypeRef *lt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs,
-                             is_free ? MODE_TAKE : MODE_READ);
+    if (is_clear && e->u.call.args[0].expr->kind != EX_VAR) {
+        diag_add(ck->dl, "R302", e->line, e->col, "inout List must be mutable var", "use var");
+    }
+    ParamMode mode = is_free ? MODE_TAKE : (is_clear ? MODE_INOUT : MODE_READ);
+    TypeRef *lt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, mode);
     if (strcmp(lt->name, "List") != 0 || lt->arg0 == NULL) {
         diag_add(ck->dl, "R303", e->line, e->col, "expected List(T) argument", "pass List(T)");
     }
-    return is_free ? &TY_UNIT : &TY_INT;
+    return (is_free || is_clear) ? &TY_UNIT : &TY_INT;
 }
 
 static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
                                TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
     if (strcmp(c, "list_new") == 0 || strcmp(c, "list_free") == 0 ||
-        strcmp(c, "list_len") == 0) {
+        strcmp(c, "list_len") == 0 || strcmp(c, "list_cap") == 0 ||
+        strcmp(c, "list_clear") == 0) {
         return check_list_basic(ck, e, env, ret_ty, effs);
     }
     bool mut_list = strcmp(c, "list_get") != 0;
@@ -162,14 +169,20 @@ static TypeRef *check_buf_ops(Checker *ck, Expr *e, Env *env,
         }
         return type_make(ck->arena, "Result", &TY_BYTEBUF, &TY_INT);
     }
-    if (strcmp(c, "buf_free") == 0 || strcmp(c, "buf_len") == 0) {
+    if (strcmp(c, "buf_free") == 0 || strcmp(c, "buf_len") == 0 ||
+        strcmp(c, "buf_cap") == 0 || strcmp(c, "buf_clear") == 0) {
         bool is_free = strcmp(c, "buf_free") == 0;
+        bool is_clear = strcmp(c, "buf_clear") == 0;
+        if (is_clear && e->u.call.arg_count == 1u && e->u.call.args[0].expr->kind != EX_VAR) {
+            diag_add(ck->dl, "R302", e->line, e->col, "inout ByteBuf must be var", "declare var");
+        }
+        ParamMode mode = is_free ? MODE_TAKE : (is_clear ? MODE_INOUT : MODE_READ);
         if (e->u.call.arg_count != 1u ||
-            !type_eq(check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs,
-                                is_free ? MODE_TAKE : MODE_READ), &TY_BYTEBUF)) {
+            !type_eq(check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, mode),
+                     &TY_BYTEBUF)) {
             diag_add(ck->dl, "R303", e->line, e->col, "expected 1 ByteBuf", "pass ByteBuf");
         }
-        return is_free ? &TY_UNIT : &TY_INT;
+        return (is_free || is_clear) ? &TY_UNIT : &TY_INT;
     }
     if (e->u.call.arg_count != 2u) {
         diag_add(ck->dl, "R309", e->line, e->col, "buf op expects 2 args", "check signature");
@@ -178,6 +191,9 @@ static TypeRef *check_buf_ops(Checker *ck, Expr *e, Env *env,
     bool is_read = strcmp(c, "buf_byte_at") == 0;
     if (!is_read && e->u.call.args[0].expr->kind != EX_VAR) {
         diag_add(ck->dl, "R302", e->line, e->col, "inout ByteBuf must be var", "declare var");
+    } else if (!is_read) {
+        check_expr_alias_owner(ck, env, e->u.call.args[0].expr->u.var_name,
+                               e->u.call.args[1].expr, e->line);
     }
     TypeRef *b0 = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs,
                              is_read ? MODE_READ : MODE_INOUT);
@@ -330,19 +346,144 @@ static TypeRef *check_tcp_and_args(Checker *ck, Expr *e, Env *env,
     return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
 }
 
+static TypeRef *check_wire_view_or_decode(Checker *ck, Expr *e, Env *env,
+                                          TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (e->u.call.arg_count != 2u || e->u.call.args[0].expr->kind != EX_TYPE_ARG) {
+        diag_add(ck->dl, "R309", e->line, e->col, "wire op expects (WireStruct, Slice)",
+                 "pass wire struct type name and Slice(r)");
+        return &TY_RES_INT;
+    }
+    const char *tn = e->u.call.args[0].expr->u.type_arg_name;
+    TypeRef *wt = type_make(ck->arena, tn, NULL, NULL);
+    e->u.call.args[0].expr->resolved_type = wt;
+    const StructDef *sd = find_struct_def(ck->prog, tn);
+    TypeRef *st = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+    if (sd == NULL || sd->wire_endian == WIRE_NONE || strcmp(st->name, "Slice") != 0) {
+        diag_add(ck->dl, "R303", e->line, e->col, "expected (WireStruct, Slice(r))",
+                 "pass wire(le/be) struct name and Slice(r)");
+    }
+    if (strcmp(c, "wire_decode") == 0) {
+        return type_make(ck->arena, "Result", wt, &TY_INT);
+    }
+    TypeRef *reg = (strcmp(st->name, "Slice") == 0 && st->arg0 != NULL)
+                       ? st->arg0 : type_make(ck->arena, "@tmp", NULL, NULL);
+    TypeRef *wv = type_make(ck->arena, "WireView", wt, reg);
+    if (strcmp(c, "wire_view") == 0) { return wv; }
+    return type_make(ck->arena, "Result", wv, &TY_INT);
+}
+
+static TypeRef *check_wire_builtins(Checker *ck, Expr *e, Env *env,
+                                    TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "wire_size") == 0) {
+        if (e->u.call.arg_count != 1u || e->u.call.args[0].expr->kind != EX_TYPE_ARG) {
+            diag_add(ck->dl, "R309", e->line, e->col, "wire_size expects (WireStruct)",
+                     "pass a wire(le/be) struct name");
+            return &TY_INT;
+        }
+        const StructDef *sd = find_struct_def(ck->prog, e->u.call.args[0].expr->u.type_arg_name);
+        if (sd == NULL || sd->wire_endian == WIRE_NONE) {
+            diag_add(ck->dl, "R303", e->line, e->col, "wire_size requires a wire(le/be) struct",
+                     "declare struct with wire(le) or wire(be)");
+        }
+        e->u.call.args[0].expr->resolved_type = type_make(ck->arena,
+                                                          e->u.call.args[0].expr->u.type_arg_name,
+                                                          NULL, NULL);
+        return &TY_INT;
+    }
+    if (strcmp(c, "wire_to_bytes") == 0) {
+        if (e->u.call.arg_count != 1u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "wire_to_bytes expects 1 wire struct arg",
+                     "pass a wire(le/be) struct value");
+            return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+        }
+        TypeRef *vt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+        const StructDef *sd = find_struct_def(ck->prog, vt->name);
+        if (sd == NULL || sd->wire_endian == WIRE_NONE) {
+            diag_add(ck->dl, "R303", e->line, e->col, "wire_to_bytes expects a wire struct value",
+                     "pass a wire(le/be) struct");
+        }
+        return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+    }
+    if (strcmp(c, "wire_append") == 0) {
+        if (e->u.call.arg_count != 2u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "wire_append expects (inout buf, wire_val)",
+                     "pass ByteBuf and wire struct value");
+            return &TY_RES_UNIT;
+        }
+        if (e->u.call.args[0].expr->kind != EX_VAR) {
+            diag_add(ck->dl, "R302", e->line, e->col, "inout ByteBuf must be var", "declare var");
+        } else {
+            check_expr_alias_owner(ck, env, e->u.call.args[0].expr->u.var_name,
+                                   e->u.call.args[1].expr, e->line);
+        }
+        TypeRef *bt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_INOUT);
+        TypeRef *vt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+        const StructDef *sd = find_struct_def(ck->prog, vt->name);
+        if (!type_eq(bt, &TY_BYTEBUF) || sd == NULL || sd->wire_endian == WIRE_NONE) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "wire_append expects (inout ByteBuf, WireStruct)", "check argument types");
+        }
+        return &TY_RES_UNIT;
+    }
+    return check_wire_view_or_decode(ck, e, env, ret_ty, effs);
+}
+
+static TypeRef *check_sim_builtins(Checker *ck, Expr *e, Env *env,
+                                   TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", e->line, e->col,
+                 "cannot call simulator control builtin inside a 'when' block",
+                 "invoke sim_* helpers outside 'when' blocks");
+    }
+    if (strcmp(c, "sim_net_partition") == 0) {
+        if (e->u.call.arg_count != 2u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "sim_net_partition expects (Int, Int)",
+                     "pass (port_a, port_b)");
+            return &TY_UNIT;
+        }
+        TypeRef *a0 = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+        TypeRef *a1 = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_eq(a0, &TY_INT) || !type_eq(a1, &TY_INT)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "sim_net_partition expects (Int, Int)",
+                     "pass two Int port numbers");
+        }
+        return &TY_UNIT;
+    }
+    if (e->u.call.arg_count != 0u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "sim builtin takes 0 arguments", "remove args");
+    }
+    return &TY_UNIT;
+}
+
 bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                             uint32_t effs, TypeRef **out_type) {
     assert(ck != NULL);
     assert(e != NULL);
     assert(out_type != NULL);
     const char *c = e->u.call.callee;
+    if (strcmp(c, "sim_yield") == 0 || strcmp(c, "sim_net_partition") == 0 ||
+        strcmp(c, "sim_net_heal") == 0 || strcmp(c, "sim_crash_recover") == 0) {
+        *out_type = check_sim_builtins(ck, e, env, ret_ty, effs);
+        return true;
+    }
+    if (strcmp(c, "wire_size") == 0 || strcmp(c, "wire_view") == 0 ||
+        strcmp(c, "wire_view_checked") == 0 || strcmp(c, "wire_decode") == 0 ||
+        strcmp(c, "wire_append") == 0 || strcmp(c, "wire_to_bytes") == 0) {
+        *out_type = check_wire_builtins(ck, e, env, ret_ty, effs);
+        return true;
+    }
     if (strcmp(c, "list_new") == 0 || strcmp(c, "list_free") == 0 || strcmp(c, "list_len") == 0 ||
+        strcmp(c, "list_cap") == 0 || strcmp(c, "list_clear") == 0 ||
         strcmp(c, "list_push") == 0 || strcmp(c, "list_get") == 0 || strcmp(c, "list_set") == 0 ||
         strcmp(c, "list_pop") == 0) {
         *out_type = check_list_ops(ck, e, env, ret_ty, effs);
         return true;
     }
     if (strcmp(c, "buf_new") == 0 || strcmp(c, "buf_free") == 0 || strcmp(c, "buf_len") == 0 ||
+        strcmp(c, "buf_cap") == 0 || strcmp(c, "buf_clear") == 0 ||
         strcmp(c, "buf_byte_at") == 0 || strcmp(c, "buf_push_byte") == 0 ||
         strcmp(c, "buf_append_bytes") == 0 || strcmp(c, "buf_append_slice") == 0 ||
         strcmp(c, "buf_append_int") == 0 || strcmp(c, "buf_slice") == 0 ||

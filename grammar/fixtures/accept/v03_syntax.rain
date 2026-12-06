@@ -1,0 +1,61 @@
+module V03Syntax
+
+value struct Pixel {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+wire(be) struct FrameHeader {
+    magic: u16,
+    kind: u8,
+    flags: u8,
+    term: i64,
+    len: u32,
+}
+
+wire(le) struct LittlePair {
+    lo: i16,
+    hi: i32,
+}
+
+value struct Pair[T, U] {
+    first: T,
+    second: U,
+}
+
+enum Option[T] {
+    None,
+    Some(T),
+}
+
+fn wrap_pair[T, U](a: T, b: U) -> Pair(T, U) {
+    return Pair { first: a, second: b }
+}
+
+fn head_slice[r](s: Slice(r)) -> Slice(r) {
+    if slice_len(s) >= 4 {
+        return s[0 .. 4]
+    }
+    return s
+}
+
+fn demo(x: Int) -> Int {
+    let opt: Option(Int) = Option(Int).None
+    let some_v = Option.Some(x)
+    let p = Pair(Int, Bool) { first: x, second: true }
+    let Pair { first: a, second: _ } = p
+    let res = isolate {
+        let q = 100 / a
+        yield q
+    }
+    match opt {
+        Option.None => {
+            return unwrap_or(res, 0)
+        }
+        Option.Some(v) => {
+            return v
+        }
+    }
+}

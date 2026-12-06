@@ -59,8 +59,12 @@ test "cyclic cown transfers conserve balance" {
     let b = make_account_cown(1000)
     let c = make_account_cown(1000)
     cyclic_transfers(a, b, c, 75)
-    when (read a, read b, read c) {
-        expect_eq(a.bal +% b.bal +% c.bal, 3000)
-        expect_eq(a.bal, 1000)
+    let total = when (read a, read b, read c) {
+        yield a.bal +% b.bal +% c.bal
     }
+    let bal_a = when (read a) {
+        yield a.bal
+    }
+    expect_eq(total, 3000)
+    expect_eq(bal_a, 1000)
 }

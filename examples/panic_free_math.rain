@@ -10,17 +10,13 @@ fn safe_ratio_sum(a: Int, b: Int, c: Int) -> Result(Int, Int) {
 fn main() -> Int {
     let good = safe_ratio_sum(100, 5, 7)
     print_int(unwrap_or(good, -1))
-
     let div_zero = safe_ratio_sum(100, 0, 7)
     print_int(unwrap_err_or(div_zero, 0))
-
     let overflow = add_checked(9223372036854775807, 1)
     print_int(unwrap_err_or(overflow, 0))
-
     print_int(unwrap_or(div_floor(-7, 2), 0))
     print_int(unwrap_or(div_ceil(7, 2), 0))
     print_int(unwrap_or(div_exact(12, 3), 0))
     print_int(unwrap_err_or(div_exact(12, 5), 0))
-
     return 0
 }

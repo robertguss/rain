@@ -186,8 +186,12 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/boc_retry_or.rain", ["2422"]),
         ("examples/sim_kv_cluster.rain", ["1020"]),
         ("examples/workloads/event_broker.rain", ["6607"]),
+        ("examples/v03a_generics_wire.rain", ["999999901525"]),
+        ("examples/v03b_vopr_sim.rain", ["611"]),
+        ("examples/v03c_isolate.rain", ["505"]),
+        ("examples/workloads/raft_lite.rain", ["1616"]),
     ]
-    env = {"RAIN_CACHE_DIR": str(cache_dir)}
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for rel, want in expected:
         for mode_name, extra in [("dev+sanitize", ["--sanitize"]), ("release", ["--release"])]:
             res = run_cmd([sys.executable, str(RAIN_CLI), "run"] + extra + [rel], env=env)
@@ -199,6 +203,9 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         pathlib.Path("/tmp/rain_m41_probe.txt").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
+        pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
+        for nid in (0, 1, 2):
+            pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
         print(f"PASS [native run dev+san & release] {rel} -> {want}")
 
 
@@ -1079,6 +1086,226 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "module T\nfn bad() -> Result(Int, Int) { try -1\n return ok(0) }\n",
             "R002",
         ),
+        (
+            "v03a_accept_generic_struct_enum_fn_and_let_annot",
+            "module T\nvalue struct Box[T] { val: T }\nenum Opt[T] { None, Some(T) }\nfn id[T](x: T) -> T { return x }\nfn ok_fn() -> Int { let o: Opt(Int) = Opt(Int).None\n let b = Box { val: id(7) }\n match o { Opt.None => { return b.val } Opt.Some(v) => { return v } } }\n",
+            None,
+        ),
+        (
+            "v03a_reject_storage_width_in_fn_param",
+            "module T\nfn bad(x: u8) -> Int { return 0 }\n",
+            "R303",
+        ),
+        (
+            "v03a_reject_storage_width_in_let_annot",
+            "module T\nfn bad() -> Int { let x: u16 = 5\n return x }\n",
+            "R303",
+        ),
+        (
+            "v03a_reject_storage_width_as_generic_arg",
+            "module T\nvalue struct Box[T] { val: T }\nfn bad() -> Int { let b = Box(u8) { val: 1 }\n return b.val }\n",
+            "R303",
+        ),
+        (
+            "v03a_reject_storage_field_init_overflow",
+            "module T\nvalue struct Px { r: u8 }\nfn bad(x: Int) -> Px { return Px { r: x } }\n",
+            "R505",
+        ),
+        (
+            "v03a_reject_storage_field_assign_overflow",
+            "module T\nvalue struct Px { r: u8 }\nfn bad(p: Px) -> Px { var q = p\n q.r += 1\n return q }\n",
+            "R505",
+        ),
+        (
+            "v03a_reject_storage_field_wrap_assign",
+            "module T\nvalue struct Px { r: u8 }\nfn bad(p: Px) -> Px { var q = p\n q.r +%= 1\n return q }\n",
+            "R505",
+        ),
+        (
+            "v03a_reject_storage_field_inout",
+            "module T\nvalue struct Px { r: u8 }\nfn inc(x: inout Int) -> Unit { x +%= 1 }\nfn bad(p: Px) -> Px { var q = p\n inc(inout q.r)\n return q }\n",
+            "R302",
+        ),
+        (
+            "v03a_reject_non_wire_field_in_wire_struct",
+            "module T\nwire(be) struct Bad { flag: Bool }\nfn main() -> Int { return 0 }\n",
+            "R303",
+        ),
+        (
+            "v03a_reject_generic_wire_struct",
+            "module T\nwire(le) struct Bad[T] { x: T }\nfn main() -> Int { return 0 }\n",
+            "R303",
+        ),
+        (
+            "v03a_reject_unproved_subslice_bounds",
+            "module T\nfn bad[r](s: Slice(r), a: Int, b: Int) -> Slice(r) { return s[a .. b] }\n",
+            "R504",
+        ),
+        (
+            "v03a_reject_subslice_mutates_borrowed_buf",
+            "module T\nfn bad() -> Result(Int, Int) { var b = try buf_new(8)\n defer buf_free(take b)\n try buf_push_byte(inout b, 65)\n let sl = b[0 .. buf_len(read b)]\n try buf_push_byte(inout b, 66)\n return ok(slice_len(sl)) }\n",
+            "R104",
+        ),
+        (
+            "v03a_reject_unproved_wire_view_len",
+            "module T\nwire(be) struct Hdr { a: u32, b: u32 }\nfn bad[r](s: Slice(r)) -> Int { let v = wire_view(Hdr, s)\n return v.a }\n",
+            "R504",
+        ),
+        (
+            "v03a_reject_wire_view_borrow_mutation",
+            "module T\nwire(be) struct Hdr { a: u32 }\nfn bad() -> Result(Int, Int) { var b = try buf_new(8)\n defer buf_free(take b)\n try wire_append(inout b, Hdr { a: 7 })\n let sl = b[0 .. buf_len(read b)]\n let v = try wire_view_checked(Hdr, sl)\n try buf_push_byte(inout b, 1)\n return ok(v.a) }\n",
+            "R104",
+        ),
+        (
+            "v03a_reject_wire_view_escape",
+            "module T\nwire(be) struct Hdr { a: u32 }\nfn bad() -> Result(WireView(Hdr, static), Int) { var b = try buf_new(8)\n defer buf_free(take b)\n try wire_append(inout b, Hdr { a: 7 })\n let sl = b[0 .. buf_len(read b)]\n let v = try wire_view_checked(Hdr, sl)\n return ok(v) }\n",
+            "R101",
+        ),
+        (
+            "v03a_reject_mutate_through_wire_view",
+            "module T\nwire(be) struct Hdr { a: u32 }\nfn bad[r](s: Slice(r)) -> Result(Int, Int) { var v = try wire_view_checked(Hdr, s)\n v.a = 1\n return ok(v.a) }\n",
+            "R104",
+        ),
+        (
+            "v03a_reject_polymorphic_recursion",
+            "module T\nvalue struct Wrap[T] { x: T }\nfn inf[T](v: T) -> Int { return inf(Wrap { x: v }) }\nfn main() -> Int { return inf(1) }\n",
+            "R303",
+        ),
+        (
+            "v03b_reject_file_sync_without_files_effect",
+            "module T\nfn bad() -> Result(Unit, Int) { let p = \"/tmp/x\"\n return file_sync(read p) }\n",
+            "R501",
+        ),
+        (
+            "v03b_reject_file_sync_in_when",
+            "module T\nfn bad() -> Result(Int, Int) with Files { with cown x = 1 { when (inout x) { let p = \"/tmp/x\"\n _ = file_sync(read p) } }\n return ok(0) }\n",
+            "R606",
+        ),
+        (
+            "v03b_reject_sim_yield_in_when",
+            "module T\nfn bad() -> Int { with cown x = 1 { when (inout x) { sim_yield()\n x +%= 1 } }\n return 0 }\n",
+            "R606",
+        ),
+        (
+            "v03c_reject_panic_without_effect",
+            "module T\nfn bad() -> Int { panic(1)\n return 0 }\n",
+            "R501",
+        ),
+        (
+            "v03c_reject_isolate_mutate_outer_var",
+            "module T\nfn bad() -> Int { var x = 1\n let r = isolate { x = 2\n yield 0 }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_inout_outer_var",
+            "module T\nfn bump(x: inout Int) -> Unit { x +%= 1 }\nfn bad() -> Int { var x = 1\n let r = isolate { bump(inout x)\n yield 0 }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_inout_outer_field",
+            "module T\nvalue struct P { a: Int }\nfn bump(x: inout Int) -> Unit { x +%= 1 }\nfn bad() -> Int { var p = P { a: 1 }\n let r = isolate { bump(inout p.a)\n yield 0 }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_take_outer_owned",
+            "module T\nfn eat(b: take Bytes) -> Int { return bytes_len(read b) }\nfn bad() -> Int { let b = \"hi\"\n let r = isolate { yield eat(take b) }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_when_outer_cown",
+            "module T\nfn bad() -> Int { with cown c = 1 { let r = isolate { when (inout c) { c +%= 1 }\n yield 0 }\n _ = r }\n return 0 }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_pass_outer_cown_to_helper",
+            "module T\nfn poison(c: Cown(Int)) -> Int with Panic { when (inout c) { c = 99 }\n panic(1) }\nfn bad() -> Int { with cown c = 1 { let r = isolate { yield poison(c) }\n _ = r }\n return 0 }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_scope",
+            "module T\nfn bad() -> Int { let r = isolate { let x = 1\n scope { spawn [x] { _ = x } }\n yield 0 }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_transitive_scope_call",
+            "module T\nfn launch() -> Int { let x = 1\n scope { spawn [x] { _ = x } }\n return 1 }\nfn bad() -> Int { let r = isolate { yield launch() }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_yield_linear",
+            "module T\nfn bad() -> Int { let r = isolate { match buf_new(8) { ok(b) => { yield b } err(_) => { panic(1) } } }\n _ = r\n return 0 }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_yield_local_region",
+            "module T\nfn bad() -> Int { let r = isolate { let b = \"hi\"\n let s = b[0 .. 2]\n yield s }\n _ = r\n return 0 }\n",
+            "R101",
+        ),
+        (
+            "v03c_reject_isolate_return",
+            "module T\nfn bad() -> Int { let r = isolate { return 1 }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_try",
+            "module T\nfn bad() -> Result(Int, Int) { let r = isolate { let x = try div_checked(10, 2)\n yield x }\n return r }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_missing_yield",
+            "module T\nfn bad(flag: Bool) -> Int { let r = isolate { if flag { yield 1 } }\n return unwrap_or(r, 0) }\n",
+            "R303",
+        ),
+        (
+            "v03c_reject_unmanaged_linear_on_panic",
+            "module T\nfn bad() -> Result(Int, Int) with Panic { let b = try buf_new(16)\n panic(7)\n buf_free(take b)\n return ok(0) }\n",
+            "R201",
+        ),
+        (
+            "v03c_reject_unmanaged_linear_on_overflow_trap",
+            "module T\nfn bad(x: Int) -> Result(Int, Int) with Panic { let b = try buf_new(16)\n let y = x + 1\n buf_free(take b)\n return ok(y) }\n",
+            "R201",
+        ),
+        (
+            "v03_rt_reject_defer_panic_closer",
+            "module T\nfn boom_close(b: take ByteBuf) -> Unit with Panic { buf_free(take b)\n panic(99) }\nfn bad() -> Int { let r = isolate { match buf_new(16) { ok(b0) => { var b = b0\n defer boom_close(take b)\n panic(42) } err(_) => { yield 0 } } }\n return unwrap_err_or(r, 0) }\n",
+            "R204",
+        ),
+        (
+            "v03_rt_reject_with_panic_closer",
+            "module T\nfn boom_close(b: take ByteBuf) -> Unit with Panic { buf_free(take b)\n panic(99) }\nfn bad() -> Int { let r = isolate { match buf_new(16) { ok(b0) => { with b = b0 { panic(42) } close boom_close(take b)\n yield 0 } err(_) => { yield 0 } } }\n return unwrap_err_or(r, 0) }\n",
+            "R204",
+        ),
+        (
+            "v03_rt_reject_with_cown_panic_closer",
+            "module T\nfn boom_close(b: take ByteBuf) -> Unit with Panic { buf_free(take b)\n panic(99) }\nfn bad() -> Int { let r = isolate { match buf_new(16) { ok(b0) => { with cown c = b0 { panic(42) } close boom_close(take c)\n yield 0 } err(_) => { yield 0 } } }\n return unwrap_err_or(r, 0) }\n",
+            "R204",
+        ),
+        (
+            "v03_rt_reject_list_clear_stale_wuffs_oob",
+            "module T\nfn bad() -> Result(Int, Int) { var xs = try list_new(Int, 4)\n defer list_free(take xs)\n _ = try list_push(inout xs, 42)\n if 0 < list_len(read xs) { list_clear(inout xs)\n return ok(xs[0]) }\n return ok(0) }\n",
+            "R504",
+        ),
+        (
+            "v03_rt_reject_buf_clear_while_slice_borrowed",
+            "module T\nfn bad() -> Result(Int, Int) { var b = try buf_new(8)\n defer buf_free(take b)\n try buf_push_byte(inout b, 65)\n let sl = b[0 .. buf_len(read b)]\n buf_clear(inout b)\n return ok(slice_len(sl)) }\n",
+            "R104",
+        ),
+        (
+            "v03_rt_reject_generic_enum_linear_leak",
+            "module T\nlinear struct Tok { id: Int }\nenum Opt[T] { None, Some(T) }\nfn bad() -> Int { let o = Opt.Some(Tok { id: 1 })\n return 0 }\n",
+            "R201",
+        ),
+        (
+            "v03_rt_reject_generic_id_scoped_cown_escape",
+            "module T\nfn id[T](x: T) -> T { return x }\nfn bad() -> Cown(Int) { with cown c = 1 { return id(c) } }\n",
+            "R101",
+        ),
+        (
+            "v03_rt_reject_let_underscore",
+            "module T\nfn bad() -> Int { let _ = 1\n return 0 }\n",
+            "R002",
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="rain-cases-") as tmpd:
@@ -1209,11 +1436,110 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         rcs = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(pcs)], env=env)
         if rcs.returncode != 0 or rcs.stdout.strip() != "42":
             raise AssertionError(f"valid Cown struct field failed: rc={rcs.returncode} out={rcs.stdout!r} err={rcs.stderr!r}")
-    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 3}/{len(cases) + 3} safety cases")
+
+        rainc = next((cache_dir / "toolchain").glob("rainc-*"))
+        cc = "/usr/bin/clang" if (sys.platform == "darwin" and pathlib.Path("/usr/bin/clang").is_file()) else "clang"
+        v03a_c = td / "v03a_size.c"
+        ec = run_cmd([str(rainc), "emit-c", "--mode", "obj", "examples/v03a_generics_wire.rain", "-o", str(v03a_c)], env=env)
+        if ec.returncode != 0:
+            raise AssertionError(f"emit-c failed on v03a_generics_wire: {ec.stderr}")
+        v03a_c.write_text(v03a_c.read_text() + "\n_Static_assert(sizeof(Rain_Pixel) == 4, \"Pixel compact size\");\n")
+        sz_chk = subprocess.run([cc, "-std=c17", "-fsyntax-only", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(v03a_c)], text=True, capture_output=True)
+        if sz_chk.returncode != 0:
+            raise AssertionError(f"compact struct sizeof(Rain_Pixel)==4 check failed: {sz_chk.stderr}")
+
+        lifo_f = td / "iso_lifo_stress.rain"
+        lifo_f.write_text(
+            "module IsoLifoStress\n"
+            "linear struct Tag { id: Int }\n"
+            "fn close_tag(t: take Tag) -> Unit { let Tag { id: k } = t\n print_int(k) }\n"
+            "fn deep_trap() -> Int with Panic {\n"
+            "    with a = (Tag { id: 1 }) {\n"
+            "        let b = Tag { id: 2 }\n"
+            "        defer close_tag(take b)\n"
+            "        with c = (Tag { id: 3 }) {\n"
+            "            panic(55)\n"
+            "        } close close_tag(take c)\n"
+            "    } close close_tag(take a)\n"
+            "}\n"
+            "fn alloc_trap_once() -> Int {\n"
+            "    let r = isolate {\n"
+            "        match buf_new(256) {\n"
+            "            ok(b0) => {\n"
+            "                var b = b0\n"
+            "                defer buf_free(take b)\n"
+            "                match list_new(Int, 32) {\n"
+            "                    ok(l0) => {\n"
+            "                        var xs = l0\n"
+            "                        defer list_free(take xs)\n"
+            "                        _ = list_push(inout xs, 1)\n"
+            "                        panic(33)\n"
+            "                    }\n"
+            "                    err(_) => { yield 0 }\n"
+            "                }\n"
+            "            }\n"
+            "            err(_) => { yield 0 }\n"
+            "        }\n"
+            "    }\n"
+            "    return unwrap_err_or(r, 0)\n"
+            "}\n"
+            "fn main() -> Int {\n"
+            "    let r = isolate { yield deep_trap() }\n"
+            "    print_int(unwrap_err_or(r, 0))\n"
+            "    var i = 0\n"
+            "    var acc = 0\n"
+            "    while i < 500 {\n"
+            "        acc +%= alloc_trap_once()\n"
+            "        i = i + 1\n"
+            "    }\n"
+            "    print_int(acc)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        rlifo = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(lifo_f)], env=env)
+        if rlifo.returncode != 0 or [ln.strip() for ln in rlifo.stdout.strip().splitlines()] != ["3", "2", "1", "55", "16500"]:
+            raise AssertionError(f"isolate LIFO unwind / 500-trap stress failed: rc={rlifo.returncode} out={rlifo.stdout!r} err={rlifo.stderr!r}")
+
+        iso_edge = td / "iso_rt_edges.rain"
+        iso_edge.write_text(
+            "module IsoRtEdges\n"
+            "fn main() -> Int {\n"
+            "    handle Stdio with MockStdio {\n"
+            "        let r1 = isolate {\n"
+            "            handle Stdio with OsStdio {\n"
+            "                panic(7)\n"
+            "                let dead = 1 +% 2\n"
+            "                yield dead\n"
+            "            }\n"
+            "        }\n"
+            "        let r2 = isolate {\n"
+            "            if true {\n"
+            "                match buf_new(64) {\n"
+            "                    ok(b0) => {\n"
+            "                        var b = b0\n"
+            "                        defer buf_free(take b)\n"
+            "                        _ = buf_push_byte(inout b, 1)\n"
+            "                    }\n"
+            "                    err(_) => {}\n"
+            "                }\n"
+            "            }\n"
+            "            panic(17)\n"
+            "        }\n"
+            "        let m = \"hi\"\n"
+            "        _ = stdio_write(read m)\n"
+            "        print_int(unwrap_err_or(r1, 0) +% unwrap_err_or(r2, 0) +% stdio_mock_len())\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        rie = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(iso_edge)], env=env)
+        if rie.returncode != 0 or rie.stdout.strip() != "26":
+            raise AssertionError(f"isolate always-panic/dead-stmt/handle-restore check failed: rc={rie.returncode} out={rie.stdout!r} err={rie.stderr!r}")
+    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 6}/{len(cases) + 6} safety cases")
 
 
 def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
-    env = {"RAIN_CACHE_DIR": str(cache_dir)}
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for rel, want_passed in [
         ("examples/multi_module/vault.rain", 1),
         ("examples/multi_module/math_ops.rain", 2),
@@ -1231,15 +1557,22 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/boc_retry_or.rain", 1),
         ("examples/sim_kv_cluster.rain", 1),
         ("examples/workloads/event_broker.rain", 1),
+        ("examples/v03a_generics_wire.rain", 1),
+        ("examples/v03b_vopr_sim.rain", 1),
+        ("examples/v03c_isolate.rain", 1),
+        ("examples/workloads/raft_lite.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
+        pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
+        for nid in (0, 1, 2):
+            pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
         if res.returncode != 0:
             raise AssertionError(f"rain test {rel} failed: {res.stdout} {res.stderr}")
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 18/18 inline tests across 16 modules")
+    print("PASS [rain test --json --sanitize] 22/22 inline tests across 20 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -1401,6 +1734,9 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             ("examples/region_memory_v02.rain", ["155", "648", "48"]),
             ("examples/boc_retry_or.rain", ["2422"]),
             ("examples/sim_kv_cluster.rain", ["1020"]),
+            ("examples/v03b_vopr_sim.rain", ["611"]),
+            ("examples/v03c_isolate.rain", ["505"]),
+            ("examples/workloads/raft_lite.rain", ["1616"]),
         ]:
             wc = td / (pathlib.Path(wrel).stem + ".c")
             wbin = td / (pathlib.Path(wrel).stem + "_tsan")
@@ -1413,9 +1749,12 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             wrr = subprocess.run([str(wbin)], text=True, capture_output=True, timeout=20)
             pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
             pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
+            pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
+            for nid in (0, 1, 2):
+                pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
             if wrr.returncode != 0 or [ln.strip() for ln in wrr.stdout.strip().splitlines()] != wwant:
                 raise AssertionError(f"{wrel} TSan failed rc={wrr.returncode} out={wrr.stdout!r} err={wrr.stderr!r}")
-    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, KV store, HTTP/1.1 TCP server, event broker, FrozenArena & retry/or: 0 deadlocks, 0 races")
+    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, KV store, HTTP/1.1 TCP server, event broker, FrozenArena, retry/or, v03b/c & 3-node Raft-lite: 0 deadlocks, 0 races")
 
 
 def check_ffi_security_gates(cache_dir: pathlib.Path) -> None:
@@ -1718,7 +2057,192 @@ def check_deterministic_sim(cache_dir: pathlib.Path) -> None:
         )
         if rep75["ok"] or rep75["first_failure"]["mask"] != fd75["shrunk"]["minimal_mask"]:
             raise AssertionError(f"expected >64-event replay to reproduce failure: {rep75}")
-    print(f"PASS [v0.2c rain sim] 100/100 cluster ({p1['faults_injected']} faults) + 250/250 event_broker ({p_brk['faults_injected']} faults) + 50/50 workload sched seeds, bug shrink -> 1 fault + exact replay verified")
+
+        r_v03b = run_cmd(
+            [sys.executable, str(RAIN_CLI), "sim", "--seeds", "50", "--faults", "net,files,clock,oom,sched,crash", "--rate", "25", "--sanitize", "--json", "examples/v03b_vopr_sim.rain"],
+            env=env,
+        )
+        p_v03b = json.loads(r_v03b.stdout)
+        if r_v03b.returncode != 0 or not p_v03b["ok"] or p_v03b["passed"] != 50 or p_v03b["faults_injected"] < 50:
+            raise AssertionError(f"v03b_vopr_sim failed: {p_v03b}")
+
+        det_f = pathlib.Path(tmpd) / "det_sched.rain"
+        det_f.write_text(
+            "module DetSched\n"
+            "fn main() -> Int {\n"
+            "    with cown acc = 0 {\n"
+            "        scope {\n"
+            "            spawn [acc] {\n"
+            "                var i = 0\n"
+            "                while i < 6 {\n"
+            "                    when (inout acc) { acc = acc *% 31 +% 1 }\n"
+            "                    sim_yield()\n"
+            "                    i = i + 1\n"
+            "                }\n"
+            "            }\n"
+            "            spawn [acc] {\n"
+            "                var i = 0\n"
+            "                while i < 6 {\n"
+            "                    when (inout acc) { acc = acc *% 31 +% 2 }\n"
+            "                    sim_yield()\n"
+            "                    i = i + 1\n"
+            "                }\n"
+            "            }\n"
+            "            spawn [acc] {\n"
+            "                var i = 0\n"
+            "                while i < 6 {\n"
+            "                    when (inout acc) { acc = acc *% 31 +% 3 }\n"
+            "                    sim_yield()\n"
+            "                    i = i + 1\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        let fin = when (read acc) { yield acc }\n"
+            "        print_int(fin)\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        det_exe = build_rain_target(ensure_rainc(cache_dir, True), cache_dir, det_f, "bin", False, True, sim=True)
+        d_run1 = subprocess.run([str(det_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0xA1B2C3", "RAIN_SIM_FAULTS": "sched", "RAIN_SIM_RATE": "0"}, timeout=10)
+        d_run2 = subprocess.run([str(det_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0xA1B2C3", "RAIN_SIM_FAULTS": "sched", "RAIN_SIM_RATE": "0"}, timeout=10)
+        if d_run1.returncode != 0 or d_run1.stdout != d_run2.stdout or not d_run1.stdout.strip():
+            raise AssertionError(f"VOPR single-token schedule not bit-for-bit reproducible: {d_run1.stdout!r} vs {d_run2.stdout!r}")
+        distinct_traces = set()
+        for sv in range(1, 17):
+            dr = subprocess.run([str(det_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": hex(sv), "RAIN_SIM_FAULTS": "sched", "RAIN_SIM_RATE": "0"}, timeout=10)
+            distinct_traces.add(dr.stdout.strip())
+        if len(distinct_traces) < 4:
+            raise AssertionError(f"expected VOPR scheduler to explore diverse interleavings across seeds, got {distinct_traces}")
+
+        dl_f = pathlib.Path(tmpd) / "deadlock_retry.rain"
+        dl_f.write_text(
+            "module DeadlockRetry\n"
+            "fn main() -> Int {\n"
+            "    with cown a = 0 {\n"
+            "        with cown b = 0 {\n"
+            "            scope {\n"
+            "                spawn [a, b] {\n"
+            "                    when (read a) { if a == 0 { retry } }\n"
+            "                    when (inout b) { b = 1 }\n"
+            "                }\n"
+            "                spawn [a, b] {\n"
+            "                    when (read b) { if b == 0 { retry } }\n"
+            "                    when (inout a) { a = 1 }\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        dl_res = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seed", "0x1", "--faults", "sched", "--rate", "0", "--json", str(dl_f)], env=env)
+        dl_pay = json.loads(dl_res.stdout)
+        if dl_res.returncode == 0 or dl_pay["ok"] or not dl_pay["first_failure"]["deadlock"] or dl_pay["first_failure"]["rc"] != 99:
+            raise AssertionError(f"expected instant deterministic deadlock detection (rc=99, deadlock=true): {dl_pay}")
+
+        part_f = pathlib.Path(tmpd) / "tcp_partition.rain"
+        part_f.write_text(
+            "module TcpPartition\n"
+            "value struct Gate { ready: Int, step: Int }\n"
+            "fn node_a(g: Cown(Gate)) -> Result(Int, Int) with Net {\n"
+            "    let l = try tcp_listen(9101)\n"
+            "    defer tcp_close_listener(take l)\n"
+            "    when (inout g) { g.ready +%= 1 }\n"
+            "    when (read g) { if g.ready < 2 { retry } }\n"
+            "    sim_net_partition(9101, 9102)\n"
+            "    match tcp_connect_local(9102) {\n"
+            "        ok(s) => { tcp_close_stream(take s)\n return err(1) }\n"
+            "        err(ec) => { if ec != 11 { return err(ec) } }\n"
+            "    }\n"
+            "    when (inout g) { g.step = 1 }\n"
+            "    let acc = try tcp_accept(read l)\n"
+            "    defer tcp_close_stream(take acc)\n"
+            "    let req = try tcp_recv(read acc)\n"
+            "    let okm = \"Y\"\n"
+            "    if is_ok(tcp_send(read acc, read okm)) { return err(2) }\n"
+            "    sim_net_heal()\n"
+            "    _ = try tcp_send(read acc, read okm)\n"
+            "    let c2 = try tcp_connect_local(9102)\n"
+            "    defer tcp_close_stream(take c2)\n"
+            "    let ping = \"P\"\n"
+            "    _ = try tcp_send(read c2, read ping)\n"
+            "    return ok(bytes_len(read req))\n"
+            "}\n"
+            "fn node_b(g: Cown(Gate)) -> Result(Int, Int) with Net {\n"
+            "    let l = try tcp_listen(9102)\n"
+            "    defer tcp_close_listener(take l)\n"
+            "    when (inout g) { g.ready +%= 1 }\n"
+            "    when (read g) { if g.step < 1 { retry } }\n"
+            "    let c1 = try tcp_connect_local(9101)\n"
+            "    defer tcp_close_stream(take c1)\n"
+            "    let hi = \"HI\"\n"
+            "    _ = try tcp_send(read c1, read hi)\n"
+            "    let rep = try tcp_recv(read c1)\n"
+            "    let acc2 = try tcp_accept(read l)\n"
+            "    defer tcp_close_stream(take acc2)\n"
+            "    let p2 = try tcp_recv(read acc2)\n"
+            "    return ok(bytes_len(read rep) +% bytes_len(read p2))\n"
+            "}\n"
+            "test \"asymmetric TCP partition blocks A->B while B->A works, heal restores A->B\" {\n"
+            "    with cown g = (Gate { ready: 0, step: 0 }) {\n"
+            "        var ra = 0\n"
+            "        var rb = 0\n"
+            "        handle Net with Blocking {\n"
+            "            scope {\n"
+            "                spawn [g, var ra] { ra = unwrap_or(node_a(g), -1) }\n"
+            "                spawn [g, var rb] { rb = unwrap_or(node_b(g), -1) }\n"
+            "            }\n"
+            "        }\n"
+            "        expect_eq(ra, 2)\n"
+            "        expect_eq(rb, 2)\n"
+            "    }\n"
+            "}\n"
+        )
+        part_res = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seeds", "10", "--faults", "sched", "--rate", "0", "--sanitize", "--json", str(part_f)], env=env)
+        if part_res.returncode != 0 or not json.loads(part_res.stdout)["ok"]:
+            raise AssertionError(f"TCP asymmetric partition/heal test failed: {part_res.stdout} {part_res.stderr}")
+
+        wal_f = pathlib.Path(tmpd) / "wal_torn.rain"
+        wal_f.write_text(
+            "module WalTorn\n"
+            "fn main() -> Int {\n"
+            "    let p = \"/sim/torn.wal\"\n"
+            "    let d1 = \"SYNC1234\"\n"
+            "    let d2 = \"SYNC1234_UNSYNCED_RECORD_99\"\n"
+            "    handle Files with OsFiles {\n"
+            "        _ = file_write(read p, read d1)\n"
+            "        _ = file_sync(read p)\n"
+            "        _ = file_write(read p, read d2)\n"
+            "        sim_crash_recover()\n"
+            "        match file_read(read p) {\n"
+            "            ok(got) => { print_int(bytes_len(read got)) }\n"
+            "            err(_) => { print_int(-1) }\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        wal_exe = build_rain_target(ensure_rainc(cache_dir, True), cache_dir, wal_f, "bin", False, True, sim=True)
+        w_clean = subprocess.run([str(wal_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0x7", "RAIN_SIM_FAULTS": "crash", "RAIN_SIM_RATE": "0"}, timeout=10)
+        w_torn = subprocess.run([str(wal_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0x7", "RAIN_SIM_FAULTS": "crash", "RAIN_SIM_RATE": "100"}, timeout=10)
+        clean_len = int(w_clean.stdout.strip())
+        torn_len = int(w_torn.stdout.strip())
+        if clean_len != 8 or not (8 < torn_len < 27):
+            raise AssertionError(f"WAL crash/torn-write check failed: clean_len={clean_len} (want 8), torn_len={torn_len} (want 9..26)")
+        t_trace = next(json.loads(ln[15:]) for ln in w_torn.stderr.splitlines() if ln.startswith("RAIN_SIM_TRACE:"))
+        w_rep = subprocess.run([str(wal_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0x7", "RAIN_SIM_FAULTS": "crash", "RAIN_SIM_FAULT_MASK": t_trace["mask"]}, timeout=10)
+        w_zero = subprocess.run([str(wal_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0x7", "RAIN_SIM_FAULTS": "crash", "RAIN_SIM_FAULT_MASK": "0x0"}, timeout=10)
+        if int(w_rep.stdout.strip()) != torn_len or int(w_zero.stdout.strip()) != 8:
+            raise AssertionError(f"crash mask replay mismatch: rep={w_rep.stdout!r} zero={w_zero.stdout!r} want={torn_len}/8")
+    r_raft = run_cmd(
+        [sys.executable, str(RAIN_CLI), "sim", "--seeds", "1000", "--faults", "net,files,clock,oom,sched,crash", "--rate", "15", "--sanitize", "--json", "examples/workloads/raft_lite.rain"],
+        env=env,
+    )
+    p_raft = json.loads(r_raft.stdout)
+    if r_raft.returncode != 0 or not p_raft["ok"] or p_raft["passed"] != 1000 or p_raft["faults_injected"] < 20000:
+        raise AssertionError(f"1000-seed Raft-lite VOPR hammer failed: {p_raft}")
+    print(f"PASS [v0.3d VOPR rain sim] 1000/1000 Raft-lite ({p_raft['faults_injected']} faults / {p_raft['events_observed']} events) + 100/100 cluster ({p1['faults_injected']} faults) + 250/250 event_broker ({p_brk['faults_injected']} faults) + 50/50 v03b_vopr ({p_v03b['faults_injected']} faults) + bit-for-bit schedule determinism ({len(distinct_traces)} schedules) + instant deadlock (rc=99) + asymmetric TCP partition/heal + WAL torn-write crash recovery ({clean_len}B clean / {torn_len}B torn)")
 
 
 def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
@@ -1726,39 +2250,57 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     rng = random.Random(0x5241494E)
 
-    def gen_expr(depth: int) -> Tuple[str, str]:
+    iso_seq = [0]
+
+    def gen_expr(depth: int, target: str = "res") -> Tuple[str, str]:
         if depth <= 0:
             kind = rng.choice(["val", "cdiv", "udiv", "net"])
         else:
-            kind = rng.choice(["val", "cdiv", "udiv", "net", "handle", "seq", "seq"])
+            kind = rng.choice(["val", "cdiv", "udiv", "net", "handle", "isolate", "seq", "seq"])
         if kind == "val":
             n = rng.randint(1, 50)
-            return f"(.val {n})", f"    res = {n}\n"
+            return f"(.val {n})", f"    {target} = {n}\n"
         if kind == "cdiv":
             a = rng.randint(1, 50)
             b = rng.choice([0, 3])
             dv = "z" if b == 0 else "p3"
-            return f"(.checkedDiv {a} {b})", f"    res = unwrap_or(div_checked({a}, {dv}), 0)\n"
+            return f"(.checkedDiv {a} {b})", f"    {target} = unwrap_or(div_checked({a}, {dv}), 0)\n"
         if kind == "udiv":
             a = rng.randint(1, 50)
             b = rng.choice([0, 3])
             dv = "z" if b == 0 else "p3"
-            return f"(.uncheckedDiv {a} {b})", f"    res = {a} / {dv}\n"
+            return f"(.uncheckedDiv {a} {b})", f"    {target} = {a} / {dv}\n"
         if kind == "net":
             fd = rng.randint(1, 9)
-            return f"(.netRead {fd})", f"    _ = net_loopback_roundtrip(read msg)\n    res = {fd}\n"
+            return f"(.netRead {fd})", f"    _ = net_loopback_roundtrip(read msg)\n    {target} = {fd}\n"
         if kind == "handle":
-            le, re_code = gen_expr(depth - 1)
+            le, re_code = gen_expr(depth - 1, target)
             indented = "".join("    " + ln for ln in re_code.splitlines(keepends=True))
             return f"(.handleNet {le})", f"    handle Net with MockNet {{\n{indented}    }}\n"
-        le1, r1 = gen_expr(depth - 1)
-        le2, r2 = gen_expr(depth - 1)
+        if kind == "isolate":
+            iso_seq[0] += 1
+            k = iso_seq[0]
+            iv = f"iv_{k}"
+            ir = f"ir_{k}"
+            le, re_code = gen_expr(depth - 1, iv)
+            indented = "".join("    " + ln for ln in re_code.splitlines(keepends=True))
+            code = (
+                f"    let {ir} = isolate {{\n"
+                f"        var {iv} = 0\n"
+                f"{indented}"
+                f"        yield {iv}\n"
+                f"    }}\n"
+                f"    {target} = unwrap_or({ir}, 90)\n"
+            )
+            return f"(.isolate {le})", code
+        le1, r1 = gen_expr(depth - 1, target)
+        le2, r2 = gen_expr(depth - 1, target)
         return f"(.seq {le1} {le2})", r1 + r2
 
     cases_lean: List[str] = []
     cases_meta: List[Tuple[bool, bool, str]] = []
     cases_rain: List[str] = []
-    for idx in range(200):
+    for idx in range(250):
         has_net = (idx & 1) != 0
         has_panic = (idx & 2) != 0
         le, body = gen_expr(rng.randint(1, 3))
@@ -1794,6 +2336,10 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
         "  | .uncheckedDiv a (b + 1) => .ok (a / (b + 1))\n"
         "  | .netRead fd => .ok fd\n"
         "  | .handleNet e => evalExpr e\n"
+        "  | .isolate e =>\n"
+        "    match evalExpr e with\n"
+        "    | .trapped => .ok 90\n"
+        "    | .ok v => .ok v\n"
         "  | .seq e1 e2 =>\n"
         "    match evalExpr e1 with\n"
         "    | .trapped => .trapped\n"
@@ -1806,6 +2352,16 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
         "  | .uncheckedDiv a (b + 1) => RainCore.Eval.uncheckedDivPos a (b + 1) (Nat.succ_pos b)\n"
         "  | .netRead fd => RainCore.Eval.netRead fd\n"
         "  | .handleNet e => RainCore.Eval.handleNet e (evalExpr e) (evalExpr_sound e)\n"
+        "  | .isolate e => by\n"
+        "    have h1 := evalExpr_sound e\n"
+        "    simp only [evalExpr]\n"
+        "    split\n"
+        "    · rename_i heq\n"
+        "      rw [heq] at h1\n"
+        "      exact RainCore.Eval.isolateTrap e h1\n"
+        "    · rename_i v heq\n"
+        "      rw [heq] at h1\n"
+        "      exact RainCore.Eval.isolateOk e v h1\n"
         "  | .seq e1 e2 => by\n"
         "    have h1 := evalExpr_sound e1\n"
         "    simp only [evalExpr]\n"
@@ -1835,8 +2391,8 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
         if lr.returncode != 0:
             raise AssertionError(f"Lean oracle driver failed: {lr.stdout}\n{lr.stderr}")
         lean_rows = [ln.strip().split("|", 1) for ln in lr.stdout.strip().splitlines() if ln.strip()]
-        if len(lean_rows) != 200:
-            raise AssertionError(f"Expected 200 Lean verdicts, got {len(lean_rows)}")
+        if len(lean_rows) != 250:
+            raise AssertionError(f"Expected 250 Lean verdicts, got {len(lean_rows)}")
         accepts = 0
         rejects = 0
         dyn_checked = 0
@@ -1876,7 +2432,7 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
             else:
                 rejects += 1
     print(
-        f"PASS [v0.2d Lean 4 differential oracle] 200/200 static ({accepts} accept, {rejects} reject) + "
+        f"PASS [v0.3c Lean 4 differential oracle] 250/250 static ({accepts} accept, {rejects} reject, incl. isolate) + "
         f"{dyn_checked} dynamic ({dyn_trapped} trap) runs matched kernel-proved RainCore.Eval"
     )
 
@@ -1987,44 +2543,526 @@ def check_lru_cache_eviction() -> None:
         shutil.rmtree(lru_dir, ignore_errors=True)
 
 
+def strip_c_line_literals(line: str) -> str:
+    out: List[str] = []
+    i = 0
+    n = len(line)
+    in_str = False
+    in_chr = False
+    while i < n:
+        c = line[i]
+        if in_str:
+            if c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if in_chr:
+            if c == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if c == "'":
+                in_chr = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append('""')
+            i += 1
+            continue
+        if c == "'":
+            in_chr = True
+            out.append("''")
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def check_v03_adversarial_regressions(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    rainc = next((cache_dir / "toolchain").glob("rainc-*"))
+    if str(REPO_ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+    from rain import build_rain_target, ensure_rainc
+
+    wide_wire = "\n".join(
+        ["wire(le) struct W0 { a: i64, b: i64 }"]
+        + [f"wire(le) struct W{k} {{ x: W{k - 1}, y: W{k - 1} }}" for k in range(1, 18)]
+    )
+    deep_sum = " + ".join(["1"] * 200)
+    reject_cases: List[Tuple[str, str, str]] = [
+        (
+            "c1_retry_in_isolate",
+            "module T\nfn f() -> Int {\n    with cown c = 0 {\n        when (read c) {\n            let _r = isolate { retry\n yield 1 }\n        }\n    }\n    return 0\n}\n",
+            "R608",
+        ),
+        (
+            "c2_freeze_outer_arena_in_isolate",
+            "module T\nvalue struct Node { v: Int }\nfn f() -> Result(Int, Int) {\n    var a = try arena_new(Node, 8)\n    let _r = isolate {\n        var fa = freeze(take a)\n        frozen_free(take fa)\n        yield 1\n    }\n    return ok(0)\n}\n",
+            "R608",
+        ),
+        (
+            "c3a_expect_with_live_linear",
+            "module T\ntest \"leak on expect\" {\n    match buf_new(16) {\n        ok(b0) => {\n            var b = b0\n            expect(false)\n            buf_free(take b)\n        }\n        err(_) => {}\n    }\n}\n",
+            "R201",
+        ),
+        (
+            "c3b_pending_linear_temp_across_panic",
+            "module T\nlinear struct Tok { v: Int }\nfn mk() -> Tok { return Tok { v: 1 } }\nfn boom() -> Int with Panic { panic(1) }\nfn eat(t: take Tok, x: Int) -> Int { let Tok { v: v0 } = t\n return v0 +% x }\nfn bad() -> Int with Panic { return eat(mk(), boom()) }\n",
+            "R201",
+        ),
+        (
+            "c6a_cyclic_wire_struct",
+            "module T\nwire(le) struct Loop { a: u8, next: Loop }\nfn main() -> Int { return 0 }\n",
+            "R311",
+        ),
+        (
+            "c6b_empty_wire_struct",
+            "module T\nwire(be) struct Empty {}\nfn main() -> Int { return 0 }\n",
+            "R311",
+        ),
+        (
+            "c6c_oversized_wire_struct",
+            f"module T\n{wide_wire}\nfn main() -> Int {{ return 0 }}\n",
+            "R311",
+        ),
+        (
+            "c7_wrapping_add_not_narrowed",
+            "module T\nfn bad(b: read Bytes, i: Int) -> Int {\n    if i >= 0 and i +% 1 < bytes_len(read b) {\n        return b[i]\n    }\n    return 0\n}\n",
+            "R504",
+        ),
+        (
+            "c8a_subslice_locks_owner_clear",
+            "module T\nfn bad() -> Result(Int, Int) {\n    var b = try buf_new(16)\n    defer buf_free(take b)\n    try buf_push_byte(inout b, 7)\n    let s = b[0 .. 1]\n    buf_clear(inout b)\n    return ok(slice_len(s))\n}\n",
+            "R104",
+        ),
+        (
+            "c8b_subslice_alias_in_call",
+            "module T\nfn bad() -> Result(Int, Int) {\n    var b = try buf_new(16)\n    defer buf_free(take b)\n    try buf_push_byte(inout b, 7)\n    try buf_append_slice(inout b, b[0 .. 1])\n    return ok(buf_len(read b))\n}\n",
+            "R107",
+        ),
+        (
+            "c8c_subslice_alias_with_take",
+            "module T\nfn eat[r](b: ByteBuf, s: Slice(r)) -> Int {\n    buf_free(take b)\n    return slice_len(s)\n}\nfn bad() -> Result(Int, Int) {\n    var b = try buf_new(16)\n    try buf_push_byte(inout b, 7)\n    return ok(eat(take b, b[0 .. 1]))\n}\n",
+            "R107",
+        ),
+        (
+            "c9a_inout_slice_region_invariance",
+            "module T\nfn smuggle[r](src: Slice(r), dst: inout Slice(r)) -> Unit {\n    dst = src\n}\nfn bad() -> Result(Int, Int) {\n    var st: Slice(static) = str_slice(\"ok\")\n    var b = try buf_new(8)\n    defer buf_free(take b)\n    try buf_push_byte(inout b, 65)\n    let local_s = b[0 .. 1]\n    smuggle(local_s, inout st)\n    return ok(slice_len(st))\n}\n",
+            "R108",
+        ),
+        (
+            "c9b_region_view_in_generic_type_arg",
+            "module T\nvalue struct Hold[T] { v: T }\nfn wrap[T](x: T) -> Hold(T) { return Hold { v: x } }\nfn bad() -> Result(Int, Int) {\n    var b = try buf_new(8)\n    defer buf_free(take b)\n    try buf_push_byte(inout b, 1)\n    let s = b[0 .. 1]\n    let _h = wrap(s)\n    return ok(0)\n}\n",
+            "R303",
+        ),
+        (
+            "c10_var_reassign_clears_len_fact",
+            "module T\nfn bad() -> Int {\n    var s: Bytes = \"abc\"\n    if bytes_len(read s) > 0 {\n        s = \"\"\n        return s[0]\n    }\n    return 0\n}\n",
+            "R504",
+        ),
+        (
+            "c11a_linear_field_projection_move",
+            "module T\nlinear struct Holder { b: ByteBuf }\nfn bad(h: take Holder) -> ByteBuf {\n    return h.b\n}\n",
+            "R202",
+        ),
+        (
+            "c11b_outer_field_inout_in_isolate",
+            "module T\nvalue struct PairI { a: Int, b: Int }\nfn inc(x: inout Int) -> Unit { x +%= 1 }\nfn bad() -> Int {\n    var p = PairI { a: 1, b: 2 }\n    let _r = isolate {\n        inc(inout p.a)\n        yield 0\n    }\n    return p.a\n}\n",
+            "R608",
+        ),
+        (
+            "r4_wrong_generic_type_arity",
+            "module T\nvalue struct Hold[T] { v: T }\nfn bad(h: Hold(Int, Bool)) -> Int { return 0 }\n",
+            "R303",
+        ),
+        (
+            "n1_handle_panic_forbidden",
+            "module T\nfn bad() -> Int {\n    handle Panic with OsStdio {\n        panic(1)\n    }\n    return 0\n}\n",
+            "R501",
+        ),
+        (
+            "r6_deep_binary_expr_no_crash",
+            f"module T\nfn bad() -> Int {{ return {deep_sum} }}\n",
+            "R003",
+        ),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="rain-v03-adv-") as tmpd:
+        td = pathlib.Path(tmpd)
+        for cname, src, want_code in reject_cases:
+            fp = td / f"{cname}.rain"
+            fp.write_text(src)
+            cr = subprocess.run([str(rainc), "check", "--json", str(fp)], text=True, capture_output=True)
+            payload = json.loads(cr.stdout)
+            codes = [d["code"] for d in payload.get("diagnostics", [])]
+            if cr.returncode == 0 or payload.get("ok") or want_code not in codes:
+                raise AssertionError(f"Adversarial case {cname} expected {want_code}, got rc={cr.returncode} payload={payload}")
+
+        combo = td / "combo_runtime.rain"
+        combo.write_text(
+            "module ComboRuntime\n"
+            "linear struct Guard[T] { v: T }\n"
+            "value struct PairI { a: Int, b: Int }\n"
+            "fn close_guard[T](g: take Guard(T)) -> Unit {\n"
+            "    let Guard { v: _ } = g\n"
+            "}\n"
+            "fn id[T](x: T) -> T { return x }\n"
+            "fn id__Int(x: Int) -> Int { return x +% 100 }\n"
+            "fn slice_pair[r, T](s: Slice(r), v: T) -> Int {\n"
+            "    let _keep = v\n"
+            "    return slice_len(s)\n"
+            "}\n"
+            "fn bump(x: inout Int) -> Unit { x +%= 5 }\n"
+            "fn trap_generic(k: Int) -> Int with Panic {\n"
+            "    let g1 = Guard { v: k }\n"
+            "    defer close_guard(take g1)\n"
+            "    with g2 = (Guard { v: true }) {\n"
+            "        if k >= 0 { panic(k +% 1) }\n"
+            "        return 0\n"
+            "    } close close_guard(take g2)\n"
+            "}\n"
+            "fn run_combo() -> Result(Int, Int) {\n"
+            "    var xs = try list_new(Result(Int, Int), 4)\n"
+            "    defer list_free(take xs)\n"
+            "    try list_push(inout xs, ok(11))\n"
+            "    try list_push(inout xs, err(4))\n"
+            "    var v0 = 0\n"
+            "    var v1 = 0\n"
+            "    if list_len(read xs) > 1 {\n"
+            "        v0 = unwrap_or(xs[0], 0)\n"
+            "        v1 = unwrap_err_or(xs[1], 0)\n"
+            "    }\n"
+            "    var ps = try list_new(PairI, 2)\n"
+            "    defer list_free(take ps)\n"
+            "    try list_push(inout ps, PairI { a: 10, b: 20 })\n"
+            "    var pa = 0\n"
+            "    if list_len(read ps) > 0 {\n"
+            "        bump(inout ps[0].a)\n"
+            "    }\n"
+            "    if list_len(read ps) > 0 {\n"
+            "        pa = ps[0].a\n"
+            "    }\n"
+            "    var i = 0\n"
+            "    var traps = 0\n"
+            "    while i < 25 {\n"
+            "        let r = isolate { yield trap_generic(i) }\n"
+            "        traps +%= unwrap_err_or(r, 0)\n"
+            "        i = i + 1\n"
+            "    }\n"
+            "    let default = id(7)\n"
+            "    let inline = id__Int(7)\n"
+            "    let register = slice_pair(str_slice(\"ABC\"), default)\n"
+            "    let oct_safe = \"\\01\"\n"
+            "    var oct_ok = 0\n"
+            "    if bytes_len(read oct_safe) > 1 {\n"
+            "        oct_ok = bytes_len(read oct_safe) * 100 +% oct_safe[0] * 10 +% oct_safe[1]\n"
+            "    }\n"
+            "    return ok(v0 +% v1 +% pa +% traps +% default +% inline +% register +% oct_ok)\n"
+            "}\n"
+            "test \"quote \\\" and slash \\\\ in name\" {\n"
+            "    expect_eq(try run_combo(), 721)\n"
+            "}\n"
+        )
+        tc = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", str(combo)], env=env)
+        if tc.returncode != 0:
+            raise AssertionError(f"combo_runtime test failed: {tc.stdout} {tc.stderr}")
+        tpay = json.loads(tc.stdout)
+        if not tpay["ok"] or tpay["passed"] != 1 or '"quote ' not in tc.stdout:
+            raise AssertionError(f"unexpected combo_runtime JSON: {tpay}")
+
+        mm_dir = td / "mm_iso"
+        mm_dir.mkdir()
+        (mm_dir / "helper_mod.rain").write_text(
+            "module HelperMod\n"
+            "pub value struct GenBox[T] { item: T }\n"
+            "pub fn box_it[T](x: T) -> GenBox(T) {\n"
+            "    return GenBox { item: x }\n"
+            "}\n"
+            "pub fn remote_trap_and_log(flag: Bool) -> Int with Stdio, Panic {\n"
+            "    let msg = \"ok\"\n"
+            "    _ = stdio_write(read msg)\n"
+            "    if flag {\n"
+            "        panic(42)\n"
+            "    }\n"
+            "    return 9\n"
+            "}\n"
+            "pub fn sync_op() -> Int {\n"
+            "    with cown c = 1 {\n"
+            "        return when (read c) { yield c }\n"
+            "    }\n"
+            "}\n"
+            "pub fn par_op() -> Int {\n"
+            "    var x = 0\n"
+            "    scope {\n"
+            "        spawn [var x] { x = 3 }\n"
+            "    }\n"
+            "    return x\n"
+            "}\n"
+        )
+        app_ok = mm_dir / "main_mod.rain"
+        app_ok.write_text(
+            "module MainMod\n"
+            "import HelperMod\n"
+            "fn main() -> Int {\n"
+            "    let b = HelperMod.box_it(100)\n"
+            "    handle Stdio with MockStdio {\n"
+            "        let r1 = isolate { yield HelperMod.remote_trap_and_log(true) }\n"
+            "        let r2 = isolate { yield HelperMod.remote_trap_and_log(false) }\n"
+            "        print_int(b.item +% unwrap_err_or(r1, 0) +% unwrap_or(r2, 0) +% stdio_mock_len())\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        rmm = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(app_ok)], env=env)
+        if rmm.returncode != 0 or rmm.stdout.strip() != "155":
+            raise AssertionError(f"multi-module isolate/handle/generic failed: rc={rmm.returncode} out={rmm.stdout!r} err={rmm.stderr!r}")
+
+        bad_sync = mm_dir / "bad_sync.rain"
+        bad_sync.write_text(
+            "module BadSync\n"
+            "import HelperMod\n"
+            "fn main() -> Int {\n"
+            "    with cown a = 0 {\n"
+            "        when (inout a) {\n"
+            "            a = HelperMod.sync_op()\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        bs_r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_sync)], env=env)
+        if bs_r.returncode == 0 or "R606" not in bs_r.stdout:
+            raise AssertionError(f"expected cross-module .raini CownSync R606 rejection: {bs_r.stdout} {bs_r.stderr}")
+
+        bad_par = mm_dir / "bad_par.rain"
+        bad_par.write_text(
+            "module BadPar\n"
+            "import HelperMod\n"
+            "fn main() -> Int {\n"
+            "    let _r = isolate { yield HelperMod.par_op() }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        bp_r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_par)], env=env)
+        if bp_r.returncode == 0 or "R608" not in bp_r.stdout:
+            raise AssertionError(f"expected cross-module .raini TaskScope R608 rejection: {bp_r.stdout} {bp_r.stderr}")
+
+        ffi_adv = td / "ffi_adv"
+        shutil.copytree(REPO_ROOT / "examples" / "ffi_demo", ffi_adv)
+        (ffi_adv / "app.rain").write_text(
+            (ffi_adv / "app.rain").read_text().replace(
+                "extern fn rain_native_popcount(x: Int) -> Int with Ffi",
+                "extern fn rain_native_popcount(x: Int) -> Int with Ffi\nextern fn _unlisted_under(xs: read List(Int)) -> Int with Ffi",
+            )
+        )
+        ffi_ur = run_cmd([sys.executable, str(RAIN_CLI), "build", str(ffi_adv / "app.rain")], env=env)
+        if ffi_ur.returncode == 0 or "_unlisted_under" not in ffi_ur.stderr:
+            raise AssertionError(f"expected leading-underscore parameterized extern fn rejection: {ffi_ur.stderr}")
+
+        vfs_f = td / "vfs_fifo_and_prefix.rain"
+        vfs_f.write_text(
+            "module VfsFifoPrefix\n"
+            "value struct Gate { ready: Int }\n"
+            "fn srv(g: Cown(Gate)) -> Result(Int, Int) with Net {\n"
+            "    let l = try tcp_listen(9199)\n"
+            "    defer tcp_close_listener(take l)\n"
+            "    when (inout g) { g.ready = 1 }\n"
+            "    let c = try tcp_accept(read l)\n"
+            "    defer tcp_close_stream(take c)\n"
+            "    var acc = 0\n"
+            "    var reading = true\n"
+            "    while reading {\n"
+            "        let ch = try tcp_recv(read c)\n"
+            "        let n = bytes_len(read ch)\n"
+            "        if n == 0 {\n"
+            "            reading = false\n"
+            "        } else {\n"
+            "            var i = 0\n"
+            "            while i < n {\n"
+            "                acc = acc *% 10 +% ch[i]\n"
+            "                i = i + 1\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    return ok(acc)\n"
+            "}\n"
+            "fn cli(g: Cown(Gate)) -> Result(Int, Int) with Net {\n"
+            "    when (read g) { if g.ready == 0 { retry } }\n"
+            "    let c = try tcp_connect_local(9199)\n"
+            "    defer tcp_close_stream(take c)\n"
+            "    let a = \"A\"\n"
+            "    let b = \"B\"\n"
+            "    let d = \"C\"\n"
+            "    _ = try tcp_send(read c, read a)\n"
+            "    _ = try tcp_send(read c, read b)\n"
+            "    _ = try tcp_send(read c, read d)\n"
+            "    return ok(1)\n"
+            "}\n"
+            "fn main() -> Int {\n"
+            "    let p = \"/sim/prefix.wal\"\n"
+            "    let long_d = \"DURABLE_16_BYTES\"\n"
+            "    let short_u = \"SHORT\"\n"
+            "    var plen = 0\n"
+            "    handle Files with OsFiles {\n"
+            "        _ = file_write(read p, read long_d)\n"
+            "        _ = file_sync(read p)\n"
+            "        _ = file_write(read p, read short_u)\n"
+            "        sim_crash_recover()\n"
+            "        match file_read(read p) {\n"
+            "            ok(got) => { plen = bytes_len(read got) }\n"
+            "            err(_) => { plen = -1 }\n"
+            "        }\n"
+            "    }\n"
+            "    var got_fifo = 0\n"
+            "    with cown g = (Gate { ready: 0 }) {\n"
+            "        handle Net with Blocking {\n"
+            "            scope {\n"
+            "                spawn [g, var got_fifo] { got_fifo = unwrap_or(srv(g), -1) }\n"
+            "                spawn [g] { _ = cli(g) }\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    print_int(plen *% 10000 +% got_fifo)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        vfs_exe = build_rain_target(ensure_rainc(cache_dir, True), cache_dir, vfs_f, "bin", False, True, sim=True)
+        vr = subprocess.run(
+            [str(vfs_exe)],
+            text=True,
+            capture_output=True,
+            env={**os.environ, "RAIN_SIM_SEED": "0x42", "RAIN_SIM_FAULTS": "crash", "RAIN_SIM_RATE": "100"},
+            timeout=10,
+        )
+        if vr.returncode != 0 or vr.stdout.strip() != "167227":
+            raise AssertionError(f"VFS durable prefix + virtual TCP FIFO check failed: rc={vr.returncode} out={vr.stdout!r} err={vr.stderr!r}")
+
+        d_old = td / "d_old.rain"
+        d_new = td / "d_new.rain"
+        d_old.write_text(
+            "module W\n"
+            "pub wire(le) struct Hdr { tag: u16 }\n"
+            "pub enum Opt[T] { None, Some(T) }\n"
+            "pub fn parse[r](s: Slice(r), xs: read List(Int)) -> Int { return slice_len(s) +% list_len(read xs) }\n"
+        )
+        d_new.write_text(
+            "module W\n"
+            "pub wire(be) struct Hdr { tag: u16 }\n"
+            "pub enum Opt[T] { None }\n"
+            "pub fn parse[r](s: Slice(r), xs: read List(Int)) -> Int with Files, Panic { return slice_len(s) }\n"
+        )
+        dr = json.loads(run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(d_old), str(d_new)], env=env).stdout)
+        if not dr["breaking"] or not dr["capability_escalation"] or dr["pub_structs"]["changed"] != ["Hdr"] or dr["pub_enums"]["changed"] != ["Opt"]:
+            raise AssertionError(f"rain diff missed wire(le/be), generic enum, or Slice(r)/List(Int) effect escalation: {dr}")
+
+        fmt_in = td / "inline_cmt_paren.rain"
+        fmt_in.write_text("module F\nfn f(a: Int, // inline arg note\nb: Int) -> Int {\n    return - -1 +% a +% b\n}\n")
+        f1 = run_cmd([sys.executable, str(RAIN_CLI), "format", str(fmt_in)], env=env)
+        if f1.returncode != 0 or "--1" in f1.stdout:
+            raise AssertionError(f"rain format corrupted paren comment or double unary minus: {f1.stdout!r} {f1.stderr!r}")
+        fmt_in.write_text(f1.stdout)
+        f2 = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(fmt_in)], env=env)
+        c_chk = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(fmt_in)], env=env)
+        if f2.returncode != 0 or c_chk.returncode != 0 or not json.loads(c_chk.stdout).get("ok"):
+            raise AssertionError(f"formatted paren-comment file not idempotent or invalid Rain: {fmt_in.read_text()!r}")
+
+    print(
+        f"PASS [v0.3 adversarial regressions] {len(reject_cases)} static exploit blocks + "
+        "multi-module isolate/handle/generics/.raini + runtime leak audit + VFS/TCP FIFO + diff/format"
+    )
+
+
 def audit_tiger_style() -> None:
     src_dir = REPO_ROOT / "src"
     col_violations: List[str] = []
     fn_violations: List[str] = []
+    compound_asserts: List[str] = []
     fn_count = 0
     assert_count = 0
+    col_targets = (
+        sorted(src_dir.glob("*.[ch]"))
+        + sorted((REPO_ROOT / "grammar").glob("*.[cy]"))
+        + sorted((REPO_ROOT / "grammar").glob("*.py"))
+        + sorted((REPO_ROOT / "tools").glob("*.py"))
+        + sorted((REPO_ROOT / "formal").glob("*.py"))
+    )
+    for p in col_targets:
+        rel = p.relative_to(REPO_ROOT).as_posix()
+        for idx, line in enumerate(p.read_text().splitlines(), 1):
+            if len(line) > 100:
+                col_violations.append(f"{rel}:{idx}: length {len(line)} > 100")
+
     for p in sorted(src_dir.glob("*.[ch]")):
         rel = p.relative_to(REPO_ROOT).as_posix()
         lines = p.read_text().splitlines()
         for idx, line in enumerate(lines, 1):
-            if len(line) > 100:
-                col_violations.append(f"{rel}:{idx}: length {len(line)} > 100")
-            if "assert(" in line or "_Static_assert(" in line:
+            clean = strip_c_line_literals(line)
+            if "assert(" in clean or "_Static_assert(" in clean:
                 assert_count += 1
+            if "assert(" in clean and "&&" in clean:
+                compound_asserts.append(f"{rel}:{idx}: compound assert&& forbidden")
         if p.suffix != ".c":
             continue
         depth = 0
         fn_start = 0
         fn_header = ""
         in_fn = False
+        sig_start = 0
+        sig_buf = ""
         for idx, line in enumerate(lines, 1):
-            stripped = line.strip()
-            if depth == 0 and "{" in line and ")" in line and not stripped.startswith(("typedef", "struct", "enum", "static const")):
-                in_fn = True
-                fn_start = idx
-                fn_header = stripped
-                fn_count += 1
-            depth += line.count("{") - line.count("}")
+            clean = strip_c_line_literals(line)
+            stripped = clean.strip()
+            if depth == 0 and not in_fn:
+                if not stripped or stripped.startswith("#"):
+                    sig_start = 0
+                    sig_buf = ""
+                else:
+                    if sig_start == 0:
+                        sig_start = idx
+                    sig_buf = (sig_buf + " " + stripped).strip()
+                    if "{" in clean:
+                        head = sig_buf.split("{", 1)[0].strip()
+                        is_type_decl = head.startswith(("typedef", "struct", "enum", "union"))
+                        if ")" in head and "=" not in head and not is_type_decl:
+                            in_fn = True
+                            fn_start = sig_start
+                            fn_header = head
+                            fn_count += 1
+                    if ";" in clean or "{" in clean:
+                        sig_start = 0
+                        sig_buf = ""
+            depth += clean.count("{") - clean.count("}")
             if in_fn and depth == 0:
                 length = idx - fn_start + 1
                 if length > 70:
                     fn_violations.append(f"{rel}:{fn_start}: {length} lines > 70 ({fn_header})")
                 in_fn = False
-    if col_violations or fn_violations:
-        raise AssertionError("Rain TigerStyle lint failed:\n" + "\n".join(col_violations + fn_violations))
+                sig_start = 0
+                sig_buf = ""
+
+    rain_targets = sorted((REPO_ROOT / "examples").rglob("*.rain")) + [REPO_ROOT / "stage1" / "rainc1.rain"]
+    fmt_violations: List[str] = []
+    for rf in rain_targets:
+        rrel = rf.relative_to(REPO_ROOT).as_posix()
+        fr = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", "--forbid-comments", rrel])
+        if fr.returncode != 0:
+            fmt_violations.append(f"{rrel}: not canonically formatted or contains comments")
+
+    all_errs = col_violations + fn_violations + compound_asserts + fmt_violations
+    if all_errs:
+        raise AssertionError("Rain TigerStyle lint failed:\n" + "\n".join(all_errs))
     if assert_count < 25:
         raise AssertionError(f"Expected >= 25 assertions in src/, found {assert_count}")
-    print(f"PASS [Rain TigerStyle lint] {fn_count} C functions all <= 70 lines, all lines <= 100 cols, {assert_count} assertions")
+    print(
+        f"PASS [Rain TigerStyle lint] {fn_count} C functions all <= 70 lines, "
+        f"all src/grammar/tools/formal lines <= 100 cols, {assert_count} paired/static assertions, "
+        f"{len(rain_targets)} .rain files formatted"
+    )
 
 
 def main() -> int:
@@ -2040,7 +3078,7 @@ def main() -> int:
     if f.returncode != 0:
         sys.stderr.write(f.stdout + f.stderr)
         return 1
-    print("PASS [formal Lean 4] 17/17 locked theorems + tamper checks")
+    print(f.stdout.strip())
 
     tla = run_cmd([sys.executable, "formal/tla/check_tla.py"])
     if tla.returncode != 0:
@@ -2055,6 +3093,7 @@ def main() -> int:
         check_multi_module_and_tests(cache_dir)
         check_ffi_security_gates(cache_dir)
         check_agent_tooling(cache_dir)
+        check_v03_adversarial_regressions(cache_dir)
         check_deterministic_sim(cache_dir)
         check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)
@@ -2071,7 +3110,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1–6 (RAIN v0.2) CHECKS PASSED")
+    print("\nALL PHASE 1–7 (RAIN v0.3) CHECKS PASSED")
     return 0
 
 

@@ -19,22 +19,21 @@ SRC_FILES = [
     REPO_ROOT / "src" / "region.c",
     REPO_ROOT / "src" / "lex.c",
     REPO_ROOT / "src" / "parse.c",
+    REPO_ROOT / "src" / "mono.c",
     REPO_ROOT / "src" / "builtins.c",
     REPO_ROOT / "src" / "builtins_sys.c",
     REPO_ROOT / "src" / "interval.c",
     REPO_ROOT / "src" / "check_v02.c",
     REPO_ROOT / "src" / "check.c",
     REPO_ROOT / "src" / "emit_rt.c",
+    REPO_ROOT / "src" / "emit_sim.c",
     REPO_ROOT / "src" / "emit_cap.c",
     REPO_ROOT / "src" / "emit_sys.c",
     REPO_ROOT / "src" / "emit_c.c",
     REPO_ROOT / "src" / "main.c",
 ]
 IMPORT_RE = re.compile(r"^\s*import\s+([A-Z][A-Za-z0-9_]*)\s*$", re.MULTILINE)
-FFI_EXTERN_RE = re.compile(
-    r"^\s*(?:pub\s+)?extern\s+fn\s+([a-z][A-Za-z0-9_]*)\s*\([^)]*\)\s*->\s*[^\n]*\bwith\b[^\n]*\bFfi\b",
-    re.MULTILINE,
-)
+FFI_TOK_RE = re.compile(r'"(?:\\.|[^"\\])*"|->|[A-Za-z_][A-Za-z0-9_]*|[()\[\]{},]')
 
 
 def cache_root() -> pathlib.Path:
@@ -61,7 +60,9 @@ def hash_parts(parts: List[bytes]) -> str:
 
 def enforce_lru(root: pathlib.Path, pinned: Set[str]) -> None:
     meta_path = root / "lru.json"
-    meta: Dict[str, Dict[str, int]] = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+    meta: Dict[str, Dict[str, int]] = (
+        json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+    )
     tick = max((v["tick"] for v in meta.values()), default=0)
     for rel in pinned:
         p = root / rel
@@ -97,15 +98,30 @@ def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
     tc_dir = root / "toolchain"
     tc_dir.mkdir(parents=True, exist_ok=True)
     cc = find_cc()
-    key = hash_parts([cc.encode(), b"san" if sanitize else b"std"] + [p.read_bytes() for p in SRC_FILES])
+    key = hash_parts(
+        [cc.encode(), b"san" if sanitize else b"std"]
+        + [p.read_bytes() for p in SRC_FILES]
+    )
     bin_path = tc_dir / f"rainc-{key[:16]}"
     if not bin_path.is_file():
         tmp = bin_path.with_suffix(f".{os.getpid()}.tmp")
         flags = ["-std=c17", "-O2", "-Wall", "-Wextra", "-Werror"]
         if sanitize:
-            flags = ["-std=c17", "-O1", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror"]
+            flags = [
+                "-std=c17",
+                "-O1",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+            ]
         c_srcs = [str(p) for p in SRC_FILES if p.suffix == ".c"]
-        res = subprocess.run([cc] + flags + c_srcs + ["-o", str(tmp)], text=True, capture_output=True)
+        res = subprocess.run(
+            [cc] + flags + c_srcs + ["-o", str(tmp)],
+            text=True,
+            capture_output=True,
+        )
         if res.returncode != 0:
             sys.stderr.write(res.stderr)
             raise SystemExit(1)
@@ -130,7 +146,7 @@ def strip_line_comments(text: str) -> str:
             continue
         if in_str:
             if c == "\\" and i + 1 < n:
-                out.append(text[i:i + 2])
+                out.append(text[i : i + 2])
                 i += 2
                 continue
             if c == '"':
@@ -140,7 +156,7 @@ def strip_line_comments(text: str) -> str:
             continue
         if in_chr:
             if c == "\\" and i + 1 < n:
-                out.append(text[i:i + 2])
+                out.append(text[i : i + 2])
                 i += 2
                 continue
             if c == "'":
@@ -167,6 +183,54 @@ def strip_line_comments(text: str) -> str:
     return "".join(out)
 
 
+def scan_ffi_externs(text: str) -> List[str]:
+    toks = FFI_TOK_RE.findall(strip_line_comments(text))
+    out: List[str] = []
+    i = 0
+    n = len(toks)
+    while i < n:
+        if toks[i] == "extern" and i + 2 < n and toks[i + 1] == "fn":
+            fname = toks[i + 2]
+            i += 3
+            if i < n and toks[i] == "[":
+                d = 1
+                i += 1
+                while i < n and d > 0:
+                    d += 1 if toks[i] == "[" else (-1 if toks[i] == "]" else 0)
+                    i += 1
+            if i < n and toks[i] == "(":
+                d = 1
+                i += 1
+                while i < n and d > 0:
+                    d += 1 if toks[i] == "(" else (-1 if toks[i] == ")" else 0)
+                    i += 1
+            if i < n and toks[i] == "->":
+                i += 1
+                if i < n:
+                    i += 1
+                    if i < n and toks[i] == "(":
+                        d = 1
+                        i += 1
+                        while i < n and d > 0:
+                            d += 1 if toks[i] == "(" else (-1 if toks[i] == ")" else 0)
+                            i += 1
+            if i < n and toks[i] == "with":
+                i += 1
+                effs: List[str] = []
+                while i < n and re.match(r"^[A-Za-z_]", toks[i]):
+                    effs.append(toks[i])
+                    i += 1
+                    if i < n and toks[i] == ",":
+                        i += 1
+                    else:
+                        break
+                if "Ffi" in effs and fname not in out:
+                    out.append(fname)
+            continue
+        i += 1
+    return out
+
+
 def parse_imports(src_path: pathlib.Path) -> List[str]:
     return IMPORT_RE.findall(strip_line_comments(src_path.read_text()))
 
@@ -182,7 +246,9 @@ def resolve_module_path(base_dir: pathlib.Path, mod_name: str) -> pathlib.Path:
     return cand_snake
 
 
-def collect_module_order(entry: pathlib.Path) -> Tuple[List[pathlib.Path], Dict[pathlib.Path, List[pathlib.Path]]]:
+def collect_module_order(
+    entry: pathlib.Path,
+) -> Tuple[List[pathlib.Path], Dict[pathlib.Path, List[pathlib.Path]]]:
     base_dir = entry.resolve().parent
     visited: Set[pathlib.Path] = set()
     active: Set[pathlib.Path] = set()
@@ -290,7 +356,15 @@ def build_module_obj(
             sys.stderr.write(eres.stderr)
             sys.stdout.write(eres.stdout)
             raise SystemExit(eres.returncode)
-        extra = ["-flto=thin"] if release else (["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sanitize else [])
+        extra = (
+            ["-flto=thin"]
+            if release
+            else (
+                ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+                if sanitize
+                else []
+            )
+        )
         if sim:
             extra = extra + ["-DRAIN_SIM_MODE"]
         cres = subprocess.run(
@@ -322,7 +396,7 @@ def build_module_obj(
 def collect_ffi_symbols(mods: List[pathlib.Path]) -> List[str]:
     syms: List[str] = []
     for mp in mods:
-        for name in FFI_EXTERN_RE.findall(strip_line_comments(mp.read_text())):
+        for name in scan_ffi_externs(mp.read_text()):
             if name not in syms:
                 syms.append(name)
     return syms
@@ -384,14 +458,31 @@ def resolve_ffi_archives(
         if rel_arc:
             archives.append(target)
             continue
-        akey = hash_parts([cc.encode(), opt.encode(), b"san" if sanitize else b"std", got_sha.encode()])
+        akey = hash_parts(
+            [
+                cc.encode(),
+                opt.encode(),
+                b"san" if sanitize else b"std",
+                got_sha.encode(),
+            ]
+        )
         arc_path = ffi_dir / f"{name}-{akey[:16]}.a"
         if not arc_path.is_file():
             o_tmp = ffi_dir / f"{name}-{akey[:16]}.{os.getpid()}.o"
             a_tmp = ffi_dir / f"{name}-{akey[:16]}.{os.getpid()}.a"
-            extra = ["-flto=thin"] if release else (["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sanitize else [])
+            extra = (
+                ["-flto=thin"]
+                if release
+                else (
+                    ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+                    if sanitize
+                    else []
+                )
+            )
             cres = subprocess.run(
-                [cc, "-std=c17", "-Wall", "-Wextra", "-Werror", opt] + extra + ["-c", str(target), "-o", str(o_tmp)],
+                [cc, "-std=c17", "-Wall", "-Wextra", "-Werror", opt]
+                + extra
+                + ["-c", str(target), "-o", str(o_tmp)],
                 text=True,
                 capture_output=True,
             )
@@ -399,7 +490,11 @@ def resolve_ffi_archives(
                 o_tmp.unlink(missing_ok=True)
                 sys.stderr.write(cres.stderr)
                 raise SystemExit(1)
-            ares = subprocess.run(["ar", "rcs", str(a_tmp), str(o_tmp)], text=True, capture_output=True)
+            ares = subprocess.run(
+                ["ar", "rcs", str(a_tmp), str(o_tmp)],
+                text=True,
+                capture_output=True,
+            )
             o_tmp.unlink(missing_ok=True)
             if ares.returncode != 0:
                 a_tmp.unlink(missing_ok=True)
@@ -479,9 +574,17 @@ def build_rain_target(
     bin_path = bins_dir / link_key[:24]
     if not bin_path.is_file():
         b_tmp = bins_dir / f"{link_key[:24]}.{os.getpid()}.bin"
-        extra = ["-flto=thin"] if release else (["-fsanitize=address,undefined"] if sanitize else [])
+        extra = (
+            ["-flto=thin"]
+            if release
+            else (["-fsanitize=address,undefined"] if sanitize else [])
+        )
         lres = subprocess.run(
-            [find_cc(), "-pthread"] + extra + [str(o) for o in objs] + [str(a) for a in ffi_archives] + ["-o", str(b_tmp)],
+            [find_cc(), "-pthread"]
+            + extra
+            + [str(o) for o in objs]
+            + [str(a) for a in ffi_archives]
+            + ["-o", str(b_tmp)],
             text=True,
             capture_output=True,
         )
@@ -492,7 +595,8 @@ def build_rain_target(
     pinned.add(f"bins/{bin_path.name}")
     enforce_lru(root, pinned)
     if os.environ.get("RAIN_CACHE_STATS") == "1":
-        sys.stderr.write(json.dumps({"obj_hits": hits, "obj_misses": misses, "modules": len(order)}) + "\n")
+        stats = {"obj_hits": hits, "obj_misses": misses, "modules": len(order)}
+        sys.stderr.write(json.dumps(stats) + "\n")
     return bin_path
 
 
@@ -527,7 +631,8 @@ def main() -> int:
     args = sys.argv[1:]
     if not args:
         print(
-            "usage: rain check|build|run|test|sim|format|diff|mcp [--json] [--release] [--sanitize] [--ffi MANIFEST] FILE [-o OUT]",
+            "usage: rain check|build|run|test|sim|format|diff|mcp "
+            "[--json] [--release] [--sanitize] [--ffi MANIFEST] FILE [-o OUT]",
             file=sys.stderr,
         )
         return 2
@@ -625,7 +730,10 @@ def main() -> int:
             try:
                 payload = json.loads(res.stdout)
                 status = "PASS" if payload["ok"] else "FAIL"
-                print(f"{status} {payload['module']}: {payload['passed']} passed, {payload['failed']} failed")
+                print(
+                    f"{status} {payload['module']}: "
+                    f"{payload['passed']} passed, {payload['failed']} failed"
+                )
             except json.JSONDecodeError:
                 sys.stdout.write(res.stdout)
         sys.stderr.write(res.stderr)

@@ -1,4 +1,5 @@
 #include <ctype.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,7 +8,7 @@
 static const char *g_src = NULL;
 static size_t g_pos = 0;
 static size_t g_len = 0;
-static int g_line = 1;
+static uint32_t g_line = 1u;
 
 typedef struct {
     const char *word;
@@ -42,6 +43,7 @@ static const KwEntry KEYWORDS[] = {
     {"cown", KW_COWN},
     {"retry", KW_RETRY},
     {"yield", KW_YIELD},
+    {"isolate", KW_ISOLATE},
     {"handle", KW_HANDLE},
     {"scope", KW_SCOPE},
     {"spawn", KW_SPAWN},
@@ -59,7 +61,7 @@ static const KwEntry KEYWORDS[] = {
 };
 
 static int lookup_kw(const char *s, size_t n) {
-    for (int i = 0; KEYWORDS[i].word != NULL; i++) {
+    for (size_t i = 0u; KEYWORDS[i].word != NULL; i++) {
         if (strlen(KEYWORDS[i].word) == n && memcmp(KEYWORDS[i].word, s, n) == 0) {
             return KEYWORDS[i].tok;
         }
@@ -67,171 +69,125 @@ static int lookup_kw(const char *s, size_t n) {
     return 0;
 }
 
+static int lex_punct(unsigned char c) {
+    if (c == '+' && g_pos + 2u < g_len && g_src[g_pos + 1] == '%' && g_src[g_pos + 2] == '=') {
+        g_pos += 3u;
+        return PLUS_WRAP_EQ;
+    }
+    if (c == '-' && g_pos + 2u < g_len && g_src[g_pos + 1] == '%' && g_src[g_pos + 2] == '=') {
+        g_pos += 3u;
+        return MINUS_WRAP_EQ;
+    }
+    static const struct { char a; char b; int tok; } two[] = {
+        {'-', '>', ARROW}, {'=', '>', FAT_ARROW}, {'=', '=', EQEQ}, {'!', '=', BANGEQ},
+        {'<', '=', LE}, {'>', '=', GE}, {'<', '<', SHL}, {'>', '>', SHR},
+        {'+', '=', PLUSEQ}, {'-', '=', MINUSEQ}, {'+', '%', PLUS_WRAP},
+        {'-', '%', MINUS_WRAP}, {'*', '%', STAR_WRAP}, {'.', '.', DOTDOT}
+    };
+    if (g_pos + 1u < g_len) {
+        for (size_t i = 0u; i < sizeof(two) / sizeof(two[0]); i++) {
+            if ((char)c == two[i].a && g_src[g_pos + 1] == two[i].b) {
+                g_pos += 2u;
+                return two[i].tok;
+            }
+        }
+    }
+    if (strchr("{}()[],:.=<>+-*/%&|^~", (int)c) != NULL) {
+        g_pos++;
+        return (int)c;
+    }
+    return 0;
+}
+
+static int lex_char_or_str(unsigned char c) {
+    if (c == '\'') {
+        g_pos++;
+        if (g_pos >= g_len || g_src[g_pos] == '\'' || (unsigned char)g_src[g_pos] < 0x20) {
+            return ILLEGAL;
+        }
+        if (g_src[g_pos] == '\\') {
+            g_pos++;
+            if (g_pos >= g_len) { return ILLEGAL; }
+            char ce = g_src[g_pos];
+            if (strchr("ntr\\'\"0", (int)ce) == NULL) { return ILLEGAL; }
+        }
+        g_pos++;
+        if (g_pos >= g_len || g_src[g_pos] != '\'') { return ILLEGAL; }
+        g_pos++;
+        return CHAR_LIT;
+    }
+    size_t start = g_pos++;
+    while (g_pos < g_len && g_src[g_pos] != '"') {
+        unsigned char sc = (unsigned char)g_src[g_pos];
+        if (sc == '\n' || sc == '\r' || (sc < 0x20 && sc != '\t')) {
+            fprintf(stderr, "line %u: raw control char in string\n", g_line);
+            return ILLEGAL;
+        }
+        if (sc == '\\') {
+            g_pos++;
+            if (g_pos >= g_len || strchr("ntr\\'\"0", (int)g_src[g_pos]) == NULL) {
+                return ILLEGAL;
+            }
+        }
+        g_pos++;
+    }
+    if (g_pos >= g_len || g_pos - start > 1025u) { return ILLEGAL; }
+    g_pos++;
+    return STR_LIT;
+}
+
+static int lex_num_or_ident(unsigned char c) {
+    if (isdigit(c)) {
+        int64_t val = 0;
+        while (g_pos < g_len && isdigit((unsigned char)g_src[g_pos])) {
+            int64_t sc = 0;
+            int64_t d = (int64_t)(g_src[g_pos] - '0');
+            if (__builtin_mul_overflow(val, 10, &sc) ||
+                __builtin_add_overflow(sc, d, &val)) {
+                return ILLEGAL;
+            }
+            g_pos++;
+        }
+        return INT_LIT;
+    }
+    size_t start = g_pos;
+    while (g_pos < g_len && (isalnum((unsigned char)g_src[g_pos]) || g_src[g_pos] == '_')) {
+        g_pos++;
+    }
+    size_t n = g_pos - start;
+    if (n >= 64u) { return ILLEGAL; }
+    if (n == 1u && g_src[start] == '_') { return UNDERSCORE; }
+    int kw = lookup_kw(g_src + start, n);
+    if (kw != 0) { return kw; }
+    if (isupper((unsigned char)g_src[start])) { return UPPER_IDENT; }
+    yylval.span.ptr = g_src + start;
+    yylval.span.len = n;
+    return LOWER_IDENT;
+}
+
 int yylex(void) {
     while (g_pos < g_len) {
         unsigned char c = (unsigned char)g_src[g_pos];
-        if (c == '\n') {
-            g_line++;
-            g_pos++;
-            continue;
-        }
-        if (c == ' ' || c == '\t' || c == '\r') {
-            g_pos++;
-            continue;
-        }
-        if (c == '#') {
-            fprintf(stderr, "line %d: comments are forbidden\n", g_line);
+        if (c == '\n') { g_line++; g_pos++; continue; }
+        if (c == ' ' || c == '\t' || c == '\r') { g_pos++; continue; }
+        if (c == '#' || (c == '-' && g_pos + 1u < g_len && g_src[g_pos + 1] == '-')) {
+            fprintf(stderr, "line %u: comments are forbidden\n", g_line);
             return ILLEGAL;
         }
-        if (c == '/' && g_pos + 1 < g_len && g_src[g_pos + 1] == '/') {
-            g_pos += 2;
-            while (g_pos < g_len && g_src[g_pos] != '\n') {
-                g_pos++;
-            }
+        if (c == '/' && g_pos + 1u < g_len && g_src[g_pos + 1] == '/') {
+            g_pos += 2u;
+            while (g_pos < g_len && g_src[g_pos] != '\n') { g_pos++; }
             continue;
         }
-        if (c == '/' && g_pos + 1 < g_len && g_src[g_pos + 1] == '*') {
-            fprintf(stderr, "line %d: block comments are unsupported\n", g_line);
+        if (c == '/' && g_pos + 1u < g_len && g_src[g_pos + 1] == '*') {
+            fprintf(stderr, "line %u: block comments are unsupported\n", g_line);
             return ILLEGAL;
         }
-        if (c == '-' && g_pos + 1 < g_len && g_src[g_pos + 1] == '-') {
-            fprintf(stderr, "line %d: comments are forbidden\n", g_line);
-            return ILLEGAL;
-        }
-        if (c == '+' && g_pos + 2 < g_len && g_src[g_pos + 1] == '%' && g_src[g_pos + 2] == '=') {
-            g_pos += 3;
-            return PLUS_WRAP_EQ;
-        }
-        if (c == '-' && g_pos + 2 < g_len && g_src[g_pos + 1] == '%' && g_src[g_pos + 2] == '=') {
-            g_pos += 3;
-            return MINUS_WRAP_EQ;
-        }
-        if (c == '-' && g_pos + 1 < g_len && g_src[g_pos + 1] == '>') {
-            g_pos += 2;
-            return ARROW;
-        }
-        if (c == '=' && g_pos + 1 < g_len && g_src[g_pos + 1] == '>') {
-            g_pos += 2;
-            return FAT_ARROW;
-        }
-        if (c == '=' && g_pos + 1 < g_len && g_src[g_pos + 1] == '=') {
-            g_pos += 2;
-            return EQEQ;
-        }
-        if (c == '!' && g_pos + 1 < g_len && g_src[g_pos + 1] == '=') {
-            g_pos += 2;
-            return BANGEQ;
-        }
-        if (c == '<' && g_pos + 1 < g_len && g_src[g_pos + 1] == '=') {
-            g_pos += 2;
-            return LE;
-        }
-        if (c == '>' && g_pos + 1 < g_len && g_src[g_pos + 1] == '=') {
-            g_pos += 2;
-            return GE;
-        }
-        if (c == '<' && g_pos + 1 < g_len && g_src[g_pos + 1] == '<') {
-            g_pos += 2;
-            return SHL;
-        }
-        if (c == '>' && g_pos + 1 < g_len && g_src[g_pos + 1] == '>') {
-            g_pos += 2;
-            return SHR;
-        }
-        if (c == '+' && g_pos + 1 < g_len && g_src[g_pos + 1] == '=') {
-            g_pos += 2;
-            return PLUSEQ;
-        }
-        if (c == '-' && g_pos + 1 < g_len && g_src[g_pos + 1] == '=') {
-            g_pos += 2;
-            return MINUSEQ;
-        }
-        if (c == '+' && g_pos + 1 < g_len && g_src[g_pos + 1] == '%') {
-            g_pos += 2;
-            return PLUS_WRAP;
-        }
-        if (c == '-' && g_pos + 1 < g_len && g_src[g_pos + 1] == '%') {
-            g_pos += 2;
-            return MINUS_WRAP;
-        }
-        if (c == '*' && g_pos + 1 < g_len && g_src[g_pos + 1] == '%') {
-            g_pos += 2;
-            return STAR_WRAP;
-        }
-        if (strchr("{}()[],:.=<>+-*/%&|^~", (int)c) != NULL) {
-            g_pos++;
-            return (int)c;
-        }
-        if (c == '\'') {
-            g_pos++;
-            if (g_pos >= g_len || g_src[g_pos] == '\'' || (unsigned char)g_src[g_pos] < 0x20) {
-                return ILLEGAL;
-            }
-            if (g_src[g_pos] == '\\') {
-                g_pos++;
-                if (g_pos >= g_len) { return ILLEGAL; }
-                char ce = g_src[g_pos];
-                if (ce != 'n' && ce != 't' && ce != 'r' && ce != '\\' &&
-                    ce != '\'' && ce != '"' && ce != '0') {
-                    return ILLEGAL;
-                }
-            }
-            g_pos++;
-            if (g_pos >= g_len || g_src[g_pos] != '\'') {
-                return ILLEGAL;
-            }
-            g_pos++;
-            return CHAR_LIT;
-        }
-        if (c == '"') {
-            g_pos++;
-            while (g_pos < g_len && g_src[g_pos] != '"') {
-                unsigned char sc = (unsigned char)g_src[g_pos];
-                if (sc == '\n' || sc == '\r' || (sc < 0x20 && sc != '\t')) {
-                    fprintf(stderr, "line %d: raw control char in string\n", g_line);
-                    return ILLEGAL;
-                }
-                if (sc == '\\') {
-                    g_pos++;
-                    if (g_pos >= g_len) {
-                        return ILLEGAL;
-                    }
-                    char se = g_src[g_pos];
-                    if (se != 'n' && se != 't' && se != 'r' && se != '\\' &&
-                        se != '"' && se != '\'' && se != '0') {
-                        return ILLEGAL;
-                    }
-                }
-                g_pos++;
-            }
-            if (g_pos >= g_len) {
-                return ILLEGAL;
-            }
-            g_pos++;
-            return STR_LIT;
-        }
-        if (isdigit(c)) {
-            while (g_pos < g_len && isdigit((unsigned char)g_src[g_pos])) {
-                g_pos++;
-            }
-            return INT_LIT;
-        }
-        if (isalpha(c) || c == '_') {
-            size_t start = g_pos;
-            while (g_pos < g_len && (isalnum((unsigned char)g_src[g_pos]) || g_src[g_pos] == '_')) {
-                g_pos++;
-            }
-            size_t n = g_pos - start;
-            if (n == 1 && g_src[start] == '_') {
-                return UNDERSCORE;
-            }
-            int kw = lookup_kw(g_src + start, n);
-            if (kw != 0) {
-                return kw;
-            }
-            return isupper((unsigned char)g_src[start]) ? UPPER_IDENT : LOWER_IDENT;
-        }
-        fprintf(stderr, "line %d: unexpected byte 0x%02x\n", g_line, c);
+        int pt = lex_punct(c);
+        if (pt != 0) { return pt; }
+        if (c == '\'' || c == '"') { return lex_char_or_str(c); }
+        if (isdigit(c) || isalpha(c) || c == '_') { return lex_num_or_ident(c); }
+        fprintf(stderr, "line %u: unexpected byte 0x%02x\n", g_line, c);
         return ILLEGAL;
     }
     return 0;

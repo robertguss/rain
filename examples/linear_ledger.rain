@@ -69,23 +69,18 @@ fn audit_average(acc: read Account, divisor: Int) -> Result(Int, Int) {
 fn main() -> Int {
     var alice = Account { id: 101, bal: 1000 }
     var bob = Account { id: 202, bal: 500 }
-
     let r1 = transfer(inout alice, inout bob, 300)
     let rc1 = unwrap_or(r1, Receipt { amount: 0, fee: 0 })
     print_int(rc1.amount)
     print_int(rc1.fee)
     print_int(account_bal(read alice))
     print_int(account_bal(read bob))
-
     let r2 = transfer(inout alice, inout bob, 9999)
     print_int(unwrap_err_or(r2, 0))
     print_int(account_bal(read alice))
-
     let a1 = audit_average(read alice, 10)
     print_int(unwrap_or(a1, -1))
-
     let a2 = audit_average(read bob, 0)
     print_int(unwrap_err_or(a2, 0))
-
     return 0
 }

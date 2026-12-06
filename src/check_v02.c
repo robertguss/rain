@@ -109,12 +109,18 @@ void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
+    size_t orig_cap = arena->capacity_bytes;
+    arena->capacity_bytes = orig_cap - (size_t)RAIN_ENV_SCRATCH_BYTES;
     Checker ck;
     memset(&ck, 0, sizeof(ck));
     ck.arena = arena;
+    ck.env_arena.base = arena->base + arena->capacity_bytes;
+    ck.env_arena.offset_bytes = 0u;
+    ck.env_arena.capacity_bytes = (size_t)RAIN_ENV_SCRATCH_BYTES;
     ck.prog = prog;
     ck.dl = dl;
     check_consts(&ck);
+    arena->capacity_bytes = orig_cap;
 }
 
 TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
@@ -202,6 +208,13 @@ static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
     }
     if (lhs->kind == EX_FIELD) {
         TypeRef *bt = check_lvalue_type(ck, lhs->u.field.base, env, ret_ty, effs);
+        if (strcmp(bt->name, "WireView") == 0) {
+            diag_add(ck->dl, "R104", lhs->line, lhs->col,
+                     "cannot mutate field through read-only WireView",
+                     "decode to a wire struct value or write to a ByteBuf");
+            lhs->resolved_type = &TY_UNIT;
+            return &TY_UNIT;
+        }
         const StructDef *sd = find_struct_def(ck->prog, bt->name);
         if (sd == NULL) {
             diag_add(ck->dl, "R305", lhs->line, lhs->col, "field assignment on non-struct",
@@ -211,7 +224,8 @@ static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
         }
         for (uint32_t i = 0u; i < sd->field_count; i++) {
             if (strcmp(sd->fields[i].name, lhs->u.field.field_name) == 0) {
-                lhs->resolved_type = sd->fields[i].type_ref;
+                TypeRef *ft = sd->fields[i].type_ref;
+                lhs->resolved_type = is_storage_width_type(ft) ? &TY_INT : ft;
                 return lhs->resolved_type;
             }
         }
@@ -258,6 +272,12 @@ static bool check_assign_target_access(Checker *ck, const Stmt *st, const Expr *
                  "add 'var name' to spawn [...] capture list");
         return false;
     }
+    if (ck->isolate_depth > 0u && b->scope_depth < ck->isolate_min_scope) {
+        diag_add(ck->dl, "R608", st->line, st->col,
+                 "cannot mutate outer variable inside 'isolate' block",
+                 "compute locally inside isolate and yield the result");
+        return false;
+    }
     if (ck->when_depth > 0u && b->scope_depth < ck->when_min_scope) {
         diag_add(ck->dl, "R601", st->line, st->col,
                  "cannot assign to outer variable inside when block",
@@ -280,7 +300,7 @@ static bool check_assign_target_access(Checker *ck, const Stmt *st, const Expr *
     return true;
 }
 
-static void clear_var_cown_neqs(Env *env, const char *name) {
+void clear_var_cown_neqs(Env *env, const char *name) {
     assert(env != NULL);
     assert(name != NULL);
     uint32_t out = 0u;
@@ -315,6 +335,7 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
         diag_add(ck->dl, "R202", st->line, st->col, "cannot overwrite linear field in place",
                  "destructure the struct to consume its linear field explicitly");
     }
+    st->u.assign_st.has_unmanaged_linear = env_has_unmanaged_linear(ck, env);
     bool is_compound = (st->u.assign_st.op != TK_EQ);
     TypeRef *rt = check_expr(ck, st->u.assign_st.value, env, ret_ty, effs,
                              is_compound ? MODE_READ : MODE_TAKE);
@@ -402,22 +423,8 @@ void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t s
         diag_add(ck->dl, "R606", st->line, st->col, "cannot defer TCP close inside 'when'",
                  "manage TCP sockets outside 'when' blocks");
     } else if (!is_builtin) {
-        const FnDef *cfn = find_fn_def(ck->prog, st->u.defer_st.close_mod,
-                                       st->u.defer_st.close_fn);
-        bool valid = cfn != NULL && cfn->param_count == 1u &&
-                     cfn->params[0].mode == MODE_TAKE &&
-                     type_eq(cfn->params[0].type_ref, bind->type_ref);
-        if (!valid) {
-            diag_add(ck->dl, "R204", st->line, st->col, "invalid close function in defer",
-                     "defer close function must take 1 'take' parameter of the resource type");
-        } else if ((cfn->effects & ~effs) != 0u) {
-            diag_add(ck->dl, "R501", st->line, st->col, "defer close fn requires unhandled effect",
-                     "add required effect(s) to caller or wrap in 'handle'");
-        } else if (ck->when_depth > 0u && cfn->uses_cown_sync) {
-            diag_add(ck->dl, "R606", st->line, st->col,
-                     "cannot defer close fn with cown sync or blocking I/O inside 'when'",
-                     "move resource management outside 'when'");
-        }
+        check_user_closer(ck, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
+                          bind->type_ref, effs, st->line, st->col);
     }
     bind->is_managed = true;
     bind->managed_by_arena_free =
@@ -601,7 +608,12 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
             }
             for (uint32_t k = 0u; k < env->count; k++) {
                 merged_moved[k] = merged_moved[k] || aenv->items[k].moved;
+                env->items[k].arena_removed = env->items[k].arena_removed ||
+                                              aenv->items[k].arena_removed;
+                env->items[k].arena_infallible = env->items[k].arena_infallible ||
+                                                 aenv->items[k].arena_infallible;
             }
+            intersect_cown_neqs(ref_env, aenv);
         }
     }
     ck->when_mutated = any_mut;
@@ -610,6 +622,7 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         for (uint32_t k = 0u; k < env->count; k++) {
             env->items[k].moved = merged_moved[k];
         }
+        intersect_cown_neqs(env, ref_env);
     }
     return all_ret;
 }
@@ -640,24 +653,8 @@ static void check_cown_closer(Checker *ck, const Stmt *st, const TypeRef *pt, ui
         }
         return;
     }
-    const FnDef *cfn = find_fn_def(ck->prog, st->u.with_cown_st.close_mod,
-                                   st->u.with_cown_st.close_fn);
-    if (cfn == NULL || cfn->param_count != 1u || cfn->params[0].mode != MODE_TAKE ||
-        !type_eq(cfn->params[0].type_ref, pt)) {
-        diag_add(ck->dl, "R204", st->line, st->col,
-                 "with cown close function must take payload type by 'take'",
-                 "match close function parameter to cown payload type");
-        return;
-    }
-    if ((cfn->effects & ~effs) != 0u) {
-        diag_add(ck->dl, "R501", st->line, st->col,
-                 "with cown close function requires unhandled effect",
-                 "declare required effect on enclosing function");
-    } else if (ck->when_depth > 0u && cfn->uses_cown_sync) {
-        diag_add(ck->dl, "R606", st->line, st->col,
-                 "cannot use with cown close fn with cown sync or blocking I/O inside 'when'",
-                 "move resource management outside 'when'");
-    }
+    check_user_closer(ck, st->u.with_cown_st.close_mod, st->u.with_cown_st.close_fn,
+                      pt, effs, st->line, st->col);
 }
 
 bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
@@ -739,6 +736,12 @@ static void check_when_arm_bind(Checker *ck, WhenArm *arm, Env *env, Env *wenv,
                      "declare Cown variable before when");
             continue;
         }
+        if (ck->isolate_depth > 0u && cb->scope_depth < ck->isolate_min_scope) {
+            diag_add(ck->dl, "R608", arm->line, 1u,
+                     "cannot acquire outer Cown inside 'isolate' block",
+                     "keep shared Cown mutations outside isolate to prevent poisoning on panic");
+            continue;
+        }
         if (cb->moved) {
             diag_add(ck->dl, "R206", arm->line, 1u, "use of moved cown in when",
                      "ensure variable was not moved");
@@ -792,6 +795,8 @@ TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *
         bool p_ex = ck->in_when_expr;
         TypeRef *p_yt = ck->when_yield_type;
         uint32_t p_be = ck->when_base_env;
+        uint32_t p_wi = ck->when_isolate_depth;
+        YieldTarget p_tgt = ck->yield_target;
         ck->when_depth += 1u;
         ck->when_min_scope = scope_depth + 1u;
         ck->when_mutated = false;
@@ -799,6 +804,8 @@ TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *
         ck->in_when_expr = is_expr;
         ck->when_yield_type = yield_ty;
         ck->when_base_env = env->count;
+        ck->when_isolate_depth = ck->isolate_depth;
+        ck->yield_target = is_expr ? YIELD_WHEN : YIELD_NONE;
         bool term = check_block(ck, arm->body, arm->body_count, wenv,
                                 ret_ty, effs, scope_depth + 1u);
         if (ck->when_saw_retry) { *out_has_retry = true; }
@@ -810,6 +817,8 @@ TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *
         ck->in_when_expr = p_ex;
         ck->when_yield_type = p_yt;
         ck->when_base_env = p_be;
+        ck->when_isolate_depth = p_wi;
+        ck->yield_target = p_tgt;
         if (is_expr && !term) {
             diag_add(ck->dl, "R303", arm->line, 1u,
                      "every non-retrying path in a value-producing when arm must yield",
@@ -831,6 +840,12 @@ bool check_stmt_retry(Checker *ck, Stmt *st, Env *env) {
                  "move retry inside a when(...) { ... } block");
         return true;
     }
+    if (ck->isolate_depth > ck->when_isolate_depth) {
+        diag_add(ck->dl, "R608", st->line, st->col,
+                 "cannot 'retry' out of an enclosing 'isolate' block",
+                 "yield a Result/Bool out of isolate and call 'retry' in the outer when arm");
+        return true;
+    }
     if (ck->when_mutated) {
         diag_add(ck->dl, "R607", st->line, st->col,
                  "cannot 'retry' after mutating a cown in the same when arm",
@@ -841,21 +856,65 @@ bool check_stmt_retry(Checker *ck, Stmt *st, Env *env) {
     return true;
 }
 
+TypeRef *check_expr_isolate(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                            uint32_t effs, uint32_t scope_depth) {
+    assert(ck != NULL);
+    assert(e != NULL);
+    Env *ienv = env_clone(ck, env);
+    uint32_t p_id = ck->isolate_depth;
+    uint32_t p_ms = ck->isolate_min_scope;
+    TypeRef *p_yt = ck->isolate_yield_type;
+    uint32_t p_be = ck->isolate_base_env;
+    YieldTarget p_tgt = ck->yield_target;
+    ck->isolate_depth += 1u;
+    ck->isolate_min_scope = scope_depth + 1u;
+    ck->isolate_yield_type = NULL;
+    ck->isolate_base_env = env->count;
+    ck->yield_target = YIELD_ISOLATE;
+    bool term = check_block(ck, e->u.isolate_ex.body, e->u.isolate_ex.body_count, ienv,
+                            ret_ty, effs | EFF_PANIC, scope_depth + 1u);
+    TypeRef *yt = ck->isolate_yield_type;
+    ck->isolate_depth = p_id;
+    ck->isolate_min_scope = p_ms;
+    ck->isolate_yield_type = p_yt;
+    ck->isolate_base_env = p_be;
+    ck->yield_target = p_tgt;
+    if (!term) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "every path in an 'isolate' block must yield a value",
+                 "add 'yield expr' on all paths of isolate { ... }");
+        check_unconsumed_from(ck, ienv, env->count, e->line, "isolate exit");
+    }
+    return type_make(ck->arena, "Result", yt != NULL ? yt : &TY_UNIT, &TY_INT);
+}
+
 bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs) {
     assert(ck != NULL);
     assert(st != NULL);
-    if (!ck->in_when_expr) {
+    if (ck->yield_target == YIELD_NONE) {
         diag_add(ck->dl, "R605", st->line, st->col,
-                 "'yield' is only valid inside a value-producing 'when' expression",
-                 "assign the when expression with 'let x = when (...) { yield v }'");
+                 "'yield' is only valid inside a value-producing 'when' or 'isolate' expression",
+                 "use 'yield v' inside 'let x = when (...) { ... }' or 'let r = isolate { ... }'");
         return true;
     }
     TypeRef *yt = check_expr(ck, st->u.yield_st.value, env, ret_ty, effs, MODE_TAKE);
     const char *yreg = type_find_local_region(ck->prog, yt, 0u);
     if (yreg != NULL) {
         diag_add(ck->dl, "R101", st->line, st->col,
-                 "region escape: cannot yield value borrowing a local or cown",
-                 "yield an owned or value copy from the when expression");
+                 "region escape: cannot yield value borrowing a local, cown, or isolate buffer",
+                 "yield an owned or value copy");
+    } else if (ck->yield_target == YIELD_ISOLATE) {
+        if (type_is_linear(ck->prog, yt, 0u)) {
+            diag_add(ck->dl, "R608", st->line, st->col,
+                     "cannot yield Linear resource from 'isolate' block",
+                     "close linear resources inside isolate and yield a Free or Owned value");
+        } else if (ck->isolate_yield_type == NULL) {
+            ck->isolate_yield_type = yt;
+        } else if (!type_assignable(yt, ck->isolate_yield_type)) {
+            diag_add(ck->dl, "R303", st->line, st->col,
+                     "inconsistent yield types inside isolate block",
+                     "yield the same type on every path of isolate");
+        }
     } else if (ck->when_yield_type == NULL) {
         ck->when_yield_type = yt;
     } else if (!type_assignable(yt, ck->when_yield_type)) {
@@ -863,6 +922,7 @@ bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t
                  "inconsistent yield types across when arms",
                  "yield the same type on every path of the when expression");
     }
-    check_unconsumed_from(ck, env, ck->when_base_env, st->line, "yield");
+    uint32_t base = (ck->yield_target == YIELD_ISOLATE) ? ck->isolate_base_env : ck->when_base_env;
+    check_unconsumed_from(ck, env, base, st->line, "yield");
     return true;
 }

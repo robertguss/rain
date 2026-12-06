@@ -182,11 +182,12 @@ test "zero-copy HTTP router, scoped cowns, and status parser" {
         defer buf_free(take out2)
         let code2 = try route_request(read r2, stats, inout out2)
         expect_eq(code2, 404)
-        when (read stats) {
-            expect_eq(stats.reqs, 2)
-            expect_eq(stats.ok_200, 1)
-            expect_eq(stats.err_404, 1)
-            expect_eq(stats.sum_val, 75)
+        let snap = when (read stats) {
+            yield stats
         }
+        expect_eq(snap.reqs, 2)
+        expect_eq(snap.ok_200, 1)
+        expect_eq(snap.err_404, 1)
+        expect_eq(snap.sum_val, 75)
     }
 }

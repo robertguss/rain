@@ -1,10 +1,6 @@
 module OsCapabilities
 
-fn run_audit_pipeline(
-    path: read Bytes,
-    env_key: read Bytes,
-    payload: read Bytes
-) -> Result(Int, Int) with Files, Clock, Env, Stdio, Net {
+fn run_audit_pipeline(path: read Bytes, env_key: read Bytes, payload: read Bytes) -> Result(Int, Int) with Files, Clock, Env, Stdio, Net {
     let ts = clock_now_ms()
     var has_clk = 0
     if ts > 0 {
@@ -29,7 +25,6 @@ fn main() -> Int {
     let mpath = "/virtual/audit.log"
     let mkey = "RAIN_MODE"
     let mval = "hermetic"
-
     var mock_t0 = 0
     var mock_t1 = 0
     var mock_score = 0
@@ -43,10 +38,7 @@ fn main() -> Int {
                         mock_t0 = clock_now_ms()
                         clock_tick(250)
                         mock_t1 = clock_now_ms()
-                        mock_score = unwrap_or(
-                            run_audit_pipeline(read mpath, read mkey, read msg),
-                            -1
-                        )
+                        mock_score = unwrap_or(run_audit_pipeline(read mpath, read mkey, read msg), -1)
                         mock_stdio = stdio_mock_len()
                     }
                 }
@@ -57,7 +49,6 @@ fn main() -> Int {
     print_int(mock_t1)
     print_int(mock_score)
     print_int(mock_stdio)
-
     let os_path = "/tmp/rain_m41_probe.txt"
     let os_key = "HOME"
     var os_score = 0
@@ -66,10 +57,7 @@ fn main() -> Int {
             handle Env with OsEnv {
                 handle Stdio with OsStdio {
                     handle Net with Blocking {
-                        os_score = unwrap_or(
-                            run_audit_pipeline(read os_path, read os_key, read msg),
-                            -1
-                        )
+                        os_score = unwrap_or(run_audit_pipeline(read os_path, read os_key, read msg), -1)
                     }
                 }
             }

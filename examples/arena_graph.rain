@@ -21,19 +21,15 @@ fn run_graph() -> Result(Int, Int) {
         let n0 = try arena_get(read g, root)
         print_int(n0.payload)
         print_int(n0.next_id)
-
         let tmp = try arena_push(inout g, Node { payload: 77, next_id: -1 })
         print_int(arena_len(read g))
         _ = try arena_remove(inout g, tmp)
         print_int(arena_len(read g))
-
         let stale = arena_get(read g, tmp)
         print_int(unwrap_err_or(stale, 0))
-
         let reused = try arena_push(inout g, Node { payload: 99, next_id: 0 })
         let still_stale = arena_get(read g, tmp)
         print_int(unwrap_err_or(still_stale, 0))
-
         let n_reused = try arena_get(read g, reused)
         print_int(n_reused.payload)
         return ok(arena_len(read g))

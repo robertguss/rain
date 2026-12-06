@@ -1,0 +1,131 @@
+module V03cIsolate
+
+wire(be) struct UntrustedHdr {
+    tag: u8,
+    flags: u8,
+    divisor: u16,
+    amount: u32
+}
+
+fn risky_parse_helper(pkt: read Bytes, force_panic: Bool) -> Int with Panic {
+    match buf_new(128) {
+        ok(b0) => {
+            var scratch = b0
+            defer buf_free(take scratch)
+            _ = buf_append_bytes(inout scratch, read pkt)
+            match list_new(Int, 16) {
+                ok(l0) => {
+                    with var items = l0 {
+                        var i = 0
+                        while i < 8 {
+                            _ = list_push(inout items, i *% 10)
+                            i = i + 1
+                        }
+                        if force_panic {
+                            panic(42)
+                        }
+                        let n = bytes_len(read pkt)
+                        let hsz = wire_size(UntrustedHdr)
+                        if n < hsz {
+                            panic(55)
+                        }
+                        let seg = pkt[0 .. hsz]
+                        let v = wire_view(UntrustedHdr, seg)
+                        let q = v.amount / v.divisor
+                        return q +% list_len(read items) +% buf_len(read scratch)
+                    } close list_free(take items)
+                }
+                err(_) => {
+                    panic(66)
+                }
+            }
+        }
+        err(_) => {
+            panic(67)
+        }
+    }
+}
+
+fn run_nested_isolate() -> Int {
+    let outer = isolate {
+        match buf_new(64) {
+            ok(b0) => {
+                var outer_buf = b0
+                defer buf_free(take outer_buf)
+                _ = buf_push_byte(inout outer_buf, 7)
+                let inner = isolate {
+                    match list_new(Int, 8) {
+                        ok(l0) => {
+                            var tmp = l0
+                            defer list_free(take tmp)
+                            _ = list_push(inout tmp, 99)
+                            panic(77)
+                        }
+                        err(_) => {
+                            yield 0
+                        }
+                    }
+                }
+                let inner_code = unwrap_err_or(inner, 0)
+                yield inner_code +% buf_len(read outer_buf)
+            }
+            err(_) => {
+                yield 0
+            }
+        }
+    }
+    return unwrap_or(outer, -1)
+}
+
+fn run_isolate_suite() -> Result(Int, Int) {
+    let good_hdr = UntrustedHdr { tag: 1, flags: 0, divisor: 4, amount: 400 }
+    let bad_div_hdr = UntrustedHdr { tag: 1, flags: 0, divisor: 0, amount: 400 }
+    let good_pkt = try wire_to_bytes(good_hdr)
+    let bad_div_pkt = try wire_to_bytes(bad_div_hdr)
+    let r_ok = isolate {
+        yield risky_parse_helper(read good_pkt, false)
+    }
+    let r_div = isolate {
+        yield risky_parse_helper(read bad_div_pkt, false)
+    }
+    let r_pan = isolate {
+        yield risky_parse_helper(read good_pkt, true)
+    }
+    let big = 9223372036854775807
+    let r_ovf = isolate {
+        let boom = big + 1
+        yield boom
+    }
+    let r_cown_local = isolate {
+        match list_new(Int, 8) {
+            ok(l0) => {
+                with cown lc = l0 {
+                    when (inout lc) {
+                        _ = list_push(inout lc, 5)
+                        panic(88)
+                    }
+                    yield 1
+                } close list_free(take lc)
+            }
+            err(_) => {
+                yield 0
+            }
+        }
+    }
+    let v_ok = unwrap_or(r_ok, -1)
+    let e_div = unwrap_err_or(r_div, -1)
+    let e_pan = unwrap_err_or(r_pan, -1)
+    let e_ovf = unwrap_err_or(r_ovf, -1)
+    let e_cown = unwrap_err_or(r_cown_local, -1)
+    let v_nest = run_nested_isolate()
+    return ok(v_ok +% e_div +% e_pan +% e_ovf +% e_cown +% v_nest)
+}
+
+fn main() -> Int {
+    print_int(unwrap_or(run_isolate_suite(), -1))
+    return 0
+}
+
+test "v0.3c isolate catches div-by-zero, overflow, panic, and unwinds all linear resources leak-free" {
+    expect_eq(try run_isolate_suite(), 505)
+}

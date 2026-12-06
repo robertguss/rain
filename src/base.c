@@ -74,13 +74,20 @@ static void print_json_escaped(const char *text) {
     assert(text != NULL);
     putchar('"');
     for (const char *cursor = text; *cursor != '\0'; cursor++) {
-        if (*cursor == '"' || *cursor == '\\') {
+        uint8_t ch = (uint8_t)*cursor;
+        if (ch == '"' || ch == '\\') {
             putchar('\\');
-            putchar(*cursor);
-        } else if (*cursor == '\n') {
+            putchar((char)ch);
+        } else if (ch == '\n') {
             fputs("\\n", stdout);
+        } else if (ch == '\r') {
+            fputs("\\r", stdout);
+        } else if (ch == '\t') {
+            fputs("\\t", stdout);
+        } else if (ch < 0x20u) {
+            printf("\\u00%02x", (unsigned)ch);
         } else {
-            putchar(*cursor);
+            putchar((char)ch);
         }
     }
     putchar('"');
@@ -120,4 +127,123 @@ void diag_print_text(const DiagList *dl, const char *path) {
         fprintf(stderr, "%s:%u:%u: %s: %s (hint: %s)\n",
                 path, entry->line, entry->col, entry->code, entry->message, entry->fix_hint);
     }
+}
+
+StorageWidth storage_width_by_name(const char *name) {
+    if (name == NULL) { return SW_NONE; }
+    if (strcmp(name, "u8") == 0) { return SW_U8; }
+    if (strcmp(name, "u16") == 0) { return SW_U16; }
+    if (strcmp(name, "u32") == 0) { return SW_U32; }
+    if (strcmp(name, "i8") == 0) { return SW_I8; }
+    if (strcmp(name, "i16") == 0) { return SW_I16; }
+    if (strcmp(name, "i32") == 0) { return SW_I32; }
+    if (strcmp(name, "i64") == 0) { return SW_I64; }
+    return SW_NONE;
+}
+
+bool is_storage_width_type(const TypeRef *ty) {
+    return ty != NULL && ty->arg0 == NULL && storage_width_by_name(ty->name) != SW_NONE;
+}
+
+uint32_t storage_width_bytes(StorageWidth w) {
+    switch (w) {
+        case SW_U8: case SW_I8: return 1u;
+        case SW_U16: case SW_I16: return 2u;
+        case SW_U32: case SW_I32: return 4u;
+        case SW_I64: return 8u;
+        default: return 0u;
+    }
+}
+
+const char *storage_width_c_type(StorageWidth w) {
+    switch (w) {
+        case SW_U8: return "uint8_t";
+        case SW_U16: return "uint16_t";
+        case SW_U32: return "uint32_t";
+        case SW_I8: return "int8_t";
+        case SW_I16: return "int16_t";
+        case SW_I32: return "int32_t";
+        case SW_I64: return "int64_t";
+        default: return "int64_t";
+    }
+}
+
+void storage_width_bounds(StorageWidth w, int64_t *out_lo, int64_t *out_hi) {
+    assert(out_lo != NULL);
+    assert(out_hi != NULL);
+    switch (w) {
+        case SW_U8:  *out_lo = 0;           *out_hi = 255; break;
+        case SW_U16: *out_lo = 0;           *out_hi = 65535; break;
+        case SW_U32: *out_lo = 0;           *out_hi = 4294967295LL; break;
+        case SW_I8:  *out_lo = -128;        *out_hi = 127; break;
+        case SW_I16: *out_lo = -32768;      *out_hi = 32767; break;
+        case SW_I32: *out_lo = -2147483648LL; *out_hi = 2147483647LL; break;
+        case SW_I64: *out_lo = INT64_MIN;   *out_hi = INT64_MAX; break;
+        default:     *out_lo = INT64_MIN;   *out_hi = INT64_MAX; break;
+    }
+}
+
+bool wire_struct_layout_ok(const Program *prog, const StructDef *sd, uint32_t depth,
+                           uint32_t *out_size) {
+    assert(prog != NULL);
+    assert(out_size != NULL);
+    *out_size = 0u;
+    if (sd == NULL || sd->wire_endian == WIRE_NONE || depth >= RAIN_WIRE_DEPTH_MAX ||
+        sd->field_count == 0u) {
+        return false;
+    }
+    uint64_t total = 0u;
+    for (uint32_t i = 0u; i < sd->field_count; i++) {
+        const TypeRef *ft = sd->fields[i].type_ref;
+        if (ft == NULL) { return false; }
+        StorageWidth sw = storage_width_by_name(ft->name);
+        if (sw != SW_NONE && ft->arg0 == NULL) {
+            total += (uint64_t)storage_width_bytes(sw);
+        } else {
+            const StructDef *sub = find_struct_def(prog, ft->name);
+            uint32_t sub_sz = 0u;
+            if (!wire_struct_layout_ok(prog, sub, depth + 1u, &sub_sz)) {
+                return false;
+            }
+            total += (uint64_t)sub_sz;
+        }
+        if (total > (uint64_t)RAIN_WIRE_SIZE_MAX) {
+            return false;
+        }
+    }
+    *out_size = (uint32_t)total;
+    return total > 0u;
+}
+
+uint32_t wire_struct_byte_size(const Program *prog, const StructDef *sd, uint32_t depth) {
+    assert(prog != NULL);
+    uint32_t sz = 0u;
+    if (!wire_struct_layout_ok(prog, sd, depth, &sz)) {
+        return 0u;
+    }
+    return sz;
+}
+
+bool wire_field_offset(const Program *prog, const StructDef *sd, const char *fname,
+                       uint32_t *out_off, const FieldDef **out_fd) {
+    assert(prog != NULL);
+    assert(sd != NULL);
+    assert(fname != NULL);
+    uint32_t off = 0u;
+    for (uint32_t i = 0u; i < sd->field_count; i++) {
+        if (strcmp(sd->fields[i].name, fname) == 0) {
+            if (out_off != NULL) { *out_off = off; }
+            if (out_fd != NULL) { *out_fd = &sd->fields[i]; }
+            return true;
+        }
+        const TypeRef *ft = sd->fields[i].type_ref;
+        StorageWidth sw = storage_width_by_name(ft->name);
+        if (sw != SW_NONE) {
+            off += storage_width_bytes(sw);
+        } else {
+            const StructDef *sub = find_struct_def(prog, ft->name);
+            off += wire_struct_byte_size(prog, sub, 0u);
+        }
+    }
+    return false;
 }

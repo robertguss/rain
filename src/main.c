@@ -22,18 +22,21 @@ static bool parse_cli_args(int argc, char **argv, CliArgs *out) {
         return false;
     }
     out->cmd = argv[1];
-    for (int index = 2; index < argc; index++) {
+    uint32_t uargc = (uint32_t)argc;
+    for (uint32_t index = 2u; index < uargc; index++) {
         if (strcmp(argv[index], "--json") == 0) {
             out->as_json = true;
         } else if (strcmp(argv[index], "--forbid-comments") == 0) {
             out->forbid_comments = true;
-        } else if (strcmp(argv[index], "-o") == 0 && index + 1 < argc) {
+        } else if (strcmp(argv[index], "-o") == 0 && index + 1u < uargc) {
             out->out_path = argv[++index];
-        } else if (strcmp(argv[index], "-I") == 0 && index + 1 < argc) {
-            if (out->iface_count < RAIN_IMPORT_COUNT_MAX) {
-                out->ifaces[out->iface_count++] = argv[++index];
+        } else if (strcmp(argv[index], "-I") == 0 && index + 1u < uargc) {
+            if (out->iface_count >= RAIN_IMPORT_COUNT_MAX) {
+                fprintf(stderr, "exceeded maximum -I interface flags (32)\n");
+                return false;
             }
-        } else if (strcmp(argv[index], "--mode") == 0 && index + 1 < argc) {
+            out->ifaces[out->iface_count++] = argv[++index];
+        } else if (strcmp(argv[index], "--mode") == 0 && index + 1u < uargc) {
             const char *m = argv[++index];
             if (strcmp(m, "obj") == 0) { out->emit_mode = EMIT_OBJ; }
             else if (strcmp(m, "test") == 0) { out->emit_mode = EMIT_TEST; }
@@ -114,6 +117,7 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
     if (strcmp(cli->cmd, "iface") == 0 && dl->count == 0u && prog != NULL) {
         eval_module_consts(arena, prog, dl);
         if (dl->count == 0u) {
+            compute_sync_callgraph(prog);
             (void)emit_iface(prog, cli->out_path, dl);
         }
         return;

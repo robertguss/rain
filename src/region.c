@@ -132,6 +132,11 @@ bool type_assignable(const TypeRef *got, const TypeRef *want) {
         got->arg0 != NULL && strcmp(got->arg0->name, "static") == 0) {
         return true;
     }
+    if (strcmp(got->name, "WireView") == 0 && strcmp(want->name, "WireView") == 0 &&
+        type_eq(got->arg0, want->arg0) && got->arg1 != NULL &&
+        strcmp(got->arg1->name, "static") == 0) {
+        return true;
+    }
     if (strcmp(got->name, "Cown") == 0 && strcmp(want->name, "Cown") == 0 &&
         type_eq(got->arg0, want->arg0) && want->arg1 == NULL) {
         return true;
@@ -206,6 +211,7 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return true; }
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
+        strcmp(ty->name, "WireView") == 0 || is_storage_width_type(ty) ||
         strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
         strcmp(ty->name, "Cown") == 0) {
         return true;
@@ -234,6 +240,7 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd == NULL) { return false; }
     bool free_kind = (sd->kind == SK_VALUE) || (sd->kind == SK_ARENA) ||
+                     (sd->wire_endian != WIRE_NONE) ||
                      (sd->kind == SK_OWNED && sd->region_param_count > 0u);
     if (!free_kind) { return false; }
     for (uint32_t i = 0u; i < sd->field_count; i++) {
@@ -249,6 +256,9 @@ bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth) {
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
     if (strcmp(ty->name, "Slice") == 0) {
         return ty->arg0 == NULL || strcmp(ty->arg0->name, "static") != 0;
+    }
+    if (strcmp(ty->name, "WireView") == 0) {
+        return ty->arg1 == NULL || strcmp(ty->arg1->name, "static") != 0;
     }
     if (strcmp(ty->name, "Handle") == 0) { return false; }
     if (strcmp(ty->name, "Result") == 0) {
@@ -356,7 +366,8 @@ void type_collect_regions(const Program *prog, const TypeRef *ty,
         return;
     }
     if ((strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
-         strcmp(ty->name, "Cown") == 0) && ty->arg1 != NULL) {
+         strcmp(ty->name, "WireView") == 0 || strcmp(ty->name, "Cown") == 0) &&
+        ty->arg1 != NULL) {
         push_unique_region(out, count, ty->arg1->name);
         type_collect_regions(prog, ty->arg0, out, count, depth + 1u);
         return;
@@ -383,7 +394,8 @@ const char *type_find_local_region(const Program *prog, const TypeRef *ty, uint3
         return ty->arg0->name[0] == '@' ? ty->arg0->name : NULL;
     }
     if ((strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
-         strcmp(ty->name, "Cown") == 0) && ty->arg1 != NULL) {
+         strcmp(ty->name, "WireView") == 0 || strcmp(ty->name, "Cown") == 0) &&
+        ty->arg1 != NULL) {
         if (ty->arg1->name[0] == '@') { return ty->arg1->name; }
         return type_find_local_region(prog, ty->arg0, depth + 1u);
     }
@@ -414,7 +426,8 @@ bool type_forbidden_in_container(const Program *prog, const TypeRef *ty) {
     assert(prog != NULL);
     if (ty == NULL) { return true; }
     if (type_is_linear(prog, ty, 0u) || type_has_ptr_view(prog, ty, 0u) ||
-        type_has_arena_handle(prog, ty, 0u) || type_has_any_region(prog, ty)) {
+        type_has_arena_handle(prog, ty, 0u) || type_has_any_region(prog, ty) ||
+        is_storage_width_type(ty)) {
         return true;
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
@@ -429,7 +442,9 @@ const char *type_extract_region(const Program *prog, const TypeRef *ty, uint32_t
         return ty->arg0->name;
     }
     if ((strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
-         strcmp(ty->name, "Cown") == 0) && ty->arg1 != NULL) {
+         strcmp(ty->name, "WireView") == 0 || strcmp(ty->name, "Cown") == 0) &&
+        ty->arg1 != NULL) {
+        if (strcmp(ty->arg1->name, "static") == 0) { return NULL; }
         return ty->arg1->name;
     }
     if (strcmp(ty->name, "Result") == 0) {

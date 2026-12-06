@@ -27,7 +27,7 @@ Backed by [Spike 1](../spikes/01-memory-and-views/REPORT.md) and [Spike 4](../sp
   - **Arena Handles (`Handle(T, r)`):** Permit `inout` mutation on the owning `Arena(T)` (enabling cyclic graphs and dynamic DAGs), while still statically forbidding `take`/move/free (`R106`), reassignment (`R103`), scope escape (`R105`), thread transfer (`R108`), and wrong-arena mix-ups (`R109`).
 
 ### Decision 2 — Strict Linear Resources & Uniform `with` Scoping
-- Types fall into explicit, documented categories: **`Free`** (`Int`, `Bool`, `Unit`, `Slice(r)`, `Handle(T, r)`, `Cown(T)`, all-`Free` `value struct`s, and all-`Free` region view structs), **`Owned`** (move-only: `Bytes`, `Str`, plain `struct`s), and **`Linear`** (`Arena(T)`, `linear struct`s — must be consumed exact once across normal exit, `if`/`else`, and `try` early returns).
+- Types fall into explicit, documented categories: **`Free`** (`Int`, `Bool`, `Unit`, `Slice(r)`, `Handle(T, r)`, `Cown(T)`, all-`Free` `value struct`s, and all-`Free` region view structs), **`Owned`** (move-only: `Bytes` and plain `struct`s), and **`Linear`** (`Arena(T)`, `linear struct`s — must be consumed exact once across normal exit, `if`/`else`, and `try` early returns).
 - Structured linear cleanup uses explicit, uniform syntax: `with var x = expr { ... } close close_fn(take x)` (or immutable `with x = expr { ... } close close_fn(take x)`).
 - Fallible `Result(T, E)` values are `must_use`; callers must unwrap (`try`), bind, return, or explicitly discard with `_ = expr`.
 

@@ -171,6 +171,7 @@ inductive Expr where
   | uncheckedDiv : Nat → Nat → Expr
   | netRead : Nat → Expr
   | handleNet : Expr → Expr
+  | isolate : Expr → Expr
   | seq : Expr → Expr → Expr
   deriving DecidableEq, Repr
 
@@ -185,6 +186,8 @@ inductive HasEffect : EffectRow → Expr → Prop where
       HasEffect r (.netRead fd)
   | handleNet (r : EffectRow) (e : Expr) (he : HasEffect (r.add .net) e) :
       HasEffect r (.handleNet e)
+  | isolate (r : EffectRow) (e : Expr) (he : HasEffect (r.add .panic) e) :
+      HasEffect r (.isolate e)
   | seq (r : EffectRow) (e1 e2 : Expr) (h1 : HasEffect r e1) (h2 : HasEffect r e2) :
       HasEffect r (.seq e1 e2)
 
@@ -208,6 +211,10 @@ inductive Eval : Expr → Outcome → Prop where
       Eval (.netRead fd) (.ok fd)
   | handleNet (e : Expr) (out : Outcome) (he : Eval e out) :
       Eval (.handleNet e) out
+  | isolateOk (e : Expr) (v : Nat) (he : Eval e (.ok v)) :
+      Eval (.isolate e) (.ok v)
+  | isolateTrap (e : Expr) (he : Eval e .trapped) :
+      Eval (.isolate e) (.ok 90)
   | seqTrap (e1 e2 : Expr) (h1 : Eval e1 .trapped) :
       Eval (.seq e1 e2) .trapped
   | seqOk (e1 e2 : Expr) (v : Nat) (out : Outcome)
@@ -235,6 +242,8 @@ theorem panic_free_never_traps
     cases ht with
     | handleNet _ _ he =>
       exact ih he hnp
+  | isolateOk => intro h; cases h
+  | isolateTrap => intro h; cases h
   | seqTrap e1 e2 _ ih =>
     cases ht with
     | seq _ _ _ h1 _ =>
@@ -249,6 +258,12 @@ theorem handler_discharges_net_effect
     (he : HasEffect { net := true, alloc := false, panic := false } e) :
     HasEffect { net := false, alloc := false, panic := false } (.handleNet e) := by
   exact HasEffect.handleNet { net := false, alloc := false, panic := false } e he
+
+theorem isolate_discharges_panic_effect
+    {e : Expr}
+    (he : HasEffect { net := false, alloc := false, panic := true } e) :
+    HasEffect { net := false, alloc := false, panic := false } (.isolate e) := by
+  exact HasEffect.isolate { net := false, alloc := false, panic := false } e he
 
 structure Behaviour where
   stamp : Nat
@@ -354,6 +369,11 @@ inductive MultiStep {α : Type} (rs : ReductionSystem α) : α → α → Prop w
   | refl (a : α) : MultiStep rs a a
   | trans {a b c : α} (h1 : rs.step a b) (h2 : MultiStep rs b c) : MultiStep rs a c
 
+inductive IsTrapping : Expr → Prop where
+  | uncheckedDivZero (a : Nat) : IsTrapping (.uncheckedDiv a 0)
+  | handleNet {e : Expr} (ht : IsTrapping e) : IsTrapping (.handleNet e)
+  | seq {e1 : Expr} (e2 : Expr) (ht : IsTrapping e1) : IsTrapping (.seq e1 e2)
+
 inductive ExprStep : Expr → Expr → Prop where
   | checkedDivZero (a : Nat) :
       ExprStep (.checkedDiv a 0) (.val 0)
@@ -367,6 +387,12 @@ inductive ExprStep : Expr → Expr → Prop where
       ExprStep (.handleNet (.val n)) (.val n)
   | handleNetStep {e e' : Expr} (hs : ExprStep e e') :
       ExprStep (.handleNet e) (.handleNet e')
+  | isolateVal (n : Nat) :
+      ExprStep (.isolate (.val n)) (.val n)
+  | isolateTrap {e : Expr} (ht : IsTrapping e) :
+      ExprStep (.isolate e) (.val 90)
+  | isolateStep {e e' : Expr} (hs : ExprStep e e') :
+      ExprStep (.isolate e) (.isolate e')
   | seqVal (n : Nat) (e2 : Expr) :
       ExprStep (.seq (.val n) e2) e2
   | seqStep {e1 e1' : Expr} (e2 : Expr) (hs : ExprStep e1 e1') :
@@ -388,6 +414,11 @@ theorem step_preserves_effect
   | handleNetStep _ ih =>
     cases ht with
     | handleNet _ _ he => exact HasEffect.handleNet r _ (ih he)
+  | isolateVal n => exact HasEffect.val r n
+  | isolateTrap _ => exact HasEffect.val r 90
+  | isolateStep _ ih =>
+    cases ht with
+    | isolate _ _ he => exact HasEffect.isolate r _ (ih he)
   | seqVal _ _ =>
     cases ht with
     | seq _ _ _ _ h2 => exact h2
@@ -404,39 +435,83 @@ theorem multistep_preserves_effect_safety
   | refl => exact ht
   | trans h1 _ ih => exact ih (step_preserves_effect ht h1)
 
+theorem expr_progress_or_trap (e : Expr) :
+    (∃ n, e = .val n) ∨ IsTrapping e ∨ (∃ e', ExprStep e e') := by
+  induction e with
+  | val n => exact Or.inl ⟨n, rfl⟩
+  | checkedDiv a b =>
+    cases b with
+    | zero => exact Or.inr (Or.inr ⟨.val 0, ExprStep.checkedDivZero a⟩)
+    | succ k => exact Or.inr (Or.inr ⟨.val (a / (k + 1)), ExprStep.checkedDivPos a (k + 1) (Nat.succ_pos k)⟩)
+  | uncheckedDiv a b =>
+    cases b with
+    | zero => exact Or.inr (Or.inl (IsTrapping.uncheckedDivZero a))
+    | succ k => exact Or.inr (Or.inr ⟨.val (a / (k + 1)), ExprStep.uncheckedDivPos a (k + 1) (Nat.succ_pos k)⟩)
+  | netRead fd => exact Or.inr (Or.inr ⟨.val fd, ExprStep.netRead fd⟩)
+  | handleNet inner ih =>
+    cases ih with
+    | inl hv =>
+      rcases hv with ⟨n, rfl⟩
+      exact Or.inr (Or.inr ⟨.val n, ExprStep.handleNetVal n⟩)
+    | inr hrest =>
+      cases hrest with
+      | inl htr => exact Or.inr (Or.inl (IsTrapping.handleNet htr))
+      | inr hs =>
+        rcases hs with ⟨e', hstep⟩
+        exact Or.inr (Or.inr ⟨.handleNet e', ExprStep.handleNetStep hstep⟩)
+  | isolate inner ih =>
+    cases ih with
+    | inl hv =>
+      rcases hv with ⟨n, rfl⟩
+      exact Or.inr (Or.inr ⟨.val n, ExprStep.isolateVal n⟩)
+    | inr hrest =>
+      cases hrest with
+      | inl htr => exact Or.inr (Or.inr ⟨.val 90, ExprStep.isolateTrap htr⟩)
+      | inr hs =>
+        rcases hs with ⟨e', hstep⟩
+        exact Or.inr (Or.inr ⟨.isolate e', ExprStep.isolateStep hstep⟩)
+  | seq e1 e2 ih1 _ =>
+    cases ih1 with
+    | inl hv =>
+      rcases hv with ⟨n, rfl⟩
+      exact Or.inr (Or.inr ⟨e2, ExprStep.seqVal n e2⟩)
+    | inr hrest =>
+      cases hrest with
+      | inl htr => exact Or.inr (Or.inl (IsTrapping.seq e2 htr))
+      | inr hs =>
+        rcases hs with ⟨e1', hstep⟩
+        exact Or.inr (Or.inr ⟨.seq e1' e2, ExprStep.seqStep e2 hstep⟩)
+
+theorem panic_free_not_trapping
+    {r : EffectRow} {e : Expr}
+    (ht : HasEffect r e)
+    (hnp : r.panic = false)
+    (htrap : IsTrapping e) :
+    False := by
+  induction htrap generalizing r with
+  | uncheckedDivZero _ =>
+    cases ht with
+    | uncheckedDiv _ _ _ hp =>
+      rw [hnp] at hp
+      cases hp
+  | handleNet _ ih =>
+    cases ht with
+    | handleNet _ _ he => exact ih he hnp
+  | seq _ _ ih =>
+    cases ht with
+    | seq _ _ _ h1 _ => exact ih h1 hnp
+
 theorem panic_free_multistep_progress
     {r : EffectRow} {e : Expr}
     (ht : HasEffect r e)
     (hnp : r.panic = false) :
     (∃ n, e = .val n) ∨ (∃ e', exprRS.step e e') := by
-  induction ht with
-  | val _ n =>
-    exact Or.inl ⟨n, rfl⟩
-  | checkedDiv _ a b =>
-    cases b with
-    | zero => exact Or.inr ⟨.val 0, ExprStep.checkedDivZero a⟩
-    | succ k => exact Or.inr ⟨.val (a / (k + 1)), ExprStep.checkedDivPos a (k + 1) (Nat.succ_pos k)⟩
-  | uncheckedDiv _ _ _ hp =>
-    rw [hnp] at hp
-    cases hp
-  | netRead _ fd _ =>
-    exact Or.inr ⟨.val fd, ExprStep.netRead fd⟩
-  | handleNet _ inner _ ih =>
-    cases ih hnp with
-    | inl hv =>
-      rcases hv with ⟨n, rfl⟩
-      exact Or.inr ⟨.val n, ExprStep.handleNetVal n⟩
-    | inr hs =>
-      rcases hs with ⟨e', hstep⟩
-      exact Or.inr ⟨.handleNet e', ExprStep.handleNetStep hstep⟩
-  | seq _ e1 e2 _ _ ih1 _ =>
-    cases ih1 hnp with
-    | inl hv =>
-      rcases hv with ⟨n, rfl⟩
-      exact Or.inr ⟨e2, ExprStep.seqVal n e2⟩
-    | inr hs =>
-      rcases hs with ⟨e1', hstep⟩
-      exact Or.inr ⟨.seq e1' e2, ExprStep.seqStep e2 hstep⟩
+  cases expr_progress_or_trap e with
+  | inl hv => exact Or.inl hv
+  | inr hrest =>
+    cases hrest with
+    | inl htr => exact False.elim (panic_free_not_trapping ht hnp htr)
+    | inr hs => exact Or.inr hs
 
 def checkEffectBool (r : EffectRow) : Expr → Bool
   | .val _ => true
@@ -444,6 +519,7 @@ def checkEffectBool (r : EffectRow) : Expr → Bool
   | .uncheckedDiv _ _ => r.panic
   | .netRead _ => r.net
   | .handleNet e => checkEffectBool (r.add .net) e
+  | .isolate e => checkEffectBool (r.add .panic) e
   | .seq e1 e2 => checkEffectBool r e1 && checkEffectBool r e2
 
 theorem oracle_sound_and_complete (r : EffectRow) (e : Expr) :
@@ -472,6 +548,13 @@ theorem oracle_sound_and_complete (r : EffectRow) (e : Expr) :
     · intro h
       cases h with
       | handleNet _ _ he => exact (ih (r.add .net)).mpr he
+  | isolate inner ih =>
+    constructor
+    · intro h
+      exact HasEffect.isolate r inner ((ih (r.add .panic)).mp h)
+    · intro h
+      cases h with
+      | isolate _ _ he => exact (ih (r.add .panic)).mpr he
   | seq e1 e2 ih1 ih2 =>
     constructor
     · intro h
@@ -746,5 +829,263 @@ theorem version_bump_prevents_lost_wakeup
   | w1m1m2w2 => exact Or.inr rfl
   | w1m1w2m2 => exact Or.inr rfl
   | w1w2m1m2 => exact Or.inr rfl
+
+def unwindCleanups : Store → List Loc → Store
+  | s, [] => s
+  | s, l :: rest => unwindCleanups (s.freeLoc l) rest
+
+theorem freeLoc_preserves_other (s : Store) (target other : Loc) (hne : other ≠ target) :
+    s.freeLoc target other = s other := by
+  simp [Store.freeLoc, hne]
+
+theorem freeLoc_preserves_freed (s : Store) (target l : Loc) (r : Reg)
+    (h : s l = some { region := r, state := .freed }) :
+    s.freeLoc target l = some { region := r, state := .freed } := by
+  unfold Store.freeLoc
+  split
+  · rw [h]
+  · exact h
+
+theorem unwindCleanups_preserves_freed : ∀ (cleanups : List Loc) (s : Store) (l : Loc) (r : Reg),
+    s l = some { region := r, state := .freed } →
+    unwindCleanups s cleanups l = some { region := r, state := .freed }
+  | [], _, _, _, h => h
+  | x :: rest, s, l, r, h =>
+    unwindCleanups_preserves_freed rest (s.freeLoc x) l r (freeLoc_preserves_freed s x l r h)
+
+theorem unwindCleanups_preserves_outer : ∀ (cleanups : List Loc) (s : Store) (outer : Loc),
+    outer ∉ cleanups →
+    unwindCleanups s cleanups outer = s outer
+  | [], _, _, _ => rfl
+  | x :: rest, s, outer, hnot => by
+    have hne : outer ≠ x := fun h => hnot (h ▸ List.Mem.head rest)
+    have hnot_rest : outer ∉ rest := fun h => hnot (List.Mem.tail x h)
+    rw [unwindCleanups, unwindCleanups_preserves_outer rest (s.freeLoc x) outer hnot_rest]
+    exact freeLoc_preserves_other s x outer hne
+
+theorem unwindCleanups_frees_local : ∀ (cleanups : List Loc) (s : Store) (l : Loc),
+    l ∈ cleanups →
+    (∃ r st, s l = some { region := r, state := st }) →
+    ∃ r, unwindCleanups s cleanups l = some { region := r, state := .freed }
+  | [], _, _, hmem, _ => by cases hmem
+  | x :: rest, s, l, hmem, ⟨r, st, hsl⟩ => by
+    cases hmem with
+    | head =>
+      refine ⟨r, ?_⟩
+      have hf : s.freeLoc x x = some { region := r, state := .freed } := by
+        show (if x = x then match s x with | none => none | some sl => some { sl with state := .freed } else s x) = _
+        split
+        · rw [hsl]
+        · exact absurd rfl (by assumption)
+      exact unwindCleanups_preserves_freed rest (s.freeLoc x) x r hf
+    | tail _ htail =>
+      have hstill : ∃ r' st', s.freeLoc x l = some { region := r', state := st' } := by
+        show ∃ r' st', (if l = x then match s l with | none => none | some sl => some { sl with state := .freed } else s l) = _
+        by_cases heq : l = x
+        · refine ⟨r, .freed, ?_⟩
+          split
+          · rw [hsl]
+          · contradiction
+        · refine ⟨r, st, ?_⟩
+          split
+          · contradiction
+          · exact hsl
+      exact unwindCleanups_frees_local rest (s.freeLoc x) l htail hstill
+
+theorem isolate_trap_discharges_linear_and_preserves_outer
+    (isoDepth : Nat)
+    (s : Store)
+    (cleanups : List Loc)
+    (hlocal : ∀ l, l ∈ cleanups → ∃ r p, s l = some { region := r, state := .alive p } ∧ r ≥ isoDepth) :
+    let sAfter := unwindCleanups s cleanups
+    (∀ l, l ∈ cleanups → ∃ r, sAfter l = some { region := r, state := .freed }) ∧
+    (∀ outer r st, s outer = some { region := r, state := st } → r < isoDepth →
+      sAfter outer = some { region := r, state := st }) := by
+  refine ⟨?_, ?_⟩
+  · intro l hmem
+    rcases hlocal l hmem with ⟨r, p, hsl, _⟩
+    exact unwindCleanups_frees_local cleanups s l hmem ⟨r, .alive p, hsl⟩
+  · intro outer r st houter hlt
+    have hnot : outer ∉ cleanups := by
+      intro hmem
+      rcases hlocal outer hmem with ⟨r', p', hsl, hge⟩
+      rw [houter] at hsl
+      injection hsl with hslot
+      have hreq : r = r' := by
+        have := congrArg Slot.region hslot
+        exact this
+      rw [hreq] at hlt
+      exact Nat.not_lt_of_ge hge hlt
+    rw [unwindCleanups_preserves_outer cleanups s outer hnot, houter]
+
+def pushCleanups : List Loc → List Loc → List Loc
+  | stack, [] => stack
+  | stack, l :: rest => pushCleanups (l :: stack) rest
+
+def unwindWithTrace : Store → List Loc → List Loc → Store × List Loc
+  | s, acc, [] => (s, acc)
+  | s, acc, l :: rest => unwindWithTrace (s.freeLoc l) (acc ++ [l]) rest
+
+theorem pushCleanups_acc (stack allocs : List Loc) :
+    pushCleanups stack allocs = allocs.reverse ++ stack := by
+  induction allocs generalizing stack with
+  | nil => simp [pushCleanups]
+  | cons a rest ih =>
+    simp [pushCleanups, ih, List.append_assoc]
+
+theorem unwindWithTrace_acc (s : Store) (acc stack : List Loc) :
+    unwindWithTrace s acc stack = (unwindCleanups s stack, acc ++ stack) := by
+  induction stack generalizing s acc with
+  | nil => simp [unwindWithTrace, unwindCleanups]
+  | cons l rest ih =>
+    simp [unwindWithTrace, unwindCleanups, ih, List.append_assoc]
+
+theorem isolate_unwind_executes_lifo_reverse_alloc_order
+    (s : Store) (allocOrder : List Loc) :
+    let stack := pushCleanups [] allocOrder
+    let res := unwindWithTrace s [] stack
+    res.1 = unwindCleanups s stack ∧ res.2 = allocOrder.reverse := by
+  refine ⟨?_, ?_⟩
+  · simp [unwindWithTrace_acc]
+  · simp [unwindWithTrace_acc, pushCleanups_acc]
+
+structure IsolateFrame where
+  isoDepth : Nat
+  managed : List Loc
+  unmanagedLive : List Loc
+  deriving DecidableEq, Repr
+
+def IsolateFrame.r201Checked (f : IsolateFrame) : Bool :=
+  f.unmanagedLive.isEmpty
+
+def Store.WellTrackedInIsolate (s : Store) (f : IsolateFrame) : Prop :=
+  ∀ l r p, s l = some { region := r, state := .alive p } → r ≥ f.isoDepth →
+    l ∈ f.managed ∨ l ∈ f.unmanagedLive
+
+theorem freeLoc_alive_inv (s : Store) (target l : Loc) (r : Reg) (p : Nat)
+    (h : s.freeLoc target l = some { region := r, state := .alive p }) :
+    l ≠ target ∧ s l = some { region := r, state := .alive p } := by
+  unfold Store.freeLoc at h
+  by_cases heq : l = target
+  · subst heq
+    simp at h
+    split at h
+    · cases h
+    · injection h with hs
+      have hst := congrArg Slot.state hs
+      cases hst
+  · simp [heq] at h
+    exact ⟨heq, h⟩
+
+theorem unwindCleanups_alive_inv : ∀ (cleanups : List Loc) (s : Store) (l : Loc) (r : Reg) (p : Nat),
+    unwindCleanups s cleanups l = some { region := r, state := .alive p } →
+    l ∉ cleanups ∧ s l = some { region := r, state := .alive p }
+  | [], s, _, _, _, h => ⟨by simp, h⟩
+  | x :: rest, s, l, r, p, h => by
+    rcases unwindCleanups_alive_inv rest (s.freeLoc x) l r p h with ⟨hnot_rest, hfree⟩
+    rcases freeLoc_alive_inv s x l r p hfree with ⟨hne, horig⟩
+    refine ⟨?_, horig⟩
+    intro hmem
+    cases hmem with
+    | head => exact hne rfl
+    | tail _ ht => exact hnot_rest ht
+
+theorem isolate_well_typed_zero_live_leaks
+    (s : Store)
+    (f : IsolateFrame)
+    (htrack : s.WellTrackedInIsolate f)
+    (hr201 : f.r201Checked = true)
+    (hmanaged : ∀ l, l ∈ f.managed → ∃ r p, s l = some { region := r, state := .alive p } ∧ r ≥ f.isoDepth) :
+    let sAfter := unwindCleanups s f.managed
+    (∀ l r p, r ≥ f.isoDepth → sAfter l ≠ some { region := r, state := .alive p }) ∧
+    (∀ outer r st, s outer = some { region := r, state := st } → r < f.isoDepth →
+      sAfter outer = some { region := r, state := st }) := by
+  refine ⟨?_, ?_⟩
+  · intro l r p hge halive
+    rcases unwindCleanups_alive_inv f.managed s l r p halive with ⟨hnot_man, horig⟩
+    have hempty : f.unmanagedLive = [] := List.isEmpty_iff.mp hr201
+    cases htrack l r p horig hge with
+    | inl hman => exact hnot_man hman
+    | inr hunman =>
+      rw [hempty] at hunman
+      cases hunman
+  · exact (isolate_trap_discharges_linear_and_preserves_outer f.isoDepth s f.managed hmanaged).2
+
+inductive StorageWidth where
+  | u8
+  | u16
+  | u32
+  | i8
+  | i16
+  | i32
+  | i64
+  deriving DecidableEq, Repr
+
+def StorageWidth.lo : StorageWidth → Int
+  | .u8 => 0
+  | .u16 => 0
+  | .u32 => 0
+  | .i8 => -128
+  | .i16 => -32768
+  | .i32 => -2147483648
+  | .i64 => -9223372036854775808
+
+def StorageWidth.hi : StorageWidth → Int
+  | .u8 => 255
+  | .u16 => 65535
+  | .u32 => 4294967295
+  | .i8 => 127
+  | .i16 => 32767
+  | .i32 => 2147483647
+  | .i64 => 9223372036854775807
+
+def StorageWidth.modulus : StorageWidth → Int
+  | .u8 => 256
+  | .u16 => 65536
+  | .u32 => 4294967296
+  | .i8 => 256
+  | .i16 => 65536
+  | .i32 => 4294967296
+  | .i64 => 18446744073709551616
+
+def StorageWidth.encode (w : StorageWidth) (x : Int) : Int :=
+  x % w.modulus
+
+def StorageWidth.decode (w : StorageWidth) (raw : Int) : Int :=
+  if raw > w.hi then raw - w.modulus else raw
+
+theorem decode_encode_bounded (lo hi m x : Int)
+    (hzero : 0 ≤ lo + m) (hhi_m : hi < m) (hsplit : hi < lo + m)
+    (hlo : lo ≤ x) (hhi : x ≤ hi) :
+    (if (x % m) > hi then (x % m) - m else (x % m)) = x := by
+  by_cases hnn : 0 ≤ x
+  · have hlt : x < m := Int.lt_of_le_of_lt hhi hhi_m
+    have hmod : x % m = x := Int.emod_eq_of_lt hnn hlt
+    rw [hmod]
+    have hngt : ¬ (x > hi) := Int.not_lt.mpr hhi
+    split
+    · contradiction
+    · rfl
+  · have hneg : x < 0 := Int.lt_of_not_ge hnn
+    have hadd_le : lo + m ≤ x + m := Int.add_le_add_right hlo m
+    have hadd_nn : 0 ≤ x + m := Int.le_trans hzero hadd_le
+    have hadd_lt : x + m < m := by
+      have h1 := Int.add_lt_add_right hneg m
+      rw [Int.zero_add] at h1
+      exact h1
+    have hmod : x % m = x + m := by
+      rw [← Int.add_emod_right x m]
+      exact Int.emod_eq_of_lt hadd_nn hadd_lt
+    rw [hmod]
+    have hgt : x + m > hi := Int.lt_of_lt_of_le hsplit hadd_le
+    split
+    · exact Int.add_sub_cancel x m
+    · contradiction
+
+theorem storage_width_write_preserves_value (w : StorageWidth) (x : Int)
+    (hlo : w.lo ≤ x) (hhi : x ≤ w.hi) :
+    w.decode (w.encode x) = x := by
+  cases w <;>
+    exact decode_encode_bounded _ _ _ x (by decide) (by decide) (by decide) hlo hhi
 
 end RainCore

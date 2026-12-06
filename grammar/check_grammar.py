@@ -96,7 +96,10 @@ def main() -> int:
         ("upper_call_expr", "module T\nfn main() -> Int { return Foo(1) }\n"),
         ("postfix_dot_upper", "module T\nfn main() -> Int { let x = 1\n return x.Bar }\n"),
         ("empty_module", "module Empty\n"),
-        ("try_non_call_stmt", "module T\nfn main() -> Result(Int, Int) { try -1\n return ok(0) }\n"),
+        (
+            "try_non_call_stmt",
+            "module T\nfn main() -> Result(Int, Int) { try -1\n return ok(0) }\n",
+        ),
         ("bad_str_escape", "module T\nfn main() -> Int { let s = \"a\\qb\"\n return 0 }\n"),
     ]
     for rname, rsrc in inline_rejects:
