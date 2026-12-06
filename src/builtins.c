@@ -337,7 +337,7 @@ static TypeRef *check_freeze_builtin(Checker *ck, Expr *e, Env *env,
                      "freeze only monotonic Arenas; use Pool(T) when removing slots");
         }
         check_var_access_barriers(ck, a0, vb, MODE_TAKE);
-        check_owner_lock(ck, env, vb->name, true, false, e->line, e->col);
+        check_owner_lock(ck, env, vb->name, false, false, e->line, e->col);
         a0->resolved_type = vb->type_ref;
         vb->moved = true;
         vb->moved_line = e->line;

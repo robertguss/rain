@@ -37,7 +37,7 @@ To stress every Rain v0.3 pillar simultaneously under hostile network, storage, 
 - **Bison IELR(1) grammar:** `0` shift/reduce, `0` reduce/reduce conflicts
 - **ASan + UBSan (`dev+sanitize`) & Release (`-O3 -flto=thin`):** deterministic output `1616`, `0` leaks, `0` UB
 - **ThreadSanitizer (`-fsanitize=thread`):** `0` data races, `0` deadlocks
-- **1,000-Seed VOPR Hammer (`rain sim --seeds 1000 --faults net,files,clock,sched,crash --rate 15 --sanitize`):** **`1,000/1,000` seeds passed** (**`283,547` events**, **`42,439` injected faults**, `0` deadlocks, `0` election violations, `0` log divergence, `0` WAL corruption)
+- **1,000-Seed VOPR Hammer (`rain sim --seeds 1000 --faults net,files,clock,oom,sched,crash --rate 15 --sanitize`):** **`1,000/1,000` seeds passed** (**`298,008` events**, **`44,512` injected faults**, `0` deadlocks, `0` election violations, `0` log divergence, `0` WAL corruption)
 
 ---
 
@@ -65,4 +65,10 @@ To save the reviewing agent time, here are the highest-value attack surfaces in 
 2. **Compact storage widths & `wire(le/be)` (`src/interval.c`, `src/emit_c.c`, `src/emit_rt.c`):** Verify signed/unsigned endian round-trips (`i8..i64`, `u8..u32`), unaligned `memcpy` reads, Wuffs `R505` write checks across compound assignments / loops / nested wire fields, and Wuffs `xs[a .. b]` subslice bounds & borrow tracking.
 3. **Zero-GC `isolate` & unwinding (`src/check.c`, `src/check_v02.c`, `src/emit_c.c`, `src/emit_rt.c`):** Probe `R608` isolation barriers (outer mutation, outer `Cown` inside arbitrary containers, transitive `scope`), `R201` unmanaged linear locals across trapping ops, `R204` panic-free closer enforcement, and `setjmp`/`longjmp` LIFO cleanup stack depth restoration across nested `isolate` + `when` + `handle` + `defer`.
 4. **VOPR simulator (`src/emit_sim.c`, `tools/rain_sim.py`):** Probe single-token lockstep determinism, deadlock detection (`rc=99`), asymmetric TCP partitions + listener-close backlog RST + full-backlog rejection, torn-write WAL crash recovery, and masked fault replay fidelity.
-5. **Lean 4 formal core (`formal/RainCore.lean`, `formal/baseline.json`, `formal/kernel_check.py`):** Verify that all 20 locked theorems remain constructive (`[]` / `[propext]`, zero `Quot.sound` / `Classical.choice` / `sorry`) and faithfully model `isolate` panic discharge, LIFO linear cleanup unwinding, and 7-width Option 3 two's-complement round-trip soundness.
+5. **Lean 4 formal core (`formal/RainCore.lean`, `formal/baseline.json`, `formal/kernel_check.py`):** Verify that all 22 locked theorems and 71 SHA-256-locked definitions remain constructive (`[]` / `[propext]`, zero `Quot.sound` / `Classical.choice` / `sorry`, macro/notation spoofing forbidden) and faithfully model `isolate` panic discharge, ordered LIFO linear cleanup unwinding, `R201` zero-live-leak completeness, and 7-width Option 3 two's-complement round-trip soundness.
+
+---
+
+## 5. Full PR 2 Adversarial Audit Follow-Up (26 Findings Closed & Locked)
+
+Following the initial v0.3 build, a full-repository adversarial review uncovered 26 soundness, codegen, VOPR replay, tooling, formal, and hygiene edge cases (`C1`–`C11`, `R1`–`R10`, `N1`–`N5`) — including `retry`/`freeze`/outer-field `inout` inside `isolate`, `expect` & pending linear temporaries across `Panic`, multi-object `__attribute__((weak))` runtime state coalescing, cyclic/oversized/empty `wire` structs, wrapping `+%` in Wuffs bounds guards, subslice `xs[a..b]` borrow/call-alias locking, `inout Slice(r)` region invariance, `var` reassignment `len_range` invalidation, linear field move projection, bijective `Z`-escaped monomorphization, 4,096-event arbitrary-width VOPR `--mask` replay + deterministic `cown_id` + per-stream FIFO TCP delivery + durable VFS prefix preservation, non-blocking contested multi-candidate Raft elections + strict WAL recovery under `oom`, `22/22` Lean 4 theorems + `71/71` SHA-256 definition locks, and string-stripped `499`-function TigerStyle verification. Every finding is fixed and permanently guarded by `check_v03_adversarial_regressions` in [`tests/run_all.py`](../../tests/run_all.py).

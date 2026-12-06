@@ -2,7 +2,7 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Phases 0–7 Complete (Rain v0.3 — Monomorphized Generics, Zero-Copy `wire(le/be)` Structs, VOPR Single-Token Simulation, Zero-GC `isolate` & 20/20 Lean 4 Proofs)
+## Current Phase: Phases 0–7 Complete (Rain v0.3 — Monomorphized Generics, Zero-Copy `wire(le/be)` Structs, VOPR Single-Token Simulation, Zero-GC `isolate` & 22/22 Lean 4 Proofs)
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Locked architectural pillars and non-goals.

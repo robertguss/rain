@@ -827,7 +827,6 @@ static bool expr_uses_owner(const Env *env, const Expr *e, const char *owner, ui
         return false;
     }
     if (e->kind == EX_VAR) {
-        if (strcmp(e->u.var_name, owner) == 0) { return true; }
         const VarBind *vb = env_find((Env *)env, e->u.var_name);
         const VarBind *ob = env_find((Env *)env, owner);
         const char *alt = (ob != NULL && ob->owner_region_param[0] == '@')
@@ -840,6 +839,8 @@ static bool expr_uses_owner(const Env *env, const Expr *e, const char *owner, ui
                expr_uses_owner(env, e->u.index_expr.index, owner, depth + 1u);
     }
     if (e->kind == EX_SUBSLICE) {
+        const char *sr = expr_root_var(e->u.subslice.base);
+        if (sr != NULL && strcmp(sr, owner) == 0) { return true; }
         return expr_uses_owner(env, e->u.subslice.base, owner, depth + 1u) ||
                expr_uses_owner(env, e->u.subslice.start, owner, depth + 1u) ||
                expr_uses_owner(env, e->u.subslice.end, owner, depth + 1u);
@@ -1174,11 +1175,11 @@ static void check_user_call_arg(Checker *ck, const FnDef *fn, const ParamDef *pd
         if (rb != NULL) { check_owner_lock(ck, env, rb->name, false, false, arg->line, 1u); }
     }
     char apath[128] = "";
-    (void)expr_access_path(arg->expr, apath);
-    ParamMode amode = (pd->mode == MODE_TAKE && type_is_free(ck->prog, pd->type_ref, 0u))
-                          ? MODE_READ
-                          : pd->mode;
-    check_call_alias(ck, amode, apath, arg->line, reads, &rcnt[0], writes, &wcnt[0]);
+    bool free_copy = (pd->mode == MODE_TAKE && type_is_free(ck->prog, pd->type_ref, 0u));
+    if (!free_copy) {
+        (void)expr_access_path(arg->expr, apath);
+        check_call_alias(ck, pd->mode, apath, arg->line, reads, &rcnt[0], writes, &wcnt[0]);
+    }
     TypeRef *at = check_expr(ck, arg->expr, env, ret_ty, effs, pd->mode);
     if (pd->mode == MODE_INOUT) {
         const char *rv = expr_root_var(arg->expr);

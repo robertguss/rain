@@ -7,7 +7,7 @@ Rain's engineering style adapts [TigerBeetle's TigerStyle](https://github.com/ti
 ## 1. Safety & Control Flow
 
 - **Hard function length cap: `<= 70` lines** per C function in `src/`. Split large passes by centralizing control flow (`switch`/`if`) in the parent and extracting pure leaf helpers ("push `if`s up and `for`s down").
-- **Hard line length cap: `<= 100` columns** across `src/`, `grammar/lex.c`, and `tools/rain.py`, using 4-space indentation.
+- **Hard line length cap: `<= 100` columns** across `src/`, `grammar/`, `tools/`, and `formal/`, using 4-space indentation.
 - **Explicit upper bounds on everything:**
   - Every parser/checker recursion tracks `depth` against `RAIN_MAX_AST_DEPTH` (128), returning diagnostic `R003` rather than overflowing the stack.
   - Every table, token buffer, environment, and loop has an explicit finite cap (`RAIN_MAX_TOKENS`, `RAIN_MAX_ENV_VARS`, `RAIN_MAX_ARGS`, `RAIN_MAX_FIELDS`, `RAIN_MAX_REGIONS`).
@@ -44,8 +44,8 @@ Rain's engineering style adapts [TigerBeetle's TigerStyle](https://github.com/ti
 ## 3. Mechanical Enforcement
 
 `tests/run_all.py` enforces the objective rules automatically on every run:
-1. Every C function in `src/` is `<= 70` lines.
-2. Every line in `src/` is `<= 100` columns.
-3. Zero code comments across `src/`, `tools/`, `grammar/` (excluding `reject/` fixtures), `formal/`, `examples/`, and `tests/`.
+1. Every C function in `src/` is `<= 70` lines (verified with C literal stripping and multi-line signature tracking).
+2. Every line across `src/`, `grammar/`, `tools/`, and `formal/*.py` is `<= 100` columns, with zero compound `assert(a && b)` statements.
+3. Zero code comments across `src/`, `tools/`, `grammar/` (excluding `reject/` fixtures), `formal/`, `examples/`, `stage1/`, and `tests/`, plus `rain format --check --forbid-comments` across all `.rain` files.
 4. Zero compiler warnings under `-std=c17 -Wall -Wextra -Werror` and clean execution under ASan + UBSan.
 5. Zero bytes of build artifacts left in the repository.
