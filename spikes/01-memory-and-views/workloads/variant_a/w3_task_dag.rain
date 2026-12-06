@@ -1,0 +1,32 @@
+linear struct LogFile { fd: Int }
+arena struct TaskNode { id: Int, next: Handle(TaskNode) }
+
+extern fn dag_new(cap: Int) -> Arena(TaskNode)
+extern fn dag_free(g: take Arena(TaskNode)) -> Unit
+extern fn dag_add(g: inout Arena(TaskNode), id: Int) -> Handle(TaskNode)
+extern fn dag_link(g: inout Arena(TaskNode), from_n: Handle(TaskNode), to_n: Handle(TaskNode)) -> Result(Int, Int)
+extern fn dag_step(g: read Arena(TaskNode), cur: Handle(TaskNode)) -> Handle(TaskNode)
+extern fn log_open(id: Int) -> Result(LogFile, Int)
+extern fn log_write(f: read LogFile, node: Handle(TaskNode)) -> Result(Int, Int)
+extern fn log_close(f: take LogFile) -> Unit
+extern fn spawn_send(g: take Arena(TaskNode)) -> Unit
+
+fn build_and_link(g: inout Arena(TaskNode), log: read LogFile) -> Result(Handle(TaskNode), Int) {
+    let a = dag_add(inout g, 1)
+    let b = dag_add(inout g, 2)
+    let c1 = try dag_link(inout g, a, b)
+    let c2 = try dag_link(inout g, b, a)
+    let w = try log_write(read log, a)
+    let nxt = dag_step(read g, a)
+    return ok(nxt)
+}
+
+fn run_scheduler(log_id: Int) -> Result(Int, Int) {
+    with log = try log_open(log_id) {
+        with dag = dag_new(128) {
+            let root = try build_and_link(inout dag, read log)
+            let w = try log_write(read log, root)
+            return ok(w)
+        } close dag_free(dag)
+    } close log_close(log)
+}

@@ -1,0 +1,42 @@
+value struct Span { start: Int, len: Int }
+value struct RequestSpans { method: Span, path: Span }
+linear struct Socket { fd: Int }
+struct RingBuf { cap: Int }
+local struct RequestView { method: Slice, path: Slice }
+
+extern fn open_socket(port: Int) -> Result(Socket, Int)
+extern fn close_socket(s: take Socket) -> Unit
+extern fn ring_new(cap: Int) -> RingBuf
+extern fn ring_read_from(s: read Socket, rb: inout RingBuf) -> Result(Int, Int)
+extern fn ring_bytes(rb: read RingBuf) -> Bytes
+extern fn slice_bytes(buf: read Bytes, start: Int, len: Int) -> Slice
+extern fn span_of(start: Int, len: Int) -> Span
+extern fn view_len(s: read Slice) -> Int
+extern fn bytes_valid(buf: read Bytes) -> Result(Int, Int)
+
+fn parse_spans(buf: read Bytes) -> Result(RequestSpans, Int) {
+    let n = try bytes_valid(read buf)
+    let m = span_of(0, n)
+    let p = span_of(n, 8)
+    return ok(RequestSpans { method: m, path: p })
+}
+
+fn route_view(req: read RequestView) -> Int {
+    let a = view_len(read req.method)
+    return a
+}
+
+fn serve_once(port: Int) -> Result(Int, Int) {
+    with sock = try open_socket(port) {
+        var rb = ring_new(4096)
+        let n = try ring_read_from(read sock, inout rb)
+        let raw = ring_bytes(read rb)
+        let spans = try parse_spans(read raw)
+        let view = RequestView {
+            method: slice_bytes(read raw, spans.method.start, spans.method.len),
+            path: slice_bytes(read raw, spans.path.start, spans.path.len)
+        }
+        let status = route_view(read view)
+        return ok(status)
+    } close close_socket(sock)
+}

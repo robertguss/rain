@@ -1,0 +1,35 @@
+linear struct LogFile { fd: Int }
+arena struct TaskNode { id: Int }
+
+extern fn dag_new(cap: Int) -> Arena(TaskNode)
+extern fn dag_free(g: Arena(TaskNode)) -> Unit
+extern fn dag_add[r](g: MutRef(Arena(TaskNode), r), id: Int) -> Handle(TaskNode, r)
+extern fn dag_link[r](g: MutRef(Arena(TaskNode), r), from_n: Handle(TaskNode, r), to_n: Handle(TaskNode, r)) -> Result(Int, Int)
+extern fn dag_step[r](g: MutRef(Arena(TaskNode), r), cur: Handle(TaskNode, r)) -> Handle(TaskNode, r)
+extern fn log_open(id: Int) -> Result(LogFile, Int)
+extern fn log_write[rl, rg](f: Ref(LogFile, rl), node: Handle(TaskNode, rg)) -> Result(Int, Int)
+extern fn log_close(f: LogFile) -> Unit
+
+fn build_and_link[rg, rl](g: MutRef(Arena(TaskNode), rg), log: Ref(LogFile, rl)) -> Result(Handle(TaskNode, rg), Int) {
+    let a = dag_add[rg](g, 1)
+    let b = dag_add[rg](g, 2)
+    let c1 = try dag_link[rg](g, a, b)
+    let c2 = try dag_link[rg](g, b, a)
+    let w = try log_write[rl, rg](log, a)
+    let nxt = dag_step[rg](g, a)
+    return ok(nxt)
+}
+
+fn run_scheduler(log_id: Int) -> Result(Int, Int) {
+    with log = try log_open(log_id) {
+        with dag = dag_new(128) {
+            borrow log as log_ref in rl {
+                borrow_mut dag as dag_ref in rg {
+                    let root = try build_and_link[rg, rl](dag_ref, log_ref)
+                    let w = try log_write[rl, rg](log_ref, root)
+                    return ok(w)
+                }
+            }
+        } close dag_free(dag)
+    } close log_close(log)
+}

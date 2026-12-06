@@ -1,0 +1,42 @@
+linear struct Socket { fd: Int }
+struct RingBuf { cap: Int }
+struct RequestView[r] { method: Ref(Bytes, r), path: Ref(Bytes, r) }
+
+extern fn open_socket(port: Int) -> Result(Socket, Int)
+extern fn close_socket(s: Socket) -> Unit
+extern fn ring_new(cap: Int) -> RingBuf
+extern fn ring_read_from[r1, r2](s: Ref(Socket, r1), rb: MutRef(RingBuf, r2)) -> Result(Int, Int)
+extern fn ring_bytes[r](rb: Ref(RingBuf, r)) -> Bytes
+extern fn sub_ref[r](buf: Ref(Bytes, r), start: Int, len: Int) -> Ref(Bytes, r)
+extern fn ref_len[r](buf: Ref(Bytes, r)) -> Int
+extern fn bytes_valid[r](buf: Ref(Bytes, r)) -> Result(Int, Int)
+
+fn parse_request[r](buf: Ref(Bytes, r)) -> Result(RequestView(r), Int) {
+    let n = try bytes_valid[r](buf)
+    let m = sub_ref[r](buf, 0, n)
+    let p = sub_ref[r](buf, n, 8)
+    return ok(RequestView[r] { method: m, path: p })
+}
+
+fn route_view[r](req: RequestView(r)) -> Int {
+    return ref_len[r](req.method)
+}
+
+fn serve_once(port: Int) -> Result(Int, Int) {
+    with sock = try open_socket(port) {
+        var rb = ring_new(4096)
+        borrow sock as sock_ref in rs {
+            borrow_mut rb as rb_mut in rbm {
+                let n = try ring_read_from[rs, rbm](sock_ref, rb_mut)
+            }
+        }
+        borrow rb as rb_ref in rbr {
+            let raw = ring_bytes[rbr](rb_ref)
+            borrow raw as raw_ref in rbuf {
+                let view = try parse_request[rbuf](raw_ref)
+                let status = route_view[rbuf](view)
+                return ok(status)
+            }
+        }
+    } close close_socket(sock)
+}

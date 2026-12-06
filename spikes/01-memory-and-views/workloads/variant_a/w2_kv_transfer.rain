@@ -1,0 +1,34 @@
+value struct TransferReceipt { amount: Int, ok_flag: Bool }
+linear struct Tx { id: Int }
+arena struct Account { balance: Int }
+
+extern fn arena_new(cap: Int) -> Arena(Account)
+extern fn arena_free(a: take Arena(Account)) -> Unit
+extern fn arena_push(a: inout Arena(Account), bal: Int) -> Handle(Account)
+extern fn tx_begin(a: inout Arena(Account)) -> Result(Tx, Int)
+extern fn tx_debit(tx: inout Tx, src: Handle(Account), amt: Int) -> Result(Int, Int)
+extern fn tx_credit(tx: inout Tx, dst: Handle(Account), amt: Int) -> Result(Int, Int)
+extern fn tx_commit(tx: take Tx) -> Result(TransferReceipt, Int)
+extern fn tx_rollback(tx: take Tx) -> Unit
+extern fn spawn_send(a: take Arena(Account)) -> Unit
+extern fn should_commit(code: Int) -> Bool
+
+fn transfer(ledger: inout Arena(Account), src: Handle(Account), dst: Handle(Account), amt: Int) -> Result(TransferReceipt, Int) {
+    var tx = try tx_begin(inout ledger)
+    if should_commit(amt) {
+        let receipt = try tx_commit(take tx)
+        return ok(receipt)
+    } else {
+        tx_rollback(take tx)
+        return err(1)
+    }
+}
+
+fn dispatch_batch(amt: Int) -> Result(TransferReceipt, Int) {
+    var ledger = arena_new(64)
+    let a = arena_push(inout ledger, 100)
+    let b = arena_push(inout ledger, 50)
+    let res = transfer(inout ledger, a, b, amt)
+    spawn_send(take ledger)
+    return res
+}

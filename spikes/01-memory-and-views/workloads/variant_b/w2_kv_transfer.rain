@@ -1,0 +1,35 @@
+value struct TransferReceipt { amount: Int, ok_flag: Bool }
+linear struct Tx { id: Int }
+arena struct Account { balance: Int }
+
+extern fn arena_new(cap: Int) -> Arena(Account)
+extern fn arena_free(a: Arena(Account)) -> Unit
+extern fn arena_push[r](a: MutRef(Arena(Account), r), bal: Int) -> Handle(Account, r)
+extern fn tx_begin[r](a: MutRef(Arena(Account), r)) -> Result(Tx, Int)
+extern fn tx_commit(tx: Tx) -> Result(TransferReceipt, Int)
+extern fn tx_rollback(tx: Tx) -> Unit
+extern fn spawn_send(a: Arena(Account)) -> Unit
+extern fn should_commit(code: Int) -> Bool
+
+fn transfer[r](ledger: MutRef(Arena(Account), r), src: Handle(Account, r), dst: Handle(Account, r), amt: Int) -> Result(TransferReceipt, Int) {
+    var tx = try tx_begin[r](ledger)
+    if should_commit(amt) {
+        let receipt = try tx_commit(tx)
+        return ok(receipt)
+    } else {
+        tx_rollback(tx)
+        return err(1)
+    }
+}
+
+fn dispatch_batch(amt: Int) -> Result(TransferReceipt, Int) {
+    var ledger = arena_new(64)
+    var out = err(0)
+    borrow_mut ledger as l_ref in r {
+        let a = arena_push[r](l_ref, 100)
+        let b = arena_push[r](l_ref, 50)
+        out = transfer[r](l_ref, a, b, amt)
+    }
+    spawn_send(ledger)
+    return out
+}
