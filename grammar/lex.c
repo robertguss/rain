@@ -42,6 +42,7 @@ static const KwEntry KEYWORDS[] = {
     {"cown", KW_COWN},
     {"retry", KW_RETRY},
     {"yield", KW_YIELD},
+    {"isolate", KW_ISOLATE},
     {"handle", KW_HANDLE},
     {"scope", KW_SCOPE},
     {"spawn", KW_SPAWN},
@@ -157,6 +158,10 @@ int yylex(void) {
         if (c == '*' && g_pos + 1 < g_len && g_src[g_pos + 1] == '%') {
             g_pos += 2;
             return STAR_WRAP;
+        }
+        if (c == '.' && g_pos + 1 < g_len && g_src[g_pos + 1] == '.') {
+            g_pos += 2;
+            return DOTDOT;
         }
         if (strchr("{}()[],:.=<>+-*/%&|^~", (int)c) != NULL) {
             g_pos++;

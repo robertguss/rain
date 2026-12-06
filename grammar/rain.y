@@ -10,11 +10,11 @@ void yyerror(const char *s);
 %token KW_MODULE KW_IMPORT KW_PUB KW_VALUE KW_LINEAR KW_ARENA
 %token KW_STRUCT KW_ENUM KW_CONST KW_EXTERN KW_FN KW_TEST KW_LET KW_VAR
 %token KW_IF KW_ELSE KW_WHILE KW_MATCH KW_RETURN KW_TRY KW_WITH KW_CLOSE KW_DEFER
-%token KW_WHEN KW_COWN KW_RETRY KW_YIELD KW_HANDLE KW_SCOPE KW_SPAWN
+%token KW_WHEN KW_COWN KW_RETRY KW_YIELD KW_ISOLATE KW_HANDLE KW_SCOPE KW_SPAWN
 %token KW_READ KW_INOUT KW_TAKE KW_OK KW_ERR KW_TRUE KW_FALSE
 %token KW_AND KW_OR KW_NOT
 %token UPPER_IDENT LOWER_IDENT INT_LIT CHAR_LIT STR_LIT
-%token ARROW FAT_ARROW EQEQ BANGEQ LE GE UNDERSCORE
+%token ARROW FAT_ARROW EQEQ BANGEQ LE GE UNDERSCORE DOTDOT
 %token PLUS_WRAP MINUS_WRAP STAR_WRAP
 %token PLUSEQ MINUSEQ PLUS_WRAP_EQ MINUS_WRAP_EQ SHL SHR
 %token ILLEGAL
@@ -75,7 +75,7 @@ opt_pub
     ;
 
 struct_decl
-    : struct_kind KW_STRUCT UPPER_IDENT opt_region_params '{' opt_field_list '}'
+    : struct_kind KW_STRUCT UPPER_IDENT opt_generic_params '{' opt_field_list '}'
     ;
 
 struct_kind
@@ -83,16 +83,22 @@ struct_kind
     | KW_VALUE
     | KW_LINEAR
     | KW_ARENA
+    | LOWER_IDENT '(' LOWER_IDENT ')'
     ;
 
-opt_region_params
+opt_generic_params
     :
-    | '[' region_param_list ']'
+    | '[' generic_param_list ']'
     ;
 
-region_param_list
-    : LOWER_IDENT
-    | region_param_list ',' LOWER_IDENT
+generic_param_list
+    : generic_param
+    | generic_param_list ',' generic_param
+    ;
+
+generic_param
+    : UPPER_IDENT
+    | LOWER_IDENT
     ;
 
 opt_field_list
@@ -115,7 +121,7 @@ opt_comma
     ;
 
 enum_decl
-    : KW_ENUM UPPER_IDENT '{' variant_list opt_comma '}'
+    : KW_ENUM UPPER_IDENT opt_generic_params '{' variant_list opt_comma '}'
     ;
 
 variant_list
@@ -133,7 +139,7 @@ fn_decl
     ;
 
 fn_sig
-    : KW_FN LOWER_IDENT opt_region_params '(' opt_param_list ')' ARROW type_expr opt_effects
+    : KW_FN LOWER_IDENT opt_generic_params '(' opt_param_list ')' ARROW type_expr opt_effects
     ;
 
 opt_param_list
@@ -193,10 +199,10 @@ stmt_list
     ;
 
 stmt
-    : KW_LET LOWER_IDENT '=' rhs_expr
-    | KW_LET UPPER_IDENT '{' opt_field_bind_list '}' '=' expr
-    | KW_VAR LOWER_IDENT '=' rhs_expr
-    | UNDERSCORE '=' expr
+    : KW_LET LOWER_IDENT opt_type_annot '=' rhs_expr
+    | KW_LET UPPER_IDENT opt_type_args '{' opt_field_bind_list '}' '=' expr
+    | KW_VAR LOWER_IDENT opt_type_annot '=' rhs_expr
+    | UNDERSCORE '=' rhs_expr
     | lvalue assign_op rhs_expr
     | KW_RETURN rhs_expr
     | KW_RETRY
@@ -218,9 +224,20 @@ stmt
     | KW_TRY UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
     ;
 
+opt_type_annot
+    :
+    | ':' type_expr
+    ;
+
+opt_type_args
+    :
+    | '(' type_arg_list ')'
+    ;
+
 rhs_expr
     : expr
     | when_chain
+    | KW_ISOLATE block
     ;
 
 opt_cown_close
@@ -362,13 +379,18 @@ postfix_expr
 non_upper_postfix
     : primary_expr
     | UPPER_IDENT '{' opt_field_init_list '}'
+    | UPPER_IDENT '(' type_arg_list ')' '{' opt_field_init_list '}'
     | UPPER_IDENT '.' UPPER_IDENT
     | UPPER_IDENT '.' UPPER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '(' type_arg_list ')' '.' UPPER_IDENT
+    | UPPER_IDENT '(' type_arg_list ')' '.' UPPER_IDENT '(' opt_call_args ')'
     | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
     | UPPER_IDENT '.' LOWER_IDENT
     | UPPER_IDENT '[' expr ']'
+    | UPPER_IDENT '[' expr DOTDOT expr ']'
     | non_upper_postfix '.' LOWER_IDENT
     | non_upper_postfix '[' expr ']'
+    | non_upper_postfix '[' expr DOTDOT expr ']'
     ;
 
 primary_expr
@@ -423,11 +445,15 @@ cond_non_upper_postfix
     : cond_primary
     | UPPER_IDENT '.' UPPER_IDENT
     | UPPER_IDENT '.' UPPER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '(' type_arg_list ')' '.' UPPER_IDENT
+    | UPPER_IDENT '(' type_arg_list ')' '.' UPPER_IDENT '(' opt_call_args ')'
     | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
     | UPPER_IDENT '.' LOWER_IDENT
     | UPPER_IDENT '[' expr ']'
+    | UPPER_IDENT '[' expr DOTDOT expr ']'
     | cond_non_upper_postfix '.' LOWER_IDENT
     | cond_non_upper_postfix '[' expr ']'
+    | cond_non_upper_postfix '[' expr DOTDOT expr ']'
     ;
 
 cond_primary
