@@ -1,0 +1,77 @@
+module NetEffects
+
+struct MsgView[r] {
+    tag: Slice(r),
+    body: Slice(r)
+}
+
+fn parse_msg[r](buf: read[r] Bytes) -> Result(MsgView(r), Int) {
+    let t = try bytes_slice(read buf, 0, 4)
+    let b = try bytes_slice(read buf, 5, 4)
+    return ok(MsgView { tag: t, body: b })
+}
+
+fn echo_request(payload: read Bytes) -> Result(Int, Int) with Net {
+    let kind = net_handler_kind()
+    let reply = try net_loopback_roundtrip(read payload)
+    let view = try parse_msg(read reply)
+    let expected = "PING"
+    let exp_slice = try bytes_slice(read expected, 0, 4)
+    if slice_eq(view.tag, exp_slice) {
+        return ok(kind * 100 + bytes_len(read reply))
+    }
+    return err(5)
+}
+
+fn main() -> Int {
+    let msg = "PING:rain"
+    var r_block = 0
+    var r_iouring = 0
+    var r_mock = 0
+    handle Net with Blocking {
+        r_block = unwrap_or(echo_request(read msg), -1)
+    }
+    handle Net with IoUring {
+        r_iouring = unwrap_or(echo_request(read msg), -1)
+    }
+    handle Net with MockNet {
+        r_mock = unwrap_or(echo_request(read msg), -1)
+    }
+    print_int(r_block)
+    print_int(r_iouring)
+    print_int(r_mock)
+
+    var p1 = 0
+    var p2 = 0
+    handle Net with IoUring {
+        scope {
+            spawn [msg, var p1] {
+                p1 = unwrap_or(echo_request(read msg), -1)
+            }
+            spawn [msg, var p2] {
+                p2 = unwrap_or(echo_request(read msg), -1)
+            }
+        }
+    }
+    print_int(p1 + p2)
+    return 0
+}
+
+test "lexical Net handlers run same function under all three backends" {
+    let msg = "PING:test"
+    var b = 0
+    var k = 0
+    var m = 0
+    handle Net with Blocking {
+        b = try echo_request(read msg)
+    }
+    handle Net with IoUring {
+        k = try echo_request(read msg)
+    }
+    handle Net with MockNet {
+        m = try echo_request(read msg)
+    }
+    expect_eq(b, 109)
+    expect_eq(k, 209)
+    expect_eq(m, 309)
+}

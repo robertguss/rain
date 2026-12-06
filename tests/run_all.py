@@ -139,6 +139,12 @@ def audit_zero_comments() -> None:
                 lines = strip_c_strings_and_check_comments(p.read_text())
             elif p.suffix == ".lean":
                 lines = check_lean_comments(p.read_text())
+            elif p.suffix in (".tla", ".cfg"):
+                text = p.read_text()
+                lines = []
+                for idx, ln in enumerate(text.splitlines(), 1):
+                    if "\\*" in ln or "(*" in ln:
+                        lines.append(idx)
             elif p.suffix == ".rain":
                 text = p.read_text()
                 lines = strip_c_strings_and_check_comments(text) + check_lean_comments(text)
@@ -164,6 +170,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/multi_module/app.rain", ["225"]),
         ("examples/boc_bank.rain", ["1000", "1000", "1000", "3000"]),
         ("examples/boc_parallel.rain", ["6000", "3000"]),
+        ("examples/net_effects.rain", ["109", "209", "309", "418"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -451,6 +458,11 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R605",
         ),
         (
+            "reject_net_builtin_without_effect",
+            "module T\nfn bad() -> Result(Int, Int) { let b = \"hi\"\n let r = try net_loopback_roundtrip(read b)\n return ok(bytes_len(read r)) }\n",
+            "R501",
+        ),
+        (
             "accept_arena_mutation_with_live_handle",
             "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v + handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
             None,
@@ -489,6 +501,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/multi_module/app.rain", 2),
         ("examples/boc_bank.rain", 1),
         ("examples/boc_parallel.rain", 1),
+        ("examples/net_effects.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         if res.returncode != 0:
@@ -496,7 +509,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 7/7 inline tests across 5 modules")
+    print("PASS [rain test --json --sanitize] 8/8 inline tests across 6 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -700,7 +713,13 @@ def main() -> int:
     if f.returncode != 0:
         sys.stderr.write(f.stdout + f.stderr)
         return 1
-    print("PASS [M1.2 & M2.3 formal] 12/12 locked Lean 4 theorems + tamper checks")
+    print("PASS [formal Lean 4] 14/14 locked theorems + tamper checks")
+
+    tla = run_cmd([sys.executable, "formal/tla/check_tla.py"])
+    if tla.returncode != 0:
+        sys.stderr.write(tla.stdout + tla.stderr)
+        return 1
+    print(tla.stdout.strip())
 
     cache_dir = pathlib.Path(tempfile.mkdtemp(prefix="rain-suite-cache-"))
     try:
@@ -720,7 +739,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1 & PHASE 2 CHECKS PASSED")
+    print("\nALL PHASE 1, PHASE 2 & PHASE 3 CHECKS PASSED")
     return 0
 
 

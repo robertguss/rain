@@ -483,4 +483,115 @@ theorem oracle_sound_and_complete (r : EffectRow) (e : Expr) :
         simp only [checkEffectBool, Bool.and_eq_true]
         exact ⟨(ih1 r).mpr h1, (ih2 r).mpr h2⟩
 
+inductive WaitChain (rel : Nat → Nat → Prop) : Nat → Nat → Prop where
+  | single {a b : Nat} (h : rel a b) : WaitChain rel a b
+  | step {a b c : Nat} (h1 : rel a b) (h2 : WaitChain rel b c) : WaitChain rel a c
+
+theorem waitChain_lt
+    {rel : Nat → Nat → Prop}
+    (hord : ∀ a b, rel a b → a < b)
+    {a b : Nat}
+    (hc : WaitChain rel a b) :
+    a < b := by
+  induction hc with
+  | single h => exact hord _ _ h
+  | step h1 _ ih => exact Nat.lt_trans (hord _ _ h1) ih
+
+theorem canonical_lock_order_acyclic
+    {rel : Nat → Nat → Prop}
+    (hord : ∀ a b, rel a b → a < b)
+    {x : Nat}
+    (hcycle : WaitChain rel x x) :
+    False := by
+  exact Nat.lt_irrefl x (waitChain_lt hord hcycle)
+
+structure TransferOp where
+  src : Nat
+  dst : Nat
+  amt : Nat
+  deriving DecidableEq, Repr
+
+def applyPairTransfer (a b amt : Nat) : Nat × Nat :=
+  if amt ≤ a then (a - amt, b + amt) else (a, b)
+
+theorem applyPairTransfer_conserves (a b amt : Nat) :
+    (applyPairTransfer a b amt).1 + (applyPairTransfer a b amt).2 = a + b := by
+  unfold applyPairTransfer
+  split
+  · rename_i hle
+    dsimp only
+    have h1 : (a - amt) + (b + amt) = (a - amt) + (amt + b) := by rw [Nat.add_comm b amt]
+    have h2 : (a - amt) + (amt + b) = ((a - amt) + amt) + b := by rw [Nat.add_assoc]
+    have h3 : (a - amt) + amt = a := Nat.sub_add_cancel hle
+    rw [h1, h2, h3]
+  · rfl
+
+def applyTransfers3 (s : Nat × Nat × Nat) : List TransferOp → Nat × Nat × Nat
+  | [] => s
+  | op :: rest =>
+    let (b1, b2, b3) := s
+    let next :=
+      match op.src, op.dst with
+      | 0, 1 =>
+        let p := applyPairTransfer b1 b2 op.amt
+        (p.1, p.2, b3)
+      | 1, 2 =>
+        let p := applyPairTransfer b2 b3 op.amt
+        (b1, p.1, p.2)
+      | 2, 0 =>
+        let p := applyPairTransfer b3 b1 op.amt
+        (p.2, b2, p.1)
+      | _, _ => s
+    applyTransfers3 next rest
+
+theorem serialized_boc_transfers_linearizable
+    (b1 b2 b3 : Nat) (ops : List TransferOp) :
+    let res := applyTransfers3 (b1, b2, b3) ops
+    res.1 + res.2.1 + res.2.2 = b1 + b2 + b3 := by
+  induction ops generalizing b1 b2 b3 with
+  | nil => rfl
+  | cons op rest ih =>
+    cases op with
+    | mk s d amt =>
+      match s, d with
+      | 0, 1 =>
+        have hc := applyPairTransfer_conserves b1 b2 amt
+        have hr := ih (applyPairTransfer b1 b2 amt).1 (applyPairTransfer b1 b2 amt).2 b3
+        change (applyTransfers3 ((applyPairTransfer b1 b2 amt).1,
+            (applyPairTransfer b1 b2 amt).2, b3) rest).1 +
+            (applyTransfers3 ((applyPairTransfer b1 b2 amt).1,
+            (applyPairTransfer b1 b2 amt).2, b3) rest).2.1 +
+            (applyTransfers3 ((applyPairTransfer b1 b2 amt).1,
+            (applyPairTransfer b1 b2 amt).2, b3) rest).2.2 = b1 + b2 + b3
+        dsimp only at hr
+        rw [hr, hc]
+      | 1, 2 =>
+        have hc := applyPairTransfer_conserves b2 b3 amt
+        have hr := ih b1 (applyPairTransfer b2 b3 amt).1 (applyPairTransfer b2 b3 amt).2
+        change (applyTransfers3 (b1, (applyPairTransfer b2 b3 amt).1,
+            (applyPairTransfer b2 b3 amt).2) rest).1 +
+            (applyTransfers3 (b1, (applyPairTransfer b2 b3 amt).1,
+            (applyPairTransfer b2 b3 amt).2) rest).2.1 +
+            (applyTransfers3 (b1, (applyPairTransfer b2 b3 amt).1,
+            (applyPairTransfer b2 b3 amt).2) rest).2.2 = b1 + b2 + b3
+        dsimp only at hr
+        rw [hr, Nat.add_assoc, hc, ← Nat.add_assoc]
+      | 2, 0 =>
+        have hc := applyPairTransfer_conserves b3 b1 amt
+        have hr := ih (applyPairTransfer b3 b1 amt).2 b2 (applyPairTransfer b3 b1 amt).1
+        change (applyTransfers3 ((applyPairTransfer b3 b1 amt).2, b2,
+            (applyPairTransfer b3 b1 amt).1) rest).1 +
+            (applyTransfers3 ((applyPairTransfer b3 b1 amt).2, b2,
+            (applyPairTransfer b3 b1 amt).1) rest).2.1 +
+            (applyTransfers3 ((applyPairTransfer b3 b1 amt).2, b2,
+            (applyPairTransfer b3 b1 amt).1) rest).2.2 = b1 + b2 + b3
+        dsimp only at hr
+        rw [hr]
+        have hre : (applyPairTransfer b3 b1 amt).2 + b2 + (applyPairTransfer b3 b1 amt).1 =
+            ((applyPairTransfer b3 b1 amt).1 + (applyPairTransfer b3 b1 amt).2) + b2 := by
+          rw [Nat.add_comm ((applyPairTransfer b3 b1 amt).2 + b2), ← Nat.add_assoc]
+        rw [hre, hc, Nat.add_comm b3 b1, Nat.add_assoc, Nat.add_comm b3 b2, ← Nat.add_assoc]
+      | 0, 0 | 0, _ + 2 | 1, 0 | 1, 1 | 1, _ + 3 | 2, _ + 1 | _ + 3, _ =>
+        exact ih b1 b2 b3
+
 end RainCore

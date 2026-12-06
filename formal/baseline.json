@@ -10,5 +10,7 @@
   "RainCore.stale_handle_fails_after_remove_and_reuse": "\u2200 (gen payload newPayload : Nat), have removed := (RainCore.TombstoneCell.live gen payload).remove; have reused := RainCore.TombstoneCell.reuse newPayload removed; RainCore.TombstoneCell.lookup gen removed = none \u2227 RainCore.TombstoneCell.lookup gen reused = none",
   "RainCore.multistep_preserves_effect_safety": "\u2200 {r : RainCore.EffectRow} {e e' : RainCore.Expr}, RainCore.HasEffect r e \u2192 RainCore.MultiStep RainCore.exprRS e e' \u2192 RainCore.HasEffect r e'",
   "RainCore.panic_free_multistep_progress": "\u2200 {r : RainCore.EffectRow} {e : RainCore.Expr}, RainCore.HasEffect r e \u2192 r.panic = false \u2192 (\u2203 n, e = RainCore.Expr.val n) \u2228 \u2203 e', RainCore.exprRS.step e e'",
-  "RainCore.oracle_sound_and_complete": "\u2200 (r : RainCore.EffectRow) (e : RainCore.Expr), RainCore.checkEffectBool r e = true \u2194 RainCore.HasEffect r e"
+  "RainCore.oracle_sound_and_complete": "\u2200 (r : RainCore.EffectRow) (e : RainCore.Expr), RainCore.checkEffectBool r e = true \u2194 RainCore.HasEffect r e",
+  "RainCore.canonical_lock_order_acyclic": "\u2200 {rel : Nat \u2192 Nat \u2192 Prop}, (\u2200 (a b : Nat), rel a b \u2192 a < b) \u2192 \u2200 {x : Nat}, RainCore.WaitChain rel x x \u2192 False",
+  "RainCore.serialized_boc_transfers_linearizable": "\u2200 (b1 b2 b3 : Nat) (ops : List RainCore.TransferOp), have res := RainCore.applyTransfers3 (b1, b2, b3) ops; res.fst + res.snd.fst + res.snd.snd = b1 + b2 + b3"
 }

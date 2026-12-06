@@ -379,6 +379,32 @@ static TypeRef *check_cown_builtin(Checker *ck, Expr *e, Env *env,
     return &TY_INT;
 }
 
+static TypeRef *check_net_builtin(Checker *ck, Expr *e, Env *env,
+                                  TypeRef *ret_ty, uint32_t effs) {
+    if ((effs & EFF_NET) == 0u) {
+        diag_add(ck->dl, "R501", e->line, e->col, "net builtin requires unhandled 'Net' effect",
+                 "add 'with Net' to function signature or wrap in 'handle Net with ...'");
+    }
+    if (strcmp(e->u.call.callee, "net_handler_kind") == 0) {
+        if (e->u.call.arg_count != 0u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "net_handler_kind expects 0 arguments",
+                     "call net_handler_kind()");
+        }
+        return &TY_INT;
+    }
+    if (e->u.call.arg_count != 1u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "net_loopback_roundtrip expects 1 Bytes arg",
+                 "pass read payload");
+        return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+    }
+    TypeRef *at = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+    if (!type_eq(at, &TY_BYTES)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "net_loopback_roundtrip expects Bytes",
+                 "pass a read Bytes argument");
+    }
+    return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+}
+
 bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                         uint32_t effs, TypeRef **out_type) {
     assert(ck != NULL);
@@ -394,6 +420,10 @@ bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     }
     if (strcmp(c, "cown_new") == 0 || strcmp(c, "cown_id") == 0) {
         *out_type = check_cown_builtin(ck, e, env, ret_ty, effs);
+        return true;
+    }
+    if (strcmp(c, "net_handler_kind") == 0 || strcmp(c, "net_loopback_roundtrip") == 0) {
+        *out_type = check_net_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
     if (strcmp(c, "is_ok") == 0 || strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) {
