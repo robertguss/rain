@@ -368,13 +368,22 @@ static TypeRef *check_cown_builtin(Checker *ck, Expr *e, Env *env,
         return type_make(ck->arena, "Cown", vty, NULL);
     }
     if (e->u.call.arg_count != 1u) {
-        diag_add(ck->dl, "R309", e->line, e->col, "cown_id expects 1 Cown argument",
+        diag_add(ck->dl, "R309", e->line, e->col, "cown op expects 1 Cown argument",
                  "pass a Cown(T)");
         return &TY_INT;
     }
     TypeRef *ct = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
     if (strcmp(ct->name, "Cown") != 0 || ct->arg0 == NULL) {
-        diag_add(ck->dl, "R602", e->line, e->col, "cown_id expects Cown(T)", "pass a Cown");
+        diag_add(ck->dl, "R602", e->line, e->col, "expected Cown(T) argument", "pass a Cown");
+        return &TY_INT;
+    }
+    if (strcmp(e->u.call.callee, "cown_read") == 0) {
+        if (!type_is_free(ck->prog, ct->arg0, 0u)) {
+            diag_add(ck->dl, "R602", e->line, e->col,
+                     "cown_read requires Cown(T) with Free payload",
+                     "use when(c) to access non-Free cown payloads");
+        }
+        return ct->arg0;
     }
     return &TY_INT;
 }
@@ -554,7 +563,8 @@ bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         *out_type = check_test_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
-    if (strcmp(c, "cown_new") == 0 || strcmp(c, "cown_id") == 0) {
+    if (strcmp(c, "cown_new") == 0 || strcmp(c, "cown_id") == 0 ||
+        strcmp(c, "cown_read") == 0) {
         *out_type = check_cown_builtin(ck, e, env, ret_ty, effs);
         return true;
     }

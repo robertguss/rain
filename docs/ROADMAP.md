@@ -54,7 +54,7 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
 
 ---
 
-## Phase 5 — Real-World Pressure Testing & Stage-1 Self-Hosting
-- [ ] Build real versatile systems workloads in Rain (high-throughput HTTP/TCP proxy, concurrent KV storage engine, streaming parser, and compiler tooling).
-- [ ] Optional TPDE / Cranelift dev JIT runner for `< 20 ms` `rain test` loops.
-- [ ] Self-host `rainc` in Rain (Stage 1), verifying bit-for-bit bootstrap parity and compiling real systems codebases cleanly.
+## Phase 5 — Real-World Pressure Testing & Stage-1 Self-Hosting *(Active)*
+- [x] **M5.1 — Linear Systems Primitives & Real-World Workloads:** Added leak-proof linear `List(T)`, `ByteBuf`, `TcpListener`/`TcpStream`, `cown_read(c)` (`Free`-only snapshot), `Bytes`/`Slice` helpers, and CLI `args_*` (`with Env`); fixed escaped string literal length under ASan; shipped and TSan+ASan/UBSan verified a 4-shard concurrent BoC KV engine with linear WAL (`examples/workloads/kv_store.rain`) and a 5-thread concurrent HTTP/1.1 TCP server with zero-copy routing (`examples/workloads/http_server.rain`).
+- [ ] **M5.2 — Stage-1 Self-Hosted Rain Compiler (`stage1/rainc1.rain`) & Fixed-Point Parity:** Self-host a Rain→C17 compiler in pure Rain that compiles real Rain examples identically to Stage-0 `rainc`, rejects invalid code with JSON diagnostics, and achieves bit-for-bit Stage-2 == Stage-3 fixed-point parity compiling itself.
+- [ ] *(Deferred)* Optional TPDE / Cranelift dev JIT runner for `< 20 ms` `rain test` loops.

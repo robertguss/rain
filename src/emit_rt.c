@@ -380,6 +380,9 @@ static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
         fprintf(o, "    Rain_CownCell_%s *cell = &g_rain_cown_pool_%s[slot];\n", tn, tn);
         fprintf(o, "    (void)pthread_mutex_init(&cell->hdr.mu, NULL);\n");
         fprintf(o, "    cell->val = v; return cell;\n}\n");
+        fprintf(o, "static inline %s rain_cown_read_%s(Rain_Cown_%s c) {\n", ct, tn, tn);
+        fprintf(o, "    rain_cown_lock_one(&c->hdr); %s v = c->val;\n", ct);
+        fprintf(o, "    (void)pthread_mutex_unlock(&c->hdr.mu); return v;\n}\n");
     }
 }
 

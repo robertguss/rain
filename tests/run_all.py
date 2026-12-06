@@ -175,6 +175,8 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/net_effects.rain", ["109", "209", "309", "418"]),
         ("examples/os_capabilities.rain", ["1000", "1250", "34", "8", "audit-ok", "34"]),
         ("examples/ffi_demo/app.rain", ["3421780262", "2309207507", "10"]),
+        ("examples/workloads/kv_store.rain", ["4000", "4000", "4"]),
+        ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -186,6 +188,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
             if got != want:
                 raise AssertionError(f"{rel} ({mode_name}) stdout mismatch: got {got}, want {want}")
         pathlib.Path("/tmp/rain_m41_probe.txt").unlink(missing_ok=True)
+        pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
         print(f"PASS [native run dev+san & release] {rel} -> {want}")
 
 
@@ -543,6 +546,11 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R501",
         ),
         (
+            "reject_cown_read_non_free",
+            "module T\nstruct Box { b: Bytes }\nfn bad() -> Int { let c = cown_new(Box { b: \"hi\" })\n let x = cown_read(c)\n return bytes_len(read x.b) }\n",
+            "R602",
+        ),
+        (
             "accept_arena_mutation_with_live_handle",
             "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v + handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
             None,
@@ -584,6 +592,8 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/net_effects.rain", 1),
         ("examples/os_capabilities.rain", 1),
         ("examples/ffi_demo/app.rain", 1),
+        ("examples/workloads/kv_store.rain", 1),
+        ("examples/workloads/http_server.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         if res.returncode != 0:
@@ -591,7 +601,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 10/10 inline tests across 8 modules")
+    print("PASS [rain test --json --sanitize] 12/12 inline tests across 10 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -719,7 +729,23 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
         prr = subprocess.run([str(par_tsan)], text=True, capture_output=True, timeout=20)
         if prr.returncode != 0 or [ln.strip() for ln in prr.stdout.strip().splitlines()] != ["6000", "3000"]:
             raise AssertionError(f"boc_parallel TSan failed rc={prr.returncode} out={prr.stdout!r} err={prr.stderr!r}")
-    print("PASS [M3.1 & M3.2 TSan + ASan/UBSan] 8-thread BoC + pure-Rain 4-thread scope/spawn: 0 deadlocks, 0 races")
+        for wrel, wwant in [
+            ("examples/workloads/kv_store.rain", ["4000", "4000", "4"]),
+            ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"]),
+        ]:
+            wc = td / (pathlib.Path(wrel).stem + ".c")
+            wbin = td / (pathlib.Path(wrel).stem + "_tsan")
+            we = run_cmd([str(rainc), "emit-c", "--mode", "bin", wrel, "-o", str(wc)])
+            if we.returncode != 0:
+                raise AssertionError(f"emit-c {wrel} failed: {we.stderr}")
+            wcr = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=thread", "-pthread", str(wc), "-o", str(wbin)], text=True, capture_output=True)
+            if wcr.returncode != 0:
+                raise AssertionError(f"compile {wrel} TSan failed: {wcr.stderr}")
+            wrr = subprocess.run([str(wbin)], text=True, capture_output=True, timeout=20)
+            pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
+            if wrr.returncode != 0 or [ln.strip() for ln in wrr.stdout.strip().splitlines()] != wwant:
+                raise AssertionError(f"{wrel} TSan failed rc={wrr.returncode} out={wrr.stdout!r} err={wrr.stderr!r}")
+    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, sharded KV store, and 5-thread HTTP/1.1 TCP server: 0 deadlocks, 0 races")
 
 
 def check_ffi_security_gates(cache_dir: pathlib.Path) -> None:

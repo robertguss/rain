@@ -1,0 +1,213 @@
+module HttpServer
+
+struct HttpReq[r] {
+    method: Slice(r),
+    path: Slice(r)
+}
+
+value struct ServerStats {
+    reqs: Int,
+    ok_200: Int,
+    err_404: Int,
+    sum_val: Int
+}
+
+value struct PortBox {
+    port: Int
+}
+
+fn parse_http_req[r](raw: read[r] Bytes) -> Result(HttpReq(r), Int) {
+    let n = bytes_len(read raw)
+    let full = try bytes_slice(read raw, 0, n)
+    let sp1 = try slice_find_byte(full, 0, 32)
+    let sp2 = try slice_find_byte(full, sp1 + 1, 32)
+    let method = try bytes_slice(read raw, 0, sp1)
+    let path = try bytes_slice(read raw, sp1 + 1, sp2 - sp1 - 1)
+    return ok(HttpReq { method: method, path: path })
+}
+
+fn parse_http_status(raw: read Bytes) -> Result(Int, Int) {
+    let n = bytes_len(read raw)
+    let full = try bytes_slice(read raw, 0, n)
+    let sp1 = try slice_find_byte(full, 0, 32)
+    let code_slice = try bytes_slice(read raw, sp1 + 1, 3)
+    return slice_parse_int(code_slice)
+}
+
+fn build_http_resp(status: Int, body_num: Int, out: inout ByteBuf) -> Result(Unit, Int) {
+    if status == 200 {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"
+        _ = try buf_append_bytes(inout out, read hdr)
+        _ = try buf_append_int(inout out, body_num)
+        return ok(noop())
+    }
+    let nf = "HTTP/1.1 404 Not Found\r\n\r\nnot-found"
+    _ = try buf_append_bytes(inout out, read nf)
+    return ok(noop())
+}
+
+fn noop() -> Unit {
+    _ = 0
+}
+
+fn route_request(raw: read Bytes, stats: Cown(ServerStats), out: inout ByteBuf) -> Result(Int, Int) {
+    let req = try parse_http_req(read raw)
+    let m_get = "GET"
+    let m_post = "POST"
+    let p_health = "/health"
+    let p_add_pfx = "/add/"
+
+    if slice_eq_bytes(req.method, read m_get) and slice_eq_bytes(req.path, read p_health) {
+        when (stats) {
+            stats = ServerStats {
+                reqs: stats.reqs + 1,
+                ok_200: stats.ok_200 + 1,
+                err_404: stats.err_404,
+                sum_val: stats.sum_val
+            }
+        }
+        let snap = cown_read(stats)
+        _ = try build_http_resp(200, snap.reqs, inout out)
+        return ok(200)
+    }
+
+    if slice_eq_bytes(req.method, read m_post) and slice_len(req.path) > 5 {
+        let path_bytes = try bytes_from_slice(req.path)
+        let pfx = try bytes_slice(read path_bytes, 0, 5)
+        if slice_eq_bytes(pfx, read p_add_pfx) {
+            let num_s = try bytes_slice(read path_bytes, 5, bytes_len(read path_bytes) - 5)
+            let delta = try slice_parse_int(num_s)
+            when (stats) {
+                stats = ServerStats {
+                    reqs: stats.reqs + 1,
+                    ok_200: stats.ok_200 + 1,
+                    err_404: stats.err_404,
+                    sum_val: stats.sum_val + delta
+                }
+            }
+            let snap = cown_read(stats)
+            _ = try build_http_resp(200, snap.sum_val, inout out)
+            return ok(200)
+        }
+    }
+
+    when (stats) {
+        stats = ServerStats {
+            reqs: stats.reqs + 1,
+            ok_200: stats.ok_200,
+            err_404: stats.err_404 + 1,
+            sum_val: stats.sum_val
+        }
+    }
+    _ = try build_http_resp(404, 0, inout out)
+    return ok(404)
+}
+
+fn serve_n_requests(port_box: Cown(PortBox), stats: Cown(ServerStats), count: Int) -> Result(Int, Int) with Net {
+    with listener = try tcp_listen(0) {
+        let p = tcp_local_port(read listener)
+        when (port_box) {
+            port_box = PortBox { port: p }
+        }
+        var handled = 0
+        while handled < count {
+            with conn = try tcp_accept(read listener) {
+                let raw = try tcp_recv(read conn)
+                with var resp = try buf_new(512) {
+                    _ = try route_request(read raw, stats, inout resp)
+                    _ = try tcp_send_buf(read conn, read resp)
+                } close buf_free(take resp)
+            } close tcp_close_stream(take conn)
+            handled = handled + 1
+        }
+        return ok(handled)
+    } close tcp_close_listener(take listener)
+}
+
+fn wait_for_port(port_box: Cown(PortBox)) -> Int {
+    var p = 0
+    while p == 0 {
+        let snap = cown_read(port_box)
+        p = snap.port
+    }
+    return p
+}
+
+fn send_http_request(port_box: Cown(PortBox), req_data: read Bytes) -> Result(Int, Int) with Net {
+    let p = wait_for_port(port_box)
+    with sock = try tcp_connect_local(p) {
+        _ = try tcp_send(read sock, read req_data)
+        let resp = try tcp_recv(read sock)
+        return parse_http_status(read resp)
+    } close tcp_close_stream(take sock)
+}
+
+fn main() -> Int {
+    let port_box = cown_new(PortBox { port: 0 })
+    let stats = cown_new(ServerStats { reqs: 0, ok_200: 0, err_404: 0, sum_val: 0 })
+    var served = 0
+    var c1 = 0
+    var c2 = 0
+    var c3 = 0
+    var c4 = 0
+
+    handle Net with Blocking {
+        scope {
+            spawn [port_box, stats, var served] {
+                served = unwrap_or(serve_n_requests(port_box, stats, 4), -1)
+            }
+            spawn [port_box, var c1] {
+                let r = "GET /health HTTP/1.1\r\nHost: local\r\n\r\n"
+                c1 = unwrap_or(send_http_request(port_box, read r), -1)
+            }
+            spawn [port_box, var c2] {
+                let r = "POST /add/100 HTTP/1.1\r\nHost: local\r\n\r\n"
+                c2 = unwrap_or(send_http_request(port_box, read r), -1)
+            }
+            spawn [port_box, var c3] {
+                let r = "POST /add/250 HTTP/1.1\r\nHost: local\r\n\r\n"
+                c3 = unwrap_or(send_http_request(port_box, read r), -1)
+            }
+            spawn [port_box, var c4] {
+                let r = "GET /missing HTTP/1.1\r\nHost: local\r\n\r\n"
+                c4 = unwrap_or(send_http_request(port_box, read r), -1)
+            }
+        }
+    }
+
+    print_int(served)
+    print_int(c1)
+    print_int(c2)
+    print_int(c3)
+    print_int(c4)
+    when (stats) {
+        print_int(stats.reqs)
+        print_int(stats.ok_200)
+        print_int(stats.err_404)
+        print_int(stats.sum_val)
+    }
+    return 0
+}
+
+test "zero-copy HTTP router and status parser" {
+    let stats = cown_new(ServerStats { reqs: 0, ok_200: 0, err_404: 0, sum_val: 0 })
+    let r1 = "POST /add/75 HTTP/1.1\r\nHost: test\r\n\r\n"
+    let r2 = "GET /unknown HTTP/1.1\r\nHost: test\r\n\r\n"
+    with var out1 = try buf_new(512) {
+        let code1 = try route_request(read r1, stats, inout out1)
+        expect_eq(code1, 200)
+        let s1 = try buf_slice(read out1, 0, buf_len(read out1))
+        let b1 = try bytes_from_slice(s1)
+        expect_eq(try parse_http_status(read b1), 200)
+    } close buf_free(take out1)
+    with var out2 = try buf_new(512) {
+        let code2 = try route_request(read r2, stats, inout out2)
+        expect_eq(code2, 404)
+    } close buf_free(take out2)
+    when (stats) {
+        expect_eq(stats.reqs, 2)
+        expect_eq(stats.ok_200, 1)
+        expect_eq(stats.err_404, 1)
+        expect_eq(stats.sum_val, 75)
+    }
+}

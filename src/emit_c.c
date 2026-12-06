@@ -159,6 +159,15 @@ static bool emit_call_arena(Emitter *em, const Expr *e, const char *ct, const ch
         fprintf(o, "    int64_t %s = (int64_t)(uintptr_t)(%s);\n", out_var, a0);
         return true;
     }
+    if (strcmp(c, "cown_read") == 0) {
+        char a0[RAIN_IDENT_LEN_MAX];
+        emit_expr(em, e->u.call.args[0].expr, a0);
+        const TypeRef *cty = e->u.call.args[0].expr->resolved_type;
+        assert(cty != NULL);
+        assert(cty->arg0 != NULL);
+        fprintf(o, "    %s %s = rain_cown_read_%s(%s);\n", ct, out_var, cty->arg0->name, a0);
+        return true;
+    }
     if (strcmp(c, "handle_id") == 0) {
         char a0[RAIN_IDENT_LEN_MAX];
         emit_expr(em, e->u.call.args[0].expr, a0);
@@ -342,6 +351,17 @@ static void emit_expr_compound(Emitter *em, const Expr *e, const char *ct, const
     emit_expr_call(em, e, ct, out_var);
 }
 
+static uint32_t decoded_str_len(const char *s, uint32_t raw_len) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < raw_len; i++) {
+        if (s[i] == '\\' && i + 1u < raw_len) {
+            i += 1u;
+        }
+        n += 1u;
+    }
+    return n;
+}
+
 static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MAX]) {
     assert(em != NULL);
     assert(e != NULL);
@@ -358,10 +378,12 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
         case EX_BOOL:
             fprintf(o, "    bool %s = %s;\n", out_var, e->u.bool_value ? "true" : "false");
             return;
-        case EX_STR:
+        case EX_STR: {
+            uint32_t dlen = decoded_str_len(e->u.str_lit.bytes, e->u.str_lit.length);
             fprintf(o, "    Rain_Bytes %s = rain_bytes_lit(\"%.*s\", %uu);\n",
-                    out_var, (int)e->u.str_lit.length, e->u.str_lit.bytes, e->u.str_lit.length);
+                    out_var, (int)e->u.str_lit.length, e->u.str_lit.bytes, dlen);
             return;
+        }
         case EX_VAR:
             if (is_ptr_var(em, e->u.var_name)) {
                 fprintf(o, "    %s %s = (*%s);\n", ct, out_var, e->u.var_name);
