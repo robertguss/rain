@@ -694,13 +694,43 @@ structure DekkerOutcome where
   mutatorSeesWaiter : Bool
   deriving DecidableEq, Repr
 
-def runDekker (v0 : Nat) : DekkerSchedule → DekkerOutcome
-  | .m1m2w1w2 => { waiterSeesBump := decide (v0 + 1 ≠ v0), mutatorSeesWaiter := false }
-  | .m1w1m2w2 => { waiterSeesBump := decide (v0 + 1 ≠ v0), mutatorSeesWaiter := true }
-  | .m1w1w2m2 => { waiterSeesBump := decide (v0 + 1 ≠ v0), mutatorSeesWaiter := true }
-  | .w1m1m2w2 => { waiterSeesBump := decide (v0 + 1 ≠ v0), mutatorSeesWaiter := true }
-  | .w1m1w2m2 => { waiterSeesBump := decide (v0 + 1 ≠ v0), mutatorSeesWaiter := true }
-  | .w1w2m1m2 => { waiterSeesBump := decide (v0 ≠ v0), mutatorSeesWaiter := true }
+structure DekkerState where
+  version : Nat
+  waiters : Nat
+  waiterSeesBump : Bool
+  mutatorSeesWaiter : Bool
+  deriving DecidableEq, Repr
+
+inductive DekkerOp where
+  | m1
+  | m2
+  | w1
+  | w2
+  deriving DecidableEq, Repr
+
+def stepDekker (v0 : Nat) (st : DekkerState) : DekkerOp → DekkerState
+  | .m1 => { st with version := st.version + 1 }
+  | .m2 => { st with mutatorSeesWaiter := decide (st.waiters > 0) }
+  | .w1 => { st with waiters := st.waiters + 1 }
+  | .w2 => { st with waiterSeesBump := decide (st.version ≠ v0) }
+
+def scheduleOps : DekkerSchedule → List DekkerOp
+  | .m1m2w1w2 => [.m1, .m2, .w1, .w2]
+  | .m1w1m2w2 => [.m1, .w1, .m2, .w2]
+  | .m1w1w2m2 => [.m1, .w1, .w2, .m2]
+  | .w1m1m2w2 => [.w1, .m1, .m2, .w2]
+  | .w1m1w2m2 => [.w1, .m1, .w2, .m2]
+  | .w1w2m1m2 => [.w1, .w2, .m1, .m2]
+
+def runDekker (v0 : Nat) (sched : DekkerSchedule) : DekkerOutcome :=
+  let init : DekkerState := {
+    version := v0,
+    waiters := 0,
+    waiterSeesBump := false,
+    mutatorSeesWaiter := false
+  }
+  let fin := (scheduleOps sched).foldl (stepDekker v0) init
+  { waiterSeesBump := fin.waiterSeesBump, mutatorSeesWaiter := fin.mutatorSeesWaiter }
 
 theorem version_bump_prevents_lost_wakeup
     (v0 : Nat) (sched : DekkerSchedule) :

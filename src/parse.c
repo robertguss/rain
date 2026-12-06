@@ -102,7 +102,7 @@ static TypeRef *parse_type(Parser *p) {
         leave_depth(p);
         return ty;
     }
-    if (match_tok(p, TK_LPAREN)) {
+    if (tok.kind == TK_UPPER && match_tok(p, TK_LPAREN)) {
         uint32_t ac = 0u;
         do {
             if (ac >= RAIN_REGION_PARAM_MAX) {
@@ -843,6 +843,29 @@ static Expr *parse_lvalue(Parser *p) {
     return lhs;
 }
 
+static Stmt *parse_try_call_stmt(Parser *p, Stmt *st, Token tok) {
+    (void)advance_tok(p);
+    Token nt = peek(p, 0u);
+    bool ok_call = (nt.kind == TK_LOWER && peek(p, 1u).kind == TK_LPAREN) ||
+                   (nt.kind == TK_UPPER && peek(p, 1u).kind == TK_DOT &&
+                    peek(p, 2u).kind == TK_LOWER && peek(p, 3u).kind == TK_LPAREN);
+    if (!ok_call) {
+        diag_add(p->dl, "R002", nt.line, nt.col,
+                 "statement 'try' requires a direct function call",
+                 "write 'try fn_call(...)' or '_ = try expr'");
+        p->failed = true;
+        return st;
+    }
+    Expr *w = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    w->kind = EX_TRY;
+    w->line = tok.line;
+    w->col = tok.col;
+    w->u.wrap.inner = parse_primary(p, true);
+    st->kind = ST_CALL;
+    st->u.call_st.call_expr = w;
+    return st;
+}
+
 static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
     if (tok.kind == TK_LET || tok.kind == TK_VAR) {
         (void)advance_tok(p);
@@ -901,9 +924,7 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
         return st;
     }
     if (tok.kind == TK_TRY) {
-        st->kind = ST_CALL;
-        st->u.call_st.call_expr = parse_unary(p, true);
-        return st;
+        return parse_try_call_stmt(p, st, tok);
     }
     diag_add(p->dl, "R002", tok.line, tok.col, "unexpected statement token",
              "expected let, var, _, assignment, return, if, while, match, with, defer, or call");
@@ -1250,8 +1271,18 @@ static void parse_decls(Parser *p, Program *prog) {
         } else {
             diag_add(p->dl, "R002", tok.line, tok.col, "unexpected top-level declaration",
                      "expected struct, enum, const, fn, extern fn, or test");
+            p->failed = true;
             break;
         }
+    }
+    uint32_t total_decls = prog->struct_count + prog->enum_count + prog->const_count +
+                           prog->fn_count + prog->test_count;
+    if (total_decls == 0u && !p->failed) {
+        Token et = peek(p, 0u);
+        diag_add(p->dl, "R002", et.line, et.col,
+                 "module must contain at least one declaration",
+                 "add a fn, struct, enum, const, or test declaration");
+        p->failed = true;
     }
     prog->structs = structs_buf;
     prog->enums = enums_buf;

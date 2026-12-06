@@ -217,7 +217,7 @@ fn classify_kw(src: read ByteBuf, start: Int, len: Int) -> Result(Int, Int) {
     return ok(1)
 }
 
-fn lex_all(src: read ByteBuf, toks: inout List(Tok), st: inout State) -> Result(Unit, Int) {
+fn lex_all(src: read ByteBuf, toks: inout List(Tok), st: inout State, forbid_comments: Bool) -> Result(Unit, Int) {
     let n = buf_len(read src)
     var i = 0
     var line = 1
@@ -232,7 +232,17 @@ fn lex_all(src: read ByteBuf, toks: inout List(Tok), st: inout State) -> Result(
             st.err_code = 1
             st.err_line = line
             return err(1)
-        } else if ch == '/' and i + 1 < n and (unwrap_or(buf_byte_at(read src, i + 1), 0) == '/' or unwrap_or(buf_byte_at(read src, i + 1), 0) == '*') {
+        } else if ch == '/' and i + 1 < n and unwrap_or(buf_byte_at(read src, i + 1), 0) == '/' {
+            if forbid_comments {
+                st.err_code = 1
+                st.err_line = line
+                return err(1)
+            }
+            i = i + 2
+            while i < n and unwrap_or(buf_byte_at(read src, i), 0) != '\n' {
+                i = i + 1
+            }
+        } else if ch == '/' and i + 1 < n and unwrap_or(buf_byte_at(read src, i + 1), 0) == '*' {
             st.err_code = 1
             st.err_line = line
             return err(1)
@@ -1186,22 +1196,32 @@ fn parse_mul(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
             let p3 = ");\n"
             _ = try emit_str(inout out, read p3)
         }
+        else if k == 70 {
+            let p1 = " = rain_div_unchecked(_t"
+            _ = try emit_str(inout out, read p1)
+            _ = try buf_append_int(inout out, lhs.tmp)
+            let o = ", _t"
+            _ = try emit_str(inout out, read o)
+            _ = try buf_append_int(inout out, rhs.tmp)
+            let p3 = ");\n"
+            _ = try emit_str(inout out, read p3)
+        }
+        else if k == 71 {
+            let p1 = " = rain_mod_trap(_t"
+            _ = try emit_str(inout out, read p1)
+            _ = try buf_append_int(inout out, lhs.tmp)
+            let o = ", _t"
+            _ = try emit_str(inout out, read o)
+            _ = try buf_append_int(inout out, rhs.tmp)
+            let p3 = ");\n"
+            _ = try emit_str(inout out, read p3)
+        }
         else {
             let p1 = " = (_t"
             _ = try emit_str(inout out, read p1)
             _ = try buf_append_int(inout out, lhs.tmp)
-            if k == 69 {
-                let o = " * _t"
-                _ = try emit_str(inout out, read o)
-            }
-            else if k == 70 {
-                let o = " / _t"
-                _ = try emit_str(inout out, read o)
-            }
-            else {
-                let o = " % _t"
-                _ = try emit_str(inout out, read o)
-            }
+            let o = " * _t"
+            _ = try emit_str(inout out, read o)
             _ = try buf_append_int(inout out, rhs.tmp)
             let p3 = ");\n"
             _ = try emit_str(inout out, read p3)
@@ -1334,10 +1354,12 @@ fn emit_builtin_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(R
     } close list_free(take args)
 }
 
-fn mark_arg_taken(syms: inout List(Rec), av: Val) -> Result(Unit, Int) {
+fn mark_arg_taken(syms: inout List(Rec), av: Val, st: inout State, line: Int) -> Result(Unit, Int) {
     if av.is_var == 1 and av.vidx >= 0 {
         let r = try list_get(read syms, av.vidx)
-        if r.tag == 7 and r.d == 1 {
+        if r.tag == 7 and r.d == 3 {
+            set_err(inout st, 205, line)
+        } else if r.tag == 7 and r.d == 1 {
             _ = try list_set(inout syms, av.vidx, Rec { tag: 7, s0: r.s0, l0: r.l0, a: r.a, b: r.b, c: r.c, d: 2 })
         }
     }
@@ -1441,7 +1463,7 @@ fn dispatch_call(src: read ByteBuf, syms: inout List(Rec), st: inout State, out:
                 want_ptr = 1
             }
             else {
-                _ = try mark_arg_taken(inout syms, av)
+                _ = try mark_arg_taken(inout syms, av, inout st, ct.line)
             }
             _ = try emit_val_expr(read src, av, want_ptr, inout out)
             i = i + 1
@@ -1472,7 +1494,7 @@ fn dispatch_std_builtin(src: read ByteBuf, syms: inout List(Rec), st: inout Stat
         var rty = 1
         if is_lf {
             rty = 0
-            _ = try mark_arg_taken(inout syms, a0)
+            _ = try mark_arg_taken(inout syms, a0, inout st, ct.line)
         }
         else if is_ll {
             rty = 1
@@ -1557,7 +1579,7 @@ fn dispatch_std_builtin(src: read ByteBuf, syms: inout List(Rec), st: inout Stat
     } else if try slice_is(read src, ct.start, ct.len, read b_bf) {
         rty = 0
         let a0 = try list_get(read args, 0)
-        _ = try mark_arg_taken(inout syms, a0)
+        _ = try mark_arg_taken(inout syms, a0, inout st, ct.line)
     } else if try slice_is(read src, ct.start, ct.len, read b_bl) {
         rty = 1
         ptr0 = 1
@@ -1796,7 +1818,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         _ = eat_tok(read toks, inout st, 52)
         let iv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
         _ = eat_tok(read toks, inout st, 53)
-        _ = try mark_arg_taken(inout syms, iv)
+        _ = try mark_arg_taken(inout syms, iv, inout st, t.line)
         let tid = next_tmp(inout st)
         let ind = "    "
         let sp = " _t"
@@ -1826,7 +1848,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
                         let ft = eat_tok(read toks, inout st, 1)
                         _ = eat_tok(read toks, inout st, 55)
                         let fv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
-                        _ = try mark_arg_taken(inout syms, fv)
+                        _ = try mark_arg_taken(inout syms, fv, inout st, ft.line)
                         _ = try list_push(inout fnames_s, ft.start)
                         _ = try list_push(inout fnames_l, ft.len)
                         _ = try list_push(inout ftmps, fv.tmp)
@@ -1886,7 +1908,9 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         _ = try emit_c_type(read src, read syms, lr.a, inout out)
         _ = try emit_str(inout out, read sp)
         _ = try buf_append_int(inout out, tid)
-        if lr.b == 1 {
+        var vp = 0
+        if lr.b == 1 or lr.b == 3 {
+            vp = 1
             let eqp = " = (*"
             let cp = ");\n"
             _ = try emit_str(inout out, read eqp)
@@ -1899,7 +1923,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
             _ = try emit_src(read src, t.start, t.len, inout out)
             _ = try emit_str(inout out, read sc)
         }
-        return ok(Val { ty: lr.a, tmp: tid, is_var: 1, vs: t.start, vl: t.len, vptr: lr.b, vidx: lidx })
+        return ok(Val { ty: lr.a, tmp: tid, is_var: 1, vs: t.start, vl: t.len, vptr: vp, vidx: lidx })
     }
     set_err(inout st, 2, t.line)
     set_pos(inout st, st.pos +% 1)
@@ -1962,7 +1986,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
                             _ = eat_tok(read toks, inout st, 51)
                             _ = eat_tok(read toks, inout st, 57)
                             let iv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
-                            _ = try mark_arg_taken(inout syms, iv)
+                            _ = try mark_arg_taken(inout syms, iv, inout st, t.line)
                             var i = 0
                             while i < list_len(read fs_l) {
                                 let fs = try list_get(read fs_l, i)
@@ -2014,7 +2038,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         let nt = eat_tok(read toks, inout st, 1)
         _ = eat_tok(read toks, inout st, 57)
         let iv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
-        _ = try mark_arg_taken(inout syms, iv)
+        _ = try mark_arg_taken(inout syms, iv, inout st, t.line)
         let ind = "    "
         let sp = " "
         let eq = " = _t"
@@ -2030,7 +2054,11 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         if try is_linear_ty(read syms, iv.ty) {
             ls = 1
         }
-        _ = try list_push(inout syms, Rec { tag: 7, s0: nt.start, l0: nt.len, a: iv.ty, b: 0, c: st.scope_depth, d: ls })
+        var bf = 0
+        if t.kind == 16 {
+            bf = 2
+        }
+        _ = try list_push(inout syms, Rec { tag: 7, s0: nt.start, l0: nt.len, a: iv.ty, b: bf, c: st.scope_depth, d: ls })
         return ok(false)
     }
     if t.kind == 58 {
@@ -2050,7 +2078,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
     if t.kind == 20 {
         set_pos(inout st, st.pos +% 1)
         let rv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
-        _ = try mark_arg_taken(inout syms, rv)
+        _ = try mark_arg_taken(inout syms, rv, inout st, t.line)
         if rv.ty != st.cur_ret {
             set_err(inout st, 303, t.line)
         }
@@ -2194,13 +2222,15 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
     }
     if t.kind == 22 {
         set_pos(inout st, st.pos +% 1)
+        var wb = 0
         if peek_tok(read toks, st.pos).kind == 16 {
+            wb = 2
             set_pos(inout st, st.pos +% 1)
         }
         let nt = eat_tok(read toks, inout st, 1)
         _ = eat_tok(read toks, inout st, 57)
         let iv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 0)
-        _ = try mark_arg_taken(inout syms, iv)
+        _ = try mark_arg_taken(inout syms, iv, inout st, t.line)
         let body_pos = st.pos
         skip_balanced_braces(read toks, inout st)
         _ = eat_tok(read toks, inout st, 23)
@@ -2233,7 +2263,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         _ = try emit_str(inout out, read eq)
         _ = try buf_append_int(inout out, iv.tmp)
         _ = try emit_str(inout out, read sc)
-        let vidx = try list_push(inout syms, Rec { tag: 7, s0: nt.start, l0: nt.len, a: iv.ty, b: 0, c: st.scope_depth +% 1, d: 3 })
+        let vidx = try list_push(inout syms, Rec { tag: 7, s0: nt.start, l0: nt.len, a: iv.ty, b: wb, c: st.scope_depth +% 1, d: 3 })
         let widx = try list_push(inout syms, Rec { tag: 8, s0: nt.start, l0: nt.len, a: cfn_tok.start, b: cfn_tok.len, c: ckind, d: celem })
         set_pos(inout st, body_pos)
         let br = try parse_block(read src, read toks, inout syms, inout st, inout out)
@@ -2278,6 +2308,18 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
             return ok(false)
         }
         let lr = try list_get(read syms, lidx)
+        if lr.d == 2 {
+            set_err(inout st, 206, t.line)
+            return ok(false)
+        }
+        if lr.d == 3 {
+            set_err(inout st, 205, t.line)
+            return ok(false)
+        }
+        if lr.c != st.scope_depth or lr.d != 1 {
+            set_err(inout st, 204, t.line)
+            return ok(false)
+        }
         var ckind = 0
         var celem = 0
         let k_bf = "buf_free"
@@ -2307,16 +2349,20 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
             set_pos(inout st, st.pos +% 2)
         }
         let av = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
-        _ = try mark_arg_taken(inout syms, av)
+        _ = try mark_arg_taken(inout syms, av, inout st, t.line)
         let lidx = try find_local_idx(read src, read syms, st.var_start, t.start, t.len)
         if lidx < 0 {
             set_err(inout st, 301, t.line)
             return ok(false)
         }
         let lr = try list_get(read syms, lidx)
+        if lr.b < 2 {
+            set_err(inout st, 302, t.line)
+            return ok(false)
+        }
         var lhs = try buf_new(128)
         defer buf_free(take lhs)
-        if lr.b == 1 {
+        if lr.b == 1 or lr.b == 3 {
             let p0 = "(*"
             let p1 = ")"
             _ = try emit_str(inout lhs, read p0)
@@ -2456,8 +2502,10 @@ fn emit_bodies_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Re
             while pi < fr.d {
                 let pr = try find_param_rec(read syms, fr.c, pi)
                 var is_p = 0
-                if pr.b == 1 or pr.b == 2 {
+                if pr.b == 1 {
                     is_p = 1
+                } else if pr.b == 2 {
+                    is_p = 3
                 }
                 var ls = 0
                 if pr.b == 0 and try is_linear_ty(read syms, pr.c) {
@@ -2511,7 +2559,7 @@ fn emit_runtime_helpers_c(out: inout ByteBuf) -> Result(Unit, Int) {
     let a6 = "static inline RainRes_Int_Int rain_add_checked(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_add_overflow(a, b, &r)) return (RainRes_Int_Int){ .is_ok = false, .err = 2 }; return (RainRes_Int_Int){ .is_ok = true, .ok = r }; }\n"
     let a7 = "static inline RainRes_Int_Int rain_sub_checked(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_sub_overflow(a, b, &r)) return (RainRes_Int_Int){ .is_ok = false, .err = 2 }; return (RainRes_Int_Int){ .is_ok = true, .ok = r }; }\n"
     let a8 = "static inline RainRes_Int_Int rain_mul_checked(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_mul_overflow(a, b, &r)) return (RainRes_Int_Int){ .is_ok = false, .err = 2 }; return (RainRes_Int_Int){ .is_ok = true, .ok = r }; }\n"
-    let a9 = "static inline int64_t rain_div_unchecked(int64_t a, int64_t b) { return a / b; }\n"
+    let a9 = "static inline int64_t rain_div_unchecked(int64_t a, int64_t b) { if (b == 0 || (a == INT64_MIN && b == -1)) abort(); return a / b; }\nstatic inline int64_t rain_mod_trap(int64_t a, int64_t b) { if (b == 0 || (a == INT64_MIN && b == -1)) abort(); return a % b; }\n"
     _ = try emit_str(inout out, read a1)
     _ = try emit_str(inout out, read a2)
     _ = try emit_str(inout out, read a3)
@@ -2730,7 +2778,7 @@ fn emit_header_all(src: read ByteBuf, syms: read List(Rec), hdr: inout ByteBuf) 
     return emit_str(inout hdr, read nl)
 }
 
-fn compile_file(mode_emit: Bool, in_path: read Bytes, out_path: read Bytes) -> Result(Int, Int) with Files, Stdio {
+fn compile_file(mode_emit: Bool, forbid_comments: Bool, in_path: read Bytes, out_path: read Bytes) -> Result(Int, Int) with Files, Stdio {
     let src = try file_read_buf(read in_path, 524288)
     defer buf_free(take src)
     var toks = try list_new(Tok, 32768)
@@ -2747,7 +2795,7 @@ fn compile_file(mode_emit: Bool, in_path: read Bytes, out_path: read Bytes) -> R
     _ = try intern_res_ty(inout syms, inout st, 5, 1)
     _ = try intern_res_ty(inout syms, inout st, 3, 1)
     _ = try intern_res_ty(inout syms, inout st, 4, 1)
-    let lr = lex_all(read src, inout toks, inout st)
+    let lr = lex_all(read src, inout toks, inout st, forbid_comments)
     if is_ok(lr) and st.err_code == 0 {
         _ = try scan_structs_pass(read toks, inout syms, inout st)
     }
@@ -2797,15 +2845,32 @@ fn main() -> Int {
                 let argc = args_count()
                 if argc >= 3 {
                     let cmd = unwrap_or(args_get(1), "")
-                    let in_p = unwrap_or(args_get(2), "")
+                    let f_fc = "--forbid-comments"
+                    var forbid_c = false
+                    var p_cnt = 0
+                    var in_p = ""
+                    var out_p = ""
+                    var ai = 2
+                    while ai < argc {
+                        let av = unwrap_or(args_get(ai), "")
+                        if bytes_eq(read av, read f_fc) {
+                            forbid_c = true
+                        } else if p_cnt == 0 {
+                            in_p = av
+                            p_cnt = 1
+                        } else if p_cnt == 1 {
+                            out_p = av
+                            p_cnt = 2
+                        }
+                        ai = ai + 1
+                    }
                     let c_emit = "emit"
                     let c_chk = "check"
-                    if bytes_eq(read cmd, read c_emit) and argc >= 4 {
-                        let out_p = unwrap_or(args_get(3), "")
-                        rc = unwrap_or(compile_file(true, read in_p, read out_p), 1)
-                    } else if bytes_eq(read cmd, read c_chk) {
+                    if bytes_eq(read cmd, read c_emit) and p_cnt == 2 {
+                        rc = unwrap_or(compile_file(true, forbid_c, read in_p, read out_p), 1)
+                    } else if bytes_eq(read cmd, read c_chk) and p_cnt >= 1 {
                         let empty = ""
-                        rc = unwrap_or(compile_file(false, read in_p, read empty), 1)
+                        rc = unwrap_or(compile_file(false, forbid_c, read in_p, read empty), 1)
                     }
                 }
             }

@@ -170,6 +170,11 @@ int yylex(void) {
             if (g_src[g_pos] == '\\') {
                 g_pos++;
                 if (g_pos >= g_len) { return ILLEGAL; }
+                char ce = g_src[g_pos];
+                if (ce != 'n' && ce != 't' && ce != 'r' && ce != '\\' &&
+                    ce != '\'' && ce != '"' && ce != '0') {
+                    return ILLEGAL;
+                }
             }
             g_pos++;
             if (g_pos >= g_len || g_src[g_pos] != '\'') {
@@ -182,13 +187,18 @@ int yylex(void) {
             g_pos++;
             while (g_pos < g_len && g_src[g_pos] != '"') {
                 unsigned char sc = (unsigned char)g_src[g_pos];
-                if (sc < 0x20) {
+                if (sc == '\n' || sc == '\r' || (sc < 0x20 && sc != '\t')) {
                     fprintf(stderr, "line %d: raw control char in string\n", g_line);
                     return ILLEGAL;
                 }
                 if (sc == '\\') {
                     g_pos++;
                     if (g_pos >= g_len) {
+                        return ILLEGAL;
+                    }
+                    char se = g_src[g_pos];
+                    if (se != 'n' && se != 't' && se != 'r' && se != '\\' &&
+                        se != '"' && se != '\'' && se != '0') {
                         return ILLEGAL;
                     }
                 }

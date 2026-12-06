@@ -56,7 +56,7 @@ decl
     | opt_pub enum_decl
     | opt_pub const_decl
     | opt_pub fn_decl
-    | KW_EXTERN fn_sig
+    | opt_pub KW_EXTERN fn_sig
     | test_decl
     ;
 
@@ -355,12 +355,20 @@ expr
     ;
 
 postfix_expr
+    : non_upper_postfix
+    | UPPER_IDENT
+    ;
+
+non_upper_postfix
     : primary_expr
-    | postfix_expr '.' LOWER_IDENT
-    | postfix_expr '.' LOWER_IDENT '(' opt_call_args ')'
-    | postfix_expr '.' UPPER_IDENT
-    | postfix_expr '.' UPPER_IDENT '(' opt_call_args ')'
-    | postfix_expr '[' expr ']'
+    | UPPER_IDENT '{' opt_field_init_list '}'
+    | UPPER_IDENT '.' UPPER_IDENT
+    | UPPER_IDENT '.' UPPER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '.' LOWER_IDENT
+    | UPPER_IDENT '[' expr ']'
+    | non_upper_postfix '.' LOWER_IDENT
+    | non_upper_postfix '[' expr ']'
     ;
 
 primary_expr
@@ -371,9 +379,6 @@ primary_expr
     | KW_FALSE
     | LOWER_IDENT
     | LOWER_IDENT '(' opt_call_args ')'
-    | UPPER_IDENT '{' opt_field_init_list '}'
-    | UPPER_IDENT '(' opt_call_args ')'
-    | UPPER_IDENT
     | KW_OK '(' expr ')'
     | KW_ERR '(' expr ')'
     | '(' ')'
@@ -410,12 +415,19 @@ cond_expr
     ;
 
 cond_postfix
+    : cond_non_upper_postfix
+    | UPPER_IDENT
+    ;
+
+cond_non_upper_postfix
     : cond_primary
-    | cond_postfix '.' LOWER_IDENT
-    | cond_postfix '.' LOWER_IDENT '(' opt_call_args ')'
-    | cond_postfix '.' UPPER_IDENT
-    | cond_postfix '.' UPPER_IDENT '(' opt_call_args ')'
-    | cond_postfix '[' expr ']'
+    | UPPER_IDENT '.' UPPER_IDENT
+    | UPPER_IDENT '.' UPPER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '.' LOWER_IDENT
+    | UPPER_IDENT '[' expr ']'
+    | cond_non_upper_postfix '.' LOWER_IDENT
+    | cond_non_upper_postfix '[' expr ']'
     ;
 
 cond_primary
@@ -426,8 +438,6 @@ cond_primary
     | KW_FALSE
     | LOWER_IDENT
     | LOWER_IDENT '(' opt_call_args ')'
-    | UPPER_IDENT '(' opt_call_args ')'
-    | UPPER_IDENT
     | KW_OK '(' expr ')'
     | KW_ERR '(' expr ')'
     | '(' ')'
