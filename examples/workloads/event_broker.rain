@@ -80,7 +80,11 @@ fn decode_frame_at(b: read ByteBuf, off: Int) -> BrokerFrame {
     let val = (v_hi << 8) | v_lo
     if k == TAG_PUBLISH {
         return BrokerFrame.Publish(topic, seq, val)
-    } else if k == TAG_ACK { return BrokerFrame.Ack(topic, seq) } else if k == TAG_FLUSH { return BrokerFrame.Flush(val) }
+    } else if k == TAG_ACK {
+        return BrokerFrame.Ack(topic, seq)
+    } else if k == TAG_FLUSH {
+        return BrokerFrame.Flush(val)
+    }
     return BrokerFrame.Corrupt(off)
 }
 

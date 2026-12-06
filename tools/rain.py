@@ -114,8 +114,61 @@ def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
     return bin_path
 
 
+def strip_line_comments(text: str) -> str:
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    in_chr = False
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            in_str = False
+            in_chr = False
+            out.append(c)
+            i += 1
+            continue
+        if in_str:
+            if c == "\\" and i + 1 < n:
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            out.append(c)
+            i += 1
+            continue
+        if in_chr:
+            if c == "\\" and i + 1 < n:
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            if c == "'":
+                in_chr = False
+            out.append(c)
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "'":
+            in_chr = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def parse_imports(src_path: pathlib.Path) -> List[str]:
-    return IMPORT_RE.findall(src_path.read_text())
+    return IMPORT_RE.findall(strip_line_comments(src_path.read_text()))
 
 
 def resolve_module_path(base_dir: pathlib.Path, mod_name: str) -> pathlib.Path:
@@ -160,10 +213,23 @@ def collect_module_order(entry: pathlib.Path) -> Tuple[List[pathlib.Path], Dict[
     return order, deps_map
 
 
-def ensure_iface(rainc: pathlib.Path, root: pathlib.Path, mod_path: pathlib.Path, pinned: Set[str]) -> Tuple[pathlib.Path, str]:
+def ensure_iface(
+    rainc: pathlib.Path,
+    root: pathlib.Path,
+    mod_path: pathlib.Path,
+    dep_ifaces: List[Tuple[pathlib.Path, str]],
+    pinned: Set[str],
+    forbid_comments: bool = False,
+) -> Tuple[pathlib.Path, str]:
     iface_dir = root / "ifaces"
     iface_dir.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run([str(rainc), "iface", str(mod_path)], text=True, capture_output=True)
+    cmd = [str(rainc), "iface"]
+    if forbid_comments:
+        cmd.append("--forbid-comments")
+    for ipath, _ in dep_ifaces:
+        cmd += ["-I", str(ipath)]
+    cmd.append(str(mod_path))
+    res = subprocess.run(cmd, text=True, capture_output=True)
     if res.returncode != 0:
         sys.stderr.write(res.stderr)
         sys.stdout.write(res.stdout)
@@ -189,6 +255,7 @@ def build_module_obj(
     sanitize: bool,
     pinned: Set[str],
     sim: bool = False,
+    forbid_comments: bool = False,
 ) -> Tuple[pathlib.Path, bool]:
     objs_dir = root / "objs"
     objs_dir.mkdir(parents=True, exist_ok=True)
@@ -199,6 +266,7 @@ def build_module_obj(
         opt.encode(),
         b"san" if sanitize else b"std",
         b"sim" if sim else b"real",
+        b"fc" if forbid_comments else b"c_ok",
         mode.encode(),
         src_bytes,
     ]
@@ -211,6 +279,8 @@ def build_module_obj(
         c_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.c"
         o_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.o"
         cmd = [str(rainc), "emit-c", "--mode", mode]
+        if forbid_comments:
+            cmd.append("--forbid-comments")
         for ipath, _ in dep_ifaces:
             cmd += ["-I", str(ipath)]
         cmd += [str(mod_path), "-o", str(c_tmp)]
@@ -224,7 +294,17 @@ def build_module_obj(
         if sim:
             extra = extra + ["-DRAIN_SIM_MODE"]
         cres = subprocess.run(
-            [find_cc(), "-std=c17", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-unused-variable", "-Werror", opt]
+            [
+                find_cc(),
+                "-std=c17",
+                "-Wall",
+                "-Wextra",
+                "-Wno-unused-function",
+                "-Wno-unused-variable",
+                "-Wno-unused-but-set-variable",
+                "-Werror",
+                opt,
+            ]
             + extra
             + ["-c", str(c_tmp), "-o", str(o_tmp)],
             text=True,
@@ -242,7 +322,7 @@ def build_module_obj(
 def collect_ffi_symbols(mods: List[pathlib.Path]) -> List[str]:
     syms: List[str] = []
     for mp in mods:
-        for name in FFI_EXTERN_RE.findall(mp.read_text()):
+        for name in FFI_EXTERN_RE.findall(strip_line_comments(mp.read_text())):
             if name not in syms:
                 syms.append(name)
     return syms
@@ -347,6 +427,7 @@ def build_rain_target(
     sanitize: bool,
     ffi_manifest: pathlib.Path | None = None,
     sim: bool = False,
+    forbid_comments: bool = False,
 ) -> pathlib.Path:
     bins_dir = root / "bins"
     bins_dir.mkdir(parents=True, exist_ok=True)
@@ -363,10 +444,21 @@ def build_rain_target(
     for mod in order:
         dep_ifaces = [iface_cache[d] for d in deps_map[mod]]
         if mod != entry_resolved:
-            iface_cache[mod] = ensure_iface(rainc, root, mod, pinned)
+            iface_cache[mod] = ensure_iface(
+                rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments
+            )
         mode = entry_mode if mod == entry_resolved else "obj"
         obj_path, was_hit = build_module_obj(
-            rainc, root, mod, dep_ifaces, mode, release, sanitize, pinned, sim=sim
+            rainc,
+            root,
+            mod,
+            dep_ifaces,
+            mode,
+            release,
+            sanitize,
+            pinned,
+            sim=sim,
+            forbid_comments=forbid_comments,
         )
         objs.append(obj_path)
         if was_hit:
@@ -417,7 +509,10 @@ def run_check(
     iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
     for mod in order:
         if mod != entry_resolved:
-            iface_cache[mod] = ensure_iface(rainc, root, mod, pinned)
+            dep_ifaces = [iface_cache[d] for d in deps_map[mod]]
+            iface_cache[mod] = ensure_iface(
+                rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments
+            )
     c_args = [str(rainc), "check"] + (["--json"] if as_json else [])
     if forbid_comments:
         c_args.append("--forbid-comments")
@@ -485,7 +580,14 @@ def main() -> int:
         return run_check(rainc, root, src_path, as_json, forbid_comments=forbid_comments)
     if cmd == "build":
         b = build_rain_target(
-            rainc, root, src_path, "bin", release=release, sanitize=sanitize, ffi_manifest=ffi_manifest
+            rainc,
+            root,
+            src_path,
+            "bin",
+            release=release,
+            sanitize=sanitize,
+            ffi_manifest=ffi_manifest,
+            forbid_comments=forbid_comments,
         )
         if out_path:
             shutil.copy2(b, out_path)
@@ -495,12 +597,26 @@ def main() -> int:
         return 0
     if cmd == "run":
         b = build_rain_target(
-            rainc, root, src_path, "bin", release=release, sanitize=sanitize, ffi_manifest=ffi_manifest
+            rainc,
+            root,
+            src_path,
+            "bin",
+            release=release,
+            sanitize=sanitize,
+            ffi_manifest=ffi_manifest,
+            forbid_comments=forbid_comments,
         )
         return subprocess.run([str(b)]).returncode
     if cmd == "test":
         b = build_rain_target(
-            rainc, root, src_path, "test", release=release, sanitize=sanitize, ffi_manifest=ffi_manifest
+            rainc,
+            root,
+            src_path,
+            "test",
+            release=release,
+            sanitize=sanitize,
+            ffi_manifest=ffi_manifest,
+            forbid_comments=forbid_comments,
         )
         res = subprocess.run([str(b)], text=True, capture_output=True)
         if as_json:

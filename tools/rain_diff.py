@@ -11,6 +11,14 @@ STRUCT_RE = re.compile(
     r"^\s*(pub\s+)?(?:(value|linear|arena)\s+)?struct\s+([A-Z][A-Za-z0-9_]*(?:\[[^\]]+\])?)\s*\{([^}]*)\}",
     re.MULTILINE | re.DOTALL,
 )
+ENUM_RE = re.compile(
+    r"^\s*(pub\s+)?enum\s+([A-Z][A-Za-z0-9_]*)\s*\{([^}]*)\}",
+    re.MULTILINE | re.DOTALL,
+)
+CONST_RE = re.compile(
+    r"^\s*(pub\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^\n=]+?)\s*=\s*([^\n]+)",
+    re.MULTILINE,
+)
 FN_RE = re.compile(
     r"^\s*(pub\s+)?(extern\s+)?fn\s+([a-z][A-Za-z0-9_]*)(\[[^\]]+\])?\s*\(([^)]*)\)\s*->\s*([^\n{]+?)(?:\s+with\s+([^\n{]+?))?\s*(?:\{|$)",
     re.MULTILINE,
@@ -28,7 +36,9 @@ def parse_effects(raw: str | None) -> List[str]:
 
 
 def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
-    text = path.read_text()
+    from rain import strip_line_comments
+
+    text = strip_line_comments(path.read_text())
     mm = MODULE_RE.search(text)
     mod_name = mm.group(1) if mm else ""
     pub_structs: Dict[str, str] = {}
@@ -40,6 +50,19 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
         if is_pub:
             prefix = f"{kind} " if kind else ""
             pub_structs[name] = f"{prefix}struct {name} {{ {fields} }}"
+    pub_enums: Dict[str, str] = {}
+    for m in ENUM_RE.finditer(text):
+        if m.group(1):
+            ename = m.group(2).strip()
+            variants = norm_ws(m.group(3))
+            pub_enums[ename] = f"enum {ename} {{ {variants} }}"
+    pub_consts: Dict[str, str] = {}
+    for m in CONST_RE.finditer(text):
+        if m.group(1):
+            cname = m.group(2).strip()
+            cty = norm_ws(m.group(3))
+            cval = norm_ws(m.group(4))
+            pub_consts[cname] = f"const {cname}: {cty} = {cval}"
     fns: Dict[str, Dict[str, Any]] = {}
     ffi_externs: Set[str] = set()
     for m in FN_RE.finditer(text):
@@ -64,8 +87,18 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
     return {
         "module": mod_name,
         "pub_structs": pub_structs,
+        "pub_enums": pub_enums,
+        "pub_consts": pub_consts,
         "fns": fns,
         "ffi_externs": sorted(ffi_externs),
+    }
+
+
+def diff_dict_surface(old_d: Dict[str, str], new_d: Dict[str, str]) -> Dict[str, List[str]]:
+    return {
+        "added": sorted(k for k in new_d if k not in old_d),
+        "removed": sorted(k for k in old_d if k not in new_d),
+        "changed": sorted(k for k in old_d if k in new_d and old_d[k] != new_d[k]),
     }
 
 
@@ -73,11 +106,9 @@ def compute_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> Dic
     old_s = parse_module_surface(old_path)
     new_s = parse_module_surface(new_path)
 
-    old_st = old_s["pub_structs"]
-    new_st = new_s["pub_structs"]
-    st_added = sorted(k for k in new_st if k not in old_st)
-    st_removed = sorted(k for k in old_st if k not in new_st)
-    st_changed = sorted(k for k in old_st if k in new_st and old_st[k] != new_st[k])
+    st_diff = diff_dict_surface(old_s["pub_structs"], new_s["pub_structs"])
+    en_diff = diff_dict_surface(old_s["pub_enums"], new_s["pub_enums"])
+    cn_diff = diff_dict_surface(old_s["pub_consts"], new_s["pub_consts"])
 
     old_pub_fns = {k: v for k, v in old_s["fns"].items() if v["pub"] and not v["extern"]}
     new_pub_fns = {k: v for k, v in new_s["fns"].items() if v["pub"] and not v["extern"]}
@@ -115,7 +146,16 @@ def compute_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> Dic
     if ffi_added:
         cap_escalation = True
 
-    breaking = bool(st_removed or st_changed or fn_removed or fn_changed)
+    breaking = bool(
+        st_diff["removed"]
+        or st_diff["changed"]
+        or en_diff["removed"]
+        or en_diff["changed"]
+        or cn_diff["removed"]
+        or cn_diff["changed"]
+        or fn_removed
+        or fn_changed
+    )
     return {
         "old_path": str(old_path),
         "new_path": str(new_path),
@@ -123,7 +163,9 @@ def compute_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> Dic
         "module_new": new_s["module"],
         "breaking": breaking,
         "capability_escalation": cap_escalation,
-        "pub_structs": {"added": st_added, "removed": st_removed, "changed": st_changed},
+        "pub_structs": st_diff,
+        "pub_enums": en_diff,
+        "pub_consts": cn_diff,
         "pub_fns": {"added": fn_added, "removed": fn_removed, "changed": fn_changed},
         "effect_deltas": effect_deltas,
         "ffi_externs": {"added": ffi_added, "removed": ffi_removed},
@@ -151,6 +193,14 @@ def format_diff_text(report: Dict[str, Any]) -> str:
     if report["pub_structs"]["added"] or report["pub_structs"]["removed"] or report["pub_structs"]["changed"]:
         lines.append(
             f"  pub_structs: +{report['pub_structs']['added']} -{report['pub_structs']['removed']} ~{report['pub_structs']['changed']}"
+        )
+    if report["pub_enums"]["added"] or report["pub_enums"]["removed"] or report["pub_enums"]["changed"]:
+        lines.append(
+            f"  pub_enums: +{report['pub_enums']['added']} -{report['pub_enums']['removed']} ~{report['pub_enums']['changed']}"
+        )
+    if report["pub_consts"]["added"] or report["pub_consts"]["removed"] or report["pub_consts"]["changed"]:
+        lines.append(
+            f"  pub_consts: +{report['pub_consts']['added']} -{report['pub_consts']['removed']} ~{report['pub_consts']['changed']}"
         )
     return "\n".join(lines) + "\n"
 

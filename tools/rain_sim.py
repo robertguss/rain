@@ -1,11 +1,14 @@
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.dont_write_bytecode = True
+
+TEST_DECL_RE = re.compile(r'^\s*test\s+"', re.MULTILINE)
 
 
 def parse_trace(stderr_text: str) -> Dict[str, Any]:
@@ -57,7 +60,8 @@ def shrink_fault_mask(
     changed = True
     while changed:
         changed = False
-        for bit in range(64):
+        nbits = cur_mask.bit_length()
+        for bit in range(nbits):
             if (cur_mask & (1 << bit)) == 0:
                 continue
             cand = cur_mask & ~(1 << bit)
@@ -78,7 +82,7 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
         "mask": None,
         "faults": "net,files,clock,oom,sched",
         "rate": 20,
-        "mode": "test",
+        "mode": "auto",
         "shrink": False,
         "sanitize": False,
         "as_json": False,
@@ -121,20 +125,27 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
 
 
 def main() -> int:
-    from rain import build_rain_target, cache_root, ensure_rainc
+    from rain import build_rain_target, cache_root, ensure_rainc, strip_line_comments
 
     cfg = parse_cli(sys.argv[1:])
     if not cfg["file"]:
         print(
             "usage: rain sim [--seeds N] [--seed HEX] [--mask HEX] [--faults LIST] "
-            "[--rate PCT] [--mode test|run] [--shrink] [--sanitize] [--json] FILE",
+            "[--rate PCT] [--mode auto|test|run] [--shrink] [--sanitize] [--json] FILE",
             file=sys.stderr,
         )
         return 2
-    entry_mode = "test" if cfg["mode"] == "test" else "bin"
+    src_path = pathlib.Path(cfg["file"])
+    if cfg["mode"] == "auto":
+        has_tests = bool(TEST_DECL_RE.search(strip_line_comments(src_path.read_text())))
+        entry_mode = "test" if has_tests else "bin"
+    elif cfg["mode"] == "test":
+        entry_mode = "test"
+    else:
+        entry_mode = "bin"
+    cfg["mode"] = "test" if entry_mode == "test" else "bin"
     root = cache_root()
     rainc = ensure_rainc(root, sanitize=cfg["sanitize"])
-    src_path = pathlib.Path(cfg["file"])
     bin_path = build_rain_target(
         rainc, root, src_path, entry_mode, release=False, sanitize=cfg["sanitize"], sim=True
     )

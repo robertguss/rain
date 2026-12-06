@@ -45,8 +45,13 @@ def tokenize_rain(src: str, forbid_comments: bool = False) -> List[Tuple[str, st
         if c == "/" and i + 1 < n and src[i + 1] == "/":
             if forbid_comments:
                 raise ValueError("comments are forbidden under --forbid-comments")
-            while i < n and src[i] != "\n":
-                i += 1
+            j = i
+            while j < n and src[j] != "\n":
+                j += 1
+            raw_c = src[i + 2:j].strip()
+            norm_c = ("// " + raw_c) if raw_c else "//"
+            tokens.append(("COMMENT", norm_c))
+            i = j
             continue
         if c == "/" and i + 1 < n and src[i + 1] == "*":
             raise ValueError("Rain forbids '/*' block comments")
@@ -123,6 +128,14 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
     for kind, val in toks:
         if kind == "NL":
             continue
+        if kind == "COMMENT":
+            if out:
+                out.append("  " + val)
+            else:
+                out.append(val)
+            prev_val = val
+            prev_kind = kind
+            continue
         if not out:
             out.append(val)
             prev_val = val
@@ -167,14 +180,22 @@ def is_inline_brace(buf: List[Tuple[str, str]], depth: int, paren_depth: int) ->
         return False
     if paren_depth > 0:
         return True
-    first = buf[0][1]
-    if first in ("handle", "match", "if", "while", "with", "when"):
+    block_kws = ("handle", "match", "if", "else", "while", "with", "when", "scope", "spawn", "defer")
+    if any(t[1] in block_kws for t in buf):
         return False
-    last_kind, _ = buf[-1]
-    return last_kind == "UPPER"
+    if len(buf) >= 2 and buf[-2][1] == ".":
+        return False
+    last_kind, last_val = buf[-1]
+    if last_kind != "UPPER":
+        return False
+    if "_" in last_val and last_val.isupper():
+        return False
+    return True
 
 
-def decl_group(first_tok: str, second_tok: str) -> str:
+def decl_group(first_kind: str, first_tok: str, second_tok: str) -> str:
+    if first_kind == "COMMENT":
+        return "comment"
     if first_tok == "module":
         return "module"
     if first_tok == "import":
@@ -201,11 +222,13 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
             return
         text = render_inline(buf)
         if len(stack) == 0:
-            t0 = buf[0][1]
+            k0, t0 = buf[0]
             t1 = buf[1][1] if len(buf) > 1 else ""
-            grp = decl_group(t0, t1)
+            grp = decl_group(k0, t0, t1)
             if lines:
-                if grp == "decl" or grp != prev_top_group:
+                if prev_top_group == "comment":
+                    pass
+                elif grp == "comment" or grp == "decl" or grp != prev_top_group:
                     lines.append("")
             prev_top_group = grp
         indent = "    " * len(stack)
@@ -239,6 +262,9 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
                 continue
             is_struct = len(stack) == 0 and any(t[1] in ("struct", "enum") for t in buf)
             buf.append((kind, val))
+            if i + 1 < n and tokens[i + 1][0] == "COMMENT":
+                buf.append(tokens[i + 1])
+                i += 1
             flush_line()
             stack.append("STRUCT" if is_struct else "BLOCK")
             i += 1
@@ -263,6 +289,9 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
             continue
         if val == "," and stack and stack[-1] == "STRUCT" and paren_depth == 0 and inline_depth == 0:
             buf.append((kind, val))
+            if i + 1 < n and tokens[i + 1][0] == "COMMENT":
+                buf.append(tokens[i + 1])
+                i += 1
             flush_line()
             i += 1
             continue
