@@ -42,6 +42,22 @@ TOOL_SPECS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "rain_sim",
+        "description": "Run deterministic simulation with virtual clock, fault injection, replay, and trace shrinking.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "seeds": {"type": "integer"},
+                "seed": {"type": "string"},
+                "faults": {"type": "string"},
+                "shrink": {"type": "boolean"},
+                "sanitize": {"type": "boolean"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
         "name": "rain_diff",
         "description": "Audit semantic public-API, capability, effect, and FFI deltas between two Rain files.",
         "inputSchema": {
@@ -80,6 +96,23 @@ def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
 
     if name == "rain_test":
         cmd = [sys.executable, str(RAIN_CLI), "test", "--json"]
+        if args.get("sanitize"):
+            cmd.append("--sanitize")
+        cmd.append(str(args["path"]))
+        res = subprocess.run(cmd, text=True, capture_output=True)
+        out = res.stdout.strip() or json.dumps({"ok": False, "error": res.stderr.strip()})
+        return {"content": [{"type": "text", "text": out}], "isError": res.returncode != 0}
+
+    if name == "rain_sim":
+        cmd = [sys.executable, str(RAIN_CLI), "sim", "--json"]
+        if args.get("seeds") is not None:
+            cmd += ["--seeds", str(args["seeds"])]
+        if args.get("seed"):
+            cmd += ["--seed", str(args["seed"])]
+        if args.get("faults"):
+            cmd += ["--faults", str(args["faults"])]
+        if args.get("shrink"):
+            cmd.append("--shrink")
         if args.get("sanitize"):
             cmd.append("--sanitize")
         cmd.append(str(args["path"]))

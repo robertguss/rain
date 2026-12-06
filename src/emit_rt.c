@@ -388,6 +388,8 @@ static void emit_arena_ops_for(FILE *o, const char *tn) {
     fprintf(o, "\nstatic inline RainRes_Arena_%s_Int rain_arena_new_%s(int64_t cap) {\n", tn, tn);
     fprintf(o, "    if (cap <= 0 || cap > 65536)\n");
     fprintf(o, "        return (RainRes_Arena_%s_Int){ .is_ok = false, .err = 1 };\n", tn);
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"arena_new\"))\n");
+    fprintf(o, "        return (RainRes_Arena_%s_Int){ .is_ok = false, .err = 2 };\n", tn);
     fprintf(o, "    Rain_Arena_%s a; memset(&a, 0, sizeof(a)); a.cap = (uint32_t)cap;\n", tn);
     fprintf(o, "    a.items = (%s *)calloc(a.cap, sizeof(%s));\n", ct, ct);
     fprintf(o, "    a.gens = (uint32_t *)calloc(a.cap, sizeof(uint32_t));\n");
@@ -449,6 +451,8 @@ static void emit_pool_ops_for(FILE *o, const char *tn) {
     fprintf(o, "\nstatic inline RainRes_Pool_%s_Int rain_pool_new_%s(int64_t cap) {\n", tn, tn);
     fprintf(o, "    if (cap <= 0 || cap > 65536)\n");
     fprintf(o, "        return (RainRes_Pool_%s_Int){ .is_ok = false, .err = 1 };\n", tn);
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"pool_new\"))\n");
+    fprintf(o, "        return (RainRes_Pool_%s_Int){ .is_ok = false, .err = 2 };\n", tn);
     fprintf(o, "    Rain_Pool_%s a; memset(&a, 0, sizeof(a)); a.cap = (uint32_t)cap;\n", tn);
     fprintf(o, "    a.items = (%s *)calloc(a.cap, sizeof(%s));\n", ct, ct);
     fprintf(o, "    a.gens = (uint32_t *)calloc(a.cap, sizeof(uint32_t));\n");
@@ -500,6 +504,7 @@ static void emit_cown_wait_helpers(FILE *o) {
     fprintf(o, "static pthread_cond_t g_rain_wait_cv = PTHREAD_COND_INITIALIZER;\n");
     fprintf(o, "static _Atomic uint32_t g_rain_waiters = 0u;\n");
     fprintf(o, "static inline void rain_cown_lock_one(Rain_CownHeader *h) {\n");
+    fprintf(o, "    rain_sim_jitter();\n");
     fprintf(o, "    for (uint32_t s = 0u; s < 64u; s++) {\n");
     fprintf(o, "        if (pthread_mutex_trylock(&h->mu) == 0) return;\n    }\n");
     fprintf(o, "    (void)pthread_mutex_lock(&h->mu);\n}\n");
@@ -736,10 +741,12 @@ void emit_runtime_preamble(FILE *o, const Program *prog) {
     assert(prog != NULL);
     fprintf(o, "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n");
     fprintf(o, "#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n");
-    fprintf(o, "#include <pthread.h>\n#include <stdatomic.h>\n#include <time.h>\n");
+    fprintf(o, "#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
+               "#include <time.h>\n");
     fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <sys/socket.h>\n");
     fprintf(o, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
     fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n#endif\n\n");
+    emit_sim_runtime(o);
     fprintf(o, "typedef struct { uint8_t data[1024]; uint32_t len; } Rain_Bytes;\n");
     fprintf(o, "typedef struct { const uint8_t *ptr; uint32_t len; } Rain_Slice;\n");
     fprintf(o, "typedef struct { uint8_t *data; uint32_t len; uint32_t cap; } Rain_ByteBuf;\n");

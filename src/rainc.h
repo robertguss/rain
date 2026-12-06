@@ -618,6 +618,7 @@ void c_mangle_name(const TypeRef *ty, char buf[128]);
 void c_type_name(const TypeRef *ty, char buf[128]);
 void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
 void emit_runtime_preamble(FILE *out, const Program *prog);
+void emit_sim_runtime(FILE *out);
 void emit_cap_runtime(FILE *out);
 void emit_sys_runtime(FILE *out);
 void emit_list_ops_for(FILE *out, const char *tn);

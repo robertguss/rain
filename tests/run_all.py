@@ -183,6 +183,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/ergonomics_v02.rain", ["74", "72", "2", "42", "42", "9", "255", "6", "147", "25"]),
         ("examples/region_memory_v02.rain", ["155", "648", "48"]),
         ("examples/boc_retry_or.rain", ["2422"]),
+        ("examples/sim_kv_cluster.rain", ["1020"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -935,6 +936,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/ergonomics_v02.rain", 1),
         ("examples/region_memory_v02.rain", 1),
         ("examples/boc_retry_or.rain", 1),
+        ("examples/sim_kv_cluster.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         if res.returncode != 0:
@@ -942,7 +944,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 16/16 inline tests across 14 modules")
+    print("PASS [rain test --json --sanitize] 17/17 inline tests across 15 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -1075,6 +1077,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"]),
             ("examples/region_memory_v02.rain", ["155", "648", "48"]),
             ("examples/boc_retry_or.rain", ["2422"]),
+            ("examples/sim_kv_cluster.rain", ["1020"]),
         ]:
             wc = td / (pathlib.Path(wrel).stem + ".c")
             wbin = td / (pathlib.Path(wrel).stem + "_tsan")
@@ -1204,6 +1207,7 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "rain_test", "arguments": {"path": "examples/os_capabilities.rain"}}},
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "rain_diff", "arguments": {"old_path": str(old_f), "new_path": str(new_f)}}},
             {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "rain_format", "arguments": {"path": str(ugly)}}},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "rain_sim", "arguments": {"path": "examples/sim_kv_cluster.rain", "seeds": 5, "faults": "net,files,clock,oom,sched"}}},
         ]
         stdin_blob = "\n".join(json.dumps(r) for r in reqs) + "\n"
         merged_env = os.environ.copy()
@@ -1220,18 +1224,88 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
         if mcp.returncode != 0:
             raise AssertionError(f"rain mcp failed rc={mcp.returncode} err={mcp.stderr}")
         resps = [json.loads(ln) for ln in mcp.stdout.strip().splitlines() if ln.strip()]
-        if [r["id"] for r in resps] != [1, 2, 3, 4, 5, 6]:
+        if [r["id"] for r in resps] != [1, 2, 3, 4, 5, 6, 7]:
             raise AssertionError(f"unexpected MCP response ids: {resps}")
         tool_names = [t["name"] for t in resps[1]["result"]["tools"]]
-        if tool_names != ["rain_check", "rain_test", "rain_diff", "rain_format"]:
+        if tool_names != ["rain_check", "rain_test", "rain_sim", "rain_diff", "rain_format"]:
             raise AssertionError(f"unexpected MCP tool list: {tool_names}")
         chk_res = json.loads(resps[2]["result"]["content"][0]["text"])
         tst_res = json.loads(resps[3]["result"]["content"][0]["text"])
         dif_res = json.loads(resps[4]["result"]["content"][0]["text"])
         fmt_res = json.loads(resps[5]["result"]["content"][0]["text"])
-        if not chk_res["ok"] or not tst_res["ok"] or tst_res["passed"] != 1 or not dif_res["capability_escalation"] or fmt_res["changed"]:
-            raise AssertionError(f"unexpected MCP tool call payloads: {chk_res} {tst_res} {dif_res} {fmt_res}")
-    print(f"PASS [M4.3 agent tooling] rain format ({len(all_examples)} examples idempotent), rain diff, rain mcp (4 live JSON-RPC tools)")
+        sim_res = json.loads(resps[6]["result"]["content"][0]["text"])
+        if not chk_res["ok"] or not tst_res["ok"] or tst_res["passed"] != 1 or not dif_res["capability_escalation"] or fmt_res["changed"] or not sim_res["ok"] or sim_res["passed"] != 5:
+            raise AssertionError(f"unexpected MCP tool call payloads: {chk_res} {tst_res} {dif_res} {fmt_res} {sim_res}")
+    print(f"PASS [M4.3 agent tooling] rain format ({len(all_examples)} examples idempotent), rain diff, rain mcp (5 live JSON-RPC tools)")
+
+
+def check_deterministic_sim(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir)}
+    r1 = run_cmd(
+        [sys.executable, str(RAIN_CLI), "sim", "--seeds", "100", "--faults", "net,files,clock,oom,sched", "--rate", "25", "--sanitize", "--json", "examples/sim_kv_cluster.rain"],
+        env=env,
+    )
+    if r1.returncode != 0:
+        raise AssertionError(f"sim_kv_cluster failed: {r1.stdout} {r1.stderr}")
+    p1 = json.loads(r1.stdout)
+    if not p1["ok"] or p1["passed"] != 100 or p1["faults_injected"] < 50:
+        raise AssertionError(f"unexpected sim_kv_cluster report: {p1}")
+
+    for wrel, flt in [
+        ("examples/workloads/kv_store.rain", "sched,clock"),
+        ("examples/boc_retry_or.rain", "sched"),
+    ]:
+        rw = run_cmd(
+            [sys.executable, str(RAIN_CLI), "sim", "--seeds", "25", "--faults", flt, "--sanitize", "--json", wrel],
+            env=env,
+        )
+        pw = json.loads(rw.stdout)
+        if rw.returncode != 0 or not pw["ok"] or pw["passed"] != 25:
+            raise AssertionError(f"rain sim failed on {wrel}: {pw}")
+
+    with tempfile.TemporaryDirectory(prefix="rain-sim-shrink-") as tmpd:
+        buggy = pathlib.Path(tmpd) / "fragile_wal.rain"
+        buggy.write_text(
+            "module FragileWal\n"
+            "fn write_once(p: read Bytes, d: read Bytes) -> Result(Int, Int) with Files, Net {\n"
+            "    _ = net_loopback_roundtrip(read d)\n"
+            "    _ = file_write(read p, read d)\n"
+            "    _ = try file_write(read p, read d)\n"
+            "    return ok(1)\n"
+            "}\n"
+            "test \"fragile write fails on injected file fault\" {\n"
+            "    let p = \"/sim/f.wal\"\n"
+            "    let d = \"REC\"\n"
+            "    handle Files with MockFiles {\n"
+            "        handle Net with MockNet {\n"
+            "            expect_eq(try write_once(read p, read d), 1)\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+        fb = run_cmd(
+            [sys.executable, str(RAIN_CLI), "sim", "--seeds", "50", "--faults", "files,net", "--rate", "40", "--shrink", "--sanitize", "--json", str(buggy)],
+            env=env,
+        )
+        pb = json.loads(fb.stdout)
+        if fb.returncode == 0 or pb["ok"] or pb["shrunk"] is None or pb["shrunk"]["minimal_fault_count"] != 1:
+            raise AssertionError(f"expected sim to find & shrink to 1 fault: {pb}")
+        seed_hex = pb["shrunk"]["seed"]
+        min_mask = pb["shrunk"]["minimal_mask"]
+        rep = run_cmd(
+            [sys.executable, str(RAIN_CLI), "sim", "--seed", seed_hex, "--mask", min_mask, "--faults", "files,net", "--sanitize", "--json", str(buggy)],
+            env=env,
+        )
+        prep = json.loads(rep.stdout)
+        if rep.returncode == 0 or prep["ok"] or prep["first_failure"]["mask"] != min_mask:
+            raise AssertionError(f"exact seed+mask replay did not reproduce deterministically: {prep}")
+        clean = run_cmd(
+            [sys.executable, str(RAIN_CLI), "sim", "--seed", seed_hex, "--mask", "0x0", "--faults", "files,net", "--sanitize", "--json", str(buggy)],
+            env=env,
+        )
+        if clean.returncode != 0 or not json.loads(clean.stdout)["ok"]:
+            raise AssertionError(f"expected zero-fault mask to pass: {clean.stdout}")
+    print(f"PASS [v0.2c rain sim] 100/100 fault-injected cluster seeds ({p1['faults_injected']} faults), 50/50 workload sched seeds, bug shrink -> 1 fault + exact replay verified")
 
 
 def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
@@ -1398,6 +1472,7 @@ def main() -> int:
         check_multi_module_and_tests(cache_dir)
         check_ffi_security_gates(cache_dir)
         check_agent_tooling(cache_dir)
+        check_deterministic_sim(cache_dir)
         check_stage1_self_hosting(cache_dir)
         check_boc_multithread_tsan(cache_dir)
     finally:

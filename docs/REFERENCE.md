@@ -94,9 +94,10 @@ fn parse_request[r](buf: read[r] Bytes) -> Result(RequestView(r), Int) {
     - `Stdio`: `stdio_write(read msg)`, `stdio_mock_len()` under `OsStdio` or `MockStdio`.
   - Audited C-ABI FFI (`with Ffi`): `extern fn c_sym(...) -> Ret with Ffi` links directly against unmangled C-ABI symbols verified against a SHA-256-pinned `rain.ffi.json` manifest (with explicit symbol allowlist and static `.a` caching in `$RAIN_CACHE_DIR`). Parameters are restricted to `Int`, `Bool`, `Unit`, and `read Bytes` (lowered to `(const uint8_t *, uint32_t)`), and returns to `Int`, `Bool`, `Unit`; linear and region-borrowed types are statically rejected at the boundary (`R502`).
 - Agent-First CLI Tooling (`tools/rain.py`):
-  - `rain format [--check] [--write] FILE` — canonical zero-comment formatter (rejects comments, idempotent).
+  - `rain format [--check] [--write] [--forbid-comments] FILE` — canonical formatter (`//` allowed by default, `--forbid-comments` rejects comments, idempotent).
+  - `rain sim [--seeds N] [--seed HEX] [--mask HEX] [--faults net,files,clock,oom,sched] [--shrink] [--sanitize] [--json] FILE` — built-in deterministic simulator compiling with `-DRAIN_SIM_MODE` (virtual monotonic clock, adversarial `spawn`/`when` scheduling, `net`/`files`/`clock`/`oom` fault injection, exact 64-bit seed + fault-bitmask replay, and 1-minimal delta-debugging trace shrinking).
   - `rain diff [--json] OLD.rain NEW.rain` — semantic capability/effect escalation, FFI surface, and breaking public-API delta audit.
-  - `rain mcp` — zero-dependency stdio JSON-RPC 2.0 MCP server exposing `rain_check`, `rain_test`, `rain_diff`, and `rain_format`.
+  - `rain mcp` — zero-dependency stdio JSON-RPC 2.0 MCP server exposing `rain_check`, `rain_test`, `rain_sim`, `rain_diff`, and `rain_format`.
 - Multi-module visibility & inline tests:
   - `import ModuleName` resolves `module_name.rain` (or `modulename.rain`) in the project directory; exported `pub fn`s are called qualified (`ModuleName.fn(...)`, `close ModuleName.fn(take x)`).
   - Private functions cannot be called cross-module (`R402`), and `pub linear struct`s cannot be constructed or destructured outside their defining module (`R403`).

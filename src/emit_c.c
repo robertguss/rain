@@ -739,12 +739,21 @@ static void emit_stmt_scope(Emitter *em, const Stmt *st) {
         fprintf(o, " };\n");
     }
     fprintf(o, "    pthread_t _sth_%u[%u];\n", sid, scnt);
+    fprintf(o, "    uint32_t _sord_%u[%u];\n", sid, scnt);
+    fprintf(o, "    for (uint32_t _si = 0u; _si < %uu; _si++) _sord_%u[_si] = _si;\n", scnt, sid);
+    fprintf(o, "    rain_sim_shuffle_u32(_sord_%u, %uu);\n", sid, scnt);
+    fprintf(o, "    void *(*_sfns_%u[%u])(void *) = {", sid, scnt);
     for (uint32_t s = 0u; s < scnt; s++) {
-        const SpawnBlock *sb = &st->u.scope_st.spawns[s];
-        fprintf(o, "    (void)pthread_create(&_sth_%u[%u], NULL, "
-                   "rain_spawn_fn_%u, &_senv_%u_%u);\n",
-                sid, s, sb->emit_id, sid, s);
+        fprintf(o, "%s rain_spawn_fn_%u", s == 0u ? "" : ",", st->u.scope_st.spawns[s].emit_id);
     }
+    fprintf(o, " };\n    void *_sargs_%u[%u] = {", sid, scnt);
+    for (uint32_t s = 0u; s < scnt; s++) {
+        fprintf(o, "%s &_senv_%u_%u", s == 0u ? "" : ",", sid, s);
+    }
+    fprintf(o, " };\n    for (uint32_t _si = 0u; _si < %uu; _si++) {\n", scnt);
+    fprintf(o, "        uint32_t _sk = _sord_%u[_si];\n", sid);
+    fprintf(o, "        (void)pthread_create(&_sth_%u[_sk], NULL, _sfns_%u[_sk], _sargs_%u[_sk]);\n"
+               "    }\n", sid, sid, sid);
     fprintf(o, "    for (uint32_t _si = 0u; _si < %uu; _si++) "
                "(void)pthread_join(_sth_%u[_si], NULL);\n", scnt, sid);
     fprintf(o, "    }\n");

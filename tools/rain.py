@@ -188,12 +188,20 @@ def build_module_obj(
     release: bool,
     sanitize: bool,
     pinned: Set[str],
+    sim: bool = False,
 ) -> Tuple[pathlib.Path, bool]:
     objs_dir = root / "objs"
     objs_dir.mkdir(parents=True, exist_ok=True)
     opt = "-O3" if release else ("-O1" if sanitize else "-O0")
     src_bytes = mod_path.read_bytes()
-    key_parts = [rainc.name.encode(), opt.encode(), b"san" if sanitize else b"std", mode.encode(), src_bytes]
+    key_parts = [
+        rainc.name.encode(),
+        opt.encode(),
+        b"san" if sanitize else b"std",
+        b"sim" if sim else b"real",
+        mode.encode(),
+        src_bytes,
+    ]
     for _, h in dep_ifaces:
         key_parts.append(h.encode())
     key = hash_parts(key_parts)
@@ -213,6 +221,8 @@ def build_module_obj(
             sys.stdout.write(eres.stdout)
             raise SystemExit(eres.returncode)
         extra = ["-flto=thin"] if release else (["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sanitize else [])
+        if sim:
+            extra = extra + ["-DRAIN_SIM_MODE"]
         cres = subprocess.run(
             [find_cc(), "-std=c17", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-unused-variable", "-Werror", opt]
             + extra
@@ -336,6 +346,7 @@ def build_rain_target(
     release: bool,
     sanitize: bool,
     ffi_manifest: pathlib.Path | None = None,
+    sim: bool = False,
 ) -> pathlib.Path:
     bins_dir = root / "bins"
     bins_dir.mkdir(parents=True, exist_ok=True)
@@ -354,14 +365,22 @@ def build_rain_target(
         if mod != entry_resolved:
             iface_cache[mod] = ensure_iface(rainc, root, mod, pinned)
         mode = entry_mode if mod == entry_resolved else "obj"
-        obj_path, was_hit = build_module_obj(rainc, root, mod, dep_ifaces, mode, release, sanitize, pinned)
+        obj_path, was_hit = build_module_obj(
+            rainc, root, mod, dep_ifaces, mode, release, sanitize, pinned, sim=sim
+        )
         objs.append(obj_path)
         if was_hit:
             hits += 1
         else:
             misses += 1
     link_key = hash_parts(
-        [rainc.name.encode(), entry_mode.encode(), b"rel" if release else b"dev", b"san" if sanitize else b"std"]
+        [
+            rainc.name.encode(),
+            entry_mode.encode(),
+            b"rel" if release else b"dev",
+            b"san" if sanitize else b"std",
+            b"sim" if sim else b"real",
+        ]
         + [o.name.encode() for o in objs]
         + [h.encode() for h in ffi_hashes]
     )
@@ -413,7 +432,7 @@ def main() -> int:
     args = sys.argv[1:]
     if not args:
         print(
-            "usage: rain check|build|run|test|format|diff|mcp [--json] [--release] [--sanitize] [--ffi MANIFEST] FILE [-o OUT]",
+            "usage: rain check|build|run|test|sim|format|diff|mcp [--json] [--release] [--sanitize] [--ffi MANIFEST] FILE [-o OUT]",
             file=sys.stderr,
         )
         return 2
@@ -433,6 +452,10 @@ def main() -> int:
         from rain_diff import main as diff_main
         sys.argv = ["rain diff"] + rest
         return diff_main()
+    if cmd == "sim":
+        from rain_sim import main as sim_main
+        sys.argv = ["rain sim"] + rest
+        return sim_main()
     sanitize = "--sanitize" in rest
     release = "--release" in rest
     as_json = "--json" in rest

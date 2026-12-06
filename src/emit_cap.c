@@ -54,6 +54,8 @@ static void emit_cap_context_and_net(FILE *o) {
     fprintf(o, "    return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };\n}\n");
     fprintf(o, "static inline RainRes_Bytes_Int rain_net_loopback_roundtrip("
                "const Rain_Bytes *in) {\n");
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_NET, \"net\", \"net_loopback\"))\n");
+    fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = false, .err = 11 };\n");
     fprintf(o, "    if (g_rain_caps.net_h == RAIN_CAP_MOCK)\n");
     fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = true, .ok = *in };\n");
     fprintf(o, "    if (g_rain_caps.net_h == RAIN_CAP_EVENT)\n");
@@ -67,6 +69,8 @@ static void emit_tcp_runtime(FILE *o) {
     assert(o != NULL);
     fprintf(o, "static inline RainRes_Bytes_Int rain_tcp_echo_roundtrip("
                "const Rain_Bytes *in) {\n");
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_NET, \"net\", \"tcp_echo\"))\n");
+    fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = false, .err = 11 };\n");
     fprintf(o, "    if (g_rain_caps.net_h == RAIN_CAP_MOCK)\n");
     fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = true, .ok = *in };\n");
     fprintf(o, "    if (g_rain_caps.net_h == RAIN_CAP_NONE)\n");
@@ -114,7 +118,13 @@ static void emit_files_runtime(FILE *o) {
                "(a->len == 0u || memcmp(a->data, b->data, a->len) == 0);\n}\n");
     fprintf(o, "static inline RainRes_Int_Int rain_file_write("
                "const Rain_Bytes *path, const Rain_Bytes *content) {\n");
-    fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {\n");
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_FILES, \"files\", \"file_write\"))\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 10 };\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n");
+    fprintf(o, "    bool use_mock = (g_rain_caps.files_h == RAIN_CAP_MOCK || "
+               "g_rain_caps.files_h == RAIN_CAP_OS);\n#else\n");
+    fprintf(o, "    bool use_mock = (g_rain_caps.files_h == RAIN_CAP_MOCK);\n#endif\n");
+    fprintf(o, "    if (use_mock) {\n");
     fprintf(o, "        for (uint32_t i = 0u; i < 16u; i++) {\n");
     fprintf(o, "            if (g_rain_mock_files[i].used && "
                "rain_bytes_eq_raw(&g_rain_mock_files[i].path, path)) {\n");
@@ -138,7 +148,13 @@ static void emit_files_runtime(FILE *o) {
     fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n");
     fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)nw };\n}\n");
     fprintf(o, "static inline RainRes_Bytes_Int rain_file_read(const Rain_Bytes *path) {\n");
-    fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {\n");
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_FILES, \"files\", \"file_read\"))\n");
+    fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = false, .err = 10 };\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n");
+    fprintf(o, "    bool use_mock = (g_rain_caps.files_h == RAIN_CAP_MOCK || "
+               "g_rain_caps.files_h == RAIN_CAP_OS);\n#else\n");
+    fprintf(o, "    bool use_mock = (g_rain_caps.files_h == RAIN_CAP_MOCK);\n#endif\n");
+    fprintf(o, "    if (use_mock) {\n");
     fprintf(o, "        for (uint32_t i = 0u; i < 16u; i++) {\n");
     fprintf(o, "            if (g_rain_mock_files[i].used && "
                "rain_bytes_eq_raw(&g_rain_mock_files[i].path, path))\n");
@@ -159,6 +175,13 @@ static void emit_clock_env_stdio_runtime(FILE *o) {
     assert(o != NULL);
     fprintf(o, "\nstatic _Thread_local int64_t g_rain_mock_clock_ms = 1000LL;\n");
     fprintf(o, "static inline int64_t rain_clock_now_ms(void) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n");
+    fprintf(o, "    if (g_rain_caps.clock_h == RAIN_CAP_OS) return rain_sim_clock_now();\n");
+    fprintf(o, "    if (g_rain_caps.clock_h == RAIN_CAP_MOCK) {\n");
+    fprintf(o, "        if (rain_sim_fault(RAIN_SIM_CLOCK, \"clock\", \"clock_jump\"))\n");
+    fprintf(o, "            g_rain_mock_clock_ms += 5000LL;\n");
+    fprintf(o, "        return g_rain_mock_clock_ms;\n    }\n");
+    fprintf(o, "#endif\n");
     fprintf(o, "    if (g_rain_caps.clock_h == RAIN_CAP_MOCK) return g_rain_mock_clock_ms;\n");
     fprintf(o, "    if (g_rain_caps.clock_h != RAIN_CAP_OS) return -1LL;\n");
     fprintf(o, "    struct timespec ts; (void)clock_gettime(CLOCK_MONOTONIC, &ts);\n");
@@ -203,6 +226,109 @@ static void emit_clock_env_stdio_runtime(FILE *o) {
     fprintf(o, "    return (int64_t)msg->len;\n}\n");
     fprintf(o, "static inline int64_t rain_stdio_mock_len(void) {\n");
     fprintf(o, "    return g_rain_mock_stdio_bytes;\n}\n");
+}
+
+static void emit_sim_runtime_core(FILE *o) {
+    fprintf(o, "\nenum { RAIN_SIM_NET = 1u, RAIN_SIM_FILES = 2u, RAIN_SIM_CLOCK = 4u, "
+               "RAIN_SIM_OOM = 8u, RAIN_SIM_SCHED = 16u };\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n");
+    fprintf(o, "static pthread_mutex_t g_rain_sim_mu = PTHREAD_MUTEX_INITIALIZER;\n");
+    fprintf(o, "static bool g_rain_sim_inited = false;\n");
+    fprintf(o, "static uint64_t g_rain_sim_rng = 0x9e3779b97f4a7c15ull;\n");
+    fprintf(o, "static uint32_t g_rain_sim_kinds = 0u;\n");
+    fprintf(o, "static uint32_t g_rain_sim_rate = 20u;\n");
+    fprintf(o, "static bool g_rain_sim_use_mask = false;\n");
+    fprintf(o, "static uint64_t g_rain_sim_mask = 0ull;\n");
+    fprintf(o, "static uint32_t g_rain_sim_events = 0u;\n");
+    fprintf(o, "static uint64_t g_rain_sim_fired_mask = 0ull;\n");
+    fprintf(o, "static uint32_t g_rain_sim_fired_cnt = 0u;\n");
+    fprintf(o, "static int64_t g_rain_sim_clock = 1000LL;\n");
+    fprintf(o, "static const char *g_rain_sim_ev_kind[64];\n");
+    fprintf(o, "static const char *g_rain_sim_ev_op[64];\n");
+    fprintf(o, "static void rain_sim_dump_trace(void) {\n");
+    fprintf(o, "    fprintf(stderr, \"RAIN_SIM_TRACE:{\\\"events\\\":%%u,\\\"faults\\\":%%u,"
+               "\\\"mask\\\":\\\"0x%%llx\\\",\\\"fired\\\":[\",\n"
+               "            g_rain_sim_events, g_rain_sim_fired_cnt, "
+               "(unsigned long long)g_rain_sim_fired_mask);\n");
+    fprintf(o, "    bool first = true;\n");
+    fprintf(o, "    for (uint32_t i = 0u; i < 64u && i < g_rain_sim_events; i++) {\n");
+    fprintf(o, "        if (((g_rain_sim_fired_mask >> i) & 1ull) != 0ull) {\n");
+    fprintf(o, "            fprintf(stderr, \"%%s{\\\"event\\\":%%u,\\\"kind\\\":\\\"%%s\\\","
+               "\\\"op\\\":\\\"%%s\\\"}\", first ? \"\" : \",\", i, "
+               "g_rain_sim_ev_kind[i], g_rain_sim_ev_op[i]);\n");
+    fprintf(o, "            first = false;\n        }\n    }\n");
+    fprintf(o, "    fprintf(stderr, \"]}\\n\");\n}\n");
+    fprintf(o, "static void rain_sim_init_locked(void) {\n");
+    fprintf(o, "    if (g_rain_sim_inited) return;\n    g_rain_sim_inited = true;\n");
+    fprintf(o, "    const char *s = getenv(\"RAIN_SIM_SEED\");\n");
+    fprintf(o, "    if (s && s[0]) g_rain_sim_rng = (uint64_t)strtoull(s, NULL, 0);\n");
+    fprintf(o, "    const char *f = getenv(\"RAIN_SIM_FAULTS\");\n");
+    fprintf(o, "    if (f) {\n");
+    fprintf(o, "        if (strstr(f, \"net\")) g_rain_sim_kinds |= RAIN_SIM_NET;\n");
+    fprintf(o, "        if (strstr(f, \"files\")) g_rain_sim_kinds |= RAIN_SIM_FILES;\n");
+    fprintf(o, "        if (strstr(f, \"clock\")) g_rain_sim_kinds |= RAIN_SIM_CLOCK;\n");
+    fprintf(o, "        if (strstr(f, \"oom\")) g_rain_sim_kinds |= RAIN_SIM_OOM;\n");
+    fprintf(o, "        if (strstr(f, \"sched\")) g_rain_sim_kinds |= RAIN_SIM_SCHED;\n    }\n");
+    fprintf(o, "    const char *r = getenv(\"RAIN_SIM_RATE\");\n");
+    fprintf(o, "    if (r && r[0]) g_rain_sim_rate = (uint32_t)strtoul(r, NULL, 10);\n");
+    fprintf(o, "    const char *m = getenv(\"RAIN_SIM_FAULT_MASK\");\n");
+    fprintf(o, "    if (m && m[0]) { g_rain_sim_use_mask = true;"
+               " g_rain_sim_mask = (uint64_t)strtoull(m, NULL, 0); }\n");
+    fprintf(o, "    g_rain_sim_clock = 1000LL + (int64_t)(g_rain_sim_rng %% 10000ull);\n");
+    fprintf(o, "    (void)atexit(rain_sim_dump_trace);\n}\n");
+}
+
+void emit_sim_runtime(FILE *o) {
+    assert(o != NULL);
+    emit_sim_runtime_core(o);
+    fprintf(o, "static inline uint64_t rain_sim_next_locked(void) {\n");
+    fprintf(o, "    uint64_t z = (g_rain_sim_rng += 0x9e3779b97f4a7c15ull);\n");
+    fprintf(o, "    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;\n");
+    fprintf(o, "    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;\n");
+    fprintf(o, "    return z ^ (z >> 31);\n}\n");
+    fprintf(o, "static inline bool rain_sim_fault_locked(uint32_t kind, "
+               "const char *kn, const char *op) {\n");
+    fprintf(o, "    rain_sim_init_locked();\n");
+    fprintf(o, "    if ((g_rain_sim_kinds & kind) == 0u && !g_rain_sim_use_mask) return false;\n");
+    fprintf(o, "    uint32_t ev = g_rain_sim_events++;\n");
+    fprintf(o, "    if (ev < 64u) { g_rain_sim_ev_kind[ev] = kn; g_rain_sim_ev_op[ev] = op; }\n");
+    fprintf(o, "    bool fire = g_rain_sim_use_mask\n");
+    fprintf(o, "        ? (ev < 64u && (((g_rain_sim_mask >> ev) & 1ull) != 0ull))\n");
+    fprintf(o, "        : ((rain_sim_next_locked() %% 100ull) < (uint64_t)g_rain_sim_rate);\n");
+    fprintf(o, "    if (fire) { g_rain_sim_fired_cnt += 1u;"
+               " if (ev < 64u) g_rain_sim_fired_mask |= (1ull << ev); }\n");
+    fprintf(o, "    return fire;\n}\n");
+    fprintf(o, "static inline bool rain_sim_fault(uint32_t kind, "
+               "const char *kn, const char *op) {\n");
+    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n");
+    fprintf(o, "    bool f = rain_sim_fault_locked(kind, kn, op);\n");
+    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu); return f;\n}\n");
+    fprintf(o, "static inline void rain_sim_jitter(void) {\n");
+    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu); rain_sim_init_locked();\n");
+    fprintf(o, "    bool y = ((g_rain_sim_kinds & RAIN_SIM_SCHED) != 0u) && "
+               "((rain_sim_next_locked() & 1ull) != 0ull);\n");
+    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu);\n");
+    fprintf(o, "    if (y) (void)sched_yield();\n}\n");
+    fprintf(o, "static inline int64_t rain_sim_clock_now(void) {\n");
+    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu); rain_sim_init_locked();\n");
+    fprintf(o, "    g_rain_sim_clock += 1LL + (int64_t)(rain_sim_next_locked() %% 25ull);\n");
+    fprintf(o, "    if (rain_sim_fault_locked(RAIN_SIM_CLOCK, \"clock\", \"clock_jump\"))\n");
+    fprintf(o, "        g_rain_sim_clock += 5000LL;\n");
+    fprintf(o, "    int64_t t = g_rain_sim_clock;\n");
+    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu); return t;\n}\n");
+    fprintf(o, "static inline void rain_sim_shuffle_u32(uint32_t *arr, uint32_t n) {\n");
+    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu); rain_sim_init_locked();\n");
+    fprintf(o, "    if ((g_rain_sim_kinds & RAIN_SIM_SCHED) != 0u) {\n");
+    fprintf(o, "        for (uint32_t i = n; i > 1u; i--) {\n");
+    fprintf(o, "            uint32_t j = (uint32_t)(rain_sim_next_locked() %% (uint64_t)i);\n");
+    fprintf(o, "            uint32_t tmp = arr[i - 1u]; arr[i - 1u] = arr[j]; arr[j] = tmp;\n");
+    fprintf(o, "        }\n    }\n");
+    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu);\n}\n");
+    fprintf(o, "#else\n");
+    fprintf(o, "#define rain_sim_fault(k, kn, op) (false)\n");
+    fprintf(o, "#define rain_sim_jitter() ((void)0)\n");
+    fprintf(o, "#define rain_sim_shuffle_u32(a, n) ((void)(a), (void)(n))\n");
+    fprintf(o, "#endif\n");
 }
 
 void emit_cap_runtime(FILE *o) {
