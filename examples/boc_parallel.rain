@@ -48,7 +48,6 @@ fn main() -> Int {
     var ops2 = 0
     var ops3 = 0
     var ops4 = 0
-
     scope {
         spawn [a, b, c, cfg, var ops1] {
             ops1 = run_ring(a, b, c, read cfg)
@@ -63,7 +62,6 @@ fn main() -> Int {
             ops4 = run_ring(a, c, b, read cfg)
         }
     }
-
     print_int(ops1 +% ops2 +% ops3 +% ops4)
     when (read a, read b, read c) {
         print_int(a.bal +% b.bal +% c.bal)

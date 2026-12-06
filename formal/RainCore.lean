@@ -918,6 +918,99 @@ theorem isolate_trap_discharges_linear_and_preserves_outer
       exact Nat.not_lt_of_ge hge hlt
     rw [unwindCleanups_preserves_outer cleanups s outer hnot, houter]
 
+def pushCleanups : List Loc → List Loc → List Loc
+  | stack, [] => stack
+  | stack, l :: rest => pushCleanups (l :: stack) rest
+
+def unwindWithTrace : Store → List Loc → List Loc → Store × List Loc
+  | s, acc, [] => (s, acc)
+  | s, acc, l :: rest => unwindWithTrace (s.freeLoc l) (acc ++ [l]) rest
+
+theorem pushCleanups_acc (stack allocs : List Loc) :
+    pushCleanups stack allocs = allocs.reverse ++ stack := by
+  induction allocs generalizing stack with
+  | nil => simp [pushCleanups]
+  | cons a rest ih =>
+    simp [pushCleanups, ih, List.append_assoc]
+
+theorem unwindWithTrace_acc (s : Store) (acc stack : List Loc) :
+    unwindWithTrace s acc stack = (unwindCleanups s stack, acc ++ stack) := by
+  induction stack generalizing s acc with
+  | nil => simp [unwindWithTrace, unwindCleanups]
+  | cons l rest ih =>
+    simp [unwindWithTrace, unwindCleanups, ih, List.append_assoc]
+
+theorem isolate_unwind_executes_lifo_reverse_alloc_order
+    (s : Store) (allocOrder : List Loc) :
+    let stack := pushCleanups [] allocOrder
+    let res := unwindWithTrace s [] stack
+    res.1 = unwindCleanups s stack ∧ res.2 = allocOrder.reverse := by
+  refine ⟨?_, ?_⟩
+  · simp [unwindWithTrace_acc]
+  · simp [unwindWithTrace_acc, pushCleanups_acc]
+
+structure IsolateFrame where
+  isoDepth : Nat
+  managed : List Loc
+  unmanagedLive : List Loc
+  deriving DecidableEq, Repr
+
+def IsolateFrame.r201Checked (f : IsolateFrame) : Bool :=
+  f.unmanagedLive.isEmpty
+
+def Store.WellTrackedInIsolate (s : Store) (f : IsolateFrame) : Prop :=
+  ∀ l r p, s l = some { region := r, state := .alive p } → r ≥ f.isoDepth →
+    l ∈ f.managed ∨ l ∈ f.unmanagedLive
+
+theorem freeLoc_alive_inv (s : Store) (target l : Loc) (r : Reg) (p : Nat)
+    (h : s.freeLoc target l = some { region := r, state := .alive p }) :
+    l ≠ target ∧ s l = some { region := r, state := .alive p } := by
+  unfold Store.freeLoc at h
+  by_cases heq : l = target
+  · subst heq
+    simp at h
+    split at h
+    · cases h
+    · injection h with hs
+      have hst := congrArg Slot.state hs
+      cases hst
+  · simp [heq] at h
+    exact ⟨heq, h⟩
+
+theorem unwindCleanups_alive_inv : ∀ (cleanups : List Loc) (s : Store) (l : Loc) (r : Reg) (p : Nat),
+    unwindCleanups s cleanups l = some { region := r, state := .alive p } →
+    l ∉ cleanups ∧ s l = some { region := r, state := .alive p }
+  | [], s, _, _, _, h => ⟨by simp, h⟩
+  | x :: rest, s, l, r, p, h => by
+    rcases unwindCleanups_alive_inv rest (s.freeLoc x) l r p h with ⟨hnot_rest, hfree⟩
+    rcases freeLoc_alive_inv s x l r p hfree with ⟨hne, horig⟩
+    refine ⟨?_, horig⟩
+    intro hmem
+    cases hmem with
+    | head => exact hne rfl
+    | tail _ ht => exact hnot_rest ht
+
+theorem isolate_well_typed_zero_live_leaks
+    (s : Store)
+    (f : IsolateFrame)
+    (htrack : s.WellTrackedInIsolate f)
+    (hr201 : f.r201Checked = true)
+    (hmanaged : ∀ l, l ∈ f.managed → ∃ r p, s l = some { region := r, state := .alive p } ∧ r ≥ f.isoDepth) :
+    let sAfter := unwindCleanups s f.managed
+    (∀ l r p, r ≥ f.isoDepth → sAfter l ≠ some { region := r, state := .alive p }) ∧
+    (∀ outer r st, s outer = some { region := r, state := st } → r < f.isoDepth →
+      sAfter outer = some { region := r, state := st }) := by
+  refine ⟨?_, ?_⟩
+  · intro l r p hge halive
+    rcases unwindCleanups_alive_inv f.managed s l r p halive with ⟨hnot_man, horig⟩
+    have hempty : f.unmanagedLive = [] := List.isEmpty_iff.mp hr201
+    cases htrack l r p horig hge with
+    | inl hman => exact hnot_man hman
+    | inr hunman =>
+      rw [hempty] at hunman
+      cases hunman
+  · exact (isolate_trap_discharges_linear_and_preserves_outer f.isoDepth s f.managed hmanaged).2
+
 inductive StorageWidth where
   | u8
   | u16

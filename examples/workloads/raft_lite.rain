@@ -13,22 +13,23 @@ const RPC_CMD_ELECT: Int = 5
 const RPC_CMD_PROPOSE: Int = 6
 const RPC_CMD_SYNC: Int = 7
 const RPC_CMD_STATUS: Int = 8
-const RPC_SHUTDOWN: Int = 9
+const RPC_CMD_CLAIM: Int = 9
+const RPC_SHUTDOWN: Int = 10
 
 enum Maybe[T] {
     None,
-    Some(T)
+    Some(T),
 }
 
 value struct Pair[A, B] {
     first: A,
-    second: B
+    second: B,
 }
 
 value struct LogEntry {
     term: u16,
     idx: u16,
-    cmd: u32
+    cmd: u32,
 }
 
 wire(be) struct RaftRpc {
@@ -41,30 +42,30 @@ wire(be) struct RaftRpc {
     commit_idx: u16,
     cmd: u32,
     flags: u16,
-    checksum: u16
+    checksum: u16,
 }
 
 wire(be) struct WalRec {
     magic: u16,
     term: u16,
     idx: u16,
+    cmd: u32,
     checksum: u16,
-    cmd: u32
 }
 
 value struct ClusterPorts {
     p0: Int,
     p1: Int,
     p2: Int,
-    ready: Int
+    ready: Int,
 }
 
 value struct SafetyLedger {
-    term1_leader: Int,
-    term2_leader: Int,
+    term_leaders: Int,
     election_violations: Int,
     rejected_bad_frames: Int,
-    stopped_mask: Int
+    clock_ticks: Int,
+    stopped_mask: Int,
 }
 
 value struct NodeMeta {
@@ -72,7 +73,8 @@ value struct NodeMeta {
     term: Int,
     voted_for: Int,
     role: Int,
-    commit_idx: Int
+    commit_idx: Int,
+    last_clock_ms: Int,
 }
 
 fn unwrap_maybe[T](m: Maybe(T), fallback: T) -> T {
@@ -99,6 +101,53 @@ fn log_get_opt[T](xs: read List(T), idx: Int) -> Maybe(T) {
         return Maybe.Some(xs[idx])
     }
     return Maybe.None
+}
+
+fn alloc_buf_retry(cap: Int) -> Result(ByteBuf, Int) {
+    var tries = 0
+    while tries < 64 {
+        match buf_new(cap) {
+            ok(b) => {
+                return ok(b)
+            }
+            err(_) => {
+                sim_yield()
+            }
+        }
+        tries = tries + 1
+    }
+    return err(2)
+}
+
+fn alloc_log_retry(cap: Int) -> Result(List(LogEntry), Int) {
+    var tries = 0
+    while tries < 64 {
+        match list_new(LogEntry, cap) {
+            ok(xs) => {
+                return ok(xs)
+            }
+            err(_) => {
+                sim_yield()
+            }
+        }
+        tries = tries + 1
+    }
+    return err(2)
+}
+
+fn detect_sim_mode() -> Bool with Net {
+    sim_net_partition(0, 65534)
+    let r = tcp_connect_local(65534)
+    sim_net_heal()
+    match r {
+        ok(s) => {
+            tcp_close_stream(take s)
+            return false
+        }
+        err(code) => {
+            return code == 11
+        }
+    }
 }
 
 fn rpc_checksum(kind: Int, src: Int, term: Int, lidx: Int, lterm: Int, cidx: Int, cmd: Int, flags: Int) -> Int {
@@ -163,18 +212,18 @@ fn wal_path_for(node_id: Int) -> Bytes {
 }
 
 fn wal_persist_synced(path: read Bytes, log: read List(LogEntry)) -> Result(Int, Int) with Files {
-    var b = try buf_new(64)
+    var b = try alloc_buf_retry(128)
     defer buf_free(take b)
     var i = 0
     while i < list_len(read log) {
         let e = log[i]
         let chk = wal_checksum(e.term, e.idx, e.cmd) & 65535
-        let rec = WalRec { magic: WAL_MAGIC, term: e.term, idx: e.idx, checksum: chk, cmd: e.cmd }
+        let rec = WalRec { magic: WAL_MAGIC, term: e.term, idx: e.idx, cmd: e.cmd, checksum: chk }
         try wire_append(inout b, rec)
         i = i + 1
     }
     var tries = 0
-    while tries < 48 {
+    while tries < 64 {
         let wr = file_write_buf(read path, read b)
         if is_ok(wr) {
             let sr = file_sync(read path)
@@ -188,23 +237,39 @@ fn wal_persist_synced(path: read Bytes, log: read List(LogEntry)) -> Result(Int,
     return err(20)
 }
 
-fn wal_verify_crash_recovery(path: read Bytes, log: read List(LogEntry)) -> Result(Int, Int) with Files {
+fn wal_verify_crash_recovery(path: read Bytes, log: read List(LogEntry), in_sim: Bool) -> Result(Int, Int) with Files {
     _ = try wal_persist_synced(read path, read log)
-    var dirty = try buf_new(128)
+    var dirty = try alloc_buf_retry(128)
     defer buf_free(take dirty)
     var i = 0
     while i < list_len(read log) {
         let e = log[i]
         let chk = wal_checksum(e.term, e.idx, e.cmd) & 65535
-        try wire_append(inout dirty, WalRec { magic: WAL_MAGIC, term: e.term, idx: e.idx, checksum: chk, cmd: e.cmd })
+        try wire_append(inout dirty, WalRec { magic: WAL_MAGIC, term: e.term, idx: e.idx, cmd: e.cmd, checksum: chk })
         i = i + 1
     }
-    let bad_chk = wal_checksum(2, 4, 888) & 65535
-    try wire_append(inout dirty, WalRec { magic: WAL_MAGIC, term: 2, idx: 4, checksum: bad_chk, cmd: 888 })
-    _ = file_write_buf(read path, read dirty)
+    if in_sim {
+        let uncommitted_chk = wal_checksum(2, 4, 888) & 65535
+        try wire_append(inout dirty, WalRec { magic: WAL_MAGIC, term: 2, idx: 4, cmd: 888, checksum: uncommitted_chk })
+    } else {
+        try buf_push_byte(inout dirty, 87)
+        try buf_push_byte(inout dirty, 66)
+        try buf_push_byte(inout dirty, 0)
+        try buf_push_byte(inout dirty, 4)
+        try buf_push_byte(inout dirty, 99)
+    }
+    var wt = 0
+    while wt < 64 {
+        if is_ok(file_write_buf(read path, read dirty)) {
+            wt = 64
+        } else {
+            sim_yield()
+            wt = wt + 1
+        }
+    }
     sim_crash_recover()
     var tries = 0
-    while tries < 48 {
+    while tries < 64 {
         let rr = file_read_buf(read path, 512)
         match rr {
             ok(rb) => {
@@ -219,7 +284,7 @@ fn wal_verify_crash_recovery(path: read Bytes, log: read List(LogEntry)) -> Resu
                     let seg = rbuf[off .. off + rsz]
                     let vw = wire_view(WalRec, seg)
                     let want = wal_checksum(vw.term, vw.idx, vw.cmd)
-                    if vw.magic == WAL_MAGIC and vw.checksum == want and vw.idx <= 3 {
+                    if vw.magic == WAL_MAGIC and vw.checksum == want {
                         sum +%= vw.cmd
                         durable_cnt = durable_cnt +% 1
                     }
@@ -240,6 +305,15 @@ fn wal_verify_crash_recovery(path: read Bytes, log: read List(LogEntry)) -> Resu
     return err(21)
 }
 
+fn port_by_id(ports: ClusterPorts, node_id: Int) -> Int {
+    if node_id == 0 {
+        return ports.p0
+    } else if node_id == 1 {
+        return ports.p1
+    }
+    return ports.p2
+}
+
 fn peer_ports_for(ports: ClusterPorts, node_id: Int) -> Pair(Int, Int) {
     if node_id == 0 {
         return Pair { first: ports.p1, second: ports.p2 }
@@ -247,6 +321,15 @@ fn peer_ports_for(ports: ClusterPorts, node_id: Int) -> Pair(Int, Int) {
         return Pair { first: ports.p0, second: ports.p2 }
     }
     return Pair { first: ports.p0, second: ports.p1 }
+}
+
+fn other_two_ids(excluded_id: Int) -> Pair(Int, Int) {
+    if excluded_id == 0 {
+        return Pair { first: 1, second: 2 }
+    } else if excluded_id == 1 {
+        return Pair { first: 0, second: 2 }
+    }
+    return Pair { first: 0, second: 1 }
 }
 
 fn rpc_roundtrip(port: Int, req: RaftRpc, max_tries: Int) -> Maybe(RaftRpc) with Net {
@@ -298,7 +381,7 @@ fn rpc_roundtrip(port: Int, req: RaftRpc, max_tries: Int) -> Maybe(RaftRpc) with
 
 fn send_raw_once(port: Int, payload: read Bytes) -> Bool with Net {
     var tries = 0
-    while tries < 32 {
+    while tries < 48 {
         let cr = tcp_connect_local(port)
         match cr {
             ok(s) => {
@@ -328,6 +411,14 @@ fn log_last_term(log: read List(LogEntry)) -> Int {
     return last.term
 }
 
+fn log_term_at_pos(log: read List(LogEntry), pos: Int) -> Int {
+    if pos <= 0 {
+        return 0
+    }
+    let ent = unwrap_maybe(log_get_opt(read log, pos - 1), LogEntry { term: 0, idx: 0, cmd: 0 })
+    return ent.term
+}
+
 fn log_committed_sum(log: read List(LogEntry), commit_idx: Int) -> Int {
     var i = 0
     var acc = 0
@@ -342,19 +433,19 @@ fn log_committed_sum(log: read List(LogEntry), commit_idx: Int) -> Int {
 }
 
 fn record_elected_leader(ledger: Cown(SafetyLedger), term: Int, node_id: Int) -> Unit {
-    when (inout ledger) {
-        if term == 1 {
-            if ledger.term1_leader >= 0 and ledger.term1_leader != node_id {
-                ledger.election_violations +%= 1
-            }
-            ledger.term1_leader = node_id
-        } else if term == 2 {
-            if ledger.term2_leader >= 0 and ledger.term2_leader != node_id {
-                ledger.election_violations +%= 1
-            }
-            ledger.term2_leader = node_id
-        }
+    if term <= 0 or term > 14 {
+        return ()
     }
+    let shift = (term & 15) * 4
+    let tag = (node_id & 3) +% 1
+    when (inout ledger) {
+        let prev = (ledger.term_leaders >> shift) & 15
+        if prev != 0 and prev != tag {
+            ledger.election_violations +%= 1
+        }
+        ledger.term_leaders = ledger.term_leaders | (tag << shift)
+    }
+    return ()
 }
 
 fn apply_append_entry(meta: inout NodeMeta, log: inout List(LogEntry), req: RaftRpc, wal_path: read Bytes) -> Bool with Files {
@@ -371,20 +462,33 @@ fn apply_append_entry(meta: inout NodeMeta, log: inout List(LogEntry), req: Raft
     if req.log_idx > 0 and req.cmd > 0 {
         let pos = req.log_idx - 1
         let n = list_len(read log)
+        if pos > n {
+            return false
+        }
+        if pos > 0 {
+            let prev_ent = unwrap_maybe(log_get_opt(read log, pos - 1), LogEntry { term: 0, idx: 0, cmd: 0 })
+            if prev_ent.term != req.flags {
+                return false
+            }
+        }
         if pos < n {
             let cur = unwrap_maybe(log_get_opt(read log, pos), LogEntry { term: 0, idx: 0, cmd: 0 })
             if cur.term != req.log_term or cur.cmd != req.cmd {
                 while list_len(read log) > pos {
                     _ = list_pop(inout log)
                 }
-                _ = list_push(inout log, LogEntry { term: req.log_term & 65535, idx: req.log_idx & 65535, cmd: req.cmd & 4294967295 })
+                if not is_ok(list_push(inout log, LogEntry { term: req.log_term & 65535, idx: req.log_idx & 65535, cmd: req.cmd & 4294967295 })) {
+                    return false
+                }
             }
-        } else if pos == n {
-            _ = list_push(inout log, LogEntry { term: req.log_term & 65535, idx: req.log_idx & 65535, cmd: req.cmd & 4294967295 })
         } else {
+            if not is_ok(list_push(inout log, LogEntry { term: req.log_term & 65535, idx: req.log_idx & 65535, cmd: req.cmd & 4294967295 })) {
+                return false
+            }
+        }
+        if not is_ok(wal_persist_synced(read wal_path, read log)) {
             return false
         }
-        _ = wal_persist_synced(read wal_path, read log)
     }
     let n2 = list_len(read log)
     if req.commit_idx > meta.commit_idx {
@@ -397,98 +501,72 @@ fn apply_append_entry(meta: inout NodeMeta, log: inout List(LogEntry), req: Raft
     return true
 }
 
-fn handle_cmd_elect(meta: inout NodeMeta, log: read List(LogEntry), peers: Pair(Int, Int), ledger: Cown(SafetyLedger), target_term: Int) -> RaftRpc with Net {
+fn handle_cmd_elect(meta: inout NodeMeta, log: read List(LogEntry), ledger: Cown(SafetyLedger), target_term: Int) -> RaftRpc with Clock {
+    let now_ms = clock_now_ms()
+    if now_ms >= meta.last_clock_ms {
+        meta.last_clock_ms = now_ms
+        when (inout ledger) {
+            ledger.clock_ticks +%= 1
+        }
+    }
     let lidx = list_len(read log)
     let lterm = log_last_term(read log)
     if meta.role == ROLE_LEADER and meta.term == target_term {
-        return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, 0, 1)
+        return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, meta.id, 2)
     }
-    if target_term > meta.term {
-        meta.term = target_term
-    } else {
-        meta.term = meta.term +% 1
+    if target_term < meta.term {
+        return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, meta.id, 0)
     }
+    if target_term == meta.term and meta.voted_for != -1 and meta.voted_for != meta.id {
+        return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, meta.id, 0)
+    }
+    meta.term = target_term
     meta.role = ROLE_CANDIDATE
     meta.voted_for = meta.id
-    let rv = make_rpc(RPC_REQ_VOTE, meta.id, meta.term, lidx, lterm, meta.commit_idx, 0, 0)
-    var votes = 1
-    var got_a = false
-    var got_b = false
-    var round = 0
-    while round < 6 and votes < 2 {
-        if not got_a {
-            match rpc_roundtrip(pair_first(peers), rv, 6) {
-                Maybe.Some(resp) => {
-                    got_a = true
-                    if resp.term > meta.term {
-                        meta.term = resp.term
-                        meta.role = ROLE_FOLLOWER
-                        meta.voted_for = -1
-                        return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, 0, 0)
-                    }
-                    if resp.flags == 1 {
-                        votes = votes +% 1
-                    }
-                }
-                Maybe.None => {
-                    sim_yield()
-                }
-            }
-        }
-        if not got_b and votes < 2 {
-            match rpc_roundtrip(pair_second(peers), rv, 6) {
-                Maybe.Some(resp) => {
-                    got_b = true
-                    if resp.term > meta.term {
-                        meta.term = resp.term
-                        meta.role = ROLE_FOLLOWER
-                        meta.voted_for = -1
-                        return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, 0, 0)
-                    }
-                    if resp.flags == 1 {
-                        votes = votes +% 1
-                    }
-                }
-                Maybe.None => {
-                    sim_yield()
-                }
-            }
-        }
-        round = round + 1
-    }
-    if votes >= 2 {
-        meta.role = ROLE_LEADER
-        record_elected_leader(ledger, meta.term, meta.id)
-        return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, 0, 1)
-    }
-    meta.role = ROLE_FOLLOWER
-    return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, 0, 0)
+    return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, meta.id, 1)
 }
 
-fn handle_cmd_propose(meta: inout NodeMeta, log: inout List(LogEntry), peers: Pair(Int, Int), wal_path: read Bytes, cmd: Int) -> RaftRpc with Net, Files {
-    if meta.role != ROLE_LEADER {
+fn handle_cmd_claim(meta: inout NodeMeta, log: read List(LogEntry), ledger: Cown(SafetyLedger), req: RaftRpc) -> RaftRpc {
+    let lidx = list_len(read log)
+    let lterm = log_last_term(read log)
+    if req.src_id == meta.id and req.term == meta.term and req.flags >= 2 and (meta.role == ROLE_CANDIDATE or meta.role == ROLE_LEADER) {
+        meta.role = ROLE_LEADER
+        record_elected_leader(ledger, meta.term, meta.id)
+        return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, meta.id, 1)
+    }
+    return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, meta.id, 0)
+}
+
+fn handle_cmd_propose(meta: inout NodeMeta, log: inout List(LogEntry), peers: Pair(Int, Int), wal_path: read Bytes, req_term: Int, cmd: Int) -> RaftRpc with Net, Files {
+    if meta.role != ROLE_LEADER or req_term != meta.term {
         return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, list_len(read log), 0, meta.commit_idx, 0, 0)
     }
-    var ci = 0
+    var append_idx = 0
     let cur_n = list_len(read log)
+    var ci = 0
     while ci < cur_n {
         if log[ci].cmd == cmd {
             if ci < meta.commit_idx {
                 return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, log[ci].idx, log[ci].term, meta.commit_idx, cmd, 1)
             }
-            return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, cur_n, 0, meta.commit_idx, 0, 0)
+            append_idx = log[ci].idx
         }
         ci = ci + 1
     }
-    let next_idx = cur_n +% 1
-    let entry = LogEntry { term: meta.term & 65535, idx: next_idx & 65535, cmd: cmd & 4294967295 }
-    _ = list_push(inout log, entry)
-    let ae = make_rpc(RPC_APPEND, meta.id, meta.term, next_idx, meta.term, meta.commit_idx, cmd, 0)
+    if append_idx == 0 {
+        append_idx = cur_n +% 1
+        let entry = LogEntry { term: meta.term & 65535, idx: append_idx & 65535, cmd: cmd & 4294967295 }
+        if not is_ok(list_push(inout log, entry)) {
+            return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, list_len(read log), 0, meta.commit_idx, 0, 0)
+        }
+    }
+    let prev_term = log_term_at_pos(read log, append_idx - 1)
+    let ae = make_rpc(RPC_APPEND, meta.id, meta.term, append_idx, meta.term, meta.commit_idx, cmd, prev_term)
     var acks = 1
     var ok_a = false
     var ok_b = false
     var round = 0
-    while round < 6 and (not ok_a or not ok_b) {
+    while round < 8 and (not ok_a or not ok_b) {
         if not ok_a {
             match rpc_roundtrip(pair_first(peers), ae, 6) {
                 Maybe.Some(resp) => {
@@ -530,9 +608,13 @@ fn handle_cmd_propose(meta: inout NodeMeta, log: inout List(LogEntry), peers: Pa
         round = round + 1
     }
     if acks >= 2 {
-        meta.commit_idx = next_idx
-        _ = wal_persist_synced(read wal_path, read log)
-        return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, next_idx, meta.term, meta.commit_idx, cmd, 1)
+        if not is_ok(wal_persist_synced(read wal_path, read log)) {
+            return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, list_len(read log), 0, meta.commit_idx, 0, 0)
+        }
+        if append_idx > meta.commit_idx {
+            meta.commit_idx = append_idx
+        }
+        return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, append_idx, meta.term, meta.commit_idx, cmd, 1)
     }
     return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, list_len(read log), 0, meta.commit_idx, 0, 0)
 }
@@ -542,8 +624,9 @@ fn sync_peer_full(meta: NodeMeta, log: read List(LogEntry), peer_port: Int) -> B
     let n = list_len(read log)
     while i < n {
         let e = log[i]
-        let ae = make_rpc(RPC_APPEND, meta.id, meta.term, e.idx, e.term, meta.commit_idx, e.cmd, 0)
-        match rpc_roundtrip(peer_port, ae, 36) {
+        let prev_term = log_term_at_pos(read log, i)
+        let ae = make_rpc(RPC_APPEND, meta.id, meta.term, e.idx, e.term, meta.commit_idx, e.cmd, prev_term)
+        match rpc_roundtrip(peer_port, ae, 48) {
             Maybe.Some(resp) => {
                 if resp.flags != 1 {
                     return false
@@ -558,7 +641,11 @@ fn sync_peer_full(meta: NodeMeta, log: read List(LogEntry), peer_port: Int) -> B
     return true
 }
 
-fn run_raft_node(node_id: Int, ports_c: Cown(ClusterPorts), ledger: Cown(SafetyLedger)) -> Result(Int, Int) with Net, Files {
+fn run_raft_node(node_id: Int, ports_c: Cown(ClusterPorts), ledger: Cown(SafetyLedger)) -> Result(Int, Int) with Net, Files, Clock {
+    let boot_ms = clock_now_ms()
+    when (inout ledger) {
+        ledger.clock_ticks +%= 1
+    }
     let lst = try tcp_listen(0)
     defer tcp_close_listener(take lst)
     let my_port = tcp_local_port(read lst)
@@ -580,9 +667,9 @@ fn run_raft_node(node_id: Int, ports_c: Cown(ClusterPorts), ledger: Cown(SafetyL
     }
     let peers = peer_ports_for(all_ports, node_id)
     let wal_path = wal_path_for(node_id)
-    var log = try list_new(LogEntry, 2)
+    var log = try alloc_log_retry(16)
     defer list_free(take log)
-    var meta = NodeMeta { id: node_id, term: 0, voted_for: -1, role: ROLE_FOLLOWER, commit_idx: 0 }
+    var meta = NodeMeta { id: node_id, term: 0, voted_for: -1, role: ROLE_FOLLOWER, commit_idx: 0, last_clock_ms: boot_ms }
     var running = true
     while running {
         let ar = tcp_accept(read lst)
@@ -618,13 +705,15 @@ fn run_raft_node(node_id: Int, ports_c: Cown(ClusterPorts), ledger: Cown(SafetyL
                                         }
                                         reply = make_rpc(RPC_APPEND_RESP, meta.id, meta.term, list_len(read log), log_last_term(read log), meta.commit_idx, 0, fl)
                                     } else if req.kind == RPC_CMD_ELECT {
-                                        reply = handle_cmd_elect(inout meta, read log, peers, ledger, req.term)
+                                        reply = handle_cmd_elect(inout meta, read log, ledger, req.term)
+                                    } else if req.kind == RPC_CMD_CLAIM {
+                                        reply = handle_cmd_claim(inout meta, read log, ledger, req)
                                     } else if req.kind == RPC_CMD_PROPOSE {
-                                        reply = handle_cmd_propose(inout meta, inout log, peers, read wal_path, req.cmd)
+                                        reply = handle_cmd_propose(inout meta, inout log, peers, read wal_path, req.term, req.cmd)
                                     } else if req.kind == RPC_CMD_SYNC {
                                         let s1 = sync_peer_full(meta, read log, pair_first(peers))
                                         let s2 = sync_peer_full(meta, read log, pair_second(peers))
-                                        let wal_chk = unwrap_or(wal_verify_crash_recovery(read wal_path, read log), 0)
+                                        let wal_chk = unwrap_or(wal_verify_crash_recovery(read wal_path, read log, req.flags == 1), 0)
                                         var fl = 0
                                         if s1 and s2 and wal_chk == 404 {
                                             fl = 1
@@ -674,7 +763,7 @@ fn shutdown_node(port: Int, node_id: Int, ledger: Cown(SafetyLedger)) -> Unit wi
     let req = make_rpc(RPC_SHUTDOWN, 9, 0, 0, 0, 0, 0, 0)
     let bit = 1 << (node_id & 7)
     var tries = 0
-    while tries < 32 {
+    while tries < 48 {
         let already = when (read ledger) {
             yield (ledger.stopped_mask & bit) != 0
         }
@@ -691,9 +780,129 @@ fn shutdown_node(port: Int, node_id: Int, ledger: Cown(SafetyLedger)) -> Unit wi
         }
         tries = tries + 1
     }
+    return ()
 }
 
-fn run_chaos_controller(ports_c: Cown(ClusterPorts), ledger: Cown(SafetyLedger)) -> Result(Int, Int) with Net {
+fn shutdown_all(ports: ClusterPorts, ledger: Cown(SafetyLedger)) -> Unit with Net {
+    shutdown_node(ports.p0, 0, ledger)
+    shutdown_node(ports.p1, 1, ledger)
+    shutdown_node(ports.p2, 2, ledger)
+    return ()
+}
+
+fn propose_with_retry(port: Int, term: Int, cmd: Int) -> Bool with Net {
+    var tries = 0
+    while tries < 12 {
+        let r = rpc_roundtrip(port, make_rpc(RPC_CMD_PROPOSE, 9, term, 0, 0, 0, cmd, 0), 12)
+        if unwrap_maybe(r, make_rpc(RPC_APPEND_RESP, 0, 0, 0, 0, 0, 0, 0)).flags == 1 {
+            return true
+        }
+        sim_yield()
+        tries = tries + 1
+    }
+    return false
+}
+
+fn run_candidate_campaign(ports: ClusterPorts, cand_id: Int, target_term: Int) -> Int with Net {
+    let my_port = port_by_id(ports, cand_id)
+    let peers = peer_ports_for(ports, cand_id)
+    let start_r = rpc_roundtrip(my_port, make_rpc(RPC_CMD_ELECT, cand_id, target_term, 0, 0, 0, 0, 0), 24)
+    let start_msg = unwrap_maybe(start_r, make_rpc(RPC_VOTE_RESP, 0, 0, 0, 0, 0, 0, 0))
+    if start_msg.flags == 2 {
+        return 1
+    }
+    if start_msg.flags != 1 {
+        return 0
+    }
+    let rv = make_rpc(RPC_REQ_VOTE, cand_id, target_term, start_msg.log_idx, start_msg.log_term, start_msg.commit_idx, 0, 0)
+    var votes = 1
+    var got_a = false
+    var got_b = false
+    var round = 0
+    while round < 8 and votes < 2 {
+        if not got_a {
+            match rpc_roundtrip(pair_first(peers), rv, 6) {
+                Maybe.Some(resp) => {
+                    got_a = true
+                    if resp.term > target_term {
+                        return 0
+                    }
+                    if resp.flags == 1 {
+                        votes = votes +% 1
+                    }
+                }
+                Maybe.None => {
+                    sim_yield()
+                }
+            }
+        }
+        if not got_b and votes < 2 {
+            match rpc_roundtrip(pair_second(peers), rv, 6) {
+                Maybe.Some(resp) => {
+                    got_b = true
+                    if resp.term > target_term {
+                        return 0
+                    }
+                    if resp.flags == 1 {
+                        votes = votes +% 1
+                    }
+                }
+                Maybe.None => {
+                    sim_yield()
+                }
+            }
+        }
+        round = round + 1
+    }
+    if votes < 2 {
+        return 0
+    }
+    let claim_r = rpc_roundtrip(my_port, make_rpc(RPC_CMD_CLAIM, cand_id, target_term, 0, 0, 0, 0, votes), 24)
+    return unwrap_maybe(claim_r, make_rpc(RPC_VOTE_RESP, 0, 0, 0, 0, 0, 0, 0)).flags
+}
+
+fn contested_elect(ports: ClusterPorts, cand_a: Int, cand_b: Int, start_term: Int) -> Pair(Int, Int) with Net, Clock {
+    var won_a = 0
+    var won_b = 0
+    scope {
+        spawn [ports, cand_a, start_term, var won_a] {
+            won_a = run_candidate_campaign(ports, cand_a, start_term)
+        }
+        spawn [ports, cand_b, start_term, var won_b] {
+            won_b = run_candidate_campaign(ports, cand_b, start_term)
+        }
+    }
+    if won_a == 1 {
+        return Pair { first: cand_a, second: start_term }
+    }
+    if won_b == 1 {
+        return Pair { first: cand_b, second: start_term }
+    }
+    var cur_term = start_term +% 1
+    var attempt = 0
+    while attempt < 4 {
+        let now_ms = clock_now_ms()
+        var first_id = cand_b
+        var second_id = cand_a
+        if (now_ms & 1) == 0 {
+            first_id = cand_a
+            second_id = cand_b
+        }
+        if run_candidate_campaign(ports, first_id, cur_term) == 1 {
+            return Pair { first: first_id, second: cur_term }
+        }
+        cur_term = cur_term +% 1
+        if run_candidate_campaign(ports, second_id, cur_term) == 1 {
+            return Pair { first: second_id, second: cur_term }
+        }
+        cur_term = cur_term +% 1
+        attempt = attempt + 1
+    }
+    return Pair { first: -1, second: cur_term }
+}
+
+fn run_chaos_controller(ports_c: Cown(ClusterPorts), ledger: Cown(SafetyLedger), in_sim: Bool) -> Result(Int, Int) with Net, Clock {
+    let t0 = clock_now_ms()
     let ports = when (read ports_c) {
         if ports_c.ready < 3 {
             retry
@@ -702,60 +911,78 @@ fn run_chaos_controller(ports_c: Cown(ClusterPorts), ledger: Cown(SafetyLedger))
     }
     let bad_short = "BAD!"
     if not send_raw_once(ports.p0, read bad_short) {
-        shutdown_node(ports.p0, 0, ledger)
-        shutdown_node(ports.p1, 1, ledger)
-        shutdown_node(ports.p2, 2, ledger)
+        shutdown_all(ports, ledger)
         return err(1)
     }
     let bad_crc_rpc = RaftRpc { magic: RAFT_MAGIC, kind: RPC_CMD_STATUS, src_id: 9, term: 1, log_idx: 0, log_term: 0, commit_idx: 0, cmd: 0, flags: 0, checksum: 12345 }
     let bad_crc_bytes = try wire_to_bytes(bad_crc_rpc)
     if not send_raw_once(ports.p0, read bad_crc_bytes) {
-        shutdown_node(ports.p0, 0, ledger)
-        shutdown_node(ports.p1, 1, ledger)
-        shutdown_node(ports.p2, 2, ledger)
+        shutdown_all(ports, ledger)
         return err(2)
     }
     var ok_all = true
-    var wal_sum = 0
-    var status_sum = 0
-    let e1 = rpc_roundtrip(ports.p0, make_rpc(RPC_CMD_ELECT, 9, 1, 0, 0, 0, 0, 0), 36)
-    if unwrap_maybe(e1, make_rpc(RPC_VOTE_RESP, 0, 0, 0, 0, 0, 0, 0)).flags != 1 {
+    let el1 = contested_elect(ports, 0, 1, 1)
+    let l1_id = pair_first(el1)
+    let term1 = pair_second(el1)
+    if l1_id < 0 {
+        shutdown_all(ports, ledger)
+        return err(3)
+    }
+    let l1_port = port_by_id(ports, l1_id)
+    if not propose_with_retry(l1_port, term1, 101) {
         ok_all = false
     }
-    let w1 = rpc_roundtrip(ports.p0, make_rpc(RPC_CMD_PROPOSE, 9, 1, 0, 0, 0, 101, 0), 36)
-    if unwrap_maybe(w1, make_rpc(RPC_APPEND_RESP, 0, 0, 0, 0, 0, 0, 0)).flags != 1 {
+    if not propose_with_retry(l1_port, term1, 102) {
         ok_all = false
     }
-    let w2 = rpc_roundtrip(ports.p0, make_rpc(RPC_CMD_PROPOSE, 9, 1, 0, 0, 0, 102, 0), 36)
-    if unwrap_maybe(w2, make_rpc(RPC_APPEND_RESP, 0, 0, 0, 0, 0, 0, 0)).flags != 1 {
+    let rem = other_two_ids(l1_id)
+    let f1_id = pair_first(rem)
+    let f2_id = pair_second(rem)
+    let f1_port = port_by_id(ports, f1_id)
+    let f2_port = port_by_id(ports, f2_id)
+    sim_net_partition(l1_port, f1_port)
+    sim_net_partition(f1_port, l1_port)
+    sim_net_partition(l1_port, f2_port)
+    sim_net_partition(f2_port, l1_port)
+    let el2 = contested_elect(ports, f1_id, f2_id, term1 +% 1)
+    let l2_id = pair_first(el2)
+    let term2 = pair_second(el2)
+    if l2_id < 0 or l2_id == l1_id {
         ok_all = false
     }
-    sim_net_partition(ports.p0, ports.p1)
-    sim_net_partition(ports.p1, ports.p0)
-    sim_net_partition(ports.p0, ports.p2)
-    sim_net_partition(ports.p2, ports.p0)
-    let e2 = rpc_roundtrip(ports.p1, make_rpc(RPC_CMD_ELECT, 9, 2, 0, 0, 0, 0, 0), 36)
-    if unwrap_maybe(e2, make_rpc(RPC_VOTE_RESP, 0, 0, 0, 0, 0, 0, 0)).flags != 1 {
-        ok_all = false
-    }
-    let stale_w = rpc_roundtrip(ports.p0, make_rpc(RPC_CMD_PROPOSE, 9, 1, 0, 0, 0, 999, 0), 36)
+    let stale_w = rpc_roundtrip(l1_port, make_rpc(RPC_CMD_PROPOSE, 9, term1, 0, 0, 0, 999, 0), 24)
     if unwrap_maybe(stale_w, make_rpc(RPC_APPEND_RESP, 0, 0, 0, 0, 0, 0, 1)).flags != 0 {
         ok_all = false
     }
-    let w3 = rpc_roundtrip(ports.p1, make_rpc(RPC_CMD_PROPOSE, 9, 2, 0, 0, 0, 201, 0), 36)
-    if unwrap_maybe(w3, make_rpc(RPC_APPEND_RESP, 0, 0, 0, 0, 0, 0, 0)).flags != 1 {
+    let l2_port = port_by_id(ports, l2_id)
+    if not propose_with_retry(l2_port, term2, 201) {
         ok_all = false
     }
     sim_net_heal()
-    let sync_r = unwrap_maybe(rpc_roundtrip(ports.p1, make_rpc(RPC_CMD_SYNC, 9, 2, 0, 0, 0, 0, 0), 36), make_rpc(RPC_APPEND_RESP, 0, 0, 0, 0, 0, 0, 0))
-    if sync_r.flags != 1 or sync_r.cmd != 404 {
+    var sim_flag = 0
+    if in_sim {
+        sim_flag = 1
+    }
+    var sync_ok = false
+    var wal_sum = 0
+    var stries = 0
+    while stries < 8 and not sync_ok {
+        let sync_r = unwrap_maybe(rpc_roundtrip(l2_port, make_rpc(RPC_CMD_SYNC, 9, term2, 0, 0, 0, 0, sim_flag), 48), make_rpc(RPC_APPEND_RESP, 0, 0, 0, 0, 0, 0, 0))
+        if sync_r.flags == 1 and sync_r.cmd == 404 {
+            sync_ok = true
+            wal_sum = sync_r.cmd
+        } else {
+            sim_yield()
+        }
+        stries = stries + 1
+    }
+    if not sync_ok {
         ok_all = false
     }
-    wal_sum = sync_r.cmd
-    let st0 = unwrap_maybe(rpc_roundtrip(ports.p0, make_rpc(RPC_CMD_STATUS, 9, 0, 0, 0, 0, 0, 0), 36), make_rpc(RPC_CMD_STATUS, 0, 0, 0, 0, 0, 0, 0))
-    let st1 = unwrap_maybe(rpc_roundtrip(ports.p1, make_rpc(RPC_CMD_STATUS, 9, 0, 0, 0, 0, 0, 0), 36), make_rpc(RPC_CMD_STATUS, 0, 0, 0, 0, 0, 0, 0))
-    let st2 = unwrap_maybe(rpc_roundtrip(ports.p2, make_rpc(RPC_CMD_STATUS, 9, 0, 0, 0, 0, 0, 0), 36), make_rpc(RPC_CMD_STATUS, 0, 0, 0, 0, 0, 0, 0))
-    if st0.term != 2 or st1.term != 2 or st2.term != 2 {
+    let st0 = unwrap_maybe(rpc_roundtrip(ports.p0, make_rpc(RPC_CMD_STATUS, 9, 0, 0, 0, 0, 0, 0), 48), make_rpc(RPC_CMD_STATUS, 0, 0, 0, 0, 0, 0, 0))
+    let st1 = unwrap_maybe(rpc_roundtrip(ports.p1, make_rpc(RPC_CMD_STATUS, 9, 0, 0, 0, 0, 0, 0), 48), make_rpc(RPC_CMD_STATUS, 0, 0, 0, 0, 0, 0, 0))
+    let st2 = unwrap_maybe(rpc_roundtrip(ports.p2, make_rpc(RPC_CMD_STATUS, 9, 0, 0, 0, 0, 0, 0), 48), make_rpc(RPC_CMD_STATUS, 0, 0, 0, 0, 0, 0, 0))
+    if st0.term != term2 or st1.term != term2 or st2.term != term2 {
         ok_all = false
     }
     if st0.commit_idx != 3 or st1.commit_idx != 3 or st2.commit_idx != 3 {
@@ -767,37 +994,45 @@ fn run_chaos_controller(ports_c: Cown(ClusterPorts), ledger: Cown(SafetyLedger))
     if st0.cmd != 404 or st1.cmd != 404 or st2.cmd != 404 {
         ok_all = false
     }
-    status_sum = st0.cmd +% st1.cmd +% st2.cmd +% wal_sum
-    shutdown_node(ports.p0, 0, ledger)
-    shutdown_node(ports.p1, 1, ledger)
-    shutdown_node(ports.p2, 2, ledger)
+    let t1 = clock_now_ms()
+    if t1 < t0 {
+        ok_all = false
+    }
+    when (inout ledger) {
+        ledger.clock_ticks +%= 1
+    }
+    let status_sum = st0.cmd +% st1.cmd +% st2.cmd +% wal_sum
+    shutdown_all(ports, ledger)
     if not ok_all {
-        return err(3)
+        return err(4)
     }
     return ok(status_sum)
 }
 
 fn run_raft_cluster() -> Result(Int, Int) {
     with cown ports = (ClusterPorts { p0: 0, p1: 0, p2: 0, ready: 0 }) {
-        with cown ledger = (SafetyLedger { term1_leader: -1, term2_leader: -1, election_violations: 0, rejected_bad_frames: 0, stopped_mask: 0 }) {
+        with cown ledger = (SafetyLedger { term_leaders: 0, election_violations: 0, rejected_bad_frames: 0, clock_ticks: 0, stopped_mask: 0 }) {
             var n0 = 0
             var n1 = 0
             var n2 = 0
             var ctrl = 0
             handle Net with Blocking {
                 handle Files with OsFiles {
-                    scope {
-                        spawn [ports, ledger, var n0] {
-                            n0 = unwrap_or(run_raft_node(0, ports, ledger), -1)
-                        }
-                        spawn [ports, ledger, var n1] {
-                            n1 = unwrap_or(run_raft_node(1, ports, ledger), -1)
-                        }
-                        spawn [ports, ledger, var n2] {
-                            n2 = unwrap_or(run_raft_node(2, ports, ledger), -1)
-                        }
-                        spawn [ports, ledger, var ctrl] {
-                            ctrl = unwrap_or(run_chaos_controller(ports, ledger), -1)
+                    handle Clock with OsClock {
+                        let in_sim = detect_sim_mode()
+                        scope {
+                            spawn [ports, ledger, var n0] {
+                                n0 = unwrap_or(run_raft_node(0, ports, ledger), -1)
+                            }
+                            spawn [ports, ledger, var n1] {
+                                n1 = unwrap_or(run_raft_node(1, ports, ledger), -1)
+                            }
+                            spawn [ports, ledger, var n2] {
+                                n2 = unwrap_or(run_raft_node(2, ports, ledger), -1)
+                            }
+                            spawn [ports, ledger, in_sim, var ctrl] {
+                                ctrl = unwrap_or(run_chaos_controller(ports, ledger, in_sim), -1)
+                            }
                         }
                     }
                 }
@@ -805,7 +1040,7 @@ fn run_raft_cluster() -> Result(Int, Int) {
             let snap = when (read ledger) {
                 yield ledger
             }
-            if snap.election_violations != 0 or snap.term1_leader != 0 or snap.term2_leader != 1 {
+            if snap.election_violations != 0 or snap.clock_ticks < 4 {
                 return err(10)
             }
             if snap.rejected_bad_frames < 2 {

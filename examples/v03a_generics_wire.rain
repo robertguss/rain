@@ -26,6 +26,13 @@ wire(le) struct LittleRec {
     signed_val: i32,
 }
 
+wire(le) struct SignedByteRec {
+    lo: i8,
+    hi: i8,
+    neg_one: i8,
+    tag: u8,
+}
+
 value struct Pair[T, U] {
     first: T,
     second: U,
@@ -99,7 +106,7 @@ fn run_demo() -> Result(Int, Int) {
     defer list_free(take pairs)
     var k = 0
     while k < 20 {
-        _ = try list_push(inout pairs, Pair { first: k, second:(k & 1) == 0 })
+        _ = try list_push(inout pairs, Pair { first: k, second: (k & 1) == 0 })
         k = k + 1
     }
     _ = try list_push(inout pairs, p2)
@@ -144,6 +151,20 @@ test "v03a generics growable wire subslice" {
     expect_eq(try buf_byte_at(read buf, 5), 255)
     buf_clear(inout buf)
     expect_eq(buf_len(read buf), 0)
-    expect(v != -1)
+    let sb = SignedByteRec { lo: -128, hi: 127, neg_one: -1, tag: 200 }
+    expect_eq(wire_size(SignedByteRec), 4)
+    let sb_bytes = try wire_to_bytes(sb)
+    let sb_sl = sb_bytes[0 .. bytes_len(read sb_bytes)]
+    let sb_vw = try wire_view_checked(SignedByteRec, sb_sl)
+    expect_eq(sb_vw.lo, -128)
+    expect_eq(sb_vw.hi, 127)
+    expect_eq(sb_vw.neg_one, -1)
+    expect_eq(sb_vw.tag, 200)
+    let sb_dec = try wire_decode(SignedByteRec, sb_sl)
+    expect_eq(sb_dec.lo, -128)
+    expect_eq(sb_dec.hi, 127)
+    expect_eq(sb_dec.neg_one, -1)
+    expect_eq(sb_dec.tag, 200)
+    expect_eq(v, 999999901525)
     return ok(())
 }

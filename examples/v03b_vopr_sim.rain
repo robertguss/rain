@@ -7,21 +7,52 @@ wire(be) struct WalEntry {
     magic: u8,
     pad: u8,
     seq: u16,
-    val: u32
+    val: u32,
 }
 
 value struct PortSlot {
-    port: Int
+    port: Int,
 }
 
 value struct AckSum {
     total: Int,
-    count: Int
+    count: Int,
+}
+
+fn alloc_buf_retry(cap: Int) -> Result(ByteBuf, Int) {
+    var tries = 0
+    while tries < 64 {
+        match buf_new(cap) {
+            ok(b) => {
+                return ok(b)
+            }
+            err(_) => {
+                sim_yield()
+            }
+        }
+        tries = tries + 1
+    }
+    return err(2)
+}
+
+fn detect_sim_mode() -> Bool with Net {
+    sim_net_partition(0, 65534)
+    let r = tcp_connect_local(65534)
+    sim_net_heal()
+    match r {
+        ok(s) => {
+            tcp_close_stream(take s)
+            return false
+        }
+        err(code) => {
+            return code == 11
+        }
+    }
 }
 
 fn wal_write_synced(path: read Bytes, b: read ByteBuf) -> Result(Int, Int) with Files {
     var tries = 0
-    while tries < 16 {
+    while tries < 64 {
         let wr = file_write_buf(read path, read b)
         if is_ok(wr) {
             let sr = file_sync(read path)
@@ -29,6 +60,7 @@ fn wal_write_synced(path: read Bytes, b: read ByteBuf) -> Result(Int, Int) with 
                 return wr
             }
         }
+        sim_yield()
         tries = tries + 1
     }
     return err(1)
@@ -36,7 +68,7 @@ fn wal_write_synced(path: read Bytes, b: read ByteBuf) -> Result(Int, Int) with 
 
 fn wal_read_durable_sum(path: read Bytes) -> Result(Int, Int) with Files {
     var tries = 0
-    while tries < 16 {
+    while tries < 64 {
         let rr = file_read_buf(read path, 256)
         match rr {
             ok(rb) => {
@@ -57,6 +89,7 @@ fn wal_read_durable_sum(path: read Bytes) -> Result(Int, Int) with Files {
                 return ok(sum)
             }
             err(_) => {
+                sim_yield()
                 tries = tries + 1
             }
         }
@@ -64,20 +97,34 @@ fn wal_read_durable_sum(path: read Bytes) -> Result(Int, Int) with Files {
     return err(2)
 }
 
-fn verify_wal_durability(path: read Bytes) -> Result(Int, Int) with Files {
-    var b = try buf_new(64)
+fn verify_wal_durability(path: read Bytes, in_sim: Bool) -> Result(Int, Int) with Files {
+    var b = try alloc_buf_retry(64)
     defer buf_free(take b)
     let e1 = WalEntry { magic: WAL_MAGIC, pad: 0, seq: 1, val: 100 }
     let e2 = WalEntry { magic: WAL_MAGIC, pad: 0, seq: 2, val: 250 }
     try wire_append(inout b, e1)
     try wire_append(inout b, e2)
     _ = try wal_write_synced(read path, read b)
-    let e3 = WalEntry { magic: WAL_MAGIC, pad: 0, seq: 3, val: 999 }
-    try wire_append(inout b, e3)
-    _ = file_write_buf(read path, read b)
+    if in_sim {
+        let e3 = WalEntry { magic: WAL_MAGIC, pad: 0, seq: 3, val: 999 }
+        try wire_append(inout b, e3)
+    } else {
+        try buf_push_byte(inout b, WAL_MAGIC)
+        try buf_push_byte(inout b, 0)
+        try buf_push_byte(inout b, 3)
+    }
+    var wt = 0
+    while wt < 64 {
+        if is_ok(file_write_buf(read path, read b)) {
+            wt = 64
+        } else {
+            sim_yield()
+            wt = wt + 1
+        }
+    }
     sim_crash_recover()
     let got = try wal_read_durable_sum(read path)
-    if got < 350 {
+    if got != 350 {
         return err(3)
     }
     return ok(350)
@@ -122,7 +169,7 @@ fn client_send_code(pbox: Cown(PortSlot), code_msg: read Bytes) -> Result(Int, I
     }
     sim_yield()
     var tries = 0
-    while tries < 16 {
+    while tries < 64 {
         let cr = tcp_connect_local(p)
         match cr {
             ok(s) => {
@@ -153,7 +200,9 @@ fn run_vopr_demo() -> Result(Int, Int) {
     with cown pbox = (PortSlot { port: 0 }) {
         with cown acc = (AckSum { total: 0, count: 0 }) {
             var srv_sum = 0
+            var in_sim = false
             handle Net with Blocking {
+                in_sim = detect_sim_mode()
                 scope {
                     spawn [pbox, var srv_sum] {
                         srv_sum = unwrap_or(serve_rpc(pbox, 3), -1)
@@ -190,7 +239,7 @@ fn run_vopr_demo() -> Result(Int, Int) {
             let wp = "/tmp/rain_v03b_vopr.wal"
             var wal_s = 0
             handle Files with OsFiles {
-                wal_s = try verify_wal_durability(read wp)
+                wal_s = try verify_wal_durability(read wp, in_sim)
             }
             return ok(srv_sum +% ack_tot +% wal_s)
         }

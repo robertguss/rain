@@ -1175,7 +1175,10 @@ static void check_user_call_arg(Checker *ck, const FnDef *fn, const ParamDef *pd
     }
     char apath[128] = "";
     (void)expr_access_path(arg->expr, apath);
-    check_call_alias(ck, pd->mode, apath, arg->line, reads, &rcnt[0], writes, &wcnt[0]);
+    ParamMode amode = (pd->mode == MODE_TAKE && type_is_free(ck->prog, pd->type_ref, 0u))
+                          ? MODE_READ
+                          : pd->mode;
+    check_call_alias(ck, amode, apath, arg->line, reads, &rcnt[0], writes, &wcnt[0]);
     TypeRef *at = check_expr(ck, arg->expr, env, ret_ty, effs, pd->mode);
     if (pd->mode == MODE_INOUT) {
         const char *rv = expr_root_var(arg->expr);
@@ -1235,7 +1238,9 @@ static TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env,
     rmap.count = 0u;
     for (uint32_t i = 0u; i < fn->param_count; i++) {
         ParamMode pm = fn->params[i].mode;
-        if (pm == MODE_INOUT || pm == MODE_TAKE) {
+        bool mut_or_move = (pm == MODE_INOUT) ||
+                           (pm == MODE_TAKE && !type_is_free(ck->prog, fn->params[i].type_ref, 0u));
+        if (mut_or_move) {
             const char *wroot = expr_root_var(e->u.call.args[i].expr);
             for (uint32_t j = 0u; wroot != NULL && j < fn->param_count; j++) {
                 if (i != j) {

@@ -19,12 +19,15 @@ from rain_format import format_file
 TOOL_SPECS: List[Dict[str, Any]] = [
     {
         "name": "rain_check",
-        "description": "Type-check, borrow-check, linear-check, and effect-check a Rain source file.",
+        "description": (
+            "Type-check, borrow-check, linear-check, and effect-check a Rain source file."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
                 "sanitize": {"type": "boolean"},
+                "forbid_comments": {"type": "boolean"},
             },
             "required": ["path"],
         },
@@ -37,20 +40,27 @@ TOOL_SPECS: List[Dict[str, Any]] = [
             "properties": {
                 "path": {"type": "string"},
                 "sanitize": {"type": "boolean"},
+                "forbid_comments": {"type": "boolean"},
             },
             "required": ["path"],
         },
     },
     {
         "name": "rain_sim",
-        "description": "Run deterministic simulation with virtual clock, fault injection, replay, and trace shrinking.",
+        "description": (
+            "Run deterministic simulation with virtual clock, fault injection, "
+            "replay, and trace shrinking."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
                 "seeds": {"type": "integer"},
                 "seed": {"type": "string"},
+                "mask": {"type": "string"},
                 "faults": {"type": "string"},
+                "rate": {"type": "integer"},
+                "mode": {"type": "string"},
                 "shrink": {"type": "boolean"},
                 "sanitize": {"type": "boolean"},
             },
@@ -59,7 +69,10 @@ TOOL_SPECS: List[Dict[str, Any]] = [
     },
     {
         "name": "rain_diff",
-        "description": "Audit semantic public-API, capability, effect, and FFI deltas between two Rain files.",
+        "description": (
+            "Audit semantic public-API, capability, effect, and FFI deltas "
+            "between two Rain files."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -71,12 +84,13 @@ TOOL_SPECS: List[Dict[str, Any]] = [
     },
     {
         "name": "rain_format",
-        "description": "Format a Rain source file canonically with zero comments.",
+        "description": "Format a Rain source file canonically, optionally rejecting comments.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
                 "write": {"type": "boolean"},
+                "forbid_comments": {"type": "boolean"},
             },
             "required": ["path"],
         },
@@ -89,6 +103,8 @@ def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         cmd = [sys.executable, str(RAIN_CLI), "check", "--json"]
         if args.get("sanitize"):
             cmd.append("--sanitize")
+        if args.get("forbid_comments"):
+            cmd.append("--forbid-comments")
         cmd.append(str(args["path"]))
         res = subprocess.run(cmd, text=True, capture_output=True)
         out = res.stdout.strip() or json.dumps({"ok": False, "error": res.stderr.strip()})
@@ -98,6 +114,8 @@ def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         cmd = [sys.executable, str(RAIN_CLI), "test", "--json"]
         if args.get("sanitize"):
             cmd.append("--sanitize")
+        if args.get("forbid_comments"):
+            cmd.append("--forbid-comments")
         cmd.append(str(args["path"]))
         res = subprocess.run(cmd, text=True, capture_output=True)
         out = res.stdout.strip() or json.dumps({"ok": False, "error": res.stderr.strip()})
@@ -109,8 +127,14 @@ def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             cmd += ["--seeds", str(args["seeds"])]
         if args.get("seed"):
             cmd += ["--seed", str(args["seed"])]
+        if args.get("mask"):
+            cmd += ["--mask", str(args["mask"])]
         if args.get("faults"):
             cmd += ["--faults", str(args["faults"])]
+        if args.get("rate") is not None:
+            cmd += ["--rate", str(args["rate"])]
+        if args.get("mode"):
+            cmd += ["--mode", str(args["mode"])]
         if args.get("shrink"):
             cmd.append("--shrink")
         if args.get("sanitize"):
@@ -121,25 +145,28 @@ def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         return {"content": [{"type": "text", "text": out}], "isError": res.returncode != 0}
 
     if name == "rain_diff":
-        report = compute_semantic_diff(pathlib.Path(args["old_path"]), pathlib.Path(args["new_path"]))
+        report = compute_semantic_diff(
+            pathlib.Path(args["old_path"]), pathlib.Path(args["new_path"])
+        )
         return {"content": [{"type": "text", "text": json.dumps(report)}], "isError": False}
 
     if name == "rain_format":
         p = pathlib.Path(args["path"])
         try:
-            formatted, changed = format_file(p, check_only=False, write_in_place=bool(args.get("write")))
+            formatted, changed = format_file(
+                p,
+                check_only=False,
+                write_in_place=bool(args.get("write")),
+                forbid_comments=bool(args.get("forbid_comments")),
+            )
             payload = {"path": str(p), "changed": changed, "formatted": formatted}
             return {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
         except ValueError as exc:
-            return {
-                "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)})}],
-                "isError": True,
-            }
+            err_json = json.dumps({"ok": False, "error": str(exc)})
+            return {"content": [{"type": "text", "text": err_json}], "isError": True}
 
-    return {
-        "content": [{"type": "text", "text": json.dumps({"ok": False, "error": f"unknown tool {name}"})}],
-        "isError": True,
-    }
+    err_unk = json.dumps({"ok": False, "error": f"unknown tool {name}"})
+    return {"content": [{"type": "text", "text": err_unk}], "isError": True}
 
 
 def handle_request(req: Dict[str, Any]) -> Dict[str, Any] | None:
@@ -154,7 +181,7 @@ def handle_request(req: Dict[str, Any]) -> Dict[str, Any] | None:
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "rain-mcp", "version": "0.1.0"},
+                "serverInfo": {"name": "rain-mcp", "version": "0.3.0"},
             },
         }
     if method == "ping":

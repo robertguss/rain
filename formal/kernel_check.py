@@ -1,9 +1,10 @@
+import hashlib
 import json
 import pathlib
 import re
 import subprocess
 import sys
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -18,11 +19,50 @@ FORBIDDEN_PATTERNS = [
     (r"@\[implemented_by", "@[implemented_by]"),
     (r"@\[csimp", "@[csimp]"),
     (r"@\[extern", "@[extern]"),
+    (r"@\[app_unexpander", "@[app_unexpander]"),
     (r"\bimport\s+all\b", "import all"),
     (r"\bset_option\b", "set_option"),
+    (r"\bnotation\b", "notation"),
+    (r"\bmacro\b", "macro"),
+    (r"\bmacro_rules\b", "macro_rules"),
+    (r"\belab\b", "elab"),
+    (r"\bsyntax\b", "syntax"),
+    (r"\bdelab\b", "delab"),
+    (r"\binfixl?\b", "infix"),
+    (r"\binfixr\b", "infixr"),
+    (r"\bprefix\b", "prefix"),
+    (r"\bpostfix\b", "postfix"),
 ]
 
 ALLOWED_AXIOMS = {"propext"}
+
+LOCKED_THEOREMS = [
+    "RainCore.region_pop_preserves_outer_values",
+    "RainCore.arena_mutation_preserves_handle_validity",
+    "RainCore.wrong_arena_handle_impossible",
+    "RainCore.borrow_pop_restores_linear_free",
+    "RainCore.panic_free_never_traps",
+    "RainCore.handler_discharges_net_effect",
+    "RainCore.boc_always_has_unblocked_behaviour",
+    "RainCore.tombstone_sep_comm",
+    "RainCore.stale_handle_fails_after_remove_and_reuse",
+    "RainCore.multistep_preserves_effect_safety",
+    "RainCore.panic_free_multistep_progress",
+    "RainCore.oracle_sound_and_complete",
+    "RainCore.canonical_lock_order_acyclic",
+    "RainCore.serialized_boc_transfers_linearizable",
+    "RainCore.monotonic_arena_lookup_always_live",
+    "RainCore.frozen_arena_read_preserves_state",
+    "RainCore.version_bump_prevents_lost_wakeup",
+    "RainCore.isolate_discharges_panic_effect",
+    "RainCore.isolate_trap_discharges_linear_and_preserves_outer",
+    "RainCore.storage_width_write_preserves_value",
+    "RainCore.isolate_unwind_executes_lifo_reverse_alloc_order",
+    "RainCore.isolate_well_typed_zero_live_leaks",
+]
+
+TOP_DECL_RE = re.compile(r"^(abbrev|inductive|structure|def|theorem|end)\b")
+DEF_HEAD_RE = re.compile(r"^(abbrev|inductive|structure|def)\s+([A-Za-z0-9_.]+)")
 
 
 def normalize_ws(s: str) -> str:
@@ -37,7 +77,39 @@ def scan_forbidden(source: str) -> List[str]:
     return hits
 
 
-def query_lean_kernel(source: str, theorems: List[str]) -> Tuple[int, Dict[str, str], Dict[str, List[str]], str]:
+def extract_definitions(source: str) -> Tuple[Dict[str, str], List[str]]:
+    defs: Dict[str, str] = {}
+    dups: List[str] = []
+    cur_key: str | None = None
+    cur_buf: List[str] = []
+
+    def flush() -> None:
+        nonlocal cur_key, cur_buf
+        if cur_key is not None:
+            norm = normalize_ws(" ".join(cur_buf))
+            digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+            if cur_key in defs:
+                dups.append(cur_key)
+            defs[cur_key] = digest
+            cur_key = None
+            cur_buf = []
+
+    for line in source.splitlines():
+        if TOP_DECL_RE.match(line):
+            flush()
+            m = DEF_HEAD_RE.match(line)
+            if m:
+                cur_key = f"{m.group(1)}:{m.group(2)}"
+                cur_buf = [line]
+        elif cur_key is not None:
+            cur_buf.append(line)
+    flush()
+    return defs, dups
+
+
+def query_lean_kernel(
+    source: str, theorems: List[str]
+) -> Tuple[int, Dict[str, str], Dict[str, List[str]], str]:
     probes: List[str] = []
     for t in theorems:
         probes.append(f"#check @{t}")
@@ -88,22 +160,41 @@ def query_lean_kernel(source: str, theorems: List[str]) -> Tuple[int, Dict[str, 
     return 0, sigs, axioms, ""
 
 
-def audit_source(source: str, baseline: Dict[str, str]) -> List[str]:
+def audit_source(source: str, baseline: Dict[str, Any]) -> List[str]:
     errs: List[str] = []
     forbidden = scan_forbidden(source)
     if forbidden:
         errs.append(f"forbidden constructs detected: {forbidden}")
-    theorems = list(baseline.keys())
+    expected_theorems: Dict[str, str] = baseline.get("theorems", {})
+    expected_defs: Dict[str, str] = baseline.get("definitions", {})
+    if not expected_theorems or not expected_defs:
+        errs.append("baseline missing locked theorems or definitions")
+        return errs
+    got_defs, dup_defs = extract_definitions(source)
+    if dup_defs:
+        errs.append(f"duplicate top-level definitions detected: {dup_defs}")
+    for dkey, want_hash in expected_defs.items():
+        got_hash = got_defs.get(dkey)
+        if got_hash is None:
+            errs.append(f"missing locked definition '{dkey}'")
+        elif got_hash != want_hash:
+            errs.append(f"definition drift on '{dkey}': expected {want_hash}, got {got_hash}")
+
+    theorems = list(expected_theorems.keys())
     rc, sigs, axioms, raw_err = query_lean_kernel(source, theorems)
     if rc != 0:
         errs.append(f"lean kernel failed (exit {rc}): {raw_err}")
         return errs
-    for t, expected_sig in baseline.items():
+    for t, expected_sig in expected_theorems.items():
         got_sig = sigs.get(t)
         if got_sig is None:
             errs.append(f"missing locked theorem '{t}'")
         elif got_sig != normalize_ws(expected_sig):
-            errs.append(f"signature drift on '{t}':\n  expected: {normalize_ws(expected_sig)}\n  got:      {got_sig}")
+            errs.append(
+                f"signature drift on '{t}':\n"
+                f"  expected: {normalize_ws(expected_sig)}\n"
+                f"  got:      {got_sig}"
+            )
         got_ax = axioms.get(t)
         if got_ax is None:
             errs.append(f"missing axiom report for '{t}'")
@@ -114,37 +205,54 @@ def audit_source(source: str, baseline: Dict[str, str]) -> List[str]:
     return errs
 
 
+def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
+    tampered_weak = source.replace(
+        "out ≠ .trapped := by",
+        "True := by trivial\n\ntheorem unused_orig {r : EffectRow} {e : Expr} {out : Outcome} "
+        "(ht : HasEffect r e) (hnp : r.panic = false) (heval : Eval e out) : out ≠ .trapped := by",
+    )
+    if not audit_source(tampered_weak, baseline):
+        print("FAIL [TamperTest] weakened theorem signature was NOT caught")
+        return 1
+    print("PASS [TamperTest] weakened theorem signature caught by baseline lock")
+
+    tampered_sorry = source + "\ntheorem sneaky : False := by sorry\n"
+    if not audit_source(tampered_sorry, baseline):
+        print("FAIL [TamperTest] sorry injection was NOT caught")
+        return 1
+    print("PASS [TamperTest] sorry injection caught by KernelCheck")
+
+    tampered_def = source.replace("else s l", "else none", 1)
+    if tampered_def == source or not audit_source(tampered_def, baseline):
+        print("FAIL [TamperTest] definition mutation was NOT caught")
+        return 1
+    print("PASS [TamperTest] core definition mutation caught by SHA-256 definition lock")
+
+    tampered_not = source + '\nnotation "spoof_sig" => True\n'
+    if not audit_source(tampered_not, baseline):
+        print("FAIL [TamperTest] notation spoofing was NOT caught")
+        return 1
+    print("PASS [TamperTest] notation/macro spoofing caught by KernelCheck")
+    return 0
+
+
 def main() -> int:
     source = CORE_FILE.read_text()
     if "--write-baseline" in sys.argv:
-        theorems = [
-            "RainCore.region_pop_preserves_outer_values",
-            "RainCore.arena_mutation_preserves_handle_validity",
-            "RainCore.wrong_arena_handle_impossible",
-            "RainCore.borrow_pop_restores_linear_free",
-            "RainCore.panic_free_never_traps",
-            "RainCore.handler_discharges_net_effect",
-            "RainCore.boc_always_has_unblocked_behaviour",
-            "RainCore.tombstone_sep_comm",
-            "RainCore.stale_handle_fails_after_remove_and_reuse",
-            "RainCore.multistep_preserves_effect_safety",
-            "RainCore.panic_free_multistep_progress",
-            "RainCore.oracle_sound_and_complete",
-            "RainCore.canonical_lock_order_acyclic",
-            "RainCore.serialized_boc_transfers_linearizable",
-            "RainCore.monotonic_arena_lookup_always_live",
-            "RainCore.frozen_arena_read_preserves_state",
-            "RainCore.version_bump_prevents_lost_wakeup",
-            "RainCore.isolate_discharges_panic_effect",
-            "RainCore.isolate_trap_discharges_linear_and_preserves_outer",
-            "RainCore.storage_width_write_preserves_value",
-        ]
-        rc, sigs, axioms, err = query_lean_kernel(source, theorems)
-        if rc != 0 or len(sigs) != len(theorems):
-            print("FAIL generating baseline:", err, f"got {len(sigs)}/{len(theorems)}")
+        defs, dups = extract_definitions(source)
+        if dups:
+            print("FAIL generating baseline: duplicate defs", dups)
             return 1
-        BASELINE_FILE.write_text(json.dumps(sigs, indent=2) + "\n")
-        print(f"Wrote baseline with {len(sigs)}/{len(theorems)} locked theorems")
+        rc, sigs, _, err = query_lean_kernel(source, LOCKED_THEOREMS)
+        if rc != 0 or len(sigs) != len(LOCKED_THEOREMS):
+            print("FAIL generating baseline:", err, f"got {len(sigs)}/{len(LOCKED_THEOREMS)}")
+            return 1
+        payload = {"theorems": sigs, "definitions": defs}
+        BASELINE_FILE.write_text(json.dumps(payload, indent=2) + "\n")
+        print(
+            f"Wrote baseline with {len(sigs)}/{len(LOCKED_THEOREMS)} locked theorems "
+            f"and {len(defs)} locked definitions"
+        )
         return 0
 
     baseline = json.loads(BASELINE_FILE.read_text())
@@ -154,26 +262,15 @@ def main() -> int:
         for e in errs:
             print(" ", e)
         return 1
-    print(f"PASS [KernelCheck] {len(baseline)}/{len(baseline)} locked theorems verified (0 sorry, constructive/propext only)")
+    nt = len(baseline["theorems"])
+    nd = len(baseline["definitions"])
+    print(
+        f"PASS [KernelCheck] {nt}/{nt} locked theorems + {nd}/{nd} locked definitions verified "
+        f"(0 sorry, constructive/propext only)"
+    )
 
     if "--test-tamper" in sys.argv:
-        tampered_weak = source.replace(
-            "out ≠ .trapped := by",
-            "True := by trivial\n\ntheorem unused_orig {r : EffectRow} {e : Expr} {out : Outcome} (ht : HasEffect r e) (hnp : r.panic = false) (heval : Eval e out) : out ≠ .trapped := by",
-        )
-        t_errs = audit_source(tampered_weak, baseline)
-        if not t_errs:
-            print("FAIL [TamperTest] weakened theorem signature was NOT caught")
-            return 1
-        print("PASS [TamperTest] weakened theorem signature caught by baseline lock")
-
-        tampered_sorry = source + "\ntheorem sneaky : False := by sorry\n"
-        s_errs = audit_source(tampered_sorry, baseline)
-        if not s_errs:
-            print("FAIL [TamperTest] sorry injection was NOT caught")
-            return 1
-        print("PASS [TamperTest] sorry injection caught by KernelCheck")
-
+        return run_tamper_tests(source, baseline)
     return 0
 
 

@@ -1,89 +1,197 @@
 import json
 import pathlib
-import re
-import subprocess
 import sys
 from typing import Any, Dict, List, Set, Tuple
 
-
-MODULE_RE = re.compile(r"^\s*module\s+([A-Z][A-Za-z0-9_]*)\s*$", re.MULTILINE)
-STRUCT_RE = re.compile(
-    r"^\s*(pub\s+)?(?:(value|linear|arena)\s+)?struct\s+([A-Z][A-Za-z0-9_]*(?:\[[^\]]+\])?)\s*\{([^}]*)\}",
-    re.MULTILINE | re.DOTALL,
-)
-ENUM_RE = re.compile(
-    r"^\s*(pub\s+)?enum\s+([A-Z][A-Za-z0-9_]*)\s*\{([^}]*)\}",
-    re.MULTILINE | re.DOTALL,
-)
-CONST_RE = re.compile(
-    r"^\s*(pub\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^\n=]+?)\s*=\s*([^\n]+)",
-    re.MULTILINE,
-)
-FN_RE = re.compile(
-    r"^\s*(pub\s+)?(extern\s+)?fn\s+([a-z][A-Za-z0-9_]*)(\[[^\]]+\])?\s*\(([^)]*)\)\s*->\s*([^\n{]+?)(?:\s+with\s+([^\n{]+?))?\s*(?:\{|$)",
-    re.MULTILINE,
-)
+from rain_format import render_inline, tokenize_rain
 
 
-def norm_ws(s: str) -> str:
-    return re.sub(r"\s+", " ", s.strip())
+def read_balanced(
+    toks: List[Tuple[str, str]], i: int, open_ch: str, close_ch: str
+) -> Tuple[List[Tuple[str, str]], int]:
+    inner: List[Tuple[str, str]] = []
+    if i >= len(toks) or toks[i][1] != open_ch:
+        return inner, i
+    depth = 1
+    i += 1
+    while i < len(toks) and depth > 0:
+        val = toks[i][1]
+        if val == open_ch:
+            depth += 1
+            inner.append(toks[i])
+        elif val == close_ch:
+            depth -= 1
+            if depth > 0:
+                inner.append(toks[i])
+        else:
+            inner.append(toks[i])
+        i += 1
+    return inner, i
 
 
-def parse_effects(raw: str | None) -> List[str]:
-    if not raw:
-        return []
-    return sorted({tok.strip() for tok in raw.split(",") if tok.strip()})
+def read_type_toks(
+    toks: List[Tuple[str, str]], i: int
+) -> Tuple[List[Tuple[str, str]], int]:
+    out: List[Tuple[str, str]] = []
+    if i >= len(toks):
+        return out, i
+    out.append(toks[i])
+    i += 1
+    if i < len(toks) and toks[i][1] == "(":
+        args, i = read_balanced(toks, i, "(", ")")
+        out.append(("PUNCT", "("))
+        out.extend(args)
+        out.append(("PUNCT", ")"))
+    return out, i
 
 
 def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
-    from rain import strip_line_comments
-
-    text = strip_line_comments(path.read_text())
-    mm = MODULE_RE.search(text)
-    mod_name = mm.group(1) if mm else ""
+    raw_toks = tokenize_rain(path.read_text(), forbid_comments=False)
+    toks = [t for t in raw_toks if t[0] not in ("NL", "COMMENT")]
+    n = len(toks)
+    mod_name = ""
     pub_structs: Dict[str, str] = {}
-    for m in STRUCT_RE.finditer(text):
-        is_pub = bool(m.group(1))
-        kind = (m.group(2) or "").strip()
-        name = m.group(3).strip()
-        fields = norm_ws(m.group(4))
-        if is_pub:
-            prefix = f"{kind} " if kind else ""
-            pub_structs[name] = f"{prefix}struct {name} {{ {fields} }}"
     pub_enums: Dict[str, str] = {}
-    for m in ENUM_RE.finditer(text):
-        if m.group(1):
-            ename = m.group(2).strip()
-            variants = norm_ws(m.group(3))
-            pub_enums[ename] = f"enum {ename} {{ {variants} }}"
     pub_consts: Dict[str, str] = {}
-    for m in CONST_RE.finditer(text):
-        if m.group(1):
-            cname = m.group(2).strip()
-            cty = norm_ws(m.group(3))
-            cval = norm_ws(m.group(4))
-            pub_consts[cname] = f"const {cname}: {cty} = {cval}"
     fns: Dict[str, Dict[str, Any]] = {}
     ffi_externs: Set[str] = set()
-    for m in FN_RE.finditer(text):
-        is_pub = bool(m.group(1))
-        is_extern = bool(m.group(2))
-        name = m.group(3).strip()
-        regs = (m.group(4) or "").strip()
-        params = norm_ws(m.group(5))
-        ret = norm_ws(m.group(6))
-        effs = parse_effects(m.group(7))
-        if is_extern and "Ffi" in effs:
-            ffi_externs.add(name)
-        sig = f"fn {name}{regs}({params}) -> {ret}"
-        if effs:
-            sig += " with " + ", ".join(effs)
-        fns[name] = {
-            "pub": is_pub,
-            "extern": is_extern,
-            "sig": sig,
-            "effects": effs,
-        }
+    top_stops = {
+        "module", "import", "pub", "value", "linear", "arena",
+        "wire", "struct", "enum", "const", "extern", "fn", "test",
+    }
+
+    i = 0
+    while i < n:
+        is_pub = False
+        if toks[i][1] == "pub":
+            is_pub = True
+            i += 1
+            if i >= n:
+                break
+        v = toks[i][1]
+        if v == "module" and i + 1 < n:
+            mod_name = toks[i + 1][1]
+            i += 2
+            continue
+        if v == "import" and i + 1 < n:
+            i += 2
+            continue
+        if v == "test" and i + 1 < n:
+            i += 2
+            if i < n and toks[i][1] == "{":
+                _, i = read_balanced(toks, i, "{", "}")
+            continue
+        skind = ""
+        if v in ("value", "linear", "arena") and i + 1 < n and toks[i + 1][1] == "struct":
+            skind = v
+            i += 1
+            v = toks[i][1]
+        elif (
+            v == "wire"
+            and i + 4 < n
+            and toks[i + 1][1] == "("
+            and toks[i + 3][1] == ")"
+            and toks[i + 4][1] == "struct"
+        ):
+            skind = f"wire({toks[i + 2][1]})"
+            i += 4
+            v = toks[i][1]
+        if v == "struct" and i + 1 < n:
+            sname = toks[i + 1][1]
+            i += 2
+            gstr = ""
+            if i < n and toks[i][1] == "[":
+                gp, i = read_balanced(toks, i, "[", "]")
+                gstr = f"[{render_inline(gp)}]"
+            body, i = read_balanced(toks, i, "{", "}")
+            if is_pub:
+                pfx = f"{skind} " if skind else ""
+                pub_structs[sname] = f"{pfx}struct {sname}{gstr} {{ {render_inline(body)} }}"
+            continue
+        if v == "enum" and i + 1 < n:
+            ename = toks[i + 1][1]
+            i += 2
+            gstr = ""
+            if i < n and toks[i][1] == "[":
+                gp, i = read_balanced(toks, i, "[", "]")
+                gstr = f"[{render_inline(gp)}]"
+            body, i = read_balanced(toks, i, "{", "}")
+            if is_pub:
+                pub_enums[ename] = f"enum {ename}{gstr} {{ {render_inline(body)} }}"
+            continue
+        if v == "const" and i + 2 < n and toks[i + 2][1] == ":":
+            cname = toks[i + 1][1]
+            i += 3
+            ty_toks, i = read_type_toks(toks, i)
+            if i < n and toks[i][1] == "=":
+                i += 1
+            val_toks: List[Tuple[str, str]] = []
+            pdepth = 0
+            bdepth = 0
+            while i < n:
+                tv = toks[i][1]
+                if pdepth == 0 and bdepth == 0 and tv in top_stops:
+                    break
+                if tv in ("(", "["):
+                    pdepth += 1
+                elif tv in (")", "]"):
+                    pdepth = max(0, pdepth - 1)
+                elif tv == "{":
+                    bdepth += 1
+                elif tv == "}":
+                    bdepth = max(0, bdepth - 1)
+                val_toks.append(toks[i])
+                i += 1
+            if is_pub:
+                pub_consts[cname] = (
+                    f"const {cname}: {render_inline(ty_toks)} = {render_inline(val_toks)}"
+                )
+            continue
+        is_extern = False
+        if v == "extern" and i + 1 < n and toks[i + 1][1] == "fn":
+            is_extern = True
+            i += 1
+            v = "fn"
+        if v == "fn" and i + 1 < n:
+            fname = toks[i + 1][1]
+            i += 2
+            gstr = ""
+            if i < n and toks[i][1] == "[":
+                gp, i = read_balanced(toks, i, "[", "]")
+                gstr = f"[{render_inline(gp)}]"
+            params, i = read_balanced(toks, i, "(", ")")
+            ret_str = "Unit"
+            if i < n and toks[i][1] == "->":
+                i += 1
+                rt, i = read_type_toks(toks, i)
+                ret_str = render_inline(rt)
+            effs: List[str] = []
+            if i < n and toks[i][1] == "with":
+                i += 1
+                while i < n and toks[i][0] == "UPPER":
+                    effs.append(toks[i][1])
+                    i += 1
+                    if i < n and toks[i][1] == ",":
+                        i += 1
+                    else:
+                        break
+            effs_sorted = sorted(set(effs))
+            if not is_extern and i < n and toks[i][1] == "{":
+                _, i = read_balanced(toks, i, "{", "}")
+            if is_extern and "Ffi" in effs_sorted:
+                ffi_externs.add(fname)
+            sig = f"fn {fname}{gstr}({render_inline(params)}) -> {ret_str}"
+            if effs_sorted:
+                sig += " with " + ", ".join(effs_sorted)
+            fns[fname] = {
+                "pub": is_pub,
+                "extern": is_extern,
+                "sig": sig,
+                "effects": effs_sorted,
+            }
+            continue
+        i += 1
+
     return {
         "module": mod_name,
         "pub_structs": pub_structs,
@@ -129,13 +237,17 @@ def compute_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> Dic
         added_e = sorted(ne - oe)
         removed_e = sorted(oe - ne)
         if added_e or removed_e:
-            is_pub = bool(new_s["fns"].get(name, old_s["fns"].get(name, {})).get("pub", False))
-            effect_deltas.append({
-                "fn": name,
-                "pub": is_pub,
-                "added_effects": added_e,
-                "removed_effects": removed_e,
-            })
+            is_pub = bool(
+                new_s["fns"].get(name, old_s["fns"].get(name, {})).get("pub", False)
+            )
+            effect_deltas.append(
+                {
+                    "fn": name,
+                    "pub": is_pub,
+                    "added_effects": added_e,
+                    "removed_effects": removed_e,
+                }
+            )
             if added_e:
                 cap_escalation = True
 
@@ -180,28 +292,22 @@ def format_diff_text(report: Dict[str, Any]) -> str:
     ]
     for d in report["effect_deltas"]:
         lines.append(
-            f"  effect {d['fn']} (pub={d['pub']}): +{d['added_effects']} -{d['removed_effects']}"
+            f"  effect {d['fn']} (pub={d['pub']}): "
+            f"+{d['added_effects']} -{d['removed_effects']}"
         )
     if report["ffi_externs"]["added"] or report["ffi_externs"]["removed"]:
         lines.append(
-            f"  ffi_externs: +{report['ffi_externs']['added']} -{report['ffi_externs']['removed']}"
+            f"  ffi_externs: +{report['ffi_externs']['added']} "
+            f"-{report['ffi_externs']['removed']}"
         )
-    if report["pub_fns"]["added"] or report["pub_fns"]["removed"] or report["pub_fns"]["changed"]:
-        lines.append(
-            f"  pub_fns: +{report['pub_fns']['added']} -{report['pub_fns']['removed']} ~{[c['name'] for c in report['pub_fns']['changed']]}"
-        )
-    if report["pub_structs"]["added"] or report["pub_structs"]["removed"] or report["pub_structs"]["changed"]:
-        lines.append(
-            f"  pub_structs: +{report['pub_structs']['added']} -{report['pub_structs']['removed']} ~{report['pub_structs']['changed']}"
-        )
-    if report["pub_enums"]["added"] or report["pub_enums"]["removed"] or report["pub_enums"]["changed"]:
-        lines.append(
-            f"  pub_enums: +{report['pub_enums']['added']} -{report['pub_enums']['removed']} ~{report['pub_enums']['changed']}"
-        )
-    if report["pub_consts"]["added"] or report["pub_consts"]["removed"] or report["pub_consts"]["changed"]:
-        lines.append(
-            f"  pub_consts: +{report['pub_consts']['added']} -{report['pub_consts']['removed']} ~{report['pub_consts']['changed']}"
-        )
+    pf = report["pub_fns"]
+    if pf["added"] or pf["removed"] or pf["changed"]:
+        chg = [c["name"] for c in pf["changed"]]
+        lines.append(f"  pub_fns: +{pf['added']} -{pf['removed']} ~{chg}")
+    for key in ("pub_structs", "pub_enums", "pub_consts"):
+        sec = report[key]
+        if sec["added"] or sec["removed"] or sec["changed"]:
+            lines.append(f"  {key}: +{sec['added']} -{sec['removed']} ~{sec['changed']}")
     return "\n".join(lines) + "\n"
 
 
