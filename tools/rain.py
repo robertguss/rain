@@ -22,6 +22,7 @@ SRC_FILES = [
     REPO_ROOT / "src" / "builtins.c",
     REPO_ROOT / "src" / "builtins_sys.c",
     REPO_ROOT / "src" / "interval.c",
+    REPO_ROOT / "src" / "check_v02.c",
     REPO_ROOT / "src" / "check.c",
     REPO_ROOT / "src" / "emit_rt.c",
     REPO_ROOT / "src" / "emit_cap.c",

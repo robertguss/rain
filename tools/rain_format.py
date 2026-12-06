@@ -4,21 +4,26 @@ from typing import List, Tuple
 
 
 KEYWORDS = {
-    "module", "import", "pub", "value", "linear", "arena", "struct",
-    "extern", "fn", "test", "let", "var", "if", "else", "while",
-    "return", "try", "with", "close", "when", "handle", "scope",
+    "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
+    "extern", "fn", "test", "let", "var", "if", "else", "while", "match",
+    "return", "try", "with", "close", "defer", "when", "handle", "scope",
     "spawn", "read", "inout", "take", "ok", "err", "true", "false",
     "and", "or", "not",
 }
 BIN_OPS = {
-    "->", "==", "!=", "<=", ">=", "+%", "-%", "*%",
-    "=", "<", ">", "+", "*", "/", "%", "and", "or",
+    "->", "=>", "==", "!=", "<=", ">=", "+%", "-%", "*%",
+    "+=", "-=", "+%=", "-%=", "<<", ">>",
+    "=", "<", ">", "+", "*", "/", "%", "&", "|", "^", "and", "or",
 }
 UNARY_PREV = {
-    "", "(", "[", ",", ":", "=", "==", "!=", "<=", ">=", "+%", "-%", "*%",
-    "<", ">", "+", "-", "*", "/", "%", "return", "try", "and", "or", "not", "{",
+    "", "(", "[", ",", ":", "=", "==", "!=", "<=", ">=", "=>", "+%", "-%", "*%",
+    "+=", "-=", "+%=", "-%=", "<<", ">>",
+    "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "~", "return", "try", "and", "or", "not", "{",
 }
-TOP_STARTERS = {"module", "import", "pub", "value", "linear", "arena", "struct", "extern", "fn", "test"}
+TOP_STARTERS = {
+    "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
+    "extern", "fn", "test",
+}
 
 
 def tokenize_rain(src: str, forbid_comments: bool = False) -> List[Tuple[str, str]]:
@@ -47,6 +52,18 @@ def tokenize_rain(src: str, forbid_comments: bool = False) -> List[Tuple[str, st
             raise ValueError("Rain forbids '/*' block comments")
         if c == "-" and i + 1 < n and src[i + 1] == "-":
             raise ValueError("Rain forbids '--' comments")
+        if c == "'":
+            j = i + 1
+            if j < n and src[j] == "\\":
+                j += 2
+            elif j < n:
+                j += 1
+            if j >= n or src[j] != "'":
+                raise ValueError("unterminated char literal")
+            j += 1
+            tokens.append(("CHAR", src[i:j]))
+            i = j
+            continue
         if c == '"':
             j = i + 1
             while j < n:
@@ -78,12 +95,17 @@ def tokenize_rain(src: str, forbid_comments: bool = False) -> List[Tuple[str, st
             tokens.append((kind, word))
             i = j
             continue
+        three = src[i:i + 3]
+        if three in ("+%=", "-%="):
+            tokens.append(("OP", three))
+            i += 3
+            continue
         two = src[i:i + 2]
-        if two in ("->", "==", "!=", "<=", ">=", "+%", "-%", "*%"):
+        if two in ("->", "=>", "==", "!=", "<=", ">=", "+%", "-%", "*%", "+=", "-=", "<<", ">>"):
             tokens.append(("OP", two))
             i += 2
             continue
-        if c in "{}()[],:.=<>+-*/%":
+        if c in "{}()[],:.=<>+-*/%&|^~":
             tokens.append(("PUNCT", c))
             i += 1
             continue
@@ -109,7 +131,7 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
         need_space = True
         if val in (")", "]", ",", ".", ":"):
             need_space = False
-        elif prev_val in ("(", "[", "."):
+        elif prev_val in ("(", "[", ".", "~"):
             need_space = False
         elif val == "(":
             need_space = (
@@ -144,7 +166,7 @@ def is_inline_brace(buf: List[Tuple[str, str]], depth: int) -> bool:
     if depth == 0 or not buf:
         return False
     first = buf[0][1]
-    if first == "handle":
+    if first in ("handle", "match", "if", "while", "with", "when"):
         return False
     last_kind, _ = buf[-1]
     return last_kind == "UPPER"
@@ -211,7 +233,7 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
                 buf.append((kind, val))
                 i += 1
                 continue
-            is_struct = len(stack) == 0 and any(t[1] == "struct" for t in buf)
+            is_struct = len(stack) == 0 and any(t[1] in ("struct", "enum") for t in buf)
             buf.append((kind, val))
             flush_line()
             stack.append("STRUCT" if is_struct else "BLOCK")

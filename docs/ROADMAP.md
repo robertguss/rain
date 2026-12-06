@@ -67,8 +67,8 @@ Backed by [`docs/research/05-v02-architecture-review.md`](research/05-v02-archit
 - [x] **v0.2a-1 — ABBA Deadlock Closure & Wuffs $O(n)$ Interval/Bounds Prover:**
   - Closed nested-`when`, `scope`-in-`when`, `cown_read`-in-`when`, blocking `Net`/`Files`/`Ffi`-in-`when`, and transitive call-graph ABBA deadlocks statically (`R606`).
   - Eliminated C signed overflow UB via a Wuffs-style $O(n)$ forward 128-bit interval & relational flow-fact prover (`src/interval.c`), proving zero-bounds-check `xs[i]` (`R504`) and loop/guarded arithmetic (`R503`), plus explicit wrapping `+%`/`-%`/`*%` and trapping `with Panic` runtime helpers (`examples/wuffs_bounds.rain`).
-- [ ] **v0.2a-2 — Stage-1-Proven Ergonomics:**
-  - In-place field/index mutation (`st.pos = ...`, `st.pos += 1`, `xs[i] = v`), data-carrying `enum` + exhaustive `match` (including `Result`), `()` unit literal, char literals (`' '`), bitwise ops (`&`, `|`, `^`, `<<`, `>>`), `const`, `'static` zero-copy string slices, and flat `defer`.
+- [x] **v0.2a-2 — Stage-1-Proven Ergonomics:**
+  - In-place field/index mutation (`st.pos = ...`, `st.pos += 1`, `st.pos +%= 1`, `xs[i] = v`, `buf[i] = 'H'`), data-carrying `enum` + exhaustive `match` (covering enums, `Result`, `Bool`, `Int` with `R312` exhaustiveness & `R203` linear-arm consistency), `()` unit literal, char literals (`' '`, `'\n'`), zero-UB bitwise ops (`&`, `|`, `^`, `<<`, `>>`, `~`), top-level `const`, `'static` zero-copy string slices (`str_slice("...")` -> `Slice(static)`), and flat linear-checked LIFO `defer` (`examples/ergonomics_v02.rain`).
 - [ ] **v0.2b — Region-First Memory & Composable Concurrency:**
   - Monotonic infallible `Arena(T)` (`arena[h].field += 1` with zero `Result`/generation check) + removable generational `Pool(T)` + `O(1)` `freeze` + local field-path disjointness + non-lexical last-use release.
   - Scoped `with cown` (eliminating the fixed 1024-slot leaking `abort()` pool and allowing Cowns to own `List`/`Arena`/`ByteBuf`/`Pool`) + `when (read a, inout b)` + Guard-Before-Mutate `retry` & `or` + expression-valued `when`.

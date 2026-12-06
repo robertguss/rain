@@ -168,6 +168,16 @@ static TypeRef *check_bytes_builtin(Checker *ck, Expr *e, Env *env,
 static TypeRef *check_slice_builtin(Checker *ck, Expr *e, Env *env,
                                     TypeRef *ret_ty, uint32_t effs) {
     const char *name = e->u.call.callee;
+    if (strcmp(name, "str_slice") == 0) {
+        if (e->u.call.arg_count != 1u || e->u.call.args[0].expr->kind != EX_STR) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "str_slice expects a string literal argument",
+                     "pass a string literal like str_slice(\"hello\")");
+        } else {
+            e->u.call.args[0].expr->resolved_type = &TY_BYTES;
+        }
+        return type_make(ck->arena, "Slice", type_make(ck->arena, "static", NULL, NULL), NULL);
+    }
     if (strcmp(name, "slice_len") == 0 || strcmp(name, "slice_print") == 0) {
         if (e->u.call.arg_count != 1u) {
             diag_add(ck->dl, "R309", e->line, e->col, "expected 1 Slice argument", "pass Slice");
@@ -596,8 +606,9 @@ bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         *out_type = check_bytes_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
-    if (strcmp(c, "slice_len") == 0 || strcmp(c, "slice_print") == 0 ||
-        strcmp(c, "slice_byte_at") == 0 || strcmp(c, "slice_eq") == 0) {
+    if (strcmp(c, "str_slice") == 0 || strcmp(c, "slice_len") == 0 ||
+        strcmp(c, "slice_print") == 0 || strcmp(c, "slice_byte_at") == 0 ||
+        strcmp(c, "slice_eq") == 0) {
         *out_type = check_slice_builtin(ck, e, env, ret_ty, effs);
         return true;
     }

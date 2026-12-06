@@ -15,6 +15,10 @@ enum {
     RAIN_ENV_COUNT_MAX = 128,
     RAIN_ARG_COUNT_MAX = 32,
     RAIN_FIELD_COUNT_MAX = 64,
+    RAIN_VARIANT_COUNT_MAX = 32,
+    RAIN_VARIANT_ARG_MAX = 4,
+    RAIN_MATCH_ARM_MAX = 64,
+    RAIN_CONST_COUNT_MAX = 128,
     RAIN_REGION_PARAM_MAX = 8,
     RAIN_IMPORT_COUNT_MAX = 32,
     RAIN_TEST_COUNT_MAX = 64,
@@ -55,6 +59,8 @@ typedef enum {
     TK_LINEAR,
     TK_ARENA,
     TK_STRUCT,
+    TK_ENUM,
+    TK_CONST,
     TK_EXTERN,
     TK_FN,
     TK_TEST,
@@ -63,10 +69,12 @@ typedef enum {
     TK_IF,
     TK_ELSE,
     TK_WHILE,
+    TK_MATCH,
     TK_RETURN,
     TK_TRY,
     TK_WITH,
     TK_CLOSE,
+    TK_DEFER,
     TK_WHEN,
     TK_HANDLE,
     TK_SCOPE,
@@ -84,12 +92,20 @@ typedef enum {
     TK_UPPER,
     TK_LOWER,
     TK_INT,
+    TK_CHAR,
     TK_STR,
     TK_ARROW,
+    TK_FAT_ARROW,
     TK_EQEQ,
     TK_BANGEQ,
     TK_LE,
     TK_GE,
+    TK_SHL,
+    TK_SHR,
+    TK_PLUSEQ,
+    TK_MINUSEQ,
+    TK_PLUS_WRAP_EQ,
+    TK_MINUS_WRAP_EQ,
     TK_UNDERSCORE,
     TK_LBRACE,
     TK_RBRACE,
@@ -108,6 +124,10 @@ typedef enum {
     TK_STAR,
     TK_SLASH,
     TK_PERCENT,
+    TK_AMP,
+    TK_PIPE,
+    TK_CARET,
+    TK_TILDE,
     TK_PLUS_WRAP,
     TK_MINUS_WRAP,
     TK_STAR_WRAP
@@ -175,12 +195,41 @@ typedef struct {
     uint32_t line;
 } ParamDef;
 
+typedef struct {
+    char name[RAIN_IDENT_LEN_MAX];
+    TypeRef *fields[RAIN_VARIANT_ARG_MAX];
+    uint32_t field_count;
+    uint32_t line;
+} VariantDef;
+
+typedef struct {
+    char name[RAIN_IDENT_LEN_MAX];
+    char origin_module[RAIN_IDENT_LEN_MAX];
+    bool is_pub;
+    VariantDef *variants;
+    uint32_t variant_count;
+    uint32_t line;
+} EnumDef;
+
 typedef struct Expr Expr;
 typedef struct Stmt Stmt;
+
+typedef struct {
+    char name[RAIN_IDENT_LEN_MAX];
+    char origin_module[RAIN_IDENT_LEN_MAX];
+    bool is_pub;
+    TypeRef *type_ref;
+    Expr *init;
+    int64_t int_val;
+    bool bool_val;
+    bool has_const_val;
+    uint32_t line;
+} ConstDef;
 
 typedef enum {
     EX_INT = 0,
     EX_BOOL,
+    EX_UNIT,
     EX_STR,
     EX_TYPE_ARG,
     EX_VAR,
@@ -190,6 +239,7 @@ typedef enum {
     EX_BINARY,
     EX_CALL,
     EX_STRUCT_LIT,
+    EX_ENUM_LIT,
     EX_TRY,
     EX_OK,
     EX_ERR
@@ -213,6 +263,7 @@ struct Expr {
     uint32_t line;
     uint32_t col;
     TypeRef *resolved_type;
+    bool is_const_ref;
     union {
         int64_t int_value;
         bool bool_value;
@@ -253,6 +304,13 @@ struct Expr {
             uint32_t init_count;
         } slit;
         struct {
+            char enum_name[RAIN_IDENT_LEN_MAX];
+            char variant_name[RAIN_IDENT_LEN_MAX];
+            Expr *args[RAIN_VARIANT_ARG_MAX];
+            uint32_t arg_count;
+            uint32_t variant_index;
+        } elit;
+        struct {
             Expr *inner;
         } wrap;
     } u;
@@ -267,6 +325,31 @@ typedef struct {
 } FieldBind;
 
 typedef enum {
+    PAT_ENUM = 0,
+    PAT_OK,
+    PAT_ERR,
+    PAT_INT,
+    PAT_BOOL,
+    PAT_WILD
+} MatchPatKind;
+
+typedef struct {
+    MatchPatKind kind;
+    char enum_name[RAIN_IDENT_LEN_MAX];
+    char variant_name[RAIN_IDENT_LEN_MAX];
+    uint32_t variant_index;
+    char binds[RAIN_VARIANT_ARG_MAX][RAIN_IDENT_LEN_MAX];
+    bool is_discard[RAIN_VARIANT_ARG_MAX];
+    TypeRef *bind_types[RAIN_VARIANT_ARG_MAX];
+    uint32_t bind_count;
+    int64_t int_val;
+    bool bool_val;
+    Stmt **body;
+    uint32_t body_count;
+    uint32_t line;
+} MatchArm;
+
+typedef enum {
     ST_LET = 0,
     ST_UNPACK,
     ST_ASSIGN,
@@ -274,7 +357,9 @@ typedef enum {
     ST_RETURN,
     ST_IF,
     ST_WHILE,
+    ST_MATCH,
     ST_WITH,
+    ST_DEFER,
     ST_WHEN,
     ST_SCOPE,
     ST_HANDLE,
@@ -315,8 +400,10 @@ struct Stmt {
             Expr *init;
         } unpack_st;
         struct {
-            char target[RAIN_IDENT_LEN_MAX];
+            Expr *lhs;
+            TokKind op;
             Expr *value;
+            bool arith_proved_safe;
         } assign_st;
         struct {
             Expr *value;
@@ -337,6 +424,11 @@ struct Stmt {
             uint32_t body_count;
         } while_st;
         struct {
+            Expr *scrutinee;
+            MatchArm *arms;
+            uint32_t arm_count;
+        } match_st;
+        struct {
             bool is_mut;
             char name[RAIN_IDENT_LEN_MAX];
             Expr *init;
@@ -347,6 +439,12 @@ struct Stmt {
             char close_fn[RAIN_IDENT_LEN_MAX];
             char close_arg[RAIN_IDENT_LEN_MAX];
         } with_st;
+        struct {
+            char close_mod[RAIN_IDENT_LEN_MAX];
+            char close_fn[RAIN_IDENT_LEN_MAX];
+            char close_arg[RAIN_IDENT_LEN_MAX];
+            TypeRef *arg_type;
+        } defer_st;
         struct {
             char cowns[RAIN_WHEN_COWN_MAX][RAIN_IDENT_LEN_MAX];
             TypeRef *elem_types[RAIN_WHEN_COWN_MAX];
@@ -411,6 +509,10 @@ typedef struct {
     uint32_t import_count;
     StructDef *structs;
     uint32_t struct_count;
+    EnumDef *enums;
+    uint32_t enum_count;
+    ConstDef *consts;
+    uint32_t const_count;
     FnDef *fns;
     uint32_t fn_count;
     TestDef *tests;
@@ -448,11 +550,14 @@ void diag_print_json(const DiagList *dl, const char *path);
 void diag_print_text(const DiagList *dl, const char *path);
 
 const StructDef *find_struct_def(const Program *prog, const char *name);
+const EnumDef *find_enum_def(const Program *prog, const char *name);
+const ConstDef *find_const_def(const Program *prog, const char *name);
 const FnDef *find_fn_def(const Program *prog, const char *mod_name, const char *name);
 bool program_has_import(const Program *prog, const char *mod_name);
 uint32_t effect_bit_by_name(const char *name);
 bool is_c_ffi_fn(const Program *prog, const FnDef *fn);
 bool type_eq(const TypeRef *a, const TypeRef *b);
+bool type_assignable(const TypeRef *got, const TypeRef *want);
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth);

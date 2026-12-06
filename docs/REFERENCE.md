@@ -9,8 +9,8 @@ This reference defines the Rain v0.1 syntax and static semantics locked by [`CHA
 - Strict UTF-8 source. Whitespace (`space`, `\t`, `\r`, `\n`) separates tokens and has no other significance.
 - **Line comments & `--forbid-comments`:** Single-form `// ...` line comments extend to end-of-line and are ignored by default (`/*`, `#`, and `--` are lexical errors). Passing `--forbid-comments` turns `//` into an `R001` error for zero-comment agent/CI workspaces (enforced across Rain's own repository).
 - Identifiers match `[A-Za-z_][A-Za-z0-9_]*`. Case is significant.
-- Reserved keywords: `module`, `import`, `pub`, `value`, `linear`, `arena`, `struct`, `enum`, `extern`, `fn`, `let`, `var`, `if`, `else`, `while`, `return`, `try`, `with`, `close`, `when`, `handle`, `scope`, `spawn`, `read`, `inout`, `take`, `ok`, `err`, `true`, `false`, `and`, `or`, `not`.
-- Integer literals are base-10 sequences (`0`, `42`). String literals are double-quoted with `\n`, `\r`, `\t`, `\"`, `\\` escapes.
+- Reserved keywords: `module`, `import`, `pub`, `value`, `linear`, `arena`, `struct`, `enum`, `const`, `extern`, `fn`, `test`, `let`, `var`, `if`, `else`, `while`, `match`, `return`, `try`, `with`, `close`, `defer`, `when`, `handle`, `scope`, `spawn`, `read`, `inout`, `take`, `ok`, `err`, `true`, `false`, `and`, `or`, `not`.
+- Integer literals are base-10 sequences (`0`, `42`); character literals are single-quoted ASCII/escape bytes (`' '`, `'\n'`, `'a'`, `'\''`) with type `Int` in `[0, 255]`; `()` is the `Unit` literal; string literals are double-quoted with `\n`, `\r`, `\t`, `\"`, `\\` escapes, and `str_slice("...")` creates a zero-copy `.rodata` `Slice(static)` assignable to any `Slice(r)`.
 
 ---
 
@@ -57,8 +57,11 @@ fn parse_request[r](buf: read[r] Bytes) -> Result(RequestView(r), Int) {
 
 ## 4. Statements & Expressions
 
-- Bindings: `let x = expr` (immutable), `let Name { field: x, other: _ } = expr` (exhaustive struct/linear destructuring; `_` is forbidden on linear fields), `var x = expr` (mutable), `x = expr` (reassignment), `_ = expr` (explicit discard of non-linear `must_use` values such as `Result`).
-- Control flow: `if cond { ... } else { ... }`, `while cond { ... }`, `return expr`. To keep the grammar LR(1) conflict-free, struct literals are written `Name { field: expr }` in expression position and are disallowed directly inside `if`/`while` conditions without parentheses.
+- Bindings & mutation: `let x = expr` (immutable), `let Name { field: x, other: _ } = expr` (exhaustive struct/linear destructuring; `_` is forbidden on linear fields), `var x = expr` (mutable), `x = expr`, in-place field/index mutation (`st.pos = expr`, `xs[i] = expr`, `buf[i] = 'H'`) and compound assignment (`+=`, `-=`, `+%=`, `-%=`, Wuffs overflow/bounds-checked via `R503`/`R504`), `_ = expr` (explicit discard of non-linear `must_use` values such as `Result`).
+- Data-carrying `enum` & exhaustive `match`: `enum E { A, B(Int, Int) }` (auto-classified `Free`/`Owned`/`Linear` from payload types), constructed with `E.A` / `E.B(1, 2)` and matched via exhaustive `match scrutinee { E.A => { ... } E.B(x, y) => { ... } }` (supporting enums, `Result` `ok(v)`/`err(e)`, `Bool`, `Int`/char literals, and `_`; `R312` non-exhaustive/duplicate arms, `R203` linear-arm consistency).
+- Top-level `const` declarations: `[pub] const NAME: Type = const_expr` (`Int`, `Bool`, `Bytes`, `Slice(static)`), folded at compile time into Wuffs intervals.
+- Flat linear `defer`: `defer close_fn(take x)` marks a block-local linear resource managed (`R205` on premature consume, `R204` on invalid closer/outer scope) and executes closers in strict LIFO order on normal exit, `return`, `try`, and `expect` failures.
+- Control flow: `if cond { ... } else { ... }`, `while cond { ... }`, `return expr`. To keep the grammar LR(1) conflict-free, struct literals are written `Name { field: expr }` in expression position and are disallowed directly inside `if`/`while`/`match` conditions without parentheses.
 - Fallible propagation: `try expr` unwraps `Result(T, E)` inside a `Result`-returning function, checking that zero unmanaged linear resources exist on the early-return path.
 - Structured linear scope (uniform mutability & `take`):
   ```text
@@ -72,7 +75,7 @@ fn parse_request[r](buf: read[r] Bytes) -> Result(RequestView(r), Int) {
   - `when (a, b) { ... }` acquires distinct `Cown`s atomically in canonical deadlock-free order; listed cowns become mutable (`inout`) inside the block; non-`Free` or mutable outer bindings cannot be captured.
   - `scope { spawn [snap] { ... } spawn [var part] { ... } }` runs structured fork-join tasks, rejecting sibling mutable/shared capture races.
   - `handle Net with IoUring { ... }` discharges the `Net` effect lexically without `async`/`await` coloring.
-- Expressions support standard precedence (tightest first): primary / postfix (`.field`, `[index]`, call), unary (`-`, `not`), multiplicative (`*`, `*%`, `/`, `%`), additive (`+`, `+%`, `-`, `-%`), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), `and`, `or`.
+- Expressions support standard precedence (tightest first): primary / postfix (`.field`, `[index]`, call), unary (`-`, `not`, `~`, `try`), multiplicative (`*`, `*%`, `/`, `%`), additive (`+`, `+%`, `-`, `-%`), bitwise shift (`<<`, `>>`), bitwise `&`, `^`, `|`, comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), `and`, `or`. Bitwise shifts are defined with zero C UB for all shift widths, and `x & nonneg_const` tightens the Wuffs interval to `[0, nonneg_const]`.
   - **Wuffs-style $O(n)$ Interval & Bounds Verification:** Plain `+`, `-`, `*`, and unary `-` are statically proved overflow-free in 64-bit signed `Int` via forward 128-bit interval and relational flow-fact propagation (`R503` if unproved without `with Panic`; trapping helpers eliminate C signed-overflow UB under `with Panic`). Wrapping arithmetic is explicit (`+%`, `-%`, `*%` modulo $2^{64}$). Direct container indexing `xs[i]` on `Slice(r)`, `Bytes`, `ByteBuf`, and `List(T)` is statically proved in-bounds `[0, len)` (`R504` if unproved) and emits zero runtime bounds checks. Checked arithmetic (`add_checked`, `sub_checked`, `mul_checked`, `div_checked`, `div_floor`, `div_ceil`, `div_exact`) returns `Result` with zero `Panic` effect; trapping `/` and `%` require `with Panic`.
 - Built-in memory, concurrency & effect primitives (all panic-free):
   - `Bytes` & `Slice(r)`: `bytes_len`, `bytes_print`, `bytes_push_byte`, `bytes_byte_at`, `bytes_eq`, `bytes_append`, `bytes_append_int`, `bytes_slice`, `bytes_from_slice`, `slice_len`, `slice_print`, `slice_byte_at`, `slice_eq`, `slice_eq_bytes`, `slice_find_byte`, `slice_parse_int`.

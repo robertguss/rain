@@ -180,6 +180,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/workloads/kv_store.rain", ["4000", "4000", "4"]),
         ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"]),
         ("examples/wuffs_bounds.rain", ["60", "30", "264", "198", "160", "65", "67", "1"]),
+        ("examples/ergonomics_v02.rain", ["74", "72", "2", "42", "42", "9", "255", "6", "147", "25"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -663,6 +664,91 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "module T\nfn ok_pr(b: read ByteBuf) -> Int { var i = 0\n var s = 0\n while i + 1 < buf_len(read b) { s = s +% b[i] +% b[i + 1]\n i = i + 1 }\n return s }\n",
             None,
         ),
+        (
+            "reject_match_non_exhaustive_enum",
+            "module T\nenum Tok { A, B }\nfn bad(t: Tok) -> Int { match t { Tok.A => { return 1 } }\n return 0 }\n",
+            "R312",
+        ),
+        (
+            "reject_match_non_exhaustive_result",
+            "module T\nfn bad(r: Result(Int, Int)) -> Int { match r { ok(v) => { return v } }\n return 0 }\n",
+            "R312",
+        ),
+        (
+            "reject_match_non_exhaustive_int",
+            "module T\nfn bad(x: Int) -> Int { match x { 0 => { return 1 } }\n return 0 }\n",
+            "R312",
+        ),
+        (
+            "reject_match_duplicate_arm",
+            "module T\nenum Tok { A, B }\nfn bad(t: Tok) -> Int { match t { Tok.A => { return 1 }\n Tok.A => { return 2 }\n Tok.B => { return 3 } } }\n",
+            "R312",
+        ),
+        (
+            "reject_match_linear_arm_mismatch",
+            "module T\nlinear struct Tx { v: Int }\nfn close_tx(t: take Tx) -> Unit { let Tx { v: _ } = t }\nenum E { A, B }\nfn bad(e: E) -> Int { let tx = Tx { v: 1 }\n match e { E.A => { close_tx(take tx) }\n E.B => { _ = 0 } }\n return 0 }\n",
+            "R203",
+        ),
+        (
+            "reject_match_discard_linear_payload",
+            "module T\nlinear struct Tx { v: Int }\nfn bad(r: Result(Tx, Int)) -> Int { match r { ok(_) => { return 1 }\n err(e) => { return e } } }\n",
+            "R201",
+        ),
+        (
+            "reject_field_mut_immutable",
+            "module T\nstruct P { x: Int }\nfn bad() -> Int { let p = P { x: 1 }\n p.x = 2\n return p.x }\n",
+            "R302",
+        ),
+        (
+            "reject_field_mut_while_sliced",
+            "module T\nstruct P { buf: Bytes, x: Int }\nfn bad() -> Result(Int, Int) { var p = P { buf: \"abc\", x: 1 }\n let s = try bytes_slice(read p.buf, 0, 2)\n p.x = 2\n return ok(slice_len(s)) }\n",
+            "R101",
+        ),
+        (
+            "reject_index_mut_slice",
+            "module T\nfn bad[r](s: Slice(r)) -> Unit { if slice_len(s) >= 1 { s[0] = 65 } }\n",
+            "R302",
+        ),
+        (
+            "reject_index_mut_unproved_bounds",
+            "module T\nfn bad(xs: inout List(Int), i: Int) -> Unit { xs[i] = 1 }\n",
+            "R504",
+        ),
+        (
+            "reject_compound_assign_overflow",
+            "module T\nfn bad(x: Int) -> Int { var y = x\n y += 1\n return y }\n",
+            "R503",
+        ),
+        (
+            "reject_defer_double_consume",
+            "module T\nfn bad() -> Result(Int, Int) { var xs = try list_new(Int, 4)\n defer list_free(take xs)\n list_free(take xs)\n return ok(0) }\n",
+            "R205",
+        ),
+        (
+            "reject_defer_outer_var",
+            "module T\nfn bad(flag: Bool) -> Result(Int, Int) { var xs = try list_new(Int, 4)\n if flag { defer list_free(take xs) }\n list_free(take xs)\n return ok(0) }\n",
+            "R204",
+        ),
+        (
+            "reject_defer_invalid_closer",
+            "module T\nlinear struct Tx { v: Int }\nfn wrong(t: read Tx) -> Unit { _ = t.v }\nfn bad() -> Int { let tx = Tx { v: 1 }\n defer wrong(take tx)\n return 0 }\n",
+            "R204",
+        ),
+        (
+            "reject_invalid_char_literal",
+            "module T\nfn bad() -> Int { return 'ab' }\n",
+            "R001",
+        ),
+        (
+            "accept_static_slice_return_and_arg",
+            "module T\nfn pick[r]() -> Slice(r) { return str_slice(\"ok\") }\nfn main() -> Int { return slice_len(pick()) }\n",
+            None,
+        ),
+        (
+            "accept_defer_linear_on_try",
+            "module T\nfn good(d: Int) -> Result(Int, Int) { var xs = try list_new(Int, 4)\n defer list_free(take xs)\n let q = try div_checked(10, d)\n return ok(q) }\n",
+            None,
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="rain-cases-") as tmpd:
@@ -709,6 +795,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/workloads/kv_store.rain", 1),
         ("examples/workloads/http_server.rain", 1),
         ("examples/wuffs_bounds.rain", 1),
+        ("examples/ergonomics_v02.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         if res.returncode != 0:
@@ -716,7 +803,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 13/13 inline tests across 11 modules")
+    print("PASS [rain test --json --sanitize] 14/14 inline tests across 12 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"

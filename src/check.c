@@ -23,7 +23,7 @@ VarBind *env_find(Env *env, const char *name) {
     return NULL;
 }
 
-static void env_push(Checker *ck, Env *env, VarBind bind, uint32_t line) {
+void env_push(Checker *ck, Env *env, VarBind bind, uint32_t line) {
     assert(ck != NULL);
     assert(env != NULL);
     if (env->count < RAIN_ENV_COUNT_MAX) {
@@ -46,8 +46,8 @@ void owner_region_for_var(const VarBind *bind, char out[RAIN_IDENT_LEN_MAX]) {
     snprintf(out, RAIN_IDENT_LEN_MAX, "@%s", bind->name);
 }
 
-static void resolve_borrow_owner(const Program *prog, const Env *env, const TypeRef *ty,
-                                 char out[RAIN_IDENT_LEN_MAX]) {
+void resolve_borrow_owner(const Program *prog, const Env *env, const TypeRef *ty,
+                          char out[RAIN_IDENT_LEN_MAX]) {
     out[0] = '\0';
     const char *reg = type_extract_region(prog, ty, 0u);
     if (reg == NULL) {
@@ -67,8 +67,8 @@ static void resolve_borrow_owner(const Program *prog, const Env *env, const Type
     }
 }
 
-static void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
-                             bool is_take, bool is_reassign, uint32_t line, uint32_t col) {
+void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
+                      bool is_take, bool is_reassign, uint32_t line, uint32_t col) {
     assert(ck != NULL);
     assert(env != NULL);
     assert(owner_name != NULL);
@@ -99,8 +99,8 @@ static void check_owner_lock(Checker *ck, const Env *env, const char *owner_name
     }
 }
 
-static void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,
-                                  uint32_t line, const char *ctx) {
+void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,
+                           uint32_t line, const char *ctx) {
     assert(ck != NULL);
     assert(env != NULL);
     assert(start_index <= env->count);
@@ -119,7 +119,7 @@ static void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_in
     }
 }
 
-static const char *expr_root_var(const Expr *expr) {
+const char *expr_root_var(const Expr *expr) {
     if (expr == NULL) { return NULL; }
     if (expr->kind == EX_VAR) { return expr->u.var_name; }
     if (expr->kind == EX_FIELD) { return expr_root_var(expr->u.field.base); }
@@ -137,6 +137,15 @@ static bool is_foreign_linear(const Program *prog, const StructDef *sd) {
 static TypeRef *check_expr_var(Checker *ck, Expr *e, Env *env, ParamMode expect_mode) {
     VarBind *bind = env_find(env, e->u.var_name);
     if (bind == NULL) {
+        const ConstDef *cd = find_const_def(ck->prog, e->u.var_name);
+        if (cd != NULL) {
+            if (expect_mode == MODE_INOUT) {
+                diag_add(ck->dl, "R302", e->line, e->col, "cannot pass const as inout",
+                         "copy const into a 'var' first");
+            }
+            e->is_const_ref = true;
+            return cd->type_ref;
+        }
         char msg[160];
         snprintf(msg, sizeof(msg), "unknown variable '%s'", e->u.var_name);
         diag_add(ck->dl, "R301", e->line, e->col, msg, "declare variable with let or var first");
@@ -171,19 +180,22 @@ static TypeRef *check_expr_var(Checker *ck, Expr *e, Env *env, ParamMode expect_
     }
     if (expect_mode == MODE_INOUT) {
         if (!bind->is_mut && !(bind->is_param && bind->param_mode == MODE_INOUT)) {
-            char msg[160];
-            snprintf(msg, sizeof(msg), "cannot pass immutable '%s' as inout", bind->name);
-            diag_add(ck->dl, "R302", e->line, e->col, msg, "declare with 'var' or 'with var'");
+            diag_add(ck->dl, "R302", e->line, e->col, "cannot pass immutable variable as inout",
+                     "declare with 'var' or 'with var'");
         }
         check_owner_lock(ck, env, bind->name, false, false, e->line, e->col);
     } else if (expect_mode == MODE_TAKE) {
         bool is_borrowed = bind->is_param &&
                            (bind->param_mode == MODE_READ || bind->param_mode == MODE_INOUT);
         if (is_borrowed && !bind->is_free) {
-            char msg[160];
-            snprintf(msg, sizeof(msg), "cannot move borrowed parameter '%s'", bind->name);
-            diag_add(ck->dl, "R106", e->line, e->col, msg, "pass 'read'/'inout' or use 'take'");
+            diag_add(ck->dl, "R106", e->line, e->col, "cannot move borrowed parameter",
+                     "pass 'read'/'inout' or use 'take'");
         } else if (!bind->is_free) {
+            if (bind->is_managed) {
+                diag_add(ck->dl, "R205", e->line, e->col,
+                         "managed resource cannot be manually consumed (managed by with/defer)",
+                         "let the enclosing with/defer close clause consume it automatically");
+            }
             check_owner_lock(ck, env, bind->name, true, false, e->line, e->col);
             bind->moved = true;
             bind->moved_line = e->line;
@@ -307,7 +319,7 @@ static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
                  "tie return value to a declared region parameter [r]");
         return ret_ty;
     }
-    if (!type_eq(it, expected)) {
+    if (!type_assignable(it, expected)) {
         char msg[160];
         snprintf(msg, sizeof(msg), "%s payload mismatch: expected %s, got %s",
                  e->kind == EX_OK ? "ok" : "err", expected->name, it->name);
@@ -374,7 +386,7 @@ static TypeRef *check_expr_struct_lit(Checker *ck, Expr *e, Env *env,
             }
         }
         TypeRef *inst = type_subst_region(ck->arena, expected, &rmap, 0u);
-        if (!type_eq(got, inst)) {
+        if (!type_assignable(got, inst)) {
             diag_add(ck->dl, "R303", fi->line, 1u, "struct field type mismatch",
                      "pass matching field type");
         }
@@ -510,7 +522,7 @@ static TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env,
             continue;
         }
         TypeRef *expected = type_subst_region(ck->arena, pd->type_ref, &rmap, 0u);
-        if (!type_eq(at, expected)) {
+        if (!type_assignable(at, expected)) {
             char msg[160];
             snprintf(msg, sizeof(msg), "argument '%s' mismatch: expected %s, got %s",
                      pd->name, expected->name, at->name);
@@ -556,12 +568,19 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     switch (e->kind) {
         case EX_INT: res = &TY_INT; break;
         case EX_BOOL: res = &TY_BOOL; break;
+        case EX_UNIT: res = &TY_UNIT; break;
         case EX_STR: res = &TY_BYTES; break;
-        case EX_TYPE_ARG:
-            diag_add(ck->dl, "R301", e->line, e->col, "unexpected type name in value expression",
-                     "type names may only be passed to arena_new(Type, cap)");
-            res = &TY_UNIT;
+        case EX_TYPE_ARG: {
+            const ConstDef *cd = find_const_def(ck->prog, e->u.type_arg_name);
+            if (cd != NULL) {
+                res = cd->type_ref;
+            } else {
+                diag_add(ck->dl, "R301", e->line, e->col, "unexpected type name in expression",
+                         "use a declared const, enum variant, or struct literal");
+                res = &TY_UNIT;
+            }
             break;
+        }
         case EX_VAR: res = check_expr_var(ck, e, env, expect_mode); break;
         case EX_FIELD: res = check_expr_field(ck, e, env, ret_ty, effs); break;
         case EX_INDEX: res = check_expr_index(ck, e, env, ret_ty, effs); break;
@@ -575,7 +594,7 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                 res = &TY_BOOL;
             } else {
                 if (!type_eq(op_ty, &TY_INT)) {
-                    diag_add(ck->dl, "R303", e->line, e->col, "unary '-' requires Int",
+                    diag_add(ck->dl, "R303", e->line, e->col, "unary '-'/'~' requires Int",
                              "pass an Int expression");
                 }
                 res = &TY_INT;
@@ -587,6 +606,7 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         case EX_OK:
         case EX_ERR: res = check_expr_try_wrap(ck, e, env, ret_ty, effs); break;
         case EX_STRUCT_LIT: res = check_expr_struct_lit(ck, e, env, ret_ty, effs); break;
+        case EX_ENUM_LIT: res = check_expr_enum_lit(ck, e, env, ret_ty, effs); break;
         case EX_CALL: res = check_expr_call(ck, e, env, ret_ty, effs); break;
     }
     assert(res != NULL);
@@ -594,8 +614,8 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     return res;
 }
 
-static VarBind make_local_bind(const Program *prog, const Env *env, const char *name,
-                               TypeRef *ty, bool is_mut, bool is_managed, uint32_t scope_depth) {
+VarBind make_local_bind(const Program *prog, const Env *env, const char *name,
+                        TypeRef *ty, bool is_mut, bool is_managed, uint32_t scope_depth) {
     VarBind b;
     memset(&b, 0, sizeof(b));
     strncpy(b.name, name, RAIN_IDENT_LEN_MAX - 1u);
@@ -610,9 +630,6 @@ static VarBind make_local_bind(const Program *prog, const Env *env, const char *
     resolve_borrow_owner(prog, env, ty, b.borrows_owner);
     return b;
 }
-
-static bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,
-                        TypeRef *ret_ty, uint32_t effs, uint32_t scope_depth);
 
 static void check_stmt_unpack(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                               uint32_t effs, uint32_t scope_depth) {
@@ -680,7 +697,7 @@ static void check_stmt_unpack(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     }
 }
 
-static Env *env_clone(Checker *ck, const Env *src) {
+Env *env_clone(Checker *ck, const Env *src) {
     assert(ck != NULL);
     assert(src != NULL);
     Env *copy = (Env *)arena_alloc(ck->arena, sizeof(Env));
@@ -726,16 +743,15 @@ static bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     return tret && eret;
 }
 
-static bool match_builtin_with_closer(const Stmt *st, const TypeRef *t,
-                                      uint32_t effs, bool *out_missing_net) {
+bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
+                               uint32_t effs, bool *out_missing_net) {
     *out_missing_net = false;
-    if (st->u.with_st.close_mod[0] != '\0') { return false; }
-    const char *cf = st->u.with_st.close_fn;
-    if (strcmp(cf, "arena_free") == 0 && strcmp(t->name, "Arena") == 0) { return true; }
-    if (strcmp(cf, "list_free") == 0 && strcmp(t->name, "List") == 0) { return true; }
-    if (strcmp(cf, "buf_free") == 0 && strcmp(t->name, "ByteBuf") == 0) { return true; }
-    if ((strcmp(cf, "tcp_close_listener") == 0 && strcmp(t->name, "TcpListener") == 0) ||
-        (strcmp(cf, "tcp_close_stream") == 0 && strcmp(t->name, "TcpStream") == 0)) {
+    if (close_mod[0] != '\0') { return false; }
+    if (strcmp(close_fn, "arena_free") == 0 && strcmp(t->name, "Arena") == 0) { return true; }
+    if (strcmp(close_fn, "list_free") == 0 && strcmp(t->name, "List") == 0) { return true; }
+    if (strcmp(close_fn, "buf_free") == 0 && strcmp(t->name, "ByteBuf") == 0) { return true; }
+    if ((strcmp(close_fn, "tcp_close_listener") == 0 && strcmp(t->name, "TcpListener") == 0) ||
+        (strcmp(close_fn, "tcp_close_stream") == 0 && strcmp(t->name, "TcpStream") == 0)) {
         *out_missing_net = ((effs & EFF_NET) == 0u);
         return true;
     }
@@ -751,7 +767,9 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                  "pass the with-bound variable to close");
     }
     bool missing_net = false;
-    bool is_builtin_close = match_builtin_with_closer(st, t, effs, &missing_net);
+    bool is_builtin_close = match_builtin_with_closer(st->u.with_st.close_mod,
+                                                      st->u.with_st.close_fn,
+                                                      t, effs, &missing_net);
     if (is_builtin_close && missing_net) {
         diag_add(ck->dl, "R501", st->line, st->col, "close fn requires unhandled 'Net' effect",
                  "add 'with Net' or wrap in 'handle Net with ...'");
@@ -957,8 +975,15 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     if (st->kind == ST_IF) {
         return check_stmt_if(ck, st, env, ret_ty, effs, scope_depth);
     }
+    if (st->kind == ST_MATCH) {
+        return check_stmt_match(ck, st, env, ret_ty, effs, scope_depth);
+    }
     if (st->kind == ST_WITH) {
         return check_stmt_with(ck, st, env, ret_ty, effs, scope_depth);
+    }
+    if (st->kind == ST_DEFER) {
+        check_stmt_defer(ck, st, env, effs, scope_depth);
+        return false;
     }
     if (st->kind == ST_WHEN) {
         check_stmt_when(ck, st, env, ret_ty, effs, scope_depth);
@@ -1002,53 +1027,6 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     return hret;
 }
 
-static void check_stmt_assign(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs) {
-    VarBind *b = env_find(env, st->u.assign_st.target);
-    if (b == NULL) {
-        diag_add(ck->dl, "R301", st->line, st->col, "assignment to unknown variable",
-                 "declare with 'var' first");
-        return;
-    }
-    if (ck->spawn_depth > 0u && b->scope_depth < ck->spawn_min_scope) {
-        diag_add(ck->dl, "R604", st->line, st->col,
-                 "cannot assign unlisted outer variable inside spawn",
-                 "add 'var name' to spawn [...] capture list");
-        return;
-    }
-    if (ck->when_depth > 0u && b->scope_depth < ck->when_min_scope) {
-        diag_add(ck->dl, "R601", st->line, st->col,
-                 "cannot assign to outer variable inside when block",
-                 "only mutate cowns listed in when(...) or locals declared inside when");
-        return;
-    }
-    if (!b->is_mut && !(b->is_param && b->param_mode == MODE_INOUT)) {
-        diag_add(ck->dl, "R302", st->line, st->col, "cannot assign to immutable binding",
-                 "declare binding with 'var'");
-    }
-    if (b->is_linear && !b->moved) {
-        diag_add(ck->dl, "R202", st->line, st->col, "cannot overwrite unconsumed linear",
-                 "consume linear value before reassigning");
-    }
-    check_owner_lock(ck, env, b->name, false, true, st->line, st->col);
-    TypeRef *t = check_expr(ck, st->u.assign_st.value, env, ret_ty, effs, MODE_TAKE);
-    char new_owner[RAIN_IDENT_LEN_MAX];
-    resolve_borrow_owner(ck->prog, env, t, new_owner);
-    if (new_owner[0] != '\0') {
-        VarBind *ob = env_find(env, new_owner);
-        if (ob != NULL && ob->scope_depth > b->scope_depth) {
-            diag_add(ck->dl, "R101", st->line, st->col,
-                     "region escape: borrowed value outlives its owner",
-                     "keep view/handle within owner's lexical block");
-            return;
-        }
-    }
-    if (!type_eq(t, b->type_ref)) {
-        diag_add(ck->dl, "R303", st->line, st->col, "assignment type mismatch",
-                 "assign value of identical type");
-    }
-    b->moved = false;
-}
-
 static bool check_stmt(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                        uint32_t effs, uint32_t scope_depth) {
     assert(st != NULL);
@@ -1062,7 +1040,7 @@ static bool check_stmt(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
             return false;
         }
         case ST_UNPACK: check_stmt_unpack(ck, st, env, ret_ty, effs, scope_depth); return false;
-        case ST_ASSIGN: check_stmt_assign(ck, st, env, ret_ty, effs); return false;
+        case ST_ASSIGN: check_stmt_assign_v02(ck, st, env, ret_ty, effs); return false;
         case ST_DISCARD: {
             TypeRef *t = check_expr(ck, st->u.discard_st.value, env, ret_ty, effs, MODE_TAKE);
             if (type_is_linear(ck->prog, t, 0u)) {
@@ -1085,7 +1063,7 @@ static bool check_stmt(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                          ret_reg + 1);
                 diag_add(ck->dl, "R101", st->line, st->col, msg,
                          "return owned value or tie to a declared region parameter [r]");
-            } else if (!type_eq(t, ret_ty)) {
+            } else if (!type_assignable(t, ret_ty)) {
                 char msg[160];
                 snprintf(msg, sizeof(msg), "return mismatch: expected %s, got %s",
                          ret_ty->name, t->name);
@@ -1107,7 +1085,9 @@ static bool check_stmt(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         }
         case ST_IF:
         case ST_WHILE:
+        case ST_MATCH:
         case ST_WITH:
+        case ST_DEFER:
         case ST_WHEN:
         case ST_SCOPE:
         case ST_HANDLE: return check_stmt_control(ck, st, env, ret_ty, effs, scope_depth);
@@ -1115,8 +1095,8 @@ static bool check_stmt(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     return false;
 }
 
-static bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,
-                        TypeRef *ret_ty, uint32_t effs, uint32_t scope_depth) {
+bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,
+                 TypeRef *ret_ty, uint32_t effs, uint32_t scope_depth) {
     assert(ck != NULL);
     assert(env != NULL);
     bool returned = false;
@@ -1182,6 +1162,12 @@ static bool expr_has_cown_sync(const Program *prog, const Expr *e) {
         }
         return false;
     }
+    if (e->kind == EX_ENUM_LIT) {
+        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
+            if (expr_has_cown_sync(prog, e->u.elit.args[i])) { return true; }
+        }
+        return false;
+    }
     if (e->kind != EX_CALL) { return false; }
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         if (expr_has_cown_sync(prog, e->u.call.args[i].expr)) { return true; }
@@ -1205,7 +1191,8 @@ static bool block_has_cown_sync(const Program *prog, Stmt *const *stmts, uint32_
         if (st->kind == ST_UNPACK && expr_has_cown_sync(prog, st->u.unpack_st.init)) {
             return true;
         }
-        if (st->kind == ST_ASSIGN && expr_has_cown_sync(prog, st->u.assign_st.value)) {
+        if (st->kind == ST_ASSIGN && (expr_has_cown_sync(prog, st->u.assign_st.lhs) ||
+                                      expr_has_cown_sync(prog, st->u.assign_st.value))) {
             return true;
         }
         if (st->kind == ST_DISCARD && expr_has_cown_sync(prog, st->u.discard_st.value)) {
@@ -1232,6 +1219,20 @@ static bool block_has_cown_sync(const Program *prog, Stmt *const *stmts, uint32_
                 (cfn != NULL && cfn->uses_cown_sync) ||
                 strncmp(st->u.with_st.close_fn, "tcp_", 4) == 0 ||
                 block_has_cown_sync(prog, st->u.with_st.body, st->u.with_st.body_count)) {
+                return true;
+            }
+        } else if (st->kind == ST_MATCH) {
+            if (expr_has_cown_sync(prog, st->u.match_st.scrutinee)) { return true; }
+            for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
+                if (block_has_cown_sync(prog, st->u.match_st.arms[a].body,
+                                        st->u.match_st.arms[a].body_count)) {
+                    return true;
+                }
+            }
+        } else if (st->kind == ST_DEFER) {
+            const FnDef *cfn = find_fn_def(prog, st->u.defer_st.close_mod, st->u.defer_st.close_fn);
+            if ((cfn != NULL && cfn->uses_cown_sync) ||
+                strncmp(st->u.defer_st.close_fn, "tcp_", 4) == 0) {
                 return true;
             }
         } else if (st->kind == ST_HANDLE &&
@@ -1268,6 +1269,7 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
     assert(dl != NULL);
     compute_sync_callgraph(prog);
     Checker ck = {arena, prog, dl, 0u, 0u, 0u, 0u};
+    check_consts(&ck);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         FnDef *fn = &prog->fns[i];
         if (fn->is_extern) {

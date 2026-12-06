@@ -47,12 +47,33 @@ extern TypeRef TY_RES_INT;
 extern TypeRef TY_RES_UNIT;
 
 VarBind *env_find(Env *env, const char *name);
+void env_push(Checker *ck, Env *env, VarBind bind, uint32_t line);
+Env *env_clone(Checker *ck, const Env *src);
+VarBind make_local_bind(const Program *prog, const Env *env, const char *name,
+                        TypeRef *ty, bool is_mut, bool is_managed, uint32_t scope_depth);
+void resolve_borrow_owner(const Program *prog, const Env *env, const TypeRef *ty,
+                          char out[RAIN_IDENT_LEN_MAX]);
+void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
+                      bool is_take, bool is_reassign, uint32_t line, uint32_t col);
+void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,
+                           uint32_t line, const char *ctx);
+bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
+                               uint32_t effs, bool *out_missing_net);
+const char *expr_root_var(const Expr *expr);
 void owner_region_for_var(const VarBind *bind, char out[RAIN_IDENT_LEN_MAX]);
 TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                     uint32_t effs, ParamMode expect_mode);
+bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,
+                 TypeRef *ret_ty, uint32_t effs, uint32_t scope_depth);
 bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                         uint32_t effs, TypeRef **out_type);
 bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                             uint32_t effs, TypeRef **out_type);
+void check_consts(Checker *ck);
+TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs);
+bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                      uint32_t effs, uint32_t scope_depth);
+void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t scope_depth);
+void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs);
 
 #endif

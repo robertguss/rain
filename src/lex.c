@@ -11,11 +11,12 @@ typedef struct {
 static const KwMap KEYWORD_TABLE[] = {
     {"module", TK_MODULE},   {"import", TK_IMPORT}, {"pub", TK_PUB},
     {"value", TK_VALUE},     {"linear", TK_LINEAR}, {"arena", TK_ARENA},
-    {"struct", TK_STRUCT},   {"extern", TK_EXTERN}, {"fn", TK_FN},
-    {"test", TK_TEST},       {"let", TK_LET},       {"var", TK_VAR},
-    {"if", TK_IF},           {"else", TK_ELSE},     {"while", TK_WHILE},
+    {"struct", TK_STRUCT},   {"enum", TK_ENUM},     {"const", TK_CONST},
+    {"extern", TK_EXTERN},   {"fn", TK_FN},         {"test", TK_TEST},
+    {"let", TK_LET},         {"var", TK_VAR},       {"if", TK_IF},
+    {"else", TK_ELSE},       {"while", TK_WHILE},   {"match", TK_MATCH},
     {"return", TK_RETURN},   {"try", TK_TRY},       {"with", TK_WITH},
-    {"close", TK_CLOSE},     {"when", TK_WHEN},     {"handle", TK_HANDLE},
+    {"close", TK_CLOSE},     {"defer", TK_DEFER},   {"when", TK_WHEN},     {"handle", TK_HANDLE},
     {"scope", TK_SCOPE},     {"spawn", TK_SPAWN},   {"read", TK_READ},
     {"inout", TK_INOUT},     {"take", TK_TAKE},     {"ok", TK_OK},
     {"err", TK_ERR},         {"true", TK_TRUE},     {"false", TK_FALSE},
@@ -60,18 +61,37 @@ static bool lexer_push(Lexer *lx, Token tok) {
     return true;
 }
 
-static bool lexer_match_two(Lexer *lx, uint8_t ch) {
+static bool lexer_match_multi(Lexer *lx, uint8_t ch) {
     assert(lx != NULL);
+    if (lx->index + 2u < lx->length_bytes) {
+        uint8_t n1 = (uint8_t)lx->source[lx->index + 1u];
+        uint8_t n2 = (uint8_t)lx->source[lx->index + 2u];
+        TokKind k3 = TK_EOF;
+        if (ch == '+' && n1 == '%' && n2 == '=') { k3 = TK_PLUS_WRAP_EQ; }
+        else if (ch == '-' && n1 == '%' && n2 == '=') { k3 = TK_MINUS_WRAP_EQ; }
+        if (k3 != TK_EOF) {
+            Token tok = {k3, lx->source + lx->index, 3u, lx->line, lx->col, 0};
+            (void)lexer_push(lx, tok);
+            lx->index += 3u;
+            lx->col += 3u;
+            return true;
+        }
+    }
     if (lx->index + 1u >= lx->length_bytes) {
         return false;
     }
     uint8_t next = (uint8_t)lx->source[lx->index + 1u];
     TokKind kind = TK_EOF;
     if (ch == '-' && next == '>') { kind = TK_ARROW; }
+    else if (ch == '=' && next == '>') { kind = TK_FAT_ARROW; }
     else if (ch == '=' && next == '=') { kind = TK_EQEQ; }
     else if (ch == '!' && next == '=') { kind = TK_BANGEQ; }
     else if (ch == '<' && next == '=') { kind = TK_LE; }
     else if (ch == '>' && next == '=') { kind = TK_GE; }
+    else if (ch == '<' && next == '<') { kind = TK_SHL; }
+    else if (ch == '>' && next == '>') { kind = TK_SHR; }
+    else if (ch == '+' && next == '=') { kind = TK_PLUSEQ; }
+    else if (ch == '-' && next == '=') { kind = TK_MINUSEQ; }
     else if (ch == '+' && next == '%') { kind = TK_PLUS_WRAP; }
     else if (ch == '-' && next == '%') { kind = TK_MINUS_WRAP; }
     else if (ch == '*' && next == '%') { kind = TK_STAR_WRAP; }
@@ -104,6 +124,10 @@ static TokKind single_char_token(uint8_t ch) {
         case '*': return TK_STAR;
         case '/': return TK_SLASH;
         case '%': return TK_PERCENT;
+        case '&': return TK_AMP;
+        case '|': return TK_PIPE;
+        case '^': return TK_CARET;
+        case '~': return TK_TILDE;
         default: return TK_EOF;
     }
 }
@@ -201,6 +225,64 @@ static bool lexer_scan_string(Lexer *lx) {
     return lexer_push(lx, tok);
 }
 
+static bool lexer_scan_char(Lexer *lx) {
+    assert(lx != NULL);
+    size_t start_index = lx->index;
+    uint32_t start_col = lx->col;
+    uint32_t start_line = lx->line;
+    lx->index += 1u;
+    lx->col += 1u;
+    if (lx->index >= lx->length_bytes || lx->source[lx->index] == '\'' ||
+        (uint8_t)lx->source[lx->index] < 0x20u) {
+        diag_add(lx->dl, "R001", start_line, start_col,
+                 "invalid character literal", "write a single ASCII char like 'a' or '\\n'");
+        return false;
+    }
+    int64_t val = 0;
+    if (lx->source[lx->index] == '\\') {
+        lx->index += 1u;
+        lx->col += 1u;
+        if (lx->index >= lx->length_bytes) {
+            diag_add(lx->dl, "R001", start_line, start_col,
+                     "unterminated escape in char literal", "close char literal with '\\''");
+            return false;
+        }
+        char ec = lx->source[lx->index];
+        if (ec == 'n') { val = 10; }
+        else if (ec == 'r') { val = 13; }
+        else if (ec == 't') { val = 9; }
+        else if (ec == '0') { val = 0; }
+        else if (ec == '\\') { val = 92; }
+        else if (ec == '\'') { val = 39; }
+        else if (ec == '"') { val = 34; }
+        else {
+            diag_add(lx->dl, "R001", start_line, start_col,
+                     "unsupported escape in char literal",
+                     "use \\n, \\r, \\t, \\0, \\\\, \\', or \\\"");
+            return false;
+        }
+        lx->index += 1u;
+        lx->col += 1u;
+    } else {
+        val = (int64_t)(uint8_t)lx->source[lx->index];
+        lx->index += 1u;
+        lx->col += 1u;
+    }
+    if (lx->index >= lx->length_bytes || lx->source[lx->index] != '\'') {
+        diag_add(lx->dl, "R001", start_line, start_col,
+                 "unterminated or multi-byte character literal",
+                 "enclose exactly one character in single quotes");
+        return false;
+    }
+    lx->index += 1u;
+    lx->col += 1u;
+    Token tok = {
+        TK_CHAR, lx->source + start_index, (uint32_t)(lx->index - start_index),
+        start_line, start_col, val
+    };
+    return lexer_push(lx, tok);
+}
+
 static bool lexer_is_illegal_comment(const Lexer *lx, uint8_t ch) {
     assert(lx != NULL);
     if (ch == '#') {
@@ -253,7 +335,7 @@ static bool lexer_step(Lexer *lx) {
                  "remove comment or use '//' line comments");
         return false;
     }
-    if (lexer_match_two(lx, ch)) {
+    if (lexer_match_multi(lx, ch)) {
         return lx->dl->count == 0;
     }
     TokKind single = single_char_token(ch);
@@ -265,6 +347,9 @@ static bool lexer_step(Lexer *lx) {
     }
     if (ch == '"') {
         return lexer_scan_string(lx);
+    }
+    if (ch == '\'') {
+        return lexer_scan_char(lx);
     }
     if (isdigit(ch)) {
         return lexer_scan_number(lx);

@@ -12,6 +12,28 @@ const StructDef *find_struct_def(const Program *prog, const char *name) {
     return NULL;
 }
 
+const EnumDef *find_enum_def(const Program *prog, const char *name) {
+    assert(prog != NULL);
+    assert(name != NULL);
+    for (uint32_t i = 0u; i < prog->enum_count; i++) {
+        if (strcmp(prog->enums[i].name, name) == 0) {
+            return &prog->enums[i];
+        }
+    }
+    return NULL;
+}
+
+const ConstDef *find_const_def(const Program *prog, const char *name) {
+    assert(prog != NULL);
+    assert(name != NULL);
+    for (uint32_t i = 0u; i < prog->const_count; i++) {
+        if (strcmp(prog->consts[i].name, name) == 0) {
+            return &prog->consts[i];
+        }
+    }
+    return NULL;
+}
+
 const FnDef *find_fn_def(const Program *prog, const char *mod_name, const char *name) {
     assert(prog != NULL);
     assert(name != NULL);
@@ -72,6 +94,19 @@ bool type_eq(const TypeRef *a, const TypeRef *b) {
     return true;
 }
 
+bool type_assignable(const TypeRef *got, const TypeRef *want) {
+    if (type_eq(got, want)) { return true; }
+    if (got == NULL || want == NULL) { return false; }
+    if (strcmp(got->name, "Slice") == 0 && strcmp(want->name, "Slice") == 0 &&
+        got->arg0 != NULL && strcmp(got->arg0->name, "static") == 0) {
+        return true;
+    }
+    if (strcmp(got->name, "Result") == 0 && strcmp(want->name, "Result") == 0) {
+        return type_assignable(got->arg0, want->arg0) && type_assignable(got->arg1, want->arg1);
+    }
+    return false;
+}
+
 TypeRef *type_make(RainArena *arena, const char *name, TypeRef *arg0, TypeRef *arg1) {
     assert(arena != NULL);
     assert(name != NULL);
@@ -93,6 +128,17 @@ bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
     if (strcmp(ty->name, "Result") == 0) {
         return type_is_linear(prog, ty->arg0, depth + 1u) ||
                type_is_linear(prog, ty->arg1, depth + 1u);
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (type_is_linear(prog, ed->variants[v].fields[f], depth + 1u)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd == NULL) { return false; }
@@ -122,6 +168,17 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
         return type_is_free(prog, ty->arg0, depth + 1u) &&
                type_is_free(prog, ty->arg1, depth + 1u);
     }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (!type_is_free(prog, ed->variants[v].fields[f], depth + 1u)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd == NULL) { return false; }
     bool free_kind = (sd->kind == SK_VALUE) || (sd->kind == SK_ARENA) ||
@@ -138,11 +195,24 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
 bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
-    if (strcmp(ty->name, "Slice") == 0) { return true; }
+    if (strcmp(ty->name, "Slice") == 0) {
+        return ty->arg0 == NULL || strcmp(ty->arg0->name, "static") != 0;
+    }
     if (strcmp(ty->name, "Handle") == 0) { return false; }
     if (strcmp(ty->name, "Result") == 0) {
         return type_has_ptr_view(prog, ty->arg0, depth + 1u) ||
                type_has_ptr_view(prog, ty->arg1, depth + 1u);
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (type_has_ptr_view(prog, ed->variants[v].fields[f], depth + 1u)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd == NULL) { return false; }
@@ -177,6 +247,7 @@ const char *type_extract_region(const Program *prog, const TypeRef *ty, uint32_t
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return NULL; }
     if (strcmp(ty->name, "Slice") == 0 && ty->arg0 != NULL) {
+        if (strcmp(ty->arg0->name, "static") == 0) { return NULL; }
         return ty->arg0->name;
     }
     if (strcmp(ty->name, "Handle") == 0 && ty->arg1 != NULL) {
