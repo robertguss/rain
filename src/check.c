@@ -1,44 +1,15 @@
-#include "rainc.h"
+#include "check_int.h"
 #include <stdio.h>
 #include <string.h>
 
-typedef struct {
-    char name[RAIN_IDENT_LEN_MAX];
-    TypeRef *type_ref;
-    uint32_t scope_depth;
-    char owner_region_param[RAIN_IDENT_LEN_MAX];
-    char borrows_owner[RAIN_IDENT_LEN_MAX];
-    bool is_mut;
-    bool is_linear;
-    bool is_free;
-    bool is_ptr_view;
-    bool is_arena_handle;
-    bool is_managed;
-    ParamMode param_mode;
-    bool is_param;
-    bool moved;
-    uint32_t moved_line;
-} VarBind;
+TypeRef TY_INT = {"Int", NULL, NULL};
+TypeRef TY_BOOL = {"Bool", NULL, NULL};
+TypeRef TY_UNIT = {"Unit", NULL, NULL};
+TypeRef TY_BYTES = {"Bytes", NULL, NULL};
+TypeRef TY_RES_INT = {"Result", &TY_INT, &TY_INT};
+TypeRef TY_RES_UNIT = {"Result", &TY_UNIT, &TY_INT};
 
-typedef struct {
-    VarBind items[RAIN_ENV_COUNT_MAX];
-    uint32_t count;
-} Env;
-
-typedef struct {
-    RainArena *arena;
-    Program *prog;
-    DiagList *dl;
-} Checker;
-
-static TypeRef TY_INT = {"Int", NULL, NULL};
-static TypeRef TY_BOOL = {"Bool", NULL, NULL};
-static TypeRef TY_UNIT = {"Unit", NULL, NULL};
-static TypeRef TY_BYTES = {"Bytes", NULL, NULL};
-static TypeRef TY_RES_INT = {"Result", &TY_INT, &TY_INT};
-static TypeRef TY_RES_UNIT = {"Result", &TY_UNIT, &TY_INT};
-
-static VarBind *env_find(Env *env, const char *name) {
+VarBind *env_find(Env *env, const char *name) {
     assert(env != NULL);
     assert(name != NULL);
     for (uint32_t index = env->count; index > 0u; index--) {
@@ -61,7 +32,7 @@ static void env_push(Checker *ck, Env *env, VarBind bind, uint32_t line) {
     }
 }
 
-static void owner_region_for_var(const VarBind *bind, char out[RAIN_IDENT_LEN_MAX]) {
+void owner_region_for_var(const VarBind *bind, char out[RAIN_IDENT_LEN_MAX]) {
     assert(bind != NULL);
     assert(out != NULL);
     if (bind->owner_region_param[0] != '\0') {
@@ -152,35 +123,12 @@ static const char *expr_root_var(const Expr *expr) {
     return NULL;
 }
 
-static bool lookup_math_builtin(const char *name, TypeRef **out_ret,
-                                uint32_t *out_arity, uint32_t *out_effs) {
-    assert(name != NULL);
-    if (strcmp(name, "print_int") == 0) {
-        *out_ret = &TY_UNIT;
-        *out_arity = 1u;
-        *out_effs = 0u;
-        return true;
+static bool is_foreign_linear(const Program *prog, const StructDef *sd) {
+    if (sd == NULL || sd->kind != SK_LINEAR) {
+        return false;
     }
-    if (strcmp(name, "div_checked") == 0 || strcmp(name, "div_floor") == 0 ||
-        strcmp(name, "div_ceil") == 0 || strcmp(name, "div_exact") == 0 ||
-        strcmp(name, "add_checked") == 0 || strcmp(name, "sub_checked") == 0 ||
-        strcmp(name, "mul_checked") == 0) {
-        *out_ret = &TY_RES_INT;
-        *out_arity = 2u;
-        *out_effs = 0u;
-        return true;
-    }
-    if (strcmp(name, "div_unchecked") == 0) {
-        *out_ret = &TY_INT;
-        *out_arity = 2u;
-        *out_effs = EFF_PANIC;
-        return true;
-    }
-    return false;
+    return sd->origin_module[0] != '\0' && strcmp(sd->origin_module, prog->module_name) != 0;
 }
-
-static TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
-                           uint32_t effs, ParamMode expect_mode);
 
 static TypeRef *check_expr_var(Checker *ck, Expr *e, Env *env, ParamMode expect_mode) {
     VarBind *bind = env_find(env, e->u.var_name);
@@ -326,6 +274,13 @@ static TypeRef *check_expr_struct_lit(Checker *ck, Expr *e, Env *env,
         diag_add(ck->dl, "R307", e->line, e->col, msg, "declare struct before constructing it");
         return &TY_UNIT;
     }
+    if (is_foreign_linear(ck->prog, sd)) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "cannot construct foreign linear struct '%s' outside '%s'",
+                 sd->name, sd->origin_module);
+        diag_add(ck->dl, "R403", e->line, e->col, msg,
+                 "call the defining module's public constructor");
+    }
     if (e->u.slit.init_count != sd->field_count) {
         diag_add(ck->dl, "R305", e->line, e->col, "struct literal field count mismatch",
                  "initialize every struct field exactly once");
@@ -424,323 +379,6 @@ static void check_call_alias(Checker *ck, ParamMode mode, const char *root_var, 
     }
 }
 
-static TypeRef *check_result_builtin(Checker *ck, Expr *e, Env *env,
-                                     TypeRef *ret_ty, uint32_t effs) {
-    if (strcmp(e->u.call.callee, "is_ok") == 0) {
-        if (e->u.call.arg_count != 1u) {
-            diag_add(ck->dl, "R309", e->line, e->col, "is_ok expects 1 Result argument",
-                     "pass a Result(T, E)");
-            return &TY_BOOL;
-        }
-        TypeRef *at = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
-        if (strcmp(at->name, "Result") != 0 || at->arg0 == NULL || at->arg1 == NULL) {
-            diag_add(ck->dl, "R303", e->line, e->col, "is_ok expects Result(T, E)",
-                     "pass a Result value");
-        }
-        return &TY_BOOL;
-    }
-    bool want_err = strcmp(e->u.call.callee, "unwrap_err_or") == 0;
-    if (e->u.call.arg_count != 2u) {
-        diag_add(ck->dl, "R309", e->line, e->col, "unwrap_or expects 2 arguments",
-                 "pass Result and fallback value");
-        return &TY_UNIT;
-    }
-    TypeRef *rt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_TAKE);
-    TypeRef *ft = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_TAKE);
-    if (strcmp(rt->name, "Result") != 0 || rt->arg0 == NULL || rt->arg1 == NULL) {
-        diag_add(ck->dl, "R303", e->line, e->col, "first argument must be Result(T, E)",
-                 "pass a Result value");
-        return ft;
-    }
-    if (type_is_linear(ck->prog, rt->arg0, 0u) || type_is_linear(ck->prog, rt->arg1, 0u)) {
-        diag_add(ck->dl, "R201", e->line, e->col, "cannot unwrap_or Result with linear payload",
-                 "use try or consume linear payload explicitly");
-    }
-    TypeRef *exp = want_err ? rt->arg1 : rt->arg0;
-    if (!type_eq(ft, exp)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "fallback type mismatches Result payload",
-                 "pass a matching fallback value");
-    }
-    return exp;
-}
-
-static TypeRef *check_bytes_builtin(Checker *ck, Expr *e, Env *env,
-                                    TypeRef *ret_ty, uint32_t effs) {
-    const char *name = e->u.call.callee;
-    if (strcmp(name, "bytes_len") == 0 || strcmp(name, "bytes_print") == 0) {
-        if (e->u.call.arg_count != 1u) {
-            diag_add(ck->dl, "R309", e->line, e->col, "expected 1 Bytes argument", "pass read buf");
-            return strcmp(name, "bytes_len") == 0 ? &TY_INT : &TY_UNIT;
-        }
-        TypeRef *at = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
-        if (!type_eq(at, &TY_BYTES)) {
-            diag_add(ck->dl, "R303", e->line, e->col, "expected Bytes argument", "pass Bytes");
-        }
-        return strcmp(name, "bytes_len") == 0 ? &TY_INT : &TY_UNIT;
-    }
-    if (strcmp(name, "bytes_push_byte") == 0) {
-        if (e->u.call.arg_count != 2u) {
-            diag_add(ck->dl, "R309", e->line, e->col, "bytes_push_byte expects 2 args",
-                     "pass (inout buf, byte)");
-            return &TY_RES_UNIT;
-        }
-        if (e->u.call.args[0].expr->kind != EX_VAR) {
-            diag_add(ck->dl, "R302", e->line, e->col, "inout argument must be mutable var",
-                     "bind Bytes to a var");
-        }
-        TypeRef *bty = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_INOUT);
-        TypeRef *vty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
-        if (!type_eq(bty, &TY_BYTES) || !type_eq(vty, &TY_INT)) {
-            diag_add(ck->dl, "R303", e->line, e->col, "bytes_push_byte expects (Bytes, Int)",
-                     "check argument types");
-        }
-        return &TY_RES_UNIT;
-    }
-    if (e->u.call.arg_count != 3u) {
-        diag_add(ck->dl, "R309", e->line, e->col, "bytes_slice expects 3 arguments",
-                 "pass (read buf, start, len)");
-        return type_make(ck->arena, "Result",
-                         type_make(ck->arena, "Slice", type_make(ck->arena, "r", NULL, NULL), NULL),
-                         &TY_INT);
-    }
-    TypeRef *bty = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
-    TypeRef *sty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
-    TypeRef *lty = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs, MODE_READ);
-    if (!type_eq(bty, &TY_BYTES) || !type_eq(sty, &TY_INT) || !type_eq(lty, &TY_INT)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "bytes_slice expects (Bytes, Int, Int)",
-                 "check argument types");
-    }
-    char reg[RAIN_IDENT_LEN_MAX] = "@tmp";
-    if (e->u.call.args[0].expr->kind != EX_VAR) {
-        diag_add(ck->dl, "R101", e->line, e->col, "cannot slice temporary Bytes expression",
-                 "bind Bytes to a local variable first");
-    } else {
-        VarBind *vb = env_find(env, e->u.call.args[0].expr->u.var_name);
-        if (vb != NULL) {
-            owner_region_for_var(vb, reg);
-        }
-    }
-    TypeRef *slice_ty = type_make(ck->arena, "Slice", type_make(ck->arena, reg, NULL, NULL), NULL);
-    return type_make(ck->arena, "Result", slice_ty, &TY_INT);
-}
-
-static TypeRef *check_slice_builtin(Checker *ck, Expr *e, Env *env,
-                                    TypeRef *ret_ty, uint32_t effs) {
-    const char *name = e->u.call.callee;
-    if (strcmp(name, "slice_len") == 0 || strcmp(name, "slice_print") == 0) {
-        if (e->u.call.arg_count != 1u) {
-            diag_add(ck->dl, "R309", e->line, e->col, "expected 1 Slice argument", "pass Slice");
-            return strcmp(name, "slice_len") == 0 ? &TY_INT : &TY_UNIT;
-        }
-        TypeRef *at = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
-        if (strcmp(at->name, "Slice") != 0) {
-            diag_add(ck->dl, "R303", e->line, e->col, "expected Slice argument", "pass Slice(r)");
-        }
-        return strcmp(name, "slice_len") == 0 ? &TY_INT : &TY_UNIT;
-    }
-    if (strcmp(name, "slice_byte_at") == 0) {
-        if (e->u.call.arg_count != 2u) {
-            diag_add(ck->dl, "R309", e->line, e->col, "slice_byte_at expects 2 arguments",
-                     "pass (slice, index)");
-            return &TY_RES_INT;
-        }
-        TypeRef *st = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
-        TypeRef *it = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
-        if (strcmp(st->name, "Slice") != 0 || !type_eq(it, &TY_INT)) {
-            diag_add(ck->dl, "R303", e->line, e->col, "slice_byte_at expects (Slice, Int)",
-                     "check argument types");
-        }
-        return &TY_RES_INT;
-    }
-    if (e->u.call.arg_count != 2u) {
-        diag_add(ck->dl, "R309", e->line, e->col, "slice_eq expects 2 Slice arguments",
-                 "pass two slices");
-        return &TY_BOOL;
-    }
-    TypeRef *a = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
-    TypeRef *b = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
-    if (strcmp(a->name, "Slice") != 0 || strcmp(b->name, "Slice") != 0) {
-        diag_add(ck->dl, "R303", e->line, e->col, "slice_eq expects (Slice, Slice)",
-                 "pass two slices");
-    }
-    return &TY_BOOL;
-}
-
-static bool extract_arena_arg(Checker *ck, Expr *arg_expr, Env *env, TypeRef *ret_ty,
-                              uint32_t effs, ParamMode mode, TypeRef **out_elem,
-                              char out_reg[RAIN_IDENT_LEN_MAX]) {
-    if (mode == MODE_INOUT && arg_expr->kind != EX_VAR) {
-        diag_add(ck->dl, "R302", arg_expr->line, arg_expr->col,
-                 "inout arena argument must be mutable variable", "declare arena with var");
-    }
-    TypeRef *aty = check_expr(ck, arg_expr, env, ret_ty, effs, mode);
-    if (strcmp(aty->name, "Arena") != 0 || aty->arg0 == NULL) {
-        diag_add(ck->dl, "R303", arg_expr->line, arg_expr->col, "expected Arena(T) argument",
-                 "pass an Arena(T) variable");
-        *out_elem = &TY_INT;
-        strncpy(out_reg, "@err", RAIN_IDENT_LEN_MAX - 1u);
-        return false;
-    }
-    *out_elem = aty->arg0;
-    if (arg_expr->kind == EX_VAR) {
-        VarBind *vb = env_find(env, arg_expr->u.var_name);
-        if (vb != NULL) {
-            owner_region_for_var(vb, out_reg);
-            return true;
-        }
-    }
-    strncpy(out_reg, "@tmp", RAIN_IDENT_LEN_MAX - 1u);
-    return true;
-}
-
-static void check_handle_matches_arena(Checker *ck, const TypeRef *hty, const TypeRef *elem_ty,
-                                       const char *arena_reg, uint32_t line, uint32_t col) {
-    if (strcmp(hty->name, "Handle") != 0 || hty->arg0 == NULL || hty->arg1 == NULL) {
-        diag_add(ck->dl, "R303", line, col, "expected Handle(T, r) argument",
-                 "pass an arena Handle");
-        return;
-    }
-    if (!type_eq(hty->arg0, elem_ty)) {
-        diag_add(ck->dl, "R303", line, col, "handle element type does not match arena element type",
-                 "use Handle matching Arena(T)");
-        return;
-    }
-    if (strcmp(hty->arg1->name, arena_reg) != 0) {
-        char msg[200];
-        snprintf(msg, sizeof(msg),
-                 "cross-arena handle misuse: handle belongs to '%s', not '%s'",
-                 hty->arg1->name, arena_reg);
-        diag_add(ck->dl, "R109", line, col, msg,
-                 "use a Handle allocated from this exact Arena");
-    }
-}
-
-static TypeRef *check_arena_ops_basic(Checker *ck, Expr *e, Env *env,
-                                      TypeRef *ret_ty, uint32_t effs) {
-    const char *name = e->u.call.callee;
-    if (strcmp(name, "arena_new") == 0) {
-        if (e->u.call.arg_count != 2u || e->u.call.args[0].expr->kind != EX_TYPE_ARG) {
-            diag_add(ck->dl, "R309", e->line, e->col, "arena_new expects (TypeName, cap)",
-                     "call arena_new(Node, 64)");
-            return &TY_RES_INT;
-        }
-        const char *tname = e->u.call.args[0].expr->u.type_arg_name;
-        e->u.call.args[0].expr->resolved_type = type_make(ck->arena, tname, NULL, NULL);
-        TypeRef *cap_ty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
-        if (!type_eq(cap_ty, &TY_INT)) {
-            diag_add(ck->dl, "R303", e->line, e->col, "arena_new capacity must be Int",
-                     "pass an Int capacity");
-        }
-        TypeRef *elem = type_make(ck->arena, tname, NULL, NULL);
-        TypeRef *arena_ty = type_make(ck->arena, "Arena", elem, NULL);
-        return type_make(ck->arena, "Result", arena_ty, &TY_INT);
-    }
-    if (strcmp(name, "arena_free") == 0) {
-        if (e->u.call.arg_count != 1u) {
-            diag_add(ck->dl, "R309", e->line, e->col, "arena_free expects 1 Arena", "pass take a");
-            return &TY_UNIT;
-        }
-        TypeRef *elem = NULL;
-        char areg[RAIN_IDENT_LEN_MAX];
-        (void)extract_arena_arg(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_TAKE,
-                                &elem, areg);
-        return &TY_UNIT;
-    }
-    if (strcmp(name, "arena_len") == 0) {
-        if (e->u.call.arg_count != 1u) {
-            diag_add(ck->dl, "R309", e->line, e->col, "arena_len expects 1 Arena", "pass read a");
-            return &TY_INT;
-        }
-        TypeRef *elem = NULL;
-        char areg[RAIN_IDENT_LEN_MAX];
-        (void)extract_arena_arg(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ,
-                                &elem, areg);
-        return &TY_INT;
-    }
-    if (e->u.call.arg_count != 1u) {
-        diag_add(ck->dl, "R309", e->line, e->col, "handle_id expects 1 Handle", "pass Handle");
-        return &TY_INT;
-    }
-    TypeRef *ht = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
-    if (strcmp(ht->name, "Handle") != 0) {
-        diag_add(ck->dl, "R303", e->line, e->col, "handle_id expects Handle(T, r)", "pass Handle");
-    }
-    return &TY_INT;
-}
-
-static TypeRef *check_arena_builtin(Checker *ck, Expr *e, Env *env,
-                                    TypeRef *ret_ty, uint32_t effs) {
-    const char *name = e->u.call.callee;
-    if (strcmp(name, "arena_new") == 0 || strcmp(name, "arena_free") == 0 ||
-        strcmp(name, "arena_len") == 0 || strcmp(name, "handle_id") == 0) {
-        return check_arena_ops_basic(ck, e, env, ret_ty, effs);
-    }
-    TypeRef *elem = &TY_INT;
-    char areg[RAIN_IDENT_LEN_MAX];
-    if (strcmp(name, "arena_push") == 0) {
-        if (e->u.call.arg_count != 2u) {
-            diag_add(ck->dl, "R309", e->line, e->col, "arena_push expects (inout a, val)",
-                     "pass arena and element");
-            return &TY_RES_INT;
-        }
-        (void)extract_arena_arg(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_INOUT,
-                                &elem, areg);
-        TypeRef *vty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_TAKE);
-        if (!type_eq(vty, elem)) {
-            diag_add(ck->dl, "R303", e->line, e->col, "arena_push element type mismatch",
-                     "match Arena(T) element type");
-        }
-        TypeRef *hty = type_make(ck->arena, "Handle", elem, type_make(ck->arena, areg, NULL, NULL));
-        return type_make(ck->arena, "Result", hty, &TY_INT);
-    }
-    if (strcmp(name, "arena_get") == 0 || strcmp(name, "arena_remove") == 0) {
-        ParamMode amode = (strcmp(name, "arena_get") == 0) ? MODE_READ : MODE_INOUT;
-        if (e->u.call.arg_count != 2u) {
-            diag_add(ck->dl, "R309", e->line, e->col, "expected (arena, handle)", "pass 2 args");
-            return &TY_RES_INT;
-        }
-        (void)extract_arena_arg(ck, e->u.call.args[0].expr, env, ret_ty, effs, amode, &elem, areg);
-        TypeRef *hty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
-        check_handle_matches_arena(ck, hty, elem, areg, e->line, e->col);
-        return (amode == MODE_READ) ? type_make(ck->arena, "Result", elem, &TY_INT) : &TY_RES_UNIT;
-    }
-    if (e->u.call.arg_count != 3u) {
-        diag_add(ck->dl, "R309", e->line, e->col, "arena_set expects (inout a, h, val)",
-                 "pass 3 args");
-        return &TY_RES_UNIT;
-    }
-    (void)extract_arena_arg(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_INOUT, &elem, areg);
-    TypeRef *hty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
-    check_handle_matches_arena(ck, hty, elem, areg, e->line, e->col);
-    TypeRef *vty = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs, MODE_TAKE);
-    if (!type_eq(vty, elem)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "arena_set element type mismatch",
-                 "match Arena(T) element type");
-    }
-    return &TY_RES_UNIT;
-}
-
-static TypeRef *check_math_builtin(Checker *ck, Expr *e, Env *env,
-                                   TypeRef *ret_ty, uint32_t effs,
-                                   TypeRef *bret, uint32_t barity, uint32_t beffs) {
-    if ((beffs & ~effs) != 0u) {
-        diag_add(ck->dl, "R501", e->line, e->col, "builtin requires unhandled 'Panic' effect",
-                 "use checked alternative (e.g. div_checked) or add 'with Panic'");
-    }
-    if (e->u.call.arg_count != barity) {
-        diag_add(ck->dl, "R309", e->line, e->col, "wrong argument count for builtin",
-                 "check builtin arity");
-    }
-    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
-        TypeRef *at = check_expr(ck, e->u.call.args[i].expr, env, ret_ty, effs, MODE_READ);
-        if (!type_eq(at, &TY_INT)) {
-            diag_add(ck->dl, "R303", e->u.call.args[i].line, 1u, "builtin expects Int",
-                     "pass an Int");
-        }
-    }
-    return bret;
-}
-
 static bool bind_user_call_region(Checker *ck, const FnDef *fn, const ParamDef *pd,
                                   const CallArg *arg, const TypeRef *at, Env *env,
                                   RegionMap *rmap) {
@@ -825,42 +463,34 @@ static TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env,
 }
 
 static TypeRef *check_expr_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
-    const char *c = e->u.call.callee;
-    if (strcmp(c, "is_ok") == 0 || strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) {
-        return check_result_builtin(ck, e, env, ret_ty, effs);
+    TypeRef *builtin_ret = NULL;
+    if (check_builtin_call(ck, e, env, ret_ty, effs, &builtin_ret)) {
+        return builtin_ret;
     }
-    if (strcmp(c, "bytes_len") == 0 || strcmp(c, "bytes_print") == 0 ||
-        strcmp(c, "bytes_push_byte") == 0 || strcmp(c, "bytes_slice") == 0) {
-        return check_bytes_builtin(ck, e, env, ret_ty, effs);
+    if (e->u.call.callee_mod[0] != '\0' && !program_has_import(ck->prog, e->u.call.callee_mod)) {
+        char msg[180];
+        snprintf(msg, sizeof(msg), "module '%s' is not imported", e->u.call.callee_mod);
+        diag_add(ck->dl, "R401", e->line, e->col, msg, "add 'import ModuleName' at top of file");
+        return &TY_UNIT;
     }
-    if (strcmp(c, "slice_len") == 0 || strcmp(c, "slice_print") == 0 ||
-        strcmp(c, "slice_byte_at") == 0 || strcmp(c, "slice_eq") == 0) {
-        return check_slice_builtin(ck, e, env, ret_ty, effs);
-    }
-    if (strcmp(c, "arena_new") == 0 || strcmp(c, "arena_free") == 0 ||
-        strcmp(c, "arena_len") == 0 || strcmp(c, "arena_push") == 0 ||
-        strcmp(c, "arena_get") == 0 || strcmp(c, "arena_set") == 0 ||
-        strcmp(c, "arena_remove") == 0 || strcmp(c, "handle_id") == 0) {
-        return check_arena_builtin(ck, e, env, ret_ty, effs);
-    }
-    TypeRef *bret = NULL;
-    uint32_t barity = 0u;
-    uint32_t beffs = 0u;
-    if (lookup_math_builtin(c, &bret, &barity, &beffs)) {
-        return check_math_builtin(ck, e, env, ret_ty, effs, bret, barity, beffs);
-    }
-    const FnDef *fn = find_fn_def(ck->prog, c);
+    const FnDef *fn = find_fn_def(ck->prog, e->u.call.callee_mod, e->u.call.callee);
     if (fn == NULL) {
-        char msg[160];
-        snprintf(msg, sizeof(msg), "unknown function '%s'", c);
-        diag_add(ck->dl, "R308", e->line, e->col, msg, "declare fn or extern fn before calling");
+        char msg[180];
+        if (e->u.call.callee_mod[0] != '\0') {
+            snprintf(msg, sizeof(msg), "unknown or private function '%s.%s'",
+                     e->u.call.callee_mod, e->u.call.callee);
+            diag_add(ck->dl, "R402", e->line, e->col, msg, "mark function 'pub fn' in module");
+        } else {
+            snprintf(msg, sizeof(msg), "unknown function '%s'", e->u.call.callee);
+            diag_add(ck->dl, "R308", e->line, e->col, msg, "declare fn or extern fn first");
+        }
         return &TY_UNIT;
     }
     return check_user_call(ck, e, fn, env, ret_ty, effs);
 }
 
-static TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
-                           uint32_t effs, ParamMode expect_mode) {
+TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                    uint32_t effs, ParamMode expect_mode) {
     assert(ck != NULL);
     assert(e != NULL);
     assert(env != NULL);
@@ -933,6 +563,13 @@ static void check_stmt_unpack(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         diag_add(ck->dl, "R307", st->line, st->col, "unknown struct in destructuring let",
                  "check struct name");
         return;
+    }
+    if (is_foreign_linear(ck->prog, sd)) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "cannot destructure foreign linear struct '%s' outside '%s'",
+                 sd->name, sd->origin_module);
+        diag_add(ck->dl, "R403", st->line, st->col, msg,
+                 "consume via defining module's public destructor");
     }
     if (strcmp(t->name, sd->name) != 0) {
         diag_add(ck->dl, "R303", st->line, st->col, "destructuring struct type mismatch",
@@ -1030,10 +667,11 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         diag_add(ck->dl, "R204", st->line, st->col, "close must consume the with-bound variable",
                  "pass the with-bound variable to close");
     }
-    bool is_arena_free = (strcmp(st->u.with_st.close_fn, "arena_free") == 0) &&
+    bool is_arena_free = (st->u.with_st.close_mod[0] == '\0') &&
+                         (strcmp(st->u.with_st.close_fn, "arena_free") == 0) &&
                          (strcmp(t->name, "Arena") == 0);
     if (!is_arena_free) {
-        const FnDef *cfn = find_fn_def(ck->prog, st->u.with_st.close_fn);
+        const FnDef *cfn = find_fn_def(ck->prog, st->u.with_st.close_mod, st->u.with_st.close_fn);
         bool valid = cfn != NULL && cfn->param_count == 1u &&
                      cfn->params[0].mode == MODE_TAKE && type_eq(cfn->params[0].type_ref, t);
         if (!valid) {
@@ -1257,6 +895,15 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
                          "non-Unit function may exit without returning a value",
                          "add an explicit return statement on all paths");
             }
+        }
+    }
+    for (uint32_t t = 0u; t < prog->test_count; t++) {
+        Env env;
+        env.count = 0u;
+        bool ret = check_block(&ck, prog->tests[t].body, prog->tests[t].body_count,
+                               &env, &TY_RES_UNIT, 0u, 1u);
+        if (!ret) {
+            check_unconsumed_from(&ck, &env, 0u, prog->tests[t].line, "test block exit");
         }
     }
 }

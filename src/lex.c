@@ -12,14 +12,14 @@ static const KwMap KEYWORD_TABLE[] = {
     {"module", TK_MODULE},   {"import", TK_IMPORT}, {"pub", TK_PUB},
     {"value", TK_VALUE},     {"linear", TK_LINEAR}, {"arena", TK_ARENA},
     {"struct", TK_STRUCT},   {"extern", TK_EXTERN}, {"fn", TK_FN},
-    {"let", TK_LET},         {"var", TK_VAR},       {"if", TK_IF},
-    {"else", TK_ELSE},       {"while", TK_WHILE},   {"return", TK_RETURN},
-    {"try", TK_TRY},         {"with", TK_WITH},     {"close", TK_CLOSE},
-    {"when", TK_WHEN},       {"handle", TK_HANDLE}, {"scope", TK_SCOPE},
-    {"spawn", TK_SPAWN},     {"read", TK_READ},     {"inout", TK_INOUT},
-    {"take", TK_TAKE},       {"ok", TK_OK},         {"err", TK_ERR},
-    {"true", TK_TRUE},       {"false", TK_FALSE},   {"and", TK_AND},
-    {"or", TK_OR},           {"not", TK_NOT},
+    {"test", TK_TEST},       {"let", TK_LET},       {"var", TK_VAR},
+    {"if", TK_IF},           {"else", TK_ELSE},     {"while", TK_WHILE},
+    {"return", TK_RETURN},   {"try", TK_TRY},       {"with", TK_WITH},
+    {"close", TK_CLOSE},     {"when", TK_WHEN},     {"handle", TK_HANDLE},
+    {"scope", TK_SCOPE},     {"spawn", TK_SPAWN},   {"read", TK_READ},
+    {"inout", TK_INOUT},     {"take", TK_TAKE},     {"ok", TK_OK},
+    {"err", TK_ERR},         {"true", TK_TRUE},     {"false", TK_FALSE},
+    {"and", TK_AND},         {"or", TK_OR},         {"not", TK_NOT},
 };
 
 typedef struct {

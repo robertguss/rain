@@ -198,6 +198,33 @@ static Expr *parse_struct_lit(Parser *p, Token struct_tok) {
     return expr;
 }
 
+static Expr *parse_upper_primary(Parser *p, Token tok, bool allow_slit) {
+    if (allow_slit && peek(p, 1u).kind == TK_LBRACE) {
+        (void)advance_tok(p);
+        return parse_struct_lit(p, tok);
+    }
+    Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    expr->line = tok.line;
+    expr->col = tok.col;
+    if (peek(p, 1u).kind == TK_DOT && peek(p, 2u).kind == TK_LOWER &&
+        peek(p, 3u).kind == TK_LPAREN) {
+        (void)advance_tok(p);
+        (void)advance_tok(p);
+        Token fn_tok = advance_tok(p);
+        (void)advance_tok(p);
+        expr->kind = EX_CALL;
+        copy_ident(expr->u.call.callee_mod, tok);
+        copy_ident(expr->u.call.callee, fn_tok);
+        expr->u.call.args = parse_call_args(p, &expr->u.call.arg_count);
+        (void)expect_tok(p, TK_RPAREN, "')'");
+        return expr;
+    }
+    (void)advance_tok(p);
+    expr->kind = EX_TYPE_ARG;
+    copy_ident(expr->u.type_arg_name, tok);
+    return expr;
+}
+
 static Expr *parse_primary(Parser *p, bool allow_slit) {
     assert(p != NULL);
     Token tok = peek(p, 0u);
@@ -207,9 +234,8 @@ static Expr *parse_primary(Parser *p, bool allow_slit) {
         (void)expect_tok(p, TK_RPAREN, "')'");
         return inner;
     }
-    if (tok.kind == TK_UPPER && allow_slit && peek(p, 1u).kind == TK_LBRACE) {
-        (void)advance_tok(p);
-        return parse_struct_lit(p, tok);
+    if (tok.kind == TK_UPPER) {
+        return parse_upper_primary(p, tok, allow_slit);
     }
     Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
     expr->line = tok.line;
@@ -225,12 +251,6 @@ static Expr *parse_primary(Parser *p, bool allow_slit) {
         expr->kind = EX_STR;
         expr->u.str_lit.bytes = tok.start;
         expr->u.str_lit.length = tok.length;
-        return expr;
-    }
-    if (tok.kind == TK_UPPER) {
-        (void)advance_tok(p);
-        expr->kind = EX_TYPE_ARG;
-        copy_ident(expr->u.type_arg_name, tok);
         return expr;
     }
     if (tok.kind == TK_TRUE || tok.kind == TK_FALSE) {
@@ -454,6 +474,10 @@ static Stmt *parse_with_stmt(Parser *p, Stmt *st) {
     st->u.with_st.init = parse_expr(p, false);
     st->u.with_st.body = parse_block(p, &st->u.with_st.body_count);
     (void)expect_tok(p, TK_CLOSE, "'close'");
+    if (peek(p, 0u).kind == TK_UPPER && peek(p, 1u).kind == TK_DOT) {
+        copy_ident(st->u.with_st.close_mod, advance_tok(p));
+        (void)advance_tok(p);
+    }
     Token cfn = expect_tok(p, TK_LOWER, "close function");
     copy_ident(st->u.with_st.close_fn, cfn);
     (void)expect_tok(p, TK_LPAREN, "'('");
@@ -500,6 +524,12 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
         return st;
     }
     if (tok.kind == TK_LOWER && peek(p, 1u).kind == TK_LPAREN) {
+        st->kind = ST_CALL;
+        st->u.call_st.call_expr = parse_primary(p, true);
+        return st;
+    }
+    if (tok.kind == TK_UPPER && peek(p, 1u).kind == TK_DOT &&
+        peek(p, 2u).kind == TK_LOWER && peek(p, 3u).kind == TK_LPAREN) {
         st->kind = ST_CALL;
         st->u.call_st.call_expr = parse_primary(p, true);
         return st;
@@ -607,9 +637,11 @@ static uint32_t parse_opt_region_params(Parser *p,
     return count;
 }
 
-static StructDef parse_struct_decl(Parser *p) {
+static StructDef parse_struct_decl(Parser *p, bool is_pub, const char *mod_name) {
     StructDef sd;
     memset(&sd, 0, sizeof(sd));
+    sd.is_pub = is_pub;
+    strncpy(sd.origin_module, mod_name, RAIN_IDENT_LEN_MAX - 1u);
     if (match_tok(p, TK_VALUE)) { sd.kind = SK_VALUE; }
     else if (match_tok(p, TK_LINEAR)) { sd.kind = SK_LINEAR; }
     else if (match_tok(p, TK_ARENA)) { sd.kind = SK_ARENA; }
@@ -695,9 +727,11 @@ static ParamDef *parse_fn_params(Parser *p, uint32_t *out_count) {
     return params;
 }
 
-static FnDef parse_fn_decl(Parser *p) {
+static FnDef parse_fn_decl(Parser *p, bool is_pub, const char *mod_name) {
     FnDef fd;
     memset(&fd, 0, sizeof(fd));
+    fd.is_pub = is_pub;
+    strncpy(fd.origin_module, mod_name, RAIN_IDENT_LEN_MAX - 1u);
     fd.is_extern = match_tok(p, TK_EXTERN);
     (void)expect_tok(p, TK_FN, "'fn'");
     Token fn_tok = expect_tok(p, TK_LOWER, "function name");
@@ -723,6 +757,66 @@ static FnDef parse_fn_decl(Parser *p) {
     return fd;
 }
 
+static TestDef parse_test_decl(Parser *p) {
+    TestDef td;
+    memset(&td, 0, sizeof(td));
+    Token kw = expect_tok(p, TK_TEST, "'test'");
+    Token name_tok = expect_tok(p, TK_STR, "test name string");
+    copy_ident(td.name, name_tok);
+    td.line = kw.line;
+    td.body = parse_block(p, &td.body_count);
+    return td;
+}
+
+static void parse_decls(Parser *p, Program *prog) {
+    StructDef structs_buf[RAIN_DECL_COUNT_MAX];
+    FnDef fns_buf[RAIN_DECL_COUNT_MAX];
+    TestDef tests_buf[RAIN_TEST_COUNT_MAX];
+    while (peek(p, 0u).kind != TK_EOF && !p->failed) {
+        bool is_pub = match_tok(p, TK_PUB);
+        Token tok = peek(p, 0u);
+        if (tok.kind == TK_VALUE || tok.kind == TK_LINEAR ||
+            tok.kind == TK_ARENA || tok.kind == TK_STRUCT) {
+            if (prog->struct_count >= RAIN_DECL_COUNT_MAX) {
+                diag_add(p->dl, "R003", tok.line, tok.col, "too many structs", "split module");
+                break;
+            }
+            structs_buf[prog->struct_count++] = parse_struct_decl(p, is_pub, prog->module_name);
+        } else if (tok.kind == TK_EXTERN || tok.kind == TK_FN) {
+            if (prog->fn_count >= RAIN_DECL_COUNT_MAX) {
+                diag_add(p->dl, "R003", tok.line, tok.col, "too many functions", "split module");
+                break;
+            }
+            fns_buf[prog->fn_count++] = parse_fn_decl(p, is_pub, prog->module_name);
+        } else if (tok.kind == TK_TEST && !is_pub) {
+            if (prog->test_count >= RAIN_TEST_COUNT_MAX) {
+                diag_add(p->dl, "R003", tok.line, tok.col, "too many tests", "split module");
+                break;
+            }
+            tests_buf[prog->test_count++] = parse_test_decl(p);
+        } else {
+            diag_add(p->dl, "R002", tok.line, tok.col, "unexpected top-level declaration",
+                     "expected struct, fn, extern fn, or test");
+            break;
+        }
+    }
+    if (prog->struct_count > 0u) {
+        size_t bytes = sizeof(StructDef) * (size_t)prog->struct_count;
+        prog->structs = (StructDef *)arena_alloc(p->arena, bytes);
+        memcpy(prog->structs, structs_buf, bytes);
+    }
+    if (prog->fn_count > 0u) {
+        size_t bytes = sizeof(FnDef) * (size_t)prog->fn_count;
+        prog->fns = (FnDef *)arena_alloc(p->arena, bytes);
+        memcpy(prog->fns, fns_buf, bytes);
+    }
+    if (prog->test_count > 0u) {
+        size_t bytes = sizeof(TestDef) * (size_t)prog->test_count;
+        prog->tests = (TestDef *)arena_alloc(p->arena, bytes);
+        memcpy(prog->tests, tests_buf, bytes);
+    }
+}
+
 Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_count, DiagList *dl) {
     assert(arena != NULL);
     assert(tokens != NULL);
@@ -734,44 +828,59 @@ Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_coun
         copy_ident(prog->module_name, expect_tok(&p, TK_UPPER, "module name"));
     }
     while (match_tok(&p, TK_IMPORT) && !p.failed) {
-        (void)expect_tok(&p, TK_UPPER, "import name");
-    }
-    StructDef structs_buf[RAIN_DECL_COUNT_MAX];
-    FnDef fns_buf[RAIN_DECL_COUNT_MAX];
-    while (peek(&p, 0u).kind != TK_EOF && !p.failed) {
-        (void)match_tok(&p, TK_PUB);
-        Token tok = peek(&p, 0u);
-        if (tok.kind == TK_VALUE || tok.kind == TK_LINEAR ||
-            tok.kind == TK_ARENA || tok.kind == TK_STRUCT) {
-            if (prog->struct_count >= RAIN_DECL_COUNT_MAX) {
-                diag_add(dl, "R003", tok.line, tok.col, "too many structs", "split module");
-                break;
-            }
-            structs_buf[prog->struct_count] = parse_struct_decl(&p);
-            prog->struct_count += 1u;
-        } else if (tok.kind == TK_EXTERN || tok.kind == TK_FN) {
-            if (prog->fn_count >= RAIN_DECL_COUNT_MAX) {
-                diag_add(dl, "R003", tok.line, tok.col, "too many functions", "split module");
-                break;
-            }
-            fns_buf[prog->fn_count] = parse_fn_decl(&p);
-            prog->fn_count += 1u;
-        } else {
-            diag_add(dl, "R002", tok.line, tok.col, "unexpected top-level declaration",
-                     "expected struct, value struct, linear struct, fn, or extern fn");
-            break;
+        Token imp = expect_tok(&p, TK_UPPER, "import name");
+        if (prog->import_count < RAIN_IMPORT_COUNT_MAX) {
+            copy_ident(prog->imports[prog->import_count], imp);
+            prog->import_count += 1u;
         }
     }
-    if (prog->struct_count > 0u) {
-        size_t bytes = sizeof(StructDef) * (size_t)prog->struct_count;
-        prog->structs = (StructDef *)arena_alloc(arena, bytes);
-        memcpy(prog->structs, structs_buf, bytes);
-    }
-    if (prog->fn_count > 0u) {
-        size_t bytes = sizeof(FnDef) * (size_t)prog->fn_count;
-        prog->fns = (FnDef *)arena_alloc(arena, bytes);
-        memcpy(prog->fns, fns_buf, bytes);
-    }
+    parse_decls(&p, prog);
     assert(p.depth == 0u);
     return prog;
+}
+
+void merge_imported_iface(RainArena *arena, Program *prog, const Program *iface, DiagList *dl) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    assert(iface != NULL);
+    assert(dl != NULL);
+    uint32_t new_sc = prog->struct_count + iface->struct_count;
+    if (new_sc > RAIN_DECL_COUNT_MAX) {
+        diag_add(dl, "R003", 1u, 1u, "too many structs across imports", "reduce imported types");
+        return;
+    }
+    if (iface->struct_count > 0u) {
+        StructDef *merged = (StructDef *)arena_alloc(arena, sizeof(StructDef) * (size_t)new_sc);
+        if (prog->struct_count > 0u) {
+            memcpy(merged, prog->structs, sizeof(StructDef) * (size_t)prog->struct_count);
+        }
+        for (uint32_t i = 0u; i < iface->struct_count; i++) {
+            StructDef sd = iface->structs[i];
+            strncpy(sd.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
+            sd.is_pub = true;
+            merged[prog->struct_count + i] = sd;
+        }
+        prog->structs = merged;
+        prog->struct_count = new_sc;
+    }
+    uint32_t new_fc = prog->fn_count + iface->fn_count;
+    if (new_fc > RAIN_DECL_COUNT_MAX) {
+        diag_add(dl, "R003", 1u, 1u, "too many functions across imports", "reduce imports");
+        return;
+    }
+    if (iface->fn_count > 0u) {
+        FnDef *merged = (FnDef *)arena_alloc(arena, sizeof(FnDef) * (size_t)new_fc);
+        if (prog->fn_count > 0u) {
+            memcpy(merged, prog->fns, sizeof(FnDef) * (size_t)prog->fn_count);
+        }
+        for (uint32_t i = 0u; i < iface->fn_count; i++) {
+            FnDef fd = iface->fns[i];
+            strncpy(fd.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
+            fd.is_pub = true;
+            fd.is_extern = true;
+            merged[prog->fn_count + i] = fd;
+        }
+        prog->fns = merged;
+        prog->fn_count = new_fc;
+    }
 }

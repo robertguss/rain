@@ -33,7 +33,7 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
 - [x] **M2.1 — Inferred Regions, `Bytes`/`Slice(r)`, `Arena(T)`/`Handle(T, r)` & Explicit Math:**
   - Call-site-inferred lexical regions (`[r]`, `read[r]`, `inout[r]`), interior pointer views (`Bytes`, `Slice(r)`, region-parameterized structs `struct View[r]`) blocking owner mutation/move while live, and arena handles (`Arena(T)`, `Handle(T, r)`) permitting `inout` arena mutation while statically blocking `take`, escape, and cross-arena `R109` misuse.
   - Native C17 runtime lowering for `Bytes`, `Slice(r)`, `Arena(T)` (bounded bump/slab with generation safety), `Handle(T, r)`, plus explicit division intent (`div_floor`, `div_ceil`, `div_exact`).
-- [ ] **M2.2 — Multi-Module Compilation, Interface-Hash Cache Cutoff & Inline Tests:**
+- [x] **M2.2 — Multi-Module Compilation, Interface-Hash Cache Cutoff & Inline Tests:**
   - Multi-module `module`/`import`/`pub` compilation with per-module interface-hash cutoff inside the global LRU cache, plus inline `test "..." { ... }` blocks and `rain test --json`.
 - [ ] **M2.3 — Lean 4 `cslib` & `PaperLib` Formal Expansion:**
   - Expand Lean 4 core onto `leanprover/cslib` (`ReductionSystem`, `LTS`, computable reference oracle) + audited `PaperLib` `SeparationAlgebra` (`TombstoneCell`).

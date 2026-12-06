@@ -161,6 +161,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/panic_free_math.rain", ["47", "1", "2", "-4", "4", "4", "3"]),
         ("examples/http_slice.rain", ["GET", "/health", "200", "71", "1", "200", "22"]),
         ("examples/arena_graph.rain", ["10", "1", "3", "2", "1", "1", "99", "3"]),
+        ("examples/multi_module/app.rain", ["225"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -373,6 +374,16 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R201",
         ),
         (
+            "reject_expect_outside_test",
+            "module T\nfn main() -> Int { expect(true)\n return 0 }\n",
+            "R306",
+        ),
+        (
+            "reject_unimported_module_call",
+            "module T\nfn main() -> Int { return Math.add(1, 2) }\n",
+            "R401",
+        ),
+        (
             "accept_arena_mutation_with_live_handle",
             "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v + handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
             None,
@@ -401,6 +412,81 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
                         if field not in d:
                             raise AssertionError(f"case {name}: missing JSON field {field} in {d}")
     print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases)}/{len(cases)} safety cases")
+
+
+def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir)}
+    for rel, want_passed in [
+        ("examples/multi_module/vault.rain", 1),
+        ("examples/multi_module/math_ops.rain", 2),
+        ("examples/multi_module/app.rain", 2),
+    ]:
+        res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
+        if res.returncode != 0:
+            raise AssertionError(f"rain test {rel} failed: {res.stdout} {res.stderr}")
+        payload = json.loads(res.stdout)
+        if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
+            raise AssertionError(f"unexpected test payload for {rel}: {payload}")
+    print("PASS [rain test --json --sanitize] 5/5 inline tests across 3 modules")
+
+    with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
+        fp = pathlib.Path(tmpd) / "fail_case.rain"
+        fp.write_text("module FailCase\ntest \"should fail\" {\n    expect_eq(1, 2)\n}\n")
+        res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", str(fp)], env=env)
+        if res.returncode == 0:
+            raise AssertionError("expected failing test to exit non-zero")
+        payload = json.loads(res.stdout)
+        if payload["ok"] or payload["failed"] != 1 or payload["tests"][0]["code"] != 3:
+            raise AssertionError(f"unexpected failing test JSON: {payload}")
+    print("PASS [rain test negative] failing expect_eq reports exact line & non-zero exit")
+
+    work = pathlib.Path(tempfile.mkdtemp(prefix="rain-cutoff-"))
+    cutoff_cache = pathlib.Path(tempfile.mkdtemp(prefix="rain-cutoff-cache-"))
+    try:
+        proj = work / "proj"
+        shutil.copytree(REPO_ROOT / "examples" / "multi_module", proj)
+        cenv = {"RAIN_CACHE_DIR": str(cutoff_cache), "RAIN_CACHE_STATS": "1"}
+        app = proj / "app.rain"
+        mops = proj / "math_ops.rain"
+
+        r1 = run_cmd([sys.executable, str(RAIN_CLI), "run", str(app)], env=cenv)
+        s1 = json.loads(r1.stderr.strip().splitlines()[-1])
+        if r1.returncode != 0 or r1.stdout.strip() != "225" or s1 != {"obj_hits": 0, "obj_misses": 3, "modules": 3}:
+            raise AssertionError(f"cold multi-module build mismatch: out={r1.stdout!r} stats={s1}")
+
+        r2 = run_cmd([sys.executable, str(RAIN_CLI), "run", str(app)], env=cenv)
+        s2 = json.loads(r2.stderr.strip().splitlines()[-1])
+        if r2.returncode != 0 or s2 != {"obj_hits": 3, "obj_misses": 0, "modules": 3}:
+            raise AssertionError(f"warm multi-module build mismatch: stats={s2}")
+
+        mops.write_text(mops.read_text().replace("return 3", "return 4"))
+        r3 = run_cmd([sys.executable, str(RAIN_CLI), "run", str(app)], env=cenv)
+        s3 = json.loads(r3.stderr.strip().splitlines()[-1])
+        if r3.returncode != 0 or r3.stdout.strip() != "235" or s3 != {"obj_hits": 2, "obj_misses": 1, "modules": 3}:
+            raise AssertionError(f"interface-hash cutoff failed on body edit: out={r3.stdout!r} stats={s3}")
+
+        mops.write_text(mops.read_text() + "\npub fn bonus() -> Int {\n    return 1\n}\n")
+        r4 = run_cmd([sys.executable, str(RAIN_CLI), "run", str(app)], env=cenv)
+        s4 = json.loads(r4.stderr.strip().splitlines()[-1])
+        if r4.returncode != 0 or s4 != {"obj_hits": 1, "obj_misses": 2, "modules": 3}:
+            raise AssertionError(f"interface invalidation failed on pub signature change: stats={s4}")
+
+        for name, bad_code, want_code in [
+            ("private_fn", "module Bad\nimport Vault\nfn main() -> Int { _ = Vault.calc_fee(100)\n return 0 }\n", "R402"),
+            ("foreign_linear_ctor", "module Bad\nimport Vault\nfn main() -> Int { let t = VaultToken { id: 1, amount: 10 }\n Vault.revoke(take t)\n return 0 }\n", "R403"),
+            ("foreign_linear_unpack", "module Bad\nimport Vault\nfn main() -> Int { let t = Vault.mint(1, 10)\n let VaultToken { id: _, amount: _ } = t\n return 0 }\n", "R403"),
+        ]:
+            bp = proj / f"{name}.rain"
+            bp.write_text(bad_code)
+            br = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", "--sanitize", str(bp)], env=env)
+            bpayload = json.loads(br.stdout)
+            codes = [d["code"] for d in bpayload.get("diagnostics", [])]
+            if br.returncode == 0 or want_code not in codes:
+                raise AssertionError(f"cross-module case {name} expected {want_code}, got {bpayload}")
+        print("PASS [interface-hash cutoff & module encapsulation] body edit 2/3 hits, iface edit 1/3 hit, R402/R403 enforced")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(cutoff_cache, ignore_errors=True)
 
 
 def check_lru_cache_eviction() -> None:
@@ -482,6 +568,7 @@ def main() -> int:
     try:
         check_examples(cache_dir)
         check_negative_and_positive_cases(cache_dir)
+        check_multi_module_and_tests(cache_dir)
     finally:
         shutil.rmtree(cache_dir, ignore_errors=True)
 
@@ -494,7 +581,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1 & M2.0-M2.1 CHECKS PASSED")
+    print("\nALL PHASE 1 & M2.0-M2.2 CHECKS PASSED")
     return 0
 
 

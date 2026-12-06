@@ -8,7 +8,7 @@ void yyerror(const char *s);
 %expect 0
 
 %token KW_MODULE KW_IMPORT KW_PUB KW_VALUE KW_LINEAR KW_ARENA
-%token KW_STRUCT KW_ENUM KW_EXTERN KW_FN KW_LET KW_VAR
+%token KW_STRUCT KW_ENUM KW_EXTERN KW_FN KW_TEST KW_LET KW_VAR
 %token KW_IF KW_ELSE KW_WHILE KW_RETURN KW_TRY KW_WITH KW_CLOSE
 %token KW_WHEN KW_HANDLE KW_SCOPE KW_SPAWN
 %token KW_READ KW_INOUT KW_TAKE KW_OK KW_ERR KW_TRUE KW_FALSE
@@ -50,6 +50,11 @@ decl
     | opt_pub enum_decl
     | opt_pub fn_decl
     | KW_EXTERN fn_sig
+    | test_decl
+    ;
+
+test_decl
+    : KW_TEST STR_LIT block
     ;
 
 opt_pub
@@ -185,11 +190,14 @@ stmt
     | if_stmt
     | KW_WHILE cond_expr block
     | KW_WITH opt_var LOWER_IDENT '=' cond_expr block KW_CLOSE LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
+    | KW_WITH opt_var LOWER_IDENT '=' cond_expr block KW_CLOSE UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | KW_WHEN '(' ident_list ')' block
     | KW_HANDLE UPPER_IDENT KW_WITH UPPER_IDENT block
     | KW_SCOPE '{' spawn_list '}'
     | LOWER_IDENT '(' opt_call_args ')'
     | KW_TRY LOWER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
+    | KW_TRY UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
     ;
 
 opt_var
@@ -250,6 +258,7 @@ expr
 postfix_expr
     : primary_expr
     | postfix_expr '.' LOWER_IDENT
+    | postfix_expr '.' LOWER_IDENT '(' opt_call_args ')'
     ;
 
 primary_expr
@@ -290,6 +299,7 @@ cond_expr
 cond_postfix
     : cond_primary
     | cond_postfix '.' LOWER_IDENT
+    | cond_postfix '.' LOWER_IDENT '(' opt_call_args ')'
     ;
 
 cond_primary

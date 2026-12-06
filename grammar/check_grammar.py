@@ -75,13 +75,14 @@ def main() -> int:
             print(f"PASS accept/{p.name}")
     examples_dir = ROOT.parent / "examples"
     if examples_dir.is_dir():
-        for p in sorted(examples_dir.glob("*.rain")):
+        for p in sorted(examples_dir.rglob("*.rain")):
+            rel = p.relative_to(examples_dir).as_posix()
             r = subprocess.run([str(bin_path), str(p)], text=True, capture_output=True)
             if r.returncode != 0:
                 failures += 1
-                print(f"FAIL examples/{p.name}: {r.stderr.strip()}")
+                print(f"FAIL examples/{rel}: {r.stderr.strip()}")
             else:
-                print(f"PASS examples/{p.name}")
+                print(f"PASS examples/{rel}")
     for p in sorted(reject_dir.glob("*.rain")):
         r = subprocess.run([str(bin_path), str(p)], text=True, capture_output=True)
         if r.returncode == 0:

@@ -25,6 +25,7 @@ static const KwEntry KEYWORDS[] = {
     {"enum", KW_ENUM},
     {"extern", KW_EXTERN},
     {"fn", KW_FN},
+    {"test", KW_TEST},
     {"let", KW_LET},
     {"var", KW_VAR},
     {"if", KW_IF},

@@ -16,6 +16,8 @@ enum {
     RAIN_ARG_COUNT_MAX = 32,
     RAIN_FIELD_COUNT_MAX = 64,
     RAIN_REGION_PARAM_MAX = 8,
+    RAIN_IMPORT_COUNT_MAX = 32,
+    RAIN_TEST_COUNT_MAX = 64,
     RAIN_DECL_COUNT_MAX = 256,
     RAIN_BLOCK_STMT_MAX = 256,
     RAIN_MANAGED_COUNT_MAX = 16,
@@ -23,7 +25,7 @@ enum {
     RAIN_ARENA_TYPE_MAX = 32,
     RAIN_DIAG_COUNT_MAX = 256,
     RAIN_SOURCE_BYTES_MAX = 4 * 1024 * 1024,
-    RAIN_ARENA_CAP_BYTES = 16 * 1024 * 1024
+    RAIN_ARENA_CAP_BYTES = 24 * 1024 * 1024
 };
 
 _Static_assert(RAIN_IDENT_LEN_MAX == 64, "identifier buffer size invariant");
@@ -51,6 +53,7 @@ typedef enum {
     TK_STRUCT,
     TK_EXTERN,
     TK_FN,
+    TK_TEST,
     TK_LET,
     TK_VAR,
     TK_IF,
@@ -125,6 +128,12 @@ typedef enum {
     MODE_INOUT
 } ParamMode;
 
+typedef enum {
+    EMIT_BIN = 0,
+    EMIT_OBJ,
+    EMIT_TEST
+} EmitMode;
+
 typedef struct TypeRef TypeRef;
 
 struct TypeRef {
@@ -141,6 +150,8 @@ typedef struct {
 
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
+    char origin_module[RAIN_IDENT_LEN_MAX];
+    bool is_pub;
     StructKind kind;
     char region_params[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t region_param_count;
@@ -217,6 +228,7 @@ struct Expr {
             Expr *rhs;
         } binary;
         struct {
+            char callee_mod[RAIN_IDENT_LEN_MAX];
             char callee[RAIN_IDENT_LEN_MAX];
             CallArg *args;
             uint32_t arg_count;
@@ -299,6 +311,7 @@ struct Stmt {
             TypeRef *inferred_type;
             Stmt **body;
             uint32_t body_count;
+            char close_mod[RAIN_IDENT_LEN_MAX];
             char close_fn[RAIN_IDENT_LEN_MAX];
             char close_arg[RAIN_IDENT_LEN_MAX];
         } with_st;
@@ -322,6 +335,8 @@ enum {
 
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
+    char origin_module[RAIN_IDENT_LEN_MAX];
+    bool is_pub;
     bool is_extern;
     char region_params[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t region_param_count;
@@ -335,11 +350,22 @@ typedef struct {
 } FnDef;
 
 typedef struct {
+    char name[RAIN_IDENT_LEN_MAX];
+    Stmt **body;
+    uint32_t body_count;
+    uint32_t line;
+} TestDef;
+
+typedef struct {
     char module_name[RAIN_IDENT_LEN_MAX];
+    char imports[RAIN_IMPORT_COUNT_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t import_count;
     StructDef *structs;
     uint32_t struct_count;
     FnDef *fns;
     uint32_t fn_count;
+    TestDef *tests;
+    uint32_t test_count;
 } Program;
 
 typedef struct {
@@ -373,7 +399,8 @@ void diag_print_json(const DiagList *dl, const char *path);
 void diag_print_text(const DiagList *dl, const char *path);
 
 const StructDef *find_struct_def(const Program *prog, const char *name);
-const FnDef *find_fn_def(const Program *prog, const char *name);
+const FnDef *find_fn_def(const Program *prog, const char *mod_name, const char *name);
+bool program_has_import(const Program *prog, const char *mod_name);
 bool type_eq(const TypeRef *a, const TypeRef *b);
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);
@@ -390,9 +417,12 @@ const char *region_map_lookup(const RegionMap *rmap, const char *formal);
 Token *lex_source(RainArena *arena, const char *source, size_t length_bytes,
                   uint32_t *out_count, DiagList *dl);
 Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_count, DiagList *dl);
+void merge_imported_iface(RainArena *arena, Program *prog, const Program *iface, DiagList *dl);
 void check_program(RainArena *arena, Program *prog, DiagList *dl);
-bool emit_c17(const Program *prog, const char *out_path, DiagList *dl);
+bool emit_iface(const Program *prog, const char *out_path, DiagList *dl);
+bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl);
 void c_type_name(const TypeRef *ty, char buf[128]);
+void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
 void emit_runtime_preamble(FILE *out, const Program *prog);
 
 #endif

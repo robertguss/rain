@@ -1,0 +1,22 @@
+module MathOps
+
+fn scale_factor() -> Int {
+    return 3
+}
+
+pub fn weighted_total(a: Int, b: Int) -> Result(Int, Int) {
+    let scaled = try mul_checked(a, scale_factor())
+    return add_checked(scaled, b)
+}
+
+test "weighted total basic" {
+    let r = try weighted_total(10, 7)
+    expect_eq(r, 37)
+}
+
+test "floor and exact division" {
+    let q = try div_floor(-9, 4)
+    expect_eq(q, -3)
+    let e = try div_exact(24, 6)
+    expect_eq(e, 4)
+}

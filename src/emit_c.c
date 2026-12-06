@@ -8,7 +8,7 @@ typedef struct {
     uint32_t tmp_id;
     const FnDef *cur_fn;
     char managed_vars[RAIN_MANAGED_COUNT_MAX][RAIN_IDENT_LEN_MAX];
-    char managed_closers[RAIN_MANAGED_COUNT_MAX][128];
+    char managed_closers[RAIN_MANAGED_COUNT_MAX][160];
     uint32_t managed_count;
 } Emitter;
 
@@ -69,10 +69,33 @@ static void emit_var_or_addr(Emitter *em, const Expr *arg_expr, char out[RAIN_ID
     snprintf(out, RAIN_IDENT_LEN_MAX, "&%s", tmp);
 }
 
-static bool emit_call_arena_or_special(Emitter *em, const Expr *e, const char *ct,
+static bool emit_call_expect_or_result(Emitter *em, const Expr *e, const char *ct,
                                        const char *out_var) {
     FILE *o = em->out;
     const char *c = e->u.call.callee;
+    if (e->u.call.callee_mod[0] != '\0') {
+        return false;
+    }
+    if (strcmp(c, "expect") == 0 || strcmp(c, "expect_eq") == 0) {
+        char ret_ct[128];
+        c_type_name(em->cur_fn->ret_type, ret_ct);
+        if (strcmp(c, "expect") == 0) {
+            char a0[RAIN_IDENT_LEN_MAX];
+            emit_expr(em, e->u.call.args[0].expr, a0);
+            fprintf(o, "    if (!(%s)) {\n", a0);
+        } else {
+            char a0[RAIN_IDENT_LEN_MAX];
+            char a1[RAIN_IDENT_LEN_MAX];
+            emit_expr(em, e->u.call.args[0].expr, a0);
+            emit_expr(em, e->u.call.args[1].expr, a1);
+            fprintf(o, "    if ((%s) != (%s)) {\n", a0, a1);
+        }
+        emit_managed_cleanups(em);
+        fprintf(o, "        %s _fail = { .is_ok = false, .err = %uLL }; return _fail;\n    }\n",
+                ret_ct, e->line);
+        fprintf(o, "    int %s = 0;\n", out_var);
+        return true;
+    }
     if (strcmp(c, "is_ok") == 0) {
         char a0[RAIN_IDENT_LEN_MAX];
         emit_expr(em, e->u.call.args[0].expr, a0);
@@ -90,6 +113,15 @@ static bool emit_call_arena_or_special(Emitter *em, const Expr *e, const char *c
             fprintf(o, "    %s %s = (!%s.is_ok ? %s.err : %s);\n", ct, out_var, a0, a0, a1);
         }
         return true;
+    }
+    return false;
+}
+
+static bool emit_call_arena(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+    FILE *o = em->out;
+    const char *c = e->u.call.callee;
+    if (e->u.call.callee_mod[0] != '\0') {
+        return false;
     }
     if (strcmp(c, "handle_id") == 0) {
         char a0[RAIN_IDENT_LEN_MAX];
@@ -137,13 +169,13 @@ static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
 }
 
 static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
-    if (emit_call_arena_or_special(em, e, ct, out_var)) {
+    if (emit_call_expect_or_result(em, e, ct, out_var) || emit_call_arena(em, e, ct, out_var)) {
         return;
     }
     FILE *o = em->out;
     assert(e->u.call.arg_count <= RAIN_ARG_COUNT_MAX);
     char avars[RAIN_ARG_COUNT_MAX][RAIN_IDENT_LEN_MAX];
-    const FnDef *fn = find_fn_def(em->prog, e->u.call.callee);
+    const FnDef *fn = find_fn_def(em->prog, e->u.call.callee_mod, e->u.call.callee);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         const CallArg *ca = &e->u.call.args[i];
         bool needs_ptr = (fn != NULL && (fn->params[i].mode == MODE_INOUT ||
@@ -155,7 +187,13 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
             emit_expr(em, ca->expr, avars[i]);
         }
     }
-    fprintf(o, "    %s %s = rain_%s(", ct, out_var, e->u.call.callee);
+    char sym[160];
+    if (fn != NULL) {
+        c_fn_symbol(em->prog, fn->origin_module, fn->name, sym);
+    } else {
+        snprintf(sym, sizeof(sym), "rain_%s", e->u.call.callee);
+    }
+    fprintf(o, "    %s %s = %s(", ct, out_var, sym);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         fprintf(o, "%s%s", i == 0u ? "" : ", ", avars[i]);
     }
@@ -293,15 +331,16 @@ static void emit_stmt_control(Emitter *em, const Stmt *st) {
         assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
         char iv[RAIN_IDENT_LEN_MAX];
         char ct[128];
-        char closer[128];
+        char closer[160];
         emit_expr(em, st->u.with_st.init, iv);
         c_type_name(st->u.with_st.inferred_type, ct);
-        if (strcmp(st->u.with_st.close_fn, "arena_free") == 0) {
+        if (st->u.with_st.close_mod[0] == '\0' &&
+            strcmp(st->u.with_st.close_fn, "arena_free") == 0) {
             assert(st->u.with_st.inferred_type->arg0 != NULL);
             snprintf(closer, sizeof(closer), "rain_arena_free_%s",
                      st->u.with_st.inferred_type->arg0->name);
         } else {
-            snprintf(closer, sizeof(closer), "rain_%s", st->u.with_st.close_fn);
+            c_fn_symbol(em->prog, st->u.with_st.close_mod, st->u.with_st.close_fn, closer);
         }
         fprintf(o, "    {\n    %s %s = %s;\n", ct, st->u.with_st.name, iv);
         uint32_t idx = em->managed_count;
@@ -388,11 +427,13 @@ static void emit_block(Emitter *em, Stmt *const *stmts, uint32_t count) {
     }
 }
 
-static void emit_fn_sig(FILE *o, const FnDef *fn) {
+static void emit_fn_sig(FILE *o, const Program *prog, const FnDef *fn) {
     assert(fn != NULL);
     char rct[128];
+    char sym[160];
     c_type_name(fn->ret_type, rct);
-    fprintf(o, "%s rain_%s(", rct, fn->name);
+    c_fn_symbol(prog, fn->origin_module, fn->name, sym);
+    fprintf(o, "%s %s(", rct, sym);
     if (fn->param_count == 0u) {
         fprintf(o, "void");
     } else {
@@ -412,7 +453,40 @@ static void emit_fn_sig(FILE *o, const FnDef *fn) {
     fprintf(o, ")");
 }
 
-bool emit_c17(const Program *prog, const char *out_path, DiagList *dl) {
+static void emit_test_runner(Emitter *em, const Program *prog) {
+    FILE *o = em->out;
+    TypeRef tu = {"Unit", NULL, NULL};
+    TypeRef ti = {"Int", NULL, NULL};
+    TypeRef tres = {"Result", &tu, &ti};
+    FnDef synth;
+    memset(&synth, 0, sizeof(synth));
+    synth.ret_type = &tres;
+    for (uint32_t i = 0u; i < prog->test_count; i++) {
+        em->cur_fn = &synth;
+        em->managed_count = 0u;
+        fprintf(o, "static RainRes_Unit_Int rain_test_%u(void) {\n", i);
+        emit_block(em, prog->tests[i].body, prog->tests[i].body_count);
+        assert(em->managed_count == 0u);
+        fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n\n");
+    }
+    fprintf(o, "int main(void) {\n");
+    fprintf(o, "    uint32_t passed = 0u; uint32_t failed = 0u;\n");
+    fprintf(o, "    printf(\"{\\\"module\\\":\\\"%s\\\",\\\"tests\\\":[\");\n", prog->module_name);
+    for (uint32_t i = 0u; i < prog->test_count; i++) {
+        fprintf(o, "    {\n        RainRes_Unit_Int r = rain_test_%u();\n", i);
+        fprintf(o, "        if (r.is_ok) passed += 1u; else failed += 1u;\n");
+        fprintf(o, "        printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"ok\\\":%%s,"
+                   "\\\"code\\\":%%lld}\",\n"
+                   "               r.is_ok ? \"true\" : \"false\","
+                   " r.is_ok ? 0LL : (long long)r.err);\n    }\n",
+                i == 0u ? "" : ",", prog->tests[i].name);
+    }
+    fprintf(o, "    printf(\"],\\\"ok\\\":%%s,\\\"passed\\\":%%u,\\\"failed\\\":%%u}\\n\","
+               " failed == 0u ? \"true\" : \"false\", passed, failed);\n");
+    fprintf(o, "    return failed == 0u ? 0 : 1;\n}\n");
+}
+
+bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl) {
     assert(prog != NULL);
     assert(out_path != NULL);
     assert(dl != NULL);
@@ -423,9 +497,17 @@ bool emit_c17(const Program *prog, const char *out_path, DiagList *dl) {
     }
     emit_runtime_preamble(o, prog);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
-        if (!prog->fns[i].is_extern) {
-            fprintf(o, "static ");
-            emit_fn_sig(o, &prog->fns[i]);
+        const FnDef *fn = &prog->fns[i];
+        bool is_imported = fn->is_extern && fn->origin_module[0] != '\0' &&
+                           strcmp(fn->origin_module, prog->module_name) != 0;
+        if (is_imported) {
+            fprintf(o, "extern ");
+            emit_fn_sig(o, prog, fn);
+            fprintf(o, ";\n");
+        } else if (!fn->is_extern) {
+            bool exported = fn->is_pub && strcmp(fn->name, "main") != 0;
+            fprintf(o, "%s", exported ? "" : "static ");
+            emit_fn_sig(o, prog, fn);
             fprintf(o, ";\n");
         }
     }
@@ -435,27 +517,31 @@ bool emit_c17(const Program *prog, const char *out_path, DiagList *dl) {
     em.prog = prog;
     em.out = o;
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
-        if (prog->fns[i].is_extern) {
-            continue;
-        }
-        em.cur_fn = &prog->fns[i];
+        const FnDef *fn = &prog->fns[i];
+        if (fn->is_extern) { continue; }
+        em.cur_fn = fn;
         em.managed_count = 0u;
-        fprintf(o, "static ");
-        emit_fn_sig(o, &prog->fns[i]);
+        bool exported = fn->is_pub && strcmp(fn->name, "main") != 0;
+        fprintf(o, "%s", exported ? "" : "static ");
+        emit_fn_sig(o, prog, fn);
         fprintf(o, " {\n");
-        emit_block(&em, prog->fns[i].body, prog->fns[i].body_count);
+        emit_block(&em, fn->body, fn->body_count);
         assert(em.managed_count == 0u);
-        if (strcmp(prog->fns[i].ret_type->name, "Unit") == 0) {
+        if (strcmp(fn->ret_type->name, "Unit") == 0) {
             fprintf(o, "    return 0;\n");
         }
         fprintf(o, "}\n\n");
     }
-    const FnDef *mfn = find_fn_def(prog, "main");
-    if (mfn != NULL) {
-        if (strcmp(mfn->ret_type->name, "Int") == 0) {
-            fprintf(o, "int main(void) { return (int)rain_main(); }\n");
-        } else {
-            fprintf(o, "int main(void) { (void)rain_main(); return 0; }\n");
+    if (mode == EMIT_TEST) {
+        emit_test_runner(&em, prog);
+    } else if (mode == EMIT_BIN) {
+        const FnDef *mfn = find_fn_def(prog, "", "main");
+        if (mfn != NULL) {
+            if (strcmp(mfn->ret_type->name, "Int") == 0) {
+                fprintf(o, "int main(void) { return (int)rain_main(); }\n");
+            } else {
+                fprintf(o, "int main(void) { (void)rain_main(); return 0; }\n");
+            }
         }
     }
     fclose(o);

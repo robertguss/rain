@@ -2,24 +2,28 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
-from typing import Dict, List, Set
+from typing import Dict, List, Set, Tuple
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_FILES = [
     REPO_ROOT / "src" / "rainc.h",
+    REPO_ROOT / "src" / "check_int.h",
     REPO_ROOT / "src" / "base.c",
     REPO_ROOT / "src" / "region.c",
     REPO_ROOT / "src" / "lex.c",
     REPO_ROOT / "src" / "parse.c",
+    REPO_ROOT / "src" / "builtins.c",
     REPO_ROOT / "src" / "check.c",
     REPO_ROOT / "src" / "emit_rt.c",
     REPO_ROOT / "src" / "emit_c.c",
     REPO_ROOT / "src" / "main.c",
 ]
+IMPORT_RE = re.compile(r"^\s*import\s+([A-Z][A-Za-z0-9_]*)\s*$", re.MULTILINE)
 
 
 def cache_root() -> pathlib.Path:
@@ -90,8 +94,7 @@ def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
         if sanitize:
             flags = ["-std=c17", "-O1", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror"]
         c_srcs = [str(p) for p in SRC_FILES if p.suffix == ".c"]
-        cmd = [cc] + flags + c_srcs + ["-o", str(tmp)]
-        res = subprocess.run(cmd, text=True, capture_output=True)
+        res = subprocess.run([cc] + flags + c_srcs + ["-o", str(tmp)], text=True, capture_output=True)
         if res.returncode != 0:
             sys.stderr.write(res.stderr)
             raise SystemExit(1)
@@ -100,26 +103,101 @@ def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
     return bin_path
 
 
-def build_rain_file(
+def parse_imports(src_path: pathlib.Path) -> List[str]:
+    return IMPORT_RE.findall(src_path.read_text())
+
+
+def resolve_module_path(base_dir: pathlib.Path, mod_name: str) -> pathlib.Path:
+    snake = re.sub(r"(?<!^)(?=[A-Z])", "_", mod_name).lower()
+    cand_snake = base_dir / f"{snake}.rain"
+    if cand_snake.is_file():
+        return cand_snake
+    cand_lower = base_dir / f"{mod_name.lower()}.rain"
+    if cand_lower.is_file():
+        return cand_lower
+    return cand_snake
+
+
+def collect_module_order(entry: pathlib.Path) -> Tuple[List[pathlib.Path], Dict[pathlib.Path, List[pathlib.Path]]]:
+    base_dir = entry.resolve().parent
+    visited: Set[pathlib.Path] = set()
+    active: Set[pathlib.Path] = set()
+    order: List[pathlib.Path] = []
+    deps_map: Dict[pathlib.Path, List[pathlib.Path]] = {}
+
+    def visit(p: pathlib.Path) -> None:
+        rp = p.resolve()
+        if rp in active:
+            print(f"cyclic module import involving {rp.name}", file=sys.stderr)
+            raise SystemExit(1)
+        if rp in visited:
+            return
+        active.add(rp)
+        deps: List[pathlib.Path] = []
+        for mod in parse_imports(rp):
+            dp = resolve_module_path(base_dir, mod)
+            if not dp.is_file():
+                continue
+            deps.append(dp.resolve())
+            visit(dp)
+        active.remove(rp)
+        visited.add(rp)
+        deps_map[rp] = deps
+        order.append(rp)
+
+    visit(entry)
+    return order, deps_map
+
+
+def ensure_iface(rainc: pathlib.Path, root: pathlib.Path, mod_path: pathlib.Path, pinned: Set[str]) -> Tuple[pathlib.Path, str]:
+    iface_dir = root / "ifaces"
+    iface_dir.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run([str(rainc), "iface", str(mod_path)], text=True, capture_output=True)
+    if res.returncode != 0:
+        sys.stderr.write(res.stderr)
+        sys.stdout.write(res.stdout)
+        raise SystemExit(res.returncode)
+    data = res.stdout.encode()
+    ihash = hash_parts([data])
+    ipath = iface_dir / f"{ihash[:24]}.raini"
+    if not ipath.is_file():
+        tmp = ipath.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_bytes(data)
+        tmp.replace(ipath)
+    pinned.add(f"ifaces/{ipath.name}")
+    return ipath, ihash
+
+
+def build_module_obj(
     rainc: pathlib.Path,
     root: pathlib.Path,
-    src_path: pathlib.Path,
+    mod_path: pathlib.Path,
+    dep_ifaces: List[Tuple[pathlib.Path, str]],
+    mode: str,
     release: bool,
-    sanitize: bool = False,
-) -> pathlib.Path:
-    bins_dir = root / "bins"
-    bins_dir.mkdir(parents=True, exist_ok=True)
+    sanitize: bool,
+    pinned: Set[str],
+) -> Tuple[pathlib.Path, bool]:
+    objs_dir = root / "objs"
+    objs_dir.mkdir(parents=True, exist_ok=True)
     opt = "-O3" if release else ("-O1" if sanitize else "-O0")
-    src_bytes = src_path.read_bytes()
-    key = hash_parts([rainc.name.encode(), opt.encode(), b"san" if sanitize else b"std", src_bytes])
-    bin_path = bins_dir / key[:24]
-    if not bin_path.is_file():
-        c_tmp = bins_dir / f"{key[:24]}.{os.getpid()}.c"
-        b_tmp = bins_dir / f"{key[:24]}.{os.getpid()}.bin"
-        eres = subprocess.run([str(rainc), "emit-c", str(src_path), "-o", str(c_tmp)], text=True, capture_output=True)
+    src_bytes = mod_path.read_bytes()
+    key_parts = [rainc.name.encode(), opt.encode(), b"san" if sanitize else b"std", mode.encode(), src_bytes]
+    for _, h in dep_ifaces:
+        key_parts.append(h.encode())
+    key = hash_parts(key_parts)
+    obj_path = objs_dir / f"{key[:24]}.o"
+    hit = obj_path.is_file()
+    if not hit:
+        c_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.c"
+        o_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.o"
+        cmd = [str(rainc), "emit-c", "--mode", mode]
+        for ipath, _ in dep_ifaces:
+            cmd += ["-I", str(ipath)]
+        cmd += [str(mod_path), "-o", str(c_tmp)]
+        eres = subprocess.run(cmd, text=True, capture_output=True)
         if eres.returncode != 0:
-            if c_tmp.exists():
-                c_tmp.unlink()
+            c_tmp.unlink(missing_ok=True)
             sys.stderr.write(eres.stderr)
             sys.stdout.write(eres.stdout)
             raise SystemExit(eres.returncode)
@@ -127,7 +205,7 @@ def build_rain_file(
         cres = subprocess.run(
             [find_cc(), "-std=c17", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-unused-variable", "-Werror", opt]
             + extra
-            + [str(c_tmp), "-o", str(b_tmp)],
+            + ["-c", str(c_tmp), "-o", str(o_tmp)],
             text=True,
             capture_output=True,
         )
@@ -135,15 +213,76 @@ def build_rain_file(
         if cres.returncode != 0:
             sys.stderr.write(cres.stderr)
             raise SystemExit(1)
+        o_tmp.replace(obj_path)
+    pinned.add(f"objs/{obj_path.name}")
+    return obj_path, hit
+
+
+def build_rain_target(
+    rainc: pathlib.Path,
+    root: pathlib.Path,
+    entry_path: pathlib.Path,
+    entry_mode: str,
+    release: bool,
+    sanitize: bool,
+) -> pathlib.Path:
+    bins_dir = root / "bins"
+    bins_dir.mkdir(parents=True, exist_ok=True)
+    pinned: Set[str] = {f"toolchain/{rainc.name}"}
+    order, deps_map = collect_module_order(entry_path)
+    iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
+    objs: List[pathlib.Path] = []
+    hits = 0
+    misses = 0
+    entry_resolved = entry_path.resolve()
+    for mod in order:
+        dep_ifaces = [iface_cache[d] for d in deps_map[mod]]
+        if mod != entry_resolved:
+            iface_cache[mod] = ensure_iface(rainc, root, mod, pinned)
+        mode = entry_mode if mod == entry_resolved else "obj"
+        obj_path, was_hit = build_module_obj(rainc, root, mod, dep_ifaces, mode, release, sanitize, pinned)
+        objs.append(obj_path)
+        if was_hit:
+            hits += 1
+        else:
+            misses += 1
+    link_key = hash_parts([rainc.name.encode(), entry_mode.encode(), b"rel" if release else b"dev", b"san" if sanitize else b"std"] + [o.name.encode() for o in objs])
+    bin_path = bins_dir / link_key[:24]
+    if not bin_path.is_file():
+        b_tmp = bins_dir / f"{link_key[:24]}.{os.getpid()}.bin"
+        extra = ["-flto=thin"] if release else (["-fsanitize=address,undefined"] if sanitize else [])
+        lres = subprocess.run([find_cc()] + extra + [str(o) for o in objs] + ["-o", str(b_tmp)], text=True, capture_output=True)
+        if lres.returncode != 0:
+            sys.stderr.write(lres.stderr)
+            raise SystemExit(1)
         b_tmp.replace(bin_path)
-    enforce_lru(root, {f"toolchain/{rainc.name}", f"bins/{bin_path.name}"})
+    pinned.add(f"bins/{bin_path.name}")
+    enforce_lru(root, pinned)
+    if os.environ.get("RAIN_CACHE_STATS") == "1":
+        sys.stderr.write(json.dumps({"obj_hits": hits, "obj_misses": misses, "modules": len(order)}) + "\n")
     return bin_path
+
+
+def run_check(rainc: pathlib.Path, root: pathlib.Path, src_path: pathlib.Path, as_json: bool) -> int:
+    pinned: Set[str] = {f"toolchain/{rainc.name}"}
+    order, deps_map = collect_module_order(src_path)
+    entry_resolved = src_path.resolve()
+    iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
+    for mod in order:
+        if mod != entry_resolved:
+            iface_cache[mod] = ensure_iface(rainc, root, mod, pinned)
+    c_args = [str(rainc), "check"] + (["--json"] if as_json else [])
+    for d in deps_map[entry_resolved]:
+        c_args += ["-I", str(iface_cache[d][0])]
+    c_args.append(str(src_path))
+    enforce_lru(root, pinned)
+    return subprocess.run(c_args).returncode
 
 
 def main() -> int:
     args = sys.argv[1:]
     if not args:
-        print("usage: rain check [--json] FILE | rain build [--release] FILE [-o OUT] | rain run [--release] FILE", file=sys.stderr)
+        print("usage: rain check|build|run|test [--json] [--release] [--sanitize] FILE [-o OUT]", file=sys.stderr)
         return 2
     cmd = args[0]
     rest = args[1:]
@@ -162,17 +301,15 @@ def main() -> int:
         else:
             files.append(rest[i])
             i += 1
+    if not files:
+        return 2
     root = cache_root()
     rainc = ensure_rainc(root, sanitize=sanitize)
+    src_path = pathlib.Path(files[0])
     if cmd == "check":
-        if not files:
-            return 2
-        c_args = [str(rainc), "check"] + (["--json"] if as_json else []) + [files[0]]
-        return subprocess.run(c_args).returncode
+        return run_check(rainc, root, src_path, as_json)
     if cmd == "build":
-        if not files:
-            return 2
-        b = build_rain_file(rainc, root, pathlib.Path(files[0]), release=release, sanitize=sanitize)
+        b = build_rain_target(rainc, root, src_path, "bin", release=release, sanitize=sanitize)
         if out_path:
             shutil.copy2(b, out_path)
             print(f"BUILT {out_path}")
@@ -180,10 +317,22 @@ def main() -> int:
             print(f"BUILT {b}")
         return 0
     if cmd == "run":
-        if not files:
-            return 2
-        b = build_rain_file(rainc, root, pathlib.Path(files[0]), release=release, sanitize=sanitize)
+        b = build_rain_target(rainc, root, src_path, "bin", release=release, sanitize=sanitize)
         return subprocess.run([str(b)]).returncode
+    if cmd == "test":
+        b = build_rain_target(rainc, root, src_path, "test", release=release, sanitize=sanitize)
+        res = subprocess.run([str(b)], text=True, capture_output=True)
+        if as_json:
+            sys.stdout.write(res.stdout)
+        else:
+            try:
+                payload = json.loads(res.stdout)
+                status = "PASS" if payload["ok"] else "FAIL"
+                print(f"{status} {payload['module']}: {payload['passed']} passed, {payload['failed']} failed")
+            except json.JSONDecodeError:
+                sys.stdout.write(res.stdout)
+        sys.stderr.write(res.stderr)
+        return res.returncode
     print(f"unknown subcommand '{cmd}'", file=sys.stderr)
     return 2
 

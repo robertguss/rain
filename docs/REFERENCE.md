@@ -76,6 +76,10 @@ fn parse_request[r](buf: read[r] Bytes) -> Result(RequestView(r), Int) {
 - Built-in memory & region primitives (all panic-free):
   - `Bytes` & `Slice(r)`: `bytes_len`, `bytes_print`, `bytes_push_byte`, `bytes_slice`, `slice_len`, `slice_print`, `slice_byte_at`, `slice_eq`.
   - `Arena(T)` & `Handle(T, r)`: `arena_new(T, cap)`, `arena_free(take a)`, `arena_len`, `arena_push`, `arena_get`, `arena_set`, `arena_remove`, `handle_id`.
+- Multi-module visibility & inline tests:
+  - `import ModuleName` resolves `module_name.rain` (or `modulename.rain`) in the project directory; exported `pub fn`s are called qualified (`ModuleName.fn(...)`, `close ModuleName.fn(take x)`).
+  - Private functions cannot be called cross-module (`R402`), and `pub linear struct`s cannot be constructed or destructured outside their defining module (`R403`).
+  - Inline `test "name" { ... }` blocks run via `rain test [--json]` with panic-free `try`, `expect(cond)`, and `expect_eq(a, b)` assertions that automatically execute `with ... close` cleanups on failure.
 
 ---
 

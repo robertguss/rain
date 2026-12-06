@@ -1,0 +1,15 @@
+module MultiTest
+
+import Math
+
+pub fn run_calc(x: Int) -> Result(Int, Int) {
+    let a = Math.add(x, 10)
+    let b = try Math.safe_div(a, 2)
+    Math.log_val(b)
+    return ok(b)
+}
+
+test "calc works" {
+    let r = try run_calc(4)
+    expect_eq(r, 7)
+}

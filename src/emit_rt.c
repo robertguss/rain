@@ -57,6 +57,24 @@ void c_type_name(const TypeRef *ty, char buf[128]) {
     }
 }
 
+void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]) {
+    assert(prog != NULL);
+    assert(name != NULL);
+    assert(buf != NULL);
+    if (strcmp(name, "main") == 0 && (origin_mod == NULL || origin_mod[0] == '\0' ||
+                                      strcmp(origin_mod, prog->module_name) == 0)) {
+        strcpy(buf, "rain_main");
+        return;
+    }
+    const char *mod = (origin_mod != NULL && origin_mod[0] != '\0') ? origin_mod
+                                                                    : prog->module_name;
+    if (mod[0] != '\0') {
+        snprintf(buf, 160, "rain_%s_%s", mod, name);
+    } else {
+        snprintf(buf, 160, "rain_%s", name);
+    }
+}
+
 static void record_arena_elem(TypeCollector *tc, const char *elem_name) {
     assert(tc != NULL);
     assert(elem_name != NULL);
@@ -279,6 +297,9 @@ static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollec
         }
         scan_block_types(tc, prog->fns[i].body, prog->fns[i].body_count, false);
     }
+    for (uint32_t t = 0u; t < prog->test_count; t++) {
+        scan_block_types(tc, prog->tests[t].body, prog->tests[t].body_count, false);
+    }
     for (uint32_t i = 0u; i < tc->arena_count; i++) {
         const char *tn = tc->arenas[i];
         char ct[128];
@@ -318,6 +339,9 @@ static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollec
         }
         scan_block_types(tc, prog->fns[i].body, prog->fns[i].body_count, true);
     }
+    for (uint32_t t = 0u; t < prog->test_count; t++) {
+        scan_block_types(tc, prog->tests[t].body, prog->tests[t].body_count, true);
+    }
 }
 
 void emit_runtime_preamble(FILE *o, const Program *prog) {
@@ -347,4 +371,98 @@ void emit_runtime_preamble(FILE *o, const Program *prog) {
         emit_arena_ops_for(o, tc.arenas[i]);
     }
     fprintf(o, "\n");
+}
+
+static void emit_rain_type(FILE *o, const TypeRef *ty) {
+    assert(ty != NULL);
+    fprintf(o, "%s", ty->name);
+    if (ty->arg0 != NULL) {
+        fprintf(o, "(");
+        emit_rain_type(o, ty->arg0);
+        if (ty->arg1 != NULL) {
+            fprintf(o, ", ");
+            emit_rain_type(o, ty->arg1);
+        }
+        fprintf(o, ")");
+    }
+}
+
+static void emit_iface_fn(FILE *o, const FnDef *fn) {
+    fprintf(o, "extern fn %s", fn->name);
+    if (fn->region_param_count > 0u) {
+        fprintf(o, "[");
+        for (uint32_t r = 0u; r < fn->region_param_count; r++) {
+            fprintf(o, "%s%s", r == 0u ? "" : ", ", fn->region_params[r]);
+        }
+        fprintf(o, "]");
+    }
+    fprintf(o, "(");
+    for (uint32_t p = 0u; p < fn->param_count; p++) {
+        const ParamDef *pd = &fn->params[p];
+        fprintf(o, "%s%s: ", p == 0u ? "" : ", ", pd->name);
+        if (pd->mode == MODE_READ) { fprintf(o, "read"); }
+        else if (pd->mode == MODE_INOUT) { fprintf(o, "inout"); }
+        else { fprintf(o, "take"); }
+        if (pd->mode_region[0] != '\0') { fprintf(o, "[%s]", pd->mode_region); }
+        fprintf(o, " ");
+        emit_rain_type(o, pd->type_ref);
+    }
+    fprintf(o, ") -> ");
+    emit_rain_type(o, fn->ret_type);
+    if (fn->effects != 0u) {
+        fprintf(o, " with ");
+        bool first = true;
+        if ((fn->effects & EFF_NET) != 0u) { fprintf(o, "Net"); first = false; }
+        if ((fn->effects & EFF_ALLOC) != 0u) {
+            fprintf(o, "%sAlloc", first ? "" : ", ");
+            first = false;
+        }
+        if ((fn->effects & EFF_PANIC) != 0u) { fprintf(o, "%sPanic", first ? "" : ", "); }
+    }
+    fprintf(o, "\n");
+}
+
+bool emit_iface(const Program *prog, const char *out_path, DiagList *dl) {
+    assert(prog != NULL);
+    assert(dl != NULL);
+    FILE *o = (out_path != NULL) ? fopen(out_path, "wb") : stdout;
+    if (o == NULL) {
+        diag_add(dl, "R901", 1u, 1u, "cannot open output interface file", "check output path");
+        return false;
+    }
+    if (prog->module_name[0] != '\0') {
+        fprintf(o, "module %s\n", prog->module_name);
+    }
+    for (uint32_t i = 0u; i < prog->struct_count; i++) {
+        const StructDef *sd = &prog->structs[i];
+        if (!sd->is_pub || strcmp(sd->origin_module, prog->module_name) != 0) {
+            continue;
+        }
+        const char *k = (sd->kind == SK_VALUE) ? "value "
+                      : (sd->kind == SK_LINEAR) ? "linear "
+                      : (sd->kind == SK_ARENA) ? "arena " : "";
+        fprintf(o, "pub %sstruct %s", k, sd->name);
+        if (sd->region_param_count > 0u) {
+            fprintf(o, "[%s]", sd->region_params[0]);
+        }
+        fprintf(o, " {\n");
+        for (uint32_t f = 0u; f < sd->field_count; f++) {
+            fprintf(o, "    %s: ", sd->fields[f].name);
+            emit_rain_type(o, sd->fields[f].type_ref);
+            fprintf(o, "%s\n", (f + 1u < sd->field_count) ? "," : "");
+        }
+        fprintf(o, "}\n");
+    }
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        const FnDef *fn = &prog->fns[i];
+        if (!fn->is_pub || fn->is_extern || strcmp(fn->name, "main") == 0 ||
+            strcmp(fn->origin_module, prog->module_name) != 0) {
+            continue;
+        }
+        emit_iface_fn(o, fn);
+    }
+    if (out_path != NULL) {
+        fclose(o);
+    }
+    return true;
 }

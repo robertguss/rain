@@ -12,15 +12,31 @@ const StructDef *find_struct_def(const Program *prog, const char *name) {
     return NULL;
 }
 
-const FnDef *find_fn_def(const Program *prog, const char *name) {
+const FnDef *find_fn_def(const Program *prog, const char *mod_name, const char *name) {
     assert(prog != NULL);
     assert(name != NULL);
+    const char *want_mod = (mod_name != NULL && mod_name[0] != '\0') ? mod_name : prog->module_name;
     for (uint32_t index = 0u; index < prog->fn_count; index++) {
-        if (strcmp(prog->fns[index].name, name) == 0) {
-            return &prog->fns[index];
+        const FnDef *fn = &prog->fns[index];
+        if (strcmp(fn->name, name) == 0 && strcmp(fn->origin_module, want_mod) == 0) {
+            return fn;
         }
     }
     return NULL;
+}
+
+bool program_has_import(const Program *prog, const char *mod_name) {
+    assert(prog != NULL);
+    assert(mod_name != NULL);
+    if (strcmp(prog->module_name, mod_name) == 0) {
+        return true;
+    }
+    for (uint32_t index = 0u; index < prog->import_count; index++) {
+        if (strcmp(prog->imports[index], mod_name) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool type_eq(const TypeRef *a, const TypeRef *b) {

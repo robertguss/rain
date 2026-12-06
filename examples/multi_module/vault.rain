@@ -1,0 +1,34 @@
+module Vault
+
+pub linear struct VaultToken {
+    id: Int,
+    amount: Int
+}
+
+fn calc_fee(amount: Int) -> Result(Int, Int) {
+    return div_floor(amount, 20)
+}
+
+pub fn mint(id: Int, amount: Int) -> VaultToken {
+    return VaultToken { id: id, amount: amount }
+}
+
+pub fn token_id(t: read VaultToken) -> Int {
+    return t.id
+}
+
+pub fn settle(t: take VaultToken) -> Result(Int, Int) {
+    let VaultToken { id: _, amount: amt } = t
+    let fee = try calc_fee(amt)
+    return sub_checked(amt, fee)
+}
+
+pub fn revoke(t: take VaultToken) -> Unit {
+    let VaultToken { id: _, amount: _ } = t
+}
+
+test "vault settle subtracts 5 percent fee" {
+    let tok = mint(1, 200)
+    let net = try settle(take tok)
+    expect_eq(net, 190)
+}

@@ -5,7 +5,10 @@
 typedef struct {
     const char *cmd;
     const char *src_path;
-    const char *out_c_path;
+    const char *out_path;
+    const char *ifaces[RAIN_IMPORT_COUNT_MAX];
+    uint32_t iface_count;
+    EmitMode emit_mode;
     bool as_json;
 } CliArgs;
 
@@ -13,7 +16,8 @@ static bool parse_cli_args(int argc, char **argv, CliArgs *out) {
     assert(out != NULL);
     memset(out, 0, sizeof(*out));
     if (argc < 3) {
-        fprintf(stderr, "usage: rainc check [--json] FILE | rainc emit-c FILE -o OUT.c\n");
+        fprintf(stderr, "usage: rainc check|iface|emit-c [--json] [-I IFACE] [--mode obj|bin|test]"
+                        " FILE [-o OUT]\n");
         return false;
     }
     out->cmd = argv[1];
@@ -21,8 +25,16 @@ static bool parse_cli_args(int argc, char **argv, CliArgs *out) {
         if (strcmp(argv[index], "--json") == 0) {
             out->as_json = true;
         } else if (strcmp(argv[index], "-o") == 0 && index + 1 < argc) {
-            out->out_c_path = argv[index + 1];
-            index += 1;
+            out->out_path = argv[++index];
+        } else if (strcmp(argv[index], "-I") == 0 && index + 1 < argc) {
+            if (out->iface_count < RAIN_IMPORT_COUNT_MAX) {
+                out->ifaces[out->iface_count++] = argv[++index];
+            }
+        } else if (strcmp(argv[index], "--mode") == 0 && index + 1 < argc) {
+            const char *m = argv[++index];
+            if (strcmp(m, "obj") == 0) { out->emit_mode = EMIT_OBJ; }
+            else if (strcmp(m, "test") == 0) { out->emit_mode = EMIT_TEST; }
+            else { out->emit_mode = EMIT_BIN; }
         } else {
             out->src_path = argv[index];
         }
@@ -62,27 +74,52 @@ static char *read_source_into_arena(RainArena *arena, const char *path, size_t *
     return buffer;
 }
 
+static void load_ifaces(RainArena *arena, Program *prog, const CliArgs *cli, DiagList *dl) {
+    for (uint32_t i = 0u; i < cli->iface_count; i++) {
+        size_t ilen = 0u;
+        char *isrc = read_source_into_arena(arena, cli->ifaces[i], &ilen);
+        if (isrc == NULL) {
+            diag_add(dl, "R401", 1u, 1u, "cannot read imported interface file",
+                     "verify imported module exists");
+            return;
+        }
+        uint32_t itcnt = 0u;
+        Token *itoks = lex_source(arena, isrc, ilen, &itcnt, dl);
+        if (dl->count != 0u) { return; }
+        Program *iface = parse_tokens(arena, itoks, itcnt, dl);
+        if (dl->count != 0u || iface == NULL) { return; }
+        merge_imported_iface(arena, prog, iface, dl);
+    }
+}
+
 static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *source,
                          size_t source_len, DiagList *dl) {
     assert(arena != NULL);
     assert(cli != NULL);
     assert(dl != NULL);
-    uint32_t token_count = 0;
+    uint32_t token_count = 0u;
     Token *tokens = lex_source(arena, source, source_len, &token_count, dl);
     assert(tokens != NULL);
     assert(token_count >= 1u);
     Program *prog = NULL;
-    if (dl->count == 0) {
+    if (dl->count == 0u) {
         prog = parse_tokens(arena, tokens, token_count, dl);
     }
-    if (dl->count == 0 && prog != NULL) {
+    if (strcmp(cli->cmd, "iface") == 0 && dl->count == 0u && prog != NULL) {
+        (void)emit_iface(prog, cli->out_path, dl);
+        return;
+    }
+    if (dl->count == 0u && prog != NULL) {
+        load_ifaces(arena, prog, cli, dl);
+    }
+    if (dl->count == 0u && prog != NULL) {
         check_program(arena, prog, dl);
     }
-    if (strcmp(cli->cmd, "emit-c") == 0 && dl->count == 0 && prog != NULL) {
-        if (cli->out_c_path == NULL) {
+    if (strcmp(cli->cmd, "emit-c") == 0 && dl->count == 0u && prog != NULL) {
+        if (cli->out_path == NULL) {
             diag_add(dl, "R901", 1u, 1u, "missing -o OUT.c", "pass -o /path/to/out.c");
         } else {
-            (void)emit_c17(prog, cli->out_c_path, dl);
+            (void)emit_c17(prog, cli->out_path, cli->emit_mode, dl);
         }
     }
 }
@@ -97,7 +134,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cannot allocate compiler arena\n");
         return 2;
     }
-    size_t source_len = 0;
+    size_t source_len = 0u;
     char *source = read_source_into_arena(&arena, cli.src_path, &source_len);
     if (source == NULL) {
         fprintf(stderr, "cannot read %s\n", cli.src_path);
@@ -109,10 +146,10 @@ int main(int argc, char **argv) {
     run_pipeline(&arena, &cli, source, source_len, &dl);
     if (cli.as_json) {
         diag_print_json(&dl, cli.src_path);
-    } else if (strcmp(cli.cmd, "check") == 0 || dl.count > 0) {
+    } else if (strcmp(cli.cmd, "check") == 0 || dl.count > 0u) {
         diag_print_text(&dl, cli.src_path);
     }
-    int exit_code = dl.count == 0 ? 0 : 1;
+    int exit_code = dl.count == 0u ? 0 : 1;
     arena_destroy(&arena);
     return exit_code;
 }
