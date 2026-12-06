@@ -185,6 +185,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/region_memory_v02.rain", ["155", "648", "48"]),
         ("examples/boc_retry_or.rain", ["2422"]),
         ("examples/sim_kv_cluster.rain", ["1020"]),
+        ("examples/workloads/event_broker.rain", ["6607"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -197,6 +198,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
                 raise AssertionError(f"{rel} ({mode_name}) stdout mismatch: got {got}, want {want}")
         pathlib.Path("/tmp/rain_m41_probe.txt").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
+        pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
         print(f"PASS [native run dev+san & release] {rel} -> {want}")
 
 
@@ -1056,14 +1058,16 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/region_memory_v02.rain", 1),
         ("examples/boc_retry_or.rain", 1),
         ("examples/sim_kv_cluster.rain", 1),
+        ("examples/workloads/event_broker.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
+        pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
         if res.returncode != 0:
             raise AssertionError(f"rain test {rel} failed: {res.stdout} {res.stderr}")
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 17/17 inline tests across 15 modules")
+    print("PASS [rain test --json --sanitize] 18/18 inline tests across 16 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -1194,6 +1198,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
         for wrel, wwant in [
             ("examples/workloads/kv_store.rain", ["4000", "4000", "4"]),
             ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"]),
+            ("examples/workloads/event_broker.rain", ["6607"]),
             ("examples/region_memory_v02.rain", ["155", "648", "48"]),
             ("examples/boc_retry_or.rain", ["2422"]),
             ("examples/sim_kv_cluster.rain", ["1020"]),
@@ -1208,9 +1213,10 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
                 raise AssertionError(f"compile {wrel} TSan failed: {wcr.stderr}")
             wrr = subprocess.run([str(wbin)], text=True, capture_output=True, timeout=20)
             pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
+            pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
             if wrr.returncode != 0 or [ln.strip() for ln in wrr.stdout.strip().splitlines()] != wwant:
                 raise AssertionError(f"{wrel} TSan failed rc={wrr.returncode} out={wrr.stdout!r} err={wrr.stderr!r}")
-    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, sharded KV store, and 5-thread HTTP/1.1 TCP server: 0 deadlocks, 0 races")
+    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, KV store, HTTP/1.1 TCP server, event broker, FrozenArena & retry/or: 0 deadlocks, 0 races")
 
 
 def check_ffi_security_gates(cache_dir: pathlib.Path) -> None:
@@ -1370,6 +1376,16 @@ def check_deterministic_sim(cache_dir: pathlib.Path) -> None:
     if not p1["ok"] or p1["passed"] != 100 or p1["faults_injected"] < 50:
         raise AssertionError(f"unexpected sim_kv_cluster report: {p1}")
 
+    r_brk = run_cmd(
+        [sys.executable, str(RAIN_CLI), "sim", "--seeds", "250", "--faults", "net,files,clock,oom,sched", "--rate", "20", "--sanitize", "--json", "examples/workloads/event_broker.rain"],
+        env=env,
+    )
+    if r_brk.returncode != 0:
+        raise AssertionError(f"sim event_broker failed: {r_brk.stdout} {r_brk.stderr}")
+    p_brk = json.loads(r_brk.stdout)
+    if not p_brk["ok"] or p_brk["passed"] != 250 or p_brk["faults_injected"] < 200:
+        raise AssertionError(f"unexpected sim event_broker report: {p_brk}")
+
     for wrel, flt in [
         ("examples/workloads/kv_store.rain", "sched,clock"),
         ("examples/boc_retry_or.rain", "sched"),
@@ -1424,7 +1440,7 @@ def check_deterministic_sim(cache_dir: pathlib.Path) -> None:
         )
         if clean.returncode != 0 or not json.loads(clean.stdout)["ok"]:
             raise AssertionError(f"expected zero-fault mask to pass: {clean.stdout}")
-    print(f"PASS [v0.2c rain sim] 100/100 fault-injected cluster seeds ({p1['faults_injected']} faults), 50/50 workload sched seeds, bug shrink -> 1 fault + exact replay verified")
+    print(f"PASS [v0.2c rain sim] 100/100 cluster ({p1['faults_injected']} faults) + 250/250 event_broker ({p_brk['faults_injected']} faults) + 50/50 workload sched seeds, bug shrink -> 1 fault + exact replay verified")
 
 
 def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
