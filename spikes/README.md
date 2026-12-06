@@ -1,0 +1,38 @@
+# Rain Empirical Spike Lab
+
+Every core design decision in Rain is tested with small, throwaway, executable spikes **before** we lock the language specification. All spikes stay in git so our future selves and external readers can inspect the exact evidence behind every choice.
+
+---
+
+## The 3 Standard Versatile Workloads
+
+To prevent over-fitting to any single domain (like compilers alone), every memory and concurrency spike is evaluated against the **exact same three systems workloads**:
+
+1. **Workload 1 — Zero-Copy Streaming Protocol Parser + Ring Buffer**
+   - Tests: zero-copy byte/string views, slice bounds safety, checked arithmetic / panic-freedom, zero hidden allocations, ergonomic iteration.
+2. **Workload 2 — Concurrent Multi-Account / In-Memory KV Engine**
+   - Tests: multi-threaded shared mutable state, atomic multi-resource updates (transfer between two accounts/keys), data-race freedom, deadlock-freedom, I/O concurrency without `async`/`await` coloring.
+3. **Workload 3 — Dynamic Cyclic Task-DAG / Graph Scheduler**
+   - Tests: cyclic/graph references, bulk vs. individual reclamation, "part-whole" ergonomics, thread handoff, and linear resource cleanup across early error returns (`try`).
+
+---
+
+## Evaluation Rubric
+
+Every spike reports concrete, falsifiable numbers across four axes:
+
+1. **Safety & Formal Proof Cost:** What bug classes are impossible at compile time vs. caught at runtime? How many lines and how much complexity does the **Lean 4** (type/memory soundness) or **TLA+** (concurrency/deadlock) proof require?
+2. **Systems Expressiveness & Ergonomics:** What becomes effortless vs. genuinely awkward across all 3 workloads?
+3. **AI-Agent Convergence:** How clear, local, and unambiguous are the rules and compiler diagnostics?
+4. **Speed & Footprint:** Native runtime speed, compile latency (ms), and repo disk bloat (target: 0 bytes).
+
+---
+
+## Spike Directory
+
+| Spike | Focus | Status |
+| --- | --- | --- |
+| `01-memory-and-views/` | Variant A (MVS + one-bit `local` views + isolated arenas + linear resources) vs. Variant B (Lightweight lexical region borrows, Austral/BoCa-style) + Lean 4 core soundness proofs | Next |
+| `02-concurrency-and-effects/` | BoC (`cowns` + `when`) + zero-coloring lexical effects vs. structured scoped threads & channels + TLA+ deadlock/race-freedom model + native benchmark | Planned |
+| `03-codegen-and-cache/` | Fast dev backend (TPDE / Cranelift / Zig / C) + release LLVM + global content-addressed LRU cache (0 bytes in repo) | Planned |
+| `04-agent-convergence/` | Blind fresh-agent trial writing & repairing all 3 workloads using only a 1-page guide + compiler diagnostics | Planned |

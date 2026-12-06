@@ -1,0 +1,10 @@
+.DS_Store
+tmp/
+.lake/
+target/
+zig-out/
+.zig-cache/
+__pycache__/
+*.pyc
+*.o
+*.out
