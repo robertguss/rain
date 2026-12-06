@@ -1,0 +1,7 @@
+{"ts": 1796522276.681, "file": "task1_http.rain", "ok": true, "error_count": 0, "codes": []}
+{"ts": 1796522280.35, "file": "task2_ledger.rain", "ok": true, "error_count": 0, "codes": []}
+{"ts": 1796522284.164, "file": "task3_dag.rain", "ok": false, "error_count": 3, "codes": ["R104", "R104", "R104"]}
+{"ts": 1796522301.887, "file": "task4_repair.rain", "ok": false, "error_count": 6, "codes": ["R201", "R109", "R401", "R107", "R501", "R105"]}
+{"ts": 1796522326.939, "file": "task4_repair.rain", "ok": true, "error_count": 0, "codes": []}
+{"ts": 1796522451.038, "file": "task3_dag.rain", "ok": false, "error_count": 5, "codes": ["R104", "R104", "R104", "R104", "R104"]}
+{"ts": 1796522523.47, "file": "task3_dag.rain", "ok": false, "error_count": 3, "codes": ["R104", "R104", "R104"]}

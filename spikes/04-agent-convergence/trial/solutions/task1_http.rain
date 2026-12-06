@@ -1,0 +1,35 @@
+linear struct Socket { fd: Int }
+struct RingBuf { cap: Int }
+struct RequestView[r] { method: Slice(r), path: Slice(r) }
+
+extern fn open_socket(port: Int) -> Result(Socket, Int) with Net
+extern fn close_socket(s: take Socket) -> Unit
+extern fn ring_new(cap: Int) -> RingBuf
+extern fn ring_read(s: read Socket, rb: inout RingBuf) -> Result(Bytes, Int) with Net
+extern fn slice_bytes[r](buf: read[r] Bytes, start: Int, len: Int) -> Slice(r)
+extern fn route_checked[r](req: RequestView(r)) -> Int
+
+fn parse_request[r](buf: read[r] Bytes) -> Result(RequestView(r), Int) {
+    let m = slice_bytes(read buf, 0, 3)
+    let p = slice_bytes(read buf, 4, 8)
+    return ok(RequestView { method: m, path: p })
+}
+
+fn handle_conn(port: Int) -> Result(Int, Int) with Net {
+    with sock = try open_socket(port) {
+        var rb = ring_new(4096)
+        let raw = try ring_read(read sock, inout rb)
+        let view = try parse_request(read raw)
+        let status = route_checked(take view)
+        return ok(status)
+    } close close_socket(sock)
+}
+
+fn run_dual(port: Int) -> Unit {
+    handle Net with Blocking {
+        let r1 = handle_conn(port)
+    }
+    handle Net with IoUring {
+        let r2 = handle_conn(port)
+    }
+}

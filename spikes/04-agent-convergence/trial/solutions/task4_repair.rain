@@ -1,0 +1,51 @@
+linear struct File { fd: Int }
+arena struct Node { v: Int }
+struct Account { bal: Int }
+struct View[r] { s: Slice(r) }
+
+extern fn open_file(id: Int) -> File
+extern fn close_file(f: take File) -> Unit
+extern fn step_fallible(f: read File) -> Result(Int, Int)
+extern fn arena_new() -> Arena(Node)
+extern fn arena_free(a: take Arena(Node)) -> Unit
+extern fn arena_push[r](a: inout[r] Arena(Node), v: Int) -> Handle(Node, r)
+extern fn arena_get[r](a: read[r] Arena(Node), h: Handle(Node, r)) -> Int
+extern fn debit_credit(a: inout Account, b: inout Account) -> Unit
+extern fn div_unchecked(a: Int, b: Int) -> Int with Panic
+extern fn div_checked(a: Int, b: Int) -> Result(Int, Int)
+extern fn mk_bytes() -> Bytes
+extern fn slice_bytes[r](buf: read[r] Bytes, a: Int, b: Int) -> Slice(r)
+extern fn slice_len[r](s: Slice(r)) -> Int
+
+fn safe_open_and_work(id: Int) -> Result(Int, Int) {
+    with f = open_file(id) {
+        let n = try step_fallible(read f)
+        return ok(n)
+    } close close_file(f)
+}
+
+fn read_from_right_arena() -> Int {
+    with a1 = arena_new() {
+        with a2 = arena_new() {
+            let h1 = arena_push(inout a1, 99)
+            return arena_get(read a1, h1)
+        } close arena_free(a2)
+    } close arena_free(a1)
+}
+
+fn atomic_transfer(acct_a: Cown(Account), acct_b: Cown(Account)) -> Unit {
+    when (acct_a, acct_b) {
+        debit_credit(inout acct_a, inout acct_b)
+    }
+}
+
+fn panic_free_ratio(a: Int, b: Int) -> Result(Int, Int) {
+    let q = try div_checked(a, b)
+    return ok(q)
+}
+
+fn parse_owned_len() -> Int {
+    let b = mk_bytes()
+    let s = slice_bytes(read b, 0, 4)
+    return slice_len(s)
+}

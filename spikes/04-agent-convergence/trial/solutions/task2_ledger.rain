@@ -1,0 +1,31 @@
+struct Account { bal: Int }
+linear struct Tx { id: Int }
+value struct Receipt { amt: Int }
+
+extern fn tx_begin(src: inout Account, dst: inout Account) -> Result(Tx, Int)
+extern fn tx_commit(tx: take Tx) -> Result(Receipt, Int)
+extern fn tx_rollback(tx: take Tx) -> Unit
+extern fn has_funds(src: read Account, amt: Int) -> Bool
+
+fn transfer_one(src: inout Account, dst: inout Account, amt: Int) -> Result(Receipt, Int) {
+    let tx = try tx_begin(inout src, inout dst)
+    if has_funds(read src, amt) {
+        let r = try tx_commit(take tx)
+        return ok(r)
+    } else {
+        tx_rollback(take tx)
+        return err(1)
+    }
+}
+
+fn cyclic_transfers(a: Cown(Account), b: Cown(Account), c: Cown(Account), amt: Int) -> Unit {
+    when (a, b) {
+        let r1 = transfer_one(inout a, inout b, amt)
+    }
+    when (b, c) {
+        let r2 = transfer_one(inout b, inout c, amt)
+    }
+    when (c, a) {
+        let r3 = transfer_one(inout c, inout a, amt)
+    }
+}
