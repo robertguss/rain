@@ -95,6 +95,25 @@ static const ImplDef *find_impl_def(const Program *prog, const char *trait_name,
     return NULL;
 }
 
+void resolve_trait_c_symbol(const Program *prog, const char *trait_name,
+                            const TypeRef *target_ty, const char *method_name,
+                            char out_sym[160]) {
+    assert(prog != NULL);
+    assert(trait_name != NULL);
+    assert(target_ty != NULL);
+    assert(method_name != NULL);
+    assert(out_sym != NULL);
+    char fn_name[RAIN_IDENT_LEN_MAX];
+    build_impl_fn_name(trait_name, target_ty, method_name, fn_name);
+    if (strncmp(fn_name, "__trait_", 8u) == 0) {
+        snprintf(out_sym, 160, "rain_%s", fn_name);
+        return;
+    }
+    const ImplDef *imp = find_impl_def(prog, trait_name, target_ty);
+    const char *mod = (imp != NULL) ? imp->origin_module : prog->module_name;
+    c_fn_symbol(prog, mod, fn_name, out_sym);
+}
+
 bool type_implements_trait(const Program *prog, const char *trait_name, const TypeRef *ty) {
     assert(prog != NULL);
     assert(trait_name != NULL);
@@ -369,8 +388,26 @@ static const char *find_var_tparam(const FnDef *fn, const GenVarScope *gs, const
     return NULL;
 }
 
+static void check_map_set_key_bound(const FnDef *fn, const char *tp, uint32_t line,
+                                    uint32_t col, DiagList *dl) {
+    if (tp == NULL) { return; }
+    if (!type_param_has_bound(fn, tp, "Eq") || !type_param_has_bound(fn, tp, "Hash")) {
+        char msg[200];
+        snprintf(msg, sizeof(msg),
+                 "Map/Set key type parameter '%s' requires 'Eq + Hash' trait bounds", tp);
+        diag_add(dl, "R315", line, col, msg, "declare '[K: Eq + Hash]' on generic parameter");
+    }
+}
+
 static void check_gen_call_bounds(const Program *prog, const FnDef *fn, const GenVarScope *gs,
                                   const Expr *e, DiagList *dl) {
+    if (e->u.call.callee_mod[0] == '\0' &&
+        (strcmp(e->u.call.callee, "map_new") == 0 || strcmp(e->u.call.callee, "set_new") == 0) &&
+        e->u.call.arg_count >= 1u && e->u.call.args[0].expr->kind == EX_TYPE_ARG) {
+        const char *tp = lookup_tparam_name(fn, e->u.call.args[0].expr->u.type_arg_name);
+        check_map_set_key_bound(fn, tp, e->line, e->col, dl);
+        return;
+    }
     if (e->u.call.callee_mod[0] != '\0') {
         const TraitDef *td = find_trait_def(prog, e->u.call.callee_mod);
         if (td != NULL) {

@@ -590,7 +590,10 @@ static Interval builtin_return_iv(const Program *prog, const IState *s, const Ex
         if (strcmp(c, "list_len") == 0) { return iv_make(0, 1048576); }
         return iv_make(0, 16777216);
     }
-    if (strcmp(c, "list_cap") == 0) { return iv_make(0, 1048576); }
+    if (strcmp(c, "list_cap") == 0 || strcmp(c, "map_len") == 0 || strcmp(c, "map_cap") == 0 ||
+        strcmp(c, "set_len") == 0 || strcmp(c, "set_cap") == 0) {
+        return iv_make(0, 1048576);
+    }
     if (strcmp(c, "buf_cap") == 0) { return iv_make(0, 16777216); }
     if (strcmp(c, "arena_len") == 0 || strcmp(c, "pool_len") == 0 ||
         strcmp(c, "frozen_len") == 0) {

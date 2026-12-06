@@ -703,18 +703,61 @@ static TypeRef *rewrite_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv, TypeRef *exp_
 static void rewrite_block(MonoCtx *ctx, Stmt **stmts, uint32_t count, MonoEnv *menv,
                           TypeRef *fn_ret, uint32_t depth);
 
-static TypeRef *extract_call_type_arg(MonoCtx *ctx, const Expr *e) {
+static TypeRef *extract_call_type_arg_at(MonoCtx *ctx, const Expr *e, uint32_t idx) {
     assert(ctx != NULL);
     assert(e != NULL);
-    if (e->u.call.arg_count == 0u || e->u.call.args[0].expr == NULL ||
-        e->u.call.args[0].expr->kind != EX_TYPE_ARG) {
+    if (e->u.call.arg_count <= idx || e->u.call.args[idx].expr == NULL ||
+        e->u.call.args[idx].expr->kind != EX_TYPE_ARG) {
         return NULL;
     }
-    const Expr *a0 = e->u.call.args[0].expr;
-    if (a0->type_arg_ref != NULL) {
-        return clone_type_subst(ctx, a0->type_arg_ref, NULL, e->line, 0u);
+    const Expr *a = e->u.call.args[idx].expr;
+    if (a->type_arg_ref != NULL) {
+        return clone_type_subst(ctx, a->type_arg_ref, NULL, e->line, 0u);
     }
-    return type_make(ctx->arena, a0->u.type_arg_name, NULL, NULL);
+    return type_make(ctx->arena, a->u.type_arg_name, NULL, NULL);
+}
+
+static TypeRef *extract_call_type_arg(MonoCtx *ctx, const Expr *e) {
+    return extract_call_type_arg_at(ctx, e, 0u);
+}
+
+static TypeRef *infer_map_set_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys, TypeRef *t_int) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "map_new") == 0 && e->u.call.arg_count == 3u) {
+        TypeRef *kt = extract_call_type_arg_at(ctx, e, 0u);
+        TypeRef *vt = extract_call_type_arg_at(ctx, e, 1u);
+        if (kt == NULL || vt == NULL) { return NULL; }
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Map", kt, vt), t_int);
+    }
+    if (strcmp(c, "set_new") == 0 && e->u.call.arg_count == 2u) {
+        TypeRef *kt = extract_call_type_arg_at(ctx, e, 0u);
+        if (kt == NULL) { return NULL; }
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Set", kt, NULL), t_int);
+    }
+    if ((strcmp(c, "map_get") == 0 || strcmp(c, "map_remove") == 0) &&
+        e->u.call.arg_count == 2u && atys[0] != NULL && atys[0]->arg1 != NULL) {
+        return type_make(ctx->arena, "Result", atys[0]->arg1, t_int);
+    }
+    if (strcmp(c, "map_keys") == 0 && e->u.call.arg_count == 1u &&
+        atys[0] != NULL && atys[0]->arg0 != NULL) {
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, "List", atys[0]->arg0, NULL), t_int);
+    }
+    if (strcmp(c, "map_put") == 0 || strcmp(c, "set_add") == 0) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Bool", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "map_has") == 0 || strcmp(c, "set_has") == 0 || strcmp(c, "set_remove") == 0) {
+        return type_make(ctx->arena, "Bool", NULL, NULL);
+    }
+    if (strcmp(c, "map_len") == 0 || strcmp(c, "map_cap") == 0 ||
+        strcmp(c, "set_len") == 0 || strcmp(c, "set_cap") == 0) {
+        return t_int;
+    }
+    if (strcmp(c, "map_free") == 0 || strcmp(c, "map_clear") == 0 ||
+        strcmp(c, "set_free") == 0 || strcmp(c, "set_clear") == 0) {
+        return type_make(ctx->arena, "Unit", NULL, NULL);
+    }
+    return NULL;
 }
 
 static TypeRef *infer_wire_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys,
@@ -776,6 +819,8 @@ static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) 
     assert(e != NULL);
     const char *c = e->u.call.callee;
     TypeRef *t_int = type_make(ctx->arena, "Int", NULL, NULL);
+    TypeRef *ms = infer_map_set_mono(ctx, e, atys, t_int);
+    if (ms != NULL) { return ms; }
     TypeRef *wr = infer_wire_builtin_mono(ctx, e, atys, t_int);
     if (wr != NULL) { return wr; }
     TypeRef *sm = infer_sys_or_math_mono(ctx, c, t_int);

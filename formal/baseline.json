@@ -22,7 +22,8 @@
     "RainCore.storage_width_write_preserves_value": "\u2200 (w : RainCore.StorageWidth) (x : Int), w.lo \u2264 x \u2192 x \u2264 w.hi \u2192 w.decode (w.encode x) = x",
     "RainCore.isolate_unwind_executes_lifo_reverse_alloc_order": "\u2200 (s : RainCore.Store) (allocOrder : List RainCore.Loc), have stack := RainCore.pushCleanups [] allocOrder; have res := RainCore.unwindWithTrace s [] stack; res.fst = RainCore.unwindCleanups s stack \u2227 res.snd = allocOrder.reverse",
     "RainCore.isolate_well_typed_zero_live_leaks": "\u2200 (s : RainCore.Store) (f : RainCore.IsolateFrame), s.WellTrackedInIsolate f \u2192 f.r201Checked = true \u2192 (\u2200 (l : RainCore.Loc), l \u2208 f.managed \u2192 \u2203 r p, s l = some { region := r, state := RainCore.SlotState.alive p } \u2227 r \u2265 f.isoDepth) \u2192 have sAfter := RainCore.unwindCleanups s f.managed; (\u2200 (l : RainCore.Loc) (r p : Nat), r \u2265 f.isoDepth \u2192 sAfter l \u2260 some { region := r, state := RainCore.SlotState.alive p }) \u2227 \u2200 (outer : RainCore.Loc) (r : RainCore.Reg) (st : RainCore.SlotState), s outer = some { region := r, state := st } \u2192 r < f.isoDepth \u2192 sAfter outer = some { region := r, state := st }",
-    "RainCore.luf_path_compression_preserves_affine_diff": "\u2200 (st : RainCore.LufState) (env : Nat \u2192 Int) (fuel x a b : Nat), st.Sound env \u2192 have st' := st.compress fuel x; st'.Sound env \u2227 \u2200 (d : Int), st'.diff fuel a b = some d \u2192 env a - env b = d"
+    "RainCore.luf_path_compression_preserves_affine_diff": "\u2200 (st : RainCore.LufState) (env : Nat \u2192 Int) (fuel x a b : Nat), st.Sound env \u2192 have st' := st.compress fuel x; st'.Sound env \u2227 \u2200 (d : Int), st'.diff fuel a b = some d \u2192 env a - env b = d",
+    "RainCore.robin_hood_backshift_preserves_lookup": "\u2200 (del : RainCore.RHSlot) (rest : List (Option RainCore.RHSlot)) (d : Nat), \u00acRainCore.rhContainsKey del.key rest \u2192 have after := RainCore.rhBackshift (some del :: rest); RainCore.rhProbeLookup del.key d after = false \u2227 \u2200 (k : Nat), k \u2260 del.key \u2192 RainCore.rhProbeLookup k d (some del :: rest) = true \u2192 RainCore.rhProbeLookup k d after = true"
   },
   "definitions": {
     "abbrev:Loc": "e2e7dc5a1fe7c0e1c13ef8cdedff438f607069f72af6a6c75bd8f8a836a5bebb",
@@ -100,6 +101,10 @@
     "def:LufState.Sound": "89939b31472aa01010057ee0ef7fa6cf7964f7b760235014a23e1f6707518283",
     "def:LufState.findFuel": "9f299d68cd22388de5be2481963163ee121bd7caf866d06955be1ca90d93f75b",
     "def:LufState.compress": "5e7fb276803cdb016404480c803089397c5b1fca9e5ce4b5ca913528fafeb4a2",
-    "def:LufState.diff": "0598791070bafa8d50a1e2937a9122dc90e74d78a50506d476eb3ef086c6020e"
+    "def:LufState.diff": "0598791070bafa8d50a1e2937a9122dc90e74d78a50506d476eb3ef086c6020e",
+    "structure:RHSlot": "13632a81ed5b5ad8ca1f008b84323db658b815967b101625f03cc944bef2b306",
+    "def:rhBackshift": "11a6bd1f783441d553a3d892c157a740e4298bace5b95cca303df0a42f6506f2",
+    "def:rhProbeLookup": "b99a2bf7e259f601700a08c71b7e550452abfe935af499e70e49e516e207e0ed",
+    "def:rhContainsKey": "b9eff93157cfa2848cf518fdb7920dab71f085fcec0ee83de13c1ac8fdbe52ec"
   }
 }

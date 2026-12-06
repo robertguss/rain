@@ -1523,6 +1523,8 @@ bool match_builtin_with_closer(const char *close_mod, const char *close_fn, cons
     }
     if (strcmp(close_fn, "pool_free") == 0 && strcmp(t->name, "Pool") == 0) { return true; }
     if (strcmp(close_fn, "list_free") == 0 && strcmp(t->name, "List") == 0) { return true; }
+    if (strcmp(close_fn, "map_free") == 0 && strcmp(t->name, "Map") == 0) { return true; }
+    if (strcmp(close_fn, "set_free") == 0 && strcmp(t->name, "Set") == 0) { return true; }
     if (strcmp(close_fn, "buf_free") == 0 && strcmp(t->name, "ByteBuf") == 0) { return true; }
     if ((strcmp(close_fn, "tcp_close_listener") == 0 && strcmp(t->name, "TcpListener") == 0) ||
         (strcmp(close_fn, "tcp_close_stream") == 0 && strcmp(t->name, "TcpStream") == 0)) {
@@ -2272,6 +2274,35 @@ static void check_decl_handle_wf(Checker *ck, const TypeRef *ty, uint32_t ac,
     }
 }
 
+static void check_decl_map_set_wf(Checker *ck, const TypeRef *ty, uint32_t ac,
+                                  uint32_t line, uint32_t depth) {
+    bool is_map = strcmp(ty->name, "Map") == 0;
+    uint32_t need = is_map ? 2u : 1u;
+    if (ac != need || ty->arg0 == NULL || (is_map && ty->arg1 == NULL)) {
+        diag_add(ck->dl, "R303", line, 1u,
+                 is_map ? "Map requires (KeyType, ValType)" : "Set requires (KeyType)",
+                 is_map ? "write Map(K, V)" : "write Set(K)");
+        return;
+    }
+    if (type_forbidden_in_container(ck->prog, ty->arg0) ||
+        (is_map && type_forbidden_in_container(ck->prog, ty->arg1))) {
+        diag_add(ck->dl, "R303", line, 1u,
+                 "Map/Set key or value cannot be linear or region-borrowed",
+                 "store value or owned types without region borrows");
+        return;
+    }
+    check_decl_type_wf(ck, ty->arg0, NULL, 0u, false, false, line, depth + 1u);
+    if (is_map) {
+        check_decl_type_wf(ck, ty->arg1, NULL, 0u, false, false, line, depth + 1u);
+    }
+    if (!type_implements_trait(ck->prog, "Eq", ty->arg0) ||
+        !type_implements_trait(ck->prog, "Hash", ty->arg0)) {
+        diag_add(ck->dl, "R315", line, 1u,
+                 "Map/Set key type must implement both Eq and Hash",
+                 "add 'impl Eq for Key' and 'impl Hash for Key'");
+    }
+}
+
 static void check_decl_type_wf(Checker *ck, const TypeRef *ty,
                                const char (*rparams)[RAIN_IDENT_LEN_MAX], uint32_t rcount,
                                bool allow_cown_reg, bool allow_storage,
@@ -2311,6 +2342,10 @@ static void check_decl_type_wf(Checker *ck, const TypeRef *ty,
             diag_add(ck->dl, "R101", line, 1u, "scoped Cown(T, r) cannot appear in this type",
                      "use unregioned Cown(T) or keep scoped cown local");
         }
+        return;
+    }
+    if (strcmp(ty->name, "Map") == 0 || strcmp(ty->name, "Set") == 0) {
+        check_decl_map_set_wf(ck, ty, ac, line, depth);
         return;
     }
     if (strcmp(ty->name, "List") == 0 || strcmp(ty->name, "Arena") == 0 ||

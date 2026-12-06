@@ -1,6 +1,156 @@
 #include "check_int.h"
 #include <string.h>
 
+static TypeRef *resolve_type_arg_expr(Checker *ck, Expr *ta) {
+    TypeRef *t = ta->type_arg_ref != NULL ? ta->type_arg_ref
+                                          : type_make(ck->arena, ta->u.type_arg_name, NULL, NULL);
+    ta->resolved_type = t;
+    return t;
+}
+
+static void check_map_set_key_type(Checker *ck, const TypeRef *kt, uint32_t line, uint32_t col) {
+    if (type_forbidden_in_container(ck->prog, kt)) {
+        diag_add(ck->dl, "R303", line, col, "Map/Set key cannot be linear or region-borrowed",
+                 "use value or owned key type without regions");
+        return;
+    }
+    if (!type_implements_trait(ck->prog, "Eq", kt) ||
+        !type_implements_trait(ck->prog, "Hash", kt)) {
+        diag_add(ck->dl, "R315", line, col, "Map/Set key type must implement both Eq and Hash",
+                 "add 'impl Eq for Key' and 'impl Hash for Key'");
+    }
+}
+
+static TypeRef *check_map_basic(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "map_new") == 0) {
+        if (e->u.call.arg_count != 3u || e->u.call.args[0].expr->kind != EX_TYPE_ARG ||
+            e->u.call.args[1].expr->kind != EX_TYPE_ARG) {
+            diag_add(ck->dl, "R309", e->line, e->col, "map_new expects (KeyType, ValType, cap)",
+                     "call map_new(Bytes, Int, 16)");
+            return &TY_RES_INT;
+        }
+        TypeRef *kt = resolve_type_arg_expr(ck, e->u.call.args[0].expr);
+        TypeRef *vt = resolve_type_arg_expr(ck, e->u.call.args[1].expr);
+        TypeRef *ct = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_eq(ct, &TY_INT)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "map_new cap must be Int", "pass Int");
+        }
+        check_map_set_key_type(ck, kt, e->line, e->col);
+        if (type_forbidden_in_container(ck->prog, vt)) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "Map value cannot be linear or region-borrowed",
+                     "store value or owned elements without regions in Map");
+        }
+        return type_make(ck->arena, "Result", type_make(ck->arena, "Map", kt, vt), &TY_INT);
+    }
+    bool is_free = strcmp(c, "map_free") == 0;
+    bool is_clear = strcmp(c, "map_clear") == 0;
+    bool is_keys = strcmp(c, "map_keys") == 0;
+    if (e->u.call.arg_count != 1u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "expected 1 Map argument", "pass Map");
+        return (is_free || is_clear) ? &TY_UNIT : &TY_INT;
+    }
+    if (is_clear && e->u.call.args[0].expr->kind != EX_VAR) {
+        diag_add(ck->dl, "R302", e->line, e->col, "inout Map must be mutable var", "use var");
+    }
+    ParamMode mode = is_free ? MODE_TAKE : (is_clear ? MODE_INOUT : MODE_READ);
+    TypeRef *mt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, mode);
+    if (strcmp(mt->name, "Map") != 0 || mt->arg0 == NULL || mt->arg1 == NULL) {
+        diag_add(ck->dl, "R303", e->line, e->col, "expected Map(K, V)", "pass Map(K, V)");
+        return (is_free || is_clear) ? &TY_UNIT : &TY_INT;
+    }
+    if (is_keys) {
+        return type_make(ck->arena, "Result", type_make(ck->arena, "List", mt->arg0, NULL),
+                         &TY_INT);
+    }
+    return (is_free || is_clear) ? &TY_UNIT : &TY_INT;
+}
+
+static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "map_new") == 0 || strcmp(c, "map_free") == 0 || strcmp(c, "map_len") == 0 ||
+        strcmp(c, "map_cap") == 0 || strcmp(c, "map_clear") == 0 || strcmp(c, "map_keys") == 0) {
+        return check_map_basic(ck, e, env, ret_ty, effs);
+    }
+    bool is_put = strcmp(c, "map_put") == 0;
+    bool is_mut = is_put || strcmp(c, "map_remove") == 0;
+    uint32_t want = is_put ? 3u : 2u;
+    if (e->u.call.arg_count != want) {
+        diag_add(ck->dl, "R309", e->line, e->col, "wrong argument count for map op",
+                 "check map builtin signature");
+        return strcmp(c, "map_has") == 0 ? &TY_BOOL : &TY_RES_INT;
+    }
+    if (is_mut && e->u.call.args[0].expr->kind != EX_VAR) {
+        diag_add(ck->dl, "R302", e->line, e->col, "inout Map must be mutable var", "use var");
+    }
+    TypeRef *mt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs,
+                             is_mut ? MODE_INOUT : MODE_READ);
+    if (strcmp(mt->name, "Map") != 0 || mt->arg0 == NULL || mt->arg1 == NULL) {
+        diag_add(ck->dl, "R303", e->line, e->col, "expected Map(K, V)", "pass Map(K, V)");
+        return strcmp(c, "map_has") == 0 ? &TY_BOOL : &TY_RES_INT;
+    }
+    TypeRef *kt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+    if (!type_eq(kt, mt->arg0)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "map key type mismatch", "match K");
+    }
+    if (is_put) {
+        TypeRef *vt = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_eq(vt, mt->arg1)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "map value type mismatch", "match V");
+        }
+        return type_make(ck->arena, "Result", &TY_BOOL, &TY_INT);
+    }
+    if (strcmp(c, "map_has") == 0) { return &TY_BOOL; }
+    return type_make(ck->arena, "Result", mt->arg1, &TY_INT);
+}
+
+static TypeRef *check_set_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "set_new") == 0) {
+        if (e->u.call.arg_count != 2u || e->u.call.args[0].expr->kind != EX_TYPE_ARG) {
+            diag_add(ck->dl, "R309", e->line, e->col, "set_new expects (KeyType, cap)",
+                     "call set_new(Bytes, 16)");
+            return &TY_RES_INT;
+        }
+        TypeRef *kt = resolve_type_arg_expr(ck, e->u.call.args[0].expr);
+        TypeRef *ct = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_eq(ct, &TY_INT)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "set_new cap must be Int", "pass Int");
+        }
+        check_map_set_key_type(ck, kt, e->line, e->col);
+        return type_make(ck->arena, "Result", type_make(ck->arena, "Set", kt, NULL), &TY_INT);
+    }
+    bool is_one = strcmp(c, "set_free") == 0 || strcmp(c, "set_len") == 0 ||
+                  strcmp(c, "set_cap") == 0 || strcmp(c, "set_clear") == 0;
+    uint32_t want = is_one ? 1u : 2u;
+    if (e->u.call.arg_count != want) {
+        diag_add(ck->dl, "R309", e->line, e->col, "wrong argument count for set op",
+                 "check set builtin signature");
+        return is_one ? &TY_UNIT : &TY_BOOL;
+    }
+    bool is_mut = strcmp(c, "set_clear") == 0 || strcmp(c, "set_add") == 0 ||
+                  strcmp(c, "set_remove") == 0;
+    if (is_mut && e->u.call.args[0].expr->kind != EX_VAR) {
+        diag_add(ck->dl, "R302", e->line, e->col, "inout Set must be mutable var", "use var");
+    }
+    ParamMode mode = strcmp(c, "set_free") == 0 ? MODE_TAKE : (is_mut ? MODE_INOUT : MODE_READ);
+    TypeRef *st = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, mode);
+    if (strcmp(st->name, "Set") != 0 || st->arg0 == NULL) {
+        diag_add(ck->dl, "R303", e->line, e->col, "expected Set(K)", "pass Set(K)");
+        return is_one ? &TY_UNIT : &TY_BOOL;
+    }
+    if (is_one) {
+        return (strcmp(c, "set_free") == 0 || strcmp(c, "set_clear") == 0) ? &TY_UNIT : &TY_INT;
+    }
+    TypeRef *kt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+    if (!type_eq(kt, st->arg0)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "set key type mismatch", "match K");
+    }
+    if (strcmp(c, "set_add") == 0) { return type_make(ck->arena, "Result", &TY_BOOL, &TY_INT); }
+    return &TY_BOOL;
+}
+
 static TypeRef *check_list_basic(Checker *ck, Expr *e, Env *env,
                                  TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
@@ -473,6 +623,21 @@ bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         strcmp(c, "wire_view_checked") == 0 || strcmp(c, "wire_decode") == 0 ||
         strcmp(c, "wire_append") == 0 || strcmp(c, "wire_to_bytes") == 0) {
         *out_type = check_wire_builtins(ck, e, env, ret_ty, effs);
+        return true;
+    }
+    if (strncmp(c, "map_", 4u) == 0 &&
+        (strcmp(c, "map_new") == 0 || strcmp(c, "map_free") == 0 || strcmp(c, "map_put") == 0 ||
+         strcmp(c, "map_get") == 0 || strcmp(c, "map_has") == 0 || strcmp(c, "map_remove") == 0 ||
+         strcmp(c, "map_len") == 0 || strcmp(c, "map_cap") == 0 || strcmp(c, "map_clear") == 0 ||
+         strcmp(c, "map_keys") == 0)) {
+        *out_type = check_map_ops(ck, e, env, ret_ty, effs);
+        return true;
+    }
+    if (strncmp(c, "set_", 4u) == 0 &&
+        (strcmp(c, "set_new") == 0 || strcmp(c, "set_free") == 0 || strcmp(c, "set_add") == 0 ||
+         strcmp(c, "set_has") == 0 || strcmp(c, "set_remove") == 0 || strcmp(c, "set_len") == 0 ||
+         strcmp(c, "set_cap") == 0 || strcmp(c, "set_clear") == 0)) {
+        *out_type = check_set_ops(ck, e, env, ret_ty, effs);
         return true;
     }
     if (strcmp(c, "list_new") == 0 || strcmp(c, "list_free") == 0 || strcmp(c, "list_len") == 0 ||

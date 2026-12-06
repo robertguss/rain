@@ -191,6 +191,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/v03c_isolate.rain", ["505"]),
         ("examples/workloads/raft_lite.rain", ["1616"]),
         ("examples/v04a_traits_luf.rain", ["522"]),
+        ("examples/v04b_map_set.rain", ["57184", "210", "300"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for rel, want in expected:
@@ -3298,6 +3299,186 @@ def check_v04a_traits_and_luf(cache_dir: pathlib.Path) -> None:
     print("PASS [v0.4a traits + PLDI 2025 LUF] inline tests, cross-module .raini, 13 negative R315/R504 gates, rain diff")
 
 
+def check_v04b_map_and_set(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v04b_map_set.rain"], env=env)
+    if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+        raise AssertionError(f"v04b inline test failed: {tr.stdout} {tr.stderr}")
+
+    sr = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--faults",
+            "oom",
+            "--rate",
+            "20",
+            "--seeds",
+            "50",
+            "--mode",
+            "run",
+            "--json",
+            "examples/v04b_map_set.rain",
+        ],
+        env=env,
+    )
+    if sr.returncode != 0:
+        raise AssertionError(f"v04b OOM sim failed: {sr.stdout} {sr.stderr}")
+    srep = json.loads(sr.stdout.strip())
+    if not srep.get("ok") or srep.get("passed") != 50 or srep.get("faults_injected", 0) < 20:
+        raise AssertionError(f"v04b OOM sim unexpected report: {srep}")
+
+    with tempfile.TemporaryDirectory(prefix="rain-v04b-tests-") as tmp:
+        td = pathlib.Path(tmp)
+        churn = td / "churn_50k.rain"
+        churn.write_text(
+            "fn main() -> Int with Stdio {\n"
+            "    let res = run_churn()\n"
+            "    print_int(unwrap_or(res, -1))\n"
+            "    return 0\n"
+            "}\n"
+            "fn run_churn() -> Result(Int, Int) {\n"
+            "    with var m = try map_new(Int, Int, 16) {\n"
+            "        with var s = try set_new(Int, 16) {\n"
+            "            var i = 0\n"
+            "            while i < 50000 {\n"
+            "                let v = i *% 3 +% 1\n"
+            "                _ = try map_put(inout m, read i, read v)\n"
+            "                _ = try set_add(inout s, read i)\n"
+            "                if i >= 1000 {\n"
+            "                    let old = i - 1000\n"
+            "                    _ = try map_remove(inout m, read old)\n"
+            "                    if not set_remove(inout s, read old) {\n"
+            "                        return err(9)\n"
+            "                    }\n"
+            "                }\n"
+            "                i = i + 1\n"
+            "            }\n"
+            "            if map_len(read m) != 1000 or set_len(read s) != 1000 {\n"
+            "                return err(10)\n"
+            "            }\n"
+            "            let last_k = 49999\n"
+            "            let last_v = try map_get(read m, read last_k)\n"
+            "            if not set_has(read s, read last_k) {\n"
+            "                return err(11)\n"
+            "            }\n"
+            "            return ok(last_v)\n"
+            "        } close set_free(take s)\n"
+            "    } close map_free(take m)\n"
+            "}\n"
+        )
+        cr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--release", str(churn)], env=env)
+        if cr.returncode != 0 or cr.stdout.strip() != "149998":
+            raise AssertionError(f"v04b 50k churn failed: rc={cr.returncode} out={cr.stdout} err={cr.stderr}")
+
+        neg_cases = [
+            (
+                "map_leak_on_exit",
+                "fn bad() -> Result(Int, Int) {\n"
+                "    var m = try map_new(Int, Int, 8)\n"
+                "    return ok(map_len(read m))\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R201",
+            ),
+            (
+                "set_leak_on_exit",
+                "fn bad() -> Result(Int, Int) {\n"
+                "    var s = try set_new(Int, 8)\n"
+                "    return ok(set_len(read s))\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R201",
+            ),
+            (
+                "map_key_missing_eq_hash",
+                "value struct BadK { x: Int }\n"
+                "fn bad() -> Result(Int, Int) {\n"
+                "    with var m = try map_new(BadK, Int, 8) {\n"
+                "        return ok(map_len(read m))\n"
+                "    } close map_free(take m)\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "set_key_missing_hash",
+                "value struct OnlyEq { x: Int }\n"
+                "impl Eq for OnlyEq { fn eq(a: read OnlyEq, b: read OnlyEq) -> Bool { return a.x == b.x } }\n"
+                "fn bad() -> Result(Int, Int) {\n"
+                "    with var s = try set_new(OnlyEq, 8) {\n"
+                "        return ok(set_len(read s))\n"
+                "    } close set_free(take s)\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "generic_set_missing_bound",
+                "fn bad[K](x: read K) -> Result(Int, Int) {\n"
+                "    with var s = try set_new(K, 8) {\n"
+                "        _ = try set_add(inout s, read x)\n"
+                "        return ok(set_len(read s))\n"
+                "    } close set_free(take s)\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "map_linear_value_forbidden",
+                "fn bad() -> Result(Int, Int) {\n"
+                "    with var m = try map_new(Int, ByteBuf, 8) {\n"
+                "        return ok(map_len(read m))\n"
+                "    } close map_free(take m)\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R303",
+            ),
+            (
+                "map_region_key_forbidden",
+                "fn bad[r](m: read Map(Slice(r), Int)) -> Int {\n"
+                "    return map_len(read m)\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R303",
+            ),
+            (
+                "map_wrong_closer",
+                "fn bad() -> Result(Int, Int) {\n"
+                "    with var m = try map_new(Int, Int, 8) {\n"
+                "        return ok(map_len(read m))\n"
+                "    } close set_free(take m)\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R204",
+            ),
+            (
+                "map_double_free",
+                "fn bad() -> Result(Int, Int) {\n"
+                "    var m = try map_new(Int, Int, 8)\n"
+                "    map_free(take m)\n"
+                "    map_free(take m)\n"
+                "    return ok(0)\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R206",
+            ),
+        ]
+        for cname, src, want_code in neg_cases:
+            p = td / f"{cname}.rain"
+            p.write_text(src)
+            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            if r.returncode == 0 or want_code not in r.stdout:
+                raise AssertionError(
+                    f"v04b negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
+                )
+    print(
+        f"PASS [v0.4b Robin Hood Map/Set] inline tests, 50/50 OOM sim ({srep['faults_injected']} faults, 0 leaks), "
+        f"50k backward-shift churn, 9 negative safety gates"
+    )
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -3328,6 +3509,7 @@ def main() -> int:
         check_agent_tooling(cache_dir)
         check_v03_adversarial_regressions(cache_dir)
         check_v04a_traits_and_luf(cache_dir)
+        check_v04b_map_and_set(cache_dir)
         check_deterministic_sim(cache_dir)
         check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)

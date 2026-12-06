@@ -27,6 +27,7 @@ SRC_FILES = [
     REPO_ROOT / "src" / "check_v02.c",
     REPO_ROOT / "src" / "check.c",
     REPO_ROOT / "src" / "emit_rt.c",
+    REPO_ROOT / "src" / "emit_map.c",
     REPO_ROOT / "src" / "emit_sim.c",
     REPO_ROOT / "src" / "emit_cap.c",
     REPO_ROOT / "src" / "emit_sys.c",

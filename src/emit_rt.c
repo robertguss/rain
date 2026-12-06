@@ -21,6 +21,7 @@ typedef struct {
     bool s_done[RAIN_DECL_COUNT_MAX];
     bool e_done[RAIN_DECL_COUNT_MAX];
     const Program *prog;
+    MapSetTable *mst;
     DiagList *dl;
     FILE *out;
 } TypeCollector;
@@ -114,12 +115,21 @@ void c_mangle_name(const TypeRef *ty, char buf[128]) {
     else if (strcmp(ty->name, "Pool") == 0) { p1 = "Pool"; }
     else if (strcmp(ty->name, "PoolHandle") == 0) { p1 = "PoolHandle"; }
     else if (strcmp(ty->name, "List") == 0) { p1 = "List"; }
+    else if (strcmp(ty->name, "Set") == 0) { p1 = "Set"; }
     else if (strcmp(ty->name, "Handle") == 0) { p1 = "Handle"; }
     else if (strcmp(ty->name, "Cown") == 0) { p1 = "Cown"; }
     if (p1 != NULL && ty->arg0 != NULL) {
         char a0[128];
         c_mangle_name(ty->arg0, a0);
         snprintf(buf, 128, "%s_%s", p1, a0);
+        return;
+    }
+    if (strcmp(ty->name, "Map") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
+        char a0[128];
+        char a1[128];
+        c_mangle_name(ty->arg0, a0);
+        c_mangle_name(ty->arg1, a1);
+        snprintf(buf, 128, "Map_%s_%s", a0, a1);
         return;
     }
     if (strcmp(ty->name, "Result") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
@@ -159,12 +169,21 @@ void c_type_name(const TypeRef *ty, char buf[128]) {
     else if (strcmp(ty->name, "Pool") == 0) { p1 = "Rain_Pool"; }
     else if (strcmp(ty->name, "PoolHandle") == 0) { p1 = "Rain_PoolHandle"; }
     else if (strcmp(ty->name, "List") == 0) { p1 = "Rain_List"; }
+    else if (strcmp(ty->name, "Set") == 0) { p1 = "Rain_Set"; }
     else if (strcmp(ty->name, "Handle") == 0) { p1 = "Rain_Handle"; }
     else if (strcmp(ty->name, "Cown") == 0) { p1 = "Rain_Cown"; }
     if (p1 != NULL && ty->arg0 != NULL) {
         char a0[128];
         c_mangle_name(ty->arg0, a0);
         snprintf(buf, 128, "%s_%s", p1, a0);
+        return;
+    }
+    if (strcmp(ty->name, "Map") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
+        char a0[128];
+        char a1[128];
+        c_mangle_name(ty->arg0, a0);
+        c_mangle_name(ty->arg1, a1);
+        snprintf(buf, 128, "Rain_Map_%s_%s", a0, a1);
         return;
     }
     if (strcmp(ty->name, "Result") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
@@ -333,6 +352,46 @@ static void record_pool_elem(TypeCollector *tc, const TypeRef *elem_ty) {
     tc->pool_count += 1u;
 }
 
+static void record_map_kv(TypeCollector *tc, const TypeRef *kt, const TypeRef *vt) {
+    assert(tc != NULL);
+    assert(tc->mst != NULL);
+    record_list_elem(tc, kt);
+    char km[128];
+    char vm[128];
+    char mn[128];
+    c_mangle_name(kt, km);
+    c_mangle_name(vt, vm);
+    snprintf(mn, sizeof(mn), "%s_%s", km, vm);
+    for (uint32_t i = 0u; i < tc->mst->map_count; i++) {
+        if (strcmp(tc->mst->map_mangles[i], mn) == 0) { return; }
+    }
+    if (tc->mst->map_count >= RAIN_ARENA_TYPE_MAX) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many Map instantiations", "keep <= 64");
+        return;
+    }
+    uint32_t idx = tc->mst->map_count++;
+    snprintf(tc->mst->map_mangles[idx], sizeof(tc->mst->map_mangles[0]), "%s", mn);
+    tc->mst->map_keys[idx] = kt;
+    tc->mst->map_vals[idx] = vt;
+}
+
+static void record_set_key(TypeCollector *tc, const TypeRef *kt) {
+    assert(tc != NULL);
+    assert(tc->mst != NULL);
+    char km[128];
+    c_mangle_name(kt, km);
+    for (uint32_t i = 0u; i < tc->mst->set_count; i++) {
+        if (strcmp(tc->mst->set_mangles[i], km) == 0) { return; }
+    }
+    if (tc->mst->set_count >= RAIN_ARENA_TYPE_MAX) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many Set instantiations", "keep <= 64");
+        return;
+    }
+    uint32_t idx = tc->mst->set_count++;
+    snprintf(tc->mst->set_mangles[idx], sizeof(tc->mst->set_mangles[0]), "%s", km);
+    tc->mst->set_keys[idx] = kt;
+}
+
 static void scan_type_arenas(TypeCollector *tc, const TypeRef *ty) {
     if (ty == NULL) { return; }
     scan_type_arenas(tc, ty->arg0);
@@ -347,6 +406,12 @@ static void scan_type_arenas(TypeCollector *tc, const TypeRef *ty) {
     }
     if (strcmp(ty->name, "List") == 0 && ty->arg0 != NULL) {
         record_list_elem(tc, ty->arg0);
+    }
+    if (strcmp(ty->name, "Map") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
+        record_map_kv(tc, ty->arg0, ty->arg1);
+    }
+    if (strcmp(ty->name, "Set") == 0 && ty->arg0 != NULL) {
+        record_set_key(tc, ty->arg0);
     }
     if (strcmp(ty->name, "Cown") == 0 && ty->arg0 != NULL) {
         record_cown_elem(tc, ty->arg0);
@@ -852,17 +917,32 @@ static void emit_list_typedefs(FILE *o, TypeCollector *tc) {
         fprintf(o, "typedef struct { %s *items; uint32_t len; uint32_t cap; } Rain_List_%s;\n",
                 ct, tn);
     }
+    for (uint32_t i = 0u; i < tc->mst->map_count; i++) {
+        const char *mn = tc->mst->map_mangles[i];
+        fprintf(o, "typedef struct Rain_MapSlot_%s Rain_MapSlot_%s;\n", mn, mn);
+        fprintf(o, "typedef struct { Rain_MapSlot_%s *slots; uint32_t len; uint32_t cap;"
+                   " uint64_t seed; } Rain_Map_%s;\n", mn, mn);
+    }
+    for (uint32_t i = 0u; i < tc->mst->set_count; i++) {
+        const char *kn = tc->mst->set_mangles[i];
+        fprintf(o, "typedef struct Rain_SetSlot_%s Rain_SetSlot_%s;\n", kn, kn);
+        fprintf(o, "typedef struct { Rain_SetSlot_%s *slots; uint32_t len; uint32_t cap;"
+                   " uint64_t seed; } Rain_Set_%s;\n", kn, kn);
+    }
 }
 
 static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
     (void)o;
     TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
+    TypeRef tb = {"Bool", NULL, NULL, {NULL}, 0u};
     TypeRef tbb = {"ByteBuf", NULL, NULL, {NULL}, 0u};
     TypeRef ttl = {"TcpListener", NULL, NULL, {NULL}, 0u};
     TypeRef tts = {"TcpStream", NULL, NULL, {NULL}, 0u};
+    TypeRef trb = {"Result", &tb, &ti, {NULL}, 0u};
     TypeRef trbb = {"Result", &tbb, &ti, {NULL}, 0u};
     TypeRef trtl = {"Result", &ttl, &ti, {NULL}, 0u};
     TypeRef trts = {"Result", &tts, &ti, {NULL}, 0u};
+    emit_result_typedef(tc, &trb);
     emit_result_typedef(tc, &trbb);
     emit_result_typedef(tc, &trtl);
     emit_result_typedef(tc, &trts);
@@ -873,6 +953,21 @@ static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
         TypeRef re = {"Result", &et, &ti, {NULL}, 0u};
         emit_result_typedef(tc, &rl);
         emit_result_typedef(tc, &re);
+    }
+    for (uint32_t i = 0u; i < tc->mst->map_count; i++) {
+        TypeRef kt = *tc->mst->map_keys[i];
+        TypeRef vt = *tc->mst->map_vals[i];
+        TypeRef mt = {"Map", &kt, &vt, {NULL}, 0u};
+        TypeRef rm = {"Result", &mt, &ti, {NULL}, 0u};
+        TypeRef rv = {"Result", &vt, &ti, {NULL}, 0u};
+        emit_result_typedef(tc, &rm);
+        emit_result_typedef(tc, &rv);
+    }
+    for (uint32_t i = 0u; i < tc->mst->set_count; i++) {
+        TypeRef kt = *tc->mst->set_keys[i];
+        TypeRef st = {"Set", &kt, NULL, {NULL}, 0u};
+        TypeRef rs = {"Result", &st, &ti, {NULL}, 0u};
+        emit_result_typedef(tc, &rs);
     }
 }
 
@@ -1249,9 +1344,10 @@ static void emit_all_wire_ops(FILE *o, const Program *prog, bool done[], uint32_
     emit_wire_struct_ops_one(o, prog, sd);
 }
 
-void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
+void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagList *dl) {
     assert(o != NULL);
     assert(prog != NULL);
+    assert(mst != NULL);
     assert(dl != NULL);
     fprintf(o, "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n");
     fprintf(o, "#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n"
@@ -1274,6 +1370,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     TypeCollector tc;
     memset(&tc, 0, sizeof(tc));
     tc.prog = prog;
+    tc.mst = mst;
     tc.dl = dl;
     tc.out = o;
     emit_user_fwd_and_collect(o, prog, &tc);
@@ -1282,6 +1379,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     emit_math_runtime(o);
     emit_bytes_runtime(o);
     emit_trait_prim_runtime(o);
+    emit_map_seed_runtime(o);
     emit_wire_endian_helpers(o);
     emit_sim_io_runtime(o);
     emit_cap_runtime(o);

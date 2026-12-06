@@ -1167,7 +1167,7 @@ static bool is_reserved_type_param(const char *nm) {
     static const char *const B[] = {
         "Int", "Bool", "Unit", "Bytes", "ByteBuf", "Slice", "Result",
         "Arena", "FrozenArena", "Pool", "Handle", "PoolHandle",
-        "List", "Cown", "WireView", "TcpListener", "TcpStream"
+        "List", "Map", "Set", "Cown", "WireView", "TcpListener", "TcpStream"
     };
     for (size_t i = 0u; i < sizeof(B) / sizeof(B[0]); i++) {
         if (strcmp(nm, B[i]) == 0) { return true; }

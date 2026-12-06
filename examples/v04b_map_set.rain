@@ -1,0 +1,171 @@
+value struct RouteKey {
+    shard: Int,
+    slot: Int
+}
+
+impl Eq for RouteKey {
+    fn eq(a: read RouteKey, b: read RouteKey) -> Bool {
+        return a.shard == b.shard and a.slot == b.slot
+    }
+}
+
+impl Hash for RouteKey {
+    fn hash(x: read RouteKey) -> Int {
+        return (x.shard *% 1099511628211) ^ (x.slot *% 2654435761)
+    }
+}
+
+fn count_unique[K: Eq + Hash](xs: read List(K)) -> Result(Int, Int) {
+    with var seen = try set_new(K, 8) {
+        var i = 0
+        while i < list_len(read xs) {
+            _ = try set_add(inout seen, read xs[i])
+            i = i + 1
+        }
+        return ok(set_len(read seen))
+    } close set_free(take seen)
+}
+
+fn stress_map_int() -> Result(Int, Int) {
+    var m = try map_new(Int, Int, 8)
+    defer map_free(take m)
+    var i = 0
+    while i < 2000 {
+        let v = i *% 7 +% 3
+        let ins = try map_put(inout m, read i, read v)
+        if not ins {
+            return err(10)
+        }
+        i = i + 1
+    }
+    var r = 0
+    while r < 1000 {
+        let k = r *% 2
+        let rem = try map_remove(inout m, read k)
+        if rem != (k *% 7 +% 3) {
+            return err(11)
+        }
+        r = r + 1
+    }
+    var check_sum = 0
+    var c = 0
+    while c < 2000 {
+        if (c & 1) == 0 {
+            if map_has(read m, read c) {
+                return err(12)
+            }
+        } else {
+            let got = try map_get(read m, read c)
+            if got != (c *% 7 +% 3) {
+                return err(13)
+            }
+            check_sum +%= got
+        }
+        c = c + 1
+    }
+    if map_len(read m) != 1000 {
+        return err(14)
+    }
+    with keys = try map_keys(read m) {
+        if list_len(read keys) != 1000 {
+            return err(15)
+        }
+    } close list_free(take keys)
+    return ok((check_sum & 65535) + map_len(read m))
+}
+
+fn test_bytes_and_struct_maps() -> Result(Int, Int) {
+    var total = 0
+    with var kv = try map_new(Bytes, Bytes, 4) {
+        let k1: Bytes = "alpha"
+        let k2: Bytes = "beta"
+        let v1: Bytes = "one"
+        let v2: Bytes = "two"
+        let v3: Bytes = "ONE"
+        _ = try map_put(inout kv, read k1, read v1)
+        _ = try map_put(inout kv, read k2, read v2)
+        let upd = try map_put(inout kv, read k1, read v3)
+        if not upd {
+            total += 10
+        }
+        let g1 = try map_get(read kv, read k1)
+        if Eq.eq(read g1, read v3) {
+            total += 20
+        }
+        let rm = try map_remove(inout kv, read k2)
+        if Eq.eq(read rm, read v2) and not map_has(read kv, read k2) {
+            total += 30
+        }
+        if map_len(read kv) == 1 {
+            total += 40
+        }
+    } close map_free(take kv)
+    with var rm = try map_new(RouteKey, Int, 4) {
+        let r1 = RouteKey { shard: 1, slot: 9 }
+        let r2 = RouteKey { shard: 2, slot: 4 }
+        _ = try map_put(inout rm, read r1, 111)
+        _ = try map_put(inout rm, read r2, 222)
+        let x1 = try map_get(read rm, read r1)
+        let x2 = try map_get(read rm, read r2)
+        if x1 == 111 and x2 == 222 {
+            total += 50
+        }
+    } close map_free(take rm)
+    with var xs = try list_new(RouteKey, 4) {
+        _ = try list_push(inout xs, RouteKey { shard: 1, slot: 1 })
+        _ = try list_push(inout xs, RouteKey { shard: 1, slot: 2 })
+        _ = try list_push(inout xs, RouteKey { shard: 1, slot: 1 })
+        let uniq = try count_unique(read xs)
+        if uniq == 2 {
+            total += 60
+        }
+    } close list_free(take xs)
+    return ok(total)
+}
+
+fn panic_with_map() -> Result(Int, Int) with Panic {
+    with var m = try map_new(Int, Int, 8) {
+        _ = try map_put(inout m, 1, 99)
+        panic(77)
+    } close map_free(take m)
+    return ok(0)
+}
+
+fn test_isolate_and_cown_map() -> Result(Int, Int) {
+    let iso_res = isolate {
+        let r = panic_with_map()
+        yield unwrap_or(r, 0)
+    }
+    var bonus = 0
+    if not is_ok(iso_res) and unwrap_err_or(iso_res, 0) == 77 {
+        bonus += 100
+    }
+    with cown cm = try map_new(Int, Int, 8) {
+        when (inout cm) {
+            _ = map_put(inout cm, 5, 500)
+        }
+        let got = when (read cm) {
+            yield unwrap_or(map_get(read cm, 5), 0)
+        }
+        if got == 500 {
+            bonus += 200
+        }
+    } close map_free(take cm)
+    return ok(bonus)
+}
+
+test "robin hood map and set" {
+    expect_eq(unwrap_or(stress_map_int(), -1), 57184)
+    expect_eq(unwrap_or(test_bytes_and_struct_maps(), -1), 210)
+    expect_eq(unwrap_or(test_isolate_and_cown_map(), -1), 300)
+}
+
+fn main() -> Int with Stdio {
+    let a = unwrap_or(stress_map_int(), -1)
+    let b = unwrap_or(test_bytes_and_struct_maps(), -1)
+    let c = unwrap_or(test_isolate_and_cown_map(), -1)
+    print_int(a)
+    print_int(b)
+    print_int(c)
+    return 0
+}

@@ -1172,4 +1172,152 @@ theorem luf_path_compression_preserves_affine_diff
       exact hsound v
   exact ⟨hsound', fun d hd => luf_diff_sound st' env fuel a b d hsound' hd⟩
 
+structure RHSlot where
+  key : Nat
+  psl : Nat
+  deriving DecidableEq, Repr
+
+def rhBackshift : List (Option RHSlot) → List (Option RHSlot)
+  | [] => []
+  | [_] => [none]
+  | _ :: none :: rest => none :: none :: rest
+  | _ :: some s :: rest =>
+    if s.psl = 0 then
+      none :: some s :: rest
+    else
+      some { s with psl := s.psl - 1 } :: rhBackshift (some s :: rest)
+
+def rhProbeLookup (k : Nat) : Nat → List (Option RHSlot) → Bool
+  | _, [] => false
+  | _, none :: _ => false
+  | dist, some s :: rest =>
+    if s.psl < dist then false
+    else if s.key = k then true
+    else rhProbeLookup k (dist + 1) rest
+
+def rhContainsKey (k : Nat) : List (Option RHSlot) → Prop
+  | [] => False
+  | none :: rest => rhContainsKey k rest
+  | some s :: rest => s.key = k ∨ rhContainsKey k rest
+
+theorem rhBackshift_preserves_other_true :
+    ∀ (rest : List (Option RHSlot)) (del : RHSlot) (k d : Nat),
+      del.key ≠ k →
+      rhProbeLookup k d (some del :: rest) = true →
+      rhProbeLookup k d (rhBackshift (some del :: rest)) = true
+  | [], del, k, d, hne, hlook => by
+    change (if del.psl < d then false else if del.key = k then true else false) = true at hlook
+    by_cases hlt : del.psl < d
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hlt)] at hlook
+      cases hlook
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hlt)] at hlook
+      rw [ite_eq_right_of_eq_false _ _ (eq_false hne)] at hlook
+      cases hlook
+  | none :: tail, del, k, d, hne, hlook => by
+    change (if del.psl < d then false else if del.key = k then true else false) = true at hlook
+    by_cases hlt : del.psl < d
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hlt)] at hlook
+      cases hlook
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hlt)] at hlook
+      rw [ite_eq_right_of_eq_false _ _ (eq_false hne)] at hlook
+      cases hlook
+  | some s :: tail, del, k, d, hne, hlook => by
+    have hnext : rhProbeLookup k (d + 1) (some s :: tail) = true := by
+      change (if del.psl < d then false
+              else if del.key = k then true
+              else rhProbeLookup k (d + 1) (some s :: tail)) = true at hlook
+      by_cases hlt : del.psl < d
+      · rw [ite_eq_left_of_eq_true _ _ (eq_true hlt)] at hlook
+        cases hlook
+      · rw [ite_eq_right_of_eq_false _ _ (eq_false hlt)] at hlook
+        rw [ite_eq_right_of_eq_false _ _ (eq_false hne)] at hlook
+        exact hlook
+    have hsge : ¬ (s.psl < d + 1) := by
+      intro hbad
+      change (if s.psl < d + 1 then false
+              else if s.key = k then true
+              else rhProbeLookup k (d + 2) tail) = true at hnext
+      rw [ite_eq_left_of_eq_true _ _ (eq_true hbad)] at hnext
+      cases hnext
+    have hs_pos : s.psl ≠ 0 := by
+      intro hz
+      apply hsge
+      rw [hz]
+      exact Nat.zero_lt_succ d
+    have hdec_nlt : ¬ (s.psl - 1 < d) := by
+      intro hlt2
+      apply hsge
+      have hge1 : 1 ≤ s.psl := Nat.pos_of_ne_zero hs_pos
+      have hadd := Nat.add_lt_add_right hlt2 1
+      rw [Nat.sub_add_cancel hge1] at hadd
+      exact hadd
+    change rhProbeLookup k d
+      (if s.psl = 0 then none :: some s :: tail
+       else some { s with psl := s.psl - 1 } :: rhBackshift (some s :: tail)) = true
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hs_pos)]
+    change (if s.psl - 1 < d then false
+            else if s.key = k then true
+            else rhProbeLookup k (d + 1) (rhBackshift (some s :: tail))) = true
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hdec_nlt)]
+    by_cases hsk : s.key = k
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hsk)]
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hsk)]
+      exact rhBackshift_preserves_other_true tail s k (d + 1) hsk hnext
+
+theorem rhBackshift_subset_rest :
+    ∀ (rest : List (Option RHSlot)) (del : RHSlot) (k : Nat),
+      rhContainsKey k (rhBackshift (some del :: rest)) →
+      rhContainsKey k rest
+  | [], _, _, h => by
+    cases h
+  | none :: tail, _, _, h => by
+    exact h
+  | some s :: tail, del, k, h => by
+    change rhContainsKey k
+      (if s.psl = 0 then none :: some s :: tail
+       else some { s with psl := s.psl - 1 } :: rhBackshift (some s :: tail)) at h
+    by_cases hz : s.psl = 0
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hz)] at h
+      exact h
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hz)] at h
+      cases h with
+      | inl heq => exact Or.inl heq
+      | inr htail => exact Or.inr (rhBackshift_subset_rest tail s k htail)
+
+theorem rhProbeLookup_implies_contains :
+    ∀ (xs : List (Option RHSlot)) (k d : Nat),
+      rhProbeLookup k d xs = true → rhContainsKey k xs
+  | [], _, _, h => by cases h
+  | none :: _, _, _, h => by cases h
+  | some s :: rest, k, d, h => by
+    change (if s.psl < d then false
+            else if s.key = k then true
+            else rhProbeLookup k (d + 1) rest) = true at h
+    by_cases hlt : s.psl < d
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hlt)] at h
+      cases h
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hlt)] at h
+      by_cases hsk : s.key = k
+      · exact Or.inl hsk
+      · rw [ite_eq_right_of_eq_false _ _ (eq_false hsk)] at h
+        exact Or.inr (rhProbeLookup_implies_contains rest k (d + 1) h)
+
+theorem robin_hood_backshift_preserves_lookup
+    (del : RHSlot) (rest : List (Option RHSlot)) (d : Nat)
+    (huniq : ¬ rhContainsKey del.key rest) :
+    let after := rhBackshift (some del :: rest)
+    rhProbeLookup del.key d after = false ∧
+    (∀ k, k ≠ del.key →
+      rhProbeLookup k d (some del :: rest) = true →
+      rhProbeLookup k d after = true) := by
+  intro after
+  refine ⟨?_, ?_⟩
+  · cases hres : rhProbeLookup del.key d after with
+    | false => rfl
+    | true =>
+      have hc := rhProbeLookup_implies_contains after del.key d hres
+      exact absurd (rhBackshift_subset_rest rest del del.key hc) huniq
+  · intro k hne hlook
+    exact rhBackshift_preserves_other_true rest del k d (fun h => hne h.symm) hlook
+
 end RainCore
