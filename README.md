@@ -1,33 +1,30 @@
 # Rain
 
-**An experimental, agent-first, formally verified native systems programming language — designed and tested in the open from day one.**
+**An agent-first, formally verified native systems programming language — designed, spiked, and built in the open from day one.**
 
-> **Status: Phase 0 — Research & Empirical Spike Lab.**
-> Rain has no locked syntax or compiler yet. Every major architectural choice (memory model, concurrency, native codegen, caching, and formal verification) is being researched from current 2024–2026 PL literature and pressure-tested via small, executable spikes in [`spikes/`](spikes/README.md) before locking a specification.
+> **Status: Phase 1 — Foundation.**
+> Phase 0's four empirical spikes are complete and published under [`spikes/`](spikes/README.md). Rain's architecture is now locked in [`docs/CHARTER.md`](docs/CHARTER.md) and [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ---
 
-## Why Rain Exists
+## Core Architecture (Validated in Phase 0)
 
-Modern systems programming forces painful trade-offs:
-- **C and C++** offer raw speed and fast-ish iteration, at the cost of pervasive memory unsafety and undefined behavior.
-- **Rust** proves static memory safety without GC is viable, but pays heavily in `'a` lifetime friction, slow LLVM/monomorphization/proc-macro compile loops, multi-gigabyte per-repo `target/` directories, ambient OS authority in dependencies, `async`/`await` function coloring, and affine (leak-permitting) resource types.
-- **Emerging AI-agent languages** mostly target high-level VMs or WebAssembly and rely on syntax gimmicks that hurt human readability.
-
-**Rain's thesis:** Design a **versatile, insanely fast, maximum-safety native systems language** where:
-1. **AI agents are the primary authors**, yet humans can read, audit, and enjoy every line.
-2. **Safety goes beyond Rust** — static memory safety without `'a` lifetime soup, leak-free linear resources, deadlock-free and data-race-free concurrency, zero ambient authority, and formal verification in **Lean 4** and **TLA+**.
-3. **Compile loops are sub-second and leave zero repo disk bloat** — fast dev codegen, optimizing release builds, and a single global content-addressed cache instead of per-project `target/` folders.
-4. **No premature dogma** — every core design choice is validated with working spikes, formal models, benchmarks, and blind AI-agent trials.
+- **Memory & Views without `'a` lifetime soup:** Flat `read`/`inout`/`take` mutable value semantics + opt-in call-site-inferred lexical regions separating interior pointer views (`Slice(r)`) from arena handles (`Handle(T, r)`) + strict linear resources (`with var x = ... close close_fn(take x)`).
+- **Safe, Uncolored Concurrency:** Deadlock-free Behaviour-Oriented Concurrency (`Cown(T)` + `when`), structured `scope { spawn ... }` fork-join parallelism, and zero-coloring lexical effects (`with Net, Alloc, Panic` — omitting `Panic` statically proves panic-freedom).
+- **Sub-Second Builds & Zero Repo Disk Bloat:** Clean C17 emission (`clang -O0` dev / `-O3 -flto=thin` release) behind one global content-addressed LRU cache (`~/.cache/rain`) with interface-hash cutoff — **0 bytes** of `target/` artifacts in project repositories and release speed matching `rustc --release`.
+- **Formally Verified Foundations:** Unambiguous Bison LR(1) grammar (`%expect 0`, `%expect-rr 0`), zero-`sorry` Lean `v4.36.0` soundness proofs protected by anti-cheating `KernelCheck` baseline locks, and exhaustive TLA+ TLC scheduler models.
 
 ---
 
 ## Repository Map
 
-- **[`docs/decisions/000-mission-and-spike-plan.md`](docs/decisions/000-mission-and-spike-plan.md)** — Full origin record: how Rain differs from sibling languages Mo and Dana, alternatives considered, red-team critiques, and the 4-spike lab plan.
-- **[`docs/research/01-memory-safety-landscape.md`](docs/research/01-memory-safety-landscape.md)** — 2024–2026 academic & industry survey of 9 memory-safety models, empirical 2026 AI-agent verification studies, red-team failure modes, and the 4 composable design dials.
-- **[`docs/research/02-concurrency-and-effects.md`](docs/research/02-concurrency-and-effects.md)** — 2024–2026 safe systems concurrency research: Behaviour-Oriented Concurrency (`cowns`), DORADD, lexical effect handlers (`Weir`), `DRFCaml`, and formal verification.
-- **[`docs/research/03-fast-compilation-and-caching.md`](docs/research/03-fast-compilation-and-caching.md)** — Why Rust compiles slowly and bloats disks, and proven compiler architectures (TPDE, Cranelift, Zig incremental linking, global stencil caching) to fix both.
-- **[`docs/research/04-formal-verification-infrastructure.md`](docs/research/04-formal-verification-infrastructure.md)** — Audit of Google DeepMind's `formal-papers` (`PaperLib`, `KernelCheck.lean`, `Axioms.lean`) and `leanprover/cslib` (`v4.36.0`) for Rain's Lean 4 verification stack.
-- **[`spikes/README.md`](spikes/README.md)** — Public spike lab: the 3 versatile benchmark workloads, evaluation rubric, and all executable experiments.
-- **[`AGENTS.md`](AGENTS.md)** — Working rules and evidence standards for agents contributing to Rain.
+- **[`docs/CHARTER.md`](docs/CHARTER.md)** — Governing constitution and the six locked architectural decisions.
+- **[`docs/ROADMAP.md`](docs/ROADMAP.md)** — Ordered Phases 0–5 with concrete deliverables and exit gates.
+- **[`docs/REFERENCE.md`](docs/REFERENCE.md)** — Rain v0.1 syntax, type taxonomy, region/linearity/concurrency rules, and diagnostic contract.
+- **[`docs/research/`](docs/research/)** — Cited 2024–2026 research archive (memory safety, concurrency/effects, fast compilation/caching, and `formal-papers`/`CSLib`).
+- **[`docs/decisions/000-mission-and-spike-plan.md`](docs/decisions/000-mission-and-spike-plan.md)** — Original Phase 0 decision record and alternatives evaluated.
+- **[`spikes/README.md`](spikes/README.md)** — Complete public Phase 0 empirical spike lab (all 4 spikes verified and reproducible).
+- **[`grammar/`](grammar/)** — GNU Bison 3.8+ LR(1) conflict-free grammar and acceptance/rejection fixtures (Phase 1 M1.1).
+- **[`formal/`](formal/)** — Hardened Lean 4 core soundness proofs and `KernelCheck` anti-cheating audit (Phase 1 M1.2).
+- **[`src/`](src/)** — Zero-dependency C17 Stage-0 `rainc` compiler + global cache CLI driver (Phase 1 M1.3).
+- **[`AGENTS.md`](AGENTS.md)** — Working rules and verification bar for AI agents contributing to Rain.

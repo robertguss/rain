@@ -1,0 +1,82 @@
+# Rain Language Reference (v0.1 Draft)
+
+This reference defines the Rain v0.1 syntax and static semantics locked by [`CHARTER.md`](CHARTER.md) and verified by the Bison LR(1) grammar in [`grammar/rain.y`](../grammar/rain.y).
+
+---
+
+## 1. Lexical Rules
+
+- Strict UTF-8 source. Whitespace (`space`, `\t`, `\r`, `\n`) separates tokens and has no other significance.
+- **Zero code comments:** `//`, `/*`, `#`, and `--` are lexical errors. Rationale belongs in Markdown docs, tests, and specs.
+- Identifiers match `[A-Za-z_][A-Za-z0-9_]*`. Case is significant.
+- Reserved keywords: `module`, `import`, `pub`, `value`, `linear`, `arena`, `struct`, `enum`, `extern`, `fn`, `let`, `var`, `if`, `else`, `while`, `return`, `try`, `with`, `close`, `when`, `handle`, `scope`, `spawn`, `read`, `inout`, `take`, `ok`, `err`, `true`, `false`, `and`, `or`, `not`.
+- Integer literals are base-10 sequences (`0`, `42`). String literals are double-quoted with `\n`, `\r`, `\t`, `\"`, `\\` escapes.
+
+---
+
+## 2. Type Taxonomy (Explicit Copyability & Resource Rules)
+
+Every Rain type belongs to exactly one ownership class:
+
+| Class | Types | Semantics |
+| --- | --- | --- |
+| **`Free`** *(copyable)* | `Int`, `Bool`, `Unit`, `Slice(r)`, `Handle(T, r)`, `Cown(T)`, `value struct` (with all-`Free` fields), region view `struct Name[r]` (with all-`Free` fields) | Freely duplicated; may be passed bare or with `read`; immutable `Free` values may be read inside `when(...)`. |
+| **`Owned`** *(move-only)* | `Bytes`, `Str`, plain `struct`s (containing any non-`Free`, non-`Linear` field) | Single owner; passing by `take` moves ownership and invalidates further use; auto-reclaimed at scope exit. |
+| **`Linear`** *(must-consume)* | `Arena(T)`, `linear struct`s, any struct or `Result` wrapping a `Linear` type | Must be consumed **exact once** on every path (normal exit, `if`/`else`, `try`). Never silently dropped. |
+
+### Region-Branded Subclasses
+1. **Interior Pointer Views (`Slice(r)` and structs containing `Slice(r)`):** Borrow memory directly from an owner. While live, the owner cannot be mutated (`inout`), reassigned, or moved/freed (`take`).
+2. **Arena Handle Tokens (`Handle(T, r)`):** Region-branded index/generation tokens into `Arena(T)`. While live, the owning arena **may** be mutated via `inout` (supporting cyclic graphs and dynamic insertion), while still statically preventing move/free (`take`), reassignment, scope escape, thread send, and cross-arena misuse (`R109`).
+
+---
+
+## 3. Declarations
+
+```text
+value struct Span { start: Int, len: Int }
+linear struct Socket { fd: Int }
+arena struct TaskNode { id: Int }
+struct RequestView[r] { method: Slice(r), path: Slice(r) }
+
+extern fn open_socket(port: Int) -> Result(Socket, Int) with Net
+extern fn close_socket(s: take Socket) -> Unit
+extern fn slice_bytes[r](buf: read[r] Bytes, start: Int, len: Int) -> Slice(r)
+
+fn parse_request[r](buf: read[r] Bytes) -> Result(RequestView(r), Int) {
+    let m = slice_bytes(read buf, 0, 3)
+    let p = slice_bytes(read buf, 4, 8)
+    return ok(RequestView { method: m, path: p })
+}
+```
+
+- Parameter modes: `read` (immutable borrow), `inout` (exclusive in-place mutation), `take` (owned/linear move; default when omitted).
+- Region parameters `[r]` appear only on declarations that return a region-branded value or tie a handle to an arena (`read[r]`, `inout[r]`). **Call sites never write `[r]`** — regions are inferred automatically.
+- Effect clauses (`with Net, Alloc, Panic`) follow `-> ReturnType`. Omitting `Panic` statically guarantees the function cannot trap or overflow.
+
+---
+
+## 4. Statements & Expressions
+
+- Bindings: `let x = expr` (immutable), `var x = expr` (mutable), `x = expr` (reassignment), `_ = expr` (explicit discard of non-linear `must_use` values such as `Result`).
+- Control flow: `if cond { ... } else { ... }`, `while cond { ... }`, `return expr`. To keep the grammar LR(1) conflict-free, struct literals are written `Name { field: expr }` in expression position and are disallowed directly inside `if`/`while` conditions without parentheses.
+- Fallible propagation: `try expr` unwraps `Result(T, E)` inside a `Result`-returning function, checking that zero unmanaged linear resources exist on the early-return path.
+- Structured linear scope (uniform mutability & `take`):
+  ```text
+  with var sock = try open_socket(port) {
+      let n = try sock_read(read sock)
+      return ok(n)
+  } close close_socket(take sock)
+  ```
+  Use `with sock = ...` for read-only scoped linear resources and `with var sock = ...` when `inout sock` is needed.
+- Concurrency & effects:
+  - `when (a, b) { ... }` acquires distinct `Cown`s atomically in canonical deadlock-free order; listed cowns become mutable (`inout`) inside the block; non-`Free` or mutable outer bindings cannot be captured.
+  - `scope { spawn [snap] { ... } spawn [var part] { ... } }` runs structured fork-join tasks, rejecting sibling mutable/shared capture races.
+  - `handle Net with IoUring { ... }` discharges the `Net` effect lexically without `async`/`await` coloring.
+- Expressions support standard precedence (tightest first): primary / postfix (`.field`, call), unary (`-`, `not`), multiplicative (`*`, `/`, `%`), additive (`+`, `-`), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), `and`, `or`. Arithmetic is overflow-checked (`checked` ops return `Result` with zero `Panic` effect; trapping ops require `with Panic`).
+
+---
+
+## 5. Diagnostic Contract (`--json`)
+
+Every compiler error returns structured JSON containing:
+- `code` (`R####`), `line`, `col`, `message`, and `fix_hint` (referencing concrete variable names and source lines, never example-only names).

@@ -2,18 +2,20 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Phase 0 — Empirical Spike Lab
+## Current Phase: Phase 1 — Foundation
 
-Rain is in open architectural exploration. Do not lock syntax, build a monolithic compiler, or skip empirical comparison. Every major design choice must be backed by:
-1. Current primary research (2024–2026 papers, benchmarks, and real implementations — cite exact URLs).
-2. Executable spikes under `spikes/` tested against the standard versatile workloads in `spikes/README.md`.
-3. Formal evidence where applicable (Lean 4 proofs, TLA+ models, runnable checkers, and real timings).
-4. Honest reporting of failures, trade-offs, and regressions.
+Authority order (highest first):
+1. [`docs/CHARTER.md`](docs/CHARTER.md) — Locked architectural pillars and non-goals.
+2. [`docs/REFERENCE.md`](docs/REFERENCE.md) — Rain v0.1 syntax and static semantics contract.
+3. [`docs/ROADMAP.md`](docs/ROADMAP.md) — Ordered milestones and exit gates.
 
-## Code & Documentation Rules
+Do not violate any locked Charter decision without explicit human approval.
 
-- **Zero code comments** in any source file (`.lean`, `.py`, `.rs`, `.zig`, `.c`, `.tla`, `.rain`, etc.). Capture rationale, design trade-offs, and evidence in Markdown files instead.
-- **KISS and YAGNI:** Keep files, functions, and spikes tight, self-contained, and focused on answering one clear architectural question at a time.
-- **No vestigial code:** When deleting or replacing an experiment or implementation, leave no dead references behind.
-- **Irrefutable verification:** Every spike must include automated checks (positive acceptance cases, negative rejection cases, Lean/TLA+ verification commands, or benchmarks) that are actually executed and reported honestly.
-- **Zero repo build bloat:** Keep temporary build outputs in `tmp/` or `/tmp` and never commit build caches or binaries.
+## Code & Verification Rules
+
+- **Zero code comments** in any source file (`.c`, `.h`, `.y`, `.lean`, `.py`, `.tla`, `.cfg`, `.rain`). Capture rationale, design trade-offs, and evidence in Markdown files instead.
+- **Zero repo build bloat:** Never commit build caches, `.o` files, `.lake/`, `target/`, or binaries. Place all temporary outputs in `/tmp` or `~/.cache/rain`.
+- **Stage-0 C17 hygiene:** Zero external dependencies, `-std=c17 -Wall -Wextra -Werror`, tight focused files/functions, and verified under `-fsanitize=address,undefined` (ASan + UBSan).
+- **Hardened Lean 4 hygiene:** `-DwarningAsError=true -DautoImplicit=false`, `0 sorry`, constructive/`propext` axioms, and pass `formal/kernel_check.py` (rejecting `unsafe`, `@[implemented_by]`, `@[csimp]`, `@[extern]`, `import all`, and baseline theorem weakening).
+- **Unambiguous syntax gate:** `grammar/rain.y` must compile cleanly under GNU Bison 3.8+ with `%expect 0` and `%expect-rr 0`.
+- **Irrefutable verification:** Every milestone must ship automated positive and negative tests that are executed and reported honestly.

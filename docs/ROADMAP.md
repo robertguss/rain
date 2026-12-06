@@ -1,0 +1,56 @@
+# Rain Roadmap
+
+Execution proceeds in order, one verified slice at a time. No phase advances until every exit gate passes honestly with zero skipped checks.
+
+---
+
+## Phase 0 — Empirical Spike Lab *(Complete)*
+- [x] Research archive covering 2024–2026 memory safety, concurrency/effects, fast compilation/caching, and `formal-papers`/`CSLib` ([`docs/research/`](research/)).
+- [x] Spike 1: Variant A vs. Variant B checkers, 6 workloads, 22 safety tests, 8 zero-`sorry` Lean 4 theorems ([`spikes/01-memory-and-views/`](../spikes/01-memory-and-views/REPORT.md)).
+- [x] Spike 2: BoC + lexical effects checker, 4 TLA+ TLC configs, 3 zero-`sorry` Lean 4 theorems, M3 Max native concurrency benchmark ([`spikes/02-concurrency-and-effects/`](../spikes/02-concurrency-and-effects/REPORT.md)).
+- [x] Spike 3: Global content-addressed LRU cache + 20-module C17/Rust/Zig parity benchmarks ([`spikes/03-codegen-and-cache/`](../spikes/03-codegen-and-cache/REPORT.md)).
+- [x] Spike 4: Unified prototype + blind fresh AI-agent trial with telemetry + `Handle` vs. `Slice` split ([`spikes/04-agent-convergence/`](../spikes/04-agent-convergence/REPORT.md)).
+
+---
+
+## Phase 1 — Foundation: Grammar, Hardened Formal Core & Stage-0 Vertical Slice *(Active)*
+- [x] Lock `docs/CHARTER.md`, `docs/ROADMAP.md`, and `docs/REFERENCE.md`.
+- [ ] **M1.1 — Unambiguous Bison LR(1) Grammar (`grammar/`):**
+  - `grammar/rain.y` (`%expect 0`, `%expect-rr 0`), C17 lexer + driver compiled to `/tmp`, acceptance & rejection fixture suite covering all Rain v0.1 syntax (including rejecting comments).
+- [ ] **M1.2 — Hardened Lean 4 Core + Anti-Cheating `KernelCheck` (`formal/`):**
+  - `formal/RainCore.lean` proving region-depth safety, pointer-view vs. arena-handle soundness, wrong-arena impossibility, linear non-leak, `Panic`-free non-trapping, effect handler discharge, and unbounded BoC deadlock-freedom (`0 sorry`, constructive/`propext`).
+  - `formal/kernel_check.py` enforcing `-DwarningAsError=true -DautoImplicit=false`, rejecting `sorryAx`/`unsafe`/`@[implemented_by]`/`@[csimp]`/`@[extern]`/`import all`, and checking locked theorem signatures against `formal/baseline.json`.
+- [ ] **M1.3 — Stage-0 C17 Compiler Vertical Slice (`src/` + `tools/rain`):**
+  - Zero-dependency C17 compiler (`rainc`) built with `-std=c17 -Wall -Wextra -Werror` and tested under ASan + UBSan into `/tmp` / global cache (**0 bytes** in repo).
+  - Supports `rain check --json`, `rain build [--release]`, and `rain run` via the global content-addressed LRU cache (`~/.cache/rain`), compiling real `.rain` programs (structs, checked arithmetic, `Result`/`try`, `if`/`else`, `while`, linear `with var ... close`, inferred regions, `Cown`/`when`, `with Panic` effects) to native Apple Silicon / x86-64 executables.
+  - End-to-end test suite (`tests/run_all.py`) verifying grammar, Lean + `KernelCheck`, ASan/UBSan `rainc`, native compile-and-run programs, negative safety rejections, and 0-byte workspace bloat.
+
+---
+
+## Phase 2 — Full Ownership, Arenas, `Slice(r)`, Checked Math & Multi-Module Cache
+- [ ] Complete multi-module compilation (`module`, `import`, `pub`) with interface-hash cutoff inside `rainc`'s native global LRU cache.
+- [ ] Built-in `Arena(T)`, `Handle(T, r)` (compile-time region-branded + optional runtime slab generation for dynamic delete), `Bytes`, `Slice(r)`, and overflow-checked integer arithmetic (`Panic`-free by default).
+- [ ] Inline `test "..." { ... }` blocks and `rain test --json` runner.
+- [ ] Expand Lean 4 core onto `leanprover/cslib` (`ReductionSystem`, `LTS`, computable reference oracle) + audited `PaperLib` `SeparationAlgebra` (`TombstoneCell`).
+
+---
+
+## Phase 3 — Native Concurrency Runtime (`Cown`, `when`, `scope`, Effects) & TLA+ Sync
+- [ ] Native C17 runtime implementing adaptive spin-then-park canonical `Cown(T)` acquisition (inline fast path + async worker pool for fire-and-forget `when`).
+- [ ] Native structured `scope { spawn ... }` fork-join runtime over OS worker pool.
+- [ ] Lexical effect handlers compiling `with Net` to both `Blocking` threads and `kqueue`/`io_uring` state machines.
+- [ ] TLA+ TLC models synced to the real C17 scheduler + Lean 4 linearizability proof using audited `PaperLib` `Distributed/Linearizability`.
+
+---
+
+## Phase 4 — Audited C-ABI FFI, Capabilities & Systems Standard Library
+- [ ] Capability-confined OS layer (`Files`, `Net`, `Clock`, `Args`, `Env`, `Stdio`) with zero ambient authority and deterministic fakes for offline `rain test`.
+- [ ] Audited C-ABI FFI boundary linking static SHA-256-pinned native libraries (`sqlite3`, TLS, `zstd`) without leaking unsafety into Rain modules.
+- [ ] `rain format`, `rain fix`, `rain diff` (capability/effect/API delta audit), and `rain mcp` / `rain lsp`.
+
+---
+
+## Phase 5 — Real-World Pressure Testing & Stage-1 Self-Hosting
+- [ ] Build real versatile systems workloads in Rain (high-throughput HTTP/TCP proxy, concurrent KV storage engine, streaming parser, and compiler tooling).
+- [ ] Optional TPDE / Cranelift dev JIT runner for `< 20 ms` `rain test` loops.
+- [ ] Self-host `rainc` in Rain (Stage 1), verifying bit-for-bit bootstrap parity and compiling real systems codebases cleanly.
