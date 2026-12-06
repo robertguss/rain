@@ -163,6 +163,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/arena_graph.rain", ["10", "1", "3", "2", "1", "1", "99", "3"]),
         ("examples/multi_module/app.rain", ["225"]),
         ("examples/boc_bank.rain", ["1000", "1000", "1000", "3000"]),
+        ("examples/boc_parallel.rain", ["6000", "3000"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -425,6 +426,31 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R605",
         ),
         (
+            "reject_scope_sibling_mut_mut_race",
+            "module T\nfn bad() -> Int { var x = 0\n scope { spawn [var x] { x = 1 }\n spawn [var x] { x = 2 } }\n return x }\n",
+            "R604",
+        ),
+        (
+            "reject_scope_sibling_mut_read_race",
+            "module T\nfn bad() -> Int { var x = 0\n scope { spawn [var x] { x = 1 }\n spawn [x] { print_int(x) } }\n return x }\n",
+            "R604",
+        ),
+        (
+            "reject_scope_unlisted_outer_var",
+            "module T\nfn bad() -> Int { let secret = 7\n var out = 0\n scope { spawn [var out] { out = secret } }\n return out }\n",
+            "R604",
+        ),
+        (
+            "reject_scope_linear_capture",
+            "module T\nlinear struct L { v: Int }\nfn close_l(l: take L) -> Unit { let L { v: _ } = l }\nfn bad() -> Int { let l = L { v: 1 }\n scope { spawn [l] { print_int(l.v) } }\n close_l(take l)\n return 0 }\n",
+            "R604",
+        ),
+        (
+            "reject_return_inside_spawn",
+            "module T\nfn bad() -> Int { var x = 0\n scope { spawn [var x] { return 1 } }\n return x }\n",
+            "R605",
+        ),
+        (
             "accept_arena_mutation_with_live_handle",
             "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v + handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
             None,
@@ -462,6 +488,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/multi_module/math_ops.rain", 2),
         ("examples/multi_module/app.rain", 2),
         ("examples/boc_bank.rain", 1),
+        ("examples/boc_parallel.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         if res.returncode != 0:
@@ -469,7 +496,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 6/6 inline tests across 4 modules")
+    print("PASS [rain test --json --sanitize] 7/7 inline tests across 5 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -586,7 +613,18 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             lines = [ln.strip() for ln in rr.stdout.strip().splitlines() if ln.strip()]
             if len(lines) != 4 or lines[3] != "3000":
                 raise AssertionError(f"{label} balance conservation violated: {lines}")
-    print("PASS [M3.1 BoC 8-thread 96k-transfer torture] 0 deadlocks, 0 TSan races, 0 ASan/UBSan errors, total=3000")
+        par_c = td / "boc_parallel.c"
+        peres = run_cmd([str(rainc), "emit-c", "--mode", "bin", "examples/boc_parallel.rain", "-o", str(par_c)])
+        if peres.returncode != 0:
+            raise AssertionError(f"emit-c boc_parallel failed: {peres.stderr}")
+        par_tsan = td / "boc_parallel_tsan"
+        pcr = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=thread", "-pthread", str(par_c), "-o", str(par_tsan)], text=True, capture_output=True)
+        if pcr.returncode != 0:
+            raise AssertionError(f"compile boc_parallel TSan failed: {pcr.stderr}")
+        prr = subprocess.run([str(par_tsan)], text=True, capture_output=True, timeout=20)
+        if prr.returncode != 0 or [ln.strip() for ln in prr.stdout.strip().splitlines()] != ["6000", "3000"]:
+            raise AssertionError(f"boc_parallel TSan failed rc={prr.returncode} out={prr.stdout!r} err={prr.stderr!r}")
+    print("PASS [M3.1 & M3.2 TSan + ASan/UBSan] 8-thread BoC + pure-Rain 4-thread scope/spawn: 0 deadlocks, 0 races")
 
 
 def check_lru_cache_eviction() -> None:

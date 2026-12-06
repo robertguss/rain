@@ -510,6 +510,53 @@ static Stmt *parse_when_stmt(Parser *p, Stmt *st) {
     return st;
 }
 
+static Stmt *parse_scope_stmt(Parser *p, Stmt *st) {
+    (void)advance_tok(p);
+    st->kind = ST_SCOPE;
+    (void)expect_tok(p, TK_LBRACE, "'{'");
+    SpawnBlock buf[RAIN_SCOPE_SPAWN_MAX];
+    uint32_t scnt = 0u;
+    while (peek(p, 0u).kind != TK_RBRACE && peek(p, 0u).kind != TK_EOF && !p->failed) {
+        if (scnt >= RAIN_SCOPE_SPAWN_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "too many spawn blocks in scope", "limit spawns to 16 per scope");
+            p->failed = true;
+            break;
+        }
+        Token sp_tok = expect_tok(p, TK_SPAWN, "'spawn'");
+        (void)expect_tok(p, TK_LBRACKET, "'['");
+        SpawnBlock sb;
+        memset(&sb, 0, sizeof(sb));
+        sb.line = sp_tok.line;
+        do {
+            if (sb.capture_count >= RAIN_SPAWN_CAP_MAX) {
+                diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                         "too many captures in spawn", "reduce captured variables");
+                p->failed = true;
+                break;
+            }
+            bool is_mut = match_tok(p, TK_VAR);
+            Token cn = expect_tok(p, TK_LOWER, "captured variable name");
+            SpawnCapture *cap = &sb.captures[sb.capture_count++];
+            memset(cap, 0, sizeof(*cap));
+            copy_ident(cap->name, cn);
+            cap->is_mut = is_mut;
+            cap->line = cn.line;
+        } while (match_tok(p, TK_COMMA) && !p->failed);
+        (void)expect_tok(p, TK_RBRACKET, "']'");
+        sb.body = parse_block(p, &sb.body_count);
+        buf[scnt++] = sb;
+    }
+    (void)expect_tok(p, TK_RBRACE, "'}'");
+    st->u.scope_st.spawn_count = scnt;
+    if (scnt > 0u) {
+        size_t bytes = sizeof(SpawnBlock) * (size_t)scnt;
+        st->u.scope_st.spawns = (SpawnBlock *)arena_alloc(p->arena, bytes);
+        memcpy(st->u.scope_st.spawns, buf, bytes);
+    }
+    return st;
+}
+
 static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
     if (tok.kind == TK_LET || tok.kind == TK_VAR) {
         (void)advance_tok(p);
@@ -588,6 +635,9 @@ static Stmt *parse_stmt(Parser *p) {
     }
     if (tok.kind == TK_WHEN) {
         return parse_when_stmt(p, st);
+    }
+    if (tok.kind == TK_SCOPE) {
+        return parse_scope_stmt(p, st);
     }
     if (tok.kind == TK_HANDLE) {
         (void)advance_tok(p);

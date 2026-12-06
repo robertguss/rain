@@ -144,6 +144,14 @@ static TypeRef *check_expr_var(Checker *ck, Expr *e, Env *env, ParamMode expect_
                  bind->name, bind->moved_line);
         diag_add(ck->dl, "R206", e->line, e->col, msg, "pass with 'read'/'inout' instead");
     }
+    if (ck->spawn_depth > 0u && bind->scope_depth < ck->spawn_min_scope) {
+        char msg[180];
+        snprintf(msg, sizeof(msg),
+                 "outer variable '%s' must be explicitly listed in spawn [...] captures",
+                 bind->name);
+        diag_add(ck->dl, "R604", e->line, e->col, msg,
+                 "add variable to spawn [...] capture list");
+    }
     if (ck->when_depth > 0u && bind->scope_depth < ck->when_min_scope) {
         bool bad_cap = bind->is_mut || !bind->is_free || bind->is_ptr_view ||
                        bind->is_arena_handle ||
@@ -240,9 +248,10 @@ static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
                                     TypeRef *ret_ty, uint32_t effs) {
     TypeRef *it = check_expr(ck, e->u.wrap.inner, env, ret_ty, effs, MODE_TAKE);
     if (e->kind == EX_TRY) {
-        if (ck->when_depth > 0u) {
-            diag_add(ck->dl, "R605", e->line, e->col, "cannot use 'try' directly inside when block",
-                     "move fallible logic into a helper fn called from when");
+        if (ck->when_depth > 0u || ck->spawn_depth > 0u) {
+            diag_add(ck->dl, "R605", e->line, e->col,
+                     "cannot use 'try' directly inside when/spawn block",
+                     "move fallible logic into a helper fn called inside block");
         }
         if (strcmp(it->name, "Result") != 0 || it->arg0 == NULL || it->arg1 == NULL) {
             diag_add(ck->dl, "R306", e->line, e->col, "'try' requires Result(T, E)",
@@ -772,6 +781,99 @@ static void check_stmt_when(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     }
 }
 
+static void check_scope_sibling_races(Checker *ck, const Stmt *st) {
+    const char *mut_names[RAIN_SCOPE_SPAWN_MAX * RAIN_SPAWN_CAP_MAX];
+    uint32_t mut_cnt = 0u;
+    const char *all_names[RAIN_SCOPE_SPAWN_MAX * RAIN_SPAWN_CAP_MAX];
+    uint32_t all_cnt = 0u;
+    for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
+        const SpawnBlock *sb = &st->u.scope_st.spawns[s];
+        for (uint32_t c = 0u; c < sb->capture_count; c++) {
+            const SpawnCapture *cap = &sb->captures[c];
+            for (uint32_t k = 0u; k < c; k++) {
+                if (strcmp(sb->captures[k].name, cap->name) == 0) {
+                    diag_add(ck->dl, "R604", cap->line, 1u, "duplicate capture in spawn list",
+                             "list each captured variable once per spawn");
+                }
+            }
+            if (cap->is_mut && name_in_list(all_names, all_cnt, cap->name)) {
+                char msg[180];
+                snprintf(msg, sizeof(msg),
+                         "data race: '%s' captured mutably across sibling spawns", cap->name);
+                diag_add(ck->dl, "R604", cap->line, 1u, msg,
+                         "use distinct var outputs per spawn or wrap shared state in Cown(T)");
+            } else if (!cap->is_mut && name_in_list(mut_names, mut_cnt, cap->name)) {
+                char msg[180];
+                snprintf(msg, sizeof(msg),
+                         "data race: '%s' read while mutably captured by sibling spawn", cap->name);
+                diag_add(ck->dl, "R604", cap->line, 1u, msg,
+                         "use distinct vars per spawn or wrap shared state in Cown(T)");
+            }
+        }
+        for (uint32_t c = 0u; c < sb->capture_count; c++) {
+            const SpawnCapture *cap = &sb->captures[c];
+            all_names[all_cnt++] = cap->name;
+            if (cap->is_mut) {
+                mut_names[mut_cnt++] = cap->name;
+            }
+        }
+    }
+}
+
+static void check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                             uint32_t effs, uint32_t scope_depth) {
+    assert(st->u.scope_st.spawn_count <= RAIN_SCOPE_SPAWN_MAX);
+    check_scope_sibling_races(ck, st);
+    for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
+        SpawnBlock *sb = &st->u.scope_st.spawns[s];
+        Env senv = *env;
+        uint32_t base_count = senv.count;
+        for (uint32_t c = 0u; c < sb->capture_count; c++) {
+            SpawnCapture *cap = &sb->captures[c];
+            VarBind *ob = env_find(env, cap->name);
+            if (ob == NULL) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "unknown captured variable '%s' in spawn", cap->name);
+                diag_add(ck->dl, "R301", cap->line, 1u, msg, "declare variable before scope");
+                continue;
+            }
+            if (ob->moved) {
+                diag_add(ck->dl, "R206", cap->line, 1u, "cannot capture moved variable in spawn",
+                         "capture a live variable");
+            }
+            if (ob->is_linear) {
+                diag_add(ck->dl, "R604", cap->line, 1u, "cannot capture linear resource in spawn",
+                         "keep linear resources scoped to a single thread");
+            }
+            if (cap->is_mut) {
+                if (!ob->is_mut && !(ob->is_param && ob->param_mode == MODE_INOUT)) {
+                    diag_add(ck->dl, "R302", cap->line, 1u,
+                             "cannot mutably capture immutable binding", "declare with 'var'");
+                }
+                check_owner_lock(ck, env, ob->name, false, false, cap->line, 1u);
+            }
+            cap->resolved_type = ob->type_ref;
+            VarBind nb = make_local_bind(ck->prog, &senv, cap->name, ob->type_ref,
+                                         cap->is_mut, false, scope_depth + 1u);
+            nb.is_param = true;
+            nb.param_mode = cap->is_mut ? MODE_INOUT : MODE_READ;
+            env_push(ck, &senv, nb, cap->line);
+        }
+        uint32_t prev_sd = ck->spawn_depth;
+        uint32_t prev_sm = ck->spawn_min_scope;
+        ck->spawn_depth += 1u;
+        ck->spawn_min_scope = scope_depth + 1u;
+        bool sret = check_block(ck, sb->body, sb->body_count, &senv,
+                                ret_ty, effs, scope_depth + 1u);
+        ck->spawn_depth = prev_sd;
+        ck->spawn_min_scope = prev_sm;
+        if (!sret && base_count + sb->capture_count <= senv.count) {
+            check_unconsumed_from(ck, &senv, base_count + sb->capture_count,
+                                  sb->line, "spawn block exit");
+        }
+    }
+}
+
 static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                                uint32_t effs, uint32_t scope_depth) {
     if (st->kind == ST_IF) {
@@ -782,6 +884,10 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     }
     if (st->kind == ST_WHEN) {
         check_stmt_when(ck, st, env, ret_ty, effs, scope_depth);
+        return false;
+    }
+    if (st->kind == ST_SCOPE) {
+        check_stmt_scope(ck, st, env, ret_ty, effs, scope_depth);
         return false;
     }
     if (st->kind == ST_WHILE) {
@@ -826,6 +932,12 @@ static void check_stmt_assign(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, 
     if (b == NULL) {
         diag_add(ck->dl, "R301", st->line, st->col, "assignment to unknown variable",
                  "declare with 'var' first");
+        return;
+    }
+    if (ck->spawn_depth > 0u && b->scope_depth < ck->spawn_min_scope) {
+        diag_add(ck->dl, "R604", st->line, st->col,
+                 "cannot assign unlisted outer variable inside spawn",
+                 "add 'var name' to spawn [...] capture list");
         return;
     }
     if (ck->when_depth > 0u && b->scope_depth < ck->when_min_scope) {
@@ -885,10 +997,10 @@ static bool check_stmt(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
             return false;
         }
         case ST_RETURN: {
-            if (ck->when_depth > 0u) {
+            if (ck->when_depth > 0u || ck->spawn_depth > 0u) {
                 diag_add(ck->dl, "R605", st->line, st->col,
-                         "cannot return directly out of when block",
-                         "move early-return logic into a helper fn called inside when");
+                         "cannot return directly out of when/spawn block",
+                         "move early-return logic into a helper fn called inside block");
             }
             TypeRef *t = check_expr(ck, st->u.ret_st.value, env, ret_ty, effs, MODE_TAKE);
             const char *ret_reg = type_extract_region(ck->prog, t, 0u);
@@ -922,6 +1034,7 @@ static bool check_stmt(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         case ST_WHILE:
         case ST_WITH:
         case ST_WHEN:
+        case ST_SCOPE:
         case ST_HANDLE: return check_stmt_control(ck, st, env, ret_ty, effs, scope_depth);
     }
     return false;
@@ -945,7 +1058,7 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
-    Checker ck = {arena, prog, dl, 0u, 0u};
+    Checker ck = {arena, prog, dl, 0u, 0u, 0u, 0u};
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         FnDef *fn = &prog->fns[i];
         if (fn->is_extern) {

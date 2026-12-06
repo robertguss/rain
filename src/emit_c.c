@@ -10,10 +10,11 @@ typedef struct {
     char managed_vars[RAIN_MANAGED_COUNT_MAX][RAIN_IDENT_LEN_MAX];
     char managed_closers[RAIN_MANAGED_COUNT_MAX][160];
     uint32_t managed_count;
-    char ptr_locals[RAIN_WHEN_COWN_MAX * 2][RAIN_IDENT_LEN_MAX];
+    char ptr_locals[RAIN_SPAWN_CAP_MAX + RAIN_WHEN_COWN_MAX * 2][RAIN_IDENT_LEN_MAX];
     uint32_t ptr_local_count;
     uint32_t when_lock_ids[RAIN_MANAGED_COUNT_MAX];
     uint32_t when_lock_count;
+    uint32_t spawn_seq;
 } Emitter;
 
 static bool is_ptr_var(const Emitter *em, const char *name) {
@@ -372,10 +373,49 @@ static void emit_stmt_when(Emitter *em, const Stmt *st) {
     fprintf(o, "    rain_cown_release_all(_wh_%u, _wn_%u);\n    }\n", lid, lid);
 }
 
+static void emit_stmt_scope(Emitter *em, const Stmt *st) {
+    FILE *o = em->out;
+    uint32_t scnt = st->u.scope_st.spawn_count;
+    assert(scnt <= RAIN_SCOPE_SPAWN_MAX);
+    if (scnt == 0u) {
+        return;
+    }
+    uint32_t sid = ++em->tmp_id;
+    fprintf(o, "    {\n");
+    for (uint32_t s = 0u; s < scnt; s++) {
+        const SpawnBlock *sb = &st->u.scope_st.spawns[s];
+        fprintf(o, "    Rain_SpawnEnv_%u _senv_%u_%u = {", sb->emit_id, sid, s);
+        for (uint32_t c = 0u; c < sb->capture_count; c++) {
+            const SpawnCapture *cap = &sb->captures[c];
+            const char *sep = (c == 0u) ? "" : ",";
+            if (is_ptr_var(em, cap->name)) {
+                fprintf(o, "%s .%s = %s", sep, cap->name, cap->name);
+            } else {
+                fprintf(o, "%s .%s = &%s", sep, cap->name, cap->name);
+            }
+        }
+        fprintf(o, " };\n");
+    }
+    fprintf(o, "    pthread_t _sth_%u[%u];\n", sid, scnt);
+    for (uint32_t s = 0u; s < scnt; s++) {
+        const SpawnBlock *sb = &st->u.scope_st.spawns[s];
+        fprintf(o, "    (void)pthread_create(&_sth_%u[%u], NULL, "
+                   "rain_spawn_fn_%u, &_senv_%u_%u);\n",
+                sid, s, sb->emit_id, sid, s);
+    }
+    fprintf(o, "    for (uint32_t _si = 0u; _si < %uu; _si++) "
+               "(void)pthread_join(_sth_%u[_si], NULL);\n", scnt, sid);
+    fprintf(o, "    }\n");
+}
+
 static void emit_stmt_control(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
     if (st->kind == ST_WHEN) {
         emit_stmt_when(em, st);
+        return;
+    }
+    if (st->kind == ST_SCOPE) {
+        emit_stmt_scope(em, st);
         return;
     }
     if (st->kind == ST_IF) {
@@ -488,6 +528,7 @@ static void emit_stmt(Emitter *em, const Stmt *st) {
         case ST_WHILE:
         case ST_WITH:
         case ST_WHEN:
+        case ST_SCOPE:
         case ST_HANDLE:
             emit_stmt_control(em, st);
             return;
@@ -561,6 +602,71 @@ static void emit_test_runner(Emitter *em, const Program *prog) {
     fprintf(o, "    return failed == 0u ? 0 : 1;\n}\n");
 }
 
+static void emit_spawn_helpers_in_block(Emitter *em, Stmt *const *stmts, uint32_t count) {
+    FILE *o = em->out;
+    for (uint32_t i = 0u; i < count; i++) {
+        Stmt *st = stmts[i];
+        if (st->kind == ST_IF) {
+            emit_spawn_helpers_in_block(em, st->u.if_st.then_stmts, st->u.if_st.then_count);
+            emit_spawn_helpers_in_block(em, st->u.if_st.else_stmts, st->u.if_st.else_count);
+        } else if (st->kind == ST_WHILE) {
+            emit_spawn_helpers_in_block(em, st->u.while_st.body, st->u.while_st.body_count);
+        } else if (st->kind == ST_WITH) {
+            emit_spawn_helpers_in_block(em, st->u.with_st.body, st->u.with_st.body_count);
+        } else if (st->kind == ST_WHEN) {
+            emit_spawn_helpers_in_block(em, st->u.when_st.body, st->u.when_st.body_count);
+        } else if (st->kind == ST_HANDLE) {
+            emit_spawn_helpers_in_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
+        } else if (st->kind == ST_SCOPE) {
+            for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
+                SpawnBlock *sb = &st->u.scope_st.spawns[s];
+                emit_spawn_helpers_in_block(em, sb->body, sb->body_count);
+                sb->emit_id = em->spawn_seq++;
+                fprintf(o, "typedef struct {\n");
+                for (uint32_t c = 0u; c < sb->capture_count; c++) {
+                    char ct[128];
+                    c_type_name(sb->captures[c].resolved_type, ct);
+                    const char *q = sb->captures[c].is_mut ? "" : "const ";
+                    fprintf(o, "    %s%s *%s;\n", q, ct, sb->captures[c].name);
+                }
+                fprintf(o, "} Rain_SpawnEnv_%u;\n\n", sb->emit_id);
+                fprintf(o, "static void *rain_spawn_fn_%u(void *_raw) {\n", sb->emit_id);
+                fprintf(o, "    Rain_SpawnEnv_%u *_env = (Rain_SpawnEnv_%u *)_raw;\n",
+                        sb->emit_id, sb->emit_id);
+                const FnDef *saved_fn = em->cur_fn;
+                uint32_t saved_ptrs = em->ptr_local_count;
+                em->cur_fn = NULL;
+                em->ptr_local_count = 0u;
+                for (uint32_t c = 0u; c < sb->capture_count; c++) {
+                    char ct[128];
+                    c_type_name(sb->captures[c].resolved_type, ct);
+                    const char *q = sb->captures[c].is_mut ? "" : "const ";
+                    const char *nm = sb->captures[c].name;
+                    fprintf(o, "    %s%s *%s = _env->%s;\n", q, ct, nm, nm);
+                    strncpy(em->ptr_locals[em->ptr_local_count++], nm, RAIN_IDENT_LEN_MAX - 1u);
+                }
+                emit_block(em, sb->body, sb->body_count);
+                em->ptr_local_count = saved_ptrs;
+                em->cur_fn = saved_fn;
+                fprintf(o, "    return NULL;\n}\n\n");
+            }
+        }
+    }
+}
+
+static void emit_all_spawn_helpers(Emitter *em, const Program *prog, EmitMode mode) {
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        if (!prog->fns[i].is_extern) {
+            emit_spawn_helpers_in_block(em, prog->fns[i].body, prog->fns[i].body_count);
+        }
+    }
+    if (mode == EMIT_TEST) {
+        for (uint32_t t = 0u; t < prog->test_count; t++) {
+            emit_spawn_helpers_in_block(em, prog->tests[t].body, prog->tests[t].body_count);
+        }
+    }
+}
+
 bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl) {
     assert(prog != NULL);
     assert(out_path != NULL);
@@ -591,6 +697,7 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList
     memset(&em, 0, sizeof(em));
     em.prog = prog;
     em.out = o;
+    emit_all_spawn_helpers(&em, prog, mode);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         const FnDef *fn = &prog->fns[i];
         if (fn->is_extern) { continue; }

@@ -32,6 +32,8 @@ typedef struct {
     DiagList *dl;
     uint32_t when_depth;
     uint32_t when_min_scope;
+    uint32_t spawn_depth;
+    uint32_t spawn_min_scope;
 } Checker;
 
 extern TypeRef TY_INT;

@@ -42,7 +42,7 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
 
 ## Phase 3 — Native Concurrency Runtime (`Cown`, `when`, `scope`, Effects) & TLA+ Sync *(Active)*
 - [x] **M3.1 — Native `Cown(T)` & `when (a, b)` Runtime:** Adaptive spin-then-park canonical `Cown(T)` acquisition (zero recursion, zero post-init dynamic allocation via static bounded pools), static capture/duplicate/non-cown checks (`R601`/`R602`/`R603`/`R605`), and 8-thread 96,000-transfer TSan + ASan/UBSan conservation proof (`examples/boc_bank.rain`).
-- [ ] **M3.2 — Native Structured `scope { spawn ... }` Fork-Join Runtime:** OS worker threads, static sibling capture-race rejection (`R604`), and pure-Rain parallel workloads.
+- [x] **M3.2 — Native Structured `scope { spawn ... }` Fork-Join Runtime:** Zero-heap stack-framed OS fork-join threads, static sibling capture-race & unlisted-capture rejection (`R604`), and pure-Rain 4-thread parallel BoC conservation verified under TSan + ASan/UBSan (`examples/boc_parallel.rain`).
 - [ ] **M3.3 — Lexical `Net` Effect Handlers, TLA+ TLC Sync & Lean Linearizability:** Lexical `handle Net with Blocking / IoUring` dispatch, TLA+ TLC verification synced to the C17 scheduler, and Lean 4 linearizability theorem.
 
 ---

@@ -1,0 +1,90 @@
+module BocParallel
+
+struct Account {
+    bal: Int
+}
+
+struct WorkConfig {
+    iters: Int,
+    step_amt: Int
+}
+
+fn transfer_step(src: inout Account, dst: inout Account, amt: Int) -> Unit {
+    if src.bal >= amt {
+        src = Account { bal: src.bal - amt }
+        dst = Account { bal: dst.bal + amt }
+    }
+}
+
+fn run_ring(a: Cown(Account), b: Cown(Account), c: Cown(Account), cfg: read WorkConfig) -> Int {
+    var i = 0
+    var ops = 0
+    while i < cfg.iters {
+        let amt = cfg.step_amt
+        when (a, b) {
+            transfer_step(inout a, inout b, amt)
+        }
+        when (b, c) {
+            transfer_step(inout b, inout c, amt)
+        }
+        when (c, a) {
+            transfer_step(inout c, inout a, amt)
+        }
+        ops = ops + 3
+        i = i + 1
+    }
+    return ops
+}
+
+fn main() -> Int {
+    let a = cown_new(Account { bal: 1000 })
+    let b = cown_new(Account { bal: 1000 })
+    let c = cown_new(Account { bal: 1000 })
+    let cfg = WorkConfig { iters: 500, step_amt: 10 }
+    var ops1 = 0
+    var ops2 = 0
+    var ops3 = 0
+    var ops4 = 0
+
+    scope {
+        spawn [a, b, c, cfg, var ops1] {
+            ops1 = run_ring(a, b, c, read cfg)
+        }
+        spawn [c, b, a, cfg, var ops2] {
+            ops2 = run_ring(c, b, a, read cfg)
+        }
+        spawn [b, c, a, cfg, var ops3] {
+            ops3 = run_ring(b, c, a, read cfg)
+        }
+        spawn [a, c, b, cfg, var ops4] {
+            ops4 = run_ring(a, c, b, read cfg)
+        }
+    }
+
+    print_int(ops1 + ops2 + ops3 + ops4)
+    when (a, b, c) {
+        print_int(a.bal + b.bal + c.bal)
+    }
+    return 0
+}
+
+test "parallel scope fork-join conserves balance" {
+    let a = cown_new(Account { bal: 500 })
+    let b = cown_new(Account { bal: 500 })
+    let c = cown_new(Account { bal: 500 })
+    let cfg = WorkConfig { iters: 200, step_amt: 5 }
+    var w1 = 0
+    var w2 = 0
+    scope {
+        spawn [a, b, c, cfg, var w1] {
+            w1 = run_ring(a, b, c, read cfg)
+        }
+        spawn [c, b, a, cfg, var w2] {
+            w2 = run_ring(c, b, a, read cfg)
+        }
+    }
+    expect_eq(w1 + w2, 1200)
+    when (a, b, c) {
+        expect_eq(a.bal + b.bal + c.bal, 1500)
+    }
+}

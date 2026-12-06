@@ -183,6 +183,11 @@ static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t cou
             scan_block_types(tc, st->u.with_st.body, st->u.with_st.body_count, emit_res);
         } else if (st->kind == ST_WHEN) {
             scan_block_types(tc, st->u.when_st.body, st->u.when_st.body_count, emit_res);
+        } else if (st->kind == ST_SCOPE) {
+            for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
+                scan_block_types(tc, st->u.scope_st.spawns[s].body,
+                                 st->u.scope_st.spawns[s].body_count, emit_res);
+            }
         } else if (st->kind == ST_HANDLE) {
             scan_block_types(tc, st->u.handle_st.body, st->u.handle_st.body_count, emit_res);
         }
