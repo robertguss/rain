@@ -565,14 +565,35 @@ static TypeRef *check_expr_index(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty
     return &TY_UNIT;
 }
 
+static void fmt_type_ref(const TypeRef *t, char *out, size_t cap) {
+    if (t == NULL) {
+        snprintf(out, cap, "Unknown");
+        return;
+    }
+    if (t->arg0 != NULL && t->arg1 != NULL) {
+        snprintf(out, cap, "%s(%s, %s)", t->name, t->arg0->name, t->arg1->name);
+    } else if (t->arg0 != NULL) {
+        snprintf(out, cap, "%s(%s)", t->name, t->arg0->name);
+    } else {
+        snprintf(out, cap, "%s", t->name);
+    }
+}
+
 static TypeRef *check_expr_binary(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
     TypeRef *lt = check_expr(ck, e->u.binary.lhs, env, ret_ty, effs, MODE_READ);
     TypeRef *rt = check_expr(ck, e->u.binary.rhs, env, ret_ty, effs, MODE_READ);
     TokKind op = e->u.binary.op;
     if (op == TK_AND || op == TK_OR) {
         if (!type_eq(lt, &TY_BOOL) || !type_eq(rt, &TY_BOOL)) {
-            diag_add(ck->dl, "R303", e->line, e->col, "boolean operator requires Bool operands",
-                     "ensure both sides are Bool");
+            char ls[96];
+            char rs[96];
+            char msg[240];
+            fmt_type_ref(lt, ls, sizeof(ls));
+            fmt_type_ref(rt, rs, sizeof(rs));
+            snprintf(msg, sizeof(msg),
+                     "boolean operator requires Bool operands, got %s and %s", ls, rs);
+            diag_add(ck->dl, "R303", e->line, e->col, msg,
+                     "convert or unwrap both operands to Bool");
         }
         return &TY_BOOL;
     }
@@ -616,8 +637,12 @@ static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
                      "move fallible logic into a helper fn called inside block");
         }
         if (strcmp(it->name, "Result") != 0 || it->arg0 == NULL || it->arg1 == NULL) {
-            diag_add(ck->dl, "R306", e->line, e->col, "'try' requires Result(T, E)",
-                     "apply try only to Result expressions");
+            char got[96];
+            char msg[180];
+            fmt_type_ref(it, got, sizeof(got));
+            snprintf(msg, sizeof(msg), "'try' requires Result(T, E), got %s", got);
+            diag_add(ck->dl, "R306", e->line, e->col, msg,
+                     "remove 'try' or apply it only to a Result(T, E) expression");
             return &TY_UNIT;
         }
         if (strcmp(ret_ty->name, "Result") != 0 || ret_ty->arg1 == NULL) {
@@ -1275,9 +1300,13 @@ static TypeRef *check_expr_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     if (fn == NULL) {
         char msg[180];
         if (e->u.call.callee_mod[0] != '\0') {
+            char hint[180];
             snprintf(msg, sizeof(msg), "unknown or private function '%s.%s'",
                      e->u.call.callee_mod, e->u.call.callee);
-            diag_add(ck->dl, "R402", e->line, e->col, msg, "mark function 'pub fn' in module");
+            snprintf(hint, sizeof(hint),
+                     "check exported 'pub fn' declarations in module '%s'",
+                     e->u.call.callee_mod);
+            diag_add(ck->dl, "R402", e->line, e->col, msg, hint);
         } else {
             snprintf(msg, sizeof(msg), "unknown function '%s'", e->u.call.callee);
             diag_add(ck->dl, "R308", e->line, e->col, msg, "declare fn or extern fn first");
@@ -1859,9 +1888,13 @@ static void check_stmt_let(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     }
     TypeRef *t = check_expr(ck, st->u.let_st.init, env, init_ret, effs, MODE_TAKE);
     if (annot != NULL && !type_assignable(t, annot)) {
-        char msg[160];
+        char want[96];
+        char got[96];
+        char msg[240];
+        fmt_type_ref(annot, want, sizeof(want));
+        fmt_type_ref(t, got, sizeof(got));
         snprintf(msg, sizeof(msg), "let/var type annotation mismatch: expected %s, got %s",
-                 annot->name, t->name);
+                 want, got);
         diag_add(ck->dl, "R303", st->line, st->col, msg, "match annotated type");
     }
     char frozen_reg[RAIN_IDENT_LEN_MAX] = "";
@@ -2528,21 +2561,16 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
-    assert(arena->capacity_bytes > arena->offset_bytes + (size_t)RAIN_ENV_SCRATCH_BYTES);
-    size_t orig_cap = arena->capacity_bytes;
-    arena->capacity_bytes = orig_cap - (size_t)RAIN_ENV_SCRATCH_BYTES;
     monomorphize_program(arena, prog, dl);
     if (dl->count != 0u) {
-        arena->capacity_bytes = orig_cap;
         return;
     }
     compute_sync_callgraph(prog);
+    RainArena env_sc = arena_carve_top(arena, (size_t)RAIN_ENV_SCRATCH_BYTES);
     Checker ck;
     memset(&ck, 0, sizeof(ck));
     ck.arena = arena;
-    ck.env_arena.base = arena->base + arena->capacity_bytes;
-    ck.env_arena.offset_bytes = 0u;
-    ck.env_arena.capacity_bytes = (size_t)RAIN_ENV_SCRATCH_BYTES;
+    ck.env_arena = env_sc;
     ck.prog = prog;
     ck.dl = dl;
     check_type_decls(&ck);
@@ -2560,7 +2588,8 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
             check_unconsumed_from(&ck, &env, 0u, prog->tests[t].line, "test block exit");
         }
     }
-    arena->capacity_bytes = orig_cap;
+    env_sc.offset_bytes = env_sc.capacity_bytes;
+    arena_release_top(arena, &env_sc);
     if (dl->count == 0u) {
         check_intervals_and_bounds(arena, prog, dl);
     }

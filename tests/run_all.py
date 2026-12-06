@@ -194,6 +194,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/v04a_traits_luf.rain", ["522"]),
         ("examples/v04b_map_set.rain", ["57184", "210", "300"]),
         ("examples/v04c_io_std.rain", ["8192", "19", "1", "0"]),
+        ("examples/workloads/resp_db.rain", ["1111"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for rel, want in expected:
@@ -1565,10 +1566,15 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/v03b_vopr_sim.rain", 1),
         ("examples/v03c_isolate.rain", 1),
         ("examples/workloads/raft_lite.rain", 1),
+        ("examples/v04a_traits_luf.rain", 1),
+        ("examples/v04b_map_set.rain", 1),
+        ("examples/workloads/resp_db.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
+        pathlib.Path("/tmp/rain_resp_db.wal").unlink(missing_ok=True)
+        pathlib.Path("/tmp/rain_resp_db.tmp").unlink(missing_ok=True)
         for nid in (0, 1, 2):
             pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
         if res.returncode != 0:
@@ -1576,7 +1582,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 22/22 inline tests across 20 modules")
+    print("PASS [rain test --json --sanitize] 25/25 inline tests across 23 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -1758,7 +1764,31 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
                 pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
             if wrr.returncode != 0 or [ln.strip() for ln in wrr.stdout.strip().splitlines()] != wwant:
                 raise AssertionError(f"{wrel} TSan failed rc={wrr.returncode} out={wrr.stdout!r} err={wrr.stderr!r}")
-    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, KV store, HTTP/1.1 TCP server, event broker, FrozenArena, retry/or, v03b/c & 3-node Raft-lite: 0 deadlocks, 0 races")
+        sort_i = td / "sort.raini"
+        fmt_i = td / "fmt.raini"
+        sort_c = td / "sort.c"
+        fmt_c = td / "fmt.c"
+        resp_c = td / "resp_db.c"
+        resp_bin = td / "resp_db_tsan"
+        for icmd in [
+            [str(rainc), "iface", "std/sort.rain", "-o", str(sort_i)],
+            [str(rainc), "iface", "std/fmt.rain", "-o", str(fmt_i)],
+            [str(rainc), "emit-c", "--mode", "lib", "std/sort.rain", "-o", str(sort_c)],
+            [str(rainc), "emit-c", "--mode", "lib", "std/fmt.rain", "-o", str(fmt_c)],
+            [str(rainc), "emit-c", "--mode", "bin", "-I", str(sort_i), "-I", str(fmt_i), "examples/workloads/resp_db.rain", "-o", str(resp_c)],
+        ]:
+            ir = run_cmd(icmd)
+            if ir.returncode != 0:
+                raise AssertionError(f"resp_db TSan prep failed {icmd}: {ir.stderr}")
+        rcr = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=thread", "-pthread", str(sort_c), str(fmt_c), str(resp_c), "-o", str(resp_bin)], text=True, capture_output=True)
+        if rcr.returncode != 0:
+            raise AssertionError(f"compile resp_db TSan failed: {rcr.stderr}")
+        rrr = subprocess.run([str(resp_bin)], text=True, capture_output=True, timeout=20)
+        pathlib.Path("/tmp/rain_resp_db.wal").unlink(missing_ok=True)
+        pathlib.Path("/tmp/rain_resp_db.tmp").unlink(missing_ok=True)
+        if rrr.returncode != 0 or [ln.strip() for ln in rrr.stdout.strip().splitlines()] != ["1111"]:
+            raise AssertionError(f"resp_db TSan failed rc={rrr.returncode} out={rrr.stdout!r} err={rrr.stderr!r}")
+    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, KV store, HTTP/1.1 TCP server, event broker, FrozenArena, retry/or, v03b/c, 3-node Raft-lite & RESP KV DB: 0 deadlocks, 0 races")
 
 
 def check_ffi_security_gates(cache_dir: pathlib.Path) -> None:
@@ -3740,6 +3770,93 @@ def check_v04c_io_std_parallel_vopr(cache_dir: pathlib.Path) -> None:
     )
 
 
+def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    r = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--jobs",
+            "8",
+            "--seeds",
+            "5000",
+            "--faults",
+            "net,files,clock,oom,sched,crash",
+            "--rate",
+            "15",
+            "--sanitize",
+            "--json",
+            "examples/workloads/resp_db.rain",
+        ],
+        env=env,
+    )
+    if r.returncode != 0:
+        raise AssertionError(f"resp_db 5000-seed VOPR failed: {r.stdout} {r.stderr}")
+    p = json.loads(r.stdout)
+    if not p.get("ok") or p.get("passed") != 5000 or p.get("failed") != 0:
+        raise AssertionError(f"resp_db 5000-seed VOPR payload mismatch: {p}")
+    if p.get("faults_injected", 0) < 1000:
+        raise AssertionError(f"resp_db 5000-seed VOPR too few faults injected: {p}")
+    with tempfile.TemporaryDirectory(prefix="rain-v04d-reg-") as td_s:
+        td = pathlib.Path(td_s)
+        sub_ok = td / "sub_luf_ok.rain"
+        sub_ok.write_text(
+            "module SubLuf\n"
+            "wire(be) struct Hdr { magic: u32, code: u32 }\n"
+            "fn parse(raw: read ByteBuf) -> Int {\n"
+            "    let total = buf_len(read raw)\n"
+            "    let sl = raw[0 .. total]\n"
+            "    let hsz = wire_size(Hdr)\n"
+            "    var off = 0\n"
+            "    var sum = 0\n"
+            "    while off >= 0 and off <= 65536 {\n"
+            "        let end = off + hsz\n"
+            "        if end > total { return sum }\n"
+            "        let seg = sl[off .. end]\n"
+            "        let h = wire_view(Hdr, seg)\n"
+            "        sum = sum +% h.magic +% h.code\n"
+            "        off = end\n"
+            "    }\n"
+            "    return sum\n"
+            "}\n"
+            "fn main() -> Int { return 0 }\n"
+        )
+        sr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(sub_ok)], env=env)
+        if sr.returncode != 0:
+            raise AssertionError(f"v04d subslice LUF propagation regression failed: {sr.stdout}")
+        bad_diag = td / "bad_diag.rain"
+        bad_diag.write_text(
+            "module BadDiag\n"
+            "fn f(mybuf: read ByteBuf, start_pos: Int, end_pos: Int) -> Int {\n"
+            "    let bad_s = mybuf[start_pos .. end_pos]\n"
+            "    return slice_len(bad_s)\n"
+            "}\n"
+            "fn main() -> Int { return 0 }\n"
+        )
+        dr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_diag)], env=env)
+        if dr.returncode == 0 or "buf_len(mybuf)" not in dr.stdout or "mybuf[start_pos .. end_pos]" not in dr.stdout:
+            raise AssertionError(f"v04d concrete R504 fix_hint regression failed: {dr.stdout}")
+        bad_ty = td / "bad_ty.rain"
+        bad_ty.write_text(
+            "module BadTy\n"
+            "fn f(mybuf: read ByteBuf) -> Result(Int, Int) {\n"
+            "    let bad_t: Bool = buf_byte_at(read mybuf, 0)\n"
+            "    let bad_try = try 42\n"
+            "    return ok(bad_try)\n"
+            "}\n"
+            "fn main() -> Int { return 0 }\n"
+        )
+        tr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_ty)], env=env)
+        if tr.returncode == 0 or "Result(Int, Int)" not in tr.stdout or "got Int" not in tr.stdout:
+            raise AssertionError(f"v04d parameterized type diagnostic regression failed: {tr.stdout}")
+    print(
+        f"PASS [v0.4d RESP/KV 5000-seed parallel VOPR] 5000/5000 seeds "
+        f"({p['events_observed']} events, {p['faults_injected']} faults, 0 leaks, 0 deadlocks) "
+        "+ LUF subslice & concrete diagnostic regressions"
+    )
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -3772,6 +3889,7 @@ def main() -> int:
         check_v04a_traits_and_luf(cache_dir)
         check_v04b_map_and_set(cache_dir)
         check_v04c_io_std_parallel_vopr(cache_dir)
+        check_v04d_resp_db_vopr_hammer(cache_dir)
         check_deterministic_sim(cache_dir)
         check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)
@@ -3788,7 +3906,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1–7 (RAIN v0.3) CHECKS PASSED")
+    print("\nALL PHASE 1–8 (RAIN v0.4) CHECKS PASSED")
     return 0
 
 

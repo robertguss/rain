@@ -1584,23 +1584,25 @@ void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl) {
     ensure_decl_capacity(arena, prog);
     seed_and_validate_traits(arena, prog, dl);
     if (dl->count != 0u) { return; }
+    RainArena sc = arena_carve_top(arena, 16u * 1024u * 1024u);
     MonoCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.arena = arena;
     ctx.prog = prog;
     ctx.dl = dl;
-    ctx.gen_structs = (StructDef *)arena_alloc(arena, sizeof(StructDef) * RAIN_DECL_COUNT_MAX);
-    ctx.gen_enums = (EnumDef *)arena_alloc(arena, sizeof(EnumDef) * RAIN_DECL_COUNT_MAX);
-    ctx.gen_fns = (FnDef *)arena_alloc(arena, sizeof(FnDef) * RAIN_DECL_COUNT_MAX);
+    ctx.gen_structs = (StructDef *)arena_alloc(&sc, sizeof(StructDef) * RAIN_DECL_COUNT_MAX);
+    ctx.gen_enums = (EnumDef *)arena_alloc(&sc, sizeof(EnumDef) * RAIN_DECL_COUNT_MAX);
+    ctx.gen_fns = (FnDef *)arena_alloc(&sc, sizeof(FnDef) * RAIN_DECL_COUNT_MAX);
     partition_generics(&ctx);
     for (uint32_t iter = 0u; iter < 64u && dl->count == 0u; iter++) {
         ctx.changed = false;
         mono_pass_once(&ctx);
-        if (!ctx.changed) { return; }
+        if (!ctx.changed) { break; }
     }
     if (dl->count == 0u && ctx.changed) {
         diag_add(dl, "R303", 1u, 1u,
                  "polymorphic generic instantiation depth limit exceeded (64 passes)",
                  "avoid deeply chained or recursive generic instantiations");
     }
+    arena_release_top(arena, &sc);
 }

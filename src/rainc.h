@@ -687,6 +687,8 @@ typedef struct {
 
 bool arena_init(RainArena *arena, size_t capacity_bytes);
 void *arena_alloc(RainArena *arena, size_t size_bytes);
+RainArena arena_carve_top(RainArena *arena, size_t scratch_bytes);
+void arena_release_top(RainArena *arena, RainArena *scratch);
 void arena_destroy(RainArena *arena);
 
 void diag_init(DiagList *dl, RainArena *arena);

@@ -98,8 +98,8 @@ Backed by [`docs/research/05-v02-architecture-review.md`](research/05-v02-archit
 
 ---
 
-## Phase 8 — Rain v0.4: Real Systems Completeness *(In Progress)*
-Backed by [`docs/research/08-v04-architecture-plan.md`](research/08-v04-architecture-plan.md):
+## Phase 8 — Rain v0.4: Real Systems Completeness *(Complete)*
+Backed by [`docs/research/08-v04-architecture-plan.md`](research/08-v04-architecture-plan.md) and [`docs/research/09-v04-pressure-test.md`](research/09-v04-pressure-test.md):
 - [x] **v0.4a — Zero-Vtable Static Traits & PLDI 2025 Labeled Union-Find Wuffs:**
   - Unambiguous Bison IELR(1) grammar (`trait`, `impl`, `for`, `[T: Eq + Hash]`, dotted `import std.Sort` paths; 0 conflicts).
   - Static monomorphized traits (`Eq`, `Hash`, `Ord` + user traits, qualified `Trait.method(...)` dispatch, built-in impls for `Int`/`Bool`/`Bytes`/`Slice(r)`, decidable single-impl coherence & orphan rule `R315`, zero vtables).
@@ -108,5 +108,6 @@ Backed by [`docs/research/08-v04-architecture-plan.md`](research/08-v04-architec
   - Portable C17 Robin Hood open addressing with zero tombstones (backward-shift deletion), 87.5% load factor, geometric 2x growth with `RAIN_SIM_OOM` fault injection, OS CSPRNG / VOPR-seed deterministic keyed hashing, `K: Eq + Hash` trait bounds, and `defer`/`with`/`with cown` integration, plus constructive Lean 4 theorem #24 (`robin_hood_backshift_preserves_lookup`).
 - [x] **v0.4c — Unlimited `ByteBuf` I/O, Real `kqueue`/`epoll` Uncolored Reactor, `rain.toml` + `std/` & Parallel VOPR:**
   - Unlimited `tcp_recv_buf(read s, inout buf, max)` + `tcp_set_timeout(read s, ms)`, atomic `file_rename`/`file_remove`/`file_append_buf`/`file_exists` (OS + sim VFS with `--faults files,crash`), real non-blocking `kqueue` (macOS) / `epoll` (Linux) reactor behind `handle Net with IoUring`, minimal `rain.toml` + `std/` modules (`std/sort.rain`, `std/fmt.rain`), `sim_is_active() -> Bool`, rich `rain test --json` (`line`/`expected`/`actual`), parallel `rain sim --jobs N`, plus constructive Lean 4 theorem #25 (`atomic_rename_preserves_durable_snapshot`).
-- [ ] **v0.4d — Persistent RESP/KV Server, 5,000-Seed Parallel VOPR Hammer & Benchmarks:**
-  - Multi-client Redis-protocol (RESP) persistent KV server (`examples/workloads/resp_db.rain`) combining traits, `Map(Bytes, Bytes)`/`Set(Bytes)`, streaming `tcp_recv_buf` (>1 KB bulk strings), `handle Net with IoUring`, `wire(be)` + atomic `file_rename` WAL compaction, `isolate` untrusted RESP parser, **5,000/5,000 parallel VOPR seeds**, Rain vs C/Rust benchmarks, and Blind v0.4 Agent trial.
+- [x] **v0.4d — Persistent RESP/KV Server, 5,000-Seed Parallel VOPR Hammer, Benchmarks & Blind Trial:**
+  - Multi-client Redis-protocol (RESP) persistent KV server (`examples/workloads/resp_db.rain`) combining `std.Sort`/`std.Fmt`, `Map(Bytes, Bytes)`/`Set(Bytes)`, streaming `tcp_recv_buf` (>1 KB bulk strings), `handle Net with IoUring`, `wire(be)` + PLDI 2025 LUF WAL replay + atomic `file_rename` compaction, `isolate` untrusted RESP parser, **5,000/5,000 parallel VOPR seeds** (`115,884` events / `17,475` faults, 0 deadlocks, 0 leaks) + TSan + ASan/UBSan.
+  - Compiler arena scratch-compaction (`arena_carve_top`/`arena_release_top`), head-to-head Rain vs C17/Rust benchmarks, Blind v0.4 Agent trial (`docs/research/09-v04-pressure-test.md`), LUF `raw[0 .. total]` subslice propagation, and concrete parameterized diagnostics.

@@ -553,6 +553,14 @@ static bool has_var_le_len_off(const IState *s, const char *v, const char *c, in
             }
         }
     }
+    if (need_off > 0) { return false; }
+    for (uint32_t i = 0u; i < s->fact_count; i++) {
+        const RelFact *f = &s->facts[i];
+        if ((f->kind == RF_VAR_LE_VAR || f->kind == RF_VAR_LT_VAR) &&
+            strcmp(f->lhs, v) == 0 && has_var_le_len_direct(s, f->rhs, c, 0)) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -635,6 +643,14 @@ static bool is_append_only_builtin(const char *c) {
 
 static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops);
 
+static const char *len_fn_for_type(const TypeRef *ty) {
+    if (ty == NULL) { return "slice_len"; }
+    if (strcmp(ty->name, "ByteBuf") == 0) { return "buf_len"; }
+    if (strcmp(ty->name, "Bytes") == 0) { return "bytes_len"; }
+    if (strcmp(ty->name, "List") == 0) { return "list_len"; }
+    return "slice_len";
+}
+
 static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval idx_iv) {
     if (ic->dry_depth > 0u) { return; }
     const Expr *base = e->u.index_expr.base;
@@ -664,9 +680,15 @@ static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval 
         }
     }
     if (!ok_lo || !ok_hi) {
+        const char *bn = (base->kind == EX_VAR) ? base->u.var_name : "container";
+        const char *in = (idx->kind == EX_VAR) ? idx->u.var_name : "idx";
+        const char *lf = len_fn_for_type(base->resolved_type);
+        char hint[220];
+        snprintf(hint, sizeof(hint),
+                 "guard with 'if %s >= 0 and %s < %s(%s)' before indexing %s[%s]",
+                 in, in, lf, bn, bn, in);
         diag_add(ic->dl, "R504", e->line, e->col,
-                 "cannot prove index is within bounds [0, len)",
-                 "guard with 'if i >= 0 and i < *_len(xs)' or use checked *_get/*_byte_at");
+                 "cannot prove index is within bounds [0, len)", hint);
     }
 }
 
@@ -740,9 +762,16 @@ static void check_subslice_bounds(IChecker *ic, const Expr *e, const IState *s,
         }
     }
     if (!ok_lo || !ok_ord || !ok_hi) {
+        const char *bn = (base->kind == EX_VAR) ? base->u.var_name : "container";
+        const char *sn = (se->kind == EX_VAR) ? se->u.var_name : "start";
+        const char *en = (ee->kind == EX_VAR) ? ee->u.var_name : "end";
+        const char *lf = len_fn_for_type(base->resolved_type);
+        char hint[240];
+        snprintf(hint, sizeof(hint),
+                 "guard with 'if %s >= 0 and %s <= %s and %s <= %s(%s)' before %s[%s .. %s]",
+                 sn, sn, en, en, lf, bn, bn, sn, en);
         diag_add(ic->dl, "R504", e->line, e->col,
-                 "cannot prove subslice bounds 0 <= start <= end <= len",
-                 "guard with 'if a >= 0 and a <= b and b <= *_len(xs)' before xs[a .. b]");
+                 "cannot prove subslice bounds 0 <= start <= end <= len", hint);
     }
 }
 
@@ -1729,6 +1758,12 @@ static void bind_var_from_expr(const Program *prog, IState *s, const char *name,
         nv->len_range = iv_const((int64_t)dlen);
     } else if (init->kind == EX_SUBSLICE) {
         nv->len_range = sub_len;
+        int64_t sc = 0;
+        if (eval_static_const_int(prog, s, init->u.subslice.start, &sc) && sc == 0 &&
+            init->u.subslice.end->kind == EX_VAR &&
+            strcmp(init->u.subslice.end->u.var_name, name) != 0) {
+            istate_add_fact(s, RF_VAR_LE_LEN, init->u.subslice.end->u.var_name, name, 0);
+        }
     } else if (init->kind == EX_CALL && init->u.call.callee_mod[0] == '\0' &&
                strcmp(init->u.call.callee, "str_slice") == 0 && init->u.call.arg_count == 1u &&
                init->u.call.args[0].expr->kind == EX_STR) {

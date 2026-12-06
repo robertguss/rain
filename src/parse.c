@@ -1662,14 +1662,25 @@ static void parse_one_decl(Parser *p, Program *prog, StructDef *sbuf, EnumDef *e
     }
 }
 
+static void *copy_decl_array(RainArena *arena, const void *src, size_t elem_size, uint32_t count) {
+    if (count == 0u) {
+        return NULL;
+    }
+    size_t bytes = elem_size * (size_t)count;
+    void *dst = arena_alloc(arena, bytes);
+    memcpy(dst, src, bytes);
+    return dst;
+}
+
 static void parse_decls(Parser *p, Program *prog) {
-    StructDef *sbuf = (StructDef *)arena_alloc(p->arena, sizeof(StructDef) * RAIN_DECL_COUNT_MAX);
-    EnumDef *ebuf = (EnumDef *)arena_alloc(p->arena, sizeof(EnumDef) * RAIN_DECL_COUNT_MAX);
-    ConstDef *cbuf = (ConstDef *)arena_alloc(p->arena, sizeof(ConstDef) * RAIN_CONST_COUNT_MAX);
-    TraitDef *trbuf = (TraitDef *)arena_alloc(p->arena, sizeof(TraitDef) * RAIN_TRAIT_COUNT_MAX);
-    ImplDef *ibuf = (ImplDef *)arena_alloc(p->arena, sizeof(ImplDef) * RAIN_IMPL_COUNT_MAX);
-    FnDef *fbuf = (FnDef *)arena_alloc(p->arena, sizeof(FnDef) * RAIN_DECL_COUNT_MAX);
-    TestDef *tbuf = (TestDef *)arena_alloc(p->arena, sizeof(TestDef) * RAIN_TEST_COUNT_MAX);
+    RainArena sc = arena_carve_top(p->arena, 16u * 1024u * 1024u);
+    StructDef *sbuf = (StructDef *)arena_alloc(&sc, sizeof(StructDef) * RAIN_DECL_COUNT_MAX);
+    EnumDef *ebuf = (EnumDef *)arena_alloc(&sc, sizeof(EnumDef) * RAIN_DECL_COUNT_MAX);
+    ConstDef *cbuf = (ConstDef *)arena_alloc(&sc, sizeof(ConstDef) * RAIN_CONST_COUNT_MAX);
+    TraitDef *trbuf = (TraitDef *)arena_alloc(&sc, sizeof(TraitDef) * RAIN_TRAIT_COUNT_MAX);
+    ImplDef *ibuf = (ImplDef *)arena_alloc(&sc, sizeof(ImplDef) * RAIN_IMPL_COUNT_MAX);
+    FnDef *fbuf = (FnDef *)arena_alloc(&sc, sizeof(FnDef) * RAIN_DECL_COUNT_MAX);
+    TestDef *tbuf = (TestDef *)arena_alloc(&sc, sizeof(TestDef) * RAIN_TEST_COUNT_MAX);
     while (peek(p, 0u).kind != TK_EOF && !p->failed) {
         parse_one_decl(p, prog, sbuf, ebuf, cbuf, trbuf, ibuf, fbuf, tbuf);
     }
@@ -1682,13 +1693,17 @@ static void parse_decls(Parser *p, Program *prog) {
                  "add a fn, struct, enum, const, trait, impl, or test declaration");
         p->failed = true;
     }
-    prog->structs = sbuf;
-    prog->enums = ebuf;
-    prog->consts = cbuf;
-    prog->traits = trbuf;
-    prog->impls = ibuf;
-    prog->fns = fbuf;
-    prog->tests = tbuf;
+    prog->structs = (StructDef *)copy_decl_array(p->arena, sbuf, sizeof(StructDef),
+                                                 prog->struct_count);
+    prog->enums = (EnumDef *)copy_decl_array(p->arena, ebuf, sizeof(EnumDef), prog->enum_count);
+    prog->consts = (ConstDef *)copy_decl_array(p->arena, cbuf, sizeof(ConstDef),
+                                               prog->const_count);
+    prog->traits = (TraitDef *)copy_decl_array(p->arena, trbuf, sizeof(TraitDef),
+                                               prog->trait_count);
+    prog->impls = (ImplDef *)copy_decl_array(p->arena, ibuf, sizeof(ImplDef), prog->impl_count);
+    prog->fns = (FnDef *)copy_decl_array(p->arena, fbuf, sizeof(FnDef), prog->fn_count);
+    prog->tests = (TestDef *)copy_decl_array(p->arena, tbuf, sizeof(TestDef), prog->test_count);
+    arena_release_top(p->arena, &sc);
 }
 
 Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_count, DiagList *dl) {
