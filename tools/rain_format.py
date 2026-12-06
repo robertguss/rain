@@ -1,0 +1,268 @@
+import pathlib
+import sys
+from typing import List, Tuple
+
+
+KEYWORDS = {
+    "module", "import", "pub", "value", "linear", "arena", "struct",
+    "extern", "fn", "test", "let", "var", "if", "else", "while",
+    "return", "try", "with", "close", "when", "handle", "scope",
+    "spawn", "read", "inout", "take", "ok", "err", "true", "false",
+    "and", "or", "not",
+}
+BIN_OPS = {"->", "==", "!=", "<=", ">=", "=", "<", ">", "+", "*", "/", "%", "and", "or"}
+UNARY_PREV = {"", "(", "[", ",", ":", "=", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "return", "try", "and", "or", "not", "{"}
+TOP_STARTERS = {"module", "import", "pub", "value", "linear", "arena", "struct", "extern", "fn", "test"}
+
+
+def tokenize_rain(src: str) -> List[Tuple[str, str]]:
+    tokens: List[Tuple[str, str]] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c in (" ", "\t", "\r"):
+            i += 1
+            continue
+        if c == "\n":
+            if tokens and tokens[-1][0] != "NL":
+                tokens.append(("NL", "\n"))
+            i += 1
+            continue
+        if c == "#":
+            raise ValueError("Rain forbids '#' comments")
+        if c == "/" and i + 1 < n and src[i + 1] in ("/", "*"):
+            raise ValueError("Rain forbids '//' and '/*' comments")
+        if c == "-" and i + 1 < n and src[i + 1] == "-":
+            raise ValueError("Rain forbids '--' comments")
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if src[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            else:
+                raise ValueError("unterminated string literal")
+            tokens.append(("STR", src[i:j]))
+            i = j
+            continue
+        if c.isdigit():
+            j = i + 1
+            while j < n and src[j].isdigit():
+                j += 1
+            tokens.append(("INT", src[i:j]))
+            i = j
+            continue
+        if c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            word = src[i:j]
+            kind = "KW" if word in KEYWORDS else ("UPPER" if word[0].isupper() else "LOWER")
+            tokens.append((kind, word))
+            i = j
+            continue
+        two = src[i:i + 2]
+        if two in ("->", "==", "!=", "<=", ">="):
+            tokens.append(("OP", two))
+            i += 2
+            continue
+        if c in "{}()[],:.=<>+-*/%":
+            tokens.append(("PUNCT", c))
+            i += 1
+            continue
+        raise ValueError(f"illegal character {c!r}")
+    if tokens and tokens[-1][0] == "NL":
+        tokens.pop()
+    return tokens
+
+
+def render_inline(toks: List[Tuple[str, str]]) -> str:
+    out: List[str] = []
+    prev_prev_val = ""
+    prev_val = ""
+    prev_kind = ""
+    for kind, val in toks:
+        if kind == "NL":
+            continue
+        if not out:
+            out.append(val)
+            prev_val = val
+            prev_kind = kind
+            continue
+        need_space = True
+        if val in (")", "]", ",", ".", ":"):
+            need_space = False
+        elif prev_val in ("(", "[", "."):
+            need_space = False
+        elif val == "(":
+            need_space = (
+                prev_val in ("when", "if", "while", "return", "try", "and", "or", "not")
+                or prev_val in BIN_OPS
+                or prev_val == "-"
+            )
+        elif val == "[":
+            need_space = prev_val == "spawn"
+        elif val == "{":
+            need_space = True
+        elif prev_val == "{":
+            need_space = val != "}"
+        elif val == "}":
+            need_space = prev_val != "{"
+        elif prev_val == "-" and prev_prev_val in UNARY_PREV:
+            need_space = False
+        elif val == "-" and prev_val in UNARY_PREV:
+            need_space = prev_val not in ("(", "[")
+        elif prev_kind == "KW" and prev_val in ("read", "inout", "take") and val == "[":
+            need_space = False
+        if need_space:
+            out.append(" ")
+        out.append(val)
+        prev_prev_val = prev_val
+        prev_val = val
+        prev_kind = kind
+    return "".join(out)
+
+
+def is_inline_brace(buf: List[Tuple[str, str]], depth: int) -> bool:
+    if depth == 0 or not buf:
+        return False
+    first = buf[0][1]
+    if first == "handle":
+        return False
+    last_kind, _ = buf[-1]
+    return last_kind == "UPPER"
+
+
+def decl_group(first_tok: str, second_tok: str) -> str:
+    if first_tok == "module":
+        return "module"
+    if first_tok == "import":
+        return "import"
+    if first_tok == "extern" or (first_tok == "pub" and second_tok == "extern"):
+        return "extern"
+    return "decl"
+
+
+def format_rain(src: str) -> str:
+    tokens = tokenize_rain(src)
+    lines: List[str] = []
+    buf: List[Tuple[str, str]] = []
+    stack: List[str] = []
+    paren_depth = 0
+    inline_depth = 0
+    prev_top_group = ""
+
+    def flush_line() -> None:
+        nonlocal prev_top_group
+        if not buf:
+            return
+        text = render_inline(buf)
+        if len(stack) == 0:
+            t0 = buf[0][1]
+            t1 = buf[1][1] if len(buf) > 1 else ""
+            grp = decl_group(t0, t1)
+            if lines:
+                if grp == "decl" or grp != prev_top_group:
+                    lines.append("")
+            prev_top_group = grp
+        indent = "    " * len(stack)
+        lines.append(f"{indent}{text}")
+        buf.clear()
+
+    i = 0
+    n = len(tokens)
+    while i < n:
+        kind, val = tokens[i]
+        if kind == "NL":
+            if paren_depth == 0 and inline_depth == 0 and buf:
+                flush_line()
+            i += 1
+            continue
+        if val in ("(", "["):
+            paren_depth += 1
+            buf.append((kind, val))
+            i += 1
+            continue
+        if val in (")", "]"):
+            paren_depth = max(0, paren_depth - 1)
+            buf.append((kind, val))
+            i += 1
+            continue
+        if val == "{":
+            if inline_depth > 0 or is_inline_brace(buf, len(stack)):
+                inline_depth += 1
+                buf.append((kind, val))
+                i += 1
+                continue
+            is_struct = len(stack) == 0 and any(t[1] == "struct" for t in buf)
+            buf.append((kind, val))
+            flush_line()
+            stack.append("STRUCT" if is_struct else "BLOCK")
+            i += 1
+            continue
+        if val == "}":
+            if inline_depth > 0:
+                inline_depth -= 1
+                buf.append((kind, val))
+                i += 1
+                continue
+            flush_line()
+            if stack:
+                stack.pop()
+            nxt = tokens[i + 1][1] if i + 1 < n else ""
+            if nxt == "else" or nxt == "close":
+                buf.append((kind, val))
+            else:
+                indent = "    " * len(stack)
+                lines.append(f"{indent}}}")
+            i += 1
+            continue
+        if val == "," and stack and stack[-1] == "STRUCT" and paren_depth == 0 and inline_depth == 0:
+            buf.append((kind, val))
+            flush_line()
+            i += 1
+            continue
+        buf.append((kind, val))
+        i += 1
+
+    flush_line()
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def format_file(path: pathlib.Path, check_only: bool = False, write_in_place: bool = False) -> Tuple[str, bool]:
+    raw = path.read_text()
+    formatted = format_rain(raw)
+    changed = formatted != raw
+    if write_in_place and changed and not check_only:
+        path.write_text(formatted)
+    return formatted, changed
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    check_only = "--check" in args
+    write_flag = "--write" in args
+    files = [a for a in args if not a.startswith("--")]
+    if not files:
+        print("usage: rain format [--check] [--write] FILE", file=sys.stderr)
+        return 2
+    p = pathlib.Path(files[0])
+    try:
+        formatted, changed = format_file(p, check_only=check_only, write_in_place=write_flag)
+    except ValueError as exc:
+        print(f"format error: {exc}", file=sys.stderr)
+        return 1
+    if check_only:
+        return 1 if changed else 0
+    if not write_flag:
+        sys.stdout.write(formatted)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

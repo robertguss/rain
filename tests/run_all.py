@@ -8,6 +8,8 @@ import tempfile
 import tokenize
 from typing import List, Set, Tuple
 
+sys.dont_write_bytecode = True
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RAIN_CLI = REPO_ROOT / "tools" / "rain.py"
@@ -724,6 +726,112 @@ def check_ffi_security_gates(cache_dir: pathlib.Path) -> None:
     print("PASS [M4.2 audited FFI security gates] SHA-256 tamper, unlisted symbol, and missing manifest rejected")
 
 
+def check_agent_tooling(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir)}
+    with tempfile.TemporaryDirectory(prefix="rain-m43-tools-") as tmpd:
+        td = pathlib.Path(tmpd)
+        all_examples = sorted((REPO_ROOT / "examples").rglob("*.rain"))
+        for ex in all_examples:
+            r1 = run_cmd([sys.executable, str(RAIN_CLI), "format", str(ex)], env=env)
+            if r1.returncode != 0:
+                raise AssertionError(f"rain format failed on {ex}: {r1.stderr}")
+            tmp_f = td / ex.name
+            tmp_f.write_text(r1.stdout)
+            r2 = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(tmp_f)], env=env)
+            if r2.returncode != 0:
+                raise AssertionError(f"rain format not idempotent on {ex}")
+            if ex.parent == REPO_ROOT / "examples":
+                chk = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(tmp_f)], env=env)
+                if chk.returncode != 0 or not json.loads(chk.stdout).get("ok"):
+                    raise AssertionError(f"formatted {ex} failed rain check: {chk.stdout}")
+        ll_fmt = run_cmd([sys.executable, str(RAIN_CLI), "format", "examples/linear_ledger.rain"], env=env).stdout
+        if "src.bal - amt" not in ll_fmt or "unwrap_or(a1, -1)" not in ll_fmt:
+            raise AssertionError("binary/unary minus spacing regression in rain format")
+
+        ugly = td / "ugly.rain"
+        ugly.write_text("module   Demo\nstruct  Point{x:Int,y:Int}\nfn   add(a:Int,b:Int)->Int{let s=a+b\nreturn   s}\n")
+        chk_ugly = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(ugly)], env=env)
+        if chk_ugly.returncode == 0:
+            raise AssertionError("expected --check to exit non-zero on unformatted file")
+        wr = run_cmd([sys.executable, str(RAIN_CLI), "format", "--write", str(ugly)], env=env)
+        if wr.returncode != 0:
+            raise AssertionError(f"format --write failed: {wr.stderr}")
+        want_clean = "module Demo\n\nstruct Point {\n    x: Int,\n    y: Int\n}\n\nfn add(a: Int, b: Int) -> Int {\n    let s = a + b\n    return s\n}\n"
+        if ugly.read_text() != want_clean:
+            raise AssertionError(f"unexpected formatted output:\n{ugly.read_text()!r}")
+        chk_clean = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(ugly)], env=env)
+        if chk_clean.returncode != 0:
+            raise AssertionError("expected --check to pass after --write")
+
+        bad_cmt = td / "bad_cmt.rain"
+        bad_cmt.write_text("module C\n// comment\nfn main() -> Int { return 0 }\n")
+        if run_cmd([sys.executable, str(RAIN_CLI), "format", str(bad_cmt)], env=env).returncode == 0:
+            raise AssertionError("expected rain format to reject comment")
+
+        old_f = td / "old.rain"
+        new_f = td / "new.rain"
+        old_f.write_text(
+            "module Api\npub struct Token { id: Int }\npub fn calc(x: Int) -> Int { return x + 1 }\nfn helper(x: Int) -> Int { return x }\n"
+        )
+        same_f = td / "same.rain"
+        same_f.write_text(
+            "module Api\npub struct Token { id: Int }\npub fn calc(x: Int) -> Int { return x + 2 }\nfn helper(x: Int) -> Int { return x }\n"
+        )
+        new_f.write_text(
+            "module Api\nextern fn raw_hash(x: Int) -> Int with Ffi\npub fn calc(x: Int) -> Int with Net { return x + 1 }\npub fn added() -> Int { return 0 }\nfn helper(x: Int) -> Int with Files { return x }\n"
+        )
+        d_same = json.loads(run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(old_f), str(same_f)], env=env).stdout)
+        if d_same["breaking"] or d_same["capability_escalation"]:
+            raise AssertionError(f"body-only edit should not be breaking/escalation: {d_same}")
+        d_esc = json.loads(run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(old_f), str(new_f)], env=env).stdout)
+        if (
+            not d_esc["breaking"]
+            or not d_esc["capability_escalation"]
+            or d_esc["pub_structs"]["removed"] != ["Token"]
+            or d_esc["pub_fns"]["added"] != ["added"]
+            or d_esc["ffi_externs"]["added"] != ["raw_hash"]
+            or len(d_esc["effect_deltas"]) != 3
+        ):
+            raise AssertionError(f"unexpected semantic diff report: {d_esc}")
+
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "rain_check", "arguments": {"path": "examples/ffi_demo/app.rain"}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "rain_test", "arguments": {"path": "examples/os_capabilities.rain"}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "rain_diff", "arguments": {"old_path": str(old_f), "new_path": str(new_f)}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "rain_format", "arguments": {"path": str(ugly)}}},
+        ]
+        stdin_blob = "\n".join(json.dumps(r) for r in reqs) + "\n"
+        merged_env = os.environ.copy()
+        merged_env.update(env)
+        mcp = subprocess.run(
+            [sys.executable, str(RAIN_CLI), "mcp"],
+            cwd=REPO_ROOT,
+            input=stdin_blob,
+            text=True,
+            capture_output=True,
+            env=merged_env,
+            timeout=30,
+        )
+        if mcp.returncode != 0:
+            raise AssertionError(f"rain mcp failed rc={mcp.returncode} err={mcp.stderr}")
+        resps = [json.loads(ln) for ln in mcp.stdout.strip().splitlines() if ln.strip()]
+        if [r["id"] for r in resps] != [1, 2, 3, 4, 5, 6]:
+            raise AssertionError(f"unexpected MCP response ids: {resps}")
+        tool_names = [t["name"] for t in resps[1]["result"]["tools"]]
+        if tool_names != ["rain_check", "rain_test", "rain_diff", "rain_format"]:
+            raise AssertionError(f"unexpected MCP tool list: {tool_names}")
+        chk_res = json.loads(resps[2]["result"]["content"][0]["text"])
+        tst_res = json.loads(resps[3]["result"]["content"][0]["text"])
+        dif_res = json.loads(resps[4]["result"]["content"][0]["text"])
+        fmt_res = json.loads(resps[5]["result"]["content"][0]["text"])
+        if not chk_res["ok"] or not tst_res["ok"] or tst_res["passed"] != 1 or not dif_res["capability_escalation"] or fmt_res["changed"]:
+            raise AssertionError(f"unexpected MCP tool call payloads: {chk_res} {tst_res} {dif_res} {fmt_res}")
+    print(f"PASS [M4.3 agent tooling] rain format ({len(all_examples)} examples idempotent), rain diff, rain mcp (4 live JSON-RPC tools)")
+
+
 def check_lru_cache_eviction() -> None:
     lru_dir = pathlib.Path(tempfile.mkdtemp(prefix="rain-lru-test-"))
     try:
@@ -811,6 +919,7 @@ def main() -> int:
         check_negative_and_positive_cases(cache_dir)
         check_multi_module_and_tests(cache_dir)
         check_ffi_security_gates(cache_dir)
+        check_agent_tooling(cache_dir)
         check_boc_multithread_tsan(cache_dir)
     finally:
         shutil.rmtree(cache_dir, ignore_errors=True)
@@ -824,7 +933,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1, PHASE 2 & PHASE 3 CHECKS PASSED")
+    print("\nALL PHASE 1, PHASE 2, PHASE 3 & PHASE 4 CHECKS PASSED")
     return 0
 
 

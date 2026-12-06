@@ -8,6 +8,8 @@ import subprocess
 import sys
 from typing import Dict, List, Set, Tuple
 
+sys.dont_write_bytecode = True
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_FILES = [
@@ -398,10 +400,27 @@ def run_check(rainc: pathlib.Path, root: pathlib.Path, src_path: pathlib.Path, a
 def main() -> int:
     args = sys.argv[1:]
     if not args:
-        print("usage: rain check|build|run|test [--json] [--release] [--sanitize] FILE [-o OUT]", file=sys.stderr)
+        print(
+            "usage: rain check|build|run|test|format|diff|mcp [--json] [--release] [--sanitize] [--ffi MANIFEST] FILE [-o OUT]",
+            file=sys.stderr,
+        )
         return 2
     cmd = args[0]
     rest = args[1:]
+    tools_dir = str(pathlib.Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    if cmd == "mcp":
+        from rain_mcp import serve_stdio
+        return serve_stdio()
+    if cmd == "format":
+        from rain_format import main as format_main
+        sys.argv = ["rain format"] + rest
+        return format_main()
+    if cmd == "diff":
+        from rain_diff import main as diff_main
+        sys.argv = ["rain diff"] + rest
+        return diff_main()
     sanitize = "--sanitize" in rest
     release = "--release" in rest
     as_json = "--json" in rest
