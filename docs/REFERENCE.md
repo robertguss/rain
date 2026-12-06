@@ -1,6 +1,6 @@
-# Rain Language Reference (v0.1 Draft)
+# Rain Language Reference (v0.2)
 
-This reference defines the Rain v0.1 syntax and static semantics locked by [`CHARTER.md`](CHARTER.md) and verified by the Bison LR(1) grammar in [`grammar/rain.y`](../grammar/rain.y).
+This reference defines the Rain v0.2 syntax and static semantics locked by [`CHARTER.md`](CHARTER.md) and verified by the Bison IELR(1) grammar in [`grammar/rain.y`](../grammar/rain.y).
 
 ---
 

@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import pathlib
+import random
 import shutil
 import subprocess
 import sys
@@ -33,7 +34,7 @@ def snapshot_repo_files() -> Set[str]:
     return found
 
 
-def strip_c_strings_and_check_comments(text: str) -> List[int]:
+def strip_c_strings_and_check_comments(text: str, check_rain: bool = False) -> List[int]:
     bad_lines: List[int] = []
     i = 0
     n = len(text)
@@ -73,6 +74,10 @@ def strip_c_strings_and_check_comments(text: str) -> List[int]:
         if c == "/" and i + 1 < n and text[i + 1] in ("/", "*"):
             bad_lines.append(line)
             i += 2
+            continue
+        if check_rain and ((c == "#") or (c == "-" and i + 1 < n and text[i + 1] == "-")):
+            bad_lines.append(line)
+            i += 2 if c == "-" else 1
             continue
         i += 1
     return bad_lines
@@ -150,11 +155,7 @@ def audit_zero_comments() -> None:
                     if "\\*" in ln or "(*" in ln:
                         lines.append(idx)
             elif p.suffix == ".rain":
-                text = p.read_text()
-                lines = strip_c_strings_and_check_comments(text) + check_lean_comments(text)
-                for idx, ln in enumerate(text.splitlines(), 1):
-                    if "#" in ln:
-                        lines.append(idx)
+                lines = strip_c_strings_and_check_comments(p.read_text(), check_rain=True)
             else:
                 continue
             if lines:
@@ -1308,6 +1309,89 @@ def check_deterministic_sim(cache_dir: pathlib.Path) -> None:
     print(f"PASS [v0.2c rain sim] 100/100 fault-injected cluster seeds ({p1['faults_injected']} faults), 50/50 workload sched seeds, bug shrink -> 1 fault + exact replay verified")
 
 
+def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
+    rainc = next((cache_dir / "toolchain").glob("rainc-*"))
+    rng = random.Random(0x5241494E)
+
+    def gen_expr(depth: int) -> Tuple[str, str]:
+        if depth <= 0:
+            kind = rng.choice(["val", "cdiv", "udiv", "net"])
+        else:
+            kind = rng.choice(["val", "cdiv", "udiv", "net", "handle", "seq", "seq"])
+        if kind == "val":
+            n = rng.randint(1, 50)
+            return f"(.val {n})", f"    _ = {n}\n"
+        if kind == "cdiv":
+            a = rng.randint(1, 50)
+            return f"(.checkedDiv {a} 3)", f"    _ = div_checked({a}, d)\n"
+        if kind == "udiv":
+            a = rng.randint(1, 50)
+            return f"(.uncheckedDiv {a} 3)", f"    _ = {a} / d\n"
+        if kind == "net":
+            return "(.netRead 1)", "    _ = net_loopback_roundtrip(read msg)\n"
+        if kind == "handle":
+            le, re_code = gen_expr(depth - 1)
+            indented = "".join("    " + ln for ln in re_code.splitlines(keepends=True))
+            return f"(.handleNet {le})", f"    handle Net with MockNet {{\n{indented}    }}\n"
+        le1, r1 = gen_expr(depth - 1)
+        le2, r2 = gen_expr(depth - 1)
+        return f"(.seq {le1} {le2})", r1 + r2
+
+    cases_lean: List[str] = []
+    cases_rain: List[str] = []
+    for idx in range(200):
+        has_net = (idx & 1) != 0
+        has_panic = (idx & 2) != 0
+        le, body = gen_expr(rng.randint(1, 3))
+        l_net = "true" if has_net else "false"
+        l_pan = "true" if has_panic else "false"
+        cases_lean.append(f"  IO.println (RainCore.checkEffectBool {{ net := {l_net}, panic := {l_pan} }} {le})")
+        effs = []
+        if has_net:
+            effs.append("Net")
+        if has_panic:
+            effs.append("Panic")
+        wclause = (" with " + ", ".join(effs)) if effs else ""
+        rain_src = (
+            f"module DiffOracle{idx}\n"
+            f"fn probe(d: Int) -> Int{wclause} {{\n"
+            f"    let msg = \"ok\"\n"
+            f"{body}"
+            f"    return 0\n"
+            f"}}\n"
+        )
+        cases_rain.append(rain_src)
+
+    with tempfile.TemporaryDirectory(prefix="rain-lean-oracle-") as tmpd:
+        td = pathlib.Path(tmpd)
+        driver = td / "oracle_driver.lean"
+        core_src = (REPO_ROOT / "formal" / "RainCore.lean").read_text()
+        driver.write_text(core_src + "\ndef main : IO Unit := do\n" + "\n".join(cases_lean) + "\n")
+        lr = subprocess.run(["lean", "--run", str(driver)], text=True, capture_output=True, timeout=60)
+        if lr.returncode != 0:
+            raise AssertionError(f"Lean oracle driver failed: {lr.stdout}\n{lr.stderr}")
+        lean_verdicts = [ln.strip() == "true" for ln in lr.stdout.strip().splitlines() if ln.strip()]
+        if len(lean_verdicts) != 200:
+            raise AssertionError(f"Expected 200 Lean verdicts, got {len(lean_verdicts)}")
+        accepts = 0
+        rejects = 0
+        for idx, (want_ok, rain_src) in enumerate(zip(lean_verdicts, cases_rain)):
+            rp = td / f"case_{idx}.rain"
+            rp.write_text(rain_src)
+            cr = subprocess.run([str(rainc), "check", "--json", str(rp)], text=True, capture_output=True)
+            got_ok = (cr.returncode == 0) and json.loads(cr.stdout).get("ok", False)
+            if got_ok != want_ok:
+                raise AssertionError(
+                    f"Lean oracle vs rainc mismatch on case {idx}: lean={want_ok}, rainc={got_ok}\n"
+                    f"source:\n{rain_src}\nrainc out: {cr.stdout}"
+                )
+            if want_ok:
+                accepts += 1
+            else:
+                rejects += 1
+    print(f"PASS [v0.2d Lean 4 differential oracle] 200/200 generated programs matched RainCore.checkEffectBool ({accepts} accept, {rejects} reject)")
+
+
 def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     cc = "/usr/bin/clang" if (sys.platform == "darwin" and pathlib.Path("/usr/bin/clang").is_file()) else "clang"
@@ -1473,6 +1557,7 @@ def main() -> int:
         check_ffi_security_gates(cache_dir)
         check_agent_tooling(cache_dir)
         check_deterministic_sim(cache_dir)
+        check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)
         check_boc_multithread_tsan(cache_dir)
     finally:
@@ -1487,7 +1572,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1, PHASE 2, PHASE 3, PHASE 4 & PHASE 5 CHECKS PASSED")
+    print("\nALL PHASE 1–6 (RAIN v0.2) CHECKS PASSED")
     return 0
 
 

@@ -2,11 +2,11 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Phase 6 — Rain v0.2 Architecture & Production Foundations (`v0.2a`–`v0.2d`)
+## Current Phase: Phases 0–6 Complete (Rain v0.2 — Verified Self-Hosted Fixed Point, Deterministic Simulation & Lean Oracle Parity)
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Locked architectural pillars and non-goals.
-2. [`docs/REFERENCE.md`](docs/REFERENCE.md) — Rain v0.1 syntax and static semantics contract.
+2. [`docs/REFERENCE.md`](docs/REFERENCE.md) — Rain v0.2 syntax and static semantics contract.
 3. [`docs/STYLE.md`](docs/STYLE.md) — Rain TigerStyle engineering, assertion, arena, and function-cap rules.
 4. [`docs/ROADMAP.md`](docs/ROADMAP.md) — Ordered milestones and exit gates.
 
