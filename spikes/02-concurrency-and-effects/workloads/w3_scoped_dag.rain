@@ -1,0 +1,16 @@
+extern fn traverse_slice(graph: Int)
+extern fn record_metric(sink: Int)
+
+fn parallel_dag_walk(graph: Int, metrics: cown Metrics) {
+    scope {
+        spawn [graph] {
+            traverse_slice(graph)
+        }
+        spawn [graph] {
+            traverse_slice(graph)
+        }
+    }
+    when (metrics) {
+        record_metric(metrics)
+    }
+}

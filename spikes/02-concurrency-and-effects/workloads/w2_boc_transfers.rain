@@ -1,0 +1,14 @@
+extern fn transfer_checked(src: Int, dst: Int)
+extern fn new_account(id: Int)
+
+fn cyclic_transfers(a: cown Account, b: cown Account, c: cown Account) {
+    when (a, b) {
+        transfer_checked(a, b)
+    }
+    when (b, c) {
+        transfer_checked(b, c)
+    }
+    when (c, a) {
+        transfer_checked(c, a)
+    }
+}

@@ -33,6 +33,6 @@ Every spike reports concrete, falsifiable numbers across four axes:
 | Spike | Focus | Status |
 | --- | --- | --- |
 | [`01-memory-and-views/`](01-memory-and-views/REPORT.md) | Variant A (MVS + one-bit `local` views + isolated arenas + linear resources) vs. Variant B (Lightweight lexical region borrows, Austral/BoCa-style) + Lean 4 core soundness proofs | **Complete** (6/6 workloads, 22/22 negative tests, 8/8 zero-`sorry` Lean 4 theorems) |
-| `02-concurrency-and-effects/` | BoC (`cowns` + `when`) + zero-coloring lexical effects vs. structured scoped threads & channels + TLA+ deadlock/race-freedom model + native benchmark | Next |
-| `03-codegen-and-cache/` | Fast dev backend (TPDE / Cranelift / Zig / C) + release LLVM + global content-addressed LRU cache (0 bytes in repo) | Planned |
+| [`02-concurrency-and-effects/`](02-concurrency-and-effects/REPORT.md) | BoC (`cowns` + `when`) + zero-coloring lexical effects vs. structured scoped threads & mutexes + TLA+ TLC verification + Lean 4 proofs + native M3 Max benchmark | **Complete** (4/4 TLC models, 3/3 zero-`sorry` Lean 4 theorems, 3/3 workloads, 8/8 negative tests, 36/36 native bench runs) |
+| `03-codegen-and-cache/` | Fast dev backend (TPDE / Cranelift / Zig / C) + release LLVM + global content-addressed LRU cache (0 bytes in repo) | Next |
 | `04-agent-convergence/` | Blind fresh-agent trial writing & repairing all 3 workloads using only a 1-page guide + compiler diagnostics | Planned |

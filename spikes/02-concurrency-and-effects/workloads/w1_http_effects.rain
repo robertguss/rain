@@ -1,0 +1,18 @@
+extern fn net_read(fd: Int) with Net
+extern fn net_write(fd: Int) with Net
+extern fn parse_checked(buf: Int)
+
+fn handle_request(fd: Int) with Net {
+    let raw = net_read(fd)
+    parse_checked(raw)
+    net_write(fd)
+}
+
+fn run_both_runtimes(fd: Int) {
+    handle Net with Blocking {
+        handle_request(fd)
+    }
+    handle Net with IoUring {
+        handle_request(fd)
+    }
+}
