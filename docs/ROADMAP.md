@@ -40,10 +40,10 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
 
 ---
 
-## Phase 3 — Native Concurrency Runtime (`Cown`, `when`, `scope`, Effects) & TLA+ Sync *(Active)*
+## Phase 3 — Native Concurrency Runtime (`Cown`, `when`, `scope`, Effects) & TLA+ Sync *(Complete)*
 - [x] **M3.1 — Native `Cown(T)` & `when (a, b)` Runtime:** Adaptive spin-then-park canonical `Cown(T)` acquisition (zero recursion, zero post-init dynamic allocation via static bounded pools), static capture/duplicate/non-cown checks (`R601`/`R602`/`R603`/`R605`), and 8-thread 96,000-transfer TSan + ASan/UBSan conservation proof (`examples/boc_bank.rain`).
 - [x] **M3.2 — Native Structured `scope { spawn ... }` Fork-Join Runtime:** Zero-heap stack-framed OS fork-join threads, static sibling capture-race & unlisted-capture rejection (`R604`), and pure-Rain 4-thread parallel BoC conservation verified under TSan + ASan/UBSan (`examples/boc_parallel.rain`).
-- [ ] **M3.3 — Lexical `Net` Effect Handlers, TLA+ TLC Sync & Lean Linearizability:** Lexical `handle Net with Blocking / IoUring` dispatch, TLA+ TLC verification synced to the C17 scheduler, and Lean 4 linearizability theorem.
+- [x] **M3.3 — Lexical `Net` Effect Handlers, TLA+ TLC Sync & Lean Linearizability:** Native thread-local lexical `handle Net with Blocking / IoUring / MockNet` dispatch (real POSIX blocking sockets, macOS `kqueue`/`kevent` non-blocking I/O, and deterministic offline mock, inherited cleanly across `scope`/`spawn`, `examples/net_effects.rain`), synced TLA+ TLC verification (`formal/tla/RainCownRuntime.tla` — 0 deadlocks, canonical lock order, conservation, liveness), and Lean 4 `canonical_lock_order_acyclic` + `serialized_boc_transfers_linearizable` (**14/14 locked theorems**).
 
 ---
 

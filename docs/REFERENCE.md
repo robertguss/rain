@@ -73,9 +73,12 @@ fn parse_request[r](buf: read[r] Bytes) -> Result(RequestView(r), Int) {
   - `scope { spawn [snap] { ... } spawn [var part] { ... } }` runs structured fork-join tasks, rejecting sibling mutable/shared capture races.
   - `handle Net with IoUring { ... }` discharges the `Net` effect lexically without `async`/`await` coloring.
 - Expressions support standard precedence (tightest first): primary / postfix (`.field`, call), unary (`-`, `not`), multiplicative (`*`, `/`, `%`), additive (`+`, `-`), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), `and`, `or`. Arithmetic is overflow-checked (`add_checked`, `sub_checked`, `mul_checked`, `div_checked`, `div_floor`, `div_ceil`, `div_exact` return `Result` with zero `Panic` effect; trapping `/` and `%` require `with Panic`).
-- Built-in memory & region primitives (all panic-free):
+- Built-in memory, concurrency & effect primitives (all panic-free):
   - `Bytes` & `Slice(r)`: `bytes_len`, `bytes_print`, `bytes_push_byte`, `bytes_slice`, `slice_len`, `slice_print`, `slice_byte_at`, `slice_eq`.
   - `Arena(T)` & `Handle(T, r)`: `arena_new(T, cap)`, `arena_free(take a)`, `arena_len`, `arena_push`, `arena_get`, `arena_set`, `arena_remove`, `handle_id`.
+  - `Cown(T)` & `when`: `cown_new(val)`, `cown_id(c)`, canonical ascending lock order in `when (a, b) { ... }` (`R601` invalid capture, `R602` non-cown / region-or-linear payload, `R603` duplicate cown, `R605` return/try inside when).
+  - Structured `scope { spawn [snap, var out] { ... } }`: fork-join OS threads inheriting active lexical effect handlers, rejecting sibling mutable races and unlisted captures (`R604`).
+  - Lexical `Net` effect (`with Net`): `net_handler_kind()`, `net_loopback_roundtrip(read payload)` dispatched without async coloring under `handle Net with Blocking`, `handle Net with IoUring` (`kqueue` on macOS), or `handle Net with MockNet`.
 - Multi-module visibility & inline tests:
   - `import ModuleName` resolves `module_name.rain` (or `modulename.rain`) in the project directory; exported `pub fn`s are called qualified (`ModuleName.fn(...)`, `close ModuleName.fn(take x)`).
   - Private functions cannot be called cross-module (`R402`), and `pub linear struct`s cannot be constructed or destructured outside their defining module (`R403`).
