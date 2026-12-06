@@ -7,6 +7,7 @@ static void emit_cap_context_and_net(FILE *o) {
     fprintf(o, "typedef struct { int net_h; int files_h; int clock_h; int env_h; "
                "int stdio_h; } Rain_CapCtx;\n");
     fprintf(o, "static _Thread_local Rain_CapCtx g_rain_caps = { 0, 0, 0, 0, 0 };\n");
+    fprintf(o, "static void rain_cu_cap(void *p) { g_rain_caps = *(Rain_CapCtx *)p; }\n");
     fprintf(o, "static inline int64_t rain_net_handler_kind(void) {\n");
     fprintf(o, "    return (int64_t)g_rain_caps.net_h;\n}\n");
     fprintf(o, "static inline RainRes_Bytes_Int rain_net_roundtrip_blocking("

@@ -26,6 +26,12 @@ static bool lookup_math_builtin(const char *name, TypeRef **out_ret,
         *out_effs = EFF_PANIC;
         return true;
     }
+    if (strcmp(name, "panic") == 0) {
+        *out_ret = &TY_UNIT;
+        *out_arity = 1u;
+        *out_effs = EFF_PANIC;
+        return true;
+    }
     return false;
 }
 
@@ -33,10 +39,10 @@ static TypeRef *check_test_builtin(Checker *ck, Expr *e, Env *env,
                                    TypeRef *ret_ty, uint32_t effs) {
     assert(ck != NULL);
     assert(e != NULL);
-    if (ck->spawn_depth > 0u) {
-        diag_add(ck->dl, "R605", e->line, e->col,
-                 "cannot call expect/expect_eq directly inside spawn block",
-                 "store spawn result in a captured var or cown and assert after scope");
+    if (ck->spawn_depth > 0u || ck->isolate_depth > 0u) {
+        diag_add(ck->dl, ck->isolate_depth > 0u ? "R608" : "R605", e->line, e->col,
+                 "cannot call expect/expect_eq directly inside spawn/isolate block",
+                 "store or yield result and assert outside spawn/isolate");
     }
     bool valid_ret = (strcmp(ret_ty->name, "Result") == 0) &&
                      (ret_ty->arg1 != NULL) && type_eq(ret_ty->arg1, &TY_INT);
@@ -755,6 +761,9 @@ bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         if ((beffs & ~effs) != 0u) {
             diag_add(ck->dl, "R501", e->line, e->col, "builtin requires unhandled 'Panic' effect",
                      "use checked alternative (e.g. div_checked) or add 'with Panic'");
+        }
+        if ((beffs & EFF_PANIC) != 0u) {
+            check_unmanaged_linear_for_panic(ck, env, e->line);
         }
         if (e->u.call.arg_count != barity) {
             diag_add(ck->dl, "R309", e->line, e->col, "wrong argument count for builtin",

@@ -9,6 +9,16 @@ typedef enum {
 } ManagedKind;
 
 typedef struct {
+    bool is_cown;
+    char ctype[128];
+    char closer[160];
+} CleanupTramp;
+
+enum {
+    RAIN_TRAMP_MAX = 256u
+};
+
+typedef struct {
     const Program *prog;
     FILE *out;
     uint32_t tmp_id;
@@ -17,6 +27,7 @@ typedef struct {
     char managed_closers[RAIN_MANAGED_COUNT_MAX][160];
     ManagedKind managed_kind[RAIN_MANAGED_COUNT_MAX];
     uint32_t managed_cap_id[RAIN_MANAGED_COUNT_MAX];
+    uint32_t managed_cu_mark[RAIN_MANAGED_COUNT_MAX];
     uint32_t managed_count;
     char ptr_locals[RAIN_SPAWN_CAP_MAX + RAIN_WHEN_COWN_MAX * 2][RAIN_IDENT_LEN_MAX];
     uint32_t ptr_local_count;
@@ -25,7 +36,14 @@ typedef struct {
     uint32_t when_arm_id;
     char when_yield_var[RAIN_IDENT_LEN_MAX];
     uint32_t when_saved_managed;
+    uint32_t iso_id;
+    char iso_yield_var[RAIN_IDENT_LEN_MAX];
+    char iso_yield_ct[128];
+    uint32_t iso_saved_managed;
+    bool yield_to_isolate;
     uint32_t spawn_seq;
+    CleanupTramp tramps[RAIN_TRAMP_MAX];
+    uint32_t tramp_count;
 } Emitter;
 
 static bool is_ptr_var(const Emitter *em, const char *name) {
@@ -48,7 +66,25 @@ static bool is_ptr_var(const Emitter *em, const char *name) {
     return false;
 }
 
+static uint32_t find_or_add_tramp(Emitter *em, bool is_cown, const char *ctype,
+                                  const char *closer) {
+    for (uint32_t i = 0u; i < em->tramp_count; i++) {
+        if (em->tramps[i].is_cown == is_cown &&
+            strcmp(em->tramps[i].ctype, ctype) == 0 &&
+            strcmp(em->tramps[i].closer, closer) == 0) {
+            return i;
+        }
+    }
+    assert(em->tramp_count < RAIN_TRAMP_MAX);
+    uint32_t id = em->tramp_count++;
+    em->tramps[id].is_cown = is_cown;
+    strncpy(em->tramps[id].ctype, ctype, sizeof(em->tramps[id].ctype) - 1u);
+    strncpy(em->tramps[id].closer, closer, sizeof(em->tramps[id].closer) - 1u);
+    return id;
+}
+
 static void emit_managed_one(FILE *o, const Emitter *em, uint32_t idx) {
+    fprintf(o, "    rain_cleanup_pop_to(_cm_%u);\n", em->managed_cu_mark[idx]);
     if (em->managed_kind[idx] == MG_CAP) {
         fprintf(o, "    g_rain_caps = _prev_caps_%u;\n", em->managed_cap_id[idx]);
     } else if (em->managed_kind[idx] == MG_COWN) {
@@ -66,6 +102,7 @@ static void emit_managed_cleanups(Emitter *em) {
     assert(em->managed_count <= RAIN_MANAGED_COUNT_MAX);
     for (uint32_t i = em->when_lock_count; i > 0u; i--) {
         uint32_t lid = em->when_lock_ids[i - 1u];
+        fprintf(em->out, "    rain_cleanup_pop_to(_wcm_%u);\n", lid);
         fprintf(em->out, "    rain_cown_release_all(_wl_%u, _wn_%u);\n", lid, lid);
     }
     for (uint32_t i = em->managed_count; i > 0u; i--) {
@@ -156,6 +193,13 @@ static bool emit_call_expect_or_result(Emitter *em, const Expr *e, const char *c
     const char *c = e->u.call.callee;
     if (e->u.call.callee_mod[0] != '\0') {
         return false;
+    }
+    if (strcmp(c, "panic") == 0) {
+        char a0[RAIN_IDENT_LEN_MAX];
+        emit_expr(em, e->u.call.args[0].expr, a0);
+        fprintf(o, "    rain_trap(%s);\n", a0);
+        fprintf(o, "    int %s = 0;\n", out_var);
+        return true;
     }
     if (strcmp(c, "str_slice") == 0) {
         const Expr *se = e->u.call.args[0].expr;
@@ -647,6 +691,8 @@ static void emit_expr_field_read(Emitter *em, const Expr *e, const char *ct, con
     fprintf(o, "    %s %s = %s.%s;\n", ct, out_var, bv, e->u.field.field_name);
 }
 
+static void emit_expr_isolate(Emitter *em, const Expr *e, const char *ct, const char *out_var);
+
 static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MAX]) {
     assert(em != NULL);
     assert(e != NULL);
@@ -755,7 +801,7 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
                             e->u.when_ex.has_retry, out_var, ct);
             return;
         case EX_ISOLATE:
-            assert(false);
+            emit_expr_isolate(em, e, ct, out_var);
             return;
         case EX_BINARY:
         case EX_TRY:
@@ -797,6 +843,8 @@ static void emit_when_arm_setup(Emitter *em, const WhenArm *arm, uint32_t lid, b
     }
     fprintf(o, " };\n");
     fprintf(o, "    uint32_t _wn_%u = rain_cown_acquire_all(_wl_%u, %uu);\n", lid, lid, cnt);
+    fprintf(o, "    Rain_WhenLockCtx _wctx_%u = { _wl_%u, _wn_%u };\n", lid, lid, lid);
+    fprintf(o, "    uint32_t _wcm_%u = rain_cleanup_push(rain_cu_when, &_wctx_%u);\n", lid, lid);
     if (multi) { fprintf(o, "    bool _w_did_retry_%u = false;\n", lid); }
 }
 
@@ -808,15 +856,18 @@ static void emit_when_arm_finish(FILE *o, uint32_t wid, uint32_t lid, uint32_t c
         fprintf(o, "            _w_all_v_%u[_w_all_n_%u] = atomic_load(&_wh_%u[_ri]->version);\n",
                 wid, wid, lid);
         fprintf(o, "            _w_all_n_%u += 1u;\n        }\n", wid);
+        fprintf(o, "        rain_cleanup_pop_to(_wcm_%u);\n", lid);
         fprintf(o, "        rain_cown_release_all(_wl_%u, _wn_%u);\n    } else {\n", lid, lid);
         fprintf(o, "        bool _wb_%u = rain_cown_bump_versions(_wh_%u, _wm_%u, %uu);\n",
                 lid, lid, lid, cnt);
+        fprintf(o, "        rain_cleanup_pop_to(_wcm_%u);\n", lid);
         fprintf(o, "        rain_cown_release_all(_wl_%u, _wn_%u);\n", lid, lid);
         fprintf(o, "        if (_wb_%u) rain_cown_broadcast_if_waiters();\n", lid);
         fprintf(o, "        break;\n    }\n");
     } else {
         fprintf(o, "    bool _wb_%u = rain_cown_bump_versions(_wh_%u, _wm_%u, %uu);\n",
                 lid, lid, lid, cnt);
+        fprintf(o, "    rain_cleanup_pop_to(_wcm_%u);\n", lid);
         fprintf(o, "    rain_cown_release_all(_wl_%u, _wn_%u);\n", lid, lid);
         fprintf(o, "    if (_wb_%u) rain_cown_broadcast_if_waiters();\n", lid);
     }
@@ -832,11 +883,13 @@ static void emit_when_arm_body(Emitter *em, const WhenArm *arm, uint32_t wid,
     uint32_t saved_ptrs = em->ptr_local_count;
     uint32_t prev_arm = em->when_arm_id;
     uint32_t prev_mg = em->when_saved_managed;
+    bool prev_yi = em->yield_to_isolate;
     char prev_yv[RAIN_IDENT_LEN_MAX];
     memcpy(prev_yv, em->when_yield_var, sizeof(prev_yv));
     em->when_lock_ids[em->when_lock_count++] = lid;
     em->when_arm_id = lid;
     em->when_saved_managed = em->managed_count;
+    em->yield_to_isolate = false;
     snprintf(em->when_yield_var, RAIN_IDENT_LEN_MAX, "%s", yield_var != NULL ? yield_var : "");
     fprintf(o, "    {\n");
     for (uint32_t i = 0u; i < cnt; i++) {
@@ -853,6 +906,7 @@ static void emit_when_arm_body(Emitter *em, const WhenArm *arm, uint32_t wid,
     em->when_lock_count -= 1u;
     em->when_arm_id = prev_arm;
     em->when_saved_managed = prev_mg;
+    em->yield_to_isolate = prev_yi;
     memcpy(em->when_yield_var, prev_yv, sizeof(prev_yv));
     if (multi_or_retry || yield_var != NULL) {
         fprintf(o, "    _rain_when_end_%u: ;\n", lid);
@@ -884,6 +938,39 @@ static void emit_when_chain(Emitter *em, const WhenArm *arms, uint32_t arm_count
     fprintf(o, "    rain_cown_wait_versions(_w_all_h_%u, _w_all_v_%u, _w_all_n_%u);\n",
             wid, wid, wid);
     fprintf(o, "    }\n");
+}
+
+static void emit_expr_isolate(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+    FILE *o = em->out;
+    uint32_t iid = ++em->tmp_id;
+    fprintf(o, "    %s %s; memset(&%s, 0, sizeof(%s));\n", ct, out_var, out_var, out_var);
+    fprintf(o, "    {\n    uint32_t _iso_i_%u = g_rain_isolate_top++;\n", iid);
+    fprintf(o, "    if (_iso_i_%u >= RAIN_ISOLATE_MAX) abort();\n", iid);
+    fprintf(o, "    g_rain_isolates[_iso_i_%u].cleanup_mark = g_rain_cleanup_top;\n", iid);
+    fprintf(o, "    g_rain_isolates[_iso_i_%u].trap_code = 0LL;\n", iid);
+    fprintf(o, "    if (setjmp(g_rain_isolates[_iso_i_%u].jb) == 0) {\n", iid);
+    uint32_t p_id = em->iso_id;
+    uint32_t p_mg = em->iso_saved_managed;
+    bool p_yi = em->yield_to_isolate;
+    char p_yv[RAIN_IDENT_LEN_MAX];
+    char p_yc[128];
+    memcpy(p_yv, em->iso_yield_var, sizeof(p_yv));
+    memcpy(p_yc, em->iso_yield_ct, sizeof(p_yc));
+    em->iso_id = iid;
+    em->iso_saved_managed = em->managed_count;
+    em->yield_to_isolate = true;
+    snprintf(em->iso_yield_var, sizeof(em->iso_yield_var), "%s", out_var);
+    snprintf(em->iso_yield_ct, sizeof(em->iso_yield_ct), "%s", ct);
+    emit_block(em, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+    em->iso_id = p_id;
+    em->iso_saved_managed = p_mg;
+    em->yield_to_isolate = p_yi;
+    memcpy(em->iso_yield_var, p_yv, sizeof(p_yv));
+    memcpy(em->iso_yield_ct, p_yc, sizeof(p_yc));
+    fprintf(o, "    } else {\n");
+    fprintf(o, "        %s = (%s){ .is_ok = false, .err = "
+               "g_rain_isolates[_iso_i_%u].trap_code };\n", out_var, ct, iid);
+    fprintf(o, "    }\n    _rain_iso_end_%u: ;\n    }\n", iid);
 }
 
 static void emit_stmt_when(Emitter *em, const Stmt *st) {
@@ -952,13 +1039,17 @@ static void emit_stmt_handle(Emitter *em, const Stmt *st) {
         assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
         uint32_t hid = ++em->tmp_id;
         fprintf(o, "    {\n    Rain_CapCtx _prev_caps_%u = g_rain_caps;\n", hid);
+        fprintf(o, "    uint32_t _cm_%u = rain_cleanup_push(rain_cu_cap, &_prev_caps_%u);\n",
+                hid, hid);
         fprintf(o, "    g_rain_caps.%s = %s;\n", field, tag);
         uint32_t idx = em->managed_count++;
         em->managed_kind[idx] = MG_CAP;
         em->managed_cap_id[idx] = hid;
+        em->managed_cu_mark[idx] = hid;
         emit_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
         em->managed_count -= 1u;
-        fprintf(o, "    g_rain_caps = _prev_caps_%u;\n    }\n", hid);
+        emit_managed_one(o, em, idx);
+        fprintf(o, "    }\n");
         return;
     }
     fprintf(o, "    {\n");
@@ -1156,10 +1247,15 @@ static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
     fprintf(o, "    atomic_init(&%s.hdr.version, 0ull);\n", cell_name);
     fprintf(o, "    %s.val = %s;\n", cell_name, iv);
     fprintf(o, "    Rain_Cown_%s %s = &%s;\n", m, st->u.with_cown_st.name, cell_name);
+    uint32_t tid = find_or_add_tramp(em, true, m, closer);
+    uint32_t cm = ++em->tmp_id;
+    fprintf(o, "    uint32_t _cm_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
+            cm, tid, cell_name);
     uint32_t idx = em->managed_count++;
     strncpy(em->managed_vars[idx], cell_name, RAIN_IDENT_LEN_MAX - 1u);
     strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
     em->managed_kind[idx] = MG_COWN;
+    em->managed_cu_mark[idx] = cm;
     emit_block(em, st->u.with_cown_st.body, st->u.with_cown_st.body_count);
     em->managed_count -= 1u;
     emit_managed_one(o, em, idx);
@@ -1176,12 +1272,19 @@ static void emit_stmt_control(Emitter *em, const Stmt *st) {
     if (st->kind == ST_DEFER) {
         assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
         char closer[160];
+        char dct[128];
         resolve_closer_sym(em->prog, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
                            st->u.defer_st.arg_type, closer);
+        c_type_name(st->u.defer_st.arg_type, dct);
+        uint32_t tid = find_or_add_tramp(em, false, dct, closer);
+        uint32_t cm = ++em->tmp_id;
+        fprintf(o, "    uint32_t _cm_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
+                cm, tid, st->u.defer_st.close_arg);
         uint32_t idx = em->managed_count++;
         strncpy(em->managed_vars[idx], st->u.defer_st.close_arg, RAIN_IDENT_LEN_MAX - 1u);
         strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
         em->managed_kind[idx] = MG_VAL;
+        em->managed_cu_mark[idx] = cm;
         return;
     }
     if (st->kind == ST_RETRY) {
@@ -1195,11 +1298,21 @@ static void emit_stmt_control(Emitter *em, const Stmt *st) {
     if (st->kind == ST_YIELD) {
         char yv[RAIN_IDENT_LEN_MAX];
         emit_expr(em, st->u.yield_st.value, yv);
-        fprintf(o, "    %s = %s;\n", em->when_yield_var, yv);
-        for (uint32_t i = em->managed_count; i > em->when_saved_managed; i--) {
-            emit_managed_one(o, em, i - 1u);
+        if (em->yield_to_isolate) {
+            fprintf(o, "    %s = (%s){ .is_ok = true, .ok = %s };\n",
+                    em->iso_yield_var, em->iso_yield_ct, yv);
+            for (uint32_t i = em->managed_count; i > em->iso_saved_managed; i--) {
+                emit_managed_one(o, em, i - 1u);
+            }
+            fprintf(o, "    g_rain_isolate_top -= 1u;\n");
+            fprintf(o, "    goto _rain_iso_end_%u;\n", em->iso_id);
+        } else {
+            fprintf(o, "    %s = %s;\n", em->when_yield_var, yv);
+            for (uint32_t i = em->managed_count; i > em->when_saved_managed; i--) {
+                emit_managed_one(o, em, i - 1u);
+            }
+            fprintf(o, "    goto _rain_when_end_%u;\n", em->when_arm_id);
         }
-        fprintf(o, "    goto _rain_when_end_%u;\n", em->when_arm_id);
         return;
     }
     if (st->kind == ST_IF) {
@@ -1234,15 +1347,20 @@ static void emit_stmt_control(Emitter *em, const Stmt *st) {
         c_type_name(st->u.with_st.inferred_type, ct);
         resolve_closer_sym(em->prog, st->u.with_st.close_mod, st->u.with_st.close_fn,
                            st->u.with_st.inferred_type, closer);
+        uint32_t tid = find_or_add_tramp(em, false, ct, closer);
+        uint32_t cm = ++em->tmp_id;
         fprintf(o, "    {\n    %s %s = %s;\n", ct, st->u.with_st.name, iv);
-        uint32_t idx = em->managed_count;
-        em->managed_count += 1u;
+        fprintf(o, "    uint32_t _cm_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
+                cm, tid, st->u.with_st.name);
+        uint32_t idx = em->managed_count++;
         strncpy(em->managed_vars[idx], st->u.with_st.name, RAIN_IDENT_LEN_MAX - 1u);
         strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
         em->managed_kind[idx] = MG_VAL;
+        em->managed_cu_mark[idx] = cm;
         emit_block(em, st->u.with_st.body, st->u.with_st.body_count);
         em->managed_count -= 1u;
-        fprintf(o, "    %s(%s);\n    }\n", closer, st->u.with_st.name);
+        emit_managed_one(o, em, idx);
+        fprintf(o, "    }\n");
         return;
     }
     assert(false);
@@ -1484,6 +1602,117 @@ static void emit_spawn_helpers_in_block(Emitter *em, Stmt *const *stmts, uint32_
     }
 }
 
+static void collect_tramps_block(Emitter *em, Stmt *const *stmts, uint32_t count);
+
+static void collect_tramps_expr(Emitter *em, const Expr *e) {
+    if (e == NULL) { return; }
+    if (e->kind == EX_WHEN) {
+        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+            collect_tramps_block(em, e->u.when_ex.arms[a].body, e->u.when_ex.arms[a].body_count);
+        }
+    } else if (e->kind == EX_ISOLATE) {
+        collect_tramps_block(em, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
+        collect_tramps_expr(em, e->u.wrap.inner);
+    } else if (e->kind == EX_CALL) {
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            collect_tramps_expr(em, e->u.call.args[i].expr);
+        }
+    }
+}
+
+static void collect_tramps_block(Emitter *em, Stmt *const *stmts, uint32_t count) {
+    for (uint32_t i = 0u; i < count; i++) {
+        const Stmt *st = stmts[i];
+        if (st->kind == ST_LET) { collect_tramps_expr(em, st->u.let_st.init); }
+        else if (st->kind == ST_ASSIGN) { collect_tramps_expr(em, st->u.assign_st.value); }
+        else if (st->kind == ST_DISCARD) { collect_tramps_expr(em, st->u.discard_st.value); }
+        else if (st->kind == ST_RETURN) { collect_tramps_expr(em, st->u.ret_st.value); }
+        else if (st->kind == ST_YIELD) { collect_tramps_expr(em, st->u.yield_st.value); }
+        else if (st->kind == ST_IF) {
+            collect_tramps_block(em, st->u.if_st.then_stmts, st->u.if_st.then_count);
+            collect_tramps_block(em, st->u.if_st.else_stmts, st->u.if_st.else_count);
+        } else if (st->kind == ST_WHILE) {
+            collect_tramps_block(em, st->u.while_st.body, st->u.while_st.body_count);
+        } else if (st->kind == ST_MATCH) {
+            for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
+                collect_tramps_block(em, st->u.match_st.arms[a].body,
+                                     st->u.match_st.arms[a].body_count);
+            }
+        } else if (st->kind == ST_HANDLE) {
+            collect_tramps_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
+        } else if (st->kind == ST_WHEN) {
+            for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+                collect_tramps_block(em, st->u.when_st.arms[a].body,
+                                     st->u.when_st.arms[a].body_count);
+            }
+        } else if (st->kind == ST_SCOPE) {
+            for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
+                collect_tramps_block(em, st->u.scope_st.spawns[s].body,
+                                     st->u.scope_st.spawns[s].body_count);
+            }
+        } else if (st->kind == ST_WITH) {
+            char ct[128];
+            char cl[160];
+            c_type_name(st->u.with_st.inferred_type, ct);
+            resolve_closer_sym(em->prog, st->u.with_st.close_mod, st->u.with_st.close_fn,
+                               st->u.with_st.inferred_type, cl);
+            (void)find_or_add_tramp(em, false, ct, cl);
+            collect_tramps_expr(em, st->u.with_st.init);
+            collect_tramps_block(em, st->u.with_st.body, st->u.with_st.body_count);
+        } else if (st->kind == ST_DEFER) {
+            char ct[128];
+            char cl[160];
+            c_type_name(st->u.defer_st.arg_type, ct);
+            resolve_closer_sym(em->prog, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
+                               st->u.defer_st.arg_type, cl);
+            (void)find_or_add_tramp(em, false, ct, cl);
+        } else if (st->kind == ST_WITH_COWN) {
+            char m[128];
+            char cl[160] = "";
+            c_mangle_name(st->u.with_cown_st.payload_type, m);
+            if (st->u.with_cown_st.has_close) {
+                resolve_closer_sym(em->prog, st->u.with_cown_st.close_mod,
+                                   st->u.with_cown_st.close_fn,
+                                   st->u.with_cown_st.payload_type, cl);
+            }
+            (void)find_or_add_tramp(em, true, m, cl);
+            collect_tramps_expr(em, st->u.with_cown_st.init);
+            collect_tramps_block(em, st->u.with_cown_st.body, st->u.with_cown_st.body_count);
+        }
+    }
+}
+
+static void emit_all_cleanup_trampolines(Emitter *em, const Program *prog, EmitMode mode) {
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        if (!prog->fns[i].is_extern) {
+            collect_tramps_block(em, prog->fns[i].body, prog->fns[i].body_count);
+        }
+    }
+    if (mode == EMIT_TEST) {
+        for (uint32_t t = 0u; t < prog->test_count; t++) {
+            collect_tramps_block(em, prog->tests[t].body, prog->tests[t].body_count);
+        }
+    }
+    for (uint32_t i = 0u; i < em->tramp_count; i++) {
+        const CleanupTramp *tr = &em->tramps[i];
+        if (tr->is_cown) {
+            fprintf(em->out, "static void rain_cu_t_%u(void *p) {\n", i);
+            fprintf(em->out, "    Rain_CownCell_%s *c = (Rain_CownCell_%s *)p;\n",
+                    tr->ctype, tr->ctype);
+            fprintf(em->out, "    (void)pthread_mutex_destroy(&c->hdr.mu);\n");
+            if (tr->closer[0] != '\0') {
+                fprintf(em->out, "    (void)%s(c->val);\n", tr->closer);
+            }
+            fprintf(em->out, "}\n");
+        } else {
+            fprintf(em->out, "static void rain_cu_t_%u(void *p) { (void)%s(*(%s *)p); }\n",
+                    i, tr->closer, tr->ctype);
+        }
+    }
+    if (em->tramp_count > 0u) { fprintf(em->out, "\n"); }
+}
+
 static void emit_all_spawn_helpers(Emitter *em, const Program *prog, EmitMode mode) {
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         if (!prog->fns[i].is_extern) {
@@ -1556,6 +1785,7 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList
     memset(&em, 0, sizeof(em));
     em.prog = prog;
     em.out = o;
+    emit_all_cleanup_trampolines(&em, prog, mode);
     emit_all_spawn_helpers(&em, prog, mode);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         if (!prog->fns[i].is_extern) {

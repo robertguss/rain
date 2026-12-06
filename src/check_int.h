@@ -42,6 +42,12 @@ typedef struct {
     const Expr *loop_cond;
 } BlockSlice;
 
+typedef enum {
+    YIELD_NONE = 0,
+    YIELD_WHEN,
+    YIELD_ISOLATE
+} YieldTarget;
+
 typedef struct {
     RainArena *arena;
     RainArena env_arena;
@@ -54,6 +60,11 @@ typedef struct {
     bool in_when_expr;
     TypeRef *when_yield_type;
     uint32_t when_base_env;
+    uint32_t isolate_depth;
+    uint32_t isolate_min_scope;
+    TypeRef *isolate_yield_type;
+    uint32_t isolate_base_env;
+    YieldTarget yield_target;
     uint32_t spawn_depth;
     uint32_t spawn_min_scope;
     uint32_t pending_linear_temps;
@@ -85,6 +96,8 @@ void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
                       bool is_take, bool is_reassign, uint32_t line, uint32_t col);
 void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,
                            uint32_t line, const char *ctx);
+bool env_has_unmanaged_linear(const Env *env);
+void check_unmanaged_linear_for_panic(Checker *ck, const Env *env, uint32_t line);
 bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
                                uint32_t effs, bool *out_missing_net);
 const char *expr_root_var(const Expr *expr);
@@ -108,6 +121,8 @@ bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
 TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *out_has_retry,
                           bool is_expr, Env *env, TypeRef *ret_ty,
                           uint32_t effs, uint32_t scope_depth, uint32_t line, uint32_t col);
+TypeRef *check_expr_isolate(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                            uint32_t effs, uint32_t scope_depth);
 bool check_stmt_retry(Checker *ck, Stmt *st, Env *env);
 bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs);
 

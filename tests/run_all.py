@@ -188,6 +188,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/workloads/event_broker.rain", ["6607"]),
         ("examples/v03a_generics_wire.rain", ["999999901525"]),
         ("examples/v03b_vopr_sim.rain", ["611"]),
+        ("examples/v03c_isolate.rain", ["505"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -1182,6 +1183,86 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "module T\nfn bad() -> Int { with cown x = 1 { when (inout x) { sim_yield()\n x +%= 1 } }\n return 0 }\n",
             "R606",
         ),
+        (
+            "v03c_reject_panic_without_effect",
+            "module T\nfn bad() -> Int { panic(1)\n return 0 }\n",
+            "R501",
+        ),
+        (
+            "v03c_reject_isolate_mutate_outer_var",
+            "module T\nfn bad() -> Int { var x = 1\n let r = isolate { x = 2\n yield 0 }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_inout_outer_var",
+            "module T\nfn bump(x: inout Int) -> Unit { x +%= 1 }\nfn bad() -> Int { var x = 1\n let r = isolate { bump(inout x)\n yield 0 }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_inout_outer_field",
+            "module T\nvalue struct P { a: Int }\nfn bump(x: inout Int) -> Unit { x +%= 1 }\nfn bad() -> Int { var p = P { a: 1 }\n let r = isolate { bump(inout p.a)\n yield 0 }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_take_outer_owned",
+            "module T\nfn eat(b: take Bytes) -> Int { return bytes_len(read b) }\nfn bad() -> Int { let b = \"hi\"\n let r = isolate { yield eat(take b) }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_when_outer_cown",
+            "module T\nfn bad() -> Int { with cown c = 1 { let r = isolate { when (inout c) { c +%= 1 }\n yield 0 }\n _ = r }\n return 0 }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_pass_outer_cown_to_helper",
+            "module T\nfn poison(c: Cown(Int)) -> Int with Panic { when (inout c) { c = 99 }\n panic(1) }\nfn bad() -> Int { with cown c = 1 { let r = isolate { yield poison(c) }\n _ = r }\n return 0 }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_scope",
+            "module T\nfn bad() -> Int { let r = isolate { let x = 1\n scope { spawn [x] { _ = x } }\n yield 0 }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_transitive_scope_call",
+            "module T\nfn launch() -> Int { let x = 1\n scope { spawn [x] { _ = x } }\n return 1 }\nfn bad() -> Int { let r = isolate { yield launch() }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_yield_linear",
+            "module T\nfn bad() -> Int { let r = isolate { match buf_new(8) { ok(b) => { yield b } err(_) => { panic(1) } } }\n _ = r\n return 0 }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_yield_local_region",
+            "module T\nfn bad() -> Int { let r = isolate { let b = \"hi\"\n let s = b[0 .. 2]\n yield s }\n _ = r\n return 0 }\n",
+            "R101",
+        ),
+        (
+            "v03c_reject_isolate_return",
+            "module T\nfn bad() -> Int { let r = isolate { return 1 }\n return unwrap_or(r, 0) }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_try",
+            "module T\nfn bad() -> Result(Int, Int) { let r = isolate { let x = try div_checked(10, 2)\n yield x }\n return r }\n",
+            "R608",
+        ),
+        (
+            "v03c_reject_isolate_missing_yield",
+            "module T\nfn bad(flag: Bool) -> Int { let r = isolate { if flag { yield 1 } }\n return unwrap_or(r, 0) }\n",
+            "R303",
+        ),
+        (
+            "v03c_reject_unmanaged_linear_on_panic",
+            "module T\nfn bad() -> Result(Int, Int) with Panic { let b = try buf_new(16)\n panic(7)\n buf_free(take b)\n return ok(0) }\n",
+            "R201",
+        ),
+        (
+            "v03c_reject_unmanaged_linear_on_overflow_trap",
+            "module T\nfn bad(x: Int) -> Result(Int, Int) with Panic { let b = try buf_new(16)\n let y = x + 1\n buf_free(take b)\n return ok(y) }\n",
+            "R201",
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="rain-cases-") as tmpd:
@@ -1323,7 +1404,59 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         sz_chk = subprocess.run([cc, "-std=c17", "-fsyntax-only", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(v03a_c)], text=True, capture_output=True)
         if sz_chk.returncode != 0:
             raise AssertionError(f"compact struct sizeof(Rain_Pixel)==4 check failed: {sz_chk.stderr}")
-    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 4}/{len(cases) + 4} safety cases")
+
+        lifo_f = td / "iso_lifo_stress.rain"
+        lifo_f.write_text(
+            "module IsoLifoStress\n"
+            "linear struct Tag { id: Int }\n"
+            "fn close_tag(t: take Tag) -> Unit { let Tag { id: k } = t\n print_int(k) }\n"
+            "fn deep_trap() -> Int with Panic {\n"
+            "    with a = (Tag { id: 1 }) {\n"
+            "        let b = Tag { id: 2 }\n"
+            "        defer close_tag(take b)\n"
+            "        with c = (Tag { id: 3 }) {\n"
+            "            panic(55)\n"
+            "        } close close_tag(take c)\n"
+            "    } close close_tag(take a)\n"
+            "}\n"
+            "fn alloc_trap_once() -> Int {\n"
+            "    let r = isolate {\n"
+            "        match buf_new(256) {\n"
+            "            ok(b0) => {\n"
+            "                var b = b0\n"
+            "                defer buf_free(take b)\n"
+            "                match list_new(Int, 32) {\n"
+            "                    ok(l0) => {\n"
+            "                        var xs = l0\n"
+            "                        defer list_free(take xs)\n"
+            "                        _ = list_push(inout xs, 1)\n"
+            "                        panic(33)\n"
+            "                    }\n"
+            "                    err(_) => { yield 0 }\n"
+            "                }\n"
+            "            }\n"
+            "            err(_) => { yield 0 }\n"
+            "        }\n"
+            "    }\n"
+            "    return unwrap_err_or(r, 0)\n"
+            "}\n"
+            "fn main() -> Int {\n"
+            "    let r = isolate { yield deep_trap() }\n"
+            "    print_int(unwrap_err_or(r, 0))\n"
+            "    var i = 0\n"
+            "    var acc = 0\n"
+            "    while i < 500 {\n"
+            "        acc +%= alloc_trap_once()\n"
+            "        i = i + 1\n"
+            "    }\n"
+            "    print_int(acc)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        rlifo = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(lifo_f)], env=env)
+        if rlifo.returncode != 0 or [ln.strip() for ln in rlifo.stdout.strip().splitlines()] != ["3", "2", "1", "55", "16500"]:
+            raise AssertionError(f"isolate LIFO unwind / 500-trap stress failed: rc={rlifo.returncode} out={rlifo.stdout!r} err={rlifo.stderr!r}")
+    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 5}/{len(cases) + 5} safety cases")
 
 
 def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
@@ -1347,6 +1480,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/workloads/event_broker.rain", 1),
         ("examples/v03a_generics_wire.rain", 1),
         ("examples/v03b_vopr_sim.rain", 1),
+        ("examples/v03c_isolate.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
@@ -1356,7 +1490,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 20/20 inline tests across 18 modules")
+    print("PASS [rain test --json --sanitize] 21/21 inline tests across 19 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -2016,39 +2150,57 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     rng = random.Random(0x5241494E)
 
-    def gen_expr(depth: int) -> Tuple[str, str]:
+    iso_seq = [0]
+
+    def gen_expr(depth: int, target: str = "res") -> Tuple[str, str]:
         if depth <= 0:
             kind = rng.choice(["val", "cdiv", "udiv", "net"])
         else:
-            kind = rng.choice(["val", "cdiv", "udiv", "net", "handle", "seq", "seq"])
+            kind = rng.choice(["val", "cdiv", "udiv", "net", "handle", "isolate", "seq", "seq"])
         if kind == "val":
             n = rng.randint(1, 50)
-            return f"(.val {n})", f"    res = {n}\n"
+            return f"(.val {n})", f"    {target} = {n}\n"
         if kind == "cdiv":
             a = rng.randint(1, 50)
             b = rng.choice([0, 3])
             dv = "z" if b == 0 else "p3"
-            return f"(.checkedDiv {a} {b})", f"    res = unwrap_or(div_checked({a}, {dv}), 0)\n"
+            return f"(.checkedDiv {a} {b})", f"    {target} = unwrap_or(div_checked({a}, {dv}), 0)\n"
         if kind == "udiv":
             a = rng.randint(1, 50)
             b = rng.choice([0, 3])
             dv = "z" if b == 0 else "p3"
-            return f"(.uncheckedDiv {a} {b})", f"    res = {a} / {dv}\n"
+            return f"(.uncheckedDiv {a} {b})", f"    {target} = {a} / {dv}\n"
         if kind == "net":
             fd = rng.randint(1, 9)
-            return f"(.netRead {fd})", f"    _ = net_loopback_roundtrip(read msg)\n    res = {fd}\n"
+            return f"(.netRead {fd})", f"    _ = net_loopback_roundtrip(read msg)\n    {target} = {fd}\n"
         if kind == "handle":
-            le, re_code = gen_expr(depth - 1)
+            le, re_code = gen_expr(depth - 1, target)
             indented = "".join("    " + ln for ln in re_code.splitlines(keepends=True))
             return f"(.handleNet {le})", f"    handle Net with MockNet {{\n{indented}    }}\n"
-        le1, r1 = gen_expr(depth - 1)
-        le2, r2 = gen_expr(depth - 1)
+        if kind == "isolate":
+            iso_seq[0] += 1
+            k = iso_seq[0]
+            iv = f"iv_{k}"
+            ir = f"ir_{k}"
+            le, re_code = gen_expr(depth - 1, iv)
+            indented = "".join("    " + ln for ln in re_code.splitlines(keepends=True))
+            code = (
+                f"    let {ir} = isolate {{\n"
+                f"        var {iv} = 0\n"
+                f"{indented}"
+                f"        yield {iv}\n"
+                f"    }}\n"
+                f"    {target} = unwrap_or({ir}, 90)\n"
+            )
+            return f"(.isolate {le})", code
+        le1, r1 = gen_expr(depth - 1, target)
+        le2, r2 = gen_expr(depth - 1, target)
         return f"(.seq {le1} {le2})", r1 + r2
 
     cases_lean: List[str] = []
     cases_meta: List[Tuple[bool, bool, str]] = []
     cases_rain: List[str] = []
-    for idx in range(200):
+    for idx in range(250):
         has_net = (idx & 1) != 0
         has_panic = (idx & 2) != 0
         le, body = gen_expr(rng.randint(1, 3))
@@ -2084,6 +2236,10 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
         "  | .uncheckedDiv a (b + 1) => .ok (a / (b + 1))\n"
         "  | .netRead fd => .ok fd\n"
         "  | .handleNet e => evalExpr e\n"
+        "  | .isolate e =>\n"
+        "    match evalExpr e with\n"
+        "    | .trapped => .ok 90\n"
+        "    | .ok v => .ok v\n"
         "  | .seq e1 e2 =>\n"
         "    match evalExpr e1 with\n"
         "    | .trapped => .trapped\n"
@@ -2096,6 +2252,16 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
         "  | .uncheckedDiv a (b + 1) => RainCore.Eval.uncheckedDivPos a (b + 1) (Nat.succ_pos b)\n"
         "  | .netRead fd => RainCore.Eval.netRead fd\n"
         "  | .handleNet e => RainCore.Eval.handleNet e (evalExpr e) (evalExpr_sound e)\n"
+        "  | .isolate e => by\n"
+        "    have h1 := evalExpr_sound e\n"
+        "    simp only [evalExpr]\n"
+        "    split\n"
+        "    · rename_i heq\n"
+        "      rw [heq] at h1\n"
+        "      exact RainCore.Eval.isolateTrap e h1\n"
+        "    · rename_i v heq\n"
+        "      rw [heq] at h1\n"
+        "      exact RainCore.Eval.isolateOk e v h1\n"
         "  | .seq e1 e2 => by\n"
         "    have h1 := evalExpr_sound e1\n"
         "    simp only [evalExpr]\n"
@@ -2125,8 +2291,8 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
         if lr.returncode != 0:
             raise AssertionError(f"Lean oracle driver failed: {lr.stdout}\n{lr.stderr}")
         lean_rows = [ln.strip().split("|", 1) for ln in lr.stdout.strip().splitlines() if ln.strip()]
-        if len(lean_rows) != 200:
-            raise AssertionError(f"Expected 200 Lean verdicts, got {len(lean_rows)}")
+        if len(lean_rows) != 250:
+            raise AssertionError(f"Expected 250 Lean verdicts, got {len(lean_rows)}")
         accepts = 0
         rejects = 0
         dyn_checked = 0
@@ -2166,7 +2332,7 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
             else:
                 rejects += 1
     print(
-        f"PASS [v0.2d Lean 4 differential oracle] 200/200 static ({accepts} accept, {rejects} reject) + "
+        f"PASS [v0.3c Lean 4 differential oracle] 250/250 static ({accepts} accept, {rejects} reject, incl. isolate) + "
         f"{dyn_checked} dynamic ({dyn_trapped} trap) runs matched kernel-proved RainCore.Eval"
     )
 
@@ -2330,7 +2496,7 @@ def main() -> int:
     if f.returncode != 0:
         sys.stderr.write(f.stdout + f.stderr)
         return 1
-    print("PASS [formal Lean 4] 17/17 locked theorems + tamper checks")
+    print("PASS [formal Lean 4] 20/20 locked theorems + tamper checks")
 
     tla = run_cmd([sys.executable, "formal/tla/check_tla.py"])
     if tla.returncode != 0:

@@ -344,12 +344,14 @@ struct Expr {
             TokKind op;
             Expr *operand;
             bool neg_proved_safe;
+            bool has_unmanaged_linear;
         } unary;
         struct {
             TokKind op;
             Expr *lhs;
             Expr *rhs;
             bool arith_proved_safe;
+            bool has_unmanaged_linear;
         } binary;
         struct {
             char callee_mod[RAIN_IDENT_LEN_MAX];
@@ -482,6 +484,7 @@ struct Stmt {
             TokKind op;
             Expr *value;
             bool arith_proved_safe;
+            bool has_unmanaged_linear;
         } assign_st;
         struct {
             Expr *value;
@@ -584,6 +587,7 @@ typedef struct {
     TypeRef *ret_type;
     uint32_t effects;
     bool uses_cown_sync;
+    bool uses_scope;
     Stmt **body;
     uint32_t body_count;
     uint32_t line;

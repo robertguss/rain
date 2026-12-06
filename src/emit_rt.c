@@ -322,6 +322,37 @@ static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t cou
     }
 }
 
+static void emit_isolate_runtime(FILE *o) {
+    fprintf(o, "\nenum { RAIN_ISOLATE_MAX = 32u, RAIN_CLEANUP_MAX = 256u };\n");
+    fprintf(o, "typedef void (*Rain_CleanupFn)(void *);\n");
+    fprintf(o, "typedef struct { Rain_CleanupFn fn; void *ctx; } Rain_CleanupEntry;\n");
+    fprintf(o, "typedef struct { jmp_buf jb; uint32_t cleanup_mark; int64_t trap_code; }"
+               " Rain_IsolateFrame;\n");
+    fprintf(o, "static _Thread_local Rain_CleanupEntry g_rain_cleanups[RAIN_CLEANUP_MAX];\n");
+    fprintf(o, "static _Thread_local uint32_t g_rain_cleanup_top = 0u;\n");
+    fprintf(o, "static _Thread_local Rain_IsolateFrame g_rain_isolates[RAIN_ISOLATE_MAX];\n");
+    fprintf(o, "static _Thread_local uint32_t g_rain_isolate_top = 0u;\n");
+    fprintf(o, "static inline uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx) {\n");
+    fprintf(o, "    uint32_t m = g_rain_cleanup_top;\n");
+    fprintf(o, "    if (g_rain_isolate_top > 0u) {\n");
+    fprintf(o, "        if (m >= RAIN_CLEANUP_MAX) abort();\n");
+    fprintf(o, "        g_rain_cleanups[m] = (Rain_CleanupEntry){ fn, ctx };\n");
+    fprintf(o, "        g_rain_cleanup_top = m + 1u;\n    }\n    return m;\n}\n");
+    fprintf(o, "static inline void rain_cleanup_pop_to(uint32_t mark) {\n");
+    fprintf(o, "    if (g_rain_cleanup_top > mark) g_rain_cleanup_top = mark;\n}\n");
+    fprintf(o, "static _Noreturn void rain_trap(int64_t code) {\n");
+    fprintf(o, "    if (g_rain_isolate_top > 0u) {\n");
+    fprintf(o, "        uint32_t idx = --g_rain_isolate_top;\n");
+    fprintf(o, "        Rain_IsolateFrame *f = &g_rain_isolates[idx];\n");
+    fprintf(o, "        f->trap_code = code;\n");
+    fprintf(o, "        while (g_rain_cleanup_top > f->cleanup_mark) {\n");
+    fprintf(o, "            g_rain_cleanup_top -= 1u;\n");
+    fprintf(o, "            Rain_CleanupEntry ce = g_rain_cleanups[g_rain_cleanup_top];\n");
+    fprintf(o, "            ce.fn(ce.ctx);\n        }\n");
+    fprintf(o, "        longjmp(f->jb, 1);\n    }\n    abort();\n}\n");
+    fprintf(o, "static inline int rain_panic(int64_t code) { rain_trap(code); }\n");
+}
+
 static void emit_math_runtime(FILE *o) {
     fprintf(o, "\nstatic inline int rain_print_int(int64_t x) {\n");
     fprintf(o, "    printf(\"%%lld\\n\", (long long)x); return 0;\n}\n");
@@ -359,19 +390,22 @@ static void emit_math_runtime(FILE *o) {
     fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n");
     fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = r };\n}\n");
     fprintf(o, "static inline int64_t rain_div_unchecked(int64_t a, int64_t b) {\n");
-    fprintf(o, "    if (b == 0 || (a == INT64_MIN && b == -1)) abort();\n");
+    fprintf(o, "    if (b == 0 || (a == INT64_MIN && b == -1)) rain_trap(90LL);\n");
     fprintf(o, "    return a / b;\n}\n");
     fprintf(o, "static inline int64_t rain_mod_trap(int64_t a, int64_t b) {\n");
-    fprintf(o, "    if (b == 0 || (a == INT64_MIN && b == -1)) abort();\n");
+    fprintf(o, "    if (b == 0 || (a == INT64_MIN && b == -1)) rain_trap(90LL);\n");
     fprintf(o, "    return a %% b;\n}\n");
     fprintf(o, "static inline int64_t rain_add_trap(int64_t a, int64_t b) {\n");
-    fprintf(o, "    int64_t r = 0; if (__builtin_add_overflow(a, b, &r)) abort(); return r;\n}\n");
+    fprintf(o, "    int64_t r = 0; if (__builtin_add_overflow(a, b, &r)) rain_trap(91LL);\n");
+    fprintf(o, "    return r;\n}\n");
     fprintf(o, "static inline int64_t rain_sub_trap(int64_t a, int64_t b) {\n");
-    fprintf(o, "    int64_t r = 0; if (__builtin_sub_overflow(a, b, &r)) abort(); return r;\n}\n");
+    fprintf(o, "    int64_t r = 0; if (__builtin_sub_overflow(a, b, &r)) rain_trap(91LL);\n");
+    fprintf(o, "    return r;\n}\n");
     fprintf(o, "static inline int64_t rain_mul_trap(int64_t a, int64_t b) {\n");
-    fprintf(o, "    int64_t r = 0; if (__builtin_mul_overflow(a, b, &r)) abort(); return r;\n}\n");
+    fprintf(o, "    int64_t r = 0; if (__builtin_mul_overflow(a, b, &r)) rain_trap(91LL);\n");
+    fprintf(o, "    return r;\n}\n");
     fprintf(o, "static inline int64_t rain_neg_trap(int64_t a) {\n");
-    fprintf(o, "    if (a == INT64_MIN) abort(); return -a;\n}\n");
+    fprintf(o, "    if (a == INT64_MIN) rain_trap(91LL); return -a;\n}\n");
     fprintf(o, "static inline int64_t rain_shl(int64_t a, int64_t b) {\n");
     fprintf(o, "    if (b < 0 || b >= 64) return 0;\n");
     fprintf(o, "    return (int64_t)((uint64_t)a << (uint32_t)b);\n}\n");
@@ -381,7 +415,7 @@ static void emit_math_runtime(FILE *o) {
     fprintf(o, "    if (a < 0 && b > 0) u |= (~0ULL << (64u - (uint32_t)b));\n");
     fprintf(o, "    return (int64_t)u;\n}\n");
     fprintf(o, "static inline uint8_t rain_byte_trap(int64_t v) {\n");
-    fprintf(o, "    if (v < 0 || v > 255) abort(); return (uint8_t)v;\n}\n");
+    fprintf(o, "    if (v < 0 || v > 255) rain_trap(92LL); return (uint8_t)v;\n}\n");
 }
 
 static void emit_bytes_runtime(FILE *o) {
@@ -562,6 +596,10 @@ static void emit_cown_wait_helpers(FILE *o) {
     fprintf(o, "    for (uint32_t i = uniq; i > 0u; i--)\n");
     fprintf(o, "        (void)pthread_mutex_unlock(&ptrs[i - 1u]->mu);\n");
     fprintf(o, "    rain_sim_sched_yield();\n}\n");
+    fprintf(o, "typedef struct { Rain_CownHeader **ptrs; uint32_t uniq; } Rain_WhenLockCtx;\n");
+    fprintf(o, "static void rain_cu_when(void *p) {\n");
+    fprintf(o, "    Rain_WhenLockCtx *w = (Rain_WhenLockCtx *)p;\n");
+    fprintf(o, "    rain_cown_release_all(w->ptrs, w->uniq);\n}\n");
     fprintf(o, "static inline bool rain_cown_bump_versions("
                "Rain_CownHeader **ptrs, const bool *is_mut, uint32_t count) {\n");
     fprintf(o, "    bool any = false;\n");
@@ -987,7 +1025,8 @@ void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     assert(prog != NULL);
     assert(dl != NULL);
     fprintf(o, "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n");
-    fprintf(o, "#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n");
+    fprintf(o, "#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n"
+               "#include <setjmp.h>\n");
     fprintf(o, "#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
                "#include <time.h>\n");
     fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <sys/socket.h>\n");
@@ -996,6 +1035,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     fprintf(o, "typedef struct { pthread_mutex_t mu; _Atomic uint64_t version; }"
                " Rain_CownHeader;\n");
     emit_sim_core_runtime(o);
+    emit_isolate_runtime(o);
     fprintf(o, "typedef struct { uint8_t data[1024]; uint32_t len; } Rain_Bytes;\n");
     fprintf(o, "typedef struct { const uint8_t *ptr; uint32_t len; } Rain_Slice;\n");
     fprintf(o, "typedef struct { const uint8_t *ptr; } Rain_WireView;\n");

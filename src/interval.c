@@ -694,6 +694,10 @@ static Interval eval_binary_iv(IChecker *ic, Expr *e, IState *s, bool check_ops)
             snprintf(msg, sizeof(msg), "arithmetic '%s' cannot be proved overflow-free", sym);
             diag_add(ic->dl, "R503", e->line, e->col, msg,
                      "bound operands, use +%/ -%/ *%, *_checked, or add 'with Panic'");
+        } else if (!safe && e->u.binary.has_unmanaged_linear) {
+            diag_add(ic->dl, "R201", e->line, e->col,
+                     "unmanaged linear resource could leak on overflow trap",
+                     "manage linear resources with 'with ... close' or 'defer' first");
         }
     }
     return safe ? iv_make((int64_t)lo, (int64_t)hi) : iv_clamp_i128(lo, hi);
@@ -768,6 +772,10 @@ static Interval eval_unary_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) 
             diag_add(ic->dl, "R503", e->line, e->col,
                      "unary '-' cannot be proved overflow-free (INT64_MIN)",
                      "guard operand > INT64_MIN or add 'with Panic'");
+        } else if (!safe && e->u.unary.has_unmanaged_linear) {
+            diag_add(ic->dl, "R201", e->line, e->col,
+                     "unmanaged linear resource could leak on unary '-' overflow trap",
+                     "manage linear resources with 'with ... close' or 'defer' first");
         }
     }
     return safe ? iv_make((int64_t)lo, (int64_t)hi) : iv_top();
@@ -795,6 +803,17 @@ static Interval eval_when_iv(IChecker *ic, const Expr *e, IState *s) {
         }
         (void)check_iv_block(ic, arm->body, arm->body_count, ws);
     }
+    ic->arena->offset_bytes = mark;
+    return iv_top();
+}
+
+static Interval eval_isolate_iv(IChecker *ic, const Expr *e, IState *s) {
+    size_t mark = ic->arena->offset_bytes;
+    IState *is = istate_clone(ic, s);
+    uint32_t prev_effs = ic->effs;
+    ic->effs |= EFF_PANIC;
+    (void)check_iv_block(ic, e->u.isolate_ex.body, e->u.isolate_ex.body_count, is);
+    ic->effs = prev_effs;
     ic->arena->offset_bytes = mark;
     return iv_top();
 }
@@ -894,7 +913,7 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
             }
             return iv_top();
         case EX_WHEN: return eval_when_iv(ic, e, s);
-        case EX_ISOLATE: return iv_top();
+        case EX_ISOLATE: return eval_isolate_iv(ic, e, s);
         case EX_CALL: return eval_call_iv(ic, e, s, check_ops);
     }
     return iv_top();
@@ -1569,6 +1588,10 @@ static void check_iv_assign_target(IChecker *ic, Stmt *st, Expr *lhs,
                 diag_add(ic->dl, "R503", st->line, st->col,
                          "byte index assignment cannot be proved within [0, 255]",
                          "mask with '& 255', bound value to [0, 255], or add 'with Panic'");
+            } else if (!byte_safe && st->u.assign_st.has_unmanaged_linear) {
+                diag_add(ic->dl, "R201", st->line, st->col,
+                         "unmanaged linear resource could leak on byte trap",
+                         "manage linear resources with 'with ... close' or 'defer' first");
             }
         }
     }
@@ -1598,6 +1621,10 @@ static void check_iv_assign(IChecker *ic, Stmt *st, IState *s) {
                     diag_add(ic->dl, "R503", st->line, st->col,
                              "compound assignment cannot be proved overflow-free",
                              "bound operands, use +%=/-%=, or add 'with Panic'");
+                } else if (!safe && st->u.assign_st.has_unmanaged_linear) {
+                    diag_add(ic->dl, "R201", st->line, st->col,
+                             "unmanaged linear resource could leak on compound overflow trap",
+                             "manage linear resources with 'with ... close' or 'defer' first");
                 }
             }
             res_iv = safe ? iv_make((int64_t)lo, (int64_t)hi) : iv_clamp_i128(lo, hi);
@@ -1706,9 +1733,12 @@ static bool check_iv_stmt(IChecker *ic, Stmt *st, IState *s) {
         case ST_RETURN:
             (void)eval_expr_iv(ic, st->u.ret_st.value, s, true);
             return true;
-        case ST_CALL:
+        case ST_CALL: {
+            const Expr *ce = st->u.call_st.call_expr;
             (void)eval_expr_iv(ic, st->u.call_st.call_expr, s, true);
-            return false;
+            return ce->kind == EX_CALL && ce->u.call.callee_mod[0] == '\0' &&
+                   strcmp(ce->u.call.callee, "panic") == 0;
+        }
         case ST_IF: return check_iv_if(ic, st, s);
         case ST_WHILE: check_iv_while(ic, st, s); return false;
         case ST_MATCH: return check_iv_match(ic, st, s);
