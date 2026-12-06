@@ -1,0 +1,158 @@
+module ErgonomicsV02
+
+const BYTE_MASK: Int = (1 << 8) - 1
+const RING_MASK: Int = 3
+const BANNER: Slice(static) = str_slice("RAIN")
+
+enum Token {
+    Eof,
+    Num(Int),
+    Pair(Int, Int)
+}
+
+struct Cursor {
+    pos: Int,
+    acc: Int
+}
+
+fn eval_tok(tok: Token) -> Int {
+    match tok {
+        Token.Eof => {
+            return 0
+        }
+        Token.Num(v) => {
+            return v
+        }
+        Token.Pair(a, b) => {
+            return a +% b
+        }
+    }
+}
+
+fn classify_char(ch: Int) -> Int {
+    match ch {
+        ' ' => {
+            return 1
+        }
+        '\n' => {
+            return 2
+        }
+        '+' => {
+            return 3
+        }
+        _ => {
+            return 0
+        }
+    }
+}
+
+fn inspect_slice[r](s: Slice(r)) -> Int {
+    if slice_len(s) >= 2 {
+        return s[0] + s[1]
+    }
+    return 0
+}
+
+fn get_banner() -> Slice(static) {
+    return BANNER
+}
+
+fn bump_cursor(c: inout Cursor, delta: Int) -> Result(Unit, Int) {
+    if delta < 0 or delta > 1000 {
+        return err(1)
+    }
+    c.pos +%= 1
+    c.acc +%= delta
+    return ok(())
+}
+
+fn run_demo() -> Result(Int, Int) {
+    var xs = try list_new(Int, 8)
+    defer list_free(take xs)
+    var buf = try buf_new(16)
+    defer buf_free(take buf)
+    var i = 0
+    while i < 4 {
+        _ = try list_push(inout xs, i * 10)
+        i += 1
+    }
+    if list_len(read xs) >= 4 {
+        xs[0] = 5
+        xs[1] +%= 2
+        let slot = 99 & RING_MASK
+        xs[slot] +%= 7
+    }
+    var sum = 0
+    var j = 0
+    while j < list_len(read xs) {
+        sum +%= xs[j]
+        j += 1
+    }
+    print_int(sum)
+    let hello = str_slice("hi!")
+    _ = try buf_append_slice(inout buf, hello)
+    if buf_len(read buf) >= 1 {
+        buf[0] = 'H'
+        print_int(buf[0])
+    }
+    var cur = Cursor { pos: 0, acc: 0 }
+    try bump_cursor(inout cur, 40)
+    try bump_cursor(inout cur, 2)
+    print_int(cur.pos)
+    print_int(cur.acc)
+    let t1 = Token.Num(17)
+    let t2 = Token.Pair(20, 5)
+    let t3 = Token.Eof
+    print_int(eval_tok(t1) +% eval_tok(t2) +% eval_tok(t3))
+    let bits = ((1 << 4) | 3) ^ 1
+    let masked = (bits & BYTE_MASK) >> 1
+    print_int(masked)
+    print_int((~0) & 255)
+    print_int(classify_char(' ') +% classify_char('\n') +% classify_char('+'))
+    print_int(inspect_slice(get_banner()))
+    let r_ok = div_checked(100, 4)
+    match r_ok {
+        ok(v) => {
+            print_int(v)
+        }
+        err(_) => {
+            print_int(-1)
+        }
+    }
+    return ok(0)
+}
+
+fn main() -> Int {
+    return unwrap_or(run_demo(), 1)
+}
+
+test "v0.2a-2 enum match defer lvalue bitwise const static slice" {
+    var xs = try list_new(Int, 4)
+    defer list_free(take xs)
+    _ = try list_push(inout xs, 1)
+    _ = try list_push(inout xs, 2)
+    _ = try list_push(inout xs, 3)
+    _ = try list_push(inout xs, 4)
+    if list_len(read xs) >= 4 {
+        xs[2] = 30
+        xs[2] -%= 5
+        expect_eq(xs[2], 25)
+    }
+    var cur = Cursor { pos: 10, acc: 0 }
+    try bump_cursor(inout cur, 5)
+    expect_eq(cur.pos, 11)
+    expect_eq(cur.acc, 5)
+    expect_eq(eval_tok(Token.Pair(11, 22)), 33)
+    expect_eq(inspect_slice(str_slice("AB")), 131)
+    let r = div_checked(10, 0)
+    var code = 0
+    match r {
+        ok(_) => {
+            code = 0
+        }
+        err(e) => {
+            code = e
+        }
+    }
+    expect_eq(code, 1)
+}

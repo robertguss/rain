@@ -1,0 +1,115 @@
+module WuffsBounds
+
+fn sum_list_proved(xs: read List(Int)) -> Int {
+    var i = 0
+    var acc = 0
+    while i < list_len(read xs) {
+        acc = acc +% xs[i]
+        i = i + 1
+    }
+    return acc
+}
+
+fn sum_adjacent_pairs(b: read ByteBuf) -> Int {
+    var i = 0
+    var acc = 0
+    while i + 1 < buf_len(read b) {
+        let pair = b[i] + b[i + 1]
+        acc = acc +% pair
+        i = i + 1
+    }
+    return acc
+}
+
+fn byte_at_demorgan(b: read Bytes, idx: Int) -> Result(Int, Int) {
+    if idx < 0 or idx >= bytes_len(read b) {
+        return err(1)
+    }
+    return ok(b[idx])
+}
+
+fn last_list_elem(xs: read List(Int)) -> Result(Int, Int) {
+    let n = list_len(read xs)
+    if n > 0 {
+        return ok(xs[n - 1])
+    }
+    return err(1)
+}
+
+fn guarded_poly(a: Int, b: Int) -> Int {
+    if a >= 0 and a <= 1000 and b >= 0 and b <= 1000 {
+        return a * b + a - b
+    }
+    return 0
+}
+
+fn wrap_max_plus_one() -> Int {
+    let max64 = 9223372036854775807
+    let wrapped = max64 +% 1
+    return wrapped -% 1
+}
+
+fn run_demo() -> Result(Int, Int) {
+    with var xs = try list_new(Int, 8) {
+        _ = try list_push(inout xs, 10)
+        _ = try list_push(inout xs, 20)
+        _ = try list_push(inout xs, 30)
+        print_int(sum_list_proved(read xs))
+        print_int(try last_list_elem(read xs))
+    } close list_free(take xs)
+    with var buf = try buf_new(16) {
+        let s = "ABC"
+        _ = try buf_append_bytes(inout buf, read s)
+        print_int(sum_adjacent_pairs(read buf))
+        let sl = try buf_slice(read buf, 0, 3)
+        var j = 0
+        var total = 0
+        while j < slice_len(sl) {
+            total = total +% sl[j]
+            j = j + 1
+        }
+        print_int(total)
+    } close buf_free(take buf)
+    let word = "RAIN"
+    print_int(word[0] + word[3])
+    print_int(try byte_at_demorgan(read word, 1))
+    print_int(guarded_poly(12, 5))
+    if wrap_max_plus_one() == 9223372036854775807 {
+        print_int(1)
+    } else {
+        print_int(0)
+    }
+    return ok(0)
+}
+
+fn main() -> Int {
+    return unwrap_or(run_demo(), 1)
+}
+
+test "wuffs bounds list, bytebuf, slice, and wrapping" {
+    with var xs = try list_new(Int, 8) {
+        _ = try list_push(inout xs, 4)
+        _ = try list_push(inout xs, 5)
+        _ = try list_push(inout xs, 6)
+        expect_eq(sum_list_proved(read xs), 15)
+        expect_eq(try last_list_elem(read xs), 6)
+    } close list_free(take xs)
+    with var buf = try buf_new(16) {
+        let s = "ABC"
+        _ = try buf_append_bytes(inout buf, read s)
+        expect_eq(sum_adjacent_pairs(read buf), 264)
+        let sl = try buf_slice(read buf, 0, 3)
+        var j = 0
+        var total = 0
+        while j < slice_len(sl) {
+            total = total +% sl[j]
+            j = j + 1
+        }
+        expect_eq(total, 198)
+    } close buf_free(take buf)
+    let tag = "RAIN"
+    expect_eq(try byte_at_demorgan(read tag, 0), 82)
+    expect(not is_ok(byte_at_demorgan(read tag, 4)))
+    expect_eq(guarded_poly(10, 3), 37)
+    expect_eq(wrap_max_plus_one(), 9223372036854775807)
+}

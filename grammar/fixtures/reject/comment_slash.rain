@@ -1,4 +1,4 @@
-// forbidden line comment
+/* unsupported block comment */
 fn main() -> Int {
     return 0
 }

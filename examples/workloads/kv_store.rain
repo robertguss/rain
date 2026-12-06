@@ -1,16 +1,9 @@
 module KvStore
 
-struct KvSlot {
-    used: Bool,
+struct KvEntry {
     key: Bytes,
     bal: Int,
     ver: Int
-}
-
-struct KvShard {
-    a: KvSlot,
-    b: KvSlot,
-    ops: Int
 }
 
 value struct WalRec {
@@ -25,19 +18,11 @@ struct KvCmd[r] {
     amount: Int
 }
 
-fn empty_slot() -> KvSlot {
-    return KvSlot { used: false, key: "", bal: 0, ver: 0 }
-}
-
-fn empty_shard() -> KvShard {
-    return KvShard { a: empty_slot(), b: empty_slot(), ops: 0 }
-}
-
 fn parse_put_cmd[r](raw: read[r] Bytes) -> Result(KvCmd(r), Int) {
     let n = bytes_len(read raw)
     let full = try bytes_slice(read raw, 0, n)
-    let sp1 = try slice_find_byte(full, 0, 32)
-    let sp2 = try slice_find_byte(full, sp1 + 1, 32)
+    let sp1 = try slice_find_byte(full, 0, ' ')
+    let sp2 = try slice_find_byte(full, sp1 + 1, ' ')
     let verb = try bytes_slice(read raw, 0, sp1)
     let key = try bytes_slice(read raw, sp1 + 1, sp2 - sp1 - 1)
     let amt_s = try bytes_slice(read raw, sp2 + 1, n - sp2 - 1)
@@ -45,104 +30,81 @@ fn parse_put_cmd[r](raw: read[r] Bytes) -> Result(KvCmd(r), Int) {
     return ok(KvCmd { verb: verb, key: key, amount: amt })
 }
 
-fn shard_put(sh: inout KvShard, key: read Bytes, bal: Int) -> Result(Int, Int) {
-    if sh.a.used and bytes_eq(read sh.a.key, read key) {
-        let nv = sh.a.ver + 1
-        let kcopy = try bytes_from_slice(try bytes_slice(read key, 0, bytes_len(read key)))
-        let na = KvSlot { used: true, key: kcopy, bal: bal, ver: nv }
-        sh = KvShard { a: na, b: sh.b, ops: sh.ops + 1 }
-        return ok(nv)
+fn shard_put(sh: inout List(KvEntry), key: read Bytes, bal: Int) -> Result(Int, Int) {
+    var i = 0
+    let n = list_len(read sh)
+    while i < n {
+        let cur = sh[i]
+        if bytes_eq(read cur.key, read key) {
+            let nv = cur.ver +% 1
+            sh[i].bal = bal
+            sh[i].ver = nv
+            return ok(nv)
+        }
+        i = i + 1
     }
-    if sh.b.used and bytes_eq(read sh.b.key, read key) {
-        let nv = sh.b.ver + 1
-        let kcopy = try bytes_from_slice(try bytes_slice(read key, 0, bytes_len(read key)))
-        let nb = KvSlot { used: true, key: kcopy, bal: bal, ver: nv }
-        sh = KvShard { a: sh.a, b: nb, ops: sh.ops + 1 }
-        return ok(nv)
-    }
-    if not sh.a.used {
-        let kcopy = try bytes_from_slice(try bytes_slice(read key, 0, bytes_len(read key)))
-        let na = KvSlot { used: true, key: kcopy, bal: bal, ver: 1 }
-        sh = KvShard { a: na, b: sh.b, ops: sh.ops + 1 }
-        return ok(1)
-    }
-    if not sh.b.used {
-        let kcopy = try bytes_from_slice(try bytes_slice(read key, 0, bytes_len(read key)))
-        let nb = KvSlot { used: true, key: kcopy, bal: bal, ver: 1 }
-        sh = KvShard { a: sh.a, b: nb, ops: sh.ops + 1 }
-        return ok(1)
-    }
-    return err(2)
+    let kcopy = try bytes_from_slice(try bytes_slice(read key, 0, bytes_len(read key)))
+    _ = try list_push(inout sh, KvEntry { key: kcopy, bal: bal, ver: 1 })
+    return ok(1)
 }
 
-fn shard_get(sh: read KvShard, key: read Bytes) -> Result(Int, Int) {
-    if sh.a.used and bytes_eq(read sh.a.key, read key) {
-        return ok(sh.a.bal)
-    }
-    if sh.b.used and bytes_eq(read sh.b.key, read key) {
-        return ok(sh.b.bal)
+fn shard_get(sh: read List(KvEntry), key: read Bytes) -> Result(Int, Int) {
+    var i = 0
+    let n = list_len(read sh)
+    while i < n {
+        let cur = sh[i]
+        if bytes_eq(read cur.key, read key) {
+            return ok(cur.bal)
+        }
+        i = i + 1
     }
     return err(1)
 }
 
-fn xfer_keys(
-    src: inout KvShard,
-    dst: inout KvShard,
-    sk: read Bytes,
-    dk: read Bytes,
-    amt: Int
-) -> Result(Unit, Int) {
+fn xfer_keys(src: inout List(KvEntry), dst: inout List(KvEntry), sk: read Bytes, dk: read Bytes, amt: Int) -> Result(Unit, Int) {
     let sb = try shard_get(read src, read sk)
     let db = try shard_get(read dst, read dk)
     if sb >= amt {
-        _ = try shard_put(inout src, read sk, sb - amt)
-        _ = try shard_put(inout dst, read dk, db + amt)
+        _ = try shard_put(inout src, read sk, sb -% amt)
+        _ = try shard_put(inout dst, read dk, db +% amt)
     }
-    return ok(print_noop())
+    return ok(())
 }
 
-fn print_noop() -> Unit {
-    _ = 0
-}
-
-fn run_ring_worker(
-    s0: Cown(KvShard),
-    s1: Cown(KvShard),
-    s2: Cown(KvShard),
-    s3: Cown(KvShard),
-    iters: Int,
-    step: Int
-) -> Int {
+fn run_ring_worker(s0: Cown(List(KvEntry)), s1: Cown(List(KvEntry)), s2: Cown(List(KvEntry)), s3: Cown(List(KvEntry)), iters: Int, step: Int) -> Int {
+    if cown_id(s0) == cown_id(s1) or cown_id(s1) == cown_id(s2) or cown_id(s2) == cown_id(s3) or cown_id(s3) == cown_id(s0) {
+        return 0
+    }
     var i = 0
     var ops = 0
     while i < iters {
-        when (s0, s1) {
+        when (inout s0, inout s1) {
             let k0 = "acct0"
             let k1 = "acct1"
             _ = xfer_keys(inout s0, inout s1, read k0, read k1, step)
         }
-        when (s1, s2) {
+        when (inout s1, inout s2) {
             let k1 = "acct1"
             let k2 = "acct2"
             _ = xfer_keys(inout s1, inout s2, read k1, read k2, step)
         }
-        when (s2, s3) {
+        when (inout s2, inout s3) {
             let k2 = "acct2"
             let k3 = "acct3"
             _ = xfer_keys(inout s2, inout s3, read k2, read k3, step)
         }
-        when (s3, s0) {
+        when (inout s3, inout s0) {
             let k3 = "acct3"
             let k0 = "acct0"
             _ = xfer_keys(inout s3, inout s0, read k3, read k0, step)
         }
-        ops = ops + 4
+        ops +%= 4
         i = i + 1
     }
     return ops
 }
 
-fn seed_shard_from_cmd(sh: inout KvShard, raw: read Bytes) -> Result(Int, Int) {
+fn seed_shard_from_cmd(sh: inout List(KvEntry), raw: read Bytes) -> Result(Int, Int) {
     let cmd = try parse_put_cmd(read raw)
     let want_put = "PUT"
     if not slice_eq_bytes(cmd.verb, read want_put) {
@@ -153,149 +115,161 @@ fn seed_shard_from_cmd(sh: inout KvShard, raw: read Bytes) -> Result(Int, Int) {
 }
 
 fn persist_and_replay_wal(path: read Bytes, total_ops: Int) -> Result(Int, Int) with Files, Clock {
-    with var wal = try list_new(WalRec, 16) {
-        let now = clock_now_ms()
-        _ = try list_push(inout wal, WalRec { ts: now, shard_id: 0, delta: total_ops })
-        _ = try list_push(inout wal, WalRec { ts: now + 1, shard_id: 1, delta: 1000 })
-        _ = try list_push(inout wal, WalRec { ts: now + 2, shard_id: 2, delta: 1000 })
-        _ = try list_push(inout wal, WalRec { ts: now + 3, shard_id: 3, delta: 1000 })
-        with var out = try buf_new(1024) {
-            var idx = 0
-            while idx < list_len(read wal) {
-                let rec = try list_get(read wal, idx)
-                let pfx = "WAL:"
-                let sep = ","
-                let nl = "\n"
-                _ = try buf_append_bytes(inout out, read pfx)
-                _ = try buf_append_int(inout out, rec.shard_id)
-                _ = try buf_append_bytes(inout out, read sep)
-                _ = try buf_append_int(inout out, rec.delta)
-                _ = try buf_append_bytes(inout out, read nl)
-                idx = idx + 1
-            }
-            let written = try file_write_buf(read path, read out)
-            with rd = try file_read_buf(read path, 1024) {
-                if buf_len(read rd) != written {
-                    return err(4)
-                }
-                return ok(list_len(read wal))
-            } close buf_free(take rd)
-        } close buf_free(take out)
-    } close list_free(take wal)
+    var wal = try list_new(WalRec, 16)
+    defer list_free(take wal)
+    let now = clock_now_ms()
+    _ = try list_push(inout wal, WalRec { ts: now, shard_id: 0, delta: total_ops })
+    _ = try list_push(inout wal, WalRec { ts: now +% 1, shard_id: 1, delta: 1000 })
+    _ = try list_push(inout wal, WalRec { ts: now +% 2, shard_id: 2, delta: 1000 })
+    _ = try list_push(inout wal, WalRec { ts: now +% 3, shard_id: 3, delta: 1000 })
+    var out = try buf_new(1024)
+    defer buf_free(take out)
+    var idx = 0
+    while idx < list_len(read wal) {
+        let rec = wal[idx]
+        let pfx = "WAL:"
+        let sep = ","
+        let nl = "\n"
+        _ = try buf_append_bytes(inout out, read pfx)
+        _ = try buf_append_int(inout out, rec.shard_id)
+        _ = try buf_append_bytes(inout out, read sep)
+        _ = try buf_append_int(inout out, rec.delta)
+        _ = try buf_append_bytes(inout out, read nl)
+        idx = idx + 1
+    }
+    let written = try file_write_buf(read path, read out)
+    let rd = try file_read_buf(read path, 1024)
+    defer buf_free(take rd)
+    if buf_len(read rd) != written {
+        return err(4)
+    }
+    return ok(list_len(read wal))
+}
+
+fn run_kv_main() -> Result(Unit, Int) {
+    with cown s0 = try list_new(KvEntry, 64) {
+        with cown s1 = try list_new(KvEntry, 64) {
+            with cown s2 = try list_new(KvEntry, 64) {
+                with cown s3 = try list_new(KvEntry, 64) {
+                    when (inout s0) {
+                        let cmd = "PUT acct0 1000"
+                        _ = seed_shard_from_cmd(inout s0, read cmd)
+                    }
+                    when (inout s1) {
+                        let cmd = "PUT acct1 1000"
+                        _ = seed_shard_from_cmd(inout s1, read cmd)
+                    }
+                    when (inout s2) {
+                        let cmd = "PUT acct2 1000"
+                        _ = seed_shard_from_cmd(inout s2, read cmd)
+                    }
+                    when (inout s3) {
+                        let cmd = "PUT acct3 1000"
+                        _ = seed_shard_from_cmd(inout s3, read cmd)
+                    }
+                    var w0 = 0
+                    var w1 = 0
+                    var w2 = 0
+                    var w3 = 0
+                    scope {
+                        spawn [s0, s1, s2, s3, var w0] {
+                            w0 = run_ring_worker(s0, s1, s2, s3, 250, 10)
+                        }
+                        spawn [s3, s2, s1, s0, var w1] {
+                            w1 = run_ring_worker(s3, s2, s1, s0, 250, 7)
+                        }
+                        spawn [s1, s2, s3, s0, var w2] {
+                            w2 = run_ring_worker(s1, s2, s3, s0, 250, 5)
+                        }
+                        spawn [s2, s3, s0, s1, var w3] {
+                            w3 = run_ring_worker(s2, s3, s0, s1, 250, 3)
+                        }
+                    }
+                    let total_ops = w0 +% w1 +% w2 +% w3
+                    let wal_path = "/tmp/rain_m51_kv.wal"
+                    var wal_recs = 0
+                    handle Files with OsFiles {
+                        handle Clock with OsClock {
+                            wal_recs = unwrap_or(persist_and_replay_wal(read wal_path, total_ops), -1)
+                        }
+                    }
+                    print_int(total_ops)
+                    let total_bal = when (read s0, read s1, read s2, read s3) {
+                        let k0 = "acct0"
+                        let k1 = "acct1"
+                        let k2 = "acct2"
+                        let k3 = "acct3"
+                        let b0 = unwrap_or(shard_get(read s0, read k0), -1)
+                        let b1 = unwrap_or(shard_get(read s1, read k1), -1)
+                        let b2 = unwrap_or(shard_get(read s2, read k2), -1)
+                        let b3 = unwrap_or(shard_get(read s3, read k3), -1)
+                        yield b0 +% b1 +% b2 +% b3
+                    }
+                    print_int(total_bal)
+                    print_int(wal_recs)
+                    return ok(())
+                } close list_free(take s3)
+            } close list_free(take s2)
+        } close list_free(take s1)
+    } close list_free(take s0)
 }
 
 fn main() -> Int {
-    let s0 = cown_new(empty_shard())
-    let s1 = cown_new(empty_shard())
-    let s2 = cown_new(empty_shard())
-    let s3 = cown_new(empty_shard())
-
-    when (s0) {
-        let cmd = "PUT acct0 1000"
-        _ = seed_shard_from_cmd(inout s0, read cmd)
-    }
-    when (s1) {
-        let cmd = "PUT acct1 1000"
-        _ = seed_shard_from_cmd(inout s1, read cmd)
-    }
-    when (s2) {
-        let cmd = "PUT acct2 1000"
-        _ = seed_shard_from_cmd(inout s2, read cmd)
-    }
-    when (s3) {
-        let cmd = "PUT acct3 1000"
-        _ = seed_shard_from_cmd(inout s3, read cmd)
-    }
-
-    var w0 = 0
-    var w1 = 0
-    var w2 = 0
-    var w3 = 0
-    scope {
-        spawn [s0, s1, s2, s3, var w0] {
-            w0 = run_ring_worker(s0, s1, s2, s3, 250, 10)
-        }
-        spawn [s3, s2, s1, s0, var w1] {
-            w1 = run_ring_worker(s3, s2, s1, s0, 250, 7)
-        }
-        spawn [s1, s2, s3, s0, var w2] {
-            w2 = run_ring_worker(s1, s2, s3, s0, 250, 5)
-        }
-        spawn [s2, s3, s0, s1, var w3] {
-            w3 = run_ring_worker(s2, s3, s0, s1, 250, 3)
-        }
-    }
-
-    let total_ops = w0 + w1 + w2 + w3
-    let wal_path = "/tmp/rain_m51_kv.wal"
-    var wal_recs = 0
-    handle Files with OsFiles {
-        handle Clock with OsClock {
-            wal_recs = unwrap_or(persist_and_replay_wal(read wal_path, total_ops), -1)
-        }
-    }
-
-    print_int(total_ops)
-    when (s0, s1, s2, s3) {
-        let k0 = "acct0"
-        let k1 = "acct1"
-        let k2 = "acct2"
-        let k3 = "acct3"
-        let b0 = unwrap_or(shard_get(read s0, read k0), -1)
-        let b1 = unwrap_or(shard_get(read s1, read k1), -1)
-        let b2 = unwrap_or(shard_get(read s2, read k2), -1)
-        let b3 = unwrap_or(shard_get(read s3, read k3), -1)
-        print_int(b0 + b1 + b2 + b3)
-    }
-    print_int(wal_recs)
+    _ = run_kv_main()
     return 0
 }
 
-test "hermetic kv command parser, sharded conservation, and mock WAL" {
+test "hermetic kv command parser, dynamic list cown shards, and mock WAL" {
     let raw = "PUT user_x 420"
     let cmd = try parse_put_cmd(read raw)
     expect_eq(cmd.amount, 420)
     let want_k = "user_x"
     expect(slice_eq_bytes(cmd.key, read want_k))
-
-    let s0 = cown_new(empty_shard())
-    let s1 = cown_new(empty_shard())
-    let s2 = cown_new(empty_shard())
-    let s3 = cown_new(empty_shard())
-    when (s0) {
-        let c0 = "PUT acct0 500"
-        _ = seed_shard_from_cmd(inout s0, read c0)
-    }
-    when (s1) {
-        let c1 = "PUT acct1 500"
-        _ = seed_shard_from_cmd(inout s1, read c1)
-    }
-    when (s2) {
-        let c2 = "PUT acct2 500"
-        _ = seed_shard_from_cmd(inout s2, read c2)
-    }
-    when (s3) {
-        let c3 = "PUT acct3 500"
-        _ = seed_shard_from_cmd(inout s3, read c3)
-    }
-    let ops = run_ring_worker(s0, s1, s2, s3, 50, 9)
-    expect_eq(ops, 200)
-    when (s0, s1, s2, s3) {
-        let k0 = "acct0"
-        let k1 = "acct1"
-        let k2 = "acct2"
-        let k3 = "acct3"
-        let b0 = unwrap_or(shard_get(read s0, read k0), 0)
-        let b1 = unwrap_or(shard_get(read s1, read k1), 0)
-        let b2 = unwrap_or(shard_get(read s2, read k2), 0)
-        let b3 = unwrap_or(shard_get(read s3, read k3), 0)
-        expect_eq(b0 + b1 + b2 + b3, 2000)
-    }
-    let mpath = "/virtual/kv.wal"
-    handle Files with MockFiles {
-        handle Clock with MockClock {
-            let cnt = try persist_and_replay_wal(read mpath, ops)
-            expect_eq(cnt, 4)
-        }
-    }
+    with cown s0 = try list_new(KvEntry, 32) {
+        with cown s1 = try list_new(KvEntry, 32) {
+            with cown s2 = try list_new(KvEntry, 32) {
+                with cown s3 = try list_new(KvEntry, 32) {
+                    when (inout s0) {
+                        let c0 = "PUT acct0 500"
+                        let c_extra = "PUT bonus0 99"
+                        _ = seed_shard_from_cmd(inout s0, read c0)
+                        _ = seed_shard_from_cmd(inout s0, read c_extra)
+                    }
+                    when (inout s1) {
+                        let c1 = "PUT acct1 500"
+                        _ = seed_shard_from_cmd(inout s1, read c1)
+                    }
+                    when (inout s2) {
+                        let c2 = "PUT acct2 500"
+                        _ = seed_shard_from_cmd(inout s2, read c2)
+                    }
+                    when (inout s3) {
+                        let c3 = "PUT acct3 500"
+                        _ = seed_shard_from_cmd(inout s3, read c3)
+                    }
+                    let ops = run_ring_worker(s0, s1, s2, s3, 50, 9)
+                    expect_eq(ops, 200)
+                    let sum_bal = when (read s0, read s1, read s2, read s3) {
+                        let k0 = "acct0"
+                        let k1 = "acct1"
+                        let k2 = "acct2"
+                        let k3 = "acct3"
+                        let b0 = unwrap_or(shard_get(read s0, read k0), 0)
+                        let b1 = unwrap_or(shard_get(read s1, read k1), 0)
+                        let b2 = unwrap_or(shard_get(read s2, read k2), 0)
+                        let b3 = unwrap_or(shard_get(read s3, read k3), 0)
+                        yield b0 +% b1 +% b2 +% b3
+                    }
+                    expect_eq(sum_bal, 2000)
+                    let mpath = "/virtual/kv.wal"
+                    handle Files with MockFiles {
+                        handle Clock with MockClock {
+                            let cnt = try persist_and_replay_wal(read mpath, ops)
+                            expect_eq(cnt, 4)
+                        }
+                    }
+                } close list_free(take s3)
+            } close list_free(take s2)
+        } close list_free(take s1)
+    } close list_free(take s0)
 }

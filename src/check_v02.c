@@ -1,0 +1,868 @@
+#include "check_int.h"
+#include <stdio.h>
+#include <string.h>
+
+static bool eval_const_int(const Program *prog, const Expr *e, int64_t *out) {
+    assert(prog != NULL);
+    assert(out != NULL);
+    if (e == NULL) { return false; }
+    if (e->kind == EX_INT) { *out = e->u.int_value; return true; }
+    if (e->kind == EX_TYPE_ARG || e->kind == EX_VAR) {
+        const char *nm = (e->kind == EX_TYPE_ARG) ? e->u.type_arg_name : e->u.var_name;
+        const ConstDef *cd = find_const_def(prog, nm);
+        if (cd != NULL && cd->has_const_val && type_eq(cd->type_ref, &TY_INT)) {
+            *out = cd->int_val;
+            return true;
+        }
+        return false;
+    }
+    if (e->kind == EX_UNARY) {
+        int64_t v = 0;
+        if (!eval_const_int(prog, e->u.unary.operand, &v)) { return false; }
+        if (e->u.unary.op == TK_MINUS) {
+            if (v == INT64_MIN) { return false; }
+            *out = -v;
+            return true;
+        }
+        if (e->u.unary.op == TK_TILDE) {
+            *out = (int64_t)(~(uint64_t)v);
+            return true;
+        }
+        return false;
+    }
+    if (e->kind == EX_BINARY) {
+        int64_t a = 0;
+        int64_t b = 0;
+        if (!eval_const_int(prog, e->u.binary.lhs, &a) ||
+            !eval_const_int(prog, e->u.binary.rhs, &b)) {
+            return false;
+        }
+        TokKind op = e->u.binary.op;
+        if (op == TK_PLUS || op == TK_PLUS_WRAP) {
+            *out = (int64_t)((uint64_t)a + (uint64_t)b);
+            return op == TK_PLUS_WRAP || !__builtin_add_overflow(a, b, out);
+        }
+        if (op == TK_MINUS || op == TK_MINUS_WRAP) {
+            *out = (int64_t)((uint64_t)a - (uint64_t)b);
+            return op == TK_MINUS_WRAP || !__builtin_sub_overflow(a, b, out);
+        }
+        if (op == TK_STAR || op == TK_STAR_WRAP) {
+            *out = (int64_t)((uint64_t)a * (uint64_t)b);
+            return op == TK_STAR_WRAP || !__builtin_mul_overflow(a, b, out);
+        }
+        if (op == TK_AMP) { *out = (int64_t)((uint64_t)a & (uint64_t)b); return true; }
+        if (op == TK_PIPE) { *out = (int64_t)((uint64_t)a | (uint64_t)b); return true; }
+        if (op == TK_CARET) { *out = (int64_t)((uint64_t)a ^ (uint64_t)b); return true; }
+        if (op == TK_SHL) {
+            *out = (b < 0 || b >= 64) ? 0 : (int64_t)((uint64_t)a << (uint32_t)b);
+            return true;
+        }
+        if (op == TK_SHR) {
+            if (b < 0 || b >= 64) { *out = (a < 0) ? -1 : 0; return true; }
+            uint64_t u = (uint64_t)a >> (uint32_t)b;
+            if (a < 0 && b > 0) { u |= (~0ULL << (64u - (uint32_t)b)); }
+            *out = (int64_t)u;
+            return true;
+        }
+    }
+    return false;
+}
+
+void check_consts(Checker *ck) {
+    assert(ck != NULL);
+    for (uint32_t i = 0u; i < ck->prog->const_count; i++) {
+        ConstDef *cd = &ck->prog->consts[i];
+        Env empty;
+        memset(&empty, 0, sizeof(empty));
+        TypeRef *it = check_expr(ck, cd->init, &empty, &TY_UNIT, 0u, MODE_READ);
+        if (!type_assignable(it, cd->type_ref)) {
+            diag_add(ck->dl, "R303", cd->line, 1u, "const initializer type mismatch",
+                     "match declared const type");
+            continue;
+        }
+        if (type_eq(cd->type_ref, &TY_INT)) {
+            if (eval_const_int(ck->prog, cd->init, &cd->int_val)) {
+                cd->has_const_val = true;
+            } else {
+                diag_add(ck->dl, "R303", cd->line, 1u,
+                         "Int const must be a compile-time constant expression",
+                         "use integer/char literals, consts, and constant arithmetic");
+            }
+        } else if (type_eq(cd->type_ref, &TY_BOOL) && cd->init->kind == EX_BOOL) {
+            cd->bool_val = cd->init->u.bool_value;
+            cd->has_const_val = true;
+        } else if (type_eq(cd->type_ref, &TY_BYTES) && cd->init->kind == EX_STR) {
+            cd->has_const_val = true;
+        } else if (strcmp(cd->type_ref->name, "Slice") == 0 && cd->type_ref->arg0 != NULL &&
+                   strcmp(cd->type_ref->arg0->name, "static") == 0 &&
+                   cd->init->kind == EX_CALL && strcmp(cd->init->u.call.callee, "str_slice") == 0) {
+            cd->has_const_val = true;
+        } else {
+            diag_add(ck->dl, "R303", cd->line, 1u,
+                     "unsupported const type or non-constant initializer",
+                     "const supports Int, Bool, Bytes, or Slice(static) literals");
+        }
+    }
+}
+
+void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    assert(dl != NULL);
+    Checker ck;
+    memset(&ck, 0, sizeof(ck));
+    ck.arena = arena;
+    ck.prog = prog;
+    ck.dl = dl;
+    check_consts(&ck);
+}
+
+TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    assert(ck != NULL);
+    assert(e != NULL);
+    const EnumDef *ed = find_enum_def(ck->prog, e->u.elit.enum_name);
+    if (ed == NULL) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "unknown enum '%s'", e->u.elit.enum_name);
+        diag_add(ck->dl, "R307", e->line, e->col, msg, "declare enum before constructing it");
+        return &TY_UNIT;
+    }
+    const VariantDef *vd = NULL;
+    for (uint32_t i = 0u; i < ed->variant_count; i++) {
+        if (strcmp(ed->variants[i].name, e->u.elit.variant_name) == 0) {
+            vd = &ed->variants[i];
+            e->u.elit.variant_index = i;
+            break;
+        }
+    }
+    if (vd == NULL) {
+        char msg[180];
+        snprintf(msg, sizeof(msg), "enum '%s' has no variant '%s'",
+                 ed->name, e->u.elit.variant_name);
+        diag_add(ck->dl, "R305", e->line, e->col, msg, "check variant name spelling");
+        return type_make(ck->arena, ed->name, NULL, NULL);
+    }
+    if (e->u.elit.arg_count != vd->field_count) {
+        diag_add(ck->dl, "R309", e->line, e->col, "enum variant payload count mismatch",
+                 "pass exact number of fields declared by variant");
+    }
+    uint32_t n = e->u.elit.arg_count < vd->field_count ? e->u.elit.arg_count : vd->field_count;
+    uint32_t saved_pend = ck->pending_linear_temps;
+    for (uint32_t i = 0u; i < n; i++) {
+        TypeRef *at = check_expr(ck, e->u.elit.args[i], env, ret_ty, effs, MODE_TAKE);
+        if (type_is_linear(ck->prog, at, 0u)) { ck->pending_linear_temps += 1u; }
+        if (type_has_any_region(ck->prog, at)) {
+            diag_add(ck->dl, "R101", e->u.elit.args[i]->line, e->u.elit.args[i]->col,
+                     "region escape: cannot store borrowed view, handle, or scoped cown in enum",
+                     "store owned values or keep region-bound values outside enums");
+        } else if (!type_assignable(at, vd->fields[i])) {
+            diag_add(ck->dl, "R303", e->u.elit.args[i]->line, e->u.elit.args[i]->col,
+                     "enum variant payload type mismatch", "pass matching payload type");
+        }
+    }
+    ck->pending_linear_temps = saved_pend;
+    return type_make(ck->arena, ed->name, NULL, NULL);
+}
+
+static TypeRef *check_lvalue_arena_index(Checker *ck, Expr *lhs, TypeRef *bt,
+                                         TypeRef *it, Env *env) {
+    assert(ck != NULL);
+    assert(lhs != NULL);
+    char areg[RAIN_IDENT_LEN_MAX] = "@tmp";
+    if (lhs->u.index_expr.base->kind == EX_VAR) {
+        VarBind *vb = env_find(env, lhs->u.index_expr.base->u.var_name);
+        if (vb != NULL) {
+            if (vb->arena_removed) {
+                diag_add(ck->dl, "R109", lhs->line, lhs->col,
+                         "cannot infallibly mutate Arena after arena_remove",
+                         "use Pool(T) for removable slabs");
+            }
+            vb->arena_infallible = true;
+            owner_region_for_var(vb, areg);
+        }
+    }
+    if (strcmp(it->name, "Handle") != 0 || it->arg0 == NULL || it->arg1 == NULL ||
+        !type_eq(it->arg0, bt->arg0) || strcmp(it->arg1->name, areg) != 0) {
+        diag_add(ck->dl, "R109", lhs->line, lhs->col,
+                 "invalid or cross-arena Handle in arena[h] assignment",
+                 "pass a Handle(T, r) belonging to this exact Arena");
+    }
+    lhs->resolved_type = bt->arg0;
+    return bt->arg0;
+}
+
+static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
+                                  TypeRef *ret_ty, uint32_t effs) {
+    assert(ck != NULL);
+    assert(lhs != NULL);
+    if (lhs->kind == EX_VAR) {
+        VarBind *b = env_find(env, lhs->u.var_name);
+        lhs->resolved_type = (b != NULL) ? b->type_ref : &TY_UNIT;
+        return lhs->resolved_type;
+    }
+    if (lhs->kind == EX_FIELD) {
+        TypeRef *bt = check_lvalue_type(ck, lhs->u.field.base, env, ret_ty, effs);
+        const StructDef *sd = find_struct_def(ck->prog, bt->name);
+        if (sd == NULL) {
+            diag_add(ck->dl, "R305", lhs->line, lhs->col, "field assignment on non-struct",
+                     "assign fields only on struct variables");
+            lhs->resolved_type = &TY_UNIT;
+            return &TY_UNIT;
+        }
+        for (uint32_t i = 0u; i < sd->field_count; i++) {
+            if (strcmp(sd->fields[i].name, lhs->u.field.field_name) == 0) {
+                lhs->resolved_type = sd->fields[i].type_ref;
+                return lhs->resolved_type;
+            }
+        }
+        diag_add(ck->dl, "R305", lhs->line, lhs->col, "unknown struct field in assignment",
+                 "check field name spelling");
+        lhs->resolved_type = &TY_UNIT;
+        return &TY_UNIT;
+    }
+    if (lhs->kind == EX_INDEX) {
+        TypeRef *bt = check_lvalue_type(ck, lhs->u.index_expr.base, env, ret_ty, effs);
+        TypeRef *it = check_expr(ck, lhs->u.index_expr.index, env, ret_ty, effs, MODE_READ);
+        if (strcmp(bt->name, "Arena") == 0 && bt->arg0 != NULL) {
+            return check_lvalue_arena_index(ck, lhs, bt, it, env);
+        }
+        if (!type_eq(it, &TY_INT)) {
+            diag_add(ck->dl, "R303", lhs->line, lhs->col, "index assignment requires Int index",
+                     "pass an Int index");
+        }
+        if (strcmp(bt->name, "List") == 0 && bt->arg0 != NULL) {
+            lhs->resolved_type = bt->arg0;
+            return bt->arg0;
+        }
+        if (strcmp(bt->name, "ByteBuf") == 0 || strcmp(bt->name, "Bytes") == 0) {
+            lhs->resolved_type = &TY_INT;
+            return &TY_INT;
+        }
+        diag_add(ck->dl, "R302", lhs->line, lhs->col,
+                 "cannot assign through index on immutable or non-indexable type",
+                 "mutate only var/inout List(T), Arena(T), ByteBuf, or Bytes");
+        lhs->resolved_type = &TY_UNIT;
+        return &TY_UNIT;
+    }
+    lhs->resolved_type = &TY_UNIT;
+    return &TY_UNIT;
+}
+
+static bool check_assign_target_access(Checker *ck, const Stmt *st, const Expr *lhs,
+                                       const VarBind *b) {
+    assert(ck != NULL);
+    assert(b != NULL);
+    if (ck->spawn_depth > 0u && b->scope_depth < ck->spawn_min_scope) {
+        diag_add(ck->dl, "R604", st->line, st->col,
+                 "cannot assign unlisted outer variable inside spawn",
+                 "add 'var name' to spawn [...] capture list");
+        return false;
+    }
+    if (ck->when_depth > 0u && b->scope_depth < ck->when_min_scope) {
+        diag_add(ck->dl, "R601", st->line, st->col,
+                 "cannot assign to outer variable inside when block",
+                 "only mutate cowns listed in when(...) or locals declared inside when");
+        return false;
+    }
+    if (!b->is_mut && !(b->is_param && b->param_mode == MODE_INOUT)) {
+        diag_add(ck->dl, "R302", st->line, st->col, "cannot assign to immutable binding",
+                 "declare binding with 'var' or pass as 'inout'");
+    }
+    if (b->is_when_cown) { ck->when_mutated = true; }
+    if (lhs->kind != EX_VAR && b->moved) {
+        diag_add(ck->dl, "R206", st->line, st->col, "cannot mutate field/element of moved value",
+                 "avoid mutating a variable after moving it");
+    }
+    if (lhs->kind == EX_VAR && b->is_linear && !b->moved) {
+        diag_add(ck->dl, "R202", st->line, st->col, "cannot overwrite unconsumed linear",
+                 "consume linear value before reassigning");
+    }
+    return true;
+}
+
+static void clear_var_cown_neqs(Env *env, const char *name) {
+    assert(env != NULL);
+    assert(name != NULL);
+    uint32_t out = 0u;
+    for (uint32_t k = 0u; k < env->cown_neq_count; k++) {
+        if (strcmp(env->cown_neq_a[k], name) != 0 &&
+            strcmp(env->cown_neq_b[k], name) != 0) {
+            if (out != k) {
+                memcpy(env->cown_neq_a[out], env->cown_neq_a[k], RAIN_IDENT_LEN_MAX);
+                memcpy(env->cown_neq_b[out], env->cown_neq_b[k], RAIN_IDENT_LEN_MAX);
+            }
+            out += 1u;
+        }
+    }
+    env->cown_neq_count = out;
+}
+
+void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    assert(ck != NULL);
+    assert(st != NULL);
+    Expr *lhs = st->u.assign_st.lhs;
+    const char *root = expr_root_var(lhs);
+    VarBind *b = (root != NULL) ? env_find(env, root) : NULL;
+    if (b == NULL) {
+        diag_add(ck->dl, "R301", st->line, st->col, "assignment to unknown variable",
+                 "declare with 'var' first");
+        return;
+    }
+    if (!check_assign_target_access(ck, st, lhs, b)) { return; }
+    check_owner_lock(ck, env, b->name, false, lhs->kind == EX_VAR, st->line, st->col);
+    TypeRef *lt = check_lvalue_type(ck, lhs, env, ret_ty, effs);
+    if (lhs->kind != EX_VAR && type_is_linear(ck->prog, lt, 0u)) {
+        diag_add(ck->dl, "R202", st->line, st->col, "cannot overwrite linear field in place",
+                 "destructure the struct to consume its linear field explicitly");
+    }
+    bool is_compound = (st->u.assign_st.op != TK_EQ);
+    TypeRef *rt = check_expr(ck, st->u.assign_st.value, env, ret_ty, effs,
+                             is_compound ? MODE_READ : MODE_TAKE);
+    if (is_compound) {
+        if (!type_eq(lt, &TY_INT) || !type_eq(rt, &TY_INT)) {
+            diag_add(ck->dl, "R303", st->line, st->col,
+                     "compound assignment requires Int target and Int value",
+                     "use +=, -=, +%=, or -%= only on Int lvalues");
+        }
+        return;
+    }
+    char new_owners[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t new_cnt = 0u;
+    resolve_borrow_owners(ck->prog, env, rt, new_owners, &new_cnt);
+    if (strcmp(rt->name, "Cown") == 0 && rt->arg1 != NULL &&
+        (lhs->kind != EX_VAR || lt->arg1 == NULL)) {
+        diag_add(ck->dl, "R101", st->line, st->col,
+                 "region escape: cannot assign scoped cown to field or unregioned Cown var",
+                 "keep scoped cowns local to their 'with cown' block");
+        return;
+    }
+    for (uint32_t oi = 0u; oi < new_cnt; oi++) {
+        VarBind *ob = env_find(env, new_owners[oi]);
+        if (ob != NULL && ob->scope_depth > b->scope_depth) {
+            diag_add(ck->dl, "R101", st->line, st->col,
+                     "region escape: borrowed value outlives its owner",
+                     "keep view/handle within owner's lexical block");
+            return;
+        }
+    }
+    if (!type_assignable(rt, lt)) {
+        diag_add(ck->dl, "R303", st->line, st->col, "assignment type mismatch",
+                 "assign value of identical type");
+    }
+    if (lhs->kind == EX_VAR) {
+        b->moved = false;
+        clear_var_cown_neqs(env, b->name);
+        for (uint32_t oi = 0u; oi < new_cnt; oi++) {
+            add_borrow_owner(b->borrows_owners, &b->borrows_owner_count, new_owners[oi]);
+        }
+    }
+}
+
+void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t scope_depth) {
+    assert(ck != NULL);
+    assert(st != NULL);
+    if (ck->managed_depth >= RAIN_MANAGED_COUNT_MAX) {
+        diag_add(ck->dl, "R003", st->line, st->col,
+                 "too many active with/defer/handle cleanups", "split into smaller functions");
+    } else {
+        ck->managed_depth += 1u;
+    }
+    VarBind *bind = env_find(env, st->u.defer_st.close_arg);
+    if (bind == NULL) {
+        diag_add(ck->dl, "R301", st->line, st->col, "unknown variable in defer",
+                 "bind resource with let/var before defer");
+        return;
+    }
+    if (bind->moved) {
+        diag_add(ck->dl, "R206", st->line, st->col, "cannot defer already-moved resource",
+                 "place defer immediately after acquiring resource");
+        return;
+    }
+    if (bind->is_managed) {
+        diag_add(ck->dl, "R205", st->line, st->col, "resource is already managed by with/defer",
+                 "do not register two closers for the same resource");
+        return;
+    }
+    if (bind->scope_depth != scope_depth) {
+        diag_add(ck->dl, "R204", st->line, st->col,
+                 "defer must target a variable declared in the same block",
+                 "place defer directly in the block that owns the variable");
+        return;
+    }
+    bool missing_net = false;
+    bool is_builtin = match_builtin_with_closer(st->u.defer_st.close_mod,
+                                                st->u.defer_st.close_fn,
+                                                bind->type_ref, effs, &missing_net);
+    if (is_builtin && missing_net) {
+        diag_add(ck->dl, "R501", st->line, st->col, "defer close fn requires 'Net' effect",
+                 "add 'with Net' or wrap in 'handle Net with ...'");
+    } else if (is_builtin && ck->when_depth > 0u &&
+               (strcmp(st->u.defer_st.close_fn, "tcp_close_listener") == 0 ||
+                strcmp(st->u.defer_st.close_fn, "tcp_close_stream") == 0)) {
+        diag_add(ck->dl, "R606", st->line, st->col, "cannot defer TCP close inside 'when'",
+                 "manage TCP sockets outside 'when' blocks");
+    } else if (!is_builtin) {
+        const FnDef *cfn = find_fn_def(ck->prog, st->u.defer_st.close_mod,
+                                       st->u.defer_st.close_fn);
+        bool valid = cfn != NULL && cfn->param_count == 1u &&
+                     cfn->params[0].mode == MODE_TAKE &&
+                     type_eq(cfn->params[0].type_ref, bind->type_ref);
+        if (!valid) {
+            diag_add(ck->dl, "R204", st->line, st->col, "invalid close function in defer",
+                     "defer close function must take 1 'take' parameter of the resource type");
+        } else if ((cfn->effects & ~effs) != 0u) {
+            diag_add(ck->dl, "R501", st->line, st->col, "defer close fn requires unhandled effect",
+                     "add required effect(s) to caller or wrap in 'handle'");
+        } else if (ck->when_depth > 0u && cfn->uses_cown_sync) {
+            diag_add(ck->dl, "R606", st->line, st->col,
+                     "cannot defer close fn with cown sync or blocking I/O inside 'when'",
+                     "move resource management outside 'when'");
+        }
+    }
+    bind->is_managed = true;
+    bind->managed_by_arena_free =
+        (is_builtin && strcmp(st->u.defer_st.close_fn, "arena_free") == 0);
+    st->u.defer_st.arg_type = bind->type_ref;
+}
+
+typedef struct {
+    bool seen_var[RAIN_VARIANT_COUNT_MAX];
+    bool seen_ok;
+    bool seen_err;
+    bool seen_true;
+    bool seen_false;
+    bool has_wild;
+} MatchCov;
+
+static void check_match_enum_pat(Checker *ck, MatchArm *arm, const TypeRef *sty,
+                                 Env *aenv, MatchCov *cov, uint32_t scope_depth) {
+    const EnumDef *ed = find_enum_def(ck->prog, sty->name);
+    if (ed == NULL || strcmp(ed->name, arm->enum_name) != 0) {
+        diag_add(ck->dl, "R303", arm->line, 1u, "enum pattern mismatches match scrutinee type",
+                 "match variants of the scrutinee enum");
+        return;
+    }
+    const VariantDef *vd = NULL;
+    for (uint32_t v = 0u; v < ed->variant_count; v++) {
+        if (strcmp(ed->variants[v].name, arm->variant_name) == 0) {
+            vd = &ed->variants[v];
+            arm->variant_index = v;
+            if (cov->seen_var[v]) {
+                diag_add(ck->dl, "R312", arm->line, 1u, "duplicate enum match arm", "remove arm");
+            }
+            cov->seen_var[v] = true;
+            break;
+        }
+    }
+    if (vd == NULL) {
+        diag_add(ck->dl, "R305", arm->line, 1u, "unknown enum variant in match", "check spelling");
+        return;
+    }
+    if (arm->bind_count != vd->field_count) {
+        diag_add(ck->dl, "R309", arm->line, 1u, "match pattern field count mismatch",
+                 "bind or discard each variant payload field");
+    }
+    uint32_t n = arm->bind_count < vd->field_count ? arm->bind_count : vd->field_count;
+    for (uint32_t k = 0u; k < n; k++) {
+        arm->bind_types[k] = vd->fields[k];
+        if (arm->is_discard[k]) {
+            if (type_is_linear(ck->prog, vd->fields[k], 0u)) {
+                diag_add(ck->dl, "R201", arm->line, 1u, "cannot discard linear enum payload",
+                         "bind and consume the linear field");
+            }
+        } else {
+            VarBind nb = make_local_bind(ck->prog, aenv, arm->binds[k], vd->fields[k],
+                                         false, false, scope_depth + 1u);
+            env_push(ck, aenv, nb, arm->line);
+        }
+    }
+}
+
+static void check_match_arm_pat(Checker *ck, MatchArm *arm, const TypeRef *sty,
+                                Env *aenv, MatchCov *cov, uint32_t scope_depth) {
+    if (arm->kind == PAT_WILD) { cov->has_wild = true; return; }
+    if (arm->kind == PAT_INT) {
+        if (!type_eq(sty, &TY_INT)) {
+            diag_add(ck->dl, "R303", arm->line, 1u, "Int pattern on non-Int match", "match Int");
+        }
+        return;
+    }
+    if (arm->kind == PAT_BOOL) {
+        if (!type_eq(sty, &TY_BOOL)) {
+            diag_add(ck->dl, "R303", arm->line, 1u, "Bool pattern on non-Bool match", "match Bool");
+            return;
+        }
+        bool *slot = arm->bool_val ? &cov->seen_true : &cov->seen_false;
+        if (*slot) {
+            diag_add(ck->dl, "R312", arm->line, 1u, "duplicate Bool match arm", "remove arm");
+        }
+        *slot = true;
+        return;
+    }
+    if (arm->kind == PAT_OK || arm->kind == PAT_ERR) {
+        if (strcmp(sty->name, "Result") != 0 || sty->arg0 == NULL || sty->arg1 == NULL) {
+            diag_add(ck->dl, "R303", arm->line, 1u,
+                     "ok/err pattern requires Result", "match a Result(T, E)");
+            return;
+        }
+        bool *slot = (arm->kind == PAT_OK) ? &cov->seen_ok : &cov->seen_err;
+        if (*slot) { diag_add(ck->dl, "R312", arm->line, 1u, "duplicate Result arm", "remove"); }
+        *slot = true;
+        TypeRef *pt = (arm->kind == PAT_OK) ? sty->arg0 : sty->arg1;
+        arm->bind_types[0] = pt;
+        if (arm->is_discard[0]) {
+            if (type_is_linear(ck->prog, pt, 0u)) {
+                diag_add(ck->dl, "R201", arm->line, 1u, "cannot discard linear Result payload",
+                         "bind and consume the linear payload");
+            }
+        } else {
+            VarBind nb = make_local_bind(ck->prog, aenv, arm->binds[0], pt, false, false,
+                                         scope_depth + 1u);
+            env_push(ck, aenv, nb, arm->line);
+        }
+        return;
+    }
+    check_match_enum_pat(ck, arm, sty, aenv, cov, scope_depth);
+}
+
+static void check_match_exhaustive(Checker *ck, const Stmt *st, const TypeRef *sty,
+                                   const MatchCov *cov) {
+    if (cov->has_wild) { return; }
+    if (strcmp(sty->name, "Result") == 0) {
+        if (!cov->seen_ok || !cov->seen_err) {
+            diag_add(ck->dl, "R312", st->line, st->col,
+                     "non-exhaustive match on Result (must cover ok and err)",
+                     "add missing ok(...)/err(...) arm or '_' wildcard");
+        }
+        return;
+    }
+    if (type_eq(sty, &TY_BOOL)) {
+        if (!cov->seen_true || !cov->seen_false) {
+            diag_add(ck->dl, "R312", st->line, st->col,
+                     "non-exhaustive match on Bool", "cover both true and false or add '_'");
+        }
+        return;
+    }
+    const EnumDef *ed = find_enum_def(ck->prog, sty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            if (!cov->seen_var[v]) {
+                char msg[180];
+                snprintf(msg, sizeof(msg), "non-exhaustive match on '%s': missing '%s.%s'",
+                         ed->name, ed->name, ed->variants[v].name);
+                diag_add(ck->dl, "R312", st->line, st->col, msg,
+                         "add an arm for every variant or a '_' wildcard arm");
+                return;
+            }
+        }
+        return;
+    }
+    diag_add(ck->dl, "R312", st->line, st->col,
+             "non-exhaustive match requires wildcard '_' arm", "add '_ => { ... }' arm");
+}
+
+bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                      uint32_t effs, uint32_t scope_depth) {
+    assert(ck != NULL);
+    assert(st != NULL);
+    TypeRef *sty = check_expr(ck, st->u.match_st.scrutinee, env, ret_ty, effs, MODE_TAKE);
+    MatchCov cov;
+    memset(&cov, 0, sizeof(cov));
+    bool all_ret = st->u.match_st.arm_count > 0u;
+    bool has_ref = false;
+    Env *ref_env = NULL;
+    bool merged_moved[RAIN_ENV_COUNT_MAX];
+    memset(merged_moved, 0, sizeof(merged_moved));
+    bool pre_mut = ck->when_mutated;
+    bool any_mut = pre_mut;
+    for (uint32_t i = 0u; i < st->u.match_st.arm_count; i++) {
+        MatchArm *arm = &st->u.match_st.arms[i];
+        Env *aenv = env_clone(ck, env);
+        check_match_arm_pat(ck, arm, sty, aenv, &cov, scope_depth);
+        ck->when_mutated = pre_mut;
+        bool aret = check_block(ck, arm->body, arm->body_count, aenv, ret_ty, effs,
+                                scope_depth + 1u);
+        any_mut = any_mut || ck->when_mutated;
+        if (!aret) {
+            all_ret = false;
+            check_unconsumed_from(ck, aenv, env->count, arm->line, "match arm exit");
+            if (!has_ref) {
+                ref_env = aenv;
+                has_ref = true;
+            } else {
+                for (uint32_t k = 0u; k < env->count; k++) {
+                    if (env->items[k].is_linear &&
+                        aenv->items[k].moved != ref_env->items[k].moved) {
+                        diag_add(ck->dl, "R203", arm->line, 1u,
+                                 "linear value consumed inconsistently across match arms",
+                                 "consume linear values in all non-returning arms or none");
+                    }
+                }
+            }
+            for (uint32_t k = 0u; k < env->count; k++) {
+                merged_moved[k] = merged_moved[k] || aenv->items[k].moved;
+            }
+        }
+    }
+    ck->when_mutated = any_mut;
+    check_match_exhaustive(ck, st, sty, &cov);
+    if (!all_ret && has_ref) {
+        for (uint32_t k = 0u; k < env->count; k++) {
+            env->items[k].moved = merged_moved[k];
+        }
+    }
+    return all_ret;
+}
+
+static void check_cown_closer(Checker *ck, const Stmt *st, const TypeRef *pt, uint32_t effs) {
+    if (strcmp(st->u.with_cown_st.close_arg, st->u.with_cown_st.name) != 0) {
+        diag_add(ck->dl, "R204", st->line, st->col,
+                 "with cown close must consume its own binding",
+                 "pass 'take <cown_name>' to the close function");
+        return;
+    }
+    bool missing_net = false;
+    bool builtin_ok = match_builtin_with_closer(
+        st->u.with_cown_st.close_mod, st->u.with_cown_st.close_fn, pt, effs, &missing_net);
+    if (builtin_ok && missing_net) {
+        diag_add(ck->dl, "R501", st->line, st->col,
+                 "with cown close requires unhandled 'Net' effect",
+                 "add 'with Net' or wrap in 'handle Net with ...'");
+        return;
+    }
+    if (builtin_ok) {
+        if (ck->when_depth > 0u &&
+            (strcmp(st->u.with_cown_st.close_fn, "tcp_close_listener") == 0 ||
+             strcmp(st->u.with_cown_st.close_fn, "tcp_close_stream") == 0)) {
+            diag_add(ck->dl, "R606", st->line, st->col,
+                     "cannot close TCP socket in with cown inside 'when'",
+                     "manage TCP sockets outside 'when' blocks");
+        }
+        return;
+    }
+    const FnDef *cfn = find_fn_def(ck->prog, st->u.with_cown_st.close_mod,
+                                   st->u.with_cown_st.close_fn);
+    if (cfn == NULL || cfn->param_count != 1u || cfn->params[0].mode != MODE_TAKE ||
+        !type_eq(cfn->params[0].type_ref, pt)) {
+        diag_add(ck->dl, "R204", st->line, st->col,
+                 "with cown close function must take payload type by 'take'",
+                 "match close function parameter to cown payload type");
+        return;
+    }
+    if ((cfn->effects & ~effs) != 0u) {
+        diag_add(ck->dl, "R501", st->line, st->col,
+                 "with cown close function requires unhandled effect",
+                 "declare required effect on enclosing function");
+    } else if (ck->when_depth > 0u && cfn->uses_cown_sync) {
+        diag_add(ck->dl, "R606", st->line, st->col,
+                 "cannot use with cown close fn with cown sync or blocking I/O inside 'when'",
+                 "move resource management outside 'when'");
+    }
+}
+
+bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                          uint32_t effs, uint32_t scope_depth) {
+    assert(ck != NULL);
+    assert(st != NULL);
+    TypeRef *pt = check_expr(ck, st->u.with_cown_st.init, env, ret_ty, effs, MODE_TAKE);
+    if (type_has_ptr_view(ck->prog, pt, 0u) || type_has_arena_handle(ck->prog, pt, 0u) ||
+        type_has_any_region(ck->prog, pt)) {
+        diag_add(ck->dl, "R602", st->line, st->col,
+                 "cown payload cannot contain region-borrowed views or handles",
+                 "wrap owned, value, or linear data in with cown");
+    }
+    bool is_lin = type_is_linear(ck->prog, pt, 0u);
+    if (is_lin && !st->u.with_cown_st.has_close) {
+        diag_add(ck->dl, "R201", st->line, st->col,
+                 "scoped cown wrapping linear payload requires a 'close' clause",
+                 "add 'close <closer>(take <name>)' after the with cown block");
+    } else if (st->u.with_cown_st.has_close) {
+        check_cown_closer(ck, st, pt, effs);
+    }
+    char reg[RAIN_IDENT_LEN_MAX];
+    snprintf(reg, sizeof(reg), "@%s", st->u.with_cown_st.name);
+    TypeRef *cty = type_make(ck->arena, "Cown", pt, type_make(ck->arena, reg, NULL, NULL));
+    st->u.with_cown_st.payload_type = pt;
+    st->u.with_cown_st.cown_type = cty;
+    Env *wenv = env_clone(ck, env);
+    VarBind b = make_local_bind(ck->prog, wenv, st->u.with_cown_st.name, cty,
+                                false, true, scope_depth + 1u);
+    env_push(ck, wenv, b, st->line);
+    if (ck->managed_depth >= RAIN_MANAGED_COUNT_MAX) {
+        diag_add(ck->dl, "R003", st->line, st->col,
+                 "too many active with/defer/handle cleanups", "split into smaller functions");
+    }
+    ck->managed_depth += 1u;
+    bool bret = check_block(ck, st->u.with_cown_st.body, st->u.with_cown_st.body_count,
+                            wenv, ret_ty, effs, scope_depth + 1u);
+    ck->managed_depth -= 1u;
+    if (!bret) {
+        check_unconsumed_from(ck, wenv, env->count, st->line, "with cown exit");
+    }
+    for (uint32_t k = 0u; k < env->count; k++) { env->items[k] = wenv->items[k]; }
+    return bret;
+}
+
+static bool cowns_proved_distinct(const Env *env, const VarBind *a, const VarBind *b) {
+    assert(env != NULL);
+    if (a == NULL || b == NULL) { return true; }
+    if (a->type_ref->arg1 != NULL && b->type_ref->arg1 != NULL &&
+        a->type_ref->arg1->name[0] == '@' && b->type_ref->arg1->name[0] == '@') {
+        if (strcmp(a->type_ref->arg1->name, b->type_ref->arg1->name) != 0) {
+            return true;
+        }
+    }
+    for (uint32_t k = 0u; k < env->cown_neq_count; k++) {
+        bool match = (strcmp(env->cown_neq_a[k], a->name) == 0 &&
+                      strcmp(env->cown_neq_b[k], b->name) == 0) ||
+                     (strcmp(env->cown_neq_a[k], b->name) == 0 &&
+                      strcmp(env->cown_neq_b[k], a->name) == 0);
+        if (match) { return true; }
+    }
+    return false;
+}
+
+static void check_when_arm_bind(Checker *ck, WhenArm *arm, Env *env, Env *wenv,
+                                uint32_t scope_depth) {
+    assert(ck != NULL);
+    assert(arm != NULL);
+    assert(arm->cown_count > 0u);
+    assert(arm->cown_count <= RAIN_WHEN_COWN_MAX);
+    VarBind *cbs[RAIN_WHEN_COWN_MAX];
+    memset(cbs, 0, sizeof(cbs));
+    for (uint32_t i = 0u; i < arm->cown_count; i++) {
+        const char *cname = arm->cowns[i];
+        VarBind *cb = env_find(env, cname);
+        cbs[i] = cb;
+        if (cb == NULL) {
+            diag_add(ck->dl, "R301", arm->line, 1u, "unknown cown in when clause",
+                     "declare Cown variable before when");
+            continue;
+        }
+        if (cb->moved) {
+            diag_add(ck->dl, "R206", arm->line, 1u, "use of moved cown in when",
+                     "ensure variable was not moved");
+        }
+        if (strcmp(cb->type_ref->name, "Cown") != 0 || cb->type_ref->arg0 == NULL) {
+            diag_add(ck->dl, "R602", arm->line, 1u, "variable in when is not a Cown(T)",
+                     "wrap shared state with 'with cown' or cown_new(...)");
+            continue;
+        }
+        arm->elem_types[i] = cb->type_ref->arg0;
+        for (uint32_t j = 0u; j < i; j++) {
+            if (strcmp(arm->cowns[j], cname) == 0) {
+                diag_add(ck->dl, "R603", arm->line, 1u, "duplicate cown in when clause",
+                         "list each cown once per when arm");
+            } else if (!(arm->is_read[i] && arm->is_read[j]) && cbs[j] != NULL &&
+                       arm->elem_types[j] != NULL &&
+                       type_eq(arm->elem_types[j], arm->elem_types[i]) &&
+                       !cowns_proved_distinct(env, cbs[j], cb)) {
+                diag_add(ck->dl, "R603", arm->line, 1u,
+                         "potential dynamic cown aliasing between same-type cowns in when",
+                         "guard with 'if cown_id(a) != cown_id(b)' or distinct 'with cown' scopes");
+            }
+        }
+        VarBind uw = make_local_bind(ck->prog, wenv, cname, arm->elem_types[i],
+                                     !arm->is_read[i], true, scope_depth + 1u);
+        uw.is_param = true;
+        uw.param_mode = arm->is_read[i] ? MODE_READ : MODE_INOUT;
+        uw.is_when_cown = true;
+        env_push(ck, wenv, uw, arm->line);
+    }
+}
+
+TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *out_has_retry,
+                          bool is_expr, Env *env, TypeRef *ret_ty,
+                          uint32_t effs, uint32_t scope_depth, uint32_t line, uint32_t col) {
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", line, col,
+                 "nested 'when' inside a 'when' block can cause ABBA deadlock",
+                 "acquire all required cowns in a single when(a, b, ...) clause");
+    }
+    *out_has_retry = false;
+    TypeRef *yield_ty = NULL;
+    for (uint32_t a = 0u; a < arm_count; a++) {
+        WhenArm *arm = &arms[a];
+        Env *wenv = env_clone(ck, env);
+        check_when_arm_bind(ck, arm, env, wenv, scope_depth);
+        uint32_t p_wd = ck->when_depth;
+        uint32_t p_ms = ck->when_min_scope;
+        bool p_mut = ck->when_mutated;
+        bool p_ret = ck->when_saw_retry;
+        bool p_ex = ck->in_when_expr;
+        TypeRef *p_yt = ck->when_yield_type;
+        uint32_t p_be = ck->when_base_env;
+        ck->when_depth += 1u;
+        ck->when_min_scope = scope_depth + 1u;
+        ck->when_mutated = false;
+        ck->when_saw_retry = false;
+        ck->in_when_expr = is_expr;
+        ck->when_yield_type = yield_ty;
+        ck->when_base_env = env->count;
+        bool term = check_block(ck, arm->body, arm->body_count, wenv,
+                                ret_ty, effs, scope_depth + 1u);
+        if (ck->when_saw_retry) { *out_has_retry = true; }
+        yield_ty = ck->when_yield_type;
+        ck->when_depth = p_wd;
+        ck->when_min_scope = p_ms;
+        ck->when_mutated = p_mut;
+        ck->when_saw_retry = p_ret;
+        ck->in_when_expr = p_ex;
+        ck->when_yield_type = p_yt;
+        ck->when_base_env = p_be;
+        if (is_expr && !term) {
+            diag_add(ck->dl, "R303", arm->line, 1u,
+                     "every non-retrying path in a value-producing when arm must yield",
+                     "add 'yield expr' or 'retry' on all paths");
+        }
+        if (!term) {
+            check_unconsumed_from(ck, wenv, env->count, arm->line, "when block exit");
+        }
+    }
+    return yield_ty != NULL ? yield_ty : &TY_UNIT;
+}
+
+bool check_stmt_retry(Checker *ck, Stmt *st, Env *env) {
+    assert(ck != NULL);
+    assert(st != NULL);
+    if (ck->when_depth == 0u) {
+        diag_add(ck->dl, "R607", st->line, st->col,
+                 "'retry' is only valid inside a 'when' arm",
+                 "move retry inside a when(...) { ... } block");
+        return true;
+    }
+    if (ck->when_mutated) {
+        diag_add(ck->dl, "R607", st->line, st->col,
+                 "cannot 'retry' after mutating a cown in the same when arm",
+                 "check all preconditions and call 'retry' before mutating any cown");
+    }
+    ck->when_saw_retry = true;
+    check_unconsumed_from(ck, env, ck->when_base_env, st->line, "retry");
+    return true;
+}
+
+bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    assert(ck != NULL);
+    assert(st != NULL);
+    if (!ck->in_when_expr) {
+        diag_add(ck->dl, "R605", st->line, st->col,
+                 "'yield' is only valid inside a value-producing 'when' expression",
+                 "assign the when expression with 'let x = when (...) { yield v }'");
+        return true;
+    }
+    TypeRef *yt = check_expr(ck, st->u.yield_st.value, env, ret_ty, effs, MODE_TAKE);
+    const char *yreg = type_find_local_region(ck->prog, yt, 0u);
+    if (yreg != NULL) {
+        diag_add(ck->dl, "R101", st->line, st->col,
+                 "region escape: cannot yield value borrowing a local or cown",
+                 "yield an owned or value copy from the when expression");
+    } else if (ck->when_yield_type == NULL) {
+        ck->when_yield_type = yt;
+    } else if (!type_assignable(yt, ck->when_yield_type)) {
+        diag_add(ck->dl, "R303", st->line, st->col,
+                 "inconsistent yield types across when arms",
+                 "yield the same type on every path of the when expression");
+    }
+    check_unconsumed_from(ck, env, ck->when_base_env, st->line, "yield");
+    return true;
+}

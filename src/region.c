@@ -12,6 +12,28 @@ const StructDef *find_struct_def(const Program *prog, const char *name) {
     return NULL;
 }
 
+const EnumDef *find_enum_def(const Program *prog, const char *name) {
+    assert(prog != NULL);
+    assert(name != NULL);
+    for (uint32_t i = 0u; i < prog->enum_count; i++) {
+        if (strcmp(prog->enums[i].name, name) == 0) {
+            return &prog->enums[i];
+        }
+    }
+    return NULL;
+}
+
+const ConstDef *find_const_def(const Program *prog, const char *name) {
+    assert(prog != NULL);
+    assert(name != NULL);
+    for (uint32_t i = 0u; i < prog->const_count; i++) {
+        if (strcmp(prog->consts[i].name, name) == 0) {
+            return &prog->consts[i];
+        }
+    }
+    return NULL;
+}
+
 const FnDef *find_fn_def(const Program *prog, const char *mod_name, const char *name) {
     assert(prog != NULL);
     assert(name != NULL);
@@ -62,14 +84,76 @@ bool is_c_ffi_fn(const Program *prog, const FnDef *fn) {
            strcmp(fn->origin_module, prog->module_name) == 0;
 }
 
+uint32_t type_arg_count(const TypeRef *ty) {
+    if (ty == NULL || ty->arg0 == NULL) { return 0u; }
+    if (ty->arg1 == NULL) { return 1u; }
+    return 2u + ty->extra_arg_count;
+}
+
+TypeRef *type_arg_at(const TypeRef *ty, uint32_t idx) {
+    if (ty == NULL) { return NULL; }
+    if (idx == 0u) { return ty->arg0; }
+    if (idx == 1u) { return ty->arg1; }
+    if (idx - 2u < ty->extra_arg_count) { return ty->extra_args[idx - 2u]; }
+    return NULL;
+}
+
+void type_set_arg(TypeRef *ty, uint32_t idx, TypeRef *val) {
+    assert(ty != NULL);
+    assert(idx < RAIN_REGION_PARAM_MAX);
+    if (idx == 0u) {
+        ty->arg0 = val;
+    } else if (idx == 1u) {
+        ty->arg1 = val;
+    } else {
+        ty->extra_args[idx - 2u] = val;
+        if (idx - 1u > ty->extra_arg_count) {
+            ty->extra_arg_count = idx - 1u;
+        }
+    }
+}
+
 bool type_eq(const TypeRef *a, const TypeRef *b) {
     if (a == NULL || b == NULL) { return false; }
     if (strcmp(a->name, b->name) != 0) { return false; }
-    if ((a->arg0 == NULL) != (b->arg0 == NULL)) { return false; }
-    if ((a->arg1 == NULL) != (b->arg1 == NULL)) { return false; }
-    if (a->arg0 != NULL && !type_eq(a->arg0, b->arg0)) { return false; }
-    if (a->arg1 != NULL && !type_eq(a->arg1, b->arg1)) { return false; }
+    uint32_t ca = type_arg_count(a);
+    uint32_t cb = type_arg_count(b);
+    if (ca != cb) { return false; }
+    for (uint32_t i = 0u; i < ca; i++) {
+        if (!type_eq(type_arg_at(a, i), type_arg_at(b, i))) { return false; }
+    }
     return true;
+}
+
+bool type_assignable(const TypeRef *got, const TypeRef *want) {
+    if (type_eq(got, want)) { return true; }
+    if (got == NULL || want == NULL) { return false; }
+    if (strcmp(got->name, "Slice") == 0 && strcmp(want->name, "Slice") == 0 &&
+        got->arg0 != NULL && strcmp(got->arg0->name, "static") == 0) {
+        return true;
+    }
+    if (strcmp(got->name, "Cown") == 0 && strcmp(want->name, "Cown") == 0 &&
+        type_eq(got->arg0, want->arg0) && want->arg1 == NULL) {
+        return true;
+    }
+    if (strcmp(got->name, "Result") == 0 && strcmp(want->name, "Result") == 0) {
+        return type_assignable(got->arg0, want->arg0) && type_assignable(got->arg1, want->arg1);
+    }
+    if (strcmp(got->name, want->name) == 0) {
+        uint32_t cg = type_arg_count(got);
+        uint32_t cw = type_arg_count(want);
+        if (cg > 0u && cg == cw) {
+            for (uint32_t i = 0u; i < cg; i++) {
+                const TypeRef *ga = type_arg_at(got, i);
+                const TypeRef *wa = type_arg_at(want, i);
+                bool static_reg = ga != NULL && wa != NULL && ga->arg0 == NULL &&
+                                  wa->arg0 == NULL && strcmp(ga->name, "static") == 0;
+                if (!type_eq(ga, wa) && !static_reg) { return false; }
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 TypeRef *type_make(RainArena *arena, const char *name, TypeRef *arg0, TypeRef *arg1) {
@@ -85,7 +169,8 @@ TypeRef *type_make(RainArena *arena, const char *name, TypeRef *arg0, TypeRef *a
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
-    if (strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "List") == 0 ||
+    if (strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "FrozenArena") == 0 ||
+        strcmp(ty->name, "Pool") == 0 || strcmp(ty->name, "List") == 0 ||
         strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
         strcmp(ty->name, "TcpStream") == 0) {
         return true;
@@ -93,6 +178,17 @@ bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
     if (strcmp(ty->name, "Result") == 0) {
         return type_is_linear(prog, ty->arg0, depth + 1u) ||
                type_is_linear(prog, ty->arg1, depth + 1u);
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (type_is_linear(prog, ed->variants[v].fields[f], depth + 1u)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd == NULL) { return false; }
@@ -110,10 +206,12 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return true; }
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
-        strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "Cown") == 0) {
+        strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
+        strcmp(ty->name, "Cown") == 0) {
         return true;
     }
     if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Arena") == 0 ||
+        strcmp(ty->name, "FrozenArena") == 0 || strcmp(ty->name, "Pool") == 0 ||
         strcmp(ty->name, "List") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
         strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0) {
         return false;
@@ -121,6 +219,17 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
     if (strcmp(ty->name, "Result") == 0) {
         return type_is_free(prog, ty->arg0, depth + 1u) &&
                type_is_free(prog, ty->arg1, depth + 1u);
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (!type_is_free(prog, ed->variants[v].fields[f], depth + 1u)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd == NULL) { return false; }
@@ -138,11 +247,24 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
 bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
-    if (strcmp(ty->name, "Slice") == 0) { return true; }
+    if (strcmp(ty->name, "Slice") == 0) {
+        return ty->arg0 == NULL || strcmp(ty->arg0->name, "static") != 0;
+    }
     if (strcmp(ty->name, "Handle") == 0) { return false; }
     if (strcmp(ty->name, "Result") == 0) {
         return type_has_ptr_view(prog, ty->arg0, depth + 1u) ||
                type_has_ptr_view(prog, ty->arg1, depth + 1u);
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (type_has_ptr_view(prog, ed->variants[v].fields[f], depth + 1u)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd == NULL) { return false; }
@@ -157,11 +279,22 @@ bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth) {
 bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
-    if (strcmp(ty->name, "Handle") == 0) { return true; }
+    if (strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0) { return true; }
     if (strcmp(ty->name, "Slice") == 0) { return false; }
     if (strcmp(ty->name, "Result") == 0) {
         return type_has_arena_handle(prog, ty->arg0, depth + 1u) ||
                type_has_arena_handle(prog, ty->arg1, depth + 1u);
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (type_has_arena_handle(prog, ed->variants[v].fields[f], depth + 1u)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd == NULL) { return false; }
@@ -173,13 +306,130 @@ bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t dept
     return false;
 }
 
+bool type_has_cown(const Program *prog, const TypeRef *ty, uint32_t depth) {
+    assert(prog != NULL);
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (strcmp(ty->name, "Cown") == 0) { return true; }
+    if (type_has_cown(prog, ty->arg0, depth + 1u) || type_has_cown(prog, ty->arg1, depth + 1u)) {
+        return true;
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (type_has_cown(prog, ed->variants[v].fields[f], depth + 1u)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd == NULL) { return false; }
+    for (uint32_t i = 0u; i < sd->field_count; i++) {
+        if (type_has_cown(prog, sd->fields[i].type_ref, depth + 1u)) { return true; }
+    }
+    return false;
+}
+
+static void push_unique_region(char out[][RAIN_IDENT_LEN_MAX], uint32_t *count, const char *reg) {
+    assert(out != NULL);
+    assert(count != NULL);
+    if (reg == NULL || reg[0] == '\0' || strcmp(reg, "static") == 0) { return; }
+    for (uint32_t i = 0u; i < *count; i++) {
+        if (strcmp(out[i], reg) == 0) { return; }
+    }
+    if (*count < RAIN_REGION_PARAM_MAX) {
+        strncpy(out[*count], reg, RAIN_IDENT_LEN_MAX - 1u);
+        out[*count][RAIN_IDENT_LEN_MAX - 1u] = '\0';
+        *count += 1u;
+    }
+}
+
+void type_collect_regions(const Program *prog, const TypeRef *ty,
+                          char out[][RAIN_IDENT_LEN_MAX], uint32_t *count, uint32_t depth) {
+    assert(prog != NULL);
+    assert(count != NULL);
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return; }
+    if (strcmp(ty->name, "Slice") == 0 && ty->arg0 != NULL) {
+        push_unique_region(out, count, ty->arg0->name);
+        return;
+    }
+    if ((strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
+         strcmp(ty->name, "Cown") == 0) && ty->arg1 != NULL) {
+        push_unique_region(out, count, ty->arg1->name);
+        type_collect_regions(prog, ty->arg0, out, count, depth + 1u);
+        return;
+    }
+    if (strcmp(ty->name, "Result") == 0) {
+        type_collect_regions(prog, ty->arg0, out, count, depth + 1u);
+        type_collect_regions(prog, ty->arg1, out, count, depth + 1u);
+        return;
+    }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd != NULL && sd->region_param_count > 0u) {
+        uint32_t ac = type_arg_count(ty);
+        for (uint32_t i = 0u; i < ac; i++) {
+            const TypeRef *ak = type_arg_at(ty, i);
+            if (ak != NULL) { push_unique_region(out, count, ak->name); }
+        }
+    }
+}
+
+const char *type_find_local_region(const Program *prog, const TypeRef *ty, uint32_t depth) {
+    assert(prog != NULL);
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return NULL; }
+    if (strcmp(ty->name, "Slice") == 0 && ty->arg0 != NULL) {
+        return ty->arg0->name[0] == '@' ? ty->arg0->name : NULL;
+    }
+    if ((strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
+         strcmp(ty->name, "Cown") == 0) && ty->arg1 != NULL) {
+        if (ty->arg1->name[0] == '@') { return ty->arg1->name; }
+        return type_find_local_region(prog, ty->arg0, depth + 1u);
+    }
+    if (strcmp(ty->name, "Result") == 0) {
+        const char *r0 = type_find_local_region(prog, ty->arg0, depth + 1u);
+        return r0 != NULL ? r0 : type_find_local_region(prog, ty->arg1, depth + 1u);
+    }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd != NULL && sd->region_param_count > 0u) {
+        uint32_t ac = type_arg_count(ty);
+        for (uint32_t i = 0u; i < ac; i++) {
+            const TypeRef *ak = type_arg_at(ty, i);
+            if (ak != NULL && ak->name[0] == '@') { return ak->name; }
+        }
+    }
+    return NULL;
+}
+
+bool type_has_any_region(const Program *prog, const TypeRef *ty) {
+    assert(prog != NULL);
+    char regs[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t cnt = 0u;
+    type_collect_regions(prog, ty, regs, &cnt, 0u);
+    return cnt > 0u;
+}
+
+bool type_forbidden_in_container(const Program *prog, const TypeRef *ty) {
+    assert(prog != NULL);
+    if (ty == NULL) { return true; }
+    if (type_is_linear(prog, ty, 0u) || type_has_ptr_view(prog, ty, 0u) ||
+        type_has_arena_handle(prog, ty, 0u) || type_has_any_region(prog, ty)) {
+        return true;
+    }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    return sd != NULL && sd->region_param_count > 0u;
+}
+
 const char *type_extract_region(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return NULL; }
     if (strcmp(ty->name, "Slice") == 0 && ty->arg0 != NULL) {
+        if (strcmp(ty->arg0->name, "static") == 0) { return NULL; }
         return ty->arg0->name;
     }
-    if (strcmp(ty->name, "Handle") == 0 && ty->arg1 != NULL) {
+    if ((strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
+         strcmp(ty->name, "Cown") == 0) && ty->arg1 != NULL) {
         return ty->arg1->name;
     }
     if (strcmp(ty->name, "Result") == 0) {
@@ -188,8 +438,10 @@ const char *type_extract_region(const Program *prog, const TypeRef *ty, uint32_t
         return type_extract_region(prog, ty->arg1, depth + 1u);
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
-    if (sd != NULL && sd->region_param_count > 0u && ty->arg0 != NULL) {
-        return ty->arg0->name;
+    if (sd != NULL && sd->region_param_count > 0u) {
+        const char *loc = type_find_local_region(prog, ty, depth);
+        if (loc != NULL) { return loc; }
+        if (ty->arg0 != NULL && strcmp(ty->arg0->name, "static") != 0) { return ty->arg0->name; }
     }
     return NULL;
 }
@@ -239,5 +491,10 @@ TypeRef *type_subst_region(RainArena *arena, const TypeRef *ty, const RegionMap 
     }
     TypeRef *a0 = type_subst_region(arena, ty->arg0, rmap, depth + 1u);
     TypeRef *a1 = type_subst_region(arena, ty->arg1, rmap, depth + 1u);
-    return type_make(arena, ty->name, a0, a1);
+    TypeRef *out = type_make(arena, ty->name, a0, a1);
+    for (uint32_t i = 0u; i < ty->extra_arg_count; i++) {
+        out->extra_args[i] = type_subst_region(arena, ty->extra_args[i], rmap, depth + 1u);
+    }
+    out->extra_arg_count = ty->extra_arg_count;
+    return out;
 }

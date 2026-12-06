@@ -6,8 +6,8 @@ pub struct Account {
 
 pub fn transfer_one(src: inout Account, dst: inout Account, amt: Int) -> Result(Int, Int) {
     if src.bal >= amt and amt > 0 {
-        src = Account { bal: src.bal - amt }
-        dst = Account { bal: dst.bal + amt }
+        src = Account { bal: src.bal -% amt }
+        dst = Account { bal: dst.bal +% amt }
         return ok(amt)
     }
     return err(1)
@@ -18,6 +18,9 @@ pub fn make_account_cown(initial: Int) -> Cown(Account) {
 }
 
 pub fn cyclic_transfers(a: Cown(Account), b: Cown(Account), c: Cown(Account), amt: Int) -> Unit {
+    if cown_id(a) == cown_id(b) or cown_id(b) == cown_id(c) or cown_id(c) == cown_id(a) {
+        return ()
+    }
     when (a, b) {
         _ = transfer_one(inout a, inout b, amt)
     }
@@ -30,11 +33,11 @@ pub fn cyclic_transfers(a: Cown(Account), b: Cown(Account), c: Cown(Account), am
 }
 
 pub fn print_totals(a: Cown(Account), b: Cown(Account), c: Cown(Account)) -> Unit {
-    when (a, b, c) {
+    when (read a, read b, read c) {
         print_int(a.bal)
         print_int(b.bal)
         print_int(c.bal)
-        print_int(a.bal + b.bal + c.bal)
+        print_int(a.bal +% b.bal +% c.bal)
     }
 }
 
@@ -56,8 +59,8 @@ test "cyclic cown transfers conserve balance" {
     let b = make_account_cown(1000)
     let c = make_account_cown(1000)
     cyclic_transfers(a, b, c, 75)
-    when (a, b, c) {
-        expect_eq(a.bal + b.bal + c.bal, 3000)
+    when (read a, read b, read c) {
+        expect_eq(a.bal +% b.bal +% c.bal, 3000)
         expect_eq(a.bal, 1000)
     }
 }

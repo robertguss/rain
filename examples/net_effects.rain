@@ -53,7 +53,7 @@ fn main() -> Int {
             }
         }
     }
-    print_int(p1 + p2)
+    print_int(p1 +% p2)
     return 0
 }
 

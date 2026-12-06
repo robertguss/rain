@@ -17,10 +17,10 @@ static TypeRef *check_list_basic(Checker *ck, Expr *e, Env *env,
             diag_add(ck->dl, "R303", e->line, e->col, "list_new cap must be Int", "pass Int");
         }
         TypeRef *et = type_make(ck->arena, tn, NULL, NULL);
-        if (type_is_linear(ck->prog, et, 0u) || type_extract_region(ck->prog, et, 0u) != NULL) {
+        if (type_forbidden_in_container(ck->prog, et)) {
             diag_add(ck->dl, "R303", e->line, e->col,
                      "List element cannot be linear or region-borrowed",
-                     "store value or owned elements in List");
+                     "store value or owned elements without regions in List");
         }
         return type_make(ck->arena, "Result", type_make(ck->arena, "List", et, NULL), &TY_INT);
     }
@@ -115,6 +115,11 @@ static TypeRef *check_buf_slice_and_files(Checker *ck, Expr *e, Env *env,
         }
         TypeRef *sl = type_make(ck->arena, "Slice", type_make(ck->arena, reg, NULL, NULL), NULL);
         return type_make(ck->arena, "Result", sl, &TY_INT);
+    }
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", e->line, e->col,
+                 "cannot perform blocking Files I/O inside a 'when' block",
+                 "perform file I/O outside 'when' blocks");
     }
     if ((effs & EFF_FILES) == 0u) {
         diag_add(ck->dl, "R501", e->line, e->col, "file buffer op requires 'Files' effect",
@@ -235,33 +240,48 @@ static TypeRef *check_bytes_slice_ext(Checker *ck, Expr *e, Env *env,
     TypeRef *a1 = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
     bool want_bytes1 = strcmp(c, "bytes_eq") == 0 || strcmp(c, "bytes_append") == 0;
     if (!type_eq(a0, &TY_BYTES) || !type_eq(a1, want_bytes1 ? &TY_BYTES : &TY_INT)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "bytes helper argument mismatch", "check types");
+        char msg[180];
+        snprintf(msg, sizeof(msg), "%s expects (Bytes, %s), got (%s, %s)",
+                 c, want_bytes1 ? "Bytes" : "Int", a0->name, a1->name);
+        const char *hint = (strcmp(a0->name, "Result") == 0 || strcmp(a1->name, "Result") == 0)
+                               ? "unwrap Result with 'try' or 'match' first"
+                               : "match required Bytes/Int argument types";
+        diag_add(ck->dl, "R303", e->line, e->col, msg, hint);
     }
     if (strcmp(c, "bytes_eq") == 0) { return &TY_BOOL; }
     if (strcmp(c, "bytes_byte_at") == 0) { return &TY_RES_INT; }
     return &TY_RES_UNIT;
 }
 
+static TypeRef *check_args_builtin(Checker *ck, Expr *e, Env *env,
+                                   TypeRef *ret_ty, uint32_t effs) {
+    if ((effs & EFF_ENV) == 0u) {
+        diag_add(ck->dl, "R501", e->line, e->col, "args builtin requires 'Env' effect",
+                 "add 'with Env' or wrap in 'handle Env with OsEnv / MockEnv'");
+    }
+    if (strcmp(e->u.call.callee, "args_count") == 0) {
+        if (e->u.call.arg_count != 0u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "args_count takes 0 args", "remove arg");
+        }
+        return &TY_INT;
+    }
+    if (e->u.call.arg_count != 1u ||
+        !type_eq(check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ), &TY_INT)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "args_get expects (Int)", "pass index");
+    }
+    return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+}
+
 static TypeRef *check_tcp_and_args(Checker *ck, Expr *e, Env *env,
                                    TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
     if (strcmp(c, "args_count") == 0 || strcmp(c, "args_get") == 0) {
-        if ((effs & EFF_ENV) == 0u) {
-            diag_add(ck->dl, "R501", e->line, e->col, "args builtin requires 'Env' effect",
-                     "add 'with Env' or wrap in 'handle Env with OsEnv / MockEnv'");
-        }
-        if (strcmp(c, "args_count") == 0) {
-            if (e->u.call.arg_count != 0u) {
-                diag_add(ck->dl, "R309", e->line, e->col, "args_count takes 0 args", "remove arg");
-            }
-            return &TY_INT;
-        }
-        if (e->u.call.arg_count != 1u ||
-            !type_eq(check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ),
-                     &TY_INT)) {
-            diag_add(ck->dl, "R303", e->line, e->col, "args_get expects (Int)", "pass index");
-        }
-        return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+        return check_args_builtin(ck, e, env, ret_ty, effs);
+    }
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", e->line, e->col,
+                 "cannot perform blocking TCP I/O inside a 'when' block",
+                 "perform TCP I/O outside 'when' blocks");
     }
     if ((effs & EFF_NET) == 0u) {
         diag_add(ck->dl, "R501", e->line, e->col, "tcp builtin requires 'Net' effect",

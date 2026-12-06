@@ -1,0 +1,450 @@
+module EventBroker
+
+const FRAME_MAGIC: Int = 181
+const FRAME_BYTES: Int = 8
+const TAG_PUBLISH: Int = 1
+const TAG_ACK: Int = 2
+const TAG_FLUSH: Int = 3
+const WAL_HDR: Slice(static) = str_slice("BRK1")
+
+value struct EventEntry {
+    topic: Int,
+    seq: Int,
+    amount: Int
+}
+
+value struct LogRecord {
+    seq: Int,
+    topic: Int,
+    weight: Int
+}
+
+value struct Subscriber {
+    id: Int,
+    topic: Int,
+    delivered: Int
+}
+
+value struct Totals {
+    count: Int,
+    amount: Int
+}
+
+enum BrokerFrame {
+    Publish(Int, Int, Int),
+    Ack(Int, Int),
+    Flush(Int),
+    Corrupt(Int)
+}
+
+fn frame_checksum(magic: Int, kind: Int, topic: Int, s_hi: Int, s_lo: Int, v_hi: Int, v_lo: Int) -> Int {
+    let mix = (((magic ^ kind) ^ (topic << 1)) ^ ((s_hi << 2) | s_lo)) ^ ((v_hi << 1) ^ v_lo)
+    return (mix ^ (~mix >> 3)) & 255
+}
+
+fn encode_frame(b: inout ByteBuf, kind: Int, topic: Int, seq: Int, val: Int) -> Result(Unit, Int) {
+    let s_hi = (seq >> 8) & 255
+    let s_lo = seq & 255
+    let v_hi = (val >> 8) & 255
+    let v_lo = val & 255
+    let chk = frame_checksum(FRAME_MAGIC, kind, topic & 255, s_hi, s_lo, v_hi, v_lo)
+    try buf_push_byte(inout b, FRAME_MAGIC)
+    try buf_push_byte(inout b, kind & 255)
+    try buf_push_byte(inout b, topic & 255)
+    try buf_push_byte(inout b, s_hi)
+    try buf_push_byte(inout b, s_lo)
+    try buf_push_byte(inout b, v_hi)
+    try buf_push_byte(inout b, v_lo)
+    try buf_push_byte(inout b, chk)
+    return ok(())
+}
+
+fn decode_frame_at(b: read ByteBuf, off: Int) -> BrokerFrame {
+    let n = buf_len(read b)
+    if off < 0 or off > n - 8 {
+        return BrokerFrame.Corrupt(off)
+    }
+    let m = b[off]
+    let k = b[off + 1]
+    let topic = b[off + 2]
+    let s_hi = b[off + 3]
+    let s_lo = b[off + 4]
+    let v_hi = b[off + 5]
+    let v_lo = b[off + 6]
+    let got_chk = b[off + 7]
+    let want_chk = frame_checksum(m, k, topic, s_hi, s_lo, v_hi, v_lo)
+    if m != FRAME_MAGIC or got_chk != want_chk {
+        return BrokerFrame.Corrupt(off)
+    }
+    let seq = (s_hi << 8) | s_lo
+    let val = (v_hi << 8) | v_lo
+    if k == TAG_PUBLISH {
+        return BrokerFrame.Publish(topic, seq, val)
+    } else if k == TAG_ACK {
+        return BrokerFrame.Ack(topic, seq)
+    } else if k == TAG_FLUSH {
+        return BrokerFrame.Flush(val)
+    }
+    return BrokerFrame.Corrupt(off)
+}
+
+fn add_disjoint(cnt: inout Int, amt: inout Int, delta_amt: Int) -> Unit {
+    cnt +%= 1
+    amt +%= delta_amt
+}
+
+fn verify_codec_and_nll() -> Result(Int, Int) {
+    var wire = try buf_new(128)
+    defer buf_free(take wire)
+    try buf_append_slice(inout wire, WAL_HDR)
+    let hdr_sl = try buf_slice(read wire, 0, 4)
+    if not slice_eq(hdr_sl, WAL_HDR) {
+        return err(10)
+    }
+    try encode_frame(inout wire, TAG_PUBLISH, 0, 10, 250)
+    try encode_frame(inout wire, TAG_ACK, 0, 10, 0)
+    try encode_frame(inout wire, TAG_FLUSH, 1, 11, 7)
+    var totals = Totals { count: 0, amount: 0 }
+    var off = 4
+    let end = buf_len(read wire)
+    while off <= end - 8 {
+        let fr = decode_frame_at(read wire, off)
+        match fr {
+            BrokerFrame.Publish(_, _, amt) => {
+                add_disjoint(inout totals.count, inout totals.amount, amt)
+            }
+            BrokerFrame.Ack(_, _) => {
+                totals.count +%= 1
+            }
+            BrokerFrame.Flush(ep) => {
+                totals.amount +%= ep
+            }
+            BrokerFrame.Corrupt(_) => {
+                return err(11)
+            }
+        }
+        off = off + 8
+    }
+    if buf_len(read wire) > 11 {
+        wire[11] = wire[11] ^ 255
+    } else {
+        return err(14)
+    }
+    let bad = decode_frame_at(read wire, 4)
+    match bad {
+        BrokerFrame.Corrupt(pos) => {
+            if pos != 4 {
+                return err(12)
+            }
+        }
+        _ => {
+            return err(13)
+        }
+    }
+    return ok(totals.count *% 1000 +% totals.amount)
+}
+
+fn verify_pool_sessions() -> Result(Int, Int) {
+    var subs = try pool_new(Subscriber, 8)
+    defer pool_free(take subs)
+    let h0 = try pool_push(inout subs, Subscriber { id: 1, topic: 0, delivered: 5 })
+    let h1 = try pool_push(inout subs, Subscriber { id: 2, topic: 1, delivered: 9 })
+    try pool_remove(inout subs, h0)
+    let h2 = try pool_push(inout subs, Subscriber { id: 3, topic: 0, delivered: 14 })
+    if pool_handle_id(h0) != pool_handle_id(h2) {
+        return err(20)
+    }
+    if is_ok(pool_get(read subs, h0)) {
+        return err(21)
+    }
+    let s1 = try pool_get(read subs, h1)
+    let s2 = try pool_get(read subs, h2)
+    return ok(s1.delivered +% s2.delivered)
+}
+
+fn verify_frozen_snapshot() -> Result(Int, Int) {
+    var log = try arena_new(LogRecord, 16)
+    defer arena_free(take log)
+    let h0 = try arena_push(inout log, LogRecord { seq: 1, topic: 0, weight: 10 })
+    let h1 = try arena_push(inout log, LogRecord { seq: 2, topic: 1, weight: 20 })
+    let h2 = try arena_push(inout log, LogRecord { seq: 3, topic: 0, weight: 30 })
+    let h3 = try arena_push(inout log, LogRecord { seq: 4, topic: 1, weight: 40 })
+    log[h0].weight +%= 5
+    log[h3].weight +%= 10
+    let snap = freeze(take log)
+    defer frozen_free(take snap)
+    var sum_a = 0
+    var sum_b = 0
+    scope {
+        spawn [snap, h0, h1, var sum_a] {
+            sum_a = snap[h0].weight +% snap[h1].weight
+        }
+        spawn [snap, h2, h3, var sum_b] {
+            sum_b = snap[h2].weight +% snap[h3].weight
+        }
+    }
+    return ok(sum_a +% sum_b)
+}
+
+fn rebalance_once(a: Cown(List(EventEntry)), b: Cown(List(EventEntry))) -> Int {
+    if cown_id(a) == cown_id(b) {
+        return 0
+    }
+    return when (inout a, inout b) {
+        let na = list_len(read a)
+        let nb = list_len(read b)
+        if na > nb + 1 {
+            let pop_r = list_pop(inout a)
+            match pop_r {
+                ok(ev) => {
+                    _ = list_push(inout b, ev)
+                    yield 1
+                }
+                err(_) => {
+                    yield 0
+                }
+            }
+        }
+        yield 0
+    }
+}
+
+fn drain_events(p0: Cown(List(EventEntry)), p1: Cown(List(EventEntry)), target: Int) -> Totals {
+    var got = 0
+    var sum = 0
+    while got < target {
+        let amt = when (inout p0) {
+            if list_len(read p0) == 0 {
+                retry
+            }
+            let pop_r = list_pop(inout p0)
+            match pop_r {
+                ok(ev) => {
+                    yield ev.amount
+                }
+                err(_) => {
+                    yield 0
+                }
+            }
+        } or when (inout p1) {
+            if list_len(read p1) == 0 {
+                retry
+            }
+            let pop_r = list_pop(inout p1)
+            match pop_r {
+                ok(ev) => {
+                    yield ev.amount
+                }
+                err(_) => {
+                    yield 0
+                }
+            }
+        }
+        sum +%= amt
+        got = got + 1
+    }
+    return Totals { count: got, amount: sum }
+}
+
+fn persist_broker_wal(path: read Bytes, payload: read ByteBuf) -> Result(Int, Int) with Files, Clock, Net {
+    var tries = 0
+    while tries < 16 {
+        let t0 = clock_now_ms()
+        let wr = file_write_buf(read path, read payload)
+        match wr {
+            ok(nw) => {
+                let rd = file_read_buf(read path, 256)
+                match rd {
+                    ok(rb) => {
+                        let rlen = buf_len(read rb)
+                        buf_free(take rb)
+                        let ack_msg = "WAL_OK"
+                        let nr = net_loopback_roundtrip(read ack_msg)
+                        if is_ok(nr) and rlen == nw and t0 >= 0 {
+                            return ok(rlen)
+                        }
+                        tries = tries + 1
+                    }
+                    err(_) => {
+                        tries = tries + 1
+                    }
+                }
+            }
+            err(_) => {
+                tries = tries + 1
+            }
+        }
+    }
+    return err(30)
+}
+
+fn alloc_list_retry(cap: Int) -> Result(List(EventEntry), Int) {
+    var tries = 0
+    while tries < 16 {
+        let r = list_new(EventEntry, cap)
+        match r {
+            ok(xs) => {
+                return ok(xs)
+            }
+            err(_) => {
+                tries = tries + 1
+            }
+        }
+    }
+    return err(40)
+}
+
+fn alloc_buf_retry(cap: Int) -> Result(ByteBuf, Int) {
+    var tries = 0
+    while tries < 16 {
+        let r = buf_new(cap)
+        match r {
+            ok(b) => {
+                return ok(b)
+            }
+            err(_) => {
+                tries = tries + 1
+            }
+        }
+    }
+    return err(41)
+}
+
+fn run_broker() -> Result(Int, Int) {
+    var codec_score = 0
+    var tries = 0
+    while tries < 16 {
+        let cr = verify_codec_and_nll()
+        match cr {
+            ok(v) => {
+                codec_score = v
+                tries = 16
+            }
+            err(_) => {
+                tries = tries + 1
+            }
+        }
+    }
+    if codec_score != 2257 {
+        return err(50)
+    }
+    var pool_score = 0
+    tries = 0
+    while tries < 16 {
+        let pr = verify_pool_sessions()
+        match pr {
+            ok(v) => {
+                pool_score = v
+                tries = 16
+            }
+            err(_) => {
+                tries = tries + 1
+            }
+        }
+    }
+    if pool_score != 23 {
+        return err(51)
+    }
+    var snap_score = 0
+    tries = 0
+    while tries < 16 {
+        let sr = verify_frozen_snapshot()
+        match sr {
+            ok(v) => {
+                snap_score = v
+                tries = 16
+            }
+            err(_) => {
+                tries = tries + 1
+            }
+        }
+    }
+    if snap_score != 115 {
+        return err(52)
+    }
+    with cown p0 = try alloc_list_retry(64) {
+        with cown p1 = try alloc_list_retry(64) {
+            var c1_tot = Totals { count: 0, amount: 0 }
+            var c2_tot = Totals { count: 0, amount: 0 }
+            var rebal = 0
+            scope {
+                spawn [p0] {
+                    var i = 1
+                    while i <= 20 {
+                        let seq = i
+                        let amt = i *% 10
+                        when (inout p0) {
+                            _ = list_push(inout p0, EventEntry { topic: 0, seq: seq, amount: amt })
+                        }
+                        i = i + 1
+                    }
+                }
+                spawn [p1] {
+                    var i = 1
+                    while i <= 20 {
+                        let seq = i
+                        let amt = i *% 10
+                        when (inout p1) {
+                            _ = list_push(inout p1, EventEntry { topic: 1, seq: seq, amount: amt })
+                        }
+                        i = i + 1
+                    }
+                }
+                spawn [p0, p1, var rebal] {
+                    var r = 0
+                    while r < 4 {
+                        rebal +%= rebalance_once(p0, p1)
+                        r = r + 1
+                    }
+                }
+                spawn [p0, p1, var c1_tot] {
+                    c1_tot = drain_events(p0, p1, 20)
+                }
+                spawn [p0, p1, var c2_tot] {
+                    c2_tot = drain_events(p0, p1, 20)
+                }
+            }
+            let total_cnt = c1_tot.count +% c2_tot.count
+            let total_amt = c1_tot.amount +% c2_tot.amount
+            if total_cnt != 40 or total_amt != 4200 {
+                return err(53)
+            }
+            var wal = try alloc_buf_retry(128)
+            defer buf_free(take wal)
+            try buf_append_slice(inout wal, WAL_HDR)
+            try encode_frame(inout wal, TAG_FLUSH, 0, total_cnt, total_amt)
+            let wpath = "/tmp/rain_v02_broker.wal"
+            var wlen = 0
+            handle Files with OsFiles {
+                handle Clock with OsClock {
+                    handle Net with MockNet {
+                        wlen = try persist_broker_wal(read wpath, read wal)
+                    }
+                }
+            }
+            if wlen != 12 {
+                return err(54)
+            }
+            return ok(total_amt +% codec_score +% pool_score +% snap_score +% wlen)
+        } close list_free(take p1)
+    } close list_free(take p0)
+}
+
+fn main() -> Int {
+    let res = run_broker()
+    match res {
+        ok(score) => {
+            print_int(score)
+            return 0
+        }
+        err(code) => {
+            print_int(0 -% code)
+            return 1
+        }
+    }
+}
+
+test "event broker exercises every v0.2 pillar with conservation" {
+    let score = try run_broker()
+    expect_eq(score, 6607)
+}

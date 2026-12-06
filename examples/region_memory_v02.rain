@@ -1,0 +1,98 @@
+module RegionMemoryV02
+
+value struct Node {
+    val: Int,
+    weight: Int
+}
+
+value struct Pair {
+    a: Int,
+    b: Int
+}
+
+fn swap_ints(x: inout Int, y: inout Int) -> Unit {
+    let tmp = x
+    x = y
+    y = tmp
+}
+
+fn add_from(dst: inout Int, src: read Int) -> Unit {
+    dst +%= src
+}
+
+fn sum_frozen[r](fa: read[r] FrozenArena(Node), h1: Handle(Node, r), h2: Handle(Node, r)) -> Int {
+    let n1 = fa[h1]
+    let n2 = fa[h2]
+    return n1.val +% n2.val +% n1.weight +% n2.weight
+}
+
+fn demo_monotonic_and_freeze() -> Result(Int, Int) {
+    var a = try arena_new(Node, 8)
+    defer arena_free(take a)
+    let h1 = try arena_push(inout a, Node { val: 10, weight: 2 })
+    let h2 = try arena_push(inout a, Node { val: 30, weight: 5 })
+    a[h1].val +%= 15
+    a[h2].weight +%= 3
+    let direct = a[h1].val +% a[h2].val
+    let fa = freeze(take a)
+    defer frozen_free(take fa)
+    var s1 = 0
+    var s2 = 0
+    scope {
+        spawn [fa, h1, h2, var s1] {
+            s1 = sum_frozen(read fa, h1, h2)
+        }
+        spawn [fa, h1, h2, var s2] {
+            s2 = fa[h1].val +% fa[h2].weight +% frozen_len(read fa)
+        }
+    }
+    return ok(direct +% s1 +% s2)
+}
+
+fn demo_pool_reuse() -> Result(Int, Int) {
+    var p = try pool_new(Node, 4)
+    defer pool_free(take p)
+    let ph1 = try pool_push(inout p, Node { val: 100, weight: 1 })
+    let ph2 = try pool_push(inout p, Node { val: 200, weight: 2 })
+    _ = try pool_set(inout p, ph1, Node { val: 111, weight: 1 })
+    let before = try pool_get(read p, ph1)
+    _ = try pool_remove(inout p, ph1)
+    let ph3 = try pool_push(inout p, Node { val: 333, weight: 3 })
+    let stale_err = unwrap_err_or(pool_get(read p, ph1), 0)
+    let fresh = try pool_get(read p, ph3)
+    let second = try pool_get(read p, ph2)
+    let plen = pool_len(read p)
+    var reused_same_slot = 0
+    if pool_handle_id(ph1) == pool_handle_id(ph3) {
+        reused_same_slot = 1
+    }
+    return ok(before.val +% fresh.val +% second.val +% stale_err +% plen +% reused_same_slot)
+}
+
+fn demo_field_disjoint_and_nll() -> Result(Int, Int) {
+    var pair = Pair { a: 7, b: 25 }
+    swap_ints(inout pair.a, inout pair.b)
+    add_from(inout pair.a, read pair.b)
+    var buf = "rain"
+    let sl = try bytes_slice(read buf, 0, 4)
+    let n0 = slice_len(sl)
+    _ = try bytes_push_byte(inout buf, '!')
+    let n1 = bytes_len(read buf)
+    return ok(pair.a +% pair.b +% n0 +% n1)
+}
+
+fn main() -> Int {
+    let r1 = unwrap_or(demo_monotonic_and_freeze(), -1)
+    let r2 = unwrap_or(demo_pool_reuse(), -1)
+    let r3 = unwrap_or(demo_field_disjoint_and_nll(), -1)
+    print_int(r1)
+    print_int(r2)
+    print_int(r3)
+    return 0
+}
+
+test "v0.2b-1 monotonic arena freeze pool field disjointness and NLL" {
+    expect_eq(try demo_monotonic_and_freeze(), 155)
+    expect_eq(try demo_pool_reuse(), 648)
+    expect_eq(try demo_field_disjoint_and_nll(), 48)
+}

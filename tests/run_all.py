@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import pathlib
+import random
 import shutil
 import subprocess
 import sys
@@ -33,7 +34,7 @@ def snapshot_repo_files() -> Set[str]:
     return found
 
 
-def strip_c_strings_and_check_comments(text: str) -> List[int]:
+def strip_c_strings_and_check_comments(text: str, check_rain: bool = False) -> List[int]:
     bad_lines: List[int] = []
     i = 0
     n = len(text)
@@ -73,6 +74,10 @@ def strip_c_strings_and_check_comments(text: str) -> List[int]:
         if c == "/" and i + 1 < n and text[i + 1] in ("/", "*"):
             bad_lines.append(line)
             i += 2
+            continue
+        if check_rain and ((c == "#") or (c == "-" and i + 1 < n and text[i + 1] == "-")):
+            bad_lines.append(line)
+            i += 2 if c == "-" else 1
             continue
         i += 1
     return bad_lines
@@ -150,11 +155,7 @@ def audit_zero_comments() -> None:
                     if "\\*" in ln or "(*" in ln:
                         lines.append(idx)
             elif p.suffix == ".rain":
-                text = p.read_text()
-                lines = strip_c_strings_and_check_comments(text) + check_lean_comments(text)
-                for idx, ln in enumerate(text.splitlines(), 1):
-                    if "#" in ln:
-                        lines.append(idx)
+                lines = strip_c_strings_and_check_comments(p.read_text(), check_rain=True)
             else:
                 continue
             if lines:
@@ -179,6 +180,12 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/ffi_demo/app.rain", ["3421780262", "2309207507", "10"]),
         ("examples/workloads/kv_store.rain", ["4000", "4000", "4"]),
         ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"]),
+        ("examples/wuffs_bounds.rain", ["60", "30", "264", "198", "160", "65", "67", "1"]),
+        ("examples/ergonomics_v02.rain", ["74", "72", "2", "42", "42", "9", "255", "6", "147", "25"]),
+        ("examples/region_memory_v02.rain", ["155", "648", "48"]),
+        ("examples/boc_retry_or.rain", ["2422"]),
+        ("examples/sim_kv_cluster.rain", ["1020"]),
+        ("examples/workloads/event_broker.rain", ["6607"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -191,6 +198,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
                 raise AssertionError(f"{rel} ({mode_name}) stdout mismatch: got {got}, want {want}")
         pathlib.Path("/tmp/rain_m41_probe.txt").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
+        pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
         print(f"PASS [native run dev+san & release] {rel} -> {want}")
 
 
@@ -198,8 +206,13 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     cases: List[Tuple[str, str, str | None]] = [
         (
-            "reject_comment_slash",
-            "module T\n// nope\nfn main() -> Int { return 0 }\n",
+            "accept_line_comment_default",
+            "module T\n// allowed line comment in Rain v0.2\nfn main() -> Int { return 0 }\n",
+            None,
+        ),
+        (
+            "reject_block_comment",
+            "module T\n/* unsupported */\nfn main() -> Int { return 0 }\n",
             "R001",
         ),
         (
@@ -554,8 +567,517 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         ),
         (
             "accept_arena_mutation_with_live_handle",
-            "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v + handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
+            "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v +% handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
             None,
+        ),
+        (
+            "reject_when_nested_direct",
+            "module T\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { when (b) { _ = a +% b } } }\n",
+            "R606",
+        ),
+        (
+            "reject_when_calls_when_helper",
+            "module T\nfn inner(b: Cown(Int)) -> Unit { when (b) { b = b +% 1 } }\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { inner(b) } }\n",
+            "R606",
+        ),
+        (
+            "reject_when_calls_transitive_when_helper",
+            "module T\nfn leaf(b: Cown(Int)) -> Unit { when (b) { b = b +% 1 } }\nfn mid(b: Cown(Int)) -> Unit { leaf(b) }\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { mid(b) } }\n",
+            "R606",
+        ),
+        (
+            "reject_when_cown_read",
+            "module T\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { let v = cown_read(b)\n a = a +% v } }\n",
+            "R606",
+        ),
+        (
+            "reject_when_scope_nested",
+            "module T\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { scope { spawn [b] { _ = cown_id(b) } } } }\n",
+            "R606",
+        ),
+        (
+            "reject_when_blocking_io",
+            "module T\nfn bad() -> Result(Int, Int) with Files { let a = cown_new(1)\n let p = \"/tmp/x\"\n when (a) { _ = file_read(read p) }\n return ok(0) }\n",
+            "R606",
+        ),
+        (
+            "reject_unproved_add_no_panic",
+            "module T\nfn bad(a: Int, b: Int) -> Int { return a + b }\n",
+            "R503",
+        ),
+        (
+            "reject_unproved_sub_no_panic",
+            "module T\nfn bad(a: Int, b: Int) -> Int { return a - b }\n",
+            "R503",
+        ),
+        (
+            "reject_unproved_mul_no_panic",
+            "module T\nfn bad(a: Int, b: Int) -> Int { return a * b }\n",
+            "R503",
+        ),
+        (
+            "reject_unproved_neg_no_panic",
+            "module T\nfn bad(a: Int) -> Int { return -a }\n",
+            "R503",
+        ),
+        (
+            "reject_while_le_overflow",
+            "module T\nfn bad(n: Int) -> Int { var i = 0\n while i <= n { i = i + 1 }\n return i }\n",
+            "R503",
+        ),
+        (
+            "accept_proved_guarded_arith",
+            "module T\nfn ok_g(a: Int, b: Int) -> Int { if a >= 0 and a <= 1000 and b >= 0 and b <= 1000 { return a * b + a - b }\n return 0 }\n",
+            None,
+        ),
+        (
+            "accept_wrapping_ops",
+            "module T\nfn ok_w(a: Int, b: Int) -> Int { return (a +% b) *% (a -% b) }\n",
+            None,
+        ),
+        (
+            "accept_unproved_arith_with_panic",
+            "module T\nfn ok_p(a: Int, b: Int) -> Int with Panic { return a + b - a * b }\n",
+            None,
+        ),
+        (
+            "reject_unproved_list_index",
+            "module T\nfn bad(xs: read List(Int), i: Int) -> Int { return xs[i] }\n",
+            "R504",
+        ),
+        (
+            "reject_unproved_neg_index",
+            "module T\nfn bad(xs: read List(Int), i: Int) -> Int { if i < list_len(read xs) { return xs[i] }\n return 0 }\n",
+            "R504",
+        ),
+        (
+            "reject_unproved_index_after_pop",
+            "module T\nfn bad(xs: inout List(Int), i: Int) -> Int { if i >= 0 and i < list_len(read xs) { _ = list_pop(inout xs)\n return xs[i] }\n return 0 }\n",
+            "R504",
+        ),
+        (
+            "reject_unproved_index_plus_one",
+            "module T\nfn bad(b: read Bytes, i: Int) -> Int { if i >= 0 and i < bytes_len(read b) { return b[i + 1] }\n return 0 }\n",
+            "R504",
+        ),
+        (
+            "accept_proved_demorgan_index",
+            "module T\nfn ok_dm(b: read Bytes, i: Int) -> Int { if i < 0 or i >= bytes_len(read b) { return -1 }\n return b[i] }\n",
+            None,
+        ),
+        (
+            "accept_proved_pair_index",
+            "module T\nfn ok_pr(b: read ByteBuf) -> Int { var i = 0\n var s = 0\n while i + 1 < buf_len(read b) { s = s +% b[i] +% b[i + 1]\n i = i + 1 }\n return s }\n",
+            None,
+        ),
+        (
+            "reject_match_non_exhaustive_enum",
+            "module T\nenum Tok { A, B }\nfn bad(t: Tok) -> Int { match t { Tok.A => { return 1 } }\n return 0 }\n",
+            "R312",
+        ),
+        (
+            "reject_match_non_exhaustive_result",
+            "module T\nfn bad(r: Result(Int, Int)) -> Int { match r { ok(v) => { return v } }\n return 0 }\n",
+            "R312",
+        ),
+        (
+            "reject_match_non_exhaustive_int",
+            "module T\nfn bad(x: Int) -> Int { match x { 0 => { return 1 } }\n return 0 }\n",
+            "R312",
+        ),
+        (
+            "reject_match_duplicate_arm",
+            "module T\nenum Tok { A, B }\nfn bad(t: Tok) -> Int { match t { Tok.A => { return 1 }\n Tok.A => { return 2 }\n Tok.B => { return 3 } } }\n",
+            "R312",
+        ),
+        (
+            "reject_match_linear_arm_mismatch",
+            "module T\nlinear struct Tx { v: Int }\nfn close_tx(t: take Tx) -> Unit { let Tx { v: _ } = t }\nenum E { A, B }\nfn bad(e: E) -> Int { let tx = Tx { v: 1 }\n match e { E.A => { close_tx(take tx) }\n E.B => { _ = 0 } }\n return 0 }\n",
+            "R203",
+        ),
+        (
+            "reject_match_discard_linear_payload",
+            "module T\nlinear struct Tx { v: Int }\nfn bad(r: Result(Tx, Int)) -> Int { match r { ok(_) => { return 1 }\n err(e) => { return e } } }\n",
+            "R201",
+        ),
+        (
+            "reject_field_mut_immutable",
+            "module T\nstruct P { x: Int }\nfn bad() -> Int { let p = P { x: 1 }\n p.x = 2\n return p.x }\n",
+            "R302",
+        ),
+        (
+            "reject_field_mut_while_sliced",
+            "module T\nstruct P { buf: Bytes, x: Int }\nfn bad() -> Result(Int, Int) { var p = P { buf: \"abc\", x: 1 }\n let s = try bytes_slice(read p.buf, 0, 2)\n p.x = 2\n return ok(slice_len(s)) }\n",
+            "R101",
+        ),
+        (
+            "reject_index_mut_slice",
+            "module T\nfn bad[r](s: Slice(r)) -> Unit { if slice_len(s) >= 1 { s[0] = 65 } }\n",
+            "R302",
+        ),
+        (
+            "reject_index_mut_unproved_bounds",
+            "module T\nfn bad(xs: inout List(Int), i: Int) -> Unit { xs[i] = 1 }\n",
+            "R504",
+        ),
+        (
+            "reject_compound_assign_overflow",
+            "module T\nfn bad(x: Int) -> Int { var y = x\n y += 1\n return y }\n",
+            "R503",
+        ),
+        (
+            "reject_defer_double_consume",
+            "module T\nfn bad() -> Result(Int, Int) { var xs = try list_new(Int, 4)\n defer list_free(take xs)\n list_free(take xs)\n return ok(0) }\n",
+            "R205",
+        ),
+        (
+            "reject_defer_outer_var",
+            "module T\nfn bad(flag: Bool) -> Result(Int, Int) { var xs = try list_new(Int, 4)\n if flag { defer list_free(take xs) }\n list_free(take xs)\n return ok(0) }\n",
+            "R204",
+        ),
+        (
+            "reject_defer_invalid_closer",
+            "module T\nlinear struct Tx { v: Int }\nfn wrong(t: read Tx) -> Unit { _ = t.v }\nfn bad() -> Int { let tx = Tx { v: 1 }\n defer wrong(take tx)\n return 0 }\n",
+            "R204",
+        ),
+        (
+            "reject_invalid_char_literal",
+            "module T\nfn bad() -> Int { return 'ab' }\n",
+            "R001",
+        ),
+        (
+            "accept_static_slice_return_and_arg",
+            "module T\nfn pick[r]() -> Slice(r) { return str_slice(\"ok\") }\nfn main() -> Int { return slice_len(pick()) }\n",
+            None,
+        ),
+        (
+            "accept_defer_linear_on_try",
+            "module T\nfn good(d: Int) -> Result(Int, Int) { var xs = try list_new(Int, 4)\n defer list_free(take xs)\n let q = try div_checked(10, d)\n return ok(q) }\n",
+            None,
+        ),
+        (
+            "reject_arena_index_after_remove",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n defer arena_free(take a)\n let h = try arena_push(inout a, N { v: 1 })\n _ = try arena_remove(inout a, h)\n return ok(a[h].v) }\n",
+            "R109",
+        ),
+        (
+            "reject_arena_remove_after_index",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n defer arena_free(take a)\n let h = try arena_push(inout a, N { v: 1 })\n let x = a[h].v\n _ = try arena_remove(inout a, h)\n return ok(x) }\n",
+            "R109",
+        ),
+        (
+            "reject_freeze_after_remove",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n defer arena_free(take a)\n let h = try arena_push(inout a, N { v: 1 })\n _ = try arena_remove(inout a, h)\n let fa = freeze(take a)\n defer frozen_free(take fa)\n return ok(frozen_len(read fa)) }\n",
+            "R109",
+        ),
+        (
+            "reject_freeze_twice",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n defer arena_free(take a)\n let fa = freeze(take a)\n defer frozen_free(take fa)\n let fb = freeze(take a)\n defer frozen_free(take fb)\n return ok(0) }\n",
+            "R206",
+        ),
+        (
+            "reject_frozen_arena_mutate_index",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n defer arena_free(take a)\n let h = try arena_push(inout a, N { v: 1 })\n var fa = freeze(take a)\n defer frozen_free(take fa)\n fa[h].v = 2\n return ok(0) }\n",
+            "R302",
+        ),
+        (
+            "reject_frozen_arena_spawn_mut",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n defer arena_free(take a)\n var fa = freeze(take a)\n defer frozen_free(take fa)\n scope { spawn [var fa] { _ = frozen_len(read fa) } }\n return ok(0) }\n",
+            "R604",
+        ),
+        (
+            "reject_frozen_free_while_handle_used_later",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n let h = try arena_push(inout a, N { v: 1 })\n let fa = freeze(take a)\n frozen_free(take fa)\n return ok(handle_id(h)) }\n",
+            "R105",
+        ),
+        (
+            "reject_pool_cross_pool_handle",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var p1 = try pool_new(N, 4)\n defer pool_free(take p1)\n var p2 = try pool_new(N, 4)\n defer pool_free(take p2)\n let h1 = try pool_push(inout p1, N { v: 1 })\n let got = try pool_get(read p2, h1)\n return ok(got.v) }\n",
+            "R109",
+        ),
+        (
+            "reject_field_path_overlap_alias",
+            "module T\nvalue struct P { a: Int, b: Int }\nfn f(x: inout P, y: read Int) -> Unit { x.a +%= y }\nfn bad() -> Unit { var p = P { a: 1, b: 2 }\n f(inout p, read p.a) }\n",
+            "R107",
+        ),
+        (
+            "reject_field_path_same_field_inout",
+            "module T\nvalue struct P { a: Int, b: Int }\nfn sw(x: inout Int, y: inout Int) -> Unit { let t = x\n x = y\n y = t }\nfn bad() -> Unit { var p = P { a: 1, b: 2 }\n sw(inout p.a, inout p.a) }\n",
+            "R107",
+        ),
+        (
+            "accept_field_path_disjoint_alias",
+            "module T\nvalue struct P { a: Int, b: Int }\nfn sw(x: inout Int, y: inout Int) -> Unit { let t = x\n x = y\n y = t }\nfn add(x: inout Int, y: read Int) -> Unit { x +%= y }\nfn good() -> Int { var p = P { a: 1, b: 2 }\n sw(inout p.a, inout p.b)\n add(inout p.a, read p.b)\n return p.a }\n",
+            None,
+        ),
+        (
+            "accept_nll_last_use_release",
+            "module T\nfn good() -> Result(Int, Int) { var buf = \"hi\"\n let s = try bytes_slice(read buf, 0, 2)\n let n = slice_len(s)\n _ = try bytes_push_byte(inout buf, '!')\n return ok(n +% bytes_len(read buf)) }\n",
+            None,
+        ),
+        (
+            "reject_nll_still_used_after_mutate",
+            "module T\nfn bad() -> Result(Int, Int) { var buf = \"hi\"\n let s = try bytes_slice(read buf, 0, 2)\n _ = try bytes_push_byte(inout buf, '!')\n return ok(slice_len(s)) }\n",
+            "R104",
+        ),
+        (
+            "reject_retry_after_mutation",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Int { with cown b = (Box { v: 0 }) { when (inout b) { b.v +%= 1\n if b.v < 2 { retry } } }\n return 0 }\n",
+            "R607",
+        ),
+        (
+            "reject_retry_after_inout_call",
+            "module T\nfn bad() -> Result(Int, Int) { with cown q = try list_new(Int, 4) { when (inout q) { _ = list_push(inout q, 1)\n retry } } close list_free(take q)\n return ok(0) }\n",
+            "R607",
+        ),
+        (
+            "reject_retry_outside_when",
+            "module T\nfn bad() -> Int { retry }\n",
+            "R607",
+        ),
+        (
+            "reject_retry_and_mutate_in_while",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Int { with cown b = (Box { v: 0 }) { when (inout b) { var i = 0\n while i < 2 { if b.v == 0 { retry }\n b.v +%= 1\n i = i + 1 } } }\n return 0 }\n",
+            "R607",
+        ),
+        (
+            "reject_yield_outside_when_expr",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Int { with cown b = (Box { v: 1 }) { when (read b) { yield b.v } }\n return 0 }\n",
+            "R605",
+        ),
+        (
+            "reject_when_expr_missing_yield",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Int { with cown b = (Box { v: 1 }) { let x = when (read b) { if b.v == 0 { yield 1 } }\n return x } }\n",
+            "R303",
+        ),
+        (
+            "reject_when_expr_mismatched_yield",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Int { with cown a = (Box { v: 1 }) { with cown b = (Box { v: 2 }) { let x = when (read a) { yield a.v } or when (read b) { yield true }\n _ = x } }\n return 0 }\n",
+            "R303",
+        ),
+        (
+            "reject_when_read_cown_mutate",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Int { with cown b = (Box { v: 1 }) { when (read b) { b.v = 2 } }\n return 0 }\n",
+            "R302",
+        ),
+        (
+            "reject_scoped_cown_return_escape",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Cown(Box) { with cown b = (Box { v: 1 }) { return b } }\n",
+            "R101",
+        ),
+        (
+            "reject_scoped_cown_call_escape",
+            "module T\nvalue struct Box { v: Int }\nfn id(c: Cown(Box)) -> Cown(Box) { return c }\nfn bad() -> Int { with cown b = (Box { v: 1 }) { let e = id(b)\n _ = cown_id(e) }\n return 0 }\n",
+            "R101",
+        ),
+        (
+            "reject_scoped_linear_cown_missing_close",
+            "module T\nfn bad() -> Result(Int, Int) { with cown q = try list_new(Int, 4) { when (read q) { _ = list_len(read q) } }\n return ok(0) }\n",
+            "R201",
+        ),
+        (
+            "reject_scoped_cown_free_inside_when",
+            "module T\nfn bad() -> Result(Int, Int) { with cown q = try list_new(Int, 4) { when (inout q) { list_free(take q) } } close list_free(take q)\n return ok(0) }\n",
+            "R106",
+        ),
+        (
+            "accept_guard_before_mutate_retry",
+            "module T\nvalue struct Box { v: Int }\nfn good() -> Int { with cown b = (Box { v: 1 }) { let r = when (inout b) { if b.v == 0 { retry }\n b.v +%= 1\n yield b.v }\n return r } }\n",
+            None,
+        ),
+        (
+            "accept_when_or_multi_arm_expr",
+            "module T\nvalue struct Box { v: Int }\nfn good() -> Int { with cown a = (Box { v: 0 }) { with cown b = (Box { v: 7 }) { let r = when (read a) { if a.v == 0 { retry }\n yield a.v } or when (read b) { if b.v == 0 { retry }\n yield b.v }\n return r } } }\n",
+            None,
+        ),
+        (
+            "reject_scoped_cown_struct_escape",
+            "module T\nstruct Holder { c: Cown(Int) }\nfn leak() -> Holder { with cown x = 42 { return Holder { c: x } } }\n",
+            "R101",
+        ),
+        (
+            "reject_scoped_cown_enum_escape",
+            "module T\nenum BoxC { Some(Cown(Int)), None }\nfn leak() -> BoxC { with cown x = 42 { return BoxC.Some(x) } }\n",
+            "R101",
+        ),
+        (
+            "reject_scoped_cown_inout_helper_escape",
+            "module T\nstruct Holder { c: Cown(Int) }\nfn stash(c: Cown(Int), out: inout Holder) -> Unit { out.c = c }\nfn bad() -> Int { var h = Holder { c: cown_new(1) }\n with cown x = 99 { stash(x, inout h) }\n return cown_read(h.c) }\n",
+            "R101",
+        ),
+        (
+            "reject_wuffs_4chain_while_overflow",
+            "module T\nfn bad() -> Int { var a = 0\n var b = 0\n var c = 0\n var d = 0\n var k = 0\n while k < 10 { let boom = d + 1\n _ = boom\n d = c\n c = b\n b = a\n a = 9223372036854775807\n k = k + 1 }\n return 0 }\n",
+            "R503",
+        ),
+        (
+            "reject_wuffs_scope_in_while_overflow",
+            "module T\nfn bad() -> Int { var x = 0\n var i = 0\n while i < 3 { let boom = x + 1\n _ = boom\n scope { spawn [var x] { x = 9223372036854775807 } }\n i = i + 1 }\n return 0 }\n",
+            "R503",
+        ),
+        (
+            "reject_wuffs_while_grow_len_stale_hi",
+            "module T\nfn bad() -> Int { var b = \"abc\"\n var i = 0\n while i < 10 { _ = bytes_push_byte(inout b, 65)\n i = i + 1 }\n let n = bytes_len(read b)\n let idx = 3 - n\n if idx < bytes_len(read b) { return b[idx] }\n return 0 }\n",
+            "R504",
+        ),
+        (
+            "reject_wuffs_assign_lhs_rhs_list_pop",
+            "module T\nfn bad() -> Result(Int, Int) { var xs = try list_new(Int, 4)\n defer list_free(take xs)\n _ = try list_push(inout xs, 10)\n if 0 < list_len(read xs) { xs[0] = try list_pop(inout xs) }\n return ok(0) }\n",
+            "R504",
+        ),
+        (
+            "reject_nll_while_backedge_outer_uaf",
+            "module T\nfn bad() -> Result(Int, Int) { var b = try buf_new(4)\n defer buf_free(take b)\n try buf_push_byte(inout b, 65)\n let sl = try buf_slice(read b, 0, 1)\n var i = 0\n while i < 2 { try buf_push_byte(inout b, 66)\n i = i + 1 }\n let v = try slice_byte_at(sl, 0)\n return ok(v) }\n",
+            "R104",
+        ),
+        (
+            "reject_nll_while_cond_uaf",
+            "module T\nfn bad() -> Result(Int, Int) { var b = try buf_new(4)\n defer buf_free(take b)\n try buf_push_byte(inout b, 65)\n let sl = try buf_slice(read b, 0, 1)\n var i = 0\n while slice_len(sl) > 0 and i < 2 { try buf_push_byte(inout b, 66)\n i = i + 1 }\n return ok(0) }\n",
+            "R104",
+        ),
+        (
+            "reject_arena_linear_element",
+            "module T\nlinear struct Token { id: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(Token, 4)\n defer arena_free(take a)\n let h = try arena_push(inout a, Token { id: 7 })\n _ = h\n return ok(0) }\n",
+            "R303",
+        ),
+        (
+            "reject_list_region_struct_element",
+            "module T\nstruct View[r] { s: Slice(r) }\nfn bad() -> Result(Int, Int) { var xs = try list_new(View, 4)\n defer list_free(take xs)\n return ok(list_len(read xs)) }\n",
+            "R303",
+        ),
+        (
+            "reject_cown_dynamic_alias_slice_mut",
+            "module T\nfn bad(a: Cown(ByteBuf), b: Cown(ByteBuf)) -> Unit { when (read a, inout b) { let sr = buf_slice(read a, 0, 1)\n match sr { ok(sl) => { _ = buf_push_byte(inout b, 66)\n _ = slice_byte_at(sl, 0) } err(_) => {} } } }\n",
+            "R603",
+        ),
+        (
+            "reject_cown_dynamic_alias_inout_call",
+            "module T\nfn mp(x: inout Int, y: inout Int) -> Unit { x +%= 1\n y +%= 2 }\nfn bad(a: Cown(Int), b: Cown(Int)) -> Unit { when (inout a, inout b) { mp(inout a, inout b) } }\n",
+            "R603",
+        ),
+        (
+            "reject_freeze_custom_defer_closer",
+            "module T\nfn custom(a: take Arena(Int)) -> Unit { arena_free(take a) }\nfn bad() -> Result(Int, Int) { var a = try arena_new(Int, 4)\n defer custom(take a)\n let h = try arena_push(inout a, 1)\n let fa = freeze(take a)\n defer frozen_free(take fa)\n return ok(fa[h]) }\n",
+            "R205",
+        ),
+        (
+            "reject_with_cown_sync_closer_in_when",
+            "module T\nfn sc(x: take Int) -> Unit { with cown i = x { when (read i) { _ = i } } }\nfn bad() -> Int { with cown a = 1 { when (read a) { with cown b = 2 { _ = a } close sc(take b) } }\n return 0 }\n",
+            "R606",
+        ),
+        (
+            "reject_wuffs_when_cown_int_alias",
+            "module T\nfn bad(a: Cown(Int), b: Cown(Int)) -> Int { return when (read a, inout b) { if a < 10 { b = 9223372036854775807\n yield a + 1 }\n yield 0 } }\n",
+            "R603",
+        ),
+        (
+            "reject_wuffs_when_cown_list_alias",
+            "module T\nfn bad(a: Cown(List(Int)), b: Cown(List(Int))) -> Int { return when (read a, inout b) { if 0 < list_len(read a) { _ = list_pop(inout b)\n yield a[0] }\n yield 0 } }\n",
+            "R603",
+        ),
+        (
+            "reject_scoped_cown_assign_unregioned_var",
+            "module T\nfn bad() -> Int { with cown a = 1 { var b = cown_new(2)\n b = a\n return cown_read(b) } }\n",
+            "R101",
+        ),
+        (
+            "accept_distinct_cown_id_guard",
+            "module T\nfn good(a: Cown(Int), b: Cown(Int)) -> Int { if cown_id(a) != cown_id(b) { return when (read a, inout b) { b +%= a\n yield b } }\n return 0 }\n",
+            None,
+        ),
+        (
+            "accept_with_cown_distinct_scopes_no_guard",
+            "module T\nfn good() -> Int { with cown a = 10 { with cown b = 20 { return when (inout a, inout b) { a +%= b\n yield a } } } }\n",
+            None,
+        ),
+        (
+            "reject_unparam_enum_slice_escape",
+            "module T\nenum Sneaky { None, Some(Slice(r)) }\nfn main() -> Int { return 0 }\n",
+            "R101",
+        ),
+        (
+            "reject_unparam_struct_slice_escape",
+            "module T\nvalue struct Sneaky { s: Slice(r) }\nfn main() -> Int { return 0 }\n",
+            "R101",
+        ),
+        (
+            "reject_multi_region_struct_second_owner_uaf",
+            "module T\nvalue struct TwoViews[r1, r2] { a: Slice(r1), b: Slice(r2) }\nfn drop_bytes(x: take Bytes) -> Unit { _ = bytes_len(read x) }\nfn bad() -> Result(Int, Int) { let b1 = \"A\"\n let b2 = \"B\"\n let tv = TwoViews { a: try bytes_slice(read b1, 0, 1), b: try bytes_slice(read b2, 0, 1) }\n drop_bytes(take b2)\n return ok(slice_len(tv.b)) }\n",
+            "R105",
+        ),
+        (
+            "reject_multi_region_struct_local_escape",
+            "module T\nvalue struct TwoViews[r1, r2] { a: Slice(r1), b: Slice(r2) }\nfn bad[r](b1: read[r] Bytes) -> Result(TwoViews(r, r), Int) { let b2 = \"xyz\"\n let s1 = try bytes_slice(read b1, 0, 1)\n let s2 = try bytes_slice(read b2, 0, 1)\n return ok(TwoViews { a: s1, b: s2 }) }\n",
+            "R101",
+        ),
+        (
+            "accept_multi_region_struct_distinct_owners",
+            "module T\nvalue struct TwoViews[r1, r2] { a: Slice(r1), b: Slice(r2) }\nfn drop_bytes(x: take Bytes) -> Unit { _ = bytes_len(read x) }\nfn good() -> Result(Int, Int) { let b1 = \"A\"\n let b2 = \"B\"\n let tv = TwoViews { a: try bytes_slice(read b1, 0, 1), b: try bytes_slice(read b2, 0, 1) }\n let sum = slice_len(tv.a) + slice_len(tv.b)\n drop_bytes(take b2)\n drop_bytes(take b1)\n return ok(sum) }\n",
+            None,
+        ),
+        (
+            "reject_wuffs_shadowed_container_oob",
+            "module T\nfn bad() -> Result(Int, Int) { with var xs = try list_new(Int, 16) { var k = 0\n while k < 10 { _ = try list_push(inout xs, k)\n k = k +% 1 }\n let idx = 8\n if idx < list_len(read xs) { if true { with var xs = try list_new(Int, 1) { _ = try list_push(inout xs, 99)\n xs[idx] = 42 } close list_free(take xs) } } } close list_free(take xs)\n return ok(0) }\n",
+            "R504",
+        ),
+        (
+            "reject_wuffs_66_loop_vars_modset_overflow",
+            "module T\nfn bad() -> Int {\n"
+            + "".join(f" var v{i} = 0\n" for i in range(66))
+            + " var step = 0\n while step < 1 {\n"
+            + "".join(f" v{i} = v{i} +% 1\n" for i in range(65))
+            + " v65 = 9223372036854775807\n step = step + 1 }\n return v65 + 1 }\n",
+            "R503",
+        ),
+        (
+            "reject_cown_coerced_alias_without_guard",
+            "module T\nfn bad[r](a: Cown(Int, r), b: Cown(Int)) -> Unit { when (inout a, inout b) { if a < 10 { b = 9223372036854775807\n let x = a + 1\n _ = x } } }\n",
+            "R603",
+        ),
+        (
+            "reject_cown_abstract_regions_alias",
+            "module T\nfn bad[r1, r2](a: Cown(Int, r1), b: Cown(Int, r2)) -> Unit { when (inout a, inout b) { a +%= b } }\n",
+            "R603",
+        ),
+        (
+            "reject_wuffs_cond_inout_pop_stale_fact",
+            "module T\nfn bad() -> Result(Int, Int) { var xs = try list_new(Int, 4)\n defer list_free(take xs)\n _ = try list_push(inout xs, 42)\n if 0 < list_len(read xs) and is_ok(list_pop(inout xs)) { xs[0] = 99 }\n return ok(0) }\n",
+            "R504",
+        ),
+        (
+            "reject_nested_try_linear_temp_leak",
+            "module T\nfn both(a: take List(Int), b: take List(Int)) -> Unit { list_free(take a)\n list_free(take b) }\nfn bad() -> Result(Unit, Int) { both(try list_new(Int, 4), try list_new(Int, 4))\n return ok(()) }\n",
+            "R201",
+        ),
+        (
+            "reject_expect_inside_spawn",
+            "module T\ntest \"bad spawn expect\" { var x = 0\n scope { spawn [var x] { expect_eq(x, 0) } } }\n",
+            "R605",
+        ),
+        (
+            "reject_invalid_string_escape",
+            "module T\nfn main() -> Int { let s = \"bad\\q\"\n _ = bytes_len(read s)\n return 0 }\n",
+            "R001",
+        ),
+        (
+            "reject_byte_assign_out_of_range",
+            "module T\nfn bad() -> Int { var b = \"abc\"\n b[0] = 300\n return bytes_len(read b) }\n",
+            "R503",
+        ),
+        (
+            "reject_recursive_value_struct_cycle",
+            "module T\nstruct Loop { next: Loop }\nfn main() -> Int { return 0 }\n",
+            "R303",
+        ),
+        (
+            "reject_empty_module_syntax",
+            "module Empty\n",
+            "R002",
+        ),
+        (
+            "reject_try_non_call_stmt_syntax",
+            "module T\nfn bad() -> Result(Int, Int) { try -1\n return ok(0) }\n",
+            "R002",
         ),
     ]
 
@@ -580,7 +1102,114 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
                     for field in ("code", "line", "col", "message", "fix_hint"):
                         if field not in d:
                             raise AssertionError(f"case {name}: missing JSON field {field} in {d}")
-    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases)}/{len(cases)} safety cases")
+        fc = td / "forbid_cmt.rain"
+        fc.write_text("module T\n// blocked under --forbid-comments\nfn main() -> Int { return 0 }\n")
+        fcr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", "--sanitize", "--forbid-comments", str(fc)], env=env)
+        fcp = json.loads(fcr.stdout)
+        if fcr.returncode == 0 or "R001" not in [d["code"] for d in fcp.get("diagnostics", [])]:
+            raise AssertionError(f"--forbid-comments failed to reject '//': {fcp}")
+        for subcmd in ("build", "run", "test"):
+            fcs = run_cmd([sys.executable, str(RAIN_CLI), subcmd, "--forbid-comments", str(fc)], env=env)
+            if fcs.returncode == 0:
+                raise AssertionError(f"expected rain {subcmd} --forbid-comments to reject '//' comment")
+
+        sc_src = td / "short_circuit_and_types.rain"
+        sc_src.write_text(
+            "module ShortCircuitAndTypes\n"
+            "struct BoxList { xs: List(Int) }\n"
+            "struct Outer { mid: Mid, res: Result(Inner, Int) }\n"
+            "enum Mid { Leaf(Inner), Empty }\n"
+            "value struct Inner { very_long_field_name_alpha_beta_gamma_delta_epsilon: Int }\n"
+            "struct Deep { very_long_outer_field_one: DeepMid }\n"
+            "struct DeepMid { very_long_middle_field_two: Inner }\n"
+            "fn bump(x: inout Int) -> Bool { x +%= 100\n return true }\n"
+            "fn touch_deep(x: inout Int) -> Unit { x +%= 7 }\n"
+            "fn safe_div_guard(d: Int) -> Bool with Panic {\n"
+            "    if d != 0 and 100 / d > 1 { return true }\n"
+            "    return false\n"
+            "}\n"
+            "fn check_slice_guard[r](s: Slice(r), i: Int) -> Int {\n"
+            "    if i >= 0 and i < slice_len(s) and s[i] == 'R' { return 1 }\n"
+            "    return 0\n"
+            "}\n"
+            "fn mk_inner_res(x: Int) -> Result(Inner, Int) {\n"
+            "    return ok(Inner { very_long_field_name_alpha_beta_gamma_delta_epsilon: x })\n"
+            "}\n"
+            "fn run_box_list() -> Result(Int, Int) {\n"
+            "    var xs = try list_new(Int, 4)\n"
+            "    _ = list_push(inout xs, 77)\n"
+            "    let bl = BoxList { xs: xs }\n"
+            "    let o = Outer { mid: Mid.Leaf(Inner { very_long_field_name_alpha_beta_gamma_delta_epsilon: 5 }), res: mk_inner_res(6) }\n"
+            "    let BoxList { xs: back } = bl\n"
+            "    let n = list_len(read back)\n"
+            "    list_free(take back)\n"
+            "    match o.mid { Mid.Leaf(inn) => { return ok(n +% inn.very_long_field_name_alpha_beta_gamma_delta_epsilon) } Mid.Empty => { return ok(0) } }\n"
+            "}\n"
+            "fn spawn_when_caps() -> Int {\n"
+            + "".join(f"    let k{i} = {i}\n" for i in range(13))
+            + "    var out = 0\n"
+            "    with cown c0 = 1 {\n"
+            "        with cown c1 = 2 {\n"
+            "            with cown c2 = 3 {\n"
+            "                with cown c3 = 4 {\n"
+            "                    scope {\n"
+            "                        spawn ["
+            + ", ".join(f"k{i}" for i in range(13))
+            + ", c0, c1, var out] {\n"
+            "                            out = when (inout c0, inout c1) {\n"
+            "                                c0 +%= k0 +% k12\n"
+            "                                yield c0 +% c1\n"
+            "                            }\n"
+            "                        }\n"
+            "                    }\n"
+            "                    let tail = when (read c2, read c3) { yield c2 +% c3 }\n"
+            "                    out +%= tail\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    return out\n"
+            "}\n"
+            "fn main() -> Int with Panic {\n"
+            "    var unused_set = 0\n"
+            "    unused_set = 9\n"
+            "    var side = 0\n"
+            "    if false and bump(inout side) { print_int(999) }\n"
+            "    if true or bump(inout side) { print_int(side) }\n"
+            "    if safe_div_guard(0) { print_int(999) } else { print_int(11) }\n"
+            "    print_int(check_slice_guard(str_slice(\"RAIN\"), 0))\n"
+            "    print_int(check_slice_guard(str_slice(\"RAIN\"), 99))\n"
+            "    var d = Deep { very_long_outer_field_one: DeepMid { very_long_middle_field_two: Inner { very_long_field_name_alpha_beta_gamma_delta_epsilon: 35 } } }\n"
+            "    touch_deep(inout d.very_long_outer_field_one.very_long_middle_field_two.very_long_field_name_alpha_beta_gamma_delta_epsilon)\n"
+            "    print_int(d.very_long_outer_field_one.very_long_middle_field_two.very_long_field_name_alpha_beta_gamma_delta_epsilon)\n"
+            "    print_int(unwrap_or(run_box_list(), -1))\n"
+            "    print_int(spawn_when_caps())\n"
+            "    return 0\n"
+            "}\n"
+        )
+        scr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(sc_src)], env=env)
+        want_sc = ["0", "11", "1", "0", "42", "6", "22"]
+        if scr.returncode != 0 or [ln.strip() for ln in scr.stdout.strip().splitlines()] != want_sc:
+            raise AssertionError(f"short_circuit_and_types failed rc={scr.returncode} out={scr.stdout!r} err={scr.stderr!r}")
+        p15 = td / "defer_handle_lifo.rain"
+        p15.write_text(
+            "module LifoTest\nlinear struct Audit { tag: Int }\n"
+            "fn flush_audit(a: take Audit) -> Unit with Stdio { let Audit { tag: _ } = a\n _ = stdio_write(read \"flushed\") }\n"
+            "fn inner() -> Int { handle Stdio with MockStdio { let log = Audit { tag: 1 }\n defer flush_audit(take log)\n return 7 } }\n"
+            "fn main() -> Int { handle Stdio with MockStdio { print_int(inner())\n print_int(stdio_mock_len()) }\n return 0 }\n"
+        )
+        r15 = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(p15)], env=env)
+        if r15.returncode != 0 or [ln.strip() for ln in r15.stdout.strip().splitlines()] != ["7", "7"]:
+            raise AssertionError(f"defer-in-handle LIFO failed: rc={r15.returncode} out={r15.stdout!r} err={r15.stderr!r}")
+        pcs = td / "cown_struct_ok.rain"
+        pcs.write_text(
+            "module CownStructOk\nstruct Holder { c: Cown(Int) }\n"
+            "fn main() -> Int { let h = Holder { c: cown_new(42) }\n print_int(cown_read(h.c))\n return 0 }\n"
+        )
+        rcs = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(pcs)], env=env)
+        if rcs.returncode != 0 or rcs.stdout.strip() != "42":
+            raise AssertionError(f"valid Cown struct field failed: rc={rcs.returncode} out={rcs.stdout!r} err={rcs.stderr!r}")
+    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 3}/{len(cases) + 3} safety cases")
 
 
 def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
@@ -596,14 +1225,21 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/ffi_demo/app.rain", 1),
         ("examples/workloads/kv_store.rain", 1),
         ("examples/workloads/http_server.rain", 1),
+        ("examples/wuffs_bounds.rain", 1),
+        ("examples/ergonomics_v02.rain", 1),
+        ("examples/region_memory_v02.rain", 1),
+        ("examples/boc_retry_or.rain", 1),
+        ("examples/sim_kv_cluster.rain", 1),
+        ("examples/workloads/event_broker.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
+        pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
         if res.returncode != 0:
             raise AssertionError(f"rain test {rel} failed: {res.stdout} {res.stderr}")
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 12/12 inline tests across 10 modules")
+    print("PASS [rain test --json --sanitize] 18/18 inline tests across 16 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -659,6 +1295,33 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
             codes = [d["code"] for d in bpayload.get("diagnostics", [])]
             if br.returncode == 0 or want_code not in codes:
                 raise AssertionError(f"cross-module case {name} expected {want_code}, got {bpayload}")
+
+        defs_m = proj / "defs_const.rain"
+        defs_m.write_text(
+            "module DefsConst\n"
+            "pub const PORT: Int = 8080\n"
+            "pub const MIN_I64: Int = 1 << 63\n"
+            "pub const ENABLED: Bool = true\n"
+            "pub const TAG_BYTES: Bytes = \"v02\"\n"
+            "pub const TAG_SLICE: Slice(static) = str_slice(\"SL\")\n"
+            "pub value struct TwoS[r1, r2] { a: Slice(r1), b: Slice(r2) }\n"
+        )
+        use_m = proj / "use_const.rain"
+        use_m.write_text(
+            "module UseConst\n"
+            "import DefsConst // comment on import line\n"
+            "fn main() -> Int {\n"
+            "    print_int(PORT)\n"
+            "    if ENABLED { print_int(1) } else { print_int(0) }\n"
+            "    if MIN_I64 < 0 { print_int(1) } else { print_int(0) }\n"
+            "    print_int(bytes_len(read TAG_BYTES))\n"
+            "    print_int(slice_len(TAG_SLICE))\n"
+            "    return 0\n"
+            "}\n"
+        )
+        rcm = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(use_m)], env=env)
+        if rcm.returncode != 0 or [ln.strip() for ln in rcm.stdout.strip().splitlines()] != ["8080", "1", "1", "3", "2"]:
+            raise AssertionError(f"cross-module pub const export failed: out={rcm.stdout!r} err={rcm.stderr!r}")
         print("PASS [interface-hash cutoff & module encapsulation] body edit 2/3 hits, iface edit 1/3 hit, R402/R403 enforced")
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -734,6 +1397,10 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
         for wrel, wwant in [
             ("examples/workloads/kv_store.rain", ["4000", "4000", "4"]),
             ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"]),
+            ("examples/workloads/event_broker.rain", ["6607"]),
+            ("examples/region_memory_v02.rain", ["155", "648", "48"]),
+            ("examples/boc_retry_or.rain", ["2422"]),
+            ("examples/sim_kv_cluster.rain", ["1020"]),
         ]:
             wc = td / (pathlib.Path(wrel).stem + ".c")
             wbin = td / (pathlib.Path(wrel).stem + "_tsan")
@@ -745,9 +1412,10 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
                 raise AssertionError(f"compile {wrel} TSan failed: {wcr.stderr}")
             wrr = subprocess.run([str(wbin)], text=True, capture_output=True, timeout=20)
             pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
+            pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
             if wrr.returncode != 0 or [ln.strip() for ln in wrr.stdout.strip().splitlines()] != wwant:
                 raise AssertionError(f"{wrel} TSan failed rc={wrr.returncode} out={wrr.stdout!r} err={wrr.stderr!r}")
-    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, sharded KV store, and 5-thread HTTP/1.1 TCP server: 0 deadlocks, 0 races")
+    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, KV store, HTTP/1.1 TCP server, event broker, FrozenArena & retry/or: 0 deadlocks, 0 races")
 
 
 def check_ffi_security_gates(cache_dir: pathlib.Path) -> None:
@@ -803,7 +1471,8 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
                 if chk.returncode != 0 or not json.loads(chk.stdout).get("ok"):
                     raise AssertionError(f"formatted {ex} failed rain check: {chk.stdout}")
         ll_fmt = run_cmd([sys.executable, str(RAIN_CLI), "format", "examples/linear_ledger.rain"], env=env).stdout
-        if "src.bal - amt" not in ll_fmt or "unwrap_or(a1, -1)" not in ll_fmt:
+        wb_fmt = run_cmd([sys.executable, str(RAIN_CLI), "format", "examples/wuffs_bounds.rain"], env=env).stdout
+        if "a * b + a - b" not in wb_fmt or "xs[n - 1]" not in wb_fmt or "unwrap_or(a1, -1)" not in ll_fmt:
             raise AssertionError("binary/unary minus spacing regression in rain format")
 
         ugly = td / "ugly.rain"
@@ -822,30 +1491,44 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
             raise AssertionError("expected --check to pass after --write")
 
         bad_cmt = td / "bad_cmt.rain"
-        bad_cmt.write_text("module C\n// comment\nfn main() -> Int { return 0 }\n")
-        if run_cmd([sys.executable, str(RAIN_CLI), "format", str(bad_cmt)], env=env).returncode == 0:
-            raise AssertionError("expected rain format to reject comment")
+        bad_cmt.write_text(
+            "module C\n// header comment\nconst MAX_VAL: Int = 9\nfn f(x: Int) -> Int {\n    if x == 0 {\n        return 0\n    } else if x == MAX_VAL {\n        let y = 1  // keep me\n        return y\n    }\n    return 2\n}\n"
+        )
+        fmt_cmt = run_cmd([sys.executable, str(RAIN_CLI), "format", str(bad_cmt)], env=env)
+        if fmt_cmt.returncode != 0:
+            raise AssertionError("expected rain format to accept '//' comment by default")
+        if "// header comment" not in fmt_cmt.stdout or "// keep me" not in fmt_cmt.stdout:
+            raise AssertionError(f"rain format erased '//' comments:\n{fmt_cmt.stdout!r}")
+        if "} else if x == MAX_VAL {\n        let y = 1" not in fmt_cmt.stdout:
+            raise AssertionError(f"rain format collapsed else-if UPPER block:\n{fmt_cmt.stdout!r}")
+        bad_cmt.write_text(fmt_cmt.stdout)
+        if run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(bad_cmt)], env=env).returncode != 0:
+            raise AssertionError("rain format with comments is not idempotent")
+        if run_cmd([sys.executable, str(RAIN_CLI), "format", "--forbid-comments", str(bad_cmt)], env=env).returncode == 0:
+            raise AssertionError("expected rain format --forbid-comments to reject '//' comment")
 
         old_f = td / "old.rain"
         new_f = td / "new.rain"
         old_f.write_text(
-            "module Api\npub struct Token { id: Int }\npub fn calc(x: Int) -> Int { return x + 1 }\nfn helper(x: Int) -> Int { return x }\n"
+            "module Api\npub struct Token { id: Int }\npub enum Mode { Fast, Safe }\npub const VER: Int = 1\npub fn calc(x: Int) -> Int { return x + 1 }\nfn helper(x: Int) -> Int { return x }\n"
         )
         same_f = td / "same.rain"
         same_f.write_text(
-            "module Api\npub struct Token { id: Int }\npub fn calc(x: Int) -> Int { return x + 2 }\nfn helper(x: Int) -> Int { return x }\n"
+            "module Api\n// pub fn fake_in_comment() -> Int with Ffi\npub struct Token { id: Int }\npub enum Mode { Fast, Safe }\npub const VER: Int = 1\npub fn calc(x: Int) -> Int { return x + 2 }\nfn helper(x: Int) -> Int { return x }\n"
         )
         new_f.write_text(
-            "module Api\nextern fn raw_hash(x: Int) -> Int with Ffi\npub fn calc(x: Int) -> Int with Net { return x + 1 }\npub fn added() -> Int { return 0 }\nfn helper(x: Int) -> Int with Files { return x }\n"
+            "module Api\nextern fn raw_hash(x: Int) -> Int with Ffi\npub enum Mode { Fast }\npub const VER: Int = 2\npub fn calc(x: Int) -> Int with Net { return x + 1 }\npub fn added() -> Int { return 0 }\nfn helper(x: Int) -> Int with Files { return x }\n"
         )
         d_same = json.loads(run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(old_f), str(same_f)], env=env).stdout)
         if d_same["breaking"] or d_same["capability_escalation"]:
-            raise AssertionError(f"body-only edit should not be breaking/escalation: {d_same}")
+            raise AssertionError(f"body/comment-only edit should not be breaking/escalation: {d_same}")
         d_esc = json.loads(run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(old_f), str(new_f)], env=env).stdout)
         if (
             not d_esc["breaking"]
             or not d_esc["capability_escalation"]
             or d_esc["pub_structs"]["removed"] != ["Token"]
+            or d_esc["pub_enums"]["changed"] != ["Mode"]
+            or d_esc["pub_consts"]["changed"] != ["VER"]
             or d_esc["pub_fns"]["added"] != ["added"]
             or d_esc["ffi_externs"]["added"] != ["raw_hash"]
             or len(d_esc["effect_deltas"]) != 3
@@ -860,6 +1543,7 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "rain_test", "arguments": {"path": "examples/os_capabilities.rain"}}},
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "rain_diff", "arguments": {"old_path": str(old_f), "new_path": str(new_f)}}},
             {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "rain_format", "arguments": {"path": str(ugly)}}},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "rain_sim", "arguments": {"path": "examples/sim_kv_cluster.rain", "seeds": 5, "faults": "net,files,clock,oom,sched"}}},
         ]
         stdin_blob = "\n".join(json.dumps(r) for r in reqs) + "\n"
         merged_env = os.environ.copy()
@@ -876,18 +1560,325 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
         if mcp.returncode != 0:
             raise AssertionError(f"rain mcp failed rc={mcp.returncode} err={mcp.stderr}")
         resps = [json.loads(ln) for ln in mcp.stdout.strip().splitlines() if ln.strip()]
-        if [r["id"] for r in resps] != [1, 2, 3, 4, 5, 6]:
+        if [r["id"] for r in resps] != [1, 2, 3, 4, 5, 6, 7]:
             raise AssertionError(f"unexpected MCP response ids: {resps}")
         tool_names = [t["name"] for t in resps[1]["result"]["tools"]]
-        if tool_names != ["rain_check", "rain_test", "rain_diff", "rain_format"]:
+        if tool_names != ["rain_check", "rain_test", "rain_sim", "rain_diff", "rain_format"]:
             raise AssertionError(f"unexpected MCP tool list: {tool_names}")
         chk_res = json.loads(resps[2]["result"]["content"][0]["text"])
         tst_res = json.loads(resps[3]["result"]["content"][0]["text"])
         dif_res = json.loads(resps[4]["result"]["content"][0]["text"])
         fmt_res = json.loads(resps[5]["result"]["content"][0]["text"])
-        if not chk_res["ok"] or not tst_res["ok"] or tst_res["passed"] != 1 or not dif_res["capability_escalation"] or fmt_res["changed"]:
-            raise AssertionError(f"unexpected MCP tool call payloads: {chk_res} {tst_res} {dif_res} {fmt_res}")
-    print(f"PASS [M4.3 agent tooling] rain format ({len(all_examples)} examples idempotent), rain diff, rain mcp (4 live JSON-RPC tools)")
+        sim_res = json.loads(resps[6]["result"]["content"][0]["text"])
+        if not chk_res["ok"] or not tst_res["ok"] or tst_res["passed"] != 1 or not dif_res["capability_escalation"] or fmt_res["changed"] or not sim_res["ok"] or sim_res["passed"] != 5:
+            raise AssertionError(f"unexpected MCP tool call payloads: {chk_res} {tst_res} {dif_res} {fmt_res} {sim_res}")
+    print(f"PASS [M4.3 agent tooling] rain format ({len(all_examples)} examples idempotent), rain diff, rain mcp (5 live JSON-RPC tools)")
+
+
+def check_deterministic_sim(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir)}
+    r1 = run_cmd(
+        [sys.executable, str(RAIN_CLI), "sim", "--seeds", "100", "--faults", "net,files,clock,oom,sched", "--rate", "25", "--sanitize", "--json", "examples/sim_kv_cluster.rain"],
+        env=env,
+    )
+    if r1.returncode != 0:
+        raise AssertionError(f"sim_kv_cluster failed: {r1.stdout} {r1.stderr}")
+    p1 = json.loads(r1.stdout)
+    if not p1["ok"] or p1["passed"] != 100 or p1["faults_injected"] < 50:
+        raise AssertionError(f"unexpected sim_kv_cluster report: {p1}")
+
+    r_brk = run_cmd(
+        [sys.executable, str(RAIN_CLI), "sim", "--seeds", "250", "--faults", "net,files,clock,oom,sched", "--rate", "20", "--sanitize", "--json", "examples/workloads/event_broker.rain"],
+        env=env,
+    )
+    if r_brk.returncode != 0:
+        raise AssertionError(f"sim event_broker failed: {r_brk.stdout} {r_brk.stderr}")
+    p_brk = json.loads(r_brk.stdout)
+    if not p_brk["ok"] or p_brk["passed"] != 250 or p_brk["faults_injected"] < 200:
+        raise AssertionError(f"unexpected sim event_broker report: {p_brk}")
+
+    for wrel, flt in [
+        ("examples/workloads/kv_store.rain", "sched,clock"),
+        ("examples/boc_retry_or.rain", "sched"),
+    ]:
+        rw = run_cmd(
+            [sys.executable, str(RAIN_CLI), "sim", "--seeds", "25", "--faults", flt, "--sanitize", "--json", wrel],
+            env=env,
+        )
+        pw = json.loads(rw.stdout)
+        if rw.returncode != 0 or not pw["ok"] or pw["passed"] != 25:
+            raise AssertionError(f"rain sim failed on {wrel}: {pw}")
+
+    with tempfile.TemporaryDirectory(prefix="rain-sim-shrink-") as tmpd:
+        buggy = pathlib.Path(tmpd) / "fragile_wal.rain"
+        buggy.write_text(
+            "module FragileWal\n"
+            "fn write_once(p: read Bytes, d: read Bytes) -> Result(Int, Int) with Files, Net {\n"
+            "    _ = net_loopback_roundtrip(read d)\n"
+            "    _ = file_write(read p, read d)\n"
+            "    _ = try file_write(read p, read d)\n"
+            "    return ok(1)\n"
+            "}\n"
+            "test \"fragile write fails on injected file fault\" {\n"
+            "    let p = \"/sim/f.wal\"\n"
+            "    let d = \"REC\"\n"
+            "    handle Files with MockFiles {\n"
+            "        handle Net with MockNet {\n"
+            "            expect_eq(try write_once(read p, read d), 1)\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+        fb = run_cmd(
+            [sys.executable, str(RAIN_CLI), "sim", "--seeds", "50", "--faults", "files,net", "--rate", "40", "--shrink", "--sanitize", "--json", str(buggy)],
+            env=env,
+        )
+        pb = json.loads(fb.stdout)
+        if fb.returncode == 0 or pb["ok"] or pb["shrunk"] is None or pb["shrunk"]["minimal_fault_count"] != 1:
+            raise AssertionError(f"expected sim to find & shrink to 1 fault: {pb}")
+        seed_hex = pb["shrunk"]["seed"]
+        min_mask = pb["shrunk"]["minimal_mask"]
+        rep = run_cmd(
+            [sys.executable, str(RAIN_CLI), "sim", "--seed", seed_hex, "--mask", min_mask, "--faults", "files,net", "--sanitize", "--json", str(buggy)],
+            env=env,
+        )
+        prep = json.loads(rep.stdout)
+        if rep.returncode == 0 or prep["ok"] or prep["first_failure"]["mask"] != min_mask:
+            raise AssertionError(f"exact seed+mask replay did not reproduce deterministically: {prep}")
+        clean = run_cmd(
+            [sys.executable, str(RAIN_CLI), "sim", "--seed", seed_hex, "--mask", "0x0", "--faults", "files,net", "--sanitize", "--json", str(buggy)],
+            env=env,
+        )
+        if clean.returncode != 0 or not json.loads(clean.stdout)["ok"]:
+            raise AssertionError(f"expected zero-fault mask to pass: {clean.stdout}")
+
+        bin_sim = pathlib.Path(tmpd) / "bin_only_sim.rain"
+        bin_sim.write_text(
+            "module BinOnlySim\n"
+            "fn main() -> Int {\n"
+            "    handle Files with MockFiles {\n"
+            "        handle Clock with OsClock {\n"
+            "            let p = \"/sim/b.txt\"\n"
+            "            let d = \"ok\"\n"
+            "            _ = file_write(read p, read d)\n"
+            "            let t = clock_now_ms()\n"
+            "            print_int(t)\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        bs_unmasked = json.loads(
+            run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seed", "0x1234", "--rate", "0", "--faults", "files", "--json", str(bin_sim)], env=env).stdout
+        )
+        bs_masked = json.loads(
+            run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seed", "0x1234", "--mask", "0x0", "--faults", "files", "--json", str(bin_sim)], env=env).stdout
+        )
+        if bs_unmasked["mode"] != "bin" or not bs_masked["ok"] or bs_unmasked["events_observed"] < 1:
+            raise AssertionError(f"expected auto bin mode with >=1 event: {bs_unmasked} {bs_masked}")
+        if str(REPO_ROOT / "tools") not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT / "tools"))
+        from rain import build_rain_target, ensure_rainc
+        b_exe = build_rain_target(ensure_rainc(cache_dir, False), cache_dir, bin_sim, "bin", False, False, sim=True)
+        r_u = subprocess.run([str(b_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0x1234", "RAIN_SIM_FAULTS": "files", "RAIN_SIM_RATE": "0"})
+        r_m = subprocess.run([str(b_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0x1234", "RAIN_SIM_FAULTS": "files", "RAIN_SIM_FAULT_MASK": "0x0"})
+        if r_u.stdout.strip() != r_m.stdout.strip() or not r_u.stdout.strip():
+            raise AssertionError(f"PRNG clock diverged under --mask: unmasked={r_u.stdout!r} masked={r_m.stdout!r}")
+
+        deep_ev = pathlib.Path(tmpd) / "deep_event_75.rain"
+        deep_ev.write_text(
+            "module DeepEvent75\n"
+            "fn run_many() -> Result(Int, Int) with Files {\n"
+            "    let p = \"/sim/d.txt\"\n"
+            "    let d = \"x\"\n"
+            "    var i = 0\n"
+            "    while i < 75 {\n"
+            "        _ = file_write(read p, read d)\n"
+            "        i = i + 1\n"
+            "    }\n"
+            "    _ = try file_write(read p, read d)\n"
+            "    return ok(1)\n"
+            "}\n"
+            "test \"fault past event 64 shrinks and replays\" {\n"
+            "    handle Files with MockFiles {\n"
+            "        expect_eq(try run_many(), 1)\n"
+            "    }\n"
+            "}\n"
+        )
+        fd75 = json.loads(
+            run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seeds", "50", "--faults", "files", "--rate", "50", "--shrink", "--json", str(deep_ev)], env=env).stdout
+        )
+        if fd75["ok"] or fd75["shrunk"] is None or fd75["shrunk"]["minimal_fault_count"] != 1:
+            raise AssertionError(f"expected >64-event fault to shrink to 1 fault: {fd75}")
+        rep75 = json.loads(
+            run_cmd(
+                [sys.executable, str(RAIN_CLI), "sim", "--seed", fd75["shrunk"]["seed"], "--mask", fd75["shrunk"]["minimal_mask"], "--faults", "files", "--json", str(deep_ev)],
+                env=env,
+            ).stdout
+        )
+        if rep75["ok"] or rep75["first_failure"]["mask"] != fd75["shrunk"]["minimal_mask"]:
+            raise AssertionError(f"expected >64-event replay to reproduce failure: {rep75}")
+    print(f"PASS [v0.2c rain sim] 100/100 cluster ({p1['faults_injected']} faults) + 250/250 event_broker ({p_brk['faults_injected']} faults) + 50/50 workload sched seeds, bug shrink -> 1 fault + exact replay verified")
+
+
+def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
+    rainc = next((cache_dir / "toolchain").glob("rainc-*"))
+    env = {"RAIN_CACHE_DIR": str(cache_dir)}
+    rng = random.Random(0x5241494E)
+
+    def gen_expr(depth: int) -> Tuple[str, str]:
+        if depth <= 0:
+            kind = rng.choice(["val", "cdiv", "udiv", "net"])
+        else:
+            kind = rng.choice(["val", "cdiv", "udiv", "net", "handle", "seq", "seq"])
+        if kind == "val":
+            n = rng.randint(1, 50)
+            return f"(.val {n})", f"    res = {n}\n"
+        if kind == "cdiv":
+            a = rng.randint(1, 50)
+            b = rng.choice([0, 3])
+            dv = "z" if b == 0 else "p3"
+            return f"(.checkedDiv {a} {b})", f"    res = unwrap_or(div_checked({a}, {dv}), 0)\n"
+        if kind == "udiv":
+            a = rng.randint(1, 50)
+            b = rng.choice([0, 3])
+            dv = "z" if b == 0 else "p3"
+            return f"(.uncheckedDiv {a} {b})", f"    res = {a} / {dv}\n"
+        if kind == "net":
+            fd = rng.randint(1, 9)
+            return f"(.netRead {fd})", f"    _ = net_loopback_roundtrip(read msg)\n    res = {fd}\n"
+        if kind == "handle":
+            le, re_code = gen_expr(depth - 1)
+            indented = "".join("    " + ln for ln in re_code.splitlines(keepends=True))
+            return f"(.handleNet {le})", f"    handle Net with MockNet {{\n{indented}    }}\n"
+        le1, r1 = gen_expr(depth - 1)
+        le2, r2 = gen_expr(depth - 1)
+        return f"(.seq {le1} {le2})", r1 + r2
+
+    cases_lean: List[str] = []
+    cases_meta: List[Tuple[bool, bool, str]] = []
+    cases_rain: List[str] = []
+    for idx in range(200):
+        has_net = (idx & 1) != 0
+        has_panic = (idx & 2) != 0
+        le, body = gen_expr(rng.randint(1, 3))
+        l_net = "true" if has_net else "false"
+        l_pan = "true" if has_panic else "false"
+        cases_lean.append(
+            f"  IO.println s!\"{{RainCore.checkEffectBool {{ net := {l_net}, panic := {l_pan} }} {le}}}|{{fmtOut (evalExpr {le})}}\""
+        )
+        effs = []
+        if has_net:
+            effs.append("Net")
+        if has_panic:
+            effs.append("Panic")
+        wclause = (" with " + ", ".join(effs)) if effs else ""
+        rain_src = (
+            f"module DiffOracle{idx}\n"
+            f"fn probe(z: Int, p3: Int) -> Int{wclause} {{\n"
+            f"    let msg = \"ok\"\n"
+            f"    var res = 0\n"
+            f"{body}"
+            f"    return res\n"
+            f"}}\n"
+        )
+        cases_meta.append((has_net, has_panic, body))
+        cases_rain.append(rain_src)
+
+    lean_eval_defs = (
+        "\ndef evalExpr : RainCore.Expr → RainCore.Outcome\n"
+        "  | .val n => .ok n\n"
+        "  | .checkedDiv _ 0 => .ok 0\n"
+        "  | .checkedDiv a (b + 1) => .ok (a / (b + 1))\n"
+        "  | .uncheckedDiv _ 0 => .trapped\n"
+        "  | .uncheckedDiv a (b + 1) => .ok (a / (b + 1))\n"
+        "  | .netRead fd => .ok fd\n"
+        "  | .handleNet e => evalExpr e\n"
+        "  | .seq e1 e2 =>\n"
+        "    match evalExpr e1 with\n"
+        "    | .trapped => .trapped\n"
+        "    | .ok _ => evalExpr e2\n"
+        "\ntheorem evalExpr_sound : ∀ e, RainCore.Eval e (evalExpr e)\n"
+        "  | .val n => RainCore.Eval.val n\n"
+        "  | .checkedDiv a 0 => RainCore.Eval.checkedDivZero a\n"
+        "  | .checkedDiv a (b + 1) => RainCore.Eval.checkedDivPos a (b + 1) (Nat.succ_pos b)\n"
+        "  | .uncheckedDiv a 0 => RainCore.Eval.uncheckedDivZero a\n"
+        "  | .uncheckedDiv a (b + 1) => RainCore.Eval.uncheckedDivPos a (b + 1) (Nat.succ_pos b)\n"
+        "  | .netRead fd => RainCore.Eval.netRead fd\n"
+        "  | .handleNet e => RainCore.Eval.handleNet e (evalExpr e) (evalExpr_sound e)\n"
+        "  | .seq e1 e2 => by\n"
+        "    have h1 := evalExpr_sound e1\n"
+        "    simp only [evalExpr]\n"
+        "    split\n"
+        "    · rename_i heq\n"
+        "      rw [heq] at h1\n"
+        "      exact RainCore.Eval.seqTrap e1 e2 h1\n"
+        "    · rename_i v heq\n"
+        "      rw [heq] at h1\n"
+        "      exact RainCore.Eval.seqOk e1 e2 v (evalExpr e2) h1 (evalExpr_sound e2)\n"
+        "\ndef fmtOut : RainCore.Outcome → String\n"
+        "  | .ok n => s!\"ok:{n}\"\n"
+        "  | .trapped => \"trapped\"\n"
+    )
+
+    with tempfile.TemporaryDirectory(prefix="rain-lean-oracle-") as tmpd:
+        td = pathlib.Path(tmpd)
+        driver = td / "oracle_driver.lean"
+        core_src = (REPO_ROOT / "formal" / "RainCore.lean").read_text()
+        driver.write_text(core_src + lean_eval_defs + "\ndef main : IO Unit := do\n" + "\n".join(cases_lean) + "\n")
+        lr = subprocess.run(
+            ["lean", "-DwarningAsError=true", "-DautoImplicit=false", "--run", str(driver)],
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        if lr.returncode != 0:
+            raise AssertionError(f"Lean oracle driver failed: {lr.stdout}\n{lr.stderr}")
+        lean_rows = [ln.strip().split("|", 1) for ln in lr.stdout.strip().splitlines() if ln.strip()]
+        if len(lean_rows) != 200:
+            raise AssertionError(f"Expected 200 Lean verdicts, got {len(lean_rows)}")
+        accepts = 0
+        rejects = 0
+        dyn_checked = 0
+        dyn_trapped = 0
+        for idx, ((verdict_s, out_s), (has_net, has_panic, _), rain_src) in enumerate(zip(lean_rows, cases_meta, cases_rain)):
+            want_ok = verdict_s == "true"
+            rp = td / f"case_{idx}.rain"
+            rp.write_text(rain_src)
+            cr = subprocess.run([str(rainc), "check", "--json", str(rp)], text=True, capture_output=True)
+            got_ok = (cr.returncode == 0) and json.loads(cr.stdout).get("ok", False)
+            if got_ok != want_ok:
+                raise AssertionError(
+                    f"Lean oracle vs rainc mismatch on case {idx}: lean={want_ok}, rainc={got_ok}\n"
+                    f"source:\n{rain_src}\nrainc out: {cr.stdout}"
+                )
+            if want_ok:
+                accepts += 1
+                if dyn_checked < 24 or (out_s == "trapped" and dyn_trapped < 8):
+                    mw = " with Panic" if has_panic else ""
+                    call_s = "print_int(probe(0, 3))"
+                    if has_net:
+                        call_s = f"handle Net with MockNet {{ {call_s} }}"
+                    run_p = td / f"run_{idx}.rain"
+                    run_p.write_text(rain_src + f"fn main() -> Int{mw} {{\n    {call_s}\n    return 0\n}}\n")
+                    rr = run_cmd([sys.executable, str(RAIN_CLI), "run", str(run_p)], env=env)
+                    if out_s == "trapped":
+                        if rr.returncode == 0:
+                            raise AssertionError(f"Lean Eval expected trap on case {idx}, got ok {rr.stdout!r}")
+                        dyn_trapped += 1
+                    else:
+                        want_val = out_s.split(":", 1)[1]
+                        if rr.returncode != 0 or rr.stdout.strip() != want_val:
+                            raise AssertionError(
+                                f"Lean Eval vs runtime mismatch on case {idx}: lean={out_s}, rc={rr.returncode}, out={rr.stdout!r}, err={rr.stderr!r}"
+                            )
+                    dyn_checked += 1
+            else:
+                rejects += 1
+    print(
+        f"PASS [v0.2d Lean 4 differential oracle] 200/200 static ({accepts} accept, {rejects} reject) + "
+        f"{dyn_checked} dynamic ({dyn_trapped} trap) runs matched kernel-proved RainCore.Eval"
+    )
 
 
 def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
@@ -918,12 +1909,22 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
             if rr.returncode != 0 or got != want:
                 raise AssertionError(f"Stage-1 compiled {rel} mismatch: rc={rr.returncode} got={got} want={want}")
 
+        pos_cmt = td / "pos_comment.rain"
+        pos_cmt.write_text("module T\n// allowed in Rain v0.2\nfn main() -> Int { return 0 }\n")
+        pcr = run_cmd([str(s1_bin), "check", str(pos_cmt)], env=env)
+        if pcr.returncode != 0 or not json.loads(pcr.stdout.strip()).get("ok"):
+            raise AssertionError(f"Stage-1 should accept '//' comment by default: {pcr.stdout}")
+        fcr1 = run_cmd([str(s1_bin), "check", "--forbid-comments", str(pos_cmt)], env=env)
+        if fcr1.returncode == 0 or json.loads(fcr1.stdout.strip()).get("code") != "R001":
+            raise AssertionError(f"Stage-1 --forbid-comments expected R001: {fcr1.stdout}")
+
         neg_cases = [
-            ("neg_comment", "module T\n// nope\nfn main() -> Int { return 0 }\n", "R001"),
             ("neg_div", "module T\nfn bad(a: Int, b: Int) -> Int { return a / b }\nfn main() -> Int { return 0 }\n", "R501"),
             ("neg_leak", "module T\nlinear struct Tx { amt: Int }\nfn bad() -> Int { let t = Tx { amt: 1 }\n return 0 }\nfn main() -> Int { return 0 }\n", "R201"),
             ("neg_branch", "module T\nlinear struct Tx { amt: Int }\nfn drop_tx(t: take Tx) -> Unit { let Tx { amt: _ } = t }\nfn bad(f: Bool) -> Int { let t = Tx { amt: 1 }\n if f { drop_tx(take t) }\n return 0 }\nfn main() -> Int { return 0 }\n", "R203"),
             ("neg_ret_type", "module T\nfn bad() -> Int { return true }\nfn main() -> Int { return 0 }\n", "R303"),
+            ("neg_double_defer", "module T\nfn bad() -> Result(Int, Int) { var xs = try list_new(Int, 4)\n defer list_free(take xs)\n defer list_free(take xs)\n return ok(0) }\nfn main() -> Int { return 0 }\n", "R205"),
+            ("neg_let_mut", "module T\nfn bad() -> Int { let x = 1\n x = 2\n return x }\nfn main() -> Int { return 0 }\n", "R302"),
         ]
         for cname, code, want_code in neg_cases:
             np = td / f"{cname}.rain"
@@ -1039,7 +2040,7 @@ def main() -> int:
     if f.returncode != 0:
         sys.stderr.write(f.stdout + f.stderr)
         return 1
-    print("PASS [formal Lean 4] 14/14 locked theorems + tamper checks")
+    print("PASS [formal Lean 4] 17/17 locked theorems + tamper checks")
 
     tla = run_cmd([sys.executable, "formal/tla/check_tla.py"])
     if tla.returncode != 0:
@@ -1054,6 +2055,8 @@ def main() -> int:
         check_multi_module_and_tests(cache_dir)
         check_ffi_security_gates(cache_dir)
         check_agent_tooling(cache_dir)
+        check_deterministic_sim(cache_dir)
+        check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)
         check_boc_multithread_tsan(cache_dir)
     finally:
@@ -1068,7 +2071,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1, PHASE 2, PHASE 3, PHASE 4 & PHASE 5 CHECKS PASSED")
+    print("\nALL PHASE 1–6 (RAIN v0.2) CHECKS PASSED")
     return 0
 
 

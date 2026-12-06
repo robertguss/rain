@@ -1,3 +1,4 @@
+import os
 import pathlib
 import shutil
 import subprocess
@@ -5,13 +6,23 @@ import sys
 
 
 ROOT = pathlib.Path(__file__).resolve().parent
-JAR = pathlib.Path("/tmp/tla2tools.jar")
 META = pathlib.Path("/tmp/rain-tla-meta")
 
 
+def resolve_jar() -> pathlib.Path:
+    env_jar = os.environ.get("TLA2TOOLS_JAR")
+    if env_jar:
+        return pathlib.Path(env_jar)
+    cache_jar = pathlib.Path.home() / ".cache" / "rain" / "tla2tools.jar"
+    if cache_jar.is_file():
+        return cache_jar
+    return pathlib.Path("/tmp/tla2tools.jar")
+
+
 def main() -> int:
-    if not JAR.is_file():
-        print(f"FAIL [TLA+ TLC] missing {JAR}", file=sys.stderr)
+    jar = resolve_jar()
+    if not jar.is_file():
+        print(f"FAIL [TLA+ TLC] missing {jar}", file=sys.stderr)
         return 1
     if META.exists():
         shutil.rmtree(META)
@@ -20,7 +31,7 @@ def main() -> int:
         "java",
         "-XX:+UseParallelGC",
         "-cp",
-        str(JAR),
+        str(jar),
         "tlc2.TLC",
         "-workers",
         "1",
@@ -39,7 +50,7 @@ def main() -> int:
     for line in res.stdout.splitlines():
         if "distinct states found" in line:
             distinct = line.strip()
-    print(f"PASS [M3.3 TLA+ TLC] RainCownRuntime verified (0 deadlocks, canonical order, balance conservation, liveness; {distinct})")
+    print(f"PASS [v0.2b-2 TLA+ TLC] RainCownRuntime verified (0 deadlocks, 0 lost wakeups, version wait-ticket, lock hierarchy, balance conservation, liveness; {distinct})")
     return 0
 
 

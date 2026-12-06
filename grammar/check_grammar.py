@@ -91,6 +91,24 @@ def main() -> int:
             print(f"FAIL reject/{p.name}: unexpectedly accepted")
         else:
             print(f"PASS reject/{p.name} ({r.stderr.strip().splitlines()[0]})")
+    inline_rejects = [
+        ("method_call_expr", "module T\nfn main() -> Int { let x = 1\n return x.foo(2) }\n"),
+        ("upper_call_expr", "module T\nfn main() -> Int { return Foo(1) }\n"),
+        ("postfix_dot_upper", "module T\nfn main() -> Int { let x = 1\n return x.Bar }\n"),
+        ("empty_module", "module Empty\n"),
+        ("try_non_call_stmt", "module T\nfn main() -> Result(Int, Int) { try -1\n return ok(0) }\n"),
+        ("bad_str_escape", "module T\nfn main() -> Int { let s = \"a\\qb\"\n return 0 }\n"),
+    ]
+    for rname, rsrc in inline_rejects:
+        rp = BUILD / f"{rname}.rain"
+        rp.write_text(rsrc)
+        r = subprocess.run([str(bin_path), str(rp)], text=True, capture_output=True)
+        if r.returncode == 0:
+            failures += 1
+            print(f"FAIL inline_reject/{rname}: unexpectedly accepted")
+        else:
+            print(f"PASS inline_reject/{rname}")
+    shutil.rmtree(BUILD, ignore_errors=True)
     return 1 if failures else 0
 
 

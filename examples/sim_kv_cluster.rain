@@ -1,0 +1,122 @@
+module SimKvCluster
+
+value struct Replica {
+    bal: Int,
+    epoch: Int
+}
+
+fn reliable_wal_checkpoint(path: read Bytes, payload: read Bytes) -> Result(Int, Int) with Files, Clock {
+    var tries = 0
+    while tries < 16 {
+        let ts = clock_now_ms()
+        if ts >= 0 {
+            let wr = file_write(read path, read payload)
+            if is_ok(wr) {
+                let rd = file_read(read path)
+                if is_ok(rd) {
+                    let got = try rd
+                    if bytes_eq(read got, read payload) {
+                        return ok(bytes_len(read got))
+                    }
+                }
+            }
+        }
+        tries = tries + 1
+    }
+    return err(1)
+}
+
+fn reliable_rpc_echo(msg: read Bytes) -> Result(Int, Int) with Net {
+    var tries = 0
+    while tries < 16 {
+        let r = net_loopback_roundtrip(read msg)
+        if is_ok(r) {
+            let got = try r
+            if bytes_eq(read got, read msg) {
+                return ok(bytes_len(read got))
+            }
+        }
+        tries = tries + 1
+    }
+    return err(2)
+}
+
+fn reliable_scratch_sum(n: Int) -> Result(Int, Int) {
+    var tries = 0
+    while tries < 16 {
+        match buf_new(128) {
+            ok(b) => {
+                var buf = b
+                defer buf_free(take buf)
+                _ = try buf_append_int(inout buf, n)
+                return ok(buf_len(read buf))
+            }
+            err(_) => {
+                tries = tries + 1
+            }
+        }
+    }
+    return err(3)
+}
+
+fn run_sim_cluster() -> Result(Int, Int) {
+    with cown a = (Replica { bal: 500, epoch: 0 }) {
+        with cown b = (Replica { bal: 500, epoch: 0 }) {
+            scope {
+                spawn [a, b] {
+                    var i = 0
+                    while i < 20 {
+                        when (inout a, inout b) {
+                            if a.bal >= 10 {
+                                a.bal -%= 10
+                                b.bal +%= 10
+                                a.epoch +%= 1
+                            }
+                        }
+                        i = i + 1
+                    }
+                }
+                spawn [b, a] {
+                    var i = 0
+                    while i < 20 {
+                        when (inout b, inout a) {
+                            if b.bal >= 7 {
+                                b.bal -%= 7
+                                a.bal +%= 7
+                                b.epoch +%= 1
+                            }
+                        }
+                        i = i + 1
+                    }
+                }
+            }
+            let total_bal = when (read a, read b) {
+                yield a.bal +% b.bal
+            }
+            var wal_n = 0
+            var rpc_n = 0
+            let wp = "/sim/cluster.wal"
+            let wd = "CKPT:1000"
+            let msg = "SYNC:OK"
+            handle Files with MockFiles {
+                handle Clock with MockClock {
+                    handle Net with MockNet {
+                        wal_n = try reliable_wal_checkpoint(read wp, read wd)
+                        rpc_n = try reliable_rpc_echo(read msg)
+                    }
+                }
+            }
+            let scratch_n = try reliable_scratch_sum(total_bal)
+            return ok(total_bal +% wal_n +% rpc_n +% scratch_n)
+        }
+    }
+}
+
+fn main() -> Int {
+    print_int(unwrap_or(run_sim_cluster(), -1))
+    return 0
+}
+
+test "deterministic sim cluster conserves balance and recovers from net/files/clock/oom/sched faults" {
+    expect_eq(try run_sim_cluster(), 1020)
+}

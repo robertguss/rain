@@ -46,13 +46,15 @@ fn account_bal(acc: read Account) -> Int {
 
 fn transfer(src: inout Account, dst: inout Account, amt: Int) -> Result(Receipt, Int) {
     let fee = try div_checked(amt, 100)
+    let new_src = try sub_checked(src.bal, amt)
+    let new_dst = try add_checked(dst.bal, amt)
     let tx = begin_tx(amt)
     if src.bal < amt {
         rollback_tx(take tx)
         return err(1)
     }
-    src = Account { id: src.id, bal: src.bal - amt }
-    dst = Account { id: dst.id, bal: dst.bal + amt }
+    src = Account { id: src.id, bal: new_src }
+    dst = Account { id: dst.id, bal: new_dst }
     let r = commit_tx(take tx, fee)
     return ok(r)
 }

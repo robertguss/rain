@@ -4,18 +4,29 @@ from typing import List, Tuple
 
 
 KEYWORDS = {
-    "module", "import", "pub", "value", "linear", "arena", "struct",
-    "extern", "fn", "test", "let", "var", "if", "else", "while",
-    "return", "try", "with", "close", "when", "handle", "scope",
-    "spawn", "read", "inout", "take", "ok", "err", "true", "false",
+    "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
+    "extern", "fn", "test", "let", "var", "if", "else", "while", "match",
+    "return", "try", "with", "close", "defer", "when", "cown", "retry", "yield",
+    "handle", "scope", "spawn", "read", "inout", "take", "ok", "err", "true", "false",
     "and", "or", "not",
 }
-BIN_OPS = {"->", "==", "!=", "<=", ">=", "=", "<", ">", "+", "*", "/", "%", "and", "or"}
-UNARY_PREV = {"", "(", "[", ",", ":", "=", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "return", "try", "and", "or", "not", "{"}
-TOP_STARTERS = {"module", "import", "pub", "value", "linear", "arena", "struct", "extern", "fn", "test"}
+BIN_OPS = {
+    "->", "=>", "==", "!=", "<=", ">=", "+%", "-%", "*%",
+    "+=", "-=", "+%=", "-%=", "<<", ">>",
+    "=", "<", ">", "+", "*", "/", "%", "&", "|", "^", "and", "or",
+}
+UNARY_PREV = {
+    "", "(", "[", ",", ":", "=", "==", "!=", "<=", ">=", "=>", "+%", "-%", "*%",
+    "+=", "-=", "+%=", "-%=", "<<", ">>",
+    "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "~", "return", "yield", "try", "and", "or", "not", "{",
+}
+TOP_STARTERS = {
+    "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
+    "extern", "fn", "test",
+}
 
 
-def tokenize_rain(src: str) -> List[Tuple[str, str]]:
+def tokenize_rain(src: str, forbid_comments: bool = False) -> List[Tuple[str, str]]:
     tokens: List[Tuple[str, str]] = []
     i = 0
     n = len(src)
@@ -31,10 +42,33 @@ def tokenize_rain(src: str) -> List[Tuple[str, str]]:
             continue
         if c == "#":
             raise ValueError("Rain forbids '#' comments")
-        if c == "/" and i + 1 < n and src[i + 1] in ("/", "*"):
-            raise ValueError("Rain forbids '//' and '/*' comments")
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            if forbid_comments:
+                raise ValueError("comments are forbidden under --forbid-comments")
+            j = i
+            while j < n and src[j] != "\n":
+                j += 1
+            raw_c = src[i + 2:j].strip()
+            norm_c = ("// " + raw_c) if raw_c else "//"
+            tokens.append(("COMMENT", norm_c))
+            i = j
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "*":
+            raise ValueError("Rain forbids '/*' block comments")
         if c == "-" and i + 1 < n and src[i + 1] == "-":
             raise ValueError("Rain forbids '--' comments")
+        if c == "'":
+            j = i + 1
+            if j < n and src[j] == "\\":
+                j += 2
+            elif j < n:
+                j += 1
+            if j >= n or src[j] != "'":
+                raise ValueError("unterminated char literal")
+            j += 1
+            tokens.append(("CHAR", src[i:j]))
+            i = j
+            continue
         if c == '"':
             j = i + 1
             while j < n:
@@ -66,12 +100,17 @@ def tokenize_rain(src: str) -> List[Tuple[str, str]]:
             tokens.append((kind, word))
             i = j
             continue
+        three = src[i:i + 3]
+        if three in ("+%=", "-%="):
+            tokens.append(("OP", three))
+            i += 3
+            continue
         two = src[i:i + 2]
-        if two in ("->", "==", "!=", "<=", ">="):
+        if two in ("->", "=>", "==", "!=", "<=", ">=", "+%", "-%", "*%", "+=", "-=", "<<", ">>"):
             tokens.append(("OP", two))
             i += 2
             continue
-        if c in "{}()[],:.=<>+-*/%":
+        if c in "{}()[],:.=<>+-*/%&|^~":
             tokens.append(("PUNCT", c))
             i += 1
             continue
@@ -89,6 +128,14 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
     for kind, val in toks:
         if kind == "NL":
             continue
+        if kind == "COMMENT":
+            if out:
+                out.append("  " + val)
+            else:
+                out.append(val)
+            prev_val = val
+            prev_kind = kind
+            continue
         if not out:
             out.append(val)
             prev_val = val
@@ -97,11 +144,11 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
         need_space = True
         if val in (")", "]", ",", ".", ":"):
             need_space = False
-        elif prev_val in ("(", "[", "."):
+        elif prev_val in ("(", "[", ".", "~"):
             need_space = False
         elif val == "(":
             need_space = (
-                prev_val in ("when", "if", "while", "return", "try", "and", "or", "not")
+                prev_val in ("when", "if", "while", "return", "yield", "try", "and", "or", "not")
                 or prev_val in BIN_OPS
                 or prev_val == "-"
             )
@@ -128,28 +175,40 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
     return "".join(out)
 
 
-def is_inline_brace(buf: List[Tuple[str, str]], depth: int) -> bool:
+def is_inline_brace(buf: List[Tuple[str, str]], depth: int, paren_depth: int) -> bool:
     if depth == 0 or not buf:
         return False
-    first = buf[0][1]
-    if first == "handle":
+    if paren_depth > 0:
+        return True
+    block_kws = ("handle", "match", "if", "else", "while", "with", "when", "scope", "spawn", "defer")
+    if any(t[1] in block_kws for t in buf):
         return False
-    last_kind, _ = buf[-1]
-    return last_kind == "UPPER"
+    if len(buf) >= 2 and buf[-2][1] == ".":
+        return False
+    last_kind, last_val = buf[-1]
+    if last_kind != "UPPER":
+        return False
+    if "_" in last_val and last_val.isupper():
+        return False
+    return True
 
 
-def decl_group(first_tok: str, second_tok: str) -> str:
+def decl_group(first_kind: str, first_tok: str, second_tok: str) -> str:
+    if first_kind == "COMMENT":
+        return "comment"
     if first_tok == "module":
         return "module"
     if first_tok == "import":
         return "import"
+    if first_tok == "const" or (first_tok == "pub" and second_tok == "const"):
+        return "const"
     if first_tok == "extern" or (first_tok == "pub" and second_tok == "extern"):
         return "extern"
     return "decl"
 
 
-def format_rain(src: str) -> str:
-    tokens = tokenize_rain(src)
+def format_rain(src: str, forbid_comments: bool = False) -> str:
+    tokens = tokenize_rain(src, forbid_comments=forbid_comments)
     lines: List[str] = []
     buf: List[Tuple[str, str]] = []
     stack: List[str] = []
@@ -163,11 +222,13 @@ def format_rain(src: str) -> str:
             return
         text = render_inline(buf)
         if len(stack) == 0:
-            t0 = buf[0][1]
+            k0, t0 = buf[0]
             t1 = buf[1][1] if len(buf) > 1 else ""
-            grp = decl_group(t0, t1)
+            grp = decl_group(k0, t0, t1)
             if lines:
-                if grp == "decl" or grp != prev_top_group:
+                if prev_top_group == "comment":
+                    pass
+                elif grp == "comment" or grp == "decl" or grp != prev_top_group:
                     lines.append("")
             prev_top_group = grp
         indent = "    " * len(stack)
@@ -194,13 +255,16 @@ def format_rain(src: str) -> str:
             i += 1
             continue
         if val == "{":
-            if inline_depth > 0 or is_inline_brace(buf, len(stack)):
+            if inline_depth > 0 or is_inline_brace(buf, len(stack), paren_depth):
                 inline_depth += 1
                 buf.append((kind, val))
                 i += 1
                 continue
-            is_struct = len(stack) == 0 and any(t[1] == "struct" for t in buf)
+            is_struct = len(stack) == 0 and any(t[1] in ("struct", "enum") for t in buf)
             buf.append((kind, val))
+            if i + 1 < n and tokens[i + 1][0] == "COMMENT":
+                buf.append(tokens[i + 1])
+                i += 1
             flush_line()
             stack.append("STRUCT" if is_struct else "BLOCK")
             i += 1
@@ -215,7 +279,8 @@ def format_rain(src: str) -> str:
             if stack:
                 stack.pop()
             nxt = tokens[i + 1][1] if i + 1 < n else ""
-            if nxt == "else" or nxt == "close":
+            nxt2 = tokens[i + 2][1] if i + 2 < n else ""
+            if nxt == "else" or nxt == "close" or (nxt == "or" and nxt2 == "when"):
                 buf.append((kind, val))
             else:
                 indent = "    " * len(stack)
@@ -224,6 +289,9 @@ def format_rain(src: str) -> str:
             continue
         if val == "," and stack and stack[-1] == "STRUCT" and paren_depth == 0 and inline_depth == 0:
             buf.append((kind, val))
+            if i + 1 < n and tokens[i + 1][0] == "COMMENT":
+                buf.append(tokens[i + 1])
+                i += 1
             flush_line()
             i += 1
             continue
@@ -234,34 +302,62 @@ def format_rain(src: str) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def format_file(path: pathlib.Path, check_only: bool = False, write_in_place: bool = False) -> Tuple[str, bool]:
+def format_file(
+    path: pathlib.Path,
+    check_only: bool = False,
+    write_in_place: bool = False,
+    forbid_comments: bool = False,
+) -> Tuple[str, bool]:
     raw = path.read_text()
-    formatted = format_rain(raw)
+    formatted = format_rain(raw, forbid_comments=forbid_comments)
     changed = formatted != raw
     if write_in_place and changed and not check_only:
         path.write_text(formatted)
     return formatted, changed
 
 
+def first_diff_line(raw: str, formatted: str) -> int:
+    rl = raw.splitlines()
+    fl = formatted.splitlines()
+    for idx in range(max(len(rl), len(fl))):
+        a = rl[idx] if idx < len(rl) else None
+        b = fl[idx] if idx < len(fl) else None
+        if a != b:
+            return idx + 1
+    return 1
+
+
 def main() -> int:
     args = sys.argv[1:]
     check_only = "--check" in args
     write_flag = "--write" in args
+    forbid_comments = "--forbid-comments" in args
     files = [a for a in args if not a.startswith("--")]
     if not files:
-        print("usage: rain format [--check] [--write] FILE", file=sys.stderr)
+        print("usage: rain format [--check] [--write] [--forbid-comments] FILE...", file=sys.stderr)
         return 2
-    p = pathlib.Path(files[0])
-    try:
-        formatted, changed = format_file(p, check_only=check_only, write_in_place=write_flag)
-    except ValueError as exc:
-        print(f"format error: {exc}", file=sys.stderr)
-        return 1
-    if check_only:
-        return 1 if changed else 0
-    if not write_flag:
-        sys.stdout.write(formatted)
-    return 0
+    rc = 0
+    for f in files:
+        p = pathlib.Path(f)
+        try:
+            raw = p.read_text()
+            formatted, changed = format_file(
+                p, check_only=check_only, write_in_place=write_flag, forbid_comments=forbid_comments
+            )
+        except ValueError as exc:
+            print(f"format error in {p}: {exc}", file=sys.stderr)
+            return 1
+        if check_only:
+            if changed:
+                dl = first_diff_line(raw, formatted)
+                print(
+                    f"{p}:{dl}: needs formatting (run 'rain format --write {p}')",
+                    file=sys.stderr,
+                )
+                rc = 1
+        elif not write_flag:
+            sys.stdout.write(formatted)
+    return rc
 
 
 if __name__ == "__main__":

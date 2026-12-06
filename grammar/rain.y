@@ -8,21 +8,27 @@ void yyerror(const char *s);
 %expect 0
 
 %token KW_MODULE KW_IMPORT KW_PUB KW_VALUE KW_LINEAR KW_ARENA
-%token KW_STRUCT KW_ENUM KW_EXTERN KW_FN KW_TEST KW_LET KW_VAR
-%token KW_IF KW_ELSE KW_WHILE KW_RETURN KW_TRY KW_WITH KW_CLOSE
-%token KW_WHEN KW_HANDLE KW_SCOPE KW_SPAWN
+%token KW_STRUCT KW_ENUM KW_CONST KW_EXTERN KW_FN KW_TEST KW_LET KW_VAR
+%token KW_IF KW_ELSE KW_WHILE KW_MATCH KW_RETURN KW_TRY KW_WITH KW_CLOSE KW_DEFER
+%token KW_WHEN KW_COWN KW_RETRY KW_YIELD KW_HANDLE KW_SCOPE KW_SPAWN
 %token KW_READ KW_INOUT KW_TAKE KW_OK KW_ERR KW_TRUE KW_FALSE
 %token KW_AND KW_OR KW_NOT
-%token UPPER_IDENT LOWER_IDENT INT_LIT STR_LIT
-%token ARROW EQEQ BANGEQ LE GE UNDERSCORE
+%token UPPER_IDENT LOWER_IDENT INT_LIT CHAR_LIT STR_LIT
+%token ARROW FAT_ARROW EQEQ BANGEQ LE GE UNDERSCORE
+%token PLUS_WRAP MINUS_WRAP STAR_WRAP
+%token PLUSEQ MINUSEQ PLUS_WRAP_EQ MINUS_WRAP_EQ SHL SHR
 %token ILLEGAL
 
 %left KW_OR
 %left KW_AND
 %nonassoc EQEQ BANGEQ '<' '>' LE GE
-%left '+' '-'
-%left '*' '/' '%'
-%right KW_NOT UNARY_MINUS KW_TRY
+%left '|'
+%left '^'
+%left '&'
+%left SHL SHR
+%left '+' '-' PLUS_WRAP MINUS_WRAP
+%left '*' '/' '%' STAR_WRAP
+%right KW_NOT UNARY_MINUS '~' KW_TRY
 
 %%
 
@@ -48,9 +54,15 @@ decl_list
 decl
     : opt_pub struct_decl
     | opt_pub enum_decl
+    | opt_pub const_decl
     | opt_pub fn_decl
-    | KW_EXTERN fn_sig
+    | opt_pub KW_EXTERN fn_sig
     | test_decl
+    ;
+
+const_decl
+    : KW_CONST UPPER_IDENT ':' type_expr '=' expr
+    | KW_CONST LOWER_IDENT ':' type_expr '=' expr
     ;
 
 test_decl
@@ -181,23 +193,106 @@ stmt_list
     ;
 
 stmt
-    : KW_LET LOWER_IDENT '=' expr
+    : KW_LET LOWER_IDENT '=' rhs_expr
     | KW_LET UPPER_IDENT '{' opt_field_bind_list '}' '=' expr
-    | KW_VAR LOWER_IDENT '=' expr
+    | KW_VAR LOWER_IDENT '=' rhs_expr
     | UNDERSCORE '=' expr
-    | LOWER_IDENT '=' expr
-    | KW_RETURN expr
+    | lvalue assign_op rhs_expr
+    | KW_RETURN rhs_expr
+    | KW_RETRY
+    | KW_YIELD expr
     | if_stmt
     | KW_WHILE cond_expr block
+    | KW_MATCH cond_expr '{' match_arm_list '}'
+    | KW_WITH KW_COWN LOWER_IDENT '=' cond_expr block opt_cown_close
     | KW_WITH opt_var LOWER_IDENT '=' cond_expr block KW_CLOSE LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | KW_WITH opt_var LOWER_IDENT '=' cond_expr block KW_CLOSE UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
-    | KW_WHEN '(' ident_list ')' block
+    | KW_DEFER LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
+    | KW_DEFER UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
+    | when_chain
     | KW_HANDLE UPPER_IDENT KW_WITH UPPER_IDENT block
     | KW_SCOPE '{' spawn_list '}'
     | LOWER_IDENT '(' opt_call_args ')'
     | KW_TRY LOWER_IDENT '(' opt_call_args ')'
     | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
     | KW_TRY UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
+    ;
+
+rhs_expr
+    : expr
+    | when_chain
+    ;
+
+opt_cown_close
+    :
+    | KW_CLOSE LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
+    | KW_CLOSE UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
+    ;
+
+when_chain
+    : when_clause
+    | when_chain KW_OR when_clause
+    ;
+
+when_clause
+    : KW_WHEN '(' when_item_list ')' block
+    ;
+
+when_item_list
+    : when_item
+    | when_item_list ',' when_item
+    ;
+
+when_item
+    : LOWER_IDENT
+    | KW_READ LOWER_IDENT
+    | KW_INOUT LOWER_IDENT
+    ;
+
+lvalue
+    : LOWER_IDENT
+    | lvalue '.' LOWER_IDENT
+    | lvalue '[' expr ']'
+    ;
+
+assign_op
+    : '='
+    | PLUSEQ
+    | MINUSEQ
+    | PLUS_WRAP_EQ
+    | MINUS_WRAP_EQ
+    ;
+
+match_arm_list
+    : match_arm
+    | match_arm_list match_arm
+    ;
+
+match_arm
+    : match_pat FAT_ARROW block
+    ;
+
+match_pat
+    : UPPER_IDENT '.' UPPER_IDENT
+    | UPPER_IDENT '.' UPPER_IDENT '(' pat_bind_list ')'
+    | KW_OK '(' pat_bind ')'
+    | KW_ERR '(' pat_bind ')'
+    | INT_LIT
+    | '-' INT_LIT
+    | CHAR_LIT
+    | KW_TRUE
+    | KW_FALSE
+    | UNDERSCORE
+    ;
+
+pat_bind_list
+    : pat_bind
+    | pat_bind_list ',' pat_bind
+    ;
+
+pat_bind
+    : LOWER_IDENT
+    | UNDERSCORE
     ;
 
 opt_var
@@ -209,11 +304,6 @@ if_stmt
     : KW_IF cond_expr block
     | KW_IF cond_expr block KW_ELSE block
     | KW_IF cond_expr block KW_ELSE if_stmt
-    ;
-
-ident_list
-    : LOWER_IDENT
-    | ident_list ',' LOWER_IDENT
     ;
 
 spawn_list
@@ -245,34 +335,53 @@ expr
     | expr '>' expr
     | expr LE expr
     | expr GE expr
+    | expr '|' expr
+    | expr '^' expr
+    | expr '&' expr
+    | expr SHL expr
+    | expr SHR expr
     | expr '+' expr
     | expr '-' expr
+    | expr PLUS_WRAP expr
+    | expr MINUS_WRAP expr
     | expr '*' expr
+    | expr STAR_WRAP expr
     | expr '/' expr
     | expr '%' expr
     | KW_NOT expr
+    | '~' expr
     | '-' expr %prec UNARY_MINUS
     | postfix_expr
     ;
 
 postfix_expr
+    : non_upper_postfix
+    | UPPER_IDENT
+    ;
+
+non_upper_postfix
     : primary_expr
-    | postfix_expr '.' LOWER_IDENT
-    | postfix_expr '.' LOWER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '{' opt_field_init_list '}'
+    | UPPER_IDENT '.' UPPER_IDENT
+    | UPPER_IDENT '.' UPPER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '.' LOWER_IDENT
+    | UPPER_IDENT '[' expr ']'
+    | non_upper_postfix '.' LOWER_IDENT
+    | non_upper_postfix '[' expr ']'
     ;
 
 primary_expr
     : INT_LIT
+    | CHAR_LIT
     | STR_LIT
     | KW_TRUE
     | KW_FALSE
     | LOWER_IDENT
     | LOWER_IDENT '(' opt_call_args ')'
-    | UPPER_IDENT '{' opt_field_init_list '}'
-    | UPPER_IDENT '(' opt_call_args ')'
-    | UPPER_IDENT
     | KW_OK '(' expr ')'
     | KW_ERR '(' expr ')'
+    | '(' ')'
     | '(' expr ')'
     ;
 
@@ -286,33 +395,52 @@ cond_expr
     | cond_expr '>' cond_expr
     | cond_expr LE cond_expr
     | cond_expr GE cond_expr
+    | cond_expr '|' cond_expr
+    | cond_expr '^' cond_expr
+    | cond_expr '&' cond_expr
+    | cond_expr SHL cond_expr
+    | cond_expr SHR cond_expr
     | cond_expr '+' cond_expr
     | cond_expr '-' cond_expr
+    | cond_expr PLUS_WRAP cond_expr
+    | cond_expr MINUS_WRAP cond_expr
     | cond_expr '*' cond_expr
+    | cond_expr STAR_WRAP cond_expr
     | cond_expr '/' cond_expr
     | cond_expr '%' cond_expr
     | KW_NOT cond_expr
+    | '~' cond_expr
     | '-' cond_expr %prec UNARY_MINUS
     | cond_postfix
     ;
 
 cond_postfix
+    : cond_non_upper_postfix
+    | UPPER_IDENT
+    ;
+
+cond_non_upper_postfix
     : cond_primary
-    | cond_postfix '.' LOWER_IDENT
-    | cond_postfix '.' LOWER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '.' UPPER_IDENT
+    | UPPER_IDENT '.' UPPER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '.' LOWER_IDENT
+    | UPPER_IDENT '[' expr ']'
+    | cond_non_upper_postfix '.' LOWER_IDENT
+    | cond_non_upper_postfix '[' expr ']'
     ;
 
 cond_primary
     : INT_LIT
+    | CHAR_LIT
     | STR_LIT
     | KW_TRUE
     | KW_FALSE
     | LOWER_IDENT
     | LOWER_IDENT '(' opt_call_args ')'
-    | UPPER_IDENT '(' opt_call_args ')'
-    | UPPER_IDENT
     | KW_OK '(' expr ')'
     | KW_ERR '(' expr ')'
+    | '(' ')'
     | '(' expr ')'
     ;
 

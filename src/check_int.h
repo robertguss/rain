@@ -8,13 +8,18 @@ typedef struct {
     TypeRef *type_ref;
     uint32_t scope_depth;
     char owner_region_param[RAIN_IDENT_LEN_MAX];
-    char borrows_owner[RAIN_IDENT_LEN_MAX];
+    char borrows_owners[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t borrows_owner_count;
     bool is_mut;
     bool is_linear;
     bool is_free;
     bool is_ptr_view;
     bool is_arena_handle;
     bool is_managed;
+    bool managed_by_arena_free;
+    bool arena_removed;
+    bool arena_infallible;
+    bool is_when_cown;
     ParamMode param_mode;
     bool is_param;
     bool moved;
@@ -24,16 +29,38 @@ typedef struct {
 typedef struct {
     VarBind items[RAIN_ENV_COUNT_MAX];
     uint32_t count;
+    char cown_neq_a[32][RAIN_IDENT_LEN_MAX];
+    char cown_neq_b[32][RAIN_IDENT_LEN_MAX];
+    uint32_t cown_neq_count;
 } Env;
 
 typedef struct {
+    Stmt *const *stmts;
+    uint32_t count;
+    uint32_t next_idx;
+    uint32_t scope_depth;
+    const Expr *loop_cond;
+} BlockSlice;
+
+typedef struct {
     RainArena *arena;
+    RainArena env_arena;
     Program *prog;
     DiagList *dl;
     uint32_t when_depth;
     uint32_t when_min_scope;
+    bool when_mutated;
+    bool when_saw_retry;
+    bool in_when_expr;
+    TypeRef *when_yield_type;
+    uint32_t when_base_env;
     uint32_t spawn_depth;
     uint32_t spawn_min_scope;
+    uint32_t pending_linear_temps;
+    uint32_t managed_depth;
+    BlockSlice block_stack[RAIN_AST_DEPTH_MAX];
+    uint32_t block_depth;
+    const Stmt *cur_stmt;
 } Checker;
 
 extern TypeRef TY_INT;
@@ -47,12 +74,41 @@ extern TypeRef TY_RES_INT;
 extern TypeRef TY_RES_UNIT;
 
 VarBind *env_find(Env *env, const char *name);
+void env_push(Checker *ck, Env *env, VarBind bind, uint32_t line);
+Env *env_clone(Checker *ck, const Env *src);
+VarBind make_local_bind(const Program *prog, const Env *env, const char *name,
+                        TypeRef *ty, bool is_mut, bool is_managed, uint32_t scope_depth);
+void resolve_borrow_owners(const Program *prog, const Env *env, const TypeRef *ty,
+                           char out[][RAIN_IDENT_LEN_MAX], uint32_t *out_count);
+void add_borrow_owner(char out[][RAIN_IDENT_LEN_MAX], uint32_t *out_count, const char *owner);
+void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
+                      bool is_take, bool is_reassign, uint32_t line, uint32_t col);
+void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,
+                           uint32_t line, const char *ctx);
+bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
+                               uint32_t effs, bool *out_missing_net);
+const char *expr_root_var(const Expr *expr);
 void owner_region_for_var(const VarBind *bind, char out[RAIN_IDENT_LEN_MAX]);
 TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                     uint32_t effs, ParamMode expect_mode);
+bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,
+                 TypeRef *ret_ty, uint32_t effs, uint32_t scope_depth);
 bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                         uint32_t effs, TypeRef **out_type);
 bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                             uint32_t effs, TypeRef **out_type);
+void check_consts(Checker *ck);
+TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs);
+bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                      uint32_t effs, uint32_t scope_depth);
+void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t scope_depth);
+void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs);
+bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                          uint32_t effs, uint32_t scope_depth);
+TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *out_has_retry,
+                          bool is_expr, Env *env, TypeRef *ret_ty,
+                          uint32_t effs, uint32_t scope_depth, uint32_t line, uint32_t col);
+bool check_stmt_retry(Checker *ck, Stmt *st, Env *env);
+bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs);
 
 #endif
