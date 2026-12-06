@@ -2,32 +2,103 @@
 
 **An agent-first, formally verified native systems programming language — designed, spiked, and built in the open from day one.**
 
-> **Status: Phase 4 Complete — Ready for Phase 5.**
-> Phase 0's empirical spikes ([`spikes/`](spikes/README.md)), Phase 1's foundation, Phase 2's regions/arenas/multi-module interface-hash cache, Phase 3's native concurrency runtime (`Cown`/`when`, structured `scope`/`spawn`, TLA+ TLC + 14 locked Lean 4 theorems), and Phase 4's zero-ambient OS capabilities, SHA-256-pinned C-ABI FFI, and agent tooling (`rain format`, `rain diff`, `rain mcp`) are live and verified by [`tests/run_all.py`](tests/run_all.py).
-
-## Quickstart & Verification
-
-```bash
-python3 tests/run_all.py
-python3 tools/rain.py run examples/os_capabilities.rain
-python3 tools/rain.py run examples/ffi_demo/app.rain
-python3 tools/rain.py run examples/boc_parallel.rain
-python3 tools/rain.py test --json examples/os_capabilities.rain
-python3 tools/rain.py format --check examples/fibonacci.rain
-python3 tools/rain.py diff --json examples/fibonacci.rain examples/panic_free_math.rain
-python3 tools/rain.py mcp
-```
-
-All build artifacts live exclusively in `~/.cache/rain` (or `$RAIN_CACHE_DIR`) under a strict LRU cap — **0 bytes** are ever written into the repository.
+> **Status: Phases 0–4 Complete — Entering Phase 5 (Real-World Systems Workloads & Stage-1 Self-Hosting).**
+> Every architectural pillar in [`docs/CHARTER.md`](docs/CHARTER.md) is implemented in a zero-dependency C17 Stage-0 compiler (`src/`), backed by a conflict-free Bison IELR(1) grammar, 14 locked Lean `v4.36.0` soundness theorems, an exhaustive TLA+ TLC concurrency model, zero-ambient OS capabilities, SHA-256-pinned C-ABI FFI, and agent-first tooling (`rain format`, `rain diff`, `rain mcp`).
 
 ---
 
-## Core Architecture (Validated in Phase 0, Locked in Phase 1)
+## Why Rain
 
-- **Memory & Views without `'a` lifetime soup:** Flat `read`/`inout`/`take` mutable value semantics + opt-in call-site-inferred lexical regions separating interior pointer views (`Slice(r)`) from arena handles (`Handle(T, r)`) + strict linear resources (`with [var] x = ... close close_fn(take x)` and exhaustive `let Name { ... } = x` destructuring).
-- **Safe, Uncolored Concurrency:** Deadlock-free Behaviour-Oriented Concurrency (`Cown(T)` + `when`), structured `scope { spawn ... }` fork-join parallelism, and zero-coloring lexical effects (`with Net, Alloc, Panic` — omitting `Panic` statically proves panic-freedom).
-- **Sub-Second Builds & Zero Repo Disk Bloat:** Clean C17 emission (`clang -O0` dev / `-O3 -flto=thin` release) behind one global content-addressed LRU cache (`~/.cache/rain`) with interface-hash cutoff — **0 bytes** of `target/` artifacts in project repositories and release speed matching `rustc --release`.
-- **Formally Verified Foundations:** Unambiguous Bison IELR(1) grammar (`%expect 0`, 0 shift/reduce and 0 reduce/reduce conflicts), zero-`sorry` Lean `v4.36.0` soundness proofs protected by anti-cheating `KernelCheck` baseline locks, and exhaustive TLA+ TLC scheduler models.
+- **Memory safety without `'a` lifetime soup:** Flat call-site parameter modes (`read`, `inout`, `take`), call-site-inferred lexical regions separating interior pointer views (`Slice(r)`) from generation-safe arena handles (`Handle(T, r)`), and strict linear resources (`linear struct`, `with [var] x = ... close ...`, exhaustive `let Name { ... } = x` destructuring).
+- **Safe, uncolored concurrency:** Deadlock-free Behaviour-Oriented Concurrency (`Cown(T)` + `when (a, b)`) with canonical address-ordered locking, structured `scope { spawn [reads, var writes] { ... } }` fork-join parallelism with compile-time sibling race rejection (`R604`), and lexical effect handlers (`Net`, `Files`, `Clock`, `Env`, `Stdio`, `Ffi`, `Panic`) with zero `async`/`await` coloring.
+- **Zero ambient authority & audited C-ABI FFI:** Every OS capability and native C call requires an explicit effect or lexical `handle` (`R501`). C-ABI `extern fn ... with Ffi` forbids linear/region-borrowed types from crossing the boundary (`R502`) and requires a SHA-256-pinned `rain.ffi.json` manifest with an explicit symbol allowlist verified before static archiving and linking.
+- **Sub-second builds & 0 bytes of repo build bloat:** Clean C17 emission (`clang -O0` dev / `-O3 -flto=thin` release) behind a single global content-addressed LRU cache (`~/.cache/rain` or `$RAIN_CACHE_DIR`) with per-module interface-hash cutoff — no `target/` directory, no `build.rs`, no proc macros.
+- **Built for AI agents and human auditors:** Unambiguous Bison IELR(1) grammar (`%expect 0`), structured `--json` diagnostics with exact lines and concrete `fix_hint`s, canonical zero-comment `rain format`, semantic capability-escalation `rain diff`, and a zero-dependency stdio JSON-RPC 2.0 `rain mcp` server.
+
+---
+
+## A Taste of Rain
+
+```rain
+module Demo
+
+fn run_audit(path: read Bytes, payload: read Bytes) -> Result(Int, Int) with Files, Net {
+    let written = try file_write(read path, read payload)
+    let echoed = try tcp_echo_roundtrip(read payload)
+    return ok(written + bytes_len(read echoed))
+}
+
+test "hermetic offline test with zero OS side effects" {
+    let p = "/virtual/audit.log"
+    let msg = "audit-ok"
+    handle Files with MockFiles {
+        handle Net with MockNet {
+            expect_eq(try run_audit(read p, read msg), 16)
+        }
+    }
+}
+```
+
+---
+
+## Quickstart & CLI Reference
+
+Run the entire end-to-end verification suite (grammar, Lean 4 + tamper checks, TLA+ TLC, ASan/UBSan + TSan, all native examples, FFI tamper checks, `rain format`/`diff`/`mcp`, TigerStyle lint, zero-comment & zero-bloat audits):
+
+```bash
+python3 tests/run_all.py
+```
+
+### CLI Commands (`tools/rain.py`)
+
+| Command | Purpose |
+| --- | --- |
+| `python3 tools/rain.py check [--json] [--sanitize] FILE` | Type-, borrow-, region-, linear-, concurrency-, and effect-check a module |
+| `python3 tools/rain.py build [--release] [--sanitize] [--ffi MANIFEST] FILE [-o OUT]` | Compile multi-module project + verified FFI archives in global LRU cache |
+| `python3 tools/rain.py run [--release] [--sanitize] [--ffi MANIFEST] FILE` | Build and execute native binary (`-O0` dev or `-O3 -flto=thin` release) |
+| `python3 tools/rain.py test [--json] [--sanitize] FILE` | Run inline `test "..." { ... }` blocks with structured JSON reporting |
+| `python3 tools/rain.py format [--check] [--write] FILE` | Canonical zero-comment formatter (idempotent, rejects comments) |
+| `python3 tools/rain.py diff [--json] OLD.rain NEW.rain` | Semantic breaking-API, effect-escalation, and FFI surface audit |
+| `python3 tools/rain.py mcp` | Start zero-dependency stdio JSON-RPC 2.0 MCP server (`rain_check`, `rain_test`, `rain_diff`, `rain_format`) |
+
+### Try the Examples
+
+```bash
+python3 tools/rain.py run examples/os_capabilities.rain
+python3 tools/rain.py run examples/ffi_demo/app.rain
+python3 tools/rain.py run examples/boc_parallel.rain
+python3 tools/rain.py run examples/multi_module/app.rain
+python3 tools/rain.py run --release examples/arena_graph.rain
+python3 tools/rain.py test --json examples/os_capabilities.rain
+```
+
+All build caches, `.raini` interfaces, `.o` objects, static `.a` FFI archives, and executables live exclusively in `~/.cache/rain` (or `$RAIN_CACHE_DIR`) under a strict LRU byte cap — **0 bytes** are ever written into the repository.
+
+---
+
+## Verification Gate Summary (Current `main`)
+
+| Gate | Tool / Suite | Verified Result |
+| --- | --- | --- |
+| Unambiguous Grammar | GNU Bison 3.8+ IELR(1) (`grammar/check_grammar.py`) | `0` shift/reduce, `0` reduce/reduce conflicts; all fixtures & 13 examples pass |
+| Mechanized Soundness | Lean `v4.36.0` + `formal/kernel_check.py --test-tamper` | `14/14` locked theorems, `0 sorry`, constructive/`propext` axioms, tamper rejection verified |
+| Runtime Concurrency Model | TLA+ TLC (`formal/tla/RainCownRuntime.tla`) | `64` states generated, `42` distinct, `0` deadlocks, canonical order + conservation + liveness |
+| Native Execution | Apple Clang C17 (`dev+ASan/UBSan` & `-O3 -flto=thin`) | `11/11` runnable programs + `10/10` inline tests pass cleanly |
+| Concurrency Sanitizers | ThreadSanitizer + ASan/UBSan | 8-thread 96,000-transfer BoC + 4-thread pure-Rain `scope`/`spawn`: `0` races, `0` deadlocks |
+| Safety & Security Matrix | `tests/run_all.py` | `65/65` positive/negative JSON diagnostics, FFI SHA-256 tamper/allowlist/manifest gates, interface-hash cache cutoff |
+| Agent Tooling | `rain format`, `rain diff`, `rain mcp` | 13/13 examples idempotent, semantic escalation diff verified, 4 live JSON-RPC MCP tools verified |
+| Engineering Hygiene | Rain TigerStyle (`docs/STYLE.md`) | `150` C functions all `<= 70` lines, all lines `<= 100` cols, `194` assertions, `0` comments, `0` bytes repo bloat |
+
+---
+
+## Roadmap Progress
+
+- [x] **Phase 0** — Empirical Spike Lab ([`spikes/README.md`](spikes/README.md))
+- [x] **Phase 1** — Unambiguous Bison LR(1) Grammar, Hardened Lean 4 Core & Stage-0 C17 Vertical Slice
+- [x] **Phase 2** — Rain TigerStyle, Inferred Regions, `Slice(r)`, Generation-Safe `Arena(T)`/`Handle(T, r)`, Multi-Module Interface-Hash Cache & Inline Tests
+- [x] **Phase 3** — Native `Cown(T)`/`when` & Structured `scope`/`spawn` Runtime, Lexical `Net` Handlers, Synced TLA+ TLC & Lean Linearizability
+- [x] **Phase 4** — Zero-Ambient OS Capabilities + Mocks, Audited SHA-256-Pinned C-ABI FFI, `rain format`, `rain diff`, and `rain mcp`
+- [ ] **Phase 5 *(Active)*** — Real-World Systems Workloads (Concurrent Sharded KV Engine & HTTP/1.1 TCP Server) → Minimal Systems Primitives → Stage-1 Self-Hosted Compiler Bootstrap Parity
 
 ---
 
@@ -35,14 +106,13 @@ All build artifacts live exclusively in `~/.cache/rain` (or `$RAIN_CACHE_DIR`) u
 
 - **[`docs/CHARTER.md`](docs/CHARTER.md)** — Governing constitution and the six locked architectural decisions.
 - **[`docs/ROADMAP.md`](docs/ROADMAP.md)** — Ordered Phases 0–5 with concrete deliverables and exit gates.
-- **[`docs/REFERENCE.md`](docs/REFERENCE.md)** — Rain v0.1 syntax, type taxonomy, region/linearity/concurrency rules, and diagnostic contract.
+- **[`docs/REFERENCE.md`](docs/REFERENCE.md)** — Rain v0.1 syntax, type taxonomy, region/linearity/concurrency/capability/FFI rules, and `--json` diagnostic contract.
 - **[`docs/STYLE.md`](docs/STYLE.md)** — Rain TigerStyle engineering, assertion, arena, and function-cap rules.
 - **[`docs/research/`](docs/research/)** — Cited 2024–2026 research archive (memory safety, concurrency/effects, fast compilation/caching, and `formal-papers`/`CSLib`).
-- **[`docs/decisions/000-mission-and-spike-plan.md`](docs/decisions/000-mission-and-spike-plan.md)** — Original Phase 0 decision record and alternatives evaluated.
 - **[`spikes/README.md`](spikes/README.md)** — Complete public Phase 0 empirical spike lab (all 4 spikes verified and reproducible).
-- **[`grammar/`](grammar/)** — GNU Bison 3.8+ IELR(1) conflict-free grammar and acceptance/rejection fixtures (Phase 1 M1.1).
-- **[`formal/`](formal/)** — Hardened Lean 4 core (14 locked theorems: regions, `TombstoneCell` separation algebra, `ReductionSystem` preservation/progress, computable oracle, canonical lock-order acyclicity, linearizability, BoC deadlock-freedom) + `KernelCheck` anti-cheating audit + synced TLA+ TLC runtime spec ([`formal/tla/`](formal/tla/)).
-- **[`src/`](src/)** + **[`tools/`](tools/)** — Zero-dependency C17 Stage-0 `rainc` compiler (Rain TigerStyle) + per-module interface-hash LRU cache, SHA-256-pinned FFI linker, `rain test --json`, `rain format`, semantic `rain diff`, and `rain mcp` stdio JSON-RPC server.
+- **[`grammar/`](grammar/)** — GNU Bison 3.8+ IELR(1) conflict-free grammar and acceptance/rejection fixtures.
+- **[`formal/`](formal/)** — Hardened Lean 4 core (14 locked theorems) + `KernelCheck` anti-cheating audit + synced TLA+ TLC runtime spec ([`formal/tla/`](formal/tla/)).
+- **[`src/`](src/)** + **[`tools/`](tools/)** — Zero-dependency C17 Stage-0 `rainc` compiler + global LRU cache, FFI manifest verifier, `rain format`, `rain diff`, and `rain mcp`.
 - **[`examples/`](examples/)** — Native runnable Rain programs (`fibonacci.rain`, `linear_ledger.rain`, `panic_free_math.rain`, `http_slice.rain`, `arena_graph.rain`, `boc_bank.rain`, `boc_parallel.rain`, `net_effects.rain`, `os_capabilities.rain`, 3-module `multi_module/`, and SHA-256-pinned C-ABI `ffi_demo/`).
-- **[`tests/run_all.py`](tests/run_all.py)** — End-to-end verification suite (grammar, 14 Lean theorems + tamper checks, TLA+ TLC, ASan/UBSan + TSan native execution, 11 dev/ThinLTO release examples, 65 safety/JSON cases, 10 inline tests, interface-hash cache cutoff, FFI SHA-256 tamper & allowlist gates, `rain format`/`diff`/`mcp` live JSON-RPC verification, LRU eviction, Rain TigerStyle lint, zero-comment & zero-bloat audits).
-- **[`AGENTS.md`](AGENTS.md)** — Working rules and verification bar for AI agents contributing to Rain.
+- **[`tests/run_all.py`](tests/run_all.py)** — End-to-end verification suite enforcing every functional, formal, security, and hygiene gate.
+- **[`AGENTS.md`](AGENTS.md)** — Working guidelines and verification bar for AI agents collaborating on Rain.
