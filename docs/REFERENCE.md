@@ -78,7 +78,17 @@ fn parse_request[r](buf: read[r] Bytes) -> Result(RequestView(r), Int) {
   - `Arena(T)` & `Handle(T, r)`: `arena_new(T, cap)`, `arena_free(take a)`, `arena_len`, `arena_push`, `arena_get`, `arena_set`, `arena_remove`, `handle_id`.
   - `Cown(T)` & `when`: `cown_new(val)`, `cown_id(c)`, canonical ascending lock order in `when (a, b) { ... }` (`R601` invalid capture, `R602` non-cown / region-or-linear payload, `R603` duplicate cown, `R605` return/try inside when).
   - Structured `scope { spawn [snap, var out] { ... } }`: fork-join OS threads inheriting active lexical effect handlers, rejecting sibling mutable races and unlisted captures (`R604`).
-  - Lexical `Net` effect (`with Net`): `net_handler_kind()`, `net_loopback_roundtrip(read payload)` dispatched without async coloring under `handle Net with Blocking`, `handle Net with IoUring` (`kqueue` on macOS), or `handle Net with MockNet`.
+  - Lexical OS Capabilities (`with Net, Files, Clock, Env, Stdio`): zero ambient authority; every OS builtin requires its effect or lexical `handle` block (otherwise `R501`):
+    - `Net`: `net_handler_kind()`, `net_loopback_roundtrip(read payload)`, `tcp_echo_roundtrip(read payload)` under `Blocking`, `IoUring` (`kqueue` on macOS), or `MockNet`.
+    - `Files`: `file_write(read path, read data)`, `file_read(read path)` under `OsFiles` or `MockFiles`.
+    - `Clock`: `clock_now_ms()`, `clock_tick(delta_ms)` under `OsClock` (`CLOCK_MONOTONIC`) or `MockClock`.
+    - `Env`: `env_get(read key)`, `env_mock_set(read key, read val)` under `OsEnv` (`getenv`) or `MockEnv`.
+    - `Stdio`: `stdio_write(read msg)`, `stdio_mock_len()` under `OsStdio` or `MockStdio`.
+  - Audited C-ABI FFI (`with Ffi`): `extern fn c_sym(...) -> Ret with Ffi` links directly against unmangled C-ABI symbols verified against a SHA-256-pinned `rain.ffi.json` manifest (with explicit symbol allowlist and static `.a` caching in `$RAIN_CACHE_DIR`). Parameters are restricted to `Int`, `Bool`, `Unit`, and `read Bytes` (lowered to `(const uint8_t *, uint32_t)`), and returns to `Int`, `Bool`, `Unit`; linear and region-borrowed types are statically rejected at the boundary (`R502`).
+- Agent-First CLI Tooling (`tools/rain.py`):
+  - `rain format [--check] [--write] FILE` — canonical zero-comment formatter (rejects comments, idempotent).
+  - `rain diff [--json] OLD.rain NEW.rain` — semantic capability/effect escalation, FFI surface, and breaking public-API delta audit.
+  - `rain mcp` — zero-dependency stdio JSON-RPC 2.0 MCP server exposing `rain_check`, `rain_test`, `rain_diff`, and `rain_format`.
 - Multi-module visibility & inline tests:
   - `import ModuleName` resolves `module_name.rain` (or `modulename.rain`) in the project directory; exported `pub fn`s are called qualified (`ModuleName.fn(...)`, `close ModuleName.fn(take x)`).
   - Private functions cannot be called cross-module (`R402`), and `pub linear struct`s cannot be constructed or destructured outside their defining module (`R403`).

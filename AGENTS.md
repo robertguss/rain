@@ -2,7 +2,7 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Phase 4 — Audited C-ABI FFI, Capabilities & Agent Tooling
+## Current Phase: Phase 4 Complete — Ready for Phase 5 (Real-World Workloads & Stage-1 Self-Hosting)
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Locked architectural pillars and non-goals.
