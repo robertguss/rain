@@ -13,6 +13,10 @@ typedef struct {
     char cowns[RAIN_COWN_TYPE_MAX][128];
     const TypeRef *cown_types[RAIN_COWN_TYPE_MAX];
     uint32_t cown_count;
+    bool s_done[RAIN_DECL_COUNT_MAX];
+    bool e_done[RAIN_DECL_COUNT_MAX];
+    const Program *prog;
+    DiagList *dl;
     FILE *out;
 } TypeCollector;
 
@@ -106,6 +110,8 @@ void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, 
     }
 }
 
+static void emit_val_type_ready(TypeCollector *tc, const TypeRef *ty, uint32_t depth);
+
 static void record_arena_elem(TypeCollector *tc, const char *elem_name) {
     assert(tc != NULL);
     assert(elem_name != NULL);
@@ -114,7 +120,10 @@ static void record_arena_elem(TypeCollector *tc, const char *elem_name) {
             return;
         }
     }
-    assert(tc->arena_count < RAIN_ARENA_TYPE_MAX);
+    if (tc->arena_count >= RAIN_ARENA_TYPE_MAX) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many Arena element types", "keep <= 64");
+        return;
+    }
     strncpy(tc->arenas[tc->arena_count], elem_name, RAIN_IDENT_LEN_MAX - 1u);
     tc->arena_count += 1u;
 }
@@ -123,6 +132,8 @@ static void emit_result_typedef(TypeCollector *tc, const TypeRef *ty) {
     if (ty == NULL || strcmp(ty->name, "Result") != 0 || ty->arg0 == NULL || ty->arg1 == NULL) {
         return;
     }
+    emit_val_type_ready(tc, ty->arg0, 0u);
+    emit_val_type_ready(tc, ty->arg1, 0u);
     char rname[128];
     c_type_name(ty, rname);
     for (uint32_t i = 0u; i < tc->result_count; i++) {
@@ -130,7 +141,10 @@ static void emit_result_typedef(TypeCollector *tc, const TypeRef *ty) {
             return;
         }
     }
-    assert(tc->result_count < RAIN_RESULT_TYPE_MAX);
+    if (tc->result_count >= RAIN_RESULT_TYPE_MAX) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many Result instantiations", "keep <= 128");
+        return;
+    }
     strcpy(tc->results[tc->result_count], rname);
     tc->result_count += 1u;
     char a0[128];
@@ -150,7 +164,10 @@ static void record_cown_elem(TypeCollector *tc, const TypeRef *elem_ty) {
             return;
         }
     }
-    assert(tc->cown_count < RAIN_COWN_TYPE_MAX);
+    if (tc->cown_count >= RAIN_COWN_TYPE_MAX) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many Cown element types", "keep <= 64");
+        return;
+    }
     snprintf(tc->cowns[tc->cown_count], sizeof(tc->cowns[0]), "%s", m);
     tc->cown_types[tc->cown_count] = elem_ty;
     tc->cown_count += 1u;
@@ -164,7 +181,10 @@ static void record_list_elem(TypeCollector *tc, const char *elem_name) {
             return;
         }
     }
-    assert(tc->list_count < RAIN_ARENA_TYPE_MAX);
+    if (tc->list_count >= RAIN_ARENA_TYPE_MAX) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many List element types", "keep <= 64");
+        return;
+    }
     strncpy(tc->lists[tc->list_count], elem_name, RAIN_IDENT_LEN_MAX - 1u);
     tc->list_count += 1u;
 }
@@ -175,7 +195,10 @@ static void record_pool_elem(TypeCollector *tc, const char *elem_name) {
     for (uint32_t i = 0u; i < tc->pool_count; i++) {
         if (strcmp(tc->pools[i], elem_name) == 0) { return; }
     }
-    assert(tc->pool_count < RAIN_ARENA_TYPE_MAX);
+    if (tc->pool_count >= RAIN_ARENA_TYPE_MAX) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many Pool element types", "keep <= 64");
+        return;
+    }
     strncpy(tc->pools[tc->pool_count], elem_name, RAIN_IDENT_LEN_MAX - 1u);
     tc->pool_count += 1u;
 }
@@ -345,6 +368,8 @@ static void emit_math_runtime(FILE *o) {
     fprintf(o, "    uint64_t u = (uint64_t)a >> (uint32_t)b;\n");
     fprintf(o, "    if (a < 0 && b > 0) u |= (~0ULL << (64u - (uint32_t)b));\n");
     fprintf(o, "    return (int64_t)u;\n}\n");
+    fprintf(o, "static inline uint8_t rain_byte_trap(int64_t v) {\n");
+    fprintf(o, "    if (v < 0 || v > 255) abort(); return (uint8_t)v;\n}\n");
 }
 
 static void emit_bytes_runtime(FILE *o) {
@@ -635,17 +660,62 @@ static void emit_slab_result_typedefs(TypeCollector *tc) {
     }
 }
 
-static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollector *tc) {
-    for (uint32_t i = 0u; i < prog->fn_count; i++) {
-        scan_type_arenas(tc, prog->fns[i].ret_type);
-        for (uint32_t p = 0u; p < prog->fns[i].param_count; p++) {
-            scan_type_arenas(tc, prog->fns[i].params[p].type_ref);
+static void emit_enum_body(FILE *o, const EnumDef *ed) {
+    fprintf(o, "struct Rain_%s {\n    RainTag_%s tag;\n    union {\n", ed->name, ed->name);
+    for (uint32_t v = 0u; v < ed->variant_count; v++) {
+        if (ed->variants[v].field_count == 0u) { continue; }
+        fprintf(o, "        struct {");
+        for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+            char fct[128];
+            c_type_name(ed->variants[v].fields[f], fct);
+            fprintf(o, " %s _%u;", fct, f);
         }
-        scan_block_types(tc, prog->fns[i].body, prog->fns[i].body_count, false);
+        fprintf(o, " } %s;\n", ed->variants[v].name);
     }
-    for (uint32_t t = 0u; t < prog->test_count; t++) {
-        scan_block_types(tc, prog->tests[t].body, prog->tests[t].body_count, false);
+    fprintf(o, "        int _unit;\n    } u;\n};\n\n");
+}
+
+static void emit_val_type_ready(TypeCollector *tc, const TypeRef *ty, uint32_t depth) {
+    if (ty == NULL || tc->prog == NULL || depth >= RAIN_AST_DEPTH_MAX) { return; }
+    if (strcmp(ty->name, "Result") == 0) {
+        emit_result_typedef(tc, ty);
+        return;
     }
+    for (uint32_t i = 0u; i < tc->prog->struct_count; i++) {
+        const StructDef *sd = &tc->prog->structs[i];
+        if (strcmp(sd->name, ty->name) == 0) {
+            if (tc->s_done[i]) { return; }
+            tc->s_done[i] = true;
+            for (uint32_t f = 0u; f < sd->field_count; f++) {
+                emit_val_type_ready(tc, sd->fields[f].type_ref, depth + 1u);
+            }
+            fprintf(tc->out, "struct Rain_%s {\n", sd->name);
+            for (uint32_t f = 0u; f < sd->field_count; f++) {
+                char fct[128];
+                c_type_name(sd->fields[f].type_ref, fct);
+                fprintf(tc->out, "    %s %s;\n", fct, sd->fields[f].name);
+            }
+            fprintf(tc->out, "};\n\n");
+            return;
+        }
+    }
+    for (uint32_t i = 0u; i < tc->prog->enum_count; i++) {
+        const EnumDef *ed = &tc->prog->enums[i];
+        if (strcmp(ed->name, ty->name) == 0) {
+            if (tc->e_done[i]) { return; }
+            tc->e_done[i] = true;
+            for (uint32_t v = 0u; v < ed->variant_count; v++) {
+                for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                    emit_val_type_ready(tc, ed->variants[v].fields[f], depth + 1u);
+                }
+            }
+            emit_enum_body(tc->out, ed);
+            return;
+        }
+    }
+}
+
+static void emit_slab_container_typedefs(FILE *o, const TypeCollector *tc) {
     for (uint32_t i = 0u; i < tc->arena_count; i++) {
         const char *tn = tc->arenas[i];
         char ct[128];
@@ -670,8 +740,18 @@ static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollec
                 ct, tn);
     }
     emit_list_typedefs(o, tc);
-    if (tc->cown_count > 0u) {
-        emit_cown_runtime(o, tc);
+}
+
+static void emit_all_user_and_result_types(FILE *o, const Program *prog, TypeCollector *tc) {
+    for (uint32_t i = 0u; i < prog->struct_count; i++) {
+        TypeRef st = {"", NULL, NULL, {NULL}, 0u};
+        strncpy(st.name, prog->structs[i].name, RAIN_IDENT_LEN_MAX - 1u);
+        emit_val_type_ready(tc, &st, 0u);
+    }
+    for (uint32_t i = 0u; i < prog->enum_count; i++) {
+        TypeRef et = {"", NULL, NULL, {NULL}, 0u};
+        strncpy(et.name, prog->enums[i].name, RAIN_IDENT_LEN_MAX - 1u);
+        emit_val_type_ready(tc, &et, 0u);
     }
     TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
     TypeRef tu = {"Unit", NULL, NULL, {NULL}, 0u};
@@ -697,56 +777,31 @@ static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollec
     for (uint32_t t = 0u; t < prog->test_count; t++) {
         scan_block_types(tc, prog->tests[t].body, prog->tests[t].body_count, true);
     }
-}
-
-static bool enum_uses_struct(const Program *prog, const EnumDef *ed) {
-    for (uint32_t v = 0u; v < ed->variant_count; v++) {
-        for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
-            if (find_struct_def(prog, ed->variants[v].fields[f]->name) != NULL) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-static void emit_enum_decls(FILE *o, const Program *prog, bool with_struct) {
-    for (uint32_t i = 0u; i < prog->enum_count; i++) {
-        const EnumDef *ed = &prog->enums[i];
-        if (enum_uses_struct(prog, ed) != with_struct) { continue; }
-        fprintf(o, "typedef enum {");
-        for (uint32_t v = 0u; v < ed->variant_count; v++) {
-            fprintf(o, "%s RainTag_%s_%s = %u", v == 0u ? "" : ",",
-                    ed->name, ed->variants[v].name, v);
-        }
-        fprintf(o, " } RainTag_%s;\n", ed->name);
-        fprintf(o, "typedef struct {\n    RainTag_%s tag;\n    union {\n", ed->name);
-        for (uint32_t v = 0u; v < ed->variant_count; v++) {
-            if (ed->variants[v].field_count == 0u) { continue; }
-            fprintf(o, "        struct {");
-            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
-                char fct[128];
-                c_type_name(ed->variants[v].fields[f], fct);
-                fprintf(o, " %s _%u;", fct, f);
-            }
-            fprintf(o, " } %s;\n", ed->variants[v].name);
-        }
-        fprintf(o, "        int _unit;\n    } u;\n} Rain_%s;\n\n", ed->name);
+    if (tc->cown_count > 0u) {
+        emit_cown_runtime(o, tc);
     }
 }
 
-static void emit_cown_fwd_decls(FILE *o, const Program *prog, TypeCollector *tc) {
+static void emit_user_fwd_and_collect(FILE *o, const Program *prog, TypeCollector *tc) {
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
+        fprintf(o, "typedef struct Rain_%s Rain_%s;\n",
+                prog->structs[i].name, prog->structs[i].name);
         for (uint32_t f = 0u; f < prog->structs[i].field_count; f++) {
             scan_type_arenas(tc, prog->structs[i].fields[f].type_ref);
         }
     }
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
-        for (uint32_t v = 0u; v < prog->enums[i].variant_count; v++) {
-            for (uint32_t f = 0u; f < prog->enums[i].variants[v].field_count; f++) {
-                scan_type_arenas(tc, prog->enums[i].variants[v].fields[f]);
+        const EnumDef *ed = &prog->enums[i];
+        fprintf(o, "typedef enum {");
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            fprintf(o, "%s RainTag_%s_%s = %u", v == 0u ? "" : ",",
+                    ed->name, ed->variants[v].name, v);
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                scan_type_arenas(tc, ed->variants[v].fields[f]);
             }
         }
+        fprintf(o, " } RainTag_%s;\n", ed->name);
+        fprintf(o, "typedef struct Rain_%s Rain_%s;\n", ed->name, ed->name);
     }
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         scan_type_arenas(tc, prog->fns[i].ret_type);
@@ -765,9 +820,10 @@ static void emit_cown_fwd_decls(FILE *o, const Program *prog, TypeCollector *tc)
     }
 }
 
-void emit_runtime_preamble(FILE *o, const Program *prog) {
+void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     assert(o != NULL);
     assert(prog != NULL);
+    assert(dl != NULL);
     fprintf(o, "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n");
     fprintf(o, "#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n");
     fprintf(o, "#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
@@ -783,21 +839,12 @@ void emit_runtime_preamble(FILE *o, const Program *prog) {
     fprintf(o, "typedef struct { int fd; } Rain_TcpStream;\n\n");
     TypeCollector tc;
     memset(&tc, 0, sizeof(tc));
+    tc.prog = prog;
+    tc.dl = dl;
     tc.out = o;
-    emit_cown_fwd_decls(o, prog, &tc);
-    emit_enum_decls(o, prog, false);
-    for (uint32_t i = 0u; i < prog->struct_count; i++) {
-        const StructDef *sd = &prog->structs[i];
-        fprintf(o, "typedef struct {\n");
-        for (uint32_t f = 0u; f < sd->field_count; f++) {
-            char fct[128];
-            c_type_name(sd->fields[f].type_ref, fct);
-            fprintf(o, "    %s %s;\n", fct, sd->fields[f].name);
-        }
-        fprintf(o, "} Rain_%s;\n\n", sd->name);
-    }
-    emit_enum_decls(o, prog, true);
-    emit_arena_and_result_decls(o, prog, &tc);
+    emit_user_fwd_and_collect(o, prog, &tc);
+    emit_slab_container_typedefs(o, &tc);
+    emit_all_user_and_result_types(o, prog, &tc);
     emit_math_runtime(o);
     emit_bytes_runtime(o);
     emit_cap_runtime(o);
@@ -817,12 +864,12 @@ void emit_runtime_preamble(FILE *o, const Program *prog) {
 static void emit_rain_type(FILE *o, const TypeRef *ty) {
     assert(ty != NULL);
     fprintf(o, "%s", ty->name);
-    if (ty->arg0 != NULL) {
+    uint32_t ac = type_arg_count(ty);
+    if (ac > 0u) {
         fprintf(o, "(");
-        emit_rain_type(o, ty->arg0);
-        if (ty->arg1 != NULL) {
-            fprintf(o, ", ");
-            emit_rain_type(o, ty->arg1);
+        for (uint32_t k = 0u; k < ac; k++) {
+            if (k > 0u) { fprintf(o, ", "); }
+            emit_rain_type(o, type_arg_at(ty, k));
         }
         fprintf(o, ")");
     }
@@ -896,9 +943,24 @@ static void emit_iface_enums_consts(FILE *o, const Program *prog) {
         const ConstDef *cd = &prog->consts[i];
         if (!cd->is_pub || strcmp(cd->origin_module, prog->module_name) != 0) { continue; }
         if (strcmp(cd->type_ref->name, "Int") == 0) {
-            fprintf(o, "pub const %s: Int = %lld\n", cd->name, (long long)cd->int_val);
+            if (cd->int_val == INT64_MIN) {
+                fprintf(o, "pub const %s: Int = (-9223372036854775807 - 1)\n", cd->name);
+            } else {
+                fprintf(o, "pub const %s: Int = %lld\n", cd->name, (long long)cd->int_val);
+            }
         } else if (strcmp(cd->type_ref->name, "Bool") == 0) {
             fprintf(o, "pub const %s: Bool = %s\n", cd->name, cd->bool_val ? "true" : "false");
+        } else if (strcmp(cd->type_ref->name, "Bytes") == 0 &&
+                   cd->init != NULL && cd->init->kind == EX_STR) {
+            fprintf(o, "pub const %s: Bytes = \"%.*s\"\n", cd->name,
+                    (int)cd->init->u.str_lit.length, cd->init->u.str_lit.bytes);
+        } else if (strcmp(cd->type_ref->name, "Slice") == 0 &&
+                   cd->init != NULL && cd->init->kind == EX_CALL &&
+                   cd->init->u.call.arg_count == 1u &&
+                   cd->init->u.call.args[0].expr->kind == EX_STR) {
+            const Expr *se = cd->init->u.call.args[0].expr;
+            fprintf(o, "pub const %s: Slice(static) = str_slice(\"%.*s\")\n", cd->name,
+                    (int)se->u.str_lit.length, se->u.str_lit.bytes);
         }
     }
 }
@@ -924,7 +986,11 @@ bool emit_iface(const Program *prog, const char *out_path, DiagList *dl) {
                       : (sd->kind == SK_ARENA) ? "arena " : "";
         fprintf(o, "pub %sstruct %s", k, sd->name);
         if (sd->region_param_count > 0u) {
-            fprintf(o, "[%s]", sd->region_params[0]);
+            fprintf(o, "[");
+            for (uint32_t r = 0u; r < sd->region_param_count; r++) {
+                fprintf(o, "%s%s", r == 0u ? "" : ", ", sd->region_params[r]);
+            }
+            fprintf(o, "]");
         }
         fprintf(o, " {\n");
         for (uint32_t f = 0u; f < sd->field_count; f++) {

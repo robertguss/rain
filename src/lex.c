@@ -197,12 +197,27 @@ static bool lexer_scan_string(Lexer *lx) {
     size_t content_start = lx->index;
     while (lx->index < lx->length_bytes && lx->source[lx->index] != '"') {
         uint8_t cur = (uint8_t)lx->source[lx->index];
-        if (cur == '\n') {
+        if (cur == '\n' || cur == '\r' || (cur < 0x20u && cur != '\t')) {
             diag_add(lx->dl, "R001", start_line, start_col,
-                     "unterminated string literal", "close string literal before newline");
+                     "unterminated or raw control character in string literal",
+                     "close string before newline and use \\n, \\r, \\t escapes");
             return false;
         }
-        if (cur == '\\' && lx->index + 1u < lx->length_bytes) {
+        if (cur == '\\') {
+            if (lx->index + 1u >= lx->length_bytes) {
+                diag_add(lx->dl, "R001", start_line, start_col,
+                         "unterminated string escape", "add closing '\"'");
+                return false;
+            }
+            char esc = lx->source[lx->index + 1u];
+            bool ok_esc = (esc == 'n' || esc == 't' || esc == 'r' ||
+                           esc == '\\' || esc == '"' || esc == '\'' || esc == '0');
+            if (!ok_esc) {
+                diag_add(lx->dl, "R001", start_line, lx->col,
+                         "invalid escape sequence in string literal",
+                         "supported escapes are \\n, \\r, \\t, \\\\, \\\", \\', \\0");
+                return false;
+            }
             lx->index += 2u;
             lx->col += 2u;
             continue;

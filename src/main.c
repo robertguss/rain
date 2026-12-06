@@ -108,12 +108,15 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
     if (dl->count == 0u) {
         prog = parse_tokens(arena, tokens, token_count, dl);
     }
-    if (strcmp(cli->cmd, "iface") == 0 && dl->count == 0u && prog != NULL) {
-        (void)emit_iface(prog, cli->out_path, dl);
-        return;
-    }
     if (dl->count == 0u && prog != NULL) {
         load_ifaces(arena, prog, cli, dl);
+    }
+    if (strcmp(cli->cmd, "iface") == 0 && dl->count == 0u && prog != NULL) {
+        eval_module_consts(arena, prog, dl);
+        if (dl->count == 0u) {
+            (void)emit_iface(prog, cli->out_path, dl);
+        }
+        return;
     }
     if (dl->count == 0u && prog != NULL) {
         check_program(arena, prog, dl);

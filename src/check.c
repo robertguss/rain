@@ -1809,6 +1809,36 @@ static void check_decl_type_wf(Checker *ck, const TypeRef *ty,
     }
 }
 
+static bool type_reaches_by_val(const Program *prog, const char *target, const TypeRef *ty,
+                                uint32_t depth) {
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (strcmp(ty->name, "Result") == 0) {
+        return type_reaches_by_val(prog, target, ty->arg0, depth + 1u) ||
+               type_reaches_by_val(prog, target, ty->arg1, depth + 1u);
+    }
+    if (strcmp(ty->name, target) == 0) { return true; }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd != NULL) {
+        for (uint32_t f = 0u; f < sd->field_count; f++) {
+            if (type_reaches_by_val(prog, target, sd->fields[f].type_ref, depth + 1u)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (type_reaches_by_val(prog, target, ed->variants[v].fields[f], depth + 1u)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static void check_type_decls(Checker *ck) {
     assert(ck != NULL);
     for (uint32_t s = 0u; s < ck->prog->struct_count; s++) {
@@ -1824,6 +1854,11 @@ static void check_type_decls(Checker *ck) {
         for (uint32_t f = 0u; f < sd->field_count; f++) {
             check_decl_type_wf(ck, sd->fields[f].type_ref, sd->region_params,
                                sd->region_param_count, false, sd->fields[f].line, 0u);
+            if (type_reaches_by_val(ck->prog, sd->name, sd->fields[f].type_ref, 0u)) {
+                diag_add(ck->dl, "R303", sd->fields[f].line, 1u,
+                         "recursive by-value cycle in struct definition",
+                         "break cycle using Handle(T, r), PoolHandle(T, r), or List(T)");
+            }
         }
     }
     for (uint32_t e = 0u; e < ck->prog->enum_count; e++) {
@@ -1832,6 +1867,11 @@ static void check_type_decls(Checker *ck) {
             for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
                 check_decl_type_wf(ck, ed->variants[v].fields[f], NULL, 0u,
                                    false, ed->variants[v].line, 0u);
+                if (type_reaches_by_val(ck->prog, ed->name, ed->variants[v].fields[f], 0u)) {
+                    diag_add(ck->dl, "R303", ed->variants[v].line, 1u,
+                             "recursive by-value cycle in enum definition",
+                             "break cycle using Handle(T, r), PoolHandle(T, r), or List(T)");
+                }
             }
         }
     }

@@ -622,6 +622,7 @@ Token *lex_source(RainArena *arena, const char *source, size_t length_bytes,
                   uint32_t *out_count, DiagList *dl, bool forbid_comments);
 Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_count, DiagList *dl);
 void merge_imported_iface(RainArena *arena, Program *prog, const Program *iface, DiagList *dl);
+void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl);
 void check_program(RainArena *arena, Program *prog, DiagList *dl);
 void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl);
 bool emit_iface(const Program *prog, const char *out_path, DiagList *dl);
@@ -629,7 +630,7 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList
 void c_mangle_name(const TypeRef *ty, char buf[128]);
 void c_type_name(const TypeRef *ty, char buf[128]);
 void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
-void emit_runtime_preamble(FILE *out, const Program *prog);
+void emit_runtime_preamble(FILE *out, const Program *prog, DiagList *dl);
 void emit_sim_runtime(FILE *out);
 void emit_cap_runtime(FILE *out);
 void emit_sys_runtime(FILE *out);

@@ -105,6 +105,18 @@ void check_consts(Checker *ck) {
     }
 }
 
+void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    assert(dl != NULL);
+    Checker ck;
+    memset(&ck, 0, sizeof(ck));
+    ck.arena = arena;
+    ck.prog = prog;
+    ck.dl = dl;
+    check_consts(&ck);
+}
+
 TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
     assert(ck != NULL);
     assert(e != NULL);
