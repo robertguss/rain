@@ -6,8 +6,8 @@ pub struct Account {
 
 pub fn transfer_one(src: inout Account, dst: inout Account, amt: Int) -> Result(Int, Int) {
     if src.bal >= amt and amt > 0 {
-        src = Account { bal: src.bal - amt }
-        dst = Account { bal: dst.bal + amt }
+        src = Account { bal: src.bal -% amt }
+        dst = Account { bal: dst.bal +% amt }
         return ok(amt)
     }
     return err(1)
@@ -34,7 +34,7 @@ pub fn print_totals(a: Cown(Account), b: Cown(Account), c: Cown(Account)) -> Uni
         print_int(a.bal)
         print_int(b.bal)
         print_int(c.bal)
-        print_int(a.bal + b.bal + c.bal)
+        print_int(a.bal +% b.bal +% c.bal)
     }
 }
 
@@ -57,7 +57,7 @@ test "cyclic cown transfers conserve balance" {
     let c = make_account_cown(1000)
     cyclic_transfers(a, b, c, 75)
     when (a, b, c) {
-        expect_eq(a.bal + b.bal + c.bal, 3000)
+        expect_eq(a.bal +% b.bal +% c.bal, 3000)
         expect_eq(a.bal, 1000)
     }
 }

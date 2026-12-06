@@ -112,6 +112,18 @@ int yylex(void) {
             g_pos += 2;
             return GE;
         }
+        if (c == '+' && g_pos + 1 < g_len && g_src[g_pos + 1] == '%') {
+            g_pos += 2;
+            return PLUS_WRAP;
+        }
+        if (c == '-' && g_pos + 1 < g_len && g_src[g_pos + 1] == '%') {
+            g_pos += 2;
+            return MINUS_WRAP;
+        }
+        if (c == '*' && g_pos + 1 < g_len && g_src[g_pos + 1] == '%') {
+            g_pos += 2;
+            return STAR_WRAP;
+        }
         if (strchr("{}()[],:.=<>+-*/%", (int)c) != NULL) {
             g_pos++;
             return (int)c;

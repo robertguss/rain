@@ -286,15 +286,30 @@ static Expr *parse_primary(Parser *p, bool allow_slit) {
 
 static Expr *parse_postfix(Parser *p, bool allow_slit) {
     Expr *expr = parse_primary(p, allow_slit);
-    while (match_tok(p, TK_DOT) && !p->failed) {
-        Token field_tok = expect_tok(p, TK_LOWER, "field name");
-        Expr *node = (Expr *)arena_alloc(p->arena, sizeof(Expr));
-        node->kind = EX_FIELD;
-        node->line = field_tok.line;
-        node->col = field_tok.col;
-        node->u.field.base = expr;
-        copy_ident(node->u.field.field_name, field_tok);
-        expr = node;
+    while (!p->failed) {
+        if (match_tok(p, TK_DOT)) {
+            Token field_tok = expect_tok(p, TK_LOWER, "field name");
+            Expr *node = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+            node->kind = EX_FIELD;
+            node->line = field_tok.line;
+            node->col = field_tok.col;
+            node->u.field.base = expr;
+            copy_ident(node->u.field.field_name, field_tok);
+            expr = node;
+        } else if (peek(p, 0u).kind == TK_LBRACKET) {
+            Token lb = advance_tok(p);
+            Expr *idx = parse_expr(p, true);
+            (void)expect_tok(p, TK_RBRACKET, "']'");
+            Expr *node = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+            node->kind = EX_INDEX;
+            node->line = lb.line;
+            node->col = lb.col;
+            node->u.index_expr.base = expr;
+            node->u.index_expr.index = idx;
+            expr = node;
+        } else {
+            break;
+        }
     }
     return expr;
 }
@@ -345,7 +360,7 @@ static Expr *parse_mul(Parser *p, bool allow_slit) {
     Expr *lhs = parse_unary(p, allow_slit);
     while (!p->failed) {
         TokKind k = peek(p, 0u).kind;
-        if (k != TK_STAR && k != TK_SLASH && k != TK_PERCENT) {
+        if (k != TK_STAR && k != TK_STAR_WRAP && k != TK_SLASH && k != TK_PERCENT) {
             break;
         }
         Token op_tok = advance_tok(p);
@@ -358,7 +373,7 @@ static Expr *parse_add(Parser *p, bool allow_slit) {
     Expr *lhs = parse_mul(p, allow_slit);
     while (!p->failed) {
         TokKind k = peek(p, 0u).kind;
-        if (k != TK_PLUS && k != TK_MINUS) {
+        if (k != TK_PLUS && k != TK_MINUS && k != TK_PLUS_WRAP && k != TK_MINUS_WRAP) {
             break;
         }
         Token op_tok = advance_tok(p);

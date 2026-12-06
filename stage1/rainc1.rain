@@ -224,7 +224,7 @@ fn lex_all(src: read ByteBuf, toks: inout List(Tok), st: inout State) -> Result(
     while i < n {
         let ch = try buf_byte_at(read src, i)
         if ch == 10 {
-            line = line + 1
+            line = line +% 1
             i = i + 1
         } else if is_space(ch) {
             i = i + 1
@@ -295,6 +295,18 @@ fn lex_all(src: read ByteBuf, toks: inout List(Tok), st: inout State) -> Result(
                 tk = 64
                 step = 2
             }
+            else if ch == 43 and nxt == 37 {
+                tk = 72
+                step = 2
+            }
+            else if ch == 45 and nxt == 37 {
+                tk = 73
+                step = 2
+            }
+            else if ch == 42 and nxt == 37 {
+                tk = 74
+                step = 2
+            }
             else if ch == 123 {
                 tk = 50
             }
@@ -359,7 +371,7 @@ fn set_err(st: inout State, code: Int, line: Int) -> Unit {
 }
 
 fn next_tmp(st: inout State) -> Int {
-    let nid = st.tmp_id + 1
+    let nid = st.tmp_id +% 1
     st = State { pos: st.pos, tmp_id: nid, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
     return nid
 }
@@ -378,7 +390,7 @@ fn eat_tok(toks: read List(Tok), st: inout State, want: Int) -> Tok {
         set_err(inout st, 2, t.line)
         return t
     }
-    set_pos(inout st, st.pos + 1)
+    set_pos(inout st, st.pos +% 1)
     return t
 }
 
@@ -407,8 +419,8 @@ fn intern_list_ty(syms: inout List(Rec), st: inout State, elem_ty: Int) -> Resul
         }
         i = i + 1
     }
-    let tid = 200 + st.list_seq
-    st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq + 1, res_seq: st.res_seq }
+    let tid = 200 +% st.list_seq
+    st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq +% 1, res_seq: st.res_seq }
     _ = try list_push(inout syms, Rec { tag: 5, s0: 0, l0: 0, a: elem_ty, b: tid, c: 0, d: 0 })
     _ = try intern_res_ty(inout syms, inout st, tid, 1)
     _ = try intern_res_ty(inout syms, inout st, elem_ty, 1)
@@ -425,8 +437,8 @@ fn intern_res_ty(syms: inout List(Rec), st: inout State, ok_ty: Int, err_ty: Int
         }
         i = i + 1
     }
-    let tid = 300 + st.res_seq
-    st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq + 1 }
+    let tid = 300 +% st.res_seq
+    st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq +% 1 }
     _ = try list_push(inout syms, Rec { tag: 6, s0: 0, l0: 0, a: ok_ty, b: err_ty, c: tid, d: 0 })
     return ok(tid)
 }
@@ -493,7 +505,7 @@ fn is_linear_ty(syms: read List(Rec), ty: Int) -> Result(Bool, Int) {
 
 fn parse_type_ref(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State) -> Result(Int, Int) {
     let t = peek_tok(read toks, st.pos)
-    set_pos(inout st, st.pos + 1)
+    set_pos(inout st, st.pos +% 1)
     let t_int = "Int"
     if try slice_is(read src, t.start, t.len, read t_int) {
         return ok(1)
@@ -518,7 +530,7 @@ fn parse_type_ref(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec)
     if try slice_is(read src, t.start, t.len, read t_slice) {
         if peek_tok(read toks, st.pos).kind == 52 {
             _ = eat_tok(read toks, inout st, 52)
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
             _ = eat_tok(read toks, inout st, 53)
         }
         return ok(5)
@@ -569,7 +581,7 @@ fn eff_flag_by_name(src: read ByteBuf, s: Int, l: Int) -> Result(Int, Int) {
 
 fn has_eff(mask: Int, place: Int) -> Bool {
     let q = unwrap_or(div_floor(mask, place), 0)
-    let r = q - unwrap_or(div_floor(q, 10), 0) * 10
+    let r = q -% unwrap_or(div_floor(q, 10), 0) *% 10
     return r > 0
 }
 
@@ -577,7 +589,7 @@ fn add_eff(mask: Int, place: Int) -> Int {
     if place == 0 or has_eff(mask, place) {
         return mask
     }
-    return mask + place
+    return mask +% place
 }
 
 fn skip_balanced_braces(toks: read List(Tok), st: inout State) -> Unit {
@@ -585,9 +597,9 @@ fn skip_balanced_braces(toks: read List(Tok), st: inout State) -> Unit {
     var depth = 1
     while depth > 0 and peek_tok(read toks, st.pos).kind != 0 {
         let k = peek_tok(read toks, st.pos).kind
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         if k == 50 {
-            depth = depth + 1
+            depth = depth +% 1
         }
         else if k == 51 {
             depth = depth - 1
@@ -598,11 +610,11 @@ fn skip_balanced_braces(toks: read List(Tok), st: inout State) -> Unit {
 fn scan_structs_pass(toks: read List(Tok), syms: inout List(Rec), st: inout State) -> Result(Unit, Int) {
     set_pos(inout st, 0)
     if peek_tok(read toks, st.pos).kind == 10 {
-        set_pos(inout st, st.pos + 2)
+        set_pos(inout st, st.pos +% 2)
     }
     while peek_tok(read toks, st.pos).kind != 0 {
         if peek_tok(read toks, st.pos).kind == 35 {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
         }
         let k = peek_tok(read toks, st.pos).kind
         var is_lin = 0
@@ -610,24 +622,24 @@ fn scan_structs_pass(toks: read List(Tok), syms: inout List(Rec), st: inout Stat
             if k == 13 {
                 is_lin = 1
             }
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
         }
         if peek_tok(read toks, st.pos).kind == 11 {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
             let nt = eat_tok(read toks, inout st, 2)
-            let tid = 100 + st.struct_seq
-            st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq + 1, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+            let tid = 100 +% st.struct_seq
+            st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq +% 1, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
             _ = try list_push(inout syms, Rec { tag: 1, s0: nt.start, l0: nt.len, a: is_lin, b: tid, c: 0, d: 0 })
             skip_balanced_braces(read toks, inout st)
         } else if peek_tok(read toks, st.pos).kind == 14 {
             while peek_tok(read toks, st.pos).kind != 50 and peek_tok(read toks, st.pos).kind != 0 {
-                set_pos(inout st, st.pos + 1)
+                set_pos(inout st, st.pos +% 1)
             }
             if peek_tok(read toks, st.pos).kind == 50 {
                 skip_balanced_braces(read toks, inout st)
             }
         } else {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
         }
     }
     return ok(noop())
@@ -636,18 +648,18 @@ fn scan_structs_pass(toks: read List(Tok), syms: inout List(Rec), st: inout Stat
 fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State) -> Result(Unit, Int) {
     set_pos(inout st, 0)
     if peek_tok(read toks, st.pos).kind == 10 {
-        set_pos(inout st, st.pos + 2)
+        set_pos(inout st, st.pos +% 2)
     }
     while peek_tok(read toks, st.pos).kind != 0 {
         if peek_tok(read toks, st.pos).kind == 35 {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
         }
         let k = peek_tok(read toks, st.pos).kind
         if k == 12 or k == 13 {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
         }
         if peek_tok(read toks, st.pos).kind == 11 {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
             let nt = eat_tok(read toks, inout st, 2)
             let tid = try find_struct_ty(read src, read syms, nt.start, nt.len)
             _ = eat_tok(read toks, inout st, 50)
@@ -657,15 +669,15 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
                 let fty = try parse_type_ref(read src, read toks, inout syms, inout st)
                 _ = try list_push(inout syms, Rec { tag: 2, s0: ft.start, l0: ft.len, a: tid, b: fty, c: 0, d: 0 })
                 if peek_tok(read toks, st.pos).kind == 54 {
-                    set_pos(inout st, st.pos + 1)
+                    set_pos(inout st, st.pos +% 1)
                 }
             }
             _ = eat_tok(read toks, inout st, 51)
         } else if peek_tok(read toks, st.pos).kind == 14 {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
             let fnt = eat_tok(read toks, inout st, 1)
             let fseq = st.fn_seq
-            st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq + 1, list_seq: st.list_seq, res_seq: st.res_seq }
+            st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq +% 1, list_seq: st.list_seq, res_seq: st.res_seq }
             _ = eat_tok(read toks, inout st, 52)
             var pcnt = 0
             while peek_tok(read toks, st.pos).kind != 53 and peek_tok(read toks, st.pos).kind != 0 {
@@ -675,21 +687,21 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
                 let mk = peek_tok(read toks, st.pos).kind
                 if mk == 25 {
                     pm = 1
-                    set_pos(inout st, st.pos + 1)
+                    set_pos(inout st, st.pos +% 1)
                 }
                 else if mk == 26 {
                     pm = 2
-                    set_pos(inout st, st.pos + 1)
+                    set_pos(inout st, st.pos +% 1)
                 }
                 else if mk == 27 {
                     pm = 0
-                    set_pos(inout st, st.pos + 1)
+                    set_pos(inout st, st.pos +% 1)
                 }
                 let pty = try parse_type_ref(read src, read toks, inout syms, inout st)
                 _ = try list_push(inout syms, Rec { tag: 4, s0: pt.start, l0: pt.len, a: fseq, b: pm, c: pty, d: pcnt })
-                pcnt = pcnt + 1
+                pcnt = pcnt +% 1
                 if peek_tok(read toks, st.pos).kind == 54 {
-                    set_pos(inout st, st.pos + 1)
+                    set_pos(inout st, st.pos +% 1)
                 }
             }
             _ = eat_tok(read toks, inout st, 53)
@@ -697,13 +709,13 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
             let rty = try parse_type_ref(read src, read toks, inout syms, inout st)
             var effs = 0
             if peek_tok(read toks, st.pos).kind == 22 {
-                set_pos(inout st, st.pos + 1)
+                set_pos(inout st, st.pos +% 1)
                 var more = true
                 while more {
                     let ef = eat_tok(read toks, inout st, 2)
                     effs = add_eff(effs, try eff_flag_by_name(read src, ef.start, ef.len))
                     if peek_tok(read toks, st.pos).kind == 54 {
-                        set_pos(inout st, st.pos + 1)
+                        set_pos(inout st, st.pos +% 1)
                     } else {
                         more = false
                     }
@@ -712,7 +724,7 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
             _ = try list_push(inout syms, Rec { tag: 3, s0: fnt.start, l0: fnt.len, a: rty, b: effs, c: fseq, d: pcnt })
             skip_balanced_braces(read toks, inout st)
         } else {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
         }
     }
     return ok(noop())
@@ -862,7 +874,7 @@ fn find_local_idx(src: read ByteBuf, syms: read List(Rec), var_start: Int, s: In
                 return ok(i)
             }
         }
-        i = i - 1
+        i = i -% 1
     }
     return ok(-1)
 }
@@ -918,7 +930,7 @@ fn emit_with_cleanups(src: read ByteBuf, syms: read List(Rec), var_start: Int, o
             let cl = ");\n"
             _ = try emit_str(inout out, read cl)
         }
-        i = i - 1
+        i = i -% 1
     }
     return ok(noop())
 }
@@ -945,13 +957,13 @@ fn decoded_len_src(src: read ByteBuf, start: Int, raw_len: Int) -> Result(Int, I
     var i = 0
     var cnt = 0
     while i < raw_len {
-        let c = try buf_byte_at(read src, start + i)
+        let c = try buf_byte_at(read src, start +% i)
         if c == 92 and i + 1 < raw_len {
             i = i + 2
         } else {
             i = i + 1
         }
-        cnt = cnt + 1
+        cnt = cnt +% 1
     }
     return ok(cnt)
 }
@@ -963,7 +975,7 @@ fn parse_expr(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
 fn parse_or(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
     var lhs = try parse_and(read src, read toks, inout syms, inout st, inout out, allow_slit)
     while peek_tok(read toks, st.pos).kind == 33 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let rhs = try parse_and(read src, read toks, inout syms, inout st, inout out, allow_slit)
         let tid = next_tmp(inout st)
         let p0 = "    bool _t"
@@ -985,7 +997,7 @@ fn parse_or(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: 
 fn parse_and(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
     var lhs = try parse_cmp(read src, read toks, inout syms, inout st, inout out, allow_slit)
     while peek_tok(read toks, st.pos).kind == 32 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let rhs = try parse_cmp(read src, read toks, inout syms, inout st, inout out, allow_slit)
         let tid = next_tmp(inout st)
         let p0 = "    bool _t"
@@ -1008,7 +1020,7 @@ fn parse_cmp(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
     var lhs = try parse_add(read src, read toks, inout syms, inout st, inout out, allow_slit)
     var k = peek_tok(read toks, st.pos).kind
     while k >= 61 and k <= 66 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let rhs = try parse_add(read src, read toks, inout syms, inout st, inout out, allow_slit)
         let tid = next_tmp(inout st)
         let p0 = "    bool _t"
@@ -1053,27 +1065,45 @@ fn parse_cmp(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
 fn parse_add(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
     var lhs = try parse_mul(read src, read toks, inout syms, inout st, inout out, allow_slit)
     var k = peek_tok(read toks, st.pos).kind
-    while k == 67 or k == 68 {
-        set_pos(inout st, st.pos + 1)
+    while k == 67 or k == 68 or k == 72 or k == 73 {
+        set_pos(inout st, st.pos +% 1)
         let rhs = try parse_mul(read src, read toks, inout syms, inout st, inout out, allow_slit)
         let tid = next_tmp(inout st)
         let p0 = "    int64_t _t"
-        let p1 = " = (_t"
         _ = try emit_str(inout out, read p0)
         _ = try buf_append_int(inout out, tid)
-        _ = try emit_str(inout out, read p1)
-        _ = try buf_append_int(inout out, lhs.tmp)
-        if k == 67 {
-            let o = " + _t"
-            _ = try emit_str(inout out, read o)
+        if k == 72 or k == 73 {
+            let p1 = " = (int64_t)((uint64_t)_t"
+            _ = try emit_str(inout out, read p1)
+            _ = try buf_append_int(inout out, lhs.tmp)
+            if k == 72 {
+                let o = " + (uint64_t)_t"
+                _ = try emit_str(inout out, read o)
+            }
+            else {
+                let o = " - (uint64_t)_t"
+                _ = try emit_str(inout out, read o)
+            }
+            _ = try buf_append_int(inout out, rhs.tmp)
+            let p3 = ");\n"
+            _ = try emit_str(inout out, read p3)
         }
         else {
-            let o = " - _t"
-            _ = try emit_str(inout out, read o)
+            let p1 = " = (_t"
+            _ = try emit_str(inout out, read p1)
+            _ = try buf_append_int(inout out, lhs.tmp)
+            if k == 67 {
+                let o = " + _t"
+                _ = try emit_str(inout out, read o)
+            }
+            else {
+                let o = " - _t"
+                _ = try emit_str(inout out, read o)
+            }
+            _ = try buf_append_int(inout out, rhs.tmp)
+            let p3 = ");\n"
+            _ = try emit_str(inout out, read p3)
         }
-        _ = try buf_append_int(inout out, rhs.tmp)
-        let p3 = ");\n"
-        _ = try emit_str(inout out, read p3)
         lhs = Val { ty: 1, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 }
         k = peek_tok(read toks, st.pos).kind
     }
@@ -1083,35 +1113,47 @@ fn parse_add(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
 fn parse_mul(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
     var lhs = try parse_unary(read src, read toks, inout syms, inout st, inout out, allow_slit)
     var k = peek_tok(read toks, st.pos).kind
-    while k == 69 or k == 70 or k == 71 {
+    while k == 69 or k == 70 or k == 71 or k == 74 {
         let ot = peek_tok(read toks, st.pos)
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         if (k == 70 or k == 71) and not has_eff(st.cur_effs, 1) {
             set_err(inout st, 501, ot.line)
         }
         let rhs = try parse_unary(read src, read toks, inout syms, inout st, inout out, allow_slit)
         let tid = next_tmp(inout st)
         let p0 = "    int64_t _t"
-        let p1 = " = (_t"
         _ = try emit_str(inout out, read p0)
         _ = try buf_append_int(inout out, tid)
-        _ = try emit_str(inout out, read p1)
-        _ = try buf_append_int(inout out, lhs.tmp)
-        if k == 69 {
-            let o = " * _t"
+        if k == 74 {
+            let p1 = " = (int64_t)((uint64_t)_t"
+            _ = try emit_str(inout out, read p1)
+            _ = try buf_append_int(inout out, lhs.tmp)
+            let o = " * (uint64_t)_t"
             _ = try emit_str(inout out, read o)
-        }
-        else if k == 70 {
-            let o = " / _t"
-            _ = try emit_str(inout out, read o)
+            _ = try buf_append_int(inout out, rhs.tmp)
+            let p3 = ");\n"
+            _ = try emit_str(inout out, read p3)
         }
         else {
-            let o = " % _t"
-            _ = try emit_str(inout out, read o)
+            let p1 = " = (_t"
+            _ = try emit_str(inout out, read p1)
+            _ = try buf_append_int(inout out, lhs.tmp)
+            if k == 69 {
+                let o = " * _t"
+                _ = try emit_str(inout out, read o)
+            }
+            else if k == 70 {
+                let o = " / _t"
+                _ = try emit_str(inout out, read o)
+            }
+            else {
+                let o = " % _t"
+                _ = try emit_str(inout out, read o)
+            }
+            _ = try buf_append_int(inout out, rhs.tmp)
+            let p3 = ");\n"
+            _ = try emit_str(inout out, read p3)
         }
-        _ = try buf_append_int(inout out, rhs.tmp)
-        let p3 = ");\n"
-        _ = try emit_str(inout out, read p3)
         lhs = Val { ty: 1, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 }
         k = peek_tok(read toks, st.pos).kind
     }
@@ -1121,7 +1163,7 @@ fn parse_mul(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
 fn parse_unary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
     let t = peek_tok(read toks, st.pos)
     if t.kind == 68 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let inner = try parse_unary(read src, read toks, inout syms, inout st, inout out, allow_slit)
         let tid = next_tmp(inout st)
         let p0 = "    int64_t _t"
@@ -1135,7 +1177,7 @@ fn parse_unary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
         return ok(Val { ty: 1, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
     }
     if t.kind == 34 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let inner = try parse_unary(read src, read toks, inout syms, inout st, inout out, allow_slit)
         let tid = next_tmp(inout st)
         let p0 = "    bool _t"
@@ -1149,7 +1191,7 @@ fn parse_unary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
         return ok(Val { ty: 2, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
     }
     if t.kind == 21 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let inner = try parse_unary(read src, read toks, inout syms, inout st, inout out, allow_slit)
         _ = try check_unconsumed(read syms, st.var_start, 0, inout st, t.line)
         let ok_t = try get_res_ok(read syms, inner.ty)
@@ -1216,21 +1258,21 @@ fn emit_builtin_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(R
                 let mk = peek_tok(read toks, st.pos).kind
                 if mk == 25 {
                     am = 1
-                    set_pos(inout st, st.pos + 1)
+                    set_pos(inout st, st.pos +% 1)
                 }
                 else if mk == 26 {
                     am = 2
-                    set_pos(inout st, st.pos + 1)
+                    set_pos(inout st, st.pos +% 1)
                 }
                 else if mk == 27 {
                     am = 0
-                    set_pos(inout st, st.pos + 1)
+                    set_pos(inout st, st.pos +% 1)
                 }
                 let av = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
                 _ = try list_push(inout args, av)
                 _ = try list_push(inout modes, am)
                 if peek_tok(read toks, st.pos).kind == 54 {
-                    set_pos(inout st, st.pos + 1)
+                    set_pos(inout st, st.pos +% 1)
                 }
             }
             _ = eat_tok(read toks, inout st, 53)
@@ -1571,7 +1613,7 @@ fn dispatch_std_builtin(src: read ByteBuf, syms: inout List(Rec), st: inout Stat
 fn parse_postfix(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
     var v = try parse_primary(read src, read toks, inout syms, inout st, inout out, allow_slit)
     while peek_tok(read toks, st.pos).kind == 56 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let ft = eat_tok(read toks, inout st, 1)
         let fty = try find_field_ty(read src, read syms, v.ty, ft.start, ft.len)
         let tid = next_tmp(inout st)
@@ -1597,7 +1639,7 @@ fn parse_postfix(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
 fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
     let t = peek_tok(read toks, st.pos)
     if t.kind == 3 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let tid = next_tmp(inout st)
         let p0 = "    int64_t _t"
         let p1 = " = "
@@ -1610,7 +1652,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         return ok(Val { ty: 1, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
     }
     if t.kind == 30 or t.kind == 31 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let tid = next_tmp(inout st)
         let p0 = "    bool _t"
         _ = try emit_str(inout out, read p0)
@@ -1626,7 +1668,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         return ok(Val { ty: 2, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
     }
     if t.kind == 4 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let tid = next_tmp(inout st)
         let dlen = try decoded_len_src(read src, t.start, t.len)
         let p0 = "    Rain_Bytes _t"
@@ -1645,13 +1687,13 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         return ok(Val { ty: 3, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
     }
     if t.kind == 52 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let v = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
         _ = eat_tok(read toks, inout st, 53)
         return ok(v)
     }
     if t.kind == 28 or t.kind == 29 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         _ = eat_tok(read toks, inout st, 52)
         let iv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
         _ = eat_tok(read toks, inout st, 53)
@@ -1675,8 +1717,8 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         _ = try emit_str(inout out, read cl)
         return ok(Val { ty: st.cur_ret, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
     }
-    if t.kind == 2 and allow_slit == 1 and peek_tok(read toks, st.pos + 1).kind == 50 {
-        set_pos(inout st, st.pos + 2)
+    if t.kind == 2 and allow_slit == 1 and peek_tok(read toks, st.pos +% 1).kind == 50 {
+        set_pos(inout st, st.pos +% 2)
         let sty = try find_struct_ty(read src, read syms, t.start, t.len)
         with var fnames_s = try list_new(Int, 32) {
             with var fnames_l = try list_new(Int, 32) {
@@ -1690,7 +1732,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
                         _ = try list_push(inout fnames_l, ft.len)
                         _ = try list_push(inout ftmps, fv.tmp)
                         if peek_tok(read toks, st.pos).kind == 54 {
-                            set_pos(inout st, st.pos + 1)
+                            set_pos(inout st, st.pos +% 1)
                         }
                     }
                     _ = eat_tok(read toks, inout st, 51)
@@ -1725,7 +1767,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         } close list_free(take fnames_s)
     }
     if t.kind == 1 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         if peek_tok(read toks, st.pos).kind == 52 {
             return emit_builtin_call(read src, read toks, inout syms, inout st, inout out, t)
         }
@@ -1761,13 +1803,13 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         return ok(Val { ty: lr.a, tmp: tid, is_var: 1, vs: t.start, vl: t.len, vptr: lr.b, vidx: lidx })
     }
     set_err(inout st, 2, t.line)
-    set_pos(inout st, st.pos + 1)
+    set_pos(inout st, st.pos +% 1)
     return ok(Val { ty: 1, tmp: 0, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
 }
 
 fn parse_block(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Bool, Int) {
     _ = eat_tok(read toks, inout st, 50)
-    let depth = st.scope_depth + 1
+    let depth = st.scope_depth +% 1
     st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
     var returned = false
     while peek_tok(read toks, st.pos).kind != 51 and peek_tok(read toks, st.pos).kind != 0 {
@@ -1781,14 +1823,14 @@ fn parse_block(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
         _ = try check_unconsumed(read syms, st.var_start, depth, inout st, end_tok.line)
     }
     _ = try deactivate_scope(inout syms, st.var_start, depth)
-    st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: depth - 1, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+    st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: depth -% 1, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
     return ok(returned)
 }
 
 fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Bool, Int) {
     let t = peek_tok(read toks, st.pos)
     if t.kind == 15 or t.kind == 16 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         if t.kind == 15 and peek_tok(read toks, st.pos).kind == 2 {
             let st_tok = eat_tok(read toks, inout st, 2)
             let sty = try find_struct_ty(read src, read syms, st_tok.start, st_tok.len)
@@ -1801,7 +1843,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
                                 let ft = eat_tok(read toks, inout st, 1)
                                 _ = eat_tok(read toks, inout st, 55)
                                 let bt = peek_tok(read toks, st.pos)
-                                set_pos(inout st, st.pos + 1)
+                                set_pos(inout st, st.pos +% 1)
                                 _ = try list_push(inout fs_l, ft.start)
                                 _ = try list_push(inout fl_l, ft.len)
                                 if bt.kind == 58 {
@@ -1812,7 +1854,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
                                     _ = try list_push(inout bl_l, bt.len)
                                 }
                                 if peek_tok(read toks, st.pos).kind == 54 {
-                                    set_pos(inout st, st.pos + 1)
+                                    set_pos(inout st, st.pos +% 1)
                                 }
                             }
                             _ = eat_tok(read toks, inout st, 51)
@@ -1890,7 +1932,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         return ok(false)
     }
     if t.kind == 58 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         _ = eat_tok(read toks, inout st, 57)
         let dv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
         if try is_linear_ty(read syms, dv.ty) {
@@ -1904,7 +1946,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         return ok(false)
     }
     if t.kind == 20 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let rv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
         _ = try mark_arg_taken(inout syms, rv)
         if rv.ty != st.cur_ret {
@@ -1920,7 +1962,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         return ok(true)
     }
     if t.kind == 17 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let cv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 0)
         let p0 = "    if (_t"
         let p1 = ") {\n"
@@ -1928,23 +1970,23 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         _ = try buf_append_int(inout out, cv.tmp)
         _ = try emit_str(inout out, read p1)
         let pre_len = list_len(read syms)
-        let span = pre_len - st.var_start
+        let span = pre_len -% st.var_start
         with var pre_d = try list_new(Int, 512) {
             with var then_d = try list_new(Int, 512) {
                 var si = 0
                 while si < span {
-                    let sr = try list_get(read syms, st.var_start + si)
+                    let sr = try list_get(read syms, st.var_start +% si)
                     _ = try list_push(inout pre_d, sr.d)
                     si = si + 1
                 }
                 let r1 = try parse_block(read src, read toks, inout syms, inout st, inout out)
                 si = 0
                 while si < span {
-                    let sr = try list_get(read syms, st.var_start + si)
+                    let sr = try list_get(read syms, st.var_start +% si)
                     _ = try list_push(inout then_d, sr.d)
                     let pd = try list_get(read pre_d, si)
                     if sr.tag == 7 and sr.d != pd {
-                        _ = try list_set(inout syms, st.var_start + si, Rec { tag: 7, s0: sr.s0, l0: sr.l0, a: sr.a, b: sr.b, c: sr.c, d: pd })
+                        _ = try list_set(inout syms, st.var_start +% si, Rec { tag: 7, s0: sr.s0, l0: sr.l0, a: sr.a, b: sr.b, c: sr.c, d: pd })
                     }
                     si = si + 1
                 }
@@ -1952,7 +1994,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
                 _ = try emit_str(inout out, read cl)
                 var r2 = false
                 if peek_tok(read toks, st.pos).kind == 18 {
-                    set_pos(inout st, st.pos + 1)
+                    set_pos(inout st, st.pos +% 1)
                     let el = " else {\n"
                     _ = try emit_str(inout out, read el)
                     if peek_tok(read toks, st.pos).kind == 17 {
@@ -1964,7 +2006,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
                 }
                 si = 0
                 while si < span {
-                    let sr = try list_get(read syms, st.var_start + si)
+                    let sr = try list_get(read syms, st.var_start +% si)
                     if sr.tag == 7 {
                         let pd = try list_get(read pre_d, si)
                         let td = try list_get(read then_d, si)
@@ -1974,10 +2016,10 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
                                 set_err(inout st, 203, t.line)
                             }
                             if td == 2 or ed == 2 {
-                                _ = try list_set(inout syms, st.var_start + si, Rec { tag: 7, s0: sr.s0, l0: sr.l0, a: sr.a, b: sr.b, c: sr.c, d: 2 })
+                                _ = try list_set(inout syms, st.var_start +% si, Rec { tag: 7, s0: sr.s0, l0: sr.l0, a: sr.a, b: sr.b, c: sr.c, d: 2 })
                             }
                         } else if r2 and not r1 {
-                            _ = try list_set(inout syms, st.var_start + si, Rec { tag: 7, s0: sr.s0, l0: sr.l0, a: sr.a, b: sr.b, c: sr.c, d: td })
+                            _ = try list_set(inout syms, st.var_start +% si, Rec { tag: 7, s0: sr.s0, l0: sr.l0, a: sr.a, b: sr.b, c: sr.c, d: td })
                         }
                     }
                     si = si + 1
@@ -1989,7 +2031,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         } close list_free(take pre_d)
     }
     if t.kind == 19 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let f0 = "    for (;;) {\n"
         _ = try emit_str(inout out, read f0)
         let cv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 0)
@@ -2004,7 +2046,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         return ok(false)
     }
     if t.kind == 24 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         let ef_tok = eat_tok(read toks, inout st, 2)
         _ = eat_tok(read toks, inout st, 22)
         let hnd_tok = eat_tok(read toks, inout st, 2)
@@ -2049,9 +2091,9 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         return ok(hr)
     }
     if t.kind == 22 {
-        set_pos(inout st, st.pos + 1)
+        set_pos(inout st, st.pos +% 1)
         if peek_tok(read toks, st.pos).kind == 16 {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
         }
         let nt = eat_tok(read toks, inout st, 1)
         _ = eat_tok(read toks, inout st, 57)
@@ -2063,7 +2105,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         let cfn_tok = eat_tok(read toks, inout st, 1)
         _ = eat_tok(read toks, inout st, 52)
         if peek_tok(read toks, st.pos).kind == 27 {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
         }
         _ = eat_tok(read toks, inout st, 1)
         _ = eat_tok(read toks, inout st, 53)
@@ -2089,7 +2131,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         _ = try emit_str(inout out, read eq)
         _ = try buf_append_int(inout out, iv.tmp)
         _ = try emit_str(inout out, read sc)
-        let vidx = try list_push(inout syms, Rec { tag: 7, s0: nt.start, l0: nt.len, a: iv.ty, b: 0, c: st.scope_depth + 1, d: 3 })
+        let vidx = try list_push(inout syms, Rec { tag: 7, s0: nt.start, l0: nt.len, a: iv.ty, b: 0, c: st.scope_depth +% 1, d: 3 })
         let widx = try list_push(inout syms, Rec { tag: 8, s0: nt.start, l0: nt.len, a: cfn_tok.start, b: cfn_tok.len, c: ckind, d: celem })
         set_pos(inout st, body_pos)
         let br = try parse_block(read src, read toks, inout syms, inout st, inout out)
@@ -2119,8 +2161,8 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         set_pos(inout st, after_pos)
         return ok(br)
     }
-    if t.kind == 1 and peek_tok(read toks, st.pos + 1).kind == 57 {
-        set_pos(inout st, st.pos + 2)
+    if t.kind == 1 and peek_tok(read toks, st.pos +% 1).kind == 57 {
+        set_pos(inout st, st.pos +% 2)
         let av = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
         _ = try mark_arg_taken(inout syms, av)
         let lidx = try find_local_idx(read src, read syms, st.var_start, t.start, t.len)
@@ -2202,28 +2244,28 @@ fn emit_fn_sig_c(src: read ByteBuf, syms: read List(Rec), fr: Rec, out: inout By
 fn emit_bodies_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Unit, Int) {
     set_pos(inout st, 0)
     if peek_tok(read toks, st.pos).kind == 10 {
-        set_pos(inout st, st.pos + 2)
+        set_pos(inout st, st.pos +% 2)
     }
     while peek_tok(read toks, st.pos).kind != 0 {
         if peek_tok(read toks, st.pos).kind == 35 {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
         }
         let k = peek_tok(read toks, st.pos).kind
         if k == 12 or k == 13 {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
         }
         if peek_tok(read toks, st.pos).kind == 11 {
             while peek_tok(read toks, st.pos).kind != 50 and peek_tok(read toks, st.pos).kind != 0 {
-                set_pos(inout st, st.pos + 1)
+                set_pos(inout st, st.pos +% 1)
             }
             skip_balanced_braces(read toks, inout st)
         } else if peek_tok(read toks, st.pos).kind == 14 {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
             let fnt = eat_tok(read toks, inout st, 1)
             let fidx = try find_fn_rec(read src, read syms, fnt.start, fnt.len)
             let fr = try list_get(read syms, fidx)
             while peek_tok(read toks, st.pos).kind != 50 and peek_tok(read toks, st.pos).kind != 0 {
-                set_pos(inout st, st.pos + 1)
+                set_pos(inout st, st.pos +% 1)
             }
             _ = try emit_fn_sig_c(read src, read syms, fr, inout out)
             let ob = " {\n"
@@ -2256,7 +2298,7 @@ fn emit_bodies_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Re
             let cb = "}\n\n"
             _ = try emit_str(inout out, read cb)
         } else {
-            set_pos(inout st, st.pos + 1)
+            set_pos(inout st, st.pos +% 1)
         }
     }
     let mn = "int main(int argc, char **argv) { g_rain_argc = argc; g_rain_argv = argv; return (int)rain_fn_main(); }\n"

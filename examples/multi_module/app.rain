@@ -7,7 +7,7 @@ pub fn run_flow(id: Int, amount: Int) -> Result(Int, Int) {
     with tok = Vault.mint(id, amount) {
         let tid = Vault.token_id(read tok)
         let extra = try MathOps.weighted_total(tid, 5)
-        let t2 = Vault.mint(id + 1, amount)
+        let t2 = Vault.mint(id +% 1, amount)
         let net = try Vault.settle(take t2)
         return add_checked(extra, net)
     } close Vault.revoke(take tok)

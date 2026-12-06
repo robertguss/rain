@@ -313,14 +313,40 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
     fprintf(o, ");\n");
 }
 
+static void emit_expr_binary(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+    FILE *o = em->out;
+    char lv[RAIN_IDENT_LEN_MAX];
+    char rv[RAIN_IDENT_LEN_MAX];
+    emit_expr(em, e->u.binary.lhs, lv);
+    emit_expr(em, e->u.binary.rhs, rv);
+    TokKind op = e->u.binary.op;
+    if (op == TK_PLUS_WRAP) {
+        fprintf(o, "    int64_t %s = (int64_t)((uint64_t)(%s) + (uint64_t)(%s));\n",
+                out_var, lv, rv);
+    } else if (op == TK_MINUS_WRAP) {
+        fprintf(o, "    int64_t %s = (int64_t)((uint64_t)(%s) - (uint64_t)(%s));\n",
+                out_var, lv, rv);
+    } else if (op == TK_STAR_WRAP) {
+        fprintf(o, "    int64_t %s = (int64_t)((uint64_t)(%s) * (uint64_t)(%s));\n",
+                out_var, lv, rv);
+    } else if (op == TK_SLASH) {
+        fprintf(o, "    int64_t %s = rain_div_unchecked(%s, %s);\n", out_var, lv, rv);
+    } else if (op == TK_PERCENT) {
+        fprintf(o, "    int64_t %s = rain_mod_trap(%s, %s);\n", out_var, lv, rv);
+    } else if ((op == TK_PLUS || op == TK_MINUS || op == TK_STAR) &&
+               !e->u.binary.arith_proved_safe) {
+        const char *fn = (op == TK_PLUS) ? "rain_add_trap"
+                       : (op == TK_MINUS) ? "rain_sub_trap" : "rain_mul_trap";
+        fprintf(o, "    int64_t %s = %s(%s, %s);\n", out_var, fn, lv, rv);
+    } else {
+        fprintf(o, "    %s %s = (%s %s %s);\n", ct, out_var, lv, binary_c_op(op), rv);
+    }
+}
+
 static void emit_expr_compound(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     FILE *o = em->out;
     if (e->kind == EX_BINARY) {
-        char lv[RAIN_IDENT_LEN_MAX];
-        char rv[RAIN_IDENT_LEN_MAX];
-        emit_expr(em, e->u.binary.lhs, lv);
-        emit_expr(em, e->u.binary.rhs, rv);
-        fprintf(o, "    %s %s = (%s %s %s);\n", ct, out_var, lv, binary_c_op(e->u.binary.op), rv);
+        emit_expr_binary(em, e, ct, out_var);
         return;
     }
     if (e->kind == EX_TRY) {
@@ -397,11 +423,31 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
             fprintf(o, "    %s %s = %s.%s;\n", ct, out_var, bv, e->u.field.field_name);
             return;
         }
+        case EX_INDEX: {
+            char bp[RAIN_IDENT_LEN_MAX];
+            char iv[RAIN_IDENT_LEN_MAX];
+            emit_var_or_addr(em, e->u.index_expr.base, bp);
+            emit_expr(em, e->u.index_expr.index, iv);
+            const char *bname = e->u.index_expr.base->resolved_type->name;
+            if (strcmp(bname, "Slice") == 0) {
+                fprintf(o, "    int64_t %s = (int64_t)(%s)->ptr[%s];\n", out_var, bp, iv);
+            } else if (strcmp(bname, "List") == 0) {
+                fprintf(o, "    %s %s = (%s)->items[%s];\n", ct, out_var, bp, iv);
+            } else {
+                fprintf(o, "    int64_t %s = (int64_t)(%s)->data[%s];\n", out_var, bp, iv);
+            }
+            return;
+        }
         case EX_UNARY: {
             char ov[RAIN_IDENT_LEN_MAX];
             emit_expr(em, e->u.unary.operand, ov);
-            const char *op = (e->u.unary.op == TK_NOT) ? "!" : "-";
-            fprintf(o, "    %s %s = %s(%s);\n", ct, out_var, op, ov);
+            if (e->u.unary.op == TK_NOT) {
+                fprintf(o, "    bool %s = !(%s);\n", out_var, ov);
+            } else if (e->u.unary.neg_proved_safe) {
+                fprintf(o, "    int64_t %s = -(%s);\n", out_var, ov);
+            } else {
+                fprintf(o, "    int64_t %s = rain_neg_trap(%s);\n", out_var, ov);
+            }
             return;
         }
         case EX_OK:

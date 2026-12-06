@@ -14,14 +14,14 @@ void yyerror(const char *s);
 %token KW_READ KW_INOUT KW_TAKE KW_OK KW_ERR KW_TRUE KW_FALSE
 %token KW_AND KW_OR KW_NOT
 %token UPPER_IDENT LOWER_IDENT INT_LIT STR_LIT
-%token ARROW EQEQ BANGEQ LE GE UNDERSCORE
+%token ARROW EQEQ BANGEQ LE GE UNDERSCORE PLUS_WRAP MINUS_WRAP STAR_WRAP
 %token ILLEGAL
 
 %left KW_OR
 %left KW_AND
 %nonassoc EQEQ BANGEQ '<' '>' LE GE
-%left '+' '-'
-%left '*' '/' '%'
+%left '+' '-' PLUS_WRAP MINUS_WRAP
+%left '*' '/' '%' STAR_WRAP
 %right KW_NOT UNARY_MINUS KW_TRY
 
 %%
@@ -247,7 +247,10 @@ expr
     | expr GE expr
     | expr '+' expr
     | expr '-' expr
+    | expr PLUS_WRAP expr
+    | expr MINUS_WRAP expr
     | expr '*' expr
+    | expr STAR_WRAP expr
     | expr '/' expr
     | expr '%' expr
     | KW_NOT expr
@@ -259,6 +262,7 @@ postfix_expr
     : primary_expr
     | postfix_expr '.' LOWER_IDENT
     | postfix_expr '.' LOWER_IDENT '(' opt_call_args ')'
+    | postfix_expr '[' expr ']'
     ;
 
 primary_expr
@@ -288,7 +292,10 @@ cond_expr
     | cond_expr GE cond_expr
     | cond_expr '+' cond_expr
     | cond_expr '-' cond_expr
+    | cond_expr PLUS_WRAP cond_expr
+    | cond_expr MINUS_WRAP cond_expr
     | cond_expr '*' cond_expr
+    | cond_expr STAR_WRAP cond_expr
     | cond_expr '/' cond_expr
     | cond_expr '%' cond_expr
     | KW_NOT cond_expr
@@ -300,6 +307,7 @@ cond_postfix
     : cond_primary
     | cond_postfix '.' LOWER_IDENT
     | cond_postfix '.' LOWER_IDENT '(' opt_call_args ')'
+    | cond_postfix '[' expr ']'
     ;
 
 cond_primary

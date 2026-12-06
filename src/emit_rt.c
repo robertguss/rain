@@ -167,7 +167,10 @@ static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
     if (emit_res) { emit_result_typedef(tc, e->resolved_type); }
     else { scan_type_arenas(tc, e->resolved_type); }
     if (e->kind == EX_FIELD) { scan_expr_types(tc, e->u.field.base, emit_res); }
-    else if (e->kind == EX_UNARY) { scan_expr_types(tc, e->u.unary.operand, emit_res); }
+    else if (e->kind == EX_INDEX) {
+        scan_expr_types(tc, e->u.index_expr.base, emit_res);
+        scan_expr_types(tc, e->u.index_expr.index, emit_res);
+    } else if (e->kind == EX_UNARY) { scan_expr_types(tc, e->u.unary.operand, emit_res); }
     else if (e->kind == EX_BINARY) {
         scan_expr_types(tc, e->u.binary.lhs, emit_res);
         scan_expr_types(tc, e->u.binary.rhs, emit_res);
@@ -253,7 +256,19 @@ static void emit_math_runtime(FILE *o) {
     fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n");
     fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = r };\n}\n");
     fprintf(o, "static inline int64_t rain_div_unchecked(int64_t a, int64_t b) {\n");
+    fprintf(o, "    if (b == 0 || (a == INT64_MIN && b == -1)) abort();\n");
     fprintf(o, "    return a / b;\n}\n");
+    fprintf(o, "static inline int64_t rain_mod_trap(int64_t a, int64_t b) {\n");
+    fprintf(o, "    if (b == 0 || (a == INT64_MIN && b == -1)) abort();\n");
+    fprintf(o, "    return a %% b;\n}\n");
+    fprintf(o, "static inline int64_t rain_add_trap(int64_t a, int64_t b) {\n");
+    fprintf(o, "    int64_t r = 0; if (__builtin_add_overflow(a, b, &r)) abort(); return r;\n}\n");
+    fprintf(o, "static inline int64_t rain_sub_trap(int64_t a, int64_t b) {\n");
+    fprintf(o, "    int64_t r = 0; if (__builtin_sub_overflow(a, b, &r)) abort(); return r;\n}\n");
+    fprintf(o, "static inline int64_t rain_mul_trap(int64_t a, int64_t b) {\n");
+    fprintf(o, "    int64_t r = 0; if (__builtin_mul_overflow(a, b, &r)) abort(); return r;\n}\n");
+    fprintf(o, "static inline int64_t rain_neg_trap(int64_t a) {\n");
+    fprintf(o, "    if (a == INT64_MIN) abort(); return -a;\n}\n");
 }
 
 static void emit_bytes_runtime(FILE *o) {

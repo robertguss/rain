@@ -47,29 +47,29 @@ fn parse_put_cmd[r](raw: read[r] Bytes) -> Result(KvCmd(r), Int) {
 
 fn shard_put(sh: inout KvShard, key: read Bytes, bal: Int) -> Result(Int, Int) {
     if sh.a.used and bytes_eq(read sh.a.key, read key) {
-        let nv = sh.a.ver + 1
+        let nv = sh.a.ver +% 1
         let kcopy = try bytes_from_slice(try bytes_slice(read key, 0, bytes_len(read key)))
         let na = KvSlot { used: true, key: kcopy, bal: bal, ver: nv }
-        sh = KvShard { a: na, b: sh.b, ops: sh.ops + 1 }
+        sh = KvShard { a: na, b: sh.b, ops: sh.ops +% 1 }
         return ok(nv)
     }
     if sh.b.used and bytes_eq(read sh.b.key, read key) {
-        let nv = sh.b.ver + 1
+        let nv = sh.b.ver +% 1
         let kcopy = try bytes_from_slice(try bytes_slice(read key, 0, bytes_len(read key)))
         let nb = KvSlot { used: true, key: kcopy, bal: bal, ver: nv }
-        sh = KvShard { a: sh.a, b: nb, ops: sh.ops + 1 }
+        sh = KvShard { a: sh.a, b: nb, ops: sh.ops +% 1 }
         return ok(nv)
     }
     if not sh.a.used {
         let kcopy = try bytes_from_slice(try bytes_slice(read key, 0, bytes_len(read key)))
         let na = KvSlot { used: true, key: kcopy, bal: bal, ver: 1 }
-        sh = KvShard { a: na, b: sh.b, ops: sh.ops + 1 }
+        sh = KvShard { a: na, b: sh.b, ops: sh.ops +% 1 }
         return ok(1)
     }
     if not sh.b.used {
         let kcopy = try bytes_from_slice(try bytes_slice(read key, 0, bytes_len(read key)))
         let nb = KvSlot { used: true, key: kcopy, bal: bal, ver: 1 }
-        sh = KvShard { a: sh.a, b: nb, ops: sh.ops + 1 }
+        sh = KvShard { a: sh.a, b: nb, ops: sh.ops +% 1 }
         return ok(1)
     }
     return err(2)
@@ -95,8 +95,8 @@ fn xfer_keys(
     let sb = try shard_get(read src, read sk)
     let db = try shard_get(read dst, read dk)
     if sb >= amt {
-        _ = try shard_put(inout src, read sk, sb - amt)
-        _ = try shard_put(inout dst, read dk, db + amt)
+        _ = try shard_put(inout src, read sk, sb -% amt)
+        _ = try shard_put(inout dst, read dk, db +% amt)
     }
     return ok(print_noop())
 }
@@ -136,7 +136,7 @@ fn run_ring_worker(
             let k0 = "acct0"
             _ = xfer_keys(inout s3, inout s0, read k3, read k0, step)
         }
-        ops = ops + 4
+        ops = ops +% 4
         i = i + 1
     }
     return ops
@@ -156,9 +156,9 @@ fn persist_and_replay_wal(path: read Bytes, total_ops: Int) -> Result(Int, Int) 
     with var wal = try list_new(WalRec, 16) {
         let now = clock_now_ms()
         _ = try list_push(inout wal, WalRec { ts: now, shard_id: 0, delta: total_ops })
-        _ = try list_push(inout wal, WalRec { ts: now + 1, shard_id: 1, delta: 1000 })
-        _ = try list_push(inout wal, WalRec { ts: now + 2, shard_id: 2, delta: 1000 })
-        _ = try list_push(inout wal, WalRec { ts: now + 3, shard_id: 3, delta: 1000 })
+        _ = try list_push(inout wal, WalRec { ts: now +% 1, shard_id: 1, delta: 1000 })
+        _ = try list_push(inout wal, WalRec { ts: now +% 2, shard_id: 2, delta: 1000 })
+        _ = try list_push(inout wal, WalRec { ts: now +% 3, shard_id: 3, delta: 1000 })
         with var out = try buf_new(1024) {
             var idx = 0
             while idx < list_len(read wal) {
@@ -226,7 +226,7 @@ fn main() -> Int {
         }
     }
 
-    let total_ops = w0 + w1 + w2 + w3
+    let total_ops = w0 +% w1 +% w2 +% w3
     let wal_path = "/tmp/rain_m51_kv.wal"
     var wal_recs = 0
     handle Files with OsFiles {
@@ -245,7 +245,7 @@ fn main() -> Int {
         let b1 = unwrap_or(shard_get(read s1, read k1), -1)
         let b2 = unwrap_or(shard_get(read s2, read k2), -1)
         let b3 = unwrap_or(shard_get(read s3, read k3), -1)
-        print_int(b0 + b1 + b2 + b3)
+        print_int(b0 +% b1 +% b2 +% b3)
     }
     print_int(wal_recs)
     return 0
@@ -289,7 +289,7 @@ test "hermetic kv command parser, sharded conservation, and mock WAL" {
         let b1 = unwrap_or(shard_get(read s1, read k1), 0)
         let b2 = unwrap_or(shard_get(read s2, read k2), 0)
         let b3 = unwrap_or(shard_get(read s3, read k3), 0)
-        expect_eq(b0 + b1 + b2 + b3, 2000)
+        expect_eq(b0 +% b1 +% b2 +% b3, 2000)
     }
     let mpath = "/virtual/kv.wal"
     handle Files with MockFiles {

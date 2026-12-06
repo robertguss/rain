@@ -24,7 +24,7 @@ void *arena_alloc(RainArena *arena, size_t size_bytes) {
     assert(arena != NULL);
     assert(arena->base != NULL);
     assert(size_bytes > 0);
-    size_t aligned = (arena->offset_bytes + 7u) & ~(size_t)7u;
+    size_t aligned = (arena->offset_bytes + 15u) & ~(size_t)15u;
     if (aligned > arena->capacity_bytes || size_bytes > arena->capacity_bytes - aligned) {
         fprintf(stderr, "rainc internal error: upfront arena capacity exhausted\n");
         abort();

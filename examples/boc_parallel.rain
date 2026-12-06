@@ -11,8 +11,8 @@ struct WorkConfig {
 
 fn transfer_step(src: inout Account, dst: inout Account, amt: Int) -> Unit {
     if src.bal >= amt {
-        src = Account { bal: src.bal - amt }
-        dst = Account { bal: dst.bal + amt }
+        src = Account { bal: src.bal -% amt }
+        dst = Account { bal: dst.bal +% amt }
     }
 }
 
@@ -30,7 +30,7 @@ fn run_ring(a: Cown(Account), b: Cown(Account), c: Cown(Account), cfg: read Work
         when (c, a) {
             transfer_step(inout c, inout a, amt)
         }
-        ops = ops + 3
+        ops = ops +% 3
         i = i + 1
     }
     return ops
@@ -61,9 +61,9 @@ fn main() -> Int {
         }
     }
 
-    print_int(ops1 + ops2 + ops3 + ops4)
+    print_int(ops1 +% ops2 +% ops3 +% ops4)
     when (a, b, c) {
-        print_int(a.bal + b.bal + c.bal)
+        print_int(a.bal +% b.bal +% c.bal)
     }
     return 0
 }
@@ -83,8 +83,8 @@ test "parallel scope fork-join conserves balance" {
             w2 = run_ring(c, b, a, read cfg)
         }
     }
-    expect_eq(w1 + w2, 1200)
+    expect_eq(w1 +% w2, 1200)
     when (a, b, c) {
-        expect_eq(a.bal + b.bal + c.bal, 1500)
+        expect_eq(a.bal +% b.bal +% c.bal, 1500)
     }
 }

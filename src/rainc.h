@@ -107,7 +107,10 @@ typedef enum {
     TK_MINUS,
     TK_STAR,
     TK_SLASH,
-    TK_PERCENT
+    TK_PERCENT,
+    TK_PLUS_WRAP,
+    TK_MINUS_WRAP,
+    TK_STAR_WRAP
 } TokKind;
 
 typedef struct {
@@ -182,6 +185,7 @@ typedef enum {
     EX_TYPE_ARG,
     EX_VAR,
     EX_FIELD,
+    EX_INDEX,
     EX_UNARY,
     EX_BINARY,
     EX_CALL,
@@ -223,13 +227,19 @@ struct Expr {
             char field_name[RAIN_IDENT_LEN_MAX];
         } field;
         struct {
+            Expr *base;
+            Expr *index;
+        } index_expr;
+        struct {
             TokKind op;
             Expr *operand;
+            bool neg_proved_safe;
         } unary;
         struct {
             TokKind op;
             Expr *lhs;
             Expr *rhs;
+            bool arith_proved_safe;
         } binary;
         struct {
             char callee_mod[RAIN_IDENT_LEN_MAX];
@@ -382,6 +392,7 @@ typedef struct {
     uint32_t param_count;
     TypeRef *ret_type;
     uint32_t effects;
+    bool uses_cown_sync;
     Stmt **body;
     uint32_t body_count;
     uint32_t line;
@@ -459,6 +470,7 @@ Token *lex_source(RainArena *arena, const char *source, size_t length_bytes,
 Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_count, DiagList *dl);
 void merge_imported_iface(RainArena *arena, Program *prog, const Program *iface, DiagList *dl);
 void check_program(RainArena *arena, Program *prog, DiagList *dl);
+void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl);
 bool emit_iface(const Program *prog, const char *out_path, DiagList *dl);
 bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl);
 void c_type_name(const TypeRef *ty, char buf[128]);

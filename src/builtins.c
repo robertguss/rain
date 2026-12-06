@@ -378,6 +378,11 @@ static TypeRef *check_cown_builtin(Checker *ck, Expr *e, Env *env,
         return &TY_INT;
     }
     if (strcmp(e->u.call.callee, "cown_read") == 0) {
+        if (ck->when_depth > 0u) {
+            diag_add(ck->dl, "R606", e->line, e->col,
+                     "cannot call 'cown_read' inside a 'when' block (prevents ABBA deadlock)",
+                     "include the cown in the enclosing when(...) clause instead");
+        }
         if (!type_is_free(ck->prog, ct->arg0, 0u)) {
             diag_add(ck->dl, "R602", e->line, e->col,
                      "cown_read requires Cown(T) with Free payload",
@@ -390,6 +395,11 @@ static TypeRef *check_cown_builtin(Checker *ck, Expr *e, Env *env,
 
 static TypeRef *check_net_builtin(Checker *ck, Expr *e, Env *env,
                                   TypeRef *ret_ty, uint32_t effs) {
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", e->line, e->col,
+                 "cannot perform blocking Net I/O inside a 'when' block",
+                 "perform network I/O outside 'when' blocks");
+    }
     if ((effs & EFF_NET) == 0u) {
         diag_add(ck->dl, "R501", e->line, e->col, "net builtin requires unhandled 'Net' effect",
                  "add 'with Net' to function signature or wrap in 'handle Net with ...'");
@@ -416,6 +426,11 @@ static TypeRef *check_net_builtin(Checker *ck, Expr *e, Env *env,
 
 static TypeRef *check_files_builtin(Checker *ck, Expr *e, Env *env,
                                     TypeRef *ret_ty, uint32_t effs) {
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", e->line, e->col,
+                 "cannot perform blocking Files I/O inside a 'when' block",
+                 "perform file I/O outside 'when' blocks");
+    }
     if ((effs & EFF_FILES) == 0u) {
         diag_add(ck->dl, "R501", e->line, e->col, "file builtin requires unhandled 'Files' effect",
                  "add 'with Files' or wrap in 'handle Files with OsFiles / MockFiles'");

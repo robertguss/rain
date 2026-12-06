@@ -10,8 +10,14 @@ KEYWORDS = {
     "spawn", "read", "inout", "take", "ok", "err", "true", "false",
     "and", "or", "not",
 }
-BIN_OPS = {"->", "==", "!=", "<=", ">=", "=", "<", ">", "+", "*", "/", "%", "and", "or"}
-UNARY_PREV = {"", "(", "[", ",", ":", "=", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "return", "try", "and", "or", "not", "{"}
+BIN_OPS = {
+    "->", "==", "!=", "<=", ">=", "+%", "-%", "*%",
+    "=", "<", ">", "+", "*", "/", "%", "and", "or",
+}
+UNARY_PREV = {
+    "", "(", "[", ",", ":", "=", "==", "!=", "<=", ">=", "+%", "-%", "*%",
+    "<", ">", "+", "-", "*", "/", "%", "return", "try", "and", "or", "not", "{",
+}
 TOP_STARTERS = {"module", "import", "pub", "value", "linear", "arena", "struct", "extern", "fn", "test"}
 
 
@@ -73,7 +79,7 @@ def tokenize_rain(src: str, forbid_comments: bool = False) -> List[Tuple[str, st
             i = j
             continue
         two = src[i:i + 2]
-        if two in ("->", "==", "!=", "<=", ">="):
+        if two in ("->", "==", "!=", "<=", ">=", "+%", "-%", "*%"):
             tokens.append(("OP", two))
             i += 2
             continue

@@ -72,6 +72,9 @@ static bool lexer_match_two(Lexer *lx, uint8_t ch) {
     else if (ch == '!' && next == '=') { kind = TK_BANGEQ; }
     else if (ch == '<' && next == '=') { kind = TK_LE; }
     else if (ch == '>' && next == '=') { kind = TK_GE; }
+    else if (ch == '+' && next == '%') { kind = TK_PLUS_WRAP; }
+    else if (ch == '-' && next == '%') { kind = TK_MINUS_WRAP; }
+    else if (ch == '*' && next == '%') { kind = TK_STAR_WRAP; }
     if (kind == TK_EOF) {
         return false;
     }

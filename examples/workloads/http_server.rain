@@ -60,8 +60,8 @@ fn route_request(raw: read Bytes, stats: Cown(ServerStats), out: inout ByteBuf) 
     if slice_eq_bytes(req.method, read m_get) and slice_eq_bytes(req.path, read p_health) {
         when (stats) {
             stats = ServerStats {
-                reqs: stats.reqs + 1,
-                ok_200: stats.ok_200 + 1,
+                reqs: stats.reqs +% 1,
+                ok_200: stats.ok_200 +% 1,
                 err_404: stats.err_404,
                 sum_val: stats.sum_val
             }
@@ -79,10 +79,10 @@ fn route_request(raw: read Bytes, stats: Cown(ServerStats), out: inout ByteBuf) 
             let delta = try slice_parse_int(num_s)
             when (stats) {
                 stats = ServerStats {
-                    reqs: stats.reqs + 1,
-                    ok_200: stats.ok_200 + 1,
+                    reqs: stats.reqs +% 1,
+                    ok_200: stats.ok_200 +% 1,
                     err_404: stats.err_404,
-                    sum_val: stats.sum_val + delta
+                    sum_val: stats.sum_val +% delta
                 }
             }
             let snap = cown_read(stats)
@@ -93,9 +93,9 @@ fn route_request(raw: read Bytes, stats: Cown(ServerStats), out: inout ByteBuf) 
 
     when (stats) {
         stats = ServerStats {
-            reqs: stats.reqs + 1,
+            reqs: stats.reqs +% 1,
             ok_200: stats.ok_200,
-            err_404: stats.err_404 + 1,
+            err_404: stats.err_404 +% 1,
             sum_val: stats.sum_val
         }
     }

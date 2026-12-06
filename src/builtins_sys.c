@@ -116,6 +116,11 @@ static TypeRef *check_buf_slice_and_files(Checker *ck, Expr *e, Env *env,
         TypeRef *sl = type_make(ck->arena, "Slice", type_make(ck->arena, reg, NULL, NULL), NULL);
         return type_make(ck->arena, "Result", sl, &TY_INT);
     }
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", e->line, e->col,
+                 "cannot perform blocking Files I/O inside a 'when' block",
+                 "perform file I/O outside 'when' blocks");
+    }
     if ((effs & EFF_FILES) == 0u) {
         diag_add(ck->dl, "R501", e->line, e->col, "file buffer op requires 'Files' effect",
                  "add 'with Files' or wrap in 'handle Files with OsFiles / MockFiles'");
@@ -242,26 +247,35 @@ static TypeRef *check_bytes_slice_ext(Checker *ck, Expr *e, Env *env,
     return &TY_RES_UNIT;
 }
 
+static TypeRef *check_args_builtin(Checker *ck, Expr *e, Env *env,
+                                   TypeRef *ret_ty, uint32_t effs) {
+    if ((effs & EFF_ENV) == 0u) {
+        diag_add(ck->dl, "R501", e->line, e->col, "args builtin requires 'Env' effect",
+                 "add 'with Env' or wrap in 'handle Env with OsEnv / MockEnv'");
+    }
+    if (strcmp(e->u.call.callee, "args_count") == 0) {
+        if (e->u.call.arg_count != 0u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "args_count takes 0 args", "remove arg");
+        }
+        return &TY_INT;
+    }
+    if (e->u.call.arg_count != 1u ||
+        !type_eq(check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ), &TY_INT)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "args_get expects (Int)", "pass index");
+    }
+    return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+}
+
 static TypeRef *check_tcp_and_args(Checker *ck, Expr *e, Env *env,
                                    TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
     if (strcmp(c, "args_count") == 0 || strcmp(c, "args_get") == 0) {
-        if ((effs & EFF_ENV) == 0u) {
-            diag_add(ck->dl, "R501", e->line, e->col, "args builtin requires 'Env' effect",
-                     "add 'with Env' or wrap in 'handle Env with OsEnv / MockEnv'");
-        }
-        if (strcmp(c, "args_count") == 0) {
-            if (e->u.call.arg_count != 0u) {
-                diag_add(ck->dl, "R309", e->line, e->col, "args_count takes 0 args", "remove arg");
-            }
-            return &TY_INT;
-        }
-        if (e->u.call.arg_count != 1u ||
-            !type_eq(check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ),
-                     &TY_INT)) {
-            diag_add(ck->dl, "R303", e->line, e->col, "args_get expects (Int)", "pass index");
-        }
-        return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+        return check_args_builtin(ck, e, env, ret_ty, effs);
+    }
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", e->line, e->col,
+                 "cannot perform blocking TCP I/O inside a 'when' block",
+                 "perform TCP I/O outside 'when' blocks");
     }
     if ((effs & EFF_NET) == 0u) {
         diag_add(ck->dl, "R501", e->line, e->col, "tcp builtin requires 'Net' effect",

@@ -179,6 +179,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/ffi_demo/app.rain", ["3421780262", "2309207507", "10"]),
         ("examples/workloads/kv_store.rain", ["4000", "4000", "4"]),
         ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"]),
+        ("examples/wuffs_bounds.rain", ["60", "30", "264", "198", "160", "65", "67", "1"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -559,7 +560,107 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         ),
         (
             "accept_arena_mutation_with_live_handle",
-            "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v + handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
+            "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v +% handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
+            None,
+        ),
+        (
+            "reject_when_nested_direct",
+            "module T\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { when (b) { _ = a +% b } } }\n",
+            "R606",
+        ),
+        (
+            "reject_when_calls_when_helper",
+            "module T\nfn inner(b: Cown(Int)) -> Unit { when (b) { b = b +% 1 } }\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { inner(b) } }\n",
+            "R606",
+        ),
+        (
+            "reject_when_calls_transitive_when_helper",
+            "module T\nfn leaf(b: Cown(Int)) -> Unit { when (b) { b = b +% 1 } }\nfn mid(b: Cown(Int)) -> Unit { leaf(b) }\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { mid(b) } }\n",
+            "R606",
+        ),
+        (
+            "reject_when_cown_read",
+            "module T\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { let v = cown_read(b)\n a = a +% v } }\n",
+            "R606",
+        ),
+        (
+            "reject_when_scope_nested",
+            "module T\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { scope { spawn [b] { _ = cown_id(b) } } } }\n",
+            "R606",
+        ),
+        (
+            "reject_when_blocking_io",
+            "module T\nfn bad() -> Result(Int, Int) with Files { let a = cown_new(1)\n let p = \"/tmp/x\"\n when (a) { _ = file_read(read p) }\n return ok(0) }\n",
+            "R606",
+        ),
+        (
+            "reject_unproved_add_no_panic",
+            "module T\nfn bad(a: Int, b: Int) -> Int { return a + b }\n",
+            "R503",
+        ),
+        (
+            "reject_unproved_sub_no_panic",
+            "module T\nfn bad(a: Int, b: Int) -> Int { return a - b }\n",
+            "R503",
+        ),
+        (
+            "reject_unproved_mul_no_panic",
+            "module T\nfn bad(a: Int, b: Int) -> Int { return a * b }\n",
+            "R503",
+        ),
+        (
+            "reject_unproved_neg_no_panic",
+            "module T\nfn bad(a: Int) -> Int { return -a }\n",
+            "R503",
+        ),
+        (
+            "reject_while_le_overflow",
+            "module T\nfn bad(n: Int) -> Int { var i = 0\n while i <= n { i = i + 1 }\n return i }\n",
+            "R503",
+        ),
+        (
+            "accept_proved_guarded_arith",
+            "module T\nfn ok_g(a: Int, b: Int) -> Int { if a >= 0 and a <= 1000 and b >= 0 and b <= 1000 { return a * b + a - b }\n return 0 }\n",
+            None,
+        ),
+        (
+            "accept_wrapping_ops",
+            "module T\nfn ok_w(a: Int, b: Int) -> Int { return (a +% b) *% (a -% b) }\n",
+            None,
+        ),
+        (
+            "accept_unproved_arith_with_panic",
+            "module T\nfn ok_p(a: Int, b: Int) -> Int with Panic { return a + b - a * b }\n",
+            None,
+        ),
+        (
+            "reject_unproved_list_index",
+            "module T\nfn bad(xs: read List(Int), i: Int) -> Int { return xs[i] }\n",
+            "R504",
+        ),
+        (
+            "reject_unproved_neg_index",
+            "module T\nfn bad(xs: read List(Int), i: Int) -> Int { if i < list_len(read xs) { return xs[i] }\n return 0 }\n",
+            "R504",
+        ),
+        (
+            "reject_unproved_index_after_pop",
+            "module T\nfn bad(xs: inout List(Int), i: Int) -> Int { if i >= 0 and i < list_len(read xs) { _ = list_pop(inout xs)\n return xs[i] }\n return 0 }\n",
+            "R504",
+        ),
+        (
+            "reject_unproved_index_plus_one",
+            "module T\nfn bad(b: read Bytes, i: Int) -> Int { if i >= 0 and i < bytes_len(read b) { return b[i + 1] }\n return 0 }\n",
+            "R504",
+        ),
+        (
+            "accept_proved_demorgan_index",
+            "module T\nfn ok_dm(b: read Bytes, i: Int) -> Int { if i < 0 or i >= bytes_len(read b) { return -1 }\n return b[i] }\n",
+            None,
+        ),
+        (
+            "accept_proved_pair_index",
+            "module T\nfn ok_pr(b: read ByteBuf) -> Int { var i = 0\n var s = 0\n while i + 1 < buf_len(read b) { s = s +% b[i] +% b[i + 1]\n i = i + 1 }\n return s }\n",
             None,
         ),
     ]
@@ -607,6 +708,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/ffi_demo/app.rain", 1),
         ("examples/workloads/kv_store.rain", 1),
         ("examples/workloads/http_server.rain", 1),
+        ("examples/wuffs_bounds.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         if res.returncode != 0:
@@ -614,7 +716,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 12/12 inline tests across 10 modules")
+    print("PASS [rain test --json --sanitize] 13/13 inline tests across 11 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -814,7 +916,8 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
                 if chk.returncode != 0 or not json.loads(chk.stdout).get("ok"):
                     raise AssertionError(f"formatted {ex} failed rain check: {chk.stdout}")
         ll_fmt = run_cmd([sys.executable, str(RAIN_CLI), "format", "examples/linear_ledger.rain"], env=env).stdout
-        if "src.bal - amt" not in ll_fmt or "unwrap_or(a1, -1)" not in ll_fmt:
+        wb_fmt = run_cmd([sys.executable, str(RAIN_CLI), "format", "examples/wuffs_bounds.rain"], env=env).stdout
+        if "a * b + a - b" not in wb_fmt or "xs[n - 1]" not in wb_fmt or "unwrap_or(a1, -1)" not in ll_fmt:
             raise AssertionError("binary/unary minus spacing regression in rain format")
 
         ugly = td / "ugly.rain"

@@ -64,9 +64,10 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
 ## Phase 6 — Rain v0.2 Architecture & Production Foundations *(Active)*
 Backed by [`docs/research/05-v02-architecture-review.md`](research/05-v02-architecture-review.md):
 - [x] **v0.2-0 — Charter Amendment & Comment Policy:** Allow single-form `//` line comments in the Rain language spec while shipping first-class `--forbid-comments` across `rainc`, `tools/rain.py`, and `rain format` (strictly enforced across this repo).
-- [ ] **v0.2a — Soundness Fixes & Stage-1-Proven Ergonomics:**
-  - Close the nested-`when` / `cown_read` call-graph ABBA deadlock hole statically (`R606`).
-  - Eliminate silent C signed overflow UB via a Wuffs-style $O(n)$ forward interval & flow-fact prover (proving `xs[i]` in-bounds and loop arithmetic overflow-free with zero runtime checks, plus explicit wrapping `+%`/`-%`/`*%` and `R503`/`R504` diagnostics).
+- [x] **v0.2a-1 — ABBA Deadlock Closure & Wuffs $O(n)$ Interval/Bounds Prover:**
+  - Closed nested-`when`, `scope`-in-`when`, `cown_read`-in-`when`, blocking `Net`/`Files`/`Ffi`-in-`when`, and transitive call-graph ABBA deadlocks statically (`R606`).
+  - Eliminated C signed overflow UB via a Wuffs-style $O(n)$ forward 128-bit interval & relational flow-fact prover (`src/interval.c`), proving zero-bounds-check `xs[i]` (`R504`) and loop/guarded arithmetic (`R503`), plus explicit wrapping `+%`/`-%`/`*%` and trapping `with Panic` runtime helpers (`examples/wuffs_bounds.rain`).
+- [ ] **v0.2a-2 — Stage-1-Proven Ergonomics:**
   - In-place field/index mutation (`st.pos = ...`, `st.pos += 1`, `xs[i] = v`), data-carrying `enum` + exhaustive `match` (including `Result`), `()` unit literal, char literals (`' '`), bitwise ops (`&`, `|`, `^`, `<<`, `>>`), `const`, `'static` zero-copy string slices, and flat `defer`.
 - [ ] **v0.2b — Region-First Memory & Composable Concurrency:**
   - Monotonic infallible `Arena(T)` (`arena[h].field += 1` with zero `Result`/generation check) + removable generational `Pool(T)` + `O(1)` `freeze` + local field-path disjointness + non-lexical last-use release.

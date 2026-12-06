@@ -123,6 +123,7 @@ static const char *expr_root_var(const Expr *expr) {
     if (expr == NULL) { return NULL; }
     if (expr->kind == EX_VAR) { return expr->u.var_name; }
     if (expr->kind == EX_FIELD) { return expr_root_var(expr->u.field.base); }
+    if (expr->kind == EX_INDEX) { return expr_root_var(expr->u.index_expr.base); }
     return NULL;
 }
 
@@ -214,6 +215,27 @@ static TypeRef *check_expr_field(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty
     char msg[160];
     snprintf(msg, sizeof(msg), "struct '%s' has no field '%s'", sd->name, e->u.field.field_name);
     diag_add(ck->dl, "R305", e->line, e->col, msg, "check field name spelling");
+    return &TY_UNIT;
+}
+
+static TypeRef *check_expr_index(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    TypeRef *base_ty = check_expr(ck, e->u.index_expr.base, env, ret_ty, effs, MODE_READ);
+    TypeRef *idx_ty = check_expr(ck, e->u.index_expr.index, env, ret_ty, effs, MODE_READ);
+    if (!type_eq(idx_ty, &TY_INT)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "index expression must have type Int",
+                 "pass an Int index");
+    }
+    if (strcmp(base_ty->name, "Slice") == 0 || strcmp(base_ty->name, "Bytes") == 0 ||
+        strcmp(base_ty->name, "ByteBuf") == 0) {
+        return &TY_INT;
+    }
+    if (strcmp(base_ty->name, "List") == 0 && base_ty->arg0 != NULL) {
+        return base_ty->arg0;
+    }
+    char msg[180];
+    snprintf(msg, sizeof(msg), "cannot index value of type '%s'", base_ty->name);
+    diag_add(ck->dl, "R303", e->line, e->col, msg,
+             "index only Slice, Bytes, ByteBuf, or List(T)");
     return &TY_UNIT;
 }
 
@@ -447,6 +469,13 @@ static bool bind_user_call_region(Checker *ck, const FnDef *fn, const ParamDef *
 
 static TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env,
                                 TypeRef *ret_ty, uint32_t effs) {
+    if (ck->when_depth > 0u && fn->uses_cown_sync) {
+        char msg[180];
+        snprintf(msg, sizeof(msg),
+                 "cannot call '%s' inside when (uses cown sync or blocking I/O)", fn->name);
+        diag_add(ck->dl, "R606", e->line, e->col, msg,
+                 "acquire all cowns in one outer when(...) and perform I/O outside when");
+    }
     if ((fn->effects & ~effs) != 0u) {
         char msg[160];
         snprintf(msg, sizeof(msg), "call '%s' requires unhandled effect(s)", fn->name);
@@ -535,6 +564,7 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
             break;
         case EX_VAR: res = check_expr_var(ck, e, env, expect_mode); break;
         case EX_FIELD: res = check_expr_field(ck, e, env, ret_ty, effs); break;
+        case EX_INDEX: res = check_expr_index(ck, e, env, ret_ty, effs); break;
         case EX_UNARY: {
             TypeRef *op_ty = check_expr(ck, e->u.unary.operand, env, ret_ty, effs, MODE_READ);
             if (e->u.unary.op == TK_NOT) {
@@ -725,6 +755,11 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     if (is_builtin_close && missing_net) {
         diag_add(ck->dl, "R501", st->line, st->col, "close fn requires unhandled 'Net' effect",
                  "add 'with Net' or wrap in 'handle Net with ...'");
+    } else if (is_builtin_close && ck->when_depth > 0u &&
+               (strcmp(st->u.with_st.close_fn, "tcp_close_listener") == 0 ||
+                strcmp(st->u.with_st.close_fn, "tcp_close_stream") == 0)) {
+        diag_add(ck->dl, "R606", st->line, st->col, "cannot close TCP socket inside 'when'",
+                 "manage TCP sockets outside 'when' blocks");
     } else if (!is_builtin_close) {
         const FnDef *cfn = find_fn_def(ck->prog, st->u.with_st.close_mod, st->u.with_st.close_fn);
         bool valid = cfn != NULL && cfn->param_count == 1u &&
@@ -735,6 +770,10 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         } else if ((cfn->effects & ~effs) != 0u) {
             diag_add(ck->dl, "R501", st->line, st->col, "close fn requires unhandled effect(s)",
                      "add required effect(s) to caller or wrap in 'handle'");
+        } else if (ck->when_depth > 0u && cfn->uses_cown_sync) {
+            diag_add(ck->dl, "R606", st->line, st->col,
+                     "cannot use close fn with cown sync or blocking I/O inside 'when'",
+                     "move resource management outside 'when'");
         }
     }
     Env *ienv = env_clone(ck, env);
@@ -762,6 +801,11 @@ static void check_stmt_when(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                             uint32_t effs, uint32_t scope_depth) {
     assert(st->u.when_st.cown_count > 0u);
     assert(st->u.when_st.cown_count <= RAIN_WHEN_COWN_MAX);
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", st->line, st->col,
+                 "nested 'when' block is forbidden (prevents ABBA deadlock)",
+                 "acquire all needed cowns together in a single outer when(a, b) clause");
+    }
     Env *wenv = env_clone(ck, env);
     for (uint32_t i = 0u; i < st->u.when_st.cown_count; i++) {
         const char *cname = st->u.when_st.cowns[i];
@@ -852,6 +896,11 @@ static void check_scope_sibling_races(Checker *ck, const Stmt *st) {
 static void check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                              uint32_t effs, uint32_t scope_depth) {
     assert(st->u.scope_st.spawn_count <= RAIN_SCOPE_SPAWN_MAX);
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", st->line, st->col,
+                 "cannot start 'scope' inside a 'when' block",
+                 "spawn concurrent tasks outside 'when' blocks");
+    }
     check_scope_sibling_races(ck, st);
     for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
         SpawnBlock *sb = &st->u.scope_st.spawns[s];
@@ -1112,10 +1161,112 @@ static void check_ffi_extern_sig(Checker *ck, const FnDef *fn) {
     }
 }
 
+static bool expr_has_cown_sync(const Program *prog, const Expr *e) {
+    if (e == NULL) { return false; }
+    if (e->kind == EX_FIELD) { return expr_has_cown_sync(prog, e->u.field.base); }
+    if (e->kind == EX_INDEX) {
+        return expr_has_cown_sync(prog, e->u.index_expr.base) ||
+               expr_has_cown_sync(prog, e->u.index_expr.index);
+    }
+    if (e->kind == EX_UNARY) { return expr_has_cown_sync(prog, e->u.unary.operand); }
+    if (e->kind == EX_BINARY) {
+        return expr_has_cown_sync(prog, e->u.binary.lhs) ||
+               expr_has_cown_sync(prog, e->u.binary.rhs);
+    }
+    if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
+        return expr_has_cown_sync(prog, e->u.wrap.inner);
+    }
+    if (e->kind == EX_STRUCT_LIT) {
+        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
+            if (expr_has_cown_sync(prog, e->u.slit.inits[i].value)) { return true; }
+        }
+        return false;
+    }
+    if (e->kind != EX_CALL) { return false; }
+    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        if (expr_has_cown_sync(prog, e->u.call.args[i].expr)) { return true; }
+    }
+    const char *c = e->u.call.callee;
+    if (e->u.call.callee_mod[0] == '\0') {
+        if (strcmp(c, "cown_read") == 0 || strncmp(c, "tcp_", 4) == 0 ||
+            strncmp(c, "net_", 4) == 0 || strncmp(c, "file_", 5) == 0) {
+            return true;
+        }
+    }
+    const FnDef *callee = find_fn_def(prog, e->u.call.callee_mod, c);
+    return callee != NULL && callee->uses_cown_sync;
+}
+
+static bool block_has_cown_sync(const Program *prog, Stmt *const *stmts, uint32_t count) {
+    for (uint32_t i = 0u; i < count; i++) {
+        const Stmt *st = stmts[i];
+        if (st->kind == ST_WHEN || st->kind == ST_SCOPE) { return true; }
+        if (st->kind == ST_LET && expr_has_cown_sync(prog, st->u.let_st.init)) { return true; }
+        if (st->kind == ST_UNPACK && expr_has_cown_sync(prog, st->u.unpack_st.init)) {
+            return true;
+        }
+        if (st->kind == ST_ASSIGN && expr_has_cown_sync(prog, st->u.assign_st.value)) {
+            return true;
+        }
+        if (st->kind == ST_DISCARD && expr_has_cown_sync(prog, st->u.discard_st.value)) {
+            return true;
+        }
+        if (st->kind == ST_RETURN && expr_has_cown_sync(prog, st->u.ret_st.value)) { return true; }
+        if (st->kind == ST_CALL && expr_has_cown_sync(prog, st->u.call_st.call_expr)) {
+            return true;
+        }
+        if (st->kind == ST_IF) {
+            if (expr_has_cown_sync(prog, st->u.if_st.cond) ||
+                block_has_cown_sync(prog, st->u.if_st.then_stmts, st->u.if_st.then_count) ||
+                block_has_cown_sync(prog, st->u.if_st.else_stmts, st->u.if_st.else_count)) {
+                return true;
+            }
+        } else if (st->kind == ST_WHILE) {
+            if (expr_has_cown_sync(prog, st->u.while_st.cond) ||
+                block_has_cown_sync(prog, st->u.while_st.body, st->u.while_st.body_count)) {
+                return true;
+            }
+        } else if (st->kind == ST_WITH) {
+            const FnDef *cfn = find_fn_def(prog, st->u.with_st.close_mod, st->u.with_st.close_fn);
+            if (expr_has_cown_sync(prog, st->u.with_st.init) ||
+                (cfn != NULL && cfn->uses_cown_sync) ||
+                strncmp(st->u.with_st.close_fn, "tcp_", 4) == 0 ||
+                block_has_cown_sync(prog, st->u.with_st.body, st->u.with_st.body_count)) {
+                return true;
+            }
+        } else if (st->kind == ST_HANDLE &&
+                   block_has_cown_sync(prog, st->u.handle_st.body, st->u.handle_st.body_count)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void compute_sync_callgraph(Program *prog) {
+    assert(prog != NULL);
+    uint32_t blocking = EFF_NET | EFF_FILES | EFF_FFI;
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        prog->fns[i].uses_cown_sync = ((prog->fns[i].effects & blocking) != 0u);
+    }
+    for (uint32_t iter = 0u; iter <= prog->fn_count; iter++) {
+        bool changed = false;
+        for (uint32_t i = 0u; i < prog->fn_count; i++) {
+            FnDef *fn = &prog->fns[i];
+            if (fn->is_extern || fn->uses_cown_sync) { continue; }
+            if (block_has_cown_sync(prog, fn->body, fn->body_count)) {
+                fn->uses_cown_sync = true;
+                changed = true;
+            }
+        }
+        if (!changed) { break; }
+    }
+}
+
 void check_program(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
+    compute_sync_callgraph(prog);
     Checker ck = {arena, prog, dl, 0u, 0u, 0u, 0u};
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         FnDef *fn = &prog->fns[i];
@@ -1164,5 +1315,8 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
         if (!ret) {
             check_unconsumed_from(&ck, &env, 0u, prog->tests[t].line, "test block exit");
         }
+    }
+    if (dl->count == 0u) {
+        check_intervals_and_bounds(arena, prog, dl);
     }
 }
