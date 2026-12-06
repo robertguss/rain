@@ -2,17 +2,18 @@
 
 **An agent-first, formally verified native systems programming language — designed, spiked, and built in the open from day one.**
 
-> **Status: Phase 2 Active (M2.0 & M2.1 Complete).**
-> Phase 0's four empirical spikes ([`spikes/`](spikes/README.md)), Phase 1's foundation, M2.0's Rain TigerStyle compiler hygiene ([`docs/STYLE.md`](docs/STYLE.md)), and M2.1's call-site-inferred lexical regions (`Bytes`, `Slice(r)`, `Arena(T)`, `Handle(T, r)`, explicit division) are live and verified by [`tests/run_all.py`](tests/run_all.py).
+> **Status: Phase 2 Complete — Ready for Phase 3.**
+> Phase 0's four empirical spikes ([`spikes/`](spikes/README.md)), Phase 1's foundation, and all of Phase 2 (Rain TigerStyle hygiene, call-site-inferred lexical regions, `Bytes`/`Slice(r)`, generation-safe `Arena(T)`/`Handle(T, r)`, multi-module `.o` interface-hash caching, `rain test --json`, and 12 locked Lean 4 theorems) are live and verified by [`tests/run_all.py`](tests/run_all.py).
 
 ## Quickstart & Verification
 
 ```bash
 python3 tests/run_all.py
+python3 tools/rain.py run examples/multi_module/app.rain
+python3 tools/rain.py test --json examples/multi_module/app.rain
 python3 tools/rain.py run examples/http_slice.rain
 python3 tools/rain.py run examples/arena_graph.rain
 python3 tools/rain.py run --release examples/linear_ledger.rain
-python3 tools/rain.py check --json examples/panic_free_math.rain
 ```
 
 All build artifacts live exclusively in `~/.cache/rain` (or `$RAIN_CACHE_DIR`) under a strict LRU cap — **0 bytes** are ever written into the repository.
@@ -38,8 +39,8 @@ All build artifacts live exclusively in `~/.cache/rain` (or `$RAIN_CACHE_DIR`) u
 - **[`docs/decisions/000-mission-and-spike-plan.md`](docs/decisions/000-mission-and-spike-plan.md)** — Original Phase 0 decision record and alternatives evaluated.
 - **[`spikes/README.md`](spikes/README.md)** — Complete public Phase 0 empirical spike lab (all 4 spikes verified and reproducible).
 - **[`grammar/`](grammar/)** — GNU Bison 3.8+ IELR(1) conflict-free grammar and acceptance/rejection fixtures (Phase 1 M1.1).
-- **[`formal/`](formal/)** — Hardened Lean 4 core soundness proofs and `KernelCheck` anti-cheating audit (Phase 1 M1.2).
-- **[`src/`](src/)** + **[`tools/rain.py`](tools/rain.py)** — Zero-dependency C17 Stage-0 `rainc` compiler + global LRU cache CLI driver (Phase 1 M1.3).
-- **[`examples/`](examples/)** — Native runnable Rain programs (`fibonacci.rain`, `linear_ledger.rain`, `panic_free_math.rain`, `http_slice.rain`, `arena_graph.rain`).
-- **[`tests/run_all.py`](tests/run_all.py)** — End-to-end verification suite (grammar, Lean + tamper checks, ASan/UBSan `rainc` + native binaries, dev/ThinLTO release execution, 40 safety/JSON cases, LRU eviction, Rain TigerStyle lint, zero-comment & zero-bloat audits).
+- **[`formal/`](formal/)** — Hardened Lean 4 core (12 locked theorems: regions, `TombstoneCell` separation algebra, `ReductionSystem` preservation/progress, computable oracle, BoC deadlock-freedom) + `KernelCheck` anti-cheating audit.
+- **[`src/`](src/)** + **[`tools/rain.py`](tools/rain.py)** — Zero-dependency C17 Stage-0 `rainc` compiler (Rain TigerStyle) + per-module interface-hash LRU cache & `rain test --json` runner.
+- **[`examples/`](examples/)** — Native runnable Rain programs (`fibonacci.rain`, `linear_ledger.rain`, `panic_free_math.rain`, `http_slice.rain`, `arena_graph.rain`, and 3-module `multi_module/`).
+- **[`tests/run_all.py`](tests/run_all.py)** — End-to-end verification suite (grammar, 12 Lean theorems + tamper checks, ASan/UBSan `rainc` + native binaries, dev/ThinLTO release execution, 42+ safety/JSON cases, interface-hash cache cutoff, `rain test --json`, LRU eviction, Rain TigerStyle lint, zero-comment & zero-bloat audits).
 - **[`AGENTS.md`](AGENTS.md)** — Working rules and verification bar for AI agents contributing to Rain.

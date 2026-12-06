@@ -125,6 +125,11 @@ def main() -> int:
             "RainCore.panic_free_never_traps",
             "RainCore.handler_discharges_net_effect",
             "RainCore.boc_always_has_unblocked_behaviour",
+            "RainCore.tombstone_sep_comm",
+            "RainCore.stale_handle_fails_after_remove_and_reuse",
+            "RainCore.multistep_preserves_effect_safety",
+            "RainCore.panic_free_multistep_progress",
+            "RainCore.oracle_sound_and_complete",
         ]
         rc, sigs, axioms, err = query_lean_kernel(source, theorems)
         if rc != 0 or len(sigs) != len(theorems):

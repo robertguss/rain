@@ -308,4 +308,179 @@ theorem boc_always_has_unblocked_behaviour
     exact hneq eqb.symm
   exact Nat.lt_of_le_of_ne hle hne_stamp
 
+inductive TombstoneCell where
+  | empty : TombstoneCell
+  | live : Nat → Nat → TombstoneCell
+  | tomb : Nat → TombstoneCell
+  deriving DecidableEq, Repr
+
+def TombstoneCell.sepAdd : TombstoneCell → TombstoneCell → Option TombstoneCell
+  | .empty, c => some c
+  | c, .empty => some c
+  | _, _ => none
+
+def TombstoneCell.remove : TombstoneCell → TombstoneCell
+  | .live g _ => .tomb (g + 1)
+  | c => c
+
+def TombstoneCell.reuse (newPayload : Nat) : TombstoneCell → TombstoneCell
+  | .tomb g => .live g newPayload
+  | c => c
+
+def TombstoneCell.lookup (handleGen : Nat) : TombstoneCell → Option Nat
+  | .live g payload => if g = handleGen then some payload else none
+  | _ => none
+
+theorem tombstone_sep_comm (a b : TombstoneCell) :
+    TombstoneCell.sepAdd a b = TombstoneCell.sepAdd b a := by
+  cases a <;> cases b <;> rfl
+
+theorem stale_handle_fails_after_remove_and_reuse
+    (gen payload newPayload : Nat) :
+    let removed := (TombstoneCell.live gen payload).remove
+    let reused := removed.reuse newPayload
+    removed.lookup gen = none ∧ reused.lookup gen = none := by
+  refine ⟨rfl, ?_⟩
+  show (if gen + 1 = gen then some newPayload else none) = none
+  split
+  · rename_i heq
+    exact absurd heq (Nat.succ_ne_self gen)
+  · rfl
+
+structure ReductionSystem (α : Type) where
+  step : α → α → Prop
+
+inductive MultiStep {α : Type} (rs : ReductionSystem α) : α → α → Prop where
+  | refl (a : α) : MultiStep rs a a
+  | trans {a b c : α} (h1 : rs.step a b) (h2 : MultiStep rs b c) : MultiStep rs a c
+
+inductive ExprStep : Expr → Expr → Prop where
+  | checkedDivZero (a : Nat) :
+      ExprStep (.checkedDiv a 0) (.val 0)
+  | checkedDivPos (a b : Nat) (hb : b > 0) :
+      ExprStep (.checkedDiv a b) (.val (a / b))
+  | uncheckedDivPos (a b : Nat) (hb : b > 0) :
+      ExprStep (.uncheckedDiv a b) (.val (a / b))
+  | netRead (fd : Nat) :
+      ExprStep (.netRead fd) (.val fd)
+  | handleNetVal (n : Nat) :
+      ExprStep (.handleNet (.val n)) (.val n)
+  | handleNetStep {e e' : Expr} (hs : ExprStep e e') :
+      ExprStep (.handleNet e) (.handleNet e')
+  | seqVal (n : Nat) (e2 : Expr) :
+      ExprStep (.seq (.val n) e2) e2
+  | seqStep {e1 e1' : Expr} (e2 : Expr) (hs : ExprStep e1 e1') :
+      ExprStep (.seq e1 e2) (.seq e1' e2)
+
+def exprRS : ReductionSystem Expr := { step := ExprStep }
+
+theorem step_preserves_effect
+    {r : EffectRow} {e e' : Expr}
+    (ht : HasEffect r e)
+    (hs : ExprStep e e') :
+    HasEffect r e' := by
+  induction hs generalizing r with
+  | checkedDivZero => exact HasEffect.val r 0
+  | checkedDivPos a b _ => exact HasEffect.val r (a / b)
+  | uncheckedDivPos a b _ => exact HasEffect.val r (a / b)
+  | netRead fd => exact HasEffect.val r fd
+  | handleNetVal n => exact HasEffect.val r n
+  | handleNetStep _ ih =>
+    cases ht with
+    | handleNet _ _ he => exact HasEffect.handleNet r _ (ih he)
+  | seqVal _ _ =>
+    cases ht with
+    | seq _ _ _ _ h2 => exact h2
+  | seqStep _ _ ih =>
+    cases ht with
+    | seq _ _ _ h1 h2 => exact HasEffect.seq r _ _ (ih h1) h2
+
+theorem multistep_preserves_effect_safety
+    {r : EffectRow} {e e' : Expr}
+    (ht : HasEffect r e)
+    (hms : MultiStep exprRS e e') :
+    HasEffect r e' := by
+  induction hms with
+  | refl => exact ht
+  | trans h1 _ ih => exact ih (step_preserves_effect ht h1)
+
+theorem panic_free_multistep_progress
+    {r : EffectRow} {e : Expr}
+    (ht : HasEffect r e)
+    (hnp : r.panic = false) :
+    (∃ n, e = .val n) ∨ (∃ e', exprRS.step e e') := by
+  induction ht with
+  | val _ n =>
+    exact Or.inl ⟨n, rfl⟩
+  | checkedDiv _ a b =>
+    cases b with
+    | zero => exact Or.inr ⟨.val 0, ExprStep.checkedDivZero a⟩
+    | succ k => exact Or.inr ⟨.val (a / (k + 1)), ExprStep.checkedDivPos a (k + 1) (Nat.succ_pos k)⟩
+  | uncheckedDiv _ _ _ hp =>
+    rw [hnp] at hp
+    cases hp
+  | netRead _ fd _ =>
+    exact Or.inr ⟨.val fd, ExprStep.netRead fd⟩
+  | handleNet _ inner _ ih =>
+    cases ih hnp with
+    | inl hv =>
+      rcases hv with ⟨n, rfl⟩
+      exact Or.inr ⟨.val n, ExprStep.handleNetVal n⟩
+    | inr hs =>
+      rcases hs with ⟨e', hstep⟩
+      exact Or.inr ⟨.handleNet e', ExprStep.handleNetStep hstep⟩
+  | seq _ e1 e2 _ _ ih1 _ =>
+    cases ih1 hnp with
+    | inl hv =>
+      rcases hv with ⟨n, rfl⟩
+      exact Or.inr ⟨e2, ExprStep.seqVal n e2⟩
+    | inr hs =>
+      rcases hs with ⟨e1', hstep⟩
+      exact Or.inr ⟨.seq e1' e2, ExprStep.seqStep e2 hstep⟩
+
+def checkEffectBool (r : EffectRow) : Expr → Bool
+  | .val _ => true
+  | .checkedDiv _ _ => true
+  | .uncheckedDiv _ _ => r.panic
+  | .netRead _ => r.net
+  | .handleNet e => checkEffectBool (r.add .net) e
+  | .seq e1 e2 => checkEffectBool r e1 && checkEffectBool r e2
+
+theorem oracle_sound_and_complete (r : EffectRow) (e : Expr) :
+    checkEffectBool r e = true ↔ HasEffect r e := by
+  induction e generalizing r with
+  | val n =>
+    constructor
+    · intro _; exact HasEffect.val r n
+    · intro _; rfl
+  | checkedDiv a b =>
+    constructor
+    · intro _; exact HasEffect.checkedDiv r a b
+    · intro _; rfl
+  | uncheckedDiv a b =>
+    constructor
+    · intro h; exact HasEffect.uncheckedDiv r a b h
+    · intro h; cases h with | uncheckedDiv _ _ _ hp => exact hp
+  | netRead fd =>
+    constructor
+    · intro h; exact HasEffect.netRead r fd h
+    · intro h; cases h with | netRead _ _ hn => exact hn
+  | handleNet inner ih =>
+    constructor
+    · intro h
+      exact HasEffect.handleNet r inner ((ih (r.add .net)).mp h)
+    · intro h
+      cases h with
+      | handleNet _ _ he => exact (ih (r.add .net)).mpr he
+  | seq e1 e2 ih1 ih2 =>
+    constructor
+    · intro h
+      simp only [checkEffectBool, Bool.and_eq_true] at h
+      exact HasEffect.seq r e1 e2 ((ih1 r).mp h.1) ((ih2 r).mp h.2)
+    · intro h
+      cases h with
+      | seq _ _ _ h1 h2 =>
+        simp only [checkEffectBool, Bool.and_eq_true]
+        exact ⟨(ih1 r).mpr h1, (ih2 r).mpr h2⟩
+
 end RainCore

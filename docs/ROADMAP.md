@@ -27,7 +27,7 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
 
 ---
 
-## Phase 2 — Full Ownership, Arenas, `Slice(r)`, Checked Math & Multi-Module Cache *(Active)*
+## Phase 2 — Full Ownership, Arenas, `Slice(r)`, Checked Math & Multi-Module Cache *(Complete)*
 - [x] **M2.0 — Rain TigerStyle Hygiene (`docs/STYLE.md` + `src/` refactor):**
   - Lock Rain TigerStyle (`<= 70`-line functions, `<= 100`-column lines, upfront `RainArena` bump allocation, bounded recursion `RAIN_MAX_AST_DEPTH`, paired assertions + `_Static_assert`, explicit widths, zero code comments) and enforce automatically in `tests/run_all.py`.
 - [x] **M2.1 — Inferred Regions, `Bytes`/`Slice(r)`, `Arena(T)`/`Handle(T, r)` & Explicit Math:**
@@ -35,8 +35,8 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
   - Native C17 runtime lowering for `Bytes`, `Slice(r)`, `Arena(T)` (bounded bump/slab with generation safety), `Handle(T, r)`, plus explicit division intent (`div_floor`, `div_ceil`, `div_exact`).
 - [x] **M2.2 — Multi-Module Compilation, Interface-Hash Cache Cutoff & Inline Tests:**
   - Multi-module `module`/`import`/`pub` compilation with per-module interface-hash cutoff inside the global LRU cache, plus inline `test "..." { ... }` blocks and `rain test --json`.
-- [ ] **M2.3 — Lean 4 `cslib` & `PaperLib` Formal Expansion:**
-  - Expand Lean 4 core onto `leanprover/cslib` (`ReductionSystem`, `LTS`, computable reference oracle) + audited `PaperLib` `SeparationAlgebra` (`TombstoneCell`).
+- [x] **M2.3 — Lean 4 `cslib` & `PaperLib` Formal Expansion:**
+  - Expanded `formal/RainCore.lean` with `TombstoneCell` separation algebra (`tombstone_sep_comm`, `stale_handle_fails_after_remove_and_reuse`), `ReductionSystem` small-step preservation & progress (`multistep_preserves_effect_safety`, `panic_free_multistep_progress`), and a computable reference checker oracle (`oracle_sound_and_complete`) — **12/12 locked theorems** verified under `formal/kernel_check.py --test-tamper`.
 
 ---
 

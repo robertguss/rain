@@ -562,7 +562,7 @@ def main() -> int:
     if f.returncode != 0:
         sys.stderr.write(f.stdout + f.stderr)
         return 1
-    print("PASS [M1.2 formal] 7/7 locked Lean 4 theorems + tamper checks")
+    print("PASS [M1.2 & M2.3 formal] 12/12 locked Lean 4 theorems + tamper checks")
 
     cache_dir = pathlib.Path(tempfile.mkdtemp(prefix="rain-suite-cache-"))
     try:
@@ -581,7 +581,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1 & M2.0-M2.2 CHECKS PASSED")
+    print("\nALL PHASE 1 & PHASE 2 CHECKS PASSED")
     return 0
 
 
