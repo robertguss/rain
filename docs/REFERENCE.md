@@ -57,7 +57,7 @@ fn parse_request[r](buf: read[r] Bytes) -> Result(RequestView(r), Int) {
 
 ## 4. Statements & Expressions
 
-- Bindings: `let x = expr` (immutable), `var x = expr` (mutable), `x = expr` (reassignment), `_ = expr` (explicit discard of non-linear `must_use` values such as `Result`).
+- Bindings: `let x = expr` (immutable), `let Name { field: x, other: _ } = expr` (exhaustive struct/linear destructuring; `_` is forbidden on linear fields), `var x = expr` (mutable), `x = expr` (reassignment), `_ = expr` (explicit discard of non-linear `must_use` values such as `Result`).
 - Control flow: `if cond { ... } else { ... }`, `while cond { ... }`, `return expr`. To keep the grammar LR(1) conflict-free, struct literals are written `Name { field: expr }` in expression position and are disallowed directly inside `if`/`while` conditions without parentheses.
 - Fallible propagation: `try expr` unwraps `Result(T, E)` inside a `Result`-returning function, checking that zero unmanaged linear resources exist on the early-return path.
 - Structured linear scope (uniform mutability & `take`):

@@ -177,6 +177,7 @@ stmt_list
 
 stmt
     : KW_LET LOWER_IDENT '=' expr
+    | KW_LET UPPER_IDENT '{' opt_field_bind_list '}' '=' expr
     | KW_VAR LOWER_IDENT '=' expr
     | UNDERSCORE '=' expr
     | LOWER_IDENT '=' expr
@@ -334,6 +335,21 @@ field_init_list
 
 field_init
     : LOWER_IDENT ':' expr
+    ;
+
+opt_field_bind_list
+    :
+    | field_bind_list opt_comma
+    ;
+
+field_bind_list
+    : field_bind
+    | field_bind_list ',' field_bind
+    ;
+
+field_bind
+    : LOWER_IDENT ':' LOWER_IDENT
+    | LOWER_IDENT ':' UNDERSCORE
     ;
 
 %%

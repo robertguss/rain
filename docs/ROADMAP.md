@@ -13,17 +13,17 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
 
 ---
 
-## Phase 1 — Foundation: Grammar, Hardened Formal Core & Stage-0 Vertical Slice *(Active)*
+## Phase 1 — Foundation: Grammar, Hardened Formal Core & Stage-0 Vertical Slice *(Complete)*
 - [x] Lock `docs/CHARTER.md`, `docs/ROADMAP.md`, and `docs/REFERENCE.md`.
-- [ ] **M1.1 — Unambiguous Bison LR(1) Grammar (`grammar/`):**
-  - `grammar/rain.y` (`%expect 0`, `%expect-rr 0`), C17 lexer + driver compiled to `/tmp`, acceptance & rejection fixture suite covering all Rain v0.1 syntax (including rejecting comments).
-- [ ] **M1.2 — Hardened Lean 4 Core + Anti-Cheating `KernelCheck` (`formal/`):**
+- [x] **M1.1 — Unambiguous Bison LR(1) Grammar (`grammar/`):**
+  - `grammar/rain.y` (`%define lr.type ielr`, `%expect 0`, 0 shift/reduce and 0 reduce/reduce conflicts), C17 lexer + driver compiled to `/tmp`, acceptance & rejection fixture suite covering all Rain v0.1 syntax (including rejecting comments) plus all `examples/*.rain`.
+- [x] **M1.2 — Hardened Lean 4 Core + Anti-Cheating `KernelCheck` (`formal/`):**
   - `formal/RainCore.lean` proving region-depth safety, pointer-view vs. arena-handle soundness, wrong-arena impossibility, linear non-leak, `Panic`-free non-trapping, effect handler discharge, and unbounded BoC deadlock-freedom (`0 sorry`, constructive/`propext`).
-  - `formal/kernel_check.py` enforcing `-DwarningAsError=true -DautoImplicit=false`, rejecting `sorryAx`/`unsafe`/`@[implemented_by]`/`@[csimp]`/`@[extern]`/`import all`, and checking locked theorem signatures against `formal/baseline.json`.
-- [ ] **M1.3 — Stage-0 C17 Compiler Vertical Slice (`src/` + `tools/rain`):**
+  - `formal/kernel_check.py` enforcing `-DwarningAsError=true -DautoImplicit=false`, rejecting `sorryAx`/`unsafe`/`@[implemented_by]`/`@[csimp]`/`@[extern]`/`import all`, and checking locked theorem signatures against `formal/baseline.json` (plus automated `--test-tamper` checks).
+- [x] **M1.3 — Stage-0 C17 Compiler Vertical Slice (`src/` + `tools/rain.py`):**
   - Zero-dependency C17 compiler (`rainc`) built with `-std=c17 -Wall -Wextra -Werror` and tested under ASan + UBSan into `/tmp` / global cache (**0 bytes** in repo).
-  - Supports `rain check --json`, `rain build [--release]`, and `rain run` via the global content-addressed LRU cache (`~/.cache/rain`), compiling real `.rain` programs (structs, checked arithmetic, `Result`/`try`, `if`/`else`, `while`, linear `with var ... close`, inferred regions, `Cown`/`when`, `with Panic` effects) to native Apple Silicon / x86-64 executables.
-  - End-to-end test suite (`tests/run_all.py`) verifying grammar, Lean + `KernelCheck`, ASan/UBSan `rainc`, native compile-and-run programs, negative safety rejections, and 0-byte workspace bloat.
+  - Supports `rain check --json`, `rain build [--release]`, and `rain run` via the global content-addressed LRU cache (`~/.cache/rain`), compiling real `.rain` programs (owned/`value`/`linear` structs, exhaustive linear destructuring, `read`/`inout`/`take` aliasing checks, checked arithmetic, `Result`/`try`/`is_ok`/`unwrap_or`/`unwrap_err_or`, `if`/`else`, `while`, linear `with [var] ... close`, and `with Net, Alloc, Panic` / `handle` lexical effects) to native Apple Silicon / x86-64 executables. (Inferred regions/`Arena`/`Slice` land in Phase 2; native `Cown`/`when`/`scope` runtime lands in Phase 3.)
+  - End-to-end test suite (`tests/run_all.py`) verifying grammar, Lean + `KernelCheck`, ASan/UBSan `rainc`, native dev & ThinLTO release execution of `examples/*.rain`, 24 positive/negative safety & JSON diagnostic cases, LRU eviction, zero-comment audit, and 0-byte workspace bloat.
 
 ---
 

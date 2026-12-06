@@ -1,0 +1,89 @@
+module LinearLedger
+
+struct Account {
+    id: Int,
+    bal: Int
+}
+
+linear struct Tx {
+    amount: Int
+}
+
+linear struct AuditLock {
+    account_id: Int
+}
+
+value struct Receipt {
+    amount: Int,
+    fee: Int
+}
+
+fn begin_tx(amount: Int) -> Tx {
+    return Tx { amount: amount }
+}
+
+fn commit_tx(tx: take Tx, fee: Int) -> Receipt {
+    let Tx { amount: amt } = tx
+    return Receipt { amount: amt, fee: fee }
+}
+
+fn rollback_tx(tx: take Tx) -> Unit {
+    let Tx { amount: _ } = tx
+}
+
+fn acquire_lock(account_id: Int) -> AuditLock {
+    return AuditLock { account_id: account_id }
+}
+
+fn release_lock(lock: take AuditLock) -> Unit {
+    let AuditLock { account_id: id } = lock
+    print_int(id)
+}
+
+fn account_bal(acc: read Account) -> Int {
+    return acc.bal
+}
+
+fn transfer(src: inout Account, dst: inout Account, amt: Int) -> Result(Receipt, Int) {
+    let fee = try div_checked(amt, 100)
+    let tx = begin_tx(amt)
+    if src.bal < amt {
+        rollback_tx(take tx)
+        return err(1)
+    }
+    src = Account { id: src.id, bal: src.bal - amt }
+    dst = Account { id: dst.id, bal: dst.bal + amt }
+    let r = commit_tx(take tx, fee)
+    return ok(r)
+}
+
+fn audit_average(acc: read Account, divisor: Int) -> Result(Int, Int) {
+    with lock = acquire_lock(acc.id) {
+        let avg = try div_checked(acc.bal, divisor)
+        return ok(avg)
+    } close release_lock(take lock)
+}
+
+fn main() -> Int {
+    var alice = Account { id: 101, bal: 1000 }
+    var bob = Account { id: 202, bal: 500 }
+
+    let r1 = transfer(inout alice, inout bob, 300)
+    let rc1 = unwrap_or(r1, Receipt { amount: 0, fee: 0 })
+    print_int(rc1.amount)
+    print_int(rc1.fee)
+    print_int(account_bal(read alice))
+    print_int(account_bal(read bob))
+
+    let r2 = transfer(inout alice, inout bob, 9999)
+    print_int(unwrap_err_or(r2, 0))
+    print_int(account_bal(read alice))
+
+    let a1 = audit_average(read alice, 10)
+    print_int(unwrap_or(a1, -1))
+
+    let a2 = audit_average(read bob, 0)
+    print_int(unwrap_err_or(a2, 0))
+
+    return 0
+}
