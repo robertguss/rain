@@ -11,25 +11,25 @@ enum {
     RAIN_IDENT_LEN_MAX = 64,
     RAIN_STR_LEN_MAX = 1024,
     RAIN_AST_DEPTH_MAX = 128,
-    RAIN_TOKEN_COUNT_MAX = 65536,
-    RAIN_ENV_COUNT_MAX = 128,
+    RAIN_TOKEN_COUNT_MAX = 131072,
+    RAIN_ENV_COUNT_MAX = 256,
     RAIN_ARG_COUNT_MAX = 32,
     RAIN_FIELD_COUNT_MAX = 64,
     RAIN_REGION_PARAM_MAX = 8,
     RAIN_IMPORT_COUNT_MAX = 32,
     RAIN_TEST_COUNT_MAX = 64,
-    RAIN_DECL_COUNT_MAX = 256,
-    RAIN_BLOCK_STMT_MAX = 256,
-    RAIN_MANAGED_COUNT_MAX = 16,
-    RAIN_RESULT_TYPE_MAX = 64,
-    RAIN_ARENA_TYPE_MAX = 32,
+    RAIN_DECL_COUNT_MAX = 512,
+    RAIN_BLOCK_STMT_MAX = 512,
+    RAIN_MANAGED_COUNT_MAX = 32,
+    RAIN_RESULT_TYPE_MAX = 128,
+    RAIN_ARENA_TYPE_MAX = 64,
     RAIN_COWN_TYPE_MAX = 32,
     RAIN_WHEN_COWN_MAX = 8,
     RAIN_SCOPE_SPAWN_MAX = 16,
     RAIN_SPAWN_CAP_MAX = 16,
     RAIN_DIAG_COUNT_MAX = 256,
     RAIN_SOURCE_BYTES_MAX = 4 * 1024 * 1024,
-    RAIN_ARENA_CAP_BYTES = 24 * 1024 * 1024
+    RAIN_ARENA_CAP_BYTES = 48 * 1024 * 1024
 };
 
 _Static_assert(RAIN_IDENT_LEN_MAX == 64, "identifier buffer size invariant");
@@ -465,5 +465,7 @@ void c_type_name(const TypeRef *ty, char buf[128]);
 void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
 void emit_runtime_preamble(FILE *out, const Program *prog);
 void emit_cap_runtime(FILE *out);
+void emit_sys_runtime(FILE *out);
+void emit_list_ops_for(FILE *out, const char *tn);
 
 #endif

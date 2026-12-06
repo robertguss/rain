@@ -20,9 +20,11 @@ SRC_FILES = [
     REPO_ROOT / "src" / "lex.c",
     REPO_ROOT / "src" / "parse.c",
     REPO_ROOT / "src" / "builtins.c",
+    REPO_ROOT / "src" / "builtins_sys.c",
     REPO_ROOT / "src" / "check.c",
     REPO_ROOT / "src" / "emit_rt.c",
     REPO_ROOT / "src" / "emit_cap.c",
+    REPO_ROOT / "src" / "emit_sys.c",
     REPO_ROOT / "src" / "emit_c.c",
     REPO_ROOT / "src" / "main.c",
 ]

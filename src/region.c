@@ -85,7 +85,11 @@ TypeRef *type_make(RainArena *arena, const char *name, TypeRef *arg0, TypeRef *a
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
-    if (strcmp(ty->name, "Arena") == 0) { return true; }
+    if (strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "List") == 0 ||
+        strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
+        strcmp(ty->name, "TcpStream") == 0) {
+        return true;
+    }
     if (strcmp(ty->name, "Result") == 0) {
         return type_is_linear(prog, ty->arg0, depth + 1u) ||
                type_is_linear(prog, ty->arg1, depth + 1u);
@@ -109,7 +113,9 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
         strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "Cown") == 0) {
         return true;
     }
-    if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Arena") == 0) {
+    if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Arena") == 0 ||
+        strcmp(ty->name, "List") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
+        strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0) {
         return false;
     }
     if (strcmp(ty->name, "Result") == 0) {

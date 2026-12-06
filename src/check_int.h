@@ -40,6 +40,9 @@ extern TypeRef TY_INT;
 extern TypeRef TY_BOOL;
 extern TypeRef TY_UNIT;
 extern TypeRef TY_BYTES;
+extern TypeRef TY_BYTEBUF;
+extern TypeRef TY_TCP_LISTENER;
+extern TypeRef TY_TCP_STREAM;
 extern TypeRef TY_RES_INT;
 extern TypeRef TY_RES_UNIT;
 
@@ -49,5 +52,7 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                     uint32_t effs, ParamMode expect_mode);
 bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                         uint32_t effs, TypeRef **out_type);
+bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                            uint32_t effs, TypeRef **out_type);
 
 #endif

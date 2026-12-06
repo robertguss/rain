@@ -6,6 +6,8 @@ typedef struct {
     uint32_t result_count;
     char arenas[RAIN_ARENA_TYPE_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t arena_count;
+    char lists[RAIN_ARENA_TYPE_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t list_count;
     char cowns[RAIN_COWN_TYPE_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t cown_count;
     FILE *out;
@@ -18,6 +20,8 @@ static void c_mangle_name(const TypeRef *ty, char buf[128]) {
         strcpy(buf, "Slice");
     } else if (strcmp(ty->name, "Arena") == 0 && ty->arg0 != NULL) {
         snprintf(buf, 128, "Arena_%s", ty->arg0->name);
+    } else if (strcmp(ty->name, "List") == 0 && ty->arg0 != NULL) {
+        snprintf(buf, 128, "List_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "Handle") == 0 && ty->arg0 != NULL) {
         snprintf(buf, 128, "Handle_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "Cown") == 0 && ty->arg0 != NULL) {
@@ -48,6 +52,8 @@ void c_type_name(const TypeRef *ty, char buf[128]) {
         strcpy(buf, "Rain_Slice");
     } else if (strcmp(ty->name, "Arena") == 0 && ty->arg0 != NULL) {
         snprintf(buf, 128, "Rain_Arena_%s", ty->arg0->name);
+    } else if (strcmp(ty->name, "List") == 0 && ty->arg0 != NULL) {
+        snprintf(buf, 128, "Rain_List_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "Handle") == 0 && ty->arg0 != NULL) {
         snprintf(buf, 128, "Rain_Handle_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "Cown") == 0 && ty->arg0 != NULL) {
@@ -128,10 +134,26 @@ static void record_cown_elem(TypeCollector *tc, const char *elem_name) {
     tc->cown_count += 1u;
 }
 
+static void record_list_elem(TypeCollector *tc, const char *elem_name) {
+    assert(tc != NULL);
+    assert(elem_name != NULL);
+    for (uint32_t i = 0u; i < tc->list_count; i++) {
+        if (strcmp(tc->lists[i], elem_name) == 0) {
+            return;
+        }
+    }
+    assert(tc->list_count < RAIN_ARENA_TYPE_MAX);
+    strncpy(tc->lists[tc->list_count], elem_name, RAIN_IDENT_LEN_MAX - 1u);
+    tc->list_count += 1u;
+}
+
 static void scan_type_arenas(TypeCollector *tc, const TypeRef *ty) {
     if (ty == NULL) { return; }
     if ((strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "Handle") == 0) && ty->arg0 != NULL) {
         record_arena_elem(tc, ty->arg0->name);
+    }
+    if (strcmp(ty->name, "List") == 0 && ty->arg0 != NULL) {
+        record_list_elem(tc, ty->arg0->name);
     }
     if (strcmp(ty->name, "Cown") == 0 && ty->arg0 != NULL) {
         record_cown_elem(tc, ty->arg0->name);
@@ -361,6 +383,33 @@ static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
     }
 }
 
+static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
+    TypeRef ti = {"Int", NULL, NULL};
+    TypeRef tbb = {"ByteBuf", NULL, NULL};
+    TypeRef ttl = {"TcpListener", NULL, NULL};
+    TypeRef tts = {"TcpStream", NULL, NULL};
+    TypeRef trbb = {"Result", &tbb, &ti};
+    TypeRef trtl = {"Result", &ttl, &ti};
+    TypeRef trts = {"Result", &tts, &ti};
+    emit_result_typedef(tc, &trbb);
+    emit_result_typedef(tc, &trtl);
+    emit_result_typedef(tc, &trts);
+    for (uint32_t i = 0u; i < tc->list_count; i++) {
+        const char *tn = tc->lists[i];
+        char ct[128];
+        TypeRef et = {"", NULL, NULL};
+        strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
+        c_type_name(&et, ct);
+        fprintf(o, "typedef struct { %s *items; uint32_t len; uint32_t cap; } Rain_List_%s;\n",
+                ct, tn);
+        TypeRef lt = {"List", &et, NULL};
+        TypeRef rl = {"Result", &lt, &ti};
+        TypeRef re = {"Result", &et, &ti};
+        emit_result_typedef(tc, &rl);
+        emit_result_typedef(tc, &re);
+    }
+}
+
 static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollector *tc) {
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         scan_type_arenas(tc, prog->fns[i].ret_type);
@@ -398,6 +447,7 @@ static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollec
     emit_result_typedef(tc, &tru);
     emit_result_typedef(tc, &trs);
     emit_result_typedef(tc, &trb);
+    emit_list_and_sys_results(o, tc);
     for (uint32_t i = 0u; i < tc->arena_count; i++) {
         TypeRef et = {"", NULL, NULL};
         strncpy(et.name, tc->arenas[i], RAIN_IDENT_LEN_MAX - 1u);
@@ -432,7 +482,10 @@ void emit_runtime_preamble(FILE *o, const Program *prog) {
     fprintf(o, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
     fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n#endif\n\n");
     fprintf(o, "typedef struct { uint8_t data[1024]; uint32_t len; } Rain_Bytes;\n");
-    fprintf(o, "typedef struct { const uint8_t *ptr; uint32_t len; } Rain_Slice;\n\n");
+    fprintf(o, "typedef struct { const uint8_t *ptr; uint32_t len; } Rain_Slice;\n");
+    fprintf(o, "typedef struct { uint8_t *data; uint32_t len; uint32_t cap; } Rain_ByteBuf;\n");
+    fprintf(o, "typedef struct { int fd; uint16_t port; } Rain_TcpListener;\n");
+    fprintf(o, "typedef struct { int fd; } Rain_TcpStream;\n\n");
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         const StructDef *sd = &prog->structs[i];
         fprintf(o, "typedef struct {\n");
@@ -450,8 +503,12 @@ void emit_runtime_preamble(FILE *o, const Program *prog) {
     emit_math_runtime(o);
     emit_bytes_runtime(o);
     emit_cap_runtime(o);
+    emit_sys_runtime(o);
     for (uint32_t i = 0u; i < tc.arena_count; i++) {
         emit_arena_ops_for(o, tc.arenas[i]);
+    }
+    for (uint32_t i = 0u; i < tc.list_count; i++) {
+        emit_list_ops_for(o, tc.lists[i]);
     }
     fprintf(o, "\n");
 }

@@ -198,13 +198,62 @@ static bool emit_call_arena(Emitter *em, const Expr *e, const char *ct, const ch
     return false;
 }
 
+static bool emit_call_list(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+    FILE *o = em->out;
+    const char *c = e->u.call.callee;
+    if (e->u.call.callee_mod[0] != '\0') { return false; }
+    if (strcmp(c, "list_new") == 0) {
+        char cap_v[RAIN_IDENT_LEN_MAX];
+        emit_expr(em, e->u.call.args[1].expr, cap_v);
+        const char *tn = e->u.call.args[0].expr->u.type_arg_name;
+        fprintf(o, "    %s %s = rain_list_new_%s(%s);\n", ct, out_var, tn, cap_v);
+        return true;
+    }
+    if (strcmp(c, "list_free") == 0 || strcmp(c, "list_len") == 0 ||
+        strcmp(c, "list_push") == 0 || strcmp(c, "list_get") == 0 ||
+        strcmp(c, "list_set") == 0 || strcmp(c, "list_pop") == 0) {
+        const TypeRef *lty = e->u.call.args[0].expr->resolved_type;
+        assert(lty != NULL);
+        assert(lty->arg0 != NULL);
+        const char *tn = lty->arg0->name;
+        char av[4][RAIN_IDENT_LEN_MAX];
+        if (strcmp(c, "list_free") == 0) {
+            emit_expr(em, e->u.call.args[0].expr, av[0]);
+        } else {
+            emit_var_or_addr(em, e->u.call.args[0].expr, av[0]);
+        }
+        for (uint32_t i = 1u; i < e->u.call.arg_count; i++) {
+            emit_expr(em, e->u.call.args[i].expr, av[i]);
+        }
+        fprintf(o, "    %s %s = rain_%s_%s(", ct, out_var, c, tn);
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            fprintf(o, "%s%s", i == 0u ? "" : ", ", av[i]);
+        }
+        fprintf(o, ");\n");
+        return true;
+    }
+    return false;
+}
+
 static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
-    if (strcmp(callee, "file_write") == 0 || strcmp(callee, "env_mock_set") == 0) {
+    if (strcmp(callee, "file_write") == 0 || strcmp(callee, "env_mock_set") == 0 ||
+        strcmp(callee, "buf_append_bytes") == 0 || strcmp(callee, "file_write_buf") == 0 ||
+        strcmp(callee, "bytes_eq") == 0 || strcmp(callee, "bytes_append") == 0 ||
+        strcmp(callee, "tcp_send") == 0 || strcmp(callee, "tcp_send_buf") == 0) {
         return index == 0u || index == 1u;
+    }
+    if (strcmp(callee, "slice_eq_bytes") == 0) {
+        return index == 1u;
     }
     if (index != 0u) { return false; }
     return strcmp(callee, "bytes_len") == 0 || strcmp(callee, "bytes_print") == 0 ||
            strcmp(callee, "bytes_push_byte") == 0 || strcmp(callee, "bytes_slice") == 0 ||
+           strcmp(callee, "bytes_byte_at") == 0 || strcmp(callee, "bytes_append_int") == 0 ||
+           strcmp(callee, "buf_len") == 0 || strcmp(callee, "buf_byte_at") == 0 ||
+           strcmp(callee, "buf_push_byte") == 0 || strcmp(callee, "buf_append_slice") == 0 ||
+           strcmp(callee, "buf_append_int") == 0 || strcmp(callee, "buf_slice") == 0 ||
+           strcmp(callee, "file_read_buf") == 0 || strcmp(callee, "tcp_local_port") == 0 ||
+           strcmp(callee, "tcp_accept") == 0 || strcmp(callee, "tcp_recv") == 0 ||
            strcmp(callee, "net_loopback_roundtrip") == 0 ||
            strcmp(callee, "tcp_echo_roundtrip") == 0 ||
            strcmp(callee, "file_read") == 0 || strcmp(callee, "env_get") == 0 ||
@@ -212,7 +261,9 @@ static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
 }
 
 static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
-    if (emit_call_expect_or_result(em, e, ct, out_var) || emit_call_arena(em, e, ct, out_var)) {
+    if (emit_call_expect_or_result(em, e, ct, out_var) ||
+        emit_call_arena(em, e, ct, out_var) ||
+        emit_call_list(em, e, ct, out_var)) {
         return;
     }
     FILE *o = em->out;
@@ -470,6 +521,28 @@ static void emit_stmt_handle(Emitter *em, const Stmt *st) {
     fprintf(o, "    }\n");
 }
 
+static void resolve_with_closer(const Program *prog, const Stmt *st, char closer[160]) {
+    if (st->u.with_st.close_mod[0] == '\0') {
+        const char *cf = st->u.with_st.close_fn;
+        if (strcmp(cf, "arena_free") == 0) {
+            assert(st->u.with_st.inferred_type->arg0 != NULL);
+            snprintf(closer, 160, "rain_arena_free_%s", st->u.with_st.inferred_type->arg0->name);
+            return;
+        }
+        if (strcmp(cf, "list_free") == 0) {
+            assert(st->u.with_st.inferred_type->arg0 != NULL);
+            snprintf(closer, 160, "rain_list_free_%s", st->u.with_st.inferred_type->arg0->name);
+            return;
+        }
+        if (strcmp(cf, "buf_free") == 0 || strcmp(cf, "tcp_close_listener") == 0 ||
+            strcmp(cf, "tcp_close_stream") == 0) {
+            snprintf(closer, 160, "rain_%s", cf);
+            return;
+        }
+    }
+    c_fn_symbol(prog, st->u.with_st.close_mod, st->u.with_st.close_fn, closer);
+}
+
 static void emit_stmt_control(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
     if (st->kind == ST_WHEN) {
@@ -514,14 +587,7 @@ static void emit_stmt_control(Emitter *em, const Stmt *st) {
         char closer[160];
         emit_expr(em, st->u.with_st.init, iv);
         c_type_name(st->u.with_st.inferred_type, ct);
-        if (st->u.with_st.close_mod[0] == '\0' &&
-            strcmp(st->u.with_st.close_fn, "arena_free") == 0) {
-            assert(st->u.with_st.inferred_type->arg0 != NULL);
-            snprintf(closer, sizeof(closer), "rain_arena_free_%s",
-                     st->u.with_st.inferred_type->arg0->name);
-        } else {
-            c_fn_symbol(em->prog, st->u.with_st.close_mod, st->u.with_st.close_fn, closer);
-        }
+        resolve_with_closer(em->prog, st, closer);
         fprintf(o, "    {\n    %s %s = %s;\n", ct, st->u.with_st.name, iv);
         uint32_t idx = em->managed_count;
         em->managed_count += 1u;
@@ -818,9 +884,11 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList
         const FnDef *mfn = find_fn_def(prog, "", "main");
         if (mfn != NULL) {
             if (strcmp(mfn->ret_type->name, "Int") == 0) {
-                fprintf(o, "int main(void) { return (int)rain_main(); }\n");
+                fprintf(o, "int main(int argc, char **argv) { g_rain_argc = argc; "
+                           "g_rain_argv = argv; return (int)rain_main(); }\n");
             } else {
-                fprintf(o, "int main(void) { (void)rain_main(); return 0; }\n");
+                fprintf(o, "int main(int argc, char **argv) { g_rain_argc = argc; "
+                           "g_rain_argv = argv; (void)rain_main(); return 0; }\n");
             }
         }
     }

@@ -513,6 +513,36 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R502",
         ),
         (
+            "reject_list_linear_leak",
+            "module T\nfn bad() -> Result(Int, Int) { var xs = try list_new(Int, 4)\n _ = try list_push(inout xs, 1)\n return ok(list_len(read xs)) }\n",
+            "R201",
+        ),
+        (
+            "reject_bytebuf_linear_leak",
+            "module T\nfn bad() -> Result(Int, Int) { var b = try buf_new(64)\n _ = try buf_push_byte(inout b, 65)\n return ok(buf_len(read b)) }\n",
+            "R201",
+        ),
+        (
+            "reject_bytebuf_mutate_while_sliced",
+            "module T\nfn bad() -> Result(Int, Int) { with var b = try buf_new(64) { _ = try buf_push_byte(inout b, 65)\n let s = try buf_slice(read b, 0, 1)\n _ = try buf_push_byte(inout b, 66)\n return ok(slice_len(s)) } close buf_free(take b)\n return err(1) }\n",
+            "R104",
+        ),
+        (
+            "reject_tcp_listener_linear_leak",
+            "module T\nfn bad() -> Result(Int, Int) with Net { let l = try tcp_listen(0)\n return ok(tcp_local_port(read l)) }\n",
+            "R201",
+        ),
+        (
+            "reject_tcp_listen_without_net_effect",
+            "module T\nfn bad() -> Result(Int, Int) { with l = try tcp_listen(0) { return ok(tcp_local_port(read l)) } close tcp_close_listener(take l)\n return err(1) }\n",
+            "R501",
+        ),
+        (
+            "reject_args_count_without_env_effect",
+            "module T\nfn bad() -> Int { return args_count() }\n",
+            "R501",
+        ),
+        (
             "accept_arena_mutation_with_live_handle",
             "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v + handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
             None,

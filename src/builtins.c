@@ -558,7 +558,8 @@ bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         *out_type = check_cown_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
-    if (check_cap_builtins(ck, e, env, ret_ty, effs, out_type)) {
+    if (check_cap_builtins(ck, e, env, ret_ty, effs, out_type) ||
+        check_sys_builtin_call(ck, e, env, ret_ty, effs, out_type)) {
         return true;
     }
     if (strcmp(c, "is_ok") == 0 || strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) {

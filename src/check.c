@@ -6,6 +6,9 @@ TypeRef TY_INT = {"Int", NULL, NULL};
 TypeRef TY_BOOL = {"Bool", NULL, NULL};
 TypeRef TY_UNIT = {"Unit", NULL, NULL};
 TypeRef TY_BYTES = {"Bytes", NULL, NULL};
+TypeRef TY_BYTEBUF = {"ByteBuf", NULL, NULL};
+TypeRef TY_TCP_LISTENER = {"TcpListener", NULL, NULL};
+TypeRef TY_TCP_STREAM = {"TcpStream", NULL, NULL};
 TypeRef TY_RES_INT = {"Result", &TY_INT, &TY_INT};
 TypeRef TY_RES_UNIT = {"Result", &TY_UNIT, &TY_INT};
 
@@ -685,6 +688,22 @@ static bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     return tret && eret;
 }
 
+static bool match_builtin_with_closer(const Stmt *st, const TypeRef *t,
+                                      uint32_t effs, bool *out_missing_net) {
+    *out_missing_net = false;
+    if (st->u.with_st.close_mod[0] != '\0') { return false; }
+    const char *cf = st->u.with_st.close_fn;
+    if (strcmp(cf, "arena_free") == 0 && strcmp(t->name, "Arena") == 0) { return true; }
+    if (strcmp(cf, "list_free") == 0 && strcmp(t->name, "List") == 0) { return true; }
+    if (strcmp(cf, "buf_free") == 0 && strcmp(t->name, "ByteBuf") == 0) { return true; }
+    if ((strcmp(cf, "tcp_close_listener") == 0 && strcmp(t->name, "TcpListener") == 0) ||
+        (strcmp(cf, "tcp_close_stream") == 0 && strcmp(t->name, "TcpStream") == 0)) {
+        *out_missing_net = ((effs & EFF_NET) == 0u);
+        return true;
+    }
+    return false;
+}
+
 static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                             uint32_t effs, uint32_t scope_depth) {
     TypeRef *t = check_expr(ck, st->u.with_st.init, env, ret_ty, effs, MODE_TAKE);
@@ -693,10 +712,12 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         diag_add(ck->dl, "R204", st->line, st->col, "close must consume the with-bound variable",
                  "pass the with-bound variable to close");
     }
-    bool is_arena_free = (st->u.with_st.close_mod[0] == '\0') &&
-                         (strcmp(st->u.with_st.close_fn, "arena_free") == 0) &&
-                         (strcmp(t->name, "Arena") == 0);
-    if (!is_arena_free) {
+    bool missing_net = false;
+    bool is_builtin_close = match_builtin_with_closer(st, t, effs, &missing_net);
+    if (is_builtin_close && missing_net) {
+        diag_add(ck->dl, "R501", st->line, st->col, "close fn requires unhandled 'Net' effect",
+                 "add 'with Net' or wrap in 'handle Net with ...'");
+    } else if (!is_builtin_close) {
         const FnDef *cfn = find_fn_def(ck->prog, st->u.with_st.close_mod, st->u.with_st.close_fn);
         bool valid = cfn != NULL && cfn->param_count == 1u &&
                      cfn->params[0].mode == MODE_TAKE && type_eq(cfn->params[0].type_ref, t);
