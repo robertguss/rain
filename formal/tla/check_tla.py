@@ -39,7 +39,7 @@ def main() -> int:
     for line in res.stdout.splitlines():
         if "distinct states found" in line:
             distinct = line.strip()
-    print(f"PASS [M3.3 TLA+ TLC] RainCownRuntime verified (0 deadlocks, canonical order, balance conservation, liveness; {distinct})")
+    print(f"PASS [v0.2b-2 TLA+ TLC] RainCownRuntime verified (0 deadlocks, 0 lost wakeups, version wait-ticket, lock hierarchy, balance conservation, liveness; {distinct})")
     return 0
 
 

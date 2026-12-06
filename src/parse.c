@@ -548,49 +548,107 @@ static Stmt *parse_if_stmt(Parser *p, Stmt *st) {
     return st;
 }
 
+static void parse_close_clause(Parser *p, char mod[RAIN_IDENT_LEN_MAX],
+                               char fn[RAIN_IDENT_LEN_MAX], char arg[RAIN_IDENT_LEN_MAX]) {
+    if (peek(p, 0u).kind == TK_UPPER && peek(p, 1u).kind == TK_DOT) {
+        copy_ident(mod, advance_tok(p));
+        (void)advance_tok(p);
+    }
+    copy_ident(fn, expect_tok(p, TK_LOWER, "close function"));
+    (void)expect_tok(p, TK_LPAREN, "'('");
+    (void)expect_tok(p, TK_TAKE, "'take'");
+    copy_ident(arg, expect_tok(p, TK_LOWER, "close variable"));
+    (void)expect_tok(p, TK_RPAREN, "')'");
+}
+
 static Stmt *parse_with_stmt(Parser *p, Stmt *st) {
     (void)advance_tok(p);
+    if (match_tok(p, TK_COWN)) {
+        st->kind = ST_WITH_COWN;
+        copy_ident(st->u.with_cown_st.name, expect_tok(p, TK_LOWER, "cown variable"));
+        (void)expect_tok(p, TK_EQ, "'='");
+        st->u.with_cown_st.init = parse_expr(p, false);
+        st->u.with_cown_st.body = parse_block(p, &st->u.with_cown_st.body_count);
+        if (match_tok(p, TK_CLOSE)) {
+            st->u.with_cown_st.has_close = true;
+            parse_close_clause(p, st->u.with_cown_st.close_mod,
+                               st->u.with_cown_st.close_fn, st->u.with_cown_st.close_arg);
+        }
+        return st;
+    }
     st->kind = ST_WITH;
     st->u.with_st.is_mut = match_tok(p, TK_VAR);
-    Token name_tok = expect_tok(p, TK_LOWER, "resource variable");
-    copy_ident(st->u.with_st.name, name_tok);
+    copy_ident(st->u.with_st.name, expect_tok(p, TK_LOWER, "resource variable"));
     (void)expect_tok(p, TK_EQ, "'='");
     st->u.with_st.init = parse_expr(p, false);
     st->u.with_st.body = parse_block(p, &st->u.with_st.body_count);
     (void)expect_tok(p, TK_CLOSE, "'close'");
-    if (peek(p, 0u).kind == TK_UPPER && peek(p, 1u).kind == TK_DOT) {
-        copy_ident(st->u.with_st.close_mod, advance_tok(p));
-        (void)advance_tok(p);
-    }
-    Token cfn = expect_tok(p, TK_LOWER, "close function");
-    copy_ident(st->u.with_st.close_fn, cfn);
-    (void)expect_tok(p, TK_LPAREN, "'('");
-    (void)expect_tok(p, TK_TAKE, "'take'");
-    Token carg = expect_tok(p, TK_LOWER, "close variable");
-    copy_ident(st->u.with_st.close_arg, carg);
-    (void)expect_tok(p, TK_RPAREN, "')'");
+    parse_close_clause(p, st->u.with_st.close_mod,
+                       st->u.with_st.close_fn, st->u.with_st.close_arg);
     return st;
 }
 
-static Stmt *parse_when_stmt(Parser *p, Stmt *st) {
-    (void)advance_tok(p);
-    st->kind = ST_WHEN;
-    (void)expect_tok(p, TK_LPAREN, "'('");
-    uint32_t count = 0u;
+static void parse_when_arms(Parser *p, WhenArm **out_arms, uint32_t *out_count) {
+    WhenArm buf[RAIN_WHEN_ARM_MAX];
+    uint32_t acnt = 0u;
     do {
-        if (count >= RAIN_WHEN_COWN_MAX) {
+        if (acnt >= RAIN_WHEN_ARM_MAX) {
             diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
-                     "too many cowns in when clause", "acquire at most 8 cowns per when");
+                     "too many arms in when chain", "use at most 8 arms per when");
             p->failed = true;
             break;
         }
-        Token cname = expect_tok(p, TK_LOWER, "cown variable name");
-        copy_ident(st->u.when_st.cowns[count], cname);
-        count += 1u;
-    } while (match_tok(p, TK_COMMA) && !p->failed);
-    (void)expect_tok(p, TK_RPAREN, "')'");
-    st->u.when_st.cown_count = count;
-    st->u.when_st.body = parse_block(p, &st->u.when_st.body_count);
+        Token wtok = expect_tok(p, TK_WHEN, "'when'");
+        WhenArm *arm = &buf[acnt];
+        memset(arm, 0, sizeof(*arm));
+        arm->line = wtok.line;
+        (void)expect_tok(p, TK_LPAREN, "'('");
+        uint32_t count = 0u;
+        do {
+            if (count >= RAIN_WHEN_COWN_MAX) {
+                diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                         "too many cowns in when clause", "acquire at most 8 cowns per when");
+                p->failed = true;
+                break;
+            }
+            bool is_rd = false;
+            if (match_tok(p, TK_READ)) { is_rd = true; }
+            else { (void)match_tok(p, TK_INOUT); }
+            Token cname = expect_tok(p, TK_LOWER, "cown variable name");
+            copy_ident(arm->cowns[count], cname);
+            arm->is_read[count] = is_rd;
+            count += 1u;
+        } while (match_tok(p, TK_COMMA) && !p->failed);
+        (void)expect_tok(p, TK_RPAREN, "')'");
+        arm->cown_count = count;
+        arm->body = parse_block(p, &arm->body_count);
+        acnt += 1u;
+    } while (peek(p, 0u).kind == TK_OR && peek(p, 1u).kind == TK_WHEN &&
+             (advance_tok(p), !p->failed));
+    *out_count = acnt;
+    if (acnt > 0u) {
+        size_t bytes = sizeof(WhenArm) * (size_t)acnt;
+        *out_arms = (WhenArm *)arena_alloc(p->arena, bytes);
+        memcpy(*out_arms, buf, bytes);
+    }
+}
+
+static Expr *parse_rhs_expr(Parser *p) {
+    if (peek(p, 0u).kind == TK_WHEN) {
+        Token wtok = peek(p, 0u);
+        Expr *e = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+        e->kind = EX_WHEN;
+        e->line = wtok.line;
+        e->col = wtok.col;
+        parse_when_arms(p, &e->u.when_ex.arms, &e->u.when_ex.arm_count);
+        return e;
+    }
+    return parse_expr(p, true);
+}
+
+static Stmt *parse_when_stmt(Parser *p, Stmt *st) {
+    st->kind = ST_WHEN;
+    parse_when_arms(p, &st->u.when_st.arms, &st->u.when_st.arm_count);
     return st;
 }
 
@@ -788,7 +846,7 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
         st->kind = ST_LET;
         st->u.let_st.is_mut = (tok.kind == TK_VAR);
         copy_ident(st->u.let_st.name, name);
-        st->u.let_st.init = parse_expr(p, true);
+        st->u.let_st.init = parse_rhs_expr(p);
         return st;
     }
     if (tok.kind == TK_UNDERSCORE) {
@@ -801,7 +859,14 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
     if (tok.kind == TK_RETURN) {
         (void)advance_tok(p);
         st->kind = ST_RETURN;
-        st->u.ret_st.value = parse_expr(p, true);
+        st->u.ret_st.value = parse_rhs_expr(p);
+        return st;
+    }
+    if (tok.kind == TK_RETRY) { (void)advance_tok(p); st->kind = ST_RETRY; return st; }
+    if (tok.kind == TK_YIELD) {
+        (void)advance_tok(p);
+        st->kind = ST_YIELD;
+        st->u.yield_st.value = parse_expr(p, true);
         return st;
     }
     if (tok.kind == TK_LOWER && peek(p, 1u).kind == TK_LPAREN) {
@@ -818,7 +883,7 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
             return st;
         }
         st->u.assign_st.op = advance_tok(p).kind;
-        st->u.assign_st.value = parse_expr(p, true);
+        st->u.assign_st.value = parse_rhs_expr(p);
         return st;
     }
     if (tok.kind == TK_UPPER && peek(p, 1u).kind == TK_DOT &&

@@ -182,6 +182,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/wuffs_bounds.rain", ["60", "30", "264", "198", "160", "65", "67", "1"]),
         ("examples/ergonomics_v02.rain", ["74", "72", "2", "42", "42", "9", "255", "6", "147", "25"]),
         ("examples/region_memory_v02.rain", ["155", "648", "48"]),
+        ("examples/boc_retry_or.rain", ["2422"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -815,6 +816,76 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "module T\nfn bad() -> Result(Int, Int) { var buf = \"hi\"\n let s = try bytes_slice(read buf, 0, 2)\n _ = try bytes_push_byte(inout buf, '!')\n return ok(slice_len(s)) }\n",
             "R104",
         ),
+        (
+            "reject_retry_after_mutation",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Int { with cown b = (Box { v: 0 }) { when (inout b) { b.v +%= 1\n if b.v < 2 { retry } } }\n return 0 }\n",
+            "R607",
+        ),
+        (
+            "reject_retry_after_inout_call",
+            "module T\nfn bad() -> Result(Int, Int) { with cown q = try list_new(Int, 4) { when (inout q) { _ = list_push(inout q, 1)\n retry } } close list_free(take q)\n return ok(0) }\n",
+            "R607",
+        ),
+        (
+            "reject_retry_outside_when",
+            "module T\nfn bad() -> Int { retry }\n",
+            "R607",
+        ),
+        (
+            "reject_retry_and_mutate_in_while",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Int { with cown b = (Box { v: 0 }) { when (inout b) { var i = 0\n while i < 2 { if b.v == 0 { retry }\n b.v +%= 1\n i = i + 1 } } }\n return 0 }\n",
+            "R607",
+        ),
+        (
+            "reject_yield_outside_when_expr",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Int { with cown b = (Box { v: 1 }) { when (read b) { yield b.v } }\n return 0 }\n",
+            "R605",
+        ),
+        (
+            "reject_when_expr_missing_yield",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Int { with cown b = (Box { v: 1 }) { let x = when (read b) { if b.v == 0 { yield 1 } }\n return x } }\n",
+            "R303",
+        ),
+        (
+            "reject_when_expr_mismatched_yield",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Int { with cown a = (Box { v: 1 }) { with cown b = (Box { v: 2 }) { let x = when (read a) { yield a.v } or when (read b) { yield true }\n _ = x } }\n return 0 }\n",
+            "R303",
+        ),
+        (
+            "reject_when_read_cown_mutate",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Int { with cown b = (Box { v: 1 }) { when (read b) { b.v = 2 } }\n return 0 }\n",
+            "R302",
+        ),
+        (
+            "reject_scoped_cown_return_escape",
+            "module T\nvalue struct Box { v: Int }\nfn bad() -> Cown(Box) { with cown b = (Box { v: 1 }) { return b } }\n",
+            "R101",
+        ),
+        (
+            "reject_scoped_cown_call_escape",
+            "module T\nvalue struct Box { v: Int }\nfn id(c: Cown(Box)) -> Cown(Box) { return c }\nfn bad() -> Int { with cown b = (Box { v: 1 }) { let e = id(b)\n _ = cown_id(e) }\n return 0 }\n",
+            "R101",
+        ),
+        (
+            "reject_scoped_linear_cown_missing_close",
+            "module T\nfn bad() -> Result(Int, Int) { with cown q = try list_new(Int, 4) { when (read q) { _ = list_len(read q) } }\n return ok(0) }\n",
+            "R201",
+        ),
+        (
+            "reject_scoped_cown_free_inside_when",
+            "module T\nfn bad() -> Result(Int, Int) { with cown q = try list_new(Int, 4) { when (inout q) { list_free(take q) } } close list_free(take q)\n return ok(0) }\n",
+            "R106",
+        ),
+        (
+            "accept_guard_before_mutate_retry",
+            "module T\nvalue struct Box { v: Int }\nfn good() -> Int { with cown b = (Box { v: 1 }) { let r = when (inout b) { if b.v == 0 { retry }\n b.v +%= 1\n yield b.v }\n return r } }\n",
+            None,
+        ),
+        (
+            "accept_when_or_multi_arm_expr",
+            "module T\nvalue struct Box { v: Int }\nfn good() -> Int { with cown a = (Box { v: 0 }) { with cown b = (Box { v: 7 }) { let r = when (read a) { if a.v == 0 { retry }\n yield a.v } or when (read b) { if b.v == 0 { retry }\n yield b.v }\n return r } } }\n",
+            None,
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="rain-cases-") as tmpd:
@@ -863,6 +934,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/wuffs_bounds.rain", 1),
         ("examples/ergonomics_v02.rain", 1),
         ("examples/region_memory_v02.rain", 1),
+        ("examples/boc_retry_or.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         if res.returncode != 0:
@@ -870,7 +942,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 15/15 inline tests across 13 modules")
+    print("PASS [rain test --json --sanitize] 16/16 inline tests across 14 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -1002,6 +1074,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             ("examples/workloads/kv_store.rain", ["4000", "4000", "4"]),
             ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"]),
             ("examples/region_memory_v02.rain", ["155", "648", "48"]),
+            ("examples/boc_retry_or.rain", ["2422"]),
         ]:
             wc = td / (pathlib.Path(wrel).stem + ".c")
             wbin = td / (pathlib.Path(wrel).stem + "_tsan")
@@ -1310,7 +1383,7 @@ def main() -> int:
     if f.returncode != 0:
         sys.stderr.write(f.stdout + f.stderr)
         return 1
-    print("PASS [formal Lean 4] 16/16 locked theorems + tamper checks")
+    print("PASS [formal Lean 4] 17/17 locked theorems + tamper checks")
 
     tla = run_cmd([sys.executable, "formal/tla/check_tla.py"])
     if tla.returncode != 0:

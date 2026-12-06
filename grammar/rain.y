@@ -10,7 +10,7 @@ void yyerror(const char *s);
 %token KW_MODULE KW_IMPORT KW_PUB KW_VALUE KW_LINEAR KW_ARENA
 %token KW_STRUCT KW_ENUM KW_CONST KW_EXTERN KW_FN KW_TEST KW_LET KW_VAR
 %token KW_IF KW_ELSE KW_WHILE KW_MATCH KW_RETURN KW_TRY KW_WITH KW_CLOSE KW_DEFER
-%token KW_WHEN KW_HANDLE KW_SCOPE KW_SPAWN
+%token KW_WHEN KW_COWN KW_RETRY KW_YIELD KW_HANDLE KW_SCOPE KW_SPAWN
 %token KW_READ KW_INOUT KW_TAKE KW_OK KW_ERR KW_TRUE KW_FALSE
 %token KW_AND KW_OR KW_NOT
 %token UPPER_IDENT LOWER_IDENT INT_LIT CHAR_LIT STR_LIT
@@ -193,26 +193,60 @@ stmt_list
     ;
 
 stmt
-    : KW_LET LOWER_IDENT '=' expr
+    : KW_LET LOWER_IDENT '=' rhs_expr
     | KW_LET UPPER_IDENT '{' opt_field_bind_list '}' '=' expr
-    | KW_VAR LOWER_IDENT '=' expr
+    | KW_VAR LOWER_IDENT '=' rhs_expr
     | UNDERSCORE '=' expr
-    | lvalue assign_op expr
-    | KW_RETURN expr
+    | lvalue assign_op rhs_expr
+    | KW_RETURN rhs_expr
+    | KW_RETRY
+    | KW_YIELD expr
     | if_stmt
     | KW_WHILE cond_expr block
     | KW_MATCH cond_expr '{' match_arm_list '}'
+    | KW_WITH KW_COWN LOWER_IDENT '=' cond_expr block opt_cown_close
     | KW_WITH opt_var LOWER_IDENT '=' cond_expr block KW_CLOSE LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | KW_WITH opt_var LOWER_IDENT '=' cond_expr block KW_CLOSE UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | KW_DEFER LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | KW_DEFER UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
-    | KW_WHEN '(' ident_list ')' block
+    | when_chain
     | KW_HANDLE UPPER_IDENT KW_WITH UPPER_IDENT block
     | KW_SCOPE '{' spawn_list '}'
     | LOWER_IDENT '(' opt_call_args ')'
     | KW_TRY LOWER_IDENT '(' opt_call_args ')'
     | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
     | KW_TRY UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
+    ;
+
+rhs_expr
+    : expr
+    | when_chain
+    ;
+
+opt_cown_close
+    :
+    | KW_CLOSE LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
+    | KW_CLOSE UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
+    ;
+
+when_chain
+    : when_clause
+    | when_chain KW_OR when_clause
+    ;
+
+when_clause
+    : KW_WHEN '(' when_item_list ')' block
+    ;
+
+when_item_list
+    : when_item
+    | when_item_list ',' when_item
+    ;
+
+when_item
+    : LOWER_IDENT
+    | KW_READ LOWER_IDENT
+    | KW_INOUT LOWER_IDENT
     ;
 
 lvalue
@@ -270,11 +304,6 @@ if_stmt
     : KW_IF cond_expr block
     | KW_IF cond_expr block KW_ELSE block
     | KW_IF cond_expr block KW_ELSE if_stmt
-    ;
-
-ident_list
-    : LOWER_IDENT
-    | ident_list ',' LOWER_IDENT
     ;
 
 spawn_list

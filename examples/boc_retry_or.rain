@@ -1,0 +1,85 @@
+module BocRetryOr
+
+value struct DoneCounter {
+    done: Int
+}
+
+fn push_items(q: Cown(List(Int)), start: Int, count: Int) -> Unit {
+    var i = 0
+    while i < count {
+        let v = start +% i
+        when (inout q) {
+            _ = list_push(inout q, v)
+        }
+        i = i + 1
+    }
+}
+
+fn drain_either(q1: Cown(List(Int)), q2: Cown(List(Int)), count: Int) -> Int {
+    var total = 0
+    var i = 0
+    while i < count {
+        let item = when (inout q1) {
+            if list_len(read q1) == 0 {
+                retry
+            }
+            yield unwrap_or(list_pop(inout q1), 0)
+        } or when (inout q2) {
+            if list_len(read q2) == 0 {
+                retry
+            }
+            yield unwrap_or(list_pop(inout q2), 0)
+        }
+        total +%= item
+        i = i + 1
+    }
+    return total
+}
+
+fn run_concurrent_select() -> Result(Int, Int) {
+    with cown q1 = try list_new(Int, 64) {
+        with cown q2 = try list_new(Int, 64) {
+            with cown done_box = (DoneCounter { done: 0 }) {
+                var s1 = 0
+                var s2 = 0
+                scope {
+                    spawn [q1, done_box] {
+                        push_items(q1, 1, 20)
+                        when (inout done_box) {
+                            done_box.done +%= 1
+                        }
+                    }
+                    spawn [q2, done_box] {
+                        push_items(q2, 101, 20)
+                        when (inout done_box) {
+                            done_box.done +%= 1
+                        }
+                    }
+                    spawn [q1, q2, var s1] {
+                        s1 = drain_either(q1, q2, 20)
+                    }
+                    spawn [q1, q2, var s2] {
+                        s2 = drain_either(q1, q2, 20)
+                    }
+                }
+                let producers_done = when (read done_box) {
+                    if done_box.done < 2 {
+                        retry
+                    }
+                    yield done_box.done
+                }
+                return ok(s1 +% s2 +% producers_done)
+            }
+        } close list_free(take q2)
+    } close list_free(take q1)
+}
+
+fn main() -> Int {
+    let total = unwrap_or(run_concurrent_select(), -1)
+    print_int(total)
+    return 0
+}
+
+test "v0.2b-2 scoped linear cowns with multi-arm when or and retry" {
+    expect_eq(try run_concurrent_select(), 2422)
+}

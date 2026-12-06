@@ -518,6 +518,22 @@ static Interval eval_const_ref_iv(const Program *prog, const char *name) {
     return iv_top();
 }
 
+static bool check_iv_block(IChecker *ic, Stmt **stmts, uint32_t count, IState *s);
+
+static Interval eval_when_iv(IChecker *ic, const Expr *e, IState *s) {
+    size_t mark = ic->arena->offset_bytes;
+    for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+        const WhenArm *arm = &e->u.when_ex.arms[a];
+        IState *ws = istate_clone(ic, s);
+        for (uint32_t i = 0u; i < arm->cown_count; i++) {
+            istate_push(ws, arm->cowns[i], arm->elem_types[i], iv_top());
+        }
+        (void)check_iv_block(ic, arm->body, arm->body_count, ws);
+    }
+    ic->arena->offset_bytes = mark;
+    return iv_top();
+}
+
 static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
     if (e == NULL) { return iv_top(); }
     switch (e->kind) {
@@ -565,6 +581,7 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
                 (void)eval_expr_iv(ic, e->u.elit.args[i], s, check_ops);
             }
             return iv_top();
+        case EX_WHEN: return eval_when_iv(ic, e, s);
         case EX_CALL: {
             Interval a0_iv = iv_top();
             Interval a1_iv = iv_top();
@@ -802,8 +819,16 @@ static void collect_block_mods(const Program *prog, Stmt *const *stmts,
         } else if (st->kind == ST_WITH) {
             collect_expr_mods(prog, st->u.with_st.init, ms);
             collect_block_mods(prog, st->u.with_st.body, st->u.with_st.body_count, ms);
+        } else if (st->kind == ST_WITH_COWN) {
+            collect_expr_mods(prog, st->u.with_cown_st.init, ms);
+            collect_block_mods(prog, st->u.with_cown_st.body, st->u.with_cown_st.body_count, ms);
+        } else if (st->kind == ST_YIELD) {
+            collect_expr_mods(prog, st->u.yield_st.value, ms);
         } else if (st->kind == ST_WHEN) {
-            collect_block_mods(prog, st->u.when_st.body, st->u.when_st.body_count, ms);
+            for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+                collect_block_mods(prog, st->u.when_st.arms[a].body,
+                                   st->u.when_st.arms[a].body_count, ms);
+            }
         } else if (st->kind == ST_HANDLE) {
             collect_block_mods(prog, st->u.handle_st.body, st->u.handle_st.body_count, ms);
         }
@@ -1063,13 +1088,24 @@ static bool check_iv_stmt_block(IChecker *ic, Stmt *st, IState *s) {
         s->var_count = base_v;
         return r;
     }
+    if (st->kind == ST_WITH_COWN) {
+        (void)eval_expr_iv(ic, st->u.with_cown_st.init, s, true);
+        uint32_t base_v = s->var_count;
+        istate_push(s, st->u.with_cown_st.name, st->u.with_cown_st.cown_type, iv_top());
+        bool r = check_iv_block(ic, st->u.with_cown_st.body, st->u.with_cown_st.body_count, s);
+        s->var_count = base_v;
+        return r;
+    }
     if (st->kind == ST_WHEN) {
         size_t mark = ic->arena->offset_bytes;
-        IState *ws = istate_clone(ic, s);
-        for (uint32_t i = 0u; i < st->u.when_st.cown_count; i++) {
-            istate_push(ws, st->u.when_st.cowns[i], st->u.when_st.elem_types[i], iv_top());
+        for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+            const WhenArm *arm = &st->u.when_st.arms[a];
+            IState *ws = istate_clone(ic, s);
+            for (uint32_t i = 0u; i < arm->cown_count; i++) {
+                istate_push(ws, arm->cowns[i], arm->elem_types[i], iv_top());
+            }
+            (void)check_iv_block(ic, arm->body, arm->body_count, ws);
         }
-        (void)check_iv_block(ic, st->u.when_st.body, st->u.when_st.body_count, ws);
         ic->arena->offset_bytes = mark;
         return false;
     }
@@ -1205,7 +1241,12 @@ static bool check_iv_stmt(IChecker *ic, Stmt *st, IState *s) {
         case ST_WHILE: check_iv_while(ic, st, s); return false;
         case ST_MATCH: return check_iv_match(ic, st, s);
         case ST_DEFER: return false;
+        case ST_RETRY: return true;
+        case ST_YIELD:
+            (void)eval_expr_iv(ic, st->u.yield_st.value, s, true);
+            return true;
         case ST_WITH:
+        case ST_WITH_COWN:
         case ST_WHEN:
         case ST_SCOPE:
         case ST_HANDLE: return check_iv_stmt_block(ic, st, s);

@@ -246,6 +246,7 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
         diag_add(ck->dl, "R302", st->line, st->col, "cannot assign to immutable binding",
                  "declare binding with 'var' or pass as 'inout'");
     }
+    if (b->is_when_cown) { ck->when_mutated = true; }
     if (lhs->kind != EX_VAR && b->moved) {
         diag_add(ck->dl, "R206", st->line, st->col, "cannot mutate field/element of moved value",
                  "avoid mutating a variable after moving it");
@@ -492,12 +493,16 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     Env *ref_env = NULL;
     bool merged_moved[RAIN_ENV_COUNT_MAX];
     memset(merged_moved, 0, sizeof(merged_moved));
+    bool pre_mut = ck->when_mutated;
+    bool any_mut = pre_mut;
     for (uint32_t i = 0u; i < st->u.match_st.arm_count; i++) {
         MatchArm *arm = &st->u.match_st.arms[i];
         Env *aenv = env_clone(ck, env);
         check_match_arm_pat(ck, arm, sty, aenv, &cov, scope_depth);
+        ck->when_mutated = pre_mut;
         bool aret = check_block(ck, arm->body, arm->body_count, aenv, ret_ty, effs,
                                 scope_depth + 1u);
+        any_mut = any_mut || ck->when_mutated;
         if (!aret) {
             all_ret = false;
             check_unconsumed_from(ck, aenv, env->count, arm->line, "match arm exit");
@@ -519,6 +524,7 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
             }
         }
     }
+    ck->when_mutated = any_mut;
     check_match_exhaustive(ck, st, sty, &cov);
     if (!all_ret && has_ref) {
         for (uint32_t k = 0u; k < env->count; k++) {
@@ -526,4 +532,200 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         }
     }
     return all_ret;
+}
+
+static void check_cown_closer(Checker *ck, const Stmt *st, const TypeRef *pt, uint32_t effs) {
+    if (strcmp(st->u.with_cown_st.close_arg, st->u.with_cown_st.name) != 0) {
+        diag_add(ck->dl, "R204", st->line, st->col,
+                 "with cown close must consume its own binding",
+                 "pass 'take <cown_name>' to the close function");
+        return;
+    }
+    bool missing_net = false;
+    bool builtin_ok = match_builtin_with_closer(
+        st->u.with_cown_st.close_mod, st->u.with_cown_st.close_fn, pt, effs, &missing_net);
+    if (builtin_ok && missing_net) {
+        diag_add(ck->dl, "R501", st->line, st->col,
+                 "with cown close requires unhandled 'Net' effect",
+                 "add 'with Net' or wrap in 'handle Net with ...'");
+        return;
+    }
+    if (builtin_ok) { return; }
+    const FnDef *cfn = find_fn_def(ck->prog, st->u.with_cown_st.close_mod,
+                                   st->u.with_cown_st.close_fn);
+    if (cfn == NULL || cfn->param_count != 1u || cfn->params[0].mode != MODE_TAKE ||
+        !type_eq(cfn->params[0].type_ref, pt)) {
+        diag_add(ck->dl, "R204", st->line, st->col,
+                 "with cown close function must take payload type by 'take'",
+                 "match close function parameter to cown payload type");
+        return;
+    }
+    if ((cfn->effects & ~effs) != 0u) {
+        diag_add(ck->dl, "R501", st->line, st->col,
+                 "with cown close function requires unhandled effect",
+                 "declare required effect on enclosing function");
+    }
+}
+
+bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                          uint32_t effs, uint32_t scope_depth) {
+    TypeRef *pt = check_expr(ck, st->u.with_cown_st.init, env, ret_ty, effs, MODE_TAKE);
+    if (type_has_ptr_view(ck->prog, pt, 0u) || type_has_arena_handle(ck->prog, pt, 0u) ||
+        type_extract_region(ck->prog, pt, 0u) != NULL) {
+        diag_add(ck->dl, "R602", st->line, st->col,
+                 "cown payload cannot contain region-borrowed views or handles",
+                 "wrap owned, value, or linear data in with cown");
+    }
+    bool is_lin = type_is_linear(ck->prog, pt, 0u);
+    if (is_lin && !st->u.with_cown_st.has_close) {
+        diag_add(ck->dl, "R201", st->line, st->col,
+                 "scoped cown wrapping linear payload requires a 'close' clause",
+                 "add 'close <closer>(take <name>)' after the with cown block");
+    } else if (st->u.with_cown_st.has_close) {
+        check_cown_closer(ck, st, pt, effs);
+    }
+    char reg[RAIN_IDENT_LEN_MAX];
+    snprintf(reg, sizeof(reg), "@%s", st->u.with_cown_st.name);
+    TypeRef *cty = type_make(ck->arena, "Cown", pt, type_make(ck->arena, reg, NULL, NULL));
+    st->u.with_cown_st.payload_type = pt;
+    st->u.with_cown_st.cown_type = cty;
+    Env *wenv = env_clone(ck, env);
+    VarBind b = make_local_bind(ck->prog, wenv, st->u.with_cown_st.name, cty,
+                                false, true, scope_depth + 1u);
+    env_push(ck, wenv, b, st->line);
+    bool bret = check_block(ck, st->u.with_cown_st.body, st->u.with_cown_st.body_count,
+                            wenv, ret_ty, effs, scope_depth + 1u);
+    if (!bret) {
+        check_unconsumed_from(ck, wenv, env->count, st->line, "with cown exit");
+    }
+    for (uint32_t k = 0u; k < env->count; k++) { env->items[k] = wenv->items[k]; }
+    return bret;
+}
+
+static void check_when_arm_bind(Checker *ck, WhenArm *arm, Env *env, Env *wenv,
+                                uint32_t scope_depth) {
+    assert(arm->cown_count > 0u && arm->cown_count <= RAIN_WHEN_COWN_MAX);
+    for (uint32_t i = 0u; i < arm->cown_count; i++) {
+        const char *cname = arm->cowns[i];
+        for (uint32_t j = 0u; j < i; j++) {
+            if (strcmp(arm->cowns[j], cname) == 0) {
+                diag_add(ck->dl, "R603", arm->line, 1u, "duplicate cown in when clause",
+                         "list each cown once per when arm");
+            }
+        }
+        VarBind *cb = env_find(env, cname);
+        if (cb == NULL) {
+            diag_add(ck->dl, "R301", arm->line, 1u, "unknown cown in when clause",
+                     "declare Cown variable before when");
+            continue;
+        }
+        if (cb->moved) {
+            diag_add(ck->dl, "R206", arm->line, 1u, "use of moved cown in when",
+                     "ensure variable was not moved");
+        }
+        if (strcmp(cb->type_ref->name, "Cown") != 0 || cb->type_ref->arg0 == NULL) {
+            diag_add(ck->dl, "R602", arm->line, 1u, "variable in when is not a Cown(T)",
+                     "wrap shared state with 'with cown' or cown_new(...)");
+            continue;
+        }
+        arm->elem_types[i] = cb->type_ref->arg0;
+        VarBind uw = make_local_bind(ck->prog, wenv, cname, arm->elem_types[i],
+                                     !arm->is_read[i], true, scope_depth + 1u);
+        uw.is_param = true;
+        uw.param_mode = arm->is_read[i] ? MODE_READ : MODE_INOUT;
+        uw.is_when_cown = true;
+        env_push(ck, wenv, uw, arm->line);
+    }
+}
+
+TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *out_has_retry,
+                          bool is_expr, Env *env, TypeRef *ret_ty,
+                          uint32_t effs, uint32_t scope_depth, uint32_t line, uint32_t col) {
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", line, col,
+                 "nested 'when' inside a 'when' block can cause ABBA deadlock",
+                 "acquire all required cowns in a single when(a, b, ...) clause");
+    }
+    *out_has_retry = false;
+    TypeRef *yield_ty = NULL;
+    for (uint32_t a = 0u; a < arm_count; a++) {
+        WhenArm *arm = &arms[a];
+        Env *wenv = env_clone(ck, env);
+        check_when_arm_bind(ck, arm, env, wenv, scope_depth);
+        uint32_t p_wd = ck->when_depth;
+        uint32_t p_ms = ck->when_min_scope;
+        bool p_mut = ck->when_mutated;
+        bool p_ret = ck->when_saw_retry;
+        bool p_ex = ck->in_when_expr;
+        TypeRef *p_yt = ck->when_yield_type;
+        uint32_t p_be = ck->when_base_env;
+        ck->when_depth += 1u;
+        ck->when_min_scope = scope_depth + 1u;
+        ck->when_mutated = false;
+        ck->when_saw_retry = false;
+        ck->in_when_expr = is_expr;
+        ck->when_yield_type = yield_ty;
+        ck->when_base_env = env->count;
+        bool term = check_block(ck, arm->body, arm->body_count, wenv,
+                                ret_ty, effs, scope_depth + 1u);
+        if (ck->when_saw_retry) { *out_has_retry = true; }
+        yield_ty = ck->when_yield_type;
+        ck->when_depth = p_wd;
+        ck->when_min_scope = p_ms;
+        ck->when_mutated = p_mut;
+        ck->when_saw_retry = p_ret;
+        ck->in_when_expr = p_ex;
+        ck->when_yield_type = p_yt;
+        ck->when_base_env = p_be;
+        if (is_expr && !term) {
+            diag_add(ck->dl, "R303", arm->line, 1u,
+                     "every non-retrying path in a value-producing when arm must yield",
+                     "add 'yield expr' or 'retry' on all paths");
+        }
+        if (!term) {
+            check_unconsumed_from(ck, wenv, env->count, arm->line, "when block exit");
+        }
+    }
+    return yield_ty != NULL ? yield_ty : &TY_UNIT;
+}
+
+bool check_stmt_retry(Checker *ck, Stmt *st, Env *env) {
+    if (ck->when_depth == 0u) {
+        diag_add(ck->dl, "R607", st->line, st->col,
+                 "'retry' is only valid inside a 'when' arm",
+                 "move retry inside a when(...) { ... } block");
+        return true;
+    }
+    if (ck->when_mutated) {
+        diag_add(ck->dl, "R607", st->line, st->col,
+                 "cannot 'retry' after mutating a cown in the same when arm",
+                 "check all preconditions and call 'retry' before mutating any cown");
+    }
+    ck->when_saw_retry = true;
+    check_unconsumed_from(ck, env, ck->when_base_env, st->line, "retry");
+    return true;
+}
+
+bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    if (!ck->in_when_expr) {
+        diag_add(ck->dl, "R605", st->line, st->col,
+                 "'yield' is only valid inside a value-producing 'when' expression",
+                 "assign the when expression with 'let x = when (...) { yield v }'");
+        return true;
+    }
+    TypeRef *yt = check_expr(ck, st->u.yield_st.value, env, ret_ty, effs, MODE_TAKE);
+    const char *yreg = type_extract_region(ck->prog, yt, 0u);
+    if (yreg != NULL && yreg[0] == '@') {
+        diag_add(ck->dl, "R101", st->line, st->col,
+                 "region escape: cannot yield value borrowing a local or cown",
+                 "yield an owned or value copy from the when expression");
+    } else if (ck->when_yield_type == NULL) {
+        ck->when_yield_type = yt;
+    } else if (!type_assignable(yt, ck->when_yield_type)) {
+        diag_add(ck->dl, "R303", st->line, st->col,
+                 "inconsistent yield types across when arms",
+                 "yield the same type on every path of the when expression");
+    }
+    check_unconsumed_from(ck, env, ck->when_base_env, st->line, "yield");
+    return true;
 }

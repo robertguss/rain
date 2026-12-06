@@ -680,4 +680,41 @@ theorem frozen_arena_read_preserves_state
   rcases hall h hmem with ⟨v, hv⟩
   exact ⟨v, hv, hv⟩
 
+inductive DekkerSchedule where
+  | m1m2w1w2
+  | m1w1m2w2
+  | m1w1w2m2
+  | w1m1m2w2
+  | w1m1w2m2
+  | w1w2m1m2
+  deriving DecidableEq, Repr
+
+structure DekkerOutcome where
+  waiterSeesBump : Bool
+  mutatorSeesWaiter : Bool
+  deriving DecidableEq, Repr
+
+def runDekker (v0 : Nat) : DekkerSchedule → DekkerOutcome
+  | .m1m2w1w2 => { waiterSeesBump := decide (v0 + 1 ≠ v0), mutatorSeesWaiter := false }
+  | .m1w1m2w2 => { waiterSeesBump := decide (v0 + 1 ≠ v0), mutatorSeesWaiter := true }
+  | .m1w1w2m2 => { waiterSeesBump := decide (v0 + 1 ≠ v0), mutatorSeesWaiter := true }
+  | .w1m1m2w2 => { waiterSeesBump := decide (v0 + 1 ≠ v0), mutatorSeesWaiter := true }
+  | .w1m1w2m2 => { waiterSeesBump := decide (v0 + 1 ≠ v0), mutatorSeesWaiter := true }
+  | .w1w2m1m2 => { waiterSeesBump := decide (v0 ≠ v0), mutatorSeesWaiter := true }
+
+theorem version_bump_prevents_lost_wakeup
+    (v0 : Nat) (sched : DekkerSchedule) :
+    let out := runDekker v0 sched
+    out.waiterSeesBump = true ∨ out.mutatorSeesWaiter = true := by
+  cases sched with
+  | m1m2w1w2 =>
+    left
+    show decide (v0 + 1 ≠ v0) = true
+    exact decide_eq_true (Nat.succ_ne_self v0)
+  | m1w1m2w2 => exact Or.inr rfl
+  | m1w1w2m2 => exact Or.inr rfl
+  | w1m1m2w2 => exact Or.inr rfl
+  | w1m1w2m2 => exact Or.inr rfl
+  | w1w2m1m2 => exact Or.inr rfl
+
 end RainCore

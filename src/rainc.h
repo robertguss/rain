@@ -29,6 +29,7 @@ enum {
     RAIN_ARENA_TYPE_MAX = 64,
     RAIN_COWN_TYPE_MAX = 32,
     RAIN_WHEN_COWN_MAX = 8,
+    RAIN_WHEN_ARM_MAX = 8,
     RAIN_SCOPE_SPAWN_MAX = 16,
     RAIN_SPAWN_CAP_MAX = 16,
     RAIN_DIAG_COUNT_MAX = 256,
@@ -76,6 +77,9 @@ typedef enum {
     TK_CLOSE,
     TK_DEFER,
     TK_WHEN,
+    TK_COWN,
+    TK_RETRY,
+    TK_YIELD,
     TK_HANDLE,
     TK_SCOPE,
     TK_SPAWN,
@@ -242,8 +246,19 @@ typedef enum {
     EX_ENUM_LIT,
     EX_TRY,
     EX_OK,
-    EX_ERR
+    EX_ERR,
+    EX_WHEN
 } ExprKind;
+
+typedef struct {
+    char cowns[RAIN_WHEN_COWN_MAX][RAIN_IDENT_LEN_MAX];
+    bool is_read[RAIN_WHEN_COWN_MAX];
+    TypeRef *elem_types[RAIN_WHEN_COWN_MAX];
+    uint32_t cown_count;
+    Stmt **body;
+    uint32_t body_count;
+    uint32_t line;
+} WhenArm;
 
 typedef struct {
     ParamMode mode;
@@ -313,6 +328,11 @@ struct Expr {
         struct {
             Expr *inner;
         } wrap;
+        struct {
+            WhenArm *arms;
+            uint32_t arm_count;
+            bool has_retry;
+        } when_ex;
     } u;
 };
 
@@ -359,8 +379,11 @@ typedef enum {
     ST_WHILE,
     ST_MATCH,
     ST_WITH,
+    ST_WITH_COWN,
     ST_DEFER,
     ST_WHEN,
+    ST_RETRY,
+    ST_YIELD,
     ST_SCOPE,
     ST_HANDLE,
     ST_CALL
@@ -440,18 +463,31 @@ struct Stmt {
             char close_arg[RAIN_IDENT_LEN_MAX];
         } with_st;
         struct {
+            char name[RAIN_IDENT_LEN_MAX];
+            Expr *init;
+            TypeRef *payload_type;
+            TypeRef *cown_type;
+            Stmt **body;
+            uint32_t body_count;
+            bool has_close;
+            char close_mod[RAIN_IDENT_LEN_MAX];
+            char close_fn[RAIN_IDENT_LEN_MAX];
+            char close_arg[RAIN_IDENT_LEN_MAX];
+        } with_cown_st;
+        struct {
             char close_mod[RAIN_IDENT_LEN_MAX];
             char close_fn[RAIN_IDENT_LEN_MAX];
             char close_arg[RAIN_IDENT_LEN_MAX];
             TypeRef *arg_type;
         } defer_st;
         struct {
-            char cowns[RAIN_WHEN_COWN_MAX][RAIN_IDENT_LEN_MAX];
-            TypeRef *elem_types[RAIN_WHEN_COWN_MAX];
-            uint32_t cown_count;
-            Stmt **body;
-            uint32_t body_count;
+            WhenArm *arms;
+            uint32_t arm_count;
+            bool has_retry;
         } when_st;
+        struct {
+            Expr *value;
+        } yield_st;
         struct {
             SpawnBlock *spawns;
             uint32_t spawn_count;
@@ -578,6 +614,7 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl);
 void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl);
 bool emit_iface(const Program *prog, const char *out_path, DiagList *dl);
 bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl);
+void c_mangle_name(const TypeRef *ty, char buf[128]);
 void c_type_name(const TypeRef *ty, char buf[128]);
 void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
 void emit_runtime_preamble(FILE *out, const Program *prog);

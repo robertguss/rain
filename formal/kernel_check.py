@@ -134,6 +134,7 @@ def main() -> int:
             "RainCore.serialized_boc_transfers_linearizable",
             "RainCore.monotonic_arena_lookup_always_live",
             "RainCore.frozen_arena_read_preserves_state",
+            "RainCore.version_bump_prevents_lost_wakeup",
         ]
         rc, sigs, axioms, err = query_lean_kernel(source, theorems)
         if rc != 0 or len(sigs) != len(theorems):

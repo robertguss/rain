@@ -17,6 +17,7 @@ typedef struct {
     bool is_managed;
     bool arena_removed;
     bool arena_infallible;
+    bool is_when_cown;
     ParamMode param_mode;
     bool is_param;
     bool moved;
@@ -41,6 +42,11 @@ typedef struct {
     DiagList *dl;
     uint32_t when_depth;
     uint32_t when_min_scope;
+    bool when_mutated;
+    bool when_saw_retry;
+    bool in_when_expr;
+    TypeRef *when_yield_type;
+    uint32_t when_base_env;
     uint32_t spawn_depth;
     uint32_t spawn_min_scope;
     BlockSlice block_stack[RAIN_AST_DEPTH_MAX];
@@ -87,5 +93,12 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                       uint32_t effs, uint32_t scope_depth);
 void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t scope_depth);
 void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs);
+bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                          uint32_t effs, uint32_t scope_depth);
+TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *out_has_retry,
+                          bool is_expr, Env *env, TypeRef *ret_ty,
+                          uint32_t effs, uint32_t scope_depth, uint32_t line, uint32_t col);
+bool check_stmt_retry(Checker *ck, Stmt *st, Env *env);
+bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs);
 
 #endif

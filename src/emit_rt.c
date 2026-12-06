@@ -10,12 +10,13 @@ typedef struct {
     uint32_t pool_count;
     char lists[RAIN_ARENA_TYPE_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t list_count;
-    char cowns[RAIN_COWN_TYPE_MAX][RAIN_IDENT_LEN_MAX];
+    char cowns[RAIN_COWN_TYPE_MAX][128];
+    const TypeRef *cown_types[RAIN_COWN_TYPE_MAX];
     uint32_t cown_count;
     FILE *out;
 } TypeCollector;
 
-static void c_mangle_name(const TypeRef *ty, char buf[128]) {
+void c_mangle_name(const TypeRef *ty, char buf[128]) {
     assert(ty != NULL);
     assert(buf != NULL);
     if (strcmp(ty->name, "Slice") == 0) {
@@ -33,7 +34,9 @@ static void c_mangle_name(const TypeRef *ty, char buf[128]) {
     } else if (strcmp(ty->name, "Handle") == 0 && ty->arg0 != NULL) {
         snprintf(buf, 128, "Handle_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "Cown") == 0 && ty->arg0 != NULL) {
-        snprintf(buf, 128, "Cown_%s", ty->arg0->name);
+        char a0[128];
+        c_mangle_name(ty->arg0, a0);
+        snprintf(buf, 128, "Cown_%s", a0);
     } else if (strcmp(ty->name, "Result") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
         char a0[128];
         char a1[128];
@@ -71,7 +74,9 @@ void c_type_name(const TypeRef *ty, char buf[128]) {
     } else if (strcmp(ty->name, "Handle") == 0 && ty->arg0 != NULL) {
         snprintf(buf, 128, "Rain_Handle_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "Cown") == 0 && ty->arg0 != NULL) {
-        snprintf(buf, 128, "Rain_Cown_%s", ty->arg0->name);
+        char a0[128];
+        c_mangle_name(ty->arg0, a0);
+        snprintf(buf, 128, "Rain_Cown_%s", a0);
     } else if (strcmp(ty->name, "Result") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
         char a0[128];
         char a1[128];
@@ -135,16 +140,19 @@ static void emit_result_typedef(TypeCollector *tc, const TypeRef *ty) {
     fprintf(tc->out, "typedef struct { bool is_ok; %s ok; %s err; } %s;\n", a0, a1, rname);
 }
 
-static void record_cown_elem(TypeCollector *tc, const char *elem_name) {
+static void record_cown_elem(TypeCollector *tc, const TypeRef *elem_ty) {
     assert(tc != NULL);
-    assert(elem_name != NULL);
+    assert(elem_ty != NULL);
+    char m[128];
+    c_mangle_name(elem_ty, m);
     for (uint32_t i = 0u; i < tc->cown_count; i++) {
-        if (strcmp(tc->cowns[i], elem_name) == 0) {
+        if (strcmp(tc->cowns[i], m) == 0) {
             return;
         }
     }
     assert(tc->cown_count < RAIN_COWN_TYPE_MAX);
-    strncpy(tc->cowns[tc->cown_count], elem_name, RAIN_IDENT_LEN_MAX - 1u);
+    snprintf(tc->cowns[tc->cown_count], sizeof(tc->cowns[0]), "%s", m);
+    tc->cown_types[tc->cown_count] = elem_ty;
     tc->cown_count += 1u;
 }
 
@@ -186,11 +194,13 @@ static void scan_type_arenas(TypeCollector *tc, const TypeRef *ty) {
         record_list_elem(tc, ty->arg0->name);
     }
     if (strcmp(ty->name, "Cown") == 0 && ty->arg0 != NULL) {
-        record_cown_elem(tc, ty->arg0->name);
+        record_cown_elem(tc, ty->arg0);
     }
     scan_type_arenas(tc, ty->arg0);
     scan_type_arenas(tc, ty->arg1);
 }
+
+static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t count, bool emit_res);
 
 static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
     if (e == NULL) { return; }
@@ -217,6 +227,11 @@ static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
     } else if (e->kind == EX_ENUM_LIT) {
         for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
             scan_expr_types(tc, e->u.elit.args[i], emit_res);
+        }
+    } else if (e->kind == EX_WHEN) {
+        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+            scan_block_types(tc, e->u.when_ex.arms[a].body,
+                             e->u.when_ex.arms[a].body_count, emit_res);
         }
     }
 }
@@ -250,8 +265,17 @@ static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t cou
         } else if (st->kind == ST_WITH) {
             scan_expr_types(tc, st->u.with_st.init, emit_res);
             scan_block_types(tc, st->u.with_st.body, st->u.with_st.body_count, emit_res);
+        } else if (st->kind == ST_WITH_COWN) {
+            scan_expr_types(tc, st->u.with_cown_st.init, emit_res);
+            if (!emit_res) { scan_type_arenas(tc, st->u.with_cown_st.cown_type); }
+            scan_block_types(tc, st->u.with_cown_st.body, st->u.with_cown_st.body_count, emit_res);
+        } else if (st->kind == ST_YIELD) {
+            scan_expr_types(tc, st->u.yield_st.value, emit_res);
         } else if (st->kind == ST_WHEN) {
-            scan_block_types(tc, st->u.when_st.body, st->u.when_st.body_count, emit_res);
+            for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+                scan_block_types(tc, st->u.when_st.arms[a].body,
+                                 st->u.when_st.arms[a].body_count, emit_res);
+            }
         } else if (st->kind == ST_SCOPE) {
             for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
                 scan_block_types(tc, st->u.scope_st.spawns[s].body,
@@ -469,8 +493,12 @@ static void emit_pool_ops_for(FILE *o, const char *tn) {
     fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
 }
 
-static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
-    fprintf(o, "\ntypedef struct { pthread_mutex_t mu; } Rain_CownHeader;\n");
+static void emit_cown_wait_helpers(FILE *o) {
+    fprintf(o, "\ntypedef struct { pthread_mutex_t mu; _Atomic uint64_t version; }"
+               " Rain_CownHeader;\n");
+    fprintf(o, "static pthread_mutex_t g_rain_wait_mu = PTHREAD_MUTEX_INITIALIZER;\n");
+    fprintf(o, "static pthread_cond_t g_rain_wait_cv = PTHREAD_COND_INITIALIZER;\n");
+    fprintf(o, "static _Atomic uint32_t g_rain_waiters = 0u;\n");
     fprintf(o, "static inline void rain_cown_lock_one(Rain_CownHeader *h) {\n");
     fprintf(o, "    for (uint32_t s = 0u; s < 64u; s++) {\n");
     fprintf(o, "        if (pthread_mutex_trylock(&h->mu) == 0) return;\n    }\n");
@@ -492,12 +520,36 @@ static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
                "Rain_CownHeader **ptrs, uint32_t uniq) {\n");
     fprintf(o, "    for (uint32_t i = uniq; i > 0u; i--)\n");
     fprintf(o, "        (void)pthread_mutex_unlock(&ptrs[i - 1u]->mu);\n}\n");
+    fprintf(o, "static inline bool rain_cown_bump_versions("
+               "Rain_CownHeader **ptrs, const bool *is_mut, uint32_t count) {\n");
+    fprintf(o, "    bool any = false;\n");
+    fprintf(o, "    for (uint32_t i = 0u; i < count; i++) {\n");
+    fprintf(o, "        if (is_mut[i]) { atomic_fetch_add(&ptrs[i]->version, 1ull);"
+               " any = true; }\n    }\n    return any;\n}\n");
+    fprintf(o, "static inline void rain_cown_broadcast_if_waiters(void) {\n");
+    fprintf(o, "    if (atomic_load(&g_rain_waiters) > 0u) {\n");
+    fprintf(o, "        (void)pthread_mutex_lock(&g_rain_wait_mu);\n");
+    fprintf(o, "        (void)pthread_cond_broadcast(&g_rain_wait_cv);\n");
+    fprintf(o, "        (void)pthread_mutex_unlock(&g_rain_wait_mu);\n    }\n}\n");
+    fprintf(o, "static inline void rain_cown_wait_versions("
+               "Rain_CownHeader **ptrs, const uint64_t *snaps, uint32_t count) {\n");
+    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_wait_mu);\n");
+    fprintf(o, "    atomic_fetch_add(&g_rain_waiters, 1u);\n");
+    fprintf(o, "    bool changed = false;\n");
+    fprintf(o, "    for (uint32_t i = 0u; i < count; i++) {\n");
+    fprintf(o, "        if (atomic_load(&ptrs[i]->version) != snaps[i]) {"
+               " changed = true; break; }\n    }\n");
+    fprintf(o, "    if (!changed) (void)pthread_cond_wait(&g_rain_wait_cv, &g_rain_wait_mu);\n");
+    fprintf(o, "    atomic_fetch_sub(&g_rain_waiters, 1u);\n");
+    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_wait_mu);\n}\n");
+}
+
+static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
+    emit_cown_wait_helpers(o);
     for (uint32_t i = 0u; i < tc->cown_count; i++) {
         const char *tn = tc->cowns[i];
         char ct[128];
-        TypeRef et = {"", NULL, NULL};
-        strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
-        c_type_name(&et, ct);
+        c_type_name(tc->cown_types[i], ct);
         fprintf(o, "typedef struct Rain_CownCell_%s { Rain_CownHeader hdr; %s val; } "
                    "Rain_CownCell_%s;\n", tn, ct, tn);
         fprintf(o, "typedef Rain_CownCell_%s *Rain_Cown_%s;\n", tn, tn);
@@ -508,6 +560,7 @@ static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
         fprintf(o, "    if (slot >= 1024u) abort();\n");
         fprintf(o, "    Rain_CownCell_%s *cell = &g_rain_cown_pool_%s[slot];\n", tn, tn);
         fprintf(o, "    (void)pthread_mutex_init(&cell->hdr.mu, NULL);\n");
+        fprintf(o, "    atomic_init(&cell->hdr.version, 0ull);\n");
         fprintf(o, "    cell->val = v; return cell;\n}\n");
         fprintf(o, "static inline %s rain_cown_read_%s(Rain_Cown_%s c) {\n", ct, tn, tn);
         fprintf(o, "    rain_cown_lock_one(&c->hdr); %s v = c->val;\n", ct);
@@ -515,7 +568,20 @@ static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
     }
 }
 
+static void emit_list_typedefs(FILE *o, const TypeCollector *tc) {
+    for (uint32_t i = 0u; i < tc->list_count; i++) {
+        const char *tn = tc->lists[i];
+        char ct[128];
+        TypeRef et = {"", NULL, NULL};
+        strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
+        c_type_name(&et, ct);
+        fprintf(o, "typedef struct { %s *items; uint32_t len; uint32_t cap; } Rain_List_%s;\n",
+                ct, tn);
+    }
+}
+
 static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
+    (void)o;
     TypeRef ti = {"Int", NULL, NULL};
     TypeRef tbb = {"ByteBuf", NULL, NULL};
     TypeRef ttl = {"TcpListener", NULL, NULL};
@@ -527,29 +593,12 @@ static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
     emit_result_typedef(tc, &trtl);
     emit_result_typedef(tc, &trts);
     for (uint32_t i = 0u; i < tc->list_count; i++) {
-        const char *tn = tc->lists[i];
-        char ct[128];
         TypeRef et = {"", NULL, NULL};
-        strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
-        c_type_name(&et, ct);
-        fprintf(o, "typedef struct { %s *items; uint32_t len; uint32_t cap; } Rain_List_%s;\n",
-                ct, tn);
+        strncpy(et.name, tc->lists[i], RAIN_IDENT_LEN_MAX - 1u);
         TypeRef lt = {"List", &et, NULL};
         TypeRef rl = {"Result", &lt, &ti};
         TypeRef re = {"Result", &et, &ti};
         emit_result_typedef(tc, &rl);
-        emit_result_typedef(tc, &re);
-    }
-    for (uint32_t i = 0u; i < tc->pool_count; i++) {
-        TypeRef et = {"", NULL, NULL};
-        strncpy(et.name, tc->pools[i], RAIN_IDENT_LEN_MAX - 1u);
-        TypeRef pt = {"Pool", &et, NULL};
-        TypeRef ht = {"PoolHandle", &et, NULL};
-        TypeRef rp = {"Result", &pt, &ti};
-        TypeRef rh = {"Result", &ht, &ti};
-        TypeRef re = {"Result", &et, &ti};
-        emit_result_typedef(tc, &rp);
-        emit_result_typedef(tc, &rh);
         emit_result_typedef(tc, &re);
     }
 }
@@ -616,6 +665,7 @@ static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollec
                    " uint32_t len; uint32_t alive_count; uint32_t cap; } Rain_Pool_%s;\n",
                 ct, tn);
     }
+    emit_list_typedefs(o, tc);
     if (tc->cown_count > 0u) {
         emit_cown_runtime(o, tc);
     }

@@ -6,8 +6,8 @@ from typing import List, Tuple
 KEYWORDS = {
     "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
     "extern", "fn", "test", "let", "var", "if", "else", "while", "match",
-    "return", "try", "with", "close", "defer", "when", "handle", "scope",
-    "spawn", "read", "inout", "take", "ok", "err", "true", "false",
+    "return", "try", "with", "close", "defer", "when", "cown", "retry", "yield",
+    "handle", "scope", "spawn", "read", "inout", "take", "ok", "err", "true", "false",
     "and", "or", "not",
 }
 BIN_OPS = {
@@ -18,7 +18,7 @@ BIN_OPS = {
 UNARY_PREV = {
     "", "(", "[", ",", ":", "=", "==", "!=", "<=", ">=", "=>", "+%", "-%", "*%",
     "+=", "-=", "+%=", "-%=", "<<", ">>",
-    "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "~", "return", "try", "and", "or", "not", "{",
+    "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "~", "return", "yield", "try", "and", "or", "not", "{",
 }
 TOP_STARTERS = {
     "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
@@ -135,7 +135,7 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
             need_space = False
         elif val == "(":
             need_space = (
-                prev_val in ("when", "if", "while", "return", "try", "and", "or", "not")
+                prev_val in ("when", "if", "while", "return", "yield", "try", "and", "or", "not")
                 or prev_val in BIN_OPS
                 or prev_val == "-"
             )
@@ -162,9 +162,11 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
     return "".join(out)
 
 
-def is_inline_brace(buf: List[Tuple[str, str]], depth: int) -> bool:
+def is_inline_brace(buf: List[Tuple[str, str]], depth: int, paren_depth: int) -> bool:
     if depth == 0 or not buf:
         return False
+    if paren_depth > 0:
+        return True
     first = buf[0][1]
     if first in ("handle", "match", "if", "while", "with", "when"):
         return False
@@ -228,7 +230,7 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
             i += 1
             continue
         if val == "{":
-            if inline_depth > 0 or is_inline_brace(buf, len(stack)):
+            if inline_depth > 0 or is_inline_brace(buf, len(stack), paren_depth):
                 inline_depth += 1
                 buf.append((kind, val))
                 i += 1
@@ -249,7 +251,8 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
             if stack:
                 stack.pop()
             nxt = tokens[i + 1][1] if i + 1 < n else ""
-            if nxt == "else" or nxt == "close":
+            nxt2 = tokens[i + 2][1] if i + 2 < n else ""
+            if nxt == "else" or nxt == "close" or (nxt == "or" and nxt2 == "when"):
                 buf.append((kind, val))
             else:
                 indent = "    " * len(stack)
