@@ -15,7 +15,7 @@ UNARY_PREV = {"", "(", "[", ",", ":", "=", "==", "!=", "<=", ">=", "<", ">", "+"
 TOP_STARTERS = {"module", "import", "pub", "value", "linear", "arena", "struct", "extern", "fn", "test"}
 
 
-def tokenize_rain(src: str) -> List[Tuple[str, str]]:
+def tokenize_rain(src: str, forbid_comments: bool = False) -> List[Tuple[str, str]]:
     tokens: List[Tuple[str, str]] = []
     i = 0
     n = len(src)
@@ -31,8 +31,14 @@ def tokenize_rain(src: str) -> List[Tuple[str, str]]:
             continue
         if c == "#":
             raise ValueError("Rain forbids '#' comments")
-        if c == "/" and i + 1 < n and src[i + 1] in ("/", "*"):
-            raise ValueError("Rain forbids '//' and '/*' comments")
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            if forbid_comments:
+                raise ValueError("comments are forbidden under --forbid-comments")
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "*":
+            raise ValueError("Rain forbids '/*' block comments")
         if c == "-" and i + 1 < n and src[i + 1] == "-":
             raise ValueError("Rain forbids '--' comments")
         if c == '"':
@@ -148,8 +154,8 @@ def decl_group(first_tok: str, second_tok: str) -> str:
     return "decl"
 
 
-def format_rain(src: str) -> str:
-    tokens = tokenize_rain(src)
+def format_rain(src: str, forbid_comments: bool = False) -> str:
+    tokens = tokenize_rain(src, forbid_comments=forbid_comments)
     lines: List[str] = []
     buf: List[Tuple[str, str]] = []
     stack: List[str] = []
@@ -234,9 +240,14 @@ def format_rain(src: str) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def format_file(path: pathlib.Path, check_only: bool = False, write_in_place: bool = False) -> Tuple[str, bool]:
+def format_file(
+    path: pathlib.Path,
+    check_only: bool = False,
+    write_in_place: bool = False,
+    forbid_comments: bool = False,
+) -> Tuple[str, bool]:
     raw = path.read_text()
-    formatted = format_rain(raw)
+    formatted = format_rain(raw, forbid_comments=forbid_comments)
     changed = formatted != raw
     if write_in_place and changed and not check_only:
         path.write_text(formatted)
@@ -247,13 +258,16 @@ def main() -> int:
     args = sys.argv[1:]
     check_only = "--check" in args
     write_flag = "--write" in args
+    forbid_comments = "--forbid-comments" in args
     files = [a for a in args if not a.startswith("--")]
     if not files:
-        print("usage: rain format [--check] [--write] FILE", file=sys.stderr)
+        print("usage: rain format [--check] [--write] [--forbid-comments] FILE", file=sys.stderr)
         return 2
     p = pathlib.Path(files[0])
     try:
-        formatted, changed = format_file(p, check_only=check_only, write_in_place=write_flag)
+        formatted, changed = format_file(
+            p, check_only=check_only, write_in_place=write_flag, forbid_comments=forbid_comments
+        )
     except ValueError as exc:
         print(f"format error: {exc}", file=sys.stderr)
         return 1

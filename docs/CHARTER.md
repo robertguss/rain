@@ -12,7 +12,7 @@ Rain is a **versatile, agent-first, formally verified native systems programming
 1. **Faster, cleaner, and safer than Rust** — zero GC pauses, exact memory layout control, zero `'a` lifetime soup, leak-proof linear resources, deadlock-free concurrency, zero ambient authority, and statically proved `Panic`-freedom.
 2. **Sub-second compile loops and 0 bytes of repo build bloat** — no per-project `target/` directories, no proc macros, no `build.rs`, and one global content-addressed LRU-capped cache (`~/.cache/rain`).
 3. **Formally verified foundations** — mechanized Lean `v4.36.0` soundness proofs protected by `KernelCheck`-style anti-cheating baseline locks, paired with exhaustive TLA+ TLC runtime scheduler models.
-4. **Built for AI agents as primary authors** — unambiguous Bison LR(1) grammar, uniform rules, structured `--json` diagnostics with exact source lines and concrete fix hints, and zero code comments in source files.
+4. **Built for AI agents as primary authors** — unambiguous Bison LR(1) grammar, uniform rules, structured `--json` diagnostics with exact source lines and concrete fix hints, and a first-class `--forbid-comments` compiler/formatter policy enforced across Rain's own repository.
 
 ---
 
@@ -54,4 +54,4 @@ Backed by [Research 04](research/04-formal-verification-infrastructure.md):
 - **Unambiguous syntax gate:** Executable GNU Bison 3.8+ LR(1) grammar (`grammar/rain.y`) with `%expect 0` shift/reduce and `%expect-rr 0` reduce/reduce conflicts.
 - **Hardened Lean `v4.36.0` verification gate:** Zero `sorry`, `-DwarningAsError=true -DautoImplicit=false`, automated axiom audit, and a **`KernelCheck`-style locked theorem baseline** preventing agents from weakening soundness theorems or sneaking `unsafe`/`@[implemented_by]` overrides. Phase 2+ expands onto `leanprover/cslib` and audited `PaperLib` (`SeparationAlgebra`, `Linearizability`).
 - **TLA+ TLC runtime models:** Runtime concurrency scheduler changes must pass exhaustive TLC model checking before merge.
-- **Zero code comments:** All rationale lives in Markdown specs, formal theorems, assertions, and commit messages.
+- **Comments policy (v0.2 Charter Amendment — Option A):** Single-form `//` line comments are valid Rain syntax for external users (while `/*`, `#`, and `--` remain illegal). Rain provides a built-in `--forbid-comments` flag on `rain check`/`build`/`run`/`test`/`format` that is **strictly enforced across 100% of this repository** (`src/`, `tools/`, `grammar/`, `formal/`, `examples/`, `stage1/`, `tests/`), keeping all repo rationale in Markdown specs, formal theorems, assertions, and commit messages.

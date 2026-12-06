@@ -198,8 +198,13 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     cases: List[Tuple[str, str, str | None]] = [
         (
-            "reject_comment_slash",
-            "module T\n// nope\nfn main() -> Int { return 0 }\n",
+            "accept_line_comment_default",
+            "module T\n// allowed line comment in Rain v0.2\nfn main() -> Int { return 0 }\n",
+            None,
+        ),
+        (
+            "reject_block_comment",
+            "module T\n/* unsupported */\nfn main() -> Int { return 0 }\n",
             "R001",
         ),
         (
@@ -580,7 +585,13 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
                     for field in ("code", "line", "col", "message", "fix_hint"):
                         if field not in d:
                             raise AssertionError(f"case {name}: missing JSON field {field} in {d}")
-    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases)}/{len(cases)} safety cases")
+        fc = td / "forbid_cmt.rain"
+        fc.write_text("module T\n// blocked under --forbid-comments\nfn main() -> Int { return 0 }\n")
+        fcr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", "--sanitize", "--forbid-comments", str(fc)], env=env)
+        fcp = json.loads(fcr.stdout)
+        if fcr.returncode == 0 or "R001" not in [d["code"] for d in fcp.get("diagnostics", [])]:
+            raise AssertionError(f"--forbid-comments failed to reject '//': {fcp}")
+    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 1}/{len(cases) + 1} safety cases")
 
 
 def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
@@ -823,8 +834,10 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
 
         bad_cmt = td / "bad_cmt.rain"
         bad_cmt.write_text("module C\n// comment\nfn main() -> Int { return 0 }\n")
-        if run_cmd([sys.executable, str(RAIN_CLI), "format", str(bad_cmt)], env=env).returncode == 0:
-            raise AssertionError("expected rain format to reject comment")
+        if run_cmd([sys.executable, str(RAIN_CLI), "format", str(bad_cmt)], env=env).returncode != 0:
+            raise AssertionError("expected rain format to accept '//' comment by default")
+        if run_cmd([sys.executable, str(RAIN_CLI), "format", "--forbid-comments", str(bad_cmt)], env=env).returncode == 0:
+            raise AssertionError("expected rain format --forbid-comments to reject '//' comment")
 
         old_f = td / "old.rain"
         new_f = td / "new.rain"

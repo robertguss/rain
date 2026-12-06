@@ -77,8 +77,15 @@ int yylex(void) {
             fprintf(stderr, "line %d: comments are forbidden\n", g_line);
             return ILLEGAL;
         }
-        if (c == '/' && g_pos + 1 < g_len && (g_src[g_pos + 1] == '/' || g_src[g_pos + 1] == '*')) {
-            fprintf(stderr, "line %d: comments are forbidden\n", g_line);
+        if (c == '/' && g_pos + 1 < g_len && g_src[g_pos + 1] == '/') {
+            g_pos += 2;
+            while (g_pos < g_len && g_src[g_pos] != '\n') {
+                g_pos++;
+            }
+            continue;
+        }
+        if (c == '/' && g_pos + 1 < g_len && g_src[g_pos + 1] == '*') {
+            fprintf(stderr, "line %d: block comments are unsupported\n", g_line);
             return ILLEGAL;
         }
         if (c == '-' && g_pos + 1 < g_len && g_src[g_pos + 1] == '-') {

@@ -10,6 +10,7 @@ typedef struct {
     uint32_t iface_count;
     EmitMode emit_mode;
     bool as_json;
+    bool forbid_comments;
 } CliArgs;
 
 static bool parse_cli_args(int argc, char **argv, CliArgs *out) {
@@ -24,6 +25,8 @@ static bool parse_cli_args(int argc, char **argv, CliArgs *out) {
     for (int index = 2; index < argc; index++) {
         if (strcmp(argv[index], "--json") == 0) {
             out->as_json = true;
+        } else if (strcmp(argv[index], "--forbid-comments") == 0) {
+            out->forbid_comments = true;
         } else if (strcmp(argv[index], "-o") == 0 && index + 1 < argc) {
             out->out_path = argv[++index];
         } else if (strcmp(argv[index], "-I") == 0 && index + 1 < argc) {
@@ -84,7 +87,7 @@ static void load_ifaces(RainArena *arena, Program *prog, const CliArgs *cli, Dia
             return;
         }
         uint32_t itcnt = 0u;
-        Token *itoks = lex_source(arena, isrc, ilen, &itcnt, dl);
+        Token *itoks = lex_source(arena, isrc, ilen, &itcnt, dl, false);
         if (dl->count != 0u) { return; }
         Program *iface = parse_tokens(arena, itoks, itcnt, dl);
         if (dl->count != 0u || iface == NULL) { return; }
@@ -98,7 +101,7 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
     assert(cli != NULL);
     assert(dl != NULL);
     uint32_t token_count = 0u;
-    Token *tokens = lex_source(arena, source, source_len, &token_count, dl);
+    Token *tokens = lex_source(arena, source, source_len, &token_count, dl, cli->forbid_comments);
     assert(tokens != NULL);
     assert(token_count >= 1u);
     Program *prog = NULL;

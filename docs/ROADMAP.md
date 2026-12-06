@@ -58,3 +58,19 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
 - [x] **M5.1 — Linear Systems Primitives & Real-World Workloads:** Added leak-proof linear `List(T)`, `ByteBuf`, `TcpListener`/`TcpStream`, `cown_read(c)` (`Free`-only snapshot), `Bytes`/`Slice` helpers, and CLI `args_*` (`with Env`); fixed escaped string literal length under ASan; shipped and TSan+ASan/UBSan verified a 4-shard concurrent BoC KV engine with linear WAL (`examples/workloads/kv_store.rain`) and a 5-thread concurrent HTTP/1.1 TCP server with zero-copy routing (`examples/workloads/http_server.rain`).
 - [x] **M5.2 — Stage-1 Self-Hosted Rain Compiler (`stage1/rainc1.rain`) & Fixed-Point Parity:** Self-hosted Rain→C17 compiler written in 100% pure, zero-comment, panic-free, leak-proof Rain (also moved Stage-0 branch `Env` clones onto `RainArena` to eliminate ASan stack overflow on deep `else if` chains). Compiles `fibonacci.rain`, `panic_free_math.rain`, and `linear_ledger.rain` identically to Stage-0 under ASan/UBSan, enforces JSON diagnostics (`R001`, `R201`, `R203`, `R206`, `R303`, `R501`), parses cleanly under Bison IELR(1) and `rain format --check`, and achieves **bit-for-bit Stage-2 == Stage-3 fixed-point parity** (`sha256` identical) compiling itself under ASan/UBSan.
 - [ ] *(Deferred)* Optional TPDE / Cranelift dev JIT runner for `< 20 ms` `rain test` loops.
+
+---
+
+## Phase 6 — Rain v0.2 Architecture & Production Foundations *(Active)*
+Backed by [`docs/research/05-v02-architecture-review.md`](research/05-v02-architecture-review.md):
+- [x] **v0.2-0 — Charter Amendment & Comment Policy:** Allow single-form `//` line comments in the Rain language spec while shipping first-class `--forbid-comments` across `rainc`, `tools/rain.py`, and `rain format` (strictly enforced across this repo).
+- [ ] **v0.2a — Soundness Fixes & Stage-1-Proven Ergonomics:**
+  - Close the nested-`when` / `cown_read` call-graph ABBA deadlock hole statically (`R606`).
+  - Eliminate silent C signed overflow UB via a Wuffs-style $O(n)$ forward interval & flow-fact prover (proving `xs[i]` in-bounds and loop arithmetic overflow-free with zero runtime checks, plus explicit wrapping `+%`/`-%`/`*%` and `R503`/`R504` diagnostics).
+  - In-place field/index mutation (`st.pos = ...`, `st.pos += 1`, `xs[i] = v`), data-carrying `enum` + exhaustive `match` (including `Result`), `()` unit literal, char literals (`' '`), bitwise ops (`&`, `|`, `^`, `<<`, `>>`), `const`, `'static` zero-copy string slices, and flat `defer`.
+- [ ] **v0.2b — Region-First Memory & Composable Concurrency:**
+  - Monotonic infallible `Arena(T)` (`arena[h].field += 1` with zero `Result`/generation check) + removable generational `Pool(T)` + `O(1)` `freeze` + local field-path disjointness + non-lexical last-use release.
+  - Scoped `with cown` (eliminating the fixed 1024-slot leaking `abort()` pool and allowing Cowns to own `List`/`Arena`/`ByteBuf`/`Pool`) + `when (read a, inout b)` + Guard-Before-Mutate `retry` & `or` + expression-valued `when`.
+  - Synced TLA+ TLC model of the real 64-bit version wait-ticket protocol (`0` deadlocks, `0` lost wakeups) + expanded Lean 4 locked theorems.
+- [ ] **v0.2c — Built-In Deterministic Simulation (`rain sim`):** Virtual clock, adversarial schedule exploration, disk/network/OOM fault injection, 64-bit seed replay & trace shrinking verified on upgraded `kv_store.rain` and `http_server.rain`.
+- [ ] **v0.2d — Full v0.2 Stage-1 Compiler Upgrade & Lean Differential Oracle Fuzzing:** Upgrade `stage1/` to clean v0.2 syntax with Stage-2 == Stage-3 parity + automated differential fuzzing between `rainc` and the compiled Lean 4 oracle.

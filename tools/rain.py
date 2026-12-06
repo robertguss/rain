@@ -383,7 +383,13 @@ def build_rain_target(
     return bin_path
 
 
-def run_check(rainc: pathlib.Path, root: pathlib.Path, src_path: pathlib.Path, as_json: bool) -> int:
+def run_check(
+    rainc: pathlib.Path,
+    root: pathlib.Path,
+    src_path: pathlib.Path,
+    as_json: bool,
+    forbid_comments: bool = False,
+) -> int:
     pinned: Set[str] = {f"toolchain/{rainc.name}"}
     order, deps_map = collect_module_order(src_path)
     entry_resolved = src_path.resolve()
@@ -392,6 +398,8 @@ def run_check(rainc: pathlib.Path, root: pathlib.Path, src_path: pathlib.Path, a
         if mod != entry_resolved:
             iface_cache[mod] = ensure_iface(rainc, root, mod, pinned)
     c_args = [str(rainc), "check"] + (["--json"] if as_json else [])
+    if forbid_comments:
+        c_args.append("--forbid-comments")
     for d in deps_map[entry_resolved]:
         c_args += ["-I", str(iface_cache[d][0])]
     c_args.append(str(src_path))
@@ -426,12 +434,13 @@ def main() -> int:
     sanitize = "--sanitize" in rest
     release = "--release" in rest
     as_json = "--json" in rest
+    forbid_comments = "--forbid-comments" in rest
     out_path = None
     ffi_manifest = None
     files: List[str] = []
     i = 0
     while i < len(rest):
-        if rest[i] in ("--sanitize", "--release", "--json"):
+        if rest[i] in ("--sanitize", "--release", "--json", "--forbid-comments"):
             i += 1
         elif rest[i] == "-o" and i + 1 < len(rest):
             out_path = pathlib.Path(rest[i + 1])
@@ -448,7 +457,7 @@ def main() -> int:
     rainc = ensure_rainc(root, sanitize=sanitize)
     src_path = pathlib.Path(files[0])
     if cmd == "check":
-        return run_check(rainc, root, src_path, as_json)
+        return run_check(rainc, root, src_path, as_json, forbid_comments=forbid_comments)
     if cmd == "build":
         b = build_rain_target(
             rainc, root, src_path, "bin", release=release, sanitize=sanitize, ffi_manifest=ffi_manifest

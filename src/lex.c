@@ -31,6 +31,7 @@ typedef struct {
     Token *tokens;
     uint32_t token_count;
     DiagList *dl;
+    bool forbid_comments;
 } Lexer;
 
 static TokKind find_keyword(const char *start, uint32_t length) {
@@ -197,14 +198,14 @@ static bool lexer_scan_string(Lexer *lx) {
     return lexer_push(lx, tok);
 }
 
-static bool lexer_is_comment_start(const Lexer *lx, uint8_t ch) {
+static bool lexer_is_illegal_comment(const Lexer *lx, uint8_t ch) {
     assert(lx != NULL);
     if (ch == '#') {
         return true;
     }
     if (lx->index + 1u < lx->length_bytes) {
         uint8_t next = (uint8_t)lx->source[lx->index + 1u];
-        if (ch == '/' && (next == '/' || next == '*')) {
+        if (ch == '/' && next == '*') {
             return true;
         }
         if (ch == '-' && next == '-') {
@@ -228,10 +229,25 @@ static bool lexer_step(Lexer *lx) {
         lx->index += 1u;
         return true;
     }
-    if (lexer_is_comment_start(lx, ch)) {
+    if (ch == '/' && lx->index + 1u < lx->length_bytes && lx->source[lx->index + 1u] == '/') {
+        if (lx->forbid_comments) {
+            diag_add(lx->dl, "R001", lx->line, lx->col,
+                     "comments are forbidden under --forbid-comments",
+                     "remove all comments or compile without --forbid-comments");
+            return false;
+        }
+        lx->index += 2u;
+        lx->col += 2u;
+        while (lx->index < lx->length_bytes && lx->source[lx->index] != '\n') {
+            lx->index += 1u;
+            lx->col += 1u;
+        }
+        return true;
+    }
+    if (lexer_is_illegal_comment(lx, ch)) {
         diag_add(lx->dl, "R001", lx->line, lx->col,
-                 "comments are forbidden in Rain source files",
-                 "remove all comments and move rationale to Markdown docs");
+                 "unsupported comment syntax in Rain source",
+                 "remove comment or use '//' line comments");
         return false;
     }
     if (lexer_match_two(lx, ch)) {
@@ -260,13 +276,13 @@ static bool lexer_step(Lexer *lx) {
 }
 
 Token *lex_source(RainArena *arena, const char *source, size_t length_bytes,
-                  uint32_t *out_count, DiagList *dl) {
+                  uint32_t *out_count, DiagList *dl, bool forbid_comments) {
     assert(arena != NULL);
     assert(source != NULL);
     assert(out_count != NULL);
     assert(dl != NULL);
     Token *tokens = (Token *)arena_alloc(arena, sizeof(Token) * (size_t)RAIN_TOKEN_COUNT_MAX);
-    Lexer lx = {source, length_bytes, 0u, 1u, 1u, tokens, 0u, dl};
+    Lexer lx = {source, length_bytes, 0u, 1u, 1u, tokens, 0u, dl, forbid_comments};
     while (lx.index < lx.length_bytes) {
         if (!lexer_step(&lx)) {
             break;

@@ -7,7 +7,7 @@ This reference defines the Rain v0.1 syntax and static semantics locked by [`CHA
 ## 1. Lexical Rules
 
 - Strict UTF-8 source. Whitespace (`space`, `\t`, `\r`, `\n`) separates tokens and has no other significance.
-- **Zero code comments:** `//`, `/*`, `#`, and `--` are lexical errors. Rationale belongs in Markdown docs, tests, and specs.
+- **Line comments & `--forbid-comments`:** Single-form `// ...` line comments extend to end-of-line and are ignored by default (`/*`, `#`, and `--` are lexical errors). Passing `--forbid-comments` turns `//` into an `R001` error for zero-comment agent/CI workspaces (enforced across Rain's own repository).
 - Identifiers match `[A-Za-z_][A-Za-z0-9_]*`. Case is significant.
 - Reserved keywords: `module`, `import`, `pub`, `value`, `linear`, `arena`, `struct`, `enum`, `extern`, `fn`, `let`, `var`, `if`, `else`, `while`, `return`, `try`, `with`, `close`, `when`, `handle`, `scope`, `spawn`, `read`, `inout`, `take`, `ok`, `err`, `true`, `false`, `and`, `or`, `not`.
 - Integer literals are base-10 sequences (`0`, `42`). String literals are double-quoted with `\n`, `\r`, `\t`, `\"`, `\\` escapes.

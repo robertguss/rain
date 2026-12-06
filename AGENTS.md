@@ -2,7 +2,7 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Phases 0–5 Complete (Self-Hosted Stage-1 Fixed-Point Parity Verified)
+## Current Phase: Phase 6 — Rain v0.2 Architecture & Production Foundations (`v0.2a`–`v0.2d`)
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Locked architectural pillars and non-goals.
