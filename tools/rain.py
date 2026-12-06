@@ -11,6 +11,7 @@ from typing import Dict, List, Set
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_FILES = [
     REPO_ROOT / "src" / "rainc.h",
+    REPO_ROOT / "src" / "base.c",
     REPO_ROOT / "src" / "lex.c",
     REPO_ROOT / "src" / "parse.c",
     REPO_ROOT / "src" / "check.c",

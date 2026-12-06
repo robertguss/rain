@@ -1,572 +1,728 @@
 #include "rainc.h"
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 typedef struct {
-    const Token *toks;
-    size_t count;
-    size_t pos;
+    RainArena *arena;
+    const Token *tokens;
+    uint32_t token_count;
+    uint32_t pos;
     DiagList *dl;
+    uint32_t depth;
     bool failed;
 } Parser;
 
-static Token peek(const Parser *p, size_t off) {
-    size_t idx = p->pos + off;
-    if (idx >= p->count) {
-        return p->toks[p->count - 1];
+static Token peek(const Parser *p, uint32_t offset) {
+    assert(p != NULL);
+    assert(p->token_count >= 1u);
+    uint32_t idx = p->pos + offset;
+    if (idx < p->token_count) {
+        return p->tokens[idx];
     }
-    return p->toks[idx];
+    return p->tokens[p->token_count - 1u];
 }
 
-static Token adv(Parser *p) {
-    Token t = peek(p, 0);
-    if (p->pos + 1 < p->count) {
-        p->pos++;
+static Token advance_tok(Parser *p) {
+    assert(p != NULL);
+    Token tok = peek(p, 0u);
+    if (p->pos + 1u < p->token_count) {
+        p->pos += 1u;
     }
-    return t;
+    return tok;
 }
 
-static bool match(Parser *p, TokKind k) {
-    if (peek(p, 0).kind == k) {
-        adv(p);
+static bool match_tok(Parser *p, TokKind kind) {
+    if (peek(p, 0u).kind == kind) {
+        (void)advance_tok(p);
         return true;
     }
     return false;
 }
 
-static Token expect(Parser *p, TokKind k, const char *what) {
-    Token t = peek(p, 0);
-    if (t.kind != k) {
+static Token expect_tok(Parser *p, TokKind kind, const char *what) {
+    assert(p != NULL);
+    assert(what != NULL);
+    Token tok = peek(p, 0u);
+    if (tok.kind != kind) {
         if (!p->failed) {
             char msg[160];
             snprintf(msg, sizeof(msg), "expected %s", what);
-            diag_add(p->dl, "R002", t.line, t.col, msg, "check syntax against docs/REFERENCE.md");
+            diag_add(p->dl, "R002", tok.line, tok.col, msg,
+                     "check syntax against docs/REFERENCE.md");
             p->failed = true;
         }
-        return t;
+        return tok;
     }
-    return adv(p);
+    return advance_tok(p);
 }
 
-static void copy_ident(char dst[64], Token t) {
-    size_t n = t.len < 63 ? t.len : 63;
-    memcpy(dst, t.start, n);
-    dst[n] = '\0';
+static void copy_ident(char target[RAIN_IDENT_LEN_MAX], Token tok) {
+    assert(target != NULL);
+    uint32_t cap = RAIN_IDENT_LEN_MAX - 1u;
+    uint32_t count = tok.length < cap ? tok.length : cap;
+    if (count > 0u) {
+        memcpy(target, tok.start, count);
+    }
+    target[count] = '\0';
+}
+
+static bool enter_depth(Parser *p, Token tok) {
+    assert(p != NULL);
+    if (p->depth >= RAIN_AST_DEPTH_MAX) {
+        if (!p->failed) {
+            diag_add(p->dl, "R003", tok.line, tok.col,
+                     "nesting depth exceeds compiler limit",
+                     "simplify deeply nested expressions or blocks");
+            p->failed = true;
+        }
+        return false;
+    }
+    p->depth += 1u;
+    return true;
+}
+
+static void leave_depth(Parser *p) {
+    assert(p != NULL);
+    assert(p->depth > 0u);
+    p->depth -= 1u;
 }
 
 static TypeRef *parse_type(Parser *p) {
-    TypeRef *ty = (TypeRef *)calloc(1, sizeof(TypeRef));
-    Token t = peek(p, 0);
-    if (t.kind == TK_UPPER || t.kind == TK_LOWER) {
-        adv(p);
-        copy_ident(ty->name, t);
-    } else {
-        expect(p, TK_UPPER, "type name");
+    assert(p != NULL);
+    Token tok = peek(p, 0u);
+    TypeRef *ty = (TypeRef *)arena_alloc(p->arena, sizeof(TypeRef));
+    if (!enter_depth(p, tok)) {
         return ty;
     }
-    if (match(p, TK_LPAREN)) {
+    if (tok.kind == TK_UPPER || tok.kind == TK_LOWER) {
+        (void)advance_tok(p);
+        copy_ident(ty->name, tok);
+    } else {
+        (void)expect_tok(p, TK_UPPER, "type name");
+        leave_depth(p);
+        return ty;
+    }
+    if (match_tok(p, TK_LPAREN)) {
         ty->arg0 = parse_type(p);
-        if (match(p, TK_COMMA)) {
+        if (match_tok(p, TK_COMMA)) {
             ty->arg1 = parse_type(p);
         }
-        expect(p, TK_RPAREN, "')'");
+        (void)expect_tok(p, TK_RPAREN, "')'");
     }
+    leave_depth(p);
     return ty;
 }
 
 static Expr *parse_expr(Parser *p, bool allow_slit);
 
-static CallArg *parse_call_args(Parser *p, size_t *out_count) {
-    CallArg *args = NULL;
-    size_t cnt = 0;
-    size_t cap = 0;
-    if (peek(p, 0).kind != TK_RPAREN) {
+static CallArg *parse_call_args(Parser *p, uint32_t *out_count) {
+    assert(p != NULL);
+    assert(out_count != NULL);
+    CallArg buf[RAIN_ARG_COUNT_MAX];
+    uint32_t count = 0u;
+    if (peek(p, 0u).kind != TK_RPAREN) {
         do {
-            if (peek(p, 0).kind == TK_RPAREN) {
+            if (peek(p, 0u).kind == TK_RPAREN) {
                 break;
             }
-            if (cnt == cap) {
-                cap = cap == 0 ? 4 : cap * 2;
-                args = (CallArg *)realloc(args, cap * sizeof(CallArg));
+            if (count >= RAIN_ARG_COUNT_MAX) {
+                diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                         "too many call arguments", "reduce arguments or group into a struct");
+                p->failed = true;
+                break;
             }
-            CallArg a;
-            a.line = peek(p, 0).line;
-            a.mode = MODE_TAKE;
-            a.has_explicit_mode = false;
-            if (match(p, TK_READ)) {
-                a.mode = MODE_READ;
-                a.has_explicit_mode = true;
-            } else if (match(p, TK_INOUT)) {
-                a.mode = MODE_INOUT;
-                a.has_explicit_mode = true;
-            } else if (match(p, TK_TAKE)) {
-                a.mode = MODE_TAKE;
-                a.has_explicit_mode = true;
+            CallArg arg;
+            memset(&arg, 0, sizeof(arg));
+            arg.line = peek(p, 0u).line;
+            arg.mode = MODE_TAKE;
+            if (match_tok(p, TK_READ)) {
+                arg.mode = MODE_READ;
+                arg.has_explicit_mode = true;
+            } else if (match_tok(p, TK_INOUT)) {
+                arg.mode = MODE_INOUT;
+                arg.has_explicit_mode = true;
+            } else if (match_tok(p, TK_TAKE)) {
+                arg.mode = MODE_TAKE;
+                arg.has_explicit_mode = true;
             }
-            a.expr = parse_expr(p, true);
-            args[cnt++] = a;
-        } while (match(p, TK_COMMA));
+            arg.expr = parse_expr(p, true);
+            buf[count] = arg;
+            count += 1u;
+        } while (match_tok(p, TK_COMMA) && !p->failed);
     }
-    *out_count = cnt;
+    *out_count = count;
+    if (count == 0u) {
+        return NULL;
+    }
+    CallArg *args = (CallArg *)arena_alloc(p->arena, sizeof(CallArg) * (size_t)count);
+    memcpy(args, buf, sizeof(CallArg) * (size_t)count);
     return args;
 }
 
+static Expr *parse_struct_lit(Parser *p, Token struct_tok) {
+    assert(p != NULL);
+    Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    expr->kind = EX_STRUCT_LIT;
+    expr->line = struct_tok.line;
+    expr->col = struct_tok.col;
+    copy_ident(expr->u.slit.struct_name, struct_tok);
+    (void)expect_tok(p, TK_LBRACE, "'{'");
+    FieldInit buf[RAIN_FIELD_COUNT_MAX];
+    uint32_t count = 0u;
+    while (peek(p, 0u).kind != TK_RBRACE && peek(p, 0u).kind != TK_EOF && !p->failed) {
+        if (count >= RAIN_FIELD_COUNT_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "too many struct literal fields", "reduce struct field count");
+            p->failed = true;
+            break;
+        }
+        Token field_tok = expect_tok(p, TK_LOWER, "field name");
+        (void)expect_tok(p, TK_COLON, "':'");
+        Expr *val = parse_expr(p, true);
+        memset(&buf[count], 0, sizeof(FieldInit));
+        copy_ident(buf[count].name, field_tok);
+        buf[count].value = val;
+        buf[count].line = field_tok.line;
+        count += 1u;
+        if (!match_tok(p, TK_COMMA)) {
+            break;
+        }
+    }
+    (void)expect_tok(p, TK_RBRACE, "'}'");
+    expr->u.slit.init_count = count;
+    if (count > 0u) {
+        FieldInit *inits = (FieldInit *)arena_alloc(p->arena, sizeof(FieldInit) * (size_t)count);
+        memcpy(inits, buf, sizeof(FieldInit) * (size_t)count);
+        expr->u.slit.inits = inits;
+    }
+    return expr;
+}
+
 static Expr *parse_primary(Parser *p, bool allow_slit) {
-    Token t = peek(p, 0);
-    Expr *e = (Expr *)calloc(1, sizeof(Expr));
-    e->line = t.line;
-    e->col = t.col;
-    if (t.kind == TK_INT) {
-        adv(p);
-        e->kind = EX_INT;
-        e->u.int_val = t.int_val;
-        return e;
-    }
-    if (t.kind == TK_TRUE || t.kind == TK_FALSE) {
-        adv(p);
-        e->kind = EX_BOOL;
-        e->u.bool_val = (t.kind == TK_TRUE);
-        return e;
-    }
-    if (t.kind == TK_OK || t.kind == TK_ERR) {
-        adv(p);
-        expect(p, TK_LPAREN, "'('");
-        e->kind = (t.kind == TK_OK) ? EX_OK : EX_ERR;
-        e->u.wrap.inner = parse_expr(p, true);
-        expect(p, TK_RPAREN, "')'");
-        return e;
-    }
-    if (t.kind == TK_LPAREN) {
-        adv(p);
-        free(e);
+    assert(p != NULL);
+    Token tok = peek(p, 0u);
+    if (tok.kind == TK_LPAREN) {
+        (void)advance_tok(p);
         Expr *inner = parse_expr(p, true);
-        expect(p, TK_RPAREN, "')'");
+        (void)expect_tok(p, TK_RPAREN, "')'");
         return inner;
     }
-    if (t.kind == TK_LOWER) {
-        adv(p);
-        if (match(p, TK_LPAREN)) {
-            e->kind = EX_CALL;
-            copy_ident(e->u.call.callee, t);
-            e->u.call.args = parse_call_args(p, &e->u.call.arg_count);
-            expect(p, TK_RPAREN, "')'");
-            return e;
-        }
-        e->kind = EX_VAR;
-        copy_ident(e->u.var_name, t);
-        return e;
+    if (tok.kind == TK_UPPER && allow_slit && peek(p, 1u).kind == TK_LBRACE) {
+        (void)advance_tok(p);
+        return parse_struct_lit(p, tok);
     }
-    if (t.kind == TK_UPPER && allow_slit && peek(p, 1).kind == TK_LBRACE) {
-        adv(p);
-        expect(p, TK_LBRACE, "'{'");
-        e->kind = EX_STRUCT_LIT;
-        copy_ident(e->u.slit.struct_name, t);
-        size_t cnt = 0, cap = 0;
-        FieldInit *inits = NULL;
-        while (peek(p, 0).kind != TK_RBRACE && peek(p, 0).kind != TK_EOF && !p->failed) {
-            Token fn = expect(p, TK_LOWER, "field name");
-            expect(p, TK_COLON, "':'");
-            Expr *val = parse_expr(p, true);
-            if (cnt == cap) {
-                cap = cap == 0 ? 4 : cap * 2;
-                inits = (FieldInit *)realloc(inits, cap * sizeof(FieldInit));
-            }
-            FieldInit fi;
-            copy_ident(fi.name, fn);
-            fi.value = val;
-            fi.line = fn.line;
-            inits[cnt++] = fi;
-            if (!match(p, TK_COMMA)) {
-                break;
-            }
-        }
-        expect(p, TK_RBRACE, "'}'");
-        e->u.slit.inits = inits;
-        e->u.slit.init_count = cnt;
-        return e;
+    Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    expr->line = tok.line;
+    expr->col = tok.col;
+    if (tok.kind == TK_INT) {
+        (void)advance_tok(p);
+        expr->kind = EX_INT;
+        expr->u.int_value = tok.int_value;
+        return expr;
     }
-    expect(p, TK_LOWER, "expression");
-    return e;
+    if (tok.kind == TK_TRUE || tok.kind == TK_FALSE) {
+        (void)advance_tok(p);
+        expr->kind = EX_BOOL;
+        expr->u.bool_value = (tok.kind == TK_TRUE);
+        return expr;
+    }
+    if (tok.kind == TK_OK || tok.kind == TK_ERR) {
+        (void)advance_tok(p);
+        (void)expect_tok(p, TK_LPAREN, "'('");
+        expr->kind = (tok.kind == TK_OK) ? EX_OK : EX_ERR;
+        expr->u.wrap.inner = parse_expr(p, true);
+        (void)expect_tok(p, TK_RPAREN, "')'");
+        return expr;
+    }
+    if (tok.kind == TK_LOWER) {
+        (void)advance_tok(p);
+        if (match_tok(p, TK_LPAREN)) {
+            expr->kind = EX_CALL;
+            copy_ident(expr->u.call.callee, tok);
+            expr->u.call.args = parse_call_args(p, &expr->u.call.arg_count);
+            (void)expect_tok(p, TK_RPAREN, "')'");
+            return expr;
+        }
+        expr->kind = EX_VAR;
+        copy_ident(expr->u.var_name, tok);
+        return expr;
+    }
+    (void)expect_tok(p, TK_LOWER, "expression");
+    return expr;
 }
 
 static Expr *parse_postfix(Parser *p, bool allow_slit) {
-    Expr *e = parse_primary(p, allow_slit);
-    while (match(p, TK_DOT)) {
-        Token fn = expect(p, TK_LOWER, "field name");
-        Expr *f = (Expr *)calloc(1, sizeof(Expr));
-        f->kind = EX_FIELD;
-        f->line = fn.line;
-        f->col = fn.col;
-        f->u.field.base = e;
-        copy_ident(f->u.field.field_name, fn);
-        e = f;
+    Expr *expr = parse_primary(p, allow_slit);
+    while (match_tok(p, TK_DOT) && !p->failed) {
+        Token field_tok = expect_tok(p, TK_LOWER, "field name");
+        Expr *node = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+        node->kind = EX_FIELD;
+        node->line = field_tok.line;
+        node->col = field_tok.col;
+        node->u.field.base = expr;
+        copy_ident(node->u.field.field_name, field_tok);
+        expr = node;
     }
-    return e;
+    return expr;
 }
 
 static Expr *parse_unary(Parser *p, bool allow_slit) {
-    Token t = peek(p, 0);
-    if (t.kind == TK_TRY) {
-        adv(p);
-        Expr *e = (Expr *)calloc(1, sizeof(Expr));
-        e->kind = EX_TRY;
-        e->line = t.line;
-        e->col = t.col;
-        e->u.wrap.inner = parse_unary(p, allow_slit);
-        return e;
+    Token tok = peek(p, 0u);
+    if (!enter_depth(p, tok)) {
+        return (Expr *)arena_alloc(p->arena, sizeof(Expr));
     }
-    if (t.kind == TK_MINUS || t.kind == TK_NOT) {
-        adv(p);
-        Expr *e = (Expr *)calloc(1, sizeof(Expr));
-        e->kind = EX_UNARY;
-        e->line = t.line;
-        e->col = t.col;
-        e->u.unary.op = t.kind;
-        e->u.unary.operand = parse_unary(p, allow_slit);
-        return e;
+    Expr *result = NULL;
+    if (tok.kind == TK_TRY) {
+        (void)advance_tok(p);
+        result = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+        result->kind = EX_TRY;
+        result->line = tok.line;
+        result->col = tok.col;
+        result->u.wrap.inner = parse_unary(p, allow_slit);
+    } else if (tok.kind == TK_MINUS || tok.kind == TK_NOT) {
+        (void)advance_tok(p);
+        result = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+        result->kind = EX_UNARY;
+        result->line = tok.line;
+        result->col = tok.col;
+        result->u.unary.op = tok.kind;
+        result->u.unary.operand = parse_unary(p, allow_slit);
+    } else {
+        result = parse_postfix(p, allow_slit);
     }
-    return parse_postfix(p, allow_slit);
+    leave_depth(p);
+    assert(result != NULL);
+    return result;
 }
 
-static Expr *make_bin(TokKind op, Expr *lhs, Expr *rhs, Token t) {
-    Expr *e = (Expr *)calloc(1, sizeof(Expr));
-    e->kind = EX_BINARY;
-    e->line = t.line;
-    e->col = t.col;
-    e->u.binary.op = op;
-    e->u.binary.lhs = lhs;
-    e->u.binary.rhs = rhs;
-    return e;
+static Expr *make_binary(Parser *p, TokKind op, Expr *lhs, Expr *rhs, Token tok) {
+    assert(lhs != NULL);
+    assert(rhs != NULL);
+    Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    expr->kind = EX_BINARY;
+    expr->line = tok.line;
+    expr->col = tok.col;
+    expr->u.binary.op = op;
+    expr->u.binary.lhs = lhs;
+    expr->u.binary.rhs = rhs;
+    return expr;
 }
 
 static Expr *parse_mul(Parser *p, bool allow_slit) {
     Expr *lhs = parse_unary(p, allow_slit);
-    while (peek(p, 0).kind == TK_STAR || peek(p, 0).kind == TK_SLASH || peek(p, 0).kind == TK_PERCENT) {
-        Token t = adv(p);
-        lhs = make_bin(t.kind, lhs, parse_unary(p, allow_slit), t);
+    while (!p->failed) {
+        TokKind k = peek(p, 0u).kind;
+        if (k != TK_STAR && k != TK_SLASH && k != TK_PERCENT) {
+            break;
+        }
+        Token op_tok = advance_tok(p);
+        lhs = make_binary(p, op_tok.kind, lhs, parse_unary(p, allow_slit), op_tok);
     }
     return lhs;
 }
 
 static Expr *parse_add(Parser *p, bool allow_slit) {
     Expr *lhs = parse_mul(p, allow_slit);
-    while (peek(p, 0).kind == TK_PLUS || peek(p, 0).kind == TK_MINUS) {
-        Token t = adv(p);
-        lhs = make_bin(t.kind, lhs, parse_mul(p, allow_slit), t);
+    while (!p->failed) {
+        TokKind k = peek(p, 0u).kind;
+        if (k != TK_PLUS && k != TK_MINUS) {
+            break;
+        }
+        Token op_tok = advance_tok(p);
+        lhs = make_binary(p, op_tok.kind, lhs, parse_mul(p, allow_slit), op_tok);
     }
     return lhs;
 }
 
 static Expr *parse_cmp(Parser *p, bool allow_slit) {
     Expr *lhs = parse_add(p, allow_slit);
-    TokKind k = peek(p, 0).kind;
+    TokKind k = peek(p, 0u).kind;
     if (k == TK_EQEQ || k == TK_BANGEQ || k == TK_LT || k == TK_GT || k == TK_LE || k == TK_GE) {
-        Token t = adv(p);
-        lhs = make_bin(t.kind, lhs, parse_add(p, allow_slit), t);
+        Token op_tok = advance_tok(p);
+        lhs = make_binary(p, op_tok.kind, lhs, parse_add(p, allow_slit), op_tok);
     }
     return lhs;
 }
 
 static Expr *parse_and(Parser *p, bool allow_slit) {
     Expr *lhs = parse_cmp(p, allow_slit);
-    while (peek(p, 0).kind == TK_AND) {
-        Token t = adv(p);
-        lhs = make_bin(t.kind, lhs, parse_cmp(p, allow_slit), t);
+    while (peek(p, 0u).kind == TK_AND && !p->failed) {
+        Token op_tok = advance_tok(p);
+        lhs = make_binary(p, op_tok.kind, lhs, parse_cmp(p, allow_slit), op_tok);
     }
     return lhs;
 }
 
 static Expr *parse_expr(Parser *p, bool allow_slit) {
-    Expr *lhs = parse_and(p, allow_slit);
-    while (peek(p, 0).kind == TK_OR) {
-        Token t = adv(p);
-        lhs = make_bin(t.kind, lhs, parse_and(p, allow_slit), t);
+    Token tok = peek(p, 0u);
+    if (!enter_depth(p, tok)) {
+        return (Expr *)arena_alloc(p->arena, sizeof(Expr));
     }
+    Expr *lhs = parse_and(p, allow_slit);
+    while (peek(p, 0u).kind == TK_OR && !p->failed) {
+        Token op_tok = advance_tok(p);
+        lhs = make_binary(p, op_tok.kind, lhs, parse_and(p, allow_slit), op_tok);
+    }
+    leave_depth(p);
+    assert(lhs != NULL);
     return lhs;
 }
 
-static Stmt **parse_block(Parser *p, size_t *out_count);
+static Stmt **parse_block(Parser *p, uint32_t *out_count);
+static Stmt *parse_stmt(Parser *p);
 
-static Stmt *parse_stmt(Parser *p) {
-    Token t = peek(p, 0);
-    Stmt *st = (Stmt *)calloc(1, sizeof(Stmt));
-    st->line = t.line;
-    st->col = t.col;
-    if (t.kind == TK_LET || t.kind == TK_VAR) {
-        adv(p);
-        if (t.kind == TK_LET && peek(p, 0).kind == TK_UPPER) {
-            Token sn = adv(p);
-            expect(p, TK_LBRACE, "'{'");
-            FieldBind *binds = NULL;
-            size_t bcnt = 0, bcap = 0;
-            while (peek(p, 0).kind != TK_RBRACE && peek(p, 0).kind != TK_EOF && !p->failed) {
-                Token fn = expect(p, TK_LOWER, "field name");
-                expect(p, TK_COLON, "':'");
-                FieldBind fb;
-                memset(&fb, 0, sizeof(fb));
-                copy_ident(fb.field_name, fn);
-                fb.line = fn.line;
-                if (match(p, TK_UNDERSCORE)) {
-                    fb.is_discard = true;
-                } else {
-                    Token bn = expect(p, TK_LOWER, "binding name or '_'");
-                    copy_ident(fb.bind_name, bn);
-                }
-                if (bcnt == bcap) {
-                    bcap = bcap == 0 ? 4 : bcap * 2;
-                    binds = (FieldBind *)realloc(binds, bcap * sizeof(FieldBind));
-                }
-                binds[bcnt++] = fb;
-                if (!match(p, TK_COMMA)) break;
-            }
-            expect(p, TK_RBRACE, "'}'");
-            expect(p, TK_EQ, "'='");
-            st->kind = ST_UNPACK;
-            copy_ident(st->u.unpack_st.struct_name, sn);
-            st->u.unpack_st.binds = binds;
-            st->u.unpack_st.bind_count = bcnt;
-            st->u.unpack_st.init = parse_expr(p, true);
-            return st;
+static Stmt *parse_unpack_stmt(Parser *p, Stmt *st) {
+    Token struct_tok = advance_tok(p);
+    (void)expect_tok(p, TK_LBRACE, "'{'");
+    FieldBind buf[RAIN_FIELD_COUNT_MAX];
+    uint32_t count = 0u;
+    while (peek(p, 0u).kind != TK_RBRACE && peek(p, 0u).kind != TK_EOF && !p->failed) {
+        if (count >= RAIN_FIELD_COUNT_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "too many destructured fields", "reduce struct field count");
+            p->failed = true;
+            break;
         }
-        Token name = expect(p, TK_LOWER, "variable name");
-        expect(p, TK_EQ, "'='");
+        Token field_tok = expect_tok(p, TK_LOWER, "field name");
+        (void)expect_tok(p, TK_COLON, "':'");
+        memset(&buf[count], 0, sizeof(FieldBind));
+        copy_ident(buf[count].field_name, field_tok);
+        buf[count].line = field_tok.line;
+        if (match_tok(p, TK_UNDERSCORE)) {
+            buf[count].is_discard = true;
+        } else {
+            Token bind_tok = expect_tok(p, TK_LOWER, "binding name or '_'");
+            copy_ident(buf[count].bind_name, bind_tok);
+        }
+        count += 1u;
+        if (!match_tok(p, TK_COMMA)) {
+            break;
+        }
+    }
+    (void)expect_tok(p, TK_RBRACE, "'}'");
+    (void)expect_tok(p, TK_EQ, "'='");
+    st->kind = ST_UNPACK;
+    copy_ident(st->u.unpack_st.struct_name, struct_tok);
+    st->u.unpack_st.bind_count = count;
+    if (count > 0u) {
+        FieldBind *binds = (FieldBind *)arena_alloc(p->arena, sizeof(FieldBind) * (size_t)count);
+        memcpy(binds, buf, sizeof(FieldBind) * (size_t)count);
+        st->u.unpack_st.binds = binds;
+    }
+    st->u.unpack_st.init = parse_expr(p, true);
+    return st;
+}
+
+static Stmt *parse_if_stmt(Parser *p, Stmt *st) {
+    (void)advance_tok(p);
+    st->kind = ST_IF;
+    st->u.if_st.cond = parse_expr(p, false);
+    st->u.if_st.then_stmts = parse_block(p, &st->u.if_st.then_count);
+    if (match_tok(p, TK_ELSE)) {
+        if (peek(p, 0u).kind == TK_IF) {
+            Stmt **arr = (Stmt **)arena_alloc(p->arena, sizeof(Stmt *));
+            arr[0] = parse_stmt(p);
+            st->u.if_st.else_stmts = arr;
+            st->u.if_st.else_count = 1u;
+        } else {
+            st->u.if_st.else_stmts = parse_block(p, &st->u.if_st.else_count);
+        }
+    }
+    return st;
+}
+
+static Stmt *parse_with_stmt(Parser *p, Stmt *st) {
+    (void)advance_tok(p);
+    st->kind = ST_WITH;
+    st->u.with_st.is_mut = match_tok(p, TK_VAR);
+    Token name_tok = expect_tok(p, TK_LOWER, "resource variable");
+    copy_ident(st->u.with_st.name, name_tok);
+    (void)expect_tok(p, TK_EQ, "'='");
+    st->u.with_st.init = parse_expr(p, false);
+    st->u.with_st.body = parse_block(p, &st->u.with_st.body_count);
+    (void)expect_tok(p, TK_CLOSE, "'close'");
+    Token cfn = expect_tok(p, TK_LOWER, "close function");
+    copy_ident(st->u.with_st.close_fn, cfn);
+    (void)expect_tok(p, TK_LPAREN, "'('");
+    (void)expect_tok(p, TK_TAKE, "'take'");
+    Token carg = expect_tok(p, TK_LOWER, "close variable");
+    copy_ident(st->u.with_st.close_arg, carg);
+    (void)expect_tok(p, TK_RPAREN, "')'");
+    return st;
+}
+
+static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
+    if (tok.kind == TK_LET || tok.kind == TK_VAR) {
+        (void)advance_tok(p);
+        if (tok.kind == TK_LET && peek(p, 0u).kind == TK_UPPER) {
+            return parse_unpack_stmt(p, st);
+        }
+        Token name = expect_tok(p, TK_LOWER, "variable name");
+        (void)expect_tok(p, TK_EQ, "'='");
         st->kind = ST_LET;
-        st->u.let_st.is_mut = (t.kind == TK_VAR);
+        st->u.let_st.is_mut = (tok.kind == TK_VAR);
         copy_ident(st->u.let_st.name, name);
         st->u.let_st.init = parse_expr(p, true);
         return st;
     }
-    if (t.kind == TK_UNDERSCORE) {
-        adv(p);
-        expect(p, TK_EQ, "'='");
+    if (tok.kind == TK_UNDERSCORE) {
+        (void)advance_tok(p);
+        (void)expect_tok(p, TK_EQ, "'='");
         st->kind = ST_DISCARD;
         st->u.discard_st.value = parse_expr(p, true);
         return st;
     }
-    if (t.kind == TK_RETURN) {
-        adv(p);
+    if (tok.kind == TK_RETURN) {
+        (void)advance_tok(p);
         st->kind = ST_RETURN;
         st->u.ret_st.value = parse_expr(p, true);
         return st;
     }
-    if (t.kind == TK_IF) {
-        adv(p);
-        st->kind = ST_IF;
-        st->u.if_st.cond = parse_expr(p, false);
-        st->u.if_st.then_stmts = parse_block(p, &st->u.if_st.then_count);
-        if (match(p, TK_ELSE)) {
-            if (peek(p, 0).kind == TK_IF) {
-                Stmt **arr = (Stmt **)malloc(sizeof(Stmt *));
-                arr[0] = parse_stmt(p);
-                st->u.if_st.else_stmts = arr;
-                st->u.if_st.else_count = 1;
-            } else {
-                st->u.if_st.else_stmts = parse_block(p, &st->u.if_st.else_count);
-            }
-        }
+    if (tok.kind == TK_LOWER && peek(p, 1u).kind == TK_EQ) {
+        (void)advance_tok(p);
+        (void)expect_tok(p, TK_EQ, "'='");
+        st->kind = ST_ASSIGN;
+        copy_ident(st->u.assign_st.target, tok);
+        st->u.assign_st.value = parse_expr(p, true);
         return st;
     }
-    if (t.kind == TK_WHILE) {
-        adv(p);
+    if (tok.kind == TK_LOWER && peek(p, 1u).kind == TK_LPAREN) {
+        st->kind = ST_CALL;
+        st->u.call_st.call_expr = parse_primary(p, true);
+        return st;
+    }
+    if (tok.kind == TK_TRY) {
+        st->kind = ST_CALL;
+        st->u.call_st.call_expr = parse_unary(p, true);
+        return st;
+    }
+    diag_add(p->dl, "R002", tok.line, tok.col, "unexpected statement token",
+             "expected let, var, _, assignment, return, if, while, with, handle, or call");
+    p->failed = true;
+    (void)advance_tok(p);
+    return st;
+}
+
+static Stmt *parse_stmt(Parser *p) {
+    Token tok = peek(p, 0u);
+    Stmt *st = (Stmt *)arena_alloc(p->arena, sizeof(Stmt));
+    st->line = tok.line;
+    st->col = tok.col;
+    if (tok.kind == TK_IF) {
+        return parse_if_stmt(p, st);
+    }
+    if (tok.kind == TK_WHILE) {
+        (void)advance_tok(p);
         st->kind = ST_WHILE;
         st->u.while_st.cond = parse_expr(p, false);
         st->u.while_st.body = parse_block(p, &st->u.while_st.body_count);
         return st;
     }
-    if (t.kind == TK_WITH) {
-        adv(p);
-        st->kind = ST_WITH;
-        st->u.with_st.is_mut = match(p, TK_VAR);
-        Token name = expect(p, TK_LOWER, "resource variable");
-        copy_ident(st->u.with_st.name, name);
-        expect(p, TK_EQ, "'='");
-        st->u.with_st.init = parse_expr(p, false);
-        st->u.with_st.body = parse_block(p, &st->u.with_st.body_count);
-        expect(p, TK_CLOSE, "'close'");
-        Token cfn = expect(p, TK_LOWER, "close function");
-        copy_ident(st->u.with_st.close_fn, cfn);
-        expect(p, TK_LPAREN, "'('");
-        expect(p, TK_TAKE, "'take'");
-        Token carg = expect(p, TK_LOWER, "close variable");
-        copy_ident(st->u.with_st.close_arg, carg);
-        expect(p, TK_RPAREN, "')'");
-        return st;
+    if (tok.kind == TK_WITH) {
+        return parse_with_stmt(p, st);
     }
-    if (t.kind == TK_HANDLE) {
-        adv(p);
+    if (tok.kind == TK_HANDLE) {
+        (void)advance_tok(p);
         st->kind = ST_HANDLE;
-        Token eff = expect(p, TK_UPPER, "effect name");
-        copy_ident(st->u.handle_st.effect, eff);
-        expect(p, TK_WITH, "'with'");
-        Token hnd = expect(p, TK_UPPER, "handler name");
-        copy_ident(st->u.handle_st.handler, hnd);
+        copy_ident(st->u.handle_st.effect, expect_tok(p, TK_UPPER, "effect name"));
+        (void)expect_tok(p, TK_WITH, "'with'");
+        copy_ident(st->u.handle_st.handler, expect_tok(p, TK_UPPER, "handler name"));
         st->u.handle_st.body = parse_block(p, &st->u.handle_st.body_count);
         return st;
     }
-    if (t.kind == TK_LOWER && peek(p, 1).kind == TK_EQ) {
-        adv(p);
-        expect(p, TK_EQ, "'='");
-        st->kind = ST_ASSIGN;
-        copy_ident(st->u.assign_st.target, t);
-        st->u.assign_st.value = parse_expr(p, true);
-        return st;
-    }
-    if (t.kind == TK_LOWER && peek(p, 1).kind == TK_LPAREN) {
-        st->kind = ST_CALL;
-        st->u.call_st.call_expr = parse_primary(p, true);
-        return st;
-    }
-    if (t.kind == TK_TRY) {
-        st->kind = ST_CALL;
-        st->u.call_st.call_expr = parse_unary(p, true);
-        return st;
-    }
-    diag_add(p->dl, "R002", t.line, t.col, "unexpected statement token",
-             "statements must be let, var, _, assignment, return, if, while, with, handle, or call");
-    p->failed = true;
-    adv(p);
-    return st;
+    return parse_stmt_simple(p, st, tok);
 }
 
-static Stmt **parse_block(Parser *p, size_t *out_count) {
-    expect(p, TK_LBRACE, "'{'");
-    Stmt **stmts = NULL;
-    size_t cnt = 0, cap = 0;
-    while (peek(p, 0).kind != TK_RBRACE && peek(p, 0).kind != TK_EOF && !p->failed) {
-        if (cnt == cap) {
-            cap = cap == 0 ? 8 : cap * 2;
-            stmts = (Stmt **)realloc(stmts, cap * sizeof(Stmt *));
-        }
-        stmts[cnt++] = parse_stmt(p);
+static Stmt **parse_block(Parser *p, uint32_t *out_count) {
+    assert(p != NULL);
+    assert(out_count != NULL);
+    Token open_tok = expect_tok(p, TK_LBRACE, "'{'");
+    *out_count = 0u;
+    if (!enter_depth(p, open_tok)) {
+        return NULL;
     }
-    expect(p, TK_RBRACE, "'}'");
-    *out_count = cnt;
+    Stmt *buf[RAIN_BLOCK_STMT_MAX];
+    uint32_t count = 0u;
+    while (peek(p, 0u).kind != TK_RBRACE && peek(p, 0u).kind != TK_EOF && !p->failed) {
+        if (count >= RAIN_BLOCK_STMT_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "block exceeds statement limit", "split large block into helper functions");
+            p->failed = true;
+            break;
+        }
+        buf[count] = parse_stmt(p);
+        count += 1u;
+    }
+    (void)expect_tok(p, TK_RBRACE, "'}'");
+    leave_depth(p);
+    *out_count = count;
+    if (count == 0u) {
+        return NULL;
+    }
+    Stmt **stmts = (Stmt **)arena_alloc(p->arena, sizeof(Stmt *) * (size_t)count);
+    memcpy(stmts, buf, sizeof(Stmt *) * (size_t)count);
     return stmts;
 }
 
 static uint32_t effect_bit(const char *name) {
-    if (strcmp(name, "Net") == 0) return EFF_NET;
-    if (strcmp(name, "Alloc") == 0) return EFF_ALLOC;
-    if (strcmp(name, "Panic") == 0) return EFF_PANIC;
-    return 0;
+    assert(name != NULL);
+    if (strcmp(name, "Net") == 0) { return EFF_NET; }
+    if (strcmp(name, "Alloc") == 0) { return EFF_ALLOC; }
+    if (strcmp(name, "Panic") == 0) { return EFF_PANIC; }
+    return 0u;
 }
 
-Program *parse_tokens(const Token *toks, size_t count, DiagList *dl) {
-    Parser p = {toks, count, 0, dl, false};
-    Program *prog = (Program *)calloc(1, sizeof(Program));
-    if (match(&p, TK_MODULE)) {
-        Token m = expect(&p, TK_UPPER, "module name");
-        copy_ident(prog->module_name, m);
+static StructDef parse_struct_decl(Parser *p) {
+    StructDef sd;
+    memset(&sd, 0, sizeof(sd));
+    if (match_tok(p, TK_VALUE)) { sd.kind = SK_VALUE; }
+    else if (match_tok(p, TK_LINEAR)) { sd.kind = SK_LINEAR; }
+    else if (match_tok(p, TK_ARENA)) { sd.kind = SK_ARENA; }
+    (void)expect_tok(p, TK_STRUCT, "'struct'");
+    Token sn = expect_tok(p, TK_UPPER, "struct name");
+    copy_ident(sd.name, sn);
+    sd.line = sn.line;
+    (void)expect_tok(p, TK_LBRACE, "'{'");
+    FieldDef buf[RAIN_FIELD_COUNT_MAX];
+    uint32_t count = 0u;
+    while (peek(p, 0u).kind != TK_RBRACE && peek(p, 0u).kind != TK_EOF && !p->failed) {
+        if (count >= RAIN_FIELD_COUNT_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "struct exceeds field limit", "split struct into smaller records");
+            p->failed = true;
+            break;
+        }
+        Token fn_tok = expect_tok(p, TK_LOWER, "field name");
+        (void)expect_tok(p, TK_COLON, "':'");
+        memset(&buf[count], 0, sizeof(FieldDef));
+        copy_ident(buf[count].name, fn_tok);
+        buf[count].type_ref = parse_type(p);
+        buf[count].line = fn_tok.line;
+        count += 1u;
+        if (!match_tok(p, TK_COMMA)) {
+            break;
+        }
     }
-    while (match(&p, TK_IMPORT)) {
-        expect(&p, TK_UPPER, "import name");
+    (void)expect_tok(p, TK_RBRACE, "'}'");
+    sd.field_count = count;
+    if (count > 0u) {
+        sd.fields = (FieldDef *)arena_alloc(p->arena, sizeof(FieldDef) * (size_t)count);
+        memcpy(sd.fields, buf, sizeof(FieldDef) * (size_t)count);
     }
-    size_t scap = 0, fcap = 0;
-    while (peek(&p, 0).kind != TK_EOF && !p.failed) {
-        match(&p, TK_PUB);
-        Token t = peek(&p, 0);
-        if (t.kind == TK_VALUE || t.kind == TK_LINEAR || t.kind == TK_ARENA || t.kind == TK_STRUCT) {
-            StructKind sk = SK_OWNED;
-            if (match(&p, TK_VALUE)) sk = SK_VALUE;
-            else if (match(&p, TK_LINEAR)) sk = SK_LINEAR;
-            else if (match(&p, TK_ARENA)) sk = SK_ARENA;
-            expect(&p, TK_STRUCT, "'struct'");
-            Token sn = expect(&p, TK_UPPER, "struct name");
-            expect(&p, TK_LBRACE, "'{'");
-            FieldDef *flds = NULL;
-            size_t fcnt = 0, flcap = 0;
-            while (peek(&p, 0).kind != TK_RBRACE && peek(&p, 0).kind != TK_EOF && !p.failed) {
-                Token fn = expect(&p, TK_LOWER, "field name");
-                expect(&p, TK_COLON, "':'");
-                TypeRef *fty = parse_type(&p);
-                if (fcnt == flcap) {
-                    flcap = flcap == 0 ? 4 : flcap * 2;
-                    flds = (FieldDef *)realloc(flds, flcap * sizeof(FieldDef));
-                }
-                FieldDef fd;
-                copy_ident(fd.name, fn);
-                fd.ty = fty;
-                fd.line = fn.line;
-                flds[fcnt++] = fd;
-                if (!match(&p, TK_COMMA)) break;
+    return sd;
+}
+
+static ParamDef *parse_fn_params(Parser *p, uint32_t *out_count) {
+    ParamDef buf[RAIN_ARG_COUNT_MAX];
+    uint32_t count = 0u;
+    while (peek(p, 0u).kind != TK_RPAREN && peek(p, 0u).kind != TK_EOF && !p->failed) {
+        if (count >= RAIN_ARG_COUNT_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "function exceeds parameter limit", "group parameters into a struct");
+            p->failed = true;
+            break;
+        }
+        Token pn = expect_tok(p, TK_LOWER, "param name");
+        (void)expect_tok(p, TK_COLON, "':'");
+        ParamMode pm = MODE_TAKE;
+        if (match_tok(p, TK_READ)) { pm = MODE_READ; }
+        else if (match_tok(p, TK_INOUT)) { pm = MODE_INOUT; }
+        else { (void)match_tok(p, TK_TAKE); }
+        memset(&buf[count], 0, sizeof(ParamDef));
+        copy_ident(buf[count].name, pn);
+        buf[count].mode = pm;
+        buf[count].type_ref = parse_type(p);
+        buf[count].line = pn.line;
+        count += 1u;
+        if (!match_tok(p, TK_COMMA)) {
+            break;
+        }
+    }
+    *out_count = count;
+    if (count == 0u) {
+        return NULL;
+    }
+    ParamDef *params = (ParamDef *)arena_alloc(p->arena, sizeof(ParamDef) * (size_t)count);
+    memcpy(params, buf, sizeof(ParamDef) * (size_t)count);
+    return params;
+}
+
+static FnDef parse_fn_decl(Parser *p) {
+    FnDef fd;
+    memset(&fd, 0, sizeof(fd));
+    fd.is_extern = match_tok(p, TK_EXTERN);
+    (void)expect_tok(p, TK_FN, "'fn'");
+    Token fn_tok = expect_tok(p, TK_LOWER, "function name");
+    copy_ident(fd.name, fn_tok);
+    fd.line = fn_tok.line;
+    (void)expect_tok(p, TK_LPAREN, "'('");
+    fd.params = parse_fn_params(p, &fd.param_count);
+    (void)expect_tok(p, TK_RPAREN, "')'");
+    (void)expect_tok(p, TK_ARROW, "'->'");
+    fd.ret_type = parse_type(p);
+    if (match_tok(p, TK_WITH)) {
+        do {
+            Token ef = expect_tok(p, TK_UPPER, "effect name");
+            char ename[RAIN_IDENT_LEN_MAX];
+            copy_ident(ename, ef);
+            fd.effects |= effect_bit(ename);
+        } while (match_tok(p, TK_COMMA) && !p->failed);
+    }
+    if (!fd.is_extern) {
+        fd.body = parse_block(p, &fd.body_count);
+    }
+    return fd;
+}
+
+Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_count, DiagList *dl) {
+    assert(arena != NULL);
+    assert(tokens != NULL);
+    assert(token_count >= 1u);
+    assert(dl != NULL);
+    Parser p = {arena, tokens, token_count, 0u, dl, 0u, false};
+    Program *prog = (Program *)arena_alloc(arena, sizeof(Program));
+    if (match_tok(&p, TK_MODULE)) {
+        copy_ident(prog->module_name, expect_tok(&p, TK_UPPER, "module name"));
+    }
+    while (match_tok(&p, TK_IMPORT) && !p.failed) {
+        (void)expect_tok(&p, TK_UPPER, "import name");
+    }
+    StructDef structs_buf[RAIN_DECL_COUNT_MAX];
+    FnDef fns_buf[RAIN_DECL_COUNT_MAX];
+    while (peek(&p, 0u).kind != TK_EOF && !p.failed) {
+        (void)match_tok(&p, TK_PUB);
+        Token tok = peek(&p, 0u);
+        if (tok.kind == TK_VALUE || tok.kind == TK_LINEAR ||
+            tok.kind == TK_ARENA || tok.kind == TK_STRUCT) {
+            if (prog->struct_count >= RAIN_DECL_COUNT_MAX) {
+                diag_add(dl, "R003", tok.line, tok.col, "too many structs", "split module");
+                break;
             }
-            expect(&p, TK_RBRACE, "'}'");
-            if (prog->struct_count == scap) {
-                scap = scap == 0 ? 8 : scap * 2;
-                prog->structs = (StructDef *)realloc(prog->structs, scap * sizeof(StructDef));
+            structs_buf[prog->struct_count] = parse_struct_decl(&p);
+            prog->struct_count += 1u;
+        } else if (tok.kind == TK_EXTERN || tok.kind == TK_FN) {
+            if (prog->fn_count >= RAIN_DECL_COUNT_MAX) {
+                diag_add(dl, "R003", tok.line, tok.col, "too many functions", "split module");
+                break;
             }
-            StructDef sd;
-            copy_ident(sd.name, sn);
-            sd.kind = sk;
-            sd.fields = flds;
-            sd.field_count = fcnt;
-            sd.line = sn.line;
-            prog->structs[prog->struct_count++] = sd;
-        } else if (t.kind == TK_EXTERN || t.kind == TK_FN) {
-            bool is_ext = match(&p, TK_EXTERN);
-            expect(&p, TK_FN, "'fn'");
-            Token fn = expect(&p, TK_LOWER, "function name");
-            expect(&p, TK_LPAREN, "'('");
-            ParamDef *params = NULL;
-            size_t pcnt = 0, pcap = 0;
-            while (peek(&p, 0).kind != TK_RPAREN && peek(&p, 0).kind != TK_EOF && !p.failed) {
-                Token pn = expect(&p, TK_LOWER, "param name");
-                expect(&p, TK_COLON, "':'");
-                ParamMode pm = MODE_TAKE;
-                if (match(&p, TK_READ)) pm = MODE_READ;
-                else if (match(&p, TK_INOUT)) pm = MODE_INOUT;
-                else match(&p, TK_TAKE);
-                TypeRef *pty = parse_type(&p);
-                if (pcnt == pcap) {
-                    pcap = pcap == 0 ? 4 : pcap * 2;
-                    params = (ParamDef *)realloc(params, pcap * sizeof(ParamDef));
-                }
-                ParamDef pd;
-                copy_ident(pd.name, pn);
-                pd.mode = pm;
-                pd.ty = pty;
-                pd.line = pn.line;
-                params[pcnt++] = pd;
-                if (!match(&p, TK_COMMA)) break;
-            }
-            expect(&p, TK_RPAREN, "')'");
-            expect(&p, TK_ARROW, "'->'");
-            TypeRef *ret = parse_type(&p);
-            uint32_t effs = 0;
-            if (match(&p, TK_WITH)) {
-                do {
-                    Token ef = expect(&p, TK_UPPER, "effect name");
-                    char ename[64];
-                    copy_ident(ename, ef);
-                    effs |= effect_bit(ename);
-                } while (match(&p, TK_COMMA));
-            }
-            Stmt **body = NULL;
-            size_t bcnt = 0;
-            if (!is_ext) {
-                body = parse_block(&p, &bcnt);
-            }
-            if (prog->fn_count == fcap) {
-                fcap = fcap == 0 ? 8 : fcap * 2;
-                prog->fns = (FnDef *)realloc(prog->fns, fcap * sizeof(FnDef));
-            }
-            FnDef fdef;
-            copy_ident(fdef.name, fn);
-            fdef.is_extern = is_ext;
-            fdef.params = params;
-            fdef.param_count = pcnt;
-            fdef.ret = ret;
-            fdef.effects = effs;
-            fdef.body = body;
-            fdef.body_count = bcnt;
-            fdef.line = fn.line;
-            prog->fns[prog->fn_count++] = fdef;
+            fns_buf[prog->fn_count] = parse_fn_decl(&p);
+            prog->fn_count += 1u;
         } else {
-            diag_add(dl, "R002", t.line, t.col, "unexpected top-level declaration",
+            diag_add(dl, "R002", tok.line, tok.col, "unexpected top-level declaration",
                      "expected struct, value struct, linear struct, fn, or extern fn");
             break;
         }
     }
+    if (prog->struct_count > 0u) {
+        size_t bytes = sizeof(StructDef) * (size_t)prog->struct_count;
+        prog->structs = (StructDef *)arena_alloc(arena, bytes);
+        memcpy(prog->structs, structs_buf, bytes);
+    }
+    if (prog->fn_count > 0u) {
+        size_t bytes = sizeof(FnDef) * (size_t)prog->fn_count;
+        prog->fns = (FnDef *)arena_alloc(arena, bytes);
+        memcpy(prog->fns, fns_buf, bytes);
+    }
+    assert(p.depth == 0u);
     return prog;
 }

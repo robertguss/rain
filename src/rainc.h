@@ -1,9 +1,37 @@
 #ifndef RAINC_H
 #define RAINC_H
 
+#include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+enum {
+    RAIN_IDENT_LEN_MAX = 64,
+    RAIN_AST_DEPTH_MAX = 128,
+    RAIN_TOKEN_COUNT_MAX = 65536,
+    RAIN_ENV_COUNT_MAX = 128,
+    RAIN_ARG_COUNT_MAX = 32,
+    RAIN_FIELD_COUNT_MAX = 64,
+    RAIN_DECL_COUNT_MAX = 256,
+    RAIN_BLOCK_STMT_MAX = 256,
+    RAIN_MANAGED_COUNT_MAX = 16,
+    RAIN_RESULT_TYPE_MAX = 64,
+    RAIN_DIAG_COUNT_MAX = 256,
+    RAIN_SOURCE_BYTES_MAX = 4 * 1024 * 1024,
+    RAIN_ARENA_CAP_BYTES = 16 * 1024 * 1024
+};
+
+_Static_assert(RAIN_IDENT_LEN_MAX == 64, "identifier buffer size invariant");
+_Static_assert(RAIN_AST_DEPTH_MAX >= 64, "minimum AST depth invariant");
+_Static_assert(RAIN_ARENA_CAP_BYTES > RAIN_SOURCE_BYTES_MAX, "arena exceeds max source");
+_Static_assert(RAIN_ARG_COUNT_MAX <= 64, "argument bound invariant");
+
+typedef struct {
+    uint8_t *base;
+    size_t offset_bytes;
+    size_t capacity_bytes;
+} RainArena;
 
 typedef enum {
     TK_EOF = 0,
@@ -71,10 +99,10 @@ typedef enum {
 typedef struct {
     TokKind kind;
     const char *start;
-    size_t len;
-    int line;
-    int col;
-    int64_t int_val;
+    uint32_t length;
+    uint32_t line;
+    uint32_t col;
+    int64_t int_value;
 } Token;
 
 typedef enum {
@@ -93,30 +121,30 @@ typedef enum {
 typedef struct TypeRef TypeRef;
 
 struct TypeRef {
-    char name[64];
+    char name[RAIN_IDENT_LEN_MAX];
     TypeRef *arg0;
     TypeRef *arg1;
 };
 
 typedef struct {
-    char name[64];
-    TypeRef *ty;
-    int line;
+    char name[RAIN_IDENT_LEN_MAX];
+    TypeRef *type_ref;
+    uint32_t line;
 } FieldDef;
 
 typedef struct {
-    char name[64];
+    char name[RAIN_IDENT_LEN_MAX];
     StructKind kind;
     FieldDef *fields;
-    size_t field_count;
-    int line;
+    uint32_t field_count;
+    uint32_t line;
 } StructDef;
 
 typedef struct {
-    char name[64];
+    char name[RAIN_IDENT_LEN_MAX];
     ParamMode mode;
-    TypeRef *ty;
-    int line;
+    TypeRef *type_ref;
+    uint32_t line;
 } ParamDef;
 
 typedef struct Expr Expr;
@@ -140,27 +168,27 @@ typedef struct {
     ParamMode mode;
     bool has_explicit_mode;
     Expr *expr;
-    int line;
+    uint32_t line;
 } CallArg;
 
 typedef struct {
-    char name[64];
+    char name[RAIN_IDENT_LEN_MAX];
     Expr *value;
-    int line;
+    uint32_t line;
 } FieldInit;
 
 struct Expr {
     ExprKind kind;
-    int line;
-    int col;
-    TypeRef *resolved_ty;
+    uint32_t line;
+    uint32_t col;
+    TypeRef *resolved_type;
     union {
-        int64_t int_val;
-        bool bool_val;
-        char var_name[64];
+        int64_t int_value;
+        bool bool_value;
+        char var_name[RAIN_IDENT_LEN_MAX];
         struct {
             Expr *base;
-            char field_name[64];
+            char field_name[RAIN_IDENT_LEN_MAX];
         } field;
         struct {
             TokKind op;
@@ -172,14 +200,14 @@ struct Expr {
             Expr *rhs;
         } binary;
         struct {
-            char callee[64];
+            char callee[RAIN_IDENT_LEN_MAX];
             CallArg *args;
-            size_t arg_count;
+            uint32_t arg_count;
         } call;
         struct {
-            char struct_name[64];
+            char struct_name[RAIN_IDENT_LEN_MAX];
             FieldInit *inits;
-            size_t init_count;
+            uint32_t init_count;
         } slit;
         struct {
             Expr *inner;
@@ -188,11 +216,11 @@ struct Expr {
 };
 
 typedef struct {
-    char field_name[64];
-    char bind_name[64];
+    char field_name[RAIN_IDENT_LEN_MAX];
+    char bind_name[RAIN_IDENT_LEN_MAX];
     bool is_discard;
-    TypeRef *field_ty;
-    int line;
+    TypeRef *field_type;
+    uint32_t line;
 } FieldBind;
 
 typedef enum {
@@ -210,23 +238,23 @@ typedef enum {
 
 struct Stmt {
     StmtKind kind;
-    int line;
-    int col;
+    uint32_t line;
+    uint32_t col;
     union {
         struct {
             bool is_mut;
-            char name[64];
+            char name[RAIN_IDENT_LEN_MAX];
             Expr *init;
-            TypeRef *inferred_ty;
+            TypeRef *inferred_type;
         } let_st;
         struct {
-            char struct_name[64];
+            char struct_name[RAIN_IDENT_LEN_MAX];
             FieldBind *binds;
-            size_t bind_count;
+            uint32_t bind_count;
             Expr *init;
         } unpack_st;
         struct {
-            char target[64];
+            char target[RAIN_IDENT_LEN_MAX];
             Expr *value;
         } assign_st;
         struct {
@@ -238,30 +266,30 @@ struct Stmt {
         struct {
             Expr *cond;
             Stmt **then_stmts;
-            size_t then_count;
+            uint32_t then_count;
             Stmt **else_stmts;
-            size_t else_count;
+            uint32_t else_count;
         } if_st;
         struct {
             Expr *cond;
             Stmt **body;
-            size_t body_count;
+            uint32_t body_count;
         } while_st;
         struct {
             bool is_mut;
-            char name[64];
+            char name[RAIN_IDENT_LEN_MAX];
             Expr *init;
-            TypeRef *inferred_ty;
+            TypeRef *inferred_type;
             Stmt **body;
-            size_t body_count;
-            char close_fn[64];
-            char close_arg[64];
+            uint32_t body_count;
+            char close_fn[RAIN_IDENT_LEN_MAX];
+            char close_arg[RAIN_IDENT_LEN_MAX];
         } with_st;
         struct {
-            char effect[64];
-            char handler[64];
+            char effect[RAIN_IDENT_LEN_MAX];
+            char handler[RAIN_IDENT_LEN_MAX];
             Stmt **body;
-            size_t body_count;
+            uint32_t body_count;
         } handle_st;
         struct {
             Expr *call_expr;
@@ -270,54 +298,59 @@ struct Stmt {
 };
 
 enum {
-    EFF_NET = 1 << 0,
-    EFF_ALLOC = 1 << 1,
-    EFF_PANIC = 1 << 2
+    EFF_NET = 1u << 0,
+    EFF_ALLOC = 1u << 1,
+    EFF_PANIC = 1u << 2
 };
 
 typedef struct {
-    char name[64];
+    char name[RAIN_IDENT_LEN_MAX];
     bool is_extern;
     ParamDef *params;
-    size_t param_count;
-    TypeRef *ret;
+    uint32_t param_count;
+    TypeRef *ret_type;
     uint32_t effects;
     Stmt **body;
-    size_t body_count;
-    int line;
+    uint32_t body_count;
+    uint32_t line;
 } FnDef;
 
 typedef struct {
-    char module_name[64];
+    char module_name[RAIN_IDENT_LEN_MAX];
     StructDef *structs;
-    size_t struct_count;
+    uint32_t struct_count;
     FnDef *fns;
-    size_t fn_count;
+    uint32_t fn_count;
 } Program;
 
 typedef struct {
     char code[16];
-    int line;
-    int col;
+    uint32_t line;
+    uint32_t col;
     char message[256];
     char fix_hint[256];
 } Diag;
 
 typedef struct {
     Diag *items;
-    size_t count;
-    size_t cap;
+    uint32_t count;
+    uint32_t capacity;
 } DiagList;
 
-void diag_init(DiagList *dl);
-void diag_free(DiagList *dl);
-void diag_add(DiagList *dl, const char *code, int line, int col, const char *msg, const char *hint);
+bool arena_init(RainArena *arena, size_t capacity_bytes);
+void *arena_alloc(RainArena *arena, size_t size_bytes);
+void arena_destroy(RainArena *arena);
+
+void diag_init(DiagList *dl, RainArena *arena);
+void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
+              const char *msg, const char *hint);
 void diag_print_json(const DiagList *dl, const char *path);
 void diag_print_text(const DiagList *dl, const char *path);
 
-Token *lex_source(const char *src, size_t len, size_t *out_count, DiagList *dl);
-Program *parse_tokens(const Token *toks, size_t count, DiagList *dl);
-void check_program(Program *prog, DiagList *dl);
+Token *lex_source(RainArena *arena, const char *source, size_t length_bytes,
+                  uint32_t *out_count, DiagList *dl);
+Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_count, DiagList *dl);
+void check_program(RainArena *arena, Program *prog, DiagList *dl);
 bool emit_c17(const Program *prog, const char *out_path, DiagList *dl);
 
 #endif

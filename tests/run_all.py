@@ -191,6 +191,11 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R001",
         ),
         (
+            "reject_ast_depth_overflow",
+            "module T\nfn main() -> Int { return " + ("(" * 140) + "1" + (")" * 140) + " }\n",
+            "R003",
+        ),
+        (
             "reject_move_borrowed_param",
             "module T\nstruct Box { v: Int }\nfn consume(b: take Box) -> Int { return b.v }\nfn bad(b: read Box) -> Int { return consume(take b) }\n",
             "R106",
@@ -341,6 +346,46 @@ def check_lru_cache_eviction() -> None:
         shutil.rmtree(lru_dir, ignore_errors=True)
 
 
+def audit_tiger_style() -> None:
+    src_dir = REPO_ROOT / "src"
+    col_violations: List[str] = []
+    fn_violations: List[str] = []
+    fn_count = 0
+    assert_count = 0
+    for p in sorted(src_dir.glob("*.[ch]")):
+        rel = p.relative_to(REPO_ROOT).as_posix()
+        lines = p.read_text().splitlines()
+        for idx, line in enumerate(lines, 1):
+            if len(line) > 100:
+                col_violations.append(f"{rel}:{idx}: length {len(line)} > 100")
+            if "assert(" in line or "_Static_assert(" in line:
+                assert_count += 1
+        if p.suffix != ".c":
+            continue
+        depth = 0
+        fn_start = 0
+        fn_header = ""
+        in_fn = False
+        for idx, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if depth == 0 and "{" in line and ")" in line and not stripped.startswith(("typedef", "struct", "enum", "static const")):
+                in_fn = True
+                fn_start = idx
+                fn_header = stripped
+                fn_count += 1
+            depth += line.count("{") - line.count("}")
+            if in_fn and depth == 0:
+                length = idx - fn_start + 1
+                if length > 70:
+                    fn_violations.append(f"{rel}:{fn_start}: {length} lines > 70 ({fn_header})")
+                in_fn = False
+    if col_violations or fn_violations:
+        raise AssertionError("Rain TigerStyle lint failed:\n" + "\n".join(col_violations + fn_violations))
+    if assert_count < 25:
+        raise AssertionError(f"Expected >= 25 assertions in src/, found {assert_count}")
+    print(f"PASS [Rain TigerStyle lint] {fn_count} C functions all <= 70 lines, all lines <= 100 cols, {assert_count} assertions")
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -365,6 +410,7 @@ def main() -> int:
 
     check_lru_cache_eviction()
     audit_zero_comments()
+    audit_tiger_style()
 
     after = snapshot_repo_files()
     diff = sorted(after - before)
