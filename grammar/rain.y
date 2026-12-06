@@ -19,6 +19,7 @@ void yyerror(const char *s);
 
 %token KW_MODULE KW_IMPORT KW_PUB KW_VALUE KW_LINEAR KW_ARENA
 %token KW_STRUCT KW_ENUM KW_CONST KW_EXTERN KW_FN KW_TEST KW_LET KW_VAR
+%token KW_TRAIT KW_IMPL KW_FOR
 %token KW_IF KW_ELSE KW_WHILE KW_MATCH KW_RETURN KW_TRY KW_WITH KW_CLOSE KW_DEFER
 %token KW_WHEN KW_COWN KW_RETRY KW_YIELD KW_ISOLATE KW_HANDLE KW_SCOPE KW_SPAWN
 %token KW_READ KW_INOUT KW_TAKE KW_OK KW_ERR KW_TRUE KW_FALSE
@@ -54,7 +55,17 @@ opt_module
 
 import_list
     :
-    | import_list KW_IMPORT UPPER_IDENT
+    | import_list KW_IMPORT import_path
+    ;
+
+import_path
+    : UPPER_IDENT
+    | import_prefix UPPER_IDENT
+    ;
+
+import_prefix
+    : LOWER_IDENT '.'
+    | import_prefix LOWER_IDENT '.'
     ;
 
 decl_list
@@ -66,9 +77,29 @@ decl
     : opt_pub struct_decl
     | opt_pub enum_decl
     | opt_pub const_decl
+    | opt_pub trait_decl
+    | impl_decl
     | opt_pub fn_decl
     | opt_pub KW_EXTERN fn_sig
     | test_decl
+    ;
+
+trait_decl
+    : KW_TRAIT UPPER_IDENT '{' trait_fn_list '}'
+    ;
+
+trait_fn_list
+    : fn_sig
+    | trait_fn_list fn_sig
+    ;
+
+impl_decl
+    : KW_IMPL UPPER_IDENT KW_FOR type_expr '{' impl_fn_list '}'
+    ;
+
+impl_fn_list
+    : fn_decl
+    | impl_fn_list fn_decl
     ;
 
 const_decl
@@ -115,7 +146,13 @@ generic_param_list
 
 generic_param
     : UPPER_IDENT
+    | UPPER_IDENT ':' trait_bound_list
     | LOWER_IDENT
+    ;
+
+trait_bound_list
+    : UPPER_IDENT
+    | trait_bound_list '+' UPPER_IDENT
     ;
 
 opt_field_list
