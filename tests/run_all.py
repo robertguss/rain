@@ -186,6 +186,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/boc_retry_or.rain", ["2422"]),
         ("examples/sim_kv_cluster.rain", ["1020"]),
         ("examples/workloads/event_broker.rain", ["6607"]),
+        ("examples/v03a_generics_wire.rain", ["999999901525"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -1079,6 +1080,91 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "module T\nfn bad() -> Result(Int, Int) { try -1\n return ok(0) }\n",
             "R002",
         ),
+        (
+            "v03a_accept_generic_struct_enum_fn_and_let_annot",
+            "module T\nvalue struct Box[T] { val: T }\nenum Opt[T] { None, Some(T) }\nfn id[T](x: T) -> T { return x }\nfn ok_fn() -> Int { let o: Opt(Int) = Opt(Int).None\n let b = Box { val: id(7) }\n match o { Opt.None => { return b.val } Opt.Some(v) => { return v } } }\n",
+            None,
+        ),
+        (
+            "v03a_reject_storage_width_in_fn_param",
+            "module T\nfn bad(x: u8) -> Int { return 0 }\n",
+            "R303",
+        ),
+        (
+            "v03a_reject_storage_width_in_let_annot",
+            "module T\nfn bad() -> Int { let x: u16 = 5\n return x }\n",
+            "R303",
+        ),
+        (
+            "v03a_reject_storage_width_as_generic_arg",
+            "module T\nvalue struct Box[T] { val: T }\nfn bad() -> Int { let b = Box(u8) { val: 1 }\n return b.val }\n",
+            "R303",
+        ),
+        (
+            "v03a_reject_storage_field_init_overflow",
+            "module T\nvalue struct Px { r: u8 }\nfn bad(x: Int) -> Px { return Px { r: x } }\n",
+            "R505",
+        ),
+        (
+            "v03a_reject_storage_field_assign_overflow",
+            "module T\nvalue struct Px { r: u8 }\nfn bad(p: Px) -> Px { var q = p\n q.r += 1\n return q }\n",
+            "R505",
+        ),
+        (
+            "v03a_reject_storage_field_wrap_assign",
+            "module T\nvalue struct Px { r: u8 }\nfn bad(p: Px) -> Px { var q = p\n q.r +%= 1\n return q }\n",
+            "R505",
+        ),
+        (
+            "v03a_reject_storage_field_inout",
+            "module T\nvalue struct Px { r: u8 }\nfn inc(x: inout Int) -> Unit { x +%= 1 }\nfn bad(p: Px) -> Px { var q = p\n inc(inout q.r)\n return q }\n",
+            "R302",
+        ),
+        (
+            "v03a_reject_non_wire_field_in_wire_struct",
+            "module T\nwire(be) struct Bad { flag: Bool }\nfn main() -> Int { return 0 }\n",
+            "R303",
+        ),
+        (
+            "v03a_reject_generic_wire_struct",
+            "module T\nwire(le) struct Bad[T] { x: T }\nfn main() -> Int { return 0 }\n",
+            "R303",
+        ),
+        (
+            "v03a_reject_unproved_subslice_bounds",
+            "module T\nfn bad[r](s: Slice(r), a: Int, b: Int) -> Slice(r) { return s[a .. b] }\n",
+            "R504",
+        ),
+        (
+            "v03a_reject_subslice_mutates_borrowed_buf",
+            "module T\nfn bad() -> Result(Int, Int) { var b = try buf_new(8)\n defer buf_free(take b)\n try buf_push_byte(inout b, 65)\n let sl = b[0 .. buf_len(read b)]\n try buf_push_byte(inout b, 66)\n return ok(slice_len(sl)) }\n",
+            "R104",
+        ),
+        (
+            "v03a_reject_unproved_wire_view_len",
+            "module T\nwire(be) struct Hdr { a: u32, b: u32 }\nfn bad[r](s: Slice(r)) -> Int { let v = wire_view(Hdr, s)\n return v.a }\n",
+            "R504",
+        ),
+        (
+            "v03a_reject_wire_view_borrow_mutation",
+            "module T\nwire(be) struct Hdr { a: u32 }\nfn bad() -> Result(Int, Int) { var b = try buf_new(8)\n defer buf_free(take b)\n try wire_append(inout b, Hdr { a: 7 })\n let sl = b[0 .. buf_len(read b)]\n let v = try wire_view_checked(Hdr, sl)\n try buf_push_byte(inout b, 1)\n return ok(v.a) }\n",
+            "R104",
+        ),
+        (
+            "v03a_reject_wire_view_escape",
+            "module T\nwire(be) struct Hdr { a: u32 }\nfn bad() -> Result(WireView(Hdr, static), Int) { var b = try buf_new(8)\n defer buf_free(take b)\n try wire_append(inout b, Hdr { a: 7 })\n let sl = b[0 .. buf_len(read b)]\n let v = try wire_view_checked(Hdr, sl)\n return ok(v) }\n",
+            "R101",
+        ),
+        (
+            "v03a_reject_mutate_through_wire_view",
+            "module T\nwire(be) struct Hdr { a: u32 }\nfn bad[r](s: Slice(r)) -> Result(Int, Int) { var v = try wire_view_checked(Hdr, s)\n v.a = 1\n return ok(v.a) }\n",
+            "R104",
+        ),
+        (
+            "v03a_reject_polymorphic_recursion",
+            "module T\nvalue struct Wrap[T] { x: T }\nfn inf[T](v: T) -> Int { return inf(Wrap { x: v }) }\nfn main() -> Int { return inf(1) }\n",
+            "R303",
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="rain-cases-") as tmpd:
@@ -1209,7 +1295,18 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         rcs = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(pcs)], env=env)
         if rcs.returncode != 0 or rcs.stdout.strip() != "42":
             raise AssertionError(f"valid Cown struct field failed: rc={rcs.returncode} out={rcs.stdout!r} err={rcs.stderr!r}")
-    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 3}/{len(cases) + 3} safety cases")
+
+        rainc = next((cache_dir / "toolchain").glob("rainc-*"))
+        cc = "/usr/bin/clang" if (sys.platform == "darwin" and pathlib.Path("/usr/bin/clang").is_file()) else "clang"
+        v03a_c = td / "v03a_size.c"
+        ec = run_cmd([str(rainc), "emit-c", "--mode", "obj", "examples/v03a_generics_wire.rain", "-o", str(v03a_c)], env=env)
+        if ec.returncode != 0:
+            raise AssertionError(f"emit-c failed on v03a_generics_wire: {ec.stderr}")
+        v03a_c.write_text(v03a_c.read_text() + "\n_Static_assert(sizeof(Rain_Pixel) == 4, \"Pixel compact size\");\n")
+        sz_chk = subprocess.run([cc, "-std=c17", "-fsyntax-only", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(v03a_c)], text=True, capture_output=True)
+        if sz_chk.returncode != 0:
+            raise AssertionError(f"compact struct sizeof(Rain_Pixel)==4 check failed: {sz_chk.stderr}")
+    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 4}/{len(cases) + 4} safety cases")
 
 
 def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
@@ -1231,6 +1328,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/boc_retry_or.rain", 1),
         ("examples/sim_kv_cluster.rain", 1),
         ("examples/workloads/event_broker.rain", 1),
+        ("examples/v03a_generics_wire.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
@@ -1239,7 +1337,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 18/18 inline tests across 16 modules")
+    print("PASS [rain test --json --sanitize] 19/19 inline tests across 17 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"

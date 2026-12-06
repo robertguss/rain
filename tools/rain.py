@@ -19,6 +19,7 @@ SRC_FILES = [
     REPO_ROOT / "src" / "region.c",
     REPO_ROOT / "src" / "lex.c",
     REPO_ROOT / "src" / "parse.c",
+    REPO_ROOT / "src" / "mono.c",
     REPO_ROOT / "src" / "builtins.c",
     REPO_ROOT / "src" / "builtins_sys.c",
     REPO_ROOT / "src" / "interval.c",

@@ -18,7 +18,7 @@ static const KwMap KEYWORD_TABLE[] = {
     {"return", TK_RETURN},   {"try", TK_TRY},       {"with", TK_WITH},
     {"close", TK_CLOSE},     {"defer", TK_DEFER},   {"when", TK_WHEN},
     {"cown", TK_COWN},       {"retry", TK_RETRY},   {"yield", TK_YIELD},
-    {"handle", TK_HANDLE},
+    {"isolate", TK_ISOLATE}, {"handle", TK_HANDLE},
     {"scope", TK_SCOPE},     {"spawn", TK_SPAWN},   {"read", TK_READ},
     {"inout", TK_INOUT},     {"take", TK_TAKE},     {"ok", TK_OK},
     {"err", TK_ERR},         {"true", TK_TRUE},     {"false", TK_FALSE},
@@ -97,6 +97,7 @@ static bool lexer_match_multi(Lexer *lx, uint8_t ch) {
     else if (ch == '+' && next == '%') { kind = TK_PLUS_WRAP; }
     else if (ch == '-' && next == '%') { kind = TK_MINUS_WRAP; }
     else if (ch == '*' && next == '%') { kind = TK_STAR_WRAP; }
+    else if (ch == '.' && next == '.') { kind = TK_DOTDOT; }
     if (kind == TK_EOF) {
         return false;
     }

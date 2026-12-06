@@ -7,17 +7,17 @@ KEYWORDS = {
     "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
     "extern", "fn", "test", "let", "var", "if", "else", "while", "match",
     "return", "try", "with", "close", "defer", "when", "cown", "retry", "yield",
-    "handle", "scope", "spawn", "read", "inout", "take", "ok", "err", "true", "false",
+    "isolate", "handle", "scope", "spawn", "read", "inout", "take", "ok", "err", "true", "false",
     "and", "or", "not",
 }
 BIN_OPS = {
     "->", "=>", "==", "!=", "<=", ">=", "+%", "-%", "*%",
-    "+=", "-=", "+%=", "-%=", "<<", ">>",
+    "+=", "-=", "+%=", "-%=", "<<", ">>", "..",
     "=", "<", ">", "+", "*", "/", "%", "&", "|", "^", "and", "or",
 }
 UNARY_PREV = {
     "", "(", "[", ",", ":", "=", "==", "!=", "<=", ">=", "=>", "+%", "-%", "*%",
-    "+=", "-=", "+%=", "-%=", "<<", ">>",
+    "+=", "-=", "+%=", "-%=", "<<", ">>", "..",
     "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "~", "return", "yield", "try", "and", "or", "not", "{",
 }
 TOP_STARTERS = {
@@ -106,7 +106,7 @@ def tokenize_rain(src: str, forbid_comments: bool = False) -> List[Tuple[str, st
             i += 3
             continue
         two = src[i:i + 2]
-        if two in ("->", "=>", "==", "!=", "<=", ">=", "+%", "-%", "*%", "+=", "-=", "<<", ">>"):
+        if two in ("->", "=>", "==", "!=", "<=", ">=", "+%", "-%", "*%", "+=", "-=", "<<", ">>", ".."):
             tokens.append(("OP", two))
             i += 2
             continue
@@ -180,12 +180,22 @@ def is_inline_brace(buf: List[Tuple[str, str]], depth: int, paren_depth: int) ->
         return False
     if paren_depth > 0:
         return True
-    block_kws = ("handle", "match", "if", "else", "while", "with", "when", "scope", "spawn", "defer")
+    block_kws = ("handle", "match", "if", "else", "while", "with", "when", "scope", "spawn", "defer", "isolate")
     if any(t[1] in block_kws for t in buf):
         return False
     if len(buf) >= 2 and buf[-2][1] == ".":
         return False
     last_kind, last_val = buf[-1]
+    if last_val == ")" and any(t[0] == "UPPER" for t in buf):
+        bal = 0
+        for idx in range(len(buf) - 1, -1, -1):
+            if buf[idx][1] == ")":
+                bal += 1
+            elif buf[idx][1] == "(":
+                bal -= 1
+                if bal == 0:
+                    return idx > 0 and buf[idx - 1][0] == "UPPER"
+        return False
     if last_kind != "UPPER":
         return False
     if "_" in last_val and last_val.isupper():

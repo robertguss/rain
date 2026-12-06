@@ -202,6 +202,13 @@ static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
     }
     if (lhs->kind == EX_FIELD) {
         TypeRef *bt = check_lvalue_type(ck, lhs->u.field.base, env, ret_ty, effs);
+        if (strcmp(bt->name, "WireView") == 0) {
+            diag_add(ck->dl, "R104", lhs->line, lhs->col,
+                     "cannot mutate field through read-only WireView",
+                     "decode to a wire struct value or write to a ByteBuf");
+            lhs->resolved_type = &TY_UNIT;
+            return &TY_UNIT;
+        }
         const StructDef *sd = find_struct_def(ck->prog, bt->name);
         if (sd == NULL) {
             diag_add(ck->dl, "R305", lhs->line, lhs->col, "field assignment on non-struct",
@@ -211,7 +218,8 @@ static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
         }
         for (uint32_t i = 0u; i < sd->field_count; i++) {
             if (strcmp(sd->fields[i].name, lhs->u.field.field_name) == 0) {
-                lhs->resolved_type = sd->fields[i].type_ref;
+                TypeRef *ft = sd->fields[i].type_ref;
+                lhs->resolved_type = is_storage_width_type(ft) ? &TY_INT : ft;
                 return lhs->resolved_type;
             }
         }

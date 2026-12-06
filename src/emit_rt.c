@@ -25,6 +25,8 @@ void c_mangle_name(const TypeRef *ty, char buf[128]) {
     assert(buf != NULL);
     if (strcmp(ty->name, "Slice") == 0) {
         strcpy(buf, "Slice");
+    } else if (strcmp(ty->name, "WireView") == 0 && ty->arg0 != NULL) {
+        snprintf(buf, 128, "WireView_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "Arena") == 0 && ty->arg0 != NULL) {
         snprintf(buf, 128, "Arena_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "FrozenArena") == 0 && ty->arg0 != NULL) {
@@ -65,6 +67,10 @@ void c_type_name(const TypeRef *ty, char buf[128]) {
         strcpy(buf, "Rain_Bytes");
     } else if (strcmp(ty->name, "Slice") == 0) {
         strcpy(buf, "Rain_Slice");
+    } else if (strcmp(ty->name, "WireView") == 0) {
+        strcpy(buf, "Rain_WireView");
+    } else if (is_storage_width_type(ty)) {
+        strcpy(buf, storage_width_c_type(storage_width_by_name(ty->name)));
     } else if (strcmp(ty->name, "Arena") == 0 && ty->arg0 != NULL) {
         snprintf(buf, 128, "Rain_Arena_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "FrozenArena") == 0 && ty->arg0 != NULL) {
@@ -233,6 +239,10 @@ static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
     else if (e->kind == EX_INDEX) {
         scan_expr_types(tc, e->u.index_expr.base, emit_res);
         scan_expr_types(tc, e->u.index_expr.index, emit_res);
+    } else if (e->kind == EX_SUBSLICE) {
+        scan_expr_types(tc, e->u.subslice.base, emit_res);
+        scan_expr_types(tc, e->u.subslice.start, emit_res);
+        scan_expr_types(tc, e->u.subslice.end, emit_res);
     } else if (e->kind == EX_UNARY) { scan_expr_types(tc, e->u.unary.operand, emit_res); }
     else if (e->kind == EX_BINARY) {
         scan_expr_types(tc, e->u.binary.lhs, emit_res);
@@ -256,6 +266,8 @@ static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
             scan_block_types(tc, e->u.when_ex.arms[a].body,
                              e->u.when_ex.arms[a].body_count, emit_res);
         }
+    } else if (e->kind == EX_ISOLATE) {
+        scan_block_types(tc, e->u.isolate_ex.body, e->u.isolate_ex.body_count, emit_res);
     }
 }
 
@@ -767,6 +779,17 @@ static void emit_all_user_and_result_types(FILE *o, const Program *prog, TypeCol
     emit_result_typedef(tc, &trb);
     emit_list_and_sys_results(o, tc);
     emit_slab_result_typedefs(tc);
+    for (uint32_t i = 0u; i < prog->struct_count; i++) {
+        if (prog->structs[i].wire_endian != WIRE_NONE) {
+            TypeRef wt = {"", NULL, NULL, {NULL}, 0u};
+            strncpy(wt.name, prog->structs[i].name, RAIN_IDENT_LEN_MAX - 1u);
+            TypeRef rw = {"Result", &wt, &ti, {NULL}, 0u};
+            TypeRef wv = {"WireView", &wt, NULL, {NULL}, 0u};
+            TypeRef rwv = {"Result", &wv, &ti, {NULL}, 0u};
+            emit_result_typedef(tc, &rw);
+            emit_result_typedef(tc, &rwv);
+        }
+    }
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         emit_result_typedef(tc, prog->fns[i].ret_type);
         for (uint32_t p = 0u; p < prog->fns[i].param_count; p++) {
@@ -820,6 +843,143 @@ static void emit_user_fwd_and_collect(FILE *o, const Program *prog, TypeCollecto
     }
 }
 
+static void emit_wire_endian_helpers(FILE *o) {
+    fprintf(o, "\nstatic inline uint16_t rain_rd_u16_le(const uint8_t *p) {\n");
+    fprintf(o, "    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8u));\n}\n");
+    fprintf(o, "static inline uint16_t rain_rd_u16_be(const uint8_t *p) {\n");
+    fprintf(o, "    return (uint16_t)(((uint16_t)p[0] << 8u) | (uint16_t)p[1]);\n}\n");
+    fprintf(o, "static inline uint32_t rain_rd_u32_le(const uint8_t *p) {\n");
+    fprintf(o, "    return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) |\n");
+    fprintf(o, "           ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);\n}\n");
+    fprintf(o, "static inline uint32_t rain_rd_u32_be(const uint8_t *p) {\n");
+    fprintf(o, "    return ((uint32_t)p[0] << 24u) | ((uint32_t)p[1] << 16u) |\n");
+    fprintf(o, "           ((uint32_t)p[2] << 8u) | (uint32_t)p[3];\n}\n");
+    fprintf(o, "static inline uint64_t rain_rd_u64_le(const uint8_t *p) {\n");
+    fprintf(o, "    return (uint64_t)rain_rd_u32_le(p) |\n");
+    fprintf(o, "           ((uint64_t)rain_rd_u32_le(p + 4u) << 32u);\n}\n");
+    fprintf(o, "static inline uint64_t rain_rd_u64_be(const uint8_t *p) {\n");
+    fprintf(o, "    return ((uint64_t)rain_rd_u32_be(p) << 32u) |\n");
+    fprintf(o, "           (uint64_t)rain_rd_u32_be(p + 4u);\n}\n");
+    fprintf(o, "static inline void rain_wr_u16_le(uint8_t *p, uint16_t v) {\n");
+    fprintf(o, "    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8u);\n}\n");
+    fprintf(o, "static inline void rain_wr_u16_be(uint8_t *p, uint16_t v) {\n");
+    fprintf(o, "    p[0] = (uint8_t)(v >> 8u); p[1] = (uint8_t)v;\n}\n");
+    fprintf(o, "static inline void rain_wr_u32_le(uint8_t *p, uint32_t v) {\n");
+    fprintf(o, "    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8u);\n");
+    fprintf(o, "    p[2] = (uint8_t)(v >> 16u); p[3] = (uint8_t)(v >> 24u);\n}\n");
+    fprintf(o, "static inline void rain_wr_u32_be(uint8_t *p, uint32_t v) {\n");
+    fprintf(o, "    p[0] = (uint8_t)(v >> 24u); p[1] = (uint8_t)(v >> 16u);\n");
+    fprintf(o, "    p[2] = (uint8_t)(v >> 8u); p[3] = (uint8_t)v;\n}\n");
+    fprintf(o, "static inline void rain_wr_u64_le(uint8_t *p, uint64_t v) {\n");
+    fprintf(o, "    rain_wr_u32_le(p, (uint32_t)v);\n");
+    fprintf(o, "    rain_wr_u32_le(p + 4u, (uint32_t)(v >> 32u));\n}\n");
+    fprintf(o, "static inline void rain_wr_u64_be(uint8_t *p, uint64_t v) {\n");
+    fprintf(o, "    rain_wr_u32_be(p, (uint32_t)(v >> 32u));\n");
+    fprintf(o, "    rain_wr_u32_be(p + 4u, (uint32_t)v);\n}\n");
+}
+
+static uint32_t wire_field_bytes(const Program *prog, const TypeRef *ft) {
+    StorageWidth sw = storage_width_by_name(ft->name);
+    if (sw != SW_NONE) { return storage_width_bytes(sw); }
+    return wire_struct_byte_size(prog, find_struct_def(prog, ft->name), 0u);
+}
+
+static void emit_wire_enc_dec(FILE *o, const Program *prog, const StructDef *sd) {
+    const char *nm = sd->name;
+    const char *es = sd->wire_endian == WIRE_BE ? "be" : "le";
+    fprintf(o, "\nstatic inline void rain_wire_enc_%s(uint8_t *dst, Rain_%s v) {\n", nm, nm);
+    uint32_t off = 0u;
+    for (uint32_t i = 0u; i < sd->field_count; i++) {
+        const FieldDef *fd = &sd->fields[i];
+        StorageWidth sw = storage_width_by_name(fd->type_ref->name);
+        if (sw == SW_U8 || sw == SW_I8) {
+            fprintf(o, "    dst[%uu] = (uint8_t)v.%s;\n", off, fd->name);
+        } else if (sw == SW_U16 || sw == SW_I16) {
+            fprintf(o, "    rain_wr_u16_%s(dst + %uu, (uint16_t)v.%s);\n", es, off, fd->name);
+        } else if (sw == SW_U32 || sw == SW_I32) {
+            fprintf(o, "    rain_wr_u32_%s(dst + %uu, (uint32_t)v.%s);\n", es, off, fd->name);
+        } else if (sw == SW_I64) {
+            fprintf(o, "    rain_wr_u64_%s(dst + %uu, (uint64_t)v.%s);\n", es, off, fd->name);
+        } else {
+            fprintf(o, "    rain_wire_enc_%s(dst + %uu, v.%s);\n",
+                    fd->type_ref->name, off, fd->name);
+        }
+        off += wire_field_bytes(prog, fd->type_ref);
+    }
+    fprintf(o, "}\nstatic inline Rain_%s rain_wire_dec_raw_%s(const uint8_t *src) {\n", nm, nm);
+    fprintf(o, "    Rain_%s v; memset(&v, 0, sizeof(v));\n", nm);
+    off = 0u;
+    for (uint32_t i = 0u; i < sd->field_count; i++) {
+        const FieldDef *fd = &sd->fields[i];
+        StorageWidth sw = storage_width_by_name(fd->type_ref->name);
+        if (sw == SW_U8) { fprintf(o, "    v.%s = src[%uu];\n", fd->name, off); }
+        else if (sw == SW_I8) { fprintf(o, "    v.%s = (int8_t)src[%uu];\n", fd->name, off); }
+        else if (sw == SW_U16) {
+            fprintf(o, "    v.%s = rain_rd_u16_%s(src + %uu);\n", fd->name, es, off);
+        } else if (sw == SW_I16) {
+            fprintf(o, "    v.%s = (int16_t)rain_rd_u16_%s(src + %uu);\n", fd->name, es, off);
+        } else if (sw == SW_U32) {
+            fprintf(o, "    v.%s = rain_rd_u32_%s(src + %uu);\n", fd->name, es, off);
+        } else if (sw == SW_I32) {
+            fprintf(o, "    v.%s = (int32_t)rain_rd_u32_%s(src + %uu);\n", fd->name, es, off);
+        } else if (sw == SW_I64) {
+            fprintf(o, "    v.%s = (int64_t)rain_rd_u64_%s(src + %uu);\n", fd->name, es, off);
+        } else {
+            fprintf(o, "    v.%s = rain_wire_dec_raw_%s(src + %uu);\n",
+                    fd->name, fd->type_ref->name, off);
+        }
+        off += wire_field_bytes(prog, fd->type_ref);
+    }
+    fprintf(o, "    return v;\n}\n");
+}
+
+static void emit_wire_struct_ops_one(FILE *o, const Program *prog, const StructDef *sd) {
+    const char *nm = sd->name;
+    uint32_t total = wire_struct_byte_size(prog, sd, 0u);
+    emit_wire_enc_dec(o, prog, sd);
+    fprintf(o, "static inline RainRes_%s_Int rain_wire_decode_%s(Rain_Slice s) {\n", nm, nm);
+    fprintf(o, "    if (s.len < %uu) return (RainRes_%s_Int){ .is_ok = false, .err = 1 };\n",
+            total, nm);
+    fprintf(o, "    return (RainRes_%s_Int){ .is_ok = true, .ok = rain_wire_dec_raw_%s(s.ptr) };\n"
+               "}\n", nm, nm);
+    fprintf(o, "static inline RainRes_WireView_%s_Int rain_wire_view_checked_%s(Rain_Slice s) {\n",
+            nm, nm);
+    fprintf(o, "    if (s.len < %uu)\n        return (RainRes_WireView_%s_Int)"
+               "{ .is_ok = false, .err = 1 };\n", total, nm);
+    fprintf(o, "    return (RainRes_WireView_%s_Int){ .is_ok = true, .ok = { .ptr = s.ptr } };\n"
+               "}\n", nm);
+    fprintf(o, "static inline RainRes_Unit_Int rain_wire_append_%s("
+               "Rain_ByteBuf *b, Rain_%s v) {\n", nm, nm);
+    fprintf(o, "    if (!rain_buf_grow(b, %uu))\n        return (RainRes_Unit_Int)"
+               "{ .is_ok = false, .err = 2 };\n", total);
+    fprintf(o, "    rain_wire_enc_%s(b->data + b->len, v); b->len += %uu;\n", nm, total);
+    fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
+    fprintf(o, "static inline RainRes_Bytes_Int rain_wire_to_bytes_%s(Rain_%s v) {\n", nm, nm);
+    fprintf(o, "    if (%uu > 1024u) return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 };\n",
+            total);
+    fprintf(o, "    Rain_Bytes b; memset(&b, 0, sizeof(b));\n");
+    fprintf(o, "    rain_wire_enc_%s(b.data, v); b.len = %uu;\n", nm, total);
+    fprintf(o, "    return (RainRes_Bytes_Int){ .is_ok = true, .ok = b };\n}\n");
+}
+
+static void emit_all_wire_ops(FILE *o, const Program *prog, bool done[], uint32_t idx, uint32_t d) {
+    if (done[idx] || d >= 16u) { return; }
+    const StructDef *sd = &prog->structs[idx];
+    if (sd->wire_endian == WIRE_NONE) { return; }
+    done[idx] = true;
+    for (uint32_t f = 0u; f < sd->field_count; f++) {
+        const TypeRef *ft = sd->fields[f].type_ref;
+        if (!is_storage_width_type(ft)) {
+            for (uint32_t j = 0u; j < prog->struct_count; j++) {
+                if (strcmp(prog->structs[j].name, ft->name) == 0) {
+                    emit_all_wire_ops(o, prog, done, j, d + 1u);
+                }
+            }
+        }
+    }
+    emit_wire_struct_ops_one(o, prog, sd);
+}
+
 void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     assert(o != NULL);
     assert(prog != NULL);
@@ -834,6 +994,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     emit_sim_runtime(o);
     fprintf(o, "typedef struct { uint8_t data[1024]; uint32_t len; } Rain_Bytes;\n");
     fprintf(o, "typedef struct { const uint8_t *ptr; uint32_t len; } Rain_Slice;\n");
+    fprintf(o, "typedef struct { const uint8_t *ptr; } Rain_WireView;\n");
     fprintf(o, "typedef struct { uint8_t *data; uint32_t len; uint32_t cap; } Rain_ByteBuf;\n");
     fprintf(o, "typedef struct { int fd; uint16_t port; } Rain_TcpListener;\n");
     fprintf(o, "typedef struct { int fd; } Rain_TcpStream;\n\n");
@@ -847,8 +1008,14 @@ void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     emit_all_user_and_result_types(o, prog, &tc);
     emit_math_runtime(o);
     emit_bytes_runtime(o);
+    emit_wire_endian_helpers(o);
     emit_cap_runtime(o);
     emit_sys_runtime(o);
+    bool wire_done[RAIN_DECL_COUNT_MAX];
+    memset(wire_done, 0, sizeof(wire_done));
+    for (uint32_t i = 0u; i < prog->struct_count; i++) {
+        emit_all_wire_ops(o, prog, wire_done, i, 0u);
+    }
     for (uint32_t i = 0u; i < tc.arena_count; i++) {
         emit_arena_ops_for(o, tc.arenas[i]);
     }
@@ -924,7 +1091,15 @@ static void emit_iface_enums_consts(FILE *o, const Program *prog) {
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
         const EnumDef *ed = &prog->enums[i];
         if (!ed->is_pub || strcmp(ed->origin_module, prog->module_name) != 0) { continue; }
-        fprintf(o, "pub enum %s {\n", ed->name);
+        fprintf(o, "pub enum %s", ed->name);
+        if (ed->type_param_count > 0u) {
+            fprintf(o, "[");
+            for (uint32_t t = 0u; t < ed->type_param_count; t++) {
+                fprintf(o, "%s%s", t == 0u ? "" : ", ", ed->type_params[t]);
+            }
+            fprintf(o, "]");
+        }
+        fprintf(o, " {\n");
         for (uint32_t v = 0u; v < ed->variant_count; v++) {
             fprintf(o, "    %s", ed->variants[v].name);
             if (ed->variants[v].field_count > 0u) {
@@ -981,14 +1156,20 @@ bool emit_iface(const Program *prog, const char *out_path, DiagList *dl) {
         if (!sd->is_pub || strcmp(sd->origin_module, prog->module_name) != 0) {
             continue;
         }
-        const char *k = (sd->kind == SK_VALUE) ? "value "
+        const char *k = (sd->wire_endian == WIRE_LE) ? "wire(le) "
+                      : (sd->wire_endian == WIRE_BE) ? "wire(be) "
+                      : (sd->kind == SK_VALUE) ? "value "
                       : (sd->kind == SK_LINEAR) ? "linear "
                       : (sd->kind == SK_ARENA) ? "arena " : "";
         fprintf(o, "pub %sstruct %s", k, sd->name);
-        if (sd->region_param_count > 0u) {
+        if (sd->type_param_count > 0u || sd->region_param_count > 0u) {
             fprintf(o, "[");
+            uint32_t emitted = 0u;
+            for (uint32_t t = 0u; t < sd->type_param_count; t++) {
+                fprintf(o, "%s%s", emitted++ == 0u ? "" : ", ", sd->type_params[t]);
+            }
             for (uint32_t r = 0u; r < sd->region_param_count; r++) {
-                fprintf(o, "%s%s", r == 0u ? "" : ", ", sd->region_params[r]);
+                fprintf(o, "%s%s", emitted++ == 0u ? "" : ", ", sd->region_params[r]);
             }
             fprintf(o, "]");
         }

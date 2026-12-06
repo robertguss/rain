@@ -20,9 +20,11 @@ enum {
     RAIN_MATCH_ARM_MAX = 64,
     RAIN_CONST_COUNT_MAX = 128,
     RAIN_REGION_PARAM_MAX = 8,
+    RAIN_TYPE_PARAM_MAX = 8,
     RAIN_IMPORT_COUNT_MAX = 32,
     RAIN_TEST_COUNT_MAX = 64,
-    RAIN_DECL_COUNT_MAX = 512,
+    RAIN_DECL_COUNT_MAX = 1024,
+    RAIN_MONO_LIMIT = 256,
     RAIN_BLOCK_STMT_MAX = 512,
     RAIN_MANAGED_COUNT_MAX = 128,
     RAIN_RESULT_TYPE_MAX = 128,
@@ -82,6 +84,7 @@ typedef enum {
     TK_COWN,
     TK_RETRY,
     TK_YIELD,
+    TK_ISOLATE,
     TK_HANDLE,
     TK_SCOPE,
     TK_SPAWN,
@@ -136,7 +139,8 @@ typedef enum {
     TK_TILDE,
     TK_PLUS_WRAP,
     TK_MINUS_WRAP,
-    TK_STAR_WRAP
+    TK_STAR_WRAP,
+    TK_DOTDOT
 } TokKind;
 
 typedef struct {
@@ -154,6 +158,23 @@ typedef enum {
     SK_LINEAR,
     SK_ARENA
 } StructKind;
+
+typedef enum {
+    WIRE_NONE = 0,
+    WIRE_LE,
+    WIRE_BE
+} WireEndian;
+
+typedef enum {
+    SW_NONE = 0,
+    SW_U8,
+    SW_U16,
+    SW_U32,
+    SW_I8,
+    SW_I16,
+    SW_I32,
+    SW_I64
+} StorageWidth;
 
 typedef enum {
     MODE_TAKE = 0,
@@ -186,8 +207,14 @@ typedef struct {
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     char origin_module[RAIN_IDENT_LEN_MAX];
+    char gen_base[RAIN_IDENT_LEN_MAX];
+    TypeRef *gen_args[RAIN_TYPE_PARAM_MAX];
+    uint32_t gen_arg_count;
     bool is_pub;
     StructKind kind;
+    WireEndian wire_endian;
+    char type_params[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t type_param_count;
     char region_params[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t region_param_count;
     FieldDef *fields;
@@ -213,7 +240,12 @@ typedef struct {
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     char origin_module[RAIN_IDENT_LEN_MAX];
+    char gen_base[RAIN_IDENT_LEN_MAX];
+    TypeRef *gen_args[RAIN_TYPE_PARAM_MAX];
+    uint32_t gen_arg_count;
     bool is_pub;
+    char type_params[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t type_param_count;
     VariantDef *variants;
     uint32_t variant_count;
     uint32_t line;
@@ -243,6 +275,7 @@ typedef enum {
     EX_VAR,
     EX_FIELD,
     EX_INDEX,
+    EX_SUBSLICE,
     EX_UNARY,
     EX_BINARY,
     EX_CALL,
@@ -251,7 +284,8 @@ typedef enum {
     EX_TRY,
     EX_OK,
     EX_ERR,
-    EX_WHEN
+    EX_WHEN,
+    EX_ISOLATE
 } ExprKind;
 
 typedef struct {
@@ -282,6 +316,7 @@ struct Expr {
     uint32_t line;
     uint32_t col;
     TypeRef *resolved_type;
+    TypeRef *type_arg_ref;
     bool is_const_ref;
     union {
         int64_t int_value;
@@ -301,6 +336,11 @@ struct Expr {
             Expr *index;
         } index_expr;
         struct {
+            Expr *base;
+            Expr *start;
+            Expr *end;
+        } subslice;
+        struct {
             TokKind op;
             Expr *operand;
             bool neg_proved_safe;
@@ -319,11 +359,15 @@ struct Expr {
         } call;
         struct {
             char struct_name[RAIN_IDENT_LEN_MAX];
+            TypeRef *type_args[RAIN_TYPE_PARAM_MAX];
+            uint32_t type_arg_count;
             FieldInit *inits;
             uint32_t init_count;
         } slit;
         struct {
             char enum_name[RAIN_IDENT_LEN_MAX];
+            TypeRef *type_args[RAIN_TYPE_PARAM_MAX];
+            uint32_t type_arg_count;
             char variant_name[RAIN_IDENT_LEN_MAX];
             Expr *args[RAIN_VARIANT_ARG_MAX];
             uint32_t arg_count;
@@ -337,6 +381,10 @@ struct Expr {
             uint32_t arm_count;
             bool has_retry;
         } when_ex;
+        struct {
+            Stmt **body;
+            uint32_t body_count;
+        } isolate_ex;
     } u;
 };
 
@@ -417,11 +465,14 @@ struct Stmt {
         struct {
             bool is_mut;
             char name[RAIN_IDENT_LEN_MAX];
+            TypeRef *annot_type;
             Expr *init;
             TypeRef *inferred_type;
         } let_st;
         struct {
             char struct_name[RAIN_IDENT_LEN_MAX];
+            TypeRef *type_args[RAIN_TYPE_PARAM_MAX];
+            uint32_t type_arg_count;
             FieldBind *binds;
             uint32_t bind_count;
             Expr *init;
@@ -524,6 +575,8 @@ typedef struct {
     char origin_module[RAIN_IDENT_LEN_MAX];
     bool is_pub;
     bool is_extern;
+    char type_params[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t type_param_count;
     char region_params[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t region_param_count;
     ParamDef *params;
@@ -588,6 +641,16 @@ void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
               const char *msg, const char *hint);
 void diag_print_json(const DiagList *dl, const char *path);
 void diag_print_text(const DiagList *dl, const char *path);
+
+StorageWidth storage_width_by_name(const char *name);
+bool is_storage_width_type(const TypeRef *ty);
+uint32_t storage_width_bytes(StorageWidth w);
+const char *storage_width_c_type(StorageWidth w);
+void storage_width_bounds(StorageWidth w, int64_t *out_lo, int64_t *out_hi);
+uint32_t wire_struct_byte_size(const Program *prog, const StructDef *sd, uint32_t depth);
+bool wire_field_offset(const Program *prog, const StructDef *sd, const char *fname,
+                       uint32_t *out_off, const FieldDef **out_fd);
+void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl);
 
 const StructDef *find_struct_def(const Program *prog, const char *name);
 const EnumDef *find_enum_def(const Program *prog, const char *name);

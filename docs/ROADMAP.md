@@ -81,7 +81,7 @@ Backed by [`docs/research/05-v02-architecture-review.md`](research/05-v02-archit
 ---
 
 ## Phase 7 — Rain v0.3: Generics, Zero-Copy Wire Structs, VOPR Simulation & Fault Containment *(In Progress)*
-- [ ] **v0.3a — Monomorphized Generics, Growable Containers, Wuffs Subslices & Storage-Width / `wire(le/be)` Structs:**
+- [x] **v0.3a — Monomorphized Generics, Growable Containers, Wuffs Subslices & Storage-Width / `wire(le/be)` Structs:**
   - Monomorphized generic `struct Name[T]`, `enum Name[T]`, and `fn name[T]` (mixing type params `T` and region params `r` in `[...]`, plus optional `let x: Type = ...` / `var x: Type = ...` annotations and `Option(Int).None` / `Pair(Int, Bool) { ... }` explicit instantiation).
   - Auto-growing linear `List(T)` and `ByteBuf` (geometric 2x growth with bounded cap and simulated `oom` fault injection, plus `list_cap`/`list_clear`/`buf_cap`/`buf_clear`).
   - Wuffs-proved zero-bounds-check subslicing `xs[a .. b]` on `Slice(r)`, `Bytes`, and `ByteBuf` (`R504`, propagating exact `b - a` length facts and borrow regions).

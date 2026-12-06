@@ -123,6 +123,31 @@ static TypeRef *parse_type(Parser *p) {
 
 static Expr *parse_expr(Parser *p, bool allow_slit);
 
+static Expr *try_parse_compound_type_arg(Parser *p) {
+    if (peek(p, 0u).kind != TK_UPPER || peek(p, 1u).kind != TK_LPAREN) {
+        return NULL;
+    }
+    uint32_t saved_pos = p->pos;
+    uint32_t saved_dl = p->dl->count;
+    bool saved_fail = p->failed;
+    Token ut = peek(p, 0u);
+    TypeRef *tr = parse_type(p);
+    TokKind after = peek(p, 0u).kind;
+    if (!p->failed && (after == TK_COMMA || after == TK_RPAREN)) {
+        Expr *te = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+        te->kind = EX_TYPE_ARG;
+        te->line = ut.line;
+        te->col = ut.col;
+        copy_ident(te->u.type_arg_name, ut);
+        te->type_arg_ref = tr;
+        return te;
+    }
+    p->pos = saved_pos;
+    p->dl->count = saved_dl;
+    p->failed = saved_fail;
+    return NULL;
+}
+
 static CallArg *parse_call_args(Parser *p, uint32_t *out_count) {
     assert(p != NULL);
     assert(out_count != NULL);
@@ -153,7 +178,8 @@ static CallArg *parse_call_args(Parser *p, uint32_t *out_count) {
                 arg.mode = MODE_TAKE;
                 arg.has_explicit_mode = true;
             }
-            arg.expr = parse_expr(p, true);
+            Expr *ct = arg.has_explicit_mode ? NULL : try_parse_compound_type_arg(p);
+            arg.expr = ct != NULL ? ct : parse_expr(p, true);
             buf[count] = arg;
             count += 1u;
         } while (match_tok(p, TK_COMMA) && !p->failed);
@@ -206,38 +232,84 @@ static Expr *parse_struct_lit(Parser *p, Token struct_tok) {
     return expr;
 }
 
+static uint32_t parse_type_arg_list(Parser *p, TypeRef *out[RAIN_TYPE_PARAM_MAX]) {
+    uint32_t count = 0u;
+    do {
+        if (count >= RAIN_TYPE_PARAM_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "too many type arguments", "keep type arguments <= 8");
+            p->failed = true;
+            break;
+        }
+        out[count++] = parse_type(p);
+    } while (match_tok(p, TK_COMMA) && !p->failed);
+    (void)expect_tok(p, TK_RPAREN, "')'");
+    return count;
+}
+
+static Expr *parse_enum_lit_tail(Parser *p, Token etok, TypeRef *targs[RAIN_TYPE_PARAM_MAX],
+                                 uint32_t tcnt) {
+    Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    expr->kind = EX_ENUM_LIT;
+    expr->line = etok.line;
+    expr->col = etok.col;
+    copy_ident(expr->u.elit.enum_name, etok);
+    expr->u.elit.type_arg_count = tcnt;
+    for (uint32_t i = 0u; i < tcnt; i++) { expr->u.elit.type_args[i] = targs[i]; }
+    Token vtok = expect_tok(p, TK_UPPER, "variant name");
+    copy_ident(expr->u.elit.variant_name, vtok);
+    if (match_tok(p, TK_LPAREN)) {
+        uint32_t cnt = 0u;
+        while (peek(p, 0u).kind != TK_RPAREN && peek(p, 0u).kind != TK_EOF && !p->failed) {
+            if (cnt >= RAIN_VARIANT_ARG_MAX) {
+                diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                         "too many enum variant arguments", "at most 4 fields per variant");
+                p->failed = true;
+                break;
+            }
+            expr->u.elit.args[cnt++] = parse_expr(p, true);
+            if (!match_tok(p, TK_COMMA)) { break; }
+        }
+        expr->u.elit.arg_count = cnt;
+        (void)expect_tok(p, TK_RPAREN, "')'");
+    }
+    return expr;
+}
+
 static Expr *parse_upper_primary(Parser *p, Token tok, bool allow_slit) {
     if (allow_slit && peek(p, 1u).kind == TK_LBRACE) {
         (void)advance_tok(p);
         return parse_struct_lit(p, tok);
     }
-    Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
-    expr->line = tok.line;
-    expr->col = tok.col;
+    if (peek(p, 1u).kind == TK_LPAREN) {
+        (void)advance_tok(p);
+        (void)advance_tok(p);
+        TypeRef *targs[RAIN_TYPE_PARAM_MAX];
+        uint32_t tcnt = parse_type_arg_list(p, targs);
+        if (allow_slit && peek(p, 0u).kind == TK_LBRACE) {
+            Expr *se = parse_struct_lit(p, tok);
+            se->u.slit.type_arg_count = tcnt;
+            for (uint32_t i = 0u; i < tcnt; i++) { se->u.slit.type_args[i] = targs[i]; }
+            return se;
+        }
+        if (match_tok(p, TK_DOT)) {
+            return parse_enum_lit_tail(p, tok, targs, tcnt);
+        }
+        diag_add(p->dl, "R002", peek(p, 0u).line, peek(p, 0u).col,
+                 "expected '{' or '.Variant' after generic type arguments",
+                 "write Type(Args) { ... } or Enum(Args).Variant");
+        p->failed = true;
+        return (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    }
     if (peek(p, 1u).kind == TK_DOT && peek(p, 2u).kind == TK_UPPER) {
         (void)advance_tok(p);
         (void)advance_tok(p);
-        Token vtok = advance_tok(p);
-        expr->kind = EX_ENUM_LIT;
-        copy_ident(expr->u.elit.enum_name, tok);
-        copy_ident(expr->u.elit.variant_name, vtok);
-        if (match_tok(p, TK_LPAREN)) {
-            uint32_t cnt = 0u;
-            while (peek(p, 0u).kind != TK_RPAREN && peek(p, 0u).kind != TK_EOF && !p->failed) {
-                if (cnt >= RAIN_VARIANT_ARG_MAX) {
-                    diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
-                             "too many enum variant arguments", "at most 4 fields per variant");
-                    p->failed = true;
-                    break;
-                }
-                expr->u.elit.args[cnt++] = parse_expr(p, true);
-                if (!match_tok(p, TK_COMMA)) { break; }
-            }
-            expr->u.elit.arg_count = cnt;
-            (void)expect_tok(p, TK_RPAREN, "')'");
-        }
-        return expr;
+        TypeRef *none_args[RAIN_TYPE_PARAM_MAX];
+        return parse_enum_lit_tail(p, tok, none_args, 0u);
     }
+    Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    expr->line = tok.line;
+    expr->col = tok.col;
     if (peek(p, 1u).kind == TK_DOT && peek(p, 2u).kind == TK_LOWER &&
         peek(p, 3u).kind == TK_LPAREN) {
         (void)advance_tok(p);
@@ -338,14 +410,27 @@ static Expr *parse_postfix(Parser *p, bool allow_slit) {
         } else if (peek(p, 0u).kind == TK_LBRACKET) {
             Token lb = advance_tok(p);
             Expr *idx = parse_expr(p, true);
-            (void)expect_tok(p, TK_RBRACKET, "']'");
-            Expr *node = (Expr *)arena_alloc(p->arena, sizeof(Expr));
-            node->kind = EX_INDEX;
-            node->line = lb.line;
-            node->col = lb.col;
-            node->u.index_expr.base = expr;
-            node->u.index_expr.index = idx;
-            expr = node;
+            if (match_tok(p, TK_DOTDOT)) {
+                Expr *end_ex = parse_expr(p, true);
+                (void)expect_tok(p, TK_RBRACKET, "']'");
+                Expr *node = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+                node->kind = EX_SUBSLICE;
+                node->line = lb.line;
+                node->col = lb.col;
+                node->u.subslice.base = expr;
+                node->u.subslice.start = idx;
+                node->u.subslice.end = end_ex;
+                expr = node;
+            } else {
+                (void)expect_tok(p, TK_RBRACKET, "']'");
+                Expr *node = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+                node->kind = EX_INDEX;
+                node->line = lb.line;
+                node->col = lb.col;
+                node->u.index_expr.base = expr;
+                node->u.index_expr.index = idx;
+                expr = node;
+            }
         } else {
             break;
         }
@@ -498,6 +583,11 @@ static Stmt *parse_stmt(Parser *p);
 
 static Stmt *parse_unpack_stmt(Parser *p, Stmt *st) {
     Token struct_tok = advance_tok(p);
+    TypeRef *targs[RAIN_TYPE_PARAM_MAX];
+    uint32_t tcnt = 0u;
+    if (match_tok(p, TK_LPAREN)) {
+        tcnt = parse_type_arg_list(p, targs);
+    }
     (void)expect_tok(p, TK_LBRACE, "'{'");
     FieldBind buf[RAIN_FIELD_COUNT_MAX];
     uint32_t count = 0u;
@@ -528,6 +618,8 @@ static Stmt *parse_unpack_stmt(Parser *p, Stmt *st) {
     (void)expect_tok(p, TK_EQ, "'='");
     st->kind = ST_UNPACK;
     copy_ident(st->u.unpack_st.struct_name, struct_tok);
+    st->u.unpack_st.type_arg_count = tcnt;
+    for (uint32_t i = 0u; i < tcnt; i++) { st->u.unpack_st.type_args[i] = targs[i]; }
     st->u.unpack_st.bind_count = count;
     if (count > 0u) {
         FieldBind *binds = (FieldBind *)arena_alloc(p->arena, sizeof(FieldBind) * (size_t)count);
@@ -649,6 +741,15 @@ static Expr *parse_rhs_expr(Parser *p) {
         e->line = wtok.line;
         e->col = wtok.col;
         parse_when_arms(p, &e->u.when_ex.arms, &e->u.when_ex.arm_count);
+        return e;
+    }
+    if (peek(p, 0u).kind == TK_ISOLATE) {
+        Token itok = advance_tok(p);
+        Expr *e = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+        e->kind = EX_ISOLATE;
+        e->line = itok.line;
+        e->col = itok.col;
+        e->u.isolate_ex.body = parse_block(p, &e->u.isolate_ex.body_count);
         return e;
     }
     return parse_expr(p, true);
@@ -873,10 +974,15 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
             return parse_unpack_stmt(p, st);
         }
         Token name = expect_tok(p, TK_LOWER, "variable name");
+        TypeRef *annot = NULL;
+        if (match_tok(p, TK_COLON)) {
+            annot = parse_type(p);
+        }
         (void)expect_tok(p, TK_EQ, "'='");
         st->kind = ST_LET;
         st->u.let_st.is_mut = (tok.kind == TK_VAR);
         copy_ident(st->u.let_st.name, name);
+        st->u.let_st.annot_type = annot;
         st->u.let_st.init = parse_rhs_expr(p);
         return st;
     }
@@ -884,7 +990,7 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
         (void)advance_tok(p);
         (void)expect_tok(p, TK_EQ, "'='");
         st->kind = ST_DISCARD;
-        st->u.discard_st.value = parse_expr(p, true);
+        st->u.discard_st.value = parse_rhs_expr(p);
         return st;
     }
     if (tok.kind == TK_RETURN) {
@@ -1006,26 +1112,79 @@ static Stmt **parse_block(Parser *p, uint32_t *out_count) {
     return stmts;
 }
 
-static uint32_t parse_opt_region_params(Parser *p,
-                                        char out[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX]) {
+static void parse_opt_generic_params(Parser *p,
+                                     char out_types[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX],
+                                     uint32_t *out_type_count,
+                                     char out_regs[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX],
+                                     uint32_t *out_reg_count) {
     assert(p != NULL);
-    uint32_t count = 0u;
+    uint32_t tc = 0u;
+    uint32_t rc = 0u;
     if (!match_tok(p, TK_LBRACKET)) {
-        return 0u;
+        if (out_type_count != NULL) { *out_type_count = 0u; }
+        if (out_reg_count != NULL) { *out_reg_count = 0u; }
+        return;
     }
     do {
-        if (count >= RAIN_REGION_PARAM_MAX) {
-            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
-                     "too many region parameters", "reduce region parameter count");
-            p->failed = true;
-            break;
+        Token tok = peek(p, 0u);
+        if (tok.kind == TK_UPPER) {
+            (void)advance_tok(p);
+            if (out_types == NULL || tc >= RAIN_TYPE_PARAM_MAX) {
+                diag_add(p->dl, "R003", tok.line, tok.col,
+                         "too many type parameters", "keep type parameters <= 8");
+                p->failed = true;
+                break;
+            }
+            copy_ident(out_types[tc++], tok);
+        } else {
+            Token reg_tok = expect_tok(p, TK_LOWER, "type or region parameter");
+            if (out_regs == NULL) {
+                diag_add(p->dl, "R303", reg_tok.line, reg_tok.col,
+                         "region parameters are not allowed on enums",
+                         "use uppercase type parameters [T] on enums");
+                p->failed = true;
+                break;
+            }
+            if (rc >= RAIN_REGION_PARAM_MAX) {
+                diag_add(p->dl, "R003", reg_tok.line, reg_tok.col,
+                         "too many region parameters", "reduce region parameter count");
+                p->failed = true;
+                break;
+            }
+            copy_ident(out_regs[rc++], reg_tok);
         }
-        Token reg_tok = expect_tok(p, TK_LOWER, "region parameter");
-        copy_ident(out[count], reg_tok);
-        count += 1u;
     } while (match_tok(p, TK_COMMA) && !p->failed);
     (void)expect_tok(p, TK_RBRACKET, "']'");
-    return count;
+    if (out_type_count != NULL) { *out_type_count = tc; }
+    if (out_reg_count != NULL) { *out_reg_count = rc; }
+}
+
+static void parse_struct_modifier(Parser *p, StructDef *sd) {
+    if (match_tok(p, TK_VALUE)) { sd->kind = SK_VALUE; return; }
+    if (match_tok(p, TK_LINEAR)) { sd->kind = SK_LINEAR; return; }
+    if (match_tok(p, TK_ARENA)) { sd->kind = SK_ARENA; return; }
+    if (peek(p, 0u).kind != TK_LOWER) { return; }
+    Token wt = advance_tok(p);
+    char wname[RAIN_IDENT_LEN_MAX];
+    copy_ident(wname, wt);
+    if (strcmp(wname, "wire") != 0) {
+        diag_add(p->dl, "R002", wt.line, wt.col, "unknown struct modifier",
+                 "use value, linear, arena, wire(le), or wire(be)");
+        p->failed = true;
+        return;
+    }
+    (void)expect_tok(p, TK_LPAREN, "'('");
+    Token et = expect_tok(p, TK_LOWER, "'le' or 'be'");
+    char ename[RAIN_IDENT_LEN_MAX];
+    copy_ident(ename, et);
+    (void)expect_tok(p, TK_RPAREN, "')'");
+    if (strcmp(ename, "le") == 0) { sd->wire_endian = WIRE_LE; sd->kind = SK_VALUE; }
+    else if (strcmp(ename, "be") == 0) { sd->wire_endian = WIRE_BE; sd->kind = SK_VALUE; }
+    else {
+        diag_add(p->dl, "R002", et.line, et.col, "expected 'le' or 'be' endianness in wire(...)",
+                 "write wire(le) struct or wire(be) struct");
+        p->failed = true;
+    }
 }
 
 static StructDef parse_struct_decl(Parser *p, bool is_pub, const char *mod_name) {
@@ -1033,14 +1192,13 @@ static StructDef parse_struct_decl(Parser *p, bool is_pub, const char *mod_name)
     memset(&sd, 0, sizeof(sd));
     sd.is_pub = is_pub;
     strncpy(sd.origin_module, mod_name, RAIN_IDENT_LEN_MAX - 1u);
-    if (match_tok(p, TK_VALUE)) { sd.kind = SK_VALUE; }
-    else if (match_tok(p, TK_LINEAR)) { sd.kind = SK_LINEAR; }
-    else if (match_tok(p, TK_ARENA)) { sd.kind = SK_ARENA; }
+    parse_struct_modifier(p, &sd);
     (void)expect_tok(p, TK_STRUCT, "'struct'");
     Token sn = expect_tok(p, TK_UPPER, "struct name");
     copy_ident(sd.name, sn);
     sd.line = sn.line;
-    sd.region_param_count = parse_opt_region_params(p, sd.region_params);
+    parse_opt_generic_params(p, sd.type_params, &sd.type_param_count,
+                             sd.region_params, &sd.region_param_count);
     (void)expect_tok(p, TK_LBRACE, "'{'");
     FieldDef buf[RAIN_FIELD_COUNT_MAX];
     uint32_t count = 0u;
@@ -1128,7 +1286,8 @@ static FnDef parse_fn_decl(Parser *p, bool is_pub, const char *mod_name) {
     Token fn_tok = expect_tok(p, TK_LOWER, "function name");
     copy_ident(fd.name, fn_tok);
     fd.line = fn_tok.line;
-    fd.region_param_count = parse_opt_region_params(p, fd.region_params);
+    parse_opt_generic_params(p, fd.type_params, &fd.type_param_count,
+                             fd.region_params, &fd.region_param_count);
     (void)expect_tok(p, TK_LPAREN, "'('");
     fd.params = parse_fn_params(p, &fd.param_count);
     (void)expect_tok(p, TK_RPAREN, "')'");
@@ -1168,6 +1327,7 @@ static EnumDef parse_enum_decl(Parser *p, bool is_pub, const char *mod_name) {
     Token en = expect_tok(p, TK_UPPER, "enum name");
     copy_ident(ed.name, en);
     ed.line = en.line;
+    parse_opt_generic_params(p, ed.type_params, &ed.type_param_count, NULL, NULL);
     (void)expect_tok(p, TK_LBRACE, "'{'");
     VariantDef buf[RAIN_VARIANT_COUNT_MAX];
     uint32_t cnt = 0u;
@@ -1238,7 +1398,8 @@ static void parse_decls(Parser *p, Program *prog) {
         bool is_pub = match_tok(p, TK_PUB);
         Token tok = peek(p, 0u);
         if (tok.kind == TK_VALUE || tok.kind == TK_LINEAR ||
-            tok.kind == TK_ARENA || tok.kind == TK_STRUCT) {
+            tok.kind == TK_ARENA || tok.kind == TK_STRUCT ||
+            (tok.kind == TK_LOWER && peek(p, 1u).kind == TK_LPAREN)) {
             if (prog->struct_count >= RAIN_DECL_COUNT_MAX) {
                 diag_add(p->dl, "R003", tok.line, tok.col, "too many structs", "split module");
                 break;

@@ -485,6 +485,7 @@ call_arg
     | KW_READ expr
     | KW_INOUT expr
     | KW_TAKE expr
+    | UPPER_IDENT '(' type_arg_list ')'
     ;
 
 opt_field_init_list

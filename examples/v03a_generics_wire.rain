@@ -1,0 +1,149 @@
+module V03aGenericsWire
+
+value struct Pixel {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+}
+
+wire(be) struct FrameTag {
+    magic: u16,
+    kind: u8,
+    flags: u8,
+}
+
+wire(be) struct RaftHeader {
+    tag: FrameTag,
+    term: i64,
+    sender: u32,
+    delta: i16,
+    offset: i32,
+}
+
+wire(le) struct LittleRec {
+    code: u16,
+    signed_val: i32,
+}
+
+value struct Pair[T, U] {
+    first: T,
+    second: U,
+}
+
+enum Option[T] {
+    None,
+    Some(T),
+}
+
+fn first_of[T, U](p: Pair(T, U)) -> T {
+    return p.first
+}
+
+fn unwrap_opt[T](o: Option(T), fallback: T) -> T {
+    match o {
+        Option.Some(v) => {
+            return v
+        }
+        Option.None => {
+            return fallback
+        }
+    }
+}
+
+fn make_some[T](x: T) -> Option(T) {
+    return Option.Some(x)
+}
+
+fn count_matching_pairs(xs: read List(Pair(Int, Bool))) -> Int {
+    var i = 0
+    var acc = 0
+    while i < list_len(read xs) {
+        let p = xs[i]
+        if p.second {
+            acc = acc +% p.first
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+fn blend_pixel(p: Pixel, bump: Int) -> Pixel {
+    var out = p
+    let next_r = (out.r + (bump & 255)) & 255
+    out.r = next_r
+    let Pixel { r: rr, g: gg, b: bb, a: aa } = out
+    let avg = (rr + gg + bb) & 255
+    return Pixel { r: avg, g: gg, b: bb, a: aa }
+}
+
+fn parse_raft_at[r](pkt: Slice(r), off: Int) -> Int {
+    let hdr_sz = wire_size(RaftHeader)
+    if off >= 0 and off <= slice_len(pkt) - hdr_sz {
+        let seg = pkt[off .. off + hdr_sz]
+        let view = wire_view(RaftHeader, seg)
+        return view.tag.magic +% view.tag.kind +% view.term +% view.sender +% view.delta +% view.offset
+    }
+    return -1
+}
+
+fn run_demo() -> Result(Int, Int) {
+    let px = Pixel { r: 200, g: 100, b: 50, a: 255 }
+    let px2 = blend_pixel(px, 60)
+    let p1 = Pair { first: 42, second: true }
+    let p2 = Pair(Int, Bool) { first: 8, second: false }
+    let o_none: Option(Int) = Option(Int).None
+    let o_some = make_some(first_of(p1))
+    let opt_sum = unwrap_opt(o_none, 10) +% unwrap_opt(o_some, 0)
+    var pairs = try list_new(Pair(Int, Bool), 2)
+    defer list_free(take pairs)
+    var k = 0
+    while k < 20 {
+        _ = try list_push(inout pairs, Pair { first: k, second:(k & 1) == 0 })
+        k = k + 1
+    }
+    _ = try list_push(inout pairs, p2)
+    let pairs_sum = count_matching_pairs(read pairs)
+    var buf = try buf_new(4)
+    defer buf_free(take buf)
+    try buf_push_byte(inout buf, 9)
+    try buf_push_byte(inout buf, 8)
+    let hdr = RaftHeader { tag: FrameTag { magic: 21057, kind: 3, flags: 1 }, term: 1000000000000, sender: 7, delta: -42, offset: -1000, }
+    try wire_append(inout buf, hdr)
+    let full = buf[0 .. buf_len(read buf)]
+    let parsed = parse_raft_at(full, 2)
+    let le_rec = LittleRec { code: 4660, signed_val: -123456 }
+    let le_bytes = try wire_to_bytes(le_rec)
+    let le_sl = le_bytes[0 .. bytes_len(read le_bytes)]
+    let le_dec = try wire_decode(LittleRec, le_sl)
+    let le_chk = le_dec.code +% le_dec.signed_val
+    return ok(px2.r +% opt_sum +% pairs_sum +% parsed +% le_chk)
+}
+
+fn main() -> Int {
+    let r = run_demo()
+    let v = unwrap_or(r, -1)
+    print_int(v)
+    return 0
+}
+
+test "v03a generics growable wire subslice" {
+    let v = try run_demo()
+    expect_eq(wire_size(FrameTag), 4)
+    expect_eq(wire_size(RaftHeader), 22)
+    expect_eq(wire_size(LittleRec), 6)
+    var buf = try buf_new(2)
+    defer buf_free(take buf)
+    let le_rec = LittleRec { code: 258, signed_val: -1 }
+    try wire_append(inout buf, le_rec)
+    expect_eq(buf_len(read buf), 6)
+    expect(buf_cap(read buf) >= 6)
+    expect_eq(try buf_byte_at(read buf, 0), 2)
+    expect_eq(try buf_byte_at(read buf, 1), 1)
+    expect_eq(try buf_byte_at(read buf, 2), 255)
+    expect_eq(try buf_byte_at(read buf, 5), 255)
+    buf_clear(inout buf)
+    expect_eq(buf_len(read buf), 0)
+    expect(v != -1)
+    return ok(())
+}
