@@ -144,6 +144,19 @@ static TypeRef *check_expr_var(Checker *ck, Expr *e, Env *env, ParamMode expect_
                  bind->name, bind->moved_line);
         diag_add(ck->dl, "R206", e->line, e->col, msg, "pass with 'read'/'inout' instead");
     }
+    if (ck->when_depth > 0u && bind->scope_depth < ck->when_min_scope) {
+        bool bad_cap = bind->is_mut || !bind->is_free || bind->is_ptr_view ||
+                       bind->is_arena_handle ||
+                       type_extract_region(ck->prog, bind->type_ref, 0u) != NULL;
+        if (bad_cap) {
+            char msg[180];
+            snprintf(msg, sizeof(msg),
+                     "cannot capture mutable, non-Free, or region-borrowed '%s' in when",
+                     bind->name);
+            diag_add(ck->dl, "R601", e->line, e->col, msg,
+                     "wrap shared mutable state in Cown(T) or capture immutable Free values only");
+        }
+    }
     if (expect_mode == MODE_INOUT) {
         if (!bind->is_mut && !(bind->is_param && bind->param_mode == MODE_INOUT)) {
             char msg[160];
@@ -227,6 +240,10 @@ static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
                                     TypeRef *ret_ty, uint32_t effs) {
     TypeRef *it = check_expr(ck, e->u.wrap.inner, env, ret_ty, effs, MODE_TAKE);
     if (e->kind == EX_TRY) {
+        if (ck->when_depth > 0u) {
+            diag_add(ck->dl, "R605", e->line, e->col, "cannot use 'try' directly inside when block",
+                     "move fallible logic into a helper fn called from when");
+        }
         if (strcmp(it->name, "Result") != 0 || it->arg0 == NULL || it->arg1 == NULL) {
             diag_add(ck->dl, "R306", e->line, e->col, "'try' requires Result(T, E)",
                      "apply try only to Result expressions");
@@ -703,6 +720,58 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     return bret;
 }
 
+static void check_stmt_when(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                            uint32_t effs, uint32_t scope_depth) {
+    assert(st->u.when_st.cown_count > 0u);
+    assert(st->u.when_st.cown_count <= RAIN_WHEN_COWN_MAX);
+    Env wenv = *env;
+    for (uint32_t i = 0u; i < st->u.when_st.cown_count; i++) {
+        const char *cname = st->u.when_st.cowns[i];
+        for (uint32_t j = 0u; j < i; j++) {
+            if (strcmp(st->u.when_st.cowns[j], cname) == 0) {
+                char msg[180];
+                snprintf(msg, sizeof(msg), "duplicate cown '%s' in when clause", cname);
+                diag_add(ck->dl, "R603", st->line, st->col, msg,
+                         "list each distinct cown at most once in when(...)");
+            }
+        }
+        VarBind *cb = env_find(env, cname);
+        if (cb == NULL) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "unknown cown '%s' in when clause", cname);
+            diag_add(ck->dl, "R301", st->line, st->col, msg, "declare Cown variable before when");
+            continue;
+        }
+        if (cb->moved) {
+            diag_add(ck->dl, "R206", st->line, st->col, "use of moved cown in when",
+                     "ensure variable was not moved");
+        }
+        if (strcmp(cb->type_ref->name, "Cown") != 0 || cb->type_ref->arg0 == NULL) {
+            char msg[180];
+            snprintf(msg, sizeof(msg), "'%s' is not a Cown(T) value", cname);
+            diag_add(ck->dl, "R602", st->line, st->col, msg,
+                     "wrap shared state with cown_new(...) before passing to when");
+            continue;
+        }
+        TypeRef *elem_ty = cb->type_ref->arg0;
+        st->u.when_st.elem_types[i] = elem_ty;
+        VarBind unwrapped = make_local_bind(ck->prog, &wenv, cname, elem_ty, true, false,
+                                            scope_depth + 1u);
+        env_push(ck, &wenv, unwrapped, st->line);
+    }
+    uint32_t prev_depth = ck->when_depth;
+    uint32_t prev_min = ck->when_min_scope;
+    ck->when_depth += 1u;
+    ck->when_min_scope = scope_depth + 1u;
+    bool wret = check_block(ck, st->u.when_st.body, st->u.when_st.body_count,
+                            &wenv, ret_ty, effs, scope_depth + 1u);
+    ck->when_depth = prev_depth;
+    ck->when_min_scope = prev_min;
+    if (!wret) {
+        check_unconsumed_from(ck, &wenv, env->count, st->line, "when block exit");
+    }
+}
+
 static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                                uint32_t effs, uint32_t scope_depth) {
     if (st->kind == ST_IF) {
@@ -710,6 +779,10 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     }
     if (st->kind == ST_WITH) {
         return check_stmt_with(ck, st, env, ret_ty, effs, scope_depth);
+    }
+    if (st->kind == ST_WHEN) {
+        check_stmt_when(ck, st, env, ret_ty, effs, scope_depth);
+        return false;
     }
     if (st->kind == ST_WHILE) {
         TypeRef *ct = check_expr(ck, st->u.while_st.cond, env, ret_ty, effs, MODE_READ);
@@ -753,6 +826,12 @@ static void check_stmt_assign(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, 
     if (b == NULL) {
         diag_add(ck->dl, "R301", st->line, st->col, "assignment to unknown variable",
                  "declare with 'var' first");
+        return;
+    }
+    if (ck->when_depth > 0u && b->scope_depth < ck->when_min_scope) {
+        diag_add(ck->dl, "R601", st->line, st->col,
+                 "cannot assign to outer variable inside when block",
+                 "only mutate cowns listed in when(...) or locals declared inside when");
         return;
     }
     if (!b->is_mut && !(b->is_param && b->param_mode == MODE_INOUT)) {
@@ -806,6 +885,11 @@ static bool check_stmt(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
             return false;
         }
         case ST_RETURN: {
+            if (ck->when_depth > 0u) {
+                diag_add(ck->dl, "R605", st->line, st->col,
+                         "cannot return directly out of when block",
+                         "move early-return logic into a helper fn called inside when");
+            }
             TypeRef *t = check_expr(ck, st->u.ret_st.value, env, ret_ty, effs, MODE_TAKE);
             const char *ret_reg = type_extract_region(ck->prog, t, 0u);
             if (ret_reg != NULL && ret_reg[0] == '@') {
@@ -837,6 +921,7 @@ static bool check_stmt(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         case ST_IF:
         case ST_WHILE:
         case ST_WITH:
+        case ST_WHEN:
         case ST_HANDLE: return check_stmt_control(ck, st, env, ret_ty, effs, scope_depth);
     }
     return false;
@@ -860,7 +945,7 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
-    Checker ck = {arena, prog, dl};
+    Checker ck = {arena, prog, dl, 0u, 0u};
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         FnDef *fn = &prog->fns[i];
         if (fn->is_extern) {

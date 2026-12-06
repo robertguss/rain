@@ -40,11 +40,10 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
 
 ---
 
-## Phase 3 — Native Concurrency Runtime (`Cown`, `when`, `scope`, Effects) & TLA+ Sync
-- [ ] Native C17 runtime implementing adaptive spin-then-park canonical `Cown(T)` acquisition (inline fast path + async worker pool for fire-and-forget `when`).
-- [ ] Native structured `scope { spawn ... }` fork-join runtime over OS worker pool.
-- [ ] Lexical effect handlers compiling `with Net` to both `Blocking` threads and `kqueue`/`io_uring` state machines.
-- [ ] TLA+ TLC models synced to the real C17 scheduler + Lean 4 linearizability proof using audited `PaperLib` `Distributed/Linearizability`.
+## Phase 3 — Native Concurrency Runtime (`Cown`, `when`, `scope`, Effects) & TLA+ Sync *(Active)*
+- [x] **M3.1 — Native `Cown(T)` & `when (a, b)` Runtime:** Adaptive spin-then-park canonical `Cown(T)` acquisition (zero recursion, zero post-init dynamic allocation via static bounded pools), static capture/duplicate/non-cown checks (`R601`/`R602`/`R603`/`R605`), and 8-thread 96,000-transfer TSan + ASan/UBSan conservation proof (`examples/boc_bank.rain`).
+- [ ] **M3.2 — Native Structured `scope { spawn ... }` Fork-Join Runtime:** OS worker threads, static sibling capture-race rejection (`R604`), and pure-Rain parallel workloads.
+- [ ] **M3.3 — Lexical `Net` Effect Handlers, TLA+ TLC Sync & Lean Linearizability:** Lexical `handle Net with Blocking / IoUring` dispatch, TLA+ TLC verification synced to the C17 scheduler, and Lean 4 linearizability theorem.
 
 ---
 

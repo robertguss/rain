@@ -251,7 +251,7 @@ def build_rain_target(
     if not bin_path.is_file():
         b_tmp = bins_dir / f"{link_key[:24]}.{os.getpid()}.bin"
         extra = ["-flto=thin"] if release else (["-fsanitize=address,undefined"] if sanitize else [])
-        lres = subprocess.run([find_cc()] + extra + [str(o) for o in objs] + ["-o", str(b_tmp)], text=True, capture_output=True)
+        lres = subprocess.run([find_cc(), "-pthread"] + extra + [str(o) for o in objs] + ["-o", str(b_tmp)], text=True, capture_output=True)
         if lres.returncode != 0:
             sys.stderr.write(lres.stderr)
             raise SystemExit(1)

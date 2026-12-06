@@ -10,16 +10,27 @@ typedef struct {
     char managed_vars[RAIN_MANAGED_COUNT_MAX][RAIN_IDENT_LEN_MAX];
     char managed_closers[RAIN_MANAGED_COUNT_MAX][160];
     uint32_t managed_count;
+    char ptr_locals[RAIN_WHEN_COWN_MAX * 2][RAIN_IDENT_LEN_MAX];
+    uint32_t ptr_local_count;
+    uint32_t when_lock_ids[RAIN_MANAGED_COUNT_MAX];
+    uint32_t when_lock_count;
 } Emitter;
 
-static bool is_ptr_param(const FnDef *fn, const char *name) {
+static bool is_ptr_var(const Emitter *em, const char *name) {
+    assert(em != NULL);
     assert(name != NULL);
-    if (fn == NULL) {
+    for (uint32_t i = em->ptr_local_count; i > 0u; i--) {
+        if (strcmp(em->ptr_locals[i - 1u], name) == 0) {
+            return true;
+        }
+    }
+    if (em->cur_fn == NULL) {
         return false;
     }
-    for (uint32_t i = 0u; i < fn->param_count; i++) {
-        if (strcmp(fn->params[i].name, name) == 0) {
-            return fn->params[i].mode == MODE_INOUT || fn->params[i].mode == MODE_READ;
+    for (uint32_t i = 0u; i < em->cur_fn->param_count; i++) {
+        if (strcmp(em->cur_fn->params[i].name, name) == 0) {
+            return em->cur_fn->params[i].mode == MODE_INOUT ||
+                   em->cur_fn->params[i].mode == MODE_READ;
         }
     }
     return false;
@@ -28,6 +39,10 @@ static bool is_ptr_param(const FnDef *fn, const char *name) {
 static void emit_managed_cleanups(Emitter *em) {
     assert(em != NULL);
     assert(em->managed_count <= RAIN_MANAGED_COUNT_MAX);
+    for (uint32_t i = em->when_lock_count; i > 0u; i--) {
+        uint32_t lid = em->when_lock_ids[i - 1u];
+        fprintf(em->out, "    rain_cown_release_all(_wh_%u, _wn_%u);\n", lid, lid);
+    }
     for (uint32_t i = em->managed_count; i > 0u; i--) {
         fprintf(em->out, "    %s(%s);\n",
                 em->managed_closers[i - 1u], em->managed_vars[i - 1u]);
@@ -57,7 +72,7 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
 
 static void emit_var_or_addr(Emitter *em, const Expr *arg_expr, char out[RAIN_IDENT_LEN_MAX]) {
     if (arg_expr->kind == EX_VAR) {
-        if (is_ptr_param(em->cur_fn, arg_expr->u.var_name)) {
+        if (is_ptr_var(em, arg_expr->u.var_name)) {
             snprintf(out, RAIN_IDENT_LEN_MAX, "%s", arg_expr->u.var_name);
         } else {
             snprintf(out, RAIN_IDENT_LEN_MAX, "&%s", arg_expr->u.var_name);
@@ -122,6 +137,20 @@ static bool emit_call_arena(Emitter *em, const Expr *e, const char *ct, const ch
     const char *c = e->u.call.callee;
     if (e->u.call.callee_mod[0] != '\0') {
         return false;
+    }
+    if (strcmp(c, "cown_new") == 0) {
+        char a0[RAIN_IDENT_LEN_MAX];
+        emit_expr(em, e->u.call.args[0].expr, a0);
+        assert(e->resolved_type != NULL && e->resolved_type->arg0 != NULL);
+        fprintf(o, "    %s %s = rain_cown_new_%s(%s);\n",
+                ct, out_var, e->resolved_type->arg0->name, a0);
+        return true;
+    }
+    if (strcmp(c, "cown_id") == 0) {
+        char a0[RAIN_IDENT_LEN_MAX];
+        emit_expr(em, e->u.call.args[0].expr, a0);
+        fprintf(o, "    int64_t %s = (int64_t)(uintptr_t)(%s);\n", out_var, a0);
+        return true;
     }
     if (strcmp(c, "handle_id") == 0) {
         char a0[RAIN_IDENT_LEN_MAX];
@@ -259,7 +288,7 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
                     out_var, (int)e->u.str_lit.length, e->u.str_lit.bytes, e->u.str_lit.length);
             return;
         case EX_VAR:
-            if (is_ptr_param(em->cur_fn, e->u.var_name)) {
+            if (is_ptr_var(em, e->u.var_name)) {
                 fprintf(o, "    %s %s = (*%s);\n", ct, out_var, e->u.var_name);
             } else {
                 fprintf(o, "    %s %s = %s;\n", ct, out_var, e->u.var_name);
@@ -302,8 +331,53 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
 
 static void emit_block(Emitter *em, Stmt *const *stmts, uint32_t count);
 
+static void emit_stmt_when(Emitter *em, const Stmt *st) {
+    FILE *o = em->out;
+    uint32_t lid = ++em->tmp_id;
+    uint32_t cnt = st->u.when_st.cown_count;
+    assert(cnt > 0u);
+    assert(cnt <= RAIN_WHEN_COWN_MAX);
+    assert(em->when_lock_count < RAIN_MANAGED_COUNT_MAX);
+    fprintf(o, "    {\n");
+    for (uint32_t i = 0u; i < cnt; i++) {
+        const char *cname = st->u.when_st.cowns[i];
+        const char *en = st->u.when_st.elem_types[i]->name;
+        if (is_ptr_var(em, cname)) {
+            fprintf(o, "    Rain_Cown_%s _wc_%u_%u = (*%s);\n", en, lid, i, cname);
+        } else {
+            fprintf(o, "    Rain_Cown_%s _wc_%u_%u = %s;\n", en, lid, i, cname);
+        }
+    }
+    fprintf(o, "    Rain_CownHeader *_wh_%u[%u] = {", lid, cnt);
+    for (uint32_t i = 0u; i < cnt; i++) {
+        fprintf(o, "%s &_wc_%u_%u->hdr", i == 0u ? "" : ",", lid, i);
+    }
+    fprintf(o, " };\n");
+    fprintf(o, "    uint32_t _wn_%u = rain_cown_acquire_all(_wh_%u, %uu);\n", lid, lid, cnt);
+    uint32_t saved_ptrs = em->ptr_local_count;
+    em->when_lock_ids[em->when_lock_count++] = lid;
+    fprintf(o, "    {\n");
+    for (uint32_t i = 0u; i < cnt; i++) {
+        char ect[128];
+        c_type_name(st->u.when_st.elem_types[i], ect);
+        const char *cname = st->u.when_st.cowns[i];
+        fprintf(o, "    %s *%s = &_wc_%u_%u->val;\n", ect, cname, lid, i);
+        assert(em->ptr_local_count < RAIN_WHEN_COWN_MAX * 2u);
+        strncpy(em->ptr_locals[em->ptr_local_count++], cname, RAIN_IDENT_LEN_MAX - 1u);
+    }
+    emit_block(em, st->u.when_st.body, st->u.when_st.body_count);
+    fprintf(o, "    }\n");
+    em->ptr_local_count = saved_ptrs;
+    em->when_lock_count -= 1u;
+    fprintf(o, "    rain_cown_release_all(_wh_%u, _wn_%u);\n    }\n", lid, lid);
+}
+
 static void emit_stmt_control(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
+    if (st->kind == ST_WHEN) {
+        emit_stmt_when(em, st);
+        return;
+    }
     if (st->kind == ST_IF) {
         char cv[RAIN_IDENT_LEN_MAX];
         emit_expr(em, st->u.if_st.cond, cv);
@@ -387,7 +461,7 @@ static void emit_stmt(Emitter *em, const Stmt *st) {
         case ST_ASSIGN: {
             char ev[RAIN_IDENT_LEN_MAX];
             emit_expr(em, st->u.assign_st.value, ev);
-            if (is_ptr_param(em->cur_fn, st->u.assign_st.target)) {
+            if (is_ptr_var(em, st->u.assign_st.target)) {
                 fprintf(o, "    (*%s) = %s;\n", st->u.assign_st.target, ev);
             } else {
                 fprintf(o, "    %s = %s;\n", st->u.assign_st.target, ev);
@@ -413,6 +487,7 @@ static void emit_stmt(Emitter *em, const Stmt *st) {
         case ST_IF:
         case ST_WHILE:
         case ST_WITH:
+        case ST_WHEN:
         case ST_HANDLE:
             emit_stmt_control(em, st);
             return;

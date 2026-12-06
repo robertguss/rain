@@ -1,0 +1,63 @@
+module BocBank
+
+pub struct Account {
+    bal: Int
+}
+
+pub fn transfer_one(src: inout Account, dst: inout Account, amt: Int) -> Result(Int, Int) {
+    if src.bal >= amt and amt > 0 {
+        src = Account { bal: src.bal - amt }
+        dst = Account { bal: dst.bal + amt }
+        return ok(amt)
+    }
+    return err(1)
+}
+
+pub fn make_account_cown(initial: Int) -> Cown(Account) {
+    return cown_new(Account { bal: initial })
+}
+
+pub fn cyclic_transfers(a: Cown(Account), b: Cown(Account), c: Cown(Account), amt: Int) -> Unit {
+    when (a, b) {
+        _ = transfer_one(inout a, inout b, amt)
+    }
+    when (b, c) {
+        _ = transfer_one(inout b, inout c, amt)
+    }
+    when (c, a) {
+        _ = transfer_one(inout c, inout a, amt)
+    }
+}
+
+pub fn print_totals(a: Cown(Account), b: Cown(Account), c: Cown(Account)) -> Unit {
+    when (a, b, c) {
+        print_int(a.bal)
+        print_int(b.bal)
+        print_int(c.bal)
+        print_int(a.bal + b.bal + c.bal)
+    }
+}
+
+fn main() -> Int {
+    let a = make_account_cown(1000)
+    let b = make_account_cown(1000)
+    let c = make_account_cown(1000)
+    var i = 0
+    while i < 5 {
+        cyclic_transfers(a, b, c, 50)
+        i = i + 1
+    }
+    print_totals(a, b, c)
+    return 0
+}
+
+test "cyclic cown transfers conserve balance" {
+    let a = make_account_cown(1000)
+    let b = make_account_cown(1000)
+    let c = make_account_cown(1000)
+    cyclic_transfers(a, b, c, 75)
+    when (a, b, c) {
+        expect_eq(a.bal + b.bal + c.bal, 3000)
+        expect_eq(a.bal, 1000)
+    }
+}

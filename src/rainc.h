@@ -23,6 +23,8 @@ enum {
     RAIN_MANAGED_COUNT_MAX = 16,
     RAIN_RESULT_TYPE_MAX = 64,
     RAIN_ARENA_TYPE_MAX = 32,
+    RAIN_COWN_TYPE_MAX = 32,
+    RAIN_WHEN_COWN_MAX = 8,
     RAIN_DIAG_COUNT_MAX = 256,
     RAIN_SOURCE_BYTES_MAX = 4 * 1024 * 1024,
     RAIN_ARENA_CAP_BYTES = 24 * 1024 * 1024
@@ -261,6 +263,7 @@ typedef enum {
     ST_IF,
     ST_WHILE,
     ST_WITH,
+    ST_WHEN,
     ST_HANDLE,
     ST_CALL
 } StmtKind;
@@ -315,6 +318,13 @@ struct Stmt {
             char close_fn[RAIN_IDENT_LEN_MAX];
             char close_arg[RAIN_IDENT_LEN_MAX];
         } with_st;
+        struct {
+            char cowns[RAIN_WHEN_COWN_MAX][RAIN_IDENT_LEN_MAX];
+            TypeRef *elem_types[RAIN_WHEN_COWN_MAX];
+            uint32_t cown_count;
+            Stmt **body;
+            uint32_t body_count;
+        } when_st;
         struct {
             char effect[RAIN_IDENT_LEN_MAX];
             char handler[RAIN_IDENT_LEN_MAX];

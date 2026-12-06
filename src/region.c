@@ -83,7 +83,7 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return true; }
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
-        strcmp(ty->name, "Handle") == 0) {
+        strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "Cown") == 0) {
         return true;
     }
     if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Arena") == 0) {

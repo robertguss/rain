@@ -162,6 +162,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/http_slice.rain", ["GET", "/health", "200", "71", "1", "200", "22"]),
         ("examples/arena_graph.rain", ["10", "1", "3", "2", "1", "1", "99", "3"]),
         ("examples/multi_module/app.rain", ["225"]),
+        ("examples/boc_bank.rain", ["1000", "1000", "1000", "3000"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -384,6 +385,46 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R401",
         ),
         (
+            "reject_when_capture_mutable_var",
+            "module T\nstruct A { v: Int }\nfn bad() -> Int { let c = cown_new(A { v: 1 })\n var m = 5\n when (c) { c = A { v: m } }\n return m }\n",
+            "R601",
+        ),
+        (
+            "reject_when_assign_outer_var",
+            "module T\nstruct A { v: Int }\nfn bad() -> Int { let c = cown_new(A { v: 1 })\n var m = 5\n when (c) { m = c.v }\n return m }\n",
+            "R601",
+        ),
+        (
+            "reject_when_capture_owned_bytes",
+            "module T\nstruct A { v: Int }\nfn bad() -> Int { let c = cown_new(A { v: 1 })\n let b = \"hi\"\n when (c) { c = A { v: bytes_len(read b) } }\n return 0 }\n",
+            "R601",
+        ),
+        (
+            "reject_when_capture_slice_view",
+            "module T\nstruct A { v: Int }\nfn bad() -> Result(Int, Int) { let c = cown_new(A { v: 1 })\n let b = \"hi\"\n let s = try bytes_slice(read b, 0, 1)\n when (c) { c = A { v: slice_len(s) } }\n return ok(0) }\n",
+            "R601",
+        ),
+        (
+            "reject_when_non_cown",
+            "module T\nfn bad() -> Int { let x = 1\n when (x) { print_int(x) }\n return 0 }\n",
+            "R602",
+        ),
+        (
+            "reject_cown_wrapping_linear",
+            "module T\nlinear struct L { v: Int }\nfn bad() -> Int { let l = L { v: 1 }\n _ = cown_new(take l)\n return 0 }\n",
+            "R602",
+        ),
+        (
+            "reject_when_duplicate_cown",
+            "module T\nstruct A { v: Int }\nfn bad() -> Int { let c = cown_new(A { v: 1 })\n when (c, c) { c = A { v: 2 } }\n return 0 }\n",
+            "R603",
+        ),
+        (
+            "reject_return_inside_when",
+            "module T\nstruct A { v: Int }\nfn bad() -> Int { let c = cown_new(A { v: 1 })\n when (c) { return c.v }\n return 0 }\n",
+            "R605",
+        ),
+        (
             "accept_arena_mutation_with_live_handle",
             "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v + handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
             None,
@@ -420,6 +461,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/multi_module/vault.rain", 1),
         ("examples/multi_module/math_ops.rain", 2),
         ("examples/multi_module/app.rain", 2),
+        ("examples/boc_bank.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         if res.returncode != 0:
@@ -427,7 +469,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 5/5 inline tests across 3 modules")
+    print("PASS [rain test --json --sanitize] 6/6 inline tests across 4 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -487,6 +529,64 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
     finally:
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(cutoff_cache, ignore_errors=True)
+
+
+def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
+    cc = "/usr/bin/clang" if (sys.platform == "darwin" and pathlib.Path("/usr/bin/clang").is_file()) else "clang"
+    rainc = next((cache_dir / "toolchain").glob("rainc-*"))
+    with tempfile.TemporaryDirectory(prefix="rain-boc-tsan-") as tmpd:
+        td = pathlib.Path(tmpd)
+        boc_c = td / "boc.c"
+        eres = run_cmd([str(rainc), "emit-c", "--mode", "obj", "examples/boc_bank.rain", "-o", str(boc_c)])
+        if eres.returncode != 0:
+            raise AssertionError(f"emit-c boc_bank failed: {eres.stderr}")
+        driver_c = td / "driver.c"
+        driver_c.write_text(
+            "#include <pthread.h>\n"
+            "#include <stdint.h>\n"
+            "#include <stdio.h>\n"
+            "typedef struct Rain_CownCell_Account *Rain_Cown_Account;\n"
+            "extern Rain_Cown_Account rain_BocBank_make_account_cown(int64_t initial);\n"
+            "extern int rain_BocBank_cyclic_transfers(Rain_Cown_Account a, Rain_Cown_Account b, Rain_Cown_Account c, int64_t amt);\n"
+            "extern int rain_BocBank_print_totals(Rain_Cown_Account a, Rain_Cown_Account b, Rain_Cown_Account c);\n"
+            "typedef struct { Rain_Cown_Account a; Rain_Cown_Account b; Rain_Cown_Account c; int dir; } Args;\n"
+            "static void *worker(void *p) {\n"
+            "    Args *x = (Args *)p;\n"
+            "    for (int i = 0; i < 4000; i++) {\n"
+            "        if (x->dir == 0) rain_BocBank_cyclic_transfers(x->a, x->b, x->c, 10);\n"
+            "        else rain_BocBank_cyclic_transfers(x->c, x->b, x->a, 7);\n"
+            "    }\n"
+            "    return NULL;\n"
+            "}\n"
+            "int main(void) {\n"
+            "    Rain_Cown_Account a = rain_BocBank_make_account_cown(1000);\n"
+            "    Rain_Cown_Account b = rain_BocBank_make_account_cown(1000);\n"
+            "    Rain_Cown_Account c = rain_BocBank_make_account_cown(1000);\n"
+            "    pthread_t th[8]; Args args[8];\n"
+            "    for (int i = 0; i < 8; i++) {\n"
+            "        args[i] = (Args){a, b, c, i & 1};\n"
+            "        pthread_create(&th[i], NULL, worker, &args[i]);\n"
+            "    }\n"
+            "    for (int i = 0; i < 8; i++) pthread_join(th[i], NULL);\n"
+            "    rain_BocBank_print_totals(a, b, c);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        for label, flags in [
+            ("TSan", ["-O1", "-fsanitize=thread", "-pthread"]),
+            ("ASan+UBSan", ["-O1", "-fsanitize=address,undefined", "-pthread"]),
+        ]:
+            bin_p = td / f"boc_{label}"
+            cr = subprocess.run([cc, "-std=c17"] + flags + [str(boc_c), str(driver_c), "-o", str(bin_p)], text=True, capture_output=True)
+            if cr.returncode != 0:
+                raise AssertionError(f"compile {label} boc harness failed: {cr.stderr}")
+            rr = subprocess.run([str(bin_p)], text=True, capture_output=True, timeout=20)
+            if rr.returncode != 0:
+                raise AssertionError(f"run {label} boc harness failed rc={rr.returncode}: {rr.stderr}")
+            lines = [ln.strip() for ln in rr.stdout.strip().splitlines() if ln.strip()]
+            if len(lines) != 4 or lines[3] != "3000":
+                raise AssertionError(f"{label} balance conservation violated: {lines}")
+    print("PASS [M3.1 BoC 8-thread 96k-transfer torture] 0 deadlocks, 0 TSan races, 0 ASan/UBSan errors, total=3000")
 
 
 def check_lru_cache_eviction() -> None:
@@ -569,6 +669,7 @@ def main() -> int:
         check_examples(cache_dir)
         check_negative_and_positive_cases(cache_dir)
         check_multi_module_and_tests(cache_dir)
+        check_boc_multithread_tsan(cache_dir)
     finally:
         shutil.rmtree(cache_dir, ignore_errors=True)
 

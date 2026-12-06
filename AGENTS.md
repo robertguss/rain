@@ -2,7 +2,7 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Phase 2 — Full Ownership, Arenas, `Slice(r)`, Checked Math & Multi-Module Cache
+## Current Phase: Phase 3 — Native Concurrency Runtime (`Cown`, `when`, `scope`, Effects) & TLA+ Sync
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Locked architectural pillars and non-goals.

@@ -488,6 +488,28 @@ static Stmt *parse_with_stmt(Parser *p, Stmt *st) {
     return st;
 }
 
+static Stmt *parse_when_stmt(Parser *p, Stmt *st) {
+    (void)advance_tok(p);
+    st->kind = ST_WHEN;
+    (void)expect_tok(p, TK_LPAREN, "'('");
+    uint32_t count = 0u;
+    do {
+        if (count >= RAIN_WHEN_COWN_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "too many cowns in when clause", "acquire at most 8 cowns per when");
+            p->failed = true;
+            break;
+        }
+        Token cname = expect_tok(p, TK_LOWER, "cown variable name");
+        copy_ident(st->u.when_st.cowns[count], cname);
+        count += 1u;
+    } while (match_tok(p, TK_COMMA) && !p->failed);
+    (void)expect_tok(p, TK_RPAREN, "')'");
+    st->u.when_st.cown_count = count;
+    st->u.when_st.body = parse_block(p, &st->u.when_st.body_count);
+    return st;
+}
+
 static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
     if (tok.kind == TK_LET || tok.kind == TK_VAR) {
         (void)advance_tok(p);
@@ -563,6 +585,9 @@ static Stmt *parse_stmt(Parser *p) {
     }
     if (tok.kind == TK_WITH) {
         return parse_with_stmt(p, st);
+    }
+    if (tok.kind == TK_WHEN) {
+        return parse_when_stmt(p, st);
     }
     if (tok.kind == TK_HANDLE) {
         (void)advance_tok(p);
