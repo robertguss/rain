@@ -1266,6 +1266,46 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "module T\nfn bad(x: Int) -> Result(Int, Int) with Panic { let b = try buf_new(16)\n let y = x + 1\n buf_free(take b)\n return ok(y) }\n",
             "R201",
         ),
+        (
+            "v03_rt_reject_defer_panic_closer",
+            "module T\nfn boom_close(b: take ByteBuf) -> Unit with Panic { buf_free(take b)\n panic(99) }\nfn bad() -> Int { let r = isolate { match buf_new(16) { ok(b0) => { var b = b0\n defer boom_close(take b)\n panic(42) } err(_) => { yield 0 } } }\n return unwrap_err_or(r, 0) }\n",
+            "R204",
+        ),
+        (
+            "v03_rt_reject_with_panic_closer",
+            "module T\nfn boom_close(b: take ByteBuf) -> Unit with Panic { buf_free(take b)\n panic(99) }\nfn bad() -> Int { let r = isolate { match buf_new(16) { ok(b0) => { with b = b0 { panic(42) } close boom_close(take b)\n yield 0 } err(_) => { yield 0 } } }\n return unwrap_err_or(r, 0) }\n",
+            "R204",
+        ),
+        (
+            "v03_rt_reject_with_cown_panic_closer",
+            "module T\nfn boom_close(b: take ByteBuf) -> Unit with Panic { buf_free(take b)\n panic(99) }\nfn bad() -> Int { let r = isolate { match buf_new(16) { ok(b0) => { with cown c = b0 { panic(42) } close boom_close(take c)\n yield 0 } err(_) => { yield 0 } } }\n return unwrap_err_or(r, 0) }\n",
+            "R204",
+        ),
+        (
+            "v03_rt_reject_list_clear_stale_wuffs_oob",
+            "module T\nfn bad() -> Result(Int, Int) { var xs = try list_new(Int, 4)\n defer list_free(take xs)\n _ = try list_push(inout xs, 42)\n if 0 < list_len(read xs) { list_clear(inout xs)\n return ok(xs[0]) }\n return ok(0) }\n",
+            "R504",
+        ),
+        (
+            "v03_rt_reject_buf_clear_while_slice_borrowed",
+            "module T\nfn bad() -> Result(Int, Int) { var b = try buf_new(8)\n defer buf_free(take b)\n try buf_push_byte(inout b, 65)\n let sl = b[0 .. buf_len(read b)]\n buf_clear(inout b)\n return ok(slice_len(sl)) }\n",
+            "R104",
+        ),
+        (
+            "v03_rt_reject_generic_enum_linear_leak",
+            "module T\nlinear struct Tok { id: Int }\nenum Opt[T] { None, Some(T) }\nfn bad() -> Int { let o = Opt.Some(Tok { id: 1 })\n return 0 }\n",
+            "R201",
+        ),
+        (
+            "v03_rt_reject_generic_id_scoped_cown_escape",
+            "module T\nfn id[T](x: T) -> T { return x }\nfn bad() -> Cown(Int) { with cown c = 1 { return id(c) } }\n",
+            "R101",
+        ),
+        (
+            "v03_rt_reject_let_underscore",
+            "module T\nfn bad() -> Int { let _ = 1\n return 0 }\n",
+            "R002",
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="rain-cases-") as tmpd:
@@ -1459,7 +1499,43 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         rlifo = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(lifo_f)], env=env)
         if rlifo.returncode != 0 or [ln.strip() for ln in rlifo.stdout.strip().splitlines()] != ["3", "2", "1", "55", "16500"]:
             raise AssertionError(f"isolate LIFO unwind / 500-trap stress failed: rc={rlifo.returncode} out={rlifo.stdout!r} err={rlifo.stderr!r}")
-    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 5}/{len(cases) + 5} safety cases")
+
+        iso_edge = td / "iso_rt_edges.rain"
+        iso_edge.write_text(
+            "module IsoRtEdges\n"
+            "fn main() -> Int {\n"
+            "    handle Stdio with MockStdio {\n"
+            "        let r1 = isolate {\n"
+            "            handle Stdio with OsStdio {\n"
+            "                panic(7)\n"
+            "                let dead = 1 +% 2\n"
+            "                yield dead\n"
+            "            }\n"
+            "        }\n"
+            "        let r2 = isolate {\n"
+            "            if true {\n"
+            "                match buf_new(64) {\n"
+            "                    ok(b0) => {\n"
+            "                        var b = b0\n"
+            "                        defer buf_free(take b)\n"
+            "                        _ = buf_push_byte(inout b, 1)\n"
+            "                    }\n"
+            "                    err(_) => {}\n"
+            "                }\n"
+            "            }\n"
+            "            panic(17)\n"
+            "        }\n"
+            "        let m = \"hi\"\n"
+            "        _ = stdio_write(read m)\n"
+            "        print_int(unwrap_err_or(r1, 0) +% unwrap_err_or(r2, 0) +% stdio_mock_len())\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        rie = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(iso_edge)], env=env)
+        if rie.returncode != 0 or rie.stdout.strip() != "26":
+            raise AssertionError(f"isolate always-panic/dead-stmt/handle-restore check failed: rc={rie.returncode} out={rie.stdout!r} err={rie.stderr!r}")
+    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 6}/{len(cases) + 6} safety cases")
 
 
 def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:

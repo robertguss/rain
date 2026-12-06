@@ -586,7 +586,8 @@ static void check_wire_view_len(IChecker *ic, const Expr *e, const IState *s) {
                  "cannot prove slice length >= wire_size(%s) (%lld bytes)",
                  sd->name, (long long)need);
         diag_add(ic->dl, "R504", e->line, e->col, msg,
-                 "guard with 'if slice_len(s) >= wire_size(T)' or use wire_view_checked(T, s)");
+                 "guard 'if slice_len(s) >= wire_size(T)', slice 'xs[off .. off + wire_size(T)]', "
+                 "or use wire_view_checked(T, s)");
     }
 }
 

@@ -463,6 +463,7 @@ struct Stmt {
     StmtKind kind;
     uint32_t line;
     uint32_t col;
+    bool is_dead;
     union {
         struct {
             bool is_mut;

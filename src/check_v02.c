@@ -417,22 +417,8 @@ void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t s
         diag_add(ck->dl, "R606", st->line, st->col, "cannot defer TCP close inside 'when'",
                  "manage TCP sockets outside 'when' blocks");
     } else if (!is_builtin) {
-        const FnDef *cfn = find_fn_def(ck->prog, st->u.defer_st.close_mod,
-                                       st->u.defer_st.close_fn);
-        bool valid = cfn != NULL && cfn->param_count == 1u &&
-                     cfn->params[0].mode == MODE_TAKE &&
-                     type_eq(cfn->params[0].type_ref, bind->type_ref);
-        if (!valid) {
-            diag_add(ck->dl, "R204", st->line, st->col, "invalid close function in defer",
-                     "defer close function must take 1 'take' parameter of the resource type");
-        } else if ((cfn->effects & ~effs) != 0u) {
-            diag_add(ck->dl, "R501", st->line, st->col, "defer close fn requires unhandled effect",
-                     "add required effect(s) to caller or wrap in 'handle'");
-        } else if (ck->when_depth > 0u && cfn->uses_cown_sync) {
-            diag_add(ck->dl, "R606", st->line, st->col,
-                     "cannot defer close fn with cown sync or blocking I/O inside 'when'",
-                     "move resource management outside 'when'");
-        }
+        check_user_closer(ck, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
+                          bind->type_ref, effs, st->line, st->col);
     }
     bind->is_managed = true;
     bind->managed_by_arena_free =
@@ -655,24 +641,8 @@ static void check_cown_closer(Checker *ck, const Stmt *st, const TypeRef *pt, ui
         }
         return;
     }
-    const FnDef *cfn = find_fn_def(ck->prog, st->u.with_cown_st.close_mod,
-                                   st->u.with_cown_st.close_fn);
-    if (cfn == NULL || cfn->param_count != 1u || cfn->params[0].mode != MODE_TAKE ||
-        !type_eq(cfn->params[0].type_ref, pt)) {
-        diag_add(ck->dl, "R204", st->line, st->col,
-                 "with cown close function must take payload type by 'take'",
-                 "match close function parameter to cown payload type");
-        return;
-    }
-    if ((cfn->effects & ~effs) != 0u) {
-        diag_add(ck->dl, "R501", st->line, st->col,
-                 "with cown close function requires unhandled effect",
-                 "declare required effect on enclosing function");
-    } else if (ck->when_depth > 0u && cfn->uses_cown_sync) {
-        diag_add(ck->dl, "R606", st->line, st->col,
-                 "cannot use with cown close fn with cown sync or blocking I/O inside 'when'",
-                 "move resource management outside 'when'");
-    }
+    check_user_closer(ck, st->u.with_cown_st.close_mod, st->u.with_cown_st.close_fn,
+                      pt, effs, st->line, st->col);
 }
 
 bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,

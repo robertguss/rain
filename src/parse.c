@@ -973,6 +973,13 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
         if (tok.kind == TK_LET && peek(p, 0u).kind == TK_UPPER) {
             return parse_unpack_stmt(p, st);
         }
+        if (peek(p, 0u).kind == TK_UNDERSCORE) {
+            Token ut = advance_tok(p);
+            diag_add(p->dl, "R002", ut.line, ut.col, "unexpected '_' after 'let'/'var'",
+                     "to discard a value, write '_ = expr' instead of 'let _ = expr'");
+            p->failed = true;
+            return st;
+        }
         Token name = expect_tok(p, TK_LOWER, "variable name");
         TypeRef *annot = NULL;
         if (match_tok(p, TK_COLON)) {

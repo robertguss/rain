@@ -100,6 +100,8 @@ bool env_has_unmanaged_linear(const Env *env);
 void check_unmanaged_linear_for_panic(Checker *ck, const Env *env, uint32_t line);
 bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
                                uint32_t effs, bool *out_missing_net);
+void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
+                       const TypeRef *res_ty, uint32_t effs, uint32_t line, uint32_t col);
 const char *expr_root_var(const Expr *expr);
 void owner_region_for_var(const VarBind *bind, char out[RAIN_IDENT_LEN_MAX]);
 TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,

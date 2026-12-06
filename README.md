@@ -109,9 +109,9 @@ All build caches, `.raini` interfaces, `.o` objects, static `.a` FFI archives, a
 | VOPR Deterministic Sim | `rain sim` (`tools/rain_sim.py` + `-DRAIN_SIM_MODE`) | `1,000/1,000` 3-node `raft_lite` seeds (`42,439` faults / `283,547` events) + `100/100` cluster (`211` faults) + `250/250` `event_broker` (`802` faults) + `50/50` `v03b_vopr` (`320` faults), bit-for-bit single-token schedules (`16` schedules), instant deadlock (`rc=99`), asymmetric TCP partition/heal, WAL torn-write recovery (`8B` clean / `9B` torn), 1-minimal shrink + exact replay |
 | Stage-1 Self-Hosting | `stage1/rainc1.rain` (`tests/run_all.py`) | Compiles clean Rain (`defer`, field mutation, `()`, chars, `xs[i]`, `//` comments + `--forbid-comments`) to bit-for-bit **Stage-2 == Stage-3** fixed point under ASan/UBSan (`sha256=df6fefb45f819fc1...`) |
 | Concurrency Sanitizers | ThreadSanitizer + ASan/UBSan | 8-thread BoC, 4-thread `scope`/`spawn`, KV store, HTTP/1.1 TCP server, event broker, FrozenArena, retry/or, `v03b_vopr_sim`, `v03c_isolate`, and 3-node `raft_lite`: `0` races, `0` deadlocks |
-| Safety & Security Matrix | `tests/run_all.py` | `215/215` positive/negative JSON diagnostics (`R001`–`R608`), `_Static_assert(sizeof(Rain_Pixel)==4)`, `isolate` LIFO `3->2->1` + 500-trap ASan stress, FFI SHA-256 tamper/allowlist/manifest gates, interface-hash cutoff |
-| Agent Tooling & Blind Trial | `rain format`, `rain diff`, `rain sim`, `rain mcp` + Blind Trial | `25` examples + `stage1/rainc1.rain` idempotent (with `//` comment preservation), semantic escalation diff (`pub enum`/`pub const`), 5 live JSON-RPC MCP tools, blind fresh agent converged in `2` check attempts (`3` total) — [`06-v02-pressure-test.md`](docs/research/06-v02-pressure-test.md) |
-| Engineering Hygiene | Rain TigerStyle (`docs/STYLE.md`) | `367` C functions all `<= 70` lines, all lines `<= 100` cols, `345` assertions, `0` comments in repo, `0` bytes repo bloat |
+| Safety & Security Matrix | `tests/run_all.py` | `224/224` positive/negative JSON diagnostics (`R001`–`R608`, incl. v0.3 red-team regressions), `_Static_assert(sizeof(Rain_Pixel)==4)`, `isolate` LIFO `3->2->1` + 500-trap ASan stress, FFI SHA-256 tamper/allowlist/manifest gates, interface-hash cutoff |
+| Agent Tooling & Blind Trials | `rain format`, `rain diff`, `rain sim`, `rain mcp` + Blind Trials | `25` examples + `stage1/rainc1.rain` idempotent (with `//` comment preservation), semantic escalation diff (`pub enum`/`pub const`), 5 live JSON-RPC MCP tools, blind v0.2 & v0.3 agent trials — [`06-v02-pressure-test.md`](docs/research/06-v02-pressure-test.md), [`07-v03-pressure-test.md`](docs/research/07-v03-pressure-test.md) |
+| Engineering Hygiene | Rain TigerStyle (`docs/STYLE.md`) | `368` C functions all `<= 70` lines, all lines `<= 100` cols, `346` assertions, `0` comments in repo, `0` bytes repo bloat |
 
 ---
 
@@ -134,7 +134,7 @@ All build caches, `.raini` interfaces, `.o` objects, static `.a` FFI archives, a
 - **[`docs/ROADMAP.md`](docs/ROADMAP.md)** — Ordered Phases 0–7 with concrete deliverables and exit gates.
 - **[`docs/REFERENCE.md`](docs/REFERENCE.md)** — Rain v0.3 syntax, type taxonomy, generics, Option 3 storage widths & `wire(le/be)` structs, Wuffs prover, `isolate`, region/linearity/concurrency/capability/FFI/VOPR sim rules, and `--json` diagnostic contract.
 - **[`docs/STYLE.md`](docs/STYLE.md)** — Rain TigerStyle engineering, assertion, arena, and function-cap rules.
-- **[`docs/research/`](docs/research/)** — Cited 2024–2026 research archive including the v0.2 architecture review (`05-v02-architecture-review.md`) and v0.2 pressure-test & blind-agent report (`06-v02-pressure-test.md`).
+- **[`docs/research/`](docs/research/)** — Cited 2024–2026 research archive including the v0.2 architecture review (`05-v02-architecture-review.md`), v0.2 pressure-test (`06-v02-pressure-test.md`), and v0.3 pressure-test & blind-agent report (`07-v03-pressure-test.md`).
 - **[`spikes/README.md`](spikes/README.md)** — Complete public Phase 0 empirical spike lab (all 4 spikes verified and reproducible).
 - **[`grammar/`](grammar/)** — GNU Bison 3.8+ IELR(1) conflict-free grammar (`%expect 0`) and acceptance/rejection fixtures.
 - **[`formal/`](formal/)** — Hardened Lean 4 core (`20` locked theorems) + `KernelCheck` anti-cheating audit + synced TLA+ TLC runtime spec ([`formal/tla/`](formal/tla/)).

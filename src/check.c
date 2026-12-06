@@ -1351,6 +1351,28 @@ bool match_builtin_with_closer(const char *close_mod, const char *close_fn, cons
     return false;
 }
 
+void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
+                       const TypeRef *res_ty, uint32_t effs, uint32_t line, uint32_t col) {
+    assert(ck != NULL);
+    const FnDef *cfn = find_fn_def(ck->prog, cmod, cfn_name);
+    bool valid = cfn != NULL && cfn->param_count == 1u &&
+                 cfn->params[0].mode == MODE_TAKE && type_eq(cfn->params[0].type_ref, res_ty);
+    if (!valid) {
+        diag_add(ck->dl, "R204", line, col, "invalid close function for managed resource",
+                 "close function must take 1 'take' parameter of the resource type");
+    } else if ((cfn->effects & EFF_PANIC) != 0u) {
+        diag_add(ck->dl, "R204", line, col, "close function cannot declare 'with Panic'",
+                 "make resource closer panic-free so unwinding cannot double-panic");
+    } else if ((cfn->effects & ~effs) != 0u) {
+        diag_add(ck->dl, "R501", line, col, "close fn requires unhandled effect(s)",
+                 "add required effect(s) to caller or wrap in 'handle'");
+    } else if (ck->when_depth > 0u && cfn->uses_cown_sync) {
+        diag_add(ck->dl, "R606", line, col,
+                 "cannot use close fn with cown sync or blocking I/O inside 'when'",
+                 "move resource management outside 'when'");
+    }
+}
+
 static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                             uint32_t effs, uint32_t scope_depth) {
     TypeRef *t = check_expr(ck, st->u.with_st.init, env, ret_ty, effs, MODE_TAKE);
@@ -1377,20 +1399,8 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         diag_add(ck->dl, "R606", st->line, st->col, "cannot close TCP socket inside 'when'",
                  "manage TCP sockets outside 'when' blocks");
     } else if (!is_builtin_close) {
-        const FnDef *cfn = find_fn_def(ck->prog, st->u.with_st.close_mod, st->u.with_st.close_fn);
-        bool valid = cfn != NULL && cfn->param_count == 1u &&
-                     cfn->params[0].mode == MODE_TAKE && type_eq(cfn->params[0].type_ref, t);
-        if (!valid) {
-            diag_add(ck->dl, "R204", st->line, st->col, "invalid close function for with block",
-                     "close function must take 1 'take' parameter of the resource type");
-        } else if ((cfn->effects & ~effs) != 0u) {
-            diag_add(ck->dl, "R501", st->line, st->col, "close fn requires unhandled effect(s)",
-                     "add required effect(s) to caller or wrap in 'handle'");
-        } else if (ck->when_depth > 0u && cfn->uses_cown_sync) {
-            diag_add(ck->dl, "R606", st->line, st->col,
-                     "cannot use close fn with cown sync or blocking I/O inside 'when'",
-                     "move resource management outside 'when'");
-        }
+        check_user_closer(ck, st->u.with_st.close_mod, st->u.with_st.close_fn,
+                          t, effs, st->line, st->col);
     }
     Env *ienv = env_clone(ck, env);
     uint32_t res_index = ienv->count;
@@ -1741,7 +1751,10 @@ bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,
     const Stmt *prev_stmt = ck->cur_stmt;
     bool returned = false;
     for (uint32_t index = 0u; index < count; index++) {
-        if (returned) { break; }
+        if (returned) {
+            stmts[index]->is_dead = true;
+            continue;
+        }
         if (pushed) { ck->block_stack[ck->block_depth - 1u].next_idx = index + 1u; }
         ck->cur_stmt = stmts[index];
         returned = check_stmt(ck, stmts[index], env, ret_ty, effs, scope_depth);

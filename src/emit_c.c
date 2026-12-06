@@ -970,7 +970,8 @@ static void emit_expr_isolate(Emitter *em, const Expr *e, const char *ct, const 
     fprintf(o, "    } else {\n");
     fprintf(o, "        %s = (%s){ .is_ok = false, .err = "
                "g_rain_isolates[_iso_i_%u].trap_code };\n", out_var, ct, iid);
-    fprintf(o, "    }\n    _rain_iso_end_%u: ;\n    }\n", iid);
+    fprintf(o, "    }\n    if (0) goto _rain_iso_end_%u;\n    _rain_iso_end_%u: ;\n    }\n",
+            iid, iid);
 }
 
 static void emit_stmt_when(Emitter *em, const Stmt *st) {
@@ -1437,12 +1438,20 @@ static void emit_stmt(Emitter *em, const Stmt *st) {
 static void emit_block(Emitter *em, Stmt *const *stmts, uint32_t count) {
     assert(em != NULL);
     uint32_t saved_managed = em->managed_count;
+    uint32_t live_n = 0u;
     for (uint32_t index = 0u; index < count; index++) {
+        if (stmts[index]->is_dead) { break; }
         emit_stmt(em, stmts[index]);
+        live_n = index + 1u;
     }
-    bool ended_jump = count > 0u &&
-        (stmts[count - 1u]->kind == ST_RETURN || stmts[count - 1u]->kind == ST_RETRY ||
-         stmts[count - 1u]->kind == ST_YIELD);
+    const Stmt *last = live_n > 0u ? stmts[live_n - 1u] : NULL;
+    bool ended_panic = last != NULL && last->kind == ST_CALL &&
+                       last->u.call_st.call_expr->kind == EX_CALL &&
+                       last->u.call_st.call_expr->u.call.callee_mod[0] == '\0' &&
+                       strcmp(last->u.call_st.call_expr->u.call.callee, "panic") == 0;
+    bool ended_jump = last != NULL &&
+        (last->kind == ST_RETURN || last->kind == ST_RETRY ||
+         last->kind == ST_YIELD || ended_panic);
     while (em->managed_count > saved_managed) {
         em->managed_count -= 1u;
         if (!ended_jump) {
@@ -1543,6 +1552,7 @@ static void emit_spawn_helpers_in_block(Emitter *em, Stmt *const *stmts, uint32_
     FILE *o = em->out;
     for (uint32_t i = 0u; i < count; i++) {
         Stmt *st = stmts[i];
+        if (st->is_dead) { break; }
         if (st->kind == ST_IF) {
             emit_spawn_helpers_in_block(em, st->u.if_st.then_stmts, st->u.if_st.then_count);
             emit_spawn_helpers_in_block(em, st->u.if_st.else_stmts, st->u.if_st.else_count);
@@ -1624,6 +1634,7 @@ static void collect_tramps_expr(Emitter *em, const Expr *e) {
 static void collect_tramps_block(Emitter *em, Stmt *const *stmts, uint32_t count) {
     for (uint32_t i = 0u; i < count; i++) {
         const Stmt *st = stmts[i];
+        if (st->is_dead) { break; }
         if (st->kind == ST_LET) { collect_tramps_expr(em, st->u.let_st.init); }
         else if (st->kind == ST_ASSIGN) { collect_tramps_expr(em, st->u.assign_st.value); }
         else if (st->kind == ST_DISCARD) { collect_tramps_expr(em, st->u.discard_st.value); }

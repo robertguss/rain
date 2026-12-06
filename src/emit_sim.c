@@ -504,6 +504,8 @@ static void emit_sim_tcp_connect_send(FILE *o) {
     fprintf(o, "    for (uint32_t i = 0u; i < RAIN_SIM_LST_MAX; i++) {\n");
     fprintf(o, "        if (g_sim_lst[i].used && !g_sim_lst[i].closed && "
                "g_sim_lst[i].port == dp) { lid = (int)i; break; }\n    }\n");
+    fprintf(o, "    if (lid >= 0 && ((g_sim_lst[lid].bt + 1u) %% 32u) == g_sim_lst[lid].bh) "
+               "lid = -1;\n");
     fprintf(o, "    int c0 = (lid >= 0) ? rain_sim_alloc_stream_locked() : -1;\n");
     fprintf(o, "    if (c0 >= 0) g_sim_str[c0].used = true;\n");
     fprintf(o, "    int c1 = (c0 >= 0) ? rain_sim_alloc_stream_locked() : -1;\n");
