@@ -195,14 +195,23 @@ static bool var_used_later(const Checker *ck, const VarBind *v) {
     }
     for (uint32_t d = ck->block_depth; d > 0u; d--) {
         const BlockSlice *bs = &ck->block_stack[d - 1u];
+        if (bs->loop_cond != NULL && expr_uses_var(bs->loop_cond, v->name)) {
+            return true;
+        }
         if (block_uses_var(bs->stmts, bs->next_idx, bs->count, v->name)) {
             return true;
         }
-        if (bs->scope_depth <= v->scope_depth) {
+        if (bs->scope_depth < v->scope_depth) {
             break;
         }
     }
     return false;
+}
+
+static bool when_cown_may_alias(const Env *env, const VarBind *owner_b, const char *borrows) {
+    if (owner_b == NULL || !owner_b->is_when_cown || borrows[0] == '\0') { return false; }
+    const VarBind *bb = env_find((Env *)env, borrows);
+    return bb != NULL && bb->is_when_cown && type_eq(bb->type_ref, owner_b->type_ref);
 }
 
 void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
@@ -216,7 +225,8 @@ void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
     for (uint32_t i = 0u; i < env->count; i++) {
         const VarBind *v = &env->items[i];
         bool borrows_it = strcmp(v->borrows_owner, owner_name) == 0 ||
-                          (alt_owner != NULL && strcmp(v->borrows_owner, alt_owner) == 0);
+                          (alt_owner != NULL && strcmp(v->borrows_owner, alt_owner) == 0) ||
+                          when_cown_may_alias(env, owner_b, v->borrows_owner);
         if (v->moved || !borrows_it) { continue; }
         if (!var_used_later(ck, v)) { continue; }
         if (is_take && (v->is_ptr_view || v->is_arena_handle)) {
@@ -499,6 +509,36 @@ static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
     return ret_ty;
 }
 
+static void check_struct_field_init(Checker *ck, const StructDef *sd, const FieldInit *fi,
+                                    TypeRef *expected, TypeRef *got, RegionMap *rmap) {
+    if (expected == NULL) {
+        diag_add(ck->dl, "R305", fi->line, 1u, "unknown field in struct literal",
+                 "check struct field names");
+        return;
+    }
+    const char *freg = type_extract_region(ck->prog, expected, 0u);
+    const char *areg = type_extract_region(ck->prog, got, 0u);
+    if (strcmp(got->name, "Cown") == 0 && got->arg1 != NULL) {
+        diag_add(ck->dl, "R101", fi->line, 1u,
+                 "region escape: scoped cown cannot be stored in a struct",
+                 "keep scoped cowns local to their 'with cown' block");
+        return;
+    }
+    if (freg != NULL && areg != NULL && sd->region_param_count > 0u) {
+        char prev[RAIN_IDENT_LEN_MAX];
+        if (!region_map_bind(rmap, freg, areg, prev)) {
+            diag_add(ck->dl, "R108", fi->line, 1u, "region mismatch in struct literal",
+                     "construct view fields from the same owning buffer/region");
+            return;
+        }
+    }
+    TypeRef *inst = type_subst_region(ck->arena, expected, rmap, 0u);
+    if (!type_assignable(got, inst)) {
+        diag_add(ck->dl, "R303", fi->line, 1u, "struct field type mismatch",
+                 "pass matching field type");
+    }
+}
+
 static TypeRef *check_expr_struct_lit(Checker *ck, Expr *e, Env *env,
                                       TypeRef *ret_ty, uint32_t effs) {
     const StructDef *sd = find_struct_def(ck->prog, e->u.slit.struct_name);
@@ -538,29 +578,7 @@ static TypeRef *check_expr_struct_lit(Checker *ck, Expr *e, Env *env,
             }
         }
         TypeRef *got = check_expr(ck, fi->value, env, ret_ty, effs, MODE_TAKE);
-        if (expected == NULL) {
-            diag_add(ck->dl, "R305", fi->line, 1u, "unknown field in struct literal",
-                     "check struct field names");
-            continue;
-        }
-        const char *freg = type_extract_region(ck->prog, expected, 0u);
-        const char *areg = type_extract_region(ck->prog, got, 0u);
-        if (freg != NULL && areg != NULL && sd->region_param_count > 0u) {
-            char prev[RAIN_IDENT_LEN_MAX];
-            if (!region_map_bind(&rmap, freg, areg, prev)) {
-                char msg[180];
-                snprintf(msg, sizeof(msg), "region mismatch in '%s': '%s' vs '%s'",
-                         sd->name, prev, areg);
-                diag_add(ck->dl, "R108", fi->line, 1u, msg,
-                         "construct view fields from the same owning buffer/region");
-                continue;
-            }
-        }
-        TypeRef *inst = type_subst_region(ck->arena, expected, &rmap, 0u);
-        if (!type_assignable(got, inst)) {
-            diag_add(ck->dl, "R303", fi->line, 1u, "struct field type mismatch",
-                     "pass matching field type");
-        }
+        check_struct_field_init(ck, sd, fi, expected, got, &rmap);
     }
     TypeRef *reg_arg = NULL;
     if (sd->region_param_count > 0u) {
@@ -681,16 +699,99 @@ static bool bind_user_call_region(Checker *ck, const FnDef *fn, const ParamDef *
     return true;
 }
 
+static bool extract_cown_id_var(const Expr *e, char out[RAIN_IDENT_LEN_MAX]) {
+    if (e == NULL || e->kind != EX_CALL || e->u.call.callee_mod[0] != '\0' ||
+        strcmp(e->u.call.callee, "cown_id") != 0 || e->u.call.arg_count != 1u ||
+        e->u.call.args[0].expr->kind != EX_VAR) {
+        return false;
+    }
+    strncpy(out, e->u.call.args[0].expr->u.var_name, RAIN_IDENT_LEN_MAX - 1u);
+    out[RAIN_IDENT_LEN_MAX - 1u] = '\0';
+    return true;
+}
+
+static void env_add_cown_neq(Env *env, const char *a, const char *b) {
+    if (strcmp(a, b) == 0 || env->cown_neq_count >= 32u) { return; }
+    for (uint32_t i = 0u; i < env->cown_neq_count; i++) {
+        bool same = (strcmp(env->cown_neq_a[i], a) == 0 && strcmp(env->cown_neq_b[i], b) == 0) ||
+                    (strcmp(env->cown_neq_a[i], b) == 0 && strcmp(env->cown_neq_b[i], a) == 0);
+        if (same) { return; }
+    }
+    uint32_t idx = env->cown_neq_count++;
+    strncpy(env->cown_neq_a[idx], a, RAIN_IDENT_LEN_MAX - 1u);
+    strncpy(env->cown_neq_b[idx], b, RAIN_IDENT_LEN_MAX - 1u);
+}
+
+static void apply_cown_neq_cond(Env *env, const Expr *cond, bool truth) {
+    if (cond == NULL) { return; }
+    if (cond->kind == EX_UNARY && cond->u.unary.op == TK_NOT) {
+        apply_cown_neq_cond(env, cond->u.unary.operand, !truth);
+        return;
+    }
+    if (cond->kind != EX_BINARY) { return; }
+    TokKind op = cond->u.binary.op;
+    if (op == TK_AND && truth) {
+        apply_cown_neq_cond(env, cond->u.binary.lhs, true);
+        apply_cown_neq_cond(env, cond->u.binary.rhs, true);
+        return;
+    }
+    if (op == TK_OR && !truth) {
+        apply_cown_neq_cond(env, cond->u.binary.lhs, false);
+        apply_cown_neq_cond(env, cond->u.binary.rhs, false);
+        return;
+    }
+    if ((op == TK_BANGEQ && truth) || (op == TK_EQEQ && !truth)) {
+        char la[RAIN_IDENT_LEN_MAX];
+        char rb[RAIN_IDENT_LEN_MAX];
+        if (extract_cown_id_var(cond->u.binary.lhs, la) &&
+            extract_cown_id_var(cond->u.binary.rhs, rb)) {
+            env_add_cown_neq(env, la, rb);
+        }
+    }
+}
+
+static void copy_cown_neqs(Env *dst, const Env *src) {
+    dst->cown_neq_count = src->cown_neq_count;
+    for (uint32_t i = 0u; i < src->cown_neq_count; i++) {
+        memcpy(dst->cown_neq_a[i], src->cown_neq_a[i], RAIN_IDENT_LEN_MAX);
+        memcpy(dst->cown_neq_b[i], src->cown_neq_b[i], RAIN_IDENT_LEN_MAX);
+    }
+}
+
+static void drop_mut_cown_neqs(Env *env) {
+    uint32_t out = 0u;
+    for (uint32_t i = 0u; i < env->cown_neq_count; i++) {
+        const VarBind *va = env_find(env, env->cown_neq_a[i]);
+        const VarBind *vb = env_find(env, env->cown_neq_b[i]);
+        bool mut = (va != NULL && va->is_mut) || (vb != NULL && vb->is_mut);
+        if (!mut) {
+            if (out != i) {
+                memcpy(env->cown_neq_a[out], env->cown_neq_a[i], RAIN_IDENT_LEN_MAX);
+                memcpy(env->cown_neq_b[out], env->cown_neq_b[i], RAIN_IDENT_LEN_MAX);
+            }
+            out += 1u;
+        }
+    }
+    env->cown_neq_count = out;
+}
+
 static void check_scoped_cown_escape(Checker *ck, const FnDef *fn, const TypeRef *at,
                                      uint32_t line) {
     if (strcmp(at->name, "Cown") != 0 || at->arg1 == NULL) { return; }
-    const TypeRef *rt = fn->ret_type;
-    bool ret_cown = strcmp(rt->name, "Cown") == 0 ||
-                    (strcmp(rt->name, "Result") == 0 && rt->arg0 != NULL &&
-                     strcmp(rt->arg0->name, "Cown") == 0);
-    if (ret_cown) {
+    bool escapes = type_has_cown(ck->prog, fn->ret_type, 0u);
+    for (uint32_t i = 0u; !escapes && i < fn->param_count; i++) {
+        const ParamDef *op = &fn->params[i];
+        if (op->mode == MODE_INOUT && type_has_cown(ck->prog, op->type_ref, 0u)) {
+            escapes = true;
+        }
+        if (strcmp(op->type_ref->name, "Cown") == 0 && op->type_ref->arg0 != NULL &&
+            type_has_cown(ck->prog, op->type_ref->arg0, 0u)) {
+            escapes = true;
+        }
+    }
+    if (escapes) {
         diag_add(ck->dl, "R101", line, 1u,
-                 "region escape: scoped cown cannot be passed to a function returning Cown",
+                 "region escape: scoped cown may escape through return or inout parameter",
                  "keep scoped cown handles inside their 'with cown' block");
     }
 }
@@ -951,6 +1052,8 @@ static bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     }
     Env *tenv = env_clone(ck, env);
     Env *eenv = env_clone(ck, env);
+    apply_cown_neq_cond(tenv, st->u.if_st.cond, true);
+    apply_cown_neq_cond(eenv, st->u.if_st.cond, false);
     bool pre_mut = ck->when_mutated;
     bool tret = check_block(ck, st->u.if_st.then_stmts, st->u.if_st.then_count,
                             tenv, ret_ty, effs, scope_depth + 1u);
@@ -982,6 +1085,8 @@ static bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
             env->items[k] = tenv->items[k];
         }
     }
+    if (tret && !eret) { copy_cown_neqs(env, eenv); }
+    else if (eret && !tret) { copy_cown_neqs(env, tenv); }
     return tret && eret;
 }
 
@@ -1187,8 +1292,11 @@ static void check_stmt_while(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                  "use a boolean expression");
     }
     Env *lenv = env_clone(ck, env);
+    drop_mut_cown_neqs(lenv);
+    apply_cown_neq_cond(lenv, st->u.while_st.cond, true);
     if (ck->block_depth < RAIN_AST_DEPTH_MAX) {
-        BlockSlice bs = {st->u.while_st.body, st->u.while_st.body_count, 0u, scope_depth};
+        BlockSlice bs = {st->u.while_st.body, st->u.while_st.body_count, 0u,
+                         scope_depth + 1u, st->u.while_st.cond};
         ck->block_stack[ck->block_depth++] = bs;
     }
     bool pre_lmut = ck->when_mutated;
@@ -1339,7 +1447,7 @@ bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,
     assert(env != NULL);
     bool pushed = false;
     if (ck->block_depth < RAIN_AST_DEPTH_MAX) {
-        BlockSlice bs = {stmts, count, 0u, scope_depth};
+        BlockSlice bs = {stmts, count, 0u, scope_depth, NULL};
         ck->block_stack[ck->block_depth++] = bs;
         pushed = true;
     }
@@ -1541,7 +1649,7 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
             continue;
         }
         Env env;
-        env.count = 0u;
+        memset(&env, 0, sizeof(env));
         for (uint32_t p = 0u; p < fn->param_count; p++) {
             VarBind b;
             memset(&b, 0, sizeof(b));
@@ -1573,7 +1681,7 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
     }
     for (uint32_t t = 0u; t < prog->test_count; t++) {
         Env env;
-        env.count = 0u;
+        memset(&env, 0, sizeof(env));
         bool ret = check_block(&ck, prog->tests[t].body, prog->tests[t].body_count,
                                &env, &TY_RES_UNIT, 0u, 1u);
         if (!ret) {

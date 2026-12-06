@@ -107,6 +107,47 @@ static void emit_tcp_runtime(FILE *o) {
     fprintf(o, "    out.len = got; return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };\n}\n");
 }
 
+static void emit_sim_vfs_runtime(FILE *o) {
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n");
+    fprintf(o, "typedef struct { Rain_Bytes path; uint8_t data[4096]; uint32_t len; bool used; }"
+               " Rain_SimFile;\n");
+    fprintf(o, "static Rain_SimFile g_rain_sim_files[32];\n");
+    fprintf(o, "static inline RainRes_Int_Int rain_sim_vfs_write("
+               "const Rain_Bytes *path, const uint8_t *buf, uint32_t len) {\n");
+    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n");
+    fprintf(o, "    uint32_t n = len > 4096u ? 4096u : len;\n");
+    fprintf(o, "    for (uint32_t i = 0u; i < 32u; i++) {\n");
+    fprintf(o, "        if (g_rain_sim_files[i].used && "
+               "rain_bytes_eq_raw(&g_rain_sim_files[i].path, path)) {\n");
+    fprintf(o, "            if (n > 0u) memcpy(g_rain_sim_files[i].data, buf, n);\n");
+    fprintf(o, "            g_rain_sim_files[i].len = n;\n");
+    fprintf(o, "            (void)pthread_mutex_unlock(&g_rain_sim_mu);\n");
+    fprintf(o, "            return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)n };\n"
+               "        }\n    }\n");
+    fprintf(o, "    for (uint32_t i = 0u; i < 32u; i++) {\n");
+    fprintf(o, "        if (!g_rain_sim_files[i].used) {\n");
+    fprintf(o, "            g_rain_sim_files[i].path = *path; g_rain_sim_files[i].used = true;\n");
+    fprintf(o, "            if (n > 0u) memcpy(g_rain_sim_files[i].data, buf, n);\n");
+    fprintf(o, "            g_rain_sim_files[i].len = n;\n");
+    fprintf(o, "            (void)pthread_mutex_unlock(&g_rain_sim_mu);\n");
+    fprintf(o, "            return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)n };\n"
+               "        }\n    }\n");
+    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu);\n");
+    fprintf(o, "    return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n}\n");
+    fprintf(o, "static inline int64_t rain_sim_vfs_read("
+               "const Rain_Bytes *path, uint8_t *out, uint32_t cap) {\n");
+    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n");
+    fprintf(o, "    for (uint32_t i = 0u; i < 32u; i++) {\n");
+    fprintf(o, "        if (g_rain_sim_files[i].used && "
+               "rain_bytes_eq_raw(&g_rain_sim_files[i].path, path)) {\n");
+    fprintf(o, "            uint32_t n = g_rain_sim_files[i].len > cap ? cap "
+               ": g_rain_sim_files[i].len;\n");
+    fprintf(o, "            if (n > 0u) memcpy(out, g_rain_sim_files[i].data, n);\n");
+    fprintf(o, "            (void)pthread_mutex_unlock(&g_rain_sim_mu);\n");
+    fprintf(o, "            return (int64_t)n;\n        }\n    }\n");
+    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu);\n    return -1;\n}\n#endif\n");
+}
+
 static void emit_files_runtime(FILE *o) {
     assert(o != NULL);
     fprintf(o, "\ntypedef struct { Rain_Bytes path; Rain_Bytes data; bool used; } "
@@ -116,15 +157,15 @@ static void emit_files_runtime(FILE *o) {
                "const Rain_Bytes *b) {\n");
     fprintf(o, "    return a->len == b->len && "
                "(a->len == 0u || memcmp(a->data, b->data, a->len) == 0);\n}\n");
+    emit_sim_vfs_runtime(o);
     fprintf(o, "static inline RainRes_Int_Int rain_file_write("
                "const Rain_Bytes *path, const Rain_Bytes *content) {\n");
     fprintf(o, "    if (rain_sim_fault(RAIN_SIM_FILES, \"files\", \"file_write\"))\n");
     fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 10 };\n");
     fprintf(o, "#ifdef RAIN_SIM_MODE\n");
-    fprintf(o, "    bool use_mock = (g_rain_caps.files_h == RAIN_CAP_MOCK || "
-               "g_rain_caps.files_h == RAIN_CAP_OS);\n#else\n");
-    fprintf(o, "    bool use_mock = (g_rain_caps.files_h == RAIN_CAP_MOCK);\n#endif\n");
-    fprintf(o, "    if (use_mock) {\n");
+    fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_OS)\n");
+    fprintf(o, "        return rain_sim_vfs_write(path, content->data, content->len);\n#endif\n");
+    fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {\n");
     fprintf(o, "        for (uint32_t i = 0u; i < 16u; i++) {\n");
     fprintf(o, "            if (g_rain_mock_files[i].used && "
                "rain_bytes_eq_raw(&g_rain_mock_files[i].path, path)) {\n");
@@ -151,10 +192,13 @@ static void emit_files_runtime(FILE *o) {
     fprintf(o, "    if (rain_sim_fault(RAIN_SIM_FILES, \"files\", \"file_read\"))\n");
     fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = false, .err = 10 };\n");
     fprintf(o, "#ifdef RAIN_SIM_MODE\n");
-    fprintf(o, "    bool use_mock = (g_rain_caps.files_h == RAIN_CAP_MOCK || "
-               "g_rain_caps.files_h == RAIN_CAP_OS);\n#else\n");
-    fprintf(o, "    bool use_mock = (g_rain_caps.files_h == RAIN_CAP_MOCK);\n#endif\n");
-    fprintf(o, "    if (use_mock) {\n");
+    fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_OS) {\n");
+    fprintf(o, "        Rain_Bytes out; memset(&out, 0, sizeof(out));\n");
+    fprintf(o, "        int64_t n = rain_sim_vfs_read(path, out.data, 1024u);\n");
+    fprintf(o, "        if (n < 0) return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "        out.len = (uint32_t)n;\n");
+    fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };\n    }\n#endif\n");
+    fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {\n");
     fprintf(o, "        for (uint32_t i = 0u; i < 16u; i++) {\n");
     fprintf(o, "            if (g_rain_mock_files[i].used && "
                "rain_bytes_eq_raw(&g_rain_mock_files[i].path, path))\n");

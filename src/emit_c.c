@@ -2,6 +2,12 @@
 #include <stdio.h>
 #include <string.h>
 
+typedef enum {
+    MG_VAL = 0,
+    MG_COWN,
+    MG_CAP
+} ManagedKind;
+
 typedef struct {
     const Program *prog;
     FILE *out;
@@ -9,7 +15,8 @@ typedef struct {
     const FnDef *cur_fn;
     char managed_vars[RAIN_MANAGED_COUNT_MAX][RAIN_IDENT_LEN_MAX];
     char managed_closers[RAIN_MANAGED_COUNT_MAX][160];
-    bool managed_is_cown[RAIN_MANAGED_COUNT_MAX];
+    ManagedKind managed_kind[RAIN_MANAGED_COUNT_MAX];
+    uint32_t managed_cap_id[RAIN_MANAGED_COUNT_MAX];
     uint32_t managed_count;
     char ptr_locals[RAIN_SPAWN_CAP_MAX + RAIN_WHEN_COWN_MAX * 2][RAIN_IDENT_LEN_MAX];
     uint32_t ptr_local_count;
@@ -18,8 +25,6 @@ typedef struct {
     uint32_t when_arm_id;
     char when_yield_var[RAIN_IDENT_LEN_MAX];
     uint32_t when_saved_managed;
-    uint32_t net_handler_ids[RAIN_MANAGED_COUNT_MAX];
-    uint32_t net_handler_count;
     uint32_t spawn_seq;
 } Emitter;
 
@@ -44,7 +49,9 @@ static bool is_ptr_var(const Emitter *em, const char *name) {
 }
 
 static void emit_managed_one(FILE *o, const Emitter *em, uint32_t idx) {
-    if (em->managed_is_cown[idx]) {
+    if (em->managed_kind[idx] == MG_CAP) {
+        fprintf(o, "    g_rain_caps = _prev_caps_%u;\n", em->managed_cap_id[idx]);
+    } else if (em->managed_kind[idx] == MG_COWN) {
         fprintf(o, "    (void)pthread_mutex_destroy(&%s.hdr.mu);\n", em->managed_vars[idx]);
         if (em->managed_closers[idx][0] != '\0') {
             fprintf(o, "    %s(%s.val);\n", em->managed_closers[idx], em->managed_vars[idx]);
@@ -60,10 +67,6 @@ static void emit_managed_cleanups(Emitter *em) {
     for (uint32_t i = em->when_lock_count; i > 0u; i--) {
         uint32_t lid = em->when_lock_ids[i - 1u];
         fprintf(em->out, "    rain_cown_release_all(_wl_%u, _wn_%u);\n", lid, lid);
-    }
-    for (uint32_t i = em->net_handler_count; i > 0u; i--) {
-        fprintf(em->out, "    g_rain_caps = _prev_caps_%u;\n",
-                em->net_handler_ids[i - 1u]);
     }
     for (uint32_t i = em->managed_count; i > 0u; i--) {
         emit_managed_one(em->out, em, i - 1u);
@@ -783,13 +786,15 @@ static void emit_stmt_handle(Emitter *em, const Stmt *st) {
         if (strcmp(hnd, "OsStdio") == 0) { tag = "RAIN_CAP_OS"; }
     }
     if (field != NULL) {
-        assert(em->net_handler_count < RAIN_MANAGED_COUNT_MAX);
+        assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
         uint32_t hid = ++em->tmp_id;
         fprintf(o, "    {\n    Rain_CapCtx _prev_caps_%u = g_rain_caps;\n", hid);
         fprintf(o, "    g_rain_caps.%s = %s;\n", field, tag);
-        em->net_handler_ids[em->net_handler_count++] = hid;
+        uint32_t idx = em->managed_count++;
+        em->managed_kind[idx] = MG_CAP;
+        em->managed_cap_id[idx] = hid;
         emit_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
-        em->net_handler_count -= 1u;
+        em->managed_count -= 1u;
         fprintf(o, "    g_rain_caps = _prev_caps_%u;\n    }\n", hid);
         return;
     }
@@ -865,11 +870,11 @@ static void emit_lvalue_ref(Emitter *em, const Expr *lhs, char out[256], bool *o
 
 static void emit_stmt_assign_v02(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
+    char rv[RAIN_IDENT_LEN_MAX];
+    emit_expr(em, st->u.assign_st.value, rv);
     char lref[256];
     bool is_u8 = false;
     emit_lvalue_ref(em, st->u.assign_st.lhs, lref, &is_u8);
-    char rv[RAIN_IDENT_LEN_MAX];
-    emit_expr(em, st->u.assign_st.value, rv);
     TokKind op = st->u.assign_st.op;
     if (op == TK_EQ) {
         if (is_u8) { fprintf(o, "    %s = (uint8_t)(%s);\n", lref, rv); }
@@ -969,7 +974,7 @@ static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
     uint32_t idx = em->managed_count++;
     strncpy(em->managed_vars[idx], cell_name, RAIN_IDENT_LEN_MAX - 1u);
     strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
-    em->managed_is_cown[idx] = true;
+    em->managed_kind[idx] = MG_COWN;
     emit_block(em, st->u.with_cown_st.body, st->u.with_cown_st.body_count);
     em->managed_count -= 1u;
     emit_managed_one(o, em, idx);
@@ -991,7 +996,7 @@ static void emit_stmt_control(Emitter *em, const Stmt *st) {
         uint32_t idx = em->managed_count++;
         strncpy(em->managed_vars[idx], st->u.defer_st.close_arg, RAIN_IDENT_LEN_MAX - 1u);
         strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
-        em->managed_is_cown[idx] = false;
+        em->managed_kind[idx] = MG_VAL;
         return;
     }
     if (st->kind == ST_RETRY) {
@@ -1049,7 +1054,7 @@ static void emit_stmt_control(Emitter *em, const Stmt *st) {
         em->managed_count += 1u;
         strncpy(em->managed_vars[idx], st->u.with_st.name, RAIN_IDENT_LEN_MAX - 1u);
         strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
-        em->managed_is_cown[idx] = false;
+        em->managed_kind[idx] = MG_VAL;
         emit_block(em, st->u.with_st.body, st->u.with_st.body_count);
         em->managed_count -= 1u;
         fprintf(o, "    %s(%s);\n    }\n", closer, st->u.with_st.name);

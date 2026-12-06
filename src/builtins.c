@@ -297,6 +297,11 @@ static TypeRef *check_freeze_builtin(Checker *ck, Expr *e, Env *env,
             diag_add(ck->dl, "R206", e->line, e->col, "cannot freeze moved Arena",
                      "use live Arena");
         }
+        if (vb->is_managed && !vb->managed_by_arena_free) {
+            diag_add(ck->dl, "R205", e->line, e->col,
+                     "cannot freeze Arena managed by with or custom defer closer",
+                     "use 'defer arena_free(take a)' or unmanaged Arena before freeze(take a)");
+        }
         if (vb->arena_removed) {
             diag_add(ck->dl, "R109", e->line, e->col,
                      "cannot freeze non-monotonic Arena after arena_remove",
@@ -341,6 +346,11 @@ static TypeRef *check_arena_ops_basic(Checker *ck, Expr *e, Env *env,
             diag_add(ck->dl, "R303", e->line, e->col, "capacity must be Int", "pass Int");
         }
         TypeRef *elem = type_make(ck->arena, tname, NULL, NULL);
+        if (type_forbidden_in_container(ck->prog, elem)) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "Arena/Pool element cannot be linear or region-borrowed",
+                     "store value or owned elements without regions in Arena/Pool");
+        }
         TypeRef *cty = type_make(ck->arena, cname, elem, NULL);
         return type_make(ck->arena, "Result", cty, &TY_INT);
     }

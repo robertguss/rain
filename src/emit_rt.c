@@ -435,7 +435,8 @@ static void emit_arena_ops_for(FILE *o, const char *tn) {
     fprintf(o, "static inline Rain_FrozenArena_%s rain_freeze_%s("
                "Rain_Arena_%s *a) {\n", tn, tn, tn);
     fprintf(o, "    Rain_FrozenArena_%s f = *a;\n", tn);
-    fprintf(o, "    a->items = NULL; a->gens = NULL; a->alive = NULL; return f;\n}\n");
+    fprintf(o, "    a->items = NULL; a->gens = NULL; a->alive = NULL;\n");
+    fprintf(o, "    a->len = 0u; a->alive_count = 0u; a->cap = 0u; return f;\n}\n");
     fprintf(o, "static inline int rain_frozen_free_%s(Rain_FrozenArena_%s a) {\n", tn, tn);
     fprintf(o, "    free(a.items); free(a.gens); free(a.alive); return 0;\n}\n");
     fprintf(o, "static inline int64_t rain_frozen_len_%s("
@@ -555,9 +556,7 @@ static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
         const char *tn = tc->cowns[i];
         char ct[128];
         c_type_name(tc->cown_types[i], ct);
-        fprintf(o, "typedef struct Rain_CownCell_%s { Rain_CownHeader hdr; %s val; } "
-                   "Rain_CownCell_%s;\n", tn, ct, tn);
-        fprintf(o, "typedef Rain_CownCell_%s *Rain_Cown_%s;\n", tn, tn);
+        fprintf(o, "struct Rain_CownCell_%s { Rain_CownHeader hdr; %s val; };\n", tn, ct);
         fprintf(o, "static Rain_CownCell_%s g_rain_cown_pool_%s[1024];\n", tn, tn);
         fprintf(o, "static _Atomic uint32_t g_rain_cown_next_%s = 0u;\n", tn);
         fprintf(o, "static inline Rain_Cown_%s rain_cown_new_%s(%s v) {\n", tn, tn, ct);
@@ -736,6 +735,36 @@ static void emit_enum_decls(FILE *o, const Program *prog, bool with_struct) {
     }
 }
 
+static void emit_cown_fwd_decls(FILE *o, const Program *prog, TypeCollector *tc) {
+    for (uint32_t i = 0u; i < prog->struct_count; i++) {
+        for (uint32_t f = 0u; f < prog->structs[i].field_count; f++) {
+            scan_type_arenas(tc, prog->structs[i].fields[f].type_ref);
+        }
+    }
+    for (uint32_t i = 0u; i < prog->enum_count; i++) {
+        for (uint32_t v = 0u; v < prog->enums[i].variant_count; v++) {
+            for (uint32_t f = 0u; f < prog->enums[i].variants[v].field_count; f++) {
+                scan_type_arenas(tc, prog->enums[i].variants[v].fields[f]);
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        scan_type_arenas(tc, prog->fns[i].ret_type);
+        for (uint32_t p = 0u; p < prog->fns[i].param_count; p++) {
+            scan_type_arenas(tc, prog->fns[i].params[p].type_ref);
+        }
+        scan_block_types(tc, prog->fns[i].body, prog->fns[i].body_count, false);
+    }
+    for (uint32_t t = 0u; t < prog->test_count; t++) {
+        scan_block_types(tc, prog->tests[t].body, prog->tests[t].body_count, false);
+    }
+    for (uint32_t i = 0u; i < tc->cown_count; i++) {
+        const char *tn = tc->cowns[i];
+        fprintf(o, "typedef struct Rain_CownCell_%s Rain_CownCell_%s;\n", tn, tn);
+        fprintf(o, "typedef Rain_CownCell_%s *Rain_Cown_%s;\n", tn, tn);
+    }
+}
+
 void emit_runtime_preamble(FILE *o, const Program *prog) {
     assert(o != NULL);
     assert(prog != NULL);
@@ -752,6 +781,10 @@ void emit_runtime_preamble(FILE *o, const Program *prog) {
     fprintf(o, "typedef struct { uint8_t *data; uint32_t len; uint32_t cap; } Rain_ByteBuf;\n");
     fprintf(o, "typedef struct { int fd; uint16_t port; } Rain_TcpListener;\n");
     fprintf(o, "typedef struct { int fd; } Rain_TcpStream;\n\n");
+    TypeCollector tc;
+    memset(&tc, 0, sizeof(tc));
+    tc.out = o;
+    emit_cown_fwd_decls(o, prog, &tc);
     emit_enum_decls(o, prog, false);
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         const StructDef *sd = &prog->structs[i];
@@ -764,9 +797,6 @@ void emit_runtime_preamble(FILE *o, const Program *prog) {
         fprintf(o, "} Rain_%s;\n\n", sd->name);
     }
     emit_enum_decls(o, prog, true);
-    TypeCollector tc;
-    memset(&tc, 0, sizeof(tc));
-    tc.out = o;
     emit_arena_and_result_decls(o, prog, &tc);
     emit_math_runtime(o);
     emit_bytes_runtime(o);

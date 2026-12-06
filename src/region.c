@@ -240,6 +240,17 @@ bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t dept
         return type_has_arena_handle(prog, ty->arg0, depth + 1u) ||
                type_has_arena_handle(prog, ty->arg1, depth + 1u);
     }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (type_has_arena_handle(prog, ed->variants[v].fields[f], depth + 1u)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd == NULL) { return false; }
     for (uint32_t i = 0u; i < sd->field_count; i++) {
@@ -248,6 +259,43 @@ bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t dept
         }
     }
     return false;
+}
+
+bool type_has_cown(const Program *prog, const TypeRef *ty, uint32_t depth) {
+    assert(prog != NULL);
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (strcmp(ty->name, "Cown") == 0) { return true; }
+    if (type_has_cown(prog, ty->arg0, depth + 1u) || type_has_cown(prog, ty->arg1, depth + 1u)) {
+        return true;
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (type_has_cown(prog, ed->variants[v].fields[f], depth + 1u)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd == NULL) { return false; }
+    for (uint32_t i = 0u; i < sd->field_count; i++) {
+        if (type_has_cown(prog, sd->fields[i].type_ref, depth + 1u)) { return true; }
+    }
+    return false;
+}
+
+bool type_forbidden_in_container(const Program *prog, const TypeRef *ty) {
+    assert(prog != NULL);
+    if (ty == NULL) { return true; }
+    if (type_is_linear(prog, ty, 0u) || type_has_ptr_view(prog, ty, 0u) ||
+        type_has_arena_handle(prog, ty, 0u) || type_extract_region(prog, ty, 0u) != NULL) {
+        return true;
+    }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    return sd != NULL && sd->region_param_count > 0u;
 }
 
 const char *type_extract_region(const Program *prog, const TypeRef *ty, uint32_t depth) {

@@ -598,6 +598,8 @@ bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t depth);
+bool type_has_cown(const Program *prog, const TypeRef *ty, uint32_t depth);
+bool type_forbidden_in_container(const Program *prog, const TypeRef *ty);
 const char *type_extract_region(const Program *prog, const TypeRef *ty, uint32_t depth);
 TypeRef *type_subst_region(RainArena *arena, const TypeRef *ty, const RegionMap *rmap,
                            uint32_t depth);

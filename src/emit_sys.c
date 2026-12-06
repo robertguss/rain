@@ -125,11 +125,12 @@ static void emit_file_buf_and_args_runtime(FILE *o) {
     fprintf(o, "        .ok = rain_bytes_lit(s, (uint32_t)strlen(s)) };\n}\n");
     fprintf(o, "static inline RainRes_Int_Int rain_file_write_buf("
                "const Rain_Bytes *path, const Rain_ByteBuf *b) {\n");
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_FILES, \"files\", \"file_write_buf\"))\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 10 };\n");
     fprintf(o, "#ifdef RAIN_SIM_MODE\n");
-    fprintf(o, "    bool use_mock = (g_rain_caps.files_h == RAIN_CAP_MOCK || "
-               "g_rain_caps.files_h == RAIN_CAP_OS);\n#else\n");
-    fprintf(o, "    bool use_mock = (g_rain_caps.files_h == RAIN_CAP_MOCK);\n#endif\n");
-    fprintf(o, "    if (use_mock) {\n");
+    fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_OS)\n");
+    fprintf(o, "        return rain_sim_vfs_write(path, b->data, b->len);\n#endif\n");
+    fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {\n");
     fprintf(o, "        Rain_Bytes tmp; memset(&tmp, 0, sizeof(tmp));\n");
     fprintf(o, "        tmp.len = b->len > 1024u ? 1024u : b->len;\n");
     fprintf(o, "        if (tmp.len > 0u) memcpy(tmp.data, b->data, tmp.len);\n");
@@ -144,13 +145,17 @@ static void emit_file_buf_and_args_runtime(FILE *o) {
     fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)nw };\n}\n");
     fprintf(o, "static inline RainRes_ByteBuf_Int rain_file_read_buf("
                "const Rain_Bytes *path, int64_t cap) {\n");
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_FILES, \"files\", \"file_read_buf\"))\n");
+    fprintf(o, "        return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 10 };\n");
     fprintf(o, "    RainRes_ByteBuf_Int rb = rain_buf_new(cap);\n");
     fprintf(o, "    if (!rb.is_ok) return rb;\n");
     fprintf(o, "#ifdef RAIN_SIM_MODE\n");
-    fprintf(o, "    bool use_mock = (g_rain_caps.files_h == RAIN_CAP_MOCK || "
-               "g_rain_caps.files_h == RAIN_CAP_OS);\n#else\n");
-    fprintf(o, "    bool use_mock = (g_rain_caps.files_h == RAIN_CAP_MOCK);\n#endif\n");
-    fprintf(o, "    if (use_mock) {\n");
+    fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_OS) {\n");
+    fprintf(o, "        int64_t n = rain_sim_vfs_read(path, rb.ok.data, rb.ok.cap);\n");
+    fprintf(o, "        if (n < 0) { free(rb.ok.data);\n");
+    fprintf(o, "            return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 1 }; }\n");
+    fprintf(o, "        rb.ok.len = (uint32_t)n; return rb;\n    }\n#endif\n");
+    fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {\n");
     fprintf(o, "        RainRes_Bytes_Int rd = rain_file_read(path);\n");
     fprintf(o, "        if (!rd.is_ok) { free(rb.ok.data);\n");
     fprintf(o, "            return (RainRes_ByteBuf_Int){ .is_ok = false, .err = rd.err }; }\n");

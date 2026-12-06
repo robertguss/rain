@@ -15,6 +15,7 @@ typedef struct {
     bool is_ptr_view;
     bool is_arena_handle;
     bool is_managed;
+    bool managed_by_arena_free;
     bool arena_removed;
     bool arena_infallible;
     bool is_when_cown;
@@ -27,6 +28,9 @@ typedef struct {
 typedef struct {
     VarBind items[RAIN_ENV_COUNT_MAX];
     uint32_t count;
+    char cown_neq_a[32][RAIN_IDENT_LEN_MAX];
+    char cown_neq_b[32][RAIN_IDENT_LEN_MAX];
+    uint32_t cown_neq_count;
 } Env;
 
 typedef struct {
@@ -34,6 +38,7 @@ typedef struct {
     uint32_t count;
     uint32_t next_idx;
     uint32_t scope_depth;
+    const Expr *loop_cond;
 } BlockSlice;
 
 typedef struct {

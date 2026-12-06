@@ -72,6 +72,9 @@ fn xfer_keys(src: inout List(KvEntry), dst: inout List(KvEntry), sk: read Bytes,
 }
 
 fn run_ring_worker(s0: Cown(List(KvEntry)), s1: Cown(List(KvEntry)), s2: Cown(List(KvEntry)), s3: Cown(List(KvEntry)), iters: Int, step: Int) -> Int {
+    if cown_id(s0) == cown_id(s1) or cown_id(s1) == cown_id(s2) or cown_id(s2) == cown_id(s3) or cown_id(s3) == cown_id(s0) {
+        return 0
+    }
     var i = 0
     var ops = 0
     while i < iters {

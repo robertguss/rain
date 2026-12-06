@@ -17,10 +17,10 @@ static TypeRef *check_list_basic(Checker *ck, Expr *e, Env *env,
             diag_add(ck->dl, "R303", e->line, e->col, "list_new cap must be Int", "pass Int");
         }
         TypeRef *et = type_make(ck->arena, tn, NULL, NULL);
-        if (type_is_linear(ck->prog, et, 0u) || type_extract_region(ck->prog, et, 0u) != NULL) {
+        if (type_forbidden_in_container(ck->prog, et)) {
             diag_add(ck->dl, "R303", e->line, e->col,
                      "List element cannot be linear or region-borrowed",
-                     "store value or owned elements in List");
+                     "store value or owned elements without regions in List");
         }
         return type_make(ck->arena, "Result", type_make(ck->arena, "List", et, NULL), &TY_INT);
     }

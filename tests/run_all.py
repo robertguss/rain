@@ -888,6 +888,106 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "module T\nvalue struct Box { v: Int }\nfn good() -> Int { with cown a = (Box { v: 0 }) { with cown b = (Box { v: 7 }) { let r = when (read a) { if a.v == 0 { retry }\n yield a.v } or when (read b) { if b.v == 0 { retry }\n yield b.v }\n return r } } }\n",
             None,
         ),
+        (
+            "reject_scoped_cown_struct_escape",
+            "module T\nstruct Holder { c: Cown(Int) }\nfn leak() -> Holder { with cown x = 42 { return Holder { c: x } } }\n",
+            "R101",
+        ),
+        (
+            "reject_scoped_cown_enum_escape",
+            "module T\nenum BoxC { Some(Cown(Int)), None }\nfn leak() -> BoxC { with cown x = 42 { return BoxC.Some(x) } }\n",
+            "R101",
+        ),
+        (
+            "reject_scoped_cown_inout_helper_escape",
+            "module T\nstruct Holder { c: Cown(Int) }\nfn stash(c: Cown(Int), out: inout Holder) -> Unit { out.c = c }\nfn bad() -> Int { var h = Holder { c: cown_new(1) }\n with cown x = 99 { stash(x, inout h) }\n return cown_read(h.c) }\n",
+            "R101",
+        ),
+        (
+            "reject_wuffs_4chain_while_overflow",
+            "module T\nfn bad() -> Int { var a = 0\n var b = 0\n var c = 0\n var d = 0\n var k = 0\n while k < 10 { let boom = d + 1\n _ = boom\n d = c\n c = b\n b = a\n a = 9223372036854775807\n k = k + 1 }\n return 0 }\n",
+            "R503",
+        ),
+        (
+            "reject_wuffs_scope_in_while_overflow",
+            "module T\nfn bad() -> Int { var x = 0\n var i = 0\n while i < 3 { let boom = x + 1\n _ = boom\n scope { spawn [var x] { x = 9223372036854775807 } }\n i = i + 1 }\n return 0 }\n",
+            "R503",
+        ),
+        (
+            "reject_wuffs_while_grow_len_stale_hi",
+            "module T\nfn bad() -> Int { var b = \"abc\"\n var i = 0\n while i < 10 { _ = bytes_push_byte(inout b, 65)\n i = i + 1 }\n let n = bytes_len(read b)\n let idx = 3 - n\n if idx < bytes_len(read b) { return b[idx] }\n return 0 }\n",
+            "R504",
+        ),
+        (
+            "reject_wuffs_assign_lhs_rhs_list_pop",
+            "module T\nfn bad() -> Result(Int, Int) { var xs = try list_new(Int, 4)\n defer list_free(take xs)\n _ = try list_push(inout xs, 10)\n if 0 < list_len(read xs) { xs[0] = try list_pop(inout xs) }\n return ok(0) }\n",
+            "R504",
+        ),
+        (
+            "reject_nll_while_backedge_outer_uaf",
+            "module T\nfn bad() -> Result(Int, Int) { var b = try buf_new(4)\n defer buf_free(take b)\n try buf_push_byte(inout b, 65)\n let sl = try buf_slice(read b, 0, 1)\n var i = 0\n while i < 2 { try buf_push_byte(inout b, 66)\n i = i + 1 }\n let v = try slice_byte_at(sl, 0)\n return ok(v) }\n",
+            "R104",
+        ),
+        (
+            "reject_nll_while_cond_uaf",
+            "module T\nfn bad() -> Result(Int, Int) { var b = try buf_new(4)\n defer buf_free(take b)\n try buf_push_byte(inout b, 65)\n let sl = try buf_slice(read b, 0, 1)\n var i = 0\n while slice_len(sl) > 0 and i < 2 { try buf_push_byte(inout b, 66)\n i = i + 1 }\n return ok(0) }\n",
+            "R104",
+        ),
+        (
+            "reject_arena_linear_element",
+            "module T\nlinear struct Token { id: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(Token, 4)\n defer arena_free(take a)\n let h = try arena_push(inout a, Token { id: 7 })\n _ = h\n return ok(0) }\n",
+            "R303",
+        ),
+        (
+            "reject_list_region_struct_element",
+            "module T\nstruct View[r] { s: Slice(r) }\nfn bad() -> Result(Int, Int) { var xs = try list_new(View, 4)\n defer list_free(take xs)\n return ok(list_len(read xs)) }\n",
+            "R303",
+        ),
+        (
+            "reject_cown_dynamic_alias_slice_mut",
+            "module T\nfn bad(a: Cown(ByteBuf), b: Cown(ByteBuf)) -> Unit { when (read a, inout b) { let sr = buf_slice(read a, 0, 1)\n match sr { ok(sl) => { _ = buf_push_byte(inout b, 66)\n _ = slice_byte_at(sl, 0) } err(_) => {} } } }\n",
+            "R603",
+        ),
+        (
+            "reject_cown_dynamic_alias_inout_call",
+            "module T\nfn mp(x: inout Int, y: inout Int) -> Unit { x +%= 1\n y +%= 2 }\nfn bad(a: Cown(Int), b: Cown(Int)) -> Unit { when (inout a, inout b) { mp(inout a, inout b) } }\n",
+            "R603",
+        ),
+        (
+            "reject_freeze_custom_defer_closer",
+            "module T\nfn custom(a: take Arena(Int)) -> Unit { arena_free(take a) }\nfn bad() -> Result(Int, Int) { var a = try arena_new(Int, 4)\n defer custom(take a)\n let h = try arena_push(inout a, 1)\n let fa = freeze(take a)\n defer frozen_free(take fa)\n return ok(fa[h]) }\n",
+            "R205",
+        ),
+        (
+            "reject_with_cown_sync_closer_in_when",
+            "module T\nfn sc(x: take Int) -> Unit { with cown i = x { when (read i) { _ = i } } }\nfn bad() -> Int { with cown a = 1 { when (read a) { with cown b = 2 { _ = a } close sc(take b) } }\n return 0 }\n",
+            "R606",
+        ),
+        (
+            "reject_wuffs_when_cown_int_alias",
+            "module T\nfn bad(a: Cown(Int), b: Cown(Int)) -> Int { return when (read a, inout b) { if a < 10 { b = 9223372036854775807\n yield a + 1 }\n yield 0 } }\n",
+            "R603",
+        ),
+        (
+            "reject_wuffs_when_cown_list_alias",
+            "module T\nfn bad(a: Cown(List(Int)), b: Cown(List(Int))) -> Int { return when (read a, inout b) { if 0 < list_len(read a) { _ = list_pop(inout b)\n yield a[0] }\n yield 0 } }\n",
+            "R603",
+        ),
+        (
+            "reject_scoped_cown_assign_unregioned_var",
+            "module T\nfn bad() -> Int { with cown a = 1 { var b = cown_new(2)\n b = a\n return cown_read(b) } }\n",
+            "R101",
+        ),
+        (
+            "accept_distinct_cown_id_guard",
+            "module T\nfn good(a: Cown(Int), b: Cown(Int)) -> Int { if cown_id(a) != cown_id(b) { return when (read a, inout b) { b +%= a\n yield b } }\n return 0 }\n",
+            None,
+        ),
+        (
+            "accept_with_cown_distinct_scopes_no_guard",
+            "module T\nfn good() -> Int { with cown a = 10 { with cown b = 20 { return when (inout a, inout b) { a +%= b\n yield a } } } }\n",
+            None,
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="rain-cases-") as tmpd:
@@ -917,7 +1017,25 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         fcp = json.loads(fcr.stdout)
         if fcr.returncode == 0 or "R001" not in [d["code"] for d in fcp.get("diagnostics", [])]:
             raise AssertionError(f"--forbid-comments failed to reject '//': {fcp}")
-    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 1}/{len(cases) + 1} safety cases")
+        p15 = td / "defer_handle_lifo.rain"
+        p15.write_text(
+            "module LifoTest\nlinear struct Audit { tag: Int }\n"
+            "fn flush_audit(a: take Audit) -> Unit with Stdio { let Audit { tag: _ } = a\n _ = stdio_write(read \"flushed\") }\n"
+            "fn inner() -> Int { handle Stdio with MockStdio { let log = Audit { tag: 1 }\n defer flush_audit(take log)\n return 7 } }\n"
+            "fn main() -> Int { handle Stdio with MockStdio { print_int(inner())\n print_int(stdio_mock_len()) }\n return 0 }\n"
+        )
+        r15 = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(p15)], env=env)
+        if r15.returncode != 0 or [ln.strip() for ln in r15.stdout.strip().splitlines()] != ["7", "7"]:
+            raise AssertionError(f"defer-in-handle LIFO failed: rc={r15.returncode} out={r15.stdout!r} err={r15.stderr!r}")
+        pcs = td / "cown_struct_ok.rain"
+        pcs.write_text(
+            "module CownStructOk\nstruct Holder { c: Cown(Int) }\n"
+            "fn main() -> Int { let h = Holder { c: cown_new(42) }\n print_int(cown_read(h.c))\n return 0 }\n"
+        )
+        rcs = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(pcs)], env=env)
+        if rcs.returncode != 0 or rcs.stdout.strip() != "42":
+            raise AssertionError(f"valid Cown struct field failed: rc={rcs.returncode} out={rcs.stdout!r} err={rcs.stderr!r}")
+    print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 3}/{len(cases) + 3} safety cases")
 
 
 def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:

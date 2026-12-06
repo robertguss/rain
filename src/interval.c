@@ -34,8 +34,11 @@ typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     Interval range;
     Interval len_range;
+    int64_t max_len;
     char len_of[RAIN_IDENT_LEN_MAX];
     bool is_container;
+    bool is_when_cown;
+    const TypeRef *cown_type;
 } IVar;
 
 typedef struct {
@@ -155,6 +158,7 @@ static void istate_push(IState *s, const char *name, const TypeRef *ty, Interval
     v->range = range;
     int64_t cap = container_max_len(ty);
     v->is_container = (cap > 0);
+    v->max_len = cap;
     v->len_range = iv_make(0, cap);
 }
 
@@ -461,6 +465,28 @@ static Interval eval_binary_iv(IChecker *ic, Expr *e, IState *s, bool check_ops)
     return safe ? iv_make((int64_t)lo, (int64_t)hi) : iv_clamp_i128(lo, hi);
 }
 
+static void istate_invalidate_when_aliases(IState *s, const char *name, bool keep_lt_len) {
+    const IVar *src = istate_find_c(s, name);
+    if (src == NULL || !src->is_when_cown || src->cown_type == NULL) { return; }
+    const TypeRef *cty = src->cown_type;
+    for (uint32_t i = 0u; i < s->var_count; i++) {
+        IVar *v = &s->vars[i];
+        if (!v->is_when_cown || strcmp(v->name, name) == 0 || !type_eq(v->cown_type, cty)) {
+            continue;
+        }
+        istate_invalidate_var(s, v->name, keep_lt_len);
+        if (keep_lt_len) {
+            if (v->is_container) { v->len_range.hi = v->max_len; }
+        } else {
+            v->range = iv_top();
+            v->len_of[0] = '\0';
+            if (v->is_container) { v->len_range = iv_make(0, v->max_len); }
+        }
+    }
+}
+
+static const char *iv_root_var(const Expr *e);
+
 static void apply_call_side_effects(IChecker *ic, const Expr *e, IState *s) {
     const char *c = e->u.call.callee;
     bool is_builtin = (e->u.call.callee_mod[0] == '\0' &&
@@ -470,25 +496,26 @@ static void apply_call_side_effects(IChecker *ic, const Expr *e, IState *s) {
         const CallArg *ca = &e->u.call.args[i];
         bool is_inout = (fn != NULL && i < fn->param_count && fn->params[i].mode == MODE_INOUT) ||
                         (ca->has_explicit_mode && ca->mode == MODE_INOUT);
-        if (!is_inout || ca->expr->kind != EX_VAR) { continue; }
-        const char *vn = ca->expr->u.var_name;
+        const char *vn = iv_root_var(ca->expr);
+        if (!is_inout || vn == NULL) { continue; }
         if (is_builtin && strcmp(c, "list_set") == 0) { continue; }
         IVar *iv = istate_find(s, vn);
         if (is_builtin && is_append_only_builtin(c)) {
             istate_invalidate_var(s, vn, true);
             if (iv != NULL && iv->is_container) {
-                int64_t cap = container_max_len(ca->expr->resolved_type);
-                iv->len_range.hi = cap;
+                iv->len_range.hi = iv->max_len;
             }
+            istate_invalidate_when_aliases(s, vn, true);
         } else {
             istate_invalidate_var(s, vn, false);
             if (iv != NULL) {
                 iv->range = iv_top();
                 iv->len_of[0] = '\0';
                 if (iv->is_container) {
-                    iv->len_range = iv_make(0, container_max_len(ca->expr->resolved_type));
+                    iv->len_range = iv_make(0, iv->max_len);
                 }
             }
+            istate_invalidate_when_aliases(s, vn, false);
         }
     }
 }
@@ -527,6 +554,8 @@ static Interval eval_when_iv(IChecker *ic, const Expr *e, IState *s) {
         IState *ws = istate_clone(ic, s);
         for (uint32_t i = 0u; i < arm->cown_count; i++) {
             istate_push(ws, arm->cowns[i], arm->elem_types[i], iv_top());
+            IVar *wv = istate_find(ws, arm->cowns[i]);
+            if (wv != NULL) { wv->is_when_cown = true; wv->cown_type = arm->elem_types[i]; }
         }
         (void)check_iv_block(ic, arm->body, arm->body_count, ws);
     }
@@ -746,6 +775,9 @@ static const char *iv_root_var(const Expr *e) {
     return NULL;
 }
 
+static void collect_block_mods(const Program *prog, Stmt *const *stmts,
+                               uint32_t count, ModSet *ms);
+
 static void collect_expr_mods(const Program *prog, const Expr *e, ModSet *ms) {
     if (e == NULL) { return; }
     if (e->kind == EX_FIELD) { collect_expr_mods(prog, e->u.field.base, ms); }
@@ -766,6 +798,11 @@ static void collect_expr_mods(const Program *prog, const Expr *e, ModSet *ms) {
         for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
             collect_expr_mods(prog, e->u.elit.args[i], ms);
         }
+    } else if (e->kind == EX_WHEN) {
+        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+            collect_block_mods(prog, e->u.when_ex.arms[a].body,
+                               e->u.when_ex.arms[a].body_count, ms);
+        }
     } else if (e->kind == EX_CALL) {
         const FnDef *fn = find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
         bool keep_len = (fn == NULL && e->u.call.callee_mod[0] == '\0' &&
@@ -775,8 +812,9 @@ static void collect_expr_mods(const Program *prog, const Expr *e, ModSet *ms) {
             collect_expr_mods(prog, ca->expr, ms);
             bool is_io = (fn != NULL && i < fn->param_count && fn->params[i].mode == MODE_INOUT) ||
                          (ca->has_explicit_mode && ca->mode == MODE_INOUT);
-            if (is_io && ca->expr->kind == EX_VAR) {
-                modset_add(ms, ca->expr->u.var_name, !keep_len);
+            const char *rv = iv_root_var(ca->expr);
+            if (is_io && rv != NULL) {
+                modset_add(ms, rv, !keep_len);
             }
         }
     }
@@ -828,6 +866,15 @@ static void collect_block_mods(const Program *prog, Stmt *const *stmts,
             for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
                 collect_block_mods(prog, st->u.when_st.arms[a].body,
                                    st->u.when_st.arms[a].body_count, ms);
+            }
+        } else if (st->kind == ST_SCOPE) {
+            for (uint32_t sp = 0u; sp < st->u.scope_st.spawn_count; sp++) {
+                const SpawnBlock *sb = &st->u.scope_st.spawns[sp];
+                for (uint32_t c = 0u; c < sb->capture_count; c++) {
+                    if (sb->captures[c].is_mut) {
+                        modset_add(ms, sb->captures[c].name, true);
+                    }
+                }
             }
         } else if (st->kind == ST_HANDLE) {
             collect_block_mods(prog, st->u.handle_st.body, st->u.handle_st.body_count, ms);
@@ -968,10 +1015,11 @@ static void check_iv_while(IChecker *ic, Stmt *st, IState *s) {
     for (uint32_t i = 0u; i < ms.count; i++) {
         if (ms.len_changed[i]) {
             istate_invalidate_var(head, ms.names[i], false);
+            istate_invalidate_when_aliases(head, ms.names[i], false);
             IVar *hv = istate_find(head, ms.names[i]);
             if (hv != NULL) {
                 hv->len_of[0] = '\0';
-                if (hv->is_container) { hv->len_range.lo = 0; }
+                if (hv->is_container) { hv->len_range = iv_make(0, hv->max_len); }
             }
         }
     }
@@ -985,7 +1033,7 @@ static void check_iv_while(IChecker *ic, Stmt *st, IState *s) {
         return;
     }
     seed_while_bound(ic, st->u.while_st.cond, s, &ms, head);
-    for (uint32_t iter = 0u; iter < 3u; iter++) {
+    for (uint32_t iter = 0u; iter < 8u; iter++) {
         size_t imark = ic->arena->offset_bytes;
         IState *body_s = istate_clone(ic, head);
         apply_cond_fact(ic, body_s, st->u.while_st.cond, true);
@@ -995,12 +1043,10 @@ static void check_iv_while(IChecker *ic, Stmt *st, IState *s) {
         bool widened = !bret && widen_from_body(head, body_s, &ms);
         ic->arena->offset_bytes = imark;
         if (!widened) { break; }
-        if (iter == 2u) {
+        if (iter == 7u) {
             for (uint32_t i = 0u; i < ms.count; i++) {
                 IVar *hv = istate_find(head, ms.names[i]);
-                if (hv != NULL && (hv->range.lo == INT64_MIN || hv->range.hi == INT64_MAX)) {
-                    hv->range = iv_top();
-                }
+                if (hv != NULL) { hv->range = iv_top(); }
             }
         }
     }
@@ -1071,7 +1117,7 @@ static void check_iv_scope(IChecker *ic, Stmt *st, IState *s) {
                 if (cv != NULL) {
                     cv->range = iv_top();
                     cv->len_of[0] = '\0';
-                    if (cv->is_container) { cv->len_range.lo = 0; }
+                    if (cv->is_container) { cv->len_range = iv_make(0, cv->max_len); }
                 }
             }
         }
@@ -1124,8 +1170,8 @@ static bool check_iv_stmt_block(IChecker *ic, Stmt *st, IState *s) {
 
 static void check_iv_assign(IChecker *ic, Stmt *st, IState *s) {
     Expr *lhs = st->u.assign_st.lhs;
-    Interval cur_iv = eval_expr_iv(ic, lhs, s, true);
     Interval val_iv = eval_expr_iv(ic, st->u.assign_st.value, s, true);
+    Interval cur_iv = eval_expr_iv(ic, lhs, s, true);
     TokKind op = st->u.assign_st.op;
     Interval res_iv = val_iv;
     if (op != TK_EQ) {
@@ -1157,6 +1203,7 @@ static void check_iv_assign(IChecker *ic, Stmt *st, IState *s) {
         char len_t[RAIN_IDENT_LEN_MAX];
         bool has_lt = (op == TK_EQ) && extract_len_target(s, st->u.assign_st.value, len_t);
         istate_invalidate_var(s, lhs->u.var_name, false);
+        istate_invalidate_when_aliases(s, lhs->u.var_name, false);
         IVar *v = istate_find(s, lhs->u.var_name);
         if (v != NULL) {
             v->range = res_iv;
