@@ -39,8 +39,8 @@ Every Rain type belongs to exactly one ownership class:
 
 ### Zero-GC Fault Containment (`isolate { ... }`)
 - `let r = isolate { ... yield val }` evaluates a panic-capable block into `Result(T, Int)` while discharging `with Panic` lexically.
-- Static isolation barriers (`R608`): an `isolate` block cannot mutate outer `var`s, cannot acquire outer `Cown`s via `when`, cannot run `scope`/`spawn`, and cannot yield `Linear` or local-region-borrowed values.
-- On any trap (division by zero `err(90)`, signed overflow `err(91)`, explicit `panic(code)` returning `err(code)`), Rain unwinds all local `with`, `defer`, and `with cown` cleanups in strict LIFO order with zero leaked bytes and zero poisoned outer state.
+- Static isolation barriers (`R608`): an `isolate` block cannot mutate outer `var`s, cannot acquire or capture outer `Cown`s, cannot run `scope`/`spawn` (directly or transitively), cannot use `return`/`try`/`expect`, and cannot yield `Linear` or local-region-borrowed values. Unmanaged live linear locals across any panic-capable call or unproved trapping op are statically rejected (`R201`).
+- On any trap (division by zero `err(90)`, signed overflow `err(91)`, byte-range trap `err(92)`, explicit diverging `panic(code)` returning `err(code)`), Rain unwinds all local `with`, `defer`, `with cown` resources, active `handle` frames, and held `when` locks in strict LIFO order via a thread-local cleanup stack with zero leaked bytes and zero poisoned outer state.
 
 ---
 

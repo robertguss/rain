@@ -189,6 +189,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/v03a_generics_wire.rain", ["999999901525"]),
         ("examples/v03b_vopr_sim.rain", ["611"]),
         ("examples/v03c_isolate.rain", ["505"]),
+        ("examples/workloads/raft_lite.rain", ["1616"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -203,6 +204,8 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
+        for nid in (0, 1, 2):
+            pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
         print(f"PASS [native run dev+san & release] {rel} -> {want}")
 
 
@@ -1481,16 +1484,19 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/v03a_generics_wire.rain", 1),
         ("examples/v03b_vopr_sim.rain", 1),
         ("examples/v03c_isolate.rain", 1),
+        ("examples/workloads/raft_lite.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
+        for nid in (0, 1, 2):
+            pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
         if res.returncode != 0:
             raise AssertionError(f"rain test {rel} failed: {res.stdout} {res.stderr}")
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 21/21 inline tests across 19 modules")
+    print("PASS [rain test --json --sanitize] 22/22 inline tests across 20 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -1652,6 +1658,9 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             ("examples/region_memory_v02.rain", ["155", "648", "48"]),
             ("examples/boc_retry_or.rain", ["2422"]),
             ("examples/sim_kv_cluster.rain", ["1020"]),
+            ("examples/v03b_vopr_sim.rain", ["611"]),
+            ("examples/v03c_isolate.rain", ["505"]),
+            ("examples/workloads/raft_lite.rain", ["1616"]),
         ]:
             wc = td / (pathlib.Path(wrel).stem + ".c")
             wbin = td / (pathlib.Path(wrel).stem + "_tsan")
@@ -1664,9 +1673,12 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             wrr = subprocess.run([str(wbin)], text=True, capture_output=True, timeout=20)
             pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
             pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
+            pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
+            for nid in (0, 1, 2):
+                pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
             if wrr.returncode != 0 or [ln.strip() for ln in wrr.stdout.strip().splitlines()] != wwant:
                 raise AssertionError(f"{wrel} TSan failed rc={wrr.returncode} out={wrr.stdout!r} err={wrr.stderr!r}")
-    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, KV store, HTTP/1.1 TCP server, event broker, FrozenArena & retry/or: 0 deadlocks, 0 races")
+    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, KV store, HTTP/1.1 TCP server, event broker, FrozenArena, retry/or, v03b/c & 3-node Raft-lite: 0 deadlocks, 0 races")
 
 
 def check_ffi_security_gates(cache_dir: pathlib.Path) -> None:
@@ -2142,7 +2154,14 @@ def check_deterministic_sim(cache_dir: pathlib.Path) -> None:
         torn_len = int(w_torn.stdout.strip())
         if clean_len != 8 or not (8 < torn_len < 27):
             raise AssertionError(f"WAL crash/torn-write check failed: clean_len={clean_len} (want 8), torn_len={torn_len} (want 9..26)")
-    print(f"PASS [v0.3b VOPR rain sim] 100/100 cluster ({p1['faults_injected']} faults) + 250/250 event_broker ({p_brk['faults_injected']} faults) + 50/50 v03b_vopr ({p_v03b['faults_injected']} faults) + bit-for-bit schedule determinism ({len(distinct_traces)} schedules) + instant deadlock (rc=99) + asymmetric TCP partition/heal + WAL torn-write crash recovery ({clean_len}B clean / {torn_len}B torn)")
+    r_raft = run_cmd(
+        [sys.executable, str(RAIN_CLI), "sim", "--seeds", "1000", "--faults", "net,files,clock,sched,crash", "--rate", "15", "--sanitize", "--json", "examples/workloads/raft_lite.rain"],
+        env=env,
+    )
+    p_raft = json.loads(r_raft.stdout)
+    if r_raft.returncode != 0 or not p_raft["ok"] or p_raft["passed"] != 1000 or p_raft["faults_injected"] < 20000:
+        raise AssertionError(f"1000-seed Raft-lite VOPR hammer failed: {p_raft}")
+    print(f"PASS [v0.3d VOPR rain sim] 1000/1000 Raft-lite ({p_raft['faults_injected']} faults / {p_raft['events_observed']} events) + 100/100 cluster ({p1['faults_injected']} faults) + 250/250 event_broker ({p_brk['faults_injected']} faults) + 50/50 v03b_vopr ({p_v03b['faults_injected']} faults) + bit-for-bit schedule determinism ({len(distinct_traces)} schedules) + instant deadlock (rc=99) + asymmetric TCP partition/heal + WAL torn-write crash recovery ({clean_len}B clean / {torn_len}B torn)")
 
 
 def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
@@ -2527,7 +2546,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1–6 (RAIN v0.2) CHECKS PASSED")
+    print("\nALL PHASE 1–7 (RAIN v0.3) CHECKS PASSED")
     return 0
 
 

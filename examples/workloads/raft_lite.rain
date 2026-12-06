@@ -1,0 +1,831 @@
+module RaftLite
+
+const RAFT_MAGIC: Int = 21062
+const WAL_MAGIC: Int = 22354
+const ROLE_FOLLOWER: Int = 0
+const ROLE_CANDIDATE: Int = 1
+const ROLE_LEADER: Int = 2
+const RPC_REQ_VOTE: Int = 1
+const RPC_VOTE_RESP: Int = 2
+const RPC_APPEND: Int = 3
+const RPC_APPEND_RESP: Int = 4
+const RPC_CMD_ELECT: Int = 5
+const RPC_CMD_PROPOSE: Int = 6
+const RPC_CMD_SYNC: Int = 7
+const RPC_CMD_STATUS: Int = 8
+const RPC_SHUTDOWN: Int = 9
+
+enum Maybe[T] {
+    None,
+    Some(T)
+}
+
+value struct Pair[A, B] {
+    first: A,
+    second: B
+}
+
+value struct LogEntry {
+    term: u16,
+    idx: u16,
+    cmd: u32
+}
+
+wire(be) struct RaftRpc {
+    magic: u16,
+    kind: u8,
+    src_id: u8,
+    term: u16,
+    log_idx: u16,
+    log_term: u16,
+    commit_idx: u16,
+    cmd: u32,
+    flags: u16,
+    checksum: u16
+}
+
+wire(be) struct WalRec {
+    magic: u16,
+    term: u16,
+    idx: u16,
+    checksum: u16,
+    cmd: u32
+}
+
+value struct ClusterPorts {
+    p0: Int,
+    p1: Int,
+    p2: Int,
+    ready: Int
+}
+
+value struct SafetyLedger {
+    term1_leader: Int,
+    term2_leader: Int,
+    election_violations: Int,
+    rejected_bad_frames: Int,
+    stopped_mask: Int
+}
+
+value struct NodeMeta {
+    id: Int,
+    term: Int,
+    voted_for: Int,
+    role: Int,
+    commit_idx: Int
+}
+
+fn unwrap_maybe[T](m: Maybe(T), fallback: T) -> T {
+    match m {
+        Maybe.Some(v) => {
+            return v
+        }
+        Maybe.None => {
+            return fallback
+        }
+    }
+}
+
+fn pair_first[A, B](p: Pair(A, B)) -> A {
+    return p.first
+}
+
+fn pair_second[A, B](p: Pair(A, B)) -> B {
+    return p.second
+}
+
+fn log_get_opt[T](xs: read List(T), idx: Int) -> Maybe(T) {
+    if idx >= 0 and idx < list_len(read xs) {
+        return Maybe.Some(xs[idx])
+    }
+    return Maybe.None
+}
+
+fn rpc_checksum(kind: Int, src: Int, term: Int, lidx: Int, lterm: Int, cidx: Int, cmd: Int, flags: Int) -> Int {
+    let a = ((RAFT_MAGIC ^ (kind << 8)) ^ src) ^ (term << 3)
+    let b = ((lidx << 5) ^ (lterm << 2)) ^ cidx
+    let c = ((cmd >> 16) ^ (cmd & 65535)) ^ (flags << 4)
+    return ((a ^ b) ^ c) & 65535
+}
+
+fn make_rpc(kind: Int, src: Int, term: Int, lidx: Int, lterm: Int, cidx: Int, cmd: Int, flags: Int) -> RaftRpc {
+    let k = kind & 255
+    let s = src & 255
+    let t = term & 65535
+    let li = lidx & 65535
+    let lt = lterm & 65535
+    let ci = cidx & 65535
+    let cm = cmd & 4294967295
+    let fl = flags & 65535
+    let chk = rpc_checksum(k, s, t, li, lt, ci, cm, fl) & 65535
+    return RaftRpc { magic: RAFT_MAGIC, kind: k, src_id: s, term: t, log_idx: li, log_term: lt, commit_idx: ci, cmd: cm, flags: fl, checksum: chk }
+}
+
+fn decode_rpc_strict(raw: read Bytes) -> RaftRpc with Panic {
+    let hsz = wire_size(RaftRpc)
+    let n = bytes_len(read raw)
+    if n < hsz {
+        panic(51)
+    }
+    let seg = raw[0 .. hsz]
+    let v = wire_view(RaftRpc, seg)
+    if v.magic != RAFT_MAGIC {
+        panic(52)
+    }
+    if v.kind < RPC_REQ_VOTE or v.kind > RPC_SHUTDOWN {
+        panic(54)
+    }
+    let want = rpc_checksum(v.kind, v.src_id, v.term, v.log_idx, v.log_term, v.commit_idx, v.cmd, v.flags)
+    if v.checksum != want {
+        panic(53)
+    }
+    return RaftRpc { magic: v.magic, kind: v.kind, src_id: v.src_id, term: v.term, log_idx: v.log_idx, log_term: v.log_term, commit_idx: v.commit_idx, cmd: v.cmd, flags: v.flags, checksum: v.checksum }
+}
+
+fn decode_rpc_isolated(raw: read Bytes) -> Result(RaftRpc, Int) {
+    return isolate {
+        yield decode_rpc_strict(read raw)
+    }
+}
+
+fn wal_checksum(term: Int, idx: Int, cmd: Int) -> Int {
+    let mix = ((WAL_MAGIC ^ (term << 4)) ^ (idx << 7)) ^ ((cmd >> 16) ^ (cmd & 65535))
+    return mix & 65535
+}
+
+fn wal_path_for(node_id: Int) -> Bytes {
+    if node_id == 0 {
+        return "/tmp/rain_raft_n0.wal"
+    } else if node_id == 1 {
+        return "/tmp/rain_raft_n1.wal"
+    }
+    return "/tmp/rain_raft_n2.wal"
+}
+
+fn wal_persist_synced(path: read Bytes, log: read List(LogEntry)) -> Result(Int, Int) with Files {
+    var b = try buf_new(64)
+    defer buf_free(take b)
+    var i = 0
+    while i < list_len(read log) {
+        let e = log[i]
+        let chk = wal_checksum(e.term, e.idx, e.cmd) & 65535
+        let rec = WalRec { magic: WAL_MAGIC, term: e.term, idx: e.idx, checksum: chk, cmd: e.cmd }
+        try wire_append(inout b, rec)
+        i = i + 1
+    }
+    var tries = 0
+    while tries < 48 {
+        let wr = file_write_buf(read path, read b)
+        if is_ok(wr) {
+            let sr = file_sync(read path)
+            if is_ok(sr) {
+                return wr
+            }
+        }
+        sim_yield()
+        tries = tries + 1
+    }
+    return err(20)
+}
+
+fn wal_verify_crash_recovery(path: read Bytes, log: read List(LogEntry)) -> Result(Int, Int) with Files {
+    _ = try wal_persist_synced(read path, read log)
+    var dirty = try buf_new(128)
+    defer buf_free(take dirty)
+    var i = 0
+    while i < list_len(read log) {
+        let e = log[i]
+        let chk = wal_checksum(e.term, e.idx, e.cmd) & 65535
+        try wire_append(inout dirty, WalRec { magic: WAL_MAGIC, term: e.term, idx: e.idx, checksum: chk, cmd: e.cmd })
+        i = i + 1
+    }
+    let bad_chk = wal_checksum(2, 4, 888) & 65535
+    try wire_append(inout dirty, WalRec { magic: WAL_MAGIC, term: 2, idx: 4, checksum: bad_chk, cmd: 888 })
+    _ = file_write_buf(read path, read dirty)
+    sim_crash_recover()
+    var tries = 0
+    while tries < 48 {
+        let rr = file_read_buf(read path, 512)
+        match rr {
+            ok(rb) => {
+                var rbuf = rb
+                defer buf_free(take rbuf)
+                let n = buf_len(read rbuf)
+                let rsz = wire_size(WalRec)
+                var off = 0
+                var sum = 0
+                var durable_cnt = 0
+                while off <= n - rsz {
+                    let seg = rbuf[off .. off + rsz]
+                    let vw = wire_view(WalRec, seg)
+                    let want = wal_checksum(vw.term, vw.idx, vw.cmd)
+                    if vw.magic == WAL_MAGIC and vw.checksum == want and vw.idx <= 3 {
+                        sum +%= vw.cmd
+                        durable_cnt = durable_cnt +% 1
+                    }
+                    off = off + rsz
+                }
+                if durable_cnt == 3 and sum == 404 {
+                    _ = try wal_persist_synced(read path, read log)
+                    return ok(sum)
+                }
+                return err(22)
+            }
+            err(_) => {
+                sim_yield()
+                tries = tries + 1
+            }
+        }
+    }
+    return err(21)
+}
+
+fn peer_ports_for(ports: ClusterPorts, node_id: Int) -> Pair(Int, Int) {
+    if node_id == 0 {
+        return Pair { first: ports.p1, second: ports.p2 }
+    } else if node_id == 1 {
+        return Pair { first: ports.p0, second: ports.p2 }
+    }
+    return Pair { first: ports.p0, second: ports.p1 }
+}
+
+fn rpc_roundtrip(port: Int, req: RaftRpc, max_tries: Int) -> Maybe(RaftRpc) with Net {
+    let wire_res = wire_to_bytes(req)
+    match wire_res {
+        ok(payload) => {
+            var tries = 0
+            while tries < max_tries {
+                let cr = tcp_connect_local(port)
+                match cr {
+                    ok(s) => {
+                        let sock = s
+                        defer tcp_close_stream(take sock)
+                        if is_ok(tcp_send(read sock, read payload)) {
+                            let rr = tcp_recv(read sock)
+                            match rr {
+                                ok(raw) => {
+                                    let dec = decode_rpc_isolated(read raw)
+                                    match dec {
+                                        ok(resp) => {
+                                            return Maybe.Some(resp)
+                                        }
+                                        err(_) => {
+                                            sim_yield()
+                                        }
+                                    }
+                                }
+                                err(_) => {
+                                    sim_yield()
+                                }
+                            }
+                        } else {
+                            sim_yield()
+                        }
+                    }
+                    err(_) => {
+                        sim_yield()
+                    }
+                }
+                tries = tries + 1
+            }
+            return Maybe.None
+        }
+        err(_) => {
+            return Maybe.None
+        }
+    }
+}
+
+fn send_raw_once(port: Int, payload: read Bytes) -> Bool with Net {
+    var tries = 0
+    while tries < 32 {
+        let cr = tcp_connect_local(port)
+        match cr {
+            ok(s) => {
+                let sock = s
+                defer tcp_close_stream(take sock)
+                if is_ok(tcp_send(read sock, read payload)) {
+                    _ = tcp_recv(read sock)
+                    return true
+                }
+            }
+            err(_) => {
+                sim_yield()
+            }
+        }
+        sim_yield()
+        tries = tries + 1
+    }
+    return false
+}
+
+fn log_last_term(log: read List(LogEntry)) -> Int {
+    let n = list_len(read log)
+    if n == 0 {
+        return 0
+    }
+    let last = unwrap_maybe(log_get_opt(read log, n - 1), LogEntry { term: 0, idx: 0, cmd: 0 })
+    return last.term
+}
+
+fn log_committed_sum(log: read List(LogEntry), commit_idx: Int) -> Int {
+    var i = 0
+    var acc = 0
+    let n = list_len(read log)
+    while i < n {
+        if i < commit_idx {
+            acc +%= log[i].cmd
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+fn record_elected_leader(ledger: Cown(SafetyLedger), term: Int, node_id: Int) -> Unit {
+    when (inout ledger) {
+        if term == 1 {
+            if ledger.term1_leader >= 0 and ledger.term1_leader != node_id {
+                ledger.election_violations +%= 1
+            }
+            ledger.term1_leader = node_id
+        } else if term == 2 {
+            if ledger.term2_leader >= 0 and ledger.term2_leader != node_id {
+                ledger.election_violations +%= 1
+            }
+            ledger.term2_leader = node_id
+        }
+    }
+}
+
+fn apply_append_entry(meta: inout NodeMeta, log: inout List(LogEntry), req: RaftRpc, wal_path: read Bytes) -> Bool with Files {
+    if req.term < meta.term {
+        return false
+    }
+    if req.term > meta.term {
+        meta.term = req.term
+        meta.voted_for = -1
+        meta.role = ROLE_FOLLOWER
+    } else if meta.role != ROLE_FOLLOWER {
+        meta.role = ROLE_FOLLOWER
+    }
+    if req.log_idx > 0 and req.cmd > 0 {
+        let pos = req.log_idx - 1
+        let n = list_len(read log)
+        if pos < n {
+            let cur = unwrap_maybe(log_get_opt(read log, pos), LogEntry { term: 0, idx: 0, cmd: 0 })
+            if cur.term != req.log_term or cur.cmd != req.cmd {
+                while list_len(read log) > pos {
+                    _ = list_pop(inout log)
+                }
+                _ = list_push(inout log, LogEntry { term: req.log_term & 65535, idx: req.log_idx & 65535, cmd: req.cmd & 4294967295 })
+            }
+        } else if pos == n {
+            _ = list_push(inout log, LogEntry { term: req.log_term & 65535, idx: req.log_idx & 65535, cmd: req.cmd & 4294967295 })
+        } else {
+            return false
+        }
+        _ = wal_persist_synced(read wal_path, read log)
+    }
+    let n2 = list_len(read log)
+    if req.commit_idx > meta.commit_idx {
+        if req.commit_idx <= n2 {
+            meta.commit_idx = req.commit_idx
+        } else {
+            meta.commit_idx = n2
+        }
+    }
+    return true
+}
+
+fn handle_cmd_elect(meta: inout NodeMeta, log: read List(LogEntry), peers: Pair(Int, Int), ledger: Cown(SafetyLedger), target_term: Int) -> RaftRpc with Net {
+    let lidx = list_len(read log)
+    let lterm = log_last_term(read log)
+    if meta.role == ROLE_LEADER and meta.term == target_term {
+        return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, 0, 1)
+    }
+    if target_term > meta.term {
+        meta.term = target_term
+    } else {
+        meta.term = meta.term +% 1
+    }
+    meta.role = ROLE_CANDIDATE
+    meta.voted_for = meta.id
+    let rv = make_rpc(RPC_REQ_VOTE, meta.id, meta.term, lidx, lterm, meta.commit_idx, 0, 0)
+    var votes = 1
+    var got_a = false
+    var got_b = false
+    var round = 0
+    while round < 6 and votes < 2 {
+        if not got_a {
+            match rpc_roundtrip(pair_first(peers), rv, 6) {
+                Maybe.Some(resp) => {
+                    got_a = true
+                    if resp.term > meta.term {
+                        meta.term = resp.term
+                        meta.role = ROLE_FOLLOWER
+                        meta.voted_for = -1
+                        return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, 0, 0)
+                    }
+                    if resp.flags == 1 {
+                        votes = votes +% 1
+                    }
+                }
+                Maybe.None => {
+                    sim_yield()
+                }
+            }
+        }
+        if not got_b and votes < 2 {
+            match rpc_roundtrip(pair_second(peers), rv, 6) {
+                Maybe.Some(resp) => {
+                    got_b = true
+                    if resp.term > meta.term {
+                        meta.term = resp.term
+                        meta.role = ROLE_FOLLOWER
+                        meta.voted_for = -1
+                        return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, 0, 0)
+                    }
+                    if resp.flags == 1 {
+                        votes = votes +% 1
+                    }
+                }
+                Maybe.None => {
+                    sim_yield()
+                }
+            }
+        }
+        round = round + 1
+    }
+    if votes >= 2 {
+        meta.role = ROLE_LEADER
+        record_elected_leader(ledger, meta.term, meta.id)
+        return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, 0, 1)
+    }
+    meta.role = ROLE_FOLLOWER
+    return make_rpc(RPC_VOTE_RESP, meta.id, meta.term, lidx, lterm, meta.commit_idx, 0, 0)
+}
+
+fn handle_cmd_propose(meta: inout NodeMeta, log: inout List(LogEntry), peers: Pair(Int, Int), wal_path: read Bytes, cmd: Int) -> RaftRpc with Net, Files {
+    if meta.role != ROLE_LEADER {
+        return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, list_len(read log), 0, meta.commit_idx, 0, 0)
+    }
+    var ci = 0
+    let cur_n = list_len(read log)
+    while ci < cur_n {
+        if log[ci].cmd == cmd {
+            if ci < meta.commit_idx {
+                return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, log[ci].idx, log[ci].term, meta.commit_idx, cmd, 1)
+            }
+            return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, cur_n, 0, meta.commit_idx, 0, 0)
+        }
+        ci = ci + 1
+    }
+    let next_idx = cur_n +% 1
+    let entry = LogEntry { term: meta.term & 65535, idx: next_idx & 65535, cmd: cmd & 4294967295 }
+    _ = list_push(inout log, entry)
+    let ae = make_rpc(RPC_APPEND, meta.id, meta.term, next_idx, meta.term, meta.commit_idx, cmd, 0)
+    var acks = 1
+    var ok_a = false
+    var ok_b = false
+    var round = 0
+    while round < 6 and (not ok_a or not ok_b) {
+        if not ok_a {
+            match rpc_roundtrip(pair_first(peers), ae, 6) {
+                Maybe.Some(resp) => {
+                    if resp.term > meta.term {
+                        meta.term = resp.term
+                        meta.role = ROLE_FOLLOWER
+                        meta.voted_for = -1
+                        return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, list_len(read log), 0, meta.commit_idx, 0, 0)
+                    }
+                    if resp.flags == 1 {
+                        ok_a = true
+                        acks = acks +% 1
+                    }
+                }
+                Maybe.None => {
+                    sim_yield()
+                }
+            }
+        }
+        if not ok_b {
+            match rpc_roundtrip(pair_second(peers), ae, 6) {
+                Maybe.Some(resp) => {
+                    if resp.term > meta.term {
+                        meta.term = resp.term
+                        meta.role = ROLE_FOLLOWER
+                        meta.voted_for = -1
+                        return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, list_len(read log), 0, meta.commit_idx, 0, 0)
+                    }
+                    if resp.flags == 1 {
+                        ok_b = true
+                        acks = acks +% 1
+                    }
+                }
+                Maybe.None => {
+                    sim_yield()
+                }
+            }
+        }
+        round = round + 1
+    }
+    if acks >= 2 {
+        meta.commit_idx = next_idx
+        _ = wal_persist_synced(read wal_path, read log)
+        return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, next_idx, meta.term, meta.commit_idx, cmd, 1)
+    }
+    return make_rpc(RPC_APPEND_RESP, meta.id, meta.term, list_len(read log), 0, meta.commit_idx, 0, 0)
+}
+
+fn sync_peer_full(meta: NodeMeta, log: read List(LogEntry), peer_port: Int) -> Bool with Net {
+    var i = 0
+    let n = list_len(read log)
+    while i < n {
+        let e = log[i]
+        let ae = make_rpc(RPC_APPEND, meta.id, meta.term, e.idx, e.term, meta.commit_idx, e.cmd, 0)
+        match rpc_roundtrip(peer_port, ae, 36) {
+            Maybe.Some(resp) => {
+                if resp.flags != 1 {
+                    return false
+                }
+            }
+            Maybe.None => {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn run_raft_node(node_id: Int, ports_c: Cown(ClusterPorts), ledger: Cown(SafetyLedger)) -> Result(Int, Int) with Net, Files {
+    let lst = try tcp_listen(0)
+    defer tcp_close_listener(take lst)
+    let my_port = tcp_local_port(read lst)
+    when (inout ports_c) {
+        if node_id == 0 {
+            ports_c.p0 = my_port
+        } else if node_id == 1 {
+            ports_c.p1 = my_port
+        } else {
+            ports_c.p2 = my_port
+        }
+        ports_c.ready +%= 1
+    }
+    let all_ports = when (read ports_c) {
+        if ports_c.ready < 3 {
+            retry
+        }
+        yield ports_c
+    }
+    let peers = peer_ports_for(all_ports, node_id)
+    let wal_path = wal_path_for(node_id)
+    var log = try list_new(LogEntry, 2)
+    defer list_free(take log)
+    var meta = NodeMeta { id: node_id, term: 0, voted_for: -1, role: ROLE_FOLLOWER, commit_idx: 0 }
+    var running = true
+    while running {
+        let ar = tcp_accept(read lst)
+        match ar {
+            ok(conn0) => {
+                let conn = conn0
+                defer tcp_close_stream(take conn)
+                let rr = tcp_recv(read conn)
+                match rr {
+                    ok(raw) => {
+                        if bytes_len(read raw) > 0 {
+                            match decode_rpc_isolated(read raw) {
+                                ok(req) => {
+                                    var reply = make_rpc(RPC_APPEND_RESP, meta.id, meta.term, 0, 0, meta.commit_idx, 0, 0)
+                                    if req.kind == RPC_REQ_VOTE {
+                                        var granted = 0
+                                        if req.term > meta.term {
+                                            meta.term = req.term
+                                            meta.voted_for = -1
+                                            meta.role = ROLE_FOLLOWER
+                                        }
+                                        let up_to_date = req.log_term > log_last_term(read log) or (req.log_term == log_last_term(read log) and req.log_idx >= list_len(read log))
+                                        if req.term == meta.term and up_to_date and (meta.voted_for == -1 or meta.voted_for == req.src_id) {
+                                            meta.voted_for = req.src_id
+                                            granted = 1
+                                        }
+                                        reply = make_rpc(RPC_VOTE_RESP, meta.id, meta.term, list_len(read log), log_last_term(read log), meta.commit_idx, 0, granted)
+                                    } else if req.kind == RPC_APPEND {
+                                        let ok_app = apply_append_entry(inout meta, inout log, req, read wal_path)
+                                        var fl = 0
+                                        if ok_app {
+                                            fl = 1
+                                        }
+                                        reply = make_rpc(RPC_APPEND_RESP, meta.id, meta.term, list_len(read log), log_last_term(read log), meta.commit_idx, 0, fl)
+                                    } else if req.kind == RPC_CMD_ELECT {
+                                        reply = handle_cmd_elect(inout meta, read log, peers, ledger, req.term)
+                                    } else if req.kind == RPC_CMD_PROPOSE {
+                                        reply = handle_cmd_propose(inout meta, inout log, peers, read wal_path, req.cmd)
+                                    } else if req.kind == RPC_CMD_SYNC {
+                                        let s1 = sync_peer_full(meta, read log, pair_first(peers))
+                                        let s2 = sync_peer_full(meta, read log, pair_second(peers))
+                                        let wal_chk = unwrap_or(wal_verify_crash_recovery(read wal_path, read log), 0)
+                                        var fl = 0
+                                        if s1 and s2 and wal_chk == 404 {
+                                            fl = 1
+                                        }
+                                        reply = make_rpc(RPC_APPEND_RESP, meta.id, meta.term, list_len(read log), log_last_term(read log), meta.commit_idx, wal_chk, fl)
+                                    } else if req.kind == RPC_CMD_STATUS {
+                                        let csum = log_committed_sum(read log, meta.commit_idx)
+                                        reply = make_rpc(RPC_CMD_STATUS, meta.id, meta.term, list_len(read log), log_last_term(read log), meta.commit_idx, csum, meta.role)
+                                    } else if req.kind == RPC_SHUTDOWN {
+                                        reply = make_rpc(RPC_SHUTDOWN, meta.id, meta.term, list_len(read log), 0, meta.commit_idx, 0, 1)
+                                        running = false
+                                    }
+                                    match wire_to_bytes(reply) {
+                                        ok(rb) => {
+                                            _ = tcp_send(read conn, read rb)
+                                        }
+                                        err(_) => {
+                                            sim_yield()
+                                        }
+                                    }
+                                }
+                                err(_) => {
+                                    when (inout ledger) {
+                                        ledger.rejected_bad_frames +%= 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    err(_) => {
+                        sim_yield()
+                    }
+                }
+            }
+            err(_) => {
+                running = false
+            }
+        }
+    }
+    when (inout ledger) {
+        ledger.stopped_mask = ledger.stopped_mask | (1 << (node_id & 7))
+    }
+    return ok(log_committed_sum(read log, meta.commit_idx))
+}
+
+fn shutdown_node(port: Int, node_id: Int, ledger: Cown(SafetyLedger)) -> Unit with Net {
+    let req = make_rpc(RPC_SHUTDOWN, 9, 0, 0, 0, 0, 0, 0)
+    let bit = 1 << (node_id & 7)
+    var tries = 0
+    while tries < 32 {
+        let already = when (read ledger) {
+            yield (ledger.stopped_mask & bit) != 0
+        }
+        if already {
+            return ()
+        }
+        match rpc_roundtrip(port, req, 2) {
+            Maybe.Some(_) => {
+                return ()
+            }
+            Maybe.None => {
+                sim_yield()
+            }
+        }
+        tries = tries + 1
+    }
+}
+
+fn run_chaos_controller(ports_c: Cown(ClusterPorts), ledger: Cown(SafetyLedger)) -> Result(Int, Int) with Net {
+    let ports = when (read ports_c) {
+        if ports_c.ready < 3 {
+            retry
+        }
+        yield ports_c
+    }
+    let bad_short = "BAD!"
+    if not send_raw_once(ports.p0, read bad_short) {
+        shutdown_node(ports.p0, 0, ledger)
+        shutdown_node(ports.p1, 1, ledger)
+        shutdown_node(ports.p2, 2, ledger)
+        return err(1)
+    }
+    let bad_crc_rpc = RaftRpc { magic: RAFT_MAGIC, kind: RPC_CMD_STATUS, src_id: 9, term: 1, log_idx: 0, log_term: 0, commit_idx: 0, cmd: 0, flags: 0, checksum: 12345 }
+    let bad_crc_bytes = try wire_to_bytes(bad_crc_rpc)
+    if not send_raw_once(ports.p0, read bad_crc_bytes) {
+        shutdown_node(ports.p0, 0, ledger)
+        shutdown_node(ports.p1, 1, ledger)
+        shutdown_node(ports.p2, 2, ledger)
+        return err(2)
+    }
+    var ok_all = true
+    var wal_sum = 0
+    var status_sum = 0
+    let e1 = rpc_roundtrip(ports.p0, make_rpc(RPC_CMD_ELECT, 9, 1, 0, 0, 0, 0, 0), 36)
+    if unwrap_maybe(e1, make_rpc(RPC_VOTE_RESP, 0, 0, 0, 0, 0, 0, 0)).flags != 1 {
+        ok_all = false
+    }
+    let w1 = rpc_roundtrip(ports.p0, make_rpc(RPC_CMD_PROPOSE, 9, 1, 0, 0, 0, 101, 0), 36)
+    if unwrap_maybe(w1, make_rpc(RPC_APPEND_RESP, 0, 0, 0, 0, 0, 0, 0)).flags != 1 {
+        ok_all = false
+    }
+    let w2 = rpc_roundtrip(ports.p0, make_rpc(RPC_CMD_PROPOSE, 9, 1, 0, 0, 0, 102, 0), 36)
+    if unwrap_maybe(w2, make_rpc(RPC_APPEND_RESP, 0, 0, 0, 0, 0, 0, 0)).flags != 1 {
+        ok_all = false
+    }
+    sim_net_partition(ports.p0, ports.p1)
+    sim_net_partition(ports.p1, ports.p0)
+    sim_net_partition(ports.p0, ports.p2)
+    sim_net_partition(ports.p2, ports.p0)
+    let e2 = rpc_roundtrip(ports.p1, make_rpc(RPC_CMD_ELECT, 9, 2, 0, 0, 0, 0, 0), 36)
+    if unwrap_maybe(e2, make_rpc(RPC_VOTE_RESP, 0, 0, 0, 0, 0, 0, 0)).flags != 1 {
+        ok_all = false
+    }
+    let stale_w = rpc_roundtrip(ports.p0, make_rpc(RPC_CMD_PROPOSE, 9, 1, 0, 0, 0, 999, 0), 36)
+    if unwrap_maybe(stale_w, make_rpc(RPC_APPEND_RESP, 0, 0, 0, 0, 0, 0, 1)).flags != 0 {
+        ok_all = false
+    }
+    let w3 = rpc_roundtrip(ports.p1, make_rpc(RPC_CMD_PROPOSE, 9, 2, 0, 0, 0, 201, 0), 36)
+    if unwrap_maybe(w3, make_rpc(RPC_APPEND_RESP, 0, 0, 0, 0, 0, 0, 0)).flags != 1 {
+        ok_all = false
+    }
+    sim_net_heal()
+    let sync_r = unwrap_maybe(rpc_roundtrip(ports.p1, make_rpc(RPC_CMD_SYNC, 9, 2, 0, 0, 0, 0, 0), 36), make_rpc(RPC_APPEND_RESP, 0, 0, 0, 0, 0, 0, 0))
+    if sync_r.flags != 1 or sync_r.cmd != 404 {
+        ok_all = false
+    }
+    wal_sum = sync_r.cmd
+    let st0 = unwrap_maybe(rpc_roundtrip(ports.p0, make_rpc(RPC_CMD_STATUS, 9, 0, 0, 0, 0, 0, 0), 36), make_rpc(RPC_CMD_STATUS, 0, 0, 0, 0, 0, 0, 0))
+    let st1 = unwrap_maybe(rpc_roundtrip(ports.p1, make_rpc(RPC_CMD_STATUS, 9, 0, 0, 0, 0, 0, 0), 36), make_rpc(RPC_CMD_STATUS, 0, 0, 0, 0, 0, 0, 0))
+    let st2 = unwrap_maybe(rpc_roundtrip(ports.p2, make_rpc(RPC_CMD_STATUS, 9, 0, 0, 0, 0, 0, 0), 36), make_rpc(RPC_CMD_STATUS, 0, 0, 0, 0, 0, 0, 0))
+    if st0.term != 2 or st1.term != 2 or st2.term != 2 {
+        ok_all = false
+    }
+    if st0.commit_idx != 3 or st1.commit_idx != 3 or st2.commit_idx != 3 {
+        ok_all = false
+    }
+    if st0.log_idx != 3 or st1.log_idx != 3 or st2.log_idx != 3 {
+        ok_all = false
+    }
+    if st0.cmd != 404 or st1.cmd != 404 or st2.cmd != 404 {
+        ok_all = false
+    }
+    status_sum = st0.cmd +% st1.cmd +% st2.cmd +% wal_sum
+    shutdown_node(ports.p0, 0, ledger)
+    shutdown_node(ports.p1, 1, ledger)
+    shutdown_node(ports.p2, 2, ledger)
+    if not ok_all {
+        return err(3)
+    }
+    return ok(status_sum)
+}
+
+fn run_raft_cluster() -> Result(Int, Int) {
+    with cown ports = (ClusterPorts { p0: 0, p1: 0, p2: 0, ready: 0 }) {
+        with cown ledger = (SafetyLedger { term1_leader: -1, term2_leader: -1, election_violations: 0, rejected_bad_frames: 0, stopped_mask: 0 }) {
+            var n0 = 0
+            var n1 = 0
+            var n2 = 0
+            var ctrl = 0
+            handle Net with Blocking {
+                handle Files with OsFiles {
+                    scope {
+                        spawn [ports, ledger, var n0] {
+                            n0 = unwrap_or(run_raft_node(0, ports, ledger), -1)
+                        }
+                        spawn [ports, ledger, var n1] {
+                            n1 = unwrap_or(run_raft_node(1, ports, ledger), -1)
+                        }
+                        spawn [ports, ledger, var n2] {
+                            n2 = unwrap_or(run_raft_node(2, ports, ledger), -1)
+                        }
+                        spawn [ports, ledger, var ctrl] {
+                            ctrl = unwrap_or(run_chaos_controller(ports, ledger), -1)
+                        }
+                    }
+                }
+            }
+            let snap = when (read ledger) {
+                yield ledger
+            }
+            if snap.election_violations != 0 or snap.term1_leader != 0 or snap.term2_leader != 1 {
+                return err(10)
+            }
+            if snap.rejected_bad_frames < 2 {
+                return err(11)
+            }
+            if n0 != 404 or n1 != 404 or n2 != 404 or ctrl != 1616 {
+                return err(12)
+            }
+            return ok(ctrl)
+        }
+    }
+}
+
+fn main() -> Int {
+    print_int(unwrap_or(run_raft_cluster(), -1))
+    return 0
+}
+
+test "3-node Raft-lite: election safety, partition split-brain rejection, WAL torn-write recovery, and isolate framing" {
+    expect_eq(wire_size(RaftRpc), 20)
+    expect_eq(wire_size(WalRec), 12)
+    expect_eq(try run_raft_cluster(), 1616)
+}

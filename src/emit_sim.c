@@ -91,7 +91,8 @@ static void emit_sim_fault_and_clock(FILE *o) {
     fprintf(o, "static inline bool rain_sim_fault_locked(uint32_t kind, "
                "const char *kn, const char *op) {\n");
     fprintf(o, "    rain_sim_init_locked();\n");
-    fprintf(o, "    if ((g_rain_sim_kinds & kind) == 0u && !g_rain_sim_use_mask) return false;\n");
+    fprintf(o, "    if ((g_rain_sim_kinds & kind) == 0u && "
+               "(g_rain_sim_kinds != 0u || !g_rain_sim_use_mask)) return false;\n");
     fprintf(o, "    uint32_t ev = g_rain_sim_events++;\n");
     fprintf(o, "    if (ev < RAIN_SIM_EV_MAX) {\n");
     fprintf(o, "        g_rain_sim_ev_kind[ev] = kn; g_rain_sim_ev_op[ev] = op;\n    }\n");
@@ -601,7 +602,18 @@ static void emit_sim_tcp_recv_close(FILE *o) {
     fprintf(o, "static inline int rain_sim_tcp_close_listener(Rain_TcpListener l) {\n");
     fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n");
     fprintf(o, "    if (l.fd >= 0 && l.fd < (int)RAIN_SIM_LST_MAX && g_sim_lst[l.fd].used) {\n");
-    fprintf(o, "        g_sim_lst[l.fd].closed = true; g_sim_lst[l.fd].used = false;\n");
+    fprintf(o, "        Rain_SimListener *ls = &g_sim_lst[l.fd];\n");
+    fprintf(o, "        while (ls->bh != ls->bt) {\n");
+    fprintf(o, "            int cfd = ls->backlog[ls->bh]; ls->bh = (ls->bh + 1u) %% 32u;\n");
+    fprintf(o, "            if (cfd >= 0 && cfd < (int)RAIN_SIM_STR_MAX && "
+               "g_sim_str[cfd].used) {\n");
+    fprintf(o, "                int pr = g_sim_str[cfd].peer; g_sim_str[cfd].closed = true;\n");
+    fprintf(o, "                if (pr >= 0 && pr < (int)RAIN_SIM_STR_MAX) {\n");
+    fprintf(o, "                    g_sim_str[pr].peer_reset = true;\n");
+    fprintf(o, "                    rain_sim_wake_fd_locked(SIM_TS_WAIT_RECV, pr);\n");
+    fprintf(o, "                }\n");
+    fprintf(o, "            }\n        }\n");
+    fprintf(o, "        ls->closed = true; ls->used = false;\n");
     fprintf(o, "        rain_sim_wake_fd_locked(SIM_TS_WAIT_ACCEPT, l.fd);\n    }\n");
     fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu); return 0;\n}\n");
 }

@@ -80,7 +80,7 @@ Backed by [`docs/research/05-v02-architecture-review.md`](research/05-v02-archit
 
 ---
 
-## Phase 7 — Rain v0.3: Generics, Zero-Copy Wire Structs, VOPR Simulation & Fault Containment *(In Progress)*
+## Phase 7 — Rain v0.3: Generics, Zero-Copy Wire Structs, VOPR Simulation & Fault Containment *(Complete)*
 - [x] **v0.3a — Monomorphized Generics, Growable Containers, Wuffs Subslices & Storage-Width / `wire(le/be)` Structs:**
   - Monomorphized generic `struct Name[T]`, `enum Name[T]`, and `fn name[T]` (mixing type params `T` and region params `r` in `[...]`, plus optional `let x: Type = ...` / `var x: Type = ...` annotations and `Option(Int).None` / `Pair(Int, Bool) { ... }` explicit instantiation).
   - Auto-growing linear `List(T)` and `ByteBuf` (geometric 2x growth with bounded cap and simulated `oom` fault injection, plus `list_cap`/`list_clear`/`buf_cap`/`buf_clear`).
@@ -88,10 +88,10 @@ Backed by [`docs/research/05-v02-architecture-review.md`](research/05-v02-archit
   - Option 3 storage-only compact integer widths (`u8`, `u16`, `u32`, `i8`, `i16`, `i32`, `i64`) on both normal structs and packed endian-explicit `wire(le)` / `wire(be)` structs: expressions stay pure cast-free `Int`, reads seed exact Wuffs intervals, writes require Wuffs range proof (`R505`), plus zero-copy `WireView(T, r)` (`wire_view`, `wire_view_checked`, `wire_size`, `wire_append`, `wire_to_bytes`, `wire_decode`).
 - [x] **v0.3b — VOPR-Grade Single-Token Deterministic Multi-Task Simulator (`-DRAIN_SIM_MODE`):**
   - Single-token cooperative lockstep scheduler over `scope`/`spawn` and `when`/`retry`/`or` eliminating OS thread-scheduler nondeterminism (100% bit-for-bit reproducible schedules across runs and instant deterministic deadlock detection).
-  - In-memory simulated TCP network (`tcp_listen`/`accept`/`connect`/`send`/`recv`) with deterministic latency, message reordering, drops, and symmetric/asymmetric partitions (`sim_net_partition`, `sim_net_heal`).
+  - In-memory simulated TCP network (`tcp_listen`/`accept`/`connect`/`send`/`recv`) with deterministic latency, message reordering, drops, POSIX-faithful listener-close backlog RST, and symmetric/asymmetric partitions (`sim_net_partition`, `sim_net_heal`).
   - Durable-vs-pending WAL VFS with `file_sync(read path)` and deterministic crash / power-loss / torn-write fault injection (`sim_crash_recover`, `--faults ...,crash`).
 - [x] **v0.3c — Zero-GC Fault Containment (`isolate { ... }`):**
   - Lexical `isolate { ... yield val }` returning `Result(T, Int)` that discharges `with Panic`, enforces static isolation barriers (no outer `var` mutation, no outer `Cown` acquisition/capture, no `scope`, no escaping region/linear return — `R608`, plus `R201` zero-leak proof across panic-capable ops), unwinds all local `with`/`defer`/`with cown` resources and `when` locks in exact LIFO order on trap via a thread-local cleanup stack (0 bytes leaked under ASan/UBSan), plus diverging `panic(code)` and 3 new constructive Lean 4 locked theorems (`20/20` total) + expanded 250-program differential oracle.
-- [ ] **v0.3d — Multi-Node Raft-Lite Workload, Expanded Lean Oracle & Adversarial Verification:**
-  - 3-node Raft-lite consensus cluster (`examples/workloads/raft_lite.rain`) combining generics, `wire(be)` RPC/WAL framing, Wuffs subslices, scoped Cowns, simulated TCP partitions + torn-write WAL crashes, and `isolate` packet sandboxing — asserting Election Safety & Log Matching across 1,000 deterministic `rain sim` seeds.
-  - Expanded Lean 4 kernel-checked oracle & locked theorems (`formal/RainCore.lean`, `formal/baseline.json`), Stage-2 == Stage-3 fixed-point parity, and full TigerStyle/sanitizers verification.
+- [x] **v0.3d — Multi-Node Raft-Lite Workload, Expanded Lean Oracle & Adversarial Verification:**
+  - 3-node Raft-lite consensus cluster (`examples/workloads/raft_lite.rain`) combining monomorphized generics, compact `LogEntry` storage, `wire(be)` RPC/WAL framing, Wuffs subslices, scoped Cowns, simulated TCP partitions + split-brain minority write rejection + log conflict overwrite + torn-write WAL crashes, and `isolate` packet sandboxing — verified across **1,000/1,000 deterministic `rain sim` seeds** (`42,439` injected faults / `283,547` events, `0` deadlocks, `0` election/log/WAL violations) plus TSan & ASan/UBSan.
+  - Expanded Lean 4 kernel-checked oracle (`250/250` static + `28` dynamic incl. `isolate`) & `20/20` locked theorems (`formal/RainCore.lean`, `formal/baseline.json`), Stage-2 == Stage-3 fixed-point parity, and full TigerStyle/sanitizers verification.
