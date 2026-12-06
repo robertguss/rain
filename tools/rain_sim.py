@@ -80,7 +80,7 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
         "seeds": 50,
         "seed": None,
         "mask": None,
-        "faults": "net,files,clock,oom,sched",
+        "faults": "net,files,clock,oom,sched,crash",
         "rate": 20,
         "mode": "auto",
         "shrink": False,
@@ -177,6 +177,7 @@ def main() -> int:
                 first_fail = {
                     "seed": hex(s),
                     "rc": rc,
+                    "deadlock": bool(trace.get("deadlock", False)),
                     "mask": trace.get("mask", "0x0"),
                     "fired": trace.get("fired", []),
                     "stdout": out.strip(),
@@ -223,6 +224,10 @@ def main() -> int:
             f"{status} [rain sim] {cfg['file']}: {passed}/{passed + failed} seeds passed "
             f"(events={total_events}, faults_injected={total_faults})"
         )
+        if first_fail and first_fail.get("deadlock"):
+            print(
+                f"DEADLOCK DETECTED on seed {first_fail['seed']} (rc={first_fail['rc']})"
+            )
         if shrunk_info:
             print(
                 f"SHRUNK {shrunk_info['original_mask']} -> {shrunk_info['minimal_mask']} "

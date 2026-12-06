@@ -187,6 +187,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/sim_kv_cluster.rain", ["1020"]),
         ("examples/workloads/event_broker.rain", ["6607"]),
         ("examples/v03a_generics_wire.rain", ["999999901525"]),
+        ("examples/v03b_vopr_sim.rain", ["611"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -200,6 +201,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         pathlib.Path("/tmp/rain_m41_probe.txt").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
+        pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
         print(f"PASS [native run dev+san & release] {rel} -> {want}")
 
 
@@ -1165,6 +1167,21 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "module T\nvalue struct Wrap[T] { x: T }\nfn inf[T](v: T) -> Int { return inf(Wrap { x: v }) }\nfn main() -> Int { return inf(1) }\n",
             "R303",
         ),
+        (
+            "v03b_reject_file_sync_without_files_effect",
+            "module T\nfn bad() -> Result(Unit, Int) { let p = \"/tmp/x\"\n return file_sync(read p) }\n",
+            "R501",
+        ),
+        (
+            "v03b_reject_file_sync_in_when",
+            "module T\nfn bad() -> Result(Int, Int) with Files { with cown x = 1 { when (inout x) { let p = \"/tmp/x\"\n _ = file_sync(read p) } }\n return ok(0) }\n",
+            "R606",
+        ),
+        (
+            "v03b_reject_sim_yield_in_when",
+            "module T\nfn bad() -> Int { with cown x = 1 { when (inout x) { sim_yield()\n x +%= 1 } }\n return 0 }\n",
+            "R606",
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="rain-cases-") as tmpd:
@@ -1329,15 +1346,17 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/sim_kv_cluster.rain", 1),
         ("examples/workloads/event_broker.rain", 1),
         ("examples/v03a_generics_wire.rain", 1),
+        ("examples/v03b_vopr_sim.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
+        pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
         if res.returncode != 0:
             raise AssertionError(f"rain test {rel} failed: {res.stdout} {res.stderr}")
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 19/19 inline tests across 17 modules")
+    print("PASS [rain test --json --sanitize] 20/20 inline tests across 18 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -1816,7 +1835,180 @@ def check_deterministic_sim(cache_dir: pathlib.Path) -> None:
         )
         if rep75["ok"] or rep75["first_failure"]["mask"] != fd75["shrunk"]["minimal_mask"]:
             raise AssertionError(f"expected >64-event replay to reproduce failure: {rep75}")
-    print(f"PASS [v0.2c rain sim] 100/100 cluster ({p1['faults_injected']} faults) + 250/250 event_broker ({p_brk['faults_injected']} faults) + 50/50 workload sched seeds, bug shrink -> 1 fault + exact replay verified")
+
+        r_v03b = run_cmd(
+            [sys.executable, str(RAIN_CLI), "sim", "--seeds", "50", "--faults", "net,files,clock,sched,crash", "--rate", "25", "--sanitize", "--json", "examples/v03b_vopr_sim.rain"],
+            env=env,
+        )
+        p_v03b = json.loads(r_v03b.stdout)
+        if r_v03b.returncode != 0 or not p_v03b["ok"] or p_v03b["passed"] != 50 or p_v03b["faults_injected"] < 50:
+            raise AssertionError(f"v03b_vopr_sim failed: {p_v03b}")
+
+        det_f = pathlib.Path(tmpd) / "det_sched.rain"
+        det_f.write_text(
+            "module DetSched\n"
+            "fn main() -> Int {\n"
+            "    with cown acc = 0 {\n"
+            "        scope {\n"
+            "            spawn [acc] {\n"
+            "                var i = 0\n"
+            "                while i < 6 {\n"
+            "                    when (inout acc) { acc = acc *% 31 +% 1 }\n"
+            "                    sim_yield()\n"
+            "                    i = i + 1\n"
+            "                }\n"
+            "            }\n"
+            "            spawn [acc] {\n"
+            "                var i = 0\n"
+            "                while i < 6 {\n"
+            "                    when (inout acc) { acc = acc *% 31 +% 2 }\n"
+            "                    sim_yield()\n"
+            "                    i = i + 1\n"
+            "                }\n"
+            "            }\n"
+            "            spawn [acc] {\n"
+            "                var i = 0\n"
+            "                while i < 6 {\n"
+            "                    when (inout acc) { acc = acc *% 31 +% 3 }\n"
+            "                    sim_yield()\n"
+            "                    i = i + 1\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        let fin = when (read acc) { yield acc }\n"
+            "        print_int(fin)\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        det_exe = build_rain_target(ensure_rainc(cache_dir, True), cache_dir, det_f, "bin", False, True, sim=True)
+        d_run1 = subprocess.run([str(det_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0xA1B2C3", "RAIN_SIM_FAULTS": "sched", "RAIN_SIM_RATE": "0"}, timeout=10)
+        d_run2 = subprocess.run([str(det_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0xA1B2C3", "RAIN_SIM_FAULTS": "sched", "RAIN_SIM_RATE": "0"}, timeout=10)
+        if d_run1.returncode != 0 or d_run1.stdout != d_run2.stdout or not d_run1.stdout.strip():
+            raise AssertionError(f"VOPR single-token schedule not bit-for-bit reproducible: {d_run1.stdout!r} vs {d_run2.stdout!r}")
+        distinct_traces = set()
+        for sv in range(1, 17):
+            dr = subprocess.run([str(det_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": hex(sv), "RAIN_SIM_FAULTS": "sched", "RAIN_SIM_RATE": "0"}, timeout=10)
+            distinct_traces.add(dr.stdout.strip())
+        if len(distinct_traces) < 4:
+            raise AssertionError(f"expected VOPR scheduler to explore diverse interleavings across seeds, got {distinct_traces}")
+
+        dl_f = pathlib.Path(tmpd) / "deadlock_retry.rain"
+        dl_f.write_text(
+            "module DeadlockRetry\n"
+            "fn main() -> Int {\n"
+            "    with cown a = 0 {\n"
+            "        with cown b = 0 {\n"
+            "            scope {\n"
+            "                spawn [a, b] {\n"
+            "                    when (read a) { if a == 0 { retry } }\n"
+            "                    when (inout b) { b = 1 }\n"
+            "                }\n"
+            "                spawn [a, b] {\n"
+            "                    when (read b) { if b == 0 { retry } }\n"
+            "                    when (inout a) { a = 1 }\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        dl_res = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seed", "0x1", "--faults", "sched", "--rate", "0", "--json", str(dl_f)], env=env)
+        dl_pay = json.loads(dl_res.stdout)
+        if dl_res.returncode == 0 or dl_pay["ok"] or not dl_pay["first_failure"]["deadlock"] or dl_pay["first_failure"]["rc"] != 99:
+            raise AssertionError(f"expected instant deterministic deadlock detection (rc=99, deadlock=true): {dl_pay}")
+
+        part_f = pathlib.Path(tmpd) / "tcp_partition.rain"
+        part_f.write_text(
+            "module TcpPartition\n"
+            "value struct Gate { ready: Int, step: Int }\n"
+            "fn node_a(g: Cown(Gate)) -> Result(Int, Int) with Net {\n"
+            "    let l = try tcp_listen(9101)\n"
+            "    defer tcp_close_listener(take l)\n"
+            "    when (inout g) { g.ready +%= 1 }\n"
+            "    when (read g) { if g.ready < 2 { retry } }\n"
+            "    sim_net_partition(9101, 9102)\n"
+            "    match tcp_connect_local(9102) {\n"
+            "        ok(s) => { tcp_close_stream(take s)\n return err(1) }\n"
+            "        err(ec) => { if ec != 11 { return err(ec) } }\n"
+            "    }\n"
+            "    when (inout g) { g.step = 1 }\n"
+            "    let acc = try tcp_accept(read l)\n"
+            "    defer tcp_close_stream(take acc)\n"
+            "    let req = try tcp_recv(read acc)\n"
+            "    let okm = \"Y\"\n"
+            "    if is_ok(tcp_send(read acc, read okm)) { return err(2) }\n"
+            "    sim_net_heal()\n"
+            "    _ = try tcp_send(read acc, read okm)\n"
+            "    let c2 = try tcp_connect_local(9102)\n"
+            "    defer tcp_close_stream(take c2)\n"
+            "    let ping = \"P\"\n"
+            "    _ = try tcp_send(read c2, read ping)\n"
+            "    return ok(bytes_len(read req))\n"
+            "}\n"
+            "fn node_b(g: Cown(Gate)) -> Result(Int, Int) with Net {\n"
+            "    let l = try tcp_listen(9102)\n"
+            "    defer tcp_close_listener(take l)\n"
+            "    when (inout g) { g.ready +%= 1 }\n"
+            "    when (read g) { if g.step < 1 { retry } }\n"
+            "    let c1 = try tcp_connect_local(9101)\n"
+            "    defer tcp_close_stream(take c1)\n"
+            "    let hi = \"HI\"\n"
+            "    _ = try tcp_send(read c1, read hi)\n"
+            "    let rep = try tcp_recv(read c1)\n"
+            "    let acc2 = try tcp_accept(read l)\n"
+            "    defer tcp_close_stream(take acc2)\n"
+            "    let p2 = try tcp_recv(read acc2)\n"
+            "    return ok(bytes_len(read rep) +% bytes_len(read p2))\n"
+            "}\n"
+            "test \"asymmetric TCP partition blocks A->B while B->A works, heal restores A->B\" {\n"
+            "    with cown g = (Gate { ready: 0, step: 0 }) {\n"
+            "        var ra = 0\n"
+            "        var rb = 0\n"
+            "        handle Net with Blocking {\n"
+            "            scope {\n"
+            "                spawn [g, var ra] { ra = unwrap_or(node_a(g), -1) }\n"
+            "                spawn [g, var rb] { rb = unwrap_or(node_b(g), -1) }\n"
+            "            }\n"
+            "        }\n"
+            "        expect_eq(ra, 2)\n"
+            "        expect_eq(rb, 2)\n"
+            "    }\n"
+            "}\n"
+        )
+        part_res = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seeds", "10", "--faults", "sched", "--rate", "0", "--sanitize", "--json", str(part_f)], env=env)
+        if part_res.returncode != 0 or not json.loads(part_res.stdout)["ok"]:
+            raise AssertionError(f"TCP asymmetric partition/heal test failed: {part_res.stdout} {part_res.stderr}")
+
+        wal_f = pathlib.Path(tmpd) / "wal_torn.rain"
+        wal_f.write_text(
+            "module WalTorn\n"
+            "fn main() -> Int {\n"
+            "    let p = \"/sim/torn.wal\"\n"
+            "    let d1 = \"SYNC1234\"\n"
+            "    let d2 = \"SYNC1234_UNSYNCED_RECORD_99\"\n"
+            "    handle Files with OsFiles {\n"
+            "        _ = file_write(read p, read d1)\n"
+            "        _ = file_sync(read p)\n"
+            "        _ = file_write(read p, read d2)\n"
+            "        sim_crash_recover()\n"
+            "        match file_read(read p) {\n"
+            "            ok(got) => { print_int(bytes_len(read got)) }\n"
+            "            err(_) => { print_int(-1) }\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        wal_exe = build_rain_target(ensure_rainc(cache_dir, True), cache_dir, wal_f, "bin", False, True, sim=True)
+        w_clean = subprocess.run([str(wal_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0x7", "RAIN_SIM_FAULTS": "crash", "RAIN_SIM_RATE": "0"}, timeout=10)
+        w_torn = subprocess.run([str(wal_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0x7", "RAIN_SIM_FAULTS": "crash", "RAIN_SIM_RATE": "100"}, timeout=10)
+        clean_len = int(w_clean.stdout.strip())
+        torn_len = int(w_torn.stdout.strip())
+        if clean_len != 8 or not (8 < torn_len < 27):
+            raise AssertionError(f"WAL crash/torn-write check failed: clean_len={clean_len} (want 8), torn_len={torn_len} (want 9..26)")
+    print(f"PASS [v0.3b VOPR rain sim] 100/100 cluster ({p1['faults_injected']} faults) + 250/250 event_broker ({p_brk['faults_injected']} faults) + 50/50 v03b_vopr ({p_v03b['faults_injected']} faults) + bit-for-bit schedule determinism ({len(distinct_traces)} schedules) + instant deadlock (rc=99) + asymmetric TCP partition/heal + WAL torn-write crash recovery ({clean_len}B clean / {torn_len}B torn)")
 
 
 def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:

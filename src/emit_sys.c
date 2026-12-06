@@ -192,6 +192,7 @@ static void emit_tcp_socket_runtime(FILE *o) {
     fprintf(o, "    if (g_rain_caps.net_h != RAIN_CAP_OS && "
                "g_rain_caps.net_h != RAIN_CAP_EVENT)\n");
     fprintf(o, "        return (RainRes_TcpListener_Int){ .is_ok = false, .err = 9 };\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_tcp_listen(port);\n#endif\n");
     fprintf(o, "    int fd = socket(AF_INET, SOCK_STREAM, 0);\n");
     fprintf(o, "    if (fd < 0) return (RainRes_TcpListener_Int){ .is_ok = false, .err = 1 };\n");
     fprintf(o, "    int one = 1; (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, "
@@ -212,6 +213,7 @@ static void emit_tcp_socket_runtime(FILE *o) {
     fprintf(o, "    return (int64_t)l->port;\n}\n");
     fprintf(o, "static inline RainRes_TcpStream_Int rain_tcp_accept("
                "const Rain_TcpListener *l) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_tcp_accept(l);\n#endif\n");
     fprintf(o, "    int cfd = accept(l->fd, NULL, NULL);\n");
     fprintf(o, "    if (cfd < 0) return (RainRes_TcpStream_Int){ .is_ok = false, .err = 1 };\n");
     fprintf(o, "    return (RainRes_TcpStream_Int){ .is_ok = true, .ok = { .fd = cfd } };\n}\n");
@@ -221,6 +223,7 @@ static void emit_tcp_socket_runtime(FILE *o) {
     fprintf(o, "    if (g_rain_caps.net_h != RAIN_CAP_OS && "
                "g_rain_caps.net_h != RAIN_CAP_EVENT)\n");
     fprintf(o, "        return (RainRes_TcpStream_Int){ .is_ok = false, .err = 9 };\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_tcp_connect(port);\n#endif\n");
     fprintf(o, "    int fd = socket(AF_INET, SOCK_STREAM, 0);\n");
     fprintf(o, "    if (fd < 0) return (RainRes_TcpStream_Int){ .is_ok = false, .err = 1 };\n");
     fprintf(o, "    struct sockaddr_in a; memset(&a, 0, sizeof(a));\n");
@@ -238,6 +241,7 @@ static void emit_tcp_io_runtime(FILE *o) {
                "int fd, const uint8_t *p, uint32_t len) {\n");
     fprintf(o, "    if (rain_sim_fault(RAIN_SIM_NET, \"net\", \"tcp_send\"))\n");
     fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 11 };\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_tcp_send_raw(fd, p, len);\n#endif\n");
     fprintf(o, "    uint32_t sent = 0u;\n");
     fprintf(o, "    while (sent < len) {\n");
     fprintf(o, "        ssize_t n = send(fd, p + sent, len - sent, 0);\n");
@@ -251,15 +255,18 @@ static void emit_tcp_io_runtime(FILE *o) {
                "const Rain_TcpStream *s, const Rain_ByteBuf *b) {\n");
     fprintf(o, "    return rain_tcp_send_raw(s->fd, b->data, b->len);\n}\n");
     fprintf(o, "static inline RainRes_Bytes_Int rain_tcp_recv(const Rain_TcpStream *s) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_tcp_recv(s);\n#endif\n");
     fprintf(o, "    Rain_Bytes out; memset(&out, 0, sizeof(out));\n");
     fprintf(o, "    ssize_t n = recv(s->fd, out.data, 1024u, 0);\n");
     fprintf(o, "    if (n < 0) return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 };\n");
     fprintf(o, "    out.len = (uint32_t)n;\n");
     fprintf(o, "    return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };\n}\n");
-    fprintf(o, "static inline int rain_tcp_close_stream(Rain_TcpStream s) {"
-               " if (s.fd >= 0) close(s.fd); return 0; }\n");
-    fprintf(o, "static inline int rain_tcp_close_listener(Rain_TcpListener l) {"
-               " if (l.fd >= 0) close(l.fd); return 0; }\n");
+    fprintf(o, "static inline int rain_tcp_close_stream(Rain_TcpStream s) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_tcp_close_stream(s);\n#endif\n");
+    fprintf(o, "    if (s.fd >= 0) close(s.fd); return 0;\n}\n");
+    fprintf(o, "static inline int rain_tcp_close_listener(Rain_TcpListener l) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_tcp_close_listener(l);\n#endif\n");
+    fprintf(o, "    if (l.fd >= 0) close(l.fd); return 0;\n}\n");
 }
 
 void emit_list_ops_for(FILE *o, const char *tn) {

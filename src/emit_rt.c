@@ -536,18 +536,16 @@ static void emit_pool_ops_for(FILE *o, const char *tn) {
 }
 
 static void emit_cown_wait_helpers(FILE *o) {
-    fprintf(o, "\ntypedef struct { pthread_mutex_t mu; _Atomic uint64_t version; }"
-               " Rain_CownHeader;\n");
     fprintf(o, "static pthread_mutex_t g_rain_wait_mu = PTHREAD_MUTEX_INITIALIZER;\n");
     fprintf(o, "static pthread_cond_t g_rain_wait_cv = PTHREAD_COND_INITIALIZER;\n");
     fprintf(o, "static _Atomic uint32_t g_rain_waiters = 0u;\n");
     fprintf(o, "static inline void rain_cown_lock_one(Rain_CownHeader *h) {\n");
-    fprintf(o, "    rain_sim_jitter();\n");
     fprintf(o, "    for (uint32_t s = 0u; s < 64u; s++) {\n");
     fprintf(o, "        if (pthread_mutex_trylock(&h->mu) == 0) return;\n    }\n");
     fprintf(o, "    (void)pthread_mutex_lock(&h->mu);\n}\n");
     fprintf(o, "static inline uint32_t rain_cown_acquire_all("
                "Rain_CownHeader **ptrs, uint32_t count) {\n");
+    fprintf(o, "    rain_sim_sched_yield();\n");
     fprintf(o, "    for (uint32_t i = 1u; i < count; i++) {\n");
     fprintf(o, "        Rain_CownHeader *key = ptrs[i]; uint32_t j = i;\n");
     fprintf(o, "        while (j > 0u && (uintptr_t)ptrs[j - 1u] > (uintptr_t)key) {\n");
@@ -562,7 +560,8 @@ static void emit_cown_wait_helpers(FILE *o) {
     fprintf(o, "static inline void rain_cown_release_all("
                "Rain_CownHeader **ptrs, uint32_t uniq) {\n");
     fprintf(o, "    for (uint32_t i = uniq; i > 0u; i--)\n");
-    fprintf(o, "        (void)pthread_mutex_unlock(&ptrs[i - 1u]->mu);\n}\n");
+    fprintf(o, "        (void)pthread_mutex_unlock(&ptrs[i - 1u]->mu);\n");
+    fprintf(o, "    rain_sim_sched_yield();\n}\n");
     fprintf(o, "static inline bool rain_cown_bump_versions("
                "Rain_CownHeader **ptrs, const bool *is_mut, uint32_t count) {\n");
     fprintf(o, "    bool any = false;\n");
@@ -570,12 +569,15 @@ static void emit_cown_wait_helpers(FILE *o) {
     fprintf(o, "        if (is_mut[i]) { atomic_fetch_add(&ptrs[i]->version, 1ull);"
                " any = true; }\n    }\n    return any;\n}\n");
     fprintf(o, "static inline void rain_cown_broadcast_if_waiters(void) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    rain_sim_cown_wake(); return;\n#endif\n");
     fprintf(o, "    if (atomic_load(&g_rain_waiters) > 0u) {\n");
     fprintf(o, "        (void)pthread_mutex_lock(&g_rain_wait_mu);\n");
     fprintf(o, "        (void)pthread_cond_broadcast(&g_rain_wait_cv);\n");
     fprintf(o, "        (void)pthread_mutex_unlock(&g_rain_wait_mu);\n    }\n}\n");
     fprintf(o, "static inline void rain_cown_wait_versions("
                "Rain_CownHeader **ptrs, const uint64_t *snaps, uint32_t count) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n"
+               "    rain_sim_cown_wait(ptrs, snaps, count); return;\n#endif\n");
     fprintf(o, "    (void)pthread_mutex_lock(&g_rain_wait_mu);\n");
     fprintf(o, "    atomic_fetch_add(&g_rain_waiters, 1u);\n");
     fprintf(o, "    bool changed = false;\n");
@@ -604,7 +606,7 @@ static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
         fprintf(o, "    atomic_init(&cell->hdr.version, 0ull);\n");
         fprintf(o, "    cell->val = v; return cell;\n}\n");
         fprintf(o, "static inline %s rain_cown_read_%s(Rain_Cown_%s c) {\n", ct, tn, tn);
-        fprintf(o, "    rain_cown_lock_one(&c->hdr); %s v = c->val;\n", ct);
+        fprintf(o, "    rain_sim_sched_yield(); rain_cown_lock_one(&c->hdr); %s v = c->val;\n", ct);
         fprintf(o, "    (void)pthread_mutex_unlock(&c->hdr.mu); return v;\n}\n");
     }
 }
@@ -991,7 +993,9 @@ void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <sys/socket.h>\n");
     fprintf(o, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
     fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n#endif\n\n");
-    emit_sim_runtime(o);
+    fprintf(o, "typedef struct { pthread_mutex_t mu; _Atomic uint64_t version; }"
+               " Rain_CownHeader;\n");
+    emit_sim_core_runtime(o);
     fprintf(o, "typedef struct { uint8_t data[1024]; uint32_t len; } Rain_Bytes;\n");
     fprintf(o, "typedef struct { const uint8_t *ptr; uint32_t len; } Rain_Slice;\n");
     fprintf(o, "typedef struct { const uint8_t *ptr; } Rain_WireView;\n");
@@ -1009,6 +1013,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     emit_math_runtime(o);
     emit_bytes_runtime(o);
     emit_wire_endian_helpers(o);
+    emit_sim_io_runtime(o);
     emit_cap_runtime(o);
     emit_sys_runtime(o);
     bool wire_done[RAIN_DECL_COUNT_MAX];

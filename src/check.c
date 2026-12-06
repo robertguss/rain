@@ -1744,7 +1744,8 @@ static bool expr_has_cown_sync(const Program *prog, const Expr *e) {
     const char *c = e->u.call.callee;
     if (e->u.call.callee_mod[0] == '\0') {
         if (strcmp(c, "cown_read") == 0 || strncmp(c, "tcp_", 4) == 0 ||
-            strncmp(c, "net_", 4) == 0 || strncmp(c, "file_", 5) == 0) {
+            strncmp(c, "net_", 4) == 0 || strncmp(c, "file_", 5) == 0 ||
+            strncmp(c, "sim_", 4) == 0) {
             return true;
         }
     }

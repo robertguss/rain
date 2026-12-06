@@ -422,12 +422,45 @@ static TypeRef *check_wire_builtins(Checker *ck, Expr *e, Env *env,
     return check_wire_view_or_decode(ck, e, env, ret_ty, effs);
 }
 
+static TypeRef *check_sim_builtins(Checker *ck, Expr *e, Env *env,
+                                   TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", e->line, e->col,
+                 "cannot call simulator control builtin inside a 'when' block",
+                 "invoke sim_* helpers outside 'when' blocks");
+    }
+    if (strcmp(c, "sim_net_partition") == 0) {
+        if (e->u.call.arg_count != 2u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "sim_net_partition expects (Int, Int)",
+                     "pass (port_a, port_b)");
+            return &TY_UNIT;
+        }
+        TypeRef *a0 = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+        TypeRef *a1 = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_eq(a0, &TY_INT) || !type_eq(a1, &TY_INT)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "sim_net_partition expects (Int, Int)",
+                     "pass two Int port numbers");
+        }
+        return &TY_UNIT;
+    }
+    if (e->u.call.arg_count != 0u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "sim builtin takes 0 arguments", "remove args");
+    }
+    return &TY_UNIT;
+}
+
 bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                             uint32_t effs, TypeRef **out_type) {
     assert(ck != NULL);
     assert(e != NULL);
     assert(out_type != NULL);
     const char *c = e->u.call.callee;
+    if (strcmp(c, "sim_yield") == 0 || strcmp(c, "sim_net_partition") == 0 ||
+        strcmp(c, "sim_net_heal") == 0 || strcmp(c, "sim_crash_recover") == 0) {
+        *out_type = check_sim_builtins(ck, e, env, ret_ty, effs);
+        return true;
+    }
     if (strcmp(c, "wire_size") == 0 || strcmp(c, "wire_view") == 0 ||
         strcmp(c, "wire_view_checked") == 0 || strcmp(c, "wire_decode") == 0 ||
         strcmp(c, "wire_append") == 0 || strcmp(c, "wire_to_bytes") == 0) {

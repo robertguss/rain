@@ -86,7 +86,7 @@ Backed by [`docs/research/05-v02-architecture-review.md`](research/05-v02-archit
   - Auto-growing linear `List(T)` and `ByteBuf` (geometric 2x growth with bounded cap and simulated `oom` fault injection, plus `list_cap`/`list_clear`/`buf_cap`/`buf_clear`).
   - Wuffs-proved zero-bounds-check subslicing `xs[a .. b]` on `Slice(r)`, `Bytes`, and `ByteBuf` (`R504`, propagating exact `b - a` length facts and borrow regions).
   - Option 3 storage-only compact integer widths (`u8`, `u16`, `u32`, `i8`, `i16`, `i32`, `i64`) on both normal structs and packed endian-explicit `wire(le)` / `wire(be)` structs: expressions stay pure cast-free `Int`, reads seed exact Wuffs intervals, writes require Wuffs range proof (`R505`), plus zero-copy `WireView(T, r)` (`wire_view`, `wire_view_checked`, `wire_size`, `wire_append`, `wire_to_bytes`, `wire_decode`).
-- [ ] **v0.3b — VOPR-Grade Single-Token Deterministic Multi-Task Simulator (`-DRAIN_SIM_MODE`):**
+- [x] **v0.3b — VOPR-Grade Single-Token Deterministic Multi-Task Simulator (`-DRAIN_SIM_MODE`):**
   - Single-token cooperative lockstep scheduler over `scope`/`spawn` and `when`/`retry`/`or` eliminating OS thread-scheduler nondeterminism (100% bit-for-bit reproducible schedules across runs and instant deterministic deadlock detection).
   - In-memory simulated TCP network (`tcp_listen`/`accept`/`connect`/`send`/`recv`) with deterministic latency, message reordering, drops, and symmetric/asymmetric partitions (`sim_net_partition`, `sim_net_heal`).
   - Durable-vs-pending WAL VFS with `file_sync(read path)` and deterministic crash / power-loss / torn-write fault injection (`sim_crash_recover`, `--faults ...,crash`).

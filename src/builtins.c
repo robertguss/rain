@@ -551,6 +551,18 @@ static TypeRef *check_files_builtin(Checker *ck, Expr *e, Env *env,
         diag_add(ck->dl, "R501", e->line, e->col, "file builtin requires unhandled 'Files' effect",
                  "add 'with Files' or wrap in 'handle Files with OsFiles / MockFiles'");
     }
+    if (strcmp(e->u.call.callee, "file_sync") == 0) {
+        if (e->u.call.arg_count != 1u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "file_sync expects (read path)",
+                     "pass 1 Bytes path argument");
+            return &TY_RES_UNIT;
+        }
+        TypeRef *p = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_eq(p, &TY_BYTES)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "file_sync expects Bytes path", "pass Bytes");
+        }
+        return &TY_RES_UNIT;
+    }
     if (strcmp(e->u.call.callee, "file_write") == 0) {
         if (e->u.call.arg_count != 2u) {
             diag_add(ck->dl, "R309", e->line, e->col, "file_write expects (read path, read data)",
@@ -665,7 +677,8 @@ static bool check_cap_builtins(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         *out_type = check_net_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
-    if (strcmp(c, "file_write") == 0 || strcmp(c, "file_read") == 0) {
+    if (strcmp(c, "file_write") == 0 || strcmp(c, "file_read") == 0 ||
+        strcmp(c, "file_sync") == 0) {
         *out_type = check_files_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
