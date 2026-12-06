@@ -615,7 +615,8 @@ static Interval builtin_return_iv(const Program *prog, const IState *s, const Ex
         strcmp(c, "tcp_send") == 0) {
         return iv_make(0, 1024);
     }
-    if (strcmp(c, "file_write_buf") == 0 || strcmp(c, "tcp_send_buf") == 0) {
+    if (strcmp(c, "file_write_buf") == 0 || strcmp(c, "file_append_buf") == 0 ||
+        strcmp(c, "tcp_send_buf") == 0 || strcmp(c, "tcp_recv_buf") == 0) {
         return iv_make(0, 16777216);
     }
     if (strcmp(c, "clock_now_ms") == 0 || strcmp(c, "stdio_mock_len") == 0) {
@@ -628,8 +629,8 @@ static bool is_append_only_builtin(const char *c) {
     return strcmp(c, "list_push") == 0 || strcmp(c, "buf_push_byte") == 0 ||
            strcmp(c, "buf_append_bytes") == 0 || strcmp(c, "buf_append_slice") == 0 ||
            strcmp(c, "buf_append_int") == 0 || strcmp(c, "wire_append") == 0 ||
-           strcmp(c, "bytes_push_byte") == 0 || strcmp(c, "bytes_append") == 0 ||
-           strcmp(c, "bytes_append_int") == 0;
+           strcmp(c, "tcp_recv_buf") == 0 || strcmp(c, "bytes_push_byte") == 0 ||
+           strcmp(c, "bytes_append") == 0 || strcmp(c, "bytes_append_int") == 0;
 }
 
 static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops);

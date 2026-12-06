@@ -131,6 +131,7 @@ def audit_zero_comments() -> None:
         REPO_ROOT / "grammar",
         REPO_ROOT / "formal",
         REPO_ROOT / "examples",
+        REPO_ROOT / "std",
         REPO_ROOT / "stage1",
         REPO_ROOT / "tests",
     ]
@@ -192,6 +193,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/workloads/raft_lite.rain", ["1616"]),
         ("examples/v04a_traits_luf.rain", ["522"]),
         ("examples/v04b_map_set.rain", ["57184", "210", "300"]),
+        ("examples/v04c_io_std.rain", ["8192", "19", "1", "0"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for rel, want in expected:
@@ -2238,7 +2240,7 @@ def check_deterministic_sim(cache_dir: pathlib.Path) -> None:
         if int(w_rep.stdout.strip()) != torn_len or int(w_zero.stdout.strip()) != 8:
             raise AssertionError(f"crash mask replay mismatch: rep={w_rep.stdout!r} zero={w_zero.stdout!r} want={torn_len}/8")
     r_raft = run_cmd(
-        [sys.executable, str(RAIN_CLI), "sim", "--seeds", "1000", "--faults", "net,files,clock,oom,sched,crash", "--rate", "15", "--sanitize", "--json", "examples/workloads/raft_lite.rain"],
+        [sys.executable, str(RAIN_CLI), "sim", "--jobs", "8", "--seeds", "1000", "--faults", "net,files,clock,oom,sched,crash", "--rate", "15", "--sanitize", "--json", "examples/workloads/raft_lite.rain"],
         env=env,
     )
     p_raft = json.loads(r_raft.stdout)
@@ -3047,7 +3049,11 @@ def audit_tiger_style() -> None:
                 sig_start = 0
                 sig_buf = ""
 
-    rain_targets = sorted((REPO_ROOT / "examples").rglob("*.rain")) + [REPO_ROOT / "stage1" / "rainc1.rain"]
+    rain_targets = (
+        sorted((REPO_ROOT / "examples").rglob("*.rain"))
+        + sorted((REPO_ROOT / "std").rglob("*.rain"))
+        + [REPO_ROOT / "stage1" / "rainc1.rain"]
+    )
     fmt_violations: List[str] = []
     for rf in rain_targets:
         rrel = rf.relative_to(REPO_ROOT).as_posix()
@@ -3479,6 +3485,261 @@ def check_v04b_map_and_set(cache_dir: pathlib.Path) -> None:
     )
 
 
+def check_v04c_io_std_parallel_vopr(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    for std_f in ("std/sort.rain", "std/fmt.rain"):
+        tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", std_f], env=env)
+        if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+            raise AssertionError(f"v04c std test failed on {std_f}: {tr.stdout} {tr.stderr}")
+
+    s1 = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--jobs",
+            "1",
+            "--seeds",
+            "30",
+            "--faults",
+            "net,files,clock,oom,sched,crash",
+            "--rate",
+            "15",
+            "--mode",
+            "run",
+            "--json",
+            "examples/v04c_io_std.rain",
+        ],
+        env=env,
+    )
+    s4 = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--jobs",
+            "4",
+            "--seeds",
+            "30",
+            "--faults",
+            "net,files,clock,oom,sched,crash",
+            "--rate",
+            "15",
+            "--mode",
+            "run",
+            "--json",
+            "examples/v04c_io_std.rain",
+        ],
+        env=env,
+    )
+    if s1.returncode != 0 or s4.returncode != 0:
+        raise AssertionError(f"v04c parallel sim failed: s1={s1.stdout} s4={s4.stdout}")
+    r1 = json.loads(s1.stdout.strip())
+    r4 = json.loads(s4.stdout.strip())
+    if r1 != r4 or not r4.get("ok") or r4.get("passed") != 30:
+        raise AssertionError(f"v04c parallel --jobs 4 != --jobs 1: {r1} vs {r4}")
+
+    with tempfile.TemporaryDirectory(prefix="rain-v04c-tests-") as tmp:
+        td = pathlib.Path(tmp)
+        pkg_dep = td / "pkg_codec"
+        pkg_app = td / "pkg_app"
+        (pkg_dep / "src").mkdir(parents=True)
+        pkg_app.mkdir(parents=True)
+        (pkg_dep / "src" / "codec.rain").write_text(
+            "module Codec\n"
+            "pub fn tag_score(x: Int) -> Int {\n"
+            "    return (x *% 3) +% 7\n"
+            "}\n"
+        )
+        (pkg_app / "rain.toml").write_text(
+            "[package]\n"
+            'name = "demo_app"\n'
+            'version = "0.1.0"\n'
+            "[dependencies]\n"
+            'codec = { path = "../pkg_codec" }\n'
+        )
+        app_src = pkg_app / "main.rain"
+        app_src.write_text(
+            "module DemoApp\n"
+            "import codec.Codec\n"
+            "import std.Sort\n"
+            "fn run_demo() -> Result(Int, Int) with Stdio {\n"
+            "    with var xs = try list_new(Int, 4) {\n"
+            "        _ = try list_push(inout xs, Codec.tag_score(10))\n"
+            "        _ = try list_push(inout xs, Codec.tag_score(2))\n"
+            "        Sort.sort_list(inout xs)\n"
+            "        print_int(try list_get(read xs, 0))\n"
+            "        print_int(try list_get(read xs, 1))\n"
+            "    } close list_free(take xs)\n"
+            "    return ok(0)\n"
+            "}\n"
+            "fn main() -> Int with Stdio {\n"
+            "    _ = run_demo()\n"
+            "    return 0\n"
+            "}\n"
+        )
+        pr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(app_src)], env=env)
+        if pr.returncode != 0 or [ln.strip() for ln in pr.stdout.strip().splitlines()] != ["13", "37"]:
+            raise AssertionError(f"v04c rain.toml pkg run failed: rc={pr.returncode} out={pr.stdout} err={pr.stderr}")
+
+        fail_t = td / "rich_fail.rain"
+        fail_t.write_text(
+            'test "rich failure json" {\n'
+            "    expect_eq(2 + 2, 5)\n"
+            "}\n"
+        )
+        fr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", str(fail_t)], env=env)
+        if fr.returncode == 0:
+            raise AssertionError("rich_fail test should have failed")
+        fobj = json.loads(fr.stdout.strip())
+        ft0 = fobj["tests"][0]
+        if ft0.get("line") != 2 or ft0.get("expected") != 5 or ft0.get("actual") != 4:
+            raise AssertionError(f"rich rain test --json missing expected/actual/line: {fobj}")
+
+        to_sim = td / "timeout_and_rename_sim.rain"
+        to_sim.write_text(
+            "fn srv_timeout_worker(pc: Cown(Int)) -> Result(Int, Int) with Net {\n"
+            "    with lst = try tcp_listen(0) {\n"
+            "        let p = tcp_local_port(read lst)\n"
+            "        when (inout pc) { pc = p }\n"
+            "        with srv = try tcp_accept(read lst) {\n"
+            "            _ = tcp_set_timeout(read srv, 25)\n"
+            "            with var b = try buf_new(64) {\n"
+            "                _ = tcp_recv_buf(read srv, inout b, 64)\n"
+            "            } close buf_free(take b)\n"
+            "        } close tcp_close_stream(take srv)\n"
+            "    } close tcp_close_listener(take lst)\n"
+            "    return ok(0)\n"
+            "}\n"
+            "fn cli_timeout_worker(p: Int) -> Result(Int, Int) with Net {\n"
+            "    with cli = try tcp_connect_local(p) {\n"
+            "        _ = tcp_set_timeout(read cli, 15)\n"
+            "        with var b = try buf_new(64) {\n"
+            "            let r = tcp_recv_buf(read cli, inout b, 64)\n"
+            "            return ok(unwrap_err_or(r, 0))\n"
+            "        } close buf_free(take b)\n"
+            "    } close tcp_close_stream(take cli)\n"
+            "}\n"
+            "fn check_timeout() -> Result(Int, Int) with Net {\n"
+            "    let pc = cown_new(0)\n"
+            "    var err_code = 0\n"
+            "    scope {\n"
+            "        spawn [pc] {\n"
+            "            _ = srv_timeout_worker(pc)\n"
+            "        }\n"
+            "        spawn [pc, var err_code] {\n"
+            "            let p = when (read pc) {\n"
+            "                if pc == 0 { retry }\n"
+            "                yield pc\n"
+            "            }\n"
+            "            err_code = unwrap_or(cli_timeout_worker(p), 0)\n"
+            "        }\n"
+            "    }\n"
+            "    return ok(err_code)\n"
+            "}\n"
+            "fn check_rename_crash() -> Result(Int, Int) with Files {\n"
+            '    let dst: Bytes = "snap.db"\n'
+            '    let tmp: Bytes = "snap.tmp"\n'
+            "    with var v1 = try buf_new(16) {\n"
+            '        _ = try buf_append_slice(inout v1, str_slice("OLD1"))\n'
+            "        _ = try file_write_buf(read dst, read v1)\n"
+            "    } close buf_free(take v1)\n"
+            "    try file_sync(read dst)\n"
+            "    with var v2 = try buf_new(16) {\n"
+            '        _ = try buf_append_slice(inout v2, str_slice("NEW2"))\n'
+            "        _ = try file_write_buf(read tmp, read v2)\n"
+            "    } close buf_free(take v2)\n"
+            "    try file_sync(read tmp)\n"
+            "    try file_rename(read tmp, read dst)\n"
+            "    sim_crash_recover()\n"
+            "    with rd = try file_read_buf(read dst, 32) {\n"
+            "        let sl = try buf_slice(read rd, 0, buf_len(read rd))\n"
+            '        if slice_eq(sl, str_slice("NEW2")) { return ok(1) }\n'
+            "        return err(99)\n"
+            "    } close buf_free(take rd)\n"
+            "}\n"
+            'test "sim timeout and atomic rename" {\n'
+            "    expect(sim_is_active())\n"
+            "    var ec = 0\n"
+            "    handle Net with IoUring {\n"
+            "        ec = unwrap_or(check_timeout(), 0)\n"
+            "    }\n"
+            "    expect_eq(ec, 12)\n"
+            "    var rc = 0\n"
+            "    handle Files with OsFiles {\n"
+            "        rc = unwrap_or(check_rename_crash(), 0)\n"
+            "    }\n"
+            "    expect_eq(rc, 1)\n"
+            "}\n"
+        )
+        tsr = run_cmd(
+            [
+                sys.executable,
+                str(RAIN_CLI),
+                "sim",
+                "--jobs",
+                "4",
+                "--seeds",
+                "20",
+                "--faults",
+                "crash,sched",
+                "--rate",
+                "50",
+                "--json",
+                str(to_sim),
+            ],
+            env=env,
+        )
+        if tsr.returncode != 0 or not json.loads(tsr.stdout.strip()).get("ok"):
+            raise AssertionError(f"v04c sim timeout+rename test failed: {tsr.stdout} {tsr.stderr}")
+
+        neg_cases = [
+            (
+                "tcp_recv_buf_missing_net",
+                "fn bad(s: read TcpStream, b: inout ByteBuf) -> Result(Int, Int) {\n"
+                "    return tcp_recv_buf(read s, inout b, 64)\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R501",
+            ),
+            (
+                "file_rename_missing_files",
+                'fn bad() -> Result(Unit, Int) { let a: Bytes = "a"\n let b: Bytes = "b"\n return file_rename(read a, read b) }\n'
+                "fn main() -> Int { return 0 }\n",
+                "R501",
+            ),
+            (
+                "tcp_recv_buf_immutable_buf",
+                "fn bad(s: read TcpStream, b: read ByteBuf) -> Result(Int, Int) with Net {\n"
+                "    return tcp_recv_buf(read s, inout b, 64)\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R302",
+            ),
+            (
+                "tcp_recv_buf_in_when",
+                "fn bad(c: Cown(Int), s: read TcpStream, b: inout ByteBuf) -> Int with Net {\n"
+                "    when (read c) { _ = tcp_recv_buf(read s, inout b, 64) }\n"
+                "    return 0\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R606",
+            ),
+        ]
+        for cname, src, want_code in neg_cases:
+            p = td / f"{cname}.rain"
+            p.write_text(src)
+            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            if r.returncode == 0 or want_code not in r.stdout:
+                raise AssertionError(f"v04c negative {cname} expected {want_code}, got {r.stdout}")
+
+    print(
+        "PASS [v0.4c ByteBuf I/O + kqueue + std + rain.toml + parallel VOPR] "
+        "std/{sort,fmt}, rain.toml deps, rich test JSON, --jobs 4 == --jobs 1 parity, "
+        "virtual-clock timeout + atomic rename crash, 4 negative gates"
+    )
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -3510,6 +3771,7 @@ def main() -> int:
         check_v03_adversarial_regressions(cache_dir)
         check_v04a_traits_and_luf(cache_dir)
         check_v04b_map_and_set(cache_dir)
+        check_v04c_io_std_parallel_vopr(cache_dir)
         check_deterministic_sim(cache_dir)
         check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)

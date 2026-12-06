@@ -1354,9 +1354,14 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
                "#include <setjmp.h>\n");
     fprintf(o, "#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
                "#include <time.h>\n");
-    fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <sys/socket.h>\n");
+    fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <errno.h>\n"
+               "#include <sys/time.h>\n#include <sys/socket.h>\n");
     fprintf(o, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
-    fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n#endif\n\n");
+    fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n"
+               "#elif defined(__linux__)\n#include <sys/epoll.h>\n#endif\n\n");
+    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_exp = 0LL;\n");
+    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_got = 0LL;\n");
+    fprintf(o, "__attribute__((weak)) _Thread_local bool g_rain_test_has_eq = false;\n");
     fprintf(o, "typedef struct { pthread_mutex_t mu; _Atomic uint64_t version; uint64_t cid; }"
                " Rain_CownHeader;\n");
     emit_sim_core_runtime(o);

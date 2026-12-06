@@ -1,0 +1,159 @@
+module V04cIoStd
+
+import std.Sort
+import std.Fmt
+
+fn serve_one(lst: read TcpListener) -> Result(Int, Int) with Net {
+    with srv = try tcp_accept(read lst) {
+        _ = tcp_set_timeout(read srv, 2000)
+        with var rx = try buf_new(512) {
+            var done = false
+            while not done {
+                let nr = tcp_recv_buf(read srv, inout rx, 1500)
+                if is_ok(nr) {
+                    let n = unwrap_or(nr, 0)
+                    if n == 0 or buf_len(read rx) >= 4096 {
+                        done = true
+                    }
+                } else {
+                    done = true
+                }
+            }
+            let got = buf_len(read rx)
+            _ = tcp_send_buf(read srv, read rx)
+            return ok(got)
+        } close buf_free(take rx)
+    } close tcp_close_stream(take srv)
+}
+
+fn serve_on_port(port_c: Cown(Int)) -> Result(Int, Int) with Net {
+    with lst = try tcp_listen(0) {
+        let port = tcp_local_port(read lst)
+        when (inout port_c) {
+            port_c = port
+        }
+        return serve_one(read lst)
+    } close tcp_close_listener(take lst)
+}
+
+fn send_one_4kb(port: Int) -> Result(Int, Int) with Net {
+    with cli = try tcp_connect_local(port) {
+        _ = tcp_set_timeout(read cli, 2000)
+        with var payload = try buf_new(4096) {
+            var i = 0
+            while i < 4096 {
+                _ = try buf_push_byte(inout payload, 65 + (i & 15))
+                i = i + 1
+            }
+            _ = try tcp_send_buf(read cli, read payload)
+        } close buf_free(take payload)
+        with var echo = try buf_new(512) {
+            var loops = 0
+            while buf_len(read echo) < 4096 and loops < 32 {
+                let nr = tcp_recv_buf(read cli, inout echo, 2048)
+                if is_ok(nr) {
+                    if unwrap_or(nr, 0) == 0 {
+                        loops = 32
+                    }
+                } else {
+                    loops = 32
+                }
+                loops = loops + 1
+            }
+            return ok(buf_len(read echo))
+        } close buf_free(take echo)
+    } close tcp_close_stream(take cli)
+}
+
+fn send_4kb_client(port: Int) -> Result(Int, Int) with Net {
+    var tries = 0
+    while tries < 12 {
+        let r = send_one_4kb(port)
+        if is_ok(r) {
+            return r
+        }
+        tries = tries + 1
+    }
+    return err(11)
+}
+
+fn run_tcp_4kb_roundtrip() -> Result(Int, Int) with Net {
+    let port_c = cown_new(0)
+    var rx_total = 0
+    var echo_total = 0
+    scope {
+        spawn [port_c, var rx_total] {
+            rx_total = unwrap_or(serve_on_port(port_c), -1)
+        }
+        spawn [port_c, var echo_total] {
+            let p = when (read port_c) {
+                if port_c == 0 {
+                    retry
+                }
+                yield port_c
+            }
+            echo_total = unwrap_or(send_4kb_client(p), -1)
+        }
+    }
+    return ok(rx_total +% echo_total)
+}
+
+fn run_atomic_file_cycle() -> Result(Int, Int) with Files {
+    let tmp: Bytes = "/tmp/rain_v04c_snap.tmp"
+    let dst: Bytes = "/tmp/rain_v04c_snap.db"
+    with var b1 = try buf_new(64) {
+        try Fmt.resp_simple(inout b1, str_slice("OK"))
+        _ = try file_write_buf(read tmp, read b1)
+    } close buf_free(take b1)
+    with var b2 = try buf_new(64) {
+        let val: Bytes = "rain-v04"
+        try Fmt.resp_bulk(inout b2, read val)
+        _ = try file_append_buf(read tmp, read b2)
+    } close buf_free(take b2)
+    try file_sync(read tmp)
+    try file_rename(read tmp, read dst)
+    if file_exists(read tmp) or not file_exists(read dst) {
+        return err(20)
+    }
+    var got_len = 0
+    with rd = try file_read_buf(read dst, 256) {
+        got_len = buf_len(read rd)
+    } close buf_free(take rd)
+    try file_remove(read dst)
+    if file_exists(read dst) {
+        return err(21)
+    }
+    return ok(got_len)
+}
+
+fn run_sort_check() -> Result(Int, Int) {
+    with var xs = try list_new(Int, 8) {
+        _ = try list_push(inout xs, 30)
+        _ = try list_push(inout xs, 10)
+        _ = try list_push(inout xs, 20)
+        Sort.sort_list(inout xs)
+        let needle = 20
+        return ok(Sort.binary_search(read xs, read needle))
+    } close list_free(take xs)
+}
+
+fn main() -> Int with Stdio {
+    var net_bytes = 0
+    handle Net with IoUring {
+        net_bytes = unwrap_or(run_tcp_4kb_roundtrip(), -1)
+    }
+    var file_bytes = 0
+    handle Files with OsFiles {
+        file_bytes = unwrap_or(run_atomic_file_cycle(), -1)
+    }
+    let idx = unwrap_or(run_sort_check(), -1)
+    var sim_flag = 0
+    if sim_is_active() {
+        sim_flag = 1
+    }
+    print_int(net_bytes)
+    print_int(file_bytes)
+    print_int(idx)
+    print_int(sim_flag)
+    return 0
+}

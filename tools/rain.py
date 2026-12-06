@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from typing import Dict, List, Set, Tuple
 
 sys.dont_write_bytecode = True
@@ -34,7 +35,10 @@ SRC_FILES = [
     REPO_ROOT / "src" / "emit_c.c",
     REPO_ROOT / "src" / "main.c",
 ]
-IMPORT_RE = re.compile(r"^\s*import\s+([A-Z][A-Za-z0-9_]*)\s*$", re.MULTILINE)
+IMPORT_RE = re.compile(
+    r"^\s*import\s+((?:[a-z][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)\s*$",
+    re.MULTILINE,
+)
 FFI_TOK_RE = re.compile(r'"(?:\\.|[^"\\])*"|->|[A-Za-z_][A-Za-z0-9_]*|[()\[\]{},]')
 
 
@@ -237,21 +241,74 @@ def parse_imports(src_path: pathlib.Path) -> List[str]:
     return IMPORT_RE.findall(strip_line_comments(src_path.read_text()))
 
 
-def resolve_module_path(base_dir: pathlib.Path, mod_name: str) -> pathlib.Path:
+def load_rain_toml_deps(start_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
+    deps: Dict[str, pathlib.Path] = {}
+    cur = start_dir.resolve()
+    while True:
+        manifest = cur / "rain.toml"
+        if manifest.is_file():
+            data = tomllib.loads(manifest.read_text())
+            raw_deps = data.get("dependencies", {})
+            if isinstance(raw_deps, dict):
+                for pkg, val in raw_deps.items():
+                    rel = val.get("path") if isinstance(val, dict) else val
+                    if isinstance(rel, str):
+                        deps[pkg] = (cur / rel).resolve()
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return deps
+
+
+def find_mod_in_dir(search_dir: pathlib.Path, mod_name: str) -> pathlib.Path:
     snake = re.sub(r"(?<!^)(?=[A-Z])", "_", mod_name).lower()
-    cand_snake = base_dir / f"{snake}.rain"
-    if cand_snake.is_file():
-        return cand_snake
-    cand_lower = base_dir / f"{mod_name.lower()}.rain"
-    if cand_lower.is_file():
-        return cand_lower
-    return cand_snake
+    for cand in (
+        search_dir / f"{snake}.rain",
+        search_dir / f"{mod_name.lower()}.rain",
+        search_dir / f"{mod_name}.rain",
+    ):
+        if cand.is_file():
+            return cand
+    return search_dir / f"{snake}.rain"
+
+
+def resolve_module_path(
+    base_dir: pathlib.Path, raw_imp: str, deps: Dict[str, pathlib.Path]
+) -> pathlib.Path:
+    if "." not in raw_imp:
+        return find_mod_in_dir(base_dir, raw_imp)
+    parts = raw_imp.split(".")
+    mod_name = parts[-1]
+    pkg = parts[0]
+    sub = parts[1:-1]
+    if pkg == "std":
+        root_dir = REPO_ROOT / "std"
+        for s in sub:
+            root_dir = root_dir / s
+        return find_mod_in_dir(root_dir, mod_name)
+    if pkg in deps:
+        root_dir = deps[pkg]
+        for s in sub:
+            root_dir = root_dir / s
+        hit = find_mod_in_dir(root_dir, mod_name)
+        if hit.is_file():
+            return hit
+        src_dir = deps[pkg] / "src"
+        for s in sub:
+            src_dir = src_dir / s
+        return find_mod_in_dir(src_dir, mod_name)
+    root_dir = base_dir
+    for s in parts[:-1]:
+        root_dir = root_dir / s
+    return find_mod_in_dir(root_dir, mod_name)
 
 
 def collect_module_order(
     entry: pathlib.Path,
 ) -> Tuple[List[pathlib.Path], Dict[pathlib.Path, List[pathlib.Path]]]:
     base_dir = entry.resolve().parent
+    root_deps = load_rain_toml_deps(base_dir)
     visited: Set[pathlib.Path] = set()
     active: Set[pathlib.Path] = set()
     order: List[pathlib.Path] = []
@@ -265,9 +322,11 @@ def collect_module_order(
         if rp in visited:
             return
         active.add(rp)
+        local_deps = dict(root_deps)
+        local_deps.update(load_rain_toml_deps(rp.parent))
         deps: List[pathlib.Path] = []
         for mod in parse_imports(rp):
-            dp = resolve_module_path(base_dir, mod)
+            dp = resolve_module_path(rp.parent, mod, local_deps)
             if not dp.is_file():
                 continue
             deps.append(dp.resolve())

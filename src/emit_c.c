@@ -277,12 +277,15 @@ static bool emit_call_expect_or_result(Emitter *em, const Expr *e, const char *c
             char a0[RAIN_IDENT_LEN_MAX];
             emit_expr(em, e->u.call.args[0].expr, a0);
             fprintf(o, "    if (!(%s)) {\n", a0);
+            fprintf(o, "        g_rain_test_has_eq = false;\n");
         } else {
             char a0[RAIN_IDENT_LEN_MAX];
             char a1[RAIN_IDENT_LEN_MAX];
             emit_expr(em, e->u.call.args[0].expr, a0);
             emit_expr(em, e->u.call.args[1].expr, a1);
             fprintf(o, "    if ((%s) != (%s)) {\n", a0, a1);
+            fprintf(o, "        g_rain_test_got = (int64_t)(%s); "
+                       "g_rain_test_exp = (int64_t)(%s); g_rain_test_has_eq = true;\n", a0, a1);
         }
         emit_managed_cleanups(em);
         fprintf(o, "        %s _fail = { .is_ok = false, .err = %uLL }; return _fail;\n    }\n",
@@ -556,8 +559,10 @@ static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
     }
     if (strcmp(callee, "file_write") == 0 || strcmp(callee, "env_mock_set") == 0 ||
         strcmp(callee, "buf_append_bytes") == 0 || strcmp(callee, "file_write_buf") == 0 ||
+        strcmp(callee, "file_append_buf") == 0 || strcmp(callee, "file_rename") == 0 ||
         strcmp(callee, "bytes_eq") == 0 || strcmp(callee, "bytes_append") == 0 ||
-        strcmp(callee, "tcp_send") == 0 || strcmp(callee, "tcp_send_buf") == 0) {
+        strcmp(callee, "tcp_send") == 0 || strcmp(callee, "tcp_send_buf") == 0 ||
+        strcmp(callee, "tcp_recv_buf") == 0) {
         return index == 0u || index == 1u;
     }
     if (strcmp(callee, "slice_eq_bytes") == 0) {
@@ -573,9 +578,11 @@ static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
            strcmp(callee, "buf_append_int") == 0 || strcmp(callee, "buf_slice") == 0 ||
            strcmp(callee, "file_read_buf") == 0 || strcmp(callee, "tcp_local_port") == 0 ||
            strcmp(callee, "tcp_accept") == 0 || strcmp(callee, "tcp_recv") == 0 ||
+           strcmp(callee, "tcp_set_timeout") == 0 ||
            strcmp(callee, "net_loopback_roundtrip") == 0 ||
            strcmp(callee, "tcp_echo_roundtrip") == 0 ||
            strcmp(callee, "file_read") == 0 || strcmp(callee, "file_sync") == 0 ||
+           strcmp(callee, "file_remove") == 0 || strcmp(callee, "file_exists") == 0 ||
            strcmp(callee, "env_get") == 0 || strcmp(callee, "stdio_write") == 0;
 }
 
@@ -1701,12 +1708,20 @@ static void emit_test_runner(Emitter *em, const Program *prog) {
         const TestDef *td = &prog->tests[i];
         const char *nb = td->name_bytes != NULL ? td->name_bytes : td->name;
         uint32_t nl = td->name_bytes != NULL ? td->name_len : (uint32_t)strlen(td->name);
-        fprintf(o, "    {\n        RainRes_Unit_Int r = rain_test_%u();\n", i);
+        fprintf(o, "    {\n        g_rain_test_has_eq = false;\n"
+                   "        RainRes_Unit_Int r = rain_test_%u();\n", i);
         fprintf(o, "        if (r.is_ok) passed += 1u; else failed += 1u;\n");
         fprintf(o, "        printf(\"%%s{\\\"name\\\":\\\"%%s\\\",\\\"ok\\\":%%s,"
-                   "\\\"code\\\":%%lld}\", \"%s\", ", i == 0u ? "" : ",");
+                   "\\\"code\\\":%%lld\", \"%s\", ", i == 0u ? "" : ",");
         emit_json_c_str(o, nb, nl, td->name_bytes != NULL);
-        fprintf(o, ", r.is_ok ? \"true\" : \"false\", r.is_ok ? 0LL : (long long)r.err);\n    }\n");
+        fprintf(o, ", r.is_ok ? \"true\" : \"false\", r.is_ok ? 0LL : (long long)r.err);\n");
+        fprintf(o, "        if (!r.is_ok) {\n");
+        fprintf(o, "            printf(\",\\\"line\\\":%%lld\", (long long)r.err);\n");
+        fprintf(o, "            if (g_rain_test_has_eq)\n");
+        fprintf(o, "                printf(\",\\\"expected\\\":%%lld,\\\"actual\\\":%%lld\",\n");
+        fprintf(o, "                       (long long)g_rain_test_exp, "
+                   "(long long)g_rain_test_got);\n        }\n");
+        fprintf(o, "        printf(\"}\");\n    }\n");
     }
     fprintf(o, "    printf(\"],\\\"ok\\\":%%s,\\\"passed\\\":%%u,\\\"failed\\\":%%u}\\n\","
                " failed == 0u ? \"true\" : \"false\", passed, failed);\n");

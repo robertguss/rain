@@ -1320,4 +1320,107 @@ theorem robin_hood_backshift_preserves_lookup
   · intro k hne hlook
     exact rhBackshift_preserves_other_true rest del k d (fun h => hne h.symm) hlook
 
+structure VfsEntry where
+  pending : List Nat
+  durable : Option (List Nat)
+  dirty : Bool
+  deriving DecidableEq, Repr
+
+abbrev Vfs := Nat → Option VfsEntry
+
+def Vfs.writeFile (v : Vfs) (p : Nat) (data : List Nat) : Vfs :=
+  fun q =>
+    if q = p then
+      match v p with
+      | none => some { pending := data, durable := none, dirty := true }
+      | some e => some { e with pending := data, dirty := true }
+    else v q
+
+def Vfs.fsyncFile (v : Vfs) (p : Nat) : Vfs :=
+  fun q =>
+    if q = p then
+      match v p with
+      | none => none
+      | some e => some { pending := e.pending, durable := some e.pending, dirty := false }
+    else v q
+
+def Vfs.atomicRename (v : Vfs) (src dst : Nat) : Vfs :=
+  fun q =>
+    if q = dst then v src
+    else if q = src then none
+    else v q
+
+def Vfs.crashRecover (v : Vfs) (tearLen : Nat → Nat) : Vfs :=
+  fun q =>
+    match v q with
+    | none => none
+    | some e =>
+      if e.dirty then
+        match e.durable with
+        | some d => some { pending := d, durable := some d, dirty := false }
+        | none =>
+          if tearLen q > 0 then
+            let t := e.pending.take (tearLen q)
+            some { pending := t, durable := some t, dirty := false }
+          else none
+      else
+        match e.durable with
+        | some d => some { pending := d, durable := some d, dirty := false }
+        | none => none
+
+theorem atomic_rename_preserves_durable_snapshot
+    (v : Vfs) (src dst : Nat) (oldSnap newSnap : List Nat) (tearLen : Nat → Nat)
+    (hne : dst ≠ src)
+    (hold : v dst = some { pending := oldSnap, durable := some oldSnap, dirty := false }) :
+    let v1 := v.writeFile src newSnap
+    let v2 := v1.fsyncFile src
+    let v3 := v2.atomicRename src dst
+    v1.crashRecover tearLen dst =
+      some { pending := oldSnap, durable := some oldSnap, dirty := false } ∧
+    v2.crashRecover tearLen dst =
+      some { pending := oldSnap, durable := some oldSnap, dirty := false } ∧
+    v3.crashRecover tearLen dst =
+      some { pending := newSnap, durable := some newSnap, dirty := false } := by
+  intro v1 v2 v3
+  have hv1_dst : v1 dst = some { pending := oldSnap, durable := some oldSnap, dirty := false } := by
+    change (if dst = src then _ else v dst) = _
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hne)]
+    exact hold
+  have hv2_dst : v2 dst = some { pending := oldSnap, durable := some oldSnap, dirty := false } := by
+    change (if dst = src then _ else v1 dst) = _
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hne)]
+    exact hv1_dst
+  have hv1_src : ∃ d, v1 src = some { pending := newSnap, durable := d, dirty := true } := by
+    change ∃ d, (if src = src then
+      match v src with
+      | none => some { pending := newSnap, durable := none, dirty := true }
+      | some e => some { e with pending := newSnap, dirty := true }
+      else v src) = _
+    rw [ite_eq_left_of_eq_true _ _ (eq_true rfl)]
+    cases hvs : v src with
+    | none => exact ⟨none, rfl⟩
+    | some e => exact ⟨e.durable, rfl⟩
+  have hv2_src : v2 src = some { pending := newSnap, durable := some newSnap, dirty := false } := by
+    rcases hv1_src with ⟨d, h1⟩
+    change (if src = src then
+      match v1 src with
+      | none => none
+      | some e => some { pending := e.pending, durable := some e.pending, dirty := false }
+      else v1 src) = _
+    rw [ite_eq_left_of_eq_true _ _ (eq_true rfl), h1]
+  have hv3_dst : v3 dst = some { pending := newSnap, durable := some newSnap, dirty := false } := by
+    change (if dst = dst then v2 src else if dst = src then none else v2 dst) = _
+    rw [ite_eq_left_of_eq_true _ _ (eq_true rfl)]
+    exact hv2_src
+  refine ⟨?_, ?_, ?_⟩
+  · unfold Vfs.crashRecover
+    rw [hv1_dst]
+    rfl
+  · unfold Vfs.crashRecover
+    rw [hv2_dst]
+    rfl
+  · unfold Vfs.crashRecover
+    rw [hv3_dst]
+    rfl
+
 end RainCore

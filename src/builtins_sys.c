@@ -243,6 +243,48 @@ static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
     return &TY_RES_UNIT;
 }
 
+static TypeRef *check_file_ext_ops(Checker *ck, Expr *e, Env *env,
+                                   TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (ck->when_depth > 0u) {
+        diag_add(ck->dl, "R606", e->line, e->col,
+                 "cannot perform blocking Files I/O inside a 'when' block",
+                 "perform file I/O outside 'when' blocks");
+    }
+    if ((effs & EFF_FILES) == 0u) {
+        diag_add(ck->dl, "R501", e->line, e->col, "file op requires 'Files' effect",
+                 "add 'with Files' or wrap in 'handle Files with OsFiles / MockFiles'");
+    }
+    if (strcmp(c, "file_exists") == 0 || strcmp(c, "file_remove") == 0) {
+        bool is_ex = strcmp(c, "file_exists") == 0;
+        if (e->u.call.arg_count != 1u ||
+            !type_eq(check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ),
+                     &TY_BYTES)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "file op expects (read Bytes)",
+                     "pass path as Bytes");
+        }
+        return is_ex ? &TY_BOOL : &TY_RES_UNIT;
+    }
+    if (e->u.call.arg_count != 2u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "file op expects 2 args", "check signature");
+        return strcmp(c, "file_rename") == 0 ? &TY_RES_UNIT : &TY_RES_INT;
+    }
+    TypeRef *a0 = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+    TypeRef *a1 = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+    if (strcmp(c, "file_rename") == 0) {
+        if (!type_eq(a0, &TY_BYTES) || !type_eq(a1, &TY_BYTES)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "file_rename expects (Bytes, Bytes)",
+                     "pass old and new paths");
+        }
+        return &TY_RES_UNIT;
+    }
+    if (!type_eq(a0, &TY_BYTES) || !type_eq(a1, &TY_BYTEBUF)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "file_append_buf expects (Bytes, ByteBuf)",
+                 "pass path and ByteBuf");
+    }
+    return &TY_RES_INT;
+}
+
 static TypeRef *check_buf_slice_and_files(Checker *ck, Expr *e, Env *env,
                                           TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
@@ -272,6 +314,13 @@ static TypeRef *check_buf_slice_and_files(Checker *ck, Expr *e, Env *env,
         }
         TypeRef *sl = type_make(ck->arena, "Slice", type_make(ck->arena, reg, NULL, NULL), NULL);
         return type_make(ck->arena, "Result", sl, &TY_INT);
+    }
+    if (strcmp(c, "sim_is_active") == 0) {
+        if (e->u.call.arg_count != 0u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "sim_is_active takes 0 arguments",
+                     "remove args");
+        }
+        return &TY_BOOL;
     }
     if (ck->when_depth > 0u) {
         diag_add(ck->dl, "R606", e->line, e->col,
@@ -307,6 +356,10 @@ static TypeRef *check_buf_slice_and_files(Checker *ck, Expr *e, Env *env,
 static TypeRef *check_buf_ops(Checker *ck, Expr *e, Env *env,
                               TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
+    if (strcmp(c, "file_append_buf") == 0 || strcmp(c, "file_rename") == 0 ||
+        strcmp(c, "file_remove") == 0 || strcmp(c, "file_exists") == 0) {
+        return check_file_ext_ops(ck, e, env, ret_ty, effs);
+    }
     if (strcmp(c, "buf_slice") == 0 || strcmp(c, "file_read_buf") == 0 ||
         strcmp(c, "file_write_buf") == 0) {
         return check_buf_slice_and_files(ck, e, env, ret_ty, effs);
@@ -438,11 +491,53 @@ static TypeRef *check_args_builtin(Checker *ck, Expr *e, Env *env,
     return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
 }
 
+static TypeRef *check_tcp_buf_and_timeout(Checker *ck, Expr *e, Env *env,
+                                          TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "tcp_set_timeout") == 0) {
+        if (e->u.call.arg_count != 2u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "tcp_set_timeout expects (read s, ms)",
+                     "pass TcpStream and Int ms");
+            return &TY_RES_UNIT;
+        }
+        TypeRef *s = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+        TypeRef *ms = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_eq(s, &TY_TCP_STREAM) || !type_eq(ms, &TY_INT)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "tcp_set_timeout expects (TcpStream, Int)",
+                     "check types");
+        }
+        return &TY_RES_UNIT;
+    }
+    if (e->u.call.arg_count != 3u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "tcp_recv_buf expects (read s, inout buf, max)",
+                 "pass TcpStream, ByteBuf, Int");
+        return &TY_RES_INT;
+    }
+    if (e->u.call.args[1].expr->kind != EX_VAR) {
+        diag_add(ck->dl, "R302", e->line, e->col, "inout ByteBuf must be mutable var", "use var");
+    }
+    TypeRef *s = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+    TypeRef *b = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_INOUT);
+    TypeRef *m = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs, MODE_READ);
+    if (!type_eq(s, &TY_TCP_STREAM) || !type_eq(b, &TY_BYTEBUF) || !type_eq(m, &TY_INT)) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "tcp_recv_buf expects (TcpStream, ByteBuf, Int)", "check types");
+    }
+    return &TY_RES_INT;
+}
+
 static TypeRef *check_tcp_and_args(Checker *ck, Expr *e, Env *env,
                                    TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
     if (strcmp(c, "args_count") == 0 || strcmp(c, "args_get") == 0) {
         return check_args_builtin(ck, e, env, ret_ty, effs);
+    }
+    if (strcmp(c, "sim_is_active") == 0) {
+        if (e->u.call.arg_count != 0u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "sim_is_active takes 0 arguments",
+                     "remove args");
+        }
+        return &TY_BOOL;
     }
     if (ck->when_depth > 0u) {
         diag_add(ck->dl, "R606", e->line, e->col,
@@ -452,6 +547,9 @@ static TypeRef *check_tcp_and_args(Checker *ck, Expr *e, Env *env,
     if ((effs & EFF_NET) == 0u) {
         diag_add(ck->dl, "R501", e->line, e->col, "tcp builtin requires 'Net' effect",
                  "add 'with Net' or wrap in 'handle Net with Blocking / IoUring'");
+    }
+    if (strcmp(c, "tcp_recv_buf") == 0 || strcmp(c, "tcp_set_timeout") == 0) {
+        return check_tcp_buf_and_timeout(ck, e, env, ret_ty, effs);
     }
     if (strcmp(c, "tcp_listen") == 0 || strcmp(c, "tcp_connect_local") == 0) {
         bool is_lst = strcmp(c, "tcp_listen") == 0;
@@ -583,6 +681,13 @@ static TypeRef *check_wire_builtins(Checker *ck, Expr *e, Env *env,
 static TypeRef *check_sim_builtins(Checker *ck, Expr *e, Env *env,
                                    TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
+    if (strcmp(c, "sim_is_active") == 0) {
+        if (e->u.call.arg_count != 0u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "sim_is_active takes 0 arguments",
+                     "remove args");
+        }
+        return &TY_BOOL;
+    }
     if (ck->when_depth > 0u) {
         diag_add(ck->dl, "R606", e->line, e->col,
                  "cannot call simulator control builtin inside a 'when' block",
@@ -615,7 +720,8 @@ bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     assert(out_type != NULL);
     const char *c = e->u.call.callee;
     if (strcmp(c, "sim_yield") == 0 || strcmp(c, "sim_net_partition") == 0 ||
-        strcmp(c, "sim_net_heal") == 0 || strcmp(c, "sim_crash_recover") == 0) {
+        strcmp(c, "sim_net_heal") == 0 || strcmp(c, "sim_crash_recover") == 0 ||
+        strcmp(c, "sim_is_active") == 0) {
         *out_type = check_sim_builtins(ck, e, env, ret_ty, effs);
         return true;
     }
@@ -652,7 +758,9 @@ bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         strcmp(c, "buf_byte_at") == 0 || strcmp(c, "buf_push_byte") == 0 ||
         strcmp(c, "buf_append_bytes") == 0 || strcmp(c, "buf_append_slice") == 0 ||
         strcmp(c, "buf_append_int") == 0 || strcmp(c, "buf_slice") == 0 ||
-        strcmp(c, "file_read_buf") == 0 || strcmp(c, "file_write_buf") == 0) {
+        strcmp(c, "file_read_buf") == 0 || strcmp(c, "file_write_buf") == 0 ||
+        strcmp(c, "file_append_buf") == 0 || strcmp(c, "file_rename") == 0 ||
+        strcmp(c, "file_remove") == 0 || strcmp(c, "file_exists") == 0) {
         *out_type = check_buf_ops(ck, e, env, ret_ty, effs);
         return true;
     }
@@ -667,7 +775,8 @@ bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         strcmp(c, "tcp_listen") == 0 || strcmp(c, "tcp_local_port") == 0 ||
         strcmp(c, "tcp_accept") == 0 || strcmp(c, "tcp_connect_local") == 0 ||
         strcmp(c, "tcp_send") == 0 || strcmp(c, "tcp_send_buf") == 0 ||
-        strcmp(c, "tcp_recv") == 0 || strcmp(c, "tcp_close_stream") == 0 ||
+        strcmp(c, "tcp_recv") == 0 || strcmp(c, "tcp_recv_buf") == 0 ||
+        strcmp(c, "tcp_set_timeout") == 0 || strcmp(c, "tcp_close_stream") == 0 ||
         strcmp(c, "tcp_close_listener") == 0) {
         *out_type = check_tcp_and_args(ck, e, env, ret_ty, effs);
         return true;

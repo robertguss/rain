@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import os
 import pathlib
@@ -95,6 +96,7 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
         "mask": None,
         "faults": "net,files,clock,oom,sched,crash",
         "rate": 20,
+        "jobs": 1,
         "mode": "auto",
         "shrink": False,
         "sanitize": False,
@@ -118,6 +120,10 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
             i += 2
         elif a == "--rate" and i + 1 < len(args):
             cfg["rate"] = int(args[i + 1])
+            i += 2
+        elif a == "--jobs" and i + 1 < len(args):
+            raw_j = args[i + 1]
+            cfg["jobs"] = (os.cpu_count() or 1) if raw_j in ("0", "auto") else max(1, int(raw_j))
             i += 2
         elif a == "--mode" and i + 1 < len(args):
             cfg["mode"] = args[i + 1]
@@ -144,7 +150,8 @@ def main() -> int:
     if not cfg["file"]:
         print(
             "usage: rain sim [--seeds N] [--seed HEX] [--mask HEX] [--faults LIST] "
-            "[--rate PCT] [--mode auto|test|run] [--shrink] [--sanitize] [--json] FILE",
+            "[--rate PCT] [--jobs N] [--mode auto|test|run] [--shrink] "
+            "[--sanitize] [--json] FILE",
             file=sys.stderr,
         )
         return 2
@@ -182,10 +189,34 @@ def main() -> int:
     first_fail: Optional[Dict[str, Any]] = None
     shrunk_info: Optional[Dict[str, Any]] = None
 
-    for s in seed_list:
-        ok, rc, out, err, trace = run_sim_once(
-            bin_path, s, cfg["faults"], cfg["rate"], mask=cfg["mask"]
-        )
+    jobs = int(cfg["jobs"])
+    results_by_idx: Dict[int, Tuple[int, bool, int, str, str, Dict[str, Any]]] = {}
+    if jobs > 1 and len(seed_list) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            futs = [
+                pool.submit(
+                    run_sim_once, bin_path, s, cfg["faults"], cfg["rate"], cfg["mask"]
+                )
+                for s in seed_list
+            ]
+            for idx, (s, fut) in enumerate(zip(seed_list, futs)):
+                ok, rc, out, err, trace = fut.result()
+                results_by_idx[idx] = (s, ok, rc, out, err, trace)
+                if not ok:
+                    for rem in futs[idx + 1 :]:
+                        rem.cancel()
+                    break
+    else:
+        for idx, s in enumerate(seed_list):
+            ok, rc, out, err, trace = run_sim_once(
+                bin_path, s, cfg["faults"], cfg["rate"], mask=cfg["mask"]
+            )
+            results_by_idx[idx] = (s, ok, rc, out, err, trace)
+            if not ok:
+                break
+
+    for idx in sorted(results_by_idx):
+        s, ok, rc, out, err, trace = results_by_idx[idx]
         total_events += int(trace.get("events", 0))
         total_faults += int(trace.get("faults", 0))
         if ok:

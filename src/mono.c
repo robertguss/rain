@@ -794,9 +794,17 @@ static TypeRef *infer_sys_or_math_mono(MonoCtx *ctx, const char *c, TypeRef *t_i
         strcmp(c, "add_checked") == 0 || strcmp(c, "sub_checked") == 0 ||
         strcmp(c, "mul_checked") == 0 || strcmp(c, "list_push") == 0 ||
         strcmp(c, "file_write") == 0 || strcmp(c, "file_write_buf") == 0 ||
-        strcmp(c, "tcp_send") == 0 || strcmp(c, "tcp_send_buf") == 0 ||
+        strcmp(c, "file_append_buf") == 0 || strcmp(c, "tcp_send") == 0 ||
+        strcmp(c, "tcp_send_buf") == 0 || strcmp(c, "tcp_recv_buf") == 0 ||
         strcmp(c, "buf_byte_at") == 0 || strcmp(c, "slice_byte_at") == 0) {
         return type_make(ctx->arena, "Result", t_int, t_int);
+    }
+    if (strcmp(c, "file_rename") == 0 || strcmp(c, "file_remove") == 0 ||
+        strcmp(c, "tcp_set_timeout") == 0) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "file_exists") == 0 || strcmp(c, "sim_is_active") == 0) {
+        return type_make(ctx->arena, "Bool", NULL, NULL);
     }
     if (strcmp(c, "bytes_slice") == 0 || strcmp(c, "buf_slice") == 0) {
         TypeRef *sl = type_make(ctx->arena, "Slice",
