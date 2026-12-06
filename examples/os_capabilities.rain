@@ -1,0 +1,108 @@
+module OsCapabilities
+
+fn run_audit_pipeline(
+    path: read Bytes,
+    env_key: read Bytes,
+    payload: read Bytes
+) -> Result(Int, Int) with Files, Clock, Env, Stdio, Net {
+    let ts = clock_now_ms()
+    var has_clk = 0
+    if ts > 0 {
+        has_clk = 1
+    }
+    let ev = try env_get(read env_key)
+    var has_env = 0
+    if bytes_len(read ev) > 0 {
+        has_env = 1
+    }
+    let wn = try file_write(read path, read payload)
+    let rb = try file_read(read path)
+    let rn = bytes_len(read rb)
+    let echoed = try tcp_echo_roundtrip(read payload)
+    let tn = bytes_len(read echoed)
+    let sn = stdio_write(read payload)
+    return ok(wn + rn + tn + sn + has_env + has_clk)
+}
+
+fn main() -> Int {
+    let msg = "audit-ok"
+    let mpath = "/virtual/audit.log"
+    let mkey = "RAIN_MODE"
+    let mval = "hermetic"
+
+    var mock_t0 = 0
+    var mock_t1 = 0
+    var mock_score = 0
+    var mock_stdio = 0
+    handle Files with MockFiles {
+        handle Clock with MockClock {
+            handle Env with MockEnv {
+                handle Stdio with MockStdio {
+                    handle Net with MockNet {
+                        env_mock_set(read mkey, read mval)
+                        mock_t0 = clock_now_ms()
+                        clock_tick(250)
+                        mock_t1 = clock_now_ms()
+                        mock_score = unwrap_or(
+                            run_audit_pipeline(read mpath, read mkey, read msg),
+                            -1
+                        )
+                        mock_stdio = stdio_mock_len()
+                    }
+                }
+            }
+        }
+    }
+    print_int(mock_t0)
+    print_int(mock_t1)
+    print_int(mock_score)
+    print_int(mock_stdio)
+
+    let os_path = "/tmp/rain_m41_probe.txt"
+    let os_key = "HOME"
+    var os_score = 0
+    handle Files with OsFiles {
+        handle Clock with OsClock {
+            handle Env with OsEnv {
+                handle Stdio with OsStdio {
+                    handle Net with Blocking {
+                        os_score = unwrap_or(
+                            run_audit_pipeline(read os_path, read os_key, read msg),
+                            -1
+                        )
+                    }
+                }
+            }
+        }
+    }
+    print_int(os_score)
+    return 0
+}
+
+test "hermetic offline mocks for all OS capabilities" {
+    let msg = "audit-ok"
+    let mpath = "/virtual/test.log"
+    let mkey = "RAIN_ENV"
+    let mval = "offline!"
+    handle Files with MockFiles {
+        handle Clock with MockClock {
+            handle Env with MockEnv {
+                handle Stdio with MockStdio {
+                    handle Net with MockNet {
+                        env_mock_set(read mkey, read mval)
+                        expect_eq(clock_now_ms(), 1000)
+                        clock_tick(500)
+                        expect_eq(clock_now_ms(), 1500)
+                        let ev = try env_get(read mkey)
+                        expect_eq(bytes_len(read ev), 8)
+                        let score = try run_audit_pipeline(read mpath, read mkey, read msg)
+                        expect_eq(score, 34)
+                        expect_eq(stdio_mock_len(), 8)
+                        let rb = try file_read(read mpath)
+                        expect_eq(bytes_len(read rb), 8)
+                    }
+                }
+            }
+        }
+    }
+}

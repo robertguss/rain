@@ -39,6 +39,18 @@ bool program_has_import(const Program *prog, const char *mod_name) {
     return false;
 }
 
+uint32_t effect_bit_by_name(const char *name) {
+    assert(name != NULL);
+    if (strcmp(name, "Net") == 0) { return EFF_NET; }
+    if (strcmp(name, "Alloc") == 0) { return EFF_ALLOC; }
+    if (strcmp(name, "Panic") == 0) { return EFF_PANIC; }
+    if (strcmp(name, "Files") == 0) { return EFF_FILES; }
+    if (strcmp(name, "Clock") == 0) { return EFF_CLOCK; }
+    if (strcmp(name, "Env") == 0) { return EFF_ENV; }
+    if (strcmp(name, "Stdio") == 0) { return EFF_STDIO; }
+    return 0u;
+}
+
 bool type_eq(const TypeRef *a, const TypeRef *b) {
     if (a == NULL || b == NULL) { return false; }
     if (strcmp(a->name, b->name) != 0) { return false; }

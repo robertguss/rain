@@ -361,70 +361,6 @@ static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
     }
 }
 
-static void emit_net_runtime(FILE *o) {
-    fprintf(o, "\nenum { RAIN_NET_NONE = 0, RAIN_NET_BLOCKING = 1, "
-               "RAIN_NET_IOURING = 2, RAIN_NET_MOCKNET = 3 };\n");
-    fprintf(o, "static _Thread_local int g_rain_net_handler = RAIN_NET_NONE;\n");
-    fprintf(o, "static inline int64_t rain_net_handler_kind(void) {\n");
-    fprintf(o, "    return (int64_t)g_rain_net_handler;\n}\n");
-    fprintf(o, "static inline RainRes_Bytes_Int rain_net_roundtrip_blocking("
-               "const Rain_Bytes *in) {\n");
-    fprintf(o, "    int fds[2] = {-1, -1};\n");
-    fprintf(o, "    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)\n");
-    fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 };\n");
-    fprintf(o, "    ssize_t wr = write(fds[0], in->data, in->len);\n");
-    fprintf(o, "    if (wr < 0 || (uint32_t)wr != in->len) {\n");
-    fprintf(o, "        close(fds[0]); close(fds[1]);\n");
-    fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 };\n    }\n");
-    fprintf(o, "    Rain_Bytes out; memset(&out, 0, sizeof(out));\n");
-    fprintf(o, "    uint32_t got = 0u;\n");
-    fprintf(o, "    while (got < in->len) {\n");
-    fprintf(o, "        ssize_t n = read(fds[1], out.data + got, in->len - got);\n");
-    fprintf(o, "        if (n <= 0) { close(fds[0]); close(fds[1]);\n");
-    fprintf(o, "            return (RainRes_Bytes_Int){ .is_ok = false, .err = 3 }; }\n");
-    fprintf(o, "        got += (uint32_t)n;\n    }\n");
-    fprintf(o, "    out.len = got; close(fds[0]); close(fds[1]);\n");
-    fprintf(o, "    return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };\n}\n");
-    fprintf(o, "static inline RainRes_Bytes_Int rain_net_roundtrip_evented("
-               "const Rain_Bytes *in) {\n");
-    fprintf(o, "    int fds[2] = {-1, -1};\n");
-    fprintf(o, "    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)\n");
-    fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 };\n");
-    fprintf(o, "    (void)fcntl(fds[0], F_SETFL, O_NONBLOCK);\n");
-    fprintf(o, "    (void)fcntl(fds[1], F_SETFL, O_NONBLOCK);\n");
-    fprintf(o, "    ssize_t wr = write(fds[0], in->data, in->len);\n");
-    fprintf(o, "    if (wr < 0 || (uint32_t)wr != in->len) {\n");
-    fprintf(o, "        close(fds[0]); close(fds[1]);\n");
-    fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 };\n    }\n");
-    fprintf(o, "    Rain_Bytes out; memset(&out, 0, sizeof(out));\n");
-    fprintf(o, "#ifdef __APPLE__\n");
-    fprintf(o, "    int kq = kqueue();\n");
-    fprintf(o, "    if (kq < 0) { close(fds[0]); close(fds[1]);\n");
-    fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = false, .err = 4 }; }\n");
-    fprintf(o, "    struct kevent ev; EV_SET(&ev, fds[1], EVFILT_READ, EV_ADD | EV_ONESHOT, "
-               "0, 0, NULL);\n");
-    fprintf(o, "    struct kevent out_ev; (void)kevent(kq, &ev, 1, &out_ev, 1, NULL);\n");
-    fprintf(o, "    close(kq);\n");
-    fprintf(o, "#endif\n");
-    fprintf(o, "    uint32_t got = 0u;\n");
-    fprintf(o, "    while (got < in->len) {\n");
-    fprintf(o, "        ssize_t n = read(fds[1], out.data + got, in->len - got);\n");
-    fprintf(o, "        if (n <= 0) { close(fds[0]); close(fds[1]);\n");
-    fprintf(o, "            return (RainRes_Bytes_Int){ .is_ok = false, .err = 3 }; }\n");
-    fprintf(o, "        got += (uint32_t)n;\n    }\n");
-    fprintf(o, "    out.len = got; close(fds[0]); close(fds[1]);\n");
-    fprintf(o, "    return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };\n}\n");
-    fprintf(o, "static inline RainRes_Bytes_Int rain_net_loopback_roundtrip("
-               "const Rain_Bytes *in) {\n");
-    fprintf(o, "    if (g_rain_net_handler == RAIN_NET_MOCKNET)\n");
-    fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = true, .ok = *in };\n");
-    fprintf(o, "    if (g_rain_net_handler == RAIN_NET_IOURING)\n");
-    fprintf(o, "        return rain_net_roundtrip_evented(in);\n");
-    fprintf(o, "    if (g_rain_net_handler == RAIN_NET_BLOCKING)\n");
-    fprintf(o, "        return rain_net_roundtrip_blocking(in);\n");
-    fprintf(o, "    return (RainRes_Bytes_Int){ .is_ok = false, .err = 9 };\n}\n");
-}
-
 static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollector *tc) {
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         scan_type_arenas(tc, prog->fns[i].ret_type);
@@ -491,8 +427,9 @@ void emit_runtime_preamble(FILE *o, const Program *prog) {
     assert(prog != NULL);
     fprintf(o, "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n");
     fprintf(o, "#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n");
-    fprintf(o, "#include <pthread.h>\n#include <stdatomic.h>\n");
+    fprintf(o, "#include <pthread.h>\n#include <stdatomic.h>\n#include <time.h>\n");
     fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <sys/socket.h>\n");
+    fprintf(o, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
     fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n#endif\n\n");
     fprintf(o, "typedef struct { uint8_t data[1024]; uint32_t len; } Rain_Bytes;\n");
     fprintf(o, "typedef struct { const uint8_t *ptr; uint32_t len; } Rain_Slice;\n\n");
@@ -512,7 +449,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog) {
     emit_arena_and_result_decls(o, prog, &tc);
     emit_math_runtime(o);
     emit_bytes_runtime(o);
-    emit_net_runtime(o);
+    emit_cap_runtime(o);
     for (uint32_t i = 0u; i < tc.arena_count; i++) {
         emit_arena_ops_for(o, tc.arenas[i]);
     }
@@ -563,7 +500,23 @@ static void emit_iface_fn(FILE *o, const FnDef *fn) {
             fprintf(o, "%sAlloc", first ? "" : ", ");
             first = false;
         }
-        if ((fn->effects & EFF_PANIC) != 0u) { fprintf(o, "%sPanic", first ? "" : ", "); }
+        if ((fn->effects & EFF_PANIC) != 0u) {
+            fprintf(o, "%sPanic", first ? "" : ", ");
+            first = false;
+        }
+        if ((fn->effects & EFF_FILES) != 0u) {
+            fprintf(o, "%sFiles", first ? "" : ", ");
+            first = false;
+        }
+        if ((fn->effects & EFF_CLOCK) != 0u) {
+            fprintf(o, "%sClock", first ? "" : ", ");
+            first = false;
+        }
+        if ((fn->effects & EFF_ENV) != 0u) {
+            fprintf(o, "%sEnv", first ? "" : ", ");
+            first = false;
+        }
+        if ((fn->effects & EFF_STDIO) != 0u) { fprintf(o, "%sStdio", first ? "" : ", "); }
     }
     fprintf(o, "\n");
 }

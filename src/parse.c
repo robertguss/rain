@@ -682,14 +682,6 @@ static Stmt **parse_block(Parser *p, uint32_t *out_count) {
     return stmts;
 }
 
-static uint32_t effect_bit(const char *name) {
-    assert(name != NULL);
-    if (strcmp(name, "Net") == 0) { return EFF_NET; }
-    if (strcmp(name, "Alloc") == 0) { return EFF_ALLOC; }
-    if (strcmp(name, "Panic") == 0) { return EFF_PANIC; }
-    return 0u;
-}
-
 static uint32_t parse_opt_region_params(Parser *p,
                                         char out[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX]) {
     assert(p != NULL);
@@ -823,7 +815,7 @@ static FnDef parse_fn_decl(Parser *p, bool is_pub, const char *mod_name) {
             Token ef = expect_tok(p, TK_UPPER, "effect name");
             char ename[RAIN_IDENT_LEN_MAX];
             copy_ident(ename, ef);
-            fd.effects |= effect_bit(ename);
+            fd.effects |= effect_bit_by_name(ename);
         } while (match_tok(p, TK_COMMA) && !p->failed);
     }
     if (!fd.is_extern) {

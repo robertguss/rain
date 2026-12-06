@@ -47,7 +47,7 @@ static void emit_managed_cleanups(Emitter *em) {
         fprintf(em->out, "    rain_cown_release_all(_wh_%u, _wn_%u);\n", lid, lid);
     }
     for (uint32_t i = em->net_handler_count; i > 0u; i--) {
-        fprintf(em->out, "    g_rain_net_handler = _prev_net_%u;\n",
+        fprintf(em->out, "    g_rain_caps = _prev_caps_%u;\n",
                 em->net_handler_ids[i - 1u]);
     }
     for (uint32_t i = em->managed_count; i > 0u; i--) {
@@ -199,10 +199,16 @@ static bool emit_call_arena(Emitter *em, const Expr *e, const char *ct, const ch
 }
 
 static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
+    if (strcmp(callee, "file_write") == 0 || strcmp(callee, "env_mock_set") == 0) {
+        return index == 0u || index == 1u;
+    }
     if (index != 0u) { return false; }
     return strcmp(callee, "bytes_len") == 0 || strcmp(callee, "bytes_print") == 0 ||
            strcmp(callee, "bytes_push_byte") == 0 || strcmp(callee, "bytes_slice") == 0 ||
-           strcmp(callee, "net_loopback_roundtrip") == 0;
+           strcmp(callee, "net_loopback_roundtrip") == 0 ||
+           strcmp(callee, "tcp_echo_roundtrip") == 0 ||
+           strcmp(callee, "file_read") == 0 || strcmp(callee, "env_get") == 0 ||
+           strcmp(callee, "stdio_write") == 0;
 }
 
 static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
@@ -391,7 +397,7 @@ static void emit_stmt_scope(Emitter *em, const Stmt *st) {
     fprintf(o, "    {\n");
     for (uint32_t s = 0u; s < scnt; s++) {
         const SpawnBlock *sb = &st->u.scope_st.spawns[s];
-        fprintf(o, "    Rain_SpawnEnv_%u _senv_%u_%u = { ._net_h = g_rain_net_handler",
+        fprintf(o, "    Rain_SpawnEnv_%u _senv_%u_%u = { ._caps = g_rain_caps",
                 sb->emit_id, sid, s);
         for (uint32_t c = 0u; c < sb->capture_count; c++) {
             const SpawnCapture *cap = &sb->captures[c];
@@ -415,6 +421,45 @@ static void emit_stmt_scope(Emitter *em, const Stmt *st) {
     fprintf(o, "    }\n");
 }
 
+static void emit_stmt_handle(Emitter *em, const Stmt *st) {
+    FILE *o = em->out;
+    const char *eff = st->u.handle_st.effect;
+    const char *hnd = st->u.handle_st.handler;
+    const char *field = NULL;
+    const char *tag = "RAIN_CAP_MOCK";
+    if (strcmp(eff, "Net") == 0) {
+        field = "net_h";
+        if (strcmp(hnd, "Blocking") == 0) { tag = "RAIN_CAP_OS"; }
+        else if (strcmp(hnd, "IoUring") == 0) { tag = "RAIN_CAP_EVENT"; }
+    } else if (strcmp(eff, "Files") == 0) {
+        field = "files_h";
+        if (strcmp(hnd, "OsFiles") == 0) { tag = "RAIN_CAP_OS"; }
+    } else if (strcmp(eff, "Clock") == 0) {
+        field = "clock_h";
+        if (strcmp(hnd, "OsClock") == 0) { tag = "RAIN_CAP_OS"; }
+    } else if (strcmp(eff, "Env") == 0) {
+        field = "env_h";
+        if (strcmp(hnd, "OsEnv") == 0) { tag = "RAIN_CAP_OS"; }
+    } else if (strcmp(eff, "Stdio") == 0) {
+        field = "stdio_h";
+        if (strcmp(hnd, "OsStdio") == 0) { tag = "RAIN_CAP_OS"; }
+    }
+    if (field != NULL) {
+        assert(em->net_handler_count < RAIN_MANAGED_COUNT_MAX);
+        uint32_t hid = ++em->tmp_id;
+        fprintf(o, "    {\n    Rain_CapCtx _prev_caps_%u = g_rain_caps;\n", hid);
+        fprintf(o, "    g_rain_caps.%s = %s;\n", field, tag);
+        em->net_handler_ids[em->net_handler_count++] = hid;
+        emit_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
+        em->net_handler_count -= 1u;
+        fprintf(o, "    g_rain_caps = _prev_caps_%u;\n    }\n", hid);
+        return;
+    }
+    fprintf(o, "    {\n");
+    emit_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
+    fprintf(o, "    }\n");
+}
+
 static void emit_stmt_control(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
     if (st->kind == ST_WHEN) {
@@ -423,6 +468,10 @@ static void emit_stmt_control(Emitter *em, const Stmt *st) {
     }
     if (st->kind == ST_SCOPE) {
         emit_stmt_scope(em, st);
+        return;
+    }
+    if (st->kind == ST_HANDLE) {
+        emit_stmt_handle(em, st);
         return;
     }
     if (st->kind == ST_IF) {
@@ -473,23 +522,7 @@ static void emit_stmt_control(Emitter *em, const Stmt *st) {
         fprintf(o, "    %s(%s);\n    }\n", closer, st->u.with_st.name);
         return;
     }
-    if (strcmp(st->u.handle_st.effect, "Net") == 0) {
-        assert(em->net_handler_count < RAIN_MANAGED_COUNT_MAX);
-        uint32_t hid = ++em->tmp_id;
-        const char *tag = "RAIN_NET_MOCKNET";
-        if (strcmp(st->u.handle_st.handler, "Blocking") == 0) { tag = "RAIN_NET_BLOCKING"; }
-        else if (strcmp(st->u.handle_st.handler, "IoUring") == 0) { tag = "RAIN_NET_IOURING"; }
-        fprintf(o, "    {\n    int _prev_net_%u = g_rain_net_handler;\n", hid);
-        fprintf(o, "    g_rain_net_handler = %s;\n", tag);
-        em->net_handler_ids[em->net_handler_count++] = hid;
-        emit_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
-        em->net_handler_count -= 1u;
-        fprintf(o, "    g_rain_net_handler = _prev_net_%u;\n    }\n", hid);
-        return;
-    }
-    fprintf(o, "    {\n");
-    emit_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
-    fprintf(o, "    }\n");
+    assert(false);
 }
 
 static void emit_stmt(Emitter *em, const Stmt *st) {
@@ -643,7 +676,7 @@ static void emit_spawn_helpers_in_block(Emitter *em, Stmt *const *stmts, uint32_
                 SpawnBlock *sb = &st->u.scope_st.spawns[s];
                 emit_spawn_helpers_in_block(em, sb->body, sb->body_count);
                 sb->emit_id = em->spawn_seq++;
-                fprintf(o, "typedef struct {\n    int _net_h;\n");
+                fprintf(o, "typedef struct {\n    Rain_CapCtx _caps;\n");
                 for (uint32_t c = 0u; c < sb->capture_count; c++) {
                     char ct[128];
                     c_type_name(sb->captures[c].resolved_type, ct);
@@ -654,7 +687,7 @@ static void emit_spawn_helpers_in_block(Emitter *em, Stmt *const *stmts, uint32_
                 fprintf(o, "static void *rain_spawn_fn_%u(void *_raw) {\n", sb->emit_id);
                 fprintf(o, "    Rain_SpawnEnv_%u *_env = (Rain_SpawnEnv_%u *)_raw;\n",
                         sb->emit_id, sb->emit_id);
-                fprintf(o, "    g_rain_net_handler = _env->_net_h;\n");
+                fprintf(o, "    g_rain_caps = _env->_caps;\n");
                 const FnDef *saved_fn = em->cur_fn;
                 uint32_t saved_ptrs = em->ptr_local_count;
                 em->cur_fn = NULL;

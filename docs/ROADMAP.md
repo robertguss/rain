@@ -47,10 +47,10 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
 
 ---
 
-## Phase 4 — Audited C-ABI FFI, Capabilities & Systems Standard Library
-- [ ] Capability-confined OS layer (`Files`, `Net`, `Clock`, `Args`, `Env`, `Stdio`) with zero ambient authority and deterministic fakes for offline `rain test`.
-- [ ] Audited C-ABI FFI boundary linking static SHA-256-pinned native libraries (`sqlite3`, TLS, `zstd`) without leaking unsafety into Rain modules.
-- [ ] `rain format`, `rain fix`, `rain diff` (capability/effect/API delta audit), and `rain mcp` / `rain lsp`.
+## Phase 4 — Audited C-ABI FFI, Capabilities & Systems Standard Library *(Active)*
+- [x] **M4.1 — Zero-Ambient-Authority OS Capability Layer:** First-class `Files`, `Clock`, `Env`, `Stdio`, and `Net` (including IPv4 loopback TCP) capabilities with lexical thread-local OS handlers (`OsFiles`, `OsClock`, `OsEnv`, `OsStdio`, `Blocking`/`IoUring`) and deterministic offline mocks (`MockFiles`, `MockClock`, `MockEnv`, `MockStdio`, `MockNet`) for hermetic `rain test` (`examples/os_capabilities.rain`).
+- [ ] **M4.2 — Audited C-ABI FFI Boundary:** Explicit `with Ffi` effect gating C-ABI `extern fn`, SHA-256-pinned native library manifest (`rain.ffi.json`) verified before linking, and `R502` static barrier blocking linear/region-borrowed types from crossing the C-ABI boundary.
+- [ ] **M4.3 — Agent-First Tooling (`rain format`, `rain diff`, `rain mcp`):** Canonical zero-comment Rain formatter, semantic `rain diff` capability/effect/public-API delta auditor, and stdio JSON-RPC MCP server (`rain mcp`).
 
 ---
 

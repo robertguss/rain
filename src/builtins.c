@@ -393,16 +393,152 @@ static TypeRef *check_net_builtin(Checker *ck, Expr *e, Env *env,
         return &TY_INT;
     }
     if (e->u.call.arg_count != 1u) {
-        diag_add(ck->dl, "R309", e->line, e->col, "net_loopback_roundtrip expects 1 Bytes arg",
+        diag_add(ck->dl, "R309", e->line, e->col, "net roundtrip expects 1 Bytes arg",
                  "pass read payload");
         return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
     }
     TypeRef *at = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
     if (!type_eq(at, &TY_BYTES)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "net_loopback_roundtrip expects Bytes",
+        diag_add(ck->dl, "R303", e->line, e->col, "net roundtrip expects Bytes",
                  "pass a read Bytes argument");
     }
     return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+}
+
+static TypeRef *check_files_builtin(Checker *ck, Expr *e, Env *env,
+                                    TypeRef *ret_ty, uint32_t effs) {
+    if ((effs & EFF_FILES) == 0u) {
+        diag_add(ck->dl, "R501", e->line, e->col, "file builtin requires unhandled 'Files' effect",
+                 "add 'with Files' or wrap in 'handle Files with OsFiles / MockFiles'");
+    }
+    if (strcmp(e->u.call.callee, "file_write") == 0) {
+        if (e->u.call.arg_count != 2u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "file_write expects (read path, read data)",
+                     "pass 2 Bytes arguments");
+            return &TY_RES_INT;
+        }
+        TypeRef *p = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+        TypeRef *d = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_eq(p, &TY_BYTES) || !type_eq(d, &TY_BYTES)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "file_write expects (Bytes, Bytes)",
+                     "pass Bytes path and Bytes content");
+        }
+        return &TY_RES_INT;
+    }
+    if (e->u.call.arg_count != 1u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "file_read expects (read path)",
+                 "pass 1 Bytes argument");
+        return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+    }
+    TypeRef *p = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+    if (!type_eq(p, &TY_BYTES)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "file_read expects Bytes path", "pass Bytes");
+    }
+    return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+}
+
+static TypeRef *check_clock_builtin(Checker *ck, Expr *e, Env *env,
+                                    TypeRef *ret_ty, uint32_t effs) {
+    if ((effs & EFF_CLOCK) == 0u) {
+        diag_add(ck->dl, "R501", e->line, e->col, "clock builtin requires 'Clock' effect",
+                 "add 'with Clock' or wrap in 'handle Clock with OsClock / MockClock'");
+    }
+    if (strcmp(e->u.call.callee, "clock_now_ms") == 0) {
+        if (e->u.call.arg_count != 0u) {
+            diag_add(ck->dl, "R309", e->line, e->col,
+                     "clock_now_ms takes 0 args", "remove arg");
+        }
+        return &TY_INT;
+    }
+    if (e->u.call.arg_count != 1u) {
+        diag_add(ck->dl, "R309", e->line, e->col,
+                 "clock_tick takes 1 Int arg", "pass delta_ms");
+        return &TY_UNIT;
+    }
+    TypeRef *dt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+    if (!type_eq(dt, &TY_INT)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "clock_tick expects Int", "pass Int");
+    }
+    return &TY_UNIT;
+}
+
+static TypeRef *check_env_stdio_builtin(Checker *ck, Expr *e, Env *env,
+                                        TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "env_get") == 0 || strcmp(c, "env_mock_set") == 0) {
+        if ((effs & EFF_ENV) == 0u) {
+            diag_add(ck->dl, "R501", e->line, e->col, "env builtin requires 'Env' effect",
+                     "add 'with Env' or wrap in 'handle Env with OsEnv / MockEnv'");
+        }
+        if (strcmp(c, "env_get") == 0) {
+            if (e->u.call.arg_count != 1u) {
+                diag_add(ck->dl, "R309", e->line, e->col,
+                         "env_get takes 1 Bytes key", "pass key");
+                return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+            }
+            TypeRef *kt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+            if (!type_eq(kt, &TY_BYTES)) {
+                diag_add(ck->dl, "R303", e->line, e->col, "env_get expects Bytes", "pass Bytes");
+            }
+            return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT);
+        }
+        if (e->u.call.arg_count != 2u) {
+            diag_add(ck->dl, "R309", e->line, e->col,
+                     "env_mock_set takes (k, v)", "pass 2 Bytes");
+            return &TY_UNIT;
+        }
+        TypeRef *kt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+        TypeRef *vt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_eq(kt, &TY_BYTES) || !type_eq(vt, &TY_BYTES)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "env_mock_set expects (Bytes, Bytes)",
+                     "pass Bytes");
+        }
+        return &TY_UNIT;
+    }
+    if ((effs & EFF_STDIO) == 0u) {
+        diag_add(ck->dl, "R501", e->line, e->col, "stdio builtin requires 'Stdio' effect",
+                 "add 'with Stdio' or wrap in 'handle Stdio with OsStdio / MockStdio'");
+    }
+    if (strcmp(c, "stdio_mock_len") == 0) {
+        if (e->u.call.arg_count != 0u) {
+            diag_add(ck->dl, "R309", e->line, e->col,
+                     "stdio_mock_len takes 0 args", "remove arg");
+        }
+        return &TY_INT;
+    }
+    if (e->u.call.arg_count != 1u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "stdio_write takes 1 Bytes arg", "pass Bytes");
+        return &TY_INT;
+    }
+    TypeRef *mt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+    if (!type_eq(mt, &TY_BYTES)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "stdio_write expects Bytes", "pass Bytes");
+    }
+    return &TY_INT;
+}
+
+static bool check_cap_builtins(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                               uint32_t effs, TypeRef **out_type) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "net_handler_kind") == 0 || strcmp(c, "net_loopback_roundtrip") == 0 ||
+        strcmp(c, "tcp_echo_roundtrip") == 0) {
+        *out_type = check_net_builtin(ck, e, env, ret_ty, effs);
+        return true;
+    }
+    if (strcmp(c, "file_write") == 0 || strcmp(c, "file_read") == 0) {
+        *out_type = check_files_builtin(ck, e, env, ret_ty, effs);
+        return true;
+    }
+    if (strcmp(c, "clock_now_ms") == 0 || strcmp(c, "clock_tick") == 0) {
+        *out_type = check_clock_builtin(ck, e, env, ret_ty, effs);
+        return true;
+    }
+    if (strcmp(c, "env_get") == 0 || strcmp(c, "env_mock_set") == 0 ||
+        strcmp(c, "stdio_write") == 0 || strcmp(c, "stdio_mock_len") == 0) {
+        *out_type = check_env_stdio_builtin(ck, e, env, ret_ty, effs);
+        return true;
+    }
+    return false;
 }
 
 bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
@@ -422,8 +558,7 @@ bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         *out_type = check_cown_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
-    if (strcmp(c, "net_handler_kind") == 0 || strcmp(c, "net_loopback_roundtrip") == 0) {
-        *out_type = check_net_builtin(ck, e, env, ret_ty, effs);
+    if (check_cap_builtins(ck, e, env, ret_ty, effs, out_type)) {
         return true;
     }
     if (strcmp(c, "is_ok") == 0 || strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) {

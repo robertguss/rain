@@ -171,6 +171,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/boc_bank.rain", ["1000", "1000", "1000", "3000"]),
         ("examples/boc_parallel.rain", ["6000", "3000"]),
         ("examples/net_effects.rain", ["109", "209", "309", "418"]),
+        ("examples/os_capabilities.rain", ["1000", "1250", "34", "8", "audit-ok", "34"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -181,6 +182,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
             got = [ln.strip() for ln in res.stdout.strip().splitlines() if ln.strip()]
             if got != want:
                 raise AssertionError(f"{rel} ({mode_name}) stdout mismatch: got {got}, want {want}")
+        pathlib.Path("/tmp/rain_m41_probe.txt").unlink(missing_ok=True)
         print(f"PASS [native run dev+san & release] {rel} -> {want}")
 
 
@@ -463,6 +465,31 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R501",
         ),
         (
+            "reject_tcp_echo_without_net_effect",
+            "module T\nfn bad() -> Result(Int, Int) { let b = \"hi\"\n let r = try tcp_echo_roundtrip(read b)\n return ok(bytes_len(read r)) }\n",
+            "R501",
+        ),
+        (
+            "reject_file_read_without_files_effect",
+            "module T\nfn bad() -> Result(Int, Int) { let p = \"/tmp/x\"\n let r = try file_read(read p)\n return ok(bytes_len(read r)) }\n",
+            "R501",
+        ),
+        (
+            "reject_clock_now_without_clock_effect",
+            "module T\nfn bad() -> Int { return clock_now_ms() }\n",
+            "R501",
+        ),
+        (
+            "reject_env_get_without_env_effect",
+            "module T\nfn bad() -> Result(Int, Int) { let k = \"HOME\"\n let r = try env_get(read k)\n return ok(bytes_len(read r)) }\n",
+            "R501",
+        ),
+        (
+            "reject_stdio_write_without_stdio_effect",
+            "module T\nfn bad() -> Int { let m = \"hi\"\n return stdio_write(read m) }\n",
+            "R501",
+        ),
+        (
             "accept_arena_mutation_with_live_handle",
             "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v + handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
             None,
@@ -502,6 +529,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/boc_bank.rain", 1),
         ("examples/boc_parallel.rain", 1),
         ("examples/net_effects.rain", 1),
+        ("examples/os_capabilities.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         if res.returncode != 0:
@@ -509,7 +537,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 8/8 inline tests across 6 modules")
+    print("PASS [rain test --json --sanitize] 9/9 inline tests across 7 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"

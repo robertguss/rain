@@ -2,7 +2,7 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Phase 3 — Native Concurrency Runtime (`Cown`, `when`, `scope`, Effects) & TLA+ Sync
+## Current Phase: Phase 4 — Audited C-ABI FFI, Capabilities & Agent Tooling
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Locked architectural pillars and non-goals.

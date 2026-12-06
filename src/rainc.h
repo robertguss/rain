@@ -363,7 +363,11 @@ struct Stmt {
 enum {
     EFF_NET = 1u << 0,
     EFF_ALLOC = 1u << 1,
-    EFF_PANIC = 1u << 2
+    EFF_PANIC = 1u << 2,
+    EFF_FILES = 1u << 3,
+    EFF_CLOCK = 1u << 4,
+    EFF_ENV = 1u << 5,
+    EFF_STDIO = 1u << 6
 };
 
 typedef struct {
@@ -434,6 +438,7 @@ void diag_print_text(const DiagList *dl, const char *path);
 const StructDef *find_struct_def(const Program *prog, const char *name);
 const FnDef *find_fn_def(const Program *prog, const char *mod_name, const char *name);
 bool program_has_import(const Program *prog, const char *mod_name);
+uint32_t effect_bit_by_name(const char *name);
 bool type_eq(const TypeRef *a, const TypeRef *b);
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);
@@ -457,5 +462,6 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList
 void c_type_name(const TypeRef *ty, char buf[128]);
 void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
 void emit_runtime_preamble(FILE *out, const Program *prog);
+void emit_cap_runtime(FILE *out);
 
 #endif

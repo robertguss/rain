@@ -911,10 +911,7 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         }
         return false;
     }
-    uint32_t added = 0u;
-    if (strcmp(st->u.handle_st.effect, "Net") == 0) { added = EFF_NET; }
-    else if (strcmp(st->u.handle_st.effect, "Alloc") == 0) { added = EFF_ALLOC; }
-    else if (strcmp(st->u.handle_st.effect, "Panic") == 0) { added = EFF_PANIC; }
+    uint32_t added = effect_bit_by_name(st->u.handle_st.effect);
     Env henv = *env;
     bool hret = check_block(ck, st->u.handle_st.body, st->u.handle_st.body_count,
                             &henv, ret_ty, effs | added, scope_depth + 1u);
