@@ -91,15 +91,15 @@ All build caches, `.raini` interfaces, `.o` objects, static `.a` FFI archives, a
 | --- | --- | --- |
 | Unambiguous Grammar | GNU Bison 3.8+ IELR(1) (`grammar/check_grammar.py`) | `0` shift/reduce, `0` reduce/reduce conflicts; all fixtures, 21 examples & `stage1/rainc1.rain` pass |
 | Mechanized Soundness | Lean `v4.36.0` + `formal/kernel_check.py --test-tamper` | `17/17` locked theorems, `0 sorry`, constructive/`propext` axioms, tamper rejection verified |
-| Lean Differential Oracle | `RainCore.checkEffectBool` vs. `rainc check --json` | `200/200` (`100%`) agreement across generated effect/panic/handler programs (`149` accept, `51` reject) |
+| Lean Differential Oracle | `RainCore.checkEffectBool` & `RainCore.Eval` vs. `rainc` | `200/200` static (`154` accept, `46` reject) + `31` dynamic (`8` trap) runs match kernel-proved Lean 4 oracle |
 | Runtime Concurrency Model | TLA+ TLC (`formal/tla/RainCownRuntime.tla`) | `480` states generated, `247` distinct, `0` deadlocks, `0` lost wakeups, `LockHierarchyDisjoint`, `BalanceConservation`, `EventuallyAllDone` |
 | Native Execution | Apple Clang C17 (`dev+ASan/UBSan` & `-O3 -flto=thin`) | `19/19` runnable programs (incl. dynamic-List KV store, zero-spin HTTP/1.1 TCP server, 5-thread `event_broker`, `boc_retry_or`, `region_memory_v02`, `sim_kv_cluster`) + `18/18` inline tests pass |
-| Built-In Deterministic Sim | `rain sim` (`tools/rain_sim.py` + `-DRAIN_SIM_MODE`) | `100/100` cluster seeds (`195` faults) + `250/250` `event_broker` seeds (`879` faults) + `50/50` workload sched seeds, bug shrink -> `1` minimal fault + exact deterministic replay |
-| Stage-1 v0.2 Self-Hosting | `stage1/rainc1.rain` (`tests/run_all.py`) | Compiles clean v0.2 Rain (`defer`, field mutation, `()`, chars, `xs[i]`) to bit-for-bit **Stage-2 == Stage-3** fixed point under ASan/UBSan (`sha256=21c4943c4725e600...`) |
+| Built-In Deterministic Sim | `rain sim` (`tools/rain_sim.py` + `-DRAIN_SIM_MODE`) | `100/100` cluster seeds (`211` faults) + `250/250` `event_broker` seeds (`802` faults) + `50/50` workload sched seeds, split fault/sched PRNG + 1024-event mask, bug shrink -> `1` minimal fault + exact replay |
+| Stage-1 v0.2 Self-Hosting | `stage1/rainc1.rain` (`tests/run_all.py`) | Compiles clean v0.2 Rain (`defer`, field mutation, `()`, chars, `xs[i]`, `//` comments + `--forbid-comments`) to bit-for-bit **Stage-2 == Stage-3** fixed point under ASan/UBSan (`sha256=df6fefb45f819fc1...`) |
 | Concurrency Sanitizers | ThreadSanitizer + ASan/UBSan | 8-thread BoC, 4-thread `scope`/`spawn`, dynamic-List KV store, zero-spin HTTP/1.1 TCP server, 5-thread `event_broker`, parallel `FrozenArena`, multi-arm `when...or`/`retry`, sim cluster: `0` races, `0` deadlocks |
-| Safety & Security Matrix | `tests/run_all.py` | `160/160` positive/negative JSON diagnostics (`R001`–`R607`, incl. 15 red-team soundness exploits & distinct-cown `R603`), FFI SHA-256 tamper/allowlist/manifest gates, interface-hash cutoff |
-| Agent Tooling & Blind Trial | `rain format`, `rain diff`, `rain sim`, `rain mcp` + Blind v0.2 Trial | 21 examples + `stage1/rainc1.rain` idempotent, semantic escalation diff verified, 5 live JSON-RPC MCP tools, blind fresh agent converged in `2` check attempts (`3` total) — [`06-v02-pressure-test.md`](docs/research/06-v02-pressure-test.md) |
-| Engineering Hygiene | Rain TigerStyle (`docs/STYLE.md`) | `298` C functions all `<= 70` lines, all lines `<= 100` cols, `248` assertions, `0` comments in repo, `0` bytes repo bloat |
+| Safety & Security Matrix | `tests/run_all.py` | `177/177` positive/negative JSON diagnostics (`R001`–`R607`, incl. all 13 red-team + 16 PR #1 adversarial review regressions), FFI SHA-256 tamper/allowlist/manifest gates, interface-hash cutoff |
+| Agent Tooling & Blind Trial | `rain format`, `rain diff`, `rain sim`, `rain mcp` + Blind v0.2 Trial | 21 examples + `stage1/rainc1.rain` idempotent (with `//` comment preservation), semantic escalation diff (`pub enum`/`pub const`), 5 live JSON-RPC MCP tools, blind fresh agent converged in `2` check attempts (`3` total) — [`06-v02-pressure-test.md`](docs/research/06-v02-pressure-test.md) |
+| Engineering Hygiene | Rain TigerStyle (`docs/STYLE.md`) | `324` C functions all `<= 70` lines, all lines `<= 100` cols, `308` assertions, `0` comments in repo, `0` bytes repo bloat |
 
 ---
 
