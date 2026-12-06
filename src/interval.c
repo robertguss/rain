@@ -290,19 +290,19 @@ static bool extract_var_plus_const(const Program *prog, const IState *s, const E
         *off = 0;
         return true;
     }
-    if (e->kind == EX_BINARY && (e->u.binary.op == TK_PLUS || e->u.binary.op == TK_MINUS ||
-                                 e->u.binary.op == TK_PLUS_WRAP)) {
+    if (e->kind == EX_BINARY && (e->u.binary.op == TK_PLUS || e->u.binary.op == TK_MINUS)) {
         const Expr *l = e->u.binary.lhs;
         const Expr *r = e->u.binary.rhs;
         int64_t cv = 0;
         if (l->kind == EX_VAR && eval_static_const_int(prog, s, r, &cv)) {
+            if (e->u.binary.op == TK_MINUS && cv == INT64_MIN) { return false; }
             strncpy(var, l->u.var_name, RAIN_IDENT_LEN_MAX - 1u);
             var[RAIN_IDENT_LEN_MAX - 1u] = '\0';
             *off = (e->u.binary.op == TK_MINUS) ? -cv : cv;
             return true;
         }
-        if ((e->u.binary.op == TK_PLUS || e->u.binary.op == TK_PLUS_WRAP) &&
-            r->kind == EX_VAR && eval_static_const_int(prog, s, l, &cv)) {
+        if (e->u.binary.op == TK_PLUS && r->kind == EX_VAR &&
+            eval_static_const_int(prog, s, l, &cv)) {
             strncpy(var, r->u.var_name, RAIN_IDENT_LEN_MAX - 1u);
             var[RAIN_IDENT_LEN_MAX - 1u] = '\0';
             *off = cv;
@@ -329,7 +329,8 @@ static bool has_var_lt_len(const IState *s, const char *v, const char *c, int64_
             for (uint32_t j = 0u; j < s->fact_count; j++) {
                 const RelFact *g = &s->facts[j];
                 if ((g->kind == RF_VAR_LE_LEN || g->kind == RF_VAR_LT_LEN) &&
-                    strcmp(g->lhs, f->rhs) == 0 && strcmp(g->rhs, c) == 0) {
+                    g->offset >= 0 && strcmp(g->lhs, f->rhs) == 0 &&
+                    strcmp(g->rhs, c) == 0) {
                     return true;
                 }
             }
@@ -345,7 +346,9 @@ static bool has_var_le_len_off(const IState *s, const char *v, const char *c, in
         const RelFact *f = &s->facts[i];
         if (strcmp(f->lhs, v) != 0 || strcmp(f->rhs, c) != 0) { continue; }
         if (f->kind == RF_VAR_LE_LEN && f->offset >= need_off) { return true; }
-        if (f->kind == RF_VAR_LT_LEN && f->offset >= need_off - 1) { return true; }
+        if (f->kind == RF_VAR_LT_LEN && (__int128)f->offset + 1 >= (__int128)need_off) {
+            return true;
+        }
     }
     return false;
 }
@@ -468,13 +471,15 @@ static Interval subslice_len_iv(const Program *prog, const IState *s, const Expr
     if (extract_var_plus_const(prog, s, e->u.subslice.start, sv, &soff) &&
         extract_var_plus_const(prog, s, e->u.subslice.end, ev, &eoff) &&
         strcmp(sv, ev) == 0 && eoff >= soff) {
-        return iv_const(eoff - soff);
+        __int128 diff = (__int128)eoff - (__int128)soff;
+        if (diff <= 16777216) { return iv_const((int64_t)diff); }
     }
     int64_t sc = 0;
     int64_t ec = 0;
     if (eval_static_const_int(prog, s, e->u.subslice.start, &sc) &&
         eval_static_const_int(prog, s, e->u.subslice.end, &ec) && ec >= sc) {
-        return iv_const(ec - sc);
+        __int128 diff = (__int128)ec - (__int128)sc;
+        if (diff <= 16777216) { return iv_const((int64_t)diff); }
     }
     return iv_make(0, 16777216);
 }
@@ -596,7 +601,7 @@ static void i128_mul_bounds(__int128 alo, __int128 ahi, __int128 blo, __int128 b
     __int128 p[4] = {alo * blo, alo * bhi, ahi * blo, ahi * bhi};
     __int128 lo = p[0];
     __int128 hi = p[0];
-    for (int k = 1; k < 4; k++) {
+    for (uint32_t k = 1u; k < 4u; k++) {
         if (p[k] < lo) { lo = p[k]; }
         if (p[k] > hi) { hi = p[k]; }
     }
@@ -1635,14 +1640,35 @@ static void check_iv_assign(IChecker *ic, Stmt *st, IState *s) {
     }
     check_iv_assign_target(ic, st, lhs, op, res_iv);
     if (lhs->kind == EX_VAR) {
+        const Expr *rhs = st->u.assign_st.value;
+        Interval new_len = iv_make(0, 0);
+        bool known_len = false;
+        if (op == TK_EQ && rhs->kind == EX_STR) {
+            uint32_t dl = decoded_str_len_iv(rhs->u.str_lit.bytes, rhs->u.str_lit.length);
+            new_len = iv_const((int64_t)dl);
+            known_len = true;
+        } else if (op == TK_EQ && rhs->kind == EX_SUBSLICE) {
+            new_len = subslice_len_iv(ic->prog, s, rhs);
+            known_len = true;
+        } else if (op == TK_EQ && rhs->kind == EX_CALL && rhs->u.call.callee_mod[0] == '\0' &&
+                   strcmp(rhs->u.call.callee, "str_slice") == 0 && rhs->u.call.arg_count == 1u &&
+                   rhs->u.call.args[0].expr->kind == EX_STR) {
+            const Expr *se = rhs->u.call.args[0].expr;
+            uint32_t dl = decoded_str_len_iv(se->u.str_lit.bytes, se->u.str_lit.length);
+            new_len = iv_const((int64_t)dl);
+            known_len = true;
+        }
         char len_t[RAIN_IDENT_LEN_MAX];
-        bool has_lt = (op == TK_EQ) && extract_len_target(s, st->u.assign_st.value, len_t);
+        bool has_lt = (op == TK_EQ) && extract_len_target(s, rhs, len_t);
         istate_invalidate_var(s, lhs->u.var_name, false);
         istate_invalidate_when_aliases(s, lhs->u.var_name, false);
         IVar *v = istate_find(s, lhs->u.var_name);
         if (v != NULL) {
             v->range = res_iv;
             v->len_of[0] = '\0';
+            if (v->is_container) {
+                v->len_range = known_len ? new_len : iv_make(0, v->max_len);
+            }
             if (has_lt) { strncpy(v->len_of, len_t, RAIN_IDENT_LEN_MAX - 1u); }
         }
     }

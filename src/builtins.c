@@ -39,11 +39,17 @@ static TypeRef *check_test_builtin(Checker *ck, Expr *e, Env *env,
                                    TypeRef *ret_ty, uint32_t effs) {
     assert(ck != NULL);
     assert(e != NULL);
-    if (ck->spawn_depth > 0u || ck->isolate_depth > 0u) {
+    if (ck->spawn_depth > 0u || ck->isolate_depth > 0u || ck->when_depth > 0u) {
         diag_add(ck->dl, ck->isolate_depth > 0u ? "R608" : "R605", e->line, e->col,
-                 "cannot call expect/expect_eq directly inside spawn/isolate block",
-                 "store or yield result and assert outside spawn/isolate");
+                 "cannot call expect/expect_eq directly inside spawn/when/isolate block",
+                 "store or yield result and assert outside spawn/when/isolate");
     }
+    if (ck->pending_linear_temps > 0u) {
+        diag_add(ck->dl, "R201", e->line, e->col,
+                 "temporary linear resource could leak on failed expect",
+                 "bind linear resources to 'with ... close' or 'defer' first");
+    }
+    check_unconsumed_from(ck, env, 0u, e->line, "expect early failure");
     bool valid_ret = (strcmp(ret_ty->name, "Result") == 0) &&
                      (ret_ty->arg1 != NULL) && type_eq(ret_ty->arg1, &TY_INT);
     if (!valid_ret) {
@@ -330,6 +336,8 @@ static TypeRef *check_freeze_builtin(Checker *ck, Expr *e, Env *env,
                      "cannot freeze non-monotonic Arena after arena_remove",
                      "freeze only monotonic Arenas; use Pool(T) when removing slots");
         }
+        check_var_access_barriers(ck, a0, vb, MODE_TAKE);
+        check_owner_lock(ck, env, vb->name, true, false, e->line, e->col);
         a0->resolved_type = vb->type_ref;
         vb->moved = true;
         vb->moved_line = e->line;
@@ -362,13 +370,15 @@ static TypeRef *check_arena_ops_basic(Checker *ck, Expr *e, Env *env,
                      "pass element type name and Int capacity");
             return &TY_RES_INT;
         }
-        const char *tname = e->u.call.args[0].expr->u.type_arg_name;
-        e->u.call.args[0].expr->resolved_type = type_make(ck->arena, tname, NULL, NULL);
+        Expr *ta = e->u.call.args[0].expr;
+        TypeRef *elem = ta->type_arg_ref != NULL ? ta->type_arg_ref
+                                                 : type_make(ck->arena, ta->u.type_arg_name,
+                                                             NULL, NULL);
+        ta->resolved_type = elem;
         TypeRef *cap_ty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
         if (!type_eq(cap_ty, &TY_INT)) {
             diag_add(ck->dl, "R303", e->line, e->col, "capacity must be Int", "pass Int");
         }
-        TypeRef *elem = type_make(ck->arena, tname, NULL, NULL);
         if (type_forbidden_in_container(ck->prog, elem)) {
             diag_add(ck->dl, "R303", e->line, e->col,
                      "Arena/Pool element cannot be linear or region-borrowed",
@@ -399,6 +409,25 @@ static TypeRef *check_arena_ops_basic(Checker *ck, Expr *e, Env *env,
         diag_add(ck->dl, "R303", e->line, e->col, "wrong handle type for id", "pass handle");
     }
     return &TY_INT;
+}
+
+static TypeRef *check_arena_set_op(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                   uint32_t effs, const char *cname, const char *hname) {
+    if (e->u.call.arg_count != 3u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "set expects (inout c, h, val)", "pass 3 args");
+        return &TY_RES_UNIT;
+    }
+    TypeRef *elem = &TY_INT;
+    char areg[RAIN_IDENT_LEN_MAX];
+    (void)extract_slab_arg(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_INOUT,
+                           cname, &elem, areg);
+    TypeRef *hty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+    check_handle_matches_slab(ck, hty, hname, elem, areg, e->line, e->col);
+    TypeRef *vty = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs, MODE_TAKE);
+    if (!type_eq(vty, elem)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "set element type mismatch", "match T");
+    }
+    return &TY_RES_UNIT;
 }
 
 static TypeRef *check_arena_builtin(Checker *ck, Expr *e, Env *env,
@@ -446,9 +475,9 @@ static TypeRef *check_arena_builtin(Checker *ck, Expr *e, Env *env,
         if (strcmp(name, "arena_remove") == 0 && e->u.call.args[0].expr->kind == EX_VAR) {
             VarBind *vb = env_find(env, e->u.call.args[0].expr->u.var_name);
             if (vb != NULL) {
-                if (vb->arena_infallible) {
+                if (vb->arena_infallible || vb->is_param) {
                     diag_add(ck->dl, "R109", e->line, e->col,
-                             "cannot call arena_remove on monotonic Arena indexed via a[h]",
+                             "cannot call arena_remove on monotonic or borrowed inout Arena",
                              "use Pool(T) when removing slots");
                 }
                 vb->arena_removed = true;
@@ -458,19 +487,7 @@ static TypeRef *check_arena_builtin(Checker *ck, Expr *e, Env *env,
         check_handle_matches_slab(ck, hty, hname, elem, areg, e->line, e->col);
         return is_get ? type_make(ck->arena, "Result", elem, &TY_INT) : &TY_RES_UNIT;
     }
-    if (e->u.call.arg_count != 3u) {
-        diag_add(ck->dl, "R309", e->line, e->col, "set expects (inout c, h, val)", "pass 3 args");
-        return &TY_RES_UNIT;
-    }
-    (void)extract_slab_arg(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_INOUT,
-                           cname, &elem, areg);
-    TypeRef *hty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
-    check_handle_matches_slab(ck, hty, hname, elem, areg, e->line, e->col);
-    TypeRef *vty = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs, MODE_TAKE);
-    if (!type_eq(vty, elem)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "set element type mismatch", "match T");
-    }
-    return &TY_RES_UNIT;
+    return check_arena_set_op(ck, e, env, ret_ty, effs, cname, hname);
 }
 
 static TypeRef *check_cown_builtin(Checker *ck, Expr *e, Env *env,

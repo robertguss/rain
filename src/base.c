@@ -74,13 +74,20 @@ static void print_json_escaped(const char *text) {
     assert(text != NULL);
     putchar('"');
     for (const char *cursor = text; *cursor != '\0'; cursor++) {
-        if (*cursor == '"' || *cursor == '\\') {
+        uint8_t ch = (uint8_t)*cursor;
+        if (ch == '"' || ch == '\\') {
             putchar('\\');
-            putchar(*cursor);
-        } else if (*cursor == '\n') {
+            putchar((char)ch);
+        } else if (ch == '\n') {
             fputs("\\n", stdout);
+        } else if (ch == '\r') {
+            fputs("\\r", stdout);
+        } else if (ch == '\t') {
+            fputs("\\t", stdout);
+        } else if (ch < 0x20u) {
+            printf("\\u00%02x", (unsigned)ch);
         } else {
-            putchar(*cursor);
+            putchar((char)ch);
         }
     }
     putchar('"');
@@ -176,21 +183,45 @@ void storage_width_bounds(StorageWidth w, int64_t *out_lo, int64_t *out_hi) {
     }
 }
 
-uint32_t wire_struct_byte_size(const Program *prog, const StructDef *sd, uint32_t depth) {
+bool wire_struct_layout_ok(const Program *prog, const StructDef *sd, uint32_t depth,
+                           uint32_t *out_size) {
     assert(prog != NULL);
-    if (sd == NULL || sd->wire_endian == WIRE_NONE || depth >= 16u) { return 0u; }
-    uint32_t total = 0u;
+    assert(out_size != NULL);
+    *out_size = 0u;
+    if (sd == NULL || sd->wire_endian == WIRE_NONE || depth >= RAIN_WIRE_DEPTH_MAX ||
+        sd->field_count == 0u) {
+        return false;
+    }
+    uint64_t total = 0u;
     for (uint32_t i = 0u; i < sd->field_count; i++) {
         const TypeRef *ft = sd->fields[i].type_ref;
+        if (ft == NULL) { return false; }
         StorageWidth sw = storage_width_by_name(ft->name);
-        if (sw != SW_NONE) {
-            total += storage_width_bytes(sw);
+        if (sw != SW_NONE && ft->arg0 == NULL) {
+            total += (uint64_t)storage_width_bytes(sw);
         } else {
             const StructDef *sub = find_struct_def(prog, ft->name);
-            total += wire_struct_byte_size(prog, sub, depth + 1u);
+            uint32_t sub_sz = 0u;
+            if (!wire_struct_layout_ok(prog, sub, depth + 1u, &sub_sz)) {
+                return false;
+            }
+            total += (uint64_t)sub_sz;
+        }
+        if (total > (uint64_t)RAIN_WIRE_SIZE_MAX) {
+            return false;
         }
     }
-    return total;
+    *out_size = (uint32_t)total;
+    return total > 0u;
+}
+
+uint32_t wire_struct_byte_size(const Program *prog, const StructDef *sd, uint32_t depth) {
+    assert(prog != NULL);
+    uint32_t sz = 0u;
+    if (!wire_struct_layout_ok(prog, sd, depth, &sz)) {
+        return 0u;
+    }
+    return sz;
 }
 
 bool wire_field_offset(const Program *prog, const StructDef *sd, const char *fname,

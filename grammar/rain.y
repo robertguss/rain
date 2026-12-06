@@ -1,5 +1,8 @@
 %{
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 int yylex(void);
 void yyerror(const char *s);
 %}
@@ -7,13 +10,21 @@ void yyerror(const char *s);
 %define lr.type ielr
 %expect 0
 
+%union {
+    struct {
+        const char *ptr;
+        size_t len;
+    } span;
+}
+
 %token KW_MODULE KW_IMPORT KW_PUB KW_VALUE KW_LINEAR KW_ARENA
 %token KW_STRUCT KW_ENUM KW_CONST KW_EXTERN KW_FN KW_TEST KW_LET KW_VAR
 %token KW_IF KW_ELSE KW_WHILE KW_MATCH KW_RETURN KW_TRY KW_WITH KW_CLOSE KW_DEFER
 %token KW_WHEN KW_COWN KW_RETRY KW_YIELD KW_ISOLATE KW_HANDLE KW_SCOPE KW_SPAWN
 %token KW_READ KW_INOUT KW_TAKE KW_OK KW_ERR KW_TRUE KW_FALSE
 %token KW_AND KW_OR KW_NOT
-%token UPPER_IDENT LOWER_IDENT INT_LIT CHAR_LIT STR_LIT
+%token UPPER_IDENT INT_LIT CHAR_LIT STR_LIT
+%token <span> LOWER_IDENT
 %token ARROW FAT_ARROW EQEQ BANGEQ LE GE UNDERSCORE DOTDOT
 %token PLUS_WRAP MINUS_WRAP STAR_WRAP
 %token PLUSEQ MINUSEQ PLUS_WRAP_EQ MINUS_WRAP_EQ SHL SHR
@@ -84,6 +95,12 @@ struct_kind
     | KW_LINEAR
     | KW_ARENA
     | LOWER_IDENT '(' LOWER_IDENT ')'
+      {
+          bool ok_w = ($1.len == 4u && memcmp($1.ptr, "wire", 4u) == 0);
+          bool ok_e = ($3.len == 2u &&
+                       (memcmp($3.ptr, "le", 2u) == 0 || memcmp($3.ptr, "be", 2u) == 0));
+          if (!ok_w || !ok_e) { YYERROR; }
+      }
     ;
 
 opt_generic_params
@@ -211,8 +228,10 @@ stmt
     | KW_WHILE cond_expr block
     | KW_MATCH cond_expr '{' match_arm_list '}'
     | KW_WITH KW_COWN LOWER_IDENT '=' cond_expr block opt_cown_close
-    | KW_WITH opt_var LOWER_IDENT '=' cond_expr block KW_CLOSE LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
-    | KW_WITH opt_var LOWER_IDENT '=' cond_expr block KW_CLOSE UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
+    | KW_WITH opt_var LOWER_IDENT '=' cond_expr block
+      KW_CLOSE LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
+    | KW_WITH opt_var LOWER_IDENT '=' cond_expr block
+      KW_CLOSE UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | KW_DEFER LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | KW_DEFER UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | when_chain

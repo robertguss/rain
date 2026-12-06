@@ -58,7 +58,7 @@ static void emit_bytes_slice_ext_runtime(FILE *o) {
     fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = acc };\n}\n");
 }
 
-static void emit_bytebuf_runtime(FILE *o) {
+static void emit_bytebuf_alloc_runtime(FILE *o) {
     assert(o != NULL);
     fprintf(o, "\nstatic inline bool rain_buf_grow(Rain_ByteBuf *b, uint32_t add) {\n");
     fprintf(o, "    uint64_t need = (uint64_t)b->len + (uint64_t)add;\n");
@@ -68,8 +68,10 @@ static void emit_bytebuf_runtime(FILE *o) {
     fprintf(o, "    uint64_t nc = b->cap == 0u ? 16ull : (uint64_t)b->cap;\n");
     fprintf(o, "    while (nc < need) nc *= 2ull;\n");
     fprintf(o, "    if (nc > 16777216ull) nc = 16777216ull;\n");
+    fprintf(o, "    bool was_null = (b->data == NULL);\n");
     fprintf(o, "    uint8_t *np = (uint8_t *)realloc(b->data, (size_t)nc);\n");
     fprintf(o, "    if (!np) return false;\n");
+    fprintf(o, "    if (was_null) rain_alloc_inc();\n");
     fprintf(o, "    b->data = np; b->cap = (uint32_t)nc; return true;\n}\n");
     fprintf(o, "static inline RainRes_ByteBuf_Int rain_buf_new(int64_t cap) {\n");
     fprintf(o, "    if (cap <= 0 || cap > 16777216)\n");
@@ -78,9 +80,17 @@ static void emit_bytebuf_runtime(FILE *o) {
     fprintf(o, "        return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 2 };\n");
     fprintf(o, "    uint8_t *p = (uint8_t *)calloc((size_t)cap, 1u);\n");
     fprintf(o, "    if (!p) return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 2 };\n");
+    fprintf(o, "    rain_alloc_inc();\n");
     fprintf(o, "    return (RainRes_ByteBuf_Int){ .is_ok = true,\n");
     fprintf(o, "        .ok = { .data = p, .len = 0u, .cap = (uint32_t)cap } };\n}\n");
-    fprintf(o, "static inline int rain_buf_free(Rain_ByteBuf b) { free(b.data); return 0; }\n");
+    fprintf(o, "static inline int rain_buf_free(Rain_ByteBuf b) {\n");
+    fprintf(o, "    if (b.data) rain_alloc_dec();\n");
+    fprintf(o, "    free(b.data); return 0;\n}\n");
+}
+
+static void emit_bytebuf_runtime(FILE *o) {
+    assert(o != NULL);
+    emit_bytebuf_alloc_runtime(o);
     fprintf(o, "static inline int64_t rain_buf_len(const Rain_ByteBuf *b) {\n");
     fprintf(o, "    return (int64_t)b->len;\n}\n");
     fprintf(o, "static inline int64_t rain_buf_cap(const Rain_ByteBuf *b) {\n");
@@ -127,7 +137,8 @@ static void emit_bytebuf_runtime(FILE *o) {
 
 static void emit_file_buf_and_args_runtime(FILE *o) {
     assert(o != NULL);
-    fprintf(o, "\nstatic int g_rain_argc = 0;\nstatic char **g_rain_argv = NULL;\n");
+    fprintf(o, "\n__attribute__((weak)) int g_rain_argc = 0;\n");
+    fprintf(o, "__attribute__((weak)) char **g_rain_argv = NULL;\n");
     fprintf(o, "static inline int64_t rain_args_count(void) {\n");
     fprintf(o, "    if (g_rain_caps.env_h == RAIN_CAP_OS) return (int64_t)g_rain_argc;\n");
     fprintf(o, "    return 0;\n}\n");
@@ -166,21 +177,21 @@ static void emit_file_buf_and_args_runtime(FILE *o) {
     fprintf(o, "#ifdef RAIN_SIM_MODE\n");
     fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_OS) {\n");
     fprintf(o, "        int64_t n = rain_sim_vfs_read(path, rb.ok.data, rb.ok.cap);\n");
-    fprintf(o, "        if (n < 0) { free(rb.ok.data);\n");
+    fprintf(o, "        if (n < 0) { (void)rain_buf_free(rb.ok);\n");
     fprintf(o, "            return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 1 }; }\n");
     fprintf(o, "        rb.ok.len = (uint32_t)n; return rb;\n    }\n#endif\n");
     fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {\n");
     fprintf(o, "        RainRes_Bytes_Int rd = rain_file_read(path);\n");
-    fprintf(o, "        if (!rd.is_ok) { free(rb.ok.data);\n");
+    fprintf(o, "        if (!rd.is_ok) { (void)rain_buf_free(rb.ok);\n");
     fprintf(o, "            return (RainRes_ByteBuf_Int){ .is_ok = false, .err = rd.err }; }\n");
     fprintf(o, "        uint32_t n = rd.ok.len > rb.ok.cap ? rb.ok.cap : rd.ok.len;\n");
     fprintf(o, "        if (n > 0u) memcpy(rb.ok.data, rd.ok.data, n); rb.ok.len = n;\n");
     fprintf(o, "        return rb;\n    }\n");
-    fprintf(o, "    if (g_rain_caps.files_h != RAIN_CAP_OS) { free(rb.ok.data);\n");
+    fprintf(o, "    if (g_rain_caps.files_h != RAIN_CAP_OS) { (void)rain_buf_free(rb.ok);\n");
     fprintf(o, "        return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 9 }; }\n");
     fprintf(o, "    char pbuf[1025]; memcpy(pbuf, path->data, path->len); pbuf[path->len] = 0;\n");
     fprintf(o, "    FILE *fp = fopen(pbuf, \"rb\");\n");
-    fprintf(o, "    if (!fp) { free(rb.ok.data);\n");
+    fprintf(o, "    if (!fp) { (void)rain_buf_free(rb.ok);\n");
     fprintf(o, "        return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 1 }; }\n");
     fprintf(o, "    rb.ok.len = (uint32_t)fread(rb.ok.data, 1u, rb.ok.cap, fp); fclose(fp);\n");
     fprintf(o, "    return rb;\n}\n");
@@ -269,13 +280,12 @@ static void emit_tcp_io_runtime(FILE *o) {
     fprintf(o, "    if (l.fd >= 0) close(l.fd); return 0;\n}\n");
 }
 
-void emit_list_ops_for(FILE *o, const char *tn) {
+void emit_list_ops_for(FILE *o, const char *tn, const TypeRef *elem_ty) {
     assert(o != NULL);
     assert(tn != NULL);
+    assert(elem_ty != NULL);
     char ct[128];
-    TypeRef et = {"", NULL, NULL, {NULL}, 0u};
-    strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
-    c_type_name(&et, ct);
+    c_type_name(elem_ty, ct);
     fprintf(o, "\nstatic inline RainRes_List_%s_Int rain_list_new_%s(int64_t cap) {\n", tn, tn);
     fprintf(o, "    if (cap <= 0 || cap > 1048576)\n");
     fprintf(o, "        return (RainRes_List_%s_Int){ .is_ok = false, .err = 1 };\n", tn);
@@ -283,9 +293,11 @@ void emit_list_ops_for(FILE *o, const char *tn) {
     fprintf(o, "        return (RainRes_List_%s_Int){ .is_ok = false, .err = 2 };\n", tn);
     fprintf(o, "    %s *p = (%s *)calloc((size_t)cap, sizeof(%s));\n", ct, ct, ct);
     fprintf(o, "    if (!p) return (RainRes_List_%s_Int){ .is_ok = false, .err = 2 };\n", tn);
+    fprintf(o, "    rain_alloc_inc();\n");
     fprintf(o, "    return (RainRes_List_%s_Int){ .is_ok = true,\n", tn);
     fprintf(o, "        .ok = { .items = p, .len = 0u, .cap = (uint32_t)cap } };\n}\n");
     fprintf(o, "static inline int rain_list_free_%s(Rain_List_%s xs) {\n", tn, tn);
+    fprintf(o, "    if (xs.items) rain_alloc_dec();\n");
     fprintf(o, "    free(xs.items); return 0;\n}\n");
     fprintf(o, "static inline int64_t rain_list_len_%s(const Rain_List_%s *xs) {\n", tn, tn);
     fprintf(o, "    return (int64_t)xs->len;\n}\n");
@@ -301,8 +313,10 @@ void emit_list_ops_for(FILE *o, const char *tn) {
     fprintf(o, "        if (xs->len >= nc || "
                "rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"list_grow\"))\n");
     fprintf(o, "            return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n");
+    fprintf(o, "        bool was_null = (xs->items == NULL);\n");
     fprintf(o, "        %s *np = (%s *)realloc(xs->items, (size_t)nc * sizeof(%s));\n", ct, ct, ct);
     fprintf(o, "        if (!np) return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n");
+    fprintf(o, "        if (was_null) rain_alloc_inc();\n");
     fprintf(o, "        xs->items = np; xs->cap = (uint32_t)nc;\n    }\n");
     fprintf(o, "    uint32_t idx = xs->len++; xs->items[idx] = v;\n");
     fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)idx };\n}\n");

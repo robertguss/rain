@@ -109,12 +109,18 @@ void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
+    size_t orig_cap = arena->capacity_bytes;
+    arena->capacity_bytes = orig_cap - (size_t)RAIN_ENV_SCRATCH_BYTES;
     Checker ck;
     memset(&ck, 0, sizeof(ck));
     ck.arena = arena;
+    ck.env_arena.base = arena->base + arena->capacity_bytes;
+    ck.env_arena.offset_bytes = 0u;
+    ck.env_arena.capacity_bytes = (size_t)RAIN_ENV_SCRATCH_BYTES;
     ck.prog = prog;
     ck.dl = dl;
     check_consts(&ck);
+    arena->capacity_bytes = orig_cap;
 }
 
 TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
@@ -294,7 +300,7 @@ static bool check_assign_target_access(Checker *ck, const Stmt *st, const Expr *
     return true;
 }
 
-static void clear_var_cown_neqs(Env *env, const char *name) {
+void clear_var_cown_neqs(Env *env, const char *name) {
     assert(env != NULL);
     assert(name != NULL);
     uint32_t out = 0u;
@@ -329,7 +335,7 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
         diag_add(ck->dl, "R202", st->line, st->col, "cannot overwrite linear field in place",
                  "destructure the struct to consume its linear field explicitly");
     }
-    st->u.assign_st.has_unmanaged_linear = env_has_unmanaged_linear(env);
+    st->u.assign_st.has_unmanaged_linear = env_has_unmanaged_linear(ck, env);
     bool is_compound = (st->u.assign_st.op != TK_EQ);
     TypeRef *rt = check_expr(ck, st->u.assign_st.value, env, ret_ty, effs,
                              is_compound ? MODE_READ : MODE_TAKE);
@@ -602,7 +608,12 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
             }
             for (uint32_t k = 0u; k < env->count; k++) {
                 merged_moved[k] = merged_moved[k] || aenv->items[k].moved;
+                env->items[k].arena_removed = env->items[k].arena_removed ||
+                                              aenv->items[k].arena_removed;
+                env->items[k].arena_infallible = env->items[k].arena_infallible ||
+                                                 aenv->items[k].arena_infallible;
             }
+            intersect_cown_neqs(ref_env, aenv);
         }
     }
     ck->when_mutated = any_mut;
@@ -611,6 +622,7 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         for (uint32_t k = 0u; k < env->count; k++) {
             env->items[k].moved = merged_moved[k];
         }
+        intersect_cown_neqs(env, ref_env);
     }
     return all_ret;
 }
@@ -783,6 +795,7 @@ TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *
         bool p_ex = ck->in_when_expr;
         TypeRef *p_yt = ck->when_yield_type;
         uint32_t p_be = ck->when_base_env;
+        uint32_t p_wi = ck->when_isolate_depth;
         YieldTarget p_tgt = ck->yield_target;
         ck->when_depth += 1u;
         ck->when_min_scope = scope_depth + 1u;
@@ -791,6 +804,7 @@ TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *
         ck->in_when_expr = is_expr;
         ck->when_yield_type = yield_ty;
         ck->when_base_env = env->count;
+        ck->when_isolate_depth = ck->isolate_depth;
         ck->yield_target = is_expr ? YIELD_WHEN : YIELD_NONE;
         bool term = check_block(ck, arm->body, arm->body_count, wenv,
                                 ret_ty, effs, scope_depth + 1u);
@@ -803,6 +817,7 @@ TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *
         ck->in_when_expr = p_ex;
         ck->when_yield_type = p_yt;
         ck->when_base_env = p_be;
+        ck->when_isolate_depth = p_wi;
         ck->yield_target = p_tgt;
         if (is_expr && !term) {
             diag_add(ck->dl, "R303", arm->line, 1u,
@@ -823,6 +838,12 @@ bool check_stmt_retry(Checker *ck, Stmt *st, Env *env) {
         diag_add(ck->dl, "R607", st->line, st->col,
                  "'retry' is only valid inside a 'when' arm",
                  "move retry inside a when(...) { ... } block");
+        return true;
+    }
+    if (ck->isolate_depth > ck->when_isolate_depth) {
+        diag_add(ck->dl, "R608", st->line, st->col,
+                 "cannot 'retry' out of an enclosing 'isolate' block",
+                 "yield a Result/Bool out of isolate and call 'retry' in the outer when arm");
         return true;
     }
     if (ck->when_mutated) {

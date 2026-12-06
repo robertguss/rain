@@ -176,6 +176,11 @@ static bool lexer_scan_ident(Lexer *lx) {
         lx->col += 1u;
     }
     uint32_t len = (uint32_t)(lx->index - start_index);
+    if (len >= RAIN_IDENT_LEN_MAX) {
+        diag_add(lx->dl, "R003", lx->line, start_col,
+                 "identifier exceeds 63-byte maximum length",
+                 "shorten identifier to <= 63 characters");
+    }
     TokKind kind = TK_EOF;
     if (len == 1u && lx->source[start_index] == '_') {
         kind = TK_UNDERSCORE;

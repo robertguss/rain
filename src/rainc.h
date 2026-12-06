@@ -24,7 +24,9 @@ enum {
     RAIN_IMPORT_COUNT_MAX = 32,
     RAIN_TEST_COUNT_MAX = 64,
     RAIN_DECL_COUNT_MAX = 1024,
-    RAIN_MONO_LIMIT = 256,
+    RAIN_MONO_COUNT_MAX = 256,
+    RAIN_WIRE_DEPTH_MAX = 16,
+    RAIN_WIRE_SIZE_MAX = 1048576,
     RAIN_BLOCK_STMT_MAX = 512,
     RAIN_MANAGED_COUNT_MAX = 128,
     RAIN_RESULT_TYPE_MAX = 128,
@@ -47,6 +49,8 @@ _Static_assert(RAIN_ARENA_CAP_BYTES > RAIN_SOURCE_BYTES_MAX, "arena exceeds max 
 _Static_assert(RAIN_ARG_COUNT_MAX <= 64, "argument bound invariant");
 _Static_assert(RAIN_REGION_PARAM_MAX <= 16, "region param bound invariant");
 _Static_assert(RAIN_MANAGED_COUNT_MAX >= RAIN_ENV_COUNT_MAX, "managed cleanup bound invariant");
+_Static_assert(RAIN_MONO_COUNT_MAX <= RAIN_DECL_COUNT_MAX, "mono count fits decl table");
+_Static_assert(RAIN_WIRE_SIZE_MAX <= 16777216, "wire struct fits in ByteBuf");
 
 typedef struct {
     uint8_t *base;
@@ -217,6 +221,8 @@ typedef struct {
     uint32_t type_param_count;
     char region_params[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t region_param_count;
+    bool generic_is_type[RAIN_REGION_PARAM_MAX];
+    uint32_t generic_param_count;
     FieldDef *fields;
     uint32_t field_count;
     uint32_t line;
@@ -577,18 +583,23 @@ enum {
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     char origin_module[RAIN_IDENT_LEN_MAX];
+    char gen_base[RAIN_IDENT_LEN_MAX];
     bool is_pub;
     bool is_extern;
     char type_params[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t type_param_count;
     char region_params[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t region_param_count;
+    bool generic_is_type[RAIN_REGION_PARAM_MAX];
+    uint32_t generic_param_count;
     ParamDef *params;
     uint32_t param_count;
     TypeRef *ret_type;
     uint32_t effects;
     bool uses_cown_sync;
     bool uses_scope;
+    const char *src_start;
+    const char *src_end;
     Stmt **body;
     uint32_t body_count;
     uint32_t line;
@@ -596,6 +607,8 @@ typedef struct {
 
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
+    const char *name_bytes;
+    uint32_t name_len;
     Stmt **body;
     uint32_t body_count;
     uint32_t line;
@@ -653,9 +666,12 @@ uint32_t storage_width_bytes(StorageWidth w);
 const char *storage_width_c_type(StorageWidth w);
 void storage_width_bounds(StorageWidth w, int64_t *out_lo, int64_t *out_hi);
 uint32_t wire_struct_byte_size(const Program *prog, const StructDef *sd, uint32_t depth);
+bool wire_struct_layout_ok(const Program *prog, const StructDef *sd, uint32_t depth,
+                           uint32_t *out_size);
 bool wire_field_offset(const Program *prog, const StructDef *sd, const char *fname,
                        uint32_t *out_off, const FieldDef **out_fd);
 void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl);
+void compute_sync_callgraph(Program *prog);
 
 const StructDef *find_struct_def(const Program *prog, const char *name);
 const EnumDef *find_enum_def(const Program *prog, const char *name);
@@ -698,12 +714,16 @@ bool emit_iface(const Program *prog, const char *out_path, DiagList *dl);
 bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl);
 void c_mangle_name(const TypeRef *ty, char buf[128]);
 void c_type_name(const TypeRef *ty, char buf[128]);
+void c_sym_ident(const char *name, const char *std_pfx, const char *gen_pfx,
+                 char *buf, size_t cap);
+void c_enum_tag_ident(const char *enum_name, const char *var_name, char buf[160]);
+void c_safe_ident(const char *name, char buf[96]);
 void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
 void emit_runtime_preamble(FILE *out, const Program *prog, DiagList *dl);
 void emit_sim_core_runtime(FILE *out);
 void emit_sim_io_runtime(FILE *out);
 void emit_cap_runtime(FILE *out);
 void emit_sys_runtime(FILE *out);
-void emit_list_ops_for(FILE *out, const char *tn);
+void emit_list_ops_for(FILE *out, const char *tn, const TypeRef *elem_ty);
 
 #endif

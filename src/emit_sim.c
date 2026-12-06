@@ -7,15 +7,15 @@ static void emit_sim_mask_helpers(FILE *o) {
     fprintf(o, "    if (!m) return;\n");
     fprintf(o, "    if (m[0] == '0' && (m[1] == 'x' || m[1] == 'X')) m += 2;\n");
     fprintf(o, "    size_t len = strlen(m);\n");
-    fprintf(o, "    for (size_t i = 0u; i < len && i < 256u; i++) {\n");
+    fprintf(o, "    for (size_t i = 0u; i < len && i < 1024u; i++) {\n");
     fprintf(o, "        char c = m[len - 1u - i]; uint64_t v = 0ull;\n");
     fprintf(o, "        if (c >= '0' && c <= '9') v = (uint64_t)(c - '0');\n");
     fprintf(o, "        else if (c >= 'a' && c <= 'f') v = (uint64_t)(c - 'a' + 10);\n");
     fprintf(o, "        else if (c >= 'A' && c <= 'F') v = (uint64_t)(c - 'A' + 10);\n");
     fprintf(o, "        else continue;\n");
     fprintf(o, "        g_rain_sim_mask[i / 16u] |= (v << ((i %% 16u) * 4u));\n    }\n}\n");
-    fprintf(o, "static void rain_sim_fprint_mask(FILE *fp, const uint64_t w[16]) {\n");
-    fprintf(o, "    int hi = 15;\n");
+    fprintf(o, "static void rain_sim_fprint_mask(FILE *fp, const uint64_t w[64]) {\n");
+    fprintf(o, "    int hi = 63;\n");
     fprintf(o, "    while (hi > 0 && w[hi] == 0ull) hi--;\n");
     fprintf(o, "    fprintf(fp, \"0x%%llx\", (unsigned long long)w[hi]);\n");
     fprintf(o, "    for (int k = hi - 1; k >= 0; k--)\n");
@@ -26,24 +26,26 @@ static void emit_sim_globals_and_init(FILE *o) {
     assert(o != NULL);
     fprintf(o, "\nenum { RAIN_SIM_NET = 1u, RAIN_SIM_FILES = 2u, RAIN_SIM_CLOCK = 4u, "
                "RAIN_SIM_OOM = 8u, RAIN_SIM_SCHED = 16u, RAIN_SIM_CRASH = 32u, "
-               "RAIN_SIM_EV_MAX = 1024u, RAIN_SIM_TASK_MAX = 64u, "
-               "RAIN_SIM_WAIT_MAX = 32u };\n");
+               "RAIN_SIM_EV_MAX = 4096u, RAIN_SIM_TASK_MAX = 64u, "
+               "RAIN_SIM_WAIT_MAX = 64u };\n");
     fprintf(o, "#ifdef RAIN_SIM_MODE\n");
-    fprintf(o, "static pthread_mutex_t g_rain_sim_mu = PTHREAD_MUTEX_INITIALIZER;\n");
-    fprintf(o, "static bool g_rain_sim_inited = false;\n");
-    fprintf(o, "static bool g_rain_sim_deadlock = false;\n");
-    fprintf(o, "static uint64_t g_rain_sim_fault_rng = 0x9e3779b97f4a7c15ull;\n");
-    fprintf(o, "static uint64_t g_rain_sim_sched_rng = 0xbf58476d1ce4e5b9ull;\n");
-    fprintf(o, "static uint32_t g_rain_sim_kinds = 0u;\n");
-    fprintf(o, "static uint32_t g_rain_sim_rate = 20u;\n");
-    fprintf(o, "static bool g_rain_sim_use_mask = false;\n");
-    fprintf(o, "static uint64_t g_rain_sim_mask[16];\n");
-    fprintf(o, "static uint32_t g_rain_sim_events = 0u;\n");
-    fprintf(o, "static uint64_t g_rain_sim_fired_mask[16];\n");
-    fprintf(o, "static uint32_t g_rain_sim_fired_cnt = 0u;\n");
-    fprintf(o, "static int64_t g_rain_sim_clock = 1000LL;\n");
-    fprintf(o, "static const char *g_rain_sim_ev_kind[RAIN_SIM_EV_MAX];\n");
-    fprintf(o, "static const char *g_rain_sim_ev_op[RAIN_SIM_EV_MAX];\n");
+    fprintf(o, "__attribute__((weak)) pthread_mutex_t g_rain_sim_mu = "
+               "PTHREAD_MUTEX_INITIALIZER;\n");
+    fprintf(o, "__attribute__((weak)) bool g_rain_sim_inited = false;\n");
+    fprintf(o, "__attribute__((weak)) bool g_rain_sim_deadlock = false;\n");
+    fprintf(o, "__attribute__((weak)) uint64_t g_rain_sim_seed = 1ull;\n");
+    fprintf(o, "__attribute__((weak)) uint64_t g_rain_sim_fault_rng = 0x9e3779b97f4a7c15ull;\n");
+    fprintf(o, "__attribute__((weak)) uint64_t g_rain_sim_sched_rng = 0xbf58476d1ce4e5b9ull;\n");
+    fprintf(o, "__attribute__((weak)) uint32_t g_rain_sim_kinds = 0u;\n");
+    fprintf(o, "__attribute__((weak)) uint32_t g_rain_sim_rate = 20u;\n");
+    fprintf(o, "__attribute__((weak)) bool g_rain_sim_use_mask = false;\n");
+    fprintf(o, "__attribute__((weak)) uint64_t g_rain_sim_mask[64];\n");
+    fprintf(o, "__attribute__((weak)) uint32_t g_rain_sim_events = 0u;\n");
+    fprintf(o, "__attribute__((weak)) uint64_t g_rain_sim_fired_mask[64];\n");
+    fprintf(o, "__attribute__((weak)) uint32_t g_rain_sim_fired_cnt = 0u;\n");
+    fprintf(o, "__attribute__((weak)) int64_t g_rain_sim_clock = 1000LL;\n");
+    fprintf(o, "__attribute__((weak)) const char *g_rain_sim_ev_kind[RAIN_SIM_EV_MAX];\n");
+    fprintf(o, "__attribute__((weak)) const char *g_rain_sim_ev_op[RAIN_SIM_EV_MAX];\n");
     emit_sim_mask_helpers(o);
     fprintf(o, "static void rain_sim_dump_trace(void) {\n");
     fprintf(o, "    fprintf(stderr, \"RAIN_SIM_TRACE:{\\\"events\\\":%%u,\\\"faults\\\":%%u,"
@@ -63,6 +65,7 @@ static void emit_sim_globals_and_init(FILE *o) {
     fprintf(o, "    if (g_rain_sim_inited) return;\n    g_rain_sim_inited = true;\n");
     fprintf(o, "    const char *s = getenv(\"RAIN_SIM_SEED\");\n");
     fprintf(o, "    uint64_t seed = (s && s[0]) ? (uint64_t)strtoull(s, NULL, 0) : 1ull;\n");
+    fprintf(o, "    g_rain_sim_seed = seed;\n");
     fprintf(o, "    g_rain_sim_fault_rng = seed ^ 0x9e3779b97f4a7c15ull;\n");
     fprintf(o, "    g_rain_sim_sched_rng = seed ^ 0xbf58476d1ce4e5b9ull;\n");
     fprintf(o, "    const char *f = getenv(\"RAIN_SIM_FAULTS\");\n");
@@ -88,23 +91,27 @@ static void emit_sim_fault_and_clock(FILE *o) {
     fprintf(o, "    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;\n");
     fprintf(o, "    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;\n");
     fprintf(o, "    return z ^ (z >> 31);\n}\n");
+    fprintf(o, "static inline uint64_t rain_sim_hash_ev(uint64_t seed, uint32_t ev) {\n");
+    fprintf(o, "    uint64_t z = seed ^ ((uint64_t)(ev + 1u) * 0x9e3779b97f4a7c15ull);\n");
+    fprintf(o, "    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;\n");
+    fprintf(o, "    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;\n");
+    fprintf(o, "    return z ^ (z >> 31);\n}\n");
     fprintf(o, "static inline bool rain_sim_fault_locked(uint32_t kind, "
                "const char *kn, const char *op) {\n");
     fprintf(o, "    rain_sim_init_locked();\n");
     fprintf(o, "    if ((g_rain_sim_kinds & kind) == 0u && "
                "(g_rain_sim_kinds != 0u || !g_rain_sim_use_mask)) return false;\n");
     fprintf(o, "    uint32_t ev = g_rain_sim_events++;\n");
+    fprintf(o, "    bool fire = false;\n");
     fprintf(o, "    if (ev < RAIN_SIM_EV_MAX) {\n");
-    fprintf(o, "        g_rain_sim_ev_kind[ev] = kn; g_rain_sim_ev_op[ev] = op;\n    }\n");
-    fprintf(o, "    bool fire = g_rain_sim_use_mask\n");
-    fprintf(o, "        ? (ev < RAIN_SIM_EV_MAX && "
-               "(((g_rain_sim_mask[ev / 64u] >> (ev %% 64u)) & 1ull) != 0ull))\n");
-    fprintf(o, "        : ((rain_sim_step_rng(&g_rain_sim_fault_rng) %% 100ull) < "
-               "(uint64_t)g_rain_sim_rate);\n");
+    fprintf(o, "        g_rain_sim_ev_kind[ev] = kn; g_rain_sim_ev_op[ev] = op;\n");
+    fprintf(o, "        fire = g_rain_sim_use_mask\n");
+    fprintf(o, "            ? (((g_rain_sim_mask[ev / 64u] >> (ev %% 64u)) & 1ull) != 0ull)\n");
+    fprintf(o, "            : ((rain_sim_step_rng(&g_rain_sim_fault_rng) %% 100ull) < "
+               "(uint64_t)g_rain_sim_rate);\n    }\n");
     fprintf(o, "    if (fire) {\n");
     fprintf(o, "        g_rain_sim_fired_cnt += 1u;\n");
-    fprintf(o, "        if (ev < RAIN_SIM_EV_MAX)\n");
-    fprintf(o, "            g_rain_sim_fired_mask[ev / 64u] |= (1ull << (ev %% 64u));\n    }\n");
+    fprintf(o, "        g_rain_sim_fired_mask[ev / 64u] |= (1ull << (ev %% 64u));\n    }\n");
     fprintf(o, "    return fire;\n}\n");
     fprintf(o, "static inline bool rain_sim_fault(uint32_t kind, "
                "const char *kn, const char *op) {\n");
@@ -131,10 +138,10 @@ static void emit_sim_sched_dispatch(FILE *o) {
     fprintf(o, "    Rain_CownHeader *wait_h[RAIN_SIM_WAIT_MAX];\n");
     fprintf(o, "    uint64_t wait_v[RAIN_SIM_WAIT_MAX]; uint32_t wait_n;\n");
     fprintf(o, "    int wait_fd; uint16_t bound_port;\n} Rain_SimTask;\n");
-    fprintf(o, "static Rain_SimTask g_sim_tasks[RAIN_SIM_TASK_MAX];\n");
-    fprintf(o, "static int g_sim_cur_task = -1;\n");
-    fprintf(o, "static uint32_t g_sim_active_tasks = 0u;\n");
-    fprintf(o, "static _Thread_local int g_sim_my_task = -1;\n");
+    fprintf(o, "__attribute__((weak)) Rain_SimTask g_sim_tasks[RAIN_SIM_TASK_MAX];\n");
+    fprintf(o, "__attribute__((weak)) int g_sim_cur_task = -1;\n");
+    fprintf(o, "__attribute__((weak)) uint32_t g_sim_active_tasks = 0u;\n");
+    fprintf(o, "__attribute__((weak)) _Thread_local int g_sim_my_task = -1;\n");
     fprintf(o, "static void rain_sim_net_deliver_locked(void);\n");
     fprintf(o, "static int64_t rain_sim_net_next_ts_locked(void);\n");
     fprintf(o, "static inline int rain_sim_ensure_main_locked(void) {\n");
@@ -158,8 +165,9 @@ static void emit_sim_sched_dispatch(FILE *o) {
     fprintf(o, "                     st == SIM_TS_WAIT_ACCEPT || st == SIM_TS_WAIT_RECV)\n");
     fprintf(o, "                any_waiting = true;\n        }\n");
     fprintf(o, "        if (rcnt > 0u) {\n");
-    fprintf(o, "            uint32_t pick = (uint32_t)(rain_sim_step_rng(&g_rain_sim_sched_rng) "
-               "%% (uint64_t)rcnt);\n");
+    fprintf(o, "            uint32_t pick = ((g_rain_sim_kinds & RAIN_SIM_SCHED) != 0u)\n");
+    fprintf(o, "                ? (uint32_t)(rain_sim_step_rng(&g_rain_sim_sched_rng) %% "
+               "(uint64_t)rcnt) : 0u;\n");
     fprintf(o, "            int nxt = ready[pick]; g_rain_sim_clock += 1LL;\n");
     fprintf(o, "            g_sim_cur_task = nxt; g_sim_tasks[nxt].state = SIM_TS_RUNNING;\n");
     fprintf(o, "            if (nxt == caller_id) return;\n");
@@ -300,7 +308,7 @@ static void emit_sim_vfs_rw(FILE *o) {
                "(a->len == 0u || memcmp(a->data, b->data, a->len) == 0);\n}\n");
     fprintf(o, "typedef struct { Rain_Bytes path; uint8_t pending[8192]; uint32_t plen;\n");
     fprintf(o, "    uint8_t durable[8192]; uint32_t dlen; bool has_dur; bool dirty; bool used;\n");
-    fprintf(o, "} Rain_SimFile;\nstatic Rain_SimFile g_rain_sim_files[32];\n");
+    fprintf(o, "} Rain_SimFile;\n__attribute__((weak)) Rain_SimFile g_rain_sim_files[32];\n");
     fprintf(o, "static inline RainRes_Int_Int rain_sim_vfs_write("
                "const Rain_Bytes *path, const uint8_t *buf, uint32_t len) {\n");
     fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n");
@@ -352,14 +360,17 @@ static void emit_sim_vfs_sync_crash(FILE *o) {
     fprintf(o, "    for (uint32_t i = 0u; i < 32u; i++) {\n");
     fprintf(o, "        Rain_SimFile *f = &g_rain_sim_files[i];\n");
     fprintf(o, "        if (!f->used || !f->dirty) continue;\n");
-    fprintf(o, "        if (rain_sim_fault_locked(RAIN_SIM_CRASH, \"crash\", \"torn_write\") "
-               "&& f->plen > 1u) {\n");
-    fprintf(o, "            uint32_t lo = (f->has_dur && f->plen > f->dlen) ? f->dlen : 1u;\n");
-    fprintf(o, "            uint32_t span = f->plen > lo ? (f->plen - lo) : 1u;\n");
-    fprintf(o, "            uint32_t cut = lo + (uint32_t)(rain_sim_step_rng("
-               "&g_rain_sim_fault_rng) %% (uint64_t)span);\n");
-    fprintf(o, "            if (cut == f->dlen && cut + 1u < f->plen) cut += 1u;\n");
-    fprintf(o, "            if (cut > 0u) memcpy(f->durable, f->pending, cut);\n");
+    fprintf(o, "        bool can_tear = (!f->has_dur && f->plen > 1u) ||\n");
+    fprintf(o, "            (f->has_dur && f->plen > f->dlen + 1u &&\n");
+    fprintf(o, "             (f->dlen == 0u || memcmp(f->pending, f->durable, f->dlen) == 0));\n");
+    fprintf(o, "        uint32_t ev_idx = g_rain_sim_events;\n");
+    fprintf(o, "        if (can_tear && rain_sim_fault_locked(RAIN_SIM_CRASH, \"crash\", "
+               "\"torn_write\")) {\n");
+    fprintf(o, "            uint32_t lo = f->has_dur ? (f->dlen + 1u) : 1u;\n");
+    fprintf(o, "            uint32_t span = f->plen - lo;\n");
+    fprintf(o, "            uint32_t cut = lo + (uint32_t)(rain_sim_hash_ev("
+               "g_rain_sim_seed, ev_idx) %% (uint64_t)span);\n");
+    fprintf(o, "            memcpy(f->durable, f->pending, cut);\n");
     fprintf(o, "            f->plen = cut; f->dlen = cut;\n");
     fprintf(o, "            f->has_dur = true; f->dirty = false;\n");
     fprintf(o, "        } else if (f->has_dur) {\n");
@@ -379,15 +390,16 @@ static void emit_sim_net_state(FILE *o) {
                "int peer; uint16_t src_port; uint16_t dst_port; int64_t last_ts; "
                "uint8_t rx[8192]; uint32_t rxh; uint32_t rxl; } Rain_SimStream;\n");
     fprintf(o, "typedef struct { bool used; bool is_eof; int dst; uint16_t src_port; "
-               "uint16_t dst_port; int64_t deliver_at; uint32_t len; uint8_t data[1024]; "
-               "} Rain_SimPkt;\n");
+               "uint16_t dst_port; int64_t deliver_at; uint64_t seq; uint32_t len; "
+               "uint8_t data[1024]; } Rain_SimPkt;\n");
     fprintf(o, "typedef struct { uint16_t a; uint16_t b; } Rain_SimPart;\n");
-    fprintf(o, "static Rain_SimListener g_sim_lst[RAIN_SIM_LST_MAX];\n");
-    fprintf(o, "static Rain_SimStream g_sim_str[RAIN_SIM_STR_MAX];\n");
-    fprintf(o, "static Rain_SimPkt g_sim_pkts[RAIN_SIM_PKT_MAX];\n");
-    fprintf(o, "static Rain_SimPart g_sim_parts[RAIN_SIM_PART_MAX];\n");
-    fprintf(o, "static uint32_t g_sim_part_cnt = 0u;\n");
-    fprintf(o, "static uint16_t g_sim_next_port = 10000u;\n");
+    fprintf(o, "__attribute__((weak)) Rain_SimListener g_sim_lst[RAIN_SIM_LST_MAX];\n");
+    fprintf(o, "__attribute__((weak)) Rain_SimStream g_sim_str[RAIN_SIM_STR_MAX];\n");
+    fprintf(o, "__attribute__((weak)) Rain_SimPkt g_sim_pkts[RAIN_SIM_PKT_MAX];\n");
+    fprintf(o, "__attribute__((weak)) uint64_t g_sim_pkt_seq = 0ull;\n");
+    fprintf(o, "__attribute__((weak)) Rain_SimPart g_sim_parts[RAIN_SIM_PART_MAX];\n");
+    fprintf(o, "__attribute__((weak)) uint32_t g_sim_part_cnt = 0u;\n");
+    fprintf(o, "__attribute__((weak)) uint16_t g_sim_next_port = 10000u;\n");
     fprintf(o, "static bool rain_sim_is_part_locked(uint16_t src, uint16_t dst) {\n");
     fprintf(o, "    for (uint32_t i = 0u; i < g_sim_part_cnt; i++) {\n");
     fprintf(o, "        uint16_t a = g_sim_parts[i].a; uint16_t b = g_sim_parts[i].b;\n");
@@ -405,15 +417,43 @@ static void emit_sim_net_state(FILE *o) {
     fprintf(o, "static inline int rain_sim_net_heal(void) {\n");
     fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu); g_sim_part_cnt = 0u;\n");
     fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu); return 0;\n}\n");
+    fprintf(o, "static inline RainRes_Bytes_Int rain_sim_loopback_echo(const Rain_Bytes *in) {\n");
+    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n");
+    fprintf(o, "    int me = rain_sim_ensure_main_locked();\n");
+    fprintf(o, "    uint16_t p = g_sim_tasks[me].bound_port;\n");
+    fprintf(o, "    bool part = rain_sim_is_part_locked(p, p);\n");
+    fprintf(o, "    g_rain_sim_clock += 1LL;\n");
+    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu); rain_sim_sched_yield();\n");
+    fprintf(o, "    if (part) return (RainRes_Bytes_Int){ .is_ok = false, .err = 11 };\n");
+    fprintf(o, "    return (RainRes_Bytes_Int){ .is_ok = true, .ok = *in };\n}\n");
+}
+
+static void emit_sim_net_deliver(FILE *o) {
+    assert(o != NULL);
     fprintf(o, "static void rain_sim_wake_fd_locked(int st_kind, int fd) {\n");
     fprintf(o, "    for (uint32_t i = 0u; i < RAIN_SIM_TASK_MAX; i++) {\n");
     fprintf(o, "        if (g_sim_tasks[i].state == st_kind && g_sim_tasks[i].wait_fd == fd)\n");
     fprintf(o, "            g_sim_tasks[i].state = SIM_TS_READY;\n    }\n}\n");
+    fprintf(o, "static bool rain_sim_pkt_can_deliver(const Rain_SimPkt *p) {\n");
+    fprintf(o, "    if (!p->used) return false;\n");
+    fprintf(o, "    if (p->dst < 0 || p->dst >= (int)RAIN_SIM_STR_MAX) return true;\n");
+    fprintf(o, "    const Rain_SimStream *s = &g_sim_str[p->dst];\n");
+    fprintf(o, "    if (!s->used || s->closed || p->is_eof) return true;\n");
+    fprintf(o, "    if (rain_sim_is_part_locked(p->src_port, p->dst_port)) return true;\n");
+    fprintf(o, "    return s->rxl + p->len <= 8192u;\n}\n");
     fprintf(o, "static void rain_sim_net_deliver_locked(void) {\n");
-    fprintf(o, "    for (uint32_t i = 0u; i < RAIN_SIM_PKT_MAX; i++) {\n");
-    fprintf(o, "        Rain_SimPkt *p = &g_sim_pkts[i];\n");
-    fprintf(o, "        if (!p->used || p->deliver_at > g_rain_sim_clock) continue;\n");
-    fprintf(o, "        p->used = false;\n");
+    fprintf(o, "    for (uint32_t step = 0u; step < RAIN_SIM_PKT_MAX; step++) {\n");
+    fprintf(o, "        int best = -1;\n");
+    fprintf(o, "        for (uint32_t i = 0u; i < RAIN_SIM_PKT_MAX; i++) {\n");
+    fprintf(o, "            Rain_SimPkt *c = &g_sim_pkts[i];\n");
+    fprintf(o, "            if (!rain_sim_pkt_can_deliver(c) || "
+               "c->deliver_at > g_rain_sim_clock)\n");
+    fprintf(o, "                continue;\n");
+    fprintf(o, "            if (best < 0 || c->deliver_at < g_sim_pkts[best].deliver_at ||\n");
+    fprintf(o, "                (c->deliver_at == g_sim_pkts[best].deliver_at && "
+               "c->seq < g_sim_pkts[best].seq)) best = (int)i;\n        }\n");
+    fprintf(o, "        if (best < 0) break;\n");
+    fprintf(o, "        Rain_SimPkt *p = &g_sim_pkts[best]; p->used = false;\n");
     fprintf(o, "        if (p->dst < 0 || p->dst >= (int)RAIN_SIM_STR_MAX) continue;\n");
     fprintf(o, "        Rain_SimStream *s = &g_sim_str[p->dst];\n");
     fprintf(o, "        if (!s->used) continue;\n");
@@ -422,14 +462,14 @@ static void emit_sim_net_state(FILE *o) {
                "p->dst); continue;\n        }\n");
     fprintf(o, "        if (p->is_eof) { s->peer_closed = true; }\n");
     fprintf(o, "        else if (!s->closed) {\n");
-    fprintf(o, "            for (uint32_t k = 0u; k < p->len && s->rxl < 8192u; k++) {\n");
+    fprintf(o, "            for (uint32_t k = 0u; k < p->len; k++) {\n");
     fprintf(o, "                s->rx[(s->rxh + s->rxl) %% 8192u] = p->data[k]; s->rxl += 1u;\n");
     fprintf(o, "            }\n        }\n");
     fprintf(o, "        rain_sim_wake_fd_locked(SIM_TS_WAIT_RECV, p->dst);\n    }\n}\n");
     fprintf(o, "static int64_t rain_sim_net_next_ts_locked(void) {\n");
     fprintf(o, "    int64_t best = -1;\n");
     fprintf(o, "    for (uint32_t i = 0u; i < RAIN_SIM_PKT_MAX; i++) {\n");
-    fprintf(o, "        if (g_sim_pkts[i].used && "
+    fprintf(o, "        if (rain_sim_pkt_can_deliver(&g_sim_pkts[i]) && "
                "(best < 0 || g_sim_pkts[i].deliver_at < best))\n");
     fprintf(o, "            best = g_sim_pkts[i].deliver_at;\n    }\n    return best;\n}\n");
 }
@@ -537,8 +577,12 @@ static void emit_sim_tcp_connect_send(FILE *o) {
     fprintf(o, "    Rain_SimPkt *pk = &g_sim_pkts[slot];\n");
     fprintf(o, "    pk->used = true; pk->is_eof = is_eof; pk->dst = s->peer;\n");
     fprintf(o, "    pk->src_port = s->src_port; pk->dst_port = s->dst_port;\n");
-    fprintf(o, "    pk->deliver_at = ts; pk->len = len;\n");
+    fprintf(o, "    pk->deliver_at = ts; pk->seq = ++g_sim_pkt_seq; pk->len = len;\n");
     fprintf(o, "    if (len > 0u) memcpy(pk->data, p, len);\n    return true;\n}\n");
+}
+
+static void emit_sim_tcp_send_fn(FILE *o) {
+    assert(o != NULL);
     fprintf(o, "static inline RainRes_Int_Int rain_sim_tcp_send_raw("
                "int fd, const uint8_t *p, uint32_t len) {\n");
     fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n");
@@ -551,12 +595,16 @@ static void emit_sim_tcp_connect_send(FILE *o) {
     fprintf(o, "    if (rain_sim_is_part_locked(s->src_port, s->dst_port)) {\n");
     fprintf(o, "        (void)pthread_mutex_unlock(&g_rain_sim_mu);\n");
     fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 11 };\n    }\n");
+    fprintf(o, "    uint32_t need = (len + 1023u) / 1024u; uint32_t free_n = 0u;\n");
+    fprintf(o, "    for (uint32_t i = 0u; i < RAIN_SIM_PKT_MAX; i++)\n");
+    fprintf(o, "        if (!g_sim_pkts[i].used) free_n += 1u;\n");
+    fprintf(o, "    if (free_n < need) {\n");
+    fprintf(o, "        (void)pthread_mutex_unlock(&g_rain_sim_mu);\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n    }\n");
     fprintf(o, "    uint32_t off = 0u;\n");
     fprintf(o, "    while (off < len) {\n");
     fprintf(o, "        uint32_t chunk = (len - off) > 1024u ? 1024u : (len - off);\n");
-    fprintf(o, "        if (!rain_sim_enqueue_pkt_locked(s, p + off, chunk, false)) {\n");
-    fprintf(o, "            (void)pthread_mutex_unlock(&g_rain_sim_mu);\n");
-    fprintf(o, "            return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n        }\n");
+    fprintf(o, "        (void)rain_sim_enqueue_pkt_locked(s, p + off, chunk, false);\n");
     fprintf(o, "        off += chunk;\n    }\n");
     fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu); rain_sim_sched_yield();\n");
     fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)len };\n}\n");
@@ -580,6 +628,7 @@ static void emit_sim_tcp_recv_close(FILE *o) {
     fprintf(o, "            for (uint32_t k = 0u; k < n; k++) {\n");
     fprintf(o, "                out.data[k] = s->rx[s->rxh]; s->rxh = (s->rxh + 1u) %% 8192u;\n");
     fprintf(o, "            }\n            s->rxl -= n; out.len = n;\n");
+    fprintf(o, "            rain_sim_net_deliver_locked();\n");
     fprintf(o, "            (void)pthread_mutex_unlock(&g_rain_sim_mu); rain_sim_sched_yield();\n");
     fprintf(o, "            return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };\n        }\n");
     fprintf(o, "        if (s->peer_reset) {\n");
@@ -613,8 +662,7 @@ static void emit_sim_tcp_recv_close(FILE *o) {
     fprintf(o, "                if (pr >= 0 && pr < (int)RAIN_SIM_STR_MAX) {\n");
     fprintf(o, "                    g_sim_str[pr].peer_reset = true;\n");
     fprintf(o, "                    rain_sim_wake_fd_locked(SIM_TS_WAIT_RECV, pr);\n");
-    fprintf(o, "                }\n");
-    fprintf(o, "            }\n        }\n");
+    fprintf(o, "                }\n            }\n        }\n");
     fprintf(o, "        ls->closed = true; ls->used = false;\n");
     fprintf(o, "        rain_sim_wake_fd_locked(SIM_TS_WAIT_ACCEPT, l.fd);\n    }\n");
     fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu); return 0;\n}\n");
@@ -626,8 +674,10 @@ void emit_sim_io_runtime(FILE *o) {
     emit_sim_vfs_rw(o);
     emit_sim_vfs_sync_crash(o);
     emit_sim_net_state(o);
+    emit_sim_net_deliver(o);
     emit_sim_tcp_listen_accept(o);
     emit_sim_tcp_connect_send(o);
+    emit_sim_tcp_send_fn(o);
     emit_sim_tcp_recv_close(o);
     fprintf(o, "#endif\n\n");
 }

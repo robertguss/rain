@@ -60,6 +60,7 @@ typedef struct {
     bool in_when_expr;
     TypeRef *when_yield_type;
     uint32_t when_base_env;
+    uint32_t when_isolate_depth;
     uint32_t isolate_depth;
     uint32_t isolate_min_scope;
     TypeRef *isolate_yield_type;
@@ -96,8 +97,14 @@ void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
                       bool is_take, bool is_reassign, uint32_t line, uint32_t col);
 void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,
                            uint32_t line, const char *ctx);
-bool env_has_unmanaged_linear(const Env *env);
+bool env_has_unmanaged_linear(const Checker *ck, const Env *env);
 void check_unmanaged_linear_for_panic(Checker *ck, const Env *env, uint32_t line);
+void check_var_access_barriers(Checker *ck, const Expr *e, const VarBind *bind,
+                               ParamMode expect_mode);
+void check_expr_alias_owner(Checker *ck, const Env *env, const char *writer_owner,
+                            const Expr *reader_expr, uint32_t line);
+void clear_var_cown_neqs(Env *env, const char *name);
+void intersect_cown_neqs(Env *dst, const Env *other);
 bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
                                uint32_t effs, bool *out_missing_net);
 void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,

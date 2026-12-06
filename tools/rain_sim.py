@@ -36,7 +36,20 @@ def run_sim_once(
         env["RAIN_SIM_FAULT_MASK"] = hex(mask)
     else:
         env.pop("RAIN_SIM_FAULT_MASK", None)
-    res = subprocess.run([str(bin_path)], text=True, capture_output=True, env=env, timeout=30)
+    try:
+        res = subprocess.run(
+            [str(bin_path)], text=True, capture_output=True, env=env, timeout=30
+        )
+    except subprocess.TimeoutExpired as exc:
+        out_s = exc.stdout if isinstance(exc.stdout, str) else ""
+        err_s = exc.stderr if isinstance(exc.stderr, str) else ""
+        tr = parse_trace(err_s)
+        tr["deadlock"] = True
+        tr.setdefault("events", 0)
+        tr.setdefault("faults", 0)
+        tr.setdefault("mask", "0x0")
+        tr.setdefault("fired", [])
+        return False, -9, out_s, err_s, tr
     trace = parse_trace(res.stderr)
     ok = res.returncode == 0
     return ok, res.returncode, res.stdout, res.stderr, trace
@@ -147,7 +160,13 @@ def main() -> int:
     root = cache_root()
     rainc = ensure_rainc(root, sanitize=cfg["sanitize"])
     bin_path = build_rain_target(
-        rainc, root, src_path, entry_mode, release=False, sanitize=cfg["sanitize"], sim=True
+        rainc,
+        root,
+        src_path,
+        entry_mode,
+        release=False,
+        sanitize=cfg["sanitize"],
+        sim=True,
     )
 
     if cfg["seed"] is not None:
@@ -197,7 +216,8 @@ def main() -> int:
                             "fired": min_trace.get("fired", []),
                             "replay_cmd": (
                                 f"rain sim --seed {hex(s)} --mask {hex(min_mask)} "
-                                f"--faults {cfg['faults']} --mode {cfg['mode']} {cfg['file']}"
+                                f"--faults {cfg['faults']} --rate {cfg['rate']} "
+                                f"--mode {cfg['mode']} {cfg['file']}"
                             ),
                         }
             break
@@ -231,8 +251,8 @@ def main() -> int:
         if shrunk_info:
             print(
                 f"SHRUNK {shrunk_info['original_mask']} -> {shrunk_info['minimal_mask']} "
-                f"({shrunk_info['minimal_fault_count']} fault(s) in {shrunk_info['shrink_steps']} steps): "
-                f"{shrunk_info['replay_cmd']}"
+                f"({shrunk_info['minimal_fault_count']} fault(s) in "
+                f"{shrunk_info['shrink_steps']} steps): {shrunk_info['replay_cmd']}"
             )
     return 0 if report["ok"] else 1
 

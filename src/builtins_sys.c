@@ -10,13 +10,15 @@ static TypeRef *check_list_basic(Checker *ck, Expr *e, Env *env,
                      "call list_new(Int, 64)");
             return &TY_RES_INT;
         }
-        const char *tn = e->u.call.args[0].expr->u.type_arg_name;
-        e->u.call.args[0].expr->resolved_type = type_make(ck->arena, tn, NULL, NULL);
+        Expr *ta = e->u.call.args[0].expr;
+        TypeRef *et = ta->type_arg_ref != NULL ? ta->type_arg_ref
+                                               : type_make(ck->arena, ta->u.type_arg_name,
+                                                           NULL, NULL);
+        ta->resolved_type = et;
         TypeRef *ct = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
         if (!type_eq(ct, &TY_INT)) {
             diag_add(ck->dl, "R303", e->line, e->col, "list_new cap must be Int", "pass Int");
         }
-        TypeRef *et = type_make(ck->arena, tn, NULL, NULL);
         if (type_forbidden_in_container(ck->prog, et)) {
             diag_add(ck->dl, "R303", e->line, e->col,
                      "List element cannot be linear or region-borrowed",
@@ -189,6 +191,9 @@ static TypeRef *check_buf_ops(Checker *ck, Expr *e, Env *env,
     bool is_read = strcmp(c, "buf_byte_at") == 0;
     if (!is_read && e->u.call.args[0].expr->kind != EX_VAR) {
         diag_add(ck->dl, "R302", e->line, e->col, "inout ByteBuf must be var", "declare var");
+    } else if (!is_read) {
+        check_expr_alias_owner(ck, env, e->u.call.args[0].expr->u.var_name,
+                               e->u.call.args[1].expr, e->line);
     }
     TypeRef *b0 = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs,
                              is_read ? MODE_READ : MODE_INOUT);
@@ -409,6 +414,9 @@ static TypeRef *check_wire_builtins(Checker *ck, Expr *e, Env *env,
         }
         if (e->u.call.args[0].expr->kind != EX_VAR) {
             diag_add(ck->dl, "R302", e->line, e->col, "inout ByteBuf must be var", "declare var");
+        } else {
+            check_expr_alias_owner(ck, env, e->u.call.args[0].expr->u.var_name,
+                                   e->u.call.args[1].expr, e->line);
         }
         TypeRef *bt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_INOUT);
         TypeRef *vt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
