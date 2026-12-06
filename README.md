@@ -48,7 +48,7 @@ fn sum_safe(xs: read List(Int)) -> Int {
 
 ## Quickstart & CLI Reference
 
-Run the entire end-to-end verification suite (Bison IELR(1), Lean 4 17/17 + tamper + 200-program differential oracle, TLA+ TLC real wait-ticket protocol, ASan/UBSan + TSan, 18 native examples, `rain sim` 150+ seeds + bug shrink/replay, FFI tamper checks, `rain format`/`diff`/`mcp`, v0.2 Stage-1 bootstrap parity, TigerStyle lint, zero-comment & zero-bloat audits):
+Run the entire end-to-end verification suite (Bison IELR(1), Lean 4 17/17 + tamper + 200-program differential oracle, TLA+ TLC real wait-ticket protocol, ASan/UBSan + TSan, 19 native examples, `rain sim` 400 seeds + bug shrink/replay, FFI tamper checks, `rain format`/`diff`/`mcp`, v0.2 Stage-1 bootstrap parity, TigerStyle lint, zero-comment & zero-bloat audits):
 
 ```bash
 python3 tests/run_all.py
@@ -72,11 +72,12 @@ python3 tests/run_all.py
 ```bash
 python3 tools/rain.py run examples/workloads/kv_store.rain
 python3 tools/rain.py run examples/workloads/http_server.rain
+python3 tools/rain.py run examples/workloads/event_broker.rain
 python3 tools/rain.py run examples/wuffs_bounds.rain
 python3 tools/rain.py run examples/ergonomics_v02.rain
 python3 tools/rain.py run examples/region_memory_v02.rain
 python3 tools/rain.py run examples/boc_retry_or.rain
-python3 tools/rain.py sim --seeds 100 --faults net,files,clock,oom,sched --sanitize examples/sim_kv_cluster.rain
+python3 tools/rain.py sim --seeds 250 --faults net,files,clock,oom,sched --sanitize examples/workloads/event_broker.rain
 python3 tools/rain.py build stage1/rainc1.rain -o /tmp/rainc1 && /tmp/rainc1 emit stage1/rainc1.rain /tmp/stage2.c
 ```
 
@@ -88,17 +89,17 @@ All build caches, `.raini` interfaces, `.o` objects, static `.a` FFI archives, a
 
 | Gate | Tool / Suite | Verified Result |
 | --- | --- | --- |
-| Unambiguous Grammar | GNU Bison 3.8+ IELR(1) (`grammar/check_grammar.py`) | `0` shift/reduce, `0` reduce/reduce conflicts; all fixtures, 20 examples & `stage1/rainc1.rain` pass |
+| Unambiguous Grammar | GNU Bison 3.8+ IELR(1) (`grammar/check_grammar.py`) | `0` shift/reduce, `0` reduce/reduce conflicts; all fixtures, 21 examples & `stage1/rainc1.rain` pass |
 | Mechanized Soundness | Lean `v4.36.0` + `formal/kernel_check.py --test-tamper` | `17/17` locked theorems, `0 sorry`, constructive/`propext` axioms, tamper rejection verified |
 | Lean Differential Oracle | `RainCore.checkEffectBool` vs. `rainc check --json` | `200/200` (`100%`) agreement across generated effect/panic/handler programs (`149` accept, `51` reject) |
 | Runtime Concurrency Model | TLA+ TLC (`formal/tla/RainCownRuntime.tla`) | `480` states generated, `247` distinct, `0` deadlocks, `0` lost wakeups, `LockHierarchyDisjoint`, `BalanceConservation`, `EventuallyAllDone` |
-| Native Execution | Apple Clang C17 (`dev+ASan/UBSan` & `-O3 -flto=thin`) | `18/18` runnable programs (incl. dynamic-List KV store, zero-spin HTTP/1.1 TCP server, `boc_retry_or`, `region_memory_v02`, `sim_kv_cluster`) + `17/17` inline tests pass |
-| Built-In Deterministic Sim | `rain sim` (`tools/rain_sim.py` + `-DRAIN_SIM_MODE`) | `100/100` fault-injected cluster seeds (`195` faults), `50/50` adversarial workload seeds, automated bug shrink -> `1` minimal fault + exact deterministic replay |
+| Native Execution | Apple Clang C17 (`dev+ASan/UBSan` & `-O3 -flto=thin`) | `19/19` runnable programs (incl. dynamic-List KV store, zero-spin HTTP/1.1 TCP server, 5-thread `event_broker`, `boc_retry_or`, `region_memory_v02`, `sim_kv_cluster`) + `18/18` inline tests pass |
+| Built-In Deterministic Sim | `rain sim` (`tools/rain_sim.py` + `-DRAIN_SIM_MODE`) | `100/100` cluster seeds (`195` faults) + `250/250` `event_broker` seeds (`879` faults) + `50/50` workload sched seeds, bug shrink -> `1` minimal fault + exact deterministic replay |
 | Stage-1 v0.2 Self-Hosting | `stage1/rainc1.rain` (`tests/run_all.py`) | Compiles clean v0.2 Rain (`defer`, field mutation, `()`, chars, `xs[i]`) to bit-for-bit **Stage-2 == Stage-3** fixed point under ASan/UBSan (`sha256=21c4943c4725e600...`) |
-| Concurrency Sanitizers | ThreadSanitizer + ASan/UBSan | 8-thread BoC, 4-thread `scope`/`spawn`, dynamic-List KV store, zero-spin HTTP/1.1 TCP server, parallel `FrozenArena`, multi-arm `when...or`/`retry`, sim cluster: `0` races, `0` deadlocks |
-| Safety & Security Matrix | `tests/run_all.py` | `138/138` positive/negative JSON diagnostics (`R001`–`R607`), FFI SHA-256 tamper/allowlist/manifest gates, interface-hash cutoff |
-| Agent Tooling | `rain format`, `rain diff`, `rain sim`, `rain mcp` | 20 examples + `stage1/rainc1.rain` idempotent, semantic escalation diff verified, 5 live JSON-RPC MCP tools verified |
-| Engineering Hygiene | Rain TigerStyle (`docs/STYLE.md`) | `284` C functions all `<= 70` lines, all lines `<= 100` cols, `246` assertions, `0` comments in repo, `0` bytes repo bloat |
+| Concurrency Sanitizers | ThreadSanitizer + ASan/UBSan | 8-thread BoC, 4-thread `scope`/`spawn`, dynamic-List KV store, zero-spin HTTP/1.1 TCP server, 5-thread `event_broker`, parallel `FrozenArena`, multi-arm `when...or`/`retry`, sim cluster: `0` races, `0` deadlocks |
+| Safety & Security Matrix | `tests/run_all.py` | `160/160` positive/negative JSON diagnostics (`R001`–`R607`, incl. 15 red-team soundness exploits & distinct-cown `R603`), FFI SHA-256 tamper/allowlist/manifest gates, interface-hash cutoff |
+| Agent Tooling & Blind Trial | `rain format`, `rain diff`, `rain sim`, `rain mcp` + Blind v0.2 Trial | 21 examples + `stage1/rainc1.rain` idempotent, semantic escalation diff verified, 5 live JSON-RPC MCP tools, blind fresh agent converged in `2` check attempts (`3` total) — [`06-v02-pressure-test.md`](docs/research/06-v02-pressure-test.md) |
+| Engineering Hygiene | Rain TigerStyle (`docs/STYLE.md`) | `298` C functions all `<= 70` lines, all lines `<= 100` cols, `248` assertions, `0` comments in repo, `0` bytes repo bloat |
 
 ---
 
@@ -120,12 +121,12 @@ All build caches, `.raini` interfaces, `.o` objects, static `.a` FFI archives, a
 - **[`docs/ROADMAP.md`](docs/ROADMAP.md)** — Ordered Phases 0–6 with concrete deliverables and exit gates.
 - **[`docs/REFERENCE.md`](docs/REFERENCE.md)** — Rain v0.2 syntax, type taxonomy, Wuffs prover, region/linearity/concurrency/capability/FFI/sim rules, and `--json` diagnostic contract.
 - **[`docs/STYLE.md`](docs/STYLE.md)** — Rain TigerStyle engineering, assertion, arena, and function-cap rules.
-- **[`docs/research/`](docs/research/)** — Cited 2024–2026 research archive including the v0.2 architecture review (`05-v02-architecture-review.md`).
+- **[`docs/research/`](docs/research/)** — Cited 2024–2026 research archive including the v0.2 architecture review (`05-v02-architecture-review.md`) and v0.2 pressure-test & blind-agent report (`06-v02-pressure-test.md`).
 - **[`spikes/README.md`](spikes/README.md)** — Complete public Phase 0 empirical spike lab (all 4 spikes verified and reproducible).
 - **[`grammar/`](grammar/)** — GNU Bison 3.8+ IELR(1) conflict-free grammar (`%expect 0`) and acceptance/rejection fixtures.
 - **[`formal/`](formal/)** — Hardened Lean 4 core (`17` locked theorems) + `KernelCheck` anti-cheating audit + synced TLA+ TLC runtime spec ([`formal/tla/`](formal/tla/)).
 - **[`src/`](src/)** + **[`tools/`](tools/)** — Zero-dependency C17 Stage-0 `rainc` compiler + global LRU cache, FFI verifier, `rain sim`, `rain format`, `rain diff`, and `rain mcp`.
 - **[`stage1/`](stage1/)** — Self-hosted v0.2 Stage-1 Rain compiler (`stage1/rainc1.rain`) written in pure Rain with verified Stage-2 == Stage-3 fixed-point parity.
-- **[`examples/`](examples/)** — 20 runnable Rain programs & workloads (`wuffs_bounds.rain`, `ergonomics_v02.rain`, `region_memory_v02.rain`, `boc_retry_or.rain`, `sim_kv_cluster.rain`, `workloads/kv_store.rain`, `workloads/http_server.rain`, `ffi_demo/`, `multi_module/`, etc.).
+- **[`examples/`](examples/)** — 21 runnable Rain programs & workloads (`wuffs_bounds.rain`, `ergonomics_v02.rain`, `region_memory_v02.rain`, `boc_retry_or.rain`, `sim_kv_cluster.rain`, `workloads/kv_store.rain`, `workloads/http_server.rain`, `workloads/event_broker.rain`, `ffi_demo/`, `multi_module/`, etc.).
 - **[`tests/run_all.py`](tests/run_all.py)** — End-to-end verification suite enforcing every functional, formal, simulation, security, and hygiene gate.
 - **[`AGENTS.md`](AGENTS.md)** — Working guidelines and verification bar for AI agents collaborating on Rain.

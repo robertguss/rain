@@ -115,7 +115,12 @@ static TypeRef *check_bytes_builtin(Checker *ck, Expr *e, Env *env,
         }
         TypeRef *at = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
         if (!type_eq(at, &TY_BYTES)) {
-            diag_add(ck->dl, "R303", e->line, e->col, "expected Bytes argument", "pass Bytes");
+            char msg[160];
+            snprintf(msg, sizeof(msg), "%s expects Bytes, got %s", name, at->name);
+            const char *hint = strcmp(at->name, "Result") == 0
+                                   ? "unwrap Result with 'try' or 'match' before passing Bytes"
+                                   : "pass a Bytes argument";
+            diag_add(ck->dl, "R303", e->line, e->col, msg, hint);
         }
         return strcmp(name, "bytes_len") == 0 ? &TY_INT : &TY_UNIT;
     }
@@ -132,8 +137,13 @@ static TypeRef *check_bytes_builtin(Checker *ck, Expr *e, Env *env,
         TypeRef *bty = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_INOUT);
         TypeRef *vty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
         if (!type_eq(bty, &TY_BYTES) || !type_eq(vty, &TY_INT)) {
-            diag_add(ck->dl, "R303", e->line, e->col, "bytes_push_byte expects (Bytes, Int)",
-                     "check argument types");
+            char msg[180];
+            snprintf(msg, sizeof(msg), "bytes_push_byte expects (Bytes, Int), got (%s, %s)",
+                     bty->name, vty->name);
+            const char *hint = strcmp(bty->name, "Result") == 0
+                                   ? "unwrap Result with 'try' before mutating Bytes"
+                                   : "pass (inout Bytes, Int)";
+            diag_add(ck->dl, "R303", e->line, e->col, msg, hint);
         }
         return &TY_RES_UNIT;
     }

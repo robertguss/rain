@@ -1,9 +1,7 @@
 module ErgonomicsV02
 
 const BYTE_MASK: Int = (1 << 8) - 1
-
 const RING_MASK: Int = 3
-
 const BANNER: Slice(static) = str_slice("RAIN")
 
 enum Token {

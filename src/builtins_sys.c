@@ -240,7 +240,13 @@ static TypeRef *check_bytes_slice_ext(Checker *ck, Expr *e, Env *env,
     TypeRef *a1 = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
     bool want_bytes1 = strcmp(c, "bytes_eq") == 0 || strcmp(c, "bytes_append") == 0;
     if (!type_eq(a0, &TY_BYTES) || !type_eq(a1, want_bytes1 ? &TY_BYTES : &TY_INT)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "bytes helper argument mismatch", "check types");
+        char msg[180];
+        snprintf(msg, sizeof(msg), "%s expects (Bytes, %s), got (%s, %s)",
+                 c, want_bytes1 ? "Bytes" : "Int", a0->name, a1->name);
+        const char *hint = (strcmp(a0->name, "Result") == 0 || strcmp(a1->name, "Result") == 0)
+                               ? "unwrap Result with 'try' or 'match' first"
+                               : "match required Bytes/Int argument types";
+        diag_add(ck->dl, "R303", e->line, e->col, msg, hint);
     }
     if (strcmp(c, "bytes_eq") == 0) { return &TY_BOOL; }
     if (strcmp(c, "bytes_byte_at") == 0) { return &TY_RES_INT; }

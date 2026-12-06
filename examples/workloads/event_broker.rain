@@ -1,15 +1,10 @@
 module EventBroker
 
 const FRAME_MAGIC: Int = 181
-
 const FRAME_BYTES: Int = 8
-
 const TAG_PUBLISH: Int = 1
-
 const TAG_ACK: Int = 2
-
 const TAG_FLUSH: Int = 3
-
 const WAL_HDR: Slice(static) = str_slice("BRK1")
 
 value struct EventEntry {

@@ -179,6 +179,8 @@ def decl_group(first_tok: str, second_tok: str) -> str:
         return "module"
     if first_tok == "import":
         return "import"
+    if first_tok == "const" or (first_tok == "pub" and second_tok == "const"):
+        return "const"
     if first_tok == "extern" or (first_tok == "pub" and second_tok == "extern"):
         return "extern"
     return "decl"
@@ -285,6 +287,17 @@ def format_file(
     return formatted, changed
 
 
+def first_diff_line(raw: str, formatted: str) -> int:
+    rl = raw.splitlines()
+    fl = formatted.splitlines()
+    for idx in range(max(len(rl), len(fl))):
+        a = rl[idx] if idx < len(rl) else None
+        b = fl[idx] if idx < len(fl) else None
+        if a != b:
+            return idx + 1
+    return 1
+
+
 def main() -> int:
     args = sys.argv[1:]
     check_only = "--check" in args
@@ -292,21 +305,30 @@ def main() -> int:
     forbid_comments = "--forbid-comments" in args
     files = [a for a in args if not a.startswith("--")]
     if not files:
-        print("usage: rain format [--check] [--write] [--forbid-comments] FILE", file=sys.stderr)
+        print("usage: rain format [--check] [--write] [--forbid-comments] FILE...", file=sys.stderr)
         return 2
-    p = pathlib.Path(files[0])
-    try:
-        formatted, changed = format_file(
-            p, check_only=check_only, write_in_place=write_flag, forbid_comments=forbid_comments
-        )
-    except ValueError as exc:
-        print(f"format error: {exc}", file=sys.stderr)
-        return 1
-    if check_only:
-        return 1 if changed else 0
-    if not write_flag:
-        sys.stdout.write(formatted)
-    return 0
+    rc = 0
+    for f in files:
+        p = pathlib.Path(f)
+        try:
+            raw = p.read_text()
+            formatted, changed = format_file(
+                p, check_only=check_only, write_in_place=write_flag, forbid_comments=forbid_comments
+            )
+        except ValueError as exc:
+            print(f"format error in {p}: {exc}", file=sys.stderr)
+            return 1
+        if check_only:
+            if changed:
+                dl = first_diff_line(raw, formatted)
+                print(
+                    f"{p}:{dl}: needs formatting (run 'rain format --write {p}')",
+                    file=sys.stderr,
+                )
+                rc = 1
+        elif not write_flag:
+            sys.stdout.write(formatted)
+    return rc
 
 
 if __name__ == "__main__":
