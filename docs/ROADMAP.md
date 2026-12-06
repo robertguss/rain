@@ -54,7 +54,7 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
 
 ---
 
-## Phase 5 — Real-World Pressure Testing & Stage-1 Self-Hosting *(Active)*
+## Phase 5 — Real-World Pressure Testing & Stage-1 Self-Hosting *(Complete)*
 - [x] **M5.1 — Linear Systems Primitives & Real-World Workloads:** Added leak-proof linear `List(T)`, `ByteBuf`, `TcpListener`/`TcpStream`, `cown_read(c)` (`Free`-only snapshot), `Bytes`/`Slice` helpers, and CLI `args_*` (`with Env`); fixed escaped string literal length under ASan; shipped and TSan+ASan/UBSan verified a 4-shard concurrent BoC KV engine with linear WAL (`examples/workloads/kv_store.rain`) and a 5-thread concurrent HTTP/1.1 TCP server with zero-copy routing (`examples/workloads/http_server.rain`).
-- [ ] **M5.2 — Stage-1 Self-Hosted Rain Compiler (`stage1/rainc1.rain`) & Fixed-Point Parity:** Self-host a Rain→C17 compiler in pure Rain that compiles real Rain examples identically to Stage-0 `rainc`, rejects invalid code with JSON diagnostics, and achieves bit-for-bit Stage-2 == Stage-3 fixed-point parity compiling itself.
+- [x] **M5.2 — Stage-1 Self-Hosted Rain Compiler (`stage1/rainc1.rain`) & Fixed-Point Parity:** Self-hosted Rain→C17 compiler written in 100% pure, zero-comment, panic-free, leak-proof Rain (also moved Stage-0 branch `Env` clones onto `RainArena` to eliminate ASan stack overflow on deep `else if` chains). Compiles `fibonacci.rain`, `panic_free_math.rain`, and `linear_ledger.rain` identically to Stage-0 under ASan/UBSan, enforces JSON diagnostics (`R001`, `R201`, `R203`, `R206`, `R303`, `R501`), parses cleanly under Bison IELR(1) and `rain format --check`, and achieves **bit-for-bit Stage-2 == Stage-3 fixed-point parity** (`sha256` identical) compiling itself under ASan/UBSan.
 - [ ] *(Deferred)* Optional TPDE / Cranelift dev JIT runner for `< 20 ms` `rain test` loops.

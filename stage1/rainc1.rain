@@ -1,0 +1,2593 @@
+module RaincStage1
+
+value struct Tok {
+    kind: Int,
+    start: Int,
+    len: Int,
+    line: Int,
+    num: Int
+}
+
+value struct Rec {
+    tag: Int,
+    s0: Int,
+    l0: Int,
+    a: Int,
+    b: Int,
+    c: Int,
+    d: Int
+}
+
+value struct State {
+    pos: Int,
+    tmp_id: Int,
+    cur_ret: Int,
+    cur_effs: Int,
+    scope_depth: Int,
+    var_start: Int,
+    err_code: Int,
+    err_line: Int,
+    struct_seq: Int,
+    fn_seq: Int,
+    list_seq: Int,
+    res_seq: Int
+}
+
+value struct Val {
+    ty: Int,
+    tmp: Int,
+    is_var: Int,
+    vs: Int,
+    vl: Int,
+    vptr: Int,
+    vidx: Int
+}
+
+fn noop() -> Unit {
+    _ = 0
+}
+
+fn is_space(ch: Int) -> Bool {
+    return ch == 32 or ch == 9 or ch == 13
+}
+
+fn is_digit(ch: Int) -> Bool {
+    return ch >= 48 and ch <= 57
+}
+
+fn is_upper(ch: Int) -> Bool {
+    return ch >= 65 and ch <= 90
+}
+
+fn is_lower(ch: Int) -> Bool {
+    return ch >= 97 and ch <= 122
+}
+
+fn is_alpha(ch: Int) -> Bool {
+    return is_upper(ch) or is_lower(ch) or ch == 95
+}
+
+fn is_alnum(ch: Int) -> Bool {
+    return is_alpha(ch) or is_digit(ch)
+}
+
+fn slice_is(src: read ByteBuf, start: Int, len: Int, lit: read Bytes) -> Result(Bool, Int) {
+    let sl = try buf_slice(read src, start, len)
+    return ok(slice_eq_bytes(sl, read lit))
+}
+
+fn slices_same(src: read ByteBuf, s1: Int, l1: Int, s2: Int, l2: Int) -> Result(Bool, Int) {
+    if l1 != l2 {
+        return ok(false)
+    }
+    let a = try buf_slice(read src, s1, l1)
+    let b = try buf_slice(read src, s2, l2)
+    return ok(slice_eq(a, b))
+}
+
+fn emit_str(out: inout ByteBuf, s: read Bytes) -> Result(Unit, Int) {
+    return buf_append_bytes(inout out, read s)
+}
+
+fn emit_src(src: read ByteBuf, start: Int, len: Int, out: inout ByteBuf) -> Result(Unit, Int) {
+    let sl = try buf_slice(read src, start, len)
+    return buf_append_slice(inout out, sl)
+}
+
+fn emit_hash_inc(out: inout ByteBuf, rest: read Bytes) -> Result(Unit, Int) {
+    _ = try buf_push_byte(inout out, 35)
+    _ = try buf_append_bytes(inout out, read rest)
+    return buf_push_byte(inout out, 10)
+}
+
+fn classify_kw(src: read ByteBuf, start: Int, len: Int) -> Result(Int, Int) {
+    let sl = try buf_slice(read src, start, len)
+    let k_module = "module"
+    if slice_eq_bytes(sl, read k_module) {
+        return ok(10)
+    }
+    let k_struct = "struct"
+    if slice_eq_bytes(sl, read k_struct) {
+        return ok(11)
+    }
+    let k_value = "value"
+    if slice_eq_bytes(sl, read k_value) {
+        return ok(12)
+    }
+    let k_linear = "linear"
+    if slice_eq_bytes(sl, read k_linear) {
+        return ok(13)
+    }
+    let k_fn = "fn"
+    if slice_eq_bytes(sl, read k_fn) {
+        return ok(14)
+    }
+    let k_let = "let"
+    if slice_eq_bytes(sl, read k_let) {
+        return ok(15)
+    }
+    let k_var = "var"
+    if slice_eq_bytes(sl, read k_var) {
+        return ok(16)
+    }
+    let k_if = "if"
+    if slice_eq_bytes(sl, read k_if) {
+        return ok(17)
+    }
+    let k_else = "else"
+    if slice_eq_bytes(sl, read k_else) {
+        return ok(18)
+    }
+    let k_while = "while"
+    if slice_eq_bytes(sl, read k_while) {
+        return ok(19)
+    }
+    let k_return = "return"
+    if slice_eq_bytes(sl, read k_return) {
+        return ok(20)
+    }
+    let k_try = "try"
+    if slice_eq_bytes(sl, read k_try) {
+        return ok(21)
+    }
+    let k_with = "with"
+    if slice_eq_bytes(sl, read k_with) {
+        return ok(22)
+    }
+    let k_close = "close"
+    if slice_eq_bytes(sl, read k_close) {
+        return ok(23)
+    }
+    let k_handle = "handle"
+    if slice_eq_bytes(sl, read k_handle) {
+        return ok(24)
+    }
+    let k_read = "read"
+    if slice_eq_bytes(sl, read k_read) {
+        return ok(25)
+    }
+    let k_inout = "inout"
+    if slice_eq_bytes(sl, read k_inout) {
+        return ok(26)
+    }
+    let k_take = "take"
+    if slice_eq_bytes(sl, read k_take) {
+        return ok(27)
+    }
+    let k_ok = "ok"
+    if slice_eq_bytes(sl, read k_ok) {
+        return ok(28)
+    }
+    let k_err = "err"
+    if slice_eq_bytes(sl, read k_err) {
+        return ok(29)
+    }
+    let k_true = "true"
+    if slice_eq_bytes(sl, read k_true) {
+        return ok(30)
+    }
+    let k_false = "false"
+    if slice_eq_bytes(sl, read k_false) {
+        return ok(31)
+    }
+    let k_and = "and"
+    if slice_eq_bytes(sl, read k_and) {
+        return ok(32)
+    }
+    let k_or = "or"
+    if slice_eq_bytes(sl, read k_or) {
+        return ok(33)
+    }
+    let k_not = "not"
+    if slice_eq_bytes(sl, read k_not) {
+        return ok(34)
+    }
+    let k_pub = "pub"
+    if slice_eq_bytes(sl, read k_pub) {
+        return ok(35)
+    }
+    let k_us = "_"
+    if slice_eq_bytes(sl, read k_us) {
+        return ok(58)
+    }
+    let first = try buf_byte_at(read src, start)
+    if is_upper(first) {
+        return ok(2)
+    }
+    return ok(1)
+}
+
+fn lex_all(src: read ByteBuf, toks: inout List(Tok), st: inout State) -> Result(Unit, Int) {
+    let n = buf_len(read src)
+    var i = 0
+    var line = 1
+    while i < n {
+        let ch = try buf_byte_at(read src, i)
+        if ch == 10 {
+            line = line + 1
+            i = i + 1
+        } else if is_space(ch) {
+            i = i + 1
+        } else if ch == 35 {
+            st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: 1, err_line: line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+            return err(1)
+        } else if ch == 47 and i + 1 < n and (unwrap_or(buf_byte_at(read src, i + 1), 0) == 47 or unwrap_or(buf_byte_at(read src, i + 1), 0) == 42) {
+            st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: 1, err_line: line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+            return err(1)
+        } else if ch == 45 and i + 1 < n and unwrap_or(buf_byte_at(read src, i + 1), 0) == 45 {
+            st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: 1, err_line: line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+            return err(1)
+        } else if ch == 34 {
+            i = i + 1
+            let s0 = i
+            while i < n and unwrap_or(buf_byte_at(read src, i), 0) != 34 {
+                let c2 = try buf_byte_at(read src, i)
+                if c2 == 92 and i + 1 < n {
+                    i = i + 2
+                } else {
+                    i = i + 1
+                }
+            }
+            if i >= n {
+                st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: 1, err_line: line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+                return err(1)
+            }
+            _ = try list_push(inout toks, Tok { kind: 4, start: s0, len: i - s0, line: line, num: 0 })
+            i = i + 1
+        } else if is_digit(ch) {
+            let s0 = i
+            var acc = 0
+            while i < n and is_digit(unwrap_or(buf_byte_at(read src, i), 0)) {
+                let d = unwrap_or(buf_byte_at(read src, i), 48) - 48
+                let m = try mul_checked(acc, 10)
+                acc = try add_checked(m, d)
+                i = i + 1
+            }
+            _ = try list_push(inout toks, Tok { kind: 3, start: s0, len: i - s0, line: line, num: acc })
+        } else if is_alpha(ch) {
+            let s0 = i
+            while i < n and is_alnum(unwrap_or(buf_byte_at(read src, i), 0)) {
+                i = i + 1
+            }
+            let kw = try classify_kw(read src, s0, i - s0)
+            _ = try list_push(inout toks, Tok { kind: kw, start: s0, len: i - s0, line: line, num: 0 })
+        } else {
+            let nxt = unwrap_or(buf_byte_at(read src, i + 1), 0)
+            var tk = 0
+            var step = 1
+            if ch == 45 and nxt == 62 {
+                tk = 60
+                step = 2
+            }
+            else if ch == 61 and nxt == 61 {
+                tk = 61
+                step = 2
+            }
+            else if ch == 33 and nxt == 61 {
+                tk = 62
+                step = 2
+            }
+            else if ch == 60 and nxt == 61 {
+                tk = 63
+                step = 2
+            }
+            else if ch == 62 and nxt == 61 {
+                tk = 64
+                step = 2
+            }
+            else if ch == 123 {
+                tk = 50
+            }
+            else if ch == 125 {
+                tk = 51
+            }
+            else if ch == 40 {
+                tk = 52
+            }
+            else if ch == 41 {
+                tk = 53
+            }
+            else if ch == 44 {
+                tk = 54
+            }
+            else if ch == 58 {
+                tk = 55
+            }
+            else if ch == 46 {
+                tk = 56
+            }
+            else if ch == 61 {
+                tk = 57
+            }
+            else if ch == 60 {
+                tk = 65
+            }
+            else if ch == 62 {
+                tk = 66
+            }
+            else if ch == 43 {
+                tk = 67
+            }
+            else if ch == 45 {
+                tk = 68
+            }
+            else if ch == 42 {
+                tk = 69
+            }
+            else if ch == 47 {
+                tk = 70
+            }
+            else if ch == 37 {
+                tk = 71
+            }
+            else {
+                st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: 1, err_line: line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+                return err(1)
+            }
+            _ = try list_push(inout toks, Tok { kind: tk, start: i, len: step, line: line, num: 0 })
+            i = i + step
+        }
+    }
+    _ = try list_push(inout toks, Tok { kind: 0, start: n, len: 0, line: line, num: 0 })
+    return ok(noop())
+}
+
+fn set_err(st: inout State, code: Int, line: Int) -> Unit {
+    if st.err_code == 0 {
+        st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: code, err_line: line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+    }
+}
+
+fn next_tmp(st: inout State) -> Int {
+    let nid = st.tmp_id + 1
+    st = State { pos: st.pos, tmp_id: nid, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+    return nid
+}
+
+fn set_pos(st: inout State, p: Int) -> Unit {
+    st = State { pos: p, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+}
+
+fn peek_tok(toks: read List(Tok), pos: Int) -> Tok {
+    return unwrap_or(list_get(read toks, pos), Tok { kind: 0, start: 0, len: 0, line: 1, num: 0 })
+}
+
+fn eat_tok(toks: read List(Tok), st: inout State, want: Int) -> Tok {
+    let t = peek_tok(read toks, st.pos)
+    if t.kind != want {
+        set_err(inout st, 2, t.line)
+        return t
+    }
+    set_pos(inout st, st.pos + 1)
+    return t
+}
+
+fn find_struct_ty(src: read ByteBuf, syms: read List(Rec), s: Int, l: Int) -> Result(Int, Int) {
+    var i = 0
+    let n = list_len(read syms)
+    while i < n {
+        let r = try list_get(read syms, i)
+        if r.tag == 1 {
+            if try slices_same(read src, r.s0, r.l0, s, l) {
+                return ok(r.b)
+            }
+        }
+        i = i + 1
+    }
+    return ok(-1)
+}
+
+fn intern_list_ty(syms: inout List(Rec), st: inout State, elem_ty: Int) -> Result(Int, Int) {
+    var i = 0
+    let n = list_len(read syms)
+    while i < n {
+        let r = try list_get(read syms, i)
+        if r.tag == 5 and r.a == elem_ty {
+            return ok(r.b)
+        }
+        i = i + 1
+    }
+    let tid = 200 + st.list_seq
+    st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq + 1, res_seq: st.res_seq }
+    _ = try list_push(inout syms, Rec { tag: 5, s0: 0, l0: 0, a: elem_ty, b: tid, c: 0, d: 0 })
+    _ = try intern_res_ty(inout syms, inout st, tid, 1)
+    _ = try intern_res_ty(inout syms, inout st, elem_ty, 1)
+    return ok(tid)
+}
+
+fn intern_res_ty(syms: inout List(Rec), st: inout State, ok_ty: Int, err_ty: Int) -> Result(Int, Int) {
+    var i = 0
+    let n = list_len(read syms)
+    while i < n {
+        let r = try list_get(read syms, i)
+        if r.tag == 6 and r.a == ok_ty and r.b == err_ty {
+            return ok(r.c)
+        }
+        i = i + 1
+    }
+    let tid = 300 + st.res_seq
+    st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq + 1 }
+    _ = try list_push(inout syms, Rec { tag: 6, s0: 0, l0: 0, a: ok_ty, b: err_ty, c: tid, d: 0 })
+    return ok(tid)
+}
+
+fn get_list_elem(syms: read List(Rec), ty: Int) -> Result(Int, Int) {
+    var i = 0
+    let n = list_len(read syms)
+    while i < n {
+        let r = try list_get(read syms, i)
+        if r.tag == 5 and r.b == ty {
+            return ok(r.a)
+        }
+        i = i + 1
+    }
+    return ok(1)
+}
+
+fn get_res_ok(syms: read List(Rec), ty: Int) -> Result(Int, Int) {
+    var i = 0
+    let n = list_len(read syms)
+    while i < n {
+        let r = try list_get(read syms, i)
+        if r.tag == 6 and r.c == ty {
+            return ok(r.a)
+        }
+        i = i + 1
+    }
+    return ok(1)
+}
+
+fn get_res_err(syms: read List(Rec), ty: Int) -> Result(Int, Int) {
+    var i = 0
+    let n = list_len(read syms)
+    while i < n {
+        let r = try list_get(read syms, i)
+        if r.tag == 6 and r.c == ty {
+            return ok(r.b)
+        }
+        i = i + 1
+    }
+    return ok(1)
+}
+
+fn is_linear_ty(syms: read List(Rec), ty: Int) -> Result(Bool, Int) {
+    if ty == 4 {
+        return ok(true)
+    }
+    if ty >= 200 and ty < 300 {
+        return ok(true)
+    }
+    if ty >= 100 and ty < 200 {
+        var i = 0
+        let n = list_len(read syms)
+        while i < n {
+            let r = try list_get(read syms, i)
+            if r.tag == 1 and r.b == ty {
+                return ok(r.a == 1)
+            }
+            i = i + 1
+        }
+    }
+    return ok(false)
+}
+
+fn parse_type_ref(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State) -> Result(Int, Int) {
+    let t = peek_tok(read toks, st.pos)
+    set_pos(inout st, st.pos + 1)
+    let t_int = "Int"
+    if try slice_is(read src, t.start, t.len, read t_int) {
+        return ok(1)
+    }
+    let t_bool = "Bool"
+    if try slice_is(read src, t.start, t.len, read t_bool) {
+        return ok(2)
+    }
+    let t_unit = "Unit"
+    if try slice_is(read src, t.start, t.len, read t_unit) {
+        return ok(0)
+    }
+    let t_bytes = "Bytes"
+    if try slice_is(read src, t.start, t.len, read t_bytes) {
+        return ok(3)
+    }
+    let t_bb = "ByteBuf"
+    if try slice_is(read src, t.start, t.len, read t_bb) {
+        return ok(4)
+    }
+    let t_slice = "Slice"
+    if try slice_is(read src, t.start, t.len, read t_slice) {
+        if peek_tok(read toks, st.pos).kind == 52 {
+            _ = eat_tok(read toks, inout st, 52)
+            set_pos(inout st, st.pos + 1)
+            _ = eat_tok(read toks, inout st, 53)
+        }
+        return ok(5)
+    }
+    let t_list = "List"
+    if try slice_is(read src, t.start, t.len, read t_list) {
+        _ = eat_tok(read toks, inout st, 52)
+        let elem = try parse_type_ref(read src, read toks, inout syms, inout st)
+        _ = eat_tok(read toks, inout st, 53)
+        return intern_list_ty(inout syms, inout st, elem)
+    }
+    let t_res = "Result"
+    if try slice_is(read src, t.start, t.len, read t_res) {
+        _ = eat_tok(read toks, inout st, 52)
+        let ok_t = try parse_type_ref(read src, read toks, inout syms, inout st)
+        _ = eat_tok(read toks, inout st, 54)
+        let er_t = try parse_type_ref(read src, read toks, inout syms, inout st)
+        _ = eat_tok(read toks, inout st, 53)
+        return intern_res_ty(inout syms, inout st, ok_t, er_t)
+    }
+    let sid = try find_struct_ty(read src, read syms, t.start, t.len)
+    if sid >= 0 {
+        return ok(sid)
+    }
+    set_err(inout st, 307, t.line)
+    return ok(1)
+}
+
+fn eff_flag_by_name(src: read ByteBuf, s: Int, l: Int) -> Result(Int, Int) {
+    let e_p = "Panic"
+    if try slice_is(read src, s, l, read e_p) {
+        return ok(1)
+    }
+    let e_f = "Files"
+    if try slice_is(read src, s, l, read e_f) {
+        return ok(10)
+    }
+    let e_e = "Env"
+    if try slice_is(read src, s, l, read e_e) {
+        return ok(100)
+    }
+    let e_s = "Stdio"
+    if try slice_is(read src, s, l, read e_s) {
+        return ok(1000)
+    }
+    return ok(0)
+}
+
+fn has_eff(mask: Int, place: Int) -> Bool {
+    let q = unwrap_or(div_floor(mask, place), 0)
+    let r = q - unwrap_or(div_floor(q, 10), 0) * 10
+    return r > 0
+}
+
+fn add_eff(mask: Int, place: Int) -> Int {
+    if place == 0 or has_eff(mask, place) {
+        return mask
+    }
+    return mask + place
+}
+
+fn skip_balanced_braces(toks: read List(Tok), st: inout State) -> Unit {
+    _ = eat_tok(read toks, inout st, 50)
+    var depth = 1
+    while depth > 0 and peek_tok(read toks, st.pos).kind != 0 {
+        let k = peek_tok(read toks, st.pos).kind
+        set_pos(inout st, st.pos + 1)
+        if k == 50 {
+            depth = depth + 1
+        }
+        else if k == 51 {
+            depth = depth - 1
+        }
+    }
+}
+
+fn scan_structs_pass(toks: read List(Tok), syms: inout List(Rec), st: inout State) -> Result(Unit, Int) {
+    set_pos(inout st, 0)
+    if peek_tok(read toks, st.pos).kind == 10 {
+        set_pos(inout st, st.pos + 2)
+    }
+    while peek_tok(read toks, st.pos).kind != 0 {
+        if peek_tok(read toks, st.pos).kind == 35 {
+            set_pos(inout st, st.pos + 1)
+        }
+        let k = peek_tok(read toks, st.pos).kind
+        var is_lin = 0
+        if k == 12 or k == 13 {
+            if k == 13 {
+                is_lin = 1
+            }
+            set_pos(inout st, st.pos + 1)
+        }
+        if peek_tok(read toks, st.pos).kind == 11 {
+            set_pos(inout st, st.pos + 1)
+            let nt = eat_tok(read toks, inout st, 2)
+            let tid = 100 + st.struct_seq
+            st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq + 1, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+            _ = try list_push(inout syms, Rec { tag: 1, s0: nt.start, l0: nt.len, a: is_lin, b: tid, c: 0, d: 0 })
+            skip_balanced_braces(read toks, inout st)
+        } else if peek_tok(read toks, st.pos).kind == 14 {
+            while peek_tok(read toks, st.pos).kind != 50 and peek_tok(read toks, st.pos).kind != 0 {
+                set_pos(inout st, st.pos + 1)
+            }
+            if peek_tok(read toks, st.pos).kind == 50 {
+                skip_balanced_braces(read toks, inout st)
+            }
+        } else {
+            set_pos(inout st, st.pos + 1)
+        }
+    }
+    return ok(noop())
+}
+
+fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State) -> Result(Unit, Int) {
+    set_pos(inout st, 0)
+    if peek_tok(read toks, st.pos).kind == 10 {
+        set_pos(inout st, st.pos + 2)
+    }
+    while peek_tok(read toks, st.pos).kind != 0 {
+        if peek_tok(read toks, st.pos).kind == 35 {
+            set_pos(inout st, st.pos + 1)
+        }
+        let k = peek_tok(read toks, st.pos).kind
+        if k == 12 or k == 13 {
+            set_pos(inout st, st.pos + 1)
+        }
+        if peek_tok(read toks, st.pos).kind == 11 {
+            set_pos(inout st, st.pos + 1)
+            let nt = eat_tok(read toks, inout st, 2)
+            let tid = try find_struct_ty(read src, read syms, nt.start, nt.len)
+            _ = eat_tok(read toks, inout st, 50)
+            while peek_tok(read toks, st.pos).kind != 51 and peek_tok(read toks, st.pos).kind != 0 {
+                let ft = eat_tok(read toks, inout st, 1)
+                _ = eat_tok(read toks, inout st, 55)
+                let fty = try parse_type_ref(read src, read toks, inout syms, inout st)
+                _ = try list_push(inout syms, Rec { tag: 2, s0: ft.start, l0: ft.len, a: tid, b: fty, c: 0, d: 0 })
+                if peek_tok(read toks, st.pos).kind == 54 {
+                    set_pos(inout st, st.pos + 1)
+                }
+            }
+            _ = eat_tok(read toks, inout st, 51)
+        } else if peek_tok(read toks, st.pos).kind == 14 {
+            set_pos(inout st, st.pos + 1)
+            let fnt = eat_tok(read toks, inout st, 1)
+            let fseq = st.fn_seq
+            st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq + 1, list_seq: st.list_seq, res_seq: st.res_seq }
+            _ = eat_tok(read toks, inout st, 52)
+            var pcnt = 0
+            while peek_tok(read toks, st.pos).kind != 53 and peek_tok(read toks, st.pos).kind != 0 {
+                let pt = eat_tok(read toks, inout st, 1)
+                _ = eat_tok(read toks, inout st, 55)
+                var pm = 0
+                let mk = peek_tok(read toks, st.pos).kind
+                if mk == 25 {
+                    pm = 1
+                    set_pos(inout st, st.pos + 1)
+                }
+                else if mk == 26 {
+                    pm = 2
+                    set_pos(inout st, st.pos + 1)
+                }
+                else if mk == 27 {
+                    pm = 0
+                    set_pos(inout st, st.pos + 1)
+                }
+                let pty = try parse_type_ref(read src, read toks, inout syms, inout st)
+                _ = try list_push(inout syms, Rec { tag: 4, s0: pt.start, l0: pt.len, a: fseq, b: pm, c: pty, d: pcnt })
+                pcnt = pcnt + 1
+                if peek_tok(read toks, st.pos).kind == 54 {
+                    set_pos(inout st, st.pos + 1)
+                }
+            }
+            _ = eat_tok(read toks, inout st, 53)
+            _ = eat_tok(read toks, inout st, 60)
+            let rty = try parse_type_ref(read src, read toks, inout syms, inout st)
+            var effs = 0
+            if peek_tok(read toks, st.pos).kind == 22 {
+                set_pos(inout st, st.pos + 1)
+                var more = true
+                while more {
+                    let ef = eat_tok(read toks, inout st, 2)
+                    effs = add_eff(effs, try eff_flag_by_name(read src, ef.start, ef.len))
+                    if peek_tok(read toks, st.pos).kind == 54 {
+                        set_pos(inout st, st.pos + 1)
+                    } else {
+                        more = false
+                    }
+                }
+            }
+            _ = try list_push(inout syms, Rec { tag: 3, s0: fnt.start, l0: fnt.len, a: rty, b: effs, c: fseq, d: pcnt })
+            skip_balanced_braces(read toks, inout st)
+        } else {
+            set_pos(inout st, st.pos + 1)
+        }
+    }
+    return ok(noop())
+}
+
+fn emit_mangle(src: read ByteBuf, syms: read List(Rec), ty: Int, out: inout ByteBuf) -> Result(Unit, Int) {
+    if ty == 0 {
+        let s = "Unit"
+        return emit_str(inout out, read s)
+    }
+    if ty == 1 {
+        let s = "Int"
+        return emit_str(inout out, read s)
+    }
+    if ty == 2 {
+        let s = "Bool"
+        return emit_str(inout out, read s)
+    }
+    if ty == 3 {
+        let s = "Bytes"
+        return emit_str(inout out, read s)
+    }
+    if ty == 4 {
+        let s = "ByteBuf"
+        return emit_str(inout out, read s)
+    }
+    if ty == 5 {
+        let s = "Slice"
+        return emit_str(inout out, read s)
+    }
+    if ty >= 100 and ty < 200 {
+        var i = 0
+        while i < list_len(read syms) {
+            let r = try list_get(read syms, i)
+            if r.tag == 1 and r.b == ty {
+                return emit_src(read src, r.s0, r.l0, inout out)
+            }
+            i = i + 1
+        }
+    }
+    if ty >= 200 and ty < 300 {
+        let lp = "List_"
+        _ = try emit_str(inout out, read lp)
+        let et = try get_list_elem(read syms, ty)
+        return emit_mangle(read src, read syms, et, inout out)
+    }
+    if ty >= 300 {
+        let rp = "Res_"
+        _ = try emit_str(inout out, read rp)
+        let ot = try get_res_ok(read syms, ty)
+        let et = try get_res_err(read syms, ty)
+        _ = try emit_mangle(read src, read syms, ot, inout out)
+        let us = "_"
+        _ = try emit_str(inout out, read us)
+        return emit_mangle(read src, read syms, et, inout out)
+    }
+    let fallback = "Int"
+    return emit_str(inout out, read fallback)
+}
+
+fn emit_c_type(src: read ByteBuf, syms: read List(Rec), ty: Int, out: inout ByteBuf) -> Result(Unit, Int) {
+    if ty == 0 {
+        let s = "int"
+        return emit_str(inout out, read s)
+    }
+    if ty == 1 {
+        let s = "int64_t"
+        return emit_str(inout out, read s)
+    }
+    if ty == 2 {
+        let s = "bool"
+        return emit_str(inout out, read s)
+    }
+    if ty == 3 {
+        let s = "Rain_Bytes"
+        return emit_str(inout out, read s)
+    }
+    if ty == 4 {
+        let s = "Rain_ByteBuf"
+        return emit_str(inout out, read s)
+    }
+    if ty == 5 {
+        let s = "Rain_Slice"
+        return emit_str(inout out, read s)
+    }
+    if ty >= 300 {
+        let rp = "RainRes_"
+        _ = try emit_str(inout out, read rp)
+        let ot = try get_res_ok(read syms, ty)
+        let et = try get_res_err(read syms, ty)
+        _ = try emit_mangle(read src, read syms, ot, inout out)
+        let us = "_"
+        _ = try emit_str(inout out, read us)
+        return emit_mangle(read src, read syms, et, inout out)
+    }
+    let pfx = "Rain_"
+    _ = try emit_str(inout out, read pfx)
+    return emit_mangle(read src, read syms, ty, inout out)
+}
+
+fn find_fn_rec(src: read ByteBuf, syms: read List(Rec), s: Int, l: Int) -> Result(Int, Int) {
+    var i = 0
+    while i < list_len(read syms) {
+        let r = try list_get(read syms, i)
+        if r.tag == 3 {
+            if try slices_same(read src, r.s0, r.l0, s, l) {
+                return ok(i)
+            }
+        }
+        i = i + 1
+    }
+    return ok(-1)
+}
+
+fn find_param_rec(syms: read List(Rec), fseq: Int, pidx: Int) -> Result(Rec, Int) {
+    var i = 0
+    while i < list_len(read syms) {
+        let r = try list_get(read syms, i)
+        if r.tag == 4 and r.a == fseq and r.d == pidx {
+            return ok(r)
+        }
+        i = i + 1
+    }
+    return err(1)
+}
+
+fn find_field_ty(src: read ByteBuf, syms: read List(Rec), sty: Int, fs: Int, fl: Int) -> Result(Int, Int) {
+    var i = 0
+    while i < list_len(read syms) {
+        let r = try list_get(read syms, i)
+        if r.tag == 2 and r.a == sty {
+            if try slices_same(read src, r.s0, r.l0, fs, fl) {
+                return ok(r.b)
+            }
+        }
+        i = i + 1
+    }
+    return ok(-1)
+}
+
+fn find_local_idx(src: read ByteBuf, syms: read List(Rec), var_start: Int, s: Int, l: Int) -> Result(Int, Int) {
+    var i = list_len(read syms) - 1
+    while i >= var_start {
+        let r = try list_get(read syms, i)
+        if r.tag == 7 and r.c >= 0 {
+            if try slices_same(read src, r.s0, r.l0, s, l) {
+                return ok(i)
+            }
+        }
+        i = i - 1
+    }
+    return ok(-1)
+}
+
+fn check_unconsumed(syms: read List(Rec), var_start: Int, min_depth: Int, st: inout State, line: Int) -> Result(Unit, Int) {
+    var i = var_start
+    while i < list_len(read syms) {
+        let r = try list_get(read syms, i)
+        if r.tag == 7 and r.c >= min_depth and r.d == 1 {
+            set_err(inout st, 201, line)
+        }
+        i = i + 1
+    }
+    return ok(noop())
+}
+
+fn deactivate_scope(syms: inout List(Rec), var_start: Int, depth: Int) -> Result(Unit, Int) {
+    var i = var_start
+    while i < list_len(read syms) {
+        let r = try list_get(read syms, i)
+        if r.tag == 7 and r.c >= depth {
+            _ = try list_set(inout syms, i, Rec { tag: 7, s0: r.s0, l0: r.l0, a: r.a, b: r.b, c: -1, d: r.d })
+        }
+        i = i + 1
+    }
+    return ok(noop())
+}
+
+fn emit_with_cleanups(src: read ByteBuf, syms: read List(Rec), var_start: Int, out: inout ByteBuf) -> Result(Unit, Int) {
+    var i = list_len(read syms) - 1
+    while i >= var_start {
+        let r = try list_get(read syms, i)
+        if r.tag == 8 and r.d >= 0 {
+            let ind = "    "
+            _ = try emit_str(inout out, read ind)
+            if r.c == 1 {
+                let bf = "rain_buf_free("
+                _ = try emit_str(inout out, read bf)
+            } else if r.c == 2 {
+                let lf = "rain_list_free_"
+                _ = try emit_str(inout out, read lf)
+                _ = try emit_mangle(read src, read syms, r.d, inout out)
+                let lp = "("
+                _ = try emit_str(inout out, read lp)
+            } else {
+                let rp = "rain_fn_"
+                _ = try emit_str(inout out, read rp)
+                _ = try emit_src(read src, r.a, r.b, inout out)
+                let lp = "("
+                _ = try emit_str(inout out, read lp)
+            }
+            _ = try emit_src(read src, r.s0, r.l0, inout out)
+            let cl = ");\n"
+            _ = try emit_str(inout out, read cl)
+        }
+        i = i - 1
+    }
+    return ok(noop())
+}
+
+fn emit_val_expr(src: read ByteBuf, v: Val, as_ptr: Int, out: inout ByteBuf) -> Result(Unit, Int) {
+    if as_ptr == 1 {
+        if v.is_var == 1 {
+            if v.vptr == 0 {
+                let amp = "&"
+                _ = try emit_str(inout out, read amp)
+            }
+            return emit_src(read src, v.vs, v.vl, inout out)
+        }
+        let amp_t = "&_t"
+        _ = try emit_str(inout out, read amp_t)
+        return buf_append_int(inout out, v.tmp)
+    }
+    let tp = "_t"
+    _ = try emit_str(inout out, read tp)
+    return buf_append_int(inout out, v.tmp)
+}
+
+fn decoded_len_src(src: read ByteBuf, start: Int, raw_len: Int) -> Result(Int, Int) {
+    var i = 0
+    var cnt = 0
+    while i < raw_len {
+        let c = try buf_byte_at(read src, start + i)
+        if c == 92 and i + 1 < raw_len {
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+        cnt = cnt + 1
+    }
+    return ok(cnt)
+}
+
+fn parse_expr(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
+    return parse_or(read src, read toks, inout syms, inout st, inout out, allow_slit)
+}
+
+fn parse_or(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
+    var lhs = try parse_and(read src, read toks, inout syms, inout st, inout out, allow_slit)
+    while peek_tok(read toks, st.pos).kind == 33 {
+        set_pos(inout st, st.pos + 1)
+        let rhs = try parse_and(read src, read toks, inout syms, inout st, inout out, allow_slit)
+        let tid = next_tmp(inout st)
+        let p0 = "    bool _t"
+        let p1 = " = (_t"
+        let p2 = " || _t"
+        let p3 = ");\n"
+        _ = try emit_str(inout out, read p0)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read p1)
+        _ = try buf_append_int(inout out, lhs.tmp)
+        _ = try emit_str(inout out, read p2)
+        _ = try buf_append_int(inout out, rhs.tmp)
+        _ = try emit_str(inout out, read p3)
+        lhs = Val { ty: 2, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 }
+    }
+    return ok(lhs)
+}
+
+fn parse_and(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
+    var lhs = try parse_cmp(read src, read toks, inout syms, inout st, inout out, allow_slit)
+    while peek_tok(read toks, st.pos).kind == 32 {
+        set_pos(inout st, st.pos + 1)
+        let rhs = try parse_cmp(read src, read toks, inout syms, inout st, inout out, allow_slit)
+        let tid = next_tmp(inout st)
+        let p0 = "    bool _t"
+        let p1 = " = (_t"
+        let p2 = " && _t"
+        let p3 = ");\n"
+        _ = try emit_str(inout out, read p0)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read p1)
+        _ = try buf_append_int(inout out, lhs.tmp)
+        _ = try emit_str(inout out, read p2)
+        _ = try buf_append_int(inout out, rhs.tmp)
+        _ = try emit_str(inout out, read p3)
+        lhs = Val { ty: 2, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 }
+    }
+    return ok(lhs)
+}
+
+fn parse_cmp(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
+    var lhs = try parse_add(read src, read toks, inout syms, inout st, inout out, allow_slit)
+    var k = peek_tok(read toks, st.pos).kind
+    while k >= 61 and k <= 66 {
+        set_pos(inout st, st.pos + 1)
+        let rhs = try parse_add(read src, read toks, inout syms, inout st, inout out, allow_slit)
+        let tid = next_tmp(inout st)
+        let p0 = "    bool _t"
+        let p1 = " = (_t"
+        _ = try emit_str(inout out, read p0)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read p1)
+        _ = try buf_append_int(inout out, lhs.tmp)
+        if k == 61 {
+            let o = " == _t"
+            _ = try emit_str(inout out, read o)
+        }
+        else if k == 62 {
+            let o = " != _t"
+            _ = try emit_str(inout out, read o)
+        }
+        else if k == 63 {
+            let o = " <= _t"
+            _ = try emit_str(inout out, read o)
+        }
+        else if k == 64 {
+            let o = " >= _t"
+            _ = try emit_str(inout out, read o)
+        }
+        else if k == 65 {
+            let o = " < _t"
+            _ = try emit_str(inout out, read o)
+        }
+        else {
+            let o = " > _t"
+            _ = try emit_str(inout out, read o)
+        }
+        _ = try buf_append_int(inout out, rhs.tmp)
+        let p3 = ");\n"
+        _ = try emit_str(inout out, read p3)
+        lhs = Val { ty: 2, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 }
+        k = peek_tok(read toks, st.pos).kind
+    }
+    return ok(lhs)
+}
+
+fn parse_add(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
+    var lhs = try parse_mul(read src, read toks, inout syms, inout st, inout out, allow_slit)
+    var k = peek_tok(read toks, st.pos).kind
+    while k == 67 or k == 68 {
+        set_pos(inout st, st.pos + 1)
+        let rhs = try parse_mul(read src, read toks, inout syms, inout st, inout out, allow_slit)
+        let tid = next_tmp(inout st)
+        let p0 = "    int64_t _t"
+        let p1 = " = (_t"
+        _ = try emit_str(inout out, read p0)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read p1)
+        _ = try buf_append_int(inout out, lhs.tmp)
+        if k == 67 {
+            let o = " + _t"
+            _ = try emit_str(inout out, read o)
+        }
+        else {
+            let o = " - _t"
+            _ = try emit_str(inout out, read o)
+        }
+        _ = try buf_append_int(inout out, rhs.tmp)
+        let p3 = ");\n"
+        _ = try emit_str(inout out, read p3)
+        lhs = Val { ty: 1, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 }
+        k = peek_tok(read toks, st.pos).kind
+    }
+    return ok(lhs)
+}
+
+fn parse_mul(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
+    var lhs = try parse_unary(read src, read toks, inout syms, inout st, inout out, allow_slit)
+    var k = peek_tok(read toks, st.pos).kind
+    while k == 69 or k == 70 or k == 71 {
+        let ot = peek_tok(read toks, st.pos)
+        set_pos(inout st, st.pos + 1)
+        if (k == 70 or k == 71) and not has_eff(st.cur_effs, 1) {
+            set_err(inout st, 501, ot.line)
+        }
+        let rhs = try parse_unary(read src, read toks, inout syms, inout st, inout out, allow_slit)
+        let tid = next_tmp(inout st)
+        let p0 = "    int64_t _t"
+        let p1 = " = (_t"
+        _ = try emit_str(inout out, read p0)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read p1)
+        _ = try buf_append_int(inout out, lhs.tmp)
+        if k == 69 {
+            let o = " * _t"
+            _ = try emit_str(inout out, read o)
+        }
+        else if k == 70 {
+            let o = " / _t"
+            _ = try emit_str(inout out, read o)
+        }
+        else {
+            let o = " % _t"
+            _ = try emit_str(inout out, read o)
+        }
+        _ = try buf_append_int(inout out, rhs.tmp)
+        let p3 = ");\n"
+        _ = try emit_str(inout out, read p3)
+        lhs = Val { ty: 1, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 }
+        k = peek_tok(read toks, st.pos).kind
+    }
+    return ok(lhs)
+}
+
+fn parse_unary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
+    let t = peek_tok(read toks, st.pos)
+    if t.kind == 68 {
+        set_pos(inout st, st.pos + 1)
+        let inner = try parse_unary(read src, read toks, inout syms, inout st, inout out, allow_slit)
+        let tid = next_tmp(inout st)
+        let p0 = "    int64_t _t"
+        let p1 = " = -(_t"
+        let p2 = ");\n"
+        _ = try emit_str(inout out, read p0)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read p1)
+        _ = try buf_append_int(inout out, inner.tmp)
+        _ = try emit_str(inout out, read p2)
+        return ok(Val { ty: 1, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+    }
+    if t.kind == 34 {
+        set_pos(inout st, st.pos + 1)
+        let inner = try parse_unary(read src, read toks, inout syms, inout st, inout out, allow_slit)
+        let tid = next_tmp(inout st)
+        let p0 = "    bool _t"
+        let p1 = " = !(_t"
+        let p2 = ");\n"
+        _ = try emit_str(inout out, read p0)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read p1)
+        _ = try buf_append_int(inout out, inner.tmp)
+        _ = try emit_str(inout out, read p2)
+        return ok(Val { ty: 2, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+    }
+    if t.kind == 21 {
+        set_pos(inout st, st.pos + 1)
+        let inner = try parse_unary(read src, read toks, inout syms, inout st, inout out, allow_slit)
+        _ = try check_unconsumed(read syms, st.var_start, 0, inout st, t.line)
+        let ok_t = try get_res_ok(read syms, inner.ty)
+        let tid = next_tmp(inout st)
+        let if0 = "    if (!_t"
+        let if1 = ".is_ok) {\n"
+        _ = try emit_str(inout out, read if0)
+        _ = try buf_append_int(inout out, inner.tmp)
+        _ = try emit_str(inout out, read if1)
+        _ = try emit_with_cleanups(read src, read syms, st.var_start, inout out)
+        let r0 = "    return ("
+        let r1 = "){ .is_ok = false, .err = _t"
+        let r2 = ".err };\n    }\n    "
+        _ = try emit_str(inout out, read r0)
+        _ = try emit_c_type(read src, read syms, st.cur_ret, inout out)
+        _ = try emit_str(inout out, read r1)
+        _ = try buf_append_int(inout out, inner.tmp)
+        _ = try emit_str(inout out, read r2)
+        _ = try emit_c_type(read src, read syms, ok_t, inout out)
+        let r3 = " _t"
+        let r4 = " = _t"
+        let r5 = ".ok;\n"
+        _ = try emit_str(inout out, read r3)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read r4)
+        _ = try buf_append_int(inout out, inner.tmp)
+        _ = try emit_str(inout out, read r5)
+        return ok(Val { ty: ok_t, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+    }
+    return parse_postfix(read src, read toks, inout syms, inout st, inout out, allow_slit)
+}
+
+fn emit_builtin_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, ct: Tok) -> Result(Val, Int) {
+    _ = eat_tok(read toks, inout st, 52)
+    let b_list_new = "list_new"
+    if try slice_is(read src, ct.start, ct.len, read b_list_new) {
+        let et = try parse_type_ref(read src, read toks, inout syms, inout st)
+        _ = eat_tok(read toks, inout st, 54)
+        let capv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+        _ = eat_tok(read toks, inout st, 53)
+        let lty = try intern_list_ty(inout syms, inout st, et)
+        let rty = try intern_res_ty(inout syms, inout st, lty, 1)
+        let tid = next_tmp(inout st)
+        let p0 = "    "
+        let p1 = " _t"
+        let p2 = " = rain_list_new_"
+        let p3 = "(_t"
+        let p4 = ");\n"
+        _ = try emit_str(inout out, read p0)
+        _ = try emit_c_type(read src, read syms, rty, inout out)
+        _ = try emit_str(inout out, read p1)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read p2)
+        _ = try emit_mangle(read src, read syms, et, inout out)
+        _ = try emit_str(inout out, read p3)
+        _ = try buf_append_int(inout out, capv.tmp)
+        _ = try emit_str(inout out, read p4)
+        return ok(Val { ty: rty, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+    }
+    with var args = try list_new(Val, 16) {
+        with var modes = try list_new(Int, 16) {
+            while peek_tok(read toks, st.pos).kind != 53 and peek_tok(read toks, st.pos).kind != 0 {
+                var am = 0
+                let mk = peek_tok(read toks, st.pos).kind
+                if mk == 25 {
+                    am = 1
+                    set_pos(inout st, st.pos + 1)
+                }
+                else if mk == 26 {
+                    am = 2
+                    set_pos(inout st, st.pos + 1)
+                }
+                else if mk == 27 {
+                    am = 0
+                    set_pos(inout st, st.pos + 1)
+                }
+                let av = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+                _ = try list_push(inout args, av)
+                _ = try list_push(inout modes, am)
+                if peek_tok(read toks, st.pos).kind == 54 {
+                    set_pos(inout st, st.pos + 1)
+                }
+            }
+            _ = eat_tok(read toks, inout st, 53)
+            let res = try dispatch_call(read src, inout syms, inout st, inout out, ct, read args)
+            return ok(res)
+        } close list_free(take modes)
+    } close list_free(take args)
+}
+
+fn mark_arg_taken(syms: inout List(Rec), av: Val) -> Result(Unit, Int) {
+    if av.is_var == 1 and av.vidx >= 0 {
+        let r = try list_get(read syms, av.vidx)
+        if r.tag == 7 and r.d == 1 {
+            _ = try list_set(inout syms, av.vidx, Rec { tag: 7, s0: r.s0, l0: r.l0, a: r.a, b: r.b, c: r.c, d: 2 })
+        }
+    }
+    return ok(noop())
+}
+
+fn dispatch_call(src: read ByteBuf, syms: inout List(Rec), st: inout State, out: inout ByteBuf, ct: Tok, args: read List(Val)) -> Result(Val, Int) {
+    let b_is_ok = "is_ok"
+    if try slice_is(read src, ct.start, ct.len, read b_is_ok) {
+        let a0 = try list_get(read args, 0)
+        let tid = next_tmp(inout st)
+        let p0 = "    bool _t"
+        let p1 = " = (_t"
+        let p2 = ").is_ok;\n"
+        _ = try emit_str(inout out, read p0)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read p1)
+        _ = try buf_append_int(inout out, a0.tmp)
+        _ = try emit_str(inout out, read p2)
+        return ok(Val { ty: 2, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+    }
+    let b_uo = "unwrap_or"
+    let b_ueo = "unwrap_err_or"
+    let is_uo = try slice_is(read src, ct.start, ct.len, read b_uo)
+    let is_ueo = try slice_is(read src, ct.start, ct.len, read b_ueo)
+    if is_uo or is_ueo {
+        let a0 = try list_get(read args, 0)
+        let a1 = try list_get(read args, 1)
+        let rty = a1.ty
+        let tid = next_tmp(inout st)
+        let p0 = "    "
+        let p1 = " _t"
+        let p2 = " = (_t"
+        _ = try emit_str(inout out, read p0)
+        _ = try emit_c_type(read src, read syms, rty, inout out)
+        _ = try emit_str(inout out, read p1)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read p2)
+        _ = try buf_append_int(inout out, a0.tmp)
+        if is_uo {
+            let m0 = ").is_ok ? (_t"
+            let m1 = ").ok : (_t"
+            _ = try emit_str(inout out, read m0)
+            _ = try buf_append_int(inout out, a0.tmp)
+            _ = try emit_str(inout out, read m1)
+            _ = try buf_append_int(inout out, a1.tmp)
+        } else {
+            let m0 = ").is_ok ? (_t"
+            let m1 = ") : (_t"
+            let m2 = ").err"
+            _ = try emit_str(inout out, read m0)
+            _ = try buf_append_int(inout out, a1.tmp)
+            _ = try emit_str(inout out, read m1)
+            _ = try buf_append_int(inout out, a0.tmp)
+            _ = try emit_str(inout out, read m2)
+            let cl = ";\n"
+            _ = try emit_str(inout out, read cl)
+            return ok(Val { ty: rty, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+        }
+        let cl = ");\n"
+        _ = try emit_str(inout out, read cl)
+        return ok(Val { ty: rty, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+    }
+    let fidx = try find_fn_rec(read src, read syms, ct.start, ct.len)
+    if fidx >= 0 {
+        let fr = try list_get(read syms, fidx)
+        if has_eff(fr.b, 1) and not has_eff(st.cur_effs, 1) {
+            set_err(inout st, 501, ct.line)
+        }
+        if has_eff(fr.b, 10) and not has_eff(st.cur_effs, 10) {
+            set_err(inout st, 501, ct.line)
+        }
+        if has_eff(fr.b, 100) and not has_eff(st.cur_effs, 100) {
+            set_err(inout st, 501, ct.line)
+        }
+        if has_eff(fr.b, 1000) and not has_eff(st.cur_effs, 1000) {
+            set_err(inout st, 501, ct.line)
+        }
+        let tid = next_tmp(inout st)
+        let ind = "    "
+        let sp = " _t"
+        let eq = " = rain_fn_"
+        let lp = "("
+        _ = try emit_str(inout out, read ind)
+        _ = try emit_c_type(read src, read syms, fr.a, inout out)
+        _ = try emit_str(inout out, read sp)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read eq)
+        _ = try emit_src(read src, ct.start, ct.len, inout out)
+        _ = try emit_str(inout out, read lp)
+        var i = 0
+        while i < list_len(read args) {
+            if i > 0 {
+                let cm = ", "
+                _ = try emit_str(inout out, read cm)
+            }
+            let pr = try find_param_rec(read syms, fr.c, i)
+            let av = try list_get(read args, i)
+            var want_ptr = 0
+            if pr.b == 1 or pr.b == 2 {
+                want_ptr = 1
+            }
+            else {
+                _ = try mark_arg_taken(inout syms, av)
+            }
+            _ = try emit_val_expr(read src, av, want_ptr, inout out)
+            i = i + 1
+        }
+        let cl = ");\n"
+        _ = try emit_str(inout out, read cl)
+        return ok(Val { ty: fr.a, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+    }
+    return dispatch_std_builtin(read src, inout syms, inout st, inout out, ct, read args)
+}
+
+fn dispatch_std_builtin(src: read ByteBuf, syms: inout List(Rec), st: inout State, out: inout ByteBuf, ct: Tok, args: read List(Val)) -> Result(Val, Int) {
+    let b_lf = "list_free"
+    let b_ll = "list_len"
+    let b_lp = "list_push"
+    let b_lg = "list_get"
+    let b_ls = "list_set"
+    let b_lpop = "list_pop"
+    let is_lf = try slice_is(read src, ct.start, ct.len, read b_lf)
+    let is_ll = try slice_is(read src, ct.start, ct.len, read b_ll)
+    let is_lp = try slice_is(read src, ct.start, ct.len, read b_lp)
+    let is_lg = try slice_is(read src, ct.start, ct.len, read b_lg)
+    let is_ls = try slice_is(read src, ct.start, ct.len, read b_ls)
+    let is_lpop = try slice_is(read src, ct.start, ct.len, read b_lpop)
+    if is_lf or is_ll or is_lp or is_lg or is_ls or is_lpop {
+        let a0 = try list_get(read args, 0)
+        let et = try get_list_elem(read syms, a0.ty)
+        var rty = 1
+        if is_lf {
+            rty = 0
+            _ = try mark_arg_taken(inout syms, a0)
+        }
+        else if is_ll {
+            rty = 1
+        }
+        else if is_lp {
+            rty = try intern_res_ty(inout syms, inout st, 1, 1)
+        }
+        else if is_ls {
+            rty = try intern_res_ty(inout syms, inout st, 0, 1)
+        }
+        else {
+            rty = try intern_res_ty(inout syms, inout st, et, 1)
+        }
+        let tid = next_tmp(inout st)
+        let ind = "    "
+        let sp = " _t"
+        let eq = " = rain_"
+        let us = "_"
+        let lp = "("
+        _ = try emit_str(inout out, read ind)
+        _ = try emit_c_type(read src, read syms, rty, inout out)
+        _ = try emit_str(inout out, read sp)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read eq)
+        _ = try emit_src(read src, ct.start, ct.len, inout out)
+        _ = try emit_str(inout out, read us)
+        _ = try emit_mangle(read src, read syms, et, inout out)
+        _ = try emit_str(inout out, read lp)
+        var ptr0 = 1
+        if is_lf {
+            ptr0 = 0
+        }
+        _ = try emit_val_expr(read src, a0, ptr0, inout out)
+        var i = 1
+        while i < list_len(read args) {
+            let cm = ", "
+            _ = try emit_str(inout out, read cm)
+            let ai = try list_get(read args, i)
+            _ = try emit_val_expr(read src, ai, 0, inout out)
+            i = i + 1
+        }
+        let cl = ");\n"
+        _ = try emit_str(inout out, read cl)
+        return ok(Val { ty: rty, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+    }
+    var rty = 1
+    var ptr0 = 0
+    var ptr1 = 0
+    let b_pi = "print_int"
+    let b_du = "div_unchecked"
+    let b_bn = "buf_new"
+    let b_bf = "buf_free"
+    let b_bl = "buf_len"
+    let b_bba = "buf_byte_at"
+    let b_bpb = "buf_push_byte"
+    let b_bab = "buf_append_bytes"
+    let b_bas = "buf_append_slice"
+    let b_bai = "buf_append_int"
+    let b_bs = "buf_slice"
+    let b_frb = "file_read_buf"
+    let b_fwb = "file_write_buf"
+    let b_ac = "args_count"
+    let b_ag = "args_get"
+    let b_sw = "stdio_write"
+    let b_se = "slice_eq"
+    let b_seb = "slice_eq_bytes"
+    let b_sl = "slice_len"
+    let b_byl = "bytes_len"
+    let b_byeq = "bytes_eq"
+    let b_bys = "bytes_slice"
+    let b_byfs = "bytes_from_slice"
+    if try slice_is(read src, ct.start, ct.len, read b_pi) {
+        rty = 0
+    }
+    else if try slice_is(read src, ct.start, ct.len, read b_du) {
+        if not has_eff(st.cur_effs, 1) {
+            set_err(inout st, 501, ct.line)
+        }
+        rty = 1
+    } else if try slice_is(read src, ct.start, ct.len, read b_bn) {
+        rty = try intern_res_ty(inout syms, inout st, 4, 1)
+    } else if try slice_is(read src, ct.start, ct.len, read b_bf) {
+        rty = 0
+        let a0 = try list_get(read args, 0)
+        _ = try mark_arg_taken(inout syms, a0)
+    } else if try slice_is(read src, ct.start, ct.len, read b_bl) {
+        rty = 1
+        ptr0 = 1
+    }
+    else if try slice_is(read src, ct.start, ct.len, read b_bba) {
+        rty = try intern_res_ty(inout syms, inout st, 1, 1)
+        ptr0 = 1
+    } else if try slice_is(read src, ct.start, ct.len, read b_bpb) or try slice_is(read src, ct.start, ct.len, read b_bas) or try slice_is(read src, ct.start, ct.len, read b_bai) {
+        rty = try intern_res_ty(inout syms, inout st, 0, 1)
+        ptr0 = 1
+    } else if try slice_is(read src, ct.start, ct.len, read b_bab) {
+        rty = try intern_res_ty(inout syms, inout st, 0, 1)
+        ptr0 = 1
+        ptr1 = 1
+    } else if try slice_is(read src, ct.start, ct.len, read b_bs) or try slice_is(read src, ct.start, ct.len, read b_bys) {
+        rty = try intern_res_ty(inout syms, inout st, 5, 1)
+        ptr0 = 1
+    } else if try slice_is(read src, ct.start, ct.len, read b_frb) {
+        if not has_eff(st.cur_effs, 10) {
+            set_err(inout st, 501, ct.line)
+        }
+        rty = try intern_res_ty(inout syms, inout st, 4, 1)
+        ptr0 = 1
+    } else if try slice_is(read src, ct.start, ct.len, read b_fwb) {
+        if not has_eff(st.cur_effs, 10) {
+            set_err(inout st, 501, ct.line)
+        }
+        rty = try intern_res_ty(inout syms, inout st, 1, 1)
+        ptr0 = 1
+        ptr1 = 1
+    } else if try slice_is(read src, ct.start, ct.len, read b_ac) {
+        if not has_eff(st.cur_effs, 100) {
+            set_err(inout st, 501, ct.line)
+        }
+        rty = 1
+    } else if try slice_is(read src, ct.start, ct.len, read b_ag) {
+        if not has_eff(st.cur_effs, 100) {
+            set_err(inout st, 501, ct.line)
+        }
+        rty = try intern_res_ty(inout syms, inout st, 3, 1)
+    } else if try slice_is(read src, ct.start, ct.len, read b_sw) {
+        if not has_eff(st.cur_effs, 1000) {
+            set_err(inout st, 501, ct.line)
+        }
+        rty = 1
+        ptr0 = 1
+    } else if try slice_is(read src, ct.start, ct.len, read b_se) {
+        rty = 2
+    }
+    else if try slice_is(read src, ct.start, ct.len, read b_seb) {
+        rty = 2
+        ptr1 = 1
+    }
+    else if try slice_is(read src, ct.start, ct.len, read b_sl) {
+        rty = 1
+    }
+    else if try slice_is(read src, ct.start, ct.len, read b_byl) {
+        rty = 1
+        ptr0 = 1
+    }
+    else if try slice_is(read src, ct.start, ct.len, read b_byeq) {
+        rty = 2
+        ptr0 = 1
+        ptr1 = 1
+    }
+    else if try slice_is(read src, ct.start, ct.len, read b_byfs) {
+        rty = try intern_res_ty(inout syms, inout st, 3, 1)
+    } else {
+        rty = try intern_res_ty(inout syms, inout st, 1, 1)
+    }
+    let tid = next_tmp(inout st)
+    let ind = "    "
+    let sp = " _t"
+    let eq = " = rain_"
+    let lp = "("
+    _ = try emit_str(inout out, read ind)
+    _ = try emit_c_type(read src, read syms, rty, inout out)
+    _ = try emit_str(inout out, read sp)
+    _ = try buf_append_int(inout out, tid)
+    _ = try emit_str(inout out, read eq)
+    _ = try emit_src(read src, ct.start, ct.len, inout out)
+    _ = try emit_str(inout out, read lp)
+    var i = 0
+    while i < list_len(read args) {
+        if i > 0 {
+            let cm = ", "
+            _ = try emit_str(inout out, read cm)
+        }
+        let ai = try list_get(read args, i)
+        var ap = 0
+        if i == 0 {
+            ap = ptr0
+        }
+        else if i == 1 {
+            ap = ptr1
+        }
+        _ = try emit_val_expr(read src, ai, ap, inout out)
+        i = i + 1
+    }
+    let cl = ");\n"
+    _ = try emit_str(inout out, read cl)
+    return ok(Val { ty: rty, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+}
+
+fn parse_postfix(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
+    var v = try parse_primary(read src, read toks, inout syms, inout st, inout out, allow_slit)
+    while peek_tok(read toks, st.pos).kind == 56 {
+        set_pos(inout st, st.pos + 1)
+        let ft = eat_tok(read toks, inout st, 1)
+        let fty = try find_field_ty(read src, read syms, v.ty, ft.start, ft.len)
+        let tid = next_tmp(inout st)
+        let ind = "    "
+        let sp = " _t"
+        let eq = " = _t"
+        let dt = "."
+        let sc = ";\n"
+        _ = try emit_str(inout out, read ind)
+        _ = try emit_c_type(read src, read syms, fty, inout out)
+        _ = try emit_str(inout out, read sp)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read eq)
+        _ = try buf_append_int(inout out, v.tmp)
+        _ = try emit_str(inout out, read dt)
+        _ = try emit_src(read src, ft.start, ft.len, inout out)
+        _ = try emit_str(inout out, read sc)
+        v = Val { ty: fty, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 }
+    }
+    return ok(v)
+}
+
+fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
+    let t = peek_tok(read toks, st.pos)
+    if t.kind == 3 {
+        set_pos(inout st, st.pos + 1)
+        let tid = next_tmp(inout st)
+        let p0 = "    int64_t _t"
+        let p1 = " = "
+        let p2 = "LL;\n"
+        _ = try emit_str(inout out, read p0)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read p1)
+        _ = try buf_append_int(inout out, t.num)
+        _ = try emit_str(inout out, read p2)
+        return ok(Val { ty: 1, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+    }
+    if t.kind == 30 or t.kind == 31 {
+        set_pos(inout st, st.pos + 1)
+        let tid = next_tmp(inout st)
+        let p0 = "    bool _t"
+        _ = try emit_str(inout out, read p0)
+        _ = try buf_append_int(inout out, tid)
+        if t.kind == 30 {
+            let tr = " = true;\n"
+            _ = try emit_str(inout out, read tr)
+        }
+        else {
+            let fl = " = false;\n"
+            _ = try emit_str(inout out, read fl)
+        }
+        return ok(Val { ty: 2, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+    }
+    if t.kind == 4 {
+        set_pos(inout st, st.pos + 1)
+        let tid = next_tmp(inout st)
+        let dlen = try decoded_len_src(read src, t.start, t.len)
+        let p0 = "    Rain_Bytes _t"
+        let p1 = " = rain_bytes_lit("
+        let cm = ", "
+        let ucl = "u);\n"
+        _ = try emit_str(inout out, read p0)
+        _ = try buf_append_int(inout out, tid)
+        _ = try emit_str(inout out, read p1)
+        _ = try buf_push_byte(inout out, 34)
+        _ = try emit_src(read src, t.start, t.len, inout out)
+        _ = try buf_push_byte(inout out, 34)
+        _ = try emit_str(inout out, read cm)
+        _ = try buf_append_int(inout out, dlen)
+        _ = try emit_str(inout out, read ucl)
+        return ok(Val { ty: 3, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+    }
+    if t.kind == 52 {
+        set_pos(inout st, st.pos + 1)
+        let v = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+        _ = eat_tok(read toks, inout st, 53)
+        return ok(v)
+    }
+    if t.kind == 28 or t.kind == 29 {
+        set_pos(inout st, st.pos + 1)
+        _ = eat_tok(read toks, inout st, 52)
+        let iv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+        _ = eat_tok(read toks, inout st, 53)
+        _ = try mark_arg_taken(inout syms, iv)
+        let tid = next_tmp(inout st)
+        let ind = "    "
+        let sp = " _t"
+        _ = try emit_str(inout out, read ind)
+        _ = try emit_c_type(read src, read syms, st.cur_ret, inout out)
+        _ = try emit_str(inout out, read sp)
+        _ = try buf_append_int(inout out, tid)
+        if t.kind == 28 {
+            let okp = " = { .is_ok = true, .ok = _t"
+            _ = try emit_str(inout out, read okp)
+        } else {
+            let erp = " = { .is_ok = false, .err = _t"
+            _ = try emit_str(inout out, read erp)
+        }
+        _ = try buf_append_int(inout out, iv.tmp)
+        let cl = " };\n"
+        _ = try emit_str(inout out, read cl)
+        return ok(Val { ty: st.cur_ret, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+    }
+    if t.kind == 2 and allow_slit == 1 and peek_tok(read toks, st.pos + 1).kind == 50 {
+        set_pos(inout st, st.pos + 2)
+        let sty = try find_struct_ty(read src, read syms, t.start, t.len)
+        with var fnames_s = try list_new(Int, 32) {
+            with var fnames_l = try list_new(Int, 32) {
+                with var ftmps = try list_new(Int, 32) {
+                    while peek_tok(read toks, st.pos).kind != 51 and peek_tok(read toks, st.pos).kind != 0 {
+                        let ft = eat_tok(read toks, inout st, 1)
+                        _ = eat_tok(read toks, inout st, 55)
+                        let fv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+                        _ = try mark_arg_taken(inout syms, fv)
+                        _ = try list_push(inout fnames_s, ft.start)
+                        _ = try list_push(inout fnames_l, ft.len)
+                        _ = try list_push(inout ftmps, fv.tmp)
+                        if peek_tok(read toks, st.pos).kind == 54 {
+                            set_pos(inout st, st.pos + 1)
+                        }
+                    }
+                    _ = eat_tok(read toks, inout st, 51)
+                    let tid = next_tmp(inout st)
+                    let ind = "    "
+                    let sp = " _t"
+                    let eq = " = {"
+                    _ = try emit_str(inout out, read ind)
+                    _ = try emit_c_type(read src, read syms, sty, inout out)
+                    _ = try emit_str(inout out, read sp)
+                    _ = try buf_append_int(inout out, tid)
+                    _ = try emit_str(inout out, read eq)
+                    var i = 0
+                    while i < list_len(read ftmps) {
+                        if i > 0 {
+                            let cm = ","
+                            _ = try emit_str(inout out, read cm)
+                        }
+                        let dp = " ."
+                        let fe = " = _t"
+                        _ = try emit_str(inout out, read dp)
+                        _ = try emit_src(read src, try list_get(read fnames_s, i), try list_get(read fnames_l, i), inout out)
+                        _ = try emit_str(inout out, read fe)
+                        _ = try buf_append_int(inout out, try list_get(read ftmps, i))
+                        i = i + 1
+                    }
+                    let cl = " };\n"
+                    _ = try emit_str(inout out, read cl)
+                    return ok(Val { ty: sty, tmp: tid, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+                } close list_free(take ftmps)
+            } close list_free(take fnames_l)
+        } close list_free(take fnames_s)
+    }
+    if t.kind == 1 {
+        set_pos(inout st, st.pos + 1)
+        if peek_tok(read toks, st.pos).kind == 52 {
+            return emit_builtin_call(read src, read toks, inout syms, inout st, inout out, t)
+        }
+        let lidx = try find_local_idx(read src, read syms, st.var_start, t.start, t.len)
+        if lidx < 0 {
+            set_err(inout st, 301, t.line)
+            return ok(Val { ty: 1, tmp: 0, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+        }
+        let lr = try list_get(read syms, lidx)
+        if lr.d == 2 {
+            set_err(inout st, 206, t.line)
+        }
+        let tid = next_tmp(inout st)
+        let ind = "    "
+        let sp = " _t"
+        _ = try emit_str(inout out, read ind)
+        _ = try emit_c_type(read src, read syms, lr.a, inout out)
+        _ = try emit_str(inout out, read sp)
+        _ = try buf_append_int(inout out, tid)
+        if lr.b == 1 {
+            let eqp = " = (*"
+            let cp = ");\n"
+            _ = try emit_str(inout out, read eqp)
+            _ = try emit_src(read src, t.start, t.len, inout out)
+            _ = try emit_str(inout out, read cp)
+        } else {
+            let eq = " = "
+            let sc = ";\n"
+            _ = try emit_str(inout out, read eq)
+            _ = try emit_src(read src, t.start, t.len, inout out)
+            _ = try emit_str(inout out, read sc)
+        }
+        return ok(Val { ty: lr.a, tmp: tid, is_var: 1, vs: t.start, vl: t.len, vptr: lr.b, vidx: lidx })
+    }
+    set_err(inout st, 2, t.line)
+    set_pos(inout st, st.pos + 1)
+    return ok(Val { ty: 1, tmp: 0, is_var: 0, vs: 0, vl: 0, vptr: 0, vidx: -1 })
+}
+
+fn parse_block(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Bool, Int) {
+    _ = eat_tok(read toks, inout st, 50)
+    let depth = st.scope_depth + 1
+    st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+    var returned = false
+    while peek_tok(read toks, st.pos).kind != 51 and peek_tok(read toks, st.pos).kind != 0 {
+        let sr = try parse_stmt(read src, read toks, inout syms, inout st, inout out)
+        if sr {
+            returned = true
+        }
+    }
+    let end_tok = eat_tok(read toks, inout st, 51)
+    if not returned {
+        _ = try check_unconsumed(read syms, st.var_start, depth, inout st, end_tok.line)
+    }
+    _ = try deactivate_scope(inout syms, st.var_start, depth)
+    st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: st.cur_effs, scope_depth: depth - 1, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+    return ok(returned)
+}
+
+fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Bool, Int) {
+    let t = peek_tok(read toks, st.pos)
+    if t.kind == 15 or t.kind == 16 {
+        set_pos(inout st, st.pos + 1)
+        if t.kind == 15 and peek_tok(read toks, st.pos).kind == 2 {
+            let st_tok = eat_tok(read toks, inout st, 2)
+            let sty = try find_struct_ty(read src, read syms, st_tok.start, st_tok.len)
+            _ = eat_tok(read toks, inout st, 50)
+            with var fs_l = try list_new(Int, 16) {
+                with var fl_l = try list_new(Int, 16) {
+                    with var bs_l = try list_new(Int, 16) {
+                        with var bl_l = try list_new(Int, 16) {
+                            while peek_tok(read toks, st.pos).kind != 51 and peek_tok(read toks, st.pos).kind != 0 {
+                                let ft = eat_tok(read toks, inout st, 1)
+                                _ = eat_tok(read toks, inout st, 55)
+                                let bt = peek_tok(read toks, st.pos)
+                                set_pos(inout st, st.pos + 1)
+                                _ = try list_push(inout fs_l, ft.start)
+                                _ = try list_push(inout fl_l, ft.len)
+                                if bt.kind == 58 {
+                                    _ = try list_push(inout bs_l, -1)
+                                    _ = try list_push(inout bl_l, 0)
+                                } else {
+                                    _ = try list_push(inout bs_l, bt.start)
+                                    _ = try list_push(inout bl_l, bt.len)
+                                }
+                                if peek_tok(read toks, st.pos).kind == 54 {
+                                    set_pos(inout st, st.pos + 1)
+                                }
+                            }
+                            _ = eat_tok(read toks, inout st, 51)
+                            _ = eat_tok(read toks, inout st, 57)
+                            let iv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+                            _ = try mark_arg_taken(inout syms, iv)
+                            var i = 0
+                            while i < list_len(read fs_l) {
+                                let fs = try list_get(read fs_l, i)
+                                let fl = try list_get(read fl_l, i)
+                                let bs = try list_get(read bs_l, i)
+                                let bl = try list_get(read bl_l, i)
+                                let fty = try find_field_ty(read src, read syms, sty, fs, fl)
+                                if bs < 0 {
+                                    if try is_linear_ty(read syms, fty) {
+                                        set_err(inout st, 201, t.line)
+                                    }
+                                    let vd = "    (void)_t"
+                                    let dt = "."
+                                    let sc = ";\n"
+                                    _ = try emit_str(inout out, read vd)
+                                    _ = try buf_append_int(inout out, iv.tmp)
+                                    _ = try emit_str(inout out, read dt)
+                                    _ = try emit_src(read src, fs, fl, inout out)
+                                    _ = try emit_str(inout out, read sc)
+                                } else {
+                                    let ind = "    "
+                                    let sp = " "
+                                    let eq = " = _t"
+                                    let dt = "."
+                                    let sc = ";\n"
+                                    _ = try emit_str(inout out, read ind)
+                                    _ = try emit_c_type(read src, read syms, fty, inout out)
+                                    _ = try emit_str(inout out, read sp)
+                                    _ = try emit_src(read src, bs, bl, inout out)
+                                    _ = try emit_str(inout out, read eq)
+                                    _ = try buf_append_int(inout out, iv.tmp)
+                                    _ = try emit_str(inout out, read dt)
+                                    _ = try emit_src(read src, fs, fl, inout out)
+                                    _ = try emit_str(inout out, read sc)
+                                    var ls = 0
+                                    if try is_linear_ty(read syms, fty) {
+                                        ls = 1
+                                    }
+                                    _ = try list_push(inout syms, Rec { tag: 7, s0: bs, l0: bl, a: fty, b: 0, c: st.scope_depth, d: ls })
+                                }
+                                i = i + 1
+                            }
+                            return ok(false)
+                        } close list_free(take bl_l)
+                    } close list_free(take bs_l)
+                } close list_free(take fl_l)
+            } close list_free(take fs_l)
+        }
+        let nt = eat_tok(read toks, inout st, 1)
+        _ = eat_tok(read toks, inout st, 57)
+        let iv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+        _ = try mark_arg_taken(inout syms, iv)
+        let ind = "    "
+        let sp = " "
+        let eq = " = _t"
+        let sc = ";\n"
+        _ = try emit_str(inout out, read ind)
+        _ = try emit_c_type(read src, read syms, iv.ty, inout out)
+        _ = try emit_str(inout out, read sp)
+        _ = try emit_src(read src, nt.start, nt.len, inout out)
+        _ = try emit_str(inout out, read eq)
+        _ = try buf_append_int(inout out, iv.tmp)
+        _ = try emit_str(inout out, read sc)
+        var ls = 0
+        if try is_linear_ty(read syms, iv.ty) {
+            ls = 1
+        }
+        _ = try list_push(inout syms, Rec { tag: 7, s0: nt.start, l0: nt.len, a: iv.ty, b: 0, c: st.scope_depth, d: ls })
+        return ok(false)
+    }
+    if t.kind == 58 {
+        set_pos(inout st, st.pos + 1)
+        _ = eat_tok(read toks, inout st, 57)
+        let dv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+        if try is_linear_ty(read syms, dv.ty) {
+            set_err(inout st, 201, t.line)
+        }
+        let vd = "    (void)_t"
+        let sc = ";\n"
+        _ = try emit_str(inout out, read vd)
+        _ = try buf_append_int(inout out, dv.tmp)
+        _ = try emit_str(inout out, read sc)
+        return ok(false)
+    }
+    if t.kind == 20 {
+        set_pos(inout st, st.pos + 1)
+        let rv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+        _ = try mark_arg_taken(inout syms, rv)
+        if rv.ty != st.cur_ret {
+            set_err(inout st, 303, t.line)
+        }
+        _ = try check_unconsumed(read syms, st.var_start, 0, inout st, t.line)
+        _ = try emit_with_cleanups(read src, read syms, st.var_start, inout out)
+        let r0 = "    return _t"
+        let r1 = ";\n"
+        _ = try emit_str(inout out, read r0)
+        _ = try buf_append_int(inout out, rv.tmp)
+        _ = try emit_str(inout out, read r1)
+        return ok(true)
+    }
+    if t.kind == 17 {
+        set_pos(inout st, st.pos + 1)
+        let cv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 0)
+        let p0 = "    if (_t"
+        let p1 = ") {\n"
+        _ = try emit_str(inout out, read p0)
+        _ = try buf_append_int(inout out, cv.tmp)
+        _ = try emit_str(inout out, read p1)
+        let pre_len = list_len(read syms)
+        let span = pre_len - st.var_start
+        with var pre_d = try list_new(Int, 512) {
+            with var then_d = try list_new(Int, 512) {
+                var si = 0
+                while si < span {
+                    let sr = try list_get(read syms, st.var_start + si)
+                    _ = try list_push(inout pre_d, sr.d)
+                    si = si + 1
+                }
+                let r1 = try parse_block(read src, read toks, inout syms, inout st, inout out)
+                si = 0
+                while si < span {
+                    let sr = try list_get(read syms, st.var_start + si)
+                    _ = try list_push(inout then_d, sr.d)
+                    let pd = try list_get(read pre_d, si)
+                    if sr.tag == 7 and sr.d != pd {
+                        _ = try list_set(inout syms, st.var_start + si, Rec { tag: 7, s0: sr.s0, l0: sr.l0, a: sr.a, b: sr.b, c: sr.c, d: pd })
+                    }
+                    si = si + 1
+                }
+                let cl = "    }"
+                _ = try emit_str(inout out, read cl)
+                var r2 = false
+                if peek_tok(read toks, st.pos).kind == 18 {
+                    set_pos(inout st, st.pos + 1)
+                    let el = " else {\n"
+                    _ = try emit_str(inout out, read el)
+                    if peek_tok(read toks, st.pos).kind == 17 {
+                        r2 = try parse_stmt(read src, read toks, inout syms, inout st, inout out)
+                    } else {
+                        r2 = try parse_block(read src, read toks, inout syms, inout st, inout out)
+                    }
+                    _ = try emit_str(inout out, read cl)
+                }
+                si = 0
+                while si < span {
+                    let sr = try list_get(read syms, st.var_start + si)
+                    if sr.tag == 7 {
+                        let pd = try list_get(read pre_d, si)
+                        let td = try list_get(read then_d, si)
+                        let ed = sr.d
+                        if not r1 and not r2 {
+                            if pd == 1 and td != ed {
+                                set_err(inout st, 203, t.line)
+                            }
+                            if td == 2 or ed == 2 {
+                                _ = try list_set(inout syms, st.var_start + si, Rec { tag: 7, s0: sr.s0, l0: sr.l0, a: sr.a, b: sr.b, c: sr.c, d: 2 })
+                            }
+                        } else if r2 and not r1 {
+                            _ = try list_set(inout syms, st.var_start + si, Rec { tag: 7, s0: sr.s0, l0: sr.l0, a: sr.a, b: sr.b, c: sr.c, d: td })
+                        }
+                    }
+                    si = si + 1
+                }
+                let nl = "\n"
+                _ = try emit_str(inout out, read nl)
+                return ok(r1 and r2)
+            } close list_free(take then_d)
+        } close list_free(take pre_d)
+    }
+    if t.kind == 19 {
+        set_pos(inout st, st.pos + 1)
+        let f0 = "    for (;;) {\n"
+        _ = try emit_str(inout out, read f0)
+        let cv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 0)
+        let br0 = "    if (!_t"
+        let br1 = ") break;\n"
+        _ = try emit_str(inout out, read br0)
+        _ = try buf_append_int(inout out, cv.tmp)
+        _ = try emit_str(inout out, read br1)
+        _ = try parse_block(read src, read toks, inout syms, inout st, inout out)
+        let f1 = "    }\n"
+        _ = try emit_str(inout out, read f1)
+        return ok(false)
+    }
+    if t.kind == 24 {
+        set_pos(inout st, st.pos + 1)
+        let ef_tok = eat_tok(read toks, inout st, 2)
+        _ = eat_tok(read toks, inout st, 22)
+        let hnd_tok = eat_tok(read toks, inout st, 2)
+        let added = try eff_flag_by_name(read src, ef_tok.start, ef_tok.len)
+        let saved_effs = st.cur_effs
+        st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: add_eff(saved_effs, added), scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+        let hid = next_tmp(inout st)
+        let o0 = "    {\n    Rain_CapCtx _pc_"
+        let o1 = " = g_rain_caps;\n"
+        _ = try emit_str(inout out, read o0)
+        _ = try buf_append_int(inout out, hid)
+        _ = try emit_str(inout out, read o1)
+        let e_f = "Files"
+        let e_e = "Env"
+        let e_s = "Stdio"
+        let h_of = "OsFiles"
+        let h_oe = "OsEnv"
+        let h_os = "OsStdio"
+        if try slice_is(read src, ef_tok.start, ef_tok.len, read e_f) {
+            if try slice_is(read src, hnd_tok.start, hnd_tok.len, read h_of) {
+                let s = "    g_rain_caps.files_h = 1;\n"
+                _ = try emit_str(inout out, read s)
+            }
+        } else if try slice_is(read src, ef_tok.start, ef_tok.len, read e_e) {
+            if try slice_is(read src, hnd_tok.start, hnd_tok.len, read h_oe) {
+                let s = "    g_rain_caps.env_h = 1;\n"
+                _ = try emit_str(inout out, read s)
+            }
+        } else if try slice_is(read src, ef_tok.start, ef_tok.len, read e_s) {
+            if try slice_is(read src, hnd_tok.start, hnd_tok.len, read h_os) {
+                let s = "    g_rain_caps.stdio_h = 1;\n"
+                _ = try emit_str(inout out, read s)
+            }
+        }
+        let hr = try parse_block(read src, read toks, inout syms, inout st, inout out)
+        st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: st.cur_ret, cur_effs: saved_effs, scope_depth: st.scope_depth, var_start: st.var_start, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+        let c0 = "    g_rain_caps = _pc_"
+        let c1 = ";\n    }\n"
+        _ = try emit_str(inout out, read c0)
+        _ = try buf_append_int(inout out, hid)
+        _ = try emit_str(inout out, read c1)
+        return ok(hr)
+    }
+    if t.kind == 22 {
+        set_pos(inout st, st.pos + 1)
+        if peek_tok(read toks, st.pos).kind == 16 {
+            set_pos(inout st, st.pos + 1)
+        }
+        let nt = eat_tok(read toks, inout st, 1)
+        _ = eat_tok(read toks, inout st, 57)
+        let iv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 0)
+        _ = try mark_arg_taken(inout syms, iv)
+        let body_pos = st.pos
+        skip_balanced_braces(read toks, inout st)
+        _ = eat_tok(read toks, inout st, 23)
+        let cfn_tok = eat_tok(read toks, inout st, 1)
+        _ = eat_tok(read toks, inout st, 52)
+        if peek_tok(read toks, st.pos).kind == 27 {
+            set_pos(inout st, st.pos + 1)
+        }
+        _ = eat_tok(read toks, inout st, 1)
+        _ = eat_tok(read toks, inout st, 53)
+        let after_pos = st.pos
+        var ckind = 0
+        var celem = 0
+        let k_bf = "buf_free"
+        let k_lf = "list_free"
+        if try slice_is(read src, cfn_tok.start, cfn_tok.len, read k_bf) {
+            ckind = 1
+        } else if try slice_is(read src, cfn_tok.start, cfn_tok.len, read k_lf) {
+            ckind = 2
+            celem = try get_list_elem(read syms, iv.ty)
+        }
+        let ob = "    {\n    "
+        let sp = " "
+        let eq = " = _t"
+        let sc = ";\n"
+        _ = try emit_str(inout out, read ob)
+        _ = try emit_c_type(read src, read syms, iv.ty, inout out)
+        _ = try emit_str(inout out, read sp)
+        _ = try emit_src(read src, nt.start, nt.len, inout out)
+        _ = try emit_str(inout out, read eq)
+        _ = try buf_append_int(inout out, iv.tmp)
+        _ = try emit_str(inout out, read sc)
+        let vidx = try list_push(inout syms, Rec { tag: 7, s0: nt.start, l0: nt.len, a: iv.ty, b: 0, c: st.scope_depth + 1, d: 3 })
+        let widx = try list_push(inout syms, Rec { tag: 8, s0: nt.start, l0: nt.len, a: cfn_tok.start, b: cfn_tok.len, c: ckind, d: celem })
+        set_pos(inout st, body_pos)
+        let br = try parse_block(read src, read toks, inout syms, inout st, inout out)
+        _ = try list_set(inout syms, widx, Rec { tag: 8, s0: nt.start, l0: nt.len, a: cfn_tok.start, b: cfn_tok.len, c: ckind, d: -1 })
+        _ = try list_set(inout syms, vidx, Rec { tag: 7, s0: nt.start, l0: nt.len, a: iv.ty, b: 0, c: -1, d: 3 })
+        let ind = "    "
+        _ = try emit_str(inout out, read ind)
+        if ckind == 1 {
+            let bf = "rain_buf_free("
+            _ = try emit_str(inout out, read bf)
+        } else if ckind == 2 {
+            let lf = "rain_list_free_"
+            _ = try emit_str(inout out, read lf)
+            _ = try emit_mangle(read src, read syms, celem, inout out)
+            let lp = "("
+            _ = try emit_str(inout out, read lp)
+        } else {
+            let rp = "rain_fn_"
+            _ = try emit_str(inout out, read rp)
+            _ = try emit_src(read src, cfn_tok.start, cfn_tok.len, inout out)
+            let lp = "("
+            _ = try emit_str(inout out, read lp)
+        }
+        _ = try emit_src(read src, nt.start, nt.len, inout out)
+        let ecl = ");\n    }\n"
+        _ = try emit_str(inout out, read ecl)
+        set_pos(inout st, after_pos)
+        return ok(br)
+    }
+    if t.kind == 1 and peek_tok(read toks, st.pos + 1).kind == 57 {
+        set_pos(inout st, st.pos + 2)
+        let av = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+        _ = try mark_arg_taken(inout syms, av)
+        let lidx = try find_local_idx(read src, read syms, st.var_start, t.start, t.len)
+        if lidx < 0 {
+            set_err(inout st, 301, t.line)
+            return ok(false)
+        }
+        let lr = try list_get(read syms, lidx)
+        if lr.b == 1 {
+            let p0 = "    (*"
+            let p1 = ") = _t"
+            let p2 = ";\n"
+            _ = try emit_str(inout out, read p0)
+            _ = try emit_src(read src, t.start, t.len, inout out)
+            _ = try emit_str(inout out, read p1)
+            _ = try buf_append_int(inout out, av.tmp)
+            _ = try emit_str(inout out, read p2)
+        } else {
+            let p0 = "    "
+            let p1 = " = _t"
+            let p2 = ";\n"
+            _ = try emit_str(inout out, read p0)
+            _ = try emit_src(read src, t.start, t.len, inout out)
+            _ = try emit_str(inout out, read p1)
+            _ = try buf_append_int(inout out, av.tmp)
+            _ = try emit_str(inout out, read p2)
+        }
+        return ok(false)
+    }
+    let cv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+    let vd = "    (void)_t"
+    let sc = ";\n"
+    _ = try emit_str(inout out, read vd)
+    _ = try buf_append_int(inout out, cv.tmp)
+    _ = try emit_str(inout out, read sc)
+    return ok(false)
+}
+
+fn emit_fn_sig_c(src: read ByteBuf, syms: read List(Rec), fr: Rec, out: inout ByteBuf) -> Result(Unit, Int) {
+    let st_kw = "static "
+    let rp = " rain_fn_"
+    let lp = "("
+    _ = try emit_str(inout out, read st_kw)
+    _ = try emit_c_type(read src, read syms, fr.a, inout out)
+    _ = try emit_str(inout out, read rp)
+    _ = try emit_src(read src, fr.s0, fr.l0, inout out)
+    _ = try emit_str(inout out, read lp)
+    if fr.d == 0 {
+        let vd = "void"
+        _ = try emit_str(inout out, read vd)
+    } else {
+        var i = 0
+        while i < fr.d {
+            if i > 0 {
+                let cm = ", "
+                _ = try emit_str(inout out, read cm)
+            }
+            let pr = try find_param_rec(read syms, fr.c, i)
+            if pr.b == 1 {
+                let cn = "const "
+                _ = try emit_str(inout out, read cn)
+            }
+            _ = try emit_c_type(read src, read syms, pr.c, inout out)
+            if pr.b == 1 or pr.b == 2 {
+                let stp = " *"
+                _ = try emit_str(inout out, read stp)
+            } else {
+                let sp = " "
+                _ = try emit_str(inout out, read sp)
+            }
+            _ = try emit_src(read src, pr.s0, pr.l0, inout out)
+            i = i + 1
+        }
+    }
+    let rp2 = ")"
+    return emit_str(inout out, read rp2)
+}
+
+fn emit_bodies_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Unit, Int) {
+    set_pos(inout st, 0)
+    if peek_tok(read toks, st.pos).kind == 10 {
+        set_pos(inout st, st.pos + 2)
+    }
+    while peek_tok(read toks, st.pos).kind != 0 {
+        if peek_tok(read toks, st.pos).kind == 35 {
+            set_pos(inout st, st.pos + 1)
+        }
+        let k = peek_tok(read toks, st.pos).kind
+        if k == 12 or k == 13 {
+            set_pos(inout st, st.pos + 1)
+        }
+        if peek_tok(read toks, st.pos).kind == 11 {
+            while peek_tok(read toks, st.pos).kind != 50 and peek_tok(read toks, st.pos).kind != 0 {
+                set_pos(inout st, st.pos + 1)
+            }
+            skip_balanced_braces(read toks, inout st)
+        } else if peek_tok(read toks, st.pos).kind == 14 {
+            set_pos(inout st, st.pos + 1)
+            let fnt = eat_tok(read toks, inout st, 1)
+            let fidx = try find_fn_rec(read src, read syms, fnt.start, fnt.len)
+            let fr = try list_get(read syms, fidx)
+            while peek_tok(read toks, st.pos).kind != 50 and peek_tok(read toks, st.pos).kind != 0 {
+                set_pos(inout st, st.pos + 1)
+            }
+            _ = try emit_fn_sig_c(read src, read syms, fr, inout out)
+            let ob = " {\n"
+            _ = try emit_str(inout out, read ob)
+            let vstart = list_len(read syms)
+            st = State { pos: st.pos, tmp_id: st.tmp_id, cur_ret: fr.a, cur_effs: fr.b, scope_depth: 0, var_start: vstart, err_code: st.err_code, err_line: st.err_line, struct_seq: st.struct_seq, fn_seq: st.fn_seq, list_seq: st.list_seq, res_seq: st.res_seq }
+            var pi = 0
+            while pi < fr.d {
+                let pr = try find_param_rec(read syms, fr.c, pi)
+                var is_p = 0
+                if pr.b == 1 or pr.b == 2 {
+                    is_p = 1
+                }
+                var ls = 0
+                if pr.b == 0 and try is_linear_ty(read syms, pr.c) {
+                    ls = 1
+                }
+                _ = try list_push(inout syms, Rec { tag: 7, s0: pr.s0, l0: pr.l0, a: pr.c, b: is_p, c: 0, d: ls })
+                pi = pi + 1
+            }
+            let ret = try parse_block(read src, read toks, inout syms, inout st, inout out)
+            if not ret {
+                _ = try check_unconsumed(read syms, vstart, 0, inout st, fnt.line)
+            }
+            _ = try deactivate_scope(inout syms, vstart, 0)
+            if fr.a == 0 {
+                let r0 = "    return 0;\n"
+                _ = try emit_str(inout out, read r0)
+            }
+            let cb = "}\n\n"
+            _ = try emit_str(inout out, read cb)
+        } else {
+            set_pos(inout st, st.pos + 1)
+        }
+    }
+    let mn = "int main(int argc, char **argv) { g_rain_argc = argc; g_rain_argv = argv; return (int)rain_fn_main(); }\n"
+    return emit_str(inout out, read mn)
+}
+
+fn emit_runtime_core_c(out: inout ByteBuf) -> Result(Unit, Int) {
+    let i1 = "include <stdbool.h>"
+    let i2 = "include <stdint.h>"
+    let i3 = "include <stdio.h>"
+    let i4 = "include <stdlib.h>"
+    let i5 = "include <string.h>"
+    let i6 = "include <limits.h>"
+    _ = try emit_hash_inc(inout out, read i1)
+    _ = try emit_hash_inc(inout out, read i2)
+    _ = try emit_hash_inc(inout out, read i3)
+    _ = try emit_hash_inc(inout out, read i4)
+    _ = try emit_hash_inc(inout out, read i5)
+    _ = try emit_hash_inc(inout out, read i6)
+    let b1 = "\ntypedef struct { uint8_t data[1024]; uint32_t len; } Rain_Bytes;\ntypedef struct { const uint8_t *ptr; uint32_t len; } Rain_Slice;\ntypedef struct { uint8_t *data; uint32_t len; uint32_t cap; } Rain_ByteBuf;\ntypedef struct { int files_h; int env_h; int stdio_h; } Rain_CapCtx;\nstatic Rain_CapCtx g_rain_caps = { 0, 0, 0 };\nstatic int g_rain_argc = 0;\nstatic char **g_rain_argv = NULL;\n\n"
+    return emit_str(inout out, read b1)
+}
+
+fn emit_runtime_helpers_c(out: inout ByteBuf) -> Result(Unit, Int) {
+    let a1 = "static inline int rain_print_int(int64_t x) { printf(\"%lld\\n\", (long long)x); return 0; }\n"
+    let a2 = "static inline RainRes_Int_Int rain_div_checked(int64_t a, int64_t b) { if (b == 0 || (a == INT64_MIN && b == -1)) return (RainRes_Int_Int){ .is_ok = false, .err = 1 }; return (RainRes_Int_Int){ .is_ok = true, .ok = a / b }; }\n"
+    let a3 = "static inline RainRes_Int_Int rain_div_floor(int64_t a, int64_t b) { if (b == 0 || (a == INT64_MIN && b == -1)) return (RainRes_Int_Int){ .is_ok = false, .err = 1 }; int64_t q = a / b; int64_t r = a % b; if (r != 0 && ((r < 0) != (b < 0))) q -= 1; return (RainRes_Int_Int){ .is_ok = true, .ok = q }; }\n"
+    let a4 = "static inline RainRes_Int_Int rain_div_ceil(int64_t a, int64_t b) { if (b == 0 || (a == INT64_MIN && b == -1)) return (RainRes_Int_Int){ .is_ok = false, .err = 1 }; int64_t q = a / b; int64_t r = a % b; if (r != 0 && ((r < 0) == (b < 0))) q += 1; return (RainRes_Int_Int){ .is_ok = true, .ok = q }; }\n"
+    let a5 = "static inline RainRes_Int_Int rain_div_exact(int64_t a, int64_t b) { if (b == 0 || (a == INT64_MIN && b == -1)) return (RainRes_Int_Int){ .is_ok = false, .err = 1 }; if (a % b != 0) return (RainRes_Int_Int){ .is_ok = false, .err = 3 }; return (RainRes_Int_Int){ .is_ok = true, .ok = a / b }; }\n"
+    let a6 = "static inline RainRes_Int_Int rain_add_checked(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_add_overflow(a, b, &r)) return (RainRes_Int_Int){ .is_ok = false, .err = 2 }; return (RainRes_Int_Int){ .is_ok = true, .ok = r }; }\n"
+    let a7 = "static inline RainRes_Int_Int rain_sub_checked(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_sub_overflow(a, b, &r)) return (RainRes_Int_Int){ .is_ok = false, .err = 2 }; return (RainRes_Int_Int){ .is_ok = true, .ok = r }; }\n"
+    let a8 = "static inline RainRes_Int_Int rain_mul_checked(int64_t a, int64_t b) { int64_t r = 0; if (__builtin_mul_overflow(a, b, &r)) return (RainRes_Int_Int){ .is_ok = false, .err = 2 }; return (RainRes_Int_Int){ .is_ok = true, .ok = r }; }\n"
+    let a9 = "static inline int64_t rain_div_unchecked(int64_t a, int64_t b) { return a / b; }\n"
+    _ = try emit_str(inout out, read a1)
+    _ = try emit_str(inout out, read a2)
+    _ = try emit_str(inout out, read a3)
+    _ = try emit_str(inout out, read a4)
+    _ = try emit_str(inout out, read a5)
+    _ = try emit_str(inout out, read a6)
+    _ = try emit_str(inout out, read a7)
+    _ = try emit_str(inout out, read a8)
+    _ = try emit_str(inout out, read a9)
+    let b1 = "static inline Rain_Bytes rain_bytes_lit(const char *s, uint32_t n) { Rain_Bytes b; memset(&b, 0, sizeof(b)); if (n > 1024u) n = 1024u; if (n > 0u) memcpy(b.data, s, n); b.len = n; return b; }\n"
+    let b2 = "static inline int64_t rain_bytes_len(const Rain_Bytes *b) { return (int64_t)b->len; }\n"
+    let b3 = "static inline bool rain_bytes_eq(const Rain_Bytes *a, const Rain_Bytes *b) { return a->len == b->len && (a->len == 0u || memcmp(a->data, b->data, a->len) == 0); }\n"
+    let b4 = "static inline RainRes_Bytes_Int rain_bytes_from_slice(Rain_Slice s) { if (s.len > 1024u) return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 }; Rain_Bytes b; memset(&b, 0, sizeof(b)); if (s.len > 0u) memcpy(b.data, s.ptr, s.len); b.len = s.len; return (RainRes_Bytes_Int){ .is_ok = true, .ok = b }; }\n"
+    let b5 = "static inline int64_t rain_slice_len(Rain_Slice s) { return (int64_t)s.len; }\n"
+    let b6 = "static inline bool rain_slice_eq(Rain_Slice a, Rain_Slice b) { return a.len == b.len && (a.len == 0u || memcmp(a.ptr, b.ptr, a.len) == 0); }\n"
+    let b7 = "static inline bool rain_slice_eq_bytes(Rain_Slice s, const Rain_Bytes *b) { return s.len == b->len && (s.len == 0u || memcmp(s.ptr, b->data, s.len) == 0); }\n"
+    _ = try emit_str(inout out, read b1)
+    _ = try emit_str(inout out, read b2)
+    _ = try emit_str(inout out, read b3)
+    _ = try emit_str(inout out, read b4)
+    _ = try emit_str(inout out, read b5)
+    _ = try emit_str(inout out, read b6)
+    _ = try emit_str(inout out, read b7)
+    let c1 = "static inline RainRes_ByteBuf_Int rain_buf_new(int64_t cap) { if (cap <= 0 || cap > 4194304) return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 1 }; uint8_t *p = (uint8_t *)calloc((size_t)cap, 1u); if (!p) return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 2 }; return (RainRes_ByteBuf_Int){ .is_ok = true, .ok = { .data = p, .len = 0u, .cap = (uint32_t)cap } }; }\n"
+    let c2 = "static inline int rain_buf_free(Rain_ByteBuf b) { free(b.data); return 0; }\n"
+    let c3 = "static inline int64_t rain_buf_len(const Rain_ByteBuf *b) { return (int64_t)b->len; }\n"
+    let c4 = "static inline RainRes_Int_Int rain_buf_byte_at(const Rain_ByteBuf *b, int64_t i) { if (i < 0 || (uint64_t)i >= (uint64_t)b->len) return (RainRes_Int_Int){ .is_ok = false, .err = 1 }; return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)b->data[i] }; }\n"
+    let c5 = "static inline RainRes_Unit_Int rain_buf_push_byte(Rain_ByteBuf *b, int64_t v) { if (v < 0 || v > 255 || b->len >= b->cap) return (RainRes_Unit_Int){ .is_ok = false, .err = 2 }; b->data[b->len++] = (uint8_t)v; return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 }; }\n"
+    let c6 = "static inline RainRes_Unit_Int rain_buf_append_bytes(Rain_ByteBuf *b, const Rain_Bytes *s) { if ((uint64_t)b->len + (uint64_t)s->len > (uint64_t)b->cap) return (RainRes_Unit_Int){ .is_ok = false, .err = 2 }; if (s->len > 0u) memcpy(b->data + b->len, s->data, s->len); b->len += s->len; return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 }; }\n"
+    let c7 = "static inline RainRes_Unit_Int rain_buf_append_slice(Rain_ByteBuf *b, Rain_Slice s) { if ((uint64_t)b->len + (uint64_t)s.len > (uint64_t)b->cap) return (RainRes_Unit_Int){ .is_ok = false, .err = 2 }; if (s.len > 0u) memcpy(b->data + b->len, s.ptr, s.len); b->len += s.len; return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 }; }\n"
+    let c8 = "static inline RainRes_Unit_Int rain_buf_append_int(Rain_ByteBuf *b, int64_t n) { char tmp[32]; int k = snprintf(tmp, sizeof(tmp), \"%lld\", (long long)n); if (k <= 0 || (uint64_t)b->len + (uint64_t)k > (uint64_t)b->cap) return (RainRes_Unit_Int){ .is_ok = false, .err = 2 }; memcpy(b->data + b->len, tmp, (size_t)k); b->len += (uint32_t)k; return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 }; }\n"
+    let c9 = "static inline RainRes_Slice_Int rain_buf_slice(const Rain_ByteBuf *b, int64_t s, int64_t n) { if (s < 0 || n < 0 || (uint64_t)s + (uint64_t)n > (uint64_t)b->len) return (RainRes_Slice_Int){ .is_ok = false, .err = 1 }; return (RainRes_Slice_Int){ .is_ok = true, .ok = { .ptr = b->data + (uint32_t)s, .len = (uint32_t)n } }; }\n"
+    _ = try emit_str(inout out, read c1)
+    _ = try emit_str(inout out, read c2)
+    _ = try emit_str(inout out, read c3)
+    _ = try emit_str(inout out, read c4)
+    _ = try emit_str(inout out, read c5)
+    _ = try emit_str(inout out, read c6)
+    _ = try emit_str(inout out, read c7)
+    _ = try emit_str(inout out, read c8)
+    _ = try emit_str(inout out, read c9)
+    let d1 = "static inline int64_t rain_args_count(void) { return g_rain_caps.env_h == 1 ? (int64_t)g_rain_argc : 0; }\n"
+    let d2 = "static inline RainRes_Bytes_Int rain_args_get(int64_t idx) { if (g_rain_caps.env_h != 1 || idx < 0 || idx >= g_rain_argc) return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 }; const char *s = g_rain_argv[idx]; return (RainRes_Bytes_Int){ .is_ok = true, .ok = rain_bytes_lit(s, (uint32_t)strlen(s)) }; }\n"
+    let d3 = "static inline int64_t rain_stdio_write(const Rain_Bytes *m) { if (g_rain_caps.stdio_h != 1) return -1; fwrite(m->data, 1u, m->len, stdout); putchar('\\n'); return (int64_t)m->len; }\n"
+    let d4 = "static inline RainRes_Int_Int rain_file_write_buf(const Rain_Bytes *path, const Rain_ByteBuf *b) { if (g_rain_caps.files_h != 1) return (RainRes_Int_Int){ .is_ok = false, .err = 9 }; char pbuf[1025]; memcpy(pbuf, path->data, path->len); pbuf[path->len] = 0; FILE *fp = fopen(pbuf, \"wb\"); if (!fp) return (RainRes_Int_Int){ .is_ok = false, .err = 1 }; size_t nw = fwrite(b->data, 1u, b->len, fp); fclose(fp); if (nw != b->len) return (RainRes_Int_Int){ .is_ok = false, .err = 2 }; return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)nw }; }\n"
+    let d5 = "static inline RainRes_ByteBuf_Int rain_file_read_buf(const Rain_Bytes *path, int64_t cap) { RainRes_ByteBuf_Int rb = rain_buf_new(cap); if (!rb.is_ok) return rb; if (g_rain_caps.files_h != 1) { free(rb.ok.data); return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 9 }; } char pbuf[1025]; memcpy(pbuf, path->data, path->len); pbuf[path->len] = 0; FILE *fp = fopen(pbuf, \"rb\"); if (!fp) { free(rb.ok.data); return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 1 }; } rb.ok.len = (uint32_t)fread(rb.ok.data, 1u, rb.ok.cap, fp); fclose(fp); return rb; }\n\n"
+    _ = try emit_str(inout out, read d1)
+    _ = try emit_str(inout out, read d2)
+    _ = try emit_str(inout out, read d3)
+    _ = try emit_str(inout out, read d4)
+    return emit_str(inout out, read d5)
+}
+
+fn emit_list_helper_c(src: read ByteBuf, syms: read List(Rec), et: Int, out: inout ByteBuf) -> Result(Unit, Int) {
+    let f1 = "static inline RainRes_List_"
+    let f2 = "_Int rain_list_new_"
+    let f3 = "(int64_t cap) { if (cap <= 0 || cap > 262144) return (RainRes_List_"
+    let f4 = "_Int){ .is_ok = false, .err = 1 }; "
+    let f5 = " *p = ("
+    let f6 = " *)calloc((size_t)cap, sizeof("
+    let f7 = ")); if (!p) return (RainRes_List_"
+    let f8 = "_Int){ .is_ok = false, .err = 2 }; return (RainRes_List_"
+    let f9 = "_Int){ .is_ok = true, .ok = { .items = p, .len = 0u, .cap = (uint32_t)cap } }; }\n"
+    _ = try emit_str(inout out, read f1)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read f2)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read f3)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read f4)
+    _ = try emit_c_type(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read f5)
+    _ = try emit_c_type(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read f6)
+    _ = try emit_c_type(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read f7)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read f8)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read f9)
+    let g1 = "static inline int rain_list_free_"
+    let g2 = "(Rain_List_"
+    let g3 = " xs) { free(xs.items); return 0; }\nstatic inline int64_t rain_list_len_"
+    let g4 = "(const Rain_List_"
+    let g5 = " *xs) { return (int64_t)xs->len; }\nstatic inline RainRes_Int_Int rain_list_push_"
+    let g6 = "(Rain_List_"
+    let g7 = " *xs, "
+    let g8 = " v) { if (xs->len >= xs->cap) return (RainRes_Int_Int){ .is_ok = false, .err = 2 }; uint32_t idx = xs->len++; xs->items[idx] = v; return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)idx }; }\n"
+    _ = try emit_str(inout out, read g1)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read g2)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read g3)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read g4)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read g5)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read g6)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read g7)
+    _ = try emit_c_type(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read g8)
+    let h1 = "static inline RainRes_"
+    let h2 = "_Int rain_list_get_"
+    let h3 = "(const Rain_List_"
+    let h4 = " *xs, int64_t i) { if (i < 0 || (uint64_t)i >= (uint64_t)xs->len) return (RainRes_"
+    let h5 = "_Int){ .is_ok = false, .err = 1 }; return (RainRes_"
+    let h6 = "_Int){ .is_ok = true, .ok = xs->items[i] }; }\nstatic inline RainRes_Unit_Int rain_list_set_"
+    let h7 = "(Rain_List_"
+    let h8 = " *xs, int64_t i, "
+    let h9 = " v) { if (i < 0 || (uint64_t)i >= (uint64_t)xs->len) return (RainRes_Unit_Int){ .is_ok = false, .err = 1 }; xs->items[i] = v; return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 }; }\n"
+    _ = try emit_str(inout out, read h1)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read h2)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read h3)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read h4)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read h5)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read h6)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read h7)
+    _ = try emit_mangle(read src, read syms, et, inout out)
+    _ = try emit_str(inout out, read h8)
+    _ = try emit_c_type(read src, read syms, et, inout out)
+    return emit_str(inout out, read h9)
+}
+
+fn emit_header_all(src: read ByteBuf, syms: read List(Rec), hdr: inout ByteBuf) -> Result(Unit, Int) {
+    _ = try emit_runtime_core_c(inout hdr)
+    var i = 0
+    while i < list_len(read syms) {
+        let r = try list_get(read syms, i)
+        if r.tag == 1 {
+            let td = "typedef struct {\n"
+            _ = try emit_str(inout hdr, read td)
+            var j = 0
+            while j < list_len(read syms) {
+                let f = try list_get(read syms, j)
+                if f.tag == 2 and f.a == r.b {
+                    let ind = "    "
+                    let sp = " "
+                    let sc = ";\n"
+                    _ = try emit_str(inout hdr, read ind)
+                    _ = try emit_c_type(read src, read syms, f.b, inout hdr)
+                    _ = try emit_str(inout hdr, read sp)
+                    _ = try emit_src(read src, f.s0, f.l0, inout hdr)
+                    _ = try emit_str(inout hdr, read sc)
+                }
+                j = j + 1
+            }
+            let en = "} Rain_"
+            let cl = ";\n\n"
+            _ = try emit_str(inout hdr, read en)
+            _ = try emit_src(read src, r.s0, r.l0, inout hdr)
+            _ = try emit_str(inout hdr, read cl)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < list_len(read syms) {
+        let r = try list_get(read syms, i)
+        if r.tag == 5 {
+            let p0 = "typedef struct { "
+            let p1 = " *items; uint32_t len; uint32_t cap; } Rain_List_"
+            let p2 = ";\n"
+            _ = try emit_str(inout hdr, read p0)
+            _ = try emit_c_type(read src, read syms, r.a, inout hdr)
+            _ = try emit_str(inout hdr, read p1)
+            _ = try emit_mangle(read src, read syms, r.a, inout hdr)
+            _ = try emit_str(inout hdr, read p2)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < list_len(read syms) {
+        let r = try list_get(read syms, i)
+        if r.tag == 6 {
+            let p0 = "typedef struct { bool is_ok; "
+            let p1 = " ok; "
+            let p2 = " err; } "
+            let p3 = ";\n"
+            _ = try emit_str(inout hdr, read p0)
+            _ = try emit_c_type(read src, read syms, r.a, inout hdr)
+            _ = try emit_str(inout hdr, read p1)
+            _ = try emit_c_type(read src, read syms, r.b, inout hdr)
+            _ = try emit_str(inout hdr, read p2)
+            _ = try emit_c_type(read src, read syms, r.c, inout hdr)
+            _ = try emit_str(inout hdr, read p3)
+        }
+        i = i + 1
+    }
+    _ = try emit_runtime_helpers_c(inout hdr)
+    i = 0
+    while i < list_len(read syms) {
+        let r = try list_get(read syms, i)
+        if r.tag == 5 {
+            _ = try emit_list_helper_c(read src, read syms, r.a, inout hdr)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < list_len(read syms) {
+        let r = try list_get(read syms, i)
+        if r.tag == 3 {
+            _ = try emit_fn_sig_c(read src, read syms, r, inout hdr)
+            let sc = ";\n"
+            _ = try emit_str(inout hdr, read sc)
+        }
+        i = i + 1
+    }
+    let nl = "\n"
+    return emit_str(inout hdr, read nl)
+}
+
+fn compile_file(mode_emit: Bool, in_path: read Bytes, out_path: read Bytes) -> Result(Int, Int) with Files, Stdio {
+    with src = try file_read_buf(read in_path, 524288) {
+        with var toks = try list_new(Tok, 32768) {
+            with var syms = try list_new(Rec, 16384) {
+                with var body = try buf_new(1048576) {
+                    with var hdr = try buf_new(1048576) {
+                        var st = State { pos: 0, tmp_id: 0, cur_ret: 1, cur_effs: 0, scope_depth: 0, var_start: 0, err_code: 0, err_line: 0, struct_seq: 0, fn_seq: 0, list_seq: 0, res_seq: 0 }
+                        _ = try intern_res_ty(inout syms, inout st, 1, 1)
+                        _ = try intern_res_ty(inout syms, inout st, 0, 1)
+                        _ = try intern_res_ty(inout syms, inout st, 5, 1)
+                        _ = try intern_res_ty(inout syms, inout st, 3, 1)
+                        _ = try intern_res_ty(inout syms, inout st, 4, 1)
+                        let lr = lex_all(read src, inout toks, inout st)
+                        if is_ok(lr) and st.err_code == 0 {
+                            _ = try scan_structs_pass(read toks, inout syms, inout st)
+                        }
+                        if st.err_code == 0 {
+                            _ = try scan_decls_pass(read src, read toks, inout syms, inout st)
+                        }
+                        if st.err_code == 0 {
+                            _ = try emit_bodies_pass(read src, read toks, inout syms, inout st, inout body)
+                        }
+                        if st.err_code != 0 {
+                            let j_pre = "{\"ok\":false,\"code\":\"R"
+                            let j_mid = "\",\"line\":"
+                            let j_end = "}"
+                            with var jb = try buf_new(256) {
+                                _ = try buf_append_bytes(inout jb, read j_pre)
+                                if st.err_code < 10 {
+                                    let z2 = "00"
+                                    _ = try buf_append_bytes(inout jb, read z2)
+                                }
+                                _ = try buf_append_int(inout jb, st.err_code)
+                                _ = try buf_append_bytes(inout jb, read j_mid)
+                                _ = try buf_append_int(inout jb, st.err_line)
+                                _ = try buf_append_bytes(inout jb, read j_end)
+                                let jsl = try buf_slice(read jb, 0, buf_len(read jb))
+                                let jby = try bytes_from_slice(jsl)
+                                _ = stdio_write(read jby)
+                            } close buf_free(take jb)
+                            return ok(1)
+                        }
+                        if mode_emit {
+                            _ = try emit_header_all(read src, read syms, inout hdr)
+                            let bsl = try buf_slice(read body, 0, buf_len(read body))
+                            _ = try buf_append_slice(inout hdr, bsl)
+                            _ = try file_write_buf(read out_path, read hdr)
+                        } else {
+                            let ok_j = "{\"ok\":true,\"stage\":1}"
+                            _ = stdio_write(read ok_j)
+                        }
+                        return ok(0)
+                    } close buf_free(take hdr)
+                } close buf_free(take body)
+            } close list_free(take syms)
+        } close list_free(take toks)
+    } close buf_free(take src)
+}
+
+fn main() -> Int {
+    var rc = 2
+    handle Env with OsEnv {
+        handle Files with OsFiles {
+            handle Stdio with OsStdio {
+                let argc = args_count()
+                if argc >= 3 {
+                    let cmd = unwrap_or(args_get(1), "")
+                    let in_p = unwrap_or(args_get(2), "")
+                    let c_emit = "emit"
+                    let c_chk = "check"
+                    if bytes_eq(read cmd, read c_emit) and argc >= 4 {
+                        let out_p = unwrap_or(args_get(3), "")
+                        rc = unwrap_or(compile_file(true, read in_p, read out_p), 1)
+                    } else if bytes_eq(read cmd, read c_chk) {
+                        let empty = ""
+                        rc = unwrap_or(compile_file(false, read in_p, read empty), 1)
+                    }
+                }
+            }
+        }
+    }
+    return rc
+}

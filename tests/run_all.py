@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import pathlib
@@ -125,6 +126,7 @@ def audit_zero_comments() -> None:
         REPO_ROOT / "grammar",
         REPO_ROOT / "formal",
         REPO_ROOT / "examples",
+        REPO_ROOT / "stage1",
         REPO_ROOT / "tests",
     ]
     violations: List[str] = []
@@ -159,7 +161,7 @@ def audit_zero_comments() -> None:
                 violations.append(f"{rel}: comment token at line(s) {sorted(set(lines))}")
     if violations:
         raise AssertionError("Zero-comment audit failed:\n" + "\n".join(violations))
-    print("PASS [zero-comment audit] 0 comments across src/ tools/ grammar/ formal/ examples/ tests/")
+    print("PASS [zero-comment audit] 0 comments across src/ tools/ grammar/ formal/ examples/ stage1/ tests/")
 
 
 def check_examples(cache_dir: pathlib.Path) -> None:
@@ -888,6 +890,82 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
     print(f"PASS [M4.3 agent tooling] rain format ({len(all_examples)} examples idempotent), rain diff, rain mcp (4 live JSON-RPC tools)")
 
 
+def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir)}
+    cc = "/usr/bin/clang" if (sys.platform == "darwin" and pathlib.Path("/usr/bin/clang").is_file()) else "clang"
+    with tempfile.TemporaryDirectory(prefix="rain-stage1-boot-") as tmpd:
+        td = pathlib.Path(tmpd)
+        s1_bin = td / "rainc1_stage1"
+        b1 = run_cmd([sys.executable, str(RAIN_CLI), "build", "--sanitize", "stage1/rainc1.rain", "-o", str(s1_bin)], env=env)
+        if b1.returncode != 0:
+            raise AssertionError(f"Stage-0 failed to build stage1/rainc1.rain:\n{b1.stdout}\n{b1.stderr}")
+
+        for rel, want in [
+            ("examples/fibonacci.rain", ["55", "55", "832040"]),
+            ("examples/panic_free_math.rain", ["47", "1", "2", "-4", "4", "4", "3"]),
+            ("examples/linear_ledger.rain", ["300", "3", "700", "800", "1", "700", "101", "70", "202", "1"]),
+        ]:
+            c_out = td / (pathlib.Path(rel).stem + ".c")
+            b_out = td / pathlib.Path(rel).stem
+            er = run_cmd([str(s1_bin), "emit", rel, str(c_out)], env=env)
+            if er.returncode != 0:
+                raise AssertionError(f"Stage-1 emit failed on {rel}: {er.stdout} {er.stderr}")
+            cr = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=address,undefined", str(c_out), "-o", str(b_out)], text=True, capture_output=True)
+            if cr.returncode != 0:
+                raise AssertionError(f"clang failed on Stage-1 C for {rel}: {cr.stderr}")
+            rr = subprocess.run([str(b_out)], text=True, capture_output=True, timeout=15)
+            got = [ln.strip() for ln in rr.stdout.strip().splitlines() if ln.strip()]
+            if rr.returncode != 0 or got != want:
+                raise AssertionError(f"Stage-1 compiled {rel} mismatch: rc={rr.returncode} got={got} want={want}")
+
+        neg_cases = [
+            ("neg_comment", "module T\n// nope\nfn main() -> Int { return 0 }\n", "R001"),
+            ("neg_div", "module T\nfn bad(a: Int, b: Int) -> Int { return a / b }\nfn main() -> Int { return 0 }\n", "R501"),
+            ("neg_leak", "module T\nlinear struct Tx { amt: Int }\nfn bad() -> Int { let t = Tx { amt: 1 }\n return 0 }\nfn main() -> Int { return 0 }\n", "R201"),
+            ("neg_branch", "module T\nlinear struct Tx { amt: Int }\nfn drop_tx(t: take Tx) -> Unit { let Tx { amt: _ } = t }\nfn bad(f: Bool) -> Int { let t = Tx { amt: 1 }\n if f { drop_tx(take t) }\n return 0 }\nfn main() -> Int { return 0 }\n", "R203"),
+            ("neg_ret_type", "module T\nfn bad() -> Int { return true }\nfn main() -> Int { return 0 }\n", "R303"),
+        ]
+        for cname, code, want_code in neg_cases:
+            np = td / f"{cname}.rain"
+            np.write_text(code)
+            nr = run_cmd([str(s1_bin), "check", str(np)], env=env)
+            payload = json.loads(nr.stdout.strip())
+            if nr.returncode == 0 or payload.get("ok") or payload.get("code") != want_code:
+                raise AssertionError(f"Stage-1 negative case {cname} expected {want_code}, got rc={nr.returncode} payload={payload}")
+
+        s2_c = td / "stage2.c"
+        s2_bin = td / "rainc1_stage2"
+        s3_c = td / "stage3.c"
+        e2 = run_cmd([str(s1_bin), "emit", "stage1/rainc1.rain", str(s2_c)], env=env)
+        if e2.returncode != 0:
+            raise AssertionError(f"Stage-1 self-compile failed: {e2.stdout} {e2.stderr}")
+        c2 = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=address,undefined", str(s2_c), "-o", str(s2_bin)], text=True, capture_output=True)
+        if c2.returncode != 0:
+            raise AssertionError(f"clang failed on Stage-2 C: {c2.stderr}")
+        e3 = run_cmd([str(s2_bin), "emit", "stage1/rainc1.rain", str(s3_c)], env=env)
+        if e3.returncode != 0:
+            raise AssertionError(f"Stage-2 self-compile failed: {e3.stdout} {e3.stderr}")
+        h2 = hashlib.sha256(s2_c.read_bytes()).hexdigest()
+        h3 = hashlib.sha256(s3_c.read_bytes()).hexdigest()
+        if h2 != h3:
+            raise AssertionError(f"Stage-2 vs Stage-3 fixed-point SHA-256 mismatch: {h2} != {h3}")
+
+        ll2_c = td / "ll2.c"
+        ll2_bin = td / "ll2"
+        if run_cmd([str(s2_bin), "emit", "examples/linear_ledger.rain", str(ll2_c)], env=env).returncode != 0:
+            raise AssertionError("Stage-2 failed to compile examples/linear_ledger.rain")
+        if subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=address,undefined", str(ll2_c), "-o", str(ll2_bin)], text=True, capture_output=True).returncode != 0:
+            raise AssertionError("clang failed on Stage-2 linear_ledger.c")
+        ll2_r = subprocess.run([str(ll2_bin)], text=True, capture_output=True, timeout=15)
+        if ll2_r.returncode != 0 or [ln.strip() for ln in ll2_r.stdout.strip().splitlines()] != ["300", "3", "700", "800", "1", "700", "101", "70", "202", "1"]:
+            raise AssertionError(f"Stage-2 compiled linear_ledger mismatch: {ll2_r.stdout!r}")
+
+        fmt_chk = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", "stage1/rainc1.rain"], env=env)
+        if fmt_chk.returncode != 0:
+            raise AssertionError("stage1/rainc1.rain is not canonically formatted")
+    print(f"PASS [M5.2 Stage-1 self-hosting] Stage-1/Stage-2 parity + 5 negative checks + Stage-2==Stage-3 fixed point (sha256={h2[:16]}...)")
+
+
 def check_lru_cache_eviction() -> None:
     lru_dir = pathlib.Path(tempfile.mkdtemp(prefix="rain-lru-test-"))
     try:
@@ -976,6 +1054,7 @@ def main() -> int:
         check_multi_module_and_tests(cache_dir)
         check_ffi_security_gates(cache_dir)
         check_agent_tooling(cache_dir)
+        check_stage1_self_hosting(cache_dir)
         check_boc_multithread_tsan(cache_dir)
     finally:
         shutil.rmtree(cache_dir, ignore_errors=True)
@@ -989,7 +1068,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1, PHASE 2, PHASE 3 & PHASE 4 CHECKS PASSED")
+    print("\nALL PHASE 1, PHASE 2, PHASE 3, PHASE 4 & PHASE 5 CHECKS PASSED")
     return 0
 
 

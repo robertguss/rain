@@ -650,6 +650,14 @@ static void check_stmt_unpack(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     }
 }
 
+static Env *env_clone(Checker *ck, const Env *src) {
+    assert(ck != NULL);
+    assert(src != NULL);
+    Env *copy = (Env *)arena_alloc(ck->arena, sizeof(Env));
+    *copy = *src;
+    return copy;
+}
+
 static bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                           uint32_t effs, uint32_t scope_depth) {
     TypeRef *ct = check_expr(ck, st->u.if_st.cond, env, ret_ty, effs, MODE_READ);
@@ -657,32 +665,32 @@ static bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         diag_add(ck->dl, "R304", st->line, st->col, "if condition must be Bool",
                  "use a boolean expression");
     }
-    Env tenv = *env;
-    Env eenv = *env;
+    Env *tenv = env_clone(ck, env);
+    Env *eenv = env_clone(ck, env);
     bool tret = check_block(ck, st->u.if_st.then_stmts, st->u.if_st.then_count,
-                            &tenv, ret_ty, effs, scope_depth + 1u);
+                            tenv, ret_ty, effs, scope_depth + 1u);
     if (!tret) {
-        check_unconsumed_from(ck, &tenv, env->count, st->line, "if block exit");
+        check_unconsumed_from(ck, tenv, env->count, st->line, "if block exit");
     }
     bool eret = st->u.if_st.else_count > 0u
         ? check_block(ck, st->u.if_st.else_stmts, st->u.if_st.else_count,
-                      &eenv, ret_ty, effs, scope_depth + 1u)
+                      eenv, ret_ty, effs, scope_depth + 1u)
         : false;
     if (!eret && st->u.if_st.else_count > 0u) {
-        check_unconsumed_from(ck, &eenv, env->count, st->line, "else block exit");
+        check_unconsumed_from(ck, eenv, env->count, st->line, "else block exit");
     }
     for (uint32_t k = 0u; k < env->count; k++) {
         if (!tret && !eret) {
-            if (env->items[k].is_linear && tenv.items[k].moved != eenv.items[k].moved) {
+            if (env->items[k].is_linear && tenv->items[k].moved != eenv->items[k].moved) {
                 diag_add(ck->dl, "R203", st->line, st->col,
                          "linear value consumed inconsistently across if/else",
                          "consume the linear value in both branches or neither");
             }
-            env->items[k].moved = tenv.items[k].moved || eenv.items[k].moved;
+            env->items[k].moved = tenv->items[k].moved || eenv->items[k].moved;
         } else if (tret && !eret) {
-            env->items[k] = eenv.items[k];
+            env->items[k] = eenv->items[k];
         } else if (eret && !tret) {
-            env->items[k] = tenv.items[k];
+            env->items[k] = tenv->items[k];
         }
     }
     return tret && eret;
@@ -729,23 +737,23 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                      "add required effect(s) to caller or wrap in 'handle'");
         }
     }
-    Env ienv = *env;
-    uint32_t res_index = ienv.count;
-    VarBind b = make_local_bind(ck->prog, &ienv, st->u.with_st.name, t,
+    Env *ienv = env_clone(ck, env);
+    uint32_t res_index = ienv->count;
+    VarBind b = make_local_bind(ck->prog, ienv, st->u.with_st.name, t,
                                 st->u.with_st.is_mut, true, scope_depth + 1u);
-    env_push(ck, &ienv, b, st->line);
+    env_push(ck, ienv, b, st->line);
     bool bret = check_block(ck, st->u.with_st.body, st->u.with_st.body_count,
-                            &ienv, ret_ty, effs, scope_depth + 1u);
-    if (!bret && res_index + 1u <= ienv.count) {
-        check_unconsumed_from(ck, &ienv, res_index + 1u, st->line, "with block exit");
+                            ienv, ret_ty, effs, scope_depth + 1u);
+    if (!bret && res_index + 1u <= ienv->count) {
+        check_unconsumed_from(ck, ienv, res_index + 1u, st->line, "with block exit");
     }
-    if (res_index < ienv.count && ienv.items[res_index].moved) {
+    if (res_index < ienv->count && ienv->items[res_index].moved) {
         diag_add(ck->dl, "R205", st->line, st->col,
                  "with-managed resource was already consumed inside block",
                  "let the close clause consume the resource automatically");
     }
     for (uint32_t k = 0u; k < env->count; k++) {
-        env->items[k] = ienv.items[k];
+        env->items[k] = ienv->items[k];
     }
     return bret;
 }
@@ -754,7 +762,7 @@ static void check_stmt_when(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                             uint32_t effs, uint32_t scope_depth) {
     assert(st->u.when_st.cown_count > 0u);
     assert(st->u.when_st.cown_count <= RAIN_WHEN_COWN_MAX);
-    Env wenv = *env;
+    Env *wenv = env_clone(ck, env);
     for (uint32_t i = 0u; i < st->u.when_st.cown_count; i++) {
         const char *cname = st->u.when_st.cowns[i];
         for (uint32_t j = 0u; j < i; j++) {
@@ -785,20 +793,20 @@ static void check_stmt_when(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         }
         TypeRef *elem_ty = cb->type_ref->arg0;
         st->u.when_st.elem_types[i] = elem_ty;
-        VarBind unwrapped = make_local_bind(ck->prog, &wenv, cname, elem_ty, true, false,
+        VarBind unwrapped = make_local_bind(ck->prog, wenv, cname, elem_ty, true, false,
                                             scope_depth + 1u);
-        env_push(ck, &wenv, unwrapped, st->line);
+        env_push(ck, wenv, unwrapped, st->line);
     }
     uint32_t prev_depth = ck->when_depth;
     uint32_t prev_min = ck->when_min_scope;
     ck->when_depth += 1u;
     ck->when_min_scope = scope_depth + 1u;
     bool wret = check_block(ck, st->u.when_st.body, st->u.when_st.body_count,
-                            &wenv, ret_ty, effs, scope_depth + 1u);
+                            wenv, ret_ty, effs, scope_depth + 1u);
     ck->when_depth = prev_depth;
     ck->when_min_scope = prev_min;
     if (!wret) {
-        check_unconsumed_from(ck, &wenv, env->count, st->line, "when block exit");
+        check_unconsumed_from(ck, wenv, env->count, st->line, "when block exit");
     }
 }
 
@@ -847,8 +855,8 @@ static void check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     check_scope_sibling_races(ck, st);
     for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
         SpawnBlock *sb = &st->u.scope_st.spawns[s];
-        Env senv = *env;
-        uint32_t base_count = senv.count;
+        Env *senv = env_clone(ck, env);
+        uint32_t base_count = senv->count;
         for (uint32_t c = 0u; c < sb->capture_count; c++) {
             SpawnCapture *cap = &sb->captures[c];
             VarBind *ob = env_find(env, cap->name);
@@ -874,22 +882,22 @@ static void check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                 check_owner_lock(ck, env, ob->name, false, false, cap->line, 1u);
             }
             cap->resolved_type = ob->type_ref;
-            VarBind nb = make_local_bind(ck->prog, &senv, cap->name, ob->type_ref,
+            VarBind nb = make_local_bind(ck->prog, senv, cap->name, ob->type_ref,
                                          cap->is_mut, false, scope_depth + 1u);
             nb.is_param = true;
             nb.param_mode = cap->is_mut ? MODE_INOUT : MODE_READ;
-            env_push(ck, &senv, nb, cap->line);
+            env_push(ck, senv, nb, cap->line);
         }
         uint32_t prev_sd = ck->spawn_depth;
         uint32_t prev_sm = ck->spawn_min_scope;
         ck->spawn_depth += 1u;
         ck->spawn_min_scope = scope_depth + 1u;
-        bool sret = check_block(ck, sb->body, sb->body_count, &senv,
+        bool sret = check_block(ck, sb->body, sb->body_count, senv,
                                 ret_ty, effs, scope_depth + 1u);
         ck->spawn_depth = prev_sd;
         ck->spawn_min_scope = prev_sm;
-        if (!sret && base_count + sb->capture_count <= senv.count) {
-            check_unconsumed_from(ck, &senv, base_count + sb->capture_count,
+        if (!sret && base_count + sb->capture_count <= senv->count) {
+            check_unconsumed_from(ck, senv, base_count + sb->capture_count,
                                   sb->line, "spawn block exit");
         }
     }
@@ -917,14 +925,14 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
             diag_add(ck->dl, "R304", st->line, st->col, "while condition must be Bool",
                      "use a boolean expression");
         }
-        Env lenv = *env;
+        Env *lenv = env_clone(ck, env);
         bool lret = check_block(ck, st->u.while_st.body, st->u.while_st.body_count,
-                                &lenv, ret_ty, effs, scope_depth + 1u);
+                                lenv, ret_ty, effs, scope_depth + 1u);
         if (!lret) {
-            check_unconsumed_from(ck, &lenv, env->count, st->line, "while block exit");
+            check_unconsumed_from(ck, lenv, env->count, st->line, "while block exit");
         }
         for (uint32_t k = 0u; k < env->count; k++) {
-            if (!env->items[k].moved && lenv.items[k].moved && !env->items[k].is_free) {
+            if (!env->items[k].moved && lenv->items[k].moved && !env->items[k].is_free) {
                 diag_add(ck->dl, "R208", st->line, st->col,
                          "cannot move outer non-Free variable inside while loop",
                          "borrow with 'read'/'inout' inside loops");
@@ -933,14 +941,14 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         return false;
     }
     uint32_t added = effect_bit_by_name(st->u.handle_st.effect);
-    Env henv = *env;
+    Env *henv = env_clone(ck, env);
     bool hret = check_block(ck, st->u.handle_st.body, st->u.handle_st.body_count,
-                            &henv, ret_ty, effs | added, scope_depth + 1u);
+                            henv, ret_ty, effs | added, scope_depth + 1u);
     if (!hret) {
-        check_unconsumed_from(ck, &henv, env->count, st->line, "handle block exit");
+        check_unconsumed_from(ck, henv, env->count, st->line, "handle block exit");
     }
     for (uint32_t k = 0u; k < env->count; k++) {
-        env->items[k] = henv.items[k];
+        env->items[k] = henv->items[k];
     }
     return hret;
 }
