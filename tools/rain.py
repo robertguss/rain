@@ -12,9 +12,11 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_FILES = [
     REPO_ROOT / "src" / "rainc.h",
     REPO_ROOT / "src" / "base.c",
+    REPO_ROOT / "src" / "region.c",
     REPO_ROOT / "src" / "lex.c",
     REPO_ROOT / "src" / "parse.c",
     REPO_ROOT / "src" / "check.c",
+    REPO_ROOT / "src" / "emit_rt.c",
     REPO_ROOT / "src" / "emit_c.c",
     REPO_ROOT / "src" / "main.c",
 ]
@@ -98,12 +100,18 @@ def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
     return bin_path
 
 
-def build_rain_file(rainc: pathlib.Path, root: pathlib.Path, src_path: pathlib.Path, release: bool) -> pathlib.Path:
+def build_rain_file(
+    rainc: pathlib.Path,
+    root: pathlib.Path,
+    src_path: pathlib.Path,
+    release: bool,
+    sanitize: bool = False,
+) -> pathlib.Path:
     bins_dir = root / "bins"
     bins_dir.mkdir(parents=True, exist_ok=True)
-    opt = "-O3" if release else "-O0"
+    opt = "-O3" if release else ("-O1" if sanitize else "-O0")
     src_bytes = src_path.read_bytes()
-    key = hash_parts([rainc.name.encode(), opt.encode(), src_bytes])
+    key = hash_parts([rainc.name.encode(), opt.encode(), b"san" if sanitize else b"std", src_bytes])
     bin_path = bins_dir / key[:24]
     if not bin_path.is_file():
         c_tmp = bins_dir / f"{key[:24]}.{os.getpid()}.c"
@@ -115,7 +123,7 @@ def build_rain_file(rainc: pathlib.Path, root: pathlib.Path, src_path: pathlib.P
             sys.stderr.write(eres.stderr)
             sys.stdout.write(eres.stdout)
             raise SystemExit(eres.returncode)
-        extra = ["-flto=thin"] if release else []
+        extra = ["-flto=thin"] if release else (["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sanitize else [])
         cres = subprocess.run(
             [find_cc(), "-std=c17", "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-unused-variable", "-Werror", opt]
             + extra
@@ -164,7 +172,7 @@ def main() -> int:
     if cmd == "build":
         if not files:
             return 2
-        b = build_rain_file(rainc, root, pathlib.Path(files[0]), release=release)
+        b = build_rain_file(rainc, root, pathlib.Path(files[0]), release=release, sanitize=sanitize)
         if out_path:
             shutil.copy2(b, out_path)
             print(f"BUILT {out_path}")
@@ -174,7 +182,7 @@ def main() -> int:
     if cmd == "run":
         if not files:
             return 2
-        b = build_rain_file(rainc, root, pathlib.Path(files[0]), release=release)
+        b = build_rain_file(rainc, root, pathlib.Path(files[0]), release=release, sanitize=sanitize)
         return subprocess.run([str(b)]).returncode
     print(f"unknown subcommand '{cmd}'", file=sys.stderr)
     return 2

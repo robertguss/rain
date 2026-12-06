@@ -1,0 +1,46 @@
+module HttpSlice
+
+struct RequestView[r] {
+    method: Slice(r),
+    path: Slice(r)
+}
+
+fn parse_request[r](buf: read[r] Bytes) -> Result(RequestView(r), Int) {
+    let m = try bytes_slice(read buf, 0, 3)
+    let p = try bytes_slice(read buf, 4, 7)
+    return ok(RequestView { method: m, path: p })
+}
+
+fn route_health[r](req: RequestView(r)) -> Result(Int, Int) {
+    let want_m = "GET"
+    let want_p = "/health"
+    let gm = try bytes_slice(read want_m, 0, 3)
+    let gp = try bytes_slice(read want_p, 0, 7)
+    if slice_eq(req.method, gm) and slice_eq(req.path, gp) {
+        return ok(200)
+    }
+    return ok(404)
+}
+
+fn inspect_buffer(raw: read Bytes) -> Result(Int, Int) {
+    let view = try parse_request(read raw)
+    slice_print(view.method)
+    slice_print(view.path)
+    let code = try route_health(view)
+    print_int(code)
+    let first_byte = try slice_byte_at(view.method, 0)
+    print_int(first_byte)
+    let bad = bytes_slice(read raw, 99, 4)
+    print_int(unwrap_err_or(bad, 0))
+    return ok(code)
+}
+
+fn main() -> Int {
+    var raw = "GET /health HTTP/1.1"
+    _ = bytes_push_byte(inout raw, 33)
+    let status = inspect_buffer(read raw)
+    print_int(unwrap_or(status, -1))
+    _ = bytes_push_byte(inout raw, 33)
+    print_int(bytes_len(read raw))
+    return 0
+}

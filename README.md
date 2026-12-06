@@ -2,15 +2,16 @@
 
 **An agent-first, formally verified native systems programming language — designed, spiked, and built in the open from day one.**
 
-> **Status: Phase 1 Complete — Ready for Phase 2.**
-> Phase 0's four empirical spikes are complete ([`spikes/`](spikes/README.md)), and Phase 1's Bison LR(1) grammar, hardened Lean 4 formal core, and native Stage-0 C17 compiler slice are live and verified by [`tests/run_all.py`](tests/run_all.py).
+> **Status: Phase 2 Active (M2.0 & M2.1 Complete).**
+> Phase 0's four empirical spikes ([`spikes/`](spikes/README.md)), Phase 1's foundation, M2.0's Rain TigerStyle compiler hygiene ([`docs/STYLE.md`](docs/STYLE.md)), and M2.1's call-site-inferred lexical regions (`Bytes`, `Slice(r)`, `Arena(T)`, `Handle(T, r)`, explicit division) are live and verified by [`tests/run_all.py`](tests/run_all.py).
 
 ## Quickstart & Verification
 
 ```bash
 python3 tests/run_all.py
-python3 tools/rain.py run examples/linear_ledger.rain
-python3 tools/rain.py run --release examples/fibonacci.rain
+python3 tools/rain.py run examples/http_slice.rain
+python3 tools/rain.py run examples/arena_graph.rain
+python3 tools/rain.py run --release examples/linear_ledger.rain
 python3 tools/rain.py check --json examples/panic_free_math.rain
 ```
 
@@ -39,6 +40,6 @@ All build artifacts live exclusively in `~/.cache/rain` (or `$RAIN_CACHE_DIR`) u
 - **[`grammar/`](grammar/)** — GNU Bison 3.8+ IELR(1) conflict-free grammar and acceptance/rejection fixtures (Phase 1 M1.1).
 - **[`formal/`](formal/)** — Hardened Lean 4 core soundness proofs and `KernelCheck` anti-cheating audit (Phase 1 M1.2).
 - **[`src/`](src/)** + **[`tools/rain.py`](tools/rain.py)** — Zero-dependency C17 Stage-0 `rainc` compiler + global LRU cache CLI driver (Phase 1 M1.3).
-- **[`examples/`](examples/)** — Native runnable Rain programs (`fibonacci.rain`, `linear_ledger.rain`, `panic_free_math.rain`).
-- **[`tests/run_all.py`](tests/run_all.py)** — End-to-end verification suite (grammar, Lean + tamper checks, ASan/UBSan `rainc`, native dev/release execution, 24 safety/JSON cases, LRU eviction, zero-comment & zero-bloat audits).
+- **[`examples/`](examples/)** — Native runnable Rain programs (`fibonacci.rain`, `linear_ledger.rain`, `panic_free_math.rain`, `http_slice.rain`, `arena_graph.rain`).
+- **[`tests/run_all.py`](tests/run_all.py)** — End-to-end verification suite (grammar, Lean + tamper checks, ASan/UBSan `rainc` + native binaries, dev/ThinLTO release execution, 40 safety/JSON cases, LRU eviction, Rain TigerStyle lint, zero-comment & zero-bloat audits).
 - **[`AGENTS.md`](AGENTS.md)** — Working rules and verification bar for AI agents contributing to Rain.

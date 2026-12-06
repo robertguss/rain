@@ -220,6 +220,19 @@ static Expr *parse_primary(Parser *p, bool allow_slit) {
         expr->u.int_value = tok.int_value;
         return expr;
     }
+    if (tok.kind == TK_STR) {
+        (void)advance_tok(p);
+        expr->kind = EX_STR;
+        expr->u.str_lit.bytes = tok.start;
+        expr->u.str_lit.length = tok.length;
+        return expr;
+    }
+    if (tok.kind == TK_UPPER) {
+        (void)advance_tok(p);
+        expr->kind = EX_TYPE_ARG;
+        copy_ident(expr->u.type_arg_name, tok);
+        return expr;
+    }
     if (tok.kind == TK_TRUE || tok.kind == TK_FALSE) {
         (void)advance_tok(p);
         expr->kind = EX_BOOL;
@@ -572,6 +585,28 @@ static uint32_t effect_bit(const char *name) {
     return 0u;
 }
 
+static uint32_t parse_opt_region_params(Parser *p,
+                                        char out[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX]) {
+    assert(p != NULL);
+    uint32_t count = 0u;
+    if (!match_tok(p, TK_LBRACKET)) {
+        return 0u;
+    }
+    do {
+        if (count >= RAIN_REGION_PARAM_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "too many region parameters", "reduce region parameter count");
+            p->failed = true;
+            break;
+        }
+        Token reg_tok = expect_tok(p, TK_LOWER, "region parameter");
+        copy_ident(out[count], reg_tok);
+        count += 1u;
+    } while (match_tok(p, TK_COMMA) && !p->failed);
+    (void)expect_tok(p, TK_RBRACKET, "']'");
+    return count;
+}
+
 static StructDef parse_struct_decl(Parser *p) {
     StructDef sd;
     memset(&sd, 0, sizeof(sd));
@@ -582,6 +617,7 @@ static StructDef parse_struct_decl(Parser *p) {
     Token sn = expect_tok(p, TK_UPPER, "struct name");
     copy_ident(sd.name, sn);
     sd.line = sn.line;
+    sd.region_param_count = parse_opt_region_params(p, sd.region_params);
     (void)expect_tok(p, TK_LBRACE, "'{'");
     FieldDef buf[RAIN_FIELD_COUNT_MAX];
     uint32_t count = 0u;
@@ -625,10 +661,22 @@ static ParamDef *parse_fn_params(Parser *p, uint32_t *out_count) {
         Token pn = expect_tok(p, TK_LOWER, "param name");
         (void)expect_tok(p, TK_COLON, "':'");
         ParamMode pm = MODE_TAKE;
-        if (match_tok(p, TK_READ)) { pm = MODE_READ; }
-        else if (match_tok(p, TK_INOUT)) { pm = MODE_INOUT; }
-        else { (void)match_tok(p, TK_TAKE); }
         memset(&buf[count], 0, sizeof(ParamDef));
+        if (match_tok(p, TK_READ)) {
+            pm = MODE_READ;
+            if (match_tok(p, TK_LBRACKET)) {
+                copy_ident(buf[count].mode_region, expect_tok(p, TK_LOWER, "region name"));
+                (void)expect_tok(p, TK_RBRACKET, "']'");
+            }
+        } else if (match_tok(p, TK_INOUT)) {
+            pm = MODE_INOUT;
+            if (match_tok(p, TK_LBRACKET)) {
+                copy_ident(buf[count].mode_region, expect_tok(p, TK_LOWER, "region name"));
+                (void)expect_tok(p, TK_RBRACKET, "']'");
+            }
+        } else {
+            (void)match_tok(p, TK_TAKE);
+        }
         copy_ident(buf[count].name, pn);
         buf[count].mode = pm;
         buf[count].type_ref = parse_type(p);
@@ -655,6 +703,7 @@ static FnDef parse_fn_decl(Parser *p) {
     Token fn_tok = expect_tok(p, TK_LOWER, "function name");
     copy_ident(fd.name, fn_tok);
     fd.line = fn_tok.line;
+    fd.region_param_count = parse_opt_region_params(p, fd.region_params);
     (void)expect_tok(p, TK_LPAREN, "'('");
     fd.params = parse_fn_params(p, &fd.param_count);
     (void)expect_tok(p, TK_RPAREN, "')'");

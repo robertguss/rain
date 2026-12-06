@@ -30,7 +30,7 @@ Execution proceeds in order, one verified slice at a time. No phase advances unt
 ## Phase 2 — Full Ownership, Arenas, `Slice(r)`, Checked Math & Multi-Module Cache *(Active)*
 - [x] **M2.0 — Rain TigerStyle Hygiene (`docs/STYLE.md` + `src/` refactor):**
   - Lock Rain TigerStyle (`<= 70`-line functions, `<= 100`-column lines, upfront `RainArena` bump allocation, bounded recursion `RAIN_MAX_AST_DEPTH`, paired assertions + `_Static_assert`, explicit widths, zero code comments) and enforce automatically in `tests/run_all.py`.
-- [ ] **M2.1 — Inferred Regions, `Bytes`/`Slice(r)`, `Arena(T)`/`Handle(T, r)` & Explicit Math:**
+- [x] **M2.1 — Inferred Regions, `Bytes`/`Slice(r)`, `Arena(T)`/`Handle(T, r)` & Explicit Math:**
   - Call-site-inferred lexical regions (`[r]`, `read[r]`, `inout[r]`), interior pointer views (`Bytes`, `Slice(r)`, region-parameterized structs `struct View[r]`) blocking owner mutation/move while live, and arena handles (`Arena(T)`, `Handle(T, r)`) permitting `inout` arena mutation while statically blocking `take`, escape, and cross-arena `R109` misuse.
   - Native C17 runtime lowering for `Bytes`, `Slice(r)`, `Arena(T)` (bounded bump/slab with generation safety), `Handle(T, r)`, plus explicit division intent (`div_floor`, `div_ceil`, `div_exact`).
 - [ ] **M2.2 — Multi-Module Compilation, Interface-Hash Cache Cutoff & Inline Tests:**

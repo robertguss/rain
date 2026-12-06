@@ -8,25 +8,9 @@ typedef struct {
     uint32_t tmp_id;
     const FnDef *cur_fn;
     char managed_vars[RAIN_MANAGED_COUNT_MAX][RAIN_IDENT_LEN_MAX];
-    char managed_closers[RAIN_MANAGED_COUNT_MAX][RAIN_IDENT_LEN_MAX];
+    char managed_closers[RAIN_MANAGED_COUNT_MAX][128];
     uint32_t managed_count;
 } Emitter;
-
-static void c_type_name(const TypeRef *ty, char buf[128]) {
-    assert(ty != NULL);
-    assert(buf != NULL);
-    if (strcmp(ty->name, "Int") == 0) {
-        strcpy(buf, "int64_t");
-    } else if (strcmp(ty->name, "Bool") == 0) {
-        strcpy(buf, "bool");
-    } else if (strcmp(ty->name, "Unit") == 0) {
-        strcpy(buf, "int");
-    } else if (strcmp(ty->name, "Result") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
-        snprintf(buf, 128, "RainRes_%s_%s", ty->arg0->name, ty->arg1->name);
-    } else {
-        snprintf(buf, 128, "Rain_%s", ty->name);
-    }
-}
 
 static bool is_ptr_param(const FnDef *fn, const char *name) {
     assert(name != NULL);
@@ -41,22 +25,11 @@ static bool is_ptr_param(const FnDef *fn, const char *name) {
     return false;
 }
 
-static const FnDef *find_fn_const(const Program *prog, const char *name) {
-    assert(prog != NULL);
-    assert(name != NULL);
-    for (uint32_t i = 0u; i < prog->fn_count; i++) {
-        if (strcmp(prog->fns[i].name, name) == 0) {
-            return &prog->fns[i];
-        }
-    }
-    return NULL;
-}
-
 static void emit_managed_cleanups(Emitter *em) {
     assert(em != NULL);
     assert(em->managed_count <= RAIN_MANAGED_COUNT_MAX);
     for (uint32_t i = em->managed_count; i > 0u; i--) {
-        fprintf(em->out, "    rain_%s(%s);\n",
+        fprintf(em->out, "    %s(%s);\n",
                 em->managed_closers[i - 1u], em->managed_vars[i - 1u]);
     }
 }
@@ -82,49 +55,104 @@ static const char *binary_c_op(TokKind op) {
 
 static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MAX]);
 
-static void emit_expr_call(Emitter *em, const Expr *e, const char *ct,
-                           const char *out_var) {
+static void emit_var_or_addr(Emitter *em, const Expr *arg_expr, char out[RAIN_IDENT_LEN_MAX]) {
+    if (arg_expr->kind == EX_VAR) {
+        if (is_ptr_param(em->cur_fn, arg_expr->u.var_name)) {
+            snprintf(out, RAIN_IDENT_LEN_MAX, "%s", arg_expr->u.var_name);
+        } else {
+            snprintf(out, RAIN_IDENT_LEN_MAX, "&%s", arg_expr->u.var_name);
+        }
+        return;
+    }
+    char tmp[RAIN_IDENT_LEN_MAX];
+    emit_expr(em, arg_expr, tmp);
+    snprintf(out, RAIN_IDENT_LEN_MAX, "&%s", tmp);
+}
+
+static bool emit_call_arena_or_special(Emitter *em, const Expr *e, const char *ct,
+                                       const char *out_var) {
     FILE *o = em->out;
-    if (strcmp(e->u.call.callee, "is_ok") == 0 && e->u.call.arg_count == 1u) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "is_ok") == 0) {
         char a0[RAIN_IDENT_LEN_MAX];
         emit_expr(em, e->u.call.args[0].expr, a0);
         fprintf(o, "    bool %s = (%s.is_ok);\n", out_var, a0);
-        return;
+        return true;
     }
-    if ((strcmp(e->u.call.callee, "unwrap_or") == 0 ||
-         strcmp(e->u.call.callee, "unwrap_err_or") == 0) && e->u.call.arg_count == 2u) {
+    if (strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) {
         char a0[RAIN_IDENT_LEN_MAX];
         char a1[RAIN_IDENT_LEN_MAX];
         emit_expr(em, e->u.call.args[0].expr, a0);
         emit_expr(em, e->u.call.args[1].expr, a1);
-        if (strcmp(e->u.call.callee, "unwrap_or") == 0) {
+        if (strcmp(c, "unwrap_or") == 0) {
             fprintf(o, "    %s %s = (%s.is_ok ? %s.ok : %s);\n", ct, out_var, a0, a0, a1);
         } else {
             fprintf(o, "    %s %s = (!%s.is_ok ? %s.err : %s);\n", ct, out_var, a0, a0, a1);
         }
+        return true;
+    }
+    if (strcmp(c, "handle_id") == 0) {
+        char a0[RAIN_IDENT_LEN_MAX];
+        emit_expr(em, e->u.call.args[0].expr, a0);
+        fprintf(o, "    int64_t %s = (int64_t)%s.index;\n", out_var, a0);
+        return true;
+    }
+    if (strcmp(c, "arena_new") == 0) {
+        char cap_v[RAIN_IDENT_LEN_MAX];
+        emit_expr(em, e->u.call.args[1].expr, cap_v);
+        const char *tn = e->u.call.args[0].expr->u.type_arg_name;
+        fprintf(o, "    %s %s = rain_arena_new_%s(%s);\n", ct, out_var, tn, cap_v);
+        return true;
+    }
+    if (strcmp(c, "arena_free") == 0 || strcmp(c, "arena_len") == 0 ||
+        strcmp(c, "arena_push") == 0 || strcmp(c, "arena_get") == 0 ||
+        strcmp(c, "arena_set") == 0 || strcmp(c, "arena_remove") == 0) {
+        const TypeRef *aty = e->u.call.args[0].expr->resolved_type;
+        assert(aty != NULL);
+        assert(aty->arg0 != NULL);
+        const char *tn = aty->arg0->name;
+        char av[4][RAIN_IDENT_LEN_MAX];
+        if (strcmp(c, "arena_free") == 0) {
+            emit_expr(em, e->u.call.args[0].expr, av[0]);
+        } else {
+            emit_var_or_addr(em, e->u.call.args[0].expr, av[0]);
+        }
+        for (uint32_t i = 1u; i < e->u.call.arg_count; i++) {
+            emit_expr(em, e->u.call.args[i].expr, av[i]);
+        }
+        fprintf(o, "    %s %s = rain_%s_%s(", ct, out_var, c, tn);
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            fprintf(o, "%s%s", i == 0u ? "" : ", ", av[i]);
+        }
+        fprintf(o, ");\n");
+        return true;
+    }
+    return false;
+}
+
+static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
+    if (index != 0u) { return false; }
+    return strcmp(callee, "bytes_len") == 0 || strcmp(callee, "bytes_print") == 0 ||
+           strcmp(callee, "bytes_push_byte") == 0 || strcmp(callee, "bytes_slice") == 0;
+}
+
+static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+    if (emit_call_arena_or_special(em, e, ct, out_var)) {
         return;
     }
+    FILE *o = em->out;
     assert(e->u.call.arg_count <= RAIN_ARG_COUNT_MAX);
     char avars[RAIN_ARG_COUNT_MAX][RAIN_IDENT_LEN_MAX];
-    const FnDef *fn = find_fn_const(em->prog, e->u.call.callee);
+    const FnDef *fn = find_fn_def(em->prog, e->u.call.callee);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         const CallArg *ca = &e->u.call.args[i];
-        bool needs_ptr = fn != NULL &&
-                         (fn->params[i].mode == MODE_INOUT || fn->params[i].mode == MODE_READ);
-        if (needs_ptr && ca->expr->kind == EX_VAR) {
-            if (is_ptr_param(em->cur_fn, ca->expr->u.var_name)) {
-                snprintf(avars[i], RAIN_IDENT_LEN_MAX, "%s", ca->expr->u.var_name);
-            } else {
-                snprintf(avars[i], RAIN_IDENT_LEN_MAX, "&%s", ca->expr->u.var_name);
-            }
+        bool needs_ptr = (fn != NULL && (fn->params[i].mode == MODE_INOUT ||
+                                         fn->params[i].mode == MODE_READ)) ||
+                         (fn == NULL && builtin_arg_needs_ptr(e->u.call.callee, i));
+        if (needs_ptr) {
+            emit_var_or_addr(em, ca->expr, avars[i]);
         } else {
             emit_expr(em, ca->expr, avars[i]);
-            if (needs_ptr) {
-                char ptr_tmp[RAIN_IDENT_LEN_MAX];
-                snprintf(ptr_tmp, sizeof(ptr_tmp), "&%s", avars[i]);
-                strncpy(avars[i], ptr_tmp, RAIN_IDENT_LEN_MAX - 1u);
-                avars[i][RAIN_IDENT_LEN_MAX - 1u] = '\0';
-            }
         }
     }
     fprintf(o, "    %s %s = rain_%s(", ct, out_var, e->u.call.callee);
@@ -134,8 +162,7 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct,
     fprintf(o, ");\n");
 }
 
-static void emit_expr_compound(Emitter *em, const Expr *e, const char *ct,
-                               const char *out_var) {
+static void emit_expr_compound(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     FILE *o = em->out;
     if (e->kind == EX_BINARY) {
         char lv[RAIN_IDENT_LEN_MAX];
@@ -189,6 +216,10 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
         case EX_BOOL:
             fprintf(o, "    bool %s = %s;\n", out_var, e->u.bool_value ? "true" : "false");
             return;
+        case EX_STR:
+            fprintf(o, "    Rain_Bytes %s = rain_bytes_lit(\"%.*s\", %uu);\n",
+                    out_var, (int)e->u.str_lit.length, e->u.str_lit.bytes, e->u.str_lit.length);
+            return;
         case EX_VAR:
             if (is_ptr_param(em->cur_fn, e->u.var_name)) {
                 fprintf(o, "    %s %s = (*%s);\n", ct, out_var, e->u.var_name);
@@ -223,6 +254,9 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
         case EX_STRUCT_LIT:
         case EX_CALL:
             emit_expr_compound(em, e, ct, out_var);
+            return;
+        case EX_TYPE_ARG:
+            assert(false);
             return;
     }
     assert(false);
@@ -259,16 +293,24 @@ static void emit_stmt_control(Emitter *em, const Stmt *st) {
         assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
         char iv[RAIN_IDENT_LEN_MAX];
         char ct[128];
+        char closer[128];
         emit_expr(em, st->u.with_st.init, iv);
         c_type_name(st->u.with_st.inferred_type, ct);
+        if (strcmp(st->u.with_st.close_fn, "arena_free") == 0) {
+            assert(st->u.with_st.inferred_type->arg0 != NULL);
+            snprintf(closer, sizeof(closer), "rain_arena_free_%s",
+                     st->u.with_st.inferred_type->arg0->name);
+        } else {
+            snprintf(closer, sizeof(closer), "rain_%s", st->u.with_st.close_fn);
+        }
         fprintf(o, "    {\n    %s %s = %s;\n", ct, st->u.with_st.name, iv);
         uint32_t idx = em->managed_count;
         em->managed_count += 1u;
         strncpy(em->managed_vars[idx], st->u.with_st.name, RAIN_IDENT_LEN_MAX - 1u);
-        strncpy(em->managed_closers[idx], st->u.with_st.close_fn, RAIN_IDENT_LEN_MAX - 1u);
+        strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
         emit_block(em, st->u.with_st.body, st->u.with_st.body_count);
         em->managed_count -= 1u;
-        fprintf(o, "    rain_%s(%s);\n    }\n", st->u.with_st.close_fn, st->u.with_st.name);
+        fprintf(o, "    %s(%s);\n    }\n", closer, st->u.with_st.name);
         return;
     }
     fprintf(o, "    {\n");
@@ -346,28 +388,6 @@ static void emit_block(Emitter *em, Stmt *const *stmts, uint32_t count) {
     }
 }
 
-static void collect_result_type(const TypeRef *ty, char seen[RAIN_RESULT_TYPE_MAX][128],
-                                uint32_t *seen_count, FILE *o) {
-    if (ty == NULL || strcmp(ty->name, "Result") != 0 || ty->arg0 == NULL || ty->arg1 == NULL) {
-        return;
-    }
-    char rname[128];
-    c_type_name(ty, rname);
-    for (uint32_t i = 0u; i < *seen_count; i++) {
-        if (strcmp(seen[i], rname) == 0) {
-            return;
-        }
-    }
-    assert(*seen_count < RAIN_RESULT_TYPE_MAX);
-    strcpy(seen[*seen_count], rname);
-    *seen_count += 1u;
-    char a0[128];
-    char a1[128];
-    c_type_name(ty->arg0, a0);
-    c_type_name(ty->arg1, a1);
-    fprintf(o, "typedef struct { bool is_ok; %s ok; %s err; } %s;\n", a0, a1, rname);
-}
-
 static void emit_fn_sig(FILE *o, const FnDef *fn) {
     assert(fn != NULL);
     char rct[128];
@@ -390,55 +410,6 @@ static void emit_fn_sig(FILE *o, const FnDef *fn) {
         }
     }
     fprintf(o, ")");
-}
-
-static void emit_runtime_preamble(FILE *o, const Program *prog) {
-    fprintf(o, "#include <stdbool.h>\n#include <stdint.h>\n");
-    fprintf(o, "#include <stdio.h>\n#include <limits.h>\n\n");
-    for (uint32_t i = 0u; i < prog->struct_count; i++) {
-        const StructDef *sd = &prog->structs[i];
-        fprintf(o, "typedef struct {\n");
-        for (uint32_t f = 0u; f < sd->field_count; f++) {
-            char fct[128];
-            c_type_name(sd->fields[f].type_ref, fct);
-            fprintf(o, "    %s %s;\n", fct, sd->fields[f].name);
-        }
-        fprintf(o, "} Rain_%s;\n\n", sd->name);
-    }
-    char seen_res[RAIN_RESULT_TYPE_MAX][128];
-    uint32_t seen_cnt = 0u;
-    TypeRef ti = {"Int", NULL, NULL};
-    TypeRef tres_i = {"Result", &ti, &ti};
-    collect_result_type(&tres_i, seen_res, &seen_cnt, o);
-    for (uint32_t i = 0u; i < prog->fn_count; i++) {
-        collect_result_type(prog->fns[i].ret_type, seen_res, &seen_cnt, o);
-        for (uint32_t p = 0u; p < prog->fns[i].param_count; p++) {
-            collect_result_type(prog->fns[i].params[p].type_ref, seen_res, &seen_cnt, o);
-        }
-    }
-    fprintf(o, "\nstatic inline int rain_print_int(int64_t x) {\n");
-    fprintf(o, "    printf(\"%%lld\\n\", (long long)x); return 0;\n}\n");
-    fprintf(o, "static inline RainRes_Int_Int rain_div_checked(int64_t a, int64_t b) {\n");
-    fprintf(o, "    if (b == 0 || (a == INT64_MIN && b == -1))\n");
-    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n");
-    fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = a / b };\n}\n");
-    fprintf(o, "static inline RainRes_Int_Int rain_add_checked(int64_t a, int64_t b) {\n");
-    fprintf(o, "    int64_t r = 0;\n");
-    fprintf(o, "    if (__builtin_add_overflow(a, b, &r))\n");
-    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n");
-    fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = r };\n}\n");
-    fprintf(o, "static inline RainRes_Int_Int rain_sub_checked(int64_t a, int64_t b) {\n");
-    fprintf(o, "    int64_t r = 0;\n");
-    fprintf(o, "    if (__builtin_sub_overflow(a, b, &r))\n");
-    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n");
-    fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = r };\n}\n");
-    fprintf(o, "static inline RainRes_Int_Int rain_mul_checked(int64_t a, int64_t b) {\n");
-    fprintf(o, "    int64_t r = 0;\n");
-    fprintf(o, "    if (__builtin_mul_overflow(a, b, &r))\n");
-    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n");
-    fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = r };\n}\n");
-    fprintf(o, "static inline int64_t rain_div_unchecked(int64_t a, int64_t b) {\n");
-    fprintf(o, "    return a / b;\n}\n\n");
 }
 
 bool emit_c17(const Program *prog, const char *out_path, DiagList *dl) {
@@ -479,7 +450,7 @@ bool emit_c17(const Program *prog, const char *out_path, DiagList *dl) {
         }
         fprintf(o, "}\n\n");
     }
-    const FnDef *mfn = find_fn_const(prog, "main");
+    const FnDef *mfn = find_fn_def(prog, "main");
     if (mfn != NULL) {
         if (strcmp(mfn->ret_type->name, "Int") == 0) {
             fprintf(o, "int main(void) { return (int)rain_main(); }\n");

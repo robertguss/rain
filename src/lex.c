@@ -158,6 +158,45 @@ static bool lexer_scan_ident(Lexer *lx) {
     return lexer_push(lx, tok);
 }
 
+static bool lexer_scan_string(Lexer *lx) {
+    assert(lx != NULL);
+    uint32_t start_col = lx->col;
+    uint32_t start_line = lx->line;
+    lx->index += 1u;
+    lx->col += 1u;
+    size_t content_start = lx->index;
+    while (lx->index < lx->length_bytes && lx->source[lx->index] != '"') {
+        uint8_t cur = (uint8_t)lx->source[lx->index];
+        if (cur == '\n') {
+            diag_add(lx->dl, "R001", start_line, start_col,
+                     "unterminated string literal", "close string literal before newline");
+            return false;
+        }
+        if (cur == '\\' && lx->index + 1u < lx->length_bytes) {
+            lx->index += 2u;
+            lx->col += 2u;
+            continue;
+        }
+        lx->index += 1u;
+        lx->col += 1u;
+    }
+    if (lx->index >= lx->length_bytes) {
+        diag_add(lx->dl, "R001", start_line, start_col,
+                 "unterminated string literal", "add closing '\"'");
+        return false;
+    }
+    uint32_t content_len = (uint32_t)(lx->index - content_start);
+    lx->index += 1u;
+    lx->col += 1u;
+    if (content_len > RAIN_STR_LEN_MAX) {
+        diag_add(lx->dl, "R003", start_line, start_col,
+                 "string literal exceeds 1024 byte bound", "keep literals <= 1024 bytes");
+        return false;
+    }
+    Token tok = {TK_STR, lx->source + content_start, content_len, start_line, start_col, 0};
+    return lexer_push(lx, tok);
+}
+
 static bool lexer_is_comment_start(const Lexer *lx, uint8_t ch) {
     assert(lx != NULL);
     if (ch == '#') {
@@ -204,6 +243,9 @@ static bool lexer_step(Lexer *lx) {
         lx->index += 1u;
         lx->col += 1u;
         return lexer_push(lx, tok);
+    }
+    if (ch == '"') {
+        return lexer_scan_string(lx);
     }
     if (isdigit(ch)) {
         return lexer_scan_number(lx);

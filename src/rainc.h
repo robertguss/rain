@@ -5,27 +5,33 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 enum {
     RAIN_IDENT_LEN_MAX = 64,
+    RAIN_STR_LEN_MAX = 1024,
     RAIN_AST_DEPTH_MAX = 128,
     RAIN_TOKEN_COUNT_MAX = 65536,
     RAIN_ENV_COUNT_MAX = 128,
     RAIN_ARG_COUNT_MAX = 32,
     RAIN_FIELD_COUNT_MAX = 64,
+    RAIN_REGION_PARAM_MAX = 8,
     RAIN_DECL_COUNT_MAX = 256,
     RAIN_BLOCK_STMT_MAX = 256,
     RAIN_MANAGED_COUNT_MAX = 16,
     RAIN_RESULT_TYPE_MAX = 64,
+    RAIN_ARENA_TYPE_MAX = 32,
     RAIN_DIAG_COUNT_MAX = 256,
     RAIN_SOURCE_BYTES_MAX = 4 * 1024 * 1024,
     RAIN_ARENA_CAP_BYTES = 16 * 1024 * 1024
 };
 
 _Static_assert(RAIN_IDENT_LEN_MAX == 64, "identifier buffer size invariant");
+_Static_assert(RAIN_STR_LEN_MAX == 1024, "bounded inline byte buffer invariant");
 _Static_assert(RAIN_AST_DEPTH_MAX >= 64, "minimum AST depth invariant");
 _Static_assert(RAIN_ARENA_CAP_BYTES > RAIN_SOURCE_BYTES_MAX, "arena exceeds max source");
 _Static_assert(RAIN_ARG_COUNT_MAX <= 64, "argument bound invariant");
+_Static_assert(RAIN_REGION_PARAM_MAX <= 16, "region param bound invariant");
 
 typedef struct {
     uint8_t *base;
@@ -71,6 +77,7 @@ typedef enum {
     TK_UPPER,
     TK_LOWER,
     TK_INT,
+    TK_STR,
     TK_ARROW,
     TK_EQEQ,
     TK_BANGEQ,
@@ -135,6 +142,8 @@ typedef struct {
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     StructKind kind;
+    char region_params[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t region_param_count;
     FieldDef *fields;
     uint32_t field_count;
     uint32_t line;
@@ -143,6 +152,7 @@ typedef struct {
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     ParamMode mode;
+    char mode_region[RAIN_IDENT_LEN_MAX];
     TypeRef *type_ref;
     uint32_t line;
 } ParamDef;
@@ -153,6 +163,8 @@ typedef struct Stmt Stmt;
 typedef enum {
     EX_INT = 0,
     EX_BOOL,
+    EX_STR,
+    EX_TYPE_ARG,
     EX_VAR,
     EX_FIELD,
     EX_UNARY,
@@ -185,6 +197,11 @@ struct Expr {
     union {
         int64_t int_value;
         bool bool_value;
+        struct {
+            const char *bytes;
+            uint32_t length;
+        } str_lit;
+        char type_arg_name[RAIN_IDENT_LEN_MAX];
         char var_name[RAIN_IDENT_LEN_MAX];
         struct {
             Expr *base;
@@ -306,6 +323,8 @@ enum {
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     bool is_extern;
+    char region_params[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t region_param_count;
     ParamDef *params;
     uint32_t param_count;
     TypeRef *ret_type;
@@ -337,6 +356,12 @@ typedef struct {
     uint32_t capacity;
 } DiagList;
 
+typedef struct {
+    char formal[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    char actual[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t count;
+} RegionMap;
+
 bool arena_init(RainArena *arena, size_t capacity_bytes);
 void *arena_alloc(RainArena *arena, size_t size_bytes);
 void arena_destroy(RainArena *arena);
@@ -347,10 +372,27 @@ void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
 void diag_print_json(const DiagList *dl, const char *path);
 void diag_print_text(const DiagList *dl, const char *path);
 
+const StructDef *find_struct_def(const Program *prog, const char *name);
+const FnDef *find_fn_def(const Program *prog, const char *name);
+bool type_eq(const TypeRef *a, const TypeRef *b);
+bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
+bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);
+bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth);
+bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t depth);
+const char *type_extract_region(const Program *prog, const TypeRef *ty, uint32_t depth);
+TypeRef *type_subst_region(RainArena *arena, const TypeRef *ty, const RegionMap *rmap,
+                           uint32_t depth);
+TypeRef *type_make(RainArena *arena, const char *name, TypeRef *arg0, TypeRef *arg1);
+bool region_map_bind(RegionMap *rmap, const char *formal, const char *actual,
+                     char conflict_prev[RAIN_IDENT_LEN_MAX]);
+const char *region_map_lookup(const RegionMap *rmap, const char *formal);
+
 Token *lex_source(RainArena *arena, const char *source, size_t length_bytes,
                   uint32_t *out_count, DiagList *dl);
 Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_count, DiagList *dl);
 void check_program(RainArena *arena, Program *prog, DiagList *dl);
 bool emit_c17(const Program *prog, const char *out_path, DiagList *dl);
+void c_type_name(const TypeRef *ty, char buf[128]);
+void emit_runtime_preamble(FILE *out, const Program *prog);
 
 #endif

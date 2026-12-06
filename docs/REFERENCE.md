@@ -72,7 +72,10 @@ fn parse_request[r](buf: read[r] Bytes) -> Result(RequestView(r), Int) {
   - `when (a, b) { ... }` acquires distinct `Cown`s atomically in canonical deadlock-free order; listed cowns become mutable (`inout`) inside the block; non-`Free` or mutable outer bindings cannot be captured.
   - `scope { spawn [snap] { ... } spawn [var part] { ... } }` runs structured fork-join tasks, rejecting sibling mutable/shared capture races.
   - `handle Net with IoUring { ... }` discharges the `Net` effect lexically without `async`/`await` coloring.
-- Expressions support standard precedence (tightest first): primary / postfix (`.field`, call), unary (`-`, `not`), multiplicative (`*`, `/`, `%`), additive (`+`, `-`), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), `and`, `or`. Arithmetic is overflow-checked (`checked` ops return `Result` with zero `Panic` effect; trapping ops require `with Panic`).
+- Expressions support standard precedence (tightest first): primary / postfix (`.field`, call), unary (`-`, `not`), multiplicative (`*`, `/`, `%`), additive (`+`, `-`), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), `and`, `or`. Arithmetic is overflow-checked (`add_checked`, `sub_checked`, `mul_checked`, `div_checked`, `div_floor`, `div_ceil`, `div_exact` return `Result` with zero `Panic` effect; trapping `/` and `%` require `with Panic`).
+- Built-in memory & region primitives (all panic-free):
+  - `Bytes` & `Slice(r)`: `bytes_len`, `bytes_print`, `bytes_push_byte`, `bytes_slice`, `slice_len`, `slice_print`, `slice_byte_at`, `slice_eq`.
+  - `Arena(T)` & `Handle(T, r)`: `arena_new(T, cap)`, `arena_free(take a)`, `arena_len`, `arena_push`, `arena_get`, `arena_set`, `arena_remove`, `handle_id`.
 
 ---
 

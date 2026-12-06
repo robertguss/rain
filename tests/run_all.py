@@ -158,7 +158,9 @@ def check_examples(cache_dir: pathlib.Path) -> None:
     expected = [
         ("examples/fibonacci.rain", ["55", "55", "832040"]),
         ("examples/linear_ledger.rain", ["300", "3", "700", "800", "1", "700", "101", "70", "202", "1"]),
-        ("examples/panic_free_math.rain", ["47", "1", "2"]),
+        ("examples/panic_free_math.rain", ["47", "1", "2", "-4", "4", "4", "3"]),
+        ("examples/http_slice.rain", ["GET", "/health", "200", "71", "1", "200", "22"]),
+        ("examples/arena_graph.rain", ["10", "1", "3", "2", "1", "1", "99", "3"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -300,6 +302,81 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "module T\nextern fn ping(x: Int) -> Int with Net\nfn ok_net() -> Int { handle Net with MockNet { _ = ping(1) }\n return 0 }\n",
             None,
         ),
+        (
+            "reject_region_escape_local_slice",
+            "module T\nfn bad[r]() -> Result(Slice(r), Int) { let b = \"hello\"\n let s = try bytes_slice(read b, 0, 2)\n return ok(s) }\n",
+            "R101",
+        ),
+        (
+            "reject_region_escape_view_from_local",
+            "module T\nstruct View[r] { a: Slice(r) }\nfn bad[r](buf: read[r] Bytes) -> Result(View(r), Int) { let tmp = \"abc\"\n let s = try bytes_slice(read tmp, 0, 2)\n return ok(View { a: s }) }\n",
+            "R101",
+        ),
+        (
+            "reject_region_escape_arena_handle",
+            "module T\narena struct N { v: Int }\nfn bad[r]() -> Result(Handle(N, r), Int) { with var g = try arena_new(N, 4) { let h = try arena_push(inout g, N { v: 1 })\n return ok(h) } close arena_free(take g)\n return err(1) }\n",
+            "R101",
+        ),
+        (
+            "reject_region_escape_inner_assign",
+            "module T\nfn bad(flag: Bool) -> Result(Int, Int) { let outer = \"abcd\"\n var s = try bytes_slice(read outer, 0, 2)\n if flag { let inner = \"wxyz\"\n s = try bytes_slice(read inner, 0, 2) }\n return ok(slice_len(s)) }\n",
+            "R101",
+        ),
+        (
+            "reject_slice_temporary_bytes",
+            "module T\nfn bad() -> Result(Int, Int) { let s = try bytes_slice(\"abc\", 0, 1)\n return ok(slice_len(s)) }\n",
+            "R101",
+        ),
+        (
+            "reject_mutate_bytes_while_sliced",
+            "module T\nfn bad() -> Result(Int, Int) { var raw = \"abc\"\n let s = try bytes_slice(read raw, 0, 2)\n _ = try bytes_push_byte(inout raw, 65)\n return ok(slice_len(s)) }\n",
+            "R104",
+        ),
+        (
+            "reject_mutate_bytes_while_view_live",
+            "module T\nstruct View[r] { m: Slice(r) }\nfn bad() -> Result(Int, Int) { var raw = \"abc\"\n let s = try bytes_slice(read raw, 0, 2)\n let v = View { m: s }\n _ = try bytes_push_byte(inout raw, 65)\n return ok(slice_len(v.m)) }\n",
+            "R104",
+        ),
+        (
+            "reject_reassign_bytes_while_sliced",
+            "module T\nfn bad() -> Result(Int, Int) { var raw = \"abc\"\n let s = try bytes_slice(read raw, 0, 2)\n raw = \"xyz\"\n return ok(slice_len(s)) }\n",
+            "R104",
+        ),
+        (
+            "reject_move_bytes_while_sliced",
+            "module T\nfn eat(b: take Bytes) -> Int { return bytes_len(read b) }\nfn bad() -> Result(Int, Int) { let raw = \"abc\"\n let s = try bytes_slice(read raw, 0, 2)\n let n = eat(take raw)\n return ok(n + slice_len(s)) }\n",
+            "R105",
+        ),
+        (
+            "reject_free_arena_while_handle_live",
+            "module T\narena struct N { v: Int }\nfn bad() -> Result(Int, Int) { var g = try arena_new(N, 4)\n let h = try arena_push(inout g, N { v: 1 })\n arena_free(take g)\n return ok(handle_id(h)) }\n",
+            "R105",
+        ),
+        (
+            "reject_mixed_region_view_struct",
+            "module T\nstruct Pair[r] { a: Slice(r), b: Slice(r) }\nfn bad() -> Result(Int, Int) { let b1 = \"aaa\"\n let b2 = \"bbb\"\n let s1 = try bytes_slice(read b1, 0, 2)\n let s2 = try bytes_slice(read b2, 0, 2)\n let p = Pair { a: s1, b: s2 }\n return ok(slice_len(p.a)) }\n",
+            "R108",
+        ),
+        (
+            "reject_cross_arena_handle_builtin",
+            "module T\narena struct N { v: Int }\nfn bad() -> Result(Int, Int) { with var a1 = try arena_new(N, 4) { with var a2 = try arena_new(N, 4) { let h1 = try arena_push(inout a1, N { v: 1 })\n let n = try arena_get(read a2, h1)\n return ok(n.v) } close arena_free(take a2) } close arena_free(take a1)\n return err(1) }\n",
+            "R109",
+        ),
+        (
+            "reject_cross_arena_handle_user_fn",
+            "module T\narena struct N { v: Int }\nfn read_node[r](g: read[r] Arena(N), h: Handle(N, r)) -> Result(Int, Int) { let n = try arena_get(read g, h)\n return ok(n.v) }\nfn bad() -> Result(Int, Int) { with var a1 = try arena_new(N, 4) { with var a2 = try arena_new(N, 4) { let h1 = try arena_push(inout a1, N { v: 1 })\n return read_node(read a2, h1) } close arena_free(take a2) } close arena_free(take a1)\n return err(1) }\n",
+            "R109",
+        ),
+        (
+            "reject_linear_arena_leak",
+            "module T\narena struct N { v: Int }\nfn bad() -> Result(Int, Int) { var g = try arena_new(N, 4)\n _ = try arena_push(inout g, N { v: 1 })\n return ok(0) }\n",
+            "R201",
+        ),
+        (
+            "accept_arena_mutation_with_live_handle",
+            "module T\narena struct N { v: Int }\nfn good() -> Result(Int, Int) { with var g = try arena_new(N, 4) { let h1 = try arena_push(inout g, N { v: 1 })\n let h2 = try arena_push(inout g, N { v: 2 })\n _ = try arena_set(inout g, h1, N { v: 9 })\n let n = try arena_get(read g, h1)\n return ok(n.v + handle_id(h2)) } close arena_free(take g)\n return err(1) }\n",
+            None,
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="rain-cases-") as tmpd:
@@ -417,7 +494,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1 CHECKS PASSED")
+    print("\nALL PHASE 1 & M2.0-M2.1 CHECKS PASSED")
     return 0
 
 
