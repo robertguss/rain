@@ -457,6 +457,10 @@ static bool instantiate_struct(MonoCtx *ctx, const StructDef *gs, TypeRef *const
                  "match struct [T, ...] type parameter count");
         return false;
     }
+    if (!check_type_param_bounds(ctx->prog, gs->type_params, gs->type_bounds,
+                                 gs->type_bound_count, tcnt, targs, line, ctx->dl)) {
+        return false;
+    }
     if (!mono_mangle_name(ctx, gs->name, targs, tcnt, out_name, line)) { return false; }
     if (find_struct_def(ctx->prog, out_name) != NULL) { return true; }
     if (ctx->mono_count >= RAIN_MONO_COUNT_MAX || ctx->prog->struct_count >= RAIN_DECL_COUNT_MAX) {
@@ -504,6 +508,10 @@ static bool instantiate_enum(MonoCtx *ctx, const EnumDef *ge, TypeRef *const *ta
                  "match enum [T, ...] type parameter count");
         return false;
     }
+    if (!check_type_param_bounds(ctx->prog, ge->type_params, ge->type_bounds,
+                                 ge->type_bound_count, tcnt, targs, line, ctx->dl)) {
+        return false;
+    }
     if (!mono_mangle_name(ctx, ge->name, targs, tcnt, out_name, line)) { return false; }
     if (find_enum_def(ctx->prog, out_name) != NULL) { return true; }
     if (ctx->mono_count >= RAIN_MONO_COUNT_MAX || ctx->prog->enum_count >= RAIN_DECL_COUNT_MAX) {
@@ -549,6 +557,10 @@ static bool instantiate_fn(MonoCtx *ctx, const FnDef *gf, TypeRef *const *targs,
     assert(ctx != NULL);
     assert(gf != NULL);
     if (tcnt != gf->type_param_count) { return false; }
+    if (!check_type_param_bounds(ctx->prog, gf->type_params, gf->type_bounds,
+                                 gf->type_bound_count, tcnt, targs, line, ctx->dl)) {
+        return false;
+    }
     if (!mono_mangle_name(ctx, gf->name, targs, tcnt, out_name, line)) { return false; }
     if (find_fn_def(ctx->prog, gf->origin_module, out_name) != NULL) { return true; }
     if (ctx->mono_count >= RAIN_MONO_COUNT_MAX || ctx->prog->fn_count >= RAIN_DECL_COUNT_MAX) {
@@ -1019,6 +1031,18 @@ static TypeRef *rewrite_call_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         TypeRef *pt = (cf != NULL && i < cf->param_count) ? cf->params[i].type_ref : NULL;
         atys[i] = rewrite_expr(ctx, e->u.call.args[i].expr, menv, pt, d + 1u);
+    }
+    if (e->u.call.callee_mod[0] != '\0') {
+        const TraitDef *td = find_trait_def(ctx->prog, e->u.call.callee_mod);
+        if (td != NULL) {
+            TypeRef *tret = NULL;
+            if (resolve_trait_call(ctx->arena, ctx->prog, td, e, atys, exp_ty, ctx->dl, &tret)) {
+                rewrite_type(ctx, tret, e->line, 0u);
+                ctx->changed = true;
+                return tret;
+            }
+            return NULL;
+        }
     }
     if (gf != NULL) {
         TypeRef *bound[RAIN_TYPE_PARAM_MAX];
@@ -1505,6 +1529,8 @@ void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl) {
     assert(prog != NULL);
     assert(dl != NULL);
     ensure_decl_capacity(arena, prog);
+    seed_and_validate_traits(arena, prog, dl);
+    if (dl->count != 0u) { return; }
     MonoCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.arena = arena;

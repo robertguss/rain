@@ -21,7 +21,8 @@
     "RainCore.isolate_trap_discharges_linear_and_preserves_outer": "\u2200 (isoDepth : Nat) (s : RainCore.Store) (cleanups : List RainCore.Loc), (\u2200 (l : RainCore.Loc), l \u2208 cleanups \u2192 \u2203 r p, s l = some { region := r, state := RainCore.SlotState.alive p } \u2227 r \u2265 isoDepth) \u2192 have sAfter := RainCore.unwindCleanups s cleanups; (\u2200 (l : RainCore.Loc), l \u2208 cleanups \u2192 \u2203 r, sAfter l = some { region := r, state := RainCore.SlotState.freed }) \u2227 \u2200 (outer : RainCore.Loc) (r : RainCore.Reg) (st : RainCore.SlotState), s outer = some { region := r, state := st } \u2192 r < isoDepth \u2192 sAfter outer = some { region := r, state := st }",
     "RainCore.storage_width_write_preserves_value": "\u2200 (w : RainCore.StorageWidth) (x : Int), w.lo \u2264 x \u2192 x \u2264 w.hi \u2192 w.decode (w.encode x) = x",
     "RainCore.isolate_unwind_executes_lifo_reverse_alloc_order": "\u2200 (s : RainCore.Store) (allocOrder : List RainCore.Loc), have stack := RainCore.pushCleanups [] allocOrder; have res := RainCore.unwindWithTrace s [] stack; res.fst = RainCore.unwindCleanups s stack \u2227 res.snd = allocOrder.reverse",
-    "RainCore.isolate_well_typed_zero_live_leaks": "\u2200 (s : RainCore.Store) (f : RainCore.IsolateFrame), s.WellTrackedInIsolate f \u2192 f.r201Checked = true \u2192 (\u2200 (l : RainCore.Loc), l \u2208 f.managed \u2192 \u2203 r p, s l = some { region := r, state := RainCore.SlotState.alive p } \u2227 r \u2265 f.isoDepth) \u2192 have sAfter := RainCore.unwindCleanups s f.managed; (\u2200 (l : RainCore.Loc) (r p : Nat), r \u2265 f.isoDepth \u2192 sAfter l \u2260 some { region := r, state := RainCore.SlotState.alive p }) \u2227 \u2200 (outer : RainCore.Loc) (r : RainCore.Reg) (st : RainCore.SlotState), s outer = some { region := r, state := st } \u2192 r < f.isoDepth \u2192 sAfter outer = some { region := r, state := st }"
+    "RainCore.isolate_well_typed_zero_live_leaks": "\u2200 (s : RainCore.Store) (f : RainCore.IsolateFrame), s.WellTrackedInIsolate f \u2192 f.r201Checked = true \u2192 (\u2200 (l : RainCore.Loc), l \u2208 f.managed \u2192 \u2203 r p, s l = some { region := r, state := RainCore.SlotState.alive p } \u2227 r \u2265 f.isoDepth) \u2192 have sAfter := RainCore.unwindCleanups s f.managed; (\u2200 (l : RainCore.Loc) (r p : Nat), r \u2265 f.isoDepth \u2192 sAfter l \u2260 some { region := r, state := RainCore.SlotState.alive p }) \u2227 \u2200 (outer : RainCore.Loc) (r : RainCore.Reg) (st : RainCore.SlotState), s outer = some { region := r, state := st } \u2192 r < f.isoDepth \u2192 sAfter outer = some { region := r, state := st }",
+    "RainCore.luf_path_compression_preserves_affine_diff": "\u2200 (st : RainCore.LufState) (env : Nat \u2192 Int) (fuel x a b : Nat), st.Sound env \u2192 have st' := st.compress fuel x; st'.Sound env \u2227 \u2200 (d : Int), st'.diff fuel a b = some d \u2192 env a - env b = d"
   },
   "definitions": {
     "abbrev:Loc": "e2e7dc5a1fe7c0e1c13ef8cdedff438f607069f72af6a6c75bd8f8a836a5bebb",
@@ -94,6 +95,11 @@
     "def:StorageWidth.hi": "f73a84244408054084d7928c07bfd5c218b4d60cdc61a02f8fa9f45ae68c2e97",
     "def:StorageWidth.modulus": "d1001cf518db5655fecc1602bf53a4f76266dea6bfe74103f6201e38de8a0e0b",
     "def:StorageWidth.encode": "4be0a1231f8dc7a2b284b9932339b73da21ff5bce9a1f4adaf96bb2e59eefbfa",
-    "def:StorageWidth.decode": "d7d6a468672171c75e6f653c59859eade7133f74cb4fa822ae21124017bb6a01"
+    "def:StorageWidth.decode": "d7d6a468672171c75e6f653c59859eade7133f74cb4fa822ae21124017bb6a01",
+    "structure:LufState": "a3eed9420f83d0b4d17276c10a003afa43750082e63dcfe17c1ada454eab9bf8",
+    "def:LufState.Sound": "89939b31472aa01010057ee0ef7fa6cf7964f7b760235014a23e1f6707518283",
+    "def:LufState.findFuel": "9f299d68cd22388de5be2481963163ee121bd7caf866d06955be1ca90d93f75b",
+    "def:LufState.compress": "5e7fb276803cdb016404480c803089397c5b1fca9e5ce4b5ca913528fafeb4a2",
+    "def:LufState.diff": "0598791070bafa8d50a1e2937a9122dc90e74d78a50506d476eb3ef086c6020e"
   }
 }

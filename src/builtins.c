@@ -730,14 +730,44 @@ static bool is_slab_builtin_name(const char *c) {
            strcmp(c, "pool_handle_id") == 0;
 }
 
+static bool check_trait_prim_builtin(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                     uint32_t effs, TypeRef **out_type) {
+    const char *c = e->u.call.callee;
+    if (strncmp(c, "__trait_", 8) != 0) { return false; }
+    bool is_eq = strncmp(c, "__trait_Eq_", 11) == 0;
+    bool is_hash = strncmp(c, "__trait_Hash_", 13) == 0;
+    bool is_ord = strncmp(c, "__trait_Ord_", 12) == 0;
+    if (!is_eq && !is_hash && !is_ord) { return false; }
+    const char *rest = is_eq ? c + 11 : (is_hash ? c + 13 : c + 12);
+    const char *want_ty = strncmp(rest, "Int_", 4) == 0 ? "Int"
+                        : strncmp(rest, "Bool_", 5) == 0 ? "Bool"
+                        : strncmp(rest, "Bytes_", 6) == 0 ? "Bytes"
+                        : strncmp(rest, "Slice_", 6) == 0 ? "Slice" : NULL;
+    if (want_ty == NULL) { return false; }
+    uint32_t arity = is_hash ? 1u : 2u;
+    if (e->u.call.arg_count != arity) {
+        diag_add(ck->dl, "R309", e->line, e->col, "wrong argument count for trait method",
+                 "check trait method arity");
+    }
+    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        TypeRef *at = check_expr(ck, e->u.call.args[i].expr, env, ret_ty, effs, MODE_READ);
+        if (strcmp(at->name, want_ty) != 0) {
+            diag_add(ck->dl, "R303", e->u.call.args[i].line, 1u,
+                     "argument type mismatch for built-in trait method",
+                     "pass matching argument types");
+        }
+    }
+    *out_type = is_eq ? &TY_BOOL : &TY_INT;
+    return true;
+}
+
 bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                         uint32_t effs, TypeRef **out_type) {
     assert(ck != NULL);
     assert(e != NULL);
     assert(out_type != NULL);
-    if (e->u.call.callee_mod[0] != '\0') {
-        return false;
-    }
+    if (e->u.call.callee_mod[0] != '\0') { return false; }
+    if (check_trait_prim_builtin(ck, e, env, ret_ty, effs, out_type)) { return true; }
     const char *c = e->u.call.callee;
     if (strcmp(c, "expect") == 0 || strcmp(c, "expect_eq") == 0) {
         *out_type = check_test_builtin(ck, e, env, ret_ty, effs);

@@ -589,6 +589,56 @@ static void emit_bytes_runtime(FILE *o) {
     fprintf(o, "    return a.len == 0u || memcmp(a.ptr, b.ptr, a.len) == 0;\n}\n");
 }
 
+static void emit_trait_prim_runtime(FILE *o) {
+    fprintf(o, "\nstatic inline uint64_t rain_mix_u64(uint64_t z) {\n");
+    fprintf(o, "    z += 0x9e3779b97f4a7c15ull;\n");
+    fprintf(o, "    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;\n");
+    fprintf(o, "    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;\n");
+    fprintf(o, "    return z ^ (z >> 31);\n}\n");
+    fprintf(o, "static inline int64_t rain_hash_raw_bytes(const uint8_t *p, uint32_t n) {\n");
+    fprintf(o, "    uint64_t h = 1469598103934665603ull;\n");
+    fprintf(o, "    for (uint32_t i = 0u; i < n; i++) {\n");
+    fprintf(o, "        h ^= (uint64_t)p[i]; h *= 1099511628211ull;\n    }\n");
+    fprintf(o, "    return (int64_t)rain_mix_u64(h ^ (uint64_t)n);\n}\n");
+    fprintf(o, "static inline int64_t rain_cmp_raw_bytes("
+               "const uint8_t *a, uint32_t an, const uint8_t *b, uint32_t bn) {\n");
+    fprintf(o, "    uint32_t mn = an < bn ? an : bn;\n");
+    fprintf(o, "    if (mn > 0u) { int c = memcmp(a, b, mn); "
+               "if (c != 0) return c < 0 ? -1LL : 1LL; }\n");
+    fprintf(o, "    return an < bn ? -1LL : (an > bn ? 1LL : 0LL);\n}\n");
+    fprintf(o, "static inline bool rain___trait_Eq_Int_eq(const int64_t *a, const int64_t *b) "
+               "{ return *a == *b; }\n");
+    fprintf(o, "static inline bool rain___trait_Eq_Bool_eq(const bool *a, const bool *b) "
+               "{ return *a == *b; }\n");
+    fprintf(o, "static inline bool rain___trait_Eq_Bytes_eq("
+               "const Rain_Bytes *a, const Rain_Bytes *b) {\n");
+    fprintf(o, "    return a->len == b->len && "
+               "(a->len == 0u || memcmp(a->data, b->data, a->len) == 0);\n}\n");
+    fprintf(o, "static inline bool rain___trait_Eq_Slice_eq("
+               "const Rain_Slice *a, const Rain_Slice *b) {\n");
+    fprintf(o, "    return a->len == b->len && "
+               "(a->len == 0u || memcmp(a->ptr, b->ptr, a->len) == 0);\n}\n");
+    fprintf(o, "static inline int64_t rain___trait_Hash_Int_hash(const int64_t *x) "
+               "{ return (int64_t)rain_mix_u64((uint64_t)(*x)); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Hash_Bool_hash(const bool *x) "
+               "{ return (int64_t)rain_mix_u64(*x ? 1ull : 0ull); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Hash_Bytes_hash(const Rain_Bytes *x) "
+               "{ return rain_hash_raw_bytes(x->data, x->len); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Hash_Slice_hash(const Rain_Slice *x) "
+               "{ return rain_hash_raw_bytes(x->ptr, x->len); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Ord_Int_cmp("
+               "const int64_t *a, const int64_t *b) "
+               "{ return (*a > *b) ? 1LL : ((*a < *b) ? -1LL : 0LL); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Ord_Bool_cmp(const bool *a, const bool *b) "
+               "{ return ((int64_t)*a) - ((int64_t)*b); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Ord_Bytes_cmp("
+               "const Rain_Bytes *a, const Rain_Bytes *b) "
+               "{ return rain_cmp_raw_bytes(a->data, a->len, b->data, b->len); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Ord_Slice_cmp("
+               "const Rain_Slice *a, const Rain_Slice *b) "
+               "{ return rain_cmp_raw_bytes(a->ptr, a->len, b->ptr, b->len); }\n");
+}
+
 static void emit_arena_ops_for(FILE *o, const char *tn, const TypeRef *elem_ty) {
     char ct[128];
     c_type_name(elem_ty, ct);
@@ -1231,6 +1281,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     emit_all_user_and_result_types(o, prog, &tc);
     emit_math_runtime(o);
     emit_bytes_runtime(o);
+    emit_trait_prim_runtime(o);
     emit_wire_endian_helpers(o);
     emit_sim_io_runtime(o);
     emit_cap_runtime(o);
@@ -1323,6 +1374,14 @@ static void emit_iface_fn(FILE *o, const FnDef *fn) {
     fprintf(o, "\n");
 }
 
+static void emit_iface_bounds(FILE *o, const char bounds[][RAIN_IDENT_LEN_MAX], uint32_t cnt) {
+    if (cnt == 0u) { return; }
+    fprintf(o, ": ");
+    for (uint32_t b = 0u; b < cnt; b++) {
+        fprintf(o, "%s%s", b == 0u ? "" : " + ", bounds[b]);
+    }
+}
+
 static void emit_iface_enums_consts(FILE *o, const Program *prog) {
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
         const EnumDef *ed = &prog->enums[i];
@@ -1332,6 +1391,7 @@ static void emit_iface_enums_consts(FILE *o, const Program *prog) {
             fprintf(o, "[");
             for (uint32_t t = 0u; t < ed->type_param_count; t++) {
                 fprintf(o, "%s%s", t == 0u ? "" : ", ", ed->type_params[t]);
+                emit_iface_bounds(o, ed->type_bounds[t], ed->type_bound_count[t]);
             }
             fprintf(o, "]");
         }
@@ -1382,9 +1442,13 @@ static void emit_iface_struct_params(FILE *o, const StructDef *sd) {
         uint32_t ti = 0u;
         uint32_t ri = 0u;
         for (uint32_t g = 0u; g < sd->generic_param_count; g++) {
-            const char *gp = sd->generic_is_type[g] ? sd->type_params[ti++]
-                                                    : sd->region_params[ri++];
-            fprintf(o, "%s%s", g == 0u ? "" : ", ", gp);
+            if (sd->generic_is_type[g]) {
+                uint32_t idx = ti++;
+                fprintf(o, "%s%s", g == 0u ? "" : ", ", sd->type_params[idx]);
+                emit_iface_bounds(o, sd->type_bounds[idx], sd->type_bound_count[idx]);
+            } else {
+                fprintf(o, "%s%s", g == 0u ? "" : ", ", sd->region_params[ri++]);
+            }
         }
         fprintf(o, "]");
     } else if (sd->type_param_count > 0u || sd->region_param_count > 0u) {
@@ -1392,11 +1456,51 @@ static void emit_iface_struct_params(FILE *o, const StructDef *sd) {
         uint32_t emitted = 0u;
         for (uint32_t t = 0u; t < sd->type_param_count; t++) {
             fprintf(o, "%s%s", emitted++ == 0u ? "" : ", ", sd->type_params[t]);
+            emit_iface_bounds(o, sd->type_bounds[t], sd->type_bound_count[t]);
         }
         for (uint32_t r = 0u; r < sd->region_param_count; r++) {
             fprintf(o, "%s%s", emitted++ == 0u ? "" : ", ", sd->region_params[r]);
         }
         fprintf(o, "]");
+    }
+}
+
+static void emit_iface_traits_impls(FILE *o, const Program *prog) {
+    for (uint32_t i = 0u; i < prog->trait_count; i++) {
+        const TraitDef *td = &prog->traits[i];
+        if (!td->is_pub || td->origin_module[0] == '\0' ||
+            strcmp(td->origin_module, prog->module_name) != 0) {
+            continue;
+        }
+        fprintf(o, "pub trait %s {\n", td->name);
+        for (uint32_t m = 0u; m < td->method_count; m++) {
+            const FnDef *fn = &td->methods[m];
+            fprintf(o, "    fn %s(", fn->name);
+            for (uint32_t p = 0u; p < fn->param_count; p++) {
+                const ParamDef *pd = &fn->params[p];
+                const char *ms = pd->mode == MODE_READ ? "read"
+                               : (pd->mode == MODE_INOUT ? "inout" : "take");
+                fprintf(o, "%s%s: %s ", p == 0u ? "" : ", ", pd->name, ms);
+                emit_rain_type(o, pd->type_ref);
+            }
+            fprintf(o, ") -> ");
+            emit_rain_type(o, fn->ret_type);
+            emit_iface_effects(o, fn);
+            fprintf(o, "\n");
+        }
+        fprintf(o, "}\n");
+    }
+    for (uint32_t i = 0u; i < prog->impl_count; i++) {
+        const ImplDef *id = &prog->impls[i];
+        if (strcmp(id->origin_module, prog->module_name) != 0) { continue; }
+        fprintf(o, "impl %s for ", id->trait_name);
+        emit_rain_type(o, id->target_type);
+        fprintf(o, " {\n");
+        for (uint32_t m = 0u; m < id->method_count; m++) {
+            fprintf(o, "    ");
+            emit_iface_fn(o, &id->methods[m]);
+        }
+        fprintf(o, "}\n");
     }
 }
 
@@ -1430,9 +1534,11 @@ bool emit_iface(const Program *prog, const char *out_path, DiagList *dl) {
         fprintf(o, "}\n");
     }
     emit_iface_enums_consts(o, prog);
+    emit_iface_traits_impls(o, prog);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         const FnDef *fn = &prog->fns[i];
         if (!fn->is_pub || fn->is_extern || fn->gen_base[0] != '\0' ||
+            strncmp(fn->name, "__impl_", 7u) == 0 ||
             strcmp(fn->name, "main") == 0 || strcmp(fn->origin_module, prog->module_name) != 0) {
             continue;
         }

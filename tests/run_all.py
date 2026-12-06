@@ -190,6 +190,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/v03b_vopr_sim.rain", ["611"]),
         ("examples/v03c_isolate.rain", ["505"]),
         ("examples/workloads/raft_lite.rain", ["1616"]),
+        ("examples/v04a_traits_luf.rain", ["522"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for rel, want in expected:
@@ -3065,6 +3066,238 @@ def audit_tiger_style() -> None:
     )
 
 
+def check_v04a_traits_and_luf(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v04a_traits_luf.rain"], env=env)
+    if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+        raise AssertionError(f"v04a inline test failed: {tr.stdout} {tr.stderr}")
+
+    with tempfile.TemporaryDirectory(prefix="rain-v04a-tests-") as tmp:
+        td = pathlib.Path(tmp)
+        lib = td / "TraitsLib.rain"
+        app = td / "TraitsApp.rain"
+        lib.write_text(
+            "module TraitsLib\n"
+            "pub trait Tag {\n"
+            "    fn tag_id(x: read Self) -> Int\n"
+            "}\n"
+            "pub value struct Item {\n"
+            "    id: Int,\n"
+            "    cat: Int\n"
+            "}\n"
+            "impl Eq for Item {\n"
+            "    fn eq(a: read Item, b: read Item) -> Bool {\n"
+            "        return a.id == b.id and a.cat == b.cat\n"
+            "    }\n"
+            "}\n"
+            "impl Tag for Item {\n"
+            "    fn tag_id(x: read Item) -> Int {\n"
+            "        return x.cat\n"
+            "    }\n"
+            "}\n"
+            "pub fn same_tag[T: Eq + Tag](a: read T, b: read T) -> Int {\n"
+            "    if Eq.eq(read a, read b) {\n"
+            "        return Tag.tag_id(read a)\n"
+            "    }\n"
+            "    return -1\n"
+            "}\n"
+        )
+        app.write_text(
+            "module TraitsApp\n"
+            "import TraitsLib\n"
+            "fn main() -> Int with Stdio {\n"
+            "    let a = Item { id: 7, cat: 42 }\n"
+            "    let b = Item { id: 7, cat: 42 }\n"
+            "    let r = TraitsLib.same_tag(read a, read b)\n"
+            "    print_int(r)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        xr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(app)], env=env)
+        if xr.returncode != 0 or xr.stdout.strip() != "42":
+            raise AssertionError(f"v04a cross-module trait run failed: rc={xr.returncode} out={xr.stdout} err={xr.stderr}")
+
+        orphan_app = td / "OrphanApp.rain"
+        orphan_app.write_text(
+            "module OrphanApp\n"
+            "import TraitsLib\n"
+            "impl Hash for Item {\n"
+            "    fn hash(x: read Item) -> Int {\n"
+            "        return x.id\n"
+            "    }\n"
+            "}\n"
+            "fn main() -> Int { return 0 }\n"
+        )
+        orp = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(orphan_app)], env=env)
+        if orp.returncode == 0 or "R315" not in orp.stdout:
+            raise AssertionError(f"v04a orphan impl should fail with R315: {orp.stdout} {orp.stderr}")
+
+        neg_cases = [
+            (
+                "missing_bound_instantiation",
+                "value struct NoEq { x: Int }\n"
+                "fn check_eq[T: Eq](a: read T, b: read T) -> Bool { return Eq.eq(read a, read b) }\n"
+                "fn main() -> Int {\n"
+                "    let p = NoEq { x: 1 }\n"
+                "    let q = NoEq { x: 1 }\n"
+                "    if check_eq(read p, read q) { return 1 }\n"
+                "    return 0\n"
+                "}\n",
+                "R315",
+            ),
+            (
+                "duck_typing_direct_bypass",
+                "fn sneak[T](a: read T, b: read T) -> Bool { return Eq.eq(read a, read b) }\n"
+                "fn main() -> Int {\n"
+                "    let x = 1\n"
+                "    let y = 1\n"
+                "    if sneak(read x, read y) { return 1 }\n"
+                "    return 0\n"
+                "}\n",
+                "R315",
+            ),
+            (
+                "duck_typing_local_alias",
+                "fn sneak[T](a: read T, b: read T) -> Bool {\n"
+                "    let x = a\n"
+                "    return Eq.eq(read x, read b)\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "duck_typing_chained_generic",
+                "fn need[U: Eq](a: read U, b: read U) -> Bool { return Eq.eq(read a, read b) }\n"
+                "fn sneak[T](a: read T, b: read T) -> Bool { return need(read a, read b) }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "duplicate_impl_coherence",
+                "value struct Foo { x: Int }\n"
+                "impl Eq for Foo { fn eq(a: read Foo, b: read Foo) -> Bool { return a.x == b.x } }\n"
+                "impl Eq for Foo { fn eq(a: read Foo, b: read Foo) -> Bool { return true } }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "builtin_prim_override",
+                "impl Eq for Int { fn eq(a: read Int, b: read Int) -> Bool { return true } }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "blanket_generic_impl",
+                "value struct Wrap[T] { v: T }\n"
+                "impl Eq for Wrap { fn eq(a: read Wrap, b: read Wrap) -> Bool { return true } }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "wrong_method_signature",
+                "value struct Foo { x: Int }\n"
+                "impl Eq for Foo { fn eq(a: read Foo, b: read Foo) -> Int { return 1 } }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "missing_trait_method",
+                "trait Two { fn a(x: read Self) -> Int\n fn b(x: read Self) -> Int }\n"
+                "value struct Foo { x: Int }\n"
+                "impl Two for Foo { fn a(x: read Foo) -> Int { return x.x } }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "luf_mutation_invalidation",
+                "wire(be) struct H { a: u32, b: u32 }\n"
+                "fn bad[r](buf: Slice(r), off0: Int) -> Int {\n"
+                "    var off = off0\n"
+                "    let sz = wire_size(H)\n"
+                "    if off >= 0 and off <= 1000 {\n"
+                "        let end = off + sz\n"
+                "        if end <= slice_len(buf) {\n"
+                "            off = off + 1\n"
+                "            let seg = buf[off .. end]\n"
+                "            let v = wire_view(H, seg)\n"
+                "            return v.a\n"
+                "        }\n"
+                "    }\n"
+                "    return 0\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R504",
+            ),
+            (
+                "luf_branch_join_drop",
+                "wire(be) struct H { a: u32, b: u32 }\n"
+                "fn bad[r](buf: Slice(r), off: Int, flag: Bool) -> Int {\n"
+                "    let sz = wire_size(H)\n"
+                "    if off >= 0 and off <= 1000 {\n"
+                "        var end = 0\n"
+                "        if flag {\n"
+                "            end = off + sz\n"
+                "        }\n"
+                "        if end <= slice_len(buf) {\n"
+                "            let seg = buf[off .. end]\n"
+                "            return slice_len(seg)\n"
+                "        }\n"
+                "    }\n"
+                "    return 0\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R504",
+            ),
+            (
+                "luf_while_loop_invalidation",
+                "wire(be) struct H { a: u32, b: u32 }\n"
+                "fn bad[r](buf: Slice(r), off0: Int) -> Int {\n"
+                "    var off = off0\n"
+                "    let sz = wire_size(H)\n"
+                "    if off >= 0 and off <= 1000 {\n"
+                "        let end = off + sz\n"
+                "        if end <= slice_len(buf) {\n"
+                "            while off < end {\n"
+                "                off = off + 1\n"
+                "                let seg = buf[off .. end]\n"
+                "                let v = wire_view(H, seg)\n"
+                "                return v.a\n"
+                "            }\n"
+                "        }\n"
+                "    }\n"
+                "    return 0\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R504",
+            ),
+        ]
+        for cname, src, want_code in neg_cases:
+            p = td / f"{cname}.rain"
+            p.write_text(src)
+            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            if r.returncode == 0 or want_code not in r.stdout:
+                raise AssertionError(
+                    f"v04a negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
+                )
+
+        old_f = td / "diff_old.rain"
+        new_f = td / "diff_new.rain"
+        old_f.write_text(
+            "module D\n"
+            "pub trait T { fn f(x: read Self) -> Int }\n"
+            "pub value struct S { a: Int }\n"
+            "impl T for S { fn f(x: read S) -> Int { return x.a } }\n"
+        )
+        new_f.write_text("module D\npub value struct S { a: Int }\n")
+        dr = run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(old_f), str(new_f)], env=env)
+        if dr.returncode != 0:
+            raise AssertionError(f"v04a rain diff failed: {dr.stderr}")
+        dobj = json.loads(dr.stdout)
+        if not dobj.get("breaking") or "T" not in dobj.get("pub_traits", {}).get("removed", []):
+            raise AssertionError(f"v04a rain diff missed breaking trait removal: {dobj}")
+    print("PASS [v0.4a traits + PLDI 2025 LUF] inline tests, cross-module .raini, 13 negative R315/R504 gates, rain diff")
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -3094,6 +3327,7 @@ def main() -> int:
         check_ffi_security_gates(cache_dir)
         check_agent_tooling(cache_dir)
         check_v03_adversarial_regressions(cache_dir)
+        check_v04a_traits_and_luf(cache_dir)
         check_deterministic_sim(cache_dir)
         check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)

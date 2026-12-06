@@ -100,7 +100,7 @@ Backed by [`docs/research/05-v02-architecture-review.md`](research/05-v02-archit
 
 ## Phase 8 — Rain v0.4: Real Systems Completeness *(In Progress)*
 Backed by [`docs/research/08-v04-architecture-plan.md`](research/08-v04-architecture-plan.md):
-- [ ] **v0.4a — Zero-Vtable Static Traits & PLDI 2025 Labeled Union-Find Wuffs:**
+- [x] **v0.4a — Zero-Vtable Static Traits & PLDI 2025 Labeled Union-Find Wuffs:**
   - Unambiguous Bison IELR(1) grammar (`trait`, `impl`, `for`, `[T: Eq + Hash]`, dotted `import std.Sort` paths; 0 conflicts).
   - Static monomorphized traits (`Eq`, `Hash`, `Ord` + user traits, qualified `Trait.method(...)` dispatch, built-in impls for `Int`/`Bool`/`Bytes`/`Slice(r)`, decidable single-impl coherence & orphan rule `R315`, zero vtables).
   - PLDI 2025 Labeled Union-Find additive affine equality domain (`x = y + c`) in `src/interval.c` proving `let end = off + hdr_sz; buf[off .. end]` + `wire_view` in $O(n \cdot \alpha(n))$, plus constructive Lean 4 theorem #23 (`luf_path_compression_preserves_affine_diff`).

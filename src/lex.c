@@ -12,6 +12,7 @@ static const KwMap KEYWORD_TABLE[] = {
     {"module", TK_MODULE},   {"import", TK_IMPORT}, {"pub", TK_PUB},
     {"value", TK_VALUE},     {"linear", TK_LINEAR}, {"arena", TK_ARENA},
     {"struct", TK_STRUCT},   {"enum", TK_ENUM},     {"const", TK_CONST},
+    {"trait", TK_TRAIT},     {"impl", TK_IMPL},     {"for", TK_FOR},
     {"extern", TK_EXTERN},   {"fn", TK_FN},         {"test", TK_TEST},
     {"let", TK_LET},         {"var", TK_VAR},       {"if", TK_IF},
     {"else", TK_ELSE},       {"while", TK_WHILE},   {"match", TK_MATCH},

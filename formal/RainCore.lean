@@ -1088,4 +1088,88 @@ theorem storage_width_write_preserves_value (w : StorageWidth) (x : Int)
   cases w <;>
     exact decode_encode_bounded _ _ _ x (by decide) (by decide) (by decide) hlo hhi
 
+structure LufState where
+  parent : Nat → Nat
+  delta : Nat → Int
+
+def LufState.Sound (st : LufState) (env : Nat → Int) : Prop :=
+  ∀ x, env x = env (st.parent x) + st.delta x
+
+def LufState.findFuel (st : LufState) : Nat → Nat → Nat × Int
+  | 0, x => (x, 0)
+  | fuel + 1, x =>
+    if st.parent x = x then (x, 0)
+    else
+      let res := st.findFuel fuel (st.parent x)
+      (res.1, st.delta x + res.2)
+
+def LufState.compress (st : LufState) (fuel x : Nat) : LufState :=
+  let res := st.findFuel fuel x
+  { parent := fun v => if v = x then res.1 else st.parent v
+    delta := fun v => if v = x then res.2 else st.delta v }
+
+def LufState.diff (st : LufState) (fuel a b : Nat) : Option Int :=
+  let ra := st.findFuel fuel a
+  let rb := st.findFuel fuel b
+  if ra.1 = rb.1 then some (ra.2 - rb.2) else none
+
+theorem luf_findFuel_sound (st : LufState) (env : Nat → Int) (hsound : st.Sound env) :
+    ∀ (fuel x : Nat), env x = env (st.findFuel fuel x).1 + (st.findFuel fuel x).2
+  | 0, x => (Int.add_zero (env x)).symm
+  | fuel + 1, x => by
+    change env x =
+      env (if st.parent x = x then (x, 0)
+           else ((st.findFuel fuel (st.parent x)).1,
+                 st.delta x + (st.findFuel fuel (st.parent x)).2)).1 +
+      (if st.parent x = x then (x, 0)
+       else ((st.findFuel fuel (st.parent x)).1,
+             st.delta x + (st.findFuel fuel (st.parent x)).2)).2
+    by_cases hself : st.parent x = x
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hself)]
+      exact (Int.add_zero (env x)).symm
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hself)]
+      have ih := luf_findFuel_sound st env hsound fuel (st.parent x)
+      have hx := hsound x
+      dsimp only
+      rw [hx, ih, Int.add_assoc, Int.add_comm (st.findFuel fuel (st.parent x)).2 (st.delta x)]
+
+theorem luf_diff_sound (st : LufState) (env : Nat → Int) (fuel a b : Nat) (d : Int)
+    (hsound : st.Sound env) (hdiff : st.diff fuel a b = some d) :
+    env a - env b = d := by
+  change (if (st.findFuel fuel a).1 = (st.findFuel fuel b).1
+          then some ((st.findFuel fuel a).2 - (st.findFuel fuel b).2)
+          else none) = some d at hdiff
+  by_cases hroot : (st.findFuel fuel a).1 = (st.findFuel fuel b).1
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true hroot)] at hdiff
+    injection hdiff with hd
+    have ha := luf_findFuel_sound st env hsound fuel a
+    have hb := luf_findFuel_sound st env hsound fuel b
+    rw [hroot] at ha
+    rw [ha, hb, ← hd]
+    rw [Int.sub_eq_add_neg, Int.neg_add, Int.add_assoc,
+        Int.add_comm (st.findFuel fuel a).2, ← Int.add_assoc,
+        ← Int.add_assoc (env (st.findFuel fuel b).1),
+        Int.add_right_neg, Int.zero_add, Int.add_comm, ← Int.sub_eq_add_neg]
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false hroot)] at hdiff
+    cases hdiff
+
+theorem luf_path_compression_preserves_affine_diff
+    (st : LufState) (env : Nat → Int) (fuel x a b : Nat)
+    (hsound : st.Sound env) :
+    let st' := st.compress fuel x
+    st'.Sound env ∧
+    (∀ d, st'.diff fuel a b = some d → env a - env b = d) := by
+  intro st'
+  have hsound' : st'.Sound env := by
+    intro v
+    change env v = env (if v = x then (st.findFuel fuel x).1 else st.parent v) +
+      (if v = x then (st.findFuel fuel x).2 else st.delta v)
+    by_cases hv : v = x
+    · subst hv
+      rw [ite_eq_left_of_eq_true _ _ (eq_true rfl), ite_eq_left_of_eq_true _ _ (eq_true rfl)]
+      exact luf_findFuel_sound st env hsound fuel v
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hv), ite_eq_right_of_eq_false _ _ (eq_false hv)]
+      exact hsound v
+  exact ⟨hsound', fun d hd => luf_diff_sound st' env fuel a b d hsound' hd⟩
+
 end RainCore

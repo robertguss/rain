@@ -19,6 +19,10 @@ enum {
     RAIN_VARIANT_ARG_MAX = 4,
     RAIN_MATCH_ARM_MAX = 64,
     RAIN_CONST_COUNT_MAX = 128,
+    RAIN_TRAIT_COUNT_MAX = 64,
+    RAIN_IMPL_COUNT_MAX = 256,
+    RAIN_TRAIT_BOUND_MAX = 4,
+    RAIN_TRAIT_METHOD_MAX = 16,
     RAIN_REGION_PARAM_MAX = 8,
     RAIN_TYPE_PARAM_MAX = 8,
     RAIN_IMPORT_COUNT_MAX = 32,
@@ -70,6 +74,9 @@ typedef enum {
     TK_STRUCT,
     TK_ENUM,
     TK_CONST,
+    TK_TRAIT,
+    TK_IMPL,
+    TK_FOR,
     TK_EXTERN,
     TK_FN,
     TK_TEST,
@@ -218,6 +225,8 @@ typedef struct {
     StructKind kind;
     WireEndian wire_endian;
     char type_params[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    char type_bounds[RAIN_TYPE_PARAM_MAX][RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t type_bound_count[RAIN_TYPE_PARAM_MAX];
     uint32_t type_param_count;
     char region_params[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t region_param_count;
@@ -251,6 +260,8 @@ typedef struct {
     uint32_t gen_arg_count;
     bool is_pub;
     char type_params[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    char type_bounds[RAIN_TYPE_PARAM_MAX][RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t type_bound_count[RAIN_TYPE_PARAM_MAX];
     uint32_t type_param_count;
     VariantDef *variants;
     uint32_t variant_count;
@@ -587,6 +598,8 @@ typedef struct {
     bool is_pub;
     bool is_extern;
     char type_params[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    char type_bounds[RAIN_TYPE_PARAM_MAX][RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t type_bound_count[RAIN_TYPE_PARAM_MAX];
     uint32_t type_param_count;
     char region_params[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t region_param_count;
@@ -607,6 +620,24 @@ typedef struct {
 
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
+    char origin_module[RAIN_IDENT_LEN_MAX];
+    bool is_pub;
+    FnDef *methods;
+    uint32_t method_count;
+    uint32_t line;
+} TraitDef;
+
+typedef struct {
+    char trait_name[RAIN_IDENT_LEN_MAX];
+    char origin_module[RAIN_IDENT_LEN_MAX];
+    TypeRef *target_type;
+    FnDef *methods;
+    uint32_t method_count;
+    uint32_t line;
+} ImplDef;
+
+typedef struct {
+    char name[RAIN_IDENT_LEN_MAX];
     const char *name_bytes;
     uint32_t name_len;
     Stmt **body;
@@ -624,6 +655,10 @@ typedef struct {
     uint32_t enum_count;
     ConstDef *consts;
     uint32_t const_count;
+    TraitDef *traits;
+    uint32_t trait_count;
+    ImplDef *impls;
+    uint32_t impl_count;
     FnDef *fns;
     uint32_t fn_count;
     TestDef *tests;
@@ -672,6 +707,19 @@ bool wire_field_offset(const Program *prog, const StructDef *sd, const char *fna
                        uint32_t *out_off, const FieldDef **out_fd);
 void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl);
 void compute_sync_callgraph(Program *prog);
+void seed_and_validate_traits(RainArena *arena, Program *prog, DiagList *dl);
+const TraitDef *find_trait_def(const Program *prog, const char *name);
+bool type_implements_trait(const Program *prog, const char *trait_name, const TypeRef *ty);
+bool check_type_param_bounds(const Program *prog,
+                             const char tparams[][RAIN_IDENT_LEN_MAX],
+                             const char tbounds[][RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX],
+                             const uint32_t tbcounts[], uint32_t tcount,
+                             TypeRef *const *actuals, uint32_t line, DiagList *dl);
+bool resolve_trait_call(RainArena *arena, const Program *prog, const TraitDef *td,
+                        Expr *call_expr, TypeRef *const *atys, TypeRef *exp_ty,
+                        DiagList *dl, TypeRef **out_ret);
+void build_impl_fn_name(const char *trait_name, const TypeRef *target_ty,
+                        const char *method_name, char out[RAIN_IDENT_LEN_MAX]);
 
 const StructDef *find_struct_def(const Program *prog, const char *name);
 const EnumDef *find_enum_def(const Program *prog, const char *name);

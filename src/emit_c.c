@@ -489,6 +489,9 @@ static bool emit_call_list(Emitter *em, const Expr *e, const char *ct, const cha
 }
 
 static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
+    if (strncmp(callee, "__trait_", 8) == 0) {
+        return true;
+    }
     if (strcmp(callee, "file_write") == 0 || strcmp(callee, "env_mock_set") == 0 ||
         strcmp(callee, "buf_append_bytes") == 0 || strcmp(callee, "file_write_buf") == 0 ||
         strcmp(callee, "bytes_eq") == 0 || strcmp(callee, "bytes_append") == 0 ||

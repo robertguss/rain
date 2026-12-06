@@ -53,11 +53,13 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
     pub_structs: Dict[str, str] = {}
     pub_enums: Dict[str, str] = {}
     pub_consts: Dict[str, str] = {}
+    pub_traits: Dict[str, str] = {}
+    pub_impls: Dict[str, str] = {}
     fns: Dict[str, Dict[str, Any]] = {}
     ffi_externs: Set[str] = set()
     top_stops = {
         "module", "import", "pub", "value", "linear", "arena",
-        "wire", "struct", "enum", "const", "extern", "fn", "test",
+        "wire", "struct", "enum", "const", "trait", "impl", "extern", "fn", "test",
     }
 
     i = 0
@@ -75,6 +77,25 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
             continue
         if v == "import" and i + 1 < n:
             i += 2
+            while i + 1 < n and toks[i][1] == ".":
+                i += 2
+            continue
+        if v == "trait" and i + 1 < n:
+            tname = toks[i + 1][1]
+            i += 2
+            body, i = read_balanced(toks, i, "{", "}")
+            if is_pub:
+                pub_traits[tname] = f"trait {tname} {{ {render_inline(body)} }}"
+            continue
+        if v == "impl" and i + 3 < n:
+            tname = toks[i + 1][1]
+            i += 2
+            if i < n and toks[i][1] == "for":
+                i += 1
+            ty_toks, i = read_type_toks(toks, i)
+            body, i = read_balanced(toks, i, "{", "}")
+            key = f"{tname} for {render_inline(ty_toks)}"
+            pub_impls[key] = f"impl {key}"
             continue
         if v == "test" and i + 1 < n:
             i += 2
@@ -197,6 +218,8 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
         "pub_structs": pub_structs,
         "pub_enums": pub_enums,
         "pub_consts": pub_consts,
+        "pub_traits": pub_traits,
+        "pub_impls": pub_impls,
         "fns": fns,
         "ffi_externs": sorted(ffi_externs),
     }
@@ -217,6 +240,8 @@ def compute_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> Dic
     st_diff = diff_dict_surface(old_s["pub_structs"], new_s["pub_structs"])
     en_diff = diff_dict_surface(old_s["pub_enums"], new_s["pub_enums"])
     cn_diff = diff_dict_surface(old_s["pub_consts"], new_s["pub_consts"])
+    tr_diff = diff_dict_surface(old_s["pub_traits"], new_s["pub_traits"])
+    im_diff = diff_dict_surface(old_s["pub_impls"], new_s["pub_impls"])
 
     old_pub_fns = {k: v for k, v in old_s["fns"].items() if v["pub"] and not v["extern"]}
     new_pub_fns = {k: v for k, v in new_s["fns"].items() if v["pub"] and not v["extern"]}
@@ -265,6 +290,9 @@ def compute_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> Dic
         or en_diff["changed"]
         or cn_diff["removed"]
         or cn_diff["changed"]
+        or tr_diff["removed"]
+        or tr_diff["changed"]
+        or im_diff["removed"]
         or fn_removed
         or fn_changed
     )
@@ -278,6 +306,8 @@ def compute_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> Dic
         "pub_structs": st_diff,
         "pub_enums": en_diff,
         "pub_consts": cn_diff,
+        "pub_traits": tr_diff,
+        "pub_impls": im_diff,
         "pub_fns": {"added": fn_added, "removed": fn_removed, "changed": fn_changed},
         "effect_deltas": effect_deltas,
         "ffi_externs": {"added": ffi_added, "removed": ffi_removed},
@@ -304,7 +334,7 @@ def format_diff_text(report: Dict[str, Any]) -> str:
     if pf["added"] or pf["removed"] or pf["changed"]:
         chg = [c["name"] for c in pf["changed"]]
         lines.append(f"  pub_fns: +{pf['added']} -{pf['removed']} ~{chg}")
-    for key in ("pub_structs", "pub_enums", "pub_consts"):
+    for key in ("pub_structs", "pub_enums", "pub_consts", "pub_traits", "pub_impls"):
         sec = report[key]
         if sec["added"] or sec["removed"] or sec["changed"]:
             lines.append(f"  {key}: +{sec['added']} -{sec['removed']} ~{sec['changed']}")

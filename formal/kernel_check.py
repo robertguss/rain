@@ -59,6 +59,7 @@ LOCKED_THEOREMS = [
     "RainCore.storage_width_write_preserves_value",
     "RainCore.isolate_unwind_executes_lifo_reverse_alloc_order",
     "RainCore.isolate_well_typed_zero_live_leaks",
+    "RainCore.luf_path_compression_preserves_affine_diff",
 ]
 
 TOP_DECL_RE = re.compile(r"^(abbrev|inductive|structure|def|theorem|end)\b")
