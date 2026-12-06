@@ -20,13 +20,15 @@ Every Rain type belongs to exactly one ownership class:
 
 | Class | Types | Semantics |
 | --- | --- | --- |
-| **`Free`** *(copyable)* | `Int`, `Bool`, `Unit`, `Slice(r)`, `Handle(T, r)`, `Cown(T)`, `value struct` (with all-`Free` fields), region view `struct Name[r]` (with all-`Free` fields) | Freely duplicated; may be passed bare or with `read`; immutable `Free` values may be read inside `when(...)`. |
+| **`Free`** *(copyable)* | `Int`, `Bool`, `Unit`, `Slice(r)`, `Handle(T, r)`, `PoolHandle(T, r)`, `Cown(T)`, `value struct` (with all-`Free` fields), region view `struct Name[r]` (with all-`Free` fields) | Freely duplicated; may be passed bare or with `read`; immutable `Free` values may be read inside `when(...)`. |
 | **`Owned`** *(move-only)* | `Bytes`, `Str`, plain `struct`s (containing any non-`Free`, non-`Linear` field) | Single owner; passing by `take` moves ownership and invalidates further use; auto-reclaimed at scope exit. |
-| **`Linear`** *(must-consume)* | `Arena(T)`, `linear struct`s, any struct or `Result` wrapping a `Linear` type | Must be consumed **exact once** on every path (normal exit, `if`/`else`, `try`). Never silently dropped. |
+| **`Linear`** *(must-consume)* | `Arena(T)`, `FrozenArena(T)`, `Pool(T)`, `List(T)`, `ByteBuf`, `TcpListener`, `TcpStream`, `linear struct`s, any struct or `Result` wrapping a `Linear` type | Must be consumed **exact once** on every path (normal exit, `if`/`else`, `try`, `match`). Never silently dropped. |
 
-### Region-Branded Subclasses
-1. **Interior Pointer Views (`Slice(r)` and structs containing `Slice(r)`):** Borrow memory directly from an owner. While live, the owner cannot be mutated (`inout`), reassigned, or moved/freed (`take`).
-2. **Arena Handle Tokens (`Handle(T, r)`):** Region-branded index/generation tokens into `Arena(T)`. While live, the owning arena **may** be mutated via `inout` (supporting cyclic graphs and dynamic insertion), while still statically preventing move/free (`take`), reassignment, scope escape, thread send, and cross-arena misuse (`R109`).
+### Region-Branded Subclasses & Borrowing
+1. **Interior Pointer Views (`Slice(r)` and structs containing `Slice(r)`):** Borrow memory directly from an owner. While live (until their **non-lexical last use** in the current block), the owner cannot be mutated (`inout`), reassigned, or moved/freed (`take`). Once a view has no remaining uses in the block or enclosing loops, the owner is released automatically without extra brace scopes.
+2. **Monotonic Arena Handles (`Handle(T, r)` into `Arena(T)` / `FrozenArena(T)`):** Region-branded index tokens. Monotonic arenas (never calling `arena_remove`) support direct infallible indexing (`a[h]`, `a[h].field = v`, `a[h].field +%= 1`) with zero `Result` unwrapping and zero generation checks (`R109` rejects mixing `arena_remove` and `a[h]` on the same arena). Calling $O(1)$ `freeze(take a)` converts a monotonic `Arena(T)` into a `FrozenArena(T)` that preserves all existing `Handle(T, r)` validity and can be shared read-only across `scope { spawn [fa, h1, h2] { ... } }` threads with zero locks.
+3. **Removable Pool Handles (`PoolHandle(T, r)` into `Pool(T)`):** Generational slab with immediate ABA-safe slot reuse; `pool_get`/`pool_set`/`pool_remove` return `Result` and reject stale/cross-pool handles (`R109`).
+4. **Local Field-Path Disjointness:** Distinct struct field paths (`inout p.a, inout p.b` or `inout p.a, read p.b`) are permitted in the same call while overlapping prefixes (`inout p, read p.a` or `inout p.a, inout p.a`) are rejected (`R107`).
 
 ---
 
@@ -80,7 +82,7 @@ fn parse_request[r](buf: read[r] Bytes) -> Result(RequestView(r), Int) {
 - Built-in memory, concurrency & effect primitives (all panic-free):
   - `Bytes` & `Slice(r)`: `bytes_len`, `bytes_print`, `bytes_push_byte`, `bytes_byte_at`, `bytes_eq`, `bytes_append`, `bytes_append_int`, `bytes_slice`, `bytes_from_slice`, `slice_len`, `slice_print`, `slice_byte_at`, `slice_eq`, `slice_eq_bytes`, `slice_find_byte`, `slice_parse_int`.
   - Linear `List(T)` & `ByteBuf`: `list_new(T, cap)`, `list_free(take xs)`, `list_len`, `list_push`, `list_get`, `list_set`, `list_pop`; `buf_new(cap)`, `buf_free(take b)`, `buf_len`, `buf_byte_at`, `buf_push_byte`, `buf_append_bytes`, `buf_append_slice`, `buf_append_int`, `buf_slice(read b, start, len)` (region-checked against `b`, enforcing `R104` on concurrent mutation). Both work natively with `with var ... close`.
-  - `Arena(T)` & `Handle(T, r)`: `arena_new(T, cap)`, `arena_free(take a)`, `arena_len`, `arena_push`, `arena_get`, `arena_set`, `arena_remove`, `handle_id`.
+  - `Arena(T)`, `FrozenArena(T)` & `Pool(T)`: `arena_new(T, cap)`, `arena_free(take a)`, `arena_len`, `arena_push`, `a[h]`/`a[h].f` (infallible monotonic access), `freeze(take a)` -> `FrozenArena(T)` (`fa[h]`, `frozen_len`, `frozen_free`), `arena_get`/`arena_set`/`arena_remove`, `handle_id`; `pool_new(T, cap)`, `pool_free(take p)`, `pool_len`, `pool_push`, `pool_get`, `pool_set`, `pool_remove`, `pool_handle_id`.
   - `Cown(T)` & `when`: `cown_new(val)`, `cown_id(c)`, `cown_read(c)` (atomic `Free`-payload snapshot, rejecting non-`Free` with `R602`), canonical ascending lock order in `when (a, b) { ... }` (`R601` invalid capture, `R602` non-cown / region-or-linear payload, `R603` duplicate cown, `R605` return/try inside when, `R606` nested `when`, `scope`, `cown_read`, blocking `Net`/`Files`/`Ffi`, or transitive call-graph sync inside `when` to statically close ABBA deadlocks).
   - Structured `scope { spawn [snap, var out] { ... } }`: fork-join OS threads inheriting active lexical effect handlers, rejecting sibling mutable races and unlisted captures (`R604`).
   - Lexical OS Capabilities (`with Net, Files, Clock, Env, Stdio`): zero ambient authority; every OS builtin requires its effect or lexical `handle` block (otherwise `R501`):

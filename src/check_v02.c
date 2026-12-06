@@ -141,6 +141,31 @@ TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, ui
     return type_make(ck->arena, ed->name, NULL, NULL);
 }
 
+static TypeRef *check_lvalue_arena_index(Checker *ck, Expr *lhs, TypeRef *bt,
+                                         TypeRef *it, Env *env) {
+    char areg[RAIN_IDENT_LEN_MAX] = "@tmp";
+    if (lhs->u.index_expr.base->kind == EX_VAR) {
+        VarBind *vb = env_find(env, lhs->u.index_expr.base->u.var_name);
+        if (vb != NULL) {
+            if (vb->arena_removed) {
+                diag_add(ck->dl, "R109", lhs->line, lhs->col,
+                         "cannot infallibly mutate Arena after arena_remove",
+                         "use Pool(T) for removable slabs");
+            }
+            vb->arena_infallible = true;
+            owner_region_for_var(vb, areg);
+        }
+    }
+    if (strcmp(it->name, "Handle") != 0 || it->arg0 == NULL || it->arg1 == NULL ||
+        !type_eq(it->arg0, bt->arg0) || strcmp(it->arg1->name, areg) != 0) {
+        diag_add(ck->dl, "R109", lhs->line, lhs->col,
+                 "invalid or cross-arena Handle in arena[h] assignment",
+                 "pass a Handle(T, r) belonging to this exact Arena");
+    }
+    lhs->resolved_type = bt->arg0;
+    return bt->arg0;
+}
+
 static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
                                   TypeRef *ret_ty, uint32_t effs) {
     if (lhs->kind == EX_VAR) {
@@ -171,6 +196,9 @@ static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
     if (lhs->kind == EX_INDEX) {
         TypeRef *bt = check_lvalue_type(ck, lhs->u.index_expr.base, env, ret_ty, effs);
         TypeRef *it = check_expr(ck, lhs->u.index_expr.index, env, ret_ty, effs, MODE_READ);
+        if (strcmp(bt->name, "Arena") == 0 && bt->arg0 != NULL) {
+            return check_lvalue_arena_index(ck, lhs, bt, it, env);
+        }
         if (!type_eq(it, &TY_INT)) {
             diag_add(ck->dl, "R303", lhs->line, lhs->col, "index assignment requires Int index",
                      "pass an Int index");
@@ -185,7 +213,7 @@ static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
         }
         diag_add(ck->dl, "R302", lhs->line, lhs->col,
                  "cannot assign through index on immutable or non-indexable type",
-                 "mutate only var/inout List(T), ByteBuf, or Bytes");
+                 "mutate only var/inout List(T), Arena(T), ByteBuf, or Bytes");
         lhs->resolved_type = &TY_UNIT;
         return &TY_UNIT;
     }

@@ -181,6 +181,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"]),
         ("examples/wuffs_bounds.rain", ["60", "30", "264", "198", "160", "65", "67", "1"]),
         ("examples/ergonomics_v02.rain", ["74", "72", "2", "42", "42", "9", "255", "6", "147", "25"]),
+        ("examples/region_memory_v02.rain", ["155", "648", "48"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     for rel, want in expected:
@@ -749,6 +750,71 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "module T\nfn good(d: Int) -> Result(Int, Int) { var xs = try list_new(Int, 4)\n defer list_free(take xs)\n let q = try div_checked(10, d)\n return ok(q) }\n",
             None,
         ),
+        (
+            "reject_arena_index_after_remove",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n defer arena_free(take a)\n let h = try arena_push(inout a, N { v: 1 })\n _ = try arena_remove(inout a, h)\n return ok(a[h].v) }\n",
+            "R109",
+        ),
+        (
+            "reject_arena_remove_after_index",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n defer arena_free(take a)\n let h = try arena_push(inout a, N { v: 1 })\n let x = a[h].v\n _ = try arena_remove(inout a, h)\n return ok(x) }\n",
+            "R109",
+        ),
+        (
+            "reject_freeze_after_remove",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n defer arena_free(take a)\n let h = try arena_push(inout a, N { v: 1 })\n _ = try arena_remove(inout a, h)\n let fa = freeze(take a)\n defer frozen_free(take fa)\n return ok(frozen_len(read fa)) }\n",
+            "R109",
+        ),
+        (
+            "reject_freeze_twice",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n defer arena_free(take a)\n let fa = freeze(take a)\n defer frozen_free(take fa)\n let fb = freeze(take a)\n defer frozen_free(take fb)\n return ok(0) }\n",
+            "R206",
+        ),
+        (
+            "reject_frozen_arena_mutate_index",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n defer arena_free(take a)\n let h = try arena_push(inout a, N { v: 1 })\n var fa = freeze(take a)\n defer frozen_free(take fa)\n fa[h].v = 2\n return ok(0) }\n",
+            "R302",
+        ),
+        (
+            "reject_frozen_arena_spawn_mut",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n defer arena_free(take a)\n var fa = freeze(take a)\n defer frozen_free(take fa)\n scope { spawn [var fa] { _ = frozen_len(read fa) } }\n return ok(0) }\n",
+            "R604",
+        ),
+        (
+            "reject_frozen_free_while_handle_used_later",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var a = try arena_new(N, 4)\n let h = try arena_push(inout a, N { v: 1 })\n let fa = freeze(take a)\n frozen_free(take fa)\n return ok(handle_id(h)) }\n",
+            "R105",
+        ),
+        (
+            "reject_pool_cross_pool_handle",
+            "module T\nvalue struct N { v: Int }\nfn bad() -> Result(Int, Int) { var p1 = try pool_new(N, 4)\n defer pool_free(take p1)\n var p2 = try pool_new(N, 4)\n defer pool_free(take p2)\n let h1 = try pool_push(inout p1, N { v: 1 })\n let got = try pool_get(read p2, h1)\n return ok(got.v) }\n",
+            "R109",
+        ),
+        (
+            "reject_field_path_overlap_alias",
+            "module T\nvalue struct P { a: Int, b: Int }\nfn f(x: inout P, y: read Int) -> Unit { x.a +%= y }\nfn bad() -> Unit { var p = P { a: 1, b: 2 }\n f(inout p, read p.a) }\n",
+            "R107",
+        ),
+        (
+            "reject_field_path_same_field_inout",
+            "module T\nvalue struct P { a: Int, b: Int }\nfn sw(x: inout Int, y: inout Int) -> Unit { let t = x\n x = y\n y = t }\nfn bad() -> Unit { var p = P { a: 1, b: 2 }\n sw(inout p.a, inout p.a) }\n",
+            "R107",
+        ),
+        (
+            "accept_field_path_disjoint_alias",
+            "module T\nvalue struct P { a: Int, b: Int }\nfn sw(x: inout Int, y: inout Int) -> Unit { let t = x\n x = y\n y = t }\nfn add(x: inout Int, y: read Int) -> Unit { x +%= y }\nfn good() -> Int { var p = P { a: 1, b: 2 }\n sw(inout p.a, inout p.b)\n add(inout p.a, read p.b)\n return p.a }\n",
+            None,
+        ),
+        (
+            "accept_nll_last_use_release",
+            "module T\nfn good() -> Result(Int, Int) { var buf = \"hi\"\n let s = try bytes_slice(read buf, 0, 2)\n let n = slice_len(s)\n _ = try bytes_push_byte(inout buf, '!')\n return ok(n +% bytes_len(read buf)) }\n",
+            None,
+        ),
+        (
+            "reject_nll_still_used_after_mutate",
+            "module T\nfn bad() -> Result(Int, Int) { var buf = \"hi\"\n let s = try bytes_slice(read buf, 0, 2)\n _ = try bytes_push_byte(inout buf, '!')\n return ok(slice_len(s)) }\n",
+            "R104",
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="rain-cases-") as tmpd:
@@ -796,6 +862,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/workloads/http_server.rain", 1),
         ("examples/wuffs_bounds.rain", 1),
         ("examples/ergonomics_v02.rain", 1),
+        ("examples/region_memory_v02.rain", 1),
     ]:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         if res.returncode != 0:
@@ -803,7 +870,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 14/14 inline tests across 12 modules")
+    print("PASS [rain test --json --sanitize] 15/15 inline tests across 13 modules")
 
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
@@ -934,6 +1001,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
         for wrel, wwant in [
             ("examples/workloads/kv_store.rain", ["4000", "4000", "4"]),
             ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"]),
+            ("examples/region_memory_v02.rain", ["155", "648", "48"]),
         ]:
             wc = td / (pathlib.Path(wrel).stem + ".c")
             wbin = td / (pathlib.Path(wrel).stem + "_tsan")
@@ -1242,7 +1310,7 @@ def main() -> int:
     if f.returncode != 0:
         sys.stderr.write(f.stdout + f.stderr)
         return 1
-    print("PASS [formal Lean 4] 14/14 locked theorems + tamper checks")
+    print("PASS [formal Lean 4] 16/16 locked theorems + tamper checks")
 
     tla = run_cmd([sys.executable, "formal/tla/check_tla.py"])
     if tla.returncode != 0:

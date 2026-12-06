@@ -6,6 +6,8 @@ typedef struct {
     uint32_t result_count;
     char arenas[RAIN_ARENA_TYPE_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t arena_count;
+    char pools[RAIN_ARENA_TYPE_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t pool_count;
     char lists[RAIN_ARENA_TYPE_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t list_count;
     char cowns[RAIN_COWN_TYPE_MAX][RAIN_IDENT_LEN_MAX];
@@ -20,6 +22,12 @@ static void c_mangle_name(const TypeRef *ty, char buf[128]) {
         strcpy(buf, "Slice");
     } else if (strcmp(ty->name, "Arena") == 0 && ty->arg0 != NULL) {
         snprintf(buf, 128, "Arena_%s", ty->arg0->name);
+    } else if (strcmp(ty->name, "FrozenArena") == 0 && ty->arg0 != NULL) {
+        snprintf(buf, 128, "FrozenArena_%s", ty->arg0->name);
+    } else if (strcmp(ty->name, "Pool") == 0 && ty->arg0 != NULL) {
+        snprintf(buf, 128, "Pool_%s", ty->arg0->name);
+    } else if (strcmp(ty->name, "PoolHandle") == 0 && ty->arg0 != NULL) {
+        snprintf(buf, 128, "PoolHandle_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "List") == 0 && ty->arg0 != NULL) {
         snprintf(buf, 128, "List_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "Handle") == 0 && ty->arg0 != NULL) {
@@ -52,6 +60,12 @@ void c_type_name(const TypeRef *ty, char buf[128]) {
         strcpy(buf, "Rain_Slice");
     } else if (strcmp(ty->name, "Arena") == 0 && ty->arg0 != NULL) {
         snprintf(buf, 128, "Rain_Arena_%s", ty->arg0->name);
+    } else if (strcmp(ty->name, "FrozenArena") == 0 && ty->arg0 != NULL) {
+        snprintf(buf, 128, "Rain_FrozenArena_%s", ty->arg0->name);
+    } else if (strcmp(ty->name, "Pool") == 0 && ty->arg0 != NULL) {
+        snprintf(buf, 128, "Rain_Pool_%s", ty->arg0->name);
+    } else if (strcmp(ty->name, "PoolHandle") == 0 && ty->arg0 != NULL) {
+        snprintf(buf, 128, "Rain_PoolHandle_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "List") == 0 && ty->arg0 != NULL) {
         snprintf(buf, 128, "Rain_List_%s", ty->arg0->name);
     } else if (strcmp(ty->name, "Handle") == 0 && ty->arg0 != NULL) {
@@ -147,10 +161,26 @@ static void record_list_elem(TypeCollector *tc, const char *elem_name) {
     tc->list_count += 1u;
 }
 
+static void record_pool_elem(TypeCollector *tc, const char *elem_name) {
+    assert(tc != NULL);
+    assert(elem_name != NULL);
+    for (uint32_t i = 0u; i < tc->pool_count; i++) {
+        if (strcmp(tc->pools[i], elem_name) == 0) { return; }
+    }
+    assert(tc->pool_count < RAIN_ARENA_TYPE_MAX);
+    strncpy(tc->pools[tc->pool_count], elem_name, RAIN_IDENT_LEN_MAX - 1u);
+    tc->pool_count += 1u;
+}
+
 static void scan_type_arenas(TypeCollector *tc, const TypeRef *ty) {
     if (ty == NULL) { return; }
-    if ((strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "Handle") == 0) && ty->arg0 != NULL) {
+    if ((strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "FrozenArena") == 0 ||
+         strcmp(ty->name, "Handle") == 0) && ty->arg0 != NULL) {
         record_arena_elem(tc, ty->arg0->name);
+    }
+    if ((strcmp(ty->name, "Pool") == 0 || strcmp(ty->name, "PoolHandle") == 0) &&
+        ty->arg0 != NULL) {
+        record_pool_elem(tc, ty->arg0->name);
     }
     if (strcmp(ty->name, "List") == 0 && ty->arg0 != NULL) {
         record_list_elem(tc, ty->arg0->name);
@@ -349,9 +379,10 @@ static void emit_arena_ops_for(FILE *o, const char *tn) {
     fprintf(o, "static inline RainRes_Handle_%s_Int rain_arena_push_%s("
                "Rain_Arena_%s *a, %s v) {\n", tn, tn, tn, ct);
     fprintf(o, "    uint32_t slot = a->cap;\n");
-    fprintf(o, "    if (a->len < a->cap) { slot = a->len++; }\n");
-    fprintf(o, "    else { for (uint32_t i = 0u; i < a->cap; i++)"
-               " { if (!a->alive[i]) { slot = i; break; } } }\n");
+    fprintf(o, "    if (a->alive_count < a->len) {\n");
+    fprintf(o, "        for (uint32_t i = 0u; i < a->len; i++)"
+               " { if (!a->alive[i]) { slot = i; break; } }\n");
+    fprintf(o, "    } else if (a->len < a->cap) { slot = a->len++; }\n");
     fprintf(o, "    if (slot >= a->cap)\n");
     fprintf(o, "        return (RainRes_Handle_%s_Int){ .is_ok = false, .err = 2 };\n", tn);
     fprintf(o, "    if (a->gens[slot] == 0u) a->gens[slot] = 1u;\n");
@@ -371,6 +402,67 @@ static void emit_arena_ops_for(FILE *o, const char *tn) {
     fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
     fprintf(o, "static inline RainRes_Unit_Int rain_arena_remove_%s("
                "Rain_Arena_%s *a, Rain_Handle_%s h) {\n", tn, tn, tn);
+    fprintf(o, "    if (h.index >= a->cap || !a->alive[h.index] || a->gens[h.index] != h.gen)\n");
+    fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    a->alive[h.index] = false; a->gens[h.index] += 1u; a->alive_count -= 1u;\n");
+    fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
+    fprintf(o, "static inline Rain_FrozenArena_%s rain_freeze_%s("
+               "Rain_Arena_%s *a) {\n", tn, tn, tn);
+    fprintf(o, "    Rain_FrozenArena_%s f = *a;\n", tn);
+    fprintf(o, "    a->items = NULL; a->gens = NULL; a->alive = NULL; return f;\n}\n");
+    fprintf(o, "static inline int rain_frozen_free_%s(Rain_FrozenArena_%s a) {\n", tn, tn);
+    fprintf(o, "    free(a.items); free(a.gens); free(a.alive); return 0;\n}\n");
+    fprintf(o, "static inline int64_t rain_frozen_len_%s("
+               "const Rain_FrozenArena_%s *a) {\n", tn, tn);
+    fprintf(o, "    return (int64_t)a->alive_count;\n}\n");
+}
+
+static void emit_pool_ops_for(FILE *o, const char *tn) {
+    char ct[128];
+    TypeRef et = {"", NULL, NULL};
+    strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
+    c_type_name(&et, ct);
+    fprintf(o, "\nstatic inline RainRes_Pool_%s_Int rain_pool_new_%s(int64_t cap) {\n", tn, tn);
+    fprintf(o, "    if (cap <= 0 || cap > 65536)\n");
+    fprintf(o, "        return (RainRes_Pool_%s_Int){ .is_ok = false, .err = 1 };\n", tn);
+    fprintf(o, "    Rain_Pool_%s a; memset(&a, 0, sizeof(a)); a.cap = (uint32_t)cap;\n", tn);
+    fprintf(o, "    a.items = (%s *)calloc(a.cap, sizeof(%s));\n", ct, ct);
+    fprintf(o, "    a.gens = (uint32_t *)calloc(a.cap, sizeof(uint32_t));\n");
+    fprintf(o, "    a.alive = (bool *)calloc(a.cap, sizeof(bool));\n");
+    fprintf(o, "    if (!a.items || !a.gens || !a.alive) {\n");
+    fprintf(o, "        free(a.items); free(a.gens); free(a.alive);\n");
+    fprintf(o, "        return (RainRes_Pool_%s_Int){ .is_ok = false, .err = 2 };\n    }\n", tn);
+    fprintf(o, "    return (RainRes_Pool_%s_Int){ .is_ok = true, .ok = a };\n}\n", tn);
+    fprintf(o, "static inline int rain_pool_free_%s(Rain_Pool_%s a) {\n", tn, tn);
+    fprintf(o, "    free(a.items); free(a.gens); free(a.alive); return 0;\n}\n");
+    fprintf(o, "static inline int64_t rain_pool_len_%s(const Rain_Pool_%s *a) {\n", tn, tn);
+    fprintf(o, "    return (int64_t)a->alive_count;\n}\n");
+    fprintf(o, "static inline RainRes_PoolHandle_%s_Int rain_pool_push_%s("
+               "Rain_Pool_%s *a, %s v) {\n", tn, tn, tn, ct);
+    fprintf(o, "    uint32_t slot = a->cap;\n");
+    fprintf(o, "    if (a->alive_count < a->len) {\n");
+    fprintf(o, "        for (uint32_t i = 0u; i < a->len; i++)"
+               " { if (!a->alive[i]) { slot = i; break; } }\n");
+    fprintf(o, "    } else if (a->len < a->cap) { slot = a->len++; }\n");
+    fprintf(o, "    if (slot >= a->cap)\n");
+    fprintf(o, "        return (RainRes_PoolHandle_%s_Int){ .is_ok = false, .err = 2 };\n", tn);
+    fprintf(o, "    if (a->gens[slot] == 0u) a->gens[slot] = 1u;\n");
+    fprintf(o, "    a->items[slot] = v; a->alive[slot] = true; a->alive_count += 1u;\n");
+    fprintf(o, "    return (RainRes_PoolHandle_%s_Int){ .is_ok = true,\n", tn);
+    fprintf(o, "        .ok = { .index = slot, .gen = a->gens[slot] } };\n}\n");
+    fprintf(o, "static inline RainRes_%s_Int rain_pool_get_%s("
+               "const Rain_Pool_%s *a, Rain_PoolHandle_%s h) {\n", tn, tn, tn, tn);
+    fprintf(o, "    if (h.index >= a->cap || !a->alive[h.index] || a->gens[h.index] != h.gen)\n");
+    fprintf(o, "        return (RainRes_%s_Int){ .is_ok = false, .err = 1 };\n", tn);
+    fprintf(o, "    return (RainRes_%s_Int){ .is_ok = true, .ok = a->items[h.index] };\n}\n", tn);
+    fprintf(o, "static inline RainRes_Unit_Int rain_pool_set_%s("
+               "Rain_Pool_%s *a, Rain_PoolHandle_%s h, %s v) {\n", tn, tn, tn, ct);
+    fprintf(o, "    if (h.index >= a->cap || !a->alive[h.index] || a->gens[h.index] != h.gen)\n");
+    fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    a->items[h.index] = v;\n");
+    fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
+    fprintf(o, "static inline RainRes_Unit_Int rain_pool_remove_%s("
+               "Rain_Pool_%s *a, Rain_PoolHandle_%s h) {\n", tn, tn, tn);
     fprintf(o, "    if (h.index >= a->cap || !a->alive[h.index] || a->gens[h.index] != h.gen)\n");
     fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };\n");
     fprintf(o, "    a->alive[h.index] = false; a->gens[h.index] += 1u; a->alive_count -= 1u;\n");
@@ -448,6 +540,46 @@ static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
         emit_result_typedef(tc, &rl);
         emit_result_typedef(tc, &re);
     }
+    for (uint32_t i = 0u; i < tc->pool_count; i++) {
+        TypeRef et = {"", NULL, NULL};
+        strncpy(et.name, tc->pools[i], RAIN_IDENT_LEN_MAX - 1u);
+        TypeRef pt = {"Pool", &et, NULL};
+        TypeRef ht = {"PoolHandle", &et, NULL};
+        TypeRef rp = {"Result", &pt, &ti};
+        TypeRef rh = {"Result", &ht, &ti};
+        TypeRef re = {"Result", &et, &ti};
+        emit_result_typedef(tc, &rp);
+        emit_result_typedef(tc, &rh);
+        emit_result_typedef(tc, &re);
+    }
+}
+
+static void emit_slab_result_typedefs(TypeCollector *tc) {
+    TypeRef ti = {"Int", NULL, NULL};
+    for (uint32_t i = 0u; i < tc->arena_count; i++) {
+        TypeRef et = {"", NULL, NULL};
+        strncpy(et.name, tc->arenas[i], RAIN_IDENT_LEN_MAX - 1u);
+        TypeRef at = {"Arena", &et, NULL};
+        TypeRef ht = {"Handle", &et, NULL};
+        TypeRef ra = {"Result", &at, &ti};
+        TypeRef rh = {"Result", &ht, &ti};
+        TypeRef re = {"Result", &et, &ti};
+        emit_result_typedef(tc, &ra);
+        emit_result_typedef(tc, &rh);
+        emit_result_typedef(tc, &re);
+    }
+    for (uint32_t i = 0u; i < tc->pool_count; i++) {
+        TypeRef et = {"", NULL, NULL};
+        strncpy(et.name, tc->pools[i], RAIN_IDENT_LEN_MAX - 1u);
+        TypeRef pt = {"Pool", &et, NULL};
+        TypeRef ht = {"PoolHandle", &et, NULL};
+        TypeRef rp = {"Result", &pt, &ti};
+        TypeRef rh = {"Result", &ht, &ti};
+        TypeRef re = {"Result", &et, &ti};
+        emit_result_typedef(tc, &rp);
+        emit_result_typedef(tc, &rh);
+        emit_result_typedef(tc, &re);
+    }
 }
 
 static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollector *tc) {
@@ -471,6 +603,18 @@ static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollec
         fprintf(o, "typedef struct { %s *items; uint32_t *gens; bool *alive;"
                    " uint32_t len; uint32_t alive_count; uint32_t cap; } Rain_Arena_%s;\n",
                 ct, tn);
+        fprintf(o, "typedef Rain_Arena_%s Rain_FrozenArena_%s;\n", tn, tn);
+    }
+    for (uint32_t i = 0u; i < tc->pool_count; i++) {
+        const char *tn = tc->pools[i];
+        char ct[128];
+        TypeRef et = {"", NULL, NULL};
+        strncpy(et.name, tn, RAIN_IDENT_LEN_MAX - 1u);
+        c_type_name(&et, ct);
+        fprintf(o, "typedef struct { uint32_t index; uint32_t gen; } Rain_PoolHandle_%s;\n", tn);
+        fprintf(o, "typedef struct { %s *items; uint32_t *gens; bool *alive;"
+                   " uint32_t len; uint32_t alive_count; uint32_t cap; } Rain_Pool_%s;\n",
+                ct, tn);
     }
     if (tc->cown_count > 0u) {
         emit_cown_runtime(o, tc);
@@ -488,18 +632,7 @@ static void emit_arena_and_result_decls(FILE *o, const Program *prog, TypeCollec
     emit_result_typedef(tc, &trs);
     emit_result_typedef(tc, &trb);
     emit_list_and_sys_results(o, tc);
-    for (uint32_t i = 0u; i < tc->arena_count; i++) {
-        TypeRef et = {"", NULL, NULL};
-        strncpy(et.name, tc->arenas[i], RAIN_IDENT_LEN_MAX - 1u);
-        TypeRef at = {"Arena", &et, NULL};
-        TypeRef ht = {"Handle", &et, NULL};
-        TypeRef ra = {"Result", &at, &ti};
-        TypeRef rh = {"Result", &ht, &ti};
-        TypeRef re = {"Result", &et, &ti};
-        emit_result_typedef(tc, &ra);
-        emit_result_typedef(tc, &rh);
-        emit_result_typedef(tc, &re);
-    }
+    emit_slab_result_typedefs(tc);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         emit_result_typedef(tc, prog->fns[i].ret_type);
         for (uint32_t p = 0u; p < prog->fns[i].param_count; p++) {
@@ -584,6 +717,9 @@ void emit_runtime_preamble(FILE *o, const Program *prog) {
     emit_sys_runtime(o);
     for (uint32_t i = 0u; i < tc.arena_count; i++) {
         emit_arena_ops_for(o, tc.arenas[i]);
+    }
+    for (uint32_t i = 0u; i < tc.pool_count; i++) {
+        emit_pool_ops_for(o, tc.pools[i]);
     }
     for (uint32_t i = 0u; i < tc.list_count; i++) {
         emit_list_ops_for(o, tc.lists[i]);

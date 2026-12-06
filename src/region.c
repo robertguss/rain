@@ -120,7 +120,8 @@ TypeRef *type_make(RainArena *arena, const char *name, TypeRef *arg0, TypeRef *a
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
-    if (strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "List") == 0 ||
+    if (strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "FrozenArena") == 0 ||
+        strcmp(ty->name, "Pool") == 0 || strcmp(ty->name, "List") == 0 ||
         strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
         strcmp(ty->name, "TcpStream") == 0) {
         return true;
@@ -156,10 +157,12 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return true; }
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
-        strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "Cown") == 0) {
+        strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
+        strcmp(ty->name, "Cown") == 0) {
         return true;
     }
     if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Arena") == 0 ||
+        strcmp(ty->name, "FrozenArena") == 0 || strcmp(ty->name, "Pool") == 0 ||
         strcmp(ty->name, "List") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
         strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0) {
         return false;
@@ -227,7 +230,7 @@ bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth) {
 bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
-    if (strcmp(ty->name, "Handle") == 0) { return true; }
+    if (strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0) { return true; }
     if (strcmp(ty->name, "Slice") == 0) { return false; }
     if (strcmp(ty->name, "Result") == 0) {
         return type_has_arena_handle(prog, ty->arg0, depth + 1u) ||
@@ -250,7 +253,8 @@ const char *type_extract_region(const Program *prog, const TypeRef *ty, uint32_t
         if (strcmp(ty->arg0->name, "static") == 0) { return NULL; }
         return ty->arg0->name;
     }
-    if (strcmp(ty->name, "Handle") == 0 && ty->arg1 != NULL) {
+    if ((strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0) &&
+        ty->arg1 != NULL) {
         return ty->arg1->name;
     }
     if (strcmp(ty->name, "Result") == 0) {

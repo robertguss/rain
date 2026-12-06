@@ -323,8 +323,12 @@ static Interval builtin_return_iv(const IState *s, const Expr *e) {
         if (strcmp(c, "list_len") == 0) { return iv_make(0, 262144); }
         return iv_make(0, 4194304);
     }
-    if (strcmp(c, "arena_len") == 0) { return iv_make(0, 65536); }
-    if (strcmp(c, "handle_id") == 0 || strcmp(c, "tcp_local_port") == 0) {
+    if (strcmp(c, "arena_len") == 0 || strcmp(c, "pool_len") == 0 ||
+        strcmp(c, "frozen_len") == 0) {
+        return iv_make(0, 65536);
+    }
+    if (strcmp(c, "handle_id") == 0 || strcmp(c, "pool_handle_id") == 0 ||
+        strcmp(c, "tcp_local_port") == 0) {
         return iv_make(0, 65535);
     }
     if (strcmp(c, "bytes_byte_at") == 0 || strcmp(c, "buf_byte_at") == 0 ||
@@ -359,9 +363,14 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops);
 
 static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval idx_iv) {
     if (ic->dry_depth > 0u) { return; }
+    const Expr *base = e->u.index_expr.base;
+    if (base->resolved_type != NULL &&
+        (strcmp(base->resolved_type->name, "Arena") == 0 ||
+         strcmp(base->resolved_type->name, "FrozenArena") == 0)) {
+        return;
+    }
     bool ok_lo = (idx_iv.lo >= 0);
     bool ok_hi = false;
-    const Expr *base = e->u.index_expr.base;
     const Expr *idx = e->u.index_expr.index;
     if (base->kind == EX_STR) {
         uint32_t dlen = decoded_str_len_iv(base->u.str_lit.bytes, base->u.str_lit.length);
@@ -529,7 +538,10 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
             Interval idx_iv = eval_expr_iv(ic, e->u.index_expr.index, s, check_ops);
             if (check_ops) { check_index_bounds(ic, e, s, idx_iv); }
             const char *bn = e->u.index_expr.base->resolved_type->name;
-            if (strcmp(bn, "List") != 0) { return iv_make(0, 255); }
+            if (strcmp(bn, "List") != 0 && strcmp(bn, "Arena") != 0 &&
+                strcmp(bn, "FrozenArena") != 0) {
+                return iv_make(0, 255);
+            }
             return iv_top();
         }
         case EX_UNARY: return eval_unary_iv(ic, e, s, check_ops);

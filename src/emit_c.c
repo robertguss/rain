@@ -77,14 +77,29 @@ static const char *binary_c_op(TokKind op) {
 
 static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MAX]);
 static uint32_t decoded_str_len(const char *s, uint32_t raw_len);
+static void emit_lvalue_ref(Emitter *em, const Expr *lhs, char out[256], bool *out_is_u8);
+
+static bool is_field_var_chain(const Expr *e) {
+    if (e == NULL) { return false; }
+    if (e->kind == EX_VAR) { return !e->is_const_ref; }
+    if (e->kind == EX_FIELD) { return is_field_var_chain(e->u.field.base); }
+    return false;
+}
 
 static void emit_var_or_addr(Emitter *em, const Expr *arg_expr, char out[RAIN_IDENT_LEN_MAX]) {
-    if (arg_expr->kind == EX_VAR) {
+    if (arg_expr->kind == EX_VAR && !arg_expr->is_const_ref) {
         if (is_ptr_var(em, arg_expr->u.var_name)) {
             snprintf(out, RAIN_IDENT_LEN_MAX, "%s", arg_expr->u.var_name);
         } else {
             snprintf(out, RAIN_IDENT_LEN_MAX, "&%s", arg_expr->u.var_name);
         }
+        return;
+    }
+    if (arg_expr->kind == EX_FIELD && is_field_var_chain(arg_expr)) {
+        char lref[256];
+        bool u8 = false;
+        emit_lvalue_ref(em, arg_expr, lref, &u8);
+        snprintf(out, RAIN_IDENT_LEN_MAX, "&(%s)", lref);
         return;
     }
     char tmp[RAIN_IDENT_LEN_MAX];
@@ -176,28 +191,35 @@ static bool emit_call_arena(Emitter *em, const Expr *e, const char *ct, const ch
         fprintf(o, "    %s %s = rain_cown_read_%s(%s);\n", ct, out_var, cty->arg0->name, a0);
         return true;
     }
-    if (strcmp(c, "handle_id") == 0) {
+    if (strcmp(c, "handle_id") == 0 || strcmp(c, "pool_handle_id") == 0) {
         char a0[RAIN_IDENT_LEN_MAX];
         emit_expr(em, e->u.call.args[0].expr, a0);
         fprintf(o, "    int64_t %s = (int64_t)%s.index;\n", out_var, a0);
         return true;
     }
-    if (strcmp(c, "arena_new") == 0) {
+    if (strcmp(c, "arena_new") == 0 || strcmp(c, "pool_new") == 0) {
         char cap_v[RAIN_IDENT_LEN_MAX];
         emit_expr(em, e->u.call.args[1].expr, cap_v);
         const char *tn = e->u.call.args[0].expr->u.type_arg_name;
-        fprintf(o, "    %s %s = rain_arena_new_%s(%s);\n", ct, out_var, tn, cap_v);
+        fprintf(o, "    %s %s = rain_%s_%s(%s);\n", ct, out_var, c, tn, cap_v);
         return true;
     }
     if (strcmp(c, "arena_free") == 0 || strcmp(c, "arena_len") == 0 ||
         strcmp(c, "arena_push") == 0 || strcmp(c, "arena_get") == 0 ||
-        strcmp(c, "arena_set") == 0 || strcmp(c, "arena_remove") == 0) {
+        strcmp(c, "arena_set") == 0 || strcmp(c, "arena_remove") == 0 ||
+        strcmp(c, "freeze") == 0 || strcmp(c, "frozen_free") == 0 ||
+        strcmp(c, "frozen_len") == 0 || strcmp(c, "pool_free") == 0 ||
+        strcmp(c, "pool_len") == 0 || strcmp(c, "pool_push") == 0 ||
+        strcmp(c, "pool_get") == 0 || strcmp(c, "pool_set") == 0 ||
+        strcmp(c, "pool_remove") == 0) {
         const TypeRef *aty = e->u.call.args[0].expr->resolved_type;
         assert(aty != NULL);
         assert(aty->arg0 != NULL);
         const char *tn = aty->arg0->name;
         char av[4][RAIN_IDENT_LEN_MAX];
-        if (strcmp(c, "arena_free") == 0) {
+        bool by_val = strcmp(c, "arena_free") == 0 ||
+                      strcmp(c, "frozen_free") == 0 || strcmp(c, "pool_free") == 0;
+        if (by_val) {
             emit_expr(em, e->u.call.args[0].expr, av[0]);
         } else {
             emit_var_or_addr(em, e->u.call.args[0].expr, av[0]);
@@ -507,6 +529,8 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
                 fprintf(o, "    int64_t %s = (int64_t)(%s)->ptr[%s];\n", out_var, bp, iv);
             } else if (strcmp(bname, "List") == 0) {
                 fprintf(o, "    %s %s = (%s)->items[%s];\n", ct, out_var, bp, iv);
+            } else if (strcmp(bname, "Arena") == 0 || strcmp(bname, "FrozenArena") == 0) {
+                fprintf(o, "    %s %s = (%s)->items[(%s).index];\n", ct, out_var, bp, iv);
             } else {
                 fprintf(o, "    int64_t %s = (int64_t)(%s)->data[%s];\n", out_var, bp, iv);
             }
@@ -671,6 +695,16 @@ static void resolve_closer_sym(const Program *prog, const char *cmod, const char
             snprintf(closer, 160, "rain_arena_free_%s", arg_ty->arg0->name);
             return;
         }
+        if (strcmp(cfn, "frozen_free") == 0) {
+            assert(arg_ty->arg0 != NULL);
+            snprintf(closer, 160, "rain_frozen_free_%s", arg_ty->arg0->name);
+            return;
+        }
+        if (strcmp(cfn, "pool_free") == 0) {
+            assert(arg_ty->arg0 != NULL);
+            snprintf(closer, 160, "rain_pool_free_%s", arg_ty->arg0->name);
+            return;
+        }
         if (strcmp(cfn, "list_free") == 0) {
             assert(arg_ty->arg0 != NULL);
             snprintf(closer, 160, "rain_list_free_%s", arg_ty->arg0->name);
@@ -710,6 +744,8 @@ static void emit_lvalue_ref(Emitter *em, const Expr *lhs, char out[256], bool *o
     const char *bn = lhs->u.index_expr.base->resolved_type->name;
     if (strcmp(bn, "List") == 0) {
         snprintf(out, 256, "(%s).items[%s]", base, iv);
+    } else if (strcmp(bn, "Arena") == 0) {
+        snprintf(out, 256, "(%s).items[(%s).index]", base, iv);
     } else {
         *out_is_u8 = true;
         snprintf(out, 256, "(%s).data[%s]", base, iv);

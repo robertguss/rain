@@ -132,6 +132,8 @@ def main() -> int:
             "RainCore.oracle_sound_and_complete",
             "RainCore.canonical_lock_order_acyclic",
             "RainCore.serialized_boc_transfers_linearizable",
+            "RainCore.monotonic_arena_lookup_always_live",
+            "RainCore.frozen_arena_read_preserves_state",
         ]
         rc, sigs, axioms, err = query_lean_kernel(source, theorems)
         if rc != 0 or len(sigs) != len(theorems):

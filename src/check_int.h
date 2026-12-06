@@ -15,6 +15,8 @@ typedef struct {
     bool is_ptr_view;
     bool is_arena_handle;
     bool is_managed;
+    bool arena_removed;
+    bool arena_infallible;
     ParamMode param_mode;
     bool is_param;
     bool moved;
@@ -27,6 +29,13 @@ typedef struct {
 } Env;
 
 typedef struct {
+    Stmt *const *stmts;
+    uint32_t count;
+    uint32_t next_idx;
+    uint32_t scope_depth;
+} BlockSlice;
+
+typedef struct {
     RainArena *arena;
     Program *prog;
     DiagList *dl;
@@ -34,6 +43,9 @@ typedef struct {
     uint32_t when_min_scope;
     uint32_t spawn_depth;
     uint32_t spawn_min_scope;
+    BlockSlice block_stack[RAIN_AST_DEPTH_MAX];
+    uint32_t block_depth;
+    const Stmt *cur_stmt;
 } Checker;
 
 extern TypeRef TY_INT;

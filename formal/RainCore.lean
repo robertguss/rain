@@ -594,4 +594,90 @@ theorem serialized_boc_transfers_linearizable
       | 0, 0 | 0, _ + 2 | 1, 0 | 1, 1 | 1, _ + 3 | 2, _ + 1 | _ + 3, _ =>
         exact ih b1 b2 b3
 
+def listAt : List Nat → Nat → Option Nat
+  | [], _ => none
+  | x :: _, 0 => some x
+  | _ :: xs, n + 1 => listAt xs n
+
+def listSet : List Nat → Nat → Nat → List Nat
+  | [], _, _ => []
+  | _ :: xs, 0, v => v :: xs
+  | x :: xs, n + 1, v => x :: listSet xs n v
+
+def listAppend : List Nat → Nat → List Nat
+  | [], v => [v]
+  | x :: xs, v => x :: listAppend xs v
+
+theorem listAt_append_some : ∀ (xs : List Nat) (h v : Nat),
+    (∃ y, listAt xs h = some y) → ∃ y, listAt (listAppend xs v) h = some y
+  | [], _, _, ⟨_, hc⟩ => by cases hc
+  | x :: _, 0, _, _ => ⟨x, rfl⟩
+  | _ :: xs, h + 1, v, hs => listAt_append_some xs h v hs
+
+theorem listAt_set_some : ∀ (xs : List Nat) (h idx val : Nat),
+    (∃ y, listAt xs h = some y) → ∃ y, listAt (listSet xs idx val) h = some y
+  | [], _, _, _, ⟨_, hc⟩ => by cases hc
+  | _ :: _, 0, 0, val, _ => ⟨val, rfl⟩
+  | x :: _, 0, _ + 1, _, _ => ⟨x, rfl⟩
+  | _ :: xs, h + 1, 0, _, hs => hs
+  | _ :: xs, h + 1, idx + 1, val, hs => listAt_set_some xs h idx val hs
+
+structure MonotonicArena where
+  items : List Nat
+  deriving DecidableEq, Repr
+
+inductive ArenaOp where
+  | push (v : Nat) : ArenaOp
+  | update (idx val : Nat) : ArenaOp
+  deriving DecidableEq, Repr
+
+def MonotonicArena.push (a : MonotonicArena) (v : Nat) : MonotonicArena :=
+  { items := listAppend a.items v }
+
+def MonotonicArena.update (a : MonotonicArena) (idx val : Nat) : MonotonicArena :=
+  { items := listSet a.items idx val }
+
+def MonotonicArena.lookup (a : MonotonicArena) (h : Nat) : Option Nat :=
+  listAt a.items h
+
+def MonotonicArena.applyOp (a : MonotonicArena) : ArenaOp → MonotonicArena
+  | .push v => a.push v
+  | .update idx val => a.update idx val
+
+def MonotonicArena.applyOps (a : MonotonicArena) : List ArenaOp → MonotonicArena
+  | [] => a
+  | op :: rest => (a.applyOp op).applyOps rest
+
+theorem monotonic_arena_lookup_always_live
+    (a : MonotonicArena) (ops : List ArenaOp) (h : Nat)
+    (hlive : ∃ v, a.lookup h = some v) :
+    ∃ v, (a.applyOps ops).lookup h = some v := by
+  induction ops generalizing a with
+  | nil => exact hlive
+  | cons op rest ih =>
+    cases op with
+    | push v =>
+      exact ih (a.push v) (listAt_append_some a.items h v hlive)
+    | update idx val =>
+      exact ih (a.update idx val) (listAt_set_some a.items h idx val hlive)
+
+structure FrozenArena where
+  items : List Nat
+  deriving DecidableEq, Repr
+
+def MonotonicArena.freeze (a : MonotonicArena) : FrozenArena :=
+  { items := a.items }
+
+def FrozenArena.read (fa : FrozenArena) (h : Nat) : Option Nat :=
+  listAt fa.items h
+
+theorem frozen_arena_read_preserves_state
+    (a : MonotonicArena) (hs : List Nat)
+    (hall : ∀ h, h ∈ hs → ∃ v, a.lookup h = some v) :
+    let fa := a.freeze
+    ∀ h, h ∈ hs → ∃ v, fa.read h = some v ∧ a.lookup h = some v := by
+  intro fa h hmem
+  rcases hall h hmem with ⟨v, hv⟩
+  exact ⟨v, hv, hv⟩
+
 end RainCore
