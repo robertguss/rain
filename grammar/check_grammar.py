@@ -1,0 +1,87 @@
+import pathlib
+import shutil
+import subprocess
+import sys
+
+
+ROOT = pathlib.Path(__file__).resolve().parent
+BUILD = pathlib.Path("/tmp/rain-grammar-build")
+
+
+def find_bison() -> str:
+    hb = pathlib.Path("/opt/homebrew/opt/bison/bin/bison")
+    if hb.is_file():
+        return str(hb)
+    found = shutil.which("bison")
+    if not found:
+        raise RuntimeError("GNU Bison 3.8+ not found")
+    return found
+
+
+def main() -> int:
+    if BUILD.exists():
+        shutil.rmtree(BUILD)
+    BUILD.mkdir(parents=True, exist_ok=True)
+    bison = find_bison()
+    tab_c = BUILD / "rain.tab.c"
+    tab_h = BUILD / "rain.tab.h"
+    bin_path = BUILD / "rain_grammar"
+
+    b_cmd = [
+        bison,
+        "-Werror",
+        "-Wcounterexamples",
+        f"--header={tab_h}",
+        "-o",
+        str(tab_c),
+        str(ROOT / "rain.y"),
+    ]
+    bres = subprocess.run(b_cmd, text=True, capture_output=True)
+    if bres.returncode != 0:
+        print("FAIL [Bison LR(1)]:")
+        print(bres.stdout)
+        print(bres.stderr)
+        return 1
+    print("PASS [Bison LR(1)] 0 shift/reduce, 0 reduce/reduce conflicts")
+
+    c_cmd = [
+        "clang",
+        "-std=c17",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I",
+        str(BUILD),
+        str(tab_c),
+        str(ROOT / "lex.c"),
+        "-o",
+        str(bin_path),
+    ]
+    cres = subprocess.run(c_cmd, text=True, capture_output=True)
+    if cres.returncode != 0:
+        print("FAIL [C17 compile]:", cres.stderr)
+        return 1
+    print("PASS [C17 compile] clean under -Wall -Wextra -Werror")
+
+    failures = 0
+    accept_dir = ROOT / "fixtures" / "accept"
+    reject_dir = ROOT / "fixtures" / "reject"
+    for p in sorted(accept_dir.glob("*.rain")):
+        r = subprocess.run([str(bin_path), str(p)], text=True, capture_output=True)
+        if r.returncode != 0:
+            failures += 1
+            print(f"FAIL accept/{p.name}: {r.stderr.strip()}")
+        else:
+            print(f"PASS accept/{p.name}")
+    for p in sorted(reject_dir.glob("*.rain")):
+        r = subprocess.run([str(bin_path), str(p)], text=True, capture_output=True)
+        if r.returncode == 0:
+            failures += 1
+            print(f"FAIL reject/{p.name}: unexpectedly accepted")
+        else:
+            print(f"PASS reject/{p.name} ({r.stderr.strip().splitlines()[0]})")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

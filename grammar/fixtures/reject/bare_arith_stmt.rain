@@ -1,0 +1,4 @@
+fn main() -> Int {
+    1 + 2
+    return 0
+}

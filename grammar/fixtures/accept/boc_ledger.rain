@@ -1,0 +1,33 @@
+module Ledger
+
+struct Account { bal: Int }
+linear struct Tx { id: Int }
+value struct Receipt { amt: Int }
+enum Status { Active, Frozen(Int) }
+
+extern fn tx_begin(src: inout Account, dst: inout Account) -> Result(Tx, Int)
+extern fn tx_commit(tx: take Tx) -> Result(Receipt, Int)
+extern fn tx_rollback(tx: take Tx) -> Unit
+
+pub fn transfer_one(src: inout Account, dst: inout Account, amt: Int) -> Result(Receipt, Int) {
+    let tx = try tx_begin(inout src, inout dst)
+    if src.bal >= amt and amt > 0 {
+        let r = try tx_commit(take tx)
+        return ok(r)
+    } else {
+        tx_rollback(take tx)
+        return err(1)
+    }
+}
+
+pub fn cyclic_transfers(a: Cown(Account), b: Cown(Account), c: Cown(Account), amt: Int) -> Unit {
+    when (a, b) {
+        _ = transfer_one(inout a, inout b, amt)
+    }
+    when (b, c) {
+        _ = transfer_one(inout b, inout c, amt)
+    }
+    when (c, a) {
+        _ = transfer_one(inout c, inout a, amt)
+    }
+}

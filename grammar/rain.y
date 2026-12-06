@@ -1,0 +1,343 @@
+%{
+#include <stdio.h>
+int yylex(void);
+void yyerror(const char *s);
+%}
+
+%define lr.type ielr
+%expect 0
+
+%token KW_MODULE KW_IMPORT KW_PUB KW_VALUE KW_LINEAR KW_ARENA
+%token KW_STRUCT KW_ENUM KW_EXTERN KW_FN KW_LET KW_VAR
+%token KW_IF KW_ELSE KW_WHILE KW_RETURN KW_TRY KW_WITH KW_CLOSE
+%token KW_WHEN KW_HANDLE KW_SCOPE KW_SPAWN
+%token KW_READ KW_INOUT KW_TAKE KW_OK KW_ERR KW_TRUE KW_FALSE
+%token KW_AND KW_OR KW_NOT
+%token UPPER_IDENT LOWER_IDENT INT_LIT STR_LIT
+%token ARROW EQEQ BANGEQ LE GE UNDERSCORE
+%token ILLEGAL
+
+%left KW_OR
+%left KW_AND
+%nonassoc EQEQ BANGEQ '<' '>' LE GE
+%left '+' '-'
+%left '*' '/' '%'
+%right KW_NOT UNARY_MINUS KW_TRY
+
+%%
+
+program
+    : opt_module import_list decl_list
+    ;
+
+opt_module
+    :
+    | KW_MODULE UPPER_IDENT
+    ;
+
+import_list
+    :
+    | import_list KW_IMPORT UPPER_IDENT
+    ;
+
+decl_list
+    : decl
+    | decl_list decl
+    ;
+
+decl
+    : opt_pub struct_decl
+    | opt_pub enum_decl
+    | opt_pub fn_decl
+    | KW_EXTERN fn_sig
+    ;
+
+opt_pub
+    :
+    | KW_PUB
+    ;
+
+struct_decl
+    : struct_kind KW_STRUCT UPPER_IDENT opt_region_params '{' opt_field_list '}'
+    ;
+
+struct_kind
+    :
+    | KW_VALUE
+    | KW_LINEAR
+    | KW_ARENA
+    ;
+
+opt_region_params
+    :
+    | '[' region_param_list ']'
+    ;
+
+region_param_list
+    : LOWER_IDENT
+    | region_param_list ',' LOWER_IDENT
+    ;
+
+opt_field_list
+    :
+    | field_list opt_comma
+    ;
+
+field_list
+    : field_decl
+    | field_list ',' field_decl
+    ;
+
+field_decl
+    : LOWER_IDENT ':' type_expr
+    ;
+
+opt_comma
+    :
+    | ','
+    ;
+
+enum_decl
+    : KW_ENUM UPPER_IDENT '{' variant_list opt_comma '}'
+    ;
+
+variant_list
+    : variant_decl
+    | variant_list ',' variant_decl
+    ;
+
+variant_decl
+    : UPPER_IDENT
+    | UPPER_IDENT '(' type_arg_list ')'
+    ;
+
+fn_decl
+    : fn_sig block
+    ;
+
+fn_sig
+    : KW_FN LOWER_IDENT opt_region_params '(' opt_param_list ')' ARROW type_expr opt_effects
+    ;
+
+opt_param_list
+    :
+    | param_list opt_comma
+    ;
+
+param_list
+    : param_decl
+    | param_list ',' param_decl
+    ;
+
+param_decl
+    : LOWER_IDENT ':' opt_mode type_expr
+    ;
+
+opt_mode
+    :
+    | KW_READ opt_mode_region
+    | KW_INOUT opt_mode_region
+    | KW_TAKE
+    ;
+
+opt_mode_region
+    :
+    | '[' LOWER_IDENT ']'
+    ;
+
+opt_effects
+    :
+    | KW_WITH effect_list
+    ;
+
+effect_list
+    : UPPER_IDENT
+    | effect_list ',' UPPER_IDENT
+    ;
+
+type_expr
+    : UPPER_IDENT
+    | UPPER_IDENT '(' type_arg_list ')'
+    | LOWER_IDENT
+    ;
+
+type_arg_list
+    : type_expr
+    | type_arg_list ',' type_expr
+    ;
+
+block
+    : '{' stmt_list '}'
+    ;
+
+stmt_list
+    :
+    | stmt_list stmt
+    ;
+
+stmt
+    : KW_LET LOWER_IDENT '=' expr
+    | KW_VAR LOWER_IDENT '=' expr
+    | UNDERSCORE '=' expr
+    | LOWER_IDENT '=' expr
+    | KW_RETURN expr
+    | if_stmt
+    | KW_WHILE cond_expr block
+    | KW_WITH opt_var LOWER_IDENT '=' cond_expr block KW_CLOSE LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
+    | KW_WHEN '(' ident_list ')' block
+    | KW_HANDLE UPPER_IDENT KW_WITH UPPER_IDENT block
+    | KW_SCOPE '{' spawn_list '}'
+    | LOWER_IDENT '(' opt_call_args ')'
+    | KW_TRY LOWER_IDENT '(' opt_call_args ')'
+    ;
+
+opt_var
+    :
+    | KW_VAR
+    ;
+
+if_stmt
+    : KW_IF cond_expr block
+    | KW_IF cond_expr block KW_ELSE block
+    | KW_IF cond_expr block KW_ELSE if_stmt
+    ;
+
+ident_list
+    : LOWER_IDENT
+    | ident_list ',' LOWER_IDENT
+    ;
+
+spawn_list
+    : spawn_block
+    | spawn_list spawn_block
+    ;
+
+spawn_block
+    : KW_SPAWN '[' capture_list ']' block
+    ;
+
+capture_list
+    : capture_item
+    | capture_list ',' capture_item
+    ;
+
+capture_item
+    : LOWER_IDENT
+    | KW_VAR LOWER_IDENT
+    ;
+
+expr
+    : KW_TRY expr
+    | expr KW_OR expr
+    | expr KW_AND expr
+    | expr EQEQ expr
+    | expr BANGEQ expr
+    | expr '<' expr
+    | expr '>' expr
+    | expr LE expr
+    | expr GE expr
+    | expr '+' expr
+    | expr '-' expr
+    | expr '*' expr
+    | expr '/' expr
+    | expr '%' expr
+    | KW_NOT expr
+    | '-' expr %prec UNARY_MINUS
+    | postfix_expr
+    ;
+
+postfix_expr
+    : primary_expr
+    | postfix_expr '.' LOWER_IDENT
+    ;
+
+primary_expr
+    : INT_LIT
+    | STR_LIT
+    | KW_TRUE
+    | KW_FALSE
+    | LOWER_IDENT
+    | LOWER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '{' opt_field_init_list '}'
+    | UPPER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT
+    | KW_OK '(' expr ')'
+    | KW_ERR '(' expr ')'
+    | '(' expr ')'
+    ;
+
+cond_expr
+    : KW_TRY cond_expr
+    | cond_expr KW_OR cond_expr
+    | cond_expr KW_AND cond_expr
+    | cond_expr EQEQ cond_expr
+    | cond_expr BANGEQ cond_expr
+    | cond_expr '<' cond_expr
+    | cond_expr '>' cond_expr
+    | cond_expr LE cond_expr
+    | cond_expr GE cond_expr
+    | cond_expr '+' cond_expr
+    | cond_expr '-' cond_expr
+    | cond_expr '*' cond_expr
+    | cond_expr '/' cond_expr
+    | cond_expr '%' cond_expr
+    | KW_NOT cond_expr
+    | '-' cond_expr %prec UNARY_MINUS
+    | cond_postfix
+    ;
+
+cond_postfix
+    : cond_primary
+    | cond_postfix '.' LOWER_IDENT
+    ;
+
+cond_primary
+    : INT_LIT
+    | STR_LIT
+    | KW_TRUE
+    | KW_FALSE
+    | LOWER_IDENT
+    | LOWER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT
+    | KW_OK '(' expr ')'
+    | KW_ERR '(' expr ')'
+    | '(' expr ')'
+    ;
+
+opt_call_args
+    :
+    | call_arg_list opt_comma
+    ;
+
+call_arg_list
+    : call_arg
+    | call_arg_list ',' call_arg
+    ;
+
+call_arg
+    : expr
+    | KW_READ expr
+    | KW_INOUT expr
+    | KW_TAKE expr
+    ;
+
+opt_field_init_list
+    :
+    | field_init_list opt_comma
+    ;
+
+field_init_list
+    : field_init
+    | field_init_list ',' field_init
+    ;
+
+field_init
+    : LOWER_IDENT ':' expr
+    ;
+
+%%
+
+void yyerror(const char *s) {
+    fprintf(stderr, "parse error: %s\n", s);
+}

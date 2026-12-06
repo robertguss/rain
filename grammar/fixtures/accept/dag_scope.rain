@@ -1,0 +1,44 @@
+module DagScheduler
+
+arena struct TaskNode { id: Int }
+struct Metrics { count: Int }
+struct GraphSnapshot { nodes: Int }
+
+extern fn dag_new(cap: Int) -> Arena(TaskNode)
+extern fn dag_free(g: take Arena(TaskNode)) -> Unit
+extern fn dag_add[r](g: inout[r] Arena(TaskNode), id: Int) -> Handle(TaskNode, r)
+extern fn dag_link[r](g: inout[r] Arena(TaskNode), a: Handle(TaskNode, r), b: Handle(TaskNode, r)) -> Result(Int, Int)
+extern fn dag_snapshot(g: read Arena(TaskNode)) -> GraphSnapshot
+extern fn walk_partition(snap: read GraphSnapshot, part: Int) -> Unit
+extern fn metrics_inc(m: inout Metrics, delta: Int) -> Unit
+
+pub fn build_cycle[r](g: inout[r] Arena(TaskNode)) -> Result(Handle(TaskNode, r), Int) {
+    let a = dag_add(inout g, 1)
+    let b = dag_add(inout g, 2)
+    _ = try dag_link(inout g, a, b)
+    _ = try dag_link(inout g, b, a)
+    var i = 0
+    while i < 4 {
+        i = i + 1
+    }
+    return ok(a)
+}
+
+pub fn run_dag(metrics: Cown(Metrics)) -> Result(Int, Int) {
+    with var dag = dag_new(64) {
+        let root = try build_cycle(inout dag)
+        let snap = dag_snapshot(read dag)
+        scope {
+            spawn [snap] {
+                walk_partition(read snap, 0)
+            }
+            spawn [snap] {
+                walk_partition(read snap, 1)
+            }
+        }
+        when (metrics) {
+            metrics_inc(inout metrics, 2)
+        }
+        return ok(0)
+    } close dag_free(take dag)
+}

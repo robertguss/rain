@@ -1,0 +1,5 @@
+fn main() -> Int {
+    with var x = open_f() {
+        return 0
+    }
+}
