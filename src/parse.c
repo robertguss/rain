@@ -331,6 +331,24 @@ static Expr *parse_upper_primary(Parser *p, Token tok, bool allow_slit) {
     return expr;
 }
 
+static void report_bad_primary(Parser *p, Token tok) {
+    if (tok.kind == TK_MATCH) {
+        diag_add(p->dl, "R002", tok.line, tok.col,
+                 "expected expression ('match' is a statement, not an expression)",
+                 "declare a 'var' before 'match' and assign to it inside each arm");
+        p->failed = true;
+        return;
+    }
+    if (tok.kind == TK_WHEN || tok.kind == TK_ISOLATE) {
+        diag_add(p->dl, "R002", tok.line, tok.col,
+                 "expected expression ('when'/'isolate' cannot be nested inside expressions)",
+                 "bind with 'let x = when (...) { ... }' or 'let x = isolate { ... }' first");
+        p->failed = true;
+        return;
+    }
+    (void)expect_tok(p, TK_LOWER, "expression");
+}
+
 static Expr *parse_primary(Parser *p, bool allow_slit) {
     assert(p != NULL);
     Token tok = peek(p, 0u);
@@ -391,7 +409,7 @@ static Expr *parse_primary(Parser *p, bool allow_slit) {
         expr->kind = EX_VAR; copy_ident(expr->u.var_name, tok);
         return expr;
     }
-    (void)expect_tok(p, TK_LOWER, "expression");
+    report_bad_primary(p, tok);
     return expr;
 }
 

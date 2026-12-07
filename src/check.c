@@ -1558,10 +1558,13 @@ static void check_user_call_arg(Checker *ck, const FnDef *fn, const ParamDef *pd
     bool ok_arg = (pd->mode == MODE_INOUT) ? type_eq(at, expected)
                                            : type_assignable(at, expected);
     if (!ok_arg) {
-        char msg[160];
+        char ebuf[96], abuf[96], msg[256];
+        fmt_type_ref(expected, ebuf, sizeof(ebuf));
+        fmt_type_ref(at, abuf, sizeof(abuf));
         snprintf(msg, sizeof(msg), "argument '%s' mismatch: expected %s, got %s",
-                 pd->name, expected->name, at->name);
-        diag_add(ck->dl, "R303", arg->line, 1u, msg, "pass argument of matching type");
+                 pd->name, ebuf, abuf);
+        uint32_t acol = (arg->expr->col > 0u) ? arg->expr->col : 1u;
+        diag_add(ck->dl, "R303", arg->line, acol, msg, "pass argument of matching type");
     }
 }
 

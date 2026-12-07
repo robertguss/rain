@@ -2,11 +2,11 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Phases 0–8 Complete (Rain v0.4 — Static Traits, PLDI 2025 LUF Wuffs, Linear Robin Hood `Map`/`Set`, Unlimited `ByteBuf` I/O + `kqueue`/`epoll`, `rain.toml` + `std/`, Parallel VOPR & 25/25 Lean 4 Proofs)
+## Current Phase: Phases 0–9 Complete (Rain v0.5 — 32B SSO `Bytes`, Structural `for` + `break`/`continue`, Deterministic IEEE-754 `Float64` + `f32`/`f64`, Compiler-Intrinsic `derive(Eq, Hash, Ord)`, Streaming `File` + `UdpSocket`, `std/{utf8,crypto,json,sort}` Introsort, `#line` DWARF, Dual-OS CI & 28/28 Lean 4 Proofs)
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Locked architectural pillars and non-goals.
-2. [`docs/REFERENCE.md`](docs/REFERENCE.md) — Rain v0.4 syntax and static semantics contract.
+2. [`docs/REFERENCE.md`](docs/REFERENCE.md) — Rain v0.5 syntax and static semantics contract.
 3. [`docs/STYLE.md`](docs/STYLE.md) — Rain TigerStyle engineering, assertion, arena, and function-cap rules.
 4. [`docs/ROADMAP.md`](docs/ROADMAP.md) — Ordered milestones and exit gates.
 
