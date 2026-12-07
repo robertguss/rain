@@ -168,8 +168,8 @@ static void load_ifaces(RainArena *arena, Program *prog, const CliArgs *cli, Dia
     }
 }
 
-static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *source,
-                         size_t source_len, DiagList *dl) {
+static Program *run_pipeline(RainArena *arena, const CliArgs *cli, const char *source,
+                             size_t source_len, DiagList *dl) {
     assert(arena != NULL);
     assert(cli != NULL);
     assert(dl != NULL);
@@ -190,7 +190,7 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
             compute_sync_callgraph(prog);
             (void)emit_iface(prog, cli->out_path, cli->emit_lines ? cli->src_path : NULL, dl);
         }
-        return;
+        return prog;
     }
     if (dl->count == 0u && prog != NULL) {
         check_program(arena, prog, dl);
@@ -203,6 +203,7 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
                            cli->emit_lines, dl);
         }
     }
+    return prog;
 }
 
 int main(int argc, char **argv) {
@@ -224,8 +225,10 @@ int main(int argc, char **argv) {
     }
     DiagList dl;
     diag_init(&dl, &arena);
-    run_pipeline(&arena, &cli, source, source_len, &dl);
-    if (cli.as_json) {
+    Program *prog = run_pipeline(&arena, &cli, source, source_len, &dl);
+    if (strcmp(cli.cmd, "inspect") == 0) {
+        inspect_print_json(prog, &dl, cli.src_path);
+    } else if (cli.as_json) {
         diag_print_json(&dl, cli.src_path);
     } else if (strcmp(cli.cmd, "check") == 0 || dl.count > 0u) {
         diag_print_text(&dl, cli.src_path);

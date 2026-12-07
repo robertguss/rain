@@ -788,6 +788,7 @@ void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
               const char *msg, const char *hint);
 void diag_print_json(const DiagList *dl, const char *path);
 void diag_print_text(const DiagList *dl, const char *path);
+void inspect_print_json(const Program *prog, const DiagList *dl, const char *path);
 
 StorageWidth storage_width_by_name(const char *name);
 bool is_storage_width_type(const TypeRef *ty);

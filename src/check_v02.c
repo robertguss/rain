@@ -171,6 +171,17 @@ TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, ui
     assert(e != NULL);
     const EnumDef *ed = find_enum_def(ck->prog, e->u.elit.enum_name);
     if (ed == NULL) {
+        const ConstDef *cd = find_const_def(ck->prog, e->u.elit.variant_name);
+        if (cd != NULL && e->u.elit.arg_count == 0u) {
+            char msg[180];
+            char hint[180];
+            snprintf(msg, sizeof(msg), "constant '%s' cannot be qualified as '%s.%s'",
+                     e->u.elit.variant_name, e->u.elit.enum_name, e->u.elit.variant_name);
+            snprintf(hint, sizeof(hint), "reference imported constants unqualified: write '%s'",
+                     e->u.elit.variant_name);
+            diag_add(ck->dl, "R307", e->line, e->col, msg, hint);
+            return cd->type_ref != NULL ? cd->type_ref : &TY_UNIT;
+        }
         char msg[160];
         snprintf(msg, sizeof(msg), "unknown enum '%s'", e->u.elit.enum_name);
         diag_add(ck->dl, "R307", e->line, e->col, msg, "declare enum before constructing it");
@@ -812,6 +823,7 @@ static void check_when_arm_bind(Checker *ck, WhenArm *arm, Env *env, Env *wenv,
             continue;
         }
         arm->elem_types[i] = cb->type_ref->arg0;
+        closure_record_capture(ck, env, cb, false, arm->line, 1u);
         for (uint32_t j = 0u; j < i; j++) {
             if (strcmp(arm->cowns[j], cname) == 0) {
                 diag_add(ck->dl, "R603", arm->line, 1u, "duplicate cown in when clause",

@@ -1,0 +1,573 @@
+module HttpGateway
+
+import std.Math
+import std.Path
+import std.Cli
+import std.Http
+import std.Sort
+
+value struct GatewayStats {
+    served_ok: Int,
+    served_403: Int,
+    proxy_ok: Int,
+    ewma_ms: Float64
+}
+
+value struct RouteHit {
+    route_id: Int,
+    hits: Int
+}
+
+fn ewma_update(prev: Float64, sample_ms: Float64) -> Float64 {
+    let alpha = 1.0 - Math.exp(-0.25)
+    return Math.lerp(prev, sample_ms, alpha)
+}
+
+fn setup_static_root(root: read Bytes) -> Result(Int, Int) with Files {
+    try dir_create(read root)
+    with var d = try dir_open(read root) {
+        try dir_create_sub(read d, "assets")
+        with var f = try dir_open_file(read d, "assets/index.html", 1) {
+            with var b = try buf_new(64) {
+                try buf_append_bytes(inout b, "<h1>Rain v0.6 Gateway</h1>")
+                _ = try file_write_chunk(read f, read b)
+                try file_sync_fd(read f)
+            } close buf_free(take b)
+        } close file_close(take f)
+    } close dir_close(take d)
+    return ok(1)
+}
+
+fn cleanup_static_root(root: read Bytes) -> Unit with Files {
+    var fpath = ""
+    _ = bytes_append(inout fpath, read root)
+    _ = bytes_append(inout fpath, "/assets/index.html")
+    var apath = ""
+    _ = bytes_append(inout apath, read root)
+    _ = bytes_append(inout apath, "/assets")
+    _ = file_remove(read fpath)
+    _ = dir_remove(read apath)
+    _ = dir_remove(read root)
+}
+
+fn serve_static_file(d: read Dir, rel_raw: read Bytes, out: inout ByteBuf) -> Int with Files {
+    match Path.safe_rel(read rel_raw) {
+        ok(clean_rel) => {
+            match dir_stat(read d, read clean_rel) {
+                ok(st) => {
+                    if st.is_dir {
+                        return 403
+                    }
+                    match dir_open_file(read d, read clean_rel, 0) {
+                        ok(f0) => {
+                            with var f = f0 {
+                                _ = file_read_chunk(read f, inout out, 4096)
+                            } close file_close(take f)
+                            return 200
+                        }
+                        err(e) => {
+                            if e == 3 {
+                                return 403
+                            }
+                            return 404
+                        }
+                    }
+                }
+                err(e) => {
+                    if e == 3 {
+                        return 403
+                    }
+                    return 404
+                }
+            }
+        }
+        err(_) => {
+            return 403
+        }
+    }
+}
+
+fn proxy_to_backend(bport: Int, out: inout ByteBuf) -> Int with Net, Clock {
+    var tries = 0
+    while tries < 8 {
+        match Http.request("backend.internal", bport, "GET", "/api/data", "", inout out) {
+            ok(st) => {
+                return st
+            }
+            err(_) => {
+                buf_clear(inout out)
+                clock_sleep_ms(2)
+            }
+        }
+        tries = tries +% 1
+    }
+    _ = buf_append_bytes(inout out, "upstream-unavailable")
+    return 502
+}
+
+fn run_gateway_scenario() -> Result(Int, Int) {
+    var root: Bytes = "/tmp/rain_gw_root_"
+    var admin_sock: Bytes = "/tmp/rain_gw_admin_"
+    var wal_path: Bytes = "/tmp/rain_gw_audit_"
+    if not sim_is_active() {
+        handle Env with OsEnv {
+            let pid = process_id()
+            try bytes_append_int(inout root, pid)
+            try bytes_append_int(inout admin_sock, pid)
+            try bytes_append_int(inout wal_path, pid)
+        }
+    }
+    try bytes_append(inout admin_sock, ".sock")
+    try bytes_append(inout wal_path, ".log")
+    var cli_ok = 0
+    with var argv = try list_new(Bytes, 6) {
+        _ = try list_push(inout argv, "--strict")
+        _ = try list_push(inout argv, "--host=127.0.0.1")
+        _ = try list_push(inout argv, "gateway")
+        let hopt = try Cli.get_option(read argv, "--host")
+        if Cli.has_flag(read argv, "--strict") and bytes_eq(read hopt, "127.0.0.1") and Cli.positional_count(read argv) == 1 {
+            cli_ok = 100
+        }
+    } close list_free(take argv)
+    var static_ready = 0
+    handle Files with OsFiles {
+        var r_try = 0
+        while r_try < 8 {
+            if is_ok(setup_static_root(read root)) {
+                static_ready = 1
+                break
+            }
+            r_try = r_try +% 1
+        }
+    }
+    if static_ready == 0 {
+        return ok(cli_ok)
+    }
+    let stats_c = cown_new(GatewayStats { served_ok: 0, served_403: 0, proxy_ok: 0, ewma_ms: 1.0 })
+    let back_port_c = cown_new(0)
+    let gw_port_c = cown_new(0)
+    let admin_ready_c = cown_new(0)
+    let proxy_sent_c = cown_new(0)
+    var cli_score: Int = 0
+    var admin_ok: Int = 0
+    handle Net with Blocking {
+        handle Files with OsFiles {
+            handle Entropy with OsEntropy {
+                handle Clock with OsClock {
+                    sim_dns_register("backend.internal", "127.0.0.1")
+                    scope {
+                        spawn [back_port_c, proxy_sent_c] {
+                            match tcp_listen_addr("127.0.0.1", 0) {
+                                ok(bl0) => {
+                                    with var bl = bl0 {
+                                        let bp = tcp_local_port(read bl)
+                                        when (back_port_c) {
+                                            back_port_c = bp
+                                        }
+                                        _ = Http.serve(read bl, 1, 1, |m, t, b, o| {
+                                            _ = buf_append_bytes(inout o, "backend-payload:")
+                                            _ = buf_append_bytes(inout o, read t)
+                                            return 200
+                                        })
+                                        when (proxy_sent_c) {
+                                            proxy_sent_c = 1
+                                        }
+                                    } close tcp_close_listener(take bl)
+                                }
+                                err(_) => {
+                                    when (back_port_c) {
+                                        back_port_c = -1
+                                    }
+                                }
+                            }
+                        }
+                        spawn [back_port_c, gw_port_c, root, stats_c] {
+                            let bp = when (read back_port_c) {
+                                if back_port_c == 0 {
+                                    retry
+                                }
+                                yield back_port_c
+                            }
+                            if bp <= 0 {
+                                when (gw_port_c) {
+                                    gw_port_c = -1
+                                }
+                            } else {
+                                match tcp_listen_addr("127.0.0.1", 0) {
+                                    ok(gl0) => {
+                                        with var gl = gl0 {
+                                            let gp = tcp_local_port(read gl)
+                                            when (gw_port_c) {
+                                                gw_port_c = gp
+                                            }
+                                            var opened = false
+                                            var d_try = 0
+                                            while d_try < 8 and not opened {
+                                                match dir_open(read root) {
+                                                    ok(d0) => {
+                                                        opened = true
+                                                        with var webdir = d0 {
+                                                            _ = Http.serve(read gl, 4, 2, |method, target, body, out| {
+                                                                let req_id = entropy_u64()
+                                                                let t0 = clock_wall_ms()
+                                                                var status = 404
+                                                                if bytes_eq(read target, "/static/assets/index.html") {
+                                                                    status = serve_static_file(read webdir, "assets/index.html", inout out)
+                                                                } else if bytes_eq(read target, "/static/../secret") {
+                                                                    status = serve_static_file(read webdir, "../secret", inout out)
+                                                                } else if bytes_eq(read target, "/proxy") {
+                                                                    status = proxy_to_backend(bp, inout out)
+                                                                } else {
+                                                                    _ = buf_append_bytes(inout out, "not-found:")
+                                                                    _ = buf_append_int(inout out, req_id & 255)
+                                                                }
+                                                                let dt = int_to_float(clock_wall_ms() -% t0 +% 1)
+                                                                let st_code = status
+                                                                let is_proxy = bytes_eq(read target, "/proxy")
+                                                                when (stats_c) {
+                                                                    let cur = stats_c
+                                                                    let ne = ewma_update(cur.ewma_ms, dt)
+                                                                    var ok_n = cur.served_ok
+                                                                    var f_n = cur.served_403
+                                                                    var p_n = cur.proxy_ok
+                                                                    if st_code == 200 {
+                                                                        ok_n = ok_n +% 1
+                                                                        if is_proxy {
+                                                                            p_n = p_n +% 1
+                                                                        }
+                                                                    } else if st_code == 403 {
+                                                                        f_n = f_n +% 1
+                                                                    }
+                                                                    stats_c = GatewayStats { served_ok: ok_n, served_403: f_n, proxy_ok: p_n, ewma_ms: ne }
+                                                                }
+                                                                return status
+                                                            })
+                                                        } close dir_close(take webdir)
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                                d_try = d_try +% 1
+                                            }
+                                            if not opened {
+                                                _ = Http.serve(read gl, 4, 2, |m, t, b, o| {
+                                                    return 503
+                                                })
+                                            }
+                                        } close tcp_close_listener(take gl)
+                                    }
+                                    err(_) => {
+                                        when (gw_port_c) {
+                                            gw_port_c = -1
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        spawn [admin_sock, admin_ready_c, stats_c] {
+                            match unix_listen(read admin_sock) {
+                                ok(ul0) => {
+                                    with var ul = ul0 {
+                                        when (admin_ready_c) {
+                                            admin_ready_c = 1
+                                        }
+                                        match unix_accept(read ul) {
+                                            ok(us0) => {
+                                                with var us = us0 {
+                                                    _ = unix_set_timeout(read us, 1000)
+                                                    match buf_new(64) {
+                                                        ok(b0) => {
+                                                            with var ub = b0 {
+                                                                _ = unix_recv_buf(read us, inout ub, 32)
+                                                                buf_clear(inout ub)
+                                                                let s_cnt = when (read stats_c) {
+                                                                    yield stats_c.served_ok +% stats_c.served_403
+                                                                }
+                                                                _ = buf_append_bytes(inout ub, "stats:")
+                                                                _ = buf_append_int(inout ub, s_cnt)
+                                                                _ = unix_send_buf(read us, read ub)
+                                                            } close buf_free(take ub)
+                                                        }
+                                                        err(_) => {
+                                                        }
+                                                    }
+                                                } close unix_close_stream(take us)
+                                            }
+                                            err(_) => {
+                                            }
+                                        }
+                                    } close unix_close_listener(take ul)
+                                }
+                                err(_) => {
+                                    when (admin_ready_c) {
+                                        admin_ready_c = -1
+                                    }
+                                }
+                            }
+                        }
+                        spawn [gw_port_c, back_port_c, admin_ready_c, admin_sock, proxy_sent_c, var cli_score, var admin_ok] {
+                            let gp = when (read gw_port_c) {
+                                if gw_port_c == 0 {
+                                    retry
+                                }
+                                yield gw_port_c
+                            }
+                            if gp > 0 {
+                                var t1 = 0
+                                while t1 < 24 {
+                                    match buf_new(128) {
+                                        ok(b0) => {
+                                            var done = false
+                                            with var rb = b0 {
+                                                match Http.request("127.0.0.1", gp, "GET", "/static/assets/index.html", "", inout rb) {
+                                                    ok(st) => {
+                                                        if st == 200 and buf_len(read rb) == 26 {
+                                                            cli_score = cli_score +% 200
+                                                        }
+                                                        done = true
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                            } close buf_free(take rb)
+                                            if done {
+                                                break
+                                            }
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                    t1 = t1 +% 1
+                                }
+                                var t2 = 0
+                                while t2 < 24 {
+                                    match buf_new(64) {
+                                        ok(b0) => {
+                                            var done = false
+                                            with var rb = b0 {
+                                                match Http.request("127.0.0.1", gp, "GET", "/static/../secret", "", inout rb) {
+                                                    ok(st) => {
+                                                        if st == 403 {
+                                                            cli_score = cli_score +% 200
+                                                        }
+                                                        done = true
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                            } close buf_free(take rb)
+                                            if done {
+                                                break
+                                            }
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                    t2 = t2 +% 1
+                                }
+                                var t3 = 0
+                                while t3 < 24 {
+                                    match buf_new(128) {
+                                        ok(b0) => {
+                                            var done = false
+                                            with var rb = b0 {
+                                                match Http.request("127.0.0.1", gp, "GET", "/proxy", "", inout rb) {
+                                                    ok(st) => {
+                                                        if st == 200 and buf_len(read rb) == 25 {
+                                                            cli_score = cli_score +% 200
+                                                        }
+                                                        done = true
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                            } close buf_free(take rb)
+                                            if done {
+                                                break
+                                            }
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                    t3 = t3 +% 1
+                                }
+                                var t4 = 0
+                                while t4 < 24 {
+                                    match tcp_connect("127.0.0.1", gp) {
+                                        ok(s0) => {
+                                            with var s = s0 {
+                                                _ = tcp_set_timeout(read s, 1000)
+                                                match buf_new(128) {
+                                                    ok(b1) => {
+                                                        with var wb = b1 {
+                                                            _ = buf_append_bytes(inout wb, "POST / HTTP/1.1\r\nHost: gw\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+                                                            _ = tcp_send_buf(read s, read wb)
+                                                            buf_clear(inout wb)
+                                                            match tcp_recv_buf(read s, inout wb, 128) {
+                                                                ok(n) => {
+                                                                    if n > 12 {
+                                                                        match buf_slice(read wb, 0, n) {
+                                                                            ok(sl) => {
+                                                                                match Http.parse_response(sl) {
+                                                                                    ok(res) => {
+                                                                                        if res.status == 400 {
+                                                                                            cli_score = cli_score +% 200
+                                                                                        }
+                                                                                    }
+                                                                                    err(_) => {
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            err(_) => {
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                err(_) => {
+                                                                }
+                                                            }
+                                                        } close buf_free(take wb)
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                            } close tcp_close_stream(take s)
+                                            break
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                    t4 = t4 +% 1
+                                }
+                            }
+                            let bp = when (read back_port_c) {
+                                yield back_port_c
+                            }
+                            let ps = when (read proxy_sent_c) {
+                                yield proxy_sent_c
+                            }
+                            if bp > 0 and ps == 0 {
+                                var tw = 0
+                                while tw < 16 {
+                                    match tcp_connect("127.0.0.1", bp) {
+                                        ok(bs0) => {
+                                            tcp_close_stream(take bs0)
+                                            break
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                    tw = tw +% 1
+                                }
+                            }
+                            let ar = when (read admin_ready_c) {
+                                if admin_ready_c == 0 {
+                                    retry
+                                }
+                                yield admin_ready_c
+                            }
+                            if ar == 1 {
+                                var ta = 0
+                                while ta < 24 {
+                                    match unix_connect(read admin_sock) {
+                                        ok(uc0) => {
+                                            with var uc = uc0 {
+                                                _ = unix_set_timeout(read uc, 1000)
+                                                match buf_new(64) {
+                                                    ok(b2) => {
+                                                        with var ab = b2 {
+                                                            _ = buf_append_bytes(inout ab, "STATS")
+                                                            _ = unix_send_buf(read uc, read ab)
+                                                            buf_clear(inout ab)
+                                                            match unix_recv_buf(read uc, inout ab, 64) {
+                                                                ok(n) => {
+                                                                    if n >= 7 {
+                                                                        admin_ok = 100
+                                                                    }
+                                                                }
+                                                                err(_) => {
+                                                                }
+                                                            }
+                                                        } close buf_free(take ab)
+                                                    }
+                                                    err(_) => {
+                                                    }
+                                                }
+                                            } close unix_close_stream(take uc)
+                                            break
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                    ta = ta +% 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var sort_score = 0
+    with var hits = try list_new(RouteHit, 4) {
+        _ = try list_push(inout hits, RouteHit { route_id: 1, hits: 10 })
+        _ = try list_push(inout hits, RouteHit { route_id: 2, hits: 50 })
+        _ = try list_push(inout hits, RouteHit { route_id: 3, hits: 25 })
+        Sort.sort_by(inout hits, |a, b| {
+            return b.hits -% a.hits
+        })
+        let top = try list_get(read hits, 0)
+        if top.route_id == 2 and top.hits == 50 {
+            sort_score = 100
+        }
+    } close list_free(take hits)
+    var audit_ok = 0
+    handle Files with OsFiles {
+        match file_open(read wal_path, 1) {
+            ok(wf0) => {
+                with var wf = wf0 {
+                    match buf_new(32) {
+                        ok(b0) => {
+                            with var wb = b0 {
+                                _ = buf_append_bytes(inout wb, "gw-audit-v06")
+                                _ = file_write_chunk(read wf, read wb)
+                                if is_ok(file_sync_fd(read wf)) {
+                                    audit_ok = 100
+                                }
+                            } close buf_free(take wb)
+                        }
+                        err(_) => {
+                        }
+                    }
+                } close file_close(take wf)
+                if sim_is_active() {
+                    sim_crash_recover()
+                }
+                _ = file_remove(read wal_path)
+            }
+            err(_) => {
+            }
+        }
+        cleanup_static_root(read root)
+    }
+    let stats_bonus = when (read stats_c) {
+        var b = 0
+        if stats_c.served_ok >= 2 and stats_c.served_403 >= 1 and stats_c.proxy_ok >= 1 and stats_c.ewma_ms > 0.0 {
+            b = 100
+        }
+        yield b
+    }
+    return ok(cli_ok +% cli_score +% admin_ok +% sort_score +% audit_ok +% stats_bonus)
+}
+
+fn main() -> Int {
+    print_int(unwrap_or(run_gateway_scenario(), 0))
+    return 0
+}
+
+test "v06d_http_gateway_capstone" {
+    let r = run_gateway_scenario()
+    if not sim_is_active() {
+        expect_eq(unwrap_or(r, 0), 1300)
+    }
+}

@@ -202,6 +202,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/v06b_os_caps.rain", ["183"]),
         ("examples/v06c_std_http_math.rain", ["220"]),
         ("examples/workloads/telemetry_node.rain", ["2225"]),
+        ("examples/workloads/http_gateway.rain", ["1300"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for rel, want in expected:
@@ -1773,7 +1774,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
                 raise AssertionError(f"{wrel} TSan failed rc={wrr.returncode} out={wrr.stdout!r} err={wrr.stderr!r}")
         sys.path.insert(0, str(RAIN_CLI.parent))
         import rain
-        for name, expected in [("resp_db", "1111"), ("telemetry_node", "2225")]:
+        for name, expected in [("resp_db", "1111"), ("telemetry_node", "2225"), ("http_gateway", "1300")]:
             source = (REPO_ROOT / "examples" / "workloads" / f"{name}.rain").resolve()
             order, deps = rain.collect_module_order(source)
             interfaces = {}
@@ -5641,6 +5642,220 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
     )
 
 
+def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+
+    ir = run_cmd([sys.executable, str(RAIN_CLI), "inspect", "--json", "examples/v06a_closures.rain"], env=env)
+    if ir.returncode != 0:
+        raise AssertionError(f"rain inspect failed: {ir.stdout}\n{ir.stderr}")
+    ipay = json.loads(ir.stdout)
+    if not ipay.get("ok") or len(ipay.get("symbols", [])) < 5 or len(ipay.get("references", [])) < 5:
+        raise AssertionError(f"unexpected rain inspect payload: {ipay}")
+
+    with tempfile.TemporaryDirectory(prefix="rain-v06d-lsp-pkg-") as td_s:
+        td = pathlib.Path(td_s)
+        lsp_file = td / "lsp_demo.rain"
+        lsp_clean = (
+            "module LspDemo\n\n"
+            "fn helper(x: Int) -> Int {\n"
+            "    return x +% 7\n"
+            "}\n\n"
+            "fn main() -> Int {\n"
+            "    let v = helper(35)\n"
+            "    return v\n"
+            "}\n"
+        )
+        lsp_file.write_text(lsp_clean)
+        lsp_uri = lsp_file.resolve().as_uri()
+        lsp_bad = lsp_clean.replace("helper(35)", "helper(true)")
+
+        def frame(msg: dict) -> bytes:
+            raw = json.dumps(msg, separators=(",", ":")).encode("utf-8")
+            return f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw
+
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+            {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": lsp_uri, "languageId": "rain", "version": 1, "text": lsp_clean}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": {"textDocument": {"uri": lsp_uri}, "position": {"line": 7, "character": 14}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "textDocument/definition", "params": {"textDocument": {"uri": lsp_uri}, "position": {"line": 7, "character": 14}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": lsp_uri}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "textDocument/formatting", "params": {"textDocument": {"uri": lsp_uri}, "options": {"tabSize": 4, "insertSpaces": True}}},
+            {"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": lsp_uri, "version": 2}, "contentChanges": [{"text": lsp_bad}]}},
+            {"jsonrpc": "2.0", "id": 6, "method": "shutdown", "params": {}},
+            {"jsonrpc": "2.0", "method": "exit", "params": {}},
+        ]
+        lsp_env = os.environ.copy()
+        lsp_env.update(env)
+        lp = subprocess.run(
+            [sys.executable, str(RAIN_CLI), "lsp"],
+            cwd=REPO_ROOT,
+            input=b"".join(frame(r) for r in reqs),
+            capture_output=True,
+            env=lsp_env,
+            timeout=30,
+        )
+        if lp.returncode != 0:
+            raise AssertionError(f"rain lsp exited {lp.returncode}: {lp.stderr.decode('utf-8', 'replace')}")
+        buf = lp.stdout
+        pos = 0
+        msgs: List[dict] = []
+        while pos < len(buf):
+            hend = buf.find(b"\r\n\r\n", pos)
+            if hend < 0:
+                break
+            hdr_text = buf[pos:hend].decode("ascii")
+            clen = int(hdr_text.split(":", 1)[1].strip())
+            body_start = hend + 4
+            msgs.append(json.loads(buf[body_start : body_start + clen].decode("utf-8")))
+            pos = body_start + clen
+        by_id = {m["id"]: m for m in msgs if "id" in m}
+        notifs = [m for m in msgs if m.get("method") == "textDocument/publishDiagnostics"]
+        if not by_id.get(1, {}).get("result", {}).get("capabilities", {}).get("hoverProvider"):
+            raise AssertionError(f"LSP initialize capabilities missing: {by_id.get(1)}")
+        hover_val = by_id.get(2, {}).get("result", {}).get("contents", {}).get("value", "")
+        if "helper" not in hover_val:
+            raise AssertionError(f"LSP hover missing helper signature: {by_id.get(2)}")
+        def_line = by_id.get(3, {}).get("result", {}).get("range", {}).get("start", {}).get("line")
+        if def_line != 2:
+            raise AssertionError(f"LSP definition expected line 2, got: {by_id.get(3)}")
+        syms = [s.get("name") for s in by_id.get(4, {}).get("result", [])]
+        if "helper" not in syms or "main" not in syms:
+            raise AssertionError(f"LSP documentSymbol missing helper/main: {syms}")
+        if not by_id.get(5, {}).get("result"):
+            raise AssertionError(f"LSP formatting returned empty edits: {by_id.get(5)}")
+        if len(notifs) < 2 or notifs[0]["params"]["diagnostics"] != []:
+            raise AssertionError(f"LSP expected clean first diagnostics: {notifs}")
+        bad_codes = [d.get("code") for d in notifs[-1]["params"]["diagnostics"]]
+        if "R303" not in bad_codes:
+            raise AssertionError(f"LSP unsaved didChange expected R303 diagnostic, got: {notifs[-1]}")
+
+        local_lib = td / "local_lib"
+        local_lib.mkdir()
+        (local_lib / "add.rain").write_text("module Add\npub fn add_ten(x: Int) -> Int { return x +% 10 }\n")
+
+        git_repo = td / "git_mul"
+        git_repo.mkdir()
+        (git_repo / "mul.rain").write_text("module Mul\npub fn mul_three(x: Int) -> Int { return x *% 3 }\n")
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Rain Test",
+            "GIT_AUTHOR_EMAIL": "test@rain.local",
+            "GIT_COMMITTER_NAME": "Rain Test",
+            "GIT_COMMITTER_EMAIL": "test@rain.local",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=git_repo, check=True, env=git_env)
+        subprocess.run(["git", "add", "mul.rain"], cwd=git_repo, check=True, env=git_env)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=git_repo, check=True, env=git_env)
+        git_rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=git_repo, text=True).strip()
+
+        app_dir = td / "app"
+        app_dir.mkdir()
+        (app_dir / "rain.toml").write_text(
+            f"[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n"
+            f"[dependencies]\n"
+            f"local_lib = {{ path = \"../local_lib\" }}\n"
+            f"git_mul = {{ git = \"file://{git_repo.resolve()}\", rev = \"{git_rev}\" }}\n"
+        )
+        (app_dir / "main.rain").write_text(
+            "module App\n"
+            "import local_lib.Add\n"
+            "import git_mul.Mul\n"
+            "fn main() -> Int {\n"
+            "    print_int(Add.add_ten(Mul.mul_three(14)))\n"
+            "    return 0\n"
+            "}\n"
+        )
+        lk = subprocess.run(
+            [sys.executable, str(RAIN_CLI), "lock", str(app_dir / "rain.toml")],
+            cwd=app_dir,
+            text=True,
+            capture_output=True,
+            env=lsp_env,
+        )
+        if lk.returncode != 0 or not (app_dir / "rain.lock").is_file():
+            raise AssertionError(f"rain lock failed: {lk.stdout}\n{lk.stderr}")
+        orig_lock = (app_dir / "rain.lock").read_text()
+        if "git_mul" not in orig_lock or "local_lib" not in orig_lock:
+            raise AssertionError(f"rain.lock missing dependencies:\n{orig_lock}")
+
+        ar = subprocess.run(
+            [sys.executable, str(RAIN_CLI), "run", "--sanitize", str(app_dir / "main.rain")],
+            cwd=app_dir,
+            text=True,
+            capture_output=True,
+            env=lsp_env,
+        )
+        if ar.returncode != 0 or ar.stdout.strip() != "52":
+            raise AssertionError(f"locked path+git dep run failed: rc={ar.returncode} out={ar.stdout!r} err={ar.stderr!r}")
+
+        (local_lib / "add.rain").write_text("module Add\npub fn add_ten(x: Int) -> Int { return x +% 99 }\n")
+        tm = subprocess.run(
+            [sys.executable, str(RAIN_CLI), "check", str(app_dir / "main.rain")],
+            cwd=app_dir,
+            text=True,
+            capture_output=True,
+            env=lsp_env,
+        )
+        if tm.returncode == 0 or "lockfile integrity mismatch" not in tm.stderr:
+            raise AssertionError(f"expected path-dep tamper rejection, got rc={tm.returncode} err={tm.stderr!r}")
+        (local_lib / "add.rain").write_text("module Add\npub fn add_ten(x: Int) -> Int { return x +% 10 }\n")
+
+        (app_dir / "rain.lock").write_text(orig_lock.replace('sha256 = "', 'sha256 = "0000', 1))
+        tm2 = subprocess.run(
+            [sys.executable, str(RAIN_CLI), "check", str(app_dir / "main.rain")],
+            cwd=app_dir,
+            text=True,
+            capture_output=True,
+            env=lsp_env,
+        )
+        if tm2.returncode == 0 or "lockfile integrity mismatch" not in tm2.stderr:
+            raise AssertionError(f"expected rain.lock hash tamper rejection, got rc={tm2.returncode} err={tm2.stderr!r}")
+
+        qconst = td / "qual_const.rain"
+        qconst.write_text("module QConst\nimport std.Math\nfn main() -> Int {\n    let x = Math.E\n    print_float(x)\n    return 0\n}\n")
+        qcr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(qconst)], env=env)
+        if qcr.returncode == 0:
+            raise AssertionError("expected Math.E qualified const to fail")
+        qdiags = json.loads(qcr.stdout).get("diagnostics", [])
+        if len(qdiags) != 1 or qdiags[0].get("code") != "R307" or "unqualified: write 'E'" not in qdiags[0].get("fix_hint", ""):
+            raise AssertionError(f"expected single targeted R307 hint for Math.E, got: {qdiags}")
+
+    gt = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/workloads/http_gateway.rain"], env=env)
+    if gt.returncode != 0 or "1 passed, 0 failed" not in gt.stdout:
+        raise AssertionError(f"http_gateway test failed: {gt.stdout}\n{gt.stderr}")
+
+    gs = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--jobs",
+            "8",
+            "--seeds",
+            "5000",
+            "--faults",
+            "net,files,clock,oom,sched,crash",
+            "--rate",
+            "15",
+            "--sanitize",
+            "--json",
+            "examples/workloads/http_gateway.rain",
+        ],
+        env=env,
+    )
+    if gs.returncode != 0:
+        raise AssertionError(f"http_gateway 5000-seed VOPR failed: {gs.stdout}\n{gs.stderr}")
+    gp = json.loads(gs.stdout)
+    if not gp.get("ok") or gp.get("passed") != 5000 or gp.get("faults_injected", 0) < 20000:
+        raise AssertionError(f"http_gateway 5000-seed VOPR unexpected payload: {gp}")
+    print(
+        f"PASS [v0.6d LSP, rain.lock & HttpGateway 5k VOPR] rain inspect + stdio rain lsp "
+        f"(hover/def/symbols/format/unsaved-diag) + path+git rain.lock tamper gates + "
+        f"5000/5000 HttpGateway VOPR ({gp['events_observed']} events, {gp['faults_injected']} faults)"
+    )
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -5682,6 +5897,7 @@ def main() -> int:
         check_v06a_closures(cache_dir)
         check_v06b_os_caps(cache_dir)
         check_v06c_float_and_std(cache_dir)
+        check_v06d_lsp_lock_and_gateway(cache_dir)
         for suite in ("loops", "emitter", "traits", "io", "library", "tooling"):
             result = run_cmd([sys.executable, "-B", f"tests/pr4_{suite}.py"],
                              env={"RAIN_CACHE_DIR": str(cache_dir)})
@@ -5704,7 +5920,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1–9 (RAIN v0.5) CHECKS PASSED")
+    print("\nALL PHASE 1–10 (RAIN v0.6) CHECKS PASSED")
     return 0
 
 
