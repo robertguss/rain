@@ -53,6 +53,7 @@ typedef struct {
     uint32_t loop_ids[RAIN_AST_DEPTH_MAX];
     uint32_t loop_depth;
     uint32_t spawn_seq;
+    uint32_t scope_id;
     uint32_t closure_seq;
     const char *src_path;
     bool emit_lines;
@@ -1300,6 +1301,7 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
 }
 
 static void emit_block(Emitter *em, Stmt *const *stmts, uint32_t count);
+static bool block_ended_jump(Stmt *const *stmts, uint32_t count);
 
 static void emit_when_arm_setup(Emitter *em, const WhenArm *arm, uint32_t lid, bool multi) {
     FILE *o = em->out;
@@ -1465,16 +1467,16 @@ static void emit_stmt_when(Emitter *em, const Stmt *st) {
                     st->u.when_st.has_retry, NULL, NULL);
 }
 
-static void emit_spawn_env(Emitter *em, const SpawnBlock *sb, uint32_t sid, uint32_t slot) {
+static void emit_spawn_env(Emitter *em, const SpawnBlock *sb, uint32_t slot) {
     FILE *o = em->out;
-    fprintf(o, "    Rain_SpawnEnv_%u _senv_%u_%u = { ._caps = g_rain_caps",
-            sb->emit_id, sid, slot);
+    fprintf(o, "    Rain_SpawnEnv_%u _senv_%u = { ._caps = g_rain_caps", sb->emit_id, slot);
     for (uint32_t c = 0u; c < sb->capture_count; c++) {
         const SpawnCapture *cap = &sb->captures[c];
         char cn[96];
         c_safe_ident(cap->name, cn);
         const LocalBinding *b = resolve_local(em, cap->name);
-        const char *prefix = cap->is_take ? (b->is_ptr ? "*" : "") : (b->is_ptr ? "" : "&");
+        bool value = cap->is_take || cap->is_copy;
+        const char *prefix = value ? (b->is_ptr ? "*" : "") : (b->is_ptr ? "" : "&");
         fprintf(o, ", .%s = %s%s", cn, prefix, b->ident);
     }
     fprintf(o, " };\n");
@@ -1488,25 +1490,38 @@ static void emit_spawn_env(Emitter *em, const SpawnBlock *sb, uint32_t sid, uint
     }
 }
 
+static void emit_stmt_spawn(Emitter *em, const SpawnBlock *sb) {
+    assert(em->scope_id > 0u);
+    uint32_t id = ++em->tmp_id;
+    fprintf(em->out, "    {\n");
+    emit_spawn_env(em, sb, id);
+    fprintf(em->out, "    rain_spawn_launch(&_scope_%u, rain_spawn_fn_%u, "
+                     "&_senv_%u, sizeof(_senv_%u));\n    }\n",
+            em->scope_id, sb->emit_id, id, id);
+}
+
 static void emit_stmt_scope(Emitter *em, const Stmt *st) {
-    FILE *o = em->out;
-    uint32_t scnt = st->u.scope_st.spawn_count;
-    assert(scnt <= RAIN_SCOPE_SPAWN_MAX);
-    if (scnt == 0u) { return; }
     uint32_t sid = ++em->tmp_id;
-    fprintf(o, "    {\n");
-    for (uint32_t s = 0u; s < scnt; s++) {
-        emit_spawn_env(em, &st->u.scope_st.spawns[s], sid, s);
+    uint32_t previous = em->scope_id;
+    uint32_t base = em->managed_count;
+    assert(base < RAIN_MANAGED_COUNT_MAX);
+    fprintf(em->out, "    {\n    Rain_Scope _scope_%u = {0};\n", sid);
+    fprintf(em->out, "    uint32_t _cm_%u = rain_cleanup_push(rain_scope_join, &_scope_%u);\n",
+            sid, sid);
+    em->managed_kind[base] = MG_VAL;
+    em->managed_cu_mark[base] = sid;
+    snprintf(em->managed_closers[base], sizeof(em->managed_closers[base]), "rain_scope_join");
+    snprintf(em->managed_vars[base], sizeof(em->managed_vars[base]), "&_scope_%u", sid);
+    em->managed_count++;
+    em->scope_id = sid;
+    emit_block(em, st->u.scope_st.body, st->u.scope_st.body_count);
+    if (block_ended_jump(st->u.scope_st.body, st->u.scope_st.body_count)) {
+        em->managed_count = base;
+    } else {
+        pop_managed_to(em, base);
     }
-    fprintf(o, "    void *(*_sfns_%u[%u])(void *) = {", sid, scnt);
-    for (uint32_t s = 0u; s < scnt; s++) {
-        fprintf(o, "%s rain_spawn_fn_%u", s == 0u ? "" : ",", st->u.scope_st.spawns[s].emit_id);
-    }
-    fprintf(o, " };\n    void *_sargs_%u[%u] = {", sid, scnt);
-    for (uint32_t s = 0u; s < scnt; s++) {
-        fprintf(o, "%s &_senv_%u_%u", s == 0u ? "" : ",", sid, s);
-    }
-    fprintf(o, " };\n    rain_scope_run(_sfns_%u, _sargs_%u, %uu);\n    }\n", sid, sid, scnt);
+    em->scope_id = previous;
+    fprintf(em->out, "    }\n");
 }
 
 static void emit_stmt_handle(Emitter *em, const Stmt *st) {
@@ -2058,6 +2073,7 @@ static void emit_stmt_jump_or_branch(Emitter *em, const Stmt *st) {
 static void emit_stmt_control(Emitter *em, const Stmt *st) {
     if (st->kind == ST_WHEN) { emit_stmt_when(em, st); return; }
     if (st->kind == ST_SCOPE) { emit_stmt_scope(em, st); return; }
+    if (st->kind == ST_SPAWN) { emit_stmt_spawn(em, st->u.spawn_st); return; }
     if (st->kind == ST_HANDLE) { emit_stmt_handle(em, st); return; }
     if (st->kind == ST_MATCH) { emit_stmt_match(em, st); return; }
     if (st->kind == ST_WITH_COWN) { emit_stmt_with_cown(em, st); return; }
@@ -2149,7 +2165,7 @@ static void emit_stmt(Emitter *em, const Stmt *st) {
         }
         case ST_IF: case ST_WHILE: case ST_FOR_RANGE: case ST_FOR_EACH:
         case ST_BREAK: case ST_CONTINUE: case ST_MATCH: case ST_WITH: case ST_WITH_COWN:
-        case ST_DEFER: case ST_WHEN: case ST_RETRY: case ST_YIELD: case ST_SCOPE:
+        case ST_DEFER: case ST_WHEN: case ST_RETRY: case ST_YIELD: case ST_SCOPE: case ST_SPAWN:
         case ST_HANDLE: {
             uint32_t lmark = em->local_count;
             emit_stmt_control(em, st);
@@ -2340,11 +2356,12 @@ static void emit_spawn_capture_binding(Emitter *em, const SpawnCapture *cap) {
     char cn[96];
     c_type_name(cap->resolved_type, ct);
     c_safe_ident(cap->name, cn);
-    const char *q = cap->is_mut || cap->is_take ? "" : "const ";
-    const char *ptr = cap->is_take ? "" : "*";
+    bool value = cap->is_take || cap->is_copy;
+    const char *q = cap->is_mut || value ? "" : "const ";
+    const char *ptr = value ? "" : "*";
     fprintf(em->out, "    %s%s %s%s = _env->%s;\n", q, ct, ptr, cn, cn);
     fprintf(em->out, "    (void)%s;\n", cn);
-    bind_local(em, cap->name, !cap->is_take, cn);
+    bind_local(em, cap->name, !value, cn);
     if (cap->is_take) { push_drop_managed(em, cn, cap->resolved_type); }
 }
 
@@ -2359,8 +2376,9 @@ static void emit_one_spawn_helper(Emitter *em, SpawnBlock *sb) {
         c_type_name(sb->captures[c].resolved_type, ct);
         c_safe_ident(sb->captures[c].name, cn);
         const SpawnCapture *cap = &sb->captures[c];
-        const char *q = cap->is_mut || cap->is_take ? "" : "const ";
-        fprintf(o, "    %s%s %s%s;\n", q, ct, cap->is_take ? "" : "*", cn);
+        bool value = cap->is_take || cap->is_copy;
+        const char *q = cap->is_mut || value ? "" : "const ";
+        fprintf(o, "    %s%s %s%s;\n", q, ct, value ? "" : "*", cn);
     }
     fprintf(o, "} Rain_SpawnEnv_%u;\n\n", sb->emit_id);
     emit_line_directive(em, sb->line);
@@ -2435,9 +2453,9 @@ static void emit_spawn_helpers_in_block(Emitter *em, Stmt *const *stmts, uint32_
         } else if (st->kind == ST_HANDLE) {
             emit_spawn_helpers_in_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
         } else if (st->kind == ST_SCOPE) {
-            for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-                emit_one_spawn_helper(em, &st->u.scope_st.spawns[s]);
-            }
+            emit_spawn_helpers_in_block(em, st->u.scope_st.body, st->u.scope_st.body_count);
+        } else if (st->kind == ST_SPAWN) {
+            emit_one_spawn_helper(em, st->u.spawn_st);
         }
     }
 }
@@ -2558,10 +2576,9 @@ static void collect_tramps_block(Emitter *em, Stmt *const *stmts, uint32_t count
                                      st->u.when_st.arms[a].body_count);
             }
         } else if (st->kind == ST_SCOPE) {
-            for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-                collect_tramps_block(em, st->u.scope_st.spawns[s].body,
-                                     st->u.scope_st.spawns[s].body_count);
-            }
+            collect_tramps_block(em, st->u.scope_st.body, st->u.scope_st.body_count);
+        } else if (st->kind == ST_SPAWN) {
+            collect_tramps_block(em, st->u.spawn_st->body, st->u.spawn_st->body_count);
         } else {
             collect_tramps_resource(em, st);
         }
@@ -2899,10 +2916,9 @@ static void emit_closure_helpers_block(Emitter *em, Stmt *const *stmts, uint32_t
         } else if (st->kind == ST_HANDLE) {
             emit_closure_helpers_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
         } else if (st->kind == ST_SCOPE) {
-            for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-                emit_closure_helpers_block(em, st->u.scope_st.spawns[s].body,
-                                           st->u.scope_st.spawns[s].body_count);
-            }
+            emit_closure_helpers_block(em, st->u.scope_st.body, st->u.scope_st.body_count);
+        } else if (st->kind == ST_SPAWN) {
+            emit_closure_helpers_block(em, st->u.spawn_st->body, st->u.spawn_st->body_count);
         }
     }
 }

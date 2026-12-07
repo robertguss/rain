@@ -36,6 +36,7 @@ void env_push(Checker *ck, Env *env, VarBind bind, uint32_t line) {
     assert(ck != NULL);
     assert(env != NULL);
     if (env->count < RAIN_ENV_COUNT_MAX) {
+        bind.env_index = env->count;
         env->items[env->count] = bind;
         env->count += 1u;
     } else {
@@ -166,12 +167,12 @@ static bool stmt_uses_var_ctrl(const Stmt *st, const char *name) {
         return false;
     }
     if (st->kind == ST_SCOPE) {
-        for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-            const SpawnBlock *sb = &st->u.scope_st.spawns[s];
-            for (uint32_t c = 0u; c < sb->capture_count; c++) {
-                if (strcmp(sb->captures[c].name, name) == 0) { return true; }
-            }
-            if (block_uses_var(sb->body, 0u, sb->body_count, name)) { return true; }
+        return block_uses_var(st->u.scope_st.body, 0u, st->u.scope_st.body_count, name);
+    }
+    if (st->kind == ST_SPAWN) {
+        const SpawnBlock *sb = st->u.spawn_st;
+        for (uint32_t c = 0u; c < sb->capture_count; c++) {
+            if (strcmp(sb->captures[c].name, name) == 0) { return true; }
         }
         return false;
     }
@@ -366,10 +367,31 @@ static bool is_foreign_linear(const Program *prog, const StructDef *sd) {
     return sd->origin_module[0] != '\0' && strcmp(sd->origin_module, prog->module_name) != 0;
 }
 
+enum {
+    SPAWN_PARENT_READ = 1u, SPAWN_PARENT_WRITE = 2u,
+    SPAWN_CHILD_COPY = 4u, SPAWN_CHILD_READ = 8u, SPAWN_CHILD_WRITE = 16u
+};
+
+void check_scope_parent_access(Checker *ck, const VarBind *bind, ParamMode mode,
+                               uint32_t line, uint32_t col) {
+    for (ParallelScope *frame = ck->parallel_scope; frame != NULL; frame = frame->outer) {
+        if (bind->env_index >= frame->base_env) { continue; }
+        uint8_t *access = &frame->access[bind->env_index];
+        bool writes = mode == MODE_INOUT || (mode == MODE_TAKE && !bind->is_free);
+        if ((*access & SPAWN_CHILD_WRITE) != 0u ||
+            (writes && (*access & SPAWN_CHILD_READ) != 0u)) {
+            diag_add(ck->dl, "R604", line, col, "parent access conflicts with spawn capture",
+                     "access the binding after scope joins or share mutable state through Cown");
+        }
+        *access |= writes ? SPAWN_PARENT_WRITE : SPAWN_PARENT_READ;
+    }
+}
+
 void check_var_access_barriers(Checker *ck, const VarBind *bind, ParamMode expect_mode,
                                uint32_t line, uint32_t col) {
     assert(ck != NULL);
     assert(bind != NULL);
+    check_scope_parent_access(ck, bind, expect_mode, line, col);
     if (ck->spawn_depth > 0u && bind->scope_depth < ck->spawn_min_scope) {
         char msg[180];
         snprintf(msg, sizeof(msg),
@@ -2099,53 +2121,48 @@ static void check_stmt_when(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                            scope_depth, st->line, st->col);
 }
 
-static void check_scope_sibling_races(Checker *ck, const Stmt *st, Env *env) {
-    const char *mut_names[RAIN_SCOPE_SPAWN_MAX * RAIN_SPAWN_CAP_MAX];
-    uint32_t mut_cnt = 0u;
-    const char *all_names[RAIN_SCOPE_SPAWN_MAX * RAIN_SPAWN_CAP_MAX];
-    uint32_t all_cnt = 0u;
-    for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-        const SpawnBlock *sb = &st->u.scope_st.spawns[s];
-        for (uint32_t c = 0u; c < sb->capture_count; c++) {
-            const SpawnCapture *cap = &sb->captures[c];
-            for (uint32_t k = 0u; k < c; k++) {
-                if (strcmp(sb->captures[k].name, cap->name) == 0) {
-                    diag_add(ck->dl, "R604", cap->line, 1u, "duplicate capture in spawn list",
-                             "list each captured variable once per spawn");
-                }
-            }
-            if ((cap->is_mut || cap->is_take) && name_in_list(all_names, all_cnt, cap->name)) {
-                char msg[180];
-                snprintf(msg, sizeof(msg),
-                         "data race: '%s' captured exclusively across sibling spawns", cap->name);
-                diag_add(ck->dl, "R604", cap->line, 1u, msg,
-                         "use distinct var outputs per spawn or wrap shared state in Cown(T)");
-            } else if (name_in_list(mut_names, mut_cnt, cap->name)) {
-                char msg[180];
-                snprintf(msg, sizeof(msg),
-                         "data race: '%s' read while mutably captured by sibling spawn", cap->name);
-                diag_add(ck->dl, "R604", cap->line, 1u, msg,
-                         "use distinct vars per spawn or wrap shared state in Cown(T)");
-            }
+static void record_child_access(Checker *ck, ParallelScope *frame, const VarBind *bind,
+                                uint8_t mode, uint32_t line) {
+    if (bind->env_index >= frame->base_env) {
+        if (mode != SPAWN_CHILD_COPY) {
+            diag_add(ck->dl, "R101", line, 1u, "spawn borrow may outlive its binding",
+                     "declare the borrowed value before scope or transfer it with take");
         }
-        for (uint32_t c = 0u; c < sb->capture_count; c++) {
-            const SpawnCapture *cap = &sb->captures[c];
-            all_names[all_cnt++] = cap->name;
-            if (cap->is_mut || cap->is_take) {
-                mut_names[mut_cnt++] = cap->name;
-            }
-        }
+        return;
     }
-    for (uint32_t m = 0u; m < mut_cnt; m++) {
-        const VarBind *owner = env_find(env, mut_names[m]);
-        for (uint32_t n = 0u; n < all_cnt; n++) {
-            const VarBind *alias = env_find(env, all_names[n]);
-            if (alias != NULL && var_borrows_owner(env, owner, alias)) {
-                diag_add(ck->dl, "R101", st->line, st->col,
-                         "spawn captures a borrow and its exclusively captured owner",
-                         "keep the owner available until the scope joins");
-            }
+    uint8_t *prior = &frame->access[bind->env_index];
+    uint8_t conflict = mode == SPAWN_CHILD_WRITE ? UINT8_MAX : SPAWN_CHILD_WRITE;
+    if (mode == SPAWN_CHILD_READ) { conflict |= SPAWN_PARENT_WRITE; }
+    if ((*prior & conflict) != 0u) {
+        diag_add(ck->dl, "R604", line, 1u, "spawn capture conflicts with a concurrent access",
+                 "use a disjoint binding or share state through Cown");
+    }
+    *prior |= mode;
+}
+
+static void check_spawn_loan(Checker *ck, Env *env, const VarBind *ob, const SpawnCapture *cap) {
+    ParallelScope *frame = ck->parallel_scope;
+    if (cap->is_take) {
+        check_scope_parent_access(ck, ob, MODE_TAKE, cap->line, 1u);
+        return;
+    }
+    if (cap->is_mut && ck->loop_depth > frame->loop_depth) {
+        diag_add(ck->dl, "R604", cap->line, 1u, "cannot mutably capture from a loop-nested spawn",
+                 "share mutable state through Cown or move a per-iteration value with take");
+    }
+    uint8_t mode = cap->is_mut ? SPAWN_CHILD_WRITE :
+                   cap->is_copy ? SPAWN_CHILD_COPY : SPAWN_CHILD_READ;
+    record_child_access(ck, frame, ob, mode, cap->line);
+    for (uint32_t i = 0u; i < env->count; i++) {
+        const VarBind *owner = &env->items[i];
+        if (!var_borrows_owner(env, owner, ob)) { continue; }
+        if (owner->moved && ob->is_arena_handle && !ob->is_ptr_view &&
+            strcmp(owner->type_ref->name, "Arena") == 0) { continue; }
+        if (owner->moved) {
+            diag_add(ck->dl, "R101", cap->line, 1u, "spawn captures a borrow of a moved value",
+                     "keep the owner of the borrow alive until scope joins");
         }
+        record_child_access(ck, frame, owner, SPAWN_CHILD_READ, cap->line);
     }
 }
 
@@ -2174,78 +2191,119 @@ static bool check_spawn_capture(Checker *ck, Env *env, VarBind *ob, const SpawnC
     return false;
 }
 
+static void bind_spawn_capture(Checker *ck, Env *env, Env *child, SpawnCapture *cap,
+                               uint32_t effs, uint32_t scope_depth) {
+    VarBind *ob = env_find(env, cap->name);
+    if (ob == NULL) {
+        diag_add(ck->dl, "R301", cap->line, 1u, "unknown captured variable in spawn",
+                 "declare the variable before spawn");
+        return;
+    }
+    if (ob->moved) {
+        diag_add(ck->dl, "R206", cap->line, 1u, "cannot capture moved variable in spawn",
+                 "capture a live variable");
+    }
+    cap->resolved_type = ob->type_ref;
+    cap->is_copy = !cap->is_take && !cap->is_mut && ob->is_free &&
+                   !type_has_any_region(ck->prog, ob->type_ref) && !has_known_loans(&ob->loans);
+    ParallelScope *frame = ck->parallel_scope;
+    check_spawn_loan(ck, env, ob, cap);
+    ck->parallel_scope = frame->outer;
+    bool takes = check_spawn_capture(ck, env, ob, cap, effs);
+    ck->parallel_scope = frame;
+    child->items[ob->env_index].moved = ob->moved;
+    bool frozen = !cap->is_mut && strcmp(ob->type_ref->name, "FrozenArena") == 0;
+    if (ob->is_linear && !frozen && !cap->is_take) {
+        diag_add(ck->dl, "R604", cap->line, 1u, "cannot borrow linear resource in spawn",
+                 "transfer ownership with 'take' or share a FrozenArena read-only");
+    }
+    if (cap->is_mut) {
+        if (!ob->is_mut && !(ob->is_param && ob->param_mode == MODE_INOUT)) {
+            diag_add(ck->dl, "R302", cap->line, 1u, "cannot mutably capture immutable binding",
+                     "declare with 'var'");
+        }
+        check_owner_lock(ck, env, ob->name, false, false, cap->line, 1u);
+    }
+    VarBind nb = make_local_bind(ck->prog, child, cap->name, ob->type_ref,
+                                 cap->is_mut, false, scope_depth);
+    nb.loans = ob->loans;
+    strncpy(nb.owner_region_param, ob->owner_region_param, RAIN_IDENT_LEN_MAX - 1u);
+    if (frozen && nb.owner_region_param[0] == '\0') {
+        owner_region_for_var(ob, nb.owner_region_param);
+    }
+    nb.is_linear = nb.is_linear && takes;
+    nb.is_param = !takes;
+    nb.param_mode = cap->is_mut ? MODE_INOUT : MODE_READ;
+    env_push(ck, child, nb, cap->line);
+}
+
 static void check_spawn_body(Checker *ck, SpawnBlock *sb, Env *env, TypeRef *ret_ty,
                              uint32_t effs, uint32_t scope_depth) {
-    Env *senv = env_clone(ck, env);
-    uint32_t base_count = senv->count;
+    ParallelScope *frame = ck->parallel_scope;
+    if (frame == NULL || frame->closure_depth != ck->closure_depth ||
+        ck->when_depth > 0u || ck->isolate_depth > 0u) {
+        const char *code = ck->isolate_depth > 0u ? "R608" : ck->when_depth > 0u ? "R606" : "R604";
+        diag_add(ck->dl, code, sb->line, 1u, "spawn requires a scope in the same execution frame",
+                 "put scope outside when/isolate and inside the function launching tasks");
+        return;
+    }
+    size_t env_mark = ck->env_arena.offset_bytes;
+    Env *child = env_clone(ck, env);
+    uint32_t base_count = child->count;
     for (uint32_t c = 0u; c < sb->capture_count; c++) {
         SpawnCapture *cap = &sb->captures[c];
-        VarBind *ob = env_find(env, cap->name);
-        if (ob == NULL) {
-            char msg[160];
-            snprintf(msg, sizeof(msg), "unknown captured variable '%s' in spawn", cap->name);
-            diag_add(ck->dl, "R301", cap->line, 1u, msg, "declare variable before scope");
-            continue;
-        }
-        if (ob->moved) {
-            diag_add(ck->dl, "R206", cap->line, 1u, "cannot capture moved variable in spawn",
-                     "capture a live variable");
-        }
-        bool takes = check_spawn_capture(ck, env, ob, cap, effs);
-        senv->items[ob - env->items].moved = ob->moved;
-        bool is_frozen_ro = !cap->is_mut && strcmp(ob->type_ref->name, "FrozenArena") == 0;
-        if (ob->is_linear && !is_frozen_ro && !cap->is_take) {
-            diag_add(ck->dl, "R604", cap->line, 1u, "cannot capture linear resource in spawn",
-                     "transfer ownership with 'take' or share a FrozenArena read-only");
-        }
-        if (cap->is_mut) {
-            if (!ob->is_mut && !(ob->is_param && ob->param_mode == MODE_INOUT)) {
-                diag_add(ck->dl, "R302", cap->line, 1u,
-                         "cannot mutably capture immutable binding", "declare with 'var'");
+        for (uint32_t k = 0u; k < c; k++) {
+            if (strcmp(sb->captures[k].name, cap->name) == 0) {
+                diag_add(ck->dl, "R604", cap->line, 1u, "duplicate capture in spawn list",
+                         "list each captured variable once per spawn");
             }
-            check_owner_lock(ck, env, ob->name, false, false, cap->line, 1u);
         }
-        cap->resolved_type = ob->type_ref;
-        VarBind nb = make_local_bind(ck->prog, senv, cap->name, ob->type_ref,
-                                     cap->is_mut, false, scope_depth + 1u);
-        strncpy(nb.owner_region_param, ob->owner_region_param, RAIN_IDENT_LEN_MAX - 1u);
-        if (is_frozen_ro && nb.owner_region_param[0] == '\0') {
-            owner_region_for_var(ob, nb.owner_region_param);
-        }
-        nb.is_linear = nb.is_linear && takes;
-        nb.is_param = !takes;
-        nb.param_mode = cap->is_mut ? MODE_INOUT : MODE_READ;
-        env_push(ck, senv, nb, cap->line);
+        bind_spawn_capture(ck, env, child, cap, effs, scope_depth + 1u);
     }
-    uint32_t prev_sd = ck->spawn_depth;
     uint32_t prev_sm = ck->spawn_min_scope;
     ck->spawn_depth += 1u;
     ck->spawn_min_scope = scope_depth + 1u;
-    bool sret = check_block(ck, sb->body, sb->body_count, senv,
-                            ret_ty, effs, scope_depth + 1u);
-    intersect_cown_neqs(env, senv);
-    ck->spawn_depth = prev_sd;
+    ck->parallel_scope = NULL;
+    bool returned = check_block(ck, sb->body, sb->body_count, child,
+                                ret_ty, effs, scope_depth + 1u);
+    ck->parallel_scope = frame;
+    ck->spawn_depth -= 1u;
     ck->spawn_min_scope = prev_sm;
-    if (!sret) { check_unconsumed_from(ck, senv, base_count, sb->line, "spawn block exit"); }
+    intersect_cown_neqs(env, child);
+    if (!returned) { check_unconsumed_from(ck, child, base_count, sb->line, "spawn block exit"); }
+    ck->env_arena.offset_bytes = env_mark;
 }
 
-static void check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+static bool check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                              uint32_t effs, uint32_t scope_depth) {
-    assert(st->u.scope_st.spawn_count <= RAIN_SCOPE_SPAWN_MAX);
-    if (ck->when_depth > 0u) {
-        diag_add(ck->dl, "R606", st->line, st->col,
-                 "cannot start 'scope' inside a 'when' block",
-                 "spawn concurrent tasks outside 'when' blocks");
+    if (ck->when_depth > 0u || ck->isolate_depth > 0u) {
+        diag_add(ck->dl, ck->when_depth > 0u ? "R606" : "R608", st->line, st->col,
+                 "cannot start 'scope' inside when or isolate",
+                 "put the parallel scope outside when and isolate");
     }
-    if (ck->isolate_depth > 0u) {
-        diag_add(ck->dl, "R608", st->line, st->col,
-                 "cannot launch 'scope'/'spawn' tasks inside 'isolate' block",
-                 "run isolate inside individual tasks instead of spawning inside isolate");
+    ParallelScope frame = { .outer = ck->parallel_scope, .base_env = env->count,
+                            .loop_depth = ck->loop_depth, .closure_depth = ck->closure_depth };
+    ck->parallel_scope = &frame;
+    const uint32_t saved_managed = ck->managed_depth;
+    if (saved_managed == RAIN_MANAGED_COUNT_MAX) {
+        diag_add(ck->dl, "R003", st->line, st->col, "too many active cleanups",
+                 "split the function into smaller helpers");
+    } else {
+        ck->managed_depth++;
     }
-    check_scope_sibling_races(ck, st, env);
-    for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-        check_spawn_body(ck, &st->u.scope_st.spawns[s], env, ret_ty, effs, scope_depth);
+    size_t env_mark = ck->env_arena.offset_bytes;
+    Env *child = env_clone(ck, env);
+    bool returned = check_block(ck, st->u.scope_st.body, st->u.scope_st.body_count, child,
+                                ret_ty, effs, scope_depth + 1u);
+    ck->managed_depth = saved_managed;
+    ck->parallel_scope = frame.outer;
+    if (!returned) {
+        check_unconsumed_from(ck, child, env->count, st->line, "scope block exit");
+        for (uint32_t k = 0u; k < env->count; k++) { env->items[k] = child->items[k]; }
+        intersect_cown_neqs(env, child);
     }
+    ck->env_arena.offset_bytes = env_mark;
+    return returned;
 }
 
 static void loop_push_frame(Checker *ck, const Env *env) {
@@ -2518,7 +2576,10 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     if (st->kind == ST_RETRY) { return check_stmt_retry(ck, st, env); }
     if (st->kind == ST_YIELD) { return check_stmt_yield(ck, st, env, ret_ty, effs); }
     if (st->kind == ST_SCOPE) {
-        check_stmt_scope(ck, st, env, ret_ty, effs, scope_depth);
+        return check_stmt_scope(ck, st, env, ret_ty, effs, scope_depth);
+    }
+    if (st->kind == ST_SPAWN) {
+        check_spawn_body(ck, st->u.spawn_st, env, ret_ty, effs, scope_depth);
         return false;
     }
     if (st->kind == ST_WHILE) {
@@ -2700,6 +2761,7 @@ static bool check_stmt(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         case ST_RETRY:
         case ST_YIELD:
         case ST_SCOPE:
+        case ST_SPAWN:
         case ST_HANDLE: return check_stmt_control(ck, st, env, ret_ty, effs, scope_depth);
     }
     return false;
@@ -3006,7 +3068,7 @@ static bool stmt_has_flag_extra(FlagScan *scan, const Stmt *st, bool scope_only)
 }
 
 static bool stmt_has_flag(FlagScan *scan, const Stmt *st, bool scope_only) {
-    if (st->kind == ST_SCOPE) { return true; }
+    if (st->kind == ST_SCOPE || st->kind == ST_SPAWN) { return true; }
     if (st->kind == ST_WHEN) {
         if (!scope_only) { return true; }
         for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
@@ -3669,10 +3731,11 @@ static void check_post_sync_block(const Program *prog, DiagList *dl, Stmt *const
                                       st->u.when_st.arms[a].body_count, true, in_iso);
             }
         } else if (st->kind == ST_SCOPE) {
-            for (uint32_t sp = 0u; sp < st->u.scope_st.spawn_count; sp++) {
-                check_post_sync_block(prog, dl, st->u.scope_st.spawns[sp].body,
-                                      st->u.scope_st.spawns[sp].body_count, in_when, in_iso);
-            }
+            check_post_sync_block(prog, dl, st->u.scope_st.body, st->u.scope_st.body_count,
+                                  in_when, in_iso);
+        } else if (st->kind == ST_SPAWN) {
+            check_post_sync_block(prog, dl, st->u.spawn_st->body, st->u.spawn_st->body_count,
+                                  in_when, in_iso);
         } else if (st->kind == ST_HANDLE) {
             check_post_sync_block(prog, dl, st->u.handle_st.body, st->u.handle_st.body_count,
                                   in_when, in_iso);

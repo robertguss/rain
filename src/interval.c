@@ -1696,13 +1696,11 @@ static void collect_block_mods(const Program *prog, Stmt *const *stmts,
                                    st->u.when_st.arms[a].body_count, ms);
             }
         } else if (st->kind == ST_SCOPE) {
-            for (uint32_t sp = 0u; sp < st->u.scope_st.spawn_count; sp++) {
-                const SpawnBlock *sb = &st->u.scope_st.spawns[sp];
-                for (uint32_t c = 0u; c < sb->capture_count; c++) {
-                    if (sb->captures[c].is_mut) {
-                        modset_add(ms, sb->captures[c].name, true);
-                    }
-                }
+            collect_block_mods(prog, st->u.scope_st.body, st->u.scope_st.body_count, ms);
+        } else if (st->kind == ST_SPAWN) {
+            const SpawnBlock *sb = st->u.spawn_st;
+            for (uint32_t c = 0u; c < sb->capture_count; c++) {
+                if (sb->captures[c].is_mut) { modset_add(ms, sb->captures[c].name, true); }
             }
         } else if (st->kind == ST_HANDLE) {
             collect_block_mods(prog, st->u.handle_st.body, st->u.handle_st.body_count, ms);
@@ -2115,35 +2113,22 @@ static void bind_var_from_expr(const Program *prog, IState *s, const char *name,
     }
 }
 
-static void check_iv_scope(IChecker *ic, Stmt *st, IState *s) {
-    for (uint32_t k = 0u; k < st->u.scope_st.spawn_count; k++) {
-        size_t mark = ic->arena->offset_bytes;
-        IState *ss = istate_clone(ic, s);
-        SpawnBlock *sb = &st->u.scope_st.spawns[k];
-        for (uint32_t c = 0u; c < sb->capture_count; c++) {
-            if (sb->captures[c].is_mut) {
-                istate_invalidate_var(ss, sb->captures[c].name, false);
-                IVar *cv = istate_find(ss, sb->captures[c].name);
-                if (cv != NULL) { cv->range = iv_top(); }
-            }
-        }
-        (void)check_iv_block(ic, sb->body, sb->body_count, ss);
-        ic->arena->offset_bytes = mark;
-    }
-    for (uint32_t k = 0u; k < st->u.scope_st.spawn_count; k++) {
-        SpawnBlock *sb = &st->u.scope_st.spawns[k];
-        for (uint32_t c = 0u; c < sb->capture_count; c++) {
-            if (sb->captures[c].is_mut) {
-                istate_invalidate_var(s, sb->captures[c].name, false);
-                IVar *cv = istate_find(s, sb->captures[c].name);
-                if (cv != NULL) {
-                    cv->range = iv_top();
-                    cv->len_of[0] = '\0';
-                    if (cv->is_container) { cv->len_range = iv_make(0, cv->max_len); }
-                }
-            }
+static void check_iv_spawn(IChecker *ic, const SpawnBlock *sb, IState *s) {
+    for (uint32_t c = 0u; c < sb->capture_count; c++) {
+        if (!sb->captures[c].is_mut) { continue; }
+        const char *name = sb->captures[c].name;
+        istate_invalidate_var(s, name, false);
+        IVar *cv = istate_find(s, name);
+        if (cv != NULL) {
+            cv->range = iv_top();
+            cv->len_of[0] = '\0';
+            if (cv->is_container) { cv->len_range = iv_make(0, cv->max_len); }
         }
     }
+    size_t mark = ic->arena->offset_bytes;
+    IState *child = istate_clone(ic, s);
+    (void)check_iv_block(ic, sb->body, sb->body_count, child);
+    ic->arena->offset_bytes = mark;
 }
 
 static bool check_iv_stmt_block(IChecker *ic, Stmt *st, IState *s) {
@@ -2180,7 +2165,10 @@ static bool check_iv_stmt_block(IChecker *ic, Stmt *st, IState *s) {
         return false;
     }
     if (st->kind == ST_SCOPE) {
-        check_iv_scope(ic, st, s);
+        return check_iv_block(ic, st->u.scope_st.body, st->u.scope_st.body_count, s);
+    }
+    if (st->kind == ST_SPAWN) {
+        check_iv_spawn(ic, st->u.spawn_st, s);
         return false;
     }
     uint32_t prev_eff = ic->effs;
@@ -2416,6 +2404,7 @@ static bool check_iv_stmt(IChecker *ic, Stmt *st, IState *s) {
         case ST_WITH_COWN:
         case ST_WHEN:
         case ST_SCOPE:
+        case ST_SPAWN:
         case ST_HANDLE: return check_iv_stmt_block(ic, st, s);
     }
     return false;

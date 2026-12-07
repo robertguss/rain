@@ -41,7 +41,6 @@ enum {
     RAIN_COWN_TYPE_MAX = 64,
     RAIN_WHEN_COWN_MAX = 8,
     RAIN_WHEN_ARM_MAX = 8,
-    RAIN_SCOPE_SPAWN_MAX = 16,
     RAIN_SPAWN_CAP_MAX = 16,
     RAIN_DIAG_COUNT_MAX = 256,
     RAIN_SOURCE_BYTES_MAX = 4 * 1024 * 1024,
@@ -520,6 +519,7 @@ typedef enum {
     ST_RETRY,
     ST_YIELD,
     ST_SCOPE,
+    ST_SPAWN,
     ST_HANDLE,
     ST_CALL
 } StmtKind;
@@ -528,6 +528,7 @@ typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     bool is_mut;
     bool is_take;
+    bool is_copy;
     TypeRef *resolved_type;
     uint32_t line;
 } SpawnCapture;
@@ -648,9 +649,10 @@ struct Stmt {
             Expr *value;
         } yield_st;
         struct {
-            SpawnBlock *spawns;
-            uint32_t spawn_count;
+            Stmt **body;
+            uint32_t body_count;
         } scope_st;
+        SpawnBlock *spawn_st;
         struct {
             char effect[RAIN_IDENT_LEN_MAX];
             char handler[RAIN_IDENT_LEN_MAX];

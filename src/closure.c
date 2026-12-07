@@ -401,6 +401,7 @@ void check_call_closure_loans(Checker *ck, Env *env, const Expr *e, const FnDef 
         if (!closure_has_loan(&captures, i, false)) { continue; }
         const VarBind *v = &env->items[i];
         bool mut = closure_has_loan(&captures, i, true);
+        check_scope_parent_access(ck, v, mut ? MODE_INOUT : MODE_READ, e->line, e->col);
         if (mut) { clear_var_cown_neqs(env, v->name); }
         if (scoped && ((mut && type_has_cown(ck->prog, v->type_ref, 0u)) ||
                        (strcmp(v->type_ref->name, "Cown") == 0 &&

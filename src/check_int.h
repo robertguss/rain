@@ -15,6 +15,7 @@ typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     TypeRef *type_ref;
     uint32_t scope_depth;
+    uint32_t env_index;
     char owner_region_param[RAIN_IDENT_LEN_MAX];
     bool is_mut;
     bool is_linear;
@@ -76,6 +77,14 @@ typedef enum {
     YIELD_ISOLATE
 } YieldTarget;
 
+typedef struct ParallelScope {
+    struct ParallelScope *outer;
+    uint32_t base_env;
+    uint32_t loop_depth;
+    uint32_t closure_depth;
+    uint8_t access[RAIN_ENV_COUNT_MAX];
+} ParallelScope;
+
 typedef struct {
     RainArena *arena;
     RainArena env_arena;
@@ -96,6 +105,7 @@ typedef struct {
     YieldTarget yield_target;
     uint32_t spawn_depth;
     uint32_t spawn_min_scope;
+    ParallelScope *parallel_scope;
     uint32_t pending_linear_temps;
     uint32_t managed_depth;
     LoopFrame loop_stack[RAIN_AST_DEPTH_MAX];
@@ -142,6 +152,8 @@ void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,
                            uint32_t line, const char *ctx);
 bool env_has_unmanaged_linear(const Checker *ck, const Env *env);
 void check_unmanaged_linear_for_panic(Checker *ck, const Env *env, uint32_t line);
+void check_scope_parent_access(Checker *ck, const VarBind *bind, ParamMode mode,
+                               uint32_t line, uint32_t col);
 void check_var_access_barriers(Checker *ck, const VarBind *bind, ParamMode expect_mode,
                                uint32_t line, uint32_t col);
 void check_expr_alias_owner(Checker *ck, const Env *env, const char *writer_owner,

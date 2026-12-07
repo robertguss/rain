@@ -22,6 +22,8 @@ static void emit_sim_mask_helpers(FILE *o) {
     fprintf(o, "        fprintf(fp, \"%%016llx\", (unsigned long long)w[k]);\n}\n");
 }
 
+static void emit_scope_storage(FILE *o);
+
 static void emit_sim_globals_and_init(FILE *o) {
     assert(o != NULL);
     fputs("static inline uint64_t rain_sim_step_rng(uint64_t *st) {\n"
@@ -31,8 +33,9 @@ static void emit_sim_globals_and_init(FILE *o) {
           "    return z ^ (z >> 31);\n}\n", o);
     fprintf(o, "\nenum { RAIN_SIM_NET = 1u, RAIN_SIM_FILES = 2u, RAIN_SIM_CLOCK = 4u, "
                "RAIN_SIM_OOM = 8u, RAIN_SIM_SCHED = 16u, RAIN_SIM_CRASH = 32u, "
-               "RAIN_SIM_EV_MAX = 4096u, RAIN_SIM_TASK_MAX = 64u, "
+               "RAIN_SIM_EV_MAX = 4096u, RAIN_SIM_TASK_MAX = 256u, "
                "RAIN_SIM_WAIT_MAX = 64u };\n");
+    emit_scope_storage(o);
     fprintf(o, "#ifdef RAIN_SIM_MODE\n");
     fprintf(o, "__attribute__((weak)) pthread_mutex_t g_rain_sim_mu = "
                "PTHREAD_MUTEX_INITIALIZER;\n");
@@ -133,13 +136,37 @@ static void emit_sim_fault_and_clock(FILE *o) {
     fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu); return t;\n}\n");
 }
 
+static void emit_scope_storage(FILE *o) {
+    fputs("typedef struct Rain_ScopeTask Rain_ScopeTask;\n"
+          "typedef struct { Rain_ScopeTask *tasks; uint32_t pending; } Rain_Scope;\n"
+          "struct Rain_ScopeTask {\n"
+          "    Rain_ScopeTask *next; pthread_t thread; int slot; Rain_Scope *group;\n"
+          "    void *(*entry)(void *); max_align_t arg[];\n"
+          "};\n"
+          "static inline Rain_ScopeTask *rain_scope_add(Rain_Scope *group,\n"
+          "        void *(*fn)(void *), const void *arg, size_t size) {\n"
+          "    if (size > SIZE_MAX - sizeof(Rain_ScopeTask)) abort();\n"
+          "    Rain_ScopeTask *task = malloc(sizeof(*task) + size);\n"
+          "    if (!task) abort();\n"
+          "    *task = (Rain_ScopeTask){ .next = group->tasks, .entry = fn, .group = group };\n"
+          "    memcpy(task->arg, arg, size); group->tasks = task; return task;\n"
+          "}\n"
+          "static inline void rain_scope_collect(Rain_Scope *group) {\n"
+          "    while (group->tasks) {\n"
+          "        Rain_ScopeTask *task = group->tasks; group->tasks = task->next;\n"
+          "        if (pthread_join(task->thread, NULL) != 0) abort();\n"
+          "        free(task);\n"
+          "    }\n"
+          "}\n", o);
+}
+
 static void emit_sim_sched_dispatch(FILE *o) {
     assert(o != NULL);
     fprintf(o, "enum { SIM_TS_UNUSED = 0, SIM_TS_READY = 1, SIM_TS_RUNNING = 2, "
                "SIM_TS_WAIT_COWN = 3, SIM_TS_WAIT_SCOPE = 4, SIM_TS_WAIT_ACCEPT = 5, "
                "SIM_TS_WAIT_RECV = 6, SIM_TS_DONE = 7, SIM_TS_WAIT_UDP_RECV = 8 };\n");
     fprintf(o, "typedef struct {\n");
-    fprintf(o, "    int state; pthread_cond_t cv; int parent_id; uint32_t wait_rem;\n");
+    fprintf(o, "    int state; pthread_cond_t cv; int parent_id; Rain_Scope *joining;\n");
     fprintf(o, "    Rain_CownHeader *wait_h[RAIN_SIM_WAIT_MAX];\n");
     fprintf(o, "    uint64_t wait_v[RAIN_SIM_WAIT_MAX]; uint32_t wait_n;\n");
     fprintf(o, "    int wait_fd; uint16_t bound_port; int64_t wait_deadline;\n} Rain_SimTask;\n");
@@ -193,56 +220,57 @@ static void emit_sim_sched_dispatch(FILE *o) {
     fprintf(o, "        (void)pthread_mutex_unlock(&g_rain_sim_mu); exit(99);\n    }\n}\n");
 }
 
+static void emit_sim_task_entry(FILE *o) {
+    fputs("static void *rain_sim_task_entry(void *raw) {\n"
+          "    Rain_ScopeTask *task = raw; int id = task->slot;\n"
+          "    (void)pthread_mutex_lock(&g_rain_sim_mu); g_sim_my_task = id;\n"
+          "    while (g_sim_cur_task != id)\n"
+          "        (void)pthread_cond_wait(&g_sim_tasks[id].cv, &g_rain_sim_mu);\n"
+          "    (void)pthread_mutex_unlock(&g_rain_sim_mu);\n"
+          "    (void)task->entry(task->arg);\n"
+          "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n"
+          "    int par = g_sim_tasks[id].parent_id;\n"
+          "    (void)pthread_cond_destroy(&g_sim_tasks[id].cv);\n"
+          "    g_sim_tasks[id].state = SIM_TS_UNUSED; g_sim_active_tasks--;\n"
+          "    if (--task->group->pending == 0u && g_sim_tasks[par].joining == task->group)\n"
+          "        g_sim_tasks[par].state = SIM_TS_READY;\n"
+          "    rain_sim_dispatch_locked(-1);\n"
+          "    (void)pthread_mutex_unlock(&g_rain_sim_mu); return NULL;\n"
+          "}\n", o);
+}
+
 static void emit_sim_sched_ops(FILE *o) {
-    assert(o != NULL);
-    fprintf(o, "typedef struct { int id; void *(*fn)(void *); void *arg; } Rain_SimBoot;\n");
-    fprintf(o, "static void *rain_sim_task_entry(void *raw) {\n");
-    fprintf(o, "    Rain_SimBoot *b = (Rain_SimBoot *)raw;\n");
-    fprintf(o, "    int id = b->id; void *(*fn)(void *) = b->fn; void *arg = b->arg;\n");
-    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n");
-    fprintf(o, "    g_sim_my_task = id;\n");
-    fprintf(o, "    while (g_sim_cur_task != id)\n");
-    fprintf(o, "        (void)pthread_cond_wait(&g_sim_tasks[id].cv, &g_rain_sim_mu);\n");
-    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu);\n");
-    fprintf(o, "    (void)fn(arg);\n");
-    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n");
-    fprintf(o, "    g_sim_tasks[id].state = SIM_TS_DONE;\n");
-    fprintf(o, "    int par = g_sim_tasks[id].parent_id;\n");
-    fprintf(o, "    if (par >= 0 && g_sim_tasks[par].wait_rem > 0u) {\n");
-    fprintf(o, "        g_sim_tasks[par].wait_rem -= 1u;\n");
-    fprintf(o, "        if (g_sim_tasks[par].wait_rem == 0u)\n");
-    fprintf(o, "            g_sim_tasks[par].state = SIM_TS_READY;\n    }\n");
-    fprintf(o, "    rain_sim_dispatch_locked(-1);\n");
-    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu); return NULL;\n}\n");
-    fprintf(o, "static void rain_scope_run(void *(**fns)(void *), void **args, uint32_t n) {\n");
-    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n");
-    fprintf(o, "    int par = rain_sim_ensure_main_locked();\n");
-    fprintf(o, "    pthread_t ths[16]; Rain_SimBoot boots[16]; int ids[16];\n");
-    fprintf(o, "    g_sim_tasks[par].wait_rem = n; g_sim_tasks[par].state = SIM_TS_WAIT_SCOPE;\n");
-    fprintf(o, "    for (uint32_t k = 0u; k < n; k++) {\n");
-    fprintf(o, "        int slot = -1;\n");
-    fprintf(o, "        for (uint32_t s = 1u; s < RAIN_SIM_TASK_MAX; s++) {\n");
-    fprintf(o, "            if (g_sim_tasks[s].state == SIM_TS_UNUSED) {\n");
-    fprintf(o, "                slot = (int)s; break;\n            }\n        }\n");
-    fprintf(o, "        if (slot < 0) abort();\n");
-    fprintf(o, "        memset(&g_sim_tasks[slot], 0, sizeof(g_sim_tasks[slot]));\n");
-    fprintf(o, "        (void)pthread_cond_init(&g_sim_tasks[slot].cv, NULL);\n");
-    fprintf(o, "        g_sim_tasks[slot].state = SIM_TS_READY;\n");
-    fprintf(o, "        g_sim_tasks[slot].parent_id = par;\n");
-    fprintf(o, "        g_sim_tasks[slot].bound_port = g_sim_tasks[par].bound_port;\n");
-    fprintf(o, "        g_sim_active_tasks += 1u; ids[k] = slot;\n");
-    fprintf(o, "        boots[k] = (Rain_SimBoot){ slot, fns[k], args[k] };\n");
-    fprintf(o, "        (void)pthread_create(&ths[k], NULL, rain_sim_task_entry,\n");
-    fprintf(o, "                             &boots[k]);\n    }\n");
-    fprintf(o, "    rain_sim_dispatch_locked(par);\n");
-    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu);\n");
-    fprintf(o, "    for (uint32_t k = 0u; k < n; k++) (void)pthread_join(ths[k], NULL);\n");
-    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n");
-    fprintf(o, "    for (uint32_t k = 0u; k < n; k++) {\n");
-    fprintf(o, "        (void)pthread_cond_destroy(&g_sim_tasks[ids[k]].cv);\n");
-    fprintf(o, "        g_sim_tasks[ids[k]].state = SIM_TS_UNUSED;\n");
-    fprintf(o, "        g_sim_active_tasks -= 1u;\n    }\n");
-    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu);\n}\n");
+    emit_sim_task_entry(o);
+    fputs("static inline void rain_spawn_launch(Rain_Scope *group, void *(*fn)(void *),\n"
+          "                                     const void *arg, size_t size) {\n"
+          "    Rain_ScopeTask *task = rain_scope_add(group, fn, arg, size);\n"
+          "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n"
+          "    int par = rain_sim_ensure_main_locked();\n"
+          "    uint32_t slot = 1u;\n"
+          "    while (slot < RAIN_SIM_TASK_MAX && g_sim_tasks[slot].state != SIM_TS_UNUSED)\n"
+          "        slot++;\n"
+          "    if (slot == RAIN_SIM_TASK_MAX) abort();\n"
+          "    Rain_SimTask *sim = &g_sim_tasks[slot];\n"
+          "    memset(sim, 0, sizeof(*sim));\n"
+          "    if (pthread_cond_init(&sim->cv, NULL) != 0) abort();\n"
+          "    sim->state = SIM_TS_READY; sim->parent_id = par;\n"
+          "    sim->bound_port = g_sim_tasks[par].bound_port;\n"
+          "    g_sim_active_tasks++; group->pending++; task->slot = (int)slot;\n"
+          "    if (pthread_create(&task->thread, NULL, rain_sim_task_entry, task) != 0) abort();\n"
+          "    (void)pthread_mutex_unlock(&g_rain_sim_mu);\n"
+          "}\n"
+          "static inline void rain_scope_join(void *raw) {\n"
+          "    Rain_Scope *group = raw;\n"
+          "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n"
+          "    if (group->pending > 0u) {\n"
+          "        int par = rain_sim_ensure_main_locked();\n"
+          "        g_sim_tasks[par].joining = group; g_sim_tasks[par].state = SIM_TS_WAIT_SCOPE;\n"
+          "        rain_sim_dispatch_locked(par);\n"
+          "        g_sim_tasks[par].joining = NULL;\n"
+          "    }\n"
+          "    (void)pthread_mutex_unlock(&g_rain_sim_mu);\n"
+          "    rain_scope_collect(group);\n"
+          "}\n", o);
 }
 
 static void emit_sim_cown_and_non_sim(FILE *o) {
@@ -298,11 +326,15 @@ static void emit_sim_cown_and_non_sim(FILE *o) {
     fprintf(o, "    (void)a; (void)b; return 0;\n}\n");
     fprintf(o, "static inline int rain_sim_net_heal(void) { return 0; }\n");
     fprintf(o, "static inline int rain_sim_crash_recover(void) { return 0; }\n");
-    fprintf(o, "static void rain_scope_run(void *(**fns)(void *), void **args, uint32_t n) {\n");
-    fprintf(o, "    pthread_t ths[16];\n");
-    fprintf(o, "    for (uint32_t k = 0u; k < n; k++)\n");
-    fprintf(o, "        if (pthread_create(&ths[k], NULL, fns[k], args[k]) != 0) abort();\n");
-    fprintf(o, "    for (uint32_t k = 0u; k < n; k++) (void)pthread_join(ths[k], NULL);\n}\n");
+    fputs("static void *rain_scope_entry(void *raw) {\n"
+          "    Rain_ScopeTask *task = raw; return task->entry(task->arg);\n"
+          "}\n"
+          "static inline void rain_spawn_launch(Rain_Scope *group, void *(*fn)(void *),\n"
+          "                                     const void *arg, size_t size) {\n"
+          "    Rain_ScopeTask *task = rain_scope_add(group, fn, arg, size);\n"
+          "    if (pthread_create(&task->thread, NULL, rain_scope_entry, task) != 0) abort();\n"
+          "}\n"
+          "static inline void rain_scope_join(void *raw) { rain_scope_collect(raw); }\n", o);
     fprintf(o, "#endif\n\n");
 }
 

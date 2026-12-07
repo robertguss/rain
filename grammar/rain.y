@@ -314,7 +314,8 @@ stmt
     | KW_DEFER UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | when_chain
     | KW_HANDLE UPPER_IDENT KW_WITH UPPER_IDENT block
-    | KW_SCOPE '{' spawn_list '}'
+    | KW_SCOPE '{' stmt stmt_list '}'
+    | KW_SPAWN '[' opt_capture_list ']' block
     | LOWER_IDENT '(' opt_call_args ')'
     | KW_TRY LOWER_IDENT '(' opt_call_args ')'
     | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
@@ -432,13 +433,9 @@ if_stmt
     | KW_IF cond_expr block KW_ELSE if_stmt
     ;
 
-spawn_list
-    : spawn_block
-    | spawn_list spawn_block
-    ;
-
-spawn_block
-    : KW_SPAWN '[' capture_list ']' block
+opt_capture_list
+    :
+    | capture_list
     ;
 
 capture_list

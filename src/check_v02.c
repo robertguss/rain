@@ -347,6 +347,7 @@ static bool check_assign_target_access(Checker *ck, const Stmt *st, const Expr *
         diag_add(ck->dl, "R302", st->line, st->col, "cannot assign to immutable binding",
                  "declare binding with 'var' or pass as 'inout'");
     }
+    check_scope_parent_access(ck, b, MODE_INOUT, st->line, st->col);
     if (b->is_when_cown) { ck->when_mutated = true; }
     if (lhs->kind != EX_VAR && b->moved) {
         diag_add(ck->dl, "R206", st->line, st->col, "cannot mutate field/element of moved value",

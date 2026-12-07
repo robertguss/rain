@@ -277,15 +277,14 @@ static void clone_stmt_conc(MonoCtx *ctx, const Stmt *st, Stmt *out,
                                                             st->u.when_st.arms[i].body_count,
                                                             sub, depth + 1u);
         }
-    } else if (st->kind == ST_SCOPE && st->u.scope_st.spawn_count > 0u) {
-        size_t sz = sizeof(SpawnBlock) * (size_t)st->u.scope_st.spawn_count;
-        out->u.scope_st.spawns = (SpawnBlock *)arena_alloc(arena, sz);
-        for (uint32_t i = 0u; i < st->u.scope_st.spawn_count; i++) {
-            out->u.scope_st.spawns[i] = st->u.scope_st.spawns[i];
-            out->u.scope_st.spawns[i].body = clone_block_subst(ctx, st->u.scope_st.spawns[i].body,
-                                                               st->u.scope_st.spawns[i].body_count,
-                                                               sub, depth + 1u);
-        }
+    } else if (st->kind == ST_SCOPE) {
+        out->u.scope_st.body = clone_block_subst(ctx, st->u.scope_st.body,
+                                                  st->u.scope_st.body_count, sub, depth + 1u);
+    } else if (st->kind == ST_SPAWN) {
+        SpawnBlock *sb = (SpawnBlock *)arena_alloc(arena, sizeof(SpawnBlock));
+        *sb = *st->u.spawn_st;
+        sb->body = clone_block_subst(ctx, sb->body, sb->body_count, sub, depth + 1u);
+        out->u.spawn_st = sb;
     } else if (st->kind == ST_HANDLE) {
         out->u.handle_st.body = clone_block_subst(ctx, st->u.handle_st.body,
                                                   st->u.handle_st.body_count, sub, depth + 1u);
@@ -1721,11 +1720,11 @@ static void rewrite_stmt_extra(MonoCtx *ctx, Stmt *st, MonoEnv *menv,
             rewrite_block(ctx, arm->body, arm->body_count, &sub, fn_ret, d + 1u);
         }
     } else if (st->kind == ST_SCOPE) {
-        for (uint32_t i = 0u; i < st->u.scope_st.spawn_count; i++) {
-            MonoEnv sub = *menv;
-            rewrite_block(ctx, st->u.scope_st.spawns[i].body,
-                          st->u.scope_st.spawns[i].body_count, &sub, fn_ret, d + 1u);
-        }
+        MonoEnv sub = *menv;
+        rewrite_block(ctx, st->u.scope_st.body, st->u.scope_st.body_count, &sub, fn_ret, d + 1u);
+    } else if (st->kind == ST_SPAWN) {
+        MonoEnv sub = *menv;
+        rewrite_block(ctx, st->u.spawn_st->body, st->u.spawn_st->body_count, &sub, fn_ret, d + 1u);
     } else if (st->kind == ST_HANDLE) {
         MonoEnv sub = *menv;
         rewrite_block(ctx, st->u.handle_st.body, st->u.handle_st.body_count, &sub, fn_ret, d + 1u);

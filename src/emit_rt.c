@@ -616,10 +616,9 @@ static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t cou
                                  st->u.when_st.arms[a].body_count, emit_res);
             }
         } else if (st->kind == ST_SCOPE) {
-            for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-                scan_block_types(tc, st->u.scope_st.spawns[s].body,
-                                 st->u.scope_st.spawns[s].body_count, emit_res);
-            }
+            scan_block_types(tc, st->u.scope_st.body, st->u.scope_st.body_count, emit_res);
+        } else if (st->kind == ST_SPAWN) {
+            scan_block_types(tc, st->u.spawn_st->body, st->u.spawn_st->body_count, emit_res);
         } else if (st->kind == ST_HANDLE) {
             scan_block_types(tc, st->u.handle_st.body, st->u.handle_st.body_count, emit_res);
         }
@@ -1932,7 +1931,7 @@ static void emit_runtime_headers(FILE *o) {
     fprintf(o, "#pragma STDC FP_CONTRACT OFF\n");
     fprintf(o, "#ifdef __linux__\n#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#endif\n");
     fputs("#include <assert.h>\n#include <stdbool.h>\n", o);
-    fputs("#include <stdint.h>\n#include <stdio.h>\n", o);
+    fputs("#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n", o);
     fprintf(o, "#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n"
                "#include <math.h>\n#include <setjmp.h>\n");
     fprintf(o, "#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"

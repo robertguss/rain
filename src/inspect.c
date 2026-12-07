@@ -231,10 +231,9 @@ static void walk_stmt_refs_extra(RefWalker *rw, const Stmt *st, uint32_t d) {
                             st->u.when_st.arms[i].body_count, d + 1u);
         }
     } else if (st->kind == ST_SCOPE) {
-        for (uint32_t i = 0u; i < st->u.scope_st.spawn_count; i++) {
-            walk_stmts_refs(rw, st->u.scope_st.spawns[i].body,
-                            st->u.scope_st.spawns[i].body_count, d + 1u);
-        }
+        walk_stmts_refs(rw, st->u.scope_st.body, st->u.scope_st.body_count, d + 1u);
+    } else if (st->kind == ST_SPAWN) {
+        walk_stmts_refs(rw, st->u.spawn_st->body, st->u.spawn_st->body_count, d + 1u);
     } else if (st->kind == ST_HANDLE) {
         walk_stmts_refs(rw, st->u.handle_st.body, st->u.handle_st.body_count, d + 1u);
     } else if (st->kind == ST_FOR_RANGE) {
