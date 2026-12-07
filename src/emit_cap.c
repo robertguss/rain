@@ -11,7 +11,9 @@ static void emit_cap_context_hdr(FILE *o) {
           "    if (!rain_fiber_active()) return &g_rain_thread_caps;\n"
           "    return rain_fiber_local(RAIN_SLOT_CAPS, sizeof(Rain_CapCtx), NULL, NULL);\n"
           "}\n"
-          "#define g_rain_caps (*rain_current_caps())\n", o);
+          "#define g_rain_caps (*rain_current_caps())\n"
+          "static inline bool rain_socket_evented(void) {\n"
+          "    return rain_fiber_active() || g_rain_caps.net_h == RAIN_CAP_EVENT;\n}\n", o);
     fprintf(o, "static void rain_cu_cap(void *p) { g_rain_caps = *(Rain_CapCtx *)p; }\n");
     fprintf(o, "static inline int64_t rain_net_handler_kind(void) {\n");
     fprintf(o, "    return (int64_t)g_rain_caps.net_h;\n}\n");
@@ -76,10 +78,8 @@ static void emit_cap_context_and_net(FILE *o) {
                "g_rain_caps.net_h == RAIN_CAP_OS)\n");
     fprintf(o, "        return rain_sim_loopback_echo(in);\n");
     fprintf(o, "#endif\n");
-    fprintf(o, "    if (g_rain_caps.net_h == RAIN_CAP_EVENT)\n");
-    fprintf(o, "        return rain_net_roundtrip(in, true);\n");
-    fprintf(o, "    if (g_rain_caps.net_h == RAIN_CAP_OS)\n");
-    fprintf(o, "        return rain_net_roundtrip(in, false);\n");
+    fprintf(o, "    if (g_rain_caps.net_h == RAIN_CAP_EVENT || g_rain_caps.net_h == RAIN_CAP_OS)\n"
+               "        return rain_net_roundtrip(in, rain_socket_evented());\n");
     fprintf(o, "    return (RainRes_Bytes_Int){ .is_ok = false, .err = 9 };\n}\n");
 }
 

@@ -110,9 +110,16 @@ python3 tools/rain.py build stage1/rainc1.rain -o /tmp/rainc1 && /tmp/rainc1 emi
 
 All build caches, `.raini` interfaces, `.o` objects, static `.a` FFI archives, pinned git dependencies (`pkgs/`), and executables live exclusively in `~/.cache/rain` (or `$RAIN_CACHE_DIR`) under a strict LRU byte cap — **0 bytes** are ever written into the repository.
 
+The v0.7 [edge proxy](examples/workloads/edge_proxy.rain) listens on `127.0.0.1:8443` with TLS 1.3 and forwards GET and POST to an HTTP upstream. Set `RAIN_EDGE_UPSTREAM_PORT`, `RAIN_EDGE_TOKEN` (16–128 bytes), `RAIN_TLS_CERT`, and `RAIN_TLS_KEY`. The upstream host defaults to `127.0.0.1`. Set `RAIN_EDGE_UPSTREAM`, `RAIN_EDGE_BIND`, or `RAIN_EDGE_PORT` to override the addresses. Requests send the standard Base64 encoding of the configured token as `Authorization: Bearer …`. The proxy stops accepting connections on `SIGTERM` or `SIGINT` and drains the connections it already accepted.
+
+```bash
+python3 -B tools/rain.py run --release examples/workloads/edge_proxy.rain
+python3 -B tests/pr7_edge.py --mode vopr
+```
+
 ---
 
-## Verification Gate Summary (Current `feat/rain-v0.6`)
+## Rain v0.6 verification baseline
 
 | Gate | Tool / Suite | Verified Result |
 | --- | --- | --- |

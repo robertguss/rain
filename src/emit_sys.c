@@ -407,18 +407,16 @@ static void emit_tcp_reactor_helpers(FILE *o) {
           "    int rc;\n"
           "    do { rc = fcntl(fd, F_SETFL, flags); } while (rc < 0 && errno == EINTR);\n"
           "    return rc == 0;\n}\n"
-          "static inline bool rain_event_prepare_fd(int fd) {\n"
-          "    if (g_rain_caps.net_h != RAIN_CAP_EVENT) return true;\n"
+          "static inline bool rain_fd_set_nonblocking(int fd, bool nonblocking) {\n"
           "    int flags = fcntl(fd, F_GETFL, 0);\n"
-          "    return flags >= 0 && ((flags & O_NONBLOCK) ||\n"
-          "                         rain_fd_set_status(fd, flags | O_NONBLOCK));\n}\n"
+          "    int want = nonblocking ? flags | O_NONBLOCK : flags & ~O_NONBLOCK;\n"
+          "    return flags >= 0 && (flags == want || rain_fd_set_status(fd, want));\n}\n"
+          "static inline bool rain_event_prepare_fd(int fd) {\n"
+          "    return !rain_socket_evented() || rain_fd_set_nonblocking(fd, true);\n}\n"
           "static inline int rain_event_socket_flags(int flags) {\n"
-          "    return g_rain_caps.net_h == RAIN_CAP_EVENT ? flags | MSG_DONTWAIT : flags;\n}\n",
+          "    return rain_socket_evented() ? flags | MSG_DONTWAIT : flags;\n}\n",
           o);
-    fprintf(o, "static inline int rain_event_wait_fd(int fd, bool want_wr, int64_t to_ms) {\n");
-    fputs("#ifndef RAIN_SIM_MODE\n"
-          "    if (rain_fiber_active()) return rain_fiber_wait_fd(fd, want_wr, to_ms);\n"
-          "#endif\n", o);
+    fputs("static inline int rain_event_wait_once(int fd, bool want_wr, int to_ms) {\n", o);
     fprintf(o, "#ifdef __APPLE__\n    int kq = kqueue();\n    if (kq < 0) return -1;\n");
     fprintf(o, "    (void)fcntl(kq, F_SETFD, FD_CLOEXEC);\n");
     fprintf(o, "    struct kevent ev; struct kevent out;\n");
@@ -428,8 +426,7 @@ static void emit_tcp_reactor_helpers(FILE *o) {
     fprintf(o, "    if (to_ms > 0LL) {\n");
     fprintf(o, "        ts.tv_sec = (time_t)(to_ms / 1000LL);\n");
     fprintf(o, "        ts.tv_nsec = (long)((to_ms %% 1000LL) * 1000000LL); tsp = &ts;\n    }\n");
-    fprintf(o, "    int n = -1;\n    do { n = kevent(kq, &ev, 1, &out, 1, tsp); }\n");
-    fprintf(o, "    while (n < 0 && errno == EINTR);\n");
+    fprintf(o, "    int n = kevent(kq, &ev, 1, &out, 1, tsp);\n");
     fprintf(o, "    int se = errno; close(kq); errno = se;\n");
     fputs("    if (n > 0 && (out.flags & EV_ERROR) != 0) { errno = (int)out.data; return -1; }\n"
           "    return n;\n", o);
@@ -438,36 +435,41 @@ static void emit_tcp_reactor_helpers(FILE *o) {
     fprintf(o, "    struct epoll_event ev; memset(&ev, 0, sizeof(ev));\n");
     fprintf(o, "    ev.events = (want_wr ? EPOLLOUT : EPOLLIN) | EPOLLONESHOT;\n");
     fprintf(o, "    if (epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) != 0) { close(ep); return -1; }\n");
-    fprintf(o, "    int ms = to_ms > 0LL ? (int)to_ms : -1;\n");
-    fprintf(o, "    int n = -1;\n    do { n = epoll_wait(ep, &ev, 1, ms); }\n");
-    fprintf(o, "    while (n < 0 && errno == EINTR);\n");
+    fprintf(o, "    int n = epoll_wait(ep, &ev, 1, to_ms > 0 ? to_ms : -1);\n");
     fprintf(o, "    int se = errno; close(ep); errno = se; return n;\n");
     fprintf(o, "#else\n    (void)fd; (void)want_wr; (void)to_ms; return 1;\n#endif\n}\n");
+    fputs("static inline int rain_event_wait_fd(int fd, bool want_wr, int64_t to_ms) {\n"
+          "#ifndef RAIN_SIM_MODE\n"
+          "    if (rain_fiber_active()) return rain_fiber_wait_fd(fd, want_wr, to_ms);\n"
+          "#endif\n"
+          "    int64_t deadline = to_ms > 0 ? rain_time_add(rain_monotonic_ms(), to_ms) : -1;\n"
+          "    for (;;) {\n"
+          "        int64_t remain = deadline < 0 ? 0 : deadline - rain_monotonic_ms();\n"
+          "        if (deadline >= 0 && remain <= 0) return 0;\n"
+          "        int ms = remain > INT_MAX ? INT_MAX : (int)remain;\n"
+          "        int n = rain_event_wait_once(fd, want_wr, ms);\n"
+          "        if (n < 0 && errno == EINTR) continue;\n"
+          "        if (n == 0 && remain > INT_MAX) continue;\n"
+          "        return n;\n"
+          "    }\n"
+          "}\n", o);
 }
 
 static void emit_tcp_accept_native(FILE *o) {
     fputs("static inline int rain_socket_accept_for(int fd, int64_t ms) {\n"
-          "    bool evented = g_rain_caps.net_h == RAIN_CAP_EVENT || ms >= 0;\n"
+          "    bool evented = rain_socket_evented();\n"
           "    int64_t until = ms < 0 ? -1 : rain_time_add(rain_monotonic_ms(), ms);\n"
-          "    int flags = evented ? fcntl(fd, F_GETFL, 0) : 0;\n"
-          "    if (flags < 0) return -1;\n"
-          "    bool restore = evented && !(flags & O_NONBLOCK);\n"
+          "    if ((evented || ms >= 0) && !rain_fd_set_nonblocking(fd, true)) return -1;\n"
           "    for (;;) {\n"
-          "        if (restore && !rain_fd_set_status(fd, flags | O_NONBLOCK)) return -1;\n"
           "        int cfd = accept(fd, NULL, NULL);\n"
           "        int accept_error = errno;\n"
-          "        if (restore && !rain_fd_set_status(fd, flags)) {\n"
-          "            if (cfd >= 0) close(cfd);\n"
-          "            return -1;\n"
-          "        }\n"
           "        if (cfd >= 0) {\n"
           "            rain_fd_setup(cfd);\n"
-          "            if (!rain_event_prepare_fd(cfd)) { close(cfd); return -1; }\n"
+          "            if (!rain_fd_set_nonblocking(cfd, evented)) { close(cfd); return -1; }\n"
           "            rain_fd_timeout_set(cfd, 0LL); return cfd;\n"
           "        }\n"
           "        bool interrupted = accept_error == EINTR;\n"
-          "        if (!interrupted && (!evented ||\n"
-          "            (accept_error != EAGAIN && accept_error != EWOULDBLOCK))) {\n"
+          "        if (!interrupted && accept_error != EAGAIN && accept_error != EWOULDBLOCK) {\n"
           "            errno = accept_error; return -1;\n"
           "        }\n"
           "        int64_t remaining = until < 0 ? 0 : until - rain_monotonic_ms();\n"
@@ -578,7 +580,7 @@ static void emit_tcp_io_runtime(FILE *o) {
     fprintf(o, "static inline RainRes_Unit_Int rain_tcp_set_timeout("
                "const Rain_TcpStream *s, int64_t ms) {\n");
     fprintf(o, "    if (s->fd < 0 || ms < 0 || ms > 3600000LL ||\n");
-    fprintf(o, "        (g_rain_caps.net_h == RAIN_CAP_EVENT && s->fd >= 4096))\n");
+    fprintf(o, "        (rain_socket_evented() && s->fd >= 4096))\n");
     fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };\n");
     fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_tcp_set_timeout(s, ms);\n#endif\n");
     fprintf(o, "    rain_fd_timeout_set(s->fd, ms);\n");
@@ -603,7 +605,7 @@ static void emit_tcp_io_runtime(FILE *o) {
     fprintf(o, "        if (n > 0) { sent += (uint32_t)n; continue; }\n");
     fprintf(o, "        if (n < 0 && errno == EINTR) continue;\n");
     fprintf(o, "        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {\n");
-    fprintf(o, "            if (g_rain_caps.net_h == RAIN_CAP_EVENT) {\n");
+    fprintf(o, "            if (rain_socket_evented()) {\n");
     fprintf(o, "                int w = rain_event_wait_fd(fd, true, rain_fd_timeout_get(fd));\n");
     fprintf(o, "                if (w > 0) continue;\n");
     fprintf(o, "                return (RainRes_Int_Int){ .is_ok = false, "
@@ -631,7 +633,7 @@ static void emit_tcp_recv_buf(FILE *o) {
         "        if (errno == EINTR) continue;\n"
         "        if (errno != EAGAIN && errno != EWOULDBLOCK) return (RainRes_Int_Int){ "
                ".err = 1 };\n"
-        "        if (g_rain_caps.net_h != RAIN_CAP_EVENT) return (RainRes_Int_Int){ .err = 12 };\n"
+        "        if (!rain_socket_evented()) return (RainRes_Int_Int){ .err = 12 };\n"
         "        int w = rain_event_wait_fd(fd, false, rain_fd_timeout_get(fd));\n"
         "        if (w <= 0) return (RainRes_Int_Int){ .err = w == 0 ? 12 : 1 };\n"
         "    }\n"
@@ -924,7 +926,7 @@ static void emit_udp_send_runtime(FILE *o) {
           "        ssize_t n = sendto(fd, buf->data, buf->len, flags, addr, addr_len);\n"
           "        if (n >= 0) return (RainRes_Int_Int){ .is_ok = true, .ok = n };\n"
           "        if (errno == EINTR) continue;\n"
-          "        if (g_rain_caps.net_h == RAIN_CAP_EVENT &&\n"
+          "        if (rain_socket_evented() &&\n"
           "            (errno == EAGAIN || errno == EWOULDBLOCK)) {\n"
           "            int w = rain_event_wait_fd(fd, true, rain_fd_timeout_get(fd));\n"
           "            if (w > 0) continue;\n"
@@ -951,7 +953,7 @@ static void emit_udp_recv_close_runtime(FILE *o) {
     fprintf(o, "static inline RainRes_Unit_Int rain_udp_set_timeout("
                "const Rain_UdpSocket *u, int64_t ms) {\n");
     fprintf(o, "    if (u->fd < 0 || ms < 0 || ms > 3600000LL ||\n");
-    fprintf(o, "        (g_rain_caps.net_h == RAIN_CAP_EVENT && u->fd >= 4096))\n");
+    fprintf(o, "        (rain_socket_evented() && u->fd >= 4096))\n");
     fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };\n");
     fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_udp_set_timeout(u, ms);\n#endif\n");
     fprintf(o, "    rain_fd_timeout_set(u->fd, ms);\n");
@@ -982,7 +984,7 @@ static void emit_udp_recv_close_runtime(FILE *o) {
     fprintf(o, "                .ok = { .port = (int64_t)sp, .len = (int64_t)n } };\n        }\n");
     fprintf(o, "        if (errno == EINTR) continue;\n");
     fprintf(o, "        if (errno == EAGAIN || errno == EWOULDBLOCK) {\n");
-    fprintf(o, "            if (g_rain_caps.net_h == RAIN_CAP_EVENT) {\n");
+    fprintf(o, "            if (rain_socket_evented()) {\n");
     fprintf(o, "                int w = rain_event_wait_fd(u->fd, false, "
                "rain_fd_timeout_get(u->fd));\n");
     fprintf(o, "                if (w > 0) continue;\n");
