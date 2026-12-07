@@ -108,19 +108,32 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
     pub_consts: Dict[str, str] = {}
     pub_traits: Dict[str, str] = {}
     pub_impls: Dict[str, str] = {}
+    private_names: Set[str] = set()
+    impls = []
     fns: Dict[str, Dict[str, Any]] = {}
     ffi_externs: Set[str] = set()
     top_stops = {
-        "module", "import", "pub", "value", "linear", "arena",
+        "module", "import", "pub", "derive", "value", "linear", "arena",
         "wire", "struct", "enum", "const", "trait", "impl", "extern", "fn", "test",
     }
 
     i = 0
     while i < n:
         is_pub = False
+        derives: List[str] = []
+        if toks[i][1] == "derive" and i + 1 < n and toks[i + 1][1] == "(":
+            dtoks, i = read_balanced(toks, i + 1, "(", ")")
+            derives = [t[1] for t in dtoks if t[0] == "UPPER"]
+            if i >= n:
+                break
         if toks[i][1] == "pub":
             is_pub = True
             i += 1
+            if i >= n:
+                break
+        if not derives and toks[i][1] == "derive" and i + 1 < n and toks[i + 1][1] == "(":
+            dtoks, i = read_balanced(toks, i + 1, "(", ")")
+            derives = [t[1] for t in dtoks if t[0] == "UPPER"]
             if i >= n:
                 break
         v = toks[i][1]
@@ -140,6 +153,8 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
             scan_block_fns(body, f"trait {tname}", is_pub, fns)
             if is_pub:
                 pub_traits[tname] = f"trait {tname} {{ {render_inline(body)} }}"
+            else:
+                private_names.add(tname)
             continue
         if v == "impl" and i + 3 < n:
             tname = toks[i + 1][1]
@@ -149,8 +164,7 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
             ty_toks, i = read_type_toks(toks, i)
             body, i = read_balanced(toks, i, "{", "}")
             key = f"{tname} for {render_inline(ty_toks)}"
-            scan_block_fns(body, f"impl {key}", True, fns)
-            pub_impls[key] = f"impl {key}"
+            impls.append((key, {tname, *(v for _, v in ty_toks)}, body))
             continue
         if v == "test" and i + 1 < n:
             i += 2
@@ -183,6 +197,11 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
             if is_pub:
                 pfx = f"{skind} " if skind else ""
                 pub_structs[sname] = f"{pfx}struct {sname}{gstr} {{ {render_inline(body)} }}"
+                for dtr in derives:
+                    dkey = f"{dtr} for {sname}{gstr}"
+                    pub_impls[dkey] = f"impl {dkey}"
+            else:
+                private_names.add(sname)
             continue
         if v == "enum" and i + 1 < n:
             ename = toks[i + 1][1]
@@ -194,6 +213,11 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
             body, i = read_balanced(toks, i, "{", "}")
             if is_pub:
                 pub_enums[ename] = f"enum {ename}{gstr} {{ {render_inline(body)} }}"
+                for dtr in derives:
+                    dkey = f"{dtr} for {ename}{gstr}"
+                    pub_impls[dkey] = f"impl {dkey}"
+            else:
+                private_names.add(ename)
             continue
         if v == "const" and i + 2 < n and toks[i + 2][1] == ":":
             cname = toks[i + 1][1]
@@ -268,6 +292,11 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
             continue
         i += 1
 
+    for key, names, body in impls:
+        visible = not (names & private_names)
+        scan_block_fns(body, f"impl {key}", visible, fns)
+        if visible:
+            pub_impls[key] = f"impl {key}"
     return {
         "module": mod_name,
         "pub_structs": pub_structs,

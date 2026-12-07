@@ -166,6 +166,8 @@ StorageWidth storage_width_by_name(const char *name) {
     if (strcmp(name, "i16") == 0) { return SW_I16; }
     if (strcmp(name, "i32") == 0) { return SW_I32; }
     if (strcmp(name, "i64") == 0) { return SW_I64; }
+    if (strcmp(name, "f32") == 0) { return SW_F32; }
+    if (strcmp(name, "f64") == 0) { return SW_F64; }
     return SW_NONE;
 }
 
@@ -173,12 +175,16 @@ bool is_storage_width_type(const TypeRef *ty) {
     return ty != NULL && ty->arg0 == NULL && storage_width_by_name(ty->name) != SW_NONE;
 }
 
+bool is_float_storage_width(StorageWidth w) {
+    return w == SW_F32 || w == SW_F64;
+}
+
 uint32_t storage_width_bytes(StorageWidth w) {
     switch (w) {
         case SW_U8: case SW_I8: return 1u;
         case SW_U16: case SW_I16: return 2u;
-        case SW_U32: case SW_I32: return 4u;
-        case SW_I64: return 8u;
+        case SW_U32: case SW_I32: case SW_F32: return 4u;
+        case SW_I64: case SW_F64: return 8u;
         default: return 0u;
     }
 }
@@ -192,6 +198,8 @@ const char *storage_width_c_type(StorageWidth w) {
         case SW_I16: return "int16_t";
         case SW_I32: return "int32_t";
         case SW_I64: return "int64_t";
+        case SW_F32: return "float";
+        case SW_F64: return "double";
         default: return "int64_t";
     }
 }

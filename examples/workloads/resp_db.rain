@@ -49,6 +49,9 @@ fn wal_checksum(op: Int, k: read Bytes, v: read Bytes) -> Int {
 fn wal_append_rec(path: read Bytes, op: Int, k: read Bytes, v: read Bytes) -> Result(Int, Int) with Files {
     let kl = bytes_len(read k)
     let vl = bytes_len(read v)
+    if kl > 65535 or vl > 65535 {
+        return err(1)
+    }
     let cs = wal_checksum(op, read k, read v) & 2147483647
     let hdr = WalHdr { magic: WAL_MAGIC, op: op & 255, flags: 0, klen: kl, vlen: vl, crc: cs }
     with var b = try buf_new(64) {
@@ -74,6 +77,9 @@ fn wal_compact(wal_path: read Bytes, tmp_path: read Bytes, kv: read Map(Bytes, B
                     let v = unwrap_or(vr, "")
                     let kl = bytes_len(read k)
                     let vl = bytes_len(read v)
+                    if kl > 65535 or vl > 65535 {
+                        return err(1)
+                    }
                     let cs = wal_checksum(OP_SET, read k, read v) & 2147483647
                     let hdr = WalHdr { magic: WAL_MAGIC, op: OP_SET, flags: 1, klen: kl, vlen: vl, crc: cs }
                     try wire_append(inout snap, hdr)
@@ -90,57 +96,55 @@ fn wal_compact(wal_path: read Bytes, tmp_path: read Bytes, kv: read Map(Bytes, B
     } close list_free(take keys)
 }
 
+fn read_wal_part(f: read File, raw: inout ByteBuf, size: Int) -> Result(Bool, Int) with Files {
+    while buf_len(read raw) < size {
+        let remaining = size -% buf_len(read raw)
+        if try file_read_chunk(read f, inout raw, remaining) == 0 {
+            return ok(false)
+        }
+    }
+    return ok(true)
+}
+
 fn wal_replay(path: read Bytes, kv: inout Map(Bytes, Bytes), idx: inout Set(Bytes)) -> Result(Int, Int) with Files {
     if not file_exists(read path) {
         return ok(0)
     }
-    with raw = try file_read_buf(read path, 32768) {
-        let sl = try buf_slice(read raw, 0, buf_len(read raw))
-        let total = slice_len(sl)
-        let hsz = wire_size(WalHdr)
-        var off = 0
-        var applied = 0
-        while off >= 0 and off <= 32768 {
-            let hend = off + hsz
-            if hend > total {
-                return ok(applied)
-            }
-            let hseg = sl[off .. hend]
-            let hdr = wire_view(WalHdr, hseg)
-            if hdr.magic != WAL_MAGIC {
-                return ok(applied)
-            }
-            let kl = hdr.klen
-            let vl = hdr.vlen
-            if kl > 1024 or vl > 1024 {
-                return ok(applied)
-            }
-            let kend = hend + kl
-            let vend = kend + vl
-            if hend > kend or kend > vend or vend > total or kend > total {
-                return ok(applied)
-            }
-            let ksl = sl[hend .. kend]
-            let vsl = sl[kend .. vend]
-            let kb = try bytes_from_slice(ksl)
-            let vb = try bytes_from_slice(vsl)
-            let want_cs = wal_checksum(hdr.op, read kb, read vb)
-            if hdr.crc != want_cs {
-                return ok(applied)
-            }
-            if hdr.op == OP_SET {
-                _ = try map_put(inout kv, read kb, read vb)
-                _ = try set_add(inout idx, read kb)
-                applied = applied +% 1
-            } else if hdr.op == OP_DEL {
-                _ = map_remove(inout kv, read kb)
-                _ = set_remove(inout idx, read kb)
+    with f = try file_open(read path, 0) {
+        with var raw = try buf_new(256) {
+            let hsz = wire_size(WalHdr)
+            var applied = 0
+            while true {
+                buf_clear(inout raw)
+                if not try read_wal_part(read f, inout raw, hsz) {
+                    break
+                }
+                let hdr = try wire_decode(WalHdr, try buf_slice(read raw, 0, hsz))
+                if hdr.magic != WAL_MAGIC or (hdr.op != OP_SET and hdr.op != OP_DEL) {
+                    break
+                }
+                let kend = hsz +% hdr.klen
+                let vend = kend +% hdr.vlen
+                if not try read_wal_part(read f, inout raw, vend) {
+                    break
+                }
+                let kb = try bytes_from_slice(try buf_slice(read raw, hsz, hdr.klen))
+                let vb = try bytes_from_slice(try buf_slice(read raw, kend, hdr.vlen))
+                if hdr.crc != wal_checksum(hdr.op, read kb, read vb) {
+                    break
+                }
+                if hdr.op == OP_SET {
+                    _ = try map_put(inout kv, read kb, read vb)
+                    _ = try set_add(inout idx, read kb)
+                } else {
+                    _ = map_remove(inout kv, read kb)
+                    _ = set_remove(inout idx, read kb)
+                }
                 applied = applied +% 1
             }
-            off = vend
-        }
-        return ok(applied)
-    } close buf_free(take raw)
+            return ok(applied)
+        } close buf_free(take raw)
+    } close file_close(take f)
 }
 
 fn find_crlf[r](sl: Slice(r), start: Int) -> Int {
@@ -685,8 +689,16 @@ fn verify_durable_recovery(wal_path: read Bytes) -> Result(Int, Int) with Files 
 }
 
 fn run_workload_checked(out_ack_u1: inout Bool, out_rec_ok: inout Bool, out_rec_score: inout Int) -> Int {
-    let wal_path: Bytes = "/tmp/rain_resp_db.wal"
-    let tmp_path: Bytes = "/tmp/rain_resp_db.tmp"
+    var wal_path = "/tmp/rain_resp_db.wal."
+    var tmp_path = "/tmp/rain_resp_db.tmp."
+    if not sim_is_active() {
+        handle Env with OsEnv {
+            let pid = process_id()
+            if not is_ok(bytes_append_int(inout wal_path, pid)) or not is_ok(bytes_append_int(inout tmp_path, pid)) {
+                return -1
+            }
+        }
+    }
     handle Files with OsFiles {
         if file_exists(read wal_path) {
             _ = file_remove(read wal_path)

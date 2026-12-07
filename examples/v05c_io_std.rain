@@ -1,0 +1,213 @@
+module V05cIoStd
+
+import std.Utf8
+import std.Crypto
+import std.Json
+import std.Sort
+import workloads.SimExpect
+
+fn exercise_streaming_file() -> Result(Int, Int) with Files {
+    var path = "/tmp/rain_v05c_stream."
+    if not sim_is_active() {
+        handle Env with OsEnv {
+            try bytes_append_int(inout path, process_id())
+        }
+    }
+    let result = stream_at(read path)
+    if file_exists(read path) {
+        let cleanup = file_remove(read path)
+        if is_ok(result) and not is_ok(cleanup) {
+            return err(unwrap_err_or(cleanup, 0))
+        }
+    }
+    return result
+}
+
+fn stream_at(path: read Bytes) -> Result(Int, Int) with Files {
+    with var f = try file_open(read path, 1) {
+        with var wbuf = try buf_new(64) {
+            try buf_append_bytes(inout wbuf, "header:0001\n")
+            let n1 = try file_write_chunk(read f, read wbuf)
+            if n1 != 12 {
+                return err(101)
+            }
+            buf_clear(inout wbuf)
+            try buf_append_bytes(inout wbuf, "payload:telemetry")
+            let n2 = try file_write_chunk(read f, read wbuf)
+            if n2 != 17 {
+                return err(102)
+            }
+            try file_sync_fd(read f)
+            let sz = try file_size(read f)
+            if sz != 29 {
+                return err(103)
+            }
+        } close buf_free(take wbuf)
+    } close file_close(take f)
+    with var rf = try file_open(read path, 0) {
+        let p = try file_seek(read rf, 12)
+        if p != 12 {
+            return err(104)
+        }
+        with var rbuf = try buf_new(32) {
+            let n = try file_read_chunk(read rf, inout rbuf, 32)
+            if n != 17 {
+                return err(105)
+            }
+            let sl = try buf_slice(read rbuf, 0, buf_len(read rbuf))
+            if not slice_eq(sl, str_slice("payload:telemetry")) {
+                return err(106)
+            }
+            let eof_n = try file_read_chunk(read rf, inout rbuf, 16)
+            if eof_n != 0 {
+                return err(107)
+            }
+        } close buf_free(take rbuf)
+    } close file_close(take rf)
+    return ok(29)
+}
+
+fn exercise_udp_roundtrip() -> Result(Int, Int) with Net {
+    with var srv = try udp_bind(0) {
+        let srv_port = udp_local_port(read srv)
+        try udp_set_timeout(read srv, 2000)
+        with var cli = try udp_bind(0) {
+            let cli_port = udp_local_port(read cli)
+            try udp_set_timeout(read cli, 2000)
+            with var out = try buf_new(64) {
+                try buf_append_bytes(inout out, "ping-udp-v05c")
+                var attempts = 0
+                var got_len = 0
+                while attempts < 8 {
+                    attempts = attempts +% 1
+                    _ = try udp_send_to(read cli, srv_port, read out)
+                    with var rx = try buf_new(64) {
+                        match udp_recv_from_buf(read srv, inout rx, 64) {
+                            ok(pkt) => {
+                                if pkt.port != cli_port or pkt.len != 13 {
+                                    return err(111)
+                                }
+                                let rsl = try buf_slice(read rx, 0, buf_len(read rx))
+                                if not slice_eq(rsl, str_slice("ping-udp-v05c")) {
+                                    return err(112)
+                                }
+                                got_len = pkt.len
+                                break
+                            }
+                            err(e) => {
+                                if e == 12 and SimExpect.enabled(str_slice("net")) {
+                                    continue
+                                }
+                                return err(e)
+                            }
+                        }
+                    } close buf_free(take rx)
+                }
+                if got_len == 0 and not SimExpect.enabled(str_slice("net")) {
+                    return err(113)
+                }
+                return ok(got_len)
+            } close buf_free(take out)
+        } close udp_close(take cli)
+    } close udp_close(take srv)
+}
+
+fn exercise_std_modules() -> Result(Int, Int) {
+    let sample = try bytes_from_slice(str_slice("{\"node\":\"edge-01\",\"temp\":21.5,\"tags\":[\"a\",\"b\"]}"))
+    let sl = try bytes_slice(read sample, 0, bytes_len(read sample))
+    if not Utf8.is_valid(sl) {
+        return err(120)
+    }
+    let cnt = try Utf8.count(sl)
+    if cnt != bytes_len(read sample) {
+        return err(121)
+    }
+    let mac = try Crypto.hmac_sha256_hex(str_slice("key-v05c"), sl)
+    let mac2 = try Crypto.hmac_sha256_hex(str_slice("key-v05c"), sl)
+    let m1 = try bytes_slice(read mac, 0, bytes_len(read mac))
+    let m2 = try bytes_slice(read mac2, 0, bytes_len(read mac2))
+    if not Crypto.ct_eq(m1, m2) or bytes_len(read mac) != 64 {
+        return err(122)
+    }
+    with var doc = try Json.parse(sl) {
+        let root = Json.root_idx(read doc)
+        let ti = unwrap_or(Json.obj_get(read doc, root, "temp"), -1)
+        if ti < 0 {
+            return err(127)
+        }
+        match try Json.get_node(read doc, ti) {
+            JsonVal.JNum(fv) => {
+                if not (fv == 21.5) {
+                    return err(123)
+                }
+            }
+            _ => {
+                return err(124)
+            }
+        }
+        with var enc = try buf_new(128) {
+            try Json.encode(read doc, inout enc)
+            let esl = try buf_slice(read enc, 0, buf_len(read enc))
+            if not Utf8.is_valid(esl) {
+                return err(125)
+            }
+        } close buf_free(take enc)
+    } close Json.free_doc(take doc)
+    with var nums = try list_new(Int, 64) {
+        var s = 987654321
+        for i in 0 .. 50 {
+            _ = i
+            s = (s *% 1103515245) +% 12345
+            _ = try list_push(inout nums, s & 1023)
+        }
+        Sort.sort_list(inout nums)
+        if not Sort.is_sorted(read nums) {
+            return err(126)
+        }
+    } close list_free(take nums)
+    return ok(cnt)
+}
+
+fn check_sim_ok(r: Result(Int, Int), allow_file: Bool, allow_net: Bool) -> Result(Unit, Int) {
+    match r {
+        ok(_) => {
+            return ok(())
+        }
+        err(c) => {
+            if SimExpect.oom(c) or (allow_file and SimExpect.files(c)) or (allow_net and SimExpect.net(c)) {
+                return ok(())
+            }
+            return err(c)
+        }
+    }
+}
+
+fn main() -> Int {
+    var f_res = 0
+    handle Files with OsFiles {
+        f_res = unwrap_or(exercise_streaming_file(), -1)
+    }
+    var u_res = 0
+    handle Net with IoUring {
+        u_res = unwrap_or(exercise_udp_roundtrip(), -1)
+    }
+    let s_res = unwrap_or(exercise_std_modules(), -1)
+    print_int(f_res)
+    print_int(u_res)
+    print_int(s_res)
+    return 0
+}
+
+test "v05c streaming file udp and std modules" {
+    handle Files with OsFiles {
+        try check_sim_ok(exercise_streaming_file(), true, false)
+    }
+    handle Net with IoUring {
+        try check_sim_ok(exercise_udp_roundtrip(), false, true)
+    }
+    handle Net with Blocking {
+        try check_sim_ok(exercise_udp_roundtrip(), false, true)
+    }
+    try check_sim_ok(exercise_std_modules(), false, false)
+    return ok(())
+}

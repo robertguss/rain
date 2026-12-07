@@ -711,6 +711,18 @@ static bool check_cap_builtins(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         *out_type = check_clock_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
+    if (strcmp(c, "process_id") == 0) {
+        if ((effs & EFF_ENV) == 0u) {
+            diag_add(ck->dl, "R501", e->line, e->col, "process_id requires 'Env'",
+                     "use an Env handler or declare the Env effect");
+        }
+        if (e->u.call.arg_count != 0u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "process_id takes no arguments",
+                     "remove the arguments");
+        }
+        *out_type = &TY_INT;
+        return true;
+    }
     if (strcmp(c, "env_get") == 0 || strcmp(c, "env_mock_set") == 0 ||
         strcmp(c, "stdio_write") == 0 || strcmp(c, "stdio_mock_len") == 0) {
         *out_type = check_env_stdio_builtin(ck, e, env, ret_ty, effs);
@@ -732,6 +744,52 @@ static bool is_slab_builtin_name(const char *c) {
            strcmp(c, "pool_handle_id") == 0;
 }
 
+static bool check_float_builtin(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                uint32_t effs, TypeRef **out_type) {
+    const char *c = e->u.call.callee;
+    TypeRef *want_arg = &TY_FLOAT64;
+    TypeRef *ret = NULL;
+    uint32_t arity = 1u;
+    if (strcmp(c, "int_to_float") == 0 || strcmp(c, "float_from_bits") == 0) {
+        want_arg = &TY_INT;
+        ret = &TY_FLOAT64;
+    } else if (strcmp(c, "float_to_int") == 0) {
+        ret = &TY_RES_INT;
+    } else if (strcmp(c, "float_is_nan") == 0 || strcmp(c, "float_is_finite") == 0) {
+        ret = &TY_BOOL;
+    } else if (strcmp(c, "float_to_bits") == 0) {
+        ret = &TY_INT;
+    } else if (strcmp(c, "print_float") == 0) {
+        ret = &TY_UNIT;
+    } else if (strcmp(c, "float_abs") == 0 || strcmp(c, "float_sqrt") == 0 ||
+               strcmp(c, "float_floor") == 0 || strcmp(c, "float_ceil") == 0 ||
+               strcmp(c, "float_trunc") == 0) {
+        ret = &TY_FLOAT64;
+    } else if (strcmp(c, "float_min") == 0 || strcmp(c, "float_max") == 0) {
+        ret = &TY_FLOAT64;
+        arity = 2u;
+    } else if (strcmp(c, "float_fma") == 0) {
+        ret = &TY_FLOAT64;
+        arity = 3u;
+    } else {
+        return false;
+    }
+    if (e->u.call.arg_count != arity) {
+        diag_add(ck->dl, "R309", e->line, e->col, "wrong argument count for float builtin",
+                 "check float builtin arity");
+    }
+    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        TypeRef *at = check_expr(ck, e->u.call.args[i].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_eq(at, want_arg)) {
+            diag_add(ck->dl, "R303", e->u.call.args[i].line, 1u,
+                     "argument type mismatch for float builtin",
+                     "pass Float64 (or Int for int_to_float/float_from_bits)");
+        }
+    }
+    *out_type = ret;
+    return true;
+}
+
 static bool check_trait_prim_builtin(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                                      uint32_t effs, TypeRef **out_type) {
     const char *c = e->u.call.callee;
@@ -742,6 +800,7 @@ static bool check_trait_prim_builtin(Checker *ck, Expr *e, Env *env, TypeRef *re
     if (!is_eq && !is_hash && !is_ord) { return false; }
     const char *rest = is_eq ? c + 11 : (is_hash ? c + 13 : c + 12);
     const char *want_ty = strncmp(rest, "Int_", 4) == 0 ? "Int"
+                        : strncmp(rest, "Float64_", 8) == 0 ? "Float64"
                         : strncmp(rest, "Bool_", 5) == 0 ? "Bool"
                         : strncmp(rest, "Bytes_", 6) == 0 ? "Bytes"
                         : strncmp(rest, "Slice_", 6) == 0 ? "Slice" : NULL;
@@ -768,7 +827,10 @@ static bool check_trait_prim_builtin(Checker *ck, Expr *e, Env *env, TypeRef *re
 
 static bool check_builtin_dispatch(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                                    uint32_t effs, TypeRef **out_type) {
-    if (check_trait_prim_builtin(ck, e, env, ret_ty, effs, out_type)) { return true; }
+    if (check_trait_prim_builtin(ck, e, env, ret_ty, effs, out_type) ||
+        check_float_builtin(ck, e, env, ret_ty, effs, out_type)) {
+        return true;
+    }
     const char *c = e->u.call.callee;
     if (strcmp(c, "expect") == 0 || strcmp(c, "expect_eq") == 0) {
         *out_type = check_test_builtin(ck, e, env, ret_ty, effs);

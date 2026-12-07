@@ -1,4 +1,6 @@
 #include <ctype.h>
+#include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +30,8 @@ static const KwEntry KEYWORDS[] = {
     {"trait", KW_TRAIT},
     {"impl", KW_IMPL},
     {"for", KW_FOR},
+    {"in", KW_IN},
+    {"derive", KW_DERIVE},
     {"extern", KW_EXTERN},
     {"fn", KW_FN},
     {"test", KW_TEST},
@@ -36,6 +40,8 @@ static const KwEntry KEYWORDS[] = {
     {"if", KW_IF},
     {"else", KW_ELSE},
     {"while", KW_WHILE},
+    {"break", KW_BREAK},
+    {"continue", KW_CONTINUE},
     {"match", KW_MATCH},
     {"return", KW_RETURN},
     {"try", KW_TRY},
@@ -134,23 +140,49 @@ static int lex_char_or_str(unsigned char c) {
         }
         g_pos++;
     }
-    if (g_pos >= g_len || g_pos - start > 1025u) { return ILLEGAL; }
+    if (g_pos >= g_len || g_pos - start > 65537u) { return ILLEGAL; }
     g_pos++;
     return STR_LIT;
 }
 
 static int lex_num_or_ident(unsigned char c) {
     if (isdigit(c)) {
+        size_t num_start = g_pos;
         int64_t val = 0;
+        bool ovf = false;
         while (g_pos < g_len && isdigit((unsigned char)g_src[g_pos])) {
             int64_t sc = 0;
             int64_t d = (int64_t)(g_src[g_pos] - '0');
             if (__builtin_mul_overflow(val, 10, &sc) ||
                 __builtin_add_overflow(sc, d, &val)) {
-                return ILLEGAL;
+                ovf = true;
             }
             g_pos++;
         }
+        bool is_flt = false;
+        if (g_pos + 1u < g_len && g_src[g_pos] == '.' && isdigit((unsigned char)g_src[g_pos + 1])) {
+            is_flt = true;
+            g_pos++;
+            while (g_pos < g_len && isdigit((unsigned char)g_src[g_pos])) { g_pos++; }
+        }
+        if (g_pos < g_len && (g_src[g_pos] == 'e' || g_src[g_pos] == 'E')) {
+            is_flt = true;
+            g_pos++;
+            if (g_pos < g_len && (g_src[g_pos] == '+' || g_src[g_pos] == '-')) { g_pos++; }
+            if (g_pos >= g_len || !isdigit((unsigned char)g_src[g_pos])) { return ILLEGAL; }
+            while (g_pos < g_len && isdigit((unsigned char)g_src[g_pos])) { g_pos++; }
+        }
+        if (is_flt) {
+            char buf[128];
+            size_t len = g_pos - num_start;
+            if (len >= sizeof(buf)) { return ILLEGAL; }
+            memcpy(buf, g_src + num_start, len);
+            buf[len] = '\0';
+            char *end = NULL;
+            double value = strtod(buf, &end);
+            return end == buf + len && isfinite(value) ? FLOAT_LIT : ILLEGAL;
+        }
+        if (ovf) { return ILLEGAL; }
         return INT_LIT;
     }
     size_t start = g_pos;

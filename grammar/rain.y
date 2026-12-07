@@ -19,12 +19,13 @@ void yyerror(const char *s);
 
 %token KW_MODULE KW_IMPORT KW_PUB KW_VALUE KW_LINEAR KW_ARENA
 %token KW_STRUCT KW_ENUM KW_CONST KW_EXTERN KW_FN KW_TEST KW_LET KW_VAR
-%token KW_TRAIT KW_IMPL KW_FOR
-%token KW_IF KW_ELSE KW_WHILE KW_MATCH KW_RETURN KW_TRY KW_WITH KW_CLOSE KW_DEFER
+%token KW_TRAIT KW_IMPL KW_FOR KW_IN KW_DERIVE
+%token KW_IF KW_ELSE KW_WHILE KW_BREAK KW_CONTINUE KW_MATCH KW_RETURN
+%token KW_TRY KW_WITH KW_CLOSE KW_DEFER
 %token KW_WHEN KW_COWN KW_RETRY KW_YIELD KW_ISOLATE KW_HANDLE KW_SCOPE KW_SPAWN
 %token KW_READ KW_INOUT KW_TAKE KW_OK KW_ERR KW_TRUE KW_FALSE
 %token KW_AND KW_OR KW_NOT
-%token UPPER_IDENT INT_LIT CHAR_LIT STR_LIT
+%token UPPER_IDENT INT_LIT FLOAT_LIT CHAR_LIT STR_LIT
 %token <span> LOWER_IDENT
 %token ARROW FAT_ARROW EQEQ BANGEQ LE GE UNDERSCORE DOTDOT
 %token PLUS_WRAP MINUS_WRAP STAR_WRAP
@@ -76,12 +77,25 @@ decl_list
 decl
     : opt_pub struct_decl
     | opt_pub enum_decl
+    | derive_clause opt_pub struct_decl
+    | derive_clause opt_pub enum_decl
+    | KW_PUB derive_clause struct_decl
+    | KW_PUB derive_clause enum_decl
     | opt_pub const_decl
     | opt_pub trait_decl
     | impl_decl
     | opt_pub fn_decl
     | opt_pub KW_EXTERN fn_sig
     | test_decl
+    ;
+
+derive_clause
+    : KW_DERIVE '(' derive_list ')'
+    ;
+
+derive_list
+    : UPPER_IDENT
+    | derive_list ',' UPPER_IDENT
     ;
 
 trait_decl
@@ -259,10 +273,13 @@ stmt
     | UNDERSCORE '=' rhs_expr
     | lvalue assign_op rhs_expr
     | KW_RETURN rhs_expr
+    | KW_BREAK
+    | KW_CONTINUE
     | KW_RETRY
     | KW_YIELD expr
     | if_stmt
     | KW_WHILE cond_expr block
+    | for_stmt
     | KW_MATCH cond_expr '{' match_arm_list '}'
     | KW_WITH KW_COWN LOWER_IDENT '=' cond_expr block opt_cown_close
     | KW_WITH opt_var LOWER_IDENT '=' cond_expr block
@@ -373,6 +390,18 @@ opt_var
     | KW_VAR
     ;
 
+opt_read
+    :
+    | KW_READ
+    ;
+
+for_stmt
+    : KW_FOR LOWER_IDENT KW_IN cond_expr DOTDOT cond_expr block
+    | KW_FOR LOWER_IDENT KW_IN KW_READ cond_expr block
+    | KW_FOR LOWER_IDENT KW_IN cond_expr block
+    | KW_FOR LOWER_IDENT ',' LOWER_IDENT KW_IN opt_read cond_expr block
+    ;
+
 if_stmt
     : KW_IF cond_expr block
     | KW_IF cond_expr block KW_ELSE block
@@ -451,6 +480,7 @@ non_upper_postfix
 
 primary_expr
     : INT_LIT
+    | FLOAT_LIT
     | CHAR_LIT
     | STR_LIT
     | KW_TRUE
@@ -514,6 +544,7 @@ cond_non_upper_postfix
 
 cond_primary
     : INT_LIT
+    | FLOAT_LIT
     | CHAR_LIT
     | STR_LIT
     | KW_TRUE

@@ -124,7 +124,7 @@ def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
             ]
         c_srcs = [str(p) for p in SRC_FILES if p.suffix == ".c"]
         res = subprocess.run(
-            [cc] + flags + c_srcs + ["-o", str(tmp)],
+            [cc] + flags + c_srcs + ["-lm", "-o", str(tmp)],
             text=True,
             capture_output=True,
         )
@@ -366,10 +366,13 @@ def ensure_iface(
     dep_ifaces: List[Tuple[pathlib.Path, str]],
     pinned: Set[str],
     forbid_comments: bool = False,
+    debug_lines: bool = False,
 ) -> Tuple[pathlib.Path, str]:
     iface_dir = root / "ifaces"
     iface_dir.mkdir(parents=True, exist_ok=True)
     cmd = [str(rainc), "iface"]
+    if debug_lines:
+        cmd.append("--emit-lines")
     if forbid_comments:
         cmd.append("--forbid-comments")
     for ipath, _ in dep_ifaces:
@@ -416,6 +419,8 @@ def build_module_obj(
         mode.encode(),
         src_bytes,
     ]
+    if not release:
+        key_parts.append(os.fsencode(mod_path.resolve()))
     for _, h in dep_ifaces:
         key_parts.append(h.encode())
     key = hash_parts(key_parts)
@@ -425,6 +430,8 @@ def build_module_obj(
         c_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.c"
         o_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.o"
         cmd = [str(rainc), "emit-c", "--mode", mode]
+        if not release:
+            cmd.append("--emit-lines")
         if forbid_comments:
             cmd.append("--forbid-comments")
         for ipath, _ in dep_ifaces:
@@ -440,9 +447,9 @@ def build_module_obj(
             ["-flto=thin"]
             if release
             else (
-                ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+                ["-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
                 if sanitize
-                else []
+                else ["-g"]
             )
         )
         if sim:
@@ -451,6 +458,7 @@ def build_module_obj(
             [
                 find_cc(),
                 "-std=c17",
+                "-ffp-contract=off",
                 "-Wall",
                 "-Wextra",
                 "-Wno-unused-function",
@@ -633,7 +641,8 @@ def build_rain_target(
         dep_ifaces = [iface_cache[d] for d in deps_map[mod]]
         if mod != entry_resolved:
             iface_cache[mod] = ensure_iface(
-                rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments
+                rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments,
+                debug_lines=not release,
             )
         mode = entry_mode if mod == entry_resolved else "obj"
         obj_path, was_hit = build_module_obj(
@@ -677,7 +686,7 @@ def build_rain_target(
             + extra
             + [str(o) for o in objs]
             + [str(a) for a in ffi_archives]
-            + ["-o", str(b_tmp)],
+            + ["-lm", "-o", str(b_tmp)],
             text=True,
             capture_output=True,
         )

@@ -195,6 +195,10 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/v04b_map_set.rain", ["57184", "210", "300"]),
         ("examples/v04c_io_std.rain", ["8192", "19", "1", "0"]),
         ("examples/workloads/resp_db.rain", ["1111"]),
+        ("examples/v05a_sso_for.rain", ["9693", "99", "879"]),
+        ("examples/v05b_float_derive.rain", ["3.1415926535897931"]),
+        ("examples/v05c_io_std.rain", ["29", "13", "47"]),
+        ("examples/workloads/telemetry_node.rain", ["2225"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for rel, want in expected:
@@ -1717,7 +1721,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             ("ASan+UBSan", ["-O1", "-fsanitize=address,undefined", "-pthread"]),
         ]:
             bin_p = td / f"boc_{label}"
-            cr = subprocess.run([cc, "-std=c17"] + flags + [str(boc_c), str(driver_c), "-o", str(bin_p)], text=True, capture_output=True)
+            cr = subprocess.run([cc, "-std=c17", "-ffp-contract=off"] + flags + [str(boc_c), str(driver_c), "-o", str(bin_p), "-lm"], text=True, capture_output=True)
             if cr.returncode != 0:
                 raise AssertionError(f"compile {label} boc harness failed: {cr.stderr}")
             rr = subprocess.run([str(bin_p)], text=True, capture_output=True, timeout=20)
@@ -1731,7 +1735,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
         if peres.returncode != 0:
             raise AssertionError(f"emit-c boc_parallel failed: {peres.stderr}")
         par_tsan = td / "boc_parallel_tsan"
-        pcr = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=thread", "-pthread", str(par_c), "-o", str(par_tsan)], text=True, capture_output=True)
+        pcr = subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread", "-pthread", str(par_c), "-o", str(par_tsan), "-lm"], text=True, capture_output=True)
         if pcr.returncode != 0:
             raise AssertionError(f"compile boc_parallel TSan failed: {pcr.stderr}")
         prr = subprocess.run([str(par_tsan)], text=True, capture_output=True, timeout=20)
@@ -1753,7 +1757,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             we = run_cmd([str(rainc), "emit-c", "--mode", "bin", wrel, "-o", str(wc)])
             if we.returncode != 0:
                 raise AssertionError(f"emit-c {wrel} failed: {we.stderr}")
-            wcr = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=thread", "-pthread", str(wc), "-o", str(wbin)], text=True, capture_output=True)
+            wcr = subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread", "-pthread", str(wc), "-o", str(wbin), "-lm"], text=True, capture_output=True)
             if wcr.returncode != 0:
                 raise AssertionError(f"compile {wrel} TSan failed: {wcr.stderr}")
             wrr = subprocess.run([str(wbin)], text=True, capture_output=True, timeout=20)
@@ -1764,31 +1768,31 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
                 pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
             if wrr.returncode != 0 or [ln.strip() for ln in wrr.stdout.strip().splitlines()] != wwant:
                 raise AssertionError(f"{wrel} TSan failed rc={wrr.returncode} out={wrr.stdout!r} err={wrr.stderr!r}")
-        sort_i = td / "sort.raini"
-        fmt_i = td / "fmt.raini"
-        sort_c = td / "sort.c"
-        fmt_c = td / "fmt.c"
-        resp_c = td / "resp_db.c"
-        resp_bin = td / "resp_db_tsan"
-        for icmd in [
-            [str(rainc), "iface", "std/sort.rain", "-o", str(sort_i)],
-            [str(rainc), "iface", "std/fmt.rain", "-o", str(fmt_i)],
-            [str(rainc), "emit-c", "--mode", "obj", "std/sort.rain", "-o", str(sort_c)],
-            [str(rainc), "emit-c", "--mode", "obj", "std/fmt.rain", "-o", str(fmt_c)],
-            [str(rainc), "emit-c", "--mode", "bin", "-I", str(sort_i), "-I", str(fmt_i), "examples/workloads/resp_db.rain", "-o", str(resp_c)],
-        ]:
-            ir = run_cmd(icmd)
-            if ir.returncode != 0:
-                raise AssertionError(f"resp_db TSan prep failed {icmd}: {ir.stderr}")
-        rcr = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=thread", "-pthread", str(sort_c), str(fmt_c), str(resp_c), "-o", str(resp_bin)], text=True, capture_output=True)
-        if rcr.returncode != 0:
-            raise AssertionError(f"compile resp_db TSan failed: {rcr.stderr}")
-        rrr = subprocess.run([str(resp_bin)], text=True, capture_output=True, timeout=20)
-        pathlib.Path("/tmp/rain_resp_db.wal").unlink(missing_ok=True)
-        pathlib.Path("/tmp/rain_resp_db.tmp").unlink(missing_ok=True)
-        if rrr.returncode != 0 or [ln.strip() for ln in rrr.stdout.strip().splitlines()] != ["1111"]:
-            raise AssertionError(f"resp_db TSan failed rc={rrr.returncode} out={rrr.stdout!r} err={rrr.stderr!r}")
-    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, KV store, HTTP/1.1 TCP server, event broker, FrozenArena, retry/or, v03b/c, 3-node Raft-lite & RESP KV DB: 0 deadlocks, 0 races")
+        sys.path.insert(0, str(RAIN_CLI.parent))
+        import rain
+        for name, expected in [("resp_db", "1111"), ("telemetry_node", "2225")]:
+            source = (REPO_ROOT / "examples" / "workloads" / f"{name}.rain").resolve()
+            order, deps = rain.collect_module_order(source)
+            interfaces = {}
+            compiled = []
+            for idx, module in enumerate(order):
+                iface_args = [arg for d in deps[module] for arg in ("-I", interfaces[d])]
+                if module != source:
+                    iface = str(td / f"{name}_{idx}.raini")
+                    subprocess.run([rainc, "iface", *iface_args, module, "-o", iface], check=True)
+                    interfaces[module] = iface
+                c_file = td / f"{name}_{idx}.c"
+                mode = "bin" if module == source else "obj"
+                subprocess.run([rainc, "emit-c", "--mode", mode, *iface_args, module,
+                                "-o", c_file], check=True)
+                compiled.append(c_file)
+            exe = td / f"{name}_tsan"
+            subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread",
+                            "-pthread", *compiled, "-o", exe, "-lm"], check=True)
+            result = subprocess.run([exe], text=True, capture_output=True, timeout=30)
+            if result.returncode != 0 or result.stdout.splitlines() != [expected]:
+                raise AssertionError(f"{name} TSan failed: {result.stdout!r} {result.stderr}")
+    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, KV store, HTTP/1.1 TCP server, event broker, FrozenArena, retry/or, v03b/c, 3-node Raft-lite, RESP KV DB & Telemetry Node: 0 deadlocks, 0 races")
 
 
 def check_ffi_security_gates(cache_dir: pathlib.Path) -> None:
@@ -1829,12 +1833,13 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     with tempfile.TemporaryDirectory(prefix="rain-m43-tools-") as tmpd:
         td = pathlib.Path(tmpd)
+        shutil.copytree(REPO_ROOT / "examples", td / "examples")
         all_examples = sorted((REPO_ROOT / "examples").rglob("*.rain"))
         for ex in all_examples:
             r1 = run_cmd([sys.executable, str(RAIN_CLI), "format", str(ex)], env=env)
             if r1.returncode != 0:
                 raise AssertionError(f"rain format failed on {ex}: {r1.stderr}")
-            tmp_f = td / ex.name
+            tmp_f = td / ex.relative_to(REPO_ROOT)
             tmp_f.write_text(r1.stdout)
             r2 = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(tmp_f)], env=env)
             if r2.returncode != 0:
@@ -4247,6 +4252,760 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
     )
 
 
+def check_v05a_sso_and_for(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v05a_sso_for.rain"], env=env)
+    if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+        raise AssertionError(f"v05a inline test failed: {tr.stdout} {tr.stderr}")
+
+    sr = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--seeds",
+            "50",
+            "--faults",
+            "oom",
+            "--rate",
+            "25",
+            "--mode",
+            "run",
+            "--json",
+            "examples/v05a_sso_for.rain",
+        ],
+        env=env,
+    )
+    if sr.returncode != 0:
+        raise AssertionError(f"v05a OOM sim failed: {sr.stdout} {sr.stderr}")
+    srep = json.loads(sr.stdout)
+    if not srep.get("ok") or srep.get("passed") != 50 or srep.get("faults_injected", 0) < 10:
+        raise AssertionError(f"v05a OOM sim unexpected: {srep}")
+
+    neg_cases = [
+        (
+            "for_map_rejected",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    with var m = try map_new(Int, Int, 8) {\n"
+            "        for k in read m { _ = k }\n"
+            "        return ok(0)\n"
+            "    } close map_free(take m)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R303",
+        ),
+        (
+            "for_set_rejected",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    with var s = try set_new(Int, 8) {\n"
+            "        for k in read s { _ = k }\n"
+            "        return ok(0)\n"
+            "    } close set_free(take s)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R303",
+        ),
+        (
+            "for_mutate_container",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    with var xs = try list_new(Int, 4) {\n"
+            "        for x in read xs { _ = try list_push(inout xs, x) }\n"
+            "        return ok(0)\n"
+            "    } close list_free(take xs)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R104",
+        ),
+        (
+            "for_move_container",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    var xs = try list_new(Int, 4)\n"
+            "    for x in read xs { _ = x\n list_free(take xs)\n break }\n"
+            "    return ok(0)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R105",
+        ),
+        (
+            "for_move_borrowed_elem",
+            "fn consume(b: take Bytes) -> Int { return bytes_len(read b) }\n"
+            "fn bad() -> Result(Int, Int) {\n"
+            "    with var xs = try list_new(Bytes, 4) {\n"
+            "        for item in read xs { _ = consume(take item) }\n"
+            "        return ok(0)\n"
+            "    } close list_free(take xs)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R106",
+        ),
+        (
+            "for_missing_read_nonfree",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    with var xs = try list_new(Int, 4) {\n"
+            "        for x in xs { _ = x }\n"
+            "        return ok(0)\n"
+            "    } close list_free(take xs)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R310",
+        ),
+        (
+            "break_unmanaged_linear",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    for i in 0 .. 4 {\n"
+            "        var b = try buf_new(8)\n"
+            "        if i == 1 { break }\n"
+            "        buf_free(take b)\n"
+            "    }\n"
+            "    return ok(0)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R201",
+        ),
+        (
+            "continue_unmanaged_linear",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    for i in 0 .. 4 {\n"
+            "        var b = try buf_new(8)\n"
+            "        if i == 1 { continue }\n"
+            "        buf_free(take b)\n"
+            "    }\n"
+            "    return ok(0)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R201",
+        ),
+        (
+            "break_outside_loop",
+            "fn main() -> Int { break\n return 0 }\n",
+            "R306",
+        ),
+        (
+            "continue_outside_loop",
+            "fn main() -> Int { continue\n return 0 }\n",
+            "R306",
+        ),
+        (
+            "break_across_isolate",
+            "fn main() -> Int {\n"
+            "    for i in 0 .. 3 {\n"
+            "        _ = isolate { if i == 1 { break }\n yield 0 }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n",
+            "R608",
+        ),
+        (
+            "break_across_when",
+            "fn main() -> Int {\n"
+            "    with cown c = 1 {\n"
+            "        for i in 0 .. 3 {\n"
+            "            _ = i\n"
+            "            when (c) { break }\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n",
+            "R605",
+        ),
+        (
+            "for_reassign_loop_var",
+            "fn main() -> Int {\n"
+            "    for i in 0 .. 3 { i = 2 }\n"
+            "    return 0\n"
+            "}\n",
+            "R302",
+        ),
+        (
+            "break_moves_outer_nonfree",
+            "fn consume(b: take Bytes) -> Int { return bytes_len(read b) }\n"
+            "fn main() -> Int {\n"
+            "    let s = \"hello-world-heap-bytes-over-23\"\n"
+            "    for i in 0 .. 3 {\n"
+            "        if i == 1 { _ = consume(take s)\n break }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n",
+            "R208",
+        ),
+    ]
+    with tempfile.TemporaryDirectory(prefix="rain-v05a-") as td_s:
+        td = pathlib.Path(td_s)
+        for cname, src, want_code in neg_cases:
+            p = td / f"{cname}.rain"
+            p.write_text(src)
+            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            if r.returncode == 0 or want_code not in r.stdout:
+                raise AssertionError(
+                    f"v05a negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
+                )
+    print(
+        f"PASS [v0.5a 32B SSO Bytes + for/break/continue] inline tests, 50/50 OOM sim "
+        f"({srep['faults_injected']} faults, 0 leaks), {len(neg_cases)} negative safety gates"
+    )
+
+
+def check_v05b_float_and_derive(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    tr = run_cmd(
+        [sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v05b_float_derive.rain"],
+        env=env,
+    )
+    if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+        raise AssertionError(f"v05b inline test failed: {tr.stdout} {tr.stderr}")
+
+    sr = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--faults",
+            "oom",
+            "--rate",
+            "20",
+            "--seeds",
+            "50",
+            "--jobs",
+            "4",
+            "--json",
+            "examples/v05b_float_derive.rain",
+        ],
+        env=env,
+    )
+    if sr.returncode != 0:
+        raise AssertionError(f"v05b OOM sim failed: {sr.stdout} {sr.stderr}")
+    srep = json.loads(sr.stdout)
+    if not srep.get("ok") or srep.get("passed") != 50 or srep.get("faults_injected", 0) <= 0:
+        raise AssertionError(f"v05b OOM sim report unexpected: {srep}")
+
+    with tempfile.TemporaryDirectory(prefix="rain-v05b-") as td_s:
+        td = pathlib.Path(td_s)
+        lib = td / "derive_lib.rain"
+        app = td / "derive_app.rain"
+        lib.write_text(
+            "module DeriveLib\n"
+            "pub const RATE: Float64 = 2.5\n"
+            "derive(Eq, Hash, Ord)\n"
+            "pub struct Key {\n"
+            "    name: Bytes,\n"
+            "    score: f64\n"
+            "}\n"
+            "derive(Eq, Hash, Ord)\n"
+            "pub enum Msg {\n"
+            "    Empty,\n"
+            "    Data(Bytes)\n"
+            "}\n"
+            "derive(Eq, Hash, Ord)\n"
+            "pub struct Box2[A, B] {\n"
+            "    a: A,\n"
+            "    b: B\n"
+            "}\n"
+        )
+        app.write_text(
+            "module DeriveApp\n"
+            "import DeriveLib\n"
+            "import std.Sort\n"
+            "fn run_check() -> Result(Int, Int) {\n"
+            "    let k1 = Key { name: \"long-cross-module-heap-key-string\", score: -0.0 }\n"
+            "    let k2 = Key { name: \"long-cross-module-heap-key-string\", score: 0.0 }\n"
+            "    if not Eq.eq(read k1, read k2) or Hash.hash(read k1) != Hash.hash(read k2) {\n"
+            "        return err(1)\n"
+            "    }\n"
+            "    with var m = try map_new(Key, Int, 8) {\n"
+            "        try map_put(inout m, k1, 55)\n"
+            "        let got = try map_get(read m, read k2)\n"
+            "        if got != 55 { return err(2) }\n"
+            "    } close map_free(take m)\n"
+            "    let m1 = Msg.Data(\"cross-module-enum-heap-bytes-string\")\n"
+            "    let m2 = Msg.Data(\"cross-module-enum-heap-bytes-string\")\n"
+            "    if not Eq.eq(read m1, read m2) or Ord.cmp(read m1, read m2) != 0 {\n"
+            "        return err(3)\n"
+            "    }\n"
+            "    with var xs = try list_new(Box2(Int, Bytes), 4) {\n"
+            "        try list_push(inout xs, Box2(Int, Bytes) { a: 2, b: \"b\" })\n"
+            "        try list_push(inout xs, Box2(Int, Bytes) { a: 1, b: \"a\" })\n"
+            "        Sort.sort_list(inout xs)\n"
+            "        let first = try list_get(read xs, 0)\n"
+            "        if first.a != 1 { return err(4) }\n"
+            "    } close list_free(take xs)\n"
+            "    let iv = try float_to_int(RATE * 4.0)\n"
+            "    return ok(iv)\n"
+            "}\n"
+            "fn main() -> Int {\n"
+            "    match run_check() {\n"
+            "        ok(v) => { print_int(v)\n return 0 }\n"
+            "        err(e) => { print_int(e)\n return 1 }\n"
+            "    }\n"
+            "}\n"
+        )
+        xr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(app)], env=env)
+        if xr.returncode != 0 or xr.stdout.strip() != "10":
+            raise AssertionError(
+                f"v05b cross-module derive run failed: rc={xr.returncode} out={xr.stdout} err={xr.stderr}"
+            )
+
+        d1 = td / "d1.rain"
+        d2 = td / "d2.rain"
+        d3 = td / "d3.rain"
+        d4 = td / "d4.rain"
+        d1.write_text("module D\nderive(Eq, Hash)\npub value struct P { x: f64 }\n")
+        d2.write_text("module D\nderive(Eq, Hash, Ord)\npub value struct P { x: f64 }\n")
+        d3.write_text("module D\nderive(Eq)\npub value struct P { x: f64 }\n")
+        d4.write_text(
+            "module D\npub value struct P { x: f64 }\n"
+            "impl Eq for P { fn eq(a: read P, b: read P) -> Bool { return Eq.eq(a.x, b.x) } }\n"
+        )
+        r_add = json.loads(
+            run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(d1), str(d2)], env=env).stdout
+        )
+        if r_add["breaking"] or "Ord for P" not in r_add["pub_impls"]["added"]:
+            raise AssertionError(f"v05b rain diff add derive unexpected: {r_add}")
+        r_rem = json.loads(
+            run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(d1), str(d3)], env=env).stdout
+        )
+        if not r_rem["breaking"] or "Hash for P" not in r_rem["pub_impls"]["removed"]:
+            raise AssertionError(f"v05b rain diff remove derive unexpected: {r_rem}")
+        r_eqv = json.loads(
+            run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(d3), str(d4)], env=env).stdout
+        )
+        if r_eqv["breaking"]:
+            raise AssertionError(f"v05b rain diff derive->manual should not break: {r_eqv}")
+
+        neg_cases = [
+            (
+                "derive_dup_manual_impl",
+                "derive(Eq)\nvalue struct S { x: Int }\n"
+                "impl Eq for S { fn eq(a: read S, b: read S) -> Bool { return a.x == b.x } }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_linear_struct",
+                "derive(Eq)\nlinear struct L { x: Int }\nfn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_arena_struct",
+                "derive(Eq)\narena struct A { x: Int }\nfn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_unknown_trait",
+                "derive(Bogus)\nvalue struct S { x: Int }\nfn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_dup_trait",
+                "derive(Eq, Eq)\nvalue struct S { x: Int }\nfn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_missing_field_impl",
+                "value struct NoEq { x: Int }\n"
+                "derive(Eq)\nvalue struct Wrap { inner: NoEq }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_on_fn",
+                "derive(Eq)\nfn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_generic_missing_bound",
+                "value struct NoOrd { x: Int }\n"
+                "derive(Ord)\nvalue struct Box1[T] { v: T }\n"
+                "fn main() -> Int {\n"
+                "    let a = Box1(NoOrd) { v: NoOrd { x: 1 } }\n"
+                "    let b = Box1(NoOrd) { v: NoOrd { x: 2 } }\n"
+                "    return Ord.cmp(read a, read b)\n"
+                "}\n",
+                "R315",
+            ),
+            (
+                "float_int_add_mismatch",
+                "fn main() -> Int { let x = 1 + 1.0\n _ = x\n return 0 }\n",
+                "R303",
+            ),
+            (
+                "float_overflow_literal",
+                "fn main() -> Int { let x = 1.0e400\n _ = x\n return 0 }\n",
+                "R001",
+            ),
+            (
+                "f32_standalone_var",
+                "fn main() -> Int { let x: f32 = 1.0\n _ = x\n return 0 }\n",
+                "R303",
+            ),
+            (
+                "float_modulo_rejected",
+                "fn main() -> Int { let x = 1.5 % 1.0\n _ = x\n return 0 }\n",
+                "R303",
+            ),
+            (
+                "float_wrap_add_rejected",
+                "fn main() -> Int { let x = 1.5 +% 1.0\n _ = x\n return 0 }\n",
+                "R303",
+            ),
+        ]
+        for cname, src, want_code in neg_cases:
+            p = td / f"{cname}.rain"
+            p.write_text(src)
+            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            if r.returncode == 0 or want_code not in r.stdout:
+                raise AssertionError(
+                    f"v05b negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
+                )
+    print(
+        f"PASS [v0.5b Float64 + derive(Eq, Hash, Ord)] inline tests, 50/50 OOM sim "
+        f"({srep['faults_injected']} faults, 0 leaks), cross-module .raini, rain diff, "
+        f"{len(neg_cases)} negative safety gates"
+    )
+
+
+def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    for mod in ("std/utf8.rain", "std/crypto.rain", "std/json.rain", "std/sort.rain"):
+        tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "--json", mod], env=env)
+        wanted = 2 if mod == "std/json.rain" else 1
+        data = json.loads(tr.stdout) if tr.returncode == 0 else {}
+        if not data.get("ok") or data.get("passed") != wanted or data.get("failed") != 0:
+            raise AssertionError(f"v05c std test failed for {mod}: {tr.stdout} {tr.stderr}")
+
+    tr = run_cmd(
+        [sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v05c_io_std.rain"],
+        env=env,
+    )
+    if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+        raise AssertionError(f"v05c inline test failed: {tr.stdout} {tr.stderr}")
+
+    sr = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--faults",
+            "net,files,clock,oom,sched,crash",
+            "--rate",
+            "20",
+            "--seeds",
+            "50",
+            "--jobs",
+            "4",
+            "--json",
+            "examples/v05c_io_std.rain",
+        ],
+        env=env,
+    )
+    if sr.returncode != 0:
+        raise AssertionError(f"v05c VOPR sim failed: {sr.stdout} {sr.stderr}")
+    srep = json.loads(sr.stdout)
+    if not srep.get("ok") or srep.get("passed") != 50 or srep.get("faults_injected", 0) <= 0:
+        raise AssertionError(f"v05c VOPR sim report unexpected: {srep}")
+
+    with tempfile.TemporaryDirectory(prefix="rain-v05c-") as td_s:
+        td = pathlib.Path(td_s)
+        crash_p = td / "file_crash.rain"
+        crash_p.write_text(
+            "fn run_crash() -> Result(Int, Int) with Files {\n"
+            "    let p = \"/tmp/rain_v05c_vfs_dur.log\"\n"
+            "    with var f = try file_open(read p, 1) {\n"
+            "        with var b = try buf_new(32) {\n"
+            "            try buf_append_bytes(inout b, \"SYNCED!!\")\n"
+            "            _ = try file_write_chunk(read f, read b)\n"
+            "            try file_sync_fd(read f)\n"
+            "            buf_clear(inout b)\n"
+            "            try buf_append_bytes(inout b, \"UNSYNCED_TAIL\")\n"
+            "            _ = try file_write_chunk(read f, read b)\n"
+            "        } close buf_free(take b)\n"
+            "    } close file_close(take f)\n"
+            "    sim_crash_recover()\n"
+            "    with var rf = try file_open(read p, 0) {\n"
+            "        with var b = try buf_new(21) {\n"
+            "            let n = try file_read_chunk(read rf, inout b, 21)\n"
+            "            let got = try buf_slice(read b, 0, n)\n"
+            "            let wanted = str_slice(\"SYNCED!!UNSYNCED_TAIL\")\n"
+            "            if n >= 8 and n < 21 and n <= slice_len(wanted) {\n"
+            "                if slice_eq(got, wanted[0 .. n]) { return ok(n) }\n"
+            "            }\n"
+            "            return err(101)\n"
+            "        } close buf_free(take b)\n"
+            "    } close file_close(take rf)\n"
+            "}\n"
+            "test \"stream file crash\" {\n"
+            "    handle Files with OsFiles {\n"
+            "        let sz = try run_crash()\n"
+            "        expect(sz >= 8 and sz < 21)\n"
+            "    }\n"
+            "    return ok(())\n"
+            "}\n"
+        )
+        cr = run_cmd(
+            [
+                sys.executable,
+                str(RAIN_CLI),
+                "sim",
+                "--faults",
+                "crash",
+                "--rate",
+                "50",
+                "--seeds",
+                "20",
+                "--json",
+                str(crash_p),
+            ],
+            env=env,
+        )
+        if cr.returncode != 0 or not json.loads(cr.stdout).get("ok"):
+            raise AssertionError(f"v05c streaming file crash sim failed: {cr.stdout} {cr.stderr}")
+
+        udp_to = td / "udp_timeout.rain"
+        udp_to.write_text(
+            "fn run_to() -> Result(Int, Int) with Net {\n"
+            "    with var u = try udp_bind(0) {\n"
+            "        try udp_set_timeout(read u, 50)\n"
+            "        with var rx = try buf_new(32) {\n"
+            "            match udp_recv_from_buf(read u, inout rx, 32) {\n"
+            "                ok(_) => { return err(99) }\n"
+            "                err(c) => { return ok(c) }\n"
+            "            }\n"
+            "        } close buf_free(take rx)\n"
+            "    } close udp_close(take u)\n"
+            "}\n"
+            "test \"udp timeout\" {\n"
+            "    handle Net with IoUring {\n"
+            "        let code = try run_to()\n"
+            "        expect_eq(code, 12)\n"
+            "    }\n"
+            "    return ok(())\n"
+            "}\n"
+        )
+        ur = run_cmd(
+            [
+                sys.executable,
+                str(RAIN_CLI),
+                "sim",
+                "--faults",
+                "clock",
+                "--rate",
+                "0",
+                "--seeds",
+                "5",
+                "--json",
+                str(udp_to),
+            ],
+            env=env,
+        )
+        if ur.returncode != 0 or not json.loads(ur.stdout).get("ok"):
+            raise AssertionError(f"v05c UDP virtual-clock timeout failed: {ur.stdout} {ur.stderr}")
+
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+        import rain as rain_tool
+        rainc_bin = rain_tool.ensure_rainc(cache_dir, sanitize=False)
+        line_src = td / "line_probe.rain"
+        line_src.write_text(
+            "fn helper(x: Int) -> Int {\n"
+            "    return x +% 1\n"
+            "}\n"
+            "fn main() -> Int {\n"
+            "    return helper(41)\n"
+            "}\n"
+        )
+        c_file = td / "line_probe.c"
+        o_file = td / "line_probe.o"
+        ec = run_cmd(
+            [str(rainc_bin), "emit-c", "--mode", "bin", "--emit-lines", str(line_src), "-o", str(c_file)],
+            env=env,
+        )
+        if ec.returncode != 0 or '#line 2 "' not in c_file.read_text():
+            raise AssertionError(f"v05c #line emission failed: {ec.stderr}")
+        cc_r = run_cmd(
+            [rain_tool.find_cc(), "-std=c17", "-g", "-O0", "-c", str(c_file), "-o", str(o_file)],
+            env=env,
+        )
+        if cc_r.returncode != 0:
+            raise AssertionError(f"v05c DWARF compile failed: {cc_r.stderr}")
+        if sys.platform == "darwin":
+            dw = run_cmd(["xcrun", "dwarfdump", "--debug-line", str(o_file)])
+            if dw.returncode != 0 or "line_probe.rain" not in dw.stdout:
+                raise AssertionError(f"v05c DWARF line table missing .rain source: {dw.stderr} {dw.stdout[:400]}")
+        elif shutil.which("readelf"):
+            dw = run_cmd(["readelf", "--debug-dump=decodedline", str(o_file)])
+            if dw.returncode != 0 or "line_probe.rain" not in dw.stdout:
+                raise AssertionError(f"v05c ELF DWARF line table missing .rain source: {dw.stdout[:400]}")
+
+        neg_cases = [
+            (
+                "file_unclosed_linear",
+                "fn bad() -> Result(Int, Int) with Files {\n"
+                "    let p = \"/tmp/x\"\n"
+                "    let f = try file_open(read p, 0)\n"
+                "    return ok(0)\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R201",
+            ),
+            (
+                "udp_unclosed_linear",
+                "fn bad() -> Result(Int, Int) with Net {\n"
+                "    let u = try udp_bind(0)\n"
+                "    return ok(0)\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R201",
+            ),
+            (
+                "file_missing_effect",
+                "fn bad() -> Result(Int, Int) {\n"
+                "    let p = \"/tmp/x\"\n"
+                "    with var f = try file_open(read p, 0) {\n"
+                "        return ok(0)\n"
+                "    } close file_close(take f)\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R501",
+            ),
+            (
+                "udp_missing_effect",
+                "fn bad() -> Result(Int, Int) {\n"
+                "    with var u = try udp_bind(0) {\n"
+                "        return ok(0)\n"
+                "    } close udp_close(take u)\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R501",
+            ),
+            (
+                "file_in_when_rejected",
+                "fn bad() -> Int with Files {\n"
+                "    with cown c = 1 {\n"
+                "        when (c) {\n"
+                "            let p = \"/tmp/x\"\n"
+                "            match file_open(read p, 0) {\n"
+                "                ok(f) => { file_close(take f) }\n"
+                "                err(_) => {}\n"
+                "            }\n"
+                "        }\n"
+                "    }\n"
+                "    return 0\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R606",
+            ),
+            (
+                "udp_in_when_rejected",
+                "fn bad() -> Int with Net {\n"
+                "    with cown c = 1 {\n"
+                "        when (c) {\n"
+                "            match udp_bind(0) {\n"
+                "                ok(u) => { udp_close(take u) }\n"
+                "                err(_) => {}\n"
+                "            }\n"
+                "        }\n"
+                "    }\n"
+                "    return 0\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R606",
+            ),
+            (
+                "file_close_missing_effect",
+                "fn bad(f: take File) -> Unit {\n"
+                "    file_close(take f)\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R501",
+            ),
+            (
+                "udp_packet_bad_field",
+                "fn bad(p: UdpPacket) -> Int { return p.bogus }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R305",
+            ),
+        ]
+        for cname, src, want_code in neg_cases:
+            p = td / f"{cname}.rain"
+            p.write_text(src)
+            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            if r.returncode == 0 or want_code not in r.stdout:
+                raise AssertionError(
+                    f"v05c negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
+                )
+
+    ci_yml = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+    if not ci_yml.is_file():
+        raise AssertionError("missing .github/workflows/ci.yml")
+    ci_txt = ci_yml.read_text()
+    if "ubuntu-latest" not in ci_txt or "macos-latest" not in ci_txt or "tests/run_all.py" not in ci_txt:
+        raise AssertionError("ci.yml missing ubuntu-latest/macos-latest matrix or tests/run_all.py")
+    print(
+        f"PASS [v0.5c File/UdpSocket + std/{{utf8,crypto,json,sort}} + #line DWARF + CI] "
+        f"4 std suites, 50/50 VOPR ({srep['faults_injected']} faults, 0 leaks), "
+        f"stream crash + UDP timeout, DWARF .rain lines, {len(neg_cases)} negative gates"
+    )
+
+
+def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    r = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--jobs",
+            "8",
+            "--seeds",
+            "5000",
+            "--faults",
+            "net,files,clock,oom,sched,crash",
+            "--rate",
+            "15",
+            "--sanitize",
+            "--json",
+            "examples/workloads/telemetry_node.rain",
+        ],
+        env=env,
+    )
+    if r.returncode != 0:
+        raise AssertionError(f"telemetry_node 5000-seed VOPR failed: {r.stdout} {r.stderr}")
+    p = json.loads(r.stdout)
+    if not p.get("ok") or p.get("passed") != 5000 or p.get("failed") != 0:
+        raise AssertionError(f"telemetry_node 5000-seed VOPR payload mismatch: {p}")
+    if p.get("faults_injected", 0) < 1000:
+        raise AssertionError(f"telemetry_node 5000-seed VOPR too few faults injected: {p}")
+    with tempfile.TemporaryDirectory(prefix="rain-v05d-reg-") as td_s:
+        td = pathlib.Path(td_s)
+        bad_arg = td / "bad_arg_col.rain"
+        bad_arg.write_text(
+            "module BadArgCol\n"
+            "fn takes_slice[r](s: Slice(r)) -> Int { return slice_len(s) }\n"
+            "fn f(b: read Bytes) -> Int {\n"
+            "    return takes_slice(bytes_slice(read b, 0, 1))\n"
+            "}\n"
+            "fn main() -> Int { return 0 }\n"
+        )
+        ar = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_arg)], env=env)
+        if ar.returncode == 0:
+            raise AssertionError("expected R303 on bad_arg_col.rain")
+        ap = json.loads(ar.stdout)
+        r303 = [d for d in ap.get("diagnostics", []) if d.get("code") == "R303"]
+        if not r303 or r303[0].get("col", 0) <= 1 or "Result(" not in r303[0].get("message", ""):
+            raise AssertionError(f"v05d R303 column/type diagnostic regression failed: {ap}")
+        bad_match_expr = td / "bad_match_expr.rain"
+        bad_match_expr.write_text(
+            "module BadMatchExpr\n"
+            "fn f(b: Bool) -> Int {\n"
+            "    let x = match b { true => { _ = 1 }\n false => { _ = 0 } }\n"
+            "    return 0\n"
+            "}\n"
+            "fn main() -> Int { return 0 }\n"
+        )
+        mr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_match_expr)], env=env)
+        if mr.returncode == 0 or "statement, not an expression" not in mr.stdout:
+            raise AssertionError(f"v05d match-in-expr hint regression failed: {mr.stdout}")
+        bad_when_expr = td / "bad_when_expr.rain"
+        bad_when_expr.write_text(
+            "module BadWhenExpr\n"
+            "fn f(c: Cown(Int)) -> Result(Int, Int) {\n"
+            "    return ok(when (read c) { yield c })\n"
+            "}\n"
+            "fn main() -> Int { return 0 }\n"
+        )
+        wr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_when_expr)], env=env)
+        if wr.returncode == 0 or "cannot be nested inside expressions" not in wr.stdout:
+            raise AssertionError(f"v05d when-in-expr hint regression failed: {wr.stdout}")
+    print(
+        f"PASS [v0.5d Telemetry Node 5000-seed parallel VOPR] 5000/5000 seeds "
+        f"({p['events_observed']} events, {p['faults_injected']} faults, 0 leaks, 0 deadlocks) "
+        "+ R303 col/type & match/when hint regressions"
+    )
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -4281,6 +5040,16 @@ def main() -> int:
         check_v04c_io_std_parallel_vopr(cache_dir)
         check_v04d_resp_db_vopr_hammer(cache_dir)
         check_v04_adversarial_regressions(cache_dir)
+        check_v05a_sso_and_for(cache_dir)
+        check_v05b_float_and_derive(cache_dir)
+        check_v05c_io_std_and_dwarf(cache_dir)
+        check_v05d_telemetry_vopr_hammer(cache_dir)
+        for suite in ("loops", "emitter", "traits", "io", "library", "tooling"):
+            result = run_cmd([sys.executable, "-B", f"tests/pr4_{suite}.py"],
+                             env={"RAIN_CACHE_DIR": str(cache_dir)})
+            if result.returncode != 0:
+                raise AssertionError(f"PR 4 {suite} regressions: {result.stdout}\n{result.stderr}")
+            print(result.stdout.strip())
         check_deterministic_sim(cache_dir)
         check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)
@@ -4297,7 +5066,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1–8 (RAIN v0.4) CHECKS PASSED")
+    print("\nALL PHASE 1–9 (RAIN v0.5) CHECKS PASSED")
     return 0
 
 

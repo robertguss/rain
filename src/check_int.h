@@ -14,6 +14,7 @@ typedef struct {
     bool is_linear;
     bool is_free;
     bool is_ptr_view;
+    bool is_for_borrow;
     bool is_arena_handle;
     bool is_managed;
     bool managed_by_arena_free;
@@ -41,6 +42,14 @@ typedef struct {
     uint32_t scope_depth;
     const Expr *loop_cond;
 } BlockSlice;
+
+typedef struct {
+    uint32_t env_base;
+    uint32_t when_depth;
+    uint32_t spawn_depth;
+    uint32_t isolate_depth;
+    bool outer_moved[RAIN_ENV_COUNT_MAX];
+} LoopFrame;
 
 typedef enum {
     YIELD_NONE = 0,
@@ -70,6 +79,8 @@ typedef struct {
     uint32_t spawn_min_scope;
     uint32_t pending_linear_temps;
     uint32_t managed_depth;
+    LoopFrame loop_stack[RAIN_AST_DEPTH_MAX];
+    uint32_t loop_depth;
     BlockSlice block_stack[RAIN_AST_DEPTH_MAX];
     uint32_t block_depth;
     const Stmt *cur_stmt;
@@ -77,12 +88,16 @@ typedef struct {
 } Checker;
 
 extern TypeRef TY_INT;
+extern TypeRef TY_FLOAT64;
 extern TypeRef TY_BOOL;
 extern TypeRef TY_UNIT;
 extern TypeRef TY_BYTES;
 extern TypeRef TY_BYTEBUF;
 extern TypeRef TY_TCP_LISTENER;
 extern TypeRef TY_TCP_STREAM;
+extern TypeRef TY_FILE;
+extern TypeRef TY_UDP_SOCKET;
+extern TypeRef TY_UDP_PACKET;
 extern TypeRef TY_RES_INT;
 extern TypeRef TY_RES_UNIT;
 
@@ -112,7 +127,7 @@ void check_map_set_key_sync(Checker *ck, const TypeRef *kt, uint32_t line, uint3
 void clear_var_cown_neqs(Env *env, const char *name);
 void intersect_cown_neqs(Env *dst, const Env *other);
 bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
-                               uint32_t effs, bool *out_missing_net);
+                               uint32_t effs, uint32_t *out_missing_eff);
 void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
                        const TypeRef *res_ty, uint32_t effs, uint32_t line, uint32_t col);
 const char *expr_root_var(const Expr *expr);

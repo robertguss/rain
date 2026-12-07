@@ -331,6 +331,24 @@ static Expr *parse_upper_primary(Parser *p, Token tok, bool allow_slit) {
     return expr;
 }
 
+static void report_bad_primary(Parser *p, Token tok) {
+    if (tok.kind == TK_MATCH) {
+        diag_add(p->dl, "R002", tok.line, tok.col,
+                 "expected expression ('match' is a statement, not an expression)",
+                 "declare a 'var' before 'match' and assign to it inside each arm");
+        p->failed = true;
+        return;
+    }
+    if (tok.kind == TK_WHEN || tok.kind == TK_ISOLATE) {
+        diag_add(p->dl, "R002", tok.line, tok.col,
+                 "expected expression ('when'/'isolate' cannot be nested inside expressions)",
+                 "bind with 'let x = when (...) { ... }' or 'let x = isolate { ... }' first");
+        p->failed = true;
+        return;
+    }
+    (void)expect_tok(p, TK_LOWER, "expression");
+}
+
 static Expr *parse_primary(Parser *p, bool allow_slit) {
     assert(p != NULL);
     Token tok = peek(p, 0u);
@@ -338,25 +356,25 @@ static Expr *parse_primary(Parser *p, bool allow_slit) {
         (void)advance_tok(p);
         if (match_tok(p, TK_RPAREN)) {
             Expr *u = (Expr *)arena_alloc(p->arena, sizeof(Expr));
-            u->kind = EX_UNIT;
-            u->line = tok.line;
-            u->col = tok.col;
+            u->kind = EX_UNIT; u->line = tok.line; u->col = tok.col;
             return u;
         }
         Expr *inner = parse_expr(p, true);
         (void)expect_tok(p, TK_RPAREN, "')'");
         return inner;
     }
-    if (tok.kind == TK_UPPER) {
-        return parse_upper_primary(p, tok, allow_slit);
-    }
+    if (tok.kind == TK_UPPER) { return parse_upper_primary(p, tok, allow_slit); }
     Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
     expr->line = tok.line;
     expr->col = tok.col;
     if (tok.kind == TK_INT || tok.kind == TK_CHAR) {
         (void)advance_tok(p);
-        expr->kind = EX_INT;
-        expr->u.int_value = tok.int_value;
+        expr->kind = EX_INT; expr->u.int_value = tok.int_value;
+        return expr;
+    }
+    if (tok.kind == TK_FLOAT) {
+        (void)advance_tok(p);
+        expr->kind = EX_FLOAT; expr->u.float_value = tok.float_value;
         return expr;
     }
     if (tok.kind == TK_STR) {
@@ -368,8 +386,7 @@ static Expr *parse_primary(Parser *p, bool allow_slit) {
     }
     if (tok.kind == TK_TRUE || tok.kind == TK_FALSE) {
         (void)advance_tok(p);
-        expr->kind = EX_BOOL;
-        expr->u.bool_value = (tok.kind == TK_TRUE);
+        expr->kind = EX_BOOL; expr->u.bool_value = (tok.kind == TK_TRUE);
         return expr;
     }
     if (tok.kind == TK_OK || tok.kind == TK_ERR) {
@@ -389,11 +406,10 @@ static Expr *parse_primary(Parser *p, bool allow_slit) {
             (void)expect_tok(p, TK_RPAREN, "')'");
             return expr;
         }
-        expr->kind = EX_VAR;
-        copy_ident(expr->u.var_name, tok);
+        expr->kind = EX_VAR; copy_ident(expr->u.var_name, tok);
         return expr;
     }
-    (void)expect_tok(p, TK_LOWER, "expression");
+    report_bad_primary(p, tok);
     return expr;
 }
 
@@ -1064,6 +1080,8 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
         st->u.ret_st.value = parse_rhs_expr(p);
         return st;
     }
+    if (tok.kind == TK_BREAK) { (void)advance_tok(p); st->kind = ST_BREAK; return st; }
+    if (tok.kind == TK_CONTINUE) { (void)advance_tok(p); st->kind = ST_CONTINUE; return st; }
     if (tok.kind == TK_RETRY) { (void)advance_tok(p); st->kind = ST_RETRY; return st; }
     if (tok.kind == TK_YIELD) {
         (void)advance_tok(p);
@@ -1104,6 +1122,51 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
     return st;
 }
 
+static Stmt *parse_for_stmt(Parser *p, Stmt *st) {
+    assert(p != NULL);
+    assert(st != NULL);
+    (void)advance_tok(p);
+    Token first = expect_tok(p, TK_LOWER, "loop variable name");
+    if (match_tok(p, TK_COMMA)) {
+        Token second = expect_tok(p, TK_LOWER, "loop item name");
+        (void)expect_tok(p, TK_IN, "'in'");
+        st->kind = ST_FOR_EACH;
+        st->u.for_each_st.has_index = true;
+        copy_ident(st->u.for_each_st.index_name, first);
+        copy_ident(st->u.for_each_st.item_name, second);
+        st->u.for_each_st.has_read_kw = match_tok(p, TK_READ);
+        st->u.for_each_st.iter = parse_expr(p, false);
+        st->u.for_each_st.body = parse_block(p, &st->u.for_each_st.body_count);
+        return st;
+    }
+    (void)expect_tok(p, TK_IN, "'in'");
+    if (match_tok(p, TK_READ)) {
+        st->kind = ST_FOR_EACH;
+        st->u.for_each_st.has_index = false;
+        st->u.for_each_st.has_read_kw = true;
+        copy_ident(st->u.for_each_st.item_name, first);
+        st->u.for_each_st.iter = parse_expr(p, false);
+        st->u.for_each_st.body = parse_block(p, &st->u.for_each_st.body_count);
+        return st;
+    }
+    Expr *e0 = parse_expr(p, false);
+    if (match_tok(p, TK_DOTDOT)) {
+        st->kind = ST_FOR_RANGE;
+        copy_ident(st->u.for_range_st.var_name, first);
+        st->u.for_range_st.start = e0;
+        st->u.for_range_st.end = parse_expr(p, false);
+        st->u.for_range_st.body = parse_block(p, &st->u.for_range_st.body_count);
+        return st;
+    }
+    st->kind = ST_FOR_EACH;
+    st->u.for_each_st.has_index = false;
+    st->u.for_each_st.has_read_kw = false;
+    copy_ident(st->u.for_each_st.item_name, first);
+    st->u.for_each_st.iter = e0;
+    st->u.for_each_st.body = parse_block(p, &st->u.for_each_st.body_count);
+    return st;
+}
+
 static Stmt *parse_stmt(Parser *p) {
     Token tok = peek(p, 0u);
     Stmt *st = (Stmt *)arena_alloc(p->arena, sizeof(Stmt));
@@ -1118,6 +1181,9 @@ static Stmt *parse_stmt(Parser *p) {
         st->u.while_st.cond = parse_expr(p, false);
         st->u.while_st.body = parse_block(p, &st->u.while_st.body_count);
         return st;
+    }
+    if (tok.kind == TK_FOR) {
+        return parse_for_stmt(p, st);
     }
     if (tok.kind == TK_MATCH) {
         return parse_match_stmt(p, st);
@@ -1179,9 +1245,10 @@ static Stmt **parse_block(Parser *p, uint32_t *out_count) {
 
 static bool is_reserved_type_param(const char *nm) {
     static const char *const B[] = {
-        "Int", "Bool", "Unit", "Bytes", "ByteBuf", "Slice", "Result",
+        "Int", "Float64", "Bool", "Unit", "Bytes", "ByteBuf", "Slice", "Result",
         "Arena", "FrozenArena", "Pool", "Handle", "PoolHandle",
-        "List", "Map", "Set", "Cown", "WireView", "TcpListener", "TcpStream"
+        "List", "Map", "Set", "Cown", "WireView", "TcpListener", "TcpStream",
+        "File", "UdpSocket", "UdpPacket"
     };
     for (size_t i = 0u; i < sizeof(B) / sizeof(B[0]); i++) {
         if (strcmp(nm, B[i]) == 0) { return true; }
@@ -1617,28 +1684,30 @@ static ConstDef parse_const_decl(Parser *p, bool is_pub, const char *mod_name) {
     return cd;
 }
 
-static void parse_one_decl(Parser *p, Program *prog, StructDef *sbuf, EnumDef *ebuf,
-                           ConstDef *cbuf, TraitDef *trbuf, ImplDef *ibuf,
-                           FnDef *fbuf, TestDef *tbuf) {
-    bool is_pub = match_tok(p, TK_PUB);
-    Token tok = peek(p, 0u);
-    if (tok.kind == TK_VALUE || tok.kind == TK_LINEAR ||
-        tok.kind == TK_ARENA || tok.kind == TK_STRUCT ||
-        (tok.kind == TK_LOWER && peek(p, 1u).kind == TK_LPAREN)) {
-        if (prog->struct_count >= RAIN_DECL_COUNT_MAX) {
-            diag_add(p->dl, "R003", tok.line, tok.col, "too many structs", "split module");
-            p->failed = true;
-            return;
+static uint32_t parse_derive_clause(Parser *p, char out[][RAIN_IDENT_LEN_MAX]) {
+    uint32_t cnt = 0u;
+    if (!match_tok(p, TK_DERIVE)) { return 0u; }
+    (void)expect_tok(p, TK_LPAREN, "'('");
+    do {
+        Token tr = expect_tok(p, TK_UPPER, "derived trait name (Eq, Hash, Ord)");
+        if (cnt < RAIN_TRAIT_BOUND_MAX) {
+            copy_ident(out[cnt++], tr);
+        } else {
+            char hint[64];
+            snprintf(hint, sizeof(hint), "derive at most %u traits",
+                     (unsigned)RAIN_TRAIT_BOUND_MAX);
+            diag_add(p->dl, "R003", tr.line, tr.col, "too many traits in derive(...)",
+                     hint);
         }
-        sbuf[prog->struct_count++] = parse_struct_decl(p, is_pub, prog->module_name);
-    } else if (tok.kind == TK_ENUM) {
-        if (prog->enum_count >= RAIN_DECL_COUNT_MAX) {
-            diag_add(p->dl, "R003", tok.line, tok.col, "too many enums", "split module");
-            p->failed = true;
-            return;
-        }
-        ebuf[prog->enum_count++] = parse_enum_decl(p, is_pub, prog->module_name);
-    } else if (tok.kind == TK_CONST) {
+    } while (match_tok(p, TK_COMMA) && !p->failed);
+    (void)expect_tok(p, TK_RPAREN, "')'");
+    return cnt;
+}
+
+static void parse_one_decl_item(Parser *p, Program *prog, Token tok, bool is_pub,
+                                ConstDef *cbuf, TraitDef *trbuf, ImplDef *ibuf,
+                                FnDef *fbuf, TestDef *tbuf) {
+    if (tok.kind == TK_CONST) {
         if (prog->const_count >= RAIN_CONST_COUNT_MAX) {
             diag_add(p->dl, "R003", tok.line, tok.col, "too many consts", "split module");
             p->failed = true;
@@ -1677,6 +1746,48 @@ static void parse_one_decl(Parser *p, Program *prog, StructDef *sbuf, EnumDef *e
         diag_add(p->dl, "R002", tok.line, tok.col, "unexpected top-level declaration",
                  "expected struct, enum, const, trait, impl, fn, extern fn, or test");
         p->failed = true;
+    }
+}
+
+static void parse_one_decl(Parser *p, Program *prog, StructDef *sbuf, EnumDef *ebuf,
+                           ConstDef *cbuf, TraitDef *trbuf, ImplDef *ibuf,
+                           FnDef *fbuf, TestDef *tbuf) {
+    char drv[RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t dcnt = parse_derive_clause(p, drv);
+    bool is_pub = match_tok(p, TK_PUB);
+    if (dcnt == 0u && peek(p, 0u).kind == TK_DERIVE) {
+        dcnt = parse_derive_clause(p, drv);
+    }
+    Token tok = peek(p, 0u);
+    if (tok.kind == TK_VALUE || tok.kind == TK_LINEAR ||
+        tok.kind == TK_ARENA || tok.kind == TK_STRUCT ||
+        (tok.kind == TK_LOWER && peek(p, 1u).kind == TK_LPAREN)) {
+        if (prog->struct_count >= RAIN_DECL_COUNT_MAX) {
+            diag_add(p->dl, "R003", tok.line, tok.col, "too many structs", "split module");
+            p->failed = true;
+            return;
+        }
+        StructDef sd = parse_struct_decl(p, is_pub, prog->module_name);
+        sd.derive_count = dcnt;
+        for (uint32_t i = 0u; i < dcnt; i++) { strcpy(sd.derives[i], drv[i]); }
+        sbuf[prog->struct_count++] = sd;
+    } else if (tok.kind == TK_ENUM) {
+        if (prog->enum_count >= RAIN_DECL_COUNT_MAX) {
+            diag_add(p->dl, "R003", tok.line, tok.col, "too many enums", "split module");
+            p->failed = true;
+            return;
+        }
+        EnumDef ed = parse_enum_decl(p, is_pub, prog->module_name);
+        ed.derive_count = dcnt;
+        for (uint32_t i = 0u; i < dcnt; i++) { strcpy(ed.derives[i], drv[i]); }
+        ebuf[prog->enum_count++] = ed;
+    } else if (dcnt > 0u) {
+        diag_add(p->dl, "R315", tok.line, tok.col,
+                 "derive(...) is only allowed on struct, value struct, wire struct, or enum",
+                 "place derive(Eq, Hash, Ord) before a struct or enum declaration");
+        p->failed = true;
+    } else {
+        parse_one_decl_item(p, prog, tok, is_pub, cbuf, trbuf, ibuf, fbuf, tbuf);
     }
 }
 

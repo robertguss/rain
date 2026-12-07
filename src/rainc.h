@@ -9,7 +9,7 @@
 
 enum {
     RAIN_IDENT_LEN_MAX = 64,
-    RAIN_STR_LEN_MAX = 1024,
+    RAIN_STR_LEN_MAX = 65536,
     RAIN_AST_DEPTH_MAX = 128,
     RAIN_TOKEN_COUNT_MAX = 131072,
     RAIN_ENV_COUNT_MAX = 128,
@@ -32,7 +32,7 @@ enum {
     RAIN_WIRE_DEPTH_MAX = 16,
     RAIN_WIRE_SIZE_MAX = 1048576,
     RAIN_BLOCK_STMT_MAX = 512,
-    RAIN_MANAGED_COUNT_MAX = 128,
+    RAIN_MANAGED_COUNT_MAX = 256,
     RAIN_RESULT_TYPE_MAX = 128,
     RAIN_ARENA_TYPE_MAX = 64,
     RAIN_COWN_TYPE_MAX = 64,
@@ -47,7 +47,7 @@ enum {
 };
 
 _Static_assert(RAIN_IDENT_LEN_MAX == 64, "identifier buffer size invariant");
-_Static_assert(RAIN_STR_LEN_MAX == 1024, "bounded inline byte buffer invariant");
+_Static_assert(RAIN_STR_LEN_MAX == 65536, "bounded string literal invariant");
 _Static_assert(RAIN_AST_DEPTH_MAX >= 64, "minimum AST depth invariant");
 _Static_assert(RAIN_ARENA_CAP_BYTES > RAIN_SOURCE_BYTES_MAX, "arena exceeds max source");
 _Static_assert(RAIN_ARG_COUNT_MAX <= 64, "argument bound invariant");
@@ -77,6 +77,8 @@ typedef enum {
     TK_TRAIT,
     TK_IMPL,
     TK_FOR,
+    TK_IN,
+    TK_DERIVE,
     TK_EXTERN,
     TK_FN,
     TK_TEST,
@@ -85,6 +87,8 @@ typedef enum {
     TK_IF,
     TK_ELSE,
     TK_WHILE,
+    TK_BREAK,
+    TK_CONTINUE,
     TK_MATCH,
     TK_RETURN,
     TK_TRY,
@@ -112,6 +116,7 @@ typedef enum {
     TK_UPPER,
     TK_LOWER,
     TK_INT,
+    TK_FLOAT,
     TK_CHAR,
     TK_STR,
     TK_ARROW,
@@ -161,6 +166,7 @@ typedef struct {
     uint32_t line;
     uint32_t col;
     int64_t int_value;
+    double float_value;
 } Token;
 
 typedef enum {
@@ -184,7 +190,9 @@ typedef enum {
     SW_I8,
     SW_I16,
     SW_I32,
-    SW_I64
+    SW_I64,
+    SW_F32,
+    SW_F64
 } StorageWidth;
 
 typedef enum {
@@ -234,6 +242,8 @@ typedef struct {
     uint32_t generic_param_count;
     FieldDef *fields;
     uint32_t field_count;
+    char derives[RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t derive_count;
     uint32_t line;
 } StructDef;
 
@@ -265,6 +275,8 @@ typedef struct {
     uint32_t type_param_count;
     VariantDef *variants;
     uint32_t variant_count;
+    char derives[RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t derive_count;
     uint32_t line;
 } EnumDef;
 
@@ -278,6 +290,7 @@ typedef struct {
     TypeRef *type_ref;
     Expr *init;
     int64_t int_val;
+    double float_val;
     bool bool_val;
     bool has_const_val;
     uint32_t line;
@@ -285,6 +298,7 @@ typedef struct {
 
 typedef enum {
     EX_INT = 0,
+    EX_FLOAT,
     EX_BOOL,
     EX_UNIT,
     EX_STR,
@@ -337,6 +351,7 @@ struct Expr {
     bool is_const_ref;
     union {
         int64_t int_value;
+        double float_value;
         bool bool_value;
         struct {
             const char *bytes;
@@ -448,6 +463,10 @@ typedef enum {
     ST_RETURN,
     ST_IF,
     ST_WHILE,
+    ST_FOR_RANGE,
+    ST_FOR_EACH,
+    ST_BREAK,
+    ST_CONTINUE,
     ST_MATCH,
     ST_WITH,
     ST_WITH_COWN,
@@ -523,6 +542,24 @@ struct Stmt {
             uint32_t body_count;
         } while_st;
         struct {
+            char var_name[RAIN_IDENT_LEN_MAX];
+            Expr *start;
+            Expr *end;
+            Stmt **body;
+            uint32_t body_count;
+        } for_range_st;
+        struct {
+            char index_name[RAIN_IDENT_LEN_MAX];
+            char item_name[RAIN_IDENT_LEN_MAX];
+            bool has_index;
+            bool has_read_kw;
+            Expr *iter;
+            TypeRef *iter_type;
+            TypeRef *item_type;
+            Stmt **body;
+            uint32_t body_count;
+        } for_each_st;
+        struct {
             Expr *scrutinee;
             MatchArm *arms;
             uint32_t arm_count;
@@ -597,6 +634,9 @@ typedef struct {
     char gen_base[RAIN_IDENT_LEN_MAX];
     bool is_pub;
     bool is_extern;
+    bool is_derived;
+    char derived_trait[RAIN_IDENT_LEN_MAX];
+    char derived_target[RAIN_IDENT_LEN_MAX];
     char type_params[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     char type_bounds[RAIN_TYPE_PARAM_MAX][RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t type_bound_count[RAIN_TYPE_PARAM_MAX];
@@ -611,6 +651,7 @@ typedef struct {
     uint32_t effects;
     bool uses_cown_sync;
     bool uses_scope;
+    const char *debug_path;
     const char *src_start;
     const char *src_end;
     Stmt **body;
@@ -699,6 +740,7 @@ void diag_print_text(const DiagList *dl, const char *path);
 
 StorageWidth storage_width_by_name(const char *name);
 bool is_storage_width_type(const TypeRef *ty);
+bool is_float_storage_width(StorageWidth w);
 uint32_t storage_width_bytes(StorageWidth w);
 const char *storage_width_c_type(StorageWidth w);
 void storage_width_bounds(StorageWidth w, int64_t *out_lo, int64_t *out_hi);
@@ -710,6 +752,13 @@ bool wire_field_offset(const Program *prog, const StructDef *sd, const char *fna
 void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl);
 void compute_sync_callgraph(Program *prog);
 void seed_and_validate_traits(RainArena *arena, Program *prog, DiagList *dl);
+void validate_all_derives_syntax(const Program *prog, DiagList *dl);
+void validate_concrete_derive_fields(RainArena *arena, const Program *prog, DiagList *dl);
+void synthesize_derived_impls(RainArena *arena, Program *prog, DiagList *dl);
+void synthesize_derived_for_struct(RainArena *arena, Program *prog, const StructDef *sd,
+                                   bool strict_fields, DiagList *dl);
+void synthesize_derived_for_enum(RainArena *arena, Program *prog, const EnumDef *ed,
+                                 bool strict_fields, DiagList *dl);
 const TraitDef *find_trait_def(const Program *prog, const char *name);
 bool type_implements_trait(const Program *prog, const char *trait_name, const TypeRef *ty);
 bool check_type_param_bounds(const Program *prog,
@@ -747,6 +796,7 @@ bool type_eq(const TypeRef *a, const TypeRef *b);
 bool type_assignable(const TypeRef *got, const TypeRef *want);
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);
+bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_cown(const Program *prog, const TypeRef *ty, uint32_t depth);
@@ -776,8 +826,9 @@ void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl);
 void check_program(RainArena *arena, Program *prog, DiagList *dl);
 ParamMode builtin_param_mode(const char *c, uint32_t idx);
 void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl);
-bool emit_iface(const Program *prog, const char *out_path, DiagList *dl);
-bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl);
+bool emit_iface(const Program *prog, const char *out_path, const char *debug_path, DiagList *dl);
+bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
+              const char *src_path, bool emit_lines, DiagList *dl);
 void c_mangle_name(const TypeRef *ty, char buf[128]);
 void c_map_mangle_suffix(const TypeRef *kt, const TypeRef *vt, char buf[128]);
 void c_type_name(const TypeRef *ty, char buf[128]);
@@ -791,7 +842,7 @@ void emit_sim_core_runtime(FILE *out);
 void emit_sim_io_runtime(FILE *out);
 void emit_cap_runtime(FILE *out);
 void emit_sys_runtime(FILE *out);
-void emit_list_ops_for(FILE *out, const char *tn, const TypeRef *elem_ty);
+void emit_list_ops_for(FILE *out, const Program *prog, const char *tn, const TypeRef *elem_ty);
 void emit_map_seed_runtime(FILE *out);
 void emit_all_map_set_ops(FILE *out, const Program *prog, const MapSetTable *mst);
 

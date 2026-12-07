@@ -1,0 +1,309 @@
+module V05bFloatDerive
+
+import std.Sort
+import workloads.SimExpect
+
+pub const PI: Float64 = 3.141592653589793
+pub const EPS: Float64 = 1.5e-3
+
+derive(Eq, Hash, Ord)
+pub struct MetricKey {
+    host: Bytes,
+    port: u16,
+    weight: f64
+}
+
+derive(Eq, Hash, Ord)
+pub value struct Coord {
+    x: f32,
+    y: f32
+}
+
+derive(Eq, Hash, Ord)
+pub wire(be) struct SensorFrame {
+    id: u32,
+    temp: f32,
+    pressure: f64
+}
+
+derive(Eq, Hash, Ord)
+pub enum Event {
+    Empty,
+    Metric(Int, Float64),
+    Text(Bytes)
+}
+
+derive(Eq, Hash, Ord)
+pub struct Pair[A, B] {
+    first: A,
+    second: B
+}
+
+fn test_float_basics() -> Result(Unit, Int) {
+    var x: Float64 = 1.5
+    x += 2.25
+    x -= 0.75
+    if not (x == 3.0) {
+        return err(101)
+    }
+    let y = -x
+    if not (y == -3.0 and y < x and x > y and y <= -3.0 and x >= 3.0) {
+        return err(102)
+    }
+    if not (PI > 3.14 and PI < 3.15 and EPS > 0.001 and EPS < 0.002) {
+        return err(103)
+    }
+    let fma_v = float_fma(2.0, 3.0, 4.0)
+    if not (fma_v == 10.0) {
+        return err(104)
+    }
+    if not (float_abs(-4.5) == 4.5 and float_sqrt(9.0) == 3.0) {
+        return err(105)
+    }
+    if not (float_floor(2.7) == 2.0 and float_ceil(2.1) == 3.0 and float_trunc(-2.9) == -2.0) {
+        return err(106)
+    }
+    if not (float_min(2.0, 5.0) == 2.0 and float_max(2.0, 5.0) == 5.0) {
+        return err(107)
+    }
+    let i_ok = try float_to_int(42.9)
+    if i_ok != 42 {
+        return err(108)
+    }
+    let f_from_i = int_to_float(i_ok)
+    if not (f_from_i == 42.0) {
+        return err(109)
+    }
+    let nan_v = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    if not (float_is_nan(nan_v) and not float_is_finite(nan_v)) {
+        return err(110)
+    }
+    if not (not float_is_finite(pos_inf) and not float_is_finite(neg_inf)) {
+        return err(111)
+    }
+    let nan_bits = float_to_bits(nan_v)
+    if nan_bits != 9221120237041090560 {
+        return err(112)
+    }
+    match float_to_int(nan_v) {
+        ok(_) => {
+            return err(113)
+        }
+        err(_) => {
+        }
+    }
+    match float_to_int(pos_inf) {
+        ok(_) => {
+            return err(114)
+        }
+        err(_) => {
+        }
+    }
+    match float_to_int(1.0e20) {
+        ok(_) => {
+            return err(115)
+        }
+        err(_) => {
+        }
+    }
+    let sqrt_neg = float_sqrt(-1.0)
+    if not (float_is_nan(sqrt_neg) and float_to_bits(sqrt_neg) == 9221120237041090560) {
+        return err(116)
+    }
+    with var b = try buf_new(32) {
+        try buf_append_float(inout b, 12.5)
+        let s = try buf_slice(read b, 0, buf_len(read b))
+        let parsed = try slice_parse_float(s)
+        if not (parsed == 12.5) {
+            return err(117)
+        }
+    } close buf_free(take b)
+    let bad_s = "not_a_float"
+    let bad_sl = try bytes_slice(read bad_s, 0, bytes_len(read bad_s))
+    match slice_parse_float(bad_sl) {
+        ok(_) => {
+            return err(118)
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}
+
+fn test_float_wire_and_total_order() -> Result(Unit, Int) {
+    let f = SensorFrame { id: 77, temp: 23.5, pressure: 1013.25 }
+    if wire_size(SensorFrame) != 16 {
+        return err(120)
+    }
+    let raw = try wire_to_bytes(f)
+    let raw_sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    let view = try wire_view_checked(SensorFrame, raw_sl)
+    if view.id != 77 or not (view.temp == 23.5) or not (view.pressure == 1013.25) {
+        return err(121)
+    }
+    let dec = try wire_decode(SensorFrame, raw_sl)
+    if not Eq.eq(read f, read dec) {
+        return err(122)
+    }
+    let neg_zero = -0.0
+    let pos_zero = 0.0
+    if not Eq.eq(neg_zero, pos_zero) {
+        return err(123)
+    }
+    if Hash.hash(neg_zero) != Hash.hash(pos_zero) {
+        return err(124)
+    }
+    if Ord.cmp(neg_zero, pos_zero) != 0 {
+        return err(125)
+    }
+    let nan1 = 0.0 / 0.0
+    let nan2 = float_from_bits(9221120237041090561)
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    if not Eq.eq(nan1, nan2) or Hash.hash(nan1) != Hash.hash(nan2) {
+        return err(126)
+    }
+    if Ord.cmp(pos_inf, nan1) >= 0 or Ord.cmp(neg_inf, -1.0) >= 0 {
+        return err(127)
+    }
+    with var m = try map_new(Float64, Int, 8) {
+        try map_put(inout m, neg_zero, 100)
+        let got = try map_get(read m, pos_zero)
+        if got != 100 {
+            return err(128)
+        }
+        try map_put(inout m, nan1, 200)
+        let got_nan = try map_get(read m, nan2)
+        if got_nan != 200 {
+            return err(129)
+        }
+    } close map_free(take m)
+    with var xs = try list_new(Float64, 8) {
+        try list_push(inout xs, nan1)
+        try list_push(inout xs, 2.5)
+        try list_push(inout xs, neg_inf)
+        try list_push(inout xs, -1.0)
+        try list_push(inout xs, pos_inf)
+        try list_push(inout xs, 0.0)
+        Sort.sort_list(inout xs)
+        let a0 = try list_get(read xs, 0)
+        let a1 = try list_get(read xs, 1)
+        let a2 = try list_get(read xs, 2)
+        let a3 = try list_get(read xs, 3)
+        let a4 = try list_get(read xs, 4)
+        let a5 = try list_get(read xs, 5)
+        if not (a0 == neg_inf and a1 == -1.0 and a2 == 0.0 and a3 == 2.5 and a4 == pos_inf and float_is_nan(a5)) {
+            return err(130)
+        }
+    } close list_free(take xs)
+    return ok(())
+}
+
+fn test_derives() -> Result(Unit, Int) {
+    let k1 = MetricKey { host: try bytes_from_slice(str_slice("alpha-node-long-hostname-exceeds-sso")), port: 8080, weight: 1.5 }
+    let k2 = MetricKey { host: try bytes_from_slice(str_slice("alpha-node-long-hostname-exceeds-sso")), port: 8080, weight: 1.5 }
+    let k3 = MetricKey { host: try bytes_from_slice(str_slice("beta-node-long-hostname-exceeds-sso")), port: 8080, weight: 1.5 }
+    if not Eq.eq(read k1, read k2) or Eq.eq(read k1, read k3) {
+        return err(140)
+    }
+    if Hash.hash(read k1) != Hash.hash(read k2) {
+        return err(141)
+    }
+    if Ord.cmp(read k1, read k3) >= 0 {
+        return err(142)
+    }
+    with var m = try map_new(MetricKey, Int, 8) {
+        try map_put(inout m, k1, 7)
+        let v = try map_get(read m, read k2)
+        if v != 7 {
+            return err(143)
+        }
+    } close map_free(take m)
+    with var cs = try set_new(Coord, 8) {
+        try set_add(inout cs, Coord { x: 1.0, y: -0.0 })
+        if not set_has(read cs, Coord { x: 1.0, y: 0.0 }) {
+            return err(144)
+        }
+    } close set_free(take cs)
+    let e0 = Event.Empty()
+    let e1 = Event.Metric(10, 2.5)
+    let e2 = Event.Text(try bytes_from_slice(str_slice("heap-allocated-event-payload-over-23-bytes")))
+    let e3 = Event.Text(try bytes_from_slice(str_slice("heap-allocated-event-payload-over-23-bytes")))
+    if not Eq.eq(read e2, read e3) or Hash.hash(read e2) != Hash.hash(read e3) {
+        return err(145)
+    }
+    if not (Ord.cmp(read e0, read e1) < 0 and Ord.cmp(read e1, read e2) < 0) {
+        return err(146)
+    }
+    with var es = try set_new(Event, 8) {
+        try set_add(inout es, e2)
+        if not set_has(read es, read e3) {
+            return err(147)
+        }
+    } close set_free(take es)
+    with var ps = try list_new(Pair(Int, Bytes), 4) {
+        try list_push(inout ps, Pair(Int, Bytes) { first: 2, second: "b" })
+        try list_push(inout ps, Pair(Int, Bytes) { first: 1, second: try bytes_from_slice(str_slice("z-long-string-for-heap-sso-test")) })
+        try list_push(inout ps, Pair(Int, Bytes) { first: 1, second: try bytes_from_slice(str_slice("a-long-string-for-heap-sso-test")) })
+        Sort.sort_list(inout ps)
+        let p0 = try list_get(read ps, 0)
+        let p1 = try list_get(read ps, 1)
+        let p2 = try list_get(read ps, 2)
+        if p0.first != 1 or p1.first != 1 or p2.first != 2 {
+            return err(148)
+        }
+        if not bytes_eq(read p0.second, try bytes_from_slice(str_slice("a-long-string-for-heap-sso-test"))) {
+            return err(149)
+        }
+    } close list_free(take ps)
+    return ok(())
+}
+
+fn check_step(r: Result(Unit, Int)) -> Result(Unit, Int) {
+    match r {
+        ok(_) => {
+            return ok(())
+        }
+        err(c) => {
+            if SimExpect.oom(c) {
+                return ok(())
+            }
+            return err(c)
+        }
+    }
+}
+
+fn main() -> Int {
+    match test_float_basics() {
+        ok(_) => {
+        }
+        err(c) => {
+            return c
+        }
+    }
+    match test_float_wire_and_total_order() {
+        ok(_) => {
+        }
+        err(c) => {
+            return c
+        }
+    }
+    match test_derives() {
+        ok(_) => {
+        }
+        err(c) => {
+            return c
+        }
+    }
+    print_float(PI)
+    return 0
+}
+
+test "v05b float and derive end to end" {
+    try check_step(test_float_basics())
+    try check_step(test_float_wire_and_total_order())
+    try check_step(test_derives())
+    return ok(())
+}

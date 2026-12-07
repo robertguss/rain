@@ -19,8 +19,9 @@ static bool is_builtin_trait_name(const char *name) {
 
 static bool is_builtin_trait_prim(const TypeRef *ty) {
     if (ty == NULL) { return false; }
-    return strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
-           strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Slice") == 0;
+    return strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
+           strcmp(ty->name, "Bool") == 0 || strcmp(ty->name, "Bytes") == 0 ||
+           strcmp(ty->name, "Slice") == 0;
 }
 
 static bool is_builtin_trait_impl(const char *trait_name, const TypeRef *ty) {
@@ -198,7 +199,7 @@ static bool target_origin_module(const Program *prog, const TypeRef *ty,
     uint32_t ac = type_arg_count(ty);
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Unit") == 0 ||
-        strcmp(ty->name, "ByteBuf") == 0) {
+        strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "Float64") == 0) {
         if (ac != 0u) { return false; }
         strcpy(out_mod, "__builtin__");
         return true;
@@ -241,8 +242,9 @@ static bool method_sig_matches(RainArena *arena, const Program *prog, const FnDe
     assert(arena != NULL);
     assert(tm != NULL);
     assert(im != NULL);
+    uint32_t regions = im->is_derived ? type_arg_count(target_ty) : tm->region_param_count;
     if (tm->param_count != im->param_count || tm->type_param_count != 0u ||
-        im->type_param_count != 0u || tm->region_param_count != im->region_param_count) {
+        im->type_param_count != 0u || regions != im->region_param_count) {
         return false;
     }
     if ((im->effects & ~tm->effects) != 0u) { return false; }
@@ -356,7 +358,9 @@ static void validate_one_impl(RainArena *arena, Program *prog, uint32_t idx, Dia
                        strcmp(td->origin_module, imp->origin_module) == 0;
     bool local_type = strcmp(tmod, "__builtin__") != 0 &&
                       strcmp(tmod, imp->origin_module) == 0;
-    if (!local_trait && !local_type) {
+    bool gen_derived = imp->method_count > 0u && imp->methods[0].is_derived &&
+                       imp->methods[0].gen_base[0] != '\0';
+    if (!local_trait && !local_type && !gen_derived) {
         diag_add(dl, "R315", imp->line, 1u,
                  "orphan impl forbidden: neither trait nor target type is defined in this module",
                  "define impl in the module that declares the trait or target type");
@@ -411,6 +415,14 @@ static void gscope_add(GenVarScope *gs, const char *vn, const char *tp, const ch
 }
 
 static const char *find_var_elem_tparam(const FnDef *fn, const GenVarScope *gs, const Expr *e) {
+    if (e != NULL && e->kind == EX_TRY) {
+        const Expr *call = e->u.wrap.inner;
+        if (call != NULL && call->kind == EX_CALL && call->u.call.callee_mod[0] == '\0' &&
+            strcmp(call->u.call.callee, "list_new") == 0 && call->u.call.arg_count == 2u) {
+            const Expr *arg = call->u.call.args[0].expr;
+            if (arg->kind == EX_TYPE_ARG) { return lookup_tparam_name(fn, arg->u.type_arg_name); }
+        }
+    }
     if (e == NULL || e->kind != EX_VAR) { return NULL; }
     for (uint32_t i = gs->count; i > 0u; i--) {
         if (strcmp(gs->var_name[i - 1u], e->u.var_name) == 0) {
@@ -578,6 +590,41 @@ static void scan_gen_bounds_expr(const Program *prog, const FnDef *fn, GenVarSco
     }
 }
 
+static void scan_gen_bounds_ctrl(const Program *prog, const FnDef *fn, GenVarScope *gs,
+                                 const Stmt *st, DiagList *dl) {
+    if (st->kind == ST_MATCH) {
+        scan_gen_bounds_expr(prog, fn, gs, st->u.match_st.scrutinee, dl);
+        for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
+            scan_gen_bounds_block(prog, fn, gs, st->u.match_st.arms[a].body,
+                                  st->u.match_st.arms[a].body_count, dl);
+        }
+    } else if (st->kind == ST_WITH) {
+        scan_gen_bounds_expr(prog, fn, gs, st->u.with_st.init, dl);
+        uint32_t mark = gs->count;
+        const char *tp = find_var_tparam(fn, gs, st->u.with_st.init);
+        const char *elem = find_var_elem_tparam(fn, gs, st->u.with_st.init);
+        gscope_add(gs, st->u.with_st.name, tp, elem);
+        scan_gen_bounds_block(prog, fn, gs, st->u.with_st.body, st->u.with_st.body_count, dl);
+        gs->count = mark;
+    } else if (st->kind == ST_WITH_COWN) {
+        scan_gen_bounds_expr(prog, fn, gs, st->u.with_cown_st.init, dl);
+        scan_gen_bounds_block(prog, fn, gs, st->u.with_cown_st.body,
+                              st->u.with_cown_st.body_count, dl);
+    } else if (st->kind == ST_WHEN) {
+        for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+            scan_gen_bounds_block(prog, fn, gs, st->u.when_st.arms[a].body,
+                                  st->u.when_st.arms[a].body_count, dl);
+        }
+    } else if (st->kind == ST_SCOPE) {
+        for (uint32_t sp = 0u; sp < st->u.scope_st.spawn_count; sp++) {
+            scan_gen_bounds_block(prog, fn, gs, st->u.scope_st.spawns[sp].body,
+                                  st->u.scope_st.spawns[sp].body_count, dl);
+        }
+    } else if (st->kind == ST_HANDLE) {
+        scan_gen_bounds_block(prog, fn, gs, st->u.handle_st.body, st->u.handle_st.body_count, dl);
+    }
+}
+
 static void scan_gen_bounds_stmt(const Program *prog, const FnDef *fn, GenVarScope *gs,
                                  const Stmt *st, DiagList *dl) {
     assert(st != NULL);
@@ -592,7 +639,7 @@ static void scan_gen_bounds_stmt(const Program *prog, const FnDef *fn, GenVarSco
                 etp = lookup_tparam_name(fn, st->u.let_st.annot_type->arg0->name);
             }
         }
-        if (tp != NULL || etp != NULL) { gscope_add(gs, st->u.let_st.name, tp, etp); }
+        gscope_add(gs, st->u.let_st.name, tp, etp);
     } else if (st->kind == ST_UNPACK) {
         scan_gen_bounds_expr(prog, fn, gs, st->u.unpack_st.init, dl);
     } else if (st->kind == ST_ASSIGN) {
@@ -613,31 +660,27 @@ static void scan_gen_bounds_stmt(const Program *prog, const FnDef *fn, GenVarSco
     } else if (st->kind == ST_WHILE) {
         scan_gen_bounds_expr(prog, fn, gs, st->u.while_st.cond, dl);
         scan_gen_bounds_block(prog, fn, gs, st->u.while_st.body, st->u.while_st.body_count, dl);
-    } else if (st->kind == ST_MATCH) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.match_st.scrutinee, dl);
-        for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
-            scan_gen_bounds_block(prog, fn, gs, st->u.match_st.arms[a].body,
-                                  st->u.match_st.arms[a].body_count, dl);
+    } else if (st->kind == ST_FOR_RANGE) {
+        scan_gen_bounds_expr(prog, fn, gs, st->u.for_range_st.start, dl);
+        scan_gen_bounds_expr(prog, fn, gs, st->u.for_range_st.end, dl);
+        uint32_t mark = gs->count;
+        gscope_add(gs, st->u.for_range_st.var_name, NULL, NULL);
+        scan_gen_bounds_block(prog, fn, gs, st->u.for_range_st.body,
+                              st->u.for_range_st.body_count, dl);
+        gs->count = mark;
+    } else if (st->kind == ST_FOR_EACH) {
+        scan_gen_bounds_expr(prog, fn, gs, st->u.for_each_st.iter, dl);
+        uint32_t mark = gs->count;
+        const char *elem = find_var_elem_tparam(fn, gs, st->u.for_each_st.iter);
+        if (st->u.for_each_st.has_index) {
+            gscope_add(gs, st->u.for_each_st.index_name, NULL, NULL);
         }
-    } else if (st->kind == ST_WITH) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.with_st.init, dl);
-        scan_gen_bounds_block(prog, fn, gs, st->u.with_st.body, st->u.with_st.body_count, dl);
-    } else if (st->kind == ST_WITH_COWN) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.with_cown_st.init, dl);
-        scan_gen_bounds_block(prog, fn, gs, st->u.with_cown_st.body,
-                              st->u.with_cown_st.body_count, dl);
-    } else if (st->kind == ST_WHEN) {
-        for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
-            scan_gen_bounds_block(prog, fn, gs, st->u.when_st.arms[a].body,
-                                  st->u.when_st.arms[a].body_count, dl);
-        }
-    } else if (st->kind == ST_SCOPE) {
-        for (uint32_t sp = 0u; sp < st->u.scope_st.spawn_count; sp++) {
-            scan_gen_bounds_block(prog, fn, gs, st->u.scope_st.spawns[sp].body,
-                                  st->u.scope_st.spawns[sp].body_count, dl);
-        }
-    } else if (st->kind == ST_HANDLE) {
-        scan_gen_bounds_block(prog, fn, gs, st->u.handle_st.body, st->u.handle_st.body_count, dl);
+        gscope_add(gs, st->u.for_each_st.item_name, elem, NULL);
+        scan_gen_bounds_block(prog, fn, gs, st->u.for_each_st.body,
+                              st->u.for_each_st.body_count, dl);
+        gs->count = mark;
+    } else {
+        scan_gen_bounds_ctrl(prog, fn, gs, st, dl);
     }
 }
 
@@ -693,12 +736,250 @@ static void validate_user_traits(const Program *prog, DiagList *dl) {
     }
 }
 
+static const TypeRef *derive_widened_type(RainArena *arena, const TypeRef *ft) {
+    if (!is_storage_width_type(ft)) { return ft; }
+    bool is_flt = is_float_storage_width(storage_width_by_name(ft->name));
+    return type_make(arena, is_flt ? "Float64" : "Int", NULL, NULL);
+}
+
+static void validate_derive_list(const char derives[][RAIN_IDENT_LEN_MAX], uint32_t dcnt,
+                                 bool forbid_kind, uint32_t line, DiagList *dl) {
+    if (dcnt == 0u) { return; }
+    if (forbid_kind) {
+        diag_add(dl, "R315", line, 1u, "cannot derive traits on linear or arena struct",
+                 "remove derive(...) or use struct / value struct / wire struct");
+    }
+    for (uint32_t i = 0u; i < dcnt; i++) {
+        if (!is_builtin_trait_name(derives[i])) {
+            char msg[180];
+            snprintf(msg, sizeof(msg), "cannot derive unsupported trait '%s'", derives[i]);
+            diag_add(dl, "R315", line, 1u, msg, "derive supports Eq, Hash, and Ord");
+        }
+        for (uint32_t j = 0u; j < i; j++) {
+            if (strcmp(derives[i], derives[j]) == 0) {
+                diag_add(dl, "R315", line, 1u, "duplicate trait in derive(...)",
+                         "list each derived trait at most once");
+            }
+        }
+    }
+}
+
+void validate_all_derives_syntax(const Program *prog, DiagList *dl) {
+    assert(prog != NULL);
+    assert(dl != NULL);
+    for (uint32_t i = 0u; i < prog->struct_count; i++) {
+        const StructDef *sd = &prog->structs[i];
+        bool bad = (sd->kind == SK_LINEAR || sd->kind == SK_ARENA);
+        validate_derive_list(sd->derives, sd->derive_count, bad, sd->line, dl);
+    }
+    for (uint32_t i = 0u; i < prog->enum_count; i++) {
+        const EnumDef *ed = &prog->enums[i];
+        validate_derive_list(ed->derives, ed->derive_count, false, ed->line, dl);
+    }
+}
+
+static ImplDef make_derived_impl_def(RainArena *arena, const char *tr_name, const char *ty_name,
+                                     const char *origin_mod, const char *gen_base, uint32_t line,
+                                     const StructDef *sd) {
+    ImplDef imp;
+    memset(&imp, 0, sizeof(imp));
+    strncpy(imp.trait_name, tr_name, RAIN_IDENT_LEN_MAX - 1u);
+    strncpy(imp.origin_module, origin_mod, RAIN_IDENT_LEN_MAX - 1u);
+    imp.target_type = type_make(arena, ty_name, NULL, NULL);
+    imp.method_count = 1u;
+    imp.methods = (FnDef *)arena_alloc(arena, sizeof(FnDef));
+    imp.line = line;
+    FnDef *m = &imp.methods[0];
+    if (sd != NULL) {
+        m->region_param_count = sd->region_param_count;
+        m->generic_param_count = sd->region_param_count;
+        for (uint32_t i = 0u; i < sd->region_param_count; i++) {
+            strcpy(m->region_params[i], sd->region_params[i]);
+            type_set_arg(imp.target_type, i, type_make(arena, sd->region_params[i], NULL, NULL));
+        }
+    }
+    bool is_hash = strcmp(tr_name, "Hash") == 0;
+    bool is_eq = strcmp(tr_name, "Eq") == 0;
+    strcpy(m->name, is_eq ? "eq" : (is_hash ? "hash" : "cmp"));
+    strncpy(m->origin_module, origin_mod, RAIN_IDENT_LEN_MAX - 1u);
+    if (gen_base != NULL) { strncpy(m->gen_base, gen_base, RAIN_IDENT_LEN_MAX - 1u); }
+    m->is_pub = true;
+    m->is_derived = true;
+    strncpy(m->derived_trait, tr_name, RAIN_IDENT_LEN_MAX - 1u);
+    strncpy(m->derived_target, ty_name, RAIN_IDENT_LEN_MAX - 1u);
+    m->param_count = is_hash ? 1u : 2u;
+    m->params = (ParamDef *)arena_alloc(arena, sizeof(ParamDef) * (size_t)m->param_count);
+    for (uint32_t p = 0u; p < m->param_count; p++) {
+        m->params[p].name[0] = (char)('a' + (int)p);
+        m->params[p].mode = MODE_READ;
+        m->params[p].type_ref = imp.target_type;
+        m->params[p].line = line;
+    }
+    m->ret_type = type_make(arena, is_eq ? "Bool" : "Int", NULL, NULL);
+    m->line = line;
+    return imp;
+}
+
+static bool derived_struct_fields_ok(RainArena *arena, const Program *prog, const StructDef *sd,
+                                     const char *tr_name, bool strict, DiagList *dl) {
+    bool ok = true;
+    for (uint32_t f = 0u; f < sd->field_count; f++) {
+        const TypeRef *wt = derive_widened_type(arena, sd->fields[f].type_ref);
+        if (!type_implements_trait(prog, tr_name, wt)) {
+            if (strict) {
+                char msg[220];
+                snprintf(msg, sizeof(msg),
+                         "cannot derive '%s' for '%s': field '%s' of type '%s' lacks '%s'",
+                         tr_name, sd->name, sd->fields[f].name, wt->name, tr_name);
+                diag_add(dl, "R315", sd->line, 1u, msg,
+                         "derive or implement the trait on every field type");
+            }
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+static bool derived_enum_fields_ok(RainArena *arena, const Program *prog, const EnumDef *ed,
+                                   const char *tr_name, bool strict, DiagList *dl) {
+    bool ok = true;
+    for (uint32_t v = 0u; v < ed->variant_count; v++) {
+        for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+            const TypeRef *wt = derive_widened_type(arena, ed->variants[v].fields[f]);
+            if (!type_implements_trait(prog, tr_name, wt)) {
+                if (strict) {
+                    char msg[220];
+                    snprintf(msg, sizeof(msg),
+                             "cannot derive '%s' for '%s': variant '%s' payload '%s' lacks '%s'",
+                             tr_name, ed->name, ed->variants[v].name, wt->name, tr_name);
+                    diag_add(dl, "R315", ed->line, 1u, msg,
+                             "derive or implement the trait on every variant payload type");
+                }
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+void synthesize_derived_for_struct(RainArena *arena, Program *prog, const StructDef *sd,
+                                   bool strict_fields, DiagList *dl) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    assert(sd != NULL);
+    if (sd->derive_count == 0u || sd->type_param_count > 0u) { return; }
+    if (!strict_fields && sd->gen_base[0] == '\0') { return; }
+    TypeRef self_ty = {"", NULL, NULL, {NULL}, 0u};
+    strncpy(self_ty.name, sd->name, RAIN_IDENT_LEN_MAX - 1u);
+    for (uint32_t d = 0u; d < sd->derive_count; d++) {
+        const char *tr = sd->derives[d];
+        if (!is_builtin_trait_name(tr)) { continue; }
+        if (!strict_fields && find_impl_def(prog, tr, &self_ty) != NULL) { continue; }
+        if (!derived_struct_fields_ok(arena, prog, sd, tr, strict_fields, dl)) { continue; }
+        if (prog->impl_count >= RAIN_IMPL_COUNT_MAX) {
+            diag_add(dl, "R003", sd->line, 1u, "too many impls after derive", "split module");
+            return;
+        }
+        const char *om = strict_fields ? sd->origin_module : prog->module_name;
+        const char *gb = strict_fields ? "" : sd->gen_base;
+        ImplDef imp = make_derived_impl_def(arena, tr, sd->name, om, gb, sd->line, sd);
+        uint32_t idx = prog->impl_count++;
+        prog->impls[idx] = imp;
+        if (!strict_fields) { validate_one_impl(arena, prog, idx, dl); }
+    }
+}
+
+void synthesize_derived_for_enum(RainArena *arena, Program *prog, const EnumDef *ed,
+                                 bool strict_fields, DiagList *dl) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    assert(ed != NULL);
+    if (ed->derive_count == 0u || ed->type_param_count > 0u) { return; }
+    if (!strict_fields && ed->gen_base[0] == '\0') { return; }
+    TypeRef self_ty = {"", NULL, NULL, {NULL}, 0u};
+    strncpy(self_ty.name, ed->name, RAIN_IDENT_LEN_MAX - 1u);
+    for (uint32_t d = 0u; d < ed->derive_count; d++) {
+        const char *tr = ed->derives[d];
+        if (!is_builtin_trait_name(tr)) { continue; }
+        if (!strict_fields && find_impl_def(prog, tr, &self_ty) != NULL) { continue; }
+        if (!derived_enum_fields_ok(arena, prog, ed, tr, strict_fields, dl)) { continue; }
+        if (prog->impl_count >= RAIN_IMPL_COUNT_MAX) {
+            diag_add(dl, "R003", ed->line, 1u, "too many impls after derive", "split module");
+            return;
+        }
+        const char *om = strict_fields ? ed->origin_module : prog->module_name;
+        const char *gb = strict_fields ? "" : ed->gen_base;
+        ImplDef imp = make_derived_impl_def(arena, tr, ed->name, om, gb, ed->line, NULL);
+        uint32_t idx = prog->impl_count++;
+        prog->impls[idx] = imp;
+        if (!strict_fields) { validate_one_impl(arena, prog, idx, dl); }
+    }
+}
+
+void synthesize_derived_impls(RainArena *arena, Program *prog, DiagList *dl) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    assert(dl != NULL);
+    for (uint32_t i = 0u; i < prog->struct_count; i++) {
+        const StructDef *sd = &prog->structs[i];
+        if (sd->type_param_count > 0u || sd->derive_count == 0u) { continue; }
+        for (uint32_t d = 0u; d < sd->derive_count; d++) {
+            if (!is_builtin_trait_name(sd->derives[d])) { continue; }
+            if (prog->impl_count >= RAIN_IMPL_COUNT_MAX) {
+                diag_add(dl, "R003", sd->line, 1u, "too many impls after derive", "split module");
+                return;
+            }
+            prog->impls[prog->impl_count++] = make_derived_impl_def(
+                arena, sd->derives[d], sd->name, sd->origin_module, "", sd->line, sd);
+        }
+    }
+    for (uint32_t i = 0u; i < prog->enum_count; i++) {
+        const EnumDef *ed = &prog->enums[i];
+        if (ed->type_param_count > 0u || ed->derive_count == 0u) { continue; }
+        if (strcmp(ed->origin_module, prog->module_name) != 0) { continue; }
+        for (uint32_t d = 0u; d < ed->derive_count; d++) {
+            if (!is_builtin_trait_name(ed->derives[d])) { continue; }
+            if (prog->impl_count >= RAIN_IMPL_COUNT_MAX) {
+                diag_add(dl, "R003", ed->line, 1u, "too many impls after derive", "split module");
+                return;
+            }
+            prog->impls[prog->impl_count++] = make_derived_impl_def(
+                arena, ed->derives[d], ed->name, ed->origin_module, "", ed->line, NULL);
+        }
+    }
+}
+
+void validate_concrete_derive_fields(RainArena *arena, const Program *prog, DiagList *dl) {
+    for (uint32_t i = 0u; i < prog->struct_count; i++) {
+        const StructDef *sd = &prog->structs[i];
+        if (sd->gen_base[0] != '\0' || sd->derive_count == 0u) { continue; }
+        if (strcmp(sd->origin_module, prog->module_name) != 0) { continue; }
+        for (uint32_t d = 0u; d < sd->derive_count; d++) {
+            if (is_builtin_trait_name(sd->derives[d])) {
+                (void)derived_struct_fields_ok(arena, prog, sd, sd->derives[d], true, dl);
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < prog->enum_count; i++) {
+        const EnumDef *ed = &prog->enums[i];
+        if (ed->gen_base[0] != '\0' || ed->derive_count == 0u) { continue; }
+        if (strcmp(ed->origin_module, prog->module_name) != 0) { continue; }
+        for (uint32_t d = 0u; d < ed->derive_count; d++) {
+            if (is_builtin_trait_name(ed->derives[d])) {
+                (void)derived_enum_fields_ok(arena, prog, ed, ed->derives[d], true, dl);
+            }
+        }
+    }
+}
+
 void seed_and_validate_traits(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
     validate_user_traits(prog, dl);
+    validate_all_derives_syntax(prog, dl);
     seed_builtin_traits(arena, prog, dl);
+    synthesize_derived_impls(arena, prog, dl);
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         const StructDef *sd = &prog->structs[i];
         check_decl_trait_bounds(prog, sd->type_bounds, sd->type_bound_count,

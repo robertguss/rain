@@ -1,0 +1,646 @@
+module Json
+
+import std.Utf8
+
+pub enum JsonVal {
+    JNull,
+    JBool(Bool),
+    JNum(Float64),
+    JStr(Bytes),
+    JArr(Int, Int),
+    JObj(Int, Int)
+}
+
+pub struct JsonEntry {
+    key: Bytes,
+    val_idx: Int
+}
+
+pub linear struct JsonDoc {
+    nodes: List(JsonVal),
+    arr_items: List(Int),
+    obj_entries: List(JsonEntry),
+    root: Int
+}
+
+pub fn free_doc(doc: take JsonDoc) -> Unit {
+    let JsonDoc { nodes: ns, arr_items: ai, obj_entries: oe, root: _ } = doc
+    list_free(take oe)
+    list_free(take ai)
+    list_free(take ns)
+}
+
+pub fn root_idx(doc: read JsonDoc) -> Int {
+    return doc.root
+}
+
+pub fn get_node(doc: read JsonDoc, idx: Int) -> Result(JsonVal, Int) {
+    return list_get(read doc.nodes, idx)
+}
+
+pub fn arr_len(doc: read JsonDoc, arr_idx: Int) -> Result(Int, Int) {
+    let v = try list_get(read doc.nodes, arr_idx)
+    match v {
+        JsonVal.JArr(_, cnt) => {
+            return ok(cnt)
+        }
+        _ => {
+            return err(1)
+        }
+    }
+}
+
+pub fn arr_get(doc: read JsonDoc, arr_idx: Int, pos: Int) -> Result(Int, Int) {
+    let v = try list_get(read doc.nodes, arr_idx)
+    match v {
+        JsonVal.JArr(start, cnt) => {
+            if pos < 0 or pos >= cnt {
+                return err(1)
+            }
+            return list_get(read doc.arr_items, start +% pos)
+        }
+        _ => {
+            return err(1)
+        }
+    }
+}
+
+pub fn obj_get(doc: read JsonDoc, obj_idx: Int, key: read Bytes) -> Result(Int, Int) {
+    let v = try list_get(read doc.nodes, obj_idx)
+    match v {
+        JsonVal.JObj(start, cnt) => {
+            for k in 0 .. cnt {
+                let ent = try list_get(read doc.obj_entries, start +% k)
+                if bytes_eq(read ent.key, read key) {
+                    return ok(ent.val_idx)
+                }
+            }
+            return err(2)
+        }
+        _ => {
+            return err(1)
+        }
+    }
+}
+
+fn is_ws(c: Int) -> Bool {
+    return c == 32 or c == 9 or c == 10 or c == 13
+}
+
+fn skip_ws[r](s: Slice(r), pos: inout Int) -> Unit {
+    let n = slice_len(s)
+    while pos >= 0 and pos < n {
+        if not is_ws(s[pos]) {
+            break
+        }
+        pos = pos +% 1
+    }
+}
+
+fn hex_val(c: Int) -> Int {
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    if c >= 65 and c <= 70 {
+        return c - 55
+    }
+    if c >= 97 and c <= 102 {
+        return c - 87
+    }
+    return -1
+}
+
+fn parse_hex4[r](s: Slice(r), pos: inout Int) -> Result(Int, Int) {
+    let n = slice_len(s)
+    if pos < 0 or pos +% 4 > n {
+        return err(10)
+    }
+    var acc = 0
+    for k in 0 .. 4 {
+        let idx = pos +% k
+        if idx < 0 or idx >= n {
+            return err(10)
+        }
+        let d = hex_val(s[idx])
+        if d < 0 {
+            return err(10)
+        }
+        acc = (acc << 4) | d
+    }
+    pos = pos +% 4
+    return ok(acc)
+}
+
+fn append_utf8_cp(b: inout ByteBuf, cp: Int) -> Result(Unit, Int) {
+    if cp < 128 {
+        return buf_push_byte(inout b, cp)
+    }
+    if cp < 2048 {
+        try buf_push_byte(inout b, 192 | (cp >> 6))
+        return buf_push_byte(inout b, 128 | (cp & 63))
+    }
+    if cp < 65536 {
+        try buf_push_byte(inout b, 224 | (cp >> 12))
+        try buf_push_byte(inout b, 128 | ((cp >> 6) & 63))
+        return buf_push_byte(inout b, 128 | (cp & 63))
+    }
+    try buf_push_byte(inout b, 240 | (cp >> 18))
+    try buf_push_byte(inout b, 128 | ((cp >> 12) & 63))
+    try buf_push_byte(inout b, 128 | ((cp >> 6) & 63))
+    return buf_push_byte(inout b, 128 | (cp & 63))
+}
+
+fn parse_string[r](s: Slice(r), pos: inout Int) -> Result(Bytes, Int) {
+    let n = slice_len(s)
+    if pos < 0 or pos >= n or s[pos] != 34 {
+        return err(11)
+    }
+    pos = pos +% 1
+    with var out = try buf_new(32) {
+        while pos >= 0 and pos < n {
+            let c = s[pos]
+            pos = pos +% 1
+            if c == 34 {
+                let sl = try buf_slice(read out, 0, buf_len(read out))
+                if not Utf8.is_valid(sl) {
+                    return err(17)
+                }
+                return bytes_from_slice(sl)
+            }
+            if c < 32 {
+                return err(12)
+            }
+            if c != 92 {
+                try buf_push_byte(inout out, c)
+                continue
+            }
+            if pos < 0 or pos >= n {
+                return err(13)
+            }
+            let esc = s[pos]
+            pos = pos +% 1
+            if esc == 34 or esc == 92 or esc == 47 {
+                try buf_push_byte(inout out, esc)
+            } else if esc == 98 {
+                try buf_push_byte(inout out, 8)
+            } else if esc == 102 {
+                try buf_push_byte(inout out, 12)
+            } else if esc == 110 {
+                try buf_push_byte(inout out, 10)
+            } else if esc == 114 {
+                try buf_push_byte(inout out, 13)
+            } else if esc == 116 {
+                try buf_push_byte(inout out, 9)
+            } else if esc == 117 {
+                var cp = try parse_hex4(s, inout pos)
+                if cp >= 55296 and cp <= 56319 {
+                    if pos +% 2 > n or pos < 0 or pos >= n {
+                        return err(14)
+                    }
+                    let p1 = pos +% 1
+                    if p1 < 0 or p1 >= n or s[pos] != 92 or s[p1] != 117 {
+                        return err(14)
+                    }
+                    pos = pos +% 2
+                    let lo = try parse_hex4(s, inout pos)
+                    if lo < 56320 or lo > 57343 {
+                        return err(14)
+                    }
+                    cp = 65536 +% (((cp - 55296) << 10) | (lo - 56320))
+                } else if cp >= 56320 and cp <= 57343 {
+                    return err(14)
+                }
+                try append_utf8_cp(inout out, cp)
+            } else {
+                return err(15)
+            }
+        }
+        return err(16)
+    } close buf_free(take out)
+}
+
+fn parse_number[r](s: Slice(r), pos: inout Int) -> Result(Float64, Int) {
+    let n = slice_len(s)
+    let start = pos
+    if pos >= 0 and pos < n and s[pos] == 45 {
+        pos = pos +% 1
+    }
+    if pos < 0 or pos >= n {
+        return err(20)
+    }
+    if s[pos] == 48 {
+        pos = pos +% 1
+    } else if s[pos] >= 49 and s[pos] <= 57 {
+        while pos >= 0 and pos < n {
+            if s[pos] < 48 or s[pos] > 57 {
+                break
+            }
+            pos = pos +% 1
+        }
+    } else {
+        return err(20)
+    }
+    if pos >= 0 and pos < n and s[pos] == 46 {
+        pos = pos +% 1
+        let d0 = pos
+        while pos >= 0 and pos < n {
+            if s[pos] < 48 or s[pos] > 57 {
+                break
+            }
+            pos = pos +% 1
+        }
+        if pos == d0 {
+            return err(21)
+        }
+    }
+    if pos >= 0 and pos < n and (s[pos] == 101 or s[pos] == 69) {
+        pos = pos +% 1
+        if pos >= 0 and pos < n and (s[pos] == 43 or s[pos] == 45) {
+            pos = pos +% 1
+        }
+        let e0 = pos
+        while pos >= 0 and pos < n {
+            if s[pos] < 48 or s[pos] > 57 {
+                break
+            }
+            pos = pos +% 1
+        }
+        if pos == e0 {
+            return err(22)
+        }
+    }
+    if start < 0 or pos < start or pos > n {
+        return err(23)
+    }
+    return slice_parse_float(s[start .. pos])
+}
+
+fn match_lit[r](s: Slice(r), pos: inout Int, lit: Slice(static)) -> Bool {
+    let n = slice_len(s)
+    let m = slice_len(lit)
+    if pos < 0 or pos +% m > n {
+        return false
+    }
+    let end = pos +% m
+    if end < pos or end > n {
+        return false
+    }
+    if slice_eq(s[pos .. end], lit) {
+        pos = end
+        return true
+    }
+    return false
+}
+
+fn parse_val[r](s: Slice(r), pos: inout Int, nodes: inout List(JsonVal), arr_items: inout List(Int), obj_entries: inout List(JsonEntry), depth: Int) -> Result(Int, Int) {
+    if depth > 64 {
+        return err(30)
+    }
+    skip_ws(s, inout pos)
+    let n = slice_len(s)
+    if pos < 0 or pos >= n {
+        return err(31)
+    }
+    let c = s[pos]
+    if c == 110 {
+        if not match_lit(s, inout pos, str_slice("null")) {
+            return err(32)
+        }
+        return list_push(inout nodes, JsonVal.JNull())
+    }
+    if c == 116 {
+        if not match_lit(s, inout pos, str_slice("true")) {
+            return err(32)
+        }
+        return list_push(inout nodes, JsonVal.JBool(true))
+    }
+    if c == 102 {
+        if not match_lit(s, inout pos, str_slice("false")) {
+            return err(32)
+        }
+        return list_push(inout nodes, JsonVal.JBool(false))
+    }
+    if c == 34 {
+        let str_v = try parse_string(s, inout pos)
+        return list_push(inout nodes, JsonVal.JStr(str_v))
+    }
+    if c == 91 {
+        pos = pos +% 1
+        skip_ws(s, inout pos)
+        with var elems = try list_new(Int, 8) {
+            if pos >= 0 and pos < n and s[pos] == 93 {
+                pos = pos +% 1
+            } else {
+                while true {
+                    let elem_idx = try parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, depth +% 1)
+                    _ = try list_push(inout elems, elem_idx)
+                    skip_ws(s, inout pos)
+                    if pos < 0 or pos >= n {
+                        return err(33)
+                    }
+                    if s[pos] == 44 {
+                        pos = pos +% 1
+                        continue
+                    }
+                    if s[pos] == 93 {
+                        pos = pos +% 1
+                        break
+                    }
+                    return err(33)
+                }
+            }
+            let start = list_len(read arr_items)
+            let cnt = list_len(read elems)
+            for item in read elems {
+                _ = try list_push(inout arr_items, item)
+            }
+            return list_push(inout nodes, JsonVal.JArr(start, cnt))
+        } close list_free(take elems)
+    }
+    if c == 123 {
+        pos = pos +% 1
+        skip_ws(s, inout pos)
+        with var ents = try list_new(JsonEntry, 8) {
+            if pos >= 0 and pos < n and s[pos] == 125 {
+                pos = pos +% 1
+            } else {
+                while true {
+                    skip_ws(s, inout pos)
+                    let k = try parse_string(s, inout pos)
+                    skip_ws(s, inout pos)
+                    if pos < 0 or pos >= n or s[pos] != 58 {
+                        return err(34)
+                    }
+                    pos = pos +% 1
+                    let v_idx = try parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, depth +% 1)
+                    _ = try list_push(inout ents, JsonEntry { key: k, val_idx: v_idx })
+                    skip_ws(s, inout pos)
+                    if pos < 0 or pos >= n {
+                        return err(35)
+                    }
+                    if s[pos] == 44 {
+                        pos = pos +% 1
+                        continue
+                    }
+                    if s[pos] == 125 {
+                        pos = pos +% 1
+                        break
+                    }
+                    return err(35)
+                }
+            }
+            let start = list_len(read obj_entries)
+            let cnt = list_len(read ents)
+            for k in 0 .. cnt {
+                let ent = try list_get(read ents, k)
+                _ = try list_push(inout obj_entries, ent)
+            }
+            return list_push(inout nodes, JsonVal.JObj(start, cnt))
+        } close list_free(take ents)
+    }
+    let fv = try parse_number(s, inout pos)
+    return list_push(inout nodes, JsonVal.JNum(fv))
+}
+
+pub fn parse[r](s: Slice(r)) -> Result(JsonDoc, Int) {
+    var nodes = try list_new(JsonVal, 16)
+    match list_new(Int, 16) {
+        err(e) => {
+            list_free(take nodes)
+            return err(e)
+        }
+        ok(arr0) => {
+            var arr_items = arr0
+            match list_new(JsonEntry, 16) {
+                err(e) => {
+                    list_free(take arr_items)
+                    list_free(take nodes)
+                    return err(e)
+                }
+                ok(obj0) => {
+                    var obj_entries = obj0
+                    var pos = 0
+                    match parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, 0) {
+                        ok(root) => {
+                            skip_ws(s, inout pos)
+                            if pos != slice_len(s) {
+                                list_free(take obj_entries)
+                                list_free(take arr_items)
+                                list_free(take nodes)
+                                return err(36)
+                            }
+                            return ok(JsonDoc { nodes: nodes, arr_items: arr_items, obj_entries: obj_entries, root: root })
+                        }
+                        err(e) => {
+                            list_free(take obj_entries)
+                            list_free(take arr_items)
+                            list_free(take nodes)
+                            return err(e)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn hex_nib(v: Int) -> Int {
+    let n = v & 15
+    if n < 10 {
+        return 48 +% n
+    }
+    return 87 +% n
+}
+
+fn encode_string(s: read Bytes, out: inout ByteBuf) -> Result(Unit, Int) {
+    try buf_push_byte(inout out, 34)
+    for c in read s {
+        if c == 34 {
+            try buf_append_slice(inout out, str_slice("\\\""))
+        } else if c == 92 {
+            try buf_append_slice(inout out, str_slice("\\\\"))
+        } else if c == 8 {
+            try buf_append_slice(inout out, str_slice("\\b"))
+        } else if c == 12 {
+            try buf_append_slice(inout out, str_slice("\\f"))
+        } else if c == 10 {
+            try buf_append_slice(inout out, str_slice("\\n"))
+        } else if c == 13 {
+            try buf_append_slice(inout out, str_slice("\\r"))
+        } else if c == 9 {
+            try buf_append_slice(inout out, str_slice("\\t"))
+        } else if c < 32 {
+            try buf_append_slice(inout out, str_slice("\\u00"))
+            try buf_push_byte(inout out, hex_nib(c >> 4))
+            try buf_push_byte(inout out, hex_nib(c & 15))
+        } else {
+            try buf_push_byte(inout out, c)
+        }
+    }
+    return buf_push_byte(inout out, 34)
+}
+
+fn encode_node(doc: read JsonDoc, idx: Int, out: inout ByteBuf, depth: Int) -> Result(Unit, Int) {
+    if depth > 64 {
+        return err(40)
+    }
+    let v = try list_get(read doc.nodes, idx)
+    match v {
+        JsonVal.JNull => {
+            return buf_append_slice(inout out, str_slice("null"))
+        }
+        JsonVal.JBool(b) => {
+            if b {
+                return buf_append_slice(inout out, str_slice("true"))
+            }
+            return buf_append_slice(inout out, str_slice("false"))
+        }
+        JsonVal.JNum(f) => {
+            if not float_is_finite(f) {
+                return buf_append_slice(inout out, str_slice("null"))
+            }
+            return buf_append_float(inout out, f)
+        }
+        JsonVal.JStr(st) => {
+            return encode_string(read st, inout out)
+        }
+        JsonVal.JArr(start, cnt) => {
+            try buf_push_byte(inout out, 91)
+            for k in 0 .. cnt {
+                if k > 0 {
+                    try buf_push_byte(inout out, 44)
+                }
+                let ci = try list_get(read doc.arr_items, start +% k)
+                try encode_node(read doc, ci, inout out, depth +% 1)
+            }
+            return buf_push_byte(inout out, 93)
+        }
+        JsonVal.JObj(start, cnt) => {
+            try buf_push_byte(inout out, 123)
+            for k in 0 .. cnt {
+                if k > 0 {
+                    try buf_push_byte(inout out, 44)
+                }
+                let ent = try list_get(read doc.obj_entries, start +% k)
+                try encode_string(read ent.key, inout out)
+                try buf_push_byte(inout out, 58)
+                try encode_node(read doc, ent.val_idx, inout out, depth +% 1)
+            }
+            return buf_push_byte(inout out, 125)
+        }
+    }
+}
+
+pub fn encode(doc: read JsonDoc, out: inout ByteBuf) -> Result(Unit, Int) {
+    return encode_node(read doc, doc.root, inout out, 0)
+}
+
+test "std json checks raw UTF-8 in strings and object keys" {
+    with var raw = try buf_new(32) {
+        for kind in 0 .. 2 {
+            buf_clear(inout raw)
+            if kind == 1 {
+                try buf_push_byte(inout raw, 123)
+            }
+            try buf_push_byte(inout raw, 34)
+            try buf_push_byte(inout raw, 128)
+            try buf_push_byte(inout raw, 34)
+            if kind == 1 {
+                try buf_append_slice(inout raw, str_slice(":0}"))
+            }
+            match parse(try buf_slice(read raw, 0, buf_len(read raw))) {
+                ok(doc) => {
+                    free_doc(take doc)
+                    return err(100)
+                }
+                err(e) => {
+                    expect_eq(e, 17)
+                }
+            }
+        }
+        buf_clear(inout raw)
+        try buf_push_byte(inout raw, 34)
+        try buf_push_byte(inout raw, 195)
+        try buf_push_byte(inout raw, 169)
+        try buf_append_slice(inout raw, str_slice("\\u20AC\""))
+        with doc = try parse(try buf_slice(read raw, 0, buf_len(read raw))) {
+            match try get_node(read doc, root_idx(read doc)) {
+                JsonVal.JStr(s) => {
+                    expect_eq(bytes_len(read s), 5)
+                }
+                _ => {
+                    return err(101)
+                }
+            }
+        } close free_doc(take doc)
+    } close buf_free(take raw)
+}
+
+test "std json rfc8259 parse encode and rejects" {
+    let raw = "{\"host\":\"node-01-long-sso-string-escape\\n\\t\\u0041\\uD83D\\uDE00\",\"ok\":true,\"nil\":null,\"vals\":[1.5,-2.25,{\"k\":\"v\"}]}"
+    let raw_sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    with var doc = try parse(raw_sl) {
+        let r = root_idx(read doc)
+        let host_i = try obj_get(read doc, r, "host")
+        match try get_node(read doc, host_i) {
+            JsonVal.JStr(hs) => {
+                expect(bytes_len(read hs) > 30)
+            }
+            _ => {
+                return err(1)
+            }
+        }
+        let vals_i = try obj_get(read doc, r, "vals")
+        expect_eq(try arr_len(read doc, vals_i), 3)
+        let v0_i = try arr_get(read doc, vals_i, 0)
+        match try get_node(read doc, v0_i) {
+            JsonVal.JNum(fv) => {
+                expect(fv == 1.5)
+            }
+            _ => {
+                return err(2)
+            }
+        }
+        with var out = try buf_new(128) {
+            try encode(read doc, inout out)
+            let enc_sl = try buf_slice(read out, 0, buf_len(read out))
+            with var doc2 = try parse(enc_sl) {
+                let r2 = root_idx(read doc2)
+                let ok_i = try obj_get(read doc2, r2, "ok")
+                match try get_node(read doc2, ok_i) {
+                    JsonVal.JBool(b) => {
+                        expect(b)
+                    }
+                    _ => {
+                        return err(3)
+                    }
+                }
+            } close free_doc(take doc2)
+        } close buf_free(take out)
+    } close free_doc(take doc)
+    match parse(str_slice("[1, 2,]")) {
+        ok(d) => {
+            free_doc(take d)
+            return err(4)
+        }
+        err(_) => {
+        }
+    }
+    match parse(str_slice("123 trailing")) {
+        ok(d) => {
+            free_doc(take d)
+            return err(5)
+        }
+        err(_) => {
+        }
+    }
+    match parse(str_slice("01")) {
+        ok(d) => {
+            free_doc(take d)
+            return err(6)
+        }
+        err(_) => {
+        }
+    }
+    return ok(())
+}

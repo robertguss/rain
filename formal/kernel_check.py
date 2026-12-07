@@ -63,6 +63,9 @@ LOCKED_THEOREMS = [
     "RainCore.luf_path_compression_preserves_affine_diff",
     "RainCore.robin_hood_backshift_preserves_lookup",
     "RainCore.atomic_rename_preserves_durable_snapshot",
+    "RainCore.sso_move_drop_zero_leak",
+    "RainCore.loop_break_preserves_lifo_cleanup",
+    "RainCore.float_total_order_sound",
 ]
 
 MOD_PFX = r"(?:(?:private|protected|noncomputable|partial|opaque)\s+)*"
@@ -232,6 +235,24 @@ def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
         print("FAIL [TamperTest] definition mutation was NOT caught")
         return 1
     print("PASS [TamperTest] core definition mutation caught by SHA-256 definition lock")
+
+    sso_mutations = [
+        ("SsoBytes.overwrite", "store := (dst.drop s).2", "store := s"),
+        ("SsoAssignment.unwind", "a.dst.ownedLocs ++ a.src.ownedLocs", "a.src.ownedLocs"),
+    ]
+    for name, old, new in sso_mutations:
+        if source.count(old) != 1:
+            print(f"FAIL [TamperTest] missing or ambiguous mutation site in {name}")
+            return 1
+        errors = audit_source(source.replace(old, new), baseline)
+        drift = f"definition drift on 'def:{name}'"
+        if not any(e.startswith(drift) for e in errors):
+            print(f"FAIL [TamperTest] missing baseline lock on {name}")
+            return 1
+        if not any(e.startswith("lean kernel failed") for e in errors):
+            print(f"FAIL [TamperTest] proof still accepted leaking {name}")
+            return 1
+        print(f"PASS [TamperTest] proof and definition lock rejected leaking {name}")
 
     tampered_not = source + '\nnotation "spoof_sig" => True\n'
     if not audit_source(tampered_not, baseline):

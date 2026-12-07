@@ -1,0 +1,160 @@
+module Utf8
+
+pub value struct Utf8Step {
+    rune: Int,
+    next_offset: Int
+}
+
+pub fn next_rune[r](s: Slice(r), offset: Int) -> Result(Utf8Step, Int) {
+    let n = slice_len(s)
+    if offset < 0 or offset >= n {
+        return err(1)
+    }
+    let b0 = s[offset]
+    if b0 < 128 {
+        return ok(Utf8Step { rune: b0, next_offset: offset +% 1 })
+    }
+    if b0 >= 194 and b0 <= 223 {
+        let i1 = offset +% 1
+        if i1 >= n or i1 < 0 {
+            return err(2)
+        }
+        let b1 = s[i1]
+        if b1 < 128 or b1 > 191 {
+            return err(3)
+        }
+        let cp = ((b0 & 31) << 6) | (b1 & 63)
+        return ok(Utf8Step { rune: cp, next_offset: offset +% 2 })
+    }
+    if b0 >= 224 and b0 <= 239 {
+        let i1 = offset +% 1
+        let i2 = offset +% 2
+        if i1 < 0 or i1 >= n or i2 < 0 or i2 >= n {
+            return err(2)
+        }
+        let b1 = s[i1]
+        let b2 = s[i2]
+        if b2 < 128 or b2 > 191 {
+            return err(3)
+        }
+        if b0 == 224 {
+            if b1 < 160 or b1 > 191 {
+                return err(4)
+            }
+        } else if b0 == 237 {
+            if b1 < 128 or b1 > 159 {
+                return err(5)
+            }
+        } else {
+            if b1 < 128 or b1 > 191 {
+                return err(3)
+            }
+        }
+        let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+        return ok(Utf8Step { rune: cp, next_offset: offset +% 3 })
+    }
+    if b0 >= 240 and b0 <= 244 {
+        let i1 = offset +% 1
+        let i2 = offset +% 2
+        let i3 = offset +% 3
+        if i1 < 0 or i1 >= n or i2 < 0 or i2 >= n or i3 < 0 or i3 >= n {
+            return err(2)
+        }
+        let b1 = s[i1]
+        let b2 = s[i2]
+        let b3 = s[i3]
+        if b2 < 128 or b2 > 191 or b3 < 128 or b3 > 191 {
+            return err(3)
+        }
+        if b0 == 240 {
+            if b1 < 144 or b1 > 191 {
+                return err(4)
+            }
+        } else if b0 == 244 {
+            if b1 < 128 or b1 > 143 {
+                return err(6)
+            }
+        } else {
+            if b1 < 128 or b1 > 191 {
+                return err(3)
+            }
+        }
+        let cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+        return ok(Utf8Step { rune: cp, next_offset: offset +% 4 })
+    }
+    return err(7)
+}
+
+pub fn count[r](s: Slice(r)) -> Result(Int, Int) {
+    let n = slice_len(s)
+    var off = 0
+    var cnt = 0
+    while off < n {
+        let step = try next_rune(s, off)
+        off = step.next_offset
+        cnt = cnt +% 1
+    }
+    return ok(cnt)
+}
+
+pub fn is_valid[r](s: Slice(r)) -> Bool {
+    match count(s) {
+        ok(_) => {
+            return true
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+test "std utf8 rfc3629 validation and decoding" {
+    expect(is_valid(str_slice("")))
+    expect_eq(try count(str_slice("")), 0)
+    expect(is_valid(str_slice("hello world")))
+    expect_eq(try count(str_slice("hello world")), 11)
+    with var b = try buf_new(32) {
+        try buf_push_byte(inout b, 65)
+        try buf_push_byte(inout b, 195)
+        try buf_push_byte(inout b, 169)
+        try buf_push_byte(inout b, 226)
+        try buf_push_byte(inout b, 130)
+        try buf_push_byte(inout b, 172)
+        try buf_push_byte(inout b, 240)
+        try buf_push_byte(inout b, 159)
+        try buf_push_byte(inout b, 152)
+        try buf_push_byte(inout b, 128)
+        let sl = try buf_slice(read b, 0, buf_len(read b))
+        expect(is_valid(sl))
+        expect_eq(try count(sl), 4)
+        let s0 = try next_rune(sl, 0)
+        expect_eq(s0.rune, 65)
+        let s1 = try next_rune(sl, s0.next_offset)
+        expect_eq(s1.rune, 233)
+        let s2 = try next_rune(sl, s1.next_offset)
+        expect_eq(s2.rune, 8364)
+        let s3 = try next_rune(sl, s2.next_offset)
+        expect_eq(s3.rune, 128512)
+        expect_eq(s3.next_offset, 10)
+        buf_clear(inout b)
+        try buf_push_byte(inout b, 192)
+        try buf_push_byte(inout b, 175)
+        expect(not is_valid(try buf_slice(read b, 0, buf_len(read b))))
+        buf_clear(inout b)
+        try buf_push_byte(inout b, 237)
+        try buf_push_byte(inout b, 160)
+        try buf_push_byte(inout b, 128)
+        expect(not is_valid(try buf_slice(read b, 0, buf_len(read b))))
+        buf_clear(inout b)
+        try buf_push_byte(inout b, 244)
+        try buf_push_byte(inout b, 144)
+        try buf_push_byte(inout b, 128)
+        try buf_push_byte(inout b, 128)
+        expect(not is_valid(try buf_slice(read b, 0, buf_len(read b))))
+        buf_clear(inout b)
+        try buf_push_byte(inout b, 226)
+        try buf_push_byte(inout b, 130)
+        expect(not is_valid(try buf_slice(read b, 0, buf_len(read b))))
+    } close buf_free(take b)
+    return ok(())
+}

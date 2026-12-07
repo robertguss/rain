@@ -1,0 +1,472 @@
+module Crypto
+
+const MASK32: Int = 4294967295
+
+fn rotr32(x: Int, n: Int) -> Int {
+    let u = x & MASK32
+    let r = u >> n
+    let l = (u << (32 -% n)) & MASK32
+    return r | l
+}
+
+fn sha256_k(i: Int) -> Int {
+    if i < 16 {
+        if i == 0 {
+            return 1116352408
+        }
+        if i == 1 {
+            return 1899447441
+        }
+        if i == 2 {
+            return 3049323471
+        }
+        if i == 3 {
+            return 3921009573
+        }
+        if i == 4 {
+            return 961987163
+        }
+        if i == 5 {
+            return 1508970993
+        }
+        if i == 6 {
+            return 2453635748
+        }
+        if i == 7 {
+            return 2870763221
+        }
+        if i == 8 {
+            return 3624381080
+        }
+        if i == 9 {
+            return 310598401
+        }
+        if i == 10 {
+            return 607225278
+        }
+        if i == 11 {
+            return 1426881987
+        }
+        if i == 12 {
+            return 1925078388
+        }
+        if i == 13 {
+            return 2162078206
+        }
+        if i == 14 {
+            return 2614888103
+        }
+        return 3248222580
+    }
+    if i < 32 {
+        if i == 16 {
+            return 3835390401
+        }
+        if i == 17 {
+            return 4022224774
+        }
+        if i == 18 {
+            return 264347078
+        }
+        if i == 19 {
+            return 604807628
+        }
+        if i == 20 {
+            return 770255983
+        }
+        if i == 21 {
+            return 1249150122
+        }
+        if i == 22 {
+            return 1555081692
+        }
+        if i == 23 {
+            return 1996064986
+        }
+        if i == 24 {
+            return 2554220882
+        }
+        if i == 25 {
+            return 2821834349
+        }
+        if i == 26 {
+            return 2952996808
+        }
+        if i == 27 {
+            return 3210313671
+        }
+        if i == 28 {
+            return 3336571891
+        }
+        if i == 29 {
+            return 3584528711
+        }
+        if i == 30 {
+            return 113926993
+        }
+        return 338241895
+    }
+    if i < 48 {
+        if i == 32 {
+            return 666307205
+        }
+        if i == 33 {
+            return 773529912
+        }
+        if i == 34 {
+            return 1294757372
+        }
+        if i == 35 {
+            return 1396182291
+        }
+        if i == 36 {
+            return 1695183700
+        }
+        if i == 37 {
+            return 1986661051
+        }
+        if i == 38 {
+            return 2177026350
+        }
+        if i == 39 {
+            return 2456956037
+        }
+        if i == 40 {
+            return 2730485921
+        }
+        if i == 41 {
+            return 2820302411
+        }
+        if i == 42 {
+            return 3259730800
+        }
+        if i == 43 {
+            return 3345764771
+        }
+        if i == 44 {
+            return 3516065817
+        }
+        if i == 45 {
+            return 3600352804
+        }
+        if i == 46 {
+            return 4094571909
+        }
+        return 275423344
+    }
+    if i == 48 {
+        return 430227734
+    }
+    if i == 49 {
+        return 506948616
+    }
+    if i == 50 {
+        return 659060556
+    }
+    if i == 51 {
+        return 883997877
+    }
+    if i == 52 {
+        return 958139571
+    }
+    if i == 53 {
+        return 1322822218
+    }
+    if i == 54 {
+        return 1537002063
+    }
+    if i == 55 {
+        return 1747873779
+    }
+    if i == 56 {
+        return 1955562222
+    }
+    if i == 57 {
+        return 2024104815
+    }
+    if i == 58 {
+        return 2227730452
+    }
+    if i == 59 {
+        return 2361852424
+    }
+    if i == 60 {
+        return 2428436474
+    }
+    if i == 61 {
+        return 2756734187
+    }
+    if i == 62 {
+        return 3204031479
+    }
+    return 3329325298
+}
+
+value struct Sha256State {
+    h0: Int,
+    h1: Int,
+    h2: Int,
+    h3: Int,
+    h4: Int,
+    h5: Int,
+    h6: Int,
+    h7: Int
+}
+
+fn sha256_init() -> Sha256State {
+    return Sha256State { h0: 1779033703, h1: 3144134277, h2: 1013904242, h3: 2773480762, h4: 1359893119, h5: 2600822924, h6: 528734635, h7: 1541459225 }
+}
+
+fn sha256_compress[r](st: Sha256State, blk: Slice(r), off: Int, w: inout List(Int)) -> Sha256State {
+    let blen = slice_len(blk)
+    let wlen = list_len(read w)
+    if wlen < 64 {
+        return st
+    }
+    for i in 0 .. 16 {
+        let p0 = off +% (i *% 4)
+        let p1 = p0 +% 1
+        let p2 = p0 +% 2
+        let p3 = p0 +% 3
+        var word = 0
+        if p0 >= 0 and p0 < blen and p1 >= 0 and p1 < blen and p2 >= 0 and p2 < blen and p3 >= 0 and p3 < blen {
+            let b0 = blk[p0]
+            let b1 = blk[p1]
+            let b2 = blk[p2]
+            let b3 = blk[p3]
+            word = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & MASK32
+        }
+        w[i] = word
+    }
+    for i in 16 .. 64 {
+        let j15 = i - 15
+        let j2 = i - 2
+        let j16 = i - 16
+        let j7 = i - 7
+        let w15 = w[j15]
+        let w2 = w[j2]
+        let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ ((w15 & MASK32) >> 3)
+        let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ ((w2 & MASK32) >> 10)
+        w[i] = (w[j16] +% s0 +% w[j7] +% s1) & MASK32
+    }
+    var a = st.h0
+    var b = st.h1
+    var c = st.h2
+    var d = st.h3
+    var e = st.h4
+    var f = st.h5
+    var g = st.h6
+    var h = st.h7
+    for i in 0 .. 64 {
+        let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+        let ch = (e & f) ^ (((~e) & MASK32) & g)
+        let wi = w[i]
+        let t1 = (h +% s1 +% ch +% sha256_k(i) +% wi) & MASK32
+        let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = (s0 +% maj) & MASK32
+        h = g
+        g = f
+        f = e
+        e = (d +% t1) & MASK32
+        d = c
+        c = b
+        b = a
+        a = (t1 +% t2) & MASK32
+    }
+    return Sha256State { h0: (st.h0 +% a) & MASK32, h1: (st.h1 +% b) & MASK32, h2: (st.h2 +% c) & MASK32, h3: (st.h3 +% d) & MASK32, h4: (st.h4 +% e) & MASK32, h5: (st.h5 +% f) & MASK32, h6: (st.h6 +% g) & MASK32, h7: (st.h7 +% h) & MASK32 }
+}
+
+fn push_u32_be(out: inout ByteBuf, v: Int) -> Result(Unit, Int) {
+    try buf_push_byte(inout out, (v >> 24) & 255)
+    try buf_push_byte(inout out, (v >> 16) & 255)
+    try buf_push_byte(inout out, (v >> 8) & 255)
+    try buf_push_byte(inout out, v & 255)
+    return ok(())
+}
+
+fn sha256_prefixed[rp, r](prefix: Slice(rp), s: Slice(r)) -> Result(Bytes, Int) {
+    let n = slice_len(s)
+    let plen = slice_len(prefix)
+    if plen != 0 and plen != 64 {
+        return err(1)
+    }
+    let bit_len = (n +% plen) *% 8
+    with var w = try list_new(Int, 64) {
+        for i in 0 .. 64 {
+            _ = i
+            _ = try list_push(inout w, 0)
+        }
+        var st = sha256_init()
+        if plen == 64 {
+            st = sha256_compress(st, prefix, 0, inout w)
+        }
+        let split = n -% (n & 63)
+        var off = 0
+        while off < split {
+            st = sha256_compress(st, s, off, inout w)
+            off = off +% 64
+        }
+        with var tail = try buf_new(128) {
+            if split < 0 or split > n {
+                return err(1)
+            }
+            try buf_append_slice(inout tail, s[split .. n])
+            try buf_push_byte(inout tail, 128)
+            while (buf_len(read tail) & 63) != 56 {
+                try buf_push_byte(inout tail, 0)
+            }
+            try push_u32_be(inout tail, (bit_len >> 32) & MASK32)
+            try push_u32_be(inout tail, bit_len & MASK32)
+            let padded = try buf_slice(read tail, 0, buf_len(read tail))
+            st = sha256_compress(st, padded, 0, inout w)
+            if slice_len(padded) == 128 {
+                st = sha256_compress(st, padded, 64, inout w)
+            }
+        } close buf_free(take tail)
+        with var dig = try buf_new(32) {
+            try push_u32_be(inout dig, st.h0)
+            try push_u32_be(inout dig, st.h1)
+            try push_u32_be(inout dig, st.h2)
+            try push_u32_be(inout dig, st.h3)
+            try push_u32_be(inout dig, st.h4)
+            try push_u32_be(inout dig, st.h5)
+            try push_u32_be(inout dig, st.h6)
+            try push_u32_be(inout dig, st.h7)
+            let sl = try buf_slice(read dig, 0, 32)
+            return bytes_from_slice(sl)
+        } close buf_free(take dig)
+    } close list_free(take w)
+}
+
+pub fn sha256[r](s: Slice(r)) -> Result(Bytes, Int) {
+    return sha256_prefixed(str_slice(""), s)
+}
+
+fn hex_nibble(v: Int) -> Int {
+    let n = v & 15
+    if n < 10 {
+        return 48 +% n
+    }
+    return 87 +% n
+}
+
+pub fn hex_encode[r](s: Slice(r)) -> Result(Bytes, Int) {
+    let n = slice_len(s)
+    if n == 0 {
+        return ok("")
+    }
+    if n > 8388608 {
+        return err(1)
+    }
+    with var out = try buf_new(n *% 2) {
+        for ch in s {
+            try buf_push_byte(inout out, hex_nibble(ch >> 4))
+            try buf_push_byte(inout out, hex_nibble(ch & 15))
+        }
+        let sl = try buf_slice(read out, 0, buf_len(read out))
+        return bytes_from_slice(sl)
+    } close buf_free(take out)
+}
+
+pub fn sha256_hex[r](s: Slice(r)) -> Result(Bytes, Int) {
+    let raw = try sha256(s)
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    return hex_encode(sl)
+}
+
+pub fn hmac_sha256[rk, rm](key: Slice(rk), msg: Slice(rm)) -> Result(Bytes, Int) {
+    with var kblock = try buf_new(64) {
+        if slice_len(key) > 64 {
+            let hk = try sha256(key)
+            try buf_append_bytes(inout kblock, read hk)
+        } else {
+            try buf_append_slice(inout kblock, key)
+        }
+        while buf_len(read kblock) < 64 {
+            try buf_push_byte(inout kblock, 0)
+        }
+        with var inner = try buf_new(64) {
+            for i in 0 .. 64 {
+                var kb = 0
+                if i < buf_len(read kblock) {
+                    kb = kblock[i]
+                }
+                try buf_push_byte(inout inner, kb ^ 54)
+            }
+            let in_sl = try buf_slice(read inner, 0, buf_len(read inner))
+            let in_hash = try sha256_prefixed(in_sl, msg)
+            with var outer = try buf_new(96) {
+                for i in 0 .. 64 {
+                    var kb = 0
+                    if i < buf_len(read kblock) {
+                        kb = kblock[i]
+                    }
+                    try buf_push_byte(inout outer, kb ^ 92)
+                }
+                try buf_append_bytes(inout outer, read in_hash)
+                let out_sl = try buf_slice(read outer, 0, buf_len(read outer))
+                return sha256(out_sl)
+            } close buf_free(take outer)
+        } close buf_free(take inner)
+    } close buf_free(take kblock)
+}
+
+pub fn hmac_sha256_hex[rk, rm](key: Slice(rk), msg: Slice(rm)) -> Result(Bytes, Int) {
+    let raw = try hmac_sha256(key, msg)
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    return hex_encode(sl)
+}
+
+pub fn ct_eq[r1, r2](a: Slice(r1), b: Slice(r2)) -> Bool {
+    let na = slice_len(a)
+    let nb = slice_len(b)
+    var diff = na ^ nb
+    let lim = if_min(na, nb)
+    for i in 0 .. lim {
+        if i < na and i < nb {
+            diff = diff | (a[i] ^ b[i])
+        }
+    }
+    return diff == 0
+}
+
+fn if_min(a: Int, b: Int) -> Int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+test "std crypto nist sha256 and rfc4231 hmac vectors" {
+    let h_empty = try sha256_hex(str_slice(""))
+    expect(bytes_eq(read h_empty, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+    let h_abc = try sha256_hex(str_slice("abc"))
+    expect(bytes_eq(read h_abc, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    let h_448 = try sha256_hex(str_slice("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+    expect(bytes_eq(read h_448, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))
+    with var k1 = try buf_new(20) {
+        for i in 0 .. 20 {
+            _ = i
+            try buf_push_byte(inout k1, 11)
+        }
+        let k1s = try buf_slice(read k1, 0, 20)
+        let m1 = try hmac_sha256_hex(k1s, str_slice("Hi There"))
+        expect(bytes_eq(read m1, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"))
+    } close buf_free(take k1)
+    let m2 = try hmac_sha256_hex(str_slice("Jefe"), str_slice("what do ya want for nothing?"))
+    expect(bytes_eq(read m2, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+    with var kl = try buf_new(131) {
+        for i in 0 .. 131 {
+            _ = i
+            try buf_push_byte(inout kl, 170)
+        }
+        let kls = try buf_slice(read kl, 0, 131)
+        let m6 = try hmac_sha256_hex(kls, str_slice("Test Using Larger Than Block-Size Key - Hash Key First"))
+        expect(bytes_eq(read m6, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"))
+    } close buf_free(take kl)
+    expect(ct_eq(str_slice("secret-tag-123"), str_slice("secret-tag-123")))
+    expect(not ct_eq(str_slice("secret-tag-123"), str_slice("secret-tag-124")))
+    expect(not ct_eq(str_slice("short"), str_slice("longer")))
+    return ok(())
+}
