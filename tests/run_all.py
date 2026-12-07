@@ -5973,7 +5973,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1–10 (RAIN v0.6) CHECKS PASSED")
+    print("\nALL RAIN VERIFICATION CHECKS PASSED")
     return 0
 
 

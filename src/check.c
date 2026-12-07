@@ -459,7 +459,8 @@ static TypeRef *check_expr_var(Checker *ck, Expr *e, Env *env, uint32_t effs,
         char msg[160];
         snprintf(msg, sizeof(msg), "use of moved value '%s' (moved at line %u)",
                  bind->name, bind->moved_line);
-        diag_add(ck->dl, "R206", e->line, e->col, msg, "pass with 'read'/'inout' instead");
+        diag_add(ck->dl, "R206", e->line, e->col, msg,
+                 "use a live binding or borrow the value before transferring ownership");
     }
     check_var_access_barriers(ck, bind, expect_mode, e->line, e->col);
     if (expect_mode == MODE_TAKE) { closure_check_take_outer(ck, env, bind, e->line, e->col); }
@@ -1670,6 +1671,26 @@ static void check_user_call_arg(Checker *ck, const FnDef *fn, const ParamDef *pd
     }
 }
 
+static void check_call_effects(Checker *ck, const Expr *e, const FnDef *fn, uint32_t effs) {
+    uint32_t missing = fn->effects & ~effs;
+    if (missing == 0u) { return; }
+    char names[96] = "";
+    size_t used = 0u;
+    for (const RainEffect *effect = RAIN_EFFECTS; effect->name != NULL; effect++) {
+        if ((missing & effect->bit) == 0u) { continue; }
+        int n = snprintf(names + used, sizeof(names) - used, "%s%s",
+                         used ? ", " : "", effect->name);
+        if (n < 0 || (size_t)n >= sizeof(names) - used) { break; }
+        used += (size_t)n;
+    }
+    char msg[180];
+    snprintf(msg, sizeof(msg), "call '%s' requires unhandled effects %s", fn->name, names);
+    const char *hint = missing == EFF_FFI ? "add 'with Ffi' or use 'handle Ffi with AuditedFfi'" :
+                       missing == EFF_PANIC ? "add 'with Panic' or use 'isolate { ... }'" :
+                       "add the required effects to 'with' or provide lexical handlers";
+    diag_add(ck->dl, "R501", e->line, e->col, msg, hint);
+}
+
 TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRef *ret_ty,
                          uint32_t effs, const VarBind *callee) {
     if (ck->when_depth > 0u && fn->uses_cown_sync) {
@@ -1689,11 +1710,7 @@ TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRe
     if ((fn->effects & EFF_PANIC) != 0u) {
         check_unmanaged_linear_for_panic(ck, env, e->line);
     }
-    if ((fn->effects & ~effs) != 0u) {
-        char msg[160];
-        snprintf(msg, sizeof(msg), "call '%s' requires unhandled effect(s)", fn->name);
-        diag_add(ck->dl, "R501", e->line, e->col, msg, "add 'with ...' or wrap in 'handle'");
-    }
+    check_call_effects(ck, e, fn, effs);
     if (e->u.call.arg_count != fn->param_count) {
         diag_add(ck->dl, "R309", e->line, e->col, "argument count mismatch",
                  "match callee parameter count");

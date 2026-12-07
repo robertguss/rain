@@ -1,0 +1,6 @@
+version = 1
+
+[[package]]
+name = "tls_kit"
+source = "path:../tls_kit"
+sha256 = "2cbcfe01e00c9515a9f065f919760e392c85f2fc4b38ee20e8060a3cdec0d446"

@@ -1,0 +1,867 @@
+module EdgeProxy
+
+import std.Base64
+import std.Crypto
+import std.Http
+import std.Log
+import std.Path
+import std.Sort
+import std.Url
+import tls_kit.Tls
+
+const MAX_CONNECTIONS: Int = 1200
+const MAX_UPSTREAM: Int = 32
+const MAX_HEADERS: Int = 8192
+const MAX_BODY: Int = 65536
+const MAX_REQUEST: Int = 73728
+const MAX_RESPONSE: Int = 1048576
+const MAX_LATENCIES: Int = 2048
+const CLIENT_TIMEOUT: Int = 15000
+const TRAFFIC_WINDOW_MS: Int = 60000
+
+struct Config {
+    host: Bytes,
+    port: Int,
+    token: Bytes,
+    limit: Int,
+    window: Int
+}
+
+value struct Stats {
+    started: Int,
+    finished: Int,
+    peak: Int,
+    serving: Int,
+    denied: Int,
+    limited: Int,
+    bad: Int,
+    forwarded: Int,
+    window_start: Int,
+    window_count: Int,
+}
+
+value struct Summary {
+    started: Int,
+    finished: Int,
+    peak: Int,
+    denied: Int,
+    limited: Int,
+    bad: Int,
+    forwarded: Int,
+    p50: Int,
+    p99: Int
+}
+
+struct Message {
+    code: Int,
+    method: Bytes,
+    target: Bytes,
+    body: Bytes
+}
+
+fn empty_stats() -> Stats {
+    return Stats { started: 0, finished: 0, peak: 0, serving: 0, denied: 0, limited: 0, bad: 0, forwarded: 0, window_start: 0, window_count: 0 }
+}
+
+fn note_connection(stats: Cown(Stats)) -> Int {
+    let id = when (inout stats) {
+        if stats.started -% stats.finished >= MAX_CONNECTIONS {
+            yield 0
+        }
+        stats.started +%= 1
+        let active = stats.started -% stats.finished
+        if active > stats.peak {
+            stats.peak = active
+        }
+        yield stats.started
+    }
+    return id
+}
+
+fn rate_allows(stats: Cown(Stats), now: Int, limit: Int, window: Int) -> Bool {
+    let accepted = when (inout stats) {
+        if now >= stats.window_start and now -% stats.window_start >= window {
+            stats.window_start = now
+            stats.window_count = 0
+        }
+        if stats.window_count >= limit {
+            yield false
+        }
+        stats.window_count +%= 1
+        yield true
+    }
+    return accepted
+}
+
+fn finish(stats: Cown(Stats), latency: Cown(List(Int)), id: Int, status: Int, elapsed: Int) -> Unit with Clock, Stdio {
+    let reading = elapsed
+    when (inout latency) {
+        if list_len(read latency) < MAX_LATENCIES {
+            _ = list_push(inout latency, reading)
+        }
+    }
+    var label = "request-failed"
+    if status == 401 {
+        label = "unauthorized"
+    } else if status == 429 {
+        label = "rate-limited"
+    } else if status == 400 or status == 405 or status == 413 {
+        label = "invalid-request"
+    } else if status >= 200 and status < 400 {
+        label = "forwarded"
+    }
+    _ = Log.emit_stdio("info", read label, id, elapsed)
+    when (inout stats) {
+        stats.finished +%= 1
+        if status == 401 {
+            stats.denied +%= 1
+        } else if status == 429 {
+            stats.limited +%= 1
+        } else if status == 400 or status == 405 or status == 413 {
+            stats.bad +%= 1
+        } else if status >= 200 and status < 400 {
+            stats.forwarded +%= 1
+        }
+    }
+}
+
+fn failure(code: Int) -> Message {
+    return Message { code: code, method: "", target: "", body: "" }
+}
+
+fn slice_sub[r](s: Slice(r), lo: Int, hi: Int) -> Slice(r) {
+    if lo >= 0 and lo <= hi and hi <= slice_len(s) {
+        return s[lo .. hi]
+    }
+    return s[0 .. 0]
+}
+
+fn bearer_name[r](key: Slice(r)) -> Bool {
+    if slice_len(key) != 13 {
+        return false
+    }
+    let name = str_slice("authorization")
+    for i in 0 .. 13 {
+        let ch = unwrap_or(slice_byte_at(key, i), 0)
+        var lower = ch
+        if ch >= 65 and ch <= 90 {
+            lower = ch +% 32
+        }
+        if lower != unwrap_or(slice_byte_at(name, i), 0) {
+            return false
+        }
+    }
+    return true
+}
+
+fn single_bearer_header[r](headers: Slice(r)) -> Bool {
+    var start = 0
+    var count = 0
+    let n = slice_len(headers)
+    for i in 0 .. n {
+        if unwrap_or(slice_byte_at(headers, i), 0) == 10 {
+            let hit = slice_find_byte(headers, start, 58)
+            if is_ok(hit) {
+                let col = unwrap_or(hit, 0)
+                if col < i and bearer_name(slice_sub(headers, start, col)) {
+                    count +%= 1
+                }
+            }
+            start = i +% 1
+        }
+    }
+    return count == 1
+}
+
+fn credentials[r](headers: Slice(r), token: read Bytes) -> Result(Bool, Int) {
+    if not single_bearer_header(headers) {
+        return ok(false)
+    }
+    let auth = try Http.header_get(headers, str_slice("Authorization"))
+    let n = slice_len(auth)
+    if n < 8 or n > 179 or not slice_eq(slice_sub(auth, 0, 7), str_slice("Bearer ")) {
+        return ok(false)
+    }
+    with var decoded = try buf_new(128) {
+        match Base64.decode(slice_sub(auth, 7, n), inout decoded) {
+            ok(size) => {
+                let candidate = try buf_slice(read decoded, 0, size)
+                let secret = try bytes_slice(read token, 0, bytes_len(read token))
+                return ok(Crypto.ct_eq(candidate, secret))
+            }
+            err(e) => {
+                if e == 2 {
+                    return err(e)
+                }
+                return ok(false)
+            }
+        }
+    } close buf_free(take decoded)
+}
+
+fn bounded_header[r](raw: Slice(r)) -> Bool {
+    if slice_len(raw) < MAX_HEADERS {
+        return true
+    }
+    for i in 3 .. MAX_HEADERS {
+        if slice_eq(slice_sub(raw, i -% 3, i +% 1), str_slice("\r\n\r\n")) {
+            return true
+        }
+    }
+    return false
+}
+
+fn decode_request[r](raw: Slice(r), cfg: read Config) -> Result(Message, Int) {
+    if not bounded_header(raw) {
+        return err(413)
+    }
+    let request = try Http.parse_request(raw)
+    if request.is_chunked or request.content_length > MAX_BODY or request.body_offset > MAX_HEADERS {
+        return err(413)
+    }
+    if request.total_len != slice_len(raw) {
+        return err(400)
+    }
+    if not slice_eq(request.method, str_slice("GET")) and not slice_eq(request.method, str_slice("POST")) {
+        return err(405)
+    }
+    let url = try Url.parse(request.target)
+    if slice_len(url.scheme) != 0 or slice_len(url.host) != 0 or slice_len(url.fragment) != 0 or
+    unwrap_or(slice_byte_at(url.path, 0), 0) != 47 or is_ok(slice_find_byte(request.target, 0, 35)) {
+        return err(400)
+    }
+    if not try credentials(request.headers_block, read cfg.token) {
+        return err(401)
+    }
+    let method = try bytes_from_slice(request.method)
+    let target = try bytes_from_slice(request.target)
+    let body = try bytes_from_slice(slice_sub(raw, request.body_offset, request.total_len))
+    return ok(Message { code: 200, method: method, target: target, body: body })
+}
+
+fn inspect_request(raw: read ByteBuf, cfg: read Config) -> Message {
+    match buf_slice(read raw, 0, buf_len(read raw)) {
+        ok(sl) => {
+            let checked = isolate {
+                match decode_request(sl, read cfg) {
+                    ok(request) => {
+                        yield request
+                    }
+                    err(code) => {
+                        yield failure(code)
+                    }
+                }
+            }
+            return unwrap_or(checked, failure(400))
+        }
+        err(code) => {
+            return failure(code)
+        }
+    }
+}
+
+fn read_request[T](stream: inout T, receive: fn(inout T, inout ByteBuf, Int) -> Result(Int, Int), cfg: read Config) -> Result(Message, Int) with Clock {
+    let start = clock_now_ms()
+    with var input = try buf_new(1024) {
+        for attempt in 0 .. 48 {
+            let room = MAX_REQUEST -% buf_len(read input)
+            if room <= 0 {
+                return ok(failure(413))
+            }
+            if not sim_is_active() and clock_now_ms() -% start >= CLIENT_TIMEOUT {
+                return ok(failure(400))
+            }
+            var wanted = room
+            if wanted > 4096 {
+                wanted = 4096
+            }
+            let got = try receive(inout stream, inout input, wanted)
+            if got == 0 {
+                if buf_len(read input) == 0 {
+                    return err(1)
+                }
+                return ok(failure(400))
+            }
+            let req = inspect_request(read input, read cfg)
+            if req.code != 0 {
+                return ok(req)
+            }
+        }
+        return ok(failure(413))
+    } close buf_free(take input)
+}
+
+fn write_failure(status: Int, response: inout ByteBuf) -> Result(Unit, Int) {
+    if status == 401 {
+        return buf_append_bytes(inout response, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    if status == 405 {
+        return buf_append_bytes(inout response, "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, POST\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    if status == 429 {
+        return buf_append_bytes(inout response, "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    return Http.write_response(inout response, status, "text/plain", "", false)
+}
+
+fn upstream(request: read Message, cfg: read Config, stats: Cown(Stats), body: inout ByteBuf) -> Result(Int, Int) with Net {
+    when (inout stats) {
+        if stats.serving >= MAX_UPSTREAM {
+            retry
+        }
+        stats.serving +%= 1
+    }
+    var status = 502
+    match Http.request(read cfg.host, cfg.port, read request.method, read request.target, read request.body, inout body) {
+        ok(code) => {
+            status = code
+        }
+        err(_) => {
+        }
+    }
+    when (inout stats) {
+        stats.serving -%= 1
+    }
+    if buf_len(read body) > MAX_RESPONSE or status == 502 {
+        return err(502)
+    }
+    return ok(status)
+}
+
+fn answer(request: read Message, cfg: read Config, stats: Cown(Stats), response: inout ByteBuf) -> Result(Int, Int) with Net, Clock {
+    if request.code == 2 {
+        try write_failure(503, inout response)
+        return ok(503)
+    }
+    if request.code != 200 {
+        var rejected = request.code
+        if rejected != 401 and rejected != 405 and rejected != 413 {
+            rejected = 400
+        }
+        try write_failure(rejected, inout response)
+        return ok(rejected)
+    }
+    let now = clock_now_ms()
+    if not rate_allows(stats, now, cfg.limit, cfg.window) {
+        try write_failure(429, inout response)
+        return ok(429)
+    }
+    with var body = try buf_new(1024) {
+        match upstream(read request, read cfg, stats, inout body) {
+            ok(status) => {
+                try Http.write_response_buf(inout response, status, "application/octet-stream", read body, false)
+                return ok(status)
+            }
+            err(code) => {
+                try write_failure(code, inout response)
+                return ok(code)
+            }
+        }
+    } close buf_free(take body)
+}
+
+fn serve_one[T](stream: inout T, receive: fn(inout T, inout ByteBuf, Int) -> Result(Int, Int), send: fn(inout T, read ByteBuf) -> Result(Int, Int), cfg: read Config, stats: Cown(Stats)) -> Result(Int, Int) with Net, Clock {
+    let request = try read_request(inout stream, receive, read cfg)
+    with var response = try buf_new(256) {
+        let status = try answer(read request, read cfg, stats, inout response)
+        let written = try send(inout stream, read response)
+        if written != buf_len(read response) {
+            return err(1)
+        }
+        return ok(status)
+    } close buf_free(take response)
+}
+
+fn secure_worker(conn: take TlsConn, cfg: read Config, stats: Cown(Stats), latency: Cown(List(Int)), id: Int) -> Unit with Net, Ffi, Clock, Stdio {
+    let start = clock_now_ms()
+    var status = 0
+    with var socket = conn {
+        if is_ok(Tls.tls_handshake(inout socket)) {
+            status = unwrap_or(serve_one(inout socket, |s, b, n| { return Tls.tls_read_buf(inout s, inout b, n) }, |s, b| { return Tls.tls_write_buf(inout s, read b) }, read cfg, stats), 0)
+            if status != 0 {
+                _ = Tls.tls_shutdown(inout socket)
+            }
+        }
+    } close Tls.tls_close(take socket)
+    finish(stats, latency, id, status, clock_now_ms() -% start)
+}
+
+fn plain_worker(conn: take TcpStream, cfg: read Config, stats: Cown(Stats), latency: Cown(List(Int)), id: Int) -> Unit with Net, Clock, Stdio {
+    let start = clock_now_ms()
+    var status = 0
+    with var socket = conn {
+        status = unwrap_or(serve_one(inout socket, |s, b, n| { return tcp_recv_buf(read s, inout b, n) }, |s, b| { return tcp_send_buf(read s, read b) }, read cfg, stats), 0)
+    } close tcp_close_stream(take socket)
+    finish(stats, latency, id, status, clock_now_ms() -% start)
+}
+
+fn next_client(listener: read TcpListener) -> Result(TcpStream, Int) with Net, Signal {
+    while signal_poll() == 0 {
+        match tcp_accept_for(read listener, 50) {
+            ok(stream) => {
+                if signal_poll() != 0 {
+                    tcp_close_stream(take stream)
+                    return err(15)
+                }
+                if not is_ok(tcp_set_timeout(read stream, CLIENT_TIMEOUT)) {
+                    tcp_close_stream(take stream)
+                    continue
+                }
+                return ok(stream)
+            }
+            err(code) => {
+                if code != 12 and not (sim_is_active() and code == 11) {
+                    return err(code)
+                }
+            }
+        }
+    }
+    return err(15)
+}
+
+fn serve_secure(listener: read TcpListener, ctx: read TlsCtx, cfg: read Config, stats: Cown(Stats), latency: Cown(List(Int))) -> Result(Unit, Int) with Net, Ffi, Clock, Signal, Stdio {
+    scope {
+        while true {
+            match next_client(read listener) {
+                ok(stream) => {
+                    let id = note_connection(stats)
+                    if id == 0 {
+                        tcp_close_stream(take stream)
+                    } else {
+                        match Tls.tls_attach(read ctx, take stream) {
+                            ok(conn) => {
+                                spawn [take conn, cfg, stats, latency, id] {
+                                    secure_worker(take conn, read cfg, stats, latency, id)
+                                }
+                            }
+                            err(_) => {
+                                finish(stats, latency, id, 0, 0)
+                            }
+                        }
+                    }
+                }
+                err(code) => {
+                    if code != 15 {
+                        return err(code)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    return ok(())
+}
+
+fn serve_plain(listener: read TcpListener, cfg: read Config, stats: Cown(Stats), latency: Cown(List(Int))) -> Result(Unit, Int) with Net, Clock, Signal, Stdio {
+    scope {
+        while true {
+            match next_client(read listener) {
+                ok(conn) => {
+                    let id = note_connection(stats)
+                    if id == 0 {
+                        tcp_close_stream(take conn)
+                    } else {
+                        spawn [take conn, cfg, stats, latency, id] {
+                            plain_worker(take conn, read cfg, stats, latency, id)
+                        }
+                    }
+                }
+                err(code) => {
+                    if code != 15 {
+                        return err(code)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    return ok(())
+}
+
+fn summarize(stats: Cown(Stats), latency: Cown(List(Int))) -> Result(Summary, Int) {
+    let s = when (read stats) {
+        yield stats
+    }
+    if s.started != s.finished or s.serving != 0 {
+        return err(94)
+    }
+    let count = when (read latency) {
+        yield list_len(read latency)
+    }
+    var p50 = 0
+    var p99 = 0
+    if count > 0 {
+        with var measured = try list_new(Int, count) {
+            for i in 0 .. count {
+                let sample = when (read latency) {
+                    yield unwrap_or(list_get(read latency, i), 0)
+                }
+                _ = try list_push(inout measured, sample)
+            }
+            let direction = 1
+            Sort.sort_by(inout measured, |a, b| {
+                if a < b {
+                    return 0 -% direction
+                }
+                if a > b {
+                    return direction
+                }
+                return 0
+            })
+            p50 = try list_get(read measured, (try div_checked(count *% 50 +% 99, 100)) -% 1)
+            p99 = try list_get(read measured, (try div_checked(count *% 99 +% 99, 100)) -% 1)
+        } close list_free(take measured)
+    }
+    return ok(Summary { started: s.started, finished: s.finished, peak: s.peak, denied: s.denied, limited: s.limited, bad: s.bad, forwarded: s.forwarded, p50: p50, p99: p99 })
+}
+
+fn report(s: Summary) -> Result(Unit, Int) with Stdio {
+    var line = "{\"event\":\"drained\",\"started\":"
+    try bytes_append_int(inout line, s.started)
+    try bytes_append(inout line, ",\"finished\":")
+    try bytes_append_int(inout line, s.finished)
+    try bytes_append(inout line, ",\"peak\":")
+    try bytes_append_int(inout line, s.peak)
+    try bytes_append(inout line, ",\"denied\":")
+    try bytes_append_int(inout line, s.denied)
+    try bytes_append(inout line, ",\"limited\":")
+    try bytes_append_int(inout line, s.limited)
+    try bytes_append(inout line, ",\"bad\":")
+    try bytes_append_int(inout line, s.bad)
+    try bytes_append(inout line, ",\"forwarded\":")
+    try bytes_append_int(inout line, s.forwarded)
+    try bytes_append(inout line, ",\"p50_ms\":")
+    try bytes_append_int(inout line, s.p50)
+    try bytes_append(inout line, ",\"p99_ms\":")
+    try bytes_append_int(inout line, s.p99)
+    try bytes_append(inout line, "}")
+    if stdio_write(read line) != bytes_len(read line) {
+        return err(1)
+    }
+    return ok(())
+}
+
+fn env_int(name: read Bytes, fallback: Int, least: Int, most: Int) -> Result(Int, Int) with Env {
+    match env_get(read name) {
+        ok(raw) => {
+            let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+            let n = try slice_parse_int(sl)
+            if n < least or n > most {
+                return err(1)
+            }
+            return ok(n)
+        }
+        err(code) => {
+            if code == 1 {
+                return ok(fallback)
+            }
+            return err(code)
+        }
+    }
+}
+
+fn settings() -> Result(Config, Int) with Env {
+    let host = unwrap_or(env_get("RAIN_EDGE_UPSTREAM"), "127.0.0.1")
+    let port = try env_int("RAIN_EDGE_UPSTREAM_PORT", 0, 1, 65535)
+    let limit = try env_int("RAIN_EDGE_RATE", 10000, 1, 1000000)
+    let token = try env_get("RAIN_EDGE_TOKEN")
+    if port == 0 or bytes_len(read token) < 16 or bytes_len(read token) > 128 {
+        return err(1)
+    }
+    return ok(Config { host: host, port: port, token: token, limit: limit, window: TRAFFIC_WINDOW_MS })
+}
+
+fn run_native() -> Result(Unit, Int) with Net, Files, Ffi, Clock, Env, Signal, Stdio {
+    let cfg = try settings()
+    let address = unwrap_or(env_get("RAIN_EDGE_BIND"), "127.0.0.1")
+    let port = try env_int("RAIN_EDGE_PORT", 8443, 0, 65535)
+    let protocol = unwrap_or(env_get("RAIN_EDGE_PROTOCOL"), "https")
+    let tls = bytes_eq(read protocol, "https")
+    if not tls and not bytes_eq(read protocol, "http") {
+        return err(1)
+    }
+    try signal_listen(2)
+    try signal_listen(15)
+    with cown stats = empty_stats() {
+        with cown latency = try list_new(Int, MAX_LATENCIES) {
+            with listener = try tcp_listen_addr(read address, port) {
+                if tls {
+                    let cert_path = try env_get("RAIN_TLS_CERT")
+                    let key_path = try env_get("RAIN_TLS_KEY")
+                    let cert = try file_read(read cert_path)
+                    let key = try file_read(read key_path)
+                    with ctx = try Tls.tls_server_ctx(read cert, read key) {
+                        _ = try Log.emit_stdio("info", "listening-https", tcp_local_port(read listener), 0)
+                        try serve_secure(read listener, read ctx, read cfg, stats, latency)
+                    } close Tls.tls_close_ctx(take ctx)
+                } else {
+                    _ = try Log.emit_stdio("info", "listening-http", tcp_local_port(read listener), 0)
+                    try serve_plain(read listener, read cfg, stats, latency)
+                }
+            } close tcp_close_listener(take listener)
+            return report(try summarize(stats, latency))
+        } close list_free(take latency)
+    }
+}
+
+fn daemon() -> Result(Unit, Int) {
+    handle Net with IoUring {
+        handle Ffi with AuditedFfi {
+            handle Files with OsFiles {
+                handle Env with OsEnv {
+                    handle Clock with OsClock {
+                        handle Signal with OsSignal {
+                            handle Stdio with OsStdio {
+                                return run_native()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main() -> Int {
+    match daemon() {
+        ok(_) => {
+            return 0
+        }
+        err(code) => {
+            print_int(code)
+            return 1
+        }
+    }
+}
+
+fn fixture_reply(method: read Bytes, target: read Bytes, body: read ByteBuf, response: inout ByteBuf) -> Int {
+    if not bytes_eq(read method, "GET") or not bytes_eq(read target, "/api?view=rain") or
+    buf_len(read body) != 0 {
+        return 400
+    }
+    if not is_ok(buf_append_bytes(inout response, "rain-upstream")) {
+        return 503
+    }
+    return 200
+}
+
+fn fixture_upstream(listener: take TcpListener, done: Cown(Bool)) -> Unit with Net {
+    with server = listener {
+        while not cown_read(done) {
+            match tcp_accept_for(read server, 25) {
+                ok(conn) => {
+                    with client = conn {
+                        _ = tcp_set_timeout(read client, 2000)
+                        _ = Http.serve_conn(read client, 1, fixture_reply)
+                    } close tcp_close_stream(take client)
+                }
+                err(_) => {
+                }
+            }
+        }
+    } close tcp_close_listener(take server)
+}
+
+fn fixture_connect(port: Int) -> Result(TcpStream, Int) with Net {
+    for attempt in 0 .. 16 {
+        match tcp_connect_local(port) {
+            ok(conn) => {
+                if is_ok(tcp_set_timeout(read conn, 2000)) {
+                    return ok(conn)
+                }
+                tcp_close_stream(take conn)
+                return err(1)
+            }
+            err(code) => {
+                if code != 11 {
+                    return err(code)
+                }
+            }
+        }
+    }
+    return err(11)
+}
+
+fn fixture_exchange(port: Int, request: read Bytes) -> Result(Int, Int) with Net, Ffi {
+    with trust = try Tls.tls_client_ctx("") {
+        let tcp = try fixture_connect(port)
+        with var conn = try Tls.tls_connect(read trust, take tcp, "localhost") {
+            with var transmit = try buf_new(256) {
+                try buf_append_bytes(inout transmit, read request)
+                if try Tls.tls_write_buf(inout conn, read transmit) != buf_len(read transmit) {
+                    return err(1)
+                }
+            } close buf_free(take transmit)
+            with var receive = try buf_new(256) {
+                for attempt in 0 .. 16 {
+                    let got = try Tls.tls_read_buf(inout conn, inout receive, 256)
+                    let raw = try buf_slice(read receive, 0, buf_len(read receive))
+                    match Http.parse_response_for(raw, false, got == 0) {
+                        ok(message) => {
+                            if message.status == 200 {
+                                if not slice_eq(slice_sub(raw, message.body_offset, message.total_len), str_slice("rain-upstream")) {
+                                    return err(95)
+                                }
+                            }
+                            return ok(message.status)
+                        }
+                        err(code) => {
+                            if code != 0 {
+                                return err(95)
+                            }
+                            if got == 0 {
+                                return err(1)
+                            }
+                        }
+                    }
+                }
+            } close buf_free(take receive)
+        } close Tls.tls_close(take conn)
+    } close Tls.tls_close_ctx(take trust)
+    return err(12)
+}
+
+fn fixture_expect(port: Int, request: read Bytes, want: Int) -> Bool with Net, Ffi {
+    match fixture_exchange(port, read request) {
+        ok(code) => {
+            if code == want {
+                return true
+            }
+            if want == 200 and (code == 502 or code == 429) and (sim_fault_fired(11) or sim_fault_fired(2)) {
+                return true
+            }
+            return code == 503 and sim_fault_fired(2)
+        }
+        err(code) => {
+            if code == 2 or code == 11 {
+                return sim_fault_fired(code)
+            }
+            return (code == 1 or code == 12 or code == 90) and
+            (sim_fault_fired(2) or sim_fault_fired(11))
+        }
+    }
+}
+
+fn fixture_clients(port: Int, stats: Cown(Stats)) -> Bool with Net, Ffi {
+    let malformed = "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let missing = "GET /api?view=rain HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let allowed = "GET /api?view=rain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer cmFpbi10ZXN0LXRva2VuLTAxMjM0NQ==\r\n\r\n"
+    let bad = fixture_expect(port, read malformed, 400)
+    let unauthorized = fixture_expect(port, read missing, 401)
+    for attempt in 0 .. 24 {
+        if not fixture_expect(port, read allowed, 200) {
+            return false
+        }
+        let admitted = when (read stats) {
+            yield stats.window_count
+        }
+        if admitted == 1 {
+            return fixture_expect(port, read allowed, 429) and bad and unauthorized
+        }
+    }
+    return false
+}
+
+fn fixture_edge() -> Result(Summary, Int) with Net, Ffi, Clock, Signal, Stdio {
+    try signal_listen(15)
+    with ctx = try Tls.tls_server_ctx("", "") {
+        with listener = try tcp_listen(0) {
+            let port = tcp_local_port(read listener)
+            with cown stats = empty_stats() {
+                with cown latency = try list_new(Int, 16) {
+                    let done = cown_new(false)
+                    let backend = try tcp_listen(0)
+                    let backend_port = tcp_local_port(read backend)
+                    let cfg = Config { host: "127.0.0.1", port: backend_port, token: "rain-test-token-012345", limit: 1, window: 86400000 }
+                    var clients_ok = false
+                    scope {
+                        spawn [take backend, done] {
+                            fixture_upstream(take backend, done)
+                        }
+                        spawn [port, stats, done, var clients_ok] {
+                            clients_ok = fixture_clients(port, stats)
+                            when (inout done) {
+                                done = true
+                            }
+                            signal_mock_raise(15)
+                        }
+                        try serve_secure(read listener, read ctx, read cfg, stats, latency)
+                    }
+                    if not clients_ok {
+                        return err(95)
+                    }
+                    return summarize(stats, latency)
+                } close list_free(take latency)
+            }
+        } close tcp_close_listener(take listener)
+    } close Tls.tls_close_ctx(take ctx)
+}
+
+fn credential_store(path: read Bytes) -> Result(Unit, Int) with Files {
+    let content = "rain-test-token-012345"
+    if try file_write(read path, read content) != bytes_len(read content) {
+        return err(95)
+    }
+    try file_sync(read path)
+    sim_crash_recover()
+    let recovered = try file_read(read path)
+    if not bytes_eq(read recovered, read content) {
+        return err(95)
+    }
+    return ok(())
+}
+
+fn fixture_file() -> Result(Unit, Int) with Files {
+    let dir = try dir_temp()
+    match Path.join(read dir, "credential") {
+        ok(path) => {
+            let result = credential_store(read path)
+            _ = file_remove(read path)
+            _ = dir_remove(read dir)
+            return result
+        }
+        err(code) => {
+            _ = dir_remove(read dir)
+            return err(code)
+        }
+    }
+}
+
+test "edge proxy authorization, containment, forwarding, throttling and drain" {
+    if sim_is_active() {
+        handle Files with OsFiles {
+            match fixture_file() {
+                ok(_) => {
+                }
+                err(code) => {
+                    expect((code == 2 or code == 10) and sim_fault_fired(code))
+                }
+            }
+        }
+        handle Net with IoUring {
+            handle Ffi with AuditedFfi {
+                handle Clock with MockClock {
+                    handle Signal with MockSignal {
+                        handle Stdio with MockStdio {
+                            match fixture_edge() {
+                                ok(s) => {
+                                    expect_eq(s.started, s.finished)
+                                    expect(s.p99 >= s.p50)
+                                    if not sim_fault_fired(2) and not sim_fault_fired(11) {
+                                        expect_eq(s.forwarded, 1)
+                                        expect_eq(s.denied, 1)
+                                        expect_eq(s.bad, 1)
+                                        expect_eq(s.limited, 1)
+                                    }
+                                }
+                                err(code) => {
+                                    expect(code == 2 and sim_fault_fired(2))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

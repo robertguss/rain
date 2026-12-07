@@ -124,6 +124,13 @@ def main():
             assert checked.returncode != 0, checked.stdout
             reasons = {d["code"] for d in json.loads(checked.stdout)["diagnostics"]}
             assert code in reasons, checked.stdout
+        source.write_text("module Invalid\nfn poll() -> Int with Signal { return signal_poll() }\n"
+                          "fn bad() -> Int { return poll() }\n")
+        checked = run_cmd(cmd + ["check", "--json", str(source)], env)
+        assert checked.returncode != 0 and any(
+            d["code"] == "R501" and "Signal" in d["message"]
+            for d in json.loads(checked.stdout)["diagnostics"]
+        ), checked.stdout
         check_native(source, env)
     print("PASS [v0.7 Signal] native SIGINT/SIGTERM, full pipe, mock replay, and diagnostics")
 

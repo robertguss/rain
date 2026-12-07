@@ -1,0 +1,2 @@
+[dependencies]
+tls_kit = { path = "../tls_kit" }
