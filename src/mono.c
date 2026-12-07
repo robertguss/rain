@@ -862,7 +862,7 @@ static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) 
     if (strcmp(c, "cown_read") == 0 && e->u.call.arg_count == 1u && atys[0] != NULL) {
         return atys[0]->arg0;
     }
-    if (strcmp(c, "buf_new") == 0) {
+    if (strcmp(c, "buf_new") == 0 || strcmp(c, "file_read_buf") == 0) {
         return type_make(ctx->arena, "Result", type_make(ctx->arena, "ByteBuf", NULL, NULL), t_int);
     }
     if ((strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) &&

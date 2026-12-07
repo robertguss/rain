@@ -10,6 +10,7 @@ typedef struct {
     DiagList *dl;
     uint32_t depth;
     bool failed;
+    bool is_iface;
 } Parser;
 
 static Token peek(const Parser *p, uint32_t offset) {
@@ -659,7 +660,10 @@ static Stmt *parse_unpack_stmt(Parser *p, Stmt *st) {
 }
 
 static Stmt *parse_if_stmt(Parser *p, Stmt *st) {
-    (void)advance_tok(p);
+    Token if_tok = advance_tok(p);
+    if (!enter_depth(p, if_tok)) {
+        return st;
+    }
     st->kind = ST_IF;
     st->u.if_st.cond = parse_expr(p, false);
     st->u.if_st.then_stmts = parse_block(p, &st->u.if_st.then_count);
@@ -673,6 +677,7 @@ static Stmt *parse_if_stmt(Parser *p, Stmt *st) {
             st->u.if_st.else_stmts = parse_block(p, &st->u.if_st.else_count);
         }
     }
+    leave_depth(p);
     return st;
 }
 
@@ -956,7 +961,14 @@ static Expr *parse_lvalue(Parser *p) {
     lhs->line = base.line;
     lhs->col = base.col;
     copy_ident(lhs->u.var_name, base);
+    uint32_t chain = 0u;
     while (!p->failed) {
+        if (p->depth + chain + 1u >= RAIN_AST_DEPTH_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "lvalue access chain exceeds maximum AST depth", "split chained access");
+            p->failed = true;
+            break;
+        }
         if (match_tok(p, TK_DOT)) {
             Token ft = expect_tok(p, TK_LOWER, "field name");
             Expr *node = (Expr *)arena_alloc(p->arena, sizeof(Expr));
@@ -966,6 +978,7 @@ static Expr *parse_lvalue(Parser *p) {
             node->u.field.base = lhs;
             copy_ident(node->u.field.field_name, ft);
             lhs = node;
+            chain += 1u;
         } else if (peek(p, 0u).kind == TK_LBRACKET) {
             Token lb = advance_tok(p);
             Expr *idx = parse_expr(p, true);
@@ -977,6 +990,7 @@ static Expr *parse_lvalue(Parser *p) {
             node->u.index_expr.base = lhs;
             node->u.index_expr.index = idx;
             lhs = node;
+            chain += 1u;
         } else {
             break;
         }
@@ -1429,8 +1443,8 @@ static FnDef parse_fn_sig_core(Parser *p, bool is_pub, const char *mod_name, boo
     return fd;
 }
 
-static FnDef parse_fn_decl(Parser *p, bool is_pub, const char *mod_name) {
-    FnDef fd = parse_fn_sig_core(p, is_pub, mod_name, true);
+static FnDef parse_fn_decl_mode(Parser *p, bool is_pub, const char *mod_name, bool allow_extern) {
+    FnDef fd = parse_fn_sig_core(p, is_pub, mod_name, allow_extern);
     if (!fd.is_extern) {
         fd.body = parse_block(p, &fd.body_count);
         if (p->pos > 0u) {
@@ -1439,6 +1453,10 @@ static FnDef parse_fn_decl(Parser *p, bool is_pub, const char *mod_name) {
         }
     }
     return fd;
+}
+
+static FnDef parse_fn_decl(Parser *p, bool is_pub, const char *mod_name) {
+    return parse_fn_decl_mode(p, is_pub, mod_name, true);
 }
 
 static TraitDef parse_trait_decl(Parser *p, bool is_pub, const char *mod_name) {
@@ -1495,7 +1513,7 @@ static ImplDef parse_impl_decl(Parser *p, const char *mod_name) {
             p->failed = true;
             break;
         }
-        buf[cnt++] = parse_fn_decl(p, true, mod_name);
+        buf[cnt++] = parse_fn_decl_mode(p, true, mod_name, p->is_iface);
     }
     (void)expect_tok(p, TK_RBRACE, "'}'");
     if (cnt == 0u && !p->failed) {
@@ -1706,12 +1724,13 @@ static void parse_decls(Parser *p, Program *prog) {
     arena_release_top(p->arena, &sc);
 }
 
-Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_count, DiagList *dl) {
+static Program *parse_tokens_impl(RainArena *arena, const Token *tokens, uint32_t token_count,
+                                  DiagList *dl, bool is_iface) {
     assert(arena != NULL);
     assert(tokens != NULL);
     assert(token_count >= 1u);
     assert(dl != NULL);
-    Parser p = {arena, tokens, token_count, 0u, dl, 0u, false};
+    Parser p = {arena, tokens, token_count, 0u, dl, 0u, false, is_iface};
     Program *prog = (Program *)arena_alloc(arena, sizeof(Program));
     if (match_tok(&p, TK_MODULE)) {
         copy_ident(prog->module_name, expect_tok(&p, TK_UPPER, "module name"));
@@ -1734,6 +1753,15 @@ Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_coun
     parse_decls(&p, prog);
     assert(p.depth == 0u);
     return prog;
+}
+
+Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_count, DiagList *dl) {
+    return parse_tokens_impl(arena, tokens, token_count, dl, false);
+}
+
+Program *parse_tokens_iface(RainArena *arena, const Token *tokens, uint32_t token_count,
+                            DiagList *dl) {
+    return parse_tokens_impl(arena, tokens, token_count, dl, true);
 }
 
 static void merge_imported_enums_consts(RainArena *arena, Program *prog,

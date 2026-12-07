@@ -1568,6 +1568,32 @@ static void emit_iface_struct_params(FILE *o, const StructDef *sd) {
     }
 }
 
+static bool iface_type_is_visible(const Program *prog, const TypeRef *ty, uint32_t depth) {
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd != NULL && !sd->is_pub && strcmp(sd->origin_module, prog->module_name) == 0) {
+        return false;
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL && !ed->is_pub && strcmp(ed->origin_module, prog->module_name) == 0) {
+        return false;
+    }
+    uint32_t ac = type_arg_count(ty);
+    for (uint32_t i = 0u; i < ac; i++) {
+        if (!iface_type_is_visible(prog, type_arg_at(ty, i), depth + 1u)) { return false; }
+    }
+    return true;
+}
+
+static bool iface_impl_is_exportable(const Program *prog, const ImplDef *id) {
+    if (strcmp(id->origin_module, prog->module_name) != 0) { return false; }
+    const TraitDef *td = find_trait_def(prog, id->trait_name);
+    if (td != NULL && !td->is_pub && strcmp(td->origin_module, prog->module_name) == 0) {
+        return false;
+    }
+    return iface_type_is_visible(prog, id->target_type, 0u);
+}
+
 static void emit_iface_traits_impls(FILE *o, const Program *prog) {
     for (uint32_t i = 0u; i < prog->trait_count; i++) {
         const TraitDef *td = &prog->traits[i];
@@ -1578,12 +1604,22 @@ static void emit_iface_traits_impls(FILE *o, const Program *prog) {
         fprintf(o, "pub trait %s {\n", td->name);
         for (uint32_t m = 0u; m < td->method_count; m++) {
             const FnDef *fn = &td->methods[m];
-            fprintf(o, "    fn %s(", fn->name);
+            fprintf(o, "    fn %s", fn->name);
+            if (fn->region_param_count > 0u) {
+                fprintf(o, "[");
+                for (uint32_t r = 0u; r < fn->region_param_count; r++) {
+                    fprintf(o, "%s%s", r == 0u ? "" : ", ", fn->region_params[r]);
+                }
+                fprintf(o, "]");
+            }
+            fprintf(o, "(");
             for (uint32_t p = 0u; p < fn->param_count; p++) {
                 const ParamDef *pd = &fn->params[p];
                 const char *ms = pd->mode == MODE_READ ? "read"
                                : (pd->mode == MODE_INOUT ? "inout" : "take");
-                fprintf(o, "%s%s: %s ", p == 0u ? "" : ", ", pd->name, ms);
+                fprintf(o, "%s%s: %s", p == 0u ? "" : ", ", pd->name, ms);
+                if (pd->mode_region[0] != '\0') { fprintf(o, "[%s]", pd->mode_region); }
+                fprintf(o, " ");
                 emit_rain_type(o, pd->type_ref);
             }
             fprintf(o, ") -> ");
@@ -1595,7 +1631,7 @@ static void emit_iface_traits_impls(FILE *o, const Program *prog) {
     }
     for (uint32_t i = 0u; i < prog->impl_count; i++) {
         const ImplDef *id = &prog->impls[i];
-        if (strcmp(id->origin_module, prog->module_name) != 0) { continue; }
+        if (!iface_impl_is_exportable(prog, id)) { continue; }
         fprintf(o, "impl %s for ", id->trait_name);
         emit_rain_type(o, id->target_type);
         fprintf(o, " {\n");

@@ -383,6 +383,8 @@ static TypeRef *check_arena_ops_basic(Checker *ck, Expr *e, Env *env,
             diag_add(ck->dl, "R303", e->line, e->col,
                      "Arena/Pool element cannot be linear or region-borrowed",
                      "store value or owned elements without regions in Arena/Pool");
+        } else {
+            check_decl_type_wf_in_fn(ck, elem, e->line);
         }
         TypeRef *cty = type_make(ck->arena, cname, elem, NULL);
         return type_make(ck->arena, "Result", cty, &TY_INT);
@@ -744,6 +746,9 @@ static bool check_trait_prim_builtin(Checker *ck, Expr *e, Env *env, TypeRef *re
                         : strncmp(rest, "Bytes_", 6) == 0 ? "Bytes"
                         : strncmp(rest, "Slice_", 6) == 0 ? "Slice" : NULL;
     if (want_ty == NULL) { return false; }
+    const char *meth = rest + strlen(want_ty) + 1u;
+    const char *want_meth = is_eq ? "eq" : (is_hash ? "hash" : "cmp");
+    if (strcmp(meth, want_meth) != 0) { return false; }
     uint32_t arity = is_hash ? 1u : 2u;
     if (e->u.call.arg_count != arity) {
         diag_add(ck->dl, "R309", e->line, e->col, "wrong argument count for trait method",
@@ -761,12 +766,8 @@ static bool check_trait_prim_builtin(Checker *ck, Expr *e, Env *env, TypeRef *re
     return true;
 }
 
-bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
-                        uint32_t effs, TypeRef **out_type) {
-    assert(ck != NULL);
-    assert(e != NULL);
-    assert(out_type != NULL);
-    if (e->u.call.callee_mod[0] != '\0') { return false; }
+static bool check_builtin_dispatch(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                   uint32_t effs, TypeRef **out_type) {
     if (check_trait_prim_builtin(ck, e, env, ret_ty, effs, out_type)) { return true; }
     const char *c = e->u.call.callee;
     if (strcmp(c, "expect") == 0 || strcmp(c, "expect_eq") == 0) {
@@ -827,4 +828,18 @@ bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         return true;
     }
     return false;
+}
+
+bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                        uint32_t effs, TypeRef **out_type) {
+    assert(ck != NULL);
+    assert(e != NULL);
+    assert(out_type != NULL);
+    if (e->u.call.callee_mod[0] != '\0') { return false; }
+    if (!check_builtin_dispatch(ck, e, env, ret_ty, effs, out_type)) {
+        return false;
+    }
+    check_builtin_arg_modes(ck, e);
+    check_call_args_cross_conflict(ck, env, e, NULL);
+    return true;
 }

@@ -769,6 +769,8 @@ const char *region_map_lookup(const RegionMap *rmap, const char *formal);
 Token *lex_source(RainArena *arena, const char *source, size_t length_bytes,
                   uint32_t *out_count, DiagList *dl, bool forbid_comments);
 Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_count, DiagList *dl);
+Program *parse_tokens_iface(RainArena *arena, const Token *tokens, uint32_t token_count,
+                            DiagList *dl);
 void merge_imported_iface(RainArena *arena, Program *prog, const Program *iface, DiagList *dl);
 void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl);
 void check_program(RainArena *arena, Program *prog, DiagList *dl);

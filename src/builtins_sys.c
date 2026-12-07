@@ -9,11 +9,14 @@ static TypeRef *resolve_type_arg_expr(Checker *ck, Expr *ta) {
 }
 
 static void check_map_set_key_type(Checker *ck, const TypeRef *kt, uint32_t line, uint32_t col) {
+    assert(ck != NULL);
+    assert(kt != NULL);
     if (type_forbidden_in_container(ck->prog, kt)) {
         diag_add(ck->dl, "R303", line, col, "Map/Set key cannot be linear or region-borrowed",
                  "use value or owned key type without regions");
         return;
     }
+    check_decl_type_wf_in_fn(ck, kt, line);
     if (!type_implements_trait(ck->prog, "Eq", kt) ||
         !type_implements_trait(ck->prog, "Hash", kt)) {
         diag_add(ck->dl, "R315", line, col, "Map/Set key type must implement both Eq and Hash",
@@ -41,6 +44,8 @@ static TypeRef *check_map_basic(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
             diag_add(ck->dl, "R303", e->line, e->col,
                      "Map value cannot be linear or region-borrowed",
                      "store value or owned elements without regions in Map");
+        } else {
+            check_decl_type_wf_in_fn(ck, vt, e->line);
         }
         return type_make(ck->arena, "Result", type_make(ck->arena, "Map", kt, vt), &TY_INT);
     }
@@ -90,6 +95,7 @@ static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
         diag_add(ck->dl, "R303", e->line, e->col, "expected Map(K, V)", "pass Map(K, V)");
         return strcmp(c, "map_has") == 0 ? &TY_BOOL : &TY_RES_INT;
     }
+    check_map_set_key_sync(ck, mt->arg0, e->line, e->col);
     TypeRef *kt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
     if (!type_eq(kt, mt->arg0)) {
         diag_add(ck->dl, "R303", e->line, e->col, "map key type mismatch", "match K");
@@ -143,6 +149,7 @@ static TypeRef *check_set_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
     if (is_one) {
         return (strcmp(c, "set_free") == 0 || strcmp(c, "set_clear") == 0) ? &TY_UNIT : &TY_INT;
     }
+    check_map_set_key_sync(ck, st->arg0, e->line, e->col);
     TypeRef *kt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
     if (!type_eq(kt, st->arg0)) {
         diag_add(ck->dl, "R303", e->line, e->col, "set key type mismatch", "match K");
@@ -173,6 +180,8 @@ static TypeRef *check_list_basic(Checker *ck, Expr *e, Env *env,
             diag_add(ck->dl, "R303", e->line, e->col,
                      "List element cannot be linear or region-borrowed",
                      "store value or owned elements without regions in List");
+        } else {
+            check_decl_type_wf_in_fn(ck, et, e->line);
         }
         return type_make(ck->arena, "Result", type_make(ck->arena, "List", et, NULL), &TY_INT);
     }
@@ -314,13 +323,6 @@ static TypeRef *check_buf_slice_and_files(Checker *ck, Expr *e, Env *env,
         }
         TypeRef *sl = type_make(ck->arena, "Slice", type_make(ck->arena, reg, NULL, NULL), NULL);
         return type_make(ck->arena, "Result", sl, &TY_INT);
-    }
-    if (strcmp(c, "sim_is_active") == 0) {
-        if (e->u.call.arg_count != 0u) {
-            diag_add(ck->dl, "R309", e->line, e->col, "sim_is_active takes 0 arguments",
-                     "remove args");
-        }
-        return &TY_BOOL;
     }
     if (ck->when_depth > 0u) {
         diag_add(ck->dl, "R606", e->line, e->col,
@@ -531,13 +533,6 @@ static TypeRef *check_tcp_and_args(Checker *ck, Expr *e, Env *env,
     const char *c = e->u.call.callee;
     if (strcmp(c, "args_count") == 0 || strcmp(c, "args_get") == 0) {
         return check_args_builtin(ck, e, env, ret_ty, effs);
-    }
-    if (strcmp(c, "sim_is_active") == 0) {
-        if (e->u.call.arg_count != 0u) {
-            diag_add(ck->dl, "R309", e->line, e->col, "sim_is_active takes 0 arguments",
-                     "remove args");
-        }
-        return &TY_BOOL;
     }
     if (ck->when_depth > 0u) {
         diag_add(ck->dl, "R606", e->line, e->col,

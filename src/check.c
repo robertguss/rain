@@ -937,6 +937,297 @@ static bool path_overlaps_list(char list[][128], uint32_t count, const char *tar
     return false;
 }
 
+ParamMode builtin_param_mode(const char *c, uint32_t idx) {
+    assert(c != NULL);
+    if (idx == 0u) {
+        if (strcmp(c, "map_put") == 0 || strcmp(c, "map_remove") == 0 ||
+            strcmp(c, "map_clear") == 0 || strcmp(c, "set_add") == 0 ||
+            strcmp(c, "set_remove") == 0 || strcmp(c, "set_clear") == 0 ||
+            strcmp(c, "list_push") == 0 || strcmp(c, "list_set") == 0 ||
+            strcmp(c, "list_pop") == 0 || strcmp(c, "list_clear") == 0 ||
+            strcmp(c, "buf_clear") == 0 || strcmp(c, "buf_push_byte") == 0 ||
+            strcmp(c, "buf_append_bytes") == 0 || strcmp(c, "buf_append_slice") == 0 ||
+            strcmp(c, "buf_append_int") == 0 || strcmp(c, "bytes_push_byte") == 0 ||
+            strcmp(c, "bytes_append") == 0 || strcmp(c, "bytes_append_int") == 0 ||
+            strcmp(c, "arena_push") == 0 || strcmp(c, "arena_set") == 0 ||
+            strcmp(c, "arena_remove") == 0 || strcmp(c, "pool_push") == 0 ||
+            strcmp(c, "pool_set") == 0 || strcmp(c, "pool_remove") == 0 ||
+            strcmp(c, "wire_append") == 0) {
+            return MODE_INOUT;
+        }
+        if (strcmp(c, "map_free") == 0 || strcmp(c, "set_free") == 0 ||
+            strcmp(c, "list_free") == 0 || strcmp(c, "buf_free") == 0 ||
+            strcmp(c, "arena_free") == 0 || strcmp(c, "pool_free") == 0 ||
+            strcmp(c, "freeze") == 0 || strcmp(c, "frozen_free") == 0 ||
+            strcmp(c, "tcp_close_listener") == 0 || strcmp(c, "tcp_close_stream") == 0 ||
+            strcmp(c, "cown_new") == 0 || strcmp(c, "unwrap_or") == 0 ||
+            strcmp(c, "unwrap_err_or") == 0) {
+            return MODE_TAKE;
+        }
+        return MODE_READ;
+    }
+    if (idx == 1u) {
+        if (strcmp(c, "tcp_recv_buf") == 0) { return MODE_INOUT; }
+        if (strcmp(c, "list_push") == 0 || strcmp(c, "arena_push") == 0 ||
+            strcmp(c, "pool_push") == 0 || strcmp(c, "unwrap_or") == 0 ||
+            strcmp(c, "unwrap_err_or") == 0) {
+            return MODE_TAKE;
+        }
+        return MODE_READ;
+    }
+    if (idx == 2u && (strcmp(c, "list_set") == 0 || strcmp(c, "arena_set") == 0 ||
+                      strcmp(c, "pool_set") == 0)) {
+        return MODE_TAKE;
+    }
+    return MODE_READ;
+}
+
+void check_builtin_arg_modes(Checker *ck, const Expr *e) {
+    assert(ck != NULL);
+    assert(e != NULL);
+    const char *c = e->u.call.callee;
+    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        const CallArg *ca = &e->u.call.args[i];
+        if (ca->expr->kind == EX_TYPE_ARG) { continue; }
+        ParamMode exp = builtin_param_mode(c, i);
+        if (exp == MODE_INOUT && (!ca->has_explicit_mode || ca->mode != MODE_INOUT)) {
+            diag_add(ck->dl, "R310", ca->line, 1u,
+                     "mutating builtin requires explicit 'inout' argument mode",
+                     "pass argument with 'inout'");
+        } else if (ca->has_explicit_mode && ca->mode != exp) {
+            diag_add(ck->dl, "R310", ca->line, 1u,
+                     "argument mode mismatches builtin parameter mode",
+                     "use matching read/inout/take mode");
+        }
+    }
+}
+
+typedef struct {
+    char paths[32][128];
+    char roots[32][RAIN_IDENT_LEN_MAX];
+    uint32_t count;
+} MutPathSet;
+
+static void mutset_add(MutPathSet *ms, const char *path, const char *root) {
+    if (path == NULL || path[0] == '\0' || root == NULL || root[0] == '\0') { return; }
+    for (uint32_t i = 0u; i < ms->count; i++) {
+        if (strcmp(ms->paths[i], path) == 0 && strcmp(ms->roots[i], root) == 0) { return; }
+    }
+    if (ms->count >= 32u) { return; }
+    uint32_t idx = ms->count++;
+    snprintf(ms->paths[idx], 128, "%s", path);
+    snprintf(ms->roots[idx], RAIN_IDENT_LEN_MAX, "%s", root);
+}
+
+static bool arg_is_mut_or_move(const Program *prog, const Env *env, ParamMode pm,
+                               const TypeRef *param_ty, const Expr *arg_expr) {
+    if (pm == MODE_INOUT) { return true; }
+    if (pm != MODE_TAKE) { return false; }
+    if (param_ty != NULL) { return !type_is_free(prog, param_ty, 0u); }
+    const char *rv = expr_root_var(arg_expr);
+    const VarBind *vb = rv != NULL ? env_find((Env *)env, rv) : NULL;
+    return vb != NULL && !vb->is_free;
+}
+
+static void collect_expr_muts(const Program *prog, const Env *env, const Expr *e,
+                              MutPathSet *ms, uint32_t depth) {
+    if (e == NULL || depth >= RAIN_AST_DEPTH_MAX) { return; }
+    if (e->kind == EX_FIELD) { collect_expr_muts(prog, env, e->u.field.base, ms, depth + 1u); }
+    else if (e->kind == EX_INDEX) {
+        collect_expr_muts(prog, env, e->u.index_expr.base, ms, depth + 1u);
+        collect_expr_muts(prog, env, e->u.index_expr.index, ms, depth + 1u);
+    } else if (e->kind == EX_SUBSLICE) {
+        collect_expr_muts(prog, env, e->u.subslice.base, ms, depth + 1u);
+        collect_expr_muts(prog, env, e->u.subslice.start, ms, depth + 1u);
+        collect_expr_muts(prog, env, e->u.subslice.end, ms, depth + 1u);
+    } else if (e->kind == EX_UNARY) {
+        collect_expr_muts(prog, env, e->u.unary.operand, ms, depth + 1u);
+    } else if (e->kind == EX_BINARY) {
+        collect_expr_muts(prog, env, e->u.binary.lhs, ms, depth + 1u);
+        collect_expr_muts(prog, env, e->u.binary.rhs, ms, depth + 1u);
+    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
+        collect_expr_muts(prog, env, e->u.wrap.inner, ms, depth + 1u);
+    } else if (e->kind == EX_STRUCT_LIT) {
+        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
+            collect_expr_muts(prog, env, e->u.slit.inits[i].value, ms, depth + 1u);
+        }
+    } else if (e->kind == EX_ENUM_LIT) {
+        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
+            collect_expr_muts(prog, env, e->u.elit.args[i], ms, depth + 1u);
+        }
+    } else if (e->kind == EX_WHEN) {
+        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+            for (uint32_t c = 0u; c < e->u.when_ex.arms[a].cown_count; c++) {
+                const char *cn = e->u.when_ex.arms[a].cowns[c];
+                mutset_add(ms, cn, cn);
+            }
+        }
+    } else if (e->kind == EX_CALL) {
+        const FnDef *cf = find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            const CallArg *ca = &e->u.call.args[i];
+            collect_expr_muts(prog, env, ca->expr, ms, depth + 1u);
+            ParamMode pm = (cf != NULL && i < cf->param_count) ? cf->params[i].mode
+                         : (cf == NULL && e->u.call.callee_mod[0] == '\0')
+                               ? builtin_param_mode(e->u.call.callee, i)
+                               : ca->mode;
+            const TypeRef *pt = (cf != NULL && i < cf->param_count) ? cf->params[i].type_ref : NULL;
+            if (arg_is_mut_or_move(prog, env, pm, pt, ca->expr)) {
+                const char *rv = expr_root_var(ca->expr);
+                char ap[128] = "";
+                if (rv != NULL) {
+                    if (!expr_access_path(ca->expr, ap)) { snprintf(ap, sizeof(ap), "%s", rv); }
+                    mutset_add(ms, ap, rv);
+                }
+            }
+        }
+    }
+}
+
+static bool expr_conflicts_mut(const Env *env, const Expr *e, const char *mpath,
+                               const char *mroot, uint32_t depth) {
+    if (e == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (e->kind == EX_VAR || e->kind == EX_FIELD) {
+        char rp[128] = "";
+        if (expr_access_path(e, rp) && paths_overlap(mpath, rp)) { return true; }
+        const char *rv = expr_root_var(e);
+        if (rv != NULL) {
+            const VarBind *vb = env_find((Env *)env, rv);
+            const VarBind *ob = env_find((Env *)env, mroot);
+            const char *alt = (ob != NULL && ob->owner_region_param[0] == '@')
+                                  ? ob->owner_region_param + 1 : NULL;
+            return vb != NULL && vb->is_ptr_view && var_borrows_owner(env, ob, mroot, alt, vb);
+        }
+        return e->kind == EX_FIELD &&
+               expr_conflicts_mut(env, e->u.field.base, mpath, mroot, depth + 1u);
+    }
+    if (e->kind == EX_INDEX) {
+        return expr_conflicts_mut(env, e->u.index_expr.base, mpath, mroot, depth + 1u) ||
+               expr_conflicts_mut(env, e->u.index_expr.index, mpath, mroot, depth + 1u);
+    }
+    if (e->kind == EX_SUBSLICE) {
+        return expr_conflicts_mut(env, e->u.subslice.base, mpath, mroot, depth + 1u) ||
+               expr_conflicts_mut(env, e->u.subslice.start, mpath, mroot, depth + 1u) ||
+               expr_conflicts_mut(env, e->u.subslice.end, mpath, mroot, depth + 1u);
+    }
+    if (e->kind == EX_UNARY) {
+        return expr_conflicts_mut(env, e->u.unary.operand, mpath, mroot, depth + 1u);
+    }
+    if (e->kind == EX_BINARY) {
+        return expr_conflicts_mut(env, e->u.binary.lhs, mpath, mroot, depth + 1u) ||
+               expr_conflicts_mut(env, e->u.binary.rhs, mpath, mroot, depth + 1u);
+    }
+    if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
+        return expr_conflicts_mut(env, e->u.wrap.inner, mpath, mroot, depth + 1u);
+    }
+    if (e->kind == EX_STRUCT_LIT) {
+        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
+            if (expr_conflicts_mut(env, e->u.slit.inits[i].value, mpath, mroot, depth + 1u)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (e->kind == EX_ENUM_LIT) {
+        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
+            if (expr_conflicts_mut(env, e->u.elit.args[i], mpath, mroot, depth + 1u)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (e->kind == EX_CALL) {
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            if (expr_conflicts_mut(env, e->u.call.args[i].expr, mpath, mroot, depth + 1u)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (e->kind == EX_WHEN) {
+        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+            for (uint32_t c = 0u; c < e->u.when_ex.arms[a].cown_count; c++) {
+                if (paths_overlap(mpath, e->u.when_ex.arms[a].cowns[c])) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+static bool arg_is_free_val_take(const Program *prog, const FnDef *callee_fn,
+                                 const char *callee, uint32_t j) {
+    ParamMode pm = (callee_fn != NULL && j < callee_fn->param_count)
+                       ? callee_fn->params[j].mode
+                       : builtin_param_mode(callee, j);
+    if (pm != MODE_TAKE) { return false; }
+    if (callee_fn == NULL || j >= callee_fn->param_count) { return false; }
+    const TypeRef *pt = callee_fn->params[j].type_ref;
+    return type_is_free(prog, pt, 0u) && !type_has_ptr_view(prog, pt, 0u);
+}
+
+static void report_cross_conflict(Checker *ck, const Env *env, const Expr *e,
+                                  const MutPathSet *ms, uint32_t i, bool is_nested,
+                                  const FnDef *callee_fn, uint32_t reported_mask[]) {
+    for (uint32_t j = 0u; j < e->u.call.arg_count; j++) {
+        if (i == j) { continue; }
+        if (!is_nested && arg_is_free_val_take(ck->prog, callee_fn, e->u.call.callee, j)) {
+            continue;
+        }
+        uint32_t lo = i < j ? i : j;
+        uint32_t hi = i < j ? j : i;
+        if (hi < 32u && (reported_mask[lo] & (1u << hi)) != 0u) { continue; }
+        for (uint32_t k = 0u; k < ms->count; k++) {
+            if (expr_conflicts_mut(env, e->u.call.args[j].expr, ms->paths[k],
+                                   ms->roots[k], 0u)) {
+                if (hi < 32u) { reported_mask[lo] |= (1u << hi); }
+                diag_add(ck->dl, "R107", e->u.call.args[j].line, 1u,
+                         "aliasing conflict: argument mutates or consumes variable used in "
+                         "another argument",
+                         "separate mutation, move, and borrow into distinct statements");
+                break;
+            }
+        }
+    }
+}
+
+void check_call_args_cross_conflict(Checker *ck, const Env *env, const Expr *e,
+                                    const FnDef *callee_fn) {
+    assert(ck != NULL);
+    assert(env != NULL);
+    assert(e != NULL);
+    uint32_t n = e->u.call.arg_count;
+    if (n < 2u) { return; }
+    uint32_t reported_mask[RAIN_ARG_COUNT_MAX];
+    memset(reported_mask, 0, sizeof(reported_mask));
+    for (uint32_t i = 0u; i < n; i++) {
+        const CallArg *ca = &e->u.call.args[i];
+        MutPathSet top_ms;
+        top_ms.count = 0u;
+        ParamMode pm = (callee_fn != NULL && i < callee_fn->param_count)
+                           ? callee_fn->params[i].mode
+                           : builtin_param_mode(e->u.call.callee, i);
+        const TypeRef *pt = (callee_fn != NULL && i < callee_fn->param_count)
+                                ? callee_fn->params[i].type_ref : NULL;
+        if (arg_is_mut_or_move(ck->prog, env, pm, pt, ca->expr)) {
+            const char *rv = expr_root_var(ca->expr);
+            char ap[128] = "";
+            if (rv != NULL) {
+                if (!expr_access_path(ca->expr, ap)) { snprintf(ap, sizeof(ap), "%s", rv); }
+                mutset_add(&top_ms, ap, rv);
+            }
+        }
+        if (top_ms.count > 0u) {
+            report_cross_conflict(ck, env, e, &top_ms, i, false, callee_fn, reported_mask);
+        }
+        MutPathSet nest_ms;
+        nest_ms.count = 0u;
+        collect_expr_muts(ck->prog, env, ca->expr, &nest_ms, 0u);
+        if (nest_ms.count > 0u) {
+            report_cross_conflict(ck, env, e, &nest_ms, i, true, callee_fn, reported_mask);
+        }
+    }
+}
+
 static bool name_in_list(const char *const *list, uint32_t count, const char *target) {
     for (uint32_t index = 0u; index < count; index++) {
         if (strcmp(list[index], target) == 0) {
@@ -1262,20 +1553,7 @@ static TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env,
     uint32_t wcnt = 0u;
     RegionMap rmap;
     rmap.count = 0u;
-    for (uint32_t i = 0u; i < fn->param_count; i++) {
-        ParamMode pm = fn->params[i].mode;
-        bool mut_or_move = (pm == MODE_INOUT) ||
-                           (pm == MODE_TAKE && !type_is_free(ck->prog, fn->params[i].type_ref, 0u));
-        if (mut_or_move) {
-            const char *wroot = expr_root_var(e->u.call.args[i].expr);
-            for (uint32_t j = 0u; wroot != NULL && j < fn->param_count; j++) {
-                if (i != j) {
-                    check_expr_alias_owner(ck, env, wroot, e->u.call.args[j].expr,
-                                           e->u.call.args[j].line);
-                }
-            }
-        }
-    }
+    check_call_args_cross_conflict(ck, env, e, fn);
     uint32_t saved_pend = ck->pending_linear_temps;
     for (uint32_t i = 0u; i < fn->param_count; i++) {
         check_user_call_arg(ck, fn, &fn->params[i], &e->u.call.args[i], env, ret_ty, effs,
@@ -1316,6 +1594,23 @@ static TypeRef *check_expr_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     return check_user_call(ck, e, fn, env, ret_ty, effs);
 }
 
+static TypeRef *check_expr_unary(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    TypeRef *op_ty = check_expr(ck, e->u.unary.operand, env, ret_ty, effs, MODE_READ);
+    if (e->u.unary.op == TK_NOT) {
+        if (!type_eq(op_ty, &TY_BOOL)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "'not' requires Bool",
+                     "pass a Bool expression");
+        }
+        return &TY_BOOL;
+    }
+    if (!type_eq(op_ty, &TY_INT)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "unary '-'/'~' requires Int",
+                 "pass an Int expression");
+    }
+    e->u.unary.has_unmanaged_linear = env_has_unmanaged_linear(ck, env);
+    return &TY_INT;
+}
+
 TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                     uint32_t effs, ParamMode expect_mode) {
     assert(ck != NULL);
@@ -1342,24 +1637,7 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         case EX_FIELD: res = check_expr_field(ck, e, env, ret_ty, effs, expect_mode); break;
         case EX_INDEX: res = check_expr_index(ck, e, env, ret_ty, effs); break;
         case EX_SUBSLICE: res = check_expr_subslice(ck, e, env, ret_ty, effs); break;
-        case EX_UNARY: {
-            TypeRef *op_ty = check_expr(ck, e->u.unary.operand, env, ret_ty, effs, MODE_READ);
-            if (e->u.unary.op == TK_NOT) {
-                if (!type_eq(op_ty, &TY_BOOL)) {
-                    diag_add(ck->dl, "R303", e->line, e->col, "'not' requires Bool",
-                             "pass a Bool expression");
-                }
-                res = &TY_BOOL;
-            } else {
-                if (!type_eq(op_ty, &TY_INT)) {
-                    diag_add(ck->dl, "R303", e->line, e->col, "unary '-'/'~' requires Int",
-                             "pass an Int expression");
-                }
-                e->u.unary.has_unmanaged_linear = env_has_unmanaged_linear(ck, env);
-                res = &TY_INT;
-            }
-            break;
-        }
+        case EX_UNARY: res = check_expr_unary(ck, e, env, ret_ty, effs); break;
         case EX_BINARY: res = check_expr_binary(ck, e, env, ret_ty, effs); break;
         case EX_TRY:
         case EX_OK:
@@ -1380,6 +1658,12 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
             break;
     }
     assert(res != NULL);
+    if ((expect_mode == MODE_READ || expect_mode == MODE_INOUT) &&
+        expr_root_var(e) == NULL && type_is_linear(ck->prog, res, 0u)) {
+        diag_add(ck->dl, "R201", e->line, e->col,
+                 "cannot borrow temporary linear value without binding it",
+                 "bind linear value to a variable and free or close it explicitly");
+    }
     e->resolved_type = res;
     return res;
 }
@@ -1795,6 +2079,10 @@ static void check_stmt_while(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
             diag_add(ck->dl, "R208", st->line, st->col,
                      "cannot move outer non-Free variable inside while loop",
                      "borrow with 'read'/'inout' inside loops");
+        } else if (env->items[k].moved && !lenv->items[k].moved && env->items[k].is_linear) {
+            diag_add(ck->dl, "R201", st->line, st->col,
+                     "cannot reinitialize moved outer linear variable inside while loop",
+                     "declare and close the linear variable inside the loop body");
         }
         env->items[k].arena_removed = env->items[k].arena_removed || lenv->items[k].arena_removed;
         env->items[k].arena_infallible = env->items[k].arena_infallible ||
@@ -1880,6 +2168,8 @@ static void check_stmt_let(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                  "compact storage widths are only allowed on struct fields",
                  "use Int for local variables and expressions");
         annot = &TY_INT;
+    } else if (annot != NULL) {
+        check_decl_type_wf_in_fn(ck, annot, st->line);
     }
     TypeRef *init_ret = ret_ty;
     if (annot != NULL && strcmp(annot->name, "Result") == 0 &&
@@ -2044,6 +2334,90 @@ static void check_ffi_extern_sig(Checker *ck, const FnDef *fn) {
     }
 }
 
+static const FnDef *find_lowered_impl_fn(const Program *prog, const char *trait_name,
+                                         const TypeRef *ty, const char *method_name) {
+    if (prog == NULL || ty == NULL) { return NULL; }
+    if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
+        strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Slice") == 0) {
+        return NULL;
+    }
+    char mname[RAIN_IDENT_LEN_MAX];
+    build_impl_fn_name(trait_name, ty, method_name, mname);
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        if (strcmp(prog->fns[i].name, mname) == 0) { return &prog->fns[i]; }
+    }
+    return NULL;
+}
+
+void check_map_set_key_sync(Checker *ck, const TypeRef *kt, uint32_t line, uint32_t col) {
+    assert(ck != NULL);
+    if (kt == NULL) { return; }
+    const FnDef *eq_fn = find_lowered_impl_fn(ck->prog, "Eq", kt, "eq");
+    const FnDef *hash_fn = find_lowered_impl_fn(ck->prog, "Hash", kt, "hash");
+    if (ck->when_depth > 0u &&
+        ((eq_fn != NULL && eq_fn->uses_cown_sync) ||
+         (hash_fn != NULL && hash_fn->uses_cown_sync))) {
+        diag_add(ck->dl, "R606", line, col,
+                 "Map/Set key Eq/Hash impl uses cown sync or blocking I/O inside when",
+                 "keep Eq/Hash impls free of when/cown_read/blocking I/O or move op outside when");
+    }
+    if (ck->isolate_depth > 0u &&
+        ((eq_fn != NULL && eq_fn->uses_scope) ||
+         (hash_fn != NULL && hash_fn->uses_scope))) {
+        diag_add(ck->dl, "R608", line, col,
+                 "Map/Set key Eq/Hash impl launches scope/spawn tasks inside isolate",
+                 "keep Eq/Hash impls free of scope/spawn or move op outside isolate");
+    }
+}
+
+static bool is_sync_builtin_name(const char *c) {
+    return strcmp(c, "cown_read") == 0 || strncmp(c, "tcp_", 4u) == 0 ||
+           strncmp(c, "net_", 4u) == 0 || strncmp(c, "file_", 5u) == 0 ||
+           strcmp(c, "sim_yield") == 0 || strcmp(c, "sim_net_partition") == 0 ||
+           strcmp(c, "sim_net_heal") == 0 || strcmp(c, "sim_crash_recover") == 0;
+}
+
+static bool is_map_set_keyed_op(const char *c) {
+    return strcmp(c, "map_put") == 0 || strcmp(c, "map_get") == 0 ||
+           strcmp(c, "map_has") == 0 || strcmp(c, "map_remove") == 0 ||
+           strcmp(c, "set_add") == 0 || strcmp(c, "set_has") == 0 ||
+           strcmp(c, "set_remove") == 0;
+}
+
+static bool call_expr_has_flag(const Program *prog, const Expr *e, bool scope_only) {
+    const char *c = e->u.call.callee;
+    const FnDef *callee = find_fn_def(prog, e->u.call.callee_mod, c);
+    if (callee != NULL) {
+        return scope_only ? callee->uses_scope : callee->uses_cown_sync;
+    }
+    if (e->u.call.callee_mod[0] != '\0') {
+        if (find_trait_def(prog, e->u.call.callee_mod) != NULL) {
+            for (uint32_t i = 0u; i < prog->impl_count; i++) {
+                if (strcmp(prog->impls[i].trait_name, e->u.call.callee_mod) != 0) { continue; }
+                for (uint32_t m = 0u; m < prog->impls[i].method_count; m++) {
+                    const FnDef *im = &prog->impls[i].methods[m];
+                    if (strcmp(im->name, c) == 0 &&
+                        (scope_only ? im->uses_scope : im->uses_cown_sync)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if (!scope_only && is_sync_builtin_name(c)) { return true; }
+    if (is_map_set_keyed_op(c) && e->u.call.arg_count >= 1u &&
+        e->u.call.args[0].expr->resolved_type != NULL &&
+        e->u.call.args[0].expr->resolved_type->arg0 != NULL) {
+        const TypeRef *kt = e->u.call.args[0].expr->resolved_type->arg0;
+        const FnDef *ef = find_lowered_impl_fn(prog, "Eq", kt, "eq");
+        const FnDef *hf = find_lowered_impl_fn(prog, "Hash", kt, "hash");
+        if (ef != NULL && (scope_only ? ef->uses_scope : ef->uses_cown_sync)) { return true; }
+        if (hf != NULL && (scope_only ? hf->uses_scope : hf->uses_cown_sync)) { return true; }
+    }
+    return false;
+}
+
 static bool block_has_flag(const Program *prog, Stmt *const *stmts, uint32_t count,
                            bool scope_only);
 
@@ -2096,16 +2470,7 @@ static bool expr_has_flag(const Program *prog, const Expr *e, bool scope_only) {
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         if (expr_has_flag(prog, e->u.call.args[i].expr, scope_only)) { return true; }
     }
-    const char *c = e->u.call.callee;
-    if (!scope_only && e->u.call.callee_mod[0] == '\0') {
-        if (strcmp(c, "cown_read") == 0 || strncmp(c, "tcp_", 4) == 0 ||
-            strncmp(c, "net_", 4) == 0 || strncmp(c, "file_", 5) == 0 ||
-            strncmp(c, "sim_", 4) == 0) {
-            return true;
-        }
-    }
-    const FnDef *callee = find_fn_def(prog, e->u.call.callee_mod, c);
-    return callee != NULL && (scope_only ? callee->uses_scope : callee->uses_cown_sync);
+    return call_expr_has_flag(prog, e, scope_only);
 }
 
 static bool closer_has_flag(const Program *prog, const char *mod, const char *fn, bool scope_only) {
@@ -2187,6 +2552,20 @@ static bool block_has_flag(const Program *prog, Stmt *const *stmts, uint32_t cou
     return false;
 }
 
+static bool update_sync_fn(const Program *prog, FnDef *fn) {
+    if (fn->is_extern) { return false; }
+    bool changed = false;
+    if (!fn->uses_cown_sync && block_has_flag(prog, fn->body, fn->body_count, false)) {
+        fn->uses_cown_sync = true;
+        changed = true;
+    }
+    if (!fn->uses_scope && block_has_flag(prog, fn->body, fn->body_count, true)) {
+        fn->uses_scope = true;
+        changed = true;
+    }
+    return changed;
+}
+
 void compute_sync_callgraph(Program *prog) {
     assert(prog != NULL);
     uint32_t blocking = EFF_NET | EFF_FILES | EFF_FFI;
@@ -2199,21 +2578,43 @@ void compute_sync_callgraph(Program *prog) {
             prog->fns[i].uses_scope = false;
         }
     }
-    for (uint32_t iter = 0u; iter <= prog->fn_count; iter++) {
+    for (uint32_t i = 0u; i < prog->impl_count; i++) {
+        for (uint32_t m = 0u; m < prog->impls[i].method_count; m++) {
+            FnDef *fn = &prog->impls[i].methods[m];
+            bool has_blk = ((fn->effects & blocking) != 0u);
+            if (fn->is_extern) {
+                fn->uses_cown_sync = fn->uses_cown_sync || has_blk;
+            } else {
+                fn->uses_cown_sync = has_blk;
+                fn->uses_scope = false;
+            }
+        }
+    }
+    uint32_t max_it = prog->fn_count + prog->impl_count * 4u + 1u;
+    for (uint32_t iter = 0u; iter <= max_it; iter++) {
         bool changed = false;
         for (uint32_t i = 0u; i < prog->fn_count; i++) {
-            FnDef *fn = &prog->fns[i];
-            if (fn->is_extern) { continue; }
-            if (!fn->uses_cown_sync && block_has_flag(prog, fn->body, fn->body_count, false)) {
-                fn->uses_cown_sync = true;
-                changed = true;
-            }
-            if (!fn->uses_scope && block_has_flag(prog, fn->body, fn->body_count, true)) {
-                fn->uses_scope = true;
-                changed = true;
+            if (update_sync_fn(prog, &prog->fns[i])) { changed = true; }
+        }
+        for (uint32_t i = 0u; i < prog->impl_count; i++) {
+            for (uint32_t m = 0u; m < prog->impls[i].method_count; m++) {
+                if (update_sync_fn(prog, &prog->impls[i].methods[m])) { changed = true; }
             }
         }
         if (!changed) { break; }
+    }
+    for (uint32_t i = 0u; i < prog->impl_count; i++) {
+        const ImplDef *imp = &prog->impls[i];
+        for (uint32_t m = 0u; m < imp->method_count; m++) {
+            const FnDef *lfn = find_lowered_impl_fn(prog, imp->trait_name, imp->target_type,
+                                                    imp->methods[m].name);
+            if (lfn != NULL) {
+                prog->impls[i].methods[m].uses_cown_sync =
+                    prog->impls[i].methods[m].uses_cown_sync || lfn->uses_cown_sync;
+                prog->impls[i].methods[m].uses_scope =
+                    prog->impls[i].methods[m].uses_scope || lfn->uses_scope;
+            }
+        }
     }
 }
 
@@ -2404,6 +2805,14 @@ static void check_decl_type_wf(Checker *ck, const TypeRef *ty,
     check_decl_named_type_wf(ck, ty, ac, rparams, rcount, line);
 }
 
+void check_decl_type_wf_in_fn(Checker *ck, const TypeRef *ty, uint32_t line) {
+    assert(ck != NULL);
+    if (ty == NULL) { return; }
+    const char (*rp)[RAIN_IDENT_LEN_MAX] = ck->cur_fn != NULL ? ck->cur_fn->region_params : NULL;
+    uint32_t rc = ck->cur_fn != NULL ? ck->cur_fn->region_param_count : 0u;
+    check_decl_type_wf(ck, ty, rp, rc, true, false, line, 0u);
+}
+
 static bool type_reaches_by_val(const Program *prog, const char *target, const TypeRef *ty,
                                 uint32_t depth) {
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
@@ -2524,6 +2933,7 @@ static void check_one_fn(Checker *ck, FnDef *fn) {
         }
         return;
     }
+    ck->cur_fn = fn;
     ck->env_arena.offset_bytes = 0u;
     Env env;
     memset(&env, 0, sizeof(env));
@@ -2554,6 +2964,152 @@ static void check_one_fn(Checker *ck, FnDef *fn) {
                      "non-Unit function may exit without returning a value",
                      "add an explicit return statement on all paths");
         }
+    }
+    ck->cur_fn = NULL;
+}
+
+static void check_post_sync_block(const Program *prog, DiagList *dl, Stmt *const *stmts,
+                                  uint32_t count, bool in_when, bool in_iso);
+
+static void check_post_sync_expr(const Program *prog, DiagList *dl, const Expr *e,
+                                 bool in_when, bool in_iso) {
+    if (e == NULL) { return; }
+    if (e->kind == EX_FIELD) { check_post_sync_expr(prog, dl, e->u.field.base, in_when, in_iso); }
+    else if (e->kind == EX_INDEX) {
+        check_post_sync_expr(prog, dl, e->u.index_expr.base, in_when, in_iso);
+        check_post_sync_expr(prog, dl, e->u.index_expr.index, in_when, in_iso);
+    } else if (e->kind == EX_SUBSLICE) {
+        check_post_sync_expr(prog, dl, e->u.subslice.base, in_when, in_iso);
+        check_post_sync_expr(prog, dl, e->u.subslice.start, in_when, in_iso);
+        check_post_sync_expr(prog, dl, e->u.subslice.end, in_when, in_iso);
+    } else if (e->kind == EX_UNARY) {
+        check_post_sync_expr(prog, dl, e->u.unary.operand, in_when, in_iso);
+    } else if (e->kind == EX_BINARY) {
+        check_post_sync_expr(prog, dl, e->u.binary.lhs, in_when, in_iso);
+        check_post_sync_expr(prog, dl, e->u.binary.rhs, in_when, in_iso);
+    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
+        check_post_sync_expr(prog, dl, e->u.wrap.inner, in_when, in_iso);
+    } else if (e->kind == EX_STRUCT_LIT) {
+        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
+            check_post_sync_expr(prog, dl, e->u.slit.inits[i].value, in_when, in_iso);
+        }
+    } else if (e->kind == EX_ENUM_LIT) {
+        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
+            check_post_sync_expr(prog, dl, e->u.elit.args[i], in_when, in_iso);
+        }
+    } else if (e->kind == EX_WHEN) {
+        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+            check_post_sync_block(prog, dl, e->u.when_ex.arms[a].body,
+                                  e->u.when_ex.arms[a].body_count, true, in_iso);
+        }
+    } else if (e->kind == EX_ISOLATE) {
+        check_post_sync_block(prog, dl, e->u.isolate_ex.body,
+                              e->u.isolate_ex.body_count, in_when, true);
+    } else if (e->kind == EX_CALL) {
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            check_post_sync_expr(prog, dl, e->u.call.args[i].expr, in_when, in_iso);
+        }
+        const FnDef *cf = find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
+        if (cf != NULL && in_when && cf->uses_cown_sync) {
+            diag_add(dl, "R606", e->line, e->col,
+                     "call inside when transitively uses cown sync via Map/Set key impl",
+                     "move call or Map/Set operation outside when block");
+        }
+        if (cf != NULL && in_iso && cf->uses_scope) {
+            diag_add(dl, "R608", e->line, e->col,
+                     "call inside isolate transitively launches scope via Map/Set key impl",
+                     "move call or Map/Set operation outside isolate block");
+        }
+    }
+}
+
+static void check_post_sync_block(const Program *prog, DiagList *dl, Stmt *const *stmts,
+                                  uint32_t count, bool in_when, bool in_iso) {
+    for (uint32_t i = 0u; i < count; i++) {
+        const Stmt *st = stmts[i];
+        if (st->kind == ST_LET) {
+            check_post_sync_expr(prog, dl, st->u.let_st.init, in_when, in_iso);
+        } else if (st->kind == ST_UNPACK) {
+            check_post_sync_expr(prog, dl, st->u.unpack_st.init, in_when, in_iso);
+        } else if (st->kind == ST_ASSIGN) {
+            check_post_sync_expr(prog, dl, st->u.assign_st.lhs, in_when, in_iso);
+            check_post_sync_expr(prog, dl, st->u.assign_st.value, in_when, in_iso);
+        } else if (st->kind == ST_DISCARD) {
+            check_post_sync_expr(prog, dl, st->u.discard_st.value, in_when, in_iso);
+        } else if (st->kind == ST_RETURN) {
+            check_post_sync_expr(prog, dl, st->u.ret_st.value, in_when, in_iso);
+        } else if (st->kind == ST_YIELD) {
+            check_post_sync_expr(prog, dl, st->u.yield_st.value, in_when, in_iso);
+        } else if (st->kind == ST_CALL) {
+            check_post_sync_expr(prog, dl, st->u.call_st.call_expr, in_when, in_iso);
+        } else if (st->kind == ST_IF) {
+            check_post_sync_expr(prog, dl, st->u.if_st.cond, in_when, in_iso);
+            check_post_sync_block(prog, dl, st->u.if_st.then_stmts, st->u.if_st.then_count,
+                                  in_when, in_iso);
+            check_post_sync_block(prog, dl, st->u.if_st.else_stmts, st->u.if_st.else_count,
+                                  in_when, in_iso);
+        } else if (st->kind == ST_WHILE) {
+            check_post_sync_expr(prog, dl, st->u.while_st.cond, in_when, in_iso);
+            check_post_sync_block(prog, dl, st->u.while_st.body, st->u.while_st.body_count,
+                                  in_when, in_iso);
+        } else if (st->kind == ST_MATCH) {
+            check_post_sync_expr(prog, dl, st->u.match_st.scrutinee, in_when, in_iso);
+            for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
+                check_post_sync_block(prog, dl, st->u.match_st.arms[a].body,
+                                      st->u.match_st.arms[a].body_count, in_when, in_iso);
+            }
+        } else if (st->kind == ST_WITH) {
+            check_post_sync_expr(prog, dl, st->u.with_st.init, in_when, in_iso);
+            check_post_sync_block(prog, dl, st->u.with_st.body, st->u.with_st.body_count,
+                                  in_when, in_iso);
+        } else if (st->kind == ST_WITH_COWN) {
+            check_post_sync_expr(prog, dl, st->u.with_cown_st.init, in_when, in_iso);
+            check_post_sync_block(prog, dl, st->u.with_cown_st.body, st->u.with_cown_st.body_count,
+                                  in_when, in_iso);
+        } else if (st->kind == ST_WHEN) {
+            for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+                check_post_sync_block(prog, dl, st->u.when_st.arms[a].body,
+                                      st->u.when_st.arms[a].body_count, true, in_iso);
+            }
+        } else if (st->kind == ST_SCOPE) {
+            for (uint32_t sp = 0u; sp < st->u.scope_st.spawn_count; sp++) {
+                check_post_sync_block(prog, dl, st->u.scope_st.spawns[sp].body,
+                                      st->u.scope_st.spawns[sp].body_count, in_when, in_iso);
+            }
+        } else if (st->kind == ST_HANDLE) {
+            check_post_sync_block(prog, dl, st->u.handle_st.body, st->u.handle_st.body_count,
+                                  in_when, in_iso);
+        }
+    }
+}
+
+static void verify_post_sync_callgraph(Program *prog, DiagList *dl) {
+    if (dl->count != 0u) { return; }
+    bool prev_sync[RAIN_DECL_COUNT_MAX];
+    bool prev_scope[RAIN_DECL_COUNT_MAX];
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        prev_sync[i] = prog->fns[i].uses_cown_sync;
+        prev_scope[i] = prog->fns[i].uses_scope;
+    }
+    compute_sync_callgraph(prog);
+    bool gained = false;
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        if ((!prev_sync[i] && prog->fns[i].uses_cown_sync) ||
+            (!prev_scope[i] && prog->fns[i].uses_scope)) {
+            gained = true;
+            break;
+        }
+    }
+    if (!gained) { return; }
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        if (!prog->fns[i].is_extern) {
+            check_post_sync_block(prog, dl, prog->fns[i].body, prog->fns[i].body_count,
+                                  false, false);
+        }
+    }
+    for (uint32_t t = 0u; t < prog->test_count; t++) {
+        check_post_sync_block(prog, dl, prog->tests[t].body, prog->tests[t].body_count,
+                              false, false);
     }
 }
 
@@ -2588,6 +3144,7 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
             check_unconsumed_from(&ck, &env, 0u, prog->tests[t].line, "test block exit");
         }
     }
+    verify_post_sync_callgraph(prog, dl);
     env_sc.offset_bytes = env_sc.capacity_bytes;
     arena_release_top(arena, &env_sc);
     if (dl->count == 0u) {
