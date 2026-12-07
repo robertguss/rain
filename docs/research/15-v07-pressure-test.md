@@ -24,7 +24,17 @@ Linux x86-64 on an AMD EPYC 9554P VM, pinned to one logical CPU. Runs were inter
 | C17 `qsort` | 35.56 ms | 22.33–83.60 ms |
 | Rust `sort_unstable_by` | 5.70 ms | 2.92–9.03 ms |
 
-The specialized generated C calls the lifted comparator directly. The [compiler regression](../../tests/pr7_closure.py) verifies this on `Sort.sort_by` and exercises the fallback with dynamic arguments and when the 64-site module limit is reached. Clang already devirtualized the v0.6 comparator in the optimized single-site benchmark. The measured improvement leaves the 4–6 ms target open.
+The specialized generated C calls the lifted comparator directly. The [compiler regression](../../tests/pr7_closure.py) verifies this on `Sort.sort_by` and exercises the fallback with dynamic arguments and when the 64-site module limit is reached. Clang already devirtualized the v0.6 comparator in the optimized single-site benchmark. The initial run left the 4–6 ms target open.
+
+A second run pinned to logical CPU 5 used the same binaries and checksum with 20 interleaved samples and two warm-up rounds. Its tighter ranges showed no speedup from direct calls in this benchmark. Hoisting redundant bounds guards while retaining the same comparator calls also gave a 13 ms median (12–15 ms). The guard experiment stayed out of the implementation.
+
+| Variant | Confirmation median | Range |
+| --- | ---: | ---: |
+| Rain v0.6 | 12 ms | 12–13 ms |
+| Rain v0.7 fallback | 12 ms | 12–14 ms |
+| Rain v0.7 specialized | 13 ms | 12–13 ms |
+| C17 `qsort` | 22.05 ms | 21.78–22.97 ms |
+| Rust `sort_unstable_by` | 2.89 ms | 2.86–3.41 ms |
 
 ## Benchmark 5. 1,050 concurrent loopback connections
 
