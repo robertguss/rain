@@ -36,6 +36,8 @@ A second run pinned to logical CPU 5 used the same binaries and checksum with 20
 | C17 `qsort` | 22.05 ms | 21.78–22.97 ms |
 | Rust `sort_unstable_by` | 2.89 ms | 2.86–3.41 ms |
 
+Full LTO and profile-guided ThinLTO also measured 12 ms medians, matching their ThinLTO control over 20 interleaved samples. The profile was trained at four other input sizes. All three binaries produced the same 200,000-element checksum.
+
 ## Benchmark 5. 1,050 concurrent loopback connections
 
 Each server accepted 1,050 IPv4 loopback clients and waited for one byte from each. The driver connected in batches of 32, waited for acceptance after every batch, and held every socket open until the server acknowledged the last accept. Each server echoed all 1,050 bytes. Throughput includes the connect and echo phases. GNU `time` measured server peak RSS, and `/proc` supplied the thread count at the accept barrier. Results are medians over five runs on the same Linux VM.

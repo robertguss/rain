@@ -125,6 +125,20 @@ fn main() -> Int {
         run = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(path)],
                       {"RAIN_CHECK_LEAKS": "1", "UBSAN_OPTIONS": "halt_on_error=1"})
         assert run.returncode == 0 and run.stdout.strip() == "49", (run.stdout, run.stderr)
+        path.write_text("""module ScopeNames
+
+fn main() -> Int {
+    scope {
+        let _scope_5 = 7
+        let _cm_5 = 3
+        spawn [_scope_5, _cm_5] { print_int(_scope_5 +% _cm_5) }
+    }
+    return 0
+}
+""")
+        run = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(path)],
+                      {"RAIN_CHECK_LEAKS": "1", "UBSAN_OPTIONS": "halt_on_error=1"})
+        assert run.returncode == 0 and run.stdout.strip() == "10", (run.stdout, run.stderr)
         negatives = [
             ("let ticket = Ticket { id: 1 }", "_ = ticket.id", "", "R201"),
             ("let ticket = Ticket { id: 1 }", "_ = redeem(take ticket)",

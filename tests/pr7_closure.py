@@ -12,7 +12,7 @@ SPECIALIZED = re.compile(
     r"^static inline [^\n]+ rain_closure__clos_\d+\([^;\n]*\) \{\n(.*?)^}",
     re.MULTILINE | re.DOTALL,
 )
-DIRECT = re.compile(r" = rain_clos_\d+\(_rk_closure_env_")
+DIRECT = re.compile(r" = rain_clos_\d+\(rk_closure_env_")
 INDIRECT = re.compile(r"\)\.fn\(")
 
 
@@ -46,6 +46,11 @@ fn borrowed(observe: read fn(Int) -> Int, x: Int) -> Int {
     return observe(x)
 }
 
+fn capture_frame_name(observe: fn(Int) -> Int, _rk_closure_env_0: Int) -> Int {
+    let rk_closure_env_0 = 5
+    return observe(_rk_closure_env_0 +% rk_closure_env_0)
+}
+
 fn capture() -> Int {
     return select(|x| {
         return select(|inner| { return inner +% x })
@@ -72,8 +77,10 @@ fn main() -> Int {
     let selected = select(named)
     let mixed = fallback(named)
     let both = pair(named, |x| { return x +% 1 }, read n)
+    let offset = 3
+    let result = capture_frame_name(|x| { return x +% offset }, 7)
     if measured == 11 and selected == 21 and mixed == 29 and tally == 2
-        and both == 37 and capture() == 14 and unwrap_or(cross_module(), -1) == 2
+        and both == 37 and result == 15 and capture() == 14 and unwrap_or(cross_module(), -1) == 2
         and borrowed(read |x| { return x -% 7 }, 7) == 0 {
         return 0
     }
