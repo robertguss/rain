@@ -213,7 +213,6 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
-        pathlib.Path("/tmp/rain_v05d_telemetry.seg").unlink(missing_ok=True)
         for nid in (0, 1, 2):
             pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
         print(f"PASS [native run dev+san & release] {rel} -> {want}")
@@ -1578,7 +1577,6 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
-        pathlib.Path("/tmp/rain_v05d_telemetry.seg").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_resp_db.wal").unlink(missing_ok=True)
         pathlib.Path("/tmp/rain_resp_db.tmp").unlink(missing_ok=True)
         for nid in (0, 1, 2):
@@ -1770,57 +1768,30 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
                 pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
             if wrr.returncode != 0 or [ln.strip() for ln in wrr.stdout.strip().splitlines()] != wwant:
                 raise AssertionError(f"{wrel} TSan failed rc={wrr.returncode} out={wrr.stdout!r} err={wrr.stderr!r}")
-        sort_i = td / "sort.raini"
-        fmt_i = td / "fmt.raini"
-        sort_c = td / "sort.c"
-        fmt_c = td / "fmt.c"
-        resp_c = td / "resp_db.c"
-        resp_bin = td / "resp_db_tsan"
-        for icmd in [
-            [str(rainc), "iface", "std/sort.rain", "-o", str(sort_i)],
-            [str(rainc), "iface", "std/fmt.rain", "-o", str(fmt_i)],
-            [str(rainc), "emit-c", "--mode", "obj", "std/sort.rain", "-o", str(sort_c)],
-            [str(rainc), "emit-c", "--mode", "obj", "std/fmt.rain", "-o", str(fmt_c)],
-            [str(rainc), "emit-c", "--mode", "bin", "-I", str(sort_i), "-I", str(fmt_i), "examples/workloads/resp_db.rain", "-o", str(resp_c)],
-        ]:
-            ir = run_cmd(icmd)
-            if ir.returncode != 0:
-                raise AssertionError(f"resp_db TSan prep failed {icmd}: {ir.stderr}")
-        rcr = subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread", "-pthread", str(sort_c), str(fmt_c), str(resp_c), "-o", str(resp_bin), "-lm"], text=True, capture_output=True)
-        if rcr.returncode != 0:
-            raise AssertionError(f"compile resp_db TSan failed: {rcr.stderr}")
-        rrr = subprocess.run([str(resp_bin)], text=True, capture_output=True, timeout=20)
-        pathlib.Path("/tmp/rain_resp_db.wal").unlink(missing_ok=True)
-        pathlib.Path("/tmp/rain_resp_db.tmp").unlink(missing_ok=True)
-        if rrr.returncode != 0 or [ln.strip() for ln in rrr.stdout.strip().splitlines()] != ["1111"]:
-            raise AssertionError(f"resp_db TSan failed rc={rrr.returncode} out={rrr.stdout!r} err={rrr.stderr!r}")
-        utf8_i = td / "utf8.raini"
-        crypto_i = td / "crypto.raini"
-        json_i = td / "json.raini"
-        utf8_c = td / "utf8.c"
-        crypto_c = td / "crypto.c"
-        json_c = td / "json.c"
-        tel_c = td / "telemetry_node.c"
-        tel_bin = td / "telemetry_node_tsan"
-        for tcmd in [
-            [str(rainc), "iface", "std/utf8.rain", "-o", str(utf8_i)],
-            [str(rainc), "iface", "std/crypto.rain", "-o", str(crypto_i)],
-            [str(rainc), "iface", "std/json.rain", "-o", str(json_i)],
-            [str(rainc), "emit-c", "--mode", "obj", "std/utf8.rain", "-o", str(utf8_c)],
-            [str(rainc), "emit-c", "--mode", "obj", "std/crypto.rain", "-o", str(crypto_c)],
-            [str(rainc), "emit-c", "--mode", "obj", "std/json.rain", "-o", str(json_c)],
-            [str(rainc), "emit-c", "--mode", "bin", "-I", str(utf8_i), "-I", str(crypto_i), "-I", str(json_i), "-I", str(sort_i), "examples/workloads/telemetry_node.rain", "-o", str(tel_c)],
-        ]:
-            tr = run_cmd(tcmd)
-            if tr.returncode != 0:
-                raise AssertionError(f"telemetry_node TSan prep failed {tcmd}: {tr.stderr}")
-        tcr = subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread", "-pthread", str(utf8_c), str(crypto_c), str(json_c), str(sort_c), str(tel_c), "-o", str(tel_bin), "-lm"], text=True, capture_output=True)
-        if tcr.returncode != 0:
-            raise AssertionError(f"compile telemetry_node TSan failed: {tcr.stderr}")
-        trr = subprocess.run([str(tel_bin)], text=True, capture_output=True, timeout=20)
-        pathlib.Path("/tmp/rain_v05d_telemetry.seg").unlink(missing_ok=True)
-        if trr.returncode != 0 or [ln.strip() for ln in trr.stdout.strip().splitlines()] != ["2225"]:
-            raise AssertionError(f"telemetry_node TSan failed rc={trr.returncode} out={trr.stdout!r} err={trr.stderr!r}")
+        sys.path.insert(0, str(RAIN_CLI.parent))
+        import rain
+        for name, expected in [("resp_db", "1111"), ("telemetry_node", "2225")]:
+            source = (REPO_ROOT / "examples" / "workloads" / f"{name}.rain").resolve()
+            order, deps = rain.collect_module_order(source)
+            interfaces = {}
+            compiled = []
+            for idx, module in enumerate(order):
+                iface_args = [arg for d in deps[module] for arg in ("-I", interfaces[d])]
+                if module != source:
+                    iface = str(td / f"{name}_{idx}.raini")
+                    subprocess.run([rainc, "iface", *iface_args, module, "-o", iface], check=True)
+                    interfaces[module] = iface
+                c_file = td / f"{name}_{idx}.c"
+                mode = "bin" if module == source else "obj"
+                subprocess.run([rainc, "emit-c", "--mode", mode, *iface_args, module,
+                                "-o", c_file], check=True)
+                compiled.append(c_file)
+            exe = td / f"{name}_tsan"
+            subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread",
+                            "-pthread", *compiled, "-o", exe, "-lm"], check=True)
+            result = subprocess.run([exe], text=True, capture_output=True, timeout=30)
+            if result.returncode != 0 or result.stdout.splitlines() != [expected]:
+                raise AssertionError(f"{name} TSan failed: {result.stdout!r} {result.stderr}")
     print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, KV store, HTTP/1.1 TCP server, event broker, FrozenArena, retry/or, v03b/c, 3-node Raft-lite, RESP KV DB & Telemetry Node: 0 deadlocks, 0 races")
 
 
@@ -1862,12 +1833,13 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     with tempfile.TemporaryDirectory(prefix="rain-m43-tools-") as tmpd:
         td = pathlib.Path(tmpd)
+        shutil.copytree(REPO_ROOT / "examples", td / "examples")
         all_examples = sorted((REPO_ROOT / "examples").rglob("*.rain"))
         for ex in all_examples:
             r1 = run_cmd([sys.executable, str(RAIN_CLI), "format", str(ex)], env=env)
             if r1.returncode != 0:
                 raise AssertionError(f"rain format failed on {ex}: {r1.stderr}")
-            tmp_f = td / ex.name
+            tmp_f = td / ex.relative_to(REPO_ROOT)
             tmp_f.write_text(r1.stdout)
             r2 = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(tmp_f)], env=env)
             if r2.returncode != 0:
@@ -4686,8 +4658,10 @@ def check_v05b_float_and_derive(cache_dir: pathlib.Path) -> None:
 def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for mod in ("std/utf8.rain", "std/crypto.rain", "std/json.rain", "std/sort.rain"):
-        tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", mod], env=env)
-        if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+        tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "--json", mod], env=env)
+        wanted = 2 if mod == "std/json.rain" else 1
+        data = json.loads(tr.stdout) if tr.returncode == 0 else {}
+        if not data.get("ok") or data.get("passed") != wanted or data.get("failed") != 0:
             raise AssertionError(f"v05c std test failed for {mod}: {tr.stdout} {tr.stderr}")
 
     tr = run_cmd(
@@ -4739,8 +4713,15 @@ def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
             "    } close file_close(take f)\n"
             "    sim_crash_recover()\n"
             "    with var rf = try file_open(read p, 0) {\n"
-            "        let sz = try file_size(read rf)\n"
-            "        return ok(sz)\n"
+            "        with var b = try buf_new(21) {\n"
+            "            let n = try file_read_chunk(read rf, inout b, 21)\n"
+            "            let got = try buf_slice(read b, 0, n)\n"
+            "            let wanted = str_slice(\"SYNCED!!UNSYNCED_TAIL\")\n"
+            "            if n >= 8 and n < 21 and n <= slice_len(wanted) {\n"
+            "                if slice_eq(got, wanted[0 .. n]) { return ok(n) }\n"
+            "            }\n"
+            "            return err(101)\n"
+            "        } close buf_free(take b)\n"
             "    } close file_close(take rf)\n"
             "}\n"
             "test \"stream file crash\" {\n"
@@ -4836,10 +4817,10 @@ def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
         )
         if cc_r.returncode != 0:
             raise AssertionError(f"v05c DWARF compile failed: {cc_r.stderr}")
-        if sys.platform == "darwin" and shutil.which("dwarfdump"):
-            dw = run_cmd(["dwarfdump", "-l", str(o_file)])
+        if sys.platform == "darwin":
+            dw = run_cmd(["xcrun", "dwarfdump", "--debug-line", str(o_file)])
             if dw.returncode != 0 or "line_probe.rain" not in dw.stdout:
-                raise AssertionError(f"v05c DWARF line table missing .rain source: {dw.stdout[:400]}")
+                raise AssertionError(f"v05c DWARF line table missing .rain source: {dw.stderr} {dw.stdout[:400]}")
         elif shutil.which("readelf"):
             dw = run_cmd(["readelf", "--debug-dump=decodedline", str(o_file)])
             if dw.returncode != 0 or "line_probe.rain" not in dw.stdout:
@@ -5063,6 +5044,12 @@ def main() -> int:
         check_v05b_float_and_derive(cache_dir)
         check_v05c_io_std_and_dwarf(cache_dir)
         check_v05d_telemetry_vopr_hammer(cache_dir)
+        for suite in ("loops", "emitter", "traits", "io", "library", "tooling"):
+            result = run_cmd([sys.executable, "-B", f"tests/pr4_{suite}.py"],
+                             env={"RAIN_CACHE_DIR": str(cache_dir)})
+            if result.returncode != 0:
+                raise AssertionError(f"PR 4 {suite} regressions: {result.stdout}\n{result.stderr}")
+            print(result.stdout.strip())
         check_deterministic_sim(cache_dir)
         check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)

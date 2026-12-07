@@ -1443,6 +1443,79 @@ def SsoBytes.drop (b : SsoBytes) (s : Store) : SsoBytes × Store :=
   | .inline _ _ => (SsoBytes.empty, s)
   | .heap l _ => (SsoBytes.empty, s.freeLoc l)
 
+def SsoBytes.ownedLocs : SsoBytes → List Loc
+  | .inline _ _ => []
+  | .heap l _ => [l]
+
+structure SsoAssignment where
+  src : SsoBytes
+  dst : SsoBytes
+  store : Store
+
+def SsoBytes.overwrite (b dst : SsoBytes) (s : Store) : SsoAssignment :=
+  let moved := b.moveOut
+  { src := moved.2, dst := moved.1, store := (dst.drop s).2 }
+
+def SsoAssignment.unwind (a : SsoAssignment) (rest : List Loc) : Store × List Loc :=
+  unwindWithTrace a.store [] (a.dst.ownedLocs ++ a.src.ownedLocs ++ rest)
+
+def SsoBytes.OverwriteUnwindSafe (b : SsoBytes) (s : Store) : Prop :=
+  ∀ (dst : SsoBytes) (rest : List Loc),
+    let a := b.overwrite dst s
+    let out := a.unwind rest
+    let owned := dst.ownedLocs ++ (b.ownedLocs ++ rest)
+    a.src = SsoBytes.empty ∧ a.dst = b ∧
+    (∀ l r p, l ∈ dst.ownedLocs → s l = some { region := r, state := .alive p } →
+      a.store l = some { region := r, state := .freed }) ∧
+    (∀ l, l ∉ dst.ownedLocs → a.store l = s l) ∧
+    out.2 = b.ownedLocs ++ rest ∧
+    (∀ l r p, l ∈ owned → s l = some { region := r, state := .alive p } →
+      out.1 l = some { region := r, state := .freed }) ∧
+    (∀ l, l ∉ owned → out.1 l = s l)
+
+private theorem unwind_frees_in_region (stack : List Loc) (s : Store) (l : Loc) (r : Reg)
+    (hm : l ∈ stack) (st : SlotState) (hs : s l = some { region := r, state := st }) :
+    unwindCleanups s stack l = some { region := r, state := .freed } := by
+  induction stack generalizing s st with
+  | nil => cases hm
+  | cons target rest ih =>
+    by_cases heq : l = target
+    · subst target
+      exact unwindCleanups_preserves_freed rest _ l r (by simp [Store.freeLoc, hs])
+    · exact ih (s.freeLoc target) (List.mem_cons.mp hm |>.resolve_left heq) st
+        ((freeLoc_preserves_other s target l heq).trans hs)
+
+private theorem sso_overwrite_unwind (b : SsoBytes) (s : Store) : b.OverwriteUnwindSafe s := by
+  intro dst rest
+  let a := b.overwrite dst s
+  let owned := dst.ownedLocs ++ (b.ownedLocs ++ rest)
+  have hdrop : a.store = unwindCleanups s dst.ownedLocs := by cases dst <;> rfl
+  have hout : a.unwind rest = (unwindCleanups s owned, b.ownedLocs ++ rest) := by
+    unfold SsoAssignment.unwind
+    rw [unwindWithTrace_acc]
+    let stack := (b.ownedLocs ++ []) ++ rest
+    change (unwindCleanups a.store stack, stack) = _
+    dsimp only [stack]
+    rw [List.append_nil, hdrop]
+    cases dst <;> rfl
+  refine ⟨rfl, rfl, ?_, ?_, congrArg Prod.snd hout, ?_, ?_⟩
+  · intro l r p hm hs
+    change a.store l = _
+    rw [hdrop]
+    exact unwind_frees_in_region _ s l r hm (.alive p) hs
+  · intro l hn
+    change a.store l = _
+    rw [hdrop]
+    exact unwindCleanups_preserves_outer _ s l hn
+  · intro l r p hm hs
+    change (a.unwind rest).1 l = _
+    rw [hout]
+    exact unwind_frees_in_region _ s l r hm (.alive p) hs
+  · intro l hn
+    change (a.unwind rest).1 l = _
+    rw [hout]
+    exact unwindCleanups_preserves_outer _ s l hn
+
 theorem sso_move_drop_zero_leak (b : SsoBytes) (s : Store)
     (hlive : ∀ l len, b = .heap l len → ∃ r p, s l = some { region := r, state := .alive p }) :
     let moved := b.moveOut
@@ -1455,14 +1528,16 @@ theorem sso_move_drop_zero_leak (b : SsoBytes) (s : Store)
     afterSecondDrop = afterDstDrop ∧
     (∀ l len, b = .heap l len →
       (∃ r, afterDstDrop.2 l = some { region := r, state := .freed }) ∧
-      (∀ other, other ≠ l → afterDstDrop.2 other = s other)) := by
+      (∀ other, other ≠ l → afterDstDrop.2 other = s other)) ∧
+    b.OverwriteUnwindSafe s := by
+  have hsafe := sso_overwrite_unwind b s
   cases b with
   | inline len hle =>
-    refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+    refine ⟨rfl, rfl, rfl, rfl, ?_, hsafe⟩
     intro l n h
     cases h
   | heap ptr len =>
-    refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+    refine ⟨rfl, rfl, rfl, rfl, ?_, hsafe⟩
     intro l n heq
     injection heq with hl _
     subst hl

@@ -279,13 +279,14 @@ void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
         const VarBind *v = &env->items[i];
         if (v->moved || !var_borrows_owner(env, owner_b, owner_name, alt_owner, v)) { continue; }
         if (!v->is_for_borrow && !var_used_later(ck, v)) { continue; }
-        if (is_take && (v->is_ptr_view || v->is_arena_handle)) {
+        bool locks_mutation = v->is_ptr_view || v->is_for_borrow;
+        if (is_take && (locks_mutation || v->is_arena_handle)) {
             char msg[200];
             snprintf(msg, sizeof(msg), "cannot move or free '%s' while borrowed by '%s'",
                      owner_name, v->name);
             diag_add(ck->dl, "R105", line, col, msg,
                      "finish using borrowed view/handle before moving or freeing");
-        } else if (!is_take && v->is_ptr_view) {
+        } else if (!is_take && locks_mutation) {
             char msg[200];
             snprintf(msg, sizeof(msg), "cannot mutate '%s' while pointer view '%s' is live",
                      owner_name, v->name);
@@ -986,6 +987,7 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
             strcmp(c, "map_clear") == 0 || strcmp(c, "set_add") == 0 ||
             strcmp(c, "set_remove") == 0 || strcmp(c, "set_clear") == 0 ||
             strcmp(c, "list_push") == 0 || strcmp(c, "list_set") == 0 ||
+            strcmp(c, "list_swap") == 0 ||
             strcmp(c, "list_pop") == 0 || strcmp(c, "list_clear") == 0 ||
             strcmp(c, "buf_clear") == 0 || strcmp(c, "buf_push_byte") == 0 ||
             strcmp(c, "buf_append_bytes") == 0 || strcmp(c, "buf_append_slice") == 0 ||
@@ -2109,14 +2111,13 @@ static void check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     }
 }
 
-static void loop_push_frame(Checker *ck, const Env *env, uint32_t base, uint32_t sdepth) {
+static void loop_push_frame(Checker *ck, const Env *env) {
     assert(ck != NULL);
     assert(env != NULL);
     if (ck->loop_depth >= RAIN_AST_DEPTH_MAX) { return; }
     LoopFrame *lf = &ck->loop_stack[ck->loop_depth++];
     memset(lf, 0, sizeof(*lf));
-    lf->env_base = base;
-    lf->scope_depth = sdepth;
+    lf->env_base = env->count;
     lf->when_depth = ck->when_depth;
     lf->spawn_depth = ck->spawn_depth;
     lf->isolate_depth = ck->isolate_depth;
@@ -2162,7 +2163,7 @@ static void check_stmt_while(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                          scope_depth + 1u, st->u.while_st.cond};
         ck->block_stack[ck->block_depth++] = bs;
     }
-    loop_push_frame(ck, env, env->count, scope_depth + 1u);
+    loop_push_frame(ck, lenv);
     bool pre_lmut = ck->when_mutated;
     bool pre_lret = ck->when_saw_retry;
     ck->when_saw_retry = false;
@@ -2199,7 +2200,7 @@ static void check_stmt_for_range(Checker *ck, Stmt *st, Env *env, TypeRef *ret_t
                          scope_depth + 1u, NULL};
         ck->block_stack[ck->block_depth++] = bs;
     }
-    loop_push_frame(ck, env, base_cnt, scope_depth + 1u);
+    loop_push_frame(ck, lenv);
     bool pre_lmut = ck->when_mutated;
     bool pre_lret = ck->when_saw_retry;
     ck->when_saw_retry = false;
@@ -2251,6 +2252,10 @@ static void check_stmt_for_each(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty
     Env *lenv = env_clone(ck, env);
     drop_mut_cown_neqs(lenv);
     if (st->u.for_each_st.has_index) {
+        if (strcmp(st->u.for_each_st.index_name, st->u.for_each_st.item_name) == 0) {
+            diag_add(ck->dl, "R305", st->line, st->col, "duplicate loop binder",
+                     "use distinct names for the index and item");
+        }
         VarBind ib = make_local_bind(ck->prog, lenv, st->u.for_each_st.index_name,
                                      &TY_INT, false, false, scope_depth + 1u);
         env_push(ck, lenv, ib, st->line);
@@ -2267,7 +2272,7 @@ static void check_stmt_for_each(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty
         add_borrow_owner(xb.borrows_owners, &xb.borrows_owner_count, root);
     }
     if (xb.borrows_owner_count > 0u) {
-        xb.is_ptr_view = true;
+        if (!xb.is_free) { xb.is_ptr_view = true; }
         xb.is_for_borrow = true;
     }
     env_push(ck, lenv, xb, st->line);
@@ -2277,7 +2282,7 @@ static void check_stmt_for_each(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty
                          scope_depth + 1u, st->u.for_each_st.iter};
         ck->block_stack[ck->block_depth++] = bs;
     }
-    loop_push_frame(ck, env, base_cnt, scope_depth + 1u);
+    loop_push_frame(ck, lenv);
     bool pre_lmut = ck->when_mutated;
     bool pre_lret = ck->when_saw_retry;
     ck->when_saw_retry = false;
@@ -2325,6 +2330,10 @@ static bool check_stmt_break_continue(Checker *ck, const Stmt *st, const Env *en
             diag_add(ck->dl, "R208", st->line, st->col,
                      "cannot move outer non-Free variable before break/continue",
                      "borrow with 'read'/'inout' inside loops");
+        } else if (lf->outer_moved[k] && !env->items[k].moved && env->items[k].is_linear) {
+            diag_add(ck->dl, "R201", st->line, st->col,
+                     "cannot reinitialize moved outer linear variable before break/continue",
+                     "consume the replacement before leaving this iteration");
         }
     }
     return true;
@@ -2731,9 +2740,8 @@ static bool expr_has_flag(const Program *prog, const Expr *e, bool scope_only) {
 
 static bool closer_has_flag(const Program *prog, const char *mod, const char *fn, bool scope_only) {
     const FnDef *cfn = find_fn_def(prog, mod, fn);
-    if (scope_only) { return cfn != NULL && cfn->uses_scope; }
-    return (cfn != NULL && cfn->uses_cown_sync) || strncmp(fn, "tcp_", 4u) == 0 ||
-           strncmp(fn, "udp_", 4u) == 0 || strncmp(fn, "file_", 5u) == 0;
+    if (cfn != NULL) { return scope_only ? cfn->uses_scope : cfn->uses_cown_sync; }
+    return !scope_only && mod[0] == '\0' && is_sync_builtin_name(fn);
 }
 
 static bool stmt_has_flag_extra(const Program *prog, const Stmt *st, bool scope_only) {
@@ -2824,14 +2832,45 @@ static bool block_has_flag(const Program *prog, Stmt *const *stmts, uint32_t cou
     return false;
 }
 
+static bool derived_field_has_flag(const Program *prog, const char *tr, const TypeRef *ty,
+                                   bool scope_only) {
+    if (is_storage_width_type(ty)) { return false; }
+    const char *m = strcmp(tr, "Eq") == 0 ? "eq" : (strcmp(tr, "Hash") == 0 ? "hash" : "cmp");
+    const FnDef *fn = find_lowered_impl_fn(prog, tr, ty, m);
+    return fn != NULL && (scope_only ? fn->uses_scope : fn->uses_cown_sync);
+}
+
+static bool fn_body_has_flag(const Program *prog, const FnDef *fn, bool scope_only) {
+    if (!fn->is_derived) { return block_has_flag(prog, fn->body, fn->body_count, scope_only); }
+    const char *tr = fn->derived_trait;
+    const StructDef *sd = find_struct_def(prog, fn->derived_target);
+    if (sd != NULL) {
+        for (uint32_t f = 0u; f < sd->field_count; f++) {
+            if (derived_field_has_flag(prog, tr, sd->fields[f].type_ref, scope_only)) {
+                return true;
+            }
+        }
+    }
+    const EnumDef *ed = find_enum_def(prog, fn->derived_target);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            const VariantDef *vd = &ed->variants[v];
+            for (uint32_t f = 0u; f < vd->field_count; f++) {
+                if (derived_field_has_flag(prog, tr, vd->fields[f], scope_only)) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
 static bool update_sync_fn(const Program *prog, FnDef *fn) {
     if (fn->is_extern) { return false; }
     bool changed = false;
-    if (!fn->uses_cown_sync && block_has_flag(prog, fn->body, fn->body_count, false)) {
+    if (!fn->uses_cown_sync && fn_body_has_flag(prog, fn, false)) {
         fn->uses_cown_sync = true;
         changed = true;
     }
-    if (!fn->uses_scope && block_has_flag(prog, fn->body, fn->body_count, true)) {
+    if (!fn->uses_scope && fn_body_has_flag(prog, fn, true)) {
         fn->uses_scope = true;
         changed = true;
     }

@@ -1,5 +1,7 @@
 module Json
 
+import std.Utf8
+
 pub enum JsonVal {
     JNull,
     JBool(Bool),
@@ -160,6 +162,9 @@ fn parse_string[r](s: Slice(r), pos: inout Int) -> Result(Bytes, Int) {
             pos = pos +% 1
             if c == 34 {
                 let sl = try buf_slice(read out, 0, buf_len(read out))
+                if not Utf8.is_valid(sl) {
+                    return err(17)
+                }
                 return bytes_from_slice(sl)
             }
             if c < 32 {
@@ -528,6 +533,47 @@ fn encode_node(doc: read JsonDoc, idx: Int, out: inout ByteBuf, depth: Int) -> R
 
 pub fn encode(doc: read JsonDoc, out: inout ByteBuf) -> Result(Unit, Int) {
     return encode_node(read doc, doc.root, inout out, 0)
+}
+
+test "std json checks raw UTF-8 in strings and object keys" {
+    with var raw = try buf_new(32) {
+        for kind in 0 .. 2 {
+            buf_clear(inout raw)
+            if kind == 1 {
+                try buf_push_byte(inout raw, 123)
+            }
+            try buf_push_byte(inout raw, 34)
+            try buf_push_byte(inout raw, 128)
+            try buf_push_byte(inout raw, 34)
+            if kind == 1 {
+                try buf_append_slice(inout raw, str_slice(":0}"))
+            }
+            match parse(try buf_slice(read raw, 0, buf_len(read raw))) {
+                ok(doc) => {
+                    free_doc(take doc)
+                    return err(100)
+                }
+                err(e) => {
+                    expect_eq(e, 17)
+                }
+            }
+        }
+        buf_clear(inout raw)
+        try buf_push_byte(inout raw, 34)
+        try buf_push_byte(inout raw, 195)
+        try buf_push_byte(inout raw, 169)
+        try buf_append_slice(inout raw, str_slice("\\u20AC\""))
+        with doc = try parse(try buf_slice(read raw, 0, buf_len(read raw))) {
+            match try get_node(read doc, root_idx(read doc)) {
+                JsonVal.JStr(s) => {
+                    expect_eq(bytes_len(read s), 5)
+                }
+                _ => {
+                    return err(101)
+                }
+            }
+        } close free_doc(take doc)
+    } close buf_free(take raw)
 }
 
 test "std json rfc8259 parse encode and rejects" {

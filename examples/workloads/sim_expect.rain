@@ -1,0 +1,17 @@
+module SimExpect
+
+pub fn enabled(kind: Slice(static)) -> Bool {
+    return (slice_eq(kind, str_slice("net")) and sim_fault_fired(11)) or (slice_eq(kind, str_slice("oom")) and sim_fault_fired(2)) or (slice_eq(kind, str_slice("files")) and sim_fault_fired(10))
+}
+
+pub fn oom(c: Int) -> Bool {
+    return c == 2 and enabled(str_slice("oom"))
+}
+
+pub fn files(c: Int) -> Bool {
+    return c == 10 and enabled(str_slice("files"))
+}
+
+pub fn net(c: Int) -> Bool {
+    return c == 11 and enabled(str_slice("net"))
+}

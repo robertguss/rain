@@ -1,4 +1,5 @@
 #include <ctype.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -172,8 +173,14 @@ static int lex_num_or_ident(unsigned char c) {
             while (g_pos < g_len && isdigit((unsigned char)g_src[g_pos])) { g_pos++; }
         }
         if (is_flt) {
-            if (g_pos - num_start >= 64u) { return ILLEGAL; }
-            return FLOAT_LIT;
+            char buf[128];
+            size_t len = g_pos - num_start;
+            if (len >= sizeof(buf)) { return ILLEGAL; }
+            memcpy(buf, g_src + num_start, len);
+            buf[len] = '\0';
+            char *end = NULL;
+            double value = strtod(buf, &end);
+            return end == buf + len && isfinite(value) ? FLOAT_LIT : ILLEGAL;
         }
         if (ovf) { return ILLEGAL; }
         return INT_LIT;

@@ -73,7 +73,7 @@ def main() -> int:
             print(f"FAIL accept/{p.name}: {r.stderr.strip()}")
         else:
             print(f"PASS accept/{p.name}")
-    for sub in ("examples", "stage1"):
+    for sub in ("examples", "stage1", "std"):
         sub_dir = ROOT.parent / sub
         if sub_dir.is_dir():
             for p in sorted(sub_dir.rglob("*.rain")):

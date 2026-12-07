@@ -4,7 +4,10 @@ import std.Utf8
 import std.Crypto
 import std.Json
 import std.Sort
+import SimExpect
 
+const BAD_PACKET: Int = 301
+const LOG_ERROR_BASE: Int = 1000
 const FRAME_MAGIC: Int = 21582
 const LOG_MAGIC: Int = 19534
 const HMAC_SECRET: Slice(static) = str_slice("rain-v05-telemetry-secret-key")
@@ -57,7 +60,10 @@ fn agg_record(aggs: inout Map(MetricKey, MetricAgg), host: read Bytes, metric: r
             let nxt = MetricAgg { count: cur.count +% 1, sum: cur.sum + val, min_v: float_min(cur.min_v, val), max_v: float_max(cur.max_v, val) }
             _ = try map_put(inout aggs, read key, nxt)
         }
-        err(_) => {
+        err(e) => {
+            if e != 1 {
+                return err(e)
+            }
             let init_a = MetricAgg { count: 1, sum: val, min_v: val, max_v: val }
             _ = try map_put(inout aggs, read key, init_a)
         }
@@ -72,117 +78,88 @@ fn sign_json_packet(body: Slice(static), out: inout ByteBuf) -> Result(Unit, Int
     return buf_append_slice(inout out, body)
 }
 
+fn sample_field(doc: read JsonDoc, name: read Bytes) -> Result(JsonVal, Int) {
+    match Json.obj_get(read doc, Json.root_idx(read doc), read name) {
+        ok(idx) => {
+            return Json.get_node(read doc, idx)
+        }
+        err(e) => {
+            if e == 1 or e == 2 {
+                return err(BAD_PACKET)
+            }
+            return err(e)
+        }
+    }
+}
+
+fn sample_string(doc: read JsonDoc, name: read Bytes) -> Result(Bytes, Int) {
+    match try sample_field(read doc, read name) {
+        JsonVal.JStr(s) => {
+            return ok(s)
+        }
+        _ => {
+            return err(BAD_PACKET)
+        }
+    }
+}
+
+fn decode_sample(doc: read JsonDoc) -> Result(ParsedSample, Int) {
+    let host = try sample_string(read doc, "host")
+    let metric = try sample_string(read doc, "metric")
+    match try sample_field(read doc, "val") {
+        JsonVal.JNum(v) => {
+            if not float_is_finite(v) {
+                return err(BAD_PACKET)
+            }
+            return ok(ParsedSample { host: host, metric: metric, val: v })
+        }
+        _ => {
+            return err(BAD_PACKET)
+        }
+    }
+}
+
 fn parse_authenticated_udp(raw: read ByteBuf) -> Result(ParsedSample, Int) {
     let raw_n = buf_len(read raw)
     let sl = try buf_slice(read raw, 0, raw_n)
     let n = slice_len(sl)
     if n < 66 {
-        return err(1)
+        return err(BAD_PACKET)
     }
     if sl[64] != 124 {
-        return err(1)
+        return err(BAD_PACKET)
     }
     let sig_sl = sl[0 .. 64]
     let body_sl = sl[65 .. n]
     if not Utf8.is_valid(body_sl) {
-        return err(1)
+        return err(BAD_PACKET)
     }
     let want_mac = try Crypto.hmac_sha256_hex(HMAC_SECRET, body_sl)
     let want_sl = try bytes_slice(read want_mac, 0, bytes_len(read want_mac))
     if not Crypto.ct_eq(sig_sl, want_sl) {
-        return err(1)
+        return err(BAD_PACKET)
     }
-    let iso_r = isolate {
+    return isolate {
         match Json.parse(body_sl) {
-            err(_) => {
-                panic(11)
+            err(e) => {
+                if e == 1 or (e >= 10 and e <= 36) {
+                    panic(BAD_PACKET)
+                }
+                panic(e)
             }
             ok(doc) => {
                 defer Json.free_doc(take doc)
-                let root = Json.root_idx(read doc)
-                var hi = -1
-                match Json.obj_get(read doc, root, "host") {
-                    ok(x) => {
-                        hi = x
+                match decode_sample(read doc) {
+                    ok(sample) => {
+                        yield sample
                     }
-                    err(_) => {
-                        panic(12)
+                    err(e) => {
+                        panic(e)
                     }
                 }
-                var mi = -1
-                match Json.obj_get(read doc, root, "metric") {
-                    ok(x) => {
-                        mi = x
-                    }
-                    err(_) => {
-                        panic(13)
-                    }
-                }
-                var vi = -1
-                match Json.obj_get(read doc, root, "val") {
-                    ok(x) => {
-                        vi = x
-                    }
-                    err(_) => {
-                        panic(14)
-                    }
-                }
-                var h_str = ""
-                match Json.get_node(read doc, hi) {
-                    ok(node) => {
-                        match node {
-                            JsonVal.JStr(s) => {
-                                h_str = s
-                            }
-                            _ => {
-                                panic(15)
-                            }
-                        }
-                    }
-                    err(_) => {
-                        panic(15)
-                    }
-                }
-                var m_str = ""
-                match Json.get_node(read doc, mi) {
-                    ok(node) => {
-                        match node {
-                            JsonVal.JStr(s) => {
-                                m_str = s
-                            }
-                            _ => {
-                                panic(16)
-                            }
-                        }
-                    }
-                    err(_) => {
-                        panic(16)
-                    }
-                }
-                var fv = 0.0
-                match Json.get_node(read doc, vi) {
-                    ok(node) => {
-                        match node {
-                            JsonVal.JNum(v) => {
-                                fv = v
-                            }
-                            _ => {
-                                panic(17)
-                            }
-                        }
-                    }
-                    err(_) => {
-                        panic(17)
-                    }
-                }
-                if not float_is_finite(fv) {
-                    panic(18)
-                }
-                yield ParsedSample { host: h_str, metric: m_str, val: fv }
             }
         }
     }
-    return iso_r
 }
 
 fn parse_tcp_frames(raw: read ByteBuf, aggs: inout Map(MetricKey, MetricAgg)) -> Result(Int, Int) {
@@ -211,43 +188,48 @@ fn parse_tcp_frames(raw: read ByteBuf, aggs: inout Map(MetricKey, MetricAgg)) ->
     return ok(ingested)
 }
 
-fn write_segmented_log(path: read Bytes, aggs: read Map(MetricKey, MetricAgg)) -> Result(Int, Int) with Files {
+value struct LogCommit {
+    records: Int,
+    size: Int,
+    scaled_sum: Int
+}
+
+fn write_segmented_log(path: read Bytes, aggs: read Map(MetricKey, MetricAgg)) -> Result(LogCommit, Int) with Files {
     with var keys = try map_keys(read aggs) {
         Sort.sort_list(inout keys)
         with var f = try file_open(read path, 1) {
-            var written = 0
+            var size = 0
+            var scaled = 0
             for k in read keys {
-                match map_get(read aggs, read k) {
-                    ok(agg) => {
-                        let hl = bytes_len(read k.host)
-                        let ml = bytes_len(read k.metric)
-                        if hl > 65535 or ml > 65535 {
-                            return err(1)
-                        }
-                        let hdr = LogRecHdr { magic: LOG_MAGIC, flags: 1, host_len: hl, metric_len: ml, reading: agg.sum }
-                        with var rec = try buf_new(64) {
-                            try wire_append(inout rec, hdr)
-                            try buf_append_bytes(inout rec, read k.host)
-                            try buf_append_bytes(inout rec, read k.metric)
-                            _ = try file_write_chunk(read f, read rec)
-                            written = written +% 1
-                        } close buf_free(take rec)
-                    }
-                    err(_) => {
-                    }
+                let agg = try map_get(read aggs, read k)
+                let hl = bytes_len(read k.host)
+                let ml = bytes_len(read k.metric)
+                if hl > 65535 or ml > 65535 {
+                    return err(1)
                 }
+                let hdr = LogRecHdr { magic: LOG_MAGIC, flags: 1, host_len: hl, metric_len: ml, reading: agg.sum }
+                with var rec = try buf_new(64) {
+                    try wire_append(inout rec, hdr)
+                    try buf_append_bytes(inout rec, read k.host)
+                    try buf_append_bytes(inout rec, read k.metric)
+                    let wrote = try file_write_chunk(read f, read rec)
+                    if wrote != buf_len(read rec) {
+                        return err(101)
+                    }
+                    size = size +% wrote
+                } close buf_free(take rec)
+                scaled = scaled +% try float_to_int(float_trunc(agg.sum * 10.0))
             }
             try file_sync_fd(read f)
-            let sz = try file_size(read f)
-            if sz < 0 {
+            if try file_size(read f) != size or list_len(read keys) != map_len(read aggs) {
                 return err(101)
             }
-            return ok(written)
+            return ok(LogCommit { records: list_len(read keys), size: size, scaled_sum: scaled })
         } close file_close(take f)
     } close list_free(take keys)
 }
 
-fn replay_segmented_log(path: read Bytes) -> Result(Int, Int) with Files {
+fn replay_segmented_log(path: read Bytes, commit: LogCommit, expected: inout Map(MetricKey, MetricAgg)) -> Result(Int, Int) with Files {
     with var f = try file_open(read path, 0) {
         let fsz = try file_size(read f)
         _ = try file_seek(read f, 0)
@@ -258,7 +240,7 @@ fn replay_segmented_log(path: read Bytes) -> Result(Int, Int) with Files {
                     break
                 }
             }
-            if buf_len(read raw) != fsz {
+            if buf_len(read raw) != fsz or fsz < commit.size {
                 return err(102)
             }
             let sl = try buf_slice(read raw, 0, buf_len(read raw))
@@ -266,24 +248,35 @@ fn replay_segmented_log(path: read Bytes) -> Result(Int, Int) with Files {
             let hsz = wire_size(LogRecHdr)
             var off = 0
             var sum_int = 0
-            while off >= 0 and off <= 65536 {
+            var records = 0
+            while off >= 0 and off <= 65536 and off < commit.size {
                 let hend = off + hsz
                 if hend > total {
                     break
                 }
                 let hdr = wire_view(LogRecHdr, sl[off .. hend])
-                if hdr.magic != LOG_MAGIC {
+                if hdr.magic != LOG_MAGIC or hdr.flags != 1 {
                     break
                 }
                 let body_end = hend + hdr.host_len + hdr.metric_len
-                if body_end > total {
+                if body_end > total or body_end > commit.size {
                     break
                 }
-                if float_is_finite(hdr.reading) {
-                    let iv = try float_to_int(float_trunc(hdr.reading * 10.0))
-                    sum_int = sum_int +% iv
+                let host = try bytes_from_slice(try buf_slice(read raw, hend, hdr.host_len))
+                let metric = try bytes_from_slice(try buf_slice(read raw, hend +% hdr.host_len, hdr.metric_len))
+                let key = MetricKey { host: host, metric: metric }
+                let agg = try map_get(read expected, read key)
+                if not float_is_finite(hdr.reading) or not (agg.sum == hdr.reading) {
+                    return err(103)
                 }
+                _ = try map_remove(inout expected, read key)
+                let iv = try float_to_int(float_trunc(hdr.reading * 10.0))
+                sum_int = sum_int +% iv
+                records = records +% 1
                 off = body_end
+            }
+            if records != commit.records or off != commit.size or map_len(read expected) != 0 {
+                return err(103)
             }
             return ok(sum_int)
         } close buf_free(take raw)
@@ -308,7 +301,7 @@ fn run_udp_sender(port_c: Cown(Int)) -> Result(Unit, Int) with Net {
             try sign_json_packet(str_slice("{\"host\":\"edge-alpha-long-hostname-sso\",\"metric\":\"cpu_temp\",\"val\":17.5}"), inout pkt)
             _ = try udp_send_to(read cli, dst_port, read pkt)
             buf_clear(inout pkt)
-            try buf_append_bytes(inout pkt, "0000000000000000000000000000000000000000000000000000000000000000|{\"host\":\"evil\",\"metric\":\"x\",\"val\":999.0}")
+            try buf_append_slice(inout pkt, str_slice("0000000000000000000000000000000000000000000000000000000000000000|{\"host\":\"evil\",\"metric\":\"x\",\"val\":999.0}"))
             _ = try udp_send_to(read cli, dst_port, read pkt)
             buf_clear(inout pkt)
             try sign_json_packet(str_slice("{\"host\":\"edge-beta\",\"metric\":\"bad_json\""), inout pkt)
@@ -349,13 +342,15 @@ fn run_tcp_sender(port_c: Cown(Int)) -> Result(Unit, Int) with Net {
                         let f2 = TelemetryBinFrame { magic: FRAME_MAGIC, flags: 1, node_id: 7, temp: 4.5, reading: 25.0 }
                         try wire_append(inout out, f1)
                         try wire_append(inout out, f2)
-                        _ = try tcp_send_buf(read s, read out)
+                        if try tcp_send_buf(read s, read out) != buf_len(read out) {
+                            return err(104)
+                        }
                     } close buf_free(take out)
                 } close tcp_close_stream(take s)
                 return ok(())
             }
             err(e) => {
-                if sim_is_active() and tries < 32 {
+                if e == 11 and sim_is_active() and tries < 32 {
                     sim_yield()
                     continue
                 }
@@ -366,7 +361,61 @@ fn run_tcp_sender(port_c: Cown(Int)) -> Result(Unit, Int) with Net {
     return ok(())
 }
 
-fn run_node_server(udp_port_c: Cown(Int), tcp_port_c: Cown(Int), log_path: read Bytes) -> Result(Int, Int) with Net, Files {
+value struct SenderState {
+    ready: Bool,
+    succeeded: Bool,
+    code: Int
+}
+
+fn sender_status(done: Cown(SenderState)) -> Result(Unit, Int) {
+    let status = when (read done) {
+        if not done.ready {
+            retry
+        }
+        yield done
+    }
+    if status.succeeded {
+        return ok(())
+    }
+    return err(status.code)
+}
+
+fn publish_status(done: Cown(SenderState), result: Result(Unit, Int)) -> Unit {
+    let status = SenderState { ready: true, succeeded: is_ok(result), code: unwrap_err_or(result, 0) }
+    when (inout done) {
+        done = status
+    }
+}
+
+value struct ReplayResult {
+    expected: Int,
+    replayed: Int
+}
+
+fn commit_and_replay(path: read Bytes, aggs: inout Map(MetricKey, MetricAgg)) -> Result(ReplayResult, Int) with Files {
+    let commit = try write_segmented_log(read path, read aggs)
+    if sim_is_active() {
+        with var uf = try file_open(read path, 2) {
+            with var junk = try buf_new(16) {
+                try buf_append_bytes(inout junk, "UNSYNCED_GARBAGE")
+                _ = try file_write_chunk(read uf, read junk)
+            } close buf_free(take junk)
+        } close file_close(take uf)
+        sim_crash_recover()
+    }
+    let replayed = try replay_segmented_log(read path, commit, inout aggs)
+    return ok(ReplayResult { expected: commit.scaled_sum, replayed: replayed })
+}
+
+fn expected_fault(code: Int) -> Bool {
+    if code >= LOG_ERROR_BASE {
+        let e = code -% LOG_ERROR_BASE
+        return SimExpect.oom(e) or SimExpect.files(e)
+    }
+    return SimExpect.oom(code) or SimExpect.net(code)
+}
+
+fn run_node_server(udp_port_c: Cown(Int), tcp_port_c: Cown(Int), udp_done: Cown(SenderState), tcp_done: Cown(SenderState), log_path: read Bytes) -> Result(ReplayResult, Int) with Net, Files {
     with var usock = try udp_bind(0) {
         with var lst = try tcp_listen(0) {
             try udp_set_timeout(read usock, 200)
@@ -378,6 +427,20 @@ fn run_node_server(udp_port_c: Cown(Int), tcp_port_c: Cown(Int), log_path: read 
                 }
                 when (inout tcp_port_c) {
                     tcp_port_c = tp
+                }
+                let udp_status = sender_status(udp_done)
+                let tcp_status = sender_status(tcp_done)
+                if not is_ok(udp_status) and not is_ok(tcp_status) {
+                    let tcp_error = unwrap_err_or(tcp_status, 0)
+                    if not SimExpect.oom(tcp_error) and not SimExpect.net(tcp_error) {
+                        return err(tcp_error)
+                    }
+                }
+                if not is_ok(udp_status) {
+                    return err(unwrap_err_or(udp_status, 0))
+                }
+                if not is_ok(tcp_status) {
+                    return err(unwrap_err_or(tcp_status, 0))
                 }
                 var udp_seen = 0
                 var udp_valid = 0
@@ -391,12 +454,15 @@ fn run_node_server(udp_port_c: Cown(Int), tcp_port_c: Cown(Int), log_path: read 
                                         try agg_record(inout aggs, read sample.host, read sample.metric, sample.val)
                                         udp_valid = udp_valid +% 1
                                     }
-                                    err(_) => {
+                                    err(e) => {
+                                        if e != BAD_PACKET {
+                                            return err(e)
+                                        }
                                     }
                                 }
                             }
                             err(e) => {
-                                if e == 12 {
+                                if e == 12 and SimExpect.enabled(str_slice("net")) {
                                     break
                                 }
                                 return err(e)
@@ -404,7 +470,10 @@ fn run_node_server(udp_port_c: Cown(Int), tcp_port_c: Cown(Int), log_path: read 
                         }
                     } close buf_free(take rx)
                 }
-                if not sim_is_active() and udp_valid != 3 {
+                if udp_valid > 3 or udp_seen -% udp_valid > 2 {
+                    return err(110)
+                }
+                if udp_valid != 3 and not SimExpect.enabled(str_slice("net")) {
                     return err(110)
                 }
                 match tcp_accept(read lst) {
@@ -419,7 +488,7 @@ fn run_node_server(udp_port_c: Cown(Int), tcp_port_c: Cown(Int), log_path: read 
                                     }
                                 }
                                 let tcp_n = try parse_tcp_frames(read tbuf, inout aggs)
-                                if not sim_is_active() and tcp_n != 2 {
+                                if tcp_n != 2 {
                                     return err(111)
                                 }
                             } close buf_free(take tbuf)
@@ -429,37 +498,35 @@ fn run_node_server(udp_port_c: Cown(Int), tcp_port_c: Cown(Int), log_path: read 
                         return err(e)
                     }
                 }
-                let rec_n = try write_segmented_log(read log_path, read aggs)
-                if not sim_is_active() and rec_n != 3 {
-                    return err(112)
+                match commit_and_replay(read log_path, inout aggs) {
+                    ok(report) => {
+                        return ok(report)
+                    }
+                    err(e) => {
+                        return err(LOG_ERROR_BASE +% e)
+                    }
                 }
-                if sim_is_active() {
-                    with var uf = try file_open(read log_path, 2) {
-                        with var junk = try buf_new(16) {
-                            try buf_append_bytes(inout junk, "UNSYNCED_GARBAGE")
-                            _ = file_write_chunk(read uf, read junk)
-                        } close buf_free(take junk)
-                    } close file_close(take uf)
-                    sim_crash_recover()
-                }
-                let replayed = try replay_segmented_log(read log_path)
-                return ok(replayed)
             } close map_free(take aggs)
         } close tcp_close_listener(take lst)
     } close udp_close(take usock)
 }
 
-fn run_workload() -> Result(Int, Int) with Net, Files {
-    let log_path = "/tmp/rain_v05d_telemetry.seg"
-    if file_exists(read log_path) {
-        _ = file_remove(read log_path)
+fn run_workload() -> Result(ReplayResult, Int) with Net, Files {
+    var log_path = "/tmp/rain_telemetry."
+    if not sim_is_active() {
+        handle Env with OsEnv {
+            try bytes_append_int(inout log_path, process_id())
+        }
     }
-    var result: Result(Int, Int) = err(1)
+    var result: Result(ReplayResult, Int) = err(1)
     let udp_port_c = cown_new(0)
     let tcp_port_c = cown_new(0)
+    let pending = SenderState { ready: false, succeeded: false, code: 0 }
+    let udp_done = cown_new(pending)
+    let tcp_done = cown_new(pending)
     scope {
-        spawn [udp_port_c, tcp_port_c, log_path, var result] {
-            result = run_node_server(udp_port_c, tcp_port_c, read log_path)
+        spawn [udp_port_c, tcp_port_c, udp_done, tcp_done, log_path, var result] {
+            result = run_node_server(udp_port_c, tcp_port_c, udp_done, tcp_done, read log_path)
             when (inout udp_port_c) {
                 udp_port_c = -1
             }
@@ -467,15 +534,15 @@ fn run_workload() -> Result(Int, Int) with Net, Files {
                 tcp_port_c = -1
             }
         }
-        spawn [udp_port_c] {
-            _ = run_udp_sender(udp_port_c)
+        spawn [udp_port_c, udp_done] {
+            publish_status(udp_done, run_udp_sender(udp_port_c))
         }
-        spawn [tcp_port_c] {
-            _ = run_tcp_sender(tcp_port_c)
+        spawn [tcp_port_c, tcp_done] {
+            publish_status(tcp_done, run_tcp_sender(tcp_port_c))
         }
     }
     if not sim_is_active() and file_exists(read log_path) {
-        _ = file_remove(read log_path)
+        try file_remove(read log_path)
     }
     return result
 }
@@ -484,10 +551,21 @@ fn main() -> Int {
     var out = -1
     handle Files with OsFiles {
         handle Net with IoUring {
-            out = unwrap_or(run_workload(), -1)
+            match run_workload() {
+                ok(v) => {
+                    if v.expected == v.replayed {
+                        out = v.replayed
+                    }
+                }
+                err(_) => {
+                }
+            }
         }
     }
     print_int(out)
+    if out < 0 {
+        return 1
+    }
     return 0
 }
 
@@ -496,14 +574,13 @@ test "telemetry_node_vopr_end_to_end" {
         handle Net with IoUring {
             match run_workload() {
                 ok(v) => {
-                    if not sim_is_active() {
-                        expect_eq(v, 2225)
-                    } else {
-                        expect(v >= 0)
+                    expect_eq(v.replayed, v.expected)
+                    if not SimExpect.enabled(str_slice("net")) {
+                        expect_eq(v.replayed, 2225)
                     }
                 }
                 err(c) => {
-                    if not sim_is_active() or c >= 100 {
+                    if not expected_fault(c) {
                         return err(c)
                     }
                 }

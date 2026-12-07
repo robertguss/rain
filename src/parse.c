@@ -1693,8 +1693,11 @@ static uint32_t parse_derive_clause(Parser *p, char out[][RAIN_IDENT_LEN_MAX]) {
         if (cnt < RAIN_TRAIT_BOUND_MAX) {
             copy_ident(out[cnt++], tr);
         } else {
+            char hint[64];
+            snprintf(hint, sizeof(hint), "derive at most %u traits",
+                     (unsigned)RAIN_TRAIT_BOUND_MAX);
             diag_add(p->dl, "R003", tr.line, tr.col, "too many traits in derive(...)",
-                     "derive at most 8 traits");
+                     hint);
         }
     } while (match_tok(p, TK_COMMA) && !p->failed);
     (void)expect_tok(p, TK_RPAREN, "')'");

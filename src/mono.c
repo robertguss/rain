@@ -467,8 +467,11 @@ static bool mono_mangle_name(MonoCtx *ctx, const char *base, TypeRef *const *arg
     return true;
 }
 
+static void rewrite_type(MonoCtx *ctx, TypeRef *ty, uint32_t line, uint32_t depth);
+
 static bool instantiate_struct(MonoCtx *ctx, const StructDef *gs, TypeRef *const *targs,
-                               uint32_t tcnt, char out_name[RAIN_IDENT_LEN_MAX], uint32_t line) {
+                               uint32_t tcnt, char out_name[RAIN_IDENT_LEN_MAX], uint32_t line,
+                               uint32_t depth) {
     assert(ctx != NULL);
     assert(gs != NULL);
     if (tcnt != gs->type_param_count) {
@@ -513,16 +516,20 @@ static bool instantiate_struct(MonoCtx *ctx, const StructDef *gs, TypeRef *const
         }
     }
     ctx->prog->structs[ctx->prog->struct_count++] = sd;
-    synthesize_derived_for_struct(ctx->arena, ctx->prog,
-                                  &ctx->prog->structs[ctx->prog->struct_count - 1u],
-                                  false, ctx->dl);
     ctx->mono_count += 1u;
     ctx->changed = true;
+    if (sd.derive_count > 0u) {
+        for (uint32_t i = 0u; i < sd.field_count; i++) {
+            rewrite_type(ctx, sd.fields[i].type_ref, sd.fields[i].line, depth + 1u);
+        }
+        synthesize_derived_for_struct(ctx->arena, ctx->prog, &sd, false, ctx->dl);
+    }
     return true;
 }
 
 static bool instantiate_enum(MonoCtx *ctx, const EnumDef *ge, TypeRef *const *targs,
-                             uint32_t tcnt, char out_name[RAIN_IDENT_LEN_MAX], uint32_t line) {
+                             uint32_t tcnt, char out_name[RAIN_IDENT_LEN_MAX], uint32_t line,
+                             uint32_t depth) {
     assert(ctx != NULL);
     assert(ge != NULL);
     if (tcnt != ge->type_param_count) {
@@ -569,11 +576,16 @@ static bool instantiate_enum(MonoCtx *ctx, const EnumDef *ge, TypeRef *const *ta
         }
     }
     ctx->prog->enums[ctx->prog->enum_count++] = ed;
-    synthesize_derived_for_enum(ctx->arena, ctx->prog,
-                                &ctx->prog->enums[ctx->prog->enum_count - 1u],
-                                false, ctx->dl);
     ctx->mono_count += 1u;
     ctx->changed = true;
+    if (ed.derive_count > 0u) {
+        for (uint32_t v = 0u; v < ed.variant_count; v++) {
+            for (uint32_t f = 0u; f < ed.variants[v].field_count; f++) {
+                rewrite_type(ctx, ed.variants[v].fields[f], ed.variants[v].line, depth + 1u);
+            }
+        }
+        synthesize_derived_for_enum(ctx->arena, ctx->prog, &ed, false, ctx->dl);
+    }
     return true;
 }
 
@@ -626,7 +638,8 @@ static bool instantiate_fn(MonoCtx *ctx, const FnDef *gf, TypeRef *const *targs,
 
 static void rewrite_type(MonoCtx *ctx, TypeRef *ty, uint32_t line, uint32_t depth) {
     assert(ctx != NULL);
-    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return; }
+    if (ty == NULL) { return; }
+    if (depth >= RAIN_AST_DEPTH_MAX) { report_mono_depth(ctx, line); return; }
     uint32_t ac = type_arg_count(ty);
     for (uint32_t i = 0u; i < ac; i++) {
         rewrite_type(ctx, type_arg_at(ty, i), line, depth + 1u);
@@ -648,7 +661,7 @@ static void rewrite_type(MonoCtx *ctx, TypeRef *ty, uint32_t line, uint32_t dept
             else { rargs[rc++] = type_arg_at(ty, i); }
         }
         char mname[RAIN_IDENT_LEN_MAX];
-        if (!instantiate_struct(ctx, gs, targs, tc, mname, line)) { return; }
+        if (!instantiate_struct(ctx, gs, targs, tc, mname, line, depth)) { return; }
         strcpy(ty->name, mname);
         ty->arg0 = NULL;
         ty->arg1 = NULL;
@@ -666,7 +679,7 @@ static void rewrite_type(MonoCtx *ctx, TypeRef *ty, uint32_t line, uint32_t dept
         TypeRef *targs[RAIN_TYPE_PARAM_MAX];
         for (uint32_t i = 0u; i < ge->type_param_count; i++) { targs[i] = type_arg_at(ty, i); }
         char mname[RAIN_IDENT_LEN_MAX];
-        if (!instantiate_enum(ctx, ge, targs, ge->type_param_count, mname, line)) { return; }
+        if (!instantiate_enum(ctx, ge, targs, ge->type_param_count, mname, line, depth)) { return; }
         strcpy(ty->name, mname);
         ty->arg0 = NULL;
         ty->arg1 = NULL;
@@ -828,7 +841,8 @@ static TypeRef *infer_io_handle_mono(MonoCtx *ctx, const char *c, TypeRef *t_int
         strcmp(c, "udp_send_to") == 0) {
         return type_make(ctx->arena, "Result", t_int, t_int);
     }
-    if (strcmp(c, "file_sync_fd") == 0 || strcmp(c, "udp_set_timeout") == 0) {
+    if (strcmp(c, "file_sync_fd") == 0 || strcmp(c, "udp_set_timeout") == 0 ||
+        strcmp(c, "list_swap") == 0) {
         return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
     }
     if (strcmp(c, "file_close") == 0 || strcmp(c, "udp_close") == 0) {
@@ -838,7 +852,7 @@ static TypeRef *infer_io_handle_mono(MonoCtx *ctx, const char *c, TypeRef *t_int
         return type_make(ctx->arena, "Result",
                          type_make(ctx->arena, "UdpSocket", NULL, NULL), t_int);
     }
-    if (strcmp(c, "udp_local_port") == 0) { return t_int; }
+    if (strcmp(c, "udp_local_port") == 0 || strcmp(c, "process_id") == 0) { return t_int; }
     if (strcmp(c, "udp_recv_from_buf") == 0) {
         return type_make(ctx->arena, "Result",
                          type_make(ctx->arena, "UdpPacket", NULL, NULL), t_int);
@@ -885,7 +899,8 @@ static TypeRef *infer_sys_or_math_mono(MonoCtx *ctx, const char *c, TypeRef *t_i
     if (strcmp(c, "buf_append_float") == 0) {
         return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
     }
-    if (strcmp(c, "file_exists") == 0 || strcmp(c, "sim_is_active") == 0) {
+    if (strcmp(c, "file_exists") == 0 || strcmp(c, "sim_is_active") == 0 ||
+        strcmp(c, "sim_fault_fired") == 0) {
         return type_make(ctx->arena, "Bool", NULL, NULL);
     }
     if (strcmp(c, "bytes_slice") == 0 || strcmp(c, "buf_slice") == 0) {
@@ -1068,7 +1083,9 @@ static TypeRef *rewrite_struct_lit(MonoCtx *ctx, Expr *e, MonoEnv *menv,
         }
     }
     char mname[RAIN_IDENT_LEN_MAX];
-    if (!instantiate_struct(ctx, gs, bound, gs->type_param_count, mname, e->line)) { return NULL; }
+    if (!instantiate_struct(ctx, gs, bound, gs->type_param_count, mname, e->line, 0u)) {
+        return NULL;
+    }
     strcpy(e->u.slit.struct_name, mname);
     e->u.slit.type_arg_count = 0u;
     TypeRef *res = type_make(ctx->arena, mname, NULL, NULL);
@@ -1140,7 +1157,9 @@ static TypeRef *rewrite_enum_lit(MonoCtx *ctx, Expr *e, MonoEnv *menv,
         }
     }
     char mname[RAIN_IDENT_LEN_MAX];
-    if (!instantiate_enum(ctx, ge, bound, ge->type_param_count, mname, e->line)) { return NULL; }
+    if (!instantiate_enum(ctx, ge, bound, ge->type_param_count, mname, e->line, 0u)) {
+        return NULL;
+    }
     strcpy(e->u.elit.enum_name, mname);
     e->u.elit.type_arg_count = 0u;
     return type_make(ctx->arena, mname, NULL, NULL);
@@ -1231,12 +1250,23 @@ static void rewrite_closer(MonoCtx *ctx, const char *mod, char fn[RAIN_IDENT_LEN
     }
 }
 
+static TypeRef *mono_field_value_type(MonoCtx *ctx, TypeRef *ft) {
+    if (!is_storage_width_type(ft)) { return ft; }
+    bool is_flt = is_float_storage_width(storage_width_by_name(ft->name));
+    return type_make(ctx->arena, is_flt ? "Float64" : "Int", NULL, NULL);
+}
+
 static TypeRef *rewrite_field_or_idx(MonoCtx *ctx, Expr *e, MonoEnv *menv, uint32_t d) {
     assert(ctx != NULL);
     assert(e != NULL);
     if (e->kind == EX_FIELD) {
         TypeRef *bt = rewrite_expr(ctx, e->u.field.base, menv, NULL, d + 1u);
         if (bt == NULL) { return NULL; }
+        if (strcmp(bt->name, "UdpPacket") == 0 &&
+            (strcmp(e->u.field.field_name, "port") == 0 ||
+             strcmp(e->u.field.field_name, "len") == 0)) {
+            return type_make(ctx->arena, "Int", NULL, NULL);
+        }
         bool is_wv = strcmp(bt->name, "WireView") == 0 && bt->arg0 != NULL;
         const StructDef *sd = find_struct_def(ctx->prog, is_wv ? bt->arg0->name : bt->name);
         if (sd == NULL) { return NULL; }
@@ -1244,8 +1274,7 @@ static TypeRef *rewrite_field_or_idx(MonoCtx *ctx, Expr *e, MonoEnv *menv, uint3
             if (strcmp(sd->fields[i].name, e->u.field.field_name) == 0) {
                 TypeRef *ft = sd->fields[i].type_ref;
                 if (is_storage_width_type(ft)) {
-                    bool is_flt = is_float_storage_width(storage_width_by_name(ft->name));
-                    return type_make(ctx->arena, is_flt ? "Float64" : "Int", NULL, NULL);
+                    return mono_field_value_type(ctx, ft);
                 }
                 if (is_wv) { return type_make(ctx->arena, "WireView", ft, bt->arg1); }
                 return ft;
@@ -1423,7 +1452,7 @@ static void rewrite_unpack_stmt(MonoCtx *ctx, Stmt *st, MonoEnv *menv, uint32_t 
             if (bind_explicit_struct_targs(ctx, gs, st->u.unpack_st.type_args,
                                            st->u.unpack_st.type_arg_count, bound, st->line)) {
                 char mname[RAIN_IDENT_LEN_MAX] = "";
-                if (instantiate_struct(ctx, gs, bound, gs->type_param_count, mname, st->line)) {
+                if (instantiate_struct(ctx, gs, bound, gs->type_param_count, mname, st->line, 0u)) {
                     strcpy(st->u.unpack_st.struct_name, mname);
                     st->u.unpack_st.type_arg_count = 0u;
                 }
@@ -1441,8 +1470,7 @@ static void rewrite_unpack_stmt(MonoCtx *ctx, Stmt *st, MonoEnv *menv, uint32_t 
         if (st->u.unpack_st.binds[i].is_discard) { continue; }
         for (uint32_t k = 0u; k < sd->field_count; k++) {
             if (strcmp(sd->fields[k].name, st->u.unpack_st.binds[i].field_name) == 0) {
-                TypeRef *ft = sd->fields[k].type_ref;
-                if (is_storage_width_type(ft)) { ft = type_make(ctx->arena, "Int", NULL, NULL); }
+                TypeRef *ft = mono_field_value_type(ctx, sd->fields[k].type_ref);
                 menv_push(menv, st->u.unpack_st.binds[i].bind_name, ft);
                 break;
             }
@@ -1728,5 +1756,6 @@ void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl) {
                  "polymorphic generic instantiation depth limit exceeded (64 passes)",
                  "avoid deeply chained or recursive generic instantiations");
     }
+    if (dl->count == 0u) { validate_concrete_derive_fields(arena, prog, dl); }
     arena_release_top(arena, &sc);
 }

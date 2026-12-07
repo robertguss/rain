@@ -2,7 +2,7 @@ name: Rain CI
 
 on:
   push:
-    branches: ["main", "feat/*"]
+    branches: ["main"]
   pull_request:
     branches: ["main"]
 
@@ -38,5 +38,7 @@ jobs:
           curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$HOME/.cache/rain/tla2tools.jar"
 
       - name: Run full Rain verification suite
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
         run: |
           python3 -B tests/run_all.py

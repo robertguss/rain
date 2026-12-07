@@ -45,7 +45,6 @@ typedef struct {
 
 typedef struct {
     uint32_t env_base;
-    uint32_t scope_depth;
     uint32_t when_depth;
     uint32_t spawn_depth;
     uint32_t isolate_depth;

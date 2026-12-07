@@ -217,8 +217,8 @@ fn sha256_init() -> Sha256State {
     return Sha256State { h0: 1779033703, h1: 3144134277, h2: 1013904242, h3: 2773480762, h4: 1359893119, h5: 2600822924, h6: 528734635, h7: 1541459225 }
 }
 
-fn sha256_compress(st: Sha256State, blk: read ByteBuf, off: Int, w: inout List(Int)) -> Sha256State {
-    let blen = buf_len(read blk)
+fn sha256_compress[r](st: Sha256State, blk: Slice(r), off: Int, w: inout List(Int)) -> Sha256State {
+    let blen = slice_len(blk)
     let wlen = list_len(read w)
     if wlen < 64 {
         return st
@@ -285,43 +285,62 @@ fn push_u32_be(out: inout ByteBuf, v: Int) -> Result(Unit, Int) {
     return ok(())
 }
 
-pub fn sha256[r](s: Slice(r)) -> Result(Bytes, Int) {
+fn sha256_prefixed[rp, r](prefix: Slice(rp), s: Slice(r)) -> Result(Bytes, Int) {
     let n = slice_len(s)
-    let bit_len = n *% 8
-    with var padded = try buf_new(n +% 72) {
-        try buf_append_slice(inout padded, s)
-        try buf_push_byte(inout padded, 128)
-        while (buf_len(read padded) & 63) != 56 {
-            try buf_push_byte(inout padded, 0)
+    let plen = slice_len(prefix)
+    if plen != 0 and plen != 64 {
+        return err(1)
+    }
+    let bit_len = (n +% plen) *% 8
+    with var w = try list_new(Int, 64) {
+        for i in 0 .. 64 {
+            _ = i
+            _ = try list_push(inout w, 0)
         }
-        try push_u32_be(inout padded, (bit_len >> 32) & MASK32)
-        try push_u32_be(inout padded, bit_len & MASK32)
-        with var w = try list_new(Int, 64) {
-            for i in 0 .. 64 {
-                _ = i
-                _ = try list_push(inout w, 0)
+        var st = sha256_init()
+        if plen == 64 {
+            st = sha256_compress(st, prefix, 0, inout w)
+        }
+        let split = n -% (n & 63)
+        var off = 0
+        while off < split {
+            st = sha256_compress(st, s, off, inout w)
+            off = off +% 64
+        }
+        with var tail = try buf_new(128) {
+            if split < 0 or split > n {
+                return err(1)
             }
-            var st = sha256_init()
-            let total = buf_len(read padded)
-            var off = 0
-            while off < total {
-                st = sha256_compress(st, read padded, off, inout w)
-                off = off +% 64
+            try buf_append_slice(inout tail, s[split .. n])
+            try buf_push_byte(inout tail, 128)
+            while (buf_len(read tail) & 63) != 56 {
+                try buf_push_byte(inout tail, 0)
             }
-            with var dig = try buf_new(32) {
-                try push_u32_be(inout dig, st.h0)
-                try push_u32_be(inout dig, st.h1)
-                try push_u32_be(inout dig, st.h2)
-                try push_u32_be(inout dig, st.h3)
-                try push_u32_be(inout dig, st.h4)
-                try push_u32_be(inout dig, st.h5)
-                try push_u32_be(inout dig, st.h6)
-                try push_u32_be(inout dig, st.h7)
-                let sl = try buf_slice(read dig, 0, 32)
-                return bytes_from_slice(sl)
-            } close buf_free(take dig)
-        } close list_free(take w)
-    } close buf_free(take padded)
+            try push_u32_be(inout tail, (bit_len >> 32) & MASK32)
+            try push_u32_be(inout tail, bit_len & MASK32)
+            let padded = try buf_slice(read tail, 0, buf_len(read tail))
+            st = sha256_compress(st, padded, 0, inout w)
+            if slice_len(padded) == 128 {
+                st = sha256_compress(st, padded, 64, inout w)
+            }
+        } close buf_free(take tail)
+        with var dig = try buf_new(32) {
+            try push_u32_be(inout dig, st.h0)
+            try push_u32_be(inout dig, st.h1)
+            try push_u32_be(inout dig, st.h2)
+            try push_u32_be(inout dig, st.h3)
+            try push_u32_be(inout dig, st.h4)
+            try push_u32_be(inout dig, st.h5)
+            try push_u32_be(inout dig, st.h6)
+            try push_u32_be(inout dig, st.h7)
+            let sl = try buf_slice(read dig, 0, 32)
+            return bytes_from_slice(sl)
+        } close buf_free(take dig)
+    } close list_free(take w)
+}
+
+pub fn sha256[r](s: Slice(r)) -> Result(Bytes, Int) {
+    return sha256_prefixed(str_slice(""), s)
 }
 
 fn hex_nibble(v: Int) -> Int {
@@ -334,7 +353,13 @@ fn hex_nibble(v: Int) -> Int {
 
 pub fn hex_encode[r](s: Slice(r)) -> Result(Bytes, Int) {
     let n = slice_len(s)
-    with var out = try buf_new(n *% 2 +% 1) {
+    if n == 0 {
+        return ok("")
+    }
+    if n > 8388608 {
+        return err(1)
+    }
+    with var out = try buf_new(n *% 2) {
         for ch in s {
             try buf_push_byte(inout out, hex_nibble(ch >> 4))
             try buf_push_byte(inout out, hex_nibble(ch & 15))
@@ -361,7 +386,7 @@ pub fn hmac_sha256[rk, rm](key: Slice(rk), msg: Slice(rm)) -> Result(Bytes, Int)
         while buf_len(read kblock) < 64 {
             try buf_push_byte(inout kblock, 0)
         }
-        with var inner = try buf_new(64 +% slice_len(msg)) {
+        with var inner = try buf_new(64) {
             for i in 0 .. 64 {
                 var kb = 0
                 if i < buf_len(read kblock) {
@@ -369,9 +394,8 @@ pub fn hmac_sha256[rk, rm](key: Slice(rk), msg: Slice(rm)) -> Result(Bytes, Int)
                 }
                 try buf_push_byte(inout inner, kb ^ 54)
             }
-            try buf_append_slice(inout inner, msg)
             let in_sl = try buf_slice(read inner, 0, buf_len(read inner))
-            let in_hash = try sha256(in_sl)
+            let in_hash = try sha256_prefixed(in_sl, msg)
             with var outer = try buf_new(96) {
                 for i in 0 .. 64 {
                     var kb = 0

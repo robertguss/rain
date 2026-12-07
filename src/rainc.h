@@ -449,7 +449,6 @@ typedef struct {
     TypeRef *bind_types[RAIN_VARIANT_ARG_MAX];
     uint32_t bind_count;
     int64_t int_val;
-    double float_val;
     bool bool_val;
     Stmt **body;
     uint32_t body_count;
@@ -652,6 +651,7 @@ typedef struct {
     uint32_t effects;
     bool uses_cown_sync;
     bool uses_scope;
+    const char *debug_path;
     const char *src_start;
     const char *src_end;
     Stmt **body;
@@ -753,6 +753,7 @@ void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl);
 void compute_sync_callgraph(Program *prog);
 void seed_and_validate_traits(RainArena *arena, Program *prog, DiagList *dl);
 void validate_all_derives_syntax(const Program *prog, DiagList *dl);
+void validate_concrete_derive_fields(RainArena *arena, const Program *prog, DiagList *dl);
 void synthesize_derived_impls(RainArena *arena, Program *prog, DiagList *dl);
 void synthesize_derived_for_struct(RainArena *arena, Program *prog, const StructDef *sd,
                                    bool strict_fields, DiagList *dl);
@@ -825,7 +826,7 @@ void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl);
 void check_program(RainArena *arena, Program *prog, DiagList *dl);
 ParamMode builtin_param_mode(const char *c, uint32_t idx);
 void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl);
-bool emit_iface(const Program *prog, const char *out_path, DiagList *dl);
+bool emit_iface(const Program *prog, const char *out_path, const char *debug_path, DiagList *dl);
 bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
               const char *src_path, bool emit_lines, DiagList *dl);
 void c_mangle_name(const TypeRef *ty, char buf[128]);

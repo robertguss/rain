@@ -211,8 +211,9 @@ static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
         return check_list_basic(ck, e, env, ret_ty, effs);
     }
     bool mut_list = strcmp(c, "list_get") != 0;
+    bool swap = strcmp(c, "list_swap") == 0;
     uint32_t want_args = (strcmp(c, "list_pop") == 0) ? 1u
-                       : (strcmp(c, "list_set") == 0) ? 3u : 2u;
+                       : (swap || strcmp(c, "list_set") == 0) ? 3u : 2u;
     if (e->u.call.arg_count != want_args) {
         diag_add(ck->dl, "R309", e->line, e->col, "wrong argument count for list op",
                  "check list builtin signature");
@@ -245,9 +246,11 @@ static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
     if (strcmp(c, "list_get") == 0) {
         return type_make(ck->arena, "Result", et, &TY_INT);
     }
-    TypeRef *vt = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs, MODE_TAKE);
-    if (!type_eq(vt, et)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "list_set value mismatch", "match T");
+    TypeRef *vt = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs,
+                             swap ? MODE_READ : MODE_TAKE);
+    if (!type_eq(vt, swap ? &TY_INT : et)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "list argument type mismatch",
+                 swap ? "pass an Int index" : "match the element type");
     }
     return &TY_RES_UNIT;
 }
@@ -681,6 +684,16 @@ static TypeRef *check_wire_builtins(Checker *ck, Expr *e, Env *env,
 static TypeRef *check_sim_builtins(Checker *ck, Expr *e, Env *env,
                                    TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
+    if (strcmp(c, "sim_fault_fired") == 0) {
+        if (e->u.call.arg_count != 1u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "sim_fault_fired takes one error code",
+                     "pass an Int");
+        } else if (!type_eq(check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ),
+                            &TY_INT)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "expected an Int fault code", "pass an Int");
+        }
+        return &TY_BOOL;
+    }
     if (strcmp(c, "sim_is_active") == 0) {
         if (e->u.call.arg_count != 0u) {
             diag_add(ck->dl, "R309", e->line, e->col, "sim_is_active takes 0 arguments",
@@ -897,7 +910,7 @@ bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     const char *c = e->u.call.callee;
     if (strcmp(c, "sim_yield") == 0 || strcmp(c, "sim_net_partition") == 0 ||
         strcmp(c, "sim_net_heal") == 0 || strcmp(c, "sim_crash_recover") == 0 ||
-        strcmp(c, "sim_is_active") == 0) {
+        strcmp(c, "sim_is_active") == 0 || strcmp(c, "sim_fault_fired") == 0) {
         *out_type = check_sim_builtins(ck, e, env, ret_ty, effs);
         return true;
     }
@@ -925,7 +938,7 @@ bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     if (strcmp(c, "list_new") == 0 || strcmp(c, "list_free") == 0 || strcmp(c, "list_len") == 0 ||
         strcmp(c, "list_cap") == 0 || strcmp(c, "list_clear") == 0 ||
         strcmp(c, "list_push") == 0 || strcmp(c, "list_get") == 0 || strcmp(c, "list_set") == 0 ||
-        strcmp(c, "list_pop") == 0) {
+        strcmp(c, "list_pop") == 0 || strcmp(c, "list_swap") == 0) {
         *out_type = check_list_ops(ck, e, env, ret_ty, effs);
         return true;
     }

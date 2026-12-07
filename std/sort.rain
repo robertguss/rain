@@ -75,9 +75,7 @@ pub fn sort_list[T: Ord](xs: inout List(T)) -> Unit {
                         let bi = lo +% best
                         if rti >= 0 and rti < n and bi >= 0 and bi < n {
                             if Ord.cmp(read xs[rti], read xs[bi]) < 0 {
-                                let sw = xs[rti]
-                                xs[rti] = xs[bi]
-                                xs[bi] = sw
+                                _ = list_swap(inout xs, rti, bi)
                                 root = best
                             } else {
                                 break
@@ -95,9 +93,7 @@ pub fn sort_list[T: Ord](xs: inout List(T)) -> Unit {
                 while hend > 0 {
                     let hi_i = lo +% hend
                     if lo >= 0 and lo < n and hi_i >= 0 and hi_i < n {
-                        let sw = xs[lo]
-                        xs[lo] = xs[hi_i]
-                        xs[hi_i] = sw
+                        _ = list_swap(inout xs, lo, hi_i)
                     }
                     var root = 0
                     while true {
@@ -118,9 +114,7 @@ pub fn sort_list[T: Ord](xs: inout List(T)) -> Unit {
                         let bi = lo +% best
                         if rti >= 0 and rti < n and bi >= 0 and bi < n {
                             if Ord.cmp(read xs[rti], read xs[bi]) < 0 {
-                                let sw = xs[rti]
-                                xs[rti] = xs[bi]
-                                xs[bi] = sw
+                                _ = list_swap(inout xs, rti, bi)
                                 root = best
                             } else {
                                 break
@@ -139,34 +133,28 @@ pub fn sort_list[T: Ord](xs: inout List(T)) -> Unit {
             var p = mid
             if lo >= 0 and lo < n and mid >= 0 and mid < n and last >= 0 and last < n {
                 if Ord.cmp(read xs[mid], read xs[lo]) < 0 {
-                    let t0 = xs[lo]
-                    xs[lo] = xs[mid]
-                    xs[mid] = t0
+                    _ = list_swap(inout xs, lo, mid)
                 }
                 if Ord.cmp(read xs[last], read xs[lo]) < 0 {
-                    let t1 = xs[lo]
-                    xs[lo] = xs[last]
-                    xs[last] = t1
+                    _ = list_swap(inout xs, lo, last)
                 }
                 if Ord.cmp(read xs[last], read xs[mid]) < 0 {
-                    let t2 = xs[mid]
-                    xs[mid] = xs[last]
-                    xs[last] = t2
+                    _ = list_swap(inout xs, mid, last)
                 }
-                let pivot = xs[mid]
+                var pivot = mid
                 var pi = lo
                 var pj = last
                 while true {
                     pi = pi +% 1
-                    while pi < last and pi >= 0 and pi < n {
-                        if Ord.cmp(read xs[pi], read pivot) >= 0 {
+                    while pi < last and pi >= 0 and pi < n and pivot >= 0 and pivot < n {
+                        if Ord.cmp(read xs[pi], read xs[pivot]) >= 0 {
                             break
                         }
                         pi = pi +% 1
                     }
                     pj = pj -% 1
-                    while pj > lo and pj >= 0 and pj < n {
-                        if Ord.cmp(read xs[pj], read pivot) <= 0 {
+                    while pj > lo and pj >= 0 and pj < n and pivot >= 0 and pivot < n {
+                        if Ord.cmp(read xs[pj], read xs[pivot]) <= 0 {
                             break
                         }
                         pj = pj -% 1
@@ -176,9 +164,12 @@ pub fn sort_list[T: Ord](xs: inout List(T)) -> Unit {
                         break
                     }
                     if pi >= 0 and pi < n and pj >= 0 and pj < n {
-                        let sw = xs[pi]
-                        xs[pi] = xs[pj]
-                        xs[pj] = sw
+                        _ = list_swap(inout xs, pi, pj)
+                        if pivot == pi {
+                            pivot = pj
+                        } else if pivot == pj {
+                            pivot = pi
+                        }
                     }
                 }
             }
@@ -274,13 +265,12 @@ pub fn sort_list[T: Ord](xs: inout List(T)) -> Unit {
             var ii = lo +% 1
             while ii < hi {
                 if ii >= 0 and ii < n {
-                    let key = xs[ii]
                     var jj = ii
                     while jj > lo {
                         let prev = jj -% 1
                         if prev >= 0 and prev < n and jj >= 0 and jj < n {
-                            if Ord.cmp(read xs[prev], read key) > 0 {
-                                xs[jj] = xs[prev]
+                            if Ord.cmp(read xs[prev], read xs[jj]) > 0 {
+                                _ = list_swap(inout xs, jj, prev)
                                 jj = prev
                             } else {
                                 break
@@ -288,9 +278,6 @@ pub fn sort_list[T: Ord](xs: inout List(T)) -> Unit {
                         } else {
                             break
                         }
-                    }
-                    if jj >= 0 and jj < n {
-                        xs[jj] = key
                     }
                 }
                 ii = ii +% 1

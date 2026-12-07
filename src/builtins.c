@@ -711,6 +711,18 @@ static bool check_cap_builtins(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         *out_type = check_clock_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
+    if (strcmp(c, "process_id") == 0) {
+        if ((effs & EFF_ENV) == 0u) {
+            diag_add(ck->dl, "R501", e->line, e->col, "process_id requires 'Env'",
+                     "use an Env handler or declare the Env effect");
+        }
+        if (e->u.call.arg_count != 0u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "process_id takes no arguments",
+                     "remove the arguments");
+        }
+        *out_type = &TY_INT;
+        return true;
+    }
     if (strcmp(c, "env_get") == 0 || strcmp(c, "env_mock_set") == 0 ||
         strcmp(c, "stdio_write") == 0 || strcmp(c, "stdio_mock_len") == 0) {
         *out_type = check_env_stdio_builtin(ck, e, env, ret_ty, effs);

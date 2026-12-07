@@ -757,14 +757,6 @@ static void emit_bytes_sso_core(FILE *o) {
     fprintf(o, "    out->u.heap.len = n; return true;\n}\n");
     fprintf(o, "static inline bool rain_clone_try_Bytes(const Rain_Bytes *s, Rain_Bytes *o) {\n");
     fprintf(o, "    return rain_bytes_from_raw(rain_bytes_ptr(s), rain_bytes_raw_len(s), o);\n}\n");
-    fprintf(o, "static inline Rain_Bytes rain_clone_Bytes(const Rain_Bytes *s) {\n");
-    fprintf(o, "    Rain_Bytes o; memset(&o, 0, sizeof(o));\n");
-    fprintf(o, "    uint32_t n = rain_bytes_raw_len(s);\n");
-    fprintf(o, "    if (n <= RAIN_BYTES_SSO_MAX) { o = *s; return o; }\n");
-    fprintf(o, "    uint8_t *p = (uint8_t *)malloc((size_t)n + 1u); if (!p) abort();\n");
-    fprintf(o, "    memcpy(p, rain_bytes_ptr(s), n); p[n] = 0u; rain_alloc_inc();\n");
-    fprintf(o, "    o.u.heap.ptr = p; o.u.heap.len = n; o.u.heap.cap = n;\n");
-    fprintf(o, "    o.tag = RAIN_BYTES_HEAP_TAG; return o;\n}\n");
 }
 
 static void emit_bytes_runtime(FILE *o) {
@@ -778,6 +770,9 @@ static void emit_bytes_runtime(FILE *o) {
     fprintf(o, "    memcpy(p, s, n); p[n] = 0u; rain_alloc_inc();\n");
     fprintf(o, "    b.u.heap.ptr = p; b.u.heap.len = n; b.u.heap.cap = n;\n");
     fprintf(o, "    b.tag = RAIN_BYTES_HEAP_TAG; return b;\n}\n");
+    fprintf(o, "static inline Rain_Bytes rain_clone_Bytes(const Rain_Bytes *s) {\n");
+    fprintf(o, "    if (s->tag != RAIN_BYTES_HEAP_TAG) return *s;\n");
+    fprintf(o, "    return rain_bytes_lit((const char *)s->u.heap.ptr, s->u.heap.len);\n}\n");
     fprintf(o, "static inline int64_t rain_bytes_len(const Rain_Bytes *b) {\n");
     fprintf(o, "    return (int64_t)rain_bytes_raw_len(b);\n}\n");
     fprintf(o, "static inline int rain_bytes_print(const Rain_Bytes *b) {\n");
@@ -1812,7 +1807,8 @@ static void emit_runtime_headers(FILE *o) {
     assert(o != NULL);
     fprintf(o, "#pragma STDC FP_CONTRACT OFF\n");
     fprintf(o, "#ifdef __linux__\n#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#endif\n");
-    fprintf(o, "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n");
+    fputs("#include <assert.h>\n#include <stdbool.h>\n", o);
+    fputs("#include <stdint.h>\n#include <stdio.h>\n", o);
     fprintf(o, "#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n"
                "#include <math.h>\n#include <setjmp.h>\n");
     fprintf(o, "#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
@@ -1841,7 +1837,8 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     emit_isolate_runtime(o);
     fprintf(o, "enum { RAIN_BYTES_SSO_MAX = 23u, RAIN_BYTES_HEAP_TAG = 0xFFu };\n");
     fprintf(o, "typedef struct { union { struct { uint8_t *ptr; uint32_t len; uint32_t cap; } "
-               "heap; uint8_t inl[24]; } u; uint8_t pad[7]; uint8_t tag; } Rain_Bytes;\n");
+               "heap; uint8_t inl[RAIN_BYTES_SSO_MAX+1u]; } u; uint8_t pad[7]; "
+               "uint8_t tag; } Rain_Bytes;\n");
     fprintf(o, "_Static_assert(sizeof(Rain_Bytes) == 32u, \"Rain_Bytes must be 32 bytes\");\n");
     fprintf(o, "typedef struct { const uint8_t *ptr; uint32_t len; } Rain_Slice;\n");
     fprintf(o, "typedef struct { const uint8_t *ptr; } Rain_WireView;\n");
@@ -2097,7 +2094,7 @@ static bool iface_impl_is_exportable(const Program *prog, const ImplDef *id) {
 static void emit_iface_derived_impls(FILE *o, const Program *prog) {
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         const StructDef *sd = &prog->structs[i];
-        if (!sd->is_pub || sd->type_param_count > 0u ||
+        if (!sd->is_pub || sd->type_param_count > 0u || sd->region_param_count > 0u ||
             strcmp(sd->origin_module, prog->module_name) != 0) { continue; }
         for (uint32_t d = 0u; d < sd->derive_count; d++) {
             const char *tr = sd->derives[d];
@@ -2183,7 +2180,7 @@ static void emit_iface_traits_impls(FILE *o, const Program *prog) {
     }
 }
 
-bool emit_iface(const Program *prog, const char *out_path, DiagList *dl) {
+bool emit_iface(const Program *prog, const char *out_path, const char *debug_path, DiagList *dl) {
     assert(prog != NULL);
     assert(dl != NULL);
     FILE *o = (out_path != NULL) ? fopen(out_path, "wb") : stdout;
@@ -2191,13 +2188,14 @@ bool emit_iface(const Program *prog, const char *out_path, DiagList *dl) {
         diag_add(dl, "R901", 1u, 1u, "cannot open output interface file", "check output path");
         return false;
     }
+    if (debug_path != NULL) { fprintf(o, "@%zu\n%s\n", strlen(debug_path), debug_path); }
     if (prog->module_name[0] != '\0') {
         fprintf(o, "module %s\n", prog->module_name);
     }
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         const StructDef *sd = &prog->structs[i];
         if (!sd->is_pub || strcmp(sd->origin_module, prog->module_name) != 0) { continue; }
-        if (sd->type_param_count > 0u) {
+        if (sd->type_param_count > 0u || sd->region_param_count > 0u) {
             emit_iface_derive_prefix(o, sd->derives, sd->derive_count);
         }
         const char *k = (sd->wire_endian == WIRE_LE) ? "wire(le) "
@@ -2224,6 +2222,7 @@ bool emit_iface(const Program *prog, const char *out_path, DiagList *dl) {
             strcmp(fn->name, "main") == 0 || strcmp(fn->origin_module, prog->module_name) != 0) {
             continue;
         }
+        if (debug_path != NULL && fn->type_param_count > 0u) { fprintf(o, "@%u\n", fn->line); }
         emit_iface_fn(o, fn);
     }
     if (out_path != NULL) { fclose(o); }

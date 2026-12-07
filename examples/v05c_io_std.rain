@@ -4,9 +4,26 @@ import std.Utf8
 import std.Crypto
 import std.Json
 import std.Sort
+import workloads.SimExpect
 
 fn exercise_streaming_file() -> Result(Int, Int) with Files {
-    let path = "/tmp/rain_v05c_stream.dat"
+    var path = "/tmp/rain_v05c_stream."
+    if not sim_is_active() {
+        handle Env with OsEnv {
+            try bytes_append_int(inout path, process_id())
+        }
+    }
+    let result = stream_at(read path)
+    if file_exists(read path) {
+        let cleanup = file_remove(read path)
+        if is_ok(result) and not is_ok(cleanup) {
+            return err(unwrap_err_or(cleanup, 0))
+        }
+    }
+    return result
+}
+
+fn stream_at(path: read Bytes) -> Result(Int, Int) with Files {
     with var f = try file_open(read path, 1) {
         with var wbuf = try buf_new(64) {
             try buf_append_bytes(inout wbuf, "header:0001\n")
@@ -47,7 +64,6 @@ fn exercise_streaming_file() -> Result(Int, Int) with Files {
             }
         } close buf_free(take rbuf)
     } close file_close(take rf)
-    _ = file_remove(read path)
     return ok(29)
 }
 
@@ -79,7 +95,7 @@ fn exercise_udp_roundtrip() -> Result(Int, Int) with Net {
                                 break
                             }
                             err(e) => {
-                                if sim_is_active() and e == 12 {
+                                if e == 12 and SimExpect.enabled(str_slice("net")) {
                                     continue
                                 }
                                 return err(e)
@@ -87,7 +103,7 @@ fn exercise_udp_roundtrip() -> Result(Int, Int) with Net {
                         }
                     } close buf_free(take rx)
                 }
-                if got_len == 0 and not sim_is_active() {
+                if got_len == 0 and not SimExpect.enabled(str_slice("net")) {
                     return err(113)
                 }
                 return ok(got_len)
@@ -97,7 +113,7 @@ fn exercise_udp_roundtrip() -> Result(Int, Int) with Net {
 }
 
 fn exercise_std_modules() -> Result(Int, Int) {
-    let sample = "{\"node\":\"edge-01\",\"temp\":21.5,\"tags\":[\"a\",\"b\"]}"
+    let sample = try bytes_from_slice(str_slice("{\"node\":\"edge-01\",\"temp\":21.5,\"tags\":[\"a\",\"b\"]}"))
     let sl = try bytes_slice(read sample, 0, bytes_len(read sample))
     if not Utf8.is_valid(sl) {
         return err(120)
@@ -115,7 +131,10 @@ fn exercise_std_modules() -> Result(Int, Int) {
     }
     with var doc = try Json.parse(sl) {
         let root = Json.root_idx(read doc)
-        let ti = try Json.obj_get(read doc, root, "temp")
+        let ti = unwrap_or(Json.obj_get(read doc, root, "temp"), -1)
+        if ti < 0 {
+            return err(127)
+        }
         match try Json.get_node(read doc, ti) {
             JsonVal.JNum(fv) => {
                 if not (fv == 21.5) {
@@ -149,13 +168,13 @@ fn exercise_std_modules() -> Result(Int, Int) {
     return ok(cnt)
 }
 
-fn check_sim_ok(r: Result(Int, Int)) -> Result(Unit, Int) {
+fn check_sim_ok(r: Result(Int, Int), allow_file: Bool, allow_net: Bool) -> Result(Unit, Int) {
     match r {
         ok(_) => {
             return ok(())
         }
         err(c) => {
-            if sim_is_active() and c < 100 {
+            if SimExpect.oom(c) or (allow_file and SimExpect.files(c)) or (allow_net and SimExpect.net(c)) {
                 return ok(())
             }
             return err(c)
@@ -181,14 +200,14 @@ fn main() -> Int {
 
 test "v05c streaming file udp and std modules" {
     handle Files with OsFiles {
-        try check_sim_ok(exercise_streaming_file())
+        try check_sim_ok(exercise_streaming_file(), true, false)
     }
     handle Net with IoUring {
-        try check_sim_ok(exercise_udp_roundtrip())
+        try check_sim_ok(exercise_udp_roundtrip(), false, true)
     }
     handle Net with Blocking {
-        try check_sim_ok(exercise_udp_roundtrip())
+        try check_sim_ok(exercise_udp_roundtrip(), false, true)
     }
-    try check_sim_ok(exercise_std_modules())
+    try check_sim_ok(exercise_std_modules(), false, false)
     return ok(())
 }
