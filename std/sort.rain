@@ -1,0 +1,129 @@
+module Sort
+
+pub fn is_sorted[T: Ord](xs: read List(T)) -> Bool {
+    let n = list_len(read xs)
+    var i = 1
+    while i < n {
+        let prev = i - 1
+        if prev >= 0 and prev < n and i < n {
+            if Ord.cmp(read xs[prev], read xs[i]) > 0 {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn sort_list[T: Ord](xs: inout List(T)) -> Unit {
+    let n = list_len(read xs)
+    if n < 2 {
+        return ()
+    }
+    var gap = 1
+    var grow = true
+    while grow {
+        let nxt = gap *% 3 +% 1
+        if nxt > 0 and nxt < n {
+            gap = nxt
+        } else {
+            grow = false
+        }
+    }
+    while gap > 0 {
+        var i = gap
+        while i < n {
+            if i >= 0 and i < n {
+                let key = xs[i]
+                var j = i
+                var keep = true
+                while keep and j >= gap {
+                    let prev = j - gap
+                    if prev >= 0 and prev < n and j >= 0 and j < n {
+                        if Ord.cmp(read xs[prev], read key) > 0 {
+                            xs[j] = xs[prev]
+                            j = prev
+                        } else {
+                            keep = false
+                        }
+                    } else {
+                        keep = false
+                    }
+                }
+                if j >= 0 and j < n {
+                    xs[j] = key
+                }
+            }
+            i = i + 1
+        }
+        gap = unwrap_or(div_checked(gap -% 1, 3), 0)
+    }
+}
+
+pub fn binary_search[T: Ord](xs: read List(T), needle: read T) -> Int {
+    let n = list_len(read xs)
+    var lo = 0
+    var hi = n
+    while lo < hi {
+        let mid = lo +% ((hi - lo) >> 1)
+        if mid >= 0 and mid < n {
+            let c = Ord.cmp(read xs[mid], read needle)
+            if c == 0 {
+                return mid
+            }
+            if c < 0 {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        } else {
+            return -1
+        }
+    }
+    return -1
+}
+
+test "std sort int and bytes" {
+    with var empty = try list_new(Int, 4) {
+        sort_list(inout empty)
+        expect(is_sorted(read empty))
+        let z = 0
+        expect_eq(binary_search(read empty, read z), -1)
+    } close list_free(take empty)
+    with var single = try list_new(Int, 4) {
+        _ = try list_push(inout single, 7)
+        sort_list(inout single)
+        expect(is_sorted(read single))
+        let k = 7
+        expect_eq(binary_search(read single, read k), 0)
+    } close list_free(take single)
+    with var nums = try list_new(Int, 16) {
+        _ = try list_push(inout nums, 9223372036854775807)
+        _ = try list_push(inout nums, 42)
+        _ = try list_push(inout nums, 7)
+        _ = try list_push(inout nums, 42)
+        _ = try list_push(inout nums, 99)
+        _ = try list_push(inout nums, -9223372036854775807 - 1)
+        _ = try list_push(inout nums, 1)
+        _ = try list_push(inout nums, 13)
+        sort_list(inout nums)
+        expect(is_sorted(read nums))
+        let k1 = 13
+        let k2 = 50
+        let kmin = -9223372036854775807 - 1
+        let kmax = 9223372036854775807
+        expect_eq(binary_search(read nums, read kmin), 0)
+        expect_eq(binary_search(read nums, read k1), 3)
+        expect_eq(binary_search(read nums, read kmax), 7)
+        expect_eq(binary_search(read nums, read k2), -1)
+    } close list_free(take nums)
+    with var words = try list_new(Bytes, 4) {
+        _ = try list_push(inout words, "zebra")
+        _ = try list_push(inout words, "alpha")
+        _ = try list_push(inout words, "mango")
+        sort_list(inout words)
+        expect(is_sorted(read words))
+        let w: Bytes = "mango"
+        expect_eq(binary_search(read words, read w), 1)
+    } close list_free(take words)
+}

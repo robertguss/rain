@@ -21,6 +21,7 @@ typedef struct {
     bool s_done[RAIN_DECL_COUNT_MAX];
     bool e_done[RAIN_DECL_COUNT_MAX];
     const Program *prog;
+    MapSetTable *mst;
     DiagList *dl;
     FILE *out;
 } TypeCollector;
@@ -114,12 +115,21 @@ void c_mangle_name(const TypeRef *ty, char buf[128]) {
     else if (strcmp(ty->name, "Pool") == 0) { p1 = "Pool"; }
     else if (strcmp(ty->name, "PoolHandle") == 0) { p1 = "PoolHandle"; }
     else if (strcmp(ty->name, "List") == 0) { p1 = "List"; }
+    else if (strcmp(ty->name, "Set") == 0) { p1 = "Set"; }
     else if (strcmp(ty->name, "Handle") == 0) { p1 = "Handle"; }
     else if (strcmp(ty->name, "Cown") == 0) { p1 = "Cown"; }
     if (p1 != NULL && ty->arg0 != NULL) {
         char a0[128];
         c_mangle_name(ty->arg0, a0);
         snprintf(buf, 128, "%s_%s", p1, a0);
+        return;
+    }
+    if (strcmp(ty->name, "Map") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
+        char a0[128];
+        char a1[128];
+        c_mangle_name(ty->arg0, a0);
+        c_mangle_name(ty->arg1, a1);
+        snprintf(buf, 128, "Map_%s_%s", a0, a1);
         return;
     }
     if (strcmp(ty->name, "Result") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
@@ -159,12 +169,21 @@ void c_type_name(const TypeRef *ty, char buf[128]) {
     else if (strcmp(ty->name, "Pool") == 0) { p1 = "Rain_Pool"; }
     else if (strcmp(ty->name, "PoolHandle") == 0) { p1 = "Rain_PoolHandle"; }
     else if (strcmp(ty->name, "List") == 0) { p1 = "Rain_List"; }
+    else if (strcmp(ty->name, "Set") == 0) { p1 = "Rain_Set"; }
     else if (strcmp(ty->name, "Handle") == 0) { p1 = "Rain_Handle"; }
     else if (strcmp(ty->name, "Cown") == 0) { p1 = "Rain_Cown"; }
     if (p1 != NULL && ty->arg0 != NULL) {
         char a0[128];
         c_mangle_name(ty->arg0, a0);
         snprintf(buf, 128, "%s_%s", p1, a0);
+        return;
+    }
+    if (strcmp(ty->name, "Map") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
+        char a0[128];
+        char a1[128];
+        c_mangle_name(ty->arg0, a0);
+        c_mangle_name(ty->arg1, a1);
+        snprintf(buf, 128, "Rain_Map_%s_%s", a0, a1);
         return;
     }
     if (strcmp(ty->name, "Result") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
@@ -333,6 +352,53 @@ static void record_pool_elem(TypeCollector *tc, const TypeRef *elem_ty) {
     tc->pool_count += 1u;
 }
 
+void c_map_mangle_suffix(const TypeRef *kt, const TypeRef *vt, char buf[128]) {
+    assert(kt != NULL);
+    assert(vt != NULL);
+    assert(buf != NULL);
+    char km[128];
+    char vm[128];
+    c_mangle_name(kt, km);
+    c_mangle_name(vt, vm);
+    snprintf(buf, 128, "%s_%s", km, vm);
+}
+
+static void record_map_kv(TypeCollector *tc, const TypeRef *kt, const TypeRef *vt) {
+    assert(tc != NULL);
+    assert(tc->mst != NULL);
+    record_list_elem(tc, kt);
+    char mn[128];
+    c_map_mangle_suffix(kt, vt, mn);
+    for (uint32_t i = 0u; i < tc->mst->map_count; i++) {
+        if (strcmp(tc->mst->map_mangles[i], mn) == 0) { return; }
+    }
+    if (tc->mst->map_count >= RAIN_ARENA_TYPE_MAX) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many Map instantiations", "keep <= 64");
+        return;
+    }
+    uint32_t idx = tc->mst->map_count++;
+    snprintf(tc->mst->map_mangles[idx], sizeof(tc->mst->map_mangles[0]), "%s", mn);
+    tc->mst->map_keys[idx] = kt;
+    tc->mst->map_vals[idx] = vt;
+}
+
+static void record_set_key(TypeCollector *tc, const TypeRef *kt) {
+    assert(tc != NULL);
+    assert(tc->mst != NULL);
+    char km[128];
+    c_mangle_name(kt, km);
+    for (uint32_t i = 0u; i < tc->mst->set_count; i++) {
+        if (strcmp(tc->mst->set_mangles[i], km) == 0) { return; }
+    }
+    if (tc->mst->set_count >= RAIN_ARENA_TYPE_MAX) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many Set instantiations", "keep <= 64");
+        return;
+    }
+    uint32_t idx = tc->mst->set_count++;
+    snprintf(tc->mst->set_mangles[idx], sizeof(tc->mst->set_mangles[0]), "%s", km);
+    tc->mst->set_keys[idx] = kt;
+}
+
 static void scan_type_arenas(TypeCollector *tc, const TypeRef *ty) {
     if (ty == NULL) { return; }
     scan_type_arenas(tc, ty->arg0);
@@ -347,6 +413,12 @@ static void scan_type_arenas(TypeCollector *tc, const TypeRef *ty) {
     }
     if (strcmp(ty->name, "List") == 0 && ty->arg0 != NULL) {
         record_list_elem(tc, ty->arg0);
+    }
+    if (strcmp(ty->name, "Map") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
+        record_map_kv(tc, ty->arg0, ty->arg1);
+    }
+    if (strcmp(ty->name, "Set") == 0 && ty->arg0 != NULL) {
+        record_set_key(tc, ty->arg0);
     }
     if (strcmp(ty->name, "Cown") == 0 && ty->arg0 != NULL) {
         record_cown_elem(tc, ty->arg0);
@@ -589,6 +661,62 @@ static void emit_bytes_runtime(FILE *o) {
     fprintf(o, "    return a.len == 0u || memcmp(a.ptr, b.ptr, a.len) == 0;\n}\n");
 }
 
+static void emit_trait_prim_runtime(FILE *o) {
+    fprintf(o, "\nstatic inline uint64_t rain_mix_u64(uint64_t z) {\n");
+    fprintf(o, "    z += 0x9e3779b97f4a7c15ull;\n");
+    fprintf(o, "    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;\n");
+    fprintf(o, "    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;\n");
+    fprintf(o, "    return z ^ (z >> 31);\n}\n");
+    fprintf(o, "static inline int64_t rain_hash_raw_bytes(const uint8_t *p, uint32_t n) {\n");
+    fprintf(o, "    uint64_t h = 14695981039346656037ull;\n");
+    fprintf(o, "    for (uint32_t i = 0u; i < n; i++) {\n");
+    fprintf(o, "        h ^= (uint64_t)p[i]; h *= 1099511628211ull;\n    }\n");
+    fprintf(o, "    return (int64_t)rain_mix_u64(h ^ (uint64_t)n);\n}\n");
+    fprintf(o, "static inline uint64_t rain_hash_bytes_keyed("
+               "const uint8_t *p, uint32_t n, uint64_t seed) {\n");
+    fprintf(o, "    uint64_t h = 14695981039346656037ull ^ seed;\n");
+    fprintf(o, "    for (uint32_t i = 0u; i < n; i++) {\n");
+    fprintf(o, "        h ^= (uint64_t)p[i]; h *= 1099511628211ull;\n    }\n");
+    fprintf(o, "    return rain_mix_u64(h ^ ((uint64_t)n * 0x9e3779b97f4a7c15ull) ^ seed);\n}\n");
+    fprintf(o, "static inline int64_t rain_cmp_raw_bytes("
+               "const uint8_t *a, uint32_t an, const uint8_t *b, uint32_t bn) {\n");
+    fprintf(o, "    uint32_t mn = an < bn ? an : bn;\n");
+    fprintf(o, "    if (mn > 0u) { int c = memcmp(a, b, mn); "
+               "if (c != 0) return c < 0 ? -1LL : 1LL; }\n");
+    fprintf(o, "    return an < bn ? -1LL : (an > bn ? 1LL : 0LL);\n}\n");
+    fprintf(o, "static inline bool rain___trait_Eq_Int_eq(const int64_t *a, const int64_t *b) "
+               "{ return *a == *b; }\n");
+    fprintf(o, "static inline bool rain___trait_Eq_Bool_eq(const bool *a, const bool *b) "
+               "{ return *a == *b; }\n");
+    fprintf(o, "static inline bool rain___trait_Eq_Bytes_eq("
+               "const Rain_Bytes *a, const Rain_Bytes *b) {\n");
+    fprintf(o, "    return a->len == b->len && "
+               "(a->len == 0u || memcmp(a->data, b->data, a->len) == 0);\n}\n");
+    fprintf(o, "static inline bool rain___trait_Eq_Slice_eq("
+               "const Rain_Slice *a, const Rain_Slice *b) {\n");
+    fprintf(o, "    return a->len == b->len && "
+               "(a->len == 0u || memcmp(a->ptr, b->ptr, a->len) == 0);\n}\n");
+    fprintf(o, "static inline int64_t rain___trait_Hash_Int_hash(const int64_t *x) "
+               "{ return (int64_t)rain_mix_u64((uint64_t)(*x)); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Hash_Bool_hash(const bool *x) "
+               "{ return (int64_t)rain_mix_u64(*x ? 1ull : 0ull); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Hash_Bytes_hash(const Rain_Bytes *x) "
+               "{ return rain_hash_raw_bytes(x->data, x->len); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Hash_Slice_hash(const Rain_Slice *x) "
+               "{ return rain_hash_raw_bytes(x->ptr, x->len); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Ord_Int_cmp("
+               "const int64_t *a, const int64_t *b) "
+               "{ return (*a > *b) ? 1LL : ((*a < *b) ? -1LL : 0LL); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Ord_Bool_cmp(const bool *a, const bool *b) "
+               "{ return ((int64_t)*a) - ((int64_t)*b); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Ord_Bytes_cmp("
+               "const Rain_Bytes *a, const Rain_Bytes *b) "
+               "{ return rain_cmp_raw_bytes(a->data, a->len, b->data, b->len); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Ord_Slice_cmp("
+               "const Rain_Slice *a, const Rain_Slice *b) "
+               "{ return rain_cmp_raw_bytes(a->ptr, a->len, b->ptr, b->len); }\n");
+}
+
 static void emit_arena_ops_for(FILE *o, const char *tn, const TypeRef *elem_ty) {
     char ct[128];
     c_type_name(elem_ty, ct);
@@ -802,17 +930,32 @@ static void emit_list_typedefs(FILE *o, TypeCollector *tc) {
         fprintf(o, "typedef struct { %s *items; uint32_t len; uint32_t cap; } Rain_List_%s;\n",
                 ct, tn);
     }
+    for (uint32_t i = 0u; i < tc->mst->map_count; i++) {
+        const char *mn = tc->mst->map_mangles[i];
+        fprintf(o, "typedef struct Rain_MapSlot_%s Rain_MapSlot_%s;\n", mn, mn);
+        fprintf(o, "typedef struct { Rain_MapSlot_%s *slots; uint32_t len; uint32_t cap;"
+                   " uint64_t seed; } Rain_Map_%s;\n", mn, mn);
+    }
+    for (uint32_t i = 0u; i < tc->mst->set_count; i++) {
+        const char *kn = tc->mst->set_mangles[i];
+        fprintf(o, "typedef struct Rain_SetSlot_%s Rain_SetSlot_%s;\n", kn, kn);
+        fprintf(o, "typedef struct { Rain_SetSlot_%s *slots; uint32_t len; uint32_t cap;"
+                   " uint64_t seed; } Rain_Set_%s;\n", kn, kn);
+    }
 }
 
 static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
     (void)o;
     TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
+    TypeRef tb = {"Bool", NULL, NULL, {NULL}, 0u};
     TypeRef tbb = {"ByteBuf", NULL, NULL, {NULL}, 0u};
     TypeRef ttl = {"TcpListener", NULL, NULL, {NULL}, 0u};
     TypeRef tts = {"TcpStream", NULL, NULL, {NULL}, 0u};
+    TypeRef trb = {"Result", &tb, &ti, {NULL}, 0u};
     TypeRef trbb = {"Result", &tbb, &ti, {NULL}, 0u};
     TypeRef trtl = {"Result", &ttl, &ti, {NULL}, 0u};
     TypeRef trts = {"Result", &tts, &ti, {NULL}, 0u};
+    emit_result_typedef(tc, &trb);
     emit_result_typedef(tc, &trbb);
     emit_result_typedef(tc, &trtl);
     emit_result_typedef(tc, &trts);
@@ -823,6 +966,21 @@ static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
         TypeRef re = {"Result", &et, &ti, {NULL}, 0u};
         emit_result_typedef(tc, &rl);
         emit_result_typedef(tc, &re);
+    }
+    for (uint32_t i = 0u; i < tc->mst->map_count; i++) {
+        TypeRef kt = *tc->mst->map_keys[i];
+        TypeRef vt = *tc->mst->map_vals[i];
+        TypeRef mt = {"Map", &kt, &vt, {NULL}, 0u};
+        TypeRef rm = {"Result", &mt, &ti, {NULL}, 0u};
+        TypeRef rv = {"Result", &vt, &ti, {NULL}, 0u};
+        emit_result_typedef(tc, &rm);
+        emit_result_typedef(tc, &rv);
+    }
+    for (uint32_t i = 0u; i < tc->mst->set_count; i++) {
+        TypeRef kt = *tc->mst->set_keys[i];
+        TypeRef st = {"Set", &kt, NULL, {NULL}, 0u};
+        TypeRef rs = {"Result", &st, &ti, {NULL}, 0u};
+        emit_result_typedef(tc, &rs);
     }
 }
 
@@ -1199,18 +1357,27 @@ static void emit_all_wire_ops(FILE *o, const Program *prog, bool done[], uint32_
     emit_wire_struct_ops_one(o, prog, sd);
 }
 
-void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
+void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagList *dl) {
     assert(o != NULL);
     assert(prog != NULL);
+    assert(mst != NULL);
     assert(dl != NULL);
+    fprintf(o, "#ifdef __linux__\n#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#endif\n");
     fprintf(o, "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n");
     fprintf(o, "#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n"
                "#include <setjmp.h>\n");
     fprintf(o, "#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
                "#include <time.h>\n");
-    fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <sys/socket.h>\n");
+    fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <errno.h>\n"
+               "#include <sys/time.h>\n#include <sys/socket.h>\n");
     fprintf(o, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
-    fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n#endif\n\n");
+    fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n"
+               "#elif defined(__linux__)\n#include <sys/epoll.h>\n"
+               "#include <sys/random.h>\n#endif\n\n");
+    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_exp = 0LL;\n");
+    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_got = 0LL;\n");
+    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_fail_line = 0LL;\n");
+    fprintf(o, "__attribute__((weak)) _Thread_local bool g_rain_test_has_eq = false;\n");
     fprintf(o, "typedef struct { pthread_mutex_t mu; _Atomic uint64_t version; uint64_t cid; }"
                " Rain_CownHeader;\n");
     emit_sim_core_runtime(o);
@@ -1224,6 +1391,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     TypeCollector tc;
     memset(&tc, 0, sizeof(tc));
     tc.prog = prog;
+    tc.mst = mst;
     tc.dl = dl;
     tc.out = o;
     emit_user_fwd_and_collect(o, prog, &tc);
@@ -1231,6 +1399,8 @@ void emit_runtime_preamble(FILE *o, const Program *prog, DiagList *dl) {
     emit_all_user_and_result_types(o, prog, &tc);
     emit_math_runtime(o);
     emit_bytes_runtime(o);
+    emit_trait_prim_runtime(o);
+    emit_map_seed_runtime(o);
     emit_wire_endian_helpers(o);
     emit_sim_io_runtime(o);
     emit_cap_runtime(o);
@@ -1323,6 +1493,14 @@ static void emit_iface_fn(FILE *o, const FnDef *fn) {
     fprintf(o, "\n");
 }
 
+static void emit_iface_bounds(FILE *o, const char bounds[][RAIN_IDENT_LEN_MAX], uint32_t cnt) {
+    if (cnt == 0u) { return; }
+    fprintf(o, ": ");
+    for (uint32_t b = 0u; b < cnt; b++) {
+        fprintf(o, "%s%s", b == 0u ? "" : " + ", bounds[b]);
+    }
+}
+
 static void emit_iface_enums_consts(FILE *o, const Program *prog) {
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
         const EnumDef *ed = &prog->enums[i];
@@ -1332,6 +1510,7 @@ static void emit_iface_enums_consts(FILE *o, const Program *prog) {
             fprintf(o, "[");
             for (uint32_t t = 0u; t < ed->type_param_count; t++) {
                 fprintf(o, "%s%s", t == 0u ? "" : ", ", ed->type_params[t]);
+                emit_iface_bounds(o, ed->type_bounds[t], ed->type_bound_count[t]);
             }
             fprintf(o, "]");
         }
@@ -1382,9 +1561,13 @@ static void emit_iface_struct_params(FILE *o, const StructDef *sd) {
         uint32_t ti = 0u;
         uint32_t ri = 0u;
         for (uint32_t g = 0u; g < sd->generic_param_count; g++) {
-            const char *gp = sd->generic_is_type[g] ? sd->type_params[ti++]
-                                                    : sd->region_params[ri++];
-            fprintf(o, "%s%s", g == 0u ? "" : ", ", gp);
+            if (sd->generic_is_type[g]) {
+                uint32_t idx = ti++;
+                fprintf(o, "%s%s", g == 0u ? "" : ", ", sd->type_params[idx]);
+                emit_iface_bounds(o, sd->type_bounds[idx], sd->type_bound_count[idx]);
+            } else {
+                fprintf(o, "%s%s", g == 0u ? "" : ", ", sd->region_params[ri++]);
+            }
         }
         fprintf(o, "]");
     } else if (sd->type_param_count > 0u || sd->region_param_count > 0u) {
@@ -1392,11 +1575,87 @@ static void emit_iface_struct_params(FILE *o, const StructDef *sd) {
         uint32_t emitted = 0u;
         for (uint32_t t = 0u; t < sd->type_param_count; t++) {
             fprintf(o, "%s%s", emitted++ == 0u ? "" : ", ", sd->type_params[t]);
+            emit_iface_bounds(o, sd->type_bounds[t], sd->type_bound_count[t]);
         }
         for (uint32_t r = 0u; r < sd->region_param_count; r++) {
             fprintf(o, "%s%s", emitted++ == 0u ? "" : ", ", sd->region_params[r]);
         }
         fprintf(o, "]");
+    }
+}
+
+static bool iface_type_is_visible(const Program *prog, const TypeRef *ty, uint32_t depth) {
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd != NULL && !sd->is_pub && strcmp(sd->origin_module, prog->module_name) == 0) {
+        return false;
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL && !ed->is_pub && strcmp(ed->origin_module, prog->module_name) == 0) {
+        return false;
+    }
+    uint32_t ac = type_arg_count(ty);
+    for (uint32_t i = 0u; i < ac; i++) {
+        if (!iface_type_is_visible(prog, type_arg_at(ty, i), depth + 1u)) { return false; }
+    }
+    return true;
+}
+
+static bool iface_impl_is_exportable(const Program *prog, const ImplDef *id) {
+    if (strcmp(id->origin_module, prog->module_name) != 0) { return false; }
+    const TraitDef *td = find_trait_def(prog, id->trait_name);
+    if (td != NULL && !td->is_pub && strcmp(td->origin_module, prog->module_name) == 0) {
+        return false;
+    }
+    return iface_type_is_visible(prog, id->target_type, 0u);
+}
+
+static void emit_iface_traits_impls(FILE *o, const Program *prog) {
+    for (uint32_t i = 0u; i < prog->trait_count; i++) {
+        const TraitDef *td = &prog->traits[i];
+        if (!td->is_pub || td->origin_module[0] == '\0' ||
+            strcmp(td->origin_module, prog->module_name) != 0) {
+            continue;
+        }
+        fprintf(o, "pub trait %s {\n", td->name);
+        for (uint32_t m = 0u; m < td->method_count; m++) {
+            const FnDef *fn = &td->methods[m];
+            fprintf(o, "    fn %s", fn->name);
+            if (fn->region_param_count > 0u) {
+                fprintf(o, "[");
+                for (uint32_t r = 0u; r < fn->region_param_count; r++) {
+                    fprintf(o, "%s%s", r == 0u ? "" : ", ", fn->region_params[r]);
+                }
+                fprintf(o, "]");
+            }
+            fprintf(o, "(");
+            for (uint32_t p = 0u; p < fn->param_count; p++) {
+                const ParamDef *pd = &fn->params[p];
+                const char *ms = pd->mode == MODE_READ ? "read"
+                               : (pd->mode == MODE_INOUT ? "inout" : "take");
+                fprintf(o, "%s%s: %s", p == 0u ? "" : ", ", pd->name, ms);
+                if (pd->mode_region[0] != '\0') { fprintf(o, "[%s]", pd->mode_region); }
+                fprintf(o, " ");
+                emit_rain_type(o, pd->type_ref);
+            }
+            fprintf(o, ") -> ");
+            emit_rain_type(o, fn->ret_type);
+            emit_iface_effects(o, fn);
+            fprintf(o, "\n");
+        }
+        fprintf(o, "}\n");
+    }
+    for (uint32_t i = 0u; i < prog->impl_count; i++) {
+        const ImplDef *id = &prog->impls[i];
+        if (!iface_impl_is_exportable(prog, id)) { continue; }
+        fprintf(o, "impl %s for ", id->trait_name);
+        emit_rain_type(o, id->target_type);
+        fprintf(o, " {\n");
+        for (uint32_t m = 0u; m < id->method_count; m++) {
+            fprintf(o, "    ");
+            emit_iface_fn(o, &id->methods[m]);
+        }
+        fprintf(o, "}\n");
     }
 }
 
@@ -1430,9 +1689,11 @@ bool emit_iface(const Program *prog, const char *out_path, DiagList *dl) {
         fprintf(o, "}\n");
     }
     emit_iface_enums_consts(o, prog);
+    emit_iface_traits_impls(o, prog);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         const FnDef *fn = &prog->fns[i];
         if (!fn->is_pub || fn->is_extern || fn->gen_base[0] != '\0' ||
+            strncmp(fn->name, "__impl_", 7u) == 0 ||
             strcmp(fn->name, "main") == 0 || strcmp(fn->origin_module, prog->module_name) != 0) {
             continue;
         }

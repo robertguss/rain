@@ -178,7 +178,7 @@ static void emit_json_c_str(FILE *o, const char *s, uint32_t raw_len, bool escap
         else if (b == '\n') { fputs("\\\\n", o); }
         else if (b == '\r') { fputs("\\\\r", o); }
         else if (b == '\t') { fputs("\\\\t", o); }
-        else if (b < 0x20u || b >= 0x7fu) { fprintf(o, "\\\\u%04x", (unsigned)b); }
+        else if (b < 0x20u || b == 0x7fu) { fprintf(o, "\\\\u%04x", (unsigned)b); }
         else if (b == '?') { fprintf(o, "\\%03o", (unsigned)b); }
         else { fputc((int)b, o); }
     }
@@ -277,12 +277,17 @@ static bool emit_call_expect_or_result(Emitter *em, const Expr *e, const char *c
             char a0[RAIN_IDENT_LEN_MAX];
             emit_expr(em, e->u.call.args[0].expr, a0);
             fprintf(o, "    if (!(%s)) {\n", a0);
+            fprintf(o, "        g_rain_test_fail_line = %uLL; g_rain_test_has_eq = false;\n",
+                    e->line);
         } else {
             char a0[RAIN_IDENT_LEN_MAX];
             char a1[RAIN_IDENT_LEN_MAX];
             emit_expr(em, e->u.call.args[0].expr, a0);
             emit_expr(em, e->u.call.args[1].expr, a1);
             fprintf(o, "    if ((%s) != (%s)) {\n", a0, a1);
+            fprintf(o, "        g_rain_test_fail_line = %uLL; g_rain_test_got = (int64_t)(%s); "
+                       "g_rain_test_exp = (int64_t)(%s); g_rain_test_has_eq = true;\n",
+                    e->line, a0, a1);
         }
         emit_managed_cleanups(em);
         fprintf(o, "        %s _fail = { .is_ok = false, .err = %uLL }; return _fail;\n    }\n",
@@ -446,6 +451,63 @@ static bool emit_call_wire(Emitter *em, const Expr *e, const char *ct, const cha
     return false;
 }
 
+static bool emit_call_map_set(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+    FILE *o = em->out;
+    const char *c = e->u.call.callee;
+    if (e->u.call.callee_mod[0] != '\0') { return false; }
+    if (strcmp(c, "map_new") == 0) {
+        char cap_v[RAIN_IDENT_LEN_MAX];
+        char sfx[128];
+        emit_expr(em, e->u.call.args[2].expr, cap_v);
+        c_map_mangle_suffix(e->u.call.args[0].expr->resolved_type,
+                            e->u.call.args[1].expr->resolved_type, sfx);
+        fprintf(o, "    %s %s = rain_map_new_%s(%s);\n", ct, out_var, sfx, cap_v);
+        return true;
+    }
+    if (strcmp(c, "set_new") == 0) {
+        char cap_v[RAIN_IDENT_LEN_MAX];
+        char km[128];
+        emit_expr(em, e->u.call.args[1].expr, cap_v);
+        c_mangle_name(e->u.call.args[0].expr->resolved_type, km);
+        fprintf(o, "    %s %s = rain_set_new_%s(%s);\n", ct, out_var, km, cap_v);
+        return true;
+    }
+    bool is_map = strcmp(c, "map_free") == 0 || strcmp(c, "map_len") == 0 ||
+                  strcmp(c, "map_cap") == 0 || strcmp(c, "map_clear") == 0 ||
+                  strcmp(c, "map_keys") == 0 || strcmp(c, "map_put") == 0 ||
+                  strcmp(c, "map_get") == 0 || strcmp(c, "map_has") == 0 ||
+                  strcmp(c, "map_remove") == 0;
+    bool is_set = strcmp(c, "set_free") == 0 || strcmp(c, "set_len") == 0 ||
+                  strcmp(c, "set_cap") == 0 || strcmp(c, "set_clear") == 0 ||
+                  strcmp(c, "set_add") == 0 || strcmp(c, "set_has") == 0 ||
+                  strcmp(c, "set_remove") == 0;
+    if (!is_map && !is_set) { return false; }
+    const TypeRef *cty = e->u.call.args[0].expr->resolved_type;
+    assert(cty != NULL);
+    assert(cty->arg0 != NULL);
+    char sfx[128];
+    if (is_map) {
+        c_map_mangle_suffix(cty->arg0, cty->arg1, sfx);
+    } else {
+        c_mangle_name(cty->arg0, sfx);
+    }
+    char av[4][RAIN_LREF_BUF];
+    if (strcmp(c, "map_free") == 0 || strcmp(c, "set_free") == 0) {
+        emit_expr(em, e->u.call.args[0].expr, av[0]);
+    } else {
+        emit_var_or_addr(em, e->u.call.args[0].expr, av[0]);
+    }
+    for (uint32_t i = 1u; i < e->u.call.arg_count; i++) {
+        emit_var_or_addr(em, e->u.call.args[i].expr, av[i]);
+    }
+    fprintf(o, "    %s %s = rain_%s_%s(", ct, out_var, c, sfx);
+    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        fprintf(o, "%s%s", i == 0u ? "" : ", ", av[i]);
+    }
+    fprintf(o, ");\n");
+    return true;
+}
+
 static bool emit_call_list(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     FILE *o = em->out;
     const char *c = e->u.call.callee;
@@ -489,10 +551,15 @@ static bool emit_call_list(Emitter *em, const Expr *e, const char *ct, const cha
 }
 
 static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
+    if (strncmp(callee, "__trait_", 8) == 0) {
+        return true;
+    }
     if (strcmp(callee, "file_write") == 0 || strcmp(callee, "env_mock_set") == 0 ||
         strcmp(callee, "buf_append_bytes") == 0 || strcmp(callee, "file_write_buf") == 0 ||
+        strcmp(callee, "file_append_buf") == 0 || strcmp(callee, "file_rename") == 0 ||
         strcmp(callee, "bytes_eq") == 0 || strcmp(callee, "bytes_append") == 0 ||
-        strcmp(callee, "tcp_send") == 0 || strcmp(callee, "tcp_send_buf") == 0) {
+        strcmp(callee, "tcp_send") == 0 || strcmp(callee, "tcp_send_buf") == 0 ||
+        strcmp(callee, "tcp_recv_buf") == 0) {
         return index == 0u || index == 1u;
     }
     if (strcmp(callee, "slice_eq_bytes") == 0) {
@@ -508,9 +575,11 @@ static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
            strcmp(callee, "buf_append_int") == 0 || strcmp(callee, "buf_slice") == 0 ||
            strcmp(callee, "file_read_buf") == 0 || strcmp(callee, "tcp_local_port") == 0 ||
            strcmp(callee, "tcp_accept") == 0 || strcmp(callee, "tcp_recv") == 0 ||
+           strcmp(callee, "tcp_set_timeout") == 0 ||
            strcmp(callee, "net_loopback_roundtrip") == 0 ||
            strcmp(callee, "tcp_echo_roundtrip") == 0 ||
            strcmp(callee, "file_read") == 0 || strcmp(callee, "file_sync") == 0 ||
+           strcmp(callee, "file_remove") == 0 || strcmp(callee, "file_exists") == 0 ||
            strcmp(callee, "env_get") == 0 || strcmp(callee, "stdio_write") == 0;
 }
 
@@ -518,6 +587,7 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
     if (emit_call_expect_or_result(em, e, ct, out_var) ||
         emit_call_arena(em, e, ct, out_var) ||
         emit_call_wire(em, e, ct, out_var) ||
+        emit_call_map_set(em, e, ct, out_var) ||
         emit_call_list(em, e, ct, out_var)) {
         return;
     }
@@ -1133,8 +1203,18 @@ static void emit_stmt_handle(Emitter *em, const Stmt *st) {
 static void resolve_closer_sym(const Program *prog, const char *cmod, const char *cfn,
                                const TypeRef *arg_ty, char closer[160]) {
     if (cmod[0] == '\0') {
+        if (strcmp(cfn, "map_free") == 0) {
+            assert(arg_ty != NULL);
+            assert(arg_ty->arg0 != NULL);
+            assert(arg_ty->arg1 != NULL);
+            char sfx[128];
+            c_map_mangle_suffix(arg_ty->arg0, arg_ty->arg1, sfx);
+            snprintf(closer, 160, "rain_map_free_%s", sfx);
+            return;
+        }
         if (strcmp(cfn, "arena_free") == 0 || strcmp(cfn, "frozen_free") == 0 ||
-            strcmp(cfn, "pool_free") == 0 || strcmp(cfn, "list_free") == 0) {
+            strcmp(cfn, "pool_free") == 0 || strcmp(cfn, "list_free") == 0 ||
+            strcmp(cfn, "set_free") == 0) {
             assert(arg_ty != NULL);
             assert(arg_ty->arg0 != NULL);
             char tn[128];
@@ -1623,12 +1703,21 @@ static void emit_test_runner(Emitter *em, const Program *prog) {
         const TestDef *td = &prog->tests[i];
         const char *nb = td->name_bytes != NULL ? td->name_bytes : td->name;
         uint32_t nl = td->name_bytes != NULL ? td->name_len : (uint32_t)strlen(td->name);
-        fprintf(o, "    {\n        RainRes_Unit_Int r = rain_test_%u();\n", i);
+        fprintf(o, "    {\n        g_rain_test_fail_line = 0LL; g_rain_test_has_eq = false;\n"
+                   "        RainRes_Unit_Int r = rain_test_%u();\n", i);
         fprintf(o, "        if (r.is_ok) passed += 1u; else failed += 1u;\n");
         fprintf(o, "        printf(\"%%s{\\\"name\\\":\\\"%%s\\\",\\\"ok\\\":%%s,"
-                   "\\\"code\\\":%%lld}\", \"%s\", ", i == 0u ? "" : ",");
+                   "\\\"code\\\":%%lld\", \"%s\", ", i == 0u ? "" : ",");
         emit_json_c_str(o, nb, nl, td->name_bytes != NULL);
-        fprintf(o, ", r.is_ok ? \"true\" : \"false\", r.is_ok ? 0LL : (long long)r.err);\n    }\n");
+        fprintf(o, ", r.is_ok ? \"true\" : \"false\", r.is_ok ? 0LL : (long long)r.err);\n");
+        fprintf(o, "        if (!r.is_ok && g_rain_test_fail_line > 0LL) {\n");
+        fprintf(o, "            printf(\",\\\"line\\\":%%lld\", "
+                   "(long long)g_rain_test_fail_line);\n");
+        fprintf(o, "            if (g_rain_test_has_eq)\n");
+        fprintf(o, "                printf(\",\\\"expected\\\":%%lld,\\\"actual\\\":%%lld\",\n");
+        fprintf(o, "                       (long long)g_rain_test_exp, "
+                   "(long long)g_rain_test_got);\n        }\n");
+        fprintf(o, "        printf(\"}\");\n    }\n");
     }
     fprintf(o, "    printf(\"],\\\"ok\\\":%%s,\\\"passed\\\":%%u,\\\"failed\\\":%%u}\\n\","
                " failed == 0u ? \"true\" : \"false\", passed, failed);\n");
@@ -1945,7 +2034,9 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList
         diag_add(dl, "R901", 1u, 1u, "cannot open output C file", "check output path");
         return false;
     }
-    emit_runtime_preamble(o, prog, dl);
+    MapSetTable mst;
+    memset(&mst, 0, sizeof(mst));
+    emit_runtime_preamble(o, prog, &mst, dl);
     if (dl->count > 0u) {
         fclose(o);
         return false;
@@ -1971,6 +2062,7 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList
         }
     }
     fprintf(o, "\n");
+    emit_all_map_set_ops(o, prog, &mst);
     Emitter em;
     memset(&em, 0, sizeof(em));
     em.prog = prog;

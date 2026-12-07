@@ -176,6 +176,7 @@ bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
     if (strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "FrozenArena") == 0 ||
         strcmp(ty->name, "Pool") == 0 || strcmp(ty->name, "List") == 0 ||
+        strcmp(ty->name, "Map") == 0 || strcmp(ty->name, "Set") == 0 ||
         strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
         strcmp(ty->name, "TcpStream") == 0) {
         return true;
@@ -218,7 +219,8 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
     }
     if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Arena") == 0 ||
         strcmp(ty->name, "FrozenArena") == 0 || strcmp(ty->name, "Pool") == 0 ||
-        strcmp(ty->name, "List") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
+        strcmp(ty->name, "List") == 0 || strcmp(ty->name, "Map") == 0 ||
+        strcmp(ty->name, "Set") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
         strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0) {
         return false;
     }

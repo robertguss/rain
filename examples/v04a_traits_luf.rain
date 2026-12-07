@@ -1,0 +1,158 @@
+value struct Pair {
+    k: Int,
+    v: Int
+}
+
+wire(be) struct FrameHdr {
+    magic: u16,
+    kind: u8,
+    flags: u8,
+    seq: u32,
+    len: u32
+}
+
+trait Measurable {
+    fn weight(x: read Self) -> Int
+}
+
+impl Eq for Pair {
+    fn eq(a: read Pair, b: read Pair) -> Bool {
+        return a.k == b.k and a.v == b.v
+    }
+}
+
+impl Hash for Pair {
+    fn hash(x: read Pair) -> Int {
+        return (Hash.hash(read x.k) *% 31) ^ Hash.hash(read x.v)
+    }
+}
+
+impl Ord for Pair {
+    fn cmp(a: read Pair, b: read Pair) -> Int {
+        let ck = Ord.cmp(read a.k, read b.k)
+        if ck != 0 {
+            return ck
+        }
+        return Ord.cmp(read a.v, read b.v)
+    }
+}
+
+impl Measurable for Pair {
+    fn weight(x: read Pair) -> Int {
+        return x.k +% x.v
+    }
+}
+
+fn contains[T: Eq](xs: read List(T), needle: read T) -> Bool {
+    var i = 0
+    while i < list_len(read xs) {
+        if Eq.eq(read xs[i], read needle) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn hash_pair_check[T: Eq + Hash](a: read T, b: read T) -> Int {
+    if Eq.eq(read a, read b) {
+        if Hash.hash(read a) == Hash.hash(read b) {
+            return 1
+        }
+        return 0
+    }
+    return 2
+}
+
+fn cmp_order[T: Ord](a: read T, b: read T) -> Int {
+    return Ord.cmp(read a, read b)
+}
+
+fn parse_frame_at[r](buf: Slice(r), off: Int) -> Int {
+    let hdr_sz = wire_size(FrameHdr)
+    if off >= 0 and off <= 16777200 {
+        let end = off + hdr_sz
+        if end <= slice_len(buf) {
+            let seg = buf[off .. end]
+            let hdr = wire_view(FrameHdr, seg)
+            let b0 = buf[off]
+            let span = end - off
+            return hdr.magic + hdr.kind + hdr.seq + hdr.len + b0 + span
+        }
+    }
+    return -1
+}
+
+fn run_demo() -> Result(Int, Int) with Alloc {
+    var sum = 0
+    with var xs = try list_new(Pair, 4) {
+        let p1 = Pair { k: 10, v: 20 }
+        let p2 = Pair { k: 30, v: 40 }
+        let p3 = Pair { k: 10, v: 20 }
+        _ = try list_push(inout xs, p1)
+        _ = try list_push(inout xs, p2)
+        if contains(read xs, read p3) {
+            sum += 100
+        }
+        let miss = Pair { k: 99, v: 0 }
+        if not contains(read xs, read miss) {
+            sum += 10
+        }
+        if hash_pair_check(read p1, read p3) == 1 {
+            sum += 1
+        }
+        if cmp_order(read p1, read p2) < 0 {
+            sum += 2
+        }
+        sum += Measurable.weight(read p1) & 255
+    } close list_free(take xs)
+    with var nums = try list_new(Int, 4) {
+        _ = try list_push(inout nums, 7)
+        _ = try list_push(inout nums, 42)
+        let target = 42
+        if contains(read nums, read target) {
+            sum += 4
+        }
+    } close list_free(take nums)
+    let s1: Bytes = "alpha"
+    let s2: Bytes = "beta"
+    if Ord.cmp(read s1, read s2) < 0 and Eq.eq(read s1, read s1) {
+        sum += 8
+    }
+    let sl1 = str_slice("rain")
+    let sl2 = str_slice("rain")
+    if Eq.eq(read sl1, read sl2) and Hash.hash(read sl1) == Hash.hash(read sl2) {
+        sum += 16
+    }
+    with var buf = try buf_new(32) {
+        let fh = FrameHdr { magic: 258, kind: 7, flags: 1, seq: 9, len: 64 }
+        _ = try buf_push_byte(inout buf, 0)
+        _ = try buf_push_byte(inout buf, 0)
+        _ = try wire_append(inout buf, fh)
+        let sl = try buf_slice(read buf, 0, buf_len(read buf))
+        let parsed = parse_frame_at(sl, 2)
+        if parsed > 0 and parsed < 1000 {
+            sum += parsed
+        }
+    } close buf_free(take buf)
+    return ok(sum)
+}
+
+test "traits and luf end-to-end" {
+    let p1 = Pair { k: 1, v: 2 }
+    let p2 = Pair { k: 1, v: 2 }
+    let p3 = Pair { k: 2, v: 0 }
+    expect(Eq.eq(read p1, read p2))
+    expect(not Eq.eq(read p1, read p3))
+    expect_eq(Hash.hash(read p1), Hash.hash(read p2))
+    expect_eq(Ord.cmp(read p1, read p3), -1)
+    expect_eq(Measurable.weight(read p1), 3)
+    let raw = str_slice("\0\0\0\0\0\0\0\0\0\0\0\0")
+    expect_eq(parse_frame_at(raw, 0), 12)
+}
+
+fn main() -> Int with Alloc, Stdio {
+    let ans = unwrap_or(run_demo(), -1)
+    print_int(ans)
+    return 0
+}

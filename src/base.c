@@ -35,6 +35,34 @@ void *arena_alloc(RainArena *arena, size_t size_bytes) {
     return ptr;
 }
 
+RainArena arena_carve_top(RainArena *arena, size_t scratch_bytes) {
+    assert(arena != NULL);
+    assert(arena->base != NULL);
+    assert(scratch_bytes > 0u);
+    size_t aligned = (scratch_bytes + 15u) & ~(size_t)15u;
+    if (aligned > arena->capacity_bytes ||
+        arena->offset_bytes > arena->capacity_bytes - aligned) {
+        fprintf(stderr, "rainc internal error: upfront arena capacity exhausted\n");
+        abort();
+    }
+    arena->capacity_bytes -= aligned;
+    RainArena scratch = {arena->base + arena->capacity_bytes, 0u, aligned};
+    return scratch;
+}
+
+void arena_release_top(RainArena *arena, RainArena *scratch) {
+    assert(arena != NULL);
+    assert(scratch != NULL);
+    assert(scratch->base == arena->base + arena->capacity_bytes);
+    if (scratch->offset_bytes > 0u) {
+        memset(scratch->base, 0, scratch->offset_bytes);
+    }
+    arena->capacity_bytes += scratch->capacity_bytes;
+    scratch->base = NULL;
+    scratch->offset_bytes = 0u;
+    scratch->capacity_bytes = 0u;
+}
+
 void arena_destroy(RainArena *arena) {
     assert(arena != NULL);
     free(arena->base);

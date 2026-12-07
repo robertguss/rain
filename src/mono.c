@@ -457,6 +457,10 @@ static bool instantiate_struct(MonoCtx *ctx, const StructDef *gs, TypeRef *const
                  "match struct [T, ...] type parameter count");
         return false;
     }
+    if (!check_type_param_bounds(ctx->prog, gs->type_params, gs->type_bounds,
+                                 gs->type_bound_count, tcnt, targs, line, ctx->dl)) {
+        return false;
+    }
     if (!mono_mangle_name(ctx, gs->name, targs, tcnt, out_name, line)) { return false; }
     if (find_struct_def(ctx->prog, out_name) != NULL) { return true; }
     if (ctx->mono_count >= RAIN_MONO_COUNT_MAX || ctx->prog->struct_count >= RAIN_DECL_COUNT_MAX) {
@@ -504,6 +508,10 @@ static bool instantiate_enum(MonoCtx *ctx, const EnumDef *ge, TypeRef *const *ta
                  "match enum [T, ...] type parameter count");
         return false;
     }
+    if (!check_type_param_bounds(ctx->prog, ge->type_params, ge->type_bounds,
+                                 ge->type_bound_count, tcnt, targs, line, ctx->dl)) {
+        return false;
+    }
     if (!mono_mangle_name(ctx, ge->name, targs, tcnt, out_name, line)) { return false; }
     if (find_enum_def(ctx->prog, out_name) != NULL) { return true; }
     if (ctx->mono_count >= RAIN_MONO_COUNT_MAX || ctx->prog->enum_count >= RAIN_DECL_COUNT_MAX) {
@@ -549,6 +557,10 @@ static bool instantiate_fn(MonoCtx *ctx, const FnDef *gf, TypeRef *const *targs,
     assert(ctx != NULL);
     assert(gf != NULL);
     if (tcnt != gf->type_param_count) { return false; }
+    if (!check_type_param_bounds(ctx->prog, gf->type_params, gf->type_bounds,
+                                 gf->type_bound_count, tcnt, targs, line, ctx->dl)) {
+        return false;
+    }
     if (!mono_mangle_name(ctx, gf->name, targs, tcnt, out_name, line)) { return false; }
     if (find_fn_def(ctx->prog, gf->origin_module, out_name) != NULL) { return true; }
     if (ctx->mono_count >= RAIN_MONO_COUNT_MAX || ctx->prog->fn_count >= RAIN_DECL_COUNT_MAX) {
@@ -691,18 +703,61 @@ static TypeRef *rewrite_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv, TypeRef *exp_
 static void rewrite_block(MonoCtx *ctx, Stmt **stmts, uint32_t count, MonoEnv *menv,
                           TypeRef *fn_ret, uint32_t depth);
 
-static TypeRef *extract_call_type_arg(MonoCtx *ctx, const Expr *e) {
+static TypeRef *extract_call_type_arg_at(MonoCtx *ctx, const Expr *e, uint32_t idx) {
     assert(ctx != NULL);
     assert(e != NULL);
-    if (e->u.call.arg_count == 0u || e->u.call.args[0].expr == NULL ||
-        e->u.call.args[0].expr->kind != EX_TYPE_ARG) {
+    if (e->u.call.arg_count <= idx || e->u.call.args[idx].expr == NULL ||
+        e->u.call.args[idx].expr->kind != EX_TYPE_ARG) {
         return NULL;
     }
-    const Expr *a0 = e->u.call.args[0].expr;
-    if (a0->type_arg_ref != NULL) {
-        return clone_type_subst(ctx, a0->type_arg_ref, NULL, e->line, 0u);
+    const Expr *a = e->u.call.args[idx].expr;
+    if (a->type_arg_ref != NULL) {
+        return clone_type_subst(ctx, a->type_arg_ref, NULL, e->line, 0u);
     }
-    return type_make(ctx->arena, a0->u.type_arg_name, NULL, NULL);
+    return type_make(ctx->arena, a->u.type_arg_name, NULL, NULL);
+}
+
+static TypeRef *extract_call_type_arg(MonoCtx *ctx, const Expr *e) {
+    return extract_call_type_arg_at(ctx, e, 0u);
+}
+
+static TypeRef *infer_map_set_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys, TypeRef *t_int) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "map_new") == 0 && e->u.call.arg_count == 3u) {
+        TypeRef *kt = extract_call_type_arg_at(ctx, e, 0u);
+        TypeRef *vt = extract_call_type_arg_at(ctx, e, 1u);
+        if (kt == NULL || vt == NULL) { return NULL; }
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Map", kt, vt), t_int);
+    }
+    if (strcmp(c, "set_new") == 0 && e->u.call.arg_count == 2u) {
+        TypeRef *kt = extract_call_type_arg_at(ctx, e, 0u);
+        if (kt == NULL) { return NULL; }
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Set", kt, NULL), t_int);
+    }
+    if ((strcmp(c, "map_get") == 0 || strcmp(c, "map_remove") == 0) &&
+        e->u.call.arg_count == 2u && atys[0] != NULL && atys[0]->arg1 != NULL) {
+        return type_make(ctx->arena, "Result", atys[0]->arg1, t_int);
+    }
+    if (strcmp(c, "map_keys") == 0 && e->u.call.arg_count == 1u &&
+        atys[0] != NULL && atys[0]->arg0 != NULL) {
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, "List", atys[0]->arg0, NULL), t_int);
+    }
+    if (strcmp(c, "map_put") == 0 || strcmp(c, "set_add") == 0) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Bool", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "map_has") == 0 || strcmp(c, "set_has") == 0 || strcmp(c, "set_remove") == 0) {
+        return type_make(ctx->arena, "Bool", NULL, NULL);
+    }
+    if (strcmp(c, "map_len") == 0 || strcmp(c, "map_cap") == 0 ||
+        strcmp(c, "set_len") == 0 || strcmp(c, "set_cap") == 0) {
+        return t_int;
+    }
+    if (strcmp(c, "map_free") == 0 || strcmp(c, "map_clear") == 0 ||
+        strcmp(c, "set_free") == 0 || strcmp(c, "set_clear") == 0) {
+        return type_make(ctx->arena, "Unit", NULL, NULL);
+    }
+    return NULL;
 }
 
 static TypeRef *infer_wire_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys,
@@ -739,9 +794,17 @@ static TypeRef *infer_sys_or_math_mono(MonoCtx *ctx, const char *c, TypeRef *t_i
         strcmp(c, "add_checked") == 0 || strcmp(c, "sub_checked") == 0 ||
         strcmp(c, "mul_checked") == 0 || strcmp(c, "list_push") == 0 ||
         strcmp(c, "file_write") == 0 || strcmp(c, "file_write_buf") == 0 ||
-        strcmp(c, "tcp_send") == 0 || strcmp(c, "tcp_send_buf") == 0 ||
+        strcmp(c, "file_append_buf") == 0 || strcmp(c, "tcp_send") == 0 ||
+        strcmp(c, "tcp_send_buf") == 0 || strcmp(c, "tcp_recv_buf") == 0 ||
         strcmp(c, "buf_byte_at") == 0 || strcmp(c, "slice_byte_at") == 0) {
         return type_make(ctx->arena, "Result", t_int, t_int);
+    }
+    if (strcmp(c, "file_rename") == 0 || strcmp(c, "file_remove") == 0 ||
+        strcmp(c, "tcp_set_timeout") == 0) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "file_exists") == 0 || strcmp(c, "sim_is_active") == 0) {
+        return type_make(ctx->arena, "Bool", NULL, NULL);
     }
     if (strcmp(c, "bytes_slice") == 0 || strcmp(c, "buf_slice") == 0) {
         TypeRef *sl = type_make(ctx->arena, "Slice",
@@ -764,6 +827,8 @@ static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) 
     assert(e != NULL);
     const char *c = e->u.call.callee;
     TypeRef *t_int = type_make(ctx->arena, "Int", NULL, NULL);
+    TypeRef *ms = infer_map_set_mono(ctx, e, atys, t_int);
+    if (ms != NULL) { return ms; }
     TypeRef *wr = infer_wire_builtin_mono(ctx, e, atys, t_int);
     if (wr != NULL) { return wr; }
     TypeRef *sm = infer_sys_or_math_mono(ctx, c, t_int);
@@ -797,7 +862,7 @@ static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) 
     if (strcmp(c, "cown_read") == 0 && e->u.call.arg_count == 1u && atys[0] != NULL) {
         return atys[0]->arg0;
     }
-    if (strcmp(c, "buf_new") == 0) {
+    if (strcmp(c, "buf_new") == 0 || strcmp(c, "file_read_buf") == 0) {
         return type_make(ctx->arena, "Result", type_make(ctx->arena, "ByteBuf", NULL, NULL), t_int);
     }
     if ((strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) &&
@@ -1019,6 +1084,18 @@ static TypeRef *rewrite_call_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         TypeRef *pt = (cf != NULL && i < cf->param_count) ? cf->params[i].type_ref : NULL;
         atys[i] = rewrite_expr(ctx, e->u.call.args[i].expr, menv, pt, d + 1u);
+    }
+    if (e->u.call.callee_mod[0] != '\0') {
+        const TraitDef *td = find_trait_def(ctx->prog, e->u.call.callee_mod);
+        if (td != NULL) {
+            TypeRef *tret = NULL;
+            if (resolve_trait_call(ctx->arena, ctx->prog, td, e, atys, exp_ty, ctx->dl, &tret)) {
+                rewrite_type(ctx, tret, e->line, 0u);
+                ctx->changed = true;
+                return tret;
+            }
+            return NULL;
+        }
     }
     if (gf != NULL) {
         TypeRef *bound[RAIN_TYPE_PARAM_MAX];
@@ -1505,23 +1582,27 @@ void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl) {
     assert(prog != NULL);
     assert(dl != NULL);
     ensure_decl_capacity(arena, prog);
+    seed_and_validate_traits(arena, prog, dl);
+    if (dl->count != 0u) { return; }
+    RainArena sc = arena_carve_top(arena, 16u * 1024u * 1024u);
     MonoCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.arena = arena;
     ctx.prog = prog;
     ctx.dl = dl;
-    ctx.gen_structs = (StructDef *)arena_alloc(arena, sizeof(StructDef) * RAIN_DECL_COUNT_MAX);
-    ctx.gen_enums = (EnumDef *)arena_alloc(arena, sizeof(EnumDef) * RAIN_DECL_COUNT_MAX);
-    ctx.gen_fns = (FnDef *)arena_alloc(arena, sizeof(FnDef) * RAIN_DECL_COUNT_MAX);
+    ctx.gen_structs = (StructDef *)arena_alloc(&sc, sizeof(StructDef) * RAIN_DECL_COUNT_MAX);
+    ctx.gen_enums = (EnumDef *)arena_alloc(&sc, sizeof(EnumDef) * RAIN_DECL_COUNT_MAX);
+    ctx.gen_fns = (FnDef *)arena_alloc(&sc, sizeof(FnDef) * RAIN_DECL_COUNT_MAX);
     partition_generics(&ctx);
     for (uint32_t iter = 0u; iter < 64u && dl->count == 0u; iter++) {
         ctx.changed = false;
         mono_pass_once(&ctx);
-        if (!ctx.changed) { return; }
+        if (!ctx.changed) { break; }
     }
     if (dl->count == 0u && ctx.changed) {
         diag_add(dl, "R303", 1u, 1u,
                  "polymorphic generic instantiation depth limit exceeded (64 passes)",
                  "avoid deeply chained or recursive generic instantiations");
     }
+    arena_release_top(arena, &sc);
 }

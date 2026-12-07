@@ -73,6 +73,7 @@ typedef struct {
     BlockSlice block_stack[RAIN_AST_DEPTH_MAX];
     uint32_t block_depth;
     const Stmt *cur_stmt;
+    const FnDef *cur_fn;
 } Checker;
 
 extern TypeRef TY_INT;
@@ -103,6 +104,11 @@ void check_var_access_barriers(Checker *ck, const Expr *e, const VarBind *bind,
                                ParamMode expect_mode);
 void check_expr_alias_owner(Checker *ck, const Env *env, const char *writer_owner,
                             const Expr *reader_expr, uint32_t line);
+void check_builtin_arg_modes(Checker *ck, const Expr *e);
+void check_call_args_cross_conflict(Checker *ck, const Env *env, const Expr *e,
+                                    const FnDef *callee_fn);
+void check_decl_type_wf_in_fn(Checker *ck, const TypeRef *ty, uint32_t line);
+void check_map_set_key_sync(Checker *ck, const TypeRef *kt, uint32_t line, uint32_t col);
 void clear_var_cown_neqs(Env *env, const char *name);
 void intersect_cown_neqs(Env *dst, const Env *other);
 bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,

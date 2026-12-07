@@ -109,18 +109,16 @@ void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
-    size_t orig_cap = arena->capacity_bytes;
-    arena->capacity_bytes = orig_cap - (size_t)RAIN_ENV_SCRATCH_BYTES;
+    RainArena env_sc = arena_carve_top(arena, (size_t)RAIN_ENV_SCRATCH_BYTES);
     Checker ck;
     memset(&ck, 0, sizeof(ck));
     ck.arena = arena;
-    ck.env_arena.base = arena->base + arena->capacity_bytes;
-    ck.env_arena.offset_bytes = 0u;
-    ck.env_arena.capacity_bytes = (size_t)RAIN_ENV_SCRATCH_BYTES;
+    ck.env_arena = env_sc;
     ck.prog = prog;
     ck.dl = dl;
     check_consts(&ck);
-    arena->capacity_bytes = orig_cap;
+    env_sc.offset_bytes = env_sc.capacity_bytes;
+    arena_release_top(arena, &env_sc);
 }
 
 TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {

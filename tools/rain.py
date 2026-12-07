@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from typing import Dict, List, Set, Tuple
 
 sys.dont_write_bytecode = True
@@ -19,6 +20,7 @@ SRC_FILES = [
     REPO_ROOT / "src" / "region.c",
     REPO_ROOT / "src" / "lex.c",
     REPO_ROOT / "src" / "parse.c",
+    REPO_ROOT / "src" / "trait.c",
     REPO_ROOT / "src" / "mono.c",
     REPO_ROOT / "src" / "builtins.c",
     REPO_ROOT / "src" / "builtins_sys.c",
@@ -26,13 +28,17 @@ SRC_FILES = [
     REPO_ROOT / "src" / "check_v02.c",
     REPO_ROOT / "src" / "check.c",
     REPO_ROOT / "src" / "emit_rt.c",
+    REPO_ROOT / "src" / "emit_map.c",
     REPO_ROOT / "src" / "emit_sim.c",
     REPO_ROOT / "src" / "emit_cap.c",
     REPO_ROOT / "src" / "emit_sys.c",
     REPO_ROOT / "src" / "emit_c.c",
     REPO_ROOT / "src" / "main.c",
 ]
-IMPORT_RE = re.compile(r"^\s*import\s+([A-Z][A-Za-z0-9_]*)\s*$", re.MULTILINE)
+IMPORT_RE = re.compile(
+    r"^\s*import\s+((?:[a-z][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)\s*$",
+    re.MULTILINE,
+)
 FFI_TOK_RE = re.compile(r'"(?:\\.|[^"\\])*"|->|[A-Za-z_][A-Za-z0-9_]*|[()\[\]{},]')
 
 
@@ -80,7 +86,7 @@ def enforce_lru(root: pathlib.Path, pinned: Set[str]) -> None:
         if vp.exists():
             vp.unlink()
         del meta[victim]
-    tmp = meta_path.with_suffix(".tmp")
+    tmp = meta_path.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(meta))
     tmp.replace(meta_path)
 
@@ -235,21 +241,93 @@ def parse_imports(src_path: pathlib.Path) -> List[str]:
     return IMPORT_RE.findall(strip_line_comments(src_path.read_text()))
 
 
-def resolve_module_path(base_dir: pathlib.Path, mod_name: str) -> pathlib.Path:
+def load_rain_toml_deps(start_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
+    deps: Dict[str, pathlib.Path] = {}
+    cur = start_dir.resolve()
+    tmp_roots = {pathlib.Path("/tmp").resolve(), pathlib.Path("/").resolve()}
+    while True:
+        manifest = cur / "rain.toml"
+        if manifest.is_file():
+            try:
+                data = tomllib.loads(manifest.read_text())
+            except tomllib.TOMLDecodeError as exc:
+                print(f"invalid rain.toml at {manifest}: {exc}", file=sys.stderr)
+                raise SystemExit(1)
+            raw_deps = data.get("dependencies", {})
+            if isinstance(raw_deps, dict):
+                for pkg, val in raw_deps.items():
+                    rel = val.get("path") if isinstance(val, dict) else val
+                    if isinstance(rel, str):
+                        deps[pkg] = (cur / rel).resolve()
+            break
+        if cur == REPO_ROOT or (cur / ".git").exists() or cur in tmp_roots or cur.parent == cur:
+            break
+        cur = cur.parent
+    return deps
+
+
+def find_mod_in_dir(search_dir: pathlib.Path, mod_name: str) -> pathlib.Path:
     snake = re.sub(r"(?<!^)(?=[A-Z])", "_", mod_name).lower()
-    cand_snake = base_dir / f"{snake}.rain"
-    if cand_snake.is_file():
-        return cand_snake
-    cand_lower = base_dir / f"{mod_name.lower()}.rain"
-    if cand_lower.is_file():
-        return cand_lower
-    return cand_snake
+    for cand in (
+        search_dir / f"{snake}.rain",
+        search_dir / f"{mod_name.lower()}.rain",
+        search_dir / f"{mod_name}.rain",
+    ):
+        if cand.is_file():
+            return cand
+    return search_dir / f"{snake}.rain"
+
+
+def resolve_module_path(
+    base_dir: pathlib.Path, raw_imp: str, deps: Dict[str, pathlib.Path]
+) -> pathlib.Path:
+    if "." not in raw_imp:
+        return find_mod_in_dir(base_dir, raw_imp)
+    parts = raw_imp.split(".")
+    mod_name = parts[-1]
+    pkg = parts[0]
+    sub = parts[1:-1]
+    if pkg == "std":
+        root_dir = REPO_ROOT / "std"
+        for s in sub:
+            root_dir = root_dir / s
+        return find_mod_in_dir(root_dir, mod_name)
+    if pkg in deps:
+        dep_root = deps[pkg]
+        cand_roots = [dep_root]
+        dep_toml = dep_root / "rain.toml"
+        if dep_toml.is_file():
+            try:
+                dmeta = tomllib.loads(dep_toml.read_text())
+                pkg_tbl = dmeta.get("package", {})
+                if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("src_dir"), str):
+                    cand_roots.append((dep_root / pkg_tbl["src_dir"]).resolve())
+            except tomllib.TOMLDecodeError as exc:
+                print(f"invalid rain.toml at {dep_toml}: {exc}", file=sys.stderr)
+                raise SystemExit(1)
+        cand_roots.append(dep_root / "src")
+        for base in cand_roots:
+            cur_dir = base
+            for s in sub:
+                cur_dir = cur_dir / s
+            hit = find_mod_in_dir(cur_dir, mod_name)
+            if hit.is_file():
+                return hit
+        last_dir = cand_roots[-1]
+        for s in sub:
+            last_dir = last_dir / s
+        return find_mod_in_dir(last_dir, mod_name)
+    root_dir = base_dir
+    for s in parts[:-1]:
+        root_dir = root_dir / s
+    return find_mod_in_dir(root_dir, mod_name)
 
 
 def collect_module_order(
     entry: pathlib.Path,
 ) -> Tuple[List[pathlib.Path], Dict[pathlib.Path, List[pathlib.Path]]]:
     base_dir = entry.resolve().parent
+    root_deps = load_rain_toml_deps(base_dir)
     visited: Set[pathlib.Path] = set()
     active: Set[pathlib.Path] = set()
     order: List[pathlib.Path] = []
@@ -263,9 +341,11 @@ def collect_module_order(
         if rp in visited:
             return
         active.add(rp)
+        local_deps = dict(root_deps)
+        local_deps.update(load_rain_toml_deps(rp.parent))
         deps: List[pathlib.Path] = []
         for mod in parse_imports(rp):
-            dp = resolve_module_path(base_dir, mod)
+            dp = resolve_module_path(rp.parent, mod, local_deps)
             if not dp.is_file():
                 continue
             deps.append(dp.resolve())
@@ -440,7 +520,20 @@ def resolve_ffi_archives(
         want_sha = lib["sha256"].lower()
         rel_src = lib.get("source")
         rel_arc = lib.get("archive")
-        target = base_dir / (rel_src if rel_src else rel_arc)
+        rel_path = rel_src if rel_src else rel_arc
+        if not isinstance(rel_path, str) or not rel_path:
+            print(
+                f"FFI library '{name}' must specify a 'source' or 'archive' path",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        target = (base_dir / rel_path).resolve()
+        if not target.is_relative_to(base_dir):
+            print(
+                f"FFI library '{name}' path escapes manifest directory: {rel_path}",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
         if not target.is_file():
             print(f"FFI library '{name}' file not found: {target}", file=sys.stderr)
             raise SystemExit(1)

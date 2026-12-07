@@ -19,6 +19,10 @@ enum {
     RAIN_VARIANT_ARG_MAX = 4,
     RAIN_MATCH_ARM_MAX = 64,
     RAIN_CONST_COUNT_MAX = 128,
+    RAIN_TRAIT_COUNT_MAX = 64,
+    RAIN_IMPL_COUNT_MAX = 256,
+    RAIN_TRAIT_BOUND_MAX = 4,
+    RAIN_TRAIT_METHOD_MAX = 16,
     RAIN_REGION_PARAM_MAX = 8,
     RAIN_TYPE_PARAM_MAX = 8,
     RAIN_IMPORT_COUNT_MAX = 32,
@@ -70,6 +74,9 @@ typedef enum {
     TK_STRUCT,
     TK_ENUM,
     TK_CONST,
+    TK_TRAIT,
+    TK_IMPL,
+    TK_FOR,
     TK_EXTERN,
     TK_FN,
     TK_TEST,
@@ -218,6 +225,8 @@ typedef struct {
     StructKind kind;
     WireEndian wire_endian;
     char type_params[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    char type_bounds[RAIN_TYPE_PARAM_MAX][RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t type_bound_count[RAIN_TYPE_PARAM_MAX];
     uint32_t type_param_count;
     char region_params[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t region_param_count;
@@ -251,6 +260,8 @@ typedef struct {
     uint32_t gen_arg_count;
     bool is_pub;
     char type_params[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    char type_bounds[RAIN_TYPE_PARAM_MAX][RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t type_bound_count[RAIN_TYPE_PARAM_MAX];
     uint32_t type_param_count;
     VariantDef *variants;
     uint32_t variant_count;
@@ -587,6 +598,8 @@ typedef struct {
     bool is_pub;
     bool is_extern;
     char type_params[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    char type_bounds[RAIN_TYPE_PARAM_MAX][RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t type_bound_count[RAIN_TYPE_PARAM_MAX];
     uint32_t type_param_count;
     char region_params[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t region_param_count;
@@ -607,6 +620,24 @@ typedef struct {
 
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
+    char origin_module[RAIN_IDENT_LEN_MAX];
+    bool is_pub;
+    FnDef *methods;
+    uint32_t method_count;
+    uint32_t line;
+} TraitDef;
+
+typedef struct {
+    char trait_name[RAIN_IDENT_LEN_MAX];
+    char origin_module[RAIN_IDENT_LEN_MAX];
+    TypeRef *target_type;
+    FnDef *methods;
+    uint32_t method_count;
+    uint32_t line;
+} ImplDef;
+
+typedef struct {
+    char name[RAIN_IDENT_LEN_MAX];
     const char *name_bytes;
     uint32_t name_len;
     Stmt **body;
@@ -624,6 +655,10 @@ typedef struct {
     uint32_t enum_count;
     ConstDef *consts;
     uint32_t const_count;
+    TraitDef *traits;
+    uint32_t trait_count;
+    ImplDef *impls;
+    uint32_t impl_count;
     FnDef *fns;
     uint32_t fn_count;
     TestDef *tests;
@@ -652,6 +687,8 @@ typedef struct {
 
 bool arena_init(RainArena *arena, size_t capacity_bytes);
 void *arena_alloc(RainArena *arena, size_t size_bytes);
+RainArena arena_carve_top(RainArena *arena, size_t scratch_bytes);
+void arena_release_top(RainArena *arena, RainArena *scratch);
 void arena_destroy(RainArena *arena);
 
 void diag_init(DiagList *dl, RainArena *arena);
@@ -672,6 +709,32 @@ bool wire_field_offset(const Program *prog, const StructDef *sd, const char *fna
                        uint32_t *out_off, const FieldDef **out_fd);
 void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl);
 void compute_sync_callgraph(Program *prog);
+void seed_and_validate_traits(RainArena *arena, Program *prog, DiagList *dl);
+const TraitDef *find_trait_def(const Program *prog, const char *name);
+bool type_implements_trait(const Program *prog, const char *trait_name, const TypeRef *ty);
+bool check_type_param_bounds(const Program *prog,
+                             const char tparams[][RAIN_IDENT_LEN_MAX],
+                             const char tbounds[][RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX],
+                             const uint32_t tbcounts[], uint32_t tcount,
+                             TypeRef *const *actuals, uint32_t line, DiagList *dl);
+bool resolve_trait_call(RainArena *arena, const Program *prog, const TraitDef *td,
+                        Expr *call_expr, TypeRef *const *atys, TypeRef *exp_ty,
+                        DiagList *dl, TypeRef **out_ret);
+typedef struct {
+    char map_mangles[RAIN_ARENA_TYPE_MAX][128];
+    const TypeRef *map_keys[RAIN_ARENA_TYPE_MAX];
+    const TypeRef *map_vals[RAIN_ARENA_TYPE_MAX];
+    uint32_t map_count;
+    char set_mangles[RAIN_ARENA_TYPE_MAX][128];
+    const TypeRef *set_keys[RAIN_ARENA_TYPE_MAX];
+    uint32_t set_count;
+} MapSetTable;
+
+void build_impl_fn_name(const char *trait_name, const TypeRef *target_ty,
+                        const char *method_name, char out[RAIN_IDENT_LEN_MAX]);
+void resolve_trait_c_symbol(const Program *prog, const char *trait_name,
+                            const TypeRef *target_ty, const char *method_name,
+                            char out_sym[160]);
 
 const StructDef *find_struct_def(const Program *prog, const char *name);
 const EnumDef *find_enum_def(const Program *prog, const char *name);
@@ -706,24 +769,30 @@ const char *region_map_lookup(const RegionMap *rmap, const char *formal);
 Token *lex_source(RainArena *arena, const char *source, size_t length_bytes,
                   uint32_t *out_count, DiagList *dl, bool forbid_comments);
 Program *parse_tokens(RainArena *arena, const Token *tokens, uint32_t token_count, DiagList *dl);
+Program *parse_tokens_iface(RainArena *arena, const Token *tokens, uint32_t token_count,
+                            DiagList *dl);
 void merge_imported_iface(RainArena *arena, Program *prog, const Program *iface, DiagList *dl);
 void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl);
 void check_program(RainArena *arena, Program *prog, DiagList *dl);
+ParamMode builtin_param_mode(const char *c, uint32_t idx);
 void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl);
 bool emit_iface(const Program *prog, const char *out_path, DiagList *dl);
 bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl);
 void c_mangle_name(const TypeRef *ty, char buf[128]);
+void c_map_mangle_suffix(const TypeRef *kt, const TypeRef *vt, char buf[128]);
 void c_type_name(const TypeRef *ty, char buf[128]);
 void c_sym_ident(const char *name, const char *std_pfx, const char *gen_pfx,
                  char *buf, size_t cap);
 void c_enum_tag_ident(const char *enum_name, const char *var_name, char buf[160]);
 void c_safe_ident(const char *name, char buf[96]);
 void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
-void emit_runtime_preamble(FILE *out, const Program *prog, DiagList *dl);
+void emit_runtime_preamble(FILE *out, const Program *prog, MapSetTable *mst, DiagList *dl);
 void emit_sim_core_runtime(FILE *out);
 void emit_sim_io_runtime(FILE *out);
 void emit_cap_runtime(FILE *out);
 void emit_sys_runtime(FILE *out);
 void emit_list_ops_for(FILE *out, const char *tn, const TypeRef *elem_ty);
+void emit_map_seed_runtime(FILE *out);
+void emit_all_map_set_ops(FILE *out, const Program *prog, const MapSetTable *mst);
 
 #endif

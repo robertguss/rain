@@ -1,0 +1,74 @@
+module Fmt
+
+pub fn append_str(b: inout ByteBuf, s: Slice(static)) -> Result(Unit, Int) {
+    return buf_append_slice(inout b, s)
+}
+
+pub fn append_crlf(b: inout ByteBuf) -> Result(Unit, Int) {
+    return buf_append_slice(inout b, str_slice("\r\n"))
+}
+
+pub fn append_kv_line(b: inout ByteBuf, k: read Bytes, v: read Bytes) -> Result(Unit, Int) {
+    try buf_append_bytes(inout b, read k)
+    try buf_append_slice(inout b, str_slice("="))
+    try buf_append_bytes(inout b, read v)
+    return buf_append_slice(inout b, str_slice("\n"))
+}
+
+pub fn resp_simple(b: inout ByteBuf, msg: Slice(static)) -> Result(Unit, Int) {
+    try buf_push_byte(inout b, 43)
+    try buf_append_slice(inout b, msg)
+    return append_crlf(inout b)
+}
+
+pub fn resp_err(b: inout ByteBuf, msg: Slice(static)) -> Result(Unit, Int) {
+    try buf_append_slice(inout b, str_slice("-ERR "))
+    try buf_append_slice(inout b, msg)
+    return append_crlf(inout b)
+}
+
+pub fn resp_int(b: inout ByteBuf, n: Int) -> Result(Unit, Int) {
+    try buf_push_byte(inout b, 58)
+    try buf_append_int(inout b, n)
+    return append_crlf(inout b)
+}
+
+pub fn resp_nil(b: inout ByteBuf) -> Result(Unit, Int) {
+    return buf_append_slice(inout b, str_slice("$-1\r\n"))
+}
+
+pub fn resp_bulk(b: inout ByteBuf, val: read Bytes) -> Result(Unit, Int) {
+    try buf_push_byte(inout b, 36)
+    try buf_append_int(inout b, bytes_len(read val))
+    try append_crlf(inout b)
+    try buf_append_bytes(inout b, read val)
+    return append_crlf(inout b)
+}
+
+pub fn resp_bulk_slice[r](b: inout ByteBuf, val: Slice(r)) -> Result(Unit, Int) {
+    try buf_push_byte(inout b, 36)
+    try buf_append_int(inout b, slice_len(val))
+    try append_crlf(inout b)
+    try buf_append_slice(inout b, val)
+    return append_crlf(inout b)
+}
+
+test "std fmt resp helpers" {
+    with var b = try buf_new(128) {
+        try resp_simple(inout b, str_slice("PONG"))
+        let v: Bytes = "hello"
+        try resp_bulk(inout b, read v)
+        try resp_bulk_slice(inout b, str_slice("world"))
+        try resp_int(inout b, 7)
+        try resp_nil(inout b)
+        try resp_err(inout b, str_slice("bad"))
+        let sl = try buf_slice(read b, 0, buf_len(read b))
+        expect(slice_eq(sl, str_slice("+PONG\r\n$5\r\nhello\r\n$5\r\nworld\r\n:7\r\n$-1\r\n-ERR bad\r\n")))
+        buf_clear(inout b)
+        let k: Bytes = "k"
+        try append_str(inout b, str_slice("pre:"))
+        try append_kv_line(inout b, read k, read v)
+        let sl2 = try buf_slice(read b, 0, buf_len(read b))
+        expect(slice_eq(sl2, str_slice("pre:k=hello\n")))
+    } close buf_free(take b)
+}

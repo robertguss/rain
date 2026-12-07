@@ -1088,4 +1088,339 @@ theorem storage_width_write_preserves_value (w : StorageWidth) (x : Int)
   cases w <;>
     exact decode_encode_bounded _ _ _ x (by decide) (by decide) (by decide) hlo hhi
 
+structure LufState where
+  parent : Nat → Nat
+  delta : Nat → Int
+
+def LufState.Sound (st : LufState) (env : Nat → Int) : Prop :=
+  ∀ x, env x = env (st.parent x) + st.delta x
+
+def LufState.findFuel (st : LufState) : Nat → Nat → Nat × Int
+  | 0, x => (x, 0)
+  | fuel + 1, x =>
+    if st.parent x = x then (x, 0)
+    else
+      let res := st.findFuel fuel (st.parent x)
+      (res.1, st.delta x + res.2)
+
+def LufState.compress (st : LufState) (fuel x : Nat) : LufState :=
+  let res := st.findFuel fuel x
+  { parent := fun v => if v = x then res.1 else st.parent v
+    delta := fun v => if v = x then res.2 else st.delta v }
+
+def LufState.diff (st : LufState) (fuel a b : Nat) : Option Int :=
+  let ra := st.findFuel fuel a
+  let rb := st.findFuel fuel b
+  if ra.1 = rb.1 then some (ra.2 - rb.2) else none
+
+theorem luf_findFuel_sound (st : LufState) (env : Nat → Int) (hsound : st.Sound env) :
+    ∀ (fuel x : Nat), env x = env (st.findFuel fuel x).1 + (st.findFuel fuel x).2
+  | 0, x => (Int.add_zero (env x)).symm
+  | fuel + 1, x => by
+    change env x =
+      env (if st.parent x = x then (x, 0)
+           else ((st.findFuel fuel (st.parent x)).1,
+                 st.delta x + (st.findFuel fuel (st.parent x)).2)).1 +
+      (if st.parent x = x then (x, 0)
+       else ((st.findFuel fuel (st.parent x)).1,
+             st.delta x + (st.findFuel fuel (st.parent x)).2)).2
+    by_cases hself : st.parent x = x
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hself)]
+      exact (Int.add_zero (env x)).symm
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hself)]
+      have ih := luf_findFuel_sound st env hsound fuel (st.parent x)
+      have hx := hsound x
+      dsimp only
+      rw [hx, ih, Int.add_assoc, Int.add_comm (st.findFuel fuel (st.parent x)).2 (st.delta x)]
+
+theorem luf_diff_sound (st : LufState) (env : Nat → Int) (fuel a b : Nat) (d : Int)
+    (hsound : st.Sound env) (hdiff : st.diff fuel a b = some d) :
+    env a - env b = d := by
+  change (if (st.findFuel fuel a).1 = (st.findFuel fuel b).1
+          then some ((st.findFuel fuel a).2 - (st.findFuel fuel b).2)
+          else none) = some d at hdiff
+  by_cases hroot : (st.findFuel fuel a).1 = (st.findFuel fuel b).1
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true hroot)] at hdiff
+    injection hdiff with hd
+    have ha := luf_findFuel_sound st env hsound fuel a
+    have hb := luf_findFuel_sound st env hsound fuel b
+    rw [hroot] at ha
+    rw [ha, hb, ← hd]
+    rw [Int.sub_eq_add_neg, Int.neg_add, Int.add_assoc,
+        Int.add_comm (st.findFuel fuel a).2, ← Int.add_assoc,
+        ← Int.add_assoc (env (st.findFuel fuel b).1),
+        Int.add_right_neg, Int.zero_add, Int.add_comm, ← Int.sub_eq_add_neg]
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false hroot)] at hdiff
+    cases hdiff
+
+theorem luf_path_compression_preserves_affine_diff
+    (st : LufState) (env : Nat → Int) (fuel x a b : Nat)
+    (hsound : st.Sound env) :
+    let st' := st.compress fuel x
+    st'.Sound env ∧
+    (∀ d, st'.diff fuel a b = some d → env a - env b = d) := by
+  intro st'
+  have hsound' : st'.Sound env := by
+    intro v
+    change env v = env (if v = x then (st.findFuel fuel x).1 else st.parent v) +
+      (if v = x then (st.findFuel fuel x).2 else st.delta v)
+    by_cases hv : v = x
+    · subst hv
+      rw [ite_eq_left_of_eq_true _ _ (eq_true rfl), ite_eq_left_of_eq_true _ _ (eq_true rfl)]
+      exact luf_findFuel_sound st env hsound fuel v
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hv), ite_eq_right_of_eq_false _ _ (eq_false hv)]
+      exact hsound v
+  exact ⟨hsound', fun d hd => luf_diff_sound st' env fuel a b d hsound' hd⟩
+
+structure RHSlot where
+  key : Nat
+  psl : Nat
+  deriving DecidableEq, Repr
+
+def rhBackshift : List (Option RHSlot) → List (Option RHSlot)
+  | [] => []
+  | [_] => [none]
+  | _ :: none :: rest => none :: none :: rest
+  | _ :: some s :: rest =>
+    if s.psl = 0 then
+      none :: some s :: rest
+    else
+      some { s with psl := s.psl - 1 } :: rhBackshift (some s :: rest)
+
+def rhProbeLookup (k : Nat) : Nat → List (Option RHSlot) → Bool
+  | _, [] => false
+  | _, none :: _ => false
+  | dist, some s :: rest =>
+    if s.psl < dist then false
+    else if s.key = k then true
+    else rhProbeLookup k (dist + 1) rest
+
+def rhContainsKey (k : Nat) : List (Option RHSlot) → Prop
+  | [] => False
+  | none :: rest => rhContainsKey k rest
+  | some s :: rest => s.key = k ∨ rhContainsKey k rest
+
+theorem rhBackshift_preserves_other_true :
+    ∀ (rest : List (Option RHSlot)) (del : RHSlot) (k d : Nat),
+      del.key ≠ k →
+      rhProbeLookup k d (some del :: rest) = true →
+      rhProbeLookup k d (rhBackshift (some del :: rest)) = true
+  | [], del, k, d, hne, hlook => by
+    change (if del.psl < d then false else if del.key = k then true else false) = true at hlook
+    by_cases hlt : del.psl < d
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hlt)] at hlook
+      cases hlook
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hlt)] at hlook
+      rw [ite_eq_right_of_eq_false _ _ (eq_false hne)] at hlook
+      cases hlook
+  | none :: tail, del, k, d, hne, hlook => by
+    change (if del.psl < d then false else if del.key = k then true else false) = true at hlook
+    by_cases hlt : del.psl < d
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hlt)] at hlook
+      cases hlook
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hlt)] at hlook
+      rw [ite_eq_right_of_eq_false _ _ (eq_false hne)] at hlook
+      cases hlook
+  | some s :: tail, del, k, d, hne, hlook => by
+    have hnext : rhProbeLookup k (d + 1) (some s :: tail) = true := by
+      change (if del.psl < d then false
+              else if del.key = k then true
+              else rhProbeLookup k (d + 1) (some s :: tail)) = true at hlook
+      by_cases hlt : del.psl < d
+      · rw [ite_eq_left_of_eq_true _ _ (eq_true hlt)] at hlook
+        cases hlook
+      · rw [ite_eq_right_of_eq_false _ _ (eq_false hlt)] at hlook
+        rw [ite_eq_right_of_eq_false _ _ (eq_false hne)] at hlook
+        exact hlook
+    have hsge : ¬ (s.psl < d + 1) := by
+      intro hbad
+      change (if s.psl < d + 1 then false
+              else if s.key = k then true
+              else rhProbeLookup k (d + 2) tail) = true at hnext
+      rw [ite_eq_left_of_eq_true _ _ (eq_true hbad)] at hnext
+      cases hnext
+    have hs_pos : s.psl ≠ 0 := by
+      intro hz
+      apply hsge
+      rw [hz]
+      exact Nat.zero_lt_succ d
+    have hdec_nlt : ¬ (s.psl - 1 < d) := by
+      intro hlt2
+      apply hsge
+      have hge1 : 1 ≤ s.psl := Nat.pos_of_ne_zero hs_pos
+      have hadd := Nat.add_lt_add_right hlt2 1
+      rw [Nat.sub_add_cancel hge1] at hadd
+      exact hadd
+    change rhProbeLookup k d
+      (if s.psl = 0 then none :: some s :: tail
+       else some { s with psl := s.psl - 1 } :: rhBackshift (some s :: tail)) = true
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hs_pos)]
+    change (if s.psl - 1 < d then false
+            else if s.key = k then true
+            else rhProbeLookup k (d + 1) (rhBackshift (some s :: tail))) = true
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hdec_nlt)]
+    by_cases hsk : s.key = k
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hsk)]
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hsk)]
+      exact rhBackshift_preserves_other_true tail s k (d + 1) hsk hnext
+
+theorem rhBackshift_subset_rest :
+    ∀ (rest : List (Option RHSlot)) (del : RHSlot) (k : Nat),
+      rhContainsKey k (rhBackshift (some del :: rest)) →
+      rhContainsKey k rest
+  | [], _, _, h => by
+    cases h
+  | none :: tail, _, _, h => by
+    exact h
+  | some s :: tail, del, k, h => by
+    change rhContainsKey k
+      (if s.psl = 0 then none :: some s :: tail
+       else some { s with psl := s.psl - 1 } :: rhBackshift (some s :: tail)) at h
+    by_cases hz : s.psl = 0
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hz)] at h
+      exact h
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hz)] at h
+      cases h with
+      | inl heq => exact Or.inl heq
+      | inr htail => exact Or.inr (rhBackshift_subset_rest tail s k htail)
+
+theorem rhProbeLookup_implies_contains :
+    ∀ (xs : List (Option RHSlot)) (k d : Nat),
+      rhProbeLookup k d xs = true → rhContainsKey k xs
+  | [], _, _, h => by cases h
+  | none :: _, _, _, h => by cases h
+  | some s :: rest, k, d, h => by
+    change (if s.psl < d then false
+            else if s.key = k then true
+            else rhProbeLookup k (d + 1) rest) = true at h
+    by_cases hlt : s.psl < d
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true hlt)] at h
+      cases h
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hlt)] at h
+      by_cases hsk : s.key = k
+      · exact Or.inl hsk
+      · rw [ite_eq_right_of_eq_false _ _ (eq_false hsk)] at h
+        exact Or.inr (rhProbeLookup_implies_contains rest k (d + 1) h)
+
+theorem robin_hood_backshift_preserves_lookup
+    (del : RHSlot) (rest : List (Option RHSlot)) (d : Nat)
+    (huniq : ¬ rhContainsKey del.key rest) :
+    let after := rhBackshift (some del :: rest)
+    rhProbeLookup del.key d after = false ∧
+    (∀ k, k ≠ del.key →
+      rhProbeLookup k d (some del :: rest) = true →
+      rhProbeLookup k d after = true) := by
+  intro after
+  refine ⟨?_, ?_⟩
+  · cases hres : rhProbeLookup del.key d after with
+    | false => rfl
+    | true =>
+      have hc := rhProbeLookup_implies_contains after del.key d hres
+      exact absurd (rhBackshift_subset_rest rest del del.key hc) huniq
+  · intro k hne hlook
+    exact rhBackshift_preserves_other_true rest del k d (fun h => hne h.symm) hlook
+
+structure VfsEntry where
+  pending : List Nat
+  durable : Option (List Nat)
+  dirty : Bool
+  deriving DecidableEq, Repr
+
+abbrev Vfs := Nat → Option VfsEntry
+
+def Vfs.writeFile (v : Vfs) (p : Nat) (data : List Nat) : Vfs :=
+  fun q =>
+    if q = p then
+      match v p with
+      | none => some { pending := data, durable := none, dirty := true }
+      | some e => some { e with pending := data, dirty := true }
+    else v q
+
+def Vfs.fsyncFile (v : Vfs) (p : Nat) : Vfs :=
+  fun q =>
+    if q = p then
+      match v p with
+      | none => none
+      | some e => some { pending := e.pending, durable := some e.pending, dirty := false }
+    else v q
+
+def Vfs.atomicRename (v : Vfs) (src dst : Nat) : Vfs :=
+  fun q =>
+    if q = dst then v src
+    else if q = src then none
+    else v q
+
+def Vfs.crashRecover (v : Vfs) (tearLen : Nat → Nat) : Vfs :=
+  fun q =>
+    match v q with
+    | none => none
+    | some e =>
+      if e.dirty then
+        match e.durable with
+        | some d => some { pending := d, durable := some d, dirty := false }
+        | none =>
+          if tearLen q > 0 then
+            let t := e.pending.take (tearLen q)
+            some { pending := t, durable := some t, dirty := false }
+          else none
+      else
+        match e.durable with
+        | some d => some { pending := d, durable := some d, dirty := false }
+        | none => none
+
+theorem atomic_rename_preserves_durable_snapshot
+    (v : Vfs) (src dst : Nat) (oldSnap newSnap : List Nat) (tearLen : Nat → Nat)
+    (hne : dst ≠ src)
+    (hold : v dst = some { pending := oldSnap, durable := some oldSnap, dirty := false }) :
+    let v1 := v.writeFile src newSnap
+    let v2 := v1.fsyncFile src
+    let v3 := v2.atomicRename src dst
+    v1.crashRecover tearLen dst =
+      some { pending := oldSnap, durable := some oldSnap, dirty := false } ∧
+    v2.crashRecover tearLen dst =
+      some { pending := oldSnap, durable := some oldSnap, dirty := false } ∧
+    v3.crashRecover tearLen dst =
+      some { pending := newSnap, durable := some newSnap, dirty := false } := by
+  intro v1 v2 v3
+  have hv1_dst : v1 dst = some { pending := oldSnap, durable := some oldSnap, dirty := false } := by
+    change (if dst = src then _ else v dst) = _
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hne)]
+    exact hold
+  have hv2_dst : v2 dst = some { pending := oldSnap, durable := some oldSnap, dirty := false } := by
+    change (if dst = src then _ else v1 dst) = _
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hne)]
+    exact hv1_dst
+  have hv1_src : ∃ d, v1 src = some { pending := newSnap, durable := d, dirty := true } := by
+    change ∃ d, (if src = src then
+      match v src with
+      | none => some { pending := newSnap, durable := none, dirty := true }
+      | some e => some { e with pending := newSnap, dirty := true }
+      else v src) = _
+    rw [ite_eq_left_of_eq_true _ _ (eq_true rfl)]
+    cases hvs : v src with
+    | none => exact ⟨none, rfl⟩
+    | some e => exact ⟨e.durable, rfl⟩
+  have hv2_src : v2 src = some { pending := newSnap, durable := some newSnap, dirty := false } := by
+    rcases hv1_src with ⟨d, h1⟩
+    change (if src = src then
+      match v1 src with
+      | none => none
+      | some e => some { pending := e.pending, durable := some e.pending, dirty := false }
+      else v1 src) = _
+    rw [ite_eq_left_of_eq_true _ _ (eq_true rfl), h1]
+  have hv3_dst : v3 dst = some { pending := newSnap, durable := some newSnap, dirty := false } := by
+    change (if dst = dst then v2 src else if dst = src then none else v2 dst) = _
+    rw [ite_eq_left_of_eq_true _ _ (eq_true rfl)]
+    exact hv2_src
+  refine ⟨?_, ?_, ?_⟩
+  · unfold Vfs.crashRecover
+    rw [hv1_dst]
+    rfl
+  · unfold Vfs.crashRecover
+    rw [hv2_dst]
+    rfl
+  · unfold Vfs.crashRecover
+    rw [hv3_dst]
+    rfl
+
 end RainCore

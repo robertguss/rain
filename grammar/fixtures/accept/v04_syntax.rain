@@ -1,0 +1,44 @@
+module V04Syntax
+
+import std.Sort
+import net.http.Router
+
+pub trait Eq {
+    fn eq(a: read Self, b: read Self) -> Bool
+}
+
+pub trait Hash {
+    fn hash(x: read Self) -> Int
+}
+
+value struct Key {
+    id: u32,
+    shard: u16
+}
+
+impl Eq for Key {
+    fn eq(a: read Key, b: read Key) -> Bool {
+        return a.id == b.id and a.shard == b.shard
+    }
+}
+
+impl Hash for Key {
+    fn hash(x: read Key) -> Int {
+        return (x.id *% 2654435761) ^ x.shard
+    }
+}
+
+fn contains_key[T: Eq + Hash](xs: read List(T), needle: read T) -> Bool {
+    var i = 0
+    while i < list_len(read xs) {
+        if Eq.eq(read xs[i], read needle) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn main() -> Int {
+    return 0
+}

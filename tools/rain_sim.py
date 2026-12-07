@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import os
 import pathlib
@@ -95,6 +96,7 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
         "mask": None,
         "faults": "net,files,clock,oom,sched,crash",
         "rate": 20,
+        "jobs": 1,
         "mode": "auto",
         "shrink": False,
         "sanitize": False,
@@ -104,23 +106,32 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
     i = 0
     while i < len(args):
         a = args[i]
-        if a == "--seeds" and i + 1 < len(args):
-            cfg["seeds"] = int(args[i + 1])
-            i += 2
-        elif a == "--seed" and i + 1 < len(args):
-            cfg["seed"] = int(args[i + 1], 0)
-            i += 2
-        elif a == "--mask" and i + 1 < len(args):
-            cfg["mask"] = int(args[i + 1], 0)
-            i += 2
-        elif a == "--faults" and i + 1 < len(args):
-            cfg["faults"] = args[i + 1]
-            i += 2
-        elif a == "--rate" and i + 1 < len(args):
-            cfg["rate"] = int(args[i + 1])
-            i += 2
-        elif a == "--mode" and i + 1 < len(args):
-            cfg["mode"] = args[i + 1]
+        if a in ("--seeds", "--seed", "--mask", "--faults", "--rate", "--jobs", "--mode"):
+            if i + 1 >= len(args):
+                raise ValueError(f"missing value for {a}")
+            val = args[i + 1]
+            if a == "--seeds":
+                cfg["seeds"] = int(val)
+            elif a == "--seed":
+                cfg["seed"] = int(val, 0)
+            elif a == "--mask":
+                cfg["mask"] = int(val, 0)
+            elif a == "--faults":
+                cfg["faults"] = val
+            elif a == "--rate":
+                cfg["rate"] = int(val)
+            elif a == "--jobs":
+                if val in ("0", "auto"):
+                    cfg["jobs"] = os.cpu_count() or 1
+                else:
+                    jv = int(val)
+                    if jv < 0:
+                        raise ValueError("--jobs must be >= 0 or 'auto'")
+                    cfg["jobs"] = jv
+            elif a == "--mode":
+                if val not in ("auto", "test", "run", "bin"):
+                    raise ValueError(f"invalid --mode '{val}' (use auto|test|run|bin)")
+                cfg["mode"] = val
             i += 2
         elif a == "--shrink":
             cfg["shrink"] = True
@@ -131,20 +142,39 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
         elif a == "--json":
             cfg["as_json"] = True
             i += 1
+        elif a.startswith("--"):
+            raise ValueError(f"unknown flag: {a}")
         else:
-            cfg["file"] = args[i]
+            cfg["file"] = a
             i += 1
+    if cfg["seeds"] <= 0:
+        raise ValueError("--seeds must be >= 1")
+    if cfg["rate"] < 0 or cfg["rate"] > 100:
+        raise ValueError("--rate must be between 0 and 100")
     return cfg
+
+
+def extract_stderr_snippet(err_text: str) -> str:
+    kept = [
+        ln for ln in err_text.splitlines() if ln.strip() and not ln.startswith("RAIN_SIM_TRACE:")
+    ]
+    joined = "\n".join(kept).strip()
+    return joined[:500]
 
 
 def main() -> int:
     from rain import build_rain_target, cache_root, ensure_rainc, strip_line_comments
 
-    cfg = parse_cli(sys.argv[1:])
+    try:
+        cfg = parse_cli(sys.argv[1:])
+    except ValueError as exc:
+        print(f"rain sim error: {exc}", file=sys.stderr)
+        return 2
     if not cfg["file"]:
         print(
             "usage: rain sim [--seeds N] [--seed HEX] [--mask HEX] [--faults LIST] "
-            "[--rate PCT] [--mode auto|test|run] [--shrink] [--sanitize] [--json] FILE",
+            "[--rate PCT] [--jobs N] [--mode auto|test|run|bin] [--shrink] "
+            "[--sanitize] [--json] FILE",
             file=sys.stderr,
         )
         return 2
@@ -182,10 +212,37 @@ def main() -> int:
     first_fail: Optional[Dict[str, Any]] = None
     shrunk_info: Optional[Dict[str, Any]] = None
 
-    for s in seed_list:
-        ok, rc, out, err, trace = run_sim_once(
-            bin_path, s, cfg["faults"], cfg["rate"], mask=cfg["mask"]
-        )
+    jobs = int(cfg["jobs"])
+    results_by_idx: Dict[int, Tuple[int, bool, int, str, str, Dict[str, Any]]] = {}
+    if jobs > 1 and len(seed_list) > 1:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
+        try:
+            futs = [
+                pool.submit(
+                    run_sim_once, bin_path, s, cfg["faults"], cfg["rate"], cfg["mask"]
+                )
+                for s in seed_list
+            ]
+            for idx, (s, fut) in enumerate(zip(seed_list, futs)):
+                ok, rc, out, err, trace = fut.result()
+                results_by_idx[idx] = (s, ok, rc, out, err, trace)
+                if not ok:
+                    for rem in futs[idx + 1 :]:
+                        rem.cancel()
+                    break
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    else:
+        for idx, s in enumerate(seed_list):
+            ok, rc, out, err, trace = run_sim_once(
+                bin_path, s, cfg["faults"], cfg["rate"], mask=cfg["mask"]
+            )
+            results_by_idx[idx] = (s, ok, rc, out, err, trace)
+            if not ok:
+                break
+
+    for idx in sorted(results_by_idx):
+        s, ok, rc, out, err, trace = results_by_idx[idx]
         total_events += int(trace.get("events", 0))
         total_faults += int(trace.get("faults", 0))
         if ok:
@@ -200,6 +257,7 @@ def main() -> int:
                     "mask": trace.get("mask", "0x0"),
                     "fired": trace.get("fired", []),
                     "stdout": out.strip(),
+                    "stderr": extract_stderr_snippet(err),
                 }
                 if cfg["shrink"] and cfg["mask"] is None:
                     raw_mask = int(trace.get("mask", "0x0"), 0)
@@ -248,6 +306,8 @@ def main() -> int:
             print(
                 f"DEADLOCK DETECTED on seed {first_fail['seed']} (rc={first_fail['rc']})"
             )
+        if first_fail and first_fail.get("stderr"):
+            print(f"STDERR ({first_fail['seed']}): {first_fail['stderr']}")
         if shrunk_info:
             print(
                 f"SHRUNK {shrunk_info['original_mask']} -> {shrunk_info['minimal_mask']} "

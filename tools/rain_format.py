@@ -5,8 +5,8 @@ from typing import List, Tuple
 
 KEYWORDS = {
     "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
-    "extern", "fn", "test", "let", "var", "if", "else", "while", "match",
-    "return", "try", "with", "close", "defer", "when", "cown", "retry", "yield",
+    "trait", "impl", "for", "extern", "fn", "test", "let", "var", "if", "else", "while",
+    "match", "return", "try", "with", "close", "defer", "when", "cown", "retry", "yield",
     "isolate", "handle", "scope", "spawn", "read", "inout", "take", "ok", "err",
     "true", "false", "and", "or", "not",
 }
@@ -23,7 +23,7 @@ UNARY_PREV = {
 }
 TOP_STARTERS = {
     "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
-    "extern", "fn", "test",
+    "trait", "impl", "extern", "fn", "test",
 }
 
 
@@ -173,8 +173,6 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
             need_space = False
         elif val == "-" and prev_val in UNARY_PREV:
             need_space = prev_val not in ("(", "[")
-        elif prev_kind == "KW" and prev_val in ("read", "inout", "take") and val == "[":
-            need_space = False
         if need_space:
             out.append(" ")
         out.append(val)
@@ -190,8 +188,8 @@ def is_inline_brace(buf: List[Tuple[str, str]], depth: int, paren_depth: int) ->
     if paren_depth > 0:
         return True
     block_kws = (
-        "handle", "match", "if", "else", "while", "with", "when",
-        "scope", "spawn", "defer", "isolate",
+        "fn", "trait", "impl", "handle", "match", "if", "else", "while", "with",
+        "when", "scope", "spawn", "defer", "isolate",
     )
     if any(t[1] in block_kws for t in buf):
         return False

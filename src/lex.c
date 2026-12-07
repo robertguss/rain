@@ -12,6 +12,7 @@ static const KwMap KEYWORD_TABLE[] = {
     {"module", TK_MODULE},   {"import", TK_IMPORT}, {"pub", TK_PUB},
     {"value", TK_VALUE},     {"linear", TK_LINEAR}, {"arena", TK_ARENA},
     {"struct", TK_STRUCT},   {"enum", TK_ENUM},     {"const", TK_CONST},
+    {"trait", TK_TRAIT},     {"impl", TK_IMPL},     {"for", TK_FOR},
     {"extern", TK_EXTERN},   {"fn", TK_FN},         {"test", TK_TEST},
     {"let", TK_LET},         {"var", TK_VAR},       {"if", TK_IF},
     {"else", TK_ELSE},       {"while", TK_WHILE},   {"match", TK_MATCH},
@@ -392,7 +393,11 @@ Token *lex_source(RainArena *arena, const char *source, size_t length_bytes,
     assert(source != NULL);
     assert(out_count != NULL);
     assert(dl != NULL);
-    Token *tokens = (Token *)arena_alloc(arena, sizeof(Token) * (size_t)RAIN_TOKEN_COUNT_MAX);
+    size_t max_toks = length_bytes + 2u;
+    if (max_toks > (size_t)RAIN_TOKEN_COUNT_MAX) {
+        max_toks = (size_t)RAIN_TOKEN_COUNT_MAX;
+    }
+    Token *tokens = (Token *)arena_alloc(arena, sizeof(Token) * max_toks);
     Lexer lx = {source, length_bytes, 0u, 1u, 1u, tokens, 0u, dl, forbid_comments};
     while (lx.index < lx.length_bytes) {
         if (!lexer_step(&lx)) {
@@ -402,7 +407,11 @@ Token *lex_source(RainArena *arena, const char *source, size_t length_bytes,
     Token eof_tok = {TK_EOF, source + length_bytes, 0u, lx.line, lx.col, 0};
     lx.tokens[lx.token_count] = eof_tok;
     lx.token_count += 1u;
-    assert(lx.token_count <= RAIN_TOKEN_COUNT_MAX);
+    assert(lx.token_count <= max_toks);
+    size_t start_off = (size_t)((uint8_t *)tokens - arena->base);
+    size_t used_bytes = sizeof(Token) * (size_t)lx.token_count;
+    assert(start_off + used_bytes <= arena->offset_bytes);
+    arena->offset_bytes = start_off + used_bytes;
     *out_count = lx.token_count;
     return lx.tokens;
 }

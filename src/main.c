@@ -92,7 +92,7 @@ static void load_ifaces(RainArena *arena, Program *prog, const CliArgs *cli, Dia
         uint32_t itcnt = 0u;
         Token *itoks = lex_source(arena, isrc, ilen, &itcnt, dl, false);
         if (dl->count != 0u) { return; }
-        Program *iface = parse_tokens(arena, itoks, itcnt, dl);
+        Program *iface = parse_tokens_iface(arena, itoks, itcnt, dl);
         if (dl->count != 0u || iface == NULL) { return; }
         merge_imported_iface(arena, prog, iface, dl);
     }
