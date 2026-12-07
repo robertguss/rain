@@ -503,7 +503,9 @@ static bool has_var_lt_len(const IState *s, const char *v, const char *c, int64_
     if (vi >= 0) {
         for (uint32_t j = 0u; j < s->var_count; j++) {
             int64_t d = 0;
-            if (j != (uint32_t)vi && luf_diff_idx(s, (uint32_t)vi, j, &d)) {
+            if (j != (uint32_t)vi &&
+                istate_find_idx(s, s->vars[j].name) == (int32_t)j &&
+                luf_diff_idx(s, (uint32_t)vi, j, &d)) {
                 __int128 eff = (__int128)d + (__int128)need_off;
                 if (has_var_lt_len_direct(s, s->vars[j].name, c, eff)) { return true; }
             }
@@ -547,7 +549,9 @@ static bool has_var_le_len_off(const IState *s, const char *v, const char *c, in
     if (vi >= 0) {
         for (uint32_t j = 0u; j < s->var_count; j++) {
             int64_t d = 0;
-            if (j != (uint32_t)vi && luf_diff_idx(s, (uint32_t)vi, j, &d)) {
+            if (j != (uint32_t)vi &&
+                istate_find_idx(s, s->vars[j].name) == (int32_t)j &&
+                luf_diff_idx(s, (uint32_t)vi, j, &d)) {
                 __int128 eff = (__int128)d + (__int128)need_off;
                 if (has_var_le_len_direct(s, s->vars[j].name, c, eff)) { return true; }
             }
@@ -598,9 +602,12 @@ static Interval builtin_return_iv(const Program *prog, const IState *s, const Ex
         if (strcmp(c, "list_len") == 0) { return iv_make(0, 1048576); }
         return iv_make(0, 16777216);
     }
-    if (strcmp(c, "list_cap") == 0 || strcmp(c, "map_len") == 0 || strcmp(c, "map_cap") == 0 ||
-        strcmp(c, "set_len") == 0 || strcmp(c, "set_cap") == 0) {
-        return iv_make(0, 1048576);
+    if (strcmp(c, "list_cap") == 0) { return iv_make(0, 1048576); }
+    if (strcmp(c, "map_cap") == 0 || strcmp(c, "set_cap") == 0) {
+        return iv_make(0, 2097152);
+    }
+    if (strcmp(c, "map_len") == 0 || strcmp(c, "set_len") == 0) {
+        return iv_make(0, 1835008);
     }
     if (strcmp(c, "buf_cap") == 0) { return iv_make(0, 16777216); }
     if (strcmp(c, "arena_len") == 0 || strcmp(c, "pool_len") == 0 ||
@@ -984,6 +991,7 @@ static void apply_call_side_effects(IChecker *ic, const Expr *e, IState *s) {
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         const CallArg *ca = &e->u.call.args[i];
         bool is_inout = (fn != NULL && i < fn->param_count && fn->params[i].mode == MODE_INOUT) ||
+                        (is_builtin && builtin_param_mode(c, i) == MODE_INOUT) ||
                         (ca->has_explicit_mode && ca->mode == MODE_INOUT);
         const char *vn = iv_root_var(ca->expr);
         if (!is_inout || vn == NULL) { continue; }
@@ -1305,7 +1313,13 @@ static void apply_cond_fact(IChecker *ic, IState *s, const Expr *cond, bool trut
         apply_cond_fact(ic, s, cond->u.unary.operand, !truth);
         return;
     }
-    if (cond->kind != EX_BINARY) { return; }
+    if (cond->kind != EX_BINARY) {
+        ModSet cms;
+        memset(&cms, 0, sizeof(cms));
+        collect_expr_mods(ic->prog, cond, &cms);
+        if (cms.count > 0u || cms.overflowed) { invalidate_modset_vars(s, &cms); }
+        return;
+    }
     TokKind op = cond->u.binary.op;
     const Expr *lhs = cond->u.binary.lhs;
     const Expr *rhs = cond->u.binary.rhs;
@@ -1445,12 +1459,13 @@ static void collect_expr_mods(const Program *prog, const Expr *e, ModSet *ms) {
         }
     } else if (e->kind == EX_CALL) {
         const FnDef *fn = find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
-        bool keep_len = (fn == NULL && e->u.call.callee_mod[0] == '\0' &&
-                         strcmp(e->u.call.callee, "list_set") == 0);
+        bool is_b = (fn == NULL && e->u.call.callee_mod[0] == '\0');
+        bool keep_len = is_b && strcmp(e->u.call.callee, "list_set") == 0;
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             const CallArg *ca = &e->u.call.args[i];
             collect_expr_mods(prog, ca->expr, ms);
             bool is_io = (fn != NULL && i < fn->param_count && fn->params[i].mode == MODE_INOUT) ||
+                         (is_b && builtin_param_mode(e->u.call.callee, i) == MODE_INOUT) ||
                          (ca->has_explicit_mode && ca->mode == MODE_INOUT);
             const char *rv = iv_root_var(ca->expr);
             if (is_io && rv != NULL) {
@@ -1701,6 +1716,7 @@ static void check_iv_while(IChecker *ic, Stmt *st, IState *s) {
     for (uint32_t iter = 0u; iter < 8u; iter++) {
         size_t imark = ic->arena->offset_bytes;
         IState *body_s = istate_clone(ic, head);
+        (void)eval_expr_iv(ic, st->u.while_st.cond, body_s, false);
         apply_cond_fact(ic, body_s, st->u.while_st.cond, true);
         ic->dry_depth += 1u;
         bool bret = check_iv_block(ic, st->u.while_st.body, st->u.while_st.body_count, body_s);
@@ -1715,8 +1731,8 @@ static void check_iv_while(IChecker *ic, Stmt *st, IState *s) {
             }
         }
     }
+    (void)eval_expr_iv(ic, st->u.while_st.cond, head, ic->dry_depth == 0u);
     if (ic->dry_depth == 0u) {
-        (void)eval_expr_iv(ic, st->u.while_st.cond, head, true);
         IState *body_final = istate_clone(ic, head);
         apply_cond_fact(ic, body_final, st->u.while_st.cond, true);
         (void)check_iv_block(ic, st->u.while_st.body, st->u.while_st.body_count, body_final);
@@ -1934,7 +1950,8 @@ static void update_var_after_assign(IChecker *ic, IState *s, const char *vname,
             v->len_range = known_len ? new_len : iv_make(0, v->max_len);
         }
         if (has_lt) { strncpy(v->len_of, len_t, RAIN_IDENT_LEN_MAX - 1u); }
-        if (luf_si >= 0 && luf_si != li) {
+        if (luf_si >= 0 && luf_si != li &&
+            !(v->is_when_cown && s->vars[luf_si].is_when_cown)) {
             luf_union(s, (uint32_t)li, (uint32_t)luf_si, luf_off);
         }
     }

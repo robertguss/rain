@@ -774,6 +774,7 @@ Program *parse_tokens_iface(RainArena *arena, const Token *tokens, uint32_t toke
 void merge_imported_iface(RainArena *arena, Program *prog, const Program *iface, DiagList *dl);
 void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl);
 void check_program(RainArena *arena, Program *prog, DiagList *dl);
+ParamMode builtin_param_mode(const char *c, uint32_t idx);
 void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl);
 bool emit_iface(const Program *prog, const char *out_path, DiagList *dl);
 bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl);
