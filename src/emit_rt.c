@@ -1954,7 +1954,7 @@ static void emit_runtime_headers(FILE *o) {
     fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <errno.h>\n"
                "#include <sys/stat.h>\n#include <sys/time.h>\n#include <sys/socket.h>\n"
                "#include <sys/un.h>\n#include <sys/wait.h>\n#include <dirent.h>\n"
-               "#include <netdb.h>\n#include <poll.h>\n#include <spawn.h>\n");
+               "#include <netdb.h>\n#include <poll.h>\n#include <spawn.h>\n#include <signal.h>\n");
     fprintf(o, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
     fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n"
                "#elif defined(__linux__)\n#include <sys/epoll.h>\n"
@@ -1962,6 +1962,12 @@ static void emit_runtime_headers(FILE *o) {
     fputs("static inline int64_t rain_time_add(int64_t t, int64_t advance) {\n"
           "    assert(t >= 0); assert(advance >= 0);\n"
           "    return advance > INT64_MAX - t ? INT64_MAX : t + advance;\n}\n", o);
+    fputs("static inline int64_t rain_monotonic_ms(void) {\n"
+          "    struct timespec ts;\n"
+          "    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) abort();\n"
+          "    if (ts.tv_sec > INT64_MAX / 1000) return INT64_MAX;\n"
+          "    return rain_time_add((int64_t)ts.tv_sec * 1000, ts.tv_nsec / 1000000);\n"
+          "}\n", o);
 }
 
 void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagList *dl) {
@@ -2031,6 +2037,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
         emit_list_ops_for(o, prog, tc.lists[i], tc.list_types[i]);
     }
     emit_v06_runtime(o);
+    emit_signal_runtime(o);
     fprintf(o, "\n");
 }
 

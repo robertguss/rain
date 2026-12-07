@@ -113,12 +113,6 @@ static void emit_fiber_setup(FILE *o) {
 
 static void emit_fiber_fd(FILE *o) {
     fputs(
-        "static inline int64_t rain_fiber_now(void) {\n"
-        "    struct timespec ts;\n"
-        "    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) abort();\n"
-        "    if (ts.tv_sec > INT64_MAX / 1000) return INT64_MAX;\n"
-        "    return rain_time_add((int64_t)ts.tv_sec * 1000, ts.tv_nsec / 1000000);\n"
-        "}\n"
         "\n"
         "static int rain_fiber_watch(Rain_Worker *worker, int fd, bool write,\n"
         "                            Rain_Fiber *fiber, bool add) {\n"
@@ -206,7 +200,7 @@ static void emit_fiber_poll(FILE *o) {
         "    return false;\n"
         "}\n"
         "static int rain_fiber_wake_ready(Rain_Worker *worker) {\n"
-        "    int64_t earliest = -1, now = rain_fiber_now();\n"
+        "    int64_t earliest = -1, now = rain_monotonic_ms();\n"
         "    Rain_Fiber **link = &worker->waiting;\n"
         "    while (*link) {\n"
         "        Rain_Fiber *fiber = *link;\n"
@@ -387,7 +381,7 @@ static void emit_fiber_wait(FILE *o) {
         "    Rain_Worker *worker = g_rain_worker;\n"
         "    Rain_Fiber *fiber = worker->current;\n"
         "    if (rain_fiber_watch(worker, fd, write, fiber, true) != 0) return -1;\n"
-        "    fiber->deadline = ms > 0 ? rain_time_add(rain_fiber_now(), ms) : -1;\n"
+        "    fiber->deadline = ms > 0 ? rain_time_add(rain_monotonic_ms(), ms) : -1;\n"
         "    fiber->state = RAIN_WAIT_FD;\n"
         "    fiber->result = 0;\n"
         "    fiber->fd = fd;\n"
@@ -401,7 +395,7 @@ static void emit_fiber_timer(FILE *o) {
     fputs(
         "static inline void rain_fiber_sleep_ms(int64_t ms) {\n"
         "    Rain_Fiber *fiber = g_rain_worker->current;\n"
-        "    fiber->deadline = rain_time_add(rain_fiber_now(), ms);\n"
+        "    fiber->deadline = rain_time_add(rain_monotonic_ms(), ms);\n"
         "    fiber->state = RAIN_WAIT_TIMER;\n"
         "    rain_worker_suspend(false);\n"
         "}\n"

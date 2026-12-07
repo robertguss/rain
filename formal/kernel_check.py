@@ -71,6 +71,7 @@ LOCKED_THEOREMS = [
     "RainCore.float_boundary_canon_equiv",
     "RainCore.mn_fiber_scope_join_no_dangling_borrow",
     "RainCore.closure_specialization_preserves_semantics",
+    "RainCore.signal_self_pipe_wake_sound",
 ]
 
 MOD_PFX = r"(?:(?:private|protected|noncomputable|partial|opaque)\s+)*"
@@ -285,6 +286,19 @@ def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
         print("FAIL [TamperTest] proof accepted altered callback captures")
         return 1
     print("PASS [TamperTest] proof and definition lock rejected altered callback captures")
+
+    ring = "bytes := min capacity (s.bytes + 1)"
+    if source.count(ring) != 1:
+        print("FAIL [TamperTest] missing or ambiguous signal-pipe notification")
+        return 1
+    errors = audit_source(source.replace(ring, "bytes := s.bytes"), baseline)
+    if not any(e.startswith("definition drift on 'inductive:SignalPipeStep'") for e in errors):
+        print("FAIL [TamperTest] missing definition lock on signal-pipe transitions")
+        return 1
+    if not any(e.startswith("lean kernel failed") for e in errors):
+        print("FAIL [TamperTest] proof accepted a missing signal-pipe notification")
+        return 1
+    print("PASS [TamperTest] proof and definition lock rejected a dropped signal notification")
 
     tampered_not = source + '\nnotation "spoof_sig" => True\n'
     if not audit_source(tampered_not, baseline):

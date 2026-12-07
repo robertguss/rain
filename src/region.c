@@ -65,7 +65,7 @@ const RainEffect RAIN_EFFECTS[] = {
     {EFF_NET, "Net"}, {EFF_ALLOC, "Alloc"}, {EFF_PANIC, "Panic"},
     {EFF_FILES, "Files"}, {EFF_CLOCK, "Clock"}, {EFF_ENV, "Env"},
     {EFF_STDIO, "Stdio"}, {EFF_FFI, "Ffi"}, {EFF_ENTROPY, "Entropy"},
-    {EFF_PROCESS, "Process"}, {0u, NULL}
+    {EFF_PROCESS, "Process"}, {EFF_SIGNAL, "Signal"}, {0u, NULL}
 };
 
 uint32_t effect_bit_by_name(const char *name) {

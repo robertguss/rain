@@ -2552,6 +2552,7 @@ static bool valid_effect_handler(uint32_t bit, const char *h) {
     if (bit == EFF_PROCESS) {
         return strcmp(h, "MockProcess") == 0 || strcmp(h, "OsProcess") == 0;
     }
+    if (bit == EFF_SIGNAL) { return strcmp(h, "MockSignal") == 0 || strcmp(h, "OsSignal") == 0; }
     if (bit == EFF_ALLOC) {
         return strcmp(h, "SysAlloc") == 0 || strcmp(h, "HeapAlloc") == 0 ||
                strcmp(h, "MockAlloc") == 0;
@@ -2868,6 +2869,7 @@ static bool is_sync_builtin_name(const char *c) {
            strncmp(c, "udp_", 4u) == 0 || strncmp(c, "unix_", 5u) == 0 ||
            strncmp(c, "dir_", 4u) == 0 || strcmp(c, "dns_resolve") == 0 ||
            strcmp(c, "proc_run") == 0 || strcmp(c, "clock_sleep_ms") == 0 ||
+           strcmp(c, "signal_wait") == 0 || strcmp(c, "tcp_accept_for") == 0 ||
            strcmp(c, "stdio_read_line") == 0 ||
            strncmp(c, "net_", 4u) == 0 || strncmp(c, "file_", 5u) == 0 ||
            strcmp(c, "sim_yield") == 0 || strcmp(c, "sim_net_partition") == 0 ||

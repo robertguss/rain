@@ -446,8 +446,9 @@ static void emit_tcp_reactor_helpers(FILE *o) {
 }
 
 static void emit_tcp_accept_native(FILE *o) {
-    fputs("static inline int rain_socket_accept(int fd) {\n"
-          "    bool evented = g_rain_caps.net_h == RAIN_CAP_EVENT;\n"
+    fputs("static inline int rain_socket_accept_for(int fd, int64_t ms) {\n"
+          "    bool evented = g_rain_caps.net_h == RAIN_CAP_EVENT || ms >= 0;\n"
+          "    int64_t until = ms < 0 ? -1 : rain_time_add(rain_monotonic_ms(), ms);\n"
           "    int flags = evented ? fcntl(fd, F_GETFL, 0) : 0;\n"
           "    if (flags < 0) return -1;\n"
           "    bool restore = evented && !(flags & O_NONBLOCK);\n"
@@ -464,11 +465,21 @@ static void emit_tcp_accept_native(FILE *o) {
           "            if (!rain_event_prepare_fd(cfd)) { close(cfd); return -1; }\n"
           "            rain_fd_timeout_set(cfd, 0LL); return cfd;\n"
           "        }\n"
-          "        if (accept_error == EINTR) continue;\n"
-          "        if (evented && (accept_error == EAGAIN || accept_error == EWOULDBLOCK) &&\n"
-          "            rain_event_wait_fd(fd, false, 0LL) > 0) continue;\n"
-          "        return -1;\n"
+          "        bool interrupted = accept_error == EINTR;\n"
+          "        if (!interrupted && (!evented ||\n"
+          "            (accept_error != EAGAIN && accept_error != EWOULDBLOCK))) {\n"
+          "            errno = accept_error; return -1;\n"
+          "        }\n"
+          "        int64_t remaining = until < 0 ? 0 : until - rain_monotonic_ms();\n"
+          "        if (until >= 0 && remaining <= 0) { errno = ETIMEDOUT; return -1; }\n"
+          "        if (interrupted) continue;\n"
+          "        int64_t wait = remaining > INT_MAX ? INT_MAX : remaining;\n"
+          "        int w = rain_event_wait_fd(fd, false, wait);\n"
+          "        if (w < 0) return -1;\n"
           "    }\n"
+          "}\n"
+          "static inline int rain_socket_accept(int fd) {\n"
+          "    return rain_socket_accept_for(fd, -1);\n"
           "}\n", o);
 }
 
@@ -506,12 +517,27 @@ static void emit_tcp_socket_runtime(FILE *o) {
     fprintf(o, "        .ok = { .fd = fd, .port = ntohs(a.sin_port) } };\n}\n");
     fprintf(o, "static inline int64_t rain_tcp_local_port(const Rain_TcpListener *l) {\n");
     fprintf(o, "    return (int64_t)l->port;\n}\n");
-    fprintf(o, "static inline RainRes_TcpStream_Int rain_tcp_accept("
-               "const Rain_TcpListener *l) {\n");
-    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_tcp_accept(l);\n#endif\n");
-    fputs("    int cfd = rain_socket_accept(l->fd);\n"
-          "    if (cfd < 0) return (RainRes_TcpStream_Int){ .err = 1 };\n"
-          "    return (RainRes_TcpStream_Int){ .is_ok = true, .ok = { .fd = cfd } };\n}\n", o);
+}
+
+static void emit_tcp_accept_api(FILE *o) {
+    fputs("static inline RainRes_TcpStream_Int rain_tcp_accept_wait(\n"
+          "        const Rain_TcpListener *l, int64_t ms) {\n"
+          "#ifdef RAIN_SIM_MODE\n"
+          "    return rain_sim_tcp_accept_for(l, ms);\n"
+          "#else\n"
+          "    int cfd = rain_socket_accept_for(l->fd, ms);\n"
+          "    if (cfd < 0) return (RainRes_TcpStream_Int){ .err = errno == ETIMEDOUT ? 12 : 1 };\n"
+          "    return (RainRes_TcpStream_Int){ .is_ok = true, .ok = { .fd = cfd } };\n"
+          "#endif\n"
+          "}\n"
+          "static inline RainRes_TcpStream_Int rain_tcp_accept(const Rain_TcpListener *l) {\n"
+          "    return rain_tcp_accept_wait(l, -1);\n"
+          "}\n"
+          "static inline RainRes_TcpStream_Int rain_tcp_accept_for(\n"
+          "        const Rain_TcpListener *l, int64_t ms) {\n"
+          "    if (ms < 0) return (RainRes_TcpStream_Int){ .err = 1 };\n"
+          "    return rain_tcp_accept_wait(l, ms);\n"
+          "}\n", o);
 }
 
 static void emit_tcp_connect_runtime(FILE *o) {
@@ -1073,6 +1099,7 @@ void emit_sys_runtime(FILE *o) {
     emit_file_rename_runtime(o);
     emit_file_rm_exists_runtime(o);
     emit_tcp_socket_runtime(o);
+    emit_tcp_accept_api(o);
     emit_tcp_connect_runtime(o);
     emit_tcp_io_runtime(o);
     emit_tcp_recv_buf(o);

@@ -1,0 +1,132 @@
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from run_all import RAIN_CLI, run_cmd
+
+
+MOCK = """
+module SignalTest
+
+test "mock pending signals and deadlines" {
+    handle Signal with MockSignal {
+        _ = try signal_listen(2)
+        _ = try signal_listen(15)
+        expect_eq(signal_poll(), 0)
+        scope {
+            spawn [] {
+                signal_mock_raise(15)
+            }
+            let received = try signal_wait(1000)
+            expect_eq(received, 15)
+        }
+        signal_mock_raise(2)
+        signal_mock_raise(2)
+        expect_eq(signal_poll(), 2)
+        expect_eq(signal_poll(), 0)
+        match signal_wait(1) {
+            ok(_) => { expect(false) }
+            err(code) => { expect_eq(code, 12) }
+        }
+    }
+}
+
+test "listener deadline keeps shutdown responsive" {
+    handle Net with IoUring {
+        with listener = try tcp_listen(0) {
+            match tcp_accept_for(read listener, 1) {
+                ok(stream) => {
+                    tcp_close_stream(take stream)
+                    expect(false)
+                }
+                err(code) => { expect_eq(code, 12) }
+            }
+        } close tcp_close_listener(take listener)
+    }
+}
+"""
+
+
+NATIVE = """
+static void *send_signals(void *unused) {
+    (void)unused;
+    struct timespec ts = {0, 20000000L};
+    (void)nanosleep(&ts, NULL);
+    assert(raise(SIGINT) == 0);
+    assert(raise(SIGTERM) == 0);
+    return NULL;
+}
+
+int main(void) {
+    g_rain_caps.signal_h = RAIN_CAP_OS;
+    assert(rain_signal_listen(SIGINT).is_ok);
+    assert(rain_signal_listen(SIGTERM).is_ok);
+    pthread_t sender;
+    assert(pthread_create(&sender, NULL, send_signals, NULL) == 0);
+    RainRes_Int_Int first = rain_signal_wait(1000), second = rain_signal_wait(1000);
+    assert(first.is_ok && first.ok == SIGINT && second.is_ok && second.ok == SIGTERM);
+    assert(pthread_join(sender, NULL) == 0);
+    assert(rain_signal_poll() == 0);
+    g_rain_caps.signal_h = RAIN_CAP_MOCK;
+    assert(rain_signal_listen(SIGHUP).is_ok);
+    assert(rain_signal_listen(SIGTERM).is_ok);
+    for (uint32_t i = 0; i < 131072u; i++) (void)rain_signal_mock_raise(SIGHUP);
+    (void)rain_signal_mock_raise(SIGTERM);
+    assert(rain_signal_poll() == SIGHUP);
+    assert(rain_signal_poll() == SIGTERM);
+    assert(rain_signal_poll() == 0);
+    return 0;
+}
+"""
+
+
+def check_native(source, env):
+    driver = runpy.run_path(str(RAIN_CLI))
+    compiler = driver["ensure_rainc"](driver["cache_root"]())
+    generated = source.with_suffix(".c")
+    binary = source.with_suffix("")
+    source.write_text("module SignalNative\nfn empty() -> Unit {}\n")
+    emitted = run_cmd([str(compiler), "emit-c", "--mode", "obj", str(source),
+                       "-o", str(generated)], env)
+    assert emitted.returncode == 0, emitted.stderr
+    with generated.open("a") as out:
+        out.write(NATIVE)
+    for flags in ("-fsanitize=address,undefined", "-fsanitize=thread"):
+        compiled = run_cmd([driver["find_cc"](), "-std=c17", "-O1", flags, "-pthread",
+                            str(generated), "-lm", "-o", str(binary)], env)
+        assert compiled.returncode == 0, compiled.stderr
+        subprocess.run([binary], env={**os.environ, **env, "TSAN_OPTIONS": "halt_on_error=1"},
+                       check=True, timeout=10)
+
+
+def main():
+    with TemporaryDirectory(prefix="rain-signal-") as scratch:
+        source = Path(scratch) / "signal_case.rain"
+        source.write_text(MOCK)
+        env = {"RAIN_CHECK_LEAKS": "1", "ASAN_OPTIONS": "detect_stack_use_after_return=1",
+               "UBSAN_OPTIONS": "halt_on_error=1"}
+        cmd = [sys.executable, str(RAIN_CLI)]
+        tested = run_cmd(cmd + ["test", "--sanitize", "--json", str(source)], env)
+        assert tested.returncode == 0 and json.loads(tested.stdout)["passed"] == 2, tested
+        tested = run_cmd(cmd + ["sim", "--seeds", "12", "--sanitize", "--json", str(source)], env)
+        assert tested.returncode == 0 and json.loads(tested.stdout)["passed"] == 12, tested
+        for signature, body, code in [
+            ("", "_ = signal_wait(1)", "R501"),
+            (" with Signal", "with cown gate = 0 { when (gate) { _ = signal_wait(1) } }", "R606"),
+            (" with Signal", "_ = signal_listen(true)", "R303"),
+        ]:
+            source.write_text(f"module Invalid\nfn bad() -> Unit{signature} {{ {body} }}\n")
+            checked = run_cmd(cmd + ["check", "--json", str(source)], env)
+            assert checked.returncode != 0, checked.stdout
+            reasons = {d["code"] for d in json.loads(checked.stdout)["diagnostics"]}
+            assert code in reasons, checked.stdout
+        check_native(source, env)
+    print("PASS [v0.7 Signal] native SIGINT/SIGTERM, full pipe, mock replay, and diagnostics")
+
+
+if __name__ == "__main__":
+    main()

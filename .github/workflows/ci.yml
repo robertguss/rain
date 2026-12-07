@@ -20,12 +20,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang bison python3 openjdk-21-jre-headless curl
+          sudo apt-get install -y clang bison python3 openjdk-21-jre-headless curl libssl-dev pkg-config
 
       - name: Install toolchain dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install bison
+          brew install bison openssl@3 pkg-config
+          openssl_pkgconfig="$(brew --prefix openssl@3)/lib/pkgconfig"
+          echo "PKG_CONFIG_PATH=$openssl_pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
 
       - name: Install Lean 4 toolchain
         run: |
@@ -39,6 +41,7 @@ jobs:
 
       - name: Run full Rain verification suite
         env:
+          RAIN_CC: clang
           UBSAN_OPTIONS: halt_on_error=1
         run: |
           python3 -B tests/run_all.py

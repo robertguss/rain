@@ -102,11 +102,12 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
         "sanitize": False,
         "as_json": False,
         "file": None,
+        "ffi_manifest": None,
     }
     i = 0
     while i < len(args):
         a = args[i]
-        if a in ("--seeds", "--seed", "--mask", "--faults", "--rate", "--jobs", "--mode"):
+        if a in ("--seeds", "--seed", "--mask", "--faults", "--rate", "--jobs", "--mode", "--ffi"):
             if i + 1 >= len(args):
                 raise ValueError(f"missing value for {a}")
             val = args[i + 1]
@@ -132,6 +133,8 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
                 if val not in ("auto", "test", "run", "bin"):
                     raise ValueError(f"invalid --mode '{val}' (use auto|test|run|bin)")
                 cfg["mode"] = val
+            elif a == "--ffi":
+                cfg["ffi_manifest"] = pathlib.Path(val)
             i += 2
         elif a == "--shrink":
             cfg["shrink"] = True
@@ -174,7 +177,7 @@ def main() -> int:
         print(
             "usage: rain sim [--seeds N] [--seed HEX] [--mask HEX] [--faults LIST] "
             "[--rate PCT] [--jobs N] [--mode auto|test|run|bin] [--shrink] "
-            "[--sanitize] [--json] FILE",
+            "[--sanitize] [--json] [--ffi MANIFEST] FILE",
             file=sys.stderr,
         )
         return 2
@@ -196,6 +199,7 @@ def main() -> int:
         entry_mode,
         release=False,
         sanitize=cfg["sanitize"],
+        ffi_manifest=cfg["ffi_manifest"],
         sim=True,
     )
 

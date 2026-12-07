@@ -2359,4 +2359,60 @@ theorem closure_specialization_preserves_semantics {State Arg Value Err : Type}
             dsimp only
             rw [ih changed]
 
+structure SignalPipeState where
+  pending : Bool
+  bytes : Nat
+  writers : Nat
+  reading : Bool
+
+inductive SignalPipeStep (capacity : Nat) : SignalPipeState → SignalPipeState → Prop where
+  | publish (s : SignalPipeState) :
+      SignalPipeStep capacity s { s with pending := true, writers := s.writers + 1 }
+  | notify (s : SignalPipeState) (active : s.writers > 0) :
+      SignalPipeStep capacity s
+        { s with bytes := min capacity (s.bytes + 1), writers := s.writers - 1 }
+  | drain (s : SignalPipeState) (idle : s.reading = false) :
+      SignalPipeStep capacity s { s with bytes := 0, reading := true }
+  | observe (s : SignalPipeState) (reading : s.reading = true) :
+      SignalPipeStep capacity s { s with pending := false, reading := false }
+
+inductive SignalPipeReachable (capacity : Nat) : SignalPipeState → Prop where
+  | initial : SignalPipeReachable capacity ⟨false, 0, 0, false⟩
+  | next {s t : SignalPipeState} :
+      SignalPipeReachable capacity s → SignalPipeStep capacity s t →
+      SignalPipeReachable capacity t
+
+def SignalPipeState.wakeAccounted (s : SignalPipeState) : Prop :=
+  s.pending = true → 0 < s.bytes ∨ 0 < s.writers ∨ s.reading = true
+
+theorem signal_self_pipe_wake_sound (capacity : Nat) (positive : capacity > 0)
+    (s : SignalPipeState) (reachable : SignalPipeReachable capacity s) :
+    s.wakeAccounted ∧
+      (s.pending = true → s.writers = 0 → s.reading = false → 0 < s.bytes) := by
+  have accounted : s.wakeAccounted := by
+    induction reachable with
+    | initial => intro never; cases never
+    | next previous step ih =>
+      cases step with
+      | publish =>
+        intro pending
+        exact Or.inr (Or.inl (Nat.succ_pos _))
+      | notify active =>
+        intro pending
+        exact Or.inl (Nat.lt_min.mpr ⟨positive, Nat.succ_pos _⟩)
+      | drain idle =>
+        intro pending
+        exact Or.inr (Or.inr rfl)
+      | observe reading =>
+        intro never
+        cases never
+  refine ⟨accounted, ?_⟩
+  intro pending stopped idle
+  rcases accounted pending with token | writer | reading
+  · exact token
+  · rw [stopped] at writer
+    exact False.elim (Nat.lt_irrefl _ writer)
+  · rw [idle] at reading
+    cases reading
+
 end RainCore

@@ -675,7 +675,8 @@ enum {
     EFF_STDIO = 1u << 6,
     EFF_FFI = 1u << 7,
     EFF_ENTROPY = 1u << 8,
-    EFF_PROCESS = 1u << 9
+    EFF_PROCESS = 1u << 9,
+    EFF_SIGNAL = 1u << 10
 };
 
 typedef struct {
@@ -903,6 +904,7 @@ void emit_runtime_preamble(FILE *out, const Program *prog, MapSetTable *mst, Dia
 void emit_sim_core_runtime(FILE *out);
 void emit_fiber_context(FILE *out);
 void emit_fiber_runtime(FILE *out);
+void emit_signal_runtime(FILE *out);
 void emit_sim_io_runtime(FILE *out);
 void emit_cap_runtime(FILE *out);
 void emit_sys_runtime(FILE *out);

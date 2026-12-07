@@ -1,0 +1,26 @@
+{
+  "pkg_config": [
+    "openssl"
+  ],
+  "system_libs": [
+    "ssl",
+    "crypto"
+  ],
+  "libraries": [
+    {
+      "name": "rain_tls_shim",
+      "source": "rain_tls_shim.c",
+      "sha256": "61a4f1bfdc4676331224dc1af1d22559fd9a0844d96cfbabedc570237b05234b",
+      "symbols": [
+        "rain_tls_native_server",
+        "rain_tls_native_client",
+        "rain_tls_native_close_ctx",
+        "rain_tls_native_attach",
+        "rain_tls_native_close",
+        "rain_tls_native_step",
+        "rain_tls_native_feed",
+        "rain_tls_native_pop"
+      ]
+    }
+  ]
+}

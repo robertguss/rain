@@ -733,6 +733,7 @@ static bool builtin_v06_arg_needs_ptr(const char *c, uint32_t idx) {
     }
     if (idx != 0u) { return false; }
     return strcmp(c, "tcp_listen_addr") == 0 || strcmp(c, "tcp_connect") == 0 ||
+           strcmp(c, "tcp_accept_for") == 0 ||
            strcmp(c, "udp_bind_addr") == 0 || strcmp(c, "dns_resolve") == 0 ||
            strcmp(c, "unix_listen") == 0 || strcmp(c, "unix_accept") == 0 ||
            strcmp(c, "unix_connect") == 0 || strcmp(c, "unix_set_timeout") == 0 ||
@@ -1612,6 +1613,9 @@ static void emit_stmt_handle(Emitter *em, const Stmt *st) {
     } else if (strcmp(eff, "Process") == 0) {
         field = "process_h";
         if (strcmp(hnd, "OsProcess") == 0) { tag = "RAIN_CAP_OS"; }
+    } else if (strcmp(eff, "Signal") == 0) {
+        field = "signal_h";
+        if (strcmp(hnd, "OsSignal") == 0) { tag = "RAIN_CAP_OS"; }
     }
     if (field != NULL) {
         assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
