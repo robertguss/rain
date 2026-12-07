@@ -761,16 +761,11 @@ static void emit_float_runtime(FILE *o) {
     fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)x };\n}\n");
     fprintf(o, "static inline bool rain_float_is_nan(double x) { return isnan(x) != 0; }\n");
     fprintf(o, "static inline bool rain_float_is_finite(double x) { return isfinite(x) != 0; }\n");
-    fprintf(o, "static inline double rain_float_abs(double x) {\n"
-               "    return rain_float_canon(fabs(x));\n}\n");
-    fprintf(o, "static inline double rain_float_sqrt(double x) {\n"
-               "    return rain_float_canon(sqrt(x));\n}\n");
-    fprintf(o, "static inline double rain_float_floor(double x) {\n"
-               "    return rain_float_canon(floor(x));\n}\n");
-    fprintf(o, "static inline double rain_float_ceil(double x) {\n"
-               "    return rain_float_canon(ceil(x));\n}\n");
-    fprintf(o, "static inline double rain_float_trunc(double x) {\n"
-               "    return rain_float_canon(trunc(x));\n}\n");
+    fprintf(o, "static inline double rain_float_abs(double x) { return fabs(x); }\n");
+    fprintf(o, "static inline double rain_float_sqrt(double x) { return sqrt(x); }\n");
+    fprintf(o, "static inline double rain_float_floor(double x) { return floor(x); }\n");
+    fprintf(o, "static inline double rain_float_ceil(double x) { return ceil(x); }\n");
+    fprintf(o, "static inline double rain_float_trunc(double x) { return trunc(x); }\n");
     fprintf(o, "static inline double rain_float_min(double a, double b) {\n");
     fprintf(o, "    if (isnan(a) || isnan(b)) return rain_float_canon(NAN);\n");
     fprintf(o, "    if (a == 0.0 && b == 0.0) return signbit(a) ? a : b;\n");
@@ -779,8 +774,8 @@ static void emit_float_runtime(FILE *o) {
     fprintf(o, "    if (isnan(a) || isnan(b)) return rain_float_canon(NAN);\n");
     fprintf(o, "    if (a == 0.0 && b == 0.0) return signbit(a) ? b : a;\n");
     fprintf(o, "    return a > b ? a : b;\n}\n");
-    fprintf(o, "static inline double rain_float_fma(double a, double b, double c) {\n");
-    fprintf(o, "    return rain_float_canon(fma(a, b, c));\n}\n");
+    fprintf(o, "static inline double rain_float_fma(double a, double b, double c) {\n"
+               "    return fma(a, b, c);\n}\n");
     fprintf(o, "static inline int rain_print_float(double x) {\n");
     fprintf(o, "    if (isnan(x)) { puts(\"NaN\"); return 0; }\n");
     fprintf(o, "    if (isinf(x)) { puts(signbit(x) ? \"-Inf\" : \"Inf\"); return 0; }\n");
@@ -1790,15 +1785,15 @@ static void emit_wire_endian_helpers(FILE *o) {
     fprintf(o, "static inline float rain_rd_f32_be(const uint8_t *p) {\n");
     fprintf(o, "    uint32_t b = rain_rd_u32_be(p); float f; memcpy(&f, &b, 4u); return f;\n}\n");
     fprintf(o, "static inline double rain_rd_f64_le(const uint8_t *p) {\n");
-    fprintf(o, "    uint64_t b = rain_rd_u64_le(p); double d; memcpy(&d, &b, 8u);\n");
-    fprintf(o, "    return rain_float_canon(d);\n}\n");
+    fprintf(o, "    uint64_t b = rain_rd_u64_le(p); double d; memcpy(&d, &b, 8u); return d;\n}\n");
     fprintf(o, "static inline double rain_rd_f64_be(const uint8_t *p) {\n");
-    fprintf(o, "    uint64_t b = rain_rd_u64_be(p); double d; memcpy(&d, &b, 8u);\n");
-    fprintf(o, "    return rain_float_canon(d);\n}\n");
+    fprintf(o, "    uint64_t b = rain_rd_u64_be(p); double d; memcpy(&d, &b, 8u); return d;\n}\n");
     fprintf(o, "static inline void rain_wr_f32_le(uint8_t *p, float v) {\n");
-    fprintf(o, "    uint32_t b = 0u; memcpy(&b, &v, 4u); rain_wr_u32_le(p, b);\n}\n");
+    fprintf(o, "    uint32_t b = 0x7fc00000u;\n");
+    fprintf(o, "    if (!isnan(v)) memcpy(&b, &v, 4u);\n    rain_wr_u32_le(p, b);\n}\n");
     fprintf(o, "static inline void rain_wr_f32_be(uint8_t *p, float v) {\n");
-    fprintf(o, "    uint32_t b = 0u; memcpy(&b, &v, 4u); rain_wr_u32_be(p, b);\n}\n");
+    fprintf(o, "    uint32_t b = 0x7fc00000u;\n");
+    fprintf(o, "    if (!isnan(v)) memcpy(&b, &v, 4u);\n    rain_wr_u32_be(p, b);\n}\n");
     fprintf(o, "static inline void rain_wr_f64_le(uint8_t *p, double v) {\n");
     fprintf(o, "    double c = rain_float_canon(v); uint64_t b = 0ull; memcpy(&b, &c, 8u);\n");
     fprintf(o, "    rain_wr_u64_le(p, b);\n}\n");

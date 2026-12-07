@@ -68,6 +68,7 @@ LOCKED_THEOREMS = [
     "RainCore.float_total_order_sound",
     "RainCore.non_escaping_closure_frame_sound",
     "RainCore.dir_cap_path_confinement",
+    "RainCore.float_boundary_canon_equiv",
 ]
 
 MOD_PFX = r"(?:(?:private|protected|noncomputable|partial|opaque)\s+)*"

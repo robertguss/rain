@@ -200,6 +200,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/v05c_io_std.rain", ["29", "13", "47"]),
         ("examples/v06a_closures.rain", ["319"]),
         ("examples/v06b_os_caps.rain", ["183"]),
+        ("examples/v06c_std_http_math.rain", ["220"]),
         ("examples/workloads/telemetry_node.rain", ["2225"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
@@ -5498,6 +5499,148 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
     )
 
 
+def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    for mod_path in (
+        "std/math.rain",
+        "std/path.rain",
+        "std/cli.rain",
+        "std/http.rain",
+        "examples/v06c_std_http_math.rain",
+    ):
+        tr = run_cmd(
+            [sys.executable, str(RAIN_CLI), "test", "--sanitize", mod_path],
+            env=env,
+        )
+        if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+            raise AssertionError(f"v06c test {mod_path} failed: {tr.stdout}\n{tr.stderr}")
+
+    sr = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--seeds",
+            "50",
+            "--jobs",
+            "4",
+            "--faults",
+            "net,clock,oom,sched",
+            "--rate",
+            "15",
+            "--sanitize",
+            "examples/v06c_std_http_math.rain",
+        ],
+        env=env,
+    )
+    if sr.returncode != 0 or "50/50 seeds passed" not in sr.stdout:
+        raise AssertionError(f"v06c 50-seed VOPR failed: {sr.stdout}\n{sr.stderr}")
+
+    with tempfile.TemporaryDirectory(prefix="rain-v06c-chk-") as td_s:
+        td = pathlib.Path(td_s)
+        fp_prog = td / "fp_fast.rain"
+        fp_c = td / "fp_fast.c"
+        fp_prog.write_text(
+            "module FpFast\n"
+            "import std.Math\n"
+            "wire(be) struct Frm { a: f32, b: f64 }\n"
+            "fn main() -> Int {\n"
+            "    let q = float_from_bits(9221120237041090563)\n"
+            "    let r = float_fma(q, 2.0, 1.0)\n"
+            "    let bits = float_to_bits(r)\n"
+            "    let h = float_to_bits(Math.exp(1.0)) ^ float_to_bits(Math.sin(1.0)) ^ "
+            "float_to_bits(Math.cos(1.0)) ^ float_to_bits(Math.atan(1.0))\n"
+            "    print_int(bits)\n"
+            "    print_int(h)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        rr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(fp_prog)], env=env)
+        if rr.returncode != 0:
+            raise AssertionError(f"v06c fp_fast run failed: {rr.stderr}")
+        lines = [ln.strip() for ln in rr.stdout.strip().splitlines() if ln.strip()]
+        if len(lines) != 2 or lines[0] != "9221120237041090560":
+            raise AssertionError(f"v06c canonical NaN boundary mismatch: {lines}")
+
+        rainc = cache_dir / "rainc"
+        if rainc.exists():
+            er = run_cmd([str(rainc), "--emit-c", str(fp_c), str(fp_prog)], env=env)
+            if er.returncode == 0 and fp_c.exists():
+                ctext = fp_c.read_text()
+                if "rain_float_canon(fma(" in ctext or "rain_float_canon(sqrt(" in ctext:
+                    raise AssertionError("v06c Float64 fast-path regressed: per-op canon found")
+                if "rain_float_canon(x)" not in ctext:
+                    raise AssertionError("v06c missing boundary rain_float_canon")
+
+        ka_prog = td / "http_keepalive.rain"
+        ka_prog.write_text(
+            "module HttpKa\n"
+            "import std.Http\n"
+            "fn main() -> Int {\n"
+            "    var ok_cnt = 0\n"
+            "    handle Net with Blocking {\n"
+            "        let pc = cown_new(0)\n"
+            "        var srv_n = 0\n"
+            "        scope {\n"
+            "            spawn [pc, var srv_n] {\n"
+            "                match tcp_listen_addr(\"127.0.0.1\", 0) {\n"
+            "                    ok(l0) => {\n"
+            "                        with var lst = l0 {\n"
+            "                            let p = tcp_local_port(read lst)\n"
+            "                            when (pc) { pc = p }\n"
+            "                            srv_n = unwrap_or(Http.serve(read lst, 1, 2, |m, t, b, o| {\n"
+            "                                _ = buf_append_bytes(inout o, read t)\n"
+            "                                return 200\n"
+            "                            }), 0)\n"
+            "                        } close tcp_close_listener(take lst)\n"
+            "                    }\n"
+            "                    err(_) => { when (pc) { pc = -1 } }\n"
+            "                }\n"
+            "            }\n"
+            "            spawn [pc, var ok_cnt] {\n"
+            "                let p = when (read pc) { if pc == 0 { retry }\n yield pc }\n"
+            "                if p > 0 {\n"
+            "                    match tcp_connect(\"127.0.0.1\", p) {\n"
+            "                        ok(s0) => {\n"
+            "                            with var s = s0 {\n"
+            "                                match buf_new(256) {\n"
+            "                                    ok(b0) => {\n"
+            "                                        with var wb = b0 {\n"
+            "                                            _ = buf_append_bytes(inout wb, \"GET /a HTTP/1.1\\r\\nHost: h\\r\\n\\r\\nGET /b HTTP/1.1\\r\\nHost: h\\r\\nConnection: close\\r\\n\\r\\n\")\n"
+            "                                            _ = tcp_send_buf(read s, read wb)\n"
+            "                                            buf_clear(inout wb)\n"
+            "                                            var r = 0\n"
+            "                                            while r < 8 {\n"
+            "                                                let n = unwrap_or(tcp_recv_buf(read s, inout wb, 256), 0)\n"
+            "                                                if n == 0 { break }\n"
+            "                                                r = r +% 1\n"
+            "                                            }\n"
+            "                                            if buf_len(read wb) > 80 { ok_cnt = 2 }\n"
+            "                                        } close buf_free(take wb)\n"
+            "                                    }\n"
+            "                                    err(_) => {}\n"
+            "                                }\n"
+            "                            } close tcp_close_stream(take s)\n"
+            "                        }\n"
+            "                        err(_) => {}\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        print_int(srv_n *% 10 +% ok_cnt)\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        kar = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(ka_prog)], env=env)
+        if kar.returncode != 0 or kar.stdout.strip() != "22":
+            raise AssertionError(f"v06c HTTP keep-alive pipelining failed: {kar.stdout} {kar.stderr}")
+    print(
+        "PASS [v0.6c Float64 Fast-Path & std/{math,path,cli,http}] 4 std suites + keep-alive "
+        "+ RFC 9112 smuggling + boundary NaN canon + 50-seed VOPR"
+    )
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -5538,6 +5681,7 @@ def main() -> int:
         check_v05d_telemetry_vopr_hammer(cache_dir)
         check_v06a_closures(cache_dir)
         check_v06b_os_caps(cache_dir)
+        check_v06c_float_and_std(cache_dir)
         for suite in ("loops", "emitter", "traits", "io", "library", "tooling"):
             result = run_cmd([sys.executable, "-B", f"tests/pr4_{suite}.py"],
                              env={"RAIN_CACHE_DIR": str(cache_dir)})

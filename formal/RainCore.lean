@@ -1970,4 +1970,96 @@ theorem dir_cap_path_confinement
       rcases hkind with rfl | rfl | ⟨tgt, rfl⟩ <;> rfl
     exact dir_cap_rejects_unsafe segs s hmem hbad
 
+def Ieee64.canonNaN (x : Ieee64) : Ieee64 :=
+  if x.isNaN then { sign := false, exp := 2047, mant := 2251799813685248 }
+  else x
+
+theorem ieee64_canonNaN_idemp (x : Ieee64) : x.canonNaN.canonNaN = x.canonNaN := by
+  unfold Ieee64.canonNaN
+  cases h : x.isNaN
+  · simp [h]
+  · simp only [↓reduceIte]
+    decide
+
+theorem ieee64_canon_of_canonNaN (x : Ieee64) : x.canonNaN.canon = x.canon := by
+  unfold Ieee64.canonNaN Ieee64.canon
+  cases h : x.isNaN
+  · simp [h]
+  · simp only [↓reduceIte]
+    decide
+
+inductive FpExpr where
+  | lit (v : Ieee64)
+  | unary (op : Ieee64 → Ieee64) (e : FpExpr)
+  | binary (op : Ieee64 → Ieee64 → Ieee64) (a b : FpExpr)
+  | ternary (op : Ieee64 → Ieee64 → Ieee64 → Ieee64) (a b c : FpExpr)
+
+def FpExpr.NaNInvariant : FpExpr → Prop
+  | .lit _ => True
+  | .unary op e =>
+    (∀ x y : Ieee64, x.canonNaN = y.canonNaN → (op x).canonNaN = (op y).canonNaN) ∧
+    e.NaNInvariant
+  | .binary op a b =>
+    (∀ x₁ x₂ y₁ y₂ : Ieee64,
+      x₁.canonNaN = x₂.canonNaN → y₁.canonNaN = y₂.canonNaN →
+      (op x₁ y₁).canonNaN = (op x₂ y₂).canonNaN) ∧
+    a.NaNInvariant ∧ b.NaNInvariant
+  | .ternary op a b c =>
+    (∀ x₁ x₂ y₁ y₂ z₁ z₂ : Ieee64,
+      x₁.canonNaN = x₂.canonNaN → y₁.canonNaN = y₂.canonNaN → z₁.canonNaN = z₂.canonNaN →
+      (op x₁ y₁ z₁).canonNaN = (op x₂ y₂ z₂).canonNaN) ∧
+    a.NaNInvariant ∧ b.NaNInvariant ∧ c.NaNInvariant
+
+def FpExpr.evalRaw : FpExpr → Ieee64
+  | .lit v => v
+  | .unary op e => op e.evalRaw
+  | .binary op a b => op a.evalRaw b.evalRaw
+  | .ternary op a b c => op a.evalRaw b.evalRaw c.evalRaw
+
+def FpExpr.evalPerOp : FpExpr → Ieee64
+  | .lit v => v.canonNaN
+  | .unary op e => (op e.evalPerOp).canonNaN
+  | .binary op a b => (op a.evalPerOp b.evalPerOp).canonNaN
+  | .ternary op a b c => (op a.evalPerOp b.evalPerOp c.evalPerOp).canonNaN
+
+theorem fp_eval_boundary_canon_core (e : FpExpr) (hinv : e.NaNInvariant) :
+    e.evalRaw.canonNaN = e.evalPerOp.canonNaN := by
+  induction e with
+  | lit v =>
+    exact (ieee64_canonNaN_idemp v).symm
+  | unary op a iha =>
+    rcases hinv with ⟨hop, ha⟩
+    have h1 := iha ha
+    change (op a.evalRaw).canonNaN = (op a.evalPerOp).canonNaN.canonNaN
+    rw [ieee64_canonNaN_idemp]
+    exact hop a.evalRaw a.evalPerOp h1
+  | binary op a b iha ihb =>
+    rcases hinv with ⟨hop, ha, hb⟩
+    have h1 := iha ha
+    have h2 := ihb hb
+    change (op a.evalRaw b.evalRaw).canonNaN = (op a.evalPerOp b.evalPerOp).canonNaN.canonNaN
+    rw [ieee64_canonNaN_idemp]
+    exact hop a.evalRaw a.evalPerOp b.evalRaw b.evalPerOp h1 h2
+  | ternary op a b c iha ihb ihc =>
+    rcases hinv with ⟨hop, ha, hb, hc⟩
+    have h1 := iha ha
+    have h2 := ihb hb
+    have h3 := ihc hc
+    change (op a.evalRaw b.evalRaw c.evalRaw).canonNaN =
+      (op a.evalPerOp b.evalPerOp c.evalPerOp).canonNaN.canonNaN
+    rw [ieee64_canonNaN_idemp]
+    exact hop a.evalRaw a.evalPerOp b.evalRaw b.evalPerOp c.evalRaw c.evalPerOp h1 h2 h3
+
+theorem float_boundary_canon_equiv (e : FpExpr) (hinv : e.NaNInvariant) :
+    e.evalRaw.canonNaN = e.evalPerOp.canonNaN ∧
+    e.evalRaw.canon = e.evalPerOp.canon ∧
+    e.evalRaw.orderKey = e.evalPerOp.orderKey := by
+  have hcn := fp_eval_boundary_canon_core e hinv
+  have hc : e.evalRaw.canon = e.evalPerOp.canon := by
+    rw [← ieee64_canon_of_canonNaN e.evalRaw, ← ieee64_canon_of_canonNaN e.evalPerOp, hcn]
+  have hok : e.evalRaw.orderKey = e.evalPerOp.orderKey := by
+    unfold Ieee64.orderKey
+    rw [hc]
+  exact ⟨hcn, hc, hok⟩
+
 end RainCore
