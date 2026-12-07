@@ -15,6 +15,21 @@ pub fn is_sorted[T: Ord](xs: read List(T)) -> Bool {
     return true
 }
 
+pub fn is_sorted_by[T](xs: read List(T), cmp: fn(read T, read T) -> Int) -> Bool {
+    let n = list_len(read xs)
+    var i = 1
+    while i < n {
+        let prev = i - 1
+        if prev >= 0 and prev < n and i < n {
+            if cmp(read xs[prev], read xs[i]) > 0 {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
 pub fn sort_list[T: Ord](xs: inout List(T)) -> Unit {
     let n = list_len(read xs)
     if n < 2 {
@@ -663,6 +678,29 @@ pub fn binary_search[T: Ord](xs: read List(T), needle: read T) -> Int {
         let mid = lo +% ((hi - lo) >> 1)
         if mid >= 0 and mid < n {
             let c = Ord.cmp(read xs[mid], read needle)
+            if c == 0 {
+                return mid
+            }
+            if c < 0 {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        } else {
+            return -1
+        }
+    }
+    return -1
+}
+
+pub fn binary_search_by[T](xs: read List(T), needle: read T, cmp: fn(read T, read T) -> Int) -> Int {
+    let n = list_len(read xs)
+    var lo = 0
+    var hi = n
+    while lo < hi {
+        let mid = lo +% ((hi - lo) >> 1)
+        if mid >= 0 and mid < n {
+            let c = cmp(read xs[mid], read needle)
             if c == 0 {
                 return mid
             }

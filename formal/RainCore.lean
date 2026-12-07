@@ -2261,4 +2261,102 @@ theorem mn_fiber_scope_join_no_dangling_borrow
   | unwind hj _ => exact (tracked_fibers_all_completed hs (Or.inl hj)).2
   | spawn | schedule | finish | beginJoin | joined => exact False.elim (popped live)
 
+structure CallbackTarget where
+  code : Nat
+  captures : Nat
+
+inductive CallbackRoute where
+  | indirect (slot : Nat)
+  | direct (target : CallbackTarget)
+
+def CallbackRoute.resolve (bindings : Nat → CallbackTarget) : CallbackRoute → CallbackTarget
+  | .indirect slot => bindings slot
+  | .direct target => target
+
+def CallbackRoute.specialize (known : Nat → Option CallbackTarget) :
+    CallbackRoute → CallbackRoute
+  | .indirect slot =>
+      match known slot with
+      | none => .indirect slot
+      | some target => .direct target
+  | .direct target => .direct target
+
+theorem callback_resolve_specialize
+    (bindings : Nat → CallbackTarget) (known : Nat → Option CallbackTarget)
+    (sound : ∀ slot target, known slot = some target → bindings slot = target)
+    (route : CallbackRoute) :
+    (route.specialize known).resolve bindings = route.resolve bindings := by
+  cases route with
+  | direct target => rfl
+  | indirect slot =>
+    cases h : known slot with
+    | none => simp only [CallbackRoute.specialize, h, CallbackRoute.resolve]
+    | some target =>
+      simp only [CallbackRoute.specialize, h, CallbackRoute.resolve]
+      exact (sound slot target h).symm
+
+structure CallbackSite where
+  route : CallbackRoute
+  operand : Nat
+
+def CallbackSite.specialize (known : Nat → Option CallbackTarget) (site : CallbackSite) :
+    CallbackSite :=
+  { route := site.route.specialize known, operand := site.operand }
+
+def invokeCallbackStep {State Arg Value Err : Type}
+    (target : CallbackTarget) (operand : Nat)
+    (evalArg : Nat → State → Except Err Arg × State)
+    (invoke : CallbackTarget → Arg → State → Except Err Value × State)
+    (resume : State → Except Err (List Value) × State)
+    (st : State) : Except Err (List Value) × State :=
+  match evalArg operand st with
+  | (.error err, next) => (.error err, next)
+  | (.ok arg, next) =>
+    match invoke target arg next with
+    | (.error err, final) => (.error err, final)
+    | (.ok value, changed) =>
+      match resume changed with
+      | (.error err, final) => (.error err, final)
+      | (.ok values, final) => (.ok (value :: values), final)
+
+def invokeCallbacks {State Arg Value Err : Type}
+    (bindings : Nat → CallbackTarget)
+    (evalArg : Nat → State → Except Err Arg × State)
+    (invoke : CallbackTarget → Arg → State → Except Err Value × State)
+    (sites : List CallbackSite) : State → Except Err (List Value) × State :=
+  sites.foldr (fun site next => invokeCallbackStep (site.route.resolve bindings)
+    site.operand evalArg invoke next) (fun st => (.ok [], st))
+
+theorem closure_specialization_preserves_semantics {State Arg Value Err : Type}
+    (bindings : Nat → CallbackTarget) (known : Nat → Option CallbackTarget)
+    (sound : ∀ slot target, known slot = some target → bindings slot = target)
+    (evalArg : Nat → State → Except Err Arg × State)
+    (invoke : CallbackTarget → Arg → State → Except Err Value × State)
+    (sites : List CallbackSite) (st : State) :
+    invokeCallbacks bindings evalArg invoke (sites.map (CallbackSite.specialize known)) st =
+      invokeCallbacks bindings evalArg invoke sites st := by
+  induction sites generalizing st with
+  | nil => rfl
+  | cons site rest ih =>
+    change invokeCallbackStep ((site.route.specialize known).resolve bindings)
+        site.operand evalArg invoke
+        (invokeCallbacks bindings evalArg invoke (rest.map (CallbackSite.specialize known))) st =
+      invokeCallbackStep (site.route.resolve bindings) site.operand evalArg invoke
+        (invokeCallbacks bindings evalArg invoke rest) st
+    rw [callback_resolve_specialize bindings known sound]
+    unfold invokeCallbackStep
+    cases evalArg site.operand st with
+    | mk result next =>
+      cases result with
+      | error err => rfl
+      | ok arg =>
+        dsimp only
+        cases invoke (site.route.resolve bindings) arg next with
+        | mk output changed =>
+          cases output with
+          | error err => rfl
+          | ok value =>
+            dsimp only
+            rw [ih changed]
+
 end RainCore

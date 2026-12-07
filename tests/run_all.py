@@ -5950,7 +5950,7 @@ def main() -> int:
         check_v06d_lsp_lock_and_gateway(cache_dir)
         suites = [f"pr4_{s}.py" for s in ("loops", "emitter", "traits", "io", "library", "tooling")]
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr5_*.py"))
-        suites.append("pr7_spawn.py")
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr7_*.py"))
         for suite in suites:
             result = run_cmd([sys.executable, "-B", f"tests/{suite}"],
                              env={"RAIN_CACHE_DIR": str(cache_dir)})

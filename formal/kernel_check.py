@@ -70,6 +70,7 @@ LOCKED_THEOREMS = [
     "RainCore.dir_cap_path_confinement",
     "RainCore.float_boundary_canon_equiv",
     "RainCore.mn_fiber_scope_join_no_dangling_borrow",
+    "RainCore.closure_specialization_preserves_semantics",
 ]
 
 MOD_PFX = r"(?:(?:private|protected|noncomputable|partial|opaque)\s+)*"
@@ -270,6 +271,20 @@ def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
         print("FAIL [TamperTest] proof still accepted a premature fiber join")
         return 1
     print("PASS [TamperTest] proof and definition lock rejected a premature fiber join")
+
+    direct = "| some target => .direct target"
+    if source.count(direct) != 1:
+        print("FAIL [TamperTest] missing or ambiguous callback specialization branch")
+        return 1
+    altered = "| some target => .direct { target with captures := target.captures + 1 }"
+    errors = audit_source(source.replace(direct, altered), baseline)
+    if not any(e.startswith("definition drift on 'def:CallbackRoute.specialize'") for e in errors):
+        print("FAIL [TamperTest] missing definition lock on callback specialization")
+        return 1
+    if not any(e.startswith("lean kernel failed") for e in errors):
+        print("FAIL [TamperTest] proof accepted altered callback captures")
+        return 1
+    print("PASS [TamperTest] proof and definition lock rejected altered callback captures")
 
     tampered_not = source + '\nnotation "spoof_sig" => True\n'
     if not audit_source(tampered_not, baseline):

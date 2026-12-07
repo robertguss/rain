@@ -1,0 +1,108 @@
+module V07bClosureSpec
+
+import std.Sort
+
+value struct SortSample {
+    elapsed_ms: Int,
+    checksum: Int,
+}
+
+fn descending(a: read Int, b: read Int) -> Int {
+    if a > b {
+        return -1
+    }
+    if a < b {
+        return 1
+    }
+    return 0
+}
+
+fn benchmark(count: Int) -> Result(SortSample, Int) with Clock {
+    with var numbers = try list_new(Int, count) {
+        var seed = 123456789
+        for i in 0 .. count {
+            _ = i
+            seed = (seed *% 6364136223846793005) +% 1442695040888963407
+            _ = try list_push(inout numbers, seed)
+        }
+        let mask = 1431655765
+        let started = clock_now_ms()
+        Sort.sort_by(inout numbers, |a, b| {
+            let left = a ^ mask
+            let right = b ^ mask
+            if left < right {
+                return -1
+            }
+            if left > right {
+                return 1
+            }
+            return 0
+        })
+        let elapsed = clock_now_ms() -% started
+        var checksum = 0
+        for n in read numbers {
+            checksum = (checksum *% 1099511628211) ^ n
+        }
+        return ok(SortSample { elapsed_ms: elapsed, checksum: checksum })
+    } close list_free(take numbers)
+}
+
+fn benchmark_count() -> Result(Int, Int) with Env {
+    if args_count() == 1 {
+        return ok(200000)
+    }
+    if args_count() != 2 {
+        return err(1)
+    }
+    let arg = try args_get(1)
+    let count = try slice_parse_int(try bytes_slice(read arg, 0, bytes_len(read arg)))
+    return ok(count)
+}
+
+fn run() -> Result(SortSample, Int) {
+    handle Env with OsEnv {
+        let count = try benchmark_count()
+        handle Clock with OsClock {
+            return benchmark(count)
+        }
+    }
+}
+
+fn main() -> Int {
+    match run() {
+        ok(result) => {
+            print_int(result.elapsed_ms)
+            print_int(result.checksum)
+            return 0
+        }
+        err(code) => {
+            return code
+        }
+    }
+}
+
+test "descending comparators and duplicate search" {
+    with var xs = try list_new(Int, 4) {
+        let needle = 7
+        expect(Sort.is_sorted_by(read xs, descending))
+        expect_eq(Sort.binary_search_by(read xs, read needle, descending), -1)
+        _ = try list_push(inout xs, 1)
+        _ = try list_push(inout xs, 7)
+        _ = try list_push(inout xs, 3)
+        _ = try list_push(inout xs, 7)
+        expect(not Sort.is_sorted_by(read xs, descending))
+        Sort.sort_by(inout xs, descending)
+        var comparisons = 0
+        let sorted = Sort.is_sorted_by(read xs, |a, b| {
+            comparisons +%= 1
+            return descending(read a, read b)
+        })
+        expect(sorted)
+        expect_eq(comparisons, 3)
+        let pos = Sort.binary_search_by(read xs, read needle, descending)
+        expect_eq(try list_get(read xs, pos), 7)
+        let missing = 2
+        expect_eq(Sort.binary_search_by(read xs, read missing, descending), -1)
+    } close list_free(take xs)
+    return ok(())
+}

@@ -17,8 +17,16 @@ typedef struct {
 
 enum {
     RAIN_TRAMP_MAX = 256u,
+    RAIN_CLOSURE_SPEC_MAX = 64u,
     RAIN_LREF_BUF = 512
 };
+
+typedef struct {
+    const FnDef *callee;
+    const Expr *call;
+    uint64_t arguments;
+    uint32_t id;
+} ClosureSpec;
 
 typedef struct {
     const char *name;
@@ -55,11 +63,26 @@ typedef struct {
     uint32_t spawn_seq;
     uint32_t scope_id;
     uint32_t closure_seq;
+    ClosureSpec closure_specs[RAIN_CLOSURE_SPEC_MAX];
+    uint32_t closure_spec_count;
+    const ClosureSpec *closure_spec;
     const char *src_path;
     bool emit_lines;
     CleanupTramp tramps[RAIN_TRAMP_MAX];
     uint32_t tramp_count;
 } Emitter;
+
+static const ClosureSpec *find_closure_spec(const Emitter *em, const Expr *e) {
+    for (uint32_t i = 0u; i < em->closure_spec_count; i++) {
+        if (em->closure_specs[i].call == e) { return &em->closure_specs[i]; }
+    }
+    return NULL;
+}
+
+static bool closure_spec_has(const ClosureSpec *spec, uint32_t index) {
+    assert(index < RAIN_ARG_COUNT_MAX);
+    return spec != NULL && ((spec->arguments >> index) & UINT64_C(1)) != 0u;
+}
 
 static void emit_line_directive(Emitter *em, uint32_t line) {
     if (!em->emit_lines || em->src_path == NULL || line == 0u) {
@@ -764,6 +787,31 @@ static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
            strcmp(callee, "env_get") == 0 || strcmp(callee, "stdio_write") == 0;
 }
 
+static bool emit_closure_call_head(Emitter *em, const Expr *e, const char *ct,
+                                    const char *out_var) {
+    const LocalBinding *b = resolve_local(em, e->u.call.callee);
+    const ClosureSpec *spec = em->closure_spec;
+    uint32_t index = (uint32_t)(b - em->locals);
+    if (spec != NULL && index < spec->callee->param_count && closure_spec_has(spec, index)) {
+        const Expr *target = spec->call->u.call.args[index].expr;
+        if (target->kind == EX_FN_REF) {
+            char sym[160];
+            c_fn_symbol(em->prog, target->u.fn_ref.mod_name, target->u.fn_ref.fn_name, sym);
+            fprintf(em->out, "    %s %s = %s(", ct, out_var, sym);
+            return false;
+        }
+        assert(target->kind == EX_CLOSURE);
+        fprintf(em->out, "    %s %s = rain_clos_%u(_rk_closure_env_%u",
+                ct, out_var, target->u.closure->emit_id, index);
+        return true;
+    }
+    char cref[128];
+    if (b->is_ptr) { snprintf(cref, sizeof(cref), "(*%s)", b->ident); }
+    else { snprintf(cref, sizeof(cref), "%s", b->ident); }
+    fprintf(em->out, "    %s %s = (%s).fn((%s).ctx", ct, out_var, cref, cref);
+    return true;
+}
+
 static bool emit_call_closure(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     if (!e->u.call.is_closure_call) { return false; }
     assert(e->u.call.closure_type != NULL);
@@ -785,17 +833,15 @@ static bool emit_call_closure(Emitter *em, const Expr *e, const char *ct, const 
         const Expr *arg = e->u.call.args[i - 1u].expr;
         transfer_operand(em, guards[i - 1u], arg->resolved_type, avars[i - 1u]);
     }
-    const LocalBinding *b = resolve_local(em, e->u.call.callee);
-    char cref[128];
-    if (b->is_ptr) { snprintf(cref, sizeof(cref), "(*%s)", b->ident); }
-    else { snprintf(cref, sizeof(cref), "%s", b->ident); }
-    fprintf(o, "    %s %s = (%s).fn((%s).ctx", ct, out_var, cref, cref);
+    bool has_env = emit_closure_call_head(em, e, ct, out_var);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
-        fprintf(o, ", %s", avars[i]);
+        fprintf(o, "%s%s", has_env || i > 0u ? ", " : "", avars[i]);
     }
     fprintf(o, ");\n");
     return true;
 }
+
+static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN_LREF_BUF]);
 
 static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     if (emit_call_closure(em, e, ct, out_var) ||
@@ -810,13 +856,18 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
     assert(e->u.call.arg_count <= RAIN_ARG_COUNT_MAX);
     char avars[RAIN_ARG_COUNT_MAX][RAIN_LREF_BUF];
     uint32_t guards[RAIN_ARG_COUNT_MAX] = {0};
-    const FnDef *fn = find_fn_def(em->prog, e->u.call.callee_mod, e->u.call.callee);
+    const ClosureSpec *spec = find_closure_spec(em, e);
+    const FnDef *fn = spec != NULL ? spec->callee :
+                      find_fn_def(em->prog, e->u.call.callee_mod, e->u.call.callee);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         const CallArg *ca = &e->u.call.args[i];
         bool needs_ptr = (fn != NULL && (fn->params[i].mode == MODE_INOUT ||
                                          fn->params[i].mode == MODE_READ)) ||
                          (fn == NULL && builtin_arg_needs_ptr(e->u.call.callee, i));
-        if (needs_ptr) {
+        if (closure_spec_has(spec, i)) {
+            const ClosureData *cd = ca->expr->kind == EX_CLOSURE ? ca->expr->u.closure : NULL;
+            emit_capture_frame(em, cd, avars[i]);
+        } else if (needs_ptr) {
             emit_var_or_addr(em, ca->expr, avars[i]);
         } else {
             guards[i] = stage_operand(em, ca->expr, i + 1u < e->u.call.arg_count, avars[i]);
@@ -828,7 +879,9 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
     }
     char sym[160];
     bool is_ffi = (fn != NULL && is_c_ffi_fn(em->prog, fn));
-    if (is_ffi) {
+    if (spec != NULL) {
+        snprintf(sym, sizeof(sym), "rain_closure__clos_%u", spec->id);
+    } else if (is_ffi) {
         strncpy(sym, fn->name, sizeof(sym) - 1u);
         sym[sizeof(sym) - 1u] = '\0';
     } else if (fn != NULL) {
@@ -1212,24 +1265,30 @@ static void emit_expr_unary(Emitter *em, const Expr *e, const char *out_var) {
     } else { fprintf(o, "    int64_t %s = rain_neg_trap(%s);\n", out_var, ov); }
 }
 
-static void emit_expr_closure(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN_LREF_BUF]) {
+    if (cd == NULL || cd->capture_count == 0u) {
+        strcpy(env, "NULL");
+        return;
+    }
     FILE *o = em->out;
+    uint32_t cid = ++em->tmp_id;
+    fprintf(o, "    RainClosCtx_%u _cctx_%u = {", cd->emit_id, cid);
+    for (uint32_t i = 0u; i < cd->capture_count; i++) {
+        const LocalBinding *b = resolve_local(em, cd->captures[i].name);
+        fprintf(o, "%s .c_%u = %s%s", i == 0u ? "" : ",", i,
+                b->is_ptr ? "" : "&", b->ident);
+    }
+    fprintf(o, " };\n");
+    snprintf(env, RAIN_LREF_BUF, "&_cctx_%u", cid);
+}
+
+static void emit_expr_closure(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     const ClosureData *cd = e->u.closure;
     assert(cd != NULL);
-    if (cd->capture_count > 0u) {
-        uint32_t cid = ++em->tmp_id;
-        fprintf(o, "    RainClosCtx_%u _cctx_%u = {", cd->emit_id, cid);
-        for (uint32_t i = 0u; i < cd->capture_count; i++) {
-            const LocalBinding *b = resolve_local(em, cd->captures[i].name);
-            fprintf(o, "%s .c_%u = %s%s", i == 0u ? "" : ",", i,
-                    b->is_ptr ? "" : "&", b->ident);
-        }
-        fprintf(o, " };\n    %s %s = { .fn = rain_clos_%u, .ctx = &_cctx_%u };\n",
-                ct, out_var, cd->emit_id, cid);
-    } else {
-        fprintf(o, "    %s %s = { .fn = rain_clos_%u, .ctx = NULL };\n",
-                ct, out_var, cd->emit_id);
-    }
+    char env[RAIN_LREF_BUF];
+    emit_capture_frame(em, cd, env);
+    fprintf(em->out, "    %s %s = { .fn = rain_clos_%u, .ctx = %s };\n",
+            ct, out_var, cd->emit_id, env);
 }
 
 static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MAX]) {
@@ -2237,12 +2296,13 @@ static void emit_ffi_sig(FILE *o, const FnDef *fn) {
     fprintf(o, ")");
 }
 
-static void emit_fn_sig(FILE *o, const Program *prog, const FnDef *fn) {
+static void emit_fn_sig(FILE *o, const Program *prog, const FnDef *fn, const ClosureSpec *spec) {
     assert(fn != NULL);
     char rct[128];
     char sym[160];
     c_type_name(fn->ret_type, rct);
-    c_fn_symbol(prog, fn->origin_module, fn->name, sym);
+    if (spec == NULL) { c_fn_symbol(prog, fn->origin_module, fn->name, sym); }
+    else { snprintf(sym, sizeof(sym), "rain_closure__clos_%u", spec->id); }
     fprintf(o, "%s %s(", rct, sym);
     if (fn->param_count == 0u) {
         fprintf(o, "void");
@@ -2253,7 +2313,9 @@ static void emit_fn_sig(FILE *o, const Program *prog, const FnDef *fn) {
             c_type_name(fn->params[p].type_ref, pct);
             c_safe_ident(fn->params[p].name, pn);
             const char *sep = (p == 0u) ? "" : ", ";
-            if (fn->params[p].mode == MODE_READ) {
+            if (closure_spec_has(spec, p)) {
+                fprintf(o, "%svoid *_rk_closure_env_%u", sep, p);
+            } else if (fn->params[p].mode == MODE_READ) {
                 fprintf(o, "%sconst %s *%s", sep, pct, pn);
             } else if (fn->params[p].mode == MODE_INOUT) {
                 fprintf(o, "%s%s *%s", sep, pct, pn);
@@ -2734,7 +2796,7 @@ static void emit_closure_ctx_and_sig(FILE *o, const ClosureData *cd, uint32_t id
     }
     char rct[128];
     c_type_name(cd->resolved_ret, rct);
-    fprintf(o, "static %s rain_clos_%u(void *_raw_ctx", rct, id);
+    fprintf(o, "static inline %s rain_clos_%u(void *_raw_ctx", rct, id);
     for (uint32_t p = 0u; p < cd->param_count; p++) {
         char pct[128];
         char pn[96];
@@ -2814,7 +2876,7 @@ static void emit_one_fn_ref_wrap(Emitter *em, Expr *e) {
     c_type_name(sig->ret_type, rct);
     c_fn_symbol(em->prog, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name, sym);
     FILE *o = em->out;
-    fprintf(o, "static %s rain_fnwrap_%u(void *_raw_ctx", rct, id);
+    fprintf(o, "static inline %s rain_fnwrap_%u(void *_raw_ctx", rct, id);
     for (uint32_t p = 0u; p < sig->param_count; p++) {
         char pct[128];
         c_type_name(sig->param_types[p], pct);
@@ -2827,6 +2889,38 @@ static void emit_one_fn_ref_wrap(Emitter *em, Expr *e) {
         fprintf(o, "%s_a%u", p == 0u ? "" : ", ", p);
     }
     fprintf(o, ");\n}\n\n");
+}
+
+static void register_closure_spec(Emitter *em, const Expr *call) {
+    if (call->u.call.is_closure_call || em->closure_spec_count == RAIN_CLOSURE_SPEC_MAX) {
+        return;
+    }
+    assert(call->u.call.arg_count <= RAIN_ARG_COUNT_MAX);
+    uint64_t arguments = 0u;
+    for (uint32_t i = 0u; i < call->u.call.arg_count; i++) {
+        ExprKind kind = call->u.call.args[i].expr->kind;
+        if (kind == EX_CLOSURE || kind == EX_FN_REF) { arguments |= UINT64_C(1) << i; }
+    }
+    if (arguments == 0u || find_closure_spec(em, call) != NULL) { return; }
+    const FnDef *fn = find_fn_def(em->prog, call->u.call.callee_mod, call->u.call.callee);
+    if (fn == NULL || fn->is_extern || fn->is_derived ||
+        fn->param_count != call->u.call.arg_count) { return; }
+    if (fn->gen_base[0] == '\0' && strcmp(fn->origin_module, em->prog->module_name) != 0) {
+        return;
+    }
+    for (uint32_t i = 0u; i < fn->param_count; i++) {
+        const ParamDef *param = &fn->params[i];
+        if (param->mode == MODE_INOUT || !type_is_fn(param->type_ref)) {
+            arguments &= ~(UINT64_C(1) << i);
+        }
+    }
+    if (arguments == 0u) { return; }
+    uint32_t id = em->closure_spec_count++;
+    ClosureSpec *spec = &em->closure_specs[id];
+    *spec = (ClosureSpec){.callee = fn, .call = call, .arguments = arguments, .id = id};
+    fprintf(em->out, "static inline ");
+    emit_fn_sig(em->out, em->prog, fn, spec);
+    fprintf(em->out, ";\n\n");
 }
 
 static void emit_closure_helpers_expr(Emitter *em, Expr *e) {
@@ -2851,6 +2945,7 @@ static void emit_closure_helpers_expr(Emitter *em, Expr *e) {
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             emit_closure_helpers_expr(em, e->u.call.args[i].expr);
         }
+        register_closure_spec(em, e);
     } else if (e->kind == EX_STRUCT_LIT) {
         for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
             emit_closure_helpers_expr(em, e->u.slit.inits[i].value);
@@ -2941,6 +3036,20 @@ static void emit_all_closure_helpers(Emitter *em, const Program *prog, EmitMode 
     }
 }
 
+static void emit_specialized_param(Emitter *em, const ParamDef *param,
+                                   const char *name, uint32_t index) {
+    const Expr *target = em->closure_spec->call->u.call.args[index].expr;
+    const char *helper = target->kind == EX_CLOSURE ? "rain_clos_" : "rain_fnwrap_";
+    uint32_t id = target->kind == EX_CLOSURE ? target->u.closure->emit_id :
+                                               target->u.fn_ref.emit_id;
+    char ct[128];
+    c_type_name(param->type_ref, ct);
+    bool read = param->mode == MODE_READ;
+    fprintf(em->out, "    %s%s %s%s = %s(%s){ .fn = %s%u, .ctx = _rk_closure_env_%u };\n",
+            read ? "const " : "", ct, read ? "*" : "", name, read ? "&" : "",
+            ct, helper, id, index);
+}
+
 static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
     assert(em != NULL);
     assert(fn != NULL);
@@ -2950,8 +3059,9 @@ static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
     assert(em->local_count == 0u);
     bool exported = fn->is_pub && fn->gen_base[0] == '\0' && strcmp(fn->name, "main") != 0;
     if (!fn->is_derived) { emit_line_directive(em, fn->line); }
-    fprintf(o, "%s", exported ? "" : "static ");
-    emit_fn_sig(o, em->prog, fn);
+    const ClosureSpec *spec = em->closure_spec;
+    fprintf(o, "%s", spec != NULL ? "static inline " : exported ? "" : "static ");
+    emit_fn_sig(o, em->prog, fn, spec);
     fprintf(o, " {\n");
     if (fn->is_derived) {
         for (uint32_t p = 0u; p < fn->param_count; p++) {
@@ -2966,6 +3076,7 @@ static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
         char pn[96];
         ParamMode mode = fn->params[p].mode;
         bind_local(em, fn->params[p].name, mode == MODE_READ || mode == MODE_INOUT, pn);
+        if (closure_spec_has(spec, p)) { emit_specialized_param(em, &fn->params[p], pn, p); }
         fprintf(o, "    (void)%s;\n", pn);
         if (fn->params[p].mode == MODE_TAKE) {
             push_drop_managed(em, pn, fn->params[p].type_ref);
@@ -2982,6 +3093,19 @@ static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
     fprintf(o, "}\n\n");
 }
 
+static void emit_specializations(Emitter *em) {
+    const char *src_path = em->src_path;
+    for (uint32_t i = 0u; i < em->closure_spec_count; i++) {
+        const ClosureSpec *spec = &em->closure_specs[i];
+        const FnDef *fn = spec->callee;
+        em->src_path = fn->debug_path != NULL ? fn->debug_path : src_path;
+        em->closure_spec = spec;
+        emit_user_fn_def(em, fn);
+    }
+    em->src_path = src_path;
+    em->closure_spec = NULL;
+}
+
 static void emit_prototypes(FILE *o, const Program *prog) {
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         const FnDef *fn = &prog->fns[i];
@@ -2990,7 +3114,7 @@ static void emit_prototypes(FILE *o, const Program *prog) {
                            strcmp(fn->origin_module, prog->module_name) != 0;
         if (is_imported) {
             fprintf(o, "extern ");
-            emit_fn_sig(o, prog, fn);
+            emit_fn_sig(o, prog, fn, NULL);
             fprintf(o, ";\n");
         } else if (is_c_ffi_fn(prog, fn)) {
             fprintf(o, "extern ");
@@ -2999,7 +3123,7 @@ static void emit_prototypes(FILE *o, const Program *prog) {
         } else if (!fn->is_extern) {
             bool exported = fn->is_pub && fn->gen_base[0] == '\0' && strcmp(fn->name, "main") != 0;
             fprintf(o, "%s", exported ? "" : "static ");
-            emit_fn_sig(o, prog, fn);
+            emit_fn_sig(o, prog, fn, NULL);
             fprintf(o, ";\n");
         }
     }
@@ -3035,6 +3159,7 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
     emit_all_cleanup_trampolines(&em, prog, mode);
     emit_all_closure_helpers(&em, prog, mode);
     emit_all_spawn_helpers(&em, prog, mode);
+    emit_specializations(&em);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         if (!prog->fns[i].is_extern && prog->fns[i].type_param_count == 0u) {
             const FnDef *fn = &prog->fns[i];
