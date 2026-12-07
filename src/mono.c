@@ -811,6 +811,41 @@ static TypeRef *infer_wire_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *a
     return NULL;
 }
 
+static TypeRef *infer_io_handle_mono(MonoCtx *ctx, const char *c, TypeRef *t_int) {
+    if (strcmp(c, "tcp_listen") == 0) {
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, "TcpListener", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "tcp_accept") == 0 || strcmp(c, "tcp_connect_local") == 0) {
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, "TcpStream", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "file_open") == 0) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "File", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "file_read_chunk") == 0 || strcmp(c, "file_write_chunk") == 0 ||
+        strcmp(c, "file_seek") == 0 || strcmp(c, "file_size") == 0 ||
+        strcmp(c, "udp_send_to") == 0) {
+        return type_make(ctx->arena, "Result", t_int, t_int);
+    }
+    if (strcmp(c, "file_sync_fd") == 0 || strcmp(c, "udp_set_timeout") == 0) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "file_close") == 0 || strcmp(c, "udp_close") == 0) {
+        return type_make(ctx->arena, "Unit", NULL, NULL);
+    }
+    if (strcmp(c, "udp_bind") == 0) {
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, "UdpSocket", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "udp_local_port") == 0) { return t_int; }
+    if (strcmp(c, "udp_recv_from_buf") == 0) {
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, "UdpPacket", NULL, NULL), t_int);
+    }
+    return NULL;
+}
+
 static TypeRef *infer_sys_or_math_mono(MonoCtx *ctx, const char *c, TypeRef *t_int) {
     assert(ctx != NULL);
     assert(c != NULL);
@@ -858,15 +893,7 @@ static TypeRef *infer_sys_or_math_mono(MonoCtx *ctx, const char *c, TypeRef *t_i
                                 type_make(ctx->arena, "static", NULL, NULL), NULL);
         return type_make(ctx->arena, "Result", sl, t_int);
     }
-    if (strcmp(c, "tcp_listen") == 0) {
-        return type_make(ctx->arena, "Result",
-                         type_make(ctx->arena, "TcpListener", NULL, NULL), t_int);
-    }
-    if (strcmp(c, "tcp_accept") == 0 || strcmp(c, "tcp_connect_local") == 0) {
-        return type_make(ctx->arena, "Result",
-                         type_make(ctx->arena, "TcpStream", NULL, NULL), t_int);
-    }
-    return NULL;
+    return infer_io_handle_mono(ctx, c, t_int);
 }
 
 static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) {

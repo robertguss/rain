@@ -425,6 +425,8 @@ def build_module_obj(
         c_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.c"
         o_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.o"
         cmd = [str(rainc), "emit-c", "--mode", mode]
+        if not release:
+            cmd.append("--emit-lines")
         if forbid_comments:
             cmd.append("--forbid-comments")
         for ipath, _ in dep_ifaces:
@@ -440,9 +442,9 @@ def build_module_obj(
             ["-flto=thin"]
             if release
             else (
-                ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+                ["-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
                 if sanitize
-                else []
+                else ["-g"]
             )
         )
         if sim:

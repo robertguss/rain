@@ -461,18 +461,22 @@ void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t s
                  "place defer directly in the block that owns the variable");
         return;
     }
-    bool missing_net = false;
+    uint32_t missing_eff = 0u;
     bool is_builtin = match_builtin_with_closer(st->u.defer_st.close_mod,
                                                 st->u.defer_st.close_fn,
-                                                bind->type_ref, effs, &missing_net);
-    if (is_builtin && missing_net) {
-        diag_add(ck->dl, "R501", st->line, st->col, "defer close fn requires 'Net' effect",
-                 "add 'with Net' or wrap in 'handle Net with ...'");
+                                                bind->type_ref, effs, &missing_eff);
+    if (is_builtin && missing_eff != 0u) {
+        diag_add(ck->dl, "R501", st->line, st->col,
+                 missing_eff == EFF_FILES ? "defer close fn requires 'Files' effect"
+                                          : "defer close fn requires 'Net' effect",
+                 "add required effect or wrap in 'handle ... with ...'");
     } else if (is_builtin && ck->when_depth > 0u &&
                (strcmp(st->u.defer_st.close_fn, "tcp_close_listener") == 0 ||
-                strcmp(st->u.defer_st.close_fn, "tcp_close_stream") == 0)) {
-        diag_add(ck->dl, "R606", st->line, st->col, "cannot defer TCP close inside 'when'",
-                 "manage TCP sockets outside 'when' blocks");
+                strcmp(st->u.defer_st.close_fn, "tcp_close_stream") == 0 ||
+                strcmp(st->u.defer_st.close_fn, "udp_close") == 0 ||
+                strcmp(st->u.defer_st.close_fn, "file_close") == 0)) {
+        diag_add(ck->dl, "R606", st->line, st->col, "cannot defer I/O close inside 'when'",
+                 "manage socket/file handles outside 'when' blocks");
     } else if (!is_builtin) {
         check_user_closer(ck, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
                           bind->type_ref, effs, st->line, st->col);
@@ -685,22 +689,25 @@ static void check_cown_closer(Checker *ck, const Stmt *st, const TypeRef *pt, ui
                  "pass 'take <cown_name>' to the close function");
         return;
     }
-    bool missing_net = false;
+    uint32_t missing_eff = 0u;
     bool builtin_ok = match_builtin_with_closer(
-        st->u.with_cown_st.close_mod, st->u.with_cown_st.close_fn, pt, effs, &missing_net);
-    if (builtin_ok && missing_net) {
+        st->u.with_cown_st.close_mod, st->u.with_cown_st.close_fn, pt, effs, &missing_eff);
+    if (builtin_ok && missing_eff != 0u) {
         diag_add(ck->dl, "R501", st->line, st->col,
-                 "with cown close requires unhandled 'Net' effect",
-                 "add 'with Net' or wrap in 'handle Net with ...'");
+                 missing_eff == EFF_FILES ? "with cown close requires unhandled 'Files' effect"
+                                          : "with cown close requires unhandled 'Net' effect",
+                 "add required effect or wrap in 'handle ... with ...'");
         return;
     }
     if (builtin_ok) {
         if (ck->when_depth > 0u &&
             (strcmp(st->u.with_cown_st.close_fn, "tcp_close_listener") == 0 ||
-             strcmp(st->u.with_cown_st.close_fn, "tcp_close_stream") == 0)) {
+             strcmp(st->u.with_cown_st.close_fn, "tcp_close_stream") == 0 ||
+             strcmp(st->u.with_cown_st.close_fn, "udp_close") == 0 ||
+             strcmp(st->u.with_cown_st.close_fn, "file_close") == 0)) {
             diag_add(ck->dl, "R606", st->line, st->col,
-                     "cannot close TCP socket in with cown inside 'when'",
-                     "manage TCP sockets outside 'when' blocks");
+                     "cannot close I/O handle in with cown inside 'when'",
+                     "manage socket/file handles outside 'when' blocks");
         }
         return;
     }

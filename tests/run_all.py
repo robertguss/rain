@@ -197,6 +197,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/workloads/resp_db.rain", ["1111"]),
         ("examples/v05a_sso_for.rain", ["9693", "99", "879"]),
         ("examples/v05b_float_derive.rain", ["3.1415926535897931"]),
+        ("examples/v05c_io_std.rain", ["29", "13", "47"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for rel, want in expected:
@@ -4652,6 +4653,272 @@ def check_v05b_float_and_derive(cache_dir: pathlib.Path) -> None:
     )
 
 
+def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    for mod in ("std/utf8.rain", "std/crypto.rain", "std/json.rain", "std/sort.rain"):
+        tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", mod], env=env)
+        if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+            raise AssertionError(f"v05c std test failed for {mod}: {tr.stdout} {tr.stderr}")
+
+    tr = run_cmd(
+        [sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v05c_io_std.rain"],
+        env=env,
+    )
+    if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+        raise AssertionError(f"v05c inline test failed: {tr.stdout} {tr.stderr}")
+
+    sr = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--faults",
+            "net,files,clock,oom,sched,crash",
+            "--rate",
+            "20",
+            "--seeds",
+            "50",
+            "--jobs",
+            "4",
+            "--json",
+            "examples/v05c_io_std.rain",
+        ],
+        env=env,
+    )
+    if sr.returncode != 0:
+        raise AssertionError(f"v05c VOPR sim failed: {sr.stdout} {sr.stderr}")
+    srep = json.loads(sr.stdout)
+    if not srep.get("ok") or srep.get("passed") != 50 or srep.get("faults_injected", 0) <= 0:
+        raise AssertionError(f"v05c VOPR sim report unexpected: {srep}")
+
+    with tempfile.TemporaryDirectory(prefix="rain-v05c-") as td_s:
+        td = pathlib.Path(td_s)
+        crash_p = td / "file_crash.rain"
+        crash_p.write_text(
+            "fn run_crash() -> Result(Int, Int) with Files {\n"
+            "    let p = \"/tmp/rain_v05c_vfs_dur.log\"\n"
+            "    with var f = try file_open(read p, 1) {\n"
+            "        with var b = try buf_new(32) {\n"
+            "            try buf_append_bytes(inout b, \"SYNCED!!\")\n"
+            "            _ = try file_write_chunk(read f, read b)\n"
+            "            try file_sync_fd(read f)\n"
+            "            buf_clear(inout b)\n"
+            "            try buf_append_bytes(inout b, \"UNSYNCED_TAIL\")\n"
+            "            _ = try file_write_chunk(read f, read b)\n"
+            "        } close buf_free(take b)\n"
+            "    } close file_close(take f)\n"
+            "    sim_crash_recover()\n"
+            "    with var rf = try file_open(read p, 0) {\n"
+            "        let sz = try file_size(read rf)\n"
+            "        return ok(sz)\n"
+            "    } close file_close(take rf)\n"
+            "}\n"
+            "test \"stream file crash\" {\n"
+            "    handle Files with OsFiles {\n"
+            "        let sz = try run_crash()\n"
+            "        expect(sz >= 8 and sz < 21)\n"
+            "    }\n"
+            "    return ok(())\n"
+            "}\n"
+        )
+        cr = run_cmd(
+            [
+                sys.executable,
+                str(RAIN_CLI),
+                "sim",
+                "--faults",
+                "crash",
+                "--rate",
+                "50",
+                "--seeds",
+                "20",
+                "--json",
+                str(crash_p),
+            ],
+            env=env,
+        )
+        if cr.returncode != 0 or not json.loads(cr.stdout).get("ok"):
+            raise AssertionError(f"v05c streaming file crash sim failed: {cr.stdout} {cr.stderr}")
+
+        udp_to = td / "udp_timeout.rain"
+        udp_to.write_text(
+            "fn run_to() -> Result(Int, Int) with Net {\n"
+            "    with var u = try udp_bind(0) {\n"
+            "        try udp_set_timeout(read u, 50)\n"
+            "        with var rx = try buf_new(32) {\n"
+            "            match udp_recv_from_buf(read u, inout rx, 32) {\n"
+            "                ok(_) => { return err(99) }\n"
+            "                err(c) => { return ok(c) }\n"
+            "            }\n"
+            "        } close buf_free(take rx)\n"
+            "    } close udp_close(take u)\n"
+            "}\n"
+            "test \"udp timeout\" {\n"
+            "    handle Net with IoUring {\n"
+            "        let code = try run_to()\n"
+            "        expect_eq(code, 12)\n"
+            "    }\n"
+            "    return ok(())\n"
+            "}\n"
+        )
+        ur = run_cmd(
+            [
+                sys.executable,
+                str(RAIN_CLI),
+                "sim",
+                "--faults",
+                "clock",
+                "--rate",
+                "0",
+                "--seeds",
+                "5",
+                "--json",
+                str(udp_to),
+            ],
+            env=env,
+        )
+        if ur.returncode != 0 or not json.loads(ur.stdout).get("ok"):
+            raise AssertionError(f"v05c UDP virtual-clock timeout failed: {ur.stdout} {ur.stderr}")
+
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+        import rain as rain_tool
+        rainc_bin = rain_tool.ensure_rainc(cache_dir, sanitize=False)
+        line_src = td / "line_probe.rain"
+        line_src.write_text(
+            "fn helper(x: Int) -> Int {\n"
+            "    return x +% 1\n"
+            "}\n"
+            "fn main() -> Int {\n"
+            "    return helper(41)\n"
+            "}\n"
+        )
+        c_file = td / "line_probe.c"
+        o_file = td / "line_probe.o"
+        ec = run_cmd(
+            [str(rainc_bin), "emit-c", "--mode", "bin", "--emit-lines", str(line_src), "-o", str(c_file)],
+            env=env,
+        )
+        if ec.returncode != 0 or '#line 2 "' not in c_file.read_text():
+            raise AssertionError(f"v05c #line emission failed: {ec.stderr}")
+        cc_r = run_cmd(
+            [rain_tool.find_cc(), "-std=c17", "-g", "-O0", "-c", str(c_file), "-o", str(o_file)],
+            env=env,
+        )
+        if cc_r.returncode != 0:
+            raise AssertionError(f"v05c DWARF compile failed: {cc_r.stderr}")
+        if sys.platform == "darwin" and shutil.which("dwarfdump"):
+            dw = run_cmd(["dwarfdump", "-l", str(o_file)])
+            if dw.returncode != 0 or "line_probe.rain" not in dw.stdout:
+                raise AssertionError(f"v05c DWARF line table missing .rain source: {dw.stdout[:400]}")
+        elif shutil.which("readelf"):
+            dw = run_cmd(["readelf", "--debug-dump=decodedline", str(o_file)])
+            if dw.returncode != 0 or "line_probe.rain" not in dw.stdout:
+                raise AssertionError(f"v05c ELF DWARF line table missing .rain source: {dw.stdout[:400]}")
+
+        neg_cases = [
+            (
+                "file_unclosed_linear",
+                "fn bad() -> Result(Int, Int) with Files {\n"
+                "    let p = \"/tmp/x\"\n"
+                "    let f = try file_open(read p, 0)\n"
+                "    return ok(0)\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R201",
+            ),
+            (
+                "udp_unclosed_linear",
+                "fn bad() -> Result(Int, Int) with Net {\n"
+                "    let u = try udp_bind(0)\n"
+                "    return ok(0)\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R201",
+            ),
+            (
+                "file_missing_effect",
+                "fn bad() -> Result(Int, Int) {\n"
+                "    let p = \"/tmp/x\"\n"
+                "    with var f = try file_open(read p, 0) {\n"
+                "        return ok(0)\n"
+                "    } close file_close(take f)\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R501",
+            ),
+            (
+                "udp_missing_effect",
+                "fn bad() -> Result(Int, Int) {\n"
+                "    with var u = try udp_bind(0) {\n"
+                "        return ok(0)\n"
+                "    } close udp_close(take u)\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R501",
+            ),
+            (
+                "file_in_when_rejected",
+                "fn bad() -> Int with Files {\n"
+                "    with cown c = 1 {\n"
+                "        when (c) {\n"
+                "            let p = \"/tmp/x\"\n"
+                "            match file_open(read p, 0) {\n"
+                "                ok(f) => { file_close(take f) }\n"
+                "                err(_) => {}\n"
+                "            }\n"
+                "        }\n"
+                "    }\n"
+                "    return 0\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R606",
+            ),
+            (
+                "udp_in_when_rejected",
+                "fn bad() -> Int with Net {\n"
+                "    with cown c = 1 {\n"
+                "        when (c) {\n"
+                "            match udp_bind(0) {\n"
+                "                ok(u) => { udp_close(take u) }\n"
+                "                err(_) => {}\n"
+                "            }\n"
+                "        }\n"
+                "    }\n"
+                "    return 0\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R606",
+            ),
+            (
+                "file_close_missing_effect",
+                "fn bad(f: take File) -> Unit {\n"
+                "    file_close(take f)\n"
+                "}\nfn main() -> Int { return 0 }\n",
+                "R501",
+            ),
+            (
+                "udp_packet_bad_field",
+                "fn bad(p: UdpPacket) -> Int { return p.bogus }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R305",
+            ),
+        ]
+        for cname, src, want_code in neg_cases:
+            p = td / f"{cname}.rain"
+            p.write_text(src)
+            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            if r.returncode == 0 or want_code not in r.stdout:
+                raise AssertionError(
+                    f"v05c negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
+                )
+
+    ci_yml = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+    if not ci_yml.is_file():
+        raise AssertionError("missing .github/workflows/ci.yml")
+    ci_txt = ci_yml.read_text()
+    if "ubuntu-latest" not in ci_txt or "macos-latest" not in ci_txt or "tests/run_all.py" not in ci_txt:
+        raise AssertionError("ci.yml missing ubuntu-latest/macos-latest matrix or tests/run_all.py")
+    print(
+        f"PASS [v0.5c File/UdpSocket + std/{{utf8,crypto,json,sort}} + #line DWARF + CI] "
+        f"4 std suites, 50/50 VOPR ({srep['faults_injected']} faults, 0 leaks), "
+        f"stream crash + UDP timeout, DWARF .rain lines, {len(neg_cases)} negative gates"
+    )
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -4688,6 +4955,7 @@ def main() -> int:
         check_v04_adversarial_regressions(cache_dir)
         check_v05a_sso_and_for(cache_dir)
         check_v05b_float_and_derive(cache_dir)
+        check_v05c_io_std_and_dwarf(cache_dir)
         check_deterministic_sim(cache_dir)
         check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)

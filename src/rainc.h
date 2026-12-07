@@ -826,7 +826,8 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl);
 ParamMode builtin_param_mode(const char *c, uint32_t idx);
 void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl);
 bool emit_iface(const Program *prog, const char *out_path, DiagList *dl);
-bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl);
+bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
+              const char *src_path, bool emit_lines, DiagList *dl);
 void c_mangle_name(const TypeRef *ty, char buf[128]);
 void c_map_mangle_suffix(const TypeRef *kt, const TypeRef *vt, char buf[128]);
 void c_type_name(const TypeRef *ty, char buf[128]);

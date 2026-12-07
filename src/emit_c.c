@@ -47,9 +47,25 @@ typedef struct {
     uint32_t loop_ids[RAIN_AST_DEPTH_MAX];
     uint32_t loop_depth;
     uint32_t spawn_seq;
+    const char *src_path;
+    bool emit_lines;
+    uint32_t last_emitted_line;
     CleanupTramp tramps[RAIN_TRAMP_MAX];
     uint32_t tramp_count;
 } Emitter;
+
+static void emit_line_directive(Emitter *em, uint32_t line) {
+    if (!em->emit_lines || em->src_path == NULL || line == 0u || line == em->last_emitted_line) {
+        return;
+    }
+    em->last_emitted_line = line;
+    fprintf(em->out, "#line %u \"", line);
+    for (const char *p = em->src_path; *p != '\0'; p++) {
+        if (*p == '\\' || *p == '"') { fputc('\\', em->out); }
+        fputc(*p, em->out);
+    }
+    fprintf(em->out, "\"\n");
+}
 
 static bool is_ptr_var(const Emitter *em, const char *name) {
     assert(em != NULL);
@@ -615,9 +631,14 @@ static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
     if (strncmp(callee, "__trait_", 8) == 0) {
         return true;
     }
+    if (strcmp(callee, "udp_send_to") == 0) {
+        return index == 0u || index == 2u;
+    }
     if (strcmp(callee, "file_write") == 0 || strcmp(callee, "env_mock_set") == 0 ||
         strcmp(callee, "buf_append_bytes") == 0 || strcmp(callee, "file_write_buf") == 0 ||
         strcmp(callee, "file_append_buf") == 0 || strcmp(callee, "file_rename") == 0 ||
+        strcmp(callee, "file_read_chunk") == 0 || strcmp(callee, "file_write_chunk") == 0 ||
+        strcmp(callee, "udp_recv_from_buf") == 0 ||
         strcmp(callee, "bytes_eq") == 0 || strcmp(callee, "bytes_append") == 0 ||
         strcmp(callee, "tcp_send") == 0 || strcmp(callee, "tcp_send_buf") == 0 ||
         strcmp(callee, "tcp_recv_buf") == 0) {
@@ -635,7 +656,10 @@ static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
            strcmp(callee, "buf_push_byte") == 0 || strcmp(callee, "buf_append_slice") == 0 ||
            strcmp(callee, "buf_append_int") == 0 || strcmp(callee, "buf_append_float") == 0 ||
            strcmp(callee, "buf_slice") == 0 ||
-           strcmp(callee, "file_read_buf") == 0 || strcmp(callee, "tcp_local_port") == 0 ||
+           strcmp(callee, "file_read_buf") == 0 || strcmp(callee, "file_open") == 0 ||
+           strcmp(callee, "file_seek") == 0 || strcmp(callee, "file_size") == 0 ||
+           strcmp(callee, "file_sync_fd") == 0 || strcmp(callee, "udp_local_port") == 0 ||
+           strcmp(callee, "udp_set_timeout") == 0 || strcmp(callee, "tcp_local_port") == 0 ||
            strcmp(callee, "tcp_accept") == 0 || strcmp(callee, "tcp_recv") == 0 ||
            strcmp(callee, "tcp_set_timeout") == 0 ||
            strcmp(callee, "net_loopback_roundtrip") == 0 ||
@@ -1369,7 +1393,8 @@ static void resolve_closer_sym(const Program *prog, const char *cmod, const char
             return;
         }
         if (strcmp(cfn, "buf_free") == 0 || strcmp(cfn, "tcp_close_listener") == 0 ||
-            strcmp(cfn, "tcp_close_stream") == 0) {
+            strcmp(cfn, "tcp_close_stream") == 0 || strcmp(cfn, "file_close") == 0 ||
+            strcmp(cfn, "udp_close") == 0) {
             snprintf(closer, 160, "rain_%s", cfn);
             return;
         }
@@ -1950,6 +1975,7 @@ static void emit_block(Emitter *em, Stmt *const *stmts, uint32_t count) {
     uint32_t live_n = 0u;
     for (uint32_t index = 0u; index < count; index++) {
         if (stmts[index]->is_dead) { break; }
+        emit_line_directive(em, stmts[index]->line);
         emit_stmt(em, stmts[index]);
         live_n = index + 1u;
     }
@@ -2471,6 +2497,7 @@ static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
     em->cur_fn = fn;
     em->managed_count = 0u;
     bool exported = fn->is_pub && fn->gen_base[0] == '\0' && strcmp(fn->name, "main") != 0;
+    if (!fn->is_derived) { emit_line_directive(em, fn->line); }
     fprintf(o, "%s", exported ? "" : "static ");
     emit_fn_sig(o, em->prog, fn);
     fprintf(o, " {\n");
@@ -2501,7 +2528,8 @@ static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
     fprintf(o, "}\n\n");
 }
 
-bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl) {
+bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
+              const char *src_path, bool emit_lines, DiagList *dl) {
     assert(prog != NULL);
     assert(out_path != NULL);
     assert(dl != NULL);
@@ -2543,6 +2571,8 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList
     memset(&em, 0, sizeof(em));
     em.prog = prog;
     em.out = o;
+    em.src_path = src_path;
+    em.emit_lines = emit_lines;
     emit_all_cleanup_trampolines(&em, prog, mode);
     emit_all_spawn_helpers(&em, prog, mode);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {

@@ -1359,14 +1359,23 @@ static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
     TypeRef tbb = {"ByteBuf", NULL, NULL, {NULL}, 0u};
     TypeRef ttl = {"TcpListener", NULL, NULL, {NULL}, 0u};
     TypeRef tts = {"TcpStream", NULL, NULL, {NULL}, 0u};
+    TypeRef tf = {"File", NULL, NULL, {NULL}, 0u};
+    TypeRef tus = {"UdpSocket", NULL, NULL, {NULL}, 0u};
+    TypeRef tup = {"UdpPacket", NULL, NULL, {NULL}, 0u};
     TypeRef trb = {"Result", &tb, &ti, {NULL}, 0u};
     TypeRef trbb = {"Result", &tbb, &ti, {NULL}, 0u};
     TypeRef trtl = {"Result", &ttl, &ti, {NULL}, 0u};
     TypeRef trts = {"Result", &tts, &ti, {NULL}, 0u};
+    TypeRef trf = {"Result", &tf, &ti, {NULL}, 0u};
+    TypeRef trus = {"Result", &tus, &ti, {NULL}, 0u};
+    TypeRef trup = {"Result", &tup, &ti, {NULL}, 0u};
     emit_result_typedef(tc, &trb);
     emit_result_typedef(tc, &trbb);
     emit_result_typedef(tc, &trtl);
     emit_result_typedef(tc, &trts);
+    emit_result_typedef(tc, &trf);
+    emit_result_typedef(tc, &trus);
+    emit_result_typedef(tc, &trup);
     for (uint32_t i = 0u; i < tc->list_count; i++) {
         TypeRef et = *tc->list_types[i];
         TypeRef lt = {"List", &et, NULL, {NULL}, 0u};
@@ -1799,11 +1808,8 @@ static void emit_all_wire_ops(FILE *o, const Program *prog, bool done[], uint32_
     emit_wire_struct_ops_one(o, prog, sd);
 }
 
-void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagList *dl) {
+static void emit_runtime_headers(FILE *o) {
     assert(o != NULL);
-    assert(prog != NULL);
-    assert(mst != NULL);
-    assert(dl != NULL);
     fprintf(o, "#pragma STDC FP_CONTRACT OFF\n");
     fprintf(o, "#ifdef __linux__\n#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#endif\n");
     fprintf(o, "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n");
@@ -1812,11 +1818,19 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     fprintf(o, "#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
                "#include <time.h>\n");
     fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <errno.h>\n"
-               "#include <sys/time.h>\n#include <sys/socket.h>\n");
+               "#include <sys/stat.h>\n#include <sys/time.h>\n#include <sys/socket.h>\n");
     fprintf(o, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
     fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n"
                "#elif defined(__linux__)\n#include <sys/epoll.h>\n"
                "#include <sys/random.h>\n#endif\n\n");
+}
+
+void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagList *dl) {
+    assert(o != NULL);
+    assert(prog != NULL);
+    assert(mst != NULL);
+    assert(dl != NULL);
+    emit_runtime_headers(o);
     fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_exp = 0LL;\n");
     fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_got = 0LL;\n");
     fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_fail_line = 0LL;\n");
@@ -1833,7 +1847,10 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     fprintf(o, "typedef struct { const uint8_t *ptr; } Rain_WireView;\n");
     fprintf(o, "typedef struct { uint8_t *data; uint32_t len; uint32_t cap; } Rain_ByteBuf;\n");
     fprintf(o, "typedef struct { int fd; uint16_t port; } Rain_TcpListener;\n");
-    fprintf(o, "typedef struct { int fd; } Rain_TcpStream;\n\n");
+    fprintf(o, "typedef struct { int fd; } Rain_TcpStream;\n");
+    fprintf(o, "typedef struct { int fd; int mode; } Rain_File;\n");
+    fprintf(o, "typedef struct { int fd; uint16_t port; } Rain_UdpSocket;\n");
+    fprintf(o, "typedef struct { int64_t port; int64_t len; } Rain_UdpPacket;\n\n");
     TypeCollector tc;
     memset(&tc, 0, sizeof(tc));
     tc.prog = prog;

@@ -1,0 +1,42 @@
+name: Rain CI
+
+on:
+  push:
+    branches: ["main", "feat/*"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang bison python3 openjdk-21-jre-headless curl
+
+      - name: Install toolchain dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install bison
+
+      - name: Install Lean 4 toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Download TLA+ TLC tools
+        run: |
+          mkdir -p "$HOME/.cache/rain"
+          curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$HOME/.cache/rain/tla2tools.jar"
+
+      - name: Run full Rain verification suite
+        run: |
+          python3 -B tests/run_all.py

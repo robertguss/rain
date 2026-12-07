@@ -178,7 +178,8 @@ bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
         strcmp(ty->name, "Pool") == 0 || strcmp(ty->name, "List") == 0 ||
         strcmp(ty->name, "Map") == 0 || strcmp(ty->name, "Set") == 0 ||
         strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
-        strcmp(ty->name, "TcpStream") == 0) {
+        strcmp(ty->name, "TcpStream") == 0 || strcmp(ty->name, "File") == 0 ||
+        strcmp(ty->name, "UdpSocket") == 0) {
         return true;
     }
     if (strcmp(ty->name, "Result") == 0) {
@@ -215,14 +216,15 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
         strcmp(ty->name, "WireView") == 0 || is_storage_width_type(ty) ||
         strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
-        strcmp(ty->name, "Cown") == 0) {
+        strcmp(ty->name, "Cown") == 0 || strcmp(ty->name, "UdpPacket") == 0) {
         return true;
     }
     if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Arena") == 0 ||
         strcmp(ty->name, "FrozenArena") == 0 || strcmp(ty->name, "Pool") == 0 ||
         strcmp(ty->name, "List") == 0 || strcmp(ty->name, "Map") == 0 ||
         strcmp(ty->name, "Set") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
-        strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0) {
+        strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0 ||
+        strcmp(ty->name, "File") == 0 || strcmp(ty->name, "UdpSocket") == 0) {
         return false;
     }
     if (strcmp(ty->name, "Result") == 0) {
@@ -267,7 +269,9 @@ bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth) {
         strcmp(ty->name, "FrozenArena") == 0 || strcmp(ty->name, "Pool") == 0 ||
         strcmp(ty->name, "List") == 0 || strcmp(ty->name, "Map") == 0 ||
         strcmp(ty->name, "Set") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
-        strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0) {
+        strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0 ||
+        strcmp(ty->name, "File") == 0 || strcmp(ty->name, "UdpSocket") == 0 ||
+        strcmp(ty->name, "UdpPacket") == 0) {
         return false;
     }
     if (strcmp(ty->name, "Result") == 0) {

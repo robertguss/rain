@@ -11,6 +11,7 @@ typedef struct {
     EmitMode emit_mode;
     bool as_json;
     bool forbid_comments;
+    bool emit_lines;
 } CliArgs;
 
 static bool parse_cli_args(int argc, char **argv, CliArgs *out) {
@@ -28,6 +29,8 @@ static bool parse_cli_args(int argc, char **argv, CliArgs *out) {
             out->as_json = true;
         } else if (strcmp(argv[index], "--forbid-comments") == 0) {
             out->forbid_comments = true;
+        } else if (strcmp(argv[index], "--emit-lines") == 0) {
+            out->emit_lines = true;
         } else if (strcmp(argv[index], "-o") == 0 && index + 1u < uargc) {
             out->out_path = argv[++index];
         } else if (strcmp(argv[index], "-I") == 0 && index + 1u < uargc) {
@@ -129,7 +132,8 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
         if (cli->out_path == NULL) {
             diag_add(dl, "R901", 1u, 1u, "missing -o OUT.c", "pass -o /path/to/out.c");
         } else {
-            (void)emit_c17(prog, cli->out_path, cli->emit_mode, dl);
+            (void)emit_c17(prog, cli->out_path, cli->emit_mode, cli->src_path,
+                           cli->emit_lines, dl);
         }
     }
 }

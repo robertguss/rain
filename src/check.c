@@ -10,6 +10,9 @@ TypeRef TY_BYTES = {"Bytes", NULL, NULL, {NULL}, 0u};
 TypeRef TY_BYTEBUF = {"ByteBuf", NULL, NULL, {NULL}, 0u};
 TypeRef TY_TCP_LISTENER = {"TcpListener", NULL, NULL, {NULL}, 0u};
 TypeRef TY_TCP_STREAM = {"TcpStream", NULL, NULL, {NULL}, 0u};
+TypeRef TY_FILE = {"File", NULL, NULL, {NULL}, 0u};
+TypeRef TY_UDP_SOCKET = {"UdpSocket", NULL, NULL, {NULL}, 0u};
+TypeRef TY_UDP_PACKET = {"UdpPacket", NULL, NULL, {NULL}, 0u};
 TypeRef TY_RES_INT = {"Result", &TY_INT, &TY_INT, {NULL}, 0u};
 TypeRef TY_RES_UNIT = {"Result", &TY_UNIT, &TY_INT, {NULL}, 0u};
 
@@ -464,6 +467,15 @@ static TypeRef *check_expr_field(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty
                                  uint32_t effs, ParamMode expect_mode) {
     ParamMode bmode = (expect_mode == MODE_INOUT) ? MODE_INOUT : MODE_READ;
     TypeRef *base_ty = check_expr(ck, e->u.field.base, env, ret_ty, effs, bmode);
+    if (strcmp(base_ty->name, "UdpPacket") == 0) {
+        if (strcmp(e->u.field.field_name, "port") == 0 ||
+            strcmp(e->u.field.field_name, "len") == 0) {
+            return &TY_INT;
+        }
+        diag_add(ck->dl, "R305", e->line, e->col,
+                 "UdpPacket only has fields 'port' and 'len'", "use pkt.port or pkt.len");
+        return &TY_INT;
+    }
     bool is_wv = strcmp(base_ty->name, "WireView") == 0 && base_ty->arg0 != NULL;
     const StructDef *sd = find_struct_def(ck->prog, is_wv ? base_ty->arg0->name : base_ty->name);
     if (sd == NULL) {
@@ -991,6 +1003,7 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
             strcmp(c, "arena_free") == 0 || strcmp(c, "pool_free") == 0 ||
             strcmp(c, "freeze") == 0 || strcmp(c, "frozen_free") == 0 ||
             strcmp(c, "tcp_close_listener") == 0 || strcmp(c, "tcp_close_stream") == 0 ||
+            strcmp(c, "file_close") == 0 || strcmp(c, "udp_close") == 0 ||
             strcmp(c, "cown_new") == 0 || strcmp(c, "unwrap_or") == 0 ||
             strcmp(c, "unwrap_err_or") == 0) {
             return MODE_TAKE;
@@ -998,7 +1011,10 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
         return MODE_READ;
     }
     if (idx == 1u) {
-        if (strcmp(c, "tcp_recv_buf") == 0) { return MODE_INOUT; }
+        if (strcmp(c, "tcp_recv_buf") == 0 || strcmp(c, "file_read_chunk") == 0 ||
+            strcmp(c, "udp_recv_from_buf") == 0) {
+            return MODE_INOUT;
+        }
         if (strcmp(c, "list_push") == 0 || strcmp(c, "arena_push") == 0 ||
             strcmp(c, "pool_push") == 0 || strcmp(c, "unwrap_or") == 0 ||
             strcmp(c, "unwrap_err_or") == 0) {
@@ -1865,8 +1881,8 @@ static bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
 }
 
 bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
-                               uint32_t effs, bool *out_missing_net) {
-    *out_missing_net = false;
+                               uint32_t effs, uint32_t *out_missing_eff) {
+    *out_missing_eff = 0u;
     if (close_mod[0] != '\0') { return false; }
     if (strcmp(close_fn, "arena_free") == 0 && strcmp(t->name, "Arena") == 0) { return true; }
     if (strcmp(close_fn, "frozen_free") == 0 && strcmp(t->name, "FrozenArena") == 0) {
@@ -1878,8 +1894,13 @@ bool match_builtin_with_closer(const char *close_mod, const char *close_fn, cons
     if (strcmp(close_fn, "set_free") == 0 && strcmp(t->name, "Set") == 0) { return true; }
     if (strcmp(close_fn, "buf_free") == 0 && strcmp(t->name, "ByteBuf") == 0) { return true; }
     if ((strcmp(close_fn, "tcp_close_listener") == 0 && strcmp(t->name, "TcpListener") == 0) ||
-        (strcmp(close_fn, "tcp_close_stream") == 0 && strcmp(t->name, "TcpStream") == 0)) {
-        *out_missing_net = ((effs & EFF_NET) == 0u);
+        (strcmp(close_fn, "tcp_close_stream") == 0 && strcmp(t->name, "TcpStream") == 0) ||
+        (strcmp(close_fn, "udp_close") == 0 && strcmp(t->name, "UdpSocket") == 0)) {
+        if ((effs & EFF_NET) == 0u) { *out_missing_eff = EFF_NET; }
+        return true;
+    }
+    if (strcmp(close_fn, "file_close") == 0 && strcmp(t->name, "File") == 0) {
+        if ((effs & EFF_FILES) == 0u) { *out_missing_eff = EFF_FILES; }
         return true;
     }
     return false;
@@ -1920,18 +1941,22 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         diag_add(ck->dl, "R204", st->line, st->col, "close must consume the with-bound variable",
                  "pass the with-bound variable to close");
     }
-    bool missing_net = false;
+    uint32_t missing_eff = 0u;
     bool is_builtin_close = match_builtin_with_closer(st->u.with_st.close_mod,
                                                       st->u.with_st.close_fn,
-                                                      t, effs, &missing_net);
-    if (is_builtin_close && missing_net) {
-        diag_add(ck->dl, "R501", st->line, st->col, "close fn requires unhandled 'Net' effect",
-                 "add 'with Net' or wrap in 'handle Net with ...'");
+                                                      t, effs, &missing_eff);
+    if (is_builtin_close && missing_eff != 0u) {
+        diag_add(ck->dl, "R501", st->line, st->col,
+                 missing_eff == EFF_FILES ? "close fn requires unhandled 'Files' effect"
+                                          : "close fn requires unhandled 'Net' effect",
+                 "add required effect or wrap in 'handle ... with ...'");
     } else if (is_builtin_close && ck->when_depth > 0u &&
                (strcmp(st->u.with_st.close_fn, "tcp_close_listener") == 0 ||
-                strcmp(st->u.with_st.close_fn, "tcp_close_stream") == 0)) {
-        diag_add(ck->dl, "R606", st->line, st->col, "cannot close TCP socket inside 'when'",
-                 "manage TCP sockets outside 'when' blocks");
+                strcmp(st->u.with_st.close_fn, "tcp_close_stream") == 0 ||
+                strcmp(st->u.with_st.close_fn, "udp_close") == 0 ||
+                strcmp(st->u.with_st.close_fn, "file_close") == 0)) {
+        diag_add(ck->dl, "R606", st->line, st->col, "cannot close I/O handle inside 'when'",
+                 "manage socket/file handles outside 'when' blocks");
     } else if (!is_builtin_close) {
         check_user_closer(ck, st->u.with_st.close_mod, st->u.with_st.close_fn,
                           t, effs, st->line, st->col);
@@ -2599,6 +2624,7 @@ void check_map_set_key_sync(Checker *ck, const TypeRef *kt, uint32_t line, uint3
 
 static bool is_sync_builtin_name(const char *c) {
     return strcmp(c, "cown_read") == 0 || strncmp(c, "tcp_", 4u) == 0 ||
+           strncmp(c, "udp_", 4u) == 0 ||
            strncmp(c, "net_", 4u) == 0 || strncmp(c, "file_", 5u) == 0 ||
            strcmp(c, "sim_yield") == 0 || strcmp(c, "sim_net_partition") == 0 ||
            strcmp(c, "sim_net_heal") == 0 || strcmp(c, "sim_crash_recover") == 0;
@@ -2703,7 +2729,8 @@ static bool expr_has_flag(const Program *prog, const Expr *e, bool scope_only) {
 static bool closer_has_flag(const Program *prog, const char *mod, const char *fn, bool scope_only) {
     const FnDef *cfn = find_fn_def(prog, mod, fn);
     if (scope_only) { return cfn != NULL && cfn->uses_scope; }
-    return (cfn != NULL && cfn->uses_cown_sync) || strncmp(fn, "tcp_", 4) == 0;
+    return (cfn != NULL && cfn->uses_cown_sync) || strncmp(fn, "tcp_", 4u) == 0 ||
+           strncmp(fn, "udp_", 4u) == 0 || strncmp(fn, "file_", 5u) == 0;
 }
 
 static bool stmt_has_flag_extra(const Program *prog, const Stmt *st, bool scope_only) {
@@ -2912,7 +2939,8 @@ static void check_decl_named_type_wf(Checker *ck, const TypeRef *ty, uint32_t ac
                    strcmp(ty->name, "Bool") == 0 ||
                    strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Bytes") == 0 ||
                    strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
-                   strcmp(ty->name, "TcpStream") == 0;
+                   strcmp(ty->name, "TcpStream") == 0 || strcmp(ty->name, "File") == 0 ||
+                   strcmp(ty->name, "UdpSocket") == 0 || strcmp(ty->name, "UdpPacket") == 0;
     const StructDef *sd = find_struct_def(ck->prog, ty->name);
     const EnumDef *ed = find_enum_def(ck->prog, ty->name);
     if (!is_prim && sd == NULL && ed == NULL) {

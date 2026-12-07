@@ -600,6 +600,187 @@ static void emit_tcp_recv_close_runtime(FILE *o) {
     fprintf(o, "    if (l.fd >= 0) close(l.fd); return 0;\n}\n");
 }
 
+static void emit_stream_file_runtime_a(FILE *o) {
+    assert(o != NULL);
+    fprintf(o, "\nstatic inline RainRes_File_Int rain_file_open("
+               "const Rain_Bytes *path, int64_t mode) {\n");
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_FILES, \"files\", \"file_open\"))\n");
+    fprintf(o, "        return (RainRes_File_Int){ .is_ok = false, .err = 10 };\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n");
+    fprintf(o, "    if (g_rain_caps.files_h == RAIN_CAP_OS) "
+               "return rain_sim_file_open(path, mode);\n#endif\n");
+    fprintf(o, "    if (g_rain_caps.files_h != RAIN_CAP_OS)\n");
+    fprintf(o, "        return (RainRes_File_Int){ .is_ok = false, .err = 9 };\n");
+    fprintf(o, "    if (mode < 0 || mode > 3)\n");
+    fprintf(o, "        return (RainRes_File_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    char pbuf[1025];\n");
+    fprintf(o, "    if (!rain_cpath_copy(path, pbuf))\n");
+    fprintf(o, "        return (RainRes_File_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    int fl = (mode == 0) ? O_RDONLY :\n"
+               "             (mode == 1) ? (O_WRONLY|O_CREAT|O_TRUNC) :\n");
+    fprintf(o, "             (mode == 2) ? (O_WRONLY|O_CREAT|O_APPEND) : (O_RDWR|O_CREAT);\n");
+    fprintf(o, "    int fd = open(pbuf, fl, 0644);\n");
+    fprintf(o, "    if (fd < 0) return (RainRes_File_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    return (RainRes_File_Int){ .is_ok = true, "
+               ".ok = { .fd = fd, .mode = (int)mode } };\n}\n");
+    fprintf(o, "static inline RainRes_Int_Int rain_file_read_chunk("
+               "const Rain_File *f, Rain_ByteBuf *buf, int64_t max_b) {\n");
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_FILES, \"files\", \"file_read_chunk\"))\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 10 };\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_file_read_chunk(f, buf, max_b);\n"
+               "#endif\n");
+    fprintf(o, "    if (f->fd < 0 || max_b <= 0 || max_b > 16777216)\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    if (!rain_buf_grow(buf, (uint32_t)max_b))\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n");
+    fprintf(o, "    for (;;) {\n");
+    fprintf(o, "        ssize_t n = read(f->fd, buf->data + buf->len, (size_t)max_b);\n");
+    fprintf(o, "        if (n >= 0) { buf->len += (uint32_t)n;\n");
+    fprintf(o, "            return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)n }; }\n");
+    fprintf(o, "        if (errno == EINTR) continue;\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n    }\n}\n");
+}
+
+static void emit_stream_file_runtime_b(FILE *o) {
+    assert(o != NULL);
+    fprintf(o, "static inline RainRes_Int_Int rain_file_write_chunk("
+               "const Rain_File *f, const Rain_ByteBuf *buf) {\n");
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_FILES, \"files\", \"file_write_chunk\"))\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 10 };\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_file_write_chunk(f, buf);\n#endif\n");
+    fprintf(o, "    if (f->fd < 0) return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    uint32_t wr = 0u;\n");
+    fprintf(o, "    while (wr < buf->len) {\n");
+    fprintf(o, "        ssize_t n = write(f->fd, buf->data + wr, buf->len - wr);\n");
+    fprintf(o, "        if (n > 0) { wr += (uint32_t)n; continue; }\n");
+    fprintf(o, "        if (n < 0 && errno == EINTR) continue;\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n    }\n");
+    fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)wr };\n}\n");
+    fprintf(o, "static inline RainRes_Int_Int rain_file_seek(const Rain_File *f, int64_t off) {\n");
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_FILES, \"files\", \"file_seek\"))\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 10 };\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_file_seek(f, off);\n#endif\n");
+    fprintf(o, "    if (f->fd < 0 || off < 0)\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    off_t r = lseek(f->fd, (off_t)off, SEEK_SET);\n");
+    fprintf(o, "    if (r < 0) return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)r };\n}\n");
+    fprintf(o, "static inline RainRes_Int_Int rain_file_size(const Rain_File *f) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_file_size(f);\n#endif\n");
+    fprintf(o, "    if (f->fd < 0) return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    struct stat st;\n");
+    fprintf(o, "    if (fstat(f->fd, &st) != 0)\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)st.st_size };\n}\n");
+    fprintf(o, "static inline RainRes_Unit_Int rain_file_sync_fd(const Rain_File *f) {\n");
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_FILES, \"files\", \"file_sync_fd\"))\n");
+    fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 10 };\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_file_sync_fd(f);\n#endif\n");
+    fprintf(o, "    if (f->fd < 0 || fsync(f->fd) != 0)\n");
+    fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
+    fprintf(o, "static inline int rain_file_close(Rain_File f) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_file_close(f);\n#endif\n");
+    fprintf(o, "    if (f.fd >= 0) close(f.fd); return 0;\n}\n");
+}
+
+static void emit_udp_bind_send_runtime(FILE *o) {
+    assert(o != NULL);
+    fprintf(o, "\nstatic inline RainRes_UdpSocket_Int rain_udp_bind(int64_t port) {\n");
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_NET, \"net\", \"udp_bind\"))\n");
+    fprintf(o, "        return (RainRes_UdpSocket_Int){ .is_ok = false, .err = 11 };\n");
+    fprintf(o, "    if (g_rain_caps.net_h != RAIN_CAP_OS && "
+               "g_rain_caps.net_h != RAIN_CAP_EVENT)\n");
+    fprintf(o, "        return (RainRes_UdpSocket_Int){ .is_ok = false, .err = 9 };\n");
+    fprintf(o, "    if (port < 0 || port > 65535)\n");
+    fprintf(o, "        return (RainRes_UdpSocket_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_udp_bind(port);\n#endif\n");
+    fprintf(o, "    int fd = socket(AF_INET, SOCK_DGRAM, 0);\n");
+    fprintf(o, "    if (fd < 0) return (RainRes_UdpSocket_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    int one = 1; (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, "
+               "sizeof(one));\n");
+    fprintf(o, "    struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));\n");
+    fprintf(o, "    sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port);\n");
+    fprintf(o, "    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);\n");
+    fprintf(o, "    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {\n");
+    fprintf(o, "        close(fd); return (RainRes_UdpSocket_Int){ .is_ok = false, .err = 2 };\n"
+               "    }\n");
+    fprintf(o, "    socklen_t sl = sizeof(sa);\n");
+    fprintf(o, "    if (getsockname(fd, (struct sockaddr *)&sa, &sl) != 0) {\n");
+    fprintf(o, "        close(fd); return (RainRes_UdpSocket_Int){ .is_ok = false, .err = 3 };\n"
+               "    }\n");
+    fprintf(o, "    if (g_rain_caps.net_h == RAIN_CAP_EVENT) "
+               "(void)fcntl(fd, F_SETFL, O_NONBLOCK);\n");
+    fprintf(o, "    rain_fd_timeout_set(fd, 0LL);\n");
+    fprintf(o, "    return (RainRes_UdpSocket_Int){ .is_ok = true,\n");
+    fprintf(o, "        .ok = { .fd = fd, .port = ntohs(sa.sin_port) } };\n}\n");
+    fprintf(o, "static inline int64_t rain_udp_local_port(const Rain_UdpSocket *u) {\n");
+    fprintf(o, "    return (int64_t)u->port;\n}\n");
+    fprintf(o, "static inline RainRes_Int_Int rain_udp_send_to("
+               "const Rain_UdpSocket *u, int64_t port, const Rain_ByteBuf *buf) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_udp_send_to(u, port, buf);\n#endif\n");
+    fprintf(o, "    if (u->fd < 0 || port <= 0 || port > 65535 || buf->len > 65507u)\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));\n");
+    fprintf(o, "    sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port);\n");
+    fprintf(o, "    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);\n");
+    fprintf(o, "    for (;;) {\n");
+    fprintf(o, "        ssize_t n = sendto(u->fd, buf->data, buf->len, 0,\n");
+    fprintf(o, "                           (struct sockaddr *)&sa, sizeof(sa));\n");
+    fprintf(o, "        if (n >= 0) return (RainRes_Int_Int){ .is_ok = true, "
+               ".ok = (int64_t)n };\n");
+    fprintf(o, "        if (errno == EINTR) continue;\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n    }\n}\n");
+}
+
+static void emit_udp_recv_close_runtime(FILE *o) {
+    assert(o != NULL);
+    fprintf(o, "static inline RainRes_Unit_Int rain_udp_set_timeout("
+               "const Rain_UdpSocket *u, int64_t ms) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_udp_set_timeout(u, ms);\n#endif\n");
+    fprintf(o, "    if (u->fd < 0 || ms < 0 || ms > 3600000LL ||\n");
+    fprintf(o, "        (g_rain_caps.net_h == RAIN_CAP_EVENT && u->fd >= 4096))\n");
+    fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    rain_fd_timeout_set(u->fd, ms);\n");
+    fprintf(o, "    struct timeval tv; tv.tv_sec = (time_t)(ms / 1000LL);\n");
+    fprintf(o, "    tv.tv_usec = (suseconds_t)((ms %% 1000LL) * 1000LL);\n");
+    fprintf(o, "    if (setsockopt(u->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0)\n");
+    fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
+    fprintf(o, "static inline RainRes_UdpPacket_Int rain_udp_recv_from_buf("
+               "const Rain_UdpSocket *u, Rain_ByteBuf *buf, int64_t max_b) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_udp_recv_from_buf(u, buf, max_b);\n"
+               "#endif\n");
+    fprintf(o, "    if (u->fd < 0 || max_b <= 0 || max_b > 65535)\n");
+    fprintf(o, "        return (RainRes_UdpPacket_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    if (!rain_buf_grow(buf, (uint32_t)max_b))\n");
+    fprintf(o, "        return (RainRes_UdpPacket_Int){ .is_ok = false, .err = 2 };\n");
+    fprintf(o, "    for (;;) {\n");
+    fprintf(o, "        struct sockaddr_in sa; socklen_t sl = sizeof(sa);\n");
+    fprintf(o, "        ssize_t n = recvfrom(u->fd, buf->data + buf->len, (size_t)max_b, 0,\n");
+    fprintf(o, "                             (struct sockaddr *)&sa, &sl);\n");
+    fprintf(o, "        if (n >= 0) {\n");
+    fprintf(o, "            buf->len += (uint32_t)n;\n");
+    fprintf(o, "            return (RainRes_UdpPacket_Int){ .is_ok = true,\n");
+    fprintf(o, "                .ok = { .port = (int64_t)ntohs(sa.sin_port), "
+               ".len = (int64_t)n } };\n        }\n");
+    fprintf(o, "        if (errno == EINTR) continue;\n");
+    fprintf(o, "        if (errno == EAGAIN || errno == EWOULDBLOCK) {\n");
+    fprintf(o, "            if (g_rain_caps.net_h == RAIN_CAP_EVENT) {\n");
+    fprintf(o, "                int w = rain_event_wait_fd(u->fd, false, "
+               "rain_fd_timeout_get(u->fd));\n");
+    fprintf(o, "                if (w > 0) continue;\n");
+    fprintf(o, "                return (RainRes_UdpPacket_Int){ .is_ok = false,\n");
+    fprintf(o, "                    .err = w == 0 ? 12 : 1 };\n            }\n");
+    fprintf(o, "            return (RainRes_UdpPacket_Int){ .is_ok = false, .err = 12 };\n"
+               "        }\n");
+    fprintf(o, "        return (RainRes_UdpPacket_Int){ .is_ok = false, .err = 1 };\n    }\n}\n");
+    fprintf(o, "static inline int rain_udp_close(Rain_UdpSocket u) {\n");
+    fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_udp_close(u);\n#endif\n");
+    fprintf(o, "    if (u.fd >= 0) { rain_fd_timeout_set(u.fd, 0LL); close(u.fd); }\n"
+               "    return 0;\n}\n");
+}
+
 static void emit_list_access_ops(FILE *o, const char *tn, const char *ct, bool drop) {
     fprintf(o, "static inline RainRes_%s_Int rain_list_get_%s("
                "const Rain_List_%s *xs, int64_t i) {\n", tn, tn, tn);
@@ -699,4 +880,8 @@ void emit_sys_runtime(FILE *o) {
     emit_tcp_connect_runtime(o);
     emit_tcp_io_runtime(o);
     emit_tcp_recv_close_runtime(o);
+    emit_stream_file_runtime_a(o);
+    emit_stream_file_runtime_b(o);
+    emit_udp_bind_send_runtime(o);
+    emit_udp_recv_close_runtime(o);
 }

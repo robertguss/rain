@@ -96,6 +96,9 @@ extern TypeRef TY_BYTES;
 extern TypeRef TY_BYTEBUF;
 extern TypeRef TY_TCP_LISTENER;
 extern TypeRef TY_TCP_STREAM;
+extern TypeRef TY_FILE;
+extern TypeRef TY_UDP_SOCKET;
+extern TypeRef TY_UDP_PACKET;
 extern TypeRef TY_RES_INT;
 extern TypeRef TY_RES_UNIT;
 
@@ -125,7 +128,7 @@ void check_map_set_key_sync(Checker *ck, const TypeRef *kt, uint32_t line, uint3
 void clear_var_cown_neqs(Env *env, const char *name);
 void intersect_cown_neqs(Env *dst, const Env *other);
 bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
-                               uint32_t effs, bool *out_missing_net);
+                               uint32_t effs, uint32_t *out_missing_eff);
 void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
                        const TypeRef *res_ty, uint32_t effs, uint32_t line, uint32_t col);
 const char *expr_root_var(const Expr *expr);
