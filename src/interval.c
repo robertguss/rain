@@ -105,8 +105,10 @@ static Interval iv_meet(Interval a, Interval b) {
 
 static int64_t container_max_len(const TypeRef *ty) {
     if (ty == NULL) { return 0; }
-    if (strcmp(ty->name, "Bytes") == 0) { return 1024; }
-    if (strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "Slice") == 0) { return 16777216; }
+    if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
+        strcmp(ty->name, "Slice") == 0) {
+        return 16777216;
+    }
     if (strcmp(ty->name, "List") == 0) { return 1048576; }
     return 0;
 }
@@ -598,7 +600,6 @@ static Interval builtin_return_iv(const Program *prog, const IState *s, const Ex
             const IVar *v = istate_find_c(s, e->u.call.args[0].expr->u.var_name);
             if (v != NULL && v->is_container) { return v->len_range; }
         }
-        if (strcmp(c, "bytes_len") == 0) { return iv_make(0, 1024); }
         if (strcmp(c, "list_len") == 0) { return iv_make(0, 1048576); }
         return iv_make(0, 16777216);
     }
@@ -628,7 +629,7 @@ static Interval builtin_return_iv(const Program *prog, const IState *s, const Ex
     if (strcmp(c, "net_handler_kind") == 0) { return iv_make(0, 3); }
     if (strcmp(c, "file_write") == 0 || strcmp(c, "stdio_write") == 0 ||
         strcmp(c, "tcp_send") == 0) {
-        return iv_make(0, 1024);
+        return iv_make(0, 16777216);
     }
     if (strcmp(c, "file_write_buf") == 0 || strcmp(c, "file_append_buf") == 0 ||
         strcmp(c, "tcp_send_buf") == 0 || strcmp(c, "tcp_recv_buf") == 0) {
@@ -1503,6 +1504,13 @@ static void collect_block_mods(const Program *prog, Stmt *const *stmts,
         } else if (st->kind == ST_WHILE) {
             collect_expr_mods(prog, st->u.while_st.cond, ms);
             collect_block_mods(prog, st->u.while_st.body, st->u.while_st.body_count, ms);
+        } else if (st->kind == ST_FOR_RANGE) {
+            collect_expr_mods(prog, st->u.for_range_st.start, ms);
+            collect_expr_mods(prog, st->u.for_range_st.end, ms);
+            collect_block_mods(prog, st->u.for_range_st.body, st->u.for_range_st.body_count, ms);
+        } else if (st->kind == ST_FOR_EACH) {
+            collect_expr_mods(prog, st->u.for_each_st.iter, ms);
+            collect_block_mods(prog, st->u.for_each_st.body, st->u.for_each_st.body_count, ms);
         } else if (st->kind == ST_MATCH) {
             collect_expr_mods(prog, st->u.match_st.scrutinee, ms);
             for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
@@ -1680,6 +1688,68 @@ static bool widen_from_body(IState *head, const IState *out, const ModSet *ms) {
     return widened;
 }
 
+static bool block_has_loop_jump(Stmt *const *stmts, uint32_t count, bool want_break) {
+    for (uint32_t i = 0u; i < count; i++) {
+        const Stmt *st = stmts[i];
+        if (st->kind == ST_BREAK && want_break) { return true; }
+        if (st->kind == ST_CONTINUE && !want_break) { return true; }
+        if (st->kind == ST_IF) {
+            if (block_has_loop_jump(st->u.if_st.then_stmts, st->u.if_st.then_count, want_break) ||
+                block_has_loop_jump(st->u.if_st.else_stmts, st->u.if_st.else_count, want_break)) {
+                return true;
+            }
+        } else if (st->kind == ST_MATCH) {
+            for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
+                if (block_has_loop_jump(st->u.match_st.arms[a].body,
+                                        st->u.match_st.arms[a].body_count, want_break)) {
+                    return true;
+                }
+            }
+        } else if (st->kind == ST_WITH) {
+            if (block_has_loop_jump(st->u.with_st.body, st->u.with_st.body_count, want_break)) {
+                return true;
+            }
+        } else if (st->kind == ST_WITH_COWN) {
+            if (block_has_loop_jump(st->u.with_cown_st.body, st->u.with_cown_st.body_count,
+                                    want_break)) {
+                return true;
+            }
+        } else if (st->kind == ST_HANDLE) {
+            if (block_has_loop_jump(st->u.handle_st.body, st->u.handle_st.body_count,
+                                    want_break)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void loop_prep_head(IState *head, const ModSet *ms) {
+    if (ms->overflowed) {
+        invalidate_modset_vars(head, ms);
+    }
+    for (uint32_t i = 0u; i < ms->count; i++) {
+        int32_t hi = istate_find_idx(head, ms->names[i]);
+        if (hi >= 0) { luf_detach(head, (uint32_t)hi); }
+        if (ms->len_changed[i]) {
+            istate_invalidate_var(head, ms->names[i], false);
+            istate_invalidate_when_aliases(head, ms->names[i], false);
+            IVar *hv = istate_find(head, ms->names[i]);
+            if (hv != NULL) {
+                hv->len_of[0] = '\0';
+                if (hv->is_container) { hv->len_range = iv_make(0, hv->max_len); }
+            }
+        }
+    }
+}
+
+static void widen_modset_top(IState *head, const ModSet *ms) {
+    for (uint32_t i = 0u; i < ms->count; i++) {
+        IVar *hv = istate_find(head, ms->names[i]);
+        if (hv != NULL) { hv->range = iv_top(); }
+    }
+}
+
 static void check_iv_while(IChecker *ic, Stmt *st, IState *s) {
     ModSet ms;
     memset(&ms, 0, sizeof(ms));
@@ -1687,31 +1757,16 @@ static void check_iv_while(IChecker *ic, Stmt *st, IState *s) {
     collect_block_mods(ic->prog, st->u.while_st.body, st->u.while_st.body_count, &ms);
     size_t mark = ic->arena->offset_bytes;
     IState *head = istate_clone(ic, s);
-    if (ms.overflowed) {
-        invalidate_modset_vars(head, &ms);
-    }
-    for (uint32_t i = 0u; i < ms.count; i++) {
-        int32_t hi = istate_find_idx(head, ms.names[i]);
-        if (hi >= 0) { luf_detach(head, (uint32_t)hi); }
-        if (ms.len_changed[i]) {
-            istate_invalidate_var(head, ms.names[i], false);
-            istate_invalidate_when_aliases(head, ms.names[i], false);
-            IVar *hv = istate_find(head, ms.names[i]);
-            if (hv != NULL) {
-                hv->len_of[0] = '\0';
-                if (hv->is_container) { hv->len_range = iv_make(0, hv->max_len); }
-            }
-        }
-    }
+    loop_prep_head(head, &ms);
     if (ic->dry_depth >= 3u) {
-        for (uint32_t i = 0u; i < ms.count; i++) {
-            IVar *hv = istate_find(head, ms.names[i]);
-            if (hv != NULL) { hv->range = iv_top(); }
-        }
+        widen_modset_top(head, &ms);
         *s = *head;
         ic->arena->offset_bytes = mark;
         return;
     }
+    bool has_cont = block_has_loop_jump(st->u.while_st.body, st->u.while_st.body_count, false);
+    bool has_brk = block_has_loop_jump(st->u.while_st.body, st->u.while_st.body_count, true);
+    if (has_cont) { widen_modset_top(head, &ms); }
     seed_while_bound(ic, st->u.while_st.cond, s, &ms, head);
     for (uint32_t iter = 0u; iter < 8u; iter++) {
         size_t imark = ic->arena->offset_bytes;
@@ -1724,12 +1779,7 @@ static void check_iv_while(IChecker *ic, Stmt *st, IState *s) {
         bool widened = !bret && widen_from_body(head, body_s, &ms);
         ic->arena->offset_bytes = imark;
         if (!widened) { break; }
-        if (iter == 7u) {
-            for (uint32_t i = 0u; i < ms.count; i++) {
-                IVar *hv = istate_find(head, ms.names[i]);
-                if (hv != NULL) { hv->range = iv_top(); }
-            }
-        }
+        if (iter == 7u) { widen_modset_top(head, &ms); }
     }
     (void)eval_expr_iv(ic, st->u.while_st.cond, head, ic->dry_depth == 0u);
     if (ic->dry_depth == 0u) {
@@ -1738,7 +1788,133 @@ static void check_iv_while(IChecker *ic, Stmt *st, IState *s) {
         (void)check_iv_block(ic, st->u.while_st.body, st->u.while_st.body_count, body_final);
     }
     *s = *head;
-    apply_cond_fact(ic, s, st->u.while_st.cond, false);
+    if (!has_brk) {
+        apply_cond_fact(ic, s, st->u.while_st.cond, false);
+    }
+    ic->arena->offset_bytes = mark;
+}
+
+static void seed_for_range_var(IState *bs, const Stmt *st, Interval siv, Interval eiv) {
+    int64_t hi = (eiv.hi > INT64_MIN) ? (eiv.hi - 1) : INT64_MIN;
+    int64_t lo = siv.lo;
+    if (lo > hi) { hi = lo; }
+    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
+    istate_push(bs, st->u.for_range_st.var_name, &ti, iv_make(lo, hi));
+    if (st->u.for_range_st.start->kind == EX_VAR) {
+        istate_add_fact(bs, RF_VAR_LE_VAR, st->u.for_range_st.start->u.var_name,
+                        st->u.for_range_st.var_name, 0);
+    }
+    const Expr *end_e = st->u.for_range_st.end;
+    char target[RAIN_IDENT_LEN_MAX];
+    if (extract_len_target(bs, end_e, target)) {
+        istate_add_fact(bs, RF_VAR_LT_LEN, st->u.for_range_st.var_name, target, 0);
+    }
+    if (end_e->kind == EX_VAR) {
+        istate_add_fact(bs, RF_VAR_LT_VAR, st->u.for_range_st.var_name, end_e->u.var_name, 0);
+        const IVar *ev = istate_find_c(bs, end_e->u.var_name);
+        if (ev != NULL && ev->len_of[0] != '\0') {
+            istate_add_fact(bs, RF_VAR_LT_LEN, st->u.for_range_st.var_name, ev->len_of, 0);
+        }
+    }
+}
+
+static void check_iv_for_range(IChecker *ic, Stmt *st, IState *s) {
+    Interval siv = eval_expr_iv(ic, st->u.for_range_st.start, s, ic->dry_depth == 0u);
+    Interval eiv = eval_expr_iv(ic, st->u.for_range_st.end, s, ic->dry_depth == 0u);
+    ModSet ms;
+    memset(&ms, 0, sizeof(ms));
+    collect_block_mods(ic->prog, st->u.for_range_st.body, st->u.for_range_st.body_count, &ms);
+    size_t mark = ic->arena->offset_bytes;
+    IState *head = istate_clone(ic, s);
+    loop_prep_head(head, &ms);
+    if (ic->dry_depth >= 3u) {
+        widen_modset_top(head, &ms);
+        *s = *head;
+        ic->arena->offset_bytes = mark;
+        return;
+    }
+    if (block_has_loop_jump(st->u.for_range_st.body, st->u.for_range_st.body_count, false)) {
+        widen_modset_top(head, &ms);
+    }
+    for (uint32_t iter = 0u; iter < 8u; iter++) {
+        size_t imark = ic->arena->offset_bytes;
+        IState *body_s = istate_clone(ic, head);
+        seed_for_range_var(body_s, st, siv, eiv);
+        ic->dry_depth += 1u;
+        bool bret = check_iv_block(ic, st->u.for_range_st.body,
+                                   st->u.for_range_st.body_count, body_s);
+        ic->dry_depth -= 1u;
+        bool widened = !bret && widen_from_body(head, body_s, &ms);
+        ic->arena->offset_bytes = imark;
+        if (!widened) { break; }
+        if (iter == 7u) { widen_modset_top(head, &ms); }
+    }
+    if (ic->dry_depth == 0u) {
+        IState *body_final = istate_clone(ic, head);
+        seed_for_range_var(body_final, st, siv, eiv);
+        (void)check_iv_block(ic, st->u.for_range_st.body,
+                             st->u.for_range_st.body_count, body_final);
+    }
+    *s = *head;
+    ic->arena->offset_bytes = mark;
+}
+
+static void seed_for_each_vars(IState *bs, const Stmt *st) {
+    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
+    const TypeRef *ity = st->u.for_each_st.iter_type;
+    int64_t mlen = container_max_len(ity);
+    if (mlen <= 0) { mlen = 16777216; }
+    if (st->u.for_each_st.has_index) {
+        istate_push(bs, st->u.for_each_st.index_name, &ti, iv_make(0, mlen - 1));
+        if (st->u.for_each_st.iter->kind == EX_VAR) {
+            istate_add_fact(bs, RF_VAR_LT_LEN, st->u.for_each_st.index_name,
+                            st->u.for_each_st.iter->u.var_name, 0);
+        }
+    }
+    bool is_byte_iter = ity != NULL && (strcmp(ity->name, "Slice") == 0 ||
+                                        strcmp(ity->name, "Bytes") == 0 ||
+                                        strcmp(ity->name, "ByteBuf") == 0);
+    Interval item_iv = is_byte_iter ? iv_make(0, 255) : iv_top();
+    istate_push(bs, st->u.for_each_st.item_name, st->u.for_each_st.item_type, item_iv);
+}
+
+static void check_iv_for_each(IChecker *ic, Stmt *st, IState *s) {
+    (void)eval_expr_iv(ic, st->u.for_each_st.iter, s, ic->dry_depth == 0u);
+    ModSet ms;
+    memset(&ms, 0, sizeof(ms));
+    collect_block_mods(ic->prog, st->u.for_each_st.body, st->u.for_each_st.body_count, &ms);
+    size_t mark = ic->arena->offset_bytes;
+    IState *head = istate_clone(ic, s);
+    loop_prep_head(head, &ms);
+    if (ic->dry_depth >= 3u) {
+        widen_modset_top(head, &ms);
+        *s = *head;
+        ic->arena->offset_bytes = mark;
+        return;
+    }
+    if (block_has_loop_jump(st->u.for_each_st.body, st->u.for_each_st.body_count, false)) {
+        widen_modset_top(head, &ms);
+    }
+    for (uint32_t iter = 0u; iter < 8u; iter++) {
+        size_t imark = ic->arena->offset_bytes;
+        IState *body_s = istate_clone(ic, head);
+        seed_for_each_vars(body_s, st);
+        ic->dry_depth += 1u;
+        bool bret = check_iv_block(ic, st->u.for_each_st.body,
+                                   st->u.for_each_st.body_count, body_s);
+        ic->dry_depth -= 1u;
+        bool widened = !bret && widen_from_body(head, body_s, &ms);
+        ic->arena->offset_bytes = imark;
+        if (!widened) { break; }
+        if (iter == 7u) { widen_modset_top(head, &ms); }
+    }
+    if (ic->dry_depth == 0u) {
+        IState *body_final = istate_clone(ic, head);
+        seed_for_each_vars(body_final, st);
+        (void)check_iv_block(ic, st->u.for_each_st.body,
+                             st->u.for_each_st.body_count, body_final);
+    }
+    *s = *head;
     ic->arena->offset_bytes = mark;
 }
 
@@ -2093,6 +2269,10 @@ static bool check_iv_stmt(IChecker *ic, Stmt *st, IState *s) {
         }
         case ST_IF: return check_iv_if(ic, st, s);
         case ST_WHILE: check_iv_while(ic, st, s); return false;
+        case ST_FOR_RANGE: check_iv_for_range(ic, st, s); return false;
+        case ST_FOR_EACH: check_iv_for_each(ic, st, s); return false;
+        case ST_BREAK:
+        case ST_CONTINUE: return true;
         case ST_MATCH: return check_iv_match(ic, st, s);
         case ST_DEFER: return false;
         case ST_RETRY: return true;

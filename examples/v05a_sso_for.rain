@@ -1,0 +1,158 @@
+module V05aSsoFor
+
+struct Packet {
+    tag: Int,
+    payload: Bytes,
+}
+
+enum Event {
+    Empty,
+    Data(Bytes),
+}
+
+fn build_large_bytes(reps: Int) -> Result(Bytes, Int) {
+    with var b = try buf_new(64) {
+        for i in 0 .. reps {
+            try buf_append_bytes(inout b, "0123456789abcdef")
+            if i == -1 {
+                break
+            }
+        }
+        let s = try buf_slice(read b, 0, buf_len(read b))
+        return bytes_from_slice(s)
+    } close buf_free(take b)
+}
+
+fn concat_bytes(a: read Bytes, b: read Bytes) -> Result(Bytes, Int) {
+    with var buf = try buf_new(32) {
+        try buf_append_bytes(inout buf, read a)
+        try buf_append_bytes(inout buf, read b)
+        let s = try buf_slice(read buf, 0, buf_len(read buf))
+        return bytes_from_slice(s)
+    } close buf_free(take buf)
+}
+
+fn exercise_sso_and_drops() -> Result(Int, Int) {
+    let small = "hello-inline-23-bytes!!"
+    let big = try build_large_bytes(300)
+    let p = Packet { tag: 7, payload: big }
+    let ev = Event.Data(try concat_bytes(read small, read p.payload))
+    var total = bytes_len(read small) + bytes_len(read p.payload)
+    match ev {
+        Event.Empty => {
+            total = total + 0
+        }
+        Event.Data(d) => {
+            total = total + bytes_len(read d)
+        }
+    }
+    with var m = try map_new(Bytes, Bytes, 4) {
+        let k1 = "k-inline"
+        let k2 = try build_large_bytes(4)
+        let v2 = try build_large_bytes(8)
+        _ = try map_put(inout m, read k1, read small)
+        _ = try map_put(inout m, read k2, read v2)
+        _ = try map_put(inout m, read k2, read small)
+        let got = try map_get(read m, read k2)
+        total = total + bytes_len(read got)
+        if map_has(read m, read k1) {
+            total = total + 1
+        }
+        let rm = try map_remove(inout m, read k1)
+        total = total + bytes_len(read rm)
+    } close map_free(take m)
+    return ok(total)
+}
+
+fn trap_with_heap_bytes() -> Result(Int, Int) with Panic {
+    let big = try build_large_bytes(40)
+    with var m = try map_new(Bytes, Bytes, 4) {
+        _ = try map_put(inout m, read big, read big)
+        panic(99)
+    } close map_free(take m)
+    return ok(1)
+}
+
+fn exercise_isolate_unwind() -> Int {
+    let r = isolate {
+        let x = trap_with_heap_bytes()
+        yield unwrap_or(x, 0)
+    }
+    if is_ok(r) {
+        return 0
+    }
+    return unwrap_err_or(r, 0)
+}
+
+fn exercise_for_loops_and_jumps() -> Result(Int, Int) {
+    var acc = 0
+    for i in 0 .. 10 {
+        if i == 3 {
+            continue
+        }
+        if i == 8 {
+            break
+        }
+        acc = acc +% i
+    }
+    let s = str_slice("ABCDE")
+    var byte_sum = 0
+    for idx, ch in s {
+        if idx == 2 {
+            continue
+        }
+        byte_sum = byte_sum +% ch
+    }
+    let b = "abc"
+    for ch in read b {
+        byte_sum = byte_sum +% ch
+    }
+    with var bb = try buf_new(16) {
+        try buf_append_bytes(inout bb, "XY")
+        for idx, ch in read bb {
+            byte_sum = byte_sum +% ch +% idx
+        }
+    } close buf_free(take bb)
+    with var xs = try list_new(Bytes, 4) {
+        _ = try list_push(inout xs, "short")
+        _ = try list_push(inout xs, try build_large_bytes(3))
+        _ = try list_push(inout xs, "tail")
+        for idx, item in read xs {
+            with var tmp = try buf_new(16) {
+                try buf_append_bytes(inout tmp, read item)
+                if idx == 1 {
+                    acc = acc +% buf_len(read tmp)
+                    continue
+                }
+                acc = acc +% bytes_len(read item)
+            } close buf_free(take tmp)
+        }
+        var wuffs_sum = 0
+        let n = list_len(read xs)
+        for i in 0 .. n {
+            let cp = xs[i]
+            wuffs_sum = wuffs_sum +% bytes_len(read cp)
+        }
+        acc = acc +% wuffs_sum
+    } close list_free(take xs)
+    return ok(acc +% byte_sum)
+}
+
+fn main() -> Int {
+    let a = unwrap_or(exercise_sso_and_drops(), -1)
+    let b = exercise_isolate_unwind()
+    let c = unwrap_or(exercise_for_loops_and_jumps(), -1)
+    print_int(a)
+    print_int(b)
+    print_int(c)
+    return 0
+}
+
+test "v05a_sso_for_and_isolate" {
+    let a = try exercise_sso_and_drops()
+    expect_eq(a, 9693)
+    expect_eq(exercise_isolate_unwind(), 99)
+    let c = try exercise_for_loops_and_jumps()
+    expect_eq(c, 879)
+    return ok(())
+}

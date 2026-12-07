@@ -1,0 +1,49 @@
+module V05Syntax
+
+derive(Eq, Hash, Ord)
+pub value struct MetricKey {
+    host_id: u32,
+    code: u16,
+}
+
+pub derive(Eq, Hash) wire(be) struct SensorFrame {
+    ts_ms: i64,
+    temp_c: f32,
+    voltage: f64,
+}
+
+derive(Eq, Ord)
+enum Event {
+    Tick(Int),
+    Sample(Float64),
+    Stop,
+}
+
+fn demo(xs: read List(Int), sl: Slice(static)) -> Float64 {
+    var acc = 0.0
+    for i in 0 .. 10 {
+        if i == 3 {
+            continue
+        }
+        if i == 8 {
+            break
+        }
+        acc = acc + 1.5e-2
+    }
+    for x in read xs {
+        if x == 0 {
+            break
+        }
+    }
+    for i, b in sl {
+        if i == 0 and b == 65 {
+            continue
+        }
+    }
+    for i, x in read xs {
+        if i > 4 and x < 0 {
+            break
+        }
+    }
+    return acc
+}

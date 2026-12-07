@@ -1064,6 +1064,8 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
         st->u.ret_st.value = parse_rhs_expr(p);
         return st;
     }
+    if (tok.kind == TK_BREAK) { (void)advance_tok(p); st->kind = ST_BREAK; return st; }
+    if (tok.kind == TK_CONTINUE) { (void)advance_tok(p); st->kind = ST_CONTINUE; return st; }
     if (tok.kind == TK_RETRY) { (void)advance_tok(p); st->kind = ST_RETRY; return st; }
     if (tok.kind == TK_YIELD) {
         (void)advance_tok(p);
@@ -1104,6 +1106,51 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
     return st;
 }
 
+static Stmt *parse_for_stmt(Parser *p, Stmt *st) {
+    assert(p != NULL);
+    assert(st != NULL);
+    (void)advance_tok(p);
+    Token first = expect_tok(p, TK_LOWER, "loop variable name");
+    if (match_tok(p, TK_COMMA)) {
+        Token second = expect_tok(p, TK_LOWER, "loop item name");
+        (void)expect_tok(p, TK_IN, "'in'");
+        st->kind = ST_FOR_EACH;
+        st->u.for_each_st.has_index = true;
+        copy_ident(st->u.for_each_st.index_name, first);
+        copy_ident(st->u.for_each_st.item_name, second);
+        st->u.for_each_st.has_read_kw = match_tok(p, TK_READ);
+        st->u.for_each_st.iter = parse_expr(p, false);
+        st->u.for_each_st.body = parse_block(p, &st->u.for_each_st.body_count);
+        return st;
+    }
+    (void)expect_tok(p, TK_IN, "'in'");
+    if (match_tok(p, TK_READ)) {
+        st->kind = ST_FOR_EACH;
+        st->u.for_each_st.has_index = false;
+        st->u.for_each_st.has_read_kw = true;
+        copy_ident(st->u.for_each_st.item_name, first);
+        st->u.for_each_st.iter = parse_expr(p, false);
+        st->u.for_each_st.body = parse_block(p, &st->u.for_each_st.body_count);
+        return st;
+    }
+    Expr *e0 = parse_expr(p, false);
+    if (match_tok(p, TK_DOTDOT)) {
+        st->kind = ST_FOR_RANGE;
+        copy_ident(st->u.for_range_st.var_name, first);
+        st->u.for_range_st.start = e0;
+        st->u.for_range_st.end = parse_expr(p, false);
+        st->u.for_range_st.body = parse_block(p, &st->u.for_range_st.body_count);
+        return st;
+    }
+    st->kind = ST_FOR_EACH;
+    st->u.for_each_st.has_index = false;
+    st->u.for_each_st.has_read_kw = false;
+    copy_ident(st->u.for_each_st.item_name, first);
+    st->u.for_each_st.iter = e0;
+    st->u.for_each_st.body = parse_block(p, &st->u.for_each_st.body_count);
+    return st;
+}
+
 static Stmt *parse_stmt(Parser *p) {
     Token tok = peek(p, 0u);
     Stmt *st = (Stmt *)arena_alloc(p->arena, sizeof(Stmt));
@@ -1118,6 +1165,9 @@ static Stmt *parse_stmt(Parser *p) {
         st->u.while_st.cond = parse_expr(p, false);
         st->u.while_st.body = parse_block(p, &st->u.while_st.body_count);
         return st;
+    }
+    if (tok.kind == TK_FOR) {
+        return parse_for_stmt(p, st);
     }
     if (tok.kind == TK_MATCH) {
         return parse_match_stmt(p, st);

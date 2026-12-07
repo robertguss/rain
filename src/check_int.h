@@ -14,6 +14,7 @@ typedef struct {
     bool is_linear;
     bool is_free;
     bool is_ptr_view;
+    bool is_for_borrow;
     bool is_arena_handle;
     bool is_managed;
     bool managed_by_arena_free;
@@ -41,6 +42,15 @@ typedef struct {
     uint32_t scope_depth;
     const Expr *loop_cond;
 } BlockSlice;
+
+typedef struct {
+    uint32_t env_base;
+    uint32_t scope_depth;
+    uint32_t when_depth;
+    uint32_t spawn_depth;
+    uint32_t isolate_depth;
+    bool outer_moved[RAIN_ENV_COUNT_MAX];
+} LoopFrame;
 
 typedef enum {
     YIELD_NONE = 0,
@@ -70,6 +80,8 @@ typedef struct {
     uint32_t spawn_min_scope;
     uint32_t pending_linear_temps;
     uint32_t managed_depth;
+    LoopFrame loop_stack[RAIN_AST_DEPTH_MAX];
+    uint32_t loop_depth;
     BlockSlice block_stack[RAIN_AST_DEPTH_MAX];
     uint32_t block_depth;
     const Stmt *cur_stmt;

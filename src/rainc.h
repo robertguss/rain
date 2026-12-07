@@ -9,7 +9,7 @@
 
 enum {
     RAIN_IDENT_LEN_MAX = 64,
-    RAIN_STR_LEN_MAX = 1024,
+    RAIN_STR_LEN_MAX = 65536,
     RAIN_AST_DEPTH_MAX = 128,
     RAIN_TOKEN_COUNT_MAX = 131072,
     RAIN_ENV_COUNT_MAX = 128,
@@ -32,7 +32,7 @@ enum {
     RAIN_WIRE_DEPTH_MAX = 16,
     RAIN_WIRE_SIZE_MAX = 1048576,
     RAIN_BLOCK_STMT_MAX = 512,
-    RAIN_MANAGED_COUNT_MAX = 128,
+    RAIN_MANAGED_COUNT_MAX = 256,
     RAIN_RESULT_TYPE_MAX = 128,
     RAIN_ARENA_TYPE_MAX = 64,
     RAIN_COWN_TYPE_MAX = 64,
@@ -47,7 +47,7 @@ enum {
 };
 
 _Static_assert(RAIN_IDENT_LEN_MAX == 64, "identifier buffer size invariant");
-_Static_assert(RAIN_STR_LEN_MAX == 1024, "bounded inline byte buffer invariant");
+_Static_assert(RAIN_STR_LEN_MAX == 65536, "bounded string literal invariant");
 _Static_assert(RAIN_AST_DEPTH_MAX >= 64, "minimum AST depth invariant");
 _Static_assert(RAIN_ARENA_CAP_BYTES > RAIN_SOURCE_BYTES_MAX, "arena exceeds max source");
 _Static_assert(RAIN_ARG_COUNT_MAX <= 64, "argument bound invariant");
@@ -77,6 +77,8 @@ typedef enum {
     TK_TRAIT,
     TK_IMPL,
     TK_FOR,
+    TK_IN,
+    TK_DERIVE,
     TK_EXTERN,
     TK_FN,
     TK_TEST,
@@ -85,6 +87,8 @@ typedef enum {
     TK_IF,
     TK_ELSE,
     TK_WHILE,
+    TK_BREAK,
+    TK_CONTINUE,
     TK_MATCH,
     TK_RETURN,
     TK_TRY,
@@ -448,6 +452,10 @@ typedef enum {
     ST_RETURN,
     ST_IF,
     ST_WHILE,
+    ST_FOR_RANGE,
+    ST_FOR_EACH,
+    ST_BREAK,
+    ST_CONTINUE,
     ST_MATCH,
     ST_WITH,
     ST_WITH_COWN,
@@ -522,6 +530,24 @@ struct Stmt {
             Stmt **body;
             uint32_t body_count;
         } while_st;
+        struct {
+            char var_name[RAIN_IDENT_LEN_MAX];
+            Expr *start;
+            Expr *end;
+            Stmt **body;
+            uint32_t body_count;
+        } for_range_st;
+        struct {
+            char index_name[RAIN_IDENT_LEN_MAX];
+            char item_name[RAIN_IDENT_LEN_MAX];
+            bool has_index;
+            bool has_read_kw;
+            Expr *iter;
+            TypeRef *iter_type;
+            TypeRef *item_type;
+            Stmt **body;
+            uint32_t body_count;
+        } for_each_st;
         struct {
             Expr *scrutinee;
             MatchArm *arms;
@@ -747,6 +773,7 @@ bool type_eq(const TypeRef *a, const TypeRef *b);
 bool type_assignable(const TypeRef *got, const TypeRef *want);
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);
+bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_cown(const Program *prog, const TypeRef *ty, uint32_t depth);
@@ -791,7 +818,7 @@ void emit_sim_core_runtime(FILE *out);
 void emit_sim_io_runtime(FILE *out);
 void emit_cap_runtime(FILE *out);
 void emit_sys_runtime(FILE *out);
-void emit_list_ops_for(FILE *out, const char *tn, const TypeRef *elem_ty);
+void emit_list_ops_for(FILE *out, const Program *prog, const char *tn, const TypeRef *elem_ty);
 void emit_map_seed_runtime(FILE *out);
 void emit_all_map_set_ops(FILE *out, const Program *prog, const MapSetTable *mst);
 

@@ -1423,4 +1423,130 @@ theorem atomic_rename_preserves_durable_snapshot
     rw [hv3_dst]
     rfl
 
+inductive SsoBytes where
+  | inline (len : Nat) (hle : len ≤ 23)
+  | heap (ptr : Loc) (len : Nat)
+  deriving DecidableEq, Repr
+
+def SsoBytes.empty : SsoBytes :=
+  .inline 0 (by decide)
+
+def SsoBytes.liveAllocs : SsoBytes → Nat
+  | .inline _ _ => 0
+  | .heap _ _ => 1
+
+def SsoBytes.moveOut (b : SsoBytes) : SsoBytes × SsoBytes :=
+  (b, SsoBytes.empty)
+
+def SsoBytes.drop (b : SsoBytes) (s : Store) : SsoBytes × Store :=
+  match b with
+  | .inline _ _ => (SsoBytes.empty, s)
+  | .heap l _ => (SsoBytes.empty, s.freeLoc l)
+
+theorem sso_move_drop_zero_leak (b : SsoBytes) (s : Store)
+    (hlive : ∀ l len, b = .heap l len → ∃ r p, s l = some { region := r, state := .alive p }) :
+    let moved := b.moveOut
+    let afterSrcDrop := moved.2.drop s
+    let afterDstDrop := moved.1.drop afterSrcDrop.2
+    let afterSecondDrop := afterDstDrop.1.drop afterDstDrop.2
+    moved.2.liveAllocs = 0 ∧
+    afterSrcDrop.2 = s ∧
+    afterDstDrop.1.liveAllocs = 0 ∧
+    afterSecondDrop = afterDstDrop ∧
+    (∀ l len, b = .heap l len →
+      (∃ r, afterDstDrop.2 l = some { region := r, state := .freed }) ∧
+      (∀ other, other ≠ l → afterDstDrop.2 other = s other)) := by
+  cases b with
+  | inline len hle =>
+    refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+    intro l n h
+    cases h
+  | heap ptr len =>
+    refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+    intro l n heq
+    injection heq with hl _
+    subst hl
+    rcases hlive ptr len rfl with ⟨r, p, hsl⟩
+    refine ⟨⟨r, ?_⟩, ?_⟩
+    · unfold SsoBytes.moveOut SsoBytes.drop SsoBytes.empty Store.freeLoc
+      simp [hsl]
+    · intro other hne
+      unfold SsoBytes.moveOut SsoBytes.drop SsoBytes.empty Store.freeLoc
+      simp [hne]
+
+structure LoopFrame where
+  loopDepth : Nat
+  managed : List Loc
+  unmanagedLive : List Loc
+  deriving DecidableEq, Repr
+
+def LoopFrame.r201Checked (f : LoopFrame) : Bool :=
+  f.unmanagedLive.isEmpty
+
+def Store.WellTrackedInLoop (s : Store) (f : LoopFrame) : Prop :=
+  ∀ l r p, s l = some { region := r, state := .alive p } → r ≥ f.loopDepth →
+    l ∈ f.managed ∨ l ∈ f.unmanagedLive
+
+def unwindLoopToBase (s : Store) (outerStack loopAllocs : List Loc) :
+    Store × List Loc × List Loc :=
+  let fullStack := pushCleanups outerStack loopAllocs
+  let localCount := loopAllocs.length
+  let localSlice := fullStack.take localCount
+  let remStack := fullStack.drop localCount
+  let res := unwindWithTrace s [] localSlice
+  (res.1, res.2, remStack)
+
+theorem loop_break_preserves_lifo_cleanup
+    (s : Store)
+    (outerStack loopAllocs : List Loc)
+    (f : LoopFrame)
+    (hfman : f.managed = loopAllocs.reverse)
+    (htrack : s.WellTrackedInLoop f)
+    (hr201 : f.r201Checked = true)
+    (hlocal : ∀ l, l ∈ loopAllocs → ∃ r p, s l = some { region := r, state := .alive p } ∧ r ≥ f.loopDepth) :
+    let out := unwindLoopToBase s outerStack loopAllocs
+    out.2.1 = loopAllocs.reverse ∧
+    out.2.2 = outerStack ∧
+    (∀ l r p, r ≥ f.loopDepth → out.1 l ≠ some { region := r, state := .alive p }) ∧
+    (∀ outer r st, s outer = some { region := r, state := st } → r < f.loopDepth →
+      out.1 outer = some { region := r, state := st }) := by
+  have hpush : pushCleanups outerStack loopAllocs = loopAllocs.reverse ++ outerStack :=
+    pushCleanups_acc outerStack loopAllocs
+  have hlen : loopAllocs.reverse.length = loopAllocs.length := List.length_reverse
+  have htake : (pushCleanups outerStack loopAllocs).take loopAllocs.length = loopAllocs.reverse := by
+    rw [hpush, ← hlen, List.take_left]
+  have hdrop : (pushCleanups outerStack loopAllocs).drop loopAllocs.length = outerStack := by
+    rw [hpush, ← hlen, List.drop_left]
+  have hman_local :
+      ∀ l, l ∈ f.managed → ∃ r p, s l = some { region := r, state := .alive p } ∧ r ≥ f.loopDepth := by
+    intro l hm
+    rw [hfman] at hm
+    exact hlocal l (List.mem_reverse.mp hm)
+  have hiso :
+      let iso : IsolateFrame :=
+        { isoDepth := f.loopDepth, managed := f.managed, unmanagedLive := f.unmanagedLive }
+      let sAfter := unwindCleanups s iso.managed
+      (∀ l r p, r ≥ iso.isoDepth → sAfter l ≠ some { region := r, state := .alive p }) ∧
+      (∀ outer r st, s outer = some { region := r, state := st } → r < iso.isoDepth →
+        sAfter outer = some { region := r, state := st }) :=
+    isolate_well_typed_zero_live_leaks s
+      { isoDepth := f.loopDepth, managed := f.managed, unmanagedLive := f.unmanagedLive }
+      htrack hr201 hman_local
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · unfold unwindLoopToBase
+    dsimp only
+    rw [htake, unwindWithTrace_acc]
+    simp
+  · unfold unwindLoopToBase
+    dsimp only
+    rw [hdrop]
+  · unfold unwindLoopToBase
+    dsimp only
+    rw [htake, unwindWithTrace_acc, ← hfman]
+    exact hiso.1
+  · unfold unwindLoopToBase
+    dsimp only
+    rw [htake, unwindWithTrace_acc, ← hfman]
+    exact hiso.2
+
 end RainCore

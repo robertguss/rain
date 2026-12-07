@@ -63,6 +63,8 @@ LOCKED_THEOREMS = [
     "RainCore.luf_path_compression_preserves_affine_diff",
     "RainCore.robin_hood_backshift_preserves_lookup",
     "RainCore.atomic_rename_preserves_durable_snapshot",
+    "RainCore.sso_move_drop_zero_leak",
+    "RainCore.loop_break_preserves_lifo_cleanup",
 ]
 
 MOD_PFX = r"(?:(?:private|protected|noncomputable|partial|opaque)\s+)*"

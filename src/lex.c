@@ -13,9 +13,11 @@ static const KwMap KEYWORD_TABLE[] = {
     {"value", TK_VALUE},     {"linear", TK_LINEAR}, {"arena", TK_ARENA},
     {"struct", TK_STRUCT},   {"enum", TK_ENUM},     {"const", TK_CONST},
     {"trait", TK_TRAIT},     {"impl", TK_IMPL},     {"for", TK_FOR},
-    {"extern", TK_EXTERN},   {"fn", TK_FN},         {"test", TK_TEST},
-    {"let", TK_LET},         {"var", TK_VAR},       {"if", TK_IF},
-    {"else", TK_ELSE},       {"while", TK_WHILE},   {"match", TK_MATCH},
+    {"in", TK_IN},           {"derive", TK_DERIVE}, {"extern", TK_EXTERN},
+    {"fn", TK_FN},           {"test", TK_TEST},     {"let", TK_LET},
+    {"var", TK_VAR},         {"if", TK_IF},         {"else", TK_ELSE},
+    {"while", TK_WHILE},     {"break", TK_BREAK},   {"continue", TK_CONTINUE},
+    {"match", TK_MATCH},
     {"return", TK_RETURN},   {"try", TK_TRY},       {"with", TK_WITH},
     {"close", TK_CLOSE},     {"defer", TK_DEFER},   {"when", TK_WHEN},
     {"cown", TK_COWN},       {"retry", TK_RETRY},   {"yield", TK_YIELD},
@@ -242,7 +244,7 @@ static bool lexer_scan_string(Lexer *lx) {
     lx->col += 1u;
     if (content_len > RAIN_STR_LEN_MAX) {
         diag_add(lx->dl, "R003", start_line, start_col,
-                 "string literal exceeds 1024 byte bound", "keep literals <= 1024 bytes");
+                 "string literal exceeds 65536 byte bound", "keep literals <= 65536 bytes");
         return false;
     }
     Token tok = {TK_STR, lx->source + content_start, content_len, start_line, start_col, 0};

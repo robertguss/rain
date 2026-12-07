@@ -239,6 +239,33 @@ static Expr *clone_expr_subst(MonoCtx *ctx, const Expr *e, const TypeSubst *sub,
     return out;
 }
 
+static void clone_stmt_conc(MonoCtx *ctx, const Stmt *st, Stmt *out,
+                            const TypeSubst *sub, uint32_t depth) {
+    RainArena *arena = ctx->arena;
+    if (st->kind == ST_WHEN && st->u.when_st.arm_count > 0u) {
+        size_t sz = sizeof(WhenArm) * (size_t)st->u.when_st.arm_count;
+        out->u.when_st.arms = (WhenArm *)arena_alloc(arena, sz);
+        for (uint32_t i = 0u; i < st->u.when_st.arm_count; i++) {
+            out->u.when_st.arms[i] = st->u.when_st.arms[i];
+            out->u.when_st.arms[i].body = clone_block_subst(ctx, st->u.when_st.arms[i].body,
+                                                            st->u.when_st.arms[i].body_count,
+                                                            sub, depth + 1u);
+        }
+    } else if (st->kind == ST_SCOPE && st->u.scope_st.spawn_count > 0u) {
+        size_t sz = sizeof(SpawnBlock) * (size_t)st->u.scope_st.spawn_count;
+        out->u.scope_st.spawns = (SpawnBlock *)arena_alloc(arena, sz);
+        for (uint32_t i = 0u; i < st->u.scope_st.spawn_count; i++) {
+            out->u.scope_st.spawns[i] = st->u.scope_st.spawns[i];
+            out->u.scope_st.spawns[i].body = clone_block_subst(ctx, st->u.scope_st.spawns[i].body,
+                                                               st->u.scope_st.spawns[i].body_count,
+                                                               sub, depth + 1u);
+        }
+    } else if (st->kind == ST_HANDLE) {
+        out->u.handle_st.body = clone_block_subst(ctx, st->u.handle_st.body,
+                                                  st->u.handle_st.body_count, sub, depth + 1u);
+    }
+}
+
 static Stmt *clone_stmt_ctrl(MonoCtx *ctx, const Stmt *st, Stmt *out,
                              const TypeSubst *sub, uint32_t depth) {
     assert(ctx != NULL);
@@ -254,6 +281,17 @@ static Stmt *clone_stmt_ctrl(MonoCtx *ctx, const Stmt *st, Stmt *out,
         out->u.while_st.cond = clone_expr_subst(ctx, st->u.while_st.cond, sub, depth + 1u);
         out->u.while_st.body = clone_block_subst(ctx, st->u.while_st.body,
                                                  st->u.while_st.body_count, sub, depth + 1u);
+    } else if (st->kind == ST_FOR_RANGE) {
+        out->u.for_range_st.start = clone_expr_subst(ctx, st->u.for_range_st.start,
+                                                     sub, depth + 1u);
+        out->u.for_range_st.end = clone_expr_subst(ctx, st->u.for_range_st.end, sub, depth + 1u);
+        out->u.for_range_st.body = clone_block_subst(ctx, st->u.for_range_st.body,
+                                                     st->u.for_range_st.body_count,
+                                                     sub, depth + 1u);
+    } else if (st->kind == ST_FOR_EACH) {
+        out->u.for_each_st.iter = clone_expr_subst(ctx, st->u.for_each_st.iter, sub, depth + 1u);
+        out->u.for_each_st.body = clone_block_subst(ctx, st->u.for_each_st.body,
+                                                    st->u.for_each_st.body_count, sub, depth + 1u);
     } else if (st->kind == ST_MATCH) {
         out->u.match_st.scrutinee = clone_expr_subst(ctx, st->u.match_st.scrutinee,
                                                      sub, depth + 1u);
@@ -276,27 +314,8 @@ static Stmt *clone_stmt_ctrl(MonoCtx *ctx, const Stmt *st, Stmt *out,
         out->u.with_cown_st.body = clone_block_subst(ctx, st->u.with_cown_st.body,
                                                      st->u.with_cown_st.body_count,
                                                      sub, depth + 1u);
-    } else if (st->kind == ST_WHEN && st->u.when_st.arm_count > 0u) {
-        size_t sz = sizeof(WhenArm) * (size_t)st->u.when_st.arm_count;
-        out->u.when_st.arms = (WhenArm *)arena_alloc(arena, sz);
-        for (uint32_t i = 0u; i < st->u.when_st.arm_count; i++) {
-            out->u.when_st.arms[i] = st->u.when_st.arms[i];
-            out->u.when_st.arms[i].body = clone_block_subst(ctx, st->u.when_st.arms[i].body,
-                                                            st->u.when_st.arms[i].body_count,
-                                                            sub, depth + 1u);
-        }
-    } else if (st->kind == ST_SCOPE && st->u.scope_st.spawn_count > 0u) {
-        size_t sz = sizeof(SpawnBlock) * (size_t)st->u.scope_st.spawn_count;
-        out->u.scope_st.spawns = (SpawnBlock *)arena_alloc(arena, sz);
-        for (uint32_t i = 0u; i < st->u.scope_st.spawn_count; i++) {
-            out->u.scope_st.spawns[i] = st->u.scope_st.spawns[i];
-            out->u.scope_st.spawns[i].body = clone_block_subst(ctx, st->u.scope_st.spawns[i].body,
-                                                               st->u.scope_st.spawns[i].body_count,
-                                                               sub, depth + 1u);
-        }
-    } else if (st->kind == ST_HANDLE) {
-        out->u.handle_st.body = clone_block_subst(ctx, st->u.handle_st.body,
-                                                  st->u.handle_st.body_count, sub, depth + 1u);
+    } else {
+        clone_stmt_conc(ctx, st, out, sub, depth);
     }
     return out;
 }
@@ -1369,6 +1388,32 @@ static void rewrite_unpack_stmt(MonoCtx *ctx, Stmt *st, MonoEnv *menv, uint32_t 
     }
 }
 
+static void rewrite_stmt_for(MonoCtx *ctx, Stmt *st, MonoEnv *menv,
+                             TypeRef *fn_ret, uint32_t d) {
+    if (st->kind == ST_FOR_RANGE) {
+        (void)rewrite_expr(ctx, st->u.for_range_st.start, menv, NULL, d + 1u);
+        (void)rewrite_expr(ctx, st->u.for_range_st.end, menv, NULL, d + 1u);
+        MonoEnv sub = *menv;
+        menv_push(&sub, st->u.for_range_st.var_name, type_make(ctx->arena, "Int", NULL, NULL));
+        rewrite_block(ctx, st->u.for_range_st.body, st->u.for_range_st.body_count,
+                      &sub, fn_ret, d + 1u);
+    } else if (st->kind == ST_FOR_EACH) {
+        TypeRef *it = rewrite_expr(ctx, st->u.for_each_st.iter, menv, NULL, d + 1u);
+        MonoEnv sub = *menv;
+        if (st->u.for_each_st.has_index) {
+            menv_push(&sub, st->u.for_each_st.index_name,
+                      type_make(ctx->arena, "Int", NULL, NULL));
+        }
+        TypeRef *elt = type_make(ctx->arena, "Int", NULL, NULL);
+        if (it != NULL && strcmp(it->name, "List") == 0 && it->arg0 != NULL) {
+            elt = it->arg0;
+        }
+        menv_push(&sub, st->u.for_each_st.item_name, elt);
+        rewrite_block(ctx, st->u.for_each_st.body, st->u.for_each_st.body_count,
+                      &sub, fn_ret, d + 1u);
+    }
+}
+
 static void rewrite_stmt_extra(MonoCtx *ctx, Stmt *st, MonoEnv *menv,
                                TypeRef *fn_ret, uint32_t d) {
     assert(ctx != NULL);
@@ -1417,6 +1462,8 @@ static void rewrite_stmt_extra(MonoCtx *ctx, Stmt *st, MonoEnv *menv,
     } else if (st->kind == ST_HANDLE) {
         MonoEnv sub = *menv;
         rewrite_block(ctx, st->u.handle_st.body, st->u.handle_st.body_count, &sub, fn_ret, d + 1u);
+    } else if (st->kind == ST_FOR_RANGE || st->kind == ST_FOR_EACH) {
+        rewrite_stmt_for(ctx, st, menv, fn_ret, d);
     } else if (st->kind == ST_CALL) {
         (void)rewrite_expr(ctx, st->u.call_st.call_expr, menv, NULL, d + 1u);
     }

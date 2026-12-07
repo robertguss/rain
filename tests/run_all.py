@@ -195,6 +195,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/v04b_map_set.rain", ["57184", "210", "300"]),
         ("examples/v04c_io_std.rain", ["8192", "19", "1", "0"]),
         ("examples/workloads/resp_db.rain", ["1111"]),
+        ("examples/v05a_sso_for.rain", ["9693", "99", "879"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for rel, want in expected:
@@ -4247,6 +4248,191 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
     )
 
 
+def check_v05a_sso_and_for(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v05a_sso_for.rain"], env=env)
+    if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+        raise AssertionError(f"v05a inline test failed: {tr.stdout} {tr.stderr}")
+
+    sr = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--seeds",
+            "50",
+            "--faults",
+            "oom",
+            "--rate",
+            "25",
+            "--mode",
+            "run",
+            "--json",
+            "examples/v05a_sso_for.rain",
+        ],
+        env=env,
+    )
+    if sr.returncode != 0:
+        raise AssertionError(f"v05a OOM sim failed: {sr.stdout} {sr.stderr}")
+    srep = json.loads(sr.stdout)
+    if not srep.get("ok") or srep.get("passed") != 50 or srep.get("faults_injected", 0) < 10:
+        raise AssertionError(f"v05a OOM sim unexpected: {srep}")
+
+    neg_cases = [
+        (
+            "for_map_rejected",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    with var m = try map_new(Int, Int, 8) {\n"
+            "        for k in read m { _ = k }\n"
+            "        return ok(0)\n"
+            "    } close map_free(take m)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R303",
+        ),
+        (
+            "for_set_rejected",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    with var s = try set_new(Int, 8) {\n"
+            "        for k in read s { _ = k }\n"
+            "        return ok(0)\n"
+            "    } close set_free(take s)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R303",
+        ),
+        (
+            "for_mutate_container",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    with var xs = try list_new(Int, 4) {\n"
+            "        for x in read xs { _ = try list_push(inout xs, x) }\n"
+            "        return ok(0)\n"
+            "    } close list_free(take xs)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R104",
+        ),
+        (
+            "for_move_container",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    var xs = try list_new(Int, 4)\n"
+            "    for x in read xs { _ = x\n list_free(take xs)\n break }\n"
+            "    return ok(0)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R105",
+        ),
+        (
+            "for_move_borrowed_elem",
+            "fn consume(b: take Bytes) -> Int { return bytes_len(read b) }\n"
+            "fn bad() -> Result(Int, Int) {\n"
+            "    with var xs = try list_new(Bytes, 4) {\n"
+            "        for item in read xs { _ = consume(take item) }\n"
+            "        return ok(0)\n"
+            "    } close list_free(take xs)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R106",
+        ),
+        (
+            "for_missing_read_nonfree",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    with var xs = try list_new(Int, 4) {\n"
+            "        for x in xs { _ = x }\n"
+            "        return ok(0)\n"
+            "    } close list_free(take xs)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R310",
+        ),
+        (
+            "break_unmanaged_linear",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    for i in 0 .. 4 {\n"
+            "        var b = try buf_new(8)\n"
+            "        if i == 1 { break }\n"
+            "        buf_free(take b)\n"
+            "    }\n"
+            "    return ok(0)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R201",
+        ),
+        (
+            "continue_unmanaged_linear",
+            "fn bad() -> Result(Int, Int) {\n"
+            "    for i in 0 .. 4 {\n"
+            "        var b = try buf_new(8)\n"
+            "        if i == 1 { continue }\n"
+            "        buf_free(take b)\n"
+            "    }\n"
+            "    return ok(0)\n"
+            "}\nfn main() -> Int { return 0 }\n",
+            "R201",
+        ),
+        (
+            "break_outside_loop",
+            "fn main() -> Int { break\n return 0 }\n",
+            "R306",
+        ),
+        (
+            "continue_outside_loop",
+            "fn main() -> Int { continue\n return 0 }\n",
+            "R306",
+        ),
+        (
+            "break_across_isolate",
+            "fn main() -> Int {\n"
+            "    for i in 0 .. 3 {\n"
+            "        _ = isolate { if i == 1 { break }\n yield 0 }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n",
+            "R608",
+        ),
+        (
+            "break_across_when",
+            "fn main() -> Int {\n"
+            "    with cown c = 1 {\n"
+            "        for i in 0 .. 3 {\n"
+            "            _ = i\n"
+            "            when (c) { break }\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n",
+            "R605",
+        ),
+        (
+            "for_reassign_loop_var",
+            "fn main() -> Int {\n"
+            "    for i in 0 .. 3 { i = 2 }\n"
+            "    return 0\n"
+            "}\n",
+            "R302",
+        ),
+        (
+            "break_moves_outer_nonfree",
+            "fn consume(b: take Bytes) -> Int { return bytes_len(read b) }\n"
+            "fn main() -> Int {\n"
+            "    let s = \"hello-world-heap-bytes-over-23\"\n"
+            "    for i in 0 .. 3 {\n"
+            "        if i == 1 { _ = consume(take s)\n break }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n",
+            "R208",
+        ),
+    ]
+    with tempfile.TemporaryDirectory(prefix="rain-v05a-") as td_s:
+        td = pathlib.Path(td_s)
+        for cname, src, want_code in neg_cases:
+            p = td / f"{cname}.rain"
+            p.write_text(src)
+            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            if r.returncode == 0 or want_code not in r.stdout:
+                raise AssertionError(
+                    f"v05a negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
+                )
+    print(
+        f"PASS [v0.5a 32B SSO Bytes + for/break/continue] inline tests, 50/50 OOM sim "
+        f"({srep['faults_injected']} faults, 0 leaks), {len(neg_cases)} negative safety gates"
+    )
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -4281,6 +4467,7 @@ def main() -> int:
         check_v04c_io_std_parallel_vopr(cache_dir)
         check_v04d_resp_db_vopr_hammer(cache_dir)
         check_v04_adversarial_regressions(cache_dir)
+        check_v05a_sso_and_for(cache_dir)
         check_deterministic_sim(cache_dir)
         check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)

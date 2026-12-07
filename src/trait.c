@@ -578,6 +578,36 @@ static void scan_gen_bounds_expr(const Program *prog, const FnDef *fn, GenVarSco
     }
 }
 
+static void scan_gen_bounds_ctrl(const Program *prog, const FnDef *fn, GenVarScope *gs,
+                                 const Stmt *st, DiagList *dl) {
+    if (st->kind == ST_MATCH) {
+        scan_gen_bounds_expr(prog, fn, gs, st->u.match_st.scrutinee, dl);
+        for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
+            scan_gen_bounds_block(prog, fn, gs, st->u.match_st.arms[a].body,
+                                  st->u.match_st.arms[a].body_count, dl);
+        }
+    } else if (st->kind == ST_WITH) {
+        scan_gen_bounds_expr(prog, fn, gs, st->u.with_st.init, dl);
+        scan_gen_bounds_block(prog, fn, gs, st->u.with_st.body, st->u.with_st.body_count, dl);
+    } else if (st->kind == ST_WITH_COWN) {
+        scan_gen_bounds_expr(prog, fn, gs, st->u.with_cown_st.init, dl);
+        scan_gen_bounds_block(prog, fn, gs, st->u.with_cown_st.body,
+                              st->u.with_cown_st.body_count, dl);
+    } else if (st->kind == ST_WHEN) {
+        for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+            scan_gen_bounds_block(prog, fn, gs, st->u.when_st.arms[a].body,
+                                  st->u.when_st.arms[a].body_count, dl);
+        }
+    } else if (st->kind == ST_SCOPE) {
+        for (uint32_t sp = 0u; sp < st->u.scope_st.spawn_count; sp++) {
+            scan_gen_bounds_block(prog, fn, gs, st->u.scope_st.spawns[sp].body,
+                                  st->u.scope_st.spawns[sp].body_count, dl);
+        }
+    } else if (st->kind == ST_HANDLE) {
+        scan_gen_bounds_block(prog, fn, gs, st->u.handle_st.body, st->u.handle_st.body_count, dl);
+    }
+}
+
 static void scan_gen_bounds_stmt(const Program *prog, const FnDef *fn, GenVarScope *gs,
                                  const Stmt *st, DiagList *dl) {
     assert(st != NULL);
@@ -613,31 +643,17 @@ static void scan_gen_bounds_stmt(const Program *prog, const FnDef *fn, GenVarSco
     } else if (st->kind == ST_WHILE) {
         scan_gen_bounds_expr(prog, fn, gs, st->u.while_st.cond, dl);
         scan_gen_bounds_block(prog, fn, gs, st->u.while_st.body, st->u.while_st.body_count, dl);
-    } else if (st->kind == ST_MATCH) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.match_st.scrutinee, dl);
-        for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
-            scan_gen_bounds_block(prog, fn, gs, st->u.match_st.arms[a].body,
-                                  st->u.match_st.arms[a].body_count, dl);
-        }
-    } else if (st->kind == ST_WITH) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.with_st.init, dl);
-        scan_gen_bounds_block(prog, fn, gs, st->u.with_st.body, st->u.with_st.body_count, dl);
-    } else if (st->kind == ST_WITH_COWN) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.with_cown_st.init, dl);
-        scan_gen_bounds_block(prog, fn, gs, st->u.with_cown_st.body,
-                              st->u.with_cown_st.body_count, dl);
-    } else if (st->kind == ST_WHEN) {
-        for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
-            scan_gen_bounds_block(prog, fn, gs, st->u.when_st.arms[a].body,
-                                  st->u.when_st.arms[a].body_count, dl);
-        }
-    } else if (st->kind == ST_SCOPE) {
-        for (uint32_t sp = 0u; sp < st->u.scope_st.spawn_count; sp++) {
-            scan_gen_bounds_block(prog, fn, gs, st->u.scope_st.spawns[sp].body,
-                                  st->u.scope_st.spawns[sp].body_count, dl);
-        }
-    } else if (st->kind == ST_HANDLE) {
-        scan_gen_bounds_block(prog, fn, gs, st->u.handle_st.body, st->u.handle_st.body_count, dl);
+    } else if (st->kind == ST_FOR_RANGE) {
+        scan_gen_bounds_expr(prog, fn, gs, st->u.for_range_st.start, dl);
+        scan_gen_bounds_expr(prog, fn, gs, st->u.for_range_st.end, dl);
+        scan_gen_bounds_block(prog, fn, gs, st->u.for_range_st.body,
+                              st->u.for_range_st.body_count, dl);
+    } else if (st->kind == ST_FOR_EACH) {
+        scan_gen_bounds_expr(prog, fn, gs, st->u.for_each_st.iter, dl);
+        scan_gen_bounds_block(prog, fn, gs, st->u.for_each_st.body,
+                              st->u.for_each_st.body_count, dl);
+    } else {
+        scan_gen_bounds_ctrl(prog, fn, gs, st, dl);
     }
 }
 

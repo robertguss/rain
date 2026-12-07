@@ -5,10 +5,10 @@ from typing import List, Tuple
 
 KEYWORDS = {
     "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
-    "trait", "impl", "for", "extern", "fn", "test", "let", "var", "if", "else", "while",
-    "match", "return", "try", "with", "close", "defer", "when", "cown", "retry", "yield",
-    "isolate", "handle", "scope", "spawn", "read", "inout", "take", "ok", "err",
-    "true", "false", "and", "or", "not",
+    "trait", "impl", "for", "in", "derive", "extern", "fn", "test", "let", "var", "if",
+    "else", "while", "break", "continue", "match", "return", "try", "with", "close",
+    "defer", "when", "cown", "retry", "yield", "isolate", "handle", "scope", "spawn",
+    "read", "inout", "take", "ok", "err", "true", "false", "and", "or", "not",
 }
 BIN_OPS = {
     "->", "=>", "==", "!=", "<=", ">=", "+%", "-%", "*%",
@@ -23,7 +23,7 @@ UNARY_PREV = {
 }
 TOP_STARTERS = {
     "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
-    "trait", "impl", "extern", "fn", "test",
+    "trait", "impl", "derive", "extern", "fn", "test",
 }
 
 
@@ -89,7 +89,20 @@ def tokenize_rain(src: str, forbid_comments: bool = False) -> List[Tuple[str, st
             j = i + 1
             while j < n and src[j].isdigit():
                 j += 1
-            tokens.append(("INT", src[i:j]))
+            is_flt = False
+            if j + 1 < n and src[j] == "." and src[j + 1].isdigit():
+                is_flt = True
+                j += 1
+                while j < n and src[j].isdigit():
+                    j += 1
+            if j < n and src[j] in ("e", "E"):
+                is_flt = True
+                j += 1
+                if j < n and src[j] in ("+", "-"):
+                    j += 1
+                while j < n and src[j].isdigit():
+                    j += 1
+            tokens.append(("FLOAT" if is_flt else "INT", src[i:j]))
             i = j
             continue
         if c.isalpha() or c == "_":
@@ -188,7 +201,7 @@ def is_inline_brace(buf: List[Tuple[str, str]], depth: int, paren_depth: int) ->
     if paren_depth > 0:
         return True
     block_kws = (
-        "fn", "trait", "impl", "handle", "match", "if", "else", "while", "with",
+        "fn", "trait", "impl", "handle", "match", "if", "else", "while", "for", "with",
         "when", "scope", "spawn", "defer", "isolate",
     )
     if any(t[1] in block_kws for t in buf):
