@@ -198,6 +198,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/v05a_sso_for.rain", ["9693", "99", "879"]),
         ("examples/v05b_float_derive.rain", ["3.1415926535897931"]),
         ("examples/v05c_io_std.rain", ["29", "13", "47"]),
+        ("examples/v06a_closures.rain", ["319"]),
         ("examples/workloads/telemetry_node.rain", ["2225"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
@@ -5006,6 +5007,223 @@ def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path) -> None:
     )
 
 
+def check_v06a_closures(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    r = run_cmd(
+        [sys.executable, str(RAIN_CLI), "test", "--sanitize", "--json", "examples/v06a_closures.rain"],
+        env=env,
+    )
+    if r.returncode != 0:
+        raise AssertionError(f"v06a_closures.rain test failed: {r.stdout} {r.stderr}")
+    r_sort = run_cmd(
+        [sys.executable, str(RAIN_CLI), "test", "--sanitize", "--json", "std/sort.rain"],
+        env=env,
+    )
+    if r_sort.returncode != 0:
+        raise AssertionError(f"std/sort.rain (sort_by) failed: {r_sort.stdout} {r_sort.stderr}")
+    neg_cases = [
+        (
+            "r105_return_closure",
+            "R105",
+            "module BadRetClos\n"
+            "fn make() -> fn(Int) -> Int {\n"
+            "    return |x: Int| -> Int { return x }\n"
+            "}\n"
+            "fn main() -> Int { return 0 }\n",
+        ),
+        (
+            "r105_struct_field",
+            "R105",
+            "module BadStructClos\n"
+            "struct Box { cb: fn(Int) -> Int }\n"
+            "fn main() -> Int { return 0 }\n",
+        ),
+        (
+            "r105_list_elem",
+            "R105",
+            "module BadListClos\n"
+            "fn f(xs: read List(fn(Int) -> Int)) -> Int { return list_len(read xs) }\n"
+            "fn main() -> Int { return 0 }\n",
+        ),
+        (
+            "r105_var_binding",
+            "R105",
+            "module BadVarClos\n"
+            "fn main() -> Int {\n"
+            "    var f = |x: Int| -> Int { return x }\n"
+            "    return f(1)\n"
+            "}\n",
+        ),
+        (
+            "r105_spawn_capture",
+            "R105",
+            "module BadSpawnClos\n"
+            "fn main() -> Int {\n"
+            "    let f = |x: Int| -> Int { return x }\n"
+            "    scope {\n"
+            "        spawn [f] {\n"
+            "            _ = f(1)\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n",
+        ),
+        (
+            "r107_inout_and_read_cap",
+            "R107",
+            "module BadAlias1\n"
+            "fn run(a: inout Int, f: fn(Int) -> Int) -> Int {\n"
+            "    a = a +% 1\n"
+            "    return f(a)\n"
+            "}\n"
+            "fn main() -> Int {\n"
+            "    var x = 5\n"
+            "    return run(inout x, |v| { return v +% x })\n"
+            "}\n",
+        ),
+        (
+            "r107_read_cap_then_inout",
+            "R107",
+            "module BadAlias2\n"
+            "fn run(f: fn(Int) -> Int, a: inout Int) -> Int {\n"
+            "    a = a +% 1\n"
+            "    return f(a)\n"
+            "}\n"
+            "fn main() -> Int {\n"
+            "    var x = 5\n"
+            "    return run(|v| { return v +% x }, inout x)\n"
+            "}\n",
+        ),
+        (
+            "r107_two_mut_closures",
+            "R107",
+            "module BadAlias3\n"
+            "fn both(f: fn() -> Int, g: fn() -> Int) -> Int { return f() +% g() }\n"
+            "fn main() -> Int {\n"
+            "    var x = 1\n"
+            "    return both(|| { x = x +% 1\n return x }, || { x = x +% 2\n return x })\n"
+            "}\n",
+        ),
+        (
+            "r107_read_while_mut_closure_live",
+            "R107",
+            "module BadAlias4\n"
+            "fn main() -> Int {\n"
+            "    var x = 1\n"
+            "    let f = || -> Int { x = x +% 1\n return x }\n"
+            "    let snap = x\n"
+            "    return snap +% f()\n"
+            "}\n",
+        ),
+        (
+            "r203_take_outer_linear",
+            "R203",
+            "module BadTakeLin\n"
+            "fn call_it(f: fn() -> Unit) -> Unit { f() }\n"
+            "fn main() -> Int {\n"
+            "    let r = list_new(Int, 4)\n"
+            "    match r {\n"
+            "        ok(xs) => {\n"
+            "            call_it(|| { list_free(take xs) })\n"
+            "            list_free(take xs)\n"
+            "        }\n"
+            "        err(e) => { _ = e }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n",
+        ),
+        (
+            "r501_panic_closure_in_pure_param",
+            "R501",
+            "module BadPanicClos\n"
+            "fn apply(x: Int, f: fn(Int) -> Int) -> Int { return f(x) }\n"
+            "fn main() -> Int with Panic {\n"
+            "    return apply(2, |v: Int| -> Int with Panic { return 10 / v })\n"
+            "}\n",
+        ),
+        (
+            "r501_unhandled_cap_in_closure",
+            "R501",
+            "module BadCapClos\n"
+            "fn run(f: fn() -> Int) -> Int { return f() }\n"
+            "fn main() -> Int {\n"
+            "    return run(|| { return clock_now_ms() })\n"
+            "}\n",
+        ),
+        (
+            "r501_call_panic_fn_param_without_panic",
+            "R501",
+            "module BadCallPanicParam\n"
+            "fn apply(x: Int, f: fn(Int) -> Int with Panic) -> Int { return f(x) }\n"
+            "fn main() -> Int { return 0 }\n",
+        ),
+        (
+            "r503_overflow_in_panic_free_closure",
+            "R503",
+            "module BadOvfClos\n"
+            "fn apply(x: Int, f: fn(Int) -> Int) -> Int { return f(x) }\n"
+            "fn main() -> Int {\n"
+            "    return apply(5, |v| { return v + 1 })\n"
+            "}\n",
+        ),
+        (
+            "r606_call_closure_in_when",
+            "R606",
+            "module BadWhenClos\n"
+            "fn run(f: fn(Int) -> Int) -> Int {\n"
+            "    with cown c = 1 {\n"
+            "        when (inout c) {\n"
+            "            c = f(c)\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+            "fn main() -> Int { return 0 }\n",
+        ),
+        (
+            "r606_call_hof_in_when",
+            "R606",
+            "module BadWhenHof\n"
+            "fn apply(x: Int, f: fn(Int) -> Int) -> Int { return f(x) }\n"
+            "fn main() -> Int {\n"
+            "    with cown c = 1 {\n"
+            "        when (inout c) {\n"
+            "            c = apply(c, |v| { return v +% 1 })\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n",
+        ),
+        (
+            "r608_outer_closure_in_isolate",
+            "R608",
+            "module BadIsoClos\n"
+            "fn run(f: fn(Int) -> Int) -> Result(Int, Int) {\n"
+            "    return isolate { yield f(1) }\n"
+            "}\n"
+            "fn main() -> Int { return 0 }\n",
+        ),
+    ]
+    with tempfile.TemporaryDirectory(prefix="rain-v06a-neg-") as td_s:
+        td = pathlib.Path(td_s)
+        for name, want_code, src in neg_cases:
+            p = td / f"{name}.rain"
+            p.write_text(src)
+            cr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            if cr.returncode == 0:
+                raise AssertionError(f"v06a negative {name} unexpectedly succeeded")
+            payload = json.loads(cr.stdout)
+            codes = [d.get("code") for d in payload.get("diagnostics", [])]
+            if want_code not in codes:
+                raise AssertionError(
+                    f"v06a negative {name}: expected {want_code}, got {codes}: {payload}"
+                )
+    print(
+        f"PASS [v0.6a Closures & Sort.sort_by] examples/v06a_closures.rain + std/sort.rain "
+        f"+ {len(neg_cases)} negative gates (R105/R107/R203/R501/R503/R606/R608)"
+    )
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -5044,6 +5262,7 @@ def main() -> int:
         check_v05b_float_and_derive(cache_dir)
         check_v05c_io_std_and_dwarf(cache_dir)
         check_v05d_telemetry_vopr_hammer(cache_dir)
+        check_v06a_closures(cache_dir)
         for suite in ("loops", "emitter", "traits", "io", "library", "tooling"):
             result = run_cmd([sys.executable, "-B", f"tests/pr4_{suite}.py"],
                              env={"RAIN_CACHE_DIR": str(cache_dir)})

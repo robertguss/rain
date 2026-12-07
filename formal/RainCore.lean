@@ -1793,4 +1793,68 @@ theorem float_total_order_sound
     · unfold Ieee64.totalEq
       exact of_decide_eq_true
 
+structure CaptureRef where
+  frameDepth : Nat
+  slotId : Nat
+  isMut : Bool
+deriving DecidableEq, Repr
+
+structure LocalClosure where
+  originDepth : Nat
+  captures : List CaptureRef
+  capMask : Nat
+  mayPanic : Bool
+deriving DecidableEq, Repr
+
+def CaptureRef.liveAt (activeDepth : Nat) (r : CaptureRef) : Prop :=
+  r.frameDepth ≤ activeDepth
+
+def LocalClosure.capturesWithin (c : LocalClosure) : Prop :=
+  ∀ r, r ∈ c.captures → r.frameDepth ≤ c.originDepth
+
+def LocalClosure.nonEscapingAt (c : LocalClosure) (callDepth : Nat) : Prop :=
+  c.originDepth ≤ callDepth
+
+def LocalClosure.allCapturesLive (activeDepth : Nat) (c : LocalClosure) : Prop :=
+  ∀ r, r ∈ c.captures → r.liveAt activeDepth
+
+def LocalClosure.effectsValid
+    (c : LocalClosure) (callerCaps : Nat) (paramAllowsPanic : Bool) : Prop :=
+  (c.capMask &&& callerCaps) = c.capMask ∧
+  (c.mayPanic = true → paramAllowsPanic = true)
+
+def LocalClosure.disjointFromMut (c : LocalClosure) (target : CaptureRef) : Prop :=
+  ∀ r, r ∈ c.captures → r.frameDepth ≠ target.frameDepth ∨ r.slotId ≠ target.slotId
+
+theorem non_escaping_closure_frame_sound
+    (c : LocalClosure)
+    (callDepth calleeDepth callerCaps : Nat)
+    (paramAllowsPanic : Bool)
+    (mutTarget : CaptureRef)
+    (hcap : c.capturesWithin)
+    (hnesc : c.nonEscapingAt callDepth)
+    (hcall : callDepth ≤ calleeDepth)
+    (heff : c.effectsValid callerCaps paramAllowsPanic)
+    (hdisj : c.disjointFromMut mutTarget) :
+    c.allCapturesLive calleeDepth ∧
+    c.allCapturesLive callDepth ∧
+    (paramAllowsPanic = false → c.mayPanic = false) ∧
+    (c.capMask &&& callerCaps) = c.capMask ∧
+    (∀ r, r ∈ c.captures → ¬(r.frameDepth = mutTarget.frameDepth ∧ r.slotId = mutTarget.slotId)) := by
+  refine ⟨?_, ?_, ?_, heff.1, ?_⟩
+  · intro r hr
+    exact Nat.le_trans (hcap r hr) (Nat.le_trans hnesc hcall)
+  · intro r hr
+    exact Nat.le_trans (hcap r hr) hnesc
+  · intro hnp
+    cases hp : c.mayPanic
+    · rfl
+    · have hcontra := heff.2 hp
+      rw [hnp] at hcontra
+      cases hcontra
+  · intro r hr hpair
+    rcases hdisj r hr with hfd | hsid
+    · exact hfd hpair.1
+    · exact hsid hpair.2
+
 end RainCore

@@ -25,6 +25,9 @@ enum {
     RAIN_TRAIT_METHOD_MAX = 16,
     RAIN_REGION_PARAM_MAX = 8,
     RAIN_TYPE_PARAM_MAX = 8,
+    RAIN_FN_TYPE_PARAM_MAX = 8,
+    RAIN_CLOSURE_CAP_MAX = 16,
+    RAIN_FN_TYPE_MAX = 64,
     RAIN_IMPORT_COUNT_MAX = 32,
     RAIN_TEST_COUNT_MAX = 64,
     RAIN_DECL_COUNT_MAX = 1024,
@@ -208,6 +211,16 @@ typedef enum {
 } EmitMode;
 
 typedef struct TypeRef TypeRef;
+typedef struct FnTypeSig FnTypeSig;
+
+struct FnTypeSig {
+    ParamMode param_modes[RAIN_FN_TYPE_PARAM_MAX];
+    char param_regions[RAIN_FN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
+    TypeRef *param_types[RAIN_FN_TYPE_PARAM_MAX];
+    uint32_t param_count;
+    TypeRef *ret_type;
+    uint32_t effects;
+};
 
 struct TypeRef {
     char name[RAIN_IDENT_LEN_MAX];
@@ -215,6 +228,7 @@ struct TypeRef {
     TypeRef *arg1;
     TypeRef *extra_args[RAIN_REGION_PARAM_MAX];
     uint32_t extra_arg_count;
+    FnTypeSig *fn_sig;
 };
 
 typedef struct {
@@ -316,8 +330,35 @@ typedef enum {
     EX_OK,
     EX_ERR,
     EX_WHEN,
-    EX_ISOLATE
+    EX_ISOLATE,
+    EX_CLOSURE,
+    EX_FN_REF
 } ExprKind;
+
+typedef struct {
+    char name[RAIN_IDENT_LEN_MAX];
+    TypeRef *type_ref;
+    bool is_mut;
+    bool is_free;
+    uint32_t scope_depth;
+} ClosureCapture;
+
+typedef struct {
+    ParamDef params[RAIN_FN_TYPE_PARAM_MAX];
+    bool param_has_type[RAIN_FN_TYPE_PARAM_MAX];
+    uint32_t param_count;
+    TypeRef *ret_annot;
+    uint32_t eff_annot;
+    Stmt **body;
+    uint32_t body_count;
+    ClosureCapture captures[RAIN_CLOSURE_CAP_MAX];
+    uint32_t capture_count;
+    uint32_t emit_id;
+    TypeRef *resolved_ret;
+    uint32_t used_effects;
+    bool uses_cown_sync;
+    bool uses_scope;
+} ClosureData;
 
 typedef struct {
     char cowns[RAIN_WHEN_COWN_MAX][RAIN_IDENT_LEN_MAX];
@@ -390,6 +431,8 @@ struct Expr {
             char callee[RAIN_IDENT_LEN_MAX];
             CallArg *args;
             uint32_t arg_count;
+            bool is_closure_call;
+            TypeRef *closure_type;
         } call;
         struct {
             char struct_name[RAIN_IDENT_LEN_MAX];
@@ -419,6 +462,12 @@ struct Expr {
             Stmt **body;
             uint32_t body_count;
         } isolate_ex;
+        ClosureData *closure;
+        struct {
+            char mod_name[RAIN_IDENT_LEN_MAX];
+            char fn_name[RAIN_IDENT_LEN_MAX];
+            uint32_t emit_id;
+        } fn_ref;
     } u;
 };
 
@@ -796,6 +845,8 @@ bool type_eq(const TypeRef *a, const TypeRef *b);
 bool type_assignable(const TypeRef *got, const TypeRef *want);
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);
+bool type_is_fn(const TypeRef *ty);
+bool type_has_fn(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t depth);

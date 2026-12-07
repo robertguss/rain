@@ -88,13 +88,79 @@ static void leave_depth(Parser *p) {
     p->depth -= 1u;
 }
 
-static TypeRef *parse_type(Parser *p) {
+static TypeRef *parse_type_mode(Parser *p, bool allow_fn_eff);
+static Stmt **parse_block(Parser *p, uint32_t *out_count);
+
+static TypeRef *parse_fn_type(Parser *p, bool allow_eff) {
+    assert(p != NULL);
+    (void)expect_tok(p, TK_FN, "'fn'");
+    (void)expect_tok(p, TK_LPAREN, "'('");
+    TypeRef *ty = type_make(p->arena, "@fn", NULL, NULL);
+    FnTypeSig *sig = (FnTypeSig *)arena_alloc(p->arena, sizeof(FnTypeSig));
+    ty->fn_sig = sig;
+    while (peek(p, 0u).kind != TK_RPAREN && peek(p, 0u).kind != TK_EOF && !p->failed) {
+        if (sig->param_count >= RAIN_FN_TYPE_PARAM_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "too many fn type parameters", "keep fn type parameters <= 8");
+            p->failed = true;
+            break;
+        }
+        uint32_t idx = sig->param_count;
+        if (peek(p, 0u).kind == TK_LOWER && peek(p, 1u).kind == TK_COLON) {
+            (void)advance_tok(p);
+            (void)advance_tok(p);
+        }
+        ParamMode pm = MODE_TAKE;
+        if (match_tok(p, TK_READ)) {
+            pm = MODE_READ;
+            if (match_tok(p, TK_LBRACKET)) {
+                copy_ident(sig->param_regions[idx], expect_tok(p, TK_LOWER, "region name"));
+                (void)expect_tok(p, TK_RBRACKET, "']'");
+            }
+        } else if (match_tok(p, TK_INOUT)) {
+            pm = MODE_INOUT;
+            if (match_tok(p, TK_LBRACKET)) {
+                copy_ident(sig->param_regions[idx], expect_tok(p, TK_LOWER, "region name"));
+                (void)expect_tok(p, TK_RBRACKET, "']'");
+            }
+        } else {
+            (void)match_tok(p, TK_TAKE);
+        }
+        sig->param_modes[idx] = pm;
+        sig->param_types[idx] = parse_type_mode(p, true);
+        sig->param_count += 1u;
+        if (!match_tok(p, TK_COMMA)) { break; }
+    }
+    (void)expect_tok(p, TK_RPAREN, "')'");
+    (void)expect_tok(p, TK_ARROW, "'->'");
+    sig->ret_type = parse_type_mode(p, false);
+    if (allow_eff && match_tok(p, TK_WITH)) {
+        Token ef = expect_tok(p, TK_UPPER, "effect name (Panic)");
+        char ename[RAIN_IDENT_LEN_MAX];
+        copy_ident(ename, ef);
+        if (strcmp(ename, "Panic") == 0) {
+            sig->effects |= EFF_PANIC;
+        } else {
+            diag_add(p->dl, "R501", ef.line, ef.col,
+                     "only 'with Panic' may be annotated on fn(...) parameter types",
+                     "capability effects are checked contextually at the call site");
+        }
+    }
+    return ty;
+}
+
+static TypeRef *parse_type_mode(Parser *p, bool allow_fn_eff) {
     assert(p != NULL);
     Token tok = peek(p, 0u);
-    TypeRef *ty = (TypeRef *)arena_alloc(p->arena, sizeof(TypeRef));
     if (!enter_depth(p, tok)) {
-        return ty;
+        return (TypeRef *)arena_alloc(p->arena, sizeof(TypeRef));
     }
+    if (tok.kind == TK_FN) {
+        TypeRef *fty = parse_fn_type(p, allow_fn_eff);
+        leave_depth(p);
+        return fty;
+    }
+    TypeRef *ty = (TypeRef *)arena_alloc(p->arena, sizeof(TypeRef));
     if (tok.kind == TK_UPPER || tok.kind == TK_LOWER) {
         (void)advance_tok(p);
         copy_ident(ty->name, tok);
@@ -112,7 +178,7 @@ static TypeRef *parse_type(Parser *p) {
                 p->failed = true;
                 break;
             }
-            TypeRef *sub = parse_type(p);
+            TypeRef *sub = parse_type_mode(p, true);
             type_set_arg(ty, ac, sub);
             ac += 1u;
         } while (match_tok(p, TK_COMMA));
@@ -120,6 +186,10 @@ static TypeRef *parse_type(Parser *p) {
     }
     leave_depth(p);
     return ty;
+}
+
+static TypeRef *parse_type(Parser *p) {
+    return parse_type_mode(p, true);
 }
 
 static Expr *parse_expr(Parser *p, bool allow_slit);
@@ -349,9 +419,70 @@ static void report_bad_primary(Parser *p, Token tok) {
     (void)expect_tok(p, TK_LOWER, "expression");
 }
 
+static Expr *parse_closure_expr(Parser *p) {
+    assert(p != NULL);
+    Token pipe_tok = expect_tok(p, TK_PIPE, "'|'");
+    Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    expr->kind = EX_CLOSURE;
+    expr->line = pipe_tok.line;
+    expr->col = pipe_tok.col;
+    ClosureData *cd = (ClosureData *)arena_alloc(p->arena, sizeof(ClosureData));
+    expr->u.closure = cd;
+    if (!match_tok(p, TK_PIPE)) {
+        while (peek(p, 0u).kind != TK_PIPE && peek(p, 0u).kind != TK_EOF && !p->failed) {
+            if (cd->param_count >= RAIN_FN_TYPE_PARAM_MAX) {
+                diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                         "too many closure parameters", "keep closure parameters <= 8");
+                p->failed = true;
+                break;
+            }
+            uint32_t idx = cd->param_count;
+            Token pn = expect_tok(p, TK_LOWER, "closure parameter name");
+            copy_ident(cd->params[idx].name, pn);
+            cd->params[idx].line = pn.line;
+            cd->params[idx].mode = MODE_TAKE;
+            if (match_tok(p, TK_COLON)) {
+                if (match_tok(p, TK_READ)) {
+                    cd->params[idx].mode = MODE_READ;
+                } else if (match_tok(p, TK_INOUT)) {
+                    cd->params[idx].mode = MODE_INOUT;
+                } else {
+                    (void)match_tok(p, TK_TAKE);
+                }
+                cd->params[idx].type_ref = parse_type(p);
+                cd->param_has_type[idx] = true;
+            }
+            cd->param_count += 1u;
+            if (!match_tok(p, TK_COMMA)) { break; }
+        }
+        (void)expect_tok(p, TK_PIPE, "'|'");
+    }
+    if (match_tok(p, TK_ARROW)) {
+        cd->ret_annot = parse_type_mode(p, false);
+        if (match_tok(p, TK_WITH)) {
+            do {
+                Token ef = expect_tok(p, TK_UPPER, "effect name");
+                char ename[RAIN_IDENT_LEN_MAX];
+                copy_ident(ename, ef);
+                uint32_t bit = effect_bit_by_name(ename);
+                if (bit == 0u) {
+                    diag_add(p->dl, "R501", ef.line, ef.col,
+                             "unknown effect in closure annotation",
+                             "use 'with Panic' or omit capability effects");
+                } else {
+                    cd->eff_annot |= bit;
+                }
+            } while (match_tok(p, TK_COMMA) && !p->failed);
+        }
+    }
+    cd->body = parse_block(p, &cd->body_count);
+    return expr;
+}
+
 static Expr *parse_primary(Parser *p, bool allow_slit) {
     assert(p != NULL);
     Token tok = peek(p, 0u);
+    if (allow_slit && tok.kind == TK_PIPE) { return parse_closure_expr(p); }
     if (tok.kind == TK_LPAREN) {
         (void)advance_tok(p);
         if (match_tok(p, TK_RPAREN)) {
@@ -1487,7 +1618,7 @@ static FnDef parse_fn_sig_core(Parser *p, bool is_pub, const char *mod_name, boo
     fd.params = parse_fn_params(p, &fd.param_count);
     (void)expect_tok(p, TK_RPAREN, "')'");
     (void)expect_tok(p, TK_ARROW, "'->'");
-    fd.ret_type = parse_type(p);
+    fd.ret_type = parse_type_mode(p, false);
     if (match_tok(p, TK_WITH)) {
         do {
             Token ef = expect_tok(p, TK_UPPER, "effect name");

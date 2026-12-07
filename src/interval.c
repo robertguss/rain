@@ -39,6 +39,7 @@ typedef struct {
     bool is_container;
     bool is_when_cown;
     const TypeRef *cown_type;
+    const ClosureData *closure_src;
 } IVar;
 
 typedef struct {
@@ -1009,13 +1010,44 @@ static void istate_invalidate_when_aliases(IState *s, const char *name, bool kee
 
 static const char *iv_root_var(const Expr *e);
 
+static void widen_iv_var(IState *s, const char *vn) {
+    assert(s != NULL);
+    assert(vn != NULL);
+    istate_invalidate_var(s, vn, false);
+    IVar *iv = istate_find(s, vn);
+    if (iv != NULL) {
+        iv->range = iv_top();
+        iv->len_of[0] = '\0';
+        if (iv->is_container) { iv->len_range = iv_make(0, iv->max_len); }
+    }
+    istate_invalidate_when_aliases(s, vn, false);
+}
+
 static void apply_call_side_effects(IChecker *ic, const Expr *e, IState *s) {
     const char *c = e->u.call.callee;
-    bool is_builtin = (e->u.call.callee_mod[0] == '\0' &&
+    bool is_builtin = (e->u.call.callee_mod[0] == '\0' && !e->u.call.is_closure_call &&
                        find_fn_def(ic->prog, "", c) == NULL);
-    const FnDef *fn = is_builtin ? NULL : find_fn_def(ic->prog, e->u.call.callee_mod, c);
+    const FnDef *fn = (is_builtin || e->u.call.is_closure_call)
+                          ? NULL
+                          : find_fn_def(ic->prog, e->u.call.callee_mod, c);
+    if (e->u.call.is_closure_call) {
+        IVar *cv = istate_find(s, c);
+        if (cv != NULL && cv->closure_src != NULL) {
+            const ClosureData *cd = cv->closure_src;
+            for (uint32_t k = 0u; k < cd->capture_count; k++) {
+                if (cd->captures[k].is_mut) { widen_iv_var(s, cd->captures[k].name); }
+            }
+        }
+    }
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         const CallArg *ca = &e->u.call.args[i];
+        if (ca->expr != NULL && ca->expr->kind == EX_CLOSURE && ca->expr->u.closure != NULL) {
+            const ClosureData *cd = ca->expr->u.closure;
+            for (uint32_t k = 0u; k < cd->capture_count; k++) {
+                if (cd->captures[k].is_mut) { widen_iv_var(s, cd->captures[k].name); }
+            }
+            continue;
+        }
         bool is_inout = (fn != NULL && i < fn->param_count && fn->params[i].mode == MODE_INOUT) ||
                         (is_builtin && builtin_param_mode(c, i) == MODE_INOUT) ||
                         (ca->has_explicit_mode && ca->mode == MODE_INOUT);
@@ -1091,6 +1123,27 @@ static Interval eval_when_iv(IChecker *ic, const Expr *e, IState *s) {
         }
         (void)check_iv_block(ic, arm->body, arm->body_count, ws);
     }
+    ic->arena->offset_bytes = mark;
+    return iv_top();
+}
+
+static Interval eval_closure_iv(IChecker *ic, const Expr *e, IState *s) {
+    assert(ic != NULL);
+    assert(e != NULL);
+    if (e->u.closure == NULL) { return iv_top(); }
+    const ClosureData *cd = e->u.closure;
+    size_t mark = ic->arena->offset_bytes;
+    IState *cs = istate_clone(ic, s);
+    for (uint32_t k = 0u; k < cd->capture_count; k++) {
+        if (cd->captures[k].is_mut) { widen_iv_var(cs, cd->captures[k].name); }
+    }
+    for (uint32_t i = 0u; i < cd->param_count; i++) {
+        istate_push(cs, cd->params[i].name, cd->params[i].type_ref, iv_top());
+    }
+    uint32_t prev_effs = ic->effs;
+    ic->effs = cd->used_effects;
+    (void)check_iv_block(ic, cd->body, cd->body_count, cs);
+    ic->effs = prev_effs;
     ic->arena->offset_bytes = mark;
     return iv_top();
 }
@@ -1203,6 +1256,8 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
             return iv_top();
         case EX_WHEN: return eval_when_iv(ic, e, s);
         case EX_ISOLATE: return eval_isolate_iv(ic, e, s);
+        case EX_CLOSURE: return eval_closure_iv(ic, e, s);
+        case EX_FN_REF: return iv_top();
         case EX_CALL: return eval_call_iv(ic, e, s, check_ops);
     }
     return iv_top();
@@ -1486,6 +1541,12 @@ static void collect_expr_mods(const Program *prog, const Expr *e, ModSet *ms) {
         for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
             collect_block_mods(prog, e->u.when_ex.arms[a].body,
                                e->u.when_ex.arms[a].body_count, ms);
+        }
+    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
+        for (uint32_t k = 0u; k < e->u.closure->capture_count; k++) {
+            if (e->u.closure->captures[k].is_mut) {
+                modset_add(ms, e->u.closure->captures[k].name, true);
+            }
         }
     } else if (e->kind == EX_CALL) {
         const FnDef *fn = find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
@@ -1808,7 +1869,7 @@ static void capture_range_bounds(IChecker *ic, ILoop *loop, IState *s, const Mod
 
 static void seed_for_range_var(IState *bs, const ILoop *loop) {
     const char *index = loop->st->u.for_range_st.var_name;
-    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
+    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u, NULL};
     istate_push(bs, index, &ti, loop->indices);
     if (loop->lower != NULL) { istate_add_fact(bs, RF_VAR_LE_VAR, loop->lower, index, 0); }
     if (loop->upper != NULL) { istate_add_fact(bs, RF_VAR_LT_VAR, index, loop->upper, 0); }
@@ -1818,7 +1879,7 @@ static void seed_for_range_var(IState *bs, const ILoop *loop) {
 }
 
 static void seed_for_each_vars(IState *bs, const Stmt *st) {
-    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
+    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u, NULL};
     const TypeRef *ity = st->u.for_each_st.iter_type;
     int64_t mlen = container_max_len(ity);
     if (mlen <= 0) { mlen = 16777216; }
@@ -1948,7 +2009,9 @@ static void bind_var_from_expr(const Program *prog, IState *s, const char *name,
     int32_t nv_idx = istate_find_idx(s, name);
     if (nv_idx < 0) { return; }
     IVar *nv = &s->vars[nv_idx];
-    if (init->kind == EX_STR) {
+    if (init->kind == EX_CLOSURE) {
+        nv->closure_src = init->u.closure;
+    } else if (init->kind == EX_STR) {
         uint32_t dlen = decoded_str_len_iv(init->u.str_lit.bytes, init->u.str_lit.length);
         nv->len_range = iv_const((int64_t)dlen);
     } else if (init->kind == EX_SUBSLICE) {

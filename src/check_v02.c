@@ -377,6 +377,7 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
         return;
     }
     if (!check_assign_target_access(ck, st, lhs, b)) { return; }
+    closure_record_capture(ck, env, b, true, st->line, st->col);
     check_owner_lock(ck, env, b->name, false, lhs->kind == EX_VAR, st->line, st->col);
     TypeRef *lt = check_lvalue_type(ck, lhs, env, ret_ty, effs);
     if (lhs->kind != EX_VAR && type_is_linear(ck->prog, lt, 0u)) {
@@ -387,6 +388,7 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
     bool is_compound = (st->u.assign_st.op != TK_EQ);
     TypeRef *rt = check_expr(ck, st->u.assign_st.value, env, ret_ty, effs,
                              is_compound ? MODE_READ : MODE_TAKE);
+    check_no_fn_escape(ck, rt, "assignment", st->line, st->col);
     if (is_compound) {
         bool ok_int = type_eq(lt, &TY_INT) && type_eq(rt, &TY_INT);
         bool ok_flt = type_eq(lt, &TY_FLOAT64) && type_eq(rt, &TY_FLOAT64) &&
@@ -956,6 +958,7 @@ bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t
         return true;
     }
     TypeRef *yt = check_expr(ck, st->u.yield_st.value, env, ret_ty, effs, MODE_TAKE);
+    check_no_fn_escape(ck, yt, "yield", st->line, st->col);
     const char *yreg = type_find_local_region(ck->prog, yt, 0u);
     if (yreg != NULL) {
         diag_add(ck->dl, "R101", st->line, st->col,

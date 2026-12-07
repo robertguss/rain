@@ -29,6 +29,10 @@ typedef struct {
     char cowns[RAIN_COWN_TYPE_MAX][128];
     const TypeRef *cown_types[RAIN_COWN_TYPE_MAX];
     uint32_t cown_count;
+    char fns[RAIN_FN_TYPE_MAX][128];
+    const TypeRef *fn_types[RAIN_FN_TYPE_MAX];
+    uint32_t fn_count;
+    bool fn_done[RAIN_FN_TYPE_MAX];
     bool s_done[RAIN_DECL_COUNT_MAX];
     bool e_done[RAIN_DECL_COUNT_MAX];
     const Program *prog;
@@ -112,9 +116,43 @@ void c_safe_ident(const char *name, char buf[96]) {
     }
 }
 
+static uint64_t fnv1a_bytes(uint64_t h, const char *s) {
+    for (size_t i = 0u; s[i] != '\0'; i++) {
+        h ^= (uint64_t)(uint8_t)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t fn_sig_abi_hash(const FnTypeSig *sig) {
+    assert(sig != NULL);
+    uint64_t h = 14695981039346656037ULL;
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%u:", sig->param_count);
+    h = fnv1a_bytes(h, tmp);
+    for (uint32_t i = 0u; i < sig->param_count; i++) {
+        const char *m = sig->param_modes[i] == MODE_READ
+                            ? "r:"
+                            : (sig->param_modes[i] == MODE_INOUT ? "m:" : "t:");
+        h = fnv1a_bytes(h, m);
+        c_mangle_name(sig->param_types[i], tmp);
+        h = fnv1a_bytes(h, tmp);
+        h = fnv1a_bytes(h, ",");
+    }
+    h = fnv1a_bytes(h, "->");
+    c_mangle_name(sig->ret_type, tmp);
+    h = fnv1a_bytes(h, tmp);
+    return h;
+}
+
 void c_mangle_name(const TypeRef *ty, char buf[128]) {
     assert(ty != NULL);
     assert(buf != NULL);
+    if (ty->fn_sig != NULL) {
+        uint64_t h = fn_sig_abi_hash(ty->fn_sig);
+        snprintf(buf, 128, "Fn_%016llx", (unsigned long long)h);
+        return;
+    }
     if (strcmp(ty->name, "Slice") == 0) {
         strcpy(buf, "Slice");
         return;
@@ -164,6 +202,12 @@ void c_mangle_name(const TypeRef *ty, char buf[128]) {
 void c_type_name(const TypeRef *ty, char buf[128]) {
     assert(ty != NULL);
     assert(buf != NULL);
+    if (ty->fn_sig != NULL) {
+        char fm[128];
+        c_mangle_name(ty, fm);
+        snprintf(buf, 128, "Rain_%s", fm);
+        return;
+    }
     if (strcmp(ty->name, "Int") == 0) { strcpy(buf, "int64_t"); return; }
     if (strcmp(ty->name, "Float64") == 0) { strcpy(buf, "double"); return; }
     if (strcmp(ty->name, "Bool") == 0) { strcpy(buf, "bool"); return; }
@@ -423,8 +467,33 @@ static void record_set_key(TypeCollector *tc, const TypeRef *kt) {
     tc->mst->set_keys[idx] = kt;
 }
 
+static void record_fn_type(TypeCollector *tc, const TypeRef *ty) {
+    assert(tc != NULL);
+    if (ty == NULL || ty->fn_sig == NULL) { return; }
+    char fm[128];
+    c_mangle_name(ty, fm);
+    for (uint32_t i = 0u; i < tc->fn_count; i++) {
+        if (strcmp(tc->fns[i], fm) == 0) { return; }
+    }
+    if (tc->fn_count >= RAIN_FN_TYPE_MAX) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many distinct fn(...) types", "keep <= 64");
+        return;
+    }
+    uint32_t idx = tc->fn_count++;
+    snprintf(tc->fns[idx], sizeof(tc->fns[0]), "%s", fm);
+    tc->fn_types[idx] = ty;
+}
+
 static void scan_type_arenas(TypeCollector *tc, const TypeRef *ty) {
     if (ty == NULL) { return; }
+    if (ty->fn_sig != NULL) {
+        for (uint32_t i = 0u; i < ty->fn_sig->param_count; i++) {
+            scan_type_arenas(tc, ty->fn_sig->param_types[i]);
+        }
+        scan_type_arenas(tc, ty->fn_sig->ret_type);
+        record_fn_type(tc, ty);
+        return;
+    }
     scan_type_arenas(tc, ty->arg0);
     scan_type_arenas(tc, ty->arg1);
     if ((strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "FrozenArena") == 0 ||
@@ -488,6 +557,15 @@ static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
         }
     } else if (e->kind == EX_ISOLATE) {
         scan_block_types(tc, e->u.isolate_ex.body, e->u.isolate_ex.body_count, emit_res);
+    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
+        const ClosureData *cd = e->u.closure;
+        for (uint32_t i = 0u; i < cd->param_count; i++) {
+            if (emit_res) { emit_result_typedef(tc, cd->params[i].type_ref); }
+            else { scan_type_arenas(tc, cd->params[i].type_ref); }
+        }
+        if (emit_res) { emit_result_typedef(tc, cd->resolved_ret); }
+        else { scan_type_arenas(tc, cd->resolved_ret); }
+        scan_block_types(tc, cd->body, cd->body_count, emit_res);
     }
 }
 
@@ -875,7 +953,7 @@ static void emit_trait_prim_runtime(FILE *o) {
 }
 
 static void emit_drop_clone_struct(FILE *o, const Program *prog, const StructDef *sd) {
-    TypeRef st = {"", NULL, NULL, {NULL}, 0u};
+    TypeRef st = {"", NULL, NULL, {NULL}, 0u, NULL};
     strncpy(st.name, sd->name, RAIN_IDENT_LEN_MAX - 1u);
     char mn[128];
     char ct[128];
@@ -924,7 +1002,7 @@ static void emit_drop_clone_struct(FILE *o, const Program *prog, const StructDef
 }
 
 static void emit_drop_clone_enum(FILE *o, const Program *prog, const EnumDef *ed) {
-    TypeRef et = {"", NULL, NULL, {NULL}, 0u};
+    TypeRef et = {"", NULL, NULL, {NULL}, 0u, NULL};
     strncpy(et.name, ed->name, RAIN_IDENT_LEN_MAX - 1u);
     char mn[128];
     char ct[128];
@@ -1018,7 +1096,7 @@ static void emit_drop_clone_result(FILE *o, const ResultDropInfo *ri) {
 static void emit_all_drop_and_clone_ops(FILE *o, const Program *prog, const TypeCollector *tc) {
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         if (prog->structs[i].type_param_count > 0u) { continue; }
-        TypeRef st = {"", NULL, NULL, {NULL}, 0u};
+        TypeRef st = {"", NULL, NULL, {NULL}, 0u, NULL};
         strncpy(st.name, prog->structs[i].name, RAIN_IDENT_LEN_MAX - 1u);
         if (!type_needs_drop(prog, &st, 0u)) { continue; }
         char mn[128];
@@ -1031,7 +1109,7 @@ static void emit_all_drop_and_clone_ops(FILE *o, const Program *prog, const Type
     }
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
         if (prog->enums[i].type_param_count > 0u) { continue; }
-        TypeRef et = {"", NULL, NULL, {NULL}, 0u};
+        TypeRef et = {"", NULL, NULL, {NULL}, 0u, NULL};
         strncpy(et.name, prog->enums[i].name, RAIN_IDENT_LEN_MAX - 1u);
         if (!type_needs_drop(prog, &et, 0u)) { continue; }
         char mn[128];
@@ -1052,7 +1130,7 @@ static void emit_all_drop_and_clone_ops(FILE *o, const Program *prog, const Type
     }
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         if (prog->structs[i].type_param_count > 0u) { continue; }
-        TypeRef st = {"", NULL, NULL, {NULL}, 0u};
+        TypeRef st = {"", NULL, NULL, {NULL}, 0u, NULL};
         strncpy(st.name, prog->structs[i].name, RAIN_IDENT_LEN_MAX - 1u);
         if (type_needs_drop(prog, &st, 0u)) {
             emit_drop_clone_struct(o, prog, &prog->structs[i]);
@@ -1060,7 +1138,7 @@ static void emit_all_drop_and_clone_ops(FILE *o, const Program *prog, const Type
     }
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
         if (prog->enums[i].type_param_count > 0u) { continue; }
-        TypeRef et = {"", NULL, NULL, {NULL}, 0u};
+        TypeRef et = {"", NULL, NULL, {NULL}, 0u, NULL};
         strncpy(et.name, prog->enums[i].name, RAIN_IDENT_LEN_MAX - 1u);
         if (type_needs_drop(prog, &et, 0u)) {
             emit_drop_clone_enum(o, prog, &prog->enums[i]);
@@ -1349,21 +1427,21 @@ static void emit_list_typedefs(FILE *o, TypeCollector *tc) {
 
 static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
     (void)o;
-    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
-    TypeRef tb = {"Bool", NULL, NULL, {NULL}, 0u};
-    TypeRef tbb = {"ByteBuf", NULL, NULL, {NULL}, 0u};
-    TypeRef ttl = {"TcpListener", NULL, NULL, {NULL}, 0u};
-    TypeRef tts = {"TcpStream", NULL, NULL, {NULL}, 0u};
-    TypeRef tf = {"File", NULL, NULL, {NULL}, 0u};
-    TypeRef tus = {"UdpSocket", NULL, NULL, {NULL}, 0u};
-    TypeRef tup = {"UdpPacket", NULL, NULL, {NULL}, 0u};
-    TypeRef trb = {"Result", &tb, &ti, {NULL}, 0u};
-    TypeRef trbb = {"Result", &tbb, &ti, {NULL}, 0u};
-    TypeRef trtl = {"Result", &ttl, &ti, {NULL}, 0u};
-    TypeRef trts = {"Result", &tts, &ti, {NULL}, 0u};
-    TypeRef trf = {"Result", &tf, &ti, {NULL}, 0u};
-    TypeRef trus = {"Result", &tus, &ti, {NULL}, 0u};
-    TypeRef trup = {"Result", &tup, &ti, {NULL}, 0u};
+    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tb = {"Bool", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tbb = {"ByteBuf", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef ttl = {"TcpListener", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tts = {"TcpStream", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tf = {"File", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tus = {"UdpSocket", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tup = {"UdpPacket", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef trb = {"Result", &tb, &ti, {NULL}, 0u, NULL};
+    TypeRef trbb = {"Result", &tbb, &ti, {NULL}, 0u, NULL};
+    TypeRef trtl = {"Result", &ttl, &ti, {NULL}, 0u, NULL};
+    TypeRef trts = {"Result", &tts, &ti, {NULL}, 0u, NULL};
+    TypeRef trf = {"Result", &tf, &ti, {NULL}, 0u, NULL};
+    TypeRef trus = {"Result", &tus, &ti, {NULL}, 0u, NULL};
+    TypeRef trup = {"Result", &tup, &ti, {NULL}, 0u, NULL};
     emit_result_typedef(tc, &trb);
     emit_result_typedef(tc, &trbb);
     emit_result_typedef(tc, &trtl);
@@ -1373,49 +1451,49 @@ static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
     emit_result_typedef(tc, &trup);
     for (uint32_t i = 0u; i < tc->list_count; i++) {
         TypeRef et = *tc->list_types[i];
-        TypeRef lt = {"List", &et, NULL, {NULL}, 0u};
-        TypeRef rl = {"Result", &lt, &ti, {NULL}, 0u};
-        TypeRef re = {"Result", &et, &ti, {NULL}, 0u};
+        TypeRef lt = {"List", &et, NULL, {NULL}, 0u, NULL};
+        TypeRef rl = {"Result", &lt, &ti, {NULL}, 0u, NULL};
+        TypeRef re = {"Result", &et, &ti, {NULL}, 0u, NULL};
         emit_result_typedef(tc, &rl);
         emit_result_typedef(tc, &re);
     }
     for (uint32_t i = 0u; i < tc->mst->map_count; i++) {
         TypeRef kt = *tc->mst->map_keys[i];
         TypeRef vt = *tc->mst->map_vals[i];
-        TypeRef mt = {"Map", &kt, &vt, {NULL}, 0u};
-        TypeRef rm = {"Result", &mt, &ti, {NULL}, 0u};
-        TypeRef rv = {"Result", &vt, &ti, {NULL}, 0u};
+        TypeRef mt = {"Map", &kt, &vt, {NULL}, 0u, NULL};
+        TypeRef rm = {"Result", &mt, &ti, {NULL}, 0u, NULL};
+        TypeRef rv = {"Result", &vt, &ti, {NULL}, 0u, NULL};
         emit_result_typedef(tc, &rm);
         emit_result_typedef(tc, &rv);
     }
     for (uint32_t i = 0u; i < tc->mst->set_count; i++) {
         TypeRef kt = *tc->mst->set_keys[i];
-        TypeRef st = {"Set", &kt, NULL, {NULL}, 0u};
-        TypeRef rs = {"Result", &st, &ti, {NULL}, 0u};
+        TypeRef st = {"Set", &kt, NULL, {NULL}, 0u, NULL};
+        TypeRef rs = {"Result", &st, &ti, {NULL}, 0u, NULL};
         emit_result_typedef(tc, &rs);
     }
 }
 
 static void emit_slab_result_typedefs(TypeCollector *tc) {
-    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
+    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u, NULL};
     for (uint32_t i = 0u; i < tc->arena_count; i++) {
         TypeRef et = *tc->arena_types[i];
-        TypeRef at = {"Arena", &et, NULL, {NULL}, 0u};
-        TypeRef ht = {"Handle", &et, NULL, {NULL}, 0u};
-        TypeRef ra = {"Result", &at, &ti, {NULL}, 0u};
-        TypeRef rh = {"Result", &ht, &ti, {NULL}, 0u};
-        TypeRef re = {"Result", &et, &ti, {NULL}, 0u};
+        TypeRef at = {"Arena", &et, NULL, {NULL}, 0u, NULL};
+        TypeRef ht = {"Handle", &et, NULL, {NULL}, 0u, NULL};
+        TypeRef ra = {"Result", &at, &ti, {NULL}, 0u, NULL};
+        TypeRef rh = {"Result", &ht, &ti, {NULL}, 0u, NULL};
+        TypeRef re = {"Result", &et, &ti, {NULL}, 0u, NULL};
         emit_result_typedef(tc, &ra);
         emit_result_typedef(tc, &rh);
         emit_result_typedef(tc, &re);
     }
     for (uint32_t i = 0u; i < tc->pool_count; i++) {
         TypeRef et = *tc->pool_types[i];
-        TypeRef pt = {"Pool", &et, NULL, {NULL}, 0u};
-        TypeRef ht = {"PoolHandle", &et, NULL, {NULL}, 0u};
-        TypeRef rp = {"Result", &pt, &ti, {NULL}, 0u};
-        TypeRef rh = {"Result", &ht, &ti, {NULL}, 0u};
-        TypeRef re = {"Result", &et, &ti, {NULL}, 0u};
+        TypeRef pt = {"Pool", &et, NULL, {NULL}, 0u, NULL};
+        TypeRef ht = {"PoolHandle", &et, NULL, {NULL}, 0u, NULL};
+        TypeRef rp = {"Result", &pt, &ti, {NULL}, 0u, NULL};
+        TypeRef rh = {"Result", &ht, &ti, {NULL}, 0u, NULL};
+        TypeRef re = {"Result", &et, &ti, {NULL}, 0u, NULL};
         emit_result_typedef(tc, &rp);
         emit_result_typedef(tc, &rh);
         emit_result_typedef(tc, &re);
@@ -1515,29 +1593,62 @@ static void emit_slab_container_typedefs(FILE *o, TypeCollector *tc) {
     emit_list_typedefs(o, tc);
 }
 
+static void emit_fn_type_typedef(FILE *o, TypeCollector *tc, uint32_t idx, uint32_t depth) {
+    if (tc->fn_done[idx] || depth >= 16u) { return; }
+    tc->fn_done[idx] = true;
+    const TypeRef *ty = tc->fn_types[idx];
+    assert(ty != NULL);
+    assert(ty->fn_sig != NULL);
+    const FnTypeSig *sig = ty->fn_sig;
+    for (uint32_t p = 0u; p < sig->param_count; p++) {
+        if (sig->param_types[p]->fn_sig != NULL) {
+            char pm[128];
+            c_mangle_name(sig->param_types[p], pm);
+            for (uint32_t k = 0u; k < tc->fn_count; k++) {
+                if (strcmp(tc->fns[k], pm) == 0) {
+                    emit_fn_type_typedef(o, tc, k, depth + 1u);
+                }
+            }
+        }
+        emit_result_typedef(tc, sig->param_types[p]);
+    }
+    emit_result_typedef(tc, sig->ret_type);
+    char rct[128];
+    c_type_name(sig->ret_type, rct);
+    fprintf(o, "typedef struct { %s (*fn)(void *_ctx", rct);
+    for (uint32_t p = 0u; p < sig->param_count; p++) {
+        char pct[128];
+        c_type_name(sig->param_types[p], pct);
+        if (sig->param_modes[p] == MODE_READ) { fprintf(o, ", const %s *", pct); }
+        else if (sig->param_modes[p] == MODE_INOUT) { fprintf(o, ", %s *", pct); }
+        else { fprintf(o, ", %s", pct); }
+    }
+    fprintf(o, "); void *ctx; } Rain_%s;\n", tc->fns[idx]);
+}
+
 static void emit_all_user_and_result_types(FILE *o, const Program *prog, TypeCollector *tc) {
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         if (prog->structs[i].type_param_count > 0u) { continue; }
-        TypeRef st = {"", NULL, NULL, {NULL}, 0u};
+        TypeRef st = {"", NULL, NULL, {NULL}, 0u, NULL};
         strncpy(st.name, prog->structs[i].name, RAIN_IDENT_LEN_MAX - 1u);
         emit_val_type_ready(tc, &st, 0u);
     }
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
         if (prog->enums[i].type_param_count > 0u) { continue; }
-        TypeRef et = {"", NULL, NULL, {NULL}, 0u};
+        TypeRef et = {"", NULL, NULL, {NULL}, 0u, NULL};
         strncpy(et.name, prog->enums[i].name, RAIN_IDENT_LEN_MAX - 1u);
         emit_val_type_ready(tc, &et, 0u);
     }
-    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
-    TypeRef tf = {"Float64", NULL, NULL, {NULL}, 0u};
-    TypeRef tu = {"Unit", NULL, NULL, {NULL}, 0u};
-    TypeRef ts = {"Slice", NULL, NULL, {NULL}, 0u};
-    TypeRef tb = {"Bytes", NULL, NULL, {NULL}, 0u};
-    TypeRef tri = {"Result", &ti, &ti, {NULL}, 0u};
-    TypeRef trf = {"Result", &tf, &ti, {NULL}, 0u};
-    TypeRef tru = {"Result", &tu, &ti, {NULL}, 0u};
-    TypeRef trs = {"Result", &ts, &ti, {NULL}, 0u};
-    TypeRef trb = {"Result", &tb, &ti, {NULL}, 0u};
+    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tf = {"Float64", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tu = {"Unit", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef ts = {"Slice", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tb = {"Bytes", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tri = {"Result", &ti, &ti, {NULL}, 0u, NULL};
+    TypeRef trf = {"Result", &tf, &ti, {NULL}, 0u, NULL};
+    TypeRef tru = {"Result", &tu, &ti, {NULL}, 0u, NULL};
+    TypeRef trs = {"Result", &ts, &ti, {NULL}, 0u, NULL};
+    TypeRef trb = {"Result", &tb, &ti, {NULL}, 0u, NULL};
     emit_result_typedef(tc, &tri);
     emit_result_typedef(tc, &trf);
     emit_result_typedef(tc, &tru);
@@ -1548,11 +1659,11 @@ static void emit_all_user_and_result_types(FILE *o, const Program *prog, TypeCol
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         if (prog->structs[i].wire_endian != WIRE_NONE &&
             prog->structs[i].type_param_count == 0u) {
-            TypeRef wt = {"", NULL, NULL, {NULL}, 0u};
+            TypeRef wt = {"", NULL, NULL, {NULL}, 0u, NULL};
             strncpy(wt.name, prog->structs[i].name, RAIN_IDENT_LEN_MAX - 1u);
-            TypeRef rw = {"Result", &wt, &ti, {NULL}, 0u};
-            TypeRef wv = {"WireView", &wt, NULL, {NULL}, 0u};
-            TypeRef rwv = {"Result", &wv, &ti, {NULL}, 0u};
+            TypeRef rw = {"Result", &wt, &ti, {NULL}, 0u, NULL};
+            TypeRef wv = {"WireView", &wt, NULL, {NULL}, 0u, NULL};
+            TypeRef rwv = {"Result", &wv, &ti, {NULL}, 0u, NULL};
             emit_result_typedef(tc, &rw);
             emit_result_typedef(tc, &rwv);
         }
@@ -1574,6 +1685,9 @@ static void emit_all_user_and_result_types(FILE *o, const Program *prog, TypeCol
             emit_val_type_ready(tc, tc->cown_types[i], 0u);
         }
         emit_cown_runtime(o, tc);
+    }
+    for (uint32_t i = 0u; i < tc->fn_count; i++) {
+        emit_fn_type_typedef(o, tc, i, 0u);
     }
 }
 
@@ -1749,7 +1863,7 @@ static void emit_wire_enc_dec(FILE *o, const Program *prog, const StructDef *sd,
 }
 
 static void emit_wire_struct_ops_one(FILE *o, const Program *prog, const StructDef *sd) {
-    TypeRef wt = {"", NULL, NULL, {NULL}, 0u};
+    TypeRef wt = {"", NULL, NULL, {NULL}, 0u, NULL};
     strncpy(wt.name, sd->name, RAIN_IDENT_LEN_MAX - 1u);
     char wm[128];
     char ct[128];
@@ -1886,6 +2000,20 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
 
 static void emit_rain_type(FILE *o, const TypeRef *ty) {
     assert(ty != NULL);
+    if (ty->fn_sig != NULL) {
+        const FnTypeSig *sig = ty->fn_sig;
+        fprintf(o, "fn(");
+        for (uint32_t k = 0u; k < sig->param_count; k++) {
+            if (k > 0u) { fprintf(o, ", "); }
+            if (sig->param_modes[k] == MODE_READ) { fprintf(o, "read "); }
+            else if (sig->param_modes[k] == MODE_INOUT) { fprintf(o, "inout "); }
+            emit_rain_type(o, sig->param_types[k]);
+        }
+        fprintf(o, ") -> ");
+        emit_rain_type(o, sig->ret_type);
+        if ((sig->effects & EFF_PANIC) != 0u) { fprintf(o, " with Panic"); }
+        return;
+    }
     fprintf(o, "%s", ty->name);
     uint32_t ac = type_arg_count(ty);
     if (ac > 0u) {

@@ -869,7 +869,7 @@ void synthesize_derived_for_struct(RainArena *arena, Program *prog, const Struct
     assert(sd != NULL);
     if (sd->derive_count == 0u || sd->type_param_count > 0u) { return; }
     if (!strict_fields && sd->gen_base[0] == '\0') { return; }
-    TypeRef self_ty = {"", NULL, NULL, {NULL}, 0u};
+    TypeRef self_ty = {"", NULL, NULL, {NULL}, 0u, NULL};
     strncpy(self_ty.name, sd->name, RAIN_IDENT_LEN_MAX - 1u);
     for (uint32_t d = 0u; d < sd->derive_count; d++) {
         const char *tr = sd->derives[d];
@@ -896,7 +896,7 @@ void synthesize_derived_for_enum(RainArena *arena, Program *prog, const EnumDef 
     assert(ed != NULL);
     if (ed->derive_count == 0u || ed->type_param_count > 0u) { return; }
     if (!strict_fields && ed->gen_base[0] == '\0') { return; }
-    TypeRef self_ty = {"", NULL, NULL, {NULL}, 0u};
+    TypeRef self_ty = {"", NULL, NULL, {NULL}, 0u, NULL};
     strncpy(self_ty.name, ed->name, RAIN_IDENT_LEN_MAX - 1u);
     for (uint32_t d = 0u; d < ed->derive_count; d++) {
         const char *tr = ed->derives[d];

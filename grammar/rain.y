@@ -207,7 +207,7 @@ fn_decl
     ;
 
 fn_sig
-    : KW_FN LOWER_IDENT opt_generic_params '(' opt_param_list ')' ARROW type_expr opt_effects
+    : KW_FN LOWER_IDENT opt_generic_params '(' opt_param_list ')' ARROW ret_type_expr opt_effects
     ;
 
 opt_param_list
@@ -246,10 +246,34 @@ effect_list
     | effect_list ',' UPPER_IDENT
     ;
 
-type_expr
+ret_type_expr
     : UPPER_IDENT
     | UPPER_IDENT '(' type_arg_list ')'
     | LOWER_IDENT
+    | KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr
+    ;
+
+type_expr
+    : ret_type_expr
+    | KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr KW_WITH UPPER_IDENT
+    ;
+
+opt_fn_param_types
+    :
+    | fn_param_type_list opt_comma
+    ;
+
+fn_param_type_list
+    : fn_param_type
+    | fn_param_type_list ',' fn_param_type
+    ;
+
+fn_param_type
+    : type_expr
+    | KW_READ opt_mode_region type_expr
+    | KW_INOUT opt_mode_region type_expr
+    | KW_TAKE type_expr
+    | LOWER_IDENT ':' opt_mode type_expr
     ;
 
 type_arg_list
@@ -491,6 +515,27 @@ primary_expr
     | KW_ERR '(' expr ')'
     | '(' ')'
     | '(' expr ')'
+    | closure_expr
+    ;
+
+closure_expr
+    : '|' '|' opt_closure_ret block
+    | '|' closure_param_list '|' opt_closure_ret block
+    ;
+
+opt_closure_ret
+    :
+    | ARROW ret_type_expr opt_effects
+    ;
+
+closure_param_list
+    : closure_param
+    | closure_param_list ',' closure_param
+    ;
+
+closure_param
+    : LOWER_IDENT
+    | LOWER_IDENT ':' opt_mode type_expr
     ;
 
 cond_expr

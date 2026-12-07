@@ -142,7 +142,9 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
     prev_prev_val = ""
     prev_val = ""
     prev_kind = ""
-    for kind, val in toks:
+    in_clos_params = False
+    clos_open_just_now = False
+    for idx, (kind, val) in enumerate(toks):
         if kind == "NL":
             continue
         if kind == "COMMENT":
@@ -155,11 +157,36 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
             continue
         if not out:
             out.append(val)
+            if val == "|":
+                nxt_v = toks[idx + 1][1] if idx + 1 < len(toks) else ""
+                if nxt_v == "|":
+                    clos_open_just_now = True
+                else:
+                    in_clos_params = True
+                    clos_open_just_now = True
             prev_val = val
             prev_kind = kind
             continue
         need_space = True
-        if prev_val == "-" and val in ("-", "-=", "-%", "-%="):
+        if clos_open_just_now:
+            need_space = False
+            clos_open_just_now = False
+            if val == "|" and not in_clos_params:
+                out.append(val)
+                prev_prev_val = prev_val
+                prev_val = val
+                prev_kind = kind
+                continue
+        elif in_clos_params and val == "|":
+            need_space = False
+            in_clos_params = False
+        elif not in_clos_params and val == "|" and prev_val in UNARY_PREV:
+            need_space = prev_val not in ("(", "[")
+            nxt_v = toks[idx + 1][1] if idx + 1 < len(toks) else ""
+            if nxt_v != "|":
+                in_clos_params = True
+            clos_open_just_now = True
+        elif prev_val == "-" and val in ("-", "-=", "-%", "-%="):
             need_space = True
         elif val in (")", "]", ",", ".", ":"):
             need_space = False
@@ -204,7 +231,7 @@ def is_inline_brace(buf: List[Tuple[str, str]], depth: int, paren_depth: int) ->
         "fn", "trait", "impl", "handle", "match", "if", "else", "while", "for", "with",
         "when", "scope", "spawn", "defer", "isolate",
     )
-    if any(t[1] in block_kws for t in buf):
+    if any(t[1] in block_kws for t in buf) or any(t[1] == "|" for t in buf):
         return False
     if len(buf) >= 2 and buf[-2][1] == ".":
         return False
@@ -247,6 +274,7 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
     lines: List[str] = []
     buf: List[Tuple[str, str]] = []
     stack: List[str] = []
+    saved_parens: List[int] = []
     paren_depth = 0
     inline_depth = 0
     cont_indent = False
@@ -302,6 +330,21 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
             i += 1
             continue
         if val == "{":
+            is_ml_clos = (
+                inline_depth == 0
+                and paren_depth > 0
+                and any(t[1] == "|" for t in buf)
+                and i + 1 < n
+                and tokens[i + 1][0] == "NL"
+            )
+            if is_ml_clos:
+                buf.append((kind, val))
+                flush_line(False)
+                saved_parens.append(paren_depth)
+                paren_depth = 0
+                stack.append("CLOSURE")
+                i += 1
+                continue
             if inline_depth > 0 or is_inline_brace(buf, len(stack), paren_depth):
                 inline_depth += 1
                 buf.append((kind, val))
@@ -323,11 +366,17 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
                 i += 1
                 continue
             flush_line(False)
-            if stack:
-                stack.pop()
+            popped = stack.pop() if stack else ""
+            if popped == "CLOSURE" and saved_parens:
+                paren_depth = saved_parens.pop()
             nxt = tokens[i + 1][1] if i + 1 < n else ""
             nxt2 = tokens[i + 2][1] if i + 2 < n else ""
-            if nxt == "else" or nxt == "close" or (nxt == "or" and nxt2 == "when"):
+            if (
+                nxt == "else"
+                or nxt == "close"
+                or (nxt == "or" and nxt2 == "when")
+                or (popped == "CLOSURE" and nxt in (")", ","))
+            ):
                 buf.append((kind, val))
             else:
                 indent = "    " * len(stack)

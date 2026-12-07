@@ -21,6 +21,8 @@ typedef struct {
     bool arena_removed;
     bool arena_infallible;
     bool is_when_cown;
+    bool is_closure_val;
+    const ClosureData *closure_src;
     ParamMode param_mode;
     bool is_param;
     bool moved;
@@ -48,8 +50,19 @@ typedef struct {
     uint32_t when_depth;
     uint32_t spawn_depth;
     uint32_t isolate_depth;
+    uint32_t closure_depth;
     bool outer_moved[RAIN_ENV_COUNT_MAX];
 } LoopFrame;
+
+typedef struct {
+    ClosureData *data;
+    uint32_t min_scope;
+    uint32_t base_env;
+    uint32_t outer_effs;
+    uint32_t outer_when_depth;
+    uint32_t outer_spawn_depth;
+    uint32_t outer_isolate_depth;
+} ClosureFrame;
 
 typedef enum {
     YIELD_NONE = 0,
@@ -81,6 +94,9 @@ typedef struct {
     uint32_t managed_depth;
     LoopFrame loop_stack[RAIN_AST_DEPTH_MAX];
     uint32_t loop_depth;
+    ClosureFrame closure_stack[RAIN_AST_DEPTH_MAX];
+    uint32_t closure_depth;
+    const FnTypeSig *expected_fn_sig;
     BlockSlice block_stack[RAIN_AST_DEPTH_MAX];
     uint32_t block_depth;
     const Stmt *cur_stmt;
@@ -155,5 +171,22 @@ TypeRef *check_expr_isolate(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                             uint32_t effs, uint32_t scope_depth);
 bool check_stmt_retry(Checker *ck, Stmt *st, Env *env);
 bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs);
+void closure_record_capture(Checker *ck, const Env *env, const VarBind *bind, bool is_mut,
+                            uint32_t line, uint32_t col);
+void closure_check_take_outer(Checker *ck, const VarBind *bind, uint32_t line, uint32_t col);
+TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs);
+TypeRef *check_fn_ref_expr(Checker *ck, Expr *e, const FnDef *fn, uint32_t effs);
+TypeRef *check_closure_call(Checker *ck, Expr *e, const VarBind *vb, Env *env,
+                            TypeRef *ret_ty, uint32_t effs);
+bool var_used_later(const Checker *ck, const VarBind *v);
+void check_closure_arg_aliases(Checker *ck, const Env *env, const Expr *e,
+                               char reads[][128], uint32_t *rcnt,
+                               char writes[][128], uint32_t *wcnt);
+void attach_closure_borrows(Checker *ck, VarBind *bind, const Expr *init);
+void check_closure_mut_borrow_read(Checker *ck, const Env *env, const char *name,
+                                   uint32_t line, uint32_t col);
+void check_no_fn_escape(Checker *ck, const TypeRef *ty, const char *where,
+                        uint32_t line, uint32_t col);
+void fmt_type_ref(const TypeRef *ty, char *buf, size_t cap);
 
 #endif
