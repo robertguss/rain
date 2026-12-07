@@ -145,19 +145,20 @@ fn wal_replay(path: read Bytes, kv: inout Map(Bytes, Bytes), idx: inout Set(Byte
 
 fn find_crlf[r](sl: Slice(r), start: Int) -> Int {
     let n = slice_len(sl)
-    if start < 0 or start >= n {
-        return -1
-    }
-    let cr = slice_find_byte(sl, start, 13)
-    if not is_ok(cr) {
-        return -1
-    }
-    let pos = unwrap_or(cr, -1)
-    if pos < 0 or pos + 1 >= n {
-        return -1
-    }
-    if sl[pos + 1] == 10 {
-        return pos
+    var cur = start
+    while cur >= 0 and cur < n {
+        let cr = slice_find_byte(sl, cur, 13)
+        if not is_ok(cr) {
+            return -1
+        }
+        let pos = unwrap_or(cr, -1)
+        if pos < 0 or pos + 1 >= n {
+            return -1
+        }
+        if sl[pos + 1] == 10 {
+            return pos
+        }
+        cur = pos + 1
     }
     return -1
 }
@@ -208,15 +209,27 @@ fn parse_resp_unsafe[r](sl: Slice(r)) -> RespCmd with Panic {
     var cur = lf + 2
     let op_sl = parse_resp_bulk_at(sl, cur, inout cur)
     if slice_eq(op_sl, str_slice("PING")) {
+        if argc != 1 or cur != n {
+            panic(407)
+        }
         return RespCmd { kind: CMD_PING, key: "", val: "", big_len: 0, big_crc: 0 }
     }
     if slice_eq(op_sl, str_slice("KEYS")) {
+        if argc != 1 or cur != n {
+            panic(407)
+        }
         return RespCmd { kind: CMD_KEYS, key: "", val: "", big_len: 0, big_crc: 0 }
     }
     if slice_eq(op_sl, str_slice("COMPACT")) {
+        if argc != 1 or cur != n {
+            panic(407)
+        }
         return RespCmd { kind: CMD_COMPACT, key: "", val: "", big_len: 0, big_crc: 0 }
     }
     if slice_eq(op_sl, str_slice("QUIT")) {
+        if argc != 1 or cur != n {
+            panic(407)
+        }
         return RespCmd { kind: CMD_QUIT, key: "", val: "", big_len: 0, big_crc: 0 }
     }
     if argc < 2 {
@@ -229,12 +242,21 @@ fn parse_resp_unsafe[r](sl: Slice(r)) -> RespCmd with Panic {
     }
     let kb = unwrap_or(kb_r, "")
     if slice_eq(op_sl, str_slice("GET")) {
+        if argc != 2 or cur != n {
+            panic(407)
+        }
         return RespCmd { kind: CMD_GET, key: kb, val: "", big_len: 0, big_crc: 0 }
     }
     if slice_eq(op_sl, str_slice("DEL")) {
+        if argc != 2 or cur != n {
+            panic(407)
+        }
         return RespCmd { kind: CMD_DEL, key: kb, val: "", big_len: 0, big_crc: 0 }
     }
     if slice_eq(op_sl, str_slice("EXISTS")) {
+        if argc != 2 or cur != n {
+            panic(407)
+        }
         return RespCmd { kind: CMD_EXISTS, key: kb, val: "", big_len: 0, big_crc: 0 }
     }
     if slice_eq(op_sl, str_slice("SET")) {
@@ -242,6 +264,9 @@ fn parse_resp_unsafe[r](sl: Slice(r)) -> RespCmd with Panic {
             panic(409)
         }
         let v_sl = parse_resp_bulk_at(sl, cur, inout cur)
+        if cur != n {
+            panic(409)
+        }
         let vlen = slice_len(v_sl)
         if vlen <= 1024 {
             let vb = unwrap_or(bytes_from_slice(v_sl), "")
@@ -272,9 +297,16 @@ fn exec_cmd(cmd: read RespCmd, wal_path: read Bytes, tmp_path: read Bytes, kv: i
         return ok(true)
     }
     if cmd.kind == CMD_SET {
+        let had = map_has(read kv, read cmd.key)
         _ = try wal_append_rec(read wal_path, OP_SET, read cmd.key, read cmd.val)
         _ = try map_put(inout kv, read cmd.key, read cmd.val)
-        _ = try set_add(inout idx, read cmd.key)
+        let sr = set_add(inout idx, read cmd.key)
+        if not is_ok(sr) {
+            if not had {
+                _ = map_remove(inout kv, read cmd.key)
+            }
+            return err(unwrap_err_or(sr, 2))
+        }
         try Fmt.resp_simple(inout out, str_slice("OK"))
         return ok(false)
     }
@@ -322,10 +354,60 @@ fn exec_cmd(cmd: read RespCmd, wal_path: read Bytes, tmp_path: read Bytes, kv: i
     return ok(false)
 }
 
+fn resp_frame_needs_more[r](sl: Slice(r)) -> Bool {
+    let n = slice_len(sl)
+    if n < 1 {
+        return true
+    }
+    if sl[0] != 42 {
+        return false
+    }
+    let lf = find_crlf(sl, 1)
+    if lf < 0 {
+        return true
+    }
+    if lf < 2 or lf > n {
+        return false
+    }
+    let argc = unwrap_or(slice_parse_int(sl[1 .. lf]), -1)
+    if argc < 1 or argc > 4 {
+        return false
+    }
+    var cur = lf + 2
+    var i = 0
+    while i < argc {
+        if cur >= n {
+            return true
+        }
+        if sl[cur] != 36 {
+            return false
+        }
+        let lstart = cur + 1
+        let blf = find_crlf(sl, lstart)
+        if blf < 0 {
+            return true
+        }
+        if lstart < 0 or blf <= lstart or blf > n or lstart > n {
+            return false
+        }
+        let blen = unwrap_or(slice_parse_int(sl[lstart .. blf]), -1)
+        if blen < 0 or blen > 16384 {
+            return false
+        }
+        let nxt = blf + 2 + blen + 2
+        if nxt > n {
+            return true
+        }
+        cur = nxt
+        i = i + 1
+    }
+    return false
+}
+
 fn recv_frame(s: read TcpStream, buf: inout ByteBuf) -> Result(Int, Int) with Net {
     buf_clear(inout buf)
     var loops = 0
-    while loops < 16 {
+    while loops < 64 {
         let nr = tcp_recv_buf(read s, inout buf, 4096)
         if not is_ok(nr) {
             return nr
@@ -339,7 +421,10 @@ fn recv_frame(s: read TcpStream, buf: inout ByteBuf) -> Result(Int, Int) with Ne
             let b0 = unwrap_or(buf_byte_at(read buf, cur - 2), 0)
             let b1 = unwrap_or(buf_byte_at(read buf, cur - 1), 0)
             if b0 == 13 and b1 == 10 {
-                return ok(cur)
+                let sl = try buf_slice(read buf, 0, cur)
+                if not resp_frame_needs_more(sl) {
+                    return ok(cur)
+                }
             }
         }
         loops = loops + 1
@@ -374,6 +459,7 @@ fn serve_client(srv: read TcpStream, wal_path: read Bytes, tmp_path: read Bytes,
                                     done = true
                                 }
                             } else {
+                                buf_clear(inout tx)
                                 _ = Fmt.resp_err(inout tx, str_slice("io"))
                             }
                         } else {
@@ -398,7 +484,7 @@ fn accept_one_client(lst: read TcpListener, wal_path: read Bytes, tmp_path: read
 fn run_server(port_c: Cown(Int), wal_path: read Bytes, tmp_path: read Bytes) -> Result(Int, Int) with Net, Files {
     with var kv = try map_new(Bytes, Bytes, 16) {
         with var idx = try set_new(Bytes, 16) {
-            _ = wal_replay(read wal_path, inout kv, inout idx)
+            _ = try wal_replay(read wal_path, inout kv, inout idx)
             with lst = try tcp_listen(0) {
                 let port = tcp_local_port(read lst)
                 when (inout port_c) {
@@ -443,7 +529,7 @@ fn build_cmd3(b: inout ByteBuf, op: Slice(static), k: Slice(static), v: Slice(st
     return Fmt.resp_bulk_slice(inout b, v)
 }
 
-fn run_client_primary_body(cli: read TcpStream) -> Result(Int, Int) with Net {
+fn run_client_primary_body(cli: read TcpStream, ack_u1: inout Bool) -> Result(Int, Int) with Net {
     var score = 0
     _ = tcp_set_timeout(read cli, 2000)
     with var req = try buf_new(256) {
@@ -459,6 +545,7 @@ fn run_client_primary_body(cli: read TcpStream) -> Result(Int, Int) with Net {
             if is_ok(send_cmd_and_recv(read cli, read req, inout resp)) {
                 let s = try buf_slice(read resp, 0, buf_len(read resp))
                 if slice_eq(s, str_slice("+OK\r\n")) {
+                    ack_u1 = true
                     score += 100
                 }
             }
@@ -506,9 +593,9 @@ fn run_client_primary_body(cli: read TcpStream) -> Result(Int, Int) with Net {
     return ok(score)
 }
 
-fn try_connect_primary(port: Int) -> Result(Int, Int) with Net {
+fn try_connect_primary(port: Int, ack_u1: inout Bool) -> Result(Int, Int) with Net {
     with cli = try tcp_connect_local(port) {
-        return ok(unwrap_or(run_client_primary_body(read cli), 0))
+        return ok(unwrap_or(run_client_primary_body(read cli, inout ack_u1), 0))
     } close tcp_close_stream(take cli)
 }
 
@@ -544,10 +631,10 @@ fn try_connect_fuzz(port: Int) -> Result(Int, Int) with Net {
     } close tcp_close_stream(take cli)
 }
 
-fn connect_primary_retry(port: Int) -> Int with Net {
+fn connect_primary_retry(port: Int, ack_u1: inout Bool) -> Int with Net {
     var tries = 0
     while tries < 32 {
-        let r = try_connect_primary(port)
+        let r = try_connect_primary(port, inout ack_u1)
         if is_ok(r) {
             return unwrap_or(r, 0)
         }
@@ -597,7 +684,7 @@ fn verify_durable_recovery(wal_path: read Bytes) -> Result(Int, Int) with Files 
     } close map_free(take kv)
 }
 
-fn run_workload() -> Int {
+fn run_workload_checked(out_ack_u1: inout Bool, out_rec_ok: inout Bool, out_rec_score: inout Int) -> Int {
     let wal_path: Bytes = "/tmp/rain_resp_db.wal"
     let tmp_path: Bytes = "/tmp/rain_resp_db.tmp"
     handle Files with OsFiles {
@@ -612,6 +699,7 @@ fn run_workload() -> Int {
     var srv_ops = 0
     var c1_score = 0
     var c2_score = 0
+    var ack_u1 = false
     handle Net with IoUring {
         handle Files with OsFiles {
             scope {
@@ -623,7 +711,7 @@ fn run_workload() -> Int {
                         }
                     }
                 }
-                spawn [port_c, var c1_score, var c2_score] {
+                spawn [port_c, var c1_score, var c2_score, var ack_u1] {
                     let p = when (read port_c) {
                         if port_c == 0 {
                             retry
@@ -631,7 +719,7 @@ fn run_workload() -> Int {
                         yield port_c
                     }
                     if p > 0 {
-                        c1_score = connect_primary_retry(p)
+                        c1_score = connect_primary_retry(p, inout ack_u1)
                         c2_score = connect_fuzz_retry(p)
                     }
                 }
@@ -639,8 +727,13 @@ fn run_workload() -> Int {
         }
     }
     var rec_score = 0
+    var rec_ok = false
     handle Files with OsFiles {
-        rec_score = unwrap_or(verify_durable_recovery(read wal_path), 0)
+        let rr = verify_durable_recovery(read wal_path)
+        if is_ok(rr) {
+            rec_ok = true
+            rec_score = unwrap_or(rr, 0)
+        }
         if not sim_is_active() {
             if file_exists(read wal_path) {
                 _ = file_remove(read wal_path)
@@ -650,19 +743,40 @@ fn run_workload() -> Int {
             }
         }
     }
+    out_ack_u1 = ack_u1
+    out_rec_ok = rec_ok
+    out_rec_score = rec_score
     return c1_score +% c2_score +% rec_score +% srv_ops
+}
+
+fn run_workload() -> Int {
+    var ack_u1 = false
+    var rec_ok = false
+    var rec_score = 0
+    return run_workload_checked(inout ack_u1, inout rec_ok, inout rec_score)
 }
 
 test "resp_db durability and isolate invariants" {
     let bad = parse_resp_safe(str_slice("*5\r\n$-9\r\nbroken\r\n"))
     expect(not is_ok(bad))
+    let extra = parse_resp_safe(str_slice("*1\r\n$4\r\nPING\r\nTRAILING"))
+    expect(not is_ok(extra))
     let good = parse_resp_safe(str_slice("*1\r\n$4\r\nPING\r\n"))
     expect(is_ok(good))
-    let tot = run_workload()
+    var ack_u1 = false
+    var rec_ok = false
+    var rec_score = 0
+    let tot = run_workload_checked(inout ack_u1, inout rec_ok, inout rec_score)
     if not sim_is_active() {
         expect_eq(tot, 1111)
+        expect(ack_u1)
+        expect(rec_ok)
+        expect_eq(rec_score, 100)
     } else {
         expect(tot >= 0)
+        if ack_u1 and rec_ok {
+            expect(rec_score >= 50)
+        }
     }
 }
 

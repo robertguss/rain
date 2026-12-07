@@ -86,7 +86,7 @@ def enforce_lru(root: pathlib.Path, pinned: Set[str]) -> None:
         if vp.exists():
             vp.unlink()
         del meta[victim]
-    tmp = meta_path.with_suffix(".tmp")
+    tmp = meta_path.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(meta))
     tmp.replace(meta_path)
 
@@ -244,10 +244,15 @@ def parse_imports(src_path: pathlib.Path) -> List[str]:
 def load_rain_toml_deps(start_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
     deps: Dict[str, pathlib.Path] = {}
     cur = start_dir.resolve()
+    tmp_roots = {pathlib.Path("/tmp").resolve(), pathlib.Path("/").resolve()}
     while True:
         manifest = cur / "rain.toml"
         if manifest.is_file():
-            data = tomllib.loads(manifest.read_text())
+            try:
+                data = tomllib.loads(manifest.read_text())
+            except tomllib.TOMLDecodeError as exc:
+                print(f"invalid rain.toml at {manifest}: {exc}", file=sys.stderr)
+                raise SystemExit(1)
             raw_deps = data.get("dependencies", {})
             if isinstance(raw_deps, dict):
                 for pkg, val in raw_deps.items():
@@ -255,7 +260,7 @@ def load_rain_toml_deps(start_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
                     if isinstance(rel, str):
                         deps[pkg] = (cur / rel).resolve()
             break
-        if cur.parent == cur:
+        if cur == REPO_ROOT or (cur / ".git").exists() or cur in tmp_roots or cur.parent == cur:
             break
         cur = cur.parent
     return deps
@@ -288,16 +293,30 @@ def resolve_module_path(
             root_dir = root_dir / s
         return find_mod_in_dir(root_dir, mod_name)
     if pkg in deps:
-        root_dir = deps[pkg]
+        dep_root = deps[pkg]
+        cand_roots = [dep_root]
+        dep_toml = dep_root / "rain.toml"
+        if dep_toml.is_file():
+            try:
+                dmeta = tomllib.loads(dep_toml.read_text())
+                pkg_tbl = dmeta.get("package", {})
+                if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("src_dir"), str):
+                    cand_roots.append((dep_root / pkg_tbl["src_dir"]).resolve())
+            except tomllib.TOMLDecodeError as exc:
+                print(f"invalid rain.toml at {dep_toml}: {exc}", file=sys.stderr)
+                raise SystemExit(1)
+        cand_roots.append(dep_root / "src")
+        for base in cand_roots:
+            cur_dir = base
+            for s in sub:
+                cur_dir = cur_dir / s
+            hit = find_mod_in_dir(cur_dir, mod_name)
+            if hit.is_file():
+                return hit
+        last_dir = cand_roots[-1]
         for s in sub:
-            root_dir = root_dir / s
-        hit = find_mod_in_dir(root_dir, mod_name)
-        if hit.is_file():
-            return hit
-        src_dir = deps[pkg] / "src"
-        for s in sub:
-            src_dir = src_dir / s
-        return find_mod_in_dir(src_dir, mod_name)
+            last_dir = last_dir / s
+        return find_mod_in_dir(last_dir, mod_name)
     root_dir = base_dir
     for s in parts[:-1]:
         root_dir = root_dir / s
@@ -501,7 +520,20 @@ def resolve_ffi_archives(
         want_sha = lib["sha256"].lower()
         rel_src = lib.get("source")
         rel_arc = lib.get("archive")
-        target = base_dir / (rel_src if rel_src else rel_arc)
+        rel_path = rel_src if rel_src else rel_arc
+        if not isinstance(rel_path, str) or not rel_path:
+            print(
+                f"FFI library '{name}' must specify a 'source' or 'archive' path",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        target = (base_dir / rel_path).resolve()
+        if not target.is_relative_to(base_dir):
+            print(
+                f"FFI library '{name}' path escapes manifest directory: {rel_path}",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
         if not target.is_file():
             print(f"FFI library '{name}' file not found: {target}", file=sys.stderr)
             raise SystemExit(1)

@@ -54,13 +54,21 @@ pub fn resp_bulk_slice[r](b: inout ByteBuf, val: Slice(r)) -> Result(Unit, Int) 
 }
 
 test "std fmt resp helpers" {
-    with var b = try buf_new(64) {
+    with var b = try buf_new(128) {
         try resp_simple(inout b, str_slice("PONG"))
         let v: Bytes = "hello"
         try resp_bulk(inout b, read v)
+        try resp_bulk_slice(inout b, str_slice("world"))
         try resp_int(inout b, 7)
         try resp_nil(inout b)
+        try resp_err(inout b, str_slice("bad"))
         let sl = try buf_slice(read b, 0, buf_len(read b))
-        expect(slice_eq(sl, str_slice("+PONG\r\n$5\r\nhello\r\n:7\r\n$-1\r\n")))
+        expect(slice_eq(sl, str_slice("+PONG\r\n$5\r\nhello\r\n$5\r\nworld\r\n:7\r\n$-1\r\n-ERR bad\r\n")))
+        buf_clear(inout b)
+        let k: Bytes = "k"
+        try append_str(inout b, str_slice("pre:"))
+        try append_kv_line(inout b, read k, read v)
+        let sl2 = try buf_slice(read b, 0, buf_len(read b))
+        expect(slice_eq(sl2, str_slice("pre:k=hello\n")))
     } close buf_free(take b)
 }

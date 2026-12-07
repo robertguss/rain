@@ -173,8 +173,6 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
             need_space = False
         elif val == "-" and prev_val in UNARY_PREV:
             need_space = prev_val not in ("(", "[")
-        elif prev_kind == "KW" and prev_val in ("read", "inout", "take") and val == "[":
-            need_space = False
         if need_space:
             out.append(" ")
         out.append(val)

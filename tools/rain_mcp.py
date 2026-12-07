@@ -61,6 +61,7 @@ TOOL_SPECS: List[Dict[str, Any]] = [
                 "faults": {"type": "string"},
                 "rate": {"type": "integer"},
                 "mode": {"type": "string"},
+                "jobs": {"type": "integer"},
                 "shrink": {"type": "boolean"},
                 "sanitize": {"type": "boolean"},
             },
@@ -135,6 +136,8 @@ def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             cmd += ["--rate", str(args["rate"])]
         if args.get("mode"):
             cmd += ["--mode", str(args["mode"])]
+        if args.get("jobs") is not None:
+            cmd += ["--jobs", str(args["jobs"])]
         if args.get("shrink"):
             cmd.append("--shrink")
         if args.get("sanitize"):
@@ -181,7 +184,7 @@ def handle_request(req: Dict[str, Any]) -> Dict[str, Any] | None:
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "rain-mcp", "version": "0.3.0"},
+                "serverInfo": {"name": "rain-mcp", "version": "0.4.0"},
             },
         }
     if method == "ping":

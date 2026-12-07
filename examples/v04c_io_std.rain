@@ -84,6 +84,11 @@ fn run_tcp_4kb_roundtrip() -> Result(Int, Int) with Net {
     scope {
         spawn [port_c, var rx_total] {
             rx_total = unwrap_or(serve_on_port(port_c), -1)
+            when (inout port_c) {
+                if port_c == 0 {
+                    port_c = -1
+                }
+            }
         }
         spawn [port_c, var echo_total] {
             let p = when (read port_c) {
@@ -92,7 +97,11 @@ fn run_tcp_4kb_roundtrip() -> Result(Int, Int) with Net {
                 }
                 yield port_c
             }
-            echo_total = unwrap_or(send_4kb_client(p), -1)
+            if p > 0 {
+                echo_total = unwrap_or(send_4kb_client(p), -1)
+            } else {
+                echo_total = -1
+            }
         }
     }
     return ok(rx_total +% echo_total)

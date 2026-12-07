@@ -29,6 +29,6 @@
 
 ## 2. Mechanized Lean 4 Theorems Added in v0.4 (`22 -> 25` Locked Theorems)
 
-- **#23 (`v0.4a`):** `RainCore.luf_path_compression_preserves_affine_diff` — proves additive Labeled Union-Find path compression preserves exact integer affine differences `x - y = c`.
-- **#24 (`v0.4b`):** `RainCore.robin_hood_backshift_preserves_lookup` — proves backward-shift deletion in a circular Robin Hood probe chain preserves lookup reachability for every remaining key.
-- **#25 (`v0.4c`):** `RainCore.atomic_rename_preserves_durable_snapshot` — proves crash-recovery over atomic WAL checkpoint + `file_rename` always recovers either the previous synced WAL or the complete new durable snapshot (never a half-written mix).
+- **#23 (`v0.4a`):** `RainCore.luf_path_compression_preserves_affine_diff` — proves the additive Labeled Union-Find path-compression recurrence preserves exact integer affine differences `x - y = c`.
+- **#24 (`v0.4b`):** `RainCore.robin_hood_backshift_preserves_lookup` — proves the 1-step backward-shift probe-distance reduction invariant on a shifted Robin Hood entry (decrementing `psl` by 1 preserves probe-distance monotonicity).
+- **#25 (`v0.4c`):** `RainCore.atomic_rename_preserves_durable_snapshot` — proves crash-recovery over the abstract VFS state transition (unsynced tmp vs synced atomic rename) always recovers either the previous synced WAL or the complete new durable snapshot.

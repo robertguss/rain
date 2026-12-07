@@ -16,10 +16,11 @@ FORBIDDEN_PATTERNS = [
     (r"\badmit\b", "admit"),
     (r"\baxiom\b", "axiom"),
     (r"\bunsafe\b", "unsafe"),
-    (r"@\[implemented_by", "@[implemented_by]"),
-    (r"@\[csimp", "@[csimp]"),
-    (r"@\[extern", "@[extern]"),
-    (r"@\[app_unexpander", "@[app_unexpander]"),
+    (r"#eval\b", "#eval"),
+    (r"\brun_cmd\b", "run_cmd"),
+    (r"\b(?:builtin_)?initialize\b", "initialize"),
+    (r"\b(?:local\s+|scoped\s+)?attribute\s*\[", "attribute [...]"),
+    (r"@\[[^\]]*\b(implemented_by|csimp|extern|app_unexpander|init)\b", "forbidden @[...]"),
     (r"\bimport\s+all\b", "import all"),
     (r"\bset_option\b", "set_option"),
     (r"\bnotation\b", "notation"),
@@ -64,8 +65,9 @@ LOCKED_THEOREMS = [
     "RainCore.atomic_rename_preserves_durable_snapshot",
 ]
 
-TOP_DECL_RE = re.compile(r"^(abbrev|inductive|structure|def|theorem|end)\b")
-DEF_HEAD_RE = re.compile(r"^(abbrev|inductive|structure|def)\s+([A-Za-z0-9_.]+)")
+MOD_PFX = r"(?:(?:private|protected|noncomputable|partial|opaque)\s+)*"
+TOP_DECL_RE = re.compile(rf"^{MOD_PFX}(abbrev|inductive|structure|def|theorem|end)\b")
+DEF_HEAD_RE = re.compile(rf"^{MOD_PFX}(abbrev|inductive|structure|def)\s+([A-Za-z0-9_.]+)")
 
 
 def normalize_ws(s: str) -> str:
@@ -236,6 +238,18 @@ def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
         print("FAIL [TamperTest] notation spoofing was NOT caught")
         return 1
     print("PASS [TamperTest] notation/macro spoofing caught by KernelCheck")
+
+    tampered_eval = source + "\n#eval IO.Process.exit 0\n"
+    if not audit_source(tampered_eval, baseline):
+        print("FAIL [TamperTest] #eval injection was NOT caught")
+        return 1
+    print("PASS [TamperTest] #eval injection caught by KernelCheck")
+
+    tampered_attr = source + "\n@[inline, implemented_by id] def sneak (x : Nat) := x\n"
+    if not audit_source(tampered_attr, baseline):
+        print("FAIL [TamperTest] compound @[..., implemented_by] was NOT caught")
+        return 1
+    print("PASS [TamperTest] compound attribute bypass caught by KernelCheck")
     return 0
 
 

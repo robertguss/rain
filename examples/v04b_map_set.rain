@@ -161,11 +161,14 @@ test "robin hood map and set" {
 }
 
 fn main() -> Int with Stdio {
-    let a = unwrap_or(stress_map_int(), -1)
-    let b = unwrap_or(test_bytes_and_struct_maps(), -1)
-    let c = unwrap_or(test_isolate_and_cown_map(), -1)
-    print_int(a)
-    print_int(b)
-    print_int(c)
+    let ra = stress_map_int()
+    let rb = test_bytes_and_struct_maps()
+    let rc = test_isolate_and_cown_map()
+    if (not is_ok(ra) and unwrap_err_or(ra, 0) >= 10) or (not is_ok(rb) and unwrap_err_or(rb, 0) >= 10) or (not is_ok(rc) and unwrap_err_or(rc, 0) >= 10) {
+        return 1
+    }
+    print_int(unwrap_or(ra, -1))
+    print_int(unwrap_or(rb, -1))
+    print_int(unwrap_or(rc, -1))
     return 0
 }

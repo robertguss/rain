@@ -45,6 +45,59 @@ def read_type_toks(
     return out, i
 
 
+def scan_block_fns(
+    body: List[Tuple[str, str]],
+    prefix: str,
+    is_pub_block: bool,
+    fns: Dict[str, Dict[str, Any]],
+) -> None:
+    i = 0
+    n = len(body)
+    while i < n:
+        is_ext = False
+        if body[i][1] == "extern" and i + 1 < n and body[i + 1][1] == "fn":
+            is_ext = True
+            i += 1
+        if body[i][1] == "fn" and i + 1 < n:
+            fname = body[i + 1][1]
+            i += 2
+            gstr = ""
+            if i < n and body[i][1] == "[":
+                gp, i = read_balanced(body, i, "[", "]")
+                gstr = f"[{render_inline(gp)}]"
+            params, i = read_balanced(body, i, "(", ")")
+            ret_str = "Unit"
+            if i < n and body[i][1] == "->":
+                i += 1
+                rt, i = read_type_toks(body, i)
+                ret_str = render_inline(rt)
+            effs: List[str] = []
+            if i < n and body[i][1] == "with":
+                i += 1
+                while i < n and body[i][0] == "UPPER":
+                    effs.append(body[i][1])
+                    i += 1
+                    if i < n and body[i][1] == ",":
+                        i += 1
+                    else:
+                        break
+            effs_sorted = sorted(set(effs))
+            if not is_ext and i < n and body[i][1] == "{":
+                _, i = read_balanced(body, i, "{", "}")
+            sig = f"fn {fname}{gstr}({render_inline(params)}) -> {ret_str}"
+            if effs_sorted:
+                sig += " with " + ", ".join(effs_sorted)
+            fns[f"{prefix}.{fname}"] = {
+                "pub": is_pub_block,
+                "extern": is_ext,
+                "in_block": True,
+                "sig": sig,
+                "effects": effs_sorted,
+            }
+            continue
+        i += 1
+
+
 def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
     raw_toks = tokenize_rain(path.read_text(), forbid_comments=False)
     toks = [t for t in raw_toks if t[0] not in ("NL", "COMMENT")]
@@ -84,6 +137,7 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
             tname = toks[i + 1][1]
             i += 2
             body, i = read_balanced(toks, i, "{", "}")
+            scan_block_fns(body, f"trait {tname}", is_pub, fns)
             if is_pub:
                 pub_traits[tname] = f"trait {tname} {{ {render_inline(body)} }}"
             continue
@@ -95,6 +149,7 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
             ty_toks, i = read_type_toks(toks, i)
             body, i = read_balanced(toks, i, "{", "}")
             key = f"{tname} for {render_inline(ty_toks)}"
+            scan_block_fns(body, f"impl {key}", True, fns)
             pub_impls[key] = f"impl {key}"
             continue
         if v == "test" and i + 1 < n:
@@ -243,8 +298,16 @@ def compute_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> Dic
     tr_diff = diff_dict_surface(old_s["pub_traits"], new_s["pub_traits"])
     im_diff = diff_dict_surface(old_s["pub_impls"], new_s["pub_impls"])
 
-    old_pub_fns = {k: v for k, v in old_s["fns"].items() if v["pub"] and not v["extern"]}
-    new_pub_fns = {k: v for k, v in new_s["fns"].items() if v["pub"] and not v["extern"]}
+    old_pub_fns = {
+        k: v
+        for k, v in old_s["fns"].items()
+        if v["pub"] and not v["extern"] and not v.get("in_block")
+    }
+    new_pub_fns = {
+        k: v
+        for k, v in new_s["fns"].items()
+        if v["pub"] and not v["extern"] and not v.get("in_block")
+    }
     fn_added = sorted(k for k in new_pub_fns if k not in old_pub_fns)
     fn_removed = sorted(k for k in old_pub_fns if k not in new_pub_fns)
     fn_changed = [

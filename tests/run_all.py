@@ -1773,8 +1773,8 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
         for icmd in [
             [str(rainc), "iface", "std/sort.rain", "-o", str(sort_i)],
             [str(rainc), "iface", "std/fmt.rain", "-o", str(fmt_i)],
-            [str(rainc), "emit-c", "--mode", "lib", "std/sort.rain", "-o", str(sort_c)],
-            [str(rainc), "emit-c", "--mode", "lib", "std/fmt.rain", "-o", str(fmt_c)],
+            [str(rainc), "emit-c", "--mode", "obj", "std/sort.rain", "-o", str(sort_c)],
+            [str(rainc), "emit-c", "--mode", "obj", "std/fmt.rain", "-o", str(fmt_c)],
             [str(rainc), "emit-c", "--mode", "bin", "-I", str(sort_i), "-I", str(fmt_i), "examples/workloads/resp_db.rain", "-o", str(resp_c)],
         ]:
             ir = run_cmd(icmd)
@@ -3857,6 +3857,396 @@ def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path) -> None:
     )
 
 
+def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    with tempfile.TemporaryDirectory(prefix="rain-v04-adv-") as td_s:
+        td = pathlib.Path(td_s)
+        reject_cases = [
+            (
+                "same_call_uaf_map_put",
+                "module T\n"
+                "fn killer(m: take Map(Int, Int)) -> Int { map_free(take m)\n return 1 }\n"
+                "fn bad() -> Result(Int, Int) {\n"
+                "    var m = try map_new(Int, Int, 8)\n"
+                "    _ = try map_put(inout m, killer(take m), 42)\n"
+                "    return ok(0)\n"
+                "}\n",
+                "R107",
+            ),
+            (
+                "same_call_uaf_read_map",
+                "module T\n"
+                "fn killer(m: take Map(Int, Int)) -> Int { map_free(take m)\n return 1 }\n"
+                "fn use_m(m: read Map(Int, Int), x: Int) -> Int { return map_len(read m) +% x }\n"
+                "fn bad() -> Result(Int, Int) {\n"
+                "    let m = try map_new(Int, Int, 8)\n"
+                "    return ok(use_m(read m, killer(take m)))\n"
+                "}\n",
+                "R107",
+            ),
+            (
+                "same_call_uaf_slice_grow",
+                "module T\n"
+                "fn grow(b: inout ByteBuf) -> Int { _ = buf_append_bytes(inout b, \"abcdef\")\n return 1 }\n"
+                "fn use_s[r](s: Slice(r), x: Int) -> Int { return slice_len(s) +% x }\n"
+                "fn bad() -> Result(Int, Int) {\n"
+                "    with var b = try buf_new(4) {\n"
+                "        _ = try buf_append_bytes(inout b, \"abcd\")\n"
+                "        if buf_len(read b) >= 4 { return ok(use_s(b[0 .. 4], grow(inout b))) }\n"
+                "        return ok(0)\n"
+                "    } close buf_free(take b)\n"
+                "}\n",
+                "R107",
+            ),
+            (
+                "same_call_bytes_append_alias",
+                "module T\n"
+                "fn bad() -> Result(Unit, Int) {\n"
+                "    var b: Bytes = \"hi\"\n"
+                "    return bytes_append(inout b, read b)\n"
+                "}\n",
+                "R107",
+            ),
+            (
+                "temp_linear_rvalue_is_ok",
+                "module T\n"
+                "fn bad() -> Bool { return is_ok(map_new(Int, Int, 8)) }\n",
+                "R201",
+            ),
+            (
+                "temp_linear_rvalue_try_borrow",
+                "module T\n"
+                "fn bad() -> Result(Int, Int) { return ok(map_len(try map_new(Int, Int, 8))) }\n",
+                "R201",
+            ),
+            (
+                "temp_linear_field_proj",
+                "module T\n"
+                "linear struct Tok { id: Int }\n"
+                "fn mk() -> Tok { return Tok { id: 7 } }\n"
+                "fn bad() -> Int { return mk().id }\n",
+                "R201",
+            ),
+            (
+                "while_reinit_moved_linear",
+                "module T\n"
+                "fn bad() -> Result(Int, Int) {\n"
+                "    var m = try map_new(Int, Int, 8)\n"
+                "    map_free(take m)\n"
+                "    var i = 0\n"
+                "    while i < 3 {\n"
+                "        m = try map_new(Int, Int, 8)\n"
+                "        i = i + 1\n"
+                "    }\n"
+                "    return ok(0)\n"
+                "}\n",
+                "R201",
+            ),
+            (
+                "redeclare_builtin_trait_eq",
+                "module T\n"
+                "trait Eq { fn bogus(a: Int) -> Int }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "reserved_impl_fn_prefix",
+                "module T\n"
+                "fn __impl_fake() -> Int { return 0 }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "bogus_trait_prim_suffix",
+                "module T\n"
+                "fn main() -> Int { return __trait_Eq_Int_bogus(1, 2) }\n",
+                "R308",
+            ),
+            (
+                "extern_fn_in_user_impl",
+                "module T\n"
+                "value struct K { x: Int }\n"
+                "impl Eq for K {\n"
+                "    extern fn eq(a: read K, b: read K) -> Bool\n"
+                "}\n"
+                "fn main() -> Int { return 0 }\n",
+                "R002",
+            ),
+            (
+                "map_key_eq_when_r606",
+                "module T\n"
+                "value struct BadK { c: Cown(Int) }\n"
+                "impl Eq for BadK {\n"
+                "    fn eq(a: read BadK, b: read BadK) -> Bool {\n"
+                "        return cown_read(a.c) == cown_read(b.c)\n"
+                "    }\n"
+                "}\n"
+                "impl Hash for BadK { fn hash(a: read BadK) -> Int { return cown_id(a.c) } }\n"
+                "fn put_it(m: inout Map(BadK, Int), k: read BadK) -> Result(Bool, Int) {\n"
+                "    return map_put(inout m, read k, 1)\n"
+                "}\n"
+                "fn bad() -> Result(Int, Int) {\n"
+                "    let k = BadK { c: cown_new(1) }\n"
+                "    with cown m = try map_new(BadK, Int, 8) {\n"
+                "        when (inout m) { _ = put_it(inout m, read k) }\n"
+                "    } close map_free(take m)\n"
+                "    return ok(0)\n"
+                "}\n",
+                "R606",
+            ),
+            (
+                "map_new_unknown_val_type",
+                "module T\n"
+                "fn bad() -> Result(Int, Int) {\n"
+                "    with m = try map_new(Int, NoSuchType, 8) {\n"
+                "        return ok(map_len(read m))\n"
+                "    } close map_free(take m)\n"
+                "}\n",
+                "R307",
+            ),
+            (
+                "let_annot_bad_map_key",
+                "module T\n"
+                "value struct NoEq { x: Int }\n"
+                "fn bad() -> Int {\n"
+                "    let r: Result(Int, Map(NoEq, Int)) = ok(1)\n"
+                "    match r { ok(v) => { return v } err(m) => { map_free(take m)\n return 0 } }\n"
+                "}\n",
+                "R315",
+            ),
+            (
+                "builtin_bad_mode_map_free",
+                "module T\n"
+                "fn bad() -> Result(Int, Int) {\n"
+                "    let m = try map_new(Int, Int, 8)\n"
+                "    map_free(read m)\n"
+                "    return ok(0)\n"
+                "}\n",
+                "R310",
+            ),
+            (
+                "builtin_missing_inout_map_put",
+                "module T\n"
+                "fn bad() -> Result(Int, Int) {\n"
+                "    with var m = try map_new(Int, Int, 8) {\n"
+                "        _ = try map_put(m, 1, 2)\n"
+                "        return ok(0)\n"
+                "    } close map_free(take m)\n"
+                "}\n",
+                "R310",
+            ),
+            (
+                "generic_container_bound_leak",
+                "module T\n"
+                "fn need[U: Ord](xs: inout List(U)) -> Unit { _ = list_len(read xs) }\n"
+                "fn sneak[T](xs: inout List(T)) -> Unit { need(inout xs) }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "map_cap_wuffs_overflow",
+                "module T\n"
+                "fn bad(m: read Map(Int, Int)) -> Int {\n"
+                "    let c = map_cap(read m)\n"
+                "    return c * 8796093022207\n"
+                "}\n",
+                "R503",
+            ),
+            (
+                "while_cond_inout_oob",
+                "module T\n"
+                "fn step(v: Int, x: inout Int) -> Bool { x = x +% 100\n return v >= 0 }\n"
+                "fn bad(b: read Bytes) -> Int {\n"
+                "    var i = 0\n"
+                "    if bytes_len(read b) > 0 {\n"
+                "        while step(b[i], inout i) { _ = 0 }\n"
+                "    }\n"
+                "    return 0\n"
+                "}\n",
+                "R504",
+            ),
+            (
+                "parser_deep_elseif_cap",
+                "module T\nfn f(x: Int) -> Int {\n    if x == 0 { return 0 }"
+                + "".join(f" else if x == {k} {{ return {k} }}" for k in range(1, 300))
+                + "\n    return 0\n}\n",
+                "R003",
+            ),
+            (
+                "parser_deep_field_lval_cap",
+                "module T\nfn f() -> Unit {\n    x" + ".a" * 300 + " = 1\n}\n",
+                "R003",
+            ),
+        ]
+        for cname, src, want_code in reject_cases:
+            p = td / f"{cname}.rain"
+            p.write_text(src)
+            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            if r.returncode == 0 or want_code not in r.stdout:
+                raise AssertionError(
+                    f"v04 adversarial {cname} expected {want_code}, rc={r.returncode} out={r.stdout} err={r.stderr}"
+                )
+
+        sync_lib = td / "sync_lib.rain"
+        sync_lib.write_text(
+            "module SyncLib\n"
+            "pub value struct SyncKey { c: Cown(Int) }\n"
+            "impl Eq for SyncKey {\n"
+            "    fn eq(a: read SyncKey, b: read SyncKey) -> Bool {\n"
+            "        return cown_read(a.c) == cown_read(b.c)\n"
+            "    }\n"
+            "}\n"
+        )
+        sync_app = td / "sync_app.rain"
+        sync_app.write_text(
+            "module SyncApp\n"
+            "import SyncLib\n"
+            "fn bad() -> Int {\n"
+            "    let a = SyncKey { c: cown_new(1) }\n"
+            "    let b = SyncKey { c: cown_new(2) }\n"
+            "    with cown g = 0 {\n"
+            "        when (inout g) {\n"
+            "            if Eq.eq(read a, read b) { g = 1 }\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        xr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(sync_app)], env=env)
+        if xr.returncode == 0 or "R606" not in xr.stdout:
+            raise AssertionError(f"cross-module impl R606 bypass not caught: {xr.stdout} {xr.stderr}")
+
+        rt_prog = td / "rt_adv.rain"
+        rt_prog.write_text(
+            "module RtAdv\n"
+            "value struct CollKey { id: Int }\n"
+            "impl Eq for CollKey {\n"
+            "    fn eq(a: read CollKey, b: read CollKey) -> Bool { return a.id == b.id }\n"
+            "}\n"
+            "impl Hash for CollKey {\n"
+            "    fn hash(a: read CollKey) -> Int { return 0 }\n"
+            "}\n"
+            "fn test_collision_wrap() -> Result(Int, Int) {\n"
+            "    with var m = try map_new(CollKey, Int, 8) {\n"
+            "        var i = 0\n"
+            "        while i < 14 {\n"
+            "            let k = CollKey { id: i }\n"
+            "            _ = try map_put(inout m, read k, i *% 10)\n"
+            "            i = i + 1\n"
+            "        }\n"
+            "        let k0 = CollKey { id: 0 }\n"
+            "        let k5 = CollKey { id: 5 }\n"
+            "        _ = try map_remove(inout m, read k0)\n"
+            "        _ = try map_remove(inout m, read k5)\n"
+            "        var sum = 0\n"
+            "        var j = 0\n"
+            "        while j < 14 {\n"
+            "            let kj = CollKey { id: j }\n"
+            "            if j == 0 or j == 5 {\n"
+            "                if map_has(read m, read kj) { return err(10) }\n"
+            "            } else {\n"
+            "                let v = try map_get(read m, read kj)\n"
+            "                if v != j *% 10 { return err(11) }\n"
+            "                sum = sum +% v\n"
+            "            }\n"
+            "            j = j + 1\n"
+            "        }\n"
+            "        return ok(sum)\n"
+            "    } close map_free(take m)\n"
+            "}\n"
+            "fn main() -> Int {\n"
+            "    handle Files with OsFiles {\n"
+            "        var p: Bytes = \"/tmp/rain_adv_nul\"\n"
+            "        _ = bytes_push_byte(inout p, 0)\n"
+            "        _ = bytes_append(inout p, \".txt\")\n"
+            "        if is_ok(file_write(read p, \"x\")) { return 1 }\n"
+            "        if file_exists(read p) { return 2 }\n"
+            "    }\n"
+            "    handle Net with Blocking {\n"
+            "        let r = tcp_listen(65536)\n"
+            "        match r { ok(l) => { tcp_close_listener(take l)\n return 3 } err(_) => {} }\n"
+            "    }\n"
+            "    if is_ok(slice_find_byte(str_slice(\"abc\"), 4294967296, 97)) { return 4 }\n"
+            "    if unwrap_or(test_collision_wrap(), -1) != 860 { return 5 }\n"
+            "    return 0\n"
+            "}\n"
+            "test \"café try err\" {\n"
+            "    let r: Result(Int, Int) = err(42)\n"
+            "    _ = try r\n"
+            "}\n"
+        )
+        rr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(rt_prog)], env=env)
+        if rr.returncode != 0:
+            raise AssertionError(f"v04 runtime adversarial checks failed: rc={rr.returncode} out={rr.stdout} err={rr.stderr}")
+        tj = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", str(rt_prog)], env=env)
+        tjd = json.loads(tj.stdout)
+        t0 = tjd["tests"][0]
+        if t0["name"] != "café try err" or t0["code"] != 42 or "line" in t0:
+            raise AssertionError(f"test JSON UTF-8 / non-expect line check failed: {t0}")
+
+        imp_old = td / "imp_old.rain"
+        imp_new = td / "imp_new.rain"
+        imp_old.write_text(
+            "module I\npub trait T { fn f(x: Int) -> Int }\n"
+            "pub value struct S { a: Int }\n"
+            "impl T for S { fn f(x: Int) -> Int { return x } }\n"
+        )
+        imp_new.write_text(
+            "module I\npub trait T { fn f(x: Int) -> Int with Files }\n"
+            "pub value struct S { a: Int }\n"
+            "impl T for S { fn f(x: Int) -> Int with Files { return x } }\n"
+        )
+        idiff = json.loads(run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(imp_old), str(imp_new)], env=env).stdout)
+        if not idiff["capability_escalation"] or not idiff["effect_deltas"]:
+            raise AssertionError(f"rain diff missed impl/trait capability escalation: {idiff}")
+
+        fail_sim = td / "fail_sim.rain"
+        fail_sim.write_text(
+            "module FailSim\n"
+            "test \"oom fail\" {\n"
+            "    with var b = try buf_new(32) {\n"
+            "        _ = try buf_push_byte(inout b, 1)\n"
+            "    } close buf_free(take b)\n"
+            "}\n"
+        )
+        s1 = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--jobs", "1", "--seeds", "20", "--faults", "oom", "--rate", "40", "--json", str(fail_sim)], env=env)
+        s4 = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--jobs", "4", "--seeds", "20", "--faults", "oom", "--rate", "40", "--json", str(fail_sim)], env=env)
+        p1 = json.loads(s1.stdout)
+        p4 = json.loads(s4.stdout)
+        if p1["ok"] or p4["ok"] or p1["first_failure"]["seed"] != p4["first_failure"]["seed"] or "stderr" not in p1["first_failure"]:
+            raise AssertionError(f"parallel VOPR failing-seed parity failed: p1={p1} p4={p4}")
+        bad_arg = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seeds", "0", str(fail_sim)], env=env)
+        if bad_arg.returncode != 2:
+            raise AssertionError(f"rain sim --seeds 0 should exit 2, got {bad_arg.returncode}")
+
+        vfs_ren = td / "vfs_ren.rain"
+        vfs_ren.write_text(
+            "module VfsRen\n"
+            "test \"unsynced rename crash preserves durable dst\" {\n"
+            "    handle Files with OsFiles {\n"
+            "        let dst: Bytes = \"/tmp/r_dur.db\"\n"
+            "        let tmp: Bytes = \"/tmp/r_tmp.db\"\n"
+            "        _ = try file_write(read dst, \"GOOD_V1\")\n"
+            "        try file_sync(read dst)\n"
+            "        _ = try file_write(read tmp, \"UNSYNCED_V2\")\n"
+            "        try file_rename(read tmp, read dst)\n"
+            "        sim_crash_recover()\n"
+            "        let got = try file_read(read dst)\n"
+            "        expect(bytes_eq(read got, \"GOOD_V1\"))\n"
+            "    }\n"
+            "}\n"
+        )
+        vr = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seeds", "5", "--faults", "crash", "--rate", "0", "--json", str(vfs_ren)], env=env)
+        if vr.returncode != 0 or not json.loads(vr.stdout).get("ok"):
+            raise AssertionError(f"unsynced rename crash recovery failed: {vr.stdout} {vr.stderr}")
+
+    print(
+        f"PASS [v0.4 adversarial regressions] {len(reject_cases)} static exploit blocks + "
+        "cross-module impl R606 + collision wrap + NUL/port/find_byte + UTF-8 test JSON + "
+        "impl diff + failing-seed VOPR parity + unsynced-rename crash durability"
+    )
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -3890,6 +4280,7 @@ def main() -> int:
         check_v04b_map_and_set(cache_dir)
         check_v04c_io_std_parallel_vopr(cache_dir)
         check_v04d_resp_db_vopr_hammer(cache_dir)
+        check_v04_adversarial_regressions(cache_dir)
         check_deterministic_sim(cache_dir)
         check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)
