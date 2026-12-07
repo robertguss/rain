@@ -974,11 +974,13 @@ static Stmt *parse_scope_stmt(Parser *p, Stmt *st) {
                 break;
             }
             bool is_mut = match_tok(p, TK_VAR);
+            bool is_take = !is_mut && match_tok(p, TK_TAKE);
             Token cn = expect_tok(p, TK_LOWER, "captured variable name");
             SpawnCapture *cap = &sb.captures[sb.capture_count++];
             memset(cap, 0, sizeof(*cap));
             copy_ident(cap->name, cn);
             cap->is_mut = is_mut;
+            cap->is_take = is_take;
             cap->line = cn.line;
         } while (match_tok(p, TK_COMMA) && !p->failed);
         (void)expect_tok(p, TK_RBRACKET, "']'");

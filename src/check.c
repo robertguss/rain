@@ -2099,7 +2099,7 @@ static void check_stmt_when(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                            scope_depth, st->line, st->col);
 }
 
-static void check_scope_sibling_races(Checker *ck, const Stmt *st) {
+static void check_scope_sibling_races(Checker *ck, const Stmt *st, Env *env) {
     const char *mut_names[RAIN_SCOPE_SPAWN_MAX * RAIN_SPAWN_CAP_MAX];
     uint32_t mut_cnt = 0u;
     const char *all_names[RAIN_SCOPE_SPAWN_MAX * RAIN_SPAWN_CAP_MAX];
@@ -2114,13 +2114,13 @@ static void check_scope_sibling_races(Checker *ck, const Stmt *st) {
                              "list each captured variable once per spawn");
                 }
             }
-            if (cap->is_mut && name_in_list(all_names, all_cnt, cap->name)) {
+            if ((cap->is_mut || cap->is_take) && name_in_list(all_names, all_cnt, cap->name)) {
                 char msg[180];
                 snprintf(msg, sizeof(msg),
-                         "data race: '%s' captured mutably across sibling spawns", cap->name);
+                         "data race: '%s' captured exclusively across sibling spawns", cap->name);
                 diag_add(ck->dl, "R604", cap->line, 1u, msg,
                          "use distinct var outputs per spawn or wrap shared state in Cown(T)");
-            } else if (!cap->is_mut && name_in_list(mut_names, mut_cnt, cap->name)) {
+            } else if (name_in_list(mut_names, mut_cnt, cap->name)) {
                 char msg[180];
                 snprintf(msg, sizeof(msg),
                          "data race: '%s' read while mutably captured by sibling spawn", cap->name);
@@ -2131,18 +2131,102 @@ static void check_scope_sibling_races(Checker *ck, const Stmt *st) {
         for (uint32_t c = 0u; c < sb->capture_count; c++) {
             const SpawnCapture *cap = &sb->captures[c];
             all_names[all_cnt++] = cap->name;
-            if (cap->is_mut) {
+            if (cap->is_mut || cap->is_take) {
                 mut_names[mut_cnt++] = cap->name;
+            }
+        }
+    }
+    for (uint32_t m = 0u; m < mut_cnt; m++) {
+        const VarBind *owner = env_find(env, mut_names[m]);
+        for (uint32_t n = 0u; n < all_cnt; n++) {
+            const VarBind *alias = env_find(env, all_names[n]);
+            if (alias != NULL && var_borrows_owner(env, owner, alias)) {
+                diag_add(ck->dl, "R101", st->line, st->col,
+                         "spawn captures a borrow and its exclusively captured owner",
+                         "keep the owner available until the scope joins");
             }
         }
     }
 }
 
-static void check_spawn_capture(Checker *ck, Env *env, VarBind *ob, const SpawnCapture *cap) {
+static bool check_spawn_capture(Checker *ck, Env *env, VarBind *ob, const SpawnCapture *cap,
+                                uint32_t effs) {
     check_no_fn_escape(ck, ob->type_ref, "spawn capture", cap->line, 1u);
+    if (cap->is_take) {
+        if (type_has_any_region(ck->prog, ob->type_ref)) {
+            diag_add(ck->dl, "R101", cap->line, 1u, "cannot transfer a region-bound capture",
+                     "transfer an owned or linear value without a borrowed region");
+            return false;
+        }
+        if (ob->is_free || ob->is_when_cown) {
+            diag_add(ck->dl, "R604", cap->line, 1u, "take capture requires an owned value",
+                     "use an unqualified capture for Free values");
+            return false;
+        }
+        Expr arg = { .kind = EX_VAR, .line = cap->line, .col = 1u };
+        memcpy(arg.u.var_name, cap->name, sizeof(arg.u.var_name));
+        (void)check_expr_var(ck, &arg, env, effs, MODE_TAKE);
+        return true;
+    }
     check_var_access_barriers(ck, ob, cap->is_mut ? MODE_INOUT : MODE_READ, cap->line, 1u);
     closure_record_capture(ck, env, ob, cap->is_mut, cap->line, 1u);
     if (!cap->is_mut) { check_closure_mut_borrow_read(ck, env, ob->name, cap->line, 1u); }
+    return false;
+}
+
+static void check_spawn_body(Checker *ck, SpawnBlock *sb, Env *env, TypeRef *ret_ty,
+                             uint32_t effs, uint32_t scope_depth) {
+    Env *senv = env_clone(ck, env);
+    uint32_t base_count = senv->count;
+    for (uint32_t c = 0u; c < sb->capture_count; c++) {
+        SpawnCapture *cap = &sb->captures[c];
+        VarBind *ob = env_find(env, cap->name);
+        if (ob == NULL) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "unknown captured variable '%s' in spawn", cap->name);
+            diag_add(ck->dl, "R301", cap->line, 1u, msg, "declare variable before scope");
+            continue;
+        }
+        if (ob->moved) {
+            diag_add(ck->dl, "R206", cap->line, 1u, "cannot capture moved variable in spawn",
+                     "capture a live variable");
+        }
+        bool takes = check_spawn_capture(ck, env, ob, cap, effs);
+        senv->items[ob - env->items].moved = ob->moved;
+        bool is_frozen_ro = !cap->is_mut && strcmp(ob->type_ref->name, "FrozenArena") == 0;
+        if (ob->is_linear && !is_frozen_ro && !cap->is_take) {
+            diag_add(ck->dl, "R604", cap->line, 1u, "cannot capture linear resource in spawn",
+                     "transfer ownership with 'take' or share a FrozenArena read-only");
+        }
+        if (cap->is_mut) {
+            if (!ob->is_mut && !(ob->is_param && ob->param_mode == MODE_INOUT)) {
+                diag_add(ck->dl, "R302", cap->line, 1u,
+                         "cannot mutably capture immutable binding", "declare with 'var'");
+            }
+            check_owner_lock(ck, env, ob->name, false, false, cap->line, 1u);
+        }
+        cap->resolved_type = ob->type_ref;
+        VarBind nb = make_local_bind(ck->prog, senv, cap->name, ob->type_ref,
+                                     cap->is_mut, false, scope_depth + 1u);
+        strncpy(nb.owner_region_param, ob->owner_region_param, RAIN_IDENT_LEN_MAX - 1u);
+        if (is_frozen_ro && nb.owner_region_param[0] == '\0') {
+            owner_region_for_var(ob, nb.owner_region_param);
+        }
+        nb.is_linear = nb.is_linear && takes;
+        nb.is_param = !takes;
+        nb.param_mode = cap->is_mut ? MODE_INOUT : MODE_READ;
+        env_push(ck, senv, nb, cap->line);
+    }
+    uint32_t prev_sd = ck->spawn_depth;
+    uint32_t prev_sm = ck->spawn_min_scope;
+    ck->spawn_depth += 1u;
+    ck->spawn_min_scope = scope_depth + 1u;
+    bool sret = check_block(ck, sb->body, sb->body_count, senv,
+                            ret_ty, effs, scope_depth + 1u);
+    intersect_cown_neqs(env, senv);
+    ck->spawn_depth = prev_sd;
+    ck->spawn_min_scope = prev_sm;
+    if (!sret) { check_unconsumed_from(ck, senv, base_count, sb->line, "spawn block exit"); }
 }
 
 static void check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
@@ -2158,61 +2242,9 @@ static void check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                  "cannot launch 'scope'/'spawn' tasks inside 'isolate' block",
                  "run isolate inside individual tasks instead of spawning inside isolate");
     }
-    check_scope_sibling_races(ck, st);
+    check_scope_sibling_races(ck, st, env);
     for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-        SpawnBlock *sb = &st->u.scope_st.spawns[s];
-        Env *senv = env_clone(ck, env);
-        uint32_t base_count = senv->count;
-        for (uint32_t c = 0u; c < sb->capture_count; c++) {
-            SpawnCapture *cap = &sb->captures[c];
-            VarBind *ob = env_find(env, cap->name);
-            if (ob == NULL) {
-                char msg[160];
-                snprintf(msg, sizeof(msg), "unknown captured variable '%s' in spawn", cap->name);
-                diag_add(ck->dl, "R301", cap->line, 1u, msg, "declare variable before scope");
-                continue;
-            }
-            if (ob->moved) {
-                diag_add(ck->dl, "R206", cap->line, 1u, "cannot capture moved variable in spawn",
-                         "capture a live variable");
-            }
-            check_spawn_capture(ck, env, ob, cap);
-            bool is_frozen_ro = !cap->is_mut && strcmp(ob->type_ref->name, "FrozenArena") == 0;
-            if (ob->is_linear && !is_frozen_ro) {
-                diag_add(ck->dl, "R604", cap->line, 1u, "cannot capture linear resource in spawn",
-                         "freeze an Arena for read-only parallel sharing or keep linear local");
-            }
-            if (cap->is_mut) {
-                if (!ob->is_mut && !(ob->is_param && ob->param_mode == MODE_INOUT)) {
-                    diag_add(ck->dl, "R302", cap->line, 1u,
-                             "cannot mutably capture immutable binding", "declare with 'var'");
-                }
-                check_owner_lock(ck, env, ob->name, false, false, cap->line, 1u);
-            }
-            cap->resolved_type = ob->type_ref;
-            VarBind nb = make_local_bind(ck->prog, senv, cap->name, ob->type_ref,
-                                         cap->is_mut, false, scope_depth + 1u);
-            strncpy(nb.owner_region_param, ob->owner_region_param, RAIN_IDENT_LEN_MAX - 1u);
-            if (is_frozen_ro && nb.owner_region_param[0] == '\0') {
-                owner_region_for_var(ob, nb.owner_region_param);
-            }
-            nb.is_param = true;
-            nb.param_mode = cap->is_mut ? MODE_INOUT : MODE_READ;
-            env_push(ck, senv, nb, cap->line);
-        }
-        uint32_t prev_sd = ck->spawn_depth;
-        uint32_t prev_sm = ck->spawn_min_scope;
-        ck->spawn_depth += 1u;
-        ck->spawn_min_scope = scope_depth + 1u;
-        bool sret = check_block(ck, sb->body, sb->body_count, senv,
-                                ret_ty, effs, scope_depth + 1u);
-        intersect_cown_neqs(env, senv);
-        ck->spawn_depth = prev_sd;
-        ck->spawn_min_scope = prev_sm;
-        if (!sret && base_count + sb->capture_count <= senv->count) {
-            check_unconsumed_from(ck, senv, base_count + sb->capture_count,
-                                  sb->line, "spawn block exit");
-        }
+        check_spawn_body(ck, &st->u.scope_st.spawns[s], env, ret_ty, effs, scope_depth);
     }
 }
 

@@ -449,6 +449,7 @@ capture_list
 capture_item
     : LOWER_IDENT
     | KW_VAR LOWER_IDENT
+    | KW_TAKE LOWER_IDENT
     ;
 
 expr

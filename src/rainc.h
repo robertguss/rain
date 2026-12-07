@@ -527,6 +527,7 @@ typedef enum {
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     bool is_mut;
+    bool is_take;
     TypeRef *resolved_type;
     uint32_t line;
 } SpawnCapture;

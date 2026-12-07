@@ -1465,6 +1465,29 @@ static void emit_stmt_when(Emitter *em, const Stmt *st) {
                     st->u.when_st.has_retry, NULL, NULL);
 }
 
+static void emit_spawn_env(Emitter *em, const SpawnBlock *sb, uint32_t sid, uint32_t slot) {
+    FILE *o = em->out;
+    fprintf(o, "    Rain_SpawnEnv_%u _senv_%u_%u = { ._caps = g_rain_caps",
+            sb->emit_id, sid, slot);
+    for (uint32_t c = 0u; c < sb->capture_count; c++) {
+        const SpawnCapture *cap = &sb->captures[c];
+        char cn[96];
+        c_safe_ident(cap->name, cn);
+        const LocalBinding *b = resolve_local(em, cap->name);
+        const char *prefix = cap->is_take ? (b->is_ptr ? "*" : "") : (b->is_ptr ? "" : "&");
+        fprintf(o, ", .%s = %s%s", cn, prefix, b->ident);
+    }
+    fprintf(o, " };\n");
+    for (uint32_t c = 0u; c < sb->capture_count; c++) {
+        const SpawnCapture *cap = &sb->captures[c];
+        if (!cap->is_take) { continue; }
+        const LocalBinding *b = resolve_local(em, cap->name);
+        char ct[128];
+        c_type_name(cap->resolved_type, ct);
+        fprintf(o, "    %s%s = (%s){0};\n", b->is_ptr ? "*" : "", b->ident, ct);
+    }
+}
+
 static void emit_stmt_scope(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
     uint32_t scnt = st->u.scope_st.spawn_count;
@@ -1473,17 +1496,7 @@ static void emit_stmt_scope(Emitter *em, const Stmt *st) {
     uint32_t sid = ++em->tmp_id;
     fprintf(o, "    {\n");
     for (uint32_t s = 0u; s < scnt; s++) {
-        const SpawnBlock *sb = &st->u.scope_st.spawns[s];
-        fprintf(o, "    Rain_SpawnEnv_%u _senv_%u_%u = { ._caps = g_rain_caps",
-                sb->emit_id, sid, s);
-        for (uint32_t c = 0u; c < sb->capture_count; c++) {
-            const SpawnCapture *cap = &sb->captures[c];
-            char cn[96];
-            c_safe_ident(cap->name, cn);
-            const LocalBinding *b = resolve_local(em, cap->name);
-            fprintf(o, ", .%s = %s%s", cn, b->is_ptr ? "" : "&", b->ident);
-        }
-        fprintf(o, " };\n");
+        emit_spawn_env(em, &st->u.scope_st.spawns[s], sid, s);
     }
     fprintf(o, "    void *(*_sfns_%u[%u])(void *) = {", sid, scnt);
     for (uint32_t s = 0u; s < scnt; s++) {
@@ -2322,6 +2335,19 @@ static void emit_spawn_helpers_in_expr(Emitter *em, const Expr *e) {
     }
 }
 
+static void emit_spawn_capture_binding(Emitter *em, const SpawnCapture *cap) {
+    char ct[128];
+    char cn[96];
+    c_type_name(cap->resolved_type, ct);
+    c_safe_ident(cap->name, cn);
+    const char *q = cap->is_mut || cap->is_take ? "" : "const ";
+    const char *ptr = cap->is_take ? "" : "*";
+    fprintf(em->out, "    %s%s %s%s = _env->%s;\n", q, ct, ptr, cn, cn);
+    fprintf(em->out, "    (void)%s;\n", cn);
+    bind_local(em, cap->name, !cap->is_take, cn);
+    if (cap->is_take) { push_drop_managed(em, cn, cap->resolved_type); }
+}
+
 static void emit_one_spawn_helper(Emitter *em, SpawnBlock *sb) {
     FILE *o = em->out;
     emit_spawn_helpers_in_block(em, sb->body, sb->body_count);
@@ -2332,8 +2358,9 @@ static void emit_one_spawn_helper(Emitter *em, SpawnBlock *sb) {
         char cn[96];
         c_type_name(sb->captures[c].resolved_type, ct);
         c_safe_ident(sb->captures[c].name, cn);
-        const char *q = sb->captures[c].is_mut ? "" : "const ";
-        fprintf(o, "    %s%s *%s;\n", q, ct, cn);
+        const SpawnCapture *cap = &sb->captures[c];
+        const char *q = cap->is_mut || cap->is_take ? "" : "const ";
+        fprintf(o, "    %s%s %s%s;\n", q, ct, cap->is_take ? "" : "*", cn);
     }
     fprintf(o, "} Rain_SpawnEnv_%u;\n\n", sb->emit_id);
     emit_line_directive(em, sb->line);
@@ -2343,18 +2370,16 @@ static void emit_one_spawn_helper(Emitter *em, SpawnBlock *sb) {
     fprintf(o, "    g_rain_caps = _env->_caps;\n");
     const FnDef *saved_fn = em->cur_fn;
     uint32_t saved_locals = em->local_count;
+    uint32_t saved_managed = em->managed_count;
     em->cur_fn = NULL;
     em->local_count = 0u;
+    em->managed_count = 0u;
     for (uint32_t c = 0u; c < sb->capture_count; c++) {
-        char ct[128];
-        char cn[96];
-        c_type_name(sb->captures[c].resolved_type, ct);
-        c_safe_ident(sb->captures[c].name, cn);
-        const char *q = sb->captures[c].is_mut ? "" : "const ";
-        fprintf(o, "    %s%s *%s = _env->%s;\n", q, ct, cn, cn);
-        bind_local(em, sb->captures[c].name, true, cn);
+        emit_spawn_capture_binding(em, &sb->captures[c]);
     }
     emit_block(em, sb->body, sb->body_count);
+    if (!block_ended_jump(sb->body, sb->body_count)) { pop_managed_to(em, 0u); }
+    em->managed_count = saved_managed;
     em->local_count = saved_locals;
     em->cur_fn = saved_fn;
     fprintf(o, "    return NULL;\n}\n\n");
