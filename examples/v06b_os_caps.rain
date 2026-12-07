@@ -1,0 +1,303 @@
+module V06bOsCaps
+
+fn join_path(base: read Bytes, suffix: read Bytes) -> Result(Bytes, Int) {
+    var out = ""
+    try bytes_append(inout out, read base)
+    try bytes_append(inout out, read suffix)
+    return ok(out)
+}
+
+fn test_dir_cwe22(root: read Bytes) -> Result(Int, Int) with Files {
+    var score: Int = 0
+    try dir_create(read root)
+    score = score +% 1
+    let sub_path = try join_path(read root, "/sub")
+    try dir_create(read sub_path)
+    with var d = try dir_open(read root) {
+        var cwe_blocked: Int = 0
+        match dir_open_file(read d, "../outside.txt", 0) {
+            ok(f) => {
+                file_close(take f)
+            }
+            err(_) => {
+                cwe_blocked = cwe_blocked +% 1
+            }
+        }
+        match dir_open_file(read d, "/etc/passwd", 0) {
+            ok(f) => {
+                file_close(take f)
+            }
+            err(_) => {
+                cwe_blocked = cwe_blocked +% 1
+            }
+        }
+        match dir_open_file(read d, "sub/../../outside.txt", 0) {
+            ok(f) => {
+                file_close(take f)
+            }
+            err(_) => {
+                cwe_blocked = cwe_blocked +% 1
+            }
+        }
+        if not is_ok(dir_stat(read d, "..")) {
+            cwe_blocked = cwe_blocked +% 1
+        }
+        if cwe_blocked == 4 {
+            score = score +% 10
+        }
+        try dir_create_sub(read d, "nested")
+        score = score +% 1
+        with var f = try dir_open_file(read d, "nested/hello.txt", 1) {
+            with var wb = try buf_new(32) {
+                try buf_append_bytes(inout wb, "rain-v06b")
+                _ = try file_write_chunk(read f, read wb)
+                try file_sync_fd(read f)
+            } close buf_free(take wb)
+        } close file_close(take f)
+        score = score +% 1
+        let st = try dir_stat(read d, "nested/hello.txt")
+        if st.size == 9 and not st.is_dir {
+            score = score +% 10
+        }
+        with var entries = try dir_list_dir(read d, ".") {
+            if list_len(read entries) >= 2 {
+                score = score +% 10
+            }
+        } close list_free(take entries)
+    } close dir_close(take d)
+    let file_path = try join_path(read root, "/nested/hello.txt")
+    let nested_path = try join_path(read root, "/nested")
+    _ = file_remove(read file_path)
+    _ = dir_remove(read nested_path)
+    _ = dir_remove(read sub_path)
+    _ = dir_remove(read root)
+    return ok(score)
+}
+
+fn tcp_frame(s: read TcpStream, b: inout ByteBuf, msg: read Bytes) -> Result(Int, Int) with Net {
+    buf_clear(inout b)
+    let size = bytes_len(read msg)
+    while buf_len(read b) < size {
+        let remaining = size -% buf_len(read b)
+        let n = try tcp_recv_buf(read s, inout b, remaining)
+        if n == 0 {
+            return err(1)
+        }
+    }
+    let frame = try buf_slice(read b, 0, size)
+    if not slice_eq_bytes(frame, read msg) {
+        return err(1)
+    }
+    return ok(size)
+}
+
+fn tcp_echo(client: read TcpStream, server: read TcpStream) -> Result(Int, Int) with Net {
+    try tcp_set_timeout(read server, 500)
+    try tcp_set_timeout(read client, 500)
+    with var b = try buf_new(64) {
+        try buf_append_bytes(inout b, "ping")
+        _ = try tcp_send_buf(read client, read b)
+        _ = try tcp_frame(read server, inout b, "ping")
+        _ = try tcp_send_buf(read server, read b)
+        _ = try tcp_frame(read client, inout b, "ping")
+    } close buf_free(take b)
+    return ok(20)
+}
+
+fn unix_frame(s: read UnixStream, b: inout ByteBuf, msg: read Bytes) -> Result(Int, Int) with Net {
+    buf_clear(inout b)
+    let size = bytes_len(read msg)
+    while buf_len(read b) < size {
+        let remaining = size -% buf_len(read b)
+        let n = try unix_recv_buf(read s, inout b, remaining)
+        if n == 0 {
+            return err(1)
+        }
+    }
+    let frame = try buf_slice(read b, 0, size)
+    if not slice_eq_bytes(frame, read msg) {
+        return err(1)
+    }
+    return ok(size)
+}
+
+fn unix_echo(client: read UnixStream, server: read UnixStream) -> Result(Int, Int) with Net {
+    try unix_set_timeout(read server, 500)
+    try unix_set_timeout(read client, 500)
+    with var b = try buf_new(64) {
+        try buf_append_bytes(inout b, "ping")
+        _ = try unix_send_buf(read client, read b)
+        _ = try unix_frame(read server, inout b, "ping")
+        _ = try unix_send_buf(read server, read b)
+        _ = try unix_frame(read client, inout b, "ping")
+    } close buf_free(take b)
+    return ok(20)
+}
+
+fn test_net_and_unix(sock_path: read Bytes) -> Result(Int, Int) with Net {
+    var score = 0
+    var host = "127.0.0.1"
+    if sim_is_active() {
+        host = "svc.rain.local"
+        sim_dns_register(read host, "127.0.0.1")
+    }
+    with var ips = try dns_resolve(read host) {
+        if list_len(read ips) == 0 {
+            return err(1)
+        }
+        score = 10
+    } close list_free(take ips)
+    with var lst = try tcp_listen_addr("127.0.0.1", 0) {
+        let p = tcp_local_port(read lst)
+        with var client = try tcp_connect(read host, p) {
+            with var server = try tcp_accept(read lst) {
+                let n = try tcp_echo(read client, read server)
+                score = score +% n
+            } close tcp_close_stream(take server)
+        } close tcp_close_stream(take client)
+    } close tcp_close_listener(take lst)
+    with var u = try udp_bind_addr("127.0.0.1", 0) {
+        let up = udp_local_port(read u)
+        try udp_set_timeout(read u, 500)
+        with var b = try buf_new(32) {
+            try buf_append_bytes(inout b, "udp!")
+            _ = try udp_send_to_addr(read u, read host, up, read b)
+            buf_clear(inout b)
+            let pkt = try udp_recv_from_buf(read u, inout b, 32)
+            let frame = try buf_slice(read b, 0, pkt.len)
+            if pkt.port != up or not slice_eq_bytes(frame, "udp!") {
+                return err(1)
+            }
+            score = score +% 20
+        } close buf_free(take b)
+    } close udp_close(take u)
+    with var lst = try unix_listen(read sock_path) {
+        with var client = try unix_connect(read sock_path) {
+            with var server = try unix_accept(read lst) {
+                let n = try unix_echo(read client, read server)
+                score = score +% n
+            } close unix_close_stream(take server)
+        } close unix_close_stream(take client)
+    } close unix_close_listener(take lst)
+    return ok(score)
+}
+
+fn test_entropy_proc_clock_stdio() -> Result(Int, Int) with Entropy, Process, Clock, Stdio {
+    var score: Int = 0
+    _ = entropy_u64()
+    score = score +% 10
+    with var eb = try buf_new(32) {
+        let n = try entropy_fill(inout eb, 16)
+        if n == 16 and buf_len(read eb) == 16 {
+            score = score +% 10
+        }
+    } close buf_free(take eb)
+    let t0 = clock_wall_ms()
+    clock_sleep_ms(1)
+    let t1 = clock_wall_ms()
+    if t0 > 1600000000000 and t1 >= t0 {
+        score = score +% 10
+    }
+    with var args = try list_new(Bytes, 4) {
+        _ = try list_push(inout args, "hello-v06b")
+        with var ob = try buf_new(64) {
+            with var errb = try buf_new(64) {
+                let code = try proc_run("echo", read args, inout ob, inout errb)
+                if code == 0 and buf_len(read ob) >= 10 {
+                    score = score +% 20
+                }
+            } close buf_free(take errb)
+        } close buf_free(take ob)
+    } close list_free(take args)
+    handle Stdio with MockStdio {
+        stdio_mock_push_input("line-one\n")
+        with var lb = try buf_new(64) {
+            let n = try stdio_read_line(inout lb, 64)
+            if n == 9 {
+                score = score +% 10
+            }
+        } close buf_free(take lb)
+    }
+    return ok(score)
+}
+
+fn run_all_caps() -> Result(Int, Int) {
+    var root: Bytes = "/tmp/rain_v06b_dir_"
+    var sock: Bytes = "/tmp/rain_v06b_ux_"
+    if not sim_is_active() {
+        handle Env with OsEnv {
+            let pid = process_id()
+            try bytes_append_int(inout root, pid)
+            try bytes_append_int(inout sock, pid)
+        }
+    }
+    try bytes_append(inout sock, ".sock")
+    var a: Int = 0
+    handle Files with OsFiles {
+        a = try test_dir_cwe22(read root)
+    }
+    var b: Int = 0
+    handle Net with Blocking {
+        b = try test_net_and_unix(read sock)
+    }
+    if not sim_is_active() {
+        handle Files with OsFiles {
+            try file_remove(read sock)
+        }
+    }
+    var mock_ent: Int = 0
+    handle Entropy with MockEntropy {
+        entropy_mock_seed(42)
+        let x1 = entropy_u64()
+        entropy_mock_seed(42)
+        let x2 = entropy_u64()
+        if x1 == x2 {
+            mock_ent = 10
+        }
+    }
+    var mock_proc: Int = 0
+    handle Process with MockProcess {
+        proc_mock_register("mytool", 0, "ok-out", "")
+        with var margs = try list_new(Bytes, 2) {
+            with var ob = try buf_new(32) {
+                with var eb = try buf_new(32) {
+                    let mr = try proc_run("mytool", read margs, inout ob, inout eb)
+                    if mr == 0 and buf_len(read ob) == 6 {
+                        mock_proc = 10
+                    }
+                } close buf_free(take eb)
+            } close buf_free(take ob)
+        } close list_free(take margs)
+    }
+    var c: Int = 0
+    handle Entropy with OsEntropy {
+        handle Process with OsProcess {
+            handle Clock with OsClock {
+                handle Stdio with MockStdio {
+                    if sim_is_active() {
+                        proc_mock_register("echo", 0, "hello-v06b\n", "")
+                    }
+                    c = try test_entropy_proc_clock_stdio()
+                }
+            }
+        }
+    }
+    return ok(a +% b +% c +% mock_ent +% mock_proc)
+}
+
+fn main() -> Int {
+    let total = unwrap_or(run_all_caps(), 0)
+    print_int(total)
+    return 0
+}
+
+test "v06b_vopr_capabilities" {
+    match run_all_caps() {
+        ok(total) => {
+            expect_eq(total, 183)
+        }
+        err(e) => {
+            expect(sim_fault_fired(e) or (e == 12 and sim_fault_fired(11)))
+        }
+    }
+}

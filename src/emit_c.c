@@ -53,6 +53,7 @@ typedef struct {
     uint32_t loop_ids[RAIN_AST_DEPTH_MAX];
     uint32_t loop_depth;
     uint32_t spawn_seq;
+    uint32_t closure_seq;
     const char *src_path;
     bool emit_lines;
     CleanupTramp tramps[RAIN_TRAMP_MAX];
@@ -696,8 +697,32 @@ static bool emit_call_list(Emitter *em, const Expr *e, const char *ct, const cha
     return false;
 }
 
+static bool builtin_v06_arg_needs_ptr(const char *c, uint32_t idx) {
+    if (strcmp(c, "proc_run") == 0) { return idx <= 3u; }
+    if (strcmp(c, "proc_mock_register") == 0) { return idx == 0u || idx == 2u || idx == 3u; }
+    if (strcmp(c, "udp_send_to_addr") == 0) { return idx == 0u || idx == 1u || idx == 3u; }
+    if (strcmp(c, "sim_dns_register") == 0 || strcmp(c, "unix_send_buf") == 0 ||
+        strcmp(c, "unix_recv_buf") == 0 || strcmp(c, "dir_open_file") == 0 ||
+        strcmp(c, "dir_stat") == 0 || strcmp(c, "dir_list_dir") == 0 ||
+        strcmp(c, "dir_create_sub") == 0) {
+        return idx == 0u || idx == 1u;
+    }
+    if (idx != 0u) { return false; }
+    return strcmp(c, "tcp_listen_addr") == 0 || strcmp(c, "tcp_connect") == 0 ||
+           strcmp(c, "udp_bind_addr") == 0 || strcmp(c, "dns_resolve") == 0 ||
+           strcmp(c, "unix_listen") == 0 || strcmp(c, "unix_accept") == 0 ||
+           strcmp(c, "unix_connect") == 0 || strcmp(c, "unix_set_timeout") == 0 ||
+           strcmp(c, "dir_create") == 0 || strcmp(c, "dir_remove") == 0 ||
+           strcmp(c, "dir_list") == 0 || strcmp(c, "file_stat") == 0 ||
+           strcmp(c, "dir_open") == 0 || strcmp(c, "entropy_fill") == 0 ||
+           strcmp(c, "stdio_read_line") == 0 || strcmp(c, "stdio_mock_push_input") == 0;
+}
+
 static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
     if (strncmp(callee, "__trait_", 8) == 0) {
+        return true;
+    }
+    if (builtin_v06_arg_needs_ptr(callee, index)) {
         return true;
     }
     if (strcmp(callee, "udp_send_to") == 0) {
@@ -738,8 +763,42 @@ static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
            strcmp(callee, "env_get") == 0 || strcmp(callee, "stdio_write") == 0;
 }
 
+static bool emit_call_closure(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+    if (!e->u.call.is_closure_call) { return false; }
+    assert(e->u.call.closure_type != NULL);
+    assert(e->u.call.closure_type->fn_sig != NULL);
+    const FnTypeSig *sig = e->u.call.closure_type->fn_sig;
+    FILE *o = em->out;
+    char avars[RAIN_ARG_COUNT_MAX][RAIN_LREF_BUF];
+    uint32_t guards[RAIN_ARG_COUNT_MAX] = {0};
+    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        const CallArg *ca = &e->u.call.args[i];
+        bool needs_ptr = (sig->param_modes[i] == MODE_INOUT || sig->param_modes[i] == MODE_READ);
+        if (needs_ptr) {
+            emit_var_or_addr(em, ca->expr, avars[i]);
+        } else {
+            guards[i] = stage_operand(em, ca->expr, i + 1u < e->u.call.arg_count, avars[i]);
+        }
+    }
+    for (uint32_t i = e->u.call.arg_count; i > 0u; i--) {
+        const Expr *arg = e->u.call.args[i - 1u].expr;
+        transfer_operand(em, guards[i - 1u], arg->resolved_type, avars[i - 1u]);
+    }
+    const LocalBinding *b = resolve_local(em, e->u.call.callee);
+    char cref[128];
+    if (b->is_ptr) { snprintf(cref, sizeof(cref), "(*%s)", b->ident); }
+    else { snprintf(cref, sizeof(cref), "%s", b->ident); }
+    fprintf(o, "    %s %s = (%s).fn((%s).ctx", ct, out_var, cref, cref);
+    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        fprintf(o, ", %s", avars[i]);
+    }
+    fprintf(o, ");\n");
+    return true;
+}
+
 static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
-    if (emit_call_expect_or_result(em, e, ct, out_var) ||
+    if (emit_call_closure(em, e, ct, out_var) ||
+        emit_call_expect_or_result(em, e, ct, out_var) ||
         emit_call_arena(em, e, ct, out_var) ||
         emit_call_wire(em, e, ct, out_var) ||
         emit_call_map_set(em, e, ct, out_var) ||
@@ -916,6 +975,8 @@ static void emit_enum_literal(Emitter *em, const Expr *e, const char *ct, const 
     fprintf(o, " };\n");
 }
 
+static void emit_expr_closure(Emitter *em, const Expr *e, const char *ct, const char *out_var);
+
 static void emit_expr_compound(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     FILE *o = em->out;
     if (e->kind == EX_BINARY) { emit_expr_binary(em, e, ct, out_var); return; }
@@ -933,6 +994,12 @@ static void emit_expr_compound(Emitter *em, const Expr *e, const char *ct, const
     }
     if (e->kind == EX_STRUCT_LIT) { emit_struct_literal(em, e, ct, out_var); return; }
     if (e->kind == EX_ENUM_LIT) { emit_enum_literal(em, e, ct, out_var); return; }
+    if (e->kind == EX_CLOSURE) { emit_expr_closure(em, e, ct, out_var); return; }
+    if (e->kind == EX_FN_REF) {
+        fprintf(o, "    %s %s = { .fn = rain_fnwrap_%u, .ctx = NULL };\n",
+                ct, out_var, e->u.fn_ref.emit_id);
+        return;
+    }
     emit_expr_call(em, e, ct, out_var);
 }
 
@@ -1144,6 +1211,26 @@ static void emit_expr_unary(Emitter *em, const Expr *e, const char *out_var) {
     } else { fprintf(o, "    int64_t %s = rain_neg_trap(%s);\n", out_var, ov); }
 }
 
+static void emit_expr_closure(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+    FILE *o = em->out;
+    const ClosureData *cd = e->u.closure;
+    assert(cd != NULL);
+    if (cd->capture_count > 0u) {
+        uint32_t cid = ++em->tmp_id;
+        fprintf(o, "    RainClosCtx_%u _cctx_%u = {", cd->emit_id, cid);
+        for (uint32_t i = 0u; i < cd->capture_count; i++) {
+            const LocalBinding *b = resolve_local(em, cd->captures[i].name);
+            fprintf(o, "%s .c_%u = %s%s", i == 0u ? "" : ",", i,
+                    b->is_ptr ? "" : "&", b->ident);
+        }
+        fprintf(o, " };\n    %s %s = { .fn = rain_clos_%u, .ctx = &_cctx_%u };\n",
+                ct, out_var, cd->emit_id, cid);
+    } else {
+        fprintf(o, "    %s %s = { .fn = rain_clos_%u, .ctx = NULL };\n",
+                ct, out_var, cd->emit_id);
+    }
+}
+
 static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MAX]) {
     assert(em != NULL);
     assert(e != NULL);
@@ -1204,7 +1291,8 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
         case EX_ISOLATE:
             emit_expr_isolate(em, e, ct, out_var);
             return;
-        case EX_BINARY: case EX_TRY: case EX_STRUCT_LIT: case EX_ENUM_LIT: case EX_CALL:
+        case EX_BINARY: case EX_TRY: case EX_STRUCT_LIT: case EX_ENUM_LIT:
+        case EX_CALL: case EX_CLOSURE: case EX_FN_REF:
             emit_expr_compound(em, e, ct, out_var);
             return;
     }
@@ -1430,6 +1518,12 @@ static void emit_stmt_handle(Emitter *em, const Stmt *st) {
     } else if (strcmp(eff, "Stdio") == 0) {
         field = "stdio_h";
         if (strcmp(hnd, "OsStdio") == 0) { tag = "RAIN_CAP_OS"; }
+    } else if (strcmp(eff, "Entropy") == 0) {
+        field = "entropy_h";
+        if (strcmp(hnd, "OsEntropy") == 0) { tag = "RAIN_CAP_OS"; }
+    } else if (strcmp(eff, "Process") == 0) {
+        field = "process_h";
+        if (strcmp(hnd, "OsProcess") == 0) { tag = "RAIN_CAP_OS"; }
     }
     if (field != NULL) {
         assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
@@ -1477,7 +1571,8 @@ static void resolve_closer_sym(const Program *prog, const char *cmod, const char
         }
         if (strcmp(cfn, "buf_free") == 0 || strcmp(cfn, "tcp_close_listener") == 0 ||
             strcmp(cfn, "tcp_close_stream") == 0 || strcmp(cfn, "file_close") == 0 ||
-            strcmp(cfn, "udp_close") == 0) {
+            strcmp(cfn, "udp_close") == 0 || strcmp(cfn, "dir_close") == 0 ||
+            strcmp(cfn, "unix_close_listener") == 0 || strcmp(cfn, "unix_close_stream") == 0) {
             snprintf(closer, 160, "rain_%s", cfn);
             return;
         }
@@ -2142,9 +2237,9 @@ static void emit_fn_sig(FILE *o, const Program *prog, const FnDef *fn) {
 
 static void emit_test_runner(Emitter *em, const Program *prog) {
     FILE *o = em->out;
-    TypeRef tu = {"Unit", NULL, NULL, {NULL}, 0u};
-    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
-    TypeRef tres = {"Result", &tu, &ti, {NULL}, 0u};
+    TypeRef tu = {"Unit", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tres = {"Result", &tu, &ti, {NULL}, 0u, NULL};
     FnDef synth;
     memset(&synth, 0, sizeof(synth));
     synth.ret_type = &tres;
@@ -2332,6 +2427,8 @@ static void collect_tramps_expr(Emitter *em, const Expr *e) {
         }
     } else if (e->kind == EX_ISOLATE) {
         collect_tramps_block(em, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
+        collect_tramps_block(em, e->u.closure->body, e->u.closure->body_count);
     } else if (e->kind == EX_FIELD) { collect_tramps_expr(em, e->u.field.base); }
     else if (e->kind == EX_INDEX) {
         collect_tramps_expr(em, e->u.index_expr.base);
@@ -2501,8 +2598,8 @@ static void emit_derived_field_step(FILE *o, const Program *prog, const char *tr
                                     const TypeRef *fty, const char *ea, const char *eb,
                                     const char *ind) {
     StorageWidth sw = is_storage_width_type(fty) ? storage_width_by_name(fty->name) : SW_NONE;
-    TypeRef wti = {"Int", NULL, NULL, {NULL}, 0u};
-    TypeRef wtf = {"Float64", NULL, NULL, {NULL}, 0u};
+    TypeRef wti = {"Int", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef wtf = {"Float64", NULL, NULL, {NULL}, 0u, NULL};
     const TypeRef *wt = (sw != SW_NONE) ? (is_float_storage_width(sw) ? &wtf : &wti) : fty;
     const char *meth = strcmp(tr, "Eq") == 0 ? "eq" : (strcmp(tr, "Hash") == 0 ? "hash" : "cmp");
     char sym[160];
@@ -2578,6 +2675,228 @@ static void emit_derived_impl_fn(Emitter *em, const FnDef *fn) {
     }
     fprintf(o, "        default: break;\n    }\n    return %s;\n}\n\n",
             is_eq ? "true" : (is_hash ? "(int64_t)_dh" : "0LL"));
+}
+
+static void emit_closure_helpers_block(Emitter *em, Stmt *const *stmts, uint32_t count);
+
+static void emit_closure_ctx_and_sig(FILE *o, const ClosureData *cd, uint32_t id) {
+    if (cd->capture_count > 0u) {
+        fprintf(o, "typedef struct {");
+        for (uint32_t i = 0u; i < cd->capture_count; i++) {
+            char cct[128];
+            c_type_name(cd->captures[i].type_ref, cct);
+            fprintf(o, " %s%s *c_%u;", cd->captures[i].is_mut ? "" : "const ", cct, i);
+        }
+        fprintf(o, " } RainClosCtx_%u;\n", id);
+    }
+    char rct[128];
+    c_type_name(cd->resolved_ret, rct);
+    fprintf(o, "static %s rain_clos_%u(void *_raw_ctx", rct, id);
+    for (uint32_t p = 0u; p < cd->param_count; p++) {
+        char pct[128];
+        char pn[96];
+        c_type_name(cd->params[p].type_ref, pct);
+        c_safe_ident(cd->params[p].name, pn);
+        if (cd->params[p].mode == MODE_READ) { fprintf(o, ", const %s *%s", pct, pn); }
+        else if (cd->params[p].mode == MODE_INOUT) { fprintf(o, ", %s *%s", pct, pn); }
+        else { fprintf(o, ", %s %s", pct, pn); }
+    }
+    fprintf(o, ") {\n    (void)_raw_ctx;\n");
+    if (cd->capture_count > 0u) {
+        fprintf(o, "    RainClosCtx_%u *_ctx = (RainClosCtx_%u *)_raw_ctx;\n    (void)_ctx;\n",
+                id, id);
+    }
+}
+
+static void emit_one_closure_fn(Emitter *em, Expr *e) {
+    assert(e->u.closure != NULL);
+    ClosureData *cd = e->u.closure;
+    emit_closure_helpers_block(em, cd->body, cd->body_count);
+    emit_spawn_helpers_in_block(em, cd->body, cd->body_count);
+    uint32_t id = ++em->closure_seq;
+    cd->emit_id = id;
+    FILE *o = em->out;
+    emit_closure_ctx_and_sig(o, cd, id);
+    const FnDef *saved_fn = em->cur_fn;
+    uint32_t saved_mg = em->managed_count;
+    uint32_t saved_loc = em->local_count;
+    uint32_t saved_wl = em->when_lock_count;
+    uint32_t saved_ld = em->loop_depth;
+    FnDef synth;
+    memset(&synth, 0, sizeof(synth));
+    synth.ret_type = cd->resolved_ret;
+    synth.effects = cd->used_effects;
+    em->cur_fn = &synth;
+    em->managed_count = 0u;
+    em->local_count = 0u;
+    em->when_lock_count = 0u;
+    em->loop_depth = 0u;
+    for (uint32_t i = 0u; i < cd->capture_count; i++) {
+        LocalBinding *b = &em->locals[em->local_count++];
+        b->name = cd->captures[i].name;
+        b->is_ptr = true;
+        snprintf(b->ident, sizeof(b->ident), "_ctx->c_%u", i);
+    }
+    for (uint32_t p = 0u; p < cd->param_count; p++) {
+        char pn[96];
+        ParamMode m = cd->params[p].mode;
+        c_safe_ident(cd->params[p].name, pn);
+        LocalBinding *b = &em->locals[em->local_count++];
+        b->name = cd->params[p].name;
+        b->is_ptr = (m == MODE_READ || m == MODE_INOUT);
+        snprintf(b->ident, sizeof(b->ident), "%s", pn);
+        fprintf(o, "    (void)%s;\n", pn);
+        if (m == MODE_TAKE) { push_drop_managed(em, pn, cd->params[p].type_ref); }
+    }
+    emit_block(em, cd->body, cd->body_count);
+    if (block_ended_jump(cd->body, cd->body_count)) { em->managed_count = 0u; }
+    else { pop_managed_to(em, 0u); }
+    if (strcmp(cd->resolved_ret->name, "Unit") == 0) { fprintf(o, "    return 0;\n"); }
+    fprintf(o, "}\n\n");
+    em->cur_fn = saved_fn;
+    em->managed_count = saved_mg;
+    em->local_count = saved_loc;
+    em->when_lock_count = saved_wl;
+    em->loop_depth = saved_ld;
+}
+
+static void emit_one_fn_ref_wrap(Emitter *em, Expr *e) {
+    assert(e->resolved_type != NULL);
+    assert(e->resolved_type->fn_sig != NULL);
+    uint32_t id = ++em->closure_seq;
+    e->u.fn_ref.emit_id = id;
+    const FnTypeSig *sig = e->resolved_type->fn_sig;
+    char rct[128];
+    char sym[160];
+    c_type_name(sig->ret_type, rct);
+    c_fn_symbol(em->prog, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name, sym);
+    FILE *o = em->out;
+    fprintf(o, "static %s rain_fnwrap_%u(void *_raw_ctx", rct, id);
+    for (uint32_t p = 0u; p < sig->param_count; p++) {
+        char pct[128];
+        c_type_name(sig->param_types[p], pct);
+        if (sig->param_modes[p] == MODE_READ) { fprintf(o, ", const %s *_a%u", pct, p); }
+        else if (sig->param_modes[p] == MODE_INOUT) { fprintf(o, ", %s *_a%u", pct, p); }
+        else { fprintf(o, ", %s _a%u", pct, p); }
+    }
+    fprintf(o, ") {\n    (void)_raw_ctx;\n    return %s(", sym);
+    for (uint32_t p = 0u; p < sig->param_count; p++) {
+        fprintf(o, "%s_a%u", p == 0u ? "" : ", ", p);
+    }
+    fprintf(o, ");\n}\n\n");
+}
+
+static void emit_closure_helpers_expr(Emitter *em, Expr *e) {
+    if (e == NULL) { return; }
+    if (e->kind == EX_CLOSURE) { emit_one_closure_fn(em, e); return; }
+    if (e->kind == EX_FN_REF) { emit_one_fn_ref_wrap(em, e); return; }
+    if (e->kind == EX_FIELD) { emit_closure_helpers_expr(em, e->u.field.base); }
+    else if (e->kind == EX_INDEX) {
+        emit_closure_helpers_expr(em, e->u.index_expr.base);
+        emit_closure_helpers_expr(em, e->u.index_expr.index);
+    } else if (e->kind == EX_SUBSLICE) {
+        emit_closure_helpers_expr(em, e->u.subslice.base);
+        emit_closure_helpers_expr(em, e->u.subslice.start);
+        emit_closure_helpers_expr(em, e->u.subslice.end);
+    } else if (e->kind == EX_UNARY) { emit_closure_helpers_expr(em, e->u.unary.operand); }
+    else if (e->kind == EX_BINARY) {
+        emit_closure_helpers_expr(em, e->u.binary.lhs);
+        emit_closure_helpers_expr(em, e->u.binary.rhs);
+    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
+        emit_closure_helpers_expr(em, e->u.wrap.inner);
+    } else if (e->kind == EX_CALL) {
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            emit_closure_helpers_expr(em, e->u.call.args[i].expr);
+        }
+    } else if (e->kind == EX_STRUCT_LIT) {
+        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
+            emit_closure_helpers_expr(em, e->u.slit.inits[i].value);
+        }
+    } else if (e->kind == EX_ENUM_LIT) {
+        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
+            emit_closure_helpers_expr(em, e->u.elit.args[i]);
+        }
+    } else if (e->kind == EX_WHEN) {
+        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+            emit_closure_helpers_block(em, e->u.when_ex.arms[a].body,
+                                       e->u.when_ex.arms[a].body_count);
+        }
+    } else if (e->kind == EX_ISOLATE) {
+        emit_closure_helpers_block(em, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+    }
+}
+
+static void emit_closure_helpers_block(Emitter *em, Stmt *const *stmts, uint32_t count) {
+    for (uint32_t i = 0u; i < count; i++) {
+        const Stmt *st = stmts[i];
+        if (st->is_dead) { break; }
+        if (st->kind == ST_LET) { emit_closure_helpers_expr(em, st->u.let_st.init); }
+        else if (st->kind == ST_UNPACK) { emit_closure_helpers_expr(em, st->u.unpack_st.init); }
+        else if (st->kind == ST_ASSIGN) {
+            emit_closure_helpers_expr(em, st->u.assign_st.lhs);
+            emit_closure_helpers_expr(em, st->u.assign_st.value);
+        } else if (st->kind == ST_DISCARD) {
+            emit_closure_helpers_expr(em, st->u.discard_st.value);
+        } else if (st->kind == ST_RETURN) { emit_closure_helpers_expr(em, st->u.ret_st.value); }
+        else if (st->kind == ST_YIELD) { emit_closure_helpers_expr(em, st->u.yield_st.value); }
+        else if (st->kind == ST_CALL) { emit_closure_helpers_expr(em, st->u.call_st.call_expr); }
+        else if (st->kind == ST_IF) {
+            emit_closure_helpers_expr(em, st->u.if_st.cond);
+            emit_closure_helpers_block(em, st->u.if_st.then_stmts, st->u.if_st.then_count);
+            emit_closure_helpers_block(em, st->u.if_st.else_stmts, st->u.if_st.else_count);
+        } else if (st->kind == ST_WHILE) {
+            emit_closure_helpers_expr(em, st->u.while_st.cond);
+            emit_closure_helpers_block(em, st->u.while_st.body, st->u.while_st.body_count);
+        } else if (st->kind == ST_FOR_RANGE) {
+            emit_closure_helpers_expr(em, st->u.for_range_st.start);
+            emit_closure_helpers_expr(em, st->u.for_range_st.end);
+            emit_closure_helpers_block(em, st->u.for_range_st.body, st->u.for_range_st.body_count);
+        } else if (st->kind == ST_FOR_EACH) {
+            emit_closure_helpers_expr(em, st->u.for_each_st.iter);
+            emit_closure_helpers_block(em, st->u.for_each_st.body, st->u.for_each_st.body_count);
+        } else if (st->kind == ST_MATCH) {
+            emit_closure_helpers_expr(em, st->u.match_st.scrutinee);
+            for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
+                emit_closure_helpers_block(em, st->u.match_st.arms[a].body,
+                                           st->u.match_st.arms[a].body_count);
+            }
+        } else if (st->kind == ST_WITH) {
+            emit_closure_helpers_expr(em, st->u.with_st.init);
+            emit_closure_helpers_block(em, st->u.with_st.body, st->u.with_st.body_count);
+        } else if (st->kind == ST_WITH_COWN) {
+            emit_closure_helpers_expr(em, st->u.with_cown_st.init);
+            emit_closure_helpers_block(em, st->u.with_cown_st.body, st->u.with_cown_st.body_count);
+        } else if (st->kind == ST_WHEN) {
+            for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+                emit_closure_helpers_block(em, st->u.when_st.arms[a].body,
+                                           st->u.when_st.arms[a].body_count);
+            }
+        } else if (st->kind == ST_HANDLE) {
+            emit_closure_helpers_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
+        } else if (st->kind == ST_SCOPE) {
+            for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
+                emit_closure_helpers_block(em, st->u.scope_st.spawns[s].body,
+                                           st->u.scope_st.spawns[s].body_count);
+            }
+        }
+    }
+}
+
+static void emit_all_closure_helpers(Emitter *em, const Program *prog, EmitMode mode) {
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        const FnDef *fn = &prog->fns[i];
+        if (!fn->is_extern && fn->type_param_count == 0u && !fn->is_derived) {
+            const char *saved = em->src_path;
+            if (fn->debug_path != NULL) { em->src_path = fn->debug_path; }
+            emit_closure_helpers_block(em, fn->body, fn->body_count);
+            em->src_path = saved;
+        }
+    }
+    if (mode == EMIT_TEST) {
+        for (uint32_t t = 0u; t < prog->test_count; t++) {
+            emit_closure_helpers_block(em, prog->tests[t].body, prog->tests[t].body_count);
+        }
+    }
 }
 
 static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
@@ -2672,6 +2991,7 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
     em.src_path = src_path;
     em.emit_lines = emit_lines;
     emit_all_cleanup_trampolines(&em, prog, mode);
+    emit_all_closure_helpers(&em, prog, mode);
     emit_all_spawn_helpers(&em, prog, mode);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         if (!prog->fns[i].is_extern && prog->fns[i].type_param_count == 0u) {

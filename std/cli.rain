@@ -1,0 +1,161 @@
+module Cli
+
+pub fn collect_args() -> Result(List(Bytes), Int) with Env {
+    let n = args_count()
+    var cap = 4
+    if n > 1 {
+        cap = n
+    }
+    var out = try list_new(Bytes, cap)
+    var i = 1
+    while i < n {
+        match args_get(i) {
+            ok(a) => {
+                match list_push(inout out, take a) {
+                    ok(_) => {
+                    }
+                    err(e) => {
+                        list_free(take out)
+                        return err(e)
+                    }
+                }
+            }
+            err(e) => {
+                list_free(take out)
+                return err(e)
+            }
+        }
+        i = i +% 1
+    }
+    return ok(out)
+}
+
+fn starts_with_dash(s: read Bytes) -> Bool {
+    let n = bytes_len(read s)
+    if n < 2 {
+        return false
+    }
+    return s[0] == '-'
+}
+
+pub fn has_flag(args: read List(Bytes), flag: read Bytes) -> Bool {
+    for a in read args {
+        if bytes_eq(read a, "--") {
+            return false
+        }
+        if bytes_eq(read a, read flag) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn get_option(args: read List(Bytes), key: read Bytes) -> Result(Bytes, Int) {
+    let kl = bytes_len(read key)
+    for i, a in read args {
+        if bytes_eq(read a, "--") {
+            return err(1)
+        }
+        if bytes_eq(read a, read key) {
+            return list_get(read args, i +% 1)
+        }
+        let al = bytes_len(read a)
+        if al > kl and try bytes_byte_at(read a, kl) == '=' {
+            let pfx = try bytes_slice(read a, 0, kl)
+            if slice_eq_bytes(pfx, read key) {
+                let val_sl = try bytes_slice(read a, kl +% 1, al -% (kl +% 1))
+                return bytes_from_slice(val_sl)
+            }
+        }
+    }
+    return err(1)
+}
+
+fn is_positional(a: read Bytes, raw_mode: inout Bool) -> Bool {
+    if raw_mode {
+        return true
+    }
+    if bytes_eq(read a, "--") {
+        raw_mode = true
+        return false
+    }
+    return not starts_with_dash(read a)
+}
+
+pub fn positional_count(args: read List(Bytes)) -> Int {
+    var cnt = 0
+    var raw_mode = false
+    for a in read args {
+        if is_positional(read a, inout raw_mode) {
+            cnt = cnt +% 1
+        }
+    }
+    return cnt
+}
+
+pub fn positional_at(args: read List(Bytes), idx: Int) -> Result(Bytes, Int) {
+    if idx < 0 {
+        return err(1)
+    }
+    var cur = 0
+    var raw_mode = false
+    for i, a in read args {
+        if is_positional(read a, inout raw_mode) {
+            if cur == idx {
+                return list_get(read args, i)
+            }
+            cur = cur +% 1
+        }
+    }
+    return err(1)
+}
+
+test "cli_flags_options_and_positionals" {
+    match list_new(Bytes, 8) {
+        ok(a0) => {
+            with var args = a0 {
+                _ = list_push(inout args, "--verbose")
+                _ = list_push(inout args, "--port=8080")
+                _ = list_push(inout args, "--host")
+                _ = list_push(inout args, "127.0.0.1")
+                _ = list_push(inout args, "serve")
+                _ = list_push(inout args, "--")
+                _ = list_push(inout args, "--not-a-flag")
+                expect(has_flag(read args, "--verbose"))
+                expect(not has_flag(read args, "--not-a-flag"))
+                let p = unwrap_or(get_option(read args, "--port"), "")
+                expect(bytes_eq(read p, "8080"))
+                let h = unwrap_or(get_option(read args, "--host"), "")
+                expect(bytes_eq(read h, "127.0.0.1"))
+                expect(not is_ok(get_option(read args, "--missing")))
+                expect_eq(positional_count(read args), 3)
+                expect(bytes_eq(try positional_at(read args, 0), "127.0.0.1"))
+                expect(not is_ok(positional_at(read args, -1)))
+                expect(not is_ok(positional_at(read args, 3)))
+                let p1 = unwrap_or(positional_at(read args, 1), "")
+                expect(bytes_eq(read p1, "serve"))
+                let p2 = unwrap_or(positional_at(read args, 2), "")
+                expect(bytes_eq(read p2, "--not-a-flag"))
+            } close list_free(take args)
+        }
+        err(_) => {
+            expect(false)
+        }
+    }
+    with var args = try list_new(Bytes, 8) {
+        _ = try list_push(inout args, "--literal=--")
+        _ = try list_push(inout args, "--empty=")
+        _ = try list_push(inout args, "-")
+        _ = try list_push(inout args, "")
+        _ = try list_push(inout args, "--next")
+        _ = try list_push(inout args, "--")
+        _ = try list_push(inout args, "--")
+        expect(bytes_eq(try get_option(read args, "--literal"), "--"))
+        expect(bytes_eq(try get_option(read args, "--empty"), ""))
+        expect(bytes_eq(try get_option(read args, "--next"), "--"))
+        expect_eq(positional_count(read args), 3)
+        expect(bytes_eq(try positional_at(read args, 0), "-"))
+        expect(bytes_eq(try positional_at(read args, 1), ""))
+        expect(bytes_eq(try positional_at(read args, 2), "--"))
+    } close list_free(take args)
+}

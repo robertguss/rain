@@ -1,0 +1,140 @@
+module V06aClosures
+
+import std.Sort
+
+value struct MetricRow {
+    id: Int,
+    score: Float64,
+}
+
+fn apply_twice(x: Int, f: fn(Int) -> Int) -> Int {
+    return f(f(x))
+}
+
+fn fold_list[T](xs: read List(T), init: Int, step: fn(Int, read T) -> Int) -> Int {
+    var acc = init
+    for item in read xs {
+        acc = step(acc, read item)
+    }
+    return acc
+}
+
+fn run_with_panic(x: Int, f: fn(Int) -> Int with Panic) -> Int with Panic {
+    return f(x)
+}
+
+fn cmp_desc_int(a: read Int, b: read Int) -> Int {
+    if a > b {
+        return -1
+    }
+    if a < b {
+        return 1
+    }
+    return 0
+}
+
+fn run_thunk(t: fn() -> Int) -> Int {
+    return t()
+}
+
+fn demo() -> Result(Int, Int) {
+    let base = 7
+    let doubled = apply_twice(3, |v| {
+        return v +% base
+    })
+    var calls = 0
+    let counted = apply_twice(10, |v| {
+        calls = calls +% 1
+        return v +% 5
+    })
+    let thunk_val = run_thunk(|| {
+        return doubled +% counted +% calls
+    })
+    var env_val = 0
+    handle Env with MockEnv {
+        env_mock_set(read "RAIN_CLOSURE_KEY", read "42")
+        env_val = run_thunk(|| {
+            let v = env_get(read "RAIN_CLOSURE_KEY")
+            match v {
+                ok(s) => {
+                    let sr = bytes_slice(read s, 0, bytes_len(read s))
+                    match sr {
+                        ok(sl) => {
+                            return unwrap_or(slice_parse_int(sl), 0)
+                        }
+                        err(se) => {
+                            _ = se
+                            return 0
+                        }
+                    }
+                }
+                err(e) => {
+                    _ = e
+                    return 0
+                }
+            }
+        })
+    }
+    var sum_scores = 0
+    with var rows = try list_new(MetricRow, 8) {
+        _ = try list_push(inout rows, MetricRow { id: 1, score: 4.5 })
+        _ = try list_push(inout rows, MetricRow { id: 2, score: 1.25 })
+        _ = try list_push(inout rows, MetricRow { id: 3, score: 9.75 })
+        _ = try list_push(inout rows, MetricRow { id: 4, score: 2.0 })
+        Sort.sort_by(inout rows, |a, b| {
+            return Ord.cmp(a.score, b.score)
+        })
+        let first = try list_get(read rows, 0)
+        let last = try list_get(read rows, 3)
+        let initial_score = first.id *% 10 +% last.id
+        sum_scores = fold_list(read rows, initial_score, |acc, r| {
+            return acc +% r.id
+        })
+    } close list_free(take rows)
+    var top_num = 0
+    with var nums = try list_new(Int, 8) {
+        _ = try list_push(inout nums, 12)
+        _ = try list_push(inout nums, 99)
+        _ = try list_push(inout nums, 5)
+        Sort.sort_by(inout nums, cmp_desc_int)
+        top_num = try list_get(read nums, 0)
+    } close list_free(take nums)
+    let iso_res = isolate {
+        let ok_v = run_with_panic(10, |x| {
+            return x +% 1
+        })
+        let trap_v = run_with_panic(0, |x: Int| -> Int with Panic {
+            return 100 / x
+        })
+        yield ok_v +% trap_v
+    }
+    let trap_code = unwrap_err_or(iso_res, 0)
+    var local_x = 5
+    let adder = |d: Int| -> Int {
+        local_x = local_x +% d
+        return local_x
+    }
+    let after_add = adder(3)
+    let after_release = local_x +% after_add
+    return ok(thunk_val +% env_val +% sum_scores +% top_num +% trap_code +% after_release)
+}
+
+fn main() -> Int {
+    let r = demo()
+    match r {
+        ok(v) => {
+            print_int(v)
+            return 0
+        }
+        err(e) => {
+            print_int(e)
+            return 1
+        }
+    }
+}
+
+test "v06a closures sort_by contextual caps and isolate" {
+    let v = try demo()
+    expect_eq(v, 319)
+    return ok(())
+}

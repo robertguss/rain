@@ -35,6 +35,20 @@ def read_type_toks(
     out: List[Tuple[str, str]] = []
     if i >= len(toks):
         return out, i
+    if toks[i][1] == "fn":
+        out.append(toks[i])
+        i += 1
+        if i < len(toks) and toks[i][1] == "(":
+            args, i = read_balanced(toks, i, "(", ")")
+            out.append(("PUNCT", "("))
+            out.extend(args)
+            out.append(("PUNCT", ")"))
+        if i < len(toks) and toks[i][1] == "->":
+            out.append(toks[i])
+            i += 1
+            rt, i = read_type_toks(toks, i)
+            out.extend(rt)
+        return out, i
     out.append(toks[i])
     i += 1
     if i < len(toks) and toks[i][1] == "(":

@@ -176,15 +176,20 @@ static TypeRef *subst_self_type(RainArena *arena, const TypeRef *ty, const TypeR
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return NULL; }
     if (strcmp(ty->name, "Self") == 0 && ty->arg0 == NULL) {
         TypeRef *cp = (TypeRef *)arena_alloc(arena, sizeof(TypeRef));
-        strncpy(cp->name, self_ty->name, RAIN_IDENT_LEN_MAX - 1u);
-        uint32_t sac = type_arg_count(self_ty);
-        for (uint32_t i = 0u; i < sac; i++) {
-            type_set_arg(cp, i, type_arg_at(self_ty, i));
-        }
+        *cp = *self_ty;
         return cp;
     }
     TypeRef *out = (TypeRef *)arena_alloc(arena, sizeof(TypeRef));
     strncpy(out->name, ty->name, RAIN_IDENT_LEN_MAX - 1u);
+    if (ty->fn_sig != NULL) {
+        FnTypeSig *sig = (FnTypeSig *)arena_alloc(arena, sizeof(FnTypeSig));
+        *sig = *ty->fn_sig;
+        for (uint32_t i = 0u; i < sig->param_count; i++) {
+            sig->param_types[i] = subst_self_type(arena, sig->param_types[i], self_ty, depth + 1u);
+        }
+        sig->ret_type = subst_self_type(arena, sig->ret_type, self_ty, depth + 1u);
+        out->fn_sig = sig;
+    }
     uint32_t ac = type_arg_count(ty);
     for (uint32_t i = 0u; i < ac; i++) {
         type_set_arg(out, i, subst_self_type(arena, type_arg_at(ty, i), self_ty, depth + 1u));
@@ -389,6 +394,7 @@ static bool type_param_has_bound(const FnDef *fn, const char *tp_name, const cha
 }
 
 typedef struct {
+    const FnTypeSig *callbacks[RAIN_ENV_COUNT_MAX];
     char var_name[RAIN_ENV_COUNT_MAX][RAIN_IDENT_LEN_MAX];
     char tp_name[RAIN_ENV_COUNT_MAX][RAIN_IDENT_LEN_MAX];
     char elem_tp[RAIN_ENV_COUNT_MAX][RAIN_IDENT_LEN_MAX];
@@ -406,6 +412,7 @@ static const char *lookup_tparam_name(const FnDef *fn, const char *name) {
 static void gscope_add(GenVarScope *gs, const char *vn, const char *tp, const char *etp) {
     if (gs->count >= RAIN_ENV_COUNT_MAX) { return; }
     uint32_t idx = gs->count++;
+    gs->callbacks[idx] = NULL;
     strncpy(gs->var_name[idx], vn, RAIN_IDENT_LEN_MAX - 1u);
     gs->var_name[idx][RAIN_IDENT_LEN_MAX - 1u] = '\0';
     strncpy(gs->tp_name[idx], tp != NULL ? tp : "", RAIN_IDENT_LEN_MAX - 1u);
@@ -476,6 +483,12 @@ static void check_gen_type_key_bounds(const FnDef *fn, const TypeRef *ty, uint32
         const char *tp = lookup_tparam_name(fn, ty->arg0->name);
         check_map_set_key_bound(fn, tp, line, 1u, dl);
     }
+    if (ty->fn_sig != NULL) {
+        for (uint32_t i = 0u; i < ty->fn_sig->param_count; i++) {
+            check_gen_type_key_bounds(fn, ty->fn_sig->param_types[i], line, depth + 1u, dl);
+        }
+        check_gen_type_key_bounds(fn, ty->fn_sig->ret_type, line, depth + 1u, dl);
+    }
     uint32_t ac = type_arg_count(ty);
     for (uint32_t i = 0u; i < ac; i++) {
         check_gen_type_key_bounds(fn, type_arg_at(ty, i), line, depth + 1u, dl);
@@ -502,11 +515,25 @@ static void require_callee_tparam_bounds(const FnDef *fn, const FnDef *callee,
     }
 }
 
+static const FnTypeSig *scoped_callback(const FnDef *fn, const GenVarScope *gs,
+                                        const char *name) {
+    for (uint32_t i = gs->count; i > 0u; i--) {
+        if (strcmp(gs->var_name[i - 1u], name) == 0) { return gs->callbacks[i - 1u]; }
+    }
+    for (uint32_t p = 0u; p < fn->param_count; p++) {
+        if (strcmp(fn->params[p].name, name) == 0) { return fn->params[p].type_ref->fn_sig; }
+    }
+    return NULL;
+}
+
 static void check_gen_call_bounds(const Program *prog, const FnDef *fn, const GenVarScope *gs,
                                   const Expr *e, DiagList *dl) {
     assert(prog != NULL);
     assert(fn != NULL);
     assert(e != NULL);
+    if (e->u.call.callee_mod[0] == '\0' && scoped_callback(fn, gs, e->u.call.callee) != NULL) {
+        return;
+    }
     if (e->u.call.callee_mod[0] == '\0' &&
         (strcmp(e->u.call.callee, "map_new") == 0 || strcmp(e->u.call.callee, "set_new") == 0) &&
         e->u.call.arg_count >= 1u && e->u.call.args[0].expr->kind == EX_TYPE_ARG) {
@@ -546,6 +573,60 @@ static void check_gen_call_bounds(const Program *prog, const FnDef *fn, const Ge
 static void scan_gen_bounds_block(const Program *prog, const FnDef *fn, GenVarScope *gs,
                                   Stmt *const *stmts, uint32_t count, DiagList *dl);
 
+typedef struct {
+    const FnTypeSig *sig;
+    const FnDef *callee;
+    const Expr *call;
+} GenClosureCtx;
+
+static const char *context_tparam(const FnDef *fn, const GenVarScope *gs, const TypeRef *ty,
+                                  GenClosureCtx ctx) {
+    if (ty == NULL) { return NULL; }
+    if (ctx.callee == NULL) { return lookup_tparam_name(fn, ty->name); }
+    if (lookup_tparam_name(ctx.callee, ty->name) == NULL) { return NULL; }
+    for (uint32_t i = 0u; i < ctx.callee->param_count && i < ctx.call->u.call.arg_count; i++) {
+        const TypeRef *formal = ctx.callee->params[i].type_ref;
+        const Expr *arg = ctx.call->u.call.args[i].expr;
+        const char *tp = NULL;
+        if (strcmp(formal->name, ty->name) == 0) { tp = find_var_tparam(fn, gs, arg); }
+        if (formal->arg0 != NULL && strcmp(formal->arg0->name, ty->name) == 0) {
+            tp = find_var_elem_tparam(fn, gs, arg);
+        }
+        if (tp != NULL) { return tp; }
+    }
+    return NULL;
+}
+
+static void scan_gen_closure(const Program *prog, const FnDef *fn, GenVarScope *gs,
+                             const Expr *e, GenClosureCtx ctx, DiagList *dl) {
+    const ClosureData *cd = e->u.closure;
+    uint32_t mark = gs->count;
+    const char *types[RAIN_FN_TYPE_PARAM_MAX] = {0};
+    const char *elems[RAIN_FN_TYPE_PARAM_MAX] = {0};
+    const FnTypeSig *callbacks[RAIN_FN_TYPE_PARAM_MAX] = {0};
+    for (uint32_t i = 0u; i < cd->param_count; i++) {
+        const TypeRef *ty = cd->params[i].type_ref;
+        GenClosureCtx src = {0};
+        if (ty == NULL && ctx.sig != NULL && i < ctx.sig->param_count) {
+            ty = ctx.sig->param_types[i];
+            src = ctx;
+        } else {
+            check_gen_type_key_bounds(fn, ty, cd->params[i].line, 0u, dl);
+        }
+        types[i] = context_tparam(fn, gs, ty, src);
+        elems[i] = context_tparam(fn, gs, ty != NULL ? ty->arg0 : NULL, src);
+        callbacks[i] = ty != NULL ? ty->fn_sig : NULL;
+    }
+    for (uint32_t i = 0u; i < cd->param_count; i++) {
+        uint32_t idx = gs->count;
+        gscope_add(gs, cd->params[i].name, types[i], elems[i]);
+        if (idx < gs->count) { gs->callbacks[idx] = callbacks[i]; }
+    }
+    check_gen_type_key_bounds(fn, cd->ret_annot, e->line, 0u, dl);
+    scan_gen_bounds_block(prog, fn, gs, cd->body, cd->body_count, dl);
+    gs->count = mark;
+}
+
 static void scan_gen_bounds_expr(const Program *prog, const FnDef *fn, GenVarScope *gs,
                                  const Expr *e, DiagList *dl) {
     assert(prog != NULL);
@@ -553,9 +634,24 @@ static void scan_gen_bounds_expr(const Program *prog, const FnDef *fn, GenVarSco
     if (e == NULL) { return; }
     if (e->kind == EX_CALL) {
         check_gen_call_bounds(prog, fn, gs, e, dl);
+        const char *mod = e->u.call.callee_mod;
+        const char *name = e->u.call.callee;
+        const FnTypeSig *local = mod[0] == '\0' ? scoped_callback(fn, gs, name) : NULL;
+        const FnDef *callee = local == NULL ? find_fn_def(prog, mod, name) : NULL;
         for (uint32_t a = 0u; a < e->u.call.arg_count; a++) {
-            scan_gen_bounds_expr(prog, fn, gs, e->u.call.args[a].expr, dl);
+            const Expr *arg = e->u.call.args[a].expr;
+            if (arg->kind != EX_CLOSURE) {
+                scan_gen_bounds_expr(prog, fn, gs, arg, dl);
+                continue;
+            }
+            const TypeRef *pt = NULL;
+            if (local != NULL && a < local->param_count) { pt = local->param_types[a]; }
+            if (callee != NULL && a < callee->param_count) { pt = callee->params[a].type_ref; }
+            GenClosureCtx ctx = {pt != NULL ? pt->fn_sig : NULL, callee, e};
+            scan_gen_closure(prog, fn, gs, arg, ctx, dl);
         }
+    } else if (e->kind == EX_CLOSURE) {
+        scan_gen_closure(prog, fn, gs, e, (GenClosureCtx){0}, dl);
     } else if (e->kind == EX_FIELD) {
         scan_gen_bounds_expr(prog, fn, gs, e->u.field.base, dl);
     } else if (e->kind == EX_INDEX) {
@@ -625,21 +721,40 @@ static void scan_gen_bounds_ctrl(const Program *prog, const FnDef *fn, GenVarSco
     }
 }
 
+static void scan_gen_let(const Program *prog, const FnDef *fn, GenVarScope *gs,
+                         const Stmt *st, DiagList *dl) {
+    const Expr *init = st->u.let_st.init;
+    const TypeRef *annot = st->u.let_st.annot_type;
+    const FnTypeSig *sig = annot != NULL ? annot->fn_sig : NULL;
+    if (init->kind == EX_CLOSURE) {
+        scan_gen_closure(prog, fn, gs, init, (GenClosureCtx){.sig = sig}, dl);
+    } else {
+        scan_gen_bounds_expr(prog, fn, gs, init, dl);
+    }
+    if (sig == NULL && init->kind == EX_VAR) {
+        sig = scoped_callback(fn, gs, init->u.var_name);
+    }
+    static const FnTypeSig unknown_sig = {0};
+    if (sig == NULL && init->kind == EX_CLOSURE) { sig = &unknown_sig; }
+    const char *tp = find_var_tparam(fn, gs, st->u.let_st.init);
+    const char *etp = find_var_elem_tparam(fn, gs, st->u.let_st.init);
+    if (st->u.let_st.annot_type != NULL) {
+        check_gen_type_key_bounds(fn, st->u.let_st.annot_type, st->line, 0u, dl);
+        if (tp == NULL) { tp = lookup_tparam_name(fn, st->u.let_st.annot_type->name); }
+        if (etp == NULL && st->u.let_st.annot_type->arg0 != NULL) {
+            etp = lookup_tparam_name(fn, st->u.let_st.annot_type->arg0->name);
+        }
+    }
+    uint32_t idx = gs->count;
+    gscope_add(gs, st->u.let_st.name, tp, etp);
+    if (idx < gs->count) { gs->callbacks[idx] = sig; }
+}
+
 static void scan_gen_bounds_stmt(const Program *prog, const FnDef *fn, GenVarScope *gs,
                                  const Stmt *st, DiagList *dl) {
     assert(st != NULL);
     if (st->kind == ST_LET) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.let_st.init, dl);
-        const char *tp = find_var_tparam(fn, gs, st->u.let_st.init);
-        const char *etp = find_var_elem_tparam(fn, gs, st->u.let_st.init);
-        if (st->u.let_st.annot_type != NULL) {
-            check_gen_type_key_bounds(fn, st->u.let_st.annot_type, st->line, 0u, dl);
-            if (tp == NULL) { tp = lookup_tparam_name(fn, st->u.let_st.annot_type->name); }
-            if (etp == NULL && st->u.let_st.annot_type->arg0 != NULL) {
-                etp = lookup_tparam_name(fn, st->u.let_st.annot_type->arg0->name);
-            }
-        }
-        gscope_add(gs, st->u.let_st.name, tp, etp);
+        scan_gen_let(prog, fn, gs, st, dl);
     } else if (st->kind == ST_UNPACK) {
         scan_gen_bounds_expr(prog, fn, gs, st->u.unpack_st.init, dl);
     } else if (st->kind == ST_ASSIGN) {
@@ -869,7 +984,7 @@ void synthesize_derived_for_struct(RainArena *arena, Program *prog, const Struct
     assert(sd != NULL);
     if (sd->derive_count == 0u || sd->type_param_count > 0u) { return; }
     if (!strict_fields && sd->gen_base[0] == '\0') { return; }
-    TypeRef self_ty = {"", NULL, NULL, {NULL}, 0u};
+    TypeRef self_ty = {"", NULL, NULL, {NULL}, 0u, NULL};
     strncpy(self_ty.name, sd->name, RAIN_IDENT_LEN_MAX - 1u);
     for (uint32_t d = 0u; d < sd->derive_count; d++) {
         const char *tr = sd->derives[d];
@@ -896,7 +1011,7 @@ void synthesize_derived_for_enum(RainArena *arena, Program *prog, const EnumDef 
     assert(ed != NULL);
     if (ed->derive_count == 0u || ed->type_param_count > 0u) { return; }
     if (!strict_fields && ed->gen_base[0] == '\0') { return; }
-    TypeRef self_ty = {"", NULL, NULL, {NULL}, 0u};
+    TypeRef self_ty = {"", NULL, NULL, {NULL}, 0u, NULL};
     strncpy(self_ty.name, ed->name, RAIN_IDENT_LEN_MAX - 1u);
     for (uint32_t d = 0u; d < ed->derive_count; d++) {
         const char *tr = ed->derives[d];
@@ -1043,6 +1158,15 @@ static TypeRef *extract_self_from_pat(const TypeRef *pat, TypeRef *conc, uint32_
     if (pat == NULL || conc == NULL || depth >= RAIN_AST_DEPTH_MAX) { return NULL; }
     if (strcmp(pat->name, "Self") == 0 && pat->arg0 == NULL) { return conc; }
     if (strcmp(pat->name, conc->name) != 0) { return NULL; }
+    if (pat->fn_sig != NULL && conc->fn_sig != NULL &&
+        pat->fn_sig->param_count == conc->fn_sig->param_count) {
+        for (uint32_t i = 0u; i < pat->fn_sig->param_count; i++) {
+            TypeRef *hit = extract_self_from_pat(pat->fn_sig->param_types[i],
+                                                 conc->fn_sig->param_types[i], depth + 1u);
+            if (hit != NULL) { return hit; }
+        }
+        return extract_self_from_pat(pat->fn_sig->ret_type, conc->fn_sig->ret_type, depth + 1u);
+    }
     uint32_t ac = type_arg_count(pat);
     uint32_t cc = type_arg_count(conc);
     uint32_t n = ac < cc ? ac : cc;

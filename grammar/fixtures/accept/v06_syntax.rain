@@ -1,0 +1,51 @@
+module V06Syntax
+
+fn apply_int(x: Int, f: fn(Int) -> Int) -> Int {
+    return f(x)
+}
+
+fn apply_panic(x: Int, f: fn(a: Int) -> Int with Panic) -> Int with Panic {
+    return f(x)
+}
+
+fn sort_custom[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit {
+    let n = list_len(read xs)
+    if n >= 2 {
+        _ = cmp(read xs[0], read xs[1])
+    }
+}
+
+fn run_thunk(t: fn() -> Int) -> Int {
+    return t()
+}
+
+fn add_one(x: Int) -> Int {
+    return x +% 1
+}
+
+fn demo(xs: inout List(Int)) -> Int with Panic {
+    let base = 10
+    let a = apply_int(5, |x| {
+        return x +% base
+    })
+    let b = apply_int(a, add_one)
+    let c = apply_panic(b, |x: Int| -> Int with Panic {
+        return x + 1
+    })
+    let d = run_thunk(|| {
+        return c +% 2
+    })
+    sort_custom(inout xs, |p, q| {
+        if p < q {
+            return -1
+        }
+        if p > q {
+            return 1
+        }
+        return 0
+    })
+    let local_fn = |v: Int| -> Int {
+        return v +% d
+    }
+    return local_fn(1)
+}

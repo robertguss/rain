@@ -98,11 +98,10 @@ void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
     }
 }
 
-static void print_json_escaped(const char *text) {
+void json_print_chars(const char *text, size_t len) {
     assert(text != NULL);
-    putchar('"');
-    for (const char *cursor = text; *cursor != '\0'; cursor++) {
-        uint8_t ch = (uint8_t)*cursor;
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t ch = (uint8_t)text[i];
         if (ch == '"' || ch == '\\') {
             putchar('\\');
             putchar((char)ch);
@@ -118,28 +117,39 @@ static void print_json_escaped(const char *text) {
             putchar((char)ch);
         }
     }
+}
+
+void json_print_string(const char *text) {
+    assert(text != NULL);
+    putchar('"');
+    json_print_chars(text, strlen(text));
     putchar('"');
 }
 
-void diag_print_json(const DiagList *dl, const char *path) {
+void diag_print_items(const DiagList *dl) {
     assert(dl != NULL);
-    assert(path != NULL);
-    printf("{\"file\":");
-    print_json_escaped(path);
-    printf(",\"ok\":%s,\"diagnostics\":[", dl->count == 0 ? "true" : "false");
     for (uint32_t index = 0; index < dl->count; index++) {
         const Diag *entry = &dl->items[index];
         if (index > 0) {
             putchar(',');
         }
         printf("{\"code\":");
-        print_json_escaped(entry->code);
+        json_print_string(entry->code);
         printf(",\"line\":%u,\"col\":%u,\"message\":", entry->line, entry->col);
-        print_json_escaped(entry->message);
+        json_print_string(entry->message);
         printf(",\"fix_hint\":");
-        print_json_escaped(entry->fix_hint);
+        json_print_string(entry->fix_hint);
         putchar('}');
     }
+}
+
+void diag_print_json(const DiagList *dl, const char *path) {
+    assert(dl != NULL);
+    assert(path != NULL);
+    printf("{\"file\":");
+    json_print_string(path);
+    printf(",\"ok\":%s,\"diagnostics\":[", dl->count == 0 ? "true" : "false");
+    diag_print_items(dl);
     printf("]}\n");
 }
 

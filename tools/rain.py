@@ -16,6 +16,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_FILES = [
     REPO_ROOT / "src" / "rainc.h",
     REPO_ROOT / "src" / "check_int.h",
+    REPO_ROOT / "src" / "builtins_v06.h",
     REPO_ROOT / "src" / "base.c",
     REPO_ROOT / "src" / "region.c",
     REPO_ROOT / "src" / "lex.c",
@@ -24,15 +25,19 @@ SRC_FILES = [
     REPO_ROOT / "src" / "mono.c",
     REPO_ROOT / "src" / "builtins.c",
     REPO_ROOT / "src" / "builtins_sys.c",
+    REPO_ROOT / "src" / "builtins_v06.c",
     REPO_ROOT / "src" / "interval.c",
     REPO_ROOT / "src" / "check_v02.c",
+    REPO_ROOT / "src" / "closure.c",
     REPO_ROOT / "src" / "check.c",
     REPO_ROOT / "src" / "emit_rt.c",
     REPO_ROOT / "src" / "emit_map.c",
     REPO_ROOT / "src" / "emit_sim.c",
     REPO_ROOT / "src" / "emit_cap.c",
     REPO_ROOT / "src" / "emit_sys.c",
+    REPO_ROOT / "src" / "emit_v06.c",
     REPO_ROOT / "src" / "emit_c.c",
+    REPO_ROOT / "src" / "inspect.c",
     REPO_ROOT / "src" / "main.c",
 ]
 IMPORT_RE = re.compile(
@@ -70,6 +75,20 @@ def enforce_lru(root: pathlib.Path, pinned: Set[str]) -> None:
         json.loads(meta_path.read_text()) if meta_path.is_file() else {}
     )
     tick = max((v["tick"] for v in meta.values()), default=0)
+    pkgs = root / "pkgs"
+    if pkgs.is_dir():
+        for p in sorted(pkgs.iterdir(), key=lambda p: p.lstat().st_mtime_ns):
+            if not re.fullmatch(r"[0-9a-f]{64}|rev-[0-9a-f]{40}\.txt", p.name):
+                continue
+            rel = f"pkgs/{p.name}"
+            stamp = p.lstat().st_mtime_ns
+            if meta.get(rel, {}).get("stamp") == stamp:
+                continue
+            size = p.lstat().st_size
+            if not p.is_symlink() and p.is_dir():
+                size = sum(f.lstat().st_size for f in p.rglob("*") if not f.is_dir())
+            tick += 1
+            meta[rel] = {"tick": tick, "size": size, "stamp": stamp}
     for rel in pinned:
         p = root / rel
         if p.is_file():
@@ -83,7 +102,10 @@ def enforce_lru(root: pathlib.Path, pinned: Set[str]) -> None:
         cands.sort()
         _, victim = cands[0]
         vp = root / victim
-        if vp.exists():
+        if vp.parent == pkgs and re.fullmatch(r"[0-9a-f]{64}", vp.name) and not vp.is_symlink():
+            if vp.is_dir():
+                shutil.rmtree(vp)
+        elif vp.exists():
             vp.unlink()
         del meta[victim]
     tmp = meta_path.with_suffix(f".{os.getpid()}.tmp")
@@ -241,31 +263,6 @@ def parse_imports(src_path: pathlib.Path) -> List[str]:
     return IMPORT_RE.findall(strip_line_comments(src_path.read_text()))
 
 
-def load_rain_toml_deps(start_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
-    deps: Dict[str, pathlib.Path] = {}
-    cur = start_dir.resolve()
-    tmp_roots = {pathlib.Path("/tmp").resolve(), pathlib.Path("/").resolve()}
-    while True:
-        manifest = cur / "rain.toml"
-        if manifest.is_file():
-            try:
-                data = tomllib.loads(manifest.read_text())
-            except tomllib.TOMLDecodeError as exc:
-                print(f"invalid rain.toml at {manifest}: {exc}", file=sys.stderr)
-                raise SystemExit(1)
-            raw_deps = data.get("dependencies", {})
-            if isinstance(raw_deps, dict):
-                for pkg, val in raw_deps.items():
-                    rel = val.get("path") if isinstance(val, dict) else val
-                    if isinstance(rel, str):
-                        deps[pkg] = (cur / rel).resolve()
-            break
-        if cur == REPO_ROOT or (cur / ".git").exists() or cur in tmp_roots or cur.parent == cur:
-            break
-        cur = cur.parent
-    return deps
-
-
 def find_mod_in_dir(search_dir: pathlib.Path, mod_name: str) -> pathlib.Path:
     snake = re.sub(r"(?<!^)(?=[A-Z])", "_", mod_name).lower()
     for cand in (
@@ -301,7 +298,10 @@ def resolve_module_path(
                 dmeta = tomllib.loads(dep_toml.read_text())
                 pkg_tbl = dmeta.get("package", {})
                 if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("src_dir"), str):
-                    cand_roots.append((dep_root / pkg_tbl["src_dir"]).resolve())
+                    src_dir = (dep_root / pkg_tbl["src_dir"]).resolve()
+                    if not src_dir.is_relative_to(dep_root):
+                        raise SystemExit("package src_dir must be inside the dependency")
+                    cand_roots.append(src_dir)
             except tomllib.TOMLDecodeError as exc:
                 print(f"invalid rain.toml at {dep_toml}: {exc}", file=sys.stderr)
                 raise SystemExit(1)
@@ -326,8 +326,24 @@ def resolve_module_path(
 def collect_module_order(
     entry: pathlib.Path,
 ) -> Tuple[List[pathlib.Path], Dict[pathlib.Path, List[pathlib.Path]]]:
+    import rain_pkg
+
     base_dir = entry.resolve().parent
-    root_deps = load_rain_toml_deps(base_dir)
+    root_manifest = rain_pkg.find_manifest_dir(base_dir, REPO_ROOT)
+    locked = root_manifest is not None and (root_manifest / "rain.lock").is_file()
+    manifests: Dict[pathlib.Path, Dict[str, pathlib.Path]] = {}
+
+    def load(directory: pathlib.Path) -> Dict[str, pathlib.Path]:
+        mdir = rain_pkg.find_manifest_dir(directory, REPO_ROOT)
+        if mdir is None:
+            return {}
+        if mdir not in manifests:
+            manifests[mdir], _ = rain_pkg.resolve_manifest_deps(
+                mdir, cache_root(), require_lock=locked and mdir != root_manifest
+            )
+        return manifests[mdir]
+
+    root_deps = load(base_dir)
     visited: Set[pathlib.Path] = set()
     active: Set[pathlib.Path] = set()
     order: List[pathlib.Path] = []
@@ -342,7 +358,7 @@ def collect_module_order(
             return
         active.add(rp)
         local_deps = dict(root_deps)
-        local_deps.update(load_rain_toml_deps(rp.parent))
+        local_deps.update(load(rp.parent))
         deps: List[pathlib.Path] = []
         for mod in parse_imports(rp):
             dp = resolve_module_path(rp.parent, mod, local_deps)
@@ -725,15 +741,30 @@ def run_check(
     for d in deps_map[entry_resolved]:
         c_args += ["-I", str(iface_cache[d][0])]
     c_args.append(str(src_path))
+    result = subprocess.run(c_args).returncode
     enforce_lru(root, pinned)
-    return subprocess.run(c_args).returncode
+    return result
+
+
+def run_inspect(
+    rainc: pathlib.Path,
+    root: pathlib.Path,
+    src_path: pathlib.Path,
+    forbid_comments: bool = False,
+) -> int:
+    from rain_lsp import inspect_project
+
+    result = inspect_project(sys.modules[__name__], rainc, src_path,
+                             forbid_comments=forbid_comments)
+    print(json.dumps(result))
+    return 0 if result["ok"] else 1
 
 
 def main() -> int:
     args = sys.argv[1:]
     if not args:
         print(
-            "usage: rain check|build|run|test|sim|format|diff|mcp "
+            "usage: rain check|inspect|build|run|test|sim|format|diff|lock|lsp|mcp "
             "[--json] [--release] [--sanitize] [--ffi MANIFEST] FILE [-o OUT]",
             file=sys.stderr,
         )
@@ -746,6 +777,23 @@ def main() -> int:
     if cmd == "mcp":
         from rain_mcp import serve_stdio
         return serve_stdio()
+    if cmd == "lsp":
+        from rain_lsp import serve_stdio as lsp_serve_stdio
+        return lsp_serve_stdio()
+    if cmd == "lock":
+        import rain_pkg
+        target = pathlib.Path(rest[0]) if rest else pathlib.Path.cwd()
+        mdir = target if (target / "rain.toml").is_file() else rain_pkg.find_manifest_dir(
+            target, REPO_ROOT
+        )
+        if mdir is None:
+            print(f"no rain.toml found near {target}", file=sys.stderr)
+            return 1
+        lp = rain_pkg.write_lockfile(mdir, cache_root())
+        cache_root().mkdir(parents=True, exist_ok=True)
+        enforce_lru(cache_root(), set())
+        print(f"LOCKED {lp}")
+        return 0
     if cmd == "format":
         from rain_format import main as format_main
         sys.argv = ["rain format"] + rest
@@ -785,6 +833,8 @@ def main() -> int:
     src_path = pathlib.Path(files[0])
     if cmd == "check":
         return run_check(rainc, root, src_path, as_json, forbid_comments=forbid_comments)
+    if cmd == "inspect":
+        return run_inspect(rainc, root, src_path, forbid_comments=forbid_comments)
     if cmd == "build":
         b = build_rain_target(
             rainc,

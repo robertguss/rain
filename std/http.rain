@@ -1,0 +1,1156 @@
+module Http
+
+const MAX_HTTP_WIRE: Int = 16777216
+const MAX_HTTP_HEADERS: Int = 65536
+
+pub value struct HttpReqView[r] {
+    method: Slice(r),
+    target: Slice(r),
+    version_minor: Int,
+    headers_block: Slice(r),
+    body_offset: Int,
+    content_length: Int,
+    is_chunked: Bool,
+    keep_alive: Bool,
+    total_len: Int
+}
+
+pub value struct HttpResView[r] {
+    status: Int,
+    headers_block: Slice(r),
+    body_offset: Int,
+    content_length: Int,
+    is_chunked: Bool,
+    total_len: Int
+}
+
+fn sbyte[r](s: Slice(r), i: Int) -> Int {
+    if i >= 0 and i < slice_len(s) {
+        return s[i]
+    }
+    return -1
+}
+
+fn ssub[r](s: Slice(r), lo: Int, hi: Int) -> Slice(r) {
+    if lo >= 0 and lo <= hi and hi <= slice_len(s) {
+        return s[lo .. hi]
+    }
+    return s[0 .. 0]
+}
+
+fn ascii_lower(b: Int) -> Int {
+    if b >= 65 and b <= 90 {
+        return b +% 32
+    }
+    return b
+}
+
+fn slice_eq_ci[r, s](a: Slice(r), b: Slice(s)) -> Bool {
+    let n = slice_len(a)
+    if n != slice_len(b) {
+        return false
+    }
+    var i = 0
+    while i < n {
+        if ascii_lower(sbyte(a, i)) != ascii_lower(sbyte(b, i)) {
+            return false
+        }
+        i = i +% 1
+    }
+    return true
+}
+
+fn is_tchar(b: Int) -> Bool {
+    if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) {
+        return true
+    }
+    if b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 {
+        return true
+    }
+    if b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126 {
+        return true
+    }
+    return false
+}
+
+fn trim_ows[r](s: Slice(r)) -> Slice(r) {
+    let n = slice_len(s)
+    var lo = 0
+    while lo < n and (sbyte(s, lo) == 32 or sbyte(s, lo) == 9) {
+        lo = lo +% 1
+    }
+    var hi = n
+    while hi > lo and (sbyte(s, hi -% 1) == 32 or sbyte(s, hi -% 1) == 9) {
+        hi = hi -% 1
+    }
+    return ssub(s, lo, hi)
+}
+
+fn find_header_end[r](raw: Slice(r)) -> Result(Int, Int) {
+    return find_header_from(raw, 0)
+}
+
+fn find_header_from[r](raw: Slice(r), start: Int) -> Result(Int, Int) {
+    let n = slice_len(raw)
+    var i = start
+    if i > 0 and sbyte(raw, i) == 10 and sbyte(raw, i -% 1) == 13 {
+        i = i +% 1
+    }
+    while i < n {
+        if i >= MAX_HTTP_HEADERS {
+            return err(413)
+        }
+        let ch = sbyte(raw, i)
+        if ch == 13 {
+            if i +% 1 >= n {
+                return err(0)
+            }
+            if sbyte(raw, i +% 1) != 10 {
+                return err(400)
+            }
+            if i +% 3 < n and sbyte(raw, i +% 2) == 13 and sbyte(raw, i +% 3) == 10 {
+                if i +% 4 > MAX_HTTP_HEADERS {
+                    return err(413)
+                }
+                return ok(i +% 4)
+            }
+            if i +% 2 < n and sbyte(raw, i +% 2) == 13 and i +% 3 >= n {
+                return err(0)
+            }
+            i = i +% 2
+            continue
+        }
+        if ch == 10 {
+            return err(400)
+        }
+        if (ch < 32 and ch != 9) or ch == 127 {
+            return err(400)
+        }
+        i = i +% 1
+    }
+    return err(0)
+}
+
+fn parse_uint_strict[r](s: Slice(r)) -> Result(Int, Int) {
+    let n = slice_len(s)
+    if n == 0 {
+        return err(400)
+    }
+    var acc: Int = 0
+    var i = 0
+    while i < n {
+        let d = sbyte(s, i)
+        if d < 48 or d > 57 {
+            return err(400)
+        }
+        if acc > 922337203685477580 or (acc == 922337203685477580 and d > 55) {
+            return err(400)
+        }
+        acc = acc *% 10 +% (d -% 48)
+        i = i +% 1
+    }
+    return ok(acc)
+}
+
+fn parse_hex_size[r](s: Slice(r)) -> Result(Int, Int) {
+    let n = slice_len(s)
+    if n == 0 or n > 12 {
+        return err(400)
+    }
+    var acc: Int = 0
+    var i = 0
+    while i < n {
+        let ch = sbyte(s, i)
+        var d = -1
+        if ch >= 48 and ch <= 57 {
+            d = ch -% 48
+        } else if ch >= 65 and ch <= 70 {
+            d = ch -% 55
+        } else if ch >= 97 and ch <= 102 {
+            d = ch -% 87
+        } else {
+            return err(400)
+        }
+        acc = (acc << 4) | d
+        if acc > 16777216 {
+            return err(400)
+        }
+        i = i +% 1
+    }
+    return ok(acc)
+}
+
+fn field_byte(b: Int) -> Bool {
+    return b == 9 or (b >= 32 and b != 127)
+}
+
+fn line_stop[r](src: Slice(r), start: Int) -> Result(Int, Int) {
+    var i = start
+    while i < slice_len(src) {
+        if i -% start >= MAX_HTTP_HEADERS {
+            return err(413)
+        }
+        let b = sbyte(src, i)
+        if b == 13 {
+            if i +% 1 >= slice_len(src) {
+                return err(0)
+            }
+            if sbyte(src, i +% 1) != 10 {
+                return err(400)
+            }
+            return ok(i)
+        }
+        if not field_byte(b) {
+            return err(400)
+        }
+        i = i +% 1
+    }
+    return err(0)
+}
+
+fn skip_ows[r](s: Slice(r), start: Int) -> Int {
+    var i = start
+    while i < slice_len(s) and (sbyte(s, i) == 32 or sbyte(s, i) == 9) {
+        i = i +% 1
+    }
+    return i
+}
+
+fn token_end[r](s: Slice(r), start: Int) -> Int {
+    var i = start
+    while i < slice_len(s) and is_tchar(sbyte(s, i)) {
+        i = i +% 1
+    }
+    return i
+}
+
+fn chunk_size[r](line: Slice(r)) -> Result(Int, Int) {
+    let n = slice_len(line)
+    var i = 0
+    while i < n and sbyte(line, i) != 59 and sbyte(line, i) != 32 and sbyte(line, i) != 9 {
+        i = i +% 1
+    }
+    let size = try parse_hex_size(ssub(line, 0, i))
+    while i < n {
+        i = skip_ows(line, i)
+        if sbyte(line, i) != 59 {
+            return err(400)
+        }
+        let start = skip_ows(line, i +% 1)
+        i = token_end(line, start)
+        if i == start {
+            return err(400)
+        }
+        let eq = skip_ows(line, i)
+        if sbyte(line, eq) == 61 {
+            let v = skip_ows(line, eq +% 1)
+            if sbyte(line, v) == 34 {
+                i = v +% 1
+                while i < n and sbyte(line, i) != 34 {
+                    if sbyte(line, i) == 92 {
+                        i = i +% 1
+                    }
+                    i = i +% 1
+                }
+                if i >= n {
+                    return err(400)
+                }
+                i = i +% 1
+            } else {
+                i = token_end(line, v)
+                if i == v {
+                    return err(400)
+                }
+            }
+        }
+    }
+    return ok(size)
+}
+
+fn trailer_end[r](src: Slice(r), start: Int) -> Result(Int, Int) {
+    var pos = start
+    while pos -% start < MAX_HTTP_HEADERS {
+        let end = try line_stop(src, pos)
+        if end +% 2 -% start > MAX_HTTP_HEADERS {
+            return err(413)
+        }
+        if pos == end {
+            return ok(end +% 2)
+        }
+        let colon = token_end(src, pos)
+        if colon == pos or sbyte(src, colon) != 58 {
+            return err(400)
+        }
+        pos = end +% 2
+    }
+    return err(413)
+}
+
+value struct ChunkStep {
+    start: Int,
+    size: Int,
+    next_pos: Int
+}
+
+fn chunk_step[r](src: Slice(r), pos: Int) -> Result(ChunkStep, Int) {
+    let le = try line_stop(src, pos)
+    let size = try chunk_size(ssub(src, pos, le))
+    let start = le +% 2
+    if size == 0 {
+        let end = try trailer_end(src, start)
+        return ok(ChunkStep { start: start, size: 0, next_pos: end })
+    }
+    let end = start +% size
+    if end +% 2 > MAX_HTTP_WIRE {
+        return err(413)
+    }
+    if end +% 2 <= slice_len(src) {
+        if sbyte(src, end) != 13 or sbyte(src, end +% 1) != 10 {
+            return err(400)
+        }
+    }
+    return ok(ChunkStep { start: start, size: size, next_pos: end +% 2 })
+}
+
+fn scan_chunked_total[r](src: Slice(r)) -> Result(Int, Int) {
+    var pos = 0
+    while pos < MAX_HTTP_WIRE {
+        let c = try chunk_step(src, pos)
+        if c.next_pos > slice_len(src) {
+            return err(0)
+        }
+        if c.size == 0 {
+            return ok(c.next_pos)
+        }
+        pos = c.next_pos
+    }
+    return err(413)
+}
+
+pub fn decode_chunked[r](src: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+    let total = try scan_chunked_total(src)
+    var pos = 0
+    while pos < total {
+        let c = try chunk_step(src, pos)
+        if c.size != 0 {
+            try buf_append_slice(inout out, ssub(src, c.start, c.start +% c.size))
+        }
+        pos = c.next_pos
+    }
+    return ok(total)
+}
+
+pub fn header_get[r, s](headers_block: Slice(r), name: Slice(s)) -> Result(Slice(r), Int) {
+    let n = slice_len(headers_block)
+    var pos = 0
+    while pos < n {
+        var le = pos
+        while le +% 1 < n {
+            if sbyte(headers_block, le) == 13 and sbyte(headers_block, le +% 1) == 10 {
+                break
+            }
+            le = le +% 1
+        }
+        if le == pos {
+            break
+        }
+        var col = pos
+        while col < le and sbyte(headers_block, col) != 58 {
+            col = col +% 1
+        }
+        if col > pos and col < le {
+            let k = ssub(headers_block, pos, col)
+            if slice_eq_ci(k, name) {
+                return ok(trim_ows(ssub(headers_block, col +% 1, le)))
+            }
+        }
+        pos = le +% 2
+    }
+    return err(1)
+}
+
+value struct HeaderMeta {
+    has_cl: Bool,
+    cl: Int,
+    has_te: Bool,
+    has_host: Bool,
+    conn_close: Bool,
+    conn_keep: Bool
+}
+
+fn validate_headers[r](hb: Slice(r), request_fields: Bool) -> Result(HeaderMeta, Int) {
+    let n = slice_len(hb)
+    var has_cl = false
+    var cl: Int = 0
+    var has_te = false
+    var has_host = false
+    var conn_close = false
+    var conn_keep = false
+    var pos = 0
+    while pos < n {
+        var le = pos
+        while le +% 1 < n {
+            if sbyte(hb, le) == 13 and sbyte(hb, le +% 1) == 10 {
+                break
+            }
+            le = le +% 1
+        }
+        if le == pos {
+            break
+        }
+        let first = sbyte(hb, pos)
+        if first == 32 or first == 9 {
+            return err(400)
+        }
+        var col = pos
+        while col < le and sbyte(hb, col) != 58 {
+            if not is_tchar(sbyte(hb, col)) {
+                return err(400)
+            }
+            col = col +% 1
+        }
+        if col == pos or col >= le {
+            return err(400)
+        }
+        let k = ssub(hb, pos, col)
+        let v = trim_ows(ssub(hb, col +% 1, le))
+        if slice_eq_ci(k, str_slice("content-length")) {
+            if has_cl or has_te {
+                return err(400)
+            }
+            cl = try parse_uint_strict(v)
+            has_cl = true
+        } else if slice_eq_ci(k, str_slice("transfer-encoding")) {
+            if has_te or has_cl {
+                return err(400)
+            }
+            if not slice_eq_ci(v, str_slice("chunked")) {
+                return err(400)
+            }
+            has_te = true
+        } else if request_fields and slice_eq_ci(k, str_slice("host")) {
+            if has_host or slice_len(v) == 0 {
+                return err(400)
+            }
+            has_host = true
+        } else if slice_eq_ci(k, str_slice("connection")) {
+            var i = 0
+            while i < slice_len(v) {
+                let start = i
+                while i < slice_len(v) and sbyte(v, i) != 44 {
+                    i = i +% 1
+                }
+                let opt = trim_ows(ssub(v, start, i))
+                if token_end(opt, 0) != slice_len(opt) {
+                    return err(400)
+                }
+                if slice_eq_ci(opt, str_slice("close")) {
+                    conn_close = true
+                } else if slice_eq_ci(opt, str_slice("keep-alive")) {
+                    conn_keep = true
+                }
+                i = i +% 1
+            }
+        }
+        pos = le +% 2
+    }
+    return ok(HeaderMeta { has_cl: has_cl, cl: cl, has_te: has_te, has_host: has_host, conn_close: conn_close, conn_keep: conn_keep })
+}
+
+fn request_head[r](raw: Slice(r)) -> Result(HttpReqView(r), Int) {
+    let hdr_end = try find_header_end(raw)
+    var line_end = 0
+    while line_end +% 1 < hdr_end {
+        if sbyte(raw, line_end) == 13 and sbyte(raw, line_end +% 1) == 10 {
+            break
+        }
+        line_end = line_end +% 1
+    }
+    if line_end == 0 {
+        return err(400)
+    }
+    var sp1 = 0
+    while sp1 < line_end and sbyte(raw, sp1) != 32 {
+        if not is_tchar(sbyte(raw, sp1)) {
+            return err(400)
+        }
+        sp1 = sp1 +% 1
+    }
+    if sp1 == 0 or sp1 >= line_end {
+        return err(400)
+    }
+    let t_start = sp1 +% 1
+    var sp2 = t_start
+    while sp2 < line_end and sbyte(raw, sp2) != 32 {
+        if not target_byte(sbyte(raw, sp2)) {
+            return err(400)
+        }
+        sp2 = sp2 +% 1
+    }
+    if sp2 == t_start or sp2 >= line_end {
+        return err(400)
+    }
+    let v_start = sp2 +% 1
+    if line_end -% v_start != 8 {
+        return err(400)
+    }
+    let ver = ssub(raw, v_start, line_end)
+    var minor = -1
+    if slice_eq(ver, str_slice("HTTP/1.1")) {
+        minor = 1
+    } else if slice_eq(ver, str_slice("HTTP/1.0")) {
+        minor = 0
+    } else {
+        return err(400)
+    }
+    let hb = ssub(raw, line_end +% 2, hdr_end -% 2)
+    let meta = try validate_headers(hb, true)
+    if minor == 1 and not meta.has_host {
+        return err(400)
+    }
+    if minor == 0 and meta.has_te {
+        return err(400)
+    }
+    if meta.cl > MAX_HTTP_WIRE -% hdr_end {
+        return err(413)
+    }
+    let total = hdr_end +% meta.cl
+    let ka = not meta.conn_close and (minor == 1 or meta.conn_keep)
+    return ok(HttpReqView { method: ssub(raw, 0, sp1), target: ssub(raw, t_start, sp2), version_minor: minor, headers_block: hb, body_offset: hdr_end, content_length: meta.cl, is_chunked: meta.has_te, keep_alive: ka, total_len: total })
+}
+
+pub fn parse_request[r](raw: Slice(r)) -> Result(HttpReqView(r), Int) {
+    var req = try request_head(raw)
+    if req.is_chunked {
+        let used = try scan_chunked_total(ssub(raw, req.body_offset, slice_len(raw)))
+        req.total_len = req.body_offset +% used
+    }
+    if req.total_len > MAX_HTTP_WIRE {
+        return err(413)
+    }
+    if req.total_len > slice_len(raw) {
+        return err(0)
+    }
+    return ok(req)
+}
+
+fn target_byte(b: Int) -> Bool {
+    return b > 32 and b < 127
+}
+
+fn body_allowed(status: Int) -> Bool {
+    return status >= 200 and status != 204 and status != 304
+}
+
+fn response_head[r](raw: Slice(r), head: Bool) -> Result(HttpResView(r), Int) {
+    let hdr_end = try find_header_end(raw)
+    var line_end = 0
+    while line_end +% 1 < hdr_end {
+        if sbyte(raw, line_end) == 13 and sbyte(raw, line_end +% 1) == 10 {
+            break
+        }
+        line_end = line_end +% 1
+    }
+    if line_end < 13 or sbyte(raw, 12) != 32 {
+        return err(400)
+    }
+    let pfx = ssub(raw, 0, 9)
+    if not slice_eq(pfx, str_slice("HTTP/1.1 ")) and not slice_eq(pfx, str_slice("HTTP/1.0 ")) {
+        return err(400)
+    }
+    let status = try parse_uint_strict(ssub(raw, 9, 12))
+    let hb = ssub(raw, line_end +% 2, hdr_end -% 2)
+    let meta = try validate_headers(hb, false)
+    if status < 100 or status > 599 or (sbyte(raw, 7) == 48 and meta.has_te) {
+        return err(400)
+    }
+    var total = hdr_end
+    var cl = 0
+    var chunked = false
+    if not head and body_allowed(status) {
+        if meta.cl > MAX_HTTP_WIRE -% hdr_end {
+            return err(413)
+        }
+        cl = meta.cl
+        chunked = meta.has_te
+        total = hdr_end +% cl
+        if not meta.has_te and not meta.has_cl {
+            total = -1
+        }
+    }
+    return ok(HttpResView { status: status, headers_block: hb, body_offset: hdr_end, content_length: cl, is_chunked: chunked, total_len: total })
+}
+
+pub fn parse_response_for[r](raw: Slice(r), head: Bool, eof: Bool) -> Result(HttpResView(r), Int) {
+    var res = try response_head(raw, head)
+    let n = slice_len(raw)
+    if res.total_len < 0 {
+        if not eof {
+            return err(0)
+        }
+        res.total_len = n
+        res.content_length = n -% res.body_offset
+    } else if res.is_chunked {
+        let used = try scan_chunked_total(ssub(raw, res.body_offset, n))
+        res.total_len = res.body_offset +% used
+    }
+    if res.total_len > MAX_HTTP_WIRE {
+        return err(413)
+    }
+    if res.total_len > n {
+        return err(0)
+    }
+    return ok(res)
+}
+
+pub fn parse_response[r](raw: Slice(r)) -> Result(HttpResView(r), Int) {
+    return parse_response_for(raw, false, false)
+}
+
+fn reason_phrase(status: Int) -> Bytes {
+    if status == 304 {
+        return "Not Modified"
+    }
+    if status == 200 {
+        return "OK"
+    }
+    if status == 201 {
+        return "Created"
+    }
+    if status == 204 {
+        return "No Content"
+    }
+    if status == 400 {
+        return "Bad Request"
+    }
+    if status == 403 {
+        return "Forbidden"
+    }
+    if status == 404 {
+        return "Not Found"
+    }
+    if status == 405 {
+        return "Method Not Allowed"
+    }
+    if status == 413 {
+        return "Content Too Large"
+    }
+    if status == 502 {
+        return "Bad Gateway"
+    }
+    return "Internal Server Error"
+}
+
+pub fn write_response_buf(out: inout ByteBuf, status: Int, content_type: read Bytes, body: read ByteBuf, keep_alive: Bool) -> Result(Unit, Int) {
+    let sl = try buf_slice(read body, 0, buf_len(read body))
+    return write_response_for(inout out, status, read content_type, sl, keep_alive, false)
+}
+
+fn write_response_for[r](out: inout ByteBuf, status: Int, content_type: read Bytes, body: Slice(r), keep_alive: Bool, head: Bool) -> Result(Unit, Int) {
+    if status < 100 or status > 599 {
+        return err(400)
+    }
+    let ct = try bytes_slice(read content_type, 0, bytes_len(read content_type))
+    var i = 0
+    while i < slice_len(ct) {
+        if not field_byte(sbyte(ct, i)) {
+            return err(400)
+        }
+        i = i +% 1
+    }
+    try buf_append_bytes(inout out, "HTTP/1.1 ")
+    try buf_append_int(inout out, status)
+    try buf_append_bytes(inout out, " ")
+    let phrase = reason_phrase(status)
+    try buf_append_bytes(inout out, read phrase)
+    try buf_append_bytes(inout out, "\r\nContent-Type: ")
+    try buf_append_bytes(inout out, read content_type)
+    if body_allowed(status) {
+        try buf_append_bytes(inout out, "\r\nContent-Length: ")
+        try buf_append_int(inout out, slice_len(body))
+    }
+    if keep_alive {
+        try buf_append_bytes(inout out, "\r\nConnection: keep-alive\r\n\r\n")
+    } else {
+        try buf_append_bytes(inout out, "\r\nConnection: close\r\n\r\n")
+    }
+    if not head and body_allowed(status) and slice_len(body) > 0 {
+        try buf_append_slice(inout out, body)
+    }
+    return ok(())
+}
+
+pub fn write_response(out: inout ByteBuf, status: Int, content_type: read Bytes, body: read Bytes, keep_alive: Bool) -> Result(Unit, Int) {
+    let sl = try bytes_slice(read body, 0, bytes_len(read body))
+    return write_response_for(inout out, status, read content_type, sl, keep_alive, false)
+}
+
+fn shift_buf_prefix(rx: inout ByteBuf, consumed: Int) -> Result(Unit, Int) {
+    let cur = buf_len(read rx)
+    if consumed >= cur {
+        buf_clear(inout rx)
+        return ok(())
+    }
+    let rem = cur -% consumed
+    with var tmp = try buf_new(rem +% 1) {
+        let sl = try buf_slice(read rx, consumed, rem)
+        try buf_append_slice(inout tmp, sl)
+        buf_clear(inout rx)
+        let tsl = try buf_slice(read tmp, 0, rem)
+        try buf_append_slice(inout rx, tsl)
+    } close buf_free(take tmp)
+    return ok(())
+}
+
+struct ParsedReqOwned {
+    status_code: Int,
+    method: Bytes,
+    target: Bytes,
+    body_offset: Int,
+    is_chunked: Bool,
+    keep_alive: Bool,
+    total_len: Int
+}
+
+fn req_error(e: Int) -> ParsedReqOwned {
+    return ParsedReqOwned { status_code: e, method: "", target: "", body_offset: 0, is_chunked: false, keep_alive: false, total_len: 0 }
+}
+
+fn own_request[r](sl: Slice(r)) -> Result(ParsedReqOwned, Int) {
+    let req = try request_head(sl)
+    let mb = try bytes_from_slice(req.method)
+    let tb = try bytes_from_slice(req.target)
+    return ok(ParsedReqOwned { status_code: 200, method: mb, target: tb, body_offset: req.body_offset, is_chunked: req.is_chunked, keep_alive: req.keep_alive, total_len: req.total_len })
+}
+
+fn parse_req_isolated(rx: read ByteBuf) -> Result(ParsedReqOwned, Int) {
+    let sl = try buf_slice(read rx, 0, buf_len(read rx))
+    let iso = isolate {
+        match own_request(sl) {
+            ok(po) => {
+                yield po
+            }
+            err(e) => {
+                yield req_error(e)
+            }
+        }
+    }
+    if not is_ok(iso) {
+        return err(400)
+    }
+    let po = try iso
+    if po.status_code != 200 {
+        return err(po.status_code)
+    }
+    return ok(po)
+}
+
+fn recv_more(s: read TcpStream, rx: inout ByteBuf, limit: Int) -> Result(Int, Int) with Net {
+    var want = limit -% buf_len(read rx)
+    if want <= 0 {
+        return err(413)
+    }
+    if want > 16384 {
+        want = 16384
+    }
+    return tcp_recv_buf(read s, inout rx, want)
+}
+
+fn buffered_header(rx: read ByteBuf, start: Int) -> Result(Int, Int) {
+    let sl = try buf_slice(read rx, 0, buf_len(read rx))
+    return find_header_from(sl, start)
+}
+
+fn buffered_chunk(rx: read ByteBuf, pos: Int) -> Result(ChunkStep, Int) {
+    let sl = try buf_slice(read rx, 0, buf_len(read rx))
+    return chunk_step(sl, pos)
+}
+
+fn read_headers(s: read TcpStream, rx: inout ByteBuf) -> Result(Unit, Int) with Net {
+    var start = 0
+    while buf_len(read rx) <= MAX_HTTP_WIRE {
+        let n = buf_len(read rx)
+        match buffered_header(read rx, start) {
+            ok(_) => {
+                return ok(())
+            }
+            err(e) => {
+                if e != 0 {
+                    return err(e)
+                }
+            }
+        }
+        if n >= 3 {
+            start = n -% 3
+        }
+        if try recv_more(read s, inout rx, MAX_HTTP_HEADERS) == 0 {
+            if n == 0 {
+                return err(0)
+            }
+            return err(400)
+        }
+    }
+    return err(413)
+}
+
+fn read_to(s: read TcpStream, rx: inout ByteBuf, end: Int) -> Result(Unit, Int) with Net {
+    if end > MAX_HTTP_WIRE {
+        return err(413)
+    }
+    while buf_len(read rx) < end {
+        if try recv_more(read s, inout rx, end) == 0 {
+            return err(400)
+        }
+    }
+    return ok(())
+}
+
+fn read_payload(s: read TcpStream, rx: inout ByteBuf, off: Int, total: Int, chunked: Bool) -> Result(Int, Int) with Net {
+    if chunked {
+        var pos = off
+        while pos < MAX_HTTP_WIRE {
+            match buffered_chunk(read rx, pos) {
+                ok(c) => {
+                    if c.size == 0 {
+                        return ok(c.next_pos)
+                    }
+                    try read_to(read s, inout rx, c.next_pos)
+                    let tail = try buf_slice(read rx, c.next_pos -% 2, 2)
+                    if not slice_eq(tail, str_slice("\r\n")) {
+                        return err(400)
+                    }
+                    pos = c.next_pos
+                }
+                err(e) => {
+                    if e != 0 {
+                        return err(e)
+                    }
+                    if try recv_more(read s, inout rx, MAX_HTTP_WIRE) == 0 {
+                        return err(400)
+                    }
+                }
+            }
+        }
+        return err(413)
+    }
+    if total >= 0 {
+        try read_to(read s, inout rx, total)
+        return ok(total)
+    }
+    while buf_len(read rx) < MAX_HTTP_WIRE {
+        if try recv_more(read s, inout rx, MAX_HTTP_WIRE) == 0 {
+            return ok(buf_len(read rx))
+        }
+    }
+    with var probe = try buf_new(1) {
+        if try tcp_recv_buf(read s, inout probe, 1) == 0 {
+            return ok(MAX_HTTP_WIRE)
+        }
+    } close buf_free(take probe)
+    return err(413)
+}
+
+fn copy_payload(rx: read ByteBuf, off: Int, total: Int, chunked: Bool, out: inout ByteBuf) -> Result(Unit, Int) {
+    let sl = try buf_slice(read rx, off, total -% off)
+    if chunked {
+        _ = try decode_chunked(sl, inout out)
+    } else {
+        try buf_append_slice(inout out, sl)
+    }
+    return ok(())
+}
+
+fn serve_one(s: read TcpStream, rx: inout ByteBuf, allow_keep: Bool, handler: fn(read Bytes, read Bytes, read ByteBuf, inout ByteBuf) -> Int) -> Result(Int, Int) with Net {
+    try read_headers(read s, inout rx)
+    let po = try parse_req_isolated(read rx)
+    let total = try read_payload(read s, inout rx, po.body_offset, po.total_len, po.is_chunked)
+    let keep = allow_keep and po.keep_alive
+    with var req_body = try buf_new(64) {
+        try copy_payload(read rx, po.body_offset, total, po.is_chunked, inout req_body)
+        with var res_body = try buf_new(128) {
+            let st = handler(read po.method, read po.target, read req_body, inout res_body)
+            let head = bytes_eq(read po.method, "HEAD")
+            with var wire = try buf_new(128) {
+                let sl = try buf_slice(read res_body, 0, buf_len(read res_body))
+                try write_response_for(inout wire, st, "text/plain", sl, keep, head)
+                _ = try tcp_send_buf(read s, read wire)
+            } close buf_free(take wire)
+        } close buf_free(take res_body)
+    } close buf_free(take req_body)
+    if keep {
+        return ok(total)
+    }
+    return ok(0)
+}
+
+fn send_bad_request(s: read TcpStream, status: Int) -> Result(Unit, Int) with Net {
+    with var wire = try buf_new(128) {
+        try write_response(inout wire, status, "text/plain", "bad request", false)
+        _ = try tcp_send_buf(read s, read wire)
+    } close buf_free(take wire)
+    return ok(())
+}
+
+pub fn serve_conn(stream: read TcpStream, max_reqs: Int, handler: fn(read Bytes, read Bytes, read ByteBuf, inout ByteBuf) -> Int) -> Result(Int, Int) with Net {
+    var served = 0
+    with var rx = try buf_new(4096) {
+        while served < max_reqs {
+            match serve_one(read stream, inout rx, served +% 1 < max_reqs, handler) {
+                ok(consumed) => {
+                    served = served +% 1
+                    if consumed == 0 or not is_ok(shift_buf_prefix(inout rx, consumed)) {
+                        break
+                    }
+                }
+                err(e) => {
+                    if e == 400 or e == 413 {
+                        let sent = send_bad_request(read stream, e)
+                        if not is_ok(sent) and served == 0 {
+                            return err(unwrap_err_or(sent, 1))
+                        }
+                    } else if e != 0 and served == 0 {
+                        return err(e)
+                    }
+                    break
+                }
+            }
+        }
+    } close buf_free(take rx)
+    return ok(served)
+}
+
+pub fn serve(listener: read TcpListener, max_conns: Int, max_reqs_per_conn: Int, handler: fn(read Bytes, read Bytes, read ByteBuf, inout ByteBuf) -> Int) -> Result(Int, Int) with Net {
+    var total: Int = 0
+    var c: Int = 0
+    while c < max_conns {
+        with var s = try tcp_accept(read listener) {
+            _ = tcp_set_timeout(read s, 2000)
+            match serve_conn(read s, max_reqs_per_conn, handler) {
+                ok(n) => {
+                    total = total +% n
+                }
+                err(_) => {
+                }
+            }
+        } close tcp_close_stream(take s)
+        c = c +% 1
+    }
+    return ok(total)
+}
+
+fn host_literal(host: read Bytes) -> Result(Bool, Int) {
+    let sl = try bytes_slice(read host, 0, bytes_len(read host))
+    var i = 0
+    var ipv6 = false
+    if slice_len(sl) == 0 {
+        return err(400)
+    }
+    while i < slice_len(sl) {
+        let b = sbyte(sl, i)
+        if b == 58 {
+            ipv6 = true
+        } else if not ((b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 46 or b == 45 or b == 95 or b == 37) {
+            return err(400)
+        }
+        i = i +% 1
+    }
+    return ok(ipv6)
+}
+
+fn response_info(rx: read ByteBuf, head: Bool) -> Result(ParsedRes, Int) {
+    let sl = try buf_slice(read rx, 0, buf_len(read rx))
+    let res = try response_head(sl, head)
+    return ok(ParsedRes { status: res.status, off: res.body_offset, total: res.total_len, chunked: res.is_chunked })
+}
+
+value struct ParsedRes {
+    status: Int,
+    off: Int,
+    total: Int,
+    chunked: Bool
+}
+
+pub fn request(host: read Bytes, port: Int, method: read Bytes, target: read Bytes, body: read Bytes, out_body: inout ByteBuf) -> Result(Int, Int) with Net {
+    if bytes_len(read target) +% bytes_len(read method) +% bytes_len(read host) >= MAX_HTTP_HEADERS {
+        return err(413)
+    }
+    let ipv6 = try host_literal(read host)
+    let m = try bytes_slice(read method, 0, bytes_len(read method))
+    if slice_len(m) == 0 or token_end(m, 0) != slice_len(m) {
+        return err(400)
+    }
+    let t = try bytes_slice(read target, 0, bytes_len(read target))
+    if slice_len(t) == 0 {
+        return err(400)
+    }
+    var i = 0
+    while i < slice_len(t) {
+        if not target_byte(sbyte(t, i)) {
+            return err(400)
+        }
+        i = i +% 1
+    }
+    with var s = try tcp_connect(read host, port) {
+        try tcp_set_timeout(read s, 2000)
+        with var req = try buf_new(256) {
+            try buf_append_bytes(inout req, read method)
+            try buf_append_bytes(inout req, " ")
+            try buf_append_bytes(inout req, read target)
+            try buf_append_bytes(inout req, " HTTP/1.1\r\nHost: ")
+            if ipv6 {
+                try buf_append_bytes(inout req, "[")
+            }
+            try buf_append_bytes(inout req, read host)
+            if ipv6 {
+                try buf_append_bytes(inout req, "]")
+            }
+            if port != 80 {
+                try buf_append_bytes(inout req, ":")
+                try buf_append_int(inout req, port)
+            }
+            try buf_append_bytes(inout req, "\r\nContent-Length: ")
+            try buf_append_int(inout req, bytes_len(read body))
+            try buf_append_bytes(inout req, "\r\nConnection: close\r\n\r\n")
+            if buf_len(read req) > MAX_HTTP_HEADERS or bytes_len(read body) > MAX_HTTP_WIRE -% buf_len(read req) {
+                return err(413)
+            }
+            if bytes_len(read body) > 0 {
+                try buf_append_bytes(inout req, read body)
+            }
+            _ = try tcp_send_buf(read s, read req)
+        } close buf_free(take req)
+        with var rx = try buf_new(4096) {
+            let head = bytes_eq(read method, "HEAD")
+            var interim_bytes = 0
+            while interim_bytes < MAX_HTTP_HEADERS {
+                match read_headers(read s, inout rx) {
+                    ok(_) => {
+                    }
+                    err(e) => {
+                        if e == 0 {
+                            return err(400)
+                        }
+                        return err(e)
+                    }
+                }
+                let res = try response_info(read rx, head)
+                if res.status == 101 {
+                    return err(1)
+                }
+                if res.status < 200 {
+                    interim_bytes = interim_bytes +% res.off
+                    try shift_buf_prefix(inout rx, res.off)
+                    continue
+                }
+                let end = try read_payload(read s, inout rx, res.off, res.total, res.chunked)
+                try copy_payload(read rx, res.off, end, res.chunked, inout out_body)
+                return ok(res.status)
+            }
+            return err(413)
+        } close buf_free(take rx)
+    } close tcp_close_stream(take s)
+    return err(1)
+}
+
+test "http_rfc9112_smuggling_and_chunked" {
+    let close_res = str_slice("HTTP/1.0 200 OK\r\n\r\nhello")
+    expect_eq(unwrap_err_or(parse_response(close_res), -1), 0)
+    match parse_response_for(close_res, false, true) {
+        ok(r) => {
+            expect_eq(r.content_length, 5)
+        }
+        err(_) => {
+            expect(false)
+        }
+    }
+    let head_res = str_slice("HTTP/1.1 200 OK\r\nContent-Length: 50000000\r\n\r\n")
+    expect(is_ok(parse_response_for(head_res, true, false)))
+    expect_eq(unwrap_err_or(parse_response(head_res), 0), 413)
+    let not_modified = str_slice("HTTP/1.1 304 Not Modified\r\nContent-Length: 50000000\r\n\r\n")
+    expect(is_ok(parse_response(not_modified)))
+    let partial = str_slice("2\r\nhi\r\n")
+    with var out = try buf_new(64) {
+        try buf_append_bytes(inout out, "prefix")
+        expect_eq(unwrap_err_or(decode_chunked(partial, inout out), -1), 0)
+        expect_eq(buf_len(read out), 6)
+        let ext = str_slice("2;name=\"hello world\"\r\nhi\r\n0\r\nX-Audit: yes\r\n\r\n")
+        expect_eq(try decode_chunked(ext, inout out), slice_len(ext))
+        expect_eq(buf_len(read out), 8)
+    } close buf_free(take out)
+    with var out = try buf_new(128) {
+        try write_response(inout out, 204, "text/plain", "ignored", true)
+        let sl = try buf_slice(read out, 0, buf_len(read out))
+        let res = try parse_response(sl)
+        expect_eq(res.total_len, slice_len(sl))
+        expect(not is_ok(header_get(res.headers_block, str_slice("content-length"))))
+    } close buf_free(take out)
+    let opts = str_slice("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade, close\r\n\r\n")
+    match parse_request(opts) {
+        ok(r) => {
+            expect(not r.keep_alive)
+        }
+        err(_) => {
+            expect(false)
+        }
+    }
+    let ok_req = str_slice("POST /api/v1 HTTP/1.1\r\nHost: api.rain\r\nContent-Length: 5\r\nX-Trace: abc\r\n\r\nhello")
+    match parse_request(ok_req) {
+        ok(r) => {
+            expect(slice_eq(r.method, str_slice("POST")))
+            expect(slice_eq(r.target, str_slice("/api/v1")))
+            expect_eq(r.content_length, 5)
+            expect(r.keep_alive)
+            match header_get(r.headers_block, str_slice("x-trace")) {
+                ok(tv) => {
+                    expect(slice_eq(tv, str_slice("abc")))
+                }
+                err(_) => {
+                    expect(false)
+                }
+            }
+        }
+        err(_) => {
+            expect(false)
+        }
+    }
+    let ch_req = str_slice("POST /up HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    match parse_request(ch_req) {
+        ok(r) => {
+            expect(r.is_chunked)
+            match buf_new(32) {
+                ok(b0) => {
+                    with var out = b0 {
+                        let used = unwrap_or(decode_chunked(ssub(ch_req, r.body_offset, r.total_len), inout out), -1)
+                        expect(used > 0)
+                        match buf_slice(read out, 0, buf_len(read out)) {
+                            ok(osl) => {
+                                expect(slice_eq(osl, str_slice("hello world")))
+                            }
+                            err(_) => {
+                                expect(false)
+                            }
+                        }
+                    } close buf_free(take out)
+                }
+                err(_) => {
+                    expect(false)
+                }
+            }
+        }
+        err(_) => {
+            expect(false)
+        }
+    }
+    let smuggle_cl_te = str_slice("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    expect_eq(unwrap_err_or(parse_request(smuggle_cl_te), 0), 400)
+    let smuggle_dup_cl = str_slice("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nabcd")
+    expect_eq(unwrap_err_or(parse_request(smuggle_dup_cl), 0), 400)
+    let smuggle_obs_fold = str_slice("GET / HTTP/1.1\r\nHost: h\r\nX-A: 1\r\n continued\r\n\r\n")
+    expect_eq(unwrap_err_or(parse_request(smuggle_obs_fold), 0), 400)
+    let smuggle_bare_lf = str_slice("GET / HTTP/1.1\nHost: h\n\n")
+    expect_eq(unwrap_err_or(parse_request(smuggle_bare_lf), 0), 400)
+    let smuggle_ctl = str_slice("GET / HTTP/1.1\r\nHost: h\r\nX-Bad: a\0b\r\n\r\n")
+    expect_eq(unwrap_err_or(parse_request(smuggle_ctl), 0), 400)
+    let missing_host = str_slice("GET / HTTP/1.1\r\n\r\n")
+    expect_eq(unwrap_err_or(parse_request(missing_host), 0), 400)
+}

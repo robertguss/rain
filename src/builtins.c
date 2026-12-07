@@ -336,7 +336,8 @@ static TypeRef *check_freeze_builtin(Checker *ck, Expr *e, Env *env,
                      "cannot freeze non-monotonic Arena after arena_remove",
                      "freeze only monotonic Arenas; use Pool(T) when removing slots");
         }
-        check_var_access_barriers(ck, a0, vb, MODE_TAKE);
+        check_var_access_barriers(ck, vb, MODE_TAKE, a0->line, a0->col);
+        closure_check_take_outer(ck, env, vb, a0->line, a0->col);
         check_owner_lock(ck, env, vb->name, false, false, e->line, e->col);
         a0->resolved_type = vb->type_ref;
         vb->moved = true;
@@ -477,7 +478,9 @@ static TypeRef *check_arena_builtin(Checker *ck, Expr *e, Env *env,
         if (strcmp(name, "arena_remove") == 0 && e->u.call.args[0].expr->kind == EX_VAR) {
             VarBind *vb = env_find(env, e->u.call.args[0].expr->u.var_name);
             if (vb != NULL) {
-                if (vb->arena_infallible || vb->is_param) {
+                bool captured = ck->closure_depth != 0u && (uint32_t)(vb - env->items) <
+                                ck->closure_stack[ck->closure_depth - 1u].base_env;
+                if (vb->arena_infallible || vb->is_param || captured) {
                     diag_add(ck->dl, "R109", e->line, e->col,
                              "cannot call arena_remove on monotonic or borrowed inout Arena",
                              "use Pool(T) when removing slots");
@@ -501,6 +504,7 @@ static TypeRef *check_cown_builtin(Checker *ck, Expr *e, Env *env,
             return type_make(ck->arena, "Cown", &TY_INT, NULL);
         }
         TypeRef *vty = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_TAKE);
+        check_no_fn_escape(ck, vty, "cown payload", e->line, e->col);
         if (type_is_linear(ck->prog, vty, 0u) || type_extract_region(ck->prog, vty, 0u) != NULL) {
             diag_add(ck->dl, "R602", e->line, e->col,
                      "cannot place linear or region-borrowed value inside Cown",

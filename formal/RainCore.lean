@@ -1793,4 +1793,297 @@ theorem float_total_order_sound
     · unfold Ieee64.totalEq
       exact of_decide_eq_true
 
+structure CaptureRef where
+  frameDepth : Nat
+  slotId : Nat
+  isMut : Bool
+deriving DecidableEq, Repr
+
+structure LocalClosure where
+  originDepth : Nat
+  captures : List CaptureRef
+  capMask : Nat
+  mayPanic : Bool
+deriving DecidableEq, Repr
+
+def CaptureRef.liveAt (activeDepth : Nat) (r : CaptureRef) : Prop :=
+  r.frameDepth ≤ activeDepth
+
+def LocalClosure.capturesWithin (c : LocalClosure) : Prop :=
+  ∀ r, r ∈ c.captures → r.frameDepth ≤ c.originDepth
+
+def LocalClosure.nonEscapingAt (c : LocalClosure) (callDepth : Nat) : Prop :=
+  c.originDepth ≤ callDepth
+
+def LocalClosure.allCapturesLive (activeDepth : Nat) (c : LocalClosure) : Prop :=
+  ∀ r, r ∈ c.captures → r.liveAt activeDepth
+
+def LocalClosure.effectsValid
+    (c : LocalClosure) (callerCaps : Nat) (paramAllowsPanic : Bool) : Prop :=
+  (c.capMask &&& callerCaps) = c.capMask ∧
+  (c.mayPanic = true → paramAllowsPanic = true)
+
+def LocalClosure.disjointFromMut (c : LocalClosure) (target : CaptureRef) : Prop :=
+  ∀ r, r ∈ c.captures → r.frameDepth ≠ target.frameDepth ∨ r.slotId ≠ target.slotId
+
+theorem non_escaping_closure_frame_sound
+    (c : LocalClosure)
+    (callDepth calleeDepth callerCaps : Nat)
+    (paramAllowsPanic : Bool)
+    (mutTarget : CaptureRef)
+    (hcap : c.capturesWithin)
+    (hnesc : c.nonEscapingAt callDepth)
+    (hcall : callDepth ≤ calleeDepth)
+    (heff : c.effectsValid callerCaps paramAllowsPanic)
+    (hdisj : c.disjointFromMut mutTarget) :
+    c.allCapturesLive calleeDepth ∧
+    c.allCapturesLive callDepth ∧
+    (paramAllowsPanic = false → c.mayPanic = false) ∧
+    (c.capMask &&& callerCaps) = c.capMask ∧
+    (∀ r, r ∈ c.captures →
+      ¬(r.frameDepth = mutTarget.frameDepth ∧ r.slotId = mutTarget.slotId)) ∧
+    (∀ (origin deeper : List Nat) (r : CaptureRef), r ∈ c.captures →
+      c.originDepth < origin.length →
+      ∃ id, origin[r.frameDepth]? = some id ∧ (origin ++ deeper)[r.frameDepth]? = some id ∧
+        ∀ (later : List Nat) (other : Nat), later[r.frameDepth]? = some other → other ≠ id →
+          later[r.frameDepth]? ≠ some id) := by
+  refine ⟨?_, ?_, ?_, heff.1, ?_, ?_⟩
+  · intro r hr
+    exact Nat.le_trans (hcap r hr) (Nat.le_trans hnesc hcall)
+  · intro r hr
+    exact Nat.le_trans (hcap r hr) hnesc
+  · intro hnp
+    cases hp : c.mayPanic
+    · rfl
+    · have hcontra := heff.2 hp
+      rw [hnp] at hcontra
+      cases hcontra
+  · intro r hr hpair
+    rcases hdisj r hr with hfd | hsid
+    · exact hfd hpair.1
+    · exact hsid hpair.2
+  · intro origin deeper r hr hd
+    have h := Nat.lt_of_le_of_lt (hcap r hr) hd
+    have lookup : origin[r.frameDepth]? = some origin[r.frameDepth] :=
+      List.getElem?_eq_some_iff.mpr ⟨h, rfl⟩
+    refine ⟨_, lookup, (List.getElem?_append_left h).trans lookup, ?_⟩
+    intro later other hother hne same
+    exact hne (Option.some.inj (hother.symm.trans same))
+
+inductive PathSeg where
+  | name (id : Nat)
+  | dot
+  | parent
+  | absRoot
+  | symlink (target : List Nat)
+deriving DecidableEq, Repr
+
+def PathSeg.isSafeName : PathSeg → Bool
+  | .name _ => true
+  | _ => false
+
+def dirCapAccept : List PathSeg → Bool
+  | [] => true
+  | s :: rest => s.isSafeName && dirCapAccept rest
+
+def resolvePath (cur : List Nat) : List PathSeg → Option (List Nat)
+  | [] => some cur
+  | .name id :: rest => resolvePath (cur ++ [id]) rest
+  | .dot :: rest => resolvePath cur rest
+  | .parent :: rest => resolvePath cur.dropLast rest
+  | .absRoot :: rest => resolvePath [] rest
+  | .symlink target :: rest => resolvePath target rest
+
+def confinedSteps (base cur : List Nat) : List PathSeg → Prop
+  | [] => ∃ tail, cur = base ++ tail
+  | s :: rest =>
+    (∃ tail, cur = base ++ tail) ∧
+    match s with
+    | .name id => confinedSteps base (cur ++ [id]) rest
+    | .dot => confinedSteps base cur rest
+    | .parent => confinedSteps base cur.dropLast rest
+    | .absRoot => confinedSteps base [] rest
+    | .symlink target => confinedSteps base target rest
+
+theorem dir_cap_accept_walk_confined
+    (base tail : List Nat) (segs : List PathSeg)
+    (hacc : dirCapAccept segs = true) :
+    (∃ out ext, resolvePath (base ++ tail) segs = some out ∧ out = base ++ ext) ∧
+    confinedSteps base (base ++ tail) segs := by
+  induction segs generalizing tail with
+  | nil =>
+    exact ⟨⟨base ++ tail, tail, rfl, rfl⟩, ⟨tail, rfl⟩⟩
+  | cons s rest ih =>
+    cases s with
+    | name id =>
+      have hrest : dirCapAccept rest = true := by
+        unfold dirCapAccept PathSeg.isSafeName at hacc
+        simpa using hacc
+      have hstep := ih (tail ++ [id]) hrest
+      have hassoc : base ++ tail ++ [id] = base ++ (tail ++ [id]) :=
+        List.append_assoc base tail [id]
+      constructor
+      · rcases hstep.1 with ⟨out, ext, hres, hout⟩
+        refine ⟨out, ext, ?_, hout⟩
+        change resolvePath (base ++ tail ++ [id]) rest = some out
+        rw [hassoc]
+        exact hres
+      · refine ⟨⟨tail, rfl⟩, ?_⟩
+        change confinedSteps base (base ++ tail ++ [id]) rest
+        rw [hassoc]
+        exact hstep.2
+    | dot =>
+      unfold dirCapAccept PathSeg.isSafeName at hacc
+      cases hacc
+    | parent =>
+      unfold dirCapAccept PathSeg.isSafeName at hacc
+      cases hacc
+    | absRoot =>
+      unfold dirCapAccept PathSeg.isSafeName at hacc
+      cases hacc
+    | symlink target =>
+      unfold dirCapAccept PathSeg.isSafeName at hacc
+      cases hacc
+
+theorem dir_cap_rejects_unsafe
+    (segs : List PathSeg) (s : PathSeg)
+    (hmem : s ∈ segs) (hbad : s.isSafeName = false) :
+    dirCapAccept segs = false := by
+  induction segs with
+  | nil => cases hmem
+  | cons x rest ih =>
+    unfold dirCapAccept
+    cases hmem with
+    | head =>
+      rw [hbad]
+      rfl
+    | tail _ htl =>
+      rw [ih htl]
+      cases x.isSafeName <;> rfl
+
+theorem dir_cap_path_confinement
+    (base : List Nat) (segs : List PathSeg) :
+    (dirCapAccept segs = true →
+      (∃ out ext, resolvePath base segs = some out ∧
+        out = base ++ ext ∧ base.length ≤ out.length) ∧
+      confinedSteps base base segs) ∧
+    (∀ s, s ∈ segs →
+      (s = .parent ∨ s = .absRoot ∨ (∃ tgt, s = .symlink tgt)) →
+      dirCapAccept segs = false) := by
+  constructor
+  · intro hacc
+    have hw := dir_cap_accept_walk_confined base [] segs hacc
+    rw [List.append_nil] at hw
+    rcases hw.1 with ⟨out, ext, hres, hout⟩
+    refine ⟨⟨out, ext, hres, hout, ?_⟩, hw.2⟩
+    rw [hout, List.length_append]
+    exact Nat.le_add_right base.length ext.length
+  · intro s hmem hkind
+    have hbad : s.isSafeName = false := by
+      rcases hkind with rfl | rfl | ⟨tgt, rfl⟩ <;> rfl
+    exact dir_cap_rejects_unsafe segs s hmem hbad
+
+def Ieee64.canonNaN (x : Ieee64) : Ieee64 :=
+  if x.isNaN then { sign := false, exp := 2047, mant := 2251799813685248 }
+  else x
+
+theorem ieee64_canonNaN_idemp (x : Ieee64) : x.canonNaN.canonNaN = x.canonNaN := by
+  unfold Ieee64.canonNaN
+  cases h : x.isNaN
+  · simp [h]
+  · simp only [↓reduceIte]
+    decide
+
+theorem ieee64_canon_of_canonNaN (x : Ieee64) : x.canonNaN.canon = x.canon := by
+  unfold Ieee64.canonNaN Ieee64.canon
+  cases h : x.isNaN
+  · simp [h]
+  · simp only [↓reduceIte]
+    decide
+
+inductive FpExpr where
+  | lit (v : Ieee64)
+  | unary (op : Ieee64 → Ieee64) (e : FpExpr)
+  | binary (op : Ieee64 → Ieee64 → Ieee64) (a b : FpExpr)
+  | ternary (op : Ieee64 → Ieee64 → Ieee64 → Ieee64) (a b c : FpExpr)
+
+def FpExpr.NaNInvariant : FpExpr → Prop
+  | .lit _ => True
+  | .unary op e =>
+    (∀ x y : Ieee64, x.canonNaN = y.canonNaN → (op x).canonNaN = (op y).canonNaN) ∧
+    e.NaNInvariant
+  | .binary op a b =>
+    (∀ x₁ x₂ y₁ y₂ : Ieee64,
+      x₁.canonNaN = x₂.canonNaN → y₁.canonNaN = y₂.canonNaN →
+      (op x₁ y₁).canonNaN = (op x₂ y₂).canonNaN) ∧
+    a.NaNInvariant ∧ b.NaNInvariant
+  | .ternary op a b c =>
+    (∀ x₁ x₂ y₁ y₂ z₁ z₂ : Ieee64,
+      x₁.canonNaN = x₂.canonNaN → y₁.canonNaN = y₂.canonNaN → z₁.canonNaN = z₂.canonNaN →
+      (op x₁ y₁ z₁).canonNaN = (op x₂ y₂ z₂).canonNaN) ∧
+    a.NaNInvariant ∧ b.NaNInvariant ∧ c.NaNInvariant
+
+def FpExpr.evalRaw : FpExpr → Ieee64
+  | .lit v => v
+  | .unary op e => op e.evalRaw
+  | .binary op a b => op a.evalRaw b.evalRaw
+  | .ternary op a b c => op a.evalRaw b.evalRaw c.evalRaw
+
+def FpExpr.evalPerOp : FpExpr → Ieee64
+  | .lit v => v.canonNaN
+  | .unary op e => (op e.evalPerOp).canonNaN
+  | .binary op a b => (op a.evalPerOp b.evalPerOp).canonNaN
+  | .ternary op a b c => (op a.evalPerOp b.evalPerOp c.evalPerOp).canonNaN
+
+theorem fp_eval_boundary_canon_core (e : FpExpr) (hinv : e.NaNInvariant) :
+    e.evalRaw.canonNaN = e.evalPerOp.canonNaN := by
+  induction e with
+  | lit v =>
+    exact (ieee64_canonNaN_idemp v).symm
+  | unary op a iha =>
+    rcases hinv with ⟨hop, ha⟩
+    have h1 := iha ha
+    change (op a.evalRaw).canonNaN = (op a.evalPerOp).canonNaN.canonNaN
+    rw [ieee64_canonNaN_idemp]
+    exact hop a.evalRaw a.evalPerOp h1
+  | binary op a b iha ihb =>
+    rcases hinv with ⟨hop, ha, hb⟩
+    have h1 := iha ha
+    have h2 := ihb hb
+    change (op a.evalRaw b.evalRaw).canonNaN = (op a.evalPerOp b.evalPerOp).canonNaN.canonNaN
+    rw [ieee64_canonNaN_idemp]
+    exact hop a.evalRaw a.evalPerOp b.evalRaw b.evalPerOp h1 h2
+  | ternary op a b c iha ihb ihc =>
+    rcases hinv with ⟨hop, ha, hb, hc⟩
+    have h1 := iha ha
+    have h2 := ihb hb
+    have h3 := ihc hc
+    change (op a.evalRaw b.evalRaw c.evalRaw).canonNaN =
+      (op a.evalPerOp b.evalPerOp c.evalPerOp).canonNaN.canonNaN
+    rw [ieee64_canonNaN_idemp]
+    exact hop a.evalRaw a.evalPerOp b.evalRaw b.evalPerOp c.evalRaw c.evalPerOp h1 h2 h3
+
+theorem fp_sign_change_boundary (f : Bool → Bool) (x : Ieee64) :
+    ({ x with sign := f x.sign } : Ieee64).canonNaN =
+      ({ x.canonNaN with sign := f x.canonNaN.sign } : Ieee64).canonNaN := by
+  by_cases h : x.exp = 2047 ∧ x.mant > 0 <;> simp [Ieee64.canonNaN, Ieee64.isNaN, h]
+
+theorem float_boundary_canon_equiv (e : FpExpr) (hinv : e.NaNInvariant) :
+    e.evalRaw.canonNaN = e.evalPerOp.canonNaN ∧
+    e.evalRaw.canon = e.evalPerOp.canon ∧
+    e.evalRaw.orderKey = e.evalPerOp.orderKey ∧
+    (∀ f : Bool → Bool,
+      (FpExpr.unary (fun x => { x with sign := f x.sign }) e).NaNInvariant) := by
+  have hcn := fp_eval_boundary_canon_core e hinv
+  have hc : e.evalRaw.canon = e.evalPerOp.canon := by
+    rw [← ieee64_canon_of_canonNaN e.evalRaw, ← ieee64_canon_of_canonNaN e.evalPerOp, hcn]
+  have hok : e.evalRaw.orderKey = e.evalPerOp.orderKey := by
+    unfold Ieee64.orderKey
+    rw [hc]
+  refine ⟨hcn, hc, hok, ?_⟩
+  intro f
+  refine ⟨?_, hinv⟩
+  intro x y h
+  rw [fp_sign_change_boundary f x, fp_sign_change_boundary f y, h]
+
 end RainCore

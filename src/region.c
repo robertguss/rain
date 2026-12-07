@@ -61,16 +61,18 @@ bool program_has_import(const Program *prog, const char *mod_name) {
     return false;
 }
 
+const RainEffect RAIN_EFFECTS[] = {
+    {EFF_NET, "Net"}, {EFF_ALLOC, "Alloc"}, {EFF_PANIC, "Panic"},
+    {EFF_FILES, "Files"}, {EFF_CLOCK, "Clock"}, {EFF_ENV, "Env"},
+    {EFF_STDIO, "Stdio"}, {EFF_FFI, "Ffi"}, {EFF_ENTROPY, "Entropy"},
+    {EFF_PROCESS, "Process"}, {0u, NULL}
+};
+
 uint32_t effect_bit_by_name(const char *name) {
     assert(name != NULL);
-    if (strcmp(name, "Net") == 0) { return EFF_NET; }
-    if (strcmp(name, "Alloc") == 0) { return EFF_ALLOC; }
-    if (strcmp(name, "Panic") == 0) { return EFF_PANIC; }
-    if (strcmp(name, "Files") == 0) { return EFF_FILES; }
-    if (strcmp(name, "Clock") == 0) { return EFF_CLOCK; }
-    if (strcmp(name, "Env") == 0) { return EFF_ENV; }
-    if (strcmp(name, "Stdio") == 0) { return EFF_STDIO; }
-    if (strcmp(name, "Ffi") == 0) { return EFF_FFI; }
+    for (const RainEffect *e = RAIN_EFFECTS; e->name != NULL; e++) {
+        if (strcmp(name, e->name) == 0) { return e->bit; }
+    }
     return 0u;
 }
 
@@ -113,8 +115,105 @@ void type_set_arg(TypeRef *ty, uint32_t idx, TypeRef *val) {
     }
 }
 
+static bool has_region_variable(const TypeRef *ty, uint32_t depth) {
+    if (ty == NULL) { return false; }
+    if (depth >= RAIN_AST_DEPTH_MAX) { return true; }
+    char initial = ty->name[0];
+    if (initial == '_' || (initial == '@' && !type_is_fn(ty)) ||
+        (initial >= 'a' && initial <= 'z')) {
+        return strcmp(ty->name, "static") != 0;
+    }
+    for (uint32_t i = 0u; i < type_arg_count(ty); i++) {
+        if (has_region_variable(type_arg_at(ty, i), depth + 1u)) { return true; }
+    }
+    return false;
+}
+
+void check_callback_return(const TypeRef *ty, DiagList *dl, uint32_t line, uint32_t col) {
+    assert(dl != NULL);
+    if (has_region_variable(ty, 0u)) {
+        diag_add(dl, "R101", line, col, "callback result cannot carry a non-static region",
+                 "return owned data or use a direct call to a region-parameterized function");
+    }
+}
+
+bool type_is_fn(const TypeRef *ty) {
+    return ty != NULL && ty->fn_sig != NULL;
+}
+
+typedef struct {
+    uint64_t structs[(RAIN_DECL_COUNT_MAX + 63) / 64];
+    uint64_t enums[(RAIN_DECL_COUNT_MAX + 63) / 64];
+} FnTypeSeen;
+
+static bool mark_fn_type(uint64_t *bits, uint32_t index) {
+    assert(index < RAIN_DECL_COUNT_MAX);
+    uint64_t mask = UINT64_C(1) << (index % 64u);
+    bool fresh = (bits[index / 64u] & mask) == 0u;
+    bits[index / 64u] |= mask;
+    return fresh;
+}
+
+static bool walk_fn_type(const Program *prog, const TypeRef *ty, uint32_t depth,
+                         FnTypeSeen *seen) {
+    if (ty == NULL) { return false; }
+    if (depth >= RAIN_AST_DEPTH_MAX || type_is_fn(ty)) { return true; }
+    for (uint32_t i = 0u; i < type_arg_count(ty); i++) {
+        if (walk_fn_type(prog, type_arg_at(ty, i), depth + 1u, seen)) { return true; }
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        uint32_t idx = (uint32_t)(ed - prog->enums);
+        if (!mark_fn_type(seen->enums, idx)) { return false; }
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (walk_fn_type(prog, ed->variants[v].fields[f], depth + 1u, seen)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd == NULL) { return false; }
+    uint32_t idx = (uint32_t)(sd - prog->structs);
+    if (!mark_fn_type(seen->structs, idx)) { return false; }
+    for (uint32_t i = 0u; i < sd->field_count; i++) {
+        if (walk_fn_type(prog, sd->fields[i].type_ref, depth + 1u, seen)) { return true; }
+    }
+    return false;
+}
+
+bool type_has_fn(const Program *prog, const TypeRef *ty, uint32_t depth) {
+    assert(prog != NULL);
+    if (ty == NULL || type_is_fn(ty)) { return ty != NULL; }
+    FnTypeSeen seen = {0};
+    return walk_fn_type(prog, ty, depth, &seen);
+}
+
+static bool fn_sig_eq(const FnTypeSig *a, const FnTypeSig *b, bool allow_sub_eff) {
+    assert(a != NULL);
+    assert(b != NULL);
+    if (a->param_count != b->param_count) { return false; }
+    if (allow_sub_eff) {
+        if ((a->effects & ~b->effects) != 0u) { return false; }
+    } else if (a->effects != b->effects) {
+        return false;
+    }
+    if (!type_eq(a->ret_type, b->ret_type)) { return false; }
+    for (uint32_t i = 0u; i < a->param_count; i++) {
+        if (a->param_modes[i] != b->param_modes[i]) { return false; }
+        if (!type_eq(a->param_types[i], b->param_types[i])) { return false; }
+    }
+    return true;
+}
+
 bool type_eq(const TypeRef *a, const TypeRef *b) {
     if (a == NULL || b == NULL) { return false; }
+    if (a->fn_sig != NULL || b->fn_sig != NULL) {
+        return a->fn_sig != NULL && b->fn_sig != NULL &&
+               fn_sig_eq(a->fn_sig, b->fn_sig, false);
+    }
     if (strcmp(a->name, b->name) != 0) { return false; }
     uint32_t ca = type_arg_count(a);
     uint32_t cb = type_arg_count(b);
@@ -128,6 +227,9 @@ bool type_eq(const TypeRef *a, const TypeRef *b) {
 bool type_assignable(const TypeRef *got, const TypeRef *want) {
     if (type_eq(got, want)) { return true; }
     if (got == NULL || want == NULL) { return false; }
+    if (got->fn_sig != NULL && want->fn_sig != NULL) {
+        return fn_sig_eq(got->fn_sig, want->fn_sig, true);
+    }
     if (strcmp(got->name, "Slice") == 0 && strcmp(want->name, "Slice") == 0 &&
         got->arg0 != NULL && strcmp(got->arg0->name, "static") == 0) {
         return true;
@@ -179,7 +281,8 @@ bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
         strcmp(ty->name, "Map") == 0 || strcmp(ty->name, "Set") == 0 ||
         strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
         strcmp(ty->name, "TcpStream") == 0 || strcmp(ty->name, "File") == 0 ||
-        strcmp(ty->name, "UdpSocket") == 0) {
+        strcmp(ty->name, "UdpSocket") == 0 || strcmp(ty->name, "Dir") == 0 ||
+        strcmp(ty->name, "UnixListener") == 0 || strcmp(ty->name, "UnixStream") == 0) {
         return true;
     }
     if (strcmp(ty->name, "Result") == 0) {
@@ -211,12 +314,14 @@ bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return true; }
+    if (ty->fn_sig != NULL) { return true; }
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
         strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
         strcmp(ty->name, "WireView") == 0 || is_storage_width_type(ty) ||
         strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
-        strcmp(ty->name, "Cown") == 0 || strcmp(ty->name, "UdpPacket") == 0) {
+        strcmp(ty->name, "Cown") == 0 || strcmp(ty->name, "UdpPacket") == 0 ||
+        strcmp(ty->name, "FileStat") == 0) {
         return true;
     }
     if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Arena") == 0 ||
@@ -224,7 +329,9 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
         strcmp(ty->name, "List") == 0 || strcmp(ty->name, "Map") == 0 ||
         strcmp(ty->name, "Set") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
         strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0 ||
-        strcmp(ty->name, "File") == 0 || strcmp(ty->name, "UdpSocket") == 0) {
+        strcmp(ty->name, "File") == 0 || strcmp(ty->name, "UdpSocket") == 0 ||
+        strcmp(ty->name, "Dir") == 0 || strcmp(ty->name, "UnixListener") == 0 ||
+        strcmp(ty->name, "UnixStream") == 0) {
         return false;
     }
     if (strcmp(ty->name, "Result") == 0) {
@@ -259,6 +366,7 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
 bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (ty->fn_sig != NULL) { return false; }
     if (strcmp(ty->name, "Bytes") == 0) { return true; }
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
         strcmp(ty->name, "Bool") == 0 ||
@@ -271,7 +379,9 @@ bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth) {
         strcmp(ty->name, "Set") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
         strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0 ||
         strcmp(ty->name, "File") == 0 || strcmp(ty->name, "UdpSocket") == 0 ||
-        strcmp(ty->name, "UdpPacket") == 0) {
+        strcmp(ty->name, "UdpPacket") == 0 || strcmp(ty->name, "Dir") == 0 ||
+        strcmp(ty->name, "UnixListener") == 0 || strcmp(ty->name, "UnixStream") == 0 ||
+        strcmp(ty->name, "FileStat") == 0) {
         return false;
     }
     if (strcmp(ty->name, "Result") == 0) {
@@ -392,49 +502,34 @@ bool type_has_cown(const Program *prog, const TypeRef *ty, uint32_t depth) {
     return false;
 }
 
-static void push_unique_region(char out[][RAIN_IDENT_LEN_MAX], uint32_t *count, const char *reg) {
-    assert(out != NULL);
-    assert(count != NULL);
-    if (reg == NULL || reg[0] == '\0' || strcmp(reg, "static") == 0) { return; }
-    for (uint32_t i = 0u; i < *count; i++) {
-        if (strcmp(out[i], reg) == 0) { return; }
-    }
-    if (*count < RAIN_REGION_PARAM_MAX) {
-        strncpy(out[*count], reg, RAIN_IDENT_LEN_MAX - 1u);
-        out[*count][RAIN_IDENT_LEN_MAX - 1u] = '\0';
-        *count += 1u;
-    }
+static bool match_region(const TypeRef *reg, RegionPredicate pred, void *ctx) {
+    if (reg == NULL || strcmp(reg->name, "static") == 0) { return false; }
+    return pred == NULL || pred(ctx, reg->name);
 }
 
-void type_collect_regions(const Program *prog, const TypeRef *ty,
-                          char out[][RAIN_IDENT_LEN_MAX], uint32_t *count, uint32_t depth) {
+bool type_matches_region(const Program *prog, const TypeRef *ty, RegionPredicate pred,
+                         void *ctx, uint32_t depth) {
     assert(prog != NULL);
-    assert(count != NULL);
-    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return; }
-    if (strcmp(ty->name, "Slice") == 0 && ty->arg0 != NULL) {
-        push_unique_region(out, count, ty->arg0->name);
-        return;
-    }
+    if (ty == NULL) { return false; }
+    if (depth >= RAIN_AST_DEPTH_MAX) { return true; }
+    if (strcmp(ty->name, "Slice") == 0) { return match_region(ty->arg0, pred, ctx); }
     if ((strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
          strcmp(ty->name, "WireView") == 0 || strcmp(ty->name, "Cown") == 0) &&
         ty->arg1 != NULL) {
-        push_unique_region(out, count, ty->arg1->name);
-        type_collect_regions(prog, ty->arg0, out, count, depth + 1u);
-        return;
+        return match_region(ty->arg1, pred, ctx) ||
+               type_matches_region(prog, ty->arg0, pred, ctx, depth + 1u);
     }
     if (strcmp(ty->name, "Result") == 0) {
-        type_collect_regions(prog, ty->arg0, out, count, depth + 1u);
-        type_collect_regions(prog, ty->arg1, out, count, depth + 1u);
-        return;
+        return type_matches_region(prog, ty->arg0, pred, ctx, depth + 1u) ||
+               type_matches_region(prog, ty->arg1, pred, ctx, depth + 1u);
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd != NULL && sd->region_param_count > 0u) {
-        uint32_t ac = type_arg_count(ty);
-        for (uint32_t i = 0u; i < ac; i++) {
-            const TypeRef *ak = type_arg_at(ty, i);
-            if (ak != NULL) { push_unique_region(out, count, ak->name); }
+        for (uint32_t i = 0u; i < type_arg_count(ty); i++) {
+            if (match_region(type_arg_at(ty, i), pred, ctx)) { return true; }
         }
     }
+    return false;
 }
 
 const char *type_find_local_region(const Program *prog, const TypeRef *ty, uint32_t depth) {
@@ -466,10 +561,7 @@ const char *type_find_local_region(const Program *prog, const TypeRef *ty, uint3
 
 bool type_has_any_region(const Program *prog, const TypeRef *ty) {
     assert(prog != NULL);
-    char regs[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
-    uint32_t cnt = 0u;
-    type_collect_regions(prog, ty, regs, &cnt, 0u);
-    return cnt > 0u;
+    return type_matches_region(prog, ty, NULL, NULL, 0u);
 }
 
 bool type_forbidden_in_container(const Program *prog, const TypeRef *ty) {
@@ -477,7 +569,7 @@ bool type_forbidden_in_container(const Program *prog, const TypeRef *ty) {
     if (ty == NULL) { return true; }
     if (type_is_linear(prog, ty, 0u) || type_has_ptr_view(prog, ty, 0u) ||
         type_has_arena_handle(prog, ty, 0u) || type_has_any_region(prog, ty) ||
-        is_storage_width_type(ty)) {
+        type_has_fn(prog, ty, 0u) || is_storage_width_type(ty)) {
         return true;
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
@@ -550,6 +642,18 @@ TypeRef *type_subst_region(RainArena *arena, const TypeRef *ty, const RegionMap 
     assert(arena != NULL);
     assert(rmap != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return NULL; }
+    if (ty->fn_sig != NULL) {
+        TypeRef *out = type_make(arena, "@fn", NULL, NULL);
+        FnTypeSig *ns = (FnTypeSig *)arena_alloc(arena, sizeof(FnTypeSig));
+        *ns = *ty->fn_sig;
+        for (uint32_t i = 0u; i < ns->param_count; i++) {
+            ns->param_types[i] = type_subst_region(arena, ty->fn_sig->param_types[i],
+                                                   rmap, depth + 1u);
+        }
+        ns->ret_type = type_subst_region(arena, ty->fn_sig->ret_type, rmap, depth + 1u);
+        out->fn_sig = ns;
+        return out;
+    }
     const char *mapped = region_map_lookup(rmap, ty->name);
     if (mapped != NULL && ty->arg0 == NULL && ty->arg1 == NULL) {
         return type_make(arena, mapped, NULL, NULL);

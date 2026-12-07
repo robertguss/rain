@@ -1,0 +1,228 @@
+module V06cStdHttpMath
+
+import std.Math
+import std.Path
+import std.Cli
+import std.Http
+
+fn check_health_frame(buf: read ByteBuf) -> Result(Bool, Int) {
+    let sl = try buf_slice(read buf, 0, buf_len(read buf))
+    let res = try Http.parse_response(sl)
+    let body = try buf_slice(read buf, res.body_offset, res.content_length)
+    return ok(res.status == 200 and slice_eq(body, str_slice("ok")))
+}
+
+fn read_health(s: read TcpStream, buf: inout ByteBuf) -> Result(Bool, Int) with Net {
+    while buf_len(read buf) < 512 {
+        let n = try tcp_recv_buf(read s, inout buf, 16)
+        if n == 0 {
+            return err(1)
+        }
+        match check_health_frame(read buf) {
+            ok(valid) => {
+                return ok(valid)
+            }
+            err(e) => {
+                if e != 0 {
+                    return err(e)
+                }
+            }
+        }
+    }
+    return err(1)
+}
+
+fn echo_matches(buf: read ByteBuf) -> Bool {
+    match buf_slice(read buf, 0, buf_len(read buf)) {
+        ok(sl) => {
+            return slice_eq(sl, str_slice("echo:rain-v06c"))
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+fn run_http_demo() -> Result(Int, Int) with Net {
+    var score: Int = 0
+    let port_c = cown_new(0)
+    var srv_served: Int = 0
+    var cli_score: Int = 0
+    scope {
+        spawn [port_c, var srv_served] {
+            match tcp_listen_addr("127.0.0.1", 0) {
+                ok(l0) => {
+                    with var lst = l0 {
+                        let p = tcp_local_port(read lst)
+                        when (port_c) {
+                            port_c = p
+                        }
+                        let prefix: Bytes = "echo:"
+                        let n_r = Http.serve(read lst, 2, 2, |method, target, body, out| {
+                            if bytes_eq(read target, "/health") {
+                                _ = buf_append_bytes(inout out, "ok")
+                                return 200
+                            }
+                            if bytes_eq(read method, "POST") and bytes_eq(read target, "/echo") {
+                                _ = buf_append_bytes(inout out, read prefix)
+                                match buf_slice(read body, 0, buf_len(read body)) {
+                                    ok(bsl) => {
+                                        _ = buf_append_slice(inout out, bsl)
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                                return 200
+                            }
+                            _ = buf_append_bytes(inout out, "not-found")
+                            return 404
+                        })
+                        srv_served = unwrap_or(n_r, 0)
+                    } close tcp_close_listener(take lst)
+                }
+                err(_) => {
+                    when (port_c) {
+                        port_c = -1
+                    }
+                }
+            }
+        }
+        spawn [port_c, var cli_score] {
+            let p = when (read port_c) {
+                if port_c == 0 {
+                    retry
+                }
+                yield port_c
+            }
+            if p > 0 {
+                var a1 = 0
+                while a1 < 16 {
+                    match buf_new(64) {
+                        ok(b0) => {
+                            var done1 = false
+                            with var rb = b0 {
+                                match Http.request("127.0.0.1", p, "POST", "/echo", "rain-v06c", inout rb) {
+                                    ok(st) => {
+                                        if st == 200 and echo_matches(read rb) {
+                                            cli_score = cli_score +% 50
+                                        } else {
+                                            cli_score = -1000
+                                        }
+                                        done1 = true
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            } close buf_free(take rb)
+                            if done1 {
+                                break
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    a1 = a1 +% 1
+                }
+                var a2 = 0
+                while a2 < 16 {
+                    match tcp_connect("127.0.0.1", p) {
+                        ok(s0) => {
+                            with var s = s0 {
+                                _ = tcp_set_timeout(read s, 1000)
+                                match buf_new(128) {
+                                    ok(b1) => {
+                                        with var wb = b1 {
+                                            _ = buf_append_bytes(inout wb, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                                            _ = tcp_send_buf(read s, read wb)
+                                            buf_clear(inout wb)
+                                            match read_health(read s, inout wb) {
+                                                ok(valid) => {
+                                                    if valid {
+                                                        cli_score = cli_score +% 50
+                                                    } else {
+                                                        cli_score = -1000
+                                                    }
+                                                }
+                                                err(_) => {
+                                                }
+                                            }
+                                        } close buf_free(take wb)
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            } close tcp_close_stream(take s)
+                            break
+                        }
+                        err(_) => {
+                        }
+                    }
+                    a2 = a2 +% 1
+                }
+            }
+        }
+    }
+    if cli_score < 0 or (cli_score == 100 and srv_served != 2) {
+        return err(99)
+    }
+    if srv_served == 2 and cli_score == 100 {
+        score = score +% 100
+    }
+    return ok(score)
+}
+
+fn run_v06c() -> Result(Int, Int) {
+    var total: Int = 0
+    let e_val = Math.exp(1.0)
+    let l_val = Math.log(e_val)
+    let h_val = Math.hypot(3.0, 4.0)
+    if float_abs(l_val - 1.0) < 0.00000000000001 and h_val == 5.0 {
+        total = total +% 30
+    }
+    let nan1 = float_from_bits(9221120237041090561)
+    let nan2 = float_sqrt(-1.0) + nan1
+    if float_to_bits(nan2) == 9221120237041090560 and Eq.eq(read nan1, read nan2) {
+        total = total +% 30
+    }
+    let clean_p = try Path.join("/srv/www", "assets/../img//logo.png")
+    let rel = try Path.safe_rel("img/logo.png")
+    let rel_ok = bytes_eq(read rel, "img/logo.png")
+    let rel_bad = is_ok(Path.safe_rel("../secret.txt"))
+    if bytes_eq(read clean_p, "/srv/www/img/logo.png") and rel_ok and not rel_bad {
+        total = total +% 30
+    }
+    with var argv = try list_new(Bytes, 4) {
+        _ = try list_push(inout argv, "--port=9090")
+        _ = try list_push(inout argv, "--fast")
+        let port_s = try Cli.get_option(read argv, "--port")
+        if Cli.has_flag(read argv, "--fast") and bytes_eq(read port_s, "9090") {
+            total = total +% 30
+        }
+    } close list_free(take argv)
+    handle Net with Blocking {
+        let hs = try run_http_demo()
+        total = total +% hs
+    }
+    return ok(total)
+}
+
+fn main() -> Int {
+    print_int(unwrap_or(run_v06c(), 0))
+    return 0
+}
+
+test "v06c_std_math_path_cli_http" {
+    let r = run_v06c()
+    match r {
+        ok(score) => {
+            if not sim_fault_fired(2) and not sim_fault_fired(11) {
+                expect_eq(score, 220)
+            } else {
+                expect(score == 220 or score == 120)
+            }
+        }
+        err(e) => {
+            expect(e == 2 and sim_fault_fired(2))
+        }
+    }
+}

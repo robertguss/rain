@@ -354,6 +354,307 @@ pub fn sort_list[T: Ord](xs: inout List(T)) -> Unit {
     }
 }
 
+pub fn sort_by[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit {
+    let n = list_len(read xs)
+    if n < 2 {
+        return ()
+    }
+    var sp = 0
+    var s0 = 0
+    var s1 = 0
+    var s2 = 0
+    var s3 = 0
+    var s4 = 0
+    var s5 = 0
+    var s6 = 0
+    var s7 = 0
+    var s8 = 0
+    var s9 = 0
+    var s10 = 0
+    var s11 = 0
+    var s12 = 0
+    var s13 = 0
+    var s14 = 0
+    var s15 = 0
+    var s16 = 0
+    var s17 = 0
+    var s18 = 0
+    var s19 = 0
+    var lo = 0
+    var hi = n
+    var lg = 0
+    var tmp_n = n
+    while tmp_n > 1 {
+        tmp_n = tmp_n >> 1
+        lg = lg +% 1
+    }
+    var depth = lg *% 2
+    while true {
+        while hi -% lo > 20 {
+            if depth <= 0 {
+                let count = hi -% lo
+                var start = (count -% 2) >> 1
+                while start >= 0 {
+                    var root = start
+                    while true {
+                        let left = (root *% 2) +% 1
+                        if left >= count {
+                            break
+                        }
+                        var best = left
+                        let right = left +% 1
+                        let li = lo +% left
+                        let ri = lo +% right
+                        if right < count and li >= 0 and li < n and ri >= 0 and ri < n {
+                            if cmp(read xs[ri], read xs[li]) > 0 {
+                                best = right
+                            }
+                        }
+                        let rti = lo +% root
+                        let bi = lo +% best
+                        if rti >= 0 and rti < n and bi >= 0 and bi < n {
+                            if cmp(read xs[rti], read xs[bi]) < 0 {
+                                _ = list_swap(inout xs, rti, bi)
+                                root = best
+                            } else {
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    if start == 0 {
+                        break
+                    }
+                    start = start -% 1
+                }
+                var hend = count -% 1
+                while hend > 0 {
+                    let hi_i = lo +% hend
+                    if lo >= 0 and lo < n and hi_i >= 0 and hi_i < n {
+                        _ = list_swap(inout xs, lo, hi_i)
+                    }
+                    var root = 0
+                    while true {
+                        let left = (root *% 2) +% 1
+                        if left >= hend {
+                            break
+                        }
+                        var best = left
+                        let right = left +% 1
+                        let li = lo +% left
+                        let ri = lo +% right
+                        if right < hend and li >= 0 and li < n and ri >= 0 and ri < n {
+                            if cmp(read xs[ri], read xs[li]) > 0 {
+                                best = right
+                            }
+                        }
+                        let rti = lo +% root
+                        let bi = lo +% best
+                        if rti >= 0 and rti < n and bi >= 0 and bi < n {
+                            if cmp(read xs[rti], read xs[bi]) < 0 {
+                                _ = list_swap(inout xs, rti, bi)
+                                root = best
+                            } else {
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                    hend = hend -% 1
+                }
+                lo = hi
+                break
+            }
+            let last = hi -% 1
+            let mid = lo +% ((hi -% lo) >> 1)
+            var p = mid
+            if lo >= 0 and lo < n and mid >= 0 and mid < n and last >= 0 and last < n {
+                if cmp(read xs[mid], read xs[lo]) < 0 {
+                    _ = list_swap(inout xs, lo, mid)
+                }
+                if cmp(read xs[last], read xs[lo]) < 0 {
+                    _ = list_swap(inout xs, lo, last)
+                }
+                if cmp(read xs[last], read xs[mid]) < 0 {
+                    _ = list_swap(inout xs, mid, last)
+                }
+                var pivot = mid
+                var pi = lo
+                var pj = last
+                while true {
+                    pi = pi +% 1
+                    while pi < last and pi >= 0 and pi < n and pivot >= 0 and pivot < n {
+                        if cmp(read xs[pi], read xs[pivot]) >= 0 {
+                            break
+                        }
+                        pi = pi +% 1
+                    }
+                    pj = pj -% 1
+                    while pj > lo and pj >= 0 and pj < n and pivot >= 0 and pivot < n {
+                        if cmp(read xs[pj], read xs[pivot]) <= 0 {
+                            break
+                        }
+                        pj = pj -% 1
+                    }
+                    if pi >= pj {
+                        p = pj +% 1
+                        break
+                    }
+                    if pi >= 0 and pi < n and pj >= 0 and pj < n {
+                        _ = list_swap(inout xs, pi, pj)
+                        if pivot == pi {
+                            pivot = pj
+                        } else if pivot == pj {
+                            pivot = pi
+                        }
+                    }
+                }
+            }
+            let left_len = p -% lo
+            let right_len = hi -% p
+            let nd = depth -% 1
+            var push_lo = 0
+            var push_hi = 0
+            var do_push = false
+            if left_len > right_len {
+                if left_len > 1 {
+                    push_lo = lo
+                    push_hi = p
+                    do_push = true
+                }
+                lo = p
+                depth = nd
+            } else {
+                if right_len > 1 {
+                    push_lo = p
+                    push_hi = hi
+                    do_push = true
+                }
+                hi = p
+                depth = nd
+            }
+            if do_push and sp < 20 {
+                let packed = (push_lo << 27) | (push_hi << 6) | (nd & 63)
+                if sp == 0 {
+                    s0 = packed
+                } else if sp == 1 {
+                    s1 = packed
+                } else if sp == 2 {
+                    s2 = packed
+                } else if sp == 3 {
+                    s3 = packed
+                } else if sp == 4 {
+                    s4 = packed
+                } else if sp == 5 {
+                    s5 = packed
+                } else if sp == 6 {
+                    s6 = packed
+                } else if sp == 7 {
+                    s7 = packed
+                } else if sp == 8 {
+                    s8 = packed
+                } else if sp == 9 {
+                    s9 = packed
+                } else if sp == 10 {
+                    s10 = packed
+                } else if sp == 11 {
+                    s11 = packed
+                } else if sp == 12 {
+                    s12 = packed
+                } else if sp == 13 {
+                    s13 = packed
+                } else if sp == 14 {
+                    s14 = packed
+                } else if sp == 15 {
+                    s15 = packed
+                } else if sp == 16 {
+                    s16 = packed
+                } else if sp == 17 {
+                    s17 = packed
+                } else if sp == 18 {
+                    s18 = packed
+                } else {
+                    s19 = packed
+                }
+                sp = sp +% 1
+            }
+        }
+        if hi -% lo > 1 {
+            var ii = lo +% 1
+            while ii < hi {
+                if ii >= 0 and ii < n {
+                    var jj = ii
+                    while jj > lo {
+                        let prev = jj -% 1
+                        if prev >= 0 and prev < n and jj >= 0 and jj < n {
+                            if cmp(read xs[prev], read xs[jj]) > 0 {
+                                _ = list_swap(inout xs, jj, prev)
+                                jj = prev
+                            } else {
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                }
+                ii = ii +% 1
+            }
+        }
+        if sp == 0 {
+            break
+        }
+        sp = sp -% 1
+        var top = 0
+        if sp == 0 {
+            top = s0
+        } else if sp == 1 {
+            top = s1
+        } else if sp == 2 {
+            top = s2
+        } else if sp == 3 {
+            top = s3
+        } else if sp == 4 {
+            top = s4
+        } else if sp == 5 {
+            top = s5
+        } else if sp == 6 {
+            top = s6
+        } else if sp == 7 {
+            top = s7
+        } else if sp == 8 {
+            top = s8
+        } else if sp == 9 {
+            top = s9
+        } else if sp == 10 {
+            top = s10
+        } else if sp == 11 {
+            top = s11
+        } else if sp == 12 {
+            top = s12
+        } else if sp == 13 {
+            top = s13
+        } else if sp == 14 {
+            top = s14
+        } else if sp == 15 {
+            top = s15
+        } else if sp == 16 {
+            top = s16
+        } else if sp == 17 {
+            top = s17
+        } else if sp == 18 {
+            top = s18
+        } else {
+            top = s19
+        }
+        lo = (top >> 27) & 2097151
+        hi = (top >> 6) & 2097151
+        depth = top & 63
+    }
+}
+
 pub fn binary_search[T: Ord](xs: read List(T), needle: read T) -> Int {
     let n = list_len(read xs)
     var lo = 0
@@ -437,5 +738,24 @@ test "std sort int bytes and introsort stress" {
         sort_list(inout eqs)
         expect(is_sorted(read eqs))
     } close list_free(take eqs)
+    with var desc = try list_new(Int, 64) {
+        for i in 0 .. 40 {
+            _ = try list_push(inout desc, i)
+        }
+        var cmp_count = 0
+        sort_by(inout desc, |a, b| {
+            cmp_count = cmp_count +% 1
+            if a > b {
+                return -1
+            }
+            if a < b {
+                return 1
+            }
+            return 0
+        })
+        expect(cmp_count > 0)
+        expect_eq(try list_get(read desc, 0), 39)
+        expect_eq(try list_get(read desc, 39), 0)
+    } close list_free(take desc)
     return ok(())
 }

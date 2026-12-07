@@ -171,6 +171,17 @@ TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, ui
     assert(e != NULL);
     const EnumDef *ed = find_enum_def(ck->prog, e->u.elit.enum_name);
     if (ed == NULL) {
+        const ConstDef *cd = find_const_def(ck->prog, e->u.elit.variant_name);
+        if (cd != NULL && e->u.elit.arg_count == 0u) {
+            char msg[180];
+            char hint[180];
+            snprintf(msg, sizeof(msg), "constant '%s' cannot be qualified as '%s.%s'",
+                     e->u.elit.variant_name, e->u.elit.enum_name, e->u.elit.variant_name);
+            snprintf(hint, sizeof(hint), "reference imported constants unqualified: write '%s'",
+                     e->u.elit.variant_name);
+            diag_add(ck->dl, "R307", e->line, e->col, msg, hint);
+            return cd->type_ref != NULL ? cd->type_ref : &TY_UNIT;
+        }
         char msg[160];
         snprintf(msg, sizeof(msg), "unknown enum '%s'", e->u.elit.enum_name);
         diag_add(ck->dl, "R307", e->line, e->col, msg, "declare enum before constructing it");
@@ -377,6 +388,7 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
         return;
     }
     if (!check_assign_target_access(ck, st, lhs, b)) { return; }
+    closure_record_capture(ck, env, b, true, st->line, st->col);
     check_owner_lock(ck, env, b->name, false, lhs->kind == EX_VAR, st->line, st->col);
     TypeRef *lt = check_lvalue_type(ck, lhs, env, ret_ty, effs);
     if (lhs->kind != EX_VAR && type_is_linear(ck->prog, lt, 0u)) {
@@ -387,6 +399,7 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
     bool is_compound = (st->u.assign_st.op != TK_EQ);
     TypeRef *rt = check_expr(ck, st->u.assign_st.value, env, ret_ty, effs,
                              is_compound ? MODE_READ : MODE_TAKE);
+    check_no_fn_escape(ck, rt, "assignment", st->line, st->col);
     if (is_compound) {
         bool ok_int = type_eq(lt, &TY_INT) && type_eq(rt, &TY_INT);
         bool ok_flt = type_eq(lt, &TY_FLOAT64) && type_eq(rt, &TY_FLOAT64) &&
@@ -398,9 +411,9 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
         }
         return;
     }
-    char new_owners[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
-    uint32_t new_cnt = 0u;
-    resolve_borrow_owners(ck->prog, env, rt, new_owners, &new_cnt);
+    const Expr *rhs = st->u.assign_st.value;
+    const VarBind *src = rhs->kind == EX_VAR ? env_find(env, rhs->u.var_name) : NULL;
+    ClosureLoans owners = src ? src->loans : resolve_borrow_owners(ck->prog, env, rt);
     if (strcmp(rt->name, "Cown") == 0 && rt->arg1 != NULL &&
         (lhs->kind != EX_VAR || lt->arg1 == NULL)) {
         diag_add(ck->dl, "R101", st->line, st->col,
@@ -408,9 +421,8 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
                  "keep scoped cowns local to their 'with cown' block");
         return;
     }
-    for (uint32_t oi = 0u; oi < new_cnt; oi++) {
-        VarBind *ob = env_find(env, new_owners[oi]);
-        if (ob != NULL && ob->scope_depth > b->scope_depth) {
+    for (uint32_t oi = 0u; oi < env->count; oi++) {
+        if (closure_has_loan(&owners, oi, false) && env->items[oi].scope_depth > b->scope_depth) {
             diag_add(ck->dl, "R101", st->line, st->col,
                      "region escape: borrowed value outlives its owner",
                      "keep view/handle within owner's lexical block");
@@ -424,9 +436,7 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
     if (lhs->kind == EX_VAR) {
         b->moved = false;
         clear_var_cown_neqs(env, b->name);
-        for (uint32_t oi = 0u; oi < new_cnt; oi++) {
-            add_borrow_owner(b->borrows_owners, &b->borrows_owner_count, new_owners[oi]);
-        }
+        merge_loans(&b->loans, &owners);
     }
 }
 
@@ -662,6 +672,7 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                 }
             }
             for (uint32_t k = 0u; k < env->count; k++) {
+                merge_loans(&env->items[k].loans, &aenv->items[k].loans);
                 merged_moved[k] = merged_moved[k] || aenv->items[k].moved;
                 env->items[k].arena_removed = env->items[k].arena_removed ||
                                               aenv->items[k].arena_removed;
@@ -720,6 +731,7 @@ bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     assert(ck != NULL);
     assert(st != NULL);
     TypeRef *pt = check_expr(ck, st->u.with_cown_st.init, env, ret_ty, effs, MODE_TAKE);
+    check_no_fn_escape(ck, pt, "cown payload", st->line, st->col);
     if (type_has_ptr_view(ck->prog, pt, 0u) || type_has_arena_handle(ck->prog, pt, 0u) ||
         type_has_any_region(ck->prog, pt)) {
         diag_add(ck->dl, "R602", st->line, st->col,
@@ -754,6 +766,7 @@ bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     if (!bret) {
         check_unconsumed_from(ck, wenv, env->count, st->line, "with cown exit");
     }
+    intersect_cown_neqs(env, wenv);
     for (uint32_t k = 0u; k < env->count; k++) { env->items[k] = wenv->items[k]; }
     return bret;
 }
@@ -809,7 +822,10 @@ static void check_when_arm_bind(Checker *ck, WhenArm *arm, Env *env, Env *wenv,
                      "wrap shared state with 'with cown' or cown_new(...)");
             continue;
         }
+        check_var_access_barriers(ck, cb, MODE_READ, arm->line, 1u);
+        check_closure_mut_borrow_read(ck, env, cb->name, arm->line, 1u);
         arm->elem_types[i] = cb->type_ref->arg0;
+        closure_record_capture(ck, env, cb, false, arm->line, 1u);
         for (uint32_t j = 0u; j < i; j++) {
             if (strcmp(arm->cowns[j], cname) == 0) {
                 diag_add(ck->dl, "R603", arm->line, 1u, "duplicate cown in when clause",
@@ -892,7 +908,9 @@ TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *
 bool check_stmt_retry(Checker *ck, Stmt *st, Env *env) {
     assert(ck != NULL);
     assert(st != NULL);
-    if (ck->when_depth == 0u) {
+    uint32_t boundary = ck->closure_depth > 0u
+                            ? ck->closure_stack[ck->closure_depth - 1u].outer_when_depth : 0u;
+    if (ck->when_depth <= boundary) {
         diag_add(ck->dl, "R607", st->line, st->col,
                  "'retry' is only valid inside a 'when' arm",
                  "move retry inside a when(...) { ... } block");
@@ -956,6 +974,7 @@ bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t
         return true;
     }
     TypeRef *yt = check_expr(ck, st->u.yield_st.value, env, ret_ty, effs, MODE_TAKE);
+    check_no_fn_escape(ck, yt, "yield", st->line, st->col);
     const char *yreg = type_find_local_region(ck->prog, yt, 0u);
     if (yreg != NULL) {
         diag_add(ck->dl, "R101", st->line, st->col,

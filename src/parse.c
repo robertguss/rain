@@ -88,13 +88,91 @@ static void leave_depth(Parser *p) {
     p->depth -= 1u;
 }
 
-static TypeRef *parse_type(Parser *p) {
+static TypeRef *parse_type_mode(Parser *p, bool allow_fn_eff);
+static Stmt **parse_block(Parser *p, uint32_t *out_count);
+
+static ParamMode parse_callback_mode(Parser *p) {
+    if (match_tok(p, TK_READ)) { return MODE_READ; }
+    if (match_tok(p, TK_INOUT)) { return MODE_INOUT; }
+    (void)match_tok(p, TK_TAKE);
+    return MODE_TAKE;
+}
+
+static void check_param_name(Parser *p, const ParamDef *params, uint32_t idx, Token tok) {
+    for (uint32_t i = 0u; i < idx; i++) {
+        if (strcmp(params[i].name, params[idx].name) == 0) {
+            diag_add(p->dl, "R002", tok.line, tok.col, "duplicate parameter name",
+                     "give each parameter a distinct name");
+            p->failed = true;
+            return;
+        }
+    }
+}
+
+static TypeRef *parse_callback_return(Parser *p) {
+    Token tok = peek(p, 0u);
+    TypeRef *ty = parse_type_mode(p, false);
+    check_callback_return(ty, p->dl, tok.line, tok.col);
+    return ty;
+}
+
+static TypeRef *parse_fn_type(Parser *p, bool allow_eff) {
+    assert(p != NULL);
+    (void)expect_tok(p, TK_FN, "'fn'");
+    (void)expect_tok(p, TK_LPAREN, "'('");
+    TypeRef *ty = type_make(p->arena, "@fn", NULL, NULL);
+    FnTypeSig *sig = (FnTypeSig *)arena_alloc(p->arena, sizeof(FnTypeSig));
+    ty->fn_sig = sig;
+    ParamDef labels[RAIN_FN_TYPE_PARAM_MAX] = {0};
+    while (peek(p, 0u).kind != TK_RPAREN && peek(p, 0u).kind != TK_EOF && !p->failed) {
+        if (sig->param_count >= RAIN_FN_TYPE_PARAM_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "too many fn type parameters", "keep fn type parameters <= 8");
+            p->failed = true;
+            break;
+        }
+        uint32_t idx = sig->param_count;
+        if (peek(p, 0u).kind == TK_LOWER && peek(p, 1u).kind == TK_COLON) {
+            Token label = advance_tok(p);
+            copy_ident(labels[idx].name, label);
+            check_param_name(p, labels, idx, label);
+            (void)advance_tok(p);
+        }
+        sig->param_modes[idx] = parse_callback_mode(p);
+        sig->param_types[idx] = parse_type_mode(p, true);
+        sig->param_count += 1u;
+        if (!match_tok(p, TK_COMMA)) { break; }
+    }
+    (void)expect_tok(p, TK_RPAREN, "')'");
+    (void)expect_tok(p, TK_ARROW, "'->'");
+    sig->ret_type = parse_callback_return(p);
+    if (allow_eff && match_tok(p, TK_WITH)) {
+        Token ef = expect_tok(p, TK_UPPER, "effect name (Panic)");
+        char ename[RAIN_IDENT_LEN_MAX];
+        copy_ident(ename, ef);
+        if (strcmp(ename, "Panic") == 0) {
+            sig->effects |= EFF_PANIC;
+        } else {
+            diag_add(p->dl, "R501", ef.line, ef.col,
+                     "only 'with Panic' may be annotated on fn(...) parameter types",
+                     "capability effects are checked contextually at the call site");
+        }
+    }
+    return ty;
+}
+
+static TypeRef *parse_type_mode(Parser *p, bool allow_fn_eff) {
     assert(p != NULL);
     Token tok = peek(p, 0u);
-    TypeRef *ty = (TypeRef *)arena_alloc(p->arena, sizeof(TypeRef));
     if (!enter_depth(p, tok)) {
-        return ty;
+        return (TypeRef *)arena_alloc(p->arena, sizeof(TypeRef));
     }
+    if (tok.kind == TK_FN) {
+        TypeRef *fty = parse_fn_type(p, allow_fn_eff);
+        leave_depth(p);
+        return fty;
+    }
+    TypeRef *ty = (TypeRef *)arena_alloc(p->arena, sizeof(TypeRef));
     if (tok.kind == TK_UPPER || tok.kind == TK_LOWER) {
         (void)advance_tok(p);
         copy_ident(ty->name, tok);
@@ -112,7 +190,7 @@ static TypeRef *parse_type(Parser *p) {
                 p->failed = true;
                 break;
             }
-            TypeRef *sub = parse_type(p);
+            TypeRef *sub = parse_type_mode(p, true);
             type_set_arg(ty, ac, sub);
             ac += 1u;
         } while (match_tok(p, TK_COMMA));
@@ -120,6 +198,10 @@ static TypeRef *parse_type(Parser *p) {
     }
     leave_depth(p);
     return ty;
+}
+
+static TypeRef *parse_type(Parser *p) {
+    return parse_type_mode(p, true);
 }
 
 static Expr *parse_expr(Parser *p, bool allow_slit);
@@ -349,9 +431,65 @@ static void report_bad_primary(Parser *p, Token tok) {
     (void)expect_tok(p, TK_LOWER, "expression");
 }
 
+static Expr *parse_closure_expr(Parser *p) {
+    assert(p != NULL);
+    Token pipe_tok = expect_tok(p, TK_PIPE, "'|'");
+    Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    expr->kind = EX_CLOSURE;
+    expr->line = pipe_tok.line;
+    expr->col = pipe_tok.col;
+    ClosureData *cd = (ClosureData *)arena_alloc(p->arena, sizeof(ClosureData));
+    expr->u.closure = cd;
+    if (!match_tok(p, TK_PIPE)) {
+        while (peek(p, 0u).kind != TK_PIPE && peek(p, 0u).kind != TK_EOF && !p->failed) {
+            if (cd->param_count >= RAIN_FN_TYPE_PARAM_MAX) {
+                diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                         "too many closure parameters", "keep closure parameters <= 8");
+                p->failed = true;
+                break;
+            }
+            uint32_t idx = cd->param_count;
+            Token pn = expect_tok(p, TK_LOWER, "closure parameter name");
+            copy_ident(cd->params[idx].name, pn);
+            check_param_name(p, cd->params, idx, pn);
+            cd->params[idx].line = pn.line;
+            cd->params[idx].mode = MODE_TAKE;
+            if (match_tok(p, TK_COLON)) {
+                cd->params[idx].mode = parse_callback_mode(p);
+                cd->params[idx].type_ref = parse_type(p);
+                cd->param_has_type[idx] = true;
+            }
+            cd->param_count += 1u;
+            if (!match_tok(p, TK_COMMA)) { break; }
+        }
+        (void)expect_tok(p, TK_PIPE, "'|'");
+    }
+    if (match_tok(p, TK_ARROW)) {
+        cd->ret_annot = parse_callback_return(p);
+        if (match_tok(p, TK_WITH)) {
+            do {
+                Token ef = expect_tok(p, TK_UPPER, "effect name");
+                char ename[RAIN_IDENT_LEN_MAX];
+                copy_ident(ename, ef);
+                uint32_t bit = effect_bit_by_name(ename);
+                if (bit == 0u) {
+                    diag_add(p->dl, "R501", ef.line, ef.col,
+                             "unknown effect in closure annotation",
+                             "use 'with Panic' or omit capability effects");
+                } else {
+                    cd->eff_annot |= bit;
+                }
+            } while (match_tok(p, TK_COMMA) && !p->failed);
+        }
+    }
+    cd->body = parse_block(p, &cd->body_count);
+    return expr;
+}
+
 static Expr *parse_primary(Parser *p, bool allow_slit) {
     assert(p != NULL);
     Token tok = peek(p, 0u);
+    if (allow_slit && tok.kind == TK_PIPE) { return parse_closure_expr(p); }
     if (tok.kind == TK_LPAREN) {
         (void)advance_tok(p);
         if (match_tok(p, TK_RPAREN)) {
@@ -1243,17 +1381,24 @@ static Stmt **parse_block(Parser *p, uint32_t *out_count) {
     return stmts;
 }
 
-static bool is_reserved_type_param(const char *nm) {
+static bool is_builtin_type_name(const char *nm) {
     static const char *const B[] = {
         "Int", "Float64", "Bool", "Unit", "Bytes", "ByteBuf", "Slice", "Result",
         "Arena", "FrozenArena", "Pool", "Handle", "PoolHandle",
         "List", "Map", "Set", "Cown", "WireView", "TcpListener", "TcpStream",
-        "File", "UdpSocket", "UdpPacket"
+        "File", "UdpSocket", "UdpPacket", "Dir", "UnixListener", "UnixStream", "FileStat"
     };
     for (size_t i = 0u; i < sizeof(B) / sizeof(B[0]); i++) {
         if (strcmp(nm, B[i]) == 0) { return true; }
     }
     return false;
+}
+
+static void check_nominal_name(Parser *p, Token tok, const char *name) {
+    if (is_builtin_type_name(name)) {
+        diag_add(p->dl, "R305", tok.line, tok.col, "type declaration shadows a builtin type",
+                 "choose a distinct name for the struct or enum");
+    }
 }
 
 static bool has_param_name(const char arr[][RAIN_IDENT_LEN_MAX], uint32_t cnt, const char *nm) {
@@ -1314,7 +1459,7 @@ static void parse_opt_generic_params(Parser *p,
             (void)advance_tok(p);
             char nm[RAIN_IDENT_LEN_MAX];
             copy_ident(nm, tok);
-            if (is_reserved_type_param(nm) || has_param_name(out_types, tc, nm)) {
+            if (is_builtin_type_name(nm) || has_param_name(out_types, tc, nm)) {
                 diag_add(p->dl, "R305", tok.line, tok.col,
                          "duplicate or reserved builtin name in generic type parameter",
                          "use distinct uppercase type parameter names like T, U");
@@ -1388,6 +1533,7 @@ static StructDef parse_struct_decl(Parser *p, bool is_pub, const char *mod_name)
     (void)expect_tok(p, TK_STRUCT, "'struct'");
     Token sn = expect_tok(p, TK_UPPER, "struct name");
     copy_ident(sd.name, sn);
+    check_nominal_name(p, sn, sd.name);
     sd.line = sn.line;
     parse_opt_generic_params(p, sd.type_params, sd.type_bounds, sd.type_bound_count,
                              &sd.type_param_count, sd.region_params, &sd.region_param_count,
@@ -1452,6 +1598,7 @@ static ParamDef *parse_fn_params(Parser *p, uint32_t *out_count) {
             (void)match_tok(p, TK_TAKE);
         }
         copy_ident(buf[count].name, pn);
+        check_param_name(p, buf, count, pn);
         buf[count].mode = pm;
         buf[count].type_ref = parse_type(p);
         buf[count].line = pn.line;
@@ -1487,7 +1634,7 @@ static FnDef parse_fn_sig_core(Parser *p, bool is_pub, const char *mod_name, boo
     fd.params = parse_fn_params(p, &fd.param_count);
     (void)expect_tok(p, TK_RPAREN, "')'");
     (void)expect_tok(p, TK_ARROW, "'->'");
-    fd.ret_type = parse_type(p);
+    fd.ret_type = parse_type_mode(p, false);
     if (match_tok(p, TK_WITH)) {
         do {
             Token ef = expect_tok(p, TK_UPPER, "effect name");
@@ -1501,11 +1648,16 @@ static FnDef parse_fn_sig_core(Parser *p, bool is_pub, const char *mod_name, boo
             } else if (bit == 0u) {
                 diag_add(p->dl, "R501", ef.line, ef.col,
                          "unknown effect in function signature",
-                         "valid effects are Net, Files, Clock, Env, Stdio, Alloc, Panic, Ffi");
+                         "valid: Net, Files, Clock, Env, Stdio, Alloc, Panic, Ffi, "
+                         "Entropy, Process");
             } else {
                 fd.effects |= bit;
             }
         } while (match_tok(p, TK_COMMA) && !p->failed);
+    }
+    if (p->pos != 0u) {
+        Token last = p->tokens[p->pos - 1u];
+        fd.signature_end = last.start + last.length;
     }
     return fd;
 }
@@ -1617,6 +1769,7 @@ static EnumDef parse_enum_decl(Parser *p, bool is_pub, const char *mod_name) {
     (void)expect_tok(p, TK_ENUM, "'enum'");
     Token en = expect_tok(p, TK_UPPER, "enum name");
     copy_ident(ed.name, en);
+    check_nominal_name(p, en, ed.name);
     ed.line = en.line;
     parse_opt_generic_params(p, ed.type_params, ed.type_bounds, ed.type_bound_count,
                              &ed.type_param_count, NULL, NULL, NULL, NULL);

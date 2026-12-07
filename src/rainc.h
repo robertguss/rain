@@ -25,6 +25,9 @@ enum {
     RAIN_TRAIT_METHOD_MAX = 16,
     RAIN_REGION_PARAM_MAX = 8,
     RAIN_TYPE_PARAM_MAX = 8,
+    RAIN_FN_TYPE_PARAM_MAX = 8,
+    RAIN_CLOSURE_CAP_MAX = 16,
+    RAIN_FN_TYPE_MAX = 64,
     RAIN_IMPORT_COUNT_MAX = 32,
     RAIN_TEST_COUNT_MAX = 64,
     RAIN_DECL_COUNT_MAX = 1024,
@@ -208,6 +211,15 @@ typedef enum {
 } EmitMode;
 
 typedef struct TypeRef TypeRef;
+typedef struct FnTypeSig FnTypeSig;
+
+struct FnTypeSig {
+    ParamMode param_modes[RAIN_FN_TYPE_PARAM_MAX];
+    TypeRef *param_types[RAIN_FN_TYPE_PARAM_MAX];
+    uint32_t param_count;
+    TypeRef *ret_type;
+    uint32_t effects;
+};
 
 struct TypeRef {
     char name[RAIN_IDENT_LEN_MAX];
@@ -215,6 +227,7 @@ struct TypeRef {
     TypeRef *arg1;
     TypeRef *extra_args[RAIN_REGION_PARAM_MAX];
     uint32_t extra_arg_count;
+    FnTypeSig *fn_sig;
 };
 
 typedef struct {
@@ -316,8 +329,32 @@ typedef enum {
     EX_OK,
     EX_ERR,
     EX_WHEN,
-    EX_ISOLATE
+    EX_ISOLATE,
+    EX_CLOSURE,
+    EX_FN_REF
 } ExprKind;
+
+typedef struct {
+    char name[RAIN_IDENT_LEN_MAX];
+    TypeRef *type_ref;
+    bool is_mut;
+    uint32_t binding_index;
+} ClosureCapture;
+
+typedef struct {
+    ParamDef params[RAIN_FN_TYPE_PARAM_MAX];
+    bool param_has_type[RAIN_FN_TYPE_PARAM_MAX];
+    uint32_t param_count;
+    TypeRef *ret_annot;
+    uint32_t eff_annot;
+    Stmt **body;
+    uint32_t body_count;
+    ClosureCapture captures[RAIN_CLOSURE_CAP_MAX];
+    uint32_t capture_count;
+    uint32_t emit_id;
+    TypeRef *resolved_ret;
+    uint32_t used_effects;
+} ClosureData;
 
 typedef struct {
     char cowns[RAIN_WHEN_COWN_MAX][RAIN_IDENT_LEN_MAX];
@@ -390,6 +427,8 @@ struct Expr {
             char callee[RAIN_IDENT_LEN_MAX];
             CallArg *args;
             uint32_t arg_count;
+            bool is_closure_call;
+            TypeRef *closure_type;
         } call;
         struct {
             char struct_name[RAIN_IDENT_LEN_MAX];
@@ -419,6 +458,12 @@ struct Expr {
             Stmt **body;
             uint32_t body_count;
         } isolate_ex;
+        ClosureData *closure;
+        struct {
+            char mod_name[RAIN_IDENT_LEN_MAX];
+            char fn_name[RAIN_IDENT_LEN_MAX];
+            uint32_t emit_id;
+        } fn_ref;
     } u;
 };
 
@@ -625,7 +670,9 @@ enum {
     EFF_CLOCK = 1u << 4,
     EFF_ENV = 1u << 5,
     EFF_STDIO = 1u << 6,
-    EFF_FFI = 1u << 7
+    EFF_FFI = 1u << 7,
+    EFF_ENTROPY = 1u << 8,
+    EFF_PROCESS = 1u << 9
 };
 
 typedef struct {
@@ -653,6 +700,7 @@ typedef struct {
     bool uses_scope;
     const char *debug_path;
     const char *src_start;
+    const char *signature_end;
     const char *src_end;
     Stmt **body;
     uint32_t body_count;
@@ -736,7 +784,12 @@ void diag_init(DiagList *dl, RainArena *arena);
 void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
               const char *msg, const char *hint);
 void diag_print_json(const DiagList *dl, const char *path);
+void diag_print_items(const DiagList *dl);
+void json_print_string(const char *text);
+void json_print_chars(const char *text, size_t len);
 void diag_print_text(const DiagList *dl, const char *path);
+void inspect_print_json(const Program *surface, const Program *checked, const Token *tokens,
+                        uint32_t count, const DiagList *dl, const char *path);
 
 StorageWidth storage_width_by_name(const char *name);
 bool is_storage_width_type(const TypeRef *ty);
@@ -791,11 +844,16 @@ const ConstDef *find_const_def(const Program *prog, const char *name);
 const FnDef *find_fn_def(const Program *prog, const char *mod_name, const char *name);
 bool program_has_import(const Program *prog, const char *mod_name);
 uint32_t effect_bit_by_name(const char *name);
+typedef struct { uint32_t bit; const char *name; } RainEffect;
+extern const RainEffect RAIN_EFFECTS[];
 bool is_c_ffi_fn(const Program *prog, const FnDef *fn);
+void check_callback_return(const TypeRef *ty, DiagList *dl, uint32_t line, uint32_t col);
 bool type_eq(const TypeRef *a, const TypeRef *b);
 bool type_assignable(const TypeRef *got, const TypeRef *want);
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);
+bool type_is_fn(const TypeRef *ty);
+bool type_has_fn(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t depth);
@@ -804,8 +862,9 @@ bool type_forbidden_in_container(const Program *prog, const TypeRef *ty);
 const char *type_extract_region(const Program *prog, const TypeRef *ty, uint32_t depth);
 const char *type_find_local_region(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_any_region(const Program *prog, const TypeRef *ty);
-void type_collect_regions(const Program *prog, const TypeRef *ty,
-                          char out[][RAIN_IDENT_LEN_MAX], uint32_t *count, uint32_t depth);
+typedef bool (*RegionPredicate)(void *ctx, const char *region);
+bool type_matches_region(const Program *prog, const TypeRef *ty, RegionPredicate pred,
+                         void *ctx, uint32_t depth);
 uint32_t type_arg_count(const TypeRef *ty);
 TypeRef *type_arg_at(const TypeRef *ty, uint32_t idx);
 void type_set_arg(TypeRef *ty, uint32_t idx, TypeRef *val);
@@ -842,6 +901,7 @@ void emit_sim_core_runtime(FILE *out);
 void emit_sim_io_runtime(FILE *out);
 void emit_cap_runtime(FILE *out);
 void emit_sys_runtime(FILE *out);
+void emit_v06_runtime(FILE *out);
 void emit_list_ops_for(FILE *out, const Program *prog, const char *tn, const TypeRef *elem_ty);
 void emit_map_seed_runtime(FILE *out);
 void emit_all_map_set_ops(FILE *out, const Program *prog, const MapSetTable *mst);
