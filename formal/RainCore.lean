@@ -1857,4 +1857,117 @@ theorem non_escaping_closure_frame_sound
     · exact hfd hpair.1
     · exact hsid hpair.2
 
+inductive PathSeg where
+  | name (id : Nat)
+  | dot
+  | parent
+  | absRoot
+  | symlink (target : List Nat)
+deriving DecidableEq, Repr
+
+def PathSeg.isSafeName : PathSeg → Bool
+  | .name _ => true
+  | _ => false
+
+def dirCapAccept : List PathSeg → Bool
+  | [] => true
+  | s :: rest => s.isSafeName && dirCapAccept rest
+
+def resolvePath (cur : List Nat) : List PathSeg → Option (List Nat)
+  | [] => some cur
+  | .name id :: rest => resolvePath (cur ++ [id]) rest
+  | .dot :: rest => resolvePath cur rest
+  | .parent :: rest => resolvePath cur.dropLast rest
+  | .absRoot :: rest => resolvePath [] rest
+  | .symlink target :: rest => resolvePath target rest
+
+def confinedSteps (base cur : List Nat) : List PathSeg → Prop
+  | [] => ∃ tail, cur = base ++ tail
+  | s :: rest =>
+    (∃ tail, cur = base ++ tail) ∧
+    match s with
+    | .name id => confinedSteps base (cur ++ [id]) rest
+    | .dot => confinedSteps base cur rest
+    | .parent => confinedSteps base cur.dropLast rest
+    | .absRoot => confinedSteps base [] rest
+    | .symlink target => confinedSteps base target rest
+
+theorem dir_cap_accept_walk_confined
+    (base tail : List Nat) (segs : List PathSeg)
+    (hacc : dirCapAccept segs = true) :
+    (∃ out ext, resolvePath (base ++ tail) segs = some out ∧ out = base ++ ext) ∧
+    confinedSteps base (base ++ tail) segs := by
+  induction segs generalizing tail with
+  | nil =>
+    exact ⟨⟨base ++ tail, tail, rfl, rfl⟩, ⟨tail, rfl⟩⟩
+  | cons s rest ih =>
+    cases s with
+    | name id =>
+      have hrest : dirCapAccept rest = true := by
+        unfold dirCapAccept PathSeg.isSafeName at hacc
+        simpa using hacc
+      have hstep := ih (tail ++ [id]) hrest
+      have hassoc : base ++ tail ++ [id] = base ++ (tail ++ [id]) :=
+        List.append_assoc base tail [id]
+      constructor
+      · rcases hstep.1 with ⟨out, ext, hres, hout⟩
+        refine ⟨out, ext, ?_, hout⟩
+        change resolvePath (base ++ tail ++ [id]) rest = some out
+        rw [hassoc]
+        exact hres
+      · refine ⟨⟨tail, rfl⟩, ?_⟩
+        change confinedSteps base (base ++ tail ++ [id]) rest
+        rw [hassoc]
+        exact hstep.2
+    | dot =>
+      unfold dirCapAccept PathSeg.isSafeName at hacc
+      cases hacc
+    | parent =>
+      unfold dirCapAccept PathSeg.isSafeName at hacc
+      cases hacc
+    | absRoot =>
+      unfold dirCapAccept PathSeg.isSafeName at hacc
+      cases hacc
+    | symlink target =>
+      unfold dirCapAccept PathSeg.isSafeName at hacc
+      cases hacc
+
+theorem dir_cap_rejects_unsafe
+    (segs : List PathSeg) (s : PathSeg)
+    (hmem : s ∈ segs) (hbad : s.isSafeName = false) :
+    dirCapAccept segs = false := by
+  induction segs with
+  | nil => cases hmem
+  | cons x rest ih =>
+    unfold dirCapAccept
+    cases hmem with
+    | head =>
+      rw [hbad]
+      rfl
+    | tail _ htl =>
+      rw [ih htl]
+      cases x.isSafeName <;> rfl
+
+theorem dir_cap_path_confinement
+    (base : List Nat) (segs : List PathSeg) :
+    (dirCapAccept segs = true →
+      (∃ out ext, resolvePath base segs = some out ∧
+        out = base ++ ext ∧ base.length ≤ out.length) ∧
+      confinedSteps base base segs) ∧
+    (∀ s, s ∈ segs →
+      (s = .parent ∨ s = .absRoot ∨ (∃ tgt, s = .symlink tgt)) →
+      dirCapAccept segs = false) := by
+  constructor
+  · intro hacc
+    have hw := dir_cap_accept_walk_confined base [] segs hacc
+    rw [List.append_nil] at hw
+    rcases hw.1 with ⟨out, ext, hres, hout⟩
+    refine ⟨⟨out, ext, hres, hout, ?_⟩, hw.2⟩
+    rw [hout, List.length_append]
+    exact Nat.le_add_right base.length ext.length
+  · intro s hmem hkind
+    have hbad : s.isSafeName = false := by
+      rcases hkind with rfl | rfl | ⟨tgt, rfl⟩ <;> rfl
+    exact dir_cap_rejects_unsafe segs s hmem hbad
+
 end RainCore

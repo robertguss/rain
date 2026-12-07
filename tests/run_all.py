@@ -199,6 +199,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/v05b_float_derive.rain", ["3.1415926535897931"]),
         ("examples/v05c_io_std.rain", ["29", "13", "47"]),
         ("examples/v06a_closures.rain", ["319"]),
+        ("examples/v06b_os_caps.rain", ["183"]),
         ("examples/workloads/telemetry_node.rain", ["2225"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
@@ -5224,6 +5225,279 @@ def check_v06a_closures(cache_dir: pathlib.Path) -> None:
     )
 
 
+def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    tr = run_cmd(
+        [sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v06b_os_caps.rain"],
+        env=env,
+    )
+    if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+        raise AssertionError(f"v06b inline test failed: {tr.stdout}\n{tr.stderr}")
+
+    sr = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--seeds",
+            "50",
+            "--jobs",
+            "4",
+            "--faults",
+            "net,files,clock,oom,sched",
+            "--rate",
+            "15",
+            "--sanitize",
+            "examples/v06b_os_caps.rain",
+        ],
+        env=env,
+    )
+    if sr.returncode != 0 or "50/50 seeds passed" not in sr.stdout:
+        raise AssertionError(f"v06b 50-seed VOPR failed: {sr.stdout}\n{sr.stderr}")
+
+    with tempfile.TemporaryDirectory(prefix="rain-v06b-test-") as td_s:
+        td = pathlib.Path(td_s)
+        jail = td / "jail"
+        jail.mkdir()
+        outside = td / "secret.txt"
+        outside.write_text("TOP_SECRET")
+        sub = jail / "sub"
+        sub.mkdir()
+        (jail / "ok.txt").write_text("allowed")
+        os.symlink(str(outside), str(jail / "evil_file"))
+        os.symlink(str(td), str(jail / "evil_dir"))
+        sym_prog = td / "symlink_test.rain"
+        sym_prog.write_text(
+            "module SymTest\n"
+            "fn main() -> Int {\n"
+            "    var score = 0\n"
+            "    handle Files with OsFiles {\n"
+            f'        match dir_open("{jail}") {{\n'
+            "            ok(d0) => {\n"
+            "                with var d = d0 {\n"
+            '                    match dir_open_file(read d, "evil_file", 0) {\n'
+            "                        ok(f) => { file_close(take f) }\n"
+            "                        err(e) => { if e == 3 { score = score +% 10 } }\n"
+            "                    }\n"
+            '                    match dir_stat(read d, "evil_file") {\n'
+            "                        ok(_) => {}\n"
+            "                        err(e) => { if e == 3 { score = score +% 10 } }\n"
+            "                    }\n"
+            '                    match dir_open_file(read d, "evil_dir/secret.txt", 0) {\n'
+            "                        ok(f) => { file_close(take f) }\n"
+            "                        err(e) => { if e == 3 { score = score +% 10 } }\n"
+            "                    }\n"
+            '                    match dir_open_file(read d, "ok.txt", 0) {\n'
+            "                        ok(f) => { file_close(take f)\n score = score +% 1 }\n"
+            "                        err(_) => {}\n"
+            "                    }\n"
+            "                } close dir_close(take d)\n"
+            "            }\n"
+            "            err(_) => {}\n"
+            "        }\n"
+            "    }\n"
+            "    print_int(score)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        sym_r = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(sym_prog)], env=env)
+        if sym_r.returncode != 0 or sym_r.stdout.strip() != "31":
+            raise AssertionError(
+                f"v06b symlink CWE-22 escape check failed: rc={sym_r.returncode} "
+                f"out={sym_r.stdout} err={sym_r.stderr}"
+            )
+
+        det_prog = td / "det_vopr.rain"
+        det_prog.write_text(
+            "module DetVopr\n"
+            "fn main() -> Int {\n"
+            "    handle Entropy with OsEntropy {\n"
+            "        handle Clock with OsClock {\n"
+            "            let a = entropy_u64()\n"
+            "            clock_sleep_ms(25)\n"
+            "            let b = entropy_u64()\n"
+            "            let t = clock_wall_ms()\n"
+            "            print_int(a ^ b ^ t)\n"
+            "        }\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        dr1 = run_cmd(
+            [sys.executable, str(RAIN_CLI), "sim", "--mode", "run", "--seed", "777", str(det_prog)],
+            env=env,
+        )
+        dr2 = run_cmd(
+            [sys.executable, str(RAIN_CLI), "sim", "--mode", "run", "--seed", "777", str(det_prog)],
+            env=env,
+        )
+        if dr1.returncode != 0 or dr2.returncode != 0 or dr1.stdout != dr2.stdout:
+            raise AssertionError(
+                f"v06b VOPR determinism mismatch: r1={dr1.stdout!r} r2={dr2.stdout!r}"
+            )
+
+        ev_prog = td / "iouring_net.rain"
+        ev_sock = td / "ev.sock"
+        ev_prog.write_text(
+            "module EvNet\n"
+            "fn main() -> Int {\n"
+            "    var ok_cnt = 0\n"
+            "    handle Net with IoUring {\n"
+            "        match udp_bind_addr(\"127.0.0.1\", 0) {\n"
+            "            ok(u0) => {\n"
+            "                with var u = u0 {\n"
+            "                    let p = udp_local_port(read u)\n"
+            "                    match buf_new(16) {\n"
+            "                        ok(b0) => {\n"
+            "                            with var b = b0 {\n"
+            "                                _ = buf_append_bytes(inout b, \"ev\")\n"
+            "                                _ = udp_send_to_addr(read u, \"127.0.0.1\", p, read b)\n"
+            "                                buf_clear(inout b)\n"
+            "                                match udp_recv_from_buf(read u, inout b, 16) {\n"
+            "                                    ok(pk) => { if pk.len == 2 { ok_cnt = ok_cnt +% 1 } }\n"
+            "                                    err(_) => {}\n"
+            "                                }\n"
+            "                            } close buf_free(take b)\n"
+            "                        }\n"
+            "                        err(_) => {}\n"
+            "                    }\n"
+            "                } close udp_close(take u)\n"
+            "            }\n"
+            "            err(_) => {}\n"
+            "        }\n"
+            f'        match unix_listen("{ev_sock}") {{\n'
+            "            ok(ul0) => {\n"
+            "                with var ul = ul0 {\n"
+            "                    ok_cnt = ok_cnt +% 1\n"
+            "                } close unix_close_listener(take ul)\n"
+            "            }\n"
+            "            err(_) => {}\n"
+            "        }\n"
+            "    }\n"
+            "    print_int(ok_cnt)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        ev_r = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(ev_prog)], env=env)
+        if ev_r.returncode != 0 or ev_r.stdout.strip() != "2":
+            raise AssertionError(f"v06b IoUring net test failed: {ev_r.stdout} {ev_r.stderr}")
+
+        neg_cases = [
+            (
+                "r501_entropy_missing",
+                "R501",
+                "module BadEnt\nfn main() -> Int { let _ = entropy_u64()\n return 0 }\n",
+            ),
+            (
+                "r501_process_missing",
+                "R501",
+                "module BadProc\nfn main() -> Int {\n"
+                "    with var a = list_new(Bytes, 1) {\n"
+                "    } close list_free(take a)\n"
+                "    return 0\n}\n",
+            ),
+            (
+                "r501_dir_missing",
+                "R501",
+                "module BadDir\nfn main() -> Int { _ = dir_create(\"/tmp/x\")\n return 0 }\n",
+            ),
+            (
+                "r501_unix_missing",
+                "R501",
+                "module BadUx\nfn main() -> Int { _ = dns_resolve(\"localhost\")\n return 0 }\n",
+            ),
+            (
+                "r501_bad_entropy_handler",
+                "R501",
+                "module BadEntH\nfn main() -> Int { handle Entropy with Blocking { return 0 } }\n",
+            ),
+            (
+                "r501_bad_proc_handler",
+                "R501",
+                "module BadProcH\nfn main() -> Int { handle Process with OsFiles { return 0 } }\n",
+            ),
+            (
+                "r201_dir_leak",
+                "R201",
+                "module LeakDir\nfn f() -> Result(Int, Int) with Files {\n"
+                "    let d = try dir_open(\"/tmp\")\n"
+                "    return ok(0)\n}\n"
+                "fn main() -> Int { return 0 }\n",
+            ),
+            (
+                "r201_unix_listener_leak",
+                "R201",
+                "module LeakUl\nfn f() -> Result(Int, Int) with Net {\n"
+                "    let u = try unix_listen(\"/tmp/leak.sock\")\n"
+                "    return ok(0)\n}\n"
+                "fn main() -> Int { return 0 }\n",
+            ),
+            (
+                "r201_unix_stream_leak",
+                "R201",
+                "module LeakUs\nfn f() -> Result(Int, Int) with Net {\n"
+                "    let u = try unix_connect(\"/tmp/leak.sock\")\n"
+                "    return ok(0)\n}\n"
+                "fn main() -> Int { return 0 }\n",
+            ),
+            (
+                "r606_sleep_in_when",
+                "R606",
+                "module BadSleepWhen\nfn main() -> Int {\n"
+                "    let c = cown_new(0)\n"
+                "    handle Clock with OsClock {\n"
+                "        when (c) { clock_sleep_ms(1) }\n"
+                "    }\n"
+                "    return 0\n}\n",
+            ),
+            (
+                "r606_dir_in_when",
+                "R606",
+                "module BadDirWhen\nfn main() -> Int {\n"
+                "    let c = cown_new(0)\n"
+                "    handle Files with OsFiles {\n"
+                "        when (c) { _ = dir_create(\"/tmp/z\") }\n"
+                "    }\n"
+                "    return 0\n}\n",
+            ),
+        ]
+        neg_cases[0] = (
+            "r501_entropy_missing",
+            "R501",
+            "module BadEnt\nfn main() -> Int { _ = entropy_u64()\n return 0 }\n",
+        )
+        neg_cases[1] = (
+            "r501_process_missing",
+            "R501",
+            "module BadProc\nfn f() -> Result(Int, Int) {\n"
+            "    with var a = try list_new(Bytes, 2) {\n"
+            "        with var o = try buf_new(8) {\n"
+            "            with var e = try buf_new(8) {\n"
+            "                _ = proc_run(\"echo\", read a, inout o, inout e)\n"
+            "            } close buf_free(take e)\n"
+            "        } close buf_free(take o)\n"
+            "    } close list_free(take a)\n"
+            "    return ok(0)\n}\n"
+            "fn main() -> Int { return 0 }\n",
+        )
+        for name, want_code, src in neg_cases:
+            p = td / f"{name}.rain"
+            p.write_text(src)
+            cr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            if cr.returncode == 0:
+                raise AssertionError(f"v06b negative {name} unexpectedly succeeded")
+            payload = json.loads(cr.stdout)
+            codes = [d.get("code") for d in payload.get("diagnostics", [])]
+            if want_code not in codes:
+                raise AssertionError(
+                    f"v06b negative {name}: expected {want_code}, got {codes}: {payload}"
+                )
+    print(
+        f"PASS [v0.6b OS Capabilities & CWE-22 Dir] examples/v06b_os_caps.rain + 50-seed VOPR "
+        f"+ symlink O_NOFOLLOW + IoUring + determinism + {len(neg_cases)} negative gates"
+    )
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -5263,6 +5537,7 @@ def main() -> int:
         check_v05c_io_std_and_dwarf(cache_dir)
         check_v05d_telemetry_vopr_hammer(cache_dir)
         check_v06a_closures(cache_dir)
+        check_v06b_os_caps(cache_dir)
         for suite in ("loops", "emitter", "traits", "io", "library", "tooling"):
             result = run_cmd([sys.executable, "-B", f"tests/pr4_{suite}.py"],
                              env={"RAIN_CACHE_DIR": str(cache_dir)})

@@ -13,6 +13,10 @@ TypeRef TY_TCP_STREAM = {"TcpStream", NULL, NULL, {NULL}, 0u, NULL};
 TypeRef TY_FILE = {"File", NULL, NULL, {NULL}, 0u, NULL};
 TypeRef TY_UDP_SOCKET = {"UdpSocket", NULL, NULL, {NULL}, 0u, NULL};
 TypeRef TY_UDP_PACKET = {"UdpPacket", NULL, NULL, {NULL}, 0u, NULL};
+TypeRef TY_DIR = {"Dir", NULL, NULL, {NULL}, 0u, NULL};
+TypeRef TY_UNIX_LISTENER = {"UnixListener", NULL, NULL, {NULL}, 0u, NULL};
+TypeRef TY_UNIX_STREAM = {"UnixStream", NULL, NULL, {NULL}, 0u, NULL};
+TypeRef TY_FILE_STAT = {"FileStat", NULL, NULL, {NULL}, 0u, NULL};
 TypeRef TY_RES_INT = {"Result", &TY_INT, &TY_INT, {NULL}, 0u, NULL};
 TypeRef TY_RES_UNIT = {"Result", &TY_UNIT, &TY_INT, {NULL}, 0u, NULL};
 
@@ -497,6 +501,17 @@ static TypeRef *check_expr_field(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty
         }
         diag_add(ck->dl, "R305", e->line, e->col,
                  "UdpPacket only has fields 'port' and 'len'", "use pkt.port or pkt.len");
+        return &TY_INT;
+    }
+    if (strcmp(base_ty->name, "FileStat") == 0) {
+        if (strcmp(e->u.field.field_name, "size") == 0 ||
+            strcmp(e->u.field.field_name, "mtime_ms") == 0) {
+            return &TY_INT;
+        }
+        if (strcmp(e->u.field.field_name, "is_dir") == 0) { return &TY_BOOL; }
+        diag_add(ck->dl, "R305", e->line, e->col,
+                 "FileStat only has fields 'size', 'is_dir', and 'mtime_ms'",
+                 "use st.size, st.is_dir, or st.mtime_ms");
         return &TY_INT;
     }
     bool is_wv = strcmp(base_ty->name, "WireView") == 0 && base_ty->arg0 != NULL;
@@ -1028,7 +1043,8 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
             strcmp(c, "arena_push") == 0 || strcmp(c, "arena_set") == 0 ||
             strcmp(c, "arena_remove") == 0 || strcmp(c, "pool_push") == 0 ||
             strcmp(c, "pool_set") == 0 || strcmp(c, "pool_remove") == 0 ||
-            strcmp(c, "wire_append") == 0) {
+            strcmp(c, "wire_append") == 0 || strcmp(c, "entropy_fill") == 0 ||
+            strcmp(c, "stdio_read_line") == 0) {
             return MODE_INOUT;
         }
         if (strcmp(c, "map_free") == 0 || strcmp(c, "set_free") == 0 ||
@@ -1037,6 +1053,8 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
             strcmp(c, "freeze") == 0 || strcmp(c, "frozen_free") == 0 ||
             strcmp(c, "tcp_close_listener") == 0 || strcmp(c, "tcp_close_stream") == 0 ||
             strcmp(c, "file_close") == 0 || strcmp(c, "udp_close") == 0 ||
+            strcmp(c, "dir_close") == 0 || strcmp(c, "unix_close_listener") == 0 ||
+            strcmp(c, "unix_close_stream") == 0 ||
             strcmp(c, "cown_new") == 0 || strcmp(c, "unwrap_or") == 0 ||
             strcmp(c, "unwrap_err_or") == 0) {
             return MODE_TAKE;
@@ -1045,7 +1063,7 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
     }
     if (idx == 1u) {
         if (strcmp(c, "tcp_recv_buf") == 0 || strcmp(c, "file_read_chunk") == 0 ||
-            strcmp(c, "udp_recv_from_buf") == 0) {
+            strcmp(c, "udp_recv_from_buf") == 0 || strcmp(c, "unix_recv_buf") == 0) {
             return MODE_INOUT;
         }
         if (strcmp(c, "list_push") == 0 || strcmp(c, "arena_push") == 0 ||
@@ -1055,6 +1073,7 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
         }
         return MODE_READ;
     }
+    if ((idx == 2u || idx == 3u) && strcmp(c, "proc_run") == 0) { return MODE_INOUT; }
     if (idx == 2u && (strcmp(c, "list_set") == 0 || strcmp(c, "arena_set") == 0 ||
                       strcmp(c, "pool_set") == 0)) {
         return MODE_TAKE;
@@ -1944,11 +1963,14 @@ bool match_builtin_with_closer(const char *close_mod, const char *close_fn, cons
     if (strcmp(close_fn, "buf_free") == 0 && strcmp(t->name, "ByteBuf") == 0) { return true; }
     if ((strcmp(close_fn, "tcp_close_listener") == 0 && strcmp(t->name, "TcpListener") == 0) ||
         (strcmp(close_fn, "tcp_close_stream") == 0 && strcmp(t->name, "TcpStream") == 0) ||
-        (strcmp(close_fn, "udp_close") == 0 && strcmp(t->name, "UdpSocket") == 0)) {
+        (strcmp(close_fn, "udp_close") == 0 && strcmp(t->name, "UdpSocket") == 0) ||
+        (strcmp(close_fn, "unix_close_listener") == 0 && strcmp(t->name, "UnixListener") == 0) ||
+        (strcmp(close_fn, "unix_close_stream") == 0 && strcmp(t->name, "UnixStream") == 0)) {
         if ((effs & EFF_NET) == 0u) { *out_missing_eff = EFF_NET; }
         return true;
     }
-    if (strcmp(close_fn, "file_close") == 0 && strcmp(t->name, "File") == 0) {
+    if ((strcmp(close_fn, "file_close") == 0 && strcmp(t->name, "File") == 0) ||
+        (strcmp(close_fn, "dir_close") == 0 && strcmp(t->name, "Dir") == 0)) {
         if ((effs & EFF_FILES) == 0u) { *out_missing_eff = EFF_FILES; }
         return true;
     }
@@ -2003,7 +2025,10 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                (strcmp(st->u.with_st.close_fn, "tcp_close_listener") == 0 ||
                 strcmp(st->u.with_st.close_fn, "tcp_close_stream") == 0 ||
                 strcmp(st->u.with_st.close_fn, "udp_close") == 0 ||
-                strcmp(st->u.with_st.close_fn, "file_close") == 0)) {
+                strcmp(st->u.with_st.close_fn, "file_close") == 0 ||
+                strcmp(st->u.with_st.close_fn, "dir_close") == 0 ||
+                strcmp(st->u.with_st.close_fn, "unix_close_listener") == 0 ||
+                strcmp(st->u.with_st.close_fn, "unix_close_stream") == 0)) {
         diag_add(ck->dl, "R606", st->line, st->col, "cannot close I/O handle inside 'when'",
                  "manage socket/file handles outside 'when' blocks");
     } else if (!is_builtin_close) {
@@ -2395,6 +2420,12 @@ static bool valid_effect_handler(uint32_t bit, const char *h) {
     if (bit == EFF_CLOCK) { return strcmp(h, "MockClock") == 0 || strcmp(h, "OsClock") == 0; }
     if (bit == EFF_ENV) { return strcmp(h, "MockEnv") == 0 || strcmp(h, "OsEnv") == 0; }
     if (bit == EFF_STDIO) { return strcmp(h, "MockStdio") == 0 || strcmp(h, "OsStdio") == 0; }
+    if (bit == EFF_ENTROPY) {
+        return strcmp(h, "MockEntropy") == 0 || strcmp(h, "OsEntropy") == 0;
+    }
+    if (bit == EFF_PROCESS) {
+        return strcmp(h, "MockProcess") == 0 || strcmp(h, "OsProcess") == 0;
+    }
     if (bit == EFF_ALLOC) {
         return strcmp(h, "SysAlloc") == 0 || strcmp(h, "HeapAlloc") == 0 ||
                strcmp(h, "MockAlloc") == 0;
@@ -2703,7 +2734,10 @@ void check_map_set_key_sync(Checker *ck, const TypeRef *kt, uint32_t line, uint3
 
 static bool is_sync_builtin_name(const char *c) {
     return strcmp(c, "cown_read") == 0 || strncmp(c, "tcp_", 4u) == 0 ||
-           strncmp(c, "udp_", 4u) == 0 ||
+           strncmp(c, "udp_", 4u) == 0 || strncmp(c, "unix_", 5u) == 0 ||
+           strncmp(c, "dir_", 4u) == 0 || strcmp(c, "dns_resolve") == 0 ||
+           strcmp(c, "proc_run") == 0 || strcmp(c, "clock_sleep_ms") == 0 ||
+           strcmp(c, "stdio_read_line") == 0 ||
            strncmp(c, "net_", 4u) == 0 || strncmp(c, "file_", 5u) == 0 ||
            strcmp(c, "sim_yield") == 0 || strcmp(c, "sim_net_partition") == 0 ||
            strcmp(c, "sim_net_heal") == 0 || strcmp(c, "sim_crash_recover") == 0;
@@ -2950,7 +2984,7 @@ static bool update_sync_fn(const Program *prog, FnDef *fn) {
 
 void compute_sync_callgraph(Program *prog) {
     assert(prog != NULL);
-    uint32_t blocking = EFF_NET | EFF_FILES | EFF_FFI;
+    uint32_t blocking = EFF_NET | EFF_FILES | EFF_FFI | EFF_PROCESS;
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         bool has_blk = ((prog->fns[i].effects & blocking) != 0u);
         if (prog->fns[i].is_extern) {
@@ -3053,7 +3087,9 @@ static void check_decl_named_type_wf(Checker *ck, const TypeRef *ty, uint32_t ac
                    strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Bytes") == 0 ||
                    strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
                    strcmp(ty->name, "TcpStream") == 0 || strcmp(ty->name, "File") == 0 ||
-                   strcmp(ty->name, "UdpSocket") == 0 || strcmp(ty->name, "UdpPacket") == 0;
+                   strcmp(ty->name, "UdpSocket") == 0 || strcmp(ty->name, "UdpPacket") == 0 ||
+                   strcmp(ty->name, "Dir") == 0 || strcmp(ty->name, "UnixListener") == 0 ||
+                   strcmp(ty->name, "UnixStream") == 0 || strcmp(ty->name, "FileStat") == 0;
     const StructDef *sd = find_struct_def(ck->prog, ty->name);
     const EnumDef *ed = find_enum_def(ck->prog, ty->name);
     if (!is_prim && sd == NULL && ed == NULL) {

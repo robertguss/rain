@@ -5,9 +5,9 @@ static void emit_cap_context_hdr(FILE *o) {
     fprintf(o, "\nenum { RAIN_CAP_NONE = 0, RAIN_CAP_OS = 1, RAIN_CAP_EVENT = 2, "
                "RAIN_CAP_MOCK = 3 };\n");
     fprintf(o, "typedef struct { int net_h; int files_h; int clock_h; int env_h; "
-               "int stdio_h; } Rain_CapCtx;\n");
+               "int stdio_h; int entropy_h; int process_h; } Rain_CapCtx;\n");
     fprintf(o, "__attribute__((weak)) _Thread_local Rain_CapCtx g_rain_caps = "
-               "{ 0, 0, 0, 0, 0 };\n");
+               "{ 0, 0, 0, 0, 0, 0, 0 };\n");
     fprintf(o, "static void rain_cu_cap(void *p) { g_rain_caps = *(Rain_CapCtx *)p; }\n");
     fprintf(o, "static inline int64_t rain_net_handler_kind(void) {\n");
     fprintf(o, "    return (int64_t)g_rain_caps.net_h;\n}\n");

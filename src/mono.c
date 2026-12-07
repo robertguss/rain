@@ -868,6 +868,62 @@ static TypeRef *infer_wire_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *a
     return NULL;
 }
 
+static TypeRef *infer_v06_mono(MonoCtx *ctx, const char *c, TypeRef *t_int) {
+    if (strcmp(c, "tcp_listen_addr") == 0) {
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, "TcpListener", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "tcp_connect") == 0) {
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, "TcpStream", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "udp_bind_addr") == 0) {
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, "UdpSocket", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "unix_listen") == 0) {
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, "UnixListener", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "unix_accept") == 0 || strcmp(c, "unix_connect") == 0) {
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, "UnixStream", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "dir_open") == 0) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Dir", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "dir_open_file") == 0) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "File", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "file_stat") == 0 || strcmp(c, "dir_stat") == 0) {
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, "FileStat", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "dns_resolve") == 0 || strcmp(c, "dir_list") == 0 ||
+        strcmp(c, "dir_list_dir") == 0) {
+        TypeRef *lb = type_make(ctx->arena, "List",
+                                type_make(ctx->arena, "Bytes", NULL, NULL), NULL);
+        return type_make(ctx->arena, "Result", lb, t_int);
+    }
+    if (strcmp(c, "udp_send_to_addr") == 0 || strcmp(c, "unix_send_buf") == 0 ||
+        strcmp(c, "unix_recv_buf") == 0 || strcmp(c, "entropy_fill") == 0 ||
+        strcmp(c, "proc_run") == 0 || strcmp(c, "stdio_read_line") == 0) {
+        return type_make(ctx->arena, "Result", t_int, t_int);
+    }
+    if (strcmp(c, "unix_set_timeout") == 0 || strcmp(c, "dir_create") == 0 ||
+        strcmp(c, "dir_remove") == 0 || strcmp(c, "dir_create_sub") == 0) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "entropy_u64") == 0 || strcmp(c, "clock_wall_ms") == 0) { return t_int; }
+    if (strcmp(c, "dir_close") == 0 || strcmp(c, "unix_close_listener") == 0 ||
+        strcmp(c, "unix_close_stream") == 0 || strcmp(c, "sim_dns_register") == 0 ||
+        strcmp(c, "entropy_mock_seed") == 0 || strcmp(c, "proc_mock_register") == 0 ||
+        strcmp(c, "clock_sleep_ms") == 0 || strcmp(c, "stdio_mock_push_input") == 0) {
+        return type_make(ctx->arena, "Unit", NULL, NULL);
+    }
+    return NULL;
+}
+
 static TypeRef *infer_io_handle_mono(MonoCtx *ctx, const char *c, TypeRef *t_int) {
     if (strcmp(c, "tcp_listen") == 0) {
         return type_make(ctx->arena, "Result",
@@ -901,7 +957,7 @@ static TypeRef *infer_io_handle_mono(MonoCtx *ctx, const char *c, TypeRef *t_int
         return type_make(ctx->arena, "Result",
                          type_make(ctx->arena, "UdpPacket", NULL, NULL), t_int);
     }
-    return NULL;
+    return infer_v06_mono(ctx, c, t_int);
 }
 
 static TypeRef *infer_sys_or_math_mono(MonoCtx *ctx, const char *c, TypeRef *t_int) {
@@ -1337,6 +1393,15 @@ static TypeRef *rewrite_field_or_idx(MonoCtx *ctx, Expr *e, MonoEnv *menv, uint3
             (strcmp(e->u.field.field_name, "port") == 0 ||
              strcmp(e->u.field.field_name, "len") == 0)) {
             return type_make(ctx->arena, "Int", NULL, NULL);
+        }
+        if (strcmp(bt->name, "FileStat") == 0) {
+            if (strcmp(e->u.field.field_name, "is_dir") == 0) {
+                return type_make(ctx->arena, "Bool", NULL, NULL);
+            }
+            if (strcmp(e->u.field.field_name, "size") == 0 ||
+                strcmp(e->u.field.field_name, "mtime_ms") == 0) {
+                return type_make(ctx->arena, "Int", NULL, NULL);
+            }
         }
         bool is_wv = strcmp(bt->name, "WireView") == 0 && bt->arg0 != NULL;
         const StructDef *sd = find_struct_def(ctx->prog, is_wv ? bt->arg0->name : bt->name);

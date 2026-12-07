@@ -966,5 +966,5 @@ bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         *out_type = check_tcp_and_args(ck, e, env, ret_ty, effs);
         return true;
     }
-    return false;
+    return check_v06_builtin_call(ck, e, env, ret_ty, effs, out_type);
 }

@@ -114,6 +114,10 @@ extern TypeRef TY_TCP_STREAM;
 extern TypeRef TY_FILE;
 extern TypeRef TY_UDP_SOCKET;
 extern TypeRef TY_UDP_PACKET;
+extern TypeRef TY_DIR;
+extern TypeRef TY_UNIX_LISTENER;
+extern TypeRef TY_UNIX_STREAM;
+extern TypeRef TY_FILE_STAT;
 extern TypeRef TY_RES_INT;
 extern TypeRef TY_RES_UNIT;
 
@@ -155,6 +159,8 @@ bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,
 bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                         uint32_t effs, TypeRef **out_type);
 bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                            uint32_t effs, TypeRef **out_type);
+bool check_v06_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                             uint32_t effs, TypeRef **out_type);
 void check_consts(Checker *ck);
 TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs);

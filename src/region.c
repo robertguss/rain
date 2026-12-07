@@ -71,6 +71,8 @@ uint32_t effect_bit_by_name(const char *name) {
     if (strcmp(name, "Env") == 0) { return EFF_ENV; }
     if (strcmp(name, "Stdio") == 0) { return EFF_STDIO; }
     if (strcmp(name, "Ffi") == 0) { return EFF_FFI; }
+    if (strcmp(name, "Entropy") == 0) { return EFF_ENTROPY; }
+    if (strcmp(name, "Process") == 0) { return EFF_PROCESS; }
     return 0u;
 }
 
@@ -232,7 +234,8 @@ bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
         strcmp(ty->name, "Map") == 0 || strcmp(ty->name, "Set") == 0 ||
         strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
         strcmp(ty->name, "TcpStream") == 0 || strcmp(ty->name, "File") == 0 ||
-        strcmp(ty->name, "UdpSocket") == 0) {
+        strcmp(ty->name, "UdpSocket") == 0 || strcmp(ty->name, "Dir") == 0 ||
+        strcmp(ty->name, "UnixListener") == 0 || strcmp(ty->name, "UnixStream") == 0) {
         return true;
     }
     if (strcmp(ty->name, "Result") == 0) {
@@ -270,7 +273,8 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
         strcmp(ty->name, "WireView") == 0 || is_storage_width_type(ty) ||
         strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
-        strcmp(ty->name, "Cown") == 0 || strcmp(ty->name, "UdpPacket") == 0) {
+        strcmp(ty->name, "Cown") == 0 || strcmp(ty->name, "UdpPacket") == 0 ||
+        strcmp(ty->name, "FileStat") == 0) {
         return true;
     }
     if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Arena") == 0 ||
@@ -278,7 +282,9 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
         strcmp(ty->name, "List") == 0 || strcmp(ty->name, "Map") == 0 ||
         strcmp(ty->name, "Set") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
         strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0 ||
-        strcmp(ty->name, "File") == 0 || strcmp(ty->name, "UdpSocket") == 0) {
+        strcmp(ty->name, "File") == 0 || strcmp(ty->name, "UdpSocket") == 0 ||
+        strcmp(ty->name, "Dir") == 0 || strcmp(ty->name, "UnixListener") == 0 ||
+        strcmp(ty->name, "UnixStream") == 0) {
         return false;
     }
     if (strcmp(ty->name, "Result") == 0) {
@@ -326,7 +332,9 @@ bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth) {
         strcmp(ty->name, "Set") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
         strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0 ||
         strcmp(ty->name, "File") == 0 || strcmp(ty->name, "UdpSocket") == 0 ||
-        strcmp(ty->name, "UdpPacket") == 0) {
+        strcmp(ty->name, "UdpPacket") == 0 || strcmp(ty->name, "Dir") == 0 ||
+        strcmp(ty->name, "UnixListener") == 0 || strcmp(ty->name, "UnixStream") == 0 ||
+        strcmp(ty->name, "FileStat") == 0) {
         return false;
     }
     if (strcmp(ty->name, "Result") == 0) {

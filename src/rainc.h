@@ -674,7 +674,9 @@ enum {
     EFF_CLOCK = 1u << 4,
     EFF_ENV = 1u << 5,
     EFF_STDIO = 1u << 6,
-    EFF_FFI = 1u << 7
+    EFF_FFI = 1u << 7,
+    EFF_ENTROPY = 1u << 8,
+    EFF_PROCESS = 1u << 9
 };
 
 typedef struct {
@@ -893,6 +895,7 @@ void emit_sim_core_runtime(FILE *out);
 void emit_sim_io_runtime(FILE *out);
 void emit_cap_runtime(FILE *out);
 void emit_sys_runtime(FILE *out);
+void emit_v06_runtime(FILE *out);
 void emit_list_ops_for(FILE *out, const Program *prog, const char *tn, const TypeRef *elem_ty);
 void emit_map_seed_runtime(FILE *out);
 void emit_all_map_set_ops(FILE *out, const Program *prog, const MapSetTable *mst);

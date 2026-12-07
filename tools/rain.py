@@ -24,6 +24,7 @@ SRC_FILES = [
     REPO_ROOT / "src" / "mono.c",
     REPO_ROOT / "src" / "builtins.c",
     REPO_ROOT / "src" / "builtins_sys.c",
+    REPO_ROOT / "src" / "builtins_v06.c",
     REPO_ROOT / "src" / "interval.c",
     REPO_ROOT / "src" / "check_v02.c",
     REPO_ROOT / "src" / "closure.c",
@@ -33,6 +34,7 @@ SRC_FILES = [
     REPO_ROOT / "src" / "emit_sim.c",
     REPO_ROOT / "src" / "emit_cap.c",
     REPO_ROOT / "src" / "emit_sys.c",
+    REPO_ROOT / "src" / "emit_v06.c",
     REPO_ROOT / "src" / "emit_c.c",
     REPO_ROOT / "src" / "main.c",
 ]

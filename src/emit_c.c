@@ -697,8 +697,32 @@ static bool emit_call_list(Emitter *em, const Expr *e, const char *ct, const cha
     return false;
 }
 
+static bool builtin_v06_arg_needs_ptr(const char *c, uint32_t idx) {
+    if (strcmp(c, "proc_run") == 0) { return idx <= 3u; }
+    if (strcmp(c, "proc_mock_register") == 0) { return idx == 0u || idx == 2u || idx == 3u; }
+    if (strcmp(c, "udp_send_to_addr") == 0) { return idx == 0u || idx == 1u || idx == 3u; }
+    if (strcmp(c, "sim_dns_register") == 0 || strcmp(c, "unix_send_buf") == 0 ||
+        strcmp(c, "unix_recv_buf") == 0 || strcmp(c, "dir_open_file") == 0 ||
+        strcmp(c, "dir_stat") == 0 || strcmp(c, "dir_list_dir") == 0 ||
+        strcmp(c, "dir_create_sub") == 0) {
+        return idx == 0u || idx == 1u;
+    }
+    if (idx != 0u) { return false; }
+    return strcmp(c, "tcp_listen_addr") == 0 || strcmp(c, "tcp_connect") == 0 ||
+           strcmp(c, "udp_bind_addr") == 0 || strcmp(c, "dns_resolve") == 0 ||
+           strcmp(c, "unix_listen") == 0 || strcmp(c, "unix_accept") == 0 ||
+           strcmp(c, "unix_connect") == 0 || strcmp(c, "unix_set_timeout") == 0 ||
+           strcmp(c, "dir_create") == 0 || strcmp(c, "dir_remove") == 0 ||
+           strcmp(c, "dir_list") == 0 || strcmp(c, "file_stat") == 0 ||
+           strcmp(c, "dir_open") == 0 || strcmp(c, "entropy_fill") == 0 ||
+           strcmp(c, "stdio_read_line") == 0 || strcmp(c, "stdio_mock_push_input") == 0;
+}
+
 static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
     if (strncmp(callee, "__trait_", 8) == 0) {
+        return true;
+    }
+    if (builtin_v06_arg_needs_ptr(callee, index)) {
         return true;
     }
     if (strcmp(callee, "udp_send_to") == 0) {
@@ -1494,6 +1518,12 @@ static void emit_stmt_handle(Emitter *em, const Stmt *st) {
     } else if (strcmp(eff, "Stdio") == 0) {
         field = "stdio_h";
         if (strcmp(hnd, "OsStdio") == 0) { tag = "RAIN_CAP_OS"; }
+    } else if (strcmp(eff, "Entropy") == 0) {
+        field = "entropy_h";
+        if (strcmp(hnd, "OsEntropy") == 0) { tag = "RAIN_CAP_OS"; }
+    } else if (strcmp(eff, "Process") == 0) {
+        field = "process_h";
+        if (strcmp(hnd, "OsProcess") == 0) { tag = "RAIN_CAP_OS"; }
     }
     if (field != NULL) {
         assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
@@ -1541,7 +1571,8 @@ static void resolve_closer_sym(const Program *prog, const char *cmod, const char
         }
         if (strcmp(cfn, "buf_free") == 0 || strcmp(cfn, "tcp_close_listener") == 0 ||
             strcmp(cfn, "tcp_close_stream") == 0 || strcmp(cfn, "file_close") == 0 ||
-            strcmp(cfn, "udp_close") == 0) {
+            strcmp(cfn, "udp_close") == 0 || strcmp(cfn, "dir_close") == 0 ||
+            strcmp(cfn, "unix_close_listener") == 0 || strcmp(cfn, "unix_close_stream") == 0) {
             snprintf(closer, 160, "rain_%s", cfn);
             return;
         }

@@ -788,14 +788,16 @@ static void emit_udp_recv_close_runtime(FILE *o) {
     fprintf(o, "    if (!rain_buf_grow(buf, (uint32_t)max_b))\n");
     fprintf(o, "        return (RainRes_UdpPacket_Int){ .is_ok = false, .err = 2 };\n");
     fprintf(o, "    for (;;) {\n");
-    fprintf(o, "        struct sockaddr_in sa; socklen_t sl = sizeof(sa);\n");
+    fprintf(o, "        struct sockaddr_storage sa; socklen_t sl = sizeof(sa);\n");
     fprintf(o, "        ssize_t n = recvfrom(u->fd, buf->data + buf->len, (size_t)max_b, 0,\n");
     fprintf(o, "                             (struct sockaddr *)&sa, &sl);\n");
     fprintf(o, "        if (n >= 0) {\n");
+    fprintf(o, "            uint16_t sp = sa.ss_family == AF_INET6\n");
+    fprintf(o, "                ? ntohs(((struct sockaddr_in6 *)&sa)->sin6_port)\n");
+    fprintf(o, "                : ntohs(((struct sockaddr_in *)&sa)->sin_port);\n");
     fprintf(o, "            buf->len += (uint32_t)n;\n");
     fprintf(o, "            return (RainRes_UdpPacket_Int){ .is_ok = true,\n");
-    fprintf(o, "                .ok = { .port = (int64_t)ntohs(sa.sin_port), "
-               ".len = (int64_t)n } };\n        }\n");
+    fprintf(o, "                .ok = { .port = (int64_t)sp, .len = (int64_t)n } };\n        }\n");
     fprintf(o, "        if (errno == EINTR) continue;\n");
     fprintf(o, "        if (errno == EAGAIN || errno == EWOULDBLOCK) {\n");
     fprintf(o, "            if (g_rain_caps.net_h == RAIN_CAP_EVENT) {\n");

@@ -1435,6 +1435,10 @@ static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
     TypeRef tf = {"File", NULL, NULL, {NULL}, 0u, NULL};
     TypeRef tus = {"UdpSocket", NULL, NULL, {NULL}, 0u, NULL};
     TypeRef tup = {"UdpPacket", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tdir = {"Dir", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tul = {"UnixListener", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tust = {"UnixStream", NULL, NULL, {NULL}, 0u, NULL};
+    TypeRef tfs = {"FileStat", NULL, NULL, {NULL}, 0u, NULL};
     TypeRef trb = {"Result", &tb, &ti, {NULL}, 0u, NULL};
     TypeRef trbb = {"Result", &tbb, &ti, {NULL}, 0u, NULL};
     TypeRef trtl = {"Result", &ttl, &ti, {NULL}, 0u, NULL};
@@ -1442,6 +1446,10 @@ static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
     TypeRef trf = {"Result", &tf, &ti, {NULL}, 0u, NULL};
     TypeRef trus = {"Result", &tus, &ti, {NULL}, 0u, NULL};
     TypeRef trup = {"Result", &tup, &ti, {NULL}, 0u, NULL};
+    TypeRef trdir = {"Result", &tdir, &ti, {NULL}, 0u, NULL};
+    TypeRef trul = {"Result", &tul, &ti, {NULL}, 0u, NULL};
+    TypeRef trust = {"Result", &tust, &ti, {NULL}, 0u, NULL};
+    TypeRef trfs = {"Result", &tfs, &ti, {NULL}, 0u, NULL};
     emit_result_typedef(tc, &trb);
     emit_result_typedef(tc, &trbb);
     emit_result_typedef(tc, &trtl);
@@ -1449,6 +1457,10 @@ static void emit_list_and_sys_results(FILE *o, TypeCollector *tc) {
     emit_result_typedef(tc, &trf);
     emit_result_typedef(tc, &trus);
     emit_result_typedef(tc, &trup);
+    emit_result_typedef(tc, &trdir);
+    emit_result_typedef(tc, &trul);
+    emit_result_typedef(tc, &trust);
+    emit_result_typedef(tc, &trfs);
     for (uint32_t i = 0u; i < tc->list_count; i++) {
         TypeRef et = *tc->list_types[i];
         TypeRef lt = {"List", &et, NULL, {NULL}, 0u, NULL};
@@ -1691,7 +1703,10 @@ static void emit_all_user_and_result_types(FILE *o, const Program *prog, TypeCol
     }
 }
 
+static TypeRef G_RT_BYTES = {"Bytes", NULL, NULL, {NULL}, 0u, NULL};
+
 static void emit_user_fwd_and_collect(FILE *o, const Program *prog, TypeCollector *tc) {
+    record_list_elem(tc, &G_RT_BYTES);
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         if (prog->structs[i].type_param_count > 0u) { continue; }
         char sc[128];
@@ -1928,7 +1943,9 @@ static void emit_runtime_headers(FILE *o) {
     fprintf(o, "#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
                "#include <time.h>\n");
     fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <errno.h>\n"
-               "#include <sys/stat.h>\n#include <sys/time.h>\n#include <sys/socket.h>\n");
+               "#include <sys/stat.h>\n#include <sys/time.h>\n#include <sys/socket.h>\n"
+               "#include <sys/un.h>\n#include <sys/wait.h>\n#include <dirent.h>\n"
+               "#include <netdb.h>\n#include <poll.h>\n#include <spawn.h>\n");
     fprintf(o, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
     fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n"
                "#elif defined(__linux__)\n#include <sys/epoll.h>\n"
@@ -1961,7 +1978,12 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     fprintf(o, "typedef struct { int fd; } Rain_TcpStream;\n");
     fprintf(o, "typedef struct { int fd; int mode; } Rain_File;\n");
     fprintf(o, "typedef struct { int fd; uint16_t port; } Rain_UdpSocket;\n");
-    fprintf(o, "typedef struct { int64_t port; int64_t len; } Rain_UdpPacket;\n\n");
+    fprintf(o, "typedef struct { int64_t port; int64_t len; } Rain_UdpPacket;\n");
+    fprintf(o, "typedef struct { int fd; char root[1025]; } Rain_Dir;\n");
+    fprintf(o, "typedef struct { int fd; char path[108]; } Rain_UnixListener;\n");
+    fprintf(o, "typedef struct { int fd; int64_t timeout_ms; } Rain_UnixStream;\n");
+    fprintf(o, "typedef struct { int64_t size; bool is_dir; int64_t mtime_ms; } "
+               "Rain_FileStat;\n\n");
     TypeCollector tc;
     memset(&tc, 0, sizeof(tc));
     tc.prog = prog;
@@ -1995,6 +2017,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     for (uint32_t i = 0u; i < tc.list_count; i++) {
         emit_list_ops_for(o, prog, tc.lists[i], tc.list_types[i]);
     }
+    emit_v06_runtime(o);
     fprintf(o, "\n");
 }
 
@@ -2030,7 +2053,8 @@ static void emit_iface_effects(FILE *o, const FnDef *fn) {
     static const struct { uint32_t bit; const char *name; } map[] = {
         {EFF_NET, "Net"}, {EFF_ALLOC, "Alloc"}, {EFF_PANIC, "Panic"},
         {EFF_FILES, "Files"}, {EFF_CLOCK, "Clock"}, {EFF_ENV, "Env"},
-        {EFF_STDIO, "Stdio"}, {EFF_FFI, "Ffi"}
+        {EFF_STDIO, "Stdio"}, {EFF_FFI, "Ffi"}, {EFF_ENTROPY, "Entropy"},
+        {EFF_PROCESS, "Process"}
     };
     if (fn->effects == 0u && !fn->uses_cown_sync && !fn->uses_scope) {
         return;
