@@ -6,8 +6,12 @@ static void emit_cap_context_hdr(FILE *o) {
                "RAIN_CAP_MOCK = 3 };\n");
     fprintf(o, "typedef struct { int net_h; int files_h; int clock_h; int env_h; "
                "int stdio_h; int entropy_h; int process_h; } Rain_CapCtx;\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local Rain_CapCtx g_rain_caps = "
-               "{ 0, 0, 0, 0, 0, 0, 0 };\n");
+    fputs("__attribute__((weak)) _Thread_local Rain_CapCtx g_rain_thread_caps;\n"
+          "static inline Rain_CapCtx *rain_current_caps(void) {\n"
+          "    if (!rain_fiber_active()) return &g_rain_thread_caps;\n"
+          "    return rain_fiber_local(RAIN_SLOT_CAPS, sizeof(Rain_CapCtx), NULL, NULL);\n"
+          "}\n"
+          "#define g_rain_caps (*rain_current_caps())\n", o);
     fprintf(o, "static void rain_cu_cap(void *p) { g_rain_caps = *(Rain_CapCtx *)p; }\n");
     fprintf(o, "static inline int64_t rain_net_handler_kind(void) {\n");
     fprintf(o, "    return (int64_t)g_rain_caps.net_h;\n}\n");
@@ -125,7 +129,13 @@ static void emit_mock_store_lifecycle(FILE *o) {
     assert(o != NULL);
     fputs(
         "static inline bool rain_bytes_eq(const Rain_Bytes *a, const Rain_Bytes *b);\n"
-        "extern _Thread_local int64_t g_rain_mock_clock_ms;\n"
+        "__attribute__((weak)) _Thread_local int64_t g_rain_thread_clock_ms = 1000LL;\n"
+        "static inline int64_t *rain_current_mock_clock(void) {\n"
+        "    static const int64_t start = 1000LL;\n"
+        "    if (!rain_fiber_active()) return &g_rain_thread_clock_ms;\n"
+        "    return rain_fiber_local(RAIN_SLOT_CLOCK, sizeof(start), &start, NULL);\n"
+        "}\n"
+        "#define g_rain_mock_clock_ms (*rain_current_mock_clock())\n"
         "typedef struct { Rain_Bytes key, value; int64_t tick; uint32_t refs;\n"
         "    bool used; } Rain_MockEntry;\n"
         "typedef struct { Rain_MockEntry files[16], env[16]; } Rain_MockStore;\n"
@@ -166,7 +176,10 @@ static void emit_mock_store(FILE *o) {
     assert(o != NULL);
     emit_mock_store_lifecycle(o);
     fputs(
-        "static Rain_MockEntry *rain_mock_find(const Rain_Bytes *key, bool env, bool create) {\n"
+        "static Rain_MockStore *rain_mock_current(bool create) {\n"
+        "    if (rain_fiber_active())\n"
+        "        return rain_fiber_local(RAIN_SLOT_STORE, sizeof(Rain_MockStore), NULL,\n"
+        "                               rain_mock_destroy);\n"
         "    if (pthread_once(&g_rain_mock_once, rain_mock_init) != 0) abort();\n"
         "    Rain_MockStore *store = pthread_getspecific(g_rain_mock_key);\n"
         "    if (!store && create) {\n"
@@ -175,6 +188,10 @@ static void emit_mock_store(FILE *o) {
         "        if (pthread_setspecific(g_rain_mock_key, store) != 0) { free(store); "
                "return NULL; }\n"
         "    }\n"
+        "    return store;\n"
+        "}\n"
+        "static Rain_MockEntry *rain_mock_find(const Rain_Bytes *key, bool env, bool create) {\n"
+        "    Rain_MockStore *store = rain_mock_current(create);\n"
         "    if (!store) return NULL;\n"
         "    Rain_MockEntry *entries = env ? store->env : store->files, *vacant = NULL;\n"
         "    for (uint32_t i = 0; i < 16u; i++) {\n"
@@ -342,7 +359,12 @@ static void emit_env_stdio_runtime(FILE *o) {
                "            (uint32_t)strlen(val), &out))\n");
     fprintf(o, "        return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 };\n");
     fprintf(o, "    return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };\n}\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_mock_stdio_bytes = 0LL;\n");
+    fputs("__attribute__((weak)) _Thread_local int64_t g_rain_thread_stdio_bytes;\n"
+          "static inline int64_t *rain_current_stdio_bytes(void) {\n"
+          "    if (!rain_fiber_active()) return &g_rain_thread_stdio_bytes;\n"
+          "    return rain_fiber_local(RAIN_SLOT_STDIO, sizeof(int64_t), NULL, NULL);\n"
+          "}\n"
+          "#define g_rain_mock_stdio_bytes (*rain_current_stdio_bytes())\n", o);
     fprintf(o, "static inline int64_t rain_stdio_write(const Rain_Bytes *msg) {\n");
     fprintf(o, "    uint32_t ml = rain_bytes_raw_len(msg);\n");
     fprintf(o, "    if (g_rain_caps.stdio_h == RAIN_CAP_MOCK) {\n");
@@ -357,7 +379,6 @@ static void emit_env_stdio_runtime(FILE *o) {
 
 static void emit_clock_env_stdio_runtime(FILE *o) {
     assert(o != NULL);
-    fprintf(o, "\n__attribute__((weak)) _Thread_local int64_t g_rain_mock_clock_ms = 1000LL;\n");
     fprintf(o, "static inline int64_t rain_clock_now_ms(void) {\n");
     fprintf(o, "#ifdef RAIN_SIM_MODE\n");
     fprintf(o, "    if (g_rain_caps.clock_h == RAIN_CAP_OS) return rain_sim_clock_now();\n");

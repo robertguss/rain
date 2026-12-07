@@ -6,6 +6,9 @@ from tempfile import TemporaryDirectory
 from run_all import RAIN_CLI, run_cmd
 
 
+WORKLOAD = "examples/v07a_mn_fibers.rain"
+
+
 HEADER = """module Transfer
 
 linear struct Ticket { id: Int }
@@ -93,7 +96,17 @@ fn main() -> Int {
         run = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(path)],
                       {"RAIN_CHECK_LEAKS": "1", "UBSAN_OPTIONS": "halt_on_error=1"})
         assert run.returncode == 0 and run.stdout.strip() == "21945", (run.stdout, run.stderr)
-    print("PASS [v0.7 spawn] linear and owned capture transfer, leaks, and diagnostics")
+    env = {"RAIN_CHECK_LEAKS": "1", "UBSAN_OPTIONS": "halt_on_error=1",
+           "ASAN_OPTIONS": "detect_stack_use_after_return=1"}
+    run = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", WORKLOAD], env)
+    assert run.returncode == 0 and run.stdout.strip() == "220", (run.stdout, run.stderr)
+    replay = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seeds", "50", "--jobs", "4",
+                      "--rate", "15", "--sanitize", "--json", WORKLOAD], env)
+    assert replay.returncode == 0, (replay.stdout, replay.stderr)
+    report = json.loads(replay.stdout)
+    assert report["passed"] == 50 and report["faults_injected"] > 0, report
+    print(f"PASS [v0.7 spawn] ownership, 220 native TCP fibers and 50 VOPR seeds "
+          f"({report['faults_injected']} faults)")
 
 
 if __name__ == "__main__":

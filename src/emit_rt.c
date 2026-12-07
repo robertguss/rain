@@ -625,18 +625,30 @@ static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t cou
     }
 }
 
+static void emit_isolate_storage(FILE *o) {
+    fputs("\nenum { RAIN_ISOLATE_MAX = 32u, RAIN_CLEANUP_MAX = 512u };\n"
+          "typedef void (*Rain_CleanupFn)(void *);\n"
+          "typedef struct { Rain_CleanupFn fn; void *ctx; } Rain_CleanupEntry;\n"
+          "typedef struct { jmp_buf jb; uint32_t cleanup_mark; int64_t trap_code; }"
+          " Rain_IsolateFrame;\n"
+          "typedef struct {\n"
+          "    Rain_CleanupEntry cleanups[RAIN_CLEANUP_MAX];\n"
+          "    Rain_IsolateFrame isolates[RAIN_ISOLATE_MAX];\n"
+          "    uint32_t cleanup_top, isolate_top;\n"
+          "} Rain_Unwind;\n"
+          "__attribute__((weak)) _Thread_local Rain_Unwind g_rain_thread_unwind;\n"
+          "static inline Rain_Unwind *rain_current_unwind(void) {\n"
+          "    if (!rain_fiber_active()) return &g_rain_thread_unwind;\n"
+          "    return rain_fiber_local(RAIN_SLOT_UNWIND, sizeof(Rain_Unwind), NULL, NULL);\n"
+          "}\n"
+          "#define g_rain_cleanups (rain_current_unwind()->cleanups)\n"
+          "#define g_rain_cleanup_top (rain_current_unwind()->cleanup_top)\n"
+          "#define g_rain_isolates (rain_current_unwind()->isolates)\n"
+          "#define g_rain_isolate_top (rain_current_unwind()->isolate_top)\n", o);
+}
+
 static void emit_isolate_runtime(FILE *o) {
-    fprintf(o, "\nenum { RAIN_ISOLATE_MAX = 32u, RAIN_CLEANUP_MAX = 512u };\n");
-    fprintf(o, "typedef void (*Rain_CleanupFn)(void *);\n");
-    fprintf(o, "typedef struct { Rain_CleanupFn fn; void *ctx; } Rain_CleanupEntry;\n");
-    fprintf(o, "typedef struct { jmp_buf jb; uint32_t cleanup_mark; int64_t trap_code; }"
-               " Rain_IsolateFrame;\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local Rain_CleanupEntry "
-               "g_rain_cleanups[RAIN_CLEANUP_MAX];\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local uint32_t g_rain_cleanup_top = 0u;\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local Rain_IsolateFrame "
-               "g_rain_isolates[RAIN_ISOLATE_MAX];\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local uint32_t g_rain_isolate_top = 0u;\n");
+    emit_isolate_storage(o);
     fprintf(o, "__attribute__((weak)) _Atomic int64_t g_rain_live_allocs = 0LL;\n");
     fprintf(o, "__attribute__((weak)) _Atomic bool g_rain_leak_checked = false;\n");
     fprintf(o, "static inline void rain_alloc_inc(void) {\n"
@@ -1354,15 +1366,18 @@ static void emit_cown_wait_helpers(FILE *o) {
     fprintf(o, "        if (is_mut[i]) { atomic_fetch_add(&ptrs[i]->version, 1ull);"
                " any = true; }\n    }\n    return any;\n}\n");
     fprintf(o, "static inline void rain_cown_broadcast_if_waiters(void) {\n");
-    fprintf(o, "#ifdef RAIN_SIM_MODE\n    rain_sim_cown_wake(); return;\n#endif\n");
+    fputs("#ifdef RAIN_SIM_MODE\n    rain_sim_cown_wake();\n#else\n"
+          "    rain_fiber_notify();\n", o);
     fprintf(o, "    if (atomic_load(&g_rain_waiters) > 0u) {\n");
     fprintf(o, "        (void)pthread_mutex_lock(&g_rain_wait_mu);\n");
     fprintf(o, "        (void)pthread_cond_broadcast(&g_rain_wait_cv);\n");
-    fprintf(o, "        (void)pthread_mutex_unlock(&g_rain_wait_mu);\n    }\n}\n");
+    fprintf(o, "        (void)pthread_mutex_unlock(&g_rain_wait_mu);\n    }\n#endif\n}\n");
     fprintf(o, "static inline void rain_cown_wait_versions("
                "Rain_CownHeader **ptrs, const uint64_t *snaps, uint32_t count) {\n");
     fprintf(o, "#ifdef RAIN_SIM_MODE\n"
-               "    rain_sim_cown_wait(ptrs, snaps, count); return;\n#endif\n");
+               "    rain_sim_cown_wait(ptrs, snaps, count);\n#else\n");
+    fputs("    if (rain_fiber_active()) { rain_fiber_wait_versions(ptrs, snaps, count); "
+          "return; }\n", o);
     fprintf(o, "    (void)pthread_mutex_lock(&g_rain_wait_mu);\n");
     fprintf(o, "    atomic_fetch_add(&g_rain_waiters, 1u);\n");
     fprintf(o, "    bool changed = false;\n");
@@ -1371,7 +1386,7 @@ static void emit_cown_wait_helpers(FILE *o) {
                " changed = true; break; }\n    }\n");
     fprintf(o, "    if (!changed) (void)pthread_cond_wait(&g_rain_wait_cv, &g_rain_wait_mu);\n");
     fprintf(o, "    atomic_fetch_sub(&g_rain_waiters, 1u);\n");
-    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_wait_mu);\n}\n");
+    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_wait_mu);\n#endif\n}\n");
 }
 
 static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
@@ -1961,6 +1976,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     fprintf(o, "__attribute__((weak)) _Thread_local bool g_rain_test_has_eq = false;\n");
     fprintf(o, "typedef struct { pthread_mutex_t mu; _Atomic uint64_t version; uint64_t cid; }"
                " Rain_CownHeader;\n");
+    emit_fiber_runtime(o);
     emit_sim_core_runtime(o);
     emit_isolate_runtime(o);
     fprintf(o, "enum { RAIN_BYTES_SSO_MAX = 23u, RAIN_BYTES_HEAP_TAG = 0xFFu };\n");

@@ -901,6 +901,8 @@ void c_safe_ident(const char *name, char buf[96]);
 void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
 void emit_runtime_preamble(FILE *out, const Program *prog, MapSetTable *mst, DiagList *dl);
 void emit_sim_core_runtime(FILE *out);
+void emit_fiber_context(FILE *out);
+void emit_fiber_runtime(FILE *out);
 void emit_sim_io_runtime(FILE *out);
 void emit_cap_runtime(FILE *out);
 void emit_sys_runtime(FILE *out);

@@ -3,10 +3,10 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parent
-META = pathlib.Path("/tmp/rain-tla-meta")
 
 
 def resolve_jar() -> pathlib.Path:
@@ -19,14 +19,9 @@ def resolve_jar() -> pathlib.Path:
     return pathlib.Path("/tmp/tla2tools.jar")
 
 
-def main() -> int:
-    jar = resolve_jar()
-    if not jar.is_file():
-        print(f"FAIL [TLA+ TLC] missing {jar}", file=sys.stderr)
-        return 1
-    if META.exists():
-        shutil.rmtree(META)
-    META.mkdir(parents=True, exist_ok=True)
+def check_model(jar: pathlib.Path, model: str, properties: str) -> int:
+    cfg = f"{model}.cfg"
+    spec = f"{model}.tla"
     cmd = [
         "java",
         "-XX:+UseParallelGC",
@@ -36,13 +31,15 @@ def main() -> int:
         "-workers",
         "1",
         "-metadir",
-        str(META),
+        "states",
         "-config",
-        str(ROOT / "RainCownRuntime.cfg"),
-        str(ROOT / "RainCownRuntime.tla"),
+        cfg,
+        spec,
     ]
-    res = subprocess.run(cmd, text=True, capture_output=True)
-    shutil.rmtree(META, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="rain-tla-") as scratch:
+        for file in (cfg, spec):
+            shutil.copyfile(ROOT / file, pathlib.Path(scratch) / file)
+        res = subprocess.run(cmd, cwd=scratch, text=True, capture_output=True)
     if res.returncode != 0 or "No error has been found." not in res.stdout:
         sys.stderr.write(res.stdout + "\n" + res.stderr)
         return 1
@@ -50,8 +47,18 @@ def main() -> int:
     for line in res.stdout.splitlines():
         if "distinct states found" in line:
             distinct = line.strip()
-    print(f"PASS [v0.2b-2 TLA+ TLC] RainCownRuntime verified (0 deadlocks, 0 lost wakeups, version wait-ticket, lock hierarchy, balance conservation, liveness; {distinct})")
+    print(f"PASS [TLA+ TLC] {model} verified ({properties}, liveness)\n{distinct}")
     return 0
+
+
+def main() -> int:
+    jar = resolve_jar().resolve()
+    if not jar.is_file():
+        print(f"FAIL [TLA+ TLC] missing {jar}", file=sys.stderr)
+        return 1
+    cown = check_model(jar, "RainCownRuntime", "lock order, version waits, balance conservation")
+    fiber = check_model(jar, "RainFiberScheduler", "worker dispatch, wakeups, scope join")
+    return cown | fiber
 
 
 if __name__ == "__main__":

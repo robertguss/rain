@@ -31,6 +31,8 @@ SRC_FILES = [
     REPO_ROOT / "src" / "closure.c",
     REPO_ROOT / "src" / "check.c",
     REPO_ROOT / "src" / "emit_rt.c",
+    REPO_ROOT / "src" / "emit_fiber_context.c",
+    REPO_ROOT / "src" / "emit_fiber.c",
     REPO_ROOT / "src" / "emit_map.c",
     REPO_ROOT / "src" / "emit_sim.c",
     REPO_ROOT / "src" / "emit_cap.c",

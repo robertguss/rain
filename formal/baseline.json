@@ -30,7 +30,8 @@
     "RainCore.float_total_order_sound": "\u2200 (a b c : RainCore.Ieee64), a.Valid \u2192 b.Valid \u2192 a.totalLe a \u2227 (a.totalLe b \u2192 b.totalLe c \u2192 a.totalLe c) \u2227 (a.totalLe b \u2228 b.totalLe a) \u2227 (a.totalLe b \u2192 b.totalLe a \u2192 a.canon = b.canon) \u2227 { sign := true, exp := 0, mant := 0 }.orderKey = { sign := false, exp := 0, mant := 0 }.orderKey \u2227 (\u2200 (x y : RainCore.Ieee64), x.isNaN = true \u2192 y.isNaN = true \u2192 x.orderKey = y.orderKey \u2227 { sign := false, exp := 2047, mant := 0 }.orderKey < x.orderKey) \u2227 (a.totalEq b = true \u2194 a.totalCmp b = Ordering.eq) \u2227 (a.totalEq b = true \u2192 a.orderKey = b.orderKey)",
     "RainCore.non_escaping_closure_frame_sound": "\u2200 (c : RainCore.LocalClosure) (callDepth calleeDepth callerCaps : Nat) (paramAllowsPanic : Bool) (mutTarget : RainCore.CaptureRef), c.capturesWithin \u2192 c.nonEscapingAt callDepth \u2192 callDepth \u2264 calleeDepth \u2192 c.effectsValid callerCaps paramAllowsPanic \u2192 c.disjointFromMut mutTarget \u2192 RainCore.LocalClosure.allCapturesLive calleeDepth c \u2227 RainCore.LocalClosure.allCapturesLive callDepth c \u2227 (paramAllowsPanic = false \u2192 c.mayPanic = false) \u2227 c.capMask &&& callerCaps = c.capMask \u2227 (\u2200 (r : RainCore.CaptureRef), r \u2208 c.captures \u2192 \u00ac(r.frameDepth = mutTarget.frameDepth \u2227 r.slotId = mutTarget.slotId)) \u2227 \u2200 (origin deeper : List Nat) (r : RainCore.CaptureRef), r \u2208 c.captures \u2192 c.originDepth < origin.length \u2192 \u2203 id, origin[r.frameDepth]? = some id \u2227 (origin ++ deeper)[r.frameDepth]? = some id \u2227 \u2200 (later : List Nat) (other : Nat), later[r.frameDepth]? = some other \u2192 other \u2260 id \u2192 later[r.frameDepth]? \u2260 some id",
     "RainCore.dir_cap_path_confinement": "\u2200 (base : List Nat) (segs : List RainCore.PathSeg), (RainCore.dirCapAccept segs = true \u2192 (\u2203 out ext, RainCore.resolvePath base segs = some out \u2227 out = base ++ ext \u2227 base.length \u2264 out.length) \u2227 RainCore.confinedSteps base base segs) \u2227 \u2200 (s : RainCore.PathSeg), s \u2208 segs \u2192 (s = RainCore.PathSeg.parent \u2228 s = RainCore.PathSeg.absRoot \u2228 \u2203 tgt, s = RainCore.PathSeg.symlink tgt) \u2192 RainCore.dirCapAccept segs = false",
-    "RainCore.float_boundary_canon_equiv": "\u2200 (e : RainCore.FpExpr), e.NaNInvariant \u2192 e.evalRaw.canonNaN = e.evalPerOp.canonNaN \u2227 e.evalRaw.canon = e.evalPerOp.canon \u2227 e.evalRaw.orderKey = e.evalPerOp.orderKey \u2227 \u2200 (f : Bool \u2192 Bool), (RainCore.FpExpr.unary (fun x => { sign := f x.sign, exp := x.exp, mant := x.mant }) e).NaNInvariant"
+    "RainCore.float_boundary_canon_equiv": "\u2200 (e : RainCore.FpExpr), e.NaNInvariant \u2192 e.evalRaw.canonNaN = e.evalPerOp.canonNaN \u2227 e.evalRaw.canon = e.evalPerOp.canon \u2227 e.evalRaw.orderKey = e.evalPerOp.orderKey \u2227 \u2200 (f : Bool \u2192 Bool), (RainCore.FpExpr.unary (fun x => { sign := f x.sign, exp := x.exp, mant := x.mant }) e).NaNInvariant",
+    "RainCore.mn_fiber_scope_join_no_dangling_borrow": "\u2200 {frames : List Nat} {s : RainCore.FiberScopeState}, RainCore.FiberScopeReachable frames s \u2192 (\u2200 (f : RainCore.ScopedFiber), f \u2208 s.active \u2192 \u2200 (frame : Nat), frame \u2208 f.borrows \u2192 frame \u2208 s.frames) \u2227 (s.parent = RainCore.FiberScopePhase.joined \u2228 s.parent = RainCore.FiberScopePhase.exited \u2192 s.active = [] \u2227 \u2200 (id : Nat), id \u2208 s.started \u2192 id \u2208 s.completed) \u2227 \u2200 (t : RainCore.FiberScopeState), RainCore.FiberScopeStep s t \u2192 \u2200 (frame : Nat), frame \u2208 s.frames \u2192 \u00acframe \u2208 t.frames \u2192 \u2200 (id : Nat), id \u2208 s.started \u2192 id \u2208 s.completed"
   },
   "definitions": {
     "abbrev:Loc": "e2e7dc5a1fe7c0e1c13ef8cdedff438f607069f72af6a6c75bd8f8a836a5bebb",
@@ -160,6 +161,15 @@
     "inductive:FpExpr": "4177f7befd65e1b8e2f170ff93fac2b9fc3410056e775ee37b4b8aa50592b64a",
     "def:FpExpr.NaNInvariant": "e9eaa686e8e7ffa495f83e7830988170961f1e0b9d2c64d49539467f7f88e82b",
     "def:FpExpr.evalRaw": "570638afa05f961118687cd1934b62affa10b058bb98b8fc0eaa6a7bf5d71c81",
-    "def:FpExpr.evalPerOp": "ebc88df78814bcd420ee8949349e95ceb61a84bb0967d7d2d8c98a353df7c3d7"
+    "def:FpExpr.evalPerOp": "ebc88df78814bcd420ee8949349e95ceb61a84bb0967d7d2d8c98a353df7c3d7",
+    "inductive:FiberScopePhase": "ad7ab53250e9efb4943fc8e2e8b65e55e1db32bbdaab7b48616d2320cbbe2c2c",
+    "inductive:ScopedFiberPhase": "1aeb88b6cbb5e6312018dbfe779e826f1a7d4b127f91ec3ed420a59fa1857297",
+    "inductive:ScopedFiberPhase.Step": "c53929ec139fb98867dbc78b0a0d74099b6f81a8207fbe1351b6542f5c309369",
+    "structure:ScopedFiber": "78843dd9ed7c8cb98c4f30e566f69360767ad1fffa0d6881d6064556638f6611",
+    "structure:FiberScopeState": "0cea68c41943afd249942a67256439834cc33d0c295c9fbab36dfc4bba78f2f4",
+    "def:FiberScopeState.start": "49517d6578bb6d123053ade40a54052961df5f7a05e2479383c806822d791132",
+    "inductive:FiberScopeStep": "8995aa672a5ea7b87402fcf7ce7ebdd30cdb96260423b83df5de1ee8e8928ea8",
+    "inductive:FiberScopeReachable": "d74be75267c201fde52872a2ccfef3a615d0c0cedf8b306cd8cccedc21f4ecef",
+    "def:FiberScopeState.Sound": "07eacfb49fa2afc06db318f4275876b5b95bd7b43df3afdc56d5b2ff551bd0be"
   }
 }

@@ -403,10 +403,22 @@ static void emit_tcp_reactor_helpers(FILE *o) {
     fprintf(o, "#ifdef SO_NOSIGPIPE\n    int one = 1;\n");
     fprintf(o, "    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));\n"
                "#endif\n}\n");
-    fprintf(o, "static inline void rain_fd_set_nonblock(int fd) {\n");
-    fprintf(o, "    int fl = fcntl(fd, F_GETFL, 0);\n");
-    fprintf(o, "    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);\n}\n");
+    fputs("static inline bool rain_fd_set_status(int fd, int flags) {\n"
+          "    int rc;\n"
+          "    do { rc = fcntl(fd, F_SETFL, flags); } while (rc < 0 && errno == EINTR);\n"
+          "    return rc == 0;\n}\n"
+          "static inline bool rain_event_prepare_fd(int fd) {\n"
+          "    if (g_rain_caps.net_h != RAIN_CAP_EVENT) return true;\n"
+          "    int flags = fcntl(fd, F_GETFL, 0);\n"
+          "    return flags >= 0 && ((flags & O_NONBLOCK) ||\n"
+          "                         rain_fd_set_status(fd, flags | O_NONBLOCK));\n}\n"
+          "static inline int rain_event_socket_flags(int flags) {\n"
+          "    return g_rain_caps.net_h == RAIN_CAP_EVENT ? flags | MSG_DONTWAIT : flags;\n}\n",
+          o);
     fprintf(o, "static inline int rain_event_wait_fd(int fd, bool want_wr, int64_t to_ms) {\n");
+    fputs("#ifndef RAIN_SIM_MODE\n"
+          "    if (rain_fiber_active()) return rain_fiber_wait_fd(fd, want_wr, to_ms);\n"
+          "#endif\n", o);
     fprintf(o, "#ifdef __APPLE__\n    int kq = kqueue();\n    if (kq < 0) return -1;\n");
     fprintf(o, "    (void)fcntl(kq, F_SETFD, FD_CLOEXEC);\n");
     fprintf(o, "    struct kevent ev; struct kevent out;\n");
@@ -419,7 +431,8 @@ static void emit_tcp_reactor_helpers(FILE *o) {
     fprintf(o, "    int n = -1;\n    do { n = kevent(kq, &ev, 1, &out, 1, tsp); }\n");
     fprintf(o, "    while (n < 0 && errno == EINTR);\n");
     fprintf(o, "    int se = errno; close(kq); errno = se;\n");
-    fprintf(o, "    if (n > 0 && (out.flags & EV_ERROR) != 0) return -1;\n    return n;\n");
+    fputs("    if (n > 0 && (out.flags & EV_ERROR) != 0) { errno = (int)out.data; return -1; }\n"
+          "    return n;\n", o);
     fprintf(o, "#elif defined(__linux__)\n    int ep = epoll_create1(EPOLL_CLOEXEC);\n");
     fprintf(o, "    if (ep < 0) return -1;\n");
     fprintf(o, "    struct epoll_event ev; memset(&ev, 0, sizeof(ev));\n");
@@ -432,9 +445,37 @@ static void emit_tcp_reactor_helpers(FILE *o) {
     fprintf(o, "#else\n    (void)fd; (void)want_wr; (void)to_ms; return 1;\n#endif\n}\n");
 }
 
+static void emit_tcp_accept_native(FILE *o) {
+    fputs("static inline int rain_socket_accept(int fd) {\n"
+          "    bool evented = g_rain_caps.net_h == RAIN_CAP_EVENT;\n"
+          "    int flags = evented ? fcntl(fd, F_GETFL, 0) : 0;\n"
+          "    if (flags < 0) return -1;\n"
+          "    bool restore = evented && !(flags & O_NONBLOCK);\n"
+          "    for (;;) {\n"
+          "        if (restore && !rain_fd_set_status(fd, flags | O_NONBLOCK)) return -1;\n"
+          "        int cfd = accept(fd, NULL, NULL);\n"
+          "        int accept_error = errno;\n"
+          "        if (restore && !rain_fd_set_status(fd, flags)) {\n"
+          "            if (cfd >= 0) close(cfd);\n"
+          "            return -1;\n"
+          "        }\n"
+          "        if (cfd >= 0) {\n"
+          "            rain_fd_setup(cfd);\n"
+          "            if (!rain_event_prepare_fd(cfd)) { close(cfd); return -1; }\n"
+          "            rain_fd_timeout_set(cfd, 0LL); return cfd;\n"
+          "        }\n"
+          "        if (accept_error == EINTR) continue;\n"
+          "        if (evented && (accept_error == EAGAIN || accept_error == EWOULDBLOCK) &&\n"
+          "            rain_event_wait_fd(fd, false, 0LL) > 0) continue;\n"
+          "        return -1;\n"
+          "    }\n"
+          "}\n", o);
+}
+
 static void emit_tcp_socket_runtime(FILE *o) {
     assert(o != NULL);
     emit_tcp_reactor_helpers(o);
+    emit_tcp_accept_native(o);
     fprintf(o, "\nstatic inline RainRes_TcpListener_Int rain_tcp_listen(int64_t port) {\n");
     fprintf(o, "    if (g_rain_caps.net_h != RAIN_CAP_OS && "
                "g_rain_caps.net_h != RAIN_CAP_EVENT)\n");
@@ -456,7 +497,9 @@ static void emit_tcp_socket_runtime(FILE *o) {
     fprintf(o, "        close(fd); return (RainRes_TcpListener_Int)"
                "{ .is_ok = false, .err = 2 };\n");
     fprintf(o, "    }\n");
-    fprintf(o, "    if (g_rain_caps.net_h == RAIN_CAP_EVENT) rain_fd_set_nonblock(fd);\n");
+    fputs("    if (!rain_event_prepare_fd(fd)) {\n"
+          "        close(fd); return (RainRes_TcpListener_Int){ .err = 1 };\n"
+          "    }\n", o);
     fprintf(o, "    socklen_t alen = sizeof(a);\n");
     fprintf(o, "    (void)getsockname(fd, (struct sockaddr *)&a, &alen);\n");
     fprintf(o, "    return (RainRes_TcpListener_Int){ .is_ok = true,\n");
@@ -466,18 +509,9 @@ static void emit_tcp_socket_runtime(FILE *o) {
     fprintf(o, "static inline RainRes_TcpStream_Int rain_tcp_accept("
                "const Rain_TcpListener *l) {\n");
     fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_tcp_accept(l);\n#endif\n");
-    fprintf(o, "    for (;;) {\n        int cfd = accept(l->fd, NULL, NULL);\n");
-    fprintf(o, "        if (cfd >= 0) {\n            rain_fd_setup(cfd);\n");
-    fprintf(o, "            if (g_rain_caps.net_h == RAIN_CAP_EVENT) "
-               "rain_fd_set_nonblock(cfd);\n");
-    fprintf(o, "            rain_fd_timeout_set(cfd, 0LL);\n");
-    fprintf(o, "            return (RainRes_TcpStream_Int){ .is_ok = true, .ok = { .fd = cfd } };\n"
-               "        }\n");
-    fprintf(o, "        if (errno == EINTR) continue;\n");
-    fprintf(o, "        if (g_rain_caps.net_h == RAIN_CAP_EVENT && "
-               "(errno == EAGAIN || errno == EWOULDBLOCK)) {\n");
-    fprintf(o, "            if (rain_event_wait_fd(l->fd, false, 0LL) > 0) continue;\n        }\n");
-    fprintf(o, "        return (RainRes_TcpStream_Int){ .is_ok = false, .err = 1 };\n    }\n}\n");
+    fputs("    int cfd = rain_socket_accept(l->fd);\n"
+          "    if (cfd < 0) return (RainRes_TcpStream_Int){ .err = 1 };\n"
+          "    return (RainRes_TcpStream_Int){ .is_ok = true, .ok = { .fd = cfd } };\n}\n", o);
 }
 
 static void emit_tcp_connect_runtime(FILE *o) {
@@ -495,7 +529,9 @@ static void emit_tcp_connect_runtime(FILE *o) {
     fprintf(o, "    int fd = socket(AF_INET, SOCK_STREAM, 0);\n");
     fprintf(o, "    if (fd < 0) return (RainRes_TcpStream_Int){ .is_ok = false, .err = 1 };\n");
     fprintf(o, "    rain_fd_setup(fd);\n");
-    fprintf(o, "    if (g_rain_caps.net_h == RAIN_CAP_EVENT) rain_fd_set_nonblock(fd);\n");
+    fputs("    if (!rain_event_prepare_fd(fd)) {\n"
+          "        close(fd); return (RainRes_TcpStream_Int){ .err = 1 };\n"
+          "    }\n", o);
     fprintf(o, "    struct sockaddr_in a; memset(&a, 0, sizeof(a));\n");
     fprintf(o, "    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);\n");
     fprintf(o, "    a.sin_port = htons((uint16_t)port);\n");
@@ -534,6 +570,7 @@ static void emit_tcp_io_runtime(FILE *o) {
     fprintf(o, "#ifdef RAIN_SIM_MODE\n    return rain_sim_tcp_send_raw(fd, p, len);\n#endif\n");
     fprintf(o, "#ifdef MSG_NOSIGNAL\n    int sfl = MSG_NOSIGNAL;\n"
                "#else\n    int sfl = 0;\n#endif\n");
+    fputs("    sfl = rain_event_socket_flags(sfl);\n", o);
     fprintf(o, "    uint32_t sent = 0u;\n");
     fprintf(o, "    while (sent < len) {\n");
     fprintf(o, "        ssize_t n = send(fd, p + sent, len - sent, sfl);\n");
@@ -561,6 +598,7 @@ static void emit_tcp_recv_buf(FILE *o) {
     assert(o != NULL);
     fputs(
         "static RainRes_Int_Int rain_tcp_read(int fd, uint8_t *p, uint32_t n, int flags) {\n"
+        "    flags = rain_event_socket_flags(flags);\n"
         "    for (;;) {\n"
         "        ssize_t r = recv(fd, p, n, flags);\n"
         "        if (r >= 0) return (RainRes_Int_Int){ .is_ok = true, .ok = r };\n"
@@ -831,7 +869,8 @@ static void emit_udp_bind_send_runtime(FILE *o) {
                "    return rain_sim_udp_bind(\"127.0.0.1\", port);\n#endif\n");
     fprintf(o, "    int fd = socket(AF_INET, SOCK_DGRAM, 0);\n");
     fprintf(o, "    if (fd < 0) return (RainRes_UdpSocket_Int){ .is_ok = false, .err = 1 };\n");
-    fputs("    if (!rain_udp_send_buffer(fd)) {\n"
+    fputs("    rain_fd_setup(fd);\n"
+          "    if (!rain_udp_send_buffer(fd) || !rain_event_prepare_fd(fd)) {\n"
           "        close(fd); return (RainRes_UdpSocket_Int){ .err = 1 };\n"
           "    }\n", o);
     fprintf(o, "    struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));\n");
@@ -844,13 +883,29 @@ static void emit_udp_bind_send_runtime(FILE *o) {
     fprintf(o, "    if (getsockname(fd, (struct sockaddr *)&sa, &sl) != 0) {\n");
     fprintf(o, "        close(fd); return (RainRes_UdpSocket_Int){ .is_ok = false, .err = 3 };\n"
                "    }\n");
-    fprintf(o, "    if (g_rain_caps.net_h == RAIN_CAP_EVENT) "
-               "(void)fcntl(fd, F_SETFL, O_NONBLOCK);\n");
     fprintf(o, "    rain_fd_timeout_set(fd, 0LL);\n");
     fprintf(o, "    return (RainRes_UdpSocket_Int){ .is_ok = true,\n");
     fprintf(o, "        .ok = { .fd = fd, .port = ntohs(sa.sin_port) } };\n}\n");
     fprintf(o, "static inline int64_t rain_udp_local_port(const Rain_UdpSocket *u) {\n");
     fprintf(o, "    return (int64_t)u->port;\n}\n");
+}
+
+static void emit_udp_send_runtime(FILE *o) {
+    fputs("static inline RainRes_Int_Int rain_udp_send_addr(int fd, const Rain_ByteBuf *buf,\n"
+          "        const struct sockaddr *addr, socklen_t addr_len) {\n"
+          "    int flags = rain_event_socket_flags(0);\n"
+          "    for (;;) {\n"
+          "        ssize_t n = sendto(fd, buf->data, buf->len, flags, addr, addr_len);\n"
+          "        if (n >= 0) return (RainRes_Int_Int){ .is_ok = true, .ok = n };\n"
+          "        if (errno == EINTR) continue;\n"
+          "        if (g_rain_caps.net_h == RAIN_CAP_EVENT &&\n"
+          "            (errno == EAGAIN || errno == EWOULDBLOCK)) {\n"
+          "            int w = rain_event_wait_fd(fd, true, rain_fd_timeout_get(fd));\n"
+          "            if (w > 0) continue;\n"
+          "            return (RainRes_Int_Int){ .err = w == 0 ? 12 : 1 };\n"
+          "        }\n"
+          "        return (RainRes_Int_Int){ .err = 1 };\n"
+          "    }\n}\n", o);
     fprintf(o, "static inline RainRes_Int_Int rain_udp_send_to("
                "const Rain_UdpSocket *u, int64_t port, const Rain_ByteBuf *buf) {\n");
     fprintf(o, "    if (u->fd < 0 || port <= 0 || port > 65535 || buf->len > "
@@ -861,13 +916,8 @@ static void emit_udp_bind_send_runtime(FILE *o) {
     fprintf(o, "    struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));\n");
     fprintf(o, "    sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port);\n");
     fprintf(o, "    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);\n");
-    fprintf(o, "    for (;;) {\n");
-    fprintf(o, "        ssize_t n = sendto(u->fd, buf->data, buf->len, 0,\n");
-    fprintf(o, "                           (struct sockaddr *)&sa, sizeof(sa));\n");
-    fprintf(o, "        if (n >= 0) return (RainRes_Int_Int){ .is_ok = true, "
-               ".ok = (int64_t)n };\n");
-    fprintf(o, "        if (errno == EINTR) continue;\n");
-    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n    }\n}\n");
+    fputs("    return rain_udp_send_addr(u->fd, buf, (struct sockaddr *)&sa, sizeof(sa));\n"
+          "}\n", o);
 }
 
 static void emit_udp_recv_close_runtime(FILE *o) {
@@ -892,10 +942,11 @@ static void emit_udp_recv_close_runtime(FILE *o) {
     fprintf(o, "        return (RainRes_UdpPacket_Int){ .is_ok = false, .err = 1 };\n");
     fprintf(o, "    if (!rain_buf_grow(buf, (uint32_t)max_b))\n");
     fprintf(o, "        return (RainRes_UdpPacket_Int){ .is_ok = false, .err = 2 };\n");
+    fputs("    int flags = rain_event_socket_flags(0);\n", o);
     fprintf(o, "    for (;;) {\n");
     fprintf(o, "        struct sockaddr_storage sa; socklen_t sl = sizeof(sa);\n");
-    fprintf(o, "        ssize_t n = recvfrom(u->fd, buf->data + buf->len, (size_t)max_b, 0,\n");
-    fprintf(o, "                             (struct sockaddr *)&sa, &sl);\n");
+    fputs("        ssize_t n = recvfrom(u->fd, buf->data + buf->len, (size_t)max_b, flags,\n"
+          "                             (struct sockaddr *)&sa, &sl);\n", o);
     fprintf(o, "        if (n >= 0) {\n");
     fprintf(o, "            uint16_t sp = sa.ss_family == AF_INET6\n");
     fprintf(o, "                ? ntohs(((struct sockaddr_in6 *)&sa)->sin6_port)\n");
@@ -1031,5 +1082,6 @@ void emit_sys_runtime(FILE *o) {
     emit_stream_file_runtime_a(o);
     emit_stream_file_runtime_b(o);
     emit_udp_bind_send_runtime(o);
+    emit_udp_send_runtime(o);
     emit_udp_recv_close_runtime(o);
 }

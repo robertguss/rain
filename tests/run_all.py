@@ -1755,6 +1755,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             ("examples/v03b_vopr_sim.rain", ["611"]),
             ("examples/v03c_isolate.rain", ["505"]),
             ("examples/workloads/raft_lite.rain", ["1616"]),
+            ("examples/v07a_mn_fibers.rain", ["220"]),
         ]:
             wc = td / (pathlib.Path(wrel).stem + ".c")
             wbin = td / (pathlib.Path(wrel).stem + "_tsan")

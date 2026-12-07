@@ -2086,4 +2086,179 @@ theorem float_boundary_canon_equiv (e : FpExpr) (hinv : e.NaNInvariant) :
   intro x y h
   rw [fp_sign_change_boundary f x, fp_sign_change_boundary f y, h]
 
+
+inductive FiberScopePhase where
+  | open
+  | joining
+  | joined
+  | exited
+
+inductive ScopedFiberPhase where
+  | ready (home : Option Nat)
+  | running (worker : Nat)
+  | parked (worker : Nat)
+
+inductive ScopedFiberPhase.Step : ScopedFiberPhase → ScopedFiberPhase → Prop where
+  | dispatch (w : Nat) : Step (.ready none) (.running w)
+  | resume (w : Nat) : Step (.ready (some w)) (.running w)
+  | park (w : Nat) : Step (.running w) (.parked w)
+  | wake (w : Nat) : Step (.parked w) (.ready (some w))
+
+structure ScopedFiber where
+  id : Nat
+  borrows : List Nat
+  phase : ScopedFiberPhase
+
+structure FiberScopeState where
+  parent : FiberScopePhase
+  frames : List Nat
+  pending : Nat
+  active : List ScopedFiber
+  started : List Nat
+  completed : List Nat
+
+def FiberScopeState.start (frames : List Nat) : FiberScopeState :=
+  ⟨.open, frames, 0, [], [], []⟩
+
+inductive FiberScopeStep : FiberScopeState → FiberScopeState → Prop where
+  | spawn {s : FiberScopeState} {borrows : List Nat}
+      (openScope : s.parent = .open)
+      (live : ∀ frame, frame ∈ borrows → frame ∈ s.frames) :
+      FiberScopeStep s { s with
+        pending := s.pending + 1
+        active := ⟨s.started.length, borrows, .ready none⟩ :: s.active
+        started := s.started.length :: s.started }
+  | schedule {s : FiberScopeState} {before after : List ScopedFiber}
+      {f : ScopedFiber} {phase : ScopedFiberPhase}
+      (decompose : s.active = before ++ f :: after)
+      (step : ScopedFiberPhase.Step f.phase phase) :
+      FiberScopeStep s { s with active := before ++ { f with phase } :: after }
+  | finish {s : FiberScopeState} {before after : List ScopedFiber} {f : ScopedFiber}
+      {worker : Nat} (decompose : s.active = before ++ f :: after)
+      (running : f.phase = .running worker) :
+      FiberScopeStep s { s with
+        pending := s.pending - 1
+        active := before ++ after
+        completed := f.id :: s.completed }
+  | beginJoin {s : FiberScopeState} (openScope : s.parent = .open) :
+      FiberScopeStep s { s with parent := .joining }
+  | joined {s : FiberScopeState} (joining : s.parent = .joining) (empty : s.pending = 0) :
+      FiberScopeStep s { s with parent := .joined }
+  | unwind {s : FiberScopeState} (joined : s.parent = .joined) (count : Nat) :
+      FiberScopeStep s { s with parent := .exited, frames := s.frames.drop count }
+
+inductive FiberScopeReachable (frames : List Nat) : FiberScopeState → Prop where
+  | start : FiberScopeReachable frames (.start frames)
+  | step {s t : FiberScopeState} :
+      FiberScopeReachable frames s → FiberScopeStep s t → FiberScopeReachable frames t
+
+def FiberScopeState.Sound (s : FiberScopeState) : Prop :=
+  s.pending = s.active.length ∧
+  (∀ f, f ∈ s.active → ∀ frame, frame ∈ f.borrows → frame ∈ s.frames) ∧
+  (∀ id, id ∈ s.started → (∃ f, f ∈ s.active ∧ f.id = id) ∨ id ∈ s.completed) ∧
+  (s.parent = .joined ∨ s.parent = .exited → s.pending = 0)
+
+private theorem fiber_scope_step_sound {s t : FiberScopeState}
+    (hs : s.Sound) (transition : FiberScopeStep s t) : t.Sound := by
+  rcases hs with ⟨hn, hlive, htracked, hclosed⟩
+  cases transition with
+  | spawn hopen hborrow =>
+    refine ⟨by simp [hn], ?_, ?_, ?_⟩
+    · intro f h
+      rcases List.mem_cons.mp h with rfl | h
+      · exact hborrow
+      · exact hlive _ h
+    · intro id h
+      rcases List.mem_cons.mp h with rfl | h
+      · exact Or.inl ⟨_, List.mem_cons_self .., rfl⟩
+      · rcases htracked _ h with ⟨f, hf, hid⟩ | hd
+        · exact Or.inl ⟨f, List.mem_cons_of_mem _ hf, hid⟩
+        · exact Or.inr hd
+    · intro closed
+      rcases closed with h | h <;> cases hopen.symm.trans h
+  | @schedule before after original _ heq _ =>
+    refine ⟨?_, ?_, ?_, hclosed⟩
+    · simpa only [heq, List.length_append, List.length_cons] using hn
+    · intro f h
+      rcases List.mem_append.mp h with hb | ha
+      · exact hlive _ (heq.symm ▸ List.mem_append_left _ hb)
+      · rcases List.mem_cons.mp ha with rfl | ha
+        · exact hlive original (heq.symm ▸
+            List.mem_append_right before ((List.mem_cons_self : original ∈ original :: after)))
+        · exact hlive _ (heq.symm ▸ List.mem_append_right _ (List.mem_cons_of_mem _ ha))
+    · intro id h
+      rcases htracked id h with ⟨f, hf, hid⟩ | hd
+      · rcases List.mem_append.mp (heq ▸ hf) with hb | ha
+        · exact Or.inl ⟨_, List.mem_append_left _ hb, hid⟩
+        · rcases List.mem_cons.mp ha with rfl | ha
+          · exact Or.inl ⟨_, List.mem_append_right _ (List.mem_cons_self ..), hid⟩
+          · exact Or.inl ⟨_, List.mem_append_right _ (List.mem_cons_of_mem _ ha), hid⟩
+      · exact Or.inr hd
+  | finish heq _ =>
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · simp only [hn, heq, List.length_append, List.length_cons, ← Nat.add_assoc,
+                 Nat.add_sub_cancel]
+    · intro f h
+      rcases List.mem_append.mp h with hb | ha
+      · exact hlive _ (heq.symm ▸ List.mem_append_left _ hb)
+      · exact hlive _ (heq.symm ▸ List.mem_append_right _ (List.mem_cons_of_mem _ ha))
+    · intro id h
+      rcases htracked id h with ⟨f, hf, hid⟩ | hd
+      · rcases List.mem_append.mp (heq ▸ hf) with hb | ha
+        · exact Or.inl ⟨_, List.mem_append_left _ hb, hid⟩
+        · rcases List.mem_cons.mp ha with rfl | ha
+          · exact Or.inr (List.mem_cons.mpr (Or.inl hid.symm))
+          · exact Or.inl ⟨_, List.mem_append_right _ ha, hid⟩
+      · exact Or.inr (List.mem_cons_of_mem _ hd)
+    · intro h
+      rw [hclosed h]
+  | beginJoin _ =>
+    refine ⟨hn, hlive, htracked, ?_⟩
+    intro closed
+    rcases closed with h | h <;> cases h
+  | joined _ he =>
+    exact ⟨hn, hlive, htracked, fun _ => he⟩
+  | unwind hj _ =>
+    have hz := hclosed (Or.inl hj)
+    have hempty := List.length_eq_zero_iff.mp (hn.symm.trans hz)
+    refine ⟨hn, ?_, htracked, fun _ => hz⟩
+    intro f hf
+    exact False.elim (List.not_mem_nil (hempty ▸ hf))
+
+private theorem reachable_fiber_scope_sound {frames : List Nat} {s : FiberScopeState}
+    (reachable : FiberScopeReachable frames s) : s.Sound := by
+  induction reachable with
+  | start =>
+    refine ⟨rfl, ?_, ?_, fun _ => rfl⟩
+    · intro _ hf
+      exact False.elim (List.not_mem_nil hf)
+    · intro _ hi
+      exact False.elim (List.not_mem_nil hi)
+  | step _ transition ih => exact fiber_scope_step_sound ih transition
+
+private theorem tracked_fibers_all_completed {s : FiberScopeState}
+    (hs : s.Sound) (closed : s.parent = .joined ∨ s.parent = .exited) :
+    s.active = [] ∧ ∀ id, id ∈ s.started → id ∈ s.completed := by
+  obtain ⟨hn, _, htracked, hclosed⟩ := hs
+  have hempty := List.length_eq_zero_iff.mp (hn.symm.trans (hclosed closed))
+  refine ⟨hempty, ?_⟩
+  intro id h
+  rcases htracked id h with ⟨f, hf, _⟩ | hc
+  · exact False.elim (List.not_mem_nil (hempty ▸ hf))
+  · exact hc
+
+theorem mn_fiber_scope_join_no_dangling_borrow
+    {frames : List Nat} {s : FiberScopeState} (reachable : FiberScopeReachable frames s) :
+    (∀ f, f ∈ s.active → ∀ frame, frame ∈ f.borrows → frame ∈ s.frames) ∧
+    (s.parent = .joined ∨ s.parent = .exited →
+      s.active = [] ∧ ∀ id, id ∈ s.started → id ∈ s.completed) ∧
+    (∀ t, FiberScopeStep s t → ∀ frame, frame ∈ s.frames → frame ∉ t.frames →
+      ∀ id, id ∈ s.started → id ∈ s.completed) := by
+  have hs := reachable_fiber_scope_sound reachable
+  refine ⟨hs.2.1, tracked_fibers_all_completed hs, ?_⟩
+  intro t transition frame live popped
+  cases transition with
+  | unwind hj _ => exact (tracked_fibers_all_completed hs (Or.inl hj)).2
+  | spawn | schedule | finish | beginJoin | joined => exact False.elim (popped live)
+
 end RainCore

@@ -1505,7 +1505,8 @@ static void emit_stmt_scope(Emitter *em, const Stmt *st) {
     uint32_t previous = em->scope_id;
     uint32_t base = em->managed_count;
     assert(base < RAIN_MANAGED_COUNT_MAX);
-    fprintf(em->out, "    {\n    Rain_Scope _scope_%u = {0};\n", sid);
+    fprintf(em->out, "    {\n    Rain_Scope _scope_%u = { .fibers = "
+                     "rain_fiber_active() || g_rain_caps.net_h == RAIN_CAP_EVENT };\n", sid);
     fprintf(em->out, "    uint32_t _cm_%u = rain_cleanup_push(rain_scope_join, &_scope_%u);\n",
             sid, sid);
     em->managed_kind[base] = MG_VAL;

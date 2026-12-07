@@ -69,6 +69,7 @@ LOCKED_THEOREMS = [
     "RainCore.non_escaping_closure_frame_sound",
     "RainCore.dir_cap_path_confinement",
     "RainCore.float_boundary_canon_equiv",
+    "RainCore.mn_fiber_scope_join_no_dangling_borrow",
 ]
 
 MOD_PFX = r"(?:(?:private|protected|noncomputable|partial|opaque)\s+)*"
@@ -256,6 +257,19 @@ def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
             print(f"FAIL [TamperTest] proof still accepted leaking {name}")
             return 1
         print(f"PASS [TamperTest] proof and definition lock rejected leaking {name}")
+
+    join_guard = "(empty : s.pending = 0)"
+    if source.count(join_guard) != 1:
+        print("FAIL [TamperTest] missing or ambiguous fiber join guard")
+        return 1
+    errors = audit_source(source.replace(join_guard, "(empty : True)"), baseline)
+    if not any(e.startswith("definition drift on 'inductive:FiberScopeStep'") for e in errors):
+        print("FAIL [TamperTest] missing baseline lock on fiber scope transitions")
+        return 1
+    if not any(e.startswith("lean kernel failed") for e in errors):
+        print("FAIL [TamperTest] proof still accepted a premature fiber join")
+        return 1
+    print("PASS [TamperTest] proof and definition lock rejected a premature fiber join")
 
     tampered_not = source + '\nnotation "spoof_sig" => True\n'
     if not audit_source(tampered_not, baseline):
