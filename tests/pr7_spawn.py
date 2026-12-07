@@ -72,13 +72,24 @@ fn bad() -> Result(Int, Int) {{
             assert chk.returncode != 0, chk.stdout
             assert code in {d["code"] for d in json.loads(chk.stdout)["diagnostics"]}, chk.stdout
         path.write_text(HEADER + """
+fn trapped(code: Int) -> Int {
+    let outcome = isolate {
+        let payload = "an owned value released by fiber-local isolate cleanup"
+        if bytes_len(read payload) > 0 {
+            panic(code)
+        }
+        yield -1
+    }
+    return unwrap_err_or(outcome, -1)
+}
+
 fn count() -> Int {
     with cown total = 0 {
         scope {
             for index in 0 .. 210 {
                 let ticket = Ticket { id: index }
                 spawn [total, take ticket] {
-                    let redeemed = redeem(take ticket)
+                    let redeemed = trapped(redeem(take ticket))
                     when (total) { total +%= redeemed }
                 }
             }
@@ -89,7 +100,9 @@ fn count() -> Int {
 }
 
 fn main() -> Int {
-    print_int(count())
+    handle Net with IoUring {
+        print_int(count())
+    }
     return 0
 }
 """)

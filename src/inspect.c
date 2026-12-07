@@ -50,7 +50,7 @@ static uint32_t declaration(const RefWalker *rw, TokKind kw, const char *name, u
 }
 
 static void print_symbol(RefWalker *rw, TokKind kw, const char *kind, const char *name,
-                         uint32_t line, const FnDef *fn) {
+                         uint32_t line, bool exported, const FnDef *fn) {
     uint32_t i = declaration(rw, kw, name, line);
     if (i == rw->count) { return; }
     const Token *id = &rw->tokens[i];
@@ -81,39 +81,75 @@ static void print_symbol(RefWalker *rw, TokKind kw, const char *kind, const char
     json_print_string(name);
     fputs(",\"kind\":", stdout);
     json_print_string(kind);
-    printf(",\"line\":%u,\"col\":%u,\"signature\":\"", line, id->col);
+    printf(",\"line\":%u,\"col\":%u,\"exported\":%s,\"signature\":\"",
+           line, id->col, exported ? "true" : "false");
     json_print_chars(rw->tokens[start].start, (size_t)(end - rw->tokens[start].start));
     fputs("\",\"effects\":", stdout);
     print_effects_array(fn != NULL ? fn->effects : 0u);
     putchar('}');
 }
 
-static void print_symbols(RefWalker *rw) {
+static void print_origin(const Program *p, const char *module, uint32_t line) {
+    const char *path = NULL;
+    for (uint32_t m = 0u; m < p->import_count; m++) {
+        if (strcmp(p->imports[m], module) == 0) { path = p->import_sources[m]; break; }
+    }
+    fputs(",\"origin_module\":", stdout);
+    json_print_string(module);
+    fputs(",\"origin_file\":", stdout);
+    if (path != NULL) {
+        json_print_string(path);
+        printf(",\"origin_line\":%u", line);
+    } else {
+        fputs("null,\"origin_line\":null", stdout);
+    }
+}
+
+static void print_selected_symbol(RefWalker *rw, bool imported, TokKind kw, const char *kind,
+                                  const char *name, const char *module, uint32_t line,
+                                  bool exported, const FnDef *fn) {
+    bool local = strcmp(module, rw->prog->module_name) == 0;
+    if (!imported && local) {
+        print_symbol(rw, kw, kind, name, line, exported, fn);
+    } else if (imported && !local && program_has_import(rw->prog, module)) {
+        if (!rw->first) { putchar(','); }
+        rw->first = false;
+        fputs("{\"name\":", stdout);
+        json_print_string(name);
+        fputs(",\"kind\":", stdout);
+        json_print_string(kind);
+        print_origin(rw->prog, module, line);
+        putchar('}');
+    }
+}
+
+static void print_symbols(RefWalker *rw, bool imported) {
     const Program *p = rw->prog;
     for (uint32_t i = 0u; i < p->struct_count; i++) {
         const StructDef *s = &p->structs[i];
-        if (strcmp(s->origin_module, p->module_name) != 0) { continue; }
-        print_symbol(rw, TK_STRUCT, "struct", s->name, s->line, NULL);
+        print_selected_symbol(rw, imported, TK_STRUCT, "struct", s->name, s->origin_module,
+                              s->line, s->is_pub, NULL);
     }
     for (uint32_t i = 0u; i < p->enum_count; i++) {
         const EnumDef *e = &p->enums[i];
-        if (strcmp(e->origin_module, p->module_name) != 0) { continue; }
-        print_symbol(rw, TK_ENUM, "enum", e->name, e->line, NULL);
+        print_selected_symbol(rw, imported, TK_ENUM, "enum", e->name, e->origin_module,
+                              e->line, e->is_pub, NULL);
     }
     for (uint32_t i = 0u; i < p->trait_count; i++) {
         const TraitDef *t = &p->traits[i];
-        if (strcmp(t->origin_module, p->module_name) != 0) { continue; }
-        print_symbol(rw, TK_TRAIT, "trait", t->name, t->line, NULL);
+        print_selected_symbol(rw, imported, TK_TRAIT, "trait", t->name, t->origin_module,
+                              t->line, t->is_pub, NULL);
     }
     for (uint32_t i = 0u; i < p->const_count; i++) {
         const ConstDef *c = &p->consts[i];
-        if (strcmp(c->origin_module, p->module_name) != 0) { continue; }
-        print_symbol(rw, TK_CONST, "const", c->name, c->line, NULL);
+        print_selected_symbol(rw, imported, TK_CONST, "const", c->name, c->origin_module,
+                              c->line, c->is_pub, NULL);
     }
     for (uint32_t i = 0u; i < p->fn_count; i++) {
         const FnDef *f = &p->fns[i];
-        if (strcmp(f->origin_module, p->module_name) != 0) { continue; }
-        print_symbol(rw, TK_FN, "function", f->name, f->line, f);
+        bool exported = f->is_pub && !f->is_extern && strcmp(f->name, "main") != 0;
+        print_selected_symbol(rw, imported, TK_FN, "function", f->name, f->origin_module,
+                              f->line, exported, f);
     }
 }
 
@@ -131,6 +167,7 @@ static void emit_ref(RefWalker *rw, const Token *id, const char *name, const cha
     printf(",\"line\":%u,\"col\":%u,\"def_module\":", id->line, id->col);
     json_print_string(module);
     if (local) { printf(",\"def_line\":%u,\"def_col\":%u", line, rw->tokens[i].col); }
+    else { print_origin(rw->prog, module, line); }
     putchar('}');
 }
 
@@ -302,7 +339,10 @@ void inspect_print_json(const Program *prog, const Program *checked, const Token
     diag_print_items(dl);
     fputs("],\"symbols\":[", stdout);
     RefWalker rw = {prog, tokens, count, true};
-    if (prog != NULL) { print_symbols(&rw); }
+    if (prog != NULL) { print_symbols(&rw, false); }
+    fputs("],\"imported_symbols\":[", stdout);
+    rw.first = true;
+    if (prog != NULL) { print_symbols(&rw, true); }
     fputs("],\"references\":[", stdout);
     if (prog != NULL) {
         rw.first = true;

@@ -19,6 +19,8 @@ KIND_MAP = {
     "const": 14,
 }
 
+COMPLETION_KIND = {"function": 3, "struct": 22, "enum": 13, "trait": 8, "const": 21}
+
 
 def uri_to_path(uri: str) -> pathlib.Path:
     parsed = urllib.parse.urlparse(uri)
@@ -98,6 +100,7 @@ def inspection_order(cli, entry, buffers, inputs):
 
 def inspection_error(path, message):
     return {"ok": False, "file": str(path), "module": "", "symbols": [], "references": [],
+            "imported_symbols": [],
             "diagnostics": [{"line": 1, "col": 1, "code": "R901", "message": message}]}
 
 
@@ -113,6 +116,18 @@ def compiler_json(cmd, path):
             pass
     detail = result.stderr.strip() or f"unexpected compiler response (exit {result.returncode})"
     return inspection_error(path, detail)
+
+
+def resolve_inspection_origins(info, exports):
+    info["imported_symbols"] = list(exports.values())
+    for ref in info.get("references", []):
+        key = (ref["def_module"], ref["kind"], ref["name"])
+        if symbol := exports.get(key):
+            ref.update(def_file=symbol["origin_file"], def_line=symbol["origin_line"],
+                       def_col=symbol["origin_col"], signature=symbol["signature"],
+                       origin_module=symbol["origin_module"], origin_file=symbol["origin_file"],
+                       origin_line=symbol["origin_line"], origin_col=symbol["origin_col"])
+    return info
 
 
 def inspect_project(cli, rainc, entry, buffers=None, forbid_comments=False, inputs=None):
@@ -136,23 +151,19 @@ def inspect_project(cli, rainc, entry, buffers=None, forbid_comments=False, inpu
                 args.append(str(source))
                 info = compiler_json([str(rainc), "inspect", *args], path)
                 if path == entry:
-                    for ref in info.get("references", []):
-                        if ref["def_module"] == info["module"]:
-                            continue
-                        key = (ref["def_module"], ref["kind"], ref["name"])
-                        if key in exports:
-                            target, sym = exports[key]
-                            ref.update(def_file=str(target), def_line=sym["line"],
-                                       def_col=sym["col"], signature=sym["signature"])
-                    return info
+                    return resolve_inspection_origins(info, exports)
                 if not info["ok"]:
                     return info
                 if path in edges[entry]:
                     for sym in info["symbols"]:
-                        exports[info["module"], sym["kind"], sym["name"]] = (path, sym)
+                        if sym["exported"]:
+                            key = (info["module"], sym["kind"], sym["name"])
+                            exports[key] = {**sym, "origin_module": info["module"],
+                                            "origin_file": str(path), "origin_line": sym["line"],
+                                            "origin_col": sym["col"]}
                 interfaces[path] = work / f"{i}.raini"
                 result = compiler_json(
-                    [str(rainc), "iface", *args, "-o", str(interfaces[path])], path
+                    [str(rainc), "iface", "--emit-lines", *args, "-o", str(interfaces[path])], path
                 )
                 if not result["ok"]:
                     return result
@@ -177,6 +188,32 @@ def source_range(lines, line, byte_col, width):
             "end": {"line": line, "character": start + width}}
 
 
+def qualified_prefix(text, line, character):
+    from rain_format import tokenize_rain
+
+    lines = text.split("\n")
+    if not (0 <= line < len(lines)) or character < 0:
+        return None
+    try:
+        raw = lines[line].encode("utf-16-le")
+        if 2 * character > len(raw):
+            return None
+        prefix = raw[:2 * character].decode("utf-16-le")
+        if not prefix or prefix[-1].isspace():
+            return None
+        tokens = tokenize_rain(prefix)
+    except ValueError:
+        return None
+    member = ""
+    if tokens and tokens[-1][0] in ("LOWER", "UPPER"):
+        member = tokens.pop()[1]
+    if len(tokens) >= 3 and tokens[-3] in (("PUNCT", "."), ("KW", "import")):
+        return None
+    if len(tokens) >= 2 and tokens[-2][0] == "UPPER" and tokens[-1] == ("PUNCT", "."):
+        return tokens[-2][1], member
+    return None
+
+
 class RainLspServer:
     def __init__(self) -> None:
         import rain as rain_cli
@@ -186,7 +223,17 @@ class RainLspServer:
         self.docs: Dict[str, str] = {}
         self.cache: Dict[str, Dict[str, Any]] = {}
         self.dependencies = {}
+        self.workspace_roots: List[pathlib.Path] = []
+        self.workspace_cache = {}
         self.shutdown_req = False
+
+    def set_workspace(self, params):
+        folders = params.get("workspaceFolders") or []
+        uris = [item["uri"] for item in folders] or [params.get("rootUri") or ""]
+        self.workspace_roots = [uri_to_path(uri) for uri in uris
+                                if urllib.parse.urlparse(uri).scheme == "file"]
+        if not self.workspace_roots and params.get("rootPath"):
+            self.workspace_roots.append(pathlib.Path(params["rootPath"]).resolve())
 
     def text(self, uri):
         if uri in self.docs:
@@ -272,6 +319,71 @@ class RainLspServer:
                         "kind": KIND_MAP.get(sym["kind"], 13), "range": rng, "selectionRange": rng})
         return out
 
+    def handle_completion(self, uri, line, character):
+        qualifier = qualified_prefix(self.text(uri), line, character)
+        if qualifier is None:
+            return []
+        module, prefix = qualifier
+        info = self.cache.get(uri) or self.inspect_uri(uri)
+        hits = [symbol for symbol in info.get("imported_symbols", [])
+                if symbol["origin_module"] == module and symbol["name"].startswith(prefix)]
+        return [{"label": symbol["name"], "detail": symbol["signature"],
+                 "kind": COMPLETION_KIND[symbol["kind"]]}
+                for symbol in sorted(hits, key=lambda item: item["name"])]
+
+    def workspace_files(self):
+        files = {uri_to_path(uri) for uri in self.docs}
+        for info in self.cache.values():
+            files.update(pathlib.Path(item["origin_file"]) for item in
+                         info.get("imported_symbols", []) if item.get("origin_file"))
+        for root in self.workspace_roots:
+            for directory, children, names in os.walk(root):
+                children[:] = [name for name in children if not name.startswith(".")]
+                for name in names:
+                    if name.endswith(".rain"):
+                        path = pathlib.Path(directory) / name
+                        if not path.is_symlink():
+                            files.add(path)
+        return sorted(files)
+
+    def workspace_module(self, path, overlay):
+        if overlay is not None:
+            with tempfile.TemporaryDirectory(prefix="rain-lsp-symbols-") as tmp:
+                source = pathlib.Path(tmp) / path.name
+                source.write_text(overlay, encoding="utf-8")
+                return compiler_json([str(self.rainc), "inspect", "--json", str(source)], path)
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        cached = self.workspace_cache.get(path)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        info = compiler_json([str(self.rainc), "inspect", "--json", str(path)], path)
+        self.workspace_cache[path] = (stamp, info)
+        return info
+
+    def handle_workspace_symbol(self, query):
+        overlays = {uri_to_path(uri): uri for uri in self.docs}
+        out = []
+        query = query.casefold()
+        for path in self.workspace_files():
+            uri = overlays.get(path, path.as_uri())
+            try:
+                info = self.workspace_module(path, self.docs.get(uri))
+                module = info["module"]
+                matches = [sym for sym in info["symbols"]
+                           if query in f"{module}.{sym['name']}".casefold()]
+                if not matches:
+                    continue
+                lines = self.text(uri).split("\n")
+            except (OSError, UnicodeError):
+                continue
+            for sym in matches:
+                name = sym["name"]
+                rng = source_range(lines, sym["line"], sym["col"], len(name))
+                out.append({"name": name, "kind": KIND_MAP.get(sym["kind"], 13),
+                            "containerName": module, "location": {"uri": uri, "range": rng}})
+        return out
+
     def refresh(self, stream, changed):
         path = uri_to_path(changed)
         for uri in self.docs:
@@ -311,6 +423,7 @@ class RainLspServer:
             req_id = msg.get("id")
             params = msg.get("params") or {}
             if method == "initialize":
+                self.set_workspace(params)
                 write_lsp_message(out_s, {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -320,9 +433,11 @@ class RainLspServer:
                             "hoverProvider": True,
                             "definitionProvider": True,
                             "documentSymbolProvider": True,
+                            "workspaceSymbolProvider": True,
+                            "completionProvider": {"triggerCharacters": ["."]},
                             "documentFormattingProvider": True,
                         },
-                        "serverInfo": {"name": "rain-lsp", "version": "0.6.0"},
+                        "serverInfo": {"name": "rain-lsp", "version": "0.7.0"},
                     },
                 })
             elif method == "shutdown":
@@ -363,6 +478,17 @@ class RainLspServer:
             elif method == "textDocument/documentSymbol":
                 uri = params.get("textDocument", {}).get("uri", "")
                 res = self.handle_symbols(uri)
+                write_lsp_message(out_s, {"jsonrpc": "2.0", "id": req_id, "result": res})
+            elif method == "textDocument/completion":
+                uri = params.get("textDocument", {}).get("uri", "")
+                pos = params.get("position", {})
+                try:
+                    res = self.handle_completion(uri, pos["line"], pos["character"])
+                except (OSError, UnicodeError, KeyError):
+                    res = []
+                write_lsp_message(out_s, {"jsonrpc": "2.0", "id": req_id, "result": res})
+            elif method == "workspace/symbol":
+                res = self.handle_workspace_symbol(params.get("query", ""))
                 write_lsp_message(out_s, {"jsonrpc": "2.0", "id": req_id, "result": res})
             elif method == "textDocument/formatting":
                 uri = params.get("textDocument", {}).get("uri", "")

@@ -2,6 +2,8 @@
 
 **An agent-first, formally verified native systems programming language — designed, spiked, and built in the open from day one.**
 
+The v0.7 work adds scoped fibers, direct callback specialization, a lexical Signal capability, and an audited OpenSSL 3 kit. See the [architecture plan](docs/research/14-v07-architecture-plan.md) and [pressure tests](docs/research/15-v07-pressure-test.md) for verification and release gates.
+
 > **Status: Rain v0.6 (Phases 0–10 Complete) — Second-Class Non-Escaping Closures & Effekt Capabilities, Remote TCP/UDP/DNS + `UnixSocket` + CWE-22 `Dir` + `Entropy`/`Process`, Boundary-Canon `Float64`, `std/{math,path,cli,http,utf8,crypto,json,sort,fmt}`, `rain inspect`/`lsp`/`lock`, Parallel VOPR (`5,000/5,000` HTTP Gateway + `5,000/5,000` Telemetry Node + `5,000/5,000` RESP/KV + `1,000/1,000` Raft-Lite Seeds), Self-Hosted Stage-2 == Stage-3 Parity & `31/31` Lean 4 Locked Soundness Proofs.**
 > Every architectural pillar in [`docs/CHARTER.md`](docs/CHARTER.md), [`docs/REFERENCE.md`](docs/REFERENCE.md), and [`docs/ROADMAP.md`](docs/ROADMAP.md) is implemented in a zero-dependency C17 Stage-0 compiler (`src/`) **with Stage-1 self-hosting (`stage1/rainc1.rain`)**, backed by a conflict-free Bison IELR(1) grammar (`%expect 0`), 31 locked constructive Lean `v4.36.0` soundness theorems + 128 SHA-256-locked definitions + 250-program differential oracle fuzzing, an exhaustive TLA+ TLC model of the real 64-bit version wait-ticket concurrency protocol, a parallel VOPR single-token deterministic simulator (`rain sim --jobs N`) covering TCP/UDP/DNS/UnixSocket/`Dir`/`Entropy`/`Process` and streaming/atomic-rename + torn-write WAL VFS, zero-GC `isolate { ... }` fault containment, zero-ambient OS capabilities (`kqueue`/`epoll` uncolored reactor), `rain.toml` + `rain.lock` + 9 pure-Rain `std/` modules, C17 `#line` DWARF source mapping, SHA-256-pinned C-ABI FFI, dual-OS GitHub Actions CI, and IDE/agent tooling (`rain inspect`, `rain lsp`, `rain lock`, `rain format`, `rain diff`, `rain sim`, `rain mcp`).
 
@@ -81,7 +83,7 @@ python3 tests/run_all.py
 | --- | --- |
 | `python3 tools/rain.py check [--json] [--sanitize] [--forbid-comments] FILE` | Type-, closure-, generic-, trait-, borrow-, NLL-, Wuffs/LUF-bounds/width-, linear-, `isolate`-, ABBA/concurrency-, and effect-check a module |
 | `python3 tools/rain.py inspect [--json] FILE` | Zero-codegen semantic inspection emitting diagnostics, symbols, signatures, effects, and references |
-| `python3 tools/rain.py lsp` | Start zero-dependency stdio JSON-RPC 2.0 Language Server (unsaved-buffer diagnostics, hover, go-to-definition, documentSymbol, formatting) |
+| `python3 tools/rain.py lsp` | Start the stdio language server with cross-file hover and definition, dot completion, workspace and document symbols, unsaved-buffer diagnostics, and formatting |
 | `python3 tools/rain.py lock [MANIFEST_OR_DIR]` | Resolve `{ path }` and `{ git, rev }` dependencies into deterministic SHA-256-verified `rain.lock` |
 | `python3 tools/rain.py build [--release] [--sanitize] [--ffi MANIFEST] FILE [-o OUT]` | Compile multi-module (`rain.toml` + `rain.lock` + `std/`) project + verified FFI archives in global LRU cache |
 | `python3 tools/rain.py run [--release] [--sanitize] [--ffi MANIFEST] FILE` | Build and execute native binary (`-O0` dev or `-O3 -flto=thin` release) |

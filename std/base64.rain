@@ -1,0 +1,245 @@
+module Base64
+
+const MAX_BUFFER: Int = 16777216
+
+fn digit(s: Int, url: Bool) -> Int {
+    if s < 26 {
+        return 65 +% s
+    }
+    if s < 52 {
+        return 71 +% s
+    }
+    if s < 62 {
+        return s -% 4
+    }
+    if url {
+        if s == 62 {
+            return 45
+        }
+        return 95
+    }
+    if s == 62 {
+        return 43
+    }
+    return 47
+}
+
+fn sextet(c: Int, url: Bool) -> Int {
+    if c >= 65 and c <= 90 {
+        return c -% 65
+    }
+    if c >= 97 and c <= 122 {
+        return c -% 71
+    }
+    if c >= 48 and c <= 57 {
+        return c +% 4
+    }
+    if (url and c == 45) or (not url and c == 43) {
+        return 62
+    }
+    if (url and c == 95) or (not url and c == 47) {
+        return 63
+    }
+    return -1
+}
+
+fn put_group(out: inout ByteBuf, group: Int, used: Int, url: Bool) -> Result(Unit, Int) {
+    try buf_push_byte(inout out, digit((group >> 18) & 63, url))
+    try buf_push_byte(inout out, digit((group >> 12) & 63, url))
+    if used > 1 {
+        try buf_push_byte(inout out, digit((group >> 6) & 63, url))
+    } else if not url {
+        try buf_push_byte(inout out, 61)
+    }
+    if used > 2 {
+        try buf_push_byte(inout out, digit(group & 63, url))
+    } else if not url {
+        try buf_push_byte(inout out, 61)
+    }
+    return ok(())
+}
+
+fn encode_to[r](input: Slice(r), out: inout ByteBuf, url: Bool) -> Result(Int, Int) {
+    let n = slice_len(input)
+    if n == 0 {
+        return ok(0)
+    }
+    if n > MAX_BUFFER {
+        return err(2)
+    }
+    let groups = try div_checked(n, 3)
+    let remainder = n -% (groups *% 3)
+    var size = groups *% 4
+    if remainder != 0 {
+        if url {
+            size = size +% remainder +% 1
+        } else {
+            size = size +% 4
+        }
+    }
+    if size > MAX_BUFFER -% buf_len(read out) {
+        return err(2)
+    }
+    with var staged = try buf_new(size) {
+        var group = 0
+        var used = 0
+        for c in input {
+            group = (group << 8) | c
+            used = used +% 1
+            if used == 3 {
+                try put_group(inout staged, group, used, url)
+                group = 0
+                used = 0
+            }
+        }
+        if used != 0 {
+            try put_group(inout staged, group << ((3 -% used) *% 8), used, url)
+        }
+        try buf_append_slice(inout out, try buf_slice(read staged, 0, size))
+        return ok(size)
+    } close buf_free(take staged)
+}
+
+fn digits_len[r](input: Slice(r), url: Bool) -> Result(Int, Int) {
+    let n = slice_len(input)
+    let digits = unwrap_or(slice_find_byte(input, 0, 61), n)
+    let padding = n -% digits
+    let tail = digits & 3
+    if tail == 1 {
+        return err(1)
+    }
+    if padding == 0 {
+        if not url and tail != 0 {
+            return err(1)
+        }
+        return ok(digits)
+    }
+    if tail == 0 or padding != 4 -% tail {
+        return err(1)
+    }
+    for i in digits .. n {
+        if input[i] != 61 {
+            return err(1)
+        }
+    }
+    return ok(digits)
+}
+
+fn read_groups[r](input: Slice(r), digits: Int, out: inout ByteBuf, url: Bool) -> Result(Unit, Int) {
+    var group = 0
+    var used = 0
+    let n = slice_len(input)
+    if digits < 0 or digits > n {
+        return err(1)
+    }
+    for i in 0 .. digits {
+        let c = input[i]
+        let digit = sextet(c, url)
+        if digit < 0 {
+            return err(1)
+        }
+        group = (group << 6) | digit
+        used = used +% 1
+        if used == 4 {
+            try buf_push_byte(inout out, (group >> 16) & 255)
+            try buf_push_byte(inout out, (group >> 8) & 255)
+            try buf_push_byte(inout out, group & 255)
+            group = 0
+            used = 0
+        }
+    }
+    if used == 2 {
+        if (group & 15) != 0 {
+            return err(1)
+        }
+        try buf_push_byte(inout out, (group >> 4) & 255)
+    } else if used == 3 {
+        if (group & 3) != 0 {
+            return err(1)
+        }
+        try buf_push_byte(inout out, (group >> 10) & 255)
+        try buf_push_byte(inout out, (group >> 2) & 255)
+    }
+    return ok(())
+}
+
+fn decode_to[r](input: Slice(r), out: inout ByteBuf, url: Bool) -> Result(Int, Int) {
+    if slice_len(input) == 0 {
+        return ok(0)
+    }
+    let digits = try digits_len(input, url)
+    let tail = digits & 3
+    var size = (digits >> 2) *% 3
+    if tail != 0 {
+        size = size +% tail -% 1
+    }
+    if size > MAX_BUFFER -% buf_len(read out) {
+        return err(2)
+    }
+    with var staged = try buf_new(size) {
+        try read_groups(input, digits, inout staged, url)
+        try buf_append_slice(inout out, try buf_slice(read staged, 0, size))
+        return ok(size)
+    } close buf_free(take staged)
+}
+
+pub fn encode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+    return encode_to(input, inout out, false)
+}
+
+pub fn decode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+    return decode_to(input, inout out, false)
+}
+
+pub fn encode_url[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+    return encode_to(input, inout out, true)
+}
+
+pub fn decode_url[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+    return decode_to(input, inout out, true)
+}
+
+fn check_vector(raw: Slice(static), encoded: Slice(static)) -> Result(Bool, Int) {
+    with var out = try buf_new(1) {
+        let written = try encode(raw, inout out)
+        if written != slice_len(encoded) or not slice_eq(try buf_slice(read out, 0, written), encoded) {
+            return ok(false)
+        }
+        buf_clear(inout out)
+        let decoded = try decode(encoded, inout out)
+        return ok(decoded == slice_len(raw) and slice_eq(try buf_slice(read out, 0, decoded), raw))
+    } close buf_free(take out)
+}
+
+test "RFC 4648 vectors" {
+    expect(try check_vector(str_slice(""), str_slice("")))
+    expect(try check_vector(str_slice("f"), str_slice("Zg==")))
+    expect(try check_vector(str_slice("fo"), str_slice("Zm8=")))
+    expect(try check_vector(str_slice("foo"), str_slice("Zm9v")))
+    expect(try check_vector(str_slice("foob"), str_slice("Zm9vYg==")))
+    expect(try check_vector(str_slice("fooba"), str_slice("Zm9vYmE=")))
+    expect(try check_vector(str_slice("foobar"), str_slice("Zm9vYmFy")))
+}
+
+test "URL alphabet and canonical tails" {
+    with var out = try buf_new(1) {
+        expect_eq(try decode_url(str_slice("-_8"), inout out), 2)
+        expect_eq(try buf_byte_at(read out, 0), 251)
+        expect_eq(try buf_byte_at(read out, 1), 255)
+        with var encoded = try buf_new(1) {
+            let raw = try buf_slice(read out, 0, 2)
+            expect_eq(try encode_url(raw, inout encoded), 3)
+            expect(slice_eq(try buf_slice(read encoded, 0, 3), str_slice("-_8")))
+        } close buf_free(take encoded)
+        expect_eq(try decode_url(str_slice("-_8="), inout out), 2)
+        expect_eq(try decode(str_slice("+/8="), inout out), 2)
+        expect_eq(unwrap_err_or(decode(str_slice("Zm9vZh=="), inout out), 99), 1)
+        expect_eq(unwrap_err_or(decode(str_slice("Zm9="), inout out), 99), 1)
+        expect_eq(unwrap_err_or(decode(str_slice("Zg"), inout out), 99), 1)
+        expect_eq(unwrap_err_or(decode(str_slice("Zg=Z"), inout out), 99), 1)
+        expect_eq(unwrap_err_or(decode(str_slice("Zm 8"), inout out), 99), 1)
+        expect_eq(unwrap_err_or(decode_url(str_slice("Z"), inout out), 99), 1)
+        expect_eq(unwrap_err_or(decode_url(str_slice("+/8="), inout out), 99), 1)
+        expect_eq(buf_len(read out), 6)
+    } close buf_free(take out)
+}

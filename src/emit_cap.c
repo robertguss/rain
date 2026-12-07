@@ -371,8 +371,11 @@ static void emit_env_stdio_runtime(FILE *o) {
     fprintf(o, "        g_rain_mock_stdio_bytes += (int64_t)ml;\n");
     fprintf(o, "        return (int64_t)ml;\n    }\n");
     fprintf(o, "    if (g_rain_caps.stdio_h != RAIN_CAP_OS) return 0LL;\n");
-    fprintf(o, "    fwrite(rain_bytes_ptr(msg), 1, ml, stdout); putchar('\\n');\n");
-    fprintf(o, "    return (int64_t)ml;\n}\n");
+    fputs("    flockfile(stdout);\n"
+          "    bool ok = fwrite(rain_bytes_ptr(msg), 1, ml, stdout) == ml &&\n"
+          "              fputc('\\n', stdout) != EOF;\n"
+          "    funlockfile(stdout);\n"
+          "    return ok ? (int64_t)ml : -1;\n}\n", o);
     fprintf(o, "static inline int64_t rain_stdio_mock_len(void) {\n");
     fprintf(o, "    return g_rain_mock_stdio_bytes;\n}\n");
 }

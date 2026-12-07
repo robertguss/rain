@@ -637,11 +637,15 @@ static void emit_isolate_storage(FILE *o) {
           "    uint32_t cleanup_top, isolate_top;\n"
           "} Rain_Unwind;\n"
           "__attribute__((weak)) _Thread_local Rain_Unwind g_rain_thread_unwind;\n"
-          "static inline Rain_Unwind *rain_current_unwind(void) {\n"
+          "static inline Rain_Unwind *rain_existing_unwind(void) {\n"
           "    if (!rain_fiber_active()) return &g_rain_thread_unwind;\n"
+          "    return g_rain_fiber_locals->slots[RAIN_SLOT_UNWIND].data;\n"
+          "}\n"
+          "static inline Rain_Unwind *rain_current_unwind(void) {\n"
+          "    Rain_Unwind *unwind = rain_existing_unwind();\n"
+          "    if (unwind) return unwind;\n"
           "    return rain_fiber_local(RAIN_SLOT_UNWIND, sizeof(Rain_Unwind), NULL, NULL);\n"
           "}\n"
-          "#define g_rain_cleanups (rain_current_unwind()->cleanups)\n"
           "#define g_rain_cleanup_top (rain_current_unwind()->cleanup_top)\n"
           "#define g_rain_isolates (rain_current_unwind()->isolates)\n"
           "#define g_rain_isolate_top (rain_current_unwind()->isolate_top)\n", o);
@@ -662,24 +666,36 @@ static void emit_isolate_runtime(FILE *o) {
     fprintf(o, "    if (chk && chk[0] == '1' && live != 0LL) {\n");
     fprintf(o, "        fprintf(stderr, \"RAIN_LEAK_DETECTED: %%lld\\n\", (long long)live);\n");
     fprintf(o, "        abort();\n    }\n}\n");
-    fprintf(o, "static inline uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx) {\n");
-    fprintf(o, "    uint32_t m = g_rain_cleanup_top;\n");
-    fprintf(o, "    if (g_rain_isolate_top > 0u) {\n");
-    fprintf(o, "        if (m >= RAIN_CLEANUP_MAX) abort();\n");
-    fprintf(o, "        g_rain_cleanups[m] = (Rain_CleanupEntry){ fn, ctx };\n");
-    fprintf(o, "        g_rain_cleanup_top = m + 1u;\n    }\n    return m;\n}\n");
-    fprintf(o, "static inline void rain_cleanup_pop_to(uint32_t mark) {\n");
-    fprintf(o, "    if (g_rain_cleanup_top > mark) g_rain_cleanup_top = mark;\n}\n");
-    fprintf(o, "static _Noreturn void rain_trap(int64_t code) {\n");
-    fprintf(o, "    if (g_rain_isolate_top > 0u) {\n");
-    fprintf(o, "        uint32_t idx = --g_rain_isolate_top;\n");
-    fprintf(o, "        Rain_IsolateFrame *f = &g_rain_isolates[idx];\n");
-    fprintf(o, "        f->trap_code = code;\n");
-    fprintf(o, "        while (g_rain_cleanup_top > f->cleanup_mark) {\n");
-    fprintf(o, "            g_rain_cleanup_top -= 1u;\n");
-    fprintf(o, "            Rain_CleanupEntry ce = g_rain_cleanups[g_rain_cleanup_top];\n");
-    fprintf(o, "            ce.fn(ce.ctx);\n        }\n");
-    fprintf(o, "        longjmp(f->jb, 1);\n    }\n    abort();\n}\n");
+    fputs("static inline uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx) {\n"
+          "    Rain_Unwind *unwind = rain_existing_unwind();\n"
+          "    if (!unwind) return 0u;\n"
+          "    uint32_t mark = unwind->cleanup_top;\n"
+          "    if (unwind->isolate_top > 0u) {\n"
+          "        if (mark >= RAIN_CLEANUP_MAX) abort();\n"
+          "        unwind->cleanups[mark] = (Rain_CleanupEntry){ fn, ctx };\n"
+          "        unwind->cleanup_top = mark + 1u;\n"
+          "    }\n"
+          "    return mark;\n"
+          "}\n"
+          "static inline void rain_cleanup_pop_to(uint32_t mark) {\n"
+          "    Rain_Unwind *unwind = rain_existing_unwind();\n"
+          "    if (unwind && unwind->cleanup_top > mark) unwind->cleanup_top = mark;\n"
+          "}\n"
+          "static _Noreturn void rain_trap(int64_t code) {\n"
+          "    Rain_Unwind *unwind = rain_existing_unwind();\n"
+          "    if (unwind && unwind->isolate_top > 0u) {\n"
+          "        uint32_t idx = --unwind->isolate_top;\n"
+          "        Rain_IsolateFrame *f = &unwind->isolates[idx];\n"
+          "        f->trap_code = code;\n"
+          "        while (unwind->cleanup_top > f->cleanup_mark) {\n"
+          "            unwind->cleanup_top -= 1u;\n"
+          "            Rain_CleanupEntry ce = unwind->cleanups[unwind->cleanup_top];\n"
+          "            ce.fn(ce.ctx);\n"
+          "        }\n"
+          "        longjmp(f->jb, 1);\n"
+          "    }\n"
+          "    abort();\n"
+          "}\n", o);
     fprintf(o, "static inline int rain_panic(int64_t code) { rain_trap(code); }\n");
 }
 
@@ -2139,10 +2155,11 @@ static void emit_iface_derive_prefix(FILE *o, const char derives[][RAIN_IDENT_LE
     fprintf(o, ") ");
 }
 
-static void emit_iface_enums_consts(FILE *o, const Program *prog) {
+static void emit_iface_enums_consts(FILE *o, const Program *prog, bool lines) {
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
         const EnumDef *ed = &prog->enums[i];
         if (!ed->is_pub || strcmp(ed->origin_module, prog->module_name) != 0) { continue; }
+        if (lines) { fprintf(o, "@%u\n", ed->line); }
         if (ed->type_param_count > 0u) {
             emit_iface_derive_prefix(o, ed->derives, ed->derive_count);
         }
@@ -2173,6 +2190,7 @@ static void emit_iface_enums_consts(FILE *o, const Program *prog) {
     for (uint32_t i = 0u; i < prog->const_count; i++) {
         const ConstDef *cd = &prog->consts[i];
         if (!cd->is_pub || strcmp(cd->origin_module, prog->module_name) != 0) { continue; }
+        if (lines) { fprintf(o, "@%u\n", cd->line); }
         if (strcmp(cd->type_ref->name, "Int") == 0) {
             if (cd->int_val == INT64_MIN) {
                 fprintf(o, "pub const %s: Int = (-9223372036854775807 - 1)\n", cd->name);
@@ -2296,13 +2314,14 @@ static void emit_iface_derived_impls(FILE *o, const Program *prog) {
     }
 }
 
-static void emit_iface_traits_impls(FILE *o, const Program *prog) {
+static void emit_iface_traits_impls(FILE *o, const Program *prog, bool lines) {
     for (uint32_t i = 0u; i < prog->trait_count; i++) {
         const TraitDef *td = &prog->traits[i];
         if (!td->is_pub || td->origin_module[0] == '\0' ||
             strcmp(td->origin_module, prog->module_name) != 0) {
             continue;
         }
+        if (lines) { fprintf(o, "@%u\n", td->line); }
         fprintf(o, "pub trait %s {\n", td->name);
         for (uint32_t m = 0u; m < td->method_count; m++) {
             const FnDef *fn = &td->methods[m];
@@ -2354,13 +2373,15 @@ bool emit_iface(const Program *prog, const char *out_path, const char *debug_pat
         diag_add(dl, "R901", 1u, 1u, "cannot open output interface file", "check output path");
         return false;
     }
-    if (debug_path != NULL) { fprintf(o, "@%zu\n%s\n", strlen(debug_path), debug_path); }
+    bool lines = debug_path != NULL;
+    if (lines) { fprintf(o, "@%zu\n%s\n@1\n", strlen(debug_path), debug_path); }
     if (prog->module_name[0] != '\0') {
         fprintf(o, "module %s\n", prog->module_name);
     }
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         const StructDef *sd = &prog->structs[i];
         if (!sd->is_pub || strcmp(sd->origin_module, prog->module_name) != 0) { continue; }
+        if (lines) { fprintf(o, "@%u\n", sd->line); }
         if (sd->type_param_count > 0u || sd->region_param_count > 0u) {
             emit_iface_derive_prefix(o, sd->derives, sd->derive_count);
         }
@@ -2379,8 +2400,8 @@ bool emit_iface(const Program *prog, const char *out_path, const char *debug_pat
         }
         fprintf(o, "}\n");
     }
-    emit_iface_enums_consts(o, prog);
-    emit_iface_traits_impls(o, prog);
+    emit_iface_enums_consts(o, prog, lines);
+    emit_iface_traits_impls(o, prog, lines);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         const FnDef *fn = &prog->fns[i];
         if (!fn->is_pub || fn->is_extern || fn->gen_base[0] != '\0' ||
@@ -2388,7 +2409,7 @@ bool emit_iface(const Program *prog, const char *out_path, const char *debug_pat
             strcmp(fn->name, "main") == 0 || strcmp(fn->origin_module, prog->module_name) != 0) {
             continue;
         }
-        if (debug_path != NULL && fn->type_param_count > 0u) { fprintf(o, "@%u\n", fn->line); }
+        if (lines) { fprintf(o, "@%u\n", fn->line); }
         emit_iface_fn(o, fn);
     }
     if (out_path != NULL) { fclose(o); }

@@ -741,6 +741,7 @@ typedef struct {
 typedef struct {
     char module_name[RAIN_IDENT_LEN_MAX];
     char imports[RAIN_IMPORT_COUNT_MAX][RAIN_IDENT_LEN_MAX];
+    const char *import_sources[RAIN_IMPORT_COUNT_MAX];
     uint32_t import_count;
     StructDef *structs;
     uint32_t struct_count;
