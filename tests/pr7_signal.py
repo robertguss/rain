@@ -61,6 +61,40 @@ static void *send_signals(void *unused) {
     return NULL;
 }
 
+typedef struct {
+    pthread_t target;
+    _Atomic bool waiting;
+} AcceptInterrupts;
+
+static void *interrupt_accept(void *raw) {
+    AcceptInterrupts *interrupts = raw;
+    const struct timespec interval = {0, 2000000L};
+    for (unsigned i = 0; i < 200u; i++) {
+        (void)nanosleep(&interval, NULL);
+        if (!atomic_load(&interrupts->waiting)) return NULL;
+        assert(pthread_kill(interrupts->target, SIGHUP) == 0);
+    }
+    atomic_store(&interrupts->waiting, false);
+    return NULL;
+}
+
+static void check_interrupted_accept(void) {
+    g_rain_caps.signal_h = RAIN_CAP_OS;
+    g_rain_caps.net_h = RAIN_CAP_OS;
+    assert(rain_signal_listen(SIGHUP).is_ok);
+    RainRes_TcpListener_Int listener = rain_tcp_listen(0);
+    assert(listener.is_ok);
+    AcceptInterrupts interrupts = {.target = pthread_self(), .waiting = true};
+    pthread_t sender;
+    assert(pthread_create(&sender, NULL, interrupt_accept, &interrupts) == 0);
+    RainRes_TcpStream_Int accepted = rain_tcp_accept_for(&listener.ok, 40);
+    bool returned_during_interrupts = atomic_exchange(&interrupts.waiting, false);
+    assert(pthread_join(sender, NULL) == 0);
+    (void)rain_tcp_close_listener(listener.ok);
+    assert(!accepted.is_ok && accepted.err == 12);
+    assert(returned_during_interrupts);
+}
+
 int main(void) {
     g_rain_caps.signal_h = RAIN_CAP_OS;
     assert(rain_signal_listen(SIGINT).is_ok);
@@ -79,6 +113,7 @@ int main(void) {
     assert(rain_signal_poll() == SIGHUP);
     assert(rain_signal_poll() == SIGTERM);
     assert(rain_signal_poll() == 0);
+    check_interrupted_accept();
     return 0;
 }
 """
@@ -132,7 +167,7 @@ def main():
             for d in json.loads(checked.stdout)["diagnostics"]
         ), checked.stdout
         check_native(source, env)
-    print("PASS [v0.7 Signal] native SIGINT/SIGTERM, full pipe, mock replay, and diagnostics")
+    print("PASS [v0.7 Signal] native signals, full pipe, interrupted accept, mock replay, and diagnostics")
 
 
 if __name__ == "__main__":
