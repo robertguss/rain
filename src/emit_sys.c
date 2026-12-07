@@ -149,6 +149,50 @@ static void emit_bytebuf_runtime(FILE *o) {
     fprintf(o, "        .ok = { .ptr = b->data + (uint32_t)s, .len = (uint32_t)n } };\n}\n");
 }
 
+static void emit_float_sys_runtime(FILE *o) {
+    assert(o != NULL);
+    fprintf(o, "static inline RainRes_Unit_Int rain_buf_append_float("
+               "Rain_ByteBuf *b, double x) {\n");
+    fprintf(o, "    char tmp[64]; int k = 0;\n");
+    fprintf(o, "    if (isnan(x)) { memcpy(tmp, \"NaN\", 3u); k = 3; }\n");
+    fprintf(o, "    else if (isinf(x)) {\n");
+    fprintf(o, "        if (signbit(x)) { memcpy(tmp, \"-Inf\", 4u); k = 4; }\n");
+    fprintf(o, "        else { memcpy(tmp, \"Inf\", 3u); k = 3; }\n    } else {\n");
+    fprintf(o, "        k = snprintf(tmp, sizeof(tmp), \"%%.17g\", x == 0.0 ? 0.0 : x);\n    }\n");
+    fprintf(o, "    if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))\n");
+    fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };\n");
+    fprintf(o, "    memcpy(b->data + b->len, tmp, (size_t)k); b->len += (uint32_t)k;\n");
+    fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
+    fprintf(o, "static inline RainRes_Float64_Int rain_slice_parse_float(Rain_Slice s) {\n");
+    fprintf(o, "    if (s.len == 0u || s.len >= 127u)\n");
+    fprintf(o, "        return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    uint32_t p = 0u;\n");
+    fprintf(o, "    if (s.ptr[p] == '+' || s.ptr[p] == '-') p++;\n");
+    fprintf(o, "    uint32_t d1 = 0u, d2 = 0u;\n");
+    fprintf(o, "    while (p < s.len && s.ptr[p] >= '0' && s.ptr[p] <= '9') { p++; d1++; }\n");
+    fprintf(o, "    if (p < s.len && s.ptr[p] == '.') {\n");
+    fprintf(o, "        p++;\n");
+    fprintf(o, "        while (p < s.len && s.ptr[p] >= '0' && s.ptr[p] <= '9') { p++; d2++; }\n");
+    fprintf(o, "    }\n");
+    fprintf(o, "    if (d1 == 0u && d2 == 0u)\n");
+    fprintf(o, "        return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    if (p < s.len && (s.ptr[p] == 'e' || s.ptr[p] == 'E')) {\n");
+    fprintf(o, "        p++;\n");
+    fprintf(o, "        if (p < s.len && (s.ptr[p] == '+' || s.ptr[p] == '-')) p++;\n");
+    fprintf(o, "        uint32_t ed = 0u;\n");
+    fprintf(o, "        while (p < s.len && s.ptr[p] >= '0' && s.ptr[p] <= '9') { p++; ed++; }\n");
+    fprintf(o, "        if (ed == 0u)\n");
+    fprintf(o, "            return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    }\n");
+    fprintf(o, "    if (p != s.len)\n");
+    fprintf(o, "        return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    char buf[128]; memcpy(buf, s.ptr, s.len); buf[s.len] = 0;\n");
+    fprintf(o, "    char *endp = NULL; double v = strtod(buf, &endp);\n");
+    fprintf(o, "    if (endp != buf + s.len || !isfinite(v))\n");
+    fprintf(o, "        return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    return (RainRes_Float64_Int){ .is_ok = true, .ok = v };\n}\n");
+}
+
 static void emit_file_buf_and_args_runtime(FILE *o) {
     assert(o != NULL);
     fprintf(o, "\n__attribute__((weak)) int g_rain_argc = 0;\n");
@@ -646,6 +690,7 @@ void emit_sys_runtime(FILE *o) {
     assert(o != NULL);
     emit_bytes_slice_ext_runtime(o);
     emit_bytebuf_runtime(o);
+    emit_float_sys_runtime(o);
     emit_file_buf_and_args_runtime(o);
     emit_file_ext_runtime(o);
     emit_file_rename_runtime(o);

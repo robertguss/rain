@@ -111,16 +111,27 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
     fns: Dict[str, Dict[str, Any]] = {}
     ffi_externs: Set[str] = set()
     top_stops = {
-        "module", "import", "pub", "value", "linear", "arena",
+        "module", "import", "pub", "derive", "value", "linear", "arena",
         "wire", "struct", "enum", "const", "trait", "impl", "extern", "fn", "test",
     }
 
     i = 0
     while i < n:
         is_pub = False
+        derives: List[str] = []
+        if toks[i][1] == "derive" and i + 1 < n and toks[i + 1][1] == "(":
+            dtoks, i = read_balanced(toks, i + 1, "(", ")")
+            derives = [t[1] for t in dtoks if t[0] == "UPPER"]
+            if i >= n:
+                break
         if toks[i][1] == "pub":
             is_pub = True
             i += 1
+            if i >= n:
+                break
+        if not derives and toks[i][1] == "derive" and i + 1 < n and toks[i + 1][1] == "(":
+            dtoks, i = read_balanced(toks, i + 1, "(", ")")
+            derives = [t[1] for t in dtoks if t[0] == "UPPER"]
             if i >= n:
                 break
         v = toks[i][1]
@@ -183,6 +194,9 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
             if is_pub:
                 pfx = f"{skind} " if skind else ""
                 pub_structs[sname] = f"{pfx}struct {sname}{gstr} {{ {render_inline(body)} }}"
+                for dtr in derives:
+                    dkey = f"{dtr} for {sname}{gstr}"
+                    pub_impls[dkey] = f"impl {dkey}"
             continue
         if v == "enum" and i + 1 < n:
             ename = toks[i + 1][1]
@@ -194,6 +208,9 @@ def parse_module_surface(path: pathlib.Path) -> Dict[str, Any]:
             body, i = read_balanced(toks, i, "{", "}")
             if is_pub:
                 pub_enums[ename] = f"enum {ename}{gstr} {{ {render_inline(body)} }}"
+                for dtr in derives:
+                    dkey = f"{dtr} for {ename}{gstr}"
+                    pub_impls[dkey] = f"impl {dkey}"
             continue
         if v == "const" and i + 2 < n and toks[i + 2][1] == ":":
             cname = toks[i + 1][1]

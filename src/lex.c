@@ -1,6 +1,8 @@
 #include "rainc.h"
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct {
@@ -75,7 +77,7 @@ static bool lexer_match_multi(Lexer *lx, uint8_t ch) {
         if (ch == '+' && n1 == '%' && n2 == '=') { k3 = TK_PLUS_WRAP_EQ; }
         else if (ch == '-' && n1 == '%' && n2 == '=') { k3 = TK_MINUS_WRAP_EQ; }
         if (k3 != TK_EOF) {
-            Token tok = {k3, lx->source + lx->index, 3u, lx->line, lx->col, 0};
+            Token tok = {k3, lx->source + lx->index, 3u, lx->line, lx->col, 0, 0.0};
             (void)lexer_push(lx, tok);
             lx->index += 3u;
             lx->col += 3u;
@@ -104,7 +106,7 @@ static bool lexer_match_multi(Lexer *lx, uint8_t ch) {
     if (kind == TK_EOF) {
         return false;
     }
-    Token tok = {kind, lx->source + lx->index, 2u, lx->line, lx->col, 0};
+    Token tok = {kind, lx->source + lx->index, 2u, lx->line, lx->col, 0, 0.0};
     (void)lexer_push(lx, tok);
     lx->index += 2u;
     lx->col += 2u;
@@ -138,6 +140,57 @@ static TokKind single_char_token(uint8_t ch) {
     }
 }
 
+static bool lexer_scan_float_tail(Lexer *lx, size_t start_index, uint32_t start_col) {
+    if (lx->index + 1u < lx->length_bytes && lx->source[lx->index] == '.' &&
+        isdigit((unsigned char)lx->source[lx->index + 1u])) {
+        lx->index += 1u;
+        lx->col += 1u;
+        while (lx->index < lx->length_bytes && isdigit((unsigned char)lx->source[lx->index])) {
+            lx->index += 1u;
+            lx->col += 1u;
+        }
+    }
+    if (lx->index < lx->length_bytes &&
+        (lx->source[lx->index] == 'e' || lx->source[lx->index] == 'E')) {
+        lx->index += 1u;
+        lx->col += 1u;
+        if (lx->index < lx->length_bytes &&
+            (lx->source[lx->index] == '+' || lx->source[lx->index] == '-')) {
+            lx->index += 1u;
+            lx->col += 1u;
+        }
+        size_t edig = lx->index;
+        while (lx->index < lx->length_bytes && isdigit((unsigned char)lx->source[lx->index])) {
+            lx->index += 1u;
+            lx->col += 1u;
+        }
+        if (lx->index == edig) {
+            diag_add(lx->dl, "R001", lx->line, start_col, "invalid float exponent",
+                     "provide digits after exponent 'e'");
+        }
+    }
+    size_t len = lx->index - start_index;
+    char buf[128];
+    double fv = 0.0;
+    if (len >= sizeof(buf)) {
+        diag_add(lx->dl, "R001", lx->line, start_col, "float literal too long",
+                 "shorten float literal");
+    } else {
+        memcpy(buf, lx->source + start_index, len);
+        buf[len] = '\0';
+        char *endp = NULL;
+        fv = strtod(buf, &endp);
+        if (endp != buf + len || !isfinite(fv)) {
+            diag_add(lx->dl, "R001", lx->line, start_col,
+                     "float literal overflows IEEE-754 Float64",
+                     "use a finite IEEE-754 binary64 literal");
+            fv = 0.0;
+        }
+    }
+    Token tok = {TK_FLOAT, lx->source + start_index, (uint32_t)len, lx->line, start_col, 0, fv};
+    return lexer_push(lx, tok);
+}
+
 static bool lexer_scan_number(Lexer *lx) {
     assert(lx != NULL);
     size_t start_index = lx->index;
@@ -154,6 +207,13 @@ static bool lexer_scan_number(Lexer *lx) {
         lx->index += 1u;
         lx->col += 1u;
     }
+    bool is_flt = (lx->index + 1u < lx->length_bytes && lx->source[lx->index] == '.' &&
+                   isdigit((unsigned char)lx->source[lx->index + 1u])) ||
+                  (lx->index < lx->length_bytes &&
+                   (lx->source[lx->index] == 'e' || lx->source[lx->index] == 'E'));
+    if (is_flt) {
+        return lexer_scan_float_tail(lx, start_index, start_col);
+    }
     if (overflow) {
         diag_add(lx->dl, "R001", lx->line, start_col,
                  "integer literal overflows 64-bit signed Int",
@@ -161,7 +221,7 @@ static bool lexer_scan_number(Lexer *lx) {
     }
     Token tok = {
         TK_INT, lx->source + start_index, (uint32_t)(lx->index - start_index),
-        lx->line, start_col, value
+        lx->line, start_col, value, 0.0
     };
     return lexer_push(lx, tok);
 }
@@ -193,7 +253,7 @@ static bool lexer_scan_ident(Lexer *lx) {
             kind = isupper((unsigned char)lx->source[start_index]) ? TK_UPPER : TK_LOWER;
         }
     }
-    Token tok = {kind, lx->source + start_index, len, lx->line, start_col, 0};
+    Token tok = {kind, lx->source + start_index, len, lx->line, start_col, 0, 0.0};
     return lexer_push(lx, tok);
 }
 
@@ -247,7 +307,7 @@ static bool lexer_scan_string(Lexer *lx) {
                  "string literal exceeds 65536 byte bound", "keep literals <= 65536 bytes");
         return false;
     }
-    Token tok = {TK_STR, lx->source + content_start, content_len, start_line, start_col, 0};
+    Token tok = {TK_STR, lx->source + content_start, content_len, start_line, start_col, 0, 0.0};
     return lexer_push(lx, tok);
 }
 
@@ -304,7 +364,7 @@ static bool lexer_scan_char(Lexer *lx) {
     lx->col += 1u;
     Token tok = {
         TK_CHAR, lx->source + start_index, (uint32_t)(lx->index - start_index),
-        start_line, start_col, val
+        start_line, start_col, val, 0.0
     };
     return lexer_push(lx, tok);
 }
@@ -366,7 +426,7 @@ static bool lexer_step(Lexer *lx) {
     }
     TokKind single = single_char_token(ch);
     if (single != TK_EOF) {
-        Token tok = {single, lx->source + lx->index, 1u, lx->line, lx->col, 0};
+        Token tok = {single, lx->source + lx->index, 1u, lx->line, lx->col, 0, 0.0};
         lx->index += 1u;
         lx->col += 1u;
         return lexer_push(lx, tok);
@@ -406,7 +466,7 @@ Token *lex_source(RainArena *arena, const char *source, size_t length_bytes,
             break;
         }
     }
-    Token eof_tok = {TK_EOF, source + length_bytes, 0u, lx.line, lx.col, 0};
+    Token eof_tok = {TK_EOF, source + length_bytes, 0u, lx.line, lx.col, 0, 0.0};
     lx.tokens[lx.token_count] = eof_tok;
     lx.token_count += 1u;
     assert(lx.token_count <= max_toks);

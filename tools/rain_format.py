@@ -237,6 +237,8 @@ def decl_group(first_kind: str, first_tok: str, second_tok: str) -> str:
         return "const"
     if first_tok == "extern" or (first_tok == "pub" and second_tok == "extern"):
         return "extern"
+    if first_tok == "derive":
+        return "derive"
     return "decl"
 
 
@@ -260,10 +262,12 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
             t1 = buf[1][1] if len(buf) > 1 else ""
             grp = decl_group(k0, t0, t1)
             if lines:
-                if prev_top_group == "comment":
+                if prev_top_group in ("comment", "derive"):
                     pass
-                elif grp == "comment" or grp == "decl" or grp != prev_top_group:
+                elif grp in ("comment", "decl", "derive") or grp != prev_top_group:
                     lines.append("")
+            if grp == "derive" and buf[-1][1] != ")":
+                grp = "decl"
             prev_top_group = grp
         lvl = len(stack) + (1 if cont_indent else 0)
         lines.append(f"{'    ' * lvl}{text}")

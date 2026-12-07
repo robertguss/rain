@@ -1,4 +1,5 @@
 #include "check_int.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -68,6 +69,42 @@ static bool eval_const_int(const Program *prog, const Expr *e, int64_t *out) {
     return false;
 }
 
+static bool eval_const_float(const Program *prog, const Expr *e, double *out) {
+    assert(prog != NULL);
+    assert(out != NULL);
+    if (e == NULL) { return false; }
+    if (e->kind == EX_FLOAT) { *out = e->u.float_value; return isfinite(*out); }
+    if (e->kind == EX_TYPE_ARG || e->kind == EX_VAR) {
+        const char *nm = (e->kind == EX_TYPE_ARG) ? e->u.type_arg_name : e->u.var_name;
+        const ConstDef *cd = find_const_def(prog, nm);
+        if (cd != NULL && cd->has_const_val && type_eq(cd->type_ref, &TY_FLOAT64)) {
+            *out = cd->float_val;
+            return isfinite(*out);
+        }
+        return false;
+    }
+    if (e->kind == EX_UNARY && e->u.unary.op == TK_MINUS) {
+        double v = 0.0;
+        if (!eval_const_float(prog, e->u.unary.operand, &v)) { return false; }
+        *out = -v;
+        return isfinite(*out);
+    }
+    if (e->kind == EX_BINARY) {
+        double a = 0.0;
+        double b = 0.0;
+        if (!eval_const_float(prog, e->u.binary.lhs, &a) ||
+            !eval_const_float(prog, e->u.binary.rhs, &b)) {
+            return false;
+        }
+        TokKind op = e->u.binary.op;
+        if (op == TK_PLUS) { *out = a + b; return isfinite(*out); }
+        if (op == TK_MINUS) { *out = a - b; return isfinite(*out); }
+        if (op == TK_STAR) { *out = a * b; return isfinite(*out); }
+        if (op == TK_SLASH) { *out = a / b; return isfinite(*out); }
+    }
+    return false;
+}
+
 void check_consts(Checker *ck) {
     assert(ck != NULL);
     for (uint32_t i = 0u; i < ck->prog->const_count; i++) {
@@ -88,6 +125,14 @@ void check_consts(Checker *ck) {
                          "Int const must be a compile-time constant expression",
                          "use integer/char literals, consts, and constant arithmetic");
             }
+        } else if (type_eq(cd->type_ref, &TY_FLOAT64)) {
+            if (eval_const_float(ck->prog, cd->init, &cd->float_val)) {
+                cd->has_const_val = true;
+            } else {
+                diag_add(ck->dl, "R303", cd->line, 1u,
+                         "Float64 const must be a finite compile-time constant expression",
+                         "use finite float literals, consts, and +/-/*// arithmetic");
+            }
         } else if (type_eq(cd->type_ref, &TY_BOOL) && cd->init->kind == EX_BOOL) {
             cd->bool_val = cd->init->u.bool_value;
             cd->has_const_val = true;
@@ -100,7 +145,7 @@ void check_consts(Checker *ck) {
         } else {
             diag_add(ck->dl, "R303", cd->line, 1u,
                      "unsupported const type or non-constant initializer",
-                     "const supports Int, Bool, Bytes, or Slice(static) literals");
+                     "const supports Int, Float64, Bool, Bytes, or Slice(static) literals");
         }
     }
 }
@@ -223,7 +268,12 @@ static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
         for (uint32_t i = 0u; i < sd->field_count; i++) {
             if (strcmp(sd->fields[i].name, lhs->u.field.field_name) == 0) {
                 TypeRef *ft = sd->fields[i].type_ref;
-                lhs->resolved_type = is_storage_width_type(ft) ? &TY_INT : ft;
+                if (is_storage_width_type(ft)) {
+                    lhs->resolved_type = is_float_storage_width(storage_width_by_name(ft->name))
+                                             ? &TY_FLOAT64 : &TY_INT;
+                } else {
+                    lhs->resolved_type = ft;
+                }
                 return lhs->resolved_type;
             }
         }
@@ -338,10 +388,13 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
     TypeRef *rt = check_expr(ck, st->u.assign_st.value, env, ret_ty, effs,
                              is_compound ? MODE_READ : MODE_TAKE);
     if (is_compound) {
-        if (!type_eq(lt, &TY_INT) || !type_eq(rt, &TY_INT)) {
+        bool ok_int = type_eq(lt, &TY_INT) && type_eq(rt, &TY_INT);
+        bool ok_flt = type_eq(lt, &TY_FLOAT64) && type_eq(rt, &TY_FLOAT64) &&
+                      (st->u.assign_st.op == TK_PLUSEQ || st->u.assign_st.op == TK_MINUSEQ);
+        if (!ok_int && !ok_flt) {
             diag_add(ck->dl, "R303", st->line, st->col,
-                     "compound assignment requires Int target and Int value",
-                     "use +=, -=, +%=, or -%= only on Int lvalues");
+                     "compound assignment requires matching Int (or +/-= on Float64)",
+                     "use +=, -=, +%=, or -%= on Int, or +=/-= on Float64");
         }
         return;
     }

@@ -89,6 +89,7 @@ typedef struct {
 } Checker;
 
 extern TypeRef TY_INT;
+extern TypeRef TY_FLOAT64;
 extern TypeRef TY_BOOL;
 extern TypeRef TY_UNIT;
 extern TypeRef TY_BYTES;

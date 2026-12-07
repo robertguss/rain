@@ -124,7 +124,7 @@ def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
             ]
         c_srcs = [str(p) for p in SRC_FILES if p.suffix == ".c"]
         res = subprocess.run(
-            [cc] + flags + c_srcs + ["-o", str(tmp)],
+            [cc] + flags + c_srcs + ["-lm", "-o", str(tmp)],
             text=True,
             capture_output=True,
         )
@@ -451,6 +451,7 @@ def build_module_obj(
             [
                 find_cc(),
                 "-std=c17",
+                "-ffp-contract=off",
                 "-Wall",
                 "-Wextra",
                 "-Wno-unused-function",
@@ -677,7 +678,7 @@ def build_rain_target(
             + extra
             + [str(o) for o in objs]
             + [str(a) for a in ffi_archives]
-            + ["-o", str(b_tmp)],
+            + ["-lm", "-o", str(b_tmp)],
             text=True,
             capture_output=True,
         )

@@ -513,6 +513,9 @@ static bool instantiate_struct(MonoCtx *ctx, const StructDef *gs, TypeRef *const
         }
     }
     ctx->prog->structs[ctx->prog->struct_count++] = sd;
+    synthesize_derived_for_struct(ctx->arena, ctx->prog,
+                                  &ctx->prog->structs[ctx->prog->struct_count - 1u],
+                                  false, ctx->dl);
     ctx->mono_count += 1u;
     ctx->changed = true;
     return true;
@@ -566,6 +569,9 @@ static bool instantiate_enum(MonoCtx *ctx, const EnumDef *ge, TypeRef *const *ta
         }
     }
     ctx->prog->enums[ctx->prog->enum_count++] = ed;
+    synthesize_derived_for_enum(ctx->arena, ctx->prog,
+                                &ctx->prog->enums[ctx->prog->enum_count - 1u],
+                                false, ctx->dl);
     ctx->mono_count += 1u;
     ctx->changed = true;
     return true;
@@ -820,6 +826,28 @@ static TypeRef *infer_sys_or_math_mono(MonoCtx *ctx, const char *c, TypeRef *t_i
     }
     if (strcmp(c, "file_rename") == 0 || strcmp(c, "file_remove") == 0 ||
         strcmp(c, "tcp_set_timeout") == 0) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "int_to_float") == 0 || strcmp(c, "float_from_bits") == 0 ||
+        strcmp(c, "float_abs") == 0 || strcmp(c, "float_sqrt") == 0 ||
+        strcmp(c, "float_floor") == 0 || strcmp(c, "float_ceil") == 0 ||
+        strcmp(c, "float_trunc") == 0 || strcmp(c, "float_min") == 0 ||
+        strcmp(c, "float_max") == 0 || strcmp(c, "float_fma") == 0) {
+        return type_make(ctx->arena, "Float64", NULL, NULL);
+    }
+    if (strcmp(c, "float_to_int") == 0) {
+        return type_make(ctx->arena, "Result", t_int, t_int);
+    }
+    if (strcmp(c, "slice_parse_float") == 0) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Float64", NULL, NULL),
+                         t_int);
+    }
+    if (strcmp(c, "float_is_nan") == 0 || strcmp(c, "float_is_finite") == 0) {
+        return type_make(ctx->arena, "Bool", NULL, NULL);
+    }
+    if (strcmp(c, "float_to_bits") == 0) { return t_int; }
+    if (strcmp(c, "print_float") == 0) { return type_make(ctx->arena, "Unit", NULL, NULL); }
+    if (strcmp(c, "buf_append_float") == 0) {
         return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
     }
     if (strcmp(c, "file_exists") == 0 || strcmp(c, "sim_is_active") == 0) {
@@ -1188,7 +1216,10 @@ static TypeRef *rewrite_field_or_idx(MonoCtx *ctx, Expr *e, MonoEnv *menv, uint3
         for (uint32_t i = 0u; i < sd->field_count; i++) {
             if (strcmp(sd->fields[i].name, e->u.field.field_name) == 0) {
                 TypeRef *ft = sd->fields[i].type_ref;
-                if (is_storage_width_type(ft)) { return type_make(ctx->arena, "Int", NULL, NULL); }
+                if (is_storage_width_type(ft)) {
+                    bool is_flt = is_float_storage_width(storage_width_by_name(ft->name));
+                    return type_make(ctx->arena, is_flt ? "Float64" : "Int", NULL, NULL);
+                }
                 if (is_wv) { return type_make(ctx->arena, "WireView", ft, bt->arg1); }
                 return ft;
             }
@@ -1252,6 +1283,7 @@ static TypeRef *rewrite_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv, TypeRef *exp_
     assert(menv != NULL);
     if (e == NULL || d >= RAIN_AST_DEPTH_MAX) { return NULL; }
     if (e->kind == EX_INT) { return type_make(ctx->arena, "Int", NULL, NULL); }
+    if (e->kind == EX_FLOAT) { return type_make(ctx->arena, "Float64", NULL, NULL); }
     if (e->kind == EX_BOOL) { return type_make(ctx->arena, "Bool", NULL, NULL); }
     if (e->kind == EX_UNIT) { return type_make(ctx->arena, "Unit", NULL, NULL); }
     if (e->kind == EX_STR) { return type_make(ctx->arena, "Bytes", NULL, NULL); }
@@ -1277,12 +1309,15 @@ static TypeRef *rewrite_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv, TypeRef *exp_
         return rewrite_expr(ctx, e->u.unary.operand, menv, NULL, d + 1u);
     }
     if (e->kind == EX_BINARY) {
-        (void)rewrite_expr(ctx, e->u.binary.lhs, menv, NULL, d + 1u);
+        TypeRef *lt = rewrite_expr(ctx, e->u.binary.lhs, menv, NULL, d + 1u);
         (void)rewrite_expr(ctx, e->u.binary.rhs, menv, NULL, d + 1u);
         TokKind op = e->u.binary.op;
         if (op == TK_EQEQ || op == TK_BANGEQ || op == TK_LT || op == TK_GT ||
             op == TK_LE || op == TK_GE || op == TK_AND || op == TK_OR) {
             return type_make(ctx->arena, "Bool", NULL, NULL);
+        }
+        if (lt != NULL && strcmp(lt->name, "Float64") == 0) {
+            return type_make(ctx->arena, "Float64", NULL, NULL);
         }
         return type_make(ctx->arena, "Int", NULL, NULL);
     }
@@ -1565,6 +1600,11 @@ static void mono_pass_once(MonoCtx *ctx) {
         for (uint32_t f = 0u; f < p->structs[i].field_count; f++) {
             rewrite_type(ctx, p->structs[i].fields[f].type_ref, p->structs[i].fields[f].line, 0u);
         }
+        if (p->structs[i].gen_base[0] != '\0' && p->structs[i].derive_count > 0u) {
+            uint32_t prev_ic = p->impl_count;
+            synthesize_derived_for_struct(ctx->arena, p, &p->structs[i], false, ctx->dl);
+            if (p->impl_count != prev_ic) { ctx->changed = true; }
+        }
     }
     uint32_t ec = p->enum_count;
     for (uint32_t i = 0u; i < ec; i++) {
@@ -1573,6 +1613,11 @@ static void mono_pass_once(MonoCtx *ctx) {
                 rewrite_type(ctx, p->enums[i].variants[v].fields[f],
                              p->enums[i].variants[v].line, 0u);
             }
+        }
+        if (p->enums[i].gen_base[0] != '\0' && p->enums[i].derive_count > 0u) {
+            uint32_t prev_ic = p->impl_count;
+            synthesize_derived_for_enum(ctx->arena, p, &p->enums[i], false, ctx->dl);
+            if (p->impl_count != prev_ic) { ctx->changed = true; }
         }
     }
     for (uint32_t i = 0u; i < p->const_count; i++) {
@@ -1622,6 +1667,11 @@ static void ensure_decl_capacity(RainArena *arena, Program *prog) {
         memcpy(fb, prog->fns, sizeof(FnDef) * (size_t)prog->fn_count);
     }
     prog->fns = fb;
+    ImplDef *ib = (ImplDef *)arena_alloc(arena, sizeof(ImplDef) * RAIN_IMPL_COUNT_MAX);
+    if (prog->impl_count > 0u) {
+        memcpy(ib, prog->impls, sizeof(ImplDef) * (size_t)prog->impl_count);
+    }
+    prog->impls = ib;
 }
 
 void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl) {

@@ -196,6 +196,7 @@ def check_examples(cache_dir: pathlib.Path) -> None:
         ("examples/v04c_io_std.rain", ["8192", "19", "1", "0"]),
         ("examples/workloads/resp_db.rain", ["1111"]),
         ("examples/v05a_sso_for.rain", ["9693", "99", "879"]),
+        ("examples/v05b_float_derive.rain", ["3.1415926535897931"]),
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for rel, want in expected:
@@ -4433,6 +4434,224 @@ def check_v05a_sso_and_for(cache_dir: pathlib.Path) -> None:
     )
 
 
+def check_v05b_float_and_derive(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    tr = run_cmd(
+        [sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v05b_float_derive.rain"],
+        env=env,
+    )
+    if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+        raise AssertionError(f"v05b inline test failed: {tr.stdout} {tr.stderr}")
+
+    sr = run_cmd(
+        [
+            sys.executable,
+            str(RAIN_CLI),
+            "sim",
+            "--faults",
+            "oom",
+            "--rate",
+            "20",
+            "--seeds",
+            "50",
+            "--jobs",
+            "4",
+            "--json",
+            "examples/v05b_float_derive.rain",
+        ],
+        env=env,
+    )
+    if sr.returncode != 0:
+        raise AssertionError(f"v05b OOM sim failed: {sr.stdout} {sr.stderr}")
+    srep = json.loads(sr.stdout)
+    if not srep.get("ok") or srep.get("passed") != 50 or srep.get("faults_injected", 0) <= 0:
+        raise AssertionError(f"v05b OOM sim report unexpected: {srep}")
+
+    with tempfile.TemporaryDirectory(prefix="rain-v05b-") as td_s:
+        td = pathlib.Path(td_s)
+        lib = td / "derive_lib.rain"
+        app = td / "derive_app.rain"
+        lib.write_text(
+            "module DeriveLib\n"
+            "pub const RATE: Float64 = 2.5\n"
+            "derive(Eq, Hash, Ord)\n"
+            "pub struct Key {\n"
+            "    name: Bytes,\n"
+            "    score: f64\n"
+            "}\n"
+            "derive(Eq, Hash, Ord)\n"
+            "pub enum Msg {\n"
+            "    Empty,\n"
+            "    Data(Bytes)\n"
+            "}\n"
+            "derive(Eq, Hash, Ord)\n"
+            "pub struct Box2[A, B] {\n"
+            "    a: A,\n"
+            "    b: B\n"
+            "}\n"
+        )
+        app.write_text(
+            "module DeriveApp\n"
+            "import DeriveLib\n"
+            "import std.Sort\n"
+            "fn run_check() -> Result(Int, Int) {\n"
+            "    let k1 = Key { name: \"long-cross-module-heap-key-string\", score: -0.0 }\n"
+            "    let k2 = Key { name: \"long-cross-module-heap-key-string\", score: 0.0 }\n"
+            "    if not Eq.eq(read k1, read k2) or Hash.hash(read k1) != Hash.hash(read k2) {\n"
+            "        return err(1)\n"
+            "    }\n"
+            "    with var m = try map_new(Key, Int, 8) {\n"
+            "        try map_put(inout m, k1, 55)\n"
+            "        let got = try map_get(read m, read k2)\n"
+            "        if got != 55 { return err(2) }\n"
+            "    } close map_free(take m)\n"
+            "    let m1 = Msg.Data(\"cross-module-enum-heap-bytes-string\")\n"
+            "    let m2 = Msg.Data(\"cross-module-enum-heap-bytes-string\")\n"
+            "    if not Eq.eq(read m1, read m2) or Ord.cmp(read m1, read m2) != 0 {\n"
+            "        return err(3)\n"
+            "    }\n"
+            "    with var xs = try list_new(Box2(Int, Bytes), 4) {\n"
+            "        try list_push(inout xs, Box2(Int, Bytes) { a: 2, b: \"b\" })\n"
+            "        try list_push(inout xs, Box2(Int, Bytes) { a: 1, b: \"a\" })\n"
+            "        Sort.sort_list(inout xs)\n"
+            "        let first = try list_get(read xs, 0)\n"
+            "        if first.a != 1 { return err(4) }\n"
+            "    } close list_free(take xs)\n"
+            "    let iv = try float_to_int(RATE * 4.0)\n"
+            "    return ok(iv)\n"
+            "}\n"
+            "fn main() -> Int {\n"
+            "    match run_check() {\n"
+            "        ok(v) => { print_int(v)\n return 0 }\n"
+            "        err(e) => { print_int(e)\n return 1 }\n"
+            "    }\n"
+            "}\n"
+        )
+        xr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(app)], env=env)
+        if xr.returncode != 0 or xr.stdout.strip() != "10":
+            raise AssertionError(
+                f"v05b cross-module derive run failed: rc={xr.returncode} out={xr.stdout} err={xr.stderr}"
+            )
+
+        d1 = td / "d1.rain"
+        d2 = td / "d2.rain"
+        d3 = td / "d3.rain"
+        d4 = td / "d4.rain"
+        d1.write_text("module D\nderive(Eq, Hash)\npub value struct P { x: f64 }\n")
+        d2.write_text("module D\nderive(Eq, Hash, Ord)\npub value struct P { x: f64 }\n")
+        d3.write_text("module D\nderive(Eq)\npub value struct P { x: f64 }\n")
+        d4.write_text(
+            "module D\npub value struct P { x: f64 }\n"
+            "impl Eq for P { fn eq(a: read P, b: read P) -> Bool { return Eq.eq(a.x, b.x) } }\n"
+        )
+        r_add = json.loads(
+            run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(d1), str(d2)], env=env).stdout
+        )
+        if r_add["breaking"] or "Ord for P" not in r_add["pub_impls"]["added"]:
+            raise AssertionError(f"v05b rain diff add derive unexpected: {r_add}")
+        r_rem = json.loads(
+            run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(d1), str(d3)], env=env).stdout
+        )
+        if not r_rem["breaking"] or "Hash for P" not in r_rem["pub_impls"]["removed"]:
+            raise AssertionError(f"v05b rain diff remove derive unexpected: {r_rem}")
+        r_eqv = json.loads(
+            run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(d3), str(d4)], env=env).stdout
+        )
+        if r_eqv["breaking"]:
+            raise AssertionError(f"v05b rain diff derive->manual should not break: {r_eqv}")
+
+        neg_cases = [
+            (
+                "derive_dup_manual_impl",
+                "derive(Eq)\nvalue struct S { x: Int }\n"
+                "impl Eq for S { fn eq(a: read S, b: read S) -> Bool { return a.x == b.x } }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_linear_struct",
+                "derive(Eq)\nlinear struct L { x: Int }\nfn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_arena_struct",
+                "derive(Eq)\narena struct A { x: Int }\nfn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_unknown_trait",
+                "derive(Bogus)\nvalue struct S { x: Int }\nfn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_dup_trait",
+                "derive(Eq, Eq)\nvalue struct S { x: Int }\nfn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_missing_field_impl",
+                "value struct NoEq { x: Int }\n"
+                "derive(Eq)\nvalue struct Wrap { inner: NoEq }\n"
+                "fn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_on_fn",
+                "derive(Eq)\nfn main() -> Int { return 0 }\n",
+                "R315",
+            ),
+            (
+                "derive_generic_missing_bound",
+                "value struct NoOrd { x: Int }\n"
+                "derive(Ord)\nvalue struct Box1[T] { v: T }\n"
+                "fn main() -> Int {\n"
+                "    let a = Box1(NoOrd) { v: NoOrd { x: 1 } }\n"
+                "    let b = Box1(NoOrd) { v: NoOrd { x: 2 } }\n"
+                "    return Ord.cmp(read a, read b)\n"
+                "}\n",
+                "R315",
+            ),
+            (
+                "float_int_add_mismatch",
+                "fn main() -> Int { let x = 1 + 1.0\n _ = x\n return 0 }\n",
+                "R303",
+            ),
+            (
+                "float_overflow_literal",
+                "fn main() -> Int { let x = 1.0e400\n _ = x\n return 0 }\n",
+                "R001",
+            ),
+            (
+                "f32_standalone_var",
+                "fn main() -> Int { let x: f32 = 1.0\n _ = x\n return 0 }\n",
+                "R303",
+            ),
+            (
+                "float_modulo_rejected",
+                "fn main() -> Int { let x = 1.5 % 1.0\n _ = x\n return 0 }\n",
+                "R303",
+            ),
+            (
+                "float_wrap_add_rejected",
+                "fn main() -> Int { let x = 1.5 +% 1.0\n _ = x\n return 0 }\n",
+                "R303",
+            ),
+        ]
+        for cname, src, want_code in neg_cases:
+            p = td / f"{cname}.rain"
+            p.write_text(src)
+            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            if r.returncode == 0 or want_code not in r.stdout:
+                raise AssertionError(
+                    f"v05b negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
+                )
+    print(
+        f"PASS [v0.5b Float64 + derive(Eq, Hash, Ord)] inline tests, 50/50 OOM sim "
+        f"({srep['faults_injected']} faults, 0 leaks), cross-module .raini, rain diff, "
+        f"{len(neg_cases)} negative safety gates"
+    )
+
+
 def main() -> int:
     before = snapshot_repo_files()
 
@@ -4468,6 +4687,7 @@ def main() -> int:
         check_v04d_resp_db_vopr_hammer(cache_dir)
         check_v04_adversarial_regressions(cache_dir)
         check_v05a_sso_and_for(cache_dir)
+        check_v05b_float_and_derive(cache_dir)
         check_deterministic_sim(cache_dir)
         check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)

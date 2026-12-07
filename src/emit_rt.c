@@ -165,6 +165,7 @@ void c_type_name(const TypeRef *ty, char buf[128]) {
     assert(ty != NULL);
     assert(buf != NULL);
     if (strcmp(ty->name, "Int") == 0) { strcpy(buf, "int64_t"); return; }
+    if (strcmp(ty->name, "Float64") == 0) { strcpy(buf, "double"); return; }
     if (strcmp(ty->name, "Bool") == 0) { strcpy(buf, "bool"); return; }
     if (strcmp(ty->name, "Unit") == 0) { strcpy(buf, "int"); return; }
     if (strcmp(ty->name, "Bytes") == 0) { strcpy(buf, "Rain_Bytes"); return; }
@@ -658,6 +659,56 @@ static void emit_math_runtime(FILE *o) {
     fprintf(o, "    if (v < 0 || v > 255) rain_trap(92LL); return (uint8_t)v;\n}\n");
 }
 
+static void emit_float_runtime(FILE *o) {
+    fprintf(o, "\nstatic inline double rain_float_canon(double x) {\n");
+    fprintf(o, "    if (isnan(x)) { uint64_t b = 0x7ff8000000000000ull; double d;\n");
+    fprintf(o, "        memcpy(&d, &b, 8u); return d; }\n    return x;\n}\n");
+    fprintf(o, "static inline int64_t rain_float_to_bits(double x) {\n");
+    fprintf(o, "    double c = rain_float_canon(x); uint64_t b = 0ull;\n");
+    fprintf(o, "    memcpy(&b, &c, 8u); return (int64_t)b;\n}\n");
+    fprintf(o, "static inline double rain_float_from_bits(int64_t bits) {\n");
+    fprintf(o, "    uint64_t b = (uint64_t)bits; double d = 0.0;\n");
+    fprintf(o, "    memcpy(&d, &b, 8u); return rain_float_canon(d);\n}\n");
+    fprintf(o, "static inline uint64_t rain_float64_order_key(double x) {\n");
+    fprintf(o, "    uint64_t b = 0ull;\n");
+    fprintf(o, "    if (isnan(x)) { b = 0x7ff8000000000000ull; }\n");
+    fprintf(o, "    else if (x == 0.0) { b = 0ull; }\n");
+    fprintf(o, "    else { memcpy(&b, &x, 8u); }\n");
+    fprintf(o, "    return (b >> 63u) ? ~b : (b ^ 0x8000000000000000ull);\n}\n");
+    fprintf(o, "static inline double rain_int_to_float(int64_t x) { return (double)x; }\n");
+    fprintf(o, "static inline RainRes_Int_Int rain_float_to_int(double x) {\n");
+    fprintf(o, "    if (isnan(x) || isinf(x) || x < -9223372036854775808.0 ||\n");
+    fprintf(o, "        x >= 9223372036854775808.0)\n");
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)x };\n}\n");
+    fprintf(o, "static inline bool rain_float_is_nan(double x) { return isnan(x) != 0; }\n");
+    fprintf(o, "static inline bool rain_float_is_finite(double x) { return isfinite(x) != 0; }\n");
+    fprintf(o, "static inline double rain_float_abs(double x) {\n"
+               "    return rain_float_canon(fabs(x));\n}\n");
+    fprintf(o, "static inline double rain_float_sqrt(double x) {\n"
+               "    return rain_float_canon(sqrt(x));\n}\n");
+    fprintf(o, "static inline double rain_float_floor(double x) {\n"
+               "    return rain_float_canon(floor(x));\n}\n");
+    fprintf(o, "static inline double rain_float_ceil(double x) {\n"
+               "    return rain_float_canon(ceil(x));\n}\n");
+    fprintf(o, "static inline double rain_float_trunc(double x) {\n"
+               "    return rain_float_canon(trunc(x));\n}\n");
+    fprintf(o, "static inline double rain_float_min(double a, double b) {\n");
+    fprintf(o, "    if (isnan(a) || isnan(b)) return rain_float_canon(NAN);\n");
+    fprintf(o, "    if (a == 0.0 && b == 0.0) return signbit(a) ? a : b;\n");
+    fprintf(o, "    return a < b ? a : b;\n}\n");
+    fprintf(o, "static inline double rain_float_max(double a, double b) {\n");
+    fprintf(o, "    if (isnan(a) || isnan(b)) return rain_float_canon(NAN);\n");
+    fprintf(o, "    if (a == 0.0 && b == 0.0) return signbit(a) ? b : a;\n");
+    fprintf(o, "    return a > b ? a : b;\n}\n");
+    fprintf(o, "static inline double rain_float_fma(double a, double b, double c) {\n");
+    fprintf(o, "    return rain_float_canon(fma(a, b, c));\n}\n");
+    fprintf(o, "static inline int rain_print_float(double x) {\n");
+    fprintf(o, "    if (isnan(x)) { puts(\"NaN\"); return 0; }\n");
+    fprintf(o, "    if (isinf(x)) { puts(signbit(x) ? \"-Inf\" : \"Inf\"); return 0; }\n");
+    fprintf(o, "    printf(\"%%.17g\\n\", x == 0.0 ? 0.0 : x); return 0;\n}\n");
+}
+
 static void emit_bytes_sso_core(FILE *o) {
     fprintf(o, "\nstatic inline const uint8_t *rain_bytes_ptr(const Rain_Bytes *b) {\n");
     fprintf(o, "    return b->tag == RAIN_BYTES_HEAP_TAG ? b->u.heap.ptr : b->u.inl;\n}\n");
@@ -816,6 +867,16 @@ static void emit_trait_prim_runtime(FILE *o) {
     fprintf(o, "static inline int64_t rain___trait_Ord_Slice_cmp("
                "const Rain_Slice *a, const Rain_Slice *b) "
                "{ return rain_cmp_raw_bytes(a->ptr, a->len, b->ptr, b->len); }\n");
+    fprintf(o, "static inline bool rain___trait_Eq_Float64_eq("
+               "const double *a, const double *b) "
+               "{ return rain_float64_order_key(*a) == rain_float64_order_key(*b); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Hash_Float64_hash(const double *x) "
+               "{ return (int64_t)rain_mix_u64(rain_float64_order_key(*x)); }\n");
+    fprintf(o, "static inline int64_t rain___trait_Ord_Float64_cmp("
+               "const double *a, const double *b) {\n");
+    fprintf(o, "    uint64_t ka = rain_float64_order_key(*a);\n");
+    fprintf(o, "    uint64_t kb = rain_float64_order_key(*b);\n");
+    fprintf(o, "    return ka < kb ? -1LL : (ka > kb ? 1LL : 0LL);\n}\n");
 }
 
 static void emit_drop_clone_struct(FILE *o, const Program *prog, const StructDef *sd) {
@@ -1464,14 +1525,17 @@ static void emit_all_user_and_result_types(FILE *o, const Program *prog, TypeCol
         emit_val_type_ready(tc, &et, 0u);
     }
     TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u};
+    TypeRef tf = {"Float64", NULL, NULL, {NULL}, 0u};
     TypeRef tu = {"Unit", NULL, NULL, {NULL}, 0u};
     TypeRef ts = {"Slice", NULL, NULL, {NULL}, 0u};
     TypeRef tb = {"Bytes", NULL, NULL, {NULL}, 0u};
     TypeRef tri = {"Result", &ti, &ti, {NULL}, 0u};
+    TypeRef trf = {"Result", &tf, &ti, {NULL}, 0u};
     TypeRef tru = {"Result", &tu, &ti, {NULL}, 0u};
     TypeRef trs = {"Result", &ts, &ti, {NULL}, 0u};
     TypeRef trb = {"Result", &tb, &ti, {NULL}, 0u};
     emit_result_typedef(tc, &tri);
+    emit_result_typedef(tc, &trf);
     emit_result_typedef(tc, &tru);
     emit_result_typedef(tc, &trs);
     emit_result_typedef(tc, &trb);
@@ -1588,6 +1652,26 @@ static void emit_wire_endian_helpers(FILE *o) {
     fprintf(o, "static inline void rain_wr_u64_be(uint8_t *p, uint64_t v) {\n");
     fprintf(o, "    rain_wr_u32_be(p, (uint32_t)(v >> 32u));\n");
     fprintf(o, "    rain_wr_u32_be(p + 4u, (uint32_t)v);\n}\n");
+    fprintf(o, "static inline float rain_rd_f32_le(const uint8_t *p) {\n");
+    fprintf(o, "    uint32_t b = rain_rd_u32_le(p); float f; memcpy(&f, &b, 4u); return f;\n}\n");
+    fprintf(o, "static inline float rain_rd_f32_be(const uint8_t *p) {\n");
+    fprintf(o, "    uint32_t b = rain_rd_u32_be(p); float f; memcpy(&f, &b, 4u); return f;\n}\n");
+    fprintf(o, "static inline double rain_rd_f64_le(const uint8_t *p) {\n");
+    fprintf(o, "    uint64_t b = rain_rd_u64_le(p); double d; memcpy(&d, &b, 8u);\n");
+    fprintf(o, "    return rain_float_canon(d);\n}\n");
+    fprintf(o, "static inline double rain_rd_f64_be(const uint8_t *p) {\n");
+    fprintf(o, "    uint64_t b = rain_rd_u64_be(p); double d; memcpy(&d, &b, 8u);\n");
+    fprintf(o, "    return rain_float_canon(d);\n}\n");
+    fprintf(o, "static inline void rain_wr_f32_le(uint8_t *p, float v) {\n");
+    fprintf(o, "    uint32_t b = 0u; memcpy(&b, &v, 4u); rain_wr_u32_le(p, b);\n}\n");
+    fprintf(o, "static inline void rain_wr_f32_be(uint8_t *p, float v) {\n");
+    fprintf(o, "    uint32_t b = 0u; memcpy(&b, &v, 4u); rain_wr_u32_be(p, b);\n}\n");
+    fprintf(o, "static inline void rain_wr_f64_le(uint8_t *p, double v) {\n");
+    fprintf(o, "    double c = rain_float_canon(v); uint64_t b = 0ull; memcpy(&b, &c, 8u);\n");
+    fprintf(o, "    rain_wr_u64_le(p, b);\n}\n");
+    fprintf(o, "static inline void rain_wr_f64_be(uint8_t *p, double v) {\n");
+    fprintf(o, "    double c = rain_float_canon(v); uint64_t b = 0ull; memcpy(&b, &c, 8u);\n");
+    fprintf(o, "    rain_wr_u64_be(p, b);\n}\n");
 }
 
 static uint32_t wire_field_bytes(const Program *prog, const TypeRef *ft) {
@@ -1614,6 +1698,10 @@ static void emit_wire_enc_dec(FILE *o, const Program *prog, const StructDef *sd,
             fprintf(o, "    rain_wr_u32_%s(dst + %uu, (uint32_t)v.%s);\n", es, off, fn);
         } else if (sw == SW_I64) {
             fprintf(o, "    rain_wr_u64_%s(dst + %uu, (uint64_t)v.%s);\n", es, off, fn);
+        } else if (sw == SW_F32) {
+            fprintf(o, "    rain_wr_f32_%s(dst + %uu, v.%s);\n", es, off, fn);
+        } else if (sw == SW_F64) {
+            fprintf(o, "    rain_wr_f64_%s(dst + %uu, v.%s);\n", es, off, fn);
         } else {
             char fwm[128];
             c_mangle_name(fd->type_ref, fwm);
@@ -1642,6 +1730,10 @@ static void emit_wire_enc_dec(FILE *o, const Program *prog, const StructDef *sd,
             fprintf(o, "    v.%s = (int32_t)rain_rd_u32_%s(src + %uu);\n", fn, es, off);
         } else if (sw == SW_I64) {
             fprintf(o, "    v.%s = (int64_t)rain_rd_u64_%s(src + %uu);\n", fn, es, off);
+        } else if (sw == SW_F32) {
+            fprintf(o, "    v.%s = rain_rd_f32_%s(src + %uu);\n", fn, es, off);
+        } else if (sw == SW_F64) {
+            fprintf(o, "    v.%s = rain_rd_f64_%s(src + %uu);\n", fn, es, off);
         } else {
             char fwm[128];
             c_mangle_name(fd->type_ref, fwm);
@@ -1712,10 +1804,11 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     assert(prog != NULL);
     assert(mst != NULL);
     assert(dl != NULL);
+    fprintf(o, "#pragma STDC FP_CONTRACT OFF\n");
     fprintf(o, "#ifdef __linux__\n#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#endif\n");
     fprintf(o, "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n");
     fprintf(o, "#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n"
-               "#include <setjmp.h>\n");
+               "#include <math.h>\n#include <setjmp.h>\n");
     fprintf(o, "#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
                "#include <time.h>\n");
     fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <errno.h>\n"
@@ -1751,6 +1844,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     emit_slab_container_typedefs(o, &tc);
     emit_all_user_and_result_types(o, prog, &tc);
     emit_math_runtime(o);
+    emit_float_runtime(o);
     emit_bytes_runtime(o);
     emit_all_drop_and_clone_ops(o, prog, &tc);
     emit_trait_prim_runtime(o);
@@ -1855,10 +1949,23 @@ static void emit_iface_bounds(FILE *o, const char bounds[][RAIN_IDENT_LEN_MAX], 
     }
 }
 
+static void emit_iface_derive_prefix(FILE *o, const char derives[][RAIN_IDENT_LEN_MAX],
+                                     uint32_t dcnt) {
+    if (dcnt == 0u) { return; }
+    fprintf(o, "derive(");
+    for (uint32_t i = 0u; i < dcnt; i++) {
+        fprintf(o, "%s%s", i == 0u ? "" : ", ", derives[i]);
+    }
+    fprintf(o, ") ");
+}
+
 static void emit_iface_enums_consts(FILE *o, const Program *prog) {
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
         const EnumDef *ed = &prog->enums[i];
         if (!ed->is_pub || strcmp(ed->origin_module, prog->module_name) != 0) { continue; }
+        if (ed->type_param_count > 0u) {
+            emit_iface_derive_prefix(o, ed->derives, ed->derive_count);
+        }
         fprintf(o, "pub enum %s", ed->name);
         if (ed->type_param_count > 0u) {
             fprintf(o, "[");
@@ -1892,6 +1999,12 @@ static void emit_iface_enums_consts(FILE *o, const Program *prog) {
             } else {
                 fprintf(o, "pub const %s: Int = %lld\n", cd->name, (long long)cd->int_val);
             }
+        } else if (strcmp(cd->type_ref->name, "Float64") == 0) {
+            char fb[64];
+            snprintf(fb, sizeof(fb), "%.17g", cd->float_val);
+            bool has_dot = strchr(fb, '.') != NULL || strchr(fb, 'e') != NULL ||
+                           strchr(fb, 'E') != NULL;
+            fprintf(o, "pub const %s: Float64 = %s%s\n", cd->name, fb, has_dot ? "" : ".0");
         } else if (strcmp(cd->type_ref->name, "Bool") == 0) {
             fprintf(o, "pub const %s: Bool = %s\n", cd->name, cd->bool_val ? "true" : "false");
         } else if (strcmp(cd->type_ref->name, "Bytes") == 0 &&
@@ -1964,6 +2077,45 @@ static bool iface_impl_is_exportable(const Program *prog, const ImplDef *id) {
     return iface_type_is_visible(prog, id->target_type, 0u);
 }
 
+static void emit_iface_derived_impls(FILE *o, const Program *prog) {
+    for (uint32_t i = 0u; i < prog->struct_count; i++) {
+        const StructDef *sd = &prog->structs[i];
+        if (!sd->is_pub || sd->type_param_count > 0u ||
+            strcmp(sd->origin_module, prog->module_name) != 0) { continue; }
+        for (uint32_t d = 0u; d < sd->derive_count; d++) {
+            const char *tr = sd->derives[d];
+            if (strcmp(tr, "Eq") == 0) {
+                fprintf(o, "impl Eq for %s {\n    extern fn eq(a: read %s, b: read %s) -> Bool\n"
+                           "}\n", sd->name, sd->name, sd->name);
+            } else if (strcmp(tr, "Hash") == 0) {
+                fprintf(o, "impl Hash for %s {\n    extern fn hash(a: read %s) -> Int\n}\n",
+                        sd->name, sd->name);
+            } else if (strcmp(tr, "Ord") == 0) {
+                fprintf(o, "impl Ord for %s {\n    extern fn cmp(a: read %s, b: read %s) -> Int\n"
+                           "}\n", sd->name, sd->name, sd->name);
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < prog->enum_count; i++) {
+        const EnumDef *ed = &prog->enums[i];
+        if (!ed->is_pub || ed->type_param_count > 0u ||
+            strcmp(ed->origin_module, prog->module_name) != 0) { continue; }
+        for (uint32_t d = 0u; d < ed->derive_count; d++) {
+            const char *tr = ed->derives[d];
+            if (strcmp(tr, "Eq") == 0) {
+                fprintf(o, "impl Eq for %s {\n    extern fn eq(a: read %s, b: read %s) -> Bool\n"
+                           "}\n", ed->name, ed->name, ed->name);
+            } else if (strcmp(tr, "Hash") == 0) {
+                fprintf(o, "impl Hash for %s {\n    extern fn hash(a: read %s) -> Int\n}\n",
+                        ed->name, ed->name);
+            } else if (strcmp(tr, "Ord") == 0) {
+                fprintf(o, "impl Ord for %s {\n    extern fn cmp(a: read %s, b: read %s) -> Int\n"
+                           "}\n", ed->name, ed->name, ed->name);
+            }
+        }
+    }
+}
+
 static void emit_iface_traits_impls(FILE *o, const Program *prog) {
     for (uint32_t i = 0u; i < prog->trait_count; i++) {
         const TraitDef *td = &prog->traits[i];
@@ -1999,6 +2151,7 @@ static void emit_iface_traits_impls(FILE *o, const Program *prog) {
         }
         fprintf(o, "}\n");
     }
+    emit_iface_derived_impls(o, prog);
     for (uint32_t i = 0u; i < prog->impl_count; i++) {
         const ImplDef *id = &prog->impls[i];
         if (!iface_impl_is_exportable(prog, id)) { continue; }
@@ -2027,6 +2180,9 @@ bool emit_iface(const Program *prog, const char *out_path, DiagList *dl) {
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         const StructDef *sd = &prog->structs[i];
         if (!sd->is_pub || strcmp(sd->origin_module, prog->module_name) != 0) { continue; }
+        if (sd->type_param_count > 0u) {
+            emit_iface_derive_prefix(o, sd->derives, sd->derive_count);
+        }
         const char *k = (sd->wire_endian == WIRE_LE) ? "wire(le) "
                       : (sd->wire_endian == WIRE_BE) ? "wire(be) "
                       : (sd->kind == SK_VALUE) ? "value "

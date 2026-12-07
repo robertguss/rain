@@ -210,7 +210,8 @@ bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return true; }
-    if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
+    if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
+        strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
         strcmp(ty->name, "WireView") == 0 || is_storage_width_type(ty) ||
         strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
@@ -257,7 +258,8 @@ bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
     if (strcmp(ty->name, "Bytes") == 0) { return true; }
-    if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
+    if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
+        strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
         strcmp(ty->name, "WireView") == 0 || is_storage_width_type(ty) ||
         strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||

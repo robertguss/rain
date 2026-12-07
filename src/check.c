@@ -3,6 +3,7 @@
 #include <string.h>
 
 TypeRef TY_INT = {"Int", NULL, NULL, {NULL}, 0u};
+TypeRef TY_FLOAT64 = {"Float64", NULL, NULL, {NULL}, 0u};
 TypeRef TY_BOOL = {"Bool", NULL, NULL, {NULL}, 0u};
 TypeRef TY_UNIT = {"Unit", NULL, NULL, {NULL}, 0u};
 TypeRef TY_BYTES = {"Bytes", NULL, NULL, {NULL}, 0u};
@@ -473,7 +474,10 @@ static TypeRef *check_expr_field(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty
     for (uint32_t index = 0u; index < sd->field_count; index++) {
         if (strcmp(sd->fields[index].name, e->u.field.field_name) == 0) {
             TypeRef *fty = sd->fields[index].type_ref;
-            if (is_storage_width_type(fty)) { return &TY_INT; }
+            if (is_storage_width_type(fty)) {
+                return is_float_storage_width(storage_width_by_name(fty->name))
+                           ? &TY_FLOAT64 : &TY_INT;
+            }
             if (is_wv) { return type_make(ck->arena, "WireView", fty, base_ty->arg1); }
             TypeRef *res = fty;
             if (sd->region_param_count > 0u) {
@@ -613,17 +617,26 @@ static TypeRef *check_expr_binary(Checker *ck, Expr *e, Env *env, TypeRef *ret_t
     if (op == TK_EQEQ || op == TK_BANGEQ || op == TK_LT || op == TK_GT ||
         op == TK_LE || op == TK_GE) {
         bool is_eq = (op == TK_EQEQ || op == TK_BANGEQ);
-        bool ok_scalar = type_eq(lt, &TY_INT) || (is_eq && type_eq(lt, &TY_BOOL));
+        bool ok_scalar = type_eq(lt, &TY_INT) || type_eq(lt, &TY_FLOAT64) ||
+                         (is_eq && type_eq(lt, &TY_BOOL));
         if (!type_eq(lt, rt) || !ok_scalar) {
             diag_add(ck->dl, "R303", e->line, e->col,
-                     "comparison operators require matching Int (or Bool for ==/!=) operands",
-                     "compare Int/Bool scalars or use bytes_eq/slice_eq");
+                     "comparison operators require matching Int/Float64 (or Bool for ==/!=)",
+                     "compare Int/Float64/Bool scalars or use bytes_eq/slice_eq");
         }
         return &TY_BOOL;
     }
+    if (type_eq(lt, &TY_FLOAT64) && type_eq(rt, &TY_FLOAT64)) {
+        if (op != TK_PLUS && op != TK_MINUS && op != TK_STAR && op != TK_SLASH) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "operator not supported on Float64 (use +, -, *, /)",
+                     "use IEEE-754 +, -, *, / or float_* builtins");
+        }
+        return &TY_FLOAT64;
+    }
     if (!type_eq(lt, &TY_INT) || !type_eq(rt, &TY_INT)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "arithmetic requires Int operands",
-                 "ensure both sides are Int");
+        diag_add(ck->dl, "R303", e->line, e->col, "arithmetic requires matching Int or Float64",
+                 "convert with int_to_float or float_to_int");
     }
     if ((op == TK_SLASH || op == TK_PERCENT) && (effs & EFF_PANIC) == 0u) {
         diag_add(ck->dl, "R501", e->line, e->col, "raw '/' or '%' requires 'with Panic'",
@@ -792,7 +805,11 @@ static void check_struct_field_init(Checker *ck, const StructDef *sd, const Fiel
         return;
     }
     if (is_storage_width_type(expected)) {
-        if (!type_eq(got, &TY_INT)) {
+        bool is_flt = is_float_storage_width(storage_width_by_name(expected->name));
+        if (is_flt && !type_eq(got, &TY_FLOAT64)) {
+            diag_add(ck->dl, "R303", fi->line, 1u, "compact float field requires Float64 value",
+                     "pass a Float64 expression");
+        } else if (!is_flt && !type_eq(got, &TY_INT)) {
             diag_add(ck->dl, "R303", fi->line, 1u, "compact integer field requires Int value",
                      "pass an Int expression whose value Wuffs can prove fits the field width");
         }
@@ -960,7 +977,8 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
             strcmp(c, "list_pop") == 0 || strcmp(c, "list_clear") == 0 ||
             strcmp(c, "buf_clear") == 0 || strcmp(c, "buf_push_byte") == 0 ||
             strcmp(c, "buf_append_bytes") == 0 || strcmp(c, "buf_append_slice") == 0 ||
-            strcmp(c, "buf_append_int") == 0 || strcmp(c, "bytes_push_byte") == 0 ||
+            strcmp(c, "buf_append_int") == 0 || strcmp(c, "buf_append_float") == 0 ||
+            strcmp(c, "bytes_push_byte") == 0 ||
             strcmp(c, "bytes_append") == 0 || strcmp(c, "bytes_append_int") == 0 ||
             strcmp(c, "arena_push") == 0 || strcmp(c, "arena_set") == 0 ||
             strcmp(c, "arena_remove") == 0 || strcmp(c, "pool_push") == 0 ||
@@ -1616,9 +1634,12 @@ static TypeRef *check_expr_unary(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty
         }
         return &TY_BOOL;
     }
+    if (e->u.unary.op == TK_MINUS && type_eq(op_ty, &TY_FLOAT64)) {
+        return &TY_FLOAT64;
+    }
     if (!type_eq(op_ty, &TY_INT)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "unary '-'/'~' requires Int",
-                 "pass an Int expression");
+        diag_add(ck->dl, "R303", e->line, e->col, "unary '-'/'~' requires Int (or '-' on Float64)",
+                 "pass an Int or Float64 expression");
     }
     e->u.unary.has_unmanaged_linear = env_has_unmanaged_linear(ck, env);
     return &TY_INT;
@@ -1632,6 +1653,7 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     TypeRef *res = &TY_UNIT;
     switch (e->kind) {
         case EX_INT: res = &TY_INT; break;
+        case EX_FLOAT: res = &TY_FLOAT64; break;
         case EX_BOOL: res = &TY_BOOL; break;
         case EX_UNIT: res = &TY_UNIT; break;
         case EX_STR: res = &TY_BYTES; break;
@@ -1708,7 +1730,10 @@ static TypeRef *unpack_field_type(Checker *ck, const StructDef *sd, const TypeRe
         }
         seen[fj] = true;
         TypeRef *fty = sd->fields[fj].type_ref;
-        if (is_storage_width_type(fty)) { return &TY_INT; }
+        if (is_storage_width_type(fty)) {
+            return is_float_storage_width(storage_width_by_name(fty->name))
+                       ? &TY_FLOAT64 : &TY_INT;
+        }
         if (sd->region_param_count > 0u) {
             RegionMap rmap;
             rmap.count = 0u;
@@ -2883,7 +2908,8 @@ static void check_decl_view_struct_wf(Checker *ck, const StructDef *sd, const Ty
 static void check_decl_named_type_wf(Checker *ck, const TypeRef *ty, uint32_t ac,
                                      const char (*rparams)[RAIN_IDENT_LEN_MAX], uint32_t rcount,
                                      uint32_t line) {
-    bool is_prim = strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
+    bool is_prim = strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
+                   strcmp(ty->name, "Bool") == 0 ||
                    strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Bytes") == 0 ||
                    strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
                    strcmp(ty->name, "TcpStream") == 0;
@@ -3150,6 +3176,7 @@ static void check_one_fn(Checker *ck, FnDef *fn) {
         }
         return;
     }
+    if (fn->is_derived) { return; }
     ck->cur_fn = fn;
     ck->env_arena.offset_bytes = 0u;
     Env env;

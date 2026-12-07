@@ -803,7 +803,7 @@ static StorageWidth field_storage_width(const Program *prog, const Expr *fe,
 
 static void check_storage_fits(IChecker *ic, StorageWidth sw, const char *fname,
                                Interval iv, uint32_t line, uint32_t col) {
-    if (sw == SW_NONE || ic->dry_depth > 0u) { return; }
+    if (sw == SW_NONE || is_float_storage_width(sw) || ic->dry_depth > 0u) { return; }
     int64_t slo = 0;
     int64_t shi = 0;
     storage_width_bounds(sw, &slo, &shi);
@@ -892,6 +892,21 @@ static Interval bitwise_nonneg_upper(Interval a, Interval b) {
     return iv_make(0, (int64_t)(mask & (uint64_t)INT64_MAX));
 }
 
+static void check_binary_arith_diag(IChecker *ic, Expr *e, TokKind op, bool safe) {
+    e->u.binary.arith_proved_safe = safe;
+    if (!safe && (ic->effs & EFF_PANIC) == 0u) {
+        const char *sym = (op == TK_PLUS) ? "+" : (op == TK_MINUS) ? "-" : "*";
+        char msg[180];
+        snprintf(msg, sizeof(msg), "arithmetic '%s' cannot be proved overflow-free", sym);
+        diag_add(ic->dl, "R503", e->line, e->col, msg,
+                 "bound operands, use +%/ -%/ *%, *_checked, or add 'with Panic'");
+    } else if (!safe && e->u.binary.has_unmanaged_linear) {
+        diag_add(ic->dl, "R201", e->line, e->col,
+                 "unmanaged linear resource could leak on overflow trap",
+                 "manage linear resources with 'with ... close' or 'defer' first");
+    }
+}
+
 static Interval eval_binary_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
     TokKind op = e->u.binary.op;
     if (op == TK_AND || op == TK_OR) {
@@ -907,6 +922,10 @@ static Interval eval_binary_iv(IChecker *ic, Expr *e, IState *s, bool check_ops)
     }
     Interval a = eval_expr_iv(ic, e->u.binary.lhs, s, check_ops);
     Interval b = eval_expr_iv(ic, e->u.binary.rhs, s, check_ops);
+    if (e->u.binary.lhs->resolved_type != NULL &&
+        strcmp(e->u.binary.lhs->resolved_type->name, "Float64") == 0) {
+        return iv_top();
+    }
     if (op == TK_AMP) {
         if (b.lo >= 0 && b.hi >= 0) { return iv_make(0, b.hi); }
         if (a.lo >= 0 && a.hi >= 0) { return iv_make(0, a.hi); }
@@ -945,20 +964,7 @@ static Interval eval_binary_iv(IChecker *ic, Expr *e, IState *s, bool check_ops)
         i128_mul_bounds(alo, ahi, blo, bhi, &lo, &hi);
     }
     bool safe = i128_fits_i64(lo, hi);
-    if (check_ops && ic->dry_depth == 0u) {
-        e->u.binary.arith_proved_safe = safe;
-        if (!safe && (ic->effs & EFF_PANIC) == 0u) {
-            const char *sym = (op == TK_PLUS) ? "+" : (op == TK_MINUS) ? "-" : "*";
-            char msg[180];
-            snprintf(msg, sizeof(msg), "arithmetic '%s' cannot be proved overflow-free", sym);
-            diag_add(ic->dl, "R503", e->line, e->col, msg,
-                     "bound operands, use +%/ -%/ *%, *_checked, or add 'with Panic'");
-        } else if (!safe && e->u.binary.has_unmanaged_linear) {
-            diag_add(ic->dl, "R201", e->line, e->col,
-                     "unmanaged linear resource could leak on overflow trap",
-                     "manage linear resources with 'with ... close' or 'defer' first");
-        }
-    }
+    if (check_ops && ic->dry_depth == 0u) { check_binary_arith_diag(ic, e, op, safe); }
     return safe ? iv_make((int64_t)lo, (int64_t)hi) : iv_clamp_i128(lo, hi);
 }
 
@@ -1023,6 +1029,9 @@ static void apply_call_side_effects(IChecker *ic, const Expr *e, IState *s) {
 static Interval eval_unary_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
     Interval ov = eval_expr_iv(ic, e->u.unary.operand, s, check_ops);
     if (e->u.unary.op != TK_MINUS) { return iv_top(); }
+    if (e->resolved_type != NULL && strcmp(e->resolved_type->name, "Float64") == 0) {
+        return iv_top();
+    }
     __int128 lo = -((__int128)ov.hi);
     __int128 hi = -((__int128)ov.lo);
     bool safe = i128_fits_i64(lo, hi);
@@ -1119,6 +1128,7 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
     if (e == NULL) { return iv_top(); }
     switch (e->kind) {
         case EX_INT: return iv_const(e->u.int_value);
+        case EX_FLOAT:
         case EX_BOOL:
         case EX_UNIT:
         case EX_STR: return iv_top();
@@ -1130,7 +1140,7 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
         case EX_FIELD: {
             (void)eval_expr_iv(ic, e->u.field.base, s, check_ops);
             StorageWidth sw = field_storage_width(ic->prog, e, NULL);
-            if (sw != SW_NONE) {
+            if (sw != SW_NONE && !is_float_storage_width(sw)) {
                 int64_t slo = 0;
                 int64_t shi = 0;
                 storage_width_bounds(sw, &slo, &shi);
@@ -2139,7 +2149,8 @@ static void check_iv_assign(IChecker *ic, Stmt *st, IState *s) {
     Interval cur_iv = eval_expr_iv(ic, lhs, s, true);
     TokKind op = st->u.assign_st.op;
     Interval res_iv = val_iv;
-    if (op != TK_EQ) {
+    if (op != TK_EQ && !(lhs->resolved_type != NULL &&
+                         strcmp(lhs->resolved_type->name, "Float64") == 0)) {
         __int128 lo = 0;
         __int128 hi = 0;
         if (op == TK_PLUSEQ || op == TK_PLUS_WRAP_EQ) {
@@ -2239,7 +2250,7 @@ static bool check_iv_stmt(IChecker *ic, Stmt *st, IState *s) {
                             if (strcmp(sd->fields[j].name, fb->field_name) == 0) {
                                 const char *ftn = sd->fields[j].type_ref->name;
                                 StorageWidth sw = storage_width_by_name(ftn);
-                                if (sw != SW_NONE) {
+                                if (sw != SW_NONE && !is_float_storage_width(sw)) {
                                     int64_t slo = 0;
                                     int64_t shi = 0;
                                     storage_width_bounds(sw, &slo, &shi);
@@ -2309,7 +2320,7 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl) {
     size_t mark = arena->offset_bytes;
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         FnDef *fn = &prog->fns[i];
-        if (fn->is_extern) { continue; }
+        if (fn->is_extern || fn->is_derived) { continue; }
         IChecker ic = {arena, prog, dl, fn->effects, 0u};
         IState *s = (IState *)arena_alloc(arena, sizeof(IState));
         memset(s, 0, sizeof(*s));

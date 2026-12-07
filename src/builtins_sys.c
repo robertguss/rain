@@ -405,6 +405,7 @@ static TypeRef *check_buf_ops(Checker *ck, Expr *e, Env *env,
     TypeRef *a1 = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
     bool ok1 = (strcmp(c, "buf_append_bytes") == 0) ? type_eq(a1, &TY_BYTES)
              : (strcmp(c, "buf_append_slice") == 0) ? (strcmp(a1->name, "Slice") == 0)
+             : (strcmp(c, "buf_append_float") == 0) ? type_eq(a1, &TY_FLOAT64)
              : type_eq(a1, &TY_INT);
     if (!type_eq(b0, &TY_BYTEBUF) || !ok1) {
         diag_add(ck->dl, "R303", e->line, e->col, "buf op argument mismatch", "check types");
@@ -415,14 +416,18 @@ static TypeRef *check_buf_ops(Checker *ck, Expr *e, Env *env,
 static TypeRef *check_bytes_slice_ext(Checker *ck, Expr *e, Env *env,
                                       TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
-    if (strcmp(c, "bytes_from_slice") == 0 || strcmp(c, "slice_parse_int") == 0) {
+    if (strcmp(c, "bytes_from_slice") == 0 || strcmp(c, "slice_parse_int") == 0 ||
+        strcmp(c, "slice_parse_float") == 0) {
         bool to_bytes = strcmp(c, "bytes_from_slice") == 0;
+        bool to_flt = strcmp(c, "slice_parse_float") == 0;
         if (e->u.call.arg_count != 1u ||
             strcmp(check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ)->name,
                    "Slice") != 0) {
             diag_add(ck->dl, "R303", e->line, e->col, "expected 1 Slice argument", "pass Slice");
         }
-        return to_bytes ? type_make(ck->arena, "Result", &TY_BYTES, &TY_INT) : &TY_RES_INT;
+        if (to_bytes) { return type_make(ck->arena, "Result", &TY_BYTES, &TY_INT); }
+        if (to_flt) { return type_make(ck->arena, "Result", &TY_FLOAT64, &TY_INT); }
+        return &TY_RES_INT;
     }
     if (strcmp(c, "slice_find_byte") == 0) {
         if (e->u.call.arg_count != 3u) {
@@ -708,6 +713,18 @@ static TypeRef *check_sim_builtins(Checker *ck, Expr *e, Env *env,
     return &TY_UNIT;
 }
 
+static bool is_buf_or_file_builtin(const char *c) {
+    return strcmp(c, "buf_new") == 0 || strcmp(c, "buf_free") == 0 ||
+           strcmp(c, "buf_len") == 0 || strcmp(c, "buf_cap") == 0 ||
+           strcmp(c, "buf_clear") == 0 || strcmp(c, "buf_byte_at") == 0 ||
+           strcmp(c, "buf_push_byte") == 0 || strcmp(c, "buf_append_bytes") == 0 ||
+           strcmp(c, "buf_append_slice") == 0 || strcmp(c, "buf_append_int") == 0 ||
+           strcmp(c, "buf_append_float") == 0 || strcmp(c, "buf_slice") == 0 ||
+           strcmp(c, "file_read_buf") == 0 || strcmp(c, "file_write_buf") == 0 ||
+           strcmp(c, "file_append_buf") == 0 || strcmp(c, "file_rename") == 0 ||
+           strcmp(c, "file_remove") == 0 || strcmp(c, "file_exists") == 0;
+}
+
 bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                             uint32_t effs, TypeRef **out_type) {
     assert(ck != NULL);
@@ -748,21 +765,15 @@ bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         *out_type = check_list_ops(ck, e, env, ret_ty, effs);
         return true;
     }
-    if (strcmp(c, "buf_new") == 0 || strcmp(c, "buf_free") == 0 || strcmp(c, "buf_len") == 0 ||
-        strcmp(c, "buf_cap") == 0 || strcmp(c, "buf_clear") == 0 ||
-        strcmp(c, "buf_byte_at") == 0 || strcmp(c, "buf_push_byte") == 0 ||
-        strcmp(c, "buf_append_bytes") == 0 || strcmp(c, "buf_append_slice") == 0 ||
-        strcmp(c, "buf_append_int") == 0 || strcmp(c, "buf_slice") == 0 ||
-        strcmp(c, "file_read_buf") == 0 || strcmp(c, "file_write_buf") == 0 ||
-        strcmp(c, "file_append_buf") == 0 || strcmp(c, "file_rename") == 0 ||
-        strcmp(c, "file_remove") == 0 || strcmp(c, "file_exists") == 0) {
+    if (is_buf_or_file_builtin(c)) {
         *out_type = check_buf_ops(ck, e, env, ret_ty, effs);
         return true;
     }
     if (strcmp(c, "bytes_byte_at") == 0 || strcmp(c, "bytes_eq") == 0 ||
         strcmp(c, "bytes_append") == 0 || strcmp(c, "bytes_append_int") == 0 ||
         strcmp(c, "bytes_from_slice") == 0 || strcmp(c, "slice_eq_bytes") == 0 ||
-        strcmp(c, "slice_find_byte") == 0 || strcmp(c, "slice_parse_int") == 0) {
+        strcmp(c, "slice_find_byte") == 0 || strcmp(c, "slice_parse_int") == 0 ||
+        strcmp(c, "slice_parse_float") == 0) {
         *out_type = check_bytes_slice_ext(ck, e, env, ret_ty, effs);
         return true;
     }

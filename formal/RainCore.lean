@@ -1549,4 +1549,173 @@ theorem loop_break_preserves_lifo_cleanup
     rw [htake, unwindWithTrace_acc, ← hfman]
     exact hiso.2
 
+structure Ieee64 where
+  sign : Bool
+  exp : Nat
+  mant : Nat
+  deriving DecidableEq, Repr
+
+def Ieee64.Valid (x : Ieee64) : Prop :=
+  x.exp < 2048 ∧ x.mant < 4503599627370496
+
+def Ieee64.isNaN (x : Ieee64) : Bool :=
+  decide (x.exp = 2047 ∧ x.mant > 0)
+
+def Ieee64.isZero (x : Ieee64) : Bool :=
+  decide (x.exp = 0 ∧ x.mant = 0)
+
+def Ieee64.canon (x : Ieee64) : Ieee64 :=
+  if x.isNaN then { sign := false, exp := 2047, mant := 2251799813685248 }
+  else if x.isZero then { sign := false, exp := 0, mant := 0 }
+  else x
+
+def Ieee64.magKey (x : Ieee64) : Nat :=
+  x.exp * 4503599627370496 + x.mant
+
+def Ieee64.orderKey (x : Ieee64) : Nat :=
+  let c := x.canon
+  if c.sign then 9223372036854775807 - c.magKey
+  else 9223372036854775808 + c.magKey
+
+def Ieee64.totalEq (a b : Ieee64) : Bool :=
+  decide (a.orderKey = b.orderKey)
+
+def Ieee64.totalLe (a b : Ieee64) : Prop :=
+  a.orderKey ≤ b.orderKey
+
+def Ieee64.totalCmp (a b : Ieee64) : Ordering :=
+  if a.orderKey < b.orderKey then Ordering.lt
+  else if b.orderKey < a.orderKey then Ordering.gt
+  else Ordering.eq
+
+theorem ieee64_canon_valid (x : Ieee64) (hv : x.Valid) : x.canon.Valid := by
+  unfold Ieee64.canon Ieee64.Valid
+  split
+  · decide
+  · split
+    · decide
+    · exact hv
+
+theorem ieee64_mag_bound (e m : Nat) (he : e < 2048) (hm : m < 4503599627370496) :
+    e * 4503599627370496 + m ≤ 9223372036854775807 := by
+  have h1 : e ≤ 2047 := Nat.le_of_lt_succ he
+  have h2 : e * 4503599627370496 ≤ 2047 * 4503599627370496 := Nat.mul_le_mul_right _ h1
+  have h3 : m ≤ 4503599627370495 := Nat.le_of_lt_succ hm
+  exact Nat.add_le_add h2 h3
+
+theorem ieee64_mag_inj (ea ma eb mb : Nat)
+    (hma : ma < 4503599627370496) (hmb : mb < 4503599627370496)
+    (heq : ea * 4503599627370496 + ma = eb * 4503599627370496 + mb) :
+    ea = eb ∧ ma = mb := by
+  have he : ea = eb := by
+    rcases Nat.lt_trichotomy ea eb with hlt | heq' | hgt
+    · have h1 : ea * 4503599627370496 + ma < (ea + 1) * 4503599627370496 := by
+        rw [Nat.succ_mul]
+        exact Nat.add_lt_add_left hma _
+      have h2 : (ea + 1) * 4503599627370496 ≤ eb * 4503599627370496 :=
+        Nat.mul_le_mul_right _ hlt
+      have h3 : eb * 4503599627370496 ≤ eb * 4503599627370496 + mb := Nat.le_add_right _ _
+      exact absurd heq (Nat.ne_of_lt (Nat.lt_of_lt_of_le h1 (Nat.le_trans h2 h3)))
+    · exact heq'
+    · have h1 : eb * 4503599627370496 + mb < (eb + 1) * 4503599627370496 := by
+        rw [Nat.succ_mul]
+        exact Nat.add_lt_add_left hmb _
+      have h2 : (eb + 1) * 4503599627370496 ≤ ea * 4503599627370496 :=
+        Nat.mul_le_mul_right _ hgt
+      have h3 : ea * 4503599627370496 ≤ ea * 4503599627370496 + ma := Nat.le_add_right _ _
+      exact absurd heq.symm (Nat.ne_of_lt (Nat.lt_of_lt_of_le h1 (Nat.le_trans h2 h3)))
+  subst he
+  exact ⟨rfl, Nat.add_left_cancel heq⟩
+
+theorem nat_sub_inj (k x y : Nat) (hx : x ≤ k) (hy : y ≤ k) (h : k - x = k - y) : x = y := by
+  have h1 : k = (k - y) + x := by
+    have h0 : (k - x) + x = (k - y) + x := congrArg (· + x) h
+    rw [Nat.sub_add_cancel hx] at h0
+    exact h0
+  have h2 : (k - y) + y = k := Nat.sub_add_cancel hy
+  exact (Nat.add_left_cancel (h2.trans h1)).symm
+
+theorem ieee64_orderKey_injective_on_canon
+    (a b : Ieee64) (hva : a.Valid) (hvb : b.Valid)
+    (heq : a.orderKey = b.orderKey) :
+    a.canon = b.canon := by
+  have hca : a.canon.Valid := ieee64_canon_valid a hva
+  have hcb : b.canon.Valid := ieee64_canon_valid b hvb
+  rcases hca with ⟨hea, hma⟩
+  rcases hcb with ⟨heb, hmb⟩
+  unfold Ieee64.orderKey Ieee64.magKey at heq
+  generalize a.canon = ca at heq hea hma ⊢
+  generalize b.canon = cb at heq heb hmb ⊢
+  cases ca with
+  | mk sa ea ma =>
+    cases cb with
+    | mk sb eb mb =>
+      cases sa <;> cases sb
+      · simp at heq
+        rcases ieee64_mag_inj ea ma eb mb hma hmb heq with ⟨rfl, rfl⟩
+        rfl
+      · simp at heq
+        have hlt : 9223372036854775807 - (eb * 4503599627370496 + mb) <
+            9223372036854775808 + (ea * 4503599627370496 + ma) :=
+          Nat.lt_of_le_of_lt (Nat.sub_le _ _)
+            (Nat.lt_of_lt_of_le (Nat.lt_succ_self _) (Nat.le_add_right _ _))
+        exact absurd heq (Nat.ne_of_gt hlt)
+      · simp at heq
+        have hlt : 9223372036854775807 - (ea * 4503599627370496 + ma) <
+            9223372036854775808 + (eb * 4503599627370496 + mb) :=
+          Nat.lt_of_le_of_lt (Nat.sub_le _ _)
+            (Nat.lt_of_lt_of_le (Nat.lt_succ_self _) (Nat.le_add_right _ _))
+        exact absurd heq (Nat.ne_of_lt hlt)
+      · simp at heq
+        have hba := ieee64_mag_bound ea ma hea hma
+        have hbb := ieee64_mag_bound eb mb heb hmb
+        have hmag : ea * 4503599627370496 + ma = eb * 4503599627370496 + mb :=
+          nat_sub_inj 9223372036854775807 _ _ hba hbb heq
+        rcases ieee64_mag_inj ea ma eb mb hma hmb hmag with ⟨rfl, rfl⟩
+        rfl
+
+theorem float_total_order_sound
+    (a b c : Ieee64)
+    (hva : a.Valid) (hvb : b.Valid) :
+    a.totalLe a ∧
+    (a.totalLe b → b.totalLe c → a.totalLe c) ∧
+    (a.totalLe b ∨ b.totalLe a) ∧
+    (a.totalLe b → b.totalLe a → a.canon = b.canon) ∧
+    (({ sign := true, exp := 0, mant := 0 } : Ieee64).orderKey =
+      ({ sign := false, exp := 0, mant := 0 } : Ieee64).orderKey) ∧
+    (∀ x y : Ieee64, x.isNaN = true → y.isNaN = true →
+      x.orderKey = y.orderKey ∧
+      ({ sign := false, exp := 2047, mant := 0 } : Ieee64).orderKey < x.orderKey) ∧
+    ((a.totalEq b = true ↔ a.totalCmp b = .eq) ∧
+      (a.totalEq b = true → a.orderKey = b.orderKey)) := by
+  refine ⟨Nat.le_refl _, fun h1 h2 => Nat.le_trans h1 h2, Nat.le_total _ _, ?_, rfl, ?_, ?_⟩
+  · intro h1 h2
+    exact ieee64_orderKey_injective_on_canon a b hva hvb (Nat.le_antisymm h1 h2)
+  · intro x y hx hy
+    have hkx : x.orderKey = 9223372036854775808 + (2047 * 4503599627370496 + 2251799813685248) := by
+      unfold Ieee64.orderKey Ieee64.canon Ieee64.magKey
+      simp [hx]
+    have hky : y.orderKey = 9223372036854775808 + (2047 * 4503599627370496 + 2251799813685248) := by
+      unfold Ieee64.orderKey Ieee64.canon Ieee64.magKey
+      simp [hy]
+    rw [hkx, hky]
+    refine ⟨rfl, ?_⟩
+    decide
+  · refine ⟨?_, ?_⟩
+    · unfold Ieee64.totalEq Ieee64.totalCmp
+      simp only [decide_eq_true_eq]
+      constructor
+      · intro heq
+        rw [heq]
+        simp
+      · intro hcmp
+        split at hcmp
+        · cases hcmp
+        · split at hcmp
+          · cases hcmp
+          · exact Nat.le_antisymm (Nat.le_of_not_lt ‹¬b.orderKey < a.orderKey›)
+              (Nat.le_of_not_lt ‹¬a.orderKey < b.orderKey›)
+    · unfold Ieee64.totalEq
+      exact of_decide_eq_true
+
 end RainCore

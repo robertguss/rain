@@ -116,6 +116,7 @@ typedef enum {
     TK_UPPER,
     TK_LOWER,
     TK_INT,
+    TK_FLOAT,
     TK_CHAR,
     TK_STR,
     TK_ARROW,
@@ -165,6 +166,7 @@ typedef struct {
     uint32_t line;
     uint32_t col;
     int64_t int_value;
+    double float_value;
 } Token;
 
 typedef enum {
@@ -188,7 +190,9 @@ typedef enum {
     SW_I8,
     SW_I16,
     SW_I32,
-    SW_I64
+    SW_I64,
+    SW_F32,
+    SW_F64
 } StorageWidth;
 
 typedef enum {
@@ -238,6 +242,8 @@ typedef struct {
     uint32_t generic_param_count;
     FieldDef *fields;
     uint32_t field_count;
+    char derives[RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t derive_count;
     uint32_t line;
 } StructDef;
 
@@ -269,6 +275,8 @@ typedef struct {
     uint32_t type_param_count;
     VariantDef *variants;
     uint32_t variant_count;
+    char derives[RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
+    uint32_t derive_count;
     uint32_t line;
 } EnumDef;
 
@@ -282,6 +290,7 @@ typedef struct {
     TypeRef *type_ref;
     Expr *init;
     int64_t int_val;
+    double float_val;
     bool bool_val;
     bool has_const_val;
     uint32_t line;
@@ -289,6 +298,7 @@ typedef struct {
 
 typedef enum {
     EX_INT = 0,
+    EX_FLOAT,
     EX_BOOL,
     EX_UNIT,
     EX_STR,
@@ -341,6 +351,7 @@ struct Expr {
     bool is_const_ref;
     union {
         int64_t int_value;
+        double float_value;
         bool bool_value;
         struct {
             const char *bytes;
@@ -438,6 +449,7 @@ typedef struct {
     TypeRef *bind_types[RAIN_VARIANT_ARG_MAX];
     uint32_t bind_count;
     int64_t int_val;
+    double float_val;
     bool bool_val;
     Stmt **body;
     uint32_t body_count;
@@ -623,6 +635,9 @@ typedef struct {
     char gen_base[RAIN_IDENT_LEN_MAX];
     bool is_pub;
     bool is_extern;
+    bool is_derived;
+    char derived_trait[RAIN_IDENT_LEN_MAX];
+    char derived_target[RAIN_IDENT_LEN_MAX];
     char type_params[RAIN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     char type_bounds[RAIN_TYPE_PARAM_MAX][RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t type_bound_count[RAIN_TYPE_PARAM_MAX];
@@ -725,6 +740,7 @@ void diag_print_text(const DiagList *dl, const char *path);
 
 StorageWidth storage_width_by_name(const char *name);
 bool is_storage_width_type(const TypeRef *ty);
+bool is_float_storage_width(StorageWidth w);
 uint32_t storage_width_bytes(StorageWidth w);
 const char *storage_width_c_type(StorageWidth w);
 void storage_width_bounds(StorageWidth w, int64_t *out_lo, int64_t *out_hi);
@@ -736,6 +752,12 @@ bool wire_field_offset(const Program *prog, const StructDef *sd, const char *fna
 void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl);
 void compute_sync_callgraph(Program *prog);
 void seed_and_validate_traits(RainArena *arena, Program *prog, DiagList *dl);
+void validate_all_derives_syntax(const Program *prog, DiagList *dl);
+void synthesize_derived_impls(RainArena *arena, Program *prog, DiagList *dl);
+void synthesize_derived_for_struct(RainArena *arena, Program *prog, const StructDef *sd,
+                                   bool strict_fields, DiagList *dl);
+void synthesize_derived_for_enum(RainArena *arena, Program *prog, const EnumDef *ed,
+                                 bool strict_fields, DiagList *dl);
 const TraitDef *find_trait_def(const Program *prog, const char *name);
 bool type_implements_trait(const Program *prog, const char *trait_name, const TypeRef *ty);
 bool check_type_param_bounds(const Program *prog,
