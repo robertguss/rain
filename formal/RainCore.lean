@@ -1840,8 +1840,14 @@ theorem non_escaping_closure_frame_sound
     c.allCapturesLive callDepth ∧
     (paramAllowsPanic = false → c.mayPanic = false) ∧
     (c.capMask &&& callerCaps) = c.capMask ∧
-    (∀ r, r ∈ c.captures → ¬(r.frameDepth = mutTarget.frameDepth ∧ r.slotId = mutTarget.slotId)) := by
-  refine ⟨?_, ?_, ?_, heff.1, ?_⟩
+    (∀ r, r ∈ c.captures →
+      ¬(r.frameDepth = mutTarget.frameDepth ∧ r.slotId = mutTarget.slotId)) ∧
+    (∀ (origin deeper : List Nat) (r : CaptureRef), r ∈ c.captures →
+      c.originDepth < origin.length →
+      ∃ id, origin[r.frameDepth]? = some id ∧ (origin ++ deeper)[r.frameDepth]? = some id ∧
+        ∀ (later : List Nat) (other : Nat), later[r.frameDepth]? = some other → other ≠ id →
+          later[r.frameDepth]? ≠ some id) := by
+  refine ⟨?_, ?_, ?_, heff.1, ?_, ?_⟩
   · intro r hr
     exact Nat.le_trans (hcap r hr) (Nat.le_trans hnesc hcall)
   · intro r hr
@@ -1856,6 +1862,13 @@ theorem non_escaping_closure_frame_sound
     rcases hdisj r hr with hfd | hsid
     · exact hfd hpair.1
     · exact hsid hpair.2
+  · intro origin deeper r hr hd
+    have h := Nat.lt_of_le_of_lt (hcap r hr) hd
+    have lookup : origin[r.frameDepth]? = some origin[r.frameDepth] :=
+      List.getElem?_eq_some_iff.mpr ⟨h, rfl⟩
+    refine ⟨_, lookup, (List.getElem?_append_left h).trans lookup, ?_⟩
+    intro later other hother hne same
+    exact hne (Option.some.inj (hother.symm.trans same))
 
 inductive PathSeg where
   | name (id : Nat)
@@ -2050,16 +2063,27 @@ theorem fp_eval_boundary_canon_core (e : FpExpr) (hinv : e.NaNInvariant) :
     rw [ieee64_canonNaN_idemp]
     exact hop a.evalRaw a.evalPerOp b.evalRaw b.evalPerOp c.evalRaw c.evalPerOp h1 h2 h3
 
+theorem fp_sign_change_boundary (f : Bool → Bool) (x : Ieee64) :
+    ({ x with sign := f x.sign } : Ieee64).canonNaN =
+      ({ x.canonNaN with sign := f x.canonNaN.sign } : Ieee64).canonNaN := by
+  by_cases h : x.exp = 2047 ∧ x.mant > 0 <;> simp [Ieee64.canonNaN, Ieee64.isNaN, h]
+
 theorem float_boundary_canon_equiv (e : FpExpr) (hinv : e.NaNInvariant) :
     e.evalRaw.canonNaN = e.evalPerOp.canonNaN ∧
     e.evalRaw.canon = e.evalPerOp.canon ∧
-    e.evalRaw.orderKey = e.evalPerOp.orderKey := by
+    e.evalRaw.orderKey = e.evalPerOp.orderKey ∧
+    (∀ f : Bool → Bool,
+      (FpExpr.unary (fun x => { x with sign := f x.sign }) e).NaNInvariant) := by
   have hcn := fp_eval_boundary_canon_core e hinv
   have hc : e.evalRaw.canon = e.evalPerOp.canon := by
     rw [← ieee64_canon_of_canonNaN e.evalRaw, ← ieee64_canon_of_canonNaN e.evalPerOp, hcn]
   have hok : e.evalRaw.orderKey = e.evalPerOp.orderKey := by
     unfold Ieee64.orderKey
     rw [hc]
-  exact ⟨hcn, hc, hok⟩
+  refine ⟨hcn, hc, hok, ?_⟩
+  intro f
+  refine ⟨?_, hinv⟩
+  intro x y h
+  rw [fp_sign_change_boundary f x, fp_sign_change_boundary f y, h]
 
 end RainCore

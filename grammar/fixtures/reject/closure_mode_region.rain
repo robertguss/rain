@@ -1,0 +1,1 @@
+fn visit[r]() -> Unit { let f = |x: inout[r] Bytes| -> Unit {} }

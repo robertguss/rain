@@ -31,6 +31,10 @@ typedef struct {
 } RelFact;
 
 typedef struct {
+    uint64_t words[(RAIN_ENV_COUNT_MAX + 63u) / 64u];
+} CaptureSet;
+
+typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     Interval range;
     Interval len_range;
@@ -39,7 +43,7 @@ typedef struct {
     bool is_container;
     bool is_when_cown;
     const TypeRef *cown_type;
-    const ClosureData *closure_src;
+    CaptureSet callback_writes;
 } IVar;
 
 typedef struct {
@@ -52,6 +56,7 @@ typedef struct {
 } IState;
 
 typedef struct {
+    IState *bindings;
     char names[RAIN_MOD_MAX][RAIN_IDENT_LEN_MAX];
     bool len_changed[RAIN_MOD_MAX];
     uint32_t count;
@@ -1010,49 +1015,115 @@ static void istate_invalidate_when_aliases(IState *s, const char *name, bool kee
 
 static const char *iv_root_var(const Expr *e);
 
-static void widen_iv_var(IState *s, const char *vn) {
-    assert(s != NULL);
-    assert(vn != NULL);
-    istate_invalidate_var(s, vn, false);
-    IVar *iv = istate_find(s, vn);
-    if (iv != NULL) {
-        iv->range = iv_top();
-        iv->len_of[0] = '\0';
-        if (iv->is_container) { iv->len_range = iv_make(0, iv->max_len); }
+static bool is_fn_value(const TypeRef *ty) {
+    return ty != NULL && ty->fn_sig != NULL;
+}
+
+static CaptureSet all_captures(uint32_t count) {
+    CaptureSet writes = {0};
+    assert(count <= RAIN_ENV_COUNT_MAX);
+    for (uint32_t i = 0u; i < count; i++) {
+        writes.words[i / 64u] |= UINT64_C(1) << (i % 64u);
     }
-    istate_invalidate_when_aliases(s, vn, false);
+    return writes;
+}
+
+static void include_named_callback(CaptureSet *writes, const IState *s, const char *name) {
+    const IVar *v = istate_find_c(s, name);
+    if (v == NULL) {
+        *writes = all_captures(s->var_count);
+        return;
+    }
+    for (size_t i = 0u; i < sizeof(writes->words) / sizeof(uint64_t); i++) {
+        writes->words[i] |= v->callback_writes.words[i];
+    }
+}
+
+static CaptureSet callback_writes(const IState *s, const Expr *e) {
+    CaptureSet writes = {0};
+    if (e == NULL || !is_fn_value(e->resolved_type) || e->kind == EX_FN_REF) { return writes; }
+    if (e->kind == EX_VAR) {
+        include_named_callback(&writes, s, e->u.var_name);
+    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
+        const ClosureData *cd = e->u.closure;
+        for (uint32_t k = 0u; k < cd->capture_count; k++) {
+            const ClosureCapture *cc = &cd->captures[k];
+            int32_t idx = istate_find_idx(s, cc->name);
+            if (cc->is_mut && idx >= 0) {
+                writes.words[(uint32_t)idx / 64u] |= UINT64_C(1) << ((uint32_t)idx % 64u);
+            }
+            if (is_fn_value(cc->type_ref)) { include_named_callback(&writes, s, cc->name); }
+        }
+    } else {
+        writes = all_captures(s->var_count);
+    }
+    return writes;
+}
+
+static void modset_add(ModSet *ms, const char *name, bool len_changed);
+
+static void apply_callback_writes(IState *s, CaptureSet writes, ModSet *ms) {
+    assert(s != NULL);
+    for (uint32_t i = 0u; i < s->var_count; i++) {
+        if ((writes.words[i / 64u] & (UINT64_C(1) << (i % 64u))) == 0u) { continue; }
+        IVar *v = &s->vars[i];
+        bool shadowed = istate_find_idx(s, v->name) != (int32_t)i;
+        if (ms != NULL) {
+            if (shadowed) { ms->overflowed = true; }
+            modset_add(ms, v->name, true);
+        } else {
+            if (shadowed) { luf_detach(s, i); }
+            istate_invalidate_var(s, v->name, false);
+            v->range = iv_top();
+            v->len_of[0] = '\0';
+            if (v->is_container) { v->len_range = iv_make(0, v->max_len); }
+            istate_invalidate_when_aliases(s, v->name, false);
+        }
+    }
+}
+
+static const FnDef *iv_callee(const Program *prog, const Expr *e, bool *is_builtin) {
+    const FnDef *fn = e->u.call.is_closure_call ? NULL :
+        find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
+    *is_builtin = fn == NULL && !e->u.call.is_closure_call && e->u.call.callee_mod[0] == '\0';
+    return fn;
+}
+
+static bool iv_arg_is_inout(const Expr *e, uint32_t i, const FnDef *fn, bool builtin) {
+    const CallArg *arg = &e->u.call.args[i];
+    if (e->u.call.is_closure_call) {
+        const TypeRef *ty = e->u.call.closure_type;
+        if (!is_fn_value(ty) || i >= ty->fn_sig->param_count) { return true; }
+        return ty->fn_sig->param_modes[i] == MODE_INOUT;
+    }
+    return (fn != NULL && i < fn->param_count && fn->params[i].mode == MODE_INOUT) ||
+           (builtin && builtin_param_mode(e->u.call.callee, i) == MODE_INOUT) ||
+           (arg->has_explicit_mode && arg->mode == MODE_INOUT);
+}
+
+static void apply_callback_effects(IState *s, const Expr *e, ModSet *ms) {
+    if (e->u.call.is_closure_call) {
+        CaptureSet writes = {0};
+        include_named_callback(&writes, s, e->u.call.callee);
+        apply_callback_writes(s, writes, ms);
+    }
+    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        const Expr *arg = e->u.call.args[i].expr;
+        if (arg != NULL && is_fn_value(arg->resolved_type)) {
+            apply_callback_writes(s, callback_writes(s, arg), ms);
+        }
+    }
 }
 
 static void apply_call_side_effects(IChecker *ic, const Expr *e, IState *s) {
     const char *c = e->u.call.callee;
-    bool is_builtin = (e->u.call.callee_mod[0] == '\0' && !e->u.call.is_closure_call &&
-                       find_fn_def(ic->prog, "", c) == NULL);
-    const FnDef *fn = (is_builtin || e->u.call.is_closure_call)
-                          ? NULL
-                          : find_fn_def(ic->prog, e->u.call.callee_mod, c);
-    if (e->u.call.is_closure_call) {
-        IVar *cv = istate_find(s, c);
-        if (cv != NULL && cv->closure_src != NULL) {
-            const ClosureData *cd = cv->closure_src;
-            for (uint32_t k = 0u; k < cd->capture_count; k++) {
-                if (cd->captures[k].is_mut) { widen_iv_var(s, cd->captures[k].name); }
-            }
-        }
-    }
+    bool is_builtin;
+    const FnDef *fn = iv_callee(ic->prog, e, &is_builtin);
+    apply_callback_effects(s, e, NULL);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         const CallArg *ca = &e->u.call.args[i];
-        if (ca->expr != NULL && ca->expr->kind == EX_CLOSURE && ca->expr->u.closure != NULL) {
-            const ClosureData *cd = ca->expr->u.closure;
-            for (uint32_t k = 0u; k < cd->capture_count; k++) {
-                if (cd->captures[k].is_mut) { widen_iv_var(s, cd->captures[k].name); }
-            }
-            continue;
-        }
-        bool is_inout = (fn != NULL && i < fn->param_count && fn->params[i].mode == MODE_INOUT) ||
-                        (is_builtin && builtin_param_mode(c, i) == MODE_INOUT) ||
-                        (ca->has_explicit_mode && ca->mode == MODE_INOUT);
         const char *vn = iv_root_var(ca->expr);
-        if (!is_inout || vn == NULL) { continue; }
+        if (vn == NULL || !iv_arg_is_inout(e, i, fn, is_builtin)) { continue; }
         if (is_builtin && (strcmp(c, "list_set") == 0 || strcmp(c, "list_swap") == 0)) { continue; }
         IVar *iv = istate_find(s, vn);
         if (is_builtin && is_append_only_builtin(c)) {
@@ -1134,11 +1205,13 @@ static Interval eval_closure_iv(IChecker *ic, const Expr *e, IState *s) {
     const ClosureData *cd = e->u.closure;
     size_t mark = ic->arena->offset_bytes;
     IState *cs = istate_clone(ic, s);
-    for (uint32_t k = 0u; k < cd->capture_count; k++) {
-        if (cd->captures[k].is_mut) { widen_iv_var(cs, cd->captures[k].name); }
-    }
+    apply_callback_writes(cs, callback_writes(s, e), NULL);
     for (uint32_t i = 0u; i < cd->param_count; i++) {
         istate_push(cs, cd->params[i].name, cd->params[i].type_ref, iv_top());
+        if (is_fn_value(cd->params[i].type_ref)) {
+            IVar *v = istate_find(cs, cd->params[i].name);
+            if (v != NULL) { v->callback_writes = all_captures(s->var_count); }
+        }
     }
     uint32_t prev_effs = ic->effs;
     ic->effs = cd->used_effects;
@@ -1346,8 +1419,7 @@ static void collect_expr_mods(const Program *prog, const Expr *e, ModSet *ms);
 static void invalidate_modset_vars(IState *s, const ModSet *ms);
 
 static void apply_cond_leaf(IChecker *ic, IState *s, TokKind op, const Expr *lhs, const Expr *rhs) {
-    ModSet lms;
-    memset(&lms, 0, sizeof(lms));
+    ModSet lms = {.bindings = s};
     collect_expr_mods(ic->prog, lhs, &lms);
     collect_expr_mods(ic->prog, rhs, &lms);
     if (lms.count > 0u || lms.overflowed) {
@@ -1399,8 +1471,7 @@ static void apply_cond_fact(IChecker *ic, IState *s, const Expr *cond, bool trut
         return;
     }
     if (cond->kind != EX_BINARY) {
-        ModSet cms;
-        memset(&cms, 0, sizeof(cms));
+        ModSet cms = {.bindings = s};
         collect_expr_mods(ic->prog, cond, &cms);
         if (cms.count > 0u || cms.overflowed) { invalidate_modset_vars(s, &cms); }
         return;
@@ -1410,8 +1481,7 @@ static void apply_cond_fact(IChecker *ic, IState *s, const Expr *cond, bool trut
     const Expr *rhs = cond->u.binary.rhs;
     if (op == TK_AND && truth) {
         apply_cond_fact(ic, s, lhs, true);
-        ModSet rms;
-        memset(&rms, 0, sizeof(rms));
+        ModSet rms = {.bindings = s};
         collect_expr_mods(ic->prog, rhs, &rms);
         if (rms.count > 0u || rms.overflowed) { invalidate_modset_vars(s, &rms); }
         apply_cond_fact(ic, s, rhs, true);
@@ -1419,16 +1489,14 @@ static void apply_cond_fact(IChecker *ic, IState *s, const Expr *cond, bool trut
     }
     if (op == TK_OR && !truth) {
         apply_cond_fact(ic, s, lhs, false);
-        ModSet rms;
-        memset(&rms, 0, sizeof(rms));
+        ModSet rms = {.bindings = s};
         collect_expr_mods(ic->prog, rhs, &rms);
         if (rms.count > 0u || rms.overflowed) { invalidate_modset_vars(s, &rms); }
         apply_cond_fact(ic, s, rhs, false);
         return;
     }
     if (op == TK_AND || op == TK_OR) {
-        ModSet bms;
-        memset(&bms, 0, sizeof(bms));
+        ModSet bms = {.bindings = s};
         collect_expr_mods(ic->prog, cond, &bms);
         if (bms.count > 0u || bms.overflowed) { invalidate_modset_vars(s, &bms); }
         return;
@@ -1542,33 +1610,39 @@ static void collect_expr_mods(const Program *prog, const Expr *e, ModSet *ms) {
             collect_block_mods(prog, e->u.when_ex.arms[a].body,
                                e->u.when_ex.arms[a].body_count, ms);
         }
-    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
-        for (uint32_t k = 0u; k < e->u.closure->capture_count; k++) {
-            if (e->u.closure->captures[k].is_mut) {
-                modset_add(ms, e->u.closure->captures[k].name, true);
-            }
-        }
     } else if (e->kind == EX_CALL) {
-        const FnDef *fn = find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
-        bool is_b = (fn == NULL && e->u.call.callee_mod[0] == '\0');
+        bool is_b;
+        const FnDef *fn = iv_callee(prog, e, &is_b);
+        apply_callback_effects(ms->bindings, e, ms);
         bool keep_len = is_b && (strcmp(e->u.call.callee, "list_set") == 0 ||
                                  strcmp(e->u.call.callee, "list_swap") == 0);
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             const CallArg *ca = &e->u.call.args[i];
             collect_expr_mods(prog, ca->expr, ms);
-            bool is_io = (fn != NULL && i < fn->param_count && fn->params[i].mode == MODE_INOUT) ||
-                         (is_b && builtin_param_mode(e->u.call.callee, i) == MODE_INOUT) ||
-                         (ca->has_explicit_mode && ca->mode == MODE_INOUT);
             const char *rv = iv_root_var(ca->expr);
-            if (is_io && rv != NULL) {
+            if (rv != NULL && iv_arg_is_inout(e, i, fn, is_b)) {
                 modset_add(ms, rv, !keep_len);
             }
         }
     }
 }
 
+static void collect_let_mods(const Program *prog, const Stmt *st, ModSet *ms) {
+    const Expr *init = st->u.let_st.init;
+    collect_expr_mods(prog, init, ms);
+    if (!is_fn_value(st->u.let_st.inferred_type)) { return; }
+    IState *s = ms->bindings;
+    if (s->var_count == RAIN_ENV_COUNT_MAX) { ms->overflowed = true; return; }
+    CaptureSet writes = callback_writes(s, init);
+    IVar *v = &s->vars[s->var_count++];
+    memset(v, 0, sizeof(*v));
+    strncpy(v->name, st->u.let_st.name, RAIN_IDENT_LEN_MAX - 1u);
+    v->callback_writes = writes;
+}
+
 static void collect_block_mods(const Program *prog, Stmt *const *stmts,
                                uint32_t count, ModSet *ms) {
+    uint32_t base = ms->bindings->var_count;
     for (uint32_t i = 0u; i < count; i++) {
         const Stmt *st = stmts[i];
         if (st->kind == ST_ASSIGN) {
@@ -1579,7 +1653,7 @@ static void collect_block_mods(const Program *prog, Stmt *const *stmts,
             collect_expr_mods(prog, st->u.assign_st.lhs, ms);
             collect_expr_mods(prog, st->u.assign_st.value, ms);
         } else if (st->kind == ST_LET) {
-            collect_expr_mods(prog, st->u.let_st.init, ms);
+            collect_let_mods(prog, st, ms);
         } else if (st->kind == ST_UNPACK) {
             collect_expr_mods(prog, st->u.unpack_st.init, ms);
         } else if (st->kind == ST_DISCARD) {
@@ -1634,6 +1708,7 @@ static void collect_block_mods(const Program *prog, Stmt *const *stmts,
             collect_block_mods(prog, st->u.handle_st.body, st->u.handle_st.body_count, ms);
         }
     }
+    ms->bindings->var_count = base;
 }
 
 static bool expr_uses_mod(const Expr *e, const ModSet *ms) {
@@ -1851,7 +1926,7 @@ static void capture_range_bounds(IChecker *ic, ILoop *loop, IState *s, const Mod
     const char *index = st->u.for_range_st.var_name;
     if (start->kind == EX_VAR && strcmp(start->u.var_name, index) != 0 &&
         stable_range_ref(s, ms, start->u.var_name)) {
-        ModSet end_mods = {0};
+        ModSet end_mods = {.bindings = s};
         collect_expr_mods(ic->prog, end, &end_mods);
         if (stable_range_ref(s, &end_mods, start->u.var_name)) { loop->lower = start->u.var_name; }
     }
@@ -1949,7 +2024,7 @@ static bool widen_loop_pass(IChecker *ic, const ILoop *loop, IState *head, const
 
 static void check_iv_loop(IChecker *ic, Stmt *st, IState *s) {
     ILoop loop = {.st = st};
-    ModSet ms = {0};
+    ModSet ms = {.bindings = s};
     init_loop(ic, &loop, s, &ms);
     size_t mark = ic->arena->offset_bytes;
     IState *head = istate_clone(ic, s);
@@ -2005,13 +2080,13 @@ static void bind_var_from_expr(const Program *prog, IState *s, const char *name,
         }
     }
     Interval sub_len = (init->kind == EX_SUBSLICE) ? subslice_len_iv(prog, s, init) : iv_make(0, 0);
+    CaptureSet writes = callback_writes(s, init);
     istate_push(s, name, ty, iv);
     int32_t nv_idx = istate_find_idx(s, name);
     if (nv_idx < 0) { return; }
     IVar *nv = &s->vars[nv_idx];
-    if (init->kind == EX_CLOSURE) {
-        nv->closure_src = init->u.closure;
-    } else if (init->kind == EX_STR) {
+    nv->callback_writes = writes;
+    if (init->kind == EX_STR) {
         uint32_t dlen = decoded_str_len_iv(init->u.str_lit.bytes, init->u.str_lit.length);
         nv->len_range = iv_const((int64_t)dlen);
     } else if (init->kind == EX_SUBSLICE) {

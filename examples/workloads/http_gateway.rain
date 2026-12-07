@@ -24,13 +24,14 @@ fn ewma_update(prev: Float64, sample_ms: Float64) -> Float64 {
 }
 
 fn setup_static_root(root: read Bytes) -> Result(Int, Int) with Files {
-    try dir_create(read root)
     with var d = try dir_open(read root) {
         try dir_create_sub(read d, "assets")
         with var f = try dir_open_file(read d, "assets/index.html", 1) {
             with var b = try buf_new(64) {
                 try buf_append_bytes(inout b, "<h1>Rain v0.6 Gateway</h1>")
-                _ = try file_write_chunk(read f, read b)
+                if try file_write_chunk(read f, read b) != buf_len(read b) {
+                    return err(1)
+                }
                 try file_sync_fd(read f)
             } close buf_free(take b)
         } close file_close(take f)
@@ -39,15 +40,48 @@ fn setup_static_root(root: read Bytes) -> Result(Int, Int) with Files {
 }
 
 fn cleanup_static_root(root: read Bytes) -> Unit with Files {
-    var fpath = ""
-    _ = bytes_append(inout fpath, read root)
-    _ = bytes_append(inout fpath, "/assets/index.html")
-    var apath = ""
-    _ = bytes_append(inout apath, read root)
-    _ = bytes_append(inout apath, "/assets")
-    _ = file_remove(read fpath)
-    _ = dir_remove(read apath)
+    match Path.join(read root, "assets/index.html") {
+        ok(path) => {
+            _ = file_remove(read path)
+        }
+        err(_) => {
+        }
+    }
+    match Path.join(read root, "assets") {
+        ok(path) => {
+            _ = dir_remove(read path)
+        }
+        err(_) => {
+        }
+    }
     _ = dir_remove(read root)
+}
+
+fn static_lookup_status(code: Int) -> Int {
+    if code == 3 {
+        return 403
+    }
+    if code == 1 {
+        return 404
+    }
+    return 503
+}
+
+fn read_asset(f: read File, out: inout ByteBuf) -> Int with Files {
+    while buf_len(read out) <= 1048576 {
+        match file_read_chunk(read f, inout out, 4096) {
+            ok(n) => {
+                if n == 0 {
+                    return 200
+                }
+            }
+            err(_) => {
+                break
+            }
+        }
+    }
+    buf_clear(inout out)
+    return 503
 }
 
 fn serve_static_file(d: read Dir, rel_raw: read Bytes, out: inout ByteBuf) -> Int with Files {
@@ -58,39 +92,42 @@ fn serve_static_file(d: read Dir, rel_raw: read Bytes, out: inout ByteBuf) -> In
                     if st.is_dir {
                         return 403
                     }
-                    match dir_open_file(read d, read clean_rel, 0) {
-                        ok(f0) => {
-                            with var f = f0 {
-                                _ = file_read_chunk(read f, inout out, 4096)
-                            } close file_close(take f)
-                            return 200
-                        }
-                        err(e) => {
-                            if e == 3 {
-                                return 403
-                            }
-                            return 404
-                        }
+                    if st.size > 1048576 {
+                        return 503
                     }
                 }
                 err(e) => {
-                    if e == 3 {
-                        return 403
-                    }
-                    return 404
+                    return static_lookup_status(e)
+                }
+            }
+            match dir_open_file(read d, read clean_rel, 0) {
+                ok(f0) => {
+                    with f = f0 {
+                        return read_asset(read f, inout out)
+                    } close file_close(take f)
+                }
+                err(e) => {
+                    return static_lookup_status(e)
                 }
             }
         }
-        err(_) => {
-            return 403
+        err(e) => {
+            if e == 3 {
+                return 403
+            }
+            return 503
         }
     }
 }
 
 fn proxy_to_backend(bport: Int, out: inout ByteBuf) -> Int with Net, Clock {
+    var host: Bytes = "127.0.0.1"
+    if sim_is_active() {
+        host = "backend.internal"
+    }
     var tries = 0
     while tries < 8 {
-        match Http.request("backend.internal", bport, "GET", "/api/data", "", inout out) {
+        match Http.request(read host, bport, "GET", "/api/data", "", inout out) {
             ok(st) => {
                 return st
             }
@@ -105,20 +142,106 @@ fn proxy_to_backend(bport: Int, out: inout ByteBuf) -> Int with Net, Clock {
     return 502
 }
 
-fn run_gateway_scenario() -> Result(Int, Int) {
-    var root: Bytes = "/tmp/rain_gw_root_"
-    var admin_sock: Bytes = "/tmp/rain_gw_admin_"
-    var wal_path: Bytes = "/tmp/rain_gw_audit_"
-    if not sim_is_active() {
-        handle Env with OsEnv {
-            let pid = process_id()
-            try bytes_append_int(inout root, pid)
-            try bytes_append_int(inout admin_sock, pid)
-            try bytes_append_int(inout wal_path, pid)
+fn body_equals(b: read ByteBuf, wanted: read Bytes) -> Bool {
+    match buf_slice(read b, 0, buf_len(read b)) {
+        ok(sl) => {
+            return slice_eq_bytes(sl, read wanted)
+        }
+        err(_) => {
+            return false
         }
     }
-    try bytes_append(inout admin_sock, ".sock")
-    try bytes_append(inout wal_path, ".log")
+}
+
+fn read_admin_command(s: read UnixStream, b: inout ByteBuf) -> Result(Bool, Int) with Net {
+    while buf_len(read b) < 5 {
+        let remaining = 5 -% buf_len(read b)
+        if try unix_recv_buf(read s, inout b, remaining) == 0 {
+            return ok(false)
+        }
+    }
+    return ok(body_equals(read b, "STATS"))
+}
+
+fn read_admin_count(s: read UnixStream, b: inout ByteBuf) -> Result(Int, Int) with Net {
+    while buf_len(read b) < 32 {
+        let remaining = 32 -% buf_len(read b)
+        if try unix_recv_buf(read s, inout b, remaining) == 0 {
+            let n = buf_len(read b)
+            if n < 7 {
+                return err(90)
+            }
+            let prefix = try buf_slice(read b, 0, 6)
+            if not slice_eq(prefix, str_slice("stats:")) {
+                return err(90)
+            }
+            let digits = try buf_slice(read b, 6, n -% 6)
+            return slice_parse_int(digits)
+        }
+    }
+    return err(90)
+}
+
+fn read_http_status(s: read TcpStream, b: inout ByteBuf) -> Result(Int, Int) with Net {
+    while buf_len(read b) < 4096 {
+        let n = try tcp_recv_buf(read s, inout b, 128)
+        let raw = try buf_slice(read b, 0, buf_len(read b))
+        match Http.parse_response_for(raw, false, n == 0) {
+            ok(response) => {
+                return ok(response.status)
+            }
+            err(code) => {
+                if code != 0 or n == 0 {
+                    return err(90)
+                }
+            }
+        }
+    }
+    return err(90)
+}
+
+fn check_audit(path: read Bytes) -> Result(Int, Int) with Files {
+    let record: Bytes = "gw-audit-v06"
+    let n = bytes_len(read record)
+    with var b = try buf_new(32) {
+        try buf_append_bytes(inout b, read record)
+        with var f = try file_open(read path, 1) {
+            if try file_write_chunk(read f, read b) != n {
+                return err(90)
+            }
+            try file_sync_fd(read f)
+        } close file_close(take f)
+        if sim_is_active() {
+            sim_crash_recover()
+        }
+        buf_clear(inout b)
+        with var f = try file_open(read path, 0) {
+            if try file_size(read f) != n {
+                return err(90)
+            }
+            if try file_read_chunk(read f, inout b, 32) != n {
+                return err(90)
+            }
+        } close file_close(take f)
+        if not body_equals(read b, read record) {
+            return err(90)
+        }
+    } close buf_free(take b)
+    return ok(100)
+}
+
+fn run_gateway_scenario() -> Result(Int, Int) {
+    handle Files with OsFiles {
+        let root = try dir_temp()
+        let result = run_gateway_in_fixture(read root)
+        cleanup_static_root(read root)
+        return result
+    }
+}
+
+fn run_gateway_in_fixture(root: read Bytes) -> Result(Int, Int) {
+    let admin_sock = try Path.join(read root, "admin.sock")
+    let wal_path = try Path.join(read root, "audit.log")
     var cli_ok = 0
     with var argv = try list_new(Bytes, 6) {
         _ = try list_push(inout argv, "--strict")
@@ -129,6 +252,9 @@ fn run_gateway_scenario() -> Result(Int, Int) {
             cli_ok = 100
         }
     } close list_free(take argv)
+    if cli_ok != 100 {
+        return err(90)
+    }
     var static_ready = 0
     handle Files with OsFiles {
         var r_try = 0
@@ -141,6 +267,9 @@ fn run_gateway_scenario() -> Result(Int, Int) {
         }
     }
     if static_ready == 0 {
+        if not sim_fault_fired(10) and not sim_fault_fired(2) {
+            return err(90)
+        }
         return ok(cli_ok)
     }
     let stats_c = cown_new(GatewayStats { served_ok: 0, served_403: 0, proxy_ok: 0, ewma_ms: 1.0 })
@@ -150,11 +279,14 @@ fn run_gateway_scenario() -> Result(Int, Int) {
     let proxy_sent_c = cown_new(0)
     var cli_score: Int = 0
     var admin_ok: Int = 0
+    var replies_valid = true
     handle Net with Blocking {
         handle Files with OsFiles {
             handle Entropy with OsEntropy {
                 handle Clock with OsClock {
-                    sim_dns_register("backend.internal", "127.0.0.1")
+                    if sim_is_active() {
+                        sim_dns_register("backend.internal", "127.0.0.1")
+                    }
                     scope {
                         spawn [back_port_c, proxy_sent_c] {
                             match tcp_listen_addr("127.0.0.1", 0) {
@@ -165,8 +297,10 @@ fn run_gateway_scenario() -> Result(Int, Int) {
                                             back_port_c = bp
                                         }
                                         _ = Http.serve(read bl, 1, 1, |m, t, b, o| {
-                                            _ = buf_append_bytes(inout o, "backend-payload:")
-                                            _ = buf_append_bytes(inout o, read t)
+                                            if not is_ok(buf_append_bytes(inout o, "backend-payload:")) or not is_ok(buf_append_bytes(inout o, read t)) {
+                                                buf_clear(inout o)
+                                                return 503
+                                            }
                                             return 200
                                         })
                                         when (proxy_sent_c) {
@@ -209,7 +343,7 @@ fn run_gateway_scenario() -> Result(Int, Int) {
                                                         with var webdir = d0 {
                                                             _ = Http.serve(read gl, 4, 2, |method, target, body, out| {
                                                                 let req_id = entropy_u64()
-                                                                let t0 = clock_wall_ms()
+                                                                let t0 = clock_now_ms()
                                                                 var status = 404
                                                                 if bytes_eq(read target, "/static/assets/index.html") {
                                                                     status = serve_static_file(read webdir, "assets/index.html", inout out)
@@ -221,7 +355,7 @@ fn run_gateway_scenario() -> Result(Int, Int) {
                                                                     _ = buf_append_bytes(inout out, "not-found:")
                                                                     _ = buf_append_int(inout out, req_id & 255)
                                                                 }
-                                                                let dt = int_to_float(clock_wall_ms() -% t0 +% 1)
+                                                                let dt = int_to_float(clock_now_ms() -% t0)
                                                                 let st_code = status
                                                                 let is_proxy = bytes_eq(read target, "/proxy")
                                                                 when (stats_c) {
@@ -278,14 +412,15 @@ fn run_gateway_scenario() -> Result(Int, Int) {
                                                     match buf_new(64) {
                                                         ok(b0) => {
                                                             with var ub = b0 {
-                                                                _ = unix_recv_buf(read us, inout ub, 32)
-                                                                buf_clear(inout ub)
-                                                                let s_cnt = when (read stats_c) {
-                                                                    yield stats_c.served_ok +% stats_c.served_403
+                                                                if unwrap_or(read_admin_command(read us, inout ub), false) {
+                                                                    buf_clear(inout ub)
+                                                                    let s_cnt = when (read stats_c) {
+                                                                        yield stats_c.served_ok +% stats_c.served_403
+                                                                    }
+                                                                    if is_ok(buf_append_bytes(inout ub, "stats:")) and is_ok(buf_append_int(inout ub, s_cnt)) {
+                                                                        _ = unix_send_buf(read us, read ub)
+                                                                    }
                                                                 }
-                                                                _ = buf_append_bytes(inout ub, "stats:")
-                                                                _ = buf_append_int(inout ub, s_cnt)
-                                                                _ = unix_send_buf(read us, read ub)
                                                             } close buf_free(take ub)
                                                         }
                                                         err(_) => {
@@ -305,7 +440,7 @@ fn run_gateway_scenario() -> Result(Int, Int) {
                                 }
                             }
                         }
-                        spawn [gw_port_c, back_port_c, admin_ready_c, admin_sock, proxy_sent_c, var cli_score, var admin_ok] {
+                        spawn [gw_port_c, back_port_c, admin_ready_c, admin_sock, proxy_sent_c, stats_c, var cli_score, var admin_ok, var replies_valid] {
                             let gp = when (read gw_port_c) {
                                 if gw_port_c == 0 {
                                     retry
@@ -321,8 +456,14 @@ fn run_gateway_scenario() -> Result(Int, Int) {
                                             with var rb = b0 {
                                                 match Http.request("127.0.0.1", gp, "GET", "/static/assets/index.html", "", inout rb) {
                                                     ok(st) => {
-                                                        if st == 200 and buf_len(read rb) == 26 {
-                                                            cli_score = cli_score +% 200
+                                                        if st == 200 {
+                                                            if body_equals(read rb, "<h1>Rain v0.6 Gateway</h1>") {
+                                                                cli_score = cli_score +% 200
+                                                            } else {
+                                                                replies_valid = false
+                                                            }
+                                                        } else if not ((st == 403 and sim_fault_fired(2)) or ((st == 404 or st == 503) and (sim_fault_fired(10) or sim_fault_fired(2)))) {
+                                                            replies_valid = false
                                                         }
                                                         done = true
                                                     }
@@ -349,6 +490,8 @@ fn run_gateway_scenario() -> Result(Int, Int) {
                                                     ok(st) => {
                                                         if st == 403 {
                                                             cli_score = cli_score +% 200
+                                                        } else if not (st == 503 and (sim_fault_fired(10) or sim_fault_fired(2))) {
+                                                            replies_valid = false
                                                         }
                                                         done = true
                                                     }
@@ -373,8 +516,14 @@ fn run_gateway_scenario() -> Result(Int, Int) {
                                             with var rb = b0 {
                                                 match Http.request("127.0.0.1", gp, "GET", "/proxy", "", inout rb) {
                                                     ok(st) => {
-                                                        if st == 200 and buf_len(read rb) == 25 {
-                                                            cli_score = cli_score +% 200
+                                                        if st == 200 {
+                                                            if body_equals(read rb, "backend-payload:/api/data") {
+                                                                cli_score = cli_score +% 200
+                                                            } else {
+                                                                replies_valid = false
+                                                            }
+                                                        } else if not ((st == 502 and (sim_fault_fired(11) or sim_fault_fired(2))) or (st == 503 and (sim_fault_fired(10) or sim_fault_fired(2)))) {
+                                                            replies_valid = false
                                                         }
                                                         done = true
                                                     }
@@ -403,24 +552,12 @@ fn run_gateway_scenario() -> Result(Int, Int) {
                                                             _ = buf_append_bytes(inout wb, "POST / HTTP/1.1\r\nHost: gw\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
                                                             _ = tcp_send_buf(read s, read wb)
                                                             buf_clear(inout wb)
-                                                            match tcp_recv_buf(read s, inout wb, 128) {
-                                                                ok(n) => {
-                                                                    if n > 12 {
-                                                                        match buf_slice(read wb, 0, n) {
-                                                                            ok(sl) => {
-                                                                                match Http.parse_response(sl) {
-                                                                                    ok(res) => {
-                                                                                        if res.status == 400 {
-                                                                                            cli_score = cli_score +% 200
-                                                                                        }
-                                                                                    }
-                                                                                    err(_) => {
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                            err(_) => {
-                                                                            }
-                                                                        }
+                                                            match read_http_status(read s, inout wb) {
+                                                                ok(status) => {
+                                                                    if status == 400 {
+                                                                        cli_score = cli_score +% 200
+                                                                    } else {
+                                                                        replies_valid = false
                                                                     }
                                                                 }
                                                                 err(_) => {
@@ -479,10 +616,15 @@ fn run_gateway_scenario() -> Result(Int, Int) {
                                                             _ = buf_append_bytes(inout ab, "STATS")
                                                             _ = unix_send_buf(read uc, read ab)
                                                             buf_clear(inout ab)
-                                                            match unix_recv_buf(read uc, inout ab, 64) {
-                                                                ok(n) => {
-                                                                    if n >= 7 {
+                                                            match read_admin_count(read uc, inout ab) {
+                                                                ok(count) => {
+                                                                    let expected = when (read stats_c) {
+                                                                        yield stats_c.served_ok +% stats_c.served_403
+                                                                    }
+                                                                    if count == expected {
                                                                         admin_ok = 100
+                                                                    } else {
+                                                                        replies_valid = false
                                                                     }
                                                                 }
                                                                 err(_) => {
@@ -508,6 +650,9 @@ fn run_gateway_scenario() -> Result(Int, Int) {
             }
         }
     }
+    if not replies_valid {
+        return err(90)
+    }
     var sort_score = 0
     with var hits = try list_new(RouteHit, 4) {
         _ = try list_push(inout hits, RouteHit { route_id: 1, hits: 10 })
@@ -521,34 +666,21 @@ fn run_gateway_scenario() -> Result(Int, Int) {
             sort_score = 100
         }
     } close list_free(take hits)
+    if sort_score != 100 {
+        return err(90)
+    }
     var audit_ok = 0
     handle Files with OsFiles {
-        match file_open(read wal_path, 1) {
-            ok(wf0) => {
-                with var wf = wf0 {
-                    match buf_new(32) {
-                        ok(b0) => {
-                            with var wb = b0 {
-                                _ = buf_append_bytes(inout wb, "gw-audit-v06")
-                                _ = file_write_chunk(read wf, read wb)
-                                if is_ok(file_sync_fd(read wf)) {
-                                    audit_ok = 100
-                                }
-                            } close buf_free(take wb)
-                        }
-                        err(_) => {
-                        }
-                    }
-                } close file_close(take wf)
-                if sim_is_active() {
-                    sim_crash_recover()
-                }
-                _ = file_remove(read wal_path)
+        let audit = check_audit(read wal_path)
+        _ = file_remove(read wal_path)
+        match audit {
+            ok(points) => {
+                audit_ok = points
             }
-            err(_) => {
+            err(e) => {
+                return err(e)
             }
         }
-        cleanup_static_root(read root)
     }
     let stats_bonus = when (read stats_c) {
         var b = 0
@@ -567,7 +699,16 @@ fn main() -> Int {
 
 test "v06d_http_gateway_capstone" {
     let r = run_gateway_scenario()
-    if not sim_is_active() {
-        expect_eq(unwrap_or(r, 0), 1300)
+    match r {
+        ok(score) => {
+            if not sim_fault_fired(2) and not sim_fault_fired(10) and not sim_fault_fired(11) {
+                expect_eq(score, 1300)
+            } else {
+                expect(score >= 100 and score <= 1300)
+            }
+        }
+        err(e) => {
+            expect(sim_fault_fired(e))
+        }
     }
 }

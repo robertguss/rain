@@ -2,23 +2,6 @@
 #include <stdio.h>
 #include <string.h>
 
-static bool cap_paths_overlap(const char *a, const char *b) {
-    assert(a != NULL);
-    assert(b != NULL);
-    size_t la = strlen(a);
-    size_t lb = strlen(b);
-    if (la == lb) { return strcmp(a, b) == 0; }
-    if (la < lb) { return strncmp(a, b, la) == 0 && b[la] == '.'; }
-    return strncmp(a, b, lb) == 0 && a[lb] == '.';
-}
-
-static bool cap_overlaps_list(char list[][128], uint32_t count, const char *target) {
-    for (uint32_t i = 0u; i < count; i++) {
-        if (cap_paths_overlap(list[i], target)) { return true; }
-    }
-    return false;
-}
-
 void check_no_fn_escape(Checker *ck, const TypeRef *ty, const char *where,
                         uint32_t line, uint32_t col) {
     assert(ck != NULL);
@@ -31,12 +14,13 @@ void check_no_fn_escape(Checker *ck, const TypeRef *ty, const char *where,
              "keep fn/closure values as local bindings or direct call arguments only");
 }
 
-void closure_check_take_outer(Checker *ck, const VarBind *bind, uint32_t line, uint32_t col) {
+void closure_check_take_outer(Checker *ck, const Env *env, const VarBind *bind,
+                              uint32_t line, uint32_t col) {
     assert(ck != NULL);
     assert(bind != NULL);
     if (ck->closure_depth == 0u || bind->is_free) { return; }
     const ClosureFrame *cf = &ck->closure_stack[ck->closure_depth - 1u];
-    if (bind->scope_depth < cf->min_scope) {
+    if ((uint32_t)(bind - env->items) < cf->base_env) {
         char msg[200];
         snprintf(msg, sizeof(msg),
                  "cannot move (take) outer variable '%s' inside closure", bind->name);
@@ -49,10 +33,11 @@ void closure_record_capture(Checker *ck, const Env *env, const VarBind *bind, bo
                             uint32_t line, uint32_t col) {
     assert(ck != NULL);
     assert(bind != NULL);
+    assert(env != NULL);
     if (ck->closure_depth == 0u) { return; }
     for (uint32_t f = 0u; f < ck->closure_depth; f++) {
         ClosureFrame *cf = &ck->closure_stack[f];
-        if (bind->scope_depth >= cf->min_scope) { continue; }
+        if ((uint32_t)(bind - env->items) >= cf->base_env) { continue; }
         ClosureData *cd = cf->data;
         assert(cd != NULL);
         if (is_mut && !bind->is_mut && !(bind->is_param && bind->param_mode == MODE_INOUT)) {
@@ -60,12 +45,12 @@ void closure_record_capture(Checker *ck, const Env *env, const VarBind *bind, bo
                      "cannot mutably capture immutable outer variable in closure",
                      "declare outer variable with 'var' or 'inout'");
         }
-        if (is_mut && env != NULL) {
+        if (is_mut) {
             check_owner_lock(ck, env, bind->name, false, false, line, col);
         }
         bool found = false;
         for (uint32_t i = 0u; i < cd->capture_count; i++) {
-            if (strcmp(cd->captures[i].name, bind->name) == 0) {
+            if (cd->captures[i].binding_index == (uint32_t)(bind - env->items)) {
                 if (is_mut) { cd->captures[i].is_mut = true; }
                 found = true;
                 break;
@@ -83,8 +68,7 @@ void closure_record_capture(Checker *ck, const Env *env, const VarBind *bind, bo
             strncpy(cc->name, bind->name, RAIN_IDENT_LEN_MAX - 1u);
             cc->type_ref = bind->type_ref;
             cc->is_mut = is_mut;
-            cc->is_free = bind->is_free;
-            cc->scope_depth = bind->scope_depth;
+            cc->binding_index = (uint32_t)(bind - env->items);
         }
     }
 }
@@ -92,6 +76,12 @@ void closure_record_capture(Checker *ck, const Env *env, const VarBind *bind, bo
 static TypeRef *build_fn_type_from_def(Checker *ck, const FnDef *fn) {
     assert(ck != NULL);
     assert(fn != NULL);
+    if (fn->region_param_count != 0u) {
+        diag_add(ck->dl, "R101", fn->line, 1u, "callback cannot bind function regions",
+                 "call region-parameterized functions directly or wrap the call in a closure");
+    } else {
+        check_callback_return(fn->ret_type, ck->dl, fn->line, 1u);
+    }
     TypeRef *ty = type_make(ck->arena, "@fn", NULL, NULL);
     FnTypeSig *sig = (FnTypeSig *)arena_alloc(ck->arena, sizeof(FnTypeSig));
     sig->param_count = fn->param_count;
@@ -119,6 +109,10 @@ TypeRef *check_fn_ref_expr(Checker *ck, Expr *e, const FnDef *fn, uint32_t effs)
                  "function has too many parameters for fn(...) value (max 8)",
                  "reduce parameters or group them into a struct");
         return &TY_UNIT;
+    }
+    if (ck->isolate_depth > 0u && fn->uses_scope) {
+        diag_add(ck->dl, "R608", e->line, e->col, "task-launching callback inside isolate",
+                 "keep scope/spawn functions outside isolate blocks");
     }
     uint32_t cap_effs = fn->effects & ~EFF_PANIC;
     if ((cap_effs & ~effs) != 0u) {
@@ -239,8 +233,9 @@ TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
                  "reduce nested closure depth");
         return ty;
     }
-    uint32_t outer_scope = env->count > 0u ? env->items[env->count - 1u].scope_depth : 0u;
+    uint32_t outer_scope = ck->block_depth ? ck->block_stack[ck->block_depth - 1u].scope_depth : 0u;
     uint32_t cscope = outer_scope + 1u;
+    size_t mark = ck->env_arena.offset_bytes;
     Env *cenv = env_clone(ck, env);
     for (uint32_t i = 0u; i < cd->param_count; i++) {
         ParamDef *pd = &cd->params[i];
@@ -253,20 +248,19 @@ TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
     }
     ClosureFrame *cf = &ck->closure_stack[ck->closure_depth++];
     cf->data = cd;
-    cf->min_scope = cscope;
     cf->base_env = env->count;
-    cf->outer_effs = effs;
     cf->outer_when_depth = ck->when_depth;
     cf->outer_spawn_depth = ck->spawn_depth;
     cf->outer_isolate_depth = ck->isolate_depth;
     YieldTarget saved_yt = ck->yield_target;
-    uint32_t saved_wd = ck->when_depth;
-    uint32_t saved_sd = ck->spawn_depth;
+    uint32_t pending = ck->pending_linear_temps;
+    bool mutated = ck->when_mutated;
+    ck->pending_linear_temps = 0u;
     ck->yield_target = YIELD_NONE;
     bool ret = check_block(ck, cd->body, cd->body_count, cenv, rt, body_effs, cscope + 1u);
     ck->yield_target = saved_yt;
-    ck->when_depth = saved_wd;
-    ck->spawn_depth = saved_sd;
+    ck->pending_linear_temps = pending;
+    ck->when_mutated = mutated;
     ck->closure_depth -= 1u;
     if (!ret) {
         check_unconsumed_from(ck, cenv, env->count, e->line, "closure exit");
@@ -276,204 +270,189 @@ TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
                      "add an explicit return statement on all paths");
         }
     }
+    for (uint32_t i = 0u; i < env->count; i++) {
+        merge_loans(&env->items[i].loans, &cenv->items[i].loans);
+        if (cenv->items[i].arena_infallible) { env->items[i].arena_infallible = true; }
+    }
+    ck->env_arena.offset_bytes = mark;
     return ty;
 }
 
-static void check_closure_call_arg(Checker *ck, const FnTypeSig *sig, uint32_t idx, CallArg *arg,
-                                   Env *env, TypeRef *ret_ty, uint32_t effs,
-                                   char reads[][128], uint32_t *rcnt,
-                                   char writes[][128], uint32_t *wcnt) {
-    ParamMode pm = sig->param_modes[idx];
-    TypeRef *pt = sig->param_types[idx];
-    if (arg->has_explicit_mode && arg->mode != pm) {
-        diag_add(ck->dl, "R310", arg->line, 1u, "argument mode mismatches closure parameter mode",
-                 "use matching read/inout/take mode");
+bool closure_has_loan(const ClosureLoans *loans, uint32_t idx, bool mut_only) {
+    assert(loans != NULL);
+    assert(idx < RAIN_ENV_COUNT_MAX);
+    uint64_t bits = loans->write[idx / 64u];
+    if (!mut_only) { bits |= loans->read[idx / 64u]; }
+    return (bits & (UINT64_C(1) << (idx % 64u))) != 0u;
+}
+
+void mark_loan(ClosureLoans *loans, uint32_t idx, bool mut) {
+    assert(idx < RAIN_ENV_COUNT_MAX);
+    uint64_t *bits = mut ? loans->write : loans->read;
+    bits[idx / 64u] |= UINT64_C(1) << (idx % 64u);
+}
+
+void merge_loans(ClosureLoans *out, const ClosureLoans *in) {
+    out->unknown |= in->unknown;
+    for (uint32_t i = 0u; i < RAIN_LOAN_WORDS; i++) {
+        out->read[i] |= in->read[i];
+        out->write[i] |= in->write[i];
     }
-    bool is_lval = (arg->expr->kind == EX_VAR || arg->expr->kind == EX_FIELD) &&
-                   expr_root_var(arg->expr) != NULL;
-    if (pm == MODE_INOUT && !is_lval) {
-        diag_add(ck->dl, "R302", arg->line, 1u,
-                 "inout argument must be a mutable variable or field path",
-                 "bind value to a 'var' before passing inout");
+}
+
+bool has_known_loans(const ClosureLoans *loans) {
+    for (uint32_t i = 0u; i < RAIN_LOAN_WORDS; i++) {
+        if (loans->read[i] || loans->write[i]) { return true; }
     }
-    const FnTypeSig *saved_exp = ck->expected_fn_sig;
-    ck->expected_fn_sig = (pt != NULL) ? pt->fn_sig : NULL;
-    TypeRef *at = check_expr(ck, arg->expr, env, ret_ty, effs, pm);
-    ck->expected_fn_sig = saved_exp;
-    if (pm == MODE_TAKE && type_is_linear(ck->prog, at, 0u)) {
-        ck->pending_linear_temps += 1u;
-    }
-    bool free_copy = (pm == MODE_TAKE && type_is_free(ck->prog, pt, 0u));
-    if (!free_copy && expr_root_var(arg->expr) != NULL) {
-        const char *rv = expr_root_var(arg->expr);
-        if (pm == MODE_INOUT || pm == MODE_TAKE) {
-            if (cap_overlaps_list(writes, *wcnt, rv) || cap_overlaps_list(reads, *rcnt, rv)) {
-                diag_add(ck->dl, "R107", arg->line, 1u, "aliasing conflict in closure call",
-                         "avoid passing overlapping mutable/read arguments");
-            }
-            if (*wcnt < RAIN_ARG_COUNT_MAX) { snprintf(writes[(*wcnt)++], 128, "%s", rv); }
-        } else {
-            if (cap_overlaps_list(writes, *wcnt, rv)) {
-                diag_add(ck->dl, "R107", arg->line, 1u, "aliasing conflict in closure call",
-                         "avoid aliasing read and inout arguments");
-            }
-            if (*rcnt < RAIN_ARG_COUNT_MAX) { snprintf(reads[(*rcnt)++], 128, "%s", rv); }
+    return false;
+}
+
+ClosureLoans closure_expr_loans(const Env *env, const Expr *e) {
+    ClosureLoans loans = {0};
+    if (e->kind == EX_VAR || (e->kind == EX_CALL && e->u.call.is_closure_call)) {
+        const char *name = e->kind == EX_VAR ? e->u.var_name : e->u.call.callee;
+        const VarBind *v = env_find((Env *)env, name);
+        if (v != NULL && type_is_fn(v->type_ref)) {
+            loans = v->loans;
+            loans.unknown |= v->is_param;
+        }
+    } else if (e->kind == EX_CLOSURE) {
+        const ClosureData *cd = e->u.closure;
+        for (uint32_t i = 0u; i < cd->capture_count; i++) {
+            const ClosureCapture *cc = &cd->captures[i];
+            assert(cc->binding_index < env->count);
+            const VarBind *v = &env->items[cc->binding_index];
+            mark_loan(&loans, cc->binding_index, cc->is_mut);
+            loans.unknown |= type_is_fn(v->type_ref) && v->is_param;
+            merge_loans(&loans, &v->loans);
         }
     }
-    check_closure_arg_aliases(ck, env, arg->expr, reads, rcnt, writes, wcnt);
-    bool ok = (pm == MODE_INOUT) ? type_eq(at, pt) : type_assignable(at, pt);
-    if (!ok) {
-        char ebuf[96], abuf[96], msg[256];
-        fmt_type_ref(pt, ebuf, sizeof(ebuf));
-        fmt_type_ref(at, abuf, sizeof(abuf));
-        snprintf(msg, sizeof(msg), "closure argument %u mismatch: expected %s, got %s",
-                 idx, ebuf, abuf);
-        diag_add(ck->dl, "R303", arg->line, arg->expr->col > 0u ? arg->expr->col : 1u, msg,
-                 "pass argument matching closure parameter type");
+    return loans;
+}
+
+void attach_binding_loans(VarBind *bind, const Env *env, const Expr *init) {
+    assert(bind != NULL);
+    if (!type_is_fn(bind->type_ref)) {
+        if (init->kind == EX_VAR) {
+            const VarBind *src = env_find((Env *)env, init->u.var_name);
+            if (src != NULL) { bind->loans = src->loans; }
+        }
+        return;
+    }
+    bind->loans = closure_expr_loans(env, init);
+    bind->is_ptr_view |= has_known_loans(&bind->loans);
+}
+
+static bool loans_conflict(const ClosureLoans *a, const ClosureLoans *b) {
+    for (uint32_t i = 0u; i < RAIN_LOAN_WORDS; i++) {
+        if ((a->write[i] & (b->read[i] | b->write[i])) ||
+            (a->read[i] & b->write[i])) { return true; }
+    }
+    return false;
+}
+
+static ClosureLoans argument_loans(const Checker *ck, const Env *env, const Expr *expr,
+                                   const ParamDef *pd) {
+    ClosureLoans out = {0};
+    if (pd->mode == MODE_TAKE && type_is_free(ck->prog, pd->type_ref, 0u) &&
+        !type_has_ptr_view(ck->prog, pd->type_ref, 0u)) { return out; }
+    const char *root = expr_root_var(expr);
+    const VarBind *v = root == NULL ? NULL : env_find((Env *)env, root);
+    if (v != NULL) {
+        mark_loan(&out, (uint32_t)(v - env->items), pd->mode != MODE_READ);
+        if (!type_is_fn(v->type_ref)) { merge_loans(&out, &v->loans); }
+    } else if (expr->resolved_type != NULL) {
+        out = resolve_borrow_owners(ck->prog, env, expr->resolved_type);
+    }
+    return out;
+}
+
+void check_call_closure_loans(Checker *ck, Env *env, const Expr *e, const FnDef *fn,
+                              const VarBind *callee) {
+    bool has_callback = callee != NULL;
+    for (uint32_t i = 0u; !has_callback && i < fn->param_count; i++) {
+        has_callback = type_is_fn(fn->params[i].type_ref);
+    }
+    if (!has_callback) { return; }
+    ClosureLoans captures = {0};
+    ClosureLoans args = {0};
+    if (callee != NULL) {
+        captures = callee->loans;
+        captures.unknown |= callee->is_param;
+    }
+    bool scoped = false;
+    for (uint32_t i = 0u; i < fn->param_count; i++) {
+        const Expr *arg = e->u.call.args[i].expr;
+        if (arg->resolved_type == NULL) { continue; }
+        const TypeRef *ty = arg->resolved_type;
+        if (strcmp(ty->name, "Cown") == 0 && ty->arg1 != NULL) { scoped = true; }
+        ClosureLoans own = argument_loans(ck, env, arg, &fn->params[i]);
+        ClosureLoans hidden = {0};
+        if (type_is_fn(ty)) { hidden = closure_expr_loans(env, arg); }
+        if (loans_conflict(&captures, &own) || loans_conflict(&captures, &hidden) ||
+            loans_conflict(&args, &hidden)) {
+            diag_add(ck->dl, "R107", arg->line, arg->col, "conflicting callback capture",
+                     "pass disjoint captures and mutable arguments");
+        }
+        merge_loans(&args, &own);
+        merge_loans(&captures, &hidden);
+    }
+    for (uint32_t i = 0u; i < env->count; i++) {
+        if (!closure_has_loan(&captures, i, false)) { continue; }
+        const VarBind *v = &env->items[i];
+        bool mut = closure_has_loan(&captures, i, true);
+        if (mut) { clear_var_cown_neqs(env, v->name); }
+        if (scoped && ((mut && type_has_cown(ck->prog, v->type_ref, 0u)) ||
+                       (strcmp(v->type_ref->name, "Cown") == 0 &&
+                        type_has_cown(ck->prog, v->type_ref->arg0, 0u)))) {
+            diag_add(ck->dl, "R101", e->line, e->col, "scoped cown may escape through a capture",
+                     "keep scoped cowns local to the owning block");
+            break;
+        }
+    }
+    if (scoped && captures.unknown) {
+        diag_add(ck->dl, "R101", e->line, e->col, "unknown callback may store a scoped cown",
+                 "keep scoped cowns local to the owning block");
     }
 }
 
 TypeRef *check_closure_call(Checker *ck, Expr *e, const VarBind *vb, Env *env,
                             TypeRef *ret_ty, uint32_t effs) {
-    assert(ck != NULL);
-    assert(e != NULL);
     assert(vb != NULL);
-    assert(vb->type_ref != NULL);
-    assert(vb->type_ref->fn_sig != NULL);
-    const FnTypeSig *sig = vb->type_ref->fn_sig;
-    if (ck->when_depth > 0u) {
-        diag_add(ck->dl, "R606", e->line, e->col,
-                 "cannot invoke closure inside 'when' block",
-                 "invoke closures outside 'when' blocks to preserve deadlock freedom");
-    }
-    if (ck->isolate_depth > 0u && vb->scope_depth < ck->isolate_min_scope) {
-        diag_add(ck->dl, "R608", e->line, e->col,
-                 "cannot invoke outer closure inside 'isolate' block",
-                 "only closures defined inside isolate may be called inside isolate");
-    }
+    assert(type_is_fn(vb->type_ref));
+    check_var_access_barriers(ck, vb, MODE_READ, e->line, e->col);
     closure_record_capture(ck, env, vb, false, e->line, e->col);
-    if ((sig->effects & EFF_PANIC) != 0u) {
-        check_unmanaged_linear_for_panic(ck, env, e->line);
-        if ((effs & EFF_PANIC) == 0u) {
-            diag_add(ck->dl, "R501", e->line, e->col,
-                     "calling panic-capable closure requires 'with Panic' or 'isolate'",
-                     "add 'with Panic' or wrap call in 'isolate { ... }'");
-        }
+    const FnTypeSig *sig = vb->type_ref->fn_sig;
+    ParamDef params[RAIN_FN_TYPE_PARAM_MAX] = {0};
+    FnDef fn = {0};
+    snprintf(fn.name, sizeof(fn.name), "%s", vb->name);
+    fn.params = params;
+    fn.param_count = sig->param_count;
+    fn.ret_type = sig->ret_type;
+    fn.effects = sig->effects;
+    fn.uses_cown_sync = true;
+    for (uint32_t i = 0u; i < sig->param_count; i++) {
+        snprintf(params[i].name, sizeof(params[i].name), "arg%u", i + 1u);
+        params[i].mode = sig->param_modes[i];
+        params[i].type_ref = sig->param_types[i];
     }
     e->u.call.is_closure_call = true;
     e->u.call.closure_type = vb->type_ref;
-    if (e->u.call.arg_count != sig->param_count) {
-        diag_add(ck->dl, "R309", e->line, e->col, "closure call argument count mismatch",
-                 "match closure parameter count");
-        return sig->ret_type;
-    }
-    char reads[RAIN_ARG_COUNT_MAX][128];
-    char writes[RAIN_ARG_COUNT_MAX][128];
-    uint32_t rcnt = 0u;
-    uint32_t wcnt = 0u;
-    if (vb->closure_src != NULL) {
-        const ClosureData *cd = vb->closure_src;
-        for (uint32_t i = 0u; i < cd->capture_count; i++) {
-            if (cd->captures[i].is_mut && wcnt < RAIN_ARG_COUNT_MAX) {
-                snprintf(writes[wcnt++], 128, "%s", cd->captures[i].name);
-            } else if (!cd->captures[i].is_mut && rcnt < RAIN_ARG_COUNT_MAX) {
-                snprintf(reads[rcnt++], 128, "%s", cd->captures[i].name);
-            }
-        }
-    }
-    uint32_t saved_pend = ck->pending_linear_temps;
-    for (uint32_t i = 0u; i < sig->param_count; i++) {
-        check_closure_call_arg(ck, sig, i, &e->u.call.args[i], env, ret_ty, effs,
-                               reads, &rcnt, writes, &wcnt);
-    }
-    ck->pending_linear_temps = saved_pend;
-    return sig->ret_type;
-}
-
-static void check_cap_alias_one(Checker *ck, const char *name, bool is_mut,
-                                uint32_t line, uint32_t col,
-                                char reads[][128], uint32_t *rcnt,
-                                char writes[][128], uint32_t *wcnt) {
-    if (is_mut) {
-        if (cap_overlaps_list(writes, *wcnt, name) || cap_overlaps_list(reads, *rcnt, name)) {
-            char msg[200];
-            snprintf(msg, sizeof(msg),
-                     "aliasing conflict: closure mutably captures '%s' used by another argument",
-                     name);
-            diag_add(ck->dl, "R107", line, col, msg,
-                     "avoid passing a variable alongside a closure that mutates it");
-        }
-        if (*wcnt < RAIN_ARG_COUNT_MAX) { snprintf(writes[(*wcnt)++], 128, "%s", name); }
-        return;
-    }
-    if (cap_overlaps_list(writes, *wcnt, name)) {
-        char msg[200];
-        snprintf(msg, sizeof(msg),
-                 "aliasing conflict: closure captures '%s' mutated by another argument", name);
-        diag_add(ck->dl, "R107", line, col, msg,
-                 "avoid passing inout of a variable captured by a closure in the same call");
-    }
-    if (*rcnt < RAIN_ARG_COUNT_MAX) { snprintf(reads[(*rcnt)++], 128, "%s", name); }
-}
-
-void check_closure_arg_aliases(Checker *ck, const Env *env, const Expr *e,
-                               char reads[][128], uint32_t *rcnt,
-                               char writes[][128], uint32_t *wcnt) {
-    assert(ck != NULL);
-    assert(env != NULL);
-    if (e == NULL) { return; }
-    if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
-        const ClosureData *cd = e->u.closure;
-        for (uint32_t i = 0u; i < cd->capture_count; i++) {
-            check_cap_alias_one(ck, cd->captures[i].name, cd->captures[i].is_mut,
-                                e->line, e->col, reads, rcnt, writes, wcnt);
-        }
-        return;
-    }
-    if (e->kind == EX_VAR) {
-        const VarBind *vb = env_find((Env *)env, e->u.var_name);
-        if (vb != NULL && vb->closure_src != NULL) {
-            const ClosureData *cd = vb->closure_src;
-            for (uint32_t i = 0u; i < cd->capture_count; i++) {
-                check_cap_alias_one(ck, cd->captures[i].name, cd->captures[i].is_mut,
-                                    e->line, e->col, reads, rcnt, writes, wcnt);
-            }
-        }
-    }
-}
-
-void attach_closure_borrows(Checker *ck, VarBind *bind, const Expr *init) {
-    assert(ck != NULL);
-    assert(bind != NULL);
-    if (init == NULL || init->kind != EX_CLOSURE || init->u.closure == NULL) { return; }
-    bind->is_closure_val = true;
-    bind->is_ptr_view = true;
-    bind->closure_src = init->u.closure;
-    const ClosureData *cd = init->u.closure;
-    for (uint32_t i = 0u; i < cd->capture_count; i++) {
-        add_borrow_owner(bind->borrows_owners, &bind->borrows_owner_count, cd->captures[i].name);
-    }
+    return check_user_call(ck, e, &fn, env, ret_ty, effs, vb);
 }
 
 void check_closure_mut_borrow_read(Checker *ck, const Env *env, const char *name,
                                    uint32_t line, uint32_t col) {
     assert(ck != NULL);
-    assert(env != NULL);
-    if (name == NULL || name[0] == '\0' || ck->closure_depth > 0u) { return; }
+    const VarBind *owner = env_find((Env *)env, name);
+    if (owner == NULL) { return; }
+    uint32_t idx = (uint32_t)(owner - env->items);
     for (uint32_t i = 0u; i < env->count; i++) {
-        const VarBind *vb = &env->items[i];
-        if (vb->closure_src == NULL || vb->moved || !var_used_later(ck, vb)) { continue; }
-        const ClosureData *cd = vb->closure_src;
-        for (uint32_t m = 0u; m < cd->capture_count; m++) {
-            if (cd->captures[m].is_mut && strcmp(cd->captures[m].name, name) == 0) {
-                char msg[200];
-                snprintf(msg, sizeof(msg),
-                         "cannot read '%s' while closure '%s' holds a mutable capture of it",
-                         name, vb->name);
-                diag_add(ck->dl, "R107", line, col, msg,
-                         "finish using closure before reading its mutably captured variable");
-                return;
-            }
-        }
+        const VarBind *v = &env->items[i];
+        if (v->moved || !closure_has_loan(&v->loans, idx, true)) { continue; }
+        if (!var_used_later(ck, v)) { continue; }
+        diag_add(ck->dl, "R107", line, col, "cannot read a live callback's mutable capture",
+                 "finish using the callback before reading its capture");
+        return;
     }
 }

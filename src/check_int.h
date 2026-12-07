@@ -3,13 +3,19 @@
 
 #include "rainc.h"
 
+enum { RAIN_LOAN_WORDS = (RAIN_ENV_COUNT_MAX + 63) / 64 };
+
+typedef struct {
+    uint64_t read[RAIN_LOAN_WORDS];
+    uint64_t write[RAIN_LOAN_WORDS];
+    bool unknown;
+} ClosureLoans;
+
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     TypeRef *type_ref;
     uint32_t scope_depth;
     char owner_region_param[RAIN_IDENT_LEN_MAX];
-    char borrows_owners[RAIN_REGION_PARAM_MAX][RAIN_IDENT_LEN_MAX];
-    uint32_t borrows_owner_count;
     bool is_mut;
     bool is_linear;
     bool is_free;
@@ -21,8 +27,7 @@ typedef struct {
     bool arena_removed;
     bool arena_infallible;
     bool is_when_cown;
-    bool is_closure_val;
-    const ClosureData *closure_src;
+    ClosureLoans loans;
     ParamMode param_mode;
     bool is_param;
     bool moved;
@@ -36,6 +41,9 @@ typedef struct {
     char cown_neq_b[32][RAIN_IDENT_LEN_MAX];
     uint32_t cown_neq_count;
 } Env;
+
+_Static_assert(sizeof(Env) * RAIN_AST_DEPTH_MAX * 2u <= RAIN_ENV_SCRATCH_BYTES,
+               "environment clones must fit the checker scratch budget");
 
 typedef struct {
     Stmt *const *stmts;
@@ -56,9 +64,7 @@ typedef struct {
 
 typedef struct {
     ClosureData *data;
-    uint32_t min_scope;
     uint32_t base_env;
-    uint32_t outer_effs;
     uint32_t outer_when_depth;
     uint32_t outer_spawn_depth;
     uint32_t outer_isolate_depth;
@@ -126,17 +132,18 @@ void env_push(Checker *ck, Env *env, VarBind bind, uint32_t line);
 Env *env_clone(Checker *ck, const Env *src);
 VarBind make_local_bind(const Program *prog, const Env *env, const char *name,
                         TypeRef *ty, bool is_mut, bool is_managed, uint32_t scope_depth);
-void resolve_borrow_owners(const Program *prog, const Env *env, const TypeRef *ty,
-                           char out[][RAIN_IDENT_LEN_MAX], uint32_t *out_count);
-void add_borrow_owner(char out[][RAIN_IDENT_LEN_MAX], uint32_t *out_count, const char *owner);
+ClosureLoans resolve_borrow_owners(const Program *prog, const Env *env, const TypeRef *ty);
+void mark_loan(ClosureLoans *loans, uint32_t idx, bool mut);
+void merge_loans(ClosureLoans *out, const ClosureLoans *in);
+bool has_known_loans(const ClosureLoans *loans);
 void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
                       bool is_take, bool is_reassign, uint32_t line, uint32_t col);
 void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,
                            uint32_t line, const char *ctx);
 bool env_has_unmanaged_linear(const Checker *ck, const Env *env);
 void check_unmanaged_linear_for_panic(Checker *ck, const Env *env, uint32_t line);
-void check_var_access_barriers(Checker *ck, const Expr *e, const VarBind *bind,
-                               ParamMode expect_mode);
+void check_var_access_barriers(Checker *ck, const VarBind *bind, ParamMode expect_mode,
+                               uint32_t line, uint32_t col);
 void check_expr_alias_owner(Checker *ck, const Env *env, const char *writer_owner,
                             const Expr *reader_expr, uint32_t line);
 void check_builtin_arg_modes(Checker *ck, const Expr *e);
@@ -179,16 +186,20 @@ bool check_stmt_retry(Checker *ck, Stmt *st, Env *env);
 bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs);
 void closure_record_capture(Checker *ck, const Env *env, const VarBind *bind, bool is_mut,
                             uint32_t line, uint32_t col);
-void closure_check_take_outer(Checker *ck, const VarBind *bind, uint32_t line, uint32_t col);
+void closure_check_take_outer(Checker *ck, const Env *env, const VarBind *bind,
+                              uint32_t line, uint32_t col);
 TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs);
 TypeRef *check_fn_ref_expr(Checker *ck, Expr *e, const FnDef *fn, uint32_t effs);
 TypeRef *check_closure_call(Checker *ck, Expr *e, const VarBind *vb, Env *env,
                             TypeRef *ret_ty, uint32_t effs);
 bool var_used_later(const Checker *ck, const VarBind *v);
-void check_closure_arg_aliases(Checker *ck, const Env *env, const Expr *e,
-                               char reads[][128], uint32_t *rcnt,
-                               char writes[][128], uint32_t *wcnt);
-void attach_closure_borrows(Checker *ck, VarBind *bind, const Expr *init);
+void check_call_closure_loans(Checker *ck, Env *env, const Expr *e, const FnDef *fn,
+                              const VarBind *callee);
+void attach_binding_loans(VarBind *bind, const Env *env, const Expr *init);
+ClosureLoans closure_expr_loans(const Env *env, const Expr *e);
+bool closure_has_loan(const ClosureLoans *loans, uint32_t index, bool mut_only);
+TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRef *ret_ty,
+                         uint32_t effs, const VarBind *callee);
 void check_closure_mut_borrow_read(Checker *ck, const Env *env, const char *name,
                                    uint32_t line, uint32_t col);
 void check_no_fn_escape(Checker *ck, const TypeRef *ty, const char *where,

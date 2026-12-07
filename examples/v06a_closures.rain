@@ -86,11 +86,10 @@ fn demo() -> Result(Int, Int) {
         })
         let first = try list_get(read rows, 0)
         let last = try list_get(read rows, 3)
-        sum_scores = first.id *% 10 +% last.id
-        let id_total = fold_list(read rows, 0, |acc, r| {
+        let initial_score = first.id *% 10 +% last.id
+        sum_scores = fold_list(read rows, initial_score, |acc, r| {
             return acc +% r.id
         })
-        sum_scores = sum_scores +% id_total
     } close list_free(take rows)
     var top_num = 0
     with var nums = try list_new(Int, 8) {

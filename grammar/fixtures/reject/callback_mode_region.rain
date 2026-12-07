@@ -1,0 +1,1 @@
+fn visit[r](f: fn(read[r] Bytes) -> Int) -> Unit {}

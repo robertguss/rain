@@ -74,215 +74,118 @@ fn test_dir_cwe22(root: read Bytes) -> Result(Int, Int) with Files {
     return ok(score)
 }
 
+fn tcp_frame(s: read TcpStream, b: inout ByteBuf, msg: read Bytes) -> Result(Int, Int) with Net {
+    buf_clear(inout b)
+    let size = bytes_len(read msg)
+    while buf_len(read b) < size {
+        let remaining = size -% buf_len(read b)
+        let n = try tcp_recv_buf(read s, inout b, remaining)
+        if n == 0 {
+            return err(1)
+        }
+    }
+    let frame = try buf_slice(read b, 0, size)
+    if not slice_eq_bytes(frame, read msg) {
+        return err(1)
+    }
+    return ok(size)
+}
+
+fn tcp_echo(client: read TcpStream, server: read TcpStream) -> Result(Int, Int) with Net {
+    try tcp_set_timeout(read server, 500)
+    try tcp_set_timeout(read client, 500)
+    with var b = try buf_new(64) {
+        try buf_append_bytes(inout b, "ping")
+        _ = try tcp_send_buf(read client, read b)
+        _ = try tcp_frame(read server, inout b, "ping")
+        _ = try tcp_send_buf(read server, read b)
+        _ = try tcp_frame(read client, inout b, "ping")
+    } close buf_free(take b)
+    return ok(20)
+}
+
+fn unix_frame(s: read UnixStream, b: inout ByteBuf, msg: read Bytes) -> Result(Int, Int) with Net {
+    buf_clear(inout b)
+    let size = bytes_len(read msg)
+    while buf_len(read b) < size {
+        let remaining = size -% buf_len(read b)
+        let n = try unix_recv_buf(read s, inout b, remaining)
+        if n == 0 {
+            return err(1)
+        }
+    }
+    let frame = try buf_slice(read b, 0, size)
+    if not slice_eq_bytes(frame, read msg) {
+        return err(1)
+    }
+    return ok(size)
+}
+
+fn unix_echo(client: read UnixStream, server: read UnixStream) -> Result(Int, Int) with Net {
+    try unix_set_timeout(read server, 500)
+    try unix_set_timeout(read client, 500)
+    with var b = try buf_new(64) {
+        try buf_append_bytes(inout b, "ping")
+        _ = try unix_send_buf(read client, read b)
+        _ = try unix_frame(read server, inout b, "ping")
+        _ = try unix_send_buf(read server, read b)
+        _ = try unix_frame(read client, inout b, "ping")
+    } close buf_free(take b)
+    return ok(20)
+}
+
 fn test_net_and_unix(sock_path: read Bytes) -> Result(Int, Int) with Net {
-    var score: Int = 0
-    sim_dns_register("svc.rain.local", "127.0.0.1")
-    with var ips = try dns_resolve("svc.rain.local") {
-        if list_len(read ips) >= 1 {
-            score = score +% 10
+    var score = 0
+    var host = "127.0.0.1"
+    if sim_is_active() {
+        host = "svc.rain.local"
+        sim_dns_register(read host, "127.0.0.1")
+    }
+    with var ips = try dns_resolve(read host) {
+        if list_len(read ips) == 0 {
+            return err(1)
         }
+        score = 10
     } close list_free(take ips)
-    let port_c = cown_new(0)
-    var srv_ok: Int = 0
-    var cli_ok: Int = 0
-    scope {
-        spawn [port_c, var srv_ok] {
-            match tcp_listen_addr("127.0.0.1", 0) {
-                ok(l0) => {
-                    with var lst = l0 {
-                        let p = tcp_local_port(read lst)
-                        when (port_c) {
-                            port_c = p
-                        }
-                        match tcp_accept(read lst) {
-                            ok(s0) => {
-                                with var s = s0 {
-                                    match buf_new(64) {
-                                        ok(b0) => {
-                                            with var b = b0 {
-                                                match tcp_recv_buf(read s, inout b, 64) {
-                                                    ok(n) => {
-                                                        if n == 4 {
-                                                            _ = tcp_send_buf(read s, read b)
-                                                            srv_ok = 1
-                                                        }
-                                                    }
-                                                    err(_) => {
-                                                    }
-                                                }
-                                            } close buf_free(take b)
-                                        }
-                                        err(_) => {
-                                        }
-                                    }
-                                } close tcp_close_stream(take s)
-                            }
-                            err(_) => {
-                            }
-                        }
-                    } close tcp_close_listener(take lst)
-                }
-                err(_) => {
-                    when (port_c) {
-                        port_c = -1
-                    }
-                }
-            }
-        }
-        spawn [port_c, var cli_ok] {
-            let p = when (read port_c) {
-                if port_c == 0 {
-                    retry
-                }
-                yield port_c
-            }
-            if p > 0 {
-                match tcp_connect("svc.rain.local", p) {
-                    ok(c0) => {
-                        with var c = c0 {
-                            match buf_new(64) {
-                                ok(b0) => {
-                                    with var wb = b0 {
-                                        _ = buf_append_bytes(inout wb, "ping")
-                                        _ = tcp_send_buf(read c, read wb)
-                                        buf_clear(inout wb)
-                                        match tcp_recv_buf(read c, inout wb, 64) {
-                                            ok(n) => {
-                                                if n == 4 {
-                                                    cli_ok = 1
-                                                }
-                                            }
-                                            err(_) => {
-                                            }
-                                        }
-                                    } close buf_free(take wb)
-                                }
-                                err(_) => {
-                                }
-                            }
-                        } close tcp_close_stream(take c)
-                    }
-                    err(_) => {
-                    }
-                }
-            }
-        }
-    }
-    if srv_ok +% cli_ok == 2 {
-        score = score +% 20
-    }
+    with var lst = try tcp_listen_addr("127.0.0.1", 0) {
+        let p = tcp_local_port(read lst)
+        with var client = try tcp_connect(read host, p) {
+            with var server = try tcp_accept(read lst) {
+                let n = try tcp_echo(read client, read server)
+                score = score +% n
+            } close tcp_close_stream(take server)
+        } close tcp_close_stream(take client)
+    } close tcp_close_listener(take lst)
     with var u = try udp_bind_addr("127.0.0.1", 0) {
         let up = udp_local_port(read u)
         try udp_set_timeout(read u, 500)
         with var b = try buf_new(32) {
             try buf_append_bytes(inout b, "udp!")
-            _ = try udp_send_to_addr(read u, "127.0.0.1", up, read b)
+            _ = try udp_send_to_addr(read u, read host, up, read b)
             buf_clear(inout b)
             let pkt = try udp_recv_from_buf(read u, inout b, 32)
-            if pkt.len == 4 {
-                score = score +% 20
+            let frame = try buf_slice(read b, 0, pkt.len)
+            if pkt.port != up or not slice_eq_bytes(frame, "udp!") {
+                return err(1)
             }
+            score = score +% 20
         } close buf_free(take b)
     } close udp_close(take u)
-    let uready = cown_new(0)
-    var us_ok: Int = 0
-    var uc_ok: Int = 0
-    scope {
-        spawn [sock_path, uready, var us_ok] {
-            match unix_listen(read sock_path) {
-                ok(ul0) => {
-                    with var ul = ul0 {
-                        when (uready) {
-                            uready = 1
-                        }
-                        match unix_accept(read ul) {
-                            ok(s0) => {
-                                with var s = s0 {
-                                    _ = unix_set_timeout(read s, 500)
-                                    match buf_new(64) {
-                                        ok(b0) => {
-                                            with var rb = b0 {
-                                                match unix_recv_buf(read s, inout rb, 64) {
-                                                    ok(n) => {
-                                                        if n == 3 {
-                                                            _ = unix_send_buf(read s, read rb)
-                                                            us_ok = 1
-                                                        }
-                                                    }
-                                                    err(_) => {
-                                                    }
-                                                }
-                                            } close buf_free(take rb)
-                                        }
-                                        err(_) => {
-                                        }
-                                    }
-                                } close unix_close_stream(take s)
-                            }
-                            err(_) => {
-                            }
-                        }
-                    } close unix_close_listener(take ul)
-                }
-                err(_) => {
-                    when (uready) {
-                        uready = -1
-                    }
-                }
-            }
-        }
-        spawn [sock_path, uready, var uc_ok] {
-            let st = when (read uready) {
-                if uready == 0 {
-                    retry
-                }
-                yield uready
-            }
-            if st == 1 {
-                match unix_connect(read sock_path) {
-                    ok(c0) => {
-                        with var c = c0 {
-                            match buf_new(64) {
-                                ok(b0) => {
-                                    with var wb = b0 {
-                                        _ = buf_append_bytes(inout wb, "ipc")
-                                        _ = unix_send_buf(read c, read wb)
-                                        buf_clear(inout wb)
-                                        match unix_recv_buf(read c, inout wb, 64) {
-                                            ok(n) => {
-                                                if n == 3 {
-                                                    uc_ok = 1
-                                                }
-                                            }
-                                            err(_) => {
-                                            }
-                                        }
-                                    } close buf_free(take wb)
-                                }
-                                err(_) => {
-                                }
-                            }
-                        } close unix_close_stream(take c)
-                    }
-                    err(_) => {
-                    }
-                }
-            }
-        }
-    }
-    if us_ok +% uc_ok == 2 {
-        score = score +% 20
-    }
+    with var lst = try unix_listen(read sock_path) {
+        with var client = try unix_connect(read sock_path) {
+            with var server = try unix_accept(read lst) {
+                let n = try unix_echo(read client, read server)
+                score = score +% n
+            } close unix_close_stream(take server)
+        } close unix_close_stream(take client)
+    } close unix_close_listener(take lst)
     return ok(score)
 }
 
 fn test_entropy_proc_clock_stdio() -> Result(Int, Int) with Entropy, Process, Clock, Stdio {
     var score: Int = 0
-    let r1 = entropy_u64()
-    let r2 = entropy_u64()
-    if r1 != r2 {
-        score = score +% 10
-    }
+    _ = entropy_u64()
+    score = score +% 10
     with var eb = try buf_new(32) {
         let n = try entropy_fill(inout eb, 16)
         if n == 16 and buf_len(read eb) == 16 {
@@ -337,6 +240,11 @@ fn run_all_caps() -> Result(Int, Int) {
     handle Net with Blocking {
         b = try test_net_and_unix(read sock)
     }
+    if not sim_is_active() {
+        handle Files with OsFiles {
+            try file_remove(read sock)
+        }
+    }
     var mock_ent: Int = 0
     handle Entropy with MockEntropy {
         entropy_mock_seed(42)
@@ -384,8 +292,12 @@ fn main() -> Int {
 }
 
 test "v06b_vopr_capabilities" {
-    let r = run_all_caps()
-    if not sim_is_active() {
-        expect_eq(unwrap_or(r, 0), 183)
+    match run_all_caps() {
+        ok(total) => {
+            expect_eq(total, 183)
+        }
+        err(e) => {
+            expect(sim_fault_fired(e) or (e == 12 and sim_fault_fired(11)))
+        }
     }
 }

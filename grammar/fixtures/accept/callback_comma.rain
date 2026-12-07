@@ -1,0 +1,4 @@
+fn combine(f: fn(read Int, Int,) -> Int) -> Int { return f(1, 2) }
+fn visit() -> Int {
+    return combine(|x: read Int, y,| { return x +% y })
+}

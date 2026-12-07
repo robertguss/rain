@@ -14,11 +14,8 @@ const SIGN_MASK_BITS: Int = -9223372036854775807 - 1
 const LN2_HI: Float64 = 0.6931471803691238
 pub const SQRT2: Float64 = 1.4142135623730951
 const LN2_LO: Float64 = 0.00000000019082149292705877
-const INV_LN2: Float64 = 1.4426950408889634
 const INV_LN10: Float64 = 0.4342944819032518
-const PIO2_HI: Float64 = 1.5707963267341256
-const PIO2_LO: Float64 = 0.00000000006077100506506192
-const PIO2_T: Float64 = 0.00000000000000000000020222662487959506
+const PIO2_TAIL: Float64 = 6.123233995736766e-17
 const INV_PIO2: Float64 = 0.6366197723675814
 const SQRT3: Float64 = 1.7320508075688772
 const TAN_PI12: Float64 = 0.2679491924311227
@@ -74,6 +71,15 @@ pub fn clamp(x: Float64, lo: Float64, hi: Float64) -> Float64 {
 }
 
 pub fn lerp(a: Float64, b: Float64, t: Float64) -> Float64 {
+    if t == 0.0 {
+        return a
+    }
+    if t == 1.0 {
+        return b
+    }
+    if (a < 0.0 and b > 0.0) or (a > 0.0 and b < 0.0) {
+        return float_fma(t, b, float_fma(-t, a, a))
+    }
     return float_fma(t, b - a, a)
 }
 
@@ -87,30 +93,40 @@ pub fn exp(x: Float64) -> Float64 {
     if x < -745.1332191019412 {
         return 0.0
     }
-    let kf = float_floor(float_fma(x, INV_LN2, 0.5))
+    let kf = float_floor(float_fma(x, LOG2E, 0.5))
     let k = unwrap_or(float_to_int(kf), 0)
     let r = (x - kf * LN2_HI) - kf * LN2_LO
     return scale_pow2(exp_poly(r), k)
 }
 
-pub fn exp2(x: Float64) -> Float64 {
+fn exp2_split(x: Float64, tail: Float64) -> Float64 {
     if float_is_nan(x) {
         return quiet_nan()
     }
-    if x >= 1024.0 {
+    if x > 1024.0 or (x == 1024.0 and tail >= 0.0) {
         return pos_inf()
     }
     if x < -1075.0 {
         return 0.0
     }
+    if x == -1075.0 {
+        if tail > 0.0 {
+            return float_from_bits(1)
+        }
+        return 0.0
+    }
     let kf = float_floor(x + 0.5)
     let k = unwrap_or(float_to_int(kf), 0)
-    let frac = x - kf
+    let frac = (x - kf) + tail
     if frac == 0.0 {
         return scale_pow2(1.0, k)
     }
     let r = float_fma(frac, LN2_HI, frac * LN2_LO)
     return scale_pow2(exp_poly(r), k)
+}
+
+pub fn exp2(x: Float64) -> Float64 {
+    return exp2_split(x, 0.0)
 }
 
 pub fn log(x: Float64) -> Float64 {
@@ -175,7 +191,7 @@ pub fn log2(x: Float64) -> Float64 {
             return int_to_float(exp_raw -% 1023)
         }
     }
-    return log(x) * INV_LN2
+    return log(x) * LOG2E
 }
 
 pub fn log10(x: Float64) -> Float64 {
@@ -254,6 +270,21 @@ pub fn pow(x: Float64, y: Float64) -> Float64 {
         neg_res = is_odd_int(y)
         base = -base
     }
+    let bits = float_to_bits(base)
+    let exponent = (bits >> 52) & 2047
+    if (bits & 4503599627370495) == 0 or (exponent == 0 and (bits & (bits -% 1)) == 0) {
+        var k = exponent -% 1023
+        if exponent == 0 {
+            k = (float_to_bits(scale_pow2(base, 54)) >> 52) -% 1077
+        }
+        let kf = int_to_float(k)
+        let hi = kf * y
+        let magnitude = exp2_split(hi, float_fma(kf, y, -hi))
+        if neg_res {
+            return -magnitude
+        }
+        return magnitude
+    }
     if float_floor(y) == y and float_abs(y) <= 64.0 {
         let yi = unwrap_or(float_to_int(y), 0)
         var n = yi
@@ -305,16 +336,63 @@ fn cos_kernel(r: Float64) -> Float64 {
     return float_fma(r2, p, 1.0)
 }
 
-pub fn sin(x: Float64) -> Float64 {
-    if not float_is_finite(x) {
-        return quiet_nan()
+value struct ReducedAngle {
+    quadrant: Int,
+    remainder: Float64,
+}
+
+fn two_over_pi_digit(i: Int) -> Int {
+    let digits = str_slice("a2f9836e4e441529fc2757d1f534ddc0db6295993c439041fe5163abdebbc561b7246e3a424dd2e006492eea09d1921cfe1deb1cb129a73ee88235f52ebb4484e99c7026b45f7e413991d639835339f49c845f8bbdf9283b1ff897ffde05980fef2f118b5a0a6d1f6d367ecf27cb09b74f463f669e5fea2d7527bac7ebe5f17b3d0739f78a5292ea6bfb5fb11f8d5d0856033046fc7b6babf0cfbc209af4361d")
+    let j = slice_len(digits) -% 1 -% i
+    if j >= 0 and j < slice_len(digits) {
+        let ch = digits[j]
+        if ch >= 'a' {
+            return ch -% 'a' +% 10
+        }
+        return ch -% '0'
     }
-    if x == 0.0 {
-        return x
+    return 0
+}
+
+fn large_angle(ax: Float64) -> ReducedAngle {
+    let bits = float_to_bits(ax)
+    let exponent = (bits >> 52) -% 1023
+    let fraction_bits = (1280 + 52) -% exponent
+    let fraction_digits = (fraction_bits +% 3) >> 2
+    let align = (0 -% fraction_bits) & 3
+    let significand = ((bits & 4503599627370495) | 4503599627370496) << align
+    var carry = 0
+    var fraction = 0.0
+    var complement = 1.0
+    for i in 0 .. fraction_digits {
+        let product = two_over_pi_digit(i) *% significand +% carry
+        let limb = product & 15
+        fraction = (int_to_float(limb) + fraction) * 0.0625
+        complement = (int_to_float(15 -% limb) + complement) * 0.0625
+        carry = product >> 4
     }
-    let nf = float_floor(float_fma(x, INV_PIO2, 0.5))
-    let q = unwrap_or(float_to_int(nf), 0) & 3
-    let r = ((x - nf * PIO2_HI) - nf * PIO2_LO) - nf * PIO2_T
+    let q = (two_over_pi_digit(fraction_digits) *% significand +% carry) & 3
+    if fraction > 0.5 {
+        return ReducedAngle { quadrant: (q +% 1) & 3, remainder: -complement * HALF_PI }
+    }
+    return ReducedAngle { quadrant: q, remainder: fraction * HALF_PI }
+}
+
+fn reduce_angle(x: Float64) -> ReducedAngle {
+    if float_abs(x) <= 256.0 {
+        let nf = float_floor(float_fma(x, INV_PIO2, 0.5))
+        let r = float_fma(-nf, HALF_PI, x)
+        let q = unwrap_or(float_to_int(nf), 0) & 3
+        return ReducedAngle { quadrant: q, remainder: float_fma(-nf, PIO2_TAIL, r) }
+    }
+    let a = large_angle(float_abs(x))
+    if x < 0.0 {
+        return ReducedAngle { quadrant: (0 -% a.quadrant) & 3, remainder: -a.remainder }
+    }
+    return a
+}
+
+fn quadrant_sin(q: Int, r: Float64) -> Float64 {
     if q == 0 {
         return sin_kernel(r)
     }
@@ -327,26 +405,23 @@ pub fn sin(x: Float64) -> Float64 {
     return -cos_kernel(r)
 }
 
-pub fn cos(x: Float64) -> Float64 {
+pub fn sin(x: Float64) -> Float64 {
     if not float_is_finite(x) {
         return quiet_nan()
     }
     if x == 0.0 {
-        return 1.0
+        return x
     }
-    let nf = float_floor(float_fma(x, INV_PIO2, 0.5))
-    let q = unwrap_or(float_to_int(nf), 0) & 3
-    let r = ((x - nf * PIO2_HI) - nf * PIO2_LO) - nf * PIO2_T
-    if q == 0 {
-        return cos_kernel(r)
+    let a = reduce_angle(x)
+    return quadrant_sin(a.quadrant, a.remainder)
+}
+
+pub fn cos(x: Float64) -> Float64 {
+    if not float_is_finite(x) {
+        return quiet_nan()
     }
-    if q == 1 {
-        return -sin_kernel(r)
-    }
-    if q == 2 {
-        return -cos_kernel(r)
-    }
-    return sin_kernel(r)
+    let a = reduce_angle(x)
+    return quadrant_sin((a.quadrant +% 1) & 3, a.remainder)
 }
 
 pub fn tan(x: Float64) -> Float64 {
@@ -356,7 +431,8 @@ pub fn tan(x: Float64) -> Float64 {
     if x == 0.0 {
         return x
     }
-    return sin(x) / cos(x)
+    let a = reduce_angle(x)
+    return quadrant_sin(a.quadrant, a.remainder) / quadrant_sin((a.quadrant +% 1) & 3, a.remainder)
 }
 
 fn atan_kernel(x: Float64) -> Float64 {
@@ -417,6 +493,16 @@ pub fn atan2(y: Float64, x: Float64) -> Float64 {
     if float_is_nan(y) or float_is_nan(x) {
         return quiet_nan()
     }
+    if not float_is_finite(x) and not float_is_finite(y) {
+        var a = PI * 0.25
+        if x < 0.0 {
+            a = 3.0 * a
+        }
+        if y < 0.0 {
+            return -a
+        }
+        return a
+    }
     if x > 0.0 {
         return atan(y / x)
     }
@@ -460,6 +546,29 @@ pub fn hypot(x: Float64, y: Float64) -> Float64 {
 }
 
 test "math_golden_accuracy_and_special_cases" {
+    let biggest = float_from_bits(9218868437227405311)
+    expect(float_abs(sin(1e20) + 0.6452512852657808) < 3e-16)
+    expect(float_abs(cos(1e20) - 0.7639704044417283) < 3e-16)
+    expect(float_abs(tan(1e20) + 0.8446024630198844) < 4e-16)
+    expect(float_abs(sin(-biggest) + 0.004961954789184062) < 2e-18)
+    expect(float_abs(cos(biggest) + 0.9999876894265599) < 3e-16)
+    expect(float_abs(tan(-biggest) - 0.004962015874444894) < 4e-18)
+    expect(float_abs(cos(HALF_PI) - 6.123233995736766e-17) < 2e-32)
+    expect(atan2(pos_inf(), pos_inf()) == PI * 0.25)
+    expect(atan2(pos_inf(), neg_inf()) == PI * 0.75)
+    expect(atan2(neg_inf(), pos_inf()) == PI * -0.25)
+    expect(atan2(neg_inf(), neg_inf()) == PI * -0.75)
+    expect(lerp(-biggest, biggest, 0.0) == -biggest)
+    expect(lerp(-biggest, biggest, 0.5) == 0.0)
+    expect(lerp(biggest, -biggest, 1.0) == -biggest)
+    expect(pow(2.0, 1023.0) == float_from_bits(9214364837600034816))
+    expect(pow(2.0, 1024.0) == pos_inf())
+    expect_eq(float_to_bits(pow(8.0, 341.3333333333333)), 9218868437227404957)
+    expect_eq(float_to_bits(pow(8.0, -358.3333333333333)), 1)
+    expect_eq(float_to_bits(pow(2.0, -1074.0)), 1)
+    expect_eq(float_to_bits(pow(0.5, 1075.0)), 0)
+    expect_eq(float_to_bits(pow(-2.0, -1075.0)), SIGN_MASK_BITS)
+    expect(pow(float_from_bits(1), 0.5) == exp2(-537.0))
     expect(float_abs(exp(0.0) - 1.0) == 0.0)
     expect(float_abs(exp(1.0) - E) < 0.00000000000001)
     expect(float_abs(exp(-1.0) - 0.36787944117144233) < 0.00000000000001)
@@ -486,5 +595,9 @@ test "math_golden_accuracy_and_special_cases" {
     expect(lerp(10.0, 20.0, 0.25) == 12.5)
     expect(float_is_nan(log(-1.0)))
     expect(not float_is_finite(log(0.0)))
-    expect(float_to_bits(exp(1.0)) == float_to_bits(exp(1.0)))
+    expect_eq(float_to_bits(exp(0.125)), 4607782066123634125)
+    expect_eq(float_to_bits(log(2.0)), 4604418534313441775)
+    expect_eq(float_to_bits(sin(0.25)), 4598081687320204663)
+    expect_eq(float_to_bits(cos(0.25)), 4606902406788017825)
+    expect_eq(float_to_bits(atan(0.125)), 4593625142376804206)
 }

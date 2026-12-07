@@ -5,6 +5,44 @@ import std.Path
 import std.Cli
 import std.Http
 
+fn check_health_frame(buf: read ByteBuf) -> Result(Bool, Int) {
+    let sl = try buf_slice(read buf, 0, buf_len(read buf))
+    let res = try Http.parse_response(sl)
+    let body = try buf_slice(read buf, res.body_offset, res.content_length)
+    return ok(res.status == 200 and slice_eq(body, str_slice("ok")))
+}
+
+fn read_health(s: read TcpStream, buf: inout ByteBuf) -> Result(Bool, Int) with Net {
+    while buf_len(read buf) < 512 {
+        let n = try tcp_recv_buf(read s, inout buf, 16)
+        if n == 0 {
+            return err(1)
+        }
+        match check_health_frame(read buf) {
+            ok(valid) => {
+                return ok(valid)
+            }
+            err(e) => {
+                if e != 0 {
+                    return err(e)
+                }
+            }
+        }
+    }
+    return err(1)
+}
+
+fn echo_matches(buf: read ByteBuf) -> Bool {
+    match buf_slice(read buf, 0, buf_len(read buf)) {
+        ok(sl) => {
+            return slice_eq(sl, str_slice("echo:rain-v06c"))
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
 fn run_http_demo() -> Result(Int, Int) with Net {
     var score: Int = 0
     let port_c = cown_new(0)
@@ -65,8 +103,10 @@ fn run_http_demo() -> Result(Int, Int) with Net {
                             with var rb = b0 {
                                 match Http.request("127.0.0.1", p, "POST", "/echo", "rain-v06c", inout rb) {
                                     ok(st) => {
-                                        if st == 200 and buf_len(read rb) == 14 {
+                                        if st == 200 and echo_matches(read rb) {
                                             cli_score = cli_score +% 50
+                                        } else {
+                                            cli_score = -1000
                                         }
                                         done1 = true
                                     }
@@ -92,27 +132,15 @@ fn run_http_demo() -> Result(Int, Int) with Net {
                                 match buf_new(128) {
                                     ok(b1) => {
                                         with var wb = b1 {
-                                            _ = buf_append_bytes(inout wb, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+                                            _ = buf_append_bytes(inout wb, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                                             _ = tcp_send_buf(read s, read wb)
                                             buf_clear(inout wb)
-                                            match tcp_recv_buf(read s, inout wb, 128) {
-                                                ok(n) => {
-                                                    if n > 12 {
-                                                        match buf_slice(read wb, 0, n) {
-                                                            ok(sl) => {
-                                                                match Http.parse_response(sl) {
-                                                                    ok(res) => {
-                                                                        if res.status == 400 {
-                                                                            cli_score = cli_score +% 50
-                                                                        }
-                                                                    }
-                                                                    err(_) => {
-                                                                    }
-                                                                }
-                                                            }
-                                                            err(_) => {
-                                                            }
-                                                        }
+                                            match read_health(read s, inout wb) {
+                                                ok(valid) => {
+                                                    if valid {
+                                                        cli_score = cli_score +% 50
+                                                    } else {
+                                                        cli_score = -1000
                                                     }
                                                 }
                                                 err(_) => {
@@ -134,7 +162,10 @@ fn run_http_demo() -> Result(Int, Int) with Net {
             }
         }
     }
-    if srv_served >= 1 and cli_score == 100 {
+    if cli_score < 0 or (cli_score == 100 and srv_served != 2) {
+        return err(99)
+    }
+    if srv_served == 2 and cli_score == 100 {
         score = score +% 100
     }
     return ok(score)
@@ -154,7 +185,8 @@ fn run_v06c() -> Result(Int, Int) {
         total = total +% 30
     }
     let clean_p = try Path.join("/srv/www", "assets/../img//logo.png")
-    let rel_ok = is_ok(Path.safe_rel("img/logo.png"))
+    let rel = try Path.safe_rel("img/logo.png")
+    let rel_ok = bytes_eq(read rel, "img/logo.png")
     let rel_bad = is_ok(Path.safe_rel("../secret.txt"))
     if bytes_eq(read clean_p, "/srv/www/img/logo.png") and rel_ok and not rel_bad {
         total = total +% 30
@@ -181,7 +213,16 @@ fn main() -> Int {
 
 test "v06c_std_math_path_cli_http" {
     let r = run_v06c()
-    if not sim_is_active() {
-        expect_eq(unwrap_or(r, 0), 220)
+    match r {
+        ok(score) => {
+            if not sim_fault_fired(2) and not sim_fault_fired(11) {
+                expect_eq(score, 220)
+            } else {
+                expect(score == 220 or score == 120)
+            }
+        }
+        err(e) => {
+            expect(e == 2 and sim_fault_fired(2))
+        }
     }
 }

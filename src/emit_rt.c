@@ -1945,6 +1945,9 @@ static void emit_runtime_headers(FILE *o) {
     fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n"
                "#elif defined(__linux__)\n#include <sys/epoll.h>\n"
                "#include <sys/random.h>\n#endif\n\n");
+    fputs("static inline int64_t rain_time_add(int64_t t, int64_t advance) {\n"
+          "    assert(t >= 0); assert(advance >= 0);\n"
+          "    return advance > INT64_MAX - t ? INT64_MAX : t + advance;\n}\n", o);
 }
 
 void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagList *dl) {
@@ -1975,8 +1978,8 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     fprintf(o, "typedef struct { int fd; uint16_t port; } Rain_UdpSocket;\n");
     fprintf(o, "typedef struct { int64_t port; int64_t len; } Rain_UdpPacket;\n");
     fprintf(o, "typedef struct { int fd; char root[1025]; } Rain_Dir;\n");
-    fprintf(o, "typedef struct { int fd; char path[108]; } Rain_UnixListener;\n");
-    fprintf(o, "typedef struct { int fd; int64_t timeout_ms; } Rain_UnixStream;\n");
+    fprintf(o, "typedef struct { int fd; } Rain_UnixListener;\n");
+    fprintf(o, "typedef struct { int fd; } Rain_UnixStream;\n");
     fprintf(o, "typedef struct { int64_t size; bool is_dir; int64_t mtime_ms; } "
                "Rain_FileStat;\n\n");
     TypeCollector tc;
@@ -2045,20 +2048,14 @@ static void emit_rain_type(FILE *o, const TypeRef *ty) {
 }
 
 static void emit_iface_effects(FILE *o, const FnDef *fn) {
-    static const struct { uint32_t bit; const char *name; } map[] = {
-        {EFF_NET, "Net"}, {EFF_ALLOC, "Alloc"}, {EFF_PANIC, "Panic"},
-        {EFF_FILES, "Files"}, {EFF_CLOCK, "Clock"}, {EFF_ENV, "Env"},
-        {EFF_STDIO, "Stdio"}, {EFF_FFI, "Ffi"}, {EFF_ENTROPY, "Entropy"},
-        {EFF_PROCESS, "Process"}
-    };
     if (fn->effects == 0u && !fn->uses_cown_sync && !fn->uses_scope) {
         return;
     }
     fprintf(o, " with ");
     bool first = true;
-    for (size_t i = 0u; i < sizeof(map) / sizeof(map[0]); i++) {
-        if ((fn->effects & map[i].bit) != 0u) {
-            fprintf(o, "%s%s", first ? "" : ", ", map[i].name);
+    for (const RainEffect *e = RAIN_EFFECTS; e->name != NULL; e++) {
+        if ((fn->effects & e->bit) != 0u) {
+            fprintf(o, "%s%s", first ? "" : ", ", e->name);
             first = false;
         }
     }

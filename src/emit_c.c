@@ -2884,9 +2884,12 @@ static void emit_closure_helpers_block(Emitter *em, Stmt *const *stmts, uint32_t
 
 static void emit_all_closure_helpers(Emitter *em, const Program *prog, EmitMode mode) {
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
-        if (!prog->fns[i].is_extern && prog->fns[i].type_param_count == 0u &&
-            !prog->fns[i].is_derived) {
-            emit_closure_helpers_block(em, prog->fns[i].body, prog->fns[i].body_count);
+        const FnDef *fn = &prog->fns[i];
+        if (!fn->is_extern && fn->type_param_count == 0u && !fn->is_derived) {
+            const char *saved = em->src_path;
+            if (fn->debug_path != NULL) { em->src_path = fn->debug_path; }
+            emit_closure_helpers_block(em, fn->body, fn->body_count);
+            em->src_path = saved;
         }
     }
     if (mode == EMIT_TEST) {

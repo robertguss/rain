@@ -5319,24 +5319,31 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
             "            clock_sleep_ms(25)\n"
             "            let b = entropy_u64()\n"
             "            let t = clock_wall_ms()\n"
-            "            print_int(a ^ b ^ t)\n"
+            "            print_int(a)\n"
+            "            print_int(b)\n"
+            "            print_int(t)\n"
             "        }\n"
             "    }\n"
             "    return 0\n"
             "}\n"
         )
-        dr1 = run_cmd(
-            [sys.executable, str(RAIN_CLI), "sim", "--mode", "run", "--seed", "777", str(det_prog)],
-            env=env,
-        )
-        dr2 = run_cmd(
-            [sys.executable, str(RAIN_CLI), "sim", "--mode", "run", "--seed", "777", str(det_prog)],
-            env=env,
-        )
-        if dr1.returncode != 0 or dr2.returncode != 0 or dr1.stdout != dr2.stdout:
-            raise AssertionError(
-                f"v06b VOPR determinism mismatch: r1={dr1.stdout!r} r2={dr2.stdout!r}"
-            )
+        sys.path.insert(0, str(RAIN_CLI.parent))
+        from rain import build_rain_target, ensure_rainc
+
+        rainc = ensure_rainc(cache_dir, sanitize=True)
+        det_exe = build_rain_target(rainc, cache_dir, det_prog, "bin", False, True, sim=True)
+        samples = []
+        for seed in (777, 777, 778):
+            replay_env = {**os.environ, **env, "RAIN_SIM_SEED": str(seed), "RAIN_SIM_RATE": "0",
+                          "RAIN_SIM_FAULTS": "clock", "RAIN_SIM_FAULT_MASK": "0"}
+            replay = subprocess.run([str(det_exe)], text=True, capture_output=True,
+                                    env=replay_env, timeout=30, check=True)
+            values = tuple(int(line) for line in replay.stdout.splitlines())
+            if len(values) != 3:
+                raise AssertionError(f"v06b expected two entropy samples and wall time: {values}")
+            samples.append(values)
+        if samples[0] != samples[1] or samples[0][:2] == samples[2][:2]:
+            raise AssertionError(f"v06b VOPR entropy/clock replay mismatch: {samples}")
 
         ev_prog = td / "iouring_net.rain"
         ev_sock = td / "ev.sock"
@@ -5406,7 +5413,14 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
             (
                 "r501_unix_missing",
                 "R501",
-                "module BadUx\nfn main() -> Int { _ = dns_resolve(\"localhost\")\n return 0 }\n",
+                "module BadUx\nfn connect() -> Result(UnixStream, Int) {\n"
+                "    return unix_connect(\"/tmp/rain-test.sock\")\n}\n",
+            ),
+            (
+                "r501_dns_missing",
+                "R501",
+                "module BadDns\nfn resolve() -> Result(List(Bytes), Int) {\n"
+                "    return dns_resolve(\"localhost\")\n}\n",
             ),
             (
                 "r501_bad_entropy_handler",
@@ -5543,16 +5557,11 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
         fp_c = td / "fp_fast.c"
         fp_prog.write_text(
             "module FpFast\n"
-            "import std.Math\n"
-            "wire(be) struct Frm { a: f32, b: f64 }\n"
             "fn main() -> Int {\n"
             "    let q = float_from_bits(9221120237041090563)\n"
-            "    let r = float_fma(q, 2.0, 1.0)\n"
+            "    let r = float_sqrt(float_fma(q, 2.0, 1.0))\n"
             "    let bits = float_to_bits(r)\n"
-            "    let h = float_to_bits(Math.exp(1.0)) ^ float_to_bits(Math.sin(1.0)) ^ "
-            "float_to_bits(Math.cos(1.0)) ^ float_to_bits(Math.atan(1.0))\n"
             "    print_int(bits)\n"
-            "    print_int(h)\n"
             "    return 0\n"
             "}\n"
         )
@@ -5560,23 +5569,43 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
         if rr.returncode != 0:
             raise AssertionError(f"v06c fp_fast run failed: {rr.stderr}")
         lines = [ln.strip() for ln in rr.stdout.strip().splitlines() if ln.strip()]
-        if len(lines) != 2 or lines[0] != "9221120237041090560":
+        if lines != ["9221120237041090560"]:
             raise AssertionError(f"v06c canonical NaN boundary mismatch: {lines}")
 
-        rainc = cache_dir / "rainc"
-        if rainc.exists():
-            er = run_cmd([str(rainc), "--emit-c", str(fp_c), str(fp_prog)], env=env)
-            if er.returncode == 0 and fp_c.exists():
-                ctext = fp_c.read_text()
-                if "rain_float_canon(fma(" in ctext or "rain_float_canon(sqrt(" in ctext:
-                    raise AssertionError("v06c Float64 fast-path regressed: per-op canon found")
-                if "rain_float_canon(x)" not in ctext:
-                    raise AssertionError("v06c missing boundary rain_float_canon")
+        sys.path.insert(0, str(RAIN_CLI.parent))
+        from rain import ensure_rainc
+
+        rainc = ensure_rainc(cache_dir, sanitize=True)
+        er = run_cmd([str(rainc), "emit-c", "--mode", "bin", str(fp_prog), "-o", str(fp_c)], env)
+        if er.returncode != 0:
+            raise AssertionError(f"v06c fp_fast emit-c failed: {er.stderr}")
+        ctext = fp_c.read_text()
+        for operation in ("return fma(a, b, c);", "return sqrt(x);"):
+            if operation not in ctext:
+                raise AssertionError(f"v06c Float64 fast-path missing {operation}")
+        if "double c = rain_float_canon(x);" not in ctext:
+            raise AssertionError("v06c missing boundary rain_float_canon")
 
         ka_prog = td / "http_keepalive.rain"
         ka_prog.write_text(
             "module HttpKa\n"
             "import std.Http\n"
+            "fn check_response(buf: read ByteBuf, start: Int, expected: read Bytes) -> Result(Int, Int) {\n"
+            "    let raw = try buf_slice(read buf, start, buf_len(read buf) -% start)\n"
+            "    let res = try Http.parse_response(raw)\n"
+            "    if res.status != 200 or res.is_chunked or res.content_length != bytes_len(read expected) {\n"
+            "        return err(1)\n"
+            "    }\n"
+            "    let body = try buf_slice(read buf, start +% res.body_offset, res.content_length)\n"
+            "    if not slice_eq_bytes(body, read expected) { return err(1) }\n"
+            "    return ok(start +% res.total_len)\n"
+            "}\n"
+            "fn check_pipeline(buf: read ByteBuf) -> Result(Int, Int) {\n"
+            "    let next = try check_response(read buf, 0, \"/a\")\n"
+            "    let end = try check_response(read buf, next, \"/b\")\n"
+            "    if end != buf_len(read buf) { return err(1) }\n"
+            "    return ok(2)\n"
+            "}\n"
             "fn main() -> Int {\n"
             "    var ok_cnt = 0\n"
             "    handle Net with Blocking {\n"
@@ -5610,13 +5639,11 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
             "                                            _ = buf_append_bytes(inout wb, \"GET /a HTTP/1.1\\r\\nHost: h\\r\\n\\r\\nGET /b HTTP/1.1\\r\\nHost: h\\r\\nConnection: close\\r\\n\\r\\n\")\n"
             "                                            _ = tcp_send_buf(read s, read wb)\n"
             "                                            buf_clear(inout wb)\n"
-            "                                            var r = 0\n"
-            "                                            while r < 8 {\n"
+            "                                            while buf_len(read wb) < 1024 {\n"
             "                                                let n = unwrap_or(tcp_recv_buf(read s, inout wb, 256), 0)\n"
             "                                                if n == 0 { break }\n"
-            "                                                r = r +% 1\n"
             "                                            }\n"
-            "                                            if buf_len(read wb) > 80 { ok_cnt = 2 }\n"
+            "                                            ok_cnt = unwrap_or(check_pipeline(read wb), 0)\n"
             "                                        } close buf_free(take wb)\n"
             "                                    }\n"
             "                                    err(_) => {}\n"
@@ -5789,6 +5816,17 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path) -> None:
         if ar.returncode != 0 or ar.stdout.strip() != "52":
             raise AssertionError(f"locked path+git dep run failed: rc={ar.returncode} out={ar.stdout!r} err={ar.stderr!r}")
 
+        pkgs = pathlib.Path(lsp_env["RAIN_CACHE_DIR"]) / "pkgs"
+        digest = (pkgs / f"rev-{git_rev}.txt").read_text().strip()
+        cached = pkgs / digest / "mul.rain"
+        original = cached.read_bytes()
+        cached.write_bytes(original + b"\n")
+        changed = run_cmd([sys.executable, str(RAIN_CLI), "check", str(app_dir / "main.rain")],
+                          env=lsp_env)
+        cached.write_bytes(original)
+        if changed.returncode == 0 or "lockfile integrity mismatch" not in changed.stderr:
+            raise AssertionError(f"changed cached dependency was not detected: {changed.stderr}")
+
         (local_lib / "add.rain").write_text("module Add\npub fn add_ten(x: Int) -> Int { return x +% 99 }\n")
         tm = subprocess.run(
             [sys.executable, str(RAIN_CLI), "check", str(app_dir / "main.rain")],
@@ -5824,6 +5862,17 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path) -> None:
     gt = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/workloads/http_gateway.rain"], env=env)
     if gt.returncode != 0 or "1 passed, 0 failed" not in gt.stdout:
         raise AssertionError(f"http_gateway test failed: {gt.stdout}\n{gt.stderr}")
+
+    zero = run_cmd(
+        [sys.executable, str(RAIN_CLI), "sim", "--mode", "test", "--seeds", "32", "--jobs", "8",
+         "--rate", "0", "--sanitize", "--json", "examples/workloads/http_gateway.rain"],
+        env=env,
+    )
+    if zero.returncode != 0:
+        raise AssertionError(f"http_gateway zero-fault parity failed: {zero.stdout}\n{zero.stderr}")
+    zp = json.loads(zero.stdout)
+    if not zp["ok"] or zp["passed"] != 32 or zp["events_observed"] == 0 or zp["faults_injected"] != 0:
+        raise AssertionError(f"http_gateway zero-fault parity unexpected payload: {zp}")
 
     gs = run_cmd(
         [
@@ -5898,11 +5947,13 @@ def main() -> int:
         check_v06b_os_caps(cache_dir)
         check_v06c_float_and_std(cache_dir)
         check_v06d_lsp_lock_and_gateway(cache_dir)
-        for suite in ("loops", "emitter", "traits", "io", "library", "tooling"):
-            result = run_cmd([sys.executable, "-B", f"tests/pr4_{suite}.py"],
+        suites = [f"pr4_{s}.py" for s in ("loops", "emitter", "traits", "io", "library", "tooling")]
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr5_*.py"))
+        for suite in suites:
+            result = run_cmd([sys.executable, "-B", f"tests/{suite}"],
                              env={"RAIN_CACHE_DIR": str(cache_dir)})
             if result.returncode != 0:
-                raise AssertionError(f"PR 4 {suite} regressions: {result.stdout}\n{result.stderr}")
+                raise AssertionError(f"{suite} regressions: {result.stdout}\n{result.stderr}")
             print(result.stdout.strip())
         check_deterministic_sim(cache_dir)
         check_lean_differential_oracle(cache_dir)

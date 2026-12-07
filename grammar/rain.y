@@ -270,10 +270,10 @@ fn_param_type_list
 
 fn_param_type
     : type_expr
-    | KW_READ opt_mode_region type_expr
-    | KW_INOUT opt_mode_region type_expr
+    | KW_READ type_expr
+    | KW_INOUT type_expr
     | KW_TAKE type_expr
-    | LOWER_IDENT ':' opt_mode type_expr
+    | LOWER_IDENT ':' opt_callback_mode type_expr
     ;
 
 type_arg_list
@@ -520,7 +520,7 @@ primary_expr
 
 closure_expr
     : '|' '|' opt_closure_ret block
-    | '|' closure_param_list '|' opt_closure_ret block
+    | '|' closure_param_list opt_comma '|' opt_closure_ret block
     ;
 
 opt_closure_ret
@@ -533,9 +533,16 @@ closure_param_list
     | closure_param_list ',' closure_param
     ;
 
+opt_callback_mode
+    :
+    | KW_READ
+    | KW_INOUT
+    | KW_TAKE
+    ;
+
 closure_param
     : LOWER_IDENT
-    | LOWER_IDENT ':' opt_mode type_expr
+    | LOWER_IDENT ':' opt_callback_mode type_expr
     ;
 
 cond_expr

@@ -18,8 +18,8 @@ static bool parse_cli_args(int argc, char **argv, CliArgs *out) {
     assert(out != NULL);
     memset(out, 0, sizeof(*out));
     if (argc < 3) {
-        fprintf(stderr, "usage: rainc check|iface|emit-c [--json] [-I IFACE] [--mode obj|bin|test]"
-                        " FILE [-o OUT]\n");
+        fprintf(stderr, "usage: rainc check|inspect|iface|emit-c [--json] [-I IFACE]"
+                        " [--mode obj|bin|test] FILE [-o OUT]\n");
         return false;
     }
     out->cmd = argv[1];
@@ -168,8 +168,8 @@ static void load_ifaces(RainArena *arena, Program *prog, const CliArgs *cli, Dia
     }
 }
 
-static Program *run_pipeline(RainArena *arena, const CliArgs *cli, const char *source,
-                             size_t source_len, DiagList *dl) {
+static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *source,
+                         size_t source_len, DiagList *dl) {
     assert(arena != NULL);
     assert(cli != NULL);
     assert(dl != NULL);
@@ -190,10 +190,16 @@ static Program *run_pipeline(RainArena *arena, const CliArgs *cli, const char *s
             compute_sync_callgraph(prog);
             (void)emit_iface(prog, cli->out_path, cli->emit_lines ? cli->src_path : NULL, dl);
         }
-        return prog;
+        return;
     }
+    bool inspect = strcmp(cli->cmd, "inspect") == 0;
+    Program surface = {0};
+    if (inspect && prog != NULL) { surface = *prog; }
     if (dl->count == 0u && prog != NULL) {
         check_program(arena, prog, dl);
+    }
+    if (inspect) {
+        inspect_print_json(&surface, prog, tokens, token_count, dl, cli->src_path);
     }
     if (strcmp(cli->cmd, "emit-c") == 0 && dl->count == 0u && prog != NULL) {
         if (cli->out_path == NULL) {
@@ -203,7 +209,6 @@ static Program *run_pipeline(RainArena *arena, const CliArgs *cli, const char *s
                            cli->emit_lines, dl);
         }
     }
-    return prog;
 }
 
 int main(int argc, char **argv) {
@@ -217,21 +222,28 @@ int main(int argc, char **argv) {
         return 2;
     }
     size_t source_len = 0u;
+    DiagList dl;
+    diag_init(&dl, &arena);
     char *source = read_source_into_arena(&arena, cli.src_path, &source_len);
     if (source == NULL) {
+        if (strcmp(cli.cmd, "inspect") == 0) {
+            diag_add(&dl, "R901", 1u, 1u, "cannot read source or source exceeds 4 MiB",
+                     "check the source path, permissions and file size");
+            inspect_print_json(NULL, NULL, NULL, 0u, &dl, cli.src_path);
+            arena_destroy(&arena);
+            return 1;
+        }
         fprintf(stderr, "cannot read %s\n", cli.src_path);
         arena_destroy(&arena);
         return 2;
     }
-    DiagList dl;
-    diag_init(&dl, &arena);
-    Program *prog = run_pipeline(&arena, &cli, source, source_len, &dl);
-    if (strcmp(cli.cmd, "inspect") == 0) {
-        inspect_print_json(prog, &dl, cli.src_path);
-    } else if (cli.as_json) {
-        diag_print_json(&dl, cli.src_path);
-    } else if (strcmp(cli.cmd, "check") == 0 || dl.count > 0u) {
-        diag_print_text(&dl, cli.src_path);
+    run_pipeline(&arena, &cli, source, source_len, &dl);
+    if (strcmp(cli.cmd, "inspect") != 0) {
+        if (cli.as_json) {
+            diag_print_json(&dl, cli.src_path);
+        } else if (strcmp(cli.cmd, "check") == 0 || dl.count > 0u) {
+            diag_print_text(&dl, cli.src_path);
+        }
     }
     int exit_code = dl.count == 0u ? 0 : 1;
     arena_destroy(&arena);

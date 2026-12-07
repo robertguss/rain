@@ -2,251 +2,188 @@
 #include <stdio.h>
 #include <string.h>
 
-static void jstr(const char *s) {
-    assert(s != NULL);
-    putchar('"');
-    for (const char *p = s; *p != '\0'; p++) {
-        uint8_t ch = (uint8_t)*p;
-        if (ch == '"' || ch == '\\') {
-            putchar('\\');
-            putchar((char)ch);
-        } else if (ch == '\n') {
-            fputs("\\n", stdout);
-        } else if (ch == '\r') {
-            fputs("\\r", stdout);
-        } else if (ch == '\t') {
-            fputs("\\t", stdout);
-        } else if (ch < 0x20u) {
-            printf("\\u00%02x", (unsigned)ch);
-        } else {
-            putchar((char)ch);
-        }
-    }
-    putchar('"');
-}
-
-static void append_str(char *buf, size_t cap, const char *s) {
-    size_t cur = strlen(buf);
-    if (cur + 1u >= cap) { return; }
-    snprintf(buf + cur, cap - cur, "%s", s);
-}
-
-static void fmt_type_str(const TypeRef *ty, char *buf, size_t cap, uint32_t d) {
-    if (ty == NULL || d > 16u) {
-        append_str(buf, cap, "?");
-        return;
-    }
-    if (ty->fn_sig != NULL) {
-        append_str(buf, cap, "fn(");
-        for (uint32_t i = 0u; i < ty->fn_sig->param_count; i++) {
-            if (i > 0u) { append_str(buf, cap, ", "); }
-            if (ty->fn_sig->param_modes[i] == MODE_READ) { append_str(buf, cap, "read "); }
-            else if (ty->fn_sig->param_modes[i] == MODE_INOUT) { append_str(buf, cap, "inout "); }
-            fmt_type_str(ty->fn_sig->param_types[i], buf, cap, d + 1u);
-        }
-        append_str(buf, cap, ") -> ");
-        fmt_type_str(ty->fn_sig->ret_type, buf, cap, d + 1u);
-        if ((ty->fn_sig->effects & EFF_PANIC) != 0u) { append_str(buf, cap, " with Panic"); }
-        return;
-    }
-    append_str(buf, cap, ty->name);
-    uint32_t ac = type_arg_count(ty);
-    if (ac > 0u) {
-        append_str(buf, cap, "(");
-        for (uint32_t i = 0u; i < ac; i++) {
-            if (i > 0u) { append_str(buf, cap, ", "); }
-            fmt_type_str(type_arg_at(ty, i), buf, cap, d + 1u);
-        }
-        append_str(buf, cap, ")");
-    }
-}
-
 static void print_effects_array(uint32_t effs) {
-    static const struct { uint32_t bit; const char *name; } map[] = {
-        {EFF_NET, "Net"}, {EFF_ALLOC, "Alloc"}, {EFF_PANIC, "Panic"},
-        {EFF_FILES, "Files"}, {EFF_CLOCK, "Clock"}, {EFF_ENV, "Env"},
-        {EFF_STDIO, "Stdio"}, {EFF_FFI, "Ffi"}, {EFF_ENTROPY, "Entropy"},
-        {EFF_PROCESS, "Process"}
-    };
     putchar('[');
     bool first = true;
-    for (size_t i = 0u; i < sizeof(map) / sizeof(map[0]); i++) {
-        if ((effs & map[i].bit) != 0u) {
+    for (const RainEffect *e = RAIN_EFFECTS; e->name != NULL; e++) {
+        if ((effs & e->bit) != 0u) {
             if (!first) { putchar(','); }
-            jstr(map[i].name);
+            json_print_string(e->name);
             first = false;
         }
     }
     putchar(']');
 }
 
-static void fmt_fn_sig(const FnDef *fn, char *buf, size_t cap) {
-    buf[0] = '\0';
-    if (fn->is_pub) { append_str(buf, cap, "pub "); }
-    append_str(buf, cap, "fn ");
-    append_str(buf, cap, fn->name);
-    append_str(buf, cap, "(");
-    for (uint32_t i = 0u; i < fn->param_count; i++) {
-        if (i > 0u) { append_str(buf, cap, ", "); }
-        append_str(buf, cap, fn->params[i].name);
-        append_str(buf, cap, ": ");
-        if (fn->params[i].mode == MODE_READ) { append_str(buf, cap, "read "); }
-        else if (fn->params[i].mode == MODE_INOUT) { append_str(buf, cap, "inout "); }
-        fmt_type_str(fn->params[i].type_ref, buf, cap, 0u);
-    }
-    append_str(buf, cap, ") -> ");
-    fmt_type_str(fn->ret_type, buf, cap, 0u);
-}
-
-static bool is_local_user_decl(const Program *prog, const char *origin, const char *name) {
-    if (strchr(name, '$') != NULL || strncmp(name, "__impl_", 7u) == 0) { return false; }
-    return origin[0] == '\0' || strcmp(origin, prog->module_name) == 0;
-}
-
-static void print_sym_item(bool *first, const char *name, const char *kind,
-                           uint32_t line, const char *sig, uint32_t effs) {
-    if (!*first) { putchar(','); }
-    *first = false;
-    fputs("{\"name\":", stdout);
-    jstr(name);
-    fputs(",\"kind\":", stdout);
-    jstr(kind);
-    printf(",\"line\":%u,\"col\":1,\"signature\":", line);
-    jstr(sig);
-    fputs(",\"effects\":", stdout);
-    print_effects_array(effs);
-    putchar('}');
-}
-
-static void print_symbols(const Program *prog) {
-    bool first = true;
-    char sig[512];
-    for (uint32_t i = 0u; i < prog->struct_count; i++) {
-        const StructDef *sd = &prog->structs[i];
-        if (!is_local_user_decl(prog, sd->origin_module, sd->name)) { continue; }
-        snprintf(sig, sizeof(sig), "%sstruct %s", sd->is_pub ? "pub " : "", sd->name);
-        print_sym_item(&first, sd->name, "struct", sd->line, sig, 0u);
-    }
-    for (uint32_t i = 0u; i < prog->enum_count; i++) {
-        const EnumDef *ed = &prog->enums[i];
-        if (!is_local_user_decl(prog, ed->origin_module, ed->name)) { continue; }
-        snprintf(sig, sizeof(sig), "%senum %s", ed->is_pub ? "pub " : "", ed->name);
-        print_sym_item(&first, ed->name, "enum", ed->line, sig, 0u);
-    }
-    for (uint32_t i = 0u; i < prog->trait_count; i++) {
-        const TraitDef *td = &prog->traits[i];
-        if (!is_local_user_decl(prog, td->origin_module, td->name)) { continue; }
-        snprintf(sig, sizeof(sig), "%strait %s", td->is_pub ? "pub " : "", td->name);
-        print_sym_item(&first, td->name, "trait", td->line, sig, 0u);
-    }
-    for (uint32_t i = 0u; i < prog->const_count; i++) {
-        const ConstDef *cd = &prog->consts[i];
-        if (!is_local_user_decl(prog, cd->origin_module, cd->name)) { continue; }
-        snprintf(sig, sizeof(sig), "%sconst %s: ", cd->is_pub ? "pub " : "", cd->name);
-        fmt_type_str(cd->type_ref, sig, sizeof(sig), 0u);
-        print_sym_item(&first, cd->name, "const", cd->line, sig, 0u);
-    }
-    for (uint32_t i = 0u; i < prog->fn_count; i++) {
-        const FnDef *fn = &prog->fns[i];
-        if (fn->is_extern || !is_local_user_decl(prog, fn->origin_module, fn->name)) { continue; }
-        fmt_fn_sig(fn, sig, sizeof(sig));
-        print_sym_item(&first, fn->name, "function", fn->line, sig, fn->effects);
-    }
-}
-
 typedef struct {
     const Program *prog;
+    const Token *tokens;
+    uint32_t count;
     bool first;
 } RefWalker;
 
-static void emit_ref(RefWalker *rw, const char *name, const char *kind,
-                     uint32_t line, uint32_t col, uint32_t def_line) {
+static uint32_t token_index(const RefWalker *rw, uint32_t line, uint32_t col) {
+    uint32_t lo = 0u, hi = rw->count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        const Token *t = &rw->tokens[mid];
+        if (t->line < line || (t->line == line && t->col < col)) { lo = mid + 1u; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+static bool token_named(const Token *t, const char *name) {
+    return t->length == strlen(name) && memcmp(t->start, name, t->length) == 0;
+}
+
+static uint32_t declaration(const RefWalker *rw, TokKind kw, const char *name, uint32_t line) {
+    const FnDef *fn = kw == TK_FN ? find_fn_def(rw->prog, NULL, name) : NULL;
+    for (uint32_t i = token_index(rw, line, 1u); i < rw->count; i++) {
+        if (rw->tokens[i].line != line) { break; }
+        if (fn != NULL && (i == 0u || rw->tokens[i - 1u].start != fn->src_start)) { continue; }
+        if (i != 0u && rw->tokens[i - 1u].kind == kw && token_named(&rw->tokens[i], name)) {
+            return i;
+        }
+    }
+    return rw->count;
+}
+
+static void print_symbol(RefWalker *rw, TokKind kw, const char *kind, const char *name,
+                         uint32_t line, const FnDef *fn) {
+    uint32_t i = declaration(rw, kw, name, line);
+    if (i == rw->count) { return; }
+    const Token *id = &rw->tokens[i];
+    uint32_t start = i - 1u;
+    if (start > 0u && rw->tokens[start - 1u].kind == TK_EXTERN) { start--; }
+    if (start > 0u && (rw->tokens[start - 1u].kind == TK_VALUE ||
+        rw->tokens[start - 1u].kind == TK_LINEAR || rw->tokens[start - 1u].kind == TK_ARENA)) {
+        start--;
+    }
+    if (start >= 4u && kw == TK_STRUCT && token_named(&rw->tokens[start - 4u], "wire")) {
+        start -= 4u;
+    }
+    if (start > 0u && rw->tokens[start - 1u].kind == TK_PUB) { start--; }
+    const char *end = id->start + id->length;
+    if (fn != NULL && fn->src_start == rw->tokens[i - 1u].start &&
+        fn->signature_end != NULL && fn->signature_end >= end) {
+        end = fn->signature_end;
+    } else if (fn == NULL) {
+        for (uint32_t j = i + 1u; j < rw->count; j++) {
+            const Token *t = &rw->tokens[j];
+            if (t->kind == TK_LBRACE || t->kind == TK_EQ || t->kind == TK_EOF) { break; }
+            end = t->start + t->length;
+        }
+    }
     if (!rw->first) { putchar(','); }
     rw->first = false;
     fputs("{\"name\":", stdout);
-    jstr(name);
+    json_print_string(name);
     fputs(",\"kind\":", stdout);
-    jstr(kind);
-    printf(",\"line\":%u,\"col\":%u,\"def_line\":%u,\"def_col\":1}", line, col, def_line);
+    json_print_string(kind);
+    printf(",\"line\":%u,\"col\":%u,\"signature\":\"", line, id->col);
+    json_print_chars(rw->tokens[start].start, (size_t)(end - rw->tokens[start].start));
+    fputs("\",\"effects\":", stdout);
+    print_effects_array(fn != NULL ? fn->effects : 0u);
+    putchar('}');
 }
 
-static bool lookup_local_def(const Program *prog, const char *name,
-                             const char **out_kind, uint32_t *out_line) {
-    for (uint32_t i = 0u; i < prog->fn_count; i++) {
-        const FnDef *fn = &prog->fns[i];
-        if (!fn->is_extern && is_local_user_decl(prog, fn->origin_module, fn->name) &&
-            strcmp(fn->name, name) == 0) {
-            *out_kind = "function";
-            *out_line = fn->line;
-            return true;
-        }
+static void print_symbols(RefWalker *rw) {
+    const Program *p = rw->prog;
+    for (uint32_t i = 0u; i < p->struct_count; i++) {
+        const StructDef *s = &p->structs[i];
+        if (strcmp(s->origin_module, p->module_name) != 0) { continue; }
+        print_symbol(rw, TK_STRUCT, "struct", s->name, s->line, NULL);
     }
-    for (uint32_t i = 0u; i < prog->struct_count; i++) {
-        const StructDef *sd = &prog->structs[i];
-        if (is_local_user_decl(prog, sd->origin_module, sd->name) &&
-            strcmp(sd->name, name) == 0) {
-            *out_kind = "struct";
-            *out_line = sd->line;
-            return true;
-        }
+    for (uint32_t i = 0u; i < p->enum_count; i++) {
+        const EnumDef *e = &p->enums[i];
+        if (strcmp(e->origin_module, p->module_name) != 0) { continue; }
+        print_symbol(rw, TK_ENUM, "enum", e->name, e->line, NULL);
     }
-    for (uint32_t i = 0u; i < prog->enum_count; i++) {
-        const EnumDef *ed = &prog->enums[i];
-        if (is_local_user_decl(prog, ed->origin_module, ed->name) &&
-            strcmp(ed->name, name) == 0) {
-            *out_kind = "enum";
-            *out_line = ed->line;
-            return true;
-        }
+    for (uint32_t i = 0u; i < p->trait_count; i++) {
+        const TraitDef *t = &p->traits[i];
+        if (strcmp(t->origin_module, p->module_name) != 0) { continue; }
+        print_symbol(rw, TK_TRAIT, "trait", t->name, t->line, NULL);
     }
-    for (uint32_t i = 0u; i < prog->const_count; i++) {
-        const ConstDef *cd = &prog->consts[i];
-        if (is_local_user_decl(prog, cd->origin_module, cd->name) &&
-            strcmp(cd->name, name) == 0) {
-            *out_kind = "const";
-            *out_line = cd->line;
-            return true;
-        }
+    for (uint32_t i = 0u; i < p->const_count; i++) {
+        const ConstDef *c = &p->consts[i];
+        if (strcmp(c->origin_module, p->module_name) != 0) { continue; }
+        print_symbol(rw, TK_CONST, "const", c->name, c->line, NULL);
     }
-    return false;
+    for (uint32_t i = 0u; i < p->fn_count; i++) {
+        const FnDef *f = &p->fns[i];
+        if (strcmp(f->origin_module, p->module_name) != 0) { continue; }
+        print_symbol(rw, TK_FN, "function", f->name, f->line, f);
+    }
+}
+
+static void emit_ref(RefWalker *rw, const Token *id, const char *name, const char *kind,
+                     TokKind kw, const char *module, uint32_t line) {
+    bool local = strcmp(module, rw->prog->module_name) == 0;
+    uint32_t i = local ? declaration(rw, kw, name, line) : rw->count;
+    if (local && i == rw->count) { return; }
+    if (!rw->first) { putchar(','); }
+    rw->first = false;
+    fputs("{\"name\":", stdout);
+    json_print_string(name);
+    fputs(",\"kind\":", stdout);
+    json_print_string(kind);
+    printf(",\"line\":%u,\"col\":%u,\"def_module\":", id->line, id->col);
+    json_print_string(module);
+    if (local) { printf(",\"def_line\":%u,\"def_col\":%u", line, rw->tokens[i].col); }
+    putchar('}');
+}
+
+static void symbol_ref(RefWalker *rw, const Expr *e) {
+    uint32_t i = token_index(rw, e->line, e->col);
+    if (i >= rw->count) { return; }
+    const Token *id = &rw->tokens[i];
+    const char *mod = "";
+    if (e->kind == EX_CALL) {
+        if (e->u.call.is_closure_call || e->resolved_type == NULL) { return; }
+        mod = e->u.call.callee_mod;
+    } else if (e->kind == EX_FN_REF) {
+        mod = e->u.fn_ref.mod_name;
+    }
+    if ((e->kind == EX_CALL || e->kind == EX_FN_REF) && id->kind == TK_UPPER &&
+        i + 2u < rw->count && rw->tokens[i + 1u].kind == TK_DOT) { id += 2; }
+    if (id->kind != TK_UPPER && id->kind != TK_LOWER) { return; }
+    if (id->length >= RAIN_IDENT_LEN_MAX) { return; }
+    char name[RAIN_IDENT_LEN_MAX];
+    memcpy(name, id->start, id->length);
+    name[id->length] = '\0';
+    if (e->kind == EX_CALL || e->kind == EX_FN_REF) {
+        const FnDef *f = find_fn_def(rw->prog, mod, name);
+        if (f != NULL) { emit_ref(rw, id, name, "function", TK_FN, f->origin_module, f->line); }
+    } else if (e->kind == EX_STRUCT_LIT) {
+        const StructDef *s = find_struct_def(rw->prog, name);
+        if (s != NULL) { emit_ref(rw, id, name, "struct", TK_STRUCT, s->origin_module, s->line); }
+    } else if (e->kind == EX_ENUM_LIT) {
+        const EnumDef *v = find_enum_def(rw->prog, name);
+        if (v != NULL) { emit_ref(rw, id, name, "enum", TK_ENUM, v->origin_module, v->line); }
+    } else if (e->is_const_ref) {
+        const ConstDef *c = find_const_def(rw->prog, name);
+        if (c != NULL) { emit_ref(rw, id, name, "const", TK_CONST, c->origin_module, c->line); }
+    }
 }
 
 static void walk_stmts_refs(RefWalker *rw, Stmt **stmts, uint32_t cnt, uint32_t d);
 
 static void walk_expr_refs(RefWalker *rw, const Expr *e, uint32_t d) {
     if (e == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
-    const char *k = NULL;
-    uint32_t dl = 0u;
+    if (e->kind == EX_CALL || e->kind == EX_STRUCT_LIT || e->kind == EX_ENUM_LIT ||
+        e->kind == EX_FN_REF || e->is_const_ref) { symbol_ref(rw, e); }
     if (e->kind == EX_CALL) {
-        if (e->u.call.callee_mod[0] == '\0' &&
-            lookup_local_def(rw->prog, e->u.call.callee, &k, &dl)) {
-            emit_ref(rw, e->u.call.callee, k, e->line, e->col, dl);
-        }
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             walk_expr_refs(rw, e->u.call.args[i].expr, d + 1u);
         }
     } else if (e->kind == EX_STRUCT_LIT) {
-        if (lookup_local_def(rw->prog, e->u.slit.struct_name, &k, &dl)) {
-            emit_ref(rw, e->u.slit.struct_name, k, e->line, e->col, dl);
-        }
         for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
             walk_expr_refs(rw, e->u.slit.inits[i].value, d + 1u);
         }
     } else if (e->kind == EX_ENUM_LIT) {
-        if (lookup_local_def(rw->prog, e->u.elit.enum_name, &k, &dl)) {
-            emit_ref(rw, e->u.elit.enum_name, k, e->line, e->col, dl);
-        }
         for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
             walk_expr_refs(rw, e->u.elit.args[i], d + 1u);
-        }
-    } else if (e->kind == EX_FN_REF) {
-        if (e->u.fn_ref.mod_name[0] == '\0' &&
-            lookup_local_def(rw->prog, e->u.fn_ref.fn_name, &k, &dl)) {
-            emit_ref(rw, e->u.fn_ref.fn_name, k, e->line, e->col, dl);
-        }
-    } else if (e->kind == EX_VAR && e->is_const_ref) {
-        if (lookup_local_def(rw->prog, e->u.var_name, &k, &dl)) {
-            emit_ref(rw, e->u.var_name, k, e->line, e->col, dl);
         }
     } else if (e->kind == EX_BINARY) {
         walk_expr_refs(rw, e->u.binary.lhs, d + 1u);
@@ -317,7 +254,12 @@ static void walk_stmts_refs(RefWalker *rw, Stmt **stmts, uint32_t cnt, uint32_t 
         if (st == NULL) { continue; }
         if (st->kind == ST_LET) {
             walk_expr_refs(rw, st->u.let_st.init, d + 1u);
+        } else if (st->kind == ST_UNPACK) {
+            walk_expr_refs(rw, st->u.unpack_st.init, d + 1u);
+        } else if (st->kind == ST_DISCARD) {
+            walk_expr_refs(rw, st->u.discard_st.value, d + 1u);
         } else if (st->kind == ST_ASSIGN) {
+            walk_expr_refs(rw, st->u.assign_st.lhs, d + 1u);
             walk_expr_refs(rw, st->u.assign_st.value, d + 1u);
         } else if (st->kind == ST_RETURN) {
             walk_expr_refs(rw, st->u.ret_st.value, d + 1u);
@@ -338,33 +280,37 @@ static void walk_stmts_refs(RefWalker *rw, Stmt **stmts, uint32_t cnt, uint32_t 
     }
 }
 
-void inspect_print_json(const Program *prog, const DiagList *dl, const char *path) {
+static const FnDef *checked_body(const Program *checked, const FnDef *fn) {
+    if (fn->type_param_count == 0u || checked == NULL) { return fn; }
+    for (uint32_t i = 0u; i < checked->fn_count; i++) {
+        const FnDef *instance = &checked->fns[i];
+        if (instance->src_start == fn->src_start && strcmp(instance->gen_base, fn->name) == 0) {
+            return instance;
+        }
+    }
+    return fn;
+}
+
+void inspect_print_json(const Program *prog, const Program *checked, const Token *tokens,
+                        uint32_t count, const DiagList *dl, const char *path) {
     assert(dl != NULL);
     assert(path != NULL);
     fputs("{\"file\":", stdout);
-    jstr(path);
+    json_print_string(path);
     printf(",\"ok\":%s,\"module\":", dl->count == 0u ? "true" : "false");
-    jstr(prog != NULL ? prog->module_name : "");
+    json_print_string(prog != NULL ? prog->module_name : "");
     fputs(",\"diagnostics\":[", stdout);
-    for (uint32_t i = 0u; i < dl->count; i++) {
-        const Diag *e = &dl->items[i];
-        if (i > 0u) { putchar(','); }
-        fputs("{\"code\":", stdout);
-        jstr(e->code);
-        printf(",\"line\":%u,\"col\":%u,\"message\":", e->line, e->col);
-        jstr(e->message);
-        fputs(",\"fix_hint\":", stdout);
-        jstr(e->fix_hint);
-        putchar('}');
-    }
+    diag_print_items(dl);
     fputs("],\"symbols\":[", stdout);
-    if (prog != NULL) { print_symbols(prog); }
+    RefWalker rw = {prog, tokens, count, true};
+    if (prog != NULL) { print_symbols(&rw); }
     fputs("],\"references\":[", stdout);
     if (prog != NULL) {
-        RefWalker rw = { prog, true };
+        rw.first = true;
         for (uint32_t i = 0u; i < prog->fn_count; i++) {
             const FnDef *fn = &prog->fns[i];
-            if (!fn->is_extern && is_local_user_decl(prog, fn->origin_module, fn->name)) {
+            if (!fn->is_extern && strcmp(prog->module_name, fn->origin_module) == 0) {
+                fn = checked_body(checked, fn);
                 walk_stmts_refs(&rw, fn->body, fn->body_count, 0u);
             }
         }

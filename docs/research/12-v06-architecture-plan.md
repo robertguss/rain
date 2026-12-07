@@ -31,6 +31,7 @@
   - Lower closures to zero-heap C17 stack structs `{ fn_ptr, void *ctx }` + lifted static C helper functions; allow passing top-level functions (`my_cmp`, `Mod.my_cmp`) directly via thin zero-alloc adapter.
 - **Stdlib & Examples:** Add `Sort.sort_by[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit` in `std/sort.rain` + `examples/v06a_closures.rain` + positive/negative safety tests (`R105`, `R107`, `R203`, `R501`, `R606`).
 - **Formal (Lean 4 Theorem #29):** `non_escaping_closure_frame_sound` — proves second-class `@ local` closures capturing stack-frame borrows never dangle across call return and preserve explicit `Panic` / contextual capability soundness.
+  - **Verification scope:** The model distinguishes invocation IDs even at the same depth. Effects and alias exclusion are explicit premises; the theorem does not establish that the native compiler enforces those premises.
 
 ### Slice `v0.6b` — Capability-Safe Remote Net/DNS/`UnixSocket`, `Dir`, `Process`, `Entropy`, `Clock`, `Stdio` + VOPR & Lean Theorem #30
 - **Capabilities & Linear Handles (`src/builtins_sys.c`, `src/check.c`, `src/emit_cap.c`, `src/emit_sys.c`, `src/emit_sim.c`, `src/emit_rt.c`, `src/interval.c`):**
@@ -47,6 +48,7 @@
 - **Float64 Fast-Path (`src/emit_c.c`, `src/emit_rt.c`):**
   - Elide redundant per-op `rain_f64_canon` inside arithmetic expressions (`+`, `-`, `*`, `/`, `sqrt`, `fma`, `floor`, `ceil`, `trunc`) while preserving strict canonical NaN (`0x7ff8000000000000`) at every observation boundary (`float_to_bits`, `wire` encode, `Eq`/`Hash`/`Ord`, `buf_append_float`, `print_float`, `f32` store, `float_min`/`max`).
 - **Formal (Lean 4 Theorem #31):** `float_boundary_canon_equiv` — proves arithmetic expression evaluation with boundary NaN canonicalization is observationally bit-identical to per-op canonicalization.
+  - **Verification scope:** The equivalence requires each component operator to respect NaN canonicalization. The model proves this for sign changes, including negation and absolute value. It does not formalize native IEEE arithmetic or libm.
 - **Pure-Rain Stdlib Modules (`std/`):**
   - `std/math.rain`: Bit-identical cross-platform binary64 transcendentals (`PI`, `TAU`, `E`, `LN2`, `exp`, `exp2`, `log`, `log2`, `log10`, `pow`, `sin`, `cos`, `tan`, `atan`, `atan2`, `hypot`, `clamp`, `lerp`) with explicit IEEE-754 special cases + golden bit-exact test vectors verified on both macOS ARM64 & Linux x86_64 CI.
   - `std/path.rain`: `Path.join`, `Path.clean`, `Path.basename`, `Path.dirname`, `Path.extension`, `Path.is_abs`, `Path.safe_rel`.

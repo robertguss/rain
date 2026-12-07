@@ -215,7 +215,6 @@ typedef struct FnTypeSig FnTypeSig;
 
 struct FnTypeSig {
     ParamMode param_modes[RAIN_FN_TYPE_PARAM_MAX];
-    char param_regions[RAIN_FN_TYPE_PARAM_MAX][RAIN_IDENT_LEN_MAX];
     TypeRef *param_types[RAIN_FN_TYPE_PARAM_MAX];
     uint32_t param_count;
     TypeRef *ret_type;
@@ -339,8 +338,7 @@ typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     TypeRef *type_ref;
     bool is_mut;
-    bool is_free;
-    uint32_t scope_depth;
+    uint32_t binding_index;
 } ClosureCapture;
 
 typedef struct {
@@ -356,8 +354,6 @@ typedef struct {
     uint32_t emit_id;
     TypeRef *resolved_ret;
     uint32_t used_effects;
-    bool uses_cown_sync;
-    bool uses_scope;
 } ClosureData;
 
 typedef struct {
@@ -704,6 +700,7 @@ typedef struct {
     bool uses_scope;
     const char *debug_path;
     const char *src_start;
+    const char *signature_end;
     const char *src_end;
     Stmt **body;
     uint32_t body_count;
@@ -787,8 +784,12 @@ void diag_init(DiagList *dl, RainArena *arena);
 void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
               const char *msg, const char *hint);
 void diag_print_json(const DiagList *dl, const char *path);
+void diag_print_items(const DiagList *dl);
+void json_print_string(const char *text);
+void json_print_chars(const char *text, size_t len);
 void diag_print_text(const DiagList *dl, const char *path);
-void inspect_print_json(const Program *prog, const DiagList *dl, const char *path);
+void inspect_print_json(const Program *surface, const Program *checked, const Token *tokens,
+                        uint32_t count, const DiagList *dl, const char *path);
 
 StorageWidth storage_width_by_name(const char *name);
 bool is_storage_width_type(const TypeRef *ty);
@@ -843,7 +844,10 @@ const ConstDef *find_const_def(const Program *prog, const char *name);
 const FnDef *find_fn_def(const Program *prog, const char *mod_name, const char *name);
 bool program_has_import(const Program *prog, const char *mod_name);
 uint32_t effect_bit_by_name(const char *name);
+typedef struct { uint32_t bit; const char *name; } RainEffect;
+extern const RainEffect RAIN_EFFECTS[];
 bool is_c_ffi_fn(const Program *prog, const FnDef *fn);
+void check_callback_return(const TypeRef *ty, DiagList *dl, uint32_t line, uint32_t col);
 bool type_eq(const TypeRef *a, const TypeRef *b);
 bool type_assignable(const TypeRef *got, const TypeRef *want);
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
@@ -858,8 +862,9 @@ bool type_forbidden_in_container(const Program *prog, const TypeRef *ty);
 const char *type_extract_region(const Program *prog, const TypeRef *ty, uint32_t depth);
 const char *type_find_local_region(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_any_region(const Program *prog, const TypeRef *ty);
-void type_collect_regions(const Program *prog, const TypeRef *ty,
-                          char out[][RAIN_IDENT_LEN_MAX], uint32_t *count, uint32_t depth);
+typedef bool (*RegionPredicate)(void *ctx, const char *region);
+bool type_matches_region(const Program *prog, const TypeRef *ty, RegionPredicate pred,
+                         void *ctx, uint32_t depth);
 uint32_t type_arg_count(const TypeRef *ty);
 TypeRef *type_arg_at(const TypeRef *ty, uint32_t idx);
 void type_set_arg(TypeRef *ty, uint32_t idx, TypeRef *val);
