@@ -352,16 +352,23 @@ static void record_pool_elem(TypeCollector *tc, const TypeRef *elem_ty) {
     tc->pool_count += 1u;
 }
 
+void c_map_mangle_suffix(const TypeRef *kt, const TypeRef *vt, char buf[128]) {
+    assert(kt != NULL);
+    assert(vt != NULL);
+    assert(buf != NULL);
+    char km[128];
+    char vm[128];
+    c_mangle_name(kt, km);
+    c_mangle_name(vt, vm);
+    snprintf(buf, 128, "%s_%s", km, vm);
+}
+
 static void record_map_kv(TypeCollector *tc, const TypeRef *kt, const TypeRef *vt) {
     assert(tc != NULL);
     assert(tc->mst != NULL);
     record_list_elem(tc, kt);
-    char km[128];
-    char vm[128];
     char mn[128];
-    c_mangle_name(kt, km);
-    c_mangle_name(vt, vm);
-    snprintf(mn, sizeof(mn), "%s_%s", km, vm);
+    c_map_mangle_suffix(kt, vt, mn);
     for (uint32_t i = 0u; i < tc->mst->map_count; i++) {
         if (strcmp(tc->mst->map_mangles[i], mn) == 0) { return; }
     }
@@ -661,10 +668,16 @@ static void emit_trait_prim_runtime(FILE *o) {
     fprintf(o, "    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;\n");
     fprintf(o, "    return z ^ (z >> 31);\n}\n");
     fprintf(o, "static inline int64_t rain_hash_raw_bytes(const uint8_t *p, uint32_t n) {\n");
-    fprintf(o, "    uint64_t h = 1469598103934665603ull;\n");
+    fprintf(o, "    uint64_t h = 14695981039346656037ull;\n");
     fprintf(o, "    for (uint32_t i = 0u; i < n; i++) {\n");
     fprintf(o, "        h ^= (uint64_t)p[i]; h *= 1099511628211ull;\n    }\n");
     fprintf(o, "    return (int64_t)rain_mix_u64(h ^ (uint64_t)n);\n}\n");
+    fprintf(o, "static inline uint64_t rain_hash_bytes_keyed("
+               "const uint8_t *p, uint32_t n, uint64_t seed) {\n");
+    fprintf(o, "    uint64_t h = 14695981039346656037ull ^ seed;\n");
+    fprintf(o, "    for (uint32_t i = 0u; i < n; i++) {\n");
+    fprintf(o, "        h ^= (uint64_t)p[i]; h *= 1099511628211ull;\n    }\n");
+    fprintf(o, "    return rain_mix_u64(h ^ ((uint64_t)n * 0x9e3779b97f4a7c15ull) ^ seed);\n}\n");
     fprintf(o, "static inline int64_t rain_cmp_raw_bytes("
                "const uint8_t *a, uint32_t an, const uint8_t *b, uint32_t bn) {\n");
     fprintf(o, "    uint32_t mn = an < bn ? an : bn;\n");
@@ -1349,6 +1362,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     assert(prog != NULL);
     assert(mst != NULL);
     assert(dl != NULL);
+    fprintf(o, "#ifdef __linux__\n#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#endif\n");
     fprintf(o, "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n");
     fprintf(o, "#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n"
                "#include <setjmp.h>\n");
@@ -1358,9 +1372,11 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
                "#include <sys/time.h>\n#include <sys/socket.h>\n");
     fprintf(o, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
     fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n"
-               "#elif defined(__linux__)\n#include <sys/epoll.h>\n#endif\n\n");
+               "#elif defined(__linux__)\n#include <sys/epoll.h>\n"
+               "#include <sys/random.h>\n#endif\n\n");
     fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_exp = 0LL;\n");
     fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_got = 0LL;\n");
+    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_fail_line = 0LL;\n");
     fprintf(o, "__attribute__((weak)) _Thread_local bool g_rain_test_has_eq = false;\n");
     fprintf(o, "typedef struct { pthread_mutex_t mu; _Atomic uint64_t version; uint64_t cid; }"
                " Rain_CownHeader;\n");

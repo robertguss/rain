@@ -178,7 +178,7 @@ static void emit_json_c_str(FILE *o, const char *s, uint32_t raw_len, bool escap
         else if (b == '\n') { fputs("\\\\n", o); }
         else if (b == '\r') { fputs("\\\\r", o); }
         else if (b == '\t') { fputs("\\\\t", o); }
-        else if (b < 0x20u || b >= 0x7fu) { fprintf(o, "\\\\u%04x", (unsigned)b); }
+        else if (b < 0x20u || b == 0x7fu) { fprintf(o, "\\\\u%04x", (unsigned)b); }
         else if (b == '?') { fprintf(o, "\\%03o", (unsigned)b); }
         else { fputc((int)b, o); }
     }
@@ -277,15 +277,17 @@ static bool emit_call_expect_or_result(Emitter *em, const Expr *e, const char *c
             char a0[RAIN_IDENT_LEN_MAX];
             emit_expr(em, e->u.call.args[0].expr, a0);
             fprintf(o, "    if (!(%s)) {\n", a0);
-            fprintf(o, "        g_rain_test_has_eq = false;\n");
+            fprintf(o, "        g_rain_test_fail_line = %uLL; g_rain_test_has_eq = false;\n",
+                    e->line);
         } else {
             char a0[RAIN_IDENT_LEN_MAX];
             char a1[RAIN_IDENT_LEN_MAX];
             emit_expr(em, e->u.call.args[0].expr, a0);
             emit_expr(em, e->u.call.args[1].expr, a1);
             fprintf(o, "    if ((%s) != (%s)) {\n", a0, a1);
-            fprintf(o, "        g_rain_test_got = (int64_t)(%s); "
-                       "g_rain_test_exp = (int64_t)(%s); g_rain_test_has_eq = true;\n", a0, a1);
+            fprintf(o, "        g_rain_test_fail_line = %uLL; g_rain_test_got = (int64_t)(%s); "
+                       "g_rain_test_exp = (int64_t)(%s); g_rain_test_has_eq = true;\n",
+                    e->line, a0, a1);
         }
         emit_managed_cleanups(em);
         fprintf(o, "        %s _fail = { .is_ok = false, .err = %uLL }; return _fail;\n    }\n",
@@ -455,12 +457,11 @@ static bool emit_call_map_set(Emitter *em, const Expr *e, const char *ct, const 
     if (e->u.call.callee_mod[0] != '\0') { return false; }
     if (strcmp(c, "map_new") == 0) {
         char cap_v[RAIN_IDENT_LEN_MAX];
-        char km[128];
-        char vm[128];
+        char sfx[128];
         emit_expr(em, e->u.call.args[2].expr, cap_v);
-        c_mangle_name(e->u.call.args[0].expr->resolved_type, km);
-        c_mangle_name(e->u.call.args[1].expr->resolved_type, vm);
-        fprintf(o, "    %s %s = rain_map_new_%s_%s(%s);\n", ct, out_var, km, vm, cap_v);
+        c_map_mangle_suffix(e->u.call.args[0].expr->resolved_type,
+                            e->u.call.args[1].expr->resolved_type, sfx);
+        fprintf(o, "    %s %s = rain_map_new_%s(%s);\n", ct, out_var, sfx, cap_v);
         return true;
     }
     if (strcmp(c, "set_new") == 0) {
@@ -486,11 +487,7 @@ static bool emit_call_map_set(Emitter *em, const Expr *e, const char *ct, const 
     assert(cty->arg0 != NULL);
     char sfx[128];
     if (is_map) {
-        char km[128];
-        char vm[128];
-        c_mangle_name(cty->arg0, km);
-        c_mangle_name(cty->arg1, vm);
-        snprintf(sfx, sizeof(sfx), "%s_%s", km, vm);
+        c_map_mangle_suffix(cty->arg0, cty->arg1, sfx);
     } else {
         c_mangle_name(cty->arg0, sfx);
     }
@@ -1210,11 +1207,9 @@ static void resolve_closer_sym(const Program *prog, const char *cmod, const char
             assert(arg_ty != NULL);
             assert(arg_ty->arg0 != NULL);
             assert(arg_ty->arg1 != NULL);
-            char km[128];
-            char vm[128];
-            c_mangle_name(arg_ty->arg0, km);
-            c_mangle_name(arg_ty->arg1, vm);
-            snprintf(closer, 160, "rain_map_free_%s_%s", km, vm);
+            char sfx[128];
+            c_map_mangle_suffix(arg_ty->arg0, arg_ty->arg1, sfx);
+            snprintf(closer, 160, "rain_map_free_%s", sfx);
             return;
         }
         if (strcmp(cfn, "arena_free") == 0 || strcmp(cfn, "frozen_free") == 0 ||
@@ -1708,15 +1703,16 @@ static void emit_test_runner(Emitter *em, const Program *prog) {
         const TestDef *td = &prog->tests[i];
         const char *nb = td->name_bytes != NULL ? td->name_bytes : td->name;
         uint32_t nl = td->name_bytes != NULL ? td->name_len : (uint32_t)strlen(td->name);
-        fprintf(o, "    {\n        g_rain_test_has_eq = false;\n"
+        fprintf(o, "    {\n        g_rain_test_fail_line = 0LL; g_rain_test_has_eq = false;\n"
                    "        RainRes_Unit_Int r = rain_test_%u();\n", i);
         fprintf(o, "        if (r.is_ok) passed += 1u; else failed += 1u;\n");
         fprintf(o, "        printf(\"%%s{\\\"name\\\":\\\"%%s\\\",\\\"ok\\\":%%s,"
                    "\\\"code\\\":%%lld\", \"%s\", ", i == 0u ? "" : ",");
         emit_json_c_str(o, nb, nl, td->name_bytes != NULL);
         fprintf(o, ", r.is_ok ? \"true\" : \"false\", r.is_ok ? 0LL : (long long)r.err);\n");
-        fprintf(o, "        if (!r.is_ok) {\n");
-        fprintf(o, "            printf(\",\\\"line\\\":%%lld\", (long long)r.err);\n");
+        fprintf(o, "        if (!r.is_ok && g_rain_test_fail_line > 0LL) {\n");
+        fprintf(o, "            printf(\",\\\"line\\\":%%lld\", "
+                   "(long long)g_rain_test_fail_line);\n");
         fprintf(o, "            if (g_rain_test_has_eq)\n");
         fprintf(o, "                printf(\",\\\"expected\\\":%%lld,\\\"actual\\\":%%lld\",\n");
         fprintf(o, "                       (long long)g_rain_test_exp, "

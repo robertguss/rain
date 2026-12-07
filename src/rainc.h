@@ -779,6 +779,7 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl);
 bool emit_iface(const Program *prog, const char *out_path, DiagList *dl);
 bool emit_c17(const Program *prog, const char *out_path, EmitMode mode, DiagList *dl);
 void c_mangle_name(const TypeRef *ty, char buf[128]);
+void c_map_mangle_suffix(const TypeRef *kt, const TypeRef *vt, char buf[128]);
 void c_type_name(const TypeRef *ty, char buf[128]);
 void c_sym_ident(const char *name, const char *std_pfx, const char *gen_pfx,
                  char *buf, size_t cap);
