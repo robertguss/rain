@@ -268,7 +268,8 @@ static void emit_sim_sched_dispatch(FILE *o) {
         "        }\n"
         "        if (!waiting) return;\n"
         "        g_rain_sim_deadlock = true;\n"
-        "        (void)pthread_mutex_unlock(&g_rain_sim_mu); exit(99);\n"
+        "        (void)pthread_mutex_unlock(&g_rain_sim_mu);\n"
+        "        (void)fflush(stdout); (void)fflush(stderr); _exit(99);\n"
         "    }\n"
         "}\n", o);
 }
@@ -280,6 +281,7 @@ static void emit_sim_sched_ops(FILE *o) {
         "    (void)pthread_mutex_lock(&g_rain_sim_mu); rain_sim_reap_locked();\n"
         "    (void)pthread_mutex_unlock(&g_rain_sim_mu);\n"
         "    (void)task->entry(task->arg);\n"
+        "    g_rain_fiber_locals = NULL;\n"
         "    rain_fiber_drop_locals(&task->locals); free(task->arg);\n"
         "    (void)pthread_mutex_lock(&g_rain_sim_mu);\n"
         "    int par = task->parent_id;\n"

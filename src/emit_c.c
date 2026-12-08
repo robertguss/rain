@@ -1604,10 +1604,36 @@ static void emit_stmt_scope(Emitter *em, const Stmt *st) {
     fprintf(em->out, "    }\n");
 }
 
+static void emit_stmt_handle_signal(Emitter *em, const Stmt *st, bool is_os) {
+    FILE *o = em->out;
+    uint32_t idx = claim_managed_slot(em, st->line);
+    if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
+    uint32_t hid = ++em->tmp_id;
+    fprintf(o, "    {\n    Rain_SignalFrame _sig_f_%u;\n", hid);
+    fprintf(o, "    rain_signal_scope_enter(&_sig_f_%u, %s);\n", hid, is_os ? "true" : "false");
+    fprintf(o, "    uint32_t rk_cleanup_mark_%u = "
+               "rain_cleanup_push(rain_signal_scope_exit, &_sig_f_%u);\n", hid, hid);
+    em->managed_kind[idx] = MG_VAL;
+    em->managed_cu_mark[idx] = hid;
+    snprintf(em->managed_closers[idx], sizeof(em->managed_closers[idx]), "rain_signal_scope_exit");
+    snprintf(em->managed_vars[idx], sizeof(em->managed_vars[idx]), "&_sig_f_%u", hid);
+    emit_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
+    if (block_ended_jump(st->u.handle_st.body, st->u.handle_st.body_count)) {
+        em->managed_count = idx;
+    } else {
+        pop_managed_to(em, idx);
+    }
+    fprintf(o, "    }\n");
+}
+
 static void emit_stmt_handle(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
     const char *eff = st->u.handle_st.effect;
     const char *hnd = st->u.handle_st.handler;
+    if (strcmp(eff, "Signal") == 0) {
+        emit_stmt_handle_signal(em, st, strcmp(hnd, "OsSignal") == 0);
+        return;
+    }
     const char *field = NULL;
     const char *tag = "RAIN_CAP_MOCK";
     if (strcmp(eff, "Net") == 0) {
@@ -1632,9 +1658,6 @@ static void emit_stmt_handle(Emitter *em, const Stmt *st) {
     } else if (strcmp(eff, "Process") == 0) {
         field = "process_h";
         if (strcmp(hnd, "OsProcess") == 0) { tag = "RAIN_CAP_OS"; }
-    } else if (strcmp(eff, "Signal") == 0) {
-        field = "signal_h";
-        if (strcmp(hnd, "OsSignal") == 0) { tag = "RAIN_CAP_OS"; }
     }
     if (field != NULL) {
         uint32_t idx = claim_managed_slot(em, st->line);
@@ -2474,6 +2497,8 @@ static void emit_one_spawn_helper(Emitter *em, SpawnBlock *sb) {
     fprintf(o, "static void *rain_spawn_fn_%u(void *_raw) {\n", sb->emit_id);
     fprintf(o, "    Rain_SpawnEnv_%u *_env = (Rain_SpawnEnv_%u *)_raw;\n",
             sb->emit_id, sb->emit_id);
+    fprintf(o, "    Rain_CapCtx _prev_caps = g_rain_caps;\n");
+    fprintf(o, "    uint32_t _cap_mark = rain_cleanup_push(rain_cu_cap, &_prev_caps);\n");
     fprintf(o, "    g_rain_caps = _env->_caps;\n");
     const FnDef *saved_fn = em->cur_fn;
     uint32_t saved_locals = em->local_count;
@@ -2489,7 +2514,8 @@ static void emit_one_spawn_helper(Emitter *em, SpawnBlock *sb) {
     em->managed_count = saved_managed;
     em->local_count = saved_locals;
     em->cur_fn = saved_fn;
-    fprintf(o, "    return NULL;\n}\n\n");
+    fprintf(o, "    rain_cleanup_pop_to(_cap_mark);\n    g_rain_caps = _prev_caps;\n"
+               "    return NULL;\n}\n\n");
 }
 
 static void emit_spawn_helpers_in_block(Emitter *em, Stmt *const *stmts, uint32_t count) {

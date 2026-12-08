@@ -68,7 +68,7 @@ static bool is_runtime_rain_type(const char *name) {
         "CleanupEntry", "CleanupFn", "IsolateFrame", "Unwind", "Worker",
         "SignalChannel", "MockEntry", "MockStore", "MockOpen", "Fiber",
         "FiberContext", "FiberRegs", "FiberStack", "FiberLocals", "FiberSlot",
-        "FiberQueue", "FdWait", "SignalFrame"
+        "FiberQueue", "FdWait", "FdWatch", "SignalFrame"
     };
     static const char *const pfx[] = {
         "SpawnEnv_", "CownCell_", "List_", "Map_", "MapSlot_", "Set_", "SetSlot_",
@@ -706,15 +706,16 @@ static void emit_isolate_runtime(FILE *o) {
           "static _Noreturn void rain_trap(int64_t code) {\n"
           "    Rain_Unwind *unwind = rain_existing_unwind();\n"
           "    if (unwind && unwind->isolate_top > 0u) {\n"
-          "        uint32_t idx = --unwind->isolate_top;\n"
-          "        Rain_IsolateFrame *f = &unwind->isolates[idx];\n"
-          "        f->trap_code = code;\n"
-          "        while (unwind->cleanup_top > f->cleanup_mark) {\n"
+          "        uint32_t idx = unwind->isolate_top - 1u;\n"
+          "        uint32_t mark = unwind->isolates[idx].cleanup_mark;\n"
+          "        unwind->isolates[idx].trap_code = code;\n"
+          "        while (unwind->cleanup_top > mark) {\n"
           "            unwind->cleanup_top -= 1u;\n"
           "            Rain_CleanupEntry ce = unwind->cleanups[unwind->cleanup_top];\n"
           "            ce.fn(ce.ctx);\n"
           "        }\n"
-          "        longjmp(f->jb, 1);\n"
+          "        unwind->isolate_top = idx;\n"
+          "        longjmp(unwind->isolates[idx].jb, 1);\n"
           "    }\n"
           "    abort();\n"
           "}\n", o);
@@ -1405,7 +1406,7 @@ static void emit_cown_wait_helpers(FILE *o) {
                " any = true; }\n    }\n    return any;\n}\n");
     fprintf(o, "static inline void rain_cown_broadcast_if_waiters(void) {\n");
     fputs("#ifdef RAIN_SIM_MODE\n    rain_sim_cown_wake();\n#else\n"
-          "    rain_fiber_notify();\n", o);
+          "    if (atomic_load(&g_rain_fiber_cown_waiters) > 0u) rain_fiber_notify();\n", o);
     fprintf(o, "    if (atomic_load(&g_rain_waiters) > 0u) {\n");
     fprintf(o, "        (void)pthread_mutex_lock(&g_rain_wait_mu);\n");
     fprintf(o, "        (void)pthread_cond_broadcast(&g_rain_wait_cv);\n");
