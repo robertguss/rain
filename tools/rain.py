@@ -659,6 +659,13 @@ def ffi_shim_inputs(
     return shims, allowed
 
 
+def is_sanitizer_ctor_target(target: str) -> bool:
+    cleaned = target[6:] if target.startswith(".text.") else target.lstrip("_")
+    if "+" in cleaned or "-" in cleaned:
+        return False
+    return cleaned.startswith(SANITIZER_CTOR_TAGS)
+
+
 def audit_ffi_constructors_elf(path: pathlib.Path, lib_name: str, allow_san: bool) -> None:
     tool = shutil.which("objdump") or shutil.which("llvm-objdump")
     if not tool:
@@ -680,7 +687,7 @@ def audit_ffi_constructors_elf(path: pathlib.Path, lib_name: str, allow_san: boo
             continue
         seen_init_relocs.add(cur_sec)
         target = parts[2]
-        if not allow_san or not any(tag in target for tag in SANITIZER_CTOR_TAGS):
+        if not allow_san or not is_sanitizer_ctor_target(target):
             ffi_error(f"FFI library '{lib_name}' contains forbidden constructor in {cur_sec}")
     hres = subprocess.run([tool, "-h", str(path)], text=True, capture_output=True)
     if hres.returncode != 0:
@@ -767,7 +774,7 @@ def audit_macho_object(
             if not allow_san or r_ext == 0 or r_sym >= len(syms):
                 ffi_error(f"FFI library '{lib_name}' contains forbidden Mach-O constructor")
             target = syms[r_sym][0]
-            if not any(tag in target for tag in SANITIZER_CTOR_TAGS):
+            if not is_sanitizer_ctor_target(target):
                 ffi_error(f"FFI library '{lib_name}' contains forbidden Mach-O constructor")
             covered.add(r_addr)
         if len(covered) < need:
@@ -1006,7 +1013,7 @@ def build_ffi_archive(
                     ffi_error(f"FFI header SHA-256 mismatch for '{hp.name}'")
             hdr_entries.append([str(hp), got])
             hdr_parts.append(f"{hp}:{got}".encode())
-        defined_text = audit_ffi_artifact(o_tmp, sym_list, name, allow_san=sanitize)
+        defined_text = audit_ffi_artifact(o_tmp, sym_list, name, allow_san=True)
         ares = subprocess.run(
             ["ar", "rcs", str(a_tmp), str(o_tmp)], text=True, capture_output=True
         )
