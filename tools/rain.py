@@ -5,6 +5,7 @@ import pathlib
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tomllib
@@ -658,7 +659,7 @@ def ffi_shim_inputs(
     return shims, allowed
 
 
-def audit_ffi_constructors_elf(path: pathlib.Path, lib_name: str) -> None:
+def audit_ffi_constructors_elf(path: pathlib.Path, lib_name: str, allow_san: bool) -> None:
     tool = shutil.which("objdump") or shutil.which("llvm-objdump")
     if not tool:
         ffi_error("FFI audit requires objdump or llvm-objdump")
@@ -679,7 +680,7 @@ def audit_ffi_constructors_elf(path: pathlib.Path, lib_name: str) -> None:
             continue
         seen_init_relocs.add(cur_sec)
         target = parts[2]
-        if not any(tag in target for tag in SANITIZER_CTOR_TAGS):
+        if not allow_san or not any(tag in target for tag in SANITIZER_CTOR_TAGS):
             ffi_error(f"FFI library '{lib_name}' contains forbidden constructor in {cur_sec}")
     hres = subprocess.run([tool, "-h", str(path)], text=True, capture_output=True)
     if hres.returncode != 0:
@@ -695,52 +696,187 @@ def audit_ffi_constructors_elf(path: pathlib.Path, lib_name: str) -> None:
                 ffi_error(f"FFI library '{lib_name}' has opaque constructor section {parts[1]}")
 
 
-def audit_ffi_constructors_macho(path: pathlib.Path, lib_name: str) -> None:
-    otool = shutil.which("otool")
-    if not otool:
-        ffi_error("FFI audit on macOS requires otool")
-    rres = subprocess.run([otool, "-r", str(path)], text=True, capture_output=True)
-    if rres.returncode != 0:
-        ffi_error(f"FFI audit failed reading Mach-O relocs for '{lib_name}'")
-    in_init = False
-    seen_init_relocs = False
-    for line in rres.stdout.splitlines():
-        s = line.strip()
-        if s.startswith("Relocation information ("):
-            in_init = any(k in s for k in ("__mod_init_func", "__mod_term_func", "__init_offsets"))
-            continue
-        if not in_init or not s or s.startswith("address"):
-            continue
-        seen_init_relocs = True
-        if not any(tag in s for tag in SANITIZER_CTOR_TAGS):
-            ffi_error(f"FFI library '{lib_name}' contains forbidden Mach-O constructor")
-    lres = subprocess.run([otool, "-lv", str(path)], text=True, capture_output=True)
-    if lres.returncode != 0:
-        ffi_error(f"FFI audit failed reading Mach-O sections for '{lib_name}'")
-    watch = False
-    for line in lres.stdout.splitlines():
-        s = line.strip()
-        if s.startswith("sectname "):
-            watch = s.split()[1] in ("__mod_init_func", "__mod_term_func", "__init_offsets")
-        elif watch and s.startswith("size "):
-            sz = int(s.split()[1], 0)
-            if sz > 0 and not seen_init_relocs:
-                ffi_error(f"FFI library '{lib_name}' has opaque Mach-O constructor section")
-            watch = False
+def parse_macho64(
+    data: bytes, lib_name: str
+) -> Tuple[List[Tuple[str, str, int, int, int, int]], List[Tuple[str, int, int, int]]]:
+    if len(data) < 32:
+        ffi_error(f"FFI library '{lib_name}' has truncated Mach-O header")
+    _, _, _, _, ncmds, _, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+    off = 32
+    sections: List[Tuple[str, str, int, int, int, int]] = []
+    symtab: Tuple[int, int, int, int] | None = None
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            ffi_error(f"FFI library '{lib_name}' has truncated Mach-O load command")
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmdsize < 8 or off + cmdsize > len(data):
+            ffi_error(f"FFI library '{lib_name}' has invalid Mach-O load command")
+        if cmd == 0x19 and cmdsize >= 72:
+            nsects = struct.unpack_from("<I", data, off + 64)[0]
+            soff = off + 72
+            for _ in range(nsects):
+                if soff + 80 > off + cmdsize:
+                    ffi_error(f"FFI library '{lib_name}' has truncated Mach-O section")
+                sname = data[soff : soff + 16].split(b"\x00", 1)[0].decode("ascii", "replace")
+                seg = data[soff + 16 : soff + 32].split(b"\x00", 1)[0].decode("ascii", "replace")
+                _, size, _, _, reloff, nreloc, sflags = struct.unpack_from(
+                    "<QQIIIII", data, soff + 32
+                )
+                sections.append((seg, sname, size, reloff, nreloc, sflags))
+                soff += 80
+        elif cmd == 0x02 and cmdsize >= 24:
+            symtab = struct.unpack_from("<IIII", data, off + 8)
+        off += cmdsize
+    syms: List[Tuple[str, int, int, int]] = []
+    if symtab is not None:
+        symoff, nsyms, stroff, strsize = symtab
+        if symoff + nsyms * 16 > len(data) or stroff + strsize > len(data):
+            ffi_error(f"FFI library '{lib_name}' has truncated Mach-O symbol table")
+        for i in range(nsyms):
+            n_strx, n_type, n_sect, _, n_val = struct.unpack_from("<IBBHQ", data, symoff + i * 16)
+            if n_strx >= strsize:
+                ffi_error(f"FFI library '{lib_name}' has invalid Mach-O symbol string offset")
+            end = data.find(b"\x00", stroff + n_strx, stroff + strsize)
+            if end < 0:
+                end = stroff + strsize
+            name = data[stroff + n_strx : end].decode("ascii", "replace")
+            syms.append((name, n_type, n_sect, n_val))
+    return sections, syms
 
 
-def audit_ffi_artifact(path: pathlib.Path, expected_syms: List[str], lib_name: str) -> Set[str]:
+def audit_macho_object(
+    data: bytes, lib_name: str, expected_set: Set[str], allow_san: bool
+) -> Set[str]:
+    sections, syms = parse_macho64(data, lib_name)
+    for _, sname, size, reloff, nreloc, sflags in sections:
+        stype = sflags & 0xFF
+        is_ctor = stype in (0x09, 0x0A, 0x16) or sname in (
+            "__mod_init_func", "__mod_term_func", "__init_offsets"
+        )
+        if not is_ctor or size == 0:
+            continue
+        width = 4 if (stype == 0x16 or sname == "__init_offsets") else 8
+        need = (size + width - 1) // width
+        if nreloc < need or reloff + nreloc * 8 > len(data):
+            ffi_error(f"FFI library '{lib_name}' has opaque Mach-O constructor section {sname}")
+        covered: Set[int] = set()
+        for j in range(nreloc):
+            r_addr, r_word = struct.unpack_from("<Ii", data, reloff + j * 8)
+            r_sym = r_word & 0xFFFFFF
+            r_ext = (r_word >> 27) & 1
+            if not allow_san or r_ext == 0 or r_sym >= len(syms):
+                ffi_error(f"FFI library '{lib_name}' contains forbidden Mach-O constructor")
+            target = syms[r_sym][0]
+            if not any(tag in target for tag in SANITIZER_CTOR_TAGS):
+                ffi_error(f"FFI library '{lib_name}' contains forbidden Mach-O constructor")
+            covered.add(r_addr)
+        if len(covered) < need:
+            ffi_error(f"FFI library '{lib_name}' has opaque Mach-O constructor section {sname}")
+    defined_text: Set[str] = set()
+    for raw_name, n_type, n_sect, n_val in syms:
+        if (n_type & 0xE0) != 0 or (n_type & 0x01) == 0:
+            continue
+        kind = n_type & 0x0E
+        if kind == 0x00 and n_val == 0:
+            continue
+        sym = raw_name[1:] if raw_name.startswith("_") else raw_name
+        if sym.startswith(SANITIZER_SYM_PFX):
+            continue
+        if sym not in expected_set:
+            ffi_error(f"FFI library '{lib_name}' exports unlisted symbol '{sym}'")
+        if kind == 0x0E and 1 <= n_sect <= len(sections):
+            seg, _, _, _, _, sflags = sections[n_sect - 1]
+            if seg == "__TEXT" and (sflags & 0x80000400) != 0:
+                defined_text.add(sym)
+    return defined_text
+
+
+def audit_macho_bytes(
+    data: bytes, lib_name: str, expected_set: Set[str], allow_san: bool
+) -> Set[str]:
+    if data.startswith(b"!<arch>\n"):
+        pos = 8
+        defined: Set[str] = set()
+        seen_obj = False
+        while pos < len(data):
+            if pos + 60 > len(data):
+                ffi_error(f"FFI library '{lib_name}' has truncated archive header")
+            hdr = data[pos : pos + 60]
+            if hdr[58:60] != b"`\n":
+                ffi_error(f"FFI library '{lib_name}' has invalid archive member")
+            raw_name = hdr[:16]
+            try:
+                size = int(hdr[48:58].strip())
+            except ValueError:
+                ffi_error(f"FFI library '{lib_name}' has invalid archive member size")
+            body_start = pos + 60
+            body_end = body_start + size
+            if size < 0 or body_end > len(data):
+                ffi_error(f"FFI library '{lib_name}' has truncated archive member")
+            body = data[body_start:body_end]
+            pos = body_end + (size & 1)
+            if raw_name.startswith(b"#1/"):
+                try:
+                    nlen = int(raw_name[3:].strip())
+                except ValueError:
+                    ffi_error(f"FFI library '{lib_name}' has invalid BSD archive name")
+                if nlen < 0 or nlen > len(body):
+                    ffi_error(f"FFI library '{lib_name}' has truncated BSD archive name")
+                mname = body[:nlen].split(b"\x00", 1)[0]
+                body = body[nlen:]
+            else:
+                mname = raw_name.rstrip(b" /")
+            if mname in (
+                b"", b"/", b"//", b"__.SYMDEF", b"__.SYMDEF SORTED",
+                b"__.SYMDEF_64", b"__.SYMDEF_64 SORTED",
+            ):
+                continue
+            seen_obj = True
+            defined.update(audit_macho_bytes(body, lib_name, expected_set, allow_san))
+        if not seen_obj:
+            ffi_error(f"FFI library '{lib_name}' archive contains no object members")
+        return defined
+    if len(data) >= 8:
+        be_magic = struct.unpack_from(">I", data, 0)[0]
+        if be_magic in (0xCAFEBABE, 0xCAFEBABF):
+            nfat = struct.unpack_from(">I", data, 4)[0]
+            if nfat == 0:
+                ffi_error(f"FFI library '{lib_name}' has empty universal Mach-O")
+            entry_sz = 20 if be_magic == 0xCAFEBABE else 32
+            if 8 + nfat * entry_sz > len(data):
+                ffi_error(f"FFI library '{lib_name}' has truncated universal Mach-O")
+            common: Set[str] | None = None
+            for i in range(nfat):
+                eoff = 8 + i * entry_sz
+                if be_magic == 0xCAFEBABE:
+                    _, _, sl_off, sl_sz, _ = struct.unpack_from(">IIIII", data, eoff)
+                else:
+                    _, _, sl_off, sl_sz, _, _ = struct.unpack_from(">IIQQII", data, eoff)
+                if sl_off + sl_sz > len(data):
+                    ffi_error(f"FFI library '{lib_name}' has truncated universal slice")
+                sl_defs = audit_macho_bytes(
+                    data[sl_off : sl_off + sl_sz], lib_name, expected_set, allow_san
+                )
+                common = sl_defs if common is None else (common & sl_defs)
+            return common or set()
+    if len(data) >= 4 and struct.unpack_from("<I", data, 0)[0] == 0xFEEDFACF:
+        return audit_macho_object(data, lib_name, expected_set, allow_san)
+    ffi_error(f"FFI library '{lib_name}' has unsupported Mach-O object format")
+
+
+def audit_ffi_artifact(
+    path: pathlib.Path, expected_syms: List[str], lib_name: str, allow_san: bool = False
+) -> Set[str]:
+    expected_set = set(expected_syms)
     if sys.platform == "darwin":
-        audit_ffi_constructors_macho(path, lib_name)
-    else:
-        audit_ffi_constructors_elf(path, lib_name)
+        return audit_macho_bytes(path.read_bytes(), lib_name, expected_set, allow_san)
+    audit_ffi_constructors_elf(path, lib_name, allow_san)
     nm = shutil.which("nm")
     if not nm:
         ffi_error("FFI audit requires nm on PATH")
     res = subprocess.run([nm, "-P", "-g", str(path)], text=True, capture_output=True)
     if res.returncode != 0:
         ffi_error(f"FFI symbol audit failed for '{lib_name}': {res.stderr.strip()}")
-    expected_set = set(expected_syms)
     defined_text: Set[str] = set()
     for line in res.stdout.splitlines():
         s = line.strip()
@@ -752,8 +888,6 @@ def audit_ffi_artifact(path: pathlib.Path, expected_syms: List[str], lib_name: s
         sym, stype = parts[0], parts[1]
         if stype == "U":
             continue
-        if sys.platform == "darwin" and sym.startswith("_"):
-            sym = sym[1:]
         if sym.startswith(SANITIZER_SYM_PFX):
             continue
         if sym not in expected_set:
@@ -872,7 +1006,7 @@ def build_ffi_archive(
                     ffi_error(f"FFI header SHA-256 mismatch for '{hp.name}'")
             hdr_entries.append([str(hp), got])
             hdr_parts.append(f"{hp}:{got}".encode())
-        defined_text = audit_ffi_artifact(o_tmp, sym_list, name)
+        defined_text = audit_ffi_artifact(o_tmp, sym_list, name, allow_san=sanitize)
         ares = subprocess.run(
             ["ar", "rcs", str(a_tmp), str(o_tmp)], text=True, capture_output=True
         )
