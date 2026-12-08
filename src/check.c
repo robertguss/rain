@@ -360,7 +360,7 @@ const char *expr_root_var(const Expr *expr) {
     return NULL;
 }
 
-static bool is_foreign_linear(const Program *prog, const StructDef *sd) {
+bool is_foreign_linear(const Program *prog, const StructDef *sd) {
     if (sd == NULL || sd->kind != SK_LINEAR) {
         return false;
     }
@@ -495,6 +495,55 @@ static TypeRef *check_expr_var(Checker *ck, Expr *e, Env *env, uint32_t effs,
     return bind->type_ref;
 }
 
+static TypeRef *check_struct_field_access(Checker *ck, const Expr *e, const TypeRef *base_ty,
+                                          bool is_wv, ParamMode expect_mode) {
+    const StructDef *sd = find_struct_def(ck->prog, is_wv ? base_ty->arg0->name : base_ty->name);
+    if (sd == NULL) {
+        diag_add(ck->dl, "R305", e->line, e->col, "field access on non-struct type",
+                 "access fields only on structs or WireView(T, r)");
+        return &TY_UNIT;
+    }
+    if (!is_wv && is_foreign_linear(ck->prog, sd)) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "cannot read field '%s' of foreign linear struct '%s'",
+                 e->u.field.field_name, sd->name);
+        diag_add(ck->dl, "R403", e->line, e->col, msg,
+                 "call the defining module's public functions instead");
+        return &TY_UNIT;
+    }
+    for (uint32_t index = 0u; index < sd->field_count; index++) {
+        if (strcmp(sd->fields[index].name, e->u.field.field_name) != 0) { continue; }
+        TypeRef *fty = sd->fields[index].type_ref;
+        if (is_storage_width_type(fty)) {
+            return is_float_storage_width(storage_width_by_name(fty->name))
+                       ? &TY_FLOAT64 : &TY_INT;
+        }
+        if (is_wv) { return type_make(ck->arena, "WireView", fty, base_ty->arg1); }
+        TypeRef *res = fty;
+        if (sd->region_param_count > 0u) {
+            RegionMap rmap;
+            rmap.count = 0u;
+            for (uint32_t k = 0u; k < sd->region_param_count; k++) {
+                const TypeRef *ak = type_arg_at(base_ty, k);
+                if (ak != NULL) {
+                    (void)region_map_bind(&rmap, sd->region_params[k], ak->name, NULL);
+                }
+            }
+            res = type_subst_region(ck->arena, fty, &rmap, 0u);
+        }
+        if (expect_mode == MODE_TAKE && type_is_linear(ck->prog, res, 0u)) {
+            diag_add(ck->dl, "R202", e->line, e->col,
+                     "cannot move linear field out of struct via '.' projection",
+                     "destructure struct with 'let Struct { ... } = val' to consume fields");
+        }
+        return res;
+    }
+    char msg[160];
+    snprintf(msg, sizeof(msg), "struct '%s' has no field '%s'", sd->name, e->u.field.field_name);
+    diag_add(ck->dl, "R305", e->line, e->col, msg, "check field name spelling");
+    return &TY_UNIT;
+}
+
 static TypeRef *check_expr_field(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                                  uint32_t effs, ParamMode expect_mode) {
     if (e->u.field.base->kind == EX_TYPE_ARG &&
@@ -523,44 +572,7 @@ static TypeRef *check_expr_field(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty
         return &TY_INT;
     }
     bool is_wv = strcmp(base_ty->name, "WireView") == 0 && base_ty->arg0 != NULL;
-    const StructDef *sd = find_struct_def(ck->prog, is_wv ? base_ty->arg0->name : base_ty->name);
-    if (sd == NULL) {
-        diag_add(ck->dl, "R305", e->line, e->col, "field access on non-struct type",
-                 "access fields only on structs or WireView(T, r)");
-        return &TY_UNIT;
-    }
-    for (uint32_t index = 0u; index < sd->field_count; index++) {
-        if (strcmp(sd->fields[index].name, e->u.field.field_name) == 0) {
-            TypeRef *fty = sd->fields[index].type_ref;
-            if (is_storage_width_type(fty)) {
-                return is_float_storage_width(storage_width_by_name(fty->name))
-                           ? &TY_FLOAT64 : &TY_INT;
-            }
-            if (is_wv) { return type_make(ck->arena, "WireView", fty, base_ty->arg1); }
-            TypeRef *res = fty;
-            if (sd->region_param_count > 0u) {
-                RegionMap rmap;
-                rmap.count = 0u;
-                for (uint32_t k = 0u; k < sd->region_param_count; k++) {
-                    const TypeRef *ak = type_arg_at(base_ty, k);
-                    if (ak != NULL) {
-                        (void)region_map_bind(&rmap, sd->region_params[k], ak->name, NULL);
-                    }
-                }
-                res = type_subst_region(ck->arena, fty, &rmap, 0u);
-            }
-            if (expect_mode == MODE_TAKE && type_is_linear(ck->prog, res, 0u)) {
-                diag_add(ck->dl, "R202", e->line, e->col,
-                         "cannot move linear field out of struct via '.' projection",
-                         "destructure struct with 'let Struct { ... } = val' to consume fields");
-            }
-            return res;
-        }
-    }
-    char msg[160];
-    snprintf(msg, sizeof(msg), "struct '%s' has no field '%s'", sd->name, e->u.field.field_name);
-    diag_add(ck->dl, "R305", e->line, e->col, msg, "check field name spelling");
-    return &TY_UNIT;
+    return check_struct_field_access(ck, e, base_ty, is_wv, expect_mode);
 }
 
 static TypeRef *check_expr_subslice(Checker *ck, Expr *e, Env *env,
@@ -2042,6 +2054,17 @@ bool match_builtin_with_closer(const char *close_mod, const char *close_fn, cons
     return false;
 }
 
+bool is_blocking_io_closer(const char *close_fn) {
+    assert(close_fn != NULL);
+    return strcmp(close_fn, "tcp_close_listener") == 0 ||
+           strcmp(close_fn, "tcp_close_stream") == 0 ||
+           strcmp(close_fn, "udp_close") == 0 ||
+           strcmp(close_fn, "file_close") == 0 ||
+           strcmp(close_fn, "dir_close") == 0 ||
+           strcmp(close_fn, "unix_close_listener") == 0 ||
+           strcmp(close_fn, "unix_close_stream") == 0;
+}
+
 void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
                        const TypeRef *res_ty, uint32_t effs, uint32_t line, uint32_t col) {
     assert(ck != NULL);
@@ -2061,6 +2084,10 @@ void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
         diag_add(ck->dl, "R606", line, col,
                  "cannot use close fn with cown sync or blocking I/O inside 'when'",
                  "move resource management outside 'when'");
+    } else if (ck->isolate_depth > 0u && cfn->uses_scope) {
+        diag_add(ck->dl, "R608", line, col,
+                 "cannot use close fn launching scope/spawn inside 'isolate'",
+                 "move concurrency outside 'isolate'");
     }
 }
 
@@ -2087,13 +2114,7 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                                           : "close fn requires unhandled 'Net' effect",
                  "add required effect or wrap in 'handle ... with ...'");
     } else if (is_builtin_close && ck->when_depth > 0u &&
-               (strcmp(st->u.with_st.close_fn, "tcp_close_listener") == 0 ||
-                strcmp(st->u.with_st.close_fn, "tcp_close_stream") == 0 ||
-                strcmp(st->u.with_st.close_fn, "udp_close") == 0 ||
-                strcmp(st->u.with_st.close_fn, "file_close") == 0 ||
-                strcmp(st->u.with_st.close_fn, "dir_close") == 0 ||
-                strcmp(st->u.with_st.close_fn, "unix_close_listener") == 0 ||
-                strcmp(st->u.with_st.close_fn, "unix_close_stream") == 0)) {
+               is_blocking_io_closer(st->u.with_st.close_fn)) {
         diag_add(ck->dl, "R606", st->line, st->col, "cannot close I/O handle inside 'when'",
                  "manage socket/file handles outside 'when' blocks");
     } else if (!is_builtin_close) {
@@ -2108,14 +2129,16 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         strncpy(b.owner_region_param, frozen_reg, RAIN_IDENT_LEN_MAX - 1u);
     }
     env_push(ck, ienv, b, st->line);
-    if (ck->managed_depth >= RAIN_MANAGED_COUNT_MAX) {
+    bool bumped = ck->managed_depth < RAIN_MANAGED_COUNT_MAX;
+    if (!bumped) {
         diag_add(ck->dl, "R003", st->line, st->col,
                  "too many nested with/defer/handle scopes", "split function into smaller helpers");
+    } else {
+        ck->managed_depth += 1u;
     }
-    ck->managed_depth += 1u;
     bool bret = check_block(ck, st->u.with_st.body, st->u.with_st.body_count,
                             ienv, ret_ty, effs, scope_depth + 1u);
-    ck->managed_depth -= 1u;
+    if (bumped) { ck->managed_depth -= 1u; }
     if (!bret && res_index + 1u <= ienv->count) {
         check_unconsumed_from(ck, ienv, res_index + 1u, st->line, "with block exit");
     }
@@ -2578,6 +2601,44 @@ static bool valid_effect_handler(uint32_t bit, const char *h) {
     return false;
 }
 
+static bool check_stmt_handle(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                              uint32_t effs, uint32_t scope_depth) {
+    uint32_t added = effect_bit_by_name(st->u.handle_st.effect);
+    if (added == EFF_PANIC) {
+        diag_add(ck->dl, "R501", st->line, st->col,
+                 "cannot discharge 'Panic' with a 'handle' block",
+                 "use 'isolate { ... }' to catch traps and panics");
+        added = 0u;
+    } else if (!valid_effect_handler(added, st->u.handle_st.handler)) {
+        diag_add(ck->dl, "R501", st->line, st->col,
+                 "unknown capability effect or invalid handler name in 'handle'",
+                 "use valid effect/handler pair (e.g. handle Net with Blocking/MockNet)");
+    } else if (added == EFF_FFI && ck->prog->is_lib_module) {
+        diag_add(ck->dl, "R502", st->line, st->col,
+                 "handle Ffi with AuditedFfi is only permitted in the entry module",
+                 "expose 'with Ffi' on public functions so callers opt in explicitly");
+    }
+    Env *henv = env_clone(ck, env);
+    bool bumped = ck->managed_depth < RAIN_MANAGED_COUNT_MAX;
+    if (!bumped) {
+        diag_add(ck->dl, "R003", st->line, st->col,
+                 "too many nested with/defer/handle scopes", "split function into smaller helpers");
+    } else {
+        ck->managed_depth += 1u;
+    }
+    bool hret = check_block(ck, st->u.handle_st.body, st->u.handle_st.body_count,
+                            henv, ret_ty, effs | added, scope_depth + 1u);
+    if (bumped) { ck->managed_depth -= 1u; }
+    if (!hret) {
+        check_unconsumed_from(ck, henv, env->count, st->line, "handle block exit");
+    }
+    for (uint32_t k = 0u; k < env->count; k++) {
+        env->items[k] = henv->items[k];
+    }
+    intersect_cown_neqs(env, henv);
+    return hret;
+}
+
 static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                                uint32_t effs, uint32_t scope_depth) {
     if (st->kind == ST_IF) { return check_stmt_if(ck, st, env, ret_ty, effs, scope_depth); }
@@ -2615,34 +2676,7 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     if (st->kind == ST_BREAK || st->kind == ST_CONTINUE) {
         return check_stmt_break_continue(ck, st, env);
     }
-    uint32_t added = effect_bit_by_name(st->u.handle_st.effect);
-    if (added == EFF_PANIC) {
-        diag_add(ck->dl, "R501", st->line, st->col,
-                 "cannot discharge 'Panic' with a 'handle' block",
-                 "use 'isolate { ... }' to catch traps and panics");
-        added = 0u;
-    } else if (!valid_effect_handler(added, st->u.handle_st.handler)) {
-        diag_add(ck->dl, "R501", st->line, st->col,
-                 "unknown capability effect or invalid handler name in 'handle'",
-                 "use valid effect/handler pair (e.g. handle Net with Blocking/MockNet)");
-    }
-    Env *henv = env_clone(ck, env);
-    if (ck->managed_depth >= RAIN_MANAGED_COUNT_MAX) {
-        diag_add(ck->dl, "R003", st->line, st->col,
-                 "too many nested with/defer/handle scopes", "split function into smaller helpers");
-    }
-    ck->managed_depth += 1u;
-    bool hret = check_block(ck, st->u.handle_st.body, st->u.handle_st.body_count,
-                            henv, ret_ty, effs | added, scope_depth + 1u);
-    ck->managed_depth -= 1u;
-    if (!hret) {
-        check_unconsumed_from(ck, henv, env->count, st->line, "handle block exit");
-    }
-    for (uint32_t k = 0u; k < env->count; k++) {
-        env->items[k] = henv->items[k];
-    }
-    intersect_cown_neqs(env, henv);
-    return hret;
+    return check_stmt_handle(ck, st, env, ret_ty, effs, scope_depth);
 }
 
 static void check_stmt_let(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
@@ -2668,7 +2702,13 @@ static void check_stmt_let(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     if (st->u.let_st.is_mut) {
         check_no_fn_escape(ck, t, "mutable 'var' binding", st->line, st->col);
     }
-    if (annot != NULL && !type_assignable(t, annot)) {
+    bool cown_erase = annot != NULL && strcmp(t->name, "Cown") == 0 && t->arg1 != NULL &&
+                      strcmp(annot->name, "Cown") == 0 && annot->arg1 == NULL;
+    if (cown_erase) {
+        diag_add(ck->dl, "R101", st->line, st->col,
+                 "cannot erase scoped cown region via unregioned Cown annotation",
+                 "omit the ': Cown(...)' annotation to preserve the scoped cown lifetime");
+    } else if (annot != NULL && !type_assignable(t, annot)) {
         char want[96];
         char got[96];
         char msg[240];
@@ -2683,7 +2723,8 @@ static void check_stmt_let(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         strncpy(frozen_reg, t->arg1->name, RAIN_IDENT_LEN_MAX - 1u);
         t = type_make(ck->arena, "FrozenArena", t->arg0, NULL);
     }
-    if (annot != NULL && strcmp(annot->name, "FrozenArena") != 0 && type_assignable(t, annot)) {
+    if (!cown_erase && annot != NULL && strcmp(annot->name, "FrozenArena") != 0 &&
+        type_assignable(t, annot)) {
         t = annot;
     }
     st->u.let_st.inferred_type = t;
@@ -3637,6 +3678,22 @@ static void check_one_fn(Checker *ck, FnDef *fn) {
 static void check_post_sync_block(const Program *prog, DiagList *dl, Stmt *const *stmts,
                                   uint32_t count, bool in_when, bool in_iso);
 
+static void check_post_sync_fn(const Program *prog, DiagList *dl, const char *mod,
+                               const char *name, uint32_t line, uint32_t col,
+                               bool in_when, bool in_iso) {
+    const FnDef *cf = find_fn_def(prog, mod, name);
+    if (cf != NULL && in_when && cf->uses_cown_sync) {
+        diag_add(dl, "R606", line, col,
+                 "call inside when transitively uses cown sync via Map/Set key impl",
+                 "move call or Map/Set operation outside when block");
+    }
+    if (cf != NULL && in_iso && cf->uses_scope) {
+        diag_add(dl, "R608", line, col,
+                 "call inside isolate transitively launches scope via Map/Set key impl",
+                 "move call or Map/Set operation outside isolate block");
+    }
+}
+
 static void check_post_sync_expr(const Program *prog, DiagList *dl, const Expr *e,
                                  bool in_when, bool in_iso) {
     if (e == NULL) { return; }
@@ -3674,21 +3731,51 @@ static void check_post_sync_expr(const Program *prog, DiagList *dl, const Expr *
     } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
         check_post_sync_block(prog, dl, e->u.closure->body,
                               e->u.closure->body_count, in_when, in_iso);
+    } else if (e->kind == EX_FN_REF) {
+        check_post_sync_fn(prog, dl, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name,
+                           e->line, e->col, in_when, in_iso);
     } else if (e->kind == EX_CALL) {
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             check_post_sync_expr(prog, dl, e->u.call.args[i].expr, in_when, in_iso);
         }
-        const FnDef *cf = find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
-        if (cf != NULL && in_when && cf->uses_cown_sync) {
-            diag_add(dl, "R606", e->line, e->col,
-                     "call inside when transitively uses cown sync via Map/Set key impl",
-                     "move call or Map/Set operation outside when block");
+        check_post_sync_fn(prog, dl, e->u.call.callee_mod, e->u.call.callee,
+                           e->line, e->col, in_when, in_iso);
+    }
+}
+
+static void check_post_sync_stmt_extra(const Program *prog, DiagList *dl, const Stmt *st,
+                                       bool in_when, bool in_iso) {
+    if (st->kind == ST_WITH) {
+        check_post_sync_expr(prog, dl, st->u.with_st.init, in_when, in_iso);
+        check_post_sync_fn(prog, dl, st->u.with_st.close_mod, st->u.with_st.close_fn,
+                           st->line, st->col, in_when, in_iso);
+        check_post_sync_block(prog, dl, st->u.with_st.body, st->u.with_st.body_count,
+                              in_when, in_iso);
+    } else if (st->kind == ST_WITH_COWN) {
+        check_post_sync_expr(prog, dl, st->u.with_cown_st.init, in_when, in_iso);
+        if (st->u.with_cown_st.has_close) {
+            check_post_sync_fn(prog, dl, st->u.with_cown_st.close_mod,
+                               st->u.with_cown_st.close_fn, st->line, st->col, in_when, in_iso);
         }
-        if (cf != NULL && in_iso && cf->uses_scope) {
-            diag_add(dl, "R608", e->line, e->col,
-                     "call inside isolate transitively launches scope via Map/Set key impl",
-                     "move call or Map/Set operation outside isolate block");
+        check_post_sync_block(prog, dl, st->u.with_cown_st.body, st->u.with_cown_st.body_count,
+                              in_when, in_iso);
+    } else if (st->kind == ST_DEFER) {
+        check_post_sync_fn(prog, dl, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
+                           st->line, st->col, in_when, in_iso);
+    } else if (st->kind == ST_WHEN) {
+        for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+            check_post_sync_block(prog, dl, st->u.when_st.arms[a].body,
+                                  st->u.when_st.arms[a].body_count, true, in_iso);
         }
+    } else if (st->kind == ST_SCOPE) {
+        check_post_sync_block(prog, dl, st->u.scope_st.body, st->u.scope_st.body_count,
+                              in_when, in_iso);
+    } else if (st->kind == ST_SPAWN) {
+        check_post_sync_block(prog, dl, st->u.spawn_st->body, st->u.spawn_st->body_count,
+                              in_when, in_iso);
+    } else if (st->kind == ST_HANDLE) {
+        check_post_sync_block(prog, dl, st->u.handle_st.body, st->u.handle_st.body_count,
+                              in_when, in_iso);
     }
 }
 
@@ -3736,28 +3823,8 @@ static void check_post_sync_block(const Program *prog, DiagList *dl, Stmt *const
                 check_post_sync_block(prog, dl, st->u.match_st.arms[a].body,
                                       st->u.match_st.arms[a].body_count, in_when, in_iso);
             }
-        } else if (st->kind == ST_WITH) {
-            check_post_sync_expr(prog, dl, st->u.with_st.init, in_when, in_iso);
-            check_post_sync_block(prog, dl, st->u.with_st.body, st->u.with_st.body_count,
-                                  in_when, in_iso);
-        } else if (st->kind == ST_WITH_COWN) {
-            check_post_sync_expr(prog, dl, st->u.with_cown_st.init, in_when, in_iso);
-            check_post_sync_block(prog, dl, st->u.with_cown_st.body, st->u.with_cown_st.body_count,
-                                  in_when, in_iso);
-        } else if (st->kind == ST_WHEN) {
-            for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
-                check_post_sync_block(prog, dl, st->u.when_st.arms[a].body,
-                                      st->u.when_st.arms[a].body_count, true, in_iso);
-            }
-        } else if (st->kind == ST_SCOPE) {
-            check_post_sync_block(prog, dl, st->u.scope_st.body, st->u.scope_st.body_count,
-                                  in_when, in_iso);
-        } else if (st->kind == ST_SPAWN) {
-            check_post_sync_block(prog, dl, st->u.spawn_st->body, st->u.spawn_st->body_count,
-                                  in_when, in_iso);
-        } else if (st->kind == ST_HANDLE) {
-            check_post_sync_block(prog, dl, st->u.handle_st.body, st->u.handle_st.body_count,
-                                  in_when, in_iso);
+        } else {
+            check_post_sync_stmt_extra(prog, dl, st, in_when, in_iso);
         }
     }
 }

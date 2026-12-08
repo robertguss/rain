@@ -193,7 +193,7 @@ static TypeRef *parse_type_mode(Parser *p, bool allow_fn_eff) {
             TypeRef *sub = parse_type_mode(p, true);
             type_set_arg(ty, ac, sub);
             ac += 1u;
-        } while (match_tok(p, TK_COMMA));
+        } while (match_tok(p, TK_COMMA) && !p->failed);
         (void)expect_tok(p, TK_RPAREN, "')'");
     }
     leave_depth(p);

@@ -251,6 +251,46 @@ static TypeRef *check_lvalue_arena_index(Checker *ck, Expr *lhs, TypeRef *bt,
     return bt->arg0;
 }
 
+static TypeRef *check_lvalue_field(Checker *ck, Expr *lhs, const TypeRef *bt) {
+    if (strcmp(bt->name, "WireView") == 0) {
+        diag_add(ck->dl, "R104", lhs->line, lhs->col,
+                 "cannot mutate field through read-only WireView",
+                 "decode to a wire struct value or write to a ByteBuf");
+        lhs->resolved_type = &TY_UNIT;
+        return &TY_UNIT;
+    }
+    const StructDef *sd = find_struct_def(ck->prog, bt->name);
+    if (sd == NULL) {
+        diag_add(ck->dl, "R305", lhs->line, lhs->col, "field assignment on non-struct",
+                 "assign fields only on struct variables");
+        lhs->resolved_type = &TY_UNIT;
+        return &TY_UNIT;
+    }
+    if (is_foreign_linear(ck->prog, sd)) {
+        diag_add(ck->dl, "R403", lhs->line, lhs->col,
+                 "cannot mutate field of foreign linear struct",
+                 "call the defining module's public functions instead");
+        lhs->resolved_type = &TY_UNIT;
+        return &TY_UNIT;
+    }
+    for (uint32_t i = 0u; i < sd->field_count; i++) {
+        if (strcmp(sd->fields[i].name, lhs->u.field.field_name) == 0) {
+            TypeRef *ft = sd->fields[i].type_ref;
+            if (is_storage_width_type(ft)) {
+                lhs->resolved_type = is_float_storage_width(storage_width_by_name(ft->name))
+                                         ? &TY_FLOAT64 : &TY_INT;
+            } else {
+                lhs->resolved_type = ft;
+            }
+            return lhs->resolved_type;
+        }
+    }
+    diag_add(ck->dl, "R305", lhs->line, lhs->col, "unknown struct field in assignment",
+             "check field name spelling");
+    lhs->resolved_type = &TY_UNIT;
+    return &TY_UNIT;
+}
+
 static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
                                   TypeRef *ret_ty, uint32_t effs) {
     assert(ck != NULL);
@@ -262,36 +302,7 @@ static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
     }
     if (lhs->kind == EX_FIELD) {
         TypeRef *bt = check_lvalue_type(ck, lhs->u.field.base, env, ret_ty, effs);
-        if (strcmp(bt->name, "WireView") == 0) {
-            diag_add(ck->dl, "R104", lhs->line, lhs->col,
-                     "cannot mutate field through read-only WireView",
-                     "decode to a wire struct value or write to a ByteBuf");
-            lhs->resolved_type = &TY_UNIT;
-            return &TY_UNIT;
-        }
-        const StructDef *sd = find_struct_def(ck->prog, bt->name);
-        if (sd == NULL) {
-            diag_add(ck->dl, "R305", lhs->line, lhs->col, "field assignment on non-struct",
-                     "assign fields only on struct variables");
-            lhs->resolved_type = &TY_UNIT;
-            return &TY_UNIT;
-        }
-        for (uint32_t i = 0u; i < sd->field_count; i++) {
-            if (strcmp(sd->fields[i].name, lhs->u.field.field_name) == 0) {
-                TypeRef *ft = sd->fields[i].type_ref;
-                if (is_storage_width_type(ft)) {
-                    lhs->resolved_type = is_float_storage_width(storage_width_by_name(ft->name))
-                                             ? &TY_FLOAT64 : &TY_INT;
-                } else {
-                    lhs->resolved_type = ft;
-                }
-                return lhs->resolved_type;
-            }
-        }
-        diag_add(ck->dl, "R305", lhs->line, lhs->col, "unknown struct field in assignment",
-                 "check field name spelling");
-        lhs->resolved_type = &TY_UNIT;
-        return &TY_UNIT;
+        return check_lvalue_field(ck, lhs, bt);
     }
     if (lhs->kind == EX_INDEX) {
         TypeRef *bt = check_lvalue_type(ck, lhs->u.index_expr.base, env, ret_ty, effs);
@@ -482,10 +493,7 @@ void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t s
                                           : "defer close fn requires 'Net' effect",
                  "add required effect or wrap in 'handle ... with ...'");
     } else if (is_builtin && ck->when_depth > 0u &&
-               (strcmp(st->u.defer_st.close_fn, "tcp_close_listener") == 0 ||
-                strcmp(st->u.defer_st.close_fn, "tcp_close_stream") == 0 ||
-                strcmp(st->u.defer_st.close_fn, "udp_close") == 0 ||
-                strcmp(st->u.defer_st.close_fn, "file_close") == 0)) {
+               is_blocking_io_closer(st->u.defer_st.close_fn)) {
         diag_add(ck->dl, "R606", st->line, st->col, "cannot defer I/O close inside 'when'",
                  "manage socket/file handles outside 'when' blocks");
     } else if (!is_builtin) {
@@ -712,11 +720,7 @@ static void check_cown_closer(Checker *ck, const Stmt *st, const TypeRef *pt, ui
         return;
     }
     if (builtin_ok) {
-        if (ck->when_depth > 0u &&
-            (strcmp(st->u.with_cown_st.close_fn, "tcp_close_listener") == 0 ||
-             strcmp(st->u.with_cown_st.close_fn, "tcp_close_stream") == 0 ||
-             strcmp(st->u.with_cown_st.close_fn, "udp_close") == 0 ||
-             strcmp(st->u.with_cown_st.close_fn, "file_close") == 0)) {
+        if (ck->when_depth > 0u && is_blocking_io_closer(st->u.with_cown_st.close_fn)) {
             diag_add(ck->dl, "R606", st->line, st->col,
                      "cannot close I/O handle in with cown inside 'when'",
                      "manage socket/file handles outside 'when' blocks");
@@ -753,17 +757,23 @@ bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     st->u.with_cown_st.payload_type = pt;
     st->u.with_cown_st.cown_type = cty;
     Env *wenv = env_clone(ck, env);
+    uint32_t cidx = wenv->count;
     VarBind b = make_local_bind(ck->prog, wenv, st->u.with_cown_st.name, cty,
                                 false, true, scope_depth + 1u);
     env_push(ck, wenv, b, st->line);
-    if (ck->managed_depth >= RAIN_MANAGED_COUNT_MAX) {
+    if (cidx < wenv->count) {
+        mark_loan(&wenv->items[cidx].loans, cidx, false);
+    }
+    bool bumped = ck->managed_depth < RAIN_MANAGED_COUNT_MAX;
+    if (!bumped) {
         diag_add(ck->dl, "R003", st->line, st->col,
                  "too many active with/defer/handle cleanups", "split into smaller functions");
+    } else {
+        ck->managed_depth += 1u;
     }
-    ck->managed_depth += 1u;
     bool bret = check_block(ck, st->u.with_cown_st.body, st->u.with_cown_st.body_count,
                             wenv, ret_ty, effs, scope_depth + 1u);
-    ck->managed_depth -= 1u;
+    if (bumped) { ck->managed_depth -= 1u; }
     if (!bret) {
         check_unconsumed_from(ck, wenv, env->count, st->line, "with cown exit");
     }

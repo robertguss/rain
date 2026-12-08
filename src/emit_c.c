@@ -36,6 +36,7 @@ typedef struct {
 
 typedef struct {
     const Program *prog;
+    DiagList *dl;
     FILE *out;
     uint32_t tmp_id;
     const FnDef *cur_fn;
@@ -132,12 +133,30 @@ static uint32_t find_or_add_tramp(Emitter *em, bool is_cown, const char *ctype,
             return i;
         }
     }
-    assert(em->tramp_count < RAIN_TRAMP_MAX);
+    if (em->tramp_count >= RAIN_TRAMP_MAX) {
+        if (em->dl != NULL && em->dl->count == 0u) {
+            diag_add(em->dl, "R003", 1u, 1u, "too many distinct cleanup trampolines in module",
+                     "reduce distinct managed resource closer types");
+        }
+        return 0u;
+    }
     uint32_t id = em->tramp_count++;
     em->tramps[id].is_cown = is_cown;
     strncpy(em->tramps[id].ctype, ctype, sizeof(em->tramps[id].ctype) - 1u);
     strncpy(em->tramps[id].closer, closer, sizeof(em->tramps[id].closer) - 1u);
     return id;
+}
+
+static uint32_t claim_managed_slot(Emitter *em, uint32_t line) {
+    if (em->managed_count >= RAIN_MANAGED_COUNT_MAX) {
+        if (em->dl != NULL && em->dl->count == 0u) {
+            diag_add(em->dl, "R003", line, 1u,
+                     "too many active managed cleanups/drops in function",
+                     "split function into smaller helpers");
+        }
+        return RAIN_MANAGED_COUNT_MAX;
+    }
+    return em->managed_count++;
 }
 
 static void emit_managed_one(FILE *o, const Emitter *em, uint32_t idx) {
@@ -162,13 +181,13 @@ static void emit_managed_one(FILE *o, const Emitter *em, uint32_t idx) {
 
 static uint32_t push_drop_managed(Emitter *em, const char *cvar, const TypeRef *ty) {
     if (!type_needs_drop(em->prog, ty, 0u)) { return 0u; }
-    assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
+    uint32_t idx = claim_managed_slot(em, 1u);
+    if (idx >= RAIN_MANAGED_COUNT_MAX) { return em->managed_count; }
     char mn[128];
     c_mangle_name(ty, mn);
     uint32_t cm = ++em->tmp_id;
     fprintf(em->out, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_drop_%s, &%s);\n",
             cm, mn, cvar);
-    uint32_t idx = em->managed_count++;
     snprintf(em->managed_vars[idx], sizeof(em->managed_vars[idx]), "%s", cvar);
     snprintf(em->managed_closers[idx], sizeof(em->managed_closers[idx]), "rain_drop_%s", mn);
     em->managed_kind[idx] = MG_DROP;
@@ -1563,8 +1582,8 @@ static void emit_stmt_spawn(Emitter *em, const SpawnBlock *sb) {
 static void emit_stmt_scope(Emitter *em, const Stmt *st) {
     uint32_t sid = ++em->tmp_id;
     uint32_t previous = em->scope_id;
-    uint32_t base = em->managed_count;
-    assert(base < RAIN_MANAGED_COUNT_MAX);
+    uint32_t base = claim_managed_slot(em, st->line);
+    if (base >= RAIN_MANAGED_COUNT_MAX) { return; }
     fprintf(em->out, "    {\n    Rain_Scope rk_scope_%u = { .fibers = "
                      "rain_fiber_active() || g_rain_caps.net_h == RAIN_CAP_EVENT };\n", sid);
     fprintf(em->out, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_scope_join, "
@@ -1574,7 +1593,6 @@ static void emit_stmt_scope(Emitter *em, const Stmt *st) {
     em->managed_cu_mark[base] = sid;
     snprintf(em->managed_closers[base], sizeof(em->managed_closers[base]), "rain_scope_join");
     snprintf(em->managed_vars[base], sizeof(em->managed_vars[base]), "&rk_scope_%u", sid);
-    em->managed_count++;
     em->scope_id = sid;
     emit_block(em, st->u.scope_st.body, st->u.scope_st.body_count);
     if (block_ended_jump(st->u.scope_st.body, st->u.scope_st.body_count)) {
@@ -1619,14 +1637,14 @@ static void emit_stmt_handle(Emitter *em, const Stmt *st) {
         if (strcmp(hnd, "OsSignal") == 0) { tag = "RAIN_CAP_OS"; }
     }
     if (field != NULL) {
-        assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
+        uint32_t idx = claim_managed_slot(em, st->line);
+        if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
         uint32_t hid = ++em->tmp_id;
         fprintf(o, "    {\n    Rain_CapCtx _prev_caps_%u = g_rain_caps;\n", hid);
         fprintf(o, "    uint32_t rk_cleanup_mark_%u = "
                    "rain_cleanup_push(rain_cu_cap, &_prev_caps_%u);\n",
                 hid, hid);
         fprintf(o, "    g_rain_caps.%s = %s;\n", field, tag);
-        uint32_t idx = em->managed_count++;
         em->managed_kind[idx] = MG_CAP;
         em->managed_cap_id[idx] = hid;
         em->managed_cu_mark[idx] = hid;
@@ -1898,7 +1916,6 @@ static void emit_stmt_match(Emitter *em, const Stmt *st) {
 
 static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
-    assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
     char iv[RAIN_IDENT_LEN_MAX];
     char m[128];
     char cell_name[RAIN_IDENT_LEN_MAX];
@@ -1908,6 +1925,8 @@ static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
     uint32_t tmark = em->managed_count;
     emit_expr(em, st->u.with_cown_st.init, iv);
     pop_managed_to(em, tmark);
+    uint32_t idx = claim_managed_slot(em, st->line);
+    if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
     c_mangle_name(st->u.with_cown_st.payload_type, m);
     bind_local(em, st->u.with_cown_st.name, false, vn);
     snprintf(cell_name, sizeof(cell_name), "_cc_%u", cid);
@@ -1928,7 +1947,6 @@ static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
     uint32_t cm = ++em->tmp_id;
     fprintf(o, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
             cm, tid, cell_name);
-    uint32_t idx = em->managed_count++;
     strncpy(em->managed_vars[idx], cell_name, sizeof(em->managed_vars[idx]) - 1u);
     strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
     em->managed_kind[idx] = MG_COWN;
@@ -1941,7 +1959,6 @@ static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
 
 static void emit_stmt_with(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
-    assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
     char iv[RAIN_IDENT_LEN_MAX];
     char ct[128];
     char closer[160];
@@ -1949,6 +1966,8 @@ static void emit_stmt_with(Emitter *em, const Stmt *st) {
     uint32_t tmark = em->managed_count;
     emit_expr(em, st->u.with_st.init, iv);
     pop_managed_to(em, tmark);
+    uint32_t idx = claim_managed_slot(em, st->line);
+    if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
     c_type_name(st->u.with_st.inferred_type, ct);
     bind_local(em, st->u.with_st.name, false, vn);
     resolve_closer_sym(em->prog, st->u.with_st.close_mod, st->u.with_st.close_fn,
@@ -1958,7 +1977,6 @@ static void emit_stmt_with(Emitter *em, const Stmt *st) {
     fprintf(o, "    {\n    %s %s = %s;\n", ct, vn, iv);
     fprintf(o, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
             cm, tid, vn);
-    uint32_t idx = em->managed_count++;
     strncpy(em->managed_vars[idx], vn, sizeof(em->managed_vars[idx]) - 1u);
     strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
     em->managed_kind[idx] = MG_VAL;
@@ -2071,7 +2089,8 @@ static void emit_stmt_while(Emitter *em, const Stmt *st) {
 static void emit_stmt_jump_or_branch(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
     if (st->kind == ST_DEFER) {
-        assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
+        uint32_t idx = claim_managed_slot(em, st->line);
+        if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
         char closer[160];
         char dct[128];
         resolve_closer_sym(em->prog, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
@@ -2082,7 +2101,6 @@ static void emit_stmt_jump_or_branch(Emitter *em, const Stmt *st) {
         uint32_t cm = ++em->tmp_id;
         fprintf(o, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
                 cm, tid, vn);
-        uint32_t idx = em->managed_count++;
         strncpy(em->managed_vars[idx], vn, sizeof(em->managed_vars[idx]) - 1u);
         strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
         em->managed_kind[idx] = MG_VAL;
@@ -3161,6 +3179,7 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
     Emitter em;
     memset(&em, 0, sizeof(em));
     em.prog = prog;
+    em.dl = dl;
     em.out = o;
     em.src_path = src_path;
     em.emit_lines = emit_lines;
@@ -3192,5 +3211,5 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
         }
     }
     fclose(o);
-    return true;
+    return dl->count == 0u;
 }

@@ -62,11 +62,33 @@ static void z_escape(const char *s, char *out, size_t cap) {
     out[w] = '\0';
 }
 
+static bool is_runtime_rain_type(const char *name) {
+    static const char *const exact[] = {
+        "Scope", "ScopeTask", "CapCtx", "WhenLockCtx", "CownHeader",
+        "CleanupEntry", "CleanupFn", "IsolateFrame", "Unwind", "Worker",
+        "SignalChannel", "MockEntry", "MockStore", "MockOpen", "Fiber",
+        "FiberContext", "FiberRegs", "FiberStack", "FiberLocals", "FiberSlot",
+        "FiberQueue", "FdWait", "SignalFrame"
+    };
+    static const char *const pfx[] = {
+        "SpawnEnv_", "CownCell_", "List_", "Map_", "MapSlot_", "Set_", "SetSlot_",
+        "Arena_", "FrozenArena_", "Pool_", "PoolHandle_", "Handle_", "Cown_", "Fn_"
+    };
+    for (size_t i = 0u; i < sizeof(exact) / sizeof(exact[0]); i++) {
+        if (strcmp(name, exact[i]) == 0) { return true; }
+    }
+    for (size_t i = 0u; i < sizeof(pfx) / sizeof(pfx[0]); i++) {
+        if (strncmp(name, pfx[i], strlen(pfx[i])) == 0) { return true; }
+    }
+    return false;
+}
+
 void c_sym_ident(const char *name, const char *std_pfx, const char *gen_pfx,
                  char *buf, size_t cap) {
     assert(name != NULL);
     assert(buf != NULL);
-    if (strchr(name, '$') == NULL && strchr(name, 'Z') == NULL) {
+    bool rt_clash = strcmp(std_pfx, "Rain_") == 0 && is_runtime_rain_type(name);
+    if (!rt_clash && strchr(name, '$') == NULL && strchr(name, 'Z') == NULL) {
         snprintf(buf, cap, "%s%s", std_pfx, name);
         return;
     }
@@ -109,7 +131,7 @@ static bool is_c_reserved_word(const char *s) {
 void c_safe_ident(const char *name, char buf[96]) {
     assert(name != NULL);
     assert(buf != NULL);
-    if (strncmp(name, "rk_", 3u) == 0 || is_c_reserved_word(name)) {
+    if (name[0] == '_' || strncmp(name, "rk_", 3u) == 0 || is_c_reserved_word(name)) {
         snprintf(buf, 96, "rk_%s", name);
     } else {
         snprintf(buf, 96, "%s", name);
@@ -2155,6 +2177,21 @@ static void emit_iface_derive_prefix(FILE *o, const char derives[][RAIN_IDENT_LE
     fprintf(o, ") ");
 }
 
+static void emit_iface_str_lit(FILE *o, const char *bytes, uint32_t length) {
+    fputc('"', o);
+    for (uint32_t i = 0u; i < length; i++) {
+        unsigned char c = (unsigned char)bytes[i];
+        if (c == '\\') { fputs("\\\\", o); }
+        else if (c == '"') { fputs("\\\"", o); }
+        else if (c == '\n') { fputs("\\n", o); }
+        else if (c == '\r') { fputs("\\r", o); }
+        else if (c == '\t') { fputs("\\t", o); }
+        else if (c == '\0') { fputs("\\0", o); }
+        else { fputc((int)c, o); }
+    }
+    fputc('"', o);
+}
+
 static void emit_iface_enums_consts(FILE *o, const Program *prog, bool lines) {
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
         const EnumDef *ed = &prog->enums[i];
@@ -2207,15 +2244,17 @@ static void emit_iface_enums_consts(FILE *o, const Program *prog, bool lines) {
             fprintf(o, "pub const %s: Bool = %s\n", cd->name, cd->bool_val ? "true" : "false");
         } else if (strcmp(cd->type_ref->name, "Bytes") == 0 &&
                    cd->init != NULL && cd->init->kind == EX_STR) {
-            fprintf(o, "pub const %s: Bytes = \"%.*s\"\n", cd->name,
-                    (int)cd->init->u.str_lit.length, cd->init->u.str_lit.bytes);
+            fprintf(o, "pub const %s: Bytes = ", cd->name);
+            emit_iface_str_lit(o, cd->init->u.str_lit.bytes, cd->init->u.str_lit.length);
+            fputc('\n', o);
         } else if (strcmp(cd->type_ref->name, "Slice") == 0 &&
                    cd->init != NULL && cd->init->kind == EX_CALL &&
                    cd->init->u.call.arg_count == 1u &&
                    cd->init->u.call.args[0].expr->kind == EX_STR) {
             const Expr *se = cd->init->u.call.args[0].expr;
-            fprintf(o, "pub const %s: Slice(static) = str_slice(\"%.*s\")\n", cd->name,
-                    (int)se->u.str_lit.length, se->u.str_lit.bytes);
+            fprintf(o, "pub const %s: Slice(static) = str_slice(", cd->name);
+            emit_iface_str_lit(o, se->u.str_lit.bytes, se->u.str_lit.length);
+            fputs(")\n", o);
         }
     }
 }

@@ -178,6 +178,20 @@ static void load_ifaces(RainArena *arena, Program *prog, const CliArgs *cli, Dia
     }
 }
 
+static void print_ffi_symbols_json(const Program *prog) {
+    assert(prog != NULL);
+    fputc('[', stdout);
+    bool first = true;
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        const FnDef *fn = &prog->fns[i];
+        if (!fn->is_extern || (fn->effects & EFF_FFI) == 0u) { continue; }
+        if (!first) { fputc(',', stdout); }
+        first = false;
+        json_print_string(fn->name);
+    }
+    fputs("]\n", stdout);
+}
+
 static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *source,
                          size_t source_len, DiagList *dl) {
     assert(arena != NULL);
@@ -191,7 +205,12 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
     if (dl->count == 0u) {
         prog = parse_tokens(arena, tokens, token_count, dl);
     }
+    if (strcmp(cli->cmd, "ffi-symbols") == 0) {
+        if (dl->count == 0u && prog != NULL) { print_ffi_symbols_json(prog); }
+        return;
+    }
     if (dl->count == 0u && prog != NULL) {
+        prog->is_lib_module = (cli->emit_mode == EMIT_OBJ);
         load_ifaces(arena, prog, cli, dl);
     }
     if (strcmp(cli->cmd, "iface") == 0 && dl->count == 0u && prog != NULL) {

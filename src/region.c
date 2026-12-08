@@ -630,7 +630,9 @@ bool region_map_bind(RegionMap *rmap, const char *formal, const char *actual,
         }
         return false;
     }
-    assert(rmap->count < RAIN_REGION_PARAM_MAX);
+    if (rmap->count >= RAIN_REGION_PARAM_MAX) {
+        return false;
+    }
     strncpy(rmap->formal[rmap->count], formal, RAIN_IDENT_LEN_MAX - 1u);
     strncpy(rmap->actual[rmap->count], actual, RAIN_IDENT_LEN_MAX - 1u);
     rmap->count += 1u;
