@@ -10,6 +10,53 @@ from typing import Any, Dict, List, Optional, Tuple
 sys.dont_write_bytecode = True
 
 TEST_DECL_RE = re.compile(r'^\s*test\s+"', re.MULTILINE)
+VALID_FAULTS = {"net", "files", "clock", "oom", "sched", "crash", "all", "none"}
+
+
+def strip_rain_strings_and_comments(text: str) -> str:
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    in_chr = False
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            in_str = False
+            in_chr = False
+            out.append(c)
+            i += 1
+        elif in_str:
+            if c == "\\" and i + 1 < n:
+                i += 2
+            elif c == '"':
+                in_str = False
+                out.append('"')
+                i += 1
+            else:
+                i += 1
+        elif in_chr:
+            if c == "\\" and i + 1 < n:
+                i += 2
+            elif c == "'":
+                in_chr = False
+                i += 1
+            else:
+                i += 1
+        elif c == '"':
+            in_str = True
+            out.append('"')
+            i += 1
+        elif c == "'":
+            in_chr = True
+            i += 1
+        elif c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def parse_trace(stderr_text: str) -> Dict[str, Any]:
@@ -42,8 +89,16 @@ def run_sim_once(
             [str(bin_path)], text=True, capture_output=True, env=env, timeout=30
         )
     except subprocess.TimeoutExpired as exc:
-        out_s = exc.stdout if isinstance(exc.stdout, str) else ""
-        err_s = exc.stderr if isinstance(exc.stderr, str) else ""
+        out_s = (
+            exc.stdout.decode("utf-8", errors="replace")
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout if isinstance(exc.stdout, str) else "")
+        )
+        err_s = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr if isinstance(exc.stderr, str) else "")
+        )
         tr = parse_trace(err_s)
         tr["deadlock"] = True
         tr.setdefault("events", 0)
@@ -102,11 +157,12 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
         "sanitize": False,
         "as_json": False,
         "file": None,
+        "ffi_manifest": None,
     }
     i = 0
     while i < len(args):
         a = args[i]
-        if a in ("--seeds", "--seed", "--mask", "--faults", "--rate", "--jobs", "--mode"):
+        if a in ("--seeds", "--seed", "--mask", "--faults", "--rate", "--jobs", "--mode", "--ffi"):
             if i + 1 >= len(args):
                 raise ValueError(f"missing value for {a}")
             val = args[i + 1]
@@ -132,6 +188,8 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
                 if val not in ("auto", "test", "run", "bin"):
                     raise ValueError(f"invalid --mode '{val}' (use auto|test|run|bin)")
                 cfg["mode"] = val
+            elif a == "--ffi":
+                cfg["ffi_manifest"] = pathlib.Path(val)
             i += 2
         elif a == "--shrink":
             cfg["shrink"] = True
@@ -151,6 +209,12 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
         raise ValueError("--seeds must be >= 1")
     if cfg["rate"] < 0 or cfg["rate"] > 100:
         raise ValueError("--rate must be between 0 and 100")
+    raw_faults = [tok.strip() for tok in cfg["faults"].split(",") if tok.strip()]
+    if not raw_faults:
+        raise ValueError("--faults cannot be empty")
+    bad_faults = [tok for tok in raw_faults if tok not in VALID_FAULTS]
+    if bad_faults:
+        raise ValueError(f"unknown --faults token(s): {bad_faults} (valid: {sorted(VALID_FAULTS)})")
     return cfg
 
 
@@ -163,7 +227,7 @@ def extract_stderr_snippet(err_text: str) -> str:
 
 
 def main() -> int:
-    from rain import build_rain_target, cache_root, ensure_rainc, strip_line_comments
+    from rain import build_rain_target, cache_root, ensure_rainc
 
     try:
         cfg = parse_cli(sys.argv[1:])
@@ -174,13 +238,13 @@ def main() -> int:
         print(
             "usage: rain sim [--seeds N] [--seed HEX] [--mask HEX] [--faults LIST] "
             "[--rate PCT] [--jobs N] [--mode auto|test|run|bin] [--shrink] "
-            "[--sanitize] [--json] FILE",
+            "[--sanitize] [--json] [--ffi MANIFEST] FILE",
             file=sys.stderr,
         )
         return 2
     src_path = pathlib.Path(cfg["file"])
     if cfg["mode"] == "auto":
-        has_tests = bool(TEST_DECL_RE.search(strip_line_comments(src_path.read_text())))
+        has_tests = bool(TEST_DECL_RE.search(strip_rain_strings_and_comments(src_path.read_text())))
         entry_mode = "test" if has_tests else "bin"
     elif cfg["mode"] == "test":
         entry_mode = "test"
@@ -196,6 +260,7 @@ def main() -> int:
         entry_mode,
         release=False,
         sanitize=cfg["sanitize"],
+        ffi_manifest=cfg["ffi_manifest"],
         sim=True,
     )
 
@@ -275,7 +340,9 @@ def main() -> int:
                             "replay_cmd": (
                                 f"rain sim --seed {hex(s)} --mask {hex(min_mask)} "
                                 f"--faults {cfg['faults']} --rate {cfg['rate']} "
-                                f"--mode {cfg['mode']} {cfg['file']}"
+                                f"--mode {cfg['mode']}"
+                                + (f" --ffi {cfg['ffi_manifest']}" if cfg["ffi_manifest"] else "")
+                                + f" {cfg['file']}"
                             ),
                         }
             break

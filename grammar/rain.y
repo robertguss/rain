@@ -314,7 +314,8 @@ stmt
     | KW_DEFER UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | when_chain
     | KW_HANDLE UPPER_IDENT KW_WITH UPPER_IDENT block
-    | KW_SCOPE '{' spawn_list '}'
+    | KW_SCOPE '{' stmt stmt_list '}'
+    | KW_SPAWN '[' opt_capture_list ']' block
     | LOWER_IDENT '(' opt_call_args ')'
     | KW_TRY LOWER_IDENT '(' opt_call_args ')'
     | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
@@ -432,13 +433,9 @@ if_stmt
     | KW_IF cond_expr block KW_ELSE if_stmt
     ;
 
-spawn_list
-    : spawn_block
-    | spawn_list spawn_block
-    ;
-
-spawn_block
-    : KW_SPAWN '[' capture_list ']' block
+opt_capture_list
+    :
+    | capture_list
     ;
 
 capture_list
@@ -449,6 +446,7 @@ capture_list
 capture_item
     : LOWER_IDENT
     | KW_VAR LOWER_IDENT
+    | KW_TAKE LOWER_IDENT
     ;
 
 expr
@@ -490,9 +488,9 @@ non_upper_postfix
     | UPPER_IDENT '{' opt_field_init_list '}'
     | UPPER_IDENT '(' type_arg_list ')' '{' opt_field_init_list '}'
     | UPPER_IDENT '.' UPPER_IDENT
-    | UPPER_IDENT '.' UPPER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '.' UPPER_IDENT '(' opt_enum_args ')'
     | UPPER_IDENT '(' type_arg_list ')' '.' UPPER_IDENT
-    | UPPER_IDENT '(' type_arg_list ')' '.' UPPER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '(' type_arg_list ')' '.' UPPER_IDENT '(' opt_enum_args ')'
     | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
     | UPPER_IDENT '.' LOWER_IDENT
     | UPPER_IDENT '[' expr ']'
@@ -582,9 +580,9 @@ cond_postfix
 cond_non_upper_postfix
     : cond_primary
     | UPPER_IDENT '.' UPPER_IDENT
-    | UPPER_IDENT '.' UPPER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '.' UPPER_IDENT '(' opt_enum_args ')'
     | UPPER_IDENT '(' type_arg_list ')' '.' UPPER_IDENT
-    | UPPER_IDENT '(' type_arg_list ')' '.' UPPER_IDENT '(' opt_call_args ')'
+    | UPPER_IDENT '(' type_arg_list ')' '.' UPPER_IDENT '(' opt_enum_args ')'
     | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
     | UPPER_IDENT '.' LOWER_IDENT
     | UPPER_IDENT '[' expr ']'
@@ -612,6 +610,16 @@ cond_primary
 opt_call_args
     :
     | call_arg_list opt_comma
+    ;
+
+opt_enum_args
+    :
+    | enum_arg_list opt_comma
+    ;
+
+enum_arg_list
+    : expr
+    | enum_arg_list ',' expr
     ;
 
 call_arg_list

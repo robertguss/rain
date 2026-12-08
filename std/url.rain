@@ -1,0 +1,481 @@
+module Url
+
+const MAX_BUFFER: Int = 16777216
+
+pub value struct UrlView[r] {
+    scheme: Slice(r),
+    host: Slice(r),
+    port: Int,
+    path: Slice(r),
+    query: Slice(r),
+    fragment: Slice(r)
+}
+
+value struct Authority[r] {
+    host: Slice(r),
+    port: Int
+}
+
+fn at[r](s: Slice(r), i: Int) -> Int {
+    if i >= 0 and i < slice_len(s) {
+        return s[i]
+    }
+    return -1
+}
+
+fn part[r](s: Slice(r), lo: Int, hi: Int) -> Slice(r) {
+    if lo >= 0 and lo <= hi and hi <= slice_len(s) {
+        return s[lo .. hi]
+    }
+    return s[0 .. 0]
+}
+
+fn digit(c: Int) -> Bool {
+    return c >= 48 and c <= 57
+}
+
+fn alpha(c: Int) -> Bool {
+    let lower = c | 32
+    return lower >= 97 and lower <= 122
+}
+
+fn unreserved(c: Int) -> Bool {
+    return alpha(c) or digit(c) or c == 45 or c == 46 or c == 95 or c == 126
+}
+
+fn sub_delim(c: Int) -> Bool {
+    return c == 33 or c == 36 or c == 38 or (c >= 39 and c <= 44) or c == 59 or c == 61
+}
+
+fn hex_value(c: Int) -> Int {
+    if digit(c) {
+        return c -% 48
+    }
+    let lower = c | 32
+    if lower >= 97 and lower <= 102 {
+        return lower -% 87
+    }
+    return -1
+}
+
+fn hex_digit(n: Int) -> Int {
+    if n < 10 {
+        return 48 +% n
+    }
+    return 55 +% n
+}
+
+fn ipv4[r](s: Slice(r)) -> Bool {
+    var pos = 0
+    let end = slice_len(s)
+    for field in 0 .. 4 {
+        let begin = pos
+        var number = 0
+        while pos < end and digit(at(s, pos)) {
+            if pos -% begin >= 3 {
+                return false
+            }
+            number = (number *% 10) +% (at(s, pos) -% 48)
+            pos = pos +% 1
+        }
+        let width = pos -% begin
+        if width == 0 or number > 255 or (width > 1 and at(s, begin) == 48) {
+            return false
+        }
+        if field < 3 {
+            if at(s, pos) != 46 {
+                return false
+            }
+            pos = pos +% 1
+        }
+    }
+    return pos == end
+}
+
+fn ipv6[r](s: Slice(r)) -> Bool {
+    let end = slice_len(s)
+    if end < 2 or end > 45 {
+        return false
+    }
+    var pos = 0
+    var groups = 0
+    var compressed = false
+    if at(s, 0) == 58 {
+        if at(s, 1) != 58 {
+            return false
+        }
+        compressed = true
+        pos = 2
+    }
+    while pos < end {
+        let begin = pos
+        while pos < end and hex_value(at(s, pos)) >= 0 {
+            pos = pos +% 1
+        }
+        if at(s, pos) == 46 {
+            if not ipv4(part(s, begin, end)) {
+                return false
+            }
+            groups = groups +% 2
+            break
+        }
+        let width = pos -% begin
+        if width == 0 or width > 4 {
+            return false
+        }
+        groups = groups +% 1
+        if groups > 8 or pos == end {
+            break
+        }
+        if at(s, pos) != 58 {
+            return false
+        }
+        pos = pos +% 1
+        if at(s, pos) == 58 {
+            if compressed {
+                return false
+            }
+            compressed = true
+            pos = pos +% 1
+        } else if pos == end {
+            return false
+        }
+    }
+    if compressed {
+        return groups < 8
+    }
+    return groups == 8
+}
+
+fn numeric_label[r](s: Slice(r)) -> Bool {
+    if at(s, 0) == 48 and (at(s, 1) | 32) == 120 {
+        let n = slice_len(s)
+        if n <= 2 {
+            return false
+        }
+        for c in part(s, 2, n) {
+            if hex_value(c) < 0 {
+                return false
+            }
+        }
+        return true
+    }
+    for c in s {
+        if not digit(c) {
+            return false
+        }
+    }
+    return true
+}
+
+fn host_name[r](s: Slice(r)) -> Bool {
+    let size = slice_len(s)
+    if size == 0 or size > 254 {
+        return false
+    }
+    var width = 0
+    var previous = 0
+    var begin = 0
+    var numeric = true
+    for i, c in s {
+        if c == 46 {
+            if width == 0 or previous == 45 {
+                return false
+            }
+            numeric = numeric and numeric_label(part(s, begin, i))
+            begin = i +% 1
+            width = 0
+        } else {
+            if not (alpha(c) or digit(c) or (c == 45 and width != 0)) {
+                return false
+            }
+            width = width +% 1
+            if width > 63 {
+                return false
+            }
+        }
+        previous = c
+    }
+    if numeric and numeric_label(part(s, begin, size)) {
+        return ipv4(s)
+    }
+    return previous != 45 and (size <= 253 or previous == 46)
+}
+
+fn read_port[r](s: Slice(r), separator: Int) -> Result(Int, Int) {
+    let end = slice_len(s)
+    if separator == end {
+        return ok(0)
+    }
+    let begin = separator +% 1
+    if at(s, separator) != 58 or begin == end {
+        return err(1)
+    }
+    var port = 0
+    for c in part(s, begin, end) {
+        if not digit(c) {
+            return err(1)
+        }
+        port = (port *% 10) +% (c -% 48)
+        if port > 65535 {
+            return err(1)
+        }
+    }
+    if port == 0 {
+        return err(1)
+    }
+    return ok(port)
+}
+
+fn authority[r](s: Slice(r)) -> Result(Authority(r), Int) {
+    let end = slice_len(s)
+    if at(s, 0) == 91 {
+        let close_pos = try slice_find_byte(s, 1, 93)
+        let host = part(s, 1, close_pos)
+        if not ipv6(host) {
+            return err(1)
+        }
+        return ok(Authority { host: host, port: try read_port(s, close_pos +% 1) })
+    }
+    let separator = unwrap_or(slice_find_byte(s, 0, 58), end)
+    let host = part(s, 0, separator)
+    if not host_name(host) {
+        return err(1)
+    }
+    return ok(Authority { host: host, port: try read_port(s, separator) })
+}
+
+fn is_http_scheme[r](s: Slice(r)) -> Bool {
+    let n = slice_len(s)
+    if n != 4 and n != 5 {
+        return false
+    }
+    if (at(s, 0) | 32) != 104 or (at(s, 1) | 32) != 116 or (at(s, 2) | 32) != 116 or (at(s, 3) | 32) != 112 {
+        return false
+    }
+    return n == 4 or (at(s, 4) | 32) == 115
+}
+
+fn authority_end[r](s: Slice(r), start: Int) -> Int {
+    let n = slice_len(s)
+    for i in start .. n {
+        let c = at(s, i)
+        if c == 47 or c == 63 or c == 35 {
+            return i
+        }
+    }
+    return n
+}
+
+fn valid_part[r](s: Slice(r), question: Bool) -> Bool {
+    let n = slice_len(s)
+    var i = 0
+    while i < n {
+        let c = at(s, i)
+        if c == 37 {
+            if hex_value(at(s, i +% 1)) < 0 or hex_value(at(s, i +% 2)) < 0 {
+                return false
+            }
+            i = i +% 3
+            continue
+        }
+        if not (unreserved(c) or sub_delim(c) or c == 58 or c == 64 or c == 47 or (question and c == 63)) {
+            return false
+        }
+        i = i +% 1
+    }
+    return true
+}
+
+pub fn parse[r](raw: Slice(r)) -> Result(UrlView(r), Int) {
+    let n = slice_len(raw)
+    if n == 0 {
+        return err(1)
+    }
+    var start = 0
+    var scheme = part(raw, 0, 0)
+    var host = scheme
+    var port = 0
+    if at(raw, 0) != 47 {
+        let sep = try slice_find_byte(raw, 0, 58)
+        scheme = part(raw, 0, sep)
+        if not is_http_scheme(scheme) or at(raw, sep +% 1) != 47 or at(raw, sep +% 2) != 47 {
+            return err(1)
+        }
+        let auth_start = sep +% 3
+        start = authority_end(raw, auth_start)
+        let auth = try authority(part(raw, auth_start, start))
+        host = auth.host
+        port = auth.port
+    } else if at(raw, 1) == 47 {
+        return err(1)
+    }
+    let frag_pos = unwrap_or(slice_find_byte(raw, start, 35), n)
+    var query_pos = unwrap_or(slice_find_byte(raw, start, 63), frag_pos)
+    if query_pos > frag_pos {
+        query_pos = frag_pos
+    }
+    let path = part(raw, start, query_pos)
+    let query = part(raw, query_pos +% 1, frag_pos)
+    let fragment = part(raw, frag_pos +% 1, n)
+    if not valid_part(path, false) or not valid_part(query, true) or not valid_part(fragment, true) {
+        return err(1)
+    }
+    return ok(UrlView { scheme: scheme, host: host, port: port, path: path, query: query, fragment: fragment })
+}
+
+pub fn query_get[r, s](url: read UrlView(r), key: Slice(s)) -> Result(Slice(r), Int) {
+    let query = url.query
+    let n = slice_len(query)
+    var i = 0
+    while i < n {
+        let end = unwrap_or(slice_find_byte(query, i, 38), n)
+        let field = part(query, i, end)
+        let width = slice_len(field)
+        if width > 0 {
+            let equal = unwrap_or(slice_find_byte(field, 0, 61), width)
+            if slice_eq(part(field, 0, equal), key) {
+                if equal == width {
+                    return ok(part(field, width, width))
+                }
+                return ok(part(field, equal +% 1, width))
+            }
+        }
+        i = end +% 1
+    }
+    return err(1)
+}
+
+pub fn percent_encode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+    if slice_len(input) == 0 {
+        return ok(0)
+    }
+    var size = 0
+    for c in input {
+        if unreserved(c) {
+            size = size +% 1
+        } else {
+            size = size +% 3
+        }
+    }
+    if size > MAX_BUFFER -% buf_len(read out) {
+        return err(2)
+    }
+    with var staged = try buf_new(size) {
+        for c in input {
+            if unreserved(c) {
+                try buf_push_byte(inout staged, c)
+            } else {
+                try buf_push_byte(inout staged, 37)
+                try buf_push_byte(inout staged, hex_digit(c >> 4))
+                try buf_push_byte(inout staged, hex_digit(c & 15))
+            }
+        }
+        try buf_append_slice(inout out, try buf_slice(read staged, 0, size))
+        return ok(size)
+    } close buf_free(take staged)
+}
+
+fn decoded_len[r](input: Slice(r)) -> Result(Int, Int) {
+    let n = slice_len(input)
+    var i = 0
+    var size = 0
+    while i < n {
+        if at(input, i) == 37 {
+            if hex_value(at(input, i +% 1)) < 0 or hex_value(at(input, i +% 2)) < 0 {
+                return err(1)
+            }
+            i = i +% 2
+        }
+        i = i +% 1
+        size = size +% 1
+    }
+    return ok(size)
+}
+
+pub fn percent_decode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+    let size = try decoded_len(input)
+    if size == 0 {
+        return ok(0)
+    }
+    if size > MAX_BUFFER -% buf_len(read out) {
+        return err(2)
+    }
+    with var staged = try buf_new(size) {
+        let n = slice_len(input)
+        var i = 0
+        while i < n {
+            let c = at(input, i)
+            if c == 37 {
+                let high = hex_value(at(input, i +% 1))
+                let low = hex_value(at(input, i +% 2))
+                try buf_push_byte(inout staged, (high << 4) | low)
+                i = i +% 2
+            } else {
+                try buf_push_byte(inout staged, c)
+            }
+            i = i +% 1
+        }
+        try buf_append_slice(inout out, try buf_slice(read staged, 0, size))
+        return ok(size)
+    } close buf_free(take staged)
+}
+
+test "absolute URL and origin target borrow their components" {
+    let source = "HTTPS://[2001:db8::7]:8443/a%2Fb?x=one%20two&x=more&empty#frag"
+    let url = try parse(try bytes_slice(read source, 0, bytes_len(read source)))
+    expect(slice_eq(url.scheme, str_slice("HTTPS")))
+    expect(slice_eq(url.host, str_slice("2001:db8::7")))
+    expect_eq(url.port, 8443)
+    expect(slice_eq(url.path, str_slice("/a%2Fb")))
+    expect(slice_eq(url.fragment, str_slice("frag")))
+    expect(slice_eq(try query_get(read url, str_slice("x")), str_slice("one%20two")))
+    expect(slice_eq(try query_get(read url, str_slice("empty")), str_slice("")))
+    expect_eq(unwrap_err_or(query_get(read url, str_slice("missing")), 0), 1)
+    let target = try parse(str_slice("/?ready=1"))
+    expect_eq(slice_len(target.scheme), 0)
+    expect_eq(slice_len(target.host), 0)
+    expect_eq(target.port, 0)
+    expect(slice_eq(target.path, str_slice("/")))
+    expect(slice_eq(target.query, str_slice("ready=1")))
+}
+
+test "authority validation and URI delimiters" {
+    let v4 = try parse(str_slice("http://192.0.2.3"))
+    expect(slice_eq(v4.host, str_slice("192.0.2.3")))
+    expect_eq(slice_len(v4.path), 0)
+    let v6 = try parse(str_slice("http://[::ffff:192.0.2.1]/"))
+    expect(slice_eq(v6.host, str_slice("::ffff:192.0.2.1")))
+    let dns = try parse(str_slice("https://example.org.:443/?encoded=a%26b#frag?x"))
+    expect(slice_eq(dns.host, str_slice("example.org.")))
+    let explicit = try parse(str_slice("http://example.org:0000000080/"))
+    expect_eq(explicit.port, 80)
+    expect_eq(unwrap_err_or(parse(str_slice("https://alice@example.com/")), 0), 1)
+    expect_eq(unwrap_err_or(parse(str_slice("https://example.com:65536/")), 0), 1)
+    expect_eq(unwrap_err_or(parse(str_slice("https://example.com:/")), 0), 1)
+    expect_eq(unwrap_err_or(parse(str_slice("https://example.com:0/")), 0), 1)
+    expect_eq(unwrap_err_or(parse(str_slice("http://0177.0.0.1/")), 0), 1)
+    expect_eq(unwrap_err_or(parse(str_slice("http://0x7f000001/")), 0), 1)
+    expect_eq(unwrap_err_or(parse(str_slice("http://[2001::db8::1]/")), 0), 1)
+    expect_eq(unwrap_err_or(parse(str_slice("http://[::1%25lo]/")), 0), 1)
+    expect_eq(unwrap_err_or(parse(str_slice("http://[::1]extra/")), 0), 1)
+    expect_eq(unwrap_err_or(parse(str_slice("//example.com/")), 0), 1)
+    expect_eq(unwrap_err_or(parse(str_slice("/contains\\backslash")), 0), 1)
+    expect_eq(unwrap_err_or(parse(str_slice("/truncated%2")), 0), 1)
+    expect_eq(unwrap_err_or(parse(str_slice("/fragment#second#bad")), 0), 1)
+}
+
+test "percent encoding round trips binary without form semantics" {
+    with var out = try buf_new(1) {
+        expect_eq(try percent_encode(str_slice("a ~+?/%"), inout out), 17)
+        expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)), str_slice("a%20~%2B%3F%2F%25")))
+        buf_clear(inout out)
+        expect_eq(try percent_decode(str_slice("%FF%00%2b+"), inout out), 4)
+        expect_eq(try buf_byte_at(read out, 0), 255)
+        expect_eq(try buf_byte_at(read out, 1), 0)
+        expect_eq(try buf_byte_at(read out, 2), 43)
+        expect_eq(try buf_byte_at(read out, 3), 43)
+        expect_eq(unwrap_err_or(percent_decode(str_slice("prefix%g0"), inout out), 0), 1)
+        expect_eq(buf_len(read out), 4)
+    } close buf_free(take out)
+}

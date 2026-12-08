@@ -1,0 +1,262 @@
+module SignalTls
+
+import tls_kit.Tls
+
+const REQUEST: Bytes = "GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+const RESPONSE: Bytes = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\necho"
+
+value struct Progress {
+    served: Int,
+    released: Bool,
+    drained: Int
+}
+
+fn connect_local(port: Int) -> Result(TcpStream, Int) with Net {
+    for attempt in 0 .. 64 {
+        match tcp_connect_local(port) {
+            ok(conn) => {
+                return ok(conn)
+            }
+            err(code) => {
+                if code != 11 {
+                    return err(code)
+                }
+            }
+        }
+    }
+    return err(11)
+}
+
+fn new_buffer(size: Int) -> Result(ByteBuf, Int) {
+    for attempt in 0 .. 64 {
+        match buf_new(size) {
+            ok(buf) => {
+                return ok(buf)
+            }
+            err(code) => {
+                if not sim_is_active() or code != 2 {
+                    return err(code)
+                }
+            }
+        }
+    }
+    return err(2)
+}
+
+fn expect_packet(conn: inout TlsConn, message: read Bytes) -> Result(Unit, Int) with Net, Ffi {
+    let wanted = bytes_len(read message)
+    with var data = try new_buffer(wanted) {
+        var received = 0
+        for attempt in 0 .. 64 {
+            if received == wanted {
+                break
+            }
+            let n = try Tls.tls_read_buf(inout conn, inout data, wanted -% received)
+            if n <= 0 {
+                return err(90)
+            }
+            received +%= n
+        }
+        let packet = try buf_slice(read data, 0, received)
+        if not slice_eq_bytes(packet, read message) {
+            return err(90)
+        }
+        return ok(())
+    } close buf_free(take data)
+}
+
+fn send_packet(conn: inout TlsConn, message: read Bytes) -> Result(Unit, Int) with Net, Ffi {
+    let size = bytes_len(read message)
+    with var data = try new_buffer(size) {
+        try buf_append_bytes(inout data, read message)
+        if try Tls.tls_write_buf(inout conn, read data) != size {
+            return err(90)
+        }
+        return ok(())
+    } close buf_free(take data)
+}
+
+fn client_request(client: take TcpStream, trust: read TlsCtx, server_name: read Bytes) -> Result(Int, Int) with Net, Ffi {
+    with var conn = try Tls.tls_connect(read trust, take client, read server_name) {
+        try send_packet(inout conn, REQUEST)
+        try expect_packet(inout conn, RESPONSE)
+        if not sim_is_active() {
+            with var tail = try buf_new(1) {
+                if try Tls.tls_read_buf(inout conn, inout tail, 1) != 0 {
+                    return err(90)
+                }
+            } close buf_free(take tail)
+        }
+        return ok(1)
+    } close Tls.tls_close(take conn)
+}
+
+fn server_request(server: take TlsConn) -> Result(Int, Int) with Net, Ffi {
+    with var conn = server {
+        try Tls.tls_handshake(inout conn)
+        try expect_packet(inout conn, REQUEST)
+        try send_packet(inout conn, RESPONSE)
+        try Tls.tls_shutdown(inout conn)
+        return ok(1)
+    } close Tls.tls_close(take conn)
+}
+
+fn serve(server: take TlsConn, status: Cown(Progress)) -> Unit with Net, Ffi {
+    let served = unwrap_or(server_request(take server), 0)
+    when (inout status) {
+        status.served = served
+    }
+    when (read status) {
+        if not status.released {
+            retry
+        }
+    }
+    when (inout status) {
+        status.drained = 1
+    }
+}
+
+fn send_signal(sig: Int) -> Result(Unit, Int) with Process, Env, Signal {
+    if sim_is_active() {
+        signal_mock_raise(sig)
+        return ok(())
+    }
+    var option = "-INT"
+    if sig == 15 {
+        option = "-TERM"
+    }
+    var pid = ""
+    try bytes_append_int(inout pid, process_id())
+    with var args = try list_new(Bytes, 2) {
+        _ = try list_push(inout args, option)
+        _ = try list_push(inout args, pid)
+        with var out = try buf_new(32) {
+            with var errout = try buf_new(32) {
+                let code = try proc_run("/bin/kill", read args, inout out, inout errout)
+                if code != 0 {
+                    return err(code)
+                }
+                return ok(())
+            } close buf_free(take errout)
+        } close buf_free(take out)
+    } close list_free(take args)
+}
+
+fn wait_for_shutdown() -> Result(Int, Int) with Process, Env, Signal {
+    try send_signal(2)
+    if try signal_wait(3000) != 2 {
+        return err(91)
+    }
+    try send_signal(15)
+    if try signal_wait(3000) != 15 {
+        return err(91)
+    }
+    return ok(2)
+}
+
+fn exercise(client: take TcpStream, server: take TlsConn, trust: read TlsCtx, server_name: read Bytes) -> Result(Int, Int) with Net, Ffi, Process, Env, Signal {
+    let status = cown_new(Progress { served: 0, released: false, drained: 0 })
+    var response = 0
+    var signals = 0
+    scope {
+        spawn [take server, status] {
+            serve(take server, status)
+        }
+        match client_request(take client, read trust, read server_name) {
+            ok(got) => {
+                response = got
+            }
+            err(code) => {
+                response = 0 -% code
+            }
+        }
+        signals = unwrap_or(wait_for_shutdown(), 0)
+        when (inout status) {
+            status.released = true
+        }
+    }
+    let final = when (read status) {
+        yield status
+    }
+    if response < 0 {
+        return err(0 -% response)
+    }
+    if response != 1 or signals != 2 or final.served != 1 or final.drained != 1 {
+        return err(92)
+    }
+    return ok(signals)
+}
+
+fn accept_server(lst: read TcpListener, context: read TlsCtx) -> Result(TlsConn, Int) with Net, Ffi {
+    let incoming = try tcp_accept(read lst)
+    return Tls.tls_attach(read context, take incoming)
+}
+
+fn run_echo(lst: read TcpListener, context: read TlsCtx, trust: read TlsCtx, server_name: read Bytes) -> Result(Int, Int) with Net, Ffi, Process, Env, Signal {
+    let client = try connect_local(tcp_local_port(read lst))
+    match accept_server(read lst, read context) {
+        ok(server) => {
+            return exercise(take client, take server, read trust, read server_name)
+        }
+        err(code) => {
+            tcp_close_stream(take client)
+            return err(code)
+        }
+    }
+}
+
+fn run(cert: read Bytes, key: read Bytes, ca: read Bytes, server_name: read Bytes) -> Result(Int, Int) with Net, Ffi, Process, Env, Signal {
+    try signal_listen(2)
+    try signal_listen(15)
+    with context = try Tls.tls_server_ctx(read cert, read key) {
+        with trust = try Tls.tls_client_ctx(read ca) {
+            with lst = try tcp_listen(0) {
+                return run_echo(read lst, read context, read trust, read server_name)
+            } close tcp_close_listener(take lst)
+        } close Tls.tls_close_ctx(take trust)
+    } close Tls.tls_close_ctx(take context)
+}
+
+fn run_native() -> Result(Int, Int) with Net, Ffi, Process, Env, Signal, Files {
+    let cert_path = try env_get("RAIN_TLS_CERT")
+    let key_path = try env_get("RAIN_TLS_KEY")
+    let ca_path = try env_get("RAIN_TLS_CA")
+    let cert = try file_read(read cert_path)
+    let key = try file_read(read key_path)
+    let ca = try file_read(read ca_path)
+    let name = unwrap_or(env_get("RAIN_TLS_SERVER_NAME"), "localhost")
+    return run(read cert, read key, read ca, read name)
+}
+
+fn app() -> Result(Int, Int) {
+    handle Net with IoUring {
+        handle Ffi with AuditedFfi {
+            handle Env with OsEnv {
+                handle Process with OsProcess {
+                    if sim_is_active() {
+                        handle Signal with MockSignal {
+                            return run("", "", "", "localhost")
+                        }
+                    }
+                    handle Signal with OsSignal {
+                        handle Files with OsFiles {
+                            return run_native()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main() -> Int {
+    match app() {
+        ok(signals) => {
+            print_int(signals)
+            return 0
+        }
+        err(code) => {
+            return code
+        }
+    }
+}

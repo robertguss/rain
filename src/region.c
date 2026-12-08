@@ -65,7 +65,7 @@ const RainEffect RAIN_EFFECTS[] = {
     {EFF_NET, "Net"}, {EFF_ALLOC, "Alloc"}, {EFF_PANIC, "Panic"},
     {EFF_FILES, "Files"}, {EFF_CLOCK, "Clock"}, {EFF_ENV, "Env"},
     {EFF_STDIO, "Stdio"}, {EFF_FFI, "Ffi"}, {EFF_ENTROPY, "Entropy"},
-    {EFF_PROCESS, "Process"}, {0u, NULL}
+    {EFF_PROCESS, "Process"}, {EFF_SIGNAL, "Signal"}, {0u, NULL}
 };
 
 uint32_t effect_bit_by_name(const char *name) {
@@ -630,7 +630,9 @@ bool region_map_bind(RegionMap *rmap, const char *formal, const char *actual,
         }
         return false;
     }
-    assert(rmap->count < RAIN_REGION_PARAM_MAX);
+    if (rmap->count >= RAIN_REGION_PARAM_MAX) {
+        return false;
+    }
     strncpy(rmap->formal[rmap->count], formal, RAIN_IDENT_LEN_MAX - 1u);
     strncpy(rmap->actual[rmap->count], actual, RAIN_IDENT_LEN_MAX - 1u);
     rmap->count += 1u;

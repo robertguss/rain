@@ -88,6 +88,8 @@ typedef struct {
     uint32_t original;
 } SourceLine;
 
+enum { RAIN_IFACE_MAP_MAX = 4 * RAIN_DECL_COUNT_MAX + RAIN_TRAIT_COUNT_MAX + 1 };
+
 static bool read_map_number(char **p, uint32_t *out) {
     uint32_t n = 0u;
     char *s = *p;
@@ -104,7 +106,7 @@ static bool read_map_number(char **p, uint32_t *out) {
 }
 
 static bool decode_source_map(char **src, size_t *len, SourceLine *lines, uint32_t *count,
-                              const char **path) {
+                              const char **path, const char **origin) {
     if (**src != '@') { return true; }
     char *p = *src + 1;
     char *end = *src + *len;
@@ -113,12 +115,13 @@ static bool decode_source_map(char **src, size_t *len, SourceLine *lines, uint32
     *path = p;
     p[n] = '\0';
     p += n + 1u;
+    if ((size_t)(end - p) >= 3u && memcmp(p, "@1\n", 3u) == 0) { *origin = *path; }
     *src = p;
     *len = (size_t)(end - p);
     for (uint32_t physical = 1u; p < end; physical++) {
         if (*p == '@') {
             char *marker = p++;
-            if (*count == RAIN_DECL_COUNT_MAX || !read_map_number(&p, &n)) { return false; }
+            if (*count == RAIN_IFACE_MAP_MAX || !read_map_number(&p, &n)) { return false; }
             lines[(*count)++] = (SourceLine){physical + 1u, n};
             memset(marker, ' ', (size_t)(p - marker) - 1u);
         } else {
@@ -130,10 +133,10 @@ static bool decode_source_map(char **src, size_t *len, SourceLine *lines, uint32
 }
 
 static Program *parse_iface_source(RainArena *arena, char *src, size_t len, const char *path,
-                                   DiagList *dl) {
-    SourceLine lines[RAIN_DECL_COUNT_MAX];
+                                   const char **origin, DiagList *dl) {
+    SourceLine lines[RAIN_IFACE_MAP_MAX];
     uint32_t count = 0u;
-    if (!decode_source_map(&src, &len, lines, &count, &path)) {
+    if (!decode_source_map(&src, &len, lines, &count, &path, origin)) {
         diag_add(dl, "R401", 1u, 1u, "invalid interface source map", "regenerate the interface");
         return NULL;
     }
@@ -162,10 +165,31 @@ static void load_ifaces(RainArena *arena, Program *prog, const CliArgs *cli, Dia
                      "verify imported module exists");
             return;
         }
-        Program *iface = parse_iface_source(arena, isrc, ilen, cli->ifaces[i], dl);
+        const char *origin = NULL;
+        Program *iface = parse_iface_source(arena, isrc, ilen, cli->ifaces[i], &origin, dl);
         if (dl->count != 0u || iface == NULL) { return; }
         merge_imported_iface(arena, prog, iface, dl);
+        for (uint32_t m = 0u; m < prog->import_count; m++) {
+            if (strcmp(prog->imports[m], iface->module_name) == 0) {
+                prog->import_sources[m] = origin;
+                break;
+            }
+        }
     }
+}
+
+static void print_ffi_symbols_json(const Program *prog) {
+    assert(prog != NULL);
+    fputc('[', stdout);
+    bool first = true;
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        const FnDef *fn = &prog->fns[i];
+        if (!fn->is_extern || (fn->effects & EFF_FFI) == 0u) { continue; }
+        if (!first) { fputc(',', stdout); }
+        first = false;
+        json_print_string(fn->name);
+    }
+    fputs("]\n", stdout);
 }
 
 static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *source,
@@ -181,7 +205,12 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
     if (dl->count == 0u) {
         prog = parse_tokens(arena, tokens, token_count, dl);
     }
+    if (strcmp(cli->cmd, "ffi-symbols") == 0) {
+        if (dl->count == 0u && prog != NULL) { print_ffi_symbols_json(prog); }
+        return;
+    }
     if (dl->count == 0u && prog != NULL) {
+        prog->is_lib_module = (cli->emit_mode == EMIT_OBJ);
         load_ifaces(arena, prog, cli, dl);
     }
     if (strcmp(cli->cmd, "iface") == 0 && dl->count == 0u && prog != NULL) {

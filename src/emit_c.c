@@ -17,8 +17,16 @@ typedef struct {
 
 enum {
     RAIN_TRAMP_MAX = 256u,
+    RAIN_CLOSURE_SPEC_MAX = 64u,
     RAIN_LREF_BUF = 512
 };
+
+typedef struct {
+    const FnDef *callee;
+    const Expr *call;
+    uint64_t arguments;
+    uint32_t id;
+} ClosureSpec;
 
 typedef struct {
     const char *name;
@@ -28,6 +36,7 @@ typedef struct {
 
 typedef struct {
     const Program *prog;
+    DiagList *dl;
     FILE *out;
     uint32_t tmp_id;
     const FnDef *cur_fn;
@@ -53,12 +62,28 @@ typedef struct {
     uint32_t loop_ids[RAIN_AST_DEPTH_MAX];
     uint32_t loop_depth;
     uint32_t spawn_seq;
+    uint32_t scope_id;
     uint32_t closure_seq;
+    ClosureSpec closure_specs[RAIN_CLOSURE_SPEC_MAX];
+    uint32_t closure_spec_count;
+    const ClosureSpec *closure_spec;
     const char *src_path;
     bool emit_lines;
     CleanupTramp tramps[RAIN_TRAMP_MAX];
     uint32_t tramp_count;
 } Emitter;
+
+static const ClosureSpec *find_closure_spec(const Emitter *em, const Expr *e) {
+    for (uint32_t i = 0u; i < em->closure_spec_count; i++) {
+        if (em->closure_specs[i].call == e) { return &em->closure_specs[i]; }
+    }
+    return NULL;
+}
+
+static bool closure_spec_has(const ClosureSpec *spec, uint32_t index) {
+    assert(index < RAIN_ARG_COUNT_MAX);
+    return spec != NULL && ((spec->arguments >> index) & UINT64_C(1)) != 0u;
+}
 
 static void emit_line_directive(Emitter *em, uint32_t line) {
     if (!em->emit_lines || em->src_path == NULL || line == 0u) {
@@ -108,7 +133,13 @@ static uint32_t find_or_add_tramp(Emitter *em, bool is_cown, const char *ctype,
             return i;
         }
     }
-    assert(em->tramp_count < RAIN_TRAMP_MAX);
+    if (em->tramp_count >= RAIN_TRAMP_MAX) {
+        if (em->dl != NULL && em->dl->count == 0u) {
+            diag_add(em->dl, "R003", 1u, 1u, "too many distinct cleanup trampolines in module",
+                     "reduce distinct managed resource closer types");
+        }
+        return 0u;
+    }
     uint32_t id = em->tramp_count++;
     em->tramps[id].is_cown = is_cown;
     strncpy(em->tramps[id].ctype, ctype, sizeof(em->tramps[id].ctype) - 1u);
@@ -116,8 +147,20 @@ static uint32_t find_or_add_tramp(Emitter *em, bool is_cown, const char *ctype,
     return id;
 }
 
+static uint32_t claim_managed_slot(Emitter *em, uint32_t line) {
+    if (em->managed_count >= RAIN_MANAGED_COUNT_MAX) {
+        if (em->dl != NULL && em->dl->count == 0u) {
+            diag_add(em->dl, "R003", line, 1u,
+                     "too many active managed cleanups/drops in function",
+                     "split function into smaller helpers");
+        }
+        return RAIN_MANAGED_COUNT_MAX;
+    }
+    return em->managed_count++;
+}
+
 static void emit_managed_one(FILE *o, const Emitter *em, uint32_t idx) {
-    fprintf(o, "    rain_cleanup_pop_to(_cm_%u);\n", em->managed_cu_mark[idx]);
+    fprintf(o, "    rain_cleanup_pop_to(rk_cleanup_mark_%u);\n", em->managed_cu_mark[idx]);
     if (em->managed_kind[idx] == MG_CAP) {
         fprintf(o, "    g_rain_caps = _prev_caps_%u;\n", em->managed_cap_id[idx]);
     } else if (em->managed_kind[idx] == MG_DROP) {
@@ -138,13 +181,13 @@ static void emit_managed_one(FILE *o, const Emitter *em, uint32_t idx) {
 
 static uint32_t push_drop_managed(Emitter *em, const char *cvar, const TypeRef *ty) {
     if (!type_needs_drop(em->prog, ty, 0u)) { return 0u; }
-    assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
+    uint32_t idx = claim_managed_slot(em, 1u);
+    if (idx >= RAIN_MANAGED_COUNT_MAX) { return em->managed_count; }
     char mn[128];
     c_mangle_name(ty, mn);
     uint32_t cm = ++em->tmp_id;
-    fprintf(em->out, "    uint32_t _cm_%u = rain_cleanup_push(rain_cu_drop_%s, &%s);\n",
+    fprintf(em->out, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_drop_%s, &%s);\n",
             cm, mn, cvar);
-    uint32_t idx = em->managed_count++;
     snprintf(em->managed_vars[idx], sizeof(em->managed_vars[idx]), "%s", cvar);
     snprintf(em->managed_closers[idx], sizeof(em->managed_closers[idx]), "rain_drop_%s", mn);
     em->managed_kind[idx] = MG_DROP;
@@ -366,7 +409,7 @@ static void transfer_operand(Emitter *em, uint32_t guard, const TypeRef *ty, cha
     assert(strcmp(em->managed_vars[guard - 1u], value) == 0);
     if (guard == em->managed_count) {
         uint32_t cm = em->managed_cu_mark[--em->managed_count];
-        fprintf(em->out, "    rain_cleanup_pop_to(_cm_%u);\n", cm);
+        fprintf(em->out, "    rain_cleanup_pop_to(rk_cleanup_mark_%u);\n", cm);
     } else {
         char ct[128];
         c_type_name(ty, ct);
@@ -709,6 +752,7 @@ static bool builtin_v06_arg_needs_ptr(const char *c, uint32_t idx) {
     }
     if (idx != 0u) { return false; }
     return strcmp(c, "tcp_listen_addr") == 0 || strcmp(c, "tcp_connect") == 0 ||
+           strcmp(c, "tcp_accept_for") == 0 ||
            strcmp(c, "udp_bind_addr") == 0 || strcmp(c, "dns_resolve") == 0 ||
            strcmp(c, "unix_listen") == 0 || strcmp(c, "unix_accept") == 0 ||
            strcmp(c, "unix_connect") == 0 || strcmp(c, "unix_set_timeout") == 0 ||
@@ -763,6 +807,31 @@ static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
            strcmp(callee, "env_get") == 0 || strcmp(callee, "stdio_write") == 0;
 }
 
+static bool emit_closure_call_head(Emitter *em, const Expr *e, const char *ct,
+                                    const char *out_var) {
+    const LocalBinding *b = resolve_local(em, e->u.call.callee);
+    const ClosureSpec *spec = em->closure_spec;
+    uint32_t index = (uint32_t)(b - em->locals);
+    if (spec != NULL && index < spec->callee->param_count && closure_spec_has(spec, index)) {
+        const Expr *target = spec->call->u.call.args[index].expr;
+        if (target->kind == EX_FN_REF) {
+            char sym[160];
+            c_fn_symbol(em->prog, target->u.fn_ref.mod_name, target->u.fn_ref.fn_name, sym);
+            fprintf(em->out, "    %s %s = %s(", ct, out_var, sym);
+            return false;
+        }
+        assert(target->kind == EX_CLOSURE);
+        fprintf(em->out, "    %s %s = rain_clos_%u(rk_closure_env_%u",
+                ct, out_var, target->u.closure->emit_id, index);
+        return true;
+    }
+    char cref[128];
+    if (b->is_ptr) { snprintf(cref, sizeof(cref), "(*%s)", b->ident); }
+    else { snprintf(cref, sizeof(cref), "%s", b->ident); }
+    fprintf(em->out, "    %s %s = (%s).fn((%s).ctx", ct, out_var, cref, cref);
+    return true;
+}
+
 static bool emit_call_closure(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     if (!e->u.call.is_closure_call) { return false; }
     assert(e->u.call.closure_type != NULL);
@@ -784,17 +853,15 @@ static bool emit_call_closure(Emitter *em, const Expr *e, const char *ct, const 
         const Expr *arg = e->u.call.args[i - 1u].expr;
         transfer_operand(em, guards[i - 1u], arg->resolved_type, avars[i - 1u]);
     }
-    const LocalBinding *b = resolve_local(em, e->u.call.callee);
-    char cref[128];
-    if (b->is_ptr) { snprintf(cref, sizeof(cref), "(*%s)", b->ident); }
-    else { snprintf(cref, sizeof(cref), "%s", b->ident); }
-    fprintf(o, "    %s %s = (%s).fn((%s).ctx", ct, out_var, cref, cref);
+    bool has_env = emit_closure_call_head(em, e, ct, out_var);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
-        fprintf(o, ", %s", avars[i]);
+        fprintf(o, "%s%s", has_env || i > 0u ? ", " : "", avars[i]);
     }
     fprintf(o, ");\n");
     return true;
 }
+
+static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN_LREF_BUF]);
 
 static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     if (emit_call_closure(em, e, ct, out_var) ||
@@ -809,13 +876,18 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
     assert(e->u.call.arg_count <= RAIN_ARG_COUNT_MAX);
     char avars[RAIN_ARG_COUNT_MAX][RAIN_LREF_BUF];
     uint32_t guards[RAIN_ARG_COUNT_MAX] = {0};
-    const FnDef *fn = find_fn_def(em->prog, e->u.call.callee_mod, e->u.call.callee);
+    const ClosureSpec *spec = find_closure_spec(em, e);
+    const FnDef *fn = spec != NULL ? spec->callee :
+                      find_fn_def(em->prog, e->u.call.callee_mod, e->u.call.callee);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         const CallArg *ca = &e->u.call.args[i];
         bool needs_ptr = (fn != NULL && (fn->params[i].mode == MODE_INOUT ||
                                          fn->params[i].mode == MODE_READ)) ||
                          (fn == NULL && builtin_arg_needs_ptr(e->u.call.callee, i));
-        if (needs_ptr) {
+        if (closure_spec_has(spec, i)) {
+            const ClosureData *cd = ca->expr->kind == EX_CLOSURE ? ca->expr->u.closure : NULL;
+            emit_capture_frame(em, cd, avars[i]);
+        } else if (needs_ptr) {
             emit_var_or_addr(em, ca->expr, avars[i]);
         } else {
             guards[i] = stage_operand(em, ca->expr, i + 1u < e->u.call.arg_count, avars[i]);
@@ -827,7 +899,9 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
     }
     char sym[160];
     bool is_ffi = (fn != NULL && is_c_ffi_fn(em->prog, fn));
-    if (is_ffi) {
+    if (spec != NULL) {
+        snprintf(sym, sizeof(sym), "rain_closure__clos_%u", spec->id);
+    } else if (is_ffi) {
         strncpy(sym, fn->name, sizeof(sym) - 1u);
         sym[sizeof(sym) - 1u] = '\0';
     } else if (fn != NULL) {
@@ -1211,24 +1285,30 @@ static void emit_expr_unary(Emitter *em, const Expr *e, const char *out_var) {
     } else { fprintf(o, "    int64_t %s = rain_neg_trap(%s);\n", out_var, ov); }
 }
 
-static void emit_expr_closure(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN_LREF_BUF]) {
+    if (cd == NULL || cd->capture_count == 0u) {
+        strcpy(env, "NULL");
+        return;
+    }
     FILE *o = em->out;
+    uint32_t cid = ++em->tmp_id;
+    fprintf(o, "    RainClosCtx_%u _cctx_%u = {", cd->emit_id, cid);
+    for (uint32_t i = 0u; i < cd->capture_count; i++) {
+        const LocalBinding *b = resolve_local(em, cd->captures[i].name);
+        fprintf(o, "%s .c_%u = %s%s", i == 0u ? "" : ",", i,
+                b->is_ptr ? "" : "&", b->ident);
+    }
+    fprintf(o, " };\n");
+    snprintf(env, RAIN_LREF_BUF, "&_cctx_%u", cid);
+}
+
+static void emit_expr_closure(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     const ClosureData *cd = e->u.closure;
     assert(cd != NULL);
-    if (cd->capture_count > 0u) {
-        uint32_t cid = ++em->tmp_id;
-        fprintf(o, "    RainClosCtx_%u _cctx_%u = {", cd->emit_id, cid);
-        for (uint32_t i = 0u; i < cd->capture_count; i++) {
-            const LocalBinding *b = resolve_local(em, cd->captures[i].name);
-            fprintf(o, "%s .c_%u = %s%s", i == 0u ? "" : ",", i,
-                    b->is_ptr ? "" : "&", b->ident);
-        }
-        fprintf(o, " };\n    %s %s = { .fn = rain_clos_%u, .ctx = &_cctx_%u };\n",
-                ct, out_var, cd->emit_id, cid);
-    } else {
-        fprintf(o, "    %s %s = { .fn = rain_clos_%u, .ctx = NULL };\n",
-                ct, out_var, cd->emit_id);
-    }
+    char env[RAIN_LREF_BUF];
+    emit_capture_frame(em, cd, env);
+    fprintf(em->out, "    %s %s = { .fn = rain_clos_%u, .ctx = %s };\n",
+            ct, out_var, cd->emit_id, env);
 }
 
 static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MAX]) {
@@ -1300,6 +1380,7 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
 }
 
 static void emit_block(Emitter *em, Stmt *const *stmts, uint32_t count);
+static bool block_ended_jump(Stmt *const *stmts, uint32_t count);
 
 static void emit_when_arm_setup(Emitter *em, const WhenArm *arm, uint32_t lid, bool multi) {
     FILE *o = em->out;
@@ -1465,41 +1546,94 @@ static void emit_stmt_when(Emitter *em, const Stmt *st) {
                     st->u.when_st.has_retry, NULL, NULL);
 }
 
-static void emit_stmt_scope(Emitter *em, const Stmt *st) {
+static void emit_spawn_env(Emitter *em, const SpawnBlock *sb, uint32_t slot) {
     FILE *o = em->out;
-    uint32_t scnt = st->u.scope_st.spawn_count;
-    assert(scnt <= RAIN_SCOPE_SPAWN_MAX);
-    if (scnt == 0u) { return; }
+    fprintf(o, "    Rain_SpawnEnv_%u rk_spawn_env_%u = { ._caps = g_rain_caps", sb->emit_id, slot);
+    for (uint32_t c = 0u; c < sb->capture_count; c++) {
+        const SpawnCapture *cap = &sb->captures[c];
+        char cn[96];
+        c_safe_ident(cap->name, cn);
+        const LocalBinding *b = resolve_local(em, cap->name);
+        bool value = cap->is_take || cap->is_copy;
+        const char *prefix = value ? (b->is_ptr ? "*" : "") : (b->is_ptr ? "" : "&");
+        fprintf(o, ", .%s = %s%s", cn, prefix, b->ident);
+    }
+    fprintf(o, " };\n");
+    for (uint32_t c = 0u; c < sb->capture_count; c++) {
+        const SpawnCapture *cap = &sb->captures[c];
+        if (!cap->is_take) { continue; }
+        const LocalBinding *b = resolve_local(em, cap->name);
+        char ct[128];
+        c_type_name(cap->resolved_type, ct);
+        fprintf(o, "    %s%s = (%s){0};\n", b->is_ptr ? "*" : "", b->ident, ct);
+    }
+}
+
+static void emit_stmt_spawn(Emitter *em, const SpawnBlock *sb) {
+    assert(em->scope_id > 0u);
+    uint32_t id = ++em->tmp_id;
+    fprintf(em->out, "    {\n");
+    emit_spawn_env(em, sb, id);
+    fprintf(em->out, "    rain_spawn_launch(&rk_scope_%u, rain_spawn_fn_%u, "
+                     "&rk_spawn_env_%u, sizeof(rk_spawn_env_%u));\n    }\n",
+            em->scope_id, sb->emit_id, id, id);
+}
+
+static void emit_stmt_scope(Emitter *em, const Stmt *st) {
     uint32_t sid = ++em->tmp_id;
-    fprintf(o, "    {\n");
-    for (uint32_t s = 0u; s < scnt; s++) {
-        const SpawnBlock *sb = &st->u.scope_st.spawns[s];
-        fprintf(o, "    Rain_SpawnEnv_%u _senv_%u_%u = { ._caps = g_rain_caps",
-                sb->emit_id, sid, s);
-        for (uint32_t c = 0u; c < sb->capture_count; c++) {
-            const SpawnCapture *cap = &sb->captures[c];
-            char cn[96];
-            c_safe_ident(cap->name, cn);
-            const LocalBinding *b = resolve_local(em, cap->name);
-            fprintf(o, ", .%s = %s%s", cn, b->is_ptr ? "" : "&", b->ident);
-        }
-        fprintf(o, " };\n");
+    uint32_t previous = em->scope_id;
+    uint32_t base = claim_managed_slot(em, st->line);
+    if (base >= RAIN_MANAGED_COUNT_MAX) { return; }
+    fprintf(em->out, "    {\n    Rain_Scope rk_scope_%u = { .fibers = "
+                     "rain_fiber_active() || g_rain_caps.net_h == RAIN_CAP_EVENT };\n", sid);
+    fprintf(em->out, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_scope_join, "
+                     "&rk_scope_%u);\n",
+            sid, sid);
+    em->managed_kind[base] = MG_VAL;
+    em->managed_cu_mark[base] = sid;
+    snprintf(em->managed_closers[base], sizeof(em->managed_closers[base]), "rain_scope_join");
+    snprintf(em->managed_vars[base], sizeof(em->managed_vars[base]), "&rk_scope_%u", sid);
+    em->scope_id = sid;
+    emit_block(em, st->u.scope_st.body, st->u.scope_st.body_count);
+    if (block_ended_jump(st->u.scope_st.body, st->u.scope_st.body_count)) {
+        em->managed_count = base;
+    } else {
+        pop_managed_to(em, base);
     }
-    fprintf(o, "    void *(*_sfns_%u[%u])(void *) = {", sid, scnt);
-    for (uint32_t s = 0u; s < scnt; s++) {
-        fprintf(o, "%s rain_spawn_fn_%u", s == 0u ? "" : ",", st->u.scope_st.spawns[s].emit_id);
+    em->scope_id = previous;
+    fprintf(em->out, "    }\n");
+}
+
+static void emit_stmt_handle_signal(Emitter *em, const Stmt *st, bool is_os) {
+    FILE *o = em->out;
+    uint32_t idx = claim_managed_slot(em, st->line);
+    if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
+    uint32_t hid = ++em->tmp_id;
+    fprintf(o, "    {\n    Rain_SignalFrame _sig_f_%u;\n", hid);
+    fprintf(o, "    rain_signal_scope_enter(&_sig_f_%u, %s);\n", hid, is_os ? "true" : "false");
+    fprintf(o, "    uint32_t rk_cleanup_mark_%u = "
+               "rain_cleanup_push(rain_signal_scope_exit, &_sig_f_%u);\n", hid, hid);
+    em->managed_kind[idx] = MG_VAL;
+    em->managed_cu_mark[idx] = hid;
+    snprintf(em->managed_closers[idx], sizeof(em->managed_closers[idx]), "rain_signal_scope_exit");
+    snprintf(em->managed_vars[idx], sizeof(em->managed_vars[idx]), "&_sig_f_%u", hid);
+    emit_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
+    if (block_ended_jump(st->u.handle_st.body, st->u.handle_st.body_count)) {
+        em->managed_count = idx;
+    } else {
+        pop_managed_to(em, idx);
     }
-    fprintf(o, " };\n    void *_sargs_%u[%u] = {", sid, scnt);
-    for (uint32_t s = 0u; s < scnt; s++) {
-        fprintf(o, "%s &_senv_%u_%u", s == 0u ? "" : ",", sid, s);
-    }
-    fprintf(o, " };\n    rain_scope_run(_sfns_%u, _sargs_%u, %uu);\n    }\n", sid, sid, scnt);
+    fprintf(o, "    }\n");
 }
 
 static void emit_stmt_handle(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
     const char *eff = st->u.handle_st.effect;
     const char *hnd = st->u.handle_st.handler;
+    if (strcmp(eff, "Signal") == 0) {
+        emit_stmt_handle_signal(em, st, strcmp(hnd, "OsSignal") == 0);
+        return;
+    }
     const char *field = NULL;
     const char *tag = "RAIN_CAP_MOCK";
     if (strcmp(eff, "Net") == 0) {
@@ -1526,13 +1660,14 @@ static void emit_stmt_handle(Emitter *em, const Stmt *st) {
         if (strcmp(hnd, "OsProcess") == 0) { tag = "RAIN_CAP_OS"; }
     }
     if (field != NULL) {
-        assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
+        uint32_t idx = claim_managed_slot(em, st->line);
+        if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
         uint32_t hid = ++em->tmp_id;
         fprintf(o, "    {\n    Rain_CapCtx _prev_caps_%u = g_rain_caps;\n", hid);
-        fprintf(o, "    uint32_t _cm_%u = rain_cleanup_push(rain_cu_cap, &_prev_caps_%u);\n",
+        fprintf(o, "    uint32_t rk_cleanup_mark_%u = "
+                   "rain_cleanup_push(rain_cu_cap, &_prev_caps_%u);\n",
                 hid, hid);
         fprintf(o, "    g_rain_caps.%s = %s;\n", field, tag);
-        uint32_t idx = em->managed_count++;
         em->managed_kind[idx] = MG_CAP;
         em->managed_cap_id[idx] = hid;
         em->managed_cu_mark[idx] = hid;
@@ -1804,7 +1939,6 @@ static void emit_stmt_match(Emitter *em, const Stmt *st) {
 
 static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
-    assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
     char iv[RAIN_IDENT_LEN_MAX];
     char m[128];
     char cell_name[RAIN_IDENT_LEN_MAX];
@@ -1814,6 +1948,8 @@ static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
     uint32_t tmark = em->managed_count;
     emit_expr(em, st->u.with_cown_st.init, iv);
     pop_managed_to(em, tmark);
+    uint32_t idx = claim_managed_slot(em, st->line);
+    if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
     c_mangle_name(st->u.with_cown_st.payload_type, m);
     bind_local(em, st->u.with_cown_st.name, false, vn);
     snprintf(cell_name, sizeof(cell_name), "_cc_%u", cid);
@@ -1832,9 +1968,8 @@ static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
     fprintf(o, "    Rain_Cown_%s %s = &%s;\n", m, vn, cell_name);
     uint32_t tid = find_or_add_tramp(em, true, m, closer);
     uint32_t cm = ++em->tmp_id;
-    fprintf(o, "    uint32_t _cm_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
+    fprintf(o, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
             cm, tid, cell_name);
-    uint32_t idx = em->managed_count++;
     strncpy(em->managed_vars[idx], cell_name, sizeof(em->managed_vars[idx]) - 1u);
     strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
     em->managed_kind[idx] = MG_COWN;
@@ -1847,7 +1982,6 @@ static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
 
 static void emit_stmt_with(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
-    assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
     char iv[RAIN_IDENT_LEN_MAX];
     char ct[128];
     char closer[160];
@@ -1855,6 +1989,8 @@ static void emit_stmt_with(Emitter *em, const Stmt *st) {
     uint32_t tmark = em->managed_count;
     emit_expr(em, st->u.with_st.init, iv);
     pop_managed_to(em, tmark);
+    uint32_t idx = claim_managed_slot(em, st->line);
+    if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
     c_type_name(st->u.with_st.inferred_type, ct);
     bind_local(em, st->u.with_st.name, false, vn);
     resolve_closer_sym(em->prog, st->u.with_st.close_mod, st->u.with_st.close_fn,
@@ -1862,8 +1998,8 @@ static void emit_stmt_with(Emitter *em, const Stmt *st) {
     uint32_t tid = find_or_add_tramp(em, false, ct, closer);
     uint32_t cm = ++em->tmp_id;
     fprintf(o, "    {\n    %s %s = %s;\n", ct, vn, iv);
-    fprintf(o, "    uint32_t _cm_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n", cm, tid, vn);
-    uint32_t idx = em->managed_count++;
+    fprintf(o, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
+            cm, tid, vn);
     strncpy(em->managed_vars[idx], vn, sizeof(em->managed_vars[idx]) - 1u);
     strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
     em->managed_kind[idx] = MG_VAL;
@@ -1976,7 +2112,8 @@ static void emit_stmt_while(Emitter *em, const Stmt *st) {
 static void emit_stmt_jump_or_branch(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
     if (st->kind == ST_DEFER) {
-        assert(em->managed_count < RAIN_MANAGED_COUNT_MAX);
+        uint32_t idx = claim_managed_slot(em, st->line);
+        if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
         char closer[160];
         char dct[128];
         resolve_closer_sym(em->prog, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
@@ -1985,8 +2122,8 @@ static void emit_stmt_jump_or_branch(Emitter *em, const Stmt *st) {
         const char *vn = resolve_local(em, st->u.defer_st.close_arg)->ident;
         uint32_t tid = find_or_add_tramp(em, false, dct, closer);
         uint32_t cm = ++em->tmp_id;
-        fprintf(o, "    uint32_t _cm_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n", cm, tid, vn);
-        uint32_t idx = em->managed_count++;
+        fprintf(o, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
+                cm, tid, vn);
         strncpy(em->managed_vars[idx], vn, sizeof(em->managed_vars[idx]) - 1u);
         strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
         em->managed_kind[idx] = MG_VAL;
@@ -2045,6 +2182,7 @@ static void emit_stmt_jump_or_branch(Emitter *em, const Stmt *st) {
 static void emit_stmt_control(Emitter *em, const Stmt *st) {
     if (st->kind == ST_WHEN) { emit_stmt_when(em, st); return; }
     if (st->kind == ST_SCOPE) { emit_stmt_scope(em, st); return; }
+    if (st->kind == ST_SPAWN) { emit_stmt_spawn(em, st->u.spawn_st); return; }
     if (st->kind == ST_HANDLE) { emit_stmt_handle(em, st); return; }
     if (st->kind == ST_MATCH) { emit_stmt_match(em, st); return; }
     if (st->kind == ST_WITH_COWN) { emit_stmt_with_cown(em, st); return; }
@@ -2136,7 +2274,7 @@ static void emit_stmt(Emitter *em, const Stmt *st) {
         }
         case ST_IF: case ST_WHILE: case ST_FOR_RANGE: case ST_FOR_EACH:
         case ST_BREAK: case ST_CONTINUE: case ST_MATCH: case ST_WITH: case ST_WITH_COWN:
-        case ST_DEFER: case ST_WHEN: case ST_RETRY: case ST_YIELD: case ST_SCOPE:
+        case ST_DEFER: case ST_WHEN: case ST_RETRY: case ST_YIELD: case ST_SCOPE: case ST_SPAWN:
         case ST_HANDLE: {
             uint32_t lmark = em->local_count;
             emit_stmt_control(em, st);
@@ -2207,12 +2345,13 @@ static void emit_ffi_sig(FILE *o, const FnDef *fn) {
     fprintf(o, ")");
 }
 
-static void emit_fn_sig(FILE *o, const Program *prog, const FnDef *fn) {
+static void emit_fn_sig(FILE *o, const Program *prog, const FnDef *fn, const ClosureSpec *spec) {
     assert(fn != NULL);
     char rct[128];
     char sym[160];
     c_type_name(fn->ret_type, rct);
-    c_fn_symbol(prog, fn->origin_module, fn->name, sym);
+    if (spec == NULL) { c_fn_symbol(prog, fn->origin_module, fn->name, sym); }
+    else { snprintf(sym, sizeof(sym), "rain_closure__clos_%u", spec->id); }
     fprintf(o, "%s %s(", rct, sym);
     if (fn->param_count == 0u) {
         fprintf(o, "void");
@@ -2223,7 +2362,9 @@ static void emit_fn_sig(FILE *o, const Program *prog, const FnDef *fn) {
             c_type_name(fn->params[p].type_ref, pct);
             c_safe_ident(fn->params[p].name, pn);
             const char *sep = (p == 0u) ? "" : ", ";
-            if (fn->params[p].mode == MODE_READ) {
+            if (closure_spec_has(spec, p)) {
+                fprintf(o, "%svoid *rk_closure_env_%u", sep, p);
+            } else if (fn->params[p].mode == MODE_READ) {
                 fprintf(o, "%sconst %s *%s", sep, pct, pn);
             } else if (fn->params[p].mode == MODE_INOUT) {
                 fprintf(o, "%s%s *%s", sep, pct, pn);
@@ -2322,6 +2463,20 @@ static void emit_spawn_helpers_in_expr(Emitter *em, const Expr *e) {
     }
 }
 
+static void emit_spawn_capture_binding(Emitter *em, const SpawnCapture *cap) {
+    char ct[128];
+    char cn[96];
+    c_type_name(cap->resolved_type, ct);
+    c_safe_ident(cap->name, cn);
+    bool value = cap->is_take || cap->is_copy;
+    const char *q = cap->is_mut || value ? "" : "const ";
+    const char *ptr = value ? "" : "*";
+    fprintf(em->out, "    %s%s %s%s = _env->%s;\n", q, ct, ptr, cn, cn);
+    fprintf(em->out, "    (void)%s;\n", cn);
+    bind_local(em, cap->name, !value, cn);
+    if (cap->is_take) { push_drop_managed(em, cn, cap->resolved_type); }
+}
+
 static void emit_one_spawn_helper(Emitter *em, SpawnBlock *sb) {
     FILE *o = em->out;
     emit_spawn_helpers_in_block(em, sb->body, sb->body_count);
@@ -2332,32 +2487,35 @@ static void emit_one_spawn_helper(Emitter *em, SpawnBlock *sb) {
         char cn[96];
         c_type_name(sb->captures[c].resolved_type, ct);
         c_safe_ident(sb->captures[c].name, cn);
-        const char *q = sb->captures[c].is_mut ? "" : "const ";
-        fprintf(o, "    %s%s *%s;\n", q, ct, cn);
+        const SpawnCapture *cap = &sb->captures[c];
+        bool value = cap->is_take || cap->is_copy;
+        const char *q = cap->is_mut || value ? "" : "const ";
+        fprintf(o, "    %s%s %s%s;\n", q, ct, value ? "" : "*", cn);
     }
     fprintf(o, "} Rain_SpawnEnv_%u;\n\n", sb->emit_id);
     emit_line_directive(em, sb->line);
     fprintf(o, "static void *rain_spawn_fn_%u(void *_raw) {\n", sb->emit_id);
     fprintf(o, "    Rain_SpawnEnv_%u *_env = (Rain_SpawnEnv_%u *)_raw;\n",
             sb->emit_id, sb->emit_id);
+    fprintf(o, "    Rain_CapCtx _prev_caps = g_rain_caps;\n");
+    fprintf(o, "    uint32_t _cap_mark = rain_cleanup_push(rain_cu_cap, &_prev_caps);\n");
     fprintf(o, "    g_rain_caps = _env->_caps;\n");
     const FnDef *saved_fn = em->cur_fn;
     uint32_t saved_locals = em->local_count;
+    uint32_t saved_managed = em->managed_count;
     em->cur_fn = NULL;
     em->local_count = 0u;
+    em->managed_count = 0u;
     for (uint32_t c = 0u; c < sb->capture_count; c++) {
-        char ct[128];
-        char cn[96];
-        c_type_name(sb->captures[c].resolved_type, ct);
-        c_safe_ident(sb->captures[c].name, cn);
-        const char *q = sb->captures[c].is_mut ? "" : "const ";
-        fprintf(o, "    %s%s *%s = _env->%s;\n", q, ct, cn, cn);
-        bind_local(em, sb->captures[c].name, true, cn);
+        emit_spawn_capture_binding(em, &sb->captures[c]);
     }
     emit_block(em, sb->body, sb->body_count);
+    if (!block_ended_jump(sb->body, sb->body_count)) { pop_managed_to(em, 0u); }
+    em->managed_count = saved_managed;
     em->local_count = saved_locals;
     em->cur_fn = saved_fn;
-    fprintf(o, "    return NULL;\n}\n\n");
+    fprintf(o, "    rain_cleanup_pop_to(_cap_mark);\n    g_rain_caps = _prev_caps;\n"
+               "    return NULL;\n}\n\n");
 }
 
 static void emit_spawn_helpers_in_block(Emitter *em, Stmt *const *stmts, uint32_t count) {
@@ -2410,9 +2568,9 @@ static void emit_spawn_helpers_in_block(Emitter *em, Stmt *const *stmts, uint32_
         } else if (st->kind == ST_HANDLE) {
             emit_spawn_helpers_in_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
         } else if (st->kind == ST_SCOPE) {
-            for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-                emit_one_spawn_helper(em, &st->u.scope_st.spawns[s]);
-            }
+            emit_spawn_helpers_in_block(em, st->u.scope_st.body, st->u.scope_st.body_count);
+        } else if (st->kind == ST_SPAWN) {
+            emit_one_spawn_helper(em, st->u.spawn_st);
         }
     }
 }
@@ -2533,10 +2691,9 @@ static void collect_tramps_block(Emitter *em, Stmt *const *stmts, uint32_t count
                                      st->u.when_st.arms[a].body_count);
             }
         } else if (st->kind == ST_SCOPE) {
-            for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-                collect_tramps_block(em, st->u.scope_st.spawns[s].body,
-                                     st->u.scope_st.spawns[s].body_count);
-            }
+            collect_tramps_block(em, st->u.scope_st.body, st->u.scope_st.body_count);
+        } else if (st->kind == ST_SPAWN) {
+            collect_tramps_block(em, st->u.spawn_st->body, st->u.spawn_st->body_count);
         } else {
             collect_tramps_resource(em, st);
         }
@@ -2691,7 +2848,7 @@ static void emit_closure_ctx_and_sig(FILE *o, const ClosureData *cd, uint32_t id
     }
     char rct[128];
     c_type_name(cd->resolved_ret, rct);
-    fprintf(o, "static %s rain_clos_%u(void *_raw_ctx", rct, id);
+    fprintf(o, "static inline %s rain_clos_%u(void *_raw_ctx", rct, id);
     for (uint32_t p = 0u; p < cd->param_count; p++) {
         char pct[128];
         char pn[96];
@@ -2771,7 +2928,7 @@ static void emit_one_fn_ref_wrap(Emitter *em, Expr *e) {
     c_type_name(sig->ret_type, rct);
     c_fn_symbol(em->prog, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name, sym);
     FILE *o = em->out;
-    fprintf(o, "static %s rain_fnwrap_%u(void *_raw_ctx", rct, id);
+    fprintf(o, "static inline %s rain_fnwrap_%u(void *_raw_ctx", rct, id);
     for (uint32_t p = 0u; p < sig->param_count; p++) {
         char pct[128];
         c_type_name(sig->param_types[p], pct);
@@ -2784,6 +2941,38 @@ static void emit_one_fn_ref_wrap(Emitter *em, Expr *e) {
         fprintf(o, "%s_a%u", p == 0u ? "" : ", ", p);
     }
     fprintf(o, ");\n}\n\n");
+}
+
+static void register_closure_spec(Emitter *em, const Expr *call) {
+    if (call->u.call.is_closure_call || em->closure_spec_count == RAIN_CLOSURE_SPEC_MAX) {
+        return;
+    }
+    assert(call->u.call.arg_count <= RAIN_ARG_COUNT_MAX);
+    uint64_t arguments = 0u;
+    for (uint32_t i = 0u; i < call->u.call.arg_count; i++) {
+        ExprKind kind = call->u.call.args[i].expr->kind;
+        if (kind == EX_CLOSURE || kind == EX_FN_REF) { arguments |= UINT64_C(1) << i; }
+    }
+    if (arguments == 0u || find_closure_spec(em, call) != NULL) { return; }
+    const FnDef *fn = find_fn_def(em->prog, call->u.call.callee_mod, call->u.call.callee);
+    if (fn == NULL || fn->is_extern || fn->is_derived ||
+        fn->param_count != call->u.call.arg_count) { return; }
+    if (fn->gen_base[0] == '\0' && strcmp(fn->origin_module, em->prog->module_name) != 0) {
+        return;
+    }
+    for (uint32_t i = 0u; i < fn->param_count; i++) {
+        const ParamDef *param = &fn->params[i];
+        if (param->mode == MODE_INOUT || !type_is_fn(param->type_ref)) {
+            arguments &= ~(UINT64_C(1) << i);
+        }
+    }
+    if (arguments == 0u) { return; }
+    uint32_t id = em->closure_spec_count++;
+    ClosureSpec *spec = &em->closure_specs[id];
+    *spec = (ClosureSpec){.callee = fn, .call = call, .arguments = arguments, .id = id};
+    fprintf(em->out, "static inline ");
+    emit_fn_sig(em->out, em->prog, fn, spec);
+    fprintf(em->out, ";\n\n");
 }
 
 static void emit_closure_helpers_expr(Emitter *em, Expr *e) {
@@ -2808,6 +2997,7 @@ static void emit_closure_helpers_expr(Emitter *em, Expr *e) {
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             emit_closure_helpers_expr(em, e->u.call.args[i].expr);
         }
+        register_closure_spec(em, e);
     } else if (e->kind == EX_STRUCT_LIT) {
         for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
             emit_closure_helpers_expr(em, e->u.slit.inits[i].value);
@@ -2874,10 +3064,9 @@ static void emit_closure_helpers_block(Emitter *em, Stmt *const *stmts, uint32_t
         } else if (st->kind == ST_HANDLE) {
             emit_closure_helpers_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
         } else if (st->kind == ST_SCOPE) {
-            for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-                emit_closure_helpers_block(em, st->u.scope_st.spawns[s].body,
-                                           st->u.scope_st.spawns[s].body_count);
-            }
+            emit_closure_helpers_block(em, st->u.scope_st.body, st->u.scope_st.body_count);
+        } else if (st->kind == ST_SPAWN) {
+            emit_closure_helpers_block(em, st->u.spawn_st->body, st->u.spawn_st->body_count);
         }
     }
 }
@@ -2899,6 +3088,20 @@ static void emit_all_closure_helpers(Emitter *em, const Program *prog, EmitMode 
     }
 }
 
+static void emit_specialized_param(Emitter *em, const ParamDef *param,
+                                   const char *name, uint32_t index) {
+    const Expr *target = em->closure_spec->call->u.call.args[index].expr;
+    const char *helper = target->kind == EX_CLOSURE ? "rain_clos_" : "rain_fnwrap_";
+    uint32_t id = target->kind == EX_CLOSURE ? target->u.closure->emit_id :
+                                               target->u.fn_ref.emit_id;
+    char ct[128];
+    c_type_name(param->type_ref, ct);
+    bool read = param->mode == MODE_READ;
+    fprintf(em->out, "    %s%s %s%s = %s(%s){ .fn = %s%u, .ctx = rk_closure_env_%u };\n",
+            read ? "const " : "", ct, read ? "*" : "", name, read ? "&" : "",
+            ct, helper, id, index);
+}
+
 static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
     assert(em != NULL);
     assert(fn != NULL);
@@ -2908,8 +3111,9 @@ static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
     assert(em->local_count == 0u);
     bool exported = fn->is_pub && fn->gen_base[0] == '\0' && strcmp(fn->name, "main") != 0;
     if (!fn->is_derived) { emit_line_directive(em, fn->line); }
-    fprintf(o, "%s", exported ? "" : "static ");
-    emit_fn_sig(o, em->prog, fn);
+    const ClosureSpec *spec = em->closure_spec;
+    fprintf(o, "%s", spec != NULL ? "static inline " : exported ? "" : "static ");
+    emit_fn_sig(o, em->prog, fn, spec);
     fprintf(o, " {\n");
     if (fn->is_derived) {
         for (uint32_t p = 0u; p < fn->param_count; p++) {
@@ -2924,6 +3128,7 @@ static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
         char pn[96];
         ParamMode mode = fn->params[p].mode;
         bind_local(em, fn->params[p].name, mode == MODE_READ || mode == MODE_INOUT, pn);
+        if (closure_spec_has(spec, p)) { emit_specialized_param(em, &fn->params[p], pn, p); }
         fprintf(o, "    (void)%s;\n", pn);
         if (fn->params[p].mode == MODE_TAKE) {
             push_drop_managed(em, pn, fn->params[p].type_ref);
@@ -2940,6 +3145,19 @@ static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
     fprintf(o, "}\n\n");
 }
 
+static void emit_specializations(Emitter *em) {
+    const char *src_path = em->src_path;
+    for (uint32_t i = 0u; i < em->closure_spec_count; i++) {
+        const ClosureSpec *spec = &em->closure_specs[i];
+        const FnDef *fn = spec->callee;
+        em->src_path = fn->debug_path != NULL ? fn->debug_path : src_path;
+        em->closure_spec = spec;
+        emit_user_fn_def(em, fn);
+    }
+    em->src_path = src_path;
+    em->closure_spec = NULL;
+}
+
 static void emit_prototypes(FILE *o, const Program *prog) {
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         const FnDef *fn = &prog->fns[i];
@@ -2948,7 +3166,7 @@ static void emit_prototypes(FILE *o, const Program *prog) {
                            strcmp(fn->origin_module, prog->module_name) != 0;
         if (is_imported) {
             fprintf(o, "extern ");
-            emit_fn_sig(o, prog, fn);
+            emit_fn_sig(o, prog, fn, NULL);
             fprintf(o, ";\n");
         } else if (is_c_ffi_fn(prog, fn)) {
             fprintf(o, "extern ");
@@ -2957,7 +3175,7 @@ static void emit_prototypes(FILE *o, const Program *prog) {
         } else if (!fn->is_extern) {
             bool exported = fn->is_pub && fn->gen_base[0] == '\0' && strcmp(fn->name, "main") != 0;
             fprintf(o, "%s", exported ? "" : "static ");
-            emit_fn_sig(o, prog, fn);
+            emit_fn_sig(o, prog, fn, NULL);
             fprintf(o, ";\n");
         }
     }
@@ -2987,12 +3205,14 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
     Emitter em;
     memset(&em, 0, sizeof(em));
     em.prog = prog;
+    em.dl = dl;
     em.out = o;
     em.src_path = src_path;
     em.emit_lines = emit_lines;
     emit_all_cleanup_trampolines(&em, prog, mode);
     emit_all_closure_helpers(&em, prog, mode);
     emit_all_spawn_helpers(&em, prog, mode);
+    emit_specializations(&em);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         if (!prog->fns[i].is_extern && prog->fns[i].type_param_count == 0u) {
             const FnDef *fn = &prog->fns[i];
@@ -3017,5 +3237,5 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
         }
     }
     fclose(o);
-    return true;
+    return dl->count == 0u;
 }

@@ -712,10 +712,9 @@ static void scan_gen_bounds_ctrl(const Program *prog, const FnDef *fn, GenVarSco
                                   st->u.when_st.arms[a].body_count, dl);
         }
     } else if (st->kind == ST_SCOPE) {
-        for (uint32_t sp = 0u; sp < st->u.scope_st.spawn_count; sp++) {
-            scan_gen_bounds_block(prog, fn, gs, st->u.scope_st.spawns[sp].body,
-                                  st->u.scope_st.spawns[sp].body_count, dl);
-        }
+        scan_gen_bounds_block(prog, fn, gs, st->u.scope_st.body, st->u.scope_st.body_count, dl);
+    } else if (st->kind == ST_SPAWN) {
+        scan_gen_bounds_block(prog, fn, gs, st->u.spawn_st->body, st->u.spawn_st->body_count, dl);
     } else if (st->kind == ST_HANDLE) {
         scan_gen_bounds_block(prog, fn, gs, st->u.handle_st.body, st->u.handle_st.body_count, dl);
     }

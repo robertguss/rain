@@ -1,0 +1,340 @@
+module Tls
+
+const TLS_ERROR: Int = 90
+const WANT_INPUT: Int = -1
+const WANT_OUTPUT: Int = -2
+const HANDSHAKE: Int = 0
+const READ: Int = 1
+const WRITE: Int = 2
+const SHUTDOWN: Int = 3
+const RECORD_BYTES: Int = 16384
+
+extern fn rain_tls_native_server(cert: read Bytes, key: read Bytes) -> Int with Ffi
+extern fn rain_tls_native_client(ca: read Bytes) -> Int with Ffi
+extern fn rain_tls_native_close_ctx(token: Int) -> Unit with Ffi
+extern fn rain_tls_native_attach(token: Int, server: Bool, host: read Bytes) -> Int with Ffi
+extern fn rain_tls_native_close(token: Int) -> Unit with Ffi
+extern fn rain_tls_native_step(token: Int, op: Int, data: read Bytes, max: Int) -> Int with Ffi
+extern fn rain_tls_native_feed(token: Int, data: read Bytes) -> Bool with Ffi
+extern fn rain_tls_native_pop(token: Int, plaintext: Bool) -> Int with Ffi
+
+pub linear struct TlsCtx {
+    token: Int,
+    server: Bool
+}
+
+pub linear struct TlsConn {
+    token: Int,
+    stream: TcpStream,
+    ready: Bool,
+    failed: Bool,
+    sent_close: Bool
+}
+
+pub fn tls_server_ctx(cert_pem: read Bytes, key_pem: read Bytes) -> Result(TlsCtx, Int) with Ffi {
+    if sim_is_active() {
+        return ok(TlsCtx { token: 0, server: true })
+    }
+    let token = rain_tls_native_server(read cert_pem, read key_pem)
+    if token == 0 {
+        return err(TLS_ERROR)
+    }
+    return ok(TlsCtx { token: token, server: true })
+}
+
+pub fn tls_client_ctx(ca_pem: read Bytes) -> Result(TlsCtx, Int) with Ffi {
+    if sim_is_active() {
+        return ok(TlsCtx { token: 0, server: false })
+    }
+    let token = rain_tls_native_client(read ca_pem)
+    if token == 0 {
+        return err(TLS_ERROR)
+    }
+    return ok(TlsCtx { token: token, server: false })
+}
+
+pub fn tls_close_ctx(ctx: take TlsCtx) -> Unit with Ffi {
+    let TlsCtx { token: token, server: _ } = ctx
+    if not sim_is_active() and token != 0 {
+        rain_tls_native_close_ctx(token)
+    }
+}
+
+fn prepare(ctx: read TlsCtx, stream: take TcpStream, host: read Bytes, server: Bool) -> Result(TlsConn, Int) with Net, Ffi {
+    if ctx.server != server or (not server and bytes_len(read host) == 0) {
+        tcp_close_stream(take stream)
+        return err(TLS_ERROR)
+    }
+    var token = 0
+    if not sim_is_active() {
+        token = rain_tls_native_attach(ctx.token, server, read host)
+        if token == 0 {
+            tcp_close_stream(take stream)
+            return err(TLS_ERROR)
+        }
+    }
+    return ok(TlsConn { token: token, stream: stream, ready: false, failed: false, sent_close: false })
+}
+
+pub fn tls_attach(ctx: read TlsCtx, stream: take TcpStream) -> Result(TlsConn, Int) with Net, Ffi {
+    return prepare(read ctx, take stream, "", true)
+}
+
+pub fn tls_close(conn: take TlsConn) -> Unit with Net, Ffi {
+    let TlsConn { token: token, stream: stream, ready: _, failed: _, sent_close: _ } = conn
+    if not sim_is_active() and token != 0 {
+        rain_tls_native_close(token)
+    }
+    tcp_close_stream(take stream)
+}
+
+fn send_wire(stream: read TcpStream, data: read ByteBuf) -> Result(Int, Int) with Net {
+    if buf_len(read data) == 0 {
+        return ok(0)
+    }
+    for attempt in 0 .. 64 {
+        match tcp_send_buf(read stream, read data) {
+            ok(sent) => {
+                if sent == buf_len(read data) {
+                    return ok(sent)
+                }
+                return err(TLS_ERROR)
+            }
+            err(code) => {
+                if not sim_is_active() or code != 11 {
+                    return err(code)
+                }
+            }
+        }
+    }
+    return err(11)
+}
+
+fn receive_wire(stream: read TcpStream, out: inout ByteBuf, max: Int) -> Result(Int, Int) with Net {
+    var last = 11
+    for attempt in 0 .. 64 {
+        match tcp_recv_buf(read stream, inout out, max) {
+            ok(n) => {
+                return ok(n)
+            }
+            err(code) => {
+                if not sim_is_active() or (code != 11 and code != 2) {
+                    return err(code)
+                }
+                last = code
+            }
+        }
+    }
+    return err(last)
+}
+
+fn pull(token: Int, plaintext: Bool, buf: inout ByteBuf) -> Result(Int, Int) with Ffi {
+    let offset = buf_len(read buf)
+    for part in 0 .. 4683 {
+        let packed = rain_tls_native_pop(token, plaintext)
+        if packed < 0 {
+            return err(TLS_ERROR)
+        }
+        if packed == 0 {
+            return ok(buf_len(read buf) -% offset)
+        }
+        let count = (packed >> 56) & 7
+        for byte in 0 .. count {
+            _ = try buf_push_byte(inout buf, (packed >> (byte *% 8)) & 255)
+        }
+    }
+    return err(TLS_ERROR)
+}
+
+fn flush(conn: read TlsConn, buf: inout ByteBuf) -> Result(Int, Int) with Net, Ffi {
+    buf_clear(inout buf)
+    let pending = try pull(conn.token, false, inout buf)
+    if pending == 0 {
+        return ok(0)
+    }
+    return send_wire(read conn.stream, read buf)
+}
+
+fn drive(conn: read TlsConn, op: Int, data: read Bytes, max: Int) -> Result(Int, Int) with Net, Ffi {
+    if conn.token == 0 {
+        return err(TLS_ERROR)
+    }
+    with var wire = try buf_new(4096) {
+        var fed = 0
+        for step in 0 .. 65536 {
+            let status = rain_tls_native_step(conn.token, op, read data, max)
+            let sent = try flush(read conn, inout wire)
+            if status >= 0 {
+                return ok(status)
+            }
+            if status == WANT_INPUT {
+                let incoming = try tcp_recv(read conn.stream)
+                let got = bytes_len(read incoming)
+                if got == 0 or fed +% got > 131072 or not rain_tls_native_feed(conn.token, read incoming) {
+                    return err(TLS_ERROR)
+                }
+                fed +%= got
+            } else {
+                if status != WANT_OUTPUT or sent == 0 {
+                    return err(TLS_ERROR)
+                }
+            }
+        }
+    } close buf_free(take wire)
+    return err(TLS_ERROR)
+}
+
+pub fn tls_handshake(conn: inout TlsConn) -> Result(Unit, Int) with Net, Ffi {
+    if conn.failed {
+        return err(TLS_ERROR)
+    }
+    if conn.ready {
+        return ok(())
+    }
+    if sim_is_active() {
+        conn.ready = true
+        return ok(())
+    }
+    if conn.token == 0 {
+        conn.failed = true
+        return err(TLS_ERROR)
+    }
+    match drive(read conn, HANDSHAKE, "", 0) {
+        ok(status) => {
+            conn.ready = status == 1
+            conn.failed = not conn.ready
+            if conn.ready {
+                return ok(())
+            }
+            return err(TLS_ERROR)
+        }
+        err(code) => {
+            conn.failed = true
+            return err(code)
+        }
+    }
+}
+
+fn handshaken(conn: take TlsConn) -> Result(TlsConn, Int) with Net, Ffi {
+    var live = conn
+    match tls_handshake(inout live) {
+        ok(_) => {
+            return ok(live)
+        }
+        err(code) => {
+            tls_close(take live)
+            return err(code)
+        }
+    }
+}
+
+pub fn tls_accept(ctx: read TlsCtx, stream: take TcpStream) -> Result(TlsConn, Int) with Net, Ffi {
+    let conn = try tls_attach(read ctx, take stream)
+    return handshaken(take conn)
+}
+
+pub fn tls_connect(ctx: read TlsCtx, stream: take TcpStream, server_name: read Bytes) -> Result(TlsConn, Int) with Net, Ffi {
+    let conn = try prepare(read ctx, take stream, read server_name, false)
+    return handshaken(take conn)
+}
+
+fn read_plain(conn: read TlsConn, out: inout ByteBuf, max: Int) -> Result(Int, Int) with Net, Ffi {
+    if sim_is_active() {
+        return receive_wire(read conn.stream, inout out, max)
+    }
+    if conn.token == 0 {
+        return err(TLS_ERROR)
+    }
+    let expected = try drive(read conn, READ, "", max)
+    let received = try pull(conn.token, true, inout out)
+    if received != expected {
+        return err(TLS_ERROR)
+    }
+    return ok(received)
+}
+
+pub fn tls_read_buf(conn: inout TlsConn, out: inout ByteBuf, max: Int) -> Result(Int, Int) with Net, Ffi {
+    if not conn.ready or conn.failed or max <= 0 {
+        return err(TLS_ERROR)
+    }
+    var limit = max
+    if limit > RECORD_BYTES {
+        limit = RECORD_BYTES
+    }
+    let result = read_plain(read conn, inout out, limit)
+    match result {
+        ok(n) => {
+            return ok(n)
+        }
+        err(code) => {
+            conn.failed = true
+            return err(code)
+        }
+    }
+}
+
+fn write_plain(conn: read TlsConn, data: read ByteBuf) -> Result(Int, Int) with Net, Ffi {
+    if sim_is_active() {
+        return send_wire(read conn.stream, read data)
+    }
+    if conn.token == 0 {
+        return err(TLS_ERROR)
+    }
+    let length = buf_len(read data)
+    var sent = 0
+    while sent < length {
+        var count = length -% sent
+        if count > RECORD_BYTES {
+            count = RECORD_BYTES
+        }
+        let chunk = try bytes_from_slice(try buf_slice(read data, sent, count))
+        let n = try drive(read conn, WRITE, read chunk, 0)
+        if n <= 0 or n > count {
+            return err(TLS_ERROR)
+        }
+        sent +%= n
+    }
+    return ok(sent)
+}
+
+pub fn tls_write_buf(conn: inout TlsConn, data: read ByteBuf) -> Result(Int, Int) with Net, Ffi {
+    if not conn.ready or conn.failed or conn.sent_close {
+        return err(TLS_ERROR)
+    }
+    match write_plain(read conn, read data) {
+        ok(n) => {
+            return ok(n)
+        }
+        err(code) => {
+            conn.failed = true
+            return err(code)
+        }
+    }
+}
+
+pub fn tls_shutdown(conn: inout TlsConn) -> Result(Unit, Int) with Net, Ffi {
+    if not conn.ready or conn.failed {
+        return err(TLS_ERROR)
+    }
+    if conn.sent_close {
+        return ok(())
+    }
+    if sim_is_active() {
+        conn.sent_close = true
+        return ok(())
+    }
+    if conn.token == 0 {
+        conn.failed = true
+        return err(TLS_ERROR)
+    }
+    match drive(read conn, SHUTDOWN, "", 0) {
+        ok(_) => {
+            conn.sent_close = true
+            return ok(())
+        }
+        err(code) => {
+            conn.failed = true
+            return err(code)
+        }
+    }
+}

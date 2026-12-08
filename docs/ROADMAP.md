@@ -145,3 +145,15 @@ Backed by [`docs/research/12-v06-architecture-plan.md`](research/12-v06-architec
   - Added zero-codegen `rainc inspect --json FILE` (`src/inspect.c`) and zero-dependency stdio JSON-RPC 2.0 `rain lsp` (`tools/rain_lsp.py`) supporting unsaved-buffer diagnostics, hover, go-to-definition, document symbols, and formatting.
   - Added `rain lock` (`tools/rain_pkg.py`) supporting `{ path = "..." }` and pinned `{ git = "...", rev = "<40-hex>" }` dependencies cached under `$RAIN_CACHE_DIR/pkgs/` (0 repo bloat) with strict canonical SHA-256 tree-hash tamper verification.
   - Built `examples/workloads/http_gateway.rain` (production HTTP/1.1 API Gateway & CWE-22 static file server with DNS upstream proxy, RFC 9112 smuggling containment, `UnixSocket` admin IPC, `Entropy` request IDs, `std.Math` EWMA scoring, `Sort.sort_by` closure leaderboard, `Cown(GatewayStats)`, and synced audit-record readback after simulated recovery) verified across **32/32 fault-free** and **5,000/5,000 fault-injected parallel VOPR seeds** (see the [verification report](research/13-v06-pressure-test.md)) + TSan + ASan/UBSan, head-to-head benchmarks, and the Blind v0.6 Agent trial (`docs/research/13-v06-pressure-test.md`).
+
+---
+
+## Phase 11 — Rain v0.7
+
+The [architecture plan](research/14-v07-architecture-plan.md) records the design decisions. The [pressure-test report](research/15-v07-pressure-test.md) records measured results. [PR #6](https://github.com/robertguss/rain/pull/6) tracks Ubuntu and macOS verification for the current revision.
+
+- [x] Dynamic scoped spawn with linear capture transfer and guarded M:N fibers under `IoUring`, plus deterministic simulation, Lean theorem #32, and the fiber scheduler TLC model.
+- [x] Direct-call specialization for statically known callbacks, comparator-based search and sortedness checks, and Lean theorem #33.
+- [x] Lexical Signal capability, audited FFI system-library declarations, the OpenSSL 3 TLS 1.3 kit, and Lean theorem #34.
+- [x] URL, Base64, and structured logging modules, cross-file language-server navigation, and the edge proxy workload.
+- [x] Comparator sorting reached the 4–6 ms benchmark target with a 6 ms median for 200,000 elements.

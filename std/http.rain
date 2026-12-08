@@ -519,6 +519,10 @@ fn request_head[r](raw: Slice(r)) -> Result(HttpReqView(r), Int) {
     return ok(HttpReqView { method: ssub(raw, 0, sp1), target: ssub(raw, t_start, sp2), version_minor: minor, headers_block: hb, body_offset: hdr_end, content_length: meta.cl, is_chunked: meta.has_te, keep_alive: ka, total_len: total })
 }
 
+pub fn parse_request_head[r](raw: Slice(r)) -> Result(HttpReqView(r), Int) {
+    return request_head(raw)
+}
+
 pub fn parse_request[r](raw: Slice(r)) -> Result(HttpReqView(r), Int) {
     var req = try request_head(raw)
     if req.is_chunked {
@@ -635,8 +639,14 @@ fn reason_phrase(status: Int) -> Bytes {
     if status == 413 {
         return "Content Too Large"
     }
+    if status == 429 {
+        return "Too Many Requests"
+    }
     if status == 502 {
         return "Bad Gateway"
+    }
+    if status == 503 {
+        return "Service Unavailable"
     }
     return "Internal Server Error"
 }
@@ -793,8 +803,8 @@ fn read_headers(s: read TcpStream, rx: inout ByteBuf) -> Result(Unit, Int) with 
     return err(413)
 }
 
-fn read_to(s: read TcpStream, rx: inout ByteBuf, end: Int) -> Result(Unit, Int) with Net {
-    if end > MAX_HTTP_WIRE {
+fn read_to_capped(s: read TcpStream, rx: inout ByteBuf, end: Int, cap: Int) -> Result(Unit, Int) with Net {
+    if end > cap {
         return err(413)
     }
     while buf_len(read rx) < end {
@@ -805,16 +815,23 @@ fn read_to(s: read TcpStream, rx: inout ByteBuf, end: Int) -> Result(Unit, Int) 
     return ok(())
 }
 
-fn read_payload(s: read TcpStream, rx: inout ByteBuf, off: Int, total: Int, chunked: Bool) -> Result(Int, Int) with Net {
+fn read_payload_capped(s: read TcpStream, rx: inout ByteBuf, off: Int, total: Int, chunked: Bool, max_wire: Int) -> Result(Int, Int) with Net {
+    var cap = max_wire
+    if cap <= 0 or cap > MAX_HTTP_WIRE {
+        cap = MAX_HTTP_WIRE
+    }
     if chunked {
         var pos = off
-        while pos < MAX_HTTP_WIRE {
+        while pos < cap {
             match buffered_chunk(read rx, pos) {
                 ok(c) => {
+                    if c.next_pos > cap {
+                        return err(413)
+                    }
                     if c.size == 0 {
                         return ok(c.next_pos)
                     }
-                    try read_to(read s, inout rx, c.next_pos)
+                    try read_to_capped(read s, inout rx, c.next_pos, cap)
                     let tail = try buf_slice(read rx, c.next_pos -% 2, 2)
                     if not slice_eq(tail, str_slice("\r\n")) {
                         return err(400)
@@ -825,7 +842,7 @@ fn read_payload(s: read TcpStream, rx: inout ByteBuf, off: Int, total: Int, chun
                     if e != 0 {
                         return err(e)
                     }
-                    if try recv_more(read s, inout rx, MAX_HTTP_WIRE) == 0 {
+                    if try recv_more(read s, inout rx, cap) == 0 {
                         return err(400)
                     }
                 }
@@ -834,20 +851,24 @@ fn read_payload(s: read TcpStream, rx: inout ByteBuf, off: Int, total: Int, chun
         return err(413)
     }
     if total >= 0 {
-        try read_to(read s, inout rx, total)
+        try read_to_capped(read s, inout rx, total, cap)
         return ok(total)
     }
-    while buf_len(read rx) < MAX_HTTP_WIRE {
-        if try recv_more(read s, inout rx, MAX_HTTP_WIRE) == 0 {
+    while buf_len(read rx) < cap {
+        if try recv_more(read s, inout rx, cap) == 0 {
             return ok(buf_len(read rx))
         }
     }
     with var probe = try buf_new(1) {
         if try tcp_recv_buf(read s, inout probe, 1) == 0 {
-            return ok(MAX_HTTP_WIRE)
+            return ok(cap)
         }
     } close buf_free(take probe)
     return err(413)
+}
+
+fn read_payload(s: read TcpStream, rx: inout ByteBuf, off: Int, total: Int, chunked: Bool) -> Result(Int, Int) with Net {
+    return read_payload_capped(read s, inout rx, off, total, chunked, MAX_HTTP_WIRE)
 }
 
 fn copy_payload(rx: read ByteBuf, off: Int, total: Int, chunked: Bool, out: inout ByteBuf) -> Result(Unit, Int) {
@@ -970,7 +991,7 @@ value struct ParsedRes {
     chunked: Bool
 }
 
-pub fn request(host: read Bytes, port: Int, method: read Bytes, target: read Bytes, body: read Bytes, out_body: inout ByteBuf) -> Result(Int, Int) with Net {
+pub fn request_capped(host: read Bytes, port: Int, method: read Bytes, target: read Bytes, body: read Bytes, max_response: Int, out_body: inout ByteBuf) -> Result(Int, Int) with Net {
     if bytes_len(read target) +% bytes_len(read method) +% bytes_len(read host) >= MAX_HTTP_HEADERS {
         return err(413)
     }
@@ -1042,7 +1063,11 @@ pub fn request(host: read Bytes, port: Int, method: read Bytes, target: read Byt
                     try shift_buf_prefix(inout rx, res.off)
                     continue
                 }
-                let end = try read_payload(read s, inout rx, res.off, res.total, res.chunked)
+                var wire_cap = MAX_HTTP_WIRE
+                if max_response >= 0 and max_response <= MAX_HTTP_WIRE -% res.off {
+                    wire_cap = res.off +% max_response
+                }
+                let end = try read_payload_capped(read s, inout rx, res.off, res.total, res.chunked, wire_cap)
                 try copy_payload(read rx, res.off, end, res.chunked, inout out_body)
                 return ok(res.status)
             }
@@ -1050,6 +1075,10 @@ pub fn request(host: read Bytes, port: Int, method: read Bytes, target: read Byt
         } close buf_free(take rx)
     } close tcp_close_stream(take s)
     return err(1)
+}
+
+pub fn request(host: read Bytes, port: Int, method: read Bytes, target: read Bytes, body: read Bytes, out_body: inout ByteBuf) -> Result(Int, Int) with Net {
+    return request_capped(read host, port, read method, read target, read body, MAX_HTTP_WIRE, inout out_body)
 }
 
 test "http_rfc9112_smuggling_and_chunked" {

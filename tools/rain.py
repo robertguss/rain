@@ -3,7 +3,9 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tomllib
@@ -31,8 +33,11 @@ SRC_FILES = [
     REPO_ROOT / "src" / "closure.c",
     REPO_ROOT / "src" / "check.c",
     REPO_ROOT / "src" / "emit_rt.c",
+    REPO_ROOT / "src" / "emit_fiber_context.c",
+    REPO_ROOT / "src" / "emit_fiber.c",
     REPO_ROOT / "src" / "emit_map.c",
     REPO_ROOT / "src" / "emit_sim.c",
+    REPO_ROOT / "src" / "emit_signal.c",
     REPO_ROOT / "src" / "emit_cap.c",
     REPO_ROOT / "src" / "emit_sys.c",
     REPO_ROOT / "src" / "emit_v06.c",
@@ -44,7 +49,16 @@ IMPORT_RE = re.compile(
     r"^\s*import\s+((?:[a-z][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)\s*$",
     re.MULTILINE,
 )
-FFI_TOK_RE = re.compile(r'"(?:\\.|[^"\\])*"|->|[A-Za-z_][A-Za-z0-9_]*|[()\[\]{},]')
+FFI_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+\-]{0,127}")
+FFI_SYMBOL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+SANITIZER_SYM_PFX = (
+    "___asan", "__asan", "asan.", "__ubsan", "ubsan.", "__tsan", "tsan.",
+    "__sancov", "sancov.", "__odr_asan", "___odr_asan", "lprof",
+    "__llvm_profile", "_llvm_profile", "__start_asan", "__stop_asan",
+    "___start_asan", "___stop_asan",
+)
+INIT_SEC_PFX = (".init_array", ".ctors", ".preinit_array", ".fini_array", ".dtors")
+SANITIZER_CTOR_TAGS = ("asan.module_", "tsan.module_", "sancov.module_", "ubsan.module_")
 
 
 def cache_root() -> pathlib.Path:
@@ -211,52 +225,21 @@ def strip_line_comments(text: str) -> str:
     return "".join(out)
 
 
-def scan_ffi_externs(text: str) -> List[str]:
-    toks = FFI_TOK_RE.findall(strip_line_comments(text))
-    out: List[str] = []
-    i = 0
-    n = len(toks)
-    while i < n:
-        if toks[i] == "extern" and i + 2 < n and toks[i + 1] == "fn":
-            fname = toks[i + 2]
-            i += 3
-            if i < n and toks[i] == "[":
-                d = 1
-                i += 1
-                while i < n and d > 0:
-                    d += 1 if toks[i] == "[" else (-1 if toks[i] == "]" else 0)
-                    i += 1
-            if i < n and toks[i] == "(":
-                d = 1
-                i += 1
-                while i < n and d > 0:
-                    d += 1 if toks[i] == "(" else (-1 if toks[i] == ")" else 0)
-                    i += 1
-            if i < n and toks[i] == "->":
-                i += 1
-                if i < n:
-                    i += 1
-                    if i < n and toks[i] == "(":
-                        d = 1
-                        i += 1
-                        while i < n and d > 0:
-                            d += 1 if toks[i] == "(" else (-1 if toks[i] == ")" else 0)
-                            i += 1
-            if i < n and toks[i] == "with":
-                i += 1
-                effs: List[str] = []
-                while i < n and re.match(r"^[A-Za-z_]", toks[i]):
-                    effs.append(toks[i])
-                    i += 1
-                    if i < n and toks[i] == ",":
-                        i += 1
-                    else:
-                        break
-                if "Ffi" in effs and fname not in out:
-                    out.append(fname)
-            continue
-        i += 1
-    return out
+def scan_ffi_externs(rainc: pathlib.Path, mod_path: pathlib.Path) -> List[str]:
+    res = subprocess.run(
+        [str(rainc), "ffi-symbols", str(mod_path)], text=True, capture_output=True
+    )
+    if res.returncode != 0:
+        sys.stderr.write(res.stderr)
+        sys.stdout.write(res.stdout)
+        raise SystemExit(res.returncode)
+    try:
+        syms = json.loads(res.stdout)
+    except ValueError as exc:
+        ffi_error(f"invalid rainc ffi-symbols output for {mod_path}: {exc}")
+    if not isinstance(syms, list):
+        ffi_error(f"invalid rainc ffi-symbols output for {mod_path}")
+    return [s for s in syms if isinstance(s, str)]
 
 
 def parse_imports(src_path: pathlib.Path) -> List[str]:
@@ -497,16 +480,576 @@ def build_module_obj(
     return obj_path, hit
 
 
-def collect_ffi_symbols(mods: List[pathlib.Path]) -> List[str]:
-    syms: List[str] = []
-    for mp in mods:
-        for name in scan_ffi_externs(mp.read_text()):
-            if name not in syms:
-                syms.append(name)
-    return syms
+def ffi_error(message: str) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def ffi_manifest_path(
+    entry_path: pathlib.Path,
+    extern_modules: List[pathlib.Path],
+    manifest_arg: pathlib.Path | None,
+) -> pathlib.Path | None:
+    if manifest_arg is not None:
+        return manifest_arg.resolve()
+    entry_dir = entry_path.resolve().parent
+    local = entry_dir / "rain.ffi.json"
+    if local.is_file():
+        return local.resolve()
+    candidates = {p.resolve().parent / "rain.ffi.json" for p in extern_modules}
+    found = {p.resolve() for p in candidates if p.is_file()}
+    if not found:
+        return None
+    import rain_pkg
+
+    locked_roots: List[pathlib.Path] = []
+    mdir = rain_pkg.find_manifest_dir(entry_dir, REPO_ROOT)
+    if mdir is not None and (mdir / "rain.lock").is_file():
+        dep_map, _ = rain_pkg.resolve_manifest_deps(mdir, cache_root(), require_lock=True)
+        locked_roots = [d.resolve() for d in dep_map.values()]
+    for cand in sorted(found):
+        if cand.is_relative_to(entry_dir):
+            continue
+        if any(cand.is_relative_to(r) for r in locked_roots):
+            continue
+        ffi_error(f"unpinned external FFI manifest {cand} requires rain.lock or explicit --ffi")
+    if len(found) > 1:
+        locations = ", ".join(str(p) for p in sorted(found))
+        ffi_error(f"multiple FFI manifests ({locations}); select one explicitly with --ffi")
+    return next(iter(found), None)
+
+
+def ffi_names(spec: dict, key: str, pattern: re.Pattern[str]) -> List[str]:
+    values = spec.get(key, [])
+    if not isinstance(values, list):
+        ffi_error(f"FFI {key} must be an array of names")
+    for value in values:
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            ffi_error(f"invalid FFI {key} name {value!r}")
+    return values
+
+
+def query_pkg_config(options: List[str], packages: List[str]) -> str:
+    tool = shutil.which("pkg-config")
+    if tool is None:
+        ffi_error("FFI pkg_config requires pkg-config on PATH")
+    res = subprocess.run([tool, *options, *packages], capture_output=True, text=True)
+    if res.returncode != 0:
+        ffi_error(f"FFI pkg-config failed for {packages}: {res.stderr.strip()}")
+    return res.stdout
+
+
+def ffi_search_dir(flag: str, name: str) -> str:
+    path = pathlib.Path(name)
+    if path.is_absolute() and name.isprintable():
+        try:
+            if path.is_dir():
+                return flag + str(path.resolve(strict=True))
+        except (OSError, RuntimeError):
+            pass
+    ffi_error(f"FFI pkg-config {flag} requires an existing absolute directory: {name!r}")
+
+
+def ffi_pkg_options(spec: dict) -> Tuple[List[str], List[str], str]:
+    packages = ffi_names(spec, "pkg_config", FFI_NAME_RE)
+    if any(p.endswith(".pc") for p in packages):
+        ffi_error("FFI pkg_config requires package names without the .pc extension")
+    system_libs = ffi_names(spec, "system_libs", FFI_NAME_RE)
+    flags: List[str] = []
+    versions: List[str] = []
+    if packages:
+        try:
+            flags = shlex.split(query_pkg_config(["--cflags", "--libs"], packages))
+        except ValueError as exc:
+            ffi_error(f"invalid FFI pkg-config output: {exc}")
+        versions = query_pkg_config(["--modversion"], packages).splitlines()
+    compile_flags: List[str] = []
+    link_flags: List[str] = []
+    parts = iter(flags)
+    for token in parts:
+        flag = token[:2]
+        if flag in ("-I", "-L"):
+            folder = ffi_search_dir(flag, token[2:] or next(parts, ""))
+            (compile_flags if flag == "-I" else link_flags).append(folder)
+        elif flag == "-l":
+            name = token[2:] or next(parts, "")
+            if name not in system_libs:
+                ffi_error(f"pkg-config returned unlisted system library {name!r}")
+            link_flags.append(f"-l{name}")
+        else:
+            ffi_error(f"unsupported pkg-config flag {token!r} in FFI manifest")
+    for name in system_libs:
+        if f"-l{name}" not in link_flags:
+            link_flags.append(f"-l{name}")
+    package_key = json.dumps([packages, versions])
+    return compile_flags, link_flags, package_key
+
+
+def ffi_pinned_headers(base_dir: pathlib.Path, lib: dict, name: str) -> Dict[pathlib.Path, str]:
+    raw_hdrs = lib.get("headers", {})
+    if not isinstance(raw_hdrs, dict):
+        ffi_error(f"FFI library '{name}' headers must be an object of path: sha256")
+    pinned: Dict[pathlib.Path, str] = {}
+    for rel, sha in raw_hdrs.items():
+        if not isinstance(rel, str) or not rel or "\x00" in rel:
+            ffi_error(f"FFI library '{name}' has an invalid header path {rel!r}")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+            ffi_error(f"FFI library '{name}' header '{rel}' requires a valid SHA-256")
+        try:
+            hp = (base_dir / rel).resolve()
+        except (OSError, RuntimeError) as exc:
+            ffi_error(f"FFI library '{name}' invalid header '{rel}': {exc}")
+        if not hp.is_relative_to(base_dir) or not hp.is_file():
+            ffi_error(f"FFI library '{name}' header not found inside manifest dir: {rel}")
+        got = hashlib.sha256(hp.read_bytes()).hexdigest()
+        if got != sha.lower():
+            ffi_error(f"FFI header SHA-256 mismatch for '{rel}': expected {sha.lower()}, got {got}")
+        pinned[hp] = got
+    return pinned
+
+
+def ffi_shim_inputs(
+    base_dir: pathlib.Path, spec: dict
+) -> Tuple[
+    List[Tuple[str, pathlib.Path, str, bool, bytes, List[str], Dict[pathlib.Path, str]]],
+    Set[str],
+]:
+    libs = spec.get("libraries", [])
+    if not isinstance(libs, list):
+        ffi_error("FFI libraries must be an array")
+    shims: List[
+        Tuple[str, pathlib.Path, str, bool, bytes, List[str], Dict[pathlib.Path, str]]
+    ] = []
+    allowed: Set[str] = set()
+    for lib in libs:
+        if not isinstance(lib, dict):
+            ffi_error("FFI libraries entries must be objects")
+        name = lib.get("name")
+        if not isinstance(name, str) or not FFI_NAME_RE.fullmatch(name):
+            ffi_error(f"invalid FFI library name {name!r}")
+        sha = lib.get("sha256")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+            ffi_error(f"FFI library '{name}' requires a valid SHA-256")
+        choices = [key for key in ("source", "archive") if lib.get(key) not in (None, "")]
+        if len(choices) != 1:
+            ffi_error(f"FFI library '{name}' must specify one 'source' or 'archive' path")
+        kind = choices[0]
+        rel_path = lib[kind]
+        if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+            ffi_error(f"FFI library '{name}' has an invalid '{kind}' path")
+        try:
+            target = (base_dir / rel_path).resolve()
+        except (OSError, RuntimeError) as exc:
+            ffi_error(f"FFI library '{name}' has an invalid '{kind}' path: {exc}")
+        if not target.is_relative_to(base_dir):
+            ffi_error(f"FFI library '{name}' path escapes manifest directory: {rel_path}")
+        if not target.is_file():
+            ffi_error(f"FFI library '{name}' file not found: {target}")
+        try:
+            raw_bytes = target.read_bytes()
+        except OSError as exc:
+            ffi_error(f"FFI library '{name}' could not be read: {exc}")
+        got_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if got_sha != sha.lower():
+            ffi_error(f"FFI SHA-256 mismatch for '{name}': expected {sha.lower()}, got {got_sha}")
+        sym_list = ffi_names(lib, "symbols", FFI_SYMBOL_RE)
+        pinned_hdrs = ffi_pinned_headers(base_dir, lib, name)
+        allowed.update(sym_list)
+        shims.append((name, target, got_sha, kind == "archive", raw_bytes, sym_list, pinned_hdrs))
+    return shims, allowed
+
+
+def is_sanitizer_ctor_target(target: str) -> bool:
+    cleaned = target[6:] if target.startswith(".text.") else target.lstrip("_")
+    if "+" in cleaned or "-" in cleaned:
+        return False
+    return cleaned.startswith(SANITIZER_CTOR_TAGS)
+
+
+def audit_ffi_constructors_elf(path: pathlib.Path, lib_name: str, allow_san: bool) -> None:
+    tool = shutil.which("objdump") or shutil.which("llvm-objdump")
+    if not tool:
+        ffi_error("FFI audit requires objdump or llvm-objdump")
+    rres = subprocess.run([tool, "-r", str(path)], text=True, capture_output=True)
+    if rres.returncode != 0:
+        ffi_error(f"FFI audit failed reading relocations for '{lib_name}': {rres.stderr.strip()}")
+    cur_sec = ""
+    seen_init_relocs: Set[str] = set()
+    for line in rres.stdout.splitlines():
+        m = re.match(r"^RELOCATION RECORDS FOR \[([^\]]+)\]:", line.strip())
+        if m:
+            cur_sec = m.group(1)
+            continue
+        if not cur_sec.startswith(INIT_SEC_PFX):
+            continue
+        parts = line.split()
+        if len(parts) < 3 or parts[0] == "OFFSET":
+            continue
+        seen_init_relocs.add(cur_sec)
+        target = parts[2]
+        if not allow_san or not is_sanitizer_ctor_target(target):
+            ffi_error(f"FFI library '{lib_name}' contains forbidden constructor in {cur_sec}")
+    hres = subprocess.run([tool, "-h", str(path)], text=True, capture_output=True)
+    if hres.returncode != 0:
+        ffi_error(f"FFI audit failed reading sections for '{lib_name}': {hres.stderr.strip()}")
+    for line in hres.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1].startswith(INIT_SEC_PFX):
+            try:
+                sz = int(parts[2], 16)
+            except ValueError:
+                sz = 1
+            if sz > 0 and parts[1] not in seen_init_relocs:
+                ffi_error(f"FFI library '{lib_name}' has opaque constructor section {parts[1]}")
+
+
+def parse_macho64(
+    data: bytes, lib_name: str
+) -> Tuple[List[Tuple[str, str, int, int, int, int]], List[Tuple[str, int, int, int]]]:
+    if len(data) < 32:
+        ffi_error(f"FFI library '{lib_name}' has truncated Mach-O header")
+    _, _, _, _, ncmds, _, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+    off = 32
+    sections: List[Tuple[str, str, int, int, int, int]] = []
+    symtab: Tuple[int, int, int, int] | None = None
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            ffi_error(f"FFI library '{lib_name}' has truncated Mach-O load command")
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmdsize < 8 or off + cmdsize > len(data):
+            ffi_error(f"FFI library '{lib_name}' has invalid Mach-O load command")
+        if cmd == 0x19 and cmdsize >= 72:
+            nsects = struct.unpack_from("<I", data, off + 64)[0]
+            soff = off + 72
+            for _ in range(nsects):
+                if soff + 80 > off + cmdsize:
+                    ffi_error(f"FFI library '{lib_name}' has truncated Mach-O section")
+                sname = data[soff : soff + 16].split(b"\x00", 1)[0].decode("ascii", "replace")
+                seg = data[soff + 16 : soff + 32].split(b"\x00", 1)[0].decode("ascii", "replace")
+                _, size, _, _, reloff, nreloc, sflags = struct.unpack_from(
+                    "<QQIIIII", data, soff + 32
+                )
+                sections.append((seg, sname, size, reloff, nreloc, sflags))
+                soff += 80
+        elif cmd == 0x02 and cmdsize >= 24:
+            symtab = struct.unpack_from("<IIII", data, off + 8)
+        off += cmdsize
+    syms: List[Tuple[str, int, int, int]] = []
+    if symtab is not None:
+        symoff, nsyms, stroff, strsize = symtab
+        if symoff + nsyms * 16 > len(data) or stroff + strsize > len(data):
+            ffi_error(f"FFI library '{lib_name}' has truncated Mach-O symbol table")
+        for i in range(nsyms):
+            n_strx, n_type, n_sect, _, n_val = struct.unpack_from("<IBBHQ", data, symoff + i * 16)
+            if n_strx >= strsize:
+                ffi_error(f"FFI library '{lib_name}' has invalid Mach-O symbol string offset")
+            end = data.find(b"\x00", stroff + n_strx, stroff + strsize)
+            if end < 0:
+                end = stroff + strsize
+            name = data[stroff + n_strx : end].decode("ascii", "replace")
+            syms.append((name, n_type, n_sect, n_val))
+    return sections, syms
+
+
+def audit_macho_object(
+    data: bytes, lib_name: str, expected_set: Set[str], allow_san: bool
+) -> Set[str]:
+    sections, syms = parse_macho64(data, lib_name)
+    for _, sname, size, reloff, nreloc, sflags in sections:
+        stype = sflags & 0xFF
+        is_ctor = stype in (0x09, 0x0A, 0x16) or sname in (
+            "__mod_init_func", "__mod_term_func", "__init_offsets"
+        )
+        if not is_ctor or size == 0:
+            continue
+        width = 4 if (stype == 0x16 or sname == "__init_offsets") else 8
+        need = (size + width - 1) // width
+        if nreloc < need or reloff + nreloc * 8 > len(data):
+            ffi_error(f"FFI library '{lib_name}' has opaque Mach-O constructor section {sname}")
+        covered: Set[int] = set()
+        for j in range(nreloc):
+            r_addr, r_word = struct.unpack_from("<Ii", data, reloff + j * 8)
+            r_sym = r_word & 0xFFFFFF
+            r_ext = (r_word >> 27) & 1
+            if not allow_san or r_ext == 0 or r_sym >= len(syms):
+                ffi_error(f"FFI library '{lib_name}' contains forbidden Mach-O constructor")
+            target = syms[r_sym][0]
+            if not is_sanitizer_ctor_target(target):
+                ffi_error(f"FFI library '{lib_name}' contains forbidden Mach-O constructor")
+            covered.add(r_addr)
+        if len(covered) < need:
+            ffi_error(f"FFI library '{lib_name}' has opaque Mach-O constructor section {sname}")
+    defined_text: Set[str] = set()
+    for raw_name, n_type, n_sect, n_val in syms:
+        if (n_type & 0xE0) != 0 or (n_type & 0x01) == 0:
+            continue
+        kind = n_type & 0x0E
+        if kind == 0x00 and n_val == 0:
+            continue
+        sym = raw_name[1:] if raw_name.startswith("_") else raw_name
+        if sym.startswith(SANITIZER_SYM_PFX):
+            continue
+        if sym not in expected_set:
+            ffi_error(f"FFI library '{lib_name}' exports unlisted symbol '{sym}'")
+        if kind == 0x0E and 1 <= n_sect <= len(sections):
+            seg, _, _, _, _, sflags = sections[n_sect - 1]
+            if seg == "__TEXT" and (sflags & 0x80000400) != 0:
+                defined_text.add(sym)
+    return defined_text
+
+
+def audit_macho_bytes(
+    data: bytes, lib_name: str, expected_set: Set[str], allow_san: bool
+) -> Set[str]:
+    if data.startswith(b"!<arch>\n"):
+        pos = 8
+        defined: Set[str] = set()
+        seen_obj = False
+        while pos < len(data):
+            if pos + 60 > len(data):
+                ffi_error(f"FFI library '{lib_name}' has truncated archive header")
+            hdr = data[pos : pos + 60]
+            if hdr[58:60] != b"`\n":
+                ffi_error(f"FFI library '{lib_name}' has invalid archive member")
+            raw_name = hdr[:16]
+            try:
+                size = int(hdr[48:58].strip())
+            except ValueError:
+                ffi_error(f"FFI library '{lib_name}' has invalid archive member size")
+            body_start = pos + 60
+            body_end = body_start + size
+            if size < 0 or body_end > len(data):
+                ffi_error(f"FFI library '{lib_name}' has truncated archive member")
+            body = data[body_start:body_end]
+            pos = body_end + (size & 1)
+            if raw_name.startswith(b"#1/"):
+                try:
+                    nlen = int(raw_name[3:].strip())
+                except ValueError:
+                    ffi_error(f"FFI library '{lib_name}' has invalid BSD archive name")
+                if nlen < 0 or nlen > len(body):
+                    ffi_error(f"FFI library '{lib_name}' has truncated BSD archive name")
+                mname = body[:nlen].split(b"\x00", 1)[0]
+                body = body[nlen:]
+            else:
+                mname = raw_name.rstrip(b" /")
+            if mname in (
+                b"", b"/", b"//", b"__.SYMDEF", b"__.SYMDEF SORTED",
+                b"__.SYMDEF_64", b"__.SYMDEF_64 SORTED",
+            ):
+                continue
+            seen_obj = True
+            defined.update(audit_macho_bytes(body, lib_name, expected_set, allow_san))
+        if not seen_obj:
+            ffi_error(f"FFI library '{lib_name}' archive contains no object members")
+        return defined
+    if len(data) >= 8:
+        be_magic = struct.unpack_from(">I", data, 0)[0]
+        if be_magic in (0xCAFEBABE, 0xCAFEBABF):
+            nfat = struct.unpack_from(">I", data, 4)[0]
+            if nfat == 0:
+                ffi_error(f"FFI library '{lib_name}' has empty universal Mach-O")
+            entry_sz = 20 if be_magic == 0xCAFEBABE else 32
+            if 8 + nfat * entry_sz > len(data):
+                ffi_error(f"FFI library '{lib_name}' has truncated universal Mach-O")
+            common: Set[str] | None = None
+            for i in range(nfat):
+                eoff = 8 + i * entry_sz
+                if be_magic == 0xCAFEBABE:
+                    _, _, sl_off, sl_sz, _ = struct.unpack_from(">IIIII", data, eoff)
+                else:
+                    _, _, sl_off, sl_sz, _, _ = struct.unpack_from(">IIQQII", data, eoff)
+                if sl_off + sl_sz > len(data):
+                    ffi_error(f"FFI library '{lib_name}' has truncated universal slice")
+                sl_defs = audit_macho_bytes(
+                    data[sl_off : sl_off + sl_sz], lib_name, expected_set, allow_san
+                )
+                common = sl_defs if common is None else (common & sl_defs)
+            return common or set()
+    if len(data) >= 4 and struct.unpack_from("<I", data, 0)[0] == 0xFEEDFACF:
+        return audit_macho_object(data, lib_name, expected_set, allow_san)
+    ffi_error(f"FFI library '{lib_name}' has unsupported Mach-O object format")
+
+
+def audit_ffi_artifact(
+    path: pathlib.Path, expected_syms: List[str], lib_name: str, allow_san: bool = False
+) -> Set[str]:
+    expected_set = set(expected_syms)
+    if sys.platform == "darwin":
+        return audit_macho_bytes(path.read_bytes(), lib_name, expected_set, allow_san)
+    audit_ffi_constructors_elf(path, lib_name, allow_san)
+    nm = shutil.which("nm")
+    if not nm:
+        ffi_error("FFI audit requires nm on PATH")
+    res = subprocess.run([nm, "-P", "-g", str(path)], text=True, capture_output=True)
+    if res.returncode != 0:
+        ffi_error(f"FFI symbol audit failed for '{lib_name}': {res.stderr.strip()}")
+    defined_text: Set[str] = set()
+    for line in res.stdout.splitlines():
+        s = line.strip()
+        if not s or s.endswith(":"):
+            continue
+        parts = s.split()
+        if len(parts) < 2:
+            continue
+        sym, stype = parts[0], parts[1]
+        if stype == "U":
+            continue
+        if sym.startswith(SANITIZER_SYM_PFX):
+            continue
+        if sym not in expected_set:
+            ffi_error(f"FFI library '{lib_name}' exports unlisted symbol '{sym}'")
+        if stype in ("T", "W"):
+            defined_text.add(sym)
+    return defined_text
+
+
+def parse_depfile_headers(dep_text: str, staged_src: pathlib.Path) -> List[pathlib.Path]:
+    joined = dep_text.replace("\\\n", " ")
+    colon = joined.find(": ")
+    if colon < 0:
+        return []
+    rhs = joined[colon + 2 :]
+    tokens: List[str] = []
+    cur: List[str] = []
+    i = 0
+    while i < len(rhs):
+        if rhs[i] == "\\" and i + 1 < len(rhs) and rhs[i + 1] == " ":
+            cur.append(" ")
+            i += 2
+        elif rhs[i].isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+            i += 1
+        else:
+            cur.append(rhs[i])
+            i += 1
+    if cur:
+        tokens.append("".join(cur))
+    src_res = staged_src.resolve()
+    out: List[pathlib.Path] = []
+    seen: Set[pathlib.Path] = set()
+    for tok in tokens:
+        p = pathlib.Path(tok).resolve()
+        if p == src_res or p in seen:
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
+def verify_dep_cache(
+    deps_path: pathlib.Path,
+    base_dir: pathlib.Path,
+    pinned_hdrs: Dict[pathlib.Path, str],
+) -> Tuple[bool, Set[str], str]:
+    if not deps_path.is_file():
+        return False, set(), ""
+    try:
+        meta = json.loads(deps_path.read_text())
+        hdrs = meta["headers"]
+        defined = set(meta["defined"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False, set(), ""
+    parts: List[bytes] = []
+    for hp_str, want_sha in hdrs:
+        hp = pathlib.Path(hp_str)
+        if not hp.is_file():
+            return False, set(), ""
+        got = hashlib.sha256(hp.read_bytes()).hexdigest()
+        if got != want_sha:
+            return False, set(), ""
+        if hp.is_relative_to(base_dir) and pinned_hdrs.get(hp) != got:
+            return False, set(), ""
+        parts.append(f"{hp_str}:{got}".encode())
+    return True, defined, hash_parts(parts)
+
+
+def build_ffi_archive(
+    name: str,
+    raw_bytes: bytes,
+    base_dir: pathlib.Path,
+    pinned_hdrs: Dict[pathlib.Path, str],
+    sym_list: List[str],
+    arc_path: pathlib.Path,
+    deps_path: pathlib.Path,
+    cc: str,
+    opt: str,
+    compile_flags: List[str],
+    sanitize: bool,
+) -> Tuple[Set[str], str]:
+    scratch_name = f"{arc_path.stem}.{os.getpid()}"
+    c_tmp = arc_path.with_name(scratch_name + ".c")
+    o_tmp = arc_path.with_name(scratch_name + ".o")
+    d_tmp = arc_path.with_name(scratch_name + ".d")
+    a_tmp = arc_path.with_name(scratch_name + ".a")
+    m_tmp = arc_path.with_name(scratch_name + ".deps.tmp")
+    extra = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sanitize else []
+    try:
+        c_tmp.write_bytes(raw_bytes)
+        cres = subprocess.run(
+            [cc, "-std=c17", "-Wall", "-Wextra", "-Werror", opt]
+            + extra
+            + ["-iquote", str(base_dir), "-MMD", "-MF", str(d_tmp)]
+            + compile_flags
+            + ["-c", str(c_tmp), "-o", str(o_tmp)],
+            text=True,
+            capture_output=True,
+        )
+        if cres.returncode != 0:
+            ffi_error(cres.stderr.rstrip())
+        hdrs = parse_depfile_headers(d_tmp.read_text(), c_tmp) if d_tmp.is_file() else []
+        hdr_entries: List[List[str]] = []
+        hdr_parts: List[bytes] = []
+        for hp in hdrs:
+            got = hashlib.sha256(hp.read_bytes()).hexdigest()
+            if hp.is_relative_to(base_dir):
+                want = pinned_hdrs.get(hp)
+                if want is None:
+                    rel = hp.relative_to(base_dir)
+                    ffi_error(f"FFI library '{name}' includes unpinned local header '{rel}'")
+                if want != got:
+                    ffi_error(f"FFI header SHA-256 mismatch for '{hp.name}'")
+            hdr_entries.append([str(hp), got])
+            hdr_parts.append(f"{hp}:{got}".encode())
+        defined_text = audit_ffi_artifact(o_tmp, sym_list, name, allow_san=True)
+        ares = subprocess.run(
+            ["ar", "rcs", str(a_tmp), str(o_tmp)], text=True, capture_output=True
+        )
+        if ares.returncode != 0:
+            ffi_error(ares.stderr.rstrip())
+        m_tmp.write_text(json.dumps({"headers": hdr_entries, "defined": sorted(defined_text)}))
+        a_tmp.replace(arc_path)
+        m_tmp.replace(deps_path)
+        return defined_text, hash_parts(hdr_parts)
+    finally:
+        for tmp in (c_tmp, o_tmp, d_tmp, a_tmp, m_tmp):
+            tmp.unlink(missing_ok=True)
+
+
+def ffi_link_lib_hashes(link_flags: List[str]) -> List[str]:
+    search_dirs = [pathlib.Path(f[2:]) for f in link_flags if f.startswith("-L")]
+    lib_names = [f[2:] for f in link_flags if f.startswith("-l")]
+    out: List[str] = []
+    exts = (".a", ".dylib", ".so") if sys.platform == "darwin" else (".a", ".so", ".dylib")
+    for name in lib_names:
+        for d in search_dirs:
+            found = None
+            for ext in exts:
+                cand = d / f"lib{name}{ext}"
+                if cand.is_file():
+                    found = cand
+                    break
+            if found is not None:
+                digest = hashlib.sha256(found.read_bytes()).hexdigest()
+                out.append(f"lib:{found}:{digest}")
+                break
+    return out
 
 
 def resolve_ffi_archives(
+    rainc: pathlib.Path,
     root: pathlib.Path,
     entry_path: pathlib.Path,
     mods: List[pathlib.Path],
@@ -514,120 +1057,73 @@ def resolve_ffi_archives(
     release: bool,
     sanitize: bool,
     pinned: Set[str],
-) -> Tuple[List[pathlib.Path], List[str]]:
-    needed = collect_ffi_symbols(mods)
-    manifest_path = manifest_arg
-    if manifest_path is None:
-        auto_manifest = entry_path.resolve().parent / "rain.ffi.json"
-        if auto_manifest.is_file():
-            manifest_path = auto_manifest
-    if not needed and manifest_path is None:
-        return [], []
-    if manifest_path is None or not manifest_path.is_file():
-        print(
-            f"FFI extern(s) {needed} require a SHA-256-pinned rain.ffi.json manifest",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-    spec = json.loads(manifest_path.read_text())
-    libs = spec.get("libraries", [])
-    base_dir = manifest_path.resolve().parent
+) -> Tuple[List[pathlib.Path], List[str], List[str]]:
+    externs = {p: syms for p in mods if (syms := scan_ffi_externs(rainc, p))}
+    needed = list(dict.fromkeys(s for syms in externs.values() for s in syms))
+    if not needed and manifest_arg is None:
+        return [], [], []
+    try:
+        manifest = ffi_manifest_path(entry_path, list(externs), manifest_arg)
+    except (OSError, RuntimeError) as exc:
+        ffi_error(f"invalid FFI manifest path: {exc}")
+    if manifest is None or not manifest.is_file():
+        ffi_error(f"FFI extern(s) {needed} require a SHA-256-pinned rain.ffi.json manifest")
+    try:
+        spec = json.loads(manifest.read_text())
+    except (OSError, ValueError) as exc:
+        ffi_error(f"invalid FFI manifest {manifest}: {exc}")
+    if not isinstance(spec, dict):
+        ffi_error(f"FFI manifest {manifest} must be a JSON object")
+    shims, allowed = ffi_shim_inputs(manifest.parent, spec)
+    missing = [sym for sym in needed if sym not in allowed]
+    if missing:
+        ffi_error(f"FFI symbol(s) {missing} not audited/pinned in {manifest.name}")
+
+    cflags, link_flags, package_key = ffi_pkg_options(spec)
     ffi_dir = root / "ffi"
     ffi_dir.mkdir(parents=True, exist_ok=True)
     cc = find_cc()
     opt = "-O3" if release else ("-O1" if sanitize else "-O0")
-    allowed: Set[str] = set()
     archives: List[pathlib.Path] = []
     hashes: List[str] = []
-    for lib in libs:
-        name = lib["name"]
-        want_sha = lib["sha256"].lower()
-        rel_src = lib.get("source")
-        rel_arc = lib.get("archive")
-        rel_path = rel_src if rel_src else rel_arc
-        if not isinstance(rel_path, str) or not rel_path:
-            print(
-                f"FFI library '{name}' must specify a 'source' or 'archive' path",
-                file=sys.stderr,
-            )
-            raise SystemExit(1)
-        target = (base_dir / rel_path).resolve()
-        if not target.is_relative_to(base_dir):
-            print(
-                f"FFI library '{name}' path escapes manifest directory: {rel_path}",
-                file=sys.stderr,
-            )
-            raise SystemExit(1)
-        if not target.is_file():
-            print(f"FFI library '{name}' file not found: {target}", file=sys.stderr)
-            raise SystemExit(1)
-        raw = target.read_bytes()
-        got_sha = hashlib.sha256(raw).hexdigest().lower()
-        if got_sha != want_sha:
-            print(
-                f"FFI SHA-256 mismatch for '{name}': expected {want_sha}, got {got_sha}",
-                file=sys.stderr,
-            )
-            raise SystemExit(1)
-        for s in lib.get("symbols", []):
-            allowed.add(s)
-        hashes.append(got_sha)
-        if rel_arc:
-            archives.append(target)
+    all_defined: Set[str] = set()
+    for name, _, digest, archived, raw_bytes, sym_list, pinned_hdrs in shims:
+        if archived:
+            staged = ffi_dir / f"{name}-{digest[:16]}.a"
+            if not staged.is_file():
+                tmp = staged.with_suffix(f".{os.getpid()}.tmp")
+                tmp.write_bytes(raw_bytes)
+                tmp.replace(staged)
+            all_defined.update(audit_ffi_artifact(staged, sym_list, name))
+            pinned.add(f"ffi/{staged.name}")
+            archives.append(staged)
+            hashes.append(digest)
             continue
         akey = hash_parts(
-            [
-                cc.encode(),
-                opt.encode(),
-                b"san" if sanitize else b"std",
-                got_sha.encode(),
-            ]
+            [part.encode() for part in [cc, opt, str(sanitize), digest, package_key, *cflags]]
         )
         arc_path = ffi_dir / f"{name}-{akey[:16]}.a"
-        if not arc_path.is_file():
-            o_tmp = ffi_dir / f"{name}-{akey[:16]}.{os.getpid()}.o"
-            a_tmp = ffi_dir / f"{name}-{akey[:16]}.{os.getpid()}.a"
-            extra = (
-                ["-flto=thin"]
-                if release
-                else (
-                    ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-                    if sanitize
-                    else []
-                )
-            )
-            cres = subprocess.run(
-                [cc, "-std=c17", "-Wall", "-Wextra", "-Werror", opt]
-                + extra
-                + ["-c", str(target), "-o", str(o_tmp)],
-                text=True,
-                capture_output=True,
-            )
-            if cres.returncode != 0:
-                o_tmp.unlink(missing_ok=True)
-                sys.stderr.write(cres.stderr)
-                raise SystemExit(1)
-            ares = subprocess.run(
-                ["ar", "rcs", str(a_tmp), str(o_tmp)],
-                text=True,
-                capture_output=True,
-            )
-            o_tmp.unlink(missing_ok=True)
-            if ares.returncode != 0:
-                a_tmp.unlink(missing_ok=True)
-                sys.stderr.write(ares.stderr)
-                raise SystemExit(1)
-            a_tmp.replace(arc_path)
-        pinned.add(f"ffi/{arc_path.name}")
-        archives.append(arc_path)
-    missing = [s for s in needed if s not in allowed]
-    if missing:
-        print(
-            f"FFI symbol(s) {missing} not audited/pinned in {manifest_path.name}",
-            file=sys.stderr,
+        deps_path = arc_path.with_suffix(".deps.json")
+        ok_cache, defined, hdr_hash = (
+            verify_dep_cache(deps_path, manifest.parent, pinned_hdrs)
+            if arc_path.is_file()
+            else (False, set(), "")
         )
-        raise SystemExit(1)
-    return archives, hashes
+        if not ok_cache:
+            defined, hdr_hash = build_ffi_archive(
+                name, raw_bytes, manifest.parent, pinned_hdrs, sym_list,
+                arc_path, deps_path, cc, opt, cflags, sanitize,
+            )
+        all_defined.update(defined)
+        pinned.add(f"ffi/{arc_path.name}")
+        pinned.add(f"ffi/{deps_path.name}")
+        archives.append(arc_path)
+        hashes.append(akey)
+        hashes.append(hdr_hash)
+    unbacked = [sym for sym in needed if sym not in all_defined]
+    if unbacked:
+        ffi_error(f"FFI symbol(s) {unbacked} not defined by any audited FFI library")
+    return archives, hashes + [package_key] + ffi_link_lib_hashes(link_flags), link_flags
 
 
 def build_rain_target(
@@ -645,8 +1141,8 @@ def build_rain_target(
     bins_dir.mkdir(parents=True, exist_ok=True)
     pinned: Set[str] = {f"toolchain/{rainc.name}"}
     order, deps_map = collect_module_order(entry_path)
-    ffi_archives, ffi_hashes = resolve_ffi_archives(
-        root, entry_path, order, ffi_manifest, release, sanitize, pinned
+    ffi_archives, ffi_hashes, ffi_flags = resolve_ffi_archives(
+        rainc, root, entry_path, order, ffi_manifest, release, sanitize, pinned
     )
     iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
     objs: List[pathlib.Path] = []
@@ -687,7 +1183,7 @@ def build_rain_target(
             b"sim" if sim else b"real",
         ]
         + [o.name.encode() for o in objs]
-        + [h.encode() for h in ffi_hashes]
+        + [h.encode() for h in ffi_hashes + ffi_flags]
     )
     bin_path = bins_dir / link_key[:24]
     if not bin_path.is_file():
@@ -702,6 +1198,7 @@ def build_rain_target(
             + extra
             + [str(o) for o in objs]
             + [str(a) for a in ffi_archives]
+            + ffi_flags
             + ["-lm", "-o", str(b_tmp)],
             text=True,
             capture_output=True,
@@ -735,6 +1232,18 @@ def run_check(
             iface_cache[mod] = ensure_iface(
                 rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments
             )
+            m_args = [str(rainc), "check", "--mode", "obj"] + (["--json"] if as_json else [])
+            if forbid_comments:
+                m_args.append("--forbid-comments")
+            for ipath, _ in dep_ifaces:
+                m_args += ["-I", str(ipath)]
+            m_args.append(str(mod))
+            m_res = subprocess.run(m_args, capture_output=True, text=True)
+            if m_res.returncode != 0:
+                sys.stdout.write(m_res.stdout)
+                sys.stderr.write(m_res.stderr)
+                enforce_lru(root, pinned)
+                return m_res.returncode
     c_args = [str(rainc), "check"] + (["--json"] if as_json else [])
     if forbid_comments:
         c_args.append("--forbid-comments")

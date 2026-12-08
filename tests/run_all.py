@@ -1755,6 +1755,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             ("examples/v03b_vopr_sim.rain", ["611"]),
             ("examples/v03c_isolate.rain", ["505"]),
             ("examples/workloads/raft_lite.rain", ["1616"]),
+            ("examples/v07a_mn_fibers.rain", ["220"]),
         ]:
             wc = td / (pathlib.Path(wrel).stem + ".c")
             wbin = td / (pathlib.Path(wrel).stem + "_tsan")
@@ -5949,6 +5950,7 @@ def main() -> int:
         check_v06d_lsp_lock_and_gateway(cache_dir)
         suites = [f"pr4_{s}.py" for s in ("loops", "emitter", "traits", "io", "library", "tooling")]
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr5_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr7_*.py"))
         for suite in suites:
             result = run_cmd([sys.executable, "-B", f"tests/{suite}"],
                              env={"RAIN_CACHE_DIR": str(cache_dir)})
@@ -5971,7 +5973,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL PHASE 1–10 (RAIN v0.6) CHECKS PASSED")
+    print("\nALL RAIN VERIFICATION CHECKS PASSED")
     return 0
 
 

@@ -193,7 +193,7 @@ static TypeRef *parse_type_mode(Parser *p, bool allow_fn_eff) {
             TypeRef *sub = parse_type_mode(p, true);
             type_set_arg(ty, ac, sub);
             ac += 1u;
-        } while (match_tok(p, TK_COMMA));
+        } while (match_tok(p, TK_COMMA) && !p->failed);
         (void)expect_tok(p, TK_RPAREN, "')'");
     }
     leave_depth(p);
@@ -948,55 +948,44 @@ static Stmt *parse_when_stmt(Parser *p, Stmt *st) {
     return st;
 }
 
-static Stmt *parse_scope_stmt(Parser *p, Stmt *st) {
+static Stmt *parse_spawn_stmt(Parser *p, Stmt *st) {
     (void)advance_tok(p);
-    st->kind = ST_SCOPE;
-    (void)expect_tok(p, TK_LBRACE, "'{'");
-    SpawnBlock buf[RAIN_SCOPE_SPAWN_MAX];
-    uint32_t scnt = 0u;
-    while (peek(p, 0u).kind != TK_RBRACE && peek(p, 0u).kind != TK_EOF && !p->failed) {
-        if (scnt >= RAIN_SCOPE_SPAWN_MAX) {
-            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
-                     "too many spawn blocks in scope", "limit spawns to 16 per scope");
-            p->failed = true;
-            break;
-        }
-        Token sp_tok = expect_tok(p, TK_SPAWN, "'spawn'");
-        (void)expect_tok(p, TK_LBRACKET, "'['");
-        SpawnBlock sb;
-        memset(&sb, 0, sizeof(sb));
-        sb.line = sp_tok.line;
+    (void)expect_tok(p, TK_LBRACKET, "'['");
+    SpawnBlock *sb = (SpawnBlock *)arena_alloc(p->arena, sizeof(SpawnBlock));
+    sb->line = st->line;
+    if (peek(p, 0u).kind != TK_RBRACKET) {
         do {
-            if (sb.capture_count >= RAIN_SPAWN_CAP_MAX) {
+            if (sb->capture_count >= RAIN_SPAWN_CAP_MAX) {
                 diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
                          "too many captures in spawn", "reduce captured variables");
                 p->failed = true;
                 break;
             }
             bool is_mut = match_tok(p, TK_VAR);
+            bool is_take = !is_mut && match_tok(p, TK_TAKE);
             Token cn = expect_tok(p, TK_LOWER, "captured variable name");
-            SpawnCapture *cap = &sb.captures[sb.capture_count++];
-            memset(cap, 0, sizeof(*cap));
+            SpawnCapture *cap = &sb->captures[sb->capture_count++];
             copy_ident(cap->name, cn);
             cap->is_mut = is_mut;
+            cap->is_take = is_take;
             cap->line = cn.line;
         } while (match_tok(p, TK_COMMA) && !p->failed);
-        (void)expect_tok(p, TK_RBRACKET, "']'");
-        sb.body = parse_block(p, &sb.body_count);
-        buf[scnt++] = sb;
     }
-    (void)expect_tok(p, TK_RBRACE, "'}'");
-    if (scnt == 0u && !p->failed) {
-        diag_add(p->dl, "R002", st->line, st->col,
-                 "scope block must contain at least one spawn",
-                 "add at least one spawn [...] { ... } block");
+    (void)expect_tok(p, TK_RBRACKET, "']'");
+    sb->body = parse_block(p, &sb->body_count);
+    st->kind = ST_SPAWN;
+    st->u.spawn_st = sb;
+    return st;
+}
+
+static Stmt *parse_scope_stmt(Parser *p, Stmt *st) {
+    (void)advance_tok(p);
+    st->kind = ST_SCOPE;
+    st->u.scope_st.body = parse_block(p, &st->u.scope_st.body_count);
+    if (st->u.scope_st.body_count == 0u && !p->failed) {
+        diag_add(p->dl, "R002", st->line, st->col, "empty scope",
+                 "add spawn tasks inside the scope");
         p->failed = true;
-    }
-    st->u.scope_st.spawn_count = scnt;
-    if (scnt > 0u) {
-        size_t bytes = sizeof(SpawnBlock) * (size_t)scnt;
-        st->u.scope_st.spawns = (SpawnBlock *)arena_alloc(p->arena, bytes);
-        memcpy(st->u.scope_st.spawns, buf, bytes);
     }
     return st;
 }
@@ -1335,6 +1324,7 @@ static Stmt *parse_stmt(Parser *p) {
     if (tok.kind == TK_WHEN) {
         return parse_when_stmt(p, st);
     }
+    if (tok.kind == TK_SPAWN) { return parse_spawn_stmt(p, st); }
     if (tok.kind == TK_SCOPE) {
         return parse_scope_stmt(p, st);
     }

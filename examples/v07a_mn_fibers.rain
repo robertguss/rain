@@ -1,0 +1,156 @@
+module FiberEcho
+
+const CONNECTIONS: Int = 220
+
+value struct EchoState {
+    arrived: Int,
+    served: Int,
+    finished: Int,
+    released: Bool
+}
+
+fn connect_local(port: Int) -> Result(TcpStream, Int) with Net {
+    for attempt in 0 .. 64 {
+        match tcp_connect_local(port) {
+            ok(conn) => {
+                return ok(conn)
+            }
+            err(code) => {
+                if code != 11 {
+                    return err(code)
+                }
+            }
+        }
+    }
+    return err(11)
+}
+
+fn send_byte(conn: read TcpStream, msg: read Bytes) -> Result(Int, Int) with Net {
+    for attempt in 0 .. 64 {
+        match tcp_send(read conn, read msg) {
+            ok(sent) => {
+                return ok(sent)
+            }
+            err(code) => {
+                if code != 11 {
+                    return err(code)
+                }
+            }
+        }
+    }
+    return err(11)
+}
+
+fn client_echo(conn: read TcpStream) -> Result(Int, Int) with Net {
+    if try send_byte(read conn, "x") != 1 {
+        return err(1)
+    }
+    let reply = try tcp_recv(read conn)
+    if not bytes_eq(read reply, "x") {
+        return err(1)
+    }
+    return ok(1)
+}
+
+fn server_echo(conn: take TcpStream) -> Result(Int, Int) with Net, Clock {
+    with live = conn {
+        clock_sleep_ms(1)
+        let request = try tcp_recv(read live)
+        if not bytes_eq(read request, "x") {
+            return err(1)
+        }
+        return send_byte(read live, read request)
+    } close tcp_close_stream(take live)
+}
+
+fn serve(conn: take TcpStream, progress: Cown(EchoState)) -> Unit with Net, Clock {
+    let served = unwrap_or(server_echo(take conn), 0)
+    when (inout progress) {
+        progress.arrived +%= 1
+        progress.served +%= served
+    }
+    when (read progress) {
+        if not progress.released {
+            retry
+        }
+    }
+    when (inout progress) {
+        progress.finished +%= 1
+    }
+}
+
+fn exercise() -> Result(Int, Int) with Net, Clock {
+    with lst = try tcp_listen(0) {
+        let port = tcp_local_port(read lst)
+        let progress = cown_new(EchoState { arrived: 0, served: 0, finished: 0, released: false })
+        var launched = 0
+        var failure = false
+        scope {
+            for index in 0 .. CONNECTIONS {
+                match connect_local(port) {
+                    ok(client) => {
+                        defer tcp_close_stream(take client)
+                        match tcp_accept(read lst) {
+                            ok(conn) => {
+                                spawn [take conn, progress] {
+                                    serve(take conn, progress)
+                                }
+                                launched +%= 1
+                                failure = unwrap_or(client_echo(read client), 0) != 1
+                            }
+                            err(_) => {
+                                failure = true
+                            }
+                        }
+                    }
+                    err(_) => {
+                        failure = true
+                    }
+                }
+                if failure {
+                    break
+                }
+            }
+            let expected = launched
+            when (read progress) {
+                if progress.arrived < expected {
+                    retry
+                }
+            }
+            when (inout progress) {
+                progress.released = true
+            }
+        }
+        let totals = when (read progress) {
+            yield progress
+        }
+        if failure or launched != CONNECTIONS or totals.finished != launched or totals.served != launched {
+            return err(1)
+        }
+        return ok(totals.finished)
+    } close tcp_close_listener(take lst)
+}
+
+fn run() -> Result(Int, Int) {
+    handle Net with IoUring {
+        handle Clock with OsClock {
+            return exercise()
+        }
+    }
+}
+
+fn main() -> Int {
+    match run() {
+        ok(total) => {
+            print_int(total)
+            return 0
+        }
+        err(code) => {
+            return code
+        }
+    }
+}
+
+test "220 scoped TCP fibers park and join" {
+    expect_eq(try run(), CONNECTIONS)
+}

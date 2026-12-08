@@ -36,6 +36,7 @@ void env_push(Checker *ck, Env *env, VarBind bind, uint32_t line) {
     assert(ck != NULL);
     assert(env != NULL);
     if (env->count < RAIN_ENV_COUNT_MAX) {
+        bind.env_index = env->count;
         env->items[env->count] = bind;
         env->count += 1u;
     } else {
@@ -166,12 +167,12 @@ static bool stmt_uses_var_ctrl(const Stmt *st, const char *name) {
         return false;
     }
     if (st->kind == ST_SCOPE) {
-        for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-            const SpawnBlock *sb = &st->u.scope_st.spawns[s];
-            for (uint32_t c = 0u; c < sb->capture_count; c++) {
-                if (strcmp(sb->captures[c].name, name) == 0) { return true; }
-            }
-            if (block_uses_var(sb->body, 0u, sb->body_count, name)) { return true; }
+        return block_uses_var(st->u.scope_st.body, 0u, st->u.scope_st.body_count, name);
+    }
+    if (st->kind == ST_SPAWN) {
+        const SpawnBlock *sb = st->u.spawn_st;
+        for (uint32_t c = 0u; c < sb->capture_count; c++) {
+            if (strcmp(sb->captures[c].name, name) == 0) { return true; }
         }
         return false;
     }
@@ -359,17 +360,38 @@ const char *expr_root_var(const Expr *expr) {
     return NULL;
 }
 
-static bool is_foreign_linear(const Program *prog, const StructDef *sd) {
+bool is_foreign_linear(const Program *prog, const StructDef *sd) {
     if (sd == NULL || sd->kind != SK_LINEAR) {
         return false;
     }
     return sd->origin_module[0] != '\0' && strcmp(sd->origin_module, prog->module_name) != 0;
 }
 
+enum {
+    SPAWN_PARENT_READ = 1u, SPAWN_PARENT_WRITE = 2u,
+    SPAWN_CHILD_COPY = 4u, SPAWN_CHILD_READ = 8u, SPAWN_CHILD_WRITE = 16u
+};
+
+void check_scope_parent_access(Checker *ck, const VarBind *bind, ParamMode mode,
+                               uint32_t line, uint32_t col) {
+    for (ParallelScope *frame = ck->parallel_scope; frame != NULL; frame = frame->outer) {
+        if (bind->env_index >= frame->base_env) { continue; }
+        uint8_t *access = &frame->access[bind->env_index];
+        bool writes = mode == MODE_INOUT || (mode == MODE_TAKE && !bind->is_free);
+        if ((*access & SPAWN_CHILD_WRITE) != 0u ||
+            (writes && (*access & SPAWN_CHILD_READ) != 0u)) {
+            diag_add(ck->dl, "R604", line, col, "parent access conflicts with spawn capture",
+                     "access the binding after scope joins or share mutable state through Cown");
+        }
+        *access |= writes ? SPAWN_PARENT_WRITE : SPAWN_PARENT_READ;
+    }
+}
+
 void check_var_access_barriers(Checker *ck, const VarBind *bind, ParamMode expect_mode,
                                uint32_t line, uint32_t col) {
     assert(ck != NULL);
     assert(bind != NULL);
+    check_scope_parent_access(ck, bind, expect_mode, line, col);
     if (ck->spawn_depth > 0u && bind->scope_depth < ck->spawn_min_scope) {
         char msg[180];
         snprintf(msg, sizeof(msg),
@@ -437,7 +459,8 @@ static TypeRef *check_expr_var(Checker *ck, Expr *e, Env *env, uint32_t effs,
         char msg[160];
         snprintf(msg, sizeof(msg), "use of moved value '%s' (moved at line %u)",
                  bind->name, bind->moved_line);
-        diag_add(ck->dl, "R206", e->line, e->col, msg, "pass with 'read'/'inout' instead");
+        diag_add(ck->dl, "R206", e->line, e->col, msg,
+                 "use a live binding or borrow the value before transferring ownership");
     }
     check_var_access_barriers(ck, bind, expect_mode, e->line, e->col);
     if (expect_mode == MODE_TAKE) { closure_check_take_outer(ck, env, bind, e->line, e->col); }
@@ -472,6 +495,55 @@ static TypeRef *check_expr_var(Checker *ck, Expr *e, Env *env, uint32_t effs,
     return bind->type_ref;
 }
 
+static TypeRef *check_struct_field_access(Checker *ck, const Expr *e, const TypeRef *base_ty,
+                                          bool is_wv, ParamMode expect_mode) {
+    const StructDef *sd = find_struct_def(ck->prog, is_wv ? base_ty->arg0->name : base_ty->name);
+    if (sd == NULL) {
+        diag_add(ck->dl, "R305", e->line, e->col, "field access on non-struct type",
+                 "access fields only on structs or WireView(T, r)");
+        return &TY_UNIT;
+    }
+    if (!is_wv && is_foreign_linear(ck->prog, sd)) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "cannot read field '%s' of foreign linear struct '%s'",
+                 e->u.field.field_name, sd->name);
+        diag_add(ck->dl, "R403", e->line, e->col, msg,
+                 "call the defining module's public functions instead");
+        return &TY_UNIT;
+    }
+    for (uint32_t index = 0u; index < sd->field_count; index++) {
+        if (strcmp(sd->fields[index].name, e->u.field.field_name) != 0) { continue; }
+        TypeRef *fty = sd->fields[index].type_ref;
+        if (is_storage_width_type(fty)) {
+            return is_float_storage_width(storage_width_by_name(fty->name))
+                       ? &TY_FLOAT64 : &TY_INT;
+        }
+        if (is_wv) { return type_make(ck->arena, "WireView", fty, base_ty->arg1); }
+        TypeRef *res = fty;
+        if (sd->region_param_count > 0u) {
+            RegionMap rmap;
+            rmap.count = 0u;
+            for (uint32_t k = 0u; k < sd->region_param_count; k++) {
+                const TypeRef *ak = type_arg_at(base_ty, k);
+                if (ak != NULL) {
+                    (void)region_map_bind(&rmap, sd->region_params[k], ak->name, NULL);
+                }
+            }
+            res = type_subst_region(ck->arena, fty, &rmap, 0u);
+        }
+        if (expect_mode == MODE_TAKE && type_is_linear(ck->prog, res, 0u)) {
+            diag_add(ck->dl, "R202", e->line, e->col,
+                     "cannot move linear field out of struct via '.' projection",
+                     "destructure struct with 'let Struct { ... } = val' to consume fields");
+        }
+        return res;
+    }
+    char msg[160];
+    snprintf(msg, sizeof(msg), "struct '%s' has no field '%s'", sd->name, e->u.field.field_name);
+    diag_add(ck->dl, "R305", e->line, e->col, msg, "check field name spelling");
+    return &TY_UNIT;
+}
+
 static TypeRef *check_expr_field(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                                  uint32_t effs, ParamMode expect_mode) {
     if (e->u.field.base->kind == EX_TYPE_ARG &&
@@ -500,44 +572,7 @@ static TypeRef *check_expr_field(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty
         return &TY_INT;
     }
     bool is_wv = strcmp(base_ty->name, "WireView") == 0 && base_ty->arg0 != NULL;
-    const StructDef *sd = find_struct_def(ck->prog, is_wv ? base_ty->arg0->name : base_ty->name);
-    if (sd == NULL) {
-        diag_add(ck->dl, "R305", e->line, e->col, "field access on non-struct type",
-                 "access fields only on structs or WireView(T, r)");
-        return &TY_UNIT;
-    }
-    for (uint32_t index = 0u; index < sd->field_count; index++) {
-        if (strcmp(sd->fields[index].name, e->u.field.field_name) == 0) {
-            TypeRef *fty = sd->fields[index].type_ref;
-            if (is_storage_width_type(fty)) {
-                return is_float_storage_width(storage_width_by_name(fty->name))
-                           ? &TY_FLOAT64 : &TY_INT;
-            }
-            if (is_wv) { return type_make(ck->arena, "WireView", fty, base_ty->arg1); }
-            TypeRef *res = fty;
-            if (sd->region_param_count > 0u) {
-                RegionMap rmap;
-                rmap.count = 0u;
-                for (uint32_t k = 0u; k < sd->region_param_count; k++) {
-                    const TypeRef *ak = type_arg_at(base_ty, k);
-                    if (ak != NULL) {
-                        (void)region_map_bind(&rmap, sd->region_params[k], ak->name, NULL);
-                    }
-                }
-                res = type_subst_region(ck->arena, fty, &rmap, 0u);
-            }
-            if (expect_mode == MODE_TAKE && type_is_linear(ck->prog, res, 0u)) {
-                diag_add(ck->dl, "R202", e->line, e->col,
-                         "cannot move linear field out of struct via '.' projection",
-                         "destructure struct with 'let Struct { ... } = val' to consume fields");
-            }
-            return res;
-        }
-    }
-    char msg[160];
-    snprintf(msg, sizeof(msg), "struct '%s' has no field '%s'", sd->name, e->u.field.field_name);
-    diag_add(ck->dl, "R305", e->line, e->col, msg, "check field name spelling");
-    return &TY_UNIT;
+    return check_struct_field_access(ck, e, base_ty, is_wv, expect_mode);
 }
 
 static TypeRef *check_expr_subslice(Checker *ck, Expr *e, Env *env,
@@ -1648,6 +1683,26 @@ static void check_user_call_arg(Checker *ck, const FnDef *fn, const ParamDef *pd
     }
 }
 
+static void check_call_effects(Checker *ck, const Expr *e, const FnDef *fn, uint32_t effs) {
+    uint32_t missing = fn->effects & ~effs;
+    if (missing == 0u) { return; }
+    char names[96] = "";
+    size_t used = 0u;
+    for (const RainEffect *effect = RAIN_EFFECTS; effect->name != NULL; effect++) {
+        if ((missing & effect->bit) == 0u) { continue; }
+        int n = snprintf(names + used, sizeof(names) - used, "%s%s",
+                         used ? ", " : "", effect->name);
+        if (n < 0 || (size_t)n >= sizeof(names) - used) { break; }
+        used += (size_t)n;
+    }
+    char msg[180];
+    snprintf(msg, sizeof(msg), "call '%s' requires unhandled effects %s", fn->name, names);
+    const char *hint = missing == EFF_FFI ? "add 'with Ffi' or use 'handle Ffi with AuditedFfi'" :
+                       missing == EFF_PANIC ? "add 'with Panic' or use 'isolate { ... }'" :
+                       "add the required effects to 'with' or provide lexical handlers";
+    diag_add(ck->dl, "R501", e->line, e->col, msg, hint);
+}
+
 TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRef *ret_ty,
                          uint32_t effs, const VarBind *callee) {
     if (ck->when_depth > 0u && fn->uses_cown_sync) {
@@ -1667,11 +1722,7 @@ TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRe
     if ((fn->effects & EFF_PANIC) != 0u) {
         check_unmanaged_linear_for_panic(ck, env, e->line);
     }
-    if ((fn->effects & ~effs) != 0u) {
-        char msg[160];
-        snprintf(msg, sizeof(msg), "call '%s' requires unhandled effect(s)", fn->name);
-        diag_add(ck->dl, "R501", e->line, e->col, msg, "add 'with ...' or wrap in 'handle'");
-    }
+    check_call_effects(ck, e, fn, effs);
     if (e->u.call.arg_count != fn->param_count) {
         diag_add(ck->dl, "R309", e->line, e->col, "argument count mismatch",
                  "match callee parameter count");
@@ -2003,6 +2054,17 @@ bool match_builtin_with_closer(const char *close_mod, const char *close_fn, cons
     return false;
 }
 
+bool is_blocking_io_closer(const char *close_fn) {
+    assert(close_fn != NULL);
+    return strcmp(close_fn, "tcp_close_listener") == 0 ||
+           strcmp(close_fn, "tcp_close_stream") == 0 ||
+           strcmp(close_fn, "udp_close") == 0 ||
+           strcmp(close_fn, "file_close") == 0 ||
+           strcmp(close_fn, "dir_close") == 0 ||
+           strcmp(close_fn, "unix_close_listener") == 0 ||
+           strcmp(close_fn, "unix_close_stream") == 0;
+}
+
 void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
                        const TypeRef *res_ty, uint32_t effs, uint32_t line, uint32_t col) {
     assert(ck != NULL);
@@ -2022,6 +2084,10 @@ void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
         diag_add(ck->dl, "R606", line, col,
                  "cannot use close fn with cown sync or blocking I/O inside 'when'",
                  "move resource management outside 'when'");
+    } else if (ck->isolate_depth > 0u && cfn->uses_scope) {
+        diag_add(ck->dl, "R608", line, col,
+                 "cannot use close fn launching scope/spawn inside 'isolate'",
+                 "move concurrency outside 'isolate'");
     }
 }
 
@@ -2048,13 +2114,7 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                                           : "close fn requires unhandled 'Net' effect",
                  "add required effect or wrap in 'handle ... with ...'");
     } else if (is_builtin_close && ck->when_depth > 0u &&
-               (strcmp(st->u.with_st.close_fn, "tcp_close_listener") == 0 ||
-                strcmp(st->u.with_st.close_fn, "tcp_close_stream") == 0 ||
-                strcmp(st->u.with_st.close_fn, "udp_close") == 0 ||
-                strcmp(st->u.with_st.close_fn, "file_close") == 0 ||
-                strcmp(st->u.with_st.close_fn, "dir_close") == 0 ||
-                strcmp(st->u.with_st.close_fn, "unix_close_listener") == 0 ||
-                strcmp(st->u.with_st.close_fn, "unix_close_stream") == 0)) {
+               is_blocking_io_closer(st->u.with_st.close_fn)) {
         diag_add(ck->dl, "R606", st->line, st->col, "cannot close I/O handle inside 'when'",
                  "manage socket/file handles outside 'when' blocks");
     } else if (!is_builtin_close) {
@@ -2069,14 +2129,16 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         strncpy(b.owner_region_param, frozen_reg, RAIN_IDENT_LEN_MAX - 1u);
     }
     env_push(ck, ienv, b, st->line);
-    if (ck->managed_depth >= RAIN_MANAGED_COUNT_MAX) {
+    bool bumped = ck->managed_depth < RAIN_MANAGED_COUNT_MAX;
+    if (!bumped) {
         diag_add(ck->dl, "R003", st->line, st->col,
                  "too many nested with/defer/handle scopes", "split function into smaller helpers");
+    } else {
+        ck->managed_depth += 1u;
     }
-    ck->managed_depth += 1u;
     bool bret = check_block(ck, st->u.with_st.body, st->u.with_st.body_count,
                             ienv, ret_ty, effs, scope_depth + 1u);
-    ck->managed_depth -= 1u;
+    if (bumped) { ck->managed_depth -= 1u; }
     if (!bret && res_index + 1u <= ienv->count) {
         check_unconsumed_from(ck, ienv, res_index + 1u, st->line, "with block exit");
     }
@@ -2099,121 +2161,189 @@ static void check_stmt_when(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                            scope_depth, st->line, st->col);
 }
 
-static void check_scope_sibling_races(Checker *ck, const Stmt *st) {
-    const char *mut_names[RAIN_SCOPE_SPAWN_MAX * RAIN_SPAWN_CAP_MAX];
-    uint32_t mut_cnt = 0u;
-    const char *all_names[RAIN_SCOPE_SPAWN_MAX * RAIN_SPAWN_CAP_MAX];
-    uint32_t all_cnt = 0u;
-    for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-        const SpawnBlock *sb = &st->u.scope_st.spawns[s];
-        for (uint32_t c = 0u; c < sb->capture_count; c++) {
-            const SpawnCapture *cap = &sb->captures[c];
-            for (uint32_t k = 0u; k < c; k++) {
-                if (strcmp(sb->captures[k].name, cap->name) == 0) {
-                    diag_add(ck->dl, "R604", cap->line, 1u, "duplicate capture in spawn list",
-                             "list each captured variable once per spawn");
-                }
-            }
-            if (cap->is_mut && name_in_list(all_names, all_cnt, cap->name)) {
-                char msg[180];
-                snprintf(msg, sizeof(msg),
-                         "data race: '%s' captured mutably across sibling spawns", cap->name);
-                diag_add(ck->dl, "R604", cap->line, 1u, msg,
-                         "use distinct var outputs per spawn or wrap shared state in Cown(T)");
-            } else if (!cap->is_mut && name_in_list(mut_names, mut_cnt, cap->name)) {
-                char msg[180];
-                snprintf(msg, sizeof(msg),
-                         "data race: '%s' read while mutably captured by sibling spawn", cap->name);
-                diag_add(ck->dl, "R604", cap->line, 1u, msg,
-                         "use distinct vars per spawn or wrap shared state in Cown(T)");
-            }
+static void record_child_access(Checker *ck, ParallelScope *frame, const VarBind *bind,
+                                uint8_t mode, uint32_t line) {
+    if (bind->env_index >= frame->base_env) {
+        if (mode != SPAWN_CHILD_COPY) {
+            diag_add(ck->dl, "R101", line, 1u, "spawn borrow may outlive its binding",
+                     "declare the borrowed value before scope or transfer it with take");
         }
-        for (uint32_t c = 0u; c < sb->capture_count; c++) {
-            const SpawnCapture *cap = &sb->captures[c];
-            all_names[all_cnt++] = cap->name;
-            if (cap->is_mut) {
-                mut_names[mut_cnt++] = cap->name;
-            }
+        return;
+    }
+    uint8_t *prior = &frame->access[bind->env_index];
+    uint8_t conflict = mode == SPAWN_CHILD_WRITE ? UINT8_MAX : SPAWN_CHILD_WRITE;
+    if (mode == SPAWN_CHILD_READ) { conflict |= SPAWN_PARENT_WRITE; }
+    if ((*prior & conflict) != 0u) {
+        diag_add(ck->dl, "R604", line, 1u, "spawn capture conflicts with a concurrent access",
+                 "use a disjoint binding or share state through Cown");
+    }
+    *prior |= mode;
+}
+
+static void check_spawn_loan(Checker *ck, Env *env, const VarBind *ob, const SpawnCapture *cap) {
+    ParallelScope *frame = ck->parallel_scope;
+    if (cap->is_take) {
+        check_scope_parent_access(ck, ob, MODE_TAKE, cap->line, 1u);
+        return;
+    }
+    if (cap->is_mut && ck->loop_depth > frame->loop_depth) {
+        diag_add(ck->dl, "R604", cap->line, 1u, "cannot mutably capture from a loop-nested spawn",
+                 "share mutable state through Cown or move a per-iteration value with take");
+    }
+    uint8_t mode = cap->is_mut ? SPAWN_CHILD_WRITE :
+                   cap->is_copy ? SPAWN_CHILD_COPY : SPAWN_CHILD_READ;
+    record_child_access(ck, frame, ob, mode, cap->line);
+    for (uint32_t i = 0u; i < env->count; i++) {
+        const VarBind *owner = &env->items[i];
+        if (!var_borrows_owner(env, owner, ob)) { continue; }
+        if (owner->moved && ob->is_arena_handle && !ob->is_ptr_view &&
+            strcmp(owner->type_ref->name, "Arena") == 0) { continue; }
+        if (owner->moved) {
+            diag_add(ck->dl, "R101", cap->line, 1u, "spawn captures a borrow of a moved value",
+                     "keep the owner of the borrow alive until scope joins");
         }
+        record_child_access(ck, frame, owner, SPAWN_CHILD_READ, cap->line);
     }
 }
 
-static void check_spawn_capture(Checker *ck, Env *env, VarBind *ob, const SpawnCapture *cap) {
+static bool check_spawn_capture(Checker *ck, Env *env, VarBind *ob, const SpawnCapture *cap,
+                                uint32_t effs) {
     check_no_fn_escape(ck, ob->type_ref, "spawn capture", cap->line, 1u);
+    if (cap->is_take) {
+        if (type_has_any_region(ck->prog, ob->type_ref)) {
+            diag_add(ck->dl, "R101", cap->line, 1u, "cannot transfer a region-bound capture",
+                     "transfer an owned or linear value without a borrowed region");
+            return false;
+        }
+        if (ob->is_free || ob->is_when_cown) {
+            diag_add(ck->dl, "R604", cap->line, 1u, "take capture requires an owned value",
+                     "use an unqualified capture for Free values");
+            return false;
+        }
+        Expr arg = { .kind = EX_VAR, .line = cap->line, .col = 1u };
+        memcpy(arg.u.var_name, cap->name, sizeof(arg.u.var_name));
+        (void)check_expr_var(ck, &arg, env, effs, MODE_TAKE);
+        return true;
+    }
     check_var_access_barriers(ck, ob, cap->is_mut ? MODE_INOUT : MODE_READ, cap->line, 1u);
     closure_record_capture(ck, env, ob, cap->is_mut, cap->line, 1u);
     if (!cap->is_mut) { check_closure_mut_borrow_read(ck, env, ob->name, cap->line, 1u); }
+    return false;
 }
 
-static void check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+static void bind_spawn_capture(Checker *ck, Env *env, Env *child, SpawnCapture *cap,
+                               uint32_t effs, uint32_t scope_depth) {
+    VarBind *ob = env_find(env, cap->name);
+    if (ob == NULL) {
+        diag_add(ck->dl, "R301", cap->line, 1u, "unknown captured variable in spawn",
+                 "declare the variable before spawn");
+        return;
+    }
+    if (ob->moved) {
+        diag_add(ck->dl, "R206", cap->line, 1u, "cannot capture moved variable in spawn",
+                 "capture a live variable");
+    }
+    cap->resolved_type = ob->type_ref;
+    cap->is_copy = !cap->is_take && !cap->is_mut && ob->is_free &&
+                   !type_has_any_region(ck->prog, ob->type_ref) && !has_known_loans(&ob->loans);
+    ParallelScope *frame = ck->parallel_scope;
+    check_spawn_loan(ck, env, ob, cap);
+    ck->parallel_scope = frame->outer;
+    bool takes = check_spawn_capture(ck, env, ob, cap, effs);
+    ck->parallel_scope = frame;
+    child->items[ob->env_index].moved = ob->moved;
+    bool frozen = !cap->is_mut && strcmp(ob->type_ref->name, "FrozenArena") == 0;
+    if (ob->is_linear && !frozen && !cap->is_take) {
+        diag_add(ck->dl, "R604", cap->line, 1u, "cannot borrow linear resource in spawn",
+                 "transfer ownership with 'take' or share a FrozenArena read-only");
+    }
+    if (cap->is_mut) {
+        if (!ob->is_mut && !(ob->is_param && ob->param_mode == MODE_INOUT)) {
+            diag_add(ck->dl, "R302", cap->line, 1u, "cannot mutably capture immutable binding",
+                     "declare with 'var'");
+        }
+        check_owner_lock(ck, env, ob->name, false, false, cap->line, 1u);
+    }
+    VarBind nb = make_local_bind(ck->prog, child, cap->name, ob->type_ref,
+                                 cap->is_mut, false, scope_depth);
+    nb.loans = ob->loans;
+    strncpy(nb.owner_region_param, ob->owner_region_param, RAIN_IDENT_LEN_MAX - 1u);
+    if (frozen && nb.owner_region_param[0] == '\0') {
+        owner_region_for_var(ob, nb.owner_region_param);
+    }
+    nb.is_linear = nb.is_linear && takes;
+    nb.is_param = !takes;
+    nb.param_mode = cap->is_mut ? MODE_INOUT : MODE_READ;
+    env_push(ck, child, nb, cap->line);
+}
+
+static void check_spawn_body(Checker *ck, SpawnBlock *sb, Env *env, TypeRef *ret_ty,
                              uint32_t effs, uint32_t scope_depth) {
-    assert(st->u.scope_st.spawn_count <= RAIN_SCOPE_SPAWN_MAX);
-    if (ck->when_depth > 0u) {
-        diag_add(ck->dl, "R606", st->line, st->col,
-                 "cannot start 'scope' inside a 'when' block",
-                 "spawn concurrent tasks outside 'when' blocks");
+    ParallelScope *frame = ck->parallel_scope;
+    if (frame == NULL || frame->closure_depth != ck->closure_depth ||
+        ck->when_depth > 0u || ck->isolate_depth > 0u) {
+        const char *code = ck->isolate_depth > 0u ? "R608" : ck->when_depth > 0u ? "R606" : "R604";
+        diag_add(ck->dl, code, sb->line, 1u, "spawn requires a scope in the same execution frame",
+                 "put scope outside when/isolate and inside the function launching tasks");
+        return;
     }
-    if (ck->isolate_depth > 0u) {
-        diag_add(ck->dl, "R608", st->line, st->col,
-                 "cannot launch 'scope'/'spawn' tasks inside 'isolate' block",
-                 "run isolate inside individual tasks instead of spawning inside isolate");
-    }
-    check_scope_sibling_races(ck, st);
-    for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-        SpawnBlock *sb = &st->u.scope_st.spawns[s];
-        Env *senv = env_clone(ck, env);
-        uint32_t base_count = senv->count;
-        for (uint32_t c = 0u; c < sb->capture_count; c++) {
-            SpawnCapture *cap = &sb->captures[c];
-            VarBind *ob = env_find(env, cap->name);
-            if (ob == NULL) {
-                char msg[160];
-                snprintf(msg, sizeof(msg), "unknown captured variable '%s' in spawn", cap->name);
-                diag_add(ck->dl, "R301", cap->line, 1u, msg, "declare variable before scope");
-                continue;
+    size_t env_mark = ck->env_arena.offset_bytes;
+    Env *child = env_clone(ck, env);
+    uint32_t base_count = child->count;
+    for (uint32_t c = 0u; c < sb->capture_count; c++) {
+        SpawnCapture *cap = &sb->captures[c];
+        for (uint32_t k = 0u; k < c; k++) {
+            if (strcmp(sb->captures[k].name, cap->name) == 0) {
+                diag_add(ck->dl, "R604", cap->line, 1u, "duplicate capture in spawn list",
+                         "list each captured variable once per spawn");
             }
-            if (ob->moved) {
-                diag_add(ck->dl, "R206", cap->line, 1u, "cannot capture moved variable in spawn",
-                         "capture a live variable");
-            }
-            check_spawn_capture(ck, env, ob, cap);
-            bool is_frozen_ro = !cap->is_mut && strcmp(ob->type_ref->name, "FrozenArena") == 0;
-            if (ob->is_linear && !is_frozen_ro) {
-                diag_add(ck->dl, "R604", cap->line, 1u, "cannot capture linear resource in spawn",
-                         "freeze an Arena for read-only parallel sharing or keep linear local");
-            }
-            if (cap->is_mut) {
-                if (!ob->is_mut && !(ob->is_param && ob->param_mode == MODE_INOUT)) {
-                    diag_add(ck->dl, "R302", cap->line, 1u,
-                             "cannot mutably capture immutable binding", "declare with 'var'");
-                }
-                check_owner_lock(ck, env, ob->name, false, false, cap->line, 1u);
-            }
-            cap->resolved_type = ob->type_ref;
-            VarBind nb = make_local_bind(ck->prog, senv, cap->name, ob->type_ref,
-                                         cap->is_mut, false, scope_depth + 1u);
-            strncpy(nb.owner_region_param, ob->owner_region_param, RAIN_IDENT_LEN_MAX - 1u);
-            if (is_frozen_ro && nb.owner_region_param[0] == '\0') {
-                owner_region_for_var(ob, nb.owner_region_param);
-            }
-            nb.is_param = true;
-            nb.param_mode = cap->is_mut ? MODE_INOUT : MODE_READ;
-            env_push(ck, senv, nb, cap->line);
         }
-        uint32_t prev_sd = ck->spawn_depth;
-        uint32_t prev_sm = ck->spawn_min_scope;
-        ck->spawn_depth += 1u;
-        ck->spawn_min_scope = scope_depth + 1u;
-        bool sret = check_block(ck, sb->body, sb->body_count, senv,
+        bind_spawn_capture(ck, env, child, cap, effs, scope_depth + 1u);
+    }
+    uint32_t prev_sm = ck->spawn_min_scope;
+    ck->spawn_depth += 1u;
+    ck->spawn_min_scope = scope_depth + 1u;
+    ck->parallel_scope = NULL;
+    bool returned = check_block(ck, sb->body, sb->body_count, child,
                                 ret_ty, effs, scope_depth + 1u);
-        intersect_cown_neqs(env, senv);
-        ck->spawn_depth = prev_sd;
-        ck->spawn_min_scope = prev_sm;
-        if (!sret && base_count + sb->capture_count <= senv->count) {
-            check_unconsumed_from(ck, senv, base_count + sb->capture_count,
-                                  sb->line, "spawn block exit");
-        }
+    ck->parallel_scope = frame;
+    ck->spawn_depth -= 1u;
+    ck->spawn_min_scope = prev_sm;
+    intersect_cown_neqs(env, child);
+    if (!returned) { check_unconsumed_from(ck, child, base_count, sb->line, "spawn block exit"); }
+    ck->env_arena.offset_bytes = env_mark;
+}
+
+static bool check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                             uint32_t effs, uint32_t scope_depth) {
+    if (ck->when_depth > 0u || ck->isolate_depth > 0u) {
+        diag_add(ck->dl, ck->when_depth > 0u ? "R606" : "R608", st->line, st->col,
+                 "cannot start 'scope' inside when or isolate",
+                 "put the parallel scope outside when and isolate");
     }
+    ParallelScope frame = { .outer = ck->parallel_scope, .base_env = env->count,
+                            .loop_depth = ck->loop_depth, .closure_depth = ck->closure_depth };
+    ck->parallel_scope = &frame;
+    const uint32_t saved_managed = ck->managed_depth;
+    if (saved_managed == RAIN_MANAGED_COUNT_MAX) {
+        diag_add(ck->dl, "R003", st->line, st->col, "too many active cleanups",
+                 "split the function into smaller helpers");
+    } else {
+        ck->managed_depth++;
+    }
+    size_t env_mark = ck->env_arena.offset_bytes;
+    Env *child = env_clone(ck, env);
+    bool returned = check_block(ck, st->u.scope_st.body, st->u.scope_st.body_count, child,
+                                ret_ty, effs, scope_depth + 1u);
+    ck->managed_depth = saved_managed;
+    ck->parallel_scope = frame.outer;
+    if (!returned) {
+        check_unconsumed_from(ck, child, env->count, st->line, "scope block exit");
+        for (uint32_t k = 0u; k < env->count; k++) { env->items[k] = child->items[k]; }
+        intersect_cown_neqs(env, child);
+    }
+    ck->env_arena.offset_bytes = env_mark;
+    return returned;
 }
 
 static void loop_push_frame(Checker *ck, const Env *env) {
@@ -2462,12 +2592,51 @@ static bool valid_effect_handler(uint32_t bit, const char *h) {
     if (bit == EFF_PROCESS) {
         return strcmp(h, "MockProcess") == 0 || strcmp(h, "OsProcess") == 0;
     }
+    if (bit == EFF_SIGNAL) { return strcmp(h, "MockSignal") == 0 || strcmp(h, "OsSignal") == 0; }
     if (bit == EFF_ALLOC) {
         return strcmp(h, "SysAlloc") == 0 || strcmp(h, "HeapAlloc") == 0 ||
                strcmp(h, "MockAlloc") == 0;
     }
     if (bit == EFF_FFI) { return strcmp(h, "AuditedFfi") == 0; }
     return false;
+}
+
+static bool check_stmt_handle(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                              uint32_t effs, uint32_t scope_depth) {
+    uint32_t added = effect_bit_by_name(st->u.handle_st.effect);
+    if (added == EFF_PANIC) {
+        diag_add(ck->dl, "R501", st->line, st->col,
+                 "cannot discharge 'Panic' with a 'handle' block",
+                 "use 'isolate { ... }' to catch traps and panics");
+        added = 0u;
+    } else if (!valid_effect_handler(added, st->u.handle_st.handler)) {
+        diag_add(ck->dl, "R501", st->line, st->col,
+                 "unknown capability effect or invalid handler name in 'handle'",
+                 "use valid effect/handler pair (e.g. handle Net with Blocking/MockNet)");
+    } else if (added == EFF_FFI && ck->prog->is_lib_module) {
+        diag_add(ck->dl, "R502", st->line, st->col,
+                 "handle Ffi with AuditedFfi is only permitted in the entry module",
+                 "expose 'with Ffi' on public functions so callers opt in explicitly");
+    }
+    Env *henv = env_clone(ck, env);
+    bool bumped = ck->managed_depth < RAIN_MANAGED_COUNT_MAX;
+    if (!bumped) {
+        diag_add(ck->dl, "R003", st->line, st->col,
+                 "too many nested with/defer/handle scopes", "split function into smaller helpers");
+    } else {
+        ck->managed_depth += 1u;
+    }
+    bool hret = check_block(ck, st->u.handle_st.body, st->u.handle_st.body_count,
+                            henv, ret_ty, effs | added, scope_depth + 1u);
+    if (bumped) { ck->managed_depth -= 1u; }
+    if (!hret) {
+        check_unconsumed_from(ck, henv, env->count, st->line, "handle block exit");
+    }
+    for (uint32_t k = 0u; k < env->count; k++) {
+        env->items[k] = henv->items[k];
+    }
+    intersect_cown_neqs(env, henv);
+    return hret;
 }
 
 static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
@@ -2486,7 +2655,10 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     if (st->kind == ST_RETRY) { return check_stmt_retry(ck, st, env); }
     if (st->kind == ST_YIELD) { return check_stmt_yield(ck, st, env, ret_ty, effs); }
     if (st->kind == ST_SCOPE) {
-        check_stmt_scope(ck, st, env, ret_ty, effs, scope_depth);
+        return check_stmt_scope(ck, st, env, ret_ty, effs, scope_depth);
+    }
+    if (st->kind == ST_SPAWN) {
+        check_spawn_body(ck, st->u.spawn_st, env, ret_ty, effs, scope_depth);
         return false;
     }
     if (st->kind == ST_WHILE) {
@@ -2504,34 +2676,7 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     if (st->kind == ST_BREAK || st->kind == ST_CONTINUE) {
         return check_stmt_break_continue(ck, st, env);
     }
-    uint32_t added = effect_bit_by_name(st->u.handle_st.effect);
-    if (added == EFF_PANIC) {
-        diag_add(ck->dl, "R501", st->line, st->col,
-                 "cannot discharge 'Panic' with a 'handle' block",
-                 "use 'isolate { ... }' to catch traps and panics");
-        added = 0u;
-    } else if (!valid_effect_handler(added, st->u.handle_st.handler)) {
-        diag_add(ck->dl, "R501", st->line, st->col,
-                 "unknown capability effect or invalid handler name in 'handle'",
-                 "use valid effect/handler pair (e.g. handle Net with Blocking/MockNet)");
-    }
-    Env *henv = env_clone(ck, env);
-    if (ck->managed_depth >= RAIN_MANAGED_COUNT_MAX) {
-        diag_add(ck->dl, "R003", st->line, st->col,
-                 "too many nested with/defer/handle scopes", "split function into smaller helpers");
-    }
-    ck->managed_depth += 1u;
-    bool hret = check_block(ck, st->u.handle_st.body, st->u.handle_st.body_count,
-                            henv, ret_ty, effs | added, scope_depth + 1u);
-    ck->managed_depth -= 1u;
-    if (!hret) {
-        check_unconsumed_from(ck, henv, env->count, st->line, "handle block exit");
-    }
-    for (uint32_t k = 0u; k < env->count; k++) {
-        env->items[k] = henv->items[k];
-    }
-    intersect_cown_neqs(env, henv);
-    return hret;
+    return check_stmt_handle(ck, st, env, ret_ty, effs, scope_depth);
 }
 
 static void check_stmt_let(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
@@ -2557,7 +2702,13 @@ static void check_stmt_let(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     if (st->u.let_st.is_mut) {
         check_no_fn_escape(ck, t, "mutable 'var' binding", st->line, st->col);
     }
-    if (annot != NULL && !type_assignable(t, annot)) {
+    bool cown_erase = annot != NULL && strcmp(t->name, "Cown") == 0 && t->arg1 != NULL &&
+                      strcmp(annot->name, "Cown") == 0 && annot->arg1 == NULL;
+    if (cown_erase) {
+        diag_add(ck->dl, "R101", st->line, st->col,
+                 "cannot erase scoped cown region via unregioned Cown annotation",
+                 "omit the ': Cown(...)' annotation to preserve the scoped cown lifetime");
+    } else if (annot != NULL && !type_assignable(t, annot)) {
         char want[96];
         char got[96];
         char msg[240];
@@ -2572,7 +2723,8 @@ static void check_stmt_let(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         strncpy(frozen_reg, t->arg1->name, RAIN_IDENT_LEN_MAX - 1u);
         t = type_make(ck->arena, "FrozenArena", t->arg0, NULL);
     }
-    if (annot != NULL && strcmp(annot->name, "FrozenArena") != 0 && type_assignable(t, annot)) {
+    if (!cown_erase && annot != NULL && strcmp(annot->name, "FrozenArena") != 0 &&
+        type_assignable(t, annot)) {
         t = annot;
     }
     st->u.let_st.inferred_type = t;
@@ -2668,6 +2820,7 @@ static bool check_stmt(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         case ST_RETRY:
         case ST_YIELD:
         case ST_SCOPE:
+        case ST_SPAWN:
         case ST_HANDLE: return check_stmt_control(ck, st, env, ret_ty, effs, scope_depth);
     }
     return false;
@@ -2774,6 +2927,7 @@ static bool is_sync_builtin_name(const char *c) {
            strncmp(c, "udp_", 4u) == 0 || strncmp(c, "unix_", 5u) == 0 ||
            strncmp(c, "dir_", 4u) == 0 || strcmp(c, "dns_resolve") == 0 ||
            strcmp(c, "proc_run") == 0 || strcmp(c, "clock_sleep_ms") == 0 ||
+           strcmp(c, "signal_wait") == 0 || strcmp(c, "tcp_accept_for") == 0 ||
            strcmp(c, "stdio_read_line") == 0 ||
            strncmp(c, "net_", 4u) == 0 || strncmp(c, "file_", 5u) == 0 ||
            strcmp(c, "sim_yield") == 0 || strcmp(c, "sim_net_partition") == 0 ||
@@ -2974,7 +3128,7 @@ static bool stmt_has_flag_extra(FlagScan *scan, const Stmt *st, bool scope_only)
 }
 
 static bool stmt_has_flag(FlagScan *scan, const Stmt *st, bool scope_only) {
-    if (st->kind == ST_SCOPE) { return true; }
+    if (st->kind == ST_SCOPE || st->kind == ST_SPAWN) { return true; }
     if (st->kind == ST_WHEN) {
         if (!scope_only) { return true; }
         for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
@@ -3524,6 +3678,22 @@ static void check_one_fn(Checker *ck, FnDef *fn) {
 static void check_post_sync_block(const Program *prog, DiagList *dl, Stmt *const *stmts,
                                   uint32_t count, bool in_when, bool in_iso);
 
+static void check_post_sync_fn(const Program *prog, DiagList *dl, const char *mod,
+                               const char *name, uint32_t line, uint32_t col,
+                               bool in_when, bool in_iso) {
+    const FnDef *cf = find_fn_def(prog, mod, name);
+    if (cf != NULL && in_when && cf->uses_cown_sync) {
+        diag_add(dl, "R606", line, col,
+                 "call inside when transitively uses cown sync via Map/Set key impl",
+                 "move call or Map/Set operation outside when block");
+    }
+    if (cf != NULL && in_iso && cf->uses_scope) {
+        diag_add(dl, "R608", line, col,
+                 "call inside isolate transitively launches scope via Map/Set key impl",
+                 "move call or Map/Set operation outside isolate block");
+    }
+}
+
 static void check_post_sync_expr(const Program *prog, DiagList *dl, const Expr *e,
                                  bool in_when, bool in_iso) {
     if (e == NULL) { return; }
@@ -3561,21 +3731,51 @@ static void check_post_sync_expr(const Program *prog, DiagList *dl, const Expr *
     } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
         check_post_sync_block(prog, dl, e->u.closure->body,
                               e->u.closure->body_count, in_when, in_iso);
+    } else if (e->kind == EX_FN_REF) {
+        check_post_sync_fn(prog, dl, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name,
+                           e->line, e->col, in_when, in_iso);
     } else if (e->kind == EX_CALL) {
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             check_post_sync_expr(prog, dl, e->u.call.args[i].expr, in_when, in_iso);
         }
-        const FnDef *cf = find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
-        if (cf != NULL && in_when && cf->uses_cown_sync) {
-            diag_add(dl, "R606", e->line, e->col,
-                     "call inside when transitively uses cown sync via Map/Set key impl",
-                     "move call or Map/Set operation outside when block");
+        check_post_sync_fn(prog, dl, e->u.call.callee_mod, e->u.call.callee,
+                           e->line, e->col, in_when, in_iso);
+    }
+}
+
+static void check_post_sync_stmt_extra(const Program *prog, DiagList *dl, const Stmt *st,
+                                       bool in_when, bool in_iso) {
+    if (st->kind == ST_WITH) {
+        check_post_sync_expr(prog, dl, st->u.with_st.init, in_when, in_iso);
+        check_post_sync_fn(prog, dl, st->u.with_st.close_mod, st->u.with_st.close_fn,
+                           st->line, st->col, in_when, in_iso);
+        check_post_sync_block(prog, dl, st->u.with_st.body, st->u.with_st.body_count,
+                              in_when, in_iso);
+    } else if (st->kind == ST_WITH_COWN) {
+        check_post_sync_expr(prog, dl, st->u.with_cown_st.init, in_when, in_iso);
+        if (st->u.with_cown_st.has_close) {
+            check_post_sync_fn(prog, dl, st->u.with_cown_st.close_mod,
+                               st->u.with_cown_st.close_fn, st->line, st->col, in_when, in_iso);
         }
-        if (cf != NULL && in_iso && cf->uses_scope) {
-            diag_add(dl, "R608", e->line, e->col,
-                     "call inside isolate transitively launches scope via Map/Set key impl",
-                     "move call or Map/Set operation outside isolate block");
+        check_post_sync_block(prog, dl, st->u.with_cown_st.body, st->u.with_cown_st.body_count,
+                              in_when, in_iso);
+    } else if (st->kind == ST_DEFER) {
+        check_post_sync_fn(prog, dl, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
+                           st->line, st->col, in_when, in_iso);
+    } else if (st->kind == ST_WHEN) {
+        for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+            check_post_sync_block(prog, dl, st->u.when_st.arms[a].body,
+                                  st->u.when_st.arms[a].body_count, true, in_iso);
         }
+    } else if (st->kind == ST_SCOPE) {
+        check_post_sync_block(prog, dl, st->u.scope_st.body, st->u.scope_st.body_count,
+                              in_when, in_iso);
+    } else if (st->kind == ST_SPAWN) {
+        check_post_sync_block(prog, dl, st->u.spawn_st->body, st->u.spawn_st->body_count,
+                              in_when, in_iso);
+    } else if (st->kind == ST_HANDLE) {
+        check_post_sync_block(prog, dl, st->u.handle_st.body, st->u.handle_st.body_count,
+                              in_when, in_iso);
     }
 }
 
@@ -3623,27 +3823,8 @@ static void check_post_sync_block(const Program *prog, DiagList *dl, Stmt *const
                 check_post_sync_block(prog, dl, st->u.match_st.arms[a].body,
                                       st->u.match_st.arms[a].body_count, in_when, in_iso);
             }
-        } else if (st->kind == ST_WITH) {
-            check_post_sync_expr(prog, dl, st->u.with_st.init, in_when, in_iso);
-            check_post_sync_block(prog, dl, st->u.with_st.body, st->u.with_st.body_count,
-                                  in_when, in_iso);
-        } else if (st->kind == ST_WITH_COWN) {
-            check_post_sync_expr(prog, dl, st->u.with_cown_st.init, in_when, in_iso);
-            check_post_sync_block(prog, dl, st->u.with_cown_st.body, st->u.with_cown_st.body_count,
-                                  in_when, in_iso);
-        } else if (st->kind == ST_WHEN) {
-            for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
-                check_post_sync_block(prog, dl, st->u.when_st.arms[a].body,
-                                      st->u.when_st.arms[a].body_count, true, in_iso);
-            }
-        } else if (st->kind == ST_SCOPE) {
-            for (uint32_t sp = 0u; sp < st->u.scope_st.spawn_count; sp++) {
-                check_post_sync_block(prog, dl, st->u.scope_st.spawns[sp].body,
-                                      st->u.scope_st.spawns[sp].body_count, in_when, in_iso);
-            }
-        } else if (st->kind == ST_HANDLE) {
-            check_post_sync_block(prog, dl, st->u.handle_st.body, st->u.handle_st.body_count,
-                                  in_when, in_iso);
+        } else {
+            check_post_sync_stmt_extra(prog, dl, st, in_when, in_iso);
         }
     }
 }

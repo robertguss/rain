@@ -135,7 +135,10 @@ static void tcp_and_udp(void) {
     rain_tcp_close_stream(s2.ok); rain_tcp_close_stream(c2.ok);
     rain_tcp_close_listener(same_port.ok);
 #endif
-    Rain_Bytes host = str("localhost");
+    Rain_Bytes host = v6;
+#ifdef RAIN_SIM_MODE
+    host = str("localhost");
+#endif
     RainRes_TcpStream_Int c = rain_tcp_connect(&host, l.ok.port);
     assert(c.is_ok);
     RainRes_TcpStream_Int s = rain_tcp_accept(&l.ok);

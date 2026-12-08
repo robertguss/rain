@@ -62,11 +62,33 @@ static void z_escape(const char *s, char *out, size_t cap) {
     out[w] = '\0';
 }
 
+static bool is_runtime_rain_type(const char *name) {
+    static const char *const exact[] = {
+        "Scope", "ScopeTask", "CapCtx", "WhenLockCtx", "CownHeader",
+        "CleanupEntry", "CleanupFn", "IsolateFrame", "Unwind", "Worker",
+        "SignalChannel", "MockEntry", "MockStore", "MockOpen", "Fiber",
+        "FiberContext", "FiberRegs", "FiberStack", "FiberLocals", "FiberSlot",
+        "FiberQueue", "FdWait", "FdWatch", "SignalFrame"
+    };
+    static const char *const pfx[] = {
+        "SpawnEnv_", "CownCell_", "List_", "Map_", "MapSlot_", "Set_", "SetSlot_",
+        "Arena_", "FrozenArena_", "Pool_", "PoolHandle_", "Handle_", "Cown_", "Fn_"
+    };
+    for (size_t i = 0u; i < sizeof(exact) / sizeof(exact[0]); i++) {
+        if (strcmp(name, exact[i]) == 0) { return true; }
+    }
+    for (size_t i = 0u; i < sizeof(pfx) / sizeof(pfx[0]); i++) {
+        if (strncmp(name, pfx[i], strlen(pfx[i])) == 0) { return true; }
+    }
+    return false;
+}
+
 void c_sym_ident(const char *name, const char *std_pfx, const char *gen_pfx,
                  char *buf, size_t cap) {
     assert(name != NULL);
     assert(buf != NULL);
-    if (strchr(name, '$') == NULL && strchr(name, 'Z') == NULL) {
+    bool rt_clash = strcmp(std_pfx, "Rain_") == 0 && is_runtime_rain_type(name);
+    if (!rt_clash && strchr(name, '$') == NULL && strchr(name, 'Z') == NULL) {
         snprintf(buf, cap, "%s%s", std_pfx, name);
         return;
     }
@@ -109,7 +131,7 @@ static bool is_c_reserved_word(const char *s) {
 void c_safe_ident(const char *name, char buf[96]) {
     assert(name != NULL);
     assert(buf != NULL);
-    if (strncmp(name, "rk_", 3u) == 0 || is_c_reserved_word(name)) {
+    if (name[0] == '_' || strncmp(name, "rk_", 3u) == 0 || is_c_reserved_word(name)) {
         snprintf(buf, 96, "rk_%s", name);
     } else {
         snprintf(buf, 96, "%s", name);
@@ -616,28 +638,43 @@ static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t cou
                                  st->u.when_st.arms[a].body_count, emit_res);
             }
         } else if (st->kind == ST_SCOPE) {
-            for (uint32_t s = 0u; s < st->u.scope_st.spawn_count; s++) {
-                scan_block_types(tc, st->u.scope_st.spawns[s].body,
-                                 st->u.scope_st.spawns[s].body_count, emit_res);
-            }
+            scan_block_types(tc, st->u.scope_st.body, st->u.scope_st.body_count, emit_res);
+        } else if (st->kind == ST_SPAWN) {
+            scan_block_types(tc, st->u.spawn_st->body, st->u.spawn_st->body_count, emit_res);
         } else if (st->kind == ST_HANDLE) {
             scan_block_types(tc, st->u.handle_st.body, st->u.handle_st.body_count, emit_res);
         }
     }
 }
 
+static void emit_isolate_storage(FILE *o) {
+    fputs("\nenum { RAIN_ISOLATE_MAX = 32u, RAIN_CLEANUP_MAX = 512u };\n"
+          "typedef void (*Rain_CleanupFn)(void *);\n"
+          "typedef struct { Rain_CleanupFn fn; void *ctx; } Rain_CleanupEntry;\n"
+          "typedef struct { jmp_buf jb; uint32_t cleanup_mark; int64_t trap_code; }"
+          " Rain_IsolateFrame;\n"
+          "typedef struct {\n"
+          "    Rain_CleanupEntry cleanups[RAIN_CLEANUP_MAX];\n"
+          "    Rain_IsolateFrame isolates[RAIN_ISOLATE_MAX];\n"
+          "    uint32_t cleanup_top, isolate_top;\n"
+          "} Rain_Unwind;\n"
+          "__attribute__((weak)) _Thread_local Rain_Unwind g_rain_thread_unwind;\n"
+          "static inline Rain_Unwind *rain_existing_unwind(void) {\n"
+          "    if (!rain_fiber_active()) return &g_rain_thread_unwind;\n"
+          "    return g_rain_fiber_locals->slots[RAIN_SLOT_UNWIND].data;\n"
+          "}\n"
+          "static inline Rain_Unwind *rain_current_unwind(void) {\n"
+          "    Rain_Unwind *unwind = rain_existing_unwind();\n"
+          "    if (unwind) return unwind;\n"
+          "    return rain_fiber_local(RAIN_SLOT_UNWIND, sizeof(Rain_Unwind), NULL, NULL);\n"
+          "}\n"
+          "#define g_rain_cleanup_top (rain_current_unwind()->cleanup_top)\n"
+          "#define g_rain_isolates (rain_current_unwind()->isolates)\n"
+          "#define g_rain_isolate_top (rain_current_unwind()->isolate_top)\n", o);
+}
+
 static void emit_isolate_runtime(FILE *o) {
-    fprintf(o, "\nenum { RAIN_ISOLATE_MAX = 32u, RAIN_CLEANUP_MAX = 512u };\n");
-    fprintf(o, "typedef void (*Rain_CleanupFn)(void *);\n");
-    fprintf(o, "typedef struct { Rain_CleanupFn fn; void *ctx; } Rain_CleanupEntry;\n");
-    fprintf(o, "typedef struct { jmp_buf jb; uint32_t cleanup_mark; int64_t trap_code; }"
-               " Rain_IsolateFrame;\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local Rain_CleanupEntry "
-               "g_rain_cleanups[RAIN_CLEANUP_MAX];\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local uint32_t g_rain_cleanup_top = 0u;\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local Rain_IsolateFrame "
-               "g_rain_isolates[RAIN_ISOLATE_MAX];\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local uint32_t g_rain_isolate_top = 0u;\n");
+    emit_isolate_storage(o);
     fprintf(o, "__attribute__((weak)) _Atomic int64_t g_rain_live_allocs = 0LL;\n");
     fprintf(o, "__attribute__((weak)) _Atomic bool g_rain_leak_checked = false;\n");
     fprintf(o, "static inline void rain_alloc_inc(void) {\n"
@@ -651,24 +688,37 @@ static void emit_isolate_runtime(FILE *o) {
     fprintf(o, "    if (chk && chk[0] == '1' && live != 0LL) {\n");
     fprintf(o, "        fprintf(stderr, \"RAIN_LEAK_DETECTED: %%lld\\n\", (long long)live);\n");
     fprintf(o, "        abort();\n    }\n}\n");
-    fprintf(o, "static inline uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx) {\n");
-    fprintf(o, "    uint32_t m = g_rain_cleanup_top;\n");
-    fprintf(o, "    if (g_rain_isolate_top > 0u) {\n");
-    fprintf(o, "        if (m >= RAIN_CLEANUP_MAX) abort();\n");
-    fprintf(o, "        g_rain_cleanups[m] = (Rain_CleanupEntry){ fn, ctx };\n");
-    fprintf(o, "        g_rain_cleanup_top = m + 1u;\n    }\n    return m;\n}\n");
-    fprintf(o, "static inline void rain_cleanup_pop_to(uint32_t mark) {\n");
-    fprintf(o, "    if (g_rain_cleanup_top > mark) g_rain_cleanup_top = mark;\n}\n");
-    fprintf(o, "static _Noreturn void rain_trap(int64_t code) {\n");
-    fprintf(o, "    if (g_rain_isolate_top > 0u) {\n");
-    fprintf(o, "        uint32_t idx = --g_rain_isolate_top;\n");
-    fprintf(o, "        Rain_IsolateFrame *f = &g_rain_isolates[idx];\n");
-    fprintf(o, "        f->trap_code = code;\n");
-    fprintf(o, "        while (g_rain_cleanup_top > f->cleanup_mark) {\n");
-    fprintf(o, "            g_rain_cleanup_top -= 1u;\n");
-    fprintf(o, "            Rain_CleanupEntry ce = g_rain_cleanups[g_rain_cleanup_top];\n");
-    fprintf(o, "            ce.fn(ce.ctx);\n        }\n");
-    fprintf(o, "        longjmp(f->jb, 1);\n    }\n    abort();\n}\n");
+    fputs("static inline uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx) {\n"
+          "    Rain_Unwind *unwind = rain_existing_unwind();\n"
+          "    if (!unwind) return 0u;\n"
+          "    uint32_t mark = unwind->cleanup_top;\n"
+          "    if (unwind->isolate_top > 0u) {\n"
+          "        if (mark >= RAIN_CLEANUP_MAX) abort();\n"
+          "        unwind->cleanups[mark] = (Rain_CleanupEntry){ fn, ctx };\n"
+          "        unwind->cleanup_top = mark + 1u;\n"
+          "    }\n"
+          "    return mark;\n"
+          "}\n"
+          "static inline void rain_cleanup_pop_to(uint32_t mark) {\n"
+          "    Rain_Unwind *unwind = rain_existing_unwind();\n"
+          "    if (unwind && unwind->cleanup_top > mark) unwind->cleanup_top = mark;\n"
+          "}\n"
+          "static _Noreturn void rain_trap(int64_t code) {\n"
+          "    Rain_Unwind *unwind = rain_existing_unwind();\n"
+          "    if (unwind && unwind->isolate_top > 0u) {\n"
+          "        uint32_t idx = unwind->isolate_top - 1u;\n"
+          "        uint32_t mark = unwind->isolates[idx].cleanup_mark;\n"
+          "        unwind->isolates[idx].trap_code = code;\n"
+          "        while (unwind->cleanup_top > mark) {\n"
+          "            unwind->cleanup_top -= 1u;\n"
+          "            Rain_CleanupEntry ce = unwind->cleanups[unwind->cleanup_top];\n"
+          "            ce.fn(ce.ctx);\n"
+          "        }\n"
+          "        unwind->isolate_top = idx;\n"
+          "        longjmp(unwind->isolates[idx].jb, 1);\n"
+          "    }\n"
+          "    abort();\n"
+          "}\n", o);
     fprintf(o, "static inline int rain_panic(int64_t code) { rain_trap(code); }\n");
 }
 
@@ -1355,15 +1405,18 @@ static void emit_cown_wait_helpers(FILE *o) {
     fprintf(o, "        if (is_mut[i]) { atomic_fetch_add(&ptrs[i]->version, 1ull);"
                " any = true; }\n    }\n    return any;\n}\n");
     fprintf(o, "static inline void rain_cown_broadcast_if_waiters(void) {\n");
-    fprintf(o, "#ifdef RAIN_SIM_MODE\n    rain_sim_cown_wake(); return;\n#endif\n");
+    fputs("#ifdef RAIN_SIM_MODE\n    rain_sim_cown_wake();\n#else\n"
+          "    if (atomic_load(&g_rain_fiber_cown_waiters) > 0u) rain_fiber_notify();\n", o);
     fprintf(o, "    if (atomic_load(&g_rain_waiters) > 0u) {\n");
     fprintf(o, "        (void)pthread_mutex_lock(&g_rain_wait_mu);\n");
     fprintf(o, "        (void)pthread_cond_broadcast(&g_rain_wait_cv);\n");
-    fprintf(o, "        (void)pthread_mutex_unlock(&g_rain_wait_mu);\n    }\n}\n");
+    fprintf(o, "        (void)pthread_mutex_unlock(&g_rain_wait_mu);\n    }\n#endif\n}\n");
     fprintf(o, "static inline void rain_cown_wait_versions("
                "Rain_CownHeader **ptrs, const uint64_t *snaps, uint32_t count) {\n");
     fprintf(o, "#ifdef RAIN_SIM_MODE\n"
-               "    rain_sim_cown_wait(ptrs, snaps, count); return;\n#endif\n");
+               "    rain_sim_cown_wait(ptrs, snaps, count);\n#else\n");
+    fputs("    if (rain_fiber_active()) { rain_fiber_wait_versions(ptrs, snaps, count); "
+          "return; }\n", o);
     fprintf(o, "    (void)pthread_mutex_lock(&g_rain_wait_mu);\n");
     fprintf(o, "    atomic_fetch_add(&g_rain_waiters, 1u);\n");
     fprintf(o, "    bool changed = false;\n");
@@ -1372,7 +1425,7 @@ static void emit_cown_wait_helpers(FILE *o) {
                " changed = true; break; }\n    }\n");
     fprintf(o, "    if (!changed) (void)pthread_cond_wait(&g_rain_wait_cv, &g_rain_wait_mu);\n");
     fprintf(o, "    atomic_fetch_sub(&g_rain_waiters, 1u);\n");
-    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_wait_mu);\n}\n");
+    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_wait_mu);\n#endif\n}\n");
 }
 
 static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
@@ -1932,7 +1985,7 @@ static void emit_runtime_headers(FILE *o) {
     fprintf(o, "#pragma STDC FP_CONTRACT OFF\n");
     fprintf(o, "#ifdef __linux__\n#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#endif\n");
     fputs("#include <assert.h>\n#include <stdbool.h>\n", o);
-    fputs("#include <stdint.h>\n#include <stdio.h>\n", o);
+    fputs("#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n", o);
     fprintf(o, "#include <stdlib.h>\n#include <string.h>\n#include <limits.h>\n"
                "#include <math.h>\n#include <setjmp.h>\n");
     fprintf(o, "#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
@@ -1940,7 +1993,7 @@ static void emit_runtime_headers(FILE *o) {
     fprintf(o, "#include <fcntl.h>\n#include <unistd.h>\n#include <errno.h>\n"
                "#include <sys/stat.h>\n#include <sys/time.h>\n#include <sys/socket.h>\n"
                "#include <sys/un.h>\n#include <sys/wait.h>\n#include <dirent.h>\n"
-               "#include <netdb.h>\n#include <poll.h>\n#include <spawn.h>\n");
+               "#include <netdb.h>\n#include <poll.h>\n#include <spawn.h>\n#include <signal.h>\n");
     fprintf(o, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
     fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n"
                "#elif defined(__linux__)\n#include <sys/epoll.h>\n"
@@ -1948,6 +2001,12 @@ static void emit_runtime_headers(FILE *o) {
     fputs("static inline int64_t rain_time_add(int64_t t, int64_t advance) {\n"
           "    assert(t >= 0); assert(advance >= 0);\n"
           "    return advance > INT64_MAX - t ? INT64_MAX : t + advance;\n}\n", o);
+    fputs("static inline int64_t rain_monotonic_ms(void) {\n"
+          "    struct timespec ts;\n"
+          "    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) abort();\n"
+          "    if (ts.tv_sec > INT64_MAX / 1000) return INT64_MAX;\n"
+          "    return rain_time_add((int64_t)ts.tv_sec * 1000, ts.tv_nsec / 1000000);\n"
+          "}\n", o);
 }
 
 void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagList *dl) {
@@ -1962,6 +2021,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     fprintf(o, "__attribute__((weak)) _Thread_local bool g_rain_test_has_eq = false;\n");
     fprintf(o, "typedef struct { pthread_mutex_t mu; _Atomic uint64_t version; uint64_t cid; }"
                " Rain_CownHeader;\n");
+    emit_fiber_runtime(o);
     emit_sim_core_runtime(o);
     emit_isolate_runtime(o);
     fprintf(o, "enum { RAIN_BYTES_SSO_MAX = 23u, RAIN_BYTES_HEAP_TAG = 0xFFu };\n");
@@ -2016,6 +2076,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
         emit_list_ops_for(o, prog, tc.lists[i], tc.list_types[i]);
     }
     emit_v06_runtime(o);
+    emit_signal_runtime(o);
     fprintf(o, "\n");
 }
 
@@ -2117,10 +2178,26 @@ static void emit_iface_derive_prefix(FILE *o, const char derives[][RAIN_IDENT_LE
     fprintf(o, ") ");
 }
 
-static void emit_iface_enums_consts(FILE *o, const Program *prog) {
+static void emit_iface_str_lit(FILE *o, const char *bytes, uint32_t length) {
+    fputc('"', o);
+    for (uint32_t i = 0u; i < length; i++) {
+        unsigned char c = (unsigned char)bytes[i];
+        if (c == '\\') { fputs("\\\\", o); }
+        else if (c == '"') { fputs("\\\"", o); }
+        else if (c == '\n') { fputs("\\n", o); }
+        else if (c == '\r') { fputs("\\r", o); }
+        else if (c == '\t') { fputs("\\t", o); }
+        else if (c == '\0') { fputs("\\0", o); }
+        else { fputc((int)c, o); }
+    }
+    fputc('"', o);
+}
+
+static void emit_iface_enums_consts(FILE *o, const Program *prog, bool lines) {
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
         const EnumDef *ed = &prog->enums[i];
         if (!ed->is_pub || strcmp(ed->origin_module, prog->module_name) != 0) { continue; }
+        if (lines) { fprintf(o, "@%u\n", ed->line); }
         if (ed->type_param_count > 0u) {
             emit_iface_derive_prefix(o, ed->derives, ed->derive_count);
         }
@@ -2151,6 +2228,7 @@ static void emit_iface_enums_consts(FILE *o, const Program *prog) {
     for (uint32_t i = 0u; i < prog->const_count; i++) {
         const ConstDef *cd = &prog->consts[i];
         if (!cd->is_pub || strcmp(cd->origin_module, prog->module_name) != 0) { continue; }
+        if (lines) { fprintf(o, "@%u\n", cd->line); }
         if (strcmp(cd->type_ref->name, "Int") == 0) {
             if (cd->int_val == INT64_MIN) {
                 fprintf(o, "pub const %s: Int = (-9223372036854775807 - 1)\n", cd->name);
@@ -2167,15 +2245,17 @@ static void emit_iface_enums_consts(FILE *o, const Program *prog) {
             fprintf(o, "pub const %s: Bool = %s\n", cd->name, cd->bool_val ? "true" : "false");
         } else if (strcmp(cd->type_ref->name, "Bytes") == 0 &&
                    cd->init != NULL && cd->init->kind == EX_STR) {
-            fprintf(o, "pub const %s: Bytes = \"%.*s\"\n", cd->name,
-                    (int)cd->init->u.str_lit.length, cd->init->u.str_lit.bytes);
+            fprintf(o, "pub const %s: Bytes = ", cd->name);
+            emit_iface_str_lit(o, cd->init->u.str_lit.bytes, cd->init->u.str_lit.length);
+            fputc('\n', o);
         } else if (strcmp(cd->type_ref->name, "Slice") == 0 &&
                    cd->init != NULL && cd->init->kind == EX_CALL &&
                    cd->init->u.call.arg_count == 1u &&
                    cd->init->u.call.args[0].expr->kind == EX_STR) {
             const Expr *se = cd->init->u.call.args[0].expr;
-            fprintf(o, "pub const %s: Slice(static) = str_slice(\"%.*s\")\n", cd->name,
-                    (int)se->u.str_lit.length, se->u.str_lit.bytes);
+            fprintf(o, "pub const %s: Slice(static) = str_slice(", cd->name);
+            emit_iface_str_lit(o, se->u.str_lit.bytes, se->u.str_lit.length);
+            fputs(")\n", o);
         }
     }
 }
@@ -2274,13 +2354,14 @@ static void emit_iface_derived_impls(FILE *o, const Program *prog) {
     }
 }
 
-static void emit_iface_traits_impls(FILE *o, const Program *prog) {
+static void emit_iface_traits_impls(FILE *o, const Program *prog, bool lines) {
     for (uint32_t i = 0u; i < prog->trait_count; i++) {
         const TraitDef *td = &prog->traits[i];
         if (!td->is_pub || td->origin_module[0] == '\0' ||
             strcmp(td->origin_module, prog->module_name) != 0) {
             continue;
         }
+        if (lines) { fprintf(o, "@%u\n", td->line); }
         fprintf(o, "pub trait %s {\n", td->name);
         for (uint32_t m = 0u; m < td->method_count; m++) {
             const FnDef *fn = &td->methods[m];
@@ -2332,13 +2413,15 @@ bool emit_iface(const Program *prog, const char *out_path, const char *debug_pat
         diag_add(dl, "R901", 1u, 1u, "cannot open output interface file", "check output path");
         return false;
     }
-    if (debug_path != NULL) { fprintf(o, "@%zu\n%s\n", strlen(debug_path), debug_path); }
+    bool lines = debug_path != NULL;
+    if (lines) { fprintf(o, "@%zu\n%s\n@1\n", strlen(debug_path), debug_path); }
     if (prog->module_name[0] != '\0') {
         fprintf(o, "module %s\n", prog->module_name);
     }
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         const StructDef *sd = &prog->structs[i];
         if (!sd->is_pub || strcmp(sd->origin_module, prog->module_name) != 0) { continue; }
+        if (lines) { fprintf(o, "@%u\n", sd->line); }
         if (sd->type_param_count > 0u || sd->region_param_count > 0u) {
             emit_iface_derive_prefix(o, sd->derives, sd->derive_count);
         }
@@ -2357,8 +2440,8 @@ bool emit_iface(const Program *prog, const char *out_path, const char *debug_pat
         }
         fprintf(o, "}\n");
     }
-    emit_iface_enums_consts(o, prog);
-    emit_iface_traits_impls(o, prog);
+    emit_iface_enums_consts(o, prog, lines);
+    emit_iface_traits_impls(o, prog, lines);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         const FnDef *fn = &prog->fns[i];
         if (!fn->is_pub || fn->is_extern || fn->gen_base[0] != '\0' ||
@@ -2366,7 +2449,7 @@ bool emit_iface(const Program *prog, const char *out_path, const char *debug_pat
             strcmp(fn->name, "main") == 0 || strcmp(fn->origin_module, prog->module_name) != 0) {
             continue;
         }
-        if (debug_path != NULL && fn->type_param_count > 0u) { fprintf(o, "@%u\n", fn->line); }
+        if (lines) { fprintf(o, "@%u\n", fn->line); }
         emit_iface_fn(o, fn);
     }
     if (out_path != NULL) { fclose(o); }

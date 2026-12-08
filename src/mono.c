@@ -72,15 +72,22 @@ static const FnDef *find_gen_fn(const MonoCtx *ctx, const char *mod, const char 
     return NULL;
 }
 
-static TypeRef *menv_find(const MonoEnv *menv, const char *name) {
+static TypeRef *menv_find_upto(const MonoEnv *menv, uint32_t limit, const char *name) {
     assert(menv != NULL);
     assert(name != NULL);
-    for (uint32_t i = menv->count; i > 0u; i--) {
+    uint32_t n = limit < menv->count ? limit : menv->count;
+    for (uint32_t i = n; i > 0u; i--) {
         if (strcmp(menv->vars[i - 1u].name, name) == 0) {
             return menv->vars[i - 1u].ty;
         }
     }
     return NULL;
+}
+
+static TypeRef *menv_find(const MonoEnv *menv, const char *name) {
+    assert(menv != NULL);
+    assert(name != NULL);
+    return menv_find_upto(menv, menv->count, name);
 }
 
 static void menv_push(MonoEnv *menv, const char *name, TypeRef *ty) {
@@ -277,15 +284,14 @@ static void clone_stmt_conc(MonoCtx *ctx, const Stmt *st, Stmt *out,
                                                             st->u.when_st.arms[i].body_count,
                                                             sub, depth + 1u);
         }
-    } else if (st->kind == ST_SCOPE && st->u.scope_st.spawn_count > 0u) {
-        size_t sz = sizeof(SpawnBlock) * (size_t)st->u.scope_st.spawn_count;
-        out->u.scope_st.spawns = (SpawnBlock *)arena_alloc(arena, sz);
-        for (uint32_t i = 0u; i < st->u.scope_st.spawn_count; i++) {
-            out->u.scope_st.spawns[i] = st->u.scope_st.spawns[i];
-            out->u.scope_st.spawns[i].body = clone_block_subst(ctx, st->u.scope_st.spawns[i].body,
-                                                               st->u.scope_st.spawns[i].body_count,
-                                                               sub, depth + 1u);
-        }
+    } else if (st->kind == ST_SCOPE) {
+        out->u.scope_st.body = clone_block_subst(ctx, st->u.scope_st.body,
+                                                  st->u.scope_st.body_count, sub, depth + 1u);
+    } else if (st->kind == ST_SPAWN) {
+        SpawnBlock *sb = (SpawnBlock *)arena_alloc(arena, sizeof(SpawnBlock));
+        *sb = *st->u.spawn_st;
+        sb->body = clone_block_subst(ctx, sb->body, sb->body_count, sub, depth + 1u);
+        out->u.spawn_st = sb;
     } else if (st->kind == ST_HANDLE) {
         out->u.handle_st.body = clone_block_subst(ctx, st->u.handle_st.body,
                                                   st->u.handle_st.body_count, sub, depth + 1u);
@@ -425,6 +431,10 @@ static bool has_nonstatic_region_arg(const Program *prog, const TypeRef *ty, uin
     if (strcmp(ty->name, "WireView") == 0 || strcmp(ty->name, "Handle") == 0 ||
         strcmp(ty->name, "PoolHandle") == 0) {
         return ty->arg1 == NULL || strcmp(ty->arg1->name, "static") != 0;
+    }
+    if (strcmp(ty->name, "Cown") == 0 && ty->arg1 != NULL &&
+        strcmp(ty->arg1->name, "static") != 0) {
+        return true;
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd != NULL && sd->region_param_count > 0u) {
@@ -1424,24 +1434,26 @@ static TypeRef *rewrite_when_or_iso(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     ctx->yield_inferred = NULL;
     if (e->kind == EX_WHEN) {
         for (uint32_t i = 0u; i < e->u.when_ex.arm_count; i++) {
-            MonoEnv sub = *menv;
+            uint32_t saved = menv->count;
             WhenArm *arm = &e->u.when_ex.arms[i];
             for (uint32_t k = 0u; k < arm->cown_count; k++) {
-                TypeRef *ct = menv_find(menv, arm->cowns[k]);
+                TypeRef *ct = menv_find_upto(menv, saved, arm->cowns[k]);
                 if (ct != NULL && strcmp(ct->name, "Cown") == 0 && ct->arg0 != NULL) {
-                    menv_push(&sub, arm->cowns[k], ct->arg0);
+                    menv_push(menv, arm->cowns[k], ct->arg0);
                 }
             }
-            rewrite_block(ctx, arm->body, arm->body_count, &sub, exp_ty, d + 1u);
+            rewrite_block(ctx, arm->body, arm->body_count, menv, exp_ty, d + 1u);
+            menv->count = saved;
         }
         TypeRef *res = exp_ty != NULL ? exp_ty : ctx->yield_inferred;
         ctx->yield_inferred = saved_y;
         return res;
     }
-    MonoEnv sub = *menv;
+    uint32_t saved = menv->count;
     TypeRef *inner_exp = (exp_ty != NULL && strcmp(exp_ty->name, "Result") == 0)
                              ? exp_ty->arg0 : NULL;
-    rewrite_block(ctx, e->u.isolate_ex.body, e->u.isolate_ex.body_count, &sub, inner_exp, d + 1u);
+    rewrite_block(ctx, e->u.isolate_ex.body, e->u.isolate_ex.body_count, menv, inner_exp, d + 1u);
+    menv->count = saved;
     TypeRef *yt = inner_exp != NULL ? inner_exp : ctx->yield_inferred;
     ctx->yield_inferred = saved_y;
     if (exp_ty != NULL) { return exp_ty; }
@@ -1475,7 +1487,7 @@ static TypeRef *rewrite_closure_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     assert(e->u.closure != NULL);
     ClosureData *cd = e->u.closure;
     const FnTypeSig *esig = (exp_ty != NULL) ? exp_ty->fn_sig : NULL;
-    MonoEnv sub = *menv;
+    uint32_t saved = menv->count;
     TypeRef *ty = type_make(ctx->arena, "@fn", NULL, NULL);
     FnTypeSig *sig = (FnTypeSig *)arena_alloc(ctx->arena, sizeof(FnTypeSig));
     sig->param_count = cd->param_count;
@@ -1493,7 +1505,7 @@ static TypeRef *rewrite_closure_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
                                          ? esig->param_modes[i]
                                          : MODE_TAKE);
         sig->param_types[i] = pt;
-        if (pt != NULL) { menv_push(&sub, cd->params[i].name, pt); }
+        if (pt != NULL) { menv_push(menv, cd->params[i].name, pt); }
     }
     if (cd->ret_annot != NULL) { rewrite_type(ctx, cd->ret_annot, e->line, 0u); }
     TypeRef *rt = cd->ret_annot != NULL ? cd->ret_annot
@@ -1502,7 +1514,8 @@ static TypeRef *rewrite_closure_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     sig->ret_type = rt != NULL ? rt : type_make(ctx->arena, "Unit", NULL, NULL);
     sig->effects = (cd->eff_annot & EFF_PANIC) | (esig != NULL ? (esig->effects & EFF_PANIC) : 0u);
     ty->fn_sig = sig;
-    rewrite_block(ctx, cd->body, cd->body_count, &sub, rt, d + 1u);
+    rewrite_block(ctx, cd->body, cd->body_count, menv, rt, d + 1u);
+    menv->count = saved;
     return ty;
 }
 
@@ -1585,7 +1598,7 @@ static void rewrite_match_stmt(MonoCtx *ctx, Stmt *st, MonoEnv *menv,
     const EnumDef *ed = sct != NULL ? find_enum_def(ctx->prog, sct->name) : NULL;
     for (uint32_t i = 0u; i < st->u.match_st.arm_count; i++) {
         MatchArm *arm = &st->u.match_st.arms[i];
-        MonoEnv sub = *menv;
+        uint32_t saved = menv->count;
         if (arm->kind == PAT_ENUM && ed != NULL) {
             if (ed->gen_base[0] != '\0' && strcmp(arm->enum_name, ed->gen_base) == 0) {
                 strcpy(arm->enum_name, ed->name);
@@ -1595,7 +1608,7 @@ static void rewrite_match_stmt(MonoCtx *ctx, Stmt *st, MonoEnv *menv,
                     for (uint32_t b = 0u; b < arm->bind_count && b < ed->variants[v].field_count;
                          b++) {
                         if (!arm->is_discard[b]) {
-                            menv_push(&sub, arm->binds[b], ed->variants[v].fields[b]);
+                            menv_push(menv, arm->binds[b], ed->variants[v].fields[b]);
                         }
                     }
                     break;
@@ -1603,9 +1616,10 @@ static void rewrite_match_stmt(MonoCtx *ctx, Stmt *st, MonoEnv *menv,
             }
         } else if ((arm->kind == PAT_OK || arm->kind == PAT_ERR) && sct != NULL &&
                    strcmp(sct->name, "Result") == 0 && !arm->is_discard[0]) {
-            menv_push(&sub, arm->binds[0], arm->kind == PAT_OK ? sct->arg0 : sct->arg1);
+            menv_push(menv, arm->binds[0], arm->kind == PAT_OK ? sct->arg0 : sct->arg1);
         }
-        rewrite_block(ctx, arm->body, arm->body_count, &sub, fn_ret, d + 1u);
+        rewrite_block(ctx, arm->body, arm->body_count, menv, fn_ret, d + 1u);
+        menv->count = saved;
     }
 }
 
@@ -1660,24 +1674,26 @@ static void rewrite_stmt_for(MonoCtx *ctx, Stmt *st, MonoEnv *menv,
     if (st->kind == ST_FOR_RANGE) {
         (void)rewrite_expr(ctx, st->u.for_range_st.start, menv, NULL, d + 1u);
         (void)rewrite_expr(ctx, st->u.for_range_st.end, menv, NULL, d + 1u);
-        MonoEnv sub = *menv;
-        menv_push(&sub, st->u.for_range_st.var_name, type_make(ctx->arena, "Int", NULL, NULL));
+        uint32_t saved = menv->count;
+        menv_push(menv, st->u.for_range_st.var_name, type_make(ctx->arena, "Int", NULL, NULL));
         rewrite_block(ctx, st->u.for_range_st.body, st->u.for_range_st.body_count,
-                      &sub, fn_ret, d + 1u);
+                      menv, fn_ret, d + 1u);
+        menv->count = saved;
     } else if (st->kind == ST_FOR_EACH) {
         TypeRef *it = rewrite_expr(ctx, st->u.for_each_st.iter, menv, NULL, d + 1u);
-        MonoEnv sub = *menv;
+        uint32_t saved = menv->count;
         if (st->u.for_each_st.has_index) {
-            menv_push(&sub, st->u.for_each_st.index_name,
+            menv_push(menv, st->u.for_each_st.index_name,
                       type_make(ctx->arena, "Int", NULL, NULL));
         }
         TypeRef *elt = type_make(ctx->arena, "Int", NULL, NULL);
         if (it != NULL && strcmp(it->name, "List") == 0 && it->arg0 != NULL) {
             elt = it->arg0;
         }
-        menv_push(&sub, st->u.for_each_st.item_name, elt);
+        menv_push(menv, st->u.for_each_st.item_name, elt);
         rewrite_block(ctx, st->u.for_each_st.body, st->u.for_each_st.body_count,
-                      &sub, fn_ret, d + 1u);
+                      menv, fn_ret, d + 1u);
+        menv->count = saved;
     }
 }
 
@@ -1687,19 +1703,21 @@ static void rewrite_stmt_extra(MonoCtx *ctx, Stmt *st, MonoEnv *menv,
     assert(st != NULL);
     if (st->kind == ST_WITH) {
         TypeRef *it = rewrite_expr(ctx, st->u.with_st.init, menv, NULL, d + 1u);
-        MonoEnv sub = *menv;
-        menv_push(&sub, st->u.with_st.name, it);
-        rewrite_block(ctx, st->u.with_st.body, st->u.with_st.body_count, &sub, fn_ret, d + 1u);
+        uint32_t saved = menv->count;
+        menv_push(menv, st->u.with_st.name, it);
+        rewrite_block(ctx, st->u.with_st.body, st->u.with_st.body_count, menv, fn_ret, d + 1u);
+        menv->count = saved;
         rewrite_closer(ctx, st->u.with_st.close_mod, st->u.with_st.close_fn, it,
                        st->line, st->col);
     } else if (st->kind == ST_WITH_COWN) {
         TypeRef *it = rewrite_expr(ctx, st->u.with_cown_st.init, menv, NULL, d + 1u);
-        MonoEnv sub = *menv;
+        uint32_t saved = menv->count;
         if (it != NULL) {
-            menv_push(&sub, st->u.with_cown_st.name, type_make(ctx->arena, "Cown", it, NULL));
+            menv_push(menv, st->u.with_cown_st.name, type_make(ctx->arena, "Cown", it, NULL));
         }
         rewrite_block(ctx, st->u.with_cown_st.body, st->u.with_cown_st.body_count,
-                      &sub, fn_ret, d + 1u);
+                      menv, fn_ret, d + 1u);
+        menv->count = saved;
         if (st->u.with_cown_st.has_close) {
             rewrite_closer(ctx, st->u.with_cown_st.close_mod, st->u.with_cown_st.close_fn,
                            it, st->line, st->col);
@@ -1710,25 +1728,29 @@ static void rewrite_stmt_extra(MonoCtx *ctx, Stmt *st, MonoEnv *menv,
                        st->line, st->col);
     } else if (st->kind == ST_WHEN) {
         for (uint32_t i = 0u; i < st->u.when_st.arm_count; i++) {
-            MonoEnv sub = *menv;
+            uint32_t saved = menv->count;
             WhenArm *arm = &st->u.when_st.arms[i];
             for (uint32_t k = 0u; k < arm->cown_count; k++) {
-                TypeRef *ct = menv_find(menv, arm->cowns[k]);
+                TypeRef *ct = menv_find_upto(menv, saved, arm->cowns[k]);
                 if (ct != NULL && strcmp(ct->name, "Cown") == 0 && ct->arg0 != NULL) {
-                    menv_push(&sub, arm->cowns[k], ct->arg0);
+                    menv_push(menv, arm->cowns[k], ct->arg0);
                 }
             }
-            rewrite_block(ctx, arm->body, arm->body_count, &sub, fn_ret, d + 1u);
+            rewrite_block(ctx, arm->body, arm->body_count, menv, fn_ret, d + 1u);
+            menv->count = saved;
         }
     } else if (st->kind == ST_SCOPE) {
-        for (uint32_t i = 0u; i < st->u.scope_st.spawn_count; i++) {
-            MonoEnv sub = *menv;
-            rewrite_block(ctx, st->u.scope_st.spawns[i].body,
-                          st->u.scope_st.spawns[i].body_count, &sub, fn_ret, d + 1u);
-        }
+        uint32_t saved = menv->count;
+        rewrite_block(ctx, st->u.scope_st.body, st->u.scope_st.body_count, menv, fn_ret, d + 1u);
+        menv->count = saved;
+    } else if (st->kind == ST_SPAWN) {
+        uint32_t saved = menv->count;
+        rewrite_block(ctx, st->u.spawn_st->body, st->u.spawn_st->body_count, menv, fn_ret, d + 1u);
+        menv->count = saved;
     } else if (st->kind == ST_HANDLE) {
-        MonoEnv sub = *menv;
-        rewrite_block(ctx, st->u.handle_st.body, st->u.handle_st.body_count, &sub, fn_ret, d + 1u);
+        uint32_t saved = menv->count;
+        rewrite_block(ctx, st->u.handle_st.body, st->u.handle_st.body_count, menv, fn_ret, d + 1u);
+        menv->count = saved;
     } else if (st->kind == ST_FOR_RANGE || st->kind == ST_FOR_EACH) {
         rewrite_stmt_for(ctx, st, menv, fn_ret, d);
     } else if (st->kind == ST_CALL) {
@@ -1766,17 +1788,19 @@ static void rewrite_block(MonoCtx *ctx, Stmt **stmts, uint32_t count, MonoEnv *m
             if (ctx->yield_inferred == NULL && yt != NULL) { ctx->yield_inferred = yt; }
         } else if (st->kind == ST_IF) {
             (void)rewrite_expr(ctx, st->u.if_st.cond, menv, NULL, depth + 1u);
-            MonoEnv tenv = *menv;
-            MonoEnv eenv = *menv;
+            uint32_t saved = menv->count;
             rewrite_block(ctx, st->u.if_st.then_stmts, st->u.if_st.then_count,
-                          &tenv, fn_ret, depth + 1u);
+                          menv, fn_ret, depth + 1u);
+            menv->count = saved;
             rewrite_block(ctx, st->u.if_st.else_stmts, st->u.if_st.else_count,
-                          &eenv, fn_ret, depth + 1u);
+                          menv, fn_ret, depth + 1u);
+            menv->count = saved;
         } else if (st->kind == ST_WHILE) {
             (void)rewrite_expr(ctx, st->u.while_st.cond, menv, NULL, depth + 1u);
-            MonoEnv benv = *menv;
+            uint32_t saved = menv->count;
             rewrite_block(ctx, st->u.while_st.body, st->u.while_st.body_count,
-                          &benv, fn_ret, depth + 1u);
+                          menv, fn_ret, depth + 1u);
+            menv->count = saved;
         } else if (st->kind == ST_MATCH) {
             rewrite_match_stmt(ctx, st, menv, fn_ret, depth);
         } else {

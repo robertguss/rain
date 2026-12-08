@@ -1,12 +1,12 @@
 import os
 import pathlib
-import shutil
+import re
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parent
-META = pathlib.Path("/tmp/rain-tla-meta")
 
 
 def resolve_jar() -> pathlib.Path:
@@ -19,14 +19,11 @@ def resolve_jar() -> pathlib.Path:
     return pathlib.Path("/tmp/tla2tools.jar")
 
 
-def main() -> int:
-    jar = resolve_jar()
-    if not jar.is_file():
-        print(f"FAIL [TLA+ TLC] missing {jar}", file=sys.stderr)
-        return 1
-    if META.exists():
-        shutil.rmtree(META)
-    META.mkdir(parents=True, exist_ok=True)
+def run_tlc(
+    jar: pathlib.Path, cfg_text: str, spec_text: str, model: str
+) -> subprocess.CompletedProcess:
+    cfg = f"{model}.cfg"
+    spec = f"{model}.tla"
     cmd = [
         "java",
         "-XX:+UseParallelGC",
@@ -36,22 +33,72 @@ def main() -> int:
         "-workers",
         "1",
         "-metadir",
-        str(META),
+        "states",
         "-config",
-        str(ROOT / "RainCownRuntime.cfg"),
-        str(ROOT / "RainCownRuntime.tla"),
+        cfg,
+        spec,
     ]
-    res = subprocess.run(cmd, text=True, capture_output=True)
-    shutil.rmtree(META, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="rain-tla-") as scratch:
+        (pathlib.Path(scratch) / cfg).write_text(cfg_text)
+        (pathlib.Path(scratch) / spec).write_text(spec_text)
+        return subprocess.run(cmd, cwd=scratch, text=True, capture_output=True)
+
+
+def check_model(jar: pathlib.Path, model: str, properties: str, min_states: int) -> int:
+    cfg_text = (ROOT / f"{model}.cfg").read_text()
+    spec_text = (ROOT / f"{model}.tla").read_text()
+    res = run_tlc(jar, cfg_text, spec_text, model)
+    combined = res.stdout + "\n" + res.stderr
     if res.returncode != 0 or "No error has been found." not in res.stdout:
-        sys.stderr.write(res.stdout + "\n" + res.stderr)
+        sys.stderr.write(combined)
+        return 1
+    if "Warning:" in combined:
+        sys.stderr.write(f"FAIL [TLA+ TLC] {model} emitted warnings:\n{combined}")
         return 1
     distinct = ""
+    found_n = 0
     for line in res.stdout.splitlines():
         if "distinct states found" in line:
             distinct = line.strip()
-    print(f"PASS [v0.2b-2 TLA+ TLC] RainCownRuntime verified (0 deadlocks, 0 lost wakeups, version wait-ticket, lock hierarchy, balance conservation, liveness; {distinct})")
+            m = re.search(r"(\d+)\s+distinct states found", line)
+            if m:
+                found_n = int(m.group(1))
+    if found_n < min_states:
+        sys.stderr.write(f"FAIL [TLA+ TLC] {model} explored only {found_n} < {min_states} states\n")
+        return 1
+    print(f"PASS [TLA+ TLC] {model} verified ({properties}, liveness)\n{distinct}")
     return 0
+
+
+def check_ablation(jar: pathlib.Path) -> int:
+    cfg_text = (ROOT / "RainFiberScheduler.cfg").read_text()
+    spec_text = (ROOT / "RainFiberScheduler.tla").read_text()
+    needle = "THEN IF version # snapshot[f] THEN \"ready\" ELSE state[f]"
+    if spec_text.count(needle) != 1:
+        sys.stderr.write("FAIL [TLA+ TLC] missing ablation site in RainFiberScheduler.tla\n")
+        return 1
+    broken = spec_text.replace(needle, "THEN state[f]")
+    res = run_tlc(jar, cfg_text, broken, "RainFiberScheduler")
+    if res.returncode == 0 or "No error has been found." in res.stdout:
+        sys.stderr.write("FAIL [TLA+ TLC] ablated RainFiberScheduler was NOT caught!\n")
+        return 1
+    print("PASS [TLA+ TLC] negative ablation caught dropped post-drain recheck")
+    return 0
+
+
+def main() -> int:
+    jar = resolve_jar().resolve()
+    if not jar.is_file():
+        print(f"FAIL [TLA+ TLC] missing {jar}", file=sys.stderr)
+        return 1
+    cown = check_model(
+        jar, "RainCownRuntime", "lock order, version waits, balance conservation", 100
+    )
+    fiber = check_model(
+        jar, "RainFiberScheduler", "split drain/recheck, multi-round, scope join", 1000
+    )
+    ablate = check_ablation(jar)
+    return cown | fiber | ablate
 
 
 if __name__ == "__main__":

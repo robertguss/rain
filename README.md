@@ -2,8 +2,10 @@
 
 **An agent-first, formally verified native systems programming language — designed, spiked, and built in the open from day one.**
 
-> **Status: Rain v0.6 (Phases 0–10 Complete) — Second-Class Non-Escaping Closures & Effekt Capabilities, Remote TCP/UDP/DNS + `UnixSocket` + CWE-22 `Dir` + `Entropy`/`Process`, Boundary-Canon `Float64`, `std/{math,path,cli,http,utf8,crypto,json,sort,fmt}`, `rain inspect`/`lsp`/`lock`, Parallel VOPR (`5,000/5,000` HTTP Gateway + `5,000/5,000` Telemetry Node + `5,000/5,000` RESP/KV + `1,000/1,000` Raft-Lite Seeds), Self-Hosted Stage-2 == Stage-3 Parity & `31/31` Lean 4 Locked Soundness Proofs.**
-> Every architectural pillar in [`docs/CHARTER.md`](docs/CHARTER.md), [`docs/REFERENCE.md`](docs/REFERENCE.md), and [`docs/ROADMAP.md`](docs/ROADMAP.md) is implemented in a zero-dependency C17 Stage-0 compiler (`src/`) **with Stage-1 self-hosting (`stage1/rainc1.rain`)**, backed by a conflict-free Bison IELR(1) grammar (`%expect 0`), 31 locked constructive Lean `v4.36.0` soundness theorems + 128 SHA-256-locked definitions + 250-program differential oracle fuzzing, an exhaustive TLA+ TLC model of the real 64-bit version wait-ticket concurrency protocol, a parallel VOPR single-token deterministic simulator (`rain sim --jobs N`) covering TCP/UDP/DNS/UnixSocket/`Dir`/`Entropy`/`Process` and streaming/atomic-rename + torn-write WAL VFS, zero-GC `isolate { ... }` fault containment, zero-ambient OS capabilities (`kqueue`/`epoll` uncolored reactor), `rain.toml` + `rain.lock` + 9 pure-Rain `std/` modules, C17 `#line` DWARF source mapping, SHA-256-pinned C-ABI FFI, dual-OS GitHub Actions CI, and IDE/agent tooling (`rain inspect`, `rain lsp`, `rain lock`, `rain format`, `rain diff`, `rain sim`, `rain mcp`).
+The v0.7 work adds scoped fibers, direct callback specialization, a lexical Signal capability, and an audited OpenSSL 3 kit. See the [architecture plan](docs/research/14-v07-architecture-plan.md) and [pressure tests](docs/research/15-v07-pressure-test.md) for verification and release gates.
+
+> **Status: Rain v0.7 (Phases 0–11 Complete) — Dynamic Scoped M:N Fibers (`kqueue`/`epoll` + ASan/TSan), Direct-Call Closure Specialization (`Sort.sort_by`/`is_sorted_by`/`binary_search_by`), Lexical `Signal` (`OsSignal`/`MockSignal`), Audited OpenSSL 3 TLS 1.3 Kit (`examples/tls_kit/`), `std/{url,base64,log,math,path,cli,http,utf8,crypto,json,sort,fmt}` (12 pure-Rain modules), Cross-File `rain inspect`/`lsp`/`lock`, Parallel VOPR (`5,000/5,000` Edge Proxy + `5,000/5,000` HTTP Gateway + `5,000/5,000` Telemetry Node + `5,000/5,000` RESP/KV + `1,000/1,000` Raft-Lite Seeds), Stage-2 == Stage-3 Parity, Dual TLA+ TLC Models & `34/34` Lean 4 Locked Soundness Proofs.**
+> Every architectural pillar in [`docs/CHARTER.md`](docs/CHARTER.md), [`docs/REFERENCE.md`](docs/REFERENCE.md), and [`docs/ROADMAP.md`](docs/ROADMAP.md) is implemented in a zero-dependency C17 Stage-0 compiler (`src/`) **with Stage-1 self-hosting (`stage1/rainc1.rain`)**, backed by a conflict-free Bison IELR(1) grammar (`%expect 0`), 34 locked constructive Lean `v4.36.0` soundness theorems + 161 SHA-256-locked definitions + 14 tamper checks + 250-program differential oracle fuzzing, exhaustive TLA+ TLC models of both the 64-bit version wait-ticket cown protocol and the split-drain M:N fiber scheduler, a parallel VOPR single-token deterministic simulator (`rain sim --jobs N`) covering TCP/UDP/DNS/UnixSocket/`Dir`/`Entropy`/`Process`/`Signal`/`MockTls` and streaming/atomic-rename + torn-write WAL VFS, zero-GC `isolate { ... }` fault containment, zero-ambient OS capabilities (`kqueue`/`epoll` uncolored M:N fiber reactor), `rain.toml` + `rain.lock` + 12 pure-Rain `std/` modules, C17 `#line` DWARF source mapping, SHA-256-pinned & binary-audited C-ABI FFI (`pkg_config` + OpenSSL 3 TLS 1.3 kit), dual-OS GitHub Actions CI, and IDE/agent tooling (`rain inspect`, `rain lsp`, `rain lock`, `rain format`, `rain diff`, `rain sim`, `rain mcp`).
 
 ---
 
@@ -69,7 +71,7 @@ fn flush_sorted_log(path: read Bytes, aggs: read Map(MetricKey, Float64)) -> Res
 
 ## Quickstart & CLI Reference
 
-Run the entire end-to-end verification suite (Bison IELR(1), Lean 4 31/31 + 128 SHA-256 definition locks + 8 tamper checks + 250-program differential oracle, TLA+ TLC real wait-ticket protocol, ASan/UBSan + TSan + `RAIN_CHECK_LEAKS=1`, 35 native examples, `rain sim --jobs 8` 5,000-seed HTTP Gateway + 5,000-seed Telemetry Node + 5,000-seed RESP/KV + 1,000-seed Raft-lite + 700 workload/feature seeds + bug shrink/replay, 9 `std/` modules + `rain.toml`/`rain.lock`, DWARF `.rain` line tables, FFI tamper checks, `rain inspect`/`lsp`/`format`/`diff`/`mcp`, Stage-1 bootstrap parity, TigerStyle lint, zero-comment & zero-bloat audits):
+Run the entire end-to-end verification suite (Bison IELR(1), Lean 4 34/34 + 161 SHA-256 definition locks + 14 tamper checks + 250-program differential oracle, dual TLA+ TLC models + negative ablation, ASan/UBSan + TSan + `RAIN_CHECK_LEAKS=1`, native examples, `rain sim --jobs 8` 5,000-seed Edge Proxy + 5,000-seed HTTP Gateway + 5,000-seed Telemetry Node + 5,000-seed RESP/KV + 1,000-seed Raft-lite + feature seeds + bug shrink/replay, 12 `std/` modules + `rain.toml`/`rain.lock`, DWARF `.rain` line tables, FFI binary/constructor/header tamper checks, TLS 1.3 handshake/dribble/downgrade checks, `rain inspect`/`lsp`/`format`/`diff`/`mcp`, Stage-1 bootstrap parity, TigerStyle lint, zero-comment & zero-bloat audits):
 
 ```bash
 python3 tests/run_all.py
@@ -81,7 +83,7 @@ python3 tests/run_all.py
 | --- | --- |
 | `python3 tools/rain.py check [--json] [--sanitize] [--forbid-comments] FILE` | Type-, closure-, generic-, trait-, borrow-, NLL-, Wuffs/LUF-bounds/width-, linear-, `isolate`-, ABBA/concurrency-, and effect-check a module |
 | `python3 tools/rain.py inspect [--json] FILE` | Zero-codegen semantic inspection emitting diagnostics, symbols, signatures, effects, and references |
-| `python3 tools/rain.py lsp` | Start zero-dependency stdio JSON-RPC 2.0 Language Server (unsaved-buffer diagnostics, hover, go-to-definition, documentSymbol, formatting) |
+| `python3 tools/rain.py lsp` | Start the stdio language server with cross-file hover and definition, dot completion, workspace and document symbols, unsaved-buffer diagnostics, and formatting |
 | `python3 tools/rain.py lock [MANIFEST_OR_DIR]` | Resolve `{ path }` and `{ git, rev }` dependencies into deterministic SHA-256-verified `rain.lock` |
 | `python3 tools/rain.py build [--release] [--sanitize] [--ffi MANIFEST] FILE [-o OUT]` | Compile multi-module (`rain.toml` + `rain.lock` + `std/`) project + verified FFI archives in global LRU cache |
 | `python3 tools/rain.py run [--release] [--sanitize] [--ffi MANIFEST] FILE` | Build and execute native binary (`-O0` dev or `-O3 -flto=thin` release) |
@@ -108,9 +110,16 @@ python3 tools/rain.py build stage1/rainc1.rain -o /tmp/rainc1 && /tmp/rainc1 emi
 
 All build caches, `.raini` interfaces, `.o` objects, static `.a` FFI archives, pinned git dependencies (`pkgs/`), and executables live exclusively in `~/.cache/rain` (or `$RAIN_CACHE_DIR`) under a strict LRU byte cap — **0 bytes** are ever written into the repository.
 
+The v0.7 [edge proxy](examples/workloads/edge_proxy.rain) listens on `127.0.0.1:8443` with TLS 1.3 and forwards GET and POST to an HTTP upstream. Set `RAIN_EDGE_UPSTREAM_PORT`, `RAIN_EDGE_TOKEN` (16–128 bytes), `RAIN_TLS_CERT`, and `RAIN_TLS_KEY`. The upstream host defaults to `127.0.0.1`. Set `RAIN_EDGE_UPSTREAM`, `RAIN_EDGE_BIND`, or `RAIN_EDGE_PORT` to override the addresses. Requests send the standard Base64 encoding of the configured token as `Authorization: Bearer …`. The proxy stops accepting connections on `SIGTERM` or `SIGINT` and drains the connections it already accepted.
+
+```bash
+python3 -B tools/rain.py run --release examples/workloads/edge_proxy.rain
+python3 -B tests/pr7_edge.py --mode vopr
+```
+
 ---
 
-## Verification Gate Summary (Current `feat/rain-v0.6`)
+## Rain v0.6 verification baseline
 
 | Gate | Tool / Suite | Verified Result |
 | --- | --- | --- |

@@ -17,6 +17,7 @@ typedef struct {
 static const BuiltinSig signatures[] = {
     {"tcp_listen_addr", "Net", true, true, &TY_TCP_LISTENER, {&TY_BYTES, &TY_INT}},
     {"tcp_connect", "Net", true, true, &TY_TCP_STREAM, {&TY_BYTES, &TY_INT}},
+    {"tcp_accept_for", "Net", true, true, &TY_TCP_STREAM, {&TY_TCP_LISTENER, &TY_INT}},
     {"udp_bind_addr", "Net", true, true, &TY_UDP_SOCKET, {&TY_BYTES, &TY_INT}},
     {"udp_send_to_addr", "Net", true, true, &TY_INT, {&TY_UDP_SOCKET, &TY_BYTES, &TY_INT,
                                                      &TY_BYTEBUF}},
@@ -52,6 +53,10 @@ static const BuiltinSig signatures[] = {
     {"clock_sleep_ms", "Clock", true, false, &TY_UNIT, {&TY_INT}},
     {"stdio_read_line", "Stdio", true, true, &TY_INT, {&TY_BYTEBUF, &TY_INT}},
     {"stdio_mock_push_input", "Stdio", false, false, &TY_UNIT, {&TY_BYTES}},
+    {"signal_listen", "Signal", false, true, &TY_UNIT, {&TY_INT}},
+    {"signal_poll", "Signal", false, false, &TY_INT, {NULL}},
+    {"signal_wait", "Signal", true, true, &TY_INT, {&TY_INT}},
+    {"signal_mock_raise", "Signal", false, false, &TY_UNIT, {&TY_INT}},
 };
 
 static const BuiltinSig *lookup_signature(const char *name) {
