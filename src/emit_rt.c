@@ -68,7 +68,7 @@ static bool is_runtime_rain_type(const char *name) {
         "CleanupEntry", "CleanupFn", "IsolateFrame", "Unwind", "Worker",
         "SignalChannel", "MockEntry", "MockStore", "MockOpen", "Fiber",
         "FiberContext", "FiberRegs", "FiberStack", "FiberLocals", "FiberSlot",
-        "FiberQueue", "FdWait", "FdWatch", "SignalFrame"
+        "FiberQueue", "FdWait", "FdWatch", "SignalFrame", "FpState"
     };
     static const char *const pfx[] = {
         "SpawnEnv_", "CownCell_", "List_", "Map_", "MapSlot_", "Set_", "SetSlot_",
@@ -830,6 +830,36 @@ static void emit_float_runtime(FILE *o) {
     fprintf(o, "    if (isnan(x)) { puts(\"NaN\"); return 0; }\n");
     fprintf(o, "    if (isinf(x)) { puts(signbit(x) ? \"-Inf\" : \"Inf\"); return 0; }\n");
     fprintf(o, "    printf(\"%%.17g\\n\", x == 0.0 ? 0.0 : x); return 0;\n}\n");
+}
+
+static void emit_fp_state_runtime(FILE *o) {
+    assert(o != NULL);
+    fputs("#if defined(__x86_64__)\n"
+          "typedef struct { uint32_t mxcsr; uint16_t x87cw; } Rain_FpState;\n"
+          "static inline Rain_FpState rain_fp_save(void) {\n"
+          "    Rain_FpState s = {0};\n"
+          "    __asm__ volatile(\"stmxcsr %0\" : \"=m\"(s.mxcsr) : : \"memory\");\n"
+          "    __asm__ volatile(\"fnstcw %0\" : \"=m\"(s.x87cw) : : \"memory\");\n"
+          "    return s;\n}\n"
+          "static inline void rain_fp_restore(Rain_FpState s) {\n"
+          "    __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(s.mxcsr) : \"memory\");\n"
+          "    __asm__ volatile(\"fldcw %0\" : : \"m\"(s.x87cw) : \"memory\");\n"
+          "}\n"
+          "#elif defined(__aarch64__)\n"
+          "typedef struct { uint64_t fpcr; } Rain_FpState;\n"
+          "static inline Rain_FpState rain_fp_save(void) {\n"
+          "    Rain_FpState s = {0};\n"
+          "    __asm__ volatile(\"mrs %0, fpcr\" : \"=r\"(s.fpcr) : : \"memory\");\n"
+          "    return s;\n}\n"
+          "static inline void rain_fp_restore(Rain_FpState s) {\n"
+          "    __asm__ volatile(\"msr fpcr, %0\" : : \"r\"(s.fpcr) : \"memory\");\n"
+          "}\n"
+          "#else\n"
+          "typedef fenv_t Rain_FpState;\n"
+          "static inline Rain_FpState rain_fp_save(void) {\n"
+          "    Rain_FpState s; (void)fegetenv(&s); return s;\n}\n"
+          "static inline void rain_fp_restore(Rain_FpState s) { (void)fesetenv(&s); }\n"
+          "#endif\n", o);
 }
 
 static void emit_bytes_sso_core(FILE *o) {
@@ -1997,7 +2027,9 @@ static void emit_runtime_headers(FILE *o) {
     fprintf(o, "#include <netinet/in.h>\n#include <arpa/inet.h>\n");
     fprintf(o, "#ifdef __APPLE__\n#include <sys/event.h>\n"
                "#elif defined(__linux__)\n#include <sys/epoll.h>\n"
-               "#include <sys/random.h>\n#endif\n\n");
+               "#include <sys/random.h>\n#endif\n"
+               "#if !defined(__x86_64__) && !defined(__aarch64__)\n"
+               "#include <fenv.h>\n#endif\n\n");
     fputs("static inline int64_t rain_time_add(int64_t t, int64_t advance) {\n"
           "    assert(t >= 0); assert(advance >= 0);\n"
           "    return advance > INT64_MAX - t ? INT64_MAX : t + advance;\n}\n", o);
@@ -2053,6 +2085,7 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     emit_all_user_and_result_types(o, prog, &tc);
     emit_math_runtime(o);
     emit_float_runtime(o);
+    emit_fp_state_runtime(o);
     emit_bytes_runtime(o);
     emit_all_drop_and_clone_ops(o, prog, &tc);
     emit_trait_prim_runtime(o);
