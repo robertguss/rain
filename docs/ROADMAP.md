@@ -148,9 +148,9 @@ Backed by [`docs/research/12-v06-architecture-plan.md`](research/12-v06-architec
 
 ---
 
-## Phase 11 — Rain v0.7
+## Phase 11 — Rain v0.7 *(Complete)*
 
-The [architecture plan](research/14-v07-architecture-plan.md) records the design decisions. The [pressure-test report](research/15-v07-pressure-test.md) records measured results. [PR #6](https://github.com/robertguss/rain/pull/6) tracks Ubuntu and macOS verification for the current revision.
+The [architecture plan](research/14-v07-architecture-plan.md) records the design decisions. The [pressure-test report](research/15-v07-pressure-test.md) records measured results. [PR #6](https://github.com/robertguss/rain/pull/6) merged Ubuntu and macOS verification for v0.7.
 
 - [x] Dynamic scoped spawn with linear capture transfer and guarded M:N fibers under `IoUring`, plus deterministic simulation, Lean theorem #32, and the fiber scheduler TLC model.
 - [x] Direct-call specialization for statically known callbacks, comparator-based search and sortedness checks, and Lean theorem #33.
