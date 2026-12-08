@@ -22,9 +22,16 @@ KIND_MAP = {
 COMPLETION_KIND = {"function": 3, "struct": 22, "enum": 13, "trait": 8, "const": 21}
 
 
-def uri_to_path(uri: str) -> pathlib.Path:
+def uri_to_path(uri: str) -> Optional[pathlib.Path]:
+    if not isinstance(uri, str) or not uri:
+        return None
     parsed = urllib.parse.urlparse(uri)
-    return pathlib.Path(urllib.parse.unquote(parsed.path)).resolve()
+    if parsed.scheme != "file" or not parsed.path:
+        return None
+    try:
+        return pathlib.Path(urllib.parse.unquote(parsed.path)).resolve()
+    except (OSError, ValueError):
+        return None
 
 
 def read_lsp_message(stream: Any) -> Optional[Dict[str, Any]]:
@@ -37,13 +44,20 @@ def read_lsp_message(stream: Any) -> Optional[Dict[str, Any]]:
         if line == "":
             break
         if line.lower().startswith("content-length:"):
-            content_length = int(line.split(":", 1)[1].strip())
-    if content_length is None:
+            try:
+                content_length = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                return None
+    if content_length is None or content_length < 0 or content_length > 16 * 1024 * 1024:
         return None
     body = stream.read(content_length)
-    if not body:
+    if not body or len(body) < content_length:
         return None
-    return json.loads(body.decode("utf-8"))
+    try:
+        msg = json.loads(body.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        return None
+    return msg if isinstance(msg, dict) else None
 
 
 def write_lsp_message(stream: Any, payload: Dict[str, Any]) -> None:
@@ -105,7 +119,10 @@ def inspection_error(path, message):
 
 
 def compiler_json(cmd, path):
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return inspection_error(path, "compiler inspection timed out")
     if result.returncode in (0, 1) and result.stdout:
         try:
             payload = json.loads(result.stdout)
@@ -222,36 +239,94 @@ class RainLspServer:
         self.rainc = rain_cli.ensure_rainc(rain_cli.cache_root(), sanitize=False)
         self.docs: Dict[str, str] = {}
         self.cache: Dict[str, Dict[str, Any]] = {}
+        self.good_cache: Dict[str, Dict[str, Any]] = {}
         self.dependencies = {}
         self.workspace_roots: List[pathlib.Path] = []
         self.workspace_cache = {}
         self.shutdown_req = False
 
     def set_workspace(self, params):
-        folders = params.get("workspaceFolders") or []
-        uris = [item["uri"] for item in folders] or [params.get("rootUri") or ""]
-        self.workspace_roots = [uri_to_path(uri) for uri in uris
-                                if urllib.parse.urlparse(uri).scheme == "file"]
-        if not self.workspace_roots and params.get("rootPath"):
-            self.workspace_roots.append(pathlib.Path(params["rootPath"]).resolve())
+        if not isinstance(params, dict):
+            return
+        folders = params.get("workspaceFolders")
+        uris: List[str] = []
+        if isinstance(folders, list):
+            for item in folders:
+                if isinstance(item, dict) and isinstance(item.get("uri"), str):
+                    uris.append(item["uri"])
+        if not uris and isinstance(params.get("rootUri"), str):
+            uris = [params["rootUri"]]
+        roots: List[pathlib.Path] = []
+        for uri in uris:
+            p = uri_to_path(uri)
+            if p is not None:
+                roots.append(p)
+        if not roots and isinstance(params.get("rootPath"), str) and params["rootPath"]:
+            roots.append(pathlib.Path(params["rootPath"]).resolve())
+        self.workspace_roots = roots
+
+    def is_allowed_path(self, path: pathlib.Path) -> bool:
+        for doc_uri in self.docs:
+            dp = uri_to_path(doc_uri)
+            if dp is not None and dp == path:
+                return True
+        for deps in self.dependencies.values():
+            if path in deps:
+                return True
+        std_root = (self.rain_cli.REPO_ROOT / "std").resolve()
+        cache_dir = self.rain_cli.cache_root().resolve()
+        for root in (*self.workspace_roots, std_root, cache_dir):
+            if path.is_relative_to(root):
+                return True
+        return False
+
+    def resolve_allowed_uri(self, uri: str) -> Optional[pathlib.Path]:
+        path = uri_to_path(uri)
+        if path is None or not self.is_allowed_path(path):
+            return None
+        return path
 
     def text(self, uri):
         if uri in self.docs:
             return self.docs[uri]
-        return uri_to_path(uri).read_text(encoding="utf-8")
+        path = self.resolve_allowed_uri(uri)
+        if path is None:
+            raise OSError("disallowed URI")
+        return path.read_text(encoding="utf-8")
 
     def inspect_uri(self, uri):
-        buffers = {uri_to_path(key): text for key, text in self.docs.items()}
+        path = self.resolve_allowed_uri(uri)
+        if path is None:
+            return inspection_error(uri, "disallowed URI")
+        buffers = {}
+        for key, text in self.docs.items():
+            kp = uri_to_path(key)
+            if kp is not None:
+                buffers[kp] = text
         self.dependencies[uri] = set()
-        info = inspect_project(self.rain_cli, self.rainc, uri_to_path(uri), buffers,
+        info = inspect_project(self.rain_cli, self.rainc, path, buffers,
                                inputs=self.dependencies[uri])
         self.cache[uri] = info
+        if info.get("file") == str(path) and (
+            info.get("symbols") or info.get("imported_symbols") or info.get("references")
+        ):
+            self.good_cache[uri] = info
+        return info
+
+    def cached_info(self, uri):
+        path = self.resolve_allowed_uri(uri)
+        if path is None:
+            return None
+        info = self.cache.get(uri) or self.inspect_uri(uri)
+        if info.get("file") != str(path):
+            return self.good_cache.get(uri)
         return info
 
     def build_diagnostics_notif(self, uri, info):
         diags = []
         lines = self.docs.get(uri, "").split("\n")
-        foreign = info.get("file") and pathlib.Path(info["file"]) != uri_to_path(uri)
+        path = uri_to_path(uri)
+        foreign = bool(info.get("file") and path is not None and pathlib.Path(info["file"]) != path)
         for d in info.get("diagnostics", []):
             msg = d["message"]
             if d.get("fix_hint"):
@@ -266,12 +341,18 @@ class RainLspServer:
                 "params": {"uri": uri, "diagnostics": diags}}
 
     def target(self, uri, line, character):
-        info = self.cache.get(uri) or self.inspect_uri(uri)
-        if info.get("file") != str(uri_to_path(uri)) or not (
+        path = self.resolve_allowed_uri(uri)
+        if path is None:
+            return None
+        info = self.cached_info(uri)
+        if not info or info.get("file") != str(path) or not (
             info.get("symbols") or info.get("references")
         ):
             return None
-        lines = self.text(uri).split("\n")
+        try:
+            lines = self.text(uri).split("\n")
+        except (OSError, UnicodeError):
+            return None
         for item in [*info.get("references", []), *info.get("symbols", [])]:
             if item["line"] != line + 1:
                 continue
@@ -281,8 +362,9 @@ class RainLspServer:
             if "def_module" not in item:
                 return uri, item
             if "def_file" in item:
-                path = pathlib.Path(item["def_file"])
-                dest = next((u for u in self.docs if uri_to_path(u) == path), path.as_uri())
+                def_path = pathlib.Path(item["def_file"])
+                dest = next((u for u in self.docs if uri_to_path(u) == def_path),
+                            def_path.as_uri())
                 return dest, {**item, "line": item["def_line"], "col": item["def_col"]}
             for sym in info["symbols"]:
                 if (sym["line"], sym["col"]) == (item.get("def_line"), item.get("def_col")):
@@ -302,17 +384,23 @@ class RainLspServer:
         dest, item = hit
         try:
             lines = self.text(dest).split("\n")
-        except OSError:
+        except (OSError, UnicodeError):
             return None
         rng = source_range(lines, item["line"], item["col"], len(item["name"]))
         return {"uri": dest, "range": rng}
 
     def handle_symbols(self, uri):
-        info = self.cache.get(uri) or self.inspect_uri(uri)
+        path = self.resolve_allowed_uri(uri)
+        if path is None:
+            return []
+        info = self.cached_info(uri)
         out = []
-        if info.get("file") != str(uri_to_path(uri)) or not info.get("symbols"):
+        if not info or info.get("file") != str(path) or not info.get("symbols"):
             return out
-        lines = self.text(uri).split("\n")
+        try:
+            lines = self.text(uri).split("\n")
+        except (OSError, UnicodeError):
+            return []
         for sym in info.get("symbols", []):
             rng = source_range(lines, sym["line"], sym["col"], len(sym["name"]))
             out.append({"name": sym["name"], "detail": sym["signature"],
@@ -320,11 +408,15 @@ class RainLspServer:
         return out
 
     def handle_completion(self, uri, line, character):
+        if self.resolve_allowed_uri(uri) is None:
+            return []
         qualifier = qualified_prefix(self.text(uri), line, character)
         if qualifier is None:
             return []
         module, prefix = qualifier
-        info = self.cache.get(uri) or self.inspect_uri(uri)
+        info = self.cached_info(uri)
+        if not info:
+            return []
         hits = [symbol for symbol in info.get("imported_symbols", [])
                 if symbol["origin_module"] == module and symbol["name"].startswith(prefix)]
         return [{"label": symbol["name"], "detail": symbol["signature"],
@@ -332,9 +424,13 @@ class RainLspServer:
                 for symbol in sorted(hits, key=lambda item: item["name"])]
 
     def workspace_files(self):
-        files = {uri_to_path(uri) for uri in self.docs}
+        files = set()
+        for uri in self.docs:
+            p = uri_to_path(uri)
+            if p is not None:
+                files.add(p)
         for info in self.cache.values():
-            files.update(pathlib.Path(item["origin_file"]) for item in
+            files.update(pathlib.Path(item["origin_file"]).resolve() for item in
                          info.get("imported_symbols", []) if item.get("origin_file"))
         for root in self.workspace_roots:
             for directory, children, names in os.walk(root):
@@ -343,7 +439,10 @@ class RainLspServer:
                     if name.endswith(".rain"):
                         path = pathlib.Path(directory) / name
                         if not path.is_symlink():
-                            files.add(path)
+                            files.add(path.resolve())
+        for stale in list(self.workspace_cache):
+            if stale not in files or not stale.is_file():
+                del self.workspace_cache[stale]
         return sorted(files)
 
     def workspace_module(self, path, overlay):
@@ -362,19 +461,30 @@ class RainLspServer:
         return info
 
     def handle_workspace_symbol(self, query):
-        overlays = {uri_to_path(uri): uri for uri in self.docs}
+        if not isinstance(query, str):
+            query = ""
+        overlays = {}
+        for uri in self.docs:
+            p = uri_to_path(uri)
+            if p is not None:
+                overlays[p] = uri
         out = []
         query = query.casefold()
         for path in self.workspace_files():
             uri = overlays.get(path, path.as_uri())
+            in_ws = any(path.is_relative_to(root) for root in self.workspace_roots)
             try:
                 info = self.workspace_module(path, self.docs.get(uri))
                 module = info["module"]
-                matches = [sym for sym in info["symbols"]
-                           if query in f"{module}.{sym['name']}".casefold()]
+                matches = [
+                    sym for sym in info["symbols"]
+                    if (in_ws or sym.get("exported", False))
+                    and query in f"{module}.{sym['name']}".casefold()
+                ]
                 if not matches:
                     continue
-                lines = self.text(uri).split("\n")
+                lines = (self.docs[uri] if uri in self.docs else path.read_text(encoding="utf-8")
+                         ).split("\n")
             except (OSError, UnicodeError):
                 continue
             for sym in matches:
@@ -386,7 +496,9 @@ class RainLspServer:
 
     def refresh(self, stream, changed):
         path = uri_to_path(changed)
-        for uri in self.docs:
+        if path is None:
+            return
+        for uri in list(self.docs):
             if uri != changed and path not in self.dependencies.get(uri, ()):
                 continue
             info = self.inspect_uri(uri)
@@ -396,8 +508,13 @@ class RainLspServer:
         import rain_format
         text = self.docs.get(uri)
         if text is None:
-            p = uri_to_path(uri)
-            text = p.read_text() if p.is_file() else ""
+            p = self.resolve_allowed_uri(uri)
+            if p is None or not p.is_file():
+                return []
+            try:
+                text = p.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                return []
         try:
             formatted = rain_format.format_rain(text)
         except ValueError:
@@ -412,6 +529,24 @@ class RainLspServer:
             "newText": formatted,
         }]
 
+    def parse_position(self, params) -> Optional[tuple]:
+        pos = params.get("position")
+        if not isinstance(pos, dict):
+            return None
+        line, char = pos.get("line"), pos.get("character")
+        if isinstance(line, bool) or isinstance(char, bool):
+            return None
+        if not isinstance(line, int) or not isinstance(char, int):
+            return None
+        return line, char
+
+    def doc_uri(self, params) -> str:
+        td = params.get("textDocument")
+        if not isinstance(td, dict):
+            return ""
+        uri = td.get("uri")
+        return uri if isinstance(uri, str) else ""
+
     def serve_stdio(self) -> int:
         in_s = sys.stdin.buffer
         out_s = sys.stdout.buffer
@@ -421,7 +556,8 @@ class RainLspServer:
                 return 0
             method = msg.get("method", "")
             req_id = msg.get("id")
-            params = msg.get("params") or {}
+            raw_params = msg.get("params")
+            params = raw_params if isinstance(raw_params, dict) else {}
             if method == "initialize":
                 self.set_workspace(params)
                 write_lsp_message(out_s, {
@@ -446,44 +582,48 @@ class RainLspServer:
             elif method == "exit":
                 return 0 if self.shutdown_req else 1
             elif method == "textDocument/didOpen":
-                td = params.get("textDocument", {})
-                uri = td.get("uri", "")
-                self.docs[uri] = td.get("text", "")
-                self.refresh(out_s, uri)
+                td = params.get("textDocument")
+                uri = self.doc_uri(params)
+                text = td.get("text", "") if isinstance(td, dict) else ""
+                if uri and isinstance(text, str) and uri_to_path(uri) is not None:
+                    self.docs[uri] = text
+                    self.refresh(out_s, uri)
             elif method == "textDocument/didChange":
-                uri = params.get("textDocument", {}).get("uri", "")
-                changes = params.get("contentChanges", [])
-                if changes:
-                    self.docs[uri] = changes[-1].get("text", "")
-                self.refresh(out_s, uri)
+                uri = self.doc_uri(params)
+                changes = params.get("contentChanges")
+                if uri and isinstance(changes, list) and changes and isinstance(changes[-1], dict):
+                    nt = changes[-1].get("text")
+                    if isinstance(nt, str):
+                        self.docs[uri] = nt
+                if uri:
+                    self.refresh(out_s, uri)
             elif method == "textDocument/didClose":
-                uri = params.get("textDocument", {}).get("uri", "")
+                uri = self.doc_uri(params)
                 self.docs.pop(uri, None)
                 self.cache.pop(uri, None)
+                self.good_cache.pop(uri, None)
                 self.dependencies.pop(uri, None)
                 write_lsp_message(out_s, self.build_diagnostics_notif(uri, {}))
                 self.refresh(out_s, uri)
             elif method == "textDocument/hover":
-                uri = params.get("textDocument", {}).get("uri", "")
-                pos = params.get("position", {})
-                res = self.handle_hover(uri, int(pos.get("line", 0)), int(pos.get("character", 0)))
+                uri = self.doc_uri(params)
+                pos = self.parse_position(params)
+                res = self.handle_hover(uri, pos[0], pos[1]) if pos else None
                 write_lsp_message(out_s, {"jsonrpc": "2.0", "id": req_id, "result": res})
             elif method == "textDocument/definition":
-                uri = params.get("textDocument", {}).get("uri", "")
-                pos = params.get("position", {})
-                res = self.handle_definition(
-                    uri, int(pos.get("line", 0)), int(pos.get("character", 0))
-                )
+                uri = self.doc_uri(params)
+                pos = self.parse_position(params)
+                res = self.handle_definition(uri, pos[0], pos[1]) if pos else None
                 write_lsp_message(out_s, {"jsonrpc": "2.0", "id": req_id, "result": res})
             elif method == "textDocument/documentSymbol":
-                uri = params.get("textDocument", {}).get("uri", "")
+                uri = self.doc_uri(params)
                 res = self.handle_symbols(uri)
                 write_lsp_message(out_s, {"jsonrpc": "2.0", "id": req_id, "result": res})
             elif method == "textDocument/completion":
-                uri = params.get("textDocument", {}).get("uri", "")
-                pos = params.get("position", {})
+                uri = self.doc_uri(params)
+                pos = self.parse_position(params)
                 try:
-                    res = self.handle_completion(uri, pos["line"], pos["character"])
+                    res = self.handle_completion(uri, pos[0], pos[1]) if pos else []
                 except (OSError, UnicodeError, KeyError):
                     res = []
                 write_lsp_message(out_s, {"jsonrpc": "2.0", "id": req_id, "result": res})
@@ -491,7 +631,7 @@ class RainLspServer:
                 res = self.handle_workspace_symbol(params.get("query", ""))
                 write_lsp_message(out_s, {"jsonrpc": "2.0", "id": req_id, "result": res})
             elif method == "textDocument/formatting":
-                uri = params.get("textDocument", {}).get("uri", "")
+                uri = self.doc_uri(params)
                 res = self.handle_formatting(uri)
                 write_lsp_message(out_s, {"jsonrpc": "2.0", "id": req_id, "result": res})
             elif req_id is not None:

@@ -52,6 +52,11 @@ value struct Summary {
     p99: Int
 }
 
+value struct Outcome {
+    status: Int,
+    proxied: Bool
+}
+
 struct Message {
     code: Int,
     method: Bytes,
@@ -60,7 +65,7 @@ struct Message {
 }
 
 fn empty_stats() -> Stats {
-    return Stats { started: 0, finished: 0, peak: 0, serving: 0, denied: 0, limited: 0, bad: 0, forwarded: 0, window_start: 0, window_count: 0 }
+    return Stats { started: 0, finished: 0, peak: 0, serving: 0, denied: 0, limited: 0, bad: 0, forwarded: 0, window_start: -1, window_count: 0 }
 }
 
 fn note_connection(stats: Cown(Stats)) -> Int {
@@ -80,7 +85,7 @@ fn note_connection(stats: Cown(Stats)) -> Int {
 
 fn rate_allows(stats: Cown(Stats), now: Int, limit: Int, window: Int) -> Bool {
     let accepted = when (inout stats) {
-        if now >= stats.window_start and now -% stats.window_start >= window {
+        if stats.window_start < 0 or (now >= stats.window_start and now -% stats.window_start >= window) {
             stats.window_start = now
             stats.window_count = 0
         }
@@ -93,34 +98,35 @@ fn rate_allows(stats: Cown(Stats), now: Int, limit: Int, window: Int) -> Bool {
     return accepted
 }
 
-fn finish(stats: Cown(Stats), latency: Cown(List(Int)), id: Int, status: Int, elapsed: Int) -> Unit with Clock, Stdio {
+fn finish(stats: Cown(Stats), latency: Cown(List(Int)), id: Int, outcome: Outcome, elapsed: Int) -> Unit with Clock, Stdio {
     let reading = elapsed
     when (inout latency) {
         if list_len(read latency) < MAX_LATENCIES {
             _ = list_push(inout latency, reading)
         }
     }
+    let status = outcome.status
     var label = "request-failed"
-    if status == 401 {
+    if outcome.proxied {
+        label = "forwarded"
+    } else if status == 401 {
         label = "unauthorized"
     } else if status == 429 {
         label = "rate-limited"
     } else if status == 400 or status == 405 or status == 413 {
         label = "invalid-request"
-    } else if status >= 200 and status < 400 {
-        label = "forwarded"
     }
     _ = Log.emit_stdio("info", read label, id, elapsed)
     when (inout stats) {
         stats.finished +%= 1
-        if status == 401 {
+        if outcome.proxied {
+            stats.forwarded +%= 1
+        } else if status == 401 {
             stats.denied +%= 1
         } else if status == 429 {
             stats.limited +%= 1
         } else if status == 400 or status == 405 or status == 413 {
             stats.bad +%= 1
-        } else if status >= 200 and status < 400 {
-            stats.forwarded +%= 1
         }
     }
 }
@@ -215,12 +221,15 @@ fn decode_request[r](raw: Slice(r), cfg: read Config) -> Result(Message, Int) {
     if not bounded_header(raw) {
         return err(413)
     }
-    let request = try Http.parse_request(raw)
-    if request.is_chunked or request.content_length > MAX_BODY or request.body_offset > MAX_HEADERS {
+    let request = try Http.parse_request_head(raw)
+    if request.is_chunked {
+        return err(400)
+    }
+    if request.content_length > MAX_BODY or request.body_offset > MAX_HEADERS {
         return err(413)
     }
-    if request.total_len != slice_len(raw) {
-        return err(400)
+    if request.total_len > slice_len(raw) {
+        return err(0)
     }
     if not slice_eq(request.method, str_slice("GET")) and not slice_eq(request.method, str_slice("POST")) {
         return err(405)
@@ -242,17 +251,14 @@ fn decode_request[r](raw: Slice(r), cfg: read Config) -> Result(Message, Int) {
 fn inspect_request(raw: read ByteBuf, cfg: read Config) -> Message {
     match buf_slice(read raw, 0, buf_len(read raw)) {
         ok(sl) => {
-            let checked = isolate {
-                match decode_request(sl, read cfg) {
-                    ok(request) => {
-                        yield request
-                    }
-                    err(code) => {
-                        yield failure(code)
-                    }
+            match decode_request(sl, read cfg) {
+                ok(request) => {
+                    return request
+                }
+                err(code) => {
+                    return failure(code)
                 }
             }
-            return unwrap_or(checked, failure(400))
         }
         err(code) => {
             return failure(code)
@@ -263,7 +269,8 @@ fn inspect_request(raw: read ByteBuf, cfg: read Config) -> Message {
 fn read_request[T](stream: inout T, receive: fn(inout T, inout ByteBuf, Int) -> Result(Int, Int), cfg: read Config) -> Result(Message, Int) with Clock {
     let start = clock_now_ms()
     with var input = try buf_new(1024) {
-        for attempt in 0 .. 48 {
+        var reads = 0
+        while reads < MAX_REQUEST {
             let room = MAX_REQUEST -% buf_len(read input)
             if room <= 0 {
                 return ok(failure(413))
@@ -282,6 +289,7 @@ fn read_request[T](stream: inout T, receive: fn(inout T, inout ByteBuf, Int) -> 
                 }
                 return ok(failure(400))
             }
+            reads +%= 1
             let req = inspect_request(read input, read cfg)
             if req.code != 0 {
                 return ok(req)
@@ -312,7 +320,7 @@ fn upstream(request: read Message, cfg: read Config, stats: Cown(Stats), body: i
         stats.serving +%= 1
     }
     var status = 502
-    match Http.request(read cfg.host, cfg.port, read request.method, read request.target, read request.body, inout body) {
+    match Http.request_capped(read cfg.host, cfg.port, read request.method, read request.target, read request.body, MAX_RESPONSE, inout body) {
         ok(code) => {
             status = code
         }
@@ -328,10 +336,10 @@ fn upstream(request: read Message, cfg: read Config, stats: Cown(Stats), body: i
     return ok(status)
 }
 
-fn answer(request: read Message, cfg: read Config, stats: Cown(Stats), response: inout ByteBuf) -> Result(Int, Int) with Net, Clock {
+fn answer(request: read Message, cfg: read Config, stats: Cown(Stats), response: inout ByteBuf) -> Result(Outcome, Int) with Net, Clock {
     if request.code == 2 {
         try write_failure(503, inout response)
-        return ok(503)
+        return ok(Outcome { status: 503, proxied: false })
     }
     if request.code != 200 {
         var rejected = request.code
@@ -339,70 +347,66 @@ fn answer(request: read Message, cfg: read Config, stats: Cown(Stats), response:
             rejected = 400
         }
         try write_failure(rejected, inout response)
-        return ok(rejected)
+        return ok(Outcome { status: rejected, proxied: false })
     }
     let now = clock_now_ms()
     if not rate_allows(stats, now, cfg.limit, cfg.window) {
         try write_failure(429, inout response)
-        return ok(429)
+        return ok(Outcome { status: 429, proxied: false })
     }
     with var body = try buf_new(1024) {
         match upstream(read request, read cfg, stats, inout body) {
             ok(status) => {
                 try Http.write_response_buf(inout response, status, "application/octet-stream", read body, false)
-                return ok(status)
+                return ok(Outcome { status: status, proxied: true })
             }
             err(code) => {
                 try write_failure(code, inout response)
-                return ok(code)
+                return ok(Outcome { status: code, proxied: false })
             }
         }
     } close buf_free(take body)
 }
 
-fn serve_one[T](stream: inout T, receive: fn(inout T, inout ByteBuf, Int) -> Result(Int, Int), send: fn(inout T, read ByteBuf) -> Result(Int, Int), cfg: read Config, stats: Cown(Stats)) -> Result(Int, Int) with Net, Clock {
+fn serve_one[T](stream: inout T, receive: fn(inout T, inout ByteBuf, Int) -> Result(Int, Int), send: fn(inout T, read ByteBuf) -> Result(Int, Int), cfg: read Config, stats: Cown(Stats)) -> Result(Outcome, Int) with Net, Clock {
     let request = try read_request(inout stream, receive, read cfg)
     with var response = try buf_new(256) {
-        let status = try answer(read request, read cfg, stats, inout response)
+        let outcome = try answer(read request, read cfg, stats, inout response)
         let written = try send(inout stream, read response)
         if written != buf_len(read response) {
             return err(1)
         }
-        return ok(status)
+        return ok(outcome)
     } close buf_free(take response)
 }
 
 fn secure_worker(conn: take TlsConn, cfg: read Config, stats: Cown(Stats), latency: Cown(List(Int)), id: Int) -> Unit with Net, Ffi, Clock, Stdio {
     let start = clock_now_ms()
-    var status = 0
+    var outcome = Outcome { status: 0, proxied: false }
     with var socket = conn {
         if is_ok(Tls.tls_handshake(inout socket)) {
-            status = unwrap_or(serve_one(inout socket, |s, b, n| { return Tls.tls_read_buf(inout s, inout b, n) }, |s, b| { return Tls.tls_write_buf(inout s, read b) }, read cfg, stats), 0)
-            if status != 0 {
+            outcome = unwrap_or(serve_one(inout socket, |s, b, n| { return Tls.tls_read_buf(inout s, inout b, n) }, |s, b| { return Tls.tls_write_buf(inout s, read b) }, read cfg, stats), Outcome { status: 0, proxied: false })
+            if outcome.status != 0 {
                 _ = Tls.tls_shutdown(inout socket)
             }
         }
     } close Tls.tls_close(take socket)
-    finish(stats, latency, id, status, clock_now_ms() -% start)
+    finish(stats, latency, id, outcome, clock_now_ms() -% start)
 }
 
 fn plain_worker(conn: take TcpStream, cfg: read Config, stats: Cown(Stats), latency: Cown(List(Int)), id: Int) -> Unit with Net, Clock, Stdio {
     let start = clock_now_ms()
-    var status = 0
+    var outcome = Outcome { status: 0, proxied: false }
     with var socket = conn {
-        status = unwrap_or(serve_one(inout socket, |s, b, n| { return tcp_recv_buf(read s, inout b, n) }, |s, b| { return tcp_send_buf(read s, read b) }, read cfg, stats), 0)
+        outcome = unwrap_or(serve_one(inout socket, |s, b, n| { return tcp_recv_buf(read s, inout b, n) }, |s, b| { return tcp_send_buf(read s, read b) }, read cfg, stats), Outcome { status: 0, proxied: false })
     } close tcp_close_stream(take socket)
-    finish(stats, latency, id, status, clock_now_ms() -% start)
+    finish(stats, latency, id, outcome, clock_now_ms() -% start)
 }
 
 fn next_client(listener: read TcpListener) -> Result(TcpStream, Int) with Net, Signal {
     while signal_poll() == 0 {
         match tcp_accept_for(read listener, 50) {
             ok(stream) => {
-                if signal_poll() != 0 {
-                    tcp_close_stream(take stream)
-                    return err(15)
-                }
                 if not is_ok(tcp_set_timeout(read stream, CLIENT_TIMEOUT)) {
                     tcp_close_stream(take stream)
                     continue
@@ -419,61 +423,69 @@ fn next_client(listener: read TcpListener) -> Result(TcpStream, Int) with Net, S
     return err(15)
 }
 
-fn serve_secure(listener: read TcpListener, ctx: read TlsCtx, cfg: read Config, stats: Cown(Stats), latency: Cown(List(Int))) -> Result(Unit, Int) with Net, Ffi, Clock, Signal, Stdio {
+fn serve_secure(listener: take TcpListener, ctx: read TlsCtx, cfg: read Config, stats: Cown(Stats), latency: Cown(List(Int))) -> Result(Unit, Int) with Net, Ffi, Clock, Signal, Stdio {
     scope {
-        while true {
-            match next_client(read listener) {
-                ok(stream) => {
-                    let id = note_connection(stats)
-                    if id == 0 {
-                        tcp_close_stream(take stream)
-                    } else {
-                        match Tls.tls_attach(read ctx, take stream) {
-                            ok(conn) => {
-                                spawn [take conn, cfg, stats, latency, id] {
-                                    secure_worker(take conn, read cfg, stats, latency, id)
+        with lst = listener {
+            while true {
+                match next_client(read lst) {
+                    ok(stream) => {
+                        let id = note_connection(stats)
+                        if id == 0 {
+                            tcp_close_stream(take stream)
+                        } else {
+                            match Tls.tls_attach(read ctx, take stream) {
+                                ok(conn) => {
+                                    spawn [take conn, cfg, stats, latency, id] {
+                                        secure_worker(take conn, read cfg, stats, latency, id)
+                                    }
                                 }
-                            }
-                            err(_) => {
-                                finish(stats, latency, id, 0, 0)
+                                err(_) => {
+                                    finish(stats, latency, id, Outcome { status: 0, proxied: false }, 0)
+                                }
                             }
                         }
                     }
-                }
-                err(code) => {
-                    if code != 15 {
-                        return err(code)
+                    err(code) => {
+                        if code == 15 {
+                            break
+                        }
+                        if not sim_is_active() {
+                            clock_sleep_ms(5)
+                        }
                     }
-                    break
                 }
             }
-        }
+        } close tcp_close_listener(take lst)
     }
     return ok(())
 }
 
-fn serve_plain(listener: read TcpListener, cfg: read Config, stats: Cown(Stats), latency: Cown(List(Int))) -> Result(Unit, Int) with Net, Clock, Signal, Stdio {
+fn serve_plain(listener: take TcpListener, cfg: read Config, stats: Cown(Stats), latency: Cown(List(Int))) -> Result(Unit, Int) with Net, Clock, Signal, Stdio {
     scope {
-        while true {
-            match next_client(read listener) {
-                ok(conn) => {
-                    let id = note_connection(stats)
-                    if id == 0 {
-                        tcp_close_stream(take conn)
-                    } else {
-                        spawn [take conn, cfg, stats, latency, id] {
-                            plain_worker(take conn, read cfg, stats, latency, id)
+        with lst = listener {
+            while true {
+                match next_client(read lst) {
+                    ok(conn) => {
+                        let id = note_connection(stats)
+                        if id == 0 {
+                            tcp_close_stream(take conn)
+                        } else {
+                            spawn [take conn, cfg, stats, latency, id] {
+                                plain_worker(take conn, read cfg, stats, latency, id)
+                            }
+                        }
+                    }
+                    err(code) => {
+                        if code == 15 {
+                            break
+                        }
+                        if not sim_is_active() {
+                            clock_sleep_ms(5)
                         }
                     }
                 }
-                err(code) => {
-                    if code != 15 {
-                        return err(code)
-                    }
-                    break
-                }
             }
-        }
+        } close tcp_close_listener(take lst)
     }
     return ok(())
 }
@@ -584,21 +596,29 @@ fn run_native() -> Result(Unit, Int) with Net, Files, Ffi, Clock, Env, Signal, S
     try signal_listen(15)
     with cown stats = empty_stats() {
         with cown latency = try list_new(Int, MAX_LATENCIES) {
-            with listener = try tcp_listen_addr(read address, port) {
-                if tls {
-                    let cert_path = try env_get("RAIN_TLS_CERT")
-                    let key_path = try env_get("RAIN_TLS_KEY")
-                    let cert = try file_read(read cert_path)
-                    let key = try file_read(read key_path)
-                    with ctx = try Tls.tls_server_ctx(read cert, read key) {
-                        _ = try Log.emit_stdio("info", "listening-https", tcp_local_port(read listener), 0)
-                        try serve_secure(read listener, read ctx, read cfg, stats, latency)
-                    } close Tls.tls_close_ctx(take ctx)
-                } else {
-                    _ = try Log.emit_stdio("info", "listening-http", tcp_local_port(read listener), 0)
-                    try serve_plain(read listener, read cfg, stats, latency)
+            if tls {
+                let cert_path = try env_get("RAIN_TLS_CERT")
+                let key_path = try env_get("RAIN_TLS_KEY")
+                let cert = try file_read(read cert_path)
+                let key = try file_read(read key_path)
+                with ctx = try Tls.tls_server_ctx(read cert, read key) {
+                    let listener = try tcp_listen_addr(read address, port)
+                    let bound_port = tcp_local_port(read listener)
+                    if not is_ok(Log.emit_stdio("info", "listening-https", bound_port, 0)) {
+                        tcp_close_listener(take listener)
+                        return err(1)
+                    }
+                    try serve_secure(take listener, read ctx, read cfg, stats, latency)
+                } close Tls.tls_close_ctx(take ctx)
+            } else {
+                let listener = try tcp_listen_addr(read address, port)
+                let bound_port = tcp_local_port(read listener)
+                if not is_ok(Log.emit_stdio("info", "listening-http", bound_port, 0)) {
+                    tcp_close_listener(take listener)
+                    return err(1)
                 }
-            } close tcp_close_listener(take listener)
+                try serve_plain(take listener, read cfg, stats, latency)
+            }
             return report(try summarize(stats, latency))
         } close list_free(take latency)
     }
@@ -765,35 +785,41 @@ fn fixture_clients(port: Int, stats: Cown(Stats)) -> Bool with Net, Ffi {
 fn fixture_edge() -> Result(Summary, Int) with Net, Ffi, Clock, Signal, Stdio {
     try signal_listen(15)
     with ctx = try Tls.tls_server_ctx("", "") {
-        with listener = try tcp_listen(0) {
-            let port = tcp_local_port(read listener)
-            with cown stats = empty_stats() {
-                with cown latency = try list_new(Int, 16) {
-                    let done = cown_new(false)
-                    let backend = try tcp_listen(0)
-                    let backend_port = tcp_local_port(read backend)
-                    let cfg = Config { host: "127.0.0.1", port: backend_port, token: "rain-test-token-012345", limit: 1, window: 86400000 }
-                    var clients_ok = false
-                    scope {
-                        spawn [take backend, done] {
-                            fixture_upstream(take backend, done)
-                        }
-                        spawn [port, stats, done, var clients_ok] {
-                            clients_ok = fixture_clients(port, stats)
-                            when (inout done) {
-                                done = true
+        with cown stats = empty_stats() {
+            with cown latency = try list_new(Int, 16) {
+                let done = cown_new(false)
+                let backend = try tcp_listen(0)
+                let backend_port = tcp_local_port(read backend)
+                let cfg = Config { host: "127.0.0.1", port: backend_port, token: "rain-test-token-012345", limit: 1, window: 86400000 }
+                match tcp_listen(0) {
+                    err(code) => {
+                        tcp_close_listener(take backend)
+                        return err(code)
+                    }
+                    ok(listener) => {
+                        let port = tcp_local_port(read listener)
+                        var clients_ok = false
+                        scope {
+                            spawn [take backend, done] {
+                                fixture_upstream(take backend, done)
                             }
-                            signal_mock_raise(15)
+                            spawn [port, stats, done, var clients_ok] {
+                                clients_ok = fixture_clients(port, stats)
+                                when (inout done) {
+                                    done = true
+                                }
+                                signal_mock_raise(15)
+                            }
+                            try serve_secure(take listener, read ctx, read cfg, stats, latency)
                         }
-                        try serve_secure(read listener, read ctx, read cfg, stats, latency)
+                        if not clients_ok {
+                            return err(95)
+                        }
+                        return summarize(stats, latency)
                     }
-                    if not clients_ok {
-                        return err(95)
-                    }
-                    return summarize(stats, latency)
-                } close list_free(take latency)
-            }
-        } close tcp_close_listener(take listener)
+                }
+            } close list_free(take latency)
+        }
     } close Tls.tls_close_ctx(take ctx)
 }
 

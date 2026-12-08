@@ -20,6 +20,7 @@ typedef struct {
     const Token *tokens;
     uint32_t count;
     bool first;
+    bool in_const;
 } RefWalker;
 
 static uint32_t token_index(const RefWalker *rw, uint32_t line, uint32_t col) {
@@ -198,7 +199,8 @@ static void symbol_ref(RefWalker *rw, const Expr *e) {
     } else if (e->kind == EX_ENUM_LIT) {
         const EnumDef *v = find_enum_def(rw->prog, name);
         if (v != NULL) { emit_ref(rw, id, name, "enum", TK_ENUM, v->origin_module, v->line); }
-    } else if (e->is_const_ref) {
+    } else if (e->is_const_ref || e->kind == EX_TYPE_ARG ||
+               (rw->in_const && e->kind == EX_VAR)) {
         const ConstDef *c = find_const_def(rw->prog, name);
         if (c != NULL) { emit_ref(rw, id, name, "const", TK_CONST, c->origin_module, c->line); }
     }
@@ -209,7 +211,8 @@ static void walk_stmts_refs(RefWalker *rw, Stmt **stmts, uint32_t cnt, uint32_t 
 static void walk_expr_refs(RefWalker *rw, const Expr *e, uint32_t d) {
     if (e == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
     if (e->kind == EX_CALL || e->kind == EX_STRUCT_LIT || e->kind == EX_ENUM_LIT ||
-        e->kind == EX_FN_REF || e->is_const_ref) { symbol_ref(rw, e); }
+        e->kind == EX_FN_REF || e->is_const_ref || e->kind == EX_TYPE_ARG ||
+        (rw->in_const && e->kind == EX_VAR)) { symbol_ref(rw, e); }
     if (e->kind == EX_CALL) {
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             walk_expr_refs(rw, e->u.call.args[i].expr, d + 1u);
@@ -249,6 +252,40 @@ static void walk_expr_refs(RefWalker *rw, const Expr *e, uint32_t d) {
     }
 }
 
+static void emit_closer_ref(RefWalker *rw, uint32_t line, uint32_t col, bool after_block,
+                            const char *mod, const char *fn_name) {
+    if (fn_name[0] == '\0') { return; }
+    const FnDef *f = find_fn_def(rw->prog, mod, fn_name);
+    if (f == NULL) { return; }
+    uint32_t i = token_index(rw, line, col);
+    if (after_block) {
+        uint32_t bdepth = 0u, pdepth = 0u;
+        bool opened = false;
+        while (i < rw->count) {
+            TokKind k = rw->tokens[i].kind;
+            if (k == TK_LPAREN) { pdepth++; }
+            else if (k == TK_RPAREN && pdepth > 0u) { pdepth--; }
+            else if (pdepth == 0u && k == TK_LBRACE) { bdepth++; opened = true; }
+            else if (pdepth == 0u && k == TK_RBRACE && opened) {
+                if (bdepth > 0u) { bdepth--; }
+                if (bdepth == 0u) { i++; break; }
+            }
+            i++;
+        }
+        if (i >= rw->count || rw->tokens[i].kind != TK_CLOSE) { return; }
+        i++;
+    } else if (i < rw->count && rw->tokens[i].kind == TK_DEFER) {
+        i++;
+    }
+    if (mod[0] != '\0' && i + 2u < rw->count && rw->tokens[i].kind == TK_UPPER &&
+        rw->tokens[i + 1u].kind == TK_DOT) {
+        i += 2u;
+    }
+    if (i < rw->count && token_named(&rw->tokens[i], fn_name)) {
+        emit_ref(rw, &rw->tokens[i], fn_name, "function", TK_FN, f->origin_module, f->line);
+    }
+}
+
 static void walk_stmt_refs_extra(RefWalker *rw, const Stmt *st, uint32_t d) {
     if (st->kind == ST_MATCH) {
         walk_expr_refs(rw, st->u.match_st.scrutinee, d + 1u);
@@ -259,9 +296,18 @@ static void walk_stmt_refs_extra(RefWalker *rw, const Stmt *st, uint32_t d) {
     } else if (st->kind == ST_WITH) {
         walk_expr_refs(rw, st->u.with_st.init, d + 1u);
         walk_stmts_refs(rw, st->u.with_st.body, st->u.with_st.body_count, d + 1u);
+        emit_closer_ref(rw, st->line, st->col, true, st->u.with_st.close_mod,
+                        st->u.with_st.close_fn);
     } else if (st->kind == ST_WITH_COWN) {
         walk_expr_refs(rw, st->u.with_cown_st.init, d + 1u);
         walk_stmts_refs(rw, st->u.with_cown_st.body, st->u.with_cown_st.body_count, d + 1u);
+        if (st->u.with_cown_st.has_close) {
+            emit_closer_ref(rw, st->line, st->col, true, st->u.with_cown_st.close_mod,
+                            st->u.with_cown_st.close_fn);
+        }
+    } else if (st->kind == ST_DEFER) {
+        emit_closer_ref(rw, st->line, st->col, false, st->u.defer_st.close_mod,
+                        st->u.defer_st.close_fn);
     } else if (st->kind == ST_WHEN) {
         for (uint32_t i = 0u; i < st->u.when_st.arm_count; i++) {
             walk_stmts_refs(rw, st->u.when_st.arms[i].body,
@@ -327,6 +373,36 @@ static const FnDef *checked_body(const Program *checked, const FnDef *fn) {
     return fn;
 }
 
+static void walk_program_refs(RefWalker *rw, const Program *prog, const Program *checked) {
+    rw->first = true;
+    rw->in_const = true;
+    for (uint32_t i = 0u; i < prog->const_count; i++) {
+        const ConstDef *c = &prog->consts[i];
+        if (strcmp(prog->module_name, c->origin_module) == 0 && c->init != NULL) {
+            walk_expr_refs(rw, c->init, 0u);
+        }
+    }
+    rw->in_const = false;
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        const FnDef *fn = &prog->fns[i];
+        if (!fn->is_extern && strcmp(prog->module_name, fn->origin_module) == 0) {
+            fn = checked_body(checked, fn);
+            walk_stmts_refs(rw, fn->body, fn->body_count, 0u);
+        }
+    }
+    for (uint32_t i = 0u; i < prog->impl_count; i++) {
+        const ImplDef *im = &prog->impls[i];
+        if (strcmp(prog->module_name, im->origin_module) != 0) { continue; }
+        for (uint32_t m = 0u; m < im->method_count; m++) {
+            const FnDef *mf = &im->methods[m];
+            walk_stmts_refs(rw, mf->body, mf->body_count, 0u);
+        }
+    }
+    for (uint32_t t = 0u; t < prog->test_count; t++) {
+        walk_stmts_refs(rw, prog->tests[t].body, prog->tests[t].body_count, 0u);
+    }
+}
+
 void inspect_print_json(const Program *prog, const Program *checked, const Token *tokens,
                         uint32_t count, const DiagList *dl, const char *path) {
     assert(dl != NULL);
@@ -338,24 +414,12 @@ void inspect_print_json(const Program *prog, const Program *checked, const Token
     fputs(",\"diagnostics\":[", stdout);
     diag_print_items(dl);
     fputs("],\"symbols\":[", stdout);
-    RefWalker rw = {prog, tokens, count, true};
+    RefWalker rw = {prog, tokens, count, true, false};
     if (prog != NULL) { print_symbols(&rw, false); }
     fputs("],\"imported_symbols\":[", stdout);
     rw.first = true;
     if (prog != NULL) { print_symbols(&rw, true); }
     fputs("],\"references\":[", stdout);
-    if (prog != NULL) {
-        rw.first = true;
-        for (uint32_t i = 0u; i < prog->fn_count; i++) {
-            const FnDef *fn = &prog->fns[i];
-            if (!fn->is_extern && strcmp(prog->module_name, fn->origin_module) == 0) {
-                fn = checked_body(checked, fn);
-                walk_stmts_refs(&rw, fn->body, fn->body_count, 0u);
-            }
-        }
-        for (uint32_t t = 0u; t < prog->test_count; t++) {
-            walk_stmts_refs(&rw, prog->tests[t].body, prog->tests[t].body_count, 0u);
-        }
-    }
+    if (prog != NULL) { walk_program_refs(&rw, prog, checked); }
     fputs("]}\n", stdout);
 }
