@@ -2107,26 +2107,85 @@ inductive ScopedFiberPhase.Step : ScopedFiberPhase → ScopedFiberPhase → Prop
 structure ScopedFiber where
   id : Nat
   borrows : List Nat
+  owned : List Nat
   phase : ScopedFiberPhase
 
 structure FiberScopeState where
   parent : FiberScopePhase
-  frames : List Nat
+  outerFrames : List Nat
+  innerFrames : List Nat
+  availableOwned : List Nat
   pending : Nat
   active : List ScopedFiber
   started : List Nat
   completed : List Nat
 
-def FiberScopeState.start (frames : List Nat) : FiberScopeState :=
-  ⟨.open, frames, 0, [], [], []⟩
+def FiberScopeState.start (frames owned : List Nat) : FiberScopeState :=
+  ⟨.open, frames, [], owned, 0, [], [], []⟩
+
+def natNotIn (xs : List Nat) (x : Nat) : Bool :=
+  match xs with
+  | [] => true
+  | y :: ys => if y = x then false else natNotIn ys x
+
+private theorem natNotIn_true_imp_not_mem (xs : List Nat) (x : Nat)
+    (h : natNotIn xs x = true) : x ∉ xs := by
+  induction xs with
+  | nil => intro hm; cases hm
+  | cons y ys ih =>
+    intro hm
+    unfold natNotIn at h
+    split at h
+    · cases h
+    · next hne =>
+      rcases List.mem_cons.mp hm with rfl | hmem
+      · exact hne rfl
+      · exact ih h hmem
+
+def filterNats (p : Nat → Bool) : List Nat → List Nat
+  | [] => []
+  | x :: xs => if p x then x :: filterNats p xs else filterNats p xs
+
+private theorem filterNats_mem (p : Nat → Bool) (xs : List Nat) (x : Nat)
+    (h : x ∈ filterNats p xs) : x ∈ xs ∧ p x = true := by
+  induction xs with
+  | nil => cases h
+  | cons y ys ih =>
+    unfold filterNats at h
+    cases hp : p y
+    · rw [hp] at h
+      have ⟨hm, ht⟩ := ih h
+      exact ⟨List.mem_cons_of_mem y hm, ht⟩
+    · rw [hp] at h
+      rcases List.mem_cons.mp h with rfl | hmem
+      · exact ⟨List.mem_cons_self .., hp⟩
+      · have ⟨hm, ht⟩ := ih hmem
+        exact ⟨List.mem_cons_of_mem y hm, ht⟩
+
+def natListUnique : List Nat → Prop
+  | [] => True
+  | x :: xs => x ∉ xs ∧ natListUnique xs
+
+def FiberScopeState.ownedDisjoint (s : FiberScopeState) : Prop :=
+  (∀ f, f ∈ s.active → natListUnique f.owned) ∧
+  (∀ f r, f ∈ s.active → r ∈ f.owned → r ∉ s.availableOwned) ∧
+  (∀ f g r, f ∈ s.active → g ∈ s.active → f.id ≠ g.id → r ∈ f.owned → r ∉ g.owned)
 
 inductive FiberScopeStep : FiberScopeState → FiberScopeState → Prop where
-  | spawn {s : FiberScopeState} {borrows : List Nat}
+  | pushInner {s : FiberScopeState} (openScope : s.parent = .open) (frame : Nat) :
+      FiberScopeStep s { s with innerFrames := frame :: s.innerFrames }
+  | popInner {s : FiberScopeState} {frame : Nat} {rest : List Nat}
+      (openScope : s.parent = .open) (eq : s.innerFrames = frame :: rest) :
+      FiberScopeStep s { s with innerFrames := rest }
+  | spawn {s : FiberScopeState} {borrows owned : List Nat}
       (openScope : s.parent = .open)
-      (live : ∀ frame, frame ∈ borrows → frame ∈ s.frames) :
+      (live : ∀ frame, frame ∈ borrows → frame ∈ s.outerFrames)
+      (hasOwned : ∀ r, r ∈ owned → r ∈ s.availableOwned)
+      (nodupOwned : natListUnique owned) :
       FiberScopeStep s { s with
+        availableOwned := filterNats (natNotIn owned) s.availableOwned
         pending := s.pending + 1
-        active := ⟨s.started.length, borrows, .ready none⟩ :: s.active
+        active := ⟨s.started.length, borrows, owned, .ready none⟩ :: s.active
         started := s.started.length :: s.started }
   | schedule {s : FiberScopeState} {before after : List ScopedFiber}
       {f : ScopedFiber} {phase : ScopedFiberPhase}
@@ -2140,52 +2199,91 @@ inductive FiberScopeStep : FiberScopeState → FiberScopeState → Prop where
         pending := s.pending - 1
         active := before ++ after
         completed := f.id :: s.completed }
-  | beginJoin {s : FiberScopeState} (openScope : s.parent = .open) :
+  | beginJoin {s : FiberScopeState} (openScope : s.parent = .open)
+      (innerClosed : s.innerFrames = []) :
       FiberScopeStep s { s with parent := .joining }
   | joined {s : FiberScopeState} (joining : s.parent = .joining) (empty : s.pending = 0) :
       FiberScopeStep s { s with parent := .joined }
   | unwind {s : FiberScopeState} (joined : s.parent = .joined) (count : Nat) :
-      FiberScopeStep s { s with parent := .exited, frames := s.frames.drop count }
+      FiberScopeStep s { s with parent := .exited, outerFrames := s.outerFrames.drop count }
 
-inductive FiberScopeReachable (frames : List Nat) : FiberScopeState → Prop where
-  | start : FiberScopeReachable frames (.start frames)
+inductive FiberScopeReachable (frames owned : List Nat) : FiberScopeState → Prop where
+  | start : FiberScopeReachable frames owned (.start frames owned)
   | step {s t : FiberScopeState} :
-      FiberScopeReachable frames s → FiberScopeStep s t → FiberScopeReachable frames t
+      FiberScopeReachable frames owned s → FiberScopeStep s t →
+      FiberScopeReachable frames owned t
 
 def FiberScopeState.Sound (s : FiberScopeState) : Prop :=
   s.pending = s.active.length ∧
-  (∀ f, f ∈ s.active → ∀ frame, frame ∈ f.borrows → frame ∈ s.frames) ∧
+  (∀ f, f ∈ s.active → ∀ frame, frame ∈ f.borrows → frame ∈ s.outerFrames) ∧
+  (∀ f, f ∈ s.active → f.id < s.started.length) ∧
   (∀ id, id ∈ s.started → (∃ f, f ∈ s.active ∧ f.id = id) ∨ id ∈ s.completed) ∧
+  s.ownedDisjoint ∧
   (s.parent = .joined ∨ s.parent = .exited → s.pending = 0)
 
 private theorem fiber_scope_step_sound {s t : FiberScopeState}
     (hs : s.Sound) (transition : FiberScopeStep s t) : t.Sound := by
-  rcases hs with ⟨hn, hlive, htracked, hclosed⟩
+  rcases hs with ⟨hn, hlive, hlt, htracked, ⟨hnodup, hdisjAvail, hdisjPair⟩, hclosed⟩
   cases transition with
-  | spawn hopen hborrow =>
-    refine ⟨by simp [hn], ?_, ?_, ?_⟩
+  | pushInner _ _ =>
+    exact ⟨hn, hlive, hlt, htracked, ⟨hnodup, hdisjAvail, hdisjPair⟩, hclosed⟩
+  | popInner _ _ =>
+    exact ⟨hn, hlive, hlt, htracked, ⟨hnodup, hdisjAvail, hdisjPair⟩, hclosed⟩
+  | @spawn borrows owned hopen hborrow hhas hnd =>
+    refine ⟨by simp [hn], ?_, ?_, ?_, ⟨?_, ?_, ?_⟩, ?_⟩
     · intro f h
       rcases List.mem_cons.mp h with rfl | h
       · exact hborrow
       · exact hlive _ h
+    · intro f h
+      rcases List.mem_cons.mp h with rfl | h
+      · exact Nat.lt_succ_self _
+      · exact Nat.lt_succ_of_lt (hlt _ h)
     · intro id h
       rcases List.mem_cons.mp h with rfl | h
       · exact Or.inl ⟨_, List.mem_cons_self .., rfl⟩
       · rcases htracked _ h with ⟨f, hf, hid⟩ | hd
         · exact Or.inl ⟨f, List.mem_cons_of_mem _ hf, hid⟩
         · exact Or.inr hd
+    · intro f h
+      rcases List.mem_cons.mp h with rfl | h
+      · exact hnd
+      · exact hnodup _ h
+    · intro f r h hr hmem
+      have hf := filterNats_mem (natNotIn owned) s.availableOwned r hmem
+      rcases List.mem_cons.mp h with rfl | h
+      · exact natNotIn_true_imp_not_mem owned r hf.2 hr
+      · exact hdisjAvail f r h hr hf.1
+    · intro f g r hf hg hne hrf hrg
+      rcases List.mem_cons.mp hf with rfl | hf
+      · rcases List.mem_cons.mp hg with rfl | hg
+        · exact hne rfl
+        · exact hdisjAvail g r hg hrg (hhas r hrf)
+      · rcases List.mem_cons.mp hg with rfl | hg
+        · exact hdisjAvail f r hf hrf (hhas r hrg)
+        · exact hdisjPair f g r hf hg hne hrf hrg
     · intro closed
       rcases closed with h | h <;> cases hopen.symm.trans h
-  | @schedule before after original _ heq _ =>
-    refine ⟨?_, ?_, ?_, hclosed⟩
-    · simpa only [heq, List.length_append, List.length_cons] using hn
-    · intro f h
-      rcases List.mem_append.mp h with hb | ha
-      · exact hlive _ (heq.symm ▸ List.mem_append_left _ hb)
+  | @schedule before after original phase heq _ =>
+    have mem_orig : ∀ f, f ∈ before ++ { original with phase } :: after →
+        ∃ orig, orig ∈ s.active ∧ orig.id = f.id ∧ orig.borrows = f.borrows ∧
+          orig.owned = f.owned := by
+      intro f hf
+      rcases List.mem_append.mp hf with hb | ha
+      · exact ⟨f, heq.symm ▸ List.mem_append_left _ hb, rfl, rfl, rfl⟩
       · rcases List.mem_cons.mp ha with rfl | ha
-        · exact hlive original (heq.symm ▸
-            List.mem_append_right before ((List.mem_cons_self : original ∈ original :: after)))
-        · exact hlive _ (heq.symm ▸ List.mem_append_right _ (List.mem_cons_of_mem _ ha))
+        · exact ⟨original, heq.symm ▸ List.mem_append_right _ (List.mem_cons_self ..),
+            rfl, rfl, rfl⟩
+        · exact ⟨f, heq.symm ▸ List.mem_append_right _ (List.mem_cons_of_mem _ ha),
+            rfl, rfl, rfl⟩
+    refine ⟨?_, ?_, ?_, ?_, ⟨?_, ?_, ?_⟩, hclosed⟩
+    · simpa only [heq, List.length_append, List.length_cons] using hn
+    · intro f hf
+      rcases mem_orig f hf with ⟨o, ho, _, hb, _⟩
+      exact hb ▸ hlive o ho
+    · intro f hf
+      rcases mem_orig f hf with ⟨o, ho, hid, _, _⟩
+      exact hid ▸ hlt o ho
     · intro id h
       rcases htracked id h with ⟨f, hf, hid⟩ | hd
       · rcases List.mem_append.mp (heq ▸ hf) with hb | ha
@@ -2194,14 +2292,28 @@ private theorem fiber_scope_step_sound {s t : FiberScopeState}
           · exact Or.inl ⟨_, List.mem_append_right _ (List.mem_cons_self ..), hid⟩
           · exact Or.inl ⟨_, List.mem_append_right _ (List.mem_cons_of_mem _ ha), hid⟩
       · exact Or.inr hd
-  | finish heq _ =>
-    refine ⟨?_, ?_, ?_, ?_⟩
+    · intro f hf
+      rcases mem_orig f hf with ⟨o, ho, _, _, ho_own⟩
+      exact ho_own ▸ hnodup o ho
+    · intro f r hf hr
+      rcases mem_orig f hf with ⟨o, ho, _, _, ho_own⟩
+      exact hdisjAvail o r ho (ho_own ▸ hr)
+    · intro f g r hf hg hne hrf hrg
+      rcases mem_orig f hf with ⟨of, hof, hidf, _, hownf⟩
+      rcases mem_orig g hg with ⟨og, hog, hidg, _, howng⟩
+      exact hdisjPair of og r hof hog (by rw [hidf, hidg]; exact hne)
+        (hownf ▸ hrf) (howng ▸ hrg)
+  | @finish before after _ _ heq _ =>
+    have mem_sub : ∀ f, f ∈ before ++ after → f ∈ s.active := by
+      intro f hf
+      rcases List.mem_append.mp hf with hb | ha
+      · exact heq.symm ▸ List.mem_append_left _ hb
+      · exact heq.symm ▸ List.mem_append_right _ (List.mem_cons_of_mem _ ha)
+    refine ⟨?_, ?_, ?_, ?_, ⟨?_, ?_, ?_⟩, ?_⟩
     · simp only [hn, heq, List.length_append, List.length_cons, ← Nat.add_assoc,
                  Nat.add_sub_cancel]
-    · intro f h
-      rcases List.mem_append.mp h with hb | ha
-      · exact hlive _ (heq.symm ▸ List.mem_append_left _ hb)
-      · exact hlive _ (heq.symm ▸ List.mem_append_right _ (List.mem_cons_of_mem _ ha))
+    · intro f hf; exact hlive f (mem_sub f hf)
+    · intro f hf; exact hlt f (mem_sub f hf)
     · intro id h
       rcases htracked id h with ⟨f, hf, hid⟩ | hd
       · rcases List.mem_append.mp (heq ▸ hf) with hb | ha
@@ -2210,36 +2322,40 @@ private theorem fiber_scope_step_sound {s t : FiberScopeState}
           · exact Or.inr (List.mem_cons.mpr (Or.inl hid.symm))
           · exact Or.inl ⟨_, List.mem_append_right _ ha, hid⟩
       · exact Or.inr (List.mem_cons_of_mem _ hd)
-    · intro h
-      rw [hclosed h]
-  | beginJoin _ =>
-    refine ⟨hn, hlive, htracked, ?_⟩
+    · intro f hf; exact hnodup f (mem_sub f hf)
+    · intro f r hf hr; exact hdisjAvail f r (mem_sub f hf) hr
+    · intro f g r hf hg hne; exact hdisjPair f g r (mem_sub f hf) (mem_sub g hg) hne
+    · intro h; simp [hclosed h]
+  | beginJoin _ _ =>
+    refine ⟨hn, hlive, hlt, htracked, ⟨hnodup, hdisjAvail, hdisjPair⟩, ?_⟩
     intro closed
     rcases closed with h | h <;> cases h
   | joined _ he =>
-    exact ⟨hn, hlive, htracked, fun _ => he⟩
+    exact ⟨hn, hlive, hlt, htracked, ⟨hnodup, hdisjAvail, hdisjPair⟩, fun _ => he⟩
   | unwind hj _ =>
     have hz := hclosed (Or.inl hj)
     have hempty := List.length_eq_zero_iff.mp (hn.symm.trans hz)
-    refine ⟨hn, ?_, htracked, fun _ => hz⟩
+    refine ⟨hn, ?_, hlt, htracked, ⟨hnodup, hdisjAvail, hdisjPair⟩, fun _ => hz⟩
     intro f hf
     exact False.elim (List.not_mem_nil (hempty ▸ hf))
 
-private theorem reachable_fiber_scope_sound {frames : List Nat} {s : FiberScopeState}
-    (reachable : FiberScopeReachable frames s) : s.Sound := by
+private theorem reachable_fiber_scope_sound {frames owned : List Nat} {s : FiberScopeState}
+    (reachable : FiberScopeReachable frames owned s) : s.Sound := by
   induction reachable with
   | start =>
-    refine ⟨rfl, ?_, ?_, fun _ => rfl⟩
-    · intro _ hf
-      exact False.elim (List.not_mem_nil hf)
-    · intro _ hi
-      exact False.elim (List.not_mem_nil hi)
+    refine ⟨rfl, ?_, ?_, ?_, ⟨?_, ?_, ?_⟩, fun _ => rfl⟩
+    · intro _ hf; exact False.elim (List.not_mem_nil hf)
+    · intro _ hf; exact False.elim (List.not_mem_nil hf)
+    · intro _ hi; exact False.elim (List.not_mem_nil hi)
+    · intro _ hf; exact False.elim (List.not_mem_nil hf)
+    · intro _ _ hf; exact False.elim (List.not_mem_nil hf)
+    · intro _ _ _ hf; exact False.elim (List.not_mem_nil hf)
   | step _ transition ih => exact fiber_scope_step_sound ih transition
 
 private theorem tracked_fibers_all_completed {s : FiberScopeState}
     (hs : s.Sound) (closed : s.parent = .joined ∨ s.parent = .exited) :
     s.active = [] ∧ ∀ id, id ∈ s.started → id ∈ s.completed := by
-  obtain ⟨hn, _, htracked, hclosed⟩ := hs
+  obtain ⟨hn, _, _, htracked, _, hclosed⟩ := hs
   have hempty := List.length_eq_zero_iff.mp (hn.symm.trans (hclosed closed))
   refine ⟨hempty, ?_⟩
   intro id h
@@ -2248,22 +2364,26 @@ private theorem tracked_fibers_all_completed {s : FiberScopeState}
   · exact hc
 
 theorem mn_fiber_scope_join_no_dangling_borrow
-    {frames : List Nat} {s : FiberScopeState} (reachable : FiberScopeReachable frames s) :
-    (∀ f, f ∈ s.active → ∀ frame, frame ∈ f.borrows → frame ∈ s.frames) ∧
+    {frames owned : List Nat} {s : FiberScopeState}
+    (reachable : FiberScopeReachable frames owned s) :
+    (∀ f, f ∈ s.active → ∀ frame, frame ∈ f.borrows → frame ∈ s.outerFrames) ∧
+    s.ownedDisjoint ∧
     (s.parent = .joined ∨ s.parent = .exited →
       s.active = [] ∧ ∀ id, id ∈ s.started → id ∈ s.completed) ∧
-    (∀ t, FiberScopeStep s t → ∀ frame, frame ∈ s.frames → frame ∉ t.frames →
+    (∀ t, FiberScopeStep s t → ∀ frame, frame ∈ s.outerFrames → frame ∉ t.outerFrames →
       ∀ id, id ∈ s.started → id ∈ s.completed) := by
   have hs := reachable_fiber_scope_sound reachable
-  refine ⟨hs.2.1, tracked_fibers_all_completed hs, ?_⟩
+  refine ⟨hs.2.1, hs.2.2.2.2.1, tracked_fibers_all_completed hs, ?_⟩
   intro t transition frame live popped
   cases transition with
   | unwind hj _ => exact (tracked_fibers_all_completed hs (Or.inl hj)).2
-  | spawn | schedule | finish | beginJoin | joined => exact False.elim (popped live)
+  | pushInner | popInner | spawn | schedule | finish | beginJoin | joined =>
+    exact False.elim (popped live)
 
 structure CallbackTarget where
   code : Nat
   captures : Nat
+  envId : Nat
 
 inductive CallbackRoute where
   | indirect (slot : Nat)
@@ -2303,116 +2423,186 @@ def CallbackSite.specialize (known : Nat → Option CallbackTarget) (site : Call
     CallbackSite :=
   { route := site.route.specialize known, operand := site.operand }
 
-def invokeCallbackStep {State Arg Value Err : Type}
-    (target : CallbackTarget) (operand : Nat)
+def specializeWithBudget (known : Nat → Option CallbackTarget) :
+    Nat → List CallbackSite → List CallbackSite
+  | _, [] => []
+  | 0, sites => sites
+  | budget + 1, site :: rest =>
+      site.specialize known :: specializeWithBudget known budget rest
+
+def invokeCallbackStep {State Env Arg Value Err : Type}
+    (target : CallbackTarget) (env : Env) (operand : Nat)
     (evalArg : Nat → State → Except Err Arg × State)
-    (invoke : CallbackTarget → Arg → State → Except Err Value × State)
+    (invoke : CallbackTarget → Env → Arg → State → Except Err Value × State)
     (resume : State → Except Err (List Value) × State)
     (st : State) : Except Err (List Value) × State :=
   match evalArg operand st with
   | (.error err, next) => (.error err, next)
   | (.ok arg, next) =>
-    match invoke target arg next with
+    match invoke target env arg next with
     | (.error err, final) => (.error err, final)
     | (.ok value, changed) =>
       match resume changed with
       | (.error err, final) => (.error err, final)
       | (.ok values, final) => (.ok (value :: values), final)
 
-def invokeCallbacks {State Arg Value Err : Type}
+def invokeCallbacks {State Env Arg Value Err : Type}
     (bindings : Nat → CallbackTarget)
+    (envs : Nat → Env)
     (evalArg : Nat → State → Except Err Arg × State)
-    (invoke : CallbackTarget → Arg → State → Except Err Value × State)
+    (invoke : CallbackTarget → Env → Arg → State → Except Err Value × State)
     (sites : List CallbackSite) : State → Except Err (List Value) × State :=
-  sites.foldr (fun site next => invokeCallbackStep (site.route.resolve bindings)
-    site.operand evalArg invoke next) (fun st => (.ok [], st))
+  sites.foldr (fun site next =>
+    let target := site.route.resolve bindings
+    invokeCallbackStep target (envs target.envId) site.operand evalArg invoke next)
+    (fun st => (.ok [], st))
 
-theorem closure_specialization_preserves_semantics {State Arg Value Err : Type}
-    (bindings : Nat → CallbackTarget) (known : Nat → Option CallbackTarget)
+theorem closure_specialization_preserves_semantics {State Env Arg Value Err : Type}
+    (bindings : Nat → CallbackTarget) (envs : Nat → Env)
+    (known : Nat → Option CallbackTarget)
     (sound : ∀ slot target, known slot = some target → bindings slot = target)
     (evalArg : Nat → State → Except Err Arg × State)
-    (invoke : CallbackTarget → Arg → State → Except Err Value × State)
-    (sites : List CallbackSite) (st : State) :
-    invokeCallbacks bindings evalArg invoke (sites.map (CallbackSite.specialize known)) st =
-      invokeCallbacks bindings evalArg invoke sites st := by
-  induction sites generalizing st with
-  | nil => rfl
+    (invoke : CallbackTarget → Env → Arg → State → Except Err Value × State)
+    (budget : Nat) (sites : List CallbackSite) (st : State) :
+    invokeCallbacks bindings envs evalArg invoke
+        (specializeWithBudget known budget sites) st =
+      invokeCallbacks bindings envs evalArg invoke sites st := by
+  induction sites generalizing budget st with
+  | nil => cases budget <;> rfl
   | cons site rest ih =>
-    change invokeCallbackStep ((site.route.specialize known).resolve bindings)
-        site.operand evalArg invoke
-        (invokeCallbacks bindings evalArg invoke (rest.map (CallbackSite.specialize known))) st =
-      invokeCallbackStep (site.route.resolve bindings) site.operand evalArg invoke
-        (invokeCallbacks bindings evalArg invoke rest) st
-    rw [callback_resolve_specialize bindings known sound]
-    unfold invokeCallbackStep
-    cases evalArg site.operand st with
-    | mk result next =>
-      cases result with
-      | error err => rfl
-      | ok arg =>
-        dsimp only
-        cases invoke (site.route.resolve bindings) arg next with
-        | mk output changed =>
-          cases output with
-          | error err => rfl
-          | ok value =>
-            dsimp only
-            rw [ih changed]
+    cases budget with
+    | zero => rfl
+    | succ rem =>
+      change invokeCallbackStep ((site.route.specialize known).resolve bindings)
+          (envs ((site.route.specialize known).resolve bindings).envId)
+          site.operand evalArg invoke
+          (invokeCallbacks bindings envs evalArg invoke
+            (specializeWithBudget known rem rest)) st =
+        invokeCallbackStep (site.route.resolve bindings)
+          (envs (site.route.resolve bindings).envId)
+          site.operand evalArg invoke
+          (invokeCallbacks bindings envs evalArg invoke rest) st
+      rw [callback_resolve_specialize bindings known sound]
+      unfold invokeCallbackStep
+      cases evalArg site.operand st with
+      | mk result next =>
+        cases result with
+        | error err => rfl
+        | ok arg =>
+          dsimp only
+          cases invoke (site.route.resolve bindings)
+              (envs (site.route.resolve bindings).envId) arg next with
+          | mk output changed =>
+            cases output with
+            | error err => rfl
+            | ok value =>
+              dsimp only
+              rw [ih rem changed]
+
+inductive SignalKind where
+  | hup
+  | sigint
+  | sigterm
+  deriving DecidableEq
+
+structure SignalMask where
+  hup : Bool
+  sigint : Bool
+  sigterm : Bool
+  deriving DecidableEq
+
+def SignalMask.empty : SignalMask :=
+  ⟨false, false, false⟩
+
+def SignalMask.any (m : SignalMask) : Bool :=
+  m.hup || m.sigint || m.sigterm
+
+def SignalMask.contains (m : SignalMask) : SignalKind → Bool
+  | .hup => m.hup
+  | .sigint => m.sigint
+  | .sigterm => m.sigterm
+
+def SignalMask.set (m : SignalMask) : SignalKind → SignalMask
+  | .hup => { m with hup := true }
+  | .sigint => { m with sigint := true }
+  | .sigterm => { m with sigterm := true }
+
+def SignalMask.clear (m : SignalMask) : SignalKind → SignalMask
+  | .hup => { m with hup := false }
+  | .sigint => { m with sigint := false }
+  | .sigterm => { m with sigterm := false }
 
 structure SignalPipeState where
-  pending : Bool
+  enabled : SignalMask
+  pending : SignalMask
   bytes : Nat
   writers : Nat
-  reading : Bool
+  readers : Nat
 
 inductive SignalPipeStep (capacity : Nat) : SignalPipeState → SignalPipeState → Prop where
-  | publish (s : SignalPipeState) :
-      SignalPipeStep capacity s { s with pending := true, writers := s.writers + 1 }
+  | listen (s : SignalPipeState) (sig : SignalKind) :
+      SignalPipeStep capacity s { s with enabled := s.enabled.set sig }
+  | publish (s : SignalPipeState) (sig : SignalKind) (en : s.enabled.contains sig = true) :
+      SignalPipeStep capacity s
+        { s with pending := s.pending.set sig, writers := s.writers + 1 }
   | notify (s : SignalPipeState) (active : s.writers > 0) :
       SignalPipeStep capacity s
         { s with bytes := min capacity (s.bytes + 1), writers := s.writers - 1 }
-  | drain (s : SignalPipeState) (idle : s.reading = false) :
-      SignalPipeStep capacity s { s with bytes := 0, reading := true }
-  | observe (s : SignalPipeState) (reading : s.reading = true) :
-      SignalPipeStep capacity s { s with pending := false, reading := false }
+  | drain (s : SignalPipeState) :
+      SignalPipeStep capacity s { s with bytes := 0, readers := s.readers + 1 }
+  | pop (s : SignalPipeState) (active : s.readers > 0) (sig : SignalKind)
+      (has : s.pending.contains sig = true) :
+      SignalPipeStep capacity s
+        { s with
+          pending := s.pending.clear sig
+          readers := s.readers - 1
+          writers := if (s.pending.clear sig).any then s.writers + 1 else s.writers }
+  | pollEmpty (s : SignalPipeState) (active : s.readers > 0) (empty : s.pending.any = false) :
+      SignalPipeStep capacity s { s with readers := s.readers - 1 }
 
 inductive SignalPipeReachable (capacity : Nat) : SignalPipeState → Prop where
-  | initial : SignalPipeReachable capacity ⟨false, 0, 0, false⟩
+  | initial : SignalPipeReachable capacity ⟨.empty, .empty, 0, 0, 0⟩
   | next {s t : SignalPipeState} :
       SignalPipeReachable capacity s → SignalPipeStep capacity s t →
       SignalPipeReachable capacity t
 
 def SignalPipeState.wakeAccounted (s : SignalPipeState) : Prop :=
-  s.pending = true → 0 < s.bytes ∨ 0 < s.writers ∨ s.reading = true
+  s.pending.any = true → 0 < s.bytes ∨ 0 < s.writers ∨ 0 < s.readers
 
 theorem signal_self_pipe_wake_sound (capacity : Nat) (positive : capacity > 0)
     (s : SignalPipeState) (reachable : SignalPipeReachable capacity s) :
     s.wakeAccounted ∧
-      (s.pending = true → s.writers = 0 → s.reading = false → 0 < s.bytes) := by
+      (s.pending.any = true → s.writers = 0 → s.readers = 0 → 0 < s.bytes) := by
   have accounted : s.wakeAccounted := by
     induction reachable with
     | initial => intro never; cases never
     | next previous step ih =>
       cases step with
-      | publish =>
-        intro pending
+      | listen _ => exact ih
+      | publish _ _ =>
+        intro _
         exact Or.inr (Or.inl (Nat.succ_pos _))
-      | notify active =>
-        intro pending
+      | notify _ =>
+        intro _
         exact Or.inl (Nat.lt_min.mpr ⟨positive, Nat.succ_pos _⟩)
-      | drain idle =>
-        intro pending
-        exact Or.inr (Or.inr rfl)
-      | observe reading =>
+      | drain =>
+        intro _
+        exact Or.inr (Or.inr (Nat.succ_pos _))
+      | pop _ sig _ =>
+        intro hrest
+        simp only [hrest, ↓reduceIte]
+        exact Or.inr (Or.inl (Nat.succ_pos _))
+      | pollEmpty _ empty =>
         intro never
+        rw [empty] at never
         cases never
   refine ⟨accounted, ?_⟩
   intro pending stopped idle
-  rcases accounted pending with token | writer | reading
+  rcases accounted pending with token | writer | reader
   · exact token
   · rw [stopped] at writer
     exact False.elim (Nat.lt_irrefl _ writer)
-  · rw [idle] at reading
-    cases reading
+  · rw [idle] at reader
+    exact False.elim (Nat.lt_irrefl _ reader)
 
 end RainCore

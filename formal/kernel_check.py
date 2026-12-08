@@ -22,13 +22,20 @@ FORBIDDEN_PATTERNS = [
     (r"\b(?:local\s+|scoped\s+)?attribute\s*\[", "attribute [...]"),
     (r"@\[[^\]]*\b(implemented_by|csimp|extern|app_unexpander|init)\b", "forbidden @[...]"),
     (r"\bimport\s+all\b", "import all"),
+    (r"\bimport\s+Lean\b", "import Lean"),
     (r"\bset_option\b", "set_option"),
     (r"\bnotation\b", "notation"),
     (r"\bmacro\b", "macro"),
     (r"\bmacro_rules\b", "macro_rules"),
+    (r"\bbuiltin_macro\b", "builtin_macro"),
+    (r"\bdeclare_syntax_cat\b", "declare_syntax_cat"),
+    (r"\belab_rules\b", "elab_rules"),
     (r"\belab\b", "elab"),
     (r"\bsyntax\b", "syntax"),
     (r"\bdelab\b", "delab"),
+    (r"\bmutual\b", "mutual"),
+    (r"\bpartial\b", "partial"),
+    (r"\bopaque\b", "opaque"),
     (r"\binfixl?\b", "infix"),
     (r"\binfixr\b", "infixr"),
     (r"\bprefix\b", "prefix"),
@@ -75,8 +82,13 @@ LOCKED_THEOREMS = [
 ]
 
 MOD_PFX = r"(?:(?:private|protected|noncomputable|partial|opaque)\s+)*"
+DECL_KWS = (
+    r"(?:abbrev|inductive|structure|def|theorem|lemma|instance|class|axiom|namespace|section)"
+)
 TOP_DECL_RE = re.compile(rf"^{MOD_PFX}(abbrev|inductive|structure|def|theorem|end)\b")
 DEF_HEAD_RE = re.compile(rf"^{MOD_PFX}(abbrev|inductive|structure|def)\s+([A-Za-z0-9_.]+)")
+INDENT_DECL_RE = re.compile(rf"^\s+{MOD_PFX}{DECL_KWS}\b")
+NS_LINE_RE = re.compile(r"^\s*(namespace|section|end)\b\s*(.*)$")
 
 
 def normalize_ws(s: str) -> str:
@@ -89,6 +101,31 @@ def scan_forbidden(source: str) -> List[str]:
         if re.search(pat, source):
             hits.append(label)
     return hits
+
+
+def scan_structure(source: str) -> List[str]:
+    errs: List[str] = []
+    ns_opens = 0
+    ns_closes = 0
+    for idx, line in enumerate(source.splitlines(), start=1):
+        if INDENT_DECL_RE.match(line):
+            errs.append(f"line {idx}: indented declaration is forbidden: {line.strip()}")
+        if re.match(r"^\s*@\[", line):
+            errs.append(f"line {idx}: attribute-prefixed declaration is forbidden")
+        m_ns = NS_LINE_RE.match(line)
+        if m_ns:
+            kw, rest = m_ns.group(1), m_ns.group(2).strip()
+            if kw == "namespace" and rest == "RainCore" and not line[0].isspace():
+                ns_opens += 1
+            elif kw == "end" and rest == "RainCore" and not line[0].isspace():
+                ns_closes += 1
+            else:
+                errs.append(f"line {idx}: forbidden namespace/section directive: {line.strip()}")
+    if ns_opens != 1 or ns_closes != 1:
+        errs.append(
+            f"expected one RainCore namespace (open={ns_opens}, close={ns_closes})"
+        )
+    return errs
 
 
 def extract_definitions(source: str) -> Tuple[Dict[str, str], List[str]]:
@@ -134,6 +171,7 @@ def query_lean_kernel(
         "-DwarningAsError=true",
         "-DautoImplicit=false",
         "-Dwarn.sorry=true",
+        "-Dlinter.unusedVariables=true",
         "--stdin",
     ]
     res = subprocess.run(cmd, input=script, text=True, capture_output=True)
@@ -179,11 +217,14 @@ def audit_source(source: str, baseline: Dict[str, Any]) -> List[str]:
     forbidden = scan_forbidden(source)
     if forbidden:
         errs.append(f"forbidden constructs detected: {forbidden}")
+    errs.extend(scan_structure(source))
     expected_theorems: Dict[str, str] = baseline.get("theorems", {})
     expected_defs: Dict[str, str] = baseline.get("definitions", {})
     if not expected_theorems or not expected_defs:
         errs.append("baseline missing locked theorems or definitions")
         return errs
+    if set(expected_theorems.keys()) != set(LOCKED_THEOREMS):
+        errs.append("baseline theorem set does not match LOCKED_THEOREMS")
     got_defs, dup_defs = extract_definitions(source)
     if dup_defs:
         errs.append(f"duplicate top-level definitions detected: {dup_defs}")
@@ -299,6 +340,40 @@ def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
         print("FAIL [TamperTest] proof accepted a missing signal-pipe notification")
         return 1
     print("PASS [TamperTest] proof and definition lock rejected a dropped signal notification")
+
+    rering = "writers := if (s.pending.clear sig).any then s.writers + 1 else s.writers"
+    if source.count(rering) != 1:
+        print("FAIL [TamperTest] missing or ambiguous multi-signal re-ring")
+        return 1
+    errors = audit_source(source.replace(rering, "writers := s.writers"), baseline)
+    if not any(e.startswith("definition drift on 'inductive:SignalPipeStep'") for e in errors):
+        print("FAIL [TamperTest] missing definition lock on multi-signal re-ring")
+        return 1
+    if not any(e.startswith("lean kernel failed") for e in errors):
+        print("FAIL [TamperTest] proof accepted dropped multi-signal re-ring")
+        return 1
+    print("PASS [TamperTest] proof and definition lock rejected dropped multi-signal re-ring")
+
+    empty_guard = "(empty : s.pending.any = false)"
+    if source.count(empty_guard) != 1:
+        print("FAIL [TamperTest] missing or ambiguous signal pollEmpty guard")
+        return 1
+    errors = audit_source(source.replace(empty_guard, "(empty : True)"), baseline)
+    if not any(e.startswith("lean kernel failed") for e in errors):
+        print("FAIL [TamperTest] proof accepted unguarded pollEmpty")
+        return 1
+    print("PASS [TamperTest] proof rejected unguarded signal pollEmpty")
+
+    decoy = source.replace(
+        "def SignalMask.empty : SignalMask :=",
+        "namespace Decoy\n def SignalMask.empty : SignalMask :=\n  ⟨true, true, true⟩\nend Decoy\n"
+        "def SignalMask.empty : SignalMask :=",
+        1,
+    )
+    if not audit_source(decoy, baseline):
+        print("FAIL [TamperTest] namespace Decoy + indented shadow was NOT caught")
+        return 1
+    print("PASS [TamperTest] namespace Decoy + indented shadow bypass caught by KernelCheck")
 
     tampered_not = source + '\nnotation "spoof_sig" => True\n'
     if not audit_source(tampered_not, baseline):
