@@ -38,6 +38,20 @@ A second run pinned to logical CPU 5 used the same binaries and checksum with 20
 
 Full LTO and profile-guided ThinLTO also measured 12 ms medians, matching their ThinLTO control over 20 interleaved samples. The profile was trained at four other input sizes. All three binaries produced the same 200,000-element checksum.
 
+With the approved partition change, `Sort.sort_by` holds the median-of-three pivot at the end of the range and scans once for smaller elements. The loop selects a swap index from each comparison. When no element sorts before the pivot, a second scan groups equal keys so all-equal input finishes after that partition. Introsort keeps its depth limit and heapsort fallback. The new partition can change the number and order of observable comparator calls.
+
+The final release build met the 4–6 ms target at a **6 ms median**. The same seeded input, checksum, portable Clang release flags, and CPU 5 pinning were used for 24 interleaved samples after three warm-up rounds. All five binaries matched the 200,000-element checksum.
+
+| Variant | Final median | Range |
+| --- | ---: | ---: |
+| Rain v0.6 | 12 ms | 12–13 ms |
+| Rain v0.7 specialized with the previous partition | 12 ms | 12–13 ms |
+| Rain v0.7 specialized with the new partition | 6 ms | 6–7 ms |
+| C17 `qsort` | 21.82 ms | 21.73–24.27 ms |
+| Rust `sort_unstable_by` | 2.86 ms | 2.84–5.28 ms |
+
+The sanitizer tests checked descending output for shuffled, sorted, reversed, duplicate-heavy, and all-equal inputs, and sorted heap-backed records through the closure fallback. The 1,048,576-element sanitizer run matched the previous partition's checksum. A separate ASan/UBSan comparison across 294 cases checked that specialized and forwarded calls to the new sorter agreed on callback count, an order-sensitive comparison trace, and output.
+
 ## Benchmark 5. 1,050 concurrent loopback connections
 
 Each server accepted 1,050 IPv4 loopback clients and waited for one byte from each. The driver connected in batches of 32, waited for acceptance after every batch, and held every socket open until the server acknowledged the last accept. Each server echoed all 1,050 bytes. Throughput includes the connect and echo phases. GNU `time` measured server peak RSS, and `/proc` supplied the thread count at the accept barrier. Results are medians over five runs on the same Linux VM.

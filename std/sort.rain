@@ -485,6 +485,7 @@ pub fn sort_by[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit {
             let last = hi -% 1
             let mid = lo +% ((hi -% lo) >> 1)
             var p = mid
+            var right_lo = mid +% 1
             if lo >= 0 and lo < n and mid >= 0 and mid < n and last >= 0 and last < n {
                 if cmp(read xs[mid], read xs[lo]) < 0 {
                     _ = list_swap(inout xs, lo, mid)
@@ -495,40 +496,29 @@ pub fn sort_by[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit {
                 if cmp(read xs[last], read xs[mid]) < 0 {
                     _ = list_swap(inout xs, mid, last)
                 }
-                var pivot = mid
-                var pi = lo
-                var pj = last
-                while true {
-                    pi = pi +% 1
-                    while pi < last and pi >= 0 and pi < n and pivot >= 0 and pivot < n {
-                        if cmp(read xs[pi], read xs[pivot]) >= 0 {
-                            break
-                        }
-                        pi = pi +% 1
+                _ = list_swap(inout xs, mid, last)
+                p = lo
+                for i in lo .. last {
+                    var swap_with = i
+                    if cmp(read xs[i], read xs[last]) < 0 {
+                        swap_with = p
+                        p = p +% 1
                     }
-                    pj = pj -% 1
-                    while pj > lo and pj >= 0 and pj < n and pivot >= 0 and pivot < n {
-                        if cmp(read xs[pj], read xs[pivot]) <= 0 {
-                            break
-                        }
-                        pj = pj -% 1
-                    }
-                    if pi >= pj {
-                        p = pj +% 1
-                        break
-                    }
-                    if pi >= 0 and pi < n and pj >= 0 and pj < n {
-                        _ = list_swap(inout xs, pi, pj)
-                        if pivot == pi {
-                            pivot = pj
-                        } else if pivot == pj {
-                            pivot = pi
+                    _ = list_swap(inout xs, i, swap_with)
+                }
+                _ = list_swap(inout xs, p, last)
+                right_lo = p +% 1
+                if p == lo {
+                    for i in right_lo .. hi {
+                        if i >= 0 and i < n and cmp(read xs[i], read xs[lo]) == 0 {
+                            _ = list_swap(inout xs, i, right_lo)
+                            right_lo = right_lo +% 1
                         }
                     }
                 }
             }
             let left_len = p -% lo
-            let right_len = hi -% p
+            let right_len = hi -% right_lo
             let nd = depth -% 1
             var push_lo = 0
             var push_hi = 0
@@ -539,11 +529,11 @@ pub fn sort_by[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit {
                     push_hi = p
                     do_push = true
                 }
-                lo = p
+                lo = right_lo
                 depth = nd
             } else {
                 if right_len > 1 {
-                    push_lo = p
+                    push_lo = right_lo
                     push_hi = hi
                     do_push = true
                 }

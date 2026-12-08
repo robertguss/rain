@@ -57,14 +57,50 @@ fn capture() -> Int {
     })
 }
 
-fn cross_module() -> Result(Int, Int) {
-    with var xs = try list_new(Int, 4) {
-        _ = try list_push(inout xs, 8)
-        _ = try list_push(inout xs, 2)
-        _ = try list_push(inout xs, 6)
-        Sort.sort_by(inout xs, |a, b| { return b -% a })
-        return list_get(read xs, 2)
+fn sort_pattern(shape: Int) -> Result(Unit, Int) {
+    with var xs = try list_new(Int, 64) {
+        for i in 0 .. 64 {
+            var item = (i *% 29) & 63
+            if shape == 1 { item = i }
+            if shape == 2 { item = 63 -% i }
+            if shape == 3 { item = i & 3 }
+            if shape == 4 { item = 7 }
+            _ = try list_push(inout xs, item)
+        }
+        var comparisons = 0
+        Sort.sort_by(inout xs, |a, b| {
+            comparisons +%= 1
+            return b -% a
+        })
+        if shape == 4 and comparisons > 132 { return err(1) }
+        for i, item in read xs {
+            var expected = 63 -% i
+            if shape == 3 { expected = 3 -% (i >> 4) }
+            if shape == 4 { expected = 7 }
+            if item != expected { return err(1) }
+        }
     } close list_free(take xs)
+    return ok(())
+}
+
+struct OwnedRow { key: Int, source: Int, payload: Bytes }
+
+fn sort_owned() -> Result(Unit, Int) {
+    let content = "heap-backed payload survives partition swaps"
+    with var rows = try list_new(OwnedRow, 64) {
+        for i in 0 .. 64 {
+            let row = OwnedRow { key: 63 -% i, source: i, payload: "heap-backed payload survives partition swaps" }
+            _ = try list_push(inout rows, take row)
+        }
+        let by_key = |a: read OwnedRow, b: read OwnedRow| -> Int { return a.key -% b.key }
+        Sort.sort_by(inout rows, by_key)
+        for i, row in read rows {
+            if row.key != i or row.source != 63 -% i or not bytes_eq(read row.payload, read content) {
+                return err(1)
+            }
+        }
+    } close list_free(take rows)
+    return ok(())
 }
 
 fn main() -> Int {
@@ -79,8 +115,11 @@ fn main() -> Int {
     let both = pair(named, |x| { return x +% 1 }, read n)
     let offset = 3
     let result = capture_frame_name(|x| { return x +% offset }, 7)
+    for shape in 0 .. 5 {
+        if not is_ok(sort_pattern(shape)) { return 1 }
+    }
     if measured == 11 and selected == 21 and mixed == 29 and tally == 2
-        and both == 37 and result == 15 and capture() == 14 and unwrap_or(cross_module(), -1) == 2
+        and both == 37 and result == 15 and capture() == 14 and is_ok(sort_owned())
         and borrowed(read |x| { return x -% 7 }, 7) == 0 {
         return 0
     }

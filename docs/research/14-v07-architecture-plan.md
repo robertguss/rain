@@ -48,6 +48,7 @@
   - Detect direct calls to generic or same-module functions with `fn(...) -> ...` parameters receiving an inline closure literal or named function.
   - Emit a specialized clone (`fn__clos_K`) taking the concrete capture-frame pointer `void *env` and invoking the `static inline` lifted closure body directly (zero indirect function-pointer calls), bounded by a per-module specialization cap with automatic fallback to the existing fat-pointer path.
 - **Stdlib & Examples:** Add `Sort.is_sorted_by` and `Sort.binary_search_by` in `std/sort.rain`; ship `examples/v07b_closure_spec.rain`; verify generated C for `Sort.sort_by` contains zero indirect `->fn(` calls on specialized paths.
+- **Approved performance follow-up:** Update `Sort.sort_by` with a single-pass partition. Callers may observe a different comparator call count and order. Keep the zero-allocation introsort bounds and verify the same sorting contract through specialized and forwarded callbacks.
 - **Formal (Lean 4 Theorem #33):** `closure_specialization_preserves_semantics` — proves direct-call specialization over a static closure body is observationally equivalent to fat-pointer invocation.
 - **Exit Gate:** Benchmark 4 (`Sort.sort_by` 200k closure sort) drops from `18 ms` to `~4–6 ms` (closing the gap vs. Rust `sort_unstable_by`), all existing `v0.6a` closure tests + ASan/UBSan/TSan green.
 

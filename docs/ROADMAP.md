@@ -150,10 +150,10 @@ Backed by [`docs/research/12-v06-architecture-plan.md`](research/12-v06-architec
 
 ## Phase 11 — Rain v0.7
 
-The [architecture plan](research/14-v07-architecture-plan.md) records the design decisions. The [pressure-test report](research/15-v07-pressure-test.md) records measured results and open release gates.
+The [architecture plan](research/14-v07-architecture-plan.md) records the design decisions. The [pressure-test report](research/15-v07-pressure-test.md) records measured results. [PR #6](https://github.com/robertguss/rain/pull/6) tracks Ubuntu and macOS verification for the current revision.
 
 - [x] Dynamic scoped spawn with linear capture transfer and guarded M:N fibers under `IoUring`, plus deterministic simulation, Lean theorem #32, and the fiber scheduler TLC model.
 - [x] Direct-call specialization for statically known callbacks, comparator-based search and sortedness checks, and Lean theorem #33.
 - [x] Lexical Signal capability, audited FFI system-library declarations, the OpenSSL 3 TLS 1.3 kit, and Lean theorem #34.
 - [x] URL, Base64, and structured logging modules, cross-file language-server navigation, and the edge proxy workload.
-- [ ] Release verification, including the comparator benchmark target and dual-OS CI.
+- [x] Comparator sorting reached the 4–6 ms benchmark target with a 6 ms median for 200,000 elements.
