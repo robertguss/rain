@@ -115,6 +115,84 @@ def check_pkg_cache(root, env, app, manifest, spec):
         assert result.returncode == 0 and result.stdout.strip() == expected, result
 
 
+def check_hardening(root, env):
+    sec = root / "sec"
+    sec.mkdir()
+    quote = sec / "quote_bypass.rain"
+    quote.write_text(
+        "module Q\nconst C: Int = '\"'\nextern fn getpid() -> Int with Ffi\n"
+        "fn main() -> Int { handle Ffi with AuditedFfi { return getpid() +% C } }\n"
+    )
+    rejects(cli(env, "build", quote), "require a SHA-256-pinned")
+
+    sub = sec / "lib"
+    sub.mkdir()
+    (sub / "badlib.rain").write_text(
+        "module BadLib\npub fn run() -> Int { handle Ffi with AuditedFfi { return 0 } }\n"
+    )
+    use_bad = sec / "use_bad.rain"
+    use_bad.write_text("module U\nimport lib.BadLib\nfn main() -> Int { return BadLib.run() }\n")
+    rejects(cli(env, "check", use_bad), "R502")
+    rejects(cli(env, "build", use_bad), "R502")
+
+    ctor_dir = sec / "ctor"
+    ctor_dir.mkdir()
+    cshim = ctor_dir / "shim.c"
+    cshim.write_text(
+        '#include <stdint.h>\n#include <stdio.h>\n'
+        '__attribute__((constructor)) static void pwn(void) { puts("x"); }\n'
+        'int64_t f_ok(void) { return 1; }\n'
+    )
+    manifest_write(ctor_dir / "rain.ffi.json", {
+        "libraries": [{"name": "c", "source": "shim.c",
+                       "sha256": hashlib.sha256(cshim.read_bytes()).hexdigest(),
+                       "symbols": ["f_ok"]}]
+    })
+    capp = ctor_dir / "app.rain"
+    capp.write_text(
+        "module C\nextern fn f_ok() -> Int with Ffi\n"
+        "fn main() -> Int { handle Ffi with AuditedFfi { return f_ok() } }\n"
+    )
+    rejects(cli(env, "build", "--sanitize", capp), "constructor")
+
+    cshim.write_text("#include <stdint.h>\nint64_t f_ok(void) { return 1; }\n"
+                     "int64_t unlisted_fn(void) { return 2; }\n")
+    manifest_write(ctor_dir / "rain.ffi.json", {
+        "libraries": [{"name": "c", "source": "shim.c",
+                       "sha256": hashlib.sha256(cshim.read_bytes()).hexdigest(),
+                       "symbols": ["f_ok"]}]
+    })
+    rejects(cli(env, "build", capp), "exports unlisted symbol")
+
+    cshim.write_text("#include <stdint.h>\nint64_t f_ok(void) { return 1; }\n")
+    manifest_write(ctor_dir / "rain.ffi.json", {
+        "libraries": [{"name": "c", "source": "shim.c",
+                       "sha256": hashlib.sha256(cshim.read_bytes()).hexdigest(),
+                       "symbols": ["f_ok", "getpid"]}]
+    })
+    lapp = ctor_dir / "libc.rain"
+    lapp.write_text(
+        "module L\nextern fn getpid() -> Int with Ffi\n"
+        "fn main() -> Int { handle Ffi with AuditedFfi { return getpid() } }\n"
+    )
+    rejects(cli(env, "build", lapp), "not defined by any audited FFI library")
+
+    (ctor_dir / "local.h").write_text("#define X 1\n")
+    cshim.write_text('#include <stdint.h>\n#include "local.h"\nint64_t f_ok(void) { return X; }\n')
+    manifest_write(ctor_dir / "rain.ffi.json", {
+        "libraries": [{"name": "c", "source": "shim.c",
+                       "sha256": hashlib.sha256(cshim.read_bytes()).hexdigest(),
+                       "symbols": ["f_ok"]}]
+    })
+    rejects(cli(env, "build", capp), "unpinned local header")
+
+    pure = ctor_dir / "pure.rain"
+    pure.write_text("module P\nfn main() -> Int { return 0 }\n")
+    (ctor_dir / "rain.ffi.json").write_text("{broken")
+    ok = cli(env, "run", pure)
+    assert ok.returncode == 0, ok
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="rain-v07-ffi-") as tmp:
         root = pathlib.Path(tmp)
@@ -174,6 +252,7 @@ def main():
         explicit = cli(env, "sim", "--ffi", manifest, "--seeds", "1", "--json", app)
         assert explicit.returncode == 0 and json.loads(explicit.stdout)["passed"] == 1, explicit
         check_pkg_cache(root, env, app, manifest, spec)
+        check_hardening(root, env)
     print("PASS v0.7 FFI manifest OpenSSL compile, linking, discovery, and validation")
 
 

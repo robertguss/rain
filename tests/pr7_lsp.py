@@ -153,6 +153,44 @@ def check_std(cli, env, workspace):
         assert symbol in {item["label"] for item in got[idx]["result"]}, (module, got[idx])
 
 
+def check_security_and_walkers(cli, env, workspace):
+    lib = workspace / "lib.rain"
+    app = workspace / "app.rain"
+    lib.write_text("module Lib\npub fn ok_fn() -> Int { return 1 }\n")
+    app_txt = (
+        "module App\nimport Lib\nlinear struct Tok { x: Int }\n"
+        "fn drop_tok(t: take Tok) -> Unit { let Tok { x: _ } = t }\n"
+        "const BASE: Int = 7\nconst DERIVED: Int = BASE +% 1\n"
+        "fn main() -> Int {\n"
+        "    with t = (Tok { x: DERIVED }) {\n"
+        "        let t2 = Tok { x: Lib.ok_fn() }\n"
+        "        defer drop_tok(take t2)\n"
+        "    } close drop_tok(take t)\n"
+        "    return 0\n}\n"
+    )
+    app.write_text(app_txt)
+    info = inspect(cli, env, app)
+    refs = [r["name"] for r in info["references"]]
+    assert "BASE" in refs and "DERIVED" in refs and refs.count("drop_tok") == 2, refs
+    got = replies(cli, env, [
+        initialization(workspace),
+        {"method": "textDocument/formatting", "id": 2,
+         "params": {"textDocument": {"uri": "file:///etc/passwd"}}},
+        {"method": "textDocument/hover", "id": 3,
+         "params": {"textDocument": {"uri": "file:///etc/passwd"},
+                    "position": {"line": 0, "character": 0}}},
+        {"method": "workspace/symbol", "id": 4, "params": {"query": None}},
+        {"method": "textDocument/hover", "id": 5,
+         "params": {"textDocument": None, "position": None}},
+        event("didOpen", app.as_uri(), app_txt),
+        event("didOpen", lib.as_uri(), "module Lib\npub fn broken( {\n"),
+        request("completion", 6, app.as_uri(), 8, len("        let t2 = Tok { x: Lib.")),
+    ])
+    assert got[2]["result"] == [] and got[3]["result"] is None, (got[2], got[3])
+    assert isinstance(got[4]["result"], list) and got[5]["result"] is None, (got[4], got[5])
+    assert [c["label"] for c in got[6]["result"]] == ["ok_fn"], got[6]
+
+
 def main():
     cli = [sys.executable, "-B", str(ROOT / "tools/rain.py")]
     with TemporaryDirectory(prefix="rain-pr7-lsp-") as tmp:
@@ -160,7 +198,8 @@ def main():
         env = dict(os.environ, RAIN_CACHE_DIR=os.getenv("RAIN_CACHE_DIR", str(root / "cache")),
                    PYTHONDONTWRITEBYTECODE="1")
         for name, verify in [("compiler", check_compiler), ("editor", check_editor),
-                             ("package", check_package), ("std", check_std)]:
+                             ("package", check_package), ("std", check_std),
+                             ("hardening", check_security_and_walkers)]:
             workspace = root / name
             workspace.mkdir()
             verify(cli, env, workspace)

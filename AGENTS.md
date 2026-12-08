@@ -2,11 +2,11 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Phases 0–10 Complete (Rain v0.6 — Second-Class Closures & Effekt Capabilities, Remote TCP/UDP/DNS + `UnixSocket` + CWE-22 `Dir` + `Entropy`/`Process`, Boundary-Canon `Float64`, `std/{math,path,cli,http}`, `rain inspect`/`lsp`/`lock`, 5,000-Seed `http_gateway` VOPR & 31/31 Lean 4 Proofs)
+## Current Phase: Rain v0.7 (Dynamic Scoped M:N Fibers, Direct-Call Closure Specialization, Lexical `Signal`, Audited OpenSSL 3 TLS 1.3 Kit, `std/{url,base64,log}`, Cross-File `rain inspect`/`lsp`, 5,000-Seed `edge_proxy` VOPR, Dual TLA+ TLC Models & 34/34 Lean 4 Proofs)
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Locked architectural pillars and non-goals.
-2. [`docs/REFERENCE.md`](docs/REFERENCE.md) — Rain v0.6 syntax and static semantics contract.
+2. [`docs/REFERENCE.md`](docs/REFERENCE.md) — Rain v0.7 syntax and static semantics contract.
 3. [`docs/STYLE.md`](docs/STYLE.md) — Rain TigerStyle engineering, assertion, arena, and function-cap rules.
 4. [`docs/ROADMAP.md`](docs/ROADMAP.md) — Ordered milestones and exit gates.
 

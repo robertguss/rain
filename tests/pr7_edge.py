@@ -67,6 +67,11 @@ async def upstream_request(reader, writer):
         for hdr in headers:
             if hdr.lower().startswith(b"content-length:"):
                 payload = await reader.readexactly(int(hdr.split(b":", 1)[1]))
+        if target == b"/huge":
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\nConnection: close\r\n\r\n"
+                         + b"X" * 4096)
+            await writer.drain()
+            return
         response = method + b" " + target + b"|" + payload
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(response)).encode() +
                      b"\r\nConnection: close\r\n\r\n" + response)
@@ -225,6 +230,12 @@ async def correctness(binary, backend, material, context):
         await assert_exchange(port, context, request(extra=b"Authorization: " + BEARER + b"\r\n"),
                               401)
         await assert_exchange(port, context, request(extra=b"Transfer-Encoding: chunked\r\n"), 400)
+        standalone_chunked = (b"POST /chk HTTP/1.1\r\nHost: localhost\r\nAuthorization: "
+                              + BEARER + b"\r\nTransfer-Encoding: chunked\r\n\r\n")
+        await assert_exchange(port, context, standalone_chunked, 400)
+        oversized_hdr = (b"POST /big HTTP/1.1\r\nHost: localhost\r\nAuthorization: "
+                         + BEARER + b"\r\nContent-Length: 999999\r\n\r\n")
+        await assert_exchange(port, context, oversized_hdr, 413)
         await assert_exchange(port, context, request(target=b"http://example.invalid/abc"), 400)
         await assert_exchange(port, context, request(method=b"PUT"), 405,
                               required=(b"allow", b"get, post"))
@@ -235,15 +246,29 @@ async def correctness(binary, backend, material, context):
         await assert_exchange(port, context, request(), 429)
         p.send_signal(signal.SIGTERM)
         counts = await logs.summary()
-        assert counts["denied"] == 3 and counts["bad"] == 3, counts
+        assert counts["denied"] == 3 and counts["bad"] == 5, counts
         assert counts["forwarded"] == 2 and counts["limited"] == 1, counts
-        assert counts["started"] == counts["finished"] == 9, counts
+        assert counts["started"] == counts["finished"] == 11, counts
         assert counts["p99_ms"] >= counts["p50_ms"] >= 0, counts
-    async with proxy_process(binary, backend, {}, tls=False, rate=2) as (p, logs, port):
+    async with proxy_process(binary, backend, {}, tls=False, rate=10) as (p, logs, port):
         await assert_exchange(port, None, request(), 200, b"GET /api|")
+        await assert_exchange(port, None, request(target=b"/huge"), 502)
+        await assert_exchange(port, None, request(target=b"/p1") + request(target=b"/p2"),
+                              200, b"GET /p1|")
+        r_f, w_f = await connect(port, None)
+        frag_hdr = (b"POST /frag HTTP/1.1\r\nHost: localhost\r\nAuthorization: "
+                    + BEARER + b"\r\nContent-Length: 600\r\n\r\n")
+        w_f.write(frag_hdr)
+        await w_f.drain()
+        for _ in range(60):
+            w_f.write(b"a" * 10)
+            await w_f.drain()
+            await asyncio.sleep(0.001)
+        got_f, _, body_f = await exchange(r_f, w_f, b"")
+        assert got_f == 200 and body_f == b"POST /frag|" + b"a" * 600, (got_f, len(body_f))
         p.send_signal(signal.SIGINT)
         counts = await logs.summary()
-        assert counts["started"] == counts["finished"] == counts["forwarded"] == 1, counts
+        assert counts["started"] == counts["finished"] == 4 and counts["forwarded"] == 3, counts
 
 
 def peak_rss(pid):
@@ -314,6 +339,10 @@ def threaded_compiler(directory):
 
 
 def vopr(seeds):
+    clean = json.loads(run(sys.executable, "-B", str(RAIN), "sim", "--jobs", "2", "--seeds", "5",
+                           "--faults", "net,files,clock,oom,sched,crash", "--rate", "0",
+                           "--sanitize", "--json", str(SOURCE), env={**os.environ, **SAN_ENV}))
+    assert clean["passed"] == 5 and clean["failed"] == 0 and clean["faults_injected"] == 0, clean
     output = run(sys.executable, "-B", str(RAIN), "sim", "--jobs", "8", "--seeds", str(seeds),
                  "--faults", "net,files,clock,oom,sched,crash", "--rate", "15", "--sanitize",
                  "--json", str(SOURCE), env={**os.environ, **SAN_ENV})

@@ -35,6 +35,17 @@ test "mock pending signals and deadlines" {
     }
 }
 
+test "mock signal scopes do not bleed" {
+    handle Signal with MockSignal {
+        _ = try signal_listen(15)
+        signal_mock_raise(15)
+    }
+    handle Signal with MockSignal {
+        _ = try signal_listen(15)
+        expect_eq(signal_poll(), 0)
+    }
+}
+
 test "listener deadline keeps shutdown responsive" {
     handle Net with IoUring {
         with listener = try tcp_listen(0) {
@@ -146,9 +157,25 @@ def main():
                "UBSAN_OPTIONS": "halt_on_error=1"}
         cmd = [sys.executable, str(RAIN_CLI)]
         tested = run_cmd(cmd + ["test", "--sanitize", "--json", str(source)], env)
-        assert tested.returncode == 0 and json.loads(tested.stdout)["passed"] == 2, tested
+        assert tested.returncode == 0 and json.loads(tested.stdout)["passed"] == 3, tested
         tested = run_cmd(cmd + ["sim", "--seeds", "12", "--sanitize", "--json", str(source)], env)
         assert tested.returncode == 0 and json.loads(tested.stdout)["passed"] == 12, tested
+        restore = Path(scratch) / "os_restore.rain"
+        restore.write_text(
+            "module Restore\nfn main() -> Int {\n"
+            "    handle Signal with OsSignal { _ = signal_listen(15) }\n"
+            "    handle Stdio with OsStdio { _ = stdio_write(\"ready\") }\n"
+            "    handle Clock with OsClock { clock_sleep_ms(5000) }\n"
+            "    return 0\n}\n"
+        )
+        rbin = Path(scratch) / "os_restore"
+        built = run_cmd(cmd + ["build", "--sanitize", str(restore), "-o", str(rbin)], env)
+        assert built.returncode == 0, built.stderr
+        proc = subprocess.Popen([str(rbin)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, env={**os.environ, **env})
+        assert proc.stdout.readline().strip() == "ready"
+        proc.terminate()
+        assert proc.wait(timeout=5) == -15
         for signature, body, code in [
             ("", "_ = signal_wait(1)", "R501"),
             (" with Signal", "with cown gate = 0 { when (gate) { _ = signal_wait(1) } }", "R606"),

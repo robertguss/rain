@@ -165,11 +165,130 @@ fn bad() -> Result(Int, Int) {{
             ("var n = 0\n scope { spawn [var n] { n = 1 }\n _ = n }", "R604"),
             ("scope { while true { spawn [] { break } } }", "R605"),
             ("spawn [] { _ = 0 }", "R604"),
+            ("with cown c = 0 { let erased: Cown(Int) = c\n _ = erased }", "R101"),
+            ("scope { with cown c = 0 { spawn [c] { _ = c } } }", "R101"),
         ]:
             path.write_text(HEADER + f"\nfn bad() -> Unit {{\n    {statements}\n}}\n")
             chk = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(path)])
             assert chk.returncode != 0, chk.stdout
             assert code in {d["code"] for d in json.loads(chk.stdout)["diagnostics"]}, chk.stdout
+        path.write_text(HEADER + """
+fn sneaky_closer(t: take Ticket) -> Unit {
+    let Ticket { id: _ } = t
+    scope { spawn [] { _ = 1 } }
+}
+fn bad_iso() -> Int {
+    let r = isolate {
+        let t = Ticket { id: 1 }
+        defer sneaky_closer(take t)
+        yield 0
+    }
+    return unwrap_or(r, 1)
+}
+""")
+        chk = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(path)])
+        assert chk.returncode != 0 and "R608" in {
+            d["code"] for d in json.loads(chk.stdout)["diagnostics"]
+        }, chk.stdout
+        path.write_text("""module HardenedRuntime
+linear struct Guard { id: Int }
+value struct Scope { v: Int }
+fn closer_iso(g: take Guard) -> Unit {
+    let Guard { id: _ } = g
+    _ = isolate { yield 7 }
+}
+fn run_accepts(srv: read TcpListener, port: Int) -> Int with Net, Clock {
+    with cown errs = 0 {
+        scope {
+            for i in 0 .. 8 {
+                spawn [srv, errs] {
+                    match tcp_accept_for(read srv, 400) {
+                        ok(st) => { tcp_close_stream(take st) }
+                        err(c) => { if c != 12 { when (errs) { errs +%= 1 } } }
+                    }
+                }
+            }
+            spawn [port] {
+                clock_sleep_ms(30)
+                for i in 0 .. 4 {
+                    match tcp_connect("127.0.0.1", port) {
+                        ok(c) => { tcp_close_stream(take c) }
+                        err(_) => {}
+                    }
+                }
+            }
+        }
+        return when (read errs) { yield errs }
+    }
+}
+fn main() -> Int {
+    let _caps = 1
+    let _env = 2
+    let _raw = 3
+    let _ctx = Scope { v: _caps +% _env +% _raw }
+    let tr = isolate {
+        let g = Guard { id: _ctx.v }
+        defer closer_iso(take g)
+        let x = 1 / 0
+        yield x
+    }
+    if unwrap_err_or(tr, 0) != 90 { return 1 }
+    handle Net with IoUring {
+        handle Files with MockFiles {
+            handle Clock with OsClock {
+                match tcp_listen(0) {
+                    err(_) => { return 2 }
+                    ok(s0) => {
+                        with srv = s0 {
+                            if run_accepts(read srv, tcp_local_port(read srv)) != 0 { return 3 }
+                        } close tcp_close_listener(take srv)
+                    }
+                }
+                with cown ok_cnt = 0 {
+                    scope {
+                        for i in 0 .. 4 {
+                            spawn [ok_cnt] {
+                                _ = file_write("f.txt", "hello")
+                                match file_open("f.txt", 3) {
+                                    ok(f) => {
+                                        scope {
+                                            spawn [take f, ok_cnt] {
+                                                clock_sleep_ms(5)
+                                                match buf_new(16) {
+                                                    ok(b0) => {
+                                                        with var b = b0 {
+                                                            match file_read_chunk(read f, inout b, 16) {
+                                                                ok(n) => {
+                                                                    if n == 5 { when (ok_cnt) { ok_cnt +%= 1 } }
+                                                                }
+                                                                err(_) => {}
+                                                            }
+                                                        } close buf_free(take b)
+                                                    }
+                                                    err(_) => {}
+                                                }
+                                                file_close(take f)
+                                            }
+                                        }
+                                    }
+                                    err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    let got_ok = when (read ok_cnt) { yield ok_cnt }
+                    if got_ok != 4 { return 4 }
+                }
+            }
+        }
+    }
+    return 0
+}
+""")
+        run = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(path)],
+                      {"RAIN_CHECK_LEAKS": "1", "UBSAN_OPTIONS": "halt_on_error=1",
+                       "ASAN_OPTIONS": "detect_stack_use_after_return=1"})
+        assert run.returncode == 0, (run.stdout, run.stderr)
         path.write_text(HEADER + """
 fn trapped(code: Int) -> Int {
     let outcome = isolate {

@@ -73,6 +73,12 @@ fn sort_pattern(shape: Int) -> Result(Unit, Int) {
             return b -% a
         })
         if shape == 4 and comparisons > 132 { return err(1) }
+        if not Sort.is_sorted_by(read xs, |a, b| { return b -% a }) { return err(1) }
+        let first = try list_get(read xs, 0)
+        let hit = Sort.binary_search_by(read xs, read first, |a, b| { return b -% a })
+        let miss = 999999
+        let no_hit = Sort.binary_search_by(read xs, read miss, |a, b| { return b -% a })
+        if hit < 0 or no_hit != -1 { return err(1) }
         for i, item in read xs {
             var expected = 63 -% i
             if shape == 3 { expected = 3 -% (i >> 4) }
@@ -183,6 +189,10 @@ def main():
         cc = driver["find_cc"]()
         check_specializations(directory, compiler, cc, env)
         check_budget(directory, compiler, cc, env)
+        ex = subprocess.run([sys.executable, "-B", str(ROOT / "tools" / "rain.py"),
+                             "run", "--sanitize", str(ROOT / "examples" / "v07b_closure_spec.rain")],
+                            env=env, capture_output=True, text=True, timeout=90)
+        assert ex.returncode == 0 and "8555713254214323752" in ex.stdout, (ex.stdout, ex.stderr)
         print("Passed direct local and generic callback calls, cross-module Sort, and fallback.")
 
 
