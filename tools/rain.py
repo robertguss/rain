@@ -1097,10 +1097,12 @@ def run_check(
             for ipath, _ in dep_ifaces:
                 m_args += ["-I", str(ipath)]
             m_args.append(str(mod))
-            m_res = subprocess.run(m_args).returncode
-            if m_res != 0:
+            m_res = subprocess.run(m_args, capture_output=True, text=True)
+            if m_res.returncode != 0:
+                sys.stdout.write(m_res.stdout)
+                sys.stderr.write(m_res.stderr)
                 enforce_lru(root, pinned)
-                return m_res
+                return m_res.returncode
     c_args = [str(rainc), "check"] + (["--json"] if as_json else [])
     if forbid_comments:
         c_args.append("--forbid-comments")
