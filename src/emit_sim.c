@@ -269,6 +269,7 @@ static void emit_sim_sched_dispatch(FILE *o) {
         "        if (!waiting) return;\n"
         "        g_rain_sim_deadlock = true;\n"
         "        (void)pthread_mutex_unlock(&g_rain_sim_mu);\n"
+        "        rain_sim_dump_trace();\n"
         "        (void)fflush(stdout); (void)fflush(stderr); _exit(99);\n"
         "    }\n"
         "}\n", o);
