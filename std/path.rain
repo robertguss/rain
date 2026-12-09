@@ -1,5 +1,16 @@
 module Path
 
+derive(Eq)
+pub enum PathError {
+    PathEscape,
+    InvalidPath,
+    Oom
+}
+
+fn path_oom(code: Int) -> PathError {
+    return PathError.Oom
+}
+
 pub fn is_abs(p: read Bytes) -> Bool {
     if bytes_len(read p) == 0 {
         return false
@@ -7,13 +18,13 @@ pub fn is_abs(p: read Bytes) -> Bool {
     return unwrap_or(bytes_byte_at(read p, 0), 0) == 47
 }
 
-pub fn clean(p: read Bytes) -> Result(Bytes, Int) {
+pub fn clean(p: read Bytes) -> Result(Bytes, PathError) {
     let n = bytes_len(read p)
     if n == 0 {
         return ok(".")
     }
     let abs = is_abs(read p)
-    with var segs = try list_new(Bytes, 16) {
+    with var segs = try map_err(list_new(Bytes, 16), path_oom) {
         var i = 0
         while i < n {
             while i < n and unwrap_or(bytes_byte_at(read p, i), 0) == 47 {
@@ -24,26 +35,26 @@ pub fn clean(p: read Bytes) -> Result(Bytes, Int) {
                 i = i +% 1
             }
             if i > start {
-                let sl = try bytes_slice(read p, start, i -% start)
+                let sl = try map_err(bytes_slice(read p, start, i -% start), path_oom)
                 if slice_eq(sl, str_slice(".")) {
                     continue
                 }
                 if slice_eq(sl, str_slice("..")) {
                     let cur_len = list_len(read segs)
                     if cur_len > 0 {
-                        let top = try list_get(read segs, cur_len -% 1)
+                        let top = try map_err(list_get(read segs, cur_len -% 1), path_oom)
                         if not bytes_eq(read top, "..") {
-                            _ = try list_pop(inout segs)
+                            _ = try map_err(list_pop(inout segs), path_oom)
                             continue
                         }
                     }
                     if not abs {
-                        _ = try list_push(inout segs, "..")
+                        _ = try map_err(list_push(inout segs, ".."), path_oom)
                     }
                     continue
                 }
-                let seg = try bytes_from_slice(sl)
-                _ = try list_push(inout segs, take seg)
+                let seg = try map_err(bytes_from_slice(sl), path_oom)
+                _ = try map_err(list_push(inout segs, take seg), path_oom)
             }
         }
         let sc = list_len(read segs)
@@ -55,22 +66,22 @@ pub fn clean(p: read Bytes) -> Result(Bytes, Int) {
         }
         var out = ""
         if abs {
-            try bytes_append(inout out, "/")
+            try map_err(bytes_append(inout out, "/"), path_oom)
         }
         var k = 0
         while k < sc {
             if k > 0 {
-                try bytes_append(inout out, "/")
+                try map_err(bytes_append(inout out, "/"), path_oom)
             }
-            let seg = try list_get(read segs, k)
-            try bytes_append(inout out, read seg)
+            let seg = try map_err(list_get(read segs, k), path_oom)
+            try map_err(bytes_append(inout out, read seg), path_oom)
             k = k +% 1
         }
         return ok(out)
     } close list_free(take segs)
 }
 
-pub fn join(a: read Bytes, b: read Bytes) -> Result(Bytes, Int) {
+pub fn join(a: read Bytes, b: read Bytes) -> Result(Bytes, PathError) {
     if bytes_len(read b) == 0 {
         return clean(read a)
     }
@@ -78,13 +89,13 @@ pub fn join(a: read Bytes, b: read Bytes) -> Result(Bytes, Int) {
         return clean(read b)
     }
     var raw = ""
-    try bytes_append(inout raw, read a)
-    try bytes_append(inout raw, "/")
-    try bytes_append(inout raw, read b)
+    try map_err(bytes_append(inout raw, read a), path_oom)
+    try map_err(bytes_append(inout raw, "/"), path_oom)
+    try map_err(bytes_append(inout raw, read b), path_oom)
     return clean(read raw)
 }
 
-pub fn basename(p: read Bytes) -> Result(Bytes, Int) {
+pub fn basename(p: read Bytes) -> Result(Bytes, PathError) {
     let c = try clean(read p)
     let n = bytes_len(read c)
     if n == 0 {
@@ -105,11 +116,11 @@ pub fn basename(p: read Bytes) -> Result(Bytes, Int) {
         return ok(c)
     }
     let start = last_sl +% 1
-    let sl = try bytes_slice(read c, start, n -% start)
-    return bytes_from_slice(sl)
+    let sl = try map_err(bytes_slice(read c, start, n -% start), path_oom)
+    return map_err(bytes_from_slice(sl), path_oom)
 }
 
-pub fn dirname(p: read Bytes) -> Result(Bytes, Int) {
+pub fn dirname(p: read Bytes) -> Result(Bytes, PathError) {
     let c = try clean(read p)
     let n = bytes_len(read c)
     if n == 0 {
@@ -129,11 +140,11 @@ pub fn dirname(p: read Bytes) -> Result(Bytes, Int) {
     if last_sl == 0 {
         return ok("/")
     }
-    let sl = try bytes_slice(read c, 0, last_sl)
-    return bytes_from_slice(sl)
+    let sl = try map_err(bytes_slice(read c, 0, last_sl), path_oom)
+    return map_err(bytes_from_slice(sl), path_oom)
 }
 
-pub fn extension(p: read Bytes) -> Result(Bytes, Int) {
+pub fn extension(p: read Bytes) -> Result(Bytes, PathError) {
     let b = try basename(read p)
     let n = bytes_len(read b)
     var last_dot = -1
@@ -148,23 +159,23 @@ pub fn extension(p: read Bytes) -> Result(Bytes, Int) {
         return ok("")
     }
     let start = last_dot +% 1
-    let sl = try bytes_slice(read b, start, n -% start)
-    return bytes_from_slice(sl)
+    let sl = try map_err(bytes_slice(read b, start, n -% start), path_oom)
+    return map_err(bytes_from_slice(sl), path_oom)
 }
 
-pub fn safe_rel(p: read Bytes) -> Result(Bytes, Int) {
+pub fn safe_rel(p: read Bytes) -> Result(Bytes, PathError) {
     let n = bytes_len(read p)
     if n == 0 or n > 512 {
-        return err(3)
+        return err(PathError.InvalidPath)
     }
     if is_abs(read p) {
-        return err(3)
+        return err(PathError.PathEscape)
     }
     var i = 0
     while i < n {
         let ch = unwrap_or(bytes_byte_at(read p, i), 0)
         if ch == 0 or ch == 92 {
-            return err(3)
+            return err(PathError.InvalidPath)
         }
         i = i +% 1
     }
@@ -175,11 +186,11 @@ pub fn safe_rel(p: read Bytes) -> Result(Bytes, Int) {
         if is_sep {
             let slen = pos -% seg_start
             if slen > 255 {
-                return err(3)
+                return err(PathError.InvalidPath)
             }
             if slen == 2 {
                 if unwrap_or(bytes_byte_at(read p, seg_start), 0) == 46 and unwrap_or(bytes_byte_at(read p, seg_start +% 1), 0) == 46 {
-                    return err(3)
+                    return err(PathError.PathEscape)
                 }
             }
             seg_start = pos +% 1
@@ -188,9 +199,23 @@ pub fn safe_rel(p: read Bytes) -> Result(Bytes, Int) {
     }
     let c = try clean(read p)
     if bytes_eq(read c, ".") or bytes_eq(read c, "..") or is_abs(read c) {
-        return err(3)
+        return err(PathError.PathEscape)
     }
     return ok(c)
+}
+
+fn path_err_code(e: PathError) -> Int {
+    match e {
+        PathError.PathEscape => {
+            return 1
+        }
+        PathError.InvalidPath => {
+            return 2
+        }
+        PathError.Oom => {
+            return 3
+        }
+    }
 }
 
 test "path_operations_and_cwe22" {
@@ -212,22 +237,22 @@ test "path_operations_and_cwe22" {
     expect(bytes_eq(read e2, ""))
     let s1 = unwrap_or(safe_rel("assets/img/logo.png"), "")
     expect(bytes_eq(read s1, "assets/img/logo.png"))
-    expect(not is_ok(safe_rel("../etc/passwd")))
-    expect(not is_ok(safe_rel("/etc/passwd")))
-    expect(not is_ok(safe_rel("a/../../b")))
-    expect(not is_ok(safe_rel("a\\b")))
+    expect(Eq.eq(read unwrap_err_or(safe_rel("../etc/passwd"), PathError.Oom), read PathError.PathEscape))
+    expect(Eq.eq(read unwrap_err_or(safe_rel("/etc/passwd"), PathError.Oom), read PathError.PathEscape))
+    expect(Eq.eq(read unwrap_err_or(safe_rel("a/../../b"), PathError.Oom), read PathError.PathEscape))
+    expect(Eq.eq(read unwrap_err_or(safe_rel("a\\b"), PathError.Oom), read PathError.InvalidPath))
     var name = ""
     for i in 0 .. 255 {
         try bytes_push_byte(inout name, 'a')
     }
-    expect(bytes_eq(try safe_rel(read name), read name))
+    expect(bytes_eq(try map_err(safe_rel(read name), path_err_code), read name))
     try bytes_append(inout name, "b")
     match safe_rel(read name) {
         ok(_) => {
             expect(false)
         }
         err(e) => {
-            expect_eq(e, 3)
+            expect(Eq.eq(read e, read PathError.InvalidPath))
         }
     }
 }

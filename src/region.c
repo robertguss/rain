@@ -142,12 +142,12 @@ bool type_is_fn(const TypeRef *ty) {
 }
 
 typedef struct {
-    uint64_t structs[(RAIN_DECL_COUNT_MAX + 63) / 64];
-    uint64_t enums[(RAIN_DECL_COUNT_MAX + 63) / 64];
+    uint64_t structs[(RAIN_TABLE_HARD_MAX + 63u) / 64u];
+    uint64_t enums[(RAIN_TABLE_HARD_MAX + 63u) / 64u];
 } FnTypeSeen;
 
 static bool mark_fn_type(uint64_t *bits, uint32_t index) {
-    assert(index < RAIN_DECL_COUNT_MAX);
+    assert(index < RAIN_TABLE_HARD_MAX);
     uint64_t mask = UINT64_C(1) << (index % 64u);
     bool fresh = (bits[index / 64u] & mask) == 0u;
     bits[index / 64u] |= mask;
@@ -186,8 +186,18 @@ static bool walk_fn_type(const Program *prog, const TypeRef *ty, uint32_t depth,
 
 bool type_has_fn(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
-    if (ty == NULL || type_is_fn(ty)) { return ty != NULL; }
-    FnTypeSeen seen = {0};
+    if (ty == NULL) { return false; }
+    if (depth >= RAIN_AST_DEPTH_MAX || type_is_fn(ty)) { return true; }
+    if (ty->arg0 == NULL && (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
+        strcmp(ty->name, "Float64") == 0 || strcmp(ty->name, "Unit") == 0 ||
+        strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "ByteBuf") == 0)) {
+        return false;
+    }
+    FnTypeSeen seen;
+    uint32_t sw = (prog->struct_count + 63u) / 64u;
+    uint32_t ew = (prog->enum_count + 63u) / 64u;
+    if (sw > 0u) { memset(seen.structs, 0, sizeof(uint64_t) * (size_t)sw); }
+    if (ew > 0u) { memset(seen.enums, 0, sizeof(uint64_t) * (size_t)ew); }
     return walk_fn_type(prog, ty, depth, &seen);
 }
 

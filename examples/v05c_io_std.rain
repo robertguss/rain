@@ -112,30 +112,66 @@ fn exercise_udp_roundtrip() -> Result(Int, Int) with Net {
     } close udp_close(take srv)
 }
 
+fn utf8_code(e: Utf8Error) -> Int {
+    match e {
+        Utf8Error.InvalidUtf8 => {
+            return 120
+        }
+        Utf8Error.OutOfBounds => {
+            return 120
+        }
+        Utf8Error.Truncated => {
+            return 120
+        }
+    }
+}
+
+fn crypto_code(e: CryptoError) -> Int {
+    match e {
+        CryptoError.InputTooLarge => {
+            return 122
+        }
+        CryptoError.Oom => {
+            return 2
+        }
+    }
+}
+
+fn json_code(e: JsonError) -> Int {
+    match e {
+        JsonError.Oom => {
+            return 2
+        }
+        _ => {
+            return 124
+        }
+    }
+}
+
 fn exercise_std_modules() -> Result(Int, Int) {
     let sample = try bytes_from_slice(str_slice("{\"node\":\"edge-01\",\"temp\":21.5,\"tags\":[\"a\",\"b\"]}"))
     let sl = try bytes_slice(read sample, 0, bytes_len(read sample))
     if not Utf8.is_valid(sl) {
         return err(120)
     }
-    let cnt = try Utf8.count(sl)
+    let cnt = try map_err(Utf8.count(sl), utf8_code)
     if cnt != bytes_len(read sample) {
         return err(121)
     }
-    let mac = try Crypto.hmac_sha256_hex(str_slice("key-v05c"), sl)
-    let mac2 = try Crypto.hmac_sha256_hex(str_slice("key-v05c"), sl)
+    let mac = try map_err(Crypto.hmac_sha256_hex(str_slice("key-v05c"), sl), crypto_code)
+    let mac2 = try map_err(Crypto.hmac_sha256_hex(str_slice("key-v05c"), sl), crypto_code)
     let m1 = try bytes_slice(read mac, 0, bytes_len(read mac))
     let m2 = try bytes_slice(read mac2, 0, bytes_len(read mac2))
     if not Crypto.ct_eq(m1, m2) or bytes_len(read mac) != 64 {
         return err(122)
     }
-    with var doc = try Json.parse(sl) {
+    with var doc = try map_err(Json.parse(sl), json_code) {
         let root = Json.root_idx(read doc)
         let ti = unwrap_or(Json.obj_get(read doc, root, "temp"), -1)
         if ti < 0 {
             return err(127)
         }
-        match try Json.get_node(read doc, ti) {
+        match try map_err(Json.get_node(read doc, ti), json_code) {
             JsonVal.JNum(fv) => {
                 if not (fv == 21.5) {
                     return err(123)
@@ -146,7 +182,7 @@ fn exercise_std_modules() -> Result(Int, Int) {
             }
         }
         with var enc = try buf_new(128) {
-            try Json.encode(read doc, inout enc)
+            try map_err(Json.encode(read doc, inout enc), json_code)
             let esl = try buf_slice(read enc, 0, buf_len(read enc))
             if not Utf8.is_valid(esl) {
                 return err(125)

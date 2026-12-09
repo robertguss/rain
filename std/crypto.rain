@@ -1,6 +1,16 @@
 module Crypto
 
+derive(Eq)
+pub enum CryptoError {
+    InputTooLarge,
+    Oom
+}
+
 const MASK32: Int = 4294967295
+
+fn crypto_oom(code: Int) -> CryptoError {
+    return CryptoError.Oom
+}
 
 fn rotr32(x: Int, n: Int) -> Int {
     let u = x & MASK32
@@ -277,25 +287,25 @@ fn sha256_compress[r](st: Sha256State, blk: Slice(r), off: Int, w: inout List(In
     return Sha256State { h0: (st.h0 +% a) & MASK32, h1: (st.h1 +% b) & MASK32, h2: (st.h2 +% c) & MASK32, h3: (st.h3 +% d) & MASK32, h4: (st.h4 +% e) & MASK32, h5: (st.h5 +% f) & MASK32, h6: (st.h6 +% g) & MASK32, h7: (st.h7 +% h) & MASK32 }
 }
 
-fn push_u32_be(out: inout ByteBuf, v: Int) -> Result(Unit, Int) {
-    try buf_push_byte(inout out, (v >> 24) & 255)
-    try buf_push_byte(inout out, (v >> 16) & 255)
-    try buf_push_byte(inout out, (v >> 8) & 255)
-    try buf_push_byte(inout out, v & 255)
+fn push_u32_be(out: inout ByteBuf, v: Int) -> Result(Unit, CryptoError) {
+    try map_err(buf_push_byte(inout out, (v >> 24) & 255), crypto_oom)
+    try map_err(buf_push_byte(inout out, (v >> 16) & 255), crypto_oom)
+    try map_err(buf_push_byte(inout out, (v >> 8) & 255), crypto_oom)
+    try map_err(buf_push_byte(inout out, v & 255), crypto_oom)
     return ok(())
 }
 
-fn sha256_prefixed[rp, r](prefix: Slice(rp), s: Slice(r)) -> Result(Bytes, Int) {
+fn sha256_prefixed[rp, r](prefix: Slice(rp), s: Slice(r)) -> Result(Bytes, CryptoError) {
     let n = slice_len(s)
     let plen = slice_len(prefix)
     if plen != 0 and plen != 64 {
-        return err(1)
+        return err(CryptoError.InputTooLarge)
     }
     let bit_len = (n +% plen) *% 8
-    with var w = try list_new(Int, 64) {
+    with var w = try map_err(list_new(Int, 64), crypto_oom) {
         for i in 0 .. 64 {
             _ = i
-            _ = try list_push(inout w, 0)
+            _ = try map_err(list_push(inout w, 0), crypto_oom)
         }
         var st = sha256_init()
         if plen == 64 {
@@ -307,24 +317,24 @@ fn sha256_prefixed[rp, r](prefix: Slice(rp), s: Slice(r)) -> Result(Bytes, Int) 
             st = sha256_compress(st, s, off, inout w)
             off = off +% 64
         }
-        with var tail = try buf_new(128) {
+        with var tail = try map_err(buf_new(128), crypto_oom) {
             if split < 0 or split > n {
-                return err(1)
+                return err(CryptoError.InputTooLarge)
             }
-            try buf_append_slice(inout tail, s[split .. n])
-            try buf_push_byte(inout tail, 128)
+            try map_err(buf_append_slice(inout tail, s[split .. n]), crypto_oom)
+            try map_err(buf_push_byte(inout tail, 128), crypto_oom)
             while (buf_len(read tail) & 63) != 56 {
-                try buf_push_byte(inout tail, 0)
+                try map_err(buf_push_byte(inout tail, 0), crypto_oom)
             }
             try push_u32_be(inout tail, (bit_len >> 32) & MASK32)
             try push_u32_be(inout tail, bit_len & MASK32)
-            let padded = try buf_slice(read tail, 0, buf_len(read tail))
+            let padded = try map_err(buf_slice(read tail, 0, buf_len(read tail)), crypto_oom)
             st = sha256_compress(st, padded, 0, inout w)
             if slice_len(padded) == 128 {
                 st = sha256_compress(st, padded, 64, inout w)
             }
         } close buf_free(take tail)
-        with var dig = try buf_new(32) {
+        with var dig = try map_err(buf_new(32), crypto_oom) {
             try push_u32_be(inout dig, st.h0)
             try push_u32_be(inout dig, st.h1)
             try push_u32_be(inout dig, st.h2)
@@ -333,13 +343,13 @@ fn sha256_prefixed[rp, r](prefix: Slice(rp), s: Slice(r)) -> Result(Bytes, Int) 
             try push_u32_be(inout dig, st.h5)
             try push_u32_be(inout dig, st.h6)
             try push_u32_be(inout dig, st.h7)
-            let sl = try buf_slice(read dig, 0, 32)
-            return bytes_from_slice(sl)
+            let sl = try map_err(buf_slice(read dig, 0, 32), crypto_oom)
+            return map_err(bytes_from_slice(sl), crypto_oom)
         } close buf_free(take dig)
     } close list_free(take w)
 }
 
-pub fn sha256[r](s: Slice(r)) -> Result(Bytes, Int) {
+pub fn sha256[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
     return sha256_prefixed(str_slice(""), s)
 }
 
@@ -351,70 +361,70 @@ fn hex_nibble(v: Int) -> Int {
     return 87 +% n
 }
 
-pub fn hex_encode[r](s: Slice(r)) -> Result(Bytes, Int) {
+pub fn hex_encode[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
     let n = slice_len(s)
     if n == 0 {
         return ok("")
     }
     if n > 8388608 {
-        return err(1)
+        return err(CryptoError.InputTooLarge)
     }
-    with var out = try buf_new(n *% 2) {
+    with var out = try map_err(buf_new(n *% 2), crypto_oom) {
         for ch in s {
-            try buf_push_byte(inout out, hex_nibble(ch >> 4))
-            try buf_push_byte(inout out, hex_nibble(ch & 15))
+            try map_err(buf_push_byte(inout out, hex_nibble(ch >> 4)), crypto_oom)
+            try map_err(buf_push_byte(inout out, hex_nibble(ch & 15)), crypto_oom)
         }
-        let sl = try buf_slice(read out, 0, buf_len(read out))
-        return bytes_from_slice(sl)
+        let sl = try map_err(buf_slice(read out, 0, buf_len(read out)), crypto_oom)
+        return map_err(bytes_from_slice(sl), crypto_oom)
     } close buf_free(take out)
 }
 
-pub fn sha256_hex[r](s: Slice(r)) -> Result(Bytes, Int) {
+pub fn sha256_hex[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
     let raw = try sha256(s)
-    let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    let sl = try map_err(bytes_slice(read raw, 0, bytes_len(read raw)), crypto_oom)
     return hex_encode(sl)
 }
 
-pub fn hmac_sha256[rk, rm](key: Slice(rk), msg: Slice(rm)) -> Result(Bytes, Int) {
-    with var kblock = try buf_new(64) {
+pub fn hmac_sha256[rk, rm](key: Slice(rk), msg: Slice(rm)) -> Result(Bytes, CryptoError) {
+    with var kblock = try map_err(buf_new(64), crypto_oom) {
         if slice_len(key) > 64 {
             let hk = try sha256(key)
-            try buf_append_bytes(inout kblock, read hk)
+            try map_err(buf_append_bytes(inout kblock, read hk), crypto_oom)
         } else {
-            try buf_append_slice(inout kblock, key)
+            try map_err(buf_append_slice(inout kblock, key), crypto_oom)
         }
         while buf_len(read kblock) < 64 {
-            try buf_push_byte(inout kblock, 0)
+            try map_err(buf_push_byte(inout kblock, 0), crypto_oom)
         }
-        with var inner = try buf_new(64) {
+        with var inner = try map_err(buf_new(64), crypto_oom) {
             for i in 0 .. 64 {
                 var kb = 0
                 if i < buf_len(read kblock) {
                     kb = kblock[i]
                 }
-                try buf_push_byte(inout inner, kb ^ 54)
+                try map_err(buf_push_byte(inout inner, kb ^ 54), crypto_oom)
             }
-            let in_sl = try buf_slice(read inner, 0, buf_len(read inner))
+            let in_sl = try map_err(buf_slice(read inner, 0, buf_len(read inner)), crypto_oom)
             let in_hash = try sha256_prefixed(in_sl, msg)
-            with var outer = try buf_new(96) {
+            with var outer = try map_err(buf_new(96), crypto_oom) {
                 for i in 0 .. 64 {
                     var kb = 0
                     if i < buf_len(read kblock) {
                         kb = kblock[i]
                     }
-                    try buf_push_byte(inout outer, kb ^ 92)
+                    try map_err(buf_push_byte(inout outer, kb ^ 92), crypto_oom)
                 }
-                try buf_append_bytes(inout outer, read in_hash)
-                let out_sl = try buf_slice(read outer, 0, buf_len(read outer))
+                try map_err(buf_append_bytes(inout outer, read in_hash), crypto_oom)
+                let out_sl = try map_err(buf_slice(read outer, 0, buf_len(read outer)), crypto_oom)
                 return sha256(out_sl)
             } close buf_free(take outer)
         } close buf_free(take inner)
     } close buf_free(take kblock)
 }
 
-pub fn hmac_sha256_hex[rk, rm](key: Slice(rk), msg: Slice(rm)) -> Result(Bytes, Int) {
+pub fn hmac_sha256_hex[rk, rm](key: Slice(rk), msg: Slice(rm)) -> Result(Bytes, CryptoError) {
     let raw = try hmac_sha256(key, msg)
-    let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    let sl = try map_err(bytes_slice(read raw, 0, bytes_len(read raw)), crypto_oom)
     return hex_encode(sl)
 }
 
@@ -438,12 +448,23 @@ fn if_min(a: Int, b: Int) -> Int {
     return b
 }
 
+fn crypto_err_code(e: CryptoError) -> Int {
+    match e {
+        CryptoError.InputTooLarge => {
+            return 1
+        }
+        CryptoError.Oom => {
+            return 2
+        }
+    }
+}
+
 test "std crypto nist sha256 and rfc4231 hmac vectors" {
-    let h_empty = try sha256_hex(str_slice(""))
+    let h_empty = try map_err(sha256_hex(str_slice("")), crypto_err_code)
     expect(bytes_eq(read h_empty, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
-    let h_abc = try sha256_hex(str_slice("abc"))
+    let h_abc = try map_err(sha256_hex(str_slice("abc")), crypto_err_code)
     expect(bytes_eq(read h_abc, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
-    let h_448 = try sha256_hex(str_slice("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+    let h_448 = try map_err(sha256_hex(str_slice("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), crypto_err_code)
     expect(bytes_eq(read h_448, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))
     with var k1 = try buf_new(20) {
         for i in 0 .. 20 {
@@ -451,10 +472,10 @@ test "std crypto nist sha256 and rfc4231 hmac vectors" {
             try buf_push_byte(inout k1, 11)
         }
         let k1s = try buf_slice(read k1, 0, 20)
-        let m1 = try hmac_sha256_hex(k1s, str_slice("Hi There"))
+        let m1 = try map_err(hmac_sha256_hex(k1s, str_slice("Hi There")), crypto_err_code)
         expect(bytes_eq(read m1, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"))
     } close buf_free(take k1)
-    let m2 = try hmac_sha256_hex(str_slice("Jefe"), str_slice("what do ya want for nothing?"))
+    let m2 = try map_err(hmac_sha256_hex(str_slice("Jefe"), str_slice("what do ya want for nothing?")), crypto_err_code)
     expect(bytes_eq(read m2, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
     with var kl = try buf_new(131) {
         for i in 0 .. 131 {
@@ -462,7 +483,7 @@ test "std crypto nist sha256 and rfc4231 hmac vectors" {
             try buf_push_byte(inout kl, 170)
         }
         let kls = try buf_slice(read kl, 0, 131)
-        let m6 = try hmac_sha256_hex(kls, str_slice("Test Using Larger Than Block-Size Key - Hash Key First"))
+        let m6 = try map_err(hmac_sha256_hex(kls, str_slice("Test Using Larger Than Block-Size Key - Hash Key First")), crypto_err_code)
         expect(bytes_eq(read m6, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"))
     } close buf_free(take kl)
     expect(ct_eq(str_slice("secret-tag-123"), str_slice("secret-tag-123")))

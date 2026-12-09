@@ -108,16 +108,27 @@ fn run_tcp_4kb_roundtrip() -> Result(Int, Int) with Net {
     return ok(rx_total +% echo_total)
 }
 
+fn fmt_err_code(e: FmtError) -> Int {
+    match e {
+        FmtError.BufferFull => {
+            return 2
+        }
+        FmtError.Oom => {
+            return 2
+        }
+    }
+}
+
 fn run_atomic_file_cycle() -> Result(Int, Int) with Files {
     let tmp: Bytes = "/tmp/rain_v04c_snap.tmp"
     let dst: Bytes = "/tmp/rain_v04c_snap.db"
     with var b1 = try buf_new(64) {
-        try Fmt.resp_simple(inout b1, str_slice("OK"))
+        try map_err(Fmt.resp_simple(inout b1, str_slice("OK")), fmt_err_code)
         _ = try file_write_buf(read tmp, read b1)
     } close buf_free(take b1)
     with var b2 = try buf_new(64) {
         let val: Bytes = "rain-v04"
-        try Fmt.resp_bulk(inout b2, read val)
+        try map_err(Fmt.resp_bulk(inout b2, read val), fmt_err_code)
         _ = try file_append_buf(read tmp, read b2)
     } close buf_free(take b2)
     try file_sync(read tmp)

@@ -1,12 +1,24 @@
 module Cli
 
-pub fn collect_args() -> Result(List(Bytes), Int) with Env {
+derive(Eq)
+pub enum CliError {
+    NotFound,
+    MissingValue,
+    OutOfRange,
+    Oom
+}
+
+fn cli_oom(code: Int) -> CliError {
+    return CliError.Oom
+}
+
+pub fn collect_args() -> Result(List(Bytes), CliError) with Env {
     let n = args_count()
     var cap = 4
     if n > 1 {
         cap = n
     }
-    var out = try list_new(Bytes, cap)
+    var out = try map_err(list_new(Bytes, cap), cli_oom)
     var i = 1
     while i < n {
         match args_get(i) {
@@ -14,15 +26,15 @@ pub fn collect_args() -> Result(List(Bytes), Int) with Env {
                 match list_push(inout out, take a) {
                     ok(_) => {
                     }
-                    err(e) => {
+                    err(_) => {
                         list_free(take out)
-                        return err(e)
+                        return err(CliError.Oom)
                     }
                 }
             }
-            err(e) => {
+            err(_) => {
                 list_free(take out)
-                return err(e)
+                return err(CliError.OutOfRange)
             }
         }
         i = i +% 1
@@ -50,25 +62,27 @@ pub fn has_flag(args: read List(Bytes), flag: read Bytes) -> Bool {
     return false
 }
 
-pub fn get_option(args: read List(Bytes), key: read Bytes) -> Result(Bytes, Int) {
+pub fn get_option(args: read List(Bytes), key: read Bytes) -> Result(Bytes, CliError) {
     let kl = bytes_len(read key)
     for i, a in read args {
         if bytes_eq(read a, "--") {
-            return err(1)
+            return err(CliError.NotFound)
         }
         if bytes_eq(read a, read key) {
-            return list_get(read args, i +% 1)
+            return map_err(list_get(read args, i +% 1), |e| {
+                return CliError.MissingValue
+            })
         }
         let al = bytes_len(read a)
-        if al > kl and try bytes_byte_at(read a, kl) == '=' {
-            let pfx = try bytes_slice(read a, 0, kl)
+        if al > kl and try map_err(bytes_byte_at(read a, kl), cli_oom) == '=' {
+            let pfx = try map_err(bytes_slice(read a, 0, kl), cli_oom)
             if slice_eq_bytes(pfx, read key) {
-                let val_sl = try bytes_slice(read a, kl +% 1, al -% (kl +% 1))
-                return bytes_from_slice(val_sl)
+                let val_sl = try map_err(bytes_slice(read a, kl +% 1, al -% (kl +% 1)), cli_oom)
+                return map_err(bytes_from_slice(val_sl), cli_oom)
             }
         }
     }
-    return err(1)
+    return err(CliError.NotFound)
 }
 
 fn is_positional(a: read Bytes, raw_mode: inout Bool) -> Bool {
@@ -93,21 +107,38 @@ pub fn positional_count(args: read List(Bytes)) -> Int {
     return cnt
 }
 
-pub fn positional_at(args: read List(Bytes), idx: Int) -> Result(Bytes, Int) {
+pub fn positional_at(args: read List(Bytes), idx: Int) -> Result(Bytes, CliError) {
     if idx < 0 {
-        return err(1)
+        return err(CliError.OutOfRange)
     }
     var cur = 0
     var raw_mode = false
     for i, a in read args {
         if is_positional(read a, inout raw_mode) {
             if cur == idx {
-                return list_get(read args, i)
+                return map_err(list_get(read args, i), cli_oom)
             }
             cur = cur +% 1
         }
     }
-    return err(1)
+    return err(CliError.NotFound)
+}
+
+fn cli_err_code(e: CliError) -> Int {
+    match e {
+        CliError.NotFound => {
+            return 1
+        }
+        CliError.MissingValue => {
+            return 2
+        }
+        CliError.OutOfRange => {
+            return 3
+        }
+        CliError.Oom => {
+            return 4
+        }
+    }
 }
 
 test "cli_flags_options_and_positionals" {
@@ -127,11 +158,11 @@ test "cli_flags_options_and_positionals" {
                 expect(bytes_eq(read p, "8080"))
                 let h = unwrap_or(get_option(read args, "--host"), "")
                 expect(bytes_eq(read h, "127.0.0.1"))
-                expect(not is_ok(get_option(read args, "--missing")))
+                expect(Eq.eq(read unwrap_err_or(get_option(read args, "--missing"), CliError.Oom), read CliError.NotFound))
                 expect_eq(positional_count(read args), 3)
-                expect(bytes_eq(try positional_at(read args, 0), "127.0.0.1"))
-                expect(not is_ok(positional_at(read args, -1)))
-                expect(not is_ok(positional_at(read args, 3)))
+                expect(bytes_eq(try map_err(positional_at(read args, 0), cli_err_code), "127.0.0.1"))
+                expect(Eq.eq(read unwrap_err_or(positional_at(read args, -1), CliError.Oom), read CliError.OutOfRange))
+                expect(Eq.eq(read unwrap_err_or(positional_at(read args, 3), CliError.Oom), read CliError.NotFound))
                 let p1 = unwrap_or(positional_at(read args, 1), "")
                 expect(bytes_eq(read p1, "serve"))
                 let p2 = unwrap_or(positional_at(read args, 2), "")
@@ -150,12 +181,12 @@ test "cli_flags_options_and_positionals" {
         _ = try list_push(inout args, "--next")
         _ = try list_push(inout args, "--")
         _ = try list_push(inout args, "--")
-        expect(bytes_eq(try get_option(read args, "--literal"), "--"))
-        expect(bytes_eq(try get_option(read args, "--empty"), ""))
-        expect(bytes_eq(try get_option(read args, "--next"), "--"))
+        expect(bytes_eq(try map_err(get_option(read args, "--literal"), cli_err_code), "--"))
+        expect(bytes_eq(try map_err(get_option(read args, "--empty"), cli_err_code), ""))
+        expect(bytes_eq(try map_err(get_option(read args, "--next"), cli_err_code), "--"))
         expect_eq(positional_count(read args), 3)
-        expect(bytes_eq(try positional_at(read args, 0), "-"))
-        expect(bytes_eq(try positional_at(read args, 1), ""))
-        expect(bytes_eq(try positional_at(read args, 2), "--"))
+        expect(bytes_eq(try map_err(positional_at(read args, 0), cli_err_code), "-"))
+        expect(bytes_eq(try map_err(positional_at(read args, 1), cli_err_code), ""))
+        expect(bytes_eq(try map_err(positional_at(read args, 2), cli_err_code), "--"))
     } close list_free(take args)
 }

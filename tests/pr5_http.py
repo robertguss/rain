@@ -76,9 +76,23 @@ def program(port, cases):
 module ReviewHttp
 import std.Http
 
+fn http_err_code(e: HttpError) -> Int {
+    match e {
+        HttpError.Io(c) => {
+            return c
+        }
+        HttpError.Oom => {
+            return 2
+        }
+        _ => {
+            return 89
+        }
+    }
+}
+
 fn check_case(port: Int, method: read Bytes, target: read Bytes, status: Int, size: Int) -> Result(Unit, Int) with Net {
     with var out = try buf_new(128) {
-        let st = try Http.request("127.0.0.1", port, read method, read target, "", inout out)
+        let st = try map_err(Http.request("127.0.0.1", port, read method, read target, "", inout out), http_err_code)
         if st != status or buf_len(read out) != size {
             return err(90)
         }
@@ -100,7 +114,7 @@ CALLS
             var ready = "/ready/"
             try bytes_append_int(inout ready, tcp_local_port(read listener))
             try check_case(PYPORT, "GET", read ready, 204, 0)
-            let served = try Http.serve(read listener, 1, 3, |method, target, body, out| {
+            let served = try map_err(Http.serve(read listener, 1, 3, |method, target, body, out| {
                 if bytes_eq(read method, "HEAD") {
                     _ = buf_append_bytes(inout out, "index")
                     return 200
@@ -109,7 +123,7 @@ CALLS
                     return 204
                 }
                 return 500
-            })
+            }), http_err_code)
             if served != 2 {
                 return err(93)
             }

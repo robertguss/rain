@@ -36,6 +36,7 @@ def main() -> int:
             "docs/style.html",
             "docs/readme.html",
             "research/15-v07-pressure-test.html",
+            "research/18-v08-phase2-results.html",
             "spikes/index.html",
             "assets/site.css",
             "assets/site.js",
@@ -57,8 +58,8 @@ def main() -> int:
         assert "Where Rust Wins Decisively Today" in cmp_html
 
         home_html = (tmp / "index.html").read_text()
-        assert "34 locked Lean theorems" in home_html
-        assert "161 locked defs" in home_html
+        assert "37 locked Lean theorems" in home_html
+        assert "187 locked defs" in home_html
 
         bad_cmd = [sys.executable, "-B", str(REPO_ROOT / "tools" / "rain_docs.py"),
                    "--out", str(REPO_ROOT / "bad_out")]

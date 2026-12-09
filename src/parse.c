@@ -1051,14 +1051,20 @@ static Stmt *parse_match_stmt(Parser *p, Stmt *st) {
     st->kind = ST_MATCH;
     st->u.match_st.scrutinee = parse_expr(p, false);
     (void)expect_tok(p, TK_LBRACE, "'{'");
-    MatchArm buf[RAIN_MATCH_ARM_MAX];
+    MatchArm *buf = NULL;
     uint32_t cnt = 0u;
+    uint32_t cap = 0u;
     while (peek(p, 0u).kind != TK_RBRACE && peek(p, 0u).kind != TK_EOF && !p->failed) {
-        if (cnt >= RAIN_MATCH_ARM_MAX) {
-            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
-                     "too many arms in match", "limit match to 64 arms");
-            p->failed = true;
-            break;
+        if (cnt >= cap) {
+            MatchArm *next = (MatchArm *)arena_grow_array(
+                p->arena, buf, cnt, &cap, sizeof(MatchArm), RAIN_TABLE_HARD_MAX);
+            if (next == NULL) {
+                diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                         "too many arms in match", "split match into helper functions");
+                p->failed = true;
+                break;
+            }
+            buf = next;
         }
         buf[cnt++] = parse_match_arm(p);
     }
@@ -1070,10 +1076,7 @@ static Stmt *parse_match_stmt(Parser *p, Stmt *st) {
         p->failed = true;
     }
     st->u.match_st.arm_count = cnt;
-    if (cnt > 0u) {
-        st->u.match_st.arms = (MatchArm *)arena_alloc(p->arena, sizeof(MatchArm) * (size_t)cnt);
-        memcpy(st->u.match_st.arms, buf, sizeof(MatchArm) * (size_t)cnt);
-    }
+    st->u.match_st.arms = cnt > 0u ? buf : NULL;
     return st;
 }
 
@@ -1348,14 +1351,21 @@ static Stmt **parse_block(Parser *p, uint32_t *out_count) {
     if (!enter_depth(p, open_tok)) {
         return NULL;
     }
-    Stmt *buf[RAIN_BLOCK_STMT_MAX];
+    Stmt **buf = NULL;
     uint32_t count = 0u;
+    uint32_t cap = 0u;
     while (peek(p, 0u).kind != TK_RBRACE && peek(p, 0u).kind != TK_EOF && !p->failed) {
-        if (count >= RAIN_BLOCK_STMT_MAX) {
-            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
-                     "block exceeds statement limit", "split large block into helper functions");
-            p->failed = true;
-            break;
+        if (count >= cap) {
+            Stmt **next = (Stmt **)arena_grow_array(
+                p->arena, buf, count, &cap, sizeof(Stmt *), RAIN_TABLE_HARD_MAX);
+            if (next == NULL) {
+                diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                         "block exceeds statement limit",
+                         "split large block into helper functions");
+                p->failed = true;
+                break;
+            }
+            buf = next;
         }
         buf[count] = parse_stmt(p);
         count += 1u;
@@ -1363,12 +1373,7 @@ static Stmt **parse_block(Parser *p, uint32_t *out_count) {
     (void)expect_tok(p, TK_RBRACE, "'}'");
     leave_depth(p);
     *out_count = count;
-    if (count == 0u) {
-        return NULL;
-    }
-    Stmt **stmts = (Stmt **)arena_alloc(p->arena, sizeof(Stmt *) * (size_t)count);
-    memcpy(stmts, buf, sizeof(Stmt *) * (size_t)count);
-    return stmts;
+    return count > 0u ? buf : NULL;
 }
 
 static bool is_builtin_type_name(const char *nm) {
@@ -1847,44 +1852,37 @@ static uint32_t parse_derive_clause(Parser *p, char out[][RAIN_IDENT_LEN_MAX]) {
     return cnt;
 }
 
-static void parse_one_decl_item(Parser *p, Program *prog, Token tok, bool is_pub,
-                                ConstDef *cbuf, TraitDef *trbuf, ImplDef *ibuf,
-                                FnDef *fbuf, TestDef *tbuf) {
+static void parse_one_decl_item(Parser *p, Program *prog, Token tok, bool is_pub) {
     if (tok.kind == TK_CONST) {
-        if (prog->const_count >= RAIN_CONST_COUNT_MAX) {
+        ConstDef cd = parse_const_decl(p, is_pub, prog->module_name);
+        if (!prog_push_const(p->arena, prog, cd)) {
             diag_add(p->dl, "R003", tok.line, tok.col, "too many consts", "split module");
             p->failed = true;
-            return;
         }
-        cbuf[prog->const_count++] = parse_const_decl(p, is_pub, prog->module_name);
     } else if (tok.kind == TK_TRAIT) {
-        if (prog->trait_count >= RAIN_TRAIT_COUNT_MAX) {
+        TraitDef td = parse_trait_decl(p, is_pub, prog->module_name);
+        if (!prog_push_trait(p->arena, prog, td)) {
             diag_add(p->dl, "R003", tok.line, tok.col, "too many traits", "split module");
             p->failed = true;
-            return;
         }
-        trbuf[prog->trait_count++] = parse_trait_decl(p, is_pub, prog->module_name);
     } else if (tok.kind == TK_IMPL && !is_pub) {
-        if (prog->impl_count >= RAIN_IMPL_COUNT_MAX) {
+        ImplDef id = parse_impl_decl(p, prog->module_name);
+        if (!prog_push_impl(p->arena, prog, id)) {
             diag_add(p->dl, "R003", tok.line, tok.col, "too many impls", "split module");
             p->failed = true;
-            return;
         }
-        ibuf[prog->impl_count++] = parse_impl_decl(p, prog->module_name);
     } else if (tok.kind == TK_EXTERN || tok.kind == TK_FN) {
-        if (prog->fn_count >= RAIN_DECL_COUNT_MAX) {
+        FnDef fn = parse_fn_decl(p, is_pub, prog->module_name);
+        if (!prog_push_fn(p->arena, prog, fn)) {
             diag_add(p->dl, "R003", tok.line, tok.col, "too many functions", "split module");
             p->failed = true;
-            return;
         }
-        fbuf[prog->fn_count++] = parse_fn_decl(p, is_pub, prog->module_name);
     } else if (tok.kind == TK_TEST && !is_pub) {
-        if (prog->test_count >= RAIN_TEST_COUNT_MAX) {
+        TestDef td = parse_test_decl(p);
+        if (!prog_push_test(p->arena, prog, td)) {
             diag_add(p->dl, "R003", tok.line, tok.col, "too many tests", "split module");
             p->failed = true;
-            return;
         }
-        tbuf[prog->test_count++] = parse_test_decl(p);
     } else {
         diag_add(p->dl, "R002", tok.line, tok.col, "unexpected top-level declaration",
                  "expected struct, enum, const, trait, impl, fn, extern fn, or test");
@@ -1892,9 +1890,7 @@ static void parse_one_decl_item(Parser *p, Program *prog, Token tok, bool is_pub
     }
 }
 
-static void parse_one_decl(Parser *p, Program *prog, StructDef *sbuf, EnumDef *ebuf,
-                           ConstDef *cbuf, TraitDef *trbuf, ImplDef *ibuf,
-                           FnDef *fbuf, TestDef *tbuf) {
+static void parse_one_decl(Parser *p, Program *prog) {
     char drv[RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX];
     uint32_t dcnt = parse_derive_clause(p, drv);
     bool is_pub = match_tok(p, TK_PUB);
@@ -1905,56 +1901,34 @@ static void parse_one_decl(Parser *p, Program *prog, StructDef *sbuf, EnumDef *e
     if (tok.kind == TK_VALUE || tok.kind == TK_LINEAR ||
         tok.kind == TK_ARENA || tok.kind == TK_STRUCT ||
         (tok.kind == TK_LOWER && peek(p, 1u).kind == TK_LPAREN)) {
-        if (prog->struct_count >= RAIN_DECL_COUNT_MAX) {
-            diag_add(p->dl, "R003", tok.line, tok.col, "too many structs", "split module");
-            p->failed = true;
-            return;
-        }
         StructDef sd = parse_struct_decl(p, is_pub, prog->module_name);
         sd.derive_count = dcnt;
         for (uint32_t i = 0u; i < dcnt; i++) { strcpy(sd.derives[i], drv[i]); }
-        sbuf[prog->struct_count++] = sd;
-    } else if (tok.kind == TK_ENUM) {
-        if (prog->enum_count >= RAIN_DECL_COUNT_MAX) {
-            diag_add(p->dl, "R003", tok.line, tok.col, "too many enums", "split module");
+        if (!prog_push_struct(p->arena, prog, sd)) {
+            diag_add(p->dl, "R003", tok.line, tok.col, "too many structs", "split module");
             p->failed = true;
-            return;
         }
+    } else if (tok.kind == TK_ENUM) {
         EnumDef ed = parse_enum_decl(p, is_pub, prog->module_name);
         ed.derive_count = dcnt;
         for (uint32_t i = 0u; i < dcnt; i++) { strcpy(ed.derives[i], drv[i]); }
-        ebuf[prog->enum_count++] = ed;
+        if (!prog_push_enum(p->arena, prog, ed)) {
+            diag_add(p->dl, "R003", tok.line, tok.col, "too many enums", "split module");
+            p->failed = true;
+        }
     } else if (dcnt > 0u) {
         diag_add(p->dl, "R315", tok.line, tok.col,
                  "derive(...) is only allowed on struct, value struct, wire struct, or enum",
                  "place derive(Eq, Hash, Ord) before a struct or enum declaration");
         p->failed = true;
     } else {
-        parse_one_decl_item(p, prog, tok, is_pub, cbuf, trbuf, ibuf, fbuf, tbuf);
+        parse_one_decl_item(p, prog, tok, is_pub);
     }
-}
-
-static void *copy_decl_array(RainArena *arena, const void *src, size_t elem_size, uint32_t count) {
-    if (count == 0u) {
-        return NULL;
-    }
-    size_t bytes = elem_size * (size_t)count;
-    void *dst = arena_alloc(arena, bytes);
-    memcpy(dst, src, bytes);
-    return dst;
 }
 
 static void parse_decls(Parser *p, Program *prog) {
-    RainArena sc = arena_carve_top(p->arena, 16u * 1024u * 1024u);
-    StructDef *sbuf = (StructDef *)arena_alloc(&sc, sizeof(StructDef) * RAIN_DECL_COUNT_MAX);
-    EnumDef *ebuf = (EnumDef *)arena_alloc(&sc, sizeof(EnumDef) * RAIN_DECL_COUNT_MAX);
-    ConstDef *cbuf = (ConstDef *)arena_alloc(&sc, sizeof(ConstDef) * RAIN_CONST_COUNT_MAX);
-    TraitDef *trbuf = (TraitDef *)arena_alloc(&sc, sizeof(TraitDef) * RAIN_TRAIT_COUNT_MAX);
-    ImplDef *ibuf = (ImplDef *)arena_alloc(&sc, sizeof(ImplDef) * RAIN_IMPL_COUNT_MAX);
-    FnDef *fbuf = (FnDef *)arena_alloc(&sc, sizeof(FnDef) * RAIN_DECL_COUNT_MAX);
-    TestDef *tbuf = (TestDef *)arena_alloc(&sc, sizeof(TestDef) * RAIN_TEST_COUNT_MAX);
     while (peek(p, 0u).kind != TK_EOF && !p->failed) {
-        parse_one_decl(p, prog, sbuf, ebuf, cbuf, trbuf, ibuf, fbuf, tbuf);
+        parse_one_decl(p, prog);
     }
     uint32_t total = prog->struct_count + prog->enum_count + prog->const_count +
                      prog->trait_count + prog->impl_count + prog->fn_count + prog->test_count;
@@ -1965,17 +1939,6 @@ static void parse_decls(Parser *p, Program *prog) {
                  "add a fn, struct, enum, const, trait, impl, or test declaration");
         p->failed = true;
     }
-    prog->structs = (StructDef *)copy_decl_array(p->arena, sbuf, sizeof(StructDef),
-                                                 prog->struct_count);
-    prog->enums = (EnumDef *)copy_decl_array(p->arena, ebuf, sizeof(EnumDef), prog->enum_count);
-    prog->consts = (ConstDef *)copy_decl_array(p->arena, cbuf, sizeof(ConstDef),
-                                               prog->const_count);
-    prog->traits = (TraitDef *)copy_decl_array(p->arena, trbuf, sizeof(TraitDef),
-                                               prog->trait_count);
-    prog->impls = (ImplDef *)copy_decl_array(p->arena, ibuf, sizeof(ImplDef), prog->impl_count);
-    prog->fns = (FnDef *)copy_decl_array(p->arena, fbuf, sizeof(FnDef), prog->fn_count);
-    prog->tests = (TestDef *)copy_decl_array(p->arena, tbuf, sizeof(TestDef), prog->test_count);
-    arena_release_top(p->arena, &sc);
 }
 
 static Program *parse_tokens_impl(RainArena *arena, const Token *tokens, uint32_t token_count,
@@ -1995,12 +1958,11 @@ static Program *parse_tokens_impl(RainArena *arena, const Token *tokens, uint32_
             (void)advance_tok(&p);
         }
         Token imp = expect_tok(&p, TK_UPPER, "import name");
-        if (prog->import_count < RAIN_IMPORT_COUNT_MAX) {
-            copy_ident(prog->imports[prog->import_count], imp);
-            prog->import_count += 1u;
-        } else {
+        char imp_name[RAIN_IDENT_LEN_MAX];
+        copy_ident(imp_name, imp);
+        if (!prog_push_import(arena, prog, imp_name, NULL)) {
             diag_add(dl, "R003", imp.line, imp.col,
-                     "module exceeds 32 import limit", "reduce module imports");
+                     "module exceeds import table limit", "reduce module imports");
             break;
         }
     }
@@ -2020,84 +1982,44 @@ Program *parse_tokens_iface(RainArena *arena, const Token *tokens, uint32_t toke
 
 static void merge_imported_enums_consts(RainArena *arena, Program *prog,
                                         const Program *iface, DiagList *dl) {
-    uint32_t new_ec = prog->enum_count + iface->enum_count;
-    if (new_ec > RAIN_DECL_COUNT_MAX) {
-        diag_add(dl, "R003", 1u, 1u, "too many enums across imports", "reduce imports");
-        return;
+    for (uint32_t i = 0u; i < iface->enum_count; i++) {
+        EnumDef ed = iface->enums[i];
+        strncpy(ed.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
+        ed.is_pub = true;
+        if (!prog_push_enum(arena, prog, ed)) {
+            diag_add(dl, "R003", 1u, 1u, "too many enums across imports", "reduce imports");
+            return;
+        }
     }
-    if (iface->enum_count > 0u) {
-        EnumDef *merged = (EnumDef *)arena_alloc(arena, sizeof(EnumDef) * (size_t)new_ec);
-        if (prog->enum_count > 0u) {
-            memcpy(merged, prog->enums, sizeof(EnumDef) * (size_t)prog->enum_count);
+    for (uint32_t i = 0u; i < iface->const_count; i++) {
+        ConstDef cd = iface->consts[i];
+        strncpy(cd.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
+        cd.is_pub = true;
+        if (!prog_push_const(arena, prog, cd)) {
+            diag_add(dl, "R003", 1u, 1u, "too many consts across imports", "reduce imports");
+            return;
         }
-        for (uint32_t i = 0u; i < iface->enum_count; i++) {
-            EnumDef ed = iface->enums[i];
-            strncpy(ed.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
-            ed.is_pub = true;
-            merged[prog->enum_count + i] = ed;
-        }
-        prog->enums = merged;
-        prog->enum_count = new_ec;
-    }
-    uint32_t new_cc = prog->const_count + iface->const_count;
-    if (new_cc > RAIN_CONST_COUNT_MAX) {
-        diag_add(dl, "R003", 1u, 1u, "too many consts across imports", "reduce imports");
-        return;
-    }
-    if (iface->const_count > 0u) {
-        ConstDef *merged = (ConstDef *)arena_alloc(arena, sizeof(ConstDef) * (size_t)new_cc);
-        if (prog->const_count > 0u) {
-            memcpy(merged, prog->consts, sizeof(ConstDef) * (size_t)prog->const_count);
-        }
-        for (uint32_t i = 0u; i < iface->const_count; i++) {
-            ConstDef cd = iface->consts[i];
-            strncpy(cd.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
-            cd.is_pub = true;
-            merged[prog->const_count + i] = cd;
-        }
-        prog->consts = merged;
-        prog->const_count = new_cc;
     }
 }
 
 static void merge_imported_traits_impls(RainArena *arena, Program *prog,
                                         const Program *iface, DiagList *dl) {
-    uint32_t new_tc = prog->trait_count + iface->trait_count;
-    if (new_tc > RAIN_TRAIT_COUNT_MAX) {
-        diag_add(dl, "R003", 1u, 1u, "too many traits across imports", "reduce imports");
-        return;
+    for (uint32_t i = 0u; i < iface->trait_count; i++) {
+        TraitDef td = iface->traits[i];
+        strncpy(td.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
+        td.is_pub = true;
+        if (!prog_push_trait(arena, prog, td)) {
+            diag_add(dl, "R003", 1u, 1u, "too many traits across imports", "reduce imports");
+            return;
+        }
     }
-    if (iface->trait_count > 0u) {
-        TraitDef *m = (TraitDef *)arena_alloc(arena, sizeof(TraitDef) * (size_t)new_tc);
-        if (prog->trait_count > 0u) {
-            memcpy(m, prog->traits, sizeof(TraitDef) * (size_t)prog->trait_count);
+    for (uint32_t i = 0u; i < iface->impl_count; i++) {
+        ImplDef id = iface->impls[i];
+        strncpy(id.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
+        if (!prog_push_impl(arena, prog, id)) {
+            diag_add(dl, "R003", 1u, 1u, "too many impls across imports", "reduce imports");
+            return;
         }
-        for (uint32_t i = 0u; i < iface->trait_count; i++) {
-            TraitDef td = iface->traits[i];
-            strncpy(td.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
-            td.is_pub = true;
-            m[prog->trait_count + i] = td;
-        }
-        prog->traits = m;
-        prog->trait_count = new_tc;
-    }
-    uint32_t new_ic = prog->impl_count + iface->impl_count;
-    if (new_ic > RAIN_IMPL_COUNT_MAX) {
-        diag_add(dl, "R003", 1u, 1u, "too many impls across imports", "reduce imports");
-        return;
-    }
-    if (iface->impl_count > 0u) {
-        ImplDef *m = (ImplDef *)arena_alloc(arena, sizeof(ImplDef) * (size_t)new_ic);
-        if (prog->impl_count > 0u) {
-            memcpy(m, prog->impls, sizeof(ImplDef) * (size_t)prog->impl_count);
-        }
-        for (uint32_t i = 0u; i < iface->impl_count; i++) {
-            ImplDef id = iface->impls[i];
-            strncpy(id.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
-            m[prog->impl_count + i] = id;
-        }
-        prog->impls = m;
-        prog->impl_count = new_ic;
     }
 }
 
@@ -2108,43 +2030,24 @@ void merge_imported_iface(RainArena *arena, Program *prog, const Program *iface,
     assert(dl != NULL);
     merge_imported_enums_consts(arena, prog, iface, dl);
     merge_imported_traits_impls(arena, prog, iface, dl);
-    uint32_t new_sc = prog->struct_count + iface->struct_count;
-    if (new_sc > RAIN_DECL_COUNT_MAX) {
-        diag_add(dl, "R003", 1u, 1u, "too many structs across imports", "reduce imported types");
-        return;
+    for (uint32_t i = 0u; i < iface->struct_count; i++) {
+        StructDef sd = iface->structs[i];
+        strncpy(sd.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
+        sd.is_pub = true;
+        if (!prog_push_struct(arena, prog, sd)) {
+            diag_add(dl, "R003", 1u, 1u, "too many structs across imports",
+                     "reduce imported types");
+            return;
+        }
     }
-    if (iface->struct_count > 0u) {
-        StructDef *merged = (StructDef *)arena_alloc(arena, sizeof(StructDef) * (size_t)new_sc);
-        if (prog->struct_count > 0u) {
-            memcpy(merged, prog->structs, sizeof(StructDef) * (size_t)prog->struct_count);
+    for (uint32_t i = 0u; i < iface->fn_count; i++) {
+        FnDef fd = iface->fns[i];
+        strncpy(fd.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
+        fd.is_pub = true;
+        fd.is_extern = (fd.type_param_count == 0u);
+        if (!prog_push_fn(arena, prog, fd)) {
+            diag_add(dl, "R003", 1u, 1u, "too many functions across imports", "reduce imports");
+            return;
         }
-        for (uint32_t i = 0u; i < iface->struct_count; i++) {
-            StructDef sd = iface->structs[i];
-            strncpy(sd.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
-            sd.is_pub = true;
-            merged[prog->struct_count + i] = sd;
-        }
-        prog->structs = merged;
-        prog->struct_count = new_sc;
-    }
-    uint32_t new_fc = prog->fn_count + iface->fn_count;
-    if (new_fc > RAIN_DECL_COUNT_MAX) {
-        diag_add(dl, "R003", 1u, 1u, "too many functions across imports", "reduce imports");
-        return;
-    }
-    if (iface->fn_count > 0u) {
-        FnDef *merged = (FnDef *)arena_alloc(arena, sizeof(FnDef) * (size_t)new_fc);
-        if (prog->fn_count > 0u) {
-            memcpy(merged, prog->fns, sizeof(FnDef) * (size_t)prog->fn_count);
-        }
-        for (uint32_t i = 0u; i < iface->fn_count; i++) {
-            FnDef fd = iface->fns[i];
-            strncpy(fd.origin_module, iface->module_name, RAIN_IDENT_LEN_MAX - 1u);
-            fd.is_pub = true;
-            fd.is_extern = (fd.type_param_count == 0u);
-            merged[prog->fn_count + i] = fd;
-        }
-        prog->fns = merged;
-        prog->fn_count = new_fc;
     }
 }

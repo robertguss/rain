@@ -16,10 +16,17 @@ typedef struct {
 } CleanupTramp;
 
 enum {
-    RAIN_TRAMP_MAX = 256u,
     RAIN_CLOSURE_SPEC_MAX = 64u,
     RAIN_LREF_BUF = 512
 };
+
+typedef struct {
+    char var[96];
+    char closer[160];
+    ManagedKind kind;
+    uint32_t cap_id;
+    uint32_t cu_mark;
+} ManagedSlot;
 
 typedef struct {
     const FnDef *callee;
@@ -35,21 +42,21 @@ typedef struct {
 } LocalBinding;
 
 typedef struct {
+    RainArena *arena;
     const Program *prog;
     DiagList *dl;
     FILE *out;
     uint32_t tmp_id;
     const FnDef *cur_fn;
-    char managed_vars[RAIN_MANAGED_COUNT_MAX][96];
-    char managed_closers[RAIN_MANAGED_COUNT_MAX][160];
-    ManagedKind managed_kind[RAIN_MANAGED_COUNT_MAX];
-    uint32_t managed_cap_id[RAIN_MANAGED_COUNT_MAX];
-    uint32_t managed_cu_mark[RAIN_MANAGED_COUNT_MAX];
+    ManagedSlot *managed;
     uint32_t managed_count;
-    LocalBinding locals[RAIN_ENV_COUNT_MAX];
+    uint32_t managed_cap;
+    LocalBinding *locals;
     uint32_t local_count;
-    uint32_t when_lock_ids[RAIN_MANAGED_COUNT_MAX];
+    uint32_t local_cap;
+    uint32_t *when_lock_ids;
     uint32_t when_lock_count;
+    uint32_t when_lock_cap;
     uint32_t when_arm_id;
     char when_yield_var[RAIN_IDENT_LEN_MAX];
     uint32_t when_saved_managed;
@@ -69,8 +76,9 @@ typedef struct {
     const ClosureSpec *closure_spec;
     const char *src_path;
     bool emit_lines;
-    CleanupTramp tramps[RAIN_TRAMP_MAX];
+    CleanupTramp *tramps;
     uint32_t tramp_count;
+    uint32_t tramp_cap;
 } Emitter;
 
 static const ClosureSpec *find_closure_spec(const Emitter *em, const Expr *e) {
@@ -108,14 +116,26 @@ static const LocalBinding *lookup_local(const Emitter *em, const char *name) {
     return NULL;
 }
 
-static void bind_local(Emitter *em, const char *name, bool is_ptr, char ident[96]) {
-    assert(em->local_count < RAIN_ENV_COUNT_MAX);
-    if (lookup_local(em, name) == NULL) { c_safe_ident(name, ident); }
-    else { snprintf(ident, 96, "rk_bind_%u", ++em->tmp_id); }
+static void push_local_slot(Emitter *em, const char *name, const char *ident, bool is_ptr) {
+    assert(em != NULL);
+    if (em->local_count >= em->local_cap) {
+        LocalBinding *next = (LocalBinding *)arena_grow_array(
+            em->arena, em->locals, em->local_count, &em->local_cap,
+            sizeof(LocalBinding), RAIN_TABLE_HARD_MAX);
+        assert(next != NULL);
+        em->locals = next;
+    }
     LocalBinding *b = &em->locals[em->local_count++];
     b->name = name;
     b->is_ptr = is_ptr;
     snprintf(b->ident, sizeof(b->ident), "%s", ident);
+}
+
+static void bind_local(Emitter *em, const char *name, bool is_ptr, char ident[96]) {
+    assert(em != NULL);
+    if (lookup_local(em, name) == NULL) { c_safe_ident(name, ident); }
+    else { snprintf(ident, 96, "rk_bind_%u", ++em->tmp_id); }
+    push_local_slot(em, name, ident, is_ptr);
 }
 
 static const LocalBinding *resolve_local(const Emitter *em, const char *name) {
@@ -133,12 +153,18 @@ static uint32_t find_or_add_tramp(Emitter *em, bool is_cown, const char *ctype,
             return i;
         }
     }
-    if (em->tramp_count >= RAIN_TRAMP_MAX) {
-        if (em->dl != NULL && em->dl->count == 0u) {
-            diag_add(em->dl, "R003", 1u, 1u, "too many distinct cleanup trampolines in module",
-                     "reduce distinct managed resource closer types");
+    if (em->tramp_count >= em->tramp_cap) {
+        CleanupTramp *next = (CleanupTramp *)arena_grow_array(
+            em->arena, em->tramps, em->tramp_count, &em->tramp_cap,
+            sizeof(CleanupTramp), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) {
+            if (em->dl != NULL && em->dl->count == 0u) {
+                diag_add(em->dl, "R003", 1u, 1u, "too many distinct cleanup trampolines in module",
+                         "reduce distinct managed resource closer types");
+            }
+            return 0u;
         }
-        return 0u;
+        em->tramps = next;
     }
     uint32_t id = em->tramp_count++;
     em->tramps[id].is_cown = is_cown;
@@ -148,50 +174,60 @@ static uint32_t find_or_add_tramp(Emitter *em, bool is_cown, const char *ctype,
 }
 
 static uint32_t claim_managed_slot(Emitter *em, uint32_t line) {
-    if (em->managed_count >= RAIN_MANAGED_COUNT_MAX) {
-        if (em->dl != NULL && em->dl->count == 0u) {
-            diag_add(em->dl, "R003", line, 1u,
-                     "too many active managed cleanups/drops in function",
-                     "split function into smaller helpers");
+    if (em->managed_count >= em->managed_cap) {
+        ManagedSlot *next = (ManagedSlot *)arena_grow_array(
+            em->arena, em->managed, em->managed_count, &em->managed_cap,
+            sizeof(ManagedSlot), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) {
+            if (em->dl != NULL && em->dl->count == 0u) {
+                diag_add(em->dl, "R003", line, 1u,
+                         "too many active managed cleanups/drops in function",
+                         "split function into smaller helpers");
+            }
+            return UINT32_MAX;
         }
-        return RAIN_MANAGED_COUNT_MAX;
+        em->managed = next;
     }
-    return em->managed_count++;
+    uint32_t idx = em->managed_count++;
+    memset(&em->managed[idx], 0, sizeof(em->managed[idx]));
+    return idx;
 }
 
 static void emit_managed_one(FILE *o, const Emitter *em, uint32_t idx) {
-    fprintf(o, "    rain_cleanup_pop_to(rk_cleanup_mark_%u);\n", em->managed_cu_mark[idx]);
-    if (em->managed_kind[idx] == MG_CAP) {
-        fprintf(o, "    g_rain_caps = _prev_caps_%u;\n", em->managed_cap_id[idx]);
-    } else if (em->managed_kind[idx] == MG_DROP) {
-        fprintf(o, "    %s(&%s);\n", em->managed_closers[idx], em->managed_vars[idx]);
-    } else if (em->managed_kind[idx] == MG_COWN) {
-        fprintf(o, "    (void)pthread_mutex_destroy(&%s.hdr.mu);\n", em->managed_vars[idx]);
-        if (em->managed_closers[idx][0] != '\0') {
-            if (strncmp(em->managed_closers[idx], "rain_drop_", 10u) == 0) {
-                fprintf(o, "    %s(&%s.val);\n", em->managed_closers[idx], em->managed_vars[idx]);
+    const ManagedSlot *ms = &em->managed[idx];
+    fprintf(o, "    rain_cleanup_pop_to(rk_cleanup_mark_%u);\n", ms->cu_mark);
+    if (ms->kind == MG_CAP) {
+        fprintf(o, "    g_rain_caps = _prev_caps_%u;\n", ms->cap_id);
+    } else if (ms->kind == MG_DROP) {
+        fprintf(o, "    %s(&%s);\n", ms->closer, ms->var);
+    } else if (ms->kind == MG_COWN) {
+        fprintf(o, "    (void)pthread_mutex_destroy(&%s.hdr.mu);\n", ms->var);
+        if (ms->closer[0] != '\0') {
+            if (strncmp(ms->closer, "rain_drop_", 10u) == 0) {
+                fprintf(o, "    %s(&%s.val);\n", ms->closer, ms->var);
             } else {
-                fprintf(o, "    %s(%s.val);\n", em->managed_closers[idx], em->managed_vars[idx]);
+                fprintf(o, "    %s(%s.val);\n", ms->closer, ms->var);
             }
         }
     } else {
-        fprintf(o, "    %s(%s);\n", em->managed_closers[idx], em->managed_vars[idx]);
+        fprintf(o, "    %s(%s);\n", ms->closer, ms->var);
     }
 }
 
 static uint32_t push_drop_managed(Emitter *em, const char *cvar, const TypeRef *ty) {
     if (!type_needs_drop(em->prog, ty, 0u)) { return 0u; }
     uint32_t idx = claim_managed_slot(em, 1u);
-    if (idx >= RAIN_MANAGED_COUNT_MAX) { return em->managed_count; }
+    if (idx == UINT32_MAX) { return em->managed_count; }
     char mn[128];
     c_mangle_name(ty, mn);
     uint32_t cm = ++em->tmp_id;
     fprintf(em->out, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_drop_%s, &%s);\n",
             cm, mn, cvar);
-    snprintf(em->managed_vars[idx], sizeof(em->managed_vars[idx]), "%s", cvar);
-    snprintf(em->managed_closers[idx], sizeof(em->managed_closers[idx]), "rain_drop_%s", mn);
-    em->managed_kind[idx] = MG_DROP;
-    em->managed_cu_mark[idx] = cm;
+    ManagedSlot *ms = &em->managed[idx];
+    snprintf(ms->var, sizeof(ms->var), "%s", cvar);
+    snprintf(ms->closer, sizeof(ms->closer), "rain_drop_%s", mn);
+    ms->kind = MG_DROP;
+    ms->cu_mark = cm;
     return em->managed_count;
 }
 
@@ -210,7 +246,7 @@ static void emit_managed_down_to(Emitter *em, uint32_t target) {
 
 static void emit_managed_cleanups(Emitter *em) {
     assert(em != NULL);
-    assert(em->managed_count <= RAIN_MANAGED_COUNT_MAX);
+    assert(em->managed_count <= em->managed_cap);
     for (uint32_t i = em->when_lock_count; i > 0u; i--) {
         uint32_t lid = em->when_lock_ids[i - 1u];
         fprintf(em->out, "    rain_cleanup_pop_to(_wcm_%u);\n", lid);
@@ -406,9 +442,9 @@ static uint32_t stage_operand(Emitter *em, const Expr *e, bool later, char *valu
 static void transfer_operand(Emitter *em, uint32_t guard, const TypeRef *ty, char *value) {
     if (guard == 0u) { return; }
     assert(guard <= em->managed_count);
-    assert(strcmp(em->managed_vars[guard - 1u], value) == 0);
+    assert(strcmp(em->managed[guard - 1u].var, value) == 0);
     if (guard == em->managed_count) {
-        uint32_t cm = em->managed_cu_mark[--em->managed_count];
+        uint32_t cm = em->managed[--em->managed_count].cu_mark;
         fprintf(em->out, "    rain_cleanup_pop_to(rk_cleanup_mark_%u);\n", cm);
     } else {
         char ct[128];
@@ -418,6 +454,42 @@ static void transfer_operand(Emitter *em, uint32_t guard, const TypeRef *ty, cha
                 value, value, value);
         snprintf(value, RAIN_IDENT_LEN_MAX, "_t%u", id);
     }
+}
+
+static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN_LREF_BUF]);
+
+static void emit_call_map_err(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+    FILE *o = em->out;
+    const Expr *a0e = e->u.call.args[0].expr;
+    const Expr *a1e = e->u.call.args[1].expr;
+    char a0[RAIN_IDENT_LEN_MAX];
+    char fvar[RAIN_IDENT_LEN_MAX] = "";
+    bool direct_clos = (a1e->kind == EX_CLOSURE);
+    bool direct_fn = (a1e->kind == EX_FN_REF);
+    if (!direct_clos && !direct_fn) {
+        uint32_t guard = stage_operand(em, a0e, true, a0);
+        emit_expr(em, a1e, fvar);
+        transfer_operand(em, guard, a0e->resolved_type, a0);
+    } else {
+        emit_expr(em, a0e, a0);
+    }
+    fprintf(o, "    %s %s = {0};\n", ct, out_var);
+    fprintf(o, "    if (%s.is_ok) {\n", a0);
+    fprintf(o, "        %s.is_ok = true;\n        %s.ok = %s.ok;\n", out_var, out_var, a0);
+    fprintf(o, "    } else {\n        %s.is_ok = false;\n", out_var);
+    if (direct_clos) {
+        char cenv[RAIN_LREF_BUF];
+        emit_capture_frame(em, a1e->u.closure, cenv);
+        fprintf(o, "        %s.err = rain_clos_%u(%s, %s.err);\n",
+                out_var, a1e->u.closure->emit_id, cenv, a0);
+    } else if (direct_fn) {
+        char sym[160];
+        c_fn_symbol(em->prog, a1e->u.fn_ref.mod_name, a1e->u.fn_ref.fn_name, sym);
+        fprintf(o, "        %s.err = %s(%s.err);\n", out_var, sym, a0);
+    } else {
+        fprintf(o, "        %s.err = (%s).fn((%s).ctx, %s.err);\n", out_var, fvar, fvar, a0);
+    }
+    fprintf(o, "    }\n");
 }
 
 static void emit_call_unwrap_or(Emitter *em, const Expr *e, const char *ct,
@@ -497,6 +569,10 @@ static bool emit_call_expect_or_result(Emitter *em, const Expr *e, const char *c
         char a0[RAIN_LREF_BUF];
         emit_var_or_addr(em, e->u.call.args[0].expr, a0);
         fprintf(o, "    bool %s = ((%s)->is_ok);\n", out_var, a0);
+        return true;
+    }
+    if (strcmp(c, "map_err") == 0) {
+        emit_call_map_err(em, e, ct, out_var);
         return true;
     }
     if (strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) {
@@ -1490,7 +1566,13 @@ static void emit_when_arm_body(Emitter *em, const WhenArm *arm, uint32_t wid,
                                uint32_t lid, bool multi_or_retry, const char *yield_var) {
     FILE *o = em->out;
     uint32_t cnt = arm->cown_count;
-    assert(em->when_lock_count < RAIN_MANAGED_COUNT_MAX);
+    if (em->when_lock_count >= em->when_lock_cap) {
+        uint32_t *next = (uint32_t *)arena_grow_array(
+            em->arena, em->when_lock_ids, em->when_lock_count, &em->when_lock_cap,
+            sizeof(uint32_t), RAIN_TABLE_HARD_MAX);
+        assert(next != NULL);
+        em->when_lock_ids = next;
+    }
     emit_when_arm_setup(em, arm, lid, multi_or_retry);
     uint32_t saved_locals = em->local_count;
     uint32_t prev_arm = em->when_arm_id;
@@ -1628,16 +1710,17 @@ static void emit_stmt_scope(Emitter *em, const Stmt *st) {
     uint32_t sid = ++em->tmp_id;
     uint32_t previous = em->scope_id;
     uint32_t base = claim_managed_slot(em, st->line);
-    if (base >= RAIN_MANAGED_COUNT_MAX) { return; }
+    if (base == UINT32_MAX) { return; }
     fprintf(em->out, "    {\n    Rain_Scope rk_scope_%u = { .fibers = "
                      "rain_fiber_active() || g_rain_caps.net_h == RAIN_CAP_EVENT };\n", sid);
     fprintf(em->out, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_scope_join, "
                      "&rk_scope_%u);\n",
             sid, sid);
-    em->managed_kind[base] = MG_VAL;
-    em->managed_cu_mark[base] = sid;
-    snprintf(em->managed_closers[base], sizeof(em->managed_closers[base]), "rain_scope_join");
-    snprintf(em->managed_vars[base], sizeof(em->managed_vars[base]), "&rk_scope_%u", sid);
+    ManagedSlot *ms = &em->managed[base];
+    ms->kind = MG_VAL;
+    ms->cu_mark = sid;
+    snprintf(ms->closer, sizeof(ms->closer), "rain_scope_join");
+    snprintf(ms->var, sizeof(ms->var), "&rk_scope_%u", sid);
     em->scope_id = sid;
     emit_block(em, st->u.scope_st.body, st->u.scope_st.body_count);
     if (block_ended_jump(st->u.scope_st.body, st->u.scope_st.body_count)) {
@@ -1652,16 +1735,17 @@ static void emit_stmt_scope(Emitter *em, const Stmt *st) {
 static void emit_stmt_handle_signal(Emitter *em, const Stmt *st, bool is_os) {
     FILE *o = em->out;
     uint32_t idx = claim_managed_slot(em, st->line);
-    if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
+    if (idx == UINT32_MAX) { return; }
     uint32_t hid = ++em->tmp_id;
     fprintf(o, "    {\n    Rain_SignalFrame _sig_f_%u;\n", hid);
     fprintf(o, "    rain_signal_scope_enter(&_sig_f_%u, %s);\n", hid, is_os ? "true" : "false");
     fprintf(o, "    uint32_t rk_cleanup_mark_%u = "
                "rain_cleanup_push(rain_signal_scope_exit, &_sig_f_%u);\n", hid, hid);
-    em->managed_kind[idx] = MG_VAL;
-    em->managed_cu_mark[idx] = hid;
-    snprintf(em->managed_closers[idx], sizeof(em->managed_closers[idx]), "rain_signal_scope_exit");
-    snprintf(em->managed_vars[idx], sizeof(em->managed_vars[idx]), "&_sig_f_%u", hid);
+    ManagedSlot *ms = &em->managed[idx];
+    ms->kind = MG_VAL;
+    ms->cu_mark = hid;
+    snprintf(ms->closer, sizeof(ms->closer), "rain_signal_scope_exit");
+    snprintf(ms->var, sizeof(ms->var), "&_sig_f_%u", hid);
     emit_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
     if (block_ended_jump(st->u.handle_st.body, st->u.handle_st.body_count)) {
         em->managed_count = idx;
@@ -1706,16 +1790,17 @@ static void emit_stmt_handle(Emitter *em, const Stmt *st) {
     }
     if (field != NULL) {
         uint32_t idx = claim_managed_slot(em, st->line);
-        if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
+        if (idx == UINT32_MAX) { return; }
         uint32_t hid = ++em->tmp_id;
         fprintf(o, "    {\n    Rain_CapCtx _prev_caps_%u = g_rain_caps;\n", hid);
         fprintf(o, "    uint32_t rk_cleanup_mark_%u = "
                    "rain_cleanup_push(rain_cu_cap, &_prev_caps_%u);\n",
                 hid, hid);
         fprintf(o, "    g_rain_caps.%s = %s;\n", field, tag);
-        em->managed_kind[idx] = MG_CAP;
-        em->managed_cap_id[idx] = hid;
-        em->managed_cu_mark[idx] = hid;
+        ManagedSlot *ms = &em->managed[idx];
+        ms->kind = MG_CAP;
+        ms->cap_id = hid;
+        ms->cu_mark = hid;
         emit_block(em, st->u.handle_st.body, st->u.handle_st.body_count);
         em->managed_count -= 1u;
         emit_managed_one(o, em, idx);
@@ -1994,7 +2079,7 @@ static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
     emit_expr(em, st->u.with_cown_st.init, iv);
     pop_managed_to(em, tmark);
     uint32_t idx = claim_managed_slot(em, st->line);
-    if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
+    if (idx == UINT32_MAX) { return; }
     c_mangle_name(st->u.with_cown_st.payload_type, m);
     bind_local(em, st->u.with_cown_st.name, false, vn);
     snprintf(cell_name, sizeof(cell_name), "_cc_%u", cid);
@@ -2015,10 +2100,11 @@ static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
     uint32_t cm = ++em->tmp_id;
     fprintf(o, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
             cm, tid, cell_name);
-    strncpy(em->managed_vars[idx], cell_name, sizeof(em->managed_vars[idx]) - 1u);
-    strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
-    em->managed_kind[idx] = MG_COWN;
-    em->managed_cu_mark[idx] = cm;
+    ManagedSlot *ms = &em->managed[idx];
+    strncpy(ms->var, cell_name, sizeof(ms->var) - 1u);
+    strncpy(ms->closer, closer, sizeof(ms->closer) - 1u);
+    ms->kind = MG_COWN;
+    ms->cu_mark = cm;
     emit_block(em, st->u.with_cown_st.body, st->u.with_cown_st.body_count);
     em->managed_count -= 1u;
     emit_managed_one(o, em, idx);
@@ -2035,7 +2121,7 @@ static void emit_stmt_with(Emitter *em, const Stmt *st) {
     emit_expr(em, st->u.with_st.init, iv);
     pop_managed_to(em, tmark);
     uint32_t idx = claim_managed_slot(em, st->line);
-    if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
+    if (idx == UINT32_MAX) { return; }
     c_type_name(st->u.with_st.inferred_type, ct);
     bind_local(em, st->u.with_st.name, false, vn);
     resolve_closer_sym(em->prog, st->u.with_st.close_mod, st->u.with_st.close_fn,
@@ -2045,10 +2131,11 @@ static void emit_stmt_with(Emitter *em, const Stmt *st) {
     fprintf(o, "    {\n    %s %s = %s;\n", ct, vn, iv);
     fprintf(o, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
             cm, tid, vn);
-    strncpy(em->managed_vars[idx], vn, sizeof(em->managed_vars[idx]) - 1u);
-    strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
-    em->managed_kind[idx] = MG_VAL;
-    em->managed_cu_mark[idx] = cm;
+    ManagedSlot *ms = &em->managed[idx];
+    strncpy(ms->var, vn, sizeof(ms->var) - 1u);
+    strncpy(ms->closer, closer, sizeof(ms->closer) - 1u);
+    ms->kind = MG_VAL;
+    ms->cu_mark = cm;
     emit_block(em, st->u.with_st.body, st->u.with_st.body_count);
     em->managed_count -= 1u;
     emit_managed_one(o, em, idx);
@@ -2158,7 +2245,7 @@ static void emit_stmt_jump_or_branch(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
     if (st->kind == ST_DEFER) {
         uint32_t idx = claim_managed_slot(em, st->line);
-        if (idx >= RAIN_MANAGED_COUNT_MAX) { return; }
+        if (idx == UINT32_MAX) { return; }
         char closer[160];
         char dct[128];
         resolve_closer_sym(em->prog, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
@@ -2169,10 +2256,11 @@ static void emit_stmt_jump_or_branch(Emitter *em, const Stmt *st) {
         uint32_t cm = ++em->tmp_id;
         fprintf(o, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
                 cm, tid, vn);
-        strncpy(em->managed_vars[idx], vn, sizeof(em->managed_vars[idx]) - 1u);
-        strncpy(em->managed_closers[idx], closer, sizeof(em->managed_closers[idx]) - 1u);
-        em->managed_kind[idx] = MG_VAL;
-        em->managed_cu_mark[idx] = cm;
+        ManagedSlot *ms = &em->managed[idx];
+        strncpy(ms->var, vn, sizeof(ms->var) - 1u);
+        strncpy(ms->closer, closer, sizeof(ms->closer) - 1u);
+        ms->kind = MG_VAL;
+        ms->cu_mark = cm;
         return;
     }
     if (st->kind == ST_BREAK || st->kind == ST_CONTINUE) {
@@ -2939,19 +3027,15 @@ static void emit_one_closure_fn(Emitter *em, Expr *e) {
     em->when_lock_count = 0u;
     em->loop_depth = 0u;
     for (uint32_t i = 0u; i < cd->capture_count; i++) {
-        LocalBinding *b = &em->locals[em->local_count++];
-        b->name = cd->captures[i].name;
-        b->is_ptr = true;
-        snprintf(b->ident, sizeof(b->ident), "_ctx->c_%u", i);
+        char cid[96];
+        snprintf(cid, sizeof(cid), "_ctx->c_%u", i);
+        push_local_slot(em, cd->captures[i].name, cid, true);
     }
     for (uint32_t p = 0u; p < cd->param_count; p++) {
         char pn[96];
         ParamMode m = cd->params[p].mode;
         c_safe_ident(cd->params[p].name, pn);
-        LocalBinding *b = &em->locals[em->local_count++];
-        b->name = cd->params[p].name;
-        b->is_ptr = (m == MODE_READ || m == MODE_INOUT);
-        snprintf(b->ident, sizeof(b->ident), "%s", pn);
+        push_local_slot(em, cd->params[p].name, pn, m == MODE_READ || m == MODE_INOUT);
         fprintf(o, "    (void)%s;\n", pn);
         if (m == MODE_TAKE) { push_drop_managed(em, pn, cd->params[p].type_ref); }
     }
@@ -3232,8 +3316,9 @@ static void emit_prototypes(FILE *o, const Program *prog) {
     fprintf(o, "\n");
 }
 
-bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
+bool emit_c17(RainArena *arena, const Program *prog, const char *out_path, EmitMode mode,
               const char *src_path, bool emit_lines, DiagList *dl) {
+    assert(arena != NULL);
     assert(prog != NULL);
     assert(out_path != NULL);
     assert(dl != NULL);
@@ -3244,7 +3329,7 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
     }
     MapSetTable mst;
     memset(&mst, 0, sizeof(mst));
-    emit_runtime_preamble(o, prog, &mst, dl);
+    emit_runtime_preamble(arena, o, prog, &mst, dl);
     if (dl->count > 0u) {
         fclose(o);
         return false;
@@ -3254,6 +3339,7 @@ bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
     emit_all_map_set_ops(o, prog, &mst);
     Emitter em;
     memset(&em, 0, sizeof(em));
+    em.arena = arena;
     em.prog = prog;
     em.dl = dl;
     em.out = o;

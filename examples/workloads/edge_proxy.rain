@@ -188,11 +188,67 @@ fn single_bearer_header[r](headers: Slice(r)) -> Bool {
     return count == 1
 }
 
+fn http_code(e: HttpError) -> Int {
+    match e {
+        HttpError.Incomplete => {
+            return 0
+        }
+        HttpError.PayloadTooLarge => {
+            return 413
+        }
+        HttpError.Oom => {
+            return 2
+        }
+        HttpError.Io(c) => {
+            return c
+        }
+        _ => {
+            return 400
+        }
+    }
+}
+
+fn url_code(e: UrlError) -> Int {
+    match e {
+        UrlError.Oom => {
+            return 2
+        }
+        _ => {
+            return 400
+        }
+    }
+}
+
+fn tls_code(e: TlsError) -> Int {
+    match e {
+        TlsError.Io(c) => {
+            return c
+        }
+        TlsError.Oom => {
+            return 2
+        }
+        _ => {
+            return 90
+        }
+    }
+}
+
+fn path_code(e: PathError) -> Int {
+    match e {
+        PathError.Oom => {
+            return 2
+        }
+        _ => {
+            return 1
+        }
+    }
+}
+
 fn credentials[r](headers: Slice(r), token: read Bytes) -> Result(Bool, Int) {
     if not single_bearer_header(headers) {
         return ok(false)
     }
-    let auth = try Http.header_get(headers, str_slice("Authorization"))
+    let auth = try map_err(Http.header_get(headers, str_slice("Authorization")), http_code)
     let n = slice_len(auth)
     if n < 8 or n > 179 or not slice_eq(slice_sub(auth, 0, 7), str_slice("Bearer ")) {
         return ok(false)
@@ -205,8 +261,8 @@ fn credentials[r](headers: Slice(r), token: read Bytes) -> Result(Bool, Int) {
                 return ok(Crypto.ct_eq(candidate, secret))
             }
             err(e) => {
-                if e == 2 {
-                    return err(e)
+                if Eq.eq(read e, read Base64Error.Oom) {
+                    return err(2)
                 }
                 return ok(false)
             }
@@ -230,7 +286,7 @@ fn decode_request[r](raw: Slice(r), cfg: read Config) -> Result(Message, Int) {
     if not bounded_header(raw) {
         return err(413)
     }
-    let request = try Http.parse_request_head(raw)
+    let request = try map_err(Http.parse_request_head(raw), http_code)
     if request.is_chunked {
         return err(400)
     }
@@ -243,7 +299,7 @@ fn decode_request[r](raw: Slice(r), cfg: read Config) -> Result(Message, Int) {
     if not slice_eq(request.method, str_slice("GET")) and not slice_eq(request.method, str_slice("POST")) {
         return err(405)
     }
-    let url = try Url.parse(request.target)
+    let url = try map_err(Url.parse(request.target), url_code)
     if slice_len(url.scheme) != 0 or slice_len(url.host) != 0 or slice_len(url.fragment) != 0 or
     unwrap_or(slice_byte_at(url.path, 0), 0) != 47 or is_ok(slice_find_byte(request.target, 0, 35)) {
         return err(400)
@@ -343,7 +399,7 @@ fn write_failure(status: Int, response: inout ByteBuf) -> Result(Unit, Int) {
     if status == 429 {
         return buf_append_bytes(inout response, "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     }
-    return Http.write_response(inout response, status, "text/plain", "", false)
+    return map_err(Http.write_response(inout response, status, "text/plain", "", false), http_code)
 }
 
 fn upstream(request: read Message, cfg: read Config, stats: Cown(Stats), body: inout ByteBuf) -> Result(Int, Int) with Net {
@@ -392,7 +448,7 @@ fn answer(request: read Message, cfg: read Config, stats: Cown(Stats), response:
         match upstream(read request, read cfg, stats, inout body) {
             ok(status) => {
                 let keep_open = request.keep_alive and allow_ka
-                try Http.write_response_buf(inout response, status, "application/octet-stream", read body, keep_open)
+                try map_err(Http.write_response_buf(inout response, status, "application/octet-stream", read body, keep_open), http_code)
                 return ok(Outcome { status: status, proxied: true, keep_alive: keep_open })
             }
             err(code) => {
@@ -461,7 +517,7 @@ fn secure_worker(conn: take TlsConn, cfg: read Config, stats: Cown(Stats), laten
     var served = false
     with var socket = conn {
         if is_ok(Tls.tls_handshake(inout socket)) {
-            served = unwrap_or(serve_conn(inout socket, |s, b, n| { return Tls.tls_read_buf(inout s, inout b, n) }, |s, b| { return Tls.tls_write_buf(inout s, read b) }, read cfg, stats, latency, draining, id), false)
+            served = unwrap_or(serve_conn(inout socket, |s, b, n| { return map_err(Tls.tls_read_buf(inout s, inout b, n), tls_code) }, |s, b| { return map_err(Tls.tls_write_buf(inout s, read b), tls_code) }, read cfg, stats, latency, draining, id), false)
             if served {
                 _ = Tls.tls_shutdown(inout socket)
             }
@@ -688,7 +744,7 @@ fn run_native() -> Result(Unit, Int) with Net, Files, Ffi, Clock, Env, Signal, S
                 let key_path = try env_get("RAIN_TLS_KEY")
                 let cert = try file_read(read cert_path)
                 let key = try file_read(read key_path)
-                with ctx = try Tls.tls_server_ctx(read cert, read key) {
+                with ctx = try map_err(Tls.tls_server_ctx(read cert, read key), tls_code) {
                     let listener = try tcp_listen_addr(read address, port)
                     let bound_port = tcp_local_port(read listener)
                     if not is_ok(Log.emit_stdio("info", "listening-https", bound_port, 0)) {
@@ -796,7 +852,7 @@ value struct FixtureReply {
 
 fn fixture_parse_reply(receive: read ByteBuf, eof: Bool) -> Result(FixtureReply, Int) {
     let raw = try buf_slice(read receive, 0, buf_len(read receive))
-    let message = try Http.parse_response_for(raw, false, eof)
+    let message = try map_err(Http.parse_response_for(raw, false, eof), http_code)
     if message.status == 200 {
         if not slice_eq(slice_sub(raw, message.body_offset, message.total_len), str_slice("rain-upstream")) {
             return err(95)
@@ -808,12 +864,12 @@ fn fixture_parse_reply(receive: read ByteBuf, eof: Bool) -> Result(FixtureReply,
 fn fixture_roundtrip(conn: inout TlsConn, request: read Bytes, receive: inout ByteBuf) -> Result(Int, Int) with Net, Ffi {
     with var transmit = try buf_new(256) {
         try buf_append_bytes(inout transmit, read request)
-        if try Tls.tls_write_buf(inout conn, read transmit) != buf_len(read transmit) {
+        if try map_err(Tls.tls_write_buf(inout conn, read transmit), tls_code) != buf_len(read transmit) {
             return err(1)
         }
     } close buf_free(take transmit)
     for attempt in 0 .. 16 {
-        let got = try Tls.tls_read_buf(inout conn, inout receive, 256)
+        let got = try map_err(Tls.tls_read_buf(inout conn, inout receive, 256), tls_code)
         match fixture_parse_reply(read receive, got == 0) {
             ok(rep) => {
                 try shift_input(inout receive, rep.total)
@@ -833,9 +889,9 @@ fn fixture_roundtrip(conn: inout TlsConn, request: read Bytes, receive: inout By
 }
 
 fn fixture_exchange(port: Int, request: read Bytes) -> Result(Int, Int) with Net, Ffi {
-    with trust = try Tls.tls_client_ctx("") {
+    with trust = try map_err(Tls.tls_client_ctx(""), tls_code) {
         let tcp = try fixture_connect(port)
-        with var conn = try Tls.tls_connect(read trust, take tcp, "localhost") {
+        with var conn = try map_err(Tls.tls_connect(read trust, take tcp, "localhost"), tls_code) {
             with var receive = try buf_new(256) {
                 return fixture_roundtrip(inout conn, read request, inout receive)
             } close buf_free(take receive)
@@ -844,9 +900,9 @@ fn fixture_exchange(port: Int, request: read Bytes) -> Result(Int, Int) with Net
 }
 
 fn fixture_keepalive_pair(port: Int, req1: read Bytes, req2: read Bytes) -> Result(Int, Int) with Net, Ffi {
-    with trust = try Tls.tls_client_ctx("") {
+    with trust = try map_err(Tls.tls_client_ctx(""), tls_code) {
         let tcp = try fixture_connect(port)
-        with var conn = try Tls.tls_connect(read trust, take tcp, "localhost") {
+        with var conn = try map_err(Tls.tls_connect(read trust, take tcp, "localhost"), tls_code) {
             with var receive = try buf_new(256) {
                 let s1 = try fixture_roundtrip(inout conn, read req1, inout receive)
                 if s1 != 200 {
@@ -906,7 +962,7 @@ fn fixture_clients(port: Int, stats: Cown(Stats)) -> Bool with Net, Ffi {
 
 fn fixture_edge() -> Result(Summary, Int) with Net, Ffi, Clock, Signal, Stdio {
     try signal_listen(15)
-    with ctx = try Tls.tls_server_ctx("", "") {
+    with ctx = try map_err(Tls.tls_server_ctx("", ""), tls_code) {
         with cown stats = empty_stats() {
             with cown latency = try list_new(Int, 16) {
                 with cown done = false {
@@ -969,9 +1025,9 @@ fn fixture_file() -> Result(Unit, Int) with Files {
             _ = dir_remove(read dir)
             return result
         }
-        err(code) => {
+        err(e) => {
             _ = dir_remove(read dir)
-            return err(code)
+            return err(path_code(e))
         }
     }
 }

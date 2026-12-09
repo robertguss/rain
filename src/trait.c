@@ -156,19 +156,12 @@ static void seed_builtin_traits(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
-    if (prog->trait_count + 3u > RAIN_TRAIT_COUNT_MAX) {
+    if (!prog_push_trait(arena, prog, make_builtin_trait(arena, "Eq", "eq", 2u, "Bool")) ||
+        !prog_push_trait(arena, prog, make_builtin_trait(arena, "Hash", "hash", 1u, "Int")) ||
+        !prog_push_trait(arena, prog, make_builtin_trait(arena, "Ord", "cmp", 2u, "Int"))) {
         diag_add(dl, "R003", 1u, 1u, "too many traits (no room for built-in Eq/Hash/Ord)",
                  "reduce number of user trait declarations");
-        return;
     }
-    TraitDef *buf = (TraitDef *)arena_alloc(arena, sizeof(TraitDef) * RAIN_TRAIT_COUNT_MAX);
-    if (prog->trait_count > 0u) {
-        memcpy(buf, prog->traits, sizeof(TraitDef) * (size_t)prog->trait_count);
-    }
-    prog->traits = buf;
-    prog->traits[prog->trait_count++] = make_builtin_trait(arena, "Eq", "eq", 2u, "Bool");
-    prog->traits[prog->trait_count++] = make_builtin_trait(arena, "Hash", "hash", 1u, "Int");
-    prog->traits[prog->trait_count++] = make_builtin_trait(arena, "Ord", "cmp", 2u, "Int");
 }
 
 static TypeRef *subst_self_type(RainArena *arena, const TypeRef *ty, const TypeRef *self_ty,
@@ -304,18 +297,17 @@ static void check_impl_methods_and_lower(RainArena *arena, Program *prog, const 
                      "match parameter modes, types (Self -> target), return type, and effects");
             continue;
         }
-        if (prog->fn_count >= RAIN_DECL_COUNT_MAX) {
-            diag_add(dl, "R003", found->line, 1u, "too many functions after impl lowering",
-                     "split module");
-            return;
-        }
         FnDef lowered = *found;
         build_impl_fn_name(td->name, imp->target_type, tm->name, lowered.name);
         lowered.is_pub = true;
         strncpy(lowered.origin_module, imp->origin_module, RAIN_IDENT_LEN_MAX - 1u);
         lowered.is_extern = found->is_extern ||
                             strcmp(imp->origin_module, prog->module_name) != 0;
-        prog->fns[prog->fn_count++] = lowered;
+        if (!prog_push_fn(arena, prog, lowered)) {
+            diag_add(dl, "R003", found->line, 1u, "too many functions after impl lowering",
+                     "split module");
+            return;
+        }
     }
     for (uint32_t k = 0u; k < imp->method_count; k++) {
         bool in_trait = false;
@@ -394,11 +386,17 @@ static bool type_param_has_bound(const FnDef *fn, const char *tp_name, const cha
 }
 
 typedef struct {
-    const FnTypeSig *callbacks[RAIN_ENV_COUNT_MAX];
-    char var_name[RAIN_ENV_COUNT_MAX][RAIN_IDENT_LEN_MAX];
-    char tp_name[RAIN_ENV_COUNT_MAX][RAIN_IDENT_LEN_MAX];
-    char elem_tp[RAIN_ENV_COUNT_MAX][RAIN_IDENT_LEN_MAX];
+    const FnTypeSig *callback;
+    char var_name[RAIN_IDENT_LEN_MAX];
+    char tp_name[RAIN_IDENT_LEN_MAX];
+    char elem_tp[RAIN_IDENT_LEN_MAX];
+} GenVarEntry;
+
+typedef struct {
+    RainArena *arena;
+    GenVarEntry *items;
     uint32_t count;
+    uint32_t cap;
 } GenVarScope;
 
 static const char *lookup_tparam_name(const FnDef *fn, const char *name) {
@@ -410,15 +408,23 @@ static const char *lookup_tparam_name(const FnDef *fn, const char *name) {
 }
 
 static void gscope_add(GenVarScope *gs, const char *vn, const char *tp, const char *etp) {
-    if (gs->count >= RAIN_ENV_COUNT_MAX) { return; }
-    uint32_t idx = gs->count++;
-    gs->callbacks[idx] = NULL;
-    strncpy(gs->var_name[idx], vn, RAIN_IDENT_LEN_MAX - 1u);
-    gs->var_name[idx][RAIN_IDENT_LEN_MAX - 1u] = '\0';
-    strncpy(gs->tp_name[idx], tp != NULL ? tp : "", RAIN_IDENT_LEN_MAX - 1u);
-    gs->tp_name[idx][RAIN_IDENT_LEN_MAX - 1u] = '\0';
-    strncpy(gs->elem_tp[idx], etp != NULL ? etp : "", RAIN_IDENT_LEN_MAX - 1u);
-    gs->elem_tp[idx][RAIN_IDENT_LEN_MAX - 1u] = '\0';
+    assert(gs != NULL);
+    assert(gs->arena != NULL);
+    if (gs->count >= gs->cap) {
+        GenVarEntry *next = (GenVarEntry *)arena_grow_array(
+            gs->arena, gs->items, gs->count, &gs->cap,
+            sizeof(GenVarEntry), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) { return; }
+        gs->items = next;
+    }
+    GenVarEntry *e = &gs->items[gs->count++];
+    e->callback = NULL;
+    strncpy(e->var_name, vn, RAIN_IDENT_LEN_MAX - 1u);
+    e->var_name[RAIN_IDENT_LEN_MAX - 1u] = '\0';
+    strncpy(e->tp_name, tp != NULL ? tp : "", RAIN_IDENT_LEN_MAX - 1u);
+    e->tp_name[RAIN_IDENT_LEN_MAX - 1u] = '\0';
+    strncpy(e->elem_tp, etp != NULL ? etp : "", RAIN_IDENT_LEN_MAX - 1u);
+    e->elem_tp[RAIN_IDENT_LEN_MAX - 1u] = '\0';
 }
 
 static const char *find_var_elem_tparam(const FnDef *fn, const GenVarScope *gs, const Expr *e) {
@@ -432,8 +438,8 @@ static const char *find_var_elem_tparam(const FnDef *fn, const GenVarScope *gs, 
     }
     if (e == NULL || e->kind != EX_VAR) { return NULL; }
     for (uint32_t i = gs->count; i > 0u; i--) {
-        if (strcmp(gs->var_name[i - 1u], e->u.var_name) == 0) {
-            return gs->elem_tp[i - 1u][0] != '\0' ? gs->elem_tp[i - 1u] : NULL;
+        if (strcmp(gs->items[i - 1u].var_name, e->u.var_name) == 0) {
+            return gs->items[i - 1u].elem_tp[0] != '\0' ? gs->items[i - 1u].elem_tp : NULL;
         }
     }
     for (uint32_t p = 0u; p < fn->param_count; p++) {
@@ -449,8 +455,8 @@ static const char *find_var_tparam(const FnDef *fn, const GenVarScope *gs, const
     if (e == NULL) { return NULL; }
     if (e->kind == EX_VAR) {
         for (uint32_t i = gs->count; i > 0u; i--) {
-            if (strcmp(gs->var_name[i - 1u], e->u.var_name) == 0) {
-                return gs->tp_name[i - 1u][0] != '\0' ? gs->tp_name[i - 1u] : NULL;
+            if (strcmp(gs->items[i - 1u].var_name, e->u.var_name) == 0) {
+                return gs->items[i - 1u].tp_name[0] != '\0' ? gs->items[i - 1u].tp_name : NULL;
             }
         }
         for (uint32_t p = 0u; p < fn->param_count; p++) {
@@ -518,7 +524,7 @@ static void require_callee_tparam_bounds(const FnDef *fn, const FnDef *callee,
 static const FnTypeSig *scoped_callback(const FnDef *fn, const GenVarScope *gs,
                                         const char *name) {
     for (uint32_t i = gs->count; i > 0u; i--) {
-        if (strcmp(gs->var_name[i - 1u], name) == 0) { return gs->callbacks[i - 1u]; }
+        if (strcmp(gs->items[i - 1u].var_name, name) == 0) { return gs->items[i - 1u].callback; }
     }
     for (uint32_t p = 0u; p < fn->param_count; p++) {
         if (strcmp(fn->params[p].name, name) == 0) { return fn->params[p].type_ref->fn_sig; }
@@ -620,7 +626,7 @@ static void scan_gen_closure(const Program *prog, const FnDef *fn, GenVarScope *
     for (uint32_t i = 0u; i < cd->param_count; i++) {
         uint32_t idx = gs->count;
         gscope_add(gs, cd->params[i].name, types[i], elems[i]);
-        if (idx < gs->count) { gs->callbacks[idx] = callbacks[i]; }
+        if (idx < gs->count) { gs->items[idx].callback = callbacks[i]; }
     }
     check_gen_type_key_bounds(fn, cd->ret_annot, e->line, 0u, dl);
     scan_gen_bounds_block(prog, fn, gs, cd->body, cd->body_count, dl);
@@ -746,7 +752,7 @@ static void scan_gen_let(const Program *prog, const FnDef *fn, GenVarScope *gs,
     }
     uint32_t idx = gs->count;
     gscope_add(gs, st->u.let_st.name, tp, etp);
-    if (idx < gs->count) { gs->callbacks[idx] = sig; }
+    if (idx < gs->count) { gs->items[idx].callback = sig; }
 }
 
 static void scan_gen_bounds_stmt(const Program *prog, const FnDef *fn, GenVarScope *gs,
@@ -990,15 +996,14 @@ void synthesize_derived_for_struct(RainArena *arena, Program *prog, const Struct
         if (!is_builtin_trait_name(tr)) { continue; }
         if (!strict_fields && find_impl_def(prog, tr, &self_ty) != NULL) { continue; }
         if (!derived_struct_fields_ok(arena, prog, sd, tr, strict_fields, dl)) { continue; }
-        if (prog->impl_count >= RAIN_IMPL_COUNT_MAX) {
-            diag_add(dl, "R003", sd->line, 1u, "too many impls after derive", "split module");
-            return;
-        }
         const char *om = strict_fields ? sd->origin_module : prog->module_name;
         const char *gb = strict_fields ? "" : sd->gen_base;
         ImplDef imp = make_derived_impl_def(arena, tr, sd->name, om, gb, sd->line, sd);
-        uint32_t idx = prog->impl_count++;
-        prog->impls[idx] = imp;
+        uint32_t idx = prog->impl_count;
+        if (!prog_push_impl(arena, prog, imp)) {
+            diag_add(dl, "R003", sd->line, 1u, "too many impls after derive", "split module");
+            return;
+        }
         if (!strict_fields) { validate_one_impl(arena, prog, idx, dl); }
     }
 }
@@ -1017,15 +1022,14 @@ void synthesize_derived_for_enum(RainArena *arena, Program *prog, const EnumDef 
         if (!is_builtin_trait_name(tr)) { continue; }
         if (!strict_fields && find_impl_def(prog, tr, &self_ty) != NULL) { continue; }
         if (!derived_enum_fields_ok(arena, prog, ed, tr, strict_fields, dl)) { continue; }
-        if (prog->impl_count >= RAIN_IMPL_COUNT_MAX) {
-            diag_add(dl, "R003", ed->line, 1u, "too many impls after derive", "split module");
-            return;
-        }
         const char *om = strict_fields ? ed->origin_module : prog->module_name;
         const char *gb = strict_fields ? "" : ed->gen_base;
         ImplDef imp = make_derived_impl_def(arena, tr, ed->name, om, gb, ed->line, NULL);
-        uint32_t idx = prog->impl_count++;
-        prog->impls[idx] = imp;
+        uint32_t idx = prog->impl_count;
+        if (!prog_push_impl(arena, prog, imp)) {
+            diag_add(dl, "R003", ed->line, 1u, "too many impls after derive", "split module");
+            return;
+        }
         if (!strict_fields) { validate_one_impl(arena, prog, idx, dl); }
     }
 }
@@ -1039,12 +1043,12 @@ void synthesize_derived_impls(RainArena *arena, Program *prog, DiagList *dl) {
         if (sd->type_param_count > 0u || sd->derive_count == 0u) { continue; }
         for (uint32_t d = 0u; d < sd->derive_count; d++) {
             if (!is_builtin_trait_name(sd->derives[d])) { continue; }
-            if (prog->impl_count >= RAIN_IMPL_COUNT_MAX) {
+            ImplDef imp = make_derived_impl_def(
+                arena, sd->derives[d], sd->name, sd->origin_module, "", sd->line, sd);
+            if (!prog_push_impl(arena, prog, imp)) {
                 diag_add(dl, "R003", sd->line, 1u, "too many impls after derive", "split module");
                 return;
             }
-            prog->impls[prog->impl_count++] = make_derived_impl_def(
-                arena, sd->derives[d], sd->name, sd->origin_module, "", sd->line, sd);
         }
     }
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
@@ -1053,12 +1057,12 @@ void synthesize_derived_impls(RainArena *arena, Program *prog, DiagList *dl) {
         if (strcmp(ed->origin_module, prog->module_name) != 0) { continue; }
         for (uint32_t d = 0u; d < ed->derive_count; d++) {
             if (!is_builtin_trait_name(ed->derives[d])) { continue; }
-            if (prog->impl_count >= RAIN_IMPL_COUNT_MAX) {
+            ImplDef imp = make_derived_impl_def(
+                arena, ed->derives[d], ed->name, ed->origin_module, "", ed->line, NULL);
+            if (!prog_push_impl(arena, prog, imp)) {
                 diag_add(dl, "R003", ed->line, 1u, "too many impls after derive", "split module");
                 return;
             }
-            prog->impls[prog->impl_count++] = make_derived_impl_def(
-                arena, ed->derives[d], ed->name, ed->origin_module, "", ed->line, NULL);
         }
     }
 }
@@ -1120,6 +1124,7 @@ void seed_and_validate_traits(RainArena *arena, Program *prog, DiagList *dl) {
             check_gen_type_key_bounds(fn, fn->ret_type, fn->line, 0u, dl);
             GenVarScope gs;
             memset(&gs, 0, sizeof(gs));
+            gs.arena = arena;
             scan_gen_bounds_block(prog, fn, &gs, fn->body, fn->body_count, dl);
         }
     }

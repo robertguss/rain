@@ -1,6 +1,23 @@
 module Url
 
+derive(Eq)
+pub enum UrlError {
+    InvalidUrl,
+    InvalidPort,
+    InvalidPercent,
+    NotFound,
+    Oom
+}
+
 const MAX_BUFFER: Int = 16777216
+
+fn url_oom(code: Int) -> UrlError {
+    return UrlError.Oom
+}
+
+fn url_invalid(code: Int) -> UrlError {
+    return UrlError.InvalidUrl
+}
 
 pub value struct UrlView[r] {
     scheme: Slice(r),
@@ -202,45 +219,45 @@ fn host_name[r](s: Slice(r)) -> Bool {
     return previous != 45 and (size <= 253 or previous == 46)
 }
 
-fn read_port[r](s: Slice(r), separator: Int) -> Result(Int, Int) {
+fn read_port[r](s: Slice(r), separator: Int) -> Result(Int, UrlError) {
     let end = slice_len(s)
     if separator == end {
         return ok(0)
     }
     let begin = separator +% 1
     if at(s, separator) != 58 or begin == end {
-        return err(1)
+        return err(UrlError.InvalidPort)
     }
     var port = 0
     for c in part(s, begin, end) {
         if not digit(c) {
-            return err(1)
+            return err(UrlError.InvalidPort)
         }
         port = (port *% 10) +% (c -% 48)
         if port > 65535 {
-            return err(1)
+            return err(UrlError.InvalidPort)
         }
     }
     if port == 0 {
-        return err(1)
+        return err(UrlError.InvalidPort)
     }
     return ok(port)
 }
 
-fn authority[r](s: Slice(r)) -> Result(Authority(r), Int) {
+fn authority[r](s: Slice(r)) -> Result(Authority(r), UrlError) {
     let end = slice_len(s)
     if at(s, 0) == 91 {
-        let close_pos = try slice_find_byte(s, 1, 93)
+        let close_pos = try map_err(slice_find_byte(s, 1, 93), url_invalid)
         let host = part(s, 1, close_pos)
         if not ipv6(host) {
-            return err(1)
+            return err(UrlError.InvalidUrl)
         }
         return ok(Authority { host: host, port: try read_port(s, close_pos +% 1) })
     }
     let separator = unwrap_or(slice_find_byte(s, 0, 58), end)
     let host = part(s, 0, separator)
     if not host_name(host) {
-        return err(1)
+        return err(UrlError.InvalidUrl)
     }
     return ok(Authority { host: host, port: try read_port(s, separator) })
 }
@@ -267,40 +284,40 @@ fn authority_end[r](s: Slice(r), start: Int) -> Int {
     return n
 }
 
-fn valid_part[r](s: Slice(r), question: Bool) -> Bool {
+fn check_part[r](s: Slice(r), question: Bool) -> Result(Unit, UrlError) {
     let n = slice_len(s)
     var i = 0
     while i < n {
         let c = at(s, i)
         if c == 37 {
             if hex_value(at(s, i +% 1)) < 0 or hex_value(at(s, i +% 2)) < 0 {
-                return false
+                return err(UrlError.InvalidPercent)
             }
             i = i +% 3
             continue
         }
         if not (unreserved(c) or sub_delim(c) or c == 58 or c == 64 or c == 47 or (question and c == 63)) {
-            return false
+            return err(UrlError.InvalidUrl)
         }
         i = i +% 1
     }
-    return true
+    return ok(())
 }
 
-pub fn parse[r](raw: Slice(r)) -> Result(UrlView(r), Int) {
+pub fn parse[r](raw: Slice(r)) -> Result(UrlView(r), UrlError) {
     let n = slice_len(raw)
     if n == 0 {
-        return err(1)
+        return err(UrlError.InvalidUrl)
     }
     var start = 0
     var scheme = part(raw, 0, 0)
     var host = scheme
     var port = 0
     if at(raw, 0) != 47 {
-        let sep = try slice_find_byte(raw, 0, 58)
+        let sep = try map_err(slice_find_byte(raw, 0, 58), url_invalid)
         scheme = part(raw, 0, sep)
         if not is_http_scheme(scheme) or at(raw, sep +% 1) != 47 or at(raw, sep +% 2) != 47 {
-            return err(1)
+            return err(UrlError.InvalidUrl)
         }
         let auth_start = sep +% 3
         start = authority_end(raw, auth_start)
@@ -308,7 +325,7 @@ pub fn parse[r](raw: Slice(r)) -> Result(UrlView(r), Int) {
         host = auth.host
         port = auth.port
     } else if at(raw, 1) == 47 {
-        return err(1)
+        return err(UrlError.InvalidUrl)
     }
     let frag_pos = unwrap_or(slice_find_byte(raw, start, 35), n)
     var query_pos = unwrap_or(slice_find_byte(raw, start, 63), frag_pos)
@@ -318,13 +335,13 @@ pub fn parse[r](raw: Slice(r)) -> Result(UrlView(r), Int) {
     let path = part(raw, start, query_pos)
     let query = part(raw, query_pos +% 1, frag_pos)
     let fragment = part(raw, frag_pos +% 1, n)
-    if not valid_part(path, false) or not valid_part(query, true) or not valid_part(fragment, true) {
-        return err(1)
-    }
+    try check_part(path, false)
+    try check_part(query, true)
+    try check_part(fragment, true)
     return ok(UrlView { scheme: scheme, host: host, port: port, path: path, query: query, fragment: fragment })
 }
 
-pub fn query_get[r, s](url: read UrlView(r), key: Slice(s)) -> Result(Slice(r), Int) {
+pub fn query_get[r, s](url: read UrlView(r), key: Slice(s)) -> Result(Slice(r), UrlError) {
     let query = url.query
     let n = slice_len(query)
     var i = 0
@@ -343,10 +360,10 @@ pub fn query_get[r, s](url: read UrlView(r), key: Slice(s)) -> Result(Slice(r), 
         }
         i = end +% 1
     }
-    return err(1)
+    return err(UrlError.NotFound)
 }
 
-pub fn percent_encode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+pub fn percent_encode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, UrlError) {
     if slice_len(input) == 0 {
         return ok(0)
     }
@@ -359,31 +376,32 @@ pub fn percent_encode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int
         }
     }
     if size > MAX_BUFFER -% buf_len(read out) {
-        return err(2)
+        return err(UrlError.Oom)
     }
-    with var staged = try buf_new(size) {
+    with var staged = try map_err(buf_new(size), url_oom) {
         for c in input {
             if unreserved(c) {
-                try buf_push_byte(inout staged, c)
+                try map_err(buf_push_byte(inout staged, c), url_oom)
             } else {
-                try buf_push_byte(inout staged, 37)
-                try buf_push_byte(inout staged, hex_digit(c >> 4))
-                try buf_push_byte(inout staged, hex_digit(c & 15))
+                try map_err(buf_push_byte(inout staged, 37), url_oom)
+                try map_err(buf_push_byte(inout staged, hex_digit(c >> 4)), url_oom)
+                try map_err(buf_push_byte(inout staged, hex_digit(c & 15)), url_oom)
             }
         }
-        try buf_append_slice(inout out, try buf_slice(read staged, 0, size))
+        let sl = try map_err(buf_slice(read staged, 0, size), url_oom)
+        try map_err(buf_append_slice(inout out, sl), url_oom)
         return ok(size)
     } close buf_free(take staged)
 }
 
-fn decoded_len[r](input: Slice(r)) -> Result(Int, Int) {
+fn decoded_len[r](input: Slice(r)) -> Result(Int, UrlError) {
     let n = slice_len(input)
     var i = 0
     var size = 0
     while i < n {
         if at(input, i) == 37 {
             if hex_value(at(input, i +% 1)) < 0 or hex_value(at(input, i +% 2)) < 0 {
-                return err(1)
+                return err(UrlError.InvalidPercent)
             }
             i = i +% 2
         }
@@ -393,15 +411,15 @@ fn decoded_len[r](input: Slice(r)) -> Result(Int, Int) {
     return ok(size)
 }
 
-pub fn percent_decode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+pub fn percent_decode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, UrlError) {
     let size = try decoded_len(input)
     if size == 0 {
         return ok(0)
     }
     if size > MAX_BUFFER -% buf_len(read out) {
-        return err(2)
+        return err(UrlError.Oom)
     }
-    with var staged = try buf_new(size) {
+    with var staged = try map_err(buf_new(size), url_oom) {
         let n = slice_len(input)
         var i = 0
         while i < n {
@@ -409,30 +427,51 @@ pub fn percent_decode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int
             if c == 37 {
                 let high = hex_value(at(input, i +% 1))
                 let low = hex_value(at(input, i +% 2))
-                try buf_push_byte(inout staged, (high << 4) | low)
+                try map_err(buf_push_byte(inout staged, (high << 4) | low), url_oom)
                 i = i +% 2
             } else {
-                try buf_push_byte(inout staged, c)
+                try map_err(buf_push_byte(inout staged, c), url_oom)
             }
             i = i +% 1
         }
-        try buf_append_slice(inout out, try buf_slice(read staged, 0, size))
+        let sl = try map_err(buf_slice(read staged, 0, size), url_oom)
+        try map_err(buf_append_slice(inout out, sl), url_oom)
         return ok(size)
     } close buf_free(take staged)
 }
 
+fn url_err_code(e: UrlError) -> Int {
+    match e {
+        UrlError.InvalidUrl => {
+            return 1
+        }
+        UrlError.InvalidPort => {
+            return 2
+        }
+        UrlError.InvalidPercent => {
+            return 3
+        }
+        UrlError.NotFound => {
+            return 4
+        }
+        UrlError.Oom => {
+            return 5
+        }
+    }
+}
+
 test "absolute URL and origin target borrow their components" {
     let source = "HTTPS://[2001:db8::7]:8443/a%2Fb?x=one%20two&x=more&empty#frag"
-    let url = try parse(try bytes_slice(read source, 0, bytes_len(read source)))
+    let url = try map_err(parse(try bytes_slice(read source, 0, bytes_len(read source))), url_err_code)
     expect(slice_eq(url.scheme, str_slice("HTTPS")))
     expect(slice_eq(url.host, str_slice("2001:db8::7")))
     expect_eq(url.port, 8443)
     expect(slice_eq(url.path, str_slice("/a%2Fb")))
     expect(slice_eq(url.fragment, str_slice("frag")))
-    expect(slice_eq(try query_get(read url, str_slice("x")), str_slice("one%20two")))
-    expect(slice_eq(try query_get(read url, str_slice("empty")), str_slice("")))
-    expect_eq(unwrap_err_or(query_get(read url, str_slice("missing")), 0), 1)
-    let target = try parse(str_slice("/?ready=1"))
+    expect(slice_eq(try map_err(query_get(read url, str_slice("x")), url_err_code), str_slice("one%20two")))
+    expect(slice_eq(try map_err(query_get(read url, str_slice("empty")), url_err_code), str_slice("")))
+    expect(Eq.eq(read unwrap_err_or(query_get(read url, str_slice("missing")), UrlError.Oom), read UrlError.NotFound))
+    let target = try map_err(parse(str_slice("/?ready=1")), url_err_code)
     expect_eq(slice_len(target.scheme), 0)
     expect_eq(slice_len(target.host), 0)
     expect_eq(target.port, 0)
@@ -441,41 +480,41 @@ test "absolute URL and origin target borrow their components" {
 }
 
 test "authority validation and URI delimiters" {
-    let v4 = try parse(str_slice("http://192.0.2.3"))
+    let v4 = try map_err(parse(str_slice("http://192.0.2.3")), url_err_code)
     expect(slice_eq(v4.host, str_slice("192.0.2.3")))
     expect_eq(slice_len(v4.path), 0)
-    let v6 = try parse(str_slice("http://[::ffff:192.0.2.1]/"))
+    let v6 = try map_err(parse(str_slice("http://[::ffff:192.0.2.1]/")), url_err_code)
     expect(slice_eq(v6.host, str_slice("::ffff:192.0.2.1")))
-    let dns = try parse(str_slice("https://example.org.:443/?encoded=a%26b#frag?x"))
+    let dns = try map_err(parse(str_slice("https://example.org.:443/?encoded=a%26b#frag?x")), url_err_code)
     expect(slice_eq(dns.host, str_slice("example.org.")))
-    let explicit = try parse(str_slice("http://example.org:0000000080/"))
+    let explicit = try map_err(parse(str_slice("http://example.org:0000000080/")), url_err_code)
     expect_eq(explicit.port, 80)
-    expect_eq(unwrap_err_or(parse(str_slice("https://alice@example.com/")), 0), 1)
-    expect_eq(unwrap_err_or(parse(str_slice("https://example.com:65536/")), 0), 1)
-    expect_eq(unwrap_err_or(parse(str_slice("https://example.com:/")), 0), 1)
-    expect_eq(unwrap_err_or(parse(str_slice("https://example.com:0/")), 0), 1)
-    expect_eq(unwrap_err_or(parse(str_slice("http://0177.0.0.1/")), 0), 1)
-    expect_eq(unwrap_err_or(parse(str_slice("http://0x7f000001/")), 0), 1)
-    expect_eq(unwrap_err_or(parse(str_slice("http://[2001::db8::1]/")), 0), 1)
-    expect_eq(unwrap_err_or(parse(str_slice("http://[::1%25lo]/")), 0), 1)
-    expect_eq(unwrap_err_or(parse(str_slice("http://[::1]extra/")), 0), 1)
-    expect_eq(unwrap_err_or(parse(str_slice("//example.com/")), 0), 1)
-    expect_eq(unwrap_err_or(parse(str_slice("/contains\\backslash")), 0), 1)
-    expect_eq(unwrap_err_or(parse(str_slice("/truncated%2")), 0), 1)
-    expect_eq(unwrap_err_or(parse(str_slice("/fragment#second#bad")), 0), 1)
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("https://alice@example.com/")), UrlError.Oom), read UrlError.InvalidUrl))
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("https://example.com:65536/")), UrlError.Oom), read UrlError.InvalidPort))
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("https://example.com:/")), UrlError.Oom), read UrlError.InvalidPort))
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("https://example.com:0/")), UrlError.Oom), read UrlError.InvalidPort))
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("http://0177.0.0.1/")), UrlError.Oom), read UrlError.InvalidUrl))
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("http://0x7f000001/")), UrlError.Oom), read UrlError.InvalidUrl))
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("http://[2001::db8::1]/")), UrlError.Oom), read UrlError.InvalidUrl))
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("http://[::1%25lo]/")), UrlError.Oom), read UrlError.InvalidUrl))
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("http://[::1]extra/")), UrlError.Oom), read UrlError.InvalidPort))
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("//example.com/")), UrlError.Oom), read UrlError.InvalidUrl))
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("/contains\\backslash")), UrlError.Oom), read UrlError.InvalidUrl))
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("/truncated%2")), UrlError.Oom), read UrlError.InvalidPercent))
+    expect(Eq.eq(read unwrap_err_or(parse(str_slice("/fragment#second#bad")), UrlError.Oom), read UrlError.InvalidUrl))
 }
 
 test "percent encoding round trips binary without form semantics" {
     with var out = try buf_new(1) {
-        expect_eq(try percent_encode(str_slice("a ~+?/%"), inout out), 17)
+        expect_eq(try map_err(percent_encode(str_slice("a ~+?/%"), inout out), url_err_code), 17)
         expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)), str_slice("a%20~%2B%3F%2F%25")))
         buf_clear(inout out)
-        expect_eq(try percent_decode(str_slice("%FF%00%2b+"), inout out), 4)
+        expect_eq(try map_err(percent_decode(str_slice("%FF%00%2b+"), inout out), url_err_code), 4)
         expect_eq(try buf_byte_at(read out, 0), 255)
         expect_eq(try buf_byte_at(read out, 1), 0)
         expect_eq(try buf_byte_at(read out, 2), 43)
         expect_eq(try buf_byte_at(read out, 3), 43)
-        expect_eq(unwrap_err_or(percent_decode(str_slice("prefix%g0"), inout out), 0), 1)
+        expect(Eq.eq(read unwrap_err_or(percent_decode(str_slice("prefix%g0"), inout out), UrlError.Oom), read UrlError.InvalidPercent))
         expect_eq(buf_len(read out), 4)
     } close buf_free(take out)
 }

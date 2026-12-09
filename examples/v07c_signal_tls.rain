@@ -43,6 +43,20 @@ fn new_buffer(size: Int) -> Result(ByteBuf, Int) {
     return err(2)
 }
 
+fn tls_code(e: TlsError) -> Int {
+    match e {
+        TlsError.Io(c) => {
+            return c
+        }
+        TlsError.Oom => {
+            return 2
+        }
+        _ => {
+            return 90
+        }
+    }
+}
+
 fn expect_packet(conn: inout TlsConn, message: read Bytes) -> Result(Unit, Int) with Net, Ffi {
     let wanted = bytes_len(read message)
     with var data = try new_buffer(wanted) {
@@ -51,7 +65,7 @@ fn expect_packet(conn: inout TlsConn, message: read Bytes) -> Result(Unit, Int) 
             if received == wanted {
                 break
             }
-            let n = try Tls.tls_read_buf(inout conn, inout data, wanted -% received)
+            let n = try map_err(Tls.tls_read_buf(inout conn, inout data, wanted -% received), tls_code)
             if n <= 0 {
                 return err(90)
             }
@@ -69,7 +83,7 @@ fn send_packet(conn: inout TlsConn, message: read Bytes) -> Result(Unit, Int) wi
     let size = bytes_len(read message)
     with var data = try new_buffer(size) {
         try buf_append_bytes(inout data, read message)
-        if try Tls.tls_write_buf(inout conn, read data) != size {
+        if try map_err(Tls.tls_write_buf(inout conn, read data), tls_code) != size {
             return err(90)
         }
         return ok(())
@@ -77,12 +91,12 @@ fn send_packet(conn: inout TlsConn, message: read Bytes) -> Result(Unit, Int) wi
 }
 
 fn client_request(client: take TcpStream, trust: read TlsCtx, server_name: read Bytes) -> Result(Int, Int) with Net, Ffi {
-    with var conn = try Tls.tls_connect(read trust, take client, read server_name) {
+    with var conn = try map_err(Tls.tls_connect(read trust, take client, read server_name), tls_code) {
         try send_packet(inout conn, REQUEST)
         try expect_packet(inout conn, RESPONSE)
         if not sim_is_active() {
             with var tail = try buf_new(1) {
-                if try Tls.tls_read_buf(inout conn, inout tail, 1) != 0 {
+                if try map_err(Tls.tls_read_buf(inout conn, inout tail, 1), tls_code) != 0 {
                     return err(90)
                 }
             } close buf_free(take tail)
@@ -93,10 +107,10 @@ fn client_request(client: take TcpStream, trust: read TlsCtx, server_name: read 
 
 fn server_request(server: take TlsConn) -> Result(Int, Int) with Net, Ffi {
     with var conn = server {
-        try Tls.tls_handshake(inout conn)
+        try map_err(Tls.tls_handshake(inout conn), tls_code)
         try expect_packet(inout conn, REQUEST)
         try send_packet(inout conn, RESPONSE)
-        try Tls.tls_shutdown(inout conn)
+        try map_err(Tls.tls_shutdown(inout conn), tls_code)
         return ok(1)
     } close Tls.tls_close(take conn)
 }
@@ -190,7 +204,7 @@ fn exercise(client: take TcpStream, server: take TlsConn, trust: read TlsCtx, se
 
 fn accept_server(lst: read TcpListener, context: read TlsCtx) -> Result(TlsConn, Int) with Net, Ffi {
     let incoming = try tcp_accept(read lst)
-    return Tls.tls_attach(read context, take incoming)
+    return map_err(Tls.tls_attach(read context, take incoming), tls_code)
 }
 
 fn run_echo(lst: read TcpListener, context: read TlsCtx, trust: read TlsCtx, server_name: read Bytes) -> Result(Int, Int) with Net, Ffi, Process, Env, Signal {
@@ -209,8 +223,8 @@ fn run_echo(lst: read TcpListener, context: read TlsCtx, trust: read TlsCtx, ser
 fn run(cert: read Bytes, key: read Bytes, ca: read Bytes, server_name: read Bytes) -> Result(Int, Int) with Net, Ffi, Process, Env, Signal {
     try signal_listen(2)
     try signal_listen(15)
-    with context = try Tls.tls_server_ctx(read cert, read key) {
-        with trust = try Tls.tls_client_ctx(read ca) {
+    with context = try map_err(Tls.tls_server_ctx(read cert, read key), tls_code) {
+        with trust = try map_err(Tls.tls_client_ctx(read ca), tls_code) {
             with lst = try tcp_listen(0) {
                 return run_echo(read lst, read context, read trust, read server_name)
             } close tcp_close_listener(take lst)

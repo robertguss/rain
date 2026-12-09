@@ -1,14 +1,21 @@
 module Utf8
 
+derive(Eq)
+pub enum Utf8Error {
+    InvalidUtf8,
+    OutOfBounds,
+    Truncated
+}
+
 pub value struct Utf8Step {
     rune: Int,
     next_offset: Int
 }
 
-pub fn next_rune[r](s: Slice(r), offset: Int) -> Result(Utf8Step, Int) {
+pub fn next_rune[r](s: Slice(r), offset: Int) -> Result(Utf8Step, Utf8Error) {
     let n = slice_len(s)
     if offset < 0 or offset >= n {
-        return err(1)
+        return err(Utf8Error.OutOfBounds)
     }
     let b0 = s[offset]
     if b0 < 128 {
@@ -17,11 +24,11 @@ pub fn next_rune[r](s: Slice(r), offset: Int) -> Result(Utf8Step, Int) {
     if b0 >= 194 and b0 <= 223 {
         let i1 = offset +% 1
         if i1 >= n or i1 < 0 {
-            return err(2)
+            return err(Utf8Error.Truncated)
         }
         let b1 = s[i1]
         if b1 < 128 or b1 > 191 {
-            return err(3)
+            return err(Utf8Error.InvalidUtf8)
         }
         let cp = ((b0 & 31) << 6) | (b1 & 63)
         return ok(Utf8Step { rune: cp, next_offset: offset +% 2 })
@@ -30,24 +37,24 @@ pub fn next_rune[r](s: Slice(r), offset: Int) -> Result(Utf8Step, Int) {
         let i1 = offset +% 1
         let i2 = offset +% 2
         if i1 < 0 or i1 >= n or i2 < 0 or i2 >= n {
-            return err(2)
+            return err(Utf8Error.Truncated)
         }
         let b1 = s[i1]
         let b2 = s[i2]
         if b2 < 128 or b2 > 191 {
-            return err(3)
+            return err(Utf8Error.InvalidUtf8)
         }
         if b0 == 224 {
             if b1 < 160 or b1 > 191 {
-                return err(4)
+                return err(Utf8Error.InvalidUtf8)
             }
         } else if b0 == 237 {
             if b1 < 128 or b1 > 159 {
-                return err(5)
+                return err(Utf8Error.InvalidUtf8)
             }
         } else {
             if b1 < 128 or b1 > 191 {
-                return err(3)
+                return err(Utf8Error.InvalidUtf8)
             }
         }
         let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
@@ -58,34 +65,34 @@ pub fn next_rune[r](s: Slice(r), offset: Int) -> Result(Utf8Step, Int) {
         let i2 = offset +% 2
         let i3 = offset +% 3
         if i1 < 0 or i1 >= n or i2 < 0 or i2 >= n or i3 < 0 or i3 >= n {
-            return err(2)
+            return err(Utf8Error.Truncated)
         }
         let b1 = s[i1]
         let b2 = s[i2]
         let b3 = s[i3]
         if b2 < 128 or b2 > 191 or b3 < 128 or b3 > 191 {
-            return err(3)
+            return err(Utf8Error.InvalidUtf8)
         }
         if b0 == 240 {
             if b1 < 144 or b1 > 191 {
-                return err(4)
+                return err(Utf8Error.InvalidUtf8)
             }
         } else if b0 == 244 {
             if b1 < 128 or b1 > 143 {
-                return err(6)
+                return err(Utf8Error.InvalidUtf8)
             }
         } else {
             if b1 < 128 or b1 > 191 {
-                return err(3)
+                return err(Utf8Error.InvalidUtf8)
             }
         }
         let cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
         return ok(Utf8Step { rune: cp, next_offset: offset +% 4 })
     }
-    return err(7)
+    return err(Utf8Error.InvalidUtf8)
 }
 
-pub fn count[r](s: Slice(r)) -> Result(Int, Int) {
+pub fn count[r](s: Slice(r)) -> Result(Int, Utf8Error) {
     let n = slice_len(s)
     var off = 0
     var cnt = 0
@@ -108,11 +115,26 @@ pub fn is_valid[r](s: Slice(r)) -> Bool {
     }
 }
 
+fn utf8_err_code(e: Utf8Error) -> Int {
+    match e {
+        Utf8Error.InvalidUtf8 => {
+            return 1
+        }
+        Utf8Error.OutOfBounds => {
+            return 2
+        }
+        Utf8Error.Truncated => {
+            return 3
+        }
+    }
+}
+
 test "std utf8 rfc3629 validation and decoding" {
     expect(is_valid(str_slice("")))
-    expect_eq(try count(str_slice("")), 0)
+    expect_eq(try map_err(count(str_slice("")), utf8_err_code), 0)
     expect(is_valid(str_slice("hello world")))
-    expect_eq(try count(str_slice("hello world")), 11)
+    expect_eq(try map_err(count(str_slice("hello world")), utf8_err_code), 11)
+    expect(Eq.eq(read unwrap_err_or(next_rune(str_slice(""), 0), Utf8Error.InvalidUtf8), read Utf8Error.OutOfBounds))
     with var b = try buf_new(32) {
         try buf_push_byte(inout b, 65)
         try buf_push_byte(inout b, 195)
@@ -126,25 +148,29 @@ test "std utf8 rfc3629 validation and decoding" {
         try buf_push_byte(inout b, 128)
         let sl = try buf_slice(read b, 0, buf_len(read b))
         expect(is_valid(sl))
-        expect_eq(try count(sl), 4)
-        let s0 = try next_rune(sl, 0)
+        expect_eq(try map_err(count(sl), utf8_err_code), 4)
+        let s0 = try map_err(next_rune(sl, 0), utf8_err_code)
         expect_eq(s0.rune, 65)
-        let s1 = try next_rune(sl, s0.next_offset)
+        let s1 = try map_err(next_rune(sl, s0.next_offset), utf8_err_code)
         expect_eq(s1.rune, 233)
-        let s2 = try next_rune(sl, s1.next_offset)
+        let s2 = try map_err(next_rune(sl, s1.next_offset), utf8_err_code)
         expect_eq(s2.rune, 8364)
-        let s3 = try next_rune(sl, s2.next_offset)
+        let s3 = try map_err(next_rune(sl, s2.next_offset), utf8_err_code)
         expect_eq(s3.rune, 128512)
         expect_eq(s3.next_offset, 10)
         buf_clear(inout b)
         try buf_push_byte(inout b, 192)
         try buf_push_byte(inout b, 175)
-        expect(not is_valid(try buf_slice(read b, 0, buf_len(read b))))
+        let overlong = try buf_slice(read b, 0, buf_len(read b))
+        expect(not is_valid(overlong))
+        expect(Eq.eq(read unwrap_err_or(count(overlong), Utf8Error.Truncated), read Utf8Error.InvalidUtf8))
         buf_clear(inout b)
         try buf_push_byte(inout b, 237)
         try buf_push_byte(inout b, 160)
         try buf_push_byte(inout b, 128)
-        expect(not is_valid(try buf_slice(read b, 0, buf_len(read b))))
+        let surr = try buf_slice(read b, 0, buf_len(read b))
+        expect(not is_valid(surr))
+        expect(Eq.eq(read unwrap_err_or(count(surr), Utf8Error.Truncated), read Utf8Error.InvalidUtf8))
         buf_clear(inout b)
         try buf_push_byte(inout b, 244)
         try buf_push_byte(inout b, 144)
@@ -154,7 +180,9 @@ test "std utf8 rfc3629 validation and decoding" {
         buf_clear(inout b)
         try buf_push_byte(inout b, 226)
         try buf_push_byte(inout b, 130)
-        expect(not is_valid(try buf_slice(read b, 0, buf_len(read b))))
+        let trunc = try buf_slice(read b, 0, buf_len(read b))
+        expect(not is_valid(trunc))
+        expect(Eq.eq(read unwrap_err_or(count(trunc), Utf8Error.InvalidUtf8), read Utf8Error.Truncated))
     } close buf_free(take b)
     return ok(())
 }

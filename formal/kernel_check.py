@@ -79,6 +79,9 @@ LOCKED_THEOREMS = [
     "RainCore.mn_fiber_scope_join_no_dangling_borrow",
     "RainCore.closure_specialization_preserves_semantics",
     "RainCore.signal_self_pipe_wake_sound",
+    "RainCore.wuffs_cert_arith_sound",
+    "RainCore.wuffs_cert_width_and_index_sound",
+    "RainCore.wuffs_cert_subslice_luf_sound",
 ]
 
 MOD_PFX = r"(?:(?:private|protected|noncomputable|partial|opaque)\s+)*"
@@ -392,6 +395,40 @@ def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
         print("FAIL [TamperTest] compound @[..., implemented_by] was NOT caught")
         return 1
     print("PASS [TamperTest] compound attribute bypass caught by KernelCheck")
+
+    wuffs_mutations = [
+        (
+            "checkArith",
+            "fitsI64Bool (aHi + bHi)",
+            "true",
+            "weakened checkArith upper bound",
+        ),
+        (
+            "checkSubslice",
+            "decide (0 ≤ sLo ∧ sLo ≤ sHi ∧ eLo ≤ eHi ∧ 0 ≤ needLen)",
+            "decide (sLo ≤ sHi ∧ eLo ≤ eHi ∧ 0 ≤ needLen)",
+            "dropped 0 <= start guard in checkSubslice",
+        ),
+        (
+            "lufChainSum",
+            "| e :: rest => e.delta + lufChainSum rest",
+            "| e :: rest => -e.delta + lufChainSum rest",
+            "flipped LUF edge delta in lufChainSum",
+        ),
+    ]
+    for dname, old, new, label in wuffs_mutations:
+        if source.count(old) != 1:
+            print(f"FAIL [TamperTest] missing or ambiguous mutation site in {dname}")
+            return 1
+        errors = audit_source(source.replace(old, new), baseline)
+        drift = f"definition drift on 'def:{dname}'"
+        if not any(e.startswith(drift) for e in errors):
+            print(f"FAIL [TamperTest] missing definition lock on {dname}")
+            return 1
+        if not any(e.startswith("lean kernel failed") for e in errors):
+            print(f"FAIL [TamperTest] proof still accepted {label}")
+            return 1
+        print(f"PASS [TamperTest] proof and definition lock rejected {label}")
     return 0
 
 

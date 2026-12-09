@@ -123,7 +123,9 @@ TypeRef *check_fn_ref_expr(Checker *ck, Expr *e, const FnDef *fn, uint32_t effs)
                  "add required 'with ...' or wrap call in 'handle'");
     }
     const FnTypeSig *esig = ck->expected_fn_sig;
-    if ((fn->effects & EFF_PANIC) != 0u && esig != NULL && (esig->effects & EFF_PANIC) == 0u) {
+    bool open_ret = (esig != NULL && esig->ret_type == NULL);
+    if ((fn->effects & EFF_PANIC) != 0u && esig != NULL &&
+        (open_ret ? (effs & EFF_PANIC) == 0u : (esig->effects & EFF_PANIC) == 0u)) {
         diag_add(ck->dl, "R501", e->line, e->col,
                  "panic-capable function cannot be passed to panic-free fn(...) parameter",
                  "make function panic-free or annotate parameter with 'with Panic'");
@@ -175,22 +177,23 @@ static TypeRef *resolve_closure_ret_and_effs(Checker *ck, Expr *e, const FnTypeS
                                              uint32_t effs, FnTypeSig *out_sig,
                                              uint32_t *out_body_effs) {
     ClosureData *cd = e->u.closure;
-    TypeRef *rt = &TY_UNIT;
+    bool open_ret = (esig != NULL && esig->ret_type == NULL);
+    TypeRef *rt = open_ret ? NULL : &TY_UNIT;
     if (cd->ret_annot != NULL) {
         check_decl_type_wf_in_fn(ck, cd->ret_annot, e->line);
         check_no_fn_escape(ck, cd->ret_annot, "closure return type", e->line, e->col);
         rt = cd->ret_annot;
-        if (esig != NULL && !type_assignable(rt, esig->ret_type)) {
+        if (esig != NULL && !open_ret && !type_assignable(rt, esig->ret_type)) {
             diag_add(ck->dl, "R303", e->line, e->col,
                      "closure return type annotation mismatches expected fn signature",
                      "match expected return type");
         }
-    } else if (esig != NULL) {
+    } else if (esig != NULL && !open_ret) {
         rt = esig->ret_type;
     }
     bool decl_panic = (cd->eff_annot & EFF_PANIC) != 0u;
     bool exp_panic = (esig != NULL) && ((esig->effects & EFF_PANIC) != 0u);
-    if (decl_panic && esig != NULL && !exp_panic) {
+    if (decl_panic && esig != NULL && (open_ret ? (effs & EFF_PANIC) == 0u : !exp_panic)) {
         diag_add(ck->dl, "R501", e->line, e->col,
                  "closure declares 'with Panic' but expected panic-free fn(...) parameter",
                  "remove 'with Panic' or annotate parameter with 'with Panic'");
@@ -202,12 +205,38 @@ static TypeRef *resolve_closure_ret_and_effs(Checker *ck, Expr *e, const FnTypeS
                  "add 'with ...' on enclosing function or wrap in 'handle'");
     }
     bool allow_panic = decl_panic || exp_panic;
-    out_sig->ret_type = rt;
+    out_sig->ret_type = rt != NULL ? rt : &TY_UNIT;
     out_sig->effects = allow_panic ? EFF_PANIC : 0u;
-    cd->resolved_ret = rt;
+    cd->resolved_ret = out_sig->ret_type;
     cd->used_effects = (effs & ~EFF_PANIC) | (allow_panic ? EFF_PANIC : 0u);
     *out_body_effs = cd->used_effects;
     return rt;
+}
+
+static bool run_closure_body(Checker *ck, ClosureData *cd, Env *cenv, TypeRef **rt,
+                             uint32_t body_effs, uint32_t cscope, uint32_t base_env) {
+    ClosureFrame *cf = &ck->closure_stack[ck->closure_depth++];
+    cf->data = cd;
+    cf->base_env = base_env;
+    cf->outer_when_depth = ck->when_depth;
+    cf->outer_spawn_depth = ck->spawn_depth;
+    cf->outer_isolate_depth = ck->isolate_depth;
+    YieldTarget saved_yt = ck->yield_target;
+    uint32_t pending = ck->pending_linear_temps;
+    bool mutated = ck->when_mutated;
+    TypeRef **saved_inf = ck->infer_ret_slot;
+    TypeRef *inf_ret = NULL;
+    ck->pending_linear_temps = 0u;
+    ck->yield_target = YIELD_NONE;
+    ck->infer_ret_slot = (*rt == NULL) ? &inf_ret : NULL;
+    bool ret = check_block(ck, cd->body, cd->body_count, cenv, *rt, body_effs, cscope + 1u);
+    ck->infer_ret_slot = saved_inf;
+    ck->yield_target = saved_yt;
+    ck->pending_linear_temps = pending;
+    ck->when_mutated = mutated;
+    ck->closure_depth -= 1u;
+    if (*rt == NULL) { *rt = (inf_ret != NULL) ? inf_ret : &TY_UNIT; }
+    return ret;
 }
 
 TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
@@ -222,7 +251,7 @@ TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
     ClosureData *cd = e->u.closure;
     cd->capture_count = 0u;
     if (!resolve_closure_params(ck, e, esig, sig)) {
-        sig->ret_type = esig != NULL ? esig->ret_type : &TY_UNIT;
+        sig->ret_type = (esig != NULL && esig->ret_type != NULL) ? esig->ret_type : &TY_UNIT;
         cd->resolved_ret = sig->ret_type;
         return ty;
     }
@@ -235,33 +264,19 @@ TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
     }
     uint32_t outer_scope = ck->block_depth ? ck->block_stack[ck->block_depth - 1u].scope_depth : 0u;
     uint32_t cscope = outer_scope + 1u;
-    size_t mark = ck->env_arena.offset_bytes;
     Env *cenv = env_clone(ck, env);
     for (uint32_t i = 0u; i < cd->param_count; i++) {
         ParamDef *pd = &cd->params[i];
-        VarBind b = make_local_bind(ck->prog, cenv, pd->name, pd->type_ref,
+        VarBind b = make_local_bind(ck, cenv, pd->name, pd->type_ref,
                                     pd->mode == MODE_INOUT, false, cscope);
         b.is_linear = (pd->mode == MODE_TAKE) && type_is_linear(ck->prog, pd->type_ref, 0u);
         b.is_param = true;
         b.param_mode = pd->mode;
         env_push(ck, cenv, b, pd->line);
     }
-    ClosureFrame *cf = &ck->closure_stack[ck->closure_depth++];
-    cf->data = cd;
-    cf->base_env = env->count;
-    cf->outer_when_depth = ck->when_depth;
-    cf->outer_spawn_depth = ck->spawn_depth;
-    cf->outer_isolate_depth = ck->isolate_depth;
-    YieldTarget saved_yt = ck->yield_target;
-    uint32_t pending = ck->pending_linear_temps;
-    bool mutated = ck->when_mutated;
-    ck->pending_linear_temps = 0u;
-    ck->yield_target = YIELD_NONE;
-    bool ret = check_block(ck, cd->body, cd->body_count, cenv, rt, body_effs, cscope + 1u);
-    ck->yield_target = saved_yt;
-    ck->pending_linear_temps = pending;
-    ck->when_mutated = mutated;
-    ck->closure_depth -= 1u;
+    bool ret = run_closure_body(ck, cd, cenv, &rt, body_effs, cscope, env->count);
+    sig->ret_type = rt;
+    cd->resolved_ret = rt;
     if (!ret) {
         check_unconsumed_from(ck, cenv, env->count, e->line, "closure exit");
         if (!type_eq(rt, &TY_UNIT)) {
@@ -271,49 +286,97 @@ TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
         }
     }
     for (uint32_t i = 0u; i < env->count; i++) {
-        merge_loans(&env->items[i].loans, &cenv->items[i].loans);
+        merge_loans(&ck->env_arena, &env->items[i].loans, &cenv->items[i].loans);
         if (cenv->items[i].arena_infallible) { env->items[i].arena_infallible = true; }
     }
-    ck->env_arena.offset_bytes = mark;
     return ty;
+}
+
+static void ensure_loan_words(RainArena *arena, ClosureLoans *loans, uint32_t need) {
+    assert(arena != NULL);
+    assert(loans != NULL);
+    if (loans->words >= need) { return; }
+    uint32_t max_w = (RAIN_TABLE_HARD_MAX + 63u) / 64u;
+    uint32_t nw = loans->words == 0u ? 2u : loans->words;
+    while (nw < need && nw < max_w) {
+        nw = nw > max_w / 2u ? max_w : nw * 2u;
+    }
+    assert(nw >= need);
+    uint64_t *nr = (uint64_t *)arena_alloc(arena, sizeof(uint64_t) * (size_t)nw);
+    uint64_t *nwr = (uint64_t *)arena_alloc(arena, sizeof(uint64_t) * (size_t)nw);
+    memset(nr, 0, sizeof(uint64_t) * (size_t)nw);
+    memset(nwr, 0, sizeof(uint64_t) * (size_t)nw);
+    if (loans->words > 0u) {
+        memcpy(nr, loans->read, sizeof(uint64_t) * (size_t)loans->words);
+        memcpy(nwr, loans->write, sizeof(uint64_t) * (size_t)loans->words);
+    }
+    loans->read = nr;
+    loans->write = nwr;
+    loans->words = nw;
+}
+
+ClosureLoans clone_loans(RainArena *arena, const ClosureLoans *src) {
+    assert(arena != NULL);
+    assert(src != NULL);
+    ClosureLoans out = {NULL, NULL, 0u, src->unknown};
+    if (src->words > 0u) {
+        out.read = (uint64_t *)arena_alloc(arena, sizeof(uint64_t) * (size_t)src->words);
+        out.write = (uint64_t *)arena_alloc(arena, sizeof(uint64_t) * (size_t)src->words);
+        memcpy(out.read, src->read, sizeof(uint64_t) * (size_t)src->words);
+        memcpy(out.write, src->write, sizeof(uint64_t) * (size_t)src->words);
+        out.words = src->words;
+    }
+    return out;
 }
 
 bool closure_has_loan(const ClosureLoans *loans, uint32_t idx, bool mut_only) {
     assert(loans != NULL);
-    assert(idx < RAIN_ENV_COUNT_MAX);
-    uint64_t bits = loans->write[idx / 64u];
-    if (!mut_only) { bits |= loans->read[idx / 64u]; }
+    uint32_t w = idx / 64u;
+    if (w >= loans->words) { return false; }
+    uint64_t bits = loans->write[w];
+    if (!mut_only) { bits |= loans->read[w]; }
     return (bits & (UINT64_C(1) << (idx % 64u))) != 0u;
 }
 
-void mark_loan(ClosureLoans *loans, uint32_t idx, bool mut) {
-    assert(idx < RAIN_ENV_COUNT_MAX);
+void mark_loan(RainArena *arena, ClosureLoans *loans, uint32_t idx, bool mut) {
+    assert(arena != NULL);
+    assert(loans != NULL);
+    assert(idx < RAIN_TABLE_HARD_MAX);
+    uint32_t w = idx / 64u;
+    ensure_loan_words(arena, loans, w + 1u);
     uint64_t *bits = mut ? loans->write : loans->read;
-    bits[idx / 64u] |= UINT64_C(1) << (idx % 64u);
+    bits[w] |= UINT64_C(1) << (idx % 64u);
 }
 
-void merge_loans(ClosureLoans *out, const ClosureLoans *in) {
+void merge_loans(RainArena *arena, ClosureLoans *out, const ClosureLoans *in) {
+    assert(arena != NULL);
+    assert(out != NULL);
+    assert(in != NULL);
     out->unknown |= in->unknown;
-    for (uint32_t i = 0u; i < RAIN_LOAN_WORDS; i++) {
+    if (in->words == 0u) { return; }
+    ensure_loan_words(arena, out, in->words);
+    for (uint32_t i = 0u; i < in->words; i++) {
         out->read[i] |= in->read[i];
         out->write[i] |= in->write[i];
     }
 }
 
 bool has_known_loans(const ClosureLoans *loans) {
-    for (uint32_t i = 0u; i < RAIN_LOAN_WORDS; i++) {
+    assert(loans != NULL);
+    for (uint32_t i = 0u; i < loans->words; i++) {
         if (loans->read[i] || loans->write[i]) { return true; }
     }
     return false;
 }
 
-ClosureLoans closure_expr_loans(const Env *env, const Expr *e) {
+ClosureLoans closure_expr_loans(Checker *ck, const Env *env, const Expr *e) {
+    assert(ck != NULL);
     ClosureLoans loans = {0};
     if (e->kind == EX_VAR || (e->kind == EX_CALL && e->u.call.is_closure_call)) {
         const char *name = e->kind == EX_VAR ? e->u.var_name : e->u.call.callee;
         const VarBind *v = env_find((Env *)env, name);
         if (v != NULL && type_is_fn(v->type_ref)) {
-            loans = v->loans;
+            loans = clone_loans(&ck->env_arena, &v->loans);
             loans.unknown |= v->is_param;
         }
     } else if (e->kind == EX_CLOSURE) {
@@ -322,36 +385,38 @@ ClosureLoans closure_expr_loans(const Env *env, const Expr *e) {
             const ClosureCapture *cc = &cd->captures[i];
             assert(cc->binding_index < env->count);
             const VarBind *v = &env->items[cc->binding_index];
-            mark_loan(&loans, cc->binding_index, cc->is_mut);
+            mark_loan(&ck->env_arena, &loans, cc->binding_index, cc->is_mut);
             loans.unknown |= type_is_fn(v->type_ref) && v->is_param;
-            merge_loans(&loans, &v->loans);
+            merge_loans(&ck->env_arena, &loans, &v->loans);
         }
     }
     return loans;
 }
 
-void attach_binding_loans(VarBind *bind, const Env *env, const Expr *init) {
+void attach_binding_loans(Checker *ck, VarBind *bind, const Env *env, const Expr *init) {
+    assert(ck != NULL);
     assert(bind != NULL);
     if (!type_is_fn(bind->type_ref)) {
         if (init->kind == EX_VAR) {
             const VarBind *src = env_find((Env *)env, init->u.var_name);
-            if (src != NULL) { bind->loans = src->loans; }
+            if (src != NULL) { bind->loans = clone_loans(&ck->env_arena, &src->loans); }
         }
         return;
     }
-    bind->loans = closure_expr_loans(env, init);
+    bind->loans = closure_expr_loans(ck, env, init);
     bind->is_ptr_view |= has_known_loans(&bind->loans);
 }
 
 static bool loans_conflict(const ClosureLoans *a, const ClosureLoans *b) {
-    for (uint32_t i = 0u; i < RAIN_LOAN_WORDS; i++) {
+    uint32_t n = a->words < b->words ? a->words : b->words;
+    for (uint32_t i = 0u; i < n; i++) {
         if ((a->write[i] & (b->read[i] | b->write[i])) ||
             (a->read[i] & b->write[i])) { return true; }
     }
     return false;
 }
 
-static ClosureLoans argument_loans(const Checker *ck, const Env *env, const Expr *expr,
+static ClosureLoans argument_loans(Checker *ck, const Env *env, const Expr *expr,
                                    const ParamDef *pd) {
     ClosureLoans out = {0};
     if (pd->mode == MODE_TAKE && type_is_free(ck->prog, pd->type_ref, 0u) &&
@@ -359,10 +424,10 @@ static ClosureLoans argument_loans(const Checker *ck, const Env *env, const Expr
     const char *root = expr_root_var(expr);
     const VarBind *v = root == NULL ? NULL : env_find((Env *)env, root);
     if (v != NULL) {
-        mark_loan(&out, (uint32_t)(v - env->items), pd->mode != MODE_READ);
-        if (!type_is_fn(v->type_ref)) { merge_loans(&out, &v->loans); }
+        mark_loan(&ck->env_arena, &out, (uint32_t)(v - env->items), pd->mode != MODE_READ);
+        if (!type_is_fn(v->type_ref)) { merge_loans(&ck->env_arena, &out, &v->loans); }
     } else if (expr->resolved_type != NULL) {
-        out = resolve_borrow_owners(ck->prog, env, expr->resolved_type);
+        out = resolve_borrow_owners(ck, env, expr->resolved_type);
     }
     return out;
 }
@@ -377,7 +442,7 @@ void check_call_closure_loans(Checker *ck, Env *env, const Expr *e, const FnDef 
     ClosureLoans captures = {0};
     ClosureLoans args = {0};
     if (callee != NULL) {
-        captures = callee->loans;
+        captures = clone_loans(&ck->env_arena, &callee->loans);
         captures.unknown |= callee->is_param;
     }
     bool scoped = false;
@@ -388,14 +453,14 @@ void check_call_closure_loans(Checker *ck, Env *env, const Expr *e, const FnDef 
         if (strcmp(ty->name, "Cown") == 0 && ty->arg1 != NULL) { scoped = true; }
         ClosureLoans own = argument_loans(ck, env, arg, &fn->params[i]);
         ClosureLoans hidden = {0};
-        if (type_is_fn(ty)) { hidden = closure_expr_loans(env, arg); }
+        if (type_is_fn(ty)) { hidden = closure_expr_loans(ck, env, arg); }
         if (loans_conflict(&captures, &own) || loans_conflict(&captures, &hidden) ||
             loans_conflict(&args, &hidden)) {
             diag_add(ck->dl, "R107", arg->line, arg->col, "conflicting callback capture",
                      "pass disjoint captures and mutable arguments");
         }
-        merge_loans(&args, &own);
-        merge_loans(&captures, &hidden);
+        merge_loans(&ck->env_arena, &args, &own);
+        merge_loans(&ck->env_arena, &captures, &hidden);
     }
     for (uint32_t i = 0u; i < env->count; i++) {
         if (!closure_has_loan(&captures, i, false)) { continue; }

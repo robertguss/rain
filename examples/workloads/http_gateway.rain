@@ -112,10 +112,17 @@ fn serve_static_file(d: read Dir, rel_raw: read Bytes, out: inout ByteBuf) -> In
             }
         }
         err(e) => {
-            if e == 3 {
-                return 403
+            match e {
+                PathError.PathEscape => {
+                    return 403
+                }
+                PathError.InvalidPath => {
+                    return 403
+                }
+                PathError.Oom => {
+                    return 503
+                }
             }
-            return 503
         }
     }
 }
@@ -190,8 +197,8 @@ fn read_http_status(s: read TcpStream, b: inout ByteBuf) -> Result(Int, Int) wit
             ok(response) => {
                 return ok(response.status)
             }
-            err(code) => {
-                if code != 0 or n == 0 {
+            err(e) => {
+                if not Eq.eq(read e, read HttpError.Incomplete) or n == 0 {
                     return err(90)
                 }
             }
@@ -239,15 +246,37 @@ fn run_gateway_scenario() -> Result(Int, Int) {
     }
 }
 
+fn path_err_code(e: PathError) -> Int {
+    match e {
+        PathError.Oom => {
+            return 2
+        }
+        _ => {
+            return 90
+        }
+    }
+}
+
+fn cli_err_code(e: CliError) -> Int {
+    match e {
+        CliError.Oom => {
+            return 2
+        }
+        _ => {
+            return 90
+        }
+    }
+}
+
 fn run_gateway_in_fixture(root: read Bytes) -> Result(Int, Int) {
-    let admin_sock = try Path.join(read root, "admin.sock")
-    let wal_path = try Path.join(read root, "audit.log")
+    let admin_sock = try map_err(Path.join(read root, "admin.sock"), path_err_code)
+    let wal_path = try map_err(Path.join(read root, "audit.log"), path_err_code)
     var cli_ok = 0
     with var argv = try list_new(Bytes, 6) {
         _ = try list_push(inout argv, "--strict")
         _ = try list_push(inout argv, "--host=127.0.0.1")
         _ = try list_push(inout argv, "gateway")
-        let hopt = try Cli.get_option(read argv, "--host")
+        let hopt = try map_err(Cli.get_option(read argv, "--host"), cli_err_code)
         if Cli.has_flag(read argv, "--strict") and bytes_eq(read hopt, "127.0.0.1") and Cli.positional_count(read argv) == 1 {
             cli_ok = 100
         }
