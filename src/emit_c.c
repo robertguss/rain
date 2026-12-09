@@ -510,16 +510,6 @@ static bool emit_call_cown(Emitter *em, const Expr *e, const char *ct, const cha
     FILE *o = em->out;
     const char *c = e->u.call.callee;
     if (e->u.call.callee_mod[0] != '\0') { return false; }
-    if (strcmp(c, "cown_new") == 0) {
-        char a0[RAIN_IDENT_LEN_MAX];
-        char m[128];
-        emit_expr(em, e->u.call.args[0].expr, a0);
-        assert(e->resolved_type != NULL);
-        assert(e->resolved_type->arg0 != NULL);
-        c_mangle_name(e->resolved_type->arg0, m);
-        fprintf(o, "    %s %s = rain_cown_new_%s(%s);\n", ct, out_var, m, a0);
-        return true;
-    }
     if (strcmp(c, "cown_id") == 0) {
         char a0[RAIN_IDENT_LEN_MAX];
         emit_expr(em, e->u.call.args[0].expr, a0);
@@ -863,6 +853,36 @@ static bool emit_call_closure(Emitter *em, const Expr *e, const char *ct, const 
 
 static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN_LREF_BUF]);
 
+static void emit_call_invoke(Emitter *em, const Expr *e, const FnDef *fn, const char *ct,
+                             const char *out_var, const char *sym,
+                             char avars[][RAIN_LREF_BUF], bool is_ffi) {
+    assert(em != NULL);
+    assert(e != NULL);
+    assert(sym != NULL);
+    if (is_ffi) { assert(fn != NULL); }
+    FILE *o = em->out;
+    uint32_t fp_id = 0u;
+    if (is_ffi) {
+        fp_id = ++em->tmp_id;
+        fprintf(o, "    Rain_FpState _fp_%u = rain_fp_save();\n", fp_id);
+    }
+    fprintf(o, "    %s %s = %s(", ct, out_var, sym);
+    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        bool ffi_bytes = is_ffi && fn->params[i].mode == MODE_READ &&
+                         strcmp(fn->params[i].type_ref->name, "Bytes") == 0;
+        if (ffi_bytes) {
+            fprintf(o, "%srain_bytes_ptr(%s), rain_bytes_raw_len(%s)",
+                    i == 0u ? "" : ", ", avars[i], avars[i]);
+        } else {
+            fprintf(o, "%s%s", i == 0u ? "" : ", ", avars[i]);
+        }
+    }
+    fprintf(o, ");\n");
+    if (is_ffi) {
+        fprintf(o, "    rain_fp_restore(_fp_%u);\n", fp_id);
+    }
+}
+
 static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     if (emit_call_closure(em, e, ct, out_var) ||
         emit_call_expect_or_result(em, e, ct, out_var) ||
@@ -872,7 +892,6 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
         emit_call_list(em, e, ct, out_var)) {
         return;
     }
-    FILE *o = em->out;
     assert(e->u.call.arg_count <= RAIN_ARG_COUNT_MAX);
     char avars[RAIN_ARG_COUNT_MAX][RAIN_LREF_BUF];
     uint32_t guards[RAIN_ARG_COUNT_MAX] = {0};
@@ -909,18 +928,7 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
     } else {
         snprintf(sym, sizeof(sym), "rain_%s", e->u.call.callee);
     }
-    fprintf(o, "    %s %s = %s(", ct, out_var, sym);
-    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
-        bool ffi_bytes = is_ffi && fn->params[i].mode == MODE_READ &&
-                         strcmp(fn->params[i].type_ref->name, "Bytes") == 0;
-        if (ffi_bytes) {
-            fprintf(o, "%srain_bytes_ptr(%s), rain_bytes_raw_len(%s)",
-                    i == 0u ? "" : ", ", avars[i], avars[i]);
-        } else {
-            fprintf(o, "%s%s", i == 0u ? "" : ", ", avars[i]);
-        }
-    }
-    fprintf(o, ");\n");
+    emit_call_invoke(em, e, fn, ct, out_var, sym, avars, is_ffi);
 }
 
 static void emit_expr_binary(Emitter *em, const Expr *e, const char *ct, const char *out_var) {

@@ -6,7 +6,7 @@ Rain aims to give you C and Rust-level performance without garbage collection, l
 
 **[Documentation Site](https://robertguss.github.io/rain/)** · **[Language Reference](docs/REFERENCE.md)** · **[Standard Library](https://robertguss.github.io/rain/stdlib.html)** · **[Charter](docs/CHARTER.md)** · **[Roadmap](docs/ROADMAP.md)** · **[Benchmarks](docs/research/15-v07-pressure-test.md)**
 
-> **Current status: Rain v0.7** (pre-1.0, macOS Apple Silicon & Linux). All core compiler features, 12 standard library modules, 5 end-to-end systems workloads, 34 Lean 4 soundness proofs, and dual TLA+ concurrency models run and pass in CI.
+> **Current status: Rain v0.8 Phase 0** (pre-1.0, macOS Apple Silicon & Linux). All core compiler features (`935` C17 functions `<= 70` lines, `696` assertions, `56` formatted `.rain` files), scoped-only `with cown`, automatic FFI `MXCSR`/`FPCR` preservation, `12` standard library modules, `43` examples (`5` end-to-end systems workloads), `34` Lean 4 soundness proofs (`161` locked definitions + `14` tamper checks), and dual TLA+ concurrency models (`247` Cown + `13,899` Fiber states) run and pass in dual-OS CI.
 
 ---
 
@@ -88,10 +88,11 @@ python3 tools/rain.py test std/http.rain
 python3 tools/rain.py sim --jobs 4 --seeds 100 --faults net,files,clock,oom,sched,crash --rate 15 examples/workloads/resp_db.rain
 ```
 
-To run the entire compiler, sanitizer, formal proof, and VOPR simulation test suite:
+To run the compiler, sanitizer, formal proof, and VOPR simulation test suite (`--tier fast` keeps every safety, formal, sanitizer, TSan, FFI/TLS, LSP, Stage-1, and native check intact while scaling only the 5 heavy VOPR soaks to 100-seed smokes; `--tier full` is the default and runs all 5,000-seed VOPR soaks):
 
 ```bash
-python3 tests/run_all.py
+python3 -B tests/run_all.py --tier fast
+python3 -B tests/run_all.py
 ```
 
 ---
@@ -113,10 +114,10 @@ python3 tests/run_all.py
 
 ## Explore the Project
 
-- **Start reading:** Browse the formatted docs at **[robertguss.github.io/rain](https://robertguss.github.io/rain/)**, or read [`docs/REFERENCE.md`](docs/REFERENCE.md) for the complete v0.7 language specification.
-- **Design & engineering rules:** [`docs/CHARTER.md`](docs/CHARTER.md) explains Rain's six locked architectural pillars, [`docs/STYLE.md`](docs/STYLE.md) covers Rain TigerStyle, and [`docs/ROADMAP.md`](docs/ROADMAP.md) tracks Phases 0–11.
+- **Start reading:** Browse the formatted docs at **[robertguss.github.io/rain](https://robertguss.github.io/rain/)**, or read [`docs/REFERENCE.md`](docs/REFERENCE.md) for the complete v0.8-Phase-0 language specification (including scoped-only `with cown` and automatic FFI `MXCSR`/`FPCR` preservation).
+- **Design & engineering rules:** [`docs/CHARTER.md`](docs/CHARTER.md) explains Rain's six locked architectural pillars, [`docs/STYLE.md`](docs/STYLE.md) covers Rain TigerStyle, [`docs/ROADMAP.md`](docs/ROADMAP.md) tracks Phases 0–12 (Phases 0–11 & v0.8 Phase 0 complete), and [`docs/research/16-v08-architecture-plan.md`](docs/research/16-v08-architecture-plan.md) holds the locked v0.8 macro roadmap.
 - **Standard library (`std/`):** 12 pure-Rain modules — `http`, `json`, `crypto`, `sort`, `math`, `url`, `base64`, `utf8`, `path`, `cli`, `fmt`, and `log`.
-- **Real workloads (`examples/workloads/`):** [`edge_proxy.rain`](examples/workloads/edge_proxy.rain) (TLS 1.3), [`http_gateway.rain`](examples/workloads/http_gateway.rain), [`telemetry_node.rain`](examples/workloads/telemetry_node.rain), [`resp_db.rain`](examples/workloads/resp_db.rain), and [`raft_lite.rain`](examples/workloads/raft_lite.rain).
-- **Benchmarks & formal proofs:** [`docs/research/15-v07-pressure-test.md`](docs/research/15-v07-pressure-test.md) has the latest v0.7 benchmarks (including the 1,050-connection fiber benchmark and comparator sort results), [`formal/`](formal/) holds the Lean 4 and TLA+ proofs, and [`spikes/`](spikes/README.md) archives the pre-Stage-0 experiments.
-- **Compiler & self-hosting:** [`src/`](src/) contains the C17 Stage-0 compiler, [`tools/`](tools/) contains the CLI and docs builder, and [`stage1/rainc1.rain`](stage1/rainc1.rain) is the pure-Rain Stage-1 compiler (covering the v0.2 core subset with verified Stage-2 == Stage-3 parity).
+- **Real workloads (`examples/workloads/`):** 43 examples including [`edge_proxy.rain`](examples/workloads/edge_proxy.rain) (TLS 1.3), [`http_gateway.rain`](examples/workloads/http_gateway.rain), [`telemetry_node.rain`](examples/workloads/telemetry_node.rain), [`resp_db.rain`](examples/workloads/resp_db.rain), and [`raft_lite.rain`](examples/workloads/raft_lite.rain).
+- **Benchmarks & formal proofs:** [`docs/research/15-v07-pressure-test.md`](docs/research/15-v07-pressure-test.md) has the v0.7 benchmarks (including the 1,050-connection fiber benchmark, comparator sort results, and verified macOS Apple Silicon AArch64 CI execution), [`formal/`](formal/) holds the Lean 4 (`34/34` theorems, `161/161` locked definitions, `14` tamper checks) and dual TLA+ proofs, and [`spikes/`](spikes/README.md) archives the pre-Stage-0 experiments.
+- **Compiler & self-hosting:** [`src/`](src/) contains the C17 Stage-0 compiler (`28` files, `935` functions `<= 70` lines, `696` assertions), [`tools/`](tools/) contains the CLI and docs builder, and [`stage1/rainc1.rain`](stage1/rainc1.rain) is the pure-Rain Stage-1 compiler covering the sequential v0.2 bootstrap subset with verified Stage-2 == Stage-3 fixed-point parity (full v0.3–v0.8 catch-up intentionally deferred to v0.9).
 - **Comparisons:** See [Rain v0.7 vs. Zed](https://robertguss.github.io/rain/zed.html) for a source-verified comparative analysis.

@@ -45,119 +45,120 @@ fn echo_matches(buf: read ByteBuf) -> Bool {
 
 fn run_http_demo() -> Result(Int, Int) with Net {
     var score: Int = 0
-    let port_c = cown_new(0)
     var srv_served: Int = 0
     var cli_score: Int = 0
-    scope {
-        spawn [port_c, var srv_served] {
-            match tcp_listen_addr("127.0.0.1", 0) {
-                ok(l0) => {
-                    with var lst = l0 {
-                        let p = tcp_local_port(read lst)
-                        when (port_c) {
-                            port_c = p
-                        }
-                        let prefix: Bytes = "echo:"
-                        let n_r = Http.serve(read lst, 2, 2, |method, target, body, out| {
-                            if bytes_eq(read target, "/health") {
-                                _ = buf_append_bytes(inout out, "ok")
-                                return 200
+    with cown port_c = 0 {
+        scope {
+            spawn [port_c, var srv_served] {
+                match tcp_listen_addr("127.0.0.1", 0) {
+                    ok(l0) => {
+                        with var lst = l0 {
+                            let p = tcp_local_port(read lst)
+                            when (port_c) {
+                                port_c = p
                             }
-                            if bytes_eq(read method, "POST") and bytes_eq(read target, "/echo") {
-                                _ = buf_append_bytes(inout out, read prefix)
-                                match buf_slice(read body, 0, buf_len(read body)) {
-                                    ok(bsl) => {
-                                        _ = buf_append_slice(inout out, bsl)
-                                    }
-                                    err(_) => {
-                                    }
+                            let prefix: Bytes = "echo:"
+                            let n_r = Http.serve(read lst, 2, 2, |method, target, body, out| {
+                                if bytes_eq(read target, "/health") {
+                                    _ = buf_append_bytes(inout out, "ok")
+                                    return 200
                                 }
-                                return 200
-                            }
-                            _ = buf_append_bytes(inout out, "not-found")
-                            return 404
-                        })
-                        srv_served = unwrap_or(n_r, 0)
-                    } close tcp_close_listener(take lst)
-                }
-                err(_) => {
-                    when (port_c) {
-                        port_c = -1
-                    }
-                }
-            }
-        }
-        spawn [port_c, var cli_score] {
-            let p = when (read port_c) {
-                if port_c == 0 {
-                    retry
-                }
-                yield port_c
-            }
-            if p > 0 {
-                var a1 = 0
-                while a1 < 16 {
-                    match buf_new(64) {
-                        ok(b0) => {
-                            var done1 = false
-                            with var rb = b0 {
-                                match Http.request("127.0.0.1", p, "POST", "/echo", "rain-v06c", inout rb) {
-                                    ok(st) => {
-                                        if st == 200 and echo_matches(read rb) {
-                                            cli_score = cli_score +% 50
-                                        } else {
-                                            cli_score = -1000
+                                if bytes_eq(read method, "POST") and bytes_eq(read target, "/echo") {
+                                    _ = buf_append_bytes(inout out, read prefix)
+                                    match buf_slice(read body, 0, buf_len(read body)) {
+                                        ok(bsl) => {
+                                            _ = buf_append_slice(inout out, bsl)
                                         }
-                                        done1 = true
+                                        err(_) => {
+                                        }
                                     }
-                                    err(_) => {
-                                    }
+                                    return 200
                                 }
-                            } close buf_free(take rb)
-                            if done1 {
-                                break
-                            }
-                        }
-                        err(_) => {
+                                _ = buf_append_bytes(inout out, "not-found")
+                                return 404
+                            })
+                            srv_served = unwrap_or(n_r, 0)
+                        } close tcp_close_listener(take lst)
+                    }
+                    err(_) => {
+                        when (port_c) {
+                            port_c = -1
                         }
                     }
-                    a1 = a1 +% 1
                 }
-                var a2 = 0
-                while a2 < 16 {
-                    match tcp_connect("127.0.0.1", p) {
-                        ok(s0) => {
-                            with var s = s0 {
-                                _ = tcp_set_timeout(read s, 1000)
-                                match buf_new(128) {
-                                    ok(b1) => {
-                                        with var wb = b1 {
-                                            _ = buf_append_bytes(inout wb, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                                            _ = tcp_send_buf(read s, read wb)
-                                            buf_clear(inout wb)
-                                            match read_health(read s, inout wb) {
-                                                ok(valid) => {
-                                                    if valid {
-                                                        cli_score = cli_score +% 50
-                                                    } else {
-                                                        cli_score = -1000
+            }
+            spawn [port_c, var cli_score] {
+                let p = when (read port_c) {
+                    if port_c == 0 {
+                        retry
+                    }
+                    yield port_c
+                }
+                if p > 0 {
+                    var a1 = 0
+                    while a1 < 16 {
+                        match buf_new(64) {
+                            ok(b0) => {
+                                var done1 = false
+                                with var rb = b0 {
+                                    match Http.request("127.0.0.1", p, "POST", "/echo", "rain-v06c", inout rb) {
+                                        ok(st) => {
+                                            if st == 200 and echo_matches(read rb) {
+                                                cli_score = cli_score +% 50
+                                            } else {
+                                                cli_score = -1000
+                                            }
+                                            done1 = true
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                } close buf_free(take rb)
+                                if done1 {
+                                    break
+                                }
+                            }
+                            err(_) => {
+                            }
+                        }
+                        a1 = a1 +% 1
+                    }
+                    var a2 = 0
+                    while a2 < 16 {
+                        match tcp_connect("127.0.0.1", p) {
+                            ok(s0) => {
+                                with var s = s0 {
+                                    _ = tcp_set_timeout(read s, 1000)
+                                    match buf_new(128) {
+                                        ok(b1) => {
+                                            with var wb = b1 {
+                                                _ = buf_append_bytes(inout wb, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                                                _ = tcp_send_buf(read s, read wb)
+                                                buf_clear(inout wb)
+                                                match read_health(read s, inout wb) {
+                                                    ok(valid) => {
+                                                        if valid {
+                                                            cli_score = cli_score +% 50
+                                                        } else {
+                                                            cli_score = -1000
+                                                        }
+                                                    }
+                                                    err(_) => {
                                                     }
                                                 }
-                                                err(_) => {
-                                                }
-                                            }
-                                        } close buf_free(take wb)
+                                            } close buf_free(take wb)
+                                        }
+                                        err(_) => {
+                                        }
                                     }
-                                    err(_) => {
-                                    }
-                                }
-                            } close tcp_close_stream(take s)
-                            break
+                                } close tcp_close_stream(take s)
+                                break
+                            }
+                            err(_) => {
+                            }
                         }
-                        err(_) => {
-                        }
+                        a2 = a2 +% 1
                     }
-                    a2 = a2 +% 1
                 }
             }
         }

@@ -5,6 +5,17 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Verification tier"
+        type: choice
+        default: "full"
+        options:
+          - full
+          - fast
 
 jobs:
   verify:
@@ -39,9 +50,10 @@ jobs:
           mkdir -p "$HOME/.cache/rain"
           curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$HOME/.cache/rain/tla2tools.jar"
 
-      - name: Run full Rain verification suite
+      - name: Run Rain verification suite
         env:
           RAIN_CC: clang
+          RAIN_TEST_TIER: ${{ github.event_name == 'pull_request' && 'fast' || inputs.tier || 'full' }}
           UBSAN_OPTIONS: halt_on_error=1
         run: |
           python3 -B tests/run_all.py

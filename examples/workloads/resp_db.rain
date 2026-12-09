@@ -707,32 +707,33 @@ fn run_workload_checked(out_ack_u1: inout Bool, out_rec_ok: inout Bool, out_rec_
             _ = file_remove(read tmp_path)
         }
     }
-    let port_c = cown_new(0)
     var srv_ops = 0
     var c1_score = 0
     var c2_score = 0
     var ack_u1 = false
-    handle Net with IoUring {
-        handle Files with OsFiles {
-            scope {
-                spawn [port_c, wal_path, tmp_path, var srv_ops] {
-                    srv_ops = unwrap_or(run_server(port_c, read wal_path, read tmp_path), 0)
-                    when (inout port_c) {
-                        if port_c == 0 {
-                            port_c = -1
+    with cown port_c = 0 {
+        handle Net with IoUring {
+            handle Files with OsFiles {
+                scope {
+                    spawn [port_c, wal_path, tmp_path, var srv_ops] {
+                        srv_ops = unwrap_or(run_server(port_c, read wal_path, read tmp_path), 0)
+                        when (inout port_c) {
+                            if port_c == 0 {
+                                port_c = -1
+                            }
                         }
                     }
-                }
-                spawn [port_c, var c1_score, var c2_score, var ack_u1] {
-                    let p = when (read port_c) {
-                        if port_c == 0 {
-                            retry
+                    spawn [port_c, var c1_score, var c2_score, var ack_u1] {
+                        let p = when (read port_c) {
+                            if port_c == 0 {
+                                retry
+                            }
+                            yield port_c
                         }
-                        yield port_c
-                    }
-                    if p > 0 {
-                        c1_score = connect_primary_retry(p, inout ack_u1)
-                        c2_score = connect_fuzz_retry(p)
+                        if p > 0 {
+                            c1_score = connect_primary_retry(p, inout ack_u1)
+                            c2_score = connect_fuzz_retry(p)
+                        }
                     }
                 }
             }

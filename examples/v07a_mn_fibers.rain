@@ -82,52 +82,53 @@ fn serve(conn: take TcpStream, progress: Cown(EchoState)) -> Unit with Net, Cloc
 fn exercise() -> Result(Int, Int) with Net, Clock {
     with lst = try tcp_listen(0) {
         let port = tcp_local_port(read lst)
-        let progress = cown_new(EchoState { arrived: 0, served: 0, finished: 0, released: false })
-        var launched = 0
-        var failure = false
-        scope {
-            for index in 0 .. CONNECTIONS {
-                match connect_local(port) {
-                    ok(client) => {
-                        defer tcp_close_stream(take client)
-                        match tcp_accept(read lst) {
-                            ok(conn) => {
-                                spawn [take conn, progress] {
-                                    serve(take conn, progress)
+        with cown progress = (EchoState { arrived: 0, served: 0, finished: 0, released: false }) {
+            var launched = 0
+            var failure = false
+            scope {
+                for index in 0 .. CONNECTIONS {
+                    match connect_local(port) {
+                        ok(client) => {
+                            defer tcp_close_stream(take client)
+                            match tcp_accept(read lst) {
+                                ok(conn) => {
+                                    spawn [take conn, progress] {
+                                        serve(take conn, progress)
+                                    }
+                                    launched +%= 1
+                                    failure = unwrap_or(client_echo(read client), 0) != 1
                                 }
-                                launched +%= 1
-                                failure = unwrap_or(client_echo(read client), 0) != 1
-                            }
-                            err(_) => {
-                                failure = true
+                                err(_) => {
+                                    failure = true
+                                }
                             }
                         }
+                        err(_) => {
+                            failure = true
+                        }
                     }
-                    err(_) => {
-                        failure = true
+                    if failure {
+                        break
                     }
                 }
-                if failure {
-                    break
+                let expected = launched
+                when (read progress) {
+                    if progress.arrived < expected {
+                        retry
+                    }
+                }
+                when (inout progress) {
+                    progress.released = true
                 }
             }
-            let expected = launched
-            when (read progress) {
-                if progress.arrived < expected {
-                    retry
-                }
+            let totals = when (read progress) {
+                yield progress
             }
-            when (inout progress) {
-                progress.released = true
+            if failure or launched != CONNECTIONS or totals.finished != launched or totals.served != launched {
+                return err(1)
             }
+            return ok(totals.finished)
         }
-        let totals = when (read progress) {
-            yield progress
-        }
-        if failure or launched != CONNECTIONS or totals.finished != launched or totals.served != launched {
-            return err(1)
-        }
-        return ok(totals.finished)
     } close tcp_close_listener(take lst)
 }
 

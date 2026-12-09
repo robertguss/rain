@@ -787,35 +787,36 @@ fn fixture_edge() -> Result(Summary, Int) with Net, Ffi, Clock, Signal, Stdio {
     with ctx = try Tls.tls_server_ctx("", "") {
         with cown stats = empty_stats() {
             with cown latency = try list_new(Int, 16) {
-                let done = cown_new(false)
-                let backend = try tcp_listen(0)
-                let backend_port = tcp_local_port(read backend)
-                let cfg = Config { host: "127.0.0.1", port: backend_port, token: "rain-test-token-012345", limit: 1, window: 86400000 }
-                match tcp_listen(0) {
-                    err(code) => {
-                        tcp_close_listener(take backend)
-                        return err(code)
-                    }
-                    ok(listener) => {
-                        let port = tcp_local_port(read listener)
-                        var clients_ok = false
-                        scope {
-                            spawn [take backend, done] {
-                                fixture_upstream(take backend, done)
-                            }
-                            spawn [port, stats, done, var clients_ok] {
-                                clients_ok = fixture_clients(port, stats)
-                                when (inout done) {
-                                    done = true
+                with cown done = false {
+                    let backend = try tcp_listen(0)
+                    let backend_port = tcp_local_port(read backend)
+                    let cfg = Config { host: "127.0.0.1", port: backend_port, token: "rain-test-token-012345", limit: 1, window: 86400000 }
+                    match tcp_listen(0) {
+                        err(code) => {
+                            tcp_close_listener(take backend)
+                            return err(code)
+                        }
+                        ok(listener) => {
+                            let port = tcp_local_port(read listener)
+                            var clients_ok = false
+                            scope {
+                                spawn [take backend, done] {
+                                    fixture_upstream(take backend, done)
                                 }
-                                signal_mock_raise(15)
+                                spawn [port, stats, done, var clients_ok] {
+                                    clients_ok = fixture_clients(port, stats)
+                                    when (inout done) {
+                                        done = true
+                                    }
+                                    signal_mock_raise(15)
+                                }
+                                try serve_secure(take listener, read ctx, read cfg, stats, latency)
                             }
-                            try serve_secure(take listener, read ctx, read cfg, stats, latency)
+                            if not clients_ok {
+                                return err(95)
+                            }
+                            return summarize(stats, latency)
                         }
-                        if not clients_ok {
-                            return err(95)
-                        }
-                        return summarize(stats, latency)
                     }
                 }
             } close list_free(take latency)

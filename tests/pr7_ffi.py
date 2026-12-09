@@ -193,6 +193,79 @@ def check_hardening(root, env):
     assert ok.returncode == 0, ok
 
 
+def check_fp_state_guard(root, env):
+    fp_dir = root / "fp_guard"
+    fp_dir.mkdir()
+    shim = fp_dir / "fp_corrupt.c"
+    shim.write_text(
+        "#include <fenv.h>\n"
+        "#include <stdint.h>\n"
+        "int64_t rain_test_fp_id(int64_t x) { return x; }\n"
+        "int64_t rain_test_fp_corrupt(int64_t x) {\n"
+        "    (void)fesetround(FE_TOWARDZERO);\n"
+        "#if defined(__x86_64__)\n"
+        "    uint32_t mxcsr = 0u;\n"
+        "    __asm__ volatile(\"stmxcsr %0\" : \"=m\"(mxcsr));\n"
+        "    mxcsr |= 0x8000u | 0x6000u;\n"
+        "    __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(mxcsr));\n"
+        "#elif defined(__aarch64__)\n"
+        "    uint64_t fpcr = 0ull;\n"
+        "    __asm__ volatile(\"mrs %0, fpcr\" : \"=r\"(fpcr));\n"
+        "    fpcr |= (1ull << 24) | (3ull << 22);\n"
+        "    __asm__ volatile(\"msr fpcr, %0\" : : \"r\"(fpcr));\n"
+        "#endif\n"
+        "    return x;\n"
+        "}\n"
+    )
+    manifest = fp_dir / "rain.ffi.json"
+    manifest_write(manifest, {
+        "libraries": [{
+            "name": "fpcorrupt",
+            "source": "fp_corrupt.c",
+            "sha256": hashlib.sha256(shim.read_bytes()).hexdigest(),
+            "symbols": ["rain_test_fp_id", "rain_test_fp_corrupt"],
+        }]
+    })
+    app = fp_dir / "fp_app.rain"
+    app.write_text(
+        "module FpGuard\n"
+        "import std.Math\n"
+        "extern fn rain_test_fp_id(x: Int) -> Int with Ffi\n"
+        "extern fn rain_test_fp_corrupt(x: Int) -> Int with Ffi\n"
+        "fn main() -> Int {\n"
+        "    handle Ffi with AuditedFfi {\n"
+        "        let k1 = rain_test_fp_id(1)\n"
+        "        let three1 = int_to_float(k1 +% 2)\n"
+        "        let b_div = float_to_bits(int_to_float(k1) / three1)\n"
+        "        let b_div5 = float_to_bits(int_to_float(k1 +% 4) / three1)\n"
+        "        let s1 = float_from_bits(k1)\n"
+        "        let b_sub = float_to_bits(s1 + s1)\n"
+        "        let b_exp = float_to_bits(Math.exp(int_to_float(k1)))\n"
+        "        print_int(b_div)\n"
+        "        print_int(b_div5)\n"
+        "        print_int(b_sub)\n"
+        "        print_int(b_exp)\n"
+        "        let k2 = rain_test_fp_corrupt(1)\n"
+        "        let three2 = int_to_float(k2 +% 2)\n"
+        "        let a_div = float_to_bits(int_to_float(k2) / three2)\n"
+        "        let a_div5 = float_to_bits(int_to_float(k2 +% 4) / three2)\n"
+        "        let s2 = float_from_bits(k2)\n"
+        "        let a_sub = float_to_bits(s2 + s2)\n"
+        "        let a_exp = float_to_bits(Math.exp(int_to_float(k2)))\n"
+        "        if b_div != a_div or a_div != 4599676419421066581 { return 1 }\n"
+        "        if b_div5 != a_div5 or a_div5 != 4610184818551597739 { return 2 }\n"
+        "        if b_sub != 2 or a_sub != 2 { return 3 }\n"
+        "        if b_exp != a_exp { return 4 }\n"
+        "        return 0\n"
+        "    }\n"
+        "}\n"
+    )
+    san = cli(env, "run", "--sanitize", "--ffi", manifest, app)
+    assert san.returncode == 0 and len(san.stdout.strip().splitlines()) == 4, san
+    rel = cli(env, "run", "--release", "--ffi", manifest, app)
+    assert rel.returncode == 0 and rel.stdout == san.stdout, (san, rel)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="rain-v07-ffi-") as tmp:
         root = pathlib.Path(tmp)
@@ -253,6 +326,7 @@ def main():
         assert explicit.returncode == 0 and json.loads(explicit.stdout)["passed"] == 1, explicit
         check_pkg_cache(root, env, app, manifest, spec)
         check_hardening(root, env)
+        check_fp_state_guard(root, env)
     print("PASS v0.7 FFI manifest OpenSSL compile, linking, discovery, and validation")
 
 

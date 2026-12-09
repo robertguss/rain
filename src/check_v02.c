@@ -830,7 +830,7 @@ static void check_when_arm_bind(Checker *ck, WhenArm *arm, Env *env, Env *wenv,
         }
         if (strcmp(cb->type_ref->name, "Cown") != 0 || cb->type_ref->arg0 == NULL) {
             diag_add(ck->dl, "R602", arm->line, 1u, "variable in when is not a Cown(T)",
-                     "wrap shared state with 'with cown' or cown_new(...)");
+                     "wrap shared state with 'with cown name = init { ... }'");
             continue;
         }
         check_var_access_barriers(ck, cb, MODE_READ, arm->line, 1u);

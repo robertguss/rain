@@ -1076,8 +1076,7 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
             strcmp(c, "file_close") == 0 || strcmp(c, "udp_close") == 0 ||
             strcmp(c, "dir_close") == 0 || strcmp(c, "unix_close_listener") == 0 ||
             strcmp(c, "unix_close_stream") == 0 ||
-            strcmp(c, "cown_new") == 0 || strcmp(c, "unwrap_or") == 0 ||
-            strcmp(c, "unwrap_err_or") == 0) {
+            strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) {
             return MODE_TAKE;
         }
         return MODE_READ;
@@ -1773,6 +1772,10 @@ static TypeRef *check_expr_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                      "check exported 'pub fn' declarations in module '%s'",
                      e->u.call.callee_mod);
             diag_add(ck->dl, "R402", e->line, e->col, msg, hint);
+        } else if (strcmp(e->u.call.callee, "cown_new") == 0) {
+            diag_add(ck->dl, "R308", e->line, e->col,
+                     "cown_new was removed in Rain v0.8",
+                     "use scoped 'with cown name = init { ... }' instead");
         } else {
             snprintf(msg, sizeof(msg), "unknown function '%s'", e->u.call.callee);
             diag_add(ck->dl, "R308", e->line, e->col, msg, "declare fn or extern fn first");

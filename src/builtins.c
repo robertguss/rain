@@ -497,21 +497,6 @@ static TypeRef *check_arena_builtin(Checker *ck, Expr *e, Env *env,
 
 static TypeRef *check_cown_builtin(Checker *ck, Expr *e, Env *env,
                                    TypeRef *ret_ty, uint32_t effs) {
-    if (strcmp(e->u.call.callee, "cown_new") == 0) {
-        if (e->u.call.arg_count != 1u) {
-            diag_add(ck->dl, "R309", e->line, e->col, "cown_new expects 1 value argument",
-                     "pass value to move into Cown(T)");
-            return type_make(ck->arena, "Cown", &TY_INT, NULL);
-        }
-        TypeRef *vty = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_TAKE);
-        check_no_fn_escape(ck, vty, "cown payload", e->line, e->col);
-        if (type_is_linear(ck->prog, vty, 0u) || type_extract_region(ck->prog, vty, 0u) != NULL) {
-            diag_add(ck->dl, "R602", e->line, e->col,
-                     "cannot place linear or region-borrowed value inside Cown",
-                     "store an owned or value type without borrowed regions in Cown");
-        }
-        return type_make(ck->arena, "Cown", vty, NULL);
-    }
     if (e->u.call.arg_count != 1u) {
         diag_add(ck->dl, "R309", e->line, e->col, "cown op expects 1 Cown argument",
                  "pass a Cown(T)");
@@ -840,8 +825,7 @@ static bool check_builtin_dispatch(Checker *ck, Expr *e, Env *env, TypeRef *ret_
         *out_type = check_test_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
-    if (strcmp(c, "cown_new") == 0 || strcmp(c, "cown_id") == 0 ||
-        strcmp(c, "cown_read") == 0) {
+    if (strcmp(c, "cown_id") == 0 || strcmp(c, "cown_read") == 0) {
         *out_type = check_cown_builtin(ck, e, env, ret_ty, effs);
         return true;
     }

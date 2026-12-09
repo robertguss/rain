@@ -150,10 +150,25 @@ Backed by [`docs/research/12-v06-architecture-plan.md`](research/12-v06-architec
 
 ## Phase 11 — Rain v0.7 *(Complete)*
 
-The [architecture plan](research/14-v07-architecture-plan.md) records the design decisions. The [pressure-test report](research/15-v07-pressure-test.md) records measured results. [PR #6](https://github.com/robertguss/rain/pull/6) merged Ubuntu and macOS verification for v0.7.
+The [architecture plan](research/14-v07-architecture-plan.md) records the design decisions. The [pressure-test report](research/15-v07-pressure-test.md) records measured results. [PR #6](https://github.com/robertguss/rain/pull/6) merged at `ab0fd7c` with green Ubuntu x86-64 and macOS Apple Silicon verification for v0.7.
 
 - [x] Dynamic scoped spawn with linear capture transfer and guarded M:N fibers under `IoUring`, plus deterministic simulation, Lean theorem #32, and the fiber scheduler TLC model.
 - [x] Direct-call specialization for statically known callbacks, comparator-based search and sortedness checks, and Lean theorem #33.
 - [x] Lexical Signal capability, audited FFI system-library declarations, the OpenSSL 3 TLS 1.3 kit, and Lean theorem #34.
 - [x] URL, Base64, and structured logging modules, cross-file language-server navigation, and the edge proxy workload.
 - [x] Comparator sorting reached the 4–6 ms benchmark target with a 6 ms median for 200,000 elements.
+
+---
+
+## Phase 12 — Rain v0.8 *(In Progress)*
+
+Backed by the locked macro roadmap in [`docs/research/16-v08-architecture-plan.md`](research/16-v08-architecture-plan.md):
+
+- [x] **v0.8-0 (Phase 0 — Truth, Hygiene, Fast CI & FFI Determinism):**
+  - Automatic `MXCSR`/`x87cw` (x86-64), `FPCR` (AArch64), and `<fenv.h>` (fallback) save/restore guard around every `extern fn ... with Ffi` call (zero overhead on non-FFI calls), verified by a SHA-256-pinned C FFI rounding/FTZ corruption regression test.
+  - Hard removal of the vestigial leaking `cown_new` global 1,024-slot pool (`g_rain_cown_pool_*`), migrating all examples (including pure-Rain 8-thread scoped `boc_bank.rain`) and tests to scoped `with cown` and rejecting `cown_new(...)` with `R308` + targeted hint.
+  - Fast vs. Full CI verification tier split (`tests/run_all.py --tier fast|full`, defaulting to `full`), scaling only the 5 heavy VOPR soaks to 100-seed smokes on PRs with zero skipped safety/formal/sanitizer/TSan checks, plus nightly scheduled full soaks in `.github/workflows/ci.yml`.
+  - Documentation truth sync across `README.md`, `docs/REFERENCE.md`, `docs/ROADMAP.md`, and `docs/research/15-v07-pressure-test.md`.
+- [ ] **v0.8a (Phase 1):** Scalable work-stealing M:N fiber scheduler (`O(1)` FD watches + timer wheel), non-blocking DNS helper pool, and safe `inout ByteBuf` FFI output.
+- [ ] **v0.8b (Phase 2):** Typed `Free` error enums across `std/` & core I/O, arena-grown dynamic compiler tables + `1x -> 8x` scaling gate, and Lean-checked Wuffs/LUF proof certificates (`--emit-certs`).
+- [ ] **v0.8c (Phase 3):** Installable `rain` CLI & Homebrew tap distribution, lightweight `RepairSafety` diagnostic fix-hint harness, and blind v0.8 agent trial.

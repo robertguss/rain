@@ -13,10 +13,6 @@ pub fn transfer_one(src: inout Account, dst: inout Account, amt: Int) -> Result(
     return err(1)
 }
 
-pub fn make_account_cown(initial: Int) -> Cown(Account) {
-    return cown_new(Account { bal: initial })
-}
-
 pub fn cyclic_transfers(a: Cown(Account), b: Cown(Account), c: Cown(Account), amt: Int) -> Unit {
     if cown_id(a) == cown_id(b) or cown_id(b) == cown_id(c) or cown_id(c) == cown_id(a) {
         return ()
@@ -32,6 +28,12 @@ pub fn cyclic_transfers(a: Cown(Account), b: Cown(Account), c: Cown(Account), am
     }
 }
 
+fn run_worker(a: Cown(Account), b: Cown(Account), c: Cown(Account), iters: Int, amt: Int) -> Unit {
+    for i in 0 .. iters {
+        cyclic_transfers(a, b, c, amt)
+    }
+}
+
 pub fn print_totals(a: Cown(Account), b: Cown(Account), c: Cown(Account)) -> Unit {
     when (read a, read b, read c) {
         print_int(a.bal)
@@ -42,29 +44,43 @@ pub fn print_totals(a: Cown(Account), b: Cown(Account), c: Cown(Account)) -> Uni
 }
 
 fn main() -> Int {
-    let a = make_account_cown(1000)
-    let b = make_account_cown(1000)
-    let c = make_account_cown(1000)
-    var i = 0
-    while i < 5 {
-        cyclic_transfers(a, b, c, 50)
-        i = i + 1
+    with cown a = (Account { bal: 1000 }) {
+        with cown b = (Account { bal: 1000 }) {
+            with cown c = (Account { bal: 1000 }) {
+                scope {
+                    for idx in 0 .. 8 {
+                        if (idx & 1) == 0 {
+                            spawn [a, b, c] {
+                                run_worker(a, b, c, 4000, 10)
+                            }
+                        } else {
+                            spawn [a, b, c] {
+                                run_worker(c, b, a, 4000, 7)
+                            }
+                        }
+                    }
+                }
+                print_totals(a, b, c)
+            }
+        }
     }
-    print_totals(a, b, c)
     return 0
 }
 
 test "cyclic cown transfers conserve balance" {
-    let a = make_account_cown(1000)
-    let b = make_account_cown(1000)
-    let c = make_account_cown(1000)
-    cyclic_transfers(a, b, c, 75)
-    let total = when (read a, read b, read c) {
-        yield a.bal +% b.bal +% c.bal
+    with cown a = (Account { bal: 1000 }) {
+        with cown b = (Account { bal: 1000 }) {
+            with cown c = (Account { bal: 1000 }) {
+                cyclic_transfers(a, b, c, 75)
+                let total = when (read a, read b, read c) {
+                    yield a.bal +% b.bal +% c.bal
+                }
+                let bal_a = when (read a) {
+                    yield a.bal
+                }
+                expect_eq(total, 3000)
+                expect_eq(bal_a, 1000)
+            }
+        }
     }
-    let bal_a = when (read a) {
-        yield a.bal
-    }
-    expect_eq(total, 3000)
-    expect_eq(bal_a, 1000)
 }
