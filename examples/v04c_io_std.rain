@@ -78,29 +78,30 @@ fn send_4kb_client(port: Int) -> Result(Int, Int) with Net {
 }
 
 fn run_tcp_4kb_roundtrip() -> Result(Int, Int) with Net {
-    let port_c = cown_new(0)
     var rx_total = 0
     var echo_total = 0
-    scope {
-        spawn [port_c, var rx_total] {
-            rx_total = unwrap_or(serve_on_port(port_c), -1)
-            when (inout port_c) {
-                if port_c == 0 {
-                    port_c = -1
+    with cown port_c = 0 {
+        scope {
+            spawn [port_c, var rx_total] {
+                rx_total = unwrap_or(serve_on_port(port_c), -1)
+                when (inout port_c) {
+                    if port_c == 0 {
+                        port_c = -1
+                    }
                 }
             }
-        }
-        spawn [port_c, var echo_total] {
-            let p = when (read port_c) {
-                if port_c == 0 {
-                    retry
+            spawn [port_c, var echo_total] {
+                let p = when (read port_c) {
+                    if port_c == 0 {
+                        retry
+                    }
+                    yield port_c
                 }
-                yield port_c
-            }
-            if p > 0 {
-                echo_total = unwrap_or(send_4kb_client(p), -1)
-            } else {
-                echo_total = -1
+                if p > 0 {
+                    echo_total = unwrap_or(send_4kb_client(p), -1)
+                } else {
+                    echo_total = -1
+                }
             }
         }
     }

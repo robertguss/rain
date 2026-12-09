@@ -510,16 +510,6 @@ static bool emit_call_cown(Emitter *em, const Expr *e, const char *ct, const cha
     FILE *o = em->out;
     const char *c = e->u.call.callee;
     if (e->u.call.callee_mod[0] != '\0') { return false; }
-    if (strcmp(c, "cown_new") == 0) {
-        char a0[RAIN_IDENT_LEN_MAX];
-        char m[128];
-        emit_expr(em, e->u.call.args[0].expr, a0);
-        assert(e->resolved_type != NULL);
-        assert(e->resolved_type->arg0 != NULL);
-        c_mangle_name(e->resolved_type->arg0, m);
-        fprintf(o, "    %s %s = rain_cown_new_%s(%s);\n", ct, out_var, m, a0);
-        return true;
-    }
     if (strcmp(c, "cown_id") == 0) {
         char a0[RAIN_IDENT_LEN_MAX];
         emit_expr(em, e->u.call.args[0].expr, a0);

@@ -155,36 +155,37 @@ fn wait_for_shutdown() -> Result(Int, Int) with Process, Env, Signal {
 }
 
 fn exercise(client: take TcpStream, server: take TlsConn, trust: read TlsCtx, server_name: read Bytes) -> Result(Int, Int) with Net, Ffi, Process, Env, Signal {
-    let status = cown_new(Progress { served: 0, released: false, drained: 0 })
-    var response = 0
-    var signals = 0
-    scope {
-        spawn [take server, status] {
-            serve(take server, status)
-        }
-        match client_request(take client, read trust, read server_name) {
-            ok(got) => {
-                response = got
+    with cown status = (Progress { served: 0, released: false, drained: 0 }) {
+        var response = 0
+        var signals = 0
+        scope {
+            spawn [take server, status] {
+                serve(take server, status)
             }
-            err(code) => {
-                response = 0 -% code
+            match client_request(take client, read trust, read server_name) {
+                ok(got) => {
+                    response = got
+                }
+                err(code) => {
+                    response = 0 -% code
+                }
+            }
+            signals = unwrap_or(wait_for_shutdown(), 0)
+            when (inout status) {
+                status.released = true
             }
         }
-        signals = unwrap_or(wait_for_shutdown(), 0)
-        when (inout status) {
-            status.released = true
+        let final = when (read status) {
+            yield status
         }
+        if response < 0 {
+            return err(0 -% response)
+        }
+        if response != 1 or signals != 2 or final.served != 1 or final.drained != 1 {
+            return err(92)
+        }
+        return ok(signals)
     }
-    let final = when (read status) {
-        yield status
-    }
-    if response < 0 {
-        return err(0 -% response)
-    }
-    if response != 1 or signals != 2 or final.served != 1 or final.drained != 1 {
-        return err(92)
-    }
-    return ok(signals)
 }
 
 fn accept_server(lst: read TcpListener, context: read TlsCtx) -> Result(TlsConn, Int) with Net, Ffi {

@@ -519,26 +519,30 @@ fn run_workload() -> Result(ReplayResult, Int) with Net, Files {
         }
     }
     var result: Result(ReplayResult, Int) = err(1)
-    let udp_port_c = cown_new(0)
-    let tcp_port_c = cown_new(0)
     let pending = SenderState { ready: false, succeeded: false, code: 0 }
-    let udp_done = cown_new(pending)
-    let tcp_done = cown_new(pending)
-    scope {
-        spawn [udp_port_c, tcp_port_c, udp_done, tcp_done, log_path, var result] {
-            result = run_node_server(udp_port_c, tcp_port_c, udp_done, tcp_done, read log_path)
-            when (inout udp_port_c) {
-                udp_port_c = -1
+    with cown udp_port_c = 0 {
+        with cown tcp_port_c = 0 {
+            with cown udp_done = pending {
+                with cown tcp_done = pending {
+                    scope {
+                        spawn [udp_port_c, tcp_port_c, udp_done, tcp_done, log_path, var result] {
+                            result = run_node_server(udp_port_c, tcp_port_c, udp_done, tcp_done, read log_path)
+                            when (inout udp_port_c) {
+                                udp_port_c = -1
+                            }
+                            when (inout tcp_port_c) {
+                                tcp_port_c = -1
+                            }
+                        }
+                        spawn [udp_port_c, udp_done] {
+                            publish_status(udp_done, run_udp_sender(udp_port_c))
+                        }
+                        spawn [tcp_port_c, tcp_done] {
+                            publish_status(tcp_done, run_tcp_sender(tcp_port_c))
+                        }
+                    }
+                }
             }
-            when (inout tcp_port_c) {
-                tcp_port_c = -1
-            }
-        }
-        spawn [udp_port_c, udp_done] {
-            publish_status(udp_done, run_udp_sender(udp_port_c))
-        }
-        spawn [tcp_port_c, tcp_done] {
-            publish_status(tcp_done, run_tcp_sender(tcp_port_c))
         }
     }
     if not sim_is_active() and file_exists(read log_path) {

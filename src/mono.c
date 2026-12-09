@@ -1017,9 +1017,6 @@ static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) 
         TypeRef *r = type_make(ctx->arena, "static", NULL, NULL);
         return type_make(ctx->arena, "Result", type_make(ctx->arena, hn, atys[0]->arg0, r), t_int);
     }
-    if (strcmp(c, "cown_new") == 0 && e->u.call.arg_count == 1u && atys[0] != NULL) {
-        return type_make(ctx->arena, "Cown", atys[0], NULL);
-    }
     if (strcmp(c, "cown_read") == 0 && e->u.call.arg_count == 1u && atys[0] != NULL) {
         return atys[0]->arg0;
     }

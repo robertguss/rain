@@ -787,6 +787,36 @@ static void emit_math_runtime(FILE *o) {
     fprintf(o, "    if (v < 0 || v > 255) rain_trap(92LL); return (uint8_t)v;\n}\n");
 }
 
+static void emit_fp_state_runtime(FILE *o) {
+    assert(o != NULL);
+    fputs("#if defined(__x86_64__)\n"
+          "typedef struct { uint32_t mxcsr; uint16_t x87cw; } Rain_FpState;\n"
+          "static inline Rain_FpState rain_fp_save(void) {\n"
+          "    Rain_FpState s = {0};\n"
+          "    __asm__ volatile(\"stmxcsr %0\" : \"=m\"(s.mxcsr) : : \"memory\");\n"
+          "    __asm__ volatile(\"fnstcw %0\" : \"=m\"(s.x87cw) : : \"memory\");\n"
+          "    return s;\n}\n"
+          "static inline void rain_fp_restore(Rain_FpState s) {\n"
+          "    __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(s.mxcsr) : \"memory\");\n"
+          "    __asm__ volatile(\"fldcw %0\" : : \"m\"(s.x87cw) : \"memory\");\n"
+          "}\n"
+          "#elif defined(__aarch64__)\n"
+          "typedef struct { uint64_t fpcr; } Rain_FpState;\n"
+          "static inline Rain_FpState rain_fp_save(void) {\n"
+          "    Rain_FpState s = {0};\n"
+          "    __asm__ volatile(\"mrs %0, fpcr\" : \"=r\"(s.fpcr) : : \"memory\");\n"
+          "    return s;\n}\n"
+          "static inline void rain_fp_restore(Rain_FpState s) {\n"
+          "    __asm__ volatile(\"msr fpcr, %0\" : : \"r\"(s.fpcr) : \"memory\");\n"
+          "}\n"
+          "#else\n"
+          "typedef fenv_t Rain_FpState;\n"
+          "static inline Rain_FpState rain_fp_save(void) {\n"
+          "    Rain_FpState s; (void)fegetenv(&s); return s;\n}\n"
+          "static inline void rain_fp_restore(Rain_FpState s) { (void)fesetenv(&s); }\n"
+          "#endif\n", o);
+}
+
 static void emit_float_runtime(FILE *o) {
     fprintf(o, "\nstatic inline double rain_float_canon(double x) {\n");
     fprintf(o, "    if (isnan(x)) { uint64_t b = 0x7ff8000000000000ull; double d;\n");
@@ -830,36 +860,7 @@ static void emit_float_runtime(FILE *o) {
     fprintf(o, "    if (isnan(x)) { puts(\"NaN\"); return 0; }\n");
     fprintf(o, "    if (isinf(x)) { puts(signbit(x) ? \"-Inf\" : \"Inf\"); return 0; }\n");
     fprintf(o, "    printf(\"%%.17g\\n\", x == 0.0 ? 0.0 : x); return 0;\n}\n");
-}
-
-static void emit_fp_state_runtime(FILE *o) {
-    assert(o != NULL);
-    fputs("#if defined(__x86_64__)\n"
-          "typedef struct { uint32_t mxcsr; uint16_t x87cw; } Rain_FpState;\n"
-          "static inline Rain_FpState rain_fp_save(void) {\n"
-          "    Rain_FpState s = {0};\n"
-          "    __asm__ volatile(\"stmxcsr %0\" : \"=m\"(s.mxcsr) : : \"memory\");\n"
-          "    __asm__ volatile(\"fnstcw %0\" : \"=m\"(s.x87cw) : : \"memory\");\n"
-          "    return s;\n}\n"
-          "static inline void rain_fp_restore(Rain_FpState s) {\n"
-          "    __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(s.mxcsr) : \"memory\");\n"
-          "    __asm__ volatile(\"fldcw %0\" : : \"m\"(s.x87cw) : \"memory\");\n"
-          "}\n"
-          "#elif defined(__aarch64__)\n"
-          "typedef struct { uint64_t fpcr; } Rain_FpState;\n"
-          "static inline Rain_FpState rain_fp_save(void) {\n"
-          "    Rain_FpState s = {0};\n"
-          "    __asm__ volatile(\"mrs %0, fpcr\" : \"=r\"(s.fpcr) : : \"memory\");\n"
-          "    return s;\n}\n"
-          "static inline void rain_fp_restore(Rain_FpState s) {\n"
-          "    __asm__ volatile(\"msr fpcr, %0\" : : \"r\"(s.fpcr) : \"memory\");\n"
-          "}\n"
-          "#else\n"
-          "typedef fenv_t Rain_FpState;\n"
-          "static inline Rain_FpState rain_fp_save(void) {\n"
-          "    Rain_FpState s; (void)fegetenv(&s); return s;\n}\n"
-          "static inline void rain_fp_restore(Rain_FpState s) { (void)fesetenv(&s); }\n"
-          "#endif\n", o);
+    emit_fp_state_runtime(o);
 }
 
 static void emit_bytes_sso_core(FILE *o) {
@@ -1464,16 +1465,6 @@ static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
         char ct[128];
         c_type_name(tc->cown_types[i], ct);
         fprintf(o, "struct Rain_CownCell_%s { Rain_CownHeader hdr; %s val; };\n", tn, ct);
-        fprintf(o, "__attribute__((weak)) Rain_CownCell_%s g_rain_cown_pool_%s[1024];\n", tn, tn);
-        fprintf(o, "__attribute__((weak)) _Atomic uint32_t g_rain_cown_next_%s = 0u;\n", tn);
-        fprintf(o, "static inline Rain_Cown_%s rain_cown_new_%s(%s v) {\n", tn, tn, ct);
-        fprintf(o, "    uint32_t slot = atomic_fetch_add(&g_rain_cown_next_%s, 1u);\n", tn);
-        fprintf(o, "    if (slot >= 1024u) abort();\n");
-        fprintf(o, "    Rain_CownCell_%s *cell = &g_rain_cown_pool_%s[slot];\n", tn, tn);
-        fprintf(o, "    (void)pthread_mutex_init(&cell->hdr.mu, NULL);\n");
-        fprintf(o, "    atomic_init(&cell->hdr.version, 0ull);\n");
-        fprintf(o, "    cell->hdr.cid = atomic_fetch_add(&g_rain_cown_seq, 1ull);\n");
-        fprintf(o, "    cell->val = v; return cell;\n}\n");
         fprintf(o, "static inline %s rain_cown_read_%s(Rain_Cown_%s c) {\n", ct, tn, tn);
         fprintf(o, "    rain_sim_sched_yield(); rain_cown_lock_one(&c->hdr); %s v = c->val;\n", ct);
         fprintf(o, "    (void)pthread_mutex_unlock(&c->hdr.mu); return v;\n}\n");
@@ -2085,7 +2076,6 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     emit_all_user_and_result_types(o, prog, &tc);
     emit_math_runtime(o);
     emit_float_runtime(o);
-    emit_fp_state_runtime(o);
     emit_bytes_runtime(o);
     emit_all_drop_and_clone_ops(o, prog, &tc);
     emit_trait_prim_runtime(o);
