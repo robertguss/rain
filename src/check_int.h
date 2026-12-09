@@ -112,6 +112,7 @@ typedef struct {
     ClosureFrame closure_stack[RAIN_AST_DEPTH_MAX];
     uint32_t closure_depth;
     const FnTypeSig *expected_fn_sig;
+    TypeRef **infer_ret_slot;
     BlockSlice block_stack[RAIN_AST_DEPTH_MAX];
     uint32_t block_depth;
     const Stmt *cur_stmt;

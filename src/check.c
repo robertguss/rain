@@ -761,10 +761,12 @@ static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
                      "remove 'try' or apply it only to a Result(T, E) expression");
             return &TY_UNIT;
         }
-        if (strcmp(ret_ty->name, "Result") != 0 || ret_ty->arg1 == NULL) {
+        TypeRef *eff_ret = (ret_ty == NULL && ck->infer_ret_slot != NULL)
+                               ? *ck->infer_ret_slot : ret_ty;
+        if (eff_ret == NULL || strcmp(eff_ret->name, "Result") != 0 || eff_ret->arg1 == NULL) {
             diag_add(ck->dl, "R306", e->line, e->col, "'try' in function not returning Result",
                      "change return type to Result(T, E)");
-        } else if (!type_eq(it->arg1, ret_ty->arg1)) {
+        } else if (!type_eq(it->arg1, eff_ret->arg1)) {
             diag_add(ck->dl, "R306", e->line, e->col, "'try' error type mismatch",
                      "match function Result error type");
         }
@@ -779,19 +781,22 @@ static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
         check_unconsumed_from(ck, env, base_env, e->line, "try early error return");
         return it->arg0;
     }
-    if (strcmp(ret_ty->name, "Result") != 0 || ret_ty->arg0 == NULL || ret_ty->arg1 == NULL) {
+    TypeRef *eff_ret = (ret_ty == NULL && ck->infer_ret_slot != NULL)
+                           ? *ck->infer_ret_slot : ret_ty;
+    if (eff_ret == NULL || strcmp(eff_ret->name, "Result") != 0 ||
+        eff_ret->arg0 == NULL || eff_ret->arg1 == NULL) {
         diag_add(ck->dl, "R306", e->line, e->col, "ok/err in function not returning Result",
                  "change return type to Result(T, E)");
-        return ret_ty;
+        return eff_ret != NULL ? eff_ret : &TY_UNIT;
     }
-    TypeRef *expected = (e->kind == EX_OK) ? ret_ty->arg0 : ret_ty->arg1;
+    TypeRef *expected = (e->kind == EX_OK) ? eff_ret->arg0 : eff_ret->arg1;
     const char *got_reg = type_find_local_region(ck->prog, it, 0u);
     if (got_reg != NULL && !type_eq(it, expected)) {
         char msg[180];
         snprintf(msg, sizeof(msg), "region escape: value borrows local '%s'", got_reg + 1);
         diag_add(ck->dl, "R101", e->line, e->col, msg,
                  "tie return value to a declared region parameter [r]");
-        return ret_ty;
+        return eff_ret;
     }
     if (!type_assignable(it, expected)) {
         char msg[160];
@@ -799,7 +804,7 @@ static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
                  e->kind == EX_OK ? "ok" : "err", expected->name, it->name);
         diag_add(ck->dl, "R303", e->line, e->col, msg, "match declared Result payload type");
     }
-    return ret_ty;
+    return eff_ret;
 }
 
 static bool unify_struct_regions(Checker *ck, const StructDef *sd, const TypeRef *formal,
@@ -1087,7 +1092,8 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
             strcmp(c, "file_close") == 0 || strcmp(c, "udp_close") == 0 ||
             strcmp(c, "dir_close") == 0 || strcmp(c, "unix_close_listener") == 0 ||
             strcmp(c, "unix_close_stream") == 0 ||
-            strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) {
+            strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0 ||
+            strcmp(c, "map_err") == 0) {
             return MODE_TAKE;
         }
         return MODE_READ;
@@ -1099,7 +1105,7 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
         }
         if (strcmp(c, "list_push") == 0 || strcmp(c, "arena_push") == 0 ||
             strcmp(c, "pool_push") == 0 || strcmp(c, "unwrap_or") == 0 ||
-            strcmp(c, "unwrap_err_or") == 0) {
+            strcmp(c, "unwrap_err_or") == 0 || strcmp(c, "map_err") == 0) {
             return MODE_TAKE;
         }
         return MODE_READ;
@@ -2790,7 +2796,9 @@ static bool check_stmt_return(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, 
                  "cannot return directly out of when/spawn block",
                  "move early-return logic into a helper fn called inside block");
     }
-    TypeRef *t = check_expr(ck, st->u.ret_st.value, env, ret_ty, effs, MODE_TAKE);
+    TypeRef *exp_ret = (ret_ty == NULL && ck->infer_ret_slot != NULL)
+                           ? *ck->infer_ret_slot : ret_ty;
+    TypeRef *t = check_expr(ck, st->u.ret_st.value, env, exp_ret, effs, MODE_TAKE);
     check_no_fn_escape(ck, t, "return", st->line, st->col);
     const char *ret_reg = type_find_local_region(ck->prog, t, 0u);
     if (ret_reg != NULL) {
@@ -2799,9 +2807,12 @@ static bool check_stmt_return(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, 
                  ret_reg + 1);
         diag_add(ck->dl, "R101", st->line, st->col, msg,
                  "return owned value or tie to a declared region parameter [r]");
-    } else if (!type_assignable(t, ret_ty)) {
+    } else if (ret_ty == NULL && ck->infer_ret_slot != NULL && *ck->infer_ret_slot == NULL) {
+        check_callback_return(t, ck->dl, st->line, st->col);
+        *ck->infer_ret_slot = t;
+    } else if (exp_ret != NULL && !type_assignable(t, exp_ret)) {
         char msg[160];
-        snprintf(msg, sizeof(msg), "return mismatch: expected %s, got %s", ret_ty->name, t->name);
+        snprintf(msg, sizeof(msg), "return mismatch: expected %s, got %s", exp_ret->name, t->name);
         diag_add(ck->dl, "R303", st->line, st->col, msg, "match function return type");
     }
     uint32_t base_env = ck->closure_depth > 0u
@@ -3134,6 +3145,14 @@ static bool expr_has_flag(FlagScan *scan, const Expr *e, bool scope_only) {
     if (e->kind != EX_CALL) { return false; }
     if (!scope_only && (e->u.call.is_closure_call ||
         (e->u.call.callee_mod[0] == '\0' && scan_local(scan, e->u.call.callee)))) { return true; }
+    if (!scope_only && e->u.call.callee_mod[0] == '\0' &&
+        strcmp(e->u.call.callee, "map_err") == 0 && e->u.call.arg_count == 2u) {
+        const Expr *fe = e->u.call.args[1].expr;
+        if (fe->kind != EX_CLOSURE) {
+            const FnDef *ref = flag_reference(scan, fe);
+            if (ref == NULL || ref->uses_cown_sync) { return true; }
+        }
+    }
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         if (expr_has_flag(scan, e->u.call.args[i].expr, scope_only)) { return true; }
     }

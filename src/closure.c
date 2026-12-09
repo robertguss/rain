@@ -123,7 +123,9 @@ TypeRef *check_fn_ref_expr(Checker *ck, Expr *e, const FnDef *fn, uint32_t effs)
                  "add required 'with ...' or wrap call in 'handle'");
     }
     const FnTypeSig *esig = ck->expected_fn_sig;
-    if ((fn->effects & EFF_PANIC) != 0u && esig != NULL && (esig->effects & EFF_PANIC) == 0u) {
+    bool open_ret = (esig != NULL && esig->ret_type == NULL);
+    if ((fn->effects & EFF_PANIC) != 0u && esig != NULL &&
+        (open_ret ? (effs & EFF_PANIC) == 0u : (esig->effects & EFF_PANIC) == 0u)) {
         diag_add(ck->dl, "R501", e->line, e->col,
                  "panic-capable function cannot be passed to panic-free fn(...) parameter",
                  "make function panic-free or annotate parameter with 'with Panic'");
@@ -175,22 +177,23 @@ static TypeRef *resolve_closure_ret_and_effs(Checker *ck, Expr *e, const FnTypeS
                                              uint32_t effs, FnTypeSig *out_sig,
                                              uint32_t *out_body_effs) {
     ClosureData *cd = e->u.closure;
-    TypeRef *rt = &TY_UNIT;
+    bool open_ret = (esig != NULL && esig->ret_type == NULL);
+    TypeRef *rt = open_ret ? NULL : &TY_UNIT;
     if (cd->ret_annot != NULL) {
         check_decl_type_wf_in_fn(ck, cd->ret_annot, e->line);
         check_no_fn_escape(ck, cd->ret_annot, "closure return type", e->line, e->col);
         rt = cd->ret_annot;
-        if (esig != NULL && !type_assignable(rt, esig->ret_type)) {
+        if (esig != NULL && !open_ret && !type_assignable(rt, esig->ret_type)) {
             diag_add(ck->dl, "R303", e->line, e->col,
                      "closure return type annotation mismatches expected fn signature",
                      "match expected return type");
         }
-    } else if (esig != NULL) {
+    } else if (esig != NULL && !open_ret) {
         rt = esig->ret_type;
     }
     bool decl_panic = (cd->eff_annot & EFF_PANIC) != 0u;
     bool exp_panic = (esig != NULL) && ((esig->effects & EFF_PANIC) != 0u);
-    if (decl_panic && esig != NULL && !exp_panic) {
+    if (decl_panic && esig != NULL && (open_ret ? (effs & EFF_PANIC) == 0u : !exp_panic)) {
         diag_add(ck->dl, "R501", e->line, e->col,
                  "closure declares 'with Panic' but expected panic-free fn(...) parameter",
                  "remove 'with Panic' or annotate parameter with 'with Panic'");
@@ -202,12 +205,38 @@ static TypeRef *resolve_closure_ret_and_effs(Checker *ck, Expr *e, const FnTypeS
                  "add 'with ...' on enclosing function or wrap in 'handle'");
     }
     bool allow_panic = decl_panic || exp_panic;
-    out_sig->ret_type = rt;
+    out_sig->ret_type = rt != NULL ? rt : &TY_UNIT;
     out_sig->effects = allow_panic ? EFF_PANIC : 0u;
-    cd->resolved_ret = rt;
+    cd->resolved_ret = out_sig->ret_type;
     cd->used_effects = (effs & ~EFF_PANIC) | (allow_panic ? EFF_PANIC : 0u);
     *out_body_effs = cd->used_effects;
     return rt;
+}
+
+static bool run_closure_body(Checker *ck, ClosureData *cd, Env *cenv, TypeRef **rt,
+                             uint32_t body_effs, uint32_t cscope, uint32_t base_env) {
+    ClosureFrame *cf = &ck->closure_stack[ck->closure_depth++];
+    cf->data = cd;
+    cf->base_env = base_env;
+    cf->outer_when_depth = ck->when_depth;
+    cf->outer_spawn_depth = ck->spawn_depth;
+    cf->outer_isolate_depth = ck->isolate_depth;
+    YieldTarget saved_yt = ck->yield_target;
+    uint32_t pending = ck->pending_linear_temps;
+    bool mutated = ck->when_mutated;
+    TypeRef **saved_inf = ck->infer_ret_slot;
+    TypeRef *inf_ret = NULL;
+    ck->pending_linear_temps = 0u;
+    ck->yield_target = YIELD_NONE;
+    ck->infer_ret_slot = (*rt == NULL) ? &inf_ret : NULL;
+    bool ret = check_block(ck, cd->body, cd->body_count, cenv, *rt, body_effs, cscope + 1u);
+    ck->infer_ret_slot = saved_inf;
+    ck->yield_target = saved_yt;
+    ck->pending_linear_temps = pending;
+    ck->when_mutated = mutated;
+    ck->closure_depth -= 1u;
+    if (*rt == NULL) { *rt = (inf_ret != NULL) ? inf_ret : &TY_UNIT; }
+    return ret;
 }
 
 TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
@@ -222,7 +251,7 @@ TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
     ClosureData *cd = e->u.closure;
     cd->capture_count = 0u;
     if (!resolve_closure_params(ck, e, esig, sig)) {
-        sig->ret_type = esig != NULL ? esig->ret_type : &TY_UNIT;
+        sig->ret_type = (esig != NULL && esig->ret_type != NULL) ? esig->ret_type : &TY_UNIT;
         cd->resolved_ret = sig->ret_type;
         return ty;
     }
@@ -245,22 +274,9 @@ TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
         b.param_mode = pd->mode;
         env_push(ck, cenv, b, pd->line);
     }
-    ClosureFrame *cf = &ck->closure_stack[ck->closure_depth++];
-    cf->data = cd;
-    cf->base_env = env->count;
-    cf->outer_when_depth = ck->when_depth;
-    cf->outer_spawn_depth = ck->spawn_depth;
-    cf->outer_isolate_depth = ck->isolate_depth;
-    YieldTarget saved_yt = ck->yield_target;
-    uint32_t pending = ck->pending_linear_temps;
-    bool mutated = ck->when_mutated;
-    ck->pending_linear_temps = 0u;
-    ck->yield_target = YIELD_NONE;
-    bool ret = check_block(ck, cd->body, cd->body_count, cenv, rt, body_effs, cscope + 1u);
-    ck->yield_target = saved_yt;
-    ck->pending_linear_temps = pending;
-    ck->when_mutated = mutated;
-    ck->closure_depth -= 1u;
+    bool ret = run_closure_body(ck, cd, cenv, &rt, body_effs, cscope, env->count);
+    sig->ret_type = rt;
+    cd->resolved_ret = rt;
     if (!ret) {
         check_unconsumed_from(ck, cenv, env->count, e->line, "closure exit");
         if (!type_eq(rt, &TY_UNIT)) {

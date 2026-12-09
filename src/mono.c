@@ -37,6 +37,7 @@ typedef struct {
     uint32_t gen_fn_cap;
     uint32_t mono_count;
     TypeRef *yield_inferred;
+    TypeRef *ret_inferred;
     bool depth_overflow;
     bool changed;
 } MonoCtx;
@@ -972,8 +973,17 @@ static TypeRef *infer_sys_or_math_mono(MonoCtx *ctx, const char *c, TypeRef *t_i
         return type_make(ctx->arena, "Result", t_int, t_int);
     }
     if (strcmp(c, "file_rename") == 0 || strcmp(c, "file_remove") == 0 ||
-        strcmp(c, "tcp_set_timeout") == 0) {
+        strcmp(c, "tcp_set_timeout") == 0 || strcmp(c, "buf_push_byte") == 0 ||
+        strcmp(c, "buf_append_slice") == 0 || strcmp(c, "buf_append_bytes") == 0 ||
+        strcmp(c, "buf_append_int") == 0 || strcmp(c, "buf_append_float") == 0 ||
+        strcmp(c, "bytes_push_byte") == 0 || strcmp(c, "bytes_append") == 0 ||
+        strcmp(c, "bytes_append_int") == 0 || strcmp(c, "wire_append") == 0 ||
+        strcmp(c, "list_set") == 0 || strcmp(c, "arena_set") == 0 ||
+        strcmp(c, "pool_set") == 0) {
         return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
+    }
+    if (strcmp(c, "bytes_from_slice") == 0) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Bytes", NULL, NULL), t_int);
     }
     if (strcmp(c, "int_to_float") == 0 || strcmp(c, "float_from_bits") == 0 ||
         strcmp(c, "float_abs") == 0 || strcmp(c, "float_sqrt") == 0 ||
@@ -1321,12 +1331,38 @@ static TypeRef *rewrite_gen_call(MonoCtx *ctx, Expr *e, const FnDef *gf, MonoEnv
     return rt;
 }
 
+static TypeRef *rewrite_map_err_call(MonoCtx *ctx, Expr *e, MonoEnv *menv,
+                                     TypeRef *exp_ty, uint32_t d) {
+    TypeRef *rt = rewrite_expr(ctx, e->u.call.args[0].expr, menv, NULL, d + 1u);
+    TypeRef *fhint = NULL;
+    if (rt != NULL && strcmp(rt->name, "Result") == 0 && rt->arg1 != NULL) {
+        fhint = type_make(ctx->arena, "@fn", NULL, NULL);
+        FnTypeSig *fs = (FnTypeSig *)arena_alloc(ctx->arena, sizeof(FnTypeSig));
+        memset(fs, 0, sizeof(*fs));
+        fs->param_count = 1u;
+        fs->param_modes[0] = MODE_TAKE;
+        fs->param_types[0] = rt->arg1;
+        fs->ret_type = (exp_ty != NULL && strcmp(exp_ty->name, "Result") == 0)
+                           ? exp_ty->arg1 : NULL;
+        fhint->fn_sig = fs;
+    }
+    TypeRef *ft = rewrite_expr(ctx, e->u.call.args[1].expr, menv, fhint, d + 1u);
+    if (rt != NULL && strcmp(rt->name, "Result") == 0 && rt->arg0 != NULL &&
+        type_is_fn(ft) && ft->fn_sig->ret_type != NULL) {
+        return type_make(ctx->arena, "Result", rt->arg0, ft->fn_sig->ret_type);
+    }
+    return exp_ty;
+}
+
 static TypeRef *rewrite_call_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
                                   TypeRef *exp_ty, uint32_t d) {
     assert(ctx != NULL);
     assert(e != NULL);
     const char *mod = e->u.call.callee_mod;
     const char *name = e->u.call.callee;
+    if (mod[0] == '\0' && strcmp(name, "map_err") == 0 && e->u.call.arg_count == 2u) {
+        return rewrite_map_err_call(ctx, e, menv, exp_ty, d);
+    }
     TypeRef *local = mod[0] == '\0' ? menv_find(menv, name) : NULL;
     if (type_is_fn(local)) {
         const FnTypeSig *sig = local->fn_sig;
@@ -1533,11 +1569,19 @@ static TypeRef *rewrite_closure_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     if (cd->ret_annot != NULL) { rewrite_type(ctx, cd->ret_annot, e->line, 0u); }
     TypeRef *rt = cd->ret_annot != NULL ? cd->ret_annot
                                         : (esig != NULL ? esig->ret_type : NULL);
+    bool open_ret = (cd->ret_annot == NULL && esig != NULL && esig->ret_type == NULL);
     check_callback_return(rt, ctx->dl, e->line, e->col);
     sig->ret_type = rt != NULL ? rt : type_make(ctx->arena, "Unit", NULL, NULL);
     sig->effects = (cd->eff_annot & EFF_PANIC) | (esig != NULL ? (esig->effects & EFF_PANIC) : 0u);
     ty->fn_sig = sig;
+    TypeRef *saved_ri = ctx->ret_inferred;
+    ctx->ret_inferred = NULL;
     rewrite_block(ctx, cd->body, cd->body_count, menv, rt, d + 1u);
+    if (open_ret && ctx->ret_inferred != NULL) {
+        sig->ret_type = ctx->ret_inferred;
+        check_callback_return(sig->ret_type, ctx->dl, e->line, e->col);
+    }
+    ctx->ret_inferred = saved_ri;
     menv->count = saved;
     return ty;
 }
@@ -1805,7 +1849,8 @@ static void rewrite_block(MonoCtx *ctx, Stmt **stmts, uint32_t count, MonoEnv *m
         } else if (st->kind == ST_DISCARD) {
             (void)rewrite_expr(ctx, st->u.discard_st.value, menv, NULL, depth + 1u);
         } else if (st->kind == ST_RETURN) {
-            (void)rewrite_expr(ctx, st->u.ret_st.value, menv, fn_ret, depth + 1u);
+            TypeRef *rt = rewrite_expr(ctx, st->u.ret_st.value, menv, fn_ret, depth + 1u);
+            if (ctx->ret_inferred == NULL && rt != NULL) { ctx->ret_inferred = rt; }
         } else if (st->kind == ST_YIELD) {
             TypeRef *yt = rewrite_expr(ctx, st->u.yield_st.value, menv, fn_ret, depth + 1u);
             if (ctx->yield_inferred == NULL && yt != NULL) { ctx->yield_inferred = yt; }

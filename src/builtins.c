@@ -50,7 +50,7 @@ static TypeRef *check_test_builtin(Checker *ck, Expr *e, Env *env,
                  "bind linear resources to 'with ... close' or 'defer' first");
     }
     check_unconsumed_from(ck, env, 0u, e->line, "expect early failure");
-    bool valid_ret = (strcmp(ret_ty->name, "Result") == 0) &&
+    bool valid_ret = (ret_ty != NULL) && (strcmp(ret_ty->name, "Result") == 0) &&
                      (ret_ty->arg1 != NULL) && type_eq(ret_ty->arg1, &TY_INT);
     if (!valid_ret) {
         diag_add(ck->dl, "R306", e->line, e->col,
@@ -82,6 +82,85 @@ static TypeRef *check_test_builtin(Checker *ck, Expr *e, Env *env,
                  "compare two Int expressions");
     }
     return &TY_UNIT;
+}
+
+static void check_map_err_callback_rules(Checker *ck, const Expr *e, Env *env,
+                                         const TypeRef *rt, const TypeRef *ft, uint32_t effs) {
+    const Expr *a1 = e->u.call.args[1].expr;
+    const FnTypeSig *sig = ft->fn_sig;
+    check_no_fn_escape(ck, sig->ret_type, "map_err return type", e->line, e->col);
+    check_callback_return(sig->ret_type, ck->dl, e->line, e->col);
+    if ((sig->effects & EFF_PANIC) != 0u) {
+        if ((effs & EFF_PANIC) == 0u) {
+            diag_add(ck->dl, "R501", e->line, e->col,
+                     "map_err callback requires unhandled 'Panic' effect",
+                     "add 'with Panic' or pass a panic-free callback");
+        }
+        check_unmanaged_linear_for_panic(ck, env, e->line);
+    }
+    if (ck->when_depth > 0u && a1->kind != EX_CLOSURE) {
+        bool bad = true;
+        if (a1->kind == EX_FN_REF) {
+            const FnDef *ref = find_fn_def(ck->prog, a1->u.fn_ref.mod_name, a1->u.fn_ref.fn_name);
+            bad = (ref == NULL || ref->uses_cown_sync);
+        }
+        if (bad) {
+            diag_add(ck->dl, "R606", e->line, e->col,
+                     "cannot invoke opaque or blocking callback inside when via map_err",
+                     "use an inline non-blocking closure or call map_err outside when");
+        }
+    }
+    ParamDef params[2];
+    memset(params, 0, sizeof(params));
+    params[0].mode = MODE_TAKE;
+    params[0].type_ref = (TypeRef *)rt;
+    params[1].mode = MODE_TAKE;
+    params[1].type_ref = (TypeRef *)ft;
+    FnDef synth;
+    memset(&synth, 0, sizeof(synth));
+    snprintf(synth.name, sizeof(synth.name), "map_err");
+    synth.params = params;
+    synth.param_count = 2u;
+    synth.ret_type = sig->ret_type;
+    check_call_closure_loans(ck, env, e, &synth, NULL);
+}
+
+static TypeRef *check_map_err_builtin(Checker *ck, Expr *e, Env *env,
+                                      TypeRef *ret_ty, uint32_t effs) {
+    if (e->u.call.arg_count != 2u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "map_err expects 2 arguments",
+                 "call map_err(result, |e| { ... })");
+        return &TY_UNIT;
+    }
+    TypeRef *rt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_TAKE);
+    bool is_res = (strcmp(rt->name, "Result") == 0 && rt->arg0 != NULL && rt->arg1 != NULL);
+    if (!is_res) {
+        diag_add(ck->dl, "R303", e->line, e->col, "map_err first argument must be Result(T, E1)",
+                 "pass a Result value");
+    }
+    FnTypeSig esig;
+    memset(&esig, 0, sizeof(esig));
+    esig.param_count = 1u;
+    esig.param_modes[0] = MODE_TAKE;
+    esig.param_types[0] = is_res ? rt->arg1 : &TY_INT;
+    esig.ret_type = NULL;
+    const FnTypeSig *saved_exp = ck->expected_fn_sig;
+    uint32_t saved_pend = ck->pending_linear_temps;
+    if (type_is_linear(ck->prog, rt, 0u)) { ck->pending_linear_temps += 1u; }
+    ck->expected_fn_sig = is_res ? &esig : NULL;
+    TypeRef *ft = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_TAKE);
+    ck->expected_fn_sig = saved_exp;
+    ck->pending_linear_temps = saved_pend;
+    if (!is_res) { return rt; }
+    if (!type_is_fn(ft) || ft->fn_sig->param_count != 1u ||
+        ft->fn_sig->param_modes[0] != MODE_TAKE || !type_eq(ft->fn_sig->param_types[0], rt->arg1)) {
+        diag_add(ck->dl, "R303", e->u.call.args[1].line, 1u,
+                 "map_err second argument must be fn(E1) -> E2",
+                 "pass a closure |e| { return ... } taking the Result error type");
+        return rt;
+    }
+    check_map_err_callback_rules(ck, e, env, rt, ft, effs);
+    return type_make(ck->arena, "Result", rt->arg0, ft->fn_sig->ret_type);
 }
 
 static TypeRef *check_result_builtin(Checker *ck, Expr *e, Env *env,
@@ -831,6 +910,10 @@ static bool check_builtin_dispatch(Checker *ck, Expr *e, Env *env, TypeRef *ret_
     }
     if (check_cap_builtins(ck, e, env, ret_ty, effs, out_type) ||
         check_sys_builtin_call(ck, e, env, ret_ty, effs, out_type)) {
+        return true;
+    }
+    if (strcmp(c, "map_err") == 0) {
+        *out_type = check_map_err_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
     if (strcmp(c, "is_ok") == 0 || strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) {

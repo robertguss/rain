@@ -456,6 +456,42 @@ static void transfer_operand(Emitter *em, uint32_t guard, const TypeRef *ty, cha
     }
 }
 
+static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN_LREF_BUF]);
+
+static void emit_call_map_err(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+    FILE *o = em->out;
+    const Expr *a0e = e->u.call.args[0].expr;
+    const Expr *a1e = e->u.call.args[1].expr;
+    char a0[RAIN_IDENT_LEN_MAX];
+    char fvar[RAIN_IDENT_LEN_MAX] = "";
+    bool direct_clos = (a1e->kind == EX_CLOSURE);
+    bool direct_fn = (a1e->kind == EX_FN_REF);
+    if (!direct_clos && !direct_fn) {
+        uint32_t guard = stage_operand(em, a0e, true, a0);
+        emit_expr(em, a1e, fvar);
+        transfer_operand(em, guard, a0e->resolved_type, a0);
+    } else {
+        emit_expr(em, a0e, a0);
+    }
+    fprintf(o, "    %s %s = {0};\n", ct, out_var);
+    fprintf(o, "    if (%s.is_ok) {\n", a0);
+    fprintf(o, "        %s.is_ok = true;\n        %s.ok = %s.ok;\n", out_var, out_var, a0);
+    fprintf(o, "    } else {\n        %s.is_ok = false;\n", out_var);
+    if (direct_clos) {
+        char cenv[RAIN_LREF_BUF];
+        emit_capture_frame(em, a1e->u.closure, cenv);
+        fprintf(o, "        %s.err = rain_clos_%u(%s, %s.err);\n",
+                out_var, a1e->u.closure->emit_id, cenv, a0);
+    } else if (direct_fn) {
+        char sym[160];
+        c_fn_symbol(em->prog, a1e->u.fn_ref.mod_name, a1e->u.fn_ref.fn_name, sym);
+        fprintf(o, "        %s.err = %s(%s.err);\n", out_var, sym, a0);
+    } else {
+        fprintf(o, "        %s.err = (%s).fn((%s).ctx, %s.err);\n", out_var, fvar, fvar, a0);
+    }
+    fprintf(o, "    }\n");
+}
+
 static void emit_call_unwrap_or(Emitter *em, const Expr *e, const char *ct,
                                 const char *out_var, bool is_ok_u) {
     FILE *o = em->out;
@@ -533,6 +569,10 @@ static bool emit_call_expect_or_result(Emitter *em, const Expr *e, const char *c
         char a0[RAIN_LREF_BUF];
         emit_var_or_addr(em, e->u.call.args[0].expr, a0);
         fprintf(o, "    bool %s = ((%s)->is_ok);\n", out_var, a0);
+        return true;
+    }
+    if (strcmp(c, "map_err") == 0) {
+        emit_call_map_err(em, e, ct, out_var);
         return true;
     }
     if (strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) {
