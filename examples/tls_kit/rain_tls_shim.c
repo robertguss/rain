@@ -26,7 +26,6 @@ enum {
     TLS_WANT_OUTPUT = -2,
     TLS_FAILURE = -3,
     TLS_HANDSHAKE = 0,
-    TLS_READ = 1,
     TLS_WRITE = 2,
     TLS_SHUTDOWN = 3
 };
@@ -37,9 +36,6 @@ enum {
 typedef struct {
     SSL *ssl;
     BIO *wire;
-    uint8_t received[TLS_PLAIN_MAX];
-    size_t next;
-    size_t received_count;
 } TlsNative;
 
 typedef struct {
@@ -335,18 +331,6 @@ static int64_t status(SSL *ssl, int out) {
     return TLS_FAILURE;
 }
 
-static int64_t receive(TlsNative *conn, int64_t maximum) {
-    if (maximum <= 0 || maximum > TLS_PLAIN_MAX || conn->next != conn->received_count) {
-        return TLS_FAILURE;
-    }
-    size_t n = 0;
-    int out = SSL_read_ex(conn->ssl, conn->received, (size_t)maximum, &n);
-    if (out != 1) { return status(conn->ssl, out); }
-    conn->next = 0;
-    conn->received_count = n;
-    return (int64_t)n;
-}
-
 static int64_t transmit(SSL *ssl, const uint8_t *data, uint32_t size) {
     if (size == 0 || size > TLS_PLAIN_MAX) { return TLS_FAILURE; }
     size_t n = 0;
@@ -355,7 +339,7 @@ static int64_t transmit(SSL *ssl, const uint8_t *data, uint32_t size) {
 }
 
 int64_t rain_tls_native_step(int64_t handle, int64_t op,
-                             const uint8_t *data, uint32_t size, int64_t maximum) {
+                             const uint8_t *data, uint32_t size) {
     TlsNative *conn = lookup_conn(handle);
     if (!conn) { return TLS_FAILURE; }
     ERR_clear_error();
@@ -364,7 +348,6 @@ int64_t rain_tls_native_step(int64_t handle, int64_t op,
         int out = SSL_do_handshake(ssl);
         return out == 1 ? 1 : status(ssl, out);
     }
-    if (op == TLS_READ) { return receive(conn, maximum); }
     if (op == TLS_WRITE) { return transmit(ssl, data, size); }
     if (op == TLS_SHUTDOWN) {
         int out = SSL_shutdown(ssl);
@@ -382,27 +365,39 @@ bool rain_tls_native_feed(int64_t handle, const uint8_t *data, uint32_t size) {
     return ok;
 }
 
-static size_t pop_plain(TlsNative *conn, uint8_t *data, size_t capacity) {
-    size_t n = conn->received_count - conn->next;
-    if (n > capacity) { n = capacity; }
-    memcpy(data, conn->received + conn->next, n);
-    conn->next += n;
-    return n;
-}
-
-int64_t rain_tls_native_pop(int64_t handle, bool plaintext) {
+int64_t rain_tls_native_read_plain(int64_t handle, int64_t maximum,
+                                   uint8_t *dst, uint32_t cap, uint32_t *out_len) {
+    *out_len = 0u;
     TlsNative *conn = lookup_conn(handle);
-    if (!conn) { return TLS_FAILURE; }
-    uint8_t data[7];
-    size_t n = 0;
-    if (plaintext) {
-        n = pop_plain(conn, data, sizeof(data));
-    } else if (BIO_ctrl_pending(conn->wire) > 0 &&
-               BIO_read_ex(conn->wire, data, sizeof(data), &n) != 1) {
-        ERR_clear_error();
+    if (!conn || maximum <= 0 || maximum > TLS_PLAIN_MAX || !dst || cap == 0u) {
         return TLS_FAILURE;
     }
-    uint64_t packed = (uint64_t)n << 56u;
-    for (size_t i = 0; i < n; i++) { packed |= (uint64_t)data[i] << (8u * i); }
-    return (int64_t)packed;
+    size_t want = (size_t)maximum;
+    if (want > (size_t)cap) { want = (size_t)cap; }
+    ERR_clear_error();
+    size_t n = 0;
+    int out = SSL_read_ex(conn->ssl, dst, want, &n);
+    if (out != 1) { return status(conn->ssl, out); }
+    *out_len = (uint32_t)n;
+    return (int64_t)n;
+}
+
+int64_t rain_tls_native_drain_wire(int64_t handle,
+                                   uint8_t *dst, uint32_t cap, uint32_t *out_len) {
+    *out_len = 0u;
+    TlsNative *conn = lookup_conn(handle);
+    if (!conn) { return TLS_FAILURE; }
+    if (cap == 0u || !dst) { return 0; }
+    size_t total = 0;
+    while (total < (size_t)cap && BIO_ctrl_pending(conn->wire) > 0) {
+        size_t n = 0;
+        if (BIO_read_ex(conn->wire, dst + total, (size_t)cap - total, &n) != 1) {
+            ERR_clear_error();
+            return TLS_FAILURE;
+        }
+        if (n == 0) { break; }
+        total += n;
+    }
+    *out_len = (uint32_t)total;
+    return (int64_t)total;
 }
