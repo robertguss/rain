@@ -186,7 +186,8 @@ static bool walk_fn_type(const Program *prog, const TypeRef *ty, uint32_t depth,
 
 bool type_has_fn(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
-    if (ty == NULL || type_is_fn(ty)) { return ty != NULL; }
+    if (ty == NULL) { return false; }
+    if (depth >= RAIN_AST_DEPTH_MAX || type_is_fn(ty)) { return true; }
     if (ty->arg0 == NULL && (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Float64") == 0 || strcmp(ty->name, "Unit") == 0 ||
         strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "ByteBuf") == 0)) {
