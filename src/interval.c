@@ -1541,8 +1541,12 @@ static void check_binary_arith_diag(IChecker *ic, Expr *e, TokKind op, bool safe
         const char *sym = (op == TK_PLUS) ? "+" : (op == TK_MINUS) ? "-" : "*";
         char msg[180];
         snprintf(msg, sizeof(msg), "arithmetic '%s' cannot be proved overflow-free", sym);
-        diag_add(ic->dl, "R503", e->line, e->col, msg,
-                 "bound operands, use +%, -%, *%, *_checked, or add 'with Panic'");
+        bool has_field = (e->u.binary.lhs->kind == EX_FIELD || e->u.binary.rhs->kind == EX_FIELD);
+        const char *hint = has_field
+            ? "bind struct field to a local 'let' before guarding, use +%, -%, *%, "
+              "*_checked, or add 'with Panic'"
+            : "bound operands, use +%, -%, *%, *_checked, or add 'with Panic'";
+        diag_add(ic->dl, "R503", e->line, e->col, msg, hint);
     } else if (!safe && e->u.binary.has_unmanaged_linear) {
         diag_add(ic->dl, "R201", e->line, e->col,
                  "unmanaged linear resource could leak on overflow trap",

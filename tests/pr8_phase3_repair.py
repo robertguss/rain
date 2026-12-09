@@ -162,6 +162,20 @@ CASES: List[RepairCase] = [
         ),
     ),
     RepairCase(
+        name="R305_unknown_struct_field",
+        code="R305",
+        broken=(
+            "module T\n"
+            "import std.Http\n"
+            "fn target_len[r](req: read HttpReqView(r)) -> Int {\n"
+            "    return slice_len(req.path)\n"
+            "}\n"
+        ),
+        hint_tokens=["available fields on 'HttpReqView'", "target", "headers_block"],
+        msg_tokens=["HttpReqView", "path"],
+        repair=lambda src, _hint: src.replace("req.path", "req.target"),
+    ),
+    RepairCase(
         name="R306_try_err_mismatch",
         code="R306",
         broken=(
@@ -195,6 +209,22 @@ CASES: List[RepairCase] = [
         repair=lambda src, _hint: src.replace("Math.E", "E"),
     ),
     RepairCase(
+        name="R309_arg_count_mismatch",
+        code="R309",
+        broken=(
+            "module T\n"
+            "fn pair_sum(a: Int, b: Int) -> Int {\n"
+            "    return a +% b\n"
+            "}\n"
+            "fn main() -> Int {\n"
+            "    return pair_sum(1)\n"
+            "}\n"
+        ),
+        hint_tokens=["pass 2 argument(s) to 'pair_sum'"],
+        msg_tokens=["pair_sum", "expected 2, got 1"],
+        repair=lambda src, _hint: src.replace("pair_sum(1)", "pair_sum(1, 2)"),
+    ),
+    RepairCase(
         name="R501_missing_effect",
         code="R501",
         broken=(
@@ -222,6 +252,40 @@ CASES: List[RepairCase] = [
             "module T\n"
             "fn sum(a: Int, b: Int) -> Int {\n"
             "    if a >= 0 and a <= 1000 and b >= 0 and b <= 1000 {\n"
+            "        return a + b\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        ),
+    ),
+    RepairCase(
+        name="R503_struct_field_guard",
+        code="R503",
+        broken=(
+            "module T\n"
+            "value struct Stats {\n"
+            "    ok_count: Int,\n"
+            "    err_count: Int,\n"
+            "}\n"
+            "fn total(s: read Stats) -> Int {\n"
+            "    if s.ok_count >= 0 and s.ok_count <= 10 and s.err_count >= 0 and s.err_count <= 10 {\n"
+            "        return s.ok_count + s.err_count\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        ),
+        hint_tokens=["bind struct field to a local 'let'"],
+        msg_tokens=["overflow-free"],
+        repair=lambda _src, _hint: (
+            "module T\n"
+            "value struct Stats {\n"
+            "    ok_count: Int,\n"
+            "    err_count: Int,\n"
+            "}\n"
+            "fn total(s: read Stats) -> Int {\n"
+            "    let a = s.ok_count\n"
+            "    let b = s.err_count\n"
+            "    if a >= 0 and a <= 10 and b >= 0 and b <= 10 {\n"
             "        return a + b\n"
             "    }\n"
             "    return 0\n"

@@ -184,7 +184,7 @@ def handle_request(req: Dict[str, Any]) -> Dict[str, Any] | None:
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "rain-mcp", "version": "0.4.0"},
+                "serverInfo": {"name": "rain-mcp", "version": "0.8.0-dev"},
             },
         }
     if method == "ping":

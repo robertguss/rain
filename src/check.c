@@ -506,6 +506,24 @@ static TypeRef *check_expr_var(Checker *ck, Expr *e, Env *env, uint32_t effs,
     return bind->type_ref;
 }
 
+static void diag_unknown_field(Checker *ck, const StructDef *sd, const Expr *e) {
+    assert(ck != NULL);
+    assert(sd != NULL);
+    char msg[160];
+    char hint[240];
+    snprintf(msg, sizeof(msg), "struct '%s' has no field '%s'", sd->name, e->u.field.field_name);
+    int pos = snprintf(hint, sizeof(hint), "available fields on '%s': ", sd->name);
+    size_t used = (pos > 0 && (size_t)pos < sizeof(hint)) ? (size_t)pos : 0u;
+    for (uint32_t i = 0u; i < sd->field_count && used + 4u < sizeof(hint); i++) {
+        int n = snprintf(hint + used, sizeof(hint) - used, "%s%s",
+                         i > 0u ? ", " : "", sd->fields[i].name);
+        if (n < 0 || (size_t)n >= sizeof(hint) - used) { break; }
+        used += (size_t)n;
+    }
+    diag_add(ck->dl, "R305", e->line, e->col, msg,
+             sd->field_count > 0u ? hint : "check field name spelling");
+}
+
 static TypeRef *check_struct_field_access(Checker *ck, const Expr *e, const TypeRef *base_ty,
                                           bool is_wv, ParamMode expect_mode) {
     const StructDef *sd = find_struct_def(ck->prog, is_wv ? base_ty->arg0->name : base_ty->name);
@@ -549,9 +567,7 @@ static TypeRef *check_struct_field_access(Checker *ck, const Expr *e, const Type
         }
         return res;
     }
-    char msg[160];
-    snprintf(msg, sizeof(msg), "struct '%s' has no field '%s'", sd->name, e->u.field.field_name);
-    diag_add(ck->dl, "R305", e->line, e->col, msg, "check field name spelling");
+    diag_unknown_field(ck, sd, e);
     return &TY_UNIT;
 }
 
@@ -1735,6 +1751,17 @@ static void check_call_effects(Checker *ck, const Expr *e, const FnDef *fn, uint
     diag_add(ck->dl, "R501", e->line, e->col, msg, hint);
 }
 
+static void diag_arg_count(Checker *ck, const Expr *e, const FnDef *fn) {
+    assert(ck != NULL);
+    assert(fn != NULL);
+    char msg[200];
+    char hint[200];
+    snprintf(msg, sizeof(msg), "argument count mismatch calling '%s': expected %u, got %u",
+             fn->name, fn->param_count, e->u.call.arg_count);
+    snprintf(hint, sizeof(hint), "pass %u argument(s) to '%s'", fn->param_count, fn->name);
+    diag_add(ck->dl, "R309", e->line, e->col, msg, hint);
+}
+
 TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRef *ret_ty,
                          uint32_t effs, const VarBind *callee) {
     if (ck->when_depth > 0u && fn->uses_cown_sync) {
@@ -1756,8 +1783,7 @@ TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRe
     }
     check_call_effects(ck, e, fn, effs);
     if (e->u.call.arg_count != fn->param_count) {
-        diag_add(ck->dl, "R309", e->line, e->col, "argument count mismatch",
-                 "match callee parameter count");
+        diag_arg_count(ck, e, fn);
         return fn->ret_type;
     }
     char reads[RAIN_ARG_COUNT_MAX][128];
