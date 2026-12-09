@@ -2605,4 +2605,552 @@ theorem signal_self_pipe_wake_sound (capacity : Nat) (positive : capacity > 0)
   · rw [idle] at reader
     exact False.elim (Nat.lt_irrefl _ reader)
 
+def INT64_MIN : Int := -9223372036854775808
+
+def INT64_MAX : Int := 9223372036854775807
+
+def fitsI64 (x : Int) : Prop :=
+  INT64_MIN ≤ x ∧ x ≤ INT64_MAX
+
+def fitsI64Bool (x : Int) : Bool :=
+  decide (INT64_MIN ≤ x ∧ x ≤ INT64_MAX)
+
+inductive WuffsOp where
+  | add
+  | sub
+  | subRel
+  | subLuf
+  | mul
+  | neg
+  deriving DecidableEq
+
+structure LufEdge where
+  lhs : Nat
+  rhs : Nat
+  delta : Int
+  deriving DecidableEq
+
+def lufChainValid (src dst : Nat) : List LufEdge → Bool
+  | [] => src == dst
+  | e :: rest => (e.lhs == src) && lufChainValid e.rhs dst rest
+
+def lufChainSum : List LufEdge → Int
+  | [] => 0
+  | e :: rest => e.delta + lufChainSum rest
+
+def lufEdgesHold (env : Nat → Int) : List LufEdge → Prop
+  | [] => True
+  | e :: rest => env e.lhs - env e.rhs = e.delta ∧ lufEdgesHold env rest
+
+inductive IndexWitnessMode where
+  | interval
+  | relDirect
+  | lufRel
+  | transRel
+  deriving DecidableEq
+
+inductive SubsliceOrdMode where
+  | interval
+  | sameVar
+  | luf
+  | rel
+  | endIsLenDirect
+  | endIsLenLuf
+  | endIsLenTrans
+  deriving DecidableEq
+
+inductive SubsliceHiMode where
+  | interval
+  | endIsLen
+  | relDirect
+  | lufRel
+  | transRel
+  deriving DecidableEq
+
+inductive WuffsCert where
+  | arithSafe
+      (op : WuffsOp)
+      (aLo aHi bLo bHi : Int)
+      (lhsVar rhsVar : Nat)
+      (lufEdges : List LufEdge)
+  | widthFits
+      (vLo vHi wLo wHi : Int)
+  | indexBounds
+      (iLo iHi lenLo : Int)
+      (mode : IndexWitnessMode)
+      (idxVar anchorVar : Nat)
+      (exprOff relOff transGap : Int)
+      (lufEdges : List LufEdge)
+  | subsliceBounds
+      (sLo sHi eLo eHi lenLo needLen : Int)
+      (ordMode : SubsliceOrdMode)
+      (hiMode : SubsliceHiMode)
+      (sVar eVar ordAnchorVar hiAnchorVar : Nat)
+      (sOff eOff ordRelOff hiRelOff : Int)
+      (ordLufEdges hiLufEdges : List LufEdge)
+  deriving DecidableEq
+
+def checkArith (op : WuffsOp) (aLo aHi bLo bHi : Int)
+    (lhsVar rhsVar : Nat) (edges : List LufEdge) : Bool :=
+  match op with
+  | .add =>
+      decide (aLo ≤ aHi ∧ bLo ≤ bHi) &&
+      fitsI64Bool (aLo + bLo) && fitsI64Bool (aHi + bHi)
+  | .sub =>
+      decide (aLo ≤ aHi ∧ bLo ≤ bHi) &&
+      fitsI64Bool (aLo - bHi) && fitsI64Bool (aHi - bLo)
+  | .subRel =>
+      decide (aLo ≤ aHi ∧ bLo ≤ bHi ∧ aHi - bLo ≤ INT64_MAX)
+  | .subLuf =>
+      lufChainValid lhsVar rhsVar edges &&
+      fitsI64Bool (lufChainSum edges)
+  | .mul =>
+      decide (aLo ≤ aHi ∧ bLo ≤ bHi) &&
+      fitsI64Bool (aLo * bLo) && fitsI64Bool (aLo * bHi) &&
+      fitsI64Bool (aHi * bLo) && fitsI64Bool (aHi * bHi)
+  | .neg =>
+      decide (aLo ≤ aHi) &&
+      fitsI64Bool (-aHi) && fitsI64Bool (-aLo)
+
+def checkWidth (vLo vHi wLo wHi : Int) : Bool :=
+  decide (vLo ≤ vHi ∧ wLo ≤ vLo ∧ vHi ≤ wHi)
+
+def checkIndex (iLo iHi lenLo : Int) (mode : IndexWitnessMode)
+    (idxVar anchorVar : Nat) (exprOff relOff transGap : Int)
+    (edges : List LufEdge) : Bool :=
+  decide (0 ≤ iLo ∧ iLo ≤ iHi) &&
+  match mode with
+  | .interval => decide (iHi < lenLo)
+  | .relDirect => decide (exprOff < relOff)
+  | .lufRel =>
+      lufChainValid idxVar anchorVar edges &&
+      decide (lufChainSum edges + exprOff < relOff)
+  | .transRel => decide (exprOff < transGap + relOff)
+
+def checkSubsliceOrd (sHi eLo needLen : Int) (ordMode : SubsliceOrdMode)
+    (sVar eVar ordAnchorVar : Nat) (sOff eOff ordRelOff : Int)
+    (ordEdges : List LufEdge) : Bool :=
+  match ordMode with
+  | .interval => decide (needLen ≤ eLo - sHi)
+  | .sameVar => decide (sVar = eVar ∧ needLen ≤ eOff - sOff)
+  | .luf =>
+      lufChainValid eVar sVar ordEdges &&
+      decide (needLen ≤ lufChainSum ordEdges + eOff - sOff)
+  | .rel => decide (sOff = 0 ∧ eOff = 0 ∧ needLen ≤ 0)
+  | .endIsLenDirect => decide (sOff ≤ ordRelOff ∧ needLen ≤ 0)
+  | .endIsLenLuf =>
+      lufChainValid sVar ordAnchorVar ordEdges &&
+      decide (lufChainSum ordEdges + sOff ≤ ordRelOff ∧ needLen ≤ 0)
+  | .endIsLenTrans => decide (sOff ≤ 0 ∧ 0 ≤ ordRelOff ∧ needLen ≤ 0)
+
+def checkSubsliceHi (eHi lenLo : Int) (hiMode : SubsliceHiMode)
+    (eVar hiAnchorVar : Nat) (eOff hiRelOff : Int)
+    (hiEdges : List LufEdge) : Bool :=
+  match hiMode with
+  | .interval => decide (eHi ≤ lenLo)
+  | .endIsLen => true
+  | .relDirect => decide (eOff ≤ hiRelOff)
+  | .lufRel =>
+      lufChainValid eVar hiAnchorVar hiEdges &&
+      decide (lufChainSum hiEdges + eOff ≤ hiRelOff)
+  | .transRel => decide (eOff ≤ 0 ∧ 0 ≤ hiRelOff)
+
+def checkSubslice (sLo sHi eLo eHi lenLo needLen : Int)
+    (ordMode : SubsliceOrdMode) (hiMode : SubsliceHiMode)
+    (sVar eVar ordAnchorVar hiAnchorVar : Nat)
+    (sOff eOff ordRelOff hiRelOff : Int)
+    (ordEdges hiEdges : List LufEdge) : Bool :=
+  decide (0 ≤ sLo ∧ sLo ≤ sHi ∧ eLo ≤ eHi ∧ 0 ≤ needLen) &&
+  checkSubsliceOrd sHi eLo needLen ordMode sVar eVar ordAnchorVar
+    sOff eOff ordRelOff ordEdges &&
+  checkSubsliceHi eHi lenLo hiMode eVar hiAnchorVar eOff hiRelOff hiEdges
+
+def WuffsCert.check : WuffsCert → Bool
+  | .arithSafe op aLo aHi bLo bHi lhsVar rhsVar edges =>
+      checkArith op aLo aHi bLo bHi lhsVar rhsVar edges
+  | .widthFits vLo vHi wLo wHi =>
+      checkWidth vLo vHi wLo wHi
+  | .indexBounds iLo iHi lenLo mode idxVar anchorVar exprOff relOff transGap edges =>
+      checkIndex iLo iHi lenLo mode idxVar anchorVar exprOff relOff transGap edges
+  | .subsliceBounds sLo sHi eLo eHi lenLo needLen ordMode hiMode
+      sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff ordEdges hiEdges =>
+      checkSubslice sLo sHi eLo eHi lenLo needLen ordMode hiMode
+        sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff ordEdges hiEdges
+
+def arithPremise (op : WuffsOp) (aLo aHi bLo bHi a b : Int)
+    (env : Nat → Int) (lhsVar rhsVar : Nat) (edges : List LufEdge) : Prop :=
+  (aLo ≤ a ∧ a ≤ aHi) ∧ (bLo ≤ b ∧ b ≤ bHi) ∧
+    match op with
+    | .subRel => b ≤ a
+    | .subLuf => a = env lhsVar ∧ b = env rhsVar ∧ lufEdgesHold env edges
+    | _ => True
+
+def arithResult (op : WuffsOp) (a b : Int) : Int :=
+  match op with
+  | .add => a + b
+  | .sub => a - b
+  | .subRel => a - b
+  | .subLuf => a - b
+  | .mul => a * b
+  | .neg => -a
+
+def indexPremise (iLo iHi lenLo idx len : Int) (mode : IndexWitnessMode)
+    (env : Nat → Int) (idxVar anchorVar : Nat)
+    (exprOff relOff transGap : Int) (edges : List LufEdge) : Prop :=
+  (iLo ≤ idx ∧ idx ≤ iHi) ∧ lenLo ≤ len ∧
+    match mode with
+    | .interval => True
+    | .relDirect => idx = env idxVar + exprOff ∧ env idxVar + relOff ≤ len
+    | .lufRel =>
+        idx = env idxVar + exprOff ∧
+        lufEdgesHold env edges ∧
+        env anchorVar + relOff ≤ len
+    | .transRel =>
+        idx = env idxVar + exprOff ∧
+        env idxVar + transGap ≤ env anchorVar ∧
+        env anchorVar + relOff ≤ len
+
+def subsliceOrdPremise (s e len : Int) (ordMode : SubsliceOrdMode)
+    (env : Nat → Int) (sVar eVar ordAnchorVar : Nat)
+    (sOff eOff ordRelOff : Int) (ordEdges : List LufEdge) : Prop :=
+  match ordMode with
+  | .interval => True
+  | .sameVar => s = env sVar + sOff ∧ e = env eVar + eOff
+  | .luf =>
+      s = env sVar + sOff ∧ e = env eVar + eOff ∧ lufEdgesHold env ordEdges
+  | .rel =>
+      s = env sVar + sOff ∧ e = env eVar + eOff ∧ env sVar ≤ env eVar
+  | .endIsLenDirect =>
+      e = len ∧ s = env sVar + sOff ∧ env sVar + ordRelOff ≤ len
+  | .endIsLenLuf =>
+      e = len ∧ s = env sVar + sOff ∧ lufEdgesHold env ordEdges ∧
+      env ordAnchorVar + ordRelOff ≤ len
+  | .endIsLenTrans =>
+      e = len ∧ s = env sVar + sOff ∧ env sVar ≤ env ordAnchorVar ∧
+      env ordAnchorVar + ordRelOff ≤ len
+
+def subsliceHiPremise (e len : Int) (hiMode : SubsliceHiMode)
+    (env : Nat → Int) (eVar hiAnchorVar : Nat)
+    (eOff hiRelOff : Int) (hiEdges : List LufEdge) : Prop :=
+  match hiMode with
+  | .interval => True
+  | .endIsLen => e = len
+  | .relDirect => e = env eVar + eOff ∧ env eVar + hiRelOff ≤ len
+  | .lufRel =>
+      e = env eVar + eOff ∧ lufEdgesHold env hiEdges ∧
+      env hiAnchorVar + hiRelOff ≤ len
+  | .transRel =>
+      e = env eVar + eOff ∧ env eVar ≤ env hiAnchorVar ∧
+      env hiAnchorVar + hiRelOff ≤ len
+
+def subslicePremise (sLo sHi eLo eHi lenLo s e len : Int)
+    (ordMode : SubsliceOrdMode) (hiMode : SubsliceHiMode)
+    (env : Nat → Int) (sVar eVar ordAnchorVar hiAnchorVar : Nat)
+    (sOff eOff ordRelOff hiRelOff : Int)
+    (ordEdges hiEdges : List LufEdge) : Prop :=
+  (sLo ≤ s ∧ s ≤ sHi) ∧ (eLo ≤ e ∧ e ≤ eHi) ∧ lenLo ≤ len ∧
+  subsliceOrdPremise s e len ordMode env sVar eVar ordAnchorVar
+    sOff eOff ordRelOff ordEdges ∧
+  subsliceHiPremise e len hiMode env eVar hiAnchorVar eOff hiRelOff hiEdges
+
+private theorem fitsI64Bool_sound (x : Int) (h : fitsI64Bool x = true) : fitsI64 x := by
+  unfold fitsI64Bool at h
+  unfold fitsI64
+  exact of_decide_eq_true h
+
+private theorem luf_chain_telescope (env : Nat → Int) (src dst : Nat) (edges : List LufEdge)
+    (hvalid : lufChainValid src dst edges = true)
+    (hhold : lufEdgesHold env edges) :
+    env src - env dst = lufChainSum edges := by
+  induction edges generalizing src with
+  | nil =>
+    have heq : src = dst := Nat.eq_of_beq_eq_true hvalid
+    subst heq
+    exact Int.sub_self (env src)
+  | cons e rest ih =>
+    simp only [lufChainValid, Bool.and_eq_true] at hvalid
+    rcases hvalid with ⟨hlhs, hrest⟩
+    have heq : e.lhs = src := Nat.eq_of_beq_eq_true hlhs
+    rcases hhold with ⟨hedge, hrestHold⟩
+    have htail := ih e.rhs hrest hrestHold
+    simp only [lufChainSum]
+    rw [heq] at hedge
+    rw [← hedge, ← htail]
+    rw [Int.sub_eq_add_neg, Int.sub_eq_add_neg, Int.sub_eq_add_neg,
+        Int.add_assoc, ← Int.add_assoc (-env e.rhs), Int.add_left_neg, Int.zero_add]
+
+private theorem eq_add_of_sub_eq {a b d : Int} (h : a - b = d) : a = b + d := by
+  rw [← h, Int.add_comm, Int.sub_add_cancel]
+
+private theorem sub_add_sub_add (x y p q : Int) :
+    (x + p) - (y + q) = (x - y) + p - q := by
+  rw [Int.sub_eq_add_neg, Int.sub_eq_add_neg, Int.sub_eq_add_neg, Int.neg_add,
+      Int.add_assoc, Int.add_assoc, Int.add_comm p (-y + -q), Int.add_assoc,
+      Int.add_comm (-q) p, ← Int.add_assoc (-y), ← Int.add_assoc,
+      ← Int.add_assoc x (-y) p, Int.add_assoc (x + -y) p (-q)]
+
+private theorem int_sub_le_sub {a b c d : Int} (h1 : a ≤ b) (h2 : c ≤ d) :
+    a - d ≤ b - c := by
+  rw [Int.sub_eq_add_neg, Int.sub_eq_add_neg]
+  exact Int.add_le_add h1 (Int.neg_le_neg h2)
+
+private theorem mul_in_range_left (x yLo yHi y lo hi : Int)
+    (hy : yLo ≤ y ∧ y ≤ yHi)
+    (h1 : lo ≤ x * yLo ∧ x * yLo ≤ hi)
+    (h2 : lo ≤ x * yHi ∧ x * yHi ≤ hi) :
+    lo ≤ x * y ∧ x * y ≤ hi := by
+  if hx : 0 ≤ x then
+    have hlo : x * yLo ≤ x * y := Int.mul_le_mul_of_nonneg_left hy.1 hx
+    have hhi : x * y ≤ x * yHi := Int.mul_le_mul_of_nonneg_left hy.2 hx
+    exact ⟨Int.le_trans h1.1 hlo, Int.le_trans hhi h2.2⟩
+  else
+    have hnx : x ≤ 0 := Int.le_of_lt (Int.lt_of_not_ge hx)
+    have hlo : x * yHi ≤ x * y := Int.mul_le_mul_of_nonpos_left hnx hy.2
+    have hhi : x * y ≤ x * yLo := Int.mul_le_mul_of_nonpos_left hnx hy.1
+    exact ⟨Int.le_trans h2.1 hlo, Int.le_trans hhi h1.2⟩
+
+private theorem mul_in_range_right (xLo xHi x y lo hi : Int)
+    (hx : xLo ≤ x ∧ x ≤ xHi)
+    (h1 : lo ≤ xLo * y ∧ xLo * y ≤ hi)
+    (h2 : lo ≤ xHi * y ∧ xHi * y ≤ hi) :
+    lo ≤ x * y ∧ x * y ≤ hi := by
+  have h1' : lo ≤ y * xLo ∧ y * xLo ≤ hi := by
+    rw [Int.mul_comm y xLo]
+    exact h1
+  have h2' : lo ≤ y * xHi ∧ y * xHi ≤ hi := by
+    rw [Int.mul_comm y xHi]
+    exact h2
+  have h := mul_in_range_left y xLo xHi x lo hi hx h1' h2'
+  rw [Int.mul_comm y x] at h
+  exact h
+
+theorem wuffs_cert_arith_sound (op : WuffsOp) (aLo aHi bLo bHi a b : Int)
+    (env : Nat → Int) (lhsVar rhsVar : Nat) (edges : List LufEdge)
+    (hcheck : WuffsCert.check (.arithSafe op aLo aHi bLo bHi lhsVar rhsVar edges) = true)
+    (hprem : arithPremise op aLo aHi bLo bHi a b env lhsVar rhsVar edges) :
+    fitsI64 (arithResult op a b) := by
+  rcases hprem with ⟨ha, hb, hside⟩
+  cases op with
+  | add =>
+    simp only [WuffsCert.check, checkArith, Bool.and_eq_true, decide_eq_true_eq] at hcheck
+    rcases hcheck with ⟨⟨_, hlo⟩, hhi⟩
+    have h1 := fitsI64Bool_sound _ hlo
+    have h2 := fitsI64Bool_sound _ hhi
+    simp only [arithResult, fitsI64]
+    exact ⟨Int.le_trans h1.1 (Int.add_le_add ha.1 hb.1),
+           Int.le_trans (Int.add_le_add ha.2 hb.2) h2.2⟩
+  | sub =>
+    simp only [WuffsCert.check, checkArith, Bool.and_eq_true, decide_eq_true_eq] at hcheck
+    rcases hcheck with ⟨⟨_, hlo⟩, hhi⟩
+    have h1 := fitsI64Bool_sound _ hlo
+    have h2 := fitsI64Bool_sound _ hhi
+    simp only [arithResult, fitsI64]
+    exact ⟨Int.le_trans h1.1 (int_sub_le_sub ha.1 hb.2),
+           Int.le_trans (int_sub_le_sub ha.2 hb.1) h2.2⟩
+  | subRel =>
+    simp only [WuffsCert.check, checkArith, decide_eq_true_eq] at hcheck
+    rcases hcheck with ⟨_, _, htop⟩
+    dsimp only at hside
+    have hmin0 : INT64_MIN ≤ 0 := by decide
+    have hnonneg : 0 ≤ a - b := Int.sub_nonneg.mpr hside
+    simp only [arithResult, fitsI64]
+    exact ⟨Int.le_trans hmin0 hnonneg,
+           Int.le_trans (int_sub_le_sub ha.2 hb.1) htop⟩
+  | subLuf =>
+    simp only [WuffsCert.check, checkArith, Bool.and_eq_true] at hcheck
+    rcases hcheck with ⟨hvalid, hfits⟩
+    rcases hside with ⟨rfl, rfl, hhold⟩
+    have htel := luf_chain_telescope env lhsVar rhsVar edges hvalid hhold
+    have hf := fitsI64Bool_sound _ hfits
+    simp only [arithResult]
+    rw [htel]
+    exact hf
+  | mul =>
+    simp only [WuffsCert.check, checkArith, Bool.and_eq_true, decide_eq_true_eq] at hcheck
+    rcases hcheck with ⟨⟨⟨⟨_, hll⟩, hlh⟩, hhl⟩, hhh⟩
+    have c1 := fitsI64Bool_sound _ hll
+    have c2 := fitsI64Bool_sound _ hlh
+    have c3 := fitsI64Bool_sound _ hhl
+    have c4 := fitsI64Bool_sound _ hhh
+    have hblo := mul_in_range_right aLo aHi a bLo INT64_MIN INT64_MAX ha c1 c3
+    have hbhi := mul_in_range_right aLo aHi a bHi INT64_MIN INT64_MAX ha c2 c4
+    simp only [arithResult, fitsI64]
+    exact mul_in_range_left a bLo bHi b INT64_MIN INT64_MAX hb hblo hbhi
+  | neg =>
+    simp only [WuffsCert.check, checkArith, Bool.and_eq_true, decide_eq_true_eq] at hcheck
+    rcases hcheck with ⟨⟨_, hlo⟩, hhi⟩
+    have h1 := fitsI64Bool_sound _ hlo
+    have h2 := fitsI64Bool_sound _ hhi
+    simp only [arithResult, fitsI64]
+    exact ⟨Int.le_trans h1.1 (Int.neg_le_neg ha.2),
+           Int.le_trans (Int.neg_le_neg ha.1) h2.2⟩
+
+theorem wuffs_cert_width_and_index_sound
+    (vLo vHi wLo wHi v : Int)
+    (iLo iHi lenLo idx len : Int)
+    (mode : IndexWitnessMode) (env : Nat → Int)
+    (idxVar anchorVar : Nat) (exprOff relOff transGap : Int)
+    (edges : List LufEdge) :
+    (WuffsCert.check (.widthFits vLo vHi wLo wHi) = true →
+      vLo ≤ v → v ≤ vHi → wLo ≤ v ∧ v ≤ wHi) ∧
+    (WuffsCert.check
+        (.indexBounds iLo iHi lenLo mode idxVar anchorVar exprOff relOff transGap edges) = true →
+      indexPremise iLo iHi lenLo idx len mode env idxVar anchorVar
+        exprOff relOff transGap edges →
+      0 ≤ idx ∧ idx < len) := by
+  constructor
+  · intro hcheck hlo hhi
+    simp only [WuffsCert.check, checkWidth, decide_eq_true_eq] at hcheck
+    exact ⟨Int.le_trans hcheck.2.1 hlo, Int.le_trans hhi hcheck.2.2⟩
+  · intro hcheck hprem
+    rcases hprem with ⟨hi, hlen, hside⟩
+    simp only [WuffsCert.check, checkIndex, Bool.and_eq_true, decide_eq_true_eq] at hcheck
+    rcases hcheck with ⟨⟨hzero, _⟩, hmode⟩
+    refine ⟨Int.le_trans hzero hi.1, ?_⟩
+    cases mode with
+    | interval =>
+      simp only [decide_eq_true_eq] at hmode
+      exact Int.lt_of_lt_of_le (Int.lt_of_le_of_lt hi.2 hmode) hlen
+    | relDirect =>
+      simp only [decide_eq_true_eq] at hmode
+      rcases hside with ⟨hidx, hbound⟩
+      rw [hidx]
+      exact Int.lt_of_lt_of_le (Int.add_lt_add_left hmode (env idxVar)) hbound
+    | lufRel =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hmode
+      rcases hmode with ⟨hvalid, hlt⟩
+      rcases hside with ⟨hidx, hhold, hbound⟩
+      have htel := luf_chain_telescope env idxVar anchorVar edges hvalid hhold
+      have hvar := eq_add_of_sub_eq htel
+      rw [hidx, hvar, Int.add_assoc]
+      exact Int.lt_of_lt_of_le (Int.add_lt_add_left hlt (env anchorVar)) hbound
+    | transRel =>
+      simp only [decide_eq_true_eq] at hmode
+      rcases hside with ⟨hidx, hstep, hbound⟩
+      rw [hidx]
+      have h1 : env idxVar + exprOff < env idxVar + (transGap + relOff) :=
+        Int.add_lt_add_left hmode (env idxVar)
+      rw [← Int.add_assoc] at h1
+      have h2 : (env idxVar + transGap) + relOff ≤ env anchorVar + relOff :=
+        Int.add_le_add_right hstep relOff
+      exact Int.lt_of_lt_of_le (Int.lt_of_lt_of_le h1 h2) hbound
+
+theorem wuffs_cert_subslice_luf_sound
+    (sLo sHi eLo eHi lenLo needLen s e len : Int)
+    (ordMode : SubsliceOrdMode) (hiMode : SubsliceHiMode)
+    (env : Nat → Int) (sVar eVar ordAnchorVar hiAnchorVar : Nat)
+    (sOff eOff ordRelOff hiRelOff : Int)
+    (ordEdges hiEdges : List LufEdge)
+    (hcheck : WuffsCert.check
+      (.subsliceBounds sLo sHi eLo eHi lenLo needLen ordMode hiMode
+        sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff
+        ordEdges hiEdges) = true)
+    (hprem : subslicePremise sLo sHi eLo eHi lenLo s e len ordMode hiMode
+      env sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff
+      ordEdges hiEdges) :
+    0 ≤ s ∧ s ≤ e ∧ e ≤ len ∧ needLen ≤ e - s := by
+  rcases hprem with ⟨hs, he, hlen, hordPrem, hhiPrem⟩
+  simp only [WuffsCert.check, checkSubslice, Bool.and_eq_true, decide_eq_true_eq] at hcheck
+  rcases hcheck with ⟨⟨⟨hzero, _, _, hneed⟩, hordChk⟩, hhiChk⟩
+  have hneedSat : needLen ≤ e - s := by
+    cases ordMode with
+    | interval =>
+      simp only [checkSubsliceOrd, decide_eq_true_eq] at hordChk
+      exact Int.le_trans hordChk (int_sub_le_sub he.1 hs.2)
+    | sameVar =>
+      simp only [checkSubsliceOrd, decide_eq_true_eq] at hordChk
+      rcases hordChk with ⟨heq, hdiff⟩
+      dsimp only [subsliceOrdPremise] at hordPrem
+      rcases hordPrem with ⟨hsEq, heEq⟩
+      subst heq
+      rw [hsEq, heEq, sub_add_sub_add, Int.sub_self, Int.zero_add]
+      exact hdiff
+    | luf =>
+      simp only [checkSubsliceOrd, Bool.and_eq_true, decide_eq_true_eq] at hordChk
+      rcases hordChk with ⟨hvalid, hdiff⟩
+      dsimp only [subsliceOrdPremise] at hordPrem
+      rcases hordPrem with ⟨hsEq, heEq, hhold⟩
+      have htel := luf_chain_telescope env eVar sVar ordEdges hvalid hhold
+      rw [hsEq, heEq, sub_add_sub_add, htel]
+      exact hdiff
+    | rel =>
+      simp only [checkSubsliceOrd, decide_eq_true_eq] at hordChk
+      rcases hordChk with ⟨hs0, he0, hneed0⟩
+      dsimp only [subsliceOrdPremise] at hordPrem
+      rcases hordPrem with ⟨hsEq, heEq, hle⟩
+      rw [hsEq, heEq, hs0, he0, Int.add_zero, Int.add_zero]
+      exact Int.le_trans hneed0 (Int.sub_nonneg.mpr hle)
+    | endIsLenDirect =>
+      simp only [checkSubsliceOrd, decide_eq_true_eq] at hordChk
+      rcases hordChk with ⟨hoff, hneed0⟩
+      dsimp only [subsliceOrdPremise] at hordPrem
+      rcases hordPrem with ⟨heLen, hsEq, hbound⟩
+      have hsLe : s ≤ e := by
+        rw [hsEq, heLen]
+        exact Int.le_trans (Int.add_le_add_left hoff (env sVar)) hbound
+      exact Int.le_trans hneed0 (Int.sub_nonneg.mpr hsLe)
+    | endIsLenLuf =>
+      simp only [checkSubsliceOrd, Bool.and_eq_true, decide_eq_true_eq] at hordChk
+      rcases hordChk with ⟨hvalid, hdiff, hneed0⟩
+      dsimp only [subsliceOrdPremise] at hordPrem
+      rcases hordPrem with ⟨heLen, hsEq, hhold, hbound⟩
+      have htel := luf_chain_telescope env sVar ordAnchorVar ordEdges hvalid hhold
+      have hvar := eq_add_of_sub_eq htel
+      have hsLe : s ≤ e := by
+        rw [hsEq, hvar, Int.add_assoc, heLen]
+        exact Int.le_trans (Int.add_le_add_left hdiff (env ordAnchorVar)) hbound
+      exact Int.le_trans hneed0 (Int.sub_nonneg.mpr hsLe)
+    | endIsLenTrans =>
+      simp only [checkSubsliceOrd, decide_eq_true_eq] at hordChk
+      rcases hordChk with ⟨hs0, hr0, hneed0⟩
+      dsimp only [subsliceOrdPremise] at hordPrem
+      rcases hordPrem with ⟨heLen, hsEq, hstep, hbound⟩
+      have h1 : env sVar + sOff ≤ env sVar + 0 := Int.add_le_add_left hs0 (env sVar)
+      rw [Int.add_zero] at h1
+      have h2 : env ordAnchorVar + 0 ≤ env ordAnchorVar + ordRelOff :=
+        Int.add_le_add_left hr0 (env ordAnchorVar)
+      rw [Int.add_zero] at h2
+      have hsLe : s ≤ e := by
+        rw [hsEq, heLen]
+        exact Int.le_trans h1 (Int.le_trans hstep (Int.le_trans h2 hbound))
+      exact Int.le_trans hneed0 (Int.sub_nonneg.mpr hsLe)
+  have hhiSat : e ≤ len := by
+    cases hiMode with
+    | interval =>
+      simp only [checkSubsliceHi, decide_eq_true_eq] at hhiChk
+      exact Int.le_trans (Int.le_trans he.2 hhiChk) hlen
+    | endIsLen =>
+      dsimp only [subsliceHiPremise] at hhiPrem
+      rw [hhiPrem]
+      exact Int.le_refl len
+    | relDirect =>
+      simp only [checkSubsliceHi, decide_eq_true_eq] at hhiChk
+      dsimp only [subsliceHiPremise] at hhiPrem
+      rcases hhiPrem with ⟨heEq, hbound⟩
+      rw [heEq]
+      exact Int.le_trans (Int.add_le_add_left hhiChk (env eVar)) hbound
+    | lufRel =>
+      simp only [checkSubsliceHi, Bool.and_eq_true, decide_eq_true_eq] at hhiChk
+      rcases hhiChk with ⟨hvalid, hboundChk⟩
+      dsimp only [subsliceHiPremise] at hhiPrem
+      rcases hhiPrem with ⟨heEq, hhold, hbound⟩
+      have htel := luf_chain_telescope env eVar hiAnchorVar hiEdges hvalid hhold
+      have hvar := eq_add_of_sub_eq htel
+      rw [heEq, hvar, Int.add_assoc]
+      exact Int.le_trans (Int.add_le_add_left hboundChk (env hiAnchorVar)) hbound
+    | transRel =>
+      simp only [checkSubsliceHi, decide_eq_true_eq] at hhiChk
+      rcases hhiChk with ⟨he0, hr0⟩
+      dsimp only [subsliceHiPremise] at hhiPrem
+      rcases hhiPrem with ⟨heEq, hstep, hbound⟩
+      have h1 : env eVar + eOff ≤ env eVar + 0 := Int.add_le_add_left he0 (env eVar)
+      rw [Int.add_zero] at h1
+      have h2 : env hiAnchorVar + 0 ≤ env hiAnchorVar + hiRelOff :=
+        Int.add_le_add_left hr0 (env hiAnchorVar)
+      rw [Int.add_zero] at h2
+      rw [heEq]
+      exact Int.le_trans h1 (Int.le_trans hstep (Int.le_trans h2 hbound))
+  have hsLeE : s ≤ e := Int.sub_nonneg.mp (Int.le_trans hneed hneedSat)
+  exact ⟨Int.le_trans hzero hs.1, hsLeE, hhiSat, hneedSat⟩
+
 end RainCore

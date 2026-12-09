@@ -33,7 +33,10 @@
     "RainCore.float_boundary_canon_equiv": "\u2200 (e : RainCore.FpExpr), e.NaNInvariant \u2192 e.evalRaw.canonNaN = e.evalPerOp.canonNaN \u2227 e.evalRaw.canon = e.evalPerOp.canon \u2227 e.evalRaw.orderKey = e.evalPerOp.orderKey \u2227 \u2200 (f : Bool \u2192 Bool), (RainCore.FpExpr.unary (fun x => { sign := f x.sign, exp := x.exp, mant := x.mant }) e).NaNInvariant",
     "RainCore.mn_fiber_scope_join_no_dangling_borrow": "\u2200 {frames owned : List Nat} {s : RainCore.FiberScopeState}, RainCore.FiberScopeReachable frames owned s \u2192 (\u2200 (f : RainCore.ScopedFiber), f \u2208 s.active \u2192 \u2200 (frame : Nat), frame \u2208 f.borrows \u2192 frame \u2208 s.outerFrames) \u2227 s.ownedDisjoint \u2227 (s.parent = RainCore.FiberScopePhase.joined \u2228 s.parent = RainCore.FiberScopePhase.exited \u2192 s.active = [] \u2227 \u2200 (id : Nat), id \u2208 s.started \u2192 id \u2208 s.completed) \u2227 \u2200 (t : RainCore.FiberScopeState), RainCore.FiberScopeStep s t \u2192 \u2200 (frame : Nat), frame \u2208 s.outerFrames \u2192 \u00acframe \u2208 t.outerFrames \u2192 \u2200 (id : Nat), id \u2208 s.started \u2192 id \u2208 s.completed",
     "RainCore.closure_specialization_preserves_semantics": "\u2200 {State Env Arg Value Err : Type} (bindings : Nat \u2192 RainCore.CallbackTarget) (envs : Nat \u2192 Env) (known : Nat \u2192 Option RainCore.CallbackTarget), (\u2200 (slot : Nat) (target : RainCore.CallbackTarget), known slot = some target \u2192 bindings slot = target) \u2192 \u2200 (evalArg : Nat \u2192 State \u2192 Except Err Arg \u00d7 State) (invoke : RainCore.CallbackTarget \u2192 Env \u2192 Arg \u2192 State \u2192 Except Err Value \u00d7 State) (budget : Nat) (sites : List RainCore.CallbackSite) (st : State), RainCore.invokeCallbacks bindings envs evalArg invoke (RainCore.specializeWithBudget known budget sites) st = RainCore.invokeCallbacks bindings envs evalArg invoke sites st",
-    "RainCore.signal_self_pipe_wake_sound": "\u2200 (capacity : Nat), capacity > 0 \u2192 \u2200 (s : RainCore.SignalPipeState), RainCore.SignalPipeReachable capacity s \u2192 s.wakeAccounted \u2227 (s.pending.any = true \u2192 s.writers = 0 \u2192 s.readers = 0 \u2192 0 < s.bytes)"
+    "RainCore.signal_self_pipe_wake_sound": "\u2200 (capacity : Nat), capacity > 0 \u2192 \u2200 (s : RainCore.SignalPipeState), RainCore.SignalPipeReachable capacity s \u2192 s.wakeAccounted \u2227 (s.pending.any = true \u2192 s.writers = 0 \u2192 s.readers = 0 \u2192 0 < s.bytes)",
+    "RainCore.wuffs_cert_arith_sound": "\u2200 (op : RainCore.WuffsOp) (aLo aHi bLo bHi a b : Int) (env : Nat \u2192 Int) (lhsVar rhsVar : Nat) (edges : List RainCore.LufEdge), (RainCore.WuffsCert.arithSafe op aLo aHi bLo bHi lhsVar rhsVar edges).check = true \u2192 RainCore.arithPremise op aLo aHi bLo bHi a b env lhsVar rhsVar edges \u2192 RainCore.fitsI64 (RainCore.arithResult op a b)",
+    "RainCore.wuffs_cert_width_and_index_sound": "\u2200 (vLo vHi wLo wHi v iLo iHi lenLo idx len : Int) (mode : RainCore.IndexWitnessMode) (env : Nat \u2192 Int) (idxVar anchorVar : Nat) (exprOff relOff transGap : Int) (edges : List RainCore.LufEdge), ((RainCore.WuffsCert.widthFits vLo vHi wLo wHi).check = true \u2192 vLo \u2264 v \u2192 v \u2264 vHi \u2192 wLo \u2264 v \u2227 v \u2264 wHi) \u2227 ((RainCore.WuffsCert.indexBounds iLo iHi lenLo mode idxVar anchorVar exprOff relOff transGap edges).check = true \u2192 RainCore.indexPremise iLo iHi lenLo idx len mode env idxVar anchorVar exprOff relOff transGap edges \u2192 0 \u2264 idx \u2227 idx < len)",
+    "RainCore.wuffs_cert_subslice_luf_sound": "\u2200 (sLo sHi eLo eHi lenLo needLen s e len : Int) (ordMode : RainCore.SubsliceOrdMode) (hiMode : RainCore.SubsliceHiMode) (env : Nat \u2192 Int) (sVar eVar ordAnchorVar hiAnchorVar : Nat) (sOff eOff ordRelOff hiRelOff : Int) (ordEdges hiEdges : List RainCore.LufEdge), (RainCore.WuffsCert.subsliceBounds sLo sHi eLo eHi lenLo needLen ordMode hiMode sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff ordEdges hiEdges).check = true \u2192 RainCore.subslicePremise sLo sHi eLo eHi lenLo s e len ordMode hiMode env sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff ordEdges hiEdges \u2192 0 \u2264 s \u2227 s \u2264 e \u2227 e \u2264 len \u2227 needLen \u2264 e - s"
   },
   "definitions": {
     "abbrev:Loc": "e2e7dc5a1fe7c0e1c13ef8cdedff438f607069f72af6a6c75bd8f8a836a5bebb",
@@ -196,6 +199,32 @@
     "structure:SignalPipeState": "f6f8e1e39a28d5f6652e4cc4cfc02d19b2392044aafc3c83972cea114a6a8c90",
     "inductive:SignalPipeStep": "dac3cc679af120d9afbe3f766ad47f6a3bc80875e4e895040c24d4333b1348e4",
     "inductive:SignalPipeReachable": "54e614be67cf4b62b8c7bcb80d5428f4539e078f8901f678ab97ea6ac4451aa8",
-    "def:SignalPipeState.wakeAccounted": "4c4cf88c86a59ccc16fa62211371a508538428fd730849d446198ca83e4d52e8"
+    "def:SignalPipeState.wakeAccounted": "4c4cf88c86a59ccc16fa62211371a508538428fd730849d446198ca83e4d52e8",
+    "def:INT64_MIN": "68fa42f4164a318d139b35ace4272b6ae450a3076c391ce72759b7c80d5a6eb4",
+    "def:INT64_MAX": "1d03a0f69e532c28560bc6af1c03790ac5ce419057c9843b17c75043e81d2a70",
+    "def:fitsI64": "cf45ddb39f0cd4710a7c6af8a23ccd4eaca17ae2c1680379ad3ce0dbd144ed28",
+    "def:fitsI64Bool": "b5a735ac4b8b87f932d33fe616f2625335f37efedb75119999bbe21be3c07ede",
+    "inductive:WuffsOp": "6d8e3189c16d674bc6ad1bcce725bad4970712f838e59bc87295ed50ec7468f7",
+    "structure:LufEdge": "1c5466fff0665c7ea392e357e5464b5478824c807d66725af320bd3570ab0162",
+    "def:lufChainValid": "08a49e2fd3723dc9a81541a9c08d6a0175a56c6154847b98a239d3d23d7fe4bd",
+    "def:lufChainSum": "7a0faa78b1d06aefe88490bd6312c11c5ec9e6ccf11d178a3e2855e288dc4d8c",
+    "def:lufEdgesHold": "b96a3abd3c7eea3f608e9b9fb9a5d30b642cee0d14ab95923a69d27ae65a0539",
+    "inductive:IndexWitnessMode": "7f238b7f4daf4440ce81ae751d88dcad0d652e8e87a9dcf7982bac8e93fa4f42",
+    "inductive:SubsliceOrdMode": "47fbc5539dc8bb805cf3271fe804bd9c007737de0eb1a264b908c9e3e9dd8f63",
+    "inductive:SubsliceHiMode": "ebf3b73f8e6d77a6847ec976cae2966046274fecdd91fc97e8da20f585dc1d4c",
+    "inductive:WuffsCert": "9360ecd9be4460c29ff52954cad4e2308c5fcc7ed21c13ab309241703bae207b",
+    "def:checkArith": "1b05fdee4b9ba79a93c5d65d53e38495e6b20534791f33b0cf154c9acb40a9d2",
+    "def:checkWidth": "4129685311e88ccd82b100b964591a7c1cc7b6e6908d62b0d07034f68cc9bc6d",
+    "def:checkIndex": "cfed4ba3acd27b7eb7f99aeea380dd713ba932ed82d2593d210214a4854cb8cf",
+    "def:checkSubsliceOrd": "dd0b94c55cc3e7e51fe4a0655134aa133da7cd2ea10ccb8036e28528454854d9",
+    "def:checkSubsliceHi": "f80d24725b8c5b12319c07ab9ef63d615c945be85cf99fbeabb19f6ef0199c62",
+    "def:checkSubslice": "f82583ad9e611ac0aeb533943c9b11d8630eb3669cef993ac15187fcfffac289",
+    "def:WuffsCert.check": "0bd76cbf02058bf2f34ab1f63ea830bd557f7ef184ced4cd854fb4d4fa636111",
+    "def:arithPremise": "ce8ce7654358cd1e82fc3f71d79dc641c140dd924aa6a6b1657dba7da5ae7781",
+    "def:arithResult": "f7e575e6ed85bf0d26389034627e08ac1bae2b07aace789e1122cf64c998f5ff",
+    "def:indexPremise": "5c7a484d97245b9417d2ffaafc64d21dee20ee43db596435bee2dc7168cb9d6b",
+    "def:subsliceOrdPremise": "bb5ad807ca0958d72036b875e84ad8ef0204181efd0e407ace9e6f0238346382",
+    "def:subsliceHiPremise": "4196c95707449c91495617e105fcb9708b728028a5b4c5e6222a7ea85ba71d14",
+    "def:subslicePremise": "ac5a834e22ab813dfebfb234503876c83848d17daae85b17aa5df8fa2145e15b"
   }
 }

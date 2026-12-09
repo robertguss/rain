@@ -1221,6 +1221,7 @@ def run_check(
     src_path: pathlib.Path,
     as_json: bool,
     forbid_comments: bool = False,
+    emit_certs: Optional[pathlib.Path] = None,
 ) -> int:
     pinned: Set[str] = {f"toolchain/{rainc.name}"}
     order, deps_map = collect_module_order(src_path)
@@ -1247,6 +1248,8 @@ def run_check(
     c_args = [str(rainc), "check"] + (["--json"] if as_json else [])
     if forbid_comments:
         c_args.append("--forbid-comments")
+    if emit_certs is not None:
+        c_args += ["--emit-certs", str(emit_certs)]
     for d in deps_map[entry_resolved]:
         c_args += ["-I", str(iface_cache[d][0])]
     c_args.append(str(src_path))
@@ -1321,6 +1324,7 @@ def main() -> int:
     forbid_comments = "--forbid-comments" in rest
     out_path = None
     ffi_manifest = None
+    emit_certs = None
     files: List[str] = []
     i = 0
     while i < len(rest):
@@ -1332,6 +1336,9 @@ def main() -> int:
         elif rest[i] == "--ffi" and i + 1 < len(rest):
             ffi_manifest = pathlib.Path(rest[i + 1])
             i += 2
+        elif rest[i] == "--emit-certs" and i + 1 < len(rest):
+            emit_certs = pathlib.Path(rest[i + 1])
+            i += 2
         else:
             files.append(rest[i])
             i += 1
@@ -1341,7 +1348,14 @@ def main() -> int:
     rainc = ensure_rainc(root, sanitize=sanitize)
     src_path = pathlib.Path(files[0])
     if cmd == "check":
-        return run_check(rainc, root, src_path, as_json, forbid_comments=forbid_comments)
+        return run_check(
+            rainc,
+            root,
+            src_path,
+            as_json,
+            forbid_comments=forbid_comments,
+            emit_certs=emit_certs,
+        )
     if cmd == "inspect":
         return run_inspect(rainc, root, src_path, forbid_comments=forbid_comments)
     if cmd == "build":

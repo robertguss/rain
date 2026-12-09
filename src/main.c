@@ -6,6 +6,7 @@ typedef struct {
     const char *cmd;
     const char *src_path;
     const char *out_path;
+    const char *emit_certs_path;
     const char **ifaces;
     uint32_t iface_count;
     EmitMode emit_mode;
@@ -20,7 +21,7 @@ static bool parse_cli_args(RainArena *arena, int argc, char **argv, CliArgs *out
     memset(out, 0, sizeof(*out));
     if (argc < 3) {
         fprintf(stderr, "usage: rainc check|inspect|iface|emit-c [--json] [-I IFACE]"
-                        " [--mode obj|bin|test] FILE [-o OUT]\n");
+                        " [--mode obj|bin|test] [--emit-certs OUT] FILE [-o OUT]\n");
         return false;
     }
     out->cmd = argv[1];
@@ -35,6 +36,8 @@ static bool parse_cli_args(RainArena *arena, int argc, char **argv, CliArgs *out
             out->emit_lines = true;
         } else if (strcmp(argv[index], "-o") == 0 && index + 1u < uargc) {
             out->out_path = argv[++index];
+        } else if (strcmp(argv[index], "--emit-certs") == 0 && index + 1u < uargc) {
+            out->emit_certs_path = argv[++index];
         } else if (strcmp(argv[index], "-I") == 0 && index + 1u < uargc) {
             out->ifaces[out->iface_count++] = argv[++index];
         } else if (strcmp(argv[index], "--mode") == 0 && index + 1u < uargc) {
@@ -229,7 +232,7 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
     Program surface = {0};
     if (inspect && prog != NULL) { surface = *prog; }
     if (dl->count == 0u && prog != NULL) {
-        check_program(arena, prog, dl);
+        check_program(arena, prog, cli->emit_certs_path, dl);
     }
     if (inspect) {
         inspect_print_json(&surface, prog, tokens, token_count, dl, cli->src_path);

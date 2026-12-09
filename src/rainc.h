@@ -896,9 +896,10 @@ Program *parse_tokens_iface(RainArena *arena, const Token *tokens, uint32_t toke
                             DiagList *dl);
 void merge_imported_iface(RainArena *arena, Program *prog, const Program *iface, DiagList *dl);
 void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl);
-void check_program(RainArena *arena, Program *prog, DiagList *dl);
+void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagList *dl);
 ParamMode builtin_param_mode(const char *c, uint32_t idx);
-void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl);
+void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cert_path,
+                                DiagList *dl);
 bool emit_iface(const Program *prog, const char *out_path, const char *debug_path, DiagList *dl);
 bool emit_c17(RainArena *arena, const Program *prog, const char *out_path, EmitMode mode,
               const char *src_path, bool emit_lines, DiagList *dl);

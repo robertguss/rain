@@ -3935,7 +3935,7 @@ static void verify_post_sync_callgraph(RainArena *arena, Program *prog, DiagList
     }
 }
 
-void check_program(RainArena *arena, Program *prog, DiagList *dl) {
+void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
@@ -3970,6 +3970,6 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
     arena_release_top(arena, &env_sc);
     verify_post_sync_callgraph(arena, prog, dl);
     if (dl->count == 0u) {
-        check_intervals_and_bounds(arena, prog, dl);
+        check_intervals_and_bounds(arena, prog, cert_path, dl);
     }
 }
