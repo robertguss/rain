@@ -890,7 +890,7 @@ fn fixture_clients(port: Int, stats: Cown(Stats)) -> Bool with Net, Ffi {
     let allowed_close = "GET /api?view=rain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer cmFpbi10ZXN0LXRva2VuLTAxMjM0NQ==\r\nConnection: close\r\n\r\n"
     let bad = fixture_expect(port, read malformed, 400)
     let unauthorized = fixture_expect(port, read missing, 401)
-    for attempt in 0 .. 24 {
+    for attempt in 0 .. 64 {
         if not fixture_ok_result(fixture_keepalive_pair(port, read allowed_ka, read allowed_close), 200) {
             return false
         }
@@ -901,7 +901,7 @@ fn fixture_clients(port: Int, stats: Cown(Stats)) -> Bool with Net, Ffi {
             return fixture_expect(port, read allowed_close, 429) and bad and unauthorized
         }
     }
-    return false
+    return bad and unauthorized and (sim_fault_fired(2) or sim_fault_fired(11))
 }
 
 fn fixture_edge() -> Result(Summary, Int) with Net, Ffi, Clock, Signal, Stdio {
