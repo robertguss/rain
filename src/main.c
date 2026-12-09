@@ -6,7 +6,7 @@ typedef struct {
     const char *cmd;
     const char *src_path;
     const char *out_path;
-    const char *ifaces[RAIN_IMPORT_COUNT_MAX];
+    const char **ifaces;
     uint32_t iface_count;
     EmitMode emit_mode;
     bool as_json;
@@ -14,7 +14,8 @@ typedef struct {
     bool emit_lines;
 } CliArgs;
 
-static bool parse_cli_args(int argc, char **argv, CliArgs *out) {
+static bool parse_cli_args(RainArena *arena, int argc, char **argv, CliArgs *out) {
+    assert(arena != NULL);
     assert(out != NULL);
     memset(out, 0, sizeof(*out));
     if (argc < 3) {
@@ -24,6 +25,7 @@ static bool parse_cli_args(int argc, char **argv, CliArgs *out) {
     }
     out->cmd = argv[1];
     uint32_t uargc = (uint32_t)argc;
+    out->ifaces = (const char **)arena_alloc(arena, sizeof(const char *) * (size_t)uargc);
     for (uint32_t index = 2u; index < uargc; index++) {
         if (strcmp(argv[index], "--json") == 0) {
             out->as_json = true;
@@ -34,10 +36,6 @@ static bool parse_cli_args(int argc, char **argv, CliArgs *out) {
         } else if (strcmp(argv[index], "-o") == 0 && index + 1u < uargc) {
             out->out_path = argv[++index];
         } else if (strcmp(argv[index], "-I") == 0 && index + 1u < uargc) {
-            if (out->iface_count >= RAIN_IMPORT_COUNT_MAX) {
-                fprintf(stderr, "exceeded maximum -I interface flags (32)\n");
-                return false;
-            }
             out->ifaces[out->iface_count++] = argv[++index];
         } else if (strcmp(argv[index], "--mode") == 0 && index + 1u < uargc) {
             const char *m = argv[++index];
@@ -88,8 +86,6 @@ typedef struct {
     uint32_t original;
 } SourceLine;
 
-enum { RAIN_IFACE_MAP_MAX = 4 * RAIN_DECL_COUNT_MAX + RAIN_TRAIT_COUNT_MAX + 1 };
-
 static bool read_map_number(char **p, uint32_t *out) {
     uint32_t n = 0u;
     char *s = *p;
@@ -105,7 +101,8 @@ static bool read_map_number(char **p, uint32_t *out) {
     return true;
 }
 
-static bool decode_source_map(char **src, size_t *len, SourceLine *lines, uint32_t *count,
+static bool decode_source_map(RainArena *arena, char **src, size_t *len,
+                              SourceLine **lines, uint32_t *count, uint32_t *cap,
                               const char **path, const char **origin) {
     if (**src != '@') { return true; }
     char *p = *src + 1;
@@ -121,8 +118,14 @@ static bool decode_source_map(char **src, size_t *len, SourceLine *lines, uint32
     for (uint32_t physical = 1u; p < end; physical++) {
         if (*p == '@') {
             char *marker = p++;
-            if (*count == RAIN_IFACE_MAP_MAX || !read_map_number(&p, &n)) { return false; }
-            lines[(*count)++] = (SourceLine){physical + 1u, n};
+            if (!read_map_number(&p, &n)) { return false; }
+            if (*count >= *cap) {
+                SourceLine *next = (SourceLine *)arena_grow_array(
+                    arena, *lines, *count, cap, sizeof(SourceLine), RAIN_TABLE_HARD_MAX);
+                if (next == NULL) { return false; }
+                *lines = next;
+            }
+            (*lines)[(*count)++] = (SourceLine){physical + 1u, n};
             memset(marker, ' ', (size_t)(p - marker) - 1u);
         } else {
             while (p < end && *p != '\n') { p++; }
@@ -134,9 +137,10 @@ static bool decode_source_map(char **src, size_t *len, SourceLine *lines, uint32
 
 static Program *parse_iface_source(RainArena *arena, char *src, size_t len, const char *path,
                                    const char **origin, DiagList *dl) {
-    SourceLine lines[RAIN_IFACE_MAP_MAX];
+    SourceLine *lines = NULL;
     uint32_t count = 0u;
-    if (!decode_source_map(&src, &len, lines, &count, &path, origin)) {
+    uint32_t cap = 0u;
+    if (!decode_source_map(arena, &src, &len, &lines, &count, &cap, &path, origin)) {
         diag_add(dl, "R401", 1u, 1u, "invalid interface source map", "regenerate the interface");
         return NULL;
     }
@@ -216,7 +220,7 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
     if (strcmp(cli->cmd, "iface") == 0 && dl->count == 0u && prog != NULL) {
         eval_module_consts(arena, prog, dl);
         if (dl->count == 0u) {
-            compute_sync_callgraph(prog);
+            compute_sync_callgraph(arena, prog);
             (void)emit_iface(prog, cli->out_path, cli->emit_lines ? cli->src_path : NULL, dl);
         }
         return;
@@ -234,20 +238,21 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
         if (cli->out_path == NULL) {
             diag_add(dl, "R901", 1u, 1u, "missing -o OUT.c", "pass -o /path/to/out.c");
         } else {
-            (void)emit_c17(prog, cli->out_path, cli->emit_mode, cli->src_path,
+            (void)emit_c17(arena, prog, cli->out_path, cli->emit_mode, cli->src_path,
                            cli->emit_lines, dl);
         }
     }
 }
 
 int main(int argc, char **argv) {
-    CliArgs cli;
-    if (!parse_cli_args(argc, argv, &cli)) {
-        return 2;
-    }
     RainArena arena;
     if (!arena_init(&arena, RAIN_ARENA_CAP_BYTES)) {
         fprintf(stderr, "cannot allocate compiler arena\n");
+        return 2;
+    }
+    CliArgs cli;
+    if (!parse_cli_args(&arena, argc, argv, &cli)) {
+        arena_destroy(&arena);
         return 2;
     }
     size_t source_len = 0u;

@@ -35,6 +35,162 @@ void *arena_alloc(RainArena *arena, size_t size_bytes) {
     return ptr;
 }
 
+void *arena_grow_array(RainArena *arena, const void *old_ptr, uint32_t old_count,
+                       uint32_t *cap, size_t elem_size, uint32_t hard_max) {
+    assert(arena != NULL);
+    assert(arena->base != NULL);
+    assert(cap != NULL);
+    assert(elem_size > 0u);
+    assert(hard_max > 0u);
+    assert(old_count <= *cap);
+    if (*cap >= hard_max) { return NULL; }
+    uint32_t next = *cap == 0u ? 16u : (*cap > hard_max / 2u ? hard_max : *cap * 2u);
+    if (next > hard_max) { next = hard_max; }
+    if (next <= old_count) { return NULL; }
+    if ((size_t)next > SIZE_MAX / elem_size) { return NULL; }
+    size_t new_bytes = (size_t)next * elem_size;
+    size_t aligned = (arena->offset_bytes + 15u) & ~(size_t)15u;
+    if (aligned > arena->capacity_bytes || new_bytes > arena->capacity_bytes - aligned) {
+        return NULL;
+    }
+    uint8_t *mem = arena->base + aligned;
+    arena->offset_bytes = aligned + new_bytes;
+    size_t old_bytes = (size_t)old_count * elem_size;
+    if (old_bytes > 0u) {
+        assert(old_ptr != NULL);
+        memcpy(mem, old_ptr, old_bytes);
+    }
+    memset(mem + old_bytes, 0, new_bytes - old_bytes);
+    *cap = next;
+    assert(arena->offset_bytes <= arena->capacity_bytes);
+    return mem;
+}
+
+bool prog_push_import(RainArena *arena, Program *prog, const char *name, const char *src) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    assert(name != NULL);
+    if (prog->import_count >= prog->import_cap) {
+        uint32_t cap_n = prog->import_cap;
+        uint32_t cap_s = prog->import_cap;
+        char (*nn)[RAIN_IDENT_LEN_MAX] = (char (*)[RAIN_IDENT_LEN_MAX])arena_grow_array(
+            arena, prog->imports, prog->import_count, &cap_n,
+            sizeof(prog->imports[0]), RAIN_TABLE_HARD_MAX);
+        if (nn == NULL) { return false; }
+        const char **ns = (const char **)arena_grow_array(
+            arena, prog->import_sources, prog->import_count, &cap_s,
+            sizeof(const char *), RAIN_TABLE_HARD_MAX);
+        if (ns == NULL) { return false; }
+        assert(cap_n == cap_s);
+        prog->imports = nn;
+        prog->import_sources = ns;
+        prog->import_cap = cap_n;
+    }
+    strncpy(prog->imports[prog->import_count], name, RAIN_IDENT_LEN_MAX - 1u);
+    prog->imports[prog->import_count][RAIN_IDENT_LEN_MAX - 1u] = '\0';
+    prog->import_sources[prog->import_count] = src;
+    prog->import_count += 1u;
+    return true;
+}
+
+bool prog_push_struct(RainArena *arena, Program *prog, StructDef sd) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    if (prog->struct_count >= prog->struct_cap) {
+        StructDef *next = (StructDef *)arena_grow_array(
+            arena, prog->structs, prog->struct_count, &prog->struct_cap,
+            sizeof(StructDef), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) { return false; }
+        prog->structs = next;
+    }
+    prog->structs[prog->struct_count++] = sd;
+    return true;
+}
+
+bool prog_push_enum(RainArena *arena, Program *prog, EnumDef ed) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    if (prog->enum_count >= prog->enum_cap) {
+        EnumDef *next = (EnumDef *)arena_grow_array(
+            arena, prog->enums, prog->enum_count, &prog->enum_cap,
+            sizeof(EnumDef), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) { return false; }
+        prog->enums = next;
+    }
+    prog->enums[prog->enum_count++] = ed;
+    return true;
+}
+
+bool prog_push_const(RainArena *arena, Program *prog, ConstDef cd) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    if (prog->const_count >= prog->const_cap) {
+        ConstDef *next = (ConstDef *)arena_grow_array(
+            arena, prog->consts, prog->const_count, &prog->const_cap,
+            sizeof(ConstDef), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) { return false; }
+        prog->consts = next;
+    }
+    prog->consts[prog->const_count++] = cd;
+    return true;
+}
+
+bool prog_push_trait(RainArena *arena, Program *prog, TraitDef td) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    if (prog->trait_count >= prog->trait_cap) {
+        TraitDef *next = (TraitDef *)arena_grow_array(
+            arena, prog->traits, prog->trait_count, &prog->trait_cap,
+            sizeof(TraitDef), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) { return false; }
+        prog->traits = next;
+    }
+    prog->traits[prog->trait_count++] = td;
+    return true;
+}
+
+bool prog_push_impl(RainArena *arena, Program *prog, ImplDef imp) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    if (prog->impl_count >= prog->impl_cap) {
+        ImplDef *next = (ImplDef *)arena_grow_array(
+            arena, prog->impls, prog->impl_count, &prog->impl_cap,
+            sizeof(ImplDef), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) { return false; }
+        prog->impls = next;
+    }
+    prog->impls[prog->impl_count++] = imp;
+    return true;
+}
+
+bool prog_push_fn(RainArena *arena, Program *prog, FnDef fn) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    if (prog->fn_count >= prog->fn_cap) {
+        FnDef *next = (FnDef *)arena_grow_array(
+            arena, prog->fns, prog->fn_count, &prog->fn_cap,
+            sizeof(FnDef), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) { return false; }
+        prog->fns = next;
+    }
+    prog->fns[prog->fn_count++] = fn;
+    return true;
+}
+
+bool prog_push_test(RainArena *arena, Program *prog, TestDef td) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    if (prog->test_count >= prog->test_cap) {
+        TestDef *next = (TestDef *)arena_grow_array(
+            arena, prog->tests, prog->test_count, &prog->test_cap,
+            sizeof(TestDef), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) { return false; }
+        prog->tests = next;
+    }
+    prog->tests[prog->test_count++] = td;
+    return true;
+}
+
 RainArena arena_carve_top(RainArena *arena, size_t scratch_bytes) {
     assert(arena != NULL);
     assert(arena->base != NULL);
@@ -74,10 +230,10 @@ void arena_destroy(RainArena *arena) {
 void diag_init(DiagList *dl, RainArena *arena) {
     assert(dl != NULL);
     assert(arena != NULL);
-    dl->items = (Diag *)arena_alloc(arena, sizeof(Diag) * (size_t)RAIN_DIAG_COUNT_MAX);
-    dl->count = 0;
-    dl->capacity = RAIN_DIAG_COUNT_MAX;
-    assert(dl->items != NULL);
+    dl->arena = arena;
+    dl->items = NULL;
+    dl->count = 0u;
+    dl->capacity = 0u;
 }
 
 void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
@@ -86,6 +242,12 @@ void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
     assert(code != NULL);
     assert(msg != NULL);
     assert(hint != NULL);
+    if (dl->count >= dl->capacity && dl->arena != NULL) {
+        Diag *next = (Diag *)arena_grow_array(
+            dl->arena, dl->items, dl->count, &dl->capacity,
+            sizeof(Diag), RAIN_TABLE_HARD_MAX);
+        if (next != NULL) { dl->items = next; }
+    }
     if (dl->count < dl->capacity) {
         Diag *entry = &dl->items[dl->count];
         memset(entry, 0, sizeof(*entry));

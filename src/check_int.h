@@ -3,11 +3,10 @@
 
 #include "rainc.h"
 
-enum { RAIN_LOAN_WORDS = (RAIN_ENV_COUNT_MAX + 63) / 64 };
-
 typedef struct {
-    uint64_t read[RAIN_LOAN_WORDS];
-    uint64_t write[RAIN_LOAN_WORDS];
+    uint64_t *read;
+    uint64_t *write;
+    uint32_t words;
     bool unknown;
 } ClosureLoans;
 
@@ -36,15 +35,15 @@ typedef struct {
 } VarBind;
 
 typedef struct {
-    VarBind items[RAIN_ENV_COUNT_MAX];
+    VarBind *items;
     uint32_t count;
+    uint32_t cap;
     char cown_neq_a[32][RAIN_IDENT_LEN_MAX];
     char cown_neq_b[32][RAIN_IDENT_LEN_MAX];
     uint32_t cown_neq_count;
 } Env;
 
-_Static_assert(sizeof(Env) * RAIN_AST_DEPTH_MAX * 2u <= RAIN_ENV_SCRATCH_BYTES,
-               "environment clones must fit the checker scratch budget");
+_Static_assert(sizeof(VarBind) <= 512u, "VarBind stays compact");
 
 typedef struct {
     Stmt *const *stmts;
@@ -60,7 +59,7 @@ typedef struct {
     uint32_t spawn_depth;
     uint32_t isolate_depth;
     uint32_t closure_depth;
-    bool outer_moved[RAIN_ENV_COUNT_MAX];
+    bool *outer_moved;
 } LoopFrame;
 
 typedef struct {
@@ -82,7 +81,7 @@ typedef struct ParallelScope {
     uint32_t base_env;
     uint32_t loop_depth;
     uint32_t closure_depth;
-    uint8_t access[RAIN_ENV_COUNT_MAX];
+    uint8_t *access;
 } ParallelScope;
 
 typedef struct {
@@ -140,11 +139,12 @@ extern TypeRef TY_RES_UNIT;
 VarBind *env_find(Env *env, const char *name);
 void env_push(Checker *ck, Env *env, VarBind bind, uint32_t line);
 Env *env_clone(Checker *ck, const Env *src);
-VarBind make_local_bind(const Program *prog, const Env *env, const char *name,
+VarBind make_local_bind(Checker *ck, const Env *env, const char *name,
                         TypeRef *ty, bool is_mut, bool is_managed, uint32_t scope_depth);
-ClosureLoans resolve_borrow_owners(const Program *prog, const Env *env, const TypeRef *ty);
-void mark_loan(ClosureLoans *loans, uint32_t idx, bool mut);
-void merge_loans(ClosureLoans *out, const ClosureLoans *in);
+ClosureLoans resolve_borrow_owners(Checker *ck, const Env *env, const TypeRef *ty);
+ClosureLoans clone_loans(RainArena *arena, const ClosureLoans *src);
+void mark_loan(RainArena *arena, ClosureLoans *loans, uint32_t idx, bool mut);
+void merge_loans(RainArena *arena, ClosureLoans *out, const ClosureLoans *in);
 bool has_known_loans(const ClosureLoans *loans);
 void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
                       bool is_take, bool is_reassign, uint32_t line, uint32_t col);
@@ -209,8 +209,8 @@ TypeRef *check_closure_call(Checker *ck, Expr *e, const VarBind *vb, Env *env,
 bool var_used_later(const Checker *ck, const VarBind *v);
 void check_call_closure_loans(Checker *ck, Env *env, const Expr *e, const FnDef *fn,
                               const VarBind *callee);
-void attach_binding_loans(VarBind *bind, const Env *env, const Expr *init);
-ClosureLoans closure_expr_loans(const Env *env, const Expr *e);
+void attach_binding_loans(Checker *ck, VarBind *bind, const Env *env, const Expr *init);
+ClosureLoans closure_expr_loans(Checker *ck, const Env *env, const Expr *e);
 bool closure_has_loan(const ClosureLoans *loans, uint32_t index, bool mut_only);
 TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRef *ret_ty,
                          uint32_t effs, const VarBind *callee);

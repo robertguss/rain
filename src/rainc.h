@@ -11,51 +11,37 @@ enum {
     RAIN_IDENT_LEN_MAX = 64,
     RAIN_STR_LEN_MAX = 65536,
     RAIN_AST_DEPTH_MAX = 128,
-    RAIN_TOKEN_COUNT_MAX = 131072,
-    RAIN_ENV_COUNT_MAX = 128,
     RAIN_ARG_COUNT_MAX = 32,
     RAIN_FIELD_COUNT_MAX = 64,
     RAIN_VARIANT_COUNT_MAX = 32,
     RAIN_VARIANT_ARG_MAX = 4,
-    RAIN_MATCH_ARM_MAX = 64,
-    RAIN_CONST_COUNT_MAX = 128,
-    RAIN_TRAIT_COUNT_MAX = 64,
-    RAIN_IMPL_COUNT_MAX = 256,
     RAIN_TRAIT_BOUND_MAX = 4,
     RAIN_TRAIT_METHOD_MAX = 16,
     RAIN_REGION_PARAM_MAX = 8,
     RAIN_TYPE_PARAM_MAX = 8,
     RAIN_FN_TYPE_PARAM_MAX = 8,
     RAIN_CLOSURE_CAP_MAX = 16,
-    RAIN_FN_TYPE_MAX = 64,
-    RAIN_IMPORT_COUNT_MAX = 32,
-    RAIN_TEST_COUNT_MAX = 64,
-    RAIN_DECL_COUNT_MAX = 1024,
-    RAIN_MONO_COUNT_MAX = 256,
     RAIN_WIRE_DEPTH_MAX = 16,
     RAIN_WIRE_SIZE_MAX = 1048576,
-    RAIN_BLOCK_STMT_MAX = 512,
-    RAIN_MANAGED_COUNT_MAX = 256,
-    RAIN_RESULT_TYPE_MAX = 128,
-    RAIN_ARENA_TYPE_MAX = 64,
-    RAIN_COWN_TYPE_MAX = 64,
     RAIN_WHEN_COWN_MAX = 8,
     RAIN_WHEN_ARM_MAX = 8,
     RAIN_SPAWN_CAP_MAX = 16,
-    RAIN_DIAG_COUNT_MAX = 256,
+    RAIN_TABLE_HARD_MAX = 65536,
+    RAIN_TOKEN_HARD_MAX = 1048576,
     RAIN_SOURCE_BYTES_MAX = 4 * 1024 * 1024,
-    RAIN_ENV_SCRATCH_BYTES = 32 * 1024 * 1024,
-    RAIN_ARENA_CAP_BYTES = 96 * 1024 * 1024
+    RAIN_ENV_SCRATCH_BYTES = 64 * 1024 * 1024,
+    RAIN_ARENA_CAP_BYTES = 256 * 1024 * 1024
 };
 
 _Static_assert(RAIN_IDENT_LEN_MAX == 64, "identifier buffer size invariant");
 _Static_assert(RAIN_STR_LEN_MAX == 65536, "bounded string literal invariant");
 _Static_assert(RAIN_AST_DEPTH_MAX >= 64, "minimum AST depth invariant");
 _Static_assert(RAIN_ARENA_CAP_BYTES > RAIN_SOURCE_BYTES_MAX, "arena exceeds max source");
+_Static_assert(RAIN_ARENA_CAP_BYTES > RAIN_ENV_SCRATCH_BYTES, "arena exceeds checker scratch");
 _Static_assert(RAIN_ARG_COUNT_MAX <= 64, "argument bound invariant");
 _Static_assert(RAIN_REGION_PARAM_MAX <= 16, "region param bound invariant");
-_Static_assert(RAIN_MANAGED_COUNT_MAX >= RAIN_ENV_COUNT_MAX, "managed cleanup bound invariant");
-_Static_assert(RAIN_MONO_COUNT_MAX <= RAIN_DECL_COUNT_MAX, "mono count fits decl table");
+_Static_assert(RAIN_TABLE_HARD_MAX >= 1024, "minimum table hard bound");
+_Static_assert(RAIN_TOKEN_HARD_MAX >= 131072, "minimum token hard bound");
 _Static_assert(RAIN_WIRE_SIZE_MAX <= 16777216, "wire struct fits in ByteBuf");
 
 typedef struct {
@@ -740,24 +726,32 @@ typedef struct {
 
 typedef struct {
     char module_name[RAIN_IDENT_LEN_MAX];
-    char imports[RAIN_IMPORT_COUNT_MAX][RAIN_IDENT_LEN_MAX];
-    const char *import_sources[RAIN_IMPORT_COUNT_MAX];
+    char (*imports)[RAIN_IDENT_LEN_MAX];
+    const char **import_sources;
     uint32_t import_count;
+    uint32_t import_cap;
     bool is_lib_module;
     StructDef *structs;
     uint32_t struct_count;
+    uint32_t struct_cap;
     EnumDef *enums;
     uint32_t enum_count;
+    uint32_t enum_cap;
     ConstDef *consts;
     uint32_t const_count;
+    uint32_t const_cap;
     TraitDef *traits;
     uint32_t trait_count;
+    uint32_t trait_cap;
     ImplDef *impls;
     uint32_t impl_count;
+    uint32_t impl_cap;
     FnDef *fns;
     uint32_t fn_count;
+    uint32_t fn_cap;
     TestDef *tests;
     uint32_t test_count;
+    uint32_t test_cap;
 } Program;
 
 typedef struct {
@@ -769,6 +763,7 @@ typedef struct {
 } Diag;
 
 typedef struct {
+    RainArena *arena;
     Diag *items;
     uint32_t count;
     uint32_t capacity;
@@ -782,9 +777,20 @@ typedef struct {
 
 bool arena_init(RainArena *arena, size_t capacity_bytes);
 void *arena_alloc(RainArena *arena, size_t size_bytes);
+void *arena_grow_array(RainArena *arena, const void *old_ptr, uint32_t old_count,
+                       uint32_t *cap, size_t elem_size, uint32_t hard_max);
 RainArena arena_carve_top(RainArena *arena, size_t scratch_bytes);
 void arena_release_top(RainArena *arena, RainArena *scratch);
 void arena_destroy(RainArena *arena);
+
+bool prog_push_import(RainArena *arena, Program *prog, const char *name, const char *src);
+bool prog_push_struct(RainArena *arena, Program *prog, StructDef sd);
+bool prog_push_enum(RainArena *arena, Program *prog, EnumDef ed);
+bool prog_push_const(RainArena *arena, Program *prog, ConstDef cd);
+bool prog_push_trait(RainArena *arena, Program *prog, TraitDef td);
+bool prog_push_impl(RainArena *arena, Program *prog, ImplDef imp);
+bool prog_push_fn(RainArena *arena, Program *prog, FnDef fn);
+bool prog_push_test(RainArena *arena, Program *prog, TestDef td);
 
 void diag_init(DiagList *dl, RainArena *arena);
 void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
@@ -809,7 +815,7 @@ bool wire_struct_layout_ok(const Program *prog, const StructDef *sd, uint32_t de
 bool wire_field_offset(const Program *prog, const StructDef *sd, const char *fname,
                        uint32_t *out_off, const FieldDef **out_fd);
 void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl);
-void compute_sync_callgraph(Program *prog);
+void compute_sync_callgraph(RainArena *arena, Program *prog);
 void seed_and_validate_traits(RainArena *arena, Program *prog, DiagList *dl);
 void validate_all_derives_syntax(const Program *prog, DiagList *dl);
 void validate_concrete_derive_fields(RainArena *arena, const Program *prog, DiagList *dl);
@@ -829,13 +835,15 @@ bool resolve_trait_call(RainArena *arena, const Program *prog, const TraitDef *t
                         Expr *call_expr, TypeRef *const *atys, TypeRef *exp_ty,
                         DiagList *dl, TypeRef **out_ret);
 typedef struct {
-    char map_mangles[RAIN_ARENA_TYPE_MAX][128];
-    const TypeRef *map_keys[RAIN_ARENA_TYPE_MAX];
-    const TypeRef *map_vals[RAIN_ARENA_TYPE_MAX];
+    char (*map_mangles)[128];
+    const TypeRef **map_keys;
+    const TypeRef **map_vals;
     uint32_t map_count;
-    char set_mangles[RAIN_ARENA_TYPE_MAX][128];
-    const TypeRef *set_keys[RAIN_ARENA_TYPE_MAX];
+    uint32_t map_cap;
+    char (*set_mangles)[128];
+    const TypeRef **set_keys;
     uint32_t set_count;
+    uint32_t set_cap;
 } MapSetTable;
 
 void build_impl_fn_name(const char *trait_name, const TypeRef *target_ty,
@@ -892,7 +900,7 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl);
 ParamMode builtin_param_mode(const char *c, uint32_t idx);
 void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl);
 bool emit_iface(const Program *prog, const char *out_path, const char *debug_path, DiagList *dl);
-bool emit_c17(const Program *prog, const char *out_path, EmitMode mode,
+bool emit_c17(RainArena *arena, const Program *prog, const char *out_path, EmitMode mode,
               const char *src_path, bool emit_lines, DiagList *dl);
 void c_mangle_name(const TypeRef *ty, char buf[128]);
 void c_map_mangle_suffix(const TypeRef *kt, const TypeRef *vt, char buf[128]);
@@ -902,7 +910,8 @@ void c_sym_ident(const char *name, const char *std_pfx, const char *gen_pfx,
 void c_enum_tag_ident(const char *enum_name, const char *var_name, char buf[160]);
 void c_safe_ident(const char *name, char buf[96]);
 void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
-void emit_runtime_preamble(FILE *out, const Program *prog, MapSetTable *mst, DiagList *dl);
+void emit_runtime_preamble(RainArena *arena, FILE *out, const Program *prog,
+                           MapSetTable *mst, DiagList *dl);
 void emit_sim_core_runtime(FILE *out);
 void emit_fiber_context(FILE *out);
 void emit_fiber_runtime(FILE *out);

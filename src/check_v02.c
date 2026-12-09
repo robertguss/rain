@@ -425,7 +425,8 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
     }
     const Expr *rhs = st->u.assign_st.value;
     const VarBind *src = rhs->kind == EX_VAR ? env_find(env, rhs->u.var_name) : NULL;
-    ClosureLoans owners = src ? src->loans : resolve_borrow_owners(ck->prog, env, rt);
+    ClosureLoans owners = src ? clone_loans(&ck->env_arena, &src->loans)
+                              : resolve_borrow_owners(ck, env, rt);
     if (strcmp(rt->name, "Cown") == 0 && rt->arg1 != NULL &&
         (lhs->kind != EX_VAR || lt->arg1 == NULL)) {
         diag_add(ck->dl, "R101", st->line, st->col,
@@ -448,14 +449,14 @@ void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uin
     if (lhs->kind == EX_VAR) {
         b->moved = false;
         clear_var_cown_neqs(env, b->name);
-        merge_loans(&b->loans, &owners);
+        merge_loans(&ck->env_arena, &b->loans, &owners);
     }
 }
 
 void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t scope_depth) {
     assert(ck != NULL);
     assert(st != NULL);
-    if (ck->managed_depth >= RAIN_MANAGED_COUNT_MAX) {
+    if (ck->managed_depth >= RAIN_TABLE_HARD_MAX) {
         diag_add(ck->dl, "R003", st->line, st->col,
                  "too many active with/defer/handle cleanups", "split into smaller functions");
     } else {
@@ -552,7 +553,7 @@ static void check_match_enum_pat(Checker *ck, MatchArm *arm, const TypeRef *sty,
                          "bind and consume the linear field");
             }
         } else {
-            VarBind nb = make_local_bind(ck->prog, aenv, arm->binds[k], vd->fields[k],
+            VarBind nb = make_local_bind(ck, aenv, arm->binds[k], vd->fields[k],
                                          false, false, scope_depth + 1u);
             env_push(ck, aenv, nb, arm->line);
         }
@@ -597,7 +598,7 @@ static void check_match_arm_pat(Checker *ck, MatchArm *arm, const TypeRef *sty,
                          "bind and consume the linear payload");
             }
         } else {
-            VarBind nb = make_local_bind(ck->prog, aenv, arm->binds[0], pt, false, false,
+            VarBind nb = make_local_bind(ck, aenv, arm->binds[0], pt, false, false,
                                          scope_depth + 1u);
             env_push(ck, aenv, nb, arm->line);
         }
@@ -652,8 +653,11 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     bool all_ret = st->u.match_st.arm_count > 0u;
     bool has_ref = false;
     Env *ref_env = NULL;
-    bool merged_moved[RAIN_ENV_COUNT_MAX];
-    memset(merged_moved, 0, sizeof(merged_moved));
+    bool *merged_moved = NULL;
+    if (env->count > 0u) {
+        merged_moved = (bool *)arena_alloc(&ck->env_arena, sizeof(bool) * (size_t)env->count);
+        memset(merged_moved, 0, sizeof(bool) * (size_t)env->count);
+    }
     bool pre_mut = ck->when_mutated;
     bool any_mut = pre_mut;
     for (uint32_t i = 0u; i < st->u.match_st.arm_count; i++) {
@@ -681,7 +685,7 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                 }
             }
             for (uint32_t k = 0u; k < env->count; k++) {
-                merge_loans(&env->items[k].loans, &aenv->items[k].loans);
+                merge_loans(&ck->env_arena, &env->items[k].loans, &aenv->items[k].loans);
                 merged_moved[k] = merged_moved[k] || aenv->items[k].moved;
                 env->items[k].arena_removed = env->items[k].arena_removed ||
                                               aenv->items[k].arena_removed;
@@ -758,13 +762,13 @@ bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     st->u.with_cown_st.cown_type = cty;
     Env *wenv = env_clone(ck, env);
     uint32_t cidx = wenv->count;
-    VarBind b = make_local_bind(ck->prog, wenv, st->u.with_cown_st.name, cty,
+    VarBind b = make_local_bind(ck, wenv, st->u.with_cown_st.name, cty,
                                 false, true, scope_depth + 1u);
     env_push(ck, wenv, b, st->line);
     if (cidx < wenv->count) {
-        mark_loan(&wenv->items[cidx].loans, cidx, false);
+        mark_loan(&ck->env_arena, &wenv->items[cidx].loans, cidx, false);
     }
-    bool bumped = ck->managed_depth < RAIN_MANAGED_COUNT_MAX;
+    bool bumped = ck->managed_depth < RAIN_TABLE_HARD_MAX;
     if (!bumped) {
         diag_add(ck->dl, "R003", st->line, st->col,
                  "too many active with/defer/handle cleanups", "split into smaller functions");
@@ -850,7 +854,7 @@ static void check_when_arm_bind(Checker *ck, WhenArm *arm, Env *env, Env *wenv,
                          "guard with 'if cown_id(a) != cown_id(b)' or distinct 'with cown' scopes");
             }
         }
-        VarBind uw = make_local_bind(ck->prog, wenv, cname, arm->elem_types[i],
+        VarBind uw = make_local_bind(ck, wenv, cname, arm->elem_types[i],
                                      !arm->is_read[i], true, scope_depth + 1u);
         uw.is_param = true;
         uw.param_mode = arm->is_read[i] ? MODE_READ : MODE_INOUT;

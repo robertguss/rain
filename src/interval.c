@@ -3,14 +3,6 @@
 #include <stdio.h>
 #include <string.h>
 
-enum {
-    RAIN_FACT_MAX = 128,
-    RAIN_MOD_MAX = RAIN_ENV_COUNT_MAX
-};
-
-_Static_assert(RAIN_FACT_MAX >= 64, "minimum relational fact capacity");
-_Static_assert(RAIN_MOD_MAX >= RAIN_ENV_COUNT_MAX, "modified var set covers env");
-
 typedef struct {
     int64_t lo;
     int64_t hi;
@@ -31,7 +23,8 @@ typedef struct {
 } RelFact;
 
 typedef struct {
-    uint64_t words[(RAIN_ENV_COUNT_MAX + 63u) / 64u];
+    uint64_t *words;
+    uint32_t word_count;
 } CaptureSet;
 
 typedef struct {
@@ -47,19 +40,23 @@ typedef struct {
 } IVar;
 
 typedef struct {
-    IVar vars[RAIN_ENV_COUNT_MAX];
+    RainArena *arena;
+    IVar *vars;
     uint32_t var_count;
-    int32_t luf_parent[RAIN_ENV_COUNT_MAX];
-    int64_t luf_delta[RAIN_ENV_COUNT_MAX];
-    RelFact facts[RAIN_FACT_MAX];
+    uint32_t var_cap;
+    int32_t *luf_parent;
+    int64_t *luf_delta;
+    RelFact *facts;
     uint32_t fact_count;
+    uint32_t fact_cap;
 } IState;
 
 typedef struct {
     IState *bindings;
-    char names[RAIN_MOD_MAX][RAIN_IDENT_LEN_MAX];
-    bool len_changed[RAIN_MOD_MAX];
+    char (*names)[RAIN_IDENT_LEN_MAX];
+    bool *len_changed;
     uint32_t count;
+    uint32_t cap;
     bool overflowed;
 } ModSet;
 
@@ -149,11 +146,137 @@ static uint32_t decoded_str_len_iv(const char *s, uint32_t raw_len) {
     return n;
 }
 
+static CaptureSet capset_clone(RainArena *arena, const CaptureSet *src) {
+    CaptureSet out = {NULL, 0u};
+    if (src->word_count > 0u) {
+        out.words = (uint64_t *)arena_alloc(arena, sizeof(uint64_t) * (size_t)src->word_count);
+        memcpy(out.words, src->words, sizeof(uint64_t) * (size_t)src->word_count);
+        out.word_count = src->word_count;
+    }
+    return out;
+}
+
+static bool capset_has(const CaptureSet *cs, uint32_t idx) {
+    uint32_t w = idx / 64u;
+    if (w >= cs->word_count) { return false; }
+    return (cs->words[w] & (UINT64_C(1) << (idx % 64u))) != 0u;
+}
+
+static void capset_ensure(RainArena *arena, CaptureSet *cs, uint32_t need) {
+    if (cs->word_count >= need) { return; }
+    uint32_t nw = cs->word_count == 0u ? 2u : cs->word_count;
+    uint32_t max_w = (RAIN_TABLE_HARD_MAX + 63u) / 64u;
+    while (nw < need && nw < max_w) { nw = nw > max_w / 2u ? max_w : nw * 2u; }
+    assert(nw >= need);
+    uint64_t *mem = (uint64_t *)arena_alloc(arena, sizeof(uint64_t) * (size_t)nw);
+    memset(mem, 0, sizeof(uint64_t) * (size_t)nw);
+    if (cs->word_count > 0u) {
+        memcpy(mem, cs->words, sizeof(uint64_t) * (size_t)cs->word_count);
+    }
+    cs->words = mem;
+    cs->word_count = nw;
+}
+
+static IState *istate_new(RainArena *arena) {
+    assert(arena != NULL);
+    IState *s = (IState *)arena_alloc(arena, sizeof(IState));
+    memset(s, 0, sizeof(*s));
+    s->arena = arena;
+    return s;
+}
+
+static bool istate_ensure_var_cap(IState *s, uint32_t need) {
+    assert(s != NULL);
+    assert(s->arena != NULL);
+    if (s->var_cap >= need) { return true; }
+    uint32_t c_v = s->var_cap;
+    uint32_t c_p = s->var_cap;
+    uint32_t c_d = s->var_cap;
+    while (c_v < need) {
+        IVar *nv = (IVar *)arena_grow_array(
+            s->arena, s->vars, s->var_count, &c_v, sizeof(IVar), RAIN_TABLE_HARD_MAX);
+        if (nv == NULL) { return false; }
+        int32_t *np = (int32_t *)arena_grow_array(
+            s->arena, s->luf_parent, s->var_count, &c_p, sizeof(int32_t), RAIN_TABLE_HARD_MAX);
+        if (np == NULL) { return false; }
+        int64_t *nd = (int64_t *)arena_grow_array(
+            s->arena, s->luf_delta, s->var_count, &c_d, sizeof(int64_t), RAIN_TABLE_HARD_MAX);
+        if (nd == NULL) { return false; }
+        assert(c_v == c_p);
+        assert(c_v == c_d);
+        s->vars = nv;
+        s->luf_parent = np;
+        s->luf_delta = nd;
+        s->var_cap = c_v;
+    }
+    return true;
+}
+
+static bool istate_ensure_fact_cap(IState *s, uint32_t need) {
+    assert(s != NULL);
+    assert(s->arena != NULL);
+    while (s->fact_cap < need) {
+        RelFact *nf = (RelFact *)arena_grow_array(
+            s->arena, s->facts, s->fact_count, &s->fact_cap,
+            sizeof(RelFact), RAIN_TABLE_HARD_MAX);
+        if (nf == NULL) { return false; }
+        s->facts = nf;
+    }
+    return true;
+}
+
+static bool ptr_before_mark(const RainArena *a, const void *p, size_t mark) {
+    return p == NULL || (size_t)((const uint8_t *)p - a->base) < mark;
+}
+
+static bool istate_all_before(const IState *s, size_t mark) {
+    const RainArena *a = s->arena;
+    if (!ptr_before_mark(a, s->vars, mark) || !ptr_before_mark(a, s->luf_parent, mark) ||
+        !ptr_before_mark(a, s->luf_delta, mark) || !ptr_before_mark(a, s->facts, mark)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < s->var_count; i++) {
+        if (!ptr_before_mark(a, s->vars[i].callback_writes.words, mark)) { return false; }
+    }
+    return true;
+}
+
+static bool can_rewind_iv(const IChecker *ic, const IState *s, size_t mark) {
+    if (!istate_all_before(s, mark)) { return false; }
+    if (ic->edge != NULL && !istate_all_before(ic->edge->state, mark)) { return false; }
+    return true;
+}
+
+static void istate_copy_from(IState *dst, const IState *src) {
+    assert(dst != NULL);
+    assert(src != NULL);
+    if (src->var_count > 0u) {
+        bool ok = istate_ensure_var_cap(dst, src->var_count);
+        assert(ok);
+        memcpy(dst->vars, src->vars, sizeof(IVar) * (size_t)src->var_count);
+        memcpy(dst->luf_parent, src->luf_parent, sizeof(int32_t) * (size_t)src->var_count);
+        memcpy(dst->luf_delta, src->luf_delta, sizeof(int64_t) * (size_t)src->var_count);
+        for (uint32_t i = 0u; i < src->var_count; i++) {
+            if (src->vars[i].callback_writes.word_count > 0u) {
+                dst->vars[i].callback_writes = capset_clone(dst->arena,
+                                                            &src->vars[i].callback_writes);
+            }
+        }
+    }
+    dst->var_count = src->var_count;
+    if (src->fact_count > 0u) {
+        bool ok = istate_ensure_fact_cap(dst, src->fact_count);
+        assert(ok);
+        memcpy(dst->facts, src->facts, sizeof(RelFact) * (size_t)src->fact_count);
+    }
+    dst->fact_count = src->fact_count;
+}
+
 static IState *istate_clone(IChecker *ic, const IState *src) {
     assert(ic != NULL);
     assert(src != NULL);
-    IState *copy = (IState *)arena_alloc(ic->arena, sizeof(IState));
-    *copy = *src;
+    IState *copy = istate_new(ic->arena);
+    istate_copy_from(copy, src);
     return copy;
 }
 
@@ -195,7 +318,7 @@ static bool luf_find_ro(const IState *s, uint32_t x, uint32_t *out_root, __int12
     assert(x < s->var_count);
     uint32_t cur = x;
     __int128 sum = 0;
-    for (uint32_t step = 0u; step < RAIN_ENV_COUNT_MAX; step++) {
+    for (uint32_t step = 0u; step < s->var_count; step++) {
         int32_t p = s->luf_parent[cur];
         if (p < 0 || (uint32_t)p >= s->var_count || (uint32_t)p == cur) {
             *out_root = cur;
@@ -269,13 +392,14 @@ static void luf_detach(IState *s, uint32_t x) {
     if (x >= s->var_count) { return; }
     uint32_t rx = 0u;
     __int128 dx = 0;
-    if (!luf_find_ro(s, x, &rx, &dx)) {
+    if (!luf_find_ro(s, x, &rx, &dx) || s->var_count <= 1u) {
         s->luf_parent[x] = (int32_t)x;
         s->luf_delta[x] = 0;
         return;
     }
-    uint32_t peers[RAIN_ENV_COUNT_MAX];
-    __int128 pdeltas[RAIN_ENV_COUNT_MAX];
+    size_t mark = s->arena->offset_bytes;
+    uint32_t *peers = (uint32_t *)arena_alloc(s->arena, sizeof(uint32_t) * (size_t)s->var_count);
+    __int128 *pdeltas = (__int128 *)arena_alloc(s->arena, sizeof(__int128) * (size_t)s->var_count);
     uint32_t pcnt = 0u;
     for (uint32_t i = 0u; i < s->var_count; i++) {
         if (i == x) { continue; }
@@ -304,6 +428,7 @@ static void luf_detach(IState *s, uint32_t x) {
             }
         }
     }
+    s->arena->offset_bytes = mark;
     s->luf_parent[x] = (int32_t)x;
     s->luf_delta[x] = 0;
 }
@@ -316,21 +441,24 @@ static void luf_reset_all(IState *s, uint32_t count) {
 }
 
 static void luf_join_states(IState *dst, const IState *a, const IState *b, uint32_t base_vars) {
-    uint32_t p_i[RAIN_ENV_COUNT_MAX];
-    uint32_t p_j[RAIN_ENV_COUNT_MAX];
-    int64_t p_d[RAIN_ENV_COUNT_MAX];
+    if (base_vars <= 1u) {
+        luf_reset_all(dst, base_vars);
+        return;
+    }
+    size_t mark = dst->arena->offset_bytes;
+    uint32_t *p_i = (uint32_t *)arena_alloc(dst->arena, sizeof(uint32_t) * (size_t)base_vars);
+    uint32_t *p_j = (uint32_t *)arena_alloc(dst->arena, sizeof(uint32_t) * (size_t)base_vars);
+    int64_t *p_d = (int64_t *)arena_alloc(dst->arena, sizeof(int64_t) * (size_t)base_vars);
     uint32_t cnt = 0u;
     for (uint32_t i = 0u; i < base_vars; i++) {
         for (uint32_t j = i + 1u; j < base_vars; j++) {
             int64_t da = 0;
             int64_t db = 0;
             if (luf_diff_idx(a, j, i, &da) && luf_diff_idx(b, j, i, &db) && da == db) {
-                if (cnt < RAIN_ENV_COUNT_MAX) {
-                    p_i[cnt] = i;
-                    p_j[cnt] = j;
-                    p_d[cnt] = da;
-                    cnt += 1u;
-                }
+                p_i[cnt] = i;
+                p_j[cnt] = j;
+                p_d[cnt] = da;
+                cnt += 1u;
                 break;
             }
         }
@@ -339,6 +467,7 @@ static void luf_join_states(IState *dst, const IState *a, const IState *b, uint3
     for (uint32_t k = 0u; k < cnt; k++) {
         luf_union(dst, p_j[k], p_i[k], p_d[k]);
     }
+    dst->arena->offset_bytes = mark;
 }
 
 static void istate_invalidate_var(IState *s, const char *name, bool keep_lt_len);
@@ -347,7 +476,7 @@ static void istate_push(IState *s, const char *name, const TypeRef *ty, Interval
     assert(s != NULL);
     assert(name != NULL);
     istate_invalidate_var(s, name, false);
-    if (s->var_count >= RAIN_ENV_COUNT_MAX) { return; }
+    if (!istate_ensure_var_cap(s, s->var_count + 1u)) { return; }
     uint32_t idx = s->var_count++;
     IVar *v = &s->vars[idx];
     memset(v, 0, sizeof(*v));
@@ -388,7 +517,7 @@ static void istate_add_fact(IState *s, RelFactKind kind, const char *lhs,
     for (uint32_t i = 0u; i < s->fact_count; i++) {
         if (fact_eq(&s->facts[i], &rf)) { return; }
     }
-    if (s->fact_count < RAIN_FACT_MAX) {
+    if (istate_ensure_fact_cap(s, s->fact_count + 1u)) {
         s->facts[s->fact_count++] = rf;
     }
 }
@@ -1019,9 +1148,11 @@ static bool is_fn_value(const TypeRef *ty) {
     return ty != NULL && ty->fn_sig != NULL;
 }
 
-static CaptureSet all_captures(uint32_t count) {
-    CaptureSet writes = {0};
-    assert(count <= RAIN_ENV_COUNT_MAX);
+static CaptureSet all_captures(RainArena *arena, uint32_t count) {
+    CaptureSet writes = {NULL, 0u};
+    if (count == 0u) { return writes; }
+    uint32_t nw = (count + 63u) / 64u;
+    capset_ensure(arena, &writes, nw);
     for (uint32_t i = 0u; i < count; i++) {
         writes.words[i / 64u] |= UINT64_C(1) << (i % 64u);
     }
@@ -1031,16 +1162,18 @@ static CaptureSet all_captures(uint32_t count) {
 static void include_named_callback(CaptureSet *writes, const IState *s, const char *name) {
     const IVar *v = istate_find_c(s, name);
     if (v == NULL) {
-        *writes = all_captures(s->var_count);
+        *writes = all_captures(s->arena, s->var_count);
         return;
     }
-    for (size_t i = 0u; i < sizeof(writes->words) / sizeof(uint64_t); i++) {
+    if (v->callback_writes.word_count == 0u) { return; }
+    capset_ensure(s->arena, writes, v->callback_writes.word_count);
+    for (uint32_t i = 0u; i < v->callback_writes.word_count; i++) {
         writes->words[i] |= v->callback_writes.words[i];
     }
 }
 
 static CaptureSet callback_writes(const IState *s, const Expr *e) {
-    CaptureSet writes = {0};
+    CaptureSet writes = {NULL, 0u};
     if (e == NULL || !is_fn_value(e->resolved_type) || e->kind == EX_FN_REF) { return writes; }
     if (e->kind == EX_VAR) {
         include_named_callback(&writes, s, e->u.var_name);
@@ -1050,12 +1183,14 @@ static CaptureSet callback_writes(const IState *s, const Expr *e) {
             const ClosureCapture *cc = &cd->captures[k];
             int32_t idx = istate_find_idx(s, cc->name);
             if (cc->is_mut && idx >= 0) {
-                writes.words[(uint32_t)idx / 64u] |= UINT64_C(1) << ((uint32_t)idx % 64u);
+                uint32_t u = (uint32_t)idx;
+                capset_ensure(s->arena, &writes, u / 64u + 1u);
+                writes.words[u / 64u] |= UINT64_C(1) << (u % 64u);
             }
             if (is_fn_value(cc->type_ref)) { include_named_callback(&writes, s, cc->name); }
         }
     } else {
-        writes = all_captures(s->var_count);
+        writes = all_captures(s->arena, s->var_count);
     }
     return writes;
 }
@@ -1065,7 +1200,7 @@ static void modset_add(ModSet *ms, const char *name, bool len_changed);
 static void apply_callback_writes(IState *s, CaptureSet writes, ModSet *ms) {
     assert(s != NULL);
     for (uint32_t i = 0u; i < s->var_count; i++) {
-        if ((writes.words[i / 64u] & (UINT64_C(1) << (i % 64u))) == 0u) { continue; }
+        if (!capset_has(&writes, i)) { continue; }
         IVar *v = &s->vars[i];
         bool shadowed = istate_find_idx(s, v->name) != (int32_t)i;
         if (ms != NULL) {
@@ -1184,6 +1319,8 @@ static bool check_iv_block(IChecker *ic, Stmt **stmts, uint32_t count, IState *s
 
 static Interval eval_when_iv(IChecker *ic, const Expr *e, IState *s) {
     size_t mark = ic->arena->offset_bytes;
+    LoopEdge *saved_edge = ic->edge;
+    ic->edge = NULL;
     for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
         const WhenArm *arm = &e->u.when_ex.arms[a];
         IState *ws = istate_clone(ic, s);
@@ -1194,7 +1331,8 @@ static Interval eval_when_iv(IChecker *ic, const Expr *e, IState *s) {
         }
         (void)check_iv_block(ic, arm->body, arm->body_count, ws);
     }
-    ic->arena->offset_bytes = mark;
+    ic->edge = saved_edge;
+    if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
     return iv_top();
 }
 
@@ -1210,14 +1348,17 @@ static Interval eval_closure_iv(IChecker *ic, const Expr *e, IState *s) {
         istate_push(cs, cd->params[i].name, cd->params[i].type_ref, iv_top());
         if (is_fn_value(cd->params[i].type_ref)) {
             IVar *v = istate_find(cs, cd->params[i].name);
-            if (v != NULL) { v->callback_writes = all_captures(s->var_count); }
+            if (v != NULL) { v->callback_writes = all_captures(cs->arena, s->var_count); }
         }
     }
     uint32_t prev_effs = ic->effs;
+    LoopEdge *saved_edge = ic->edge;
     ic->effs = cd->used_effects;
+    ic->edge = NULL;
     (void)check_iv_block(ic, cd->body, cd->body_count, cs);
     ic->effs = prev_effs;
-    ic->arena->offset_bytes = mark;
+    ic->edge = saved_edge;
+    if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
     return iv_top();
 }
 
@@ -1225,10 +1366,13 @@ static Interval eval_isolate_iv(IChecker *ic, const Expr *e, IState *s) {
     size_t mark = ic->arena->offset_bytes;
     IState *is = istate_clone(ic, s);
     uint32_t prev_effs = ic->effs;
+    LoopEdge *saved_edge = ic->edge;
     ic->effs |= EFF_PANIC;
+    ic->edge = NULL;
     (void)check_iv_block(ic, e->u.isolate_ex.body, e->u.isolate_ex.body_count, is);
     ic->effs = prev_effs;
-    ic->arena->offset_bytes = mark;
+    ic->edge = saved_edge;
+    if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
     return iv_top();
 }
 
@@ -1528,13 +1672,26 @@ static void modset_add(ModSet *ms, const char *name, bool len_changed) {
             return;
         }
     }
-    if (ms->count < RAIN_MOD_MAX) {
-        strncpy(ms->names[ms->count], name, RAIN_IDENT_LEN_MAX - 1u);
-        ms->len_changed[ms->count] = len_changed;
-        ms->count += 1u;
-    } else {
-        ms->overflowed = true;
+    if (ms->count >= ms->cap) {
+        uint32_t cn = ms->cap;
+        uint32_t cl = ms->cap;
+        char (*nn)[RAIN_IDENT_LEN_MAX] = (char (*)[RAIN_IDENT_LEN_MAX])arena_grow_array(
+            ms->bindings->arena, ms->names, ms->count, &cn,
+            sizeof(ms->names[0]), RAIN_TABLE_HARD_MAX);
+        if (nn == NULL) { ms->overflowed = true; return; }
+        bool *nl = (bool *)arena_grow_array(
+            ms->bindings->arena, ms->len_changed, ms->count, &cl,
+            sizeof(bool), RAIN_TABLE_HARD_MAX);
+        if (nl == NULL) { ms->overflowed = true; return; }
+        assert(cn == cl);
+        ms->names = nn;
+        ms->len_changed = nl;
+        ms->cap = cn;
     }
+    strncpy(ms->names[ms->count], name, RAIN_IDENT_LEN_MAX - 1u);
+    ms->names[ms->count][RAIN_IDENT_LEN_MAX - 1u] = '\0';
+    ms->len_changed[ms->count] = len_changed;
+    ms->count += 1u;
 }
 
 static bool modset_has(const ModSet *ms, const char *name) {
@@ -1632,12 +1789,15 @@ static void collect_let_mods(const Program *prog, const Stmt *st, ModSet *ms) {
     collect_expr_mods(prog, init, ms);
     if (!is_fn_value(st->u.let_st.inferred_type)) { return; }
     IState *s = ms->bindings;
-    if (s->var_count == RAIN_ENV_COUNT_MAX) { ms->overflowed = true; return; }
+    if (!istate_ensure_var_cap(s, s->var_count + 1u)) { ms->overflowed = true; return; }
     CaptureSet writes = callback_writes(s, init);
-    IVar *v = &s->vars[s->var_count++];
+    uint32_t idx = s->var_count++;
+    IVar *v = &s->vars[idx];
     memset(v, 0, sizeof(*v));
     strncpy(v->name, st->u.let_st.name, RAIN_IDENT_LEN_MAX - 1u);
     v->callback_writes = writes;
+    s->luf_parent[idx] = (int32_t)idx;
+    s->luf_delta[idx] = 0;
 }
 
 static void collect_block_mods(const Program *prog, Stmt *const *stmts,
@@ -1805,7 +1965,7 @@ static void capture_loop_edge(IChecker *ic, const IState *s, StmtKind kind) {
     LoopEdge *edge = ic->edge;
     if (edge == NULL || edge->kind != kind) { return; }
     if (!edge->reached) {
-        *edge->state = *s;
+        istate_copy_from(edge->state, s);
         istate_pop_to(edge->state, edge->base);
         edge->reached = true;
         return;
@@ -1814,7 +1974,7 @@ static void capture_loop_edge(IChecker *ic, const IState *s, StmtKind kind) {
     IState *out = istate_clone(ic, s);
     istate_pop_to(out, edge->base);
     istate_join(edge->state, out);
-    ic->arena->offset_bytes = mark;
+    if (istate_all_before(edge->state, mark)) { ic->arena->offset_bytes = mark; }
 }
 
 static bool check_iv_if(IChecker *ic, Stmt *st, IState *s) {
@@ -1832,16 +1992,16 @@ static bool check_iv_if(IChecker *ic, Stmt *st, IState *s) {
         : false;
     istate_pop_to(es, base_vars);
     if (tret && !eret) {
-        *s = *es;
+        istate_copy_from(s, es);
         s->var_count = base_vars;
     } else if (eret && !tret) {
-        *s = *ts;
+        istate_copy_from(s, ts);
         s->var_count = base_vars;
     } else if (!tret && !eret) {
-        *s = *ts;
+        istate_copy_from(s, ts);
         istate_join(s, es);
     }
-    ic->arena->offset_bytes = mark;
+    if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
     return tret && eret;
 }
 
@@ -2010,13 +2170,13 @@ static bool check_loop_pass(IChecker *ic, const ILoop *loop, IState *body, LoopE
 static bool widen_loop_pass(IChecker *ic, const ILoop *loop, IState *head, const ModSet *ms) {
     size_t mark = ic->arena->offset_bytes;
     IState *body = istate_clone(ic, head);
-    LoopEdge back = {arena_alloc(ic->arena, sizeof(IState)), head->var_count, ST_CONTINUE, false};
+    LoopEdge back = {istate_new(ic->arena), head->var_count, ST_CONTINUE, false};
     ic->dry_depth++;
     bool stopped = check_loop_pass(ic, loop, body, &back);
     ic->dry_depth--;
     bool widened = !stopped && widen_from_body(head, body, ms);
     if (back.reached && widen_from_body(head, back.state, ms)) { widened = true; }
-    ic->arena->offset_bytes = mark;
+    if (istate_all_before(head, mark)) { ic->arena->offset_bytes = mark; }
     return widened;
 }
 
@@ -2029,8 +2189,8 @@ static void check_iv_loop(IChecker *ic, Stmt *st, IState *s) {
     loop_prep_head(head, &ms);
     if (ic->dry_depth >= 3u) {
         widen_modset_top(head, &ms);
-        *s = *head;
-        ic->arena->offset_bytes = mark;
+        istate_copy_from(s, head);
+        if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
         return;
     }
     if (loop.cond != NULL) { seed_while_bound(ic, loop.cond, s, &ms, head); }
@@ -2038,13 +2198,13 @@ static void check_iv_loop(IChecker *ic, Stmt *st, IState *s) {
         if (!widen_loop_pass(ic, &loop, head, &ms)) { break; }
         if (iter == 7u) { widen_modset_top(head, &ms); }
     }
-    LoopEdge exit = {arena_alloc(ic->arena, sizeof(IState)), head->var_count, ST_BREAK, false};
+    LoopEdge exit = {istate_new(ic->arena), head->var_count, ST_BREAK, false};
     IState *body = istate_clone(ic, head);
     bool dry = ic->dry_depth != 0u;
     if (dry) { ic->dry_depth++; }
     (void)check_loop_pass(ic, &loop, body, &exit);
     if (dry) { ic->dry_depth--; }
-    *s = *head;
+    istate_copy_from(s, head);
     if (loop.cond != NULL) {
         ic->dry_depth++;
         (void)eval_expr_iv(ic, loop.cond, s, true);
@@ -2052,7 +2212,7 @@ static void check_iv_loop(IChecker *ic, Stmt *st, IState *s) {
         apply_cond_fact(ic, s, loop.cond, false);
     }
     if (exit.reached) { istate_join(s, exit.state); }
-    ic->arena->offset_bytes = mark;
+    if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
 }
 
 static void bind_var_from_expr(const Program *prog, IState *s, const char *name,
@@ -2064,15 +2224,15 @@ static void bind_var_from_expr(const Program *prog, IState *s, const char *name,
     bool has_luf = extract_var_plus_const(prog, s, init, luf_src, &luf_off) &&
                    strcmp(luf_src, name) != 0;
     int32_t luf_src_idx = has_luf ? istate_find_idx(s, luf_src) : -1;
-    RelFact copy_facts[RAIN_FACT_MAX];
+    RelFact *copy_facts = NULL;
     uint32_t copy_cnt = 0u;
-    if (init->kind == EX_VAR && strcmp(init->u.var_name, name) != 0) {
+    if (init->kind == EX_VAR && strcmp(init->u.var_name, name) != 0 && s->fact_count > 0u) {
+        copy_facts = (RelFact *)arena_alloc(s->arena, sizeof(RelFact) * (size_t)s->fact_count);
         const char *src = init->u.var_name;
         for (uint32_t i = 0u; i < s->fact_count; i++) {
             RelFact f = s->facts[i];
             if ((f.kind == RF_VAR_LT_LEN || f.kind == RF_VAR_LE_LEN) &&
-                strcmp(f.lhs, src) == 0 && strcmp(f.rhs, name) != 0 &&
-                copy_cnt < RAIN_FACT_MAX) {
+                strcmp(f.lhs, src) == 0 && strcmp(f.rhs, name) != 0) {
                 copy_facts[copy_cnt++] = f;
             }
         }
@@ -2332,10 +2492,10 @@ static bool check_iv_match(IChecker *ic, Stmt *st, IState *s) {
         }
     }
     if (!all_ret && has_out) {
-        *s = *joined;
+        istate_copy_from(s, joined);
         s->var_count = base_v;
     }
-    ic->arena->offset_bytes = mark;
+    if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
     return all_ret;
 }
 
@@ -2428,24 +2588,24 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
-    size_t mark = arena->offset_bytes;
+    RainArena iv_sc = arena_carve_top(arena, (size_t)RAIN_ENV_SCRATCH_BYTES);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         FnDef *fn = &prog->fns[i];
         if (fn->is_extern || fn->is_derived) { continue; }
-        IChecker ic = {arena, prog, dl, fn->effects, 0u, NULL};
-        IState *s = (IState *)arena_alloc(arena, sizeof(IState));
-        memset(s, 0, sizeof(*s));
+        iv_sc.offset_bytes = 0u;
+        IChecker ic = {&iv_sc, prog, dl, fn->effects, 0u, NULL};
+        IState *s = istate_new(&iv_sc);
         for (uint32_t p = 0u; p < fn->param_count; p++) {
             istate_push(s, fn->params[p].name, fn->params[p].type_ref, iv_top());
         }
         (void)check_iv_block(&ic, fn->body, fn->body_count, s);
-        arena->offset_bytes = mark;
     }
     for (uint32_t t = 0u; t < prog->test_count; t++) {
-        IChecker ic = {arena, prog, dl, 0u, 0u, NULL};
-        IState *s = (IState *)arena_alloc(arena, sizeof(IState));
-        memset(s, 0, sizeof(*s));
+        iv_sc.offset_bytes = 0u;
+        IChecker ic = {&iv_sc, prog, dl, 0u, 0u, NULL};
+        IState *s = istate_new(&iv_sc);
         (void)check_iv_block(&ic, prog->tests[t].body, prog->tests[t].body_count, s);
-        arena->offset_bytes = mark;
     }
+    iv_sc.offset_bytes = iv_sc.capacity_bytes;
+    arena_release_top(arena, &iv_sc);
 }

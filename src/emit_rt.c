@@ -11,30 +11,39 @@ typedef struct {
 } ResultDropInfo;
 
 typedef struct {
-    char results[RAIN_RESULT_TYPE_MAX][128];
+    RainArena *arena;
+    char (*results)[128];
     uint32_t result_count;
-    ResultDropInfo res_drops[RAIN_RESULT_TYPE_MAX];
+    uint32_t result_cap;
+    ResultDropInfo *res_drops;
     uint32_t res_drop_count;
-    char res_fwds[RAIN_RESULT_TYPE_MAX][128];
+    uint32_t res_drop_cap;
+    char (*res_fwds)[128];
     uint32_t res_fwd_count;
-    char arenas[RAIN_ARENA_TYPE_MAX][128];
-    const TypeRef *arena_types[RAIN_ARENA_TYPE_MAX];
+    uint32_t res_fwd_cap;
+    char (*arenas)[128];
+    const TypeRef **arena_types;
     uint32_t arena_count;
-    char pools[RAIN_ARENA_TYPE_MAX][128];
-    const TypeRef *pool_types[RAIN_ARENA_TYPE_MAX];
+    uint32_t arena_cap;
+    char (*pools)[128];
+    const TypeRef **pool_types;
     uint32_t pool_count;
-    char lists[RAIN_ARENA_TYPE_MAX][128];
-    const TypeRef *list_types[RAIN_ARENA_TYPE_MAX];
+    uint32_t pool_cap;
+    char (*lists)[128];
+    const TypeRef **list_types;
     uint32_t list_count;
-    char cowns[RAIN_COWN_TYPE_MAX][128];
-    const TypeRef *cown_types[RAIN_COWN_TYPE_MAX];
+    uint32_t list_cap;
+    char (*cowns)[128];
+    const TypeRef **cown_types;
     uint32_t cown_count;
-    char fns[RAIN_FN_TYPE_MAX][128];
-    const TypeRef *fn_types[RAIN_FN_TYPE_MAX];
+    uint32_t cown_cap;
+    char (*fns)[128];
+    const TypeRef **fn_types;
+    bool *fn_done;
     uint32_t fn_count;
-    bool fn_done[RAIN_FN_TYPE_MAX];
-    bool s_done[RAIN_DECL_COUNT_MAX];
-    bool e_done[RAIN_DECL_COUNT_MAX];
+    uint32_t fn_cap;
+    bool *s_done;
+    bool *e_done;
     const Program *prog;
     MapSetTable *mst;
     DiagList *dl;
@@ -304,6 +313,23 @@ void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, 
 
 static void emit_val_type_ready(TypeCollector *tc, const TypeRef *ty, uint32_t depth);
 
+static bool tc_grow_name_type(RainArena *arena, char (**names)[128], const TypeRef ***types,
+                              uint32_t count, uint32_t *cap) {
+    uint32_t cn = *cap;
+    uint32_t ct = *cap;
+    char (*nn)[128] = (char (*)[128])arena_grow_array(
+        arena, *names, count, &cn, 128u, RAIN_TABLE_HARD_MAX);
+    if (nn == NULL) { return false; }
+    const TypeRef **nt = (const TypeRef **)arena_grow_array(
+        arena, *types, count, &ct, sizeof(const TypeRef *), RAIN_TABLE_HARD_MAX);
+    if (nt == NULL) { return false; }
+    assert(cn == ct);
+    *names = nn;
+    *types = nt;
+    *cap = cn;
+    return true;
+}
+
 static bool has_res_fwd(const TypeCollector *tc, const char *rname) {
     for (uint32_t i = 0u; i < tc->res_fwd_count; i++) {
         if (strcmp(tc->res_fwds[i], rname) == 0) {
@@ -321,8 +347,13 @@ static void emit_result_fwd(TypeCollector *tc, const TypeRef *ty) {
     emit_result_fwd(tc, ty->arg1);
     char rname[128];
     c_type_name(ty, rname);
-    if (has_res_fwd(tc, rname) || tc->res_fwd_count >= RAIN_RESULT_TYPE_MAX) {
-        return;
+    if (has_res_fwd(tc, rname)) { return; }
+    if (tc->res_fwd_count >= tc->res_fwd_cap) {
+        char (*next)[128] = (char (*)[128])arena_grow_array(
+            tc->arena, tc->res_fwds, tc->res_fwd_count, &tc->res_fwd_cap,
+            128u, RAIN_TABLE_HARD_MAX);
+        if (next == NULL) { return; }
+        tc->res_fwds = next;
     }
     strcpy(tc->res_fwds[tc->res_fwd_count++], rname);
     fprintf(tc->out, "typedef struct %s %s;\n", rname, rname);
@@ -341,22 +372,36 @@ static void emit_result_typedef_depth(TypeCollector *tc, const TypeRef *ty, uint
             return;
         }
     }
-    if (tc->result_count >= RAIN_RESULT_TYPE_MAX) {
-        diag_add(tc->dl, "R003", 1u, 1u, "too many Result instantiations", "keep <= 128");
-        return;
+    if (tc->result_count >= tc->result_cap) {
+        char (*next)[128] = (char (*)[128])arena_grow_array(
+            tc->arena, tc->results, tc->result_count, &tc->result_cap,
+            128u, RAIN_TABLE_HARD_MAX);
+        if (next == NULL) {
+            diag_add(tc->dl, "R003", 1u, 1u, "too many Result instantiations", "split module");
+            return;
+        }
+        tc->results = next;
     }
     strcpy(tc->results[tc->result_count++], rname);
     bool d0 = type_needs_drop(tc->prog, ty->arg0, 0u);
     bool d1 = type_needs_drop(tc->prog, ty->arg1, 0u);
-    if ((d0 || d1) && tc->res_drop_count < RAIN_RESULT_TYPE_MAX) {
-        ResultDropInfo *ri = &tc->res_drops[tc->res_drop_count++];
-        memset(ri, 0, sizeof(*ri));
-        c_mangle_name(ty, ri->mangle);
-        snprintf(ri->ctype, sizeof(ri->ctype), "%s", rname);
-        ri->drop0 = d0;
-        ri->drop1 = d1;
-        if (d0) { c_mangle_name(ty->arg0, ri->m0); }
-        if (d1) { c_mangle_name(ty->arg1, ri->m1); }
+    if (d0 || d1) {
+        if (tc->res_drop_count >= tc->res_drop_cap) {
+            ResultDropInfo *nd = (ResultDropInfo *)arena_grow_array(
+                tc->arena, tc->res_drops, tc->res_drop_count, &tc->res_drop_cap,
+                sizeof(ResultDropInfo), RAIN_TABLE_HARD_MAX);
+            if (nd != NULL) { tc->res_drops = nd; }
+        }
+        if (tc->res_drop_count < tc->res_drop_cap) {
+            ResultDropInfo *ri = &tc->res_drops[tc->res_drop_count++];
+            memset(ri, 0, sizeof(*ri));
+            c_mangle_name(ty, ri->mangle);
+            snprintf(ri->ctype, sizeof(ri->ctype), "%s", rname);
+            ri->drop0 = d0;
+            ri->drop1 = d1;
+            if (d0) { c_mangle_name(ty->arg0, ri->m0); }
+            if (d1) { c_mangle_name(ty->arg1, ri->m1); }
+        }
     }
     char a0[128];
     char a1[128];
@@ -382,8 +427,10 @@ static void record_arena_elem(TypeCollector *tc, const TypeRef *elem_ty) {
     for (uint32_t i = 0u; i < tc->arena_count; i++) {
         if (strcmp(tc->arenas[i], m) == 0) { return; }
     }
-    if (tc->arena_count >= RAIN_ARENA_TYPE_MAX) {
-        diag_add(tc->dl, "R003", 1u, 1u, "too many Arena element types", "keep <= 64");
+    if (tc->arena_count >= tc->arena_cap &&
+        !tc_grow_name_type(tc->arena, &tc->arenas, &tc->arena_types,
+                           tc->arena_count, &tc->arena_cap)) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many Arena element types", "split module");
         return;
     }
     snprintf(tc->arenas[tc->arena_count], sizeof(tc->arenas[0]), "%s", m);
@@ -399,8 +446,10 @@ static void record_cown_elem(TypeCollector *tc, const TypeRef *elem_ty) {
     for (uint32_t i = 0u; i < tc->cown_count; i++) {
         if (strcmp(tc->cowns[i], m) == 0) { return; }
     }
-    if (tc->cown_count >= RAIN_COWN_TYPE_MAX) {
-        diag_add(tc->dl, "R003", 1u, 1u, "too many Cown element types", "keep <= 64");
+    if (tc->cown_count >= tc->cown_cap &&
+        !tc_grow_name_type(tc->arena, &tc->cowns, &tc->cown_types,
+                           tc->cown_count, &tc->cown_cap)) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many Cown element types", "split module");
         return;
     }
     snprintf(tc->cowns[tc->cown_count], sizeof(tc->cowns[0]), "%s", m);
@@ -416,8 +465,10 @@ static void record_list_elem(TypeCollector *tc, const TypeRef *elem_ty) {
     for (uint32_t i = 0u; i < tc->list_count; i++) {
         if (strcmp(tc->lists[i], m) == 0) { return; }
     }
-    if (tc->list_count >= RAIN_ARENA_TYPE_MAX) {
-        diag_add(tc->dl, "R003", 1u, 1u, "too many List element types", "keep <= 64");
+    if (tc->list_count >= tc->list_cap &&
+        !tc_grow_name_type(tc->arena, &tc->lists, &tc->list_types,
+                           tc->list_count, &tc->list_cap)) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many List element types", "split module");
         return;
     }
     snprintf(tc->lists[tc->list_count], sizeof(tc->lists[0]), "%s", m);
@@ -433,8 +484,10 @@ static void record_pool_elem(TypeCollector *tc, const TypeRef *elem_ty) {
     for (uint32_t i = 0u; i < tc->pool_count; i++) {
         if (strcmp(tc->pools[i], m) == 0) { return; }
     }
-    if (tc->pool_count >= RAIN_ARENA_TYPE_MAX) {
-        diag_add(tc->dl, "R003", 1u, 1u, "too many Pool element types", "keep <= 64");
+    if (tc->pool_count >= tc->pool_cap &&
+        !tc_grow_name_type(tc->arena, &tc->pools, &tc->pool_types,
+                           tc->pool_count, &tc->pool_cap)) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many Pool element types", "split module");
         return;
     }
     snprintf(tc->pools[tc->pool_count], sizeof(tc->pools[0]), "%s", m);
@@ -459,17 +512,37 @@ static void record_map_kv(TypeCollector *tc, const TypeRef *kt, const TypeRef *v
     record_list_elem(tc, kt);
     char mn[128];
     c_map_mangle_suffix(kt, vt, mn);
-    for (uint32_t i = 0u; i < tc->mst->map_count; i++) {
-        if (strcmp(tc->mst->map_mangles[i], mn) == 0) { return; }
+    MapSetTable *mst = tc->mst;
+    for (uint32_t i = 0u; i < mst->map_count; i++) {
+        if (strcmp(mst->map_mangles[i], mn) == 0) { return; }
     }
-    if (tc->mst->map_count >= RAIN_ARENA_TYPE_MAX) {
-        diag_add(tc->dl, "R003", 1u, 1u, "too many Map instantiations", "keep <= 64");
-        return;
+    if (mst->map_count >= mst->map_cap) {
+        uint32_t cm = mst->map_cap;
+        uint32_t ck = mst->map_cap;
+        uint32_t cv = mst->map_cap;
+        char (*nm)[128] = (char (*)[128])arena_grow_array(
+            tc->arena, mst->map_mangles, mst->map_count, &cm, 128u, RAIN_TABLE_HARD_MAX);
+        const TypeRef **nk = nm ? (const TypeRef **)arena_grow_array(
+            tc->arena, mst->map_keys, mst->map_count, &ck,
+            sizeof(const TypeRef *), RAIN_TABLE_HARD_MAX) : NULL;
+        const TypeRef **nv = nk ? (const TypeRef **)arena_grow_array(
+            tc->arena, mst->map_vals, mst->map_count, &cv,
+            sizeof(const TypeRef *), RAIN_TABLE_HARD_MAX) : NULL;
+        if (nv == NULL) {
+            diag_add(tc->dl, "R003", 1u, 1u, "too many Map instantiations", "split module");
+            return;
+        }
+        assert(cm == ck);
+        assert(cm == cv);
+        mst->map_mangles = nm;
+        mst->map_keys = nk;
+        mst->map_vals = nv;
+        mst->map_cap = cm;
     }
-    uint32_t idx = tc->mst->map_count++;
-    snprintf(tc->mst->map_mangles[idx], sizeof(tc->mst->map_mangles[0]), "%s", mn);
-    tc->mst->map_keys[idx] = kt;
-    tc->mst->map_vals[idx] = vt;
+    uint32_t idx = mst->map_count++;
+    snprintf(mst->map_mangles[idx], sizeof(mst->map_mangles[0]), "%s", mn);
+    mst->map_keys[idx] = kt;
+    mst->map_vals[idx] = vt;
 }
 
 static void record_set_key(TypeCollector *tc, const TypeRef *kt) {
@@ -477,16 +550,19 @@ static void record_set_key(TypeCollector *tc, const TypeRef *kt) {
     assert(tc->mst != NULL);
     char km[128];
     c_mangle_name(kt, km);
-    for (uint32_t i = 0u; i < tc->mst->set_count; i++) {
-        if (strcmp(tc->mst->set_mangles[i], km) == 0) { return; }
+    MapSetTable *mst = tc->mst;
+    for (uint32_t i = 0u; i < mst->set_count; i++) {
+        if (strcmp(mst->set_mangles[i], km) == 0) { return; }
     }
-    if (tc->mst->set_count >= RAIN_ARENA_TYPE_MAX) {
-        diag_add(tc->dl, "R003", 1u, 1u, "too many Set instantiations", "keep <= 64");
+    if (mst->set_count >= mst->set_cap &&
+        !tc_grow_name_type(tc->arena, &mst->set_mangles, &mst->set_keys,
+                           mst->set_count, &mst->set_cap)) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many Set instantiations", "split module");
         return;
     }
-    uint32_t idx = tc->mst->set_count++;
-    snprintf(tc->mst->set_mangles[idx], sizeof(tc->mst->set_mangles[0]), "%s", km);
-    tc->mst->set_keys[idx] = kt;
+    uint32_t idx = mst->set_count++;
+    snprintf(mst->set_mangles[idx], sizeof(mst->set_mangles[0]), "%s", km);
+    mst->set_keys[idx] = kt;
 }
 
 static void record_fn_type(TypeCollector *tc, const TypeRef *ty) {
@@ -497,9 +573,28 @@ static void record_fn_type(TypeCollector *tc, const TypeRef *ty) {
     for (uint32_t i = 0u; i < tc->fn_count; i++) {
         if (strcmp(tc->fns[i], fm) == 0) { return; }
     }
-    if (tc->fn_count >= RAIN_FN_TYPE_MAX) {
-        diag_add(tc->dl, "R003", 1u, 1u, "too many distinct fn(...) types", "keep <= 64");
-        return;
+    if (tc->fn_count >= tc->fn_cap) {
+        uint32_t cf = tc->fn_cap;
+        uint32_t ct = tc->fn_cap;
+        uint32_t cd = tc->fn_cap;
+        char (*nf)[128] = (char (*)[128])arena_grow_array(
+            tc->arena, tc->fns, tc->fn_count, &cf, 128u, RAIN_TABLE_HARD_MAX);
+        const TypeRef **nt = nf ? (const TypeRef **)arena_grow_array(
+            tc->arena, tc->fn_types, tc->fn_count, &ct,
+            sizeof(const TypeRef *), RAIN_TABLE_HARD_MAX) : NULL;
+        bool *nd = nt ? (bool *)arena_grow_array(
+            tc->arena, tc->fn_done, tc->fn_count, &cd,
+            sizeof(bool), RAIN_TABLE_HARD_MAX) : NULL;
+        if (nd == NULL) {
+            diag_add(tc->dl, "R003", 1u, 1u, "too many distinct fn(...) types", "split module");
+            return;
+        }
+        assert(cf == ct);
+        assert(cf == cd);
+        tc->fns = nf;
+        tc->fn_types = nt;
+        tc->fn_done = nd;
+        tc->fn_cap = cf;
     }
     uint32_t idx = tc->fn_count++;
     snprintf(tc->fns[idx], sizeof(tc->fns[0]), "%s", fm);
@@ -2032,21 +2127,7 @@ static void emit_runtime_headers(FILE *o) {
           "}\n", o);
 }
 
-void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagList *dl) {
-    assert(o != NULL);
-    assert(prog != NULL);
-    assert(mst != NULL);
-    assert(dl != NULL);
-    emit_runtime_headers(o);
-    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_exp = 0LL;\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_got = 0LL;\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_fail_line = 0LL;\n");
-    fprintf(o, "__attribute__((weak)) _Thread_local bool g_rain_test_has_eq = false;\n");
-    fprintf(o, "typedef struct { pthread_mutex_t mu; _Atomic uint64_t version; uint64_t cid; }"
-               " Rain_CownHeader;\n");
-    emit_fiber_runtime(o);
-    emit_sim_core_runtime(o);
-    emit_isolate_runtime(o);
+static void emit_builtin_runtime_types(FILE *o) {
     fprintf(o, "enum { RAIN_BYTES_SSO_MAX = 23u, RAIN_BYTES_HEAP_TAG = 0xFFu };\n");
     fprintf(o, "typedef struct { union { struct { uint8_t *ptr; uint32_t len; uint32_t cap; } "
                "heap; uint8_t inl[RAIN_BYTES_SSO_MAX+1u]; } u; uint8_t pad[7]; "
@@ -2065,12 +2146,41 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     fprintf(o, "typedef struct { int fd; } Rain_UnixStream;\n");
     fprintf(o, "typedef struct { int64_t size; bool is_dir; int64_t mtime_ms; } "
                "Rain_FileStat;\n\n");
+}
+
+void emit_runtime_preamble(RainArena *arena, FILE *o, const Program *prog,
+                           MapSetTable *mst, DiagList *dl) {
+    assert(arena != NULL);
+    assert(o != NULL);
+    assert(prog != NULL);
+    assert(mst != NULL);
+    assert(dl != NULL);
+    emit_runtime_headers(o);
+    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_exp = 0LL;\n");
+    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_got = 0LL;\n");
+    fprintf(o, "__attribute__((weak)) _Thread_local int64_t g_rain_test_fail_line = 0LL;\n");
+    fprintf(o, "__attribute__((weak)) _Thread_local bool g_rain_test_has_eq = false;\n");
+    fprintf(o, "typedef struct { pthread_mutex_t mu; _Atomic uint64_t version; uint64_t cid; }"
+               " Rain_CownHeader;\n");
+    emit_fiber_runtime(o);
+    emit_sim_core_runtime(o);
+    emit_isolate_runtime(o);
+    emit_builtin_runtime_types(o);
     TypeCollector tc;
     memset(&tc, 0, sizeof(tc));
+    tc.arena = arena;
     tc.prog = prog;
     tc.mst = mst;
     tc.dl = dl;
     tc.out = o;
+    if (prog->struct_count > 0u) {
+        tc.s_done = (bool *)arena_alloc(arena, sizeof(bool) * (size_t)prog->struct_count);
+        memset(tc.s_done, 0, sizeof(bool) * (size_t)prog->struct_count);
+    }
+    if (prog->enum_count > 0u) {
+        tc.e_done = (bool *)arena_alloc(arena, sizeof(bool) * (size_t)prog->enum_count);
+        memset(tc.e_done, 0, sizeof(bool) * (size_t)prog->enum_count);
+    }
     emit_user_fwd_and_collect(o, prog, &tc);
     emit_slab_container_typedefs(o, &tc);
     emit_all_user_and_result_types(o, prog, &tc);
@@ -2084,10 +2194,12 @@ void emit_runtime_preamble(FILE *o, const Program *prog, MapSetTable *mst, DiagL
     emit_sim_io_runtime(o);
     emit_cap_runtime(o);
     emit_sys_runtime(o);
-    bool wire_done[RAIN_DECL_COUNT_MAX];
-    memset(wire_done, 0, sizeof(wire_done));
-    for (uint32_t i = 0u; i < prog->struct_count; i++) {
-        emit_all_wire_ops(o, prog, wire_done, i, 0u);
+    if (prog->struct_count > 0u) {
+        bool *wire_done = (bool *)arena_alloc(arena, sizeof(bool) * (size_t)prog->struct_count);
+        memset(wire_done, 0, sizeof(bool) * (size_t)prog->struct_count);
+        for (uint32_t i = 0u; i < prog->struct_count; i++) {
+            emit_all_wire_ops(o, prog, wire_done, i, 0u);
+        }
     }
     for (uint32_t i = 0u; i < tc.arena_count; i++) {
         emit_arena_ops_for(o, prog, tc.arenas[i], tc.arena_types[i]);

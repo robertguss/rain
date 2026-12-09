@@ -31,6 +31,7 @@ static const KwMap KEYWORD_TABLE[] = {
 };
 
 typedef struct {
+    RainArena *arena;
     const char *source;
     size_t length_bytes;
     size_t index;
@@ -38,6 +39,7 @@ typedef struct {
     uint32_t col;
     Token *tokens;
     uint32_t token_count;
+    uint32_t token_cap;
     DiagList *dl;
     bool forbid_comments;
 } Lexer;
@@ -57,14 +59,20 @@ static TokKind find_keyword(const char *start, uint32_t length) {
 static bool lexer_push(Lexer *lx, Token tok) {
     assert(lx != NULL);
     assert(lx->tokens != NULL);
-    if (lx->token_count + 1u >= RAIN_TOKEN_COUNT_MAX) {
-        diag_add(lx->dl, "R003", tok.line, tok.col,
-                 "source exceeds maximum token limit", "split large file into smaller modules");
-        return false;
+    if (lx->token_count + 1u >= lx->token_cap) {
+        Token *next = (Token *)arena_grow_array(
+            lx->arena, lx->tokens, lx->token_count, &lx->token_cap,
+            sizeof(Token), RAIN_TOKEN_HARD_MAX);
+        if (next == NULL || lx->token_count + 1u >= lx->token_cap) {
+            diag_add(lx->dl, "R003", tok.line, tok.col,
+                     "source exceeds maximum token limit", "split large file into smaller modules");
+            return false;
+        }
+        lx->tokens = next;
     }
     lx->tokens[lx->token_count] = tok;
     lx->token_count += 1u;
-    assert(lx->token_count < RAIN_TOKEN_COUNT_MAX);
+    assert(lx->token_count < lx->token_cap);
     return true;
 }
 
@@ -455,25 +463,22 @@ Token *lex_source(RainArena *arena, const char *source, size_t length_bytes,
     assert(source != NULL);
     assert(out_count != NULL);
     assert(dl != NULL);
-    size_t max_toks = length_bytes + 2u;
-    if (max_toks > (size_t)RAIN_TOKEN_COUNT_MAX) {
-        max_toks = (size_t)RAIN_TOKEN_COUNT_MAX;
+    size_t init_sz = length_bytes / 4u + 16u;
+    if (init_sz > (size_t)RAIN_TOKEN_HARD_MAX) {
+        init_sz = (size_t)RAIN_TOKEN_HARD_MAX;
     }
-    Token *tokens = (Token *)arena_alloc(arena, sizeof(Token) * max_toks);
-    Lexer lx = {source, length_bytes, 0u, 1u, 1u, tokens, 0u, dl, forbid_comments};
+    uint32_t init_cap = (uint32_t)init_sz;
+    Token *tokens = (Token *)arena_alloc(arena, sizeof(Token) * (size_t)init_cap);
+    Lexer lx = {arena, source, length_bytes, 0u, 1u, 1u, tokens, 0u, init_cap, dl, forbid_comments};
     while (lx.index < lx.length_bytes) {
         if (!lexer_step(&lx)) {
             break;
         }
     }
     Token eof_tok = {TK_EOF, source + length_bytes, 0u, lx.line, lx.col, 0, 0.0};
+    assert(lx.token_count < lx.token_cap);
     lx.tokens[lx.token_count] = eof_tok;
     lx.token_count += 1u;
-    assert(lx.token_count <= max_toks);
-    size_t start_off = (size_t)((uint8_t *)tokens - arena->base);
-    size_t used_bytes = sizeof(Token) * (size_t)lx.token_count;
-    assert(start_off + used_bytes <= arena->offset_bytes);
-    arena->offset_bytes = start_off + used_bytes;
     *out_count = lx.token_count;
     return lx.tokens;
 }

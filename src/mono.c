@@ -15,20 +15,26 @@ typedef struct {
 } MonoVar;
 
 typedef struct {
-    MonoVar vars[RAIN_ENV_COUNT_MAX];
+    RainArena *arena;
+    MonoVar *vars;
     uint32_t count;
+    uint32_t cap;
 } MonoEnv;
 
 typedef struct {
     RainArena *arena;
+    RainArena *scratch;
     Program *prog;
     DiagList *dl;
     StructDef *gen_structs;
     uint32_t gen_struct_count;
+    uint32_t gen_struct_cap;
     EnumDef *gen_enums;
     uint32_t gen_enum_count;
+    uint32_t gen_enum_cap;
     FnDef *gen_fns;
     uint32_t gen_fn_count;
+    uint32_t gen_fn_cap;
     uint32_t mono_count;
     TypeRef *yield_inferred;
     bool depth_overflow;
@@ -92,14 +98,22 @@ static TypeRef *menv_find(const MonoEnv *menv, const char *name) {
 
 static void menv_push(MonoEnv *menv, const char *name, TypeRef *ty) {
     assert(menv != NULL);
-    if (name == NULL || name[0] == '\0' || ty == NULL || menv->count >= RAIN_ENV_COUNT_MAX) {
+    assert(menv->arena != NULL);
+    if (name == NULL || name[0] == '\0' || ty == NULL) {
         return;
+    }
+    if (menv->count >= menv->cap) {
+        MonoVar *next = (MonoVar *)arena_grow_array(
+            menv->arena, menv->vars, menv->count, &menv->cap,
+            sizeof(MonoVar), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) { return; }
+        menv->vars = next;
     }
     strncpy(menv->vars[menv->count].name, name, RAIN_IDENT_LEN_MAX - 1u);
     menv->vars[menv->count].name[RAIN_IDENT_LEN_MAX - 1u] = '\0';
     menv->vars[menv->count].ty = ty;
     menv->count += 1u;
-    assert(menv->count <= RAIN_ENV_COUNT_MAX);
+    assert(menv->count <= menv->cap);
 }
 
 static TypeRef *subst_lookup(const TypeSubst *sub, const char *name) {
@@ -537,7 +551,7 @@ static bool instantiate_struct(MonoCtx *ctx, const StructDef *gs, TypeRef *const
     }
     if (!mono_mangle_name(ctx, gs->name, targs, tcnt, out_name, line)) { return false; }
     if (find_struct_def(ctx->prog, out_name) != NULL) { return true; }
-    if (ctx->mono_count >= RAIN_MONO_COUNT_MAX || ctx->prog->struct_count >= RAIN_DECL_COUNT_MAX) {
+    if (ctx->mono_count >= RAIN_TABLE_HARD_MAX) {
         diag_add(ctx->dl, "R303", line, 1u,
                  "generic instantiation limit exceeded (possible recursive generic)",
                  "limit recursive generic nesting");
@@ -567,7 +581,11 @@ static bool instantiate_struct(MonoCtx *ctx, const StructDef *gs, TypeRef *const
             sd.fields[i].type_ref = clone_type_subst(ctx, gs->fields[i].type_ref, &sub, line, 0u);
         }
     }
-    ctx->prog->structs[ctx->prog->struct_count++] = sd;
+    if (!prog_push_struct(ctx->arena, ctx->prog, sd)) {
+        diag_add(ctx->dl, "R003", line, 1u, "too many structs during generic instantiation",
+                 "split module");
+        return false;
+    }
     ctx->mono_count += 1u;
     ctx->changed = true;
     if (sd.derive_count > 0u) {
@@ -595,7 +613,7 @@ static bool instantiate_enum(MonoCtx *ctx, const EnumDef *ge, TypeRef *const *ta
     }
     if (!mono_mangle_name(ctx, ge->name, targs, tcnt, out_name, line)) { return false; }
     if (find_enum_def(ctx->prog, out_name) != NULL) { return true; }
-    if (ctx->mono_count >= RAIN_MONO_COUNT_MAX || ctx->prog->enum_count >= RAIN_DECL_COUNT_MAX) {
+    if (ctx->mono_count >= RAIN_TABLE_HARD_MAX) {
         diag_add(ctx->dl, "R303", line, 1u,
                  "generic instantiation limit exceeded (possible recursive generic)",
                  "limit recursive generic nesting");
@@ -627,7 +645,11 @@ static bool instantiate_enum(MonoCtx *ctx, const EnumDef *ge, TypeRef *const *ta
             }
         }
     }
-    ctx->prog->enums[ctx->prog->enum_count++] = ed;
+    if (!prog_push_enum(ctx->arena, ctx->prog, ed)) {
+        diag_add(ctx->dl, "R003", line, 1u, "too many enums during generic instantiation",
+                 "split module");
+        return false;
+    }
     ctx->mono_count += 1u;
     ctx->changed = true;
     if (ed.derive_count > 0u) {
@@ -652,7 +674,7 @@ static bool instantiate_fn(MonoCtx *ctx, const FnDef *gf, TypeRef *const *targs,
     }
     if (!mono_mangle_name(ctx, gf->name, targs, tcnt, out_name, line)) { return false; }
     if (find_fn_def(ctx->prog, gf->origin_module, out_name) != NULL) { return true; }
-    if (ctx->mono_count >= RAIN_MONO_COUNT_MAX || ctx->prog->fn_count >= RAIN_DECL_COUNT_MAX) {
+    if (ctx->mono_count >= RAIN_TABLE_HARD_MAX) {
         diag_add(ctx->dl, "R303", line, 1u,
                  "generic instantiation limit exceeded (possible polymorphic recursion)",
                  "limit recursive generic function instantiations");
@@ -682,7 +704,11 @@ static bool instantiate_fn(MonoCtx *ctx, const FnDef *gf, TypeRef *const *targs,
     }
     fn.ret_type = clone_type_subst(ctx, gf->ret_type, &sub, line, 0u);
     fn.body = clone_block_subst(ctx, gf->body, gf->body_count, &sub, 0u);
-    ctx->prog->fns[ctx->prog->fn_count++] = fn;
+    if (!prog_push_fn(ctx->arena, ctx->prog, fn)) {
+        diag_add(ctx->dl, "R003", line, 1u, "too many functions during generic instantiation",
+                 "split module");
+        return false;
+    }
     ctx->mono_count += 1u;
     ctx->changed = true;
     return true;
@@ -1818,6 +1844,13 @@ static void partition_generics(MonoCtx *ctx) {
                          "wire structs cannot have generic type parameters",
                          "use concrete fixed-width wire structs");
             }
+            if (ctx->gen_struct_count >= ctx->gen_struct_cap) {
+                StructDef *next = (StructDef *)arena_grow_array(
+                    ctx->scratch, ctx->gen_structs, ctx->gen_struct_count, &ctx->gen_struct_cap,
+                    sizeof(StructDef), RAIN_TABLE_HARD_MAX);
+                if (next == NULL) { continue; }
+                ctx->gen_structs = next;
+            }
             ctx->gen_structs[ctx->gen_struct_count++] = p->structs[i];
         } else {
             p->structs[sout++] = p->structs[i];
@@ -1827,6 +1860,13 @@ static void partition_generics(MonoCtx *ctx) {
     uint32_t eout = 0u;
     for (uint32_t i = 0u; i < p->enum_count; i++) {
         if (p->enums[i].type_param_count > 0u) {
+            if (ctx->gen_enum_count >= ctx->gen_enum_cap) {
+                EnumDef *next = (EnumDef *)arena_grow_array(
+                    ctx->scratch, ctx->gen_enums, ctx->gen_enum_count, &ctx->gen_enum_cap,
+                    sizeof(EnumDef), RAIN_TABLE_HARD_MAX);
+                if (next == NULL) { continue; }
+                ctx->gen_enums = next;
+            }
             ctx->gen_enums[ctx->gen_enum_count++] = p->enums[i];
         } else {
             p->enums[eout++] = p->enums[i];
@@ -1836,6 +1876,13 @@ static void partition_generics(MonoCtx *ctx) {
     uint32_t fout = 0u;
     for (uint32_t i = 0u; i < p->fn_count; i++) {
         if (p->fns[i].type_param_count > 0u) {
+            if (ctx->gen_fn_count >= ctx->gen_fn_cap) {
+                FnDef *next = (FnDef *)arena_grow_array(
+                    ctx->scratch, ctx->gen_fns, ctx->gen_fn_count, &ctx->gen_fn_cap,
+                    sizeof(FnDef), RAIN_TABLE_HARD_MAX);
+                if (next == NULL) { continue; }
+                ctx->gen_fns = next;
+            }
             ctx->gen_fns[ctx->gen_fn_count++] = p->fns[i];
         } else {
             p->fns[fout++] = p->fns[i];
@@ -1844,105 +1891,132 @@ static void partition_generics(MonoCtx *ctx) {
     p->fn_count = fout;
 }
 
-static void mono_pass_once(MonoCtx *ctx) {
+static void mono_pass_types(MonoCtx *ctx) {
     assert(ctx != NULL);
-    assert(ctx->prog != NULL);
     Program *p = ctx->prog;
     uint32_t sc = p->struct_count;
     for (uint32_t i = 0u; i < sc; i++) {
-        for (uint32_t f = 0u; f < p->structs[i].field_count; f++) {
+        uint32_t fcnt = p->structs[i].field_count;
+        for (uint32_t f = 0u; f < fcnt; f++) {
             rewrite_type(ctx, p->structs[i].fields[f].type_ref, p->structs[i].fields[f].line, 0u);
         }
         if (p->structs[i].gen_base[0] != '\0' && p->structs[i].derive_count > 0u) {
             uint32_t prev_ic = p->impl_count;
-            synthesize_derived_for_struct(ctx->arena, p, &p->structs[i], false, ctx->dl);
+            StructDef sd_copy = p->structs[i];
+            synthesize_derived_for_struct(ctx->arena, p, &sd_copy, false, ctx->dl);
             if (p->impl_count != prev_ic) { ctx->changed = true; }
         }
     }
     uint32_t ec = p->enum_count;
     for (uint32_t i = 0u; i < ec; i++) {
-        for (uint32_t v = 0u; v < p->enums[i].variant_count; v++) {
-            for (uint32_t f = 0u; f < p->enums[i].variants[v].field_count; f++) {
+        uint32_t vcnt = p->enums[i].variant_count;
+        for (uint32_t v = 0u; v < vcnt; v++) {
+            uint32_t fcnt = p->enums[i].variants[v].field_count;
+            for (uint32_t f = 0u; f < fcnt; f++) {
                 rewrite_type(ctx, p->enums[i].variants[v].fields[f],
                              p->enums[i].variants[v].line, 0u);
             }
         }
         if (p->enums[i].gen_base[0] != '\0' && p->enums[i].derive_count > 0u) {
             uint32_t prev_ic = p->impl_count;
-            synthesize_derived_for_enum(ctx->arena, p, &p->enums[i], false, ctx->dl);
+            EnumDef ed_copy = p->enums[i];
+            synthesize_derived_for_enum(ctx->arena, p, &ed_copy, false, ctx->dl);
             if (p->impl_count != prev_ic) { ctx->changed = true; }
         }
     }
+}
+
+static void mono_pass_once(MonoCtx *ctx) {
+    assert(ctx != NULL);
+    assert(ctx->prog != NULL);
+    mono_pass_types(ctx);
+    Program *p = ctx->prog;
     for (uint32_t i = 0u; i < p->const_count; i++) {
         rewrite_type(ctx, p->consts[i].type_ref, p->consts[i].line, 0u);
-        MonoEnv menv;
-        memset(&menv, 0, sizeof(menv));
+        size_t mark = ctx->scratch->offset_bytes;
+        MonoEnv menv = {ctx->scratch, NULL, 0u, 0u};
         (void)rewrite_expr(ctx, p->consts[i].init, &menv, p->consts[i].type_ref, 0u);
+        ctx->scratch->offset_bytes = mark;
     }
     uint32_t fc = p->fn_count;
     for (uint32_t i = 0u; i < fc; i++) {
-        FnDef *fn = &p->fns[i];
-        MonoEnv menv;
-        memset(&menv, 0, sizeof(menv));
-        for (uint32_t k = 0u; k < fn->param_count; k++) {
-            rewrite_type(ctx, fn->params[k].type_ref, fn->params[k].line, 0u);
-            menv_push(&menv, fn->params[k].name, fn->params[k].type_ref);
+        size_t mark = ctx->scratch->offset_bytes;
+        MonoEnv menv = {ctx->scratch, NULL, 0u, 0u};
+        uint32_t pcnt = p->fns[i].param_count;
+        for (uint32_t k = 0u; k < pcnt; k++) {
+            rewrite_type(ctx, p->fns[i].params[k].type_ref, p->fns[i].params[k].line, 0u);
+            menv_push(&menv, p->fns[i].params[k].name, p->fns[i].params[k].type_ref);
         }
-        rewrite_type(ctx, fn->ret_type, fn->line, 0u);
-        if (!fn->is_extern) {
-            rewrite_block(ctx, fn->body, fn->body_count, &menv, fn->ret_type, 0u);
+        rewrite_type(ctx, p->fns[i].ret_type, p->fns[i].line, 0u);
+        if (!p->fns[i].is_extern) {
+            Stmt **body = p->fns[i].body;
+            uint32_t bcnt = p->fns[i].body_count;
+            TypeRef *rty = p->fns[i].ret_type;
+            rewrite_block(ctx, body, bcnt, &menv, rty, 0u);
         }
+        ctx->scratch->offset_bytes = mark;
     }
     TypeRef *test_ret = type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL),
                                   type_make(ctx->arena, "Int", NULL, NULL));
     for (uint32_t i = 0u; i < p->test_count; i++) {
-        MonoEnv menv;
-        memset(&menv, 0, sizeof(menv));
+        size_t mark = ctx->scratch->offset_bytes;
+        MonoEnv menv = {ctx->scratch, NULL, 0u, 0u};
         rewrite_block(ctx, p->tests[i].body, p->tests[i].body_count, &menv, test_ret, 0u);
+        ctx->scratch->offset_bytes = mark;
     }
 }
 
-static void ensure_decl_capacity(RainArena *arena, Program *prog) {
+static void clone_decls_for_mono(RainArena *arena, Program *prog) {
     assert(arena != NULL);
     assert(prog != NULL);
-    StructDef *sb = (StructDef *)arena_alloc(arena, sizeof(StructDef) * RAIN_DECL_COUNT_MAX);
     if (prog->struct_count > 0u) {
+        StructDef *sb = (StructDef *)arena_alloc(
+            arena, sizeof(StructDef) * (size_t)prog->struct_count);
         memcpy(sb, prog->structs, sizeof(StructDef) * (size_t)prog->struct_count);
+        prog->structs = sb;
+        prog->struct_cap = prog->struct_count;
     }
-    prog->structs = sb;
-    EnumDef *eb = (EnumDef *)arena_alloc(arena, sizeof(EnumDef) * RAIN_DECL_COUNT_MAX);
     if (prog->enum_count > 0u) {
+        EnumDef *eb = (EnumDef *)arena_alloc(arena, sizeof(EnumDef) * (size_t)prog->enum_count);
         memcpy(eb, prog->enums, sizeof(EnumDef) * (size_t)prog->enum_count);
+        prog->enums = eb;
+        prog->enum_cap = prog->enum_count;
     }
-    prog->enums = eb;
-    FnDef *fb = (FnDef *)arena_alloc(arena, sizeof(FnDef) * RAIN_DECL_COUNT_MAX);
     if (prog->fn_count > 0u) {
+        FnDef *fb = (FnDef *)arena_alloc(arena, sizeof(FnDef) * (size_t)prog->fn_count);
         memcpy(fb, prog->fns, sizeof(FnDef) * (size_t)prog->fn_count);
+        prog->fns = fb;
+        prog->fn_cap = prog->fn_count;
     }
-    prog->fns = fb;
-    ImplDef *ib = (ImplDef *)arena_alloc(arena, sizeof(ImplDef) * RAIN_IMPL_COUNT_MAX);
     if (prog->impl_count > 0u) {
+        ImplDef *ib = (ImplDef *)arena_alloc(arena, sizeof(ImplDef) * (size_t)prog->impl_count);
         memcpy(ib, prog->impls, sizeof(ImplDef) * (size_t)prog->impl_count);
+        prog->impls = ib;
+        prog->impl_cap = prog->impl_count;
     }
-    prog->impls = ib;
+    if (prog->trait_count > 0u) {
+        TraitDef *tb = (TraitDef *)arena_alloc(
+            arena, sizeof(TraitDef) * (size_t)prog->trait_count);
+        memcpy(tb, prog->traits, sizeof(TraitDef) * (size_t)prog->trait_count);
+        prog->traits = tb;
+        prog->trait_cap = prog->trait_count;
+    }
 }
 
 void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
-    ensure_decl_capacity(arena, prog);
+    clone_decls_for_mono(arena, prog);
     seed_and_validate_traits(arena, prog, dl);
     if (dl->count != 0u) { return; }
     RainArena sc = arena_carve_top(arena, 16u * 1024u * 1024u);
     MonoCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.arena = arena;
+    ctx.scratch = &sc;
     ctx.prog = prog;
     ctx.dl = dl;
-    ctx.gen_structs = (StructDef *)arena_alloc(&sc, sizeof(StructDef) * RAIN_DECL_COUNT_MAX);
-    ctx.gen_enums = (EnumDef *)arena_alloc(&sc, sizeof(EnumDef) * RAIN_DECL_COUNT_MAX);
-    ctx.gen_fns = (FnDef *)arena_alloc(&sc, sizeof(FnDef) * RAIN_DECL_COUNT_MAX);
     partition_generics(&ctx);
     for (uint32_t iter = 0u; iter < 64u && dl->count == 0u; iter++) {
         ctx.changed = false;

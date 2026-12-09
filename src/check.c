@@ -35,14 +35,20 @@ VarBind *env_find(Env *env, const char *name) {
 void env_push(Checker *ck, Env *env, VarBind bind, uint32_t line) {
     assert(ck != NULL);
     assert(env != NULL);
-    if (env->count < RAIN_ENV_COUNT_MAX) {
-        bind.env_index = env->count;
-        env->items[env->count] = bind;
-        env->count += 1u;
-    } else {
-        diag_add(ck->dl, "R003", line, 1u, "too many local bindings in scope",
-                 "split function into smaller helpers");
+    if (env->count >= env->cap) {
+        VarBind *next = (VarBind *)arena_grow_array(
+            &ck->env_arena, env->items, env->count, &env->cap,
+            sizeof(VarBind), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) {
+            diag_add(ck->dl, "R003", line, 1u, "too many local bindings in scope",
+                     "split function into smaller helpers");
+            return;
+        }
+        env->items = next;
     }
+    bind.env_index = env->count;
+    env->items[env->count] = bind;
+    env->count += 1u;
 }
 
 void owner_region_for_var(const VarBind *bind, char out[RAIN_IDENT_LEN_MAX]) {
@@ -57,6 +63,7 @@ void owner_region_for_var(const VarBind *bind, char out[RAIN_IDENT_LEN_MAX]) {
 }
 
 typedef struct {
+    RainArena *arena;
     const Env *env;
     ClosureLoans loans;
 } OwnerScan;
@@ -65,19 +72,23 @@ static bool add_region_owners(void *ctx, const char *region) {
     OwnerScan *scan = ctx;
     const Env *env = scan->env;
     const VarBind *local = region[0] == '@' ? env_find((Env *)env, region + 1) : NULL;
-    if (local != NULL) { mark_loan(&scan->loans, (uint32_t)(local - env->items), false); }
+    if (local != NULL) {
+        mark_loan(scan->arena, &scan->loans, (uint32_t)(local - env->items), false);
+    }
     for (uint32_t i = 0u; i < env->count; i++) {
         if (strcmp(env->items[i].owner_region_param, region) == 0) {
-            mark_loan(&scan->loans, i, false);
+            mark_loan(scan->arena, &scan->loans, i, false);
         }
     }
     return false;
 }
 
-ClosureLoans resolve_borrow_owners(const Program *prog, const Env *env, const TypeRef *ty) {
-    OwnerScan scan = {.env = env};
-    if (type_matches_region(prog, ty, add_region_owners, &scan, 0u)) {
-        for (uint32_t i = 0u; i < env->count; i++) { mark_loan(&scan.loans, i, false); }
+ClosureLoans resolve_borrow_owners(Checker *ck, const Env *env, const TypeRef *ty) {
+    OwnerScan scan = {.arena = &ck->env_arena, .env = env};
+    if (type_matches_region(ck->prog, ty, add_region_owners, &scan, 0u)) {
+        for (uint32_t i = 0u; i < env->count; i++) {
+            mark_loan(&ck->env_arena, &scan.loans, i, false);
+        }
     }
     return scan.loans;
 }
@@ -1149,10 +1160,10 @@ static bool arg_is_mut_or_move(const Program *prog, const Env *env, ParamMode pm
     return vb != NULL && !vb->is_free;
 }
 
-static void collect_loan_muts(const Env *env, const Expr *e, MutPathSet *ms) {
+static void collect_loan_muts(Checker *ck, const Env *env, const Expr *e, MutPathSet *ms) {
     if (e->kind != EX_VAR && e->kind != EX_CLOSURE &&
         !(e->kind == EX_CALL && e->u.call.is_closure_call)) { return; }
-    ClosureLoans loans = closure_expr_loans(env, e);
+    ClosureLoans loans = closure_expr_loans(ck, env, e);
     for (uint32_t i = 0u; i < env->count; i++) {
         if (closure_has_loan(&loans, i, true)) {
             mutset_add(ms, env->items[i].name, env->items[i].name);
@@ -1160,32 +1171,32 @@ static void collect_loan_muts(const Env *env, const Expr *e, MutPathSet *ms) {
     }
 }
 
-static void collect_expr_muts(const Program *prog, const Env *env, const Expr *e,
+static void collect_expr_muts(Checker *ck, const Env *env, const Expr *e,
                               MutPathSet *ms, uint32_t depth) {
     if (e == NULL) { return; }
     if (depth >= RAIN_AST_DEPTH_MAX) { ms->overflow = true; return; }
-    if (e->kind == EX_FIELD) { collect_expr_muts(prog, env, e->u.field.base, ms, depth + 1u); }
+    if (e->kind == EX_FIELD) { collect_expr_muts(ck, env, e->u.field.base, ms, depth + 1u); }
     else if (e->kind == EX_INDEX) {
-        collect_expr_muts(prog, env, e->u.index_expr.base, ms, depth + 1u);
-        collect_expr_muts(prog, env, e->u.index_expr.index, ms, depth + 1u);
+        collect_expr_muts(ck, env, e->u.index_expr.base, ms, depth + 1u);
+        collect_expr_muts(ck, env, e->u.index_expr.index, ms, depth + 1u);
     } else if (e->kind == EX_SUBSLICE) {
-        collect_expr_muts(prog, env, e->u.subslice.base, ms, depth + 1u);
-        collect_expr_muts(prog, env, e->u.subslice.start, ms, depth + 1u);
-        collect_expr_muts(prog, env, e->u.subslice.end, ms, depth + 1u);
+        collect_expr_muts(ck, env, e->u.subslice.base, ms, depth + 1u);
+        collect_expr_muts(ck, env, e->u.subslice.start, ms, depth + 1u);
+        collect_expr_muts(ck, env, e->u.subslice.end, ms, depth + 1u);
     } else if (e->kind == EX_UNARY) {
-        collect_expr_muts(prog, env, e->u.unary.operand, ms, depth + 1u);
+        collect_expr_muts(ck, env, e->u.unary.operand, ms, depth + 1u);
     } else if (e->kind == EX_BINARY) {
-        collect_expr_muts(prog, env, e->u.binary.lhs, ms, depth + 1u);
-        collect_expr_muts(prog, env, e->u.binary.rhs, ms, depth + 1u);
+        collect_expr_muts(ck, env, e->u.binary.lhs, ms, depth + 1u);
+        collect_expr_muts(ck, env, e->u.binary.rhs, ms, depth + 1u);
     } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
-        collect_expr_muts(prog, env, e->u.wrap.inner, ms, depth + 1u);
+        collect_expr_muts(ck, env, e->u.wrap.inner, ms, depth + 1u);
     } else if (e->kind == EX_STRUCT_LIT) {
         for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
-            collect_expr_muts(prog, env, e->u.slit.inits[i].value, ms, depth + 1u);
+            collect_expr_muts(ck, env, e->u.slit.inits[i].value, ms, depth + 1u);
         }
     } else if (e->kind == EX_ENUM_LIT) {
         for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
-            collect_expr_muts(prog, env, e->u.elit.args[i], ms, depth + 1u);
+            collect_expr_muts(ck, env, e->u.elit.args[i], ms, depth + 1u);
         }
     } else if (e->kind == EX_WHEN) {
         for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
@@ -1195,11 +1206,11 @@ static void collect_expr_muts(const Program *prog, const Env *env, const Expr *e
             }
         }
     } else if (e->kind == EX_CALL) {
-        if (e->u.call.is_closure_call) { collect_loan_muts(env, e, ms); }
-        const FnDef *cf = find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
+        if (e->u.call.is_closure_call) { collect_loan_muts(ck, env, e, ms); }
+        const FnDef *cf = find_fn_def(ck->prog, e->u.call.callee_mod, e->u.call.callee);
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             const CallArg *ca = &e->u.call.args[i];
-            collect_expr_muts(prog, env, ca->expr, ms, depth + 1u);
+            collect_expr_muts(ck, env, ca->expr, ms, depth + 1u);
             ParamMode pm = (cf != NULL && i < cf->param_count) ? cf->params[i].mode
                          : (cf == NULL && e->u.call.callee_mod[0] == '\0')
                                ? builtin_param_mode(e->u.call.callee, i)
@@ -1209,8 +1220,8 @@ static void collect_expr_muts(const Program *prog, const Env *env, const Expr *e
                 const FnTypeSig *sig = e->u.call.closure_type->fn_sig;
                 if (i < sig->param_count) { pm = sig->param_modes[i]; pt = sig->param_types[i]; }
             }
-            collect_loan_muts(env, ca->expr, ms);
-            if (arg_is_mut_or_move(prog, env, pm, pt, ca->expr)) {
+            collect_loan_muts(ck, env, ca->expr, ms);
+            if (arg_is_mut_or_move(ck->prog, env, pm, pt, ca->expr)) {
                 const char *rv = expr_root_var(ca->expr);
                 char ap[128] = "";
                 if (rv != NULL) {
@@ -1235,13 +1246,13 @@ static bool lvalue_conflicts_mut(const Env *env, const Expr *e, const char *mpat
     return false;
 }
 
-static bool expr_conflicts_mut(const Env *env, const Expr *e, const char *mpath,
+static bool expr_conflicts_mut(Checker *ck, const Env *env, const Expr *e, const char *mpath,
                                const char *mroot, uint32_t depth) {
     if (e == NULL) { return false; }
     if (depth >= RAIN_AST_DEPTH_MAX) { return true; }
     if (e->kind == EX_CLOSURE || (e->kind == EX_CALL && e->u.call.is_closure_call)) {
         const VarBind *ob = env_find((Env *)env, mroot);
-        ClosureLoans loans = closure_expr_loans(env, e);
+        ClosureLoans loans = closure_expr_loans(ck, env, e);
         if (ob && closure_has_loan(&loans, (uint32_t)(ob - env->items), false)) { return true; }
     }
     if ((e->kind == EX_VAR || e->kind == EX_FIELD) && expr_root_var(e) != NULL) {
@@ -1249,30 +1260,30 @@ static bool expr_conflicts_mut(const Env *env, const Expr *e, const char *mpath,
         return false;
     }
     if (e->kind == EX_FIELD) {
-        return expr_conflicts_mut(env, e->u.field.base, mpath, mroot, depth + 1u);
+        return expr_conflicts_mut(ck, env, e->u.field.base, mpath, mroot, depth + 1u);
     }
     if (e->kind == EX_INDEX) {
-        return expr_conflicts_mut(env, e->u.index_expr.base, mpath, mroot, depth + 1u) ||
-               expr_conflicts_mut(env, e->u.index_expr.index, mpath, mroot, depth + 1u);
+        return expr_conflicts_mut(ck, env, e->u.index_expr.base, mpath, mroot, depth + 1u) ||
+               expr_conflicts_mut(ck, env, e->u.index_expr.index, mpath, mroot, depth + 1u);
     }
     if (e->kind == EX_SUBSLICE) {
-        return expr_conflicts_mut(env, e->u.subslice.base, mpath, mroot, depth + 1u) ||
-               expr_conflicts_mut(env, e->u.subslice.start, mpath, mroot, depth + 1u) ||
-               expr_conflicts_mut(env, e->u.subslice.end, mpath, mroot, depth + 1u);
+        return expr_conflicts_mut(ck, env, e->u.subslice.base, mpath, mroot, depth + 1u) ||
+               expr_conflicts_mut(ck, env, e->u.subslice.start, mpath, mroot, depth + 1u) ||
+               expr_conflicts_mut(ck, env, e->u.subslice.end, mpath, mroot, depth + 1u);
     }
     if (e->kind == EX_UNARY) {
-        return expr_conflicts_mut(env, e->u.unary.operand, mpath, mroot, depth + 1u);
+        return expr_conflicts_mut(ck, env, e->u.unary.operand, mpath, mroot, depth + 1u);
     }
     if (e->kind == EX_BINARY) {
-        return expr_conflicts_mut(env, e->u.binary.lhs, mpath, mroot, depth + 1u) ||
-               expr_conflicts_mut(env, e->u.binary.rhs, mpath, mroot, depth + 1u);
+        return expr_conflicts_mut(ck, env, e->u.binary.lhs, mpath, mroot, depth + 1u) ||
+               expr_conflicts_mut(ck, env, e->u.binary.rhs, mpath, mroot, depth + 1u);
     }
     if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
-        return expr_conflicts_mut(env, e->u.wrap.inner, mpath, mroot, depth + 1u);
+        return expr_conflicts_mut(ck, env, e->u.wrap.inner, mpath, mroot, depth + 1u);
     }
     if (e->kind == EX_STRUCT_LIT) {
         for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
-            if (expr_conflicts_mut(env, e->u.slit.inits[i].value, mpath, mroot, depth + 1u)) {
+            if (expr_conflicts_mut(ck, env, e->u.slit.inits[i].value, mpath, mroot, depth + 1u)) {
                 return true;
             }
         }
@@ -1280,7 +1291,7 @@ static bool expr_conflicts_mut(const Env *env, const Expr *e, const char *mpath,
     }
     if (e->kind == EX_ENUM_LIT) {
         for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
-            if (expr_conflicts_mut(env, e->u.elit.args[i], mpath, mroot, depth + 1u)) {
+            if (expr_conflicts_mut(ck, env, e->u.elit.args[i], mpath, mroot, depth + 1u)) {
                 return true;
             }
         }
@@ -1288,7 +1299,7 @@ static bool expr_conflicts_mut(const Env *env, const Expr *e, const char *mpath,
     }
     if (e->kind == EX_CALL) {
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
-            if (expr_conflicts_mut(env, e->u.call.args[i].expr, mpath, mroot, depth + 1u)) {
+            if (expr_conflicts_mut(ck, env, e->u.call.args[i].expr, mpath, mroot, depth + 1u)) {
                 return true;
             }
         }
@@ -1332,7 +1343,7 @@ static void report_cross_conflict(Checker *ck, const Env *env, const Expr *e,
         uint32_t hi = i < j ? j : i;
         if (hi < 32u && (reported_mask[lo] & (1u << hi)) != 0u) { continue; }
         for (uint32_t k = 0u; k < ms->count; k++) {
-            if (expr_conflicts_mut(env, e->u.call.args[j].expr, ms->paths[k],
+            if (expr_conflicts_mut(ck, env, e->u.call.args[j].expr, ms->paths[k],
                                    ms->roots[k], 0u)) {
                 if (hi < 32u) { reported_mask[lo] |= (1u << hi); }
                 diag_add(ck->dl, "R107", e->u.call.args[j].line, 1u,
@@ -1378,7 +1389,7 @@ void check_call_args_cross_conflict(Checker *ck, const Env *env, const Expr *e,
         MutPathSet nest_ms;
         nest_ms.count = 0u;
         nest_ms.overflow = false;
-        collect_expr_muts(ck->prog, env, ca->expr, &nest_ms, 0u);
+        collect_expr_muts(ck, env, ca->expr, &nest_ms, 0u);
         if (nest_ms.count > 0u || nest_ms.overflow) {
             report_cross_conflict(ck, env, e, &nest_ms, i, true, callee_fn, reported_mask);
         }
@@ -1865,7 +1876,7 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     return res;
 }
 
-VarBind make_local_bind(const Program *prog, const Env *env, const char *name,
+VarBind make_local_bind(Checker *ck, const Env *env, const char *name,
                         TypeRef *ty, bool is_mut, bool is_managed, uint32_t scope_depth) {
     VarBind b;
     memset(&b, 0, sizeof(b));
@@ -1873,12 +1884,12 @@ VarBind make_local_bind(const Program *prog, const Env *env, const char *name,
     b.type_ref = ty;
     b.scope_depth = scope_depth;
     b.is_mut = is_mut;
-    b.is_linear = type_is_linear(prog, ty, 0u);
-    b.is_free = type_is_free(prog, ty, 0u);
-    b.is_ptr_view = type_has_ptr_view(prog, ty, 0u);
-    b.is_arena_handle = type_has_arena_handle(prog, ty, 0u);
+    b.is_linear = type_is_linear(ck->prog, ty, 0u);
+    b.is_free = type_is_free(ck->prog, ty, 0u);
+    b.is_ptr_view = type_has_ptr_view(ck->prog, ty, 0u);
+    b.is_arena_handle = type_has_arena_handle(ck->prog, ty, 0u);
     b.is_managed = is_managed;
-    b.loans = resolve_borrow_owners(prog, env, ty);
+    b.loans = resolve_borrow_owners(ck, env, ty);
     return b;
 }
 
@@ -1954,7 +1965,7 @@ static void check_stmt_unpack(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                          "bind the linear field and consume it explicitly");
             }
         } else {
-            VarBind b = make_local_bind(ck->prog, env, fb->bind_name, fty, false, false,
+            VarBind b = make_local_bind(ck, env, fb->bind_name, fty, false, false,
                                         scope_depth);
             env_push(ck, env, b, fb->line);
         }
@@ -1966,6 +1977,19 @@ Env *env_clone(Checker *ck, const Env *src) {
     assert(src != NULL);
     Env *copy = (Env *)arena_alloc(&ck->env_arena, sizeof(Env));
     *copy = *src;
+    copy->items = NULL;
+    copy->cap = 0u;
+    if (src->count > 0u) {
+        uint32_t cap = src->count < 16u ? 16u : src->count;
+        copy->items = (VarBind *)arena_alloc(&ck->env_arena, sizeof(VarBind) * (size_t)cap);
+        memcpy(copy->items, src->items, sizeof(VarBind) * (size_t)src->count);
+        copy->cap = cap;
+        for (uint32_t i = 0u; i < src->count; i++) {
+            if (src->items[i].loans.words > 0u) {
+                copy->items[i].loans = clone_loans(&ck->env_arena, &src->items[i].loans);
+            }
+        }
+    }
     return copy;
 }
 
@@ -2004,8 +2028,8 @@ static bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                          "linear value consumed inconsistently across if/else",
                          "consume the linear value in both branches or neither");
             }
-            merge_loans(&env->items[k].loans, &tenv->items[k].loans);
-            merge_loans(&env->items[k].loans, &eenv->items[k].loans);
+            merge_loans(&ck->env_arena, &env->items[k].loans, &tenv->items[k].loans);
+            merge_loans(&ck->env_arena, &env->items[k].loans, &eenv->items[k].loans);
             env->items[k].moved = tenv->items[k].moved || eenv->items[k].moved;
             env->items[k].arena_removed = tenv->items[k].arena_removed ||
                                           eenv->items[k].arena_removed;
@@ -2126,13 +2150,13 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     }
     Env *ienv = env_clone(ck, env);
     uint32_t res_index = ienv->count;
-    VarBind b = make_local_bind(ck->prog, ienv, st->u.with_st.name, t,
+    VarBind b = make_local_bind(ck, ienv, st->u.with_st.name, t,
                                 st->u.with_st.is_mut, true, scope_depth + 1u);
     if (frozen_reg[0] != '\0') {
         strncpy(b.owner_region_param, frozen_reg, RAIN_IDENT_LEN_MAX - 1u);
     }
     env_push(ck, ienv, b, st->line);
-    bool bumped = ck->managed_depth < RAIN_MANAGED_COUNT_MAX;
+    bool bumped = ck->managed_depth < RAIN_TABLE_HARD_MAX;
     if (!bumped) {
         diag_add(ck->dl, "R003", st->line, st->col,
                  "too many nested with/defer/handle scopes", "split function into smaller helpers");
@@ -2267,9 +2291,9 @@ static void bind_spawn_capture(Checker *ck, Env *env, Env *child, SpawnCapture *
         }
         check_owner_lock(ck, env, ob->name, false, false, cap->line, 1u);
     }
-    VarBind nb = make_local_bind(ck->prog, child, cap->name, ob->type_ref,
+    VarBind nb = make_local_bind(ck, child, cap->name, ob->type_ref,
                                  cap->is_mut, false, scope_depth);
-    nb.loans = ob->loans;
+    nb.loans = clone_loans(&ck->env_arena, &ob->loans);
     strncpy(nb.owner_region_param, ob->owner_region_param, RAIN_IDENT_LEN_MAX - 1u);
     if (frozen && nb.owner_region_param[0] == '\0') {
         owner_region_for_var(ob, nb.owner_region_param);
@@ -2290,7 +2314,6 @@ static void check_spawn_body(Checker *ck, SpawnBlock *sb, Env *env, TypeRef *ret
                  "put scope outside when/isolate and inside the function launching tasks");
         return;
     }
-    size_t env_mark = ck->env_arena.offset_bytes;
     Env *child = env_clone(ck, env);
     uint32_t base_count = child->count;
     for (uint32_t c = 0u; c < sb->capture_count; c++) {
@@ -2314,7 +2337,6 @@ static void check_spawn_body(Checker *ck, SpawnBlock *sb, Env *env, TypeRef *ret
     ck->spawn_min_scope = prev_sm;
     intersect_cown_neqs(env, child);
     if (!returned) { check_unconsumed_from(ck, child, base_count, sb->line, "spawn block exit"); }
-    ck->env_arena.offset_bytes = env_mark;
 }
 
 static bool check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
@@ -2324,17 +2346,22 @@ static bool check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                  "cannot start 'scope' inside when or isolate",
                  "put the parallel scope outside when and isolate");
     }
+    uint8_t *access = NULL;
+    if (env->count > 0u) {
+        access = (uint8_t *)arena_alloc(&ck->env_arena, sizeof(uint8_t) * (size_t)env->count);
+        memset(access, 0, sizeof(uint8_t) * (size_t)env->count);
+    }
     ParallelScope frame = { .outer = ck->parallel_scope, .base_env = env->count,
-                            .loop_depth = ck->loop_depth, .closure_depth = ck->closure_depth };
+                            .loop_depth = ck->loop_depth, .closure_depth = ck->closure_depth,
+                            .access = access };
     ck->parallel_scope = &frame;
     const uint32_t saved_managed = ck->managed_depth;
-    if (saved_managed == RAIN_MANAGED_COUNT_MAX) {
+    if (saved_managed >= RAIN_TABLE_HARD_MAX) {
         diag_add(ck->dl, "R003", st->line, st->col, "too many active cleanups",
                  "split the function into smaller helpers");
     } else {
         ck->managed_depth++;
     }
-    size_t env_mark = ck->env_arena.offset_bytes;
     Env *child = env_clone(ck, env);
     bool returned = check_block(ck, st->u.scope_st.body, st->u.scope_st.body_count, child,
                                 ret_ty, effs, scope_depth + 1u);
@@ -2345,7 +2372,6 @@ static bool check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         for (uint32_t k = 0u; k < env->count; k++) { env->items[k] = child->items[k]; }
         intersect_cown_neqs(env, child);
     }
-    ck->env_arena.offset_bytes = env_mark;
     return returned;
 }
 
@@ -2360,8 +2386,11 @@ static void loop_push_frame(Checker *ck, const Env *env) {
     lf->spawn_depth = ck->spawn_depth;
     lf->isolate_depth = ck->isolate_depth;
     lf->closure_depth = ck->closure_depth;
-    for (uint32_t k = 0u; k < env->count; k++) {
-        lf->outer_moved[k] = env->items[k].moved;
+    if (env->count > 0u) {
+        lf->outer_moved = (bool *)arena_alloc(&ck->env_arena, sizeof(bool) * (size_t)env->count);
+        for (uint32_t k = 0u; k < env->count; k++) {
+            lf->outer_moved[k] = env->items[k].moved;
+        }
     }
 }
 
@@ -2380,7 +2409,7 @@ static void check_loop_body_post(Checker *ck, const Stmt *st, Env *env, Env *len
                      "cannot reinitialize moved outer linear variable inside loop",
                      "declare and close the linear variable inside the loop body");
         }
-        merge_loans(&env->items[k].loans, &lenv->items[k].loans);
+        merge_loans(&ck->env_arena, &env->items[k].loans, &lenv->items[k].loans);
         env->items[k].arena_removed = env->items[k].arena_removed || lenv->items[k].arena_removed;
         env->items[k].arena_infallible = env->items[k].arena_infallible ||
                                          lenv->items[k].arena_infallible;
@@ -2431,7 +2460,7 @@ static void check_stmt_for_range(Checker *ck, Stmt *st, Env *env, TypeRef *ret_t
     }
     Env *lenv = env_clone(ck, env);
     drop_mut_cown_neqs(lenv);
-    VarBind vb = make_local_bind(ck->prog, lenv, st->u.for_range_st.var_name,
+    VarBind vb = make_local_bind(ck, lenv, st->u.for_range_st.var_name,
                                  &TY_INT, false, false, scope_depth + 1u);
     env_push(ck, lenv, vb, st->line);
     uint32_t base_cnt = lenv->count;
@@ -2496,21 +2525,23 @@ static void check_stmt_for_each(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty
             diag_add(ck->dl, "R305", st->line, st->col, "duplicate loop binder",
                      "use distinct names for the index and item");
         }
-        VarBind ib = make_local_bind(ck->prog, lenv, st->u.for_each_st.index_name,
+        VarBind ib = make_local_bind(ck, lenv, st->u.for_each_st.index_name,
                                      &TY_INT, false, false, scope_depth + 1u);
         env_push(ck, lenv, ib, st->line);
     }
-    VarBind xb = make_local_bind(ck->prog, lenv, st->u.for_each_st.item_name,
+    VarBind xb = make_local_bind(ck, lenv, st->u.for_each_st.item_name,
                                  item_ty, false, false, scope_depth + 1u);
     if (!xb.is_free) {
         xb.is_param = true;
         xb.param_mode = MODE_READ;
     }
-    ClosureLoans iter_loans = resolve_borrow_owners(ck->prog, env, ity);
-    merge_loans(&xb.loans, &iter_loans);
+    ClosureLoans iter_loans = resolve_borrow_owners(ck, env, ity);
+    merge_loans(&ck->env_arena, &xb.loans, &iter_loans);
     const char *root = expr_root_var(st->u.for_each_st.iter);
     const VarBind *owner = root == NULL ? NULL : env_find(env, root);
-    if (owner != NULL) { mark_loan(&xb.loans, (uint32_t)(owner - env->items), false); }
+    if (owner != NULL) {
+        mark_loan(&ck->env_arena, &xb.loans, (uint32_t)(owner - env->items), false);
+    }
     if (has_known_loans(&xb.loans)) {
         if (!xb.is_free) { xb.is_ptr_view = true; }
         xb.is_for_borrow = true;
@@ -2622,7 +2653,7 @@ static bool check_stmt_handle(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                  "expose 'with Ffi' on public functions so callers opt in explicitly");
     }
     Env *henv = env_clone(ck, env);
-    bool bumped = ck->managed_depth < RAIN_MANAGED_COUNT_MAX;
+    bool bumped = ck->managed_depth < RAIN_TABLE_HARD_MAX;
     if (!bumped) {
         diag_add(ck->dl, "R003", st->line, st->col,
                  "too many nested with/defer/handle scopes", "split function into smaller helpers");
@@ -2731,9 +2762,9 @@ static void check_stmt_let(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         t = annot;
     }
     st->u.let_st.inferred_type = t;
-    VarBind b = make_local_bind(ck->prog, env, st->u.let_st.name, t,
+    VarBind b = make_local_bind(ck, env, st->u.let_st.name, t,
                                 st->u.let_st.is_mut, false, scope_depth);
-    attach_binding_loans(&b, env, st->u.let_st.init);
+    attach_binding_loans(ck, &b, env, st->u.let_st.init);
     if (frozen_reg[0] != '\0') {
         strncpy(b.owner_region_param, frozen_reg, RAIN_IDENT_LEN_MAX - 1u);
     }
@@ -2986,10 +3017,24 @@ static bool closer_has_flag(const Program *prog, const char *mod, const char *fn
 }
 
 typedef struct {
+    RainArena *arena;
     const Program *prog;
-    const char *locals[RAIN_ENV_COUNT_MAX];
+    const char **locals;
     uint32_t count;
+    uint32_t cap;
 } FlagScan;
+
+static bool flagscan_push(FlagScan *scan, const char *name) {
+    if (scan->count >= scan->cap) {
+        const char **next = (const char **)arena_grow_array(
+            scan->arena, scan->locals, scan->count, &scan->cap,
+            sizeof(const char *), RAIN_TABLE_HARD_MAX);
+        if (next == NULL) { return false; }
+        scan->locals = next;
+    }
+    scan->locals[scan->count++] = name;
+    return true;
+}
 
 static bool scan_local(const FlagScan *scan, const char *name) {
     return name_in_list(scan->locals, scan->count, name);
@@ -3029,8 +3074,7 @@ static bool params_have_flag(FlagScan *scan, const ParamDef *params, uint32_t n,
     uint32_t base = scan->count;
     for (uint32_t i = 0u; i < n; i++) {
         if (params[i].type_ref != NULL && !type_is_fn(params[i].type_ref)) { continue; }
-        if (scan->count == RAIN_ENV_COUNT_MAX) { scan->count = base; return true; }
-        scan->locals[scan->count++] = params[i].name;
+        if (!flagscan_push(scan, params[i].name)) { scan->count = base; return true; }
     }
     bool found = block_has_flag(scan, body, count, scope_only);
     scan->count = base;
@@ -3184,8 +3228,7 @@ static bool block_has_flag(FlagScan *scan, Stmt *const *stmts, uint32_t count,
         const Stmt *st = stmts[i];
         found = stmt_has_flag(scan, st, scope_only);
         if (st->kind == ST_LET && maybe_fn_init(scan, st->u.let_st.init)) {
-            if (scan->count == RAIN_ENV_COUNT_MAX) { found = true; break; }
-            scan->locals[scan->count++] = st->u.let_st.name;
+            if (!flagscan_push(scan, st->u.let_st.name)) { found = true; break; }
         }
     }
     scan->count = base;
@@ -3200,11 +3243,15 @@ static bool derived_field_has_flag(const Program *prog, const char *tr, const Ty
     return fn != NULL && (scope_only ? fn->uses_scope : fn->uses_cown_sync);
 }
 
-static bool fn_body_has_flag(const Program *prog, const FnDef *fn, bool scope_only) {
+static bool fn_body_has_flag(RainArena *sc, const Program *prog, const FnDef *fn,
+                             bool scope_only) {
     if (!fn->is_derived) {
-        FlagScan scan = {.prog = prog};
-        return params_have_flag(&scan, fn->params, fn->param_count, fn->body, fn->body_count,
-                                scope_only);
+        size_t mark = sc->offset_bytes;
+        FlagScan scan = {.arena = sc, .prog = prog};
+        bool res = params_have_flag(&scan, fn->params, fn->param_count, fn->body, fn->body_count,
+                                    scope_only);
+        sc->offset_bytes = mark;
+        return res;
     }
     const char *tr = fn->derived_trait;
     const StructDef *sd = find_struct_def(prog, fn->derived_target);
@@ -3227,22 +3274,24 @@ static bool fn_body_has_flag(const Program *prog, const FnDef *fn, bool scope_on
     return false;
 }
 
-static bool update_sync_fn(const Program *prog, FnDef *fn) {
+static bool update_sync_fn(RainArena *sc, const Program *prog, FnDef *fn) {
     if (fn->is_extern) { return false; }
     bool changed = false;
-    if (!fn->uses_cown_sync && fn_body_has_flag(prog, fn, false)) {
+    if (!fn->uses_cown_sync && fn_body_has_flag(sc, prog, fn, false)) {
         fn->uses_cown_sync = true;
         changed = true;
     }
-    if (!fn->uses_scope && fn_body_has_flag(prog, fn, true)) {
+    if (!fn->uses_scope && fn_body_has_flag(sc, prog, fn, true)) {
         fn->uses_scope = true;
         changed = true;
     }
     return changed;
 }
 
-void compute_sync_callgraph(Program *prog) {
+void compute_sync_callgraph(RainArena *arena, Program *prog) {
+    assert(arena != NULL);
     assert(prog != NULL);
+    RainArena sc = arena_carve_top(arena, 2u * 1024u * 1024u);
     uint32_t blocking = EFF_NET | EFF_FILES | EFF_FFI | EFF_PROCESS;
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         bool has_blk = ((prog->fns[i].effects & blocking) != 0u);
@@ -3269,15 +3318,17 @@ void compute_sync_callgraph(Program *prog) {
     for (uint32_t iter = 0u; iter <= max_it; iter++) {
         bool changed = false;
         for (uint32_t i = 0u; i < prog->fn_count; i++) {
-            if (update_sync_fn(prog, &prog->fns[i])) { changed = true; }
+            if (update_sync_fn(&sc, prog, &prog->fns[i])) { changed = true; }
         }
         for (uint32_t i = 0u; i < prog->impl_count; i++) {
             for (uint32_t m = 0u; m < prog->impls[i].method_count; m++) {
-                if (update_sync_fn(prog, &prog->impls[i].methods[m])) { changed = true; }
+                if (update_sync_fn(&sc, prog, &prog->impls[i].methods[m])) { changed = true; }
             }
         }
         if (!changed) { break; }
     }
+    sc.offset_bytes = sc.capacity_bytes;
+    arena_release_top(arena, &sc);
     for (uint32_t i = 0u; i < prog->impl_count; i++) {
         const ImplDef *imp = &prog->impls[i];
         for (uint32_t m = 0u; m < imp->method_count; m++) {
@@ -3665,7 +3716,7 @@ static void check_one_fn(Checker *ck, FnDef *fn) {
         env_push(ck, &env, b, fn->params[p].line);
     }
     for (uint32_t p = 0u; p < env.count; p++) {
-        env.items[p].loans = resolve_borrow_owners(ck->prog, &env, env.items[p].type_ref);
+        env.items[p].loans = resolve_borrow_owners(ck, &env, env.items[p].type_ref);
     }
     bool ret = check_block(ck, fn->body, fn->body_count, &env, fn->ret_type, fn->effects, 1u);
     if (!ret) {
@@ -3833,15 +3884,16 @@ static void check_post_sync_block(const Program *prog, DiagList *dl, Stmt *const
     }
 }
 
-static void verify_post_sync_callgraph(Program *prog, DiagList *dl) {
-    if (dl->count != 0u) { return; }
-    bool prev_sync[RAIN_DECL_COUNT_MAX];
-    bool prev_scope[RAIN_DECL_COUNT_MAX];
+static void verify_post_sync_callgraph(RainArena *arena, Program *prog, DiagList *dl) {
+    if (dl->count != 0u || prog->fn_count == 0u) { return; }
+    RainArena sc = arena_carve_top(arena, 2u * 1024u * 1024u);
+    bool *prev_sync = (bool *)arena_alloc(&sc, sizeof(bool) * (size_t)prog->fn_count);
+    bool *prev_scope = (bool *)arena_alloc(&sc, sizeof(bool) * (size_t)prog->fn_count);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         prev_sync[i] = prog->fns[i].uses_cown_sync;
         prev_scope[i] = prog->fns[i].uses_scope;
     }
-    compute_sync_callgraph(prog);
+    compute_sync_callgraph(arena, prog);
     bool gained = false;
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         if ((!prev_sync[i] && prog->fns[i].uses_cown_sync) ||
@@ -3850,6 +3902,7 @@ static void verify_post_sync_callgraph(Program *prog, DiagList *dl) {
             break;
         }
     }
+    arena_release_top(arena, &sc);
     if (!gained) { return; }
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         if (!prog->fns[i].is_extern) {
@@ -3871,7 +3924,7 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
     if (dl->count != 0u) {
         return;
     }
-    compute_sync_callgraph(prog);
+    compute_sync_callgraph(arena, prog);
     RainArena env_sc = arena_carve_top(arena, (size_t)RAIN_ENV_SCRATCH_BYTES);
     Checker ck;
     memset(&ck, 0, sizeof(ck));
@@ -3894,9 +3947,9 @@ void check_program(RainArena *arena, Program *prog, DiagList *dl) {
             check_unconsumed_from(&ck, &env, 0u, prog->tests[t].line, "test block exit");
         }
     }
-    verify_post_sync_callgraph(prog, dl);
     env_sc.offset_bytes = env_sc.capacity_bytes;
     arena_release_top(arena, &env_sc);
+    verify_post_sync_callgraph(arena, prog, dl);
     if (dl->count == 0u) {
         check_intervals_and_bounds(arena, prog, dl);
     }
