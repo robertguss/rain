@@ -1644,7 +1644,7 @@ static FnDef parse_fn_sig_core(Parser *p, bool is_pub, const char *mod_name, boo
                 diag_add(p->dl, "R501", ef.line, ef.col,
                          "unknown effect in function signature",
                          "valid: Net, Files, Clock, Env, Stdio, Alloc, Panic, Ffi, "
-                         "Entropy, Process");
+                         "Entropy, Process, Signal");
             } else {
                 fd.effects |= bit;
             }

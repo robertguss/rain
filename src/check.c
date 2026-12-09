@@ -736,6 +736,23 @@ static TypeRef *check_expr_binary(Checker *ck, Expr *e, Env *env, TypeRef *ret_t
     return &TY_INT;
 }
 
+static void diag_try_err_mismatch(Checker *ck, const Expr *e,
+                                  const TypeRef *got, const TypeRef *want) {
+    assert(ck != NULL);
+    assert(e != NULL);
+    char gs[96];
+    char ws[96];
+    char msg[240];
+    char hint[240];
+    fmt_type_ref(got, gs, sizeof(gs));
+    fmt_type_ref(want, ws, sizeof(ws));
+    snprintf(msg, sizeof(msg), "'try' error type mismatch: got %s, expected %s", gs, ws);
+    snprintf(hint, sizeof(hint),
+             "convert %s to %s with map_err(expr, |e| { ... }) or match Result error type",
+             gs, ws);
+    diag_add(ck->dl, "R306", e->line, e->col, msg, hint);
+}
+
 static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
                                     TypeRef *ret_ty, uint32_t effs) {
     TypeRef *it = check_expr(ck, e->u.wrap.inner, env, ret_ty, effs, MODE_TAKE);
@@ -767,8 +784,7 @@ static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
             diag_add(ck->dl, "R306", e->line, e->col, "'try' in function not returning Result",
                      "change return type to Result(T, E)");
         } else if (!type_eq(it->arg1, eff_ret->arg1)) {
-            diag_add(ck->dl, "R306", e->line, e->col, "'try' error type mismatch",
-                     "match function Result error type");
+            diag_try_err_mismatch(ck, e, it->arg1, eff_ret->arg1);
         }
         if (ck->pending_linear_temps > 0u) {
             diag_add(ck->dl, "R201", e->line, e->col,

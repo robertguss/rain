@@ -910,6 +910,15 @@ static const char *len_fn_for_type(const TypeRef *ty) {
     return "slice_len";
 }
 
+static const char *len_arg_prefix(const TypeRef *ty) {
+    if (ty == NULL) { return ""; }
+    if (strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "Bytes") == 0 ||
+        strcmp(ty->name, "List") == 0) {
+        return "read ";
+    }
+    return "";
+}
+
 static void cert_fprint_json_str(FILE *out, const char *s) {
     fputc('"', out);
     if (s != NULL) {
@@ -1221,10 +1230,11 @@ static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval 
         const char *bn = (base->kind == EX_VAR) ? base->u.var_name : "container";
         const char *in = (idx->kind == EX_VAR) ? idx->u.var_name : "idx";
         const char *lf = len_fn_for_type(base->resolved_type);
+        const char *lp = len_arg_prefix(base->resolved_type);
         char hint[220];
         snprintf(hint, sizeof(hint),
-                 "guard with 'if %s >= 0 and %s < %s(%s)' before indexing %s[%s]",
-                 in, in, lf, bn, bn, in);
+                 "guard with 'if %s >= 0 and %s < %s(%s%s)' before indexing %s[%s]",
+                 in, in, lf, lp, bn, bn, in);
         diag_add(ic->dl, "R504", e->line, e->col,
                  "cannot prove index is within bounds [0, len)", hint);
     } else {
@@ -1379,10 +1389,11 @@ static void check_subslice_bounds(IChecker *ic, const Expr *e, const IState *s,
         const char *sn = (se->kind == EX_VAR) ? se->u.var_name : "start";
         const char *en = (ee->kind == EX_VAR) ? ee->u.var_name : "end";
         const char *lf = len_fn_for_type(base->resolved_type);
+        const char *lp = len_arg_prefix(base->resolved_type);
         char hint[240];
         snprintf(hint, sizeof(hint),
-                 "guard with 'if %s >= 0 and %s <= %s and %s <= %s(%s)' before %s[%s .. %s]",
-                 sn, sn, en, en, lf, bn, bn, sn, en);
+                 "guard with 'if %s >= 0 and %s <= %s and %s <= %s(%s%s)' before %s[%s .. %s]",
+                 sn, sn, en, en, lf, lp, bn, bn, sn, en);
         diag_add(ic->dl, "R504", e->line, e->col,
                  "cannot prove subslice bounds 0 <= start <= end <= len", hint);
     } else {
@@ -1531,7 +1542,7 @@ static void check_binary_arith_diag(IChecker *ic, Expr *e, TokKind op, bool safe
         char msg[180];
         snprintf(msg, sizeof(msg), "arithmetic '%s' cannot be proved overflow-free", sym);
         diag_add(ic->dl, "R503", e->line, e->col, msg,
-                 "bound operands, use +%/ -%/ *%, *_checked, or add 'with Panic'");
+                 "bound operands, use +%, -%, *%, *_checked, or add 'with Panic'");
     } else if (!safe && e->u.binary.has_unmanaged_linear) {
         diag_add(ic->dl, "R201", e->line, e->col,
                  "unmanaged linear resource could leak on overflow trap",
