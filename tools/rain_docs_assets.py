@@ -1453,6 +1453,9 @@ def render_home_body(
         '<li><a href="zed.html">Rain v0.7 vs. Zed (WIP audit)</a>'
         '<span class="dir-desc">Source-verified response to zedlanguage.github.io/rain.html'
         "</span></li>"
+        '<li><a href="research/19-v08-pressure-test.html">Rain v0.8 Pressure-Test Report</a>'
+        '<span class="dir-desc">Consolidated Phase 0-3 benchmarks, RepairSafety, and blind trial'
+        "</span></li>"
         '<li><a href="research/17-v08-phase1-results.html">v0.8a Benchmarks and Measurements</a>'
         '<span class="dir-desc">Work-stealing M:N fibers, async DNS, and 1.23 GiB/s TLS 1.3'
         "</span></li>"
