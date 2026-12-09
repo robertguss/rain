@@ -6,7 +6,7 @@ Rain aims to give you C and Rust-level performance without garbage collection, l
 
 **[Documentation Site](https://robertguss.github.io/rain/)** · **[Language Reference](docs/REFERENCE.md)** · **[Standard Library](https://robertguss.github.io/rain/stdlib.html)** · **[Charter](docs/CHARTER.md)** · **[Roadmap](docs/ROADMAP.md)** · **[v0.8 Report](docs/research/19-v08-pressure-test.md)**
 
-> **Current status: Rain v0.8 Complete (`0.8.0-dev`, unbounded pre-1.0 SemVer — `0.9` → `0.10` → `0.11` …, see [Versioning Policy](docs/CHARTER.md#3-versioning-policy))** (macOS Apple Silicon & Linux). All core compiler features (`994` C17 functions `<= 70` lines, `789` assertions, `56` formatted `.rain` files, arena-grown dynamic compiler tables with `4.19×` `1x->8x` scaling), installable relocatable `rain` CLI (`version`/`new`/`init`/`doc` + Homebrew formula), `18/18` verified `RepairSafety` diagnostic fix-hints across `14` codes, linear-safe `map_err` & typed `Free` `derive(Eq)` error enums across 100% of `std/` + `Tls` (`0` public `Result(..., Int)` in `std/`), N-core work-stealing M:N fibers (`10,000+` live fibers, `5,000` simultaneous loopback connections at `7,782 conn/s`), non-blocking async DNS, audited bulk `inout ByteBuf` FFI (`1.23 GiB/s` loopback TLS 1.3), persistent HTTP/1.1 keep-alive over TLS 1.3, `12` standard library modules, `43` examples (`5` end-to-end systems workloads), `37` Lean 4 soundness proofs (`187` locked definitions + `17` tamper checks + `--emit-certs` Lean certificate verification), and dual TLA+ concurrency models (`247` Cown + `82,062` Fiber states + dual ablations) run and pass in dual-OS CI.
+> **Current status: Rain `v0.8.0` (unbounded pre-1.0 SemVer — `0.9` → `0.10` → `0.11` …, see [Versioning Policy](docs/CHARTER.md#3-versioning-policy))** (macOS Apple Silicon & Linux). All core compiler features (`994` C17 functions `<= 70` lines, `789` assertions, `56` formatted `.rain` files, arena-grown dynamic compiler tables with `4.19×` `1x->8x` scaling), installable relocatable `rain` CLI (`version`/`new`/`init`/`doc` + Homebrew tap), `18/18` verified `RepairSafety` diagnostic fix-hints across `14` codes, linear-safe `map_err` & typed `Free` `derive(Eq)` error enums across 100% of `std/` + `Tls` (`0` public `Result(..., Int)` in `std/`), N-core work-stealing M:N fibers (`10,000+` live fibers, `5,000` simultaneous loopback connections at `7,782 conn/s`), non-blocking async DNS, audited bulk `inout ByteBuf` FFI (`1.23 GiB/s` loopback TLS 1.3), persistent HTTP/1.1 keep-alive over TLS 1.3, `12` standard library modules, `43` examples (`5` end-to-end systems workloads), `37` Lean 4 soundness proofs (`187` locked definitions + `17` tamper checks + `--emit-certs` Lean certificate verification), and dual TLA+ concurrency models (`247` Cown + `82,062` Fiber states + dual ablations) run and pass in dual-OS CI.
 
 ---
 
@@ -74,23 +74,28 @@ Two concurrent tasks lock `(alice, bob)` and `(bob, alice)` in opposite orders. 
 
 **Requirements:** `clang` and `python3` on macOS (Apple Silicon) or Linux. *(Optional for running the full formal verification suite: GNU `bison` 3.8+, Lean 4, OpenSSL 3, and Java for TLA+.)*
 
-### Option A — Install `rain` into a Local Prefix (or Homebrew Formula)
+### Option A — Install via Homebrew (macOS Apple Silicon & Linux)
 
 ```bash
-# Install relocatable toolchain (prebuilt -O3 rainc + std/ + CLI) into ~/.local
-python3 -B tools/install_prefix.py --prefix "$HOME/.local"
-export PATH="$HOME/.local/bin:$PATH"
+brew tap robertguss/tap
+brew install robertguss/tap/rain
 
-# Verify version, scaffold a project, check, test, run, and generate API docs
+# Verify installation and scaffold your first project
 rain version
 rain new hello_rain && cd hello_rain
 rain check && rain test --sanitize && rain run && rain format --check --forbid-comments
 rain doc src/main.rain
 ```
 
-*(See [`packaging/homebrew/rain.rb`](packaging/homebrew/rain.rb) for the macOS Apple Silicon + Linux Homebrew tap formula.)*
+### Option B — Install from Source into a Local Prefix
 
-### Option B — Run Directly from a Checkout (`./bin/rain`)
+```bash
+# Install relocatable toolchain (prebuilt -O3 rainc + std/ + CLI) into ~/.local
+python3 -B tools/install_prefix.py --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### Option C — Run Directly from a Checkout (`./bin/rain`)
 
 ```bash
 # Run a native example (compiles into ~/.cache/rain, 0 bytes written to repo)
@@ -119,7 +124,7 @@ python3 -B tests/run_all.py
 
 | Command | What it does |
 | --- | --- |
-| `rain version` | Print toolchain version and host target (`rain 0.8.0-dev (<os>-<arch>)`) |
+| `rain version` | Print toolchain version and host target (`rain 0.8.0 (<os>-<arch>)`) |
 | `rain new <NAME>` / `rain init [DIR]` | Scaffold a zero-comment Rain project (`rain.toml`, `src/main.rain` with `test`, `.gitignore`) |
 | `rain doc [--json] [--out DIR] FILE_OR_DIR` | Generate Markdown or JSON API docs via zero-codegen `rainc inspect --json` |
 | `rain run [--release] [--sanitize] [FILE]` | Compile and run a Rain program natively |
