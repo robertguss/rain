@@ -1437,7 +1437,7 @@ static void emit_cown_wait_helpers(FILE *o) {
                " any = true; }\n    }\n    return any;\n}\n");
     fprintf(o, "static inline void rain_cown_broadcast_if_waiters(void) {\n");
     fputs("#ifdef RAIN_SIM_MODE\n    rain_sim_cown_wake();\n#else\n"
-          "    if (atomic_load(&g_rain_fiber_cown_waiters) > 0u) rain_fiber_notify();\n", o);
+          "    if (atomic_load(&g_rain_fiber_cown_waiters) > 0u) rain_fiber_notify_cowns();\n", o);
     fprintf(o, "    if (atomic_load(&g_rain_waiters) > 0u) {\n");
     fprintf(o, "        (void)pthread_mutex_lock(&g_rain_wait_mu);\n");
     fprintf(o, "        (void)pthread_cond_broadcast(&g_rain_wait_cv);\n");

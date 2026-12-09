@@ -64,25 +64,32 @@ def check_model(jar: pathlib.Path, model: str, properties: str, min_states: int)
             if m:
                 found_n = int(m.group(1))
     if found_n < min_states:
-        sys.stderr.write(f"FAIL [TLA+ TLC] {model} explored only {found_n} < {min_states} states\n")
+        sys.stderr.write(
+            f"FAIL [TLA+ TLC] {model} explored only {found_n} < {min_states} states\n"
+        )
         return 1
     print(f"PASS [TLA+ TLC] {model} verified ({properties}, liveness)\n{distinct}")
     return 0
 
 
-def check_ablation(jar: pathlib.Path) -> int:
+def check_ablation_case(
+    jar: pathlib.Path, needle: str, replacement: str, label: str
+) -> int:
     cfg_text = (ROOT / "RainFiberScheduler.cfg").read_text()
     spec_text = (ROOT / "RainFiberScheduler.tla").read_text()
-    needle = "THEN IF version # snapshot[f] THEN \"ready\" ELSE state[f]"
     if spec_text.count(needle) != 1:
-        sys.stderr.write("FAIL [TLA+ TLC] missing ablation site in RainFiberScheduler.tla\n")
+        sys.stderr.write(
+            f"FAIL [TLA+ TLC] missing ablation site ({label}) in RainFiberScheduler.tla\n"
+        )
         return 1
-    broken = spec_text.replace(needle, "THEN state[f]")
+    broken = spec_text.replace(needle, replacement)
     res = run_tlc(jar, cfg_text, broken, "RainFiberScheduler")
     if res.returncode == 0 or "No error has been found." in res.stdout:
-        sys.stderr.write("FAIL [TLA+ TLC] ablated RainFiberScheduler was NOT caught!\n")
+        sys.stderr.write(
+            f"FAIL [TLA+ TLC] ablated RainFiberScheduler ({label}) was NOT caught!\n"
+        )
         return 1
-    print("PASS [TLA+ TLC] negative ablation caught dropped post-drain recheck")
+    print(f"PASS [TLA+ TLC] negative ablation caught {label}")
     return 0
 
 
@@ -95,10 +102,24 @@ def main() -> int:
         jar, "RainCownRuntime", "lock order, version waits, balance conservation", 100
     )
     fiber = check_model(
-        jar, "RainFiberScheduler", "split drain/recheck, multi-round, scope join", 1000
+        jar,
+        "RainFiberScheduler",
+        "targeted wakeups, work-stealing, split drain/recheck, scope join",
+        1000,
     )
-    ablate = check_ablation(jar)
-    return cown | fiber | ablate
+    ablate_recheck = check_ablation_case(
+        jar,
+        'THEN IF version # snapshot[f] THEN "ready" ELSE state[f]',
+        "THEN state[f]",
+        "dropped post-drain recheck",
+    )
+    ablate_steal = check_ablation_case(
+        jar,
+        "IF TotalQueued > 0 \\/ cownDirty[w] THEN",
+        "IF cownDirty[w] THEN",
+        "missed steal / lost submit wakeup",
+    )
+    return cown | fiber | ablate_recheck | ablate_steal
 
 
 if __name__ == "__main__":
