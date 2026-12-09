@@ -126,6 +126,11 @@ pre code {
   color: var(--tok-num);
 }
 
+.tok-cmt {
+  color: var(--ink-muted);
+  font-style: italic;
+}
+
 .topbar {
   position: sticky;
   top: 0;
@@ -490,6 +495,15 @@ blockquote p {
   grid-template-columns: 232px minmax(0, 1fr) 204px;
   gap: 2.5rem;
   align-items: start;
+}
+
+.docs-shell-wide {
+  grid-template-columns: 232px minmax(0, 1fr);
+}
+
+.docs-shell-wide table th,
+.docs-shell-wide table td {
+  padding: 0.7rem 0.75rem;
 }
 
 .sidebar {
@@ -1303,7 +1317,7 @@ def render_shell(
         ("reference", "Docs", f"{rel_root}docs/reference.html"),
         ("stdlib", "Stdlib", f"{rel_root}stdlib.html"),
         ("workloads", "Workloads", f"{rel_root}workloads.html"),
-        ("zed", "vs. Zed", f"{rel_root}zed.html"),
+        ("compare", "Compare", f"{rel_root}compare/index.html"),
     ]
     nav_html = []
     for key, label, href in nav_items:
@@ -1371,7 +1385,7 @@ def render_home_body(
         '<main class="page">'
         '<section class="home-opening">'
         "<h1>Native systems code, formally verified from day one.</h1>"
-        "<p class=\"deck\">Rain v0.7 is a zero-dependency C17 systems language with region "
+        "<p class=\"deck\">Rain is a zero-dependency C17 systems language with region "
         "memory safety, deadlock-free concurrency, parallel deterministic simulation, and "
         "mechanized Lean 4 soundness proofs.</p>"
         '<a class="primary-cta" href="docs/reference.html">Read Language Reference</a>'
@@ -1404,7 +1418,7 @@ def render_home_body(
         '<article class="pillar"><h3>Uncolored M:N fibers and zero-copy wire I/O</h3>'
         "<p>Structured fork-join scopes run on guarded-stack kqueue/epoll fibers alongside "
         "Wuffs/LUF bounds-proved slices, compact wire structs, and an audited TLS 1.3 kit.</p>"
-        '<p class="pillar-metric">2,947 conn/s · 6.67 MiB RSS · 5 OS threads (1,050 conns)</p>'
+        '<p class="pillar-metric">5,000 live conns at 7,782 conn/s · 1.23 GiB/s TLS 1.3</p>'
         "</article></div></section>"
         "<section>"
         "<h2>Documentation directory</h2>"
@@ -1412,13 +1426,13 @@ def render_home_body(
         "on <code>main</code> so the site stays synchronized with the codebase.</p>"
         '<div class="dir-grid">'
         '<div class="dir-col"><h3>Core living docs</h3><ul class="dir-list">'
-        '<li><a href="docs/reference.html">Language Reference (v0.7)</a>'
+        '<li><a href="docs/reference.html">Language Reference</a>'
         '<span class="dir-desc">Complete syntax, ownership, effects, builtins, and stdlib</span>'
         "</li>"
         '<li><a href="docs/charter.html">Rain Charter</a>'
         '<span class="dir-desc">Six locked architectural pillars and non-goals</span></li>'
-        '<li><a href="docs/roadmap.html">Roadmap (Phases 0 to 11)</a>'
-        '<span class="dir-desc">Verified milestone gates from Spike Lab through v0.7</span></li>'
+        '<li><a href="docs/roadmap.html">Roadmap</a>'
+        '<span class="dir-desc">Verified milestone gates from Spike Lab through v0.8</span></li>'
         '<li><a href="docs/style.html">Rain TigerStyle</a>'
         '<span class="dir-desc">70-line C caps, 100-col limit, arenas, and assertions</span></li>'
         "</ul></div>"
@@ -1432,11 +1446,15 @@ def render_home_body(
         '<li><a href="docs/readme.html">Quickstart and CLI Guide</a>'
         '<span class="dir-desc">Full verification suite, CLI flags, and example runs</span></li>'
         "</ul></div>"
-        '<div class="dir-col"><h3>Reports and research archive</h3><ul class="dir-list">'
-        '<li><a href="zed.html">Rain v0.7 vs. Zed</a>'
-        '<span class="dir-desc">Source-verified response and comparative audit</span></li>'
-        '<li><a href="research/15-v07-pressure-test.html">v0.7 Pressure Tests and Benchmarks</a>'
-        '<span class="dir-desc">Fiber concurrency, comparator sorting, and TLS verification'
+        '<div class="dir-col"><h3>Comparisons and research</h3><ul class="dir-list">'
+        '<li><a href="compare/index.html">Comparing Rain (Rust, Go, Zig, C)</a>'
+        '<span class="dir-desc">Honest architecture trade-offs, code side-by-sides, and benchmarks'
+        "</span></li>"
+        '<li><a href="zed.html">Rain v0.7 vs. Zed (WIP audit)</a>'
+        '<span class="dir-desc">Source-verified response to zedlanguage.github.io/rain.html'
+        "</span></li>"
+        '<li><a href="research/17-v08-phase1-results.html">v0.8a Benchmarks and Measurements</a>'
+        '<span class="dir-desc">Work-stealing M:N fibers, async DNS, and 1.23 GiB/s TLS 1.3'
         "</span></li>"
         '<li><a href="spikes/index.html">Phase 0 Empirical Spike Lab</a>'
         '<span class="dir-desc">Four pre-Stage-0 spikes validating memory, BoC, and cache</span>'

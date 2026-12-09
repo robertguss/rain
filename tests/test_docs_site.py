@@ -23,6 +23,11 @@ def main() -> int:
             ".nojekyll",
             "index.html",
             "zed.html",
+            "compare/index.html",
+            "compare/rust.html",
+            "compare/go.html",
+            "compare/zig.html",
+            "compare/c.html",
             "stdlib.html",
             "workloads.html",
             "docs/reference.html",
@@ -47,6 +52,10 @@ def main() -> int:
         wl_html = (tmp / "workloads.html").read_text()
         for wl in ("edge_proxy", "http_gateway", "telemetry_node", "resp_db", "raft_lite"):
             assert wl in wl_html, f"missing workload {wl} in workloads.html"
+
+        cmp_html = (tmp / "compare" / "rust.html").read_text()
+        assert "Rain vs. Rust" in cmp_html
+        assert "Where Rust Wins Decisively Today" in cmp_html
 
         home_html = (tmp / "index.html").read_text()
         assert "37 locked Lean theorems" in home_html

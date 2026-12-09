@@ -35,6 +35,58 @@ BASH_TOK_RE = re.compile(
     r'\b(?:python3|git|clang|bison|curl|sudo|brew|export)\b)'
 )
 
+CLIST_TOK_RE = re.compile(
+    r'(//[^\n]*|'
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|'
+    r'\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b|'
+    r'\b[A-Za-z_][A-Za-z0-9_]*\b)'
+)
+
+LANG_KEYWORDS: Dict[str, frozenset] = {
+    "rust": frozenset({
+        "use", "struct", "enum", "fn", "let", "mut", "if", "else", "match",
+        "return", "for", "in", "while", "loop", "pub", "impl", "trait",
+        "move", "async", "await", "unsafe", "const", "type", "where", "as",
+    }),
+    "go": frozenset({
+        "package", "import", "type", "struct", "interface", "func", "var",
+        "const", "if", "else", "for", "range", "return", "defer", "go",
+        "chan", "select", "case", "switch", "map", "make", "nil",
+    }),
+    "zig": frozenset({
+        "const", "var", "fn", "struct", "enum", "union", "if", "else",
+        "while", "for", "return", "try", "catch", "defer", "errdefer",
+        "pub", "comptime", "or", "and", "error", "switch", "orelse",
+    }),
+    "c": frozenset({
+        "include", "define", "struct", "enum", "typedef", "const", "static",
+        "inline", "if", "else", "while", "for", "return", "void", "sizeof",
+        "switch", "case", "break", "continue", "goto",
+    }),
+}
+
+LANG_TYPES: Dict[str, frozenset] = {
+    "rust": frozenset({
+        "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64",
+        "usize", "f32", "f64", "bool", "str", "String", "Vec", "Option",
+        "Result", "Arc", "Mutex", "Box", "Ok", "Err", "Some", "None",
+    }),
+    "go": frozenset({
+        "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16",
+        "uint32", "uint64", "byte", "rune", "string", "bool", "error",
+        "float32", "float64",
+    }),
+    "zig": frozenset({
+        "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64",
+        "isize", "f32", "f64", "bool", "void", "anyerror",
+    }),
+    "c": frozenset({
+        "int", "char", "long", "short", "unsigned", "signed", "double",
+        "float", "size_t", "ssize_t", "uint8_t", "uint16_t", "uint32_t",
+        "uint64_t", "int32_t", "int64_t", "bool",
+    }),
+}
+
 INLINE_RE = re.compile(
     r'(`[^`]+`|'
     r'\[([^\]]+)\]\(([^)]+)\)|'
@@ -97,6 +149,34 @@ def highlight_bash(code: str) -> str:
     return "".join(parts)
 
 
+def highlight_clike(code: str, lang: str) -> str:
+    kws = LANG_KEYWORDS[lang]
+    tys = LANG_TYPES[lang]
+    parts: List[str] = []
+    pos = 0
+    for m in CLIST_TOK_RE.finditer(code):
+        if m.start() > pos:
+            parts.append(html.escape(code[pos:m.start()]))
+        tok = m.group(0)
+        esc = html.escape(tok)
+        if tok.startswith("//"):
+            parts.append(f'<span class="tok-cmt">{esc}</span>')
+        elif tok[0] in ('"', "'"):
+            parts.append(f'<span class="tok-str">{esc}</span>')
+        elif tok[0].isdigit():
+            parts.append(f'<span class="tok-num">{esc}</span>')
+        elif tok in kws:
+            parts.append(f'<span class="tok-kw">{esc}</span>')
+        elif tok in tys or (tok[0].isupper() and len(tok) > 1):
+            parts.append(f'<span class="tok-ty">{esc}</span>')
+        else:
+            parts.append(esc)
+        pos = m.end()
+    if pos < len(code):
+        parts.append(html.escape(code[pos:]))
+    return "".join(parts)
+
+
 def highlight_code(code: str, lang: str) -> str:
     clean = lang.strip().lower()
     if clean in ("rain", "text"):
@@ -104,6 +184,14 @@ def highlight_code(code: str, lang: str) -> str:
             return highlight_rain(code)
     if clean in ("bash", "sh", "shell"):
         return highlight_bash(code)
+    if clean in ("rust", "rs"):
+        return highlight_clike(code, "rust")
+    if clean in ("go", "golang"):
+        return highlight_clike(code, "go")
+    if clean == "zig":
+        return highlight_clike(code, "zig")
+    if clean in ("c", "c17", "c23"):
+        return highlight_clike(code, "c")
     return html.escape(code)
 
 
