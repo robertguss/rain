@@ -573,7 +573,7 @@ class RainLspServer:
                             "completionProvider": {"triggerCharacters": ["."]},
                             "documentFormattingProvider": True,
                         },
-                        "serverInfo": {"name": "rain-lsp", "version": "0.8.0-dev"},
+                        "serverInfo": {"name": "rain-lsp", "version": self.rain_cli.RAIN_VERSION},
                     },
                 })
             elif method == "shutdown":

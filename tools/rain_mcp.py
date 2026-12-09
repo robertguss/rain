@@ -12,6 +12,7 @@ RAIN_CLI = TOOLS_DIR / "rain.py"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+from rain import RAIN_VERSION
 from rain_diff import compute_semantic_diff
 from rain_format import format_file
 
@@ -184,7 +185,7 @@ def handle_request(req: Dict[str, Any]) -> Dict[str, Any] | None:
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "rain-mcp", "version": "0.8.0-dev"},
+                "serverInfo": {"name": "rain-mcp", "version": RAIN_VERSION},
             },
         }
     if method == "ping":
