@@ -1,3 +1,4 @@
+import argparse
 import hashlib
 import json
 import os
@@ -437,22 +438,22 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         ),
         (
             "reject_when_capture_mutable_var",
-            "module T\nstruct A { v: Int }\nfn bad() -> Int { let c = cown_new(A { v: 1 })\n var m = 5\n when (c) { c = A { v: m } }\n return m }\n",
+            "module T\nstruct A { v: Int }\nfn bad() -> Int { with cown c = (A { v: 1 }) { var m = 5\n when (c) { c = A { v: m } }\n return m } }\n",
             "R601",
         ),
         (
             "reject_when_assign_outer_var",
-            "module T\nstruct A { v: Int }\nfn bad() -> Int { let c = cown_new(A { v: 1 })\n var m = 5\n when (c) { m = c.v }\n return m }\n",
+            "module T\nstruct A { v: Int }\nfn bad() -> Int { with cown c = (A { v: 1 }) { var m = 5\n when (c) { m = c.v }\n return m } }\n",
             "R601",
         ),
         (
             "reject_when_capture_owned_bytes",
-            "module T\nstruct A { v: Int }\nfn bad() -> Int { let c = cown_new(A { v: 1 })\n let b = \"hi\"\n when (c) { c = A { v: bytes_len(read b) } }\n return 0 }\n",
+            "module T\nstruct A { v: Int }\nfn bad() -> Int { with cown c = (A { v: 1 }) { let b = \"hi\"\n when (c) { c = A { v: bytes_len(read b) } }\n return 0 } }\n",
             "R601",
         ),
         (
             "reject_when_capture_slice_view",
-            "module T\nstruct A { v: Int }\nfn bad() -> Result(Int, Int) { let c = cown_new(A { v: 1 })\n let b = \"hi\"\n let s = try bytes_slice(read b, 0, 1)\n when (c) { c = A { v: slice_len(s) } }\n return ok(0) }\n",
+            "module T\nstruct A { v: Int }\nfn bad() -> Result(Int, Int) { with cown c = (A { v: 1 }) { let b = \"hi\"\n let s = try bytes_slice(read b, 0, 1)\n when (c) { c = A { v: slice_len(s) } }\n return ok(0) } }\n",
             "R601",
         ),
         (
@@ -461,18 +462,18 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R602",
         ),
         (
-            "reject_cown_wrapping_linear",
-            "module T\nlinear struct L { v: Int }\nfn bad() -> Int { let l = L { v: 1 }\n _ = cown_new(take l)\n return 0 }\n",
+            "reject_cown_wrapping_region_slice",
+            "module T\nfn bad() -> Result(Int, Int) { let b = \"hi\"\n let s = try bytes_slice(read b, 0, 1)\n with cown c = s { _ = cown_id(c) }\n return ok(0) }\n",
             "R602",
         ),
         (
             "reject_when_duplicate_cown",
-            "module T\nstruct A { v: Int }\nfn bad() -> Int { let c = cown_new(A { v: 1 })\n when (c, c) { c = A { v: 2 } }\n return 0 }\n",
+            "module T\nstruct A { v: Int }\nfn bad() -> Int { with cown c = (A { v: 1 }) { when (c, c) { c = A { v: 2 } }\n return 0 } }\n",
             "R603",
         ),
         (
             "reject_return_inside_when",
-            "module T\nstruct A { v: Int }\nfn bad() -> Int { let c = cown_new(A { v: 1 })\n when (c) { return c.v }\n return 0 }\n",
+            "module T\nstruct A { v: Int }\nfn bad() -> Int { with cown c = (A { v: 1 }) { when (c) { return c.v }\n return 0 } }\n",
             "R605",
         ),
         (
@@ -582,7 +583,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         ),
         (
             "reject_cown_read_non_free",
-            "module T\nstruct Box { b: Bytes }\nfn bad() -> Int { let c = cown_new(Box { b: \"hi\" })\n let x = cown_read(c)\n return bytes_len(read x.b) }\n",
+            "module T\nstruct Box { b: Bytes }\nfn bad() -> Int { with cown c = (Box { b: \"hi\" }) { let x = cown_read(c)\n return bytes_len(read x.b) } }\n",
             "R602",
         ),
         (
@@ -592,32 +593,32 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         ),
         (
             "reject_when_nested_direct",
-            "module T\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { when (b) { _ = a +% b } } }\n",
+            "module T\nfn bad() -> Unit { with cown a = 1 { with cown b = 2 { when (a) { when (b) { _ = a +% b } } } } }\n",
             "R606",
         ),
         (
             "reject_when_calls_when_helper",
-            "module T\nfn inner(b: Cown(Int)) -> Unit { when (b) { b = b +% 1 } }\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { inner(b) } }\n",
+            "module T\nfn inner(b: Cown(Int)) -> Unit { when (b) { b = b +% 1 } }\nfn bad() -> Unit { with cown a = 1 { with cown b = 2 { when (a) { inner(b) } } } }\n",
             "R606",
         ),
         (
             "reject_when_calls_transitive_when_helper",
-            "module T\nfn leaf(b: Cown(Int)) -> Unit { when (b) { b = b +% 1 } }\nfn mid(b: Cown(Int)) -> Unit { leaf(b) }\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { mid(b) } }\n",
+            "module T\nfn leaf(b: Cown(Int)) -> Unit { when (b) { b = b +% 1 } }\nfn mid(b: Cown(Int)) -> Unit { leaf(b) }\nfn bad() -> Unit { with cown a = 1 { with cown b = 2 { when (a) { mid(b) } } } }\n",
             "R606",
         ),
         (
             "reject_when_cown_read",
-            "module T\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { let v = cown_read(b)\n a = a +% v } }\n",
+            "module T\nfn bad() -> Unit { with cown a = 1 { with cown b = 2 { when (a) { let v = cown_read(b)\n a = a +% v } } } }\n",
             "R606",
         ),
         (
             "reject_when_scope_nested",
-            "module T\nfn bad() -> Unit { let a = cown_new(1)\n let b = cown_new(2)\n when (a) { scope { spawn [b] { _ = cown_id(b) } } } }\n",
+            "module T\nfn bad() -> Unit { with cown a = 1 { with cown b = 2 { when (a) { scope { spawn [b] { _ = cown_id(b) } } } } } }\n",
             "R606",
         ),
         (
             "reject_when_blocking_io",
-            "module T\nfn bad() -> Result(Int, Int) with Files { let a = cown_new(1)\n let p = \"/tmp/x\"\n when (a) { _ = file_read(read p) }\n return ok(0) }\n",
+            "module T\nfn bad() -> Result(Int, Int) with Files { with cown a = 1 { let p = \"/tmp/x\"\n when (a) { _ = file_read(read p) } }\n return ok(0) }\n",
             "R606",
         ),
         (
@@ -922,7 +923,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         ),
         (
             "reject_scoped_cown_inout_helper_escape",
-            "module T\nstruct Holder { c: Cown(Int) }\nfn stash(c: Cown(Int), out: inout Holder) -> Unit { out.c = c }\nfn bad() -> Int { var h = Holder { c: cown_new(1) }\n with cown x = 99 { stash(x, inout h) }\n return cown_read(h.c) }\n",
+            "module T\nstruct Holder { c: Cown(Int) }\nfn stash(c: Cown(Int), out: inout Holder) -> Unit { out.c = c }\nfn bad(o: Cown(Int)) -> Int { var h = Holder { c: o }\n with cown x = 99 { stash(x, inout h) }\n return cown_read(h.c) }\n",
             "R101",
         ),
         (
@@ -997,7 +998,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         ),
         (
             "reject_scoped_cown_assign_unregioned_var",
-            "module T\nfn bad() -> Int { with cown a = 1 { var b = cown_new(2)\n b = a\n return cown_read(b) } }\n",
+            "module T\nfn bad(o: Cown(Int)) -> Int { with cown a = 1 { var b = o\n b = a\n return cown_read(b) } }\n",
             "R101",
         ),
         (
@@ -1444,11 +1445,21 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         pcs = td / "cown_struct_ok.rain"
         pcs.write_text(
             "module CownStructOk\nstruct Holder { c: Cown(Int) }\n"
-            "fn main() -> Int { let h = Holder { c: cown_new(42) }\n print_int(cown_read(h.c))\n return 0 }\n"
+            "fn use_holder(c: Cown(Int)) -> Int { let h = Holder { c: c }\n return cown_read(h.c) }\n"
+            "fn main() -> Int { with cown x = 42 { print_int(use_holder(x)) }\n return 0 }\n"
         )
         rcs = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(pcs)], env=env)
         if rcs.returncode != 0 or rcs.stdout.strip() != "42":
             raise AssertionError(f"valid Cown struct field failed: rc={rcs.returncode} out={rcs.stdout!r} err={rcs.stderr!r}")
+
+        rcn = td / "reject_cown_new_removed.rain"
+        rcn.write_text("module RemovedCown\nfn bad() -> Int { let c = cown_new(1)\n return cown_read(c) }\n")
+        rcnr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(rcn)], env=env)
+        if rcnr.returncode == 0:
+            raise AssertionError("removed cown_new unexpectedly accepted")
+        rcn_diags = json.loads(rcnr.stdout).get("diagnostics", [])
+        if not any(d.get("code") == "R308" and "with cown" in d.get("fix_hint", "") for d in rcn_diags):
+            raise AssertionError(f"expected R308 with 'with cown' hint for cown_new, got {rcn_diags}")
 
         rainc = next((cache_dir / "toolchain").glob("rainc-*"))
         cc = "/usr/bin/clang" if (sys.platform == "darwin" and pathlib.Path("/usr/bin/clang").is_file()) else "clang"
@@ -1685,54 +1696,22 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
     with tempfile.TemporaryDirectory(prefix="rain-boc-tsan-") as tmpd:
         td = pathlib.Path(tmpd)
         boc_c = td / "boc.c"
-        eres = run_cmd([str(rainc), "emit-c", "--mode", "obj", "examples/boc_bank.rain", "-o", str(boc_c)])
+        eres = run_cmd([str(rainc), "emit-c", "--mode", "bin", "examples/boc_bank.rain", "-o", str(boc_c)])
         if eres.returncode != 0:
             raise AssertionError(f"emit-c boc_bank failed: {eres.stderr}")
-        driver_c = td / "driver.c"
-        driver_c.write_text(
-            "#include <pthread.h>\n"
-            "#include <stdint.h>\n"
-            "#include <stdio.h>\n"
-            "typedef struct Rain_CownCell_Account *Rain_Cown_Account;\n"
-            "extern Rain_Cown_Account rain_BocBank_make_account_cown(int64_t initial);\n"
-            "extern int rain_BocBank_cyclic_transfers(Rain_Cown_Account a, Rain_Cown_Account b, Rain_Cown_Account c, int64_t amt);\n"
-            "extern int rain_BocBank_print_totals(Rain_Cown_Account a, Rain_Cown_Account b, Rain_Cown_Account c);\n"
-            "typedef struct { Rain_Cown_Account a; Rain_Cown_Account b; Rain_Cown_Account c; int dir; } Args;\n"
-            "static void *worker(void *p) {\n"
-            "    Args *x = (Args *)p;\n"
-            "    for (int i = 0; i < 4000; i++) {\n"
-            "        if (x->dir == 0) rain_BocBank_cyclic_transfers(x->a, x->b, x->c, 10);\n"
-            "        else rain_BocBank_cyclic_transfers(x->c, x->b, x->a, 7);\n"
-            "    }\n"
-            "    return NULL;\n"
-            "}\n"
-            "int main(void) {\n"
-            "    Rain_Cown_Account a = rain_BocBank_make_account_cown(1000);\n"
-            "    Rain_Cown_Account b = rain_BocBank_make_account_cown(1000);\n"
-            "    Rain_Cown_Account c = rain_BocBank_make_account_cown(1000);\n"
-            "    pthread_t th[8]; Args args[8];\n"
-            "    for (int i = 0; i < 8; i++) {\n"
-            "        args[i] = (Args){a, b, c, i & 1};\n"
-            "        pthread_create(&th[i], NULL, worker, &args[i]);\n"
-            "    }\n"
-            "    for (int i = 0; i < 8; i++) pthread_join(th[i], NULL);\n"
-            "    rain_BocBank_print_totals(a, b, c);\n"
-            "    return 0;\n"
-            "}\n"
-        )
         for label, flags in [
             ("TSan", ["-O1", "-fsanitize=thread", "-pthread"]),
             ("ASan+UBSan", ["-O1", "-fsanitize=address,undefined", "-pthread"]),
         ]:
             bin_p = td / f"boc_{label}"
-            cr = subprocess.run([cc, "-std=c17", "-ffp-contract=off"] + flags + [str(boc_c), str(driver_c), "-o", str(bin_p), "-lm"], text=True, capture_output=True)
+            cr = subprocess.run([cc, "-std=c17", "-ffp-contract=off"] + flags + [str(boc_c), "-o", str(bin_p), "-lm"], text=True, capture_output=True)
             if cr.returncode != 0:
                 raise AssertionError(f"compile {label} boc harness failed: {cr.stderr}")
             rr = subprocess.run([str(bin_p)], text=True, capture_output=True, timeout=20)
             if rr.returncode != 0:
                 raise AssertionError(f"run {label} boc harness failed rc={rr.returncode}: {rr.stderr}")
             lines = [ln.strip() for ln in rr.stdout.strip().splitlines() if ln.strip()]
-            if len(lines) != 4 or lines[3] != "3000":
+            if lines != ["1000", "1000", "1000", "3000"]:
                 raise AssertionError(f"{label} balance conservation violated: {lines}")
         par_c = td / "boc_parallel.c"
         peres = run_cmd([str(rainc), "emit-c", "--mode", "bin", "examples/boc_parallel.rain", "-o", str(par_c)])
@@ -1958,7 +1937,7 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
     print(f"PASS [M4.3 agent tooling] rain format ({len(all_examples)} examples idempotent), rain diff, rain mcp (5 live JSON-RPC tools)")
 
 
-def check_deterministic_sim(cache_dir: pathlib.Path) -> None:
+def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     r1 = run_cmd(
         [sys.executable, str(RAIN_CLI), "sim", "--seeds", "100", "--faults", "net,files,clock,oom,sched", "--rate", "25", "--sanitize", "--json", "examples/sim_kv_cluster.rain"],
@@ -2279,14 +2258,16 @@ def check_deterministic_sim(cache_dir: pathlib.Path) -> None:
         w_zero = subprocess.run([str(wal_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0x7", "RAIN_SIM_FAULTS": "crash", "RAIN_SIM_FAULT_MASK": "0x0"}, timeout=10)
         if int(w_rep.stdout.strip()) != torn_len or int(w_zero.stdout.strip()) != 8:
             raise AssertionError(f"crash mask replay mismatch: rep={w_rep.stdout!r} zero={w_zero.stdout!r} want={torn_len}/8")
+    raft_seeds = 100 if tier == "fast" else 1000
+    raft_min_faults = 2000 if tier == "fast" else 20000
     r_raft = run_cmd(
-        [sys.executable, str(RAIN_CLI), "sim", "--jobs", "8", "--seeds", "1000", "--faults", "net,files,clock,oom,sched,crash", "--rate", "15", "--sanitize", "--json", "examples/workloads/raft_lite.rain"],
+        [sys.executable, str(RAIN_CLI), "sim", "--jobs", "8", "--seeds", str(raft_seeds), "--faults", "net,files,clock,oom,sched,crash", "--rate", "15", "--sanitize", "--json", "examples/workloads/raft_lite.rain"],
         env=env,
     )
     p_raft = json.loads(r_raft.stdout)
-    if r_raft.returncode != 0 or not p_raft["ok"] or p_raft["passed"] != 1000 or p_raft["faults_injected"] < 20000:
-        raise AssertionError(f"1000-seed Raft-lite VOPR hammer failed: {p_raft}")
-    print(f"PASS [v0.3d VOPR rain sim] 1000/1000 Raft-lite ({p_raft['faults_injected']} faults / {p_raft['events_observed']} events) + 100/100 cluster ({p1['faults_injected']} faults) + 250/250 event_broker ({p_brk['faults_injected']} faults) + 50/50 v03b_vopr ({p_v03b['faults_injected']} faults) + bit-for-bit schedule determinism ({len(distinct_traces)} schedules) + instant deadlock (rc=99) + asymmetric TCP partition/heal + WAL torn-write crash recovery ({clean_len}B clean / {torn_len}B torn)")
+    if r_raft.returncode != 0 or not p_raft["ok"] or p_raft["passed"] != raft_seeds or p_raft["faults_injected"] < raft_min_faults:
+        raise AssertionError(f"{raft_seeds}-seed Raft-lite VOPR hammer failed: {p_raft}")
+    print(f"PASS [v0.3d VOPR rain sim] {raft_seeds}/{raft_seeds} Raft-lite ({p_raft['faults_injected']} faults / {p_raft['events_observed']} events) + 100/100 cluster ({p1['faults_injected']} faults) + 250/250 event_broker ({p_brk['faults_injected']} faults) + 50/50 v03b_vopr ({p_v03b['faults_injected']} faults) + bit-for-bit schedule determinism ({len(distinct_traces)} schedules) + instant deadlock (rc=99) + asymmetric TCP partition/heal + WAL torn-write crash recovery ({clean_len}B clean / {torn_len}B torn)")
 
 
 def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
@@ -3661,18 +3642,19 @@ def check_v04c_io_std_parallel_vopr(cache_dir: pathlib.Path) -> None:
             "    } close tcp_close_stream(take cli)\n"
             "}\n"
             "fn check_timeout() -> Result(Int, Int) with Net {\n"
-            "    let pc = cown_new(0)\n"
             "    var err_code = 0\n"
-            "    scope {\n"
-            "        spawn [pc] {\n"
-            "            _ = srv_timeout_worker(pc)\n"
-            "        }\n"
-            "        spawn [pc, var err_code] {\n"
-            "            let p = when (read pc) {\n"
-            "                if pc == 0 { retry }\n"
-            "                yield pc\n"
+            "    with cown pc = 0 {\n"
+            "        scope {\n"
+            "            spawn [pc] {\n"
+            "                _ = srv_timeout_worker(pc)\n"
             "            }\n"
-            "            err_code = unwrap_or(cli_timeout_worker(p), 0)\n"
+            "            spawn [pc, var err_code] {\n"
+            "                let p = when (read pc) {\n"
+            "                    if pc == 0 { retry }\n"
+            "                    yield pc\n"
+            "                }\n"
+            "                err_code = unwrap_or(cli_timeout_worker(p), 0)\n"
+            "            }\n"
             "        }\n"
             "    }\n"
             "    return ok(err_code)\n"
@@ -3780,8 +3762,10 @@ def check_v04c_io_std_parallel_vopr(cache_dir: pathlib.Path) -> None:
     )
 
 
-def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path) -> None:
+def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full") -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    resp_seeds = 100 if tier == "fast" else 5000
+    resp_min_faults = 20 if tier == "fast" else 1000
     r = run_cmd(
         [
             sys.executable,
@@ -3790,7 +3774,7 @@ def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path) -> None:
             "--jobs",
             "8",
             "--seeds",
-            "5000",
+            str(resp_seeds),
             "--faults",
             "net,files,clock,oom,sched,crash",
             "--rate",
@@ -3802,12 +3786,12 @@ def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path) -> None:
         env=env,
     )
     if r.returncode != 0:
-        raise AssertionError(f"resp_db 5000-seed VOPR failed: {r.stdout} {r.stderr}")
+        raise AssertionError(f"resp_db {resp_seeds}-seed VOPR failed: {r.stdout} {r.stderr}")
     p = json.loads(r.stdout)
-    if not p.get("ok") or p.get("passed") != 5000 or p.get("failed") != 0:
-        raise AssertionError(f"resp_db 5000-seed VOPR payload mismatch: {p}")
-    if p.get("faults_injected", 0) < 1000:
-        raise AssertionError(f"resp_db 5000-seed VOPR too few faults injected: {p}")
+    if not p.get("ok") or p.get("passed") != resp_seeds or p.get("failed") != 0:
+        raise AssertionError(f"resp_db {resp_seeds}-seed VOPR payload mismatch: {p}")
+    if p.get("faults_injected", 0) < resp_min_faults:
+        raise AssertionError(f"resp_db {resp_seeds}-seed VOPR too few faults injected: {p}")
     with tempfile.TemporaryDirectory(prefix="rain-v04d-reg-") as td_s:
         td = pathlib.Path(td_s)
         sub_ok = td / "sub_luf_ok.rain"
@@ -3861,7 +3845,7 @@ def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path) -> None:
         if tr.returncode == 0 or "Result(Int, Int)" not in tr.stdout or "got Int" not in tr.stdout:
             raise AssertionError(f"v04d parameterized type diagnostic regression failed: {tr.stdout}")
     print(
-        f"PASS [v0.4d RESP/KV 5000-seed parallel VOPR] 5000/5000 seeds "
+        f"PASS [v0.4d RESP/KV {resp_seeds}-seed parallel VOPR] {resp_seeds}/{resp_seeds} seeds "
         f"({p['events_observed']} events, {p['faults_injected']} faults, 0 leaks, 0 deadlocks) "
         "+ LUF subslice & concrete diagnostic regressions"
     )
@@ -3985,18 +3969,20 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             (
                 "map_key_eq_when_r606",
                 "module T\n"
-                "value struct BadK { c: Cown(Int) }\n"
+                "value struct BadK { id: Int }\n"
                 "impl Eq for BadK {\n"
                 "    fn eq(a: read BadK, b: read BadK) -> Bool {\n"
-                "        return cown_read(a.c) == cown_read(b.c)\n"
+                "        with cown tmp = a.id {\n"
+                "            return when (read tmp) { yield tmp == b.id }\n"
+                "        }\n"
                 "    }\n"
                 "}\n"
-                "impl Hash for BadK { fn hash(a: read BadK) -> Int { return cown_id(a.c) } }\n"
+                "impl Hash for BadK { fn hash(a: read BadK) -> Int { return a.id } }\n"
                 "fn put_it(m: inout Map(BadK, Int), k: read BadK) -> Result(Bool, Int) {\n"
                 "    return map_put(inout m, read k, 1)\n"
                 "}\n"
                 "fn bad() -> Result(Int, Int) {\n"
-                "    let k = BadK { c: cown_new(1) }\n"
+                "    let k = BadK { id: 1 }\n"
                 "    with cown m = try map_new(BadK, Int, 8) {\n"
                 "        when (inout m) { _ = put_it(inout m, read k) }\n"
                 "    } close map_free(take m)\n"
@@ -4100,10 +4086,12 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
         sync_lib = td / "sync_lib.rain"
         sync_lib.write_text(
             "module SyncLib\n"
-            "pub value struct SyncKey { c: Cown(Int) }\n"
+            "pub value struct SyncKey { id: Int }\n"
             "impl Eq for SyncKey {\n"
             "    fn eq(a: read SyncKey, b: read SyncKey) -> Bool {\n"
-            "        return cown_read(a.c) == cown_read(b.c)\n"
+            "        with cown tmp = a.id {\n"
+            "            return when (read tmp) { yield tmp == b.id }\n"
+            "        }\n"
             "    }\n"
             "}\n"
         )
@@ -4112,8 +4100,8 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             "module SyncApp\n"
             "import SyncLib\n"
             "fn bad() -> Int {\n"
-            "    let a = SyncKey { c: cown_new(1) }\n"
-            "    let b = SyncKey { c: cown_new(2) }\n"
+            "    let a = SyncKey { id: 1 }\n"
+            "    let b = SyncKey { id: 2 }\n"
             "    with cown g = 0 {\n"
             "        when (inout g) {\n"
             "            if Eq.eq(read a, read b) { g = 1 }\n"
@@ -4935,8 +4923,10 @@ def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
     )
 
 
-def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path) -> None:
+def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full") -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    tel_seeds = 100 if tier == "fast" else 5000
+    tel_min_faults = 20 if tier == "fast" else 1000
     r = run_cmd(
         [
             sys.executable,
@@ -4945,7 +4935,7 @@ def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path) -> None:
             "--jobs",
             "8",
             "--seeds",
-            "5000",
+            str(tel_seeds),
             "--faults",
             "net,files,clock,oom,sched,crash",
             "--rate",
@@ -4957,12 +4947,12 @@ def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path) -> None:
         env=env,
     )
     if r.returncode != 0:
-        raise AssertionError(f"telemetry_node 5000-seed VOPR failed: {r.stdout} {r.stderr}")
+        raise AssertionError(f"telemetry_node {tel_seeds}-seed VOPR failed: {r.stdout} {r.stderr}")
     p = json.loads(r.stdout)
-    if not p.get("ok") or p.get("passed") != 5000 or p.get("failed") != 0:
-        raise AssertionError(f"telemetry_node 5000-seed VOPR payload mismatch: {p}")
-    if p.get("faults_injected", 0) < 1000:
-        raise AssertionError(f"telemetry_node 5000-seed VOPR too few faults injected: {p}")
+    if not p.get("ok") or p.get("passed") != tel_seeds or p.get("failed") != 0:
+        raise AssertionError(f"telemetry_node {tel_seeds}-seed VOPR payload mismatch: {p}")
+    if p.get("faults_injected", 0) < tel_min_faults:
+        raise AssertionError(f"telemetry_node {tel_seeds}-seed VOPR too few faults injected: {p}")
     with tempfile.TemporaryDirectory(prefix="rain-v05d-reg-") as td_s:
         td = pathlib.Path(td_s)
         bad_arg = td / "bad_arg_col.rain"
@@ -5005,7 +4995,7 @@ def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path) -> None:
         if wr.returncode == 0 or "cannot be nested inside expressions" not in wr.stdout:
             raise AssertionError(f"v05d when-in-expr hint regression failed: {wr.stdout}")
     print(
-        f"PASS [v0.5d Telemetry Node 5000-seed parallel VOPR] 5000/5000 seeds "
+        f"PASS [v0.5d Telemetry Node {tel_seeds}-seed parallel VOPR] {tel_seeds}/{tel_seeds} seeds "
         f"({p['events_observed']} events, {p['faults_injected']} faults, 0 leaks, 0 deadlocks) "
         "+ R303 col/type & match/when hint regressions"
     )
@@ -5461,9 +5451,10 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
                 "r606_sleep_in_when",
                 "R606",
                 "module BadSleepWhen\nfn main() -> Int {\n"
-                "    let c = cown_new(0)\n"
-                "    handle Clock with OsClock {\n"
-                "        when (c) { clock_sleep_ms(1) }\n"
+                "    with cown c = 0 {\n"
+                "        handle Clock with OsClock {\n"
+                "            when (c) { clock_sleep_ms(1) }\n"
+                "        }\n"
                 "    }\n"
                 "    return 0\n}\n",
             ),
@@ -5471,9 +5462,10 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
                 "r606_dir_in_when",
                 "R606",
                 "module BadDirWhen\nfn main() -> Int {\n"
-                "    let c = cown_new(0)\n"
-                "    handle Files with OsFiles {\n"
-                "        when (c) { _ = dir_create(\"/tmp/z\") }\n"
+                "    with cown c = 0 {\n"
+                "        handle Files with OsFiles {\n"
+                "            when (c) { _ = dir_create(\"/tmp/z\") }\n"
+                "        }\n"
                 "    }\n"
                 "    return 0\n}\n",
             ),
@@ -5610,48 +5602,49 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
             "fn main() -> Int {\n"
             "    var ok_cnt = 0\n"
             "    handle Net with Blocking {\n"
-            "        let pc = cown_new(0)\n"
             "        var srv_n = 0\n"
-            "        scope {\n"
-            "            spawn [pc, var srv_n] {\n"
-            "                match tcp_listen_addr(\"127.0.0.1\", 0) {\n"
-            "                    ok(l0) => {\n"
-            "                        with var lst = l0 {\n"
-            "                            let p = tcp_local_port(read lst)\n"
-            "                            when (pc) { pc = p }\n"
-            "                            srv_n = unwrap_or(Http.serve(read lst, 1, 2, |m, t, b, o| {\n"
-            "                                _ = buf_append_bytes(inout o, read t)\n"
-            "                                return 200\n"
-            "                            }), 0)\n"
-            "                        } close tcp_close_listener(take lst)\n"
-            "                    }\n"
-            "                    err(_) => { when (pc) { pc = -1 } }\n"
-            "                }\n"
-            "            }\n"
-            "            spawn [pc, var ok_cnt] {\n"
-            "                let p = when (read pc) { if pc == 0 { retry }\n yield pc }\n"
-            "                if p > 0 {\n"
-            "                    match tcp_connect(\"127.0.0.1\", p) {\n"
-            "                        ok(s0) => {\n"
-            "                            with var s = s0 {\n"
-            "                                match buf_new(256) {\n"
-            "                                    ok(b0) => {\n"
-            "                                        with var wb = b0 {\n"
-            "                                            _ = buf_append_bytes(inout wb, \"GET /a HTTP/1.1\\r\\nHost: h\\r\\n\\r\\nGET /b HTTP/1.1\\r\\nHost: h\\r\\nConnection: close\\r\\n\\r\\n\")\n"
-            "                                            _ = tcp_send_buf(read s, read wb)\n"
-            "                                            buf_clear(inout wb)\n"
-            "                                            while buf_len(read wb) < 1024 {\n"
-            "                                                let n = unwrap_or(tcp_recv_buf(read s, inout wb, 256), 0)\n"
-            "                                                if n == 0 { break }\n"
-            "                                            }\n"
-            "                                            ok_cnt = unwrap_or(check_pipeline(read wb), 0)\n"
-            "                                        } close buf_free(take wb)\n"
-            "                                    }\n"
-            "                                    err(_) => {}\n"
-            "                                }\n"
-            "                            } close tcp_close_stream(take s)\n"
+            "        with cown pc = 0 {\n"
+            "            scope {\n"
+            "                spawn [pc, var srv_n] {\n"
+            "                    match tcp_listen_addr(\"127.0.0.1\", 0) {\n"
+            "                        ok(l0) => {\n"
+            "                            with var lst = l0 {\n"
+            "                                let p = tcp_local_port(read lst)\n"
+            "                                when (pc) { pc = p }\n"
+            "                                srv_n = unwrap_or(Http.serve(read lst, 1, 2, |m, t, b, o| {\n"
+            "                                    _ = buf_append_bytes(inout o, read t)\n"
+            "                                    return 200\n"
+            "                                }), 0)\n"
+            "                            } close tcp_close_listener(take lst)\n"
             "                        }\n"
-            "                        err(_) => {}\n"
+            "                        err(_) => { when (pc) { pc = -1 } }\n"
+            "                    }\n"
+            "                }\n"
+            "                spawn [pc, var ok_cnt] {\n"
+            "                    let p = when (read pc) { if pc == 0 { retry }\n yield pc }\n"
+            "                    if p > 0 {\n"
+            "                        match tcp_connect(\"127.0.0.1\", p) {\n"
+            "                            ok(s0) => {\n"
+            "                                with var s = s0 {\n"
+            "                                    match buf_new(256) {\n"
+            "                                        ok(b0) => {\n"
+            "                                            with var wb = b0 {\n"
+            "                                                _ = buf_append_bytes(inout wb, \"GET /a HTTP/1.1\\r\\nHost: h\\r\\n\\r\\nGET /b HTTP/1.1\\r\\nHost: h\\r\\nConnection: close\\r\\n\\r\\n\")\n"
+            "                                                _ = tcp_send_buf(read s, read wb)\n"
+            "                                                buf_clear(inout wb)\n"
+            "                                                while buf_len(read wb) < 1024 {\n"
+            "                                                    let n = unwrap_or(tcp_recv_buf(read s, inout wb, 256), 0)\n"
+            "                                                    if n == 0 { break }\n"
+            "                                                }\n"
+            "                                                ok_cnt = unwrap_or(check_pipeline(read wb), 0)\n"
+            "                                            } close buf_free(take wb)\n"
+            "                                        }\n"
+            "                                        err(_) => {}\n"
+            "                                    }\n"
+            "                                } close tcp_close_stream(take s)\n"
+            "                            }\n"
+            "                            err(_) => {}\n"
+            "                        }\n"
             "                    }\n"
             "                }\n"
             "            }\n"
@@ -5670,7 +5663,7 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
     )
 
 
-def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path) -> None:
+def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path, tier: str = "full") -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
 
     ir = run_cmd([sys.executable, str(RAIN_CLI), "inspect", "--json", "examples/v06a_closures.rain"], env=env)
@@ -5875,6 +5868,8 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path) -> None:
     if not zp["ok"] or zp["passed"] != 32 or zp["events_observed"] == 0 or zp["faults_injected"] != 0:
         raise AssertionError(f"http_gateway zero-fault parity unexpected payload: {zp}")
 
+    gw_seeds = 100 if tier == "fast" else 5000
+    gw_min_faults = 400 if tier == "fast" else 20000
     gs = run_cmd(
         [
             sys.executable,
@@ -5883,7 +5878,7 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path) -> None:
             "--jobs",
             "8",
             "--seeds",
-            "5000",
+            str(gw_seeds),
             "--faults",
             "net,files,clock,oom,sched,crash",
             "--rate",
@@ -5895,18 +5890,25 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path) -> None:
         env=env,
     )
     if gs.returncode != 0:
-        raise AssertionError(f"http_gateway 5000-seed VOPR failed: {gs.stdout}\n{gs.stderr}")
+        raise AssertionError(f"http_gateway {gw_seeds}-seed VOPR failed: {gs.stdout}\n{gs.stderr}")
     gp = json.loads(gs.stdout)
-    if not gp.get("ok") or gp.get("passed") != 5000 or gp.get("faults_injected", 0) < 20000:
-        raise AssertionError(f"http_gateway 5000-seed VOPR unexpected payload: {gp}")
+    if not gp.get("ok") or gp.get("passed") != gw_seeds or gp.get("faults_injected", 0) < gw_min_faults:
+        raise AssertionError(f"http_gateway {gw_seeds}-seed VOPR unexpected payload: {gp}")
     print(
-        f"PASS [v0.6d LSP, rain.lock & HttpGateway 5k VOPR] rain inspect + stdio rain lsp "
+        f"PASS [v0.6d LSP, rain.lock & HttpGateway {gw_seeds}-seed VOPR] rain inspect + stdio rain lsp "
         f"(hover/def/symbols/format/unsaved-diag) + path+git rain.lock tamper gates + "
-        f"5000/5000 HttpGateway VOPR ({gp['events_observed']} events, {gp['faults_injected']} faults)"
+        f"{gw_seeds}/{gw_seeds} HttpGateway VOPR ({gp['events_observed']} events, {gp['faults_injected']} faults)"
     )
 
 
 def main() -> int:
+    default_tier = os.environ.get("RAIN_TEST_TIER", "full")
+    if default_tier not in ("fast", "full"):
+        raise ValueError(f"invalid RAIN_TEST_TIER: {default_tier!r}")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--tier", choices=("fast", "full"), default=default_tier)
+    args = parser.parse_args()
+    tier = args.tier
     before = snapshot_repo_files()
 
     g = run_cmd([sys.executable, "grammar/check_grammar.py"])
@@ -5938,26 +5940,28 @@ def main() -> int:
         check_v04a_traits_and_luf(cache_dir)
         check_v04b_map_and_set(cache_dir)
         check_v04c_io_std_parallel_vopr(cache_dir)
-        check_v04d_resp_db_vopr_hammer(cache_dir)
+        check_v04d_resp_db_vopr_hammer(cache_dir, tier)
         check_v04_adversarial_regressions(cache_dir)
         check_v05a_sso_and_for(cache_dir)
         check_v05b_float_and_derive(cache_dir)
         check_v05c_io_std_and_dwarf(cache_dir)
-        check_v05d_telemetry_vopr_hammer(cache_dir)
+        check_v05d_telemetry_vopr_hammer(cache_dir, tier)
         check_v06a_closures(cache_dir)
         check_v06b_os_caps(cache_dir)
         check_v06c_float_and_std(cache_dir)
-        check_v06d_lsp_lock_and_gateway(cache_dir)
+        check_v06d_lsp_lock_and_gateway(cache_dir, tier)
         suites = [f"pr4_{s}.py" for s in ("loops", "emitter", "traits", "io", "library", "tooling")]
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr5_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr7_*.py"))
+        edge_seeds = "100" if tier == "fast" else "5000"
         for suite in suites:
-            result = run_cmd([sys.executable, "-B", f"tests/{suite}"],
+            extra = ["--seeds", edge_seeds] if suite == "pr7_edge.py" else []
+            result = run_cmd([sys.executable, "-B", f"tests/{suite}", *extra],
                              env={"RAIN_CACHE_DIR": str(cache_dir)})
             if result.returncode != 0:
                 raise AssertionError(f"{suite} regressions: {result.stdout}\n{result.stderr}")
             print(result.stdout.strip())
-        check_deterministic_sim(cache_dir)
+        check_deterministic_sim(cache_dir, tier)
         check_lean_differential_oracle(cache_dir)
         check_stage1_self_hosting(cache_dir)
         check_boc_multithread_tsan(cache_dir)
@@ -5973,7 +5977,7 @@ def main() -> int:
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print("\nALL RAIN VERIFICATION CHECKS PASSED")
+    print(f"\nALL RAIN VERIFICATION CHECKS PASSED (tier={tier})")
     return 0
 
 

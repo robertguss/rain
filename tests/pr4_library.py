@@ -149,10 +149,18 @@ def workloads(td):
 test "failed connection never enters accept" {
     handle Files with OsFiles {
         handle Net with IoUring {
-            let completed = cown_new(SenderState { ready: true, succeeded: true, code: 0 })
-            let failed = cown_new(SenderState { ready: true, succeeded: false, code: 77 })
-            let r = run_node_server(cown_new(0), cown_new(0), completed, failed, "")
-            expect_eq(unwrap_err_or(r, -1), 77)
+            let done_ok = SenderState { ready: true, succeeded: true, code: 0 }
+            let done_err = SenderState { ready: true, succeeded: false, code: 77 }
+            with cown udp_p = 0 {
+                with cown tcp_p = 0 {
+                    with cown completed = done_ok {
+                        with cown failed = done_err {
+                            let r = run_node_server(udp_p, tcp_p, completed, failed, "")
+                            expect_eq(unwrap_err_or(r, -1), 77)
+                        }
+                    }
+                }
+            }
         }
     }
 }

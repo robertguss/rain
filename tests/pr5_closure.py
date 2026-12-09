@@ -105,8 +105,7 @@ fn visit(f: fn(Cown(Int)) -> Cown(Int)) -> Unit {
     with cown x = 1 { _ = f(x) }
 }
 """, "R101"
-    for body in ["let x = cown_new(f)", "with cown x = f { _ = cown_id(x) }"]:
-        yield "cown-payload", f"fn visit(f: fn() -> Int) -> Unit {{ {body} }}", "R105"
+    yield "cown-payload", "fn visit(f: fn() -> Int) -> Unit { with cown x = f { _ = cown_id(x) } }", "R105"
     yield "closure-retry", """
 fn visit() -> Unit { with cown x = 0 { when (read x) { let f = || { retry } } } }
 """, "R607"
@@ -215,7 +214,7 @@ def check_generated(checker, tmp, env):
     source = Path(tmp) / "runtime.rain"
     cfile = source.with_suffix(".c")
     exe = source.with_suffix("")
-    cc = env.get("RAIN_CC", "cc")
+    cc = env.get("RAIN_CC", "clang")
     for name, expr, expected in [
         ("spawn-capture-forward", "visit()", 3),
         ("copy-None", "test_copy()", 4),
@@ -248,7 +247,7 @@ int main(void) {
     return 0;
 }
 """)
-    subprocess.run([env.get("RAIN_CC", "cc"), "-std=c17", "-Wall", "-Wextra", "-Werror",
+    subprocess.run([env.get("RAIN_CC", "clang"), "-std=c17", "-Wall", "-Wextra", "-Werror",
                     "-fsanitize=address,undefined", "-Isrc", "src/region.c", "src/base.c",
                     source, "-o", exe], cwd=ROOT, env=env, check=True, timeout=90)
     subprocess.run([exe], check=True, env=env, timeout=30)

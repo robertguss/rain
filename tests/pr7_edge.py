@@ -274,10 +274,14 @@ async def correctness(binary, backend, material, context):
 def peak_rss(pid):
     proc = Path(f"/proc/{pid}/status")
     if proc.is_file():
-        lines = proc.read_text().splitlines()
-        return int(next(line for line in lines if line.startswith("VmHWM:")).split()[1])
+        try:
+            lines = proc.read_text().splitlines()
+        except OSError:
+            return 0
+        line = next((ln for ln in lines if ln.startswith("VmHWM:")), None)
+        return int(line.split()[1]) if line is not None else 0
     result = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True)
-    return int(result.stdout.strip()) if result.returncode == 0 else 0
+    return int(result.stdout.strip()) if result.returncode == 0 and result.stdout.strip() else 0
 
 
 async def stress(binary, backend, material, context, count):
