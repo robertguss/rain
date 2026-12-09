@@ -12,15 +12,22 @@ class Rain < Formula
   end
 
   def install
-    python = Formula["python@3.13"].opt_bin/"python3"
-    cc = OS.mac? ? "/usr/bin/clang" : Formula["llvm"].opt_bin/"clang"
+    python = Formula["python@3.13"].opt_bin/"python3.13"
+    cc = OS.mac? ? ENV.cc : Formula["llvm"].opt_bin/"clang"
     system python, "-B", "tools/install_prefix.py", "--prefix", prefix, "--cc", cc
     inreplace bin/"rain", '"${RAIN_PYTHON:-python3}"', "\"${RAIN_PYTHON:-#{python}}\""
+    if OS.linux?
+      inreplace bin/"rain", 'exec "${RAIN_PYTHON', "export RAIN_CC=\"${RAIN_CC:-#{cc}}\"\nexec \"${RAIN_PYTHON"
+    end
   end
 
   test do
     ENV["RAIN_CACHE_DIR"] = (testpath/"cache").to_s
-    assert_match "rain 0.8.", shell_output("#{bin}/rain version")
+    if build.head?
+      assert_match(/rain 0\.\d+\.\d+/, shell_output("#{bin}/rain version"))
+    else
+      assert_match "rain #{version} (", shell_output("#{bin}/rain version")
+    end
     system "#{bin}/rain", "new", "smoke"
     cd "smoke" do
       system "#{bin}/rain", "check", "src/main.rain"

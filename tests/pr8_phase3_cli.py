@@ -1,6 +1,7 @@
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,9 @@ sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 INSTALLER = REPO / "tools" / "install_prefix.py"
+if str(REPO / "tools") not in sys.path:
+    sys.path.insert(0, str(REPO / "tools"))
+import rain as rain_cli
 
 STD_CONSUMER_RAIN = """module StdConsumer
 
@@ -106,7 +110,8 @@ def main() -> int:
         ver = run(["rain", "version"], work_dir, env)
         assert ver.returncode == 0, f"rain version failed: {ver.stderr}"
         vtxt = ver.stdout.strip()
-        assert vtxt.startswith("rain 0.8.0-dev (") and vtxt.endswith(")"), f"bad version: {vtxt}"
+        assert re.match(r"^0\.\d+\.\d+(-[a-z0-9.]+)?$", rain_cli.RAIN_VERSION), rain_cli.RAIN_VERSION
+        assert vtxt.startswith(f"rain {rain_cli.RAIN_VERSION} (") and vtxt.endswith(")"), f"bad version: {vtxt}"
         assert "1.0.0" not in vtxt, f"version must remain pre-1.0: {vtxt}"
         ver_num = vtxt.split()[1]
 
