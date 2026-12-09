@@ -436,6 +436,10 @@ def main() -> int:
     forbid_comments = "--forbid-comments" in args
     files = [a for a in args if not a.startswith("--")]
     if not files:
+        cwd = pathlib.Path.cwd()
+        if (cwd / "rain.toml").is_file() and (cwd / "src").is_dir():
+            files = [str(p) for p in sorted((cwd / "src").rglob("*.rain"))]
+    if not files:
         print(
             "usage: rain format [--check] [--write] [--forbid-comments] FILE...",
             file=sys.stderr,

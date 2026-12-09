@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import pathlib
+import platform
 import re
 import shlex
 import shutil
@@ -13,38 +14,66 @@ from typing import Dict, List, Set, Tuple
 
 sys.dont_write_bytecode = True
 
+RAIN_VERSION = "0.8.0-dev"
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-SRC_FILES = [
-    REPO_ROOT / "src" / "rainc.h",
-    REPO_ROOT / "src" / "check_int.h",
-    REPO_ROOT / "src" / "builtins_v06.h",
-    REPO_ROOT / "src" / "base.c",
-    REPO_ROOT / "src" / "region.c",
-    REPO_ROOT / "src" / "lex.c",
-    REPO_ROOT / "src" / "parse.c",
-    REPO_ROOT / "src" / "trait.c",
-    REPO_ROOT / "src" / "mono.c",
-    REPO_ROOT / "src" / "builtins.c",
-    REPO_ROOT / "src" / "builtins_sys.c",
-    REPO_ROOT / "src" / "builtins_v06.c",
-    REPO_ROOT / "src" / "interval.c",
-    REPO_ROOT / "src" / "check_v02.c",
-    REPO_ROOT / "src" / "closure.c",
-    REPO_ROOT / "src" / "check.c",
-    REPO_ROOT / "src" / "emit_rt.c",
-    REPO_ROOT / "src" / "emit_fiber_context.c",
-    REPO_ROOT / "src" / "emit_fiber.c",
-    REPO_ROOT / "src" / "emit_map.c",
-    REPO_ROOT / "src" / "emit_sim.c",
-    REPO_ROOT / "src" / "emit_signal.c",
-    REPO_ROOT / "src" / "emit_cap.c",
-    REPO_ROOT / "src" / "emit_sys.c",
-    REPO_ROOT / "src" / "emit_v06.c",
-    REPO_ROOT / "src" / "emit_c.c",
-    REPO_ROOT / "src" / "inspect.c",
-    REPO_ROOT / "src" / "main.c",
+SRC_NAMES = [
+    "rainc.h",
+    "check_int.h",
+    "builtins_v06.h",
+    "base.c",
+    "region.c",
+    "lex.c",
+    "parse.c",
+    "trait.c",
+    "mono.c",
+    "builtins.c",
+    "builtins_sys.c",
+    "builtins_v06.c",
+    "interval.c",
+    "check_v02.c",
+    "closure.c",
+    "check.c",
+    "emit_rt.c",
+    "emit_fiber_context.c",
+    "emit_fiber.c",
+    "emit_map.c",
+    "emit_sim.c",
+    "emit_signal.c",
+    "emit_cap.c",
+    "emit_sys.c",
+    "emit_v06.c",
+    "emit_c.c",
+    "inspect.c",
+    "main.c",
 ]
+
+
+def resolve_layout() -> Tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
+    env_home = os.environ.get("RAIN_HOME")
+    if env_home:
+        home = pathlib.Path(env_home).resolve()
+        if (home / "share" / "rain" / "std").is_dir():
+            prefix = home
+            share = home / "share" / "rain"
+        else:
+            share = home
+            is_share = home.name == "rain" and home.parent.name == "share"
+            prefix = home.parent.parent if is_share else home
+    else:
+        parent = pathlib.Path(__file__).resolve().parent.parent
+        if parent.name == "rain" and parent.parent.name == "share":
+            share = parent
+            prefix = parent.parent.parent
+        else:
+            share = parent
+            prefix = parent
+    return prefix, share, share / "std", share / "src"
+
+
+PREFIX_ROOT, REPO_ROOT, STD_DIR, SRC_DIR = resolve_layout()
+PREBUILT_RAINC = PREFIX_ROOT / "libexec" / "rain" / "rainc"
+SRC_FILES = [SRC_DIR / name for name in SRC_NAMES]
+_RAINC_TAG_CACHE: Dict[Tuple[str, int, int], bytes] = {}
 IMPORT_RE = re.compile(
     r"^\s*import\s+((?:[a-z][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)\s*$",
     re.MULTILINE,
@@ -84,6 +113,9 @@ def hash_parts(parts: List[bytes]) -> str:
 
 
 def enforce_lru(root: pathlib.Path, pinned: Set[str]) -> None:
+    if not pinned and not root.exists():
+        return
+    root.mkdir(parents=True, exist_ok=True)
     meta_path = root / "lru.json"
     meta: Dict[str, Dict[str, int]] = (
         json.loads(meta_path.read_text()) if meta_path.is_file() else {}
@@ -136,7 +168,56 @@ def find_cc() -> str:
     return shutil.which("clang") or "clang"
 
 
+def rainc_cache_tag(rainc: pathlib.Path) -> bytes:
+    if rainc.parent.name == "toolchain" and rainc.name.startswith("rainc-"):
+        return rainc.name.encode()
+    st = rainc.stat()
+    ckey = (str(rainc), st.st_size, st.st_mtime_ns)
+    cached = _RAINC_TAG_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+    digest = hashlib.sha256(rainc.read_bytes()).hexdigest()[:16]
+    tag = f"prebuilt-{digest}".encode()
+    _RAINC_TAG_CACHE[ckey] = tag
+    return tag
+
+
+def pin_rainc(root: pathlib.Path, rainc: pathlib.Path) -> Set[str]:
+    if rainc.parent == root / "toolchain":
+        return {f"toolchain/{rainc.name}"}
+    return set()
+
+
+def version_string() -> str:
+    os_name = platform.system().lower()
+    arch = platform.machine().lower()
+    return f"rain {RAIN_VERSION} ({os_name}-{arch})"
+
+
+def default_project_entry() -> pathlib.Path | None:
+    cwd = pathlib.Path.cwd()
+    manifest = cwd / "rain.toml"
+    if not manifest.is_file():
+        return None
+    src_rel = "src"
+    try:
+        meta = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        pkg = meta.get("package", {})
+        if isinstance(pkg, dict) and isinstance(pkg.get("src_dir"), str) and pkg["src_dir"]:
+            src_rel = pkg["src_dir"]
+    except (OSError, tomllib.TOMLDecodeError):
+        pass
+    cand = cwd / src_rel / "main.rain"
+    return cand if cand.is_file() else None
+
+
 def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
+    if not sanitize and PREBUILT_RAINC.is_file() and os.access(PREBUILT_RAINC, os.X_OK):
+        return PREBUILT_RAINC
+    missing = [str(p) for p in SRC_FILES if not p.is_file()]
+    if missing:
+        print(f"rainc source files missing under {SRC_DIR}: {missing[0]}", file=sys.stderr)
+        raise SystemExit(1)
     tc_dir = root / "toolchain"
     tc_dir.mkdir(parents=True, exist_ok=True)
     cc = find_cc()
@@ -268,7 +349,7 @@ def resolve_module_path(
     pkg = parts[0]
     sub = parts[1:-1]
     if pkg == "std":
-        root_dir = REPO_ROOT / "std"
+        root_dir = STD_DIR
         for s in sub:
             root_dir = root_dir / s
         return find_mod_in_dir(root_dir, mod_name)
@@ -410,7 +491,7 @@ def build_module_obj(
     opt = "-O3" if release else ("-O1" if sanitize else "-O0")
     src_bytes = mod_path.read_bytes()
     key_parts = [
-        rainc.name.encode(),
+        rainc_cache_tag(rainc),
         opt.encode(),
         b"san" if sanitize else b"std",
         b"sim" if sim else b"real",
@@ -1139,7 +1220,7 @@ def build_rain_target(
 ) -> pathlib.Path:
     bins_dir = root / "bins"
     bins_dir.mkdir(parents=True, exist_ok=True)
-    pinned: Set[str] = {f"toolchain/{rainc.name}"}
+    pinned: Set[str] = pin_rainc(root, rainc)
     order, deps_map = collect_module_order(entry_path)
     ffi_archives, ffi_hashes, ffi_flags = resolve_ffi_archives(
         rainc, root, entry_path, order, ffi_manifest, release, sanitize, pinned
@@ -1176,7 +1257,7 @@ def build_rain_target(
             misses += 1
     link_key = hash_parts(
         [
-            rainc.name.encode(),
+            rainc_cache_tag(rainc),
             entry_mode.encode(),
             b"rel" if release else b"dev",
             b"san" if sanitize else b"std",
@@ -1221,9 +1302,9 @@ def run_check(
     src_path: pathlib.Path,
     as_json: bool,
     forbid_comments: bool = False,
-    emit_certs: Optional[pathlib.Path] = None,
+    emit_certs: pathlib.Path | None = None,
 ) -> int:
-    pinned: Set[str] = {f"toolchain/{rainc.name}"}
+    pinned: Set[str] = pin_rainc(root, rainc)
     order, deps_map = collect_module_order(src_path)
     entry_resolved = src_path.resolve()
     iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
@@ -1276,16 +1357,26 @@ def main() -> int:
     args = sys.argv[1:]
     if not args:
         print(
-            "usage: rain check|inspect|build|run|test|sim|format|diff|lock|lsp|mcp "
-            "[--json] [--release] [--sanitize] [--ffi MANIFEST] FILE [-o OUT]",
+            "usage: rain version|init|new|doc|check|inspect|build|run|test|sim|"
+            "format|diff|lock|lsp|mcp [--json] [--release] [--sanitize] "
+            "[--ffi MANIFEST] [FILE] [-o OUT]",
             file=sys.stderr,
         )
         return 2
     cmd = args[0]
     rest = args[1:]
+    if cmd in ("version", "--version", "-V"):
+        print(version_string())
+        return 0
     tools_dir = str(pathlib.Path(__file__).resolve().parent)
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
+    if cmd in ("init", "new"):
+        from rain_init import main as init_main
+        return init_main(cmd, rest)
+    if cmd == "doc":
+        from rain_doc import main as doc_main
+        return doc_main(rest)
     if cmd == "mcp":
         from rain_mcp import serve_stdio
         return serve_stdio()
@@ -1343,7 +1434,10 @@ def main() -> int:
             files.append(rest[i])
             i += 1
     if not files:
-        return 2
+        entry = default_project_entry()
+        if entry is None:
+            return 2
+        files = [str(entry)]
     root = cache_root()
     rainc = ensure_rainc(root, sanitize=sanitize)
     src_path = pathlib.Path(files[0])

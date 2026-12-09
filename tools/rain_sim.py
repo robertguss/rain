@@ -227,13 +227,17 @@ def extract_stderr_snippet(err_text: str) -> str:
 
 
 def main() -> int:
-    from rain import build_rain_target, cache_root, ensure_rainc
+    from rain import build_rain_target, cache_root, default_project_entry, ensure_rainc
 
     try:
         cfg = parse_cli(sys.argv[1:])
     except ValueError as exc:
         print(f"rain sim error: {exc}", file=sys.stderr)
         return 2
+    if not cfg["file"]:
+        entry = default_project_entry()
+        if entry is not None:
+            cfg["file"] = str(entry)
     if not cfg["file"]:
         print(
             "usage: rain sim [--seeds N] [--seed HEX] [--mask HEX] [--faults LIST] "
