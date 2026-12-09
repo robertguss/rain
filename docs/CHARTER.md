@@ -55,3 +55,17 @@ Backed by [Research 04](research/04-formal-verification-infrastructure.md):
 - **Hardened Lean `v4.36.0` verification gate:** Zero `sorry`, `-DwarningAsError=true -DautoImplicit=false`, automated axiom audit, and a **`KernelCheck`-style locked theorem baseline** preventing agents from weakening soundness theorems or sneaking `unsafe`/`@[implemented_by]` overrides. Phase 2+ expands onto `leanprover/cslib` and audited `PaperLib` (`SeparationAlgebra`, `Linearizability`).
 - **TLA+ TLC runtime models:** Runtime concurrency scheduler changes must pass exhaustive TLC model checking before merge.
 - **Comments policy (v0.2 Charter Amendment — Option A):** Single-form `//` line comments are valid Rain syntax for external users (while `/*`, `#`, and `--` remain illegal). Rain provides a built-in `--forbid-comments` flag on `rain check`/`build`/`run`/`test`/`format` that is **strictly enforced across 100% of this repository** (`src/`, `tools/`, `grammar/`, `formal/`, `examples/`, `stage1/`, `tests/`), keeping all repo rationale in Markdown specs, formal theorems, assertions, and commit messages.
+
+---
+
+## 3. Versioning Policy
+
+Rain uses **unbounded pre-1.0 Semantic Versioning (`0.<minor>.<patch>`)** modeled on Zig:
+
+- **No rollover at `0.9`:** Minor versions are unbounded integers — `0.9.x` is followed by `0.10.x`, `0.11.x`, `0.12.x`, and so on. Reaching `0.9` does **not** imply proximity to `1.0`.
+- **Release cadence:**
+  - `0.<minor>.0` is reserved for major architectural milestones.
+  - `0.<minor>.<patch>` (`0.8.1`, `0.8.2`, …) covers incremental fixes, tooling/CLI improvements, diagnostic tightening, and non-milestone slices.
+  - `main` carries a `-dev` prerelease suffix (`0.8.0-dev`, `0.8.1-dev`, …) between tagged releases.
+- **Single source of truth:** `RAIN_VERSION` in [`tools/rain.py`](../tools/rain.py) is the sole canonical version string shared across `rain version`, `rain lsp`, and `rain mcp`.
+- **`1.0.0` graduation gate:** `1.0.0` is never an automatic sequential bump. It requires explicit human sign-off once core language semantics, standard library APIs, full Stage-1 self-hosting, IDE/doc introspection, and external-user stability are proven over time.

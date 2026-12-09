@@ -108,6 +108,42 @@ def main() -> int:
         vtxt = ver.stdout.strip()
         assert vtxt.startswith("rain 0.8.0-dev (") and vtxt.endswith(")"), f"bad version: {vtxt}"
         assert "1.0.0" not in vtxt, f"version must remain pre-1.0: {vtxt}"
+        ver_num = vtxt.split()[1]
+
+        mcp_init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        mcp_res = subprocess.run(
+            ["rain", "mcp"],
+            cwd=work_dir,
+            env=env,
+            input=mcp_init + "\n",
+            text=True,
+            capture_output=True,
+        )
+        assert mcp_res.returncode == 0, f"rain mcp init failed: {mcp_res.stderr}"
+        mcp_ver = json.loads(mcp_res.stdout.splitlines()[0])["result"]["serverInfo"]["version"]
+        assert mcp_ver == ver_num, f"rain mcp version {mcp_ver!r} != {ver_num!r}"
+
+        lsp_init_body = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": None}}
+        ).encode("utf-8")
+        lsp_shut_body = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}).encode("utf-8")
+        lsp_exit_body = json.dumps({"jsonrpc": "2.0", "method": "exit"}).encode("utf-8")
+        lsp_wire = b"".join(
+            f"Content-Length: {len(b)}\r\n\r\n".encode("ascii") + b
+            for b in (lsp_init_body, lsp_shut_body, lsp_exit_body)
+        )
+        lsp_res = subprocess.run(
+            ["rain", "lsp"],
+            cwd=work_dir,
+            env=env,
+            input=lsp_wire,
+            capture_output=True,
+        )
+        assert lsp_res.returncode == 0, f"rain lsp init failed: {lsp_res.stderr!r}"
+        lsp_hdr, lsp_rest = lsp_res.stdout.split(b"\r\n\r\n", 1)
+        lsp_len = int(lsp_hdr.decode("ascii").split(":", 1)[1].strip())
+        lsp_ver = json.loads(lsp_rest[:lsp_len].decode("utf-8"))["result"]["serverInfo"]["version"]
+        assert lsp_ver == ver_num, f"rain lsp version {lsp_ver!r} != {ver_num!r}"
 
         sym_bin = base / "symbin"
         sym_bin.mkdir()

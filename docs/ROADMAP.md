@@ -1,6 +1,6 @@
 # Rain Roadmap
 
-Execution proceeds in order, one verified slice at a time. No phase advances until every exit gate passes honestly with zero skipped checks.
+Execution proceeds in order, one verified slice at a time. No phase advances until every exit gate passes honestly with zero skipped checks. Rain follows unbounded pre-1.0 SemVer (`0.<minor>.<patch>` — `0.9` advances to `0.10`, `0.11`, …; `1.0.0` requires an explicit graduation gate per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)).
 
 ---
 
