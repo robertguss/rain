@@ -3830,7 +3830,7 @@ def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full") 
             "fn main() -> Int { return 0 }\n"
         )
         dr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_diag)], env=env)
-        if dr.returncode == 0 or "buf_len(mybuf)" not in dr.stdout or "mybuf[start_pos .. end_pos]" not in dr.stdout:
+        if dr.returncode == 0 or "buf_len(read mybuf)" not in dr.stdout or "mybuf[start_pos .. end_pos]" not in dr.stdout:
             raise AssertionError(f"v04d concrete R504 fix_hint regression failed: {dr.stdout}")
         bad_ty = td / "bad_ty.rain"
         bad_ty.write_text(
