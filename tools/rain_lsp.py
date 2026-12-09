@@ -273,7 +273,7 @@ class RainLspServer:
         for deps in self.dependencies.values():
             if path in deps:
                 return True
-        std_root = (self.rain_cli.REPO_ROOT / "std").resolve()
+        std_root = getattr(self.rain_cli, "STD_DIR", self.rain_cli.REPO_ROOT / "std").resolve()
         cache_dir = self.rain_cli.cache_root().resolve()
         for root in (*self.workspace_roots, std_root, cache_dir):
             if path.is_relative_to(root):
@@ -573,7 +573,7 @@ class RainLspServer:
                             "completionProvider": {"triggerCharacters": ["."]},
                             "documentFormattingProvider": True,
                         },
-                        "serverInfo": {"name": "rain-lsp", "version": "0.7.0"},
+                        "serverInfo": {"name": "rain-lsp", "version": "0.8.0-dev"},
                     },
                 })
             elif method == "shutdown":

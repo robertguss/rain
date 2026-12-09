@@ -101,7 +101,7 @@ TOOL_SPECS: List[Dict[str, Any]] = [
 
 def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     if name == "rain_check":
-        cmd = [sys.executable, str(RAIN_CLI), "check", "--json"]
+        cmd = [sys.executable, "-B", str(RAIN_CLI), "check", "--json"]
         if args.get("sanitize"):
             cmd.append("--sanitize")
         if args.get("forbid_comments"):
@@ -112,7 +112,7 @@ def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         return {"content": [{"type": "text", "text": out}], "isError": res.returncode != 0}
 
     if name == "rain_test":
-        cmd = [sys.executable, str(RAIN_CLI), "test", "--json"]
+        cmd = [sys.executable, "-B", str(RAIN_CLI), "test", "--json"]
         if args.get("sanitize"):
             cmd.append("--sanitize")
         if args.get("forbid_comments"):
@@ -123,7 +123,7 @@ def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         return {"content": [{"type": "text", "text": out}], "isError": res.returncode != 0}
 
     if name == "rain_sim":
-        cmd = [sys.executable, str(RAIN_CLI), "sim", "--json"]
+        cmd = [sys.executable, "-B", str(RAIN_CLI), "sim", "--json"]
         if args.get("seeds") is not None:
             cmd += ["--seeds", str(args["seeds"])]
         if args.get("seed"):
@@ -184,7 +184,7 @@ def handle_request(req: Dict[str, Any]) -> Dict[str, Any] | None:
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "rain-mcp", "version": "0.4.0"},
+                "serverInfo": {"name": "rain-mcp", "version": "0.8.0-dev"},
             },
         }
     if method == "ping":

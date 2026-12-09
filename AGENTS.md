@@ -2,11 +2,11 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Rain v0.8b (Phase 2: Arena-Grown Dynamic Compiler Tables & 1x->8x Scaling Gate, Linear-Safe `map_err` & Typed `Free` Error Enums Across 100% of `std/` + `Tls`, Wuffs/LUF `--emit-certs` Bridged to Lean 4 & 37/37 Lean 4 Proofs)
+## Current Phase: Rain v0.8 Complete (`v0.8-0` – `v0.8c`: Installable Relocatable `rain` CLI & Homebrew Packaging, `18/18` `RepairSafety` Diagnostic Verification, Blind v0.8 Agent Trial, Arena-Grown Dynamic Compiler Tables, Linear-Safe `map_err` & Typed `std/` + `Tls` Error Enums, Work-Stealing M:N Fibers & Bulk TLS 1.3 FFI, and `37/37` Lean 4 Proofs with `--emit-certs`)
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Locked architectural pillars and non-goals.
-2. [`docs/REFERENCE.md`](docs/REFERENCE.md) — Rain v0.8b syntax and static semantics contract.
+2. [`docs/REFERENCE.md`](docs/REFERENCE.md) — Rain v0.8 syntax and static semantics contract.
 3. [`docs/STYLE.md`](docs/STYLE.md) — Rain TigerStyle engineering, assertion, arena, and function-cap rules.
 4. [`docs/ROADMAP.md`](docs/ROADMAP.md) — Ordered milestones and exit gates.
 

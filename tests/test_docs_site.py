@@ -37,6 +37,7 @@ def main() -> int:
             "docs/readme.html",
             "research/15-v07-pressure-test.html",
             "research/18-v08-phase2-results.html",
+            "research/19-v08-pressure-test.html",
             "spikes/index.html",
             "assets/site.css",
             "assets/site.js",

@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+SELF="$0"
+while [ -L "$SELF" ]; do
+    DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd -P)
+    LINK=$(readlink "$SELF")
+    case "$LINK" in
+        /*) SELF="$LINK" ;;
+        *) SELF="$DIR/$LINK" ;;
+    esac
+done
+BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd -P)
+PREFIX=$(CDPATH= cd -- "$BIN_DIR/.." && pwd -P)
+if [ -n "${RAIN_HOME:-}" ]; then
+    if [ -f "$RAIN_HOME/share/rain/tools/rain.py" ]; then
+        SCRIPT="$RAIN_HOME/share/rain/tools/rain.py"
+    else
+        SCRIPT="$RAIN_HOME/tools/rain.py"
+    fi
+elif [ -f "$PREFIX/share/rain/tools/rain.py" ]; then
+    SCRIPT="$PREFIX/share/rain/tools/rain.py"
+else
+    SCRIPT="$PREFIX/tools/rain.py"
+fi
+exec "${RAIN_PYTHON:-python3}" -B "$SCRIPT" "$@"
