@@ -853,6 +853,33 @@ static bool emit_call_closure(Emitter *em, const Expr *e, const char *ct, const 
 
 static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN_LREF_BUF]);
 
+static bool is_ffi_bytebuf_param(const FnDef *fn, uint32_t idx) {
+    assert(fn != NULL);
+    assert(idx < fn->param_count);
+    return fn->params[idx].mode == MODE_INOUT &&
+           strcmp(fn->params[idx].type_ref->name, "ByteBuf") == 0;
+}
+
+static void emit_ffi_buf_prep(Emitter *em, const Expr *e, const FnDef *fn,
+                              char avars[][RAIN_LREF_BUF], uint32_t *buf_ids) {
+    assert(em != NULL);
+    assert(e != NULL);
+    assert(fn != NULL);
+    FILE *o = em->out;
+    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        if (!is_ffi_bytebuf_param(fn, i)) { continue; }
+        uint32_t id = ++em->tmp_id;
+        buf_ids[i] = id;
+        fprintf(o, "    Rain_ByteBuf *_fb_%u = %s;\n", id, avars[i]);
+        fprintf(o, "    assert(_fb_%u != NULL);\n", id);
+        fprintf(o, "    assert(_fb_%u->len <= _fb_%u->cap);\n", id, id);
+        fprintf(o, "    uint32_t _fc_%u = _fb_%u->cap - _fb_%u->len;\n", id, id, id);
+        fprintf(o, "    uint8_t *_fd_%u = _fb_%u->data != NULL ? "
+                   "(_fb_%u->data + _fb_%u->len) : NULL;\n", id, id, id, id);
+        fprintf(o, "    uint32_t _fl_%u = 0u;\n", id);
+    }
+}
+
 static void emit_call_invoke(Emitter *em, const Expr *e, const FnDef *fn, const char *ct,
                              const char *out_var, const char *sym,
                              char avars[][RAIN_LREF_BUF], bool is_ffi) {
@@ -861,25 +888,35 @@ static void emit_call_invoke(Emitter *em, const Expr *e, const FnDef *fn, const 
     assert(sym != NULL);
     if (is_ffi) { assert(fn != NULL); }
     FILE *o = em->out;
+    uint32_t buf_ids[RAIN_ARG_COUNT_MAX] = {0};
     uint32_t fp_id = 0u;
     if (is_ffi) {
+        emit_ffi_buf_prep(em, e, fn, avars, buf_ids);
         fp_id = ++em->tmp_id;
         fprintf(o, "    Rain_FpState _fp_%u = rain_fp_save();\n", fp_id);
     }
     fprintf(o, "    %s %s = %s(", ct, out_var, sym);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        const char *sep = i == 0u ? "" : ", ";
         bool ffi_bytes = is_ffi && fn->params[i].mode == MODE_READ &&
                          strcmp(fn->params[i].type_ref->name, "Bytes") == 0;
-        if (ffi_bytes) {
-            fprintf(o, "%srain_bytes_ptr(%s), rain_bytes_raw_len(%s)",
-                    i == 0u ? "" : ", ", avars[i], avars[i]);
+        if (buf_ids[i] != 0u) {
+            fprintf(o, "%s_fd_%u, _fc_%u, &_fl_%u", sep, buf_ids[i], buf_ids[i], buf_ids[i]);
+        } else if (ffi_bytes) {
+            fprintf(o, "%srain_bytes_ptr(%s), rain_bytes_raw_len(%s)", sep, avars[i], avars[i]);
         } else {
-            fprintf(o, "%s%s", i == 0u ? "" : ", ", avars[i]);
+            fprintf(o, "%s%s", sep, avars[i]);
         }
     }
     fprintf(o, ");\n");
     if (is_ffi) {
         fprintf(o, "    rain_fp_restore(_fp_%u);\n", fp_id);
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            if (buf_ids[i] == 0u) { continue; }
+            uint32_t id = buf_ids[i];
+            fprintf(o, "    if (_fl_%u > _fc_%u) abort();\n", id, id);
+            fprintf(o, "    _fb_%u->len += _fl_%u;\n", id, id);
+        }
     }
 }
 
@@ -2337,6 +2374,11 @@ static void emit_ffi_sig(FILE *o, const FnDef *fn) {
             c_safe_ident(pd->name, pn);
             if (pd->mode == MODE_READ && strcmp(pd->type_ref->name, "Bytes") == 0) {
                 fprintf(o, "%sconst uint8_t *%s_ptr, uint32_t %s_len", sep, pn, pn);
+                continue;
+            }
+            if (pd->mode == MODE_INOUT && strcmp(pd->type_ref->name, "ByteBuf") == 0) {
+                fprintf(o, "%suint8_t *%s_dst, uint32_t %s_cap, uint32_t *%s_out_len",
+                        sep, pn, pn, pn);
                 continue;
             }
             char pct[128];

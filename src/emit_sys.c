@@ -530,7 +530,7 @@ static void emit_tcp_socket_runtime(FILE *o) {
     fprintf(o, "    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);\n");
     fprintf(o, "    a.sin_port = htons((uint16_t)port);\n");
     fprintf(o, "    if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0 || "
-               "listen(fd, 64) != 0) {\n");
+               "listen(fd, SOMAXCONN > 1024 ? SOMAXCONN : 1024) != 0) {\n");
     fprintf(o, "        close(fd); return (RainRes_TcpListener_Int)"
                "{ .is_ok = false, .err = 2 };\n");
     fprintf(o, "    }\n");

@@ -2871,13 +2871,14 @@ static void check_ffi_extern_sig(Checker *ck, const FnDef *fn) {
     for (uint32_t p = 0u; p < fn->param_count; p++) {
         const ParamDef *pd = &fn->params[p];
         bool ok_bytes = (pd->mode == MODE_READ) && type_eq(pd->type_ref, &TY_BYTES);
-        if (!is_ffi_scalar_type(pd->type_ref) && !ok_bytes) {
+        bool ok_bytebuf = (pd->mode == MODE_INOUT) && type_eq(pd->type_ref, &TY_BYTEBUF);
+        if (!is_ffi_scalar_type(pd->type_ref) && !ok_bytes && !ok_bytebuf) {
             char msg[180];
             snprintf(msg, sizeof(msg),
                      "parameter '%s' of type '%s' cannot cross C-ABI FFI boundary",
                      pd->name, pd->type_ref->name);
             diag_add(ck->dl, "R502", pd->line, 1u, msg,
-                     "use Int, Bool, Unit, or read Bytes in extern fn ... with Ffi");
+                     "use Int, Bool, Unit, read Bytes, or inout ByteBuf in extern fn ... with Ffi");
         }
     }
     if (!is_ffi_scalar_type(fn->ret_type)) {

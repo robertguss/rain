@@ -10,7 +10,7 @@
     {
       "name": "rain_tls_shim",
       "source": "rain_tls_shim.c",
-      "sha256": "50c14d6a8cab886b43470d78afd5a5ea2c5a3df7038b317e75a40254f83971b9",
+      "sha256": "b6b3e8ec33d7cf79f9f30c97bbfcb2c25f0b644421db2824f4d6e5a66e0991d3",
       "symbols": [
         "rain_tls_native_server",
         "rain_tls_native_client",
@@ -19,7 +19,8 @@
         "rain_tls_native_close",
         "rain_tls_native_step",
         "rain_tls_native_feed",
-        "rain_tls_native_pop"
+        "rain_tls_native_read_plain",
+        "rain_tls_native_drain_wire"
       ]
     }
   ]

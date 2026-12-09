@@ -4,19 +4,21 @@ const TLS_ERROR: Int = 90
 const WANT_INPUT: Int = -1
 const WANT_OUTPUT: Int = -2
 const HANDSHAKE: Int = 0
-const READ: Int = 1
 const WRITE: Int = 2
 const SHUTDOWN: Int = 3
 const RECORD_BYTES: Int = 16384
+const WIRE_DRAIN_BYTES: Int = 17408
+const WIRE_FEED_MAX: Int = 15360
 
 extern fn rain_tls_native_server(cert: read Bytes, key: read Bytes) -> Int with Ffi
 extern fn rain_tls_native_client(ca: read Bytes) -> Int with Ffi
 extern fn rain_tls_native_close_ctx(token: Int) -> Unit with Ffi
 extern fn rain_tls_native_attach(token: Int, server: Bool, host: read Bytes) -> Int with Ffi
 extern fn rain_tls_native_close(token: Int) -> Unit with Ffi
-extern fn rain_tls_native_step(token: Int, op: Int, data: read Bytes, max: Int) -> Int with Ffi
+extern fn rain_tls_native_step(token: Int, op: Int, data: read Bytes) -> Int with Ffi
 extern fn rain_tls_native_feed(token: Int, data: read Bytes) -> Bool with Ffi
-extern fn rain_tls_native_pop(token: Int, plaintext: Bool) -> Int with Ffi
+extern fn rain_tls_native_read_plain(token: Int, max: Int, out: inout ByteBuf) -> Int with Ffi
+extern fn rain_tls_native_drain_wire(token: Int, out: inout ByteBuf) -> Int with Ffi
 
 pub linear struct TlsCtx {
     token: Int,
@@ -128,52 +130,82 @@ fn receive_wire(stream: read TcpStream, out: inout ByteBuf, max: Int) -> Result(
     return err(last)
 }
 
-fn pull(token: Int, plaintext: Bool, buf: inout ByteBuf) -> Result(Int, Int) with Ffi {
-    let offset = buf_len(read buf)
-    for part in 0 .. 4683 {
-        let packed = rain_tls_native_pop(token, plaintext)
-        if packed < 0 {
+fn flush(conn: read TlsConn, buf: inout ByteBuf) -> Result(Int, Int) with Net, Ffi {
+    var total = 0
+    let cap = buf_cap(read buf)
+    for round in 0 .. 16 {
+        buf_clear(inout buf)
+        let pending = rain_tls_native_drain_wire(conn.token, inout buf)
+        if pending < 0 {
             return err(TLS_ERROR)
         }
-        if packed == 0 {
-            return ok(buf_len(read buf) -% offset)
+        if pending == 0 {
+            return ok(total)
         }
-        let count = (packed >> 56) & 7
-        for byte in 0 .. count {
-            _ = try buf_push_byte(inout buf, (packed >> (byte *% 8)) & 255)
+        let sent = try send_wire(read conn.stream, read buf)
+        total +%= sent
+        if pending < cap {
+            return ok(total)
         }
     }
-    return err(TLS_ERROR)
+    return ok(total)
 }
 
-fn flush(conn: read TlsConn, buf: inout ByteBuf) -> Result(Int, Int) with Net, Ffi {
-    buf_clear(inout buf)
-    let pending = try pull(conn.token, false, inout buf)
-    if pending == 0 {
-        return ok(0)
+fn feed_socket(conn: read TlsConn, wire: inout ByteBuf, fed: Int, chunk_max: Int) -> Result(Int, Int) with Net, Ffi {
+    buf_clear(inout wire)
+    let got = try tcp_recv_buf(read conn.stream, inout wire, chunk_max)
+    if got == 0 or fed +% got > 131072 {
+        return err(TLS_ERROR)
     }
-    return send_wire(read conn.stream, read buf)
+    let chunk = try bytes_from_slice(try buf_slice(read wire, 0, got))
+    if not rain_tls_native_feed(conn.token, read chunk) {
+        return err(TLS_ERROR)
+    }
+    return ok(fed +% got)
 }
 
-fn drive(conn: read TlsConn, op: Int, data: read Bytes, max: Int) -> Result(Int, Int) with Net, Ffi {
+fn drive(conn: read TlsConn, op: Int, data: read Bytes) -> Result(Int, Int) with Net, Ffi {
     if conn.token == 0 {
         return err(TLS_ERROR)
     }
-    with var wire = try buf_new(4096) {
+    with var wire = try buf_new(WIRE_DRAIN_BYTES) {
         var fed = 0
         for step in 0 .. 65536 {
-            let status = rain_tls_native_step(conn.token, op, read data, max)
+            let status = rain_tls_native_step(conn.token, op, read data)
             let sent = try flush(read conn, inout wire)
             if status >= 0 {
                 return ok(status)
             }
             if status == WANT_INPUT {
-                let incoming = try tcp_recv(read conn.stream)
-                let got = bytes_len(read incoming)
-                if got == 0 or fed +% got > 131072 or not rain_tls_native_feed(conn.token, read incoming) {
+                fed = try feed_socket(read conn, inout wire, fed, WIRE_FEED_MAX)
+            } else {
+                if status != WANT_OUTPUT or sent == 0 {
                     return err(TLS_ERROR)
                 }
-                fed +%= got
+            }
+        }
+    } close buf_free(take wire)
+    return err(TLS_ERROR)
+}
+
+fn drive_read_into(conn: read TlsConn, out: inout ByteBuf, limit: Int) -> Result(Int, Int) with Net, Ffi {
+    var wire_sz = limit +% 512
+    if wire_sz < 4096 {
+        wire_sz = 4096
+    }
+    if wire_sz > WIRE_FEED_MAX {
+        wire_sz = WIRE_FEED_MAX
+    }
+    with var wire = try buf_new(wire_sz) {
+        var fed = 0
+        for step in 0 .. 65536 {
+            let status = rain_tls_native_read_plain(conn.token, limit, inout out)
+            let sent = try flush(read conn, inout wire)
+            if status >= 0 {
+                return ok(status)
+            }
+            if status == WANT_INPUT {
+                fed = try feed_socket(read conn, inout wire, fed, wire_sz)
             } else {
                 if status != WANT_OUTPUT or sent == 0 {
                     return err(TLS_ERROR)
@@ -199,7 +231,7 @@ pub fn tls_handshake(conn: inout TlsConn) -> Result(Unit, Int) with Net, Ffi {
         conn.failed = true
         return err(TLS_ERROR)
     }
-    match drive(read conn, HANDSHAKE, "", 0) {
+    match drive(read conn, HANDSHAKE, "") {
         ok(status) => {
             conn.ready = status == 1
             conn.failed = not conn.ready
@@ -238,19 +270,24 @@ pub fn tls_connect(ctx: read TlsCtx, stream: take TcpStream, server_name: read B
     return handshaken(take conn)
 }
 
-fn read_plain(conn: read TlsConn, out: inout ByteBuf, max: Int) -> Result(Int, Int) with Net, Ffi {
+fn read_plain(conn: read TlsConn, out: inout ByteBuf, limit: Int) -> Result(Int, Int) with Net, Ffi {
     if sim_is_active() {
-        return receive_wire(read conn.stream, inout out, max)
+        return receive_wire(read conn.stream, inout out, limit)
     }
     if conn.token == 0 {
         return err(TLS_ERROR)
     }
-    let expected = try drive(read conn, READ, "", max)
-    let received = try pull(conn.token, true, inout out)
-    if received != expected {
-        return err(TLS_ERROR)
+    let avail = buf_cap(read out) -% buf_len(read out)
+    if avail >= limit {
+        return drive_read_into(read conn, inout out, limit)
     }
-    return ok(received)
+    with var scratch = try buf_new(limit) {
+        let got = try drive_read_into(read conn, inout scratch, limit)
+        if got > 0 {
+            try buf_append_slice(inout out, try buf_slice(read scratch, 0, got))
+        }
+        return ok(got)
+    } close buf_free(take scratch)
 }
 
 pub fn tls_read_buf(conn: inout TlsConn, out: inout ByteBuf, max: Int) -> Result(Int, Int) with Net, Ffi {
@@ -288,7 +325,7 @@ fn write_plain(conn: read TlsConn, data: read ByteBuf) -> Result(Int, Int) with 
             count = RECORD_BYTES
         }
         let chunk = try bytes_from_slice(try buf_slice(read data, sent, count))
-        let n = try drive(read conn, WRITE, read chunk, 0)
+        let n = try drive(read conn, WRITE, read chunk)
         if n <= 0 or n > count {
             return err(TLS_ERROR)
         }
@@ -327,7 +364,7 @@ pub fn tls_shutdown(conn: inout TlsConn) -> Result(Unit, Int) with Net, Ffi {
         conn.failed = true
         return err(TLS_ERROR)
     }
-    match drive(read conn, SHUTDOWN, "", 0) {
+    match drive(read conn, SHUTDOWN, "") {
         ok(_) => {
             conn.sent_close = true
             return ok(())

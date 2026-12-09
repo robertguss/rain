@@ -196,26 +196,32 @@ def request(method=b"GET", target=b"/api", payload=b"", auth=BEARER, extra=b""):
             b"\r\n\r\n" + payload)
 
 
-async def exchange(reader, writer, payload):
+async def roundtrip(reader, writer, payload, expect_conn=b"close"):
+    writer.write(payload)
+    await writer.drain()
+    header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 25)
+    status = int(header.split(b"\r\n", 1)[0].split()[1])
+    fields = dict(line.lower().split(b":", 1) for line in header.split(b"\r\n")[1:-2])
+    if expect_conn is not None:
+        assert fields[b"connection"].strip() == expect_conn, fields
+    size = int(fields.get(b"content-length", b"0"))
+    body = await asyncio.wait_for(reader.readexactly(size), 25)
+    return status, fields, body
+
+
+async def exchange(reader, writer, payload, expect_conn=b"close"):
     try:
-        writer.write(payload)
-        await writer.drain()
-        header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 25)
-        status = int(header.split(b"\r\n", 1)[0].split()[1])
-        fields = dict(line.lower().split(b":", 1) for line in header.split(b"\r\n")[1:-2])
-        assert fields[b"connection"].strip() == b"close", fields
-        size = int(fields.get(b"content-length", b"0"))
-        body = await asyncio.wait_for(reader.readexactly(size), 25)
-        return status, fields, body
+        return await roundtrip(reader, writer, payload, expect_conn=expect_conn)
     finally:
         writer.close()
         with contextlib.suppress(ConnectionError):
             await writer.wait_closed()
 
 
-async def assert_exchange(port, ssl_ctx, payload, status, expected_body=b"", required=None):
+async def assert_exchange(port, ssl_ctx, payload, status, expected_body=b"", required=None,
+                          expect_conn=b"close"):
     reader, writer = await connect(port, ssl_ctx)
-    got, fields, body = await exchange(reader, writer, payload)
+    got, fields, body = await exchange(reader, writer, payload, expect_conn=expect_conn)
     assert got == status and body == expected_body, (got, status, body)
     if required is not None:
         key, value = required
@@ -223,7 +229,7 @@ async def assert_exchange(port, ssl_ctx, payload, status, expected_body=b"", req
 
 
 async def correctness(binary, backend, material, context):
-    async with proxy_process(binary, backend, material, tls=True, rate=2) as (p, logs, port):
+    async with proxy_process(binary, backend, material, tls=True, rate=4) as (p, logs, port):
         await assert_exchange(port, context, request(auth=None), 401,
                               required=(b"www-authenticate", b"bearer"))
         await assert_exchange(port, context, request(auth=BEARER[:-1] + b"A"), 401)
@@ -239,22 +245,62 @@ async def correctness(binary, backend, material, context):
         await assert_exchange(port, context, request(target=b"http://example.invalid/abc"), 400)
         await assert_exchange(port, context, request(method=b"PUT"), 405,
                               required=(b"allow", b"get, post"))
-        await assert_exchange(port, context, request(target=b"/api?q=rain"), 200,
-                              b"GET /api?q=rain|")
-        await assert_exchange(port, context, request(b"POST", b"/echo", b"rain"), 200,
-                              b"POST /echo|rain")
-        await assert_exchange(port, context, request(), 429)
-        p.send_signal(signal.SIGTERM)
+        ka_r, ka_w = await connect(port, context)
+        try:
+            s1, _, b1 = await roundtrip(ka_r, ka_w, request(target=b"/api?q=rain"),
+                                        expect_conn=b"keep-alive")
+            assert s1 == 200 and b1 == b"GET /api?q=rain|", (s1, b1)
+            s2, _, b2 = await roundtrip(ka_r, ka_w, request(b"POST", b"/echo", b"rain"),
+                                        expect_conn=b"keep-alive")
+            assert s2 == 200 and b2 == b"POST /echo|rain", (s2, b2)
+            s3, _, b3 = await roundtrip(ka_r, ka_w,
+                                        request(target=b"/api?q=final",
+                                                extra=b"Connection: close\r\n"),
+                                        expect_conn=b"close")
+            assert s3 == 200 and b3 == b"GET /api?q=final|", (s3, b3)
+            eof_tail = await asyncio.wait_for(ka_r.read(16), 10)
+            assert eof_tail == b"", eof_tail
+        finally:
+            ka_w.close()
+            with contextlib.suppress(ConnectionError):
+                await ka_w.wait_closed()
+        drain_r, drain_w = await connect(port, context)
+        try:
+            sd1, _, bd1 = await roundtrip(drain_r, drain_w, request(target=b"/drain1"),
+                                          expect_conn=b"keep-alive")
+            assert sd1 == 200 and bd1 == b"GET /drain1|", (sd1, bd1)
+            await assert_exchange(port, context, request(), 429)
+            p.send_signal(signal.SIGTERM)
+            await asyncio.sleep(0.1)
+            sd2, _, _ = await roundtrip(drain_r, drain_w, request(target=b"/drain2"),
+                                        expect_conn=b"close")
+            assert sd2 == 429, sd2
+        finally:
+            drain_w.close()
+            with contextlib.suppress(ConnectionError):
+                await drain_w.wait_closed()
         counts = await logs.summary()
         assert counts["denied"] == 3 and counts["bad"] == 5, counts
-        assert counts["forwarded"] == 2 and counts["limited"] == 1, counts
+        assert counts["forwarded"] == 4 and counts["limited"] == 2, counts
         assert counts["started"] == counts["finished"] == 11, counts
         assert counts["p99_ms"] >= counts["p50_ms"] >= 0, counts
     async with proxy_process(binary, backend, {}, tls=False, rate=10) as (p, logs, port):
-        await assert_exchange(port, None, request(), 200, b"GET /api|")
+        await assert_exchange(port, None, request(extra=b"Connection: close\r\n"), 200,
+                              b"GET /api|", expect_conn=b"close")
         await assert_exchange(port, None, request(target=b"/huge"), 502)
-        await assert_exchange(port, None, request(target=b"/p1") + request(target=b"/p2"),
-                              200, b"GET /p1|")
+        pr, pw = await connect(port, None)
+        try:
+            pw.write(request(target=b"/p1") +
+                     request(target=b"/p2", extra=b"Connection: close\r\n"))
+            await pw.drain()
+            sp1, _, bp1 = await roundtrip(pr, pw, b"", expect_conn=b"keep-alive")
+            sp2, _, bp2 = await roundtrip(pr, pw, b"", expect_conn=b"close")
+            assert sp1 == 200 and bp1 == b"GET /p1|", (sp1, bp1)
+            assert sp2 == 200 and bp2 == b"GET /p2|", (sp2, bp2)
+        finally:
+            pw.close()
+            with contextlib.suppress(ConnectionError):
+                await pw.wait_closed()
         r_f, w_f = await connect(port, None)
         frag_hdr = (b"POST /frag HTTP/1.1\r\nHost: localhost\r\nAuthorization: "
                     + BEARER + b"\r\nContent-Length: 600\r\n\r\n")
@@ -264,11 +310,15 @@ async def correctness(binary, backend, material, context):
             w_f.write(b"a" * 10)
             await w_f.drain()
             await asyncio.sleep(0.001)
-        got_f, _, body_f = await exchange(r_f, w_f, b"")
+        got_f, _, body_f = await roundtrip(r_f, w_f, b"", expect_conn=b"keep-alive")
         assert got_f == 200 and body_f == b"POST /frag|" + b"a" * 600, (got_f, len(body_f))
         p.send_signal(signal.SIGINT)
+        await asyncio.sleep(0.15)
+        got_d, _, body_d = await exchange(r_f, w_f, request(target=b"/after-sigint"),
+                                          expect_conn=b"close")
+        assert got_d == 200 and body_d == b"GET /after-sigint|", (got_d, body_d)
         counts = await logs.summary()
-        assert counts["started"] == counts["finished"] == 4 and counts["forwarded"] == 3, counts
+        assert counts["started"] == counts["finished"] == 4 and counts["forwarded"] == 5, counts
 
 
 def peak_rss(pid):
@@ -294,7 +344,10 @@ async def stress(binary, backend, material, context, count):
         opened = perf_counter()
         memory = peak_rss(p.pid)
         p.send_signal(signal.SIGTERM)
-        tasks = [exchange(reader, writer, request()) for reader, writer in clients]
+        await asyncio.sleep(0.15)
+        req_start = perf_counter()
+        tasks = [exchange(reader, writer, request(), expect_conn=b"close")
+                 for reader, writer in clients]
         for first in range(0, count, 64):
             outcomes = await asyncio.gather(*tasks[first:first + 64])
             assert all(s == 200 and body == b"GET /api|" for s, _, body in outcomes), outcomes[:5]
@@ -303,11 +356,12 @@ async def stress(binary, backend, material, context, count):
         summary = await logs.summary()
         assert summary["peak"] == count and summary["started"] == summary["finished"] == count, summary
         assert summary["forwarded"] == count, summary
+        active_time = (opened - start) + (finished - req_start)
         return {
             "connections": count,
             "handshakes_per_s": round(count / (opened - start), 1),
-            "responses_per_s": round(count / (finished - opened), 1),
-            "connections_per_s": round(count / (finished - start), 1),
+            "responses_per_s": round(count / (finished - req_start), 1),
+            "connections_per_s": round(count / active_time, 1),
             "sampled_peak_rss_kib": memory,
             "p50_ms": summary["p50_ms"],
             "p99_ms": summary["p99_ms"],
