@@ -43,8 +43,8 @@ test "an allocation failure leaves the destination untouched" {
             ok(_) => {
                 expect(false)
             }
-            err(code) => {
-                expect_eq(code, 2)
+            err(e) => {
+                expect(Eq.eq(read e, read UrlError.Oom))
             }
         }
         expect_eq(buf_len(read out), 1)

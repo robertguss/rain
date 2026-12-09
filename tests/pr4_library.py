@@ -30,24 +30,26 @@ def crypto_bounds(td):
     data = bytes(range(256)) * 65536
     path = td / "message"
     path.write_bytes(data)
-    lines = ["module Boundaries", "import std.Crypto", 'test "crypto boundaries" {',
+    lines = ["module Boundaries", "import std.Crypto",
+             "fn ce(e: CryptoError) -> Int { match e { CryptoError.Oom => { return 2 }\n _ => { return 1 } } }",
+             'test "crypto boundaries" {',
              "    handle Files with OsFiles {",
              f'        with raw = try file_read_buf("{path}", 16777216) {{']
     for n in (0, 55, 56, 63, 64, 65, 16777216):
         digest = hashlib.sha256(data[:n]).hexdigest()
         tag = hmac.new(b"key", data[:n], hashlib.sha256).hexdigest()
         lines += [f"            let s{n} = try buf_slice(read raw, 0, {n})",
-                  f'            expect(bytes_eq(try Crypto.sha256_hex(s{n}), "{digest}"))',
-                  f'            expect(bytes_eq(try Crypto.hmac_sha256_hex(str_slice("key"), s{n}), "{tag}"))']
+                  f'            expect(bytes_eq(try map_err(Crypto.sha256_hex(s{n}), ce), "{digest}"))',
+                  f'            expect(bytes_eq(try map_err(Crypto.hmac_sha256_hex(str_slice("key"), s{n}), ce), "{tag}"))']
     hex_digest = hashlib.sha256(data[:8388608].hex().encode()).hexdigest()
     lines += ["            let half = try buf_slice(read raw, 0, 8388608)",
-              "            let hex = try Crypto.hex_encode(half)",
+              "            let hex = try map_err(Crypto.hex_encode(half), ce)",
               "            expect_eq(bytes_len(read hex), 16777216)",
               "            let all_hex = try bytes_slice(read hex, 0, 16777216)",
-              f'            expect(bytes_eq(try Crypto.sha256_hex(all_hex), "{hex_digest}"))',
-              '            expect(bytes_eq(try Crypto.hex_encode(str_slice("")), ""))',
+              f'            expect(bytes_eq(try map_err(Crypto.sha256_hex(all_hex), ce), "{hex_digest}"))',
+              '            expect(bytes_eq(try map_err(Crypto.hex_encode(str_slice("")), ce), ""))',
               "            let over = try buf_slice(read raw, 0, 8388609)",
-              "            expect(not is_ok(Crypto.hex_encode(over)))",
+              "            expect(Eq.eq(read unwrap_err_or(Crypto.hex_encode(over), CryptoError.Oom), read CryptoError.InputTooLarge))",
               "        } close buf_free(take raw)", "    }", "}"]
     src = td / "boundaries.rain"
     src.write_text("\n".join(lines) + "\n")

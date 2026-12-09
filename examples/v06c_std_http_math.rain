@@ -5,9 +5,48 @@ import std.Path
 import std.Cli
 import std.Http
 
+fn http_code(e: HttpError) -> Int {
+    match e {
+        HttpError.Incomplete => {
+            return 0
+        }
+        HttpError.Oom => {
+            return 2
+        }
+        HttpError.Io(c) => {
+            return c
+        }
+        _ => {
+            return 400
+        }
+    }
+}
+
+fn path_code(e: PathError) -> Int {
+    match e {
+        PathError.Oom => {
+            return 2
+        }
+        _ => {
+            return 3
+        }
+    }
+}
+
+fn cli_code(e: CliError) -> Int {
+    match e {
+        CliError.Oom => {
+            return 2
+        }
+        _ => {
+            return 1
+        }
+    }
+}
+
 fn check_health_frame(buf: read ByteBuf) -> Result(Bool, Int) {
     let sl = try buf_slice(read buf, 0, buf_len(read buf))
-    let res = try Http.parse_response(sl)
+    let res = try map_err(Http.parse_response(sl), http_code)
     let body = try buf_slice(read buf, res.body_offset, res.content_length)
     return ok(res.status == 200 and slice_eq(body, str_slice("ok")))
 }
@@ -185,8 +224,8 @@ fn run_v06c() -> Result(Int, Int) {
     if float_to_bits(nan2) == 9221120237041090560 and Eq.eq(read nan1, read nan2) {
         total = total +% 30
     }
-    let clean_p = try Path.join("/srv/www", "assets/../img//logo.png")
-    let rel = try Path.safe_rel("img/logo.png")
+    let clean_p = try map_err(Path.join("/srv/www", "assets/../img//logo.png"), path_code)
+    let rel = try map_err(Path.safe_rel("img/logo.png"), path_code)
     let rel_ok = bytes_eq(read rel, "img/logo.png")
     let rel_bad = is_ok(Path.safe_rel("../secret.txt"))
     if bytes_eq(read clean_p, "/srv/www/img/logo.png") and rel_ok and not rel_bad {
@@ -195,7 +234,7 @@ fn run_v06c() -> Result(Int, Int) {
     with var argv = try list_new(Bytes, 4) {
         _ = try list_push(inout argv, "--port=9090")
         _ = try list_push(inout argv, "--fast")
-        let port_s = try Cli.get_option(read argv, "--port")
+        let port_s = try map_err(Cli.get_option(read argv, "--port"), cli_code)
         if Cli.has_flag(read argv, "--fast") and bytes_eq(read port_s, "9090") {
             total = total +% 30
         }

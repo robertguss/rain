@@ -1,6 +1,18 @@
 module Base64
 
+derive(Eq)
+pub enum Base64Error {
+    InvalidLength,
+    InvalidChar,
+    InvalidPadding,
+    Oom
+}
+
 const MAX_BUFFER: Int = 16777216
+
+fn oom_err(code: Int) -> Base64Error {
+    return Base64Error.Oom
+}
 
 fn digit(s: Int, url: Bool) -> Int {
     if s < 26 {
@@ -43,31 +55,31 @@ fn sextet(c: Int, url: Bool) -> Int {
     return -1
 }
 
-fn put_group(out: inout ByteBuf, group: Int, used: Int, url: Bool) -> Result(Unit, Int) {
-    try buf_push_byte(inout out, digit((group >> 18) & 63, url))
-    try buf_push_byte(inout out, digit((group >> 12) & 63, url))
+fn put_group(out: inout ByteBuf, group: Int, used: Int, url: Bool) -> Result(Unit, Base64Error) {
+    try map_err(buf_push_byte(inout out, digit((group >> 18) & 63, url)), oom_err)
+    try map_err(buf_push_byte(inout out, digit((group >> 12) & 63, url)), oom_err)
     if used > 1 {
-        try buf_push_byte(inout out, digit((group >> 6) & 63, url))
+        try map_err(buf_push_byte(inout out, digit((group >> 6) & 63, url)), oom_err)
     } else if not url {
-        try buf_push_byte(inout out, 61)
+        try map_err(buf_push_byte(inout out, 61), oom_err)
     }
     if used > 2 {
-        try buf_push_byte(inout out, digit(group & 63, url))
+        try map_err(buf_push_byte(inout out, digit(group & 63, url)), oom_err)
     } else if not url {
-        try buf_push_byte(inout out, 61)
+        try map_err(buf_push_byte(inout out, 61), oom_err)
     }
     return ok(())
 }
 
-fn encode_to[r](input: Slice(r), out: inout ByteBuf, url: Bool) -> Result(Int, Int) {
+fn encode_to[r](input: Slice(r), out: inout ByteBuf, url: Bool) -> Result(Int, Base64Error) {
     let n = slice_len(input)
     if n == 0 {
         return ok(0)
     }
     if n > MAX_BUFFER {
-        return err(2)
+        return err(Base64Error.Oom)
     }
-    let groups = try div_checked(n, 3)
+    let groups = try map_err(div_checked(n, 3), oom_err)
     let remainder = n -% (groups *% 3)
     var size = groups *% 4
     if remainder != 0 {
@@ -78,9 +90,9 @@ fn encode_to[r](input: Slice(r), out: inout ByteBuf, url: Bool) -> Result(Int, I
         }
     }
     if size > MAX_BUFFER -% buf_len(read out) {
-        return err(2)
+        return err(Base64Error.Oom)
     }
-    with var staged = try buf_new(size) {
+    with var staged = try map_err(buf_new(size), oom_err) {
         var group = 0
         var used = 0
         for c in input {
@@ -95,75 +107,76 @@ fn encode_to[r](input: Slice(r), out: inout ByteBuf, url: Bool) -> Result(Int, I
         if used != 0 {
             try put_group(inout staged, group << ((3 -% used) *% 8), used, url)
         }
-        try buf_append_slice(inout out, try buf_slice(read staged, 0, size))
+        let sl = try map_err(buf_slice(read staged, 0, size), oom_err)
+        try map_err(buf_append_slice(inout out, sl), oom_err)
         return ok(size)
     } close buf_free(take staged)
 }
 
-fn digits_len[r](input: Slice(r), url: Bool) -> Result(Int, Int) {
+fn digits_len[r](input: Slice(r), url: Bool) -> Result(Int, Base64Error) {
     let n = slice_len(input)
     let digits = unwrap_or(slice_find_byte(input, 0, 61), n)
     let padding = n -% digits
     let tail = digits & 3
     if tail == 1 {
-        return err(1)
+        return err(Base64Error.InvalidLength)
     }
     if padding == 0 {
         if not url and tail != 0 {
-            return err(1)
+            return err(Base64Error.InvalidLength)
         }
         return ok(digits)
     }
     if tail == 0 or padding != 4 -% tail {
-        return err(1)
+        return err(Base64Error.InvalidPadding)
     }
     for i in digits .. n {
         if input[i] != 61 {
-            return err(1)
+            return err(Base64Error.InvalidPadding)
         }
     }
     return ok(digits)
 }
 
-fn read_groups[r](input: Slice(r), digits: Int, out: inout ByteBuf, url: Bool) -> Result(Unit, Int) {
+fn read_groups[r](input: Slice(r), digits: Int, out: inout ByteBuf, url: Bool) -> Result(Unit, Base64Error) {
     var group = 0
     var used = 0
     let n = slice_len(input)
     if digits < 0 or digits > n {
-        return err(1)
+        return err(Base64Error.InvalidLength)
     }
     for i in 0 .. digits {
         let c = input[i]
         let digit = sextet(c, url)
         if digit < 0 {
-            return err(1)
+            return err(Base64Error.InvalidChar)
         }
         group = (group << 6) | digit
         used = used +% 1
         if used == 4 {
-            try buf_push_byte(inout out, (group >> 16) & 255)
-            try buf_push_byte(inout out, (group >> 8) & 255)
-            try buf_push_byte(inout out, group & 255)
+            try map_err(buf_push_byte(inout out, (group >> 16) & 255), oom_err)
+            try map_err(buf_push_byte(inout out, (group >> 8) & 255), oom_err)
+            try map_err(buf_push_byte(inout out, group & 255), oom_err)
             group = 0
             used = 0
         }
     }
     if used == 2 {
         if (group & 15) != 0 {
-            return err(1)
+            return err(Base64Error.InvalidPadding)
         }
-        try buf_push_byte(inout out, (group >> 4) & 255)
+        try map_err(buf_push_byte(inout out, (group >> 4) & 255), oom_err)
     } else if used == 3 {
         if (group & 3) != 0 {
-            return err(1)
+            return err(Base64Error.InvalidPadding)
         }
-        try buf_push_byte(inout out, (group >> 10) & 255)
-        try buf_push_byte(inout out, (group >> 2) & 255)
+        try map_err(buf_push_byte(inout out, (group >> 10) & 255), oom_err)
+        try map_err(buf_push_byte(inout out, (group >> 2) & 255), oom_err)
     }
     return ok(())
 }
 
-fn decode_to[r](input: Slice(r), out: inout ByteBuf, url: Bool) -> Result(Int, Int) {
+fn decode_to[r](input: Slice(r), out: inout ByteBuf, url: Bool) -> Result(Int, Base64Error) {
     if slice_len(input) == 0 {
         return ok(0)
     }
@@ -174,39 +187,57 @@ fn decode_to[r](input: Slice(r), out: inout ByteBuf, url: Bool) -> Result(Int, I
         size = size +% tail -% 1
     }
     if size > MAX_BUFFER -% buf_len(read out) {
-        return err(2)
+        return err(Base64Error.Oom)
     }
-    with var staged = try buf_new(size) {
+    with var staged = try map_err(buf_new(size), oom_err) {
         try read_groups(input, digits, inout staged, url)
-        try buf_append_slice(inout out, try buf_slice(read staged, 0, size))
+        let sl = try map_err(buf_slice(read staged, 0, size), oom_err)
+        try map_err(buf_append_slice(inout out, sl), oom_err)
         return ok(size)
     } close buf_free(take staged)
 }
 
-pub fn encode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+pub fn encode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Base64Error) {
     return encode_to(input, inout out, false)
 }
 
-pub fn decode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+pub fn decode[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Base64Error) {
     return decode_to(input, inout out, false)
 }
 
-pub fn encode_url[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+pub fn encode_url[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Base64Error) {
     return encode_to(input, inout out, true)
 }
 
-pub fn decode_url[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Int) {
+pub fn decode_url[r](input: Slice(r), out: inout ByteBuf) -> Result(Int, Base64Error) {
     return decode_to(input, inout out, true)
+}
+
+fn b64_err_code(e: Base64Error) -> Int {
+    match e {
+        Base64Error.InvalidLength => {
+            return 1
+        }
+        Base64Error.InvalidChar => {
+            return 2
+        }
+        Base64Error.InvalidPadding => {
+            return 3
+        }
+        Base64Error.Oom => {
+            return 4
+        }
+    }
 }
 
 fn check_vector(raw: Slice(static), encoded: Slice(static)) -> Result(Bool, Int) {
     with var out = try buf_new(1) {
-        let written = try encode(raw, inout out)
+        let written = try map_err(encode(raw, inout out), b64_err_code)
         if written != slice_len(encoded) or not slice_eq(try buf_slice(read out, 0, written), encoded) {
             return ok(false)
         }
         buf_clear(inout out)
-        let decoded = try decode(encoded, inout out)
+        let decoded = try map_err(decode(encoded, inout out), b64_err_code)
         return ok(decoded == slice_len(raw) and slice_eq(try buf_slice(read out, 0, decoded), raw))
     } close buf_free(take out)
 }
@@ -223,23 +254,23 @@ test "RFC 4648 vectors" {
 
 test "URL alphabet and canonical tails" {
     with var out = try buf_new(1) {
-        expect_eq(try decode_url(str_slice("-_8"), inout out), 2)
+        expect_eq(try map_err(decode_url(str_slice("-_8"), inout out), b64_err_code), 2)
         expect_eq(try buf_byte_at(read out, 0), 251)
         expect_eq(try buf_byte_at(read out, 1), 255)
         with var encoded = try buf_new(1) {
             let raw = try buf_slice(read out, 0, 2)
-            expect_eq(try encode_url(raw, inout encoded), 3)
+            expect_eq(try map_err(encode_url(raw, inout encoded), b64_err_code), 3)
             expect(slice_eq(try buf_slice(read encoded, 0, 3), str_slice("-_8")))
         } close buf_free(take encoded)
-        expect_eq(try decode_url(str_slice("-_8="), inout out), 2)
-        expect_eq(try decode(str_slice("+/8="), inout out), 2)
-        expect_eq(unwrap_err_or(decode(str_slice("Zm9vZh=="), inout out), 99), 1)
-        expect_eq(unwrap_err_or(decode(str_slice("Zm9="), inout out), 99), 1)
-        expect_eq(unwrap_err_or(decode(str_slice("Zg"), inout out), 99), 1)
-        expect_eq(unwrap_err_or(decode(str_slice("Zg=Z"), inout out), 99), 1)
-        expect_eq(unwrap_err_or(decode(str_slice("Zm 8"), inout out), 99), 1)
-        expect_eq(unwrap_err_or(decode_url(str_slice("Z"), inout out), 99), 1)
-        expect_eq(unwrap_err_or(decode_url(str_slice("+/8="), inout out), 99), 1)
+        expect_eq(try map_err(decode_url(str_slice("-_8="), inout out), b64_err_code), 2)
+        expect_eq(try map_err(decode(str_slice("+/8="), inout out), b64_err_code), 2)
+        expect(Eq.eq(read unwrap_err_or(decode(str_slice("Zm9vZh=="), inout out), Base64Error.Oom), read Base64Error.InvalidPadding))
+        expect(Eq.eq(read unwrap_err_or(decode(str_slice("Zm9="), inout out), Base64Error.Oom), read Base64Error.InvalidPadding))
+        expect(Eq.eq(read unwrap_err_or(decode(str_slice("Zg"), inout out), Base64Error.Oom), read Base64Error.InvalidLength))
+        expect(Eq.eq(read unwrap_err_or(decode(str_slice("Zg=Z"), inout out), Base64Error.Oom), read Base64Error.InvalidPadding))
+        expect(Eq.eq(read unwrap_err_or(decode(str_slice("Zm 8"), inout out), Base64Error.Oom), read Base64Error.InvalidChar))
+        expect(Eq.eq(read unwrap_err_or(decode_url(str_slice("Z"), inout out), Base64Error.Oom), read Base64Error.InvalidLength))
+        expect(Eq.eq(read unwrap_err_or(decode_url(str_slice("+/8="), inout out), Base64Error.Oom), read Base64Error.InvalidChar))
         expect_eq(buf_len(read out), 6)
     } close buf_free(take out)
 }

@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -5585,7 +5586,7 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
             "import std.Http\n"
             "fn check_response(buf: read ByteBuf, start: Int, expected: read Bytes) -> Result(Int, Int) {\n"
             "    let raw = try buf_slice(read buf, start, buf_len(read buf) -% start)\n"
-            "    let res = try Http.parse_response(raw)\n"
+            "    let res = try map_err(Http.parse_response(raw), |e| { return 1 })\n"
             "    if res.status != 200 or res.is_chunked or res.content_length != bytes_len(read expected) {\n"
             "        return err(1)\n"
             "    }\n"
@@ -5901,6 +5902,91 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path, tier: str = "full")
     )
 
 
+def check_phase2_typed_errors_and_map_err(cache_dir: pathlib.Path) -> None:
+    hits = []
+    for path in sorted((REPO_ROOT / "std").glob("*.rain")):
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if line.startswith("pub fn ") and re.search(r"Result\([^)]*,\s*Int\)", line):
+                hits.append(f"{path.name}:{lineno}: {line}")
+    if hits:
+        raise AssertionError("Public Result(..., Int) signatures remain in std/:\n" + "\n".join(hits))
+    expected_enums = {
+        "std/base64.rain": "pub enum Base64Error",
+        "std/cli.rain": "pub enum CliError",
+        "std/crypto.rain": "pub enum CryptoError",
+        "std/fmt.rain": "pub enum FmtError",
+        "std/http.rain": "pub enum HttpError",
+        "std/json.rain": "pub enum JsonError",
+        "std/log.rain": "pub enum LogError",
+        "std/path.rain": "pub enum PathError",
+        "std/url.rain": "pub enum UrlError",
+        "std/utf8.rain": "pub enum Utf8Error",
+        "examples/tls_kit/tls.rain": "pub enum TlsError",
+    }
+    for rel, decl in expected_enums.items():
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        if f"derive(Eq)\n{decl}" not in text:
+            raise AssertionError(f"missing derive(Eq) {decl} in {rel}")
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1", "UBSAN_OPTIONS": "halt_on_error=1"}
+    with tempfile.TemporaryDirectory(prefix="rain-maperr-") as td_s:
+        td = pathlib.Path(td_s)
+        pos = td / "map_err_pos.rain"
+        pos.write_text(
+            "module MapErrPos\n"
+            "derive(Eq)\n"
+            "enum E { Oom, Io(Int), Bad(Int) }\n"
+            "fn to_io(c: Int) -> E { return E.Io(c) }\n"
+            "fn mk_buf(n: Int) -> Result(ByteBuf, E) with Alloc {\n"
+            "    return map_err(buf_new(n), |e| { return E.Oom })\n"
+            "}\n"
+            "fn mk_bytes() -> Result(Bytes, E) with Alloc {\n"
+            "    with var b = try mk_buf(8) {\n"
+            "        try map_err(buf_push_byte(inout b, 65), |e| { return E.Oom })\n"
+            "        try map_err(buf_push_byte(inout b, 66), |e| { return E.Oom })\n"
+            "        let sl = try map_err(buf_slice(read b, 0, buf_len(read b)), to_io)\n"
+            "        return map_err(bytes_from_slice(sl), to_io)\n"
+            "    } close buf_free(take b)\n"
+            "}\n"
+            "fn map_gen[T](r: Result(T, Int)) -> Result(T, E) {\n"
+            "    return map_err(r, |c| { return E.Bad(c) })\n"
+            "}\n"
+            "fn main() -> Int with Alloc {\n"
+            "    var calls = 0\n"
+            "    let r_ok: Result(Int, Int) = ok(40)\n"
+            "    let m_ok = map_err(r_ok, |c| { calls = calls +% 1\n return E.Bad(c) })\n"
+            "    let r_err: Result(Int, Int) = err(7)\n"
+            "    let m_err = map_err(r_err, |c| { calls = calls +% 1\n return E.Bad(c) })\n"
+            "    var total = calls\n"
+            "    match mk_bytes() { ok(bs) => { total = total +% bytes_len(read bs) } err(_) => { return 1 } }\n"
+            "    match m_ok { ok(v) => { total = total +% v } err(_) => { return 2 } }\n"
+            "    match m_err { ok(_) => { return 3 } err(e) => { if Eq.eq(read e, read E.Bad(7)) { total = total +% 100 } } }\n"
+            "    let er: Result(Int, Int) = err(9)\n"
+            "    match map_gen(er) { ok(_) => { return 4 } err(e) => { if Eq.eq(read e, read E.Bad(9)) { total = total +% 10 } } }\n"
+            "    print_int(total)\n"
+            "    return 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        run_pos = run_cmd([sys.executable, "-B", str(RAIN_CLI), "run", "--sanitize", str(pos)], env=env)
+        if run_pos.returncode != 0 or run_pos.stdout.strip() != "153":
+            raise AssertionError(f"map_err positive run failed: {run_pos.stdout} {run_pos.stderr}")
+        neg_cases = [
+            ("r105", "R105", "module N1\nfn main() -> Int { let f: fn(Int) -> Int = |x| { return x }\n let r: Result(Int, Int) = err(1)\n _ = map_err(r, |e| { return f })\n return 0 }\n"),
+            ("r107", "R107", "module N2\nfn main() -> Int with Alloc { let r = buf_new(8)\n let f = |e: Int| -> Int { if is_ok(read r) { return e }\n return 0 }\n let r2 = map_err(r, f)\n match r2 { ok(b) => { buf_free(b) } err(_) => {} }\n return 0 }\n"),
+            ("r203", "R203", "module N3\nfn main() -> Int with Alloc { let s = \"hi\"\n let r: Result(Int, Int) = err(1)\n _ = map_err(r, |e| { return s })\n return 0 }\n"),
+            ("r501", "R501", "module N4\nfn bad() -> Result(Int, Int) { let r: Result(Int, Int) = err(1)\n return map_err(r, |e| { _ = clock_now_ms()\n return e }) }\nfn main() -> Int { return 0 }\n"),
+            ("r606", "R606", "module N5\nfn bad(f: fn(Int) -> Int) -> Int { with cown c = 1 { when (inout c) { let r: Result(Int, Int) = err(c)\n _ = map_err(r, f) } }\n return 0 }\nfn main() -> Int { return 0 }\n"),
+            ("r201", "R201", "module N6\nfn bad() -> Result(Int, Int) with Alloc { let b = try map_err(buf_new(8), |e| { return e })\n return ok(1) }\nfn main() -> Int { return 0 }\n"),
+        ]
+        for label, code, src_txt in neg_cases:
+            np = td / f"neg_{label}.rain"
+            np.write_text(src_txt, encoding="utf-8")
+            nr = run_cmd([sys.executable, "-B", str(RAIN_CLI), "check", "--json", str(np)], env=env)
+            if nr.returncode == 0 or code not in {d["code"] for d in json.loads(nr.stdout)["diagnostics"]}:
+                raise AssertionError(f"map_err negative {label} expected {code}: {nr.stdout} {nr.stderr}")
+    print("PASS [v0.8b typed std/Tls errors + map_err] 0 Result(_, Int) in std/, 11 derive(Eq) error enums, linear-safe map_err + 6 negative gates")
+
+
 def main() -> int:
     default_tier = os.environ.get("RAIN_TEST_TIER", "full")
     if default_tier not in ("fast", "full"):
@@ -5950,6 +6036,7 @@ def main() -> int:
         check_v06b_os_caps(cache_dir)
         check_v06c_float_and_std(cache_dir)
         check_v06d_lsp_lock_and_gateway(cache_dir, tier)
+        check_phase2_typed_errors_and_map_err(cache_dir)
         suites = [f"pr4_{s}.py" for s in ("loops", "emitter", "traits", "io", "library", "tooling")]
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr5_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr7_*.py"))

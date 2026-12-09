@@ -2,6 +2,17 @@ module Log
 
 import std.Utf8
 
+derive(Eq)
+pub enum LogError {
+    InvalidField,
+    Io(Int),
+    Oom
+}
+
+fn log_oom(code: Int) -> LogError {
+    return LogError.Oom
+}
+
 fn hex(n: Int) -> Int {
     if n < 10 {
         return 48 +% n
@@ -9,67 +20,83 @@ fn hex(n: Int) -> Int {
     return 87 +% n
 }
 
-fn append_string(text: read Bytes, out: inout ByteBuf) -> Result(Unit, Int) {
-    let raw = try bytes_slice(read text, 0, bytes_len(read text))
+fn append_string(text: read Bytes, out: inout ByteBuf) -> Result(Unit, LogError) {
+    let raw = try map_err(bytes_slice(read text, 0, bytes_len(read text)), log_oom)
     if not Utf8.is_valid(raw) {
-        return err(1)
+        return err(LogError.InvalidField)
     }
-    try buf_push_byte(inout out, 34)
+    try map_err(buf_push_byte(inout out, 34), log_oom)
     for c in raw {
         if c == 34 or c == 92 {
-            try buf_push_byte(inout out, 92)
-            try buf_push_byte(inout out, c)
+            try map_err(buf_push_byte(inout out, 92), log_oom)
+            try map_err(buf_push_byte(inout out, c), log_oom)
         } else if c < 32 {
-            try buf_append_slice(inout out, str_slice("\\u00"))
-            try buf_push_byte(inout out, hex(c >> 4))
-            try buf_push_byte(inout out, hex(c & 15))
+            try map_err(buf_append_slice(inout out, str_slice("\\u00")), log_oom)
+            try map_err(buf_push_byte(inout out, hex(c >> 4)), log_oom)
+            try map_err(buf_push_byte(inout out, hex(c & 15)), log_oom)
         } else {
-            try buf_push_byte(inout out, c)
+            try map_err(buf_push_byte(inout out, c), log_oom)
         }
     }
-    return buf_push_byte(inout out, 34)
+    return map_err(buf_push_byte(inout out, 34), log_oom)
 }
 
-fn render(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: Int, timestamp: Int, out: inout ByteBuf) -> Result(Unit, Int) {
-    try buf_append_slice(inout out, str_slice("{\"level\":"))
+fn render(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: Int, timestamp: Int, out: inout ByteBuf) -> Result(Unit, LogError) {
+    try map_err(buf_append_slice(inout out, str_slice("{\"level\":")), log_oom)
     try append_string(read level, inout out)
-    try buf_append_slice(inout out, str_slice(",\"msg\":"))
+    try map_err(buf_append_slice(inout out, str_slice(",\"msg\":")), log_oom)
     try append_string(read msg, inout out)
-    try buf_append_slice(inout out, str_slice(",\"req_id\":"))
-    try buf_append_int(inout out, req_id)
-    try buf_append_slice(inout out, str_slice(",\"latency_ms\":"))
-    try buf_append_int(inout out, latency_ms)
+    try map_err(buf_append_slice(inout out, str_slice(",\"req_id\":")), log_oom)
+    try map_err(buf_append_int(inout out, req_id), log_oom)
+    try map_err(buf_append_slice(inout out, str_slice(",\"latency_ms\":")), log_oom)
+    try map_err(buf_append_int(inout out, latency_ms), log_oom)
     if timestamp >= 0 {
-        try buf_append_slice(inout out, str_slice(",\"timestamp_ms\":"))
-        try buf_append_int(inout out, timestamp)
+        try map_err(buf_append_slice(inout out, str_slice(",\"timestamp_ms\":")), log_oom)
+        try map_err(buf_append_int(inout out, timestamp), log_oom)
     }
-    return buf_push_byte(inout out, 125)
+    return map_err(buf_push_byte(inout out, 125), log_oom)
 }
 
-pub fn write_event(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: Int, out: inout ByteBuf) -> Result(Unit, Int) {
-    with var line = try buf_new(128) {
+pub fn write_event(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: Int, out: inout ByteBuf) -> Result(Unit, LogError) {
+    with var line = try map_err(buf_new(128), log_oom) {
         try render(read level, read msg, req_id, latency_ms, -1, inout line)
-        try buf_push_byte(inout line, 10)
-        return buf_append_slice(inout out, try buf_slice(read line, 0, buf_len(read line)))
+        try map_err(buf_push_byte(inout line, 10), log_oom)
+        let sl = try map_err(buf_slice(read line, 0, buf_len(read line)), log_oom)
+        return map_err(buf_append_slice(inout out, sl), log_oom)
     } close buf_free(take line)
 }
 
-pub fn emit_stdio(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: Int) -> Result(Int, Int) with Clock, Stdio {
-    with var line = try buf_new(128) {
+pub fn emit_stdio(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: Int) -> Result(Int, LogError) with Clock, Stdio {
+    with var line = try map_err(buf_new(128), log_oom) {
         try render(read level, read msg, req_id, latency_ms, clock_wall_ms(), inout line)
-        let text = try bytes_from_slice(try buf_slice(read line, 0, buf_len(read line)))
+        let sl = try map_err(buf_slice(read line, 0, buf_len(read line)), log_oom)
+        let text = try map_err(bytes_from_slice(sl), log_oom)
         let sent = stdio_write(read text)
         if sent != bytes_len(read text) {
-            return err(1)
+            return err(LogError.Io(1))
         }
         return ok(sent)
     } close buf_free(take line)
 }
 
+fn log_err_code(e: LogError) -> Int {
+    match e {
+        LogError.InvalidField => {
+            return 1
+        }
+        LogError.Io(c) => {
+            return c
+        }
+        LogError.Oom => {
+            return 2
+        }
+    }
+}
+
 test "JSON lines escape controls, preserve UTF-8, and reject malformed text" {
     with var out = try buf_new(1) {
         try buf_push_byte(inout out, 33)
-        try write_event("info", "café \"quoted\"\\\n", 77, 8, inout out)
+        try map_err(write_event("info", "café \"quoted\"\\\n", 77, 8, inout out), log_err_code)
         let expected = str_slice("!{\"level\":\"info\",\"msg\":\"café \\\"quoted\\\"\\\\\\u000a\",\"req_id\":77,\"latency_ms\":8}\n")
         let got = try buf_slice(read out, 0, buf_len(read out))
         expect(slice_eq(got, expected))
@@ -79,8 +106,8 @@ test "JSON lines escape controls, preserve UTF-8, and reject malformed text" {
             ok(_) => {
                 expect(false)
             }
-            err(code) => {
-                expect_eq(code, 1)
+            err(e) => {
+                expect(Eq.eq(read e, read LogError.InvalidField))
             }
         }
         expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)), expected))
@@ -91,7 +118,7 @@ test "mock Clock and Stdio use one complete event" {
     handle Clock with MockClock {
         handle Stdio with MockStdio {
             let before = stdio_mock_len()
-            let n = try emit_stdio("info", "event", -1, 0)
+            let n = try map_err(emit_stdio("info", "event", -1, 0), log_err_code)
             let expected = str_slice("{\"level\":\"info\",\"msg\":\"event\",\"req_id\":-1,\"latency_ms\":0,\"timestamp_ms\":1700000001000}")
             expect_eq(n, slice_len(expected))
             expect_eq(stdio_mock_len() -% before, n)

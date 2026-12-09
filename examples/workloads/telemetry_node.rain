@@ -71,25 +71,38 @@ fn agg_record(aggs: inout Map(MetricKey, MetricAgg), host: read Bytes, metric: r
     return ok(())
 }
 
+fn crypto_err_code(e: CryptoError) -> Int {
+    match e {
+        CryptoError.InputTooLarge => {
+            return 1
+        }
+        CryptoError.Oom => {
+            return 2
+        }
+    }
+}
+
+fn json_err_code(e: JsonError) -> Int {
+    match e {
+        JsonError.Oom => {
+            return 2
+        }
+        _ => {
+            return BAD_PACKET
+        }
+    }
+}
+
 fn sign_json_packet(body: Slice(static), out: inout ByteBuf) -> Result(Unit, Int) {
-    let mac = try Crypto.hmac_sha256_hex(HMAC_SECRET, body)
+    let mac = try map_err(Crypto.hmac_sha256_hex(HMAC_SECRET, body), crypto_err_code)
     try buf_append_bytes(inout out, read mac)
     try buf_push_byte(inout out, 124)
     return buf_append_slice(inout out, body)
 }
 
 fn sample_field(doc: read JsonDoc, name: read Bytes) -> Result(JsonVal, Int) {
-    match Json.obj_get(read doc, Json.root_idx(read doc), read name) {
-        ok(idx) => {
-            return Json.get_node(read doc, idx)
-        }
-        err(e) => {
-            if e == 1 or e == 2 {
-                return err(BAD_PACKET)
-            }
-            return err(e)
-        }
-    }
+    let idx = try map_err(Json.obj_get(read doc, Json.root_idx(read doc), read name), json_err_code)
+    return map_err(Json.get_node(read doc, idx), json_err_code)
 }
 
 fn sample_string(doc: read JsonDoc, name: read Bytes) -> Result(Bytes, Int) {
@@ -134,7 +147,7 @@ fn parse_authenticated_udp(raw: read ByteBuf) -> Result(ParsedSample, Int) {
     if not Utf8.is_valid(body_sl) {
         return err(BAD_PACKET)
     }
-    let want_mac = try Crypto.hmac_sha256_hex(HMAC_SECRET, body_sl)
+    let want_mac = try map_err(Crypto.hmac_sha256_hex(HMAC_SECRET, body_sl), crypto_err_code)
     let want_sl = try bytes_slice(read want_mac, 0, bytes_len(read want_mac))
     if not Crypto.ct_eq(sig_sl, want_sl) {
         return err(BAD_PACKET)
@@ -142,10 +155,7 @@ fn parse_authenticated_udp(raw: read ByteBuf) -> Result(ParsedSample, Int) {
     return isolate {
         match Json.parse(body_sl) {
             err(e) => {
-                if e == 1 or (e >= 10 and e <= 36) {
-                    panic(BAD_PACKET)
-                }
-                panic(e)
+                panic(json_err_code(e))
             }
             ok(doc) => {
                 defer Json.free_doc(take doc)

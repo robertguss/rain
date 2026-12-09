@@ -291,13 +291,24 @@ fn parse_resp_safe[r](sl: Slice(r)) -> Result(RespCmd, Int) {
     }
 }
 
+fn fmt_code(e: FmtError) -> Int {
+    match e {
+        FmtError.BufferFull => {
+            return 2
+        }
+        FmtError.Oom => {
+            return 2
+        }
+    }
+}
+
 fn exec_cmd(cmd: read RespCmd, wal_path: read Bytes, tmp_path: read Bytes, kv: inout Map(Bytes, Bytes), idx: inout Set(Bytes), out: inout ByteBuf) -> Result(Bool, Int) with Files {
     if cmd.kind == CMD_PING {
-        try Fmt.resp_simple(inout out, str_slice("PONG"))
+        try map_err(Fmt.resp_simple(inout out, str_slice("PONG")), fmt_code)
         return ok(false)
     }
     if cmd.kind == CMD_QUIT {
-        try Fmt.resp_simple(inout out, str_slice("BYE"))
+        try map_err(Fmt.resp_simple(inout out, str_slice("BYE")), fmt_code)
         return ok(true)
     }
     if cmd.kind == CMD_SET {
@@ -311,16 +322,16 @@ fn exec_cmd(cmd: read RespCmd, wal_path: read Bytes, tmp_path: read Bytes, kv: i
             }
             return err(unwrap_err_or(sr, 2))
         }
-        try Fmt.resp_simple(inout out, str_slice("OK"))
+        try map_err(Fmt.resp_simple(inout out, str_slice("OK")), fmt_code)
         return ok(false)
     }
     if cmd.kind == CMD_GET {
         let gr = map_get(read kv, read cmd.key)
         if is_ok(gr) {
             let v = unwrap_or(gr, "")
-            try Fmt.resp_bulk(inout out, read v)
+            try map_err(Fmt.resp_bulk(inout out, read v), fmt_code)
         } else {
-            try Fmt.resp_nil(inout out)
+            try map_err(Fmt.resp_nil(inout out), fmt_code)
         }
         return ok(false)
     }
@@ -331,9 +342,9 @@ fn exec_cmd(cmd: read RespCmd, wal_path: read Bytes, tmp_path: read Bytes, kv: i
             _ = try wal_append_rec(read wal_path, OP_DEL, read cmd.key, read empty)
             _ = map_remove(inout kv, read cmd.key)
             _ = set_remove(inout idx, read cmd.key)
-            try Fmt.resp_int(inout out, 1)
+            try map_err(Fmt.resp_int(inout out, 1), fmt_code)
         } else {
-            try Fmt.resp_int(inout out, 0)
+            try map_err(Fmt.resp_int(inout out, 0), fmt_code)
         }
         return ok(false)
     }
@@ -342,19 +353,19 @@ fn exec_cmd(cmd: read RespCmd, wal_path: read Bytes, tmp_path: read Bytes, kv: i
         if set_has(read idx, read cmd.key) {
             flag = 1
         }
-        try Fmt.resp_int(inout out, flag)
+        try map_err(Fmt.resp_int(inout out, flag), fmt_code)
         return ok(false)
     }
     if cmd.kind == CMD_KEYS {
-        try Fmt.resp_int(inout out, set_len(read idx))
+        try map_err(Fmt.resp_int(inout out, set_len(read idx)), fmt_code)
         return ok(false)
     }
     if cmd.kind == CMD_COMPACT {
         let cnt = try wal_compact(read wal_path, read tmp_path, read kv)
-        try Fmt.resp_int(inout out, cnt)
+        try map_err(Fmt.resp_int(inout out, cnt), fmt_code)
         return ok(false)
     }
-    try Fmt.resp_err(inout out, str_slice("unknown"))
+    try map_err(Fmt.resp_err(inout out, str_slice("unknown")), fmt_code)
     return ok(false)
 }
 
@@ -515,22 +526,22 @@ fn send_cmd_and_recv(cli: read TcpStream, req: read ByteBuf, resp: inout ByteBuf
 fn build_cmd1(b: inout ByteBuf, op: Slice(static)) -> Result(Unit, Int) {
     buf_clear(inout b)
     try buf_append_slice(inout b, str_slice("*1\r\n"))
-    return Fmt.resp_bulk_slice(inout b, op)
+    return map_err(Fmt.resp_bulk_slice(inout b, op), fmt_code)
 }
 
 fn build_cmd2(b: inout ByteBuf, op: Slice(static), k: Slice(static)) -> Result(Unit, Int) {
     buf_clear(inout b)
     try buf_append_slice(inout b, str_slice("*2\r\n"))
-    try Fmt.resp_bulk_slice(inout b, op)
-    return Fmt.resp_bulk_slice(inout b, k)
+    try map_err(Fmt.resp_bulk_slice(inout b, op), fmt_code)
+    return map_err(Fmt.resp_bulk_slice(inout b, k), fmt_code)
 }
 
 fn build_cmd3(b: inout ByteBuf, op: Slice(static), k: Slice(static), v: Slice(static)) -> Result(Unit, Int) {
     buf_clear(inout b)
     try buf_append_slice(inout b, str_slice("*3\r\n"))
-    try Fmt.resp_bulk_slice(inout b, op)
-    try Fmt.resp_bulk_slice(inout b, k)
-    return Fmt.resp_bulk_slice(inout b, v)
+    try map_err(Fmt.resp_bulk_slice(inout b, op), fmt_code)
+    try map_err(Fmt.resp_bulk_slice(inout b, k), fmt_code)
+    return map_err(Fmt.resp_bulk_slice(inout b, v), fmt_code)
 }
 
 fn run_client_primary_body(cli: read TcpStream, ack_u1: inout Bool) -> Result(Int, Int) with Net {
