@@ -323,6 +323,7 @@ typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     TypeRef *type_ref;
     bool is_mut;
+    bool by_val;
     uint32_t binding_index;
 } ClosureCapture;
 
@@ -413,6 +414,7 @@ struct Expr {
             CallArg *args;
             uint32_t arg_count;
             bool is_closure_call;
+            bool bounds_proved;
             TypeRef *closure_type;
         } call;
         struct {

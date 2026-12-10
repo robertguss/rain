@@ -3153,4 +3153,157 @@ theorem wuffs_cert_subslice_luf_sound
   have hsLeE : s ≤ e := Int.sub_nonneg.mp (Int.le_trans hneed hneedSat)
   exact ⟨Int.le_trans hzero hs.1, hsLeE, hhiSat, hneedSat⟩
 
+inductive SwissCtrl where
+  | empty
+  | deleted
+  | full (h2 : Nat)
+  deriving DecidableEq, Repr
+
+def SwissMirrorInv (ctrl : Nat → SwissCtrl) (cap width : Nat) : Prop :=
+  ∀ j, j < width → ctrl (cap + j) = ctrl j
+
+def swissCtrlSet (ctrl : Nat → SwissCtrl) (cap width idx : Nat) (tag : SwissCtrl) :
+    Nat → SwissCtrl :=
+  fun i =>
+    if i = idx then tag
+    else if idx < width ∧ i = cap + idx then tag
+    else ctrl i
+
+theorem swissCtrlSet_preserves_mirror (ctrl : Nat → SwissCtrl) (cap width idx : Nat)
+    (tag : SwissCtrl) (hmirror : SwissMirrorInv ctrl cap width)
+    (hwcap : width ≤ cap) (hidx : idx < cap) :
+    SwissMirrorInv (swissCtrlSet ctrl cap width idx tag) cap width := by
+  intro j hj
+  unfold swissCtrlSet
+  have hcapj_ne_idx : cap + j ≠ idx := by
+    have hlt : idx < cap + j := Nat.lt_of_lt_of_le hidx (Nat.le_add_right cap j)
+    exact Nat.ne_of_gt hlt
+  have hj_ne_capidx : j ≠ cap + idx := by
+    have hlt : j < cap + idx :=
+      Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le hj hwcap) (Nat.le_add_right cap idx)
+    exact Nat.ne_of_lt hlt
+  if hjeq : j = idx then
+    subst hjeq
+    have hcond : j < width ∧ cap + j = cap + j := ⟨hj, rfl⟩
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hcapj_ne_idx),
+        ite_eq_left_of_eq_true _ _ (eq_true hcond),
+        ite_eq_left_of_eq_true _ _ (eq_true rfl)]
+  else
+    have hcapj_ne_capidx : cap + j ≠ cap + idx := by
+      intro heq
+      exact hjeq (Nat.add_left_cancel heq)
+    have hcond1 : ¬ (idx < width ∧ cap + j = cap + idx) := fun h => hcapj_ne_capidx h.2
+    have hcond2 : ¬ (idx < width ∧ j = cap + idx) := fun h => hj_ne_capidx h.2
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hcapj_ne_idx),
+        ite_eq_right_of_eq_false _ _ (eq_false hcond1),
+        ite_eq_right_of_eq_false _ _ (eq_false hjeq),
+        ite_eq_right_of_eq_false _ _ (eq_false hcond2)]
+    exact hmirror j hj
+
+theorem swissCtrl_mirror_wrap (ctrl : Nat → SwissCtrl) (cap width g j : Nat)
+    (hmirror : SwissMirrorInv ctrl cap width)
+    (hwcap : width ≤ cap) (hg : g < cap) (hj : j < width) :
+    ctrl (g + j) = ctrl ((g + j) % cap) := by
+  if hlt : g + j < cap then
+    rw [Nat.mod_eq_of_lt hlt]
+  else
+    have hge : cap ≤ g + j := Nat.le_of_not_lt hlt
+    have hsum_lt : g + j < cap + width := Nat.add_lt_add hg hj
+    have hk_lt_w : g + j - cap < width := by
+      have h1 : cap + (g + j - cap) < cap + width := by
+        rw [Nat.add_sub_of_le hge]
+        exact hsum_lt
+      exact Nat.lt_of_add_lt_add_left h1
+    have hk_lt_cap : g + j - cap < cap := Nat.lt_of_lt_of_le hk_lt_w hwcap
+    have hsplit : g + j = cap + (g + j - cap) := (Nat.add_sub_of_le hge).symm
+    rw [hsplit, Nat.add_mod_left, Nat.mod_eq_of_lt hk_lt_cap]
+    exact hmirror (g + j - cap) hk_lt_w
+
+theorem swissCtrlSet_deleted_keeps_nonempty (ctrl : Nat → SwissCtrl) (cap width idx pos : Nat)
+    (hne : ctrl pos ≠ .empty) :
+    swissCtrlSet ctrl cap width idx .deleted pos ≠ .empty := by
+  unfold swissCtrlSet
+  split
+  · decide
+  · split
+    · decide
+    · exact hne
+
+structure MapViewState where
+  ownerLive : Bool
+  generation : Nat
+  activeViews : List Nat
+  deriving DecidableEq, Repr
+
+def MapViewState.Safe (s : MapViewState) : Prop :=
+  ∀ gen, gen ∈ s.activeViews → s.ownerLive = true ∧ gen = s.generation
+
+inductive MapViewStep : MapViewState → MapViewState → Prop where
+  | borrowView (s : MapViewState) (hlive : s.ownerLive = true) :
+      MapViewStep s { s with activeViews := s.generation :: s.activeViews }
+  | dropView (s : MapViewState) (g : Nat) (rest : List Nat)
+      (hviews : s.activeViews = g :: rest) :
+      MapViewStep s { s with activeViews := rest }
+  | mutateMap (s : MapViewState) (hlive : s.ownerLive = true)
+      (noViews : s.activeViews = []) :
+      MapViewStep s { s with generation := s.generation + 1 }
+  | freeMap (s : MapViewState) (hlive : s.ownerLive = true)
+      (noViews : s.activeViews = []) :
+      MapViewStep s { s with ownerLive := false }
+
+inductive MapViewSteps : MapViewState → MapViewState → Prop where
+  | refl (s : MapViewState) : MapViewSteps s s
+  | step {a b c : MapViewState} (h1 : MapViewStep a b) (h2 : MapViewSteps b c) :
+      MapViewSteps a c
+
+theorem mapViewStep_preserves_safe {a b : MapViewState} (hs : a.Safe)
+    (hstep : MapViewStep a b) : b.Safe := by
+  cases hstep with
+  | borrowView hlive =>
+    intro gen hmem
+    cases hmem with
+    | head => exact ⟨hlive, rfl⟩
+    | tail _ ht => exact hs gen ht
+  | dropView g rest hviews =>
+    intro gen hmem
+    have hmem' : gen ∈ a.activeViews := by
+      rw [hviews]
+      exact List.Mem.tail g hmem
+    exact hs gen hmem'
+  | mutateMap _ noViews =>
+    intro gen hmem
+    change gen ∈ a.activeViews at hmem
+    rw [noViews] at hmem
+    cases hmem
+  | freeMap _ noViews =>
+    intro gen hmem
+    change gen ∈ a.activeViews at hmem
+    rw [noViews] at hmem
+    cases hmem
+
+theorem mapViewSteps_preserves_safe {a b : MapViewState} (hs : a.Safe)
+    (hsteps : MapViewSteps a b) : b.Safe := by
+  induction hsteps with
+  | refl _ => exact hs
+  | step h1 _ ih => exact ih (mapViewStep_preserves_safe hs h1)
+
+theorem swiss_ctrl_group_lookup_and_view_sound
+    (ctrl : Nat → SwissCtrl) (cap width idx g j slot h2 : Nat) (tag : SwissCtrl)
+    (hmirror : SwissMirrorInv ctrl cap width)
+    (hwcap : width ≤ cap) (hidx : idx < cap)
+    (hg : g < cap) (hj : j < width)
+    (hcover : (g + j) % cap = slot)
+    (hstored : ctrl slot = .full h2)
+    (s0 s1 : MapViewState) (hs0 : s0.Safe) (hsteps : MapViewSteps s0 s1) :
+    SwissMirrorInv (swissCtrlSet ctrl cap width idx tag) cap width ∧
+    ctrl (g + j) = .full h2 ∧
+    (∀ pos, ctrl pos ≠ .empty → swissCtrlSet ctrl cap width idx .deleted pos ≠ .empty) ∧
+    s1.Safe := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · exact swissCtrlSet_preserves_mirror ctrl cap width idx tag hmirror hwcap hidx
+  · rw [swissCtrl_mirror_wrap ctrl cap width g j hmirror hwcap hg hj, hcover, hstored]
+  · intro pos hne
+    exact swissCtrlSet_deleted_keeps_nonempty ctrl cap width idx pos hne
+  · exact mapViewSteps_preserves_safe hs0 hsteps
+
 end RainCore

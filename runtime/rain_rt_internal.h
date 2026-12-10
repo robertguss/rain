@@ -36,6 +36,19 @@ static inline int64_t rain_monotonic_ms(void) {
     if (ts.tv_sec > INT64_MAX / 1000) return INT64_MAX;
     return rain_time_add((int64_t)ts.tv_sec * 1000, ts.tv_nsec / 1000000);
 }
+static inline uint32_t rain_fmt_i64(char out[24], int64_t n) {
+    char rev[24];
+    uint32_t len = 0u;
+    uint64_t u = n < 0 ? (0ull - (uint64_t)n) : (uint64_t)n;
+    do {
+        rev[len++] = (char)('0' + (u % 10ull));
+        u /= 10ull;
+    } while (u != 0ull);
+    uint32_t pos = 0u;
+    if (n < 0) out[pos++] = '-';
+    while (len > 0u) out[pos++] = rev[--len];
+    return pos;
+}
 #ifndef __has_feature
 #define __has_feature(x) 0
 #endif

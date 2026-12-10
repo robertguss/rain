@@ -1144,6 +1144,22 @@ static void emit_list_access_ops(FILE *o, const char *tn, const char *ct, bool d
     fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };\n");
     fprintf(o, "    %s tmp = xs->items[i]; xs->items[i] = xs->items[j]; xs->items[j] = tmp;\n", ct);
     fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
+    fprintf(o, "static inline RainRes_Unit_Int rain_list_swap_unchecked_%s("
+               "Rain_List_%s *xs, int64_t i, int64_t j) {\n", tn, tn);
+    fprintf(o, "    %s tmp = xs->items[i]; xs->items[i] = xs->items[j]; xs->items[j] = tmp;\n", ct);
+    fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
+    fprintf(o, "static inline RainRes_Unit_Int rain_list_cswap_%s("
+               "Rain_List_%s *xs, int64_t i, int64_t j, bool cond) {\n", tn, tn);
+    fprintf(o, "    if ((uint64_t)i >= xs->len || (uint64_t)j >= xs->len)\n");
+    fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };\n");
+    fprintf(o, "    %s a = xs->items[i]; %s b = xs->items[j];\n", ct, ct);
+    fprintf(o, "    xs->items[i] = cond ? b : a; xs->items[j] = cond ? a : b;\n");
+    fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
+    fprintf(o, "static inline RainRes_Unit_Int rain_list_cswap_unchecked_%s("
+               "Rain_List_%s *xs, int64_t i, int64_t j, bool cond) {\n", tn, tn);
+    fprintf(o, "    %s a = xs->items[i]; %s b = xs->items[j];\n", ct, ct);
+    fprintf(o, "    xs->items[i] = cond ? b : a; xs->items[j] = cond ? a : b;\n");
+    fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
     fprintf(o, "static inline RainRes_%s_Int rain_list_get_%s("
                "const Rain_List_%s *xs, int64_t i) {\n", tn, tn, tn);
     fprintf(o, "    if (i < 0 || (uint64_t)i >= (uint64_t)xs->len)\n");
@@ -1256,14 +1272,14 @@ static void emit_list_typedefs(FILE *o, TypeCollector *tc) {
     for (uint32_t i = 0u; i < tc->mst->map_count; i++) {
         const char *mn = tc->mst->map_mangles[i];
         fprintf(o, "typedef struct Rain_MapSlot_%s Rain_MapSlot_%s;\n", mn, mn);
-        fprintf(o, "typedef struct { Rain_MapSlot_%s *slots; uint32_t len; uint32_t cap;"
-                   " uint64_t seed; } Rain_Map_%s;\n", mn, mn);
+        fprintf(o, "typedef struct { uint8_t *ctrl; Rain_MapSlot_%s *slots; uint32_t len;"
+                   " uint32_t cap; uint32_t growth_left; uint64_t seed; } Rain_Map_%s;\n", mn, mn);
     }
     for (uint32_t i = 0u; i < tc->mst->set_count; i++) {
         const char *kn = tc->mst->set_mangles[i];
         fprintf(o, "typedef struct Rain_SetSlot_%s Rain_SetSlot_%s;\n", kn, kn);
-        fprintf(o, "typedef struct { Rain_SetSlot_%s *slots; uint32_t len; uint32_t cap;"
-                   " uint64_t seed; } Rain_Set_%s;\n", kn, kn);
+        fprintf(o, "typedef struct { uint8_t *ctrl; Rain_SetSlot_%s *slots; uint32_t len;"
+                   " uint32_t cap; uint32_t growth_left; uint64_t seed; } Rain_Set_%s;\n", kn, kn);
     }
 }
 

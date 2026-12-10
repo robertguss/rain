@@ -203,22 +203,31 @@ def verify_cert_file(cert_path: pathlib.Path) -> Tuple[bool, Dict[str, int], str
         except (KeyError, ValueError) as exc:
             return False, counts, f"cert #{idx} malformed: {exc}"
 
-    lean_lines = [
-        "import RainCore",
-        "",
-        "def certs : List (Nat × RainCore.WuffsCert) := [",
-        ",\n".join(terms),
-        "]",
-        "",
+    chunk_size = 256
+    chunks = [terms[i : i + chunk_size] for i in range(0, len(terms), chunk_size)]
+    lean_lines = ["import RainCore", ""]
+    for ci, ch in enumerate(chunks):
+        lean_lines.append(f"def certs_{ci} : List (Nat × RainCore.WuffsCert) := [")
+        lean_lines.append(",\n".join(ch))
+        lean_lines.append("]")
+        lean_lines.append("")
+    if chunks:
+        batch_expr = "[" + ", ".join(f"certs_{ci}" for ci in range(len(chunks))) + "]"
+    else:
+        batch_expr = "([] : List (List (Nat × RainCore.WuffsCert)))"
+    lean_lines += [
         "def main : IO UInt32 := do",
         "  let mut failed : Nat := 0",
-        "  for (idx, cert) in certs do",
-        "    if !(RainCore.WuffsCert.check cert) then",
-        '      IO.eprintln s!"FAIL cert #{idx}"',
-        "      failed := failed + 1",
+        "  let mut total : Nat := 0",
+        f"  for batch in {batch_expr} do",
+        "    for (idx, cert) in batch do",
+        "      total := total + 1",
+        "      if !(RainCore.WuffsCert.check cert) then",
+        '        IO.eprintln s!"FAIL cert #{idx}"',
+        "        failed := failed + 1",
         "  if failed > 0 then",
         "    return 1",
-        '  IO.println s!"VERIFIED {certs.length}"',
+        '  IO.println s!"VERIFIED {total}"',
         "  return 0",
         "",
     ]

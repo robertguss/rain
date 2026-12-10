@@ -59,8 +59,8 @@ def main() -> int:
         assert "Where Rust Wins Decisively Today" in cmp_html
 
         home_html = (tmp / "index.html").read_text()
-        assert "37 locked Lean theorems" in home_html
-        assert "187 locked defs" in home_html
+        assert "38 locked Lean theorems" in home_html
+        assert "194 locked defs" in home_html
 
         bad_cmd = [sys.executable, "-B", str(REPO_ROOT / "tools" / "rain_docs.py"),
                    "--out", str(REPO_ROOT / "bad_out")]

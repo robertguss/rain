@@ -21,6 +21,9 @@
 #if !defined(__x86_64__) && !defined(__aarch64__)
 #include <fenv.h>
 #endif
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 typedef struct { pthread_mutex_t mu; _Atomic uint64_t version; uint64_t cid; } Rain_CownHeader;
 typedef struct Rain_ScopeTask Rain_ScopeTask;
@@ -450,9 +453,9 @@ static inline int64_t rain_shl(int64_t a, int64_t b) {
 }
 static inline int64_t rain_shr(int64_t a, int64_t b) {
     if (b < 0 || b >= 64) return a < 0 ? -1 : 0;
-    uint64_t u = (uint64_t)a >> (uint32_t)b;
-    if (a < 0 && b > 0) u |= (~0ULL << (64u - (uint32_t)b));
-    return (int64_t)u;
+    return (a < 0)
+        ? (int64_t)(~((~(uint64_t)a) >> (uint32_t)b))
+        : (int64_t)((uint64_t)a >> (uint32_t)b);
 }
 static inline uint8_t rain_byte_trap(int64_t v) {
     if (v < 0 || v > 255) rain_trap(92LL); return (uint8_t)v;
@@ -594,7 +597,8 @@ static inline bool rain_bytes_from_raw(const uint8_t *s, uint32_t n, Rain_Bytes 
     out->u.heap.len = n; return true;
 }
 static inline bool rain_clone_try_Bytes(const Rain_Bytes *s, Rain_Bytes *o) {
-    return rain_bytes_from_raw(rain_bytes_ptr(s), rain_bytes_raw_len(s), o);
+    if (s->tag != RAIN_BYTES_HEAP_TAG) { *o = *s; return true; }
+    return rain_bytes_from_raw(s->u.heap.ptr, s->u.heap.len, o);
 }
 static inline Rain_Bytes rain_bytes_lit(const char *s, uint32_t n) {
     Rain_Bytes b; memset(&b, 0, sizeof(b));
@@ -679,12 +683,53 @@ static inline int64_t rain_hash_raw_bytes(const uint8_t *p, uint32_t n) {
     }
     return (int64_t)rain_mix_u64(h ^ (uint64_t)n);
 }
+static inline uint64_t rain_mum64(uint64_t a, uint64_t b) {
+    __uint128_t r = (__uint128_t)a * (__uint128_t)b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64u);
+}
+static inline uint64_t rain_rd_u64_unaligned(const uint8_t *p) {
+    uint64_t v = 0ull;
+    memcpy(&v, p, 8u);
+    return v;
+}
+static inline uint32_t rain_rd_u32_unaligned(const uint8_t *p) {
+    uint32_t v = 0u;
+    memcpy(&v, p, 4u);
+    return v;
+}
 static inline uint64_t rain_hash_bytes_keyed(const uint8_t *p, uint32_t n, uint64_t seed) {
-    uint64_t h = 14695981039346656037ull ^ seed;
-    for (uint32_t i = 0u; i < n; i++) {
-        h ^= (uint64_t)p[i]; h *= 1099511628211ull;
+    const uint64_t k0 = 0xa0761d6478bd642full;
+    const uint64_t k1 = 0xe7037ed1a0b428dbull;
+    const uint64_t k2 = 0x8ebc6af09c88c6e3ull;
+    uint64_t s = seed ^ rain_mum64(seed ^ k0, k1);
+    uint64_t a = 0ull, b = 0ull;
+    if (n <= 16u) {
+        if (n >= 4u) {
+            uint32_t mid = (n >> 3u) << 2u;
+            a = ((uint64_t)rain_rd_u32_unaligned(p) << 32u) |
+                (uint64_t)rain_rd_u32_unaligned(p + mid);
+            b = ((uint64_t)rain_rd_u32_unaligned(p + n - 4u) << 32u) |
+                (uint64_t)rain_rd_u32_unaligned(p + n - 4u - mid);
+        } else if (n > 0u) {
+            a = ((uint64_t)p[0] << 16u) | ((uint64_t)p[n >> 1u] << 8u) | (uint64_t)p[n - 1u];
+        }
+    } else {
+        uint32_t rem = n;
+        const uint8_t *q = p;
+        while (rem > 16u) {
+            s = rain_mum64(rain_rd_u64_unaligned(q) ^ k1,
+                           rain_rd_u64_unaligned(q + 8u) ^ s);
+            q += 16u;
+            rem -= 16u;
+        }
+        a = rain_rd_u64_unaligned(p + n - 16u);
+        b = rain_rd_u64_unaligned(p + n - 8u);
     }
-    return rain_mix_u64(h ^ ((uint64_t)n * 0x9e3779b97f4a7c15ull) ^ seed);
+    return rain_mum64(k1 ^ (uint64_t)n, rain_mum64(a ^ k1, b ^ s ^ k2));
+}
+static inline bool rain_bytes_eq_slice(const Rain_Bytes *a, Rain_Slice b) {
+    uint32_t al = rain_bytes_raw_len(a);
+    return al == b.len && (al == 0u || memcmp(rain_bytes_ptr(a), b.ptr, al) == 0);
 }
 static inline int64_t rain_cmp_raw_bytes(const uint8_t *a, uint32_t an, const uint8_t *b,
     uint32_t bn) {
@@ -728,10 +773,74 @@ static inline int64_t rain___trait_Ord_Float64_cmp(const double *a, const double
     return ka < kb ? -1LL : (ka > kb ? 1LL : 0LL);
 }
 
+enum { RAIN_CTRL_EMPTY = 0x80u, RAIN_CTRL_DELETED = 0xFEu };
+#ifdef __SSE2__
+enum { RAIN_SWISS_WIDTH = 16u };
+typedef uint32_t Rain_CtrlMask;
+static inline Rain_CtrlMask rain_ctrl_match(const uint8_t *ctrl, uint8_t tag) {
+    __m128i g = _mm_loadu_si128((const __m128i *)ctrl);
+    return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, _mm_set1_epi8((char)tag)));
+}
+static inline Rain_CtrlMask rain_ctrl_match_avail(const uint8_t *ctrl) {
+    __m128i g = _mm_loadu_si128((const __m128i *)ctrl);
+    return (uint32_t)_mm_movemask_epi8(g);
+}
+static inline uint32_t rain_ctrl_next(Rain_CtrlMask *m) {
+    uint32_t i = (uint32_t)__builtin_ctz(*m);
+    *m &= (*m - 1u);
+    return i;
+}
+#else
+enum { RAIN_SWISS_WIDTH = 8u };
+typedef uint64_t Rain_CtrlMask;
+static inline Rain_CtrlMask rain_ctrl_match(const uint8_t *ctrl, uint8_t tag) {
+    uint64_t w = 0ull;
+    memcpy(&w, ctrl, 8u);
+    uint64_t x = w ^ (0x0101010101010101ull * (uint64_t)tag);
+    uint64_t nz = ((x & 0x7f7f7f7f7f7f7f7full) + 0x7f7f7f7f7f7f7f7full) | x;
+    return ~nz & 0x8080808080808080ull;
+}
+static inline Rain_CtrlMask rain_ctrl_match_avail(const uint8_t *ctrl) {
+    uint64_t w = 0ull;
+    memcpy(&w, ctrl, 8u);
+    return w & 0x8080808080808080ull;
+}
+static inline uint32_t rain_ctrl_next(Rain_CtrlMask *m) {
+    uint32_t i = (uint32_t)(__builtin_ctzll(*m) >> 3u);
+    *m &= (*m - 1ull);
+    return i;
+}
+#endif
+static inline Rain_CtrlMask rain_ctrl_match_empty(const uint8_t *ctrl) {
+    return rain_ctrl_match(ctrl, (uint8_t)RAIN_CTRL_EMPTY);
+}
+static inline uint8_t rain_ctrl_h2(uint64_t h) {
+    return (uint8_t)(h >> 57u);
+}
+static inline uint32_t rain_swiss_max_load(uint32_t cap) {
+    return cap - (cap >> 3u);
+}
+static inline size_t rain_swiss_slots_off(uint32_t cap) {
+    return ((size_t)cap + (size_t)RAIN_SWISS_WIDTH + 15u) & ~(size_t)15u;
+}
+static inline void rain_ctrl_set(uint8_t *ctrl, uint32_t mask, uint32_t idx, uint8_t tag) {
+    ctrl[idx] = tag;
+    if (idx < (uint32_t)RAIN_SWISS_WIDTH) ctrl[idx + mask + 1u] = tag;
+}
+static inline uint32_t rain_swiss_find_empty(const uint8_t *ctrl, uint32_t cap, uint64_t h) {
+    uint32_t mask = cap - 1u;
+    uint32_t g = (uint32_t)(h & (uint64_t)mask);
+    for (uint32_t step = 0u; step < cap; step += (uint32_t)RAIN_SWISS_WIDTH) {
+        Rain_CtrlMask em = rain_ctrl_match_empty(ctrl + g);
+        if (em != 0u) return (g + rain_ctrl_next(&em)) & mask;
+        g = (g + step + (uint32_t)RAIN_SWISS_WIDTH) & mask;
+    }
+    return 0u;
+}
 static inline uint32_t rain_map_round_cap(int64_t cap) {
     if (cap < 0 || cap > 1048576) return 0u;
-    uint32_t want = cap <= 4 ? 8u : (uint32_t)cap;
-    uint32_t c = 8u;
+    uint32_t want = cap <= (int64_t)RAIN_SWISS_WIDTH ? (uint32_t)RAIN_SWISS_WIDTH : (uint32_t)cap;
+    uint32_t c = (uint32_t)RAIN_SWISS_WIDTH;
     while (c < want && c < 2097152u) c <<= 1u;
     if ((uint64_t)want * 8ull > (uint64_t)c * 7ull && c < 2097152u) c <<= 1u;
     return c;
@@ -861,6 +970,29 @@ static inline RainRes_Unit_Int rain_list_swap_Bytes(Rain_List_Bytes *xs, int64_t
     if ((uint64_t)i >= xs->len || (uint64_t)j >= xs->len)
         return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
     Rain_Bytes tmp = xs->items[i]; xs->items[i] = xs->items[j]; xs->items[j] = tmp;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+static inline RainRes_Unit_Int rain_list_swap_unchecked_Bytes(
+    Rain_List_Bytes *xs, int64_t i, int64_t j) {
+    Rain_Bytes tmp = xs->items[i]; xs->items[i] = xs->items[j]; xs->items[j] = tmp;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+static inline RainRes_Unit_Int rain_list_cswap_Bytes(
+    Rain_List_Bytes *xs, int64_t i, int64_t j, bool cond) {
+    if ((uint64_t)i >= xs->len || (uint64_t)j >= xs->len)
+        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
+    Rain_Bytes a = xs->items[i];
+    Rain_Bytes b = xs->items[j];
+    xs->items[i] = cond ? b : a;
+    xs->items[j] = cond ? a : b;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+static inline RainRes_Unit_Int rain_list_cswap_unchecked_Bytes(
+    Rain_List_Bytes *xs, int64_t i, int64_t j, bool cond) {
+    Rain_Bytes a = xs->items[i];
+    Rain_Bytes b = xs->items[j];
+    xs->items[i] = cond ? b : a;
+    xs->items[j] = cond ? a : b;
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
 }
 static inline RainRes_Bytes_Int rain_list_get_Bytes(const Rain_List_Bytes *xs, int64_t i) {

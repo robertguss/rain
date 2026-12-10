@@ -36,7 +36,8 @@
     "RainCore.signal_self_pipe_wake_sound": "\u2200 (capacity : Nat), capacity > 0 \u2192 \u2200 (s : RainCore.SignalPipeState), RainCore.SignalPipeReachable capacity s \u2192 s.wakeAccounted \u2227 (s.pending.any = true \u2192 s.writers = 0 \u2192 s.readers = 0 \u2192 0 < s.bytes)",
     "RainCore.wuffs_cert_arith_sound": "\u2200 (op : RainCore.WuffsOp) (aLo aHi bLo bHi a b : Int) (env : Nat \u2192 Int) (lhsVar rhsVar : Nat) (edges : List RainCore.LufEdge), (RainCore.WuffsCert.arithSafe op aLo aHi bLo bHi lhsVar rhsVar edges).check = true \u2192 RainCore.arithPremise op aLo aHi bLo bHi a b env lhsVar rhsVar edges \u2192 RainCore.fitsI64 (RainCore.arithResult op a b)",
     "RainCore.wuffs_cert_width_and_index_sound": "\u2200 (vLo vHi wLo wHi v iLo iHi lenLo idx len : Int) (mode : RainCore.IndexWitnessMode) (env : Nat \u2192 Int) (idxVar anchorVar : Nat) (exprOff relOff transGap : Int) (edges : List RainCore.LufEdge), ((RainCore.WuffsCert.widthFits vLo vHi wLo wHi).check = true \u2192 vLo \u2264 v \u2192 v \u2264 vHi \u2192 wLo \u2264 v \u2227 v \u2264 wHi) \u2227 ((RainCore.WuffsCert.indexBounds iLo iHi lenLo mode idxVar anchorVar exprOff relOff transGap edges).check = true \u2192 RainCore.indexPremise iLo iHi lenLo idx len mode env idxVar anchorVar exprOff relOff transGap edges \u2192 0 \u2264 idx \u2227 idx < len)",
-    "RainCore.wuffs_cert_subslice_luf_sound": "\u2200 (sLo sHi eLo eHi lenLo needLen s e len : Int) (ordMode : RainCore.SubsliceOrdMode) (hiMode : RainCore.SubsliceHiMode) (env : Nat \u2192 Int) (sVar eVar ordAnchorVar hiAnchorVar : Nat) (sOff eOff ordRelOff hiRelOff : Int) (ordEdges hiEdges : List RainCore.LufEdge), (RainCore.WuffsCert.subsliceBounds sLo sHi eLo eHi lenLo needLen ordMode hiMode sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff ordEdges hiEdges).check = true \u2192 RainCore.subslicePremise sLo sHi eLo eHi lenLo s e len ordMode hiMode env sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff ordEdges hiEdges \u2192 0 \u2264 s \u2227 s \u2264 e \u2227 e \u2264 len \u2227 needLen \u2264 e - s"
+    "RainCore.wuffs_cert_subslice_luf_sound": "\u2200 (sLo sHi eLo eHi lenLo needLen s e len : Int) (ordMode : RainCore.SubsliceOrdMode) (hiMode : RainCore.SubsliceHiMode) (env : Nat \u2192 Int) (sVar eVar ordAnchorVar hiAnchorVar : Nat) (sOff eOff ordRelOff hiRelOff : Int) (ordEdges hiEdges : List RainCore.LufEdge), (RainCore.WuffsCert.subsliceBounds sLo sHi eLo eHi lenLo needLen ordMode hiMode sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff ordEdges hiEdges).check = true \u2192 RainCore.subslicePremise sLo sHi eLo eHi lenLo s e len ordMode hiMode env sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff ordEdges hiEdges \u2192 0 \u2264 s \u2227 s \u2264 e \u2227 e \u2264 len \u2227 needLen \u2264 e - s",
+    "RainCore.swiss_ctrl_group_lookup_and_view_sound": "\u2200 (ctrl : Nat \u2192 RainCore.SwissCtrl) (cap width idx g j slot h2 : Nat) (tag : RainCore.SwissCtrl), RainCore.SwissMirrorInv ctrl cap width \u2192 width \u2264 cap \u2192 idx < cap \u2192 g < cap \u2192 j < width \u2192 (g + j) % cap = slot \u2192 ctrl slot = RainCore.SwissCtrl.full h2 \u2192 \u2200 (s0 s1 : RainCore.MapViewState), s0.Safe \u2192 RainCore.MapViewSteps s0 s1 \u2192 RainCore.SwissMirrorInv (RainCore.swissCtrlSet ctrl cap width idx tag) cap width \u2227 ctrl (g + j) = RainCore.SwissCtrl.full h2 \u2227 (\u2200 (pos : Nat), ctrl pos \u2260 RainCore.SwissCtrl.empty \u2192 RainCore.swissCtrlSet ctrl cap width idx RainCore.SwissCtrl.deleted pos \u2260 RainCore.SwissCtrl.empty) \u2227 s1.Safe"
   },
   "definitions": {
     "abbrev:Loc": "e2e7dc5a1fe7c0e1c13ef8cdedff438f607069f72af6a6c75bd8f8a836a5bebb",
@@ -225,6 +226,13 @@
     "def:indexPremise": "5c7a484d97245b9417d2ffaafc64d21dee20ee43db596435bee2dc7168cb9d6b",
     "def:subsliceOrdPremise": "bb5ad807ca0958d72036b875e84ad8ef0204181efd0e407ace9e6f0238346382",
     "def:subsliceHiPremise": "4196c95707449c91495617e105fcb9708b728028a5b4c5e6222a7ea85ba71d14",
-    "def:subslicePremise": "ac5a834e22ab813dfebfb234503876c83848d17daae85b17aa5df8fa2145e15b"
+    "def:subslicePremise": "ac5a834e22ab813dfebfb234503876c83848d17daae85b17aa5df8fa2145e15b",
+    "inductive:SwissCtrl": "4896fb780997896f9df05757094fa728916ce741fd8d93eb231b918dc0849e77",
+    "def:SwissMirrorInv": "35eea4362b9083ad421aadfc996b1a10a792e4bdbc4d05434adeb526afdc1b68",
+    "def:swissCtrlSet": "58ddac94eab0fc7782f8a91e5d8c831a8c06bc6a73bd78f52f2fba05e587fae5",
+    "structure:MapViewState": "3fadab303ab84e4948546acdb403369ce2906162b0a0efcce15b71c033e97ee0",
+    "def:MapViewState.Safe": "ff860db98a8dcf23e6ca426d458aa627f78344fb59c9852fb24ffd998859c65f",
+    "inductive:MapViewStep": "1c337b608c4263ffbbc8efe35bc496abccc406fa308be9dfc2d80d55ba589db1",
+    "inductive:MapViewSteps": "fe04c60e01bc510ff0d8bc0187c8976641dc631b6f1ab0afce516efe30b30338"
   }
 }

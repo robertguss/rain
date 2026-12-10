@@ -1102,7 +1102,7 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
             strcmp(c, "map_clear") == 0 || strcmp(c, "set_add") == 0 ||
             strcmp(c, "set_remove") == 0 || strcmp(c, "set_clear") == 0 ||
             strcmp(c, "list_push") == 0 || strcmp(c, "list_set") == 0 ||
-            strcmp(c, "list_swap") == 0 ||
+            strcmp(c, "list_swap") == 0 || strcmp(c, "list_cswap") == 0 ||
             strcmp(c, "list_pop") == 0 || strcmp(c, "list_clear") == 0 ||
             strcmp(c, "buf_clear") == 0 || strcmp(c, "buf_push_byte") == 0 ||
             strcmp(c, "buf_append_bytes") == 0 || strcmp(c, "buf_append_slice") == 0 ||
@@ -3025,8 +3025,10 @@ static bool is_sync_builtin_name(const char *c) {
 static bool is_map_set_keyed_op(const char *c) {
     return strcmp(c, "map_put") == 0 || strcmp(c, "map_get") == 0 ||
            strcmp(c, "map_has") == 0 || strcmp(c, "map_remove") == 0 ||
+           strcmp(c, "map_has_slice") == 0 || strcmp(c, "map_get_slice") == 0 ||
+           strcmp(c, "map_get_view") == 0 ||
            strcmp(c, "set_add") == 0 || strcmp(c, "set_has") == 0 ||
-           strcmp(c, "set_remove") == 0;
+           strcmp(c, "set_has_slice") == 0 || strcmp(c, "set_remove") == 0;
 }
 
 static bool call_expr_has_flag(const Program *prog, const Expr *e, bool scope_only) {

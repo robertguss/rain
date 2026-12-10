@@ -181,10 +181,11 @@ RainRes_Unit_Int rain_buf_append_slice(Rain_ByteBuf *b, Rain_Slice s) {
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
 }
 RainRes_Unit_Int rain_buf_append_int(Rain_ByteBuf *b, int64_t n) {
-    char tmp[32]; int k = snprintf(tmp, sizeof(tmp), "%lld", (long long)n);
-    if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))
+    char tmp[24];
+    uint32_t k = rain_fmt_i64(tmp, n);
+    if (!rain_buf_grow(b, k))
         return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
-    memcpy(b->data + b->len, tmp, (size_t)k); b->len += (uint32_t)k;
+    memcpy(b->data + b->len, tmp, (size_t)k); b->len += k;
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
 }
 RainRes_Slice_Int rain_buf_slice(const Rain_ByteBuf *b, int64_t s, int64_t n) {
