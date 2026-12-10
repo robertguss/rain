@@ -267,8 +267,10 @@ static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
         return check_list_basic(ck, e, env, ret_ty, effs);
     }
     bool mut_list = strcmp(c, "list_get") != 0;
-    bool swap = strcmp(c, "list_swap") == 0;
+    bool cswap = strcmp(c, "list_cswap") == 0;
+    bool swap = strcmp(c, "list_swap") == 0 || cswap;
     uint32_t want_args = (strcmp(c, "list_pop") == 0) ? 1u
+                       : cswap ? 4u
                        : (swap || strcmp(c, "list_set") == 0) ? 3u : 2u;
     if (e->u.call.arg_count != want_args) {
         diag_add(ck->dl, "R309", e->line, e->col, "wrong argument count for list op",
@@ -307,6 +309,13 @@ static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
     if (!type_eq(vt, swap ? &TY_INT : et)) {
         diag_add(ck->dl, "R303", e->line, e->col, "list argument type mismatch",
                  swap ? "pass an Int index" : "match the element type");
+    }
+    if (cswap) {
+        TypeRef *bt = check_expr(ck, e->u.call.args[3].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_eq(bt, &TY_BOOL)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "list_cswap condition must be Bool",
+                     "pass a Bool condition");
+        }
     }
     return &TY_RES_UNIT;
 }
@@ -997,7 +1006,8 @@ bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     if (strcmp(c, "list_new") == 0 || strcmp(c, "list_free") == 0 || strcmp(c, "list_len") == 0 ||
         strcmp(c, "list_cap") == 0 || strcmp(c, "list_clear") == 0 ||
         strcmp(c, "list_push") == 0 || strcmp(c, "list_get") == 0 || strcmp(c, "list_set") == 0 ||
-        strcmp(c, "list_pop") == 0 || strcmp(c, "list_swap") == 0) {
+        strcmp(c, "list_pop") == 0 || strcmp(c, "list_swap") == 0 ||
+        strcmp(c, "list_cswap") == 0) {
         *out_type = check_list_ops(ck, e, env, ret_ty, effs);
         return true;
     }

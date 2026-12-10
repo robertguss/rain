@@ -30,342 +30,753 @@ pub fn is_sorted_by[T](xs: read List(T), cmp: fn(read T, read T) -> Int) -> Bool
     return true
 }
 
+pub fn sort_list_range[T: Ord](xs: inout List(T), lo0: Int, hi0: Int, depth0: Int) -> Unit {
+    var lo = lo0
+    var hi = hi0
+    var depth = depth0
+    let init_n = list_len(read xs)
+    if lo == 0 and hi == init_n and init_n >= 2 {
+        var asc = true
+        var ci = 1
+        while ci < init_n {
+            let prev = ci - 1
+            if prev >= 0 and prev < init_n and ci < init_n {
+                if Ord.cmp(read xs[prev], read xs[ci]) > 0 {
+                    asc = false
+                    break
+                }
+            }
+            ci = ci + 1
+        }
+        if asc {
+            return ()
+        }
+        if ci == 1 {
+            var desc = true
+            var di = 1
+            while di < init_n {
+                let prev = di - 1
+                if prev >= 0 and prev < init_n and di < init_n {
+                    if Ord.cmp(read xs[prev], read xs[di]) < 0 {
+                        desc = false
+                        break
+                    }
+                }
+                di = di + 1
+            }
+            if desc {
+                var rl = 0
+                var rr = init_n -% 1
+                while rl < rr {
+                    _ = list_swap(inout xs, rl, rr)
+                    rl = rl +% 1
+                    rr = rr -% 1
+                }
+                return ()
+            }
+        }
+    }
+    while hi -% lo > 8 {
+        if depth <= 0 {
+            let hlen = list_len(read xs)
+            let count = hi -% lo
+            var start = (count -% 2) >> 1
+            while start >= 0 {
+                var root = start
+                while true {
+                    let left = (root *% 2) +% 1
+                    if left >= count {
+                        break
+                    }
+                    var best = left
+                    let right = left +% 1
+                    let li = lo +% left
+                    let ri = lo +% right
+                    if right < count and li >= 0 and li < hlen and ri >= 0 and ri < hlen {
+                        if Ord.cmp(read xs[ri], read xs[li]) > 0 {
+                            best = right
+                        }
+                    }
+                    let rti = lo +% root
+                    let bi = lo +% best
+                    if rti >= 0 and rti < hlen and bi >= 0 and bi < hlen {
+                        if Ord.cmp(read xs[rti], read xs[bi]) < 0 {
+                            _ = list_swap(inout xs, rti, bi)
+                            root = best
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                if start == 0 {
+                    break
+                }
+                start = start -% 1
+            }
+            var hend = count -% 1
+            while hend > 0 {
+                let hi_i = lo +% hend
+                if lo >= 0 and lo < hlen and hi_i >= 0 and hi_i < hlen {
+                    _ = list_swap(inout xs, lo, hi_i)
+                }
+                var root = 0
+                while true {
+                    let left = (root *% 2) +% 1
+                    if left >= hend {
+                        break
+                    }
+                    var best = left
+                    let right = left +% 1
+                    let li = lo +% left
+                    let ri = lo +% right
+                    if right < hend and li >= 0 and li < hlen and ri >= 0 and ri < hlen {
+                        if Ord.cmp(read xs[ri], read xs[li]) > 0 {
+                            best = right
+                        }
+                    }
+                    let rti = lo +% root
+                    let bi = lo +% best
+                    if rti >= 0 and rti < hlen and bi >= 0 and bi < hlen {
+                        if Ord.cmp(read xs[rti], read xs[bi]) < 0 {
+                            _ = list_swap(inout xs, rti, bi)
+                            root = best
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                hend = hend -% 1
+            }
+            return ()
+        }
+        let cur_len = list_len(read xs)
+        let len = hi -% lo
+        let last = hi -% 1
+        let mid = lo +% (len >> 1)
+        var pp = mid
+        var right_lo = mid +% 1
+        if lo >= 0 and hi <= cur_len and lo < hi and mid >= 0 and mid < cur_len and last >= 0 and last < cur_len {
+            if len >= 128 {
+                let step = len >> 3
+                let a1 = lo +% step
+                let a2 = a1 +% step
+                let b0 = mid -% step
+                let b2 = mid +% step
+                let c1 = last -% step
+                let c0 = c1 -% step
+                if a1 >= 0 and a1 < cur_len and a2 >= 0 and a2 < cur_len and b0 >= 0 and b0 < cur_len and b2 >= 0 and b2 < cur_len and c0 >= 0 and c0 < cur_len and c1 >= 0 and c1 < cur_len {
+                    let w0 = Ord.cmp(read xs[a1], read xs[lo]) < 0
+                    _ = list_cswap(inout xs, lo, a1, w0)
+                    let w1 = Ord.cmp(read xs[a2], read xs[lo]) < 0
+                    _ = list_cswap(inout xs, lo, a2, w1)
+                    let w2 = Ord.cmp(read xs[a2], read xs[a1]) < 0
+                    _ = list_cswap(inout xs, a1, a2, w2)
+                    let w3 = Ord.cmp(read xs[mid], read xs[b0]) < 0
+                    _ = list_cswap(inout xs, b0, mid, w3)
+                    let w4 = Ord.cmp(read xs[b2], read xs[b0]) < 0
+                    _ = list_cswap(inout xs, b0, b2, w4)
+                    let w5 = Ord.cmp(read xs[b2], read xs[mid]) < 0
+                    _ = list_cswap(inout xs, mid, b2, w5)
+                    let w6 = Ord.cmp(read xs[c1], read xs[c0]) < 0
+                    _ = list_cswap(inout xs, c0, c1, w6)
+                    let w7 = Ord.cmp(read xs[last], read xs[c0]) < 0
+                    _ = list_cswap(inout xs, c0, last, w7)
+                    let w8 = Ord.cmp(read xs[last], read xs[c1]) < 0
+                    _ = list_cswap(inout xs, c1, last, w8)
+                    let w9 = Ord.cmp(read xs[mid], read xs[a1]) < 0
+                    _ = list_cswap(inout xs, a1, mid, w9)
+                    let w10 = Ord.cmp(read xs[c1], read xs[a1]) < 0
+                    _ = list_cswap(inout xs, a1, c1, w10)
+                    let w11 = Ord.cmp(read xs[c1], read xs[mid]) < 0
+                    _ = list_cswap(inout xs, mid, c1, w11)
+                }
+            } else {
+                let w0 = Ord.cmp(read xs[mid], read xs[lo]) < 0
+                _ = list_cswap(inout xs, lo, mid, w0)
+                let w1 = Ord.cmp(read xs[last], read xs[lo]) < 0
+                _ = list_cswap(inout xs, lo, last, w1)
+                let w2 = Ord.cmp(read xs[last], read xs[mid]) < 0
+                _ = list_cswap(inout xs, mid, last, w2)
+            }
+            let end_idx = cur_len - 1
+            _ = list_swap(inout xs, mid, last)
+            _ = list_swap(inout xs, last, end_idx)
+            match list_pop(inout xs) {
+                ok(piv) => {
+                    let pop_n = list_len(read xs)
+                    var p = lo
+                    if lo >= 0 and last <= pop_n {
+                        for i in lo .. last {
+                            let lt = Ord.cmp(read xs[i], read piv) < 0
+                            _ = list_swap(inout xs, p, i)
+                            if lt {
+                                p = p + 1
+                            }
+                        }
+                    }
+                    _ = list_push(inout xs, take piv)
+                    _ = list_swap(inout xs, last, end_idx)
+                    _ = list_swap(inout xs, p, last)
+                    pp = p
+                    right_lo = p +% 1
+                    let post_n = list_len(read xs)
+                    if pp == lo and lo >= 0 and lo < post_n and right_lo >= 0 and hi <= post_n {
+                        for i in right_lo .. hi {
+                            if Ord.cmp(read xs[i], read xs[lo]) == 0 {
+                                _ = list_swap(inout xs, i, right_lo)
+                                right_lo = right_lo +% 1
+                            }
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+        let left_len = pp -% lo
+        let right_len = hi -% right_lo
+        let nd = depth -% 1
+        if left_len < right_len {
+            if left_len > 1 {
+                Sort.sort_list_range(inout xs, lo, pp, nd)
+            }
+            lo = right_lo
+            depth = nd
+        } else {
+            if right_len > 1 {
+                Sort.sort_list_range(inout xs, right_lo, hi, nd)
+            }
+            hi = pp
+            depth = nd
+        }
+    }
+    let leaf_len = list_len(read xs)
+    let d = hi -% lo
+    if d >= 2 and lo >= 0 and hi <= leaf_len {
+        if d == 2 and lo <= leaf_len - 2 {
+            let c0 = Ord.cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c0)
+        } else if d == 3 and lo <= leaf_len - 3 {
+            let c0 = Ord.cmp(read xs[lo + 2], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 2, c0)
+            let c1 = Ord.cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c1)
+            let c2 = Ord.cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c2)
+        } else if d == 4 and lo <= leaf_len - 4 {
+            let c0 = Ord.cmp(read xs[lo + 2], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 2, c0)
+            let c1 = Ord.cmp(read xs[lo + 3], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 3, c1)
+            let c2 = Ord.cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c2)
+            let c3 = Ord.cmp(read xs[lo + 3], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 3, c3)
+            let c4 = Ord.cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c4)
+        } else if d == 5 and lo <= leaf_len - 5 {
+            let c0 = Ord.cmp(read xs[lo + 3], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 3, c0)
+            let c1 = Ord.cmp(read xs[lo + 4], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 4, c1)
+            let c2 = Ord.cmp(read xs[lo + 2], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 2, c2)
+            let c3 = Ord.cmp(read xs[lo + 3], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 3, c3)
+            let c4 = Ord.cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c4)
+            let c5 = Ord.cmp(read xs[lo + 4], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 4, c5)
+            let c6 = Ord.cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c6)
+            let c7 = Ord.cmp(read xs[lo + 4], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 4, c7)
+            let c8 = Ord.cmp(read xs[lo + 3], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 3, c8)
+        } else if d == 6 and lo <= leaf_len - 6 {
+            let c0 = Ord.cmp(read xs[lo + 5], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 5, c0)
+            let c1 = Ord.cmp(read xs[lo + 3], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 3, c1)
+            let c2 = Ord.cmp(read xs[lo + 4], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 4, c2)
+            let c3 = Ord.cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c3)
+            let c4 = Ord.cmp(read xs[lo + 4], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 4, c4)
+            let c5 = Ord.cmp(read xs[lo + 3], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 3, c5)
+            let c6 = Ord.cmp(read xs[lo + 5], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 5, c6)
+            let c7 = Ord.cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c7)
+            let c8 = Ord.cmp(read xs[lo + 3], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 3, c8)
+            let c9 = Ord.cmp(read xs[lo + 5], read xs[lo + 4]) < 0
+            _ = list_cswap(inout xs, lo + 4, lo + 5, c9)
+            let c10 = Ord.cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c10)
+            let c11 = Ord.cmp(read xs[lo + 4], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 4, c11)
+        } else if d == 7 and lo <= leaf_len - 7 {
+            let c0 = Ord.cmp(read xs[lo + 6], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 6, c0)
+            let c1 = Ord.cmp(read xs[lo + 3], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 3, c1)
+            let c2 = Ord.cmp(read xs[lo + 5], read xs[lo + 4]) < 0
+            _ = list_cswap(inout xs, lo + 4, lo + 5, c2)
+            let c3 = Ord.cmp(read xs[lo + 2], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 2, c3)
+            let c4 = Ord.cmp(read xs[lo + 4], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 4, c4)
+            let c5 = Ord.cmp(read xs[lo + 6], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 6, c5)
+            let c6 = Ord.cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c6)
+            let c7 = Ord.cmp(read xs[lo + 5], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 5, c7)
+            let c8 = Ord.cmp(read xs[lo + 4], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 4, c8)
+            let c9 = Ord.cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c9)
+            let c10 = Ord.cmp(read xs[lo + 6], read xs[lo + 4]) < 0
+            _ = list_cswap(inout xs, lo + 4, lo + 6, c10)
+            let c11 = Ord.cmp(read xs[lo + 3], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 3, c11)
+            let c12 = Ord.cmp(read xs[lo + 5], read xs[lo + 4]) < 0
+            _ = list_cswap(inout xs, lo + 4, lo + 5, c12)
+            let c13 = Ord.cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c13)
+            let c14 = Ord.cmp(read xs[lo + 4], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 4, c14)
+            let c15 = Ord.cmp(read xs[lo + 6], read xs[lo + 5]) < 0
+            _ = list_cswap(inout xs, lo + 5, lo + 6, c15)
+        } else if d == 8 and lo <= leaf_len - 8 {
+            let c0 = Ord.cmp(read xs[lo + 2], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 2, c0)
+            let c1 = Ord.cmp(read xs[lo + 3], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 3, c1)
+            let c2 = Ord.cmp(read xs[lo + 6], read xs[lo + 4]) < 0
+            _ = list_cswap(inout xs, lo + 4, lo + 6, c2)
+            let c3 = Ord.cmp(read xs[lo + 7], read xs[lo + 5]) < 0
+            _ = list_cswap(inout xs, lo + 5, lo + 7, c3)
+            let c4 = Ord.cmp(read xs[lo + 4], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 4, c4)
+            let c5 = Ord.cmp(read xs[lo + 5], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 5, c5)
+            let c6 = Ord.cmp(read xs[lo + 6], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 6, c6)
+            let c7 = Ord.cmp(read xs[lo + 7], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 7, c7)
+            let c8 = Ord.cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c8)
+            let c9 = Ord.cmp(read xs[lo + 3], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 3, c9)
+            let c10 = Ord.cmp(read xs[lo + 5], read xs[lo + 4]) < 0
+            _ = list_cswap(inout xs, lo + 4, lo + 5, c10)
+            let c11 = Ord.cmp(read xs[lo + 7], read xs[lo + 6]) < 0
+            _ = list_cswap(inout xs, lo + 6, lo + 7, c11)
+            let c12 = Ord.cmp(read xs[lo + 4], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 4, c12)
+            let c13 = Ord.cmp(read xs[lo + 5], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 5, c13)
+            let c14 = Ord.cmp(read xs[lo + 4], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 4, c14)
+            let c15 = Ord.cmp(read xs[lo + 6], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 6, c15)
+            let c16 = Ord.cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c16)
+            let c17 = Ord.cmp(read xs[lo + 4], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 4, c17)
+            let c18 = Ord.cmp(read xs[lo + 6], read xs[lo + 5]) < 0
+            _ = list_cswap(inout xs, lo + 5, lo + 6, c18)
+        }
+    }
+}
+
 pub fn sort_list[T: Ord](xs: inout List(T)) -> Unit {
     let n = list_len(read xs)
     if n < 2 {
         return ()
     }
-    var sp = 0
-    var s0 = 0
-    var s1 = 0
-    var s2 = 0
-    var s3 = 0
-    var s4 = 0
-    var s5 = 0
-    var s6 = 0
-    var s7 = 0
-    var s8 = 0
-    var s9 = 0
-    var s10 = 0
-    var s11 = 0
-    var s12 = 0
-    var s13 = 0
-    var s14 = 0
-    var s15 = 0
-    var s16 = 0
-    var s17 = 0
-    var s18 = 0
-    var s19 = 0
-    var lo = 0
-    var hi = n
     var lg = 0
     var tmp_n = n
     while tmp_n > 1 {
         tmp_n = tmp_n >> 1
         lg = lg +% 1
     }
-    var depth = lg *% 2
-    while true {
-        while hi -% lo > 20 {
-            if depth <= 0 {
-                let count = hi -% lo
-                var start = (count -% 2) >> 1
-                while start >= 0 {
-                    var root = start
-                    while true {
-                        let left = (root *% 2) +% 1
-                        if left >= count {
-                            break
-                        }
-                        var best = left
-                        let right = left +% 1
-                        let li = lo +% left
-                        let ri = lo +% right
-                        if right < count and li >= 0 and li < n and ri >= 0 and ri < n {
-                            if Ord.cmp(read xs[ri], read xs[li]) > 0 {
-                                best = right
-                            }
-                        }
-                        let rti = lo +% root
-                        let bi = lo +% best
-                        if rti >= 0 and rti < n and bi >= 0 and bi < n {
-                            if Ord.cmp(read xs[rti], read xs[bi]) < 0 {
-                                _ = list_swap(inout xs, rti, bi)
-                                root = best
-                            } else {
-                                break
-                            }
-                        } else {
-                            break
-                        }
-                    }
-                    if start == 0 {
+    Sort.sort_list_range(inout xs, 0, n, lg *% 2)
+}
+
+pub fn sort_by_range[T](xs: inout List(T), lo0: Int, hi0: Int, depth0: Int, cmp: fn(read T, read T) -> Int) -> Unit {
+    var lo = lo0
+    var hi = hi0
+    var depth = depth0
+    let init_n = list_len(read xs)
+    if lo == 0 and hi == init_n and init_n >= 2 {
+        var asc = true
+        var ci = 1
+        while ci < init_n {
+            let prev = ci - 1
+            if prev >= 0 and prev < init_n and ci < init_n {
+                if cmp(read xs[prev], read xs[ci]) > 0 {
+                    asc = false
+                    break
+                }
+            }
+            ci = ci + 1
+        }
+        if asc {
+            return ()
+        }
+        if ci == 1 {
+            var desc = true
+            var di = 1
+            while di < init_n {
+                let prev = di - 1
+                if prev >= 0 and prev < init_n and di < init_n {
+                    if cmp(read xs[prev], read xs[di]) < 0 {
+                        desc = false
                         break
                     }
-                    start = start -% 1
                 }
-                var hend = count -% 1
-                while hend > 0 {
-                    let hi_i = lo +% hend
-                    if lo >= 0 and lo < n and hi_i >= 0 and hi_i < n {
-                        _ = list_swap(inout xs, lo, hi_i)
-                    }
-                    var root = 0
-                    while true {
-                        let left = (root *% 2) +% 1
-                        if left >= hend {
-                            break
-                        }
-                        var best = left
-                        let right = left +% 1
-                        let li = lo +% left
-                        let ri = lo +% right
-                        if right < hend and li >= 0 and li < n and ri >= 0 and ri < n {
-                            if Ord.cmp(read xs[ri], read xs[li]) > 0 {
-                                best = right
-                            }
-                        }
-                        let rti = lo +% root
-                        let bi = lo +% best
-                        if rti >= 0 and rti < n and bi >= 0 and bi < n {
-                            if Ord.cmp(read xs[rti], read xs[bi]) < 0 {
-                                _ = list_swap(inout xs, rti, bi)
-                                root = best
-                            } else {
-                                break
-                            }
-                        } else {
-                            break
-                        }
-                    }
-                    hend = hend -% 1
-                }
-                lo = hi
-                break
+                di = di + 1
             }
-            let last = hi -% 1
-            let mid = lo +% ((hi -% lo) >> 1)
-            var p = mid
-            if lo >= 0 and lo < n and mid >= 0 and mid < n and last >= 0 and last < n {
-                if Ord.cmp(read xs[mid], read xs[lo]) < 0 {
-                    _ = list_swap(inout xs, lo, mid)
+            if desc {
+                var rl = 0
+                var rr = init_n -% 1
+                while rl < rr {
+                    _ = list_swap(inout xs, rl, rr)
+                    rl = rl +% 1
+                    rr = rr -% 1
                 }
-                if Ord.cmp(read xs[last], read xs[lo]) < 0 {
-                    _ = list_swap(inout xs, lo, last)
-                }
-                if Ord.cmp(read xs[last], read xs[mid]) < 0 {
-                    _ = list_swap(inout xs, mid, last)
-                }
-                var pivot = mid
-                var pi = lo
-                var pj = last
+                return ()
+            }
+        }
+    }
+    while hi -% lo > 8 {
+        if depth <= 0 {
+            let hlen = list_len(read xs)
+            let count = hi -% lo
+            var start = (count -% 2) >> 1
+            while start >= 0 {
+                var root = start
                 while true {
-                    pi = pi +% 1
-                    while pi < last and pi >= 0 and pi < n and pivot >= 0 and pivot < n {
-                        if Ord.cmp(read xs[pi], read xs[pivot]) >= 0 {
-                            break
-                        }
-                        pi = pi +% 1
-                    }
-                    pj = pj -% 1
-                    while pj > lo and pj >= 0 and pj < n and pivot >= 0 and pivot < n {
-                        if Ord.cmp(read xs[pj], read xs[pivot]) <= 0 {
-                            break
-                        }
-                        pj = pj -% 1
-                    }
-                    if pi >= pj {
-                        p = pj +% 1
+                    let left = (root *% 2) +% 1
+                    if left >= count {
                         break
                     }
-                    if pi >= 0 and pi < n and pj >= 0 and pj < n {
-                        _ = list_swap(inout xs, pi, pj)
-                        if pivot == pi {
-                            pivot = pj
-                        } else if pivot == pj {
-                            pivot = pi
+                    var best = left
+                    let right = left +% 1
+                    let li = lo +% left
+                    let ri = lo +% right
+                    if right < count and li >= 0 and li < hlen and ri >= 0 and ri < hlen {
+                        if cmp(read xs[ri], read xs[li]) > 0 {
+                            best = right
                         }
                     }
-                }
-            }
-            let left_len = p -% lo
-            let right_len = hi -% p
-            let nd = depth -% 1
-            var push_lo = 0
-            var push_hi = 0
-            var do_push = false
-            if left_len > right_len {
-                if left_len > 1 {
-                    push_lo = lo
-                    push_hi = p
-                    do_push = true
-                }
-                lo = p
-                depth = nd
-            } else {
-                if right_len > 1 {
-                    push_lo = p
-                    push_hi = hi
-                    do_push = true
-                }
-                hi = p
-                depth = nd
-            }
-            if do_push and sp < 20 {
-                let packed = (push_lo << 27) | (push_hi << 6) | (nd & 63)
-                if sp == 0 {
-                    s0 = packed
-                }
-                else if sp == 1 {
-                    s1 = packed
-                }
-                else if sp == 2 {
-                    s2 = packed
-                }
-                else if sp == 3 {
-                    s3 = packed
-                }
-                else if sp == 4 {
-                    s4 = packed
-                }
-                else if sp == 5 {
-                    s5 = packed
-                }
-                else if sp == 6 {
-                    s6 = packed
-                }
-                else if sp == 7 {
-                    s7 = packed
-                }
-                else if sp == 8 {
-                    s8 = packed
-                }
-                else if sp == 9 {
-                    s9 = packed
-                }
-                else if sp == 10 {
-                    s10 = packed
-                }
-                else if sp == 11 {
-                    s11 = packed
-                }
-                else if sp == 12 {
-                    s12 = packed
-                }
-                else if sp == 13 {
-                    s13 = packed
-                }
-                else if sp == 14 {
-                    s14 = packed
-                }
-                else if sp == 15 {
-                    s15 = packed
-                }
-                else if sp == 16 {
-                    s16 = packed
-                }
-                else if sp == 17 {
-                    s17 = packed
-                }
-                else if sp == 18 {
-                    s18 = packed
-                }
-                else {
-                    s19 = packed
-                }
-                sp = sp +% 1
-            }
-        }
-        if hi -% lo > 1 {
-            var ii = lo +% 1
-            while ii < hi {
-                if ii >= 0 and ii < n {
-                    var jj = ii
-                    while jj > lo {
-                        let prev = jj -% 1
-                        if prev >= 0 and prev < n and jj >= 0 and jj < n {
-                            if Ord.cmp(read xs[prev], read xs[jj]) > 0 {
-                                _ = list_swap(inout xs, jj, prev)
-                                jj = prev
-                            } else {
-                                break
-                            }
+                    let rti = lo +% root
+                    let bi = lo +% best
+                    if rti >= 0 and rti < hlen and bi >= 0 and bi < hlen {
+                        if cmp(read xs[rti], read xs[bi]) < 0 {
+                            _ = list_swap(inout xs, rti, bi)
+                            root = best
                         } else {
                             break
                         }
+                    } else {
+                        break
                     }
                 }
-                ii = ii +% 1
+                if start == 0 {
+                    break
+                }
+                start = start -% 1
+            }
+            var hend = count -% 1
+            while hend > 0 {
+                let hi_i = lo +% hend
+                if lo >= 0 and lo < hlen and hi_i >= 0 and hi_i < hlen {
+                    _ = list_swap(inout xs, lo, hi_i)
+                }
+                var root = 0
+                while true {
+                    let left = (root *% 2) +% 1
+                    if left >= hend {
+                        break
+                    }
+                    var best = left
+                    let right = left +% 1
+                    let li = lo +% left
+                    let ri = lo +% right
+                    if right < hend and li >= 0 and li < hlen and ri >= 0 and ri < hlen {
+                        if cmp(read xs[ri], read xs[li]) > 0 {
+                            best = right
+                        }
+                    }
+                    let rti = lo +% root
+                    let bi = lo +% best
+                    if rti >= 0 and rti < hlen and bi >= 0 and bi < hlen {
+                        if cmp(read xs[rti], read xs[bi]) < 0 {
+                            _ = list_swap(inout xs, rti, bi)
+                            root = best
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                hend = hend -% 1
+            }
+            return ()
+        }
+        let cur_len = list_len(read xs)
+        let len = hi -% lo
+        let last = hi -% 1
+        let mid = lo +% (len >> 1)
+        var pp = mid
+        var right_lo = mid +% 1
+        if lo >= 0 and hi <= cur_len and lo < hi and mid >= 0 and mid < cur_len and last >= 0 and last < cur_len {
+            if len >= 128 {
+                let step = len >> 3
+                let a1 = lo +% step
+                let a2 = a1 +% step
+                let b0 = mid -% step
+                let b2 = mid +% step
+                let c1 = last -% step
+                let c0 = c1 -% step
+                if a1 >= 0 and a1 < cur_len and a2 >= 0 and a2 < cur_len and b0 >= 0 and b0 < cur_len and b2 >= 0 and b2 < cur_len and c0 >= 0 and c0 < cur_len and c1 >= 0 and c1 < cur_len {
+                    let w0 = cmp(read xs[a1], read xs[lo]) < 0
+                    _ = list_cswap(inout xs, lo, a1, w0)
+                    let w1 = cmp(read xs[a2], read xs[lo]) < 0
+                    _ = list_cswap(inout xs, lo, a2, w1)
+                    let w2 = cmp(read xs[a2], read xs[a1]) < 0
+                    _ = list_cswap(inout xs, a1, a2, w2)
+                    let w3 = cmp(read xs[mid], read xs[b0]) < 0
+                    _ = list_cswap(inout xs, b0, mid, w3)
+                    let w4 = cmp(read xs[b2], read xs[b0]) < 0
+                    _ = list_cswap(inout xs, b0, b2, w4)
+                    let w5 = cmp(read xs[b2], read xs[mid]) < 0
+                    _ = list_cswap(inout xs, mid, b2, w5)
+                    let w6 = cmp(read xs[c1], read xs[c0]) < 0
+                    _ = list_cswap(inout xs, c0, c1, w6)
+                    let w7 = cmp(read xs[last], read xs[c0]) < 0
+                    _ = list_cswap(inout xs, c0, last, w7)
+                    let w8 = cmp(read xs[last], read xs[c1]) < 0
+                    _ = list_cswap(inout xs, c1, last, w8)
+                    let w9 = cmp(read xs[mid], read xs[a1]) < 0
+                    _ = list_cswap(inout xs, a1, mid, w9)
+                    let w10 = cmp(read xs[c1], read xs[a1]) < 0
+                    _ = list_cswap(inout xs, a1, c1, w10)
+                    let w11 = cmp(read xs[c1], read xs[mid]) < 0
+                    _ = list_cswap(inout xs, mid, c1, w11)
+                }
+            } else {
+                let w0 = cmp(read xs[mid], read xs[lo]) < 0
+                _ = list_cswap(inout xs, lo, mid, w0)
+                let w1 = cmp(read xs[last], read xs[lo]) < 0
+                _ = list_cswap(inout xs, lo, last, w1)
+                let w2 = cmp(read xs[last], read xs[mid]) < 0
+                _ = list_cswap(inout xs, mid, last, w2)
+            }
+            let end_idx = cur_len - 1
+            _ = list_swap(inout xs, mid, last)
+            _ = list_swap(inout xs, last, end_idx)
+            match list_pop(inout xs) {
+                ok(piv) => {
+                    let pop_n = list_len(read xs)
+                    var p = lo
+                    if lo >= 0 and last <= pop_n {
+                        for i in lo .. last {
+                            let lt = cmp(read xs[i], read piv) < 0
+                            _ = list_swap(inout xs, p, i)
+                            if lt {
+                                p = p + 1
+                            }
+                        }
+                    }
+                    _ = list_push(inout xs, take piv)
+                    _ = list_swap(inout xs, last, end_idx)
+                    _ = list_swap(inout xs, p, last)
+                    pp = p
+                    right_lo = p +% 1
+                    let post_n = list_len(read xs)
+                    if pp == lo and lo >= 0 and lo < post_n and right_lo >= 0 and hi <= post_n {
+                        for i in right_lo .. hi {
+                            if cmp(read xs[i], read xs[lo]) == 0 {
+                                _ = list_swap(inout xs, i, right_lo)
+                                right_lo = right_lo +% 1
+                            }
+                        }
+                    }
+                }
+                err(_) => {
+                }
             }
         }
-        if sp == 0 {
-            break
+        let left_len = pp -% lo
+        let right_len = hi -% right_lo
+        let nd = depth -% 1
+        if left_len < right_len {
+            if left_len > 1 {
+                Sort.sort_by_range(inout xs, lo, pp, nd, cmp)
+            }
+            lo = right_lo
+            depth = nd
+        } else {
+            if right_len > 1 {
+                Sort.sort_by_range(inout xs, right_lo, hi, nd, cmp)
+            }
+            hi = pp
+            depth = nd
         }
-        sp = sp -% 1
-        var top = 0
-        if sp == 0 {
-            top = s0
+    }
+    let leaf_len = list_len(read xs)
+    let d = hi -% lo
+    if d >= 2 and lo >= 0 and hi <= leaf_len {
+        if d == 2 and lo <= leaf_len - 2 {
+            let c0 = cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c0)
+        } else if d == 3 and lo <= leaf_len - 3 {
+            let c0 = cmp(read xs[lo + 2], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 2, c0)
+            let c1 = cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c1)
+            let c2 = cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c2)
+        } else if d == 4 and lo <= leaf_len - 4 {
+            let c0 = cmp(read xs[lo + 2], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 2, c0)
+            let c1 = cmp(read xs[lo + 3], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 3, c1)
+            let c2 = cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c2)
+            let c3 = cmp(read xs[lo + 3], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 3, c3)
+            let c4 = cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c4)
+        } else if d == 5 and lo <= leaf_len - 5 {
+            let c0 = cmp(read xs[lo + 3], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 3, c0)
+            let c1 = cmp(read xs[lo + 4], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 4, c1)
+            let c2 = cmp(read xs[lo + 2], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 2, c2)
+            let c3 = cmp(read xs[lo + 3], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 3, c3)
+            let c4 = cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c4)
+            let c5 = cmp(read xs[lo + 4], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 4, c5)
+            let c6 = cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c6)
+            let c7 = cmp(read xs[lo + 4], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 4, c7)
+            let c8 = cmp(read xs[lo + 3], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 3, c8)
+        } else if d == 6 and lo <= leaf_len - 6 {
+            let c0 = cmp(read xs[lo + 5], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 5, c0)
+            let c1 = cmp(read xs[lo + 3], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 3, c1)
+            let c2 = cmp(read xs[lo + 4], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 4, c2)
+            let c3 = cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c3)
+            let c4 = cmp(read xs[lo + 4], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 4, c4)
+            let c5 = cmp(read xs[lo + 3], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 3, c5)
+            let c6 = cmp(read xs[lo + 5], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 5, c6)
+            let c7 = cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c7)
+            let c8 = cmp(read xs[lo + 3], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 3, c8)
+            let c9 = cmp(read xs[lo + 5], read xs[lo + 4]) < 0
+            _ = list_cswap(inout xs, lo + 4, lo + 5, c9)
+            let c10 = cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c10)
+            let c11 = cmp(read xs[lo + 4], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 4, c11)
+        } else if d == 7 and lo <= leaf_len - 7 {
+            let c0 = cmp(read xs[lo + 6], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 6, c0)
+            let c1 = cmp(read xs[lo + 3], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 3, c1)
+            let c2 = cmp(read xs[lo + 5], read xs[lo + 4]) < 0
+            _ = list_cswap(inout xs, lo + 4, lo + 5, c2)
+            let c3 = cmp(read xs[lo + 2], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 2, c3)
+            let c4 = cmp(read xs[lo + 4], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 4, c4)
+            let c5 = cmp(read xs[lo + 6], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 6, c5)
+            let c6 = cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c6)
+            let c7 = cmp(read xs[lo + 5], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 5, c7)
+            let c8 = cmp(read xs[lo + 4], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 4, c8)
+            let c9 = cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c9)
+            let c10 = cmp(read xs[lo + 6], read xs[lo + 4]) < 0
+            _ = list_cswap(inout xs, lo + 4, lo + 6, c10)
+            let c11 = cmp(read xs[lo + 3], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 3, c11)
+            let c12 = cmp(read xs[lo + 5], read xs[lo + 4]) < 0
+            _ = list_cswap(inout xs, lo + 4, lo + 5, c12)
+            let c13 = cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c13)
+            let c14 = cmp(read xs[lo + 4], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 4, c14)
+            let c15 = cmp(read xs[lo + 6], read xs[lo + 5]) < 0
+            _ = list_cswap(inout xs, lo + 5, lo + 6, c15)
+        } else if d == 8 and lo <= leaf_len - 8 {
+            let c0 = cmp(read xs[lo + 2], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 2, c0)
+            let c1 = cmp(read xs[lo + 3], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 3, c1)
+            let c2 = cmp(read xs[lo + 6], read xs[lo + 4]) < 0
+            _ = list_cswap(inout xs, lo + 4, lo + 6, c2)
+            let c3 = cmp(read xs[lo + 7], read xs[lo + 5]) < 0
+            _ = list_cswap(inout xs, lo + 5, lo + 7, c3)
+            let c4 = cmp(read xs[lo + 4], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 4, c4)
+            let c5 = cmp(read xs[lo + 5], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 5, c5)
+            let c6 = cmp(read xs[lo + 6], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 6, c6)
+            let c7 = cmp(read xs[lo + 7], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 7, c7)
+            let c8 = cmp(read xs[lo + 1], read xs[lo]) < 0
+            _ = list_cswap(inout xs, lo, lo + 1, c8)
+            let c9 = cmp(read xs[lo + 3], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 3, c9)
+            let c10 = cmp(read xs[lo + 5], read xs[lo + 4]) < 0
+            _ = list_cswap(inout xs, lo + 4, lo + 5, c10)
+            let c11 = cmp(read xs[lo + 7], read xs[lo + 6]) < 0
+            _ = list_cswap(inout xs, lo + 6, lo + 7, c11)
+            let c12 = cmp(read xs[lo + 4], read xs[lo + 2]) < 0
+            _ = list_cswap(inout xs, lo + 2, lo + 4, c12)
+            let c13 = cmp(read xs[lo + 5], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 5, c13)
+            let c14 = cmp(read xs[lo + 4], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 4, c14)
+            let c15 = cmp(read xs[lo + 6], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 6, c15)
+            let c16 = cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+            _ = list_cswap(inout xs, lo + 1, lo + 2, c16)
+            let c17 = cmp(read xs[lo + 4], read xs[lo + 3]) < 0
+            _ = list_cswap(inout xs, lo + 3, lo + 4, c17)
+            let c18 = cmp(read xs[lo + 6], read xs[lo + 5]) < 0
+            _ = list_cswap(inout xs, lo + 5, lo + 6, c18)
         }
-        else if sp == 1 {
-            top = s1
-        }
-        else if sp == 2 {
-            top = s2
-        }
-        else if sp == 3 {
-            top = s3
-        }
-        else if sp == 4 {
-            top = s4
-        }
-        else if sp == 5 {
-            top = s5
-        }
-        else if sp == 6 {
-            top = s6
-        }
-        else if sp == 7 {
-            top = s7
-        }
-        else if sp == 8 {
-            top = s8
-        }
-        else if sp == 9 {
-            top = s9
-        }
-        else if sp == 10 {
-            top = s10
-        }
-        else if sp == 11 {
-            top = s11
-        }
-        else if sp == 12 {
-            top = s12
-        }
-        else if sp == 13 {
-            top = s13
-        }
-        else if sp == 14 {
-            top = s14
-        }
-        else if sp == 15 {
-            top = s15
-        }
-        else if sp == 16 {
-            top = s16
-        }
-        else if sp == 17 {
-            top = s17
-        }
-        else if sp == 18 {
-            top = s18
-        }
-        else {
-            top = s19
-        }
-        lo = (top >> 27) & 2097151
-        hi = (top >> 6) & 2097151
-        depth = top & 63
     }
 }
 
@@ -374,290 +785,13 @@ pub fn sort_by[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit {
     if n < 2 {
         return ()
     }
-    var sp = 0
-    var s0 = 0
-    var s1 = 0
-    var s2 = 0
-    var s3 = 0
-    var s4 = 0
-    var s5 = 0
-    var s6 = 0
-    var s7 = 0
-    var s8 = 0
-    var s9 = 0
-    var s10 = 0
-    var s11 = 0
-    var s12 = 0
-    var s13 = 0
-    var s14 = 0
-    var s15 = 0
-    var s16 = 0
-    var s17 = 0
-    var s18 = 0
-    var s19 = 0
-    var lo = 0
-    var hi = n
     var lg = 0
     var tmp_n = n
     while tmp_n > 1 {
         tmp_n = tmp_n >> 1
         lg = lg +% 1
     }
-    var depth = lg *% 2
-    while true {
-        while hi -% lo > 20 {
-            if depth <= 0 {
-                let count = hi -% lo
-                var start = (count -% 2) >> 1
-                while start >= 0 {
-                    var root = start
-                    while true {
-                        let left = (root *% 2) +% 1
-                        if left >= count {
-                            break
-                        }
-                        var best = left
-                        let right = left +% 1
-                        let li = lo +% left
-                        let ri = lo +% right
-                        if right < count and li >= 0 and li < n and ri >= 0 and ri < n {
-                            if cmp(read xs[ri], read xs[li]) > 0 {
-                                best = right
-                            }
-                        }
-                        let rti = lo +% root
-                        let bi = lo +% best
-                        if rti >= 0 and rti < n and bi >= 0 and bi < n {
-                            if cmp(read xs[rti], read xs[bi]) < 0 {
-                                _ = list_swap(inout xs, rti, bi)
-                                root = best
-                            } else {
-                                break
-                            }
-                        } else {
-                            break
-                        }
-                    }
-                    if start == 0 {
-                        break
-                    }
-                    start = start -% 1
-                }
-                var hend = count -% 1
-                while hend > 0 {
-                    let hi_i = lo +% hend
-                    if lo >= 0 and lo < n and hi_i >= 0 and hi_i < n {
-                        _ = list_swap(inout xs, lo, hi_i)
-                    }
-                    var root = 0
-                    while true {
-                        let left = (root *% 2) +% 1
-                        if left >= hend {
-                            break
-                        }
-                        var best = left
-                        let right = left +% 1
-                        let li = lo +% left
-                        let ri = lo +% right
-                        if right < hend and li >= 0 and li < n and ri >= 0 and ri < n {
-                            if cmp(read xs[ri], read xs[li]) > 0 {
-                                best = right
-                            }
-                        }
-                        let rti = lo +% root
-                        let bi = lo +% best
-                        if rti >= 0 and rti < n and bi >= 0 and bi < n {
-                            if cmp(read xs[rti], read xs[bi]) < 0 {
-                                _ = list_swap(inout xs, rti, bi)
-                                root = best
-                            } else {
-                                break
-                            }
-                        } else {
-                            break
-                        }
-                    }
-                    hend = hend -% 1
-                }
-                lo = hi
-                break
-            }
-            let last = hi -% 1
-            let mid = lo +% ((hi -% lo) >> 1)
-            var p = mid
-            var right_lo = mid +% 1
-            if lo >= 0 and lo < n and mid >= 0 and mid < n and last >= 0 and last < n {
-                if cmp(read xs[mid], read xs[lo]) < 0 {
-                    _ = list_swap(inout xs, lo, mid)
-                }
-                if cmp(read xs[last], read xs[lo]) < 0 {
-                    _ = list_swap(inout xs, lo, last)
-                }
-                if cmp(read xs[last], read xs[mid]) < 0 {
-                    _ = list_swap(inout xs, mid, last)
-                }
-                _ = list_swap(inout xs, mid, last)
-                p = lo
-                for i in lo .. last {
-                    var swap_with = i
-                    if cmp(read xs[i], read xs[last]) < 0 {
-                        swap_with = p
-                        p = p +% 1
-                    }
-                    _ = list_swap(inout xs, i, swap_with)
-                }
-                _ = list_swap(inout xs, p, last)
-                right_lo = p +% 1
-                if p == lo {
-                    for i in right_lo .. hi {
-                        if i >= 0 and i < n and cmp(read xs[i], read xs[lo]) == 0 {
-                            _ = list_swap(inout xs, i, right_lo)
-                            right_lo = right_lo +% 1
-                        }
-                    }
-                }
-            }
-            let left_len = p -% lo
-            let right_len = hi -% right_lo
-            let nd = depth -% 1
-            var push_lo = 0
-            var push_hi = 0
-            var do_push = false
-            if left_len > right_len {
-                if left_len > 1 {
-                    push_lo = lo
-                    push_hi = p
-                    do_push = true
-                }
-                lo = right_lo
-                depth = nd
-            } else {
-                if right_len > 1 {
-                    push_lo = right_lo
-                    push_hi = hi
-                    do_push = true
-                }
-                hi = p
-                depth = nd
-            }
-            if do_push and sp < 20 {
-                let packed = (push_lo << 27) | (push_hi << 6) | (nd & 63)
-                if sp == 0 {
-                    s0 = packed
-                } else if sp == 1 {
-                    s1 = packed
-                } else if sp == 2 {
-                    s2 = packed
-                } else if sp == 3 {
-                    s3 = packed
-                } else if sp == 4 {
-                    s4 = packed
-                } else if sp == 5 {
-                    s5 = packed
-                } else if sp == 6 {
-                    s6 = packed
-                } else if sp == 7 {
-                    s7 = packed
-                } else if sp == 8 {
-                    s8 = packed
-                } else if sp == 9 {
-                    s9 = packed
-                } else if sp == 10 {
-                    s10 = packed
-                } else if sp == 11 {
-                    s11 = packed
-                } else if sp == 12 {
-                    s12 = packed
-                } else if sp == 13 {
-                    s13 = packed
-                } else if sp == 14 {
-                    s14 = packed
-                } else if sp == 15 {
-                    s15 = packed
-                } else if sp == 16 {
-                    s16 = packed
-                } else if sp == 17 {
-                    s17 = packed
-                } else if sp == 18 {
-                    s18 = packed
-                } else {
-                    s19 = packed
-                }
-                sp = sp +% 1
-            }
-        }
-        if hi -% lo > 1 {
-            var ii = lo +% 1
-            while ii < hi {
-                if ii >= 0 and ii < n {
-                    var jj = ii
-                    while jj > lo {
-                        let prev = jj -% 1
-                        if prev >= 0 and prev < n and jj >= 0 and jj < n {
-                            if cmp(read xs[prev], read xs[jj]) > 0 {
-                                _ = list_swap(inout xs, jj, prev)
-                                jj = prev
-                            } else {
-                                break
-                            }
-                        } else {
-                            break
-                        }
-                    }
-                }
-                ii = ii +% 1
-            }
-        }
-        if sp == 0 {
-            break
-        }
-        sp = sp -% 1
-        var top = 0
-        if sp == 0 {
-            top = s0
-        } else if sp == 1 {
-            top = s1
-        } else if sp == 2 {
-            top = s2
-        } else if sp == 3 {
-            top = s3
-        } else if sp == 4 {
-            top = s4
-        } else if sp == 5 {
-            top = s5
-        } else if sp == 6 {
-            top = s6
-        } else if sp == 7 {
-            top = s7
-        } else if sp == 8 {
-            top = s8
-        } else if sp == 9 {
-            top = s9
-        } else if sp == 10 {
-            top = s10
-        } else if sp == 11 {
-            top = s11
-        } else if sp == 12 {
-            top = s12
-        } else if sp == 13 {
-            top = s13
-        } else if sp == 14 {
-            top = s14
-        } else if sp == 15 {
-            top = s15
-        } else if sp == 16 {
-            top = s16
-        } else if sp == 17 {
-            top = s17
-        } else if sp == 18 {
-            top = s18
-        } else {
-            top = s19
-        }
-        lo = (top >> 27) & 2097151
-        hi = (top >> 6) & 2097151
-        depth = top & 63
-    }
+    Sort.sort_by_range(inout xs, 0, n, lg *% 2, cmp)
 }
 
 pub fn binary_search[T: Ord](xs: read List(T), needle: read T) -> Int {

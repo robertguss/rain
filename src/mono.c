@@ -949,7 +949,7 @@ static TypeRef *infer_io_handle_mono(MonoCtx *ctx, const char *c, TypeRef *t_int
         return type_make(ctx->arena, "Result", t_int, t_int);
     }
     if (strcmp(c, "file_sync_fd") == 0 || strcmp(c, "udp_set_timeout") == 0 ||
-        strcmp(c, "list_swap") == 0) {
+        strcmp(c, "list_swap") == 0 || strcmp(c, "list_cswap") == 0) {
         return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
     }
     if (strcmp(c, "file_close") == 0 || strcmp(c, "udp_close") == 0) {

@@ -413,6 +413,7 @@ struct Expr {
             CallArg *args;
             uint32_t arg_count;
             bool is_closure_call;
+            bool bounds_proved;
             TypeRef *closure_type;
         } call;
         struct {

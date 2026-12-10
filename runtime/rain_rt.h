@@ -453,9 +453,9 @@ static inline int64_t rain_shl(int64_t a, int64_t b) {
 }
 static inline int64_t rain_shr(int64_t a, int64_t b) {
     if (b < 0 || b >= 64) return a < 0 ? -1 : 0;
-    uint64_t u = (uint64_t)a >> (uint32_t)b;
-    if (a < 0 && b > 0) u |= (~0ULL << (64u - (uint32_t)b));
-    return (int64_t)u;
+    return (a < 0)
+        ? (int64_t)(~((~(uint64_t)a) >> (uint32_t)b))
+        : (int64_t)((uint64_t)a >> (uint32_t)b);
 }
 static inline uint8_t rain_byte_trap(int64_t v) {
     if (v < 0 || v > 255) rain_trap(92LL); return (uint8_t)v;
@@ -970,6 +970,29 @@ static inline RainRes_Unit_Int rain_list_swap_Bytes(Rain_List_Bytes *xs, int64_t
     if ((uint64_t)i >= xs->len || (uint64_t)j >= xs->len)
         return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
     Rain_Bytes tmp = xs->items[i]; xs->items[i] = xs->items[j]; xs->items[j] = tmp;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+static inline RainRes_Unit_Int rain_list_swap_unchecked_Bytes(
+    Rain_List_Bytes *xs, int64_t i, int64_t j) {
+    Rain_Bytes tmp = xs->items[i]; xs->items[i] = xs->items[j]; xs->items[j] = tmp;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+static inline RainRes_Unit_Int rain_list_cswap_Bytes(
+    Rain_List_Bytes *xs, int64_t i, int64_t j, bool cond) {
+    if ((uint64_t)i >= xs->len || (uint64_t)j >= xs->len)
+        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
+    Rain_Bytes a = xs->items[i];
+    Rain_Bytes b = xs->items[j];
+    xs->items[i] = cond ? b : a;
+    xs->items[j] = cond ? a : b;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+static inline RainRes_Unit_Int rain_list_cswap_unchecked_Bytes(
+    Rain_List_Bytes *xs, int64_t i, int64_t j, bool cond) {
+    Rain_Bytes a = xs->items[i];
+    Rain_Bytes b = xs->items[j];
+    xs->items[i] = cond ? b : a;
+    xs->items[j] = cond ? a : b;
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
 }
 static inline RainRes_Bytes_Int rain_list_get_Bytes(const Rain_List_Bytes *xs, int64_t i) {

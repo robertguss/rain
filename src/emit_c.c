@@ -31,6 +31,7 @@ typedef struct {
 typedef struct {
     const FnDef *callee;
     const Expr *call;
+    const Expr *targets[RAIN_ARG_COUNT_MAX];
     uint64_t arguments;
     uint32_t id;
 } ClosureSpec;
@@ -91,6 +92,67 @@ static const ClosureSpec *find_closure_spec(const Emitter *em, const Expr *e) {
 static bool closure_spec_has(const ClosureSpec *spec, uint32_t index) {
     assert(index < RAIN_ARG_COUNT_MAX);
     return spec != NULL && ((spec->arguments >> index) & UINT64_C(1)) != 0u;
+}
+
+static int32_t spec_param_index(const ClosureSpec *spec, const char *name) {
+    if (spec == NULL || name == NULL) { return -1; }
+    for (uint32_t p = 0u; p < spec->callee->param_count; p++) {
+        if (closure_spec_has(spec, p) && strcmp(spec->callee->params[p].name, name) == 0) {
+            return (int32_t)p;
+        }
+    }
+    return -1;
+}
+
+static uint64_t collect_spec_targets(const ClosureSpec *cur, const Expr *call,
+                                     const FnDef *fn, const Expr *targets[RAIN_ARG_COUNT_MAX]) {
+    uint64_t args = 0u;
+    memset(targets, 0, sizeof(const Expr *) * RAIN_ARG_COUNT_MAX);
+    if (fn == NULL || fn->is_extern || fn->is_derived ||
+        fn->param_count != call->u.call.arg_count) {
+        return 0u;
+    }
+    for (uint32_t i = 0u; i < call->u.call.arg_count; i++) {
+        const ParamDef *param = &fn->params[i];
+        if (param->mode == MODE_INOUT || !type_is_fn(param->type_ref)) { continue; }
+        const Expr *ae = call->u.call.args[i].expr;
+        if (ae->kind == EX_CLOSURE || ae->kind == EX_FN_REF) {
+            targets[i] = ae;
+            args |= UINT64_C(1) << i;
+        } else if (ae->kind == EX_VAR && cur != NULL) {
+            int32_t pi = spec_param_index(cur, ae->u.var_name);
+            if (pi >= 0) {
+                targets[i] = cur->targets[pi];
+                args |= UINT64_C(1) << i;
+            }
+        }
+    }
+    return args;
+}
+
+static const ClosureSpec *find_closure_spec_targets(const Emitter *em, const FnDef *fn,
+                                                    uint64_t arguments,
+                                                    const Expr *const targets[RAIN_ARG_COUNT_MAX]) {
+    for (uint32_t i = 0u; i < em->closure_spec_count; i++) {
+        const ClosureSpec *s = &em->closure_specs[i];
+        if (s->callee != fn || s->arguments != arguments) { continue; }
+        bool match = true;
+        for (uint32_t p = 0u; p < fn->param_count; p++) {
+            if (closure_spec_has(s, p) && s->targets[p] != targets[p]) { match = false; break; }
+        }
+        if (match) { return s; }
+    }
+    return NULL;
+}
+
+static const ClosureSpec *resolve_call_spec(const Emitter *em, const Expr *e) {
+    const ClosureSpec *direct = find_closure_spec(em, e);
+    if (direct != NULL || em->closure_spec == NULL || e->u.call.is_closure_call) { return direct; }
+    const FnDef *fn = find_fn_def(em->prog, e->u.call.callee_mod, e->u.call.callee);
+    const Expr *targets[RAIN_ARG_COUNT_MAX];
+    uint64_t args = collect_spec_targets(em->closure_spec, e, fn, targets);
+    if (args == 0u) { return NULL; }
+    return find_closure_spec_targets(em, fn, args, targets);
 }
 
 static void emit_line_directive(Emitter *em, uint32_t line) {
@@ -788,7 +850,8 @@ static bool emit_call_list(Emitter *em, const Expr *e, const char *ct, const cha
     if (strcmp(c, "list_free") == 0 || strcmp(c, "list_len") == 0 ||
         strcmp(c, "list_cap") == 0 || strcmp(c, "list_clear") == 0 ||
         strcmp(c, "list_push") == 0 || strcmp(c, "list_get") == 0 ||
-        strcmp(c, "list_set") == 0 || strcmp(c, "list_swap") == 0 || strcmp(c, "list_pop") == 0) {
+        strcmp(c, "list_set") == 0 || strcmp(c, "list_swap") == 0 ||
+        strcmp(c, "list_cswap") == 0 || strcmp(c, "list_pop") == 0) {
         const TypeRef *lty = e->u.call.args[0].expr->resolved_type;
         assert(lty != NULL);
         assert(lty->arg0 != NULL);
@@ -803,7 +866,11 @@ static bool emit_call_list(Emitter *em, const Expr *e, const char *ct, const cha
         for (uint32_t i = 1u; i < e->u.call.arg_count; i++) {
             emit_expr(em, e->u.call.args[i].expr, av[i]);
         }
-        fprintf(o, "    %s %s = rain_%s_%s(", ct, out_var, c, tn);
+        const char *fn_sfx = (e->u.call.bounds_proved &&
+                              (strcmp(c, "list_swap") == 0 || strcmp(c, "list_cswap") == 0))
+                                 ? "_unchecked"
+                                 : "";
+        fprintf(o, "    %s %s = rain_%s%s_%s(", ct, out_var, c, fn_sfx, tn);
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             fprintf(o, "%s%s", i == 0u ? "" : ", ", av[i]);
         }
@@ -886,7 +953,7 @@ static bool emit_closure_call_head(Emitter *em, const Expr *e, const char *ct,
     const ClosureSpec *spec = em->closure_spec;
     uint32_t index = (uint32_t)(b - em->locals);
     if (spec != NULL && index < spec->callee->param_count && closure_spec_has(spec, index)) {
-        const Expr *target = spec->call->u.call.args[index].expr;
+        const Expr *target = spec->targets[index];
         if (target->kind == EX_FN_REF) {
             char sym[160];
             c_fn_symbol(em->prog, target->u.fn_ref.mod_name, target->u.fn_ref.fn_name, sym);
@@ -1015,7 +1082,7 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
     assert(e->u.call.arg_count <= RAIN_ARG_COUNT_MAX);
     char avars[RAIN_ARG_COUNT_MAX][RAIN_LREF_BUF];
     uint32_t guards[RAIN_ARG_COUNT_MAX] = {0};
-    const ClosureSpec *spec = find_closure_spec(em, e);
+    const ClosureSpec *spec = resolve_call_spec(em, e);
     const FnDef *fn = spec != NULL ? spec->callee :
                       find_fn_def(em->prog, e->u.call.callee_mod, e->u.call.callee);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
@@ -1024,8 +1091,14 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
                                          fn->params[i].mode == MODE_READ)) ||
                          (fn == NULL && builtin_arg_needs_ptr(e->u.call.callee, i));
         if (closure_spec_has(spec, i)) {
-            const ClosureData *cd = ca->expr->kind == EX_CLOSURE ? ca->expr->u.closure : NULL;
-            emit_capture_frame(em, cd, avars[i]);
+            if (ca->expr->kind == EX_VAR && em->closure_spec != NULL) {
+                int32_t pi = spec_param_index(em->closure_spec, ca->expr->u.var_name);
+                assert(pi >= 0);
+                snprintf(avars[i], sizeof(avars[i]), "rk_closure_env_%d", pi);
+            } else {
+                const ClosureData *cd = ca->expr->kind == EX_CLOSURE ? ca->expr->u.closure : NULL;
+                emit_capture_frame(em, cd, avars[i]);
+            }
         } else if (needs_ptr) {
             emit_var_or_addr(em, ca->expr, avars[i]);
         } else {
@@ -3110,10 +3183,95 @@ static void register_closure_spec(Emitter *em, const Expr *call) {
     if (arguments == 0u) { return; }
     uint32_t id = em->closure_spec_count++;
     ClosureSpec *spec = &em->closure_specs[id];
-    *spec = (ClosureSpec){.callee = fn, .call = call, .arguments = arguments, .id = id};
+    memset(spec, 0, sizeof(*spec));
+    spec->callee = fn;
+    spec->call = call;
+    spec->arguments = arguments;
+    spec->id = id;
+    for (uint32_t i = 0u; i < call->u.call.arg_count; i++) {
+        if (closure_spec_has(spec, i)) { spec->targets[i] = call->u.call.args[i].expr; }
+    }
     fprintf(em->out, "static inline ");
     emit_fn_sig(em->out, em->prog, fn, spec);
     fprintf(em->out, ";\n\n");
+}
+
+static void propagate_spec_block(Emitter *em, const ClosureSpec *cur,
+                                 Stmt *const *stmts, uint32_t count);
+
+static void register_forwarded_spec(Emitter *em, const ClosureSpec *cur, const Expr *call) {
+    if (call->u.call.is_closure_call || em->closure_spec_count == RAIN_CLOSURE_SPEC_MAX) {
+        return;
+    }
+    const FnDef *fn = find_fn_def(em->prog, call->u.call.callee_mod, call->u.call.callee);
+    if (fn == NULL) { return; }
+    if (fn->gen_base[0] == '\0' && strcmp(fn->origin_module, em->prog->module_name) != 0) {
+        return;
+    }
+    const Expr *targets[RAIN_ARG_COUNT_MAX];
+    uint64_t args = collect_spec_targets(cur, call, fn, targets);
+    if (args == 0u || find_closure_spec_targets(em, fn, args, targets) != NULL) { return; }
+    uint32_t id = em->closure_spec_count++;
+    ClosureSpec *spec = &em->closure_specs[id];
+    memset(spec, 0, sizeof(*spec));
+    spec->callee = fn;
+    spec->arguments = args;
+    spec->id = id;
+    memcpy(spec->targets, targets, sizeof(spec->targets));
+    fprintf(em->out, "static inline ");
+    emit_fn_sig(em->out, em->prog, fn, spec);
+    fprintf(em->out, ";\n\n");
+}
+
+static void propagate_spec_expr(Emitter *em, const ClosureSpec *cur, const Expr *e) {
+    if (e == NULL) { return; }
+    if (e->kind == EX_CALL) {
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            propagate_spec_expr(em, cur, e->u.call.args[i].expr);
+        }
+        register_forwarded_spec(em, cur, e);
+    } else if (e->kind == EX_BINARY) {
+        propagate_spec_expr(em, cur, e->u.binary.lhs);
+        propagate_spec_expr(em, cur, e->u.binary.rhs);
+    } else if (e->kind == EX_UNARY) { propagate_spec_expr(em, cur, e->u.unary.operand); }
+    else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
+        propagate_spec_expr(em, cur, e->u.wrap.inner);
+    } else if (e->kind == EX_INDEX) {
+        propagate_spec_expr(em, cur, e->u.index_expr.base);
+        propagate_spec_expr(em, cur, e->u.index_expr.index);
+    } else if (e->kind == EX_FIELD) { propagate_spec_expr(em, cur, e->u.field.base); }
+}
+
+static void propagate_spec_block(Emitter *em, const ClosureSpec *cur,
+                                 Stmt *const *stmts, uint32_t count) {
+    for (uint32_t i = 0u; i < count; i++) {
+        const Stmt *st = stmts[i];
+        if (st->kind == ST_LET) { propagate_spec_expr(em, cur, st->u.let_st.init); }
+        else if (st->kind == ST_ASSIGN) { propagate_spec_expr(em, cur, st->u.assign_st.value); }
+        else if (st->kind == ST_DISCARD) { propagate_spec_expr(em, cur, st->u.discard_st.value); }
+        else if (st->kind == ST_RETURN) { propagate_spec_expr(em, cur, st->u.ret_st.value); }
+        else if (st->kind == ST_CALL) { propagate_spec_expr(em, cur, st->u.call_st.call_expr); }
+        else if (st->kind == ST_IF) {
+            propagate_spec_expr(em, cur, st->u.if_st.cond);
+            propagate_spec_block(em, cur, st->u.if_st.then_stmts, st->u.if_st.then_count);
+            propagate_spec_block(em, cur, st->u.if_st.else_stmts, st->u.if_st.else_count);
+        } else if (st->kind == ST_WHILE) {
+            propagate_spec_expr(em, cur, st->u.while_st.cond);
+            propagate_spec_block(em, cur, st->u.while_st.body, st->u.while_st.body_count);
+        } else if (st->kind == ST_FOR_RANGE) {
+            propagate_spec_block(em, cur, st->u.for_range_st.body, st->u.for_range_st.body_count);
+        } else if (st->kind == ST_FOR_EACH) {
+            propagate_spec_block(em, cur, st->u.for_each_st.body, st->u.for_each_st.body_count);
+        } else if (st->kind == ST_MATCH) {
+            propagate_spec_expr(em, cur, st->u.match_st.scrutinee);
+            for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
+                propagate_spec_block(em, cur, st->u.match_st.arms[a].body,
+                                     st->u.match_st.arms[a].body_count);
+            }
+        } else if (st->kind == ST_WITH) {
+            propagate_spec_block(em, cur, st->u.with_st.body, st->u.with_st.body_count);
+        }
+    }
 }
 
 static void emit_closure_helpers_expr(Emitter *em, Expr *e) {
@@ -3227,11 +3385,15 @@ static void emit_all_closure_helpers(Emitter *em, const Program *prog, EmitMode 
             emit_closure_helpers_block(em, prog->tests[t].body, prog->tests[t].body_count);
         }
     }
+    for (uint32_t i = 0u; i < em->closure_spec_count; i++) {
+        ClosureSpec cur = em->closure_specs[i];
+        propagate_spec_block(em, &cur, cur.callee->body, cur.callee->body_count);
+    }
 }
 
 static void emit_specialized_param(Emitter *em, const ParamDef *param,
                                    const char *name, uint32_t index) {
-    const Expr *target = em->closure_spec->call->u.call.args[index].expr;
+    const Expr *target = em->closure_spec->targets[index];
     const char *helper = target->kind == EX_CLOSURE ? "rain_clos_" : "rain_fnwrap_";
     uint32_t id = target->kind == EX_CLOSURE ? target->u.closure->emit_id :
                                                target->u.fn_ref.emit_id;

@@ -75,6 +75,7 @@ typedef struct {
     Interval indices;
     const char *lower;
     const char *upper;
+    const char *lag_var;
     char len_owner[RAIN_IDENT_LEN_MAX];
 } ILoop;
 
@@ -1194,6 +1195,48 @@ static void cert_emit_subslice(IChecker *ic, const IState *s, uint32_t line, uin
     ic->arena->offset_bytes = emark;
 }
 
+static bool prove_var_index_wit(IChecker *ic, const Expr *base, const Expr *idx,
+                                const IState *s, Interval idx_iv,
+                                int64_t *out_len_lo, int64_t *out_ioff, RelLenWit *out_wit) {
+    memset(out_wit, 0, sizeof(*out_wit));
+    *out_len_lo = 0;
+    *out_ioff = 0;
+    if (idx_iv.lo < 0 || base->kind != EX_VAR) { return false; }
+    const char *cname = base->u.var_name;
+    const IVar *cv = istate_find_c(s, cname);
+    if (cv != NULL) { *out_len_lo = cv->len_range.lo; }
+    if (cv != NULL && idx_iv.hi < cv->len_range.lo) { return true; }
+    char ivar[RAIN_IDENT_LEN_MAX];
+    if (extract_var_plus_const(ic->prog, s, idx, ivar, out_ioff)) {
+        if (*out_ioff >= 0 && find_var_lt_len_wit(s, ivar, cname, *out_ioff, out_wit)) {
+            return true;
+        }
+        if (*out_ioff < 0 && find_var_le_len_wit(s, ivar, cname, 0, out_wit)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void check_list_swap_bounds(IChecker *ic, Expr *e, const IState *s,
+                                   Interval i_iv, Interval j_iv) {
+    if (ic->dry_depth > 0u || e->u.call.arg_count < 3u) { return; }
+    const Expr *base = e->u.call.args[0].expr;
+    const Expr *ia = e->u.call.args[1].expr;
+    const Expr *ja = e->u.call.args[2].expr;
+    int64_t len_i = 0;
+    int64_t off_i = 0;
+    RelLenWit wit_i = {0};
+    int64_t len_j = 0;
+    int64_t off_j = 0;
+    RelLenWit wit_j = {0};
+    if (!prove_var_index_wit(ic, base, ia, s, i_iv, &len_i, &off_i, &wit_i)) { return; }
+    if (!prove_var_index_wit(ic, base, ja, s, j_iv, &len_j, &off_j, &wit_j)) { return; }
+    e->u.call.bounds_proved = true;
+    cert_emit_index(ic, s, e->line, e->col, i_iv, len_i, off_i, wit_i.ok ? &wit_i : NULL);
+    cert_emit_index(ic, s, e->line, e->col, j_iv, len_j, off_j, wit_j.ok ? &wit_j : NULL);
+}
+
 static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval idx_iv) {
     if (ic->dry_depth > 0u) { return; }
     const Expr *base = e->u.index_expr.base;
@@ -1778,7 +1821,10 @@ static void apply_call_side_effects(IChecker *ic, const Expr *e, IState *s) {
         const CallArg *ca = &e->u.call.args[i];
         const char *vn = iv_root_var(ca->expr);
         if (vn == NULL || !iv_arg_is_inout(e, i, fn, is_builtin)) { continue; }
-        if (is_builtin && (strcmp(c, "list_set") == 0 || strcmp(c, "list_swap") == 0)) { continue; }
+        if (is_builtin && (strcmp(c, "list_set") == 0 || strcmp(c, "list_swap") == 0 ||
+                           strcmp(c, "list_cswap") == 0)) {
+            continue;
+        }
         IVar *iv = istate_find(s, vn);
         if (is_builtin && is_append_only_builtin(c)) {
             istate_invalidate_var(s, vn, true);
@@ -1900,14 +1946,21 @@ static Interval eval_isolate_iv(IChecker *ic, const Expr *e, IState *s) {
 static Interval eval_call_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
     Interval a0_iv = iv_top();
     Interval a1_iv = iv_top();
+    Interval a2_iv = iv_top();
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         Interval aiv = eval_expr_iv(ic, e->u.call.args[i].expr, s, check_ops);
         if (i == 0u) { a0_iv = aiv; }
         else if (i == 1u) { a1_iv = aiv; }
+        else if (i == 2u) { a2_iv = aiv; }
     }
     if (check_ops && e->u.call.callee_mod[0] == '\0' &&
         strcmp(e->u.call.callee, "wire_view") == 0) {
         check_wire_view_len(ic, e, s);
+    }
+    if (check_ops && e->u.call.callee_mod[0] == '\0' &&
+        (strcmp(e->u.call.callee, "list_swap") == 0 ||
+         strcmp(e->u.call.callee, "list_cswap") == 0)) {
+        check_list_swap_bounds(ic, e, s, a1_iv, a2_iv);
     }
     if (check_ops) { apply_call_side_effects(ic, e, s); }
     if (e->u.call.callee_mod[0] == '\0' && strcmp(e->u.call.callee, "unwrap_or") == 0 &&
@@ -2293,7 +2346,8 @@ static void collect_expr_mods(const Program *prog, const Expr *e, ModSet *ms) {
         const FnDef *fn = iv_callee(prog, e, &is_b);
         apply_callback_effects(ms->bindings, e, ms);
         bool keep_len = is_b && (strcmp(e->u.call.callee, "list_set") == 0 ||
-                                 strcmp(e->u.call.callee, "list_swap") == 0);
+                                 strcmp(e->u.call.callee, "list_swap") == 0 ||
+                                 strcmp(e->u.call.callee, "list_cswap") == 0);
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             const CallArg *ca = &e->u.call.args[i];
             collect_expr_mods(prog, ca->expr, ms);
@@ -2594,6 +2648,105 @@ static bool stable_range_ref(const IState *s, const ModSet *ms, const char *name
     return true;
 }
 
+static bool expr_has_inout_var(const Program *prog, const Expr *e, const char *vn) {
+    if (e == NULL) { return false; }
+    if (e->kind == EX_INT || e->kind == EX_FLOAT || e->kind == EX_BOOL || e->kind == EX_UNIT ||
+        e->kind == EX_STR || e->kind == EX_VAR || e->kind == EX_TYPE_ARG ||
+        e->kind == EX_FN_REF) {
+        return false;
+    }
+    if (e->kind == EX_CALL) {
+        bool is_b = false;
+        const FnDef *fn = iv_callee(prog, e, &is_b);
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            const Expr *ae = e->u.call.args[i].expr;
+            const char *rv = iv_root_var(ae);
+            if (rv != NULL && strcmp(rv, vn) == 0 && iv_arg_is_inout(e, i, fn, is_b)) {
+                return true;
+            }
+            if (expr_has_inout_var(prog, ae, vn)) { return true; }
+        }
+        return false;
+    }
+    if (e->kind == EX_INDEX) {
+        return expr_has_inout_var(prog, e->u.index_expr.base, vn) ||
+               expr_has_inout_var(prog, e->u.index_expr.index, vn);
+    }
+    if (e->kind == EX_FIELD) { return expr_has_inout_var(prog, e->u.field.base, vn); }
+    if (e->kind == EX_BINARY) {
+        return expr_has_inout_var(prog, e->u.binary.lhs, vn) ||
+               expr_has_inout_var(prog, e->u.binary.rhs, vn);
+    }
+    if (e->kind == EX_UNARY) { return expr_has_inout_var(prog, e->u.unary.operand, vn); }
+    return true;
+}
+
+static bool is_unit_inc_assign(const Stmt *st, const char *vn) {
+    if (st->kind != ST_ASSIGN || st->u.assign_st.lhs->kind != EX_VAR) { return false; }
+    if (strcmp(st->u.assign_st.lhs->u.var_name, vn) != 0) { return false; }
+    const Expr *v = st->u.assign_st.value;
+    if (st->u.assign_st.op == TK_PLUSEQ || st->u.assign_st.op == TK_PLUS_WRAP_EQ) {
+        return v->kind == EX_INT && v->u.int_value == 1;
+    }
+    if (st->u.assign_st.op != TK_EQ || v->kind != EX_BINARY) { return false; }
+    if (v->u.binary.op != TK_PLUS && v->u.binary.op != TK_PLUS_WRAP) { return false; }
+    if (v->u.binary.lhs->kind != EX_VAR || strcmp(v->u.binary.lhs->u.var_name, vn) != 0) {
+        return false;
+    }
+    return v->u.binary.rhs->kind == EX_INT && v->u.binary.rhs->u.int_value == 1;
+}
+
+static bool scan_lag_block(const Program *prog, Stmt *const *stmts, uint32_t count,
+                           const char *vn, uint32_t *inc_count) {
+    for (uint32_t i = 0u; i < count; i++) {
+        const Stmt *st = stmts[i];
+        if (st->kind == ST_ASSIGN) {
+            if (expr_has_inout_var(prog, st->u.assign_st.lhs, vn) ||
+                expr_has_inout_var(prog, st->u.assign_st.value, vn)) { return false; }
+            if (st->u.assign_st.lhs->kind == EX_VAR &&
+                strcmp(st->u.assign_st.lhs->u.var_name, vn) == 0) {
+                if (!is_unit_inc_assign(st, vn)) { return false; }
+                *inc_count += 1u;
+            }
+        } else if (st->kind == ST_LET) {
+            if (strcmp(st->u.let_st.name, vn) == 0) { return false; }
+            if (expr_has_inout_var(prog, st->u.let_st.init, vn)) { return false; }
+        } else if (st->kind == ST_DISCARD) {
+            if (expr_has_inout_var(prog, st->u.discard_st.value, vn)) { return false; }
+        } else if (st->kind == ST_CALL) {
+            if (expr_has_inout_var(prog, st->u.call_st.call_expr, vn)) { return false; }
+        } else if (st->kind == ST_IF) {
+            if (expr_has_inout_var(prog, st->u.if_st.cond, vn)) { return false; }
+            if (!scan_lag_block(prog, st->u.if_st.then_stmts, st->u.if_st.then_count,
+                                vn, inc_count)) { return false; }
+            if (!scan_lag_block(prog, st->u.if_st.else_stmts, st->u.if_st.else_count,
+                                vn, inc_count)) { return false; }
+        } else if (st->kind == ST_RETURN || st->kind == ST_BREAK || st->kind == ST_CONTINUE) {
+            if (st->kind == ST_RETURN &&
+                expr_has_inout_var(prog, st->u.ret_st.value, vn)) { return false; }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void capture_range_lag_var(IChecker *ic, ILoop *loop, const IState *s, const ModSet *ms) {
+    if (loop->lower == NULL || ms->overflowed) { return; }
+    for (uint32_t i = 0u; i < ms->count; i++) {
+        const char *vn = ms->names[i];
+        int64_t d = 0;
+        if (strcmp(vn, loop->lower) == 0 || !luf_diff(s, vn, loop->lower, &d) || d != 0) {
+            continue;
+        }
+        uint32_t incs = 0u;
+        if (scan_lag_block(ic->prog, loop->body, loop->count, vn, &incs) && incs == 1u) {
+            loop->lag_var = vn;
+            return;
+        }
+    }
+}
+
 static void capture_range_bounds(IChecker *ic, ILoop *loop, IState *s, const ModSet *ms) {
     Stmt *st = loop->st;
     Expr *start = st->u.for_range_st.start;
@@ -2619,6 +2772,7 @@ static void capture_range_bounds(IChecker *ic, ILoop *loop, IState *s, const Mod
         (strcmp(loop->len_owner, index) == 0 || !stable_range_ref(s, ms, loop->len_owner))) {
         loop->len_owner[0] = '\0';
     }
+    capture_range_lag_var(ic, loop, s, ms);
 }
 
 static void seed_for_range_var(IState *bs, const ILoop *loop) {
@@ -2629,6 +2783,20 @@ static void seed_for_range_var(IState *bs, const ILoop *loop) {
     if (loop->upper != NULL) { istate_add_fact(bs, RF_VAR_LT_VAR, index, loop->upper, 0); }
     if (loop->len_owner[0] != '\0') {
         istate_add_fact(bs, RF_VAR_LT_LEN, index, loop->len_owner, 0);
+    }
+    if (loop->lag_var != NULL) {
+        IVar *lv = istate_find(bs, loop->lag_var);
+        if (lv != NULL) { lv->range = loop->indices; }
+        if (loop->lower != NULL) {
+            istate_add_fact(bs, RF_VAR_LE_VAR, loop->lower, loop->lag_var, 0);
+        }
+        istate_add_fact(bs, RF_VAR_LE_VAR, loop->lag_var, index, 0);
+        if (loop->upper != NULL) {
+            istate_add_fact(bs, RF_VAR_LT_VAR, loop->lag_var, loop->upper, 0);
+        }
+        if (loop->len_owner[0] != '\0') {
+            istate_add_fact(bs, RF_VAR_LT_LEN, loop->lag_var, loop->len_owner, 0);
+        }
     }
 }
 

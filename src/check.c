@@ -1102,7 +1102,7 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
             strcmp(c, "map_clear") == 0 || strcmp(c, "set_add") == 0 ||
             strcmp(c, "set_remove") == 0 || strcmp(c, "set_clear") == 0 ||
             strcmp(c, "list_push") == 0 || strcmp(c, "list_set") == 0 ||
-            strcmp(c, "list_swap") == 0 ||
+            strcmp(c, "list_swap") == 0 || strcmp(c, "list_cswap") == 0 ||
             strcmp(c, "list_pop") == 0 || strcmp(c, "list_clear") == 0 ||
             strcmp(c, "buf_clear") == 0 || strcmp(c, "buf_push_byte") == 0 ||
             strcmp(c, "buf_append_bytes") == 0 || strcmp(c, "buf_append_slice") == 0 ||
