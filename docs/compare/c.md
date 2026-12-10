@@ -8,7 +8,7 @@ C is the foundation of modern systems software — and literally the compilation
 
 ## Key Architectural Differences
 
-| Area | Rain (`v0.8a`) | C (C17/C23) |
+| Area | Rain (`v0.8.0`) | C (C17/C23) |
 | --- | --- | --- |
 | **Undefined behavior** | Zero UB by construction: signed overflow (`R503`), out-of-bounds (`R504`), integer-to-float casts, and shift widths are checked statically or handled deterministically | Signed overflow, OOB access, use-after-free, uninitialized reads, and strict-aliasing violations silently trigger compiler UB |
 | **Memory & resource cleanup** | Auto-reclaimed `Owned` `Bytes`/structs + must-consume `Linear` resources (`File`, `TcpStream`, `List`, `Map`, `Arena`) checked on every `return`/`try`/`break`/`isolate` path | Manual `malloc`/`free`/`close` on every exit path; leaks and double-frees caught only by sanitizers or code review |
@@ -78,14 +78,14 @@ int write_config(const char *path, const uint8_t *payload, size_t len, size_t *o
 
 Because Rain compiles cleanly to C17 without GC or per-op bounds-check overhead, Rain matches or beats idiomatic C17 `-O3` on real workloads:
 
-| Benchmark | Rain (`--release`) | C17 (`clang -O3`) | Source Report |
+| Benchmark | Rain (`--release`) | C17 (`clang -O3 -flto=thin`) | Source |
 | --- | --- | --- | --- |
-| **Boundary-canon `Float64` + `wire(be)` scan (20.48M frames)** | **56–57 ms** (`8.78 GB/s`) | 60–61 ms (`-ffp-contract=off -flto=thin`) | [v0.6 Pressure Test](../research/13-v06-pressure-test.md) |
-| **Comparator sort (200K `Int`s, captured XOR mask)** | **6 ms** median (specialized Introsort) | 21.82 ms (`libc qsort`) | [v0.7 Pressure Test](../research/15-v07-pressure-test.md) |
-| **Generic `Ord` Introsort (200K `Int`s)** | **14.97 ms** (pure Rain `std.Sort`) | 19.50 ms (`libc qsort`) | [v0.5 Pressure Test](../research/11-v05-pressure-test.md) |
+| **Numeric stencil (100M bounds-checked ops, EPYC 9554P)** | **111.78 ms**, **3.05 MiB RSS**, **16.3 KiB** | 110.54 ms, 3.45 MiB RSS, 15.7 KiB | `v0.8.0` 5-run median |
+| **Big-endian `wire(be)` + `Float64` (50M frames / 1.2 GB, EPYC 9554P)** | 37.83 ms (`31.7 GB/s`), **7.19 MiB RSS** | **24.17 ms** (`49.6 GB/s`), 7.57 MiB RSS | `v0.8.0` 5-run median |
+| **Comparator sort (500K `i64`s, captured XOR closure, EPYC 9554P)** | **18.56 ms** (specialized Introsort) | 61.58 ms (`libc qsort`) | `v0.8.0` 5-run median |
 | **1,050 concurrent loopback TCP connections** | **2,947 conn/s**, **6.67 MiB RSS**, **5 OS threads** (`IoUring` fibers) | 2,551 conn/s, 10.10 MiB RSS, 1,051 OS threads (1 pthread/conn baseline) | [v0.7 Pressure Test](../research/15-v07-pressure-test.md) |
 
-*Honest note:* `libc qsort` suffers from indirect function-pointer calls per comparison, whereas a hand-specialized C introsort macro would match or beat Rain's 6 ms median. Likewise, a hand-written C `epoll`/`kqueue` state machine would outperform one-pthread-per-connection — Rain's edge is giving you the `epoll`/`kqueue` fiber performance with straightforward sequential code and compile-time safety.
+*Honest note:* `libc qsort` suffers from indirect function-pointer calls per comparison, whereas a hand-specialized C introsort macro would match or beat Rain's `18.56 ms` median. On raw big-endian frame scanning, C17's unchecked pointer loop beats Rain's bounds-checked `wire_view` by `1.56×` (`24.17 ms` vs. `37.83 ms`). Likewise, a hand-written C `epoll`/`kqueue` state machine would outperform one-pthread-per-connection — Rain's edge is giving you `epoll`/`kqueue` fiber performance and zero-UB binary parsing with straightforward sequential code and compile-time safety.
 
 ---
 

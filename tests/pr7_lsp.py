@@ -32,6 +32,8 @@ def check_compiler(cli, env, workspace):
     imported = {item["name"]: item for item in data["imported_symbols"]}
     rows = {"Data": 3, "LIMIT": 4, "Mode": 5, "Count": 6, "value_of": 8}
     assert set(imported) == set(rows), data
+    assert imported["Data"]["fields"] == [{"name": "n", "type": "Int"}], imported["Data"]
+    assert imported["Mode"]["variants"] == [{"name": "Ending", "payload": []}], imported["Mode"]
     for name, line in rows.items():
         item = imported[name]
         assert (item["origin_module"], item["origin_file"], item["origin_line"]) == (
@@ -45,6 +47,9 @@ def check_compiler(cli, env, workspace):
     raw = json.loads(subprocess.check_output(
         [rainc, "inspect", "--json", "-I", iface, app], env=env, text=True
     ))
+    raw_by_name = {item["name"]: item for item in raw["imported_symbols"]}
+    assert raw_by_name["Data"]["fields"] == [{"name": "n", "type": "Int"}], raw_by_name["Data"]
+    assert raw_by_name["Mode"]["variants"] == [{"name": "Ending", "payload": []}], raw_by_name["Mode"]
     origins = {item["name"]: (item["origin_file"], item["origin_line"])
                for item in raw["imported_symbols"]}
     assert origins == {name: (str(lib), line) for name, line in rows.items()}, raw
@@ -191,6 +196,70 @@ def check_security_and_walkers(cli, env, workspace):
     assert [c["label"] for c in got[6]["result"]] == ["ok_fn"], got[6]
 
 
+def check_members(cli, env, workspace):
+    app = workspace / "members.rain"
+    good = (
+        "module Members\n"
+        "import std.Http\n"
+        "import std.Json\n"
+        "wire(be) struct Pkt { magic: u16, flags: u8 }\n"
+        "enum Status { Ready, Failed(Int) }\n"
+        "fn main() -> Int {\n"
+        "    let p = Pkt { magic: 1, flags: 2 }\n"
+        "    let s = Status.Failed(p.magic)\n"
+        "    let e = HttpError.Io(1)\n"
+        "    _ = s\n"
+        "    _ = e\n"
+        "    return 0\n"
+        "}\n"
+    )
+    app.write_text(good)
+    info = inspect(cli, env, app)
+    syms = {s["name"]: s for s in info["symbols"]}
+    assert syms["Pkt"]["fields"] == [
+        {"name": "magic", "type": "u16"},
+        {"name": "flags", "type": "u8"},
+    ], syms["Pkt"]
+    assert syms["Status"]["variants"] == [
+        {"name": "Ready", "payload": []},
+        {"name": "Failed", "payload": ["Int"]},
+    ], syms["Status"]
+    uri = app.as_uri()
+    edit_prefix = good + "fn probe() -> Unit { _ = HttpError.In"
+    edit_json = good + "fn probe() -> Unit { _ = JsonVal."
+    edit_local = good + "fn probe() -> Unit { _ = Status."
+    edit_unknown = good + "fn probe() -> Unit { _ = UnknownEnum."
+    got = replies(cli, env, [
+        initialization(workspace),
+        event("didOpen", uri, good),
+        request("hover", 2, uri, 6, len("    let p = ")),
+        request("hover", 3, uri, 7, len("    let s = ")),
+        request("hover", 4, uri, 8, len("    let e = ")),
+        event("didChange", uri, edit_prefix, 2),
+        request("completion", 5, uri, 13, len("fn probe() -> Unit { _ = HttpError.In")),
+        event("didChange", uri, edit_json, 3),
+        request("completion", 6, uri, 13, len("fn probe() -> Unit { _ = JsonVal.")),
+        event("didChange", uri, edit_local, 4),
+        request("completion", 7, uri, 13, len("fn probe() -> Unit { _ = Status.")),
+        event("didChange", uri, edit_unknown, 5),
+        request("completion", 8, uri, 13, len("fn probe() -> Unit { _ = UnknownEnum.")),
+    ])
+    h_pkt = got[2]["result"]["contents"]["value"]
+    assert "magic: u16," in h_pkt and "flags: u8," in h_pkt, h_pkt
+    h_st = got[3]["result"]["contents"]["value"]
+    assert "Ready," in h_st and "Failed(Int)," in h_st, h_st
+    h_err = got[4]["result"]["contents"]["value"]
+    assert "Incomplete," in h_err and "Io(Int)," in h_err, h_err
+    assert [x["label"] for x in got[5]["result"]] == ["Incomplete", "InvalidChunk", "InvalidUtf8"], got[5]
+    assert all(x["kind"] == 20 for x in got[5]["result"]), got[5]
+    j_map = {x["label"]: x for x in got[6]["result"]}
+    assert j_map["JNum"]["detail"] == "JsonVal.JNum(Float64)", j_map
+    assert j_map["JArr"]["detail"] == "JsonVal.JArr(Int, Int)", j_map
+    s_map = {x["label"]: x for x in got[7]["result"]}
+    assert set(s_map) == {"Ready", "Failed"} and s_map["Failed"]["detail"] == "Status.Failed(Int)", s_map
+    assert got[8]["result"] == [], got[8]
+
+
 def main():
     cli = [sys.executable, "-B", str(ROOT / "tools/rain.py")]
     with TemporaryDirectory(prefix="rain-pr7-lsp-") as tmp:
@@ -199,7 +268,8 @@ def main():
                    PYTHONDONTWRITEBYTECODE="1")
         for name, verify in [("compiler", check_compiler), ("editor", check_editor),
                              ("package", check_package), ("std", check_std),
-                             ("hardening", check_security_and_walkers)]:
+                             ("hardening", check_security_and_walkers),
+                             ("members", check_members)]:
             workspace = root / name
             workspace.mkdir()
             verify(cli, env, workspace)

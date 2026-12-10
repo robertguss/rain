@@ -19,7 +19,31 @@ KIND_MAP = {
     "const": 14,
 }
 
-COMPLETION_KIND = {"function": 3, "struct": 22, "enum": 13, "trait": 8, "const": 21}
+COMPLETION_KIND = {
+    "function": 3,
+    "struct": 22,
+    "enum": 13,
+    "trait": 8,
+    "const": 21,
+    "variant": 20,
+}
+
+
+def format_hover_item(item: Dict[str, Any]) -> str:
+    sig = item["signature"]
+    fields = item.get("fields")
+    if fields:
+        body = "\n".join(f"    {f['name']}: {f['type']}," for f in fields)
+        return f"{sig} {{\n{body}\n}}"
+    variants = item.get("variants")
+    if variants:
+        rows = []
+        for var in variants:
+            pl = var.get("payload") or []
+            vsig = f"{var['name']}({', '.join(pl)})" if pl else var["name"]
+            rows.append(f"    {vsig},")
+        return f"{sig} {{\n" + "\n".join(rows) + "\n}"
+    return sig
 
 
 def uri_to_path(uri: str) -> Optional[pathlib.Path]:
@@ -144,6 +168,10 @@ def resolve_inspection_origins(info, exports):
                        def_col=symbol["origin_col"], signature=symbol["signature"],
                        origin_module=symbol["origin_module"], origin_file=symbol["origin_file"],
                        origin_line=symbol["origin_line"], origin_col=symbol["origin_col"])
+            if "fields" in symbol:
+                ref["fields"] = symbol["fields"]
+            if "variants" in symbol:
+                ref["variants"] = symbol["variants"]
     return info
 
 
@@ -374,7 +402,7 @@ class RainLspServer:
     def handle_hover(self, uri, line, character):
         hit = self.target(uri, line, character)
         if hit:
-            return {"contents": {"kind": "plaintext", "value": hit[1]["signature"]}}
+            return {"contents": {"kind": "plaintext", "value": format_hover_item(hit[1])}}
         return None
 
     def handle_definition(self, uri, line, character):
@@ -413,15 +441,32 @@ class RainLspServer:
         qualifier = qualified_prefix(self.text(uri), line, character)
         if qualifier is None:
             return []
-        module, prefix = qualifier
+        owner, prefix = qualifier
         info = self.cached_info(uri)
         if not info:
             return []
-        hits = [symbol for symbol in info.get("imported_symbols", [])
-                if symbol["origin_module"] == module and symbol["name"].startswith(prefix)]
-        return [{"label": symbol["name"], "detail": symbol["signature"],
-                 "kind": COMPLETION_KIND[symbol["kind"]]}
-                for symbol in sorted(hits, key=lambda item: item["name"])]
+        items = [
+            {"label": symbol["name"], "detail": symbol["signature"],
+             "kind": COMPLETION_KIND[symbol["kind"]]}
+            for symbol in info.get("imported_symbols", [])
+            if symbol["origin_module"] == owner and symbol["name"].startswith(prefix)
+        ]
+        seen = {(it["label"], it["kind"]) for it in items}
+        for symbol in [*info.get("symbols", []), *info.get("imported_symbols", [])]:
+            if symbol.get("kind") != "enum" or symbol.get("name") != owner:
+                continue
+            for var in symbol.get("variants", []):
+                vname = var["name"]
+                if not vname.startswith(prefix):
+                    continue
+                key = (vname, COMPLETION_KIND["variant"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                pl = var.get("payload") or []
+                detail = f"{owner}.{vname}({', '.join(pl)})" if pl else f"{owner}.{vname}"
+                items.append({"label": vname, "detail": detail, "kind": COMPLETION_KIND["variant"]})
+        return sorted(items, key=lambda item: item["label"])
 
     def workspace_files(self):
         files = set()
