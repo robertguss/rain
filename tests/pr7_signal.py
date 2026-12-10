@@ -63,6 +63,8 @@ test "listener deadline keeps shutdown responsive" {
 
 
 NATIVE = """
+#include <signal.h>
+#include <time.h>
 static void *send_signals(void *unused) {
     (void)unused;
     struct timespec ts = {0, 20000000L};
@@ -141,9 +143,12 @@ def check_native(source, env):
     assert emitted.returncode == 0, emitted.stderr
     with generated.open("a") as out:
         out.write(NATIVE)
-    for flags in ("-fsanitize=address,undefined", "-fsanitize=thread"):
+    for flags, is_tsan in (("-fsanitize=address,undefined", False), ("-fsanitize=thread", True)):
+        inc_flags, rt_arc = driver["runtime_compile_args"](
+            driver["cache_root"](), sanitize=not is_tsan, tsan=is_tsan
+        )
         compiled = run_cmd([driver["find_cc"](), "-std=c17", "-O1", flags, "-pthread",
-                            str(generated), "-lm", "-o", str(binary)], env)
+                            *inc_flags, str(generated), str(rt_arc), "-lm", "-o", str(binary)], env)
         assert compiled.returncode == 0, compiled.stderr
         subprocess.run([binary], env={**os.environ, **env, "TSAN_OPTIONS": "halt_on_error=1"},
                        check=True, timeout=10)

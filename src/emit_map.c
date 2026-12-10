@@ -1,43 +1,6 @@
 #include "rainc.h"
 #include <string.h>
 
-void emit_map_seed_runtime(FILE *o) {
-    assert(o != NULL);
-    fprintf(o, "\n__attribute__((weak)) _Atomic uint64_t g_rain_map_seq = 1ull;\n");
-    fprintf(o, "__attribute__((weak)) _Atomic uint64_t g_rain_map_root = 0ull;\n");
-    fprintf(o, "static inline uint32_t rain_map_round_cap(int64_t cap) {\n");
-    fprintf(o, "    if (cap < 0 || cap > 1048576) return 0u;\n");
-    fprintf(o, "    uint32_t want = cap <= 4 ? 8u : (uint32_t)cap;\n");
-    fprintf(o, "    uint32_t c = 8u;\n");
-    fprintf(o, "    while (c < want && c < 2097152u) c <<= 1u;\n");
-    fprintf(o, "    if ((uint64_t)want * 8ull > (uint64_t)c * 7ull && c < 2097152u) c <<= 1u;\n");
-    fprintf(o, "    return c;\n}\n");
-    fprintf(o, "static inline uint64_t rain_map_root_key(void) {\n");
-    fprintf(o, "    uint64_t rk = atomic_load(&g_rain_map_root);\n");
-    fprintf(o, "    if (rk != 0ull) return rk;\n    uint64_t sd = 0ull;\n");
-    fprintf(o, "#ifdef __APPLE__\n    arc4random_buf(&sd, sizeof(sd));\n");
-    fprintf(o, "#elif defined(__linux__)\n");
-    fprintf(o, "    if (getrandom(&sd, sizeof(sd), 0u) != (ssize_t)sizeof(sd)) {\n");
-    fprintf(o, "        FILE *uf = fopen(\"/dev/urandom\", \"rb\");\n");
-    fprintf(o, "        if (uf) { (void)fread(&sd, 1u, sizeof(sd), uf); fclose(uf); }\n    }\n");
-    fprintf(o, "#else\n    sd = (uint64_t)time(NULL) ^ (uint64_t)(uintptr_t)&sd;\n#endif\n");
-    fprintf(o, "    sd = rain_mix_u64(sd ^ (uint64_t)(uintptr_t)&g_rain_map_root);\n");
-    fprintf(o, "    if (sd == 0ull) sd = 0x9e3779b97f4a7c15ull;\n");
-    fprintf(o, "    uint64_t exp = 0ull;\n");
-    fprintf(o, "    if (atomic_compare_exchange_strong(&g_rain_map_root, &exp, sd)) return sd;\n");
-    fprintf(o, "    return exp;\n}\n");
-    fprintf(o, "static inline uint64_t rain_map_next_seed(void) {\n");
-    fprintf(o, "    uint64_t seq = atomic_fetch_add(&g_rain_map_seq, 1ull);\n");
-    fprintf(o, "#ifdef RAIN_SIM_MODE\n");
-    fprintf(o, "    (void)pthread_mutex_lock(&g_rain_sim_mu); rain_sim_init_locked();\n");
-    fprintf(o, "    uint64_t sd = g_rain_sim_seed;\n");
-    fprintf(o, "    (void)pthread_mutex_unlock(&g_rain_sim_mu);\n");
-    fprintf(o, "    return rain_mix_u64(sd ^ (seq * 0x9e3779b97f4a7c15ull));\n");
-    fprintf(o, "#else\n");
-    fprintf(o, "    return rain_mix_u64(rain_map_root_key() ^ (seq * 0x9e3779b97f4a7c15ull));\n"
-               "#endif\n}\n");
-}
-
 static void emit_key_hash_stmt(FILE *o, const TypeRef *kt, const char *hash_sym,
                                const char *kp, const char *seed_expr) {
     assert(o != NULL);

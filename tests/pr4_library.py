@@ -137,8 +137,9 @@ int main(void) {
     wrapper = td / "sort_test.c"
     wrapper.write_text(harness.replace("SORT_BYTES", sort.group(1)))
     exe = td / "sort_test"
+    inc_flags, rt_arc = rain.runtime_compile_args(cache, sanitize=True)
     checked([rain.find_cc(), "-D_GNU_SOURCE", "-std=c17", "-fsanitize=address,undefined",
-             "-O1", "-pthread", wrapper, "-lm", "-o", exe])
+             "-O1", "-pthread", *inc_flags, wrapper, rt_arc, "-lm", "-o", exe])
     checked([exe])
 
 

@@ -158,9 +158,10 @@ fn main() -> Int {
 """)
     c = temp / "native.c"
     exe = temp / "native"
+    inc_flags, rt_arc = rain.runtime_compile_args(temp / "cache", sanitize=True)
     commands = [[checker, "emit-c", src, "-o", c],
                 [rain.find_cc(), "-std=c17", "-fsanitize=address,undefined", "-pthread",
-                 "-ffp-contract=off", c, "-lm", "-o", exe], [exe]]
+                 "-ffp-contract=off", *inc_flags, c, rt_arc, "-lm", "-o", exe], [exe]]
     for cmd in commands:
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=90)
         if proc.returncode != 0 or proc.stderr.strip():

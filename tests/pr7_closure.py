@@ -142,9 +142,12 @@ def compile_case(directory, compiler, cc, env, program, interfaces=()):
     subprocess.run([compiler, "emit-c", "--emit-lines", *interfaces, source, "-o", generated],
                    check=True, env=env, timeout=90)
     compiled = generated.read_text()
+    driver = runpy.run_path(str(ROOT / "tools" / "rain.py"))
+    inc_flags, rt_arc = driver["runtime_compile_args"](directory, sanitize=True)
     subprocess.run([cc, "-std=c17", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
-                    "-fsanitize=address,undefined", "-pthread", generated, "-lm", "-o", binary],
+                    "-fsanitize=address,undefined", "-pthread", *inc_flags, generated, rt_arc,
+                    "-lm", "-o", binary],
                    check=True, env=env, timeout=90)
     subprocess.run([binary], check=True, env=env, timeout=30)
     return compiled

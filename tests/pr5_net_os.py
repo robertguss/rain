@@ -24,6 +24,7 @@ static ssize_t checked_random(void *out, size_t len, unsigned int flags) {
 #endif
 #define main rain_example_main
 #include "runtime.c"
+#include "rain_rt_v06.c"
 #undef main
 #include <signal.h>
 
@@ -239,7 +240,8 @@ int main(int argc, char **argv) {
 def main():
     with tempfile.TemporaryDirectory(prefix="rain-pr5-network-", dir="/tmp") as dirname:
         work = Path(dirname)
-        compiler = rain.ensure_rainc(Path(os.environ.get("RAIN_CACHE_DIR", work / "cache")))
+        cache = Path(os.environ.get("RAIN_CACHE_DIR", work / "cache"))
+        compiler = rain.ensure_rainc(cache)
         fixture = work / "fixture.rain"
         fixture.write_text("module Fixture\nfn main() -> Int { return 0 }\n")
         subprocess.run([compiler, "emit-c", fixture, "-o", work / "runtime.c"], check=True)
@@ -249,10 +251,14 @@ def main():
         env.update(UBSAN_OPTIONS="halt_on_error=1", RAIN_SIM_RATE="0")
         for backend, flags in (("native", []), ("sim", ["-DRAIN_SIM_MODE"])):
             exe = work / backend
+            inc_flags, rt_arc = rain.runtime_compile_args(
+                cache, sanitize=True, sim=(backend == "sim")
+            )
             subprocess.run([
                 rain.find_cc(), "-std=c17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable",
                 "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-                "-ffp-contract=off", "-g", "-O1", *flags, harness, "-pthread", "-lm", "-o", exe,
+                "-ffp-contract=off", "-g", "-O1", *flags, *inc_flags, harness, rt_arc,
+                "-pthread", "-lm", "-o", exe,
             ], check=True, timeout=90)
             subprocess.run([exe], input=b"real\n", cwd=work, env=env, check=True, timeout=20)
             if backend == "native":
