@@ -72,8 +72,52 @@ static TypeRef *check_map_basic(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     return (is_free || is_clear) ? &TY_UNIT : &TY_INT;
 }
 
+static TypeRef *check_map_slice_ops(Checker *ck, Expr *e, Env *env,
+                                    TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    bool is_has = strcmp(c, "map_has_slice") == 0;
+    bool is_view = strcmp(c, "map_get_view") == 0;
+    if (e->u.call.arg_count != 2u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "wrong argument count for map slice op",
+                 "pass (read map, slice)");
+        return is_has ? &TY_BOOL : &TY_RES_INT;
+    }
+    TypeRef *mt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+    TypeRef *st = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+    if (strcmp(mt->name, "Map") != 0 || mt->arg0 == NULL || mt->arg1 == NULL ||
+        strcmp(mt->arg0->name, "Bytes") != 0) {
+        diag_add(ck->dl, "R303", e->line, e->col, "expected Map(Bytes, V)",
+                 "use Map(Bytes, V) with borrowed slice lookup");
+        return is_has ? &TY_BOOL : &TY_RES_INT;
+    }
+    if (strcmp(st->name, "Slice") != 0) {
+        diag_add(ck->dl, "R303", e->line, e->col, "expected Slice key",
+                 "pass a Slice(r) as second argument");
+    }
+    if (is_has) { return &TY_BOOL; }
+    if (!is_view) { return type_make(ck->arena, "Result", mt->arg1, &TY_INT); }
+    if (strcmp(mt->arg1->name, "Bytes") != 0) {
+        diag_add(ck->dl, "R303", e->line, e->col, "map_get_view requires Map(Bytes, Bytes)",
+                 "use map_get_slice for non-Bytes values");
+    }
+    char reg[RAIN_IDENT_LEN_MAX] = "@tmp";
+    if (e->u.call.args[0].expr->kind != EX_VAR) {
+        diag_add(ck->dl, "R101", e->line, e->col, "cannot borrow view from temporary Map",
+                 "bind Map to a local variable first");
+    } else {
+        VarBind *vb = env_find(env, e->u.call.args[0].expr->u.var_name);
+        if (vb != NULL) { owner_region_for_var(vb, reg); }
+    }
+    TypeRef *sl = type_make(ck->arena, "Slice", type_make(ck->arena, reg, NULL, NULL), NULL);
+    return type_make(ck->arena, "Result", sl, &TY_INT);
+}
+
 static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
+    if (strcmp(c, "map_has_slice") == 0 || strcmp(c, "map_get_slice") == 0 ||
+        strcmp(c, "map_get_view") == 0) {
+        return check_map_slice_ops(ck, e, env, ret_ty, effs);
+    }
     if (strcmp(c, "map_new") == 0 || strcmp(c, "map_free") == 0 || strcmp(c, "map_len") == 0 ||
         strcmp(c, "map_cap") == 0 || strcmp(c, "map_clear") == 0 || strcmp(c, "map_keys") == 0) {
         return check_map_basic(ck, e, env, ret_ty, effs);
@@ -148,6 +192,18 @@ static TypeRef *check_set_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
     }
     if (is_one) {
         return (strcmp(c, "set_free") == 0 || strcmp(c, "set_clear") == 0) ? &TY_UNIT : &TY_INT;
+    }
+    if (strcmp(c, "set_has_slice") == 0) {
+        if (strcmp(st->arg0->name, "Bytes") != 0) {
+            diag_add(ck->dl, "R303", e->line, e->col, "set_has_slice requires Set(Bytes)",
+                     "use Set(Bytes) with borrowed slice lookup");
+        }
+        TypeRef *kt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+        if (strcmp(kt->name, "Slice") != 0) {
+            diag_add(ck->dl, "R303", e->line, e->col, "expected Slice key",
+                     "pass a Slice(r) as second argument");
+        }
+        return &TY_BOOL;
     }
     check_map_set_key_sync(ck, st->arg0, e->line, e->col);
     TypeRef *kt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
@@ -923,6 +979,8 @@ bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     if (strncmp(c, "map_", 4u) == 0 &&
         (strcmp(c, "map_new") == 0 || strcmp(c, "map_free") == 0 || strcmp(c, "map_put") == 0 ||
          strcmp(c, "map_get") == 0 || strcmp(c, "map_has") == 0 || strcmp(c, "map_remove") == 0 ||
+         strcmp(c, "map_has_slice") == 0 || strcmp(c, "map_get_slice") == 0 ||
+         strcmp(c, "map_get_view") == 0 ||
          strcmp(c, "map_len") == 0 || strcmp(c, "map_cap") == 0 || strcmp(c, "map_clear") == 0 ||
          strcmp(c, "map_keys") == 0)) {
         *out_type = check_map_ops(ck, e, env, ret_ty, effs);
@@ -930,7 +988,8 @@ bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     }
     if (strncmp(c, "set_", 4u) == 0 &&
         (strcmp(c, "set_new") == 0 || strcmp(c, "set_free") == 0 || strcmp(c, "set_add") == 0 ||
-         strcmp(c, "set_has") == 0 || strcmp(c, "set_remove") == 0 || strcmp(c, "set_len") == 0 ||
+         strcmp(c, "set_has") == 0 || strcmp(c, "set_has_slice") == 0 ||
+         strcmp(c, "set_remove") == 0 || strcmp(c, "set_len") == 0 ||
          strcmp(c, "set_cap") == 0 || strcmp(c, "set_clear") == 0)) {
         *out_type = check_set_ops(ck, e, env, ret_ty, effs);
         return true;

@@ -1256,14 +1256,14 @@ static void emit_list_typedefs(FILE *o, TypeCollector *tc) {
     for (uint32_t i = 0u; i < tc->mst->map_count; i++) {
         const char *mn = tc->mst->map_mangles[i];
         fprintf(o, "typedef struct Rain_MapSlot_%s Rain_MapSlot_%s;\n", mn, mn);
-        fprintf(o, "typedef struct { Rain_MapSlot_%s *slots; uint32_t len; uint32_t cap;"
-                   " uint64_t seed; } Rain_Map_%s;\n", mn, mn);
+        fprintf(o, "typedef struct { uint8_t *ctrl; Rain_MapSlot_%s *slots; uint32_t len;"
+                   " uint32_t cap; uint32_t growth_left; uint64_t seed; } Rain_Map_%s;\n", mn, mn);
     }
     for (uint32_t i = 0u; i < tc->mst->set_count; i++) {
         const char *kn = tc->mst->set_mangles[i];
         fprintf(o, "typedef struct Rain_SetSlot_%s Rain_SetSlot_%s;\n", kn, kn);
-        fprintf(o, "typedef struct { Rain_SetSlot_%s *slots; uint32_t len; uint32_t cap;"
-                   " uint64_t seed; } Rain_Set_%s;\n", kn, kn);
+        fprintf(o, "typedef struct { uint8_t *ctrl; Rain_SetSlot_%s *slots; uint32_t len;"
+                   " uint32_t cap; uint32_t growth_left; uint64_t seed; } Rain_Set_%s;\n", kn, kn);
     }
 }
 

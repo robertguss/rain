@@ -728,15 +728,18 @@ static bool emit_call_map_set(Emitter *em, const Expr *e, const char *ct, const 
         fprintf(o, "    %s %s = rain_set_new_%s(%s);\n", ct, out_var, km, cap_v);
         return true;
     }
+    bool is_slice_lookup = strcmp(c, "map_has_slice") == 0 || strcmp(c, "map_get_slice") == 0 ||
+                           strcmp(c, "map_get_view") == 0 || strcmp(c, "set_has_slice") == 0;
     bool is_map = strcmp(c, "map_free") == 0 || strcmp(c, "map_len") == 0 ||
                   strcmp(c, "map_cap") == 0 || strcmp(c, "map_clear") == 0 ||
                   strcmp(c, "map_keys") == 0 || strcmp(c, "map_put") == 0 ||
                   strcmp(c, "map_get") == 0 || strcmp(c, "map_has") == 0 ||
-                  strcmp(c, "map_remove") == 0;
+                  strcmp(c, "map_remove") == 0 || strcmp(c, "map_has_slice") == 0 ||
+                  strcmp(c, "map_get_slice") == 0 || strcmp(c, "map_get_view") == 0;
     bool is_set = strcmp(c, "set_free") == 0 || strcmp(c, "set_len") == 0 ||
                   strcmp(c, "set_cap") == 0 || strcmp(c, "set_clear") == 0 ||
                   strcmp(c, "set_add") == 0 || strcmp(c, "set_has") == 0 ||
-                  strcmp(c, "set_remove") == 0;
+                  strcmp(c, "set_has_slice") == 0 || strcmp(c, "set_remove") == 0;
     if (!is_map && !is_set) { return false; }
     const TypeRef *cty = e->u.call.args[0].expr->resolved_type;
     assert(cty != NULL);
@@ -754,7 +757,11 @@ static bool emit_call_map_set(Emitter *em, const Expr *e, const char *ct, const 
         emit_var_or_addr(em, e->u.call.args[0].expr, av[0]);
     }
     for (uint32_t i = 1u; i < e->u.call.arg_count; i++) {
-        emit_var_or_addr(em, e->u.call.args[i].expr, av[i]);
+        if (is_slice_lookup && i == 1u) {
+            emit_expr(em, e->u.call.args[i].expr, av[i]);
+        } else {
+            emit_var_or_addr(em, e->u.call.args[i].expr, av[i]);
+        }
     }
     fprintf(o, "    %s %s = rain_%s_%s(", ct, out_var, c, sfx);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {

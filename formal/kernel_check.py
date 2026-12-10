@@ -82,6 +82,7 @@ LOCKED_THEOREMS = [
     "RainCore.wuffs_cert_arith_sound",
     "RainCore.wuffs_cert_width_and_index_sound",
     "RainCore.wuffs_cert_subslice_luf_sound",
+    "RainCore.swiss_ctrl_group_lookup_and_view_sound",
 ]
 
 MOD_PFX = r"(?:(?:private|protected|noncomputable|partial|opaque)\s+)*"
@@ -429,6 +430,36 @@ def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
             print(f"FAIL [TamperTest] proof still accepted {label}")
             return 1
         print(f"PASS [TamperTest] proof and definition lock rejected {label}")
+
+    swiss_mirror = "else if idx < width ∧ i = cap + idx then tag"
+    if source.count(swiss_mirror) != 1:
+        print("FAIL [TamperTest] missing or ambiguous SwissTable mirror branch")
+        return 1
+    errors = audit_source(source.replace(swiss_mirror, "else if False then tag"), baseline)
+    if not any(e.startswith("definition drift on 'def:swissCtrlSet'") for e in errors):
+        print("FAIL [TamperTest] missing definition lock on swissCtrlSet")
+        return 1
+    if not any(e.startswith("lean kernel failed") for e in errors):
+        print("FAIL [TamperTest] proof accepted dropped SwissTable mirror write")
+        return 1
+    print("PASS [TamperTest] proof and definition lock rejected dropped SwissTable mirror write")
+
+    view_guard = "(noViews : s.activeViews = []) :\n      MapViewStep s { s with generation"
+    if source.count(view_guard) != 1:
+        print("FAIL [TamperTest] missing or ambiguous MapViewStep mutate guard")
+        return 1
+    tampered_view = source.replace(
+        view_guard,
+        "(noViews : True) :\n      MapViewStep s { s with generation",
+    )
+    errors = audit_source(tampered_view, baseline)
+    if not any(e.startswith("definition drift on 'inductive:MapViewStep'") for e in errors):
+        print("FAIL [TamperTest] missing definition lock on MapViewStep")
+        return 1
+    if not any(e.startswith("lean kernel failed") for e in errors):
+        print("FAIL [TamperTest] proof accepted unguarded MapViewStep mutation")
+        return 1
+    print("PASS [TamperTest] proof and definition lock rejected unguarded MapViewStep mutation")
     return 0
 
 

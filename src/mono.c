@@ -871,9 +871,15 @@ static TypeRef *infer_map_set_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys, 
         if (kt == NULL) { return NULL; }
         return type_make(ctx->arena, "Result", type_make(ctx->arena, "Set", kt, NULL), t_int);
     }
-    if ((strcmp(c, "map_get") == 0 || strcmp(c, "map_remove") == 0) &&
+    if ((strcmp(c, "map_get") == 0 || strcmp(c, "map_remove") == 0 ||
+         strcmp(c, "map_get_slice") == 0) &&
         e->u.call.arg_count == 2u && atys[0] != NULL && atys[0]->arg1 != NULL) {
         return type_make(ctx->arena, "Result", atys[0]->arg1, t_int);
+    }
+    if (strcmp(c, "map_get_view") == 0 && e->u.call.arg_count == 2u) {
+        TypeRef *sl = type_make(ctx->arena, "Slice",
+                                type_make(ctx->arena, "static", NULL, NULL), NULL);
+        return type_make(ctx->arena, "Result", sl, t_int);
     }
     if (strcmp(c, "map_keys") == 0 && e->u.call.arg_count == 1u &&
         atys[0] != NULL && atys[0]->arg0 != NULL) {
@@ -883,7 +889,9 @@ static TypeRef *infer_map_set_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys, 
     if (strcmp(c, "map_put") == 0 || strcmp(c, "set_add") == 0) {
         return type_make(ctx->arena, "Result", type_make(ctx->arena, "Bool", NULL, NULL), t_int);
     }
-    if (strcmp(c, "map_has") == 0 || strcmp(c, "set_has") == 0 || strcmp(c, "set_remove") == 0) {
+    if (strcmp(c, "map_has") == 0 || strcmp(c, "map_has_slice") == 0 ||
+        strcmp(c, "set_has") == 0 || strcmp(c, "set_has_slice") == 0 ||
+        strcmp(c, "set_remove") == 0) {
         return type_make(ctx->arena, "Bool", NULL, NULL);
     }
     if (strcmp(c, "map_len") == 0 || strcmp(c, "map_cap") == 0 ||
