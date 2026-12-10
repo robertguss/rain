@@ -94,6 +94,13 @@ static bool closure_spec_has(const ClosureSpec *spec, uint32_t index) {
     return spec != NULL && ((spec->arguments >> index) & UINT64_C(1)) != 0u;
 }
 
+static bool closure_spec_by_val(const ClosureSpec *spec, uint32_t index) {
+    if (!closure_spec_has(spec, index)) { return false; }
+    const Expr *t = spec->targets[index];
+    return t != NULL && t->kind == EX_CLOSURE &&
+           t->u.closure->capture_count > 0u && t->u.closure->capture_count <= 2u;
+}
+
 static int32_t spec_param_index(const ClosureSpec *spec, const char *name) {
     if (spec == NULL || name == NULL) { return -1; }
     for (uint32_t p = 0u; p < spec->callee->param_count; p++) {
@@ -518,7 +525,8 @@ static void transfer_operand(Emitter *em, uint32_t guard, const TypeRef *ty, cha
     }
 }
 
-static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN_LREF_BUF]);
+static void emit_capture_frame(Emitter *em, const ClosureData *cd, bool by_val,
+                               char env[RAIN_LREF_BUF]);
 
 static void emit_call_map_err(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     FILE *o = em->out;
@@ -541,7 +549,7 @@ static void emit_call_map_err(Emitter *em, const Expr *e, const char *ct, const 
     fprintf(o, "    } else {\n        %s.is_ok = false;\n", out_var);
     if (direct_clos) {
         char cenv[RAIN_LREF_BUF];
-        emit_capture_frame(em, a1e->u.closure, cenv);
+        emit_capture_frame(em, a1e->u.closure, false, cenv);
         fprintf(o, "        %s.err = rain_clos_%u(%s, %s.err);\n",
                 out_var, a1e->u.closure->emit_id, cenv, a0);
     } else if (direct_fn) {
@@ -961,8 +969,9 @@ static bool emit_closure_call_head(Emitter *em, const Expr *e, const char *ct,
             return false;
         }
         assert(target->kind == EX_CLOSURE);
-        fprintf(em->out, "    %s %s = rain_clos_%u(rk_closure_env_%u",
-                ct, out_var, target->u.closure->emit_id, index);
+        const char *pfx = closure_spec_by_val(spec, index) ? "&" : "";
+        fprintf(em->out, "    %s %s = rain_clos_%u(%srk_closure_env_%u",
+                ct, out_var, target->u.closure->emit_id, pfx, index);
         return true;
     }
     char cref[128];
@@ -1001,7 +1010,8 @@ static bool emit_call_closure(Emitter *em, const Expr *e, const char *ct, const 
     return true;
 }
 
-static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN_LREF_BUF]);
+static void emit_capture_frame(Emitter *em, const ClosureData *cd, bool by_val,
+                               char env[RAIN_LREF_BUF]);
 
 static bool is_ffi_bytebuf_param(const FnDef *fn, uint32_t idx) {
     assert(fn != NULL);
@@ -1097,7 +1107,7 @@ static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const cha
                 snprintf(avars[i], sizeof(avars[i]), "rk_closure_env_%d", pi);
             } else {
                 const ClosureData *cd = ca->expr->kind == EX_CLOSURE ? ca->expr->u.closure : NULL;
-                emit_capture_frame(em, cd, avars[i]);
+                emit_capture_frame(em, cd, closure_spec_by_val(spec, i), avars[i]);
             }
         } else if (needs_ptr) {
             emit_var_or_addr(em, ca->expr, avars[i]);
@@ -1486,7 +1496,8 @@ static void emit_expr_unary(Emitter *em, const Expr *e, const char *out_var) {
     } else { fprintf(o, "    int64_t %s = rain_neg_trap(%s);\n", out_var, ov); }
 }
 
-static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN_LREF_BUF]) {
+static void emit_capture_frame(Emitter *em, const ClosureData *cd, bool by_val,
+                               char env[RAIN_LREF_BUF]) {
     if (cd == NULL || cd->capture_count == 0u) {
         strcpy(env, "NULL");
         return;
@@ -1496,18 +1507,19 @@ static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN
     fprintf(o, "    RainClosCtx_%u _cctx_%u = {", cd->emit_id, cid);
     for (uint32_t i = 0u; i < cd->capture_count; i++) {
         const LocalBinding *b = resolve_local(em, cd->captures[i].name);
-        fprintf(o, "%s .c_%u = %s%s", i == 0u ? "" : ",", i,
-                b->is_ptr ? "" : "&", b->ident);
+        const char *pfx = cd->captures[i].by_val ? (b->is_ptr ? "*" : "") :
+                                                   (b->is_ptr ? "" : "&");
+        fprintf(o, "%s .c_%u = %s%s", i == 0u ? "" : ",", i, pfx, b->ident);
     }
     fprintf(o, " };\n");
-    snprintf(env, RAIN_LREF_BUF, "&_cctx_%u", cid);
+    snprintf(env, RAIN_LREF_BUF, "%s_cctx_%u", by_val ? "" : "&", cid);
 }
 
 static void emit_expr_closure(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     const ClosureData *cd = e->u.closure;
     assert(cd != NULL);
     char env[RAIN_LREF_BUF];
-    emit_capture_frame(em, cd, env);
+    emit_capture_frame(em, cd, false, env);
     fprintf(em->out, "    %s %s = { .fn = rain_clos_%u, .ctx = %s };\n",
             ct, out_var, cd->emit_id, env);
 }
@@ -2580,7 +2592,10 @@ static void emit_fn_sig(FILE *o, const Program *prog, const FnDef *fn, const Clo
             c_type_name(fn->params[p].type_ref, pct);
             c_safe_ident(fn->params[p].name, pn);
             const char *sep = (p == 0u) ? "" : ", ";
-            if (closure_spec_has(spec, p)) {
+            if (closure_spec_by_val(spec, p)) {
+                fprintf(o, "%sRainClosCtx_%u rk_closure_env_%u",
+                        sep, spec->targets[p]->u.closure->emit_id, p);
+            } else if (closure_spec_has(spec, p)) {
                 fprintf(o, "%svoid *rk_closure_env_%u", sep, p);
             } else if (fn->params[p].mode == MODE_READ) {
                 fprintf(o, "%sconst %s *%s", sep, pct, pn);
@@ -3060,7 +3075,8 @@ static void emit_closure_ctx_and_sig(FILE *o, const ClosureData *cd, uint32_t id
         for (uint32_t i = 0u; i < cd->capture_count; i++) {
             char cct[128];
             c_type_name(cd->captures[i].type_ref, cct);
-            fprintf(o, " %s%s *c_%u;", cd->captures[i].is_mut ? "" : "const ", cct, i);
+            if (cd->captures[i].by_val) { fprintf(o, " %s c_%u;", cct, i); }
+            else { fprintf(o, " %s%s *c_%u;", cd->captures[i].is_mut ? "" : "const ", cct, i); }
         }
         fprintf(o, " } RainClosCtx_%u;\n", id);
     }
@@ -3078,8 +3094,8 @@ static void emit_closure_ctx_and_sig(FILE *o, const ClosureData *cd, uint32_t id
     }
     fprintf(o, ") {\n    (void)_raw_ctx;\n");
     if (cd->capture_count > 0u) {
-        fprintf(o, "    RainClosCtx_%u *_ctx = (RainClosCtx_%u *)_raw_ctx;\n    (void)_ctx;\n",
-                id, id);
+        fprintf(o, "    const RainClosCtx_%u * restrict _ctx = "
+                   "(const RainClosCtx_%u *)_raw_ctx;\n    (void)_ctx;\n", id, id);
     }
 }
 
@@ -3109,7 +3125,7 @@ static void emit_one_closure_fn(Emitter *em, Expr *e) {
     for (uint32_t i = 0u; i < cd->capture_count; i++) {
         char cid[96];
         snprintf(cid, sizeof(cid), "_ctx->c_%u", i);
-        push_local_slot(em, cd->captures[i].name, cid, true);
+        push_local_slot(em, cd->captures[i].name, cid, !cd->captures[i].by_val);
     }
     for (uint32_t p = 0u; p < cd->param_count; p++) {
         char pn[96];
@@ -3400,9 +3416,10 @@ static void emit_specialized_param(Emitter *em, const ParamDef *param,
     char ct[128];
     c_type_name(param->type_ref, ct);
     bool read = param->mode == MODE_READ;
-    fprintf(em->out, "    %s%s %s%s = %s(%s){ .fn = %s%u, .ctx = rk_closure_env_%u };\n",
+    const char *pfx = closure_spec_by_val(em->closure_spec, index) ? "&" : "";
+    fprintf(em->out, "    %s%s %s%s = %s(%s){ .fn = %s%u, .ctx = %srk_closure_env_%u };\n",
             read ? "const " : "", ct, read ? "*" : "", name, read ? "&" : "",
-            ct, helper, id, index);
+            ct, helper, id, pfx, index);
 }
 
 static void emit_user_fn_def(Emitter *em, const FnDef *fn) {

@@ -34,48 +34,6 @@ pub fn sort_list_range[T: Ord](xs: inout List(T), lo0: Int, hi0: Int, depth0: In
     var lo = lo0
     var hi = hi0
     var depth = depth0
-    let init_n = list_len(read xs)
-    if lo == 0 and hi == init_n and init_n >= 2 {
-        var asc = true
-        var ci = 1
-        while ci < init_n {
-            let prev = ci - 1
-            if prev >= 0 and prev < init_n and ci < init_n {
-                if Ord.cmp(read xs[prev], read xs[ci]) > 0 {
-                    asc = false
-                    break
-                }
-            }
-            ci = ci + 1
-        }
-        if asc {
-            return ()
-        }
-        if ci == 1 {
-            var desc = true
-            var di = 1
-            while di < init_n {
-                let prev = di - 1
-                if prev >= 0 and prev < init_n and di < init_n {
-                    if Ord.cmp(read xs[prev], read xs[di]) < 0 {
-                        desc = false
-                        break
-                    }
-                }
-                di = di + 1
-            }
-            if desc {
-                var rl = 0
-                var rr = init_n -% 1
-                while rl < rr {
-                    _ = list_swap(inout xs, rl, rr)
-                    rl = rl +% 1
-                    rr = rr -% 1
-                }
-                return ()
-            }
-        }
-    }
     while hi -% lo > 8 {
         if depth <= 0 {
             let hlen = list_len(read xs)
@@ -160,7 +118,7 @@ pub fn sort_list_range[T: Ord](xs: inout List(T), lo0: Int, hi0: Int, depth0: In
         var pp = mid
         var right_lo = mid +% 1
         if lo >= 0 and hi <= cur_len and lo < hi and mid >= 0 and mid < cur_len and last >= 0 and last < cur_len {
-            if len >= 128 {
+            if len >= 64 {
                 let step = len >> 3
                 let a1 = lo +% step
                 let a2 = a1 +% step
@@ -240,14 +198,35 @@ pub fn sort_list_range[T: Ord](xs: inout List(T), lo0: Int, hi0: Int, depth0: In
         let left_len = pp -% lo
         let right_len = hi -% right_lo
         let nd = depth -% 1
+        let rec_n = list_len(read xs)
         if left_len < right_len {
-            if left_len > 1 {
+            if left_len == 2 and lo >= 0 and lo <= rec_n - 2 {
+                let c0 = Ord.cmp(read xs[lo + 1], read xs[lo]) < 0
+                _ = list_cswap(inout xs, lo, lo + 1, c0)
+            } else if left_len == 3 and lo >= 0 and lo <= rec_n - 3 {
+                let c0 = Ord.cmp(read xs[lo + 2], read xs[lo]) < 0
+                _ = list_cswap(inout xs, lo, lo + 2, c0)
+                let c1 = Ord.cmp(read xs[lo + 1], read xs[lo]) < 0
+                _ = list_cswap(inout xs, lo, lo + 1, c1)
+                let c2 = Ord.cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+                _ = list_cswap(inout xs, lo + 1, lo + 2, c2)
+            } else if left_len > 3 {
                 Sort.sort_list_range(inout xs, lo, pp, nd)
             }
             lo = right_lo
             depth = nd
         } else {
-            if right_len > 1 {
+            if right_len == 2 and right_lo >= 0 and right_lo <= rec_n - 2 {
+                let c0 = Ord.cmp(read xs[right_lo + 1], read xs[right_lo]) < 0
+                _ = list_cswap(inout xs, right_lo, right_lo + 1, c0)
+            } else if right_len == 3 and right_lo >= 0 and right_lo <= rec_n - 3 {
+                let c0 = Ord.cmp(read xs[right_lo + 2], read xs[right_lo]) < 0
+                _ = list_cswap(inout xs, right_lo, right_lo + 2, c0)
+                let c1 = Ord.cmp(read xs[right_lo + 1], read xs[right_lo]) < 0
+                _ = list_cswap(inout xs, right_lo, right_lo + 1, c1)
+                let c2 = Ord.cmp(read xs[right_lo + 2], read xs[right_lo + 1]) < 0
+                _ = list_cswap(inout xs, right_lo + 1, right_lo + 2, c2)
+            } else if right_len > 3 {
                 Sort.sort_list_range(inout xs, right_lo, hi, nd)
             }
             hi = pp
@@ -403,6 +382,45 @@ pub fn sort_list[T: Ord](xs: inout List(T)) -> Unit {
     if n < 2 {
         return ()
     }
+    var asc = true
+    var ci = 1
+    while ci < n {
+        let prev = ci - 1
+        if prev >= 0 and prev < n and ci < n {
+            if Ord.cmp(read xs[prev], read xs[ci]) > 0 {
+                asc = false
+                break
+            }
+        }
+        ci = ci + 1
+    }
+    if asc {
+        return ()
+    }
+    if ci == 1 {
+        var desc = true
+        var di = 1
+        while di < n {
+            let prev = di - 1
+            if prev >= 0 and prev < n and di < n {
+                if Ord.cmp(read xs[prev], read xs[di]) < 0 {
+                    desc = false
+                    break
+                }
+            }
+            di = di + 1
+        }
+        if desc {
+            var rl = 0
+            var rr = n -% 1
+            while rl < rr {
+                _ = list_swap(inout xs, rl, rr)
+                rl = rl +% 1
+                rr = rr -% 1
+            }
+            return ()
+        }
+    }
     var lg = 0
     var tmp_n = n
     while tmp_n > 1 {
@@ -416,48 +434,6 @@ pub fn sort_by_range[T](xs: inout List(T), lo0: Int, hi0: Int, depth0: Int, cmp:
     var lo = lo0
     var hi = hi0
     var depth = depth0
-    let init_n = list_len(read xs)
-    if lo == 0 and hi == init_n and init_n >= 2 {
-        var asc = true
-        var ci = 1
-        while ci < init_n {
-            let prev = ci - 1
-            if prev >= 0 and prev < init_n and ci < init_n {
-                if cmp(read xs[prev], read xs[ci]) > 0 {
-                    asc = false
-                    break
-                }
-            }
-            ci = ci + 1
-        }
-        if asc {
-            return ()
-        }
-        if ci == 1 {
-            var desc = true
-            var di = 1
-            while di < init_n {
-                let prev = di - 1
-                if prev >= 0 and prev < init_n and di < init_n {
-                    if cmp(read xs[prev], read xs[di]) < 0 {
-                        desc = false
-                        break
-                    }
-                }
-                di = di + 1
-            }
-            if desc {
-                var rl = 0
-                var rr = init_n -% 1
-                while rl < rr {
-                    _ = list_swap(inout xs, rl, rr)
-                    rl = rl +% 1
-                    rr = rr -% 1
-                }
-                return ()
-            }
-        }
-    }
     while hi -% lo > 8 {
         if depth <= 0 {
             let hlen = list_len(read xs)
@@ -542,7 +518,7 @@ pub fn sort_by_range[T](xs: inout List(T), lo0: Int, hi0: Int, depth0: Int, cmp:
         var pp = mid
         var right_lo = mid +% 1
         if lo >= 0 and hi <= cur_len and lo < hi and mid >= 0 and mid < cur_len and last >= 0 and last < cur_len {
-            if len >= 128 {
+            if len >= 64 {
                 let step = len >> 3
                 let a1 = lo +% step
                 let a2 = a1 +% step
@@ -622,14 +598,35 @@ pub fn sort_by_range[T](xs: inout List(T), lo0: Int, hi0: Int, depth0: Int, cmp:
         let left_len = pp -% lo
         let right_len = hi -% right_lo
         let nd = depth -% 1
+        let rec_n = list_len(read xs)
         if left_len < right_len {
-            if left_len > 1 {
+            if left_len == 2 and lo >= 0 and lo <= rec_n - 2 {
+                let c0 = cmp(read xs[lo + 1], read xs[lo]) < 0
+                _ = list_cswap(inout xs, lo, lo + 1, c0)
+            } else if left_len == 3 and lo >= 0 and lo <= rec_n - 3 {
+                let c0 = cmp(read xs[lo + 2], read xs[lo]) < 0
+                _ = list_cswap(inout xs, lo, lo + 2, c0)
+                let c1 = cmp(read xs[lo + 1], read xs[lo]) < 0
+                _ = list_cswap(inout xs, lo, lo + 1, c1)
+                let c2 = cmp(read xs[lo + 2], read xs[lo + 1]) < 0
+                _ = list_cswap(inout xs, lo + 1, lo + 2, c2)
+            } else if left_len > 3 {
                 Sort.sort_by_range(inout xs, lo, pp, nd, cmp)
             }
             lo = right_lo
             depth = nd
         } else {
-            if right_len > 1 {
+            if right_len == 2 and right_lo >= 0 and right_lo <= rec_n - 2 {
+                let c0 = cmp(read xs[right_lo + 1], read xs[right_lo]) < 0
+                _ = list_cswap(inout xs, right_lo, right_lo + 1, c0)
+            } else if right_len == 3 and right_lo >= 0 and right_lo <= rec_n - 3 {
+                let c0 = cmp(read xs[right_lo + 2], read xs[right_lo]) < 0
+                _ = list_cswap(inout xs, right_lo, right_lo + 2, c0)
+                let c1 = cmp(read xs[right_lo + 1], read xs[right_lo]) < 0
+                _ = list_cswap(inout xs, right_lo, right_lo + 1, c1)
+                let c2 = cmp(read xs[right_lo + 2], read xs[right_lo + 1]) < 0
+                _ = list_cswap(inout xs, right_lo + 1, right_lo + 2, c2)
+            } else if right_len > 3 {
                 Sort.sort_by_range(inout xs, right_lo, hi, nd, cmp)
             }
             hi = pp
@@ -784,6 +781,45 @@ pub fn sort_by[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit {
     let n = list_len(read xs)
     if n < 2 {
         return ()
+    }
+    var asc = true
+    var ci = 1
+    while ci < n {
+        let prev = ci - 1
+        if prev >= 0 and prev < n and ci < n {
+            if cmp(read xs[prev], read xs[ci]) > 0 {
+                asc = false
+                break
+            }
+        }
+        ci = ci + 1
+    }
+    if asc {
+        return ()
+    }
+    if ci == 1 {
+        var desc = true
+        var di = 1
+        while di < n {
+            let prev = di - 1
+            if prev >= 0 and prev < n and di < n {
+                if cmp(read xs[prev], read xs[di]) < 0 {
+                    desc = false
+                    break
+                }
+            }
+            di = di + 1
+        }
+        if desc {
+            var rl = 0
+            var rr = n -% 1
+            while rl < rr {
+                _ = list_cswap(inout xs, rl, rr, true)
+                rl = rl +% 1
+                rr = rr -% 1
+            }
+            return ()
+        }
     }
     var lg = 0
     var tmp_n = n

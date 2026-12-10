@@ -29,6 +29,12 @@ void closure_check_take_outer(Checker *ck, const Env *env, const VarBind *bind,
     }
 }
 
+static bool is_free_scalar_type(const TypeRef *t) {
+    if (t == NULL) { return false; }
+    return strcmp(t->name, "Int") == 0 || strcmp(t->name, "Float64") == 0 ||
+           strcmp(t->name, "Bool") == 0;
+}
+
 void closure_record_capture(Checker *ck, const Env *env, const VarBind *bind, bool is_mut,
                             uint32_t line, uint32_t col) {
     assert(ck != NULL);
@@ -51,7 +57,10 @@ void closure_record_capture(Checker *ck, const Env *env, const VarBind *bind, bo
         bool found = false;
         for (uint32_t i = 0u; i < cd->capture_count; i++) {
             if (cd->captures[i].binding_index == (uint32_t)(bind - env->items)) {
-                if (is_mut) { cd->captures[i].is_mut = true; }
+                if (is_mut) {
+                    cd->captures[i].is_mut = true;
+                    cd->captures[i].by_val = false;
+                }
                 found = true;
                 break;
             }
@@ -68,6 +77,9 @@ void closure_record_capture(Checker *ck, const Env *env, const VarBind *bind, bo
             strncpy(cc->name, bind->name, RAIN_IDENT_LEN_MAX - 1u);
             cc->type_ref = bind->type_ref;
             cc->is_mut = is_mut;
+            bool immutable = !is_mut && !bind->is_mut &&
+                             !(bind->is_param && bind->param_mode == MODE_INOUT);
+            cc->by_val = immutable && is_free_scalar_type(bind->type_ref);
             cc->binding_index = (uint32_t)(bind - env->items);
         }
     }

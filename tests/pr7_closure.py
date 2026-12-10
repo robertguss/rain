@@ -12,7 +12,7 @@ SPECIALIZED = re.compile(
     r"^static inline [^\n]+ rain_closure__clos_\d+\([^;\n]*\) \{\n(.*?)^}",
     re.MULTILINE | re.DOTALL,
 )
-DIRECT = re.compile(r" = rain_clos_\d+\(rk_closure_env_")
+DIRECT = re.compile(r" = rain_clos_\d+\(&?rk_closure_env_")
 INDIRECT = re.compile(r"\)\.fn\(")
 
 

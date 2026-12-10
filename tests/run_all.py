@@ -6086,6 +6086,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr5_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr7_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr8_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr9_*.py"))
         edge_seeds = "100" if tier == "fast" else "5000"
         for suite in suites:
             extra = ["--seeds", edge_seeds] if suite == "pr7_edge.py" else []

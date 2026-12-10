@@ -323,6 +323,7 @@ typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     TypeRef *type_ref;
     bool is_mut;
+    bool by_val;
     uint32_t binding_index;
 } ClosureCapture;
 
