@@ -215,6 +215,8 @@ def check_generated(checker, tmp, env):
     cfile = source.with_suffix(".c")
     exe = source.with_suffix("")
     cc = env.get("RAIN_CC", "clang")
+    driver = runpy.run_path(str(ROOT / "tools" / "rain.py"))
+    inc_flags, rt_arc = driver["runtime_compile_args"](Path(tmp) / "cache", sanitize=True)
     for name, expr, expected in [
         ("spawn-capture-forward", "visit()", 3),
         ("copy-None", "test_copy()", 4),
@@ -226,7 +228,8 @@ def check_generated(checker, tmp, env):
         subprocess.run([*checker, "emit-c", "-o", cfile, source], check=True, env=env, timeout=90)
         subprocess.run([cc, "-std=c17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                         "-Wno-unused-variable", "-Wno-unused-but-set-variable",
-                        "-fsanitize=address,undefined", "-pthread", cfile, "-lm", "-o", exe],
+                        "-fsanitize=address,undefined", "-pthread", *inc_flags, cfile, rt_arc,
+                        "-lm", "-o", exe],
                        check=True, env=env, timeout=90)
         subprocess.run([exe], check=True, env=env, timeout=30)
 

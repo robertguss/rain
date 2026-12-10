@@ -129,6 +129,7 @@ def check_py_comments(path: pathlib.Path) -> List[int]:
 def audit_zero_comments() -> None:
     roots = [
         REPO_ROOT / "src",
+        REPO_ROOT / "runtime",
         REPO_ROOT / "tools",
         REPO_ROOT / "grammar",
         REPO_ROOT / "formal",
@@ -165,7 +166,7 @@ def audit_zero_comments() -> None:
                 violations.append(f"{rel}: comment token at line(s) {sorted(set(lines))}")
     if violations:
         raise AssertionError("Zero-comment audit failed:\n" + "\n".join(violations))
-    print("PASS [zero-comment audit] 0 comments across src/ tools/ grammar/ formal/ examples/ stage1/ tests/")
+    print("PASS [zero-comment audit] 0 comments across src/ runtime/ tools/ grammar/ formal/ examples/ stage1/ tests/")
 
 
 def check_examples(cache_dir: pathlib.Path) -> None:
@@ -1469,7 +1470,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         if ec.returncode != 0:
             raise AssertionError(f"emit-c failed on v03a_generics_wire: {ec.stderr}")
         v03a_c.write_text(v03a_c.read_text() + "\n_Static_assert(sizeof(Rain_Pixel) == 4, \"Pixel compact size\");\n")
-        sz_chk = subprocess.run([cc, "-std=c17", "-fsyntax-only", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(v03a_c)], text=True, capture_output=True)
+        sz_chk = subprocess.run([cc, "-std=c17", "-fsyntax-only", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", "-I", str(REPO_ROOT / "runtime"), str(v03a_c)], text=True, capture_output=True)
         if sz_chk.returncode != 0:
             raise AssertionError(f"compact struct sizeof(Rain_Pixel)==4 check failed: {sz_chk.stderr}")
 
@@ -1694,18 +1695,22 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
 def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
     cc = "/usr/bin/clang" if (sys.platform == "darwin" and pathlib.Path("/usr/bin/clang").is_file()) else "clang"
     rainc = next((cache_dir / "toolchain").glob("rainc-*"))
+    sys.path.insert(0, str(RAIN_CLI.parent))
+    import rain
+    inc_flags, tsan_rt = rain.runtime_compile_args(cache_dir, tsan=True)
+    _, san_rt = rain.runtime_compile_args(cache_dir, sanitize=True)
     with tempfile.TemporaryDirectory(prefix="rain-boc-tsan-") as tmpd:
         td = pathlib.Path(tmpd)
         boc_c = td / "boc.c"
         eres = run_cmd([str(rainc), "emit-c", "--mode", "bin", "examples/boc_bank.rain", "-o", str(boc_c)])
         if eres.returncode != 0:
             raise AssertionError(f"emit-c boc_bank failed: {eres.stderr}")
-        for label, flags in [
-            ("TSan", ["-O1", "-fsanitize=thread", "-pthread"]),
-            ("ASan+UBSan", ["-O1", "-fsanitize=address,undefined", "-pthread"]),
+        for label, flags, rt_arc in [
+            ("TSan", ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt),
+            ("ASan+UBSan", ["-O1", "-fsanitize=address,undefined", "-pthread"], san_rt),
         ]:
             bin_p = td / f"boc_{label}"
-            cr = subprocess.run([cc, "-std=c17", "-ffp-contract=off"] + flags + [str(boc_c), "-o", str(bin_p), "-lm"], text=True, capture_output=True)
+            cr = subprocess.run([cc, "-std=c17", "-ffp-contract=off"] + flags + inc_flags + [str(boc_c), str(rt_arc), "-o", str(bin_p), "-lm"], text=True, capture_output=True)
             if cr.returncode != 0:
                 raise AssertionError(f"compile {label} boc harness failed: {cr.stderr}")
             rr = subprocess.run([str(bin_p)], text=True, capture_output=True, timeout=20)
@@ -1719,7 +1724,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
         if peres.returncode != 0:
             raise AssertionError(f"emit-c boc_parallel failed: {peres.stderr}")
         par_tsan = td / "boc_parallel_tsan"
-        pcr = subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread", "-pthread", str(par_c), "-o", str(par_tsan), "-lm"], text=True, capture_output=True)
+        pcr = subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread", "-pthread", *inc_flags, str(par_c), str(tsan_rt), "-o", str(par_tsan), "-lm"], text=True, capture_output=True)
         if pcr.returncode != 0:
             raise AssertionError(f"compile boc_parallel TSan failed: {pcr.stderr}")
         prr = subprocess.run([str(par_tsan)], text=True, capture_output=True, timeout=20)
@@ -1742,7 +1747,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             we = run_cmd([str(rainc), "emit-c", "--mode", "bin", wrel, "-o", str(wc)])
             if we.returncode != 0:
                 raise AssertionError(f"emit-c {wrel} failed: {we.stderr}")
-            wcr = subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread", "-pthread", str(wc), "-o", str(wbin), "-lm"], text=True, capture_output=True)
+            wcr = subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread", "-pthread", *inc_flags, str(wc), str(tsan_rt), "-o", str(wbin), "-lm"], text=True, capture_output=True)
             if wcr.returncode != 0:
                 raise AssertionError(f"compile {wrel} TSan failed: {wcr.stderr}")
             wrr = subprocess.run([str(wbin)], text=True, capture_output=True, timeout=20)
@@ -1753,8 +1758,6 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
                 pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
             if wrr.returncode != 0 or [ln.strip() for ln in wrr.stdout.strip().splitlines()] != wwant:
                 raise AssertionError(f"{wrel} TSan failed rc={wrr.returncode} out={wrr.stdout!r} err={wrr.stderr!r}")
-        sys.path.insert(0, str(RAIN_CLI.parent))
-        import rain
         for name, expected in [("resp_db", "1111"), ("telemetry_node", "2225"), ("http_gateway", "1300")]:
             source = (REPO_ROOT / "examples" / "workloads" / f"{name}.rain").resolve()
             order, deps = rain.collect_module_order(source)
@@ -1773,7 +1776,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
                 compiled.append(c_file)
             exe = td / f"{name}_tsan"
             subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread",
-                            "-pthread", *compiled, "-o", exe, "-lm"], check=True)
+                            "-pthread", *inc_flags, *compiled, str(tsan_rt), "-o", exe, "-lm"], check=True)
             result = subprocess.run([exe], text=True, capture_output=True, timeout=30)
             if result.returncode != 0 or result.stdout.splitlines() != [expected]:
                 raise AssertionError(f"{name} TSan failed: {result.stdout!r} {result.stderr}")
@@ -3012,6 +3015,7 @@ def audit_tiger_style() -> None:
     assert_count = 0
     col_targets = (
         sorted(src_dir.glob("*.[ch]"))
+        + sorted((REPO_ROOT / "runtime").glob("*.[ch]"))
         + sorted((REPO_ROOT / "grammar").glob("*.[cy]"))
         + sorted((REPO_ROOT / "grammar").glob("*.py"))
         + sorted((REPO_ROOT / "tools").glob("*.py"))
@@ -3023,7 +3027,7 @@ def audit_tiger_style() -> None:
             if len(line) > 100:
                 col_violations.append(f"{rel}:{idx}: length {len(line)} > 100")
 
-    for p in sorted(src_dir.glob("*.[ch]")):
+    for p in sorted(src_dir.glob("*.[ch]")) + sorted((REPO_ROOT / "runtime").glob("*.[ch]")):
         rel = p.relative_to(REPO_ROOT).as_posix()
         lines = p.read_text().splitlines()
         for idx, line in enumerate(lines, 1):
@@ -4806,7 +4810,7 @@ def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
         if ec.returncode != 0 or '#line 2 "' not in c_file.read_text():
             raise AssertionError(f"v05c #line emission failed: {ec.stderr}")
         cc_r = run_cmd(
-            [rain_tool.find_cc(), "-std=c17", "-g", "-O0", "-c", str(c_file), "-o", str(o_file)],
+            [rain_tool.find_cc(), "-std=c17", "-g", "-O0", "-I", str(REPO_ROOT / "runtime"), "-c", str(c_file), "-o", str(o_file)],
             env=env,
         )
         if cc_r.returncode != 0:
@@ -5574,10 +5578,13 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
         if er.returncode != 0:
             raise AssertionError(f"v06c fp_fast emit-c failed: {er.stderr}")
         ctext = fp_c.read_text()
+        if '#include "rain_rt.h"' not in ctext:
+            raise AssertionError("v06c emitted C missing #include \"rain_rt.h\"")
+        rt_hdr = (REPO_ROOT / "runtime" / "rain_rt.h").read_text()
         for operation in ("return fma(a, b, c);", "return sqrt(x);"):
-            if operation not in ctext:
+            if operation not in rt_hdr:
                 raise AssertionError(f"v06c Float64 fast-path missing {operation}")
-        if "double c = rain_float_canon(x);" not in ctext:
+        if "double c = rain_float_canon(x);" not in rt_hdr:
             raise AssertionError("v06c missing boundary rain_float_canon")
 
         ka_prog = td / "http_keepalive.rain"
@@ -5987,6 +5994,43 @@ def check_phase2_typed_errors_and_map_err(cache_dir: pathlib.Path) -> None:
     print("PASS [v0.8b typed std/Tls errors + map_err] 0 Result(_, Int) in std/, 11 derive(Eq) error enums, linear-safe map_err + 6 negative gates")
 
 
+def check_v09_phase0_runtime_archive(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
+    sys.path.insert(0, str(RAIN_CLI.parent))
+    import rain
+    rainc = rain.ensure_rainc(cache_dir)
+    with tempfile.TemporaryDirectory(prefix="rain-v09-p0-") as tmpd:
+        td = pathlib.Path(tmpd)
+        fib_c = td / "fib.c"
+        ec = run_cmd([str(rainc), "emit-c", "--mode", "bin", "examples/fibonacci.rain", "-o", str(fib_c)], env=env)
+        if ec.returncode != 0:
+            raise AssertionError(f"v0.9-0 emit-c fibonacci failed: {ec.stderr}")
+        ctext = fib_c.read_text(encoding="utf-8")
+        clines = ctext.splitlines()
+        if '#include "rain_rt.h"' not in ctext or len(clines) > 200:
+            raise AssertionError(f"v0.9-0 expected compact emitted C <= 200 lines, got {len(clines)}")
+        br = run_cmd([sys.executable, "-B", str(RAIN_CLI), "build", "--release", "examples/fibonacci.rain"], env=env)
+        if br.returncode != 0:
+            raise AssertionError(f"v0.9-0 release build fibonacci failed: {br.stderr}")
+        bin_p = pathlib.Path(br.stdout.strip().splitlines()[-1].removeprefix("BUILT "))
+        size_b = bin_p.stat().st_size
+        max_size_b = 49152 if sys.platform == "darwin" else 20480
+        if size_b > max_size_b:
+            raise AssertionError(
+                f"v0.9-0 fibonacci --release binary bloated: {size_b} > {max_size_b} bytes"
+            )
+        rr = subprocess.run([str(bin_p)], text=True, capture_output=True, env=env, timeout=15)
+        if rr.returncode != 0 or rr.stdout.splitlines() != ["55", "55", "832040"]:
+            raise AssertionError(f"v0.9-0 fibonacci --release output mismatch: {rr.stdout!r} {rr.stderr!r}")
+        rt_arcs = list((cache_dir / "runtime").glob("librain_rt-*.a"))
+        if not rt_arcs:
+            raise AssertionError("v0.9-0 expected cached runtime archive under cache_dir/runtime/")
+    print(
+        f"PASS [v0.9-0 runtime archive] fib.c={len(clines)} lines, "
+        f"fib --release={size_b}B (<={max_size_b}B), {len(rt_arcs)} cached librain_rt archive(s)"
+    )
+
+
 def main() -> int:
     default_tier = os.environ.get("RAIN_TEST_TIER", "full")
     if default_tier not in ("fast", "full"):
@@ -6037,6 +6081,7 @@ def main() -> int:
         check_v06c_float_and_std(cache_dir)
         check_v06d_lsp_lock_and_gateway(cache_dir, tier)
         check_phase2_typed_errors_and_map_err(cache_dir)
+        check_v09_phase0_runtime_archive(cache_dir)
         suites = [f"pr4_{s}.py" for s in ("loops", "emitter", "traits", "io", "library", "tooling")]
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr5_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr7_*.py"))

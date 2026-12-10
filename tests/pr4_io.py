@@ -42,6 +42,8 @@ static int checked_wait(int ep, struct epoll_event *ev, int count, int ms) {
 #define write checked_write
 #define main rain_example_main
 #include "runtime.c"
+#include "rain_rt_sim.c"
+#include "rain_rt_sys.c"
 #undef main
 #undef write
 #undef malloc
@@ -241,11 +243,14 @@ def main():
         env.update(UBSAN_OPTIONS="halt_on_error=1", RAIN_CHECK_LEAKS="1")
         for name, flags in (("native", []), ("sim", ["-DRAIN_SIM_MODE"])):
             binary = work / name
+            inc_flags, rt_arc = rain.runtime_compile_args(
+                cache, sanitize=True, sim=(name == "sim")
+            )
             subprocess.run([
                 rain.find_cc(), "-std=c17", "-Wall", "-Wextra", "-Werror",
                 "-Wno-unused-function", "-Wno-unused-variable", "-ffp-contract=off",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g", "-O1",
-                *flags, harness, "-pthread", "-lm", "-o", binary,
+                *flags, *inc_flags, harness, rt_arc, "-pthread", "-lm", "-o", binary,
             ], check=True, cwd=work, timeout=90)
             subprocess.run([binary], check=True, cwd=work, env=env, timeout=30)
             print(f"{name} I/O contracts: passed", flush=True)

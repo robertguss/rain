@@ -25,6 +25,7 @@ static struct dirent *read_entry(DIR *dir) {
 #define readdir read_entry
 #define main rain_example_main
 #include "runtime.c"
+#include "rain_rt_v06.c"
 #undef main
 #undef readdir
 
@@ -121,7 +122,8 @@ int main(void) {
 def main():
     with tempfile.TemporaryDirectory(prefix="rain-pr5-dirs-", dir="/tmp") as name:
         work = Path(name)
-        compiler = rain.ensure_rainc(Path(os.environ.get("RAIN_CACHE_DIR", work / "cache")))
+        cache = Path(os.environ.get("RAIN_CACHE_DIR", work / "cache"))
+        compiler = rain.ensure_rainc(cache)
         fixture = work / "fixture.rain"
         fixture.write_text("module Fixture\nfn main() -> Int { return 0 }\n")
         subprocess.run([compiler, "emit-c", fixture, "-o", work / "runtime.c"], check=True)
@@ -131,11 +133,14 @@ def main():
         env["UBSAN_OPTIONS"] = "halt_on_error=1"
         for backend, flags in (("native", []), ("sim", ["-DRAIN_SIM_MODE"])):
             binary = work / backend
+            inc_flags, rt_arc = rain.runtime_compile_args(
+                cache, sanitize=True, sim=(backend == "sim")
+            )
             subprocess.run([
                 rain.find_cc(), "-std=c17", "-Werror", "-Wall", "-Wextra",
                 "-Wno-unused-variable", "-Wno-unused-function", "-ffp-contract=off",
                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g", "-O1",
-                *flags, harness, "-pthread", "-lm", "-o", binary,
+                *flags, *inc_flags, harness, rt_arc, "-pthread", "-lm", "-o", binary,
             ], check=True, timeout=90)
             subprocess.run([binary], cwd=work, env=env, check=True, timeout=15)
             print(f"{backend} directory contracts: passed", flush=True)

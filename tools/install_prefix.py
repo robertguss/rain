@@ -66,8 +66,9 @@ def install_prefix(prefix: pathlib.Path, cc: str) -> None:
     tools_dst = share_dir / "tools"
     std_dst = share_dir / "std"
     src_dst = share_dir / "src"
+    runtime_dst = share_dir / "runtime"
 
-    for d in (bin_dir, libexec_dir, tools_dst, std_dst, src_dst):
+    for d in (bin_dir, libexec_dir, tools_dst, std_dst, src_dst, runtime_dst):
         d.mkdir(parents=True, exist_ok=True)
 
     compile_rainc(cc, libexec_dir / "rainc")
@@ -84,6 +85,16 @@ def install_prefix(prefix: pathlib.Path, cc: str) -> None:
 
     for name in rain.SRC_NAMES:
         shutil.copy2(REPO_ROOT / "src" / name, src_dst / name)
+
+    for name in rain.RUNTIME_NAMES:
+        shutil.copy2(REPO_ROOT / "runtime" / name, runtime_dst / name)
+
+    rain.build_runtime_archive_to(
+        libexec_dir / "librain_rt_dev.a", runtime_dst, cc, release=False
+    )
+    rain.build_runtime_archive_to(
+        libexec_dir / "librain_rt_rel.a", runtime_dst, cc, release=True
+    )
 
 
 def main() -> int:

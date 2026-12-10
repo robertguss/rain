@@ -93,12 +93,22 @@ def main() -> int:
 
         launcher = prefix / "bin" / "rain"
         prebuilt = prefix / "libexec" / "rain" / "rainc"
+        rt_dev = prefix / "libexec" / "rain" / "librain_rt_dev.a"
+        rt_rel = prefix / "libexec" / "rain" / "librain_rt_rel.a"
         assert launcher.is_file() and os.access(launcher, os.X_OK), "missing executable bin/rain"
         assert prebuilt.is_file() and os.access(prebuilt, os.X_OK), "missing libexec/rain/rainc"
+        assert rt_dev.is_file() and rt_dev.stat().st_size > 0, "missing libexec/rain/librain_rt_dev.a"
+        assert rt_rel.is_file() and rt_rel.stat().st_size > 0, "missing libexec/rain/librain_rt_rel.a"
         std_installed = sorted((prefix / "share" / "rain" / "std").glob("*.rain"))
         assert len(std_installed) == 12, f"expected 12 std modules, got {len(std_installed)}"
         src_installed = list((prefix / "share" / "rain" / "src").glob("*.[ch]"))
-        assert len(src_installed) >= 28, f"expected >= 28 src files, got {len(src_installed)}"
+        assert len(src_installed) == len(rain_cli.SRC_NAMES), (
+            f"expected {len(rain_cli.SRC_NAMES)} src files, got {len(src_installed)}"
+        )
+        rt_installed = list((prefix / "share" / "rain" / "runtime").glob("*.[ch]"))
+        assert len(rt_installed) == len(rain_cli.RUNTIME_NAMES), (
+            f"expected {len(rain_cli.RUNTIME_NAMES)} runtime files, got {len(rt_installed)}"
+        )
         prefix_before = snapshot_tree(prefix)
 
         env = os.environ.copy()

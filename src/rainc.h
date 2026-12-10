@@ -913,16 +913,6 @@ void c_safe_ident(const char *name, char buf[96]);
 void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
 void emit_runtime_preamble(RainArena *arena, FILE *out, const Program *prog,
                            MapSetTable *mst, DiagList *dl);
-void emit_sim_core_runtime(FILE *out);
-void emit_fiber_context(FILE *out);
-void emit_fiber_runtime(FILE *out);
-void emit_signal_runtime(FILE *out);
-void emit_sim_io_runtime(FILE *out);
-void emit_cap_runtime(FILE *out);
-void emit_sys_runtime(FILE *out);
-void emit_v06_runtime(FILE *out);
-void emit_list_ops_for(FILE *out, const Program *prog, const char *tn, const TypeRef *elem_ty);
-void emit_map_seed_runtime(FILE *out);
 void emit_all_map_set_ops(FILE *out, const Program *prog, const MapSetTable *mst);
 
 #endif
