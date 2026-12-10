@@ -10,7 +10,7 @@ Where they split is fundamental: **Zig trusts the programmer with manual memory 
 
 ## Key Architectural Differences
 
-| Area | Rain (`v0.8a`) | Zig (`0.15` / `0.16`) |
+| Area | Rain (`v0.8.0`) | Zig (`0.15` / `0.16`) |
 | --- | --- | --- |
 | **Memory safety** | Compile-time safe: `read`/`inout`/`take` aliasing, inferred regions, linear must-consume resources, zero dangling pointers | Manual lifetime management; runtime safety checks in `Debug`/`ReleaseSafe` (bounds, overflow, null, alignment); use-after-free is not prevented at compile time |
 | **Explicit capabilities** | Lexical effect rows (`with Net, Files, Clock, Signal, Ffi`) + lexical `handle` blocks (zero parameter threading across every call) | Explicit parameter passing: `allocator: std.mem.Allocator` and (in Zig 0.16+) `io: std.Io` (`Io.Threaded`, experimental `Io.Evented`, `Io.Uring`, `Io.failing`) |
@@ -19,7 +19,7 @@ Where they split is fundamental: **Zig trusts the programmer with manual memory 
 | **Concurrency** | Scoped `with cown` + deadlock-free `when` + structured `scope` M:N fibers | Zig 0.16 `io.async` / `io.concurrent` futures + `Group` / `Queue(T)` + manual mutexes/atomics |
 | **Deterministic simulation** | Built into `rain sim` for every program (single-token scheduler, net/disk/OOM/crash faults, 1-minimal trace shrinking) | Built in user space on top of custom `Io`/time abstractions (as in TigerBeetle's VOPR) |
 | **C interop & cross-compilation** | Audited C-ABI `extern fn ... with Ffi` with SHA-256 manifests, `-MMD` header pinning, `.init_array` ban, and `MXCSR`/`FPCR` guards | Best-in-class direct `@cImport` / C ABI compatibility and bundled `zig cc` cross-compiler for dozens of targets |
-| **Formal verification** | 34 tamper-locked Lean 4 soundness proofs + dual TLA+ TLC models + Bison IELR(1) `%expect 0` | Testing, fuzzing, and runtime safety modes (no mechanized proof suite) |
+| **Formal verification** | 37 tamper-locked Lean 4 soundness proofs (`--emit-certs`) + dual TLA+ TLC models + Bison IELR(1) `%expect 0` | Testing, fuzzing, and runtime safety modes (no mechanized proof suite) |
 
 ---
 

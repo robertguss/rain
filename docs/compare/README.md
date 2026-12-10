@@ -1,6 +1,6 @@
 # Comparing Rain
 
-Rain is a pre-1.0 native systems programming language (`v0.8a`) built around a specific set of bets: memory safety without lifetime annotations, deadlock-free concurrency without `async`/`await` coloring, explicit OS capabilities, built-in deterministic fault simulation, and a tiny zero-dependency C17 compiler backed by Lean 4 and TLA+ proofs.
+Rain is a pre-1.0 native systems programming language (`v0.8.0`) built around a specific set of bets: memory safety without lifetime annotations, deadlock-free concurrency without `async`/`await` coloring, explicit OS capabilities, built-in deterministic fault simulation, and a tiny zero-dependency C17 compiler backed by Lean 4 and TLA+ proofs.
 
 Mainstream languages made different trade-offs and have years of production ecosystems behind them. These pages compare Rain's actual implemented design and measured benchmarks against four popular systems languages — and state plainly where each of them is stronger today.
 
@@ -16,7 +16,7 @@ Mainstream languages made different trade-offs and have years of production ecos
 | **Capabilities & I/O** | Lexical effect rows (`with Net, Files, ...`) + mockable lexical `handle` | Ambient `std` I/O (capability isolation via crates like `cap-std`) | Ambient `std` I/O (interfaces passed manually) | Explicit `std.Io` interface (Zig 0.16+) and explicit `Allocator` | Ambient libc/syscalls |
 | **Deterministic fault testing** | Built-in `rain sim` (single-token scheduler, net/disk/OOM/crash faults, trace shrinking) | External crates (`madsim`, `turmoil`, `loom`, `shuttle`) | `testing/synctest` (Go 1.25 fake clock/bubble); faults are hand-built | Hand-built VOPR simulators (pioneered by TigerBeetle) | Hand-built simulators |
 | **Build cache & artifacts** | Single global LRU cache (`~/.cache/rain`), 0 bytes written to repo | Per-repo `target/` directories (often GBs across workspaces) | Shared Go build & module cache | Global/local cache (`--cache-dir`), built-in C/C++ cross-compiler | Build-system dependent (`make`, `cmake`, `ninja`) |
-| **Formal verification** | 34 locked Lean 4 proofs + dual TLA+ TLC models + Bison IELR(1) `%expect 0` | External tools (`Kani`, `Verus`, `Prusti`, `Miri`) | External linters + dynamic `-race` detector | Runtime safety checks + fuzzing | External analyzers (`Frama-C`, `CBMC`, sanitizers) |
+| **Formal verification** | 37 locked Lean 4 proofs (`--emit-certs`) + dual TLA+ TLC models + Bison IELR(1) `%expect 0` | External tools (`Kani`, `Verus`, `Prusti`, `Miri`) | External linters + dynamic `-race` detector | Runtime safety checks + fuzzing | External analyzers (`Frama-C`, `CBMC`, sanitizers) |
 | **Production maturity** | Experimental pre-1.0 (macOS Apple Silicon & Linux only) | Production-ready, massive `crates.io` ecosystem | Production-ready, huge cloud/networking ecosystem | Rapidly maturing pre-1.0, strong C toolchain & cross-compilation | Universal industry standard across OS kernels, embedded, and ABIs |
 
 ---

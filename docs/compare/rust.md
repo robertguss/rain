@@ -8,7 +8,7 @@ Rust proved that systems software does not have to choose between C-level perfor
 
 ## Key Architectural Differences
 
-| Area | Rain (`v0.8a`) | Rust |
+| Area | Rain (`v0.8.0`) | Rust |
 | --- | --- | --- |
 | **Borrowing & lifetimes** | Flat call-site modes (`read`, `inout`, `take`); regions `[r]` appear only on view/handle signatures, never at call sites | Full affine borrow checker with `'a` lifetimes, `RefCell`/`Rc`/`Arc`, and `&` / `&mut` references |
 | **Graphs & cyclic structures** | Monotonic `Arena(T)` + region-branded `Handle(T, r)` (`a[h]` is infallible; `freeze(take a)` shares lock-free across threads) | Requires indices, `Rc`/`Arc`, `unsafe`, or arena crates (`slotmap`, `typed-arena`) |
@@ -115,19 +115,31 @@ fn run_transfers() -> i64 {
 
 ## Measured Head-to-Head Benchmarks
 
-All numbers below come directly from Rain's committed pressure-test and spike reports — never estimates:
+All numbers below come directly from verified, bit-for-bit identical executions — never estimates.
+
+### Single-Machine Release Benchmarks (`v0.8.0`, Linux x86-64, AMD EPYC 9554P)
+
+5-run median comparing **Rain `v0.8.0` `--release`** (prebuilt `-O3` `rainc` + `clang 18.1.3 -O3 -flto=thin`) against **Rust `1.100.0`** (`rustc -C opt-level=3 -C lto=thin`), with bit-identical checksums across all implementations:
+
+| Benchmark | Rain (`--release`) | Rust (`-O3 -C lto=thin`) | Relative Speed & Footprint |
+| --- | --- | --- | --- |
+| **Numeric stencil (100M bounds-checked ops)** | **111.78 ms**, **3.05 MiB RSS**, **16.3 KiB** | 111.53 ms, 3.61 MiB RSS, 2,082 KiB | **1.00×** parity; **128×** smaller binary |
+| **Big-endian `wire(be)` + `Float64` decode (50M frames / 1.2 GB)** | 37.83 ms (`31.7 GB/s`), **7.19 MiB RSS** | **32.59 ms** (`36.8 GB/s`), 7.56 MiB RSS | Rust **1.16×** faster |
+| **Comparator sort (500K `i64`s, captured XOR closure)** | 18.56 ms (Introsort), **5.19 MiB RSS** | **10.28 ms** (`sort_unstable_by` / `ipnsort`), 5.89 MiB RSS | Rust **1.81×** faster |
+| **String HashMap (100K insert + 200K lookup)** | 56.83 ms (Robin Hood + 32B SSO), 15.30 MiB RSS | **35.44 ms** (SIMD SwissTable + borrowed `&str`), **14.66 MiB RSS** | Rust **1.60×** faster |
+| **1,000 simultaneous loopback TCP connections (barrier hold + echo)** | **269.64 ms**, **6.40 MiB RSS**, **44.5 KiB** (`IoUring` M:N fibers) | 315.97 ms, 11.38 MiB RSS, 2,368 KiB (`std::thread`, no `tokio`) | Rain **1.17×** faster, **1.78×** less RAM, **53×** smaller binary |
+| **Cold single-file release compile (3 common workloads avg)** | **423 ms** (0 B repo bloat) | 1,725 ms | Rain **4.08×** faster compile |
+
+### Multi-Module Build & Prior Milestone Measurements
 
 | Benchmark | Rain (`--release`) | Rust (`rustc -O`) | Source Report |
 | --- | --- | --- | --- |
 | **20-module warm edit build (Apple M3 Max)** | **107.1 ms** (0 B repo bloat) | 145.0 ms (10.1 MB `target/`) | [Spike 3](../../spikes/03-codegen-and-cache/REPORT.md) |
 | **20-module cold release build (Apple M3 Max)** | **242.9 ms** (`-O3`) / **662.7 ms** (`ThinLTO`) | 1,053.7 ms | [Spike 3](../../spikes/03-codegen-and-cache/REPORT.md) |
 | **20-module release runtime (5-trial median)** | **54.85 ms** (`ThinLTO`) | **54.77 ms** | [Spike 3](../../spikes/03-codegen-and-cache/REPORT.md) |
-| **`Map(Bytes, Bytes)` 50K insert + 50K lookup** | **19.92 ms**, **10.81 MiB RSS** | **16.22 ms**, **9.64 MiB RSS** | [v0.5 Pressure Test](../research/11-v05-pressure-test.md) |
-| **Boundary-canon `Float64` + `wire(be)` scan (20.48M frames)** | **56–57 ms** (`8.78 GB/s`) | 72 ms (`mul_add`) | [v0.6 Pressure Test](../research/13-v06-pressure-test.md) |
-| **Comparator sort (200K `Int`s, captured XOR mask)** | **6 ms** median (specialized Introsort) | **2.86 ms** (`sort_unstable_by`) | [v0.7 Pressure Test](../research/15-v07-pressure-test.md) |
-| **1,050 concurrent loopback TCP connections** | **2,947 conn/s**, **6.67 MiB RSS**, **5 OS threads** (`IoUring` fibers; v0.8a scales to **5,000 conns at 7,782 conn/s** on 9 OS threads) | 1,966 conn/s, 12.14 MiB RSS, 1,051 OS threads (1-thread/conn baseline) | [v0.7](../research/15-v07-pressure-test.md) / [v0.8a](../research/17-v08-phase1-results.md) |
+| **5,000 simultaneous loopback TCP connections (v0.8a)** | **7,782 conn/s** on 9 OS threads (`10,000+` live fibers) | — | [v0.8 Phase 1](../research/17-v08-phase1-results.md) |
 
-*Honest note on the benchmarks:* Rust's `sort_unstable_by` (drift/ipnsort) is still ~2.1× faster than Rain's specialized Introsort, and Rust's `HashMap` beat Rain's Robin Hood `Map` by ~1.23× on throughput. The 1,050-connection test compared Rain's M:N fibers against a one-OS-thread-per-connection Rust baseline rather than `tokio`.
+*Honest note on the benchmarks:* Rust's branchless `ipnsort` is `1.81×` faster than Rain's scalar Introsort, and Rust's SIMD SwissTable `HashMap` with borrowed `&str` lookups beats Rain's scalar Robin Hood `Map(Bytes, Bytes)` (which currently copies keys into owned 32B SSO `Bytes` on lookup) by `1.60×`. The 1,000-connection TCP test compared Rain's built-in M:N fibers against Rust's stdlib `std::thread` rather than external `tokio`.
 
 ---
 
@@ -135,5 +147,5 @@ All numbers below come directly from Rain's committed pressure-test and spike re
 
 - **Production maturity & ecosystem:** `crates.io`, `rust-analyzer`, `clippy`, `cargo audit`, and battle-tested `tokio`/`hyper`/`rustls`/`serde` have no equivalent in pre-1.0 Rain.
 - **First-class closures & combinators:** Rust lets you return closures, store `Box<dyn Fn>`, and compose zero-cost iterator pipelines freely. Rain intentionally restricts closures to non-escaping stack callbacks.
-- **Typed error ergonomics today:** Rain's compiler supports generic `Result(T, E)` and data-carrying enums, but Rain's `std/` modules still currently return integer error codes (`Result(T, Int)` — scheduled for replacement in v0.8 Phase 2). Rust's `Result<T, E>` + `?` + `thiserror` is dramatically nicer today.
+- **Error conversion ergonomics & container tuning:** Rain `v0.8.0` ships typed `derive(Eq)` error enums across 100% of `std/` + `Tls` with linear-safe `map_err`, closing the old `Result(T, Int)` gap, but Rust's `?` + `From` trait conversions + `thiserror` remain smoother across heterogeneous error hierarchies, and Rust's stdlib `HashMap` (`hashbrown`) and `ipnsort` are substantially more tuned than Rain's first-generation containers.
 - **Platform reach & low-level control:** Rust supports Windows, embedded bare-metal (`no_std`), WebAssembly, SIMD intrinsics, and inline assembly. Rain currently targets macOS Apple Silicon and Linux (`x86_64` and `aarch64` verified in dual-OS CI) and depends on external `clang`.

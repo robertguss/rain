@@ -65,15 +65,18 @@ def build_module_doc(
         bucket = kind_to_key.get(sym.get("kind", ""))
         if bucket is None:
             continue
-        grouped[bucket].append(
-            {
-                "name": sym["name"],
-                "kind": sym["kind"],
-                "line": sym["line"],
-                "signature": sym["signature"],
-                "effects": list(sym.get("effects", [])),
-            }
-        )
+        entry: Dict[str, Any] = {
+            "name": sym["name"],
+            "kind": sym["kind"],
+            "line": sym["line"],
+            "signature": sym["signature"],
+            "effects": list(sym.get("effects", [])),
+        }
+        if "fields" in sym:
+            entry["fields"] = list(sym["fields"])
+        if "variants" in sym:
+            entry["variants"] = list(sym["variants"])
+        grouped[bucket].append(entry)
     for bucket in grouped.values():
         bucket.sort(key=lambda item: (item["line"], item["name"]))
     doc = {
@@ -102,6 +105,12 @@ def render_module_markdown(doc: Dict[str, Any]) -> str:
             effs = item["effects"]
             eff_text = f" — effects: `{', '.join(effs)}`" if effs else ""
             lines.append(f"- `{item['signature']}` (line {item['line']}){eff_text}")
+            for field in item.get("fields", []):
+                lines.append(f"  - `{field['name']}: {field['type']}`")
+            for var in item.get("variants", []):
+                payload = var.get("payload", [])
+                vsig = f"{var['name']}({', '.join(payload)})" if payload else var["name"]
+                lines.append(f"  - `{vsig}`")
         lines.append("")
     if not any_section:
         lines.append("_No public symbols exported._")

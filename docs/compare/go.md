@@ -8,7 +8,7 @@ Go won cloud and networking infrastructure by refusing to overcomplicate everyda
 
 ## Key Architectural Differences
 
-| Area | Rain (`v0.8a`) | Go (`1.25+`) |
+| Area | Rain (`v0.8.0`) | Go (`1.27+`) |
 | --- | --- | --- |
 | **Memory management** | Zero GC: 32B SSO `Bytes` + auto-dropped `Owned` structs + explicit linear cleanup (`with ... close`, `defer`) | Concurrent tracing garbage collector (low-latency, but still allocates, traces, and adds RSS overhead) |
 | **Null & error safety** | No `null`/`nil` pointers; explicit `Result(T, E)` is `must_use`; functions omitting `with Panic` cannot panic or overflow | Zero-value `nil` pointers/interfaces/maps can panic at runtime; ignored `err` returns require linters |
@@ -128,9 +128,24 @@ Rain's `rain sim` starts from a broader premise inspired by FoundationDB and Tig
 
 ---
 
+## Measured Head-to-Head Benchmarks (`v0.8.0`, Linux x86-64, AMD EPYC 9554P)
+
+5-run median comparing **Rain `v0.8.0` `--release`** against **Go `1.27.4`** (`go build` with warmed stdlib cache), verified with bit-identical checksums:
+
+| Benchmark | Rain (`--release`) | Go (`1.27.4`) | Notes |
+| --- | --- | --- | --- |
+| **Numeric stencil (100M ops)** | **111.78 ms**, **3.05 MiB RSS**, **16.3 KiB** | 111.58 ms, 3.44 MiB RSS, 2,296 KiB | Parity on speed; **141×** smaller binary |
+| **Big-endian `wire(be)` + `Float64` (50M frames / 1.2 GB)** | **37.83 ms** (`31.7 GB/s`), **7.19 MiB RSS** | 45.11 ms (`26.6 GB/s`), 7.82 MiB RSS | Rain **1.19×** faster |
+| **Comparator sort (500K `i64`s, XOR closure)** | **18.56 ms**, **5.19 MiB RSS** | 55.06 ms (`slices.SortFunc`), 6.08 MiB RSS | Rain **2.97×** faster (specialized closure) |
+| **String HashMap (100K put + 200K get)** | 56.83 ms, 15.30 MiB RSS | **45.83 ms** (SwissTable), **14.07 MiB RSS** | Go **1.24×** faster |
+| **1,000 simultaneous loopback TCP connections** | 269.64 ms, **6.40 MiB RSS**, **44.5 KiB** | **182.76 ms**, 8.72 MiB RSS, 3,339 KiB | Go **1.48×** faster; Rain **1.36×** less RAM & **75×** smaller binary |
+| **Cold single-file release compile (3 common workloads avg)** | 423 ms | **133 ms** (warmed stdlib cache) | Go **3.18×** faster cold release compile |
+
+---
+
 ## Where Go Wins Decisively Today
 
 - **Ecosystem & standard library:** Go ships production-grade `net/http` (HTTP/1.1 + HTTP/2), pure-Go `crypto/tls`, `database/sql`, profiling (`pprof`), execution tracing, and a massive module ecosystem. Rain's `std/` currently has 12 focused modules and relies on an audited OpenSSL 3 FFI kit for TLS 1.3.
-- **Runtime maturity:** Go's M:N scheduler has over a decade of production tuning across millions of concurrent goroutines, preemptive scheduling, and rich runtime profiling. Rain's v0.8a work-stealing scheduler (`O(1)` FD table, timer min-heap, non-blocking async DNS, `10,000+` verified live fibers, `5,000` live loopback connections at `7,782 conn/s`) is cooperative rather than preemptive and still pre-1.0.
+- **Runtime maturity:** Go's M:N scheduler has over a decade of production tuning across millions of concurrent goroutines, preemptive scheduling, and rich runtime profiling. Rain's v0.8 work-stealing scheduler (`O(1)` FD table, timer min-heap, non-blocking async DNS, `10,000+` verified live fibers, `5,000` live loopback connections at `7,782 conn/s`) is cooperative rather than preemptive and still pre-1.0.
 - **Simplicity of mental model:** Go has almost no ownership rules to learn. Rain's `Free`/`Owned`/`Linear` taxonomy and Wuffs bounds proving catch far more bugs at compile time, but they demand more upfront precision from the author.
 - **Cross-compilation & Windows support:** `GOOS=windows GOARCH=amd64 go build` works out of the box from any laptop. Rain currently targets macOS Apple Silicon and Linux.

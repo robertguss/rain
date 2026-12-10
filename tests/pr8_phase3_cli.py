@@ -233,8 +233,19 @@ def main() -> int:
             f["name"] == "emit_stdio" and set(f["effects"]) == {"Clock", "Stdio"}
             for f in by_mod["Log"]["functions"]
         )
-        assert any(e["name"] == "HttpError" for e in by_mod["Http"]["enums"])
+        http_err = next(e for e in by_mod["Http"]["enums"] if e["name"] == "HttpError")
+        assert {"name": "Smuggling", "payload": []} in http_err["variants"], http_err
+        assert {"name": "Io", "payload": ["Int"]} in http_err["variants"], http_err
+        http_req = next(s for s in by_mod["Http"]["structs"] if s["name"] == "HttpReqView")
+        assert {"name": "method", "type": "Slice(r)"} in http_req["fields"], http_req
+        assert {"name": "keep_alive", "type": "Bool"} in http_req["fields"], http_req
+        json_val = next(e for e in by_mod["Json"]["enums"] if e["name"] == "JsonVal")
+        assert {"name": "JNum", "payload": ["Float64"]} in json_val["variants"], json_val
+        assert {"name": "JArr", "payload": ["Int", "Int"]} in json_val["variants"], json_val
         assert any(s["name"] == "JsonDoc" for s in by_mod["Json"]["structs"])
+        http_md = run(["rain", "doc", str(prefix / "share" / "rain" / "std" / "http.rain")], work_dir, env)
+        assert http_md.returncode == 0, http_md.stderr
+        assert "- `method: Slice(r)`" in http_md.stdout and "- `Io(Int)`" in http_md.stdout, http_md.stdout
 
         prefix_after = snapshot_tree(prefix)
         assert prefix_after == prefix_before, (

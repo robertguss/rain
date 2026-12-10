@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v0.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Pre-1.0 release tag to publish (e.g. v0.8.1; defaults to github.ref_name)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v0.') || github.event.inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Verify pre-1.0 tag matches RAIN_VERSION
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          python3 -B - "$TAG" <<'PY'
+          import pathlib, re, sys
+
+          tag = sys.argv[1]
+          if not re.fullmatch(r"v0\.\d+\.\d+(-[a-z0-9.]+)?", tag):
+              raise SystemExit(f"refusing non-pre-1.0 tag: {tag}")
+          want = tag[1:]
+          src = pathlib.Path("tools/rain.py").read_text(encoding="utf-8")
+          m = re.search(r'^RAIN_VERSION\s*=\s*"([^"]+)"', src, re.MULTILINE)
+          if not m or m.group(1) != want:
+              got = m.group(1) if m else "<missing>"
+              raise SystemExit(f"tools/rain.py RAIN_VERSION={got!r} != tag {want!r}")
+          print(f"VERIFIED {tag} == RAIN_VERSION {want}")
+          PY
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: Rain ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+
+  homebrew:
+    name: Update Homebrew Tap
+    needs: [publish]
+    if: startsWith(github.ref, 'refs/tags/v0.') || github.event.inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Homebrew tap token
+        id: check_token
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "HOMEBREW_TAP_TOKEN is not set; skipping automatic formula bump. Add HOMEBREW_TAP_TOKEN (Contents: Read & Write on robertguss/homebrew-tap) to enable."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.check_token.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Update robertguss/homebrew-tap Formula/rain.rb
+        if: steps.check_token.outputs.enabled == 'true'
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          SRC_URL="https://github.com/robertguss/rain/archive/refs/tags/${TAG}.tar.gz"
+          curl -fsSL "$SRC_URL" -o /tmp/rain-src.tar.gz
+          tar -tzf /tmp/rain-src.tar.gz >/dev/null
+          SRC_SHA=$(sha256sum /tmp/rain-src.tar.gz | awk '{print $1}')
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/robertguss/homebrew-tap.git" /tmp/tap
+          python3 -B - "$SRC_URL" "$SRC_SHA" <<'PY'
+          import pathlib, re, sys
+
+          src_url, src_sha = sys.argv[1:3]
+          formula = pathlib.Path("packaging/homebrew/rain.rb").read_text(encoding="utf-8")
+          formula, n_url = re.subn(r'(?m)^  url "[^"]+"$', f'  url "{src_url}"', formula)
+          formula, n_sha = re.subn(r'(?m)^  sha256 "[^"]+"$', f'  sha256 "{src_sha}"', formula)
+          if n_url != 1 or n_sha != 1:
+              raise SystemExit(f"unexpected formula replacements: url={n_url}, sha256={n_sha}")
+          pathlib.Path("/tmp/tap/Formula/rain.rb").write_text(formula, encoding="utf-8")
+          PY
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c /tmp/tap/Formula/rain.rb
+          fi
+          cd /tmp/tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/rain.rb
+          if git diff --cached --quiet; then
+            echo "Formula already up to date for ${VERSION}."
+            exit 0
+          fi
+          git commit -m "rain ${VERSION}"
+          git push origin main

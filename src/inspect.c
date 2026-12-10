@@ -50,8 +50,77 @@ static uint32_t declaration(const RefWalker *rw, TokKind kw, const char *name, u
     return rw->count;
 }
 
+typedef struct {
+    const StructDef *sd;
+    const EnumDef *ed;
+    const FnDef *fn;
+} SymMeta;
+
+static void print_type_ref_chars(const TypeRef *ty, uint32_t depth) {
+    assert(ty != NULL);
+    if (depth >= RAIN_AST_DEPTH_MAX) { return; }
+    if (ty->fn_sig != NULL) {
+        const FnTypeSig *sig = ty->fn_sig;
+        fputs("fn(", stdout);
+        for (uint32_t k = 0u; k < sig->param_count; k++) {
+            if (k > 0u) { fputs(", ", stdout); }
+            if (sig->param_modes[k] == MODE_READ) { fputs("read ", stdout); }
+            else if (sig->param_modes[k] == MODE_INOUT) { fputs("inout ", stdout); }
+            print_type_ref_chars(sig->param_types[k], depth + 1u);
+        }
+        fputs(") -> ", stdout);
+        print_type_ref_chars(sig->ret_type, depth + 1u);
+        if ((sig->effects & EFF_PANIC) != 0u) { fputs(" with Panic", stdout); }
+        return;
+    }
+    json_print_chars(ty->name, strlen(ty->name));
+    uint32_t ac = type_arg_count(ty);
+    if (ac > 0u) {
+        putchar('(');
+        for (uint32_t k = 0u; k < ac; k++) {
+            if (k > 0u) { fputs(", ", stdout); }
+            print_type_ref_chars(type_arg_at(ty, k), depth + 1u);
+        }
+        putchar(')');
+    }
+}
+
+static void print_struct_fields_json(const StructDef *sd) {
+    assert(sd != NULL);
+    fputs(",\"fields\":[", stdout);
+    for (uint32_t i = 0u; i < sd->field_count; i++) {
+        if (i > 0u) { putchar(','); }
+        fputs("{\"name\":", stdout);
+        json_print_string(sd->fields[i].name);
+        fputs(",\"type\":\"", stdout);
+        print_type_ref_chars(sd->fields[i].type_ref, 0u);
+        fputs("\"}", stdout);
+    }
+    putchar(']');
+}
+
+static void print_enum_variants_json(const EnumDef *ed) {
+    assert(ed != NULL);
+    fputs(",\"variants\":[", stdout);
+    for (uint32_t i = 0u; i < ed->variant_count; i++) {
+        if (i > 0u) { putchar(','); }
+        fputs("{\"name\":", stdout);
+        json_print_string(ed->variants[i].name);
+        fputs(",\"payload\":[", stdout);
+        for (uint32_t f = 0u; f < ed->variants[i].field_count; f++) {
+            if (f > 0u) { putchar(','); }
+            putchar('"');
+            print_type_ref_chars(ed->variants[i].fields[f], 0u);
+            putchar('"');
+        }
+        fputs("]}", stdout);
+    }
+    putchar(']');
+}
+
 static void print_symbol(RefWalker *rw, TokKind kw, const char *kind, const char *name,
-                         uint32_t line, bool exported, const FnDef *fn) {
+                         uint32_t line, bool exported, SymMeta meta) {
+    const FnDef *fn = meta.fn;
     uint32_t i = declaration(rw, kw, name, line);
     if (i == rw->count) { return; }
     const Token *id = &rw->tokens[i];
@@ -87,6 +156,8 @@ static void print_symbol(RefWalker *rw, TokKind kw, const char *kind, const char
     json_print_chars(rw->tokens[start].start, (size_t)(end - rw->tokens[start].start));
     fputs("\",\"effects\":", stdout);
     print_effects_array(fn != NULL ? fn->effects : 0u);
+    if (meta.sd != NULL) { print_struct_fields_json(meta.sd); }
+    else if (meta.ed != NULL) { print_enum_variants_json(meta.ed); }
     putchar('}');
 }
 
@@ -108,10 +179,10 @@ static void print_origin(const Program *p, const char *module, uint32_t line) {
 
 static void print_selected_symbol(RefWalker *rw, bool imported, TokKind kw, const char *kind,
                                   const char *name, const char *module, uint32_t line,
-                                  bool exported, const FnDef *fn) {
+                                  bool exported, SymMeta meta) {
     bool local = strcmp(module, rw->prog->module_name) == 0;
     if (!imported && local) {
-        print_symbol(rw, kw, kind, name, line, exported, fn);
+        print_symbol(rw, kw, kind, name, line, exported, meta);
     } else if (imported && !local && program_has_import(rw->prog, module)) {
         if (!rw->first) { putchar(','); }
         rw->first = false;
@@ -120,6 +191,8 @@ static void print_selected_symbol(RefWalker *rw, bool imported, TokKind kw, cons
         fputs(",\"kind\":", stdout);
         json_print_string(kind);
         print_origin(rw->prog, module, line);
+        if (meta.sd != NULL) { print_struct_fields_json(meta.sd); }
+        else if (meta.ed != NULL) { print_enum_variants_json(meta.ed); }
         putchar('}');
     }
 }
@@ -128,29 +201,34 @@ static void print_symbols(RefWalker *rw, bool imported) {
     const Program *p = rw->prog;
     for (uint32_t i = 0u; i < p->struct_count; i++) {
         const StructDef *s = &p->structs[i];
+        SymMeta m = {s, NULL, NULL};
         print_selected_symbol(rw, imported, TK_STRUCT, "struct", s->name, s->origin_module,
-                              s->line, s->is_pub, NULL);
+                              s->line, s->is_pub, m);
     }
     for (uint32_t i = 0u; i < p->enum_count; i++) {
         const EnumDef *e = &p->enums[i];
+        SymMeta m = {NULL, e, NULL};
         print_selected_symbol(rw, imported, TK_ENUM, "enum", e->name, e->origin_module,
-                              e->line, e->is_pub, NULL);
+                              e->line, e->is_pub, m);
     }
     for (uint32_t i = 0u; i < p->trait_count; i++) {
         const TraitDef *t = &p->traits[i];
+        SymMeta m = {NULL, NULL, NULL};
         print_selected_symbol(rw, imported, TK_TRAIT, "trait", t->name, t->origin_module,
-                              t->line, t->is_pub, NULL);
+                              t->line, t->is_pub, m);
     }
     for (uint32_t i = 0u; i < p->const_count; i++) {
         const ConstDef *c = &p->consts[i];
+        SymMeta m = {NULL, NULL, NULL};
         print_selected_symbol(rw, imported, TK_CONST, "const", c->name, c->origin_module,
-                              c->line, c->is_pub, NULL);
+                              c->line, c->is_pub, m);
     }
     for (uint32_t i = 0u; i < p->fn_count; i++) {
         const FnDef *f = &p->fns[i];
         bool exported = f->is_pub && !f->is_extern && strcmp(f->name, "main") != 0;
+        SymMeta m = {NULL, NULL, f};
         print_selected_symbol(rw, imported, TK_FN, "function", f->name, f->origin_module,
-                              f->line, exported, f);
+                              f->line, exported, m);
     }
 }
 
