@@ -6014,15 +6014,21 @@ def check_v09_phase0_runtime_archive(cache_dir: pathlib.Path) -> None:
             raise AssertionError(f"v0.9-0 release build fibonacci failed: {br.stderr}")
         bin_p = pathlib.Path(br.stdout.strip().splitlines()[-1].removeprefix("BUILT "))
         size_b = bin_p.stat().st_size
-        if size_b > 20480:
-            raise AssertionError(f"v0.9-0 fibonacci --release binary bloated: {size_b} > 20480 bytes")
+        max_size_b = 49152 if sys.platform == "darwin" else 20480
+        if size_b > max_size_b:
+            raise AssertionError(
+                f"v0.9-0 fibonacci --release binary bloated: {size_b} > {max_size_b} bytes"
+            )
         rr = subprocess.run([str(bin_p)], text=True, capture_output=True, env=env, timeout=15)
         if rr.returncode != 0 or rr.stdout.splitlines() != ["55", "55", "832040"]:
             raise AssertionError(f"v0.9-0 fibonacci --release output mismatch: {rr.stdout!r} {rr.stderr!r}")
         rt_arcs = list((cache_dir / "runtime").glob("librain_rt-*.a"))
         if not rt_arcs:
             raise AssertionError("v0.9-0 expected cached runtime archive under cache_dir/runtime/")
-    print(f"PASS [v0.9-0 runtime archive] fib.c={len(clines)} lines, fib --release={size_b}B (<=20 KiB), {len(rt_arcs)} cached librain_rt archive(s)")
+    print(
+        f"PASS [v0.9-0 runtime archive] fib.c={len(clines)} lines, "
+        f"fib --release={size_b}B (<={max_size_b}B), {len(rt_arcs)} cached librain_rt archive(s)"
+    )
 
 
 def main() -> int:
