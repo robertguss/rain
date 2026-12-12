@@ -4,6 +4,7 @@ import Lex
 import Resolve
 import Borrow
 import Numeric
+import Indexing
 
 value struct Guard {
     yes: Int,
@@ -176,7 +177,7 @@ fn deactivate_defers(syms: inout List(Rec), from_idx: Int) -> Result(Unit, Int) 
         return ok(())
     }
     var i = from_idx
-    while i < list_len(read syms) {
+    while i >= 0 and i < list_len(read syms) {
         let r = syms[i]
         if r.tag == 8 and r.d >= 0 {
             _ = try list_set(inout syms, i, Rec { tag: 8, unit_id: r.unit_id, exported: false, s0: r.s0, l0: r.l0, a: r.a, b: r.b, c: r.c, d: -1, bounds: Resolve.all_ints() })
@@ -310,7 +311,11 @@ fn larger(x: Int, y: Int) -> Int {
 }
 
 fn join_bounds(x: Bounds, y: Bounds) -> Bounds {
-    var z = Bounds { lo: smaller(x.lo, y.lo), hi: larger(x.hi, y.hi), owner: -1, strict: false, upper: -1, region: 0 }
+    var z = Bounds { lo: smaller(x.lo, y.lo), hi: larger(x.hi, y.hi), owner: -1, other: -1, since: -1, strict: false, upper: -1, region: 0 }
+    z.since = smaller(x.since, y.since)
+    if x.other == y.other {
+        z.other = x.other
+    }
     if x.upper == y.upper {
         z.upper = x.upper
     }
@@ -330,12 +335,12 @@ fn int_bounds(k: Int, x: Bounds, y: Bounds) -> Result(Bounds, Int) {
     if k == 67 or k == 77 {
         let lo = try add_checked(x.lo, y.lo)
         let hi = try add_checked(x.hi, y.hi)
-        return ok(Bounds { lo: lo, hi: hi, owner: -1, strict: false, upper: -1, region: 0 })
+        return ok(Bounds { lo: lo, hi: hi, owner: -1, other: -1, since: -1, strict: false, upper: -1, region: 0 })
     }
     if k == 68 or k == 78 {
         let lo = try sub_checked(x.lo, y.hi)
         let hi = try sub_checked(x.hi, y.lo)
-        return ok(Bounds { lo: lo, hi: hi, owner: -1, strict: false, upper: -1, region: 0 })
+        return ok(Bounds { lo: lo, hi: hi, owner: -1, other: -1, since: -1, strict: false, upper: -1, region: 0 })
     }
     if k == 69 {
         let a = try mul_checked(x.lo, y.lo)
@@ -419,13 +424,22 @@ fn condition(tid: Int, guard: Guard) -> Val {
 }
 
 fn intersect(x: Bounds, y: Bounds) -> Bounds {
-    var z = Bounds { lo: larger(x.lo, y.lo), hi: smaller(x.hi, y.hi), owner: x.owner, strict: x.strict, upper: x.upper, region: x.region }
+    var z = Bounds { lo: larger(x.lo, y.lo), hi: smaller(x.hi, y.hi), owner: x.owner, other: x.other, since: x.since, strict: x.strict, upper: x.upper, region: x.region }
     if y.upper >= 0 {
         z.upper = y.upper
     }
     if y.owner >= 0 and (y.strict or not x.strict) {
+        if x.strict and x.owner != y.owner {
+            z.other = x.owner
+        }
         z.owner = y.owner
         z.strict = y.strict
+        z.since = y.since
+        if z.other >= 0 {
+            z.since = smaller(x.since, y.since)
+        }
+    } else if y.since >= 0 and y.lo >= x.lo and x.owner < 0 {
+        z.since = y.since
     }
     return z
 }
@@ -443,6 +457,7 @@ fn constraint(op: Int, y: Bounds) -> Bounds {
     }
     if op == 63 or op == 65 {
         x.owner = y.owner
+        x.since = y.since
         x.strict = y.owner >= 0 and (op == 65 or y.strict)
     }
     return x
@@ -470,7 +485,7 @@ fn comparison_guard(syms: inout List(Rec), op: Int, lhs: Val, rhs: Val) -> Resul
             return ok(no_guard())
         }
         let zero = Resolve.exact_int(0)
-        let positive = Bounds { lo: 1, hi: 9223372036854775807, owner: -1, strict: false, upper: -1, region: 0 }
+        let positive = Bounds { lo: 1, hi: 9223372036854775807, owner: -1, other: -1, since: -1, strict: false, upper: -1, region: 0 }
         yes = zero
         no = positive
         if op == 62 {
@@ -484,11 +499,13 @@ fn comparison_guard(syms: inout List(Rec), op: Int, lhs: Val, rhs: Val) -> Resul
         }
         target = lhs.bounds.owner
         let owner = try list_get(read syms, target)
-        if owner.a != 3 {
+        if owner.a != 3 and owner.a != 4 and not Indexing.is_list(owner.a) {
             return ok(no_guard())
         }
         yes.owner = -1
         no.owner = -1
+        yes.since = lhs.bounds.since
+        no.since = lhs.bounds.since
     }
     let y = try list_push(inout syms, Rec { tag: 12, unit_id: -1, exported: false, s0: 0, l0: 0, a: target, b: -1, c: 0, d: 0, bounds: yes })
     let n = try list_push(inout syms, Rec { tag: 12, unit_id: -1, exported: false, s0: 0, l0: 0, a: target, b: -1, c: 0, d: 0, bounds: no })
@@ -533,9 +550,12 @@ fn refine_int(syms: inout List(Rec), guard: Guard, positive: Bool) -> Result(Uni
             _ = try list_set(inout syms, fact.a, local)
             if local.a == 1 and x.owner >= 0 and x.lo > 0 {
                 var owner = try list_get(read syms, x.owner)
-                if owner.a == 3 and owner.b < 2 {
+                if (owner.a == 3 and owner.b < 2) or owner.a == 4 or Indexing.is_list(owner.a) {
                     var extent = owner.bounds
-                    extent.lo = larger(extent.lo, x.lo)
+                    if x.lo >= extent.lo {
+                        extent.since = x.since
+                        extent.lo = x.lo
+                    }
                     owner.bounds = extent
                     _ = try list_set(inout syms, x.owner, owner)
                 }
@@ -737,7 +757,15 @@ fn parse_bits(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         _ = try emit_str(inout out, read sep)
         _ = try buf_append_int(inout out, rhs.tmp)
         _ = try emit_str(inout out, read end)
-        lhs = temporary(1, tid, Resolve.all_ints())
+        var span = Resolve.all_ints()
+        if op.kind == 86 and rhs.bounds.lo >= 0 {
+            span.lo = 0
+            span.hi = rhs.bounds.hi
+        } else if op.kind == 86 and lhs.bounds.lo >= 0 {
+            span.lo = 0
+            span.hi = lhs.bounds.hi
+        }
+        lhs = temporary(1, tid, span)
         op = Resolve.peek_tok(read toks, st.pos)
     }
     return ok(lhs)
@@ -873,6 +901,20 @@ fn parse_mul(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
 
 fn parse_unary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
     let t = Resolve.peek_tok(read toks, st.pos)
+    if t.kind == 91 {
+        Resolve.set_pos(inout st, st.pos +% 1)
+        let inner = try parse_unary(read src, read toks, inout syms, inout st, inout out, allow_slit)
+        if inner.ty != 1 {
+            Resolve.set_err(inout st, 303, t.line)
+        }
+        let tid = next_tmp(inout st)
+        try buf_append_slice(inout out, str_slice("    int64_t _t"))
+        try buf_append_int(inout out, tid)
+        try buf_append_slice(inout out, str_slice(" = (int64_t)~(uint64_t)_t"))
+        try buf_append_int(inout out, inner.tmp)
+        try buf_append_slice(inout out, str_slice(";\n"))
+        return ok(temporary(1, tid, Resolve.all_ints()))
+    }
     if t.kind == 68 {
         Resolve.set_pos(inout st, st.pos +% 1)
         let inner = try parse_unary(read src, read toks, inout syms, inout st, inout out, allow_slit)
@@ -1561,6 +1603,9 @@ fn dispatch_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
                     }
                 }
             }
+            if pr.b == 2 and av.is_var == 1 and (av.ty == 4 or Indexing.is_list(av.ty)) {
+                try Indexing.invalidate(inout syms, inout st, av.vidx)
+            }
             if pr.b == 2 and av.is_var == 1 and av.ty == 1 {
                 var local = try list_get(read syms, av.vidx)
                 st.writes +%= 1
@@ -1705,7 +1750,9 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
         _ = try emit_str(inout out, read cl)
         var extent = Resolve.all_ints()
         if is_ll {
-            extent = Bounds { lo: 0, hi: 4294967295, owner: -1, strict: false, upper: -1, region: 0 }
+            extent = Indexing.length(read syms, a0.vidx)
+        } else if is_lpop {
+            try Indexing.invalidate(inout syms, inout st, a0.vidx)
         }
         return owned_temp(inout syms, st.test_mode, temporary(rty, tid, extent))
     }
@@ -1837,19 +1884,34 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
         let a0 = try list_get(read args, 0)
         _ = try mark_arg_taken(read src, read toks, inout syms, a0, inout st, ct.line)
     } else if try Resolve.slice_is(read src, ct.start, ct.len, read b_clear) {
+        if list_len(read args) != 1 {
+            Resolve.set_err(inout st, 309, ct.line)
+            return ok(temporary(0, 0, Resolve.all_ints()))
+        }
+        let buf = try list_get(read args, 0)
+        if buf.ty != 4 {
+            Resolve.set_err(inout st, 303, ct.line)
+        } else if buf.vidx < 0 or try list_get(read modes, 0) != 2 {
+            Resolve.set_err(inout st, 310, ct.line)
+        } else {
+            let binding = try list_get(read syms, buf.vidx)
+            if binding.b < 2 {
+                Resolve.set_err(inout st, 302, ct.line)
+            }
+            try Indexing.invalidate(inout syms, inout st, buf.vidx)
+        }
         rty = 0
         ptr0 = 1
     } else if try Resolve.slice_is(read src, ct.start, ct.len, read b_bl) {
-        bounds = Bounds { lo: 0, hi: 4294967295, owner: -1, strict: false, upper: -1, region: 0 }
-        if list_len(read args) == 1 {
-            let buf = try list_get(read args, 0)
-            if buf.vidx >= 0 {
-                let local = try list_get(read syms, buf.vidx)
-                if local.b < 2 {
-                    bounds.owner = buf.vidx
-                }
-            }
+        if list_len(read args) != 1 {
+            Resolve.set_err(inout st, 309, ct.line)
+            return ok(temporary(1, 0, Resolve.all_ints()))
         }
+        let buf = try list_get(read args, 0)
+        if buf.ty != 4 {
+            Resolve.set_err(inout st, 303, ct.line)
+        }
+        bounds = Indexing.length(read syms, buf.vidx)
         rty = 1
         ptr0 = 1
     }
@@ -1940,7 +2002,7 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
             Resolve.set_err(inout st, 309, ct.line)
         }
         rty = 1
-        bounds = Bounds { lo: 0, hi: 9223372036854775807, owner: -1, strict: false, upper: -1, region: 0 }
+        bounds = Bounds { lo: 0, hi: 9223372036854775807, owner: -1, other: -1, since: -1, strict: false, upper: -1, region: 0 }
     } else if try Resolve.slice_is(read src, ct.start, ct.len, read b_cwm) {
         if not Resolve.has_eff(st.cur_effs, 10000) {
             Resolve.set_err(inout st, 501, ct.line)
@@ -1966,7 +2028,7 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
         if input.ty != 5 {
             Resolve.set_err(inout st, 303, ct.line)
         }
-        bounds = Bounds { lo: 0, hi: 4294967295, owner: -1, strict: false, upper: -1, region: 0 }
+        bounds = Bounds { lo: 0, hi: 4294967295, owner: -1, other: -1, since: -1, strict: false, upper: -1, region: 0 }
         if input.is_var == 1 {
             let local = try list_get(read syms, input.vidx)
             if local.b < 2 {
@@ -1996,7 +2058,7 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
         if input.ty != 3 {
             Resolve.set_err(inout st, 303, ct.line)
         }
-        bounds = Bounds { lo: 0, hi: 4294967295, owner: -1, strict: false, upper: -1, region: 0 }
+        bounds = Bounds { lo: 0, hi: 4294967295, owner: -1, other: -1, since: -1, strict: false, upper: -1, region: 0 }
         if input.vidx >= 0 {
             let local = try list_get(read syms, input.vidx)
             if local.b < 2 {
@@ -2086,11 +2148,13 @@ fn emit_subslice(src: read ByteBuf, st: inout State, out: inout ByteBuf, base: V
         _ = try emit_str(inout out, read ptr)
         _ = try emit_val_expr(read src, base, 1, inout out)
         _ = try buf_push_byte(inout out, 41)
+    } else if base.ty == 4 {
+        let member = ")->data"
+        _ = try buf_push_byte(inout out, 40)
+        _ = try emit_val_expr(read src, base, 1, inout out)
+        _ = try emit_str(inout out, read member)
     } else {
-        var member = ".ptr"
-        if base.ty == 4 {
-            member = ".data"
-        }
+        let member = ".ptr"
         _ = try emit_val_expr(read src, base, 0, inout out)
         _ = try emit_str(inout out, read member)
     }
@@ -2145,6 +2209,13 @@ fn parse_postfix(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
                 Resolve.set_pos(inout st, st.pos +% 1)
                 let hi = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
                 _ = Resolve.eat_tok(read toks, inout st, 80)
+                if v.ty == 4 and v.vidx >= 0 and hi.bounds.hi > 0 {
+                    var since = v.bounds.since
+                    if hi.bounds.owner == v.vidx {
+                        since = hi.bounds.since
+                    }
+                    try Indexing.validate_length(inout syms, inout st, v.vidx, since, bracket.line)
+                }
                 v = try emit_subslice(read src, inout st, inout out, v, iv, hi, bracket.line)
                 continue
             }
@@ -2157,42 +2228,38 @@ fn parse_postfix(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
                 Resolve.set_err(inout st, 303, bracket.line)
                 return ok(v)
             }
+            try Indexing.check(inout syms, inout st, v.vidx, v.bounds, iv.bounds, bracket.line)
             if v.ty == 3 or v.ty == 4 or v.ty == 5 {
                 let p0 = "    int64_t _t"
-                var p1 = " = (int64_t)_t"
-                var p2 = ".data[_t"
-                if v.ty == 3 or v.ty == 5 {
-                    let relative = iv.bounds.owner == v.vidx and iv.bounds.strict
-                    let absolute = iv.bounds.hi < v.bounds.lo
-                    if v.vidx < 0 or iv.bounds.lo < 0 or (not relative and not absolute) {
-                        Resolve.set_err(inout st, 504, bracket.line)
-                        return ok(v)
-                    }
-                    if v.ty == 3 {
-                        p1 = " = (int64_t)rain_bytes_ptr(&_t"
-                        p2 = ")[_t"
-                    } else {
-                        p2 = ".ptr[_t"
-                    }
+                var p1 = " = (int64_t)("
+                var p2 = ")->data[_t"
+                var ptr = 1
+                if v.ty == 3 {
+                    p1 = " = (int64_t)rain_bytes_ptr("
+                    p2 = ")[_t"
+                } else if v.ty == 5 {
+                    p1 = " = (int64_t)"
+                    p2 = ".ptr[_t"
+                    ptr = 0
                 }
                 _ = try emit_str(inout out, read p0)
                 _ = try buf_append_int(inout out, tid)
                 _ = try emit_str(inout out, read p1)
-                _ = try buf_append_int(inout out, v.tmp)
+                _ = try emit_val_expr(read src, v, ptr, inout out)
                 _ = try emit_str(inout out, read p2)
                 _ = try buf_append_int(inout out, iv.tmp)
                 _ = try emit_str(inout out, read cl)
-                v = temporary(1, tid, Bounds { lo: 0, hi: 255, owner: -1, strict: false, upper: -1, region: 0 })
+                v = temporary(1, tid, Bounds { lo: 0, hi: 255, owner: -1, other: -1, since: -1, strict: false, upper: -1, region: 0 })
             } else {
                 let ety = try Resolve.get_list_elem(read syms, v.ty)
-                let eq = " = _t"
-                let p2 = ".items[_t"
+                let eq = " = ("
+                let p2 = ")->items[_t"
                 _ = try emit_str(inout out, read ind)
                 _ = try emit_c_type(read src, read syms, ety, inout out)
                 _ = try emit_str(inout out, read sp)
                 _ = try buf_append_int(inout out, tid)
                 _ = try emit_str(inout out, read eq)
-                _ = try buf_append_int(inout out, v.tmp)
+                _ = try emit_val_expr(read src, v, 1, inout out)
                 _ = try emit_str(inout out, read p2)
                 _ = try buf_append_int(inout out, iv.tmp)
                 _ = try emit_str(inout out, read cl)
@@ -2562,6 +2629,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         if lidx < st.var_start {
             var captured = lr.bounds
             captured.owner = -1
+            captured.other = -1
             captured.strict = false
             return ok(temporary(lr.a, tid, captured))
         }
@@ -2915,7 +2983,7 @@ fn enter_loop(syms: inout List(Rec), st: inout State, owner: Int, region: Int) -
     var i = st.var_start
     while i < mark {
         let r = try list_get(read syms, i)
-        if r.tag == 7 and r.c >= 0 and (r.d == 1 or r.d == 2 or r.a == 3) {
+        if r.tag == 7 and r.c >= 0 and (r.d == 1 or r.d == 2 or r.a == 3 or r.a == 4 or Indexing.is_list(r.a)) {
             _ = try list_push(inout syms, Rec { tag: LOOP_LOCAL, unit_id: -1, exported: false, s0: 0, l0: 0, a: i, b: 0, c: 0, d: r.d, bounds: r.bounds })
         }
         i = i + 1
@@ -2960,6 +3028,8 @@ fn check_loop_moves(syms: inout List(Rec), st: inout State, line: Int, finish: B
         i = i + 1
     }
     if finish {
+        let loop_start = st.loop_mark
+        try Indexing.check_loop(read syms, inout st, loop_start)
         let frame = try list_get(read syms, st.loop_mark)
         st.loop_mark = frame.a
     }
@@ -3006,7 +3076,7 @@ fn parse_for(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
     let first = try parse_expr(read src, read toks, inout syms, inout st, inout out, 0)
     let range = Resolve.peek_tok(read toks, st.pos).kind == 89
     var last = first
-    var span = Bounds { lo: 0, hi: 255, owner: -1, strict: false, upper: -1, region: 0 }
+    var span = Bounds { lo: 0, hi: 255, owner: -1, other: -1, since: -1, strict: false, upper: -1, region: 0 }
     var ty = 1
     var mode = 0
     var owner = -1
@@ -3092,7 +3162,7 @@ fn parse_for(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
         _ = try emit_str(inout out, read unused)
         _ = try emit_src(read src, index.start, index.len, inout out)
         _ = try emit_str(inout out, read end)
-        _ = try bind_loop(inout syms, st.scope_depth +% 1, index, 1, 0, Bounds { lo: 0, hi: 4294967294, owner: owner, strict: true, upper: -1, region: 0 })
+        _ = try bind_loop(inout syms, st.scope_depth +% 1, index, 1, 0, Bounds { lo: 0, hi: 4294967294, owner: owner, other: -1, since: list_len(read syms), strict: true, upper: -1, region: 0 })
     }
     if mode == 1 {
         let qualifier = "const "
@@ -3663,13 +3733,22 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         return ok(false)
     }
     let nk1 = Resolve.peek_tok(read toks, st.pos +% 1).kind
-    let is_var_asgn = t.kind == 1 and (nk1 == 57 or nk1 == 75 or nk1 == 76 or nk1 == 77 or nk1 == 78)
+    let is_var_asgn = t.kind == 1 and Indexing.assignment(nk1)
     let nk3 = Resolve.peek_tok(read toks, st.pos +% 3).kind
-    let is_fld_asgn = t.kind == 1 and nk1 == 56 and Resolve.peek_tok(read toks, st.pos +% 2).kind == 1 and (nk3 == 57 or nk3 == 75 or nk3 == 76 or nk3 == 77 or nk3 == 78)
-    if is_var_asgn or is_fld_asgn {
+    let is_fld_asgn = t.kind == 1 and nk1 == 56 and Resolve.peek_tok(read toks, st.pos +% 2).kind == 1 and Indexing.assignment(nk3)
+    var after = -1
+    if t.kind == 1 and nk1 == 79 {
+        after = Indexing.after_index(read toks, st.pos +% 2)
+    }
+    let indexed = after >= 0 and Indexing.assignment(Resolve.peek_tok(read toks, after).kind)
+    if is_var_asgn or is_fld_asgn or indexed {
         var ft = t
         var opk = nk1
-        if is_fld_asgn {
+        let index_start = st.pos +% 2
+        if indexed {
+            opk = Resolve.peek_tok(read toks, after).kind
+            Resolve.set_pos(inout st, after +% 1)
+        } else if is_fld_asgn {
             ft = Resolve.peek_tok(read toks, st.pos +% 2)
             opk = nk3
             Resolve.set_pos(inout st, st.pos +% 4)
@@ -3691,7 +3770,29 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
             return ok(false)
         }
         var target_ty = lr.a
-        if is_fld_asgn {
+        var subscript = -1
+        if indexed {
+            let resume = st.pos
+            Resolve.set_pos(inout st, index_start)
+            let index = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+            _ = Resolve.eat_tok(read toks, inout st, 80)
+            Resolve.set_pos(inout st, resume)
+            if lr.d == 2 {
+                Resolve.set_err(inout st, 206, t.line)
+            }
+            if not Indexing.is_list(lr.a) or index.ty != 1 {
+                Resolve.set_err(inout st, 303, t.line)
+                return ok(false)
+            }
+            target_ty = try Resolve.get_list_elem(read syms, lr.a)
+            if try Resolve.is_linear_ty(read syms, target_ty) {
+                Resolve.set_err(inout st, 202, t.line)
+            } else if target_ty != 1 and target_ty != 2 and target_ty != 6 {
+                Resolve.set_err(inout st, 2, t.line)
+            }
+            try Indexing.check(inout syms, inout st, lidx, lr.bounds, index.bounds, t.line)
+            subscript = index.tmp
+        } else if is_fld_asgn {
             let field = try Resolve.find_field(read src, read syms, lr.a, ft.start, ft.len)
             target_ty = field.b
             if field.bounds.region == 1 and av.bounds.region != 1 {
@@ -3707,7 +3808,11 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
             _ = try Borrow.check_assignment(read syms, inout st, lr, av.bounds.region, t.line)
         }
         var updated = lr
-        if target_ty == 6 {
+        if indexed {
+            if target_ty == 1 {
+                _ = prove_int(inout st, opk, t.line, Resolve.all_ints(), av.bounds)
+            }
+        } else if target_ty == 6 {
             if not is_fld_asgn {
                 updated.bounds = Resolve.all_ints()
             }
@@ -3723,7 +3828,9 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         } else {
             updated.bounds = prove_int(inout st, opk, t.line, lr.bounds, av.bounds)
         }
-        _ = try list_set(inout syms, lidx, updated)
+        if not indexed {
+            _ = try list_set(inout syms, lidx, updated)
+        }
         var lhs = try buf_new(128)
         defer buf_free(take lhs)
         if lr.b == 1 or lr.b == 3 {
@@ -3739,6 +3846,11 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
             let dt = "."
             _ = try emit_str(inout lhs, read dt)
             _ = try emit_src(read src, ft.start, ft.len, inout lhs)
+        }
+        if indexed {
+            try buf_append_slice(inout lhs, str_slice(".items[_t"))
+            try buf_append_int(inout lhs, subscript)
+            try buf_push_byte(inout lhs, 93)
         }
         let lsl = try buf_slice(read lhs, 0, buf_len(read lhs))
         if st.test_mode and opk == 57 and target_ty == 3 and not is_fld_asgn {

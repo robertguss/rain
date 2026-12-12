@@ -99,13 +99,13 @@ The test runner prints one integer per entry-module test. Zero indicates success
 
 ### Modular bootstrap and codecs
 
-Stage-1 and Stage-2 compile and execute the unmodified tests for **8 of 12** standard library modules. The passing modules are [Fmt](../../std/fmt.rain), [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain), [Path](../../std/path.rain), [Cli](../../std/cli.rain), [Log](../../std/log.rain), [Url](../../std/url.rain) and [Math](../../std/math.rain). The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) uses the lexer and the [numeric module](../../stage1/numeric.rain) to evaluate constants. The [borrow checker](../../stage1/borrow.rain) uses the lexer and resolver. The compiler imports all four. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
+Stage-1 and Stage-2 compile and execute the unmodified tests for **9 of 12** standard library modules. The passing modules are [Fmt](../../std/fmt.rain), [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain), [Path](../../std/path.rain), [Cli](../../std/cli.rain), [Log](../../std/log.rain), [Url](../../std/url.rain), [Math](../../std/math.rain) and [Crypto](../../std/crypto.rain). The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) uses the lexer and the [numeric module](../../stage1/numeric.rain) to evaluate constants. The [borrow checker](../../stage1/borrow.rain) uses the lexer and resolver. The [index checker](../../stage1/indexing.rain) tracks bounds across mutations. The compiler imports all five. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
 
 ```sh
 bin/rain build --sanitize stage1/rainc1.rain -o /tmp/rainc1
-/tmp/rainc1 emit --dep stage1/lex.rain --dep stage1/resolve.rain --dep stage1/borrow.rain --dep stage1/numeric.rain stage1/rainc1.rain /tmp/stage2.c
+/tmp/rainc1 emit --dep stage1/lex.rain --dep stage1/resolve.rain --dep stage1/borrow.rain --dep stage1/numeric.rain --dep stage1/indexing.rain stage1/rainc1.rain /tmp/stage2.c
 clang -std=c17 -O1 -fsanitize=address,undefined /tmp/stage2.c -o /tmp/rainc2
-/tmp/rainc2 emit --dep stage1/numeric.rain --dep stage1/borrow.rain --dep stage1/resolve.rain --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
+/tmp/rainc2 emit --dep stage1/indexing.rain --dep stage1/numeric.rain --dep stage1/borrow.rain --dep stage1/resolve.rain --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
 cmp /tmp/stage2.c /tmp/stage3.c
 ```
 
@@ -171,11 +171,21 @@ The [Math checks](../../tests/stage1_math.py) run the original golden test, five
 
 A separate driver compares the observed bits of all 14 public functions against Stage-0 in both shared and standalone builds. The 5,392 inputs include every exponent with both signs and a cross product of boundary values. The 75,488 results per build check compiler agreement. The original golden test provides independent accuracy checks.
 
+### Crypto and indexed writes
+
+Stage-1 accepts integer complement in expressions and constants. It checks both reads and writes against the length of the indexed container. Scalar stores support `List(Int)`, `List(Bool)` and `List(Float64)`. The compiler evaluates the right-hand side before evaluating the index once. A nonnegative mask on either side of `&` bounds an index. A guard can constrain one index against two different inputs, as in `Crypto.ct_eq`.
+
+A length fact records the binding and the point where the length was observed. Popping a list, clearing a buffer or passing either to an unknown mutating function invalidates earlier facts. The checker also rejects a loop that relies on a length measured before entry when a later iteration could see a shorter container. Checking the current length inside the loop is sufficient. Invalidation is conservative across branches.
+
+The [Crypto checks](../../tests/stage1_crypto.py) run the original vectors, an importing client, a deliberately failing assertion and a standalone HMAC program. They compare the first diagnostic code and line on 36 invalid programs. The sanitized driver checks all six exports against 2,621 cases using Python's SHA-256, HMAC, hexadecimal and byte equality results. Cases include binary data, padding and key boundaries, unequal lengths and the hex encoder's size limit. Equality tests check results only. They give no timing guarantee.
+
+For a 120-byte message and a 131-byte HMAC key, the driver fails each observed allocation in turn across five fallible exports. All 44 Stage-0 and 36 self-hosted failures returned `CryptoError.Oom` under leak checks. The two self-hosted compilers produced byte-identical test C.
+
 **Remaining scope.** Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes. Its lists grow up to 262,144 elements. Heap ownership tests use the shared runtime. General lifetime proofs, `Float64` and owned enum payloads, ownership of nested aggregates, mutable and owning closure captures, nonnumeric constants and general trait dispatch remain open.
 
-The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R001 in Crypto at line 272, R307 in Http at line 783 and Json at line 21, and R002 in Sort at line 3. First errors do not measure how much implementation remains.
+The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R307 in Http at line 783 and Json at line 21, and R002 in Sort at line 3. First errors do not measure how much implementation remains.
 
-Next, use [Crypto](../../std/crypto.rain) to add integer complement and indexed list assignment. Require bounds and mutation checks for each write. Compare SHA-256 and HMAC outputs with standard vectors and an independent implementation, including padding boundaries and allocation failures. Then extend the scalar enum layout for [Json](../../std/json.rain) to carry `JNum(Float64)` and handle ownership of `JStr(Bytes)`.
+Next, extend the scalar enum layout for [Json](../../std/json.rain) to carry `JNum(Float64)` and handle ownership of `JStr(Bytes)`.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -191,4 +201,4 @@ Move the necessary callback, map_err, effect and isolate semantics into Phase 2 
 
 ## Verification scope
 
-The Linux fast tier covered the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The five-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `1938daf23b38af7e`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux fast tier covered the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The six-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `3915471d456d6e61`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.
