@@ -26,7 +26,11 @@ The [borrowed lookup contract](../REFERENCE.md) permits the key to expire while 
 
 The [container tests](../../tests/pr9_containers.py) compare 30,000 mixed operations with a Python dictionary under four forced hash values. Instrumenting the generated Hash implementation counted exactly 112,724 calls, one per operation including membership and final lookups. The suite also checks inline and heap keys, embedded NULs, independent copies, live loans and wrong signatures. The growth and update fixture ran 200 seeds with 139 injected allocation failures. Simulated failures can also occur during setup. This count measures fault injections across the fixture.
 
-[Comparator sorting](../../std/sort.rain#L372) recognizes monotone inputs in one scan. On partitions of at least 128 elements it uses the median of three medians. Two keys are compared before either swap. The first swap cannot touch the second key because the destination never exceeds the current index. The bounded stack, guarded insertion sort and heap fallback remain. The Python oracle checks every output element in 612 cases under both ASan/UBSan and release. The separate callback suite counts exactly 63 comparisons for 64 equal, ascending or descending elements and checks a 256-row permutation with owned payloads. Lean verified all 97 emitted sort certificates, including 78 index bounds and 19 arithmetic sites.
+[Comparator sorting](../../std/sort.rain#L372) recognizes monotone inputs in one scan. On partitions of at least 128 elements it uses the median of three medians. Before each swap, keys in `[lo, p)` are smaller than the pivot and keys in `[p, i)` are at least as large as the pivot. Each step swaps the next key with the key at `p`. A smaller key advances `p`. Otherwise the swap only rearranges two keys in the upper group, or swaps a key with itself. This removes the choice of swap destination. The partition still uses a scalar scan. The offset-block prototype was slower on this machine.
+
+Only partitions larger than 14 need stack space. Once partitioning finishes, keys in separate leaves are already ordered relative to one another, and the depth fallback has heap-sorted any exhausted ranges. A single insertion pass can therefore stop after at most 14 steps per key. This argument assumes a consistent comparator. The same cutoff bounds both the partition and the final pass.
+
+The Python oracle checks every output element for 840 small and medium cases in both release and ASan/UBSan builds. These include sizes around the insertion and pivot cutoffs, two distinct keys and a single outlier. A separate probe prints every signed value in the XOR benchmark after timing ends and compares the full sequence with Python at 500,000 and 1,048,576 elements. The callback suite counts exactly 63 comparisons for 64 equal, ascending or descending elements and checks a 256-row permutation with owned payloads. Lean verified 95 emitted sort certificates, 74 index bounds and 21 arithmetic sites. These certificates cover individual operations. The differential tests check the permutation and order.
 
 ### Reproducing the timings
 
@@ -52,17 +56,50 @@ A second, rotating run with other verification active gave the following samples
 
 After the Linux suite finished, the benchmark script measured 35, 35, 34, 35, 36 ms for Map and 14, 15, 14, 14, 14 ms for Sort. The medians were 35 and 14 ms. Both checksums matched. The script returned 1 because Sort exceeded 12 ms.
 
-**Phase 1 stays open.** These runs give no clear timing win for the insertion change alone. Isolate key formatting and cloning costs, recover or agree on a canonical map workload and repeat on an idle reference machine. The eight-element offset-block prototype took 19–20 ms and was discarded. Profile swap and bounds costs before revisiting block partitioning and unguarded insertion. Keep both performance thresholds, the existing correctness gates and the macOS run.
+The next revision used the scalar swap and deferred insertion described above. With the Linux regression suite active, Map took 42, 37, 36, 39, 33 ms and Sort took 12, 12, 12, 20, 12 ms. The script returned 1 for the 37 ms Map median. Both checksums matched.
+
+### Integer formatting in the Map workload
+
+The Map workload formats 300,000 integer suffixes. Both Bytes and ByteBuf now use the same stack buffer of at most 20 bytes. Unsigned subtraction obtains the magnitude of the most negative integer without signed overflow. Both append paths check capacity before writing. The [runtime oracle](../../tests/v09/decimal.c) compares the output with `snprintf` for 100,000 generated signed values, zero, the signed limits and the neighbors of each power of ten through 10¹⁸. It also checks that a failed two-byte append leaves the final byte available for a one-byte append at the 16 MiB limit.
+
+To isolate formatting, a temporary variant of the benchmark only built the same keys three times and summed their lengths (2,666,670). I linked each workload's object against both release archives and alternated execution order over 12 pairs. With verification active the median time to construct keys went from 19 to 7 ms. The complete Map medians in that run were 97.5 and 78.5 ms. The machine was heavily loaded. These numbers measure the effect of runtime formatting on that workload and cannot establish table performance in isolation.
+
+Before the formatter change a separate five-sample run gave Map 38 ms and Sort 12 ms. The first measurement after the change gave Map 30 ms and Sort 13 ms. Three more runs had paired medians of 58/18, 40/13 and 35/13 ms (Map/Sort). All checksums matched.
+
+After the clean Linux fast tier finished, three further five-sample runs produced the following results. Every checksum matched. Sort missed its target in all three runs, so each invocation exited with status 1.
+
+| Batch | Map samples in ms | Map median | Sort samples in ms | Sort median |
+| --- | --- | --- | --- | --- |
+| 1 | 38, 37, 36, 35, 27 | 36 | 17, 13, 21, 22, 12 | 17 |
+| 2 | 32, 40, 42, 31, 30 | 32 | 14, 14, 12, 15, 12 | 14 |
+| 3 | 60, 36, 40, 38, 55 | 40 | 13, 14, 16, 16, 13 | 14 |
+
+**Phase 1 stays open.** Recover or agree on a canonical Map workload and repeat on an idle reference machine. The eight-element offset-block prototype took 19–20 ms and was discarded. The current approach retains the insertion bounds and differs from the proposed block partition. Keep both performance thresholds, the existing correctness gates and the macOS run.
 
 ## Stage-1 prerequisites for Phase 2
 
 The existing [bootstrap compiler](../../stage1/rainc1.rain) now tracks signed bounds, refines simple comparisons and conjunctions, joins branches, forgets mutable facts at loop entry and invalidates facts on inout calls. It checks both ends of addition and subtraction and all four multiplication corners. Signed operations in emitted C use checked helpers that abort on overflow. Explicit wrapping remains modular. Checked operations in the lexer and emitter handle cases where the bootstrap cannot establish a relational bound. This is a conservative subset of Stage-0. In particular it lacks general relational proofs and complete loop analysis.
 
-The [bootstrap checks](../../tests/pr9_contracts.py) require Stage-0, Stage-1 and Stage-2 to agree on 12 positive and 14 negative cases, including R503 source lines, and execute boundary calculations under sanitizers. Stage-2 and Stage-3 produced identical C in the Linux bootstrap. The standard library still has **0 of 12 modules accepted** by Stage-1. Fmt and Path stop at R307, the other ten at R001. These are first errors only.
+The [bootstrap checks](../../tests/pr9_contracts.py) require Stage-0, Stage-1 and Stage-2 to agree on 12 positive and 14 negative cases, including R503 source lines, and execute boundary calculations under sanitizers. Stage-2 and Stage-3 produced identical C in the Linux bootstrap. Before the Fmt work, Stage-1 rejected all 12 standard library modules.
 
 Run `bin/rain build --sanitize stage1/rainc1.rain -o /tmp/rainc1` and `python3 -B tests/pr9_contracts.py --require-std-check /tmp/rainc1` to make any remaining module rejection fail the command. The normal suite reports that backlog separately and requires Stage-1 and Stage-2 to agree. Frontend acceptance alone cannot establish the inline execution gate.
 
-Port by dependency, starting with a minimal imported module and client. Preserve the old bootstrap during migration. At each step compare accepted and rejected programs, diagnostics and outputs with Stage-0.
+### First standard library module
+
+Stage-1 and Stage-2 now accept **1 of 12** modules. Both emit byte-identical C for the unmodified [Fmt module](../../std/fmt.rain) and a [client](../../tests/v09/fmt_client.rain). The [bootstrap suite](../../tests/stage1_fmt.py) builds that C against the shared sanitized runtime, runs it with leak checks and compares each test result with Stage-0. It checks the exact integer and bulk RESP responses, both mapped errors, successful and failed `try` propagation and derived enum equality. Two corrupted expected responses must fail on the same lines across all stages. The 24-byte payload exercises heap-backed Bytes cleanup on success and failed assertion. Another 28 invalid programs require matching primary diagnostic codes and lines.
+
+To emit the two test programs after building the bootstrap compiler, run
+
+```sh
+/tmp/rainc1 emit-tests std/fmt.rain /tmp/fmt.c
+/tmp/rainc1 emit-tests --dep std/fmt.rain tests/v09/fmt_client.rain /tmp/client.c
+```
+
+The test runner prints one integer per entry-module test. Zero indicates success. A failed assertion reports its source line and the process exits with status 1. The dependency's own tests run separately. An entry module with no tests returns status 2 without emitting a runner. An unbound module qualifier produces R401. A private or absent function in a bound module produces R402. The ordinary bootstrap `emit` path still uses its standalone runtime helpers.
+
+The frontend remains a single file. The explicit dependency option handles one module in a shared symbol table. It checks public function calls but lacks general module resolution and separate namespaces. The current subset covers fieldless enums, returning match arms, named effect-free error mappers and literal cleanup in tests. It parses a single region binder without proving general lifetimes. Full ownership through nested results, escaping Bytes, closure capture and general trait dispatch still need independent checks.
+
+Path now stops at R308 and the other ten modules at R001. These are first errors only. Next, separate the module and declaration passes, add importer tests for duplicate local names and transitive dependencies, then extend the same execution and rejection checks to Base64 and Utf8.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -78,4 +115,4 @@ Move the necessary callback, map_err, effect and isolate semantics into Phase 2 
 
 ## Verification scope
 
-The Linux run of `python3 -B tests/run_all.py --tier fast` passed, including the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The three-stage arithmetic comparison and standard library inventory were added while that suite was running and were also run separately against the final bootstrap. Its Stage-2 and Stage-3 generated C shared SHA-256 prefix `09e3ebad1a981657`. The 5,000-seed RESP check was run separately. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux run of `python3 -B tests/run_all.py --tier fast` passed, including the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The Fmt bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `9fa2999edac6a9b6`. The 5,000-seed RESP check was run separately. The full tier, macOS run and fresh blind trial remain outstanding.

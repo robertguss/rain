@@ -2537,7 +2537,9 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
             raise AssertionError(f"Stage-2 vs Stage-3 fixed-point SHA-256 mismatch: {h2} != {h3}")
 
         from pr9_contracts import compare_arithmetic, library_frontend
+        from stage1_fmt import check_fmt
         compare_arithmetic(td, s1_bin, s2_bin)
+        check_fmt(td, cache_dir, cc, (s1_bin, s2_bin))
         library_frontend((s1_bin, s2_bin))
 
         ll2_c = td / "ll2.c"
