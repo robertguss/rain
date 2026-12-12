@@ -99,13 +99,13 @@ The test runner prints one integer per entry-module test. Zero indicates success
 
 ### Modular bootstrap and codecs
 
-Stage-1 and Stage-2 compile and execute the unmodified tests for **6 of 12** standard library modules. The passing modules are [Fmt](../../std/fmt.rain), [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain), [Path](../../std/path.rain), [Cli](../../std/cli.rain) and [Log](../../std/log.rain). The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) imports the lexer. The compiler imports both. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
+Stage-1 and Stage-2 compile and execute the unmodified tests for **7 of 12** standard library modules. The passing modules are [Fmt](../../std/fmt.rain), [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain), [Path](../../std/path.rain), [Cli](../../std/cli.rain), [Log](../../std/log.rain) and [Url](../../std/url.rain). The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) imports the lexer. The [borrow checker](../../stage1/borrow.rain) uses both modules. The compiler imports all three. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
 
 ```sh
 bin/rain build --sanitize stage1/rainc1.rain -o /tmp/rainc1
-/tmp/rainc1 emit --dep stage1/lex.rain --dep stage1/resolve.rain stage1/rainc1.rain /tmp/stage2.c
+/tmp/rainc1 emit --dep stage1/lex.rain --dep stage1/resolve.rain --dep stage1/borrow.rain stage1/rainc1.rain /tmp/stage2.c
 clang -std=c17 -O1 -fsanitize=address,undefined /tmp/stage2.c -o /tmp/rainc2
-/tmp/rainc2 emit --dep stage1/resolve.rain --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
+/tmp/rainc2 emit --dep stage1/borrow.rain --dep stage1/resolve.rain --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
 cmp /tmp/stage2.c /tmp/stage3.c
 ```
 
@@ -149,11 +149,21 @@ Stage-1 accepts up to four `Int` or `Bool` fields per variant. Fieldless enums k
 
 A C driver exercises Stage-0 output and the byte-identical Stage-1 and Stage-2 output against the shared runtime. It checks 80 combinations of level, message and destination against Python, including all ASCII controls, malformed UTF-8, multibyte text and both signed integer limits. Invalid text must leave the existing destination untouched. Each successful Stdio event must write once with the mock clock's timestamp. Both a short write and a failed write must produce `LogError.Io(1)`. All 12 allocation failures injected while escaping a long message returned `LogError.Oom` without a partial record or leak. A standalone program also checks restoration of nested Clock and Stdio handlers.
 
+### Borrowed URL views
+
+The [Url checks](../../tests/stage1_url.py) run the three original tests and five [client tests](../../tests/v09/url_client.rain) at all three stages. `Url.query_get[r, s]` returns a slice of the URL. The caller can change the search key while the result is live. Moving or changing the URL itself must wait until the result's last use. The tests also exercise direct subslices of inline Bytes, heap Bytes and ByteBuf, static fields alongside borrowed fields, and a `break` inside a match that must release a buffer and leave only the inner loop.
+
+Stage-1 tracks a single region on a view struct and distinct region parameters on functions. It carries that information through calls, field access, destructuring, `Result` bindings and iteration. A subslice requires evidence for `0 <= start <= end <= len` on the same source. A length proof for another slice in the same region is insufficient. Assigning a static slice to a borrowed binding preserves its declared or inferred region, including in loops that can execute zero times. The 72 invalid programs compare the first diagnostic code and line with Stage-0. The checker scans upcoming uses and enclosing loops for live views. This conservative check can count a shadowed name or an unreachable use.
+
+The sanitized driver checks ports, component offsets, query results and errors on 2,710 inputs. Every returned slice must lie within the original input. Another 1,248 cases compare binary percent encoding and decoding with Python, including every byte, lowercase escapes, literal plus signs and invalid digits in either position. Four injected allocation failures cover staging and destination growth in both directions. Failed operations must leave a sentinel byte as the entire destination.
+
+The four-module compiler outgrew a fixed 1 MiB output buffer in the standalone runtime. ByteBuf now grows on demand up to 16 MiB. A standalone client decodes and re-encodes a query starting with one byte of capacity. A separate limit check grows a buffer to exactly 16 MiB and checks that an oversized request preserves the pointer, length, capacity and first byte.
+
 **Remaining scope.** Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes. Its lists grow up to 262,144 elements. Heap ownership tests use the shared runtime. General lifetime proofs, `Float64` and owned enum fields, ownership of nested aggregates, mutable and owning closure captures, compound constant initializers and trait dispatch remain open.
 
-The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R002 in Http, Sort and Url, R001 in Crypto and R307 in Json and Math. First errors do not measure how much implementation remains.
+The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R001 in Crypto at line 272, R307 in Http at line 783, Json at line 21 and Math at line 3, and R002 in Sort at line 3. First errors do not measure how much implementation remains.
 
-Next, use [Url](../../std/url.rain) to check borrowed slices inside `UrlView[r]`. Preserve the source region of every component and of the slice returned by `query_get[r, s]`. Check valid subranges alongside rejected bounds from the wrong owner and views that outlive their input. Verify binary percent-encoding round trips and unchanged output on malformed escapes and allocation failures.
+Next, use [Math](../../std/math.rain) to implement `Float64` literals, constants and arithmetic. Compare bit patterns against Stage-0 for signed zero, subnormals, infinities and NaNs. Include invalid numeric literals and mixed-type expressions. [Json](../../std/json.rain) also needs `Float64` in its `JNum` variant.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -169,4 +179,4 @@ Move the necessary callback, map_err, effect and isolate semantics into Phase 2 
 
 ## Verification scope
 
-The Linux run of `python3 -B tests/run_all.py --tier fast` passed, including the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The three-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `a4e9ded06cdf7a1e`. The 5,000-seed RESP check was run separately. The full tier, macOS run and fresh blind trial remain outstanding.
+Linux fast-tier verification resumed at `pr5_intervals.py` after the first process received SIGTERM following HTTP interop. The checks covered the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The four-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `39e297f1ab8592e7`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.

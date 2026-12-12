@@ -1,0 +1,130 @@
+module Borrow
+
+import Lex
+import Resolve
+
+pub fn origin(ty: Int, index: Int, span: Bounds) -> Int {
+    if (ty == 3 or ty == 4) and span.region == 0 and index >= 0 {
+        return index +% 2
+    }
+    return span.region
+}
+
+pub fn projection(field: Rec, span: Bounds) -> Bounds {
+    if field.bounds.region < 0 {
+        return Resolve.branded(span.region)
+    }
+    return field.bounds
+}
+
+pub fn unify(st: inout State, line: Int, a: Int, b: Int) -> Int {
+    if a == 0 or a == 1 {
+        return b
+    }
+    if b == 0 or b == 1 or a == b {
+        return a
+    }
+    Resolve.set_err(inout st, 108, line)
+    return a
+}
+
+pub fn check_return(st: inout State, region: Int, line: Int) -> Unit {
+    if region >= 2 {
+        Resolve.set_err(inout st, 101, line)
+    } else if region < 0 and region != st.ret_region {
+        Resolve.set_err(inout st, 303, line)
+    }
+}
+
+pub fn check_assignment(syms: read List(Rec), st: inout State, dst: Rec, region: Int, line: Int) -> Result(Unit, Int) {
+    if region >= 2 {
+        let owner = try list_get(read syms, region -% 2)
+        if owner.c > dst.c {
+            Resolve.set_err(inout st, 101, line)
+        }
+    }
+    if region != 0 and region != 1 and dst.bounds.region != region {
+        Resolve.set_err(inout st, 303, line)
+    }
+    return ok(())
+}
+
+pub fn subslice_ok(base: Int, size: Bounds, lo: Bounds, hi: Bounds, first: Int, last: Int) -> Bool {
+    if lo.lo < 0 {
+        return false
+    }
+    let ordered = lo.hi <= hi.lo or (last >= 0 and (first == last or lo.upper == last))
+    let fits = hi.hi <= 0 or hi.hi <= size.lo or (base >= 0 and hi.owner == base)
+    return ordered and fits
+}
+
+fn used_again(src: read ByteBuf, toks: read List(Tok), syms: read List(Rec), st: State, index: Int, view: Rec) -> Result(Bool, Int) {
+    let name = try buf_slice(read src, view.s0, view.l0)
+    var start = st.pos
+    var frame = st.loop_mark
+    while frame > index {
+        let loop = try list_get(read syms, frame)
+        if loop.b == index {
+            return ok(true)
+        }
+        if loop.a >= frame {
+            return err(1)
+        }
+        start = loop.c
+        frame = loop.a
+    }
+    var depth = st.scope_depth
+    var i = start
+    while i < list_len(read toks) and depth >= view.c {
+        let token = Resolve.peek_tok(read toks, i)
+        if token.kind == 0 {
+            return ok(false)
+        }
+        if i >= st.pos {
+            if token.kind == 50 {
+                depth +%= 1
+            } else if token.kind == 51 {
+                depth -%= 1
+            }
+        }
+        if token.kind == 1 and token.len == view.l0 and Resolve.peek_tok(read toks, i -% 1).kind != 56 {
+            if slice_eq(name, try buf_slice(read src, token.start, token.len)) {
+                return ok(true)
+            }
+        }
+        i = i + 1
+    }
+    return ok(false)
+}
+
+pub fn check_owner(src: read ByteBuf, toks: read List(Tok), syms: read List(Rec), st: inout State, index: Int, line: Int, code: Int) -> Result(Unit, Int) {
+    let owner = try list_get(read syms, index)
+    if owner.a != 3 and owner.a != 4 {
+        return ok(())
+    }
+    let region = origin(owner.a, index, owner.bounds)
+    var mark = st.loop_mark
+    while mark > index {
+        let frame = try list_get(read syms, mark)
+        if frame.bounds.region == region {
+            Resolve.set_err(inout st, code, line)
+            return ok(())
+        }
+        if frame.a >= mark {
+            return err(1)
+        }
+        mark = frame.a
+    }
+    var i = st.var_start
+    while i < list_len(read syms) {
+        let view = try list_get(read syms, i)
+        if i != index and view.tag == 7 and view.c >= 0 and view.bounds.region == region {
+            if try used_again(read src, read toks, read syms, st, i, view) {
+                Resolve.set_err(inout st, code, line)
+                return ok(())
+            }
+        }
+        i = i + 1
+    }
+    return ok(())
+}

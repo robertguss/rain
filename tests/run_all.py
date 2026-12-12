@@ -2522,13 +2522,19 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         s2_c = td / "stage2.c"
         s2_bin = td / "rainc1_stage2"
         s3_c = td / "stage3.c"
-        e2 = run_cmd([str(s1_bin), "emit", "--dep", "stage1/lex.rain", "--dep", "stage1/resolve.rain", "stage1/rainc1.rain", str(s2_c)], env=env)
+        modules = ("lex", "resolve", "borrow")
+
+        def bootstrap(stage, dependencies, output):
+            flags = [arg for name in dependencies for arg in ("--dep", f"stage1/{name}.rain")]
+            return run_cmd([str(stage), "emit", *flags, "stage1/rainc1.rain", str(output)], env=env)
+
+        e2 = bootstrap(s1_bin, modules, s2_c)
         if e2.returncode != 0:
             raise AssertionError(f"Stage-1 self-compile failed: {e2.stdout} {e2.stderr}")
         c2 = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=address,undefined", str(s2_c), "-o", str(s2_bin)], text=True, capture_output=True)
         if c2.returncode != 0:
             raise AssertionError(f"clang failed on Stage-2 C: {c2.stderr}")
-        e3 = run_cmd([str(s2_bin), "emit", "--dep", "stage1/resolve.rain", "--dep", "stage1/lex.rain", "stage1/rainc1.rain", str(s3_c)], env=env)
+        e3 = bootstrap(s2_bin, reversed(modules), s3_c)
         if e3.returncode != 0:
             raise AssertionError(f"Stage-2 self-compile failed: {e3.stdout} {e3.stderr}")
         h2 = hashlib.sha256(s2_c.read_bytes()).hexdigest()
@@ -2543,6 +2549,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         from stage1_log import check_log
         from stage1_modules import check_modules
         from stage1_path import check_path
+        from stage1_url import check_url
         compare_arithmetic(td, s1_bin, s2_bin)
         check_modules(td, cache_dir, cc, (s1_bin, s2_bin))
         check_fmt(td, cache_dir, cc, (s1_bin, s2_bin))
@@ -2550,6 +2557,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         check_path(td, cache_dir, cc, (s1_bin, s2_bin))
         check_cli(td, cache_dir, cc, (s1_bin, s2_bin))
         check_log(td, cache_dir, cc, (s1_bin, s2_bin))
+        check_url(td, cache_dir, cc, (s1_bin, s2_bin))
         library_frontend((s1_bin, s2_bin))
 
         ll2_c = td / "ll2.c"

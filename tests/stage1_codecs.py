@@ -277,12 +277,12 @@ fn wrong[r](s: Slice(r), t: Slice(r), i: Int) -> Int {
           "codec and ownership diagnostic codes and lines")
 
 
-def check_error(stages, bad, code):
+def check_error(stages, bad, code, deps=()):
     ref = run_json(*CLI, "check", "--json", bad)
     assert not ref["ok"] and ref["diagnostics"][0]["code"] == code, (code, ref)
     line = ref["diagnostics"][0]["line"]
     for stage in stages:
-        actual = run_json(stage, "check", bad)
+        actual = run_json(stage, "check", *deps, bad)
         assert not actual["ok"] and (actual["code"], actual["line"]) == (code, line), (ref, actual)
 
 

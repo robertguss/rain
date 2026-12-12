@@ -5,6 +5,7 @@ import Lex
 const MODULE_RECORD: Int = 13
 const IMPORT_RECORD: Int = 14
 const VARIANT_FIELD: Int = 17
+const REGION_PARAM: Int = 18
 pub const VARIANT_ARG_MAX: Int = 4
 const VISITING: Int = 1
 const RESOLVED: Int = 2
@@ -13,7 +14,9 @@ pub value struct Bounds {
     lo: Int,
     hi: Int,
     owner: Int,
-    strict: Bool
+    strict: Bool,
+    upper: Int,
+    region: Int
 }
 
 pub value struct Rec {
@@ -33,6 +36,9 @@ pub value struct State {
     pos: Int,
     tmp_id: Int,
     cur_ret: Int,
+    region_scope: Int,
+    type_region: Int,
+    ret_region: Int,
     cur_effs: Int,
     scope_depth: Int,
     loop_mark: Int,
@@ -73,7 +79,7 @@ pub fn peek_tok(toks: read List(Tok), pos: Int) -> Tok {
 }
 
 pub fn all_ints() -> Bounds {
-    return Bounds { lo: -9223372036854775807 -% 1, hi: 9223372036854775807, owner: -1, strict: false }
+    return Bounds { lo: -9223372036854775807 -% 1, hi: 9223372036854775807, owner: -1, strict: false, upper: -1, region: 0 }
 }
 
 fn symbol(tag: Int, owner: Int, start: Int, len: Int, target: Int) -> Rec {
@@ -378,7 +384,82 @@ pub fn is_linear_ty(syms: read List(Rec), ty: Int) -> Result(Bool, Int) {
     return ok(false)
 }
 
+pub fn branded(region: Int) -> Bounds {
+    var span = all_ints()
+    span.region = region
+    return span
+}
+
+fn region_id(src: read ByteBuf, syms: read List(Rec), decl_start: Int, name: Tok) -> Result(Int, Int) {
+    let permanent = "static"
+    if try slice_is(read src, name.start, name.len, read permanent) {
+        return ok(1)
+    }
+    var i = list_len(read syms)
+    while i > 0 {
+        i = i - 1
+        let r = try list_get(read syms, i)
+        if r.tag == REGION_PARAM and r.a == decl_start and try slices_same(read src, r.s0, r.l0, name.start, name.len) {
+            return ok(-1 -% i)
+        }
+    }
+    return ok(0)
+}
+
+fn declare_regions(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, name: Tok, single: Bool) -> Result(Int, Int) {
+    st.region_scope = name.start
+    if peek_tok(read toks, st.pos).kind != 79 {
+        return ok(0)
+    }
+    set_pos(inout st, st.pos +% 1)
+    var id = 0
+    var more = true
+    while more and st.err_code == 0 {
+        let param = eat_tok(read toks, inout st, 1)
+        if try region_id(read src, read syms, name.start, param) != 0 {
+            set_err(inout st, 305, param.line)
+        }
+        let index = try list_push(inout syms, symbol(REGION_PARAM, st.unit_id, param.start, param.len, name.start))
+        id = -1 -% index
+        more = peek_tok(read toks, st.pos).kind == 54
+        if more {
+            if single {
+                set_err(inout st, 2, param.line)
+            }
+            set_pos(inout st, st.pos +% 1)
+        }
+    }
+    _ = eat_tok(read toks, inout st, 80)
+    return ok(id)
+}
+
+fn region_arg(src: read ByteBuf, toks: read List(Tok), syms: read List(Rec), st: inout State, end: Int) -> Result(Int, Int) {
+    set_pos(inout st, st.pos +% 1)
+    let name = eat_tok(read toks, inout st, 1)
+    let region = try region_id(read src, read syms, st.region_scope, name)
+    if region == 0 {
+        set_err(inout st, 101, name.line)
+    }
+    _ = eat_tok(read toks, inout st, end)
+    return ok(region)
+}
+
+pub fn view_struct(syms: read List(Rec), ty: Int) -> Result(Bool, Int) {
+    if ty >= 100 and ty < 200 {
+        var i = 0
+        while i < list_len(read syms) {
+            let r = try list_get(read syms, i)
+            if r.tag == 1 and r.b == ty {
+                return ok(r.bounds.region != 0)
+            }
+            i = i + 1
+        }
+    }
+    return ok(false)
+}
+
 pub fn parse_type_ref(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State) -> Result(Int, Int) {
+    st.type_region = 0
     let t = peek_tok(read toks, st.pos)
     set_pos(inout st, st.pos +% 1)
     let t_int = "Int"
@@ -403,10 +484,11 @@ pub fn parse_type_ref(src: read ByteBuf, toks: read List(Tok), syms: inout List(
     }
     let t_slice = "Slice"
     if try slice_is(read src, t.start, t.len, read t_slice) {
-        if peek_tok(read toks, st.pos).kind == 52 {
-            _ = eat_tok(read toks, inout st, 52)
-            set_pos(inout st, st.pos +% 1)
-            _ = eat_tok(read toks, inout st, 53)
+        if peek_tok(read toks, st.pos).kind != 52 {
+            set_err(inout st, 303, t.line)
+        } else {
+            let region = try region_arg(read src, read toks, read syms, inout st, 53)
+            st.type_region = region
         }
         return ok(5)
     }
@@ -421,13 +503,26 @@ pub fn parse_type_ref(src: read ByteBuf, toks: read List(Tok), syms: inout List(
     if try slice_is(read src, t.start, t.len, read t_res) {
         _ = eat_tok(read toks, inout st, 52)
         let ok_t = try parse_type_ref(read src, read toks, inout syms, inout st)
+        let region = st.type_region
         _ = eat_tok(read toks, inout st, 54)
         let er_t = try parse_type_ref(read src, read toks, inout syms, inout st)
         _ = eat_tok(read toks, inout st, 53)
+        if st.type_region != 0 {
+            set_err(inout st, 101, t.line)
+        }
+        st.type_region = region
         return intern_res_ty(inout syms, inout st, ok_t, er_t)
     }
     let sid = try find_struct_ty(read src, read syms, t.start, t.len, st.unit_id)
     if sid >= 0 {
+        if try view_struct(read syms, sid) {
+            if peek_tok(read toks, st.pos).kind != 52 {
+                set_err(inout st, 303, t.line)
+            } else {
+                let region = try region_arg(read src, read toks, read syms, inout st, 53)
+                st.type_region = region
+            }
+        }
         return ok(sid)
     }
     set_err(inout st, 307, t.line)
@@ -649,8 +744,9 @@ fn scan_structs_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(R
                 set_err(inout st, 307, nt.line)
             }
             let tid = 100 +% st.struct_seq
+            let region = try declare_regions(read src, read toks, inout syms, inout st, nt, true)
             st.struct_seq +%= 1
-            _ = try list_push(inout syms, Rec { tag: 1, unit_id: st.unit_id, exported: exported, s0: nt.start, l0: nt.len, a: is_lin, b: tid, c: 0, d: 0, bounds: all_ints() })
+            _ = try list_push(inout syms, Rec { tag: 1, unit_id: st.unit_id, exported: exported, s0: nt.start, l0: nt.len, a: is_lin, b: tid, c: 0, d: 0, bounds: branded(region) })
             skip_balanced_braces(read toks, inout st)
         } else if peek_tok(read toks, st.pos).kind == 14 {
             while peek_tok(read toks, st.pos).kind != 50 and peek_tok(read toks, st.pos).kind != 0 {
@@ -707,12 +803,16 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
             set_pos(inout st, st.pos +% 1)
             let nt = eat_tok(read toks, inout st, 2)
             let tid = try find_struct_ty(read src, read syms, nt.start, nt.len, st.unit_id)
+            st.region_scope = nt.start
+            if peek_tok(read toks, st.pos).kind == 79 {
+                _ = try region_arg(read src, read toks, read syms, inout st, 80)
+            }
             _ = eat_tok(read toks, inout st, 50)
             while st.err_code == 0 and peek_tok(read toks, st.pos).kind != 51 and peek_tok(read toks, st.pos).kind != 0 {
                 let ft = eat_tok(read toks, inout st, 1)
                 _ = eat_tok(read toks, inout st, 55)
                 let fty = try parse_type_ref(read src, read toks, inout syms, inout st)
-                _ = try list_push(inout syms, Rec { tag: 2, unit_id: -1, exported: false, s0: ft.start, l0: ft.len, a: tid, b: fty, c: 0, d: 0, bounds: all_ints() })
+                _ = try list_push(inout syms, Rec { tag: 2, unit_id: -1, exported: false, s0: ft.start, l0: ft.len, a: tid, b: fty, c: 0, d: 0, bounds: branded(st.type_region) })
                 if peek_tok(read toks, st.pos).kind == 54 {
                     set_pos(inout st, st.pos +% 1)
                 }
@@ -721,14 +821,7 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
         } else if peek_tok(read toks, st.pos).kind == 14 {
             set_pos(inout st, st.pos +% 1)
             let fnt = eat_tok(read toks, inout st, 1)
-            if peek_tok(read toks, st.pos).kind == 79 {
-                _ = eat_tok(read toks, inout st, 79)
-                _ = eat_tok(read toks, inout st, 1)
-                _ = eat_tok(read toks, inout st, 80)
-                if st.err_code != 0 {
-                    return ok(())
-                }
-            }
+            _ = try declare_regions(read src, read toks, inout syms, inout st, fnt, false)
             let fseq = st.fn_seq
             st.fn_seq +%= 1
             _ = eat_tok(read toks, inout st, 52)
@@ -750,8 +843,15 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
                     pm = 0
                     set_pos(inout st, st.pos +% 1)
                 }
+                var region = 0
+                if pm != 0 and peek_tok(read toks, st.pos).kind == 79 {
+                    region = try region_arg(read src, read toks, read syms, inout st, 80)
+                }
                 let pty = try parse_type_ref(read src, read toks, inout syms, inout st)
-                _ = try list_push(inout syms, Rec { tag: 4, unit_id: -1, exported: false, s0: pt.start, l0: pt.len, a: fseq, b: pm, c: pty, d: pcnt, bounds: all_ints() })
+                if region == 0 {
+                    region = st.type_region
+                }
+                _ = try list_push(inout syms, Rec { tag: 4, unit_id: -1, exported: false, s0: pt.start, l0: pt.len, a: fseq, b: pm, c: pty, d: pcnt, bounds: branded(region) })
                 pcnt = pcnt +% 1
                 if peek_tok(read toks, st.pos).kind == 54 {
                     set_pos(inout st, st.pos +% 1)
@@ -777,7 +877,7 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
             if try find_fn_rec(read src, read syms, fnt.start, fnt.len, st.unit_id) >= 0 {
                 set_err(inout st, 308, fnt.line)
             }
-            _ = try list_push(inout syms, Rec { tag: 3, unit_id: st.unit_id, exported: exported, s0: fnt.start, l0: fnt.len, a: rty, b: effs, c: fseq, d: pcnt, bounds: all_ints() })
+            _ = try list_push(inout syms, Rec { tag: 3, unit_id: st.unit_id, exported: exported, s0: fnt.start, l0: fnt.len, a: rty, b: effs, c: fseq, d: pcnt, bounds: branded(st.type_region) })
             skip_balanced_braces(read toks, inout st)
         } else {
             set_pos(inout st, st.pos +% 1)
@@ -798,18 +898,18 @@ pub fn find_param_rec(syms: read List(Rec), fseq: Int, pidx: Int) -> Result(Rec,
     return err(1)
 }
 
-pub fn find_field_ty(src: read ByteBuf, syms: read List(Rec), sty: Int, fs: Int, fl: Int) -> Result(Int, Int) {
+pub fn find_field(src: read ByteBuf, syms: read List(Rec), sty: Int, fs: Int, fl: Int) -> Result(Rec, Int) {
     var i = 0
     while i < list_len(read syms) {
         let r = try list_get(read syms, i)
         if r.tag == 2 and r.a == sty {
             if try slices_same(read src, r.s0, r.l0, fs, fl) {
-                return ok(r.b)
+                return ok(r)
             }
         }
         i = i + 1
     }
-    return ok(-1)
+    return ok(symbol(0, -1, fs, fl, -1))
 }
 
 pub fn find_local_idx(src: read ByteBuf, syms: read List(Rec), var_start: Int, s: Int, l: Int) -> Result(Int, Int) {
@@ -827,7 +927,7 @@ pub fn find_local_idx(src: read ByteBuf, syms: read List(Rec), var_start: Int, s
 }
 
 pub fn exact_int(x: Int) -> Bounds {
-    return Bounds { lo: x, hi: x, owner: -1, strict: false }
+    return Bounds { lo: x, hi: x, owner: -1, strict: false, upper: -1, region: 0 }
 }
 
 pub fn collect_declarations(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, order: read List(Int)) -> Result(Unit, Int) {
