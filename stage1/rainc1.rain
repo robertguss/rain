@@ -1475,7 +1475,7 @@ fn passing_mode(modes: read List(Int), index: Int) -> Result(Int, Int) {
     return ok(mode)
 }
 
-fn emit_trait(syms: read List(Rec), st: inout State, out: inout ByteBuf, ct: Tok, args: read List(Val), modes: read List(Int)) -> Result(Val, Int) {
+fn emit_trait(src: read ByteBuf, syms: read List(Rec), st: inout State, out: inout ByteBuf, ct: Tok, args: read List(Val), modes: read List(Int)) -> Result(Val, Int) {
     var count = 2
     if ct.num == 2 {
         count = 1
@@ -1488,8 +1488,10 @@ fn emit_trait(syms: read List(Rec), st: inout State, out: inout ByteBuf, ct: Tok
     if ct.num == 0 and first.ty != 6 {
         return emit_enum_eq(read syms, inout st, inout out, ct.line, read args, read modes)
     }
-    if first.ty != 6 {
+    let ordered = first.ty == 1 or first.ty == 2 or first.ty == 3 or first.ty == 5
+    if first.ty != 6 and (ct.num != 1 or not ordered) {
         Resolve.set_err(inout st, 315, ct.line)
+        return ok(temporary(1, 0, Resolve.all_ints()))
     }
     let tid = next_tmp(inout st)
     var ty = 1
@@ -1503,7 +1505,9 @@ fn emit_trait(syms: read List(Rec), st: inout State, out: inout ByteBuf, ct: Tok
     if ct.num == 0 {
         try buf_append_slice(inout out, str_slice(" = rain___trait_Eq_Float64_eq("))
     } else if ct.num == 1 {
-        try buf_append_slice(inout out, str_slice(" = rain___trait_Ord_Float64_cmp("))
+        try buf_append_slice(inout out, str_slice(" = rain___trait_Ord_"))
+        try emit_mangle(read src, read syms, first.ty, inout out)
+        try buf_append_slice(inout out, str_slice("_cmp("))
     } else {
         try buf_append_slice(inout out, str_slice(" = rain___trait_Hash_Float64_hash("))
     }
@@ -1526,7 +1530,7 @@ fn emit_trait(syms: read List(Rec), st: inout State, out: inout ByteBuf, ct: Tok
 
 fn dispatch_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, ct: Tok, args: read List(Val), modes: read List(Int)) -> Result(Val, Int) {
     if ct.kind == 83 {
-        return emit_trait(read syms, inout st, inout out, ct, read args, read modes)
+        return emit_trait(read src, read syms, inout st, inout out, ct, read args, read modes)
     }
     let b_is_ok = "is_ok"
     if ct.kind != 82 and try Resolve.slice_is(read src, ct.start, ct.len, read b_is_ok) {
@@ -1730,17 +1734,18 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
     let b_lg = "list_get"
     let b_ls = "list_set"
     let b_lpop = "list_pop"
+    let is_swap = slice_eq(try buf_slice(read src, ct.start, ct.len), str_slice("list_swap"))
     let is_lf = try Resolve.slice_is(read src, ct.start, ct.len, read b_lf)
     let is_ll = try Resolve.slice_is(read src, ct.start, ct.len, read b_ll)
     let is_lp = try Resolve.slice_is(read src, ct.start, ct.len, read b_lp)
     let is_lg = try Resolve.slice_is(read src, ct.start, ct.len, read b_lg)
     let is_ls = try Resolve.slice_is(read src, ct.start, ct.len, read b_ls)
     let is_lpop = try Resolve.slice_is(read src, ct.start, ct.len, read b_lpop)
-    if is_lf or is_ll or is_lp or is_lg or is_ls or is_lpop {
+    if is_lf or is_ll or is_lp or is_lg or is_ls or is_swap or is_lpop {
         var arity = 1
         if is_lg or is_lp {
             arity = 2
-        } else if is_ls {
+        } else if is_ls or is_swap {
             arity = 3
         }
         if list_len(read args) != arity {
@@ -1753,7 +1758,7 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
             Resolve.set_err(inout st, 303, ct.line)
         }
         let mode = try list_get(read modes, 0)
-        if is_lp or is_ls or is_lpop {
+        if is_lp or is_ls or is_swap or is_lpop {
             if mode != 2 or a0.is_var != 1 {
                 Resolve.set_err(inout st, 310, ct.line)
             } else {
@@ -1765,10 +1770,18 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
         } else if (is_lg or is_ll) and mode != 1 {
             Resolve.set_err(inout st, 310, ct.line)
         }
-        if is_lg or is_ls {
-            let idx = try list_get(read args, 1)
-            if idx.ty != 1 {
-                Resolve.set_err(inout st, 303, ct.line)
+        if is_lg or is_ls or is_swap {
+            var end = 2
+            if is_swap {
+                end = 3
+            }
+            for i in 1 .. end {
+                let idx = try list_get(read args, i)
+                if idx.ty != 1 {
+                    Resolve.set_err(inout st, 303, ct.line)
+                } else if try list_get(read modes, i) >= 2 {
+                    Resolve.set_err(inout st, 310, ct.line)
+                }
             }
         }
         if is_lp or is_ls {
@@ -1792,7 +1805,7 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
         else if is_lp {
             rty = try Resolve.intern_res_ty(inout syms, inout st, 1, 1)
         }
-        else if is_ls {
+        else if is_ls or is_swap {
             rty = try Resolve.intern_res_ty(inout syms, inout st, 0, 1)
         }
         else {

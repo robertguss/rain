@@ -206,5 +206,6 @@ pub fn emit_list[r](out: inout ByteBuf, ty: Int, name: Slice(r), shared: Bool, m
         try buf_append_slice(inout out, str_slice("    if ((uint64_t)i >= xs->len) return (RainRes_Unit_Int){ .err = 1 };\n    xs->items[i] = v;\n"))
     }
     try buf_append_slice(inout out, str_slice("    return (RainRes_Unit_Int){ .is_ok = true };\n}\n"))
+    try render(inout out, ty, name, str_slice("static inline RainRes_Unit_Int rain_list_swap_$(Rain_List_$ *xs, int64_t i, int64_t j) {\n    if ((uint64_t)i >= xs->len || (uint64_t)j >= xs->len) return (RainRes_Unit_Int){ .err = 1 };\n    RainStageType_@ tmp = xs->items[i];\n    xs->items[i] = xs->items[j];\n    xs->items[j] = tmp;\n    return (RainRes_Unit_Int){ .is_ok = true };\n}\n"))
     return render(inout out, ty, name, str_slice("static inline RainRes_$_Int rain_list_pop_$(Rain_List_$ *xs) {\n    if (!xs->len) return (RainRes_$_Int){ .err = 1 };\n    return (RainRes_$_Int){ .is_ok = true, .ok = xs->items[--xs->len] };\n}\n"))
 }

@@ -193,11 +193,21 @@ The shared runtime stores owned `Bytes` directly in record fields and enum varia
 
 The sanitized driver compares encoded bytes and exact error codes across 413 inputs, including seeded documents, strings at the inline storage boundary, malformed Unicode, depth limits and growing arrays and objects. Python also decodes successful outputs and compares them with the inputs. The simulator checks the same 62 allocation failures in Stage-0 and the self-hosted output. Json previously reported an invalid index when a valid lookup ran out of memory copying a key or string. Both implementations now return `JsonError.Oom` for that failure and preserve `JsonError.OutOfBounds` for a bad index.
 
-**Remaining scope.** Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes and lists of up to 262,144 elements. Heap and allocation-failure checks use the shared runtime. General lifetime proofs, nested owned aggregates, owning `map_err` callbacks, mutable and owning closure captures, nonnumeric constants and general trait dispatch remain open. Stage-1 rejects a record containing another owned record or enum with R307.
+### Ordering and list swaps
+
+Stage-1 emits `Ord.cmp` for `Int`, `Bool`, `Bytes` and `Slice` alongside `Float64`. Integer comparison works across the full signed range. Byte strings and slices compare by content, then by length when one is a prefix. `list_swap` checks both indices before moving either element. It exchanges the stored values in place, including records with owned strings, without cloning or changing the list length.
+
+The [Sort tests](../../tests/stage1_sort.py) copy the body of [`sort_list`](../../std/sort.rain) and give it concrete `Int` and `Bytes` signatures. Stage-0 and the self-hosted compilers sort 76 integer lists of up to 4,096 elements, comparing every element with Python’s `sorted`. The cases include signed limits, reversed lists, repeated keys and seeded random data. Shared and standalone builds exercise byte-string sorting, embedded zeros, invalid indices, self-swaps and record ownership. A simulator test shuffles 256 heap strings with a 47-byte common prefix and every possible final byte. Both builds using the shared runtime preserve all 256 original buffers in sorted order with zero allocation events during sorting. Seventeen invalid programs check diagnostic codes and lines across the three stages.
+
+Only the test harness substitutes concrete types. The unmodified Sort module still requires generic functions, trait constraints and comparator callbacks. Even with concrete `Int` parameters, Stage-1 reports R503 at `i - 1` in `is_sorted` and `hi - lo` in `binary_search`. It discards mutable integer bounds at loop entry. Stage-0 proves both subtractions safe.
+
+### Remaining scope
+
+Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes and lists of up to 262,144 elements. Heap and allocation-failure checks use the shared runtime. General lifetime proofs, nested owned aggregates, owning `map_err` callbacks, mutable and owning closure captures, nonnumeric constants and general trait dispatch remain open. Stage-1 rejects a record containing another owned record or enum with R307.
 
 The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R307 in Http at line 783 and R002 in Sort at line 3. First errors do not measure how much implementation remains.
 
-Next, start with [Sort](../../std/sort.rain). Check generic list specialization and `Ord.cmp` on scalar types before adding comparator callbacks and captured state. Compare with Stage-0 on empty, sorted, reversed, duplicate-heavy and random lists, including invalid type arguments and capture modes. [Http](../../std/http.rain) then needs linear streams, Net effects, handler callbacks and isolation.
+Next, preserve bounds that hold at loop entry and after every path back to the loop condition, including `continue`. Reject unsafe counter updates and mutations through `inout`. Then specialize constrained functions for the caller’s element type, test missing and incompatible trait implementations, and add comparator callbacks with captured state. [Http](../../std/http.rain) then needs linear streams, Net effects, handler callbacks and isolation.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -213,4 +223,4 @@ Move the necessary callback, map_err, effect and isolate semantics into Phase 2 
 
 ## Verification scope
 
-The Linux fast tier covered the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The seven-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `03f335ed4f1951e4`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux fast tier ran in two parts. After correcting the JSON test to accept the encoding of `-0.0` as `0`, we reran self-hosting and all subsequent checks. Coverage included the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The seven-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `1012595e1a85d204`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.
