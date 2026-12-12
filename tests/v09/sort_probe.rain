@@ -27,6 +27,15 @@ fn run_case(n: Int, shape: Int) -> Result(Unit, Int) {
                 x = n -% i
             }
         }
+        if shape == 6 {
+            x = seed & 1
+        }
+        if shape == 7 {
+            x = 0
+            if i == (n >> 1) {
+                x = 1
+            }
+        }
         _ = try list_push(inout xs, x)
     }
     let mask = 21
@@ -40,8 +49,11 @@ fn run_case(n: Int, shape: Int) -> Result(Unit, Int) {
 }
 
 fn run_all() -> Result(Int, Int) {
-    for s in 0 .. 6 {
+    for s in 0 .. 8 {
         for n in 0 .. 100 {
+            try run_case(n, s)
+        }
+        for n in 127 .. 130 {
             try run_case(n, s)
         }
         try run_case(257, s)

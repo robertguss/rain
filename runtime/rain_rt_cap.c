@@ -420,15 +420,21 @@ RainRes_Unit_Int rain_bytes_append(Rain_Bytes *d, const Rain_Bytes *s) {
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
 }
 RainRes_Unit_Int rain_bytes_append_int(Rain_Bytes *d, int64_t n) {
-    char tmp[32]; int k = snprintf(tmp, sizeof(tmp), "%lld", (long long)n);
-    uint32_t dl = rain_bytes_raw_len(d);
-    if (k <= 0 || (uint64_t)dl + (uint64_t)k > 16777216ull ||
-        !rain_bytes_reserve(d, dl + (uint32_t)k))
+    uint8_t digits[RAIN_DECIMAL_MAX];
+    Rain_Slice text = rain_decimal(digits, n);
+    assert(text.len > 0u);
+    assert(text.len <= RAIN_DECIMAL_MAX);
+    uint32_t length = rain_bytes_raw_len(d);
+    assert(length <= 16777216u);
+    if (!rain_bytes_reserve(d, length + text.len)) {
         return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
-    uint8_t *dp = rain_bytes_mut_ptr(d);
-    memcpy(dp + dl, tmp, (size_t)k); dp[dl + (uint32_t)k] = 0u;
-    if (d->tag == RAIN_BYTES_HEAP_TAG) d->u.heap.len = dl + (uint32_t)k;
-    else d->tag = (uint8_t)(dl + (uint32_t)k);
+    }
+    uint8_t *dest = rain_bytes_mut_ptr(d);
+    memcpy(dest + length, text.ptr, text.len);
+    length += text.len;
+    dest[length] = 0u;
+    if (d->tag == RAIN_BYTES_HEAP_TAG) d->u.heap.len = length;
+    else d->tag = (uint8_t)length;
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
 }
 RainRes_Bytes_Int rain_bytes_from_slice(Rain_Slice s) {

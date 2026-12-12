@@ -35,6 +35,19 @@ def check_map(mode):
     assert [expected.get(k, -1) for k in range(256)] == list(values)
 
 
+def check_decimal(td):
+    driver = runpy.run_path(str(ROOT / "tools/rain.py"))
+    cache = Path(os.environ["RAIN_CACHE_DIR"])
+    binary = td / "decimal"
+    includes, archive = driver["runtime_compile_args"](cache, sanitize=True)
+    subprocess.run([driver["find_cc"](), "-std=c17", "-Wall", "-Wextra", "-Werror",
+                    "-Wno-unused-function", "-O1", "-fsanitize=address,undefined",
+                    "-pthread", *includes, FIXTURES / "decimal.c", archive,
+                    "-lm", "-o", binary], check=True, timeout=60)
+    subprocess.run([binary], check=True, timeout=30)
+    print("PASS Bytes and ByteBuf decimal formatting, signed limits and full buffers")
+
+
 def check_hash_count(td):
     driver = runpy.run_path(str(ROOT / "tools/rain.py"))
     cache = Path(os.environ["RAIN_CACHE_DIR"])
@@ -72,15 +85,45 @@ int main(int argc, char **argv) {
 
 def check_sort(mode):
     values = run_values("sort_probe.rain", mode)
-    for shape in range(6):
-        for n in [*range(100), 257, 4096]:
+    for shape in range(8):
+        for n in [*range(100), 127, 128, 129, 257, 4096]:
             seed = 291
             xs = []
             for i in range(n):
                 seed = (seed * 1664525 + 1013904223) & 65535
-                xs.append([seed, 5, i, n - i, seed & 7, min(i, n - i)][shape])
+                xs.append([seed, 5, i, n - i, seed & 7, min(i, n - i),
+                           seed & 1, int(i == n // 2)][shape])
             assert sorted(xs, key=lambda x: x ^ 21) == [next(values) for _ in xs], (mode, shape, n)
     assert next(values, None) is None
+
+
+def check_large_sort(td):
+    source = (ROOT / "examples/v07b_closure_spec.rain").read_text()
+    loop = "for n in read numbers {"
+    assert source.count(loop) == 1
+    probe = td / "large.rain"
+    probe.write_text(source.replace(loop, loop + "\n            print_int(n)"))
+    binaries = []
+    for mode in ("--release", "--sanitize"):
+        binary = td / mode[2:]
+        subprocess.run([*CLI, "build", mode, probe, "-o", binary], cwd=ROOT,
+                       check=True, timeout=120)
+        binaries.append(binary)
+    for count in (500000, 1048576):
+        seed = 123456789
+        expected = []
+        for _ in range(count):
+            seed = (seed * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
+            expected.append(seed if seed < 1 << 63 else seed - (1 << 64))
+        expected.sort(key=lambda x: x ^ 1431655765)
+        for binary in binaries:
+            with tempfile.TemporaryFile() as output:
+                subprocess.run([binary, str(count)], stdout=output, check=True, timeout=60)
+                output.seek(0)
+                for i, want in enumerate(expected):
+                    assert int(output.readline()) == want, (binary, count, i)
+                assert len(output.readlines()) == 2
+        print("PASS release and sanitized XOR sort, all", count, "signed values")
 
 
 def check_borrowing(td):
@@ -135,7 +178,9 @@ def main():
         os.environ.setdefault("RAIN_CACHE_DIR", str(Path(td) / "cache"))
         os.environ["RAIN_CHECK_LEAKS"] = "1"
         check_borrowing(Path(td))
+        check_decimal(Path(td))
         check_hash_count(Path(td))
+        check_large_sort(Path(td))
         oom = FIXTURES / "oom.rain"
         assert run_json(*CLI, "test", "--sanitize", "--json", oom)["ok"]
         sim = run_json(*CLI, "sim", "--sanitize", "--json", "--faults", "oom",
@@ -147,7 +192,7 @@ def main():
             assert result["ok"] and result["passed"] == 2, result
             check_map(mode)
             check_sort(mode)
-            print("PASS", mode, "borrowed Map/Set, 30k mixed operations and 612 comparator sorts")
+            print("PASS", mode, "borrowed Map/Set, 30k mixed operations and 840 comparator sorts")
 
 
 if __name__ == "__main__":
