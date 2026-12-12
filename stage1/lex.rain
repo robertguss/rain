@@ -1,0 +1,380 @@
+module Lex
+
+pub value struct Tok {
+    kind: Int,
+    start: Int,
+    len: Int,
+    line: Int,
+    num: Int
+}
+
+fn is_space(ch: Int) -> Bool {
+    return ch == ' ' or ch == '\t' or ch == '\r'
+}
+
+fn is_digit(ch: Int) -> Bool {
+    return ch >= '0' and ch <= '9'
+}
+
+fn is_upper(ch: Int) -> Bool {
+    return ch >= 'A' and ch <= 'Z'
+}
+
+fn is_lower(ch: Int) -> Bool {
+    return ch >= 'a' and ch <= 'z'
+}
+
+fn is_alpha(ch: Int) -> Bool {
+    return is_upper(ch) or is_lower(ch) or ch == '_'
+}
+
+fn is_alnum(ch: Int) -> Bool {
+    return is_alpha(ch) or is_digit(ch)
+}
+
+fn classify_kw(src: read ByteBuf, start: Int, len: Int) -> Result(Int, Int) {
+    let sl = try buf_slice(read src, start, len)
+    let k_module = "module"
+    if slice_eq_bytes(sl, read k_module) {
+        return ok(10)
+    }
+    let k_struct = "struct"
+    if slice_eq_bytes(sl, read k_struct) {
+        return ok(11)
+    }
+    let k_value = "value"
+    if slice_eq_bytes(sl, read k_value) {
+        return ok(12)
+    }
+    let k_linear = "linear"
+    if slice_eq_bytes(sl, read k_linear) {
+        return ok(13)
+    }
+    let k_fn = "fn"
+    if slice_eq_bytes(sl, read k_fn) {
+        return ok(14)
+    }
+    let k_let = "let"
+    if slice_eq_bytes(sl, read k_let) {
+        return ok(15)
+    }
+    let k_var = "var"
+    if slice_eq_bytes(sl, read k_var) {
+        return ok(16)
+    }
+    let k_if = "if"
+    if slice_eq_bytes(sl, read k_if) {
+        return ok(17)
+    }
+    let k_else = "else"
+    if slice_eq_bytes(sl, read k_else) {
+        return ok(18)
+    }
+    let k_while = "while"
+    if slice_eq_bytes(sl, read k_while) {
+        return ok(19)
+    }
+    let k_return = "return"
+    if slice_eq_bytes(sl, read k_return) {
+        return ok(20)
+    }
+    let k_try = "try"
+    if slice_eq_bytes(sl, read k_try) {
+        return ok(21)
+    }
+    let k_with = "with"
+    if slice_eq_bytes(sl, read k_with) {
+        return ok(22)
+    }
+    let k_close = "close"
+    if slice_eq_bytes(sl, read k_close) {
+        return ok(23)
+    }
+    let k_handle = "handle"
+    if slice_eq_bytes(sl, read k_handle) {
+        return ok(24)
+    }
+    let k_read = "read"
+    if slice_eq_bytes(sl, read k_read) {
+        return ok(25)
+    }
+    let k_inout = "inout"
+    if slice_eq_bytes(sl, read k_inout) {
+        return ok(26)
+    }
+    let k_take = "take"
+    if slice_eq_bytes(sl, read k_take) {
+        return ok(27)
+    }
+    let k_ok = "ok"
+    if slice_eq_bytes(sl, read k_ok) {
+        return ok(28)
+    }
+    let k_err = "err"
+    if slice_eq_bytes(sl, read k_err) {
+        return ok(29)
+    }
+    let k_true = "true"
+    if slice_eq_bytes(sl, read k_true) {
+        return ok(30)
+    }
+    let k_false = "false"
+    if slice_eq_bytes(sl, read k_false) {
+        return ok(31)
+    }
+    let k_and = "and"
+    if slice_eq_bytes(sl, read k_and) {
+        return ok(32)
+    }
+    let k_or = "or"
+    if slice_eq_bytes(sl, read k_or) {
+        return ok(33)
+    }
+    let k_not = "not"
+    if slice_eq_bytes(sl, read k_not) {
+        return ok(34)
+    }
+    let k_pub = "pub"
+    if slice_eq_bytes(sl, read k_pub) {
+        return ok(35)
+    }
+    let k_defer = "defer"
+    if slice_eq_bytes(sl, read k_defer) {
+        return ok(36)
+    }
+    let k_enum = "enum"
+    if slice_eq_bytes(sl, read k_enum) {
+        return ok(37)
+    }
+    let k_match = "match"
+    if slice_eq_bytes(sl, read k_match) {
+        return ok(38)
+    }
+    let k_test = "test"
+    if slice_eq_bytes(sl, read k_test) {
+        return ok(39)
+    }
+    let k_derive = "derive"
+    if slice_eq_bytes(sl, read k_derive) {
+        return ok(40)
+    }
+    let k_import = "import"
+    if slice_eq_bytes(sl, read k_import) {
+        return ok(41)
+    }
+    let k_const = "const"
+    if slice_eq_bytes(sl, read k_const) {
+        return ok(42)
+    }
+    let k_for = "for"
+    if slice_eq_bytes(sl, read k_for) {
+        return ok(43)
+    }
+    let k_in = "in"
+    if slice_eq_bytes(sl, read k_in) {
+        return ok(44)
+    }
+    let k_us = "_"
+    if slice_eq_bytes(sl, read k_us) {
+        return ok(58)
+    }
+    let first = try buf_byte_at(read src, start)
+    if is_upper(first) {
+        return ok(2)
+    }
+    return ok(1)
+}
+
+pub fn lex_all(src: read ByteBuf, toks: inout List(Tok), forbid_comments: Bool) -> Result(Unit, Int) {
+    let n = buf_len(read src)
+    var i = 0
+    var line = 1
+    while i < n {
+        let ch = src[i]
+        if ch == '\n' {
+            line +%= 1
+            i = i + 1
+        } else if is_space(ch) {
+            i = i + 1
+        } else if ch == '#' {
+            return err(line)
+        } else if ch == '/' and i + 1 < n and unwrap_or(buf_byte_at(read src, i + 1), 0) == '/' {
+            if forbid_comments {
+                return err(line)
+            }
+            i = i + 2
+            while i < n and unwrap_or(buf_byte_at(read src, i), 0) != '\n' {
+                i = i + 1
+            }
+        } else if ch == '/' and i + 1 < n and unwrap_or(buf_byte_at(read src, i + 1), 0) == '*' {
+            return err(line)
+        } else if ch == '-' and i + 1 < n and unwrap_or(buf_byte_at(read src, i + 1), 0) == '-' {
+            return err(line)
+        } else if ch == '\'' {
+            let s0 = i
+            i = i + 1
+            if i >= n {
+                return err(line)
+            }
+            var cval = unwrap_or(buf_byte_at(read src, i), 0)
+            if cval == '\\' {
+                i = i + 1
+                let esc = unwrap_or(buf_byte_at(read src, i), 0)
+                if esc == 'n' {
+                    cval = '\n'
+                } else if esc == 'r' {
+                    cval = '\r'
+                } else if esc == 't' {
+                    cval = '\t'
+                } else if esc == '\\' {
+                    cval = '\\'
+                } else if esc == '\'' {
+                    cval = '\''
+                } else if esc == '"' {
+                    cval = '"'
+                } else {
+                    return err(line)
+                }
+            }
+            i = i + 1
+            if i >= n or unwrap_or(buf_byte_at(read src, i), 0) != '\'' {
+                return err(line)
+            }
+            i = i + 1
+            _ = try list_push(inout toks, Tok { kind: 3, start: s0, len: i -% s0, line: line, num: cval })
+        } else if ch == '"' {
+            i = i + 1
+            let s0 = i
+            while i < n and unwrap_or(buf_byte_at(read src, i), 0) != '"' {
+                let c2 = src[i]
+                if c2 == '\\' and i + 1 < n {
+                    i = i + 2
+                } else {
+                    i = i + 1
+                }
+            }
+            if i >= n {
+                return err(line)
+            }
+            _ = try list_push(inout toks, Tok { kind: 4, start: s0, len: try sub_checked(i, s0), line: line, num: 0 })
+            i = i + 1
+        } else if is_digit(ch) {
+            let s0 = i
+            var acc = 0
+            while i < n and is_digit(unwrap_or(buf_byte_at(read src, i), 0)) {
+                let d = src[i] - '0'
+                let m = try mul_checked(acc, 10)
+                acc = try add_checked(m, d)
+                i = i + 1
+            }
+            _ = try list_push(inout toks, Tok { kind: 3, start: s0, len: try sub_checked(i, s0), line: line, num: acc })
+        } else if is_alpha(ch) {
+            let s0 = i
+            while i < n and is_alnum(unwrap_or(buf_byte_at(read src, i), 0)) {
+                i = i + 1
+            }
+            let kw = try classify_kw(read src, s0, try sub_checked(i, s0))
+            _ = try list_push(inout toks, Tok { kind: kw, start: s0, len: try sub_checked(i, s0), line: line, num: 0 })
+        } else {
+            let nxt = unwrap_or(buf_byte_at(read src, i + 1), 0)
+            let nxt2 = unwrap_or(buf_byte_at(read src, i + 2), 0)
+            var tk = 0
+            var step = 1
+            if ch == '+' and nxt == '%' and nxt2 == '=' {
+                tk = 75
+                step = 3
+            } else if ch == '-' and nxt == '%' and nxt2 == '=' {
+                tk = 76
+                step = 3
+            } else if ch == '-' and nxt == '>' {
+                tk = 60
+                step = 2
+            } else if ch == '=' and nxt == '>' {
+                tk = 81
+                step = 2
+            } else if ch == '=' and nxt == '=' {
+                tk = 61
+                step = 2
+            } else if ch == '!' and nxt == '=' {
+                tk = 62
+                step = 2
+            } else if ch == '<' and nxt == '=' {
+                tk = 63
+                step = 2
+            } else if ch == '>' and nxt == '=' {
+                tk = 64
+                step = 2
+            } else if ch == '+' and nxt == '=' {
+                tk = 77
+                step = 2
+            } else if ch == '-' and nxt == '=' {
+                tk = 78
+                step = 2
+            } else if ch == '+' and nxt == '%' {
+                tk = 72
+                step = 2
+            } else if ch == '-' and nxt == '%' {
+                tk = 73
+                step = 2
+            } else if ch == '*' and nxt == '%' {
+                tk = 74
+                step = 2
+            } else if ch == '<' and nxt == '<' {
+                tk = 84
+                step = 2
+            } else if ch == '>' and nxt == '>' {
+                tk = 85
+                step = 2
+            } else if ch == '&' {
+                tk = 86
+            } else if ch == '^' {
+                tk = 87
+            } else if ch == '|' {
+                tk = 88
+            } else if ch == '.' and nxt == '.' {
+                tk = 89
+                step = 2
+            } else if ch == '{' {
+                tk = 50
+            } else if ch == '}' {
+                tk = 51
+            } else if ch == '(' {
+                tk = 52
+            } else if ch == ')' {
+                tk = 53
+            } else if ch == ',' {
+                tk = 54
+            } else if ch == ':' {
+                tk = 55
+            } else if ch == '.' {
+                tk = 56
+            } else if ch == '=' {
+                tk = 57
+            } else if ch == '<' {
+                tk = 65
+            } else if ch == '>' {
+                tk = 66
+            } else if ch == '+' {
+                tk = 67
+            } else if ch == '-' {
+                tk = 68
+            } else if ch == '*' {
+                tk = 69
+            } else if ch == '/' {
+                tk = 70
+            } else if ch == '%' {
+                tk = 71
+            } else if ch == '[' {
+                tk = 79
+            } else if ch == ']' {
+                tk = 80
+            } else {
+                return err(line)
+            }
+            _ = try list_push(inout toks, Tok { kind: tk, start: i, len: step, line: line, num: 0 })
+            i = i + step
+        }
+    }
+    _ = try list_push(inout toks, Tok { kind: 0, start: n, len: 0, line: line, num: 0 })
+    return ok(())
+}

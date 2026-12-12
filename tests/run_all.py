@@ -2522,13 +2522,13 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         s2_c = td / "stage2.c"
         s2_bin = td / "rainc1_stage2"
         s3_c = td / "stage3.c"
-        e2 = run_cmd([str(s1_bin), "emit", "stage1/rainc1.rain", str(s2_c)], env=env)
+        e2 = run_cmd([str(s1_bin), "emit", "--dep", "stage1/lex.rain", "stage1/rainc1.rain", str(s2_c)], env=env)
         if e2.returncode != 0:
             raise AssertionError(f"Stage-1 self-compile failed: {e2.stdout} {e2.stderr}")
         c2 = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=address,undefined", str(s2_c), "-o", str(s2_bin)], text=True, capture_output=True)
         if c2.returncode != 0:
             raise AssertionError(f"clang failed on Stage-2 C: {c2.stderr}")
-        e3 = run_cmd([str(s2_bin), "emit", "stage1/rainc1.rain", str(s3_c)], env=env)
+        e3 = run_cmd([str(s2_bin), "emit", "--dep", "stage1/lex.rain", "stage1/rainc1.rain", str(s3_c)], env=env)
         if e3.returncode != 0:
             raise AssertionError(f"Stage-2 self-compile failed: {e3.stdout} {e3.stderr}")
         h2 = hashlib.sha256(s2_c.read_bytes()).hexdigest()
@@ -2537,9 +2537,11 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
             raise AssertionError(f"Stage-2 vs Stage-3 fixed-point SHA-256 mismatch: {h2} != {h3}")
 
         from pr9_contracts import compare_arithmetic, library_frontend
+        from stage1_codecs import check_codecs
         from stage1_fmt import check_fmt
         compare_arithmetic(td, s1_bin, s2_bin)
         check_fmt(td, cache_dir, cc, (s1_bin, s2_bin))
+        check_codecs(td, cache_dir, cc, (s1_bin, s2_bin))
         library_frontend((s1_bin, s2_bin))
 
         ll2_c = td / "ll2.c"
@@ -3084,7 +3086,7 @@ def audit_tiger_style() -> None:
     rain_targets = (
         sorted((REPO_ROOT / "examples").rglob("*.rain"))
         + sorted((REPO_ROOT / "std").rglob("*.rain"))
-        + [REPO_ROOT / "stage1" / "rainc1.rain"]
+        + sorted((REPO_ROOT / "stage1").rglob("*.rain"))
     )
     fmt_violations: List[str] = []
     for rf in rain_targets:

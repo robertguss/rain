@@ -32,11 +32,18 @@ test "map_err changes only the error and preserves the success" {
 """
 
 
+def compile_sanitized(compiler, runtime, c, binary):
+    includes, archive = runtime
+    subprocess.run([compiler, "-std=c17", "-Wall", "-Wextra", "-Werror",
+                    "-Wno-unused-function", "-Wno-unused-variable", "-pthread",
+                    "-O1", "-fsanitize=address,undefined", *includes, c, archive,
+                    "-lm", "-o", binary], cwd=ROOT, check=True, timeout=60)
+
+
 def compare_execution(td, stages, compiler, runtime, source, dep, expected):
     reference = run_json(*CLI, "test", "--json", "--sanitize", source)
     assert [t["code"] for t in reference["tests"]] == expected, reference
     assert reference["ok"] == (not any(expected)), reference
-    includes, archive = runtime
     generated = []
     env = dict(os.environ, RAIN_CHECK_LEAKS="1", UBSAN_OPTIONS="halt_on_error=1")
     for i, stage in enumerate(stages):
@@ -47,14 +54,12 @@ def compare_execution(td, stages, compiler, runtime, source, dep, expected):
                        check=True, timeout=30)
         generated.append(c.read_bytes())
         assert b'#include "rain_rt.h"' in generated[-1]
-        subprocess.run([compiler, "-std=c17", "-Wall", "-Wextra", "-Werror",
-                        "-Wno-unused-function", "-Wno-unused-variable", "-pthread",
-                        "-O1", "-fsanitize=address,undefined", *includes, c, archive,
-                        "-lm", "-o", binary], cwd=ROOT, check=True, timeout=60)
+        compile_sanitized(compiler, runtime, c, binary)
         result = subprocess.run([binary], text=True, capture_output=True, env=env, timeout=15)
         assert result.returncode == int(any(expected)), (source, result)
         assert list(map(int, result.stdout.splitlines())) == expected, (source, result)
     assert generated[0] == generated[1], source
+    return generated[0]
 
 
 def compare_rejections(td, stages, extended):

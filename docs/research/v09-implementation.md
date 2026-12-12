@@ -86,7 +86,7 @@ Run `bin/rain build --sanitize stage1/rainc1.rain -o /tmp/rainc1` and `python3 -
 
 ### First standard library module
 
-Stage-1 and Stage-2 now accept **1 of 12** modules. Both emit byte-identical C for the unmodified [Fmt module](../../std/fmt.rain) and a [client](../../tests/v09/fmt_client.rain). The [bootstrap suite](../../tests/stage1_fmt.py) builds that C against the shared sanitized runtime, runs it with leak checks and compares each test result with Stage-0. It checks the exact integer and bulk RESP responses, both mapped errors, successful and failed `try` propagation and derived enum equality. Two corrupted expected responses must fail on the same lines across all stages. The 24-byte payload exercises heap-backed Bytes cleanup on success and failed assertion. Another 28 invalid programs require matching primary diagnostic codes and lines.
+Fmt was the first standard library module to pass. Stage-1 and Stage-2 emit byte-identical C for the unmodified [Fmt module](../../std/fmt.rain) and a [client](../../tests/v09/fmt_client.rain). The [bootstrap suite](../../tests/stage1_fmt.py) builds that C against the shared sanitized runtime, runs it with leak checks and compares each test result with Stage-0. It checks the exact integer and bulk RESP responses, both mapped errors, successful and failed `try` propagation and derived enum equality. Two corrupted expected responses must fail on the same lines across all stages. The 24-byte payload exercises heap-backed Bytes cleanup on success and failed assertion. Another 28 invalid programs require matching primary diagnostic codes and lines.
 
 To emit the two test programs after building the bootstrap compiler, run
 
@@ -97,9 +97,33 @@ To emit the two test programs after building the bootstrap compiler, run
 
 The test runner prints one integer per entry-module test. Zero indicates success. A failed assertion reports its source line and the process exits with status 1. The dependency's own tests run separately. An entry module with no tests returns status 2 without emitting a runner. An unbound module qualifier produces R401. A private or absent function in a bound module produces R402. The ordinary bootstrap `emit` path still uses its standalone runtime helpers.
 
-The frontend remains a single file. The explicit dependency option handles one module in a shared symbol table. It checks public function calls but lacks general module resolution and separate namespaces. The current subset covers fieldless enums, returning match arms, named effect-free error mappers and literal cleanup in tests. It parses a single region binder without proving general lifetimes. Full ownership through nested results, escaping Bytes, closure capture and general trait dispatch still need independent checks.
+### Modular bootstrap and codecs
 
-Path now stops at R308 and the other ten modules at R001. These are first errors only. Next, separate the module and declaration passes, add importer tests for duplicate local names and transitive dependencies, then extend the same execution and rejection checks to Base64 and Utf8.
+Stage-1 and Stage-2 now compile and execute the unmodified tests for **3 of 12** standard library modules. [Utf8](../../std/utf8.rain) and [Base64](../../std/base64.rain) join Fmt. The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The compiler imports it through the same public function lookup used by clients. Stage-0 discovers the sibling module. When rebuilding the compiler with Stage-1 or Stage-2, supply that dependency explicitly.
+
+```sh
+bin/rain build --sanitize stage1/rainc1.rain -o /tmp/rainc1
+/tmp/rainc1 emit --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage2.c
+clang -std=c17 -O1 -fsanitize=address,undefined /tmp/stage2.c -o /tmp/rainc2
+/tmp/rainc2 emit --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
+cmp /tmp/stage2.c /tmp/stage3.c
+```
+
+The [codec checks](../../tests/stage1_codecs.py) compile the original modules and generated clients against the sanitized shared runtime. Each client defines a function with the same name as one in its dependency. Function lookup distinguishes the entry module from the dependency and emits separate C names. Both clients must agree with Stage-0 and produce identical C at Stage-1 and Stage-2.
+
+- The Utf8 client compares validity and scalar counts with Python's strict decoder on 31 inputs. It checks the first scalar and byte width for valid inputs, including the shortest and longest encodings. Invalid cases include overlong encodings, surrogates, truncated sequences and values above U+10FFFF. A modified expected scalar must fail on the correct source line.
+- The Base64 client compares both alphabets against Python's encodings of all 256 byte values. It checks both decoders and verifies that a noncanonical tail after a valid group leaves the destination untouched.
+- [Control flow checks](../../tests/v09/stage1_flow.rain) cover skipped side effects and skipped failing `try` expressions, bitwise precedence, shifts outside 0–63, range endpoints evaluated once and ownership of both `Result` arms. Another 25 invalid programs check diagnostic codes and lines, including a bound from the wrong slice, a missing lower bound, a move across loop iterations and an unconsumed linear result.
+
+After confirming byte-identical Stage-1 and Stage-2 output, the suite also compiles a C test driver against each generated module. Python supplies the expected bytes and counts. The Utf8 driver checks all 1,112,064 Unicode scalar values, rejects each nonempty proper prefix of a multibyte encoding and checks validity and scalar count on all 65,792 one- and two-byte inputs. The Base64 driver checks one deterministic byte string per length from 0 through 4,096 in both alphabets, including decoded lengths and exact bytes. These checks exercise generated code independently of the inline test runner.
+
+The interval checker retains the identity of an immutable slice behind a length bound and whether that bound is strict. It combines facts for true conjunctions and false disjunctions, so early returns on invalid byte offsets leave usable facts for each remaining access. Indexed slice loads require a nonnegative lower bound and a strict upper bound from the same slice. These checks cover the codec patterns. Stage-0 remains the reference for general relational proofs, mutation, aliasing and lifetime checks.
+
+**Remaining scope.** The compiler accepts one explicit dependency. Types still share a symbol table. The supported subset includes fieldless enum and returning `Result` matches, named effect-free error mappers, integer literal constants, range and slice loops, and cleanup of literal Bytes in tests. Compound constant initializers are rejected even when Stage-0 accepts them. A single region binder parses without general lifetime proofs. The compiler still needs full ownership handling for escaping Bytes, closure capture and general trait dispatch.
+
+The strict inventory exits with status 1. The first failures are R002 in Cli, Http, Sort and Url, R001 in Crypto, R401 in Json and Log, R307 in Math and R308 in Path. First errors do not measure how much implementation remains.
+
+Next, separate declaration lookup from code generation and support transitive imports with per-module diagnostics. Use Path to test Bytes ownership in lists, cleanup on `continue`, and correct behavior when an allocation fails. Run the same execution and rejection comparisons for each additional module.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -115,4 +139,4 @@ Move the necessary callback, map_err, effect and isolate semantics into Phase 2 
 
 ## Verification scope
 
-The Linux run of `python3 -B tests/run_all.py --tier fast` passed, including the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The Fmt bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `9fa2999edac6a9b6`. The 5,000-seed RESP check was run separately. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux run of `python3 -B tests/run_all.py --tier fast` passed, including the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The two-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `ab9013953ffdd927`. The 5,000-seed RESP check was run separately. The full tier, macOS run and fresh blind trial remain outstanding.
