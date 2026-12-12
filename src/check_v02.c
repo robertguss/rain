@@ -105,10 +105,14 @@ static bool eval_const_float(const Program *prog, const Expr *e, double *out) {
     return false;
 }
 
-void check_consts(Checker *ck) {
+static void check_const_group(Checker *ck, bool imported) {
     assert(ck != NULL);
+    assert(ck->prog != NULL);
     for (uint32_t i = 0u; i < ck->prog->const_count; i++) {
         ConstDef *cd = &ck->prog->consts[i];
+        bool external = cd->origin_module[0] != '\0' &&
+                        strcmp(cd->origin_module, ck->prog->module_name) != 0;
+        if (external != imported) { continue; }
         Env empty;
         memset(&empty, 0, sizeof(empty));
         TypeRef *it = check_expr(ck, cd->init, &empty, &TY_UNIT, 0u, MODE_READ);
@@ -148,6 +152,13 @@ void check_consts(Checker *ck) {
                      "const supports Int, Float64, Bool, Bytes, or Slice(static) literals");
         }
     }
+}
+
+void check_consts(Checker *ck) {
+    assert(ck != NULL);
+    assert(ck->prog != NULL);
+    check_const_group(ck, true);
+    check_const_group(ck, false);
 }
 
 void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl) {

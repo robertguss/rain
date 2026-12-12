@@ -1,0 +1,297 @@
+module Numeric
+
+pub value struct FloatBuiltin {
+    count: Int,
+    input: Int,
+    output: Int,
+    fallible: Bool
+}
+
+fn builtin(count: Int, input: Int, output: Int, fallible: Bool) -> FloatBuiltin {
+    return FloatBuiltin { count: count, input: input, output: output, fallible: fallible }
+}
+
+pub fn signature[r](name: Slice(r)) -> FloatBuiltin {
+    if slice_eq(name, str_slice("int_to_float")) or slice_eq(name, str_slice("float_from_bits")) {
+        return builtin(1, 1, 6, false)
+    }
+    if slice_eq(name, str_slice("float_to_bits")) {
+        return builtin(1, 6, 1, false)
+    }
+    if slice_eq(name, str_slice("float_to_int")) {
+        return builtin(1, 6, 1, true)
+    }
+    if slice_eq(name, str_slice("float_is_nan")) or slice_eq(name, str_slice("float_is_finite")) {
+        return builtin(1, 6, 2, false)
+    }
+    if slice_eq(name, str_slice("float_abs")) or slice_eq(name, str_slice("float_floor")) or slice_eq(name, str_slice("float_ceil")) or slice_eq(name, str_slice("float_trunc")) or slice_eq(name, str_slice("float_sqrt")) {
+        return builtin(1, 6, 6, false)
+    }
+    if slice_eq(name, str_slice("float_min")) or slice_eq(name, str_slice("float_max")) {
+        return builtin(2, 6, 6, false)
+    }
+    if slice_eq(name, str_slice("float_fma")) {
+        return builtin(3, 6, 6, false)
+    }
+    if slice_eq(name, str_slice("slice_parse_float")) {
+        return builtin(1, 5, 6, true)
+    }
+    if slice_eq(name, str_slice("buf_append_float")) {
+        return builtin(2, 4, 0, true)
+    }
+    if slice_eq(name, str_slice("print_float")) {
+        return builtin(1, 6, 0, false)
+    }
+    return builtin(0, 0, 0, false)
+}
+
+pub fn trait_id[r, s](name: Slice(r), method: Slice(s)) -> Int {
+    if slice_eq(name, str_slice("Eq")) and slice_eq(method, str_slice("eq")) {
+        return 0
+    }
+    if slice_eq(name, str_slice("Ord")) and slice_eq(method, str_slice("cmp")) {
+        return 1
+    }
+    if slice_eq(name, str_slice("Hash")) and slice_eq(method, str_slice("hash")) {
+        return 2
+    }
+    return -1
+}
+
+pub fn precedence(op: Int) -> Int {
+    if op >= 84 and op <= 88 {
+        if op == 84 {
+            return 4
+        }
+        return 89 -% op
+    }
+    if op == 67 or op == 68 or op == 72 or op == 73 {
+        return 5
+    }
+    if op == 69 or op == 70 or op == 71 or op == 74 {
+        return 6
+    }
+    return 0
+}
+
+fn float_op(a: Float64, op: Int, b: Float64) -> Result(Int, Int) {
+    var x = 0.0
+    if op == 67 {
+        x = a + b
+    } else if op == 68 {
+        x = a - b
+    } else if op == 69 {
+        x = a * b
+    } else if op == 70 {
+        x = a / b
+    } else {
+        return err(303)
+    }
+    if not float_is_finite(x) {
+        return err(303)
+    }
+    return ok(float_to_bits(x))
+}
+
+pub fn fold(ty: Int, a: Int, op: Int, b: Int) -> Result(Int, Int) {
+    if ty == 6 {
+        return float_op(float_from_bits(a), op, float_from_bits(b))
+    }
+    if op == 67 {
+        return add_checked(a, b)
+    }
+    if op == 68 {
+        return sub_checked(a, b)
+    }
+    if op == 69 {
+        return mul_checked(a, b)
+    }
+    if op == 72 {
+        return ok(a +% b)
+    }
+    if op == 73 {
+        return ok(a -% b)
+    }
+    if op == 74 {
+        return ok(a *% b)
+    }
+    if op == 84 {
+        return ok(a << b)
+    }
+    if op == 85 {
+        return ok(a >> b)
+    }
+    if op == 86 {
+        return ok(a & b)
+    }
+    if op == 87 {
+        return ok(a ^ b)
+    }
+    if op == 88 {
+        return ok(a | b)
+    }
+    return err(501)
+}
+
+pub fn emit_literal(out: inout ByteBuf, id: Int, number: Int, ty: Int) -> Result(Unit, Int) {
+    if ty == 6 {
+        try buf_append_slice(inout out, str_slice("    double _t"))
+        try buf_append_int(inout out, id)
+        try buf_append_slice(inout out, str_slice(" = rain_float_from_bits("))
+    } else {
+        try buf_append_slice(inout out, str_slice("    int64_t _t"))
+        try buf_append_int(inout out, id)
+        try buf_append_slice(inout out, str_slice(" = "))
+    }
+    if number == -9223372036854775807 - 1 {
+        try buf_append_slice(inout out, str_slice("INT64_MIN"))
+    } else {
+        try buf_append_int(inout out, number)
+        try buf_append_slice(inout out, str_slice("LL"))
+    }
+    if ty == 6 {
+        try buf_push_byte(inout out, ')')
+    }
+    return buf_append_slice(inout out, str_slice(";\n"))
+}
+
+pub fn emit_arithmetic(out: inout ByteBuf, id: Int, lhs: Int, op: Int, rhs: Int) -> Result(Unit, Int) {
+    try buf_append_slice(inout out, str_slice("    double _t"))
+    try buf_append_int(inout out, id)
+    try buf_append_slice(inout out, str_slice(" = "))
+    if lhs >= 0 {
+        try buf_append_slice(inout out, str_slice("_t"))
+        try buf_append_int(inout out, lhs)
+    }
+    if op == 67 {
+        try buf_push_byte(inout out, '+')
+    } else if op == 68 {
+        try buf_push_byte(inout out, '-')
+    } else if op == 69 {
+        try buf_push_byte(inout out, '*')
+    } else {
+        try buf_push_byte(inout out, '/')
+    }
+    try buf_append_slice(inout out, str_slice("_t"))
+    try buf_append_int(inout out, rhs)
+    return buf_append_slice(inout out, str_slice(";\n"))
+}
+
+pub fn emit_runtime(out: inout ByteBuf) -> Result(Unit, Int) {
+    try buf_append_slice(inout out, str_slice("static inline uint64_t rain_mix_u64(uint64_t z) {\n"))
+    try buf_append_slice(inout out, str_slice("    z += 0x9e3779b97f4a7c15ull;\n"))
+    try buf_append_slice(inout out, str_slice("    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;\n"))
+    try buf_append_slice(inout out, str_slice("    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;\n"))
+    try buf_append_slice(inout out, str_slice("    return z ^ (z >> 31);\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    try buf_append_slice(inout out, str_slice("static inline uint64_t rain_float64_order_key(double x) {\n"))
+    try buf_append_slice(inout out, str_slice("    uint64_t b = 0ull;\n"))
+    try buf_append_slice(inout out, str_slice("    if (isnan(x)) { b = 0x7ff8000000000000ull; }\n"))
+    try buf_append_slice(inout out, str_slice("    else if (x == 0.0) { b = 0ull; }\n"))
+    try buf_append_slice(inout out, str_slice("    else { memcpy(&b, &x, 8u); }\n"))
+    try buf_append_slice(inout out, str_slice("    return (b >> 63u) ? ~b : (b ^ 0x8000000000000000ull);\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    try buf_append_slice(inout out, str_slice("static inline bool rain___trait_Eq_Float64_eq(const double *a,\n"))
+    try buf_append_slice(inout out, str_slice("    const double *b) { return rain_float64_order_key(*a) == rain_float64_order_key(*b); }\n"))
+    try buf_append_slice(inout out, str_slice("static inline int64_t rain___trait_Hash_Float64_hash(\n"))
+    try buf_append_slice(inout out, str_slice("    const double *x) { return (int64_t)rain_mix_u64(rain_float64_order_key(*x)); }\n"))
+    try buf_append_slice(inout out, str_slice("static inline int64_t rain___trait_Ord_Float64_cmp(const double *a, const double *b) {\n"))
+    try buf_append_slice(inout out, str_slice("    uint64_t ka = rain_float64_order_key(*a);\n"))
+    try buf_append_slice(inout out, str_slice("    uint64_t kb = rain_float64_order_key(*b);\n"))
+    try buf_append_slice(inout out, str_slice("    return ka < kb ? -1LL : (ka > kb ? 1LL : 0LL);\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    try buf_append_slice(inout out, str_slice("static inline double rain_float_canon(double x) {\n"))
+    try buf_append_slice(inout out, str_slice("    if (isnan(x)) { uint64_t b = 0x7ff8000000000000ull; double d;\n"))
+    try buf_append_slice(inout out, str_slice("        memcpy(&d, &b, 8u); return d; }\n"))
+    try buf_append_slice(inout out, str_slice("    return x;\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    try buf_append_slice(inout out, str_slice("static inline int64_t rain_float_to_bits(double x) {\n"))
+    try buf_append_slice(inout out, str_slice("    double c = rain_float_canon(x); uint64_t b = 0ull;\n"))
+    try buf_append_slice(inout out, str_slice("    memcpy(&b, &c, 8u); return (int64_t)b;\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    try buf_append_slice(inout out, str_slice("static inline double rain_float_from_bits(int64_t bits) {\n"))
+    try buf_append_slice(inout out, str_slice("    uint64_t b = (uint64_t)bits; double d = 0.0;\n"))
+    try buf_append_slice(inout out, str_slice("    memcpy(&d, &b, 8u); return rain_float_canon(d);\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    try buf_append_slice(inout out, str_slice("static inline double rain_int_to_float(int64_t x) { return (double)x; }\n"))
+    try buf_append_slice(inout out, str_slice("static inline RainRes_Int_Int rain_float_to_int(double x) {\n"))
+    try buf_append_slice(inout out, str_slice("    if (isnan(x) || isinf(x) || x < -9223372036854775808.0 ||\n"))
+    try buf_append_slice(inout out, str_slice("        x >= 9223372036854775808.0)\n"))
+    try buf_append_slice(inout out, str_slice("        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };\n"))
+    try buf_append_slice(inout out, str_slice("    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)x };\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    try buf_append_slice(inout out, str_slice("static inline bool rain_float_is_nan(double x) { return isnan(x) != 0; }\n"))
+    try buf_append_slice(inout out, str_slice("static inline bool rain_float_is_finite(double x) { return isfinite(x) != 0; }\n"))
+    try buf_append_slice(inout out, str_slice("static inline double rain_float_abs(double x) { return fabs(x); }\n"))
+    try buf_append_slice(inout out, str_slice("static inline double rain_float_sqrt(double x) { return sqrt(x); }\n"))
+    try buf_append_slice(inout out, str_slice("static inline double rain_float_floor(double x) { return floor(x); }\n"))
+    try buf_append_slice(inout out, str_slice("static inline double rain_float_ceil(double x) { return ceil(x); }\n"))
+    try buf_append_slice(inout out, str_slice("static inline double rain_float_trunc(double x) { return trunc(x); }\n"))
+    try buf_append_slice(inout out, str_slice("static inline double rain_float_min(double a, double b) {\n"))
+    try buf_append_slice(inout out, str_slice("    if (isnan(a) || isnan(b)) return rain_float_canon(NAN);\n"))
+    try buf_append_slice(inout out, str_slice("    if (a == 0.0 && b == 0.0) return signbit(a) ? a : b;\n"))
+    try buf_append_slice(inout out, str_slice("    return a < b ? a : b;\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    try buf_append_slice(inout out, str_slice("static inline double rain_float_max(double a, double b) {\n"))
+    try buf_append_slice(inout out, str_slice("    if (isnan(a) || isnan(b)) return rain_float_canon(NAN);\n"))
+    try buf_append_slice(inout out, str_slice("    if (a == 0.0 && b == 0.0) return signbit(a) ? b : a;\n"))
+    try buf_append_slice(inout out, str_slice("    return a > b ? a : b;\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    try buf_append_slice(inout out, str_slice("static inline double rain_float_fma(double a, double b, double c) {\n"))
+    try buf_append_slice(inout out, str_slice("    return fma(a, b, c);\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    try buf_append_slice(inout out, str_slice("static inline int rain_print_float(double x) {\n"))
+    try buf_append_slice(inout out, str_slice("    if (isnan(x)) { puts(\"NaN\"); return 0; }\n"))
+    try buf_append_slice(inout out, str_slice("    if (isinf(x)) { puts(signbit(x) ? \"-Inf\" : \"Inf\"); return 0; }\n"))
+    try buf_append_slice(inout out, str_slice("    printf(\"%.17g\\n\", x == 0.0 ? 0.0 : x); return 0;\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    try buf_append_slice(inout out, str_slice("static inline RainRes_Unit_Int rain_buf_append_float(Rain_ByteBuf *b, double x) {\n"))
+    try buf_append_slice(inout out, str_slice("    char tmp[64]; int k = 0;\n"))
+    try buf_append_slice(inout out, str_slice("    if (isnan(x)) { memcpy(tmp, \"NaN\", 3u); k = 3; }\n"))
+    try buf_append_slice(inout out, str_slice("    else if (isinf(x)) {\n"))
+    try buf_append_slice(inout out, str_slice("        if (signbit(x)) { memcpy(tmp, \"-Inf\", 4u); k = 4; }\n"))
+    try buf_append_slice(inout out, str_slice("        else { memcpy(tmp, \"Inf\", 3u); k = 3; }\n"))
+    try buf_append_slice(inout out, str_slice("    } else {\n"))
+    try buf_append_slice(inout out, str_slice("        k = snprintf(tmp, sizeof(tmp), \"%.17g\", x == 0.0 ? 0.0 : x);\n"))
+    try buf_append_slice(inout out, str_slice("    }\n"))
+    try buf_append_slice(inout out, str_slice("    if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))\n"))
+    try buf_append_slice(inout out, str_slice("        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };\n"))
+    try buf_append_slice(inout out, str_slice("    memcpy(b->data + b->len, tmp, (size_t)k); b->len += (uint32_t)k;\n"))
+    try buf_append_slice(inout out, str_slice("    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    try buf_append_slice(inout out, str_slice("static inline RainRes_Float64_Int rain_slice_parse_float(Rain_Slice s) {\n"))
+    try buf_append_slice(inout out, str_slice("    if (s.len == 0u || s.len > 16777216u)\n"))
+    try buf_append_slice(inout out, str_slice("        return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };\n"))
+    try buf_append_slice(inout out, str_slice("    uint32_t p = 0u;\n"))
+    try buf_append_slice(inout out, str_slice("    if (s.ptr[p] == '+' || s.ptr[p] == '-') p++;\n"))
+    try buf_append_slice(inout out, str_slice("    uint32_t d1 = 0u, d2 = 0u;\n"))
+    try buf_append_slice(inout out, str_slice("    while (p < s.len && s.ptr[p] >= '0' && s.ptr[p] <= '9') { p++; d1++; }\n"))
+    try buf_append_slice(inout out, str_slice("    if (p < s.len && s.ptr[p] == '.') {\n"))
+    try buf_append_slice(inout out, str_slice("        p++;\n"))
+    try buf_append_slice(inout out, str_slice("        while (p < s.len && s.ptr[p] >= '0' && s.ptr[p] <= '9') { p++; d2++; }\n"))
+    try buf_append_slice(inout out, str_slice("    }\n"))
+    try buf_append_slice(inout out, str_slice("    if (d1 == 0u && d2 == 0u)\n"))
+    try buf_append_slice(inout out, str_slice("        return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };\n"))
+    try buf_append_slice(inout out, str_slice("    if (p < s.len && (s.ptr[p] == 'e' || s.ptr[p] == 'E')) {\n"))
+    try buf_append_slice(inout out, str_slice("        p++;\n"))
+    try buf_append_slice(inout out, str_slice("        if (p < s.len && (s.ptr[p] == '+' || s.ptr[p] == '-')) p++;\n"))
+    try buf_append_slice(inout out, str_slice("        uint32_t ed = 0u;\n"))
+    try buf_append_slice(inout out, str_slice("        while (p < s.len && s.ptr[p] >= '0' && s.ptr[p] <= '9') { p++; ed++; }\n"))
+    try buf_append_slice(inout out, str_slice("        if (ed == 0u)\n"))
+    try buf_append_slice(inout out, str_slice("            return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };\n"))
+    try buf_append_slice(inout out, str_slice("    }\n"))
+    try buf_append_slice(inout out, str_slice("    if (p != s.len)\n"))
+    try buf_append_slice(inout out, str_slice("        return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };\n"))
+    try buf_append_slice(inout out, str_slice("    char local[128];\n"))
+    try buf_append_slice(inout out, str_slice("    char *buf = s.len < sizeof(local) ? local : malloc((size_t)s.len + 1u);\n"))
+    try buf_append_slice(inout out, str_slice("    if (!buf) return (RainRes_Float64_Int){ .err = 2 };\n"))
+    try buf_append_slice(inout out, str_slice("    memcpy(buf, s.ptr, s.len); buf[s.len] = 0;\n"))
+    try buf_append_slice(inout out, str_slice("    char *end = NULL; double v = strtod(buf, &end);\n"))
+    try buf_append_slice(inout out, str_slice("    bool valid = end == buf + s.len && isfinite(v);\n"))
+    try buf_append_slice(inout out, str_slice("    if (buf != local) free(buf);\n"))
+    try buf_append_slice(inout out, str_slice("    if (!valid)\n"))
+    try buf_append_slice(inout out, str_slice("        return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };\n"))
+    try buf_append_slice(inout out, str_slice("    return (RainRes_Float64_Int){ .is_ok = true, .ok = v };\n"))
+    try buf_append_slice(inout out, str_slice("}\n"))
+    return ok(())
+}

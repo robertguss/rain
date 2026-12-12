@@ -1,6 +1,7 @@
 module Resolve
 
 import Lex
+import Numeric
 
 const MODULE_RECORD: Int = 13
 const IMPORT_RECORD: Int = 14
@@ -466,6 +467,10 @@ pub fn parse_type_ref(src: read ByteBuf, toks: read List(Tok), syms: inout List(
     if try slice_is(read src, t.start, t.len, read t_int) {
         return ok(1)
     }
+    let t_float = "Float64"
+    if try slice_is(read src, t.start, t.len, read t_float) {
+        return ok(6)
+    }
     let t_bool = "Bool"
     if try slice_is(read src, t.start, t.len, read t_bool) {
         return ok(2)
@@ -778,19 +783,7 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
             _ = eat_tok(read toks, inout st, 55)
             let ty = try parse_type_ref(read src, read toks, inout syms, inout st)
             _ = eat_tok(read toks, inout st, 57)
-            let negative = peek_tok(read toks, st.pos).kind == 68
-            if negative {
-                set_pos(inout st, st.pos +% 1)
-            }
-            let init = peek_tok(read toks, st.pos)
-            if ty != 1 or init.kind == 30 or init.kind == 31 or init.kind == 4 {
-                set_err(inout st, 303, name.line)
-            }
-            let literal = eat_tok(read toks, inout st, 3)
-            var number = literal.num
-            if negative {
-                number = 0 -% number
-            }
+            let number = try numeric_constant(read src, read toks, read syms, inout st, ty, name.line, 0, 1)
             let next = peek_tok(read toks, st.pos).kind
             if next != 0 and (next < 11 or next > 14) and next != 35 and next != 37 and next != 39 and next != 40 and next != 42 {
                 set_err(inout st, 2, peek_tok(read toks, st.pos).line)
@@ -798,7 +791,7 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
             if try find_constant(read src, read syms, name, st.unit_id) >= 0 {
                 set_err(inout st, 308, name.line)
             }
-            _ = try list_push(inout syms, Rec { tag: 11, unit_id: st.unit_id, exported: exported, s0: name.start, l0: name.len, a: number, b: 0, c: 0, d: 0, bounds: exact_int(number) })
+            _ = try list_push(inout syms, Rec { tag: 11, unit_id: st.unit_id, exported: exported, s0: name.start, l0: name.len, a: number, b: ty, c: 0, d: 0, bounds: exact_int(number) })
         } else if peek_tok(read toks, st.pos).kind == 11 {
             set_pos(inout st, st.pos +% 1)
             let nt = eat_tok(read toks, inout st, 2)
@@ -928,6 +921,71 @@ pub fn find_local_idx(src: read ByteBuf, syms: read List(Rec), var_start: Int, s
 
 pub fn exact_int(x: Int) -> Bounds {
     return Bounds { lo: x, hi: x, owner: -1, strict: false, upper: -1, region: 0 }
+}
+
+fn const_operand(src: read ByteBuf, toks: read List(Tok), syms: read List(Rec), st: inout State, ty: Int, line: Int, depth: Int) -> Result(Int, Int) {
+    let t = peek_tok(read toks, st.pos)
+    set_pos(inout st, st.pos +% 1)
+    if t.kind == 52 {
+        let x = try numeric_constant(read src, read toks, read syms, inout st, ty, line, depth +% 1, 1)
+        _ = eat_tok(read toks, inout st, 53)
+        return ok(x)
+    }
+    if t.kind == 68 {
+        let x = try numeric_constant(read src, read toks, read syms, inout st, ty, line, depth +% 1, 7)
+        if ty == 6 {
+            return ok(float_to_bits(-float_from_bits(x)))
+        }
+        if x == -9223372036854775807 - 1 {
+            set_err(inout st, 303, line)
+        }
+        return ok(0 -% x)
+    }
+    if t.kind == 2 {
+        let idx = try find_constant(read src, read syms, t, st.unit_id)
+        if idx < 0 {
+            set_err(inout st, 301, t.line)
+            return ok(0)
+        }
+        let c = try list_get(read syms, idx)
+        if c.b != ty {
+            set_err(inout st, 303, line)
+        }
+        return ok(c.a)
+    }
+    if (ty == 6 and t.kind == 90) or (ty == 1 and t.kind == 3) {
+        return ok(t.num)
+    }
+    set_err(inout st, 303, line)
+    return ok(0)
+}
+
+fn numeric_constant(src: read ByteBuf, toks: read List(Tok), syms: read List(Rec), st: inout State, ty: Int, line: Int, depth: Int, minimum: Int) -> Result(Int, Int) {
+    if depth >= 128 {
+        set_err(inout st, 3, peek_tok(read toks, st.pos).line)
+        return ok(0)
+    }
+    var x = try const_operand(read src, read toks, read syms, inout st, ty, line, depth)
+    var op = peek_tok(read toks, st.pos)
+    while st.err_code == 0 and Numeric.precedence(op.kind) >= minimum {
+        set_pos(inout st, st.pos +% 1)
+        let next = Numeric.precedence(op.kind) +% 1
+        let y = try numeric_constant(read src, read toks, read syms, inout st, ty, line, depth +% 1, next)
+        match Numeric.fold(ty, x, op.kind, y) {
+            ok(result) => {
+                x = result
+            }
+            err(code) => {
+                if code == 501 {
+                    set_err(inout st, 501, op.line)
+                } else {
+                    set_err(inout st, 303, line)
+                }
+            }
+        }
+        op = peek_tok(read toks, st.pos)
+    }
+    return ok(x)
 }
 
 pub fn collect_declarations(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, order: read List(Int)) -> Result(Unit, Int) {

@@ -268,11 +268,11 @@ fn wrong[r](s: Slice(r), t: Slice(r), i: Int) -> Int {
     for body, code in ownership:
         bad.write_text("module Bad\nfn f() -> Result(Unit, Int) {\n" + body + "\nreturn ok(())\n}\n")
         check_error(stages, bad, code)
-    bad.write_text("module Unsupported\nconst WIDTH: Int = 2 +% 1\n")
+    bad.write_text("module Width\nconst WIDTH: Int = 2 +% 1\nfn width() -> Int { return WIDTH }\n")
     assert run_json(*CLI, "check", "--json", bad)["ok"]
     for stage in stages:
         actual = run_json(stage, "check", bad)
-        assert not actual["ok"] and actual["code"] == "R002" and actual["line"] == 2, actual
+        assert actual["ok"], actual
     print("PASS Stage-0/1/2 agree on", len(cases) + 1 + len(ownership),
           "codec and ownership diagnostic codes and lines")
 

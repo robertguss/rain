@@ -99,13 +99,13 @@ The test runner prints one integer per entry-module test. Zero indicates success
 
 ### Modular bootstrap and codecs
 
-Stage-1 and Stage-2 compile and execute the unmodified tests for **7 of 12** standard library modules. The passing modules are [Fmt](../../std/fmt.rain), [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain), [Path](../../std/path.rain), [Cli](../../std/cli.rain), [Log](../../std/log.rain) and [Url](../../std/url.rain). The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) imports the lexer. The [borrow checker](../../stage1/borrow.rain) uses both modules. The compiler imports all three. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
+Stage-1 and Stage-2 compile and execute the unmodified tests for **8 of 12** standard library modules. The passing modules are [Fmt](../../std/fmt.rain), [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain), [Path](../../std/path.rain), [Cli](../../std/cli.rain), [Log](../../std/log.rain), [Url](../../std/url.rain) and [Math](../../std/math.rain). The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) uses the lexer and the [numeric module](../../stage1/numeric.rain) to evaluate constants. The [borrow checker](../../stage1/borrow.rain) uses the lexer and resolver. The compiler imports all four. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
 
 ```sh
 bin/rain build --sanitize stage1/rainc1.rain -o /tmp/rainc1
-/tmp/rainc1 emit --dep stage1/lex.rain --dep stage1/resolve.rain --dep stage1/borrow.rain stage1/rainc1.rain /tmp/stage2.c
+/tmp/rainc1 emit --dep stage1/lex.rain --dep stage1/resolve.rain --dep stage1/borrow.rain --dep stage1/numeric.rain stage1/rainc1.rain /tmp/stage2.c
 clang -std=c17 -O1 -fsanitize=address,undefined /tmp/stage2.c -o /tmp/rainc2
-/tmp/rainc2 emit --dep stage1/borrow.rain --dep stage1/resolve.rain --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
+/tmp/rainc2 emit --dep stage1/numeric.rain --dep stage1/borrow.rain --dep stage1/resolve.rain --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
 cmp /tmp/stage2.c /tmp/stage3.c
 ```
 
@@ -159,11 +159,23 @@ The sanitized driver checks ports, component offsets, query results and errors o
 
 The four-module compiler outgrew a fixed 1 MiB output buffer in the standalone runtime. ByteBuf now grows on demand up to 16 MiB. A standalone client decodes and re-encodes a query starting with one byte of capacity. A separate limit check grows a buffer to exactly 16 MiB and checks that an oversized request preserves the pointer, length, capacity and first byte.
 
-**Remaining scope.** Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes. Its lists grow up to 262,144 elements. Heap ownership tests use the shared runtime. General lifetime proofs, `Float64` and owned enum fields, ownership of nested aggregates, mutable and owning closure captures, compound constant initializers and trait dispatch remain open.
+### Math and binary64 arithmetic
 
-The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R001 in Crypto at line 272, R307 in Http at line 783, Json at line 21 and Math at line 3, and R002 in Sort at line 3. First errors do not measure how much implementation remains.
+Stage-1 scans an entire decimal literal before checking integer overflow. A fractional part or exponent selects `Float64`, and the lexer still recognizes `0..4` as an integer range. It rejects malformed exponents, nonfinite literals and float tokens longer than 127 bytes. The emitter reconstructs literals from their exact bits, including negative zero. Generated C disables implicit multiply-add contraction. Explicit `float_fma` remains fused. Standalone Math programs link with `-lm`.
 
-Next, use [Math](../../std/math.rain) to implement `Float64` literals, constants and arithmetic. Compare bit patterns against Stage-0 for signed zero, subnormals, infinities and NaNs. Include invalid numeric literals and mixed-type expressions. [Json](../../std/json.rain) also needs `Float64` in its `JNum` variant.
+The compiler evaluates numeric constants with operator precedence, parentheses and earlier constant references. Integer operations distinguish checked and wrapping arithmetic. Each floating-point intermediate in a constant must be finite. At runtime division by zero follows IEEE-754. Ordinary comparisons keep NaNs unordered. The `Float64` implementations of `Eq`, `Ord` and `Hash` treat signed zeros alike and use one value for all NaNs, ordered after positive infinity.
+
+An [importing client](../../tests/v09/math_client.rain) exposed a Stage-0 ordering bug. `PI` worked inside functions but `const PERIOD: Float64 = PI * 2.0` failed with R303. The [reference checker](../../src/check_v02.c) now evaluates imported interface constants before local declarations, preserving declaration order within each group. A three-module regression verifies integer limits, signed zero and arithmetic across two interface boundaries.
+
+The [Math checks](../../tests/stage1_math.py) run the original golden test, five client tests and a deliberately failing assertion across all three stages. The client includes list growth, typed errors through `map_err` and `Result` matching with a floating-point payload. They compare 143 decimal literals against Python's binary64 representation, including halfway cases and the 127-byte boundary. All stages agree on diagnostic codes and lines for 94 invalid programs and three additional invalid initializers using imported constants.
+
+A separate driver compares the observed bits of all 14 public functions against Stage-0 in both shared and standalone builds. The 5,392 inputs include every exponent with both signs and a cross product of boundary values. The 75,488 results per build check compiler agreement. The original golden test provides independent accuracy checks.
+
+**Remaining scope.** Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes. Its lists grow up to 262,144 elements. Heap ownership tests use the shared runtime. General lifetime proofs, `Float64` and owned enum payloads, ownership of nested aggregates, mutable and owning closure captures, nonnumeric constants and general trait dispatch remain open.
+
+The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R001 in Crypto at line 272, R307 in Http at line 783 and Json at line 21, and R002 in Sort at line 3. First errors do not measure how much implementation remains.
+
+Next, use [Crypto](../../std/crypto.rain) to add integer complement and indexed list assignment. Require bounds and mutation checks for each write. Compare SHA-256 and HMAC outputs with standard vectors and an independent implementation, including padding boundaries and allocation failures. Then extend the scalar enum layout for [Json](../../std/json.rain) to carry `JNum(Float64)` and handle ownership of `JStr(Bytes)`.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -179,4 +191,4 @@ Move the necessary callback, map_err, effect and isolate semantics into Phase 2 
 
 ## Verification scope
 
-Linux fast-tier verification resumed at `pr5_intervals.py` after the first process received SIGTERM following HTTP interop. The checks covered the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The four-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `39e297f1ab8592e7`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux fast tier covered the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The five-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `1938daf23b38af7e`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.
