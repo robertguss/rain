@@ -99,13 +99,13 @@ The test runner prints one integer per entry-module test. Zero indicates success
 
 ### Modular bootstrap and codecs
 
-Stage-1 and Stage-2 now compile and execute the unmodified tests for **3 of 12** standard library modules. [Utf8](../../std/utf8.rain) and [Base64](../../std/base64.rain) join Fmt. The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The compiler imports it through the same public function lookup used by clients. Stage-0 discovers the sibling module. When rebuilding the compiler with Stage-1 or Stage-2, supply that dependency explicitly.
+Stage-1 and Stage-2 compile and execute the unmodified tests for **4 of 12** standard library modules. [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain) and [Path](../../std/path.rain) join Fmt. The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) imports the lexer. The compiler imports both. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
 
 ```sh
 bin/rain build --sanitize stage1/rainc1.rain -o /tmp/rainc1
-/tmp/rainc1 emit --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage2.c
+/tmp/rainc1 emit --dep stage1/lex.rain --dep stage1/resolve.rain stage1/rainc1.rain /tmp/stage2.c
 clang -std=c17 -O1 -fsanitize=address,undefined /tmp/stage2.c -o /tmp/rainc2
-/tmp/rainc2 emit --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
+/tmp/rainc2 emit --dep stage1/resolve.rain --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
 cmp /tmp/stage2.c /tmp/stage3.c
 ```
 
@@ -119,11 +119,21 @@ After confirming byte-identical Stage-1 and Stage-2 output, the suite also compi
 
 The interval checker retains the identity of an immutable slice behind a length bound and whether that bound is strict. It combines facts for true conjunctions and false disjunctions, so early returns on invalid byte offsets leave usable facts for each remaining access. Indexed slice loads require a nonnegative lower bound and a strict upper bound from the same slice. These checks cover the codec patterns. Stage-0 remains the reference for general relational proofs, mutation, aliasing and lifetime checks.
 
-**Remaining scope.** The compiler accepts one explicit dependency. Types still share a symbol table. The supported subset includes fieldless enum and returning `Result` matches, named effect-free error mappers, integer literal constants, range and slice loops, and cleanup of literal Bytes in tests. Compound constant initializers are rejected even when Stage-0 accepts them. A single region binder parses without general lifetime proofs. The compiler still needs full ownership handling for escaping Bytes, closure capture and general trait dispatch.
+### Module resolution and Path
 
-The strict inventory exits with status 1. The first failures are R002 in Cli, Http, Sort and Url, R001 in Crypto, R401 in Json and Log, R307 in Math and R308 in Path. First errors do not measure how much implementation remains.
+The resolver walks imports from the entry module in source order. It tracks active and completed modules, diagnoses cycles and visits a shared dependency once. The resolver collects type names throughout the graph, then resolves fields and function signatures. The compiler emits bodies only after those passes finish. Functions belong to their defining module. A client can use only its direct imports and their public names. Generated dependency names use the traversal order so argument order does not change the C. Errors in named modules include a module name and a file-relative line number.
 
-Next, separate declaration lookup from code generation and support transitive imports with per-module diagnostics. Use Path to test Bytes ownership in lists, cleanup on `continue`, and correct behavior when an allocation fails. Run the same execution and rejection comparisons for each additional module.
+[Module tests](../../tests/stage1_modules.py) compile a diamond with private functions and structures of the same names in both branches. Both compilers must emit identical C for all six dependency orders. The entry test must pass even though the leaf contains an intentionally failing test. Fourteen rejection cases cover cycles, duplicate and unused inputs, missing imports, visibility and errors inside dependencies. A separate test builds and executes a chain of 128 dependencies in both argument orders and then adds a cycle at the last edge.
+
+The shared runtime owns the storage for `List(Bytes)`. Generated code tracks which temporary or local owns a byte string, transfers it into a list or return value, and drops remaining owners on each exit. A `continue` runs cleanups inside the current loop and keeps enclosing resources live. A `Result` match can fall through to the next statement. The compiler conservatively rejects ownership changes to outer bindings in a fallthrough arm.
+
+[Path tests](../../tests/stage1_path.py) compare the original inline test and an importing client across all three stages. They force a failed assertion with live heap allocations, check ten invalid programs against Stage-0 and run a standalone client that grows the segment list. After comparing generated C, a driver checks path cleaning, joining, basenames, directories, extensions and relative-path validation on 2,810 inputs against Python. For each of those six operations a separate simulation grows a list past its initial capacity and builds a heap-backed result. Five of the six paths also discard a long segment. The harness counts allocation events, then injects a fault at each event in isolation. All 64 failures returned `PathError.Oom` with zero live allocations.
+
+**Remaining scope.** Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes. Its lists grow up to 262,144 elements. Heap ownership tests use the shared runtime. General lifetime proofs, ownership of nested aggregates, closure capture, compound constant initializers and trait dispatch remain open.
+
+The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R208 in Cli, R002 in Http, Json, Log, Sort and Url, R001 in Crypto and R307 in Math. First errors do not measure how much implementation remains.
+
+Next, use Cli to distinguish moves on a returning error path from moves carried into another loop iteration. Preserve R208 on the latter. Add borrowed list iteration with and without an index, checked Bytes indexing and contextual `map_err` callbacks. Test argument collection with Env, including allocation failures after partially filling the list.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -139,4 +149,4 @@ Move the necessary callback, map_err, effect and isolate semantics into Phase 2 
 
 ## Verification scope
 
-The Linux run of `python3 -B tests/run_all.py --tier fast` passed, including the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The two-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `ab9013953ffdd927`. The 5,000-seed RESP check was run separately. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux run of `python3 -B tests/run_all.py --tier fast` passed, including the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The three-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `3d8610bbf60733fa`. The 5,000-seed RESP check was run separately. The full tier, macOS run and fresh blind trial remain outstanding.

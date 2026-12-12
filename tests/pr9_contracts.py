@@ -159,7 +159,10 @@ def library_frontend(stages):
     gaps = []
     for path in paths:
         assert run_json(*CLI, "check", "--json", path)["ok"], path
-        results = [run_json(stage, "check", path) for stage in stages]
+        deps = []
+        for name in re.findall(r"^import std\.([A-Za-z0-9_]+)$", path.read_text(), re.MULTILINE):
+            deps.extend(("--dep", path.with_name(name.lower() + ".rain")))
+        results = [run_json(stage, "check", *deps, path) for stage in stages]
         assert all(r == results[0] for r in results), (path, results)
         if not results[0]["ok"]:
             r = results[0]

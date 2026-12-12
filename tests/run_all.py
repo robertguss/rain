@@ -2522,13 +2522,13 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         s2_c = td / "stage2.c"
         s2_bin = td / "rainc1_stage2"
         s3_c = td / "stage3.c"
-        e2 = run_cmd([str(s1_bin), "emit", "--dep", "stage1/lex.rain", "stage1/rainc1.rain", str(s2_c)], env=env)
+        e2 = run_cmd([str(s1_bin), "emit", "--dep", "stage1/lex.rain", "--dep", "stage1/resolve.rain", "stage1/rainc1.rain", str(s2_c)], env=env)
         if e2.returncode != 0:
             raise AssertionError(f"Stage-1 self-compile failed: {e2.stdout} {e2.stderr}")
         c2 = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=address,undefined", str(s2_c), "-o", str(s2_bin)], text=True, capture_output=True)
         if c2.returncode != 0:
             raise AssertionError(f"clang failed on Stage-2 C: {c2.stderr}")
-        e3 = run_cmd([str(s2_bin), "emit", "--dep", "stage1/lex.rain", "stage1/rainc1.rain", str(s3_c)], env=env)
+        e3 = run_cmd([str(s2_bin), "emit", "--dep", "stage1/resolve.rain", "--dep", "stage1/lex.rain", "stage1/rainc1.rain", str(s3_c)], env=env)
         if e3.returncode != 0:
             raise AssertionError(f"Stage-2 self-compile failed: {e3.stdout} {e3.stderr}")
         h2 = hashlib.sha256(s2_c.read_bytes()).hexdigest()
@@ -2539,9 +2539,13 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         from pr9_contracts import compare_arithmetic, library_frontend
         from stage1_codecs import check_codecs
         from stage1_fmt import check_fmt
+        from stage1_modules import check_modules
+        from stage1_path import check_path
         compare_arithmetic(td, s1_bin, s2_bin)
+        check_modules(td, cache_dir, cc, (s1_bin, s2_bin))
         check_fmt(td, cache_dir, cc, (s1_bin, s2_bin))
         check_codecs(td, cache_dir, cc, (s1_bin, s2_bin))
+        check_path(td, cache_dir, cc, (s1_bin, s2_bin))
         library_frontend((s1_bin, s2_bin))
 
         ll2_c = td / "ll2.c"
@@ -2554,9 +2558,10 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         if ll2_r.returncode != 0 or [ln.strip() for ln in ll2_r.stdout.strip().splitlines()] != ["300", "3", "700", "800", "1", "700", "101", "70", "202", "1"]:
             raise AssertionError(f"Stage-2 compiled linear_ledger mismatch: {ll2_r.stdout!r}")
 
-        fmt_chk = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", "stage1/rainc1.rain"], env=env)
-        if fmt_chk.returncode != 0:
-            raise AssertionError("stage1/rainc1.rain is not canonically formatted")
+        for source in sorted((REPO_ROOT / "stage1").glob("*.rain")):
+            fmt_chk = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(source)], env=env)
+            if fmt_chk.returncode != 0:
+                raise AssertionError(f"{source} is not canonically formatted")
     print(f"PASS [M5.2 Stage-1 self-hosting] Stage-1/Stage-2 bootstrap + 6 negative checks + Stage-2==Stage-3 fixed point (sha256={h2[:16]}...)")
 
 
