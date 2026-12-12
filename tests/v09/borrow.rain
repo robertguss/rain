@@ -1,0 +1,59 @@
+fn find[r, s](m: read[r] Map(Bytes, Bytes), k: Slice(s)) -> Result(Slice(r), Int) {
+    return map_get_view(read m, k)
+}
+
+test "map view" {
+    with var m = try map_new(Bytes, Bytes, 1) {
+        _ = try map_put(inout m, "key", "new")
+        var key = "key"
+        let result = try find(read m, try bytes_slice(read key, 0, 3))
+        try bytes_append(inout key, "x")
+        expect(slice_eq(result, str_slice("new")))
+        expect(map_has_slice(read m, str_slice("key")))
+        let copy = try map_get_slice(read m, str_slice("key"))
+        map_clear(inout m)
+        expect(bytes_eq(read copy, "new"))
+    } close map_free(take m)
+    with var s = try set_new(Bytes, 4) {
+        _ = try set_add(inout s, "key")
+        expect(set_has_slice(read s, str_slice("key")))
+    } close set_free(take s)
+}
+
+test "borrowed hits and misses across growth, inline storage, heap storage, and removal" {
+    with var m = try map_new(Bytes, Bytes, 1) {
+        with var s = try set_new(Bytes, 1) {
+            for i in 0 .. 256 {
+                var k = "0123456789012345678901"
+                try bytes_append_int(inout k, i)
+                expect(try map_put(inout m, read k, read k))
+                expect(try set_add(inout s, read k))
+            }
+            for i in 0 .. 256 {
+                var k = "0123456789012345678901"
+                try bytes_append_int(inout k, i)
+                let sl = try bytes_slice(read k, 0, bytes_len(read k))
+                expect(map_has_slice(read m, sl))
+                expect(set_has_slice(read s, sl))
+                expect(slice_eq(try map_get_view(read m, sl), sl))
+                let owned = try map_get_slice(read m, sl)
+                expect(not try map_put(inout m, read k, "updated"))
+                expect(slice_eq(try map_get_view(read m, sl), str_slice("updated")))
+                _ = try map_remove(inout m, read k)
+                expect(set_remove(inout s, read k))
+                expect(bytes_eq(read k, read owned))
+                expect(not map_has_slice(read m, sl))
+                expect(not set_has_slice(read s, sl))
+                expect_eq(unwrap_err_or(map_get_view(read m, sl), 0), 1)
+                expect_eq(unwrap_err_or(map_get_slice(read m, sl), 0), 1)
+            }
+        } close set_free(take s)
+    } close map_free(take m)
+    with var nums = try map_new(Bytes, Int, 2) {
+        _ = try map_put(inout nums, "", 7)
+        expect_eq(try map_get_slice(read nums, str_slice("")), 7)
+        _ = try map_put(inout nums, "a\0b", 91)
+        expect_eq(try map_get_slice(read nums, str_slice("a\0b")), 91)
+        expect(not map_has_slice(read nums, str_slice("a")))
+    } close map_free(take nums)
+}

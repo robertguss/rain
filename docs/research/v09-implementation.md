@@ -1,0 +1,81 @@
+# Rain v0.9 implementation and gates
+
+The [macro roadmap](20-v09-architecture-plan.md) defines the release gates. This note follows the [assessment](../ASSESSMENT.md) and orders the implementation work within them.
+
+## Immediate patch
+
+For the RESP workload, an acknowledged write must recover the correct value after replay. Track deletion, the large-record length and checksum summary, and compaction acknowledgement separately. A replay failure must correspond to a simulated allocation or file fault. Zero-fault simulation also checks the native total. The negative controls remove an acknowledged key, substitute the wrong value, resurrect a deletion and corrupt the large-record summary. Each must fail on its own assertion line in simulation. The sanitized RESP run passed 5,000 seeds with 17,834 injected faults, 118,379 events, zero reported leaks and zero deadlocks. Fault reporting is per class for a whole seed, so it cannot attribute a particular failure to a particular call.
+
+R505 has two possible intents. Extract the guard and mask from the diagnostic, run each repair against both contracts at the byte boundaries, and require the swapped contracts to fail. These are executable repair checks and do not measure a blind agent's success rate.
+
+Record compiler disagreements separately from the bootstrap fixed point. The initial Stage-1 build accepted unrestricted signed addition, subtraction and multiplication where Stage-0 returned R503. These cases are now required regressions in the bootstrap comparison.
+
+## Phase 1 implementation plan
+
+1. Share the lookup and insertion search in generated Map and Set code. Cache the low bucket bits and an eight-bit tag. Carry both through displacement and backward shift. Retain full equality on tag matches. Grow by redistributing cached hashes under the same seed. Test growth, long collision chains, update at the load threshold, partial allocation failure and ownership.
+2. Borrow a slice for Bytes-keyed searches. Preserve the existing owned return from copying lookups. Bind a returned view exclusively to the map, including for inline Bytes. Exercise key expiry, owner mutation and free, nested results, return regions and wrong key/value types.
+3. Lock a Lean theorem relating tagged lookup to equality lookup and the borrowed result to a stable owner. Include a negative mutation and keep every prior lock.
+4. Measure ordered, reversed, equal, duplicate-heavy and random comparator sorts. Add fast paths and improve partitioning while preserving the bounded depth fallback. Compare full outputs and owned payloads in release and sanitizer builds.
+5. Report the reference workloads separately from regression probes. Require both published time targets on the designated machine, sanitizer and simulation coverage, the formal gates and both platforms before declaring Phase 1 complete.
+
+## Phase 1 evidence on 2026-12-12
+
+The [table emitter](../../src/emit_map.c) uses a one-based probe distance, with zero reserved for an empty slot. Each slot caches 24 low hash bits and the top eight bits. The largest allowed table needs 21 bucket bits. An insert resumes at the first displacement point. Growth retains the seed, redistributes the cached hashes and resets the pending insertion's distance. Equal keys must have equal hashes. A matching fingerprint still requires equality. This is a scalar implementation. SIMD group scanning remains unevaluated.
+
+The [borrowed lookup contract](../REFERENCE.md) permits the key to expire while the view remains live. The checker protects the owner from mutation and movement while either the result or its extracted view is live. [Theorem 38](../../formal/RainCore.lean#L1206) proves equivalence of the abstract tagged and untagged probe, key identity and preservation of the selected value given a frozen owner. The C layout, lifetime checker and hash implementation remain outside that proof. KernelCheck verified 38 theorems and 188 definitions, and rejected 18 mutations including omission of key equality.
+
+The [container tests](../../tests/pr9_containers.py) compare 30,000 mixed operations with a Python dictionary under four forced hash values. Instrumenting the generated Hash implementation counted exactly 112,724 calls, one per operation including membership and final lookups. The suite also checks inline and heap keys, embedded NULs, independent copies, live loans and wrong signatures. The growth and update fixture ran 200 seeds with 139 injected allocation failures. Simulated failures can also occur during setup. This count measures fault injections across the fixture.
+
+[Comparator sorting](../../std/sort.rain#L372) recognizes monotone inputs in one scan. On partitions of at least 128 elements it uses the median of three medians. Two keys are compared before either swap. The first swap cannot touch the second key because the destination never exceeds the current index. The bounded stack, guarded insertion sort and heap fallback remain. The Python oracle checks every output element in 612 cases under both ASan/UBSan and release. The separate callback suite counts exactly 63 comparisons for 64 equal, ascending or descending elements and checks a 256-row permutation with owned payloads. Lean verified all 97 emitted sort certificates, including 78 index bounds and 19 arithmetic sites.
+
+### Reproducing the timings
+
+Run `RAIN_CC=clang python3 -B tests/v09/bench.py` from the project root. It builds both workloads with `--release` at `-O3` and the driver's multi-module ThinLTO for Sort. It alternates execution order, checks every checksum and returns nonzero when a five-run median exceeds a target. Timings use each program's millisecond clock. The Linux x86-64 VM reported an AMD EPYC 9554P and Clang 18.1.3.
+
+The historical map harness was unavailable in this checkout. The [new workload](../../tests/v09/hashmap.rain) constructs `key-0` through `key-99999`, uses each as its value, regenerates keys for two hit passes, compares every returned view and sums lengths. Timing includes key construction and excludes initial allocation and teardown. This reconstruction is provisional. The [existing XOR workload](../../examples/v07b_closure_spec.rain) times only the sort.
+
+| Workload | Five samples in ms | Median | Target | Checksum |
+| --- | --- | --- | --- | --- |
+| Map, borrowed values | 36, 36, 35, 34, 52 | 36 | ≤36 | 1777780 |
+| Sort, 500,000 values | 15, 15, 15, 14, 14 | 15 | ≤12 | 93217112692345238 |
+
+A second, rotating run with other verification active gave the following samples. The owned variant copies with `map_get` and slices the resulting Bytes for the same equality check. Baseline refers to the original table and sort implementations at `bb8afff`.
+
+| Variant | Five samples in ms |
+| --- | --- |
+| Baseline map, owned | 48, 41, 42, 58, 42 |
+| Tagged map, owned | 43, 47, 46, 41, 42 |
+| Tagged map, borrowed | 33, 40, 51, 51, 35 |
+| Baseline sort | 16, 15, 16, 16, 15 |
+| Monotone scan and median of nine | 16, 16, 17, 16, 15 |
+| Paired comparisons and insertion cutoff of 24 | 14, 15, 14, 15, 15 |
+
+After the Linux suite finished, the benchmark script measured 35, 35, 34, 35, 36 ms for Map and 14, 15, 14, 14, 14 ms for Sort. The medians were 35 and 14 ms. Both checksums matched. The script returned 1 because Sort exceeded 12 ms.
+
+**Phase 1 stays open.** These runs give no clear timing win for the insertion change alone. Isolate key formatting and cloning costs, recover or agree on a canonical map workload and repeat on an idle reference machine. The eight-element offset-block prototype took 19–20 ms and was discarded. Profile swap and bounds costs before revisiting block partitioning and unguarded insertion. Keep both performance thresholds, the existing correctness gates and the macOS run.
+
+## Stage-1 prerequisites for Phase 2
+
+The existing [bootstrap compiler](../../stage1/rainc1.rain) now tracks signed bounds, refines simple comparisons and conjunctions, joins branches, forgets mutable facts at loop entry and invalidates facts on inout calls. It checks both ends of addition and subtraction and all four multiplication corners. Signed operations in emitted C use checked helpers that abort on overflow. Explicit wrapping remains modular. Checked operations in the lexer and emitter handle cases where the bootstrap cannot establish a relational bound. This is a conservative subset of Stage-0. In particular it lacks general relational proofs and complete loop analysis.
+
+The [bootstrap checks](../../tests/pr9_contracts.py) require Stage-0, Stage-1 and Stage-2 to agree on 12 positive and 14 negative cases, including R503 source lines, and execute boundary calculations under sanitizers. Stage-2 and Stage-3 produced identical C in the Linux bootstrap. The standard library still has **0 of 12 modules accepted** by Stage-1. Fmt and Path stop at R307, the other ten at R001. These are first errors only.
+
+Run `bin/rain build --sanitize stage1/rainc1.rain -o /tmp/rainc1` and `python3 -B tests/pr9_contracts.py --require-std-check /tmp/rainc1` to make any remaining module rejection fail the command. The normal suite reports that backlog separately and requires Stage-1 and Stage-2 to agree. Frontend acceptance alone cannot establish the inline execution gate.
+
+Port by dependency, starting with a minimal imported module and client. Preserve the old bootstrap during migration. At each step compare accepted and rejected programs, diagnostics and outputs with Stage-0.
+
+| Client group | Required capabilities beyond parsing declarations |
+| --- | --- |
+| Fmt, Base64, Utf8 | Typed errors, derive, match, named function callbacks for map_err, borrowed slices, ByteBuf, cleanup |
+| Path, Url, Cli | Lists, contextual closures, Env effects, loops, string and slice operations |
+| Json, Log | Utf8 imports, recursive calls, linear documents, enums with payloads, numeric conversion, Stdio |
+| Crypto, Math | Bitwise and modular arithmetic, Float64 and conversion rules |
+| Sort | Generic lists, trait constraints, comparator callbacks, captured state and bounds |
+| Http | Handler callbacks, isolate, Net effects and linear streams |
+
+Move the necessary callback, map_err, effect and isolate semantics into Phase 2 before attempting the 12-module gate. Phase 3 completes the remaining concurrency, tooling and certificate coverage and checks the generated-C fixed point. Stage-0 remains the reference while disagreements are open.
+
+
+## Verification scope
+
+The Linux run of `python3 -B tests/run_all.py --tier fast` passed, including the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The three-stage arithmetic comparison and standard library inventory were added while that suite was running and were also run separately against the final bootstrap. Its Stage-2 and Stage-3 generated C shared SHA-256 prefix `09e3ebad1a981657`. The 5,000-seed RESP check was run separately. The full tier, macOS run and fresh blind trial remain outstanding.

@@ -1,0 +1,67 @@
+module MapProbe
+
+value struct Key {
+    id: Int
+}
+
+impl Eq for Key {
+    fn eq(a: read Key, b: read Key) -> Bool {
+        return a.id == b.id
+    }
+}
+
+impl Hash for Key {
+    fn hash(x: read Key) -> Int {
+        return x.id & 3
+    }
+}
+
+fn probe() -> Result(Int, Int) {
+    var m = try map_new(Key, Int, 4)
+    defer map_free(take m)
+    var s = try set_new(Key, 4)
+    defer set_free(take s)
+    var seed = 291
+    for i in 0 .. 30000 {
+        seed = seed *% 1664525 +% 1013904223
+        let key = Key { id: (seed >> 8) & 255 }
+        let op = (seed >> 16) & 3
+        if op <= 1 {
+            let inserted = try map_put(inout m, read key, read i)
+            if try set_add(inout s, read key) != inserted {
+                return err(1)
+            }
+            if inserted {
+                print_int(1)
+            } else {
+                print_int(0)
+            }
+        } else {
+            if op == 2 {
+                let removed = unwrap_or(map_remove(inout m, read key), -1)
+                if set_remove(inout s, read key) != (removed >= 0) {
+                    return err(2)
+                }
+                print_int(removed)
+            } else {
+                print_int(unwrap_or(map_get(read m, read key), -1))
+            }
+        }
+        if map_len(read m) != set_len(read s) {
+            return err(3)
+        }
+        if map_has(read m, read key) != set_has(read s, read key) {
+            return err(4)
+        }
+        print_int(map_len(read m))
+    }
+    for i in 0 .. 256 {
+        let key = Key { id: i }
+        print_int(unwrap_or(map_get(read m, read key), -1))
+    }
+    return ok(0)
+}
+
+fn main() -> Int {
+    return unwrap_or(probe(), 1)
+}

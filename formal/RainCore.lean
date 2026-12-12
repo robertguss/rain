@@ -1195,6 +1195,46 @@ def rhProbeLookup (k : Nat) : Nat → List (Option RHSlot) → Bool
     else if s.key = k then true
     else rhProbeLookup k (dist + 1) rest
 
+def rhTaggedView (tag : Nat → UInt8) (key : Nat) : Nat → List (Option RHSlot) → Option RHSlot
+  | _, [] => none
+  | _, none :: _ => none
+  | dist, some slot :: rest =>
+    if slot.psl < dist then none
+    else if tag slot.key = tag key ∧ slot.key = key then some slot
+    else rhTaggedView tag key (dist + 1) rest
+
+theorem tagged_view_matches_probe (tag : Nat → UInt8) (key : Nat)
+    (before after : RHSlot → List UInt8) (dist : Nat) (slots : List (Option RHSlot))
+    (frozen : ∀ s, some s ∈ slots → before s = after s) :
+    (rhTaggedView tag key dist slots).isSome = rhProbeLookup key dist slots ∧
+    ∀ s, rhTaggedView tag key dist slots = some s →
+      some s ∈ slots ∧ s.key = key ∧ before s = after s := by
+  induction slots generalizing dist with
+  | nil => exact ⟨rfl, fun _ h => by cases h⟩
+  | cons head rest ih =>
+    cases head with
+    | none => exact ⟨rfl, fun _ h => by cases h⟩
+    | some slot =>
+      rw [rhTaggedView, rhProbeLookup]
+      by_cases stop : slot.psl < dist
+      · rw [ite_eq_left stop, ite_eq_left stop]
+        exact ⟨rfl, fun _ h => by cases h⟩
+      rw [ite_eq_right stop, ite_eq_right stop]
+      by_cases equal : slot.key = key
+      · have hit : tag slot.key = tag key ∧ slot.key = key := ⟨congrArg tag equal, equal⟩
+        rw [ite_eq_left hit, ite_eq_left equal]
+        refine ⟨rfl, ?_⟩
+        intro s found
+        cases found
+        exact ⟨List.Mem.head _, equal, frozen slot (List.Mem.head _)⟩
+      · have miss : ¬(tag slot.key = tag key ∧ slot.key = key) := fun h => equal h.2
+        rw [ite_eq_right miss, ite_eq_right equal]
+        have tail := ih (dist + 1) (fun s h => frozen s (List.Mem.tail _ h))
+        refine ⟨tail.1, ?_⟩
+        intro s found
+        have h := tail.2 s found
+        exact ⟨List.Mem.tail _ h.1, h.2⟩
+
 def rhContainsKey (k : Nat) : List (Option RHSlot) → Prop
   | [] => False
   | none :: rest => rhContainsKey k rest

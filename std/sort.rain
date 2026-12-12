@@ -374,6 +374,32 @@ pub fn sort_by[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit {
     if n < 2 {
         return ()
     }
+    var ascending = true
+    var descending = true
+    for i in 1 .. n {
+        let prev = i -% 1
+        if prev >= 0 and prev < n and i < n {
+            let order = cmp(read xs[prev], read xs[i])
+            if order > 0 {
+                ascending = false
+            }
+            if order < 0 {
+                descending = false
+            }
+            if not ascending and not descending {
+                break
+            }
+        }
+    }
+    if ascending {
+        return ()
+    }
+    if descending {
+        for i in 0 .. (n >> 1) {
+            _ = list_swap(inout xs, i, n -% 1 -% i)
+        }
+        return ()
+    }
     var sp = 0
     var s0 = 0
     var s1 = 0
@@ -405,7 +431,7 @@ pub fn sort_by[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit {
     }
     var depth = lg *% 2
     while true {
-        while hi -% lo > 20 {
+        while hi -% lo > 24 {
             if depth <= 0 {
                 let count = hi -% lo
                 var start = (count -% 2) >> 1
@@ -487,6 +513,32 @@ pub fn sort_by[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit {
             var p = mid
             var right_lo = mid +% 1
             if lo >= 0 and lo < n and mid >= 0 and mid < n and last >= 0 and last < n {
+                if hi -% lo >= 128 {
+                    let step = (hi -% lo) >> 3
+                    for group in 0 .. 3 {
+                        var center = mid
+                        if group == 0 {
+                            center = lo +% step
+                        } else if group == 2 {
+                            center = last -% step
+                        }
+                        let a = center -% step
+                        let b = center +% step
+                        if a >= 0 and a < n and center >= 0 and center < n and b >= 0 and b < n {
+                            if cmp(read xs[center], read xs[a]) < 0 {
+                                _ = list_swap(inout xs, a, center)
+                            }
+                            if cmp(read xs[b], read xs[a]) < 0 {
+                                _ = list_swap(inout xs, a, b)
+                            }
+                            if cmp(read xs[b], read xs[center]) < 0 {
+                                _ = list_swap(inout xs, center, b)
+                            }
+                        }
+                    }
+                    _ = list_swap(inout xs, lo, lo +% step)
+                    _ = list_swap(inout xs, last, last -% step)
+                }
                 if cmp(read xs[mid], read xs[lo]) < 0 {
                     _ = list_swap(inout xs, lo, mid)
                 }
@@ -498,13 +550,37 @@ pub fn sort_by[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit {
                 }
                 _ = list_swap(inout xs, mid, last)
                 p = lo
-                for i in lo .. last {
-                    var swap_with = i
-                    if cmp(read xs[i], read xs[last]) < 0 {
-                        swap_with = p
-                        p = p +% 1
+                var base = lo
+                while last -% base >= 2 {
+                    let i0 = base
+                    let i1 = base +% 1
+                    if i0 >= 0 and i0 < n and i1 >= 0 and i1 < n {
+                        let c0 = cmp(read xs[i0], read xs[last])
+                        let c1 = cmp(read xs[i1], read xs[last])
+                        var d0 = i0
+                        if c0 < 0 {
+                            d0 = p
+                            p = p +% 1
+                        }
+                        _ = list_swap(inout xs, i0, d0)
+                        var d1 = i1
+                        if c1 < 0 {
+                            d1 = p
+                            p = p +% 1
+                        }
+                        _ = list_swap(inout xs, i1, d1)
                     }
-                    _ = list_swap(inout xs, i, swap_with)
+                    base = base +% 2
+                }
+                for i in base .. last {
+                    if i >= 0 and i < n {
+                        var swap_with = i
+                        if cmp(read xs[i], read xs[last]) < 0 {
+                            swap_with = p
+                            p = p +% 1
+                        }
+                        _ = list_swap(inout xs, i, swap_with)
+                    }
                 }
                 _ = list_swap(inout xs, p, last)
                 right_lo = p +% 1

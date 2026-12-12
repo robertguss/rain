@@ -1,0 +1,82 @@
+module TableFailures
+
+fn probe() -> Result(Unit, Int) {
+    var m = try map_new(Bytes, Bytes, 1)
+    defer map_free(take m)
+    var s = try set_new(Bytes, 1)
+    defer set_free(take s)
+    let old = "old value held in heap storage"
+    let new_value = "new value held in heap storage"
+    for i in 0 .. 7 {
+        var k = ""
+        try bytes_append_int(inout k, i)
+        _ = try map_put(inout m, read k, "original")
+        _ = try set_add(inout s, read k)
+    }
+    let cap = map_cap(read m)
+    if try map_put(inout m, "1", "replaced") or try set_add(inout s, "1") {
+        return err(10)
+    }
+    if cap != map_cap(read m) or cap != set_cap(read s) {
+        return err(11)
+    }
+    let key = "a heap allocated key at the growth boundary"
+    let sl = try bytes_slice(read key, 0, bytes_len(read key))
+    match map_put(inout m, read key, read old) {
+        ok(ins) => {
+            if not ins or map_len(read m) != 8 {
+                return err(12)
+            }
+            match map_put(inout m, read key, read new_value) {
+                ok(added) => {
+                    if added or not slice_eq(try map_get_view(read m, sl), str_slice("new value held in heap storage")) {
+                        return err(13)
+                    }
+                }
+                err(e) => {
+                    if e != 2 or not slice_eq(try map_get_view(read m, sl), str_slice("old value held in heap storage")) {
+                        return err(14)
+                    }
+                }
+            }
+        }
+        err(e) => {
+            if e != 2 or map_len(read m) != 7 or map_has_slice(read m, sl) {
+                return err(15)
+            }
+        }
+    }
+    match set_add(inout s, read key) {
+        ok(ins) => {
+            if not ins or set_len(read s) != 8 or not set_has_slice(read s, sl) {
+                return err(16)
+            }
+        }
+        err(e) => {
+            if e != 2 or set_len(read s) != 7 or set_has_slice(read s, sl) {
+                return err(17)
+            }
+        }
+    }
+    for i in 0 .. 7 {
+        var k = ""
+        try bytes_append_int(inout k, i)
+        let query = try bytes_slice(read k, 0, bytes_len(read k))
+        if not set_has_slice(read s, query) {
+            return err(18)
+        }
+        let got = try map_get_view(read m, query)
+        if i == 1 {
+            if not slice_eq(got, str_slice("replaced")) {
+                return err(19)
+            }
+        } else if not slice_eq(got, str_slice("original")) {
+            return err(20)
+        }
+    }
+    return ok(())
+}
+
+test "allocation failure preserves prior bindings" {
+    expect_eq(unwrap_err_or(probe(), 2), 2)
+}

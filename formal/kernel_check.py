@@ -82,6 +82,7 @@ LOCKED_THEOREMS = [
     "RainCore.wuffs_cert_arith_sound",
     "RainCore.wuffs_cert_width_and_index_sound",
     "RainCore.wuffs_cert_subslice_luf_sound",
+    "RainCore.tagged_view_matches_probe",
 ]
 
 MOD_PFX = r"(?:(?:private|protected|noncomputable|partial|opaque)\s+)*"
@@ -396,7 +397,13 @@ def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
         return 1
     print("PASS [TamperTest] compound attribute bypass caught by KernelCheck")
 
-    wuffs_mutations = [
+    mutations = [
+        (
+            "rhTaggedView",
+            "tag slot.key = tag key ∧ slot.key = key then some slot",
+            "tag slot.key = tag key then some slot",
+            "accepted a tag collision without key equality",
+        ),
         (
             "checkArith",
             "fitsI64Bool (aHi + bHi)",
@@ -416,7 +423,7 @@ def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
             "flipped LUF edge delta in lufChainSum",
         ),
     ]
-    for dname, old, new, label in wuffs_mutations:
+    for dname, old, new, label in mutations:
         if source.count(old) != 1:
             print(f"FAIL [TamperTest] missing or ambiguous mutation site in {dname}")
             return 1

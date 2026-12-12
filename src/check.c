@@ -3023,7 +3023,9 @@ static bool is_sync_builtin_name(const char *c) {
 }
 
 static bool is_map_set_keyed_op(const char *c) {
-    return strcmp(c, "map_put") == 0 || strcmp(c, "map_get") == 0 ||
+    return strcmp(c, "map_get_slice") == 0 || strcmp(c, "map_get_view") == 0 ||
+           strcmp(c, "map_has_slice") == 0 || strcmp(c, "set_has_slice") == 0 ||
+           strcmp(c, "map_put") == 0 || strcmp(c, "map_get") == 0 ||
            strcmp(c, "map_has") == 0 || strcmp(c, "map_remove") == 0 ||
            strcmp(c, "set_add") == 0 || strcmp(c, "set_has") == 0 ||
            strcmp(c, "set_remove") == 0;

@@ -72,7 +72,7 @@ fn sort_pattern(shape: Int) -> Result(Unit, Int) {
             comparisons +%= 1
             return b -% a
         })
-        if shape == 4 and comparisons > 132 { return err(1) }
+        if (shape == 1 or shape == 2 or shape == 4) and comparisons != 63 { return err(1) }
         if not Sort.is_sorted_by(read xs, |a, b| { return b -% a }) { return err(1) }
         let first = try list_get(read xs, 0)
         let hit = Sort.binary_search_by(read xs, read first, |a, b| { return b -% a })
@@ -93,15 +93,15 @@ struct OwnedRow { key: Int, source: Int, payload: Bytes }
 
 fn sort_owned() -> Result(Unit, Int) {
     let content = "heap-backed payload survives partition swaps"
-    with var rows = try list_new(OwnedRow, 64) {
-        for i in 0 .. 64 {
-            let row = OwnedRow { key: 63 -% i, source: i, payload: "heap-backed payload survives partition swaps" }
+    with var rows = try list_new(OwnedRow, 256) {
+        for i in 0 .. 256 {
+            let row = OwnedRow { key: (i *% 17) & 255, source: i, payload: "heap-backed payload survives partition swaps" }
             _ = try list_push(inout rows, take row)
         }
         let by_key = |a: read OwnedRow, b: read OwnedRow| -> Int { return a.key -% b.key }
         Sort.sort_by(inout rows, by_key)
         for i, row in read rows {
-            if row.key != i or row.source != 63 -% i or not bytes_eq(read row.payload, read content) {
+            if row.key != i or ((row.source *% 17) & 255) != i or not bytes_eq(read row.payload, read content) {
                 return err(1)
             }
         }

@@ -2536,6 +2536,10 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         if h2 != h3:
             raise AssertionError(f"Stage-2 vs Stage-3 fixed-point SHA-256 mismatch: {h2} != {h3}")
 
+        from pr9_contracts import compare_arithmetic, library_frontend
+        compare_arithmetic(td, s1_bin, s2_bin)
+        library_frontend((s1_bin, s2_bin))
+
         ll2_c = td / "ll2.c"
         ll2_bin = td / "ll2"
         if run_cmd([str(s2_bin), "emit", "examples/linear_ledger.rain", str(ll2_c)], env=env).returncode != 0:
@@ -2549,7 +2553,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         fmt_chk = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", "stage1/rainc1.rain"], env=env)
         if fmt_chk.returncode != 0:
             raise AssertionError("stage1/rainc1.rain is not canonically formatted")
-    print(f"PASS [M5.2 Stage-1 self-hosting] Stage-1/Stage-2 parity + 5 negative checks + Stage-2==Stage-3 fixed point (sha256={h2[:16]}...)")
+    print(f"PASS [M5.2 Stage-1 self-hosting] Stage-1/Stage-2 bootstrap + 6 negative checks + Stage-2==Stage-3 fixed point (sha256={h2[:16]}...)")
 
 
 def check_lru_cache_eviction() -> None:
@@ -6086,6 +6090,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr5_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr7_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr8_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr9_*.py"))
         edge_seeds = "100" if tier == "fast" else "5000"
         for suite in suites:
             extra = ["--seeds", edge_seeds] if suite == "pr7_edge.py" else []

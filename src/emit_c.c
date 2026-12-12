@@ -732,11 +732,12 @@ static bool emit_call_map_set(Emitter *em, const Expr *e, const char *ct, const 
                   strcmp(c, "map_cap") == 0 || strcmp(c, "map_clear") == 0 ||
                   strcmp(c, "map_keys") == 0 || strcmp(c, "map_put") == 0 ||
                   strcmp(c, "map_get") == 0 || strcmp(c, "map_has") == 0 ||
-                  strcmp(c, "map_remove") == 0;
+                  strcmp(c, "map_get_slice") == 0 || strcmp(c, "map_get_view") == 0 ||
+                  strcmp(c, "map_has_slice") == 0 || strcmp(c, "map_remove") == 0;
     bool is_set = strcmp(c, "set_free") == 0 || strcmp(c, "set_len") == 0 ||
                   strcmp(c, "set_cap") == 0 || strcmp(c, "set_clear") == 0 ||
                   strcmp(c, "set_add") == 0 || strcmp(c, "set_has") == 0 ||
-                  strcmp(c, "set_remove") == 0;
+                  strcmp(c, "set_has_slice") == 0 || strcmp(c, "set_remove") == 0;
     if (!is_map && !is_set) { return false; }
     const TypeRef *cty = e->u.call.args[0].expr->resolved_type;
     assert(cty != NULL);

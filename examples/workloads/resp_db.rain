@@ -544,7 +544,19 @@ fn build_cmd3(b: inout ByteBuf, op: Slice(static), k: Slice(static), v: Slice(st
     return map_err(Fmt.resp_bulk_slice(inout b, v), fmt_code)
 }
 
-fn run_client_primary_body(cli: read TcpStream, ack_u1: inout Bool) -> Result(Int, Int) with Net {
+value struct Acks {
+    user: Bool,
+    deleted: Bool,
+    big: Bool,
+    checksum: Int,
+    compacted: Bool
+}
+
+fn no_acks() -> Acks {
+    return Acks { user: false, deleted: false, big: false, checksum: 0, compacted: false }
+}
+
+fn run_client_primary_body(cli: read TcpStream, acks: inout Acks) -> Result(Int, Int) with Net {
     var score = 0
     _ = tcp_set_timeout(read cli, 2000)
     with var req = try buf_new(256) {
@@ -560,7 +572,7 @@ fn run_client_primary_body(cli: read TcpStream, ack_u1: inout Bool) -> Result(In
             if is_ok(send_cmd_and_recv(read cli, read req, inout resp)) {
                 let s = try buf_slice(read resp, 0, buf_len(read resp))
                 if slice_eq(s, str_slice("+OK\r\n")) {
-                    ack_u1 = true
+                    acks.user = true
                     score += 100
                 }
             }
@@ -577,20 +589,24 @@ fn run_client_primary_body(cli: read TcpStream, ack_u1: inout Bool) -> Result(In
             if is_ok(send_cmd_and_recv(read cli, read req, inout resp)) {
                 let s = try buf_slice(read resp, 0, buf_len(read resp))
                 if slice_eq(s, str_slice(":1\r\n")) {
+                    acks.deleted = true
                     score += 100
                 }
             }
             buf_clear(inout req)
             try buf_append_slice(inout req, str_slice("*3\r\n$3\r\nSET\r\n$3\r\nbig\r\n$1536\r\n"))
+            let start = buf_len(read req)
             var bi = 0
             while bi < 1536 {
                 try buf_push_byte(inout req, 65 + (bi & 15))
                 bi = bi + 1
             }
+            acks.checksum = crc_slice(try buf_slice(read req, start, 1536))
             try buf_append_slice(inout req, str_slice("\r\n"))
             if is_ok(send_cmd_and_recv(read cli, read req, inout resp)) {
                 let s = try buf_slice(read resp, 0, buf_len(read resp))
                 if slice_eq(s, str_slice("+OK\r\n")) {
+                    acks.big = true
                     score += 200
                 }
             }
@@ -598,6 +614,7 @@ fn run_client_primary_body(cli: read TcpStream, ack_u1: inout Bool) -> Result(In
             if is_ok(send_cmd_and_recv(read cli, read req, inout resp)) {
                 let s = try buf_slice(read resp, 0, buf_len(read resp))
                 if slice_eq(s, str_slice(":2\r\n")) {
+                    acks.compacted = true
                     score += 200
                 }
             }
@@ -608,9 +625,9 @@ fn run_client_primary_body(cli: read TcpStream, ack_u1: inout Bool) -> Result(In
     return ok(score)
 }
 
-fn try_connect_primary(port: Int, ack_u1: inout Bool) -> Result(Int, Int) with Net {
+fn try_connect_primary(port: Int, acks: inout Acks) -> Result(Int, Int) with Net {
     with cli = try tcp_connect_local(port) {
-        return ok(unwrap_or(run_client_primary_body(read cli, inout ack_u1), 0))
+        return ok(unwrap_or(run_client_primary_body(read cli, inout acks), 0))
     } close tcp_close_stream(take cli)
 }
 
@@ -646,10 +663,10 @@ fn try_connect_fuzz(port: Int) -> Result(Int, Int) with Net {
     } close tcp_close_stream(take cli)
 }
 
-fn connect_primary_retry(port: Int, ack_u1: inout Bool) -> Int with Net {
+fn connect_primary_retry(port: Int, acks: inout Acks) -> Int with Net {
     var tries = 0
     while tries < 32 {
-        let r = try_connect_primary(port, inout ack_u1)
+        let r = try_connect_primary(port, inout acks)
         if is_ok(r) {
             return unwrap_or(r, 0)
         }
@@ -670,36 +687,41 @@ fn connect_fuzz_retry(port: Int) -> Int with Net {
     return 0
 }
 
-fn verify_durable_recovery(wal_path: read Bytes) -> Result(Int, Int) with Files {
+value struct Recovered {
+    user: Bool,
+    deleted: Bool,
+    big: Bool
+}
+
+fn verify_durable_recovery(wal_path: read Bytes, checksum: Int) -> Result(Recovered, Int) with Files {
     if sim_is_active() {
         sim_crash_recover()
     }
     with var kv = try map_new(Bytes, Bytes, 16) {
         with var idx = try set_new(Bytes, 16) {
             _ = try wal_replay(read wal_path, inout kv, inout idx)
-            var ok_score = 0
             let k1: Bytes = "user:1"
             let k2: Bytes = "user:2"
             let kbig: Bytes = "big"
-            let v1: Bytes = "alice"
+            var user = false
             if map_has(read kv, read k1) {
                 let got = try map_get(read kv, read k1)
-                if Eq.eq(read got, read v1) {
-                    ok_score += 50
-                }
+                user = bytes_eq(read got, "alice")
             }
-            if not map_has(read kv, read k2) {
-                ok_score += 25
-            }
+            let deleted = not map_has(read kv, read k2)
+            var big = false
             if map_has(read kv, read kbig) {
-                ok_score += 25
+                var expected = "BIG:1536:"
+                try bytes_append_int(inout expected, checksum)
+                let got = try map_get_view(read kv, str_slice("big"))
+                big = slice_eq(got, try bytes_slice(read expected, 0, bytes_len(read expected)))
             }
-            return ok(ok_score)
+            return ok(Recovered { user: user, deleted: deleted, big: big })
         } close set_free(take idx)
     } close map_free(take kv)
 }
 
-fn run_workload_checked(out_ack_u1: inout Bool, out_rec_ok: inout Bool, out_rec_score: inout Int) -> Int {
+fn run_workload_checked(out_acks: inout Acks, out_recovery: inout Result(Recovered, Int)) -> Int {
     var wal_path = "/tmp/rain_resp_db.wal."
     var tmp_path = "/tmp/rain_resp_db.tmp."
     if not sim_is_active() {
@@ -721,7 +743,7 @@ fn run_workload_checked(out_ack_u1: inout Bool, out_rec_ok: inout Bool, out_rec_
     var srv_ops = 0
     var c1_score = 0
     var c2_score = 0
-    var ack_u1 = false
+    var acks = no_acks()
     with cown port_c = 0 {
         handle Net with IoUring {
             handle Files with OsFiles {
@@ -734,7 +756,7 @@ fn run_workload_checked(out_ack_u1: inout Bool, out_rec_ok: inout Bool, out_rec_
                             }
                         }
                     }
-                    spawn [port_c, var c1_score, var c2_score, var ack_u1] {
+                    spawn [port_c, var c1_score, var c2_score, var acks] {
                         let p = when (read port_c) {
                             if port_c == 0 {
                                 retry
@@ -742,7 +764,7 @@ fn run_workload_checked(out_ack_u1: inout Bool, out_rec_ok: inout Bool, out_rec_
                             yield port_c
                         }
                         if p > 0 {
-                            c1_score = connect_primary_retry(p, inout ack_u1)
+                            c1_score = connect_primary_retry(p, inout acks)
                             c2_score = connect_fuzz_retry(p)
                         }
                     }
@@ -750,14 +772,8 @@ fn run_workload_checked(out_ack_u1: inout Bool, out_rec_ok: inout Bool, out_rec_
             }
         }
     }
-    var rec_score = 0
-    var rec_ok = false
     handle Files with OsFiles {
-        let rr = verify_durable_recovery(read wal_path)
-        if is_ok(rr) {
-            rec_ok = true
-            rec_score = unwrap_or(rr, 0)
-        }
+        out_recovery = verify_durable_recovery(read wal_path, acks.checksum)
         if not sim_is_active() {
             if file_exists(read wal_path) {
                 _ = file_remove(read wal_path)
@@ -767,17 +783,30 @@ fn run_workload_checked(out_ack_u1: inout Bool, out_rec_ok: inout Bool, out_rec_
             }
         }
     }
-    out_ack_u1 = ack_u1
-    out_rec_ok = rec_ok
-    out_rec_score = rec_score
+    out_acks = acks
+    var rec_score = 0
+    match out_recovery {
+        ok(state) => {
+            if state.user {
+                rec_score += 50
+            }
+            if state.deleted {
+                rec_score += 25
+            }
+            if state.big {
+                rec_score += 25
+            }
+        }
+        err(_) => {
+        }
+    }
     return c1_score +% c2_score +% rec_score +% srv_ops
 }
 
 fn run_workload() -> Int {
-    var ack_u1 = false
-    var rec_ok = false
-    var rec_score = 0
-    return run_workload_checked(inout ack_u1, inout rec_ok, inout rec_score)
+    var acks = no_acks()
+    var recovery: Result(Recovered, Int) = err(1)
+    return run_workload_checked(inout acks, inout recovery)
 }
 
 test "resp_db durability and isolate invariants" {
@@ -787,20 +816,23 @@ test "resp_db durability and isolate invariants" {
     expect(not is_ok(extra))
     let good = parse_resp_safe(str_slice("*1\r\n$4\r\nPING\r\n"))
     expect(is_ok(good))
-    var ack_u1 = false
-    var rec_ok = false
-    var rec_score = 0
-    let tot = run_workload_checked(inout ack_u1, inout rec_ok, inout rec_score)
-    if not sim_is_active() {
-        expect_eq(tot, 1111)
-        expect(ack_u1)
-        expect(rec_ok)
-        expect_eq(rec_score, 100)
-    } else {
-        expect(tot >= 0)
-        if ack_u1 and rec_ok {
-            expect(rec_score >= 50)
+    var acks = no_acks()
+    var recovery: Result(Recovered, Int) = err(1)
+    let tot = run_workload_checked(inout acks, inout recovery)
+    expect(tot >= 0)
+    match recovery {
+        ok(state) => {
+            expect(not acks.user or state.user)
+            expect(not acks.deleted or state.deleted)
+            expect(not acks.big or state.big)
         }
+        err(code) => {
+            expect((code == 2 or code == 10) and sim_fault_fired(code))
+        }
+    }
+    if not sim_is_active() or (not sim_fault_fired(2) and not sim_fault_fired(10) and not sim_fault_fired(11)) {
+        expect_eq(tot, 1111)
+        expect(acks.user and acks.deleted and acks.big and acks.compacted)
     }
 }
 

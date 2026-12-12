@@ -72,6 +72,35 @@ static TypeRef *check_map_basic(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     return (is_free || is_clear) ? &TY_UNIT : &TY_INT;
 }
 
+static TypeRef *check_map_slice(Checker *ck, Expr *e, Env *env, TypeRef *mt, TypeRef *kt) {
+    assert(mt->arg0 != NULL);
+    assert(mt->arg1 != NULL);
+    const char *c = e->u.call.callee;
+    if (!type_eq(mt->arg0, &TY_BYTES) || strcmp(kt->name, "Slice") != 0) {
+        diag_add(ck->dl, "R303", e->line, e->col, "expected Map(Bytes, V) and Slice(r)",
+                 "pass a Bytes-keyed map and a slice, or use map_get with a matching key");
+    }
+    if (strcmp(c, "map_has_slice") == 0) { return &TY_BOOL; }
+    if (strcmp(c, "map_get_slice") == 0) {
+        return type_make(ck->arena, "Result", mt->arg1, &TY_INT);
+    }
+    if (!type_eq(mt->arg1, &TY_BYTES)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "map_get_view requires Bytes values",
+                 "use map_get_slice for an owned result");
+    }
+    Expr *owner = e->u.call.args[0].expr;
+    char reg[RAIN_IDENT_LEN_MAX] = "@tmp";
+    if (owner->kind != EX_VAR) {
+        diag_add(ck->dl, "R101", e->line, e->col, "map_get_view needs a stable Map owner",
+                 "bind the map to a local variable first");
+    } else {
+        VarBind *vb = env_find(env, owner->u.var_name);
+        if (vb != NULL) { owner_region_for_var(vb, reg); }
+    }
+    TypeRef *sl = type_make(ck->arena, "Slice", type_make(ck->arena, reg, NULL, NULL), NULL);
+    return type_make(ck->arena, "Result", sl, &TY_INT);
+}
+
 static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
     if (strcmp(c, "map_new") == 0 || strcmp(c, "map_free") == 0 || strcmp(c, "map_len") == 0 ||
@@ -97,6 +126,10 @@ static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
     }
     check_map_set_key_sync(ck, mt->arg0, e->line, e->col);
     TypeRef *kt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+    if (strcmp(c, "map_get_view") == 0 || strcmp(c, "map_get_slice") == 0 ||
+        strcmp(c, "map_has_slice") == 0) {
+        return check_map_slice(ck, e, env, mt, kt);
+    }
     if (!type_eq(kt, mt->arg0)) {
         diag_add(ck->dl, "R303", e->line, e->col, "map key type mismatch", "match K");
     }
@@ -151,6 +184,13 @@ static TypeRef *check_set_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
     }
     check_map_set_key_sync(ck, st->arg0, e->line, e->col);
     TypeRef *kt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+    if (strcmp(c, "set_has_slice") == 0) {
+        if (!type_eq(st->arg0, &TY_BYTES) || strcmp(kt->name, "Slice") != 0) {
+            diag_add(ck->dl, "R303", e->line, e->col, "expected Set(Bytes) and Slice(r)",
+                     "pass a Bytes set and a slice, or use set_has with a matching key");
+        }
+        return &TY_BOOL;
+    }
     if (!type_eq(kt, st->arg0)) {
         diag_add(ck->dl, "R303", e->line, e->col, "set key type mismatch", "match K");
     }
@@ -924,13 +964,15 @@ bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         (strcmp(c, "map_new") == 0 || strcmp(c, "map_free") == 0 || strcmp(c, "map_put") == 0 ||
          strcmp(c, "map_get") == 0 || strcmp(c, "map_has") == 0 || strcmp(c, "map_remove") == 0 ||
          strcmp(c, "map_len") == 0 || strcmp(c, "map_cap") == 0 || strcmp(c, "map_clear") == 0 ||
-         strcmp(c, "map_keys") == 0)) {
+         strcmp(c, "map_get_slice") == 0 || strcmp(c, "map_has_slice") == 0 ||
+         strcmp(c, "map_get_view") == 0 || strcmp(c, "map_keys") == 0)) {
         *out_type = check_map_ops(ck, e, env, ret_ty, effs);
         return true;
     }
     if (strncmp(c, "set_", 4u) == 0 &&
         (strcmp(c, "set_new") == 0 || strcmp(c, "set_free") == 0 || strcmp(c, "set_add") == 0 ||
          strcmp(c, "set_has") == 0 || strcmp(c, "set_remove") == 0 || strcmp(c, "set_len") == 0 ||
+         strcmp(c, "set_has_slice") == 0 ||
          strcmp(c, "set_cap") == 0 || strcmp(c, "set_clear") == 0)) {
         *out_type = check_set_ops(ck, e, env, ret_ty, effs);
         return true;

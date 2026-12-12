@@ -1,0 +1,38 @@
+module MapBenchmark
+
+fn benchmark() -> Result(Int, Int) with Clock {
+    var m = try map_new(Bytes, Bytes, 100000)
+    defer map_free(take m)
+    var checksum = 0
+    let start = clock_now_ms()
+    for i in 0 .. 100000 {
+        var key = "key-"
+        try bytes_append_int(inout key, i)
+        _ = try map_put(inout m, read key, read key)
+    }
+    for pass in 0 .. 2 {
+        for i in 0 .. 100000 {
+            var key = "key-"
+            try bytes_append_int(inout key, i)
+            let query = try bytes_slice(read key, 0, bytes_len(read key))
+            let found = try map_get_view(read m, query)
+            if not slice_eq(found, query) {
+                return err(3)
+            }
+            checksum +%= slice_len(found)
+        }
+    }
+    print_int(clock_now_ms() -% start)
+    return ok(checksum)
+}
+
+fn main() -> Int {
+    handle Clock with OsClock {
+        let sum = unwrap_or(benchmark(), -1)
+        print_int(sum)
+        if sum != 1777780 {
+            return 1
+        }
+    }
+    return 0
+}

@@ -1430,8 +1430,13 @@ static void check_storage_fits(IChecker *ic, StorageWidth sw, const char *fname,
         snprintf(msg, sizeof(msg),
                  "cannot prove value fits in compact field '%s' [%lld, %lld]",
                  fname, (long long)slo, (long long)shi);
-        diag_add(ic->dl, "R505", line, col, msg,
-                 "guard value within field range with 'if' or mask with '&'");
+        char hint[200];
+        snprintf(hint, sizeof(hint),
+                 "reject out-of-range input with 'if v < %lld or v > %lld'; "
+                 "use a mask like 'v & %lld' only for intentional low-bit truncation",
+                 (long long)slo, (long long)shi, (long long)shi);
+        diag_add(ic->dl, "R505", line, col, msg, slo == 0 ? hint :
+                 "guard signed values with 'if' using the field range before assigning");
     } else {
         cert_emit_width(ic, line, col, iv, slo, shi);
     }
@@ -1545,7 +1550,9 @@ static void check_binary_arith_diag(IChecker *ic, Expr *e, TokKind op, bool safe
         const char *hint = has_field
             ? "bind struct field to a local 'let' before guarding, use +%, -%, *%, "
               "*_checked, or add 'with Panic'"
-            : "bound operands, use +%, -%, *%, *_checked, or add 'with Panic'";
+            : "bound operands or handle overflow with *_checked (add_checked, sub_checked, "
+              "mul_checked); use +%, -%, *% only for intentional wrapping, "
+              "or 'with Panic' to allow traps";
         diag_add(ic->dl, "R503", e->line, e->col, msg, hint);
     } else if (!safe && e->u.binary.has_unmanaged_linear) {
         diag_add(ic->dl, "R201", e->line, e->col,

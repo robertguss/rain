@@ -1,0 +1,55 @@
+module SortProbe
+
+import std.Sort
+
+fn run_case(n: Int, shape: Int) -> Result(Unit, Int) {
+    var xs = try list_new(Int, 8)
+    defer list_free(take xs)
+    var seed = 291
+    for i in 0 .. n {
+        seed = seed *% 1664525 +% 1013904223
+        var x = seed & 65535
+        if shape == 1 {
+            x = 5
+        }
+        if shape == 2 {
+            x = i
+        }
+        if shape == 3 {
+            x = n -% i
+        }
+        if shape == 4 {
+            x = seed & 7
+        }
+        if shape == 5 {
+            x = i
+            if i > (n >> 1) {
+                x = n -% i
+            }
+        }
+        _ = try list_push(inout xs, x)
+    }
+    let mask = 21
+    Sort.sort_by(inout xs, |a, b| {
+        return (a ^ mask) -% (b ^ mask)
+    })
+    for x in read xs {
+        print_int(x)
+    }
+    return ok(())
+}
+
+fn run_all() -> Result(Int, Int) {
+    for s in 0 .. 6 {
+        for n in 0 .. 100 {
+            try run_case(n, s)
+        }
+        try run_case(257, s)
+        try run_case(4096, s)
+    }
+    return ok(0)
+}
+
+fn main() -> Int {
+    return unwrap_or(run_all(), 1)
+}
