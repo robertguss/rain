@@ -4,6 +4,8 @@ import Lex
 
 const MODULE_RECORD: Int = 13
 const IMPORT_RECORD: Int = 14
+const VARIANT_FIELD: Int = 17
+pub const VARIANT_ARG_MAX: Int = 4
 const VISITING: Int = 1
 const RESOLVED: Int = 2
 
@@ -445,6 +447,10 @@ pub fn eff_flag_by_name(src: read ByteBuf, s: Int, l: Int) -> Result(Int, Int) {
     if try slice_is(read src, s, l, read e_e) {
         return ok(100)
     }
+    let clock = "Clock"
+    if try slice_is(read src, s, l, read clock) {
+        return ok(10000)
+    }
     let e_s = "Stdio"
     if try slice_is(read src, s, l, read e_s) {
         return ok(1000)
@@ -480,12 +486,51 @@ pub fn skip_balanced_braces(toks: read List(Tok), st: inout State) -> Unit {
     }
 }
 
+pub value struct EnumInfo {
+    count: Int,
+    width: Int,
+    derived: Bool
+}
+
+pub fn enum_info(syms: read List(Rec), ty: Int) -> Result(EnumInfo, Int) {
+    var info = EnumInfo { count: 0, width: 0, derived: false }
+    if ty >= 100 and ty < 200 {
+        var i = 0
+        while i < list_len(read syms) {
+            let r = try list_get(read syms, i)
+            if r.tag == 9 and r.a == ty and r.c > info.width {
+                info.width = r.c
+            }
+            if r.tag == 1 and r.b == ty {
+                if r.a == 2 {
+                    info.count = r.c
+                    info.derived = r.d == 1
+                }
+                return ok(info)
+            }
+            i = i + 1
+        }
+    }
+    return ok(info)
+}
+
+pub fn variant_field(syms: read List(Rec), fields: Int, index: Int) -> Result(Int, Int) {
+    if index < 0 or index >= VARIANT_ARG_MAX {
+        return err(1)
+    }
+    let field = try list_get(read syms, fields +% index)
+    if field.tag != VARIANT_FIELD {
+        return err(1)
+    }
+    return ok(field.a)
+}
+
 fn variant_index(src: read ByteBuf, syms: read List(Rec), ty: Int, name: Tok) -> Result(Int, Int) {
     var i = 0
     while i < list_len(read syms) {
         let r = try list_get(read syms, i)
         if r.tag == 9 and r.a == ty and try slices_same(read src, r.s0, r.l0, name.start, name.len) {
-            return ok(r.b)
+            return ok(i)
         }
         i = i + 1
     }
@@ -508,7 +553,35 @@ fn scan_enum(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
         if try variant_index(read src, read syms, ty, v) >= 0 {
             set_err(inout st, 305, v.line)
         }
-        _ = try list_push(inout syms, Rec { tag: 9, unit_id: -1, exported: false, s0: v.start, l0: v.len, a: ty, b: count, c: 0, d: 0, bounds: all_ints() })
+        let first = list_len(read syms)
+        var arity = 0
+        if peek_tok(read toks, st.pos).kind == 52 {
+            set_pos(inout st, st.pos +% 1)
+            var more = true
+            while more and st.err_code == 0 {
+                let field = peek_tok(read toks, st.pos)
+                if arity >= VARIANT_ARG_MAX {
+                    set_err(inout st, 3, field.line)
+                    return ok(())
+                }
+                if field.kind != 2 {
+                    set_err(inout st, 2, field.line)
+                    return ok(())
+                }
+                let field_ty = try parse_type_ref(read src, read toks, inout syms, inout st)
+                if field_ty != 1 and field_ty != 2 {
+                    set_err(inout st, 307, field.line)
+                }
+                _ = try list_push(inout syms, symbol(VARIANT_FIELD, st.unit_id, field.start, field.len, field_ty))
+                arity +%= 1
+                more = peek_tok(read toks, st.pos).kind == 54
+                if more {
+                    set_pos(inout st, st.pos +% 1)
+                }
+            }
+            _ = eat_tok(read toks, inout st, 53)
+        }
+        _ = try list_push(inout syms, Rec { tag: 9, unit_id: -1, exported: false, s0: v.start, l0: v.len, a: ty, b: count, c: arity, d: first, bounds: all_ints() })
         count +%= 1
         if peek_tok(read toks, st.pos).kind == 54 {
             set_pos(inout st, st.pos +% 1)
@@ -524,14 +597,15 @@ fn scan_enum(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
     return ok(())
 }
 
-pub fn parse_variant(src: read ByteBuf, toks: read List(Tok), syms: read List(Rec), st: inout State, ty: Int) -> Result(Int, Int) {
+pub fn parse_variant(src: read ByteBuf, toks: read List(Tok), syms: read List(Rec), st: inout State, ty: Int) -> Result(Rec, Int) {
     _ = eat_tok(read toks, inout st, 56)
     let v = eat_tok(read toks, inout st, 2)
     let index = try variant_index(read src, read syms, ty, v)
     if index < 0 {
         set_err(inout st, 305, v.line)
+        return ok(symbol(0, -1, 0, 0, -1))
     }
-    return ok(index)
+    return list_get(read syms, index)
 }
 
 fn scan_structs_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State) -> Result(Unit, Int) {

@@ -99,7 +99,7 @@ The test runner prints one integer per entry-module test. Zero indicates success
 
 ### Modular bootstrap and codecs
 
-Stage-1 and Stage-2 compile and execute the unmodified tests for **5 of 12** standard library modules. [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain), [Path](../../std/path.rain) and [Cli](../../std/cli.rain) join Fmt. The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) imports the lexer. The compiler imports both. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
+Stage-1 and Stage-2 compile and execute the unmodified tests for **6 of 12** standard library modules. The passing modules are [Fmt](../../std/fmt.rain), [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain), [Path](../../std/path.rain), [Cli](../../std/cli.rain) and [Log](../../std/log.rain). The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) imports the lexer. The compiler imports both. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
 
 ```sh
 bin/rain build --sanitize stage1/rainc1.rain -o /tmp/rainc1
@@ -135,17 +135,25 @@ The shared runtime owns the storage for `List(Bytes)`. Generated code tracks whi
 
 A borrowed loop can bind an element alone or an index and an element. Iterating over `List(Bytes)` borrows each string and prevents mutation of the list during the loop. Bounds from `bytes_len` and iteration apply only to the source string. Short-circuit conditions can prove a bound for the right operand without extending it past the expression.
 
-An inline `map_err` callback runs only on failure. Stage-1 supports one inferred or annotated parameter, scalar errors (`Int`, `Bool` and fieldless enums) and read-only scalar captures. Returns inside the callback clean up its locals and resume the enclosing expression.
+An inline `map_err` callback runs only on failure. Stage-1 supports one inferred or annotated parameter. Errors and read-only captures can be `Int`, `Bool` or an enum with supported payloads. Returns inside the callback clean up its locals and resume the enclosing expression.
 
 The [Cli checks](../../tests/stage1_cli.py) run the original inline test and an [importing client](../../tests/v09/cli_client.rain) across all three stages. They check a deliberately failing assertion and compare diagnostic codes and lines for 30 invalid programs. A driver compares argument bytes, flags, options and positional arguments against a Python oracle for 60 argument vectors, including empty strings, repeated options, `--`, UTF-8 and the inline storage boundary. A standalone program also checks process arguments and exit codes for both option forms, the separator, an unexpected value and a missing value. It switches from `OsEnv` to `MockEnv` and checks that real arguments become visible again after both `continue` and normal block exit.
 
 Injecting one allocation failure at a time exposed two library errors. Failure to copy an argument in `collect_args` produced `OutOfRange`. Failure to copy a separate option value in `get_option` produced `MissingValue`. Both now produce `CliError.Oom`. All nine injected failures across two command lines report the expected errors without leaks. A separate client checks restoration of the enclosing `Env` handler after a successful return and three allocation failures.
 
-**Remaining scope.** Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes. Its lists grow up to 262,144 elements. Heap ownership tests use the shared runtime. General lifetime proofs, ownership of nested aggregates, mutable and owning closure captures, compound constant initializers and trait dispatch remain open.
+### Log and enum payloads
 
-The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R002 in Http, Json, Log, Sort and Url, R001 in Crypto and R307 in Math. First errors do not measure how much implementation remains.
+The [Log checks](../../tests/stage1_log.py) run both original Log tests and an [importing client](../../tests/v09/log_client.rain) across all three compiler stages. Log imports Utf8. The client sees the public `LogError` type and uses `map_err` to construct and unpack `LogError.Io(Int)`. A deliberately incorrect assertion must fail on the same line at every stage.
 
-Next, use [Log](../../std/log.rain) to exercise the Utf8 import and construction, matching and equality of `LogError.Io(Int)`. Compare escaped records byte for byte and verify that invalid UTF-8 leaves the destination unchanged. Use mock Clock and Stdio handlers to check the timestamp and the number of records written.
+Stage-1 accepts up to four `Int` or `Bool` fields per variant. Fieldless enums keep their integer representation. For an enum with payloads the generated C holds a tag and enough slots for the widest variant. Constructors zero unused slots, so derived equality can compare the tag and all slots. The compiler uses its own `MatchMember.Field(Int)` to select the payload slot when emitting a match binding. A generated test exercises all 31 field combinations of length zero through four. Another 47 invalid programs check diagnostic codes and lines for constructors, patterns and capabilities, including local functions named after Clock or Stdio builtins.
+
+A C driver exercises Stage-0 output and the byte-identical Stage-1 and Stage-2 output against the shared runtime. It checks 80 combinations of level, message and destination against Python, including all ASCII controls, malformed UTF-8, multibyte text and both signed integer limits. Invalid text must leave the existing destination untouched. Each successful Stdio event must write once with the mock clock's timestamp. Both a short write and a failed write must produce `LogError.Io(1)`. All 12 allocation failures injected while escaping a long message returned `LogError.Oom` without a partial record or leak. A standalone program also checks restoration of nested Clock and Stdio handlers.
+
+**Remaining scope.** Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes. Its lists grow up to 262,144 elements. Heap ownership tests use the shared runtime. General lifetime proofs, `Float64` and owned enum fields, ownership of nested aggregates, mutable and owning closure captures, compound constant initializers and trait dispatch remain open.
+
+The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R002 in Http, Sort and Url, R001 in Crypto and R307 in Json and Math. First errors do not measure how much implementation remains.
+
+Next, use [Url](../../std/url.rain) to check borrowed slices inside `UrlView[r]`. Preserve the source region of every component and of the slice returned by `query_get[r, s]`. Check valid subranges alongside rejected bounds from the wrong owner and views that outlive their input. Verify binary percent-encoding round trips and unchanged output on malformed escapes and allocation failures.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -161,4 +169,4 @@ Move the necessary callback, map_err, effect and isolate semantics into Phase 2 
 
 ## Verification scope
 
-The Linux run of `python3 -B tests/run_all.py --tier fast` passed, including the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The three-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `3870cd55c3fb453f`. The 5,000-seed RESP check was run separately. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux run of `python3 -B tests/run_all.py --tier fast` passed, including the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The three-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `a4e9ded06cdf7a1e`. The 5,000-seed RESP check was run separately. The full tier, macOS run and fresh blind trial remain outstanding.

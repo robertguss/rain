@@ -2540,6 +2540,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         from stage1_cli import check_cli
         from stage1_codecs import check_codecs
         from stage1_fmt import check_fmt
+        from stage1_log import check_log
         from stage1_modules import check_modules
         from stage1_path import check_path
         compare_arithmetic(td, s1_bin, s2_bin)
@@ -2548,6 +2549,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         check_codecs(td, cache_dir, cc, (s1_bin, s2_bin))
         check_path(td, cache_dir, cc, (s1_bin, s2_bin))
         check_cli(td, cache_dir, cc, (s1_bin, s2_bin))
+        check_log(td, cache_dir, cc, (s1_bin, s2_bin))
         library_frontend((s1_bin, s2_bin))
 
         ll2_c = td / "ll2.c"

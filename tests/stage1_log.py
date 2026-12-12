@@ -1,0 +1,317 @@
+import itertools
+import json
+import os
+import runpy
+import subprocess
+
+from pr9_contracts import CLI, ROOT
+from stage1_codecs import UTF8, check_error
+from stage1_fmt import compare_execution, compile_sanitized
+
+
+LOG = ROOT / "std/log.rain"
+CLIENT = ROOT / "tests/v09/log_client.rain"
+DEPS = ("--dep", LOG, "--dep", UTF8)
+HOOK = """
+static int writes, fail_write;
+static int64_t record_write(const Rain_Bytes *text) {
+    ++writes;
+    if (fail_write) return fail_write == 1 ? -1 : 1;
+    return rain_stdio_write(text);
+}
+"""
+DRIVER = r"""
+int main(int argc, char **argv) {
+    assert(argc == 3);
+    char data[8192];
+    size_t n = fread(data, 1, sizeof(data), stdin);
+    size_t split = (size_t)atoi(argv[1]);
+    assert(split <= n && n < sizeof(data));
+    Rain_Bytes level = rain_bytes_lit(data, (uint32_t)split);
+    Rain_Bytes msg = rain_bytes_lit(data + split, (uint32_t)(n - split));
+    int mode = atoi(argv[2]);
+    if (!mode) {
+        RainRes_ByteBuf_Int dest = rain_buf_new(1);
+        assert(dest.is_ok && rain_buf_push_byte(&dest.ok, '!').is_ok);
+        RainRes_Unit_LogError r = rain_fn_write_event(&level, &msg, INT64_MIN, INT64_MAX, &dest.ok);
+        if (!r.is_ok) {
+            assert(dest.ok.len == 1 && dest.ok.data[0] == '!');
+            assert(r.err.tag == 0 || r.err.tag == 2);
+            printf("error %d\n", (int)r.err.tag);
+        }
+        fwrite(dest.ok.data, 1, dest.ok.len, stdout);
+        rain_buf_free(dest.ok);
+    } else {
+        g_rain_caps.clock_h = RAIN_CAP_MOCK;
+        g_rain_mock_clock_ms = 4321;
+        g_rain_caps.stdio_h = RAIN_CAP_OS;
+        fail_write = mode - 1;
+        RainRes_Int_LogError r = rain_fn_emit_stdio(&level, &msg, INT64_MIN, INT64_MAX);
+        if (r.is_ok) {
+            assert(writes == 1 && !fail_write);
+            printf("sent %lld\n", (long long)r.ok);
+        } else {
+            assert(writes == (r.err.tag == 1));
+            if (writes) assert(fail_write && rain_fn_log_err_code(r.err) == 1);
+            printf("error %d\n", (int)r.err.tag);
+        }
+    }
+    rain_drop_Bytes(&level);
+    rain_drop_Bytes(&msg);
+    return 0;
+}
+"""
+
+
+def quoted(data):
+    parts = (f"\\u{ord(c):04x}" if ord(c) < 32 else json.dumps(c, ensure_ascii=False)[1:-1]
+             for c in data.decode("utf-8"))
+    return '"' + "".join(parts) + '"'
+
+
+def expected(level, msg, mode):
+    try:
+        event = ('{"level":' + quoted(level) + ',"msg":' + quoted(msg) +
+                 ',"req_id":-9223372036854775808,"latency_ms":9223372036854775807')
+    except UnicodeDecodeError:
+        return b"error 0\n" + (b"" if mode else b"!")
+    if not mode:
+        return b"!" + event.encode() + b"}\n"
+    if mode > 1:
+        return b"error 1\n"
+    line = event.encode() + b',"timestamp_ms":1700000004321}'
+    return line + f"\nsent {len(line)}\n".encode()
+
+
+def exercise(binary):
+    env = dict(os.environ, RAIN_SIM_FAULTS="oom", RAIN_CHECK_LEAKS="1", UBSAN_OPTIONS="halt_on_error=1")
+
+    def invoke(level, msg, mode, mask=0):
+        result = subprocess.run([binary, str(len(level)), str(mode)], input=level + msg,
+                                capture_output=True, timeout=10, env=dict(env, RAIN_SIM_FAULT_MASK=hex(mask)))
+        assert result.returncode == 0, (level, msg, mode, mask, result)
+        trace = json.loads(result.stderr.split(b"RAIN_SIM_TRACE:")[1])
+        assert trace["faults"] == int(bool(mask)) and int(trace["mask"], 16) == mask, trace
+        want = expected(level, msg, mode)
+        if mask:
+            want = b"error 2\n" + (b"" if mode else b"!")
+        assert result.stdout == want, (mode, mask, result.stdout, want)
+        return trace["events"]
+
+    messages = [b"", bytes(range(128)), b'"\\\n', "é雪🌧".encode(), b"\\n\\u0000",
+                b"\x80", b"\xc0\x80", b"\xe2\x82", b"\xed\xa0\x80", b"\xf4\x90\x80\x80"]
+    messages += [b"x" * n for n in (22, 23, 24, 127, 128, 129, 1023, 1024, 1025, 4096)]
+    failures = 0
+    for mode in (0, 1):
+        for data in messages:
+            invoke(b"info", data, mode)
+            invoke(data, b"event", mode)
+        args = (b"trace", b"\x01" * 200, mode)
+        count = invoke(*args)
+        first = 0 if mode else 1
+        assert first + 2 < count < 64, count
+        for bit in range(first, count):
+            invoke(*args, 1 << bit)
+            failures += 1
+    for mode in (2, 3):
+        invoke(b"info", b"event", mode)
+    return failures
+
+
+def check_records(td, cache, compiler, driver, generated):
+    rainc = driver["ensure_rainc"](cache)
+    iface, _ = driver["ensure_iface"](rainc, td, UTF8, [], set())
+    reference = td / "reference.c"
+    utf8 = td / "utf8_lib.c"
+    subprocess.run([rainc, "emit-c", "--mode", "lib", UTF8, "-o", utf8], check=True, timeout=30)
+    subprocess.run([rainc, "emit-c", "--mode", "test", "-I", iface, LOG, "-o", reference],
+                   check=True, timeout=30)
+    includes, archive = driver["runtime_compile_args"](cache, sanitize=True, sim=True)
+    failures = []
+    for code, prefix, extra in [(reference.read_text(), "rain_Log_", [utf8]),
+                                (generated.decode(), "rain_fn_", [])]:
+        header = '#include "rain_rt.h"'
+        assert code.count(header) == code.count("int main(void)") == 1
+        source = td / "log_driver.c"
+        binary = source.with_suffix("")
+        code = code.replace("int main(void)", "int inline_suite(void)")
+        code = code.replace("rain_stdio_write(", "record_write(").replace(header, header + HOOK)
+        source.write_text(code + DRIVER.replace("rain_fn_", prefix))
+        compile_sanitized(compiler, ([*includes, "-DRAIN_SIM_MODE", *extra], archive), source, binary)
+        failures.append(exercise(binary))
+    assert failures[0] == failures[1], failures
+    print("PASS Log records, invalid UTF-8, short and failed writes and", failures[0], "allocation failures")
+
+
+SCRIPT = """module LogScript
+import std.Log
+
+fn emit() -> Result(Int, LogError) with Clock, Stdio {
+    return Log.emit_stdio("info", "rain", 7, 0)
+}
+
+fn main() -> Int {
+    handle Clock with MockClock {
+        handle Clock with OsClock {
+            if clock_wall_ms() <= 0 {
+                return 3
+            }
+        }
+        handle Stdio with OsStdio {
+            handle Stdio with MockStdio {
+                let sent = unwrap_or(emit(), -1)
+                if sent <= 0 or sent != stdio_mock_len() {
+                    return 1
+                }
+            }
+            if unwrap_or(emit(), -1) <= 0 {
+                return 2
+            }
+        }
+    }
+    return 0
+}
+"""
+
+
+def check_standalone(td, compiler, stages):
+    script = td / "log_main.rain"
+    script.write_text(SCRIPT)
+    reference = td / "log_main_ref"
+    subprocess.run([*CLI, "build", "--sanitize", script, "-o", reference], cwd=ROOT,
+                   check=True, timeout=60)
+    outputs = []
+    for stage in stages:
+        c = script.with_suffix(".c")
+        subprocess.run([stage, "emit", *DEPS, script, c], check=True, timeout=30)
+        outputs.append(c.read_bytes())
+    assert outputs[0] == outputs[1]
+    binary = script.with_suffix("")
+    subprocess.run([compiler, "-std=c17", "-O1", "-fsanitize=address,undefined", c, "-o", binary],
+                   check=True, timeout=60)
+    for program in (reference, binary):
+        result = subprocess.run([program], capture_output=True, timeout=10, check=True)
+        assert result.stdout == (b'{"level":"info","msg":"rain","req_id":7,"latency_ms":0,'
+                                 b'"timestamp_ms":1700000001000}\n'), result
+    print("PASS standalone Log restores MockClock and OsStdio after nested handlers")
+
+
+def check_layouts(td, stages, compiler, runtime):
+    def arguments(xs):
+        return "(" + ", ".join(xs) + ")" if xs else ""
+
+    variants = []
+    arms = []
+    cases = []
+    for width in range(5):
+        for types in itertools.product(("Int", "Bool"), repeat=width):
+            name = f"V{len(variants)}"
+            fields = [f"x{i}" for i in range(width)]
+            values = ["true" if ty == "Bool" else str(i + 7) for i, ty in enumerate(types)]
+            alternative = values.copy()
+            if width:
+                alternative[-1] = "false" if types[-1] == "Bool" else "-3"
+            variants.append(name + arguments(types))
+            checks = [x if ty == "Bool" else f"{x} == {v}" for ty, x, v in zip(types, fields, values)]
+            arms.append(f"        Shape.{name}{arguments(fields)} => {{ return {' and '.join(checks) or 'true'} }}")
+            v = f"Shape.{name}{arguments(values)}"
+            if width == 1:
+                v = v[:-1] + ",)"
+            cases.append(f"    expect(valid({v}))")
+            cases.append(f"    expect(Eq.eq(read {v}, read {v}))")
+            if width:
+                alt = f"Shape.{name}{arguments(alternative)}"
+                cases.append(f"    expect(not Eq.eq(read {v}, read {alt}))")
+                cases.append(f"    expect(not valid({alt}))")
+    source = ("module ScalarShapes\n\nderive(Eq)\nenum Shape {\n    " + ",\n    ".join(variants) +
+              "\n}\n\nfn valid(s: Shape) -> Bool {\n    match s {\n" + "\n".join(arms) +
+              '\n    }\n}\n\ntest "all scalar payload shapes" {\n' + "\n".join(cases) + "\n}\n")
+    path = td / "scalar_shapes.rain"
+    path.write_text(source)
+    compare_execution(td, stages, compiler, runtime, path, (), [0])
+    print("PASS construction, matching and equality for", len(variants), "scalar payload layouts")
+
+
+def check_rejections(td, stages):
+    cases = [
+        ("_ = E.B", "R309"),
+        ("_ = E.B()", "R309"),
+        ("_ = E.B(true)", "R303"),
+        ("_ = E.B(1, 2)", "R309"),
+        ("_ = E.A(1)", "R309"),
+        ("_ = E.C", "R305"),
+        ("_ = E {}", "R307"),
+        ("_ = Missing.Foo(5)", "R307"),
+        ("_ = E.B(\n        true)", "R303"),
+        ("_ = E.B(false, 2)", "R309"),
+        ("_ = E.B(1, 2, 3, 4, 5)", "R003"),
+        ("_ = Multi.Pair(1, 2)", "R303"),
+        ("_ = Multi.Pair(1)", "R309"),
+        ("match e { E.A() => {} E.B(n) => {} }", "R002"),
+        ("match e { E.A => {} E.B() => {} }", "R002"),
+        ("match e { E.A => {} E.B(n,) => {} }", "R002"),
+        ("match e { E.A => {} E.B(a, b, c, d, f) => {} }", "R003"),
+        ("match m { Multi.Pair(_, b) => { b = true } }", "R302"),
+        ("match m { Multi.Pair(_, b) => { _ = b +% 1 } }", "R303"),
+        ("match e { E.B => {} E.A => {} }", "R309"),
+        ("match e { E.A(x) => {} E.B(y) => {} }", "R309"),
+        ("match e { E.B(x, y) => {} E.A => {} }", "R309"),
+        ("match e { E.B(z) => {} E.A => {} } _ = z", "R301"),
+        ("match e { E.B(z) => {} }", "R312"),
+        ("match e { E.B(z) => {} E.B(c) => {} E.A => {} }", "R312"),
+        ("match e { E.B(z) => {} E.A => { _ = z } }", "R301"),
+        ("match e { E.B(z) => { if z {} } E.A => {} }", "R304"),
+        ("_ = clock_wall_ms()", "R501"),
+        ("_ = stdio_mock_len()", "R501"),
+        ("_ = stdio_write(read s)", "R501"),
+        ("_ = now()", "R501"),
+        ("handle Stdio with MockStdio { _ = now() }", "R501"),
+        ("handle Clock with MockClock { _ = now() }\n    _ = now()", "R501"),
+        ("handle Clock with MockClock { _ = clock_wall_ms(1) }", "R309"),
+        ("handle Stdio with MockStdio { _ = stdio_mock_len(1) }", "R309"),
+        ("handle Stdio with MockStdio { _ = stdio_write(1) }", "R303"),
+        ("handle Stdio with MockStdio { _ = stdio_write() }", "R309"),
+        ("handle Stdio with MockStdio { _ = stdio_write(inout s) }", "R310"),
+        ("handle Stdio with MockStdio { _ = stdio_write(take s) }", "R310"),
+        ("handle Clock with MockEnv {}", "R501"),
+        ("handle Stdio with MockClock {}", "R501"),
+    ]
+    bad = td / "bad_log.rain"
+    for body, code in cases:
+        bad.write_text("module BadLog\nderive(Eq) enum E { A, B(Int) }\n"
+                       "fn now() -> Int with Clock { return clock_wall_ms() }\n"
+                       "enum Multi { Pair(Int, Bool) }\n"
+                       "fn f(e: E, m: Multi, s: read Bytes) -> Int {\n    " + body + "\n    return 0\n}\n")
+        check_error(stages, bad, code)
+    declarations = [("A()", "R002"), ("A(Int,)", "R002"), ("A(Int, Int, Int, Int, Bool)", "R003")]
+    for variant, code in declarations:
+        bad.write_text(f"module BadLog\nenum Many {{ {variant} }}\n")
+        check_error(stages, bad, code)
+    shadowed = [
+        ("clock_wall_ms()", "clock_wall_ms()"),
+        ("stdio_mock_len()", "stdio_mock_len()"),
+        ("stdio_write(x: take Bytes)", "stdio_write(take s)"),
+    ]
+    for signature, call in shadowed:
+        bad.write_text(f"module BadLog\nfn {signature} -> Int {{ return 0 }}\n"
+                       f"fn check_it(s: take Bytes) -> Int {{\n    return {call}\n}}\n")
+        check_error(stages, bad, "R501")
+    total = len(cases) + len(declarations) + len(shadowed)
+    print("PASS Stage-0/1/2 agree on", total, "Log diagnostic codes and lines")
+
+
+def check_log(td, cache, compiler, stages):
+    driver = runpy.run_path(str(ROOT / "tools/rain.py"))
+    runtime = driver["runtime_compile_args"](cache, sanitize=True)
+    generated = compare_execution(td, stages, compiler, runtime, LOG, ("--dep", UTF8), [0, 0])
+    check_records(td, cache, compiler, driver, generated)
+    compare_execution(td, stages, compiler, runtime, CLIENT, DEPS, [0, 0, 0])
+    broken = td / "broken_log.rain"
+    source = CLIENT.read_text()
+    marker = "expect_eq(unpack(x), low)"
+    line = source.split(marker)[0].count("\n") + 1
+    broken.write_text(source.replace(marker, "expect_eq(unpack(x), high)"))
+    compare_execution(td, stages, compiler, runtime, broken, DEPS, [line, 0, 0])
+    check_standalone(td, compiler, stages)
+    check_layouts(td, stages, compiler, runtime)
+    check_rejections(td, stages)
