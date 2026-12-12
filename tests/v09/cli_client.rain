@@ -1,0 +1,94 @@
+module CliClient
+
+import std.Cli
+
+fn first_or_zero(text: read Bytes) -> Int {
+    let n = bytes_len(read text)
+    if n < 1 {
+        return 0
+    }
+    return text[0]
+}
+
+fn checked_sum(text: read Bytes) -> Int {
+    var total = 0
+    for i, byte in read text {
+        total +%= text[i] +% byte
+    }
+    return total
+}
+
+fn starts_with_a(text: read Bytes) -> Bool {
+    return bytes_len(read text) != 0 and text[0] == 97
+}
+
+fn empty_or_dash(text: read Bytes) -> Bool {
+    return bytes_len(read text) == 0 or text[0] == 45
+}
+
+test "borrow arguments and use checked byte indexes" {
+    with var args = try list_new(Bytes, 1) {
+        _ = try list_push(inout args, "--key")
+        _ = try list_push(inout args, "abcdefghijklmnopqrstuvwxyz")
+        _ = try list_push(inout args, "")
+        _ = try list_push(inout args, "--")
+        _ = try list_push(inout args, "--flag")
+        var count = 0
+        for i, arg in read args {
+            if i == 1 {
+                expect(starts_with_a(read arg))
+                expect(not empty_or_dash(read arg))
+                expect_eq(first_or_zero(read arg), 97)
+                expect_eq(checked_sum(read arg), 5694)
+            }
+            if i == 2 {
+                expect(not starts_with_a(read arg))
+                expect(empty_or_dash(read arg))
+                expect_eq(first_or_zero(read arg), 0)
+            }
+            count +%= 1
+        }
+        expect_eq(count, 5)
+        expect(not Cli.has_flag(read args, "--flag"))
+        let option = try map_err(Cli.get_option(read args, "--key"), |e| {
+            return 17
+        })
+        expect(bytes_eq(read option, "abcdefghijklmnopqrstuvwxyz"))
+        expect_eq(Cli.positional_count(read args), 3)
+    } close list_free(take args)
+}
+
+test "a mapper returns to its caller on both branches" {
+    let fallback = 42
+    let missing = map_err(div_checked(5, 0), |code| {
+        if code != 0 {
+            return fallback
+        }
+        return 43
+    })
+    expect_eq(unwrap_err_or(missing, 0), 42)
+    let success = map_err(add_checked(3, 4), |code: Int| {
+        return code +% 1
+    })
+    expect_eq(unwrap_or(success, 0), 7)
+    with var b = try map_err(buf_new(4), |e| {
+        return e
+    }) {
+        try buf_push_byte(inout b, 65)
+        expect_eq(buf_len(read b), 1)
+    } close buf_free(take b)
+}
+
+fn collect_count() -> Result(Int, Int) {
+    handle Env with OsEnv {
+        with args = try map_err(Cli.collect_args(), |e| {
+            return 11
+        }) {
+            return ok(list_len(read args))
+        } close list_free(take args)
+    }
+}
+
+test "collect in an Env handler" {
+    expect(try collect_count() >= 0)
+}

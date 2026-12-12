@@ -34,6 +34,8 @@ pub value struct State {
     cur_effs: Int,
     scope_depth: Int,
     loop_mark: Int,
+    mapper_id: Int,
+    capture_start: Int,
     var_start: Int,
     err_code: Int,
     err_line: Int,

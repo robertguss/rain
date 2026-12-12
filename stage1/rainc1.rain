@@ -223,6 +223,10 @@ fn emit_cleanups_except(src: read ByteBuf, syms: read List(Rec), var_start: Int,
             } else if r.c == 5 {
                 let drop = "rain_drop_Bytes(&"
                 _ = try emit_str(inout out, read drop)
+            } else if r.c == 6 {
+                let restore = "g_rain_caps = (_pc_"
+                _ = try emit_str(inout out, read restore)
+                _ = try buf_append_int(inout out, r.d)
             } else if r.c == 1 {
                 let bf = "rain_buf_free("
                 _ = try emit_str(inout out, read bf)
@@ -237,7 +241,7 @@ fn emit_cleanups_except(src: read ByteBuf, syms: read List(Rec), var_start: Int,
                 let lp = "("
                 _ = try emit_str(inout out, read lp)
             }
-            if r.c != 3 and r.c != 4 {
+            if r.c != 3 and r.c != 4 and r.c != 6 {
                 _ = try emit_src(read src, r.s0, r.l0, inout out)
             }
             let cl = ");\n"
@@ -421,13 +425,39 @@ fn constraint(op: Int, y: Bounds) -> Bounds {
 }
 
 fn comparison_guard(syms: inout List(Rec), op: Int, lhs: Val, rhs: Val) -> Result(Guard, Int) {
-    if lhs.is_var != 1 or lhs.ty != 1 or rhs.ty != 1 or op < 63 {
+    if lhs.ty != 1 or rhs.ty != 1 {
         return ok(no_guard())
     }
-    let yes = constraint(op, rhs.bounds)
-    let no = constraint(129 -% op, rhs.bounds)
-    let y = try list_push(inout syms, Rec { tag: 12, unit_id: -1, exported: false, s0: 0, l0: 0, a: lhs.vidx, b: -1, c: 0, d: 0, bounds: yes })
-    let n = try list_push(inout syms, Rec { tag: 12, unit_id: -1, exported: false, s0: 0, l0: 0, a: lhs.vidx, b: -1, c: 0, d: 0, bounds: no })
+    var target = lhs.vidx
+    var yes = constraint(op, rhs.bounds)
+    var no = constraint(129 -% op, rhs.bounds)
+    if op == 61 or op == 62 {
+        if lhs.bounds.lo < 0 or rhs.bounds.lo != 0 or rhs.bounds.hi != 0 {
+            return ok(no_guard())
+        }
+        let zero = Resolve.exact_int(0)
+        let positive = Bounds { lo: 1, hi: 9223372036854775807, owner: -1, strict: false }
+        yes = zero
+        no = positive
+        if op == 62 {
+            yes = positive
+            no = zero
+        }
+    }
+    if lhs.is_var != 1 {
+        if lhs.bounds.owner < 0 or lhs.bounds.strict {
+            return ok(no_guard())
+        }
+        target = lhs.bounds.owner
+        let owner = try list_get(read syms, target)
+        if owner.a != 3 {
+            return ok(no_guard())
+        }
+        yes.owner = -1
+        no.owner = -1
+    }
+    let y = try list_push(inout syms, Rec { tag: 12, unit_id: -1, exported: false, s0: 0, l0: 0, a: target, b: -1, c: 0, d: 0, bounds: yes })
+    let n = try list_push(inout syms, Rec { tag: 12, unit_id: -1, exported: false, s0: 0, l0: 0, a: target, b: -1, c: 0, d: 0, bounds: no })
     return ok(Guard { yes: y, no: n })
 }
 
@@ -467,6 +497,15 @@ fn refine_int(syms: inout List(Rec), guard: Guard, positive: Bool) -> Result(Uni
         if x.lo <= x.hi {
             local.bounds = x
             _ = try list_set(inout syms, fact.a, local)
+            if local.a == 1 and x.owner >= 0 and x.lo > 0 {
+                var owner = try list_get(read syms, x.owner)
+                if owner.a == 3 and owner.b < 2 {
+                    var extent = owner.bounds
+                    extent.lo = larger(extent.lo, x.lo)
+                    owner.bounds = extent
+                    _ = try list_set(inout syms, x.owner, owner)
+                }
+            }
         }
         i = fact.b
     }
@@ -488,6 +527,37 @@ fn forget_mutable(syms: inout List(Rec), start: Int) -> Result(Unit, Int) {
 
 fn parse_expr(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int) -> Result(Val, Int) {
     return parse_logic(read src, read toks, inout syms, inout st, inout out, allow_slit, 33)
+}
+
+fn conditional_rhs(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int, op: Int, guard: Guard) -> Result(Val, Int) {
+    if (op == 32 and guard.yes < 0) or (op == 33 and guard.no < 0) {
+        return parse_logic(read src, read toks, inout syms, inout st, inout out, allow_slit, op -% 1)
+    }
+    let limit = list_len(read syms)
+    var saved = try list_new(Bounds, larger(1, limit -% st.var_start))
+    defer list_free(take saved)
+    var i = st.var_start
+    while i < limit {
+        let r = try list_get(read syms, i)
+        _ = try list_push(inout saved, r.bounds)
+        i = i + 1
+    }
+    let writes = st.writes
+    _ = try refine_int(inout syms, guard, op == 32)
+    let rhs = try parse_logic(read src, read toks, inout syms, inout st, inout out, allow_slit, op -% 1)
+    i = st.var_start
+    while i < limit {
+        var r = try list_get(read syms, i)
+        if r.tag == 7 {
+            r.bounds = try list_get(read saved, i -% st.var_start)
+            if st.writes != writes and r.b >= 2 and r.a == 1 {
+                r.bounds = Resolve.all_ints()
+            }
+            _ = try list_set(inout syms, i, r)
+        }
+        i = i + 1
+    }
+    return ok(rhs)
 }
 
 fn parse_logic(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, allow_slit: Int, op: Int) -> Result(Val, Int) {
@@ -514,7 +584,7 @@ fn parse_logic(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
         _ = try emit_str(inout out, read begin)
         let writes = st.writes
         let mark = list_len(read syms)
-        let rhs = try parse_logic(read src, read toks, inout syms, inout st, inout out, allow_slit, op - 1)
+        let rhs = try conditional_rhs(read src, read toks, inout syms, inout st, inout out, allow_slit, op, lhs.guard)
         if lhs.ty != 2 or rhs.ty != 2 {
             Resolve.set_err(inout st, 303, ot.line)
         }
@@ -827,32 +897,171 @@ fn parse_unary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
     return parse_postfix(read src, read toks, inout syms, inout st, inout out, allow_slit)
 }
 
-fn parse_map_err(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, line: Int) -> Result(Val, Int) {
-    let input = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
-    _ = Resolve.eat_tok(read toks, inout st, 54)
+fn mapper_scalar(syms: read List(Rec), ty: Int) -> Result(Bool, Int) {
+    if ty == 1 or ty == 2 {
+        return ok(true)
+    }
+    var i = 0
+    while i < list_len(read syms) {
+        let r = try list_get(read syms, i)
+        if r.tag == 1 and r.b == ty {
+            return ok(r.a == 2)
+        }
+        i = i + 1
+    }
+    return ok(false)
+}
+
+fn inline_mapper(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, body: inout ByteBuf, input: Val, original: Int) -> Result(Val, Int) {
+    let open = Resolve.eat_tok(read toks, inout st, 88)
+    let param = Resolve.peek_tok(read toks, st.pos)
+    if param.kind != 1 and param.kind != 58 {
+        Resolve.set_err(inout st, 309, open.line)
+        return ok(input)
+    }
+    Resolve.set_pos(inout st, st.pos +% 1)
+    if Resolve.peek_tok(read toks, st.pos).kind == 55 {
+        Resolve.set_pos(inout st, st.pos +% 1)
+        let ty = try Resolve.parse_type_ref(read src, read toks, inout syms, inout st)
+        if ty != original {
+            Resolve.set_err(inout st, 303, param.line)
+        }
+    }
+    if Resolve.peek_tok(read toks, st.pos).kind == 54 {
+        Resolve.set_err(inout st, 309, open.line)
+        return ok(input)
+    }
+    _ = Resolve.eat_tok(read toks, inout st, 88)
+    if not try mapper_scalar(read syms, original) {
+        Resolve.set_err(inout st, 303, open.line)
+    }
+    let outer = st
+    let id = next_tmp(inout st)
+    st.var_start = list_len(read syms)
+    st.loop_mark = 0
+    st.mapper_id = id
+    if outer.mapper_id == 0 {
+        st.capture_start = outer.var_start
+    }
+    st.in_test = false
+    st.cur_ret = -1
+    if param.kind == 1 {
+        let assign = " = _t"
+        let use = ".err;\n    (void)"
+        let end = ";\n"
+        _ = try emit_c_type(read src, read syms, original, inout body)
+        _ = try buf_push_byte(inout body, 32)
+        _ = try emit_src(read src, param.start, param.len, inout body)
+        _ = try emit_str(inout body, read assign)
+        _ = try buf_append_int(inout body, input.tmp)
+        _ = try emit_str(inout body, read use)
+        _ = try emit_src(read src, param.start, param.len, inout body)
+        _ = try emit_str(inout body, read end)
+        _ = try list_push(inout syms, Rec { tag: 7, unit_id: -1, exported: false, s0: param.start, l0: param.len, a: original, b: 0, c: st.scope_depth +% 1, d: 0, bounds: Resolve.all_ints() })
+    }
+    let returns = try parse_block(read src, read toks, inout syms, inout st, inout body)
+    if not returns or st.cur_ret < 0 {
+        Resolve.set_err(inout st, 311, open.line)
+    }
+    let result = temporary(st.cur_ret, id, Resolve.all_ints())
+    let label = "_mapped_"
+    let end = ": ;\n"
+    _ = try emit_str(inout body, read label)
+    _ = try buf_append_int(inout body, id)
+    _ = try emit_str(inout body, read end)
+    st.var_start = outer.var_start
+    st.loop_mark = outer.loop_mark
+    st.mapper_id = outer.mapper_id
+    st.capture_start = outer.capture_start
+    st.in_test = outer.in_test
+    st.cur_ret = outer.cur_ret
+    return ok(result)
+}
+
+fn mapper_return(src: read ByteBuf, syms: read List(Rec), st: inout State, out: inout ByteBuf, rv: Val, line: Int) -> Result(Bool, Int) {
+    if st.cur_ret < 0 {
+        st.cur_ret = rv.ty
+    }
+    if rv.ty != st.cur_ret or not try mapper_scalar(read syms, rv.ty) {
+        Resolve.set_err(inout st, 303, line)
+    }
+    _ = try check_unconsumed(read syms, st.var_start, 0, inout st, line)
+    let dest = "    _t"
+    let assign = " = _t"
+    let jump = "    goto _mapped_"
+    let end = ";\n"
+    _ = try emit_str(inout out, read dest)
+    _ = try buf_append_int(inout out, st.mapper_id)
+    _ = try emit_str(inout out, read assign)
+    _ = try buf_append_int(inout out, rv.tmp)
+    _ = try emit_str(inout out, read end)
+    _ = try emit_with_cleanups(read src, read syms, st.var_start, inout out)
+    _ = try emit_str(inout out, read jump)
+    _ = try buf_append_int(inout out, st.mapper_id)
+    _ = try emit_str(inout out, read end)
+    return ok(true)
+}
+
+fn named_mapper(src: read ByteBuf, toks: read List(Tok), syms: read List(Rec), st: inout State, body: inout ByteBuf, input: Val, original: Int) -> Result(Val, Int) {
     let callback = Resolve.eat_tok(read toks, inout st, 1)
-    _ = Resolve.eat_tok(read toks, inout st, 53)
     let index = try Resolve.find_fn_rec(read src, read syms, callback.start, callback.len, st.unit_id)
     if index < 0 {
         Resolve.set_err(inout st, 301, callback.line)
         return ok(input)
     }
     let fr = try list_get(read syms, index)
-    if input.ty < 300 or fr.d != 1 {
-        Resolve.set_err(inout st, 303, line)
+    if fr.d != 1 {
+        Resolve.set_err(inout st, 303, callback.line)
         return ok(input)
     }
     let param = try Resolve.find_param_rec(read syms, fr.c, 0)
-    let original = try Resolve.get_res_err(read syms, input.ty)
     if param.b != 0 or param.c != original {
         Resolve.set_err(inout st, 303, callback.line)
     }
     if fr.b != 0 {
         Resolve.set_err(inout st, 501, callback.line)
     }
+    let id = next_tmp(inout st)
+    let tmp = " _t"
+    let eq = " = "
+    let arg = "(_t"
+    let end = ".err);\n"
+    _ = try emit_c_type(read src, read syms, fr.a, inout body)
+    _ = try emit_str(inout body, read tmp)
+    _ = try buf_append_int(inout body, id)
+    _ = try emit_str(inout body, read eq)
+    _ = try emit_fn_name(read src, read syms, callback.start, callback.len, st.unit_id, inout body)
+    _ = try emit_str(inout body, read arg)
+    _ = try buf_append_int(inout body, input.tmp)
+    _ = try emit_str(inout body, read end)
+    return ok(temporary(fr.a, id, Resolve.all_ints()))
+}
+
+fn parse_map_err(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, line: Int) -> Result(Val, Int) {
+    let input = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+    _ = Resolve.eat_tok(read toks, inout st, 54)
+    if input.ty < 300 {
+        Resolve.set_err(inout st, 303, line)
+        return ok(input)
+    }
+    let original = try Resolve.get_res_err(read syms, input.ty)
     let payload = try Resolve.get_res_ok(read syms, input.ty)
     _ = try mark_arg_taken(inout syms, input, inout st, line)
-    let ty = try Resolve.intern_res_ty(inout syms, inout st, payload, fr.a)
+    var body = try buf_new(16384)
+    defer buf_free(take body)
+    let mark = list_len(read syms)
+    var mapped = input
+    let is_inline = Resolve.peek_tok(read toks, st.pos).kind == 88
+    if is_inline {
+        mapped = try inline_mapper(read src, read toks, inout syms, inout st, inout body, input, original)
+    } else {
+        mapped = try named_mapper(read src, read toks, read syms, inout st, inout body, input, original)
+    }
+    _ = Resolve.eat_tok(read toks, inout st, 53)
+    if st.err_code != 0 {
+        return ok(input)
+    }
+    let ty = try Resolve.intern_res_ty(inout syms, inout st, payload, mapped.ty)
     let id = next_tmp(inout st)
     let indent = "    "
     let temp = " _t"
@@ -860,10 +1069,11 @@ fn parse_map_err(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
     let success = ".is_ok) {\n        _t"
     let copy = ".is_ok = true;\n        _t"
     let ok_field = ".ok = _t"
-    let failure = ".ok;\n    } else {\n        _t"
-    let map = ".err = "
-    let arg = "(_t"
-    let end = ".err);\n    }\n"
+    let failure = ".ok;\n    } else {\n        "
+    let dest = "        _t"
+    let map = ".err = _t"
+    let end = ";\n"
+    let close_block = "    }\n"
     _ = try emit_str(inout out, read indent)
     _ = try emit_c_type(read src, read syms, ty, inout out)
     _ = try emit_str(inout out, read temp)
@@ -877,12 +1087,21 @@ fn parse_map_err(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
     _ = try emit_str(inout out, read ok_field)
     _ = try buf_append_int(inout out, input.tmp)
     _ = try emit_str(inout out, read failure)
+    if is_inline {
+        _ = try emit_c_type(read src, read syms, mapped.ty, inout out)
+        _ = try emit_str(inout out, read temp)
+        _ = try buf_append_int(inout out, mapped.tmp)
+        _ = try emit_str(inout out, read end)
+    }
+    _ = try buf_append_slice(inout out, try buf_slice(read body, 0, buf_len(read body)))
+    _ = try emit_str(inout out, read dest)
     _ = try buf_append_int(inout out, id)
     _ = try emit_str(inout out, read map)
-    _ = try emit_fn_name(read src, read syms, callback.start, callback.len, st.unit_id, inout out)
-    _ = try emit_str(inout out, read arg)
-    _ = try buf_append_int(inout out, input.tmp)
+    _ = try buf_append_int(inout out, mapped.tmp)
     _ = try emit_str(inout out, read end)
+    _ = try emit_with_cleanups(read src, read syms, mark, inout out)
+    _ = try deactivate_defers(inout syms, mark)
+    _ = try emit_str(inout out, read close_block)
     return ok(forward_temp(ty, id, input))
 }
 
@@ -953,6 +1172,14 @@ fn emit_builtin_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(R
                     Resolve.set_pos(inout st, st.pos +% 1)
                 }
                 let av = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+                if am == 2 and av.vidx >= 0 {
+                    let arg = try list_get(read syms, av.vidx)
+                    if av.vidx < st.var_start {
+                        Resolve.set_err(inout st, 302, ct.line)
+                    } else if arg.b >= 2 {
+                        _ = try check_iterator(read syms, inout st, av.vidx, ct.line)
+                    }
+                }
                 _ = try list_push(inout args, av)
                 _ = try list_push(inout modes, am)
                 if Resolve.peek_tok(read toks, st.pos).kind == 54 {
@@ -971,13 +1198,10 @@ fn mark_arg_taken(syms: inout List(Rec), av: Val, st: inout State, line: Int) ->
         let r = try list_get(read syms, av.vidx)
         if r.tag == 7 and r.d == 3 {
             Resolve.set_err(inout st, 205, line)
-        } else if r.tag == 7 and r.a == 3 and (r.b == 1 or r.b == 3) {
+        } else if r.tag == 7 and (r.b == 1 or r.b == 3) and (r.a == 3 or try Resolve.is_linear_ty(read syms, r.a)) {
             Resolve.set_err(inout st, 106, line)
         } else if r.tag == 7 and (r.d == 1 or r.a == 3) {
-            if av.vidx < st.loop_mark {
-                Resolve.set_err(inout st, 208, line)
-                return ok(())
-            }
+            _ = try check_iterator(read syms, inout st, av.vidx, line)
             _ = try list_set(inout syms, av.vidx, Rec { tag: 7, unit_id: -1, exported: false, s0: r.s0, l0: r.l0, a: r.a, b: r.b, c: r.c, d: 2, bounds: Resolve.all_ints() })
         }
     }
@@ -1432,11 +1656,22 @@ fn dispatch_std_builtin(src: read ByteBuf, syms: inout List(Rec), st: inout Stat
         ptr0 = 1
         ptr1 = 1
     } else if try Resolve.slice_is(read src, ct.start, ct.len, read b_ac) {
+        if list_len(read args) != 0 {
+            Resolve.set_err(inout st, 309, ct.line)
+        }
         if not Resolve.has_eff(st.cur_effs, 100) {
             Resolve.set_err(inout st, 501, ct.line)
         }
         rty = 1
     } else if try Resolve.slice_is(read src, ct.start, ct.len, read b_ag) {
+        if list_len(read args) != 1 {
+            Resolve.set_err(inout st, 303, ct.line)
+        } else {
+            let index = try list_get(read args, 0)
+            if index.ty != 1 {
+                Resolve.set_err(inout st, 303, ct.line)
+            }
+        }
         if not Resolve.has_eff(st.cur_effs, 100) {
             Resolve.set_err(inout st, 501, ct.line)
         }
@@ -1483,6 +1718,25 @@ fn dispatch_std_builtin(src: read ByteBuf, syms: inout List(Rec), st: inout Stat
         }
     }
     else if try Resolve.slice_is(read src, ct.start, ct.len, read b_byl) {
+        if list_len(read args) != 1 {
+            Resolve.set_err(inout st, 309, ct.line)
+            return ok(temporary(1, 0, Resolve.all_ints()))
+        }
+        if try list_get(read modes, 0) == 2 {
+            Resolve.set_err(inout st, 310, ct.line)
+        }
+        let input = try list_get(read args, 0)
+        if input.ty != 3 {
+            Resolve.set_err(inout st, 303, ct.line)
+        }
+        bounds = Bounds { lo: 0, hi: 4294967295, owner: -1, strict: false }
+        if input.vidx >= 0 {
+            let local = try list_get(read syms, input.vidx)
+            if local.b < 2 {
+                bounds.owner = input.vidx
+                bounds.lo = larger(0, local.bounds.lo)
+            }
+        }
         rty = 1
         ptr0 = 1
     }
@@ -1568,20 +1822,27 @@ fn parse_postfix(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
             let ind = "    "
             let sp = " _t"
             let cl = "];\n"
-            if iv.ty != 1 or (v.ty != 4 and v.ty != 5 and (v.ty < 200 or v.ty >= 300)) {
+            if iv.ty != 1 or (v.ty != 3 and v.ty != 4 and v.ty != 5 and (v.ty < 200 or v.ty >= 300)) {
                 Resolve.set_err(inout st, 303, bracket.line)
                 return ok(v)
             }
-            if v.ty == 4 or v.ty == 5 {
+            if v.ty == 3 or v.ty == 4 or v.ty == 5 {
                 let p0 = "    int64_t _t"
-                let p1 = " = (int64_t)_t"
+                var p1 = " = (int64_t)_t"
                 var p2 = ".data[_t"
-                if v.ty == 5 {
-                    if v.vidx < 0 or iv.bounds.lo < 0 or iv.bounds.owner != v.vidx or not iv.bounds.strict {
+                if v.ty == 3 or v.ty == 5 {
+                    let relative = iv.bounds.owner == v.vidx and iv.bounds.strict
+                    let absolute = v.ty == 3 and iv.bounds.hi < v.bounds.lo
+                    if v.vidx < 0 or iv.bounds.lo < 0 or (not relative and not absolute) {
                         Resolve.set_err(inout st, 504, bracket.line)
                         return ok(v)
                     }
-                    p2 = ".ptr[_t"
+                    if v.ty == 3 {
+                        p1 = " = (int64_t)rain_bytes_ptr(&_t"
+                        p2 = ")[_t"
+                    } else {
+                        p2 = ".ptr[_t"
+                    }
                 }
                 _ = try emit_str(inout out, read p0)
                 _ = try buf_append_int(inout out, tid)
@@ -1823,7 +2084,16 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         if Resolve.peek_tok(read toks, st.pos).kind == 52 {
             return emit_builtin_call(read src, read toks, inout syms, inout st, inout out, t)
         }
-        let lidx = try Resolve.find_local_idx(read src, read syms, st.var_start, t.start, t.len)
+        var lidx = try Resolve.find_local_idx(read src, read syms, st.var_start, t.start, t.len)
+        if lidx < 0 and st.capture_start >= 0 {
+            lidx = try Resolve.find_local_idx(read src, read syms, st.capture_start, t.start, t.len)
+            if lidx >= 0 {
+                let capture = try list_get(read syms, lidx)
+                if not try mapper_scalar(read syms, capture.a) {
+                    Resolve.set_err(inout st, 303, t.line)
+                }
+            }
+        }
         if lidx < 0 {
             Resolve.set_err(inout st, 301, t.line)
             return ok(temporary(1, 0, Resolve.all_ints()))
@@ -1853,6 +2123,12 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
             _ = try emit_str(inout out, read eq)
             _ = try emit_src(read src, t.start, t.len, inout out)
             _ = try emit_str(inout out, read sc)
+        }
+        if lidx < st.var_start {
+            var captured = lr.bounds
+            captured.owner = -1
+            captured.strict = false
+            return ok(temporary(lr.a, tid, captured))
         }
         var cleanup = -1
         if st.test_mode and lr.a == 3 and lidx +% 1 < list_len(read syms) {
@@ -1979,6 +2255,7 @@ fn parse_match(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
         _ = try emit_str(inout out, read label)
         _ = try buf_append_int(inout out, idx)
         _ = try emit_str(inout out, read body)
+        let arm_mark = list_len(read syms)
         if result {
             var payload = try Resolve.get_res_err(read syms, val.ty)
             var member = ".err;\n"
@@ -2001,17 +2278,22 @@ fn parse_match(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
                 _ = try emit_str(inout out, read assign)
                 _ = try buf_append_int(inout out, val.tmp)
                 _ = try emit_str(inout out, read member)
-                _ = try list_push(inout syms, Rec { tag: 7, unit_id: -1, exported: false, s0: binding.start, l0: binding.len, a: payload, b: 0, c: st.scope_depth +% 1, d: payload_state, bounds: Resolve.all_ints() })
+                let local = try list_push(inout syms, Rec { tag: 7, unit_id: -1, exported: false, s0: binding.start, l0: binding.len, a: payload, b: 0, c: st.scope_depth +% 1, d: payload_state, bounds: Resolve.all_ints() })
+                if idx == 1 and payload == 3 and try transfer_temp(inout syms, val) {
+                    _ = try list_push(inout syms, Rec { tag: 8, unit_id: -1, exported: false, s0: binding.start, l0: binding.len, a: 0, b: 0, c: 5, d: local, bounds: Resolve.all_ints() })
+                }
             } else if payload_state == 1 {
                 Resolve.set_err(inout st, 201, binding.line)
             }
         }
         let returns = try parse_block(read src, read toks, inout syms, inout st, inout out)
         if not returns {
+            _ = try emit_with_cleanups(read src, read syms, arm_mark, inout out)
             all_return = false
             let stop = "    break;\n"
             _ = try emit_str(inout out, read stop)
         }
+        _ = try deactivate_defers(inout syms, arm_mark)
         i = st.var_start
         while i < initial {
             let original = try list_get(read saved, i -% st.var_start)
@@ -2120,18 +2402,102 @@ fn emit_test_runner(out: inout ByteBuf, count: Int) -> Result(Unit, Int) {
     return emit_str(inout out, read end)
 }
 
+const LOOP_FRAME: Int = 15
+const LOOP_LOCAL: Int = 16
+
+fn enter_loop(syms: inout List(Rec), st: inout State, owner: Int) -> Result(Unit, Int) {
+    let mark = try list_push(inout syms, Rec { tag: LOOP_FRAME, unit_id: -1, exported: false, s0: 0, l0: 0, a: st.loop_mark, b: owner, c: 0, d: 0, bounds: Resolve.all_ints() })
+    st.loop_mark = mark
+    var i = st.var_start
+    while i < mark {
+        let r = try list_get(read syms, i)
+        if r.tag == 7 and r.c >= 0 and (r.d == 1 or r.d == 2 or r.a == 3) {
+            _ = try list_push(inout syms, Rec { tag: LOOP_LOCAL, unit_id: -1, exported: false, s0: 0, l0: 0, a: i, b: 0, c: 0, d: r.d, bounds: r.bounds })
+        }
+        i = i + 1
+    }
+    return forget_mutable(inout syms, st.var_start)
+}
+
+fn check_loop_moves(syms: inout List(Rec), st: inout State, line: Int, finish: Bool) -> Result(Unit, Int) {
+    var i = st.loop_mark +% 1
+    var more = true
+    while more and i < list_len(read syms) {
+        let saved = try list_get(read syms, i)
+        if saved.tag == LOOP_LOCAL {
+            var current = try list_get(read syms, saved.a)
+            if saved.d != 2 and current.d == 2 {
+                Resolve.set_err(inout st, 208, line)
+            } else if saved.d == 2 and current.d != 2 and try Resolve.is_linear_ty(read syms, current.a) {
+                Resolve.set_err(inout st, 201, line)
+            }
+            if finish {
+                current.d = saved.d
+                current.bounds = saved.bounds
+                _ = try list_set(inout syms, saved.a, current)
+            }
+        } else {
+            more = false
+        }
+        i = i + 1
+    }
+    if finish {
+        let frame = try list_get(read syms, st.loop_mark)
+        st.loop_mark = frame.a
+    }
+    return ok(())
+}
+
+fn check_iterator(syms: read List(Rec), st: inout State, index: Int, line: Int) -> Result(Unit, Int) {
+    var mark = st.loop_mark
+    while mark > 0 and index >= 0 {
+        let frame = try list_get(read syms, mark)
+        if frame.tag != LOOP_FRAME or frame.a >= mark {
+            return err(1)
+        }
+        if frame.b == index {
+            Resolve.set_err(inout st, 104, line)
+        }
+        mark = frame.a
+    }
+    return ok(())
+}
+
+fn bind_loop(syms: inout List(Rec), depth: Int, name: Tok, ty: Int, mode: Int, span: Bounds) -> Result(Unit, Int) {
+    _ = try list_push(inout syms, Rec { tag: 7, unit_id: -1, exported: false, s0: name.start, l0: name.len, a: ty, b: mode, c: depth, d: 0, bounds: span })
+    return ok(())
+}
+
 fn parse_for(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Bool, Int) {
     let keyword = Resolve.eat_tok(read toks, inout st, 43)
-    let binding = Resolve.eat_tok(read toks, inout st, 1)
+    let index = Resolve.eat_tok(read toks, inout st, 1)
+    var binding = index
+    let indexed = Resolve.peek_tok(read toks, st.pos).kind == 54
+    if indexed {
+        Resolve.set_pos(inout st, st.pos +% 1)
+        binding = Resolve.eat_tok(read toks, inout st, 1)
+        if slice_eq(try buf_slice(read src, index.start, index.len), try buf_slice(read src, binding.start, binding.len)) {
+            Resolve.set_err(inout st, 305, binding.line)
+        }
+    }
     _ = Resolve.eat_tok(read toks, inout st, 44)
+    let borrowed = Resolve.peek_tok(read toks, st.pos).kind == 25
+    if borrowed {
+        Resolve.set_pos(inout st, st.pos +% 1)
+    }
     let first = try parse_expr(read src, read toks, inout syms, inout st, inout out, 0)
     let range = Resolve.peek_tok(read toks, st.pos).kind == 89
     var last = first
     var span = Bounds { lo: 0, hi: 255, owner: -1, strict: false }
+    var ty = 1
+    var mode = 0
+    var owner = -1
     if range {
         Resolve.set_pos(inout st, st.pos +% 1)
         last = try parse_expr(read src, read toks, inout syms, inout st, inout out, 0)
-        if first.ty != 1 or last.ty != 1 {
+        if indexed or borrowed {
+            Resolve.set_err(inout st, 2, keyword.line)
+        } else if first.ty != 1 or last.ty != 1 {
             Resolve.set_err(inout st, 303, keyword.line)
         }
         span = constraint(65, last.bounds)
@@ -2139,8 +2505,20 @@ fn parse_for(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
         if span.hi < span.lo {
             span = Resolve.all_ints()
         }
-    } else if first.ty != 5 {
-        Resolve.set_err(inout st, 303, keyword.line)
+    } else {
+        owner = first.vidx
+        if first.ty >= 200 and first.ty < 300 {
+            ty = try Resolve.get_list_elem(read syms, first.ty)
+            span = Resolve.all_ints()
+            if ty == 3 or try Resolve.is_linear_ty(read syms, ty) {
+                mode = 1
+            }
+        } else if first.ty != 3 and first.ty != 4 and first.ty != 5 {
+            Resolve.set_err(inout st, 303, keyword.line)
+        }
+        if first.ty != 5 and not borrowed {
+            Resolve.set_err(inout st, 310, keyword.line)
+        }
     }
     if st.err_code != 0 {
         return ok(false)
@@ -2153,8 +2531,7 @@ fn parse_for(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
     let less = " < _t"
     let length = ".len"
     let next = "; ++_i"
-    let body = ") {\n        int64_t "
-    let item = ".ptr[_i"
+    let body = ") {\n        "
     let end = ";\n"
     let close_loop = "    }\n"
     _ = try emit_str(inout out, read start)
@@ -2167,33 +2544,73 @@ fn parse_for(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
     }
     _ = try emit_str(inout out, read to)
     _ = try buf_append_int(inout out, id)
-    _ = try emit_str(inout out, read less)
-    _ = try buf_append_int(inout out, last.tmp)
-    if not range {
-        _ = try emit_str(inout out, read length)
+    if first.ty == 3 {
+        let len = " < rain_bytes_len(&_t"
+        _ = try emit_str(inout out, read len)
+        _ = try buf_append_int(inout out, first.tmp)
+        _ = try buf_push_byte(inout out, 41)
+    } else {
+        _ = try emit_str(inout out, read less)
+        _ = try buf_append_int(inout out, last.tmp)
+        if not range {
+            _ = try emit_str(inout out, read length)
+        }
     }
     _ = try emit_str(inout out, read next)
     _ = try buf_append_int(inout out, id)
     _ = try emit_str(inout out, read body)
+    _ = try enter_loop(inout syms, inout st, owner)
+    if indexed {
+        let int_ty = "int64_t "
+        let idx = " = _i"
+        let unused = "; (void)"
+        _ = try emit_str(inout out, read int_ty)
+        _ = try emit_src(read src, index.start, index.len, inout out)
+        _ = try emit_str(inout out, read idx)
+        _ = try buf_append_int(inout out, id)
+        _ = try emit_str(inout out, read unused)
+        _ = try emit_src(read src, index.start, index.len, inout out)
+        _ = try emit_str(inout out, read end)
+        _ = try bind_loop(inout syms, st.scope_depth +% 1, index, 1, 0, Bounds { lo: 0, hi: 4294967294, owner: owner, strict: true })
+    }
+    if mode == 1 {
+        let qualifier = "const "
+        _ = try emit_str(inout out, read qualifier)
+    }
+    _ = try emit_c_type(read src, read syms, ty, inout out)
+    _ = try buf_push_byte(inout out, 32)
+    if mode == 1 {
+        _ = try buf_push_byte(inout out, 42)
+    }
     _ = try emit_src(read src, binding.start, binding.len, inout out)
     if range {
-        let index = " = _i"
-        _ = try emit_str(inout out, read index)
+        let counter = " = _i"
+        _ = try emit_str(inout out, read counter)
         _ = try buf_append_int(inout out, id)
     } else {
-        _ = try emit_str(inout out, read from)
+        var assign = from
+        var item = ".ptr[_i"
+        if first.ty == 3 {
+            assign = " = rain_bytes_ptr(&_t"
+            item = ")[_i"
+        } else if first.ty == 4 {
+            item = ".data[_i"
+        } else if first.ty >= 200 {
+            if mode == 1 {
+                assign = " = &_t"
+            }
+            item = ".items[_i"
+        }
+        _ = try emit_str(inout out, read assign)
         _ = try buf_append_int(inout out, first.tmp)
         _ = try emit_str(inout out, read item)
         _ = try buf_append_int(inout out, id)
         _ = try buf_push_byte(inout out, 93)
     }
     _ = try emit_str(inout out, read end)
-    let outer_loop = st.loop_mark
-    st.loop_mark = list_len(read syms)
-    _ = try forget_mutable(inout syms, st.var_start)
-    _ = try list_push(inout syms, Rec { tag: 7, unit_id: -1, exported: false, s0: binding.start, l0: binding.len, a: 1, b: 0, c: st.scope_depth +% 1, d: 0, bounds: span })
+    _ = try bind_loop(inout syms, st.scope_depth +% 1, binding, ty, mode, span)
     _ = try parse_block(read src, read toks, inout syms, inout st, inout out)
-    st.loop_mark = outer_loop
+    _ = try check_loop_moves(inout syms, inout st, keyword.line, true)
     _ = try forget_mutable(inout syms, st.var_start)
     _ = try emit_str(inout out, read close_loop)
     return ok(false)
@@ -2208,6 +2625,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
             return ok(false)
         }
         _ = try check_unconsumed(read syms, st.loop_mark, 0, inout st, t.line)
+        _ = try check_loop_moves(inout syms, inout st, t.line, false)
         _ = try emit_with_cleanups(read src, read syms, st.loop_mark, inout out)
         let jump = "    continue;\n"
         _ = try emit_str(inout out, read jump)
@@ -2353,6 +2771,9 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         Resolve.set_pos(inout st, st.pos +% 1)
         _ = Resolve.eat_tok(read toks, inout st, 57)
         let dv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
+        if dv.ty == 3 {
+            _ = try mark_arg_taken(inout syms, dv, inout st, t.line)
+        }
         if try Resolve.is_linear_ty(read syms, dv.ty) {
             Resolve.set_err(inout st, 201, t.line)
         }
@@ -2370,6 +2791,9 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         Resolve.set_pos(inout st, st.pos +% 1)
         let rv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
         _ = try mark_arg_taken(inout syms, rv, inout st, t.line)
+        if st.mapper_id > 0 {
+            return mapper_return(read src, read syms, inout st, inout out, rv, t.line)
+        }
         if rv.ty != st.cur_ret {
             Resolve.set_err(inout st, 303, t.line)
         }
@@ -2482,9 +2906,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
     }
     if t.kind == 19 {
         Resolve.set_pos(inout st, st.pos +% 1)
-        let outer_loop = st.loop_mark
-        st.loop_mark = list_len(read syms)
-        _ = try forget_mutable(inout syms, st.var_start)
+        _ = try enter_loop(inout syms, inout st, -1)
         let f0 = "    for (;;) {\n"
         _ = try emit_str(inout out, read f0)
         let cv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 0)
@@ -2509,7 +2931,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         }
         _ = try refine_int(inout syms, cv.guard, true)
         _ = try parse_block(read src, read toks, inout syms, inout st, inout out)
-        st.loop_mark = outer_loop
+        _ = try check_loop_moves(inout syms, inout st, t.line, true)
         i = st.var_start
         while i < limit {
             var r = try list_get(read syms, i)
@@ -2542,6 +2964,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         let e_s = "Stdio"
         let h_of = "OsFiles"
         let h_oe = "OsEnv"
+        let h_me = "MockEnv"
         let h_os = "OsStdio"
         if try Resolve.slice_is(read src, ef_tok.start, ef_tok.len, read e_f) {
             if try Resolve.slice_is(read src, hnd_tok.start, hnd_tok.len, read h_of) {
@@ -2552,6 +2975,11 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
             if try Resolve.slice_is(read src, hnd_tok.start, hnd_tok.len, read h_oe) {
                 let s = "    g_rain_caps.env_h = 1;\n"
                 _ = try emit_str(inout out, read s)
+            } else if try Resolve.slice_is(read src, hnd_tok.start, hnd_tok.len, read h_me) {
+                let s = "    g_rain_caps.env_h = 3;\n"
+                _ = try emit_str(inout out, read s)
+            } else {
+                Resolve.set_err(inout st, 501, hnd_tok.line)
             }
         } else if try Resolve.slice_is(read src, ef_tok.start, ef_tok.len, read e_s) {
             if try Resolve.slice_is(read src, hnd_tok.start, hnd_tok.len, read h_os) {
@@ -2559,13 +2987,15 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
                 _ = try emit_str(inout out, read s)
             }
         }
+        let handler = try list_push(inout syms, Rec { tag: 8, unit_id: -1, exported: false, s0: 0, l0: 0, a: 0, b: 0, c: 6, d: hid, bounds: Resolve.all_ints() })
         let hr = try parse_block(read src, read toks, inout syms, inout st, inout out)
         st.cur_effs = saved_effs
-        let c0 = "    g_rain_caps = _pc_"
-        let c1 = ";\n    }\n"
-        _ = try emit_str(inout out, read c0)
-        _ = try buf_append_int(inout out, hid)
-        _ = try emit_str(inout out, read c1)
+        if not hr {
+            _ = try emit_with_cleanups(read src, read syms, handler, inout out)
+        }
+        _ = try deactivate_defers(inout syms, handler)
+        let end = "    }\n"
+        _ = try emit_str(inout out, read end)
         return ok(hr)
     }
     if t.kind == 22 {
@@ -2702,6 +3132,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
             return ok(false)
         }
         let lr = try list_get(read syms, lidx)
+        _ = try check_iterator(read syms, inout st, lidx, t.line)
         if lr.b < 2 {
             Resolve.set_err(inout st, 302, t.line)
             return ok(false)
@@ -2973,6 +3404,8 @@ fn emit_runtime_helpers_c(out: inout ByteBuf) -> Result(Unit, Int) {
     _ = try emit_str(inout out, read overflow)
     _ = try emit_str(inout out, read a9)
     let b1 = "static inline Rain_Bytes rain_bytes_lit(const char *s, uint32_t n) { Rain_Bytes b; memset(&b, 0, sizeof(b)); if (n > 1024u) n = 1024u; if (n > 0u) memcpy(b.data, s, n); b.len = n; return b; }\n"
+    let ptr = "static inline const uint8_t *rain_bytes_ptr(const Rain_Bytes *b) { return b->data; }\n"
+    _ = try emit_str(inout out, read ptr)
     let b2 = "static inline int64_t rain_bytes_len(const Rain_Bytes *b) { return (int64_t)b->len; }\n"
     let b3 = "static inline bool rain_bytes_eq(const Rain_Bytes *a, const Rain_Bytes *b) { return a->len == b->len && (a->len == 0u || memcmp(a->data, b->data, a->len) == 0); }\n"
     let b4 = "static inline RainRes_Bytes_Int rain_bytes_from_slice(Rain_Slice s) { if (s.len > 1024u) return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 }; Rain_Bytes b; memset(&b, 0, sizeof(b)); if (s.len > 0u) memcpy(b.data, s.ptr, s.len); b.len = s.len; return (RainRes_Bytes_Int){ .is_ok = true, .ok = b }; }\n"
@@ -3264,7 +3697,7 @@ fn compile_file(mode_emit: Bool, test_mode: Bool, forbid_comments: Bool, in_path
     defer buf_free(take body)
     var hdr = try buf_new(1048576)
     defer buf_free(take hdr)
-    var st = State { pos: 0, tmp_id: 0, cur_ret: 1, cur_effs: 0, scope_depth: 0, loop_mark: 0, var_start: 0, err_code: 0, err_line: 0, struct_seq: 0, fn_seq: 0, list_seq: 0, res_seq: 0, writes: 0, test_mode: test_mode, test_count: 0, in_test: false, unit_id: 0 }
+    var st = State { pos: 0, tmp_id: 0, cur_ret: 1, cur_effs: 0, scope_depth: 0, loop_mark: 0, mapper_id: 0, capture_start: -1, var_start: 0, err_code: 0, err_line: 0, struct_seq: 0, fn_seq: 0, list_seq: 0, res_seq: 0, writes: 0, test_mode: test_mode, test_count: 0, in_test: false, unit_id: 0 }
     let lr = Lex.lex_all(read src, inout toks, forbid_comments)
     _ = try Resolve.add_unit(read src, read toks, inout syms, inout st, 0, lr)
     _ = try load_dependencies(inout src, inout toks, inout syms, inout st, forbid_comments)

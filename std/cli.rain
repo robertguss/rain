@@ -32,8 +32,11 @@ pub fn collect_args() -> Result(List(Bytes), CliError) with Env {
                     }
                 }
             }
-            err(_) => {
+            err(code) => {
                 list_free(take out)
+                if code == 2 {
+                    return err(CliError.Oom)
+                }
                 return err(CliError.OutOfRange)
             }
         }
@@ -70,6 +73,9 @@ pub fn get_option(args: read List(Bytes), key: read Bytes) -> Result(Bytes, CliE
         }
         if bytes_eq(read a, read key) {
             return map_err(list_get(read args, i +% 1), |e| {
+                if e == 2 {
+                    return CliError.Oom
+                }
                 return CliError.MissingValue
             })
         }

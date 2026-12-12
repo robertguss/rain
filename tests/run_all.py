@@ -2537,6 +2537,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
             raise AssertionError(f"Stage-2 vs Stage-3 fixed-point SHA-256 mismatch: {h2} != {h3}")
 
         from pr9_contracts import compare_arithmetic, library_frontend
+        from stage1_cli import check_cli
         from stage1_codecs import check_codecs
         from stage1_fmt import check_fmt
         from stage1_modules import check_modules
@@ -2546,6 +2547,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         check_fmt(td, cache_dir, cc, (s1_bin, s2_bin))
         check_codecs(td, cache_dir, cc, (s1_bin, s2_bin))
         check_path(td, cache_dir, cc, (s1_bin, s2_bin))
+        check_cli(td, cache_dir, cc, (s1_bin, s2_bin))
         library_frontend((s1_bin, s2_bin))
 
         ll2_c = td / "ll2.c"
