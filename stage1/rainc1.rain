@@ -1326,11 +1326,76 @@ fn mark_arg_taken(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec)
     return ok(())
 }
 
-fn emit_payload_index(out: inout ByteBuf, index: Int) -> Result(Unit, Int) {
-    let field = ".payload["
-    _ = try emit_str(inout out, read field)
-    _ = try buf_append_int(inout out, index)
-    return buf_push_byte(inout out, 93)
+fn emit_payload_field(out: inout ByteBuf, variant: Int, index: Int) -> Result(Unit, Int) {
+    try buf_append_slice(inout out, str_slice(".payload.v"))
+    try buf_append_int(inout out, variant)
+    try buf_append_slice(inout out, str_slice(".f"))
+    return buf_append_int(inout out, index)
+}
+
+fn emit_enum_layout(src: read ByteBuf, syms: read List(Rec), out: inout ByteBuf, ty: Int) -> Result(Unit, Int) {
+    try buf_append_slice(inout out, str_slice("typedef struct { int64_t tag; union {\n"))
+    var i = 0
+    while i < list_len(read syms) {
+        let v = try list_get(read syms, i)
+        i = i + 1
+        if v.tag == 9 and v.a == ty and v.c > 0 {
+            try buf_append_slice(inout out, str_slice("    struct { "))
+            var j = 0
+            while j < v.c {
+                let field = try Resolve.variant_field(read syms, v.d, j)
+                try emit_c_type(read src, read syms, field, inout out)
+                try buf_append_slice(inout out, str_slice(" f"))
+                try buf_append_int(inout out, j)
+                try buf_append_slice(inout out, str_slice("; "))
+                j +%= 1
+            }
+            try buf_append_slice(inout out, str_slice("} v"))
+            try buf_append_int(inout out, v.b)
+            try buf_append_slice(inout out, str_slice(";\n"))
+        }
+    }
+    return buf_append_slice(inout out, str_slice("} payload; } "))
+}
+
+fn emit_enum_compare(src: read ByteBuf, syms: read List(Rec), out: inout ByteBuf, ty: Int) -> Result(Unit, Int) {
+    try buf_append_slice(inout out, str_slice("static inline bool rain_stage_eq_"))
+    try buf_append_int(inout out, ty)
+    try buf_push_byte(inout out, 40)
+    try emit_c_type(read src, read syms, ty, inout out)
+    try buf_append_slice(inout out, str_slice(" a, "))
+    try emit_c_type(read src, read syms, ty, inout out)
+    try buf_append_slice(inout out, str_slice(" b) {\n    if (a.tag != b.tag) return false;\n    switch (a.tag) {\n"))
+    var i = 0
+    while i < list_len(read syms) {
+        let v = try list_get(read syms, i)
+        i = i + 1
+        if v.tag == 9 and v.a == ty {
+            try buf_append_slice(inout out, str_slice("    case "))
+            try buf_append_int(inout out, v.b)
+            try buf_append_slice(inout out, str_slice(": return true"))
+            var j = 0
+            while j < v.c {
+                let floating = try Resolve.variant_field(read syms, v.d, j) == 6
+                if floating {
+                    try buf_append_slice(inout out, str_slice(" && rain_stage_float_eq(a"))
+                } else {
+                    try buf_append_slice(inout out, str_slice(" && (a"))
+                }
+                try emit_payload_field(inout out, v.b, j)
+                if floating {
+                    try buf_append_slice(inout out, str_slice(", b"))
+                } else {
+                    try buf_append_slice(inout out, str_slice(" == b"))
+                }
+                try emit_payload_field(inout out, v.b, j)
+                try buf_push_byte(inout out, 41)
+                j +%= 1
+            }
+            try buf_append_slice(inout out, str_slice(";\n"))
+        }
+    }
+    return buf_append_slice(inout out, str_slice("    default: return false;\n    }\n}\n"))
 }
 
 fn emit_enum_eq(syms: read List(Rec), st: inout State, out: inout ByteBuf, line: Int, args: read List(Val), modes: read List(Int)) -> Result(Val, Int) {
@@ -1351,35 +1416,27 @@ fn emit_enum_eq(syms: read List(Rec), st: inout State, out: inout ByteBuf, line:
         Resolve.set_err(inout st, 315, line)
     }
     let tid = next_tmp(inout st)
-    let head = "    bool _t"
-    let assign = " = _t"
-    let compare = " == _t"
-    let end = ";\n"
-    _ = try emit_str(inout out, read head)
-    _ = try buf_append_int(inout out, tid)
-    _ = try emit_str(inout out, read assign)
-    _ = try buf_append_int(inout out, lhs.tmp)
-    let tag = ".tag"
+    try buf_append_slice(inout out, str_slice("    bool _t"))
+    try buf_append_int(inout out, tid)
+    try buf_append_slice(inout out, str_slice(" = "))
     if info.width > 0 {
-        _ = try emit_str(inout out, read tag)
+        try buf_append_slice(inout out, str_slice("rain_stage_eq_"))
+        try buf_append_int(inout out, lhs.ty)
+        try buf_push_byte(inout out, 40)
     }
-    _ = try emit_str(inout out, read compare)
-    _ = try buf_append_int(inout out, rhs.tmp)
+    try buf_append_slice(inout out, str_slice("_t"))
+    try buf_append_int(inout out, lhs.tmp)
     if info.width > 0 {
-        _ = try emit_str(inout out, read tag)
+        try buf_append_slice(inout out, str_slice(", "))
+    } else {
+        try buf_append_slice(inout out, str_slice(" == "))
     }
-    var i = 0
-    while i < info.width {
-        let both = " && _t"
-        _ = try emit_str(inout out, read both)
-        _ = try buf_append_int(inout out, lhs.tmp)
-        _ = try emit_payload_index(inout out, i)
-        _ = try emit_str(inout out, read compare)
-        _ = try buf_append_int(inout out, rhs.tmp)
-        _ = try emit_payload_index(inout out, i)
-        i +%= 1
+    try buf_append_slice(inout out, str_slice("_t"))
+    try buf_append_int(inout out, rhs.tmp)
+    if info.width > 0 {
+        try buf_push_byte(inout out, 41)
     }
-    _ = try emit_str(inout out, read end)
+    try buf_append_slice(inout out, str_slice(";\n"))
     return ok(temporary(2, tid, Resolve.all_ints()))
 }
 
@@ -2332,10 +2389,12 @@ fn emit_variant(src: read ByteBuf, syms: read List(Rec), st: inout State, out: i
     _ = try buf_append_int(inout out, variant.b)
     if width > 0 {
         if variant.c != 0 {
-            let field = ", .payload = { "
+            let field = ", .payload.v"
             let temp = "_t"
             let comma = ", "
             _ = try emit_str(inout out, read field)
+            try buf_append_int(inout out, variant.b)
+            try buf_append_slice(inout out, str_slice(" = { "))
             var i = 0
             while i < variant.c {
                 if i > 0 {
@@ -2673,7 +2732,7 @@ fn parse_block(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
 enum MatchMember {
     Success,
     Failure,
-    Field(Int)
+    Field(Int, Int)
 }
 
 fn bind_payload(src: read ByteBuf, syms: inout List(Rec), st: inout State, out: inout ByteBuf, val: Val, binding: Tok, payload: Int, member: MatchMember) -> Result(Unit, Int) {
@@ -2708,8 +2767,8 @@ fn bind_payload(src: read ByteBuf, syms: inout List(Rec), st: inout State, out: 
             let err_field = ".err"
             _ = try emit_str(inout out, read err_field)
         }
-        MatchMember.Field(index) => {
-            _ = try emit_payload_index(inout out, index)
+        MatchMember.Field(variant, index) => {
+            _ = try emit_payload_field(inout out, variant, index)
         }
     }
     _ = try emit_str(inout out, read end)
@@ -2743,7 +2802,7 @@ fn match_bindings(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec)
             Resolve.set_pos(inout st, st.pos +% 1)
             if count < arity {
                 var payload = 0
-                var member = MatchMember.Field(count)
+                var member = MatchMember.Field(idx, count)
                 if result {
                     if idx == 1 {
                         member = MatchMember.Success
@@ -4261,22 +4320,22 @@ fn emit_header_all(src: read ByteBuf, syms: read List(Rec), hdr: inout ByteBuf, 
     } else {
         _ = try emit_runtime_core_c(inout hdr)
     }
+    try buf_append_slice(inout hdr, str_slice("static inline bool rain_stage_float_eq(double a, double b) { return a == b || (isnan(a) && isnan(b)); }\n"))
     var i = 0
     while i < list_len(read syms) {
         let r = try list_get(read syms, i)
         if r.tag == 1 and r.a == 2 {
             let info = try Resolve.enum_info(read syms, r.b)
-            var prefix = "typedef int64_t Rain_"
             if info.width > 0 {
-                let open = "typedef struct { int64_t tag; int64_t payload["
-                _ = try emit_str(inout hdr, read open)
-                _ = try buf_append_int(inout hdr, info.width)
-                prefix = "]; } Rain_"
+                try emit_enum_layout(read src, read syms, inout hdr, r.b)
+            } else {
+                try buf_append_slice(inout hdr, str_slice("typedef int64_t "))
             }
-            let suffix = ";\n"
-            _ = try emit_str(inout hdr, read prefix)
-            _ = try emit_mangle(read src, read syms, r.b, inout hdr)
-            _ = try emit_str(inout hdr, read suffix)
+            try emit_c_type(read src, read syms, r.b, inout hdr)
+            try buf_append_slice(inout hdr, str_slice(";\n"))
+            if info.width > 0 and info.derived {
+                try emit_enum_compare(read src, read syms, inout hdr, r.b)
+            }
         } else if r.tag == 1 {
             let td = "typedef struct {\n"
             _ = try emit_str(inout hdr, read td)

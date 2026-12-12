@@ -7,6 +7,7 @@ const MODULE_RECORD: Int = 13
 const IMPORT_RECORD: Int = 14
 const VARIANT_FIELD: Int = 17
 const REGION_PARAM: Int = 18
+const VARIANT_COUNT_MAX: Int = 32
 pub const VARIANT_ARG_MAX: Int = 4
 const VISITING: Int = 1
 const RESOLVED: Int = 2
@@ -652,6 +653,10 @@ fn scan_enum(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
     var count = 0
     while st.err_code == 0 and peek_tok(read toks, st.pos).kind != 51 {
         let v = eat_tok(read toks, inout st, 2)
+        if count >= VARIANT_COUNT_MAX {
+            set_err(inout st, 3, v.line)
+            return ok(())
+        }
         if try variant_index(read src, read syms, ty, v) >= 0 {
             set_err(inout st, 305, v.line)
         }
@@ -671,7 +676,7 @@ fn scan_enum(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
                     return ok(())
                 }
                 let field_ty = try parse_type_ref(read src, read toks, inout syms, inout st)
-                if field_ty != 1 and field_ty != 2 {
+                if field_ty != 1 and field_ty != 2 and field_ty != 6 {
                     set_err(inout st, 307, field.line)
                 }
                 _ = try list_push(inout syms, symbol(VARIANT_FIELD, st.unit_id, field.start, field.len, field_ty))

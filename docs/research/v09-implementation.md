@@ -145,7 +145,9 @@ Injecting one allocation failure at a time exposed two library errors. Failure t
 
 The [Log checks](../../tests/stage1_log.py) run both original Log tests and an [importing client](../../tests/v09/log_client.rain) across all three compiler stages. Log imports Utf8. The client sees the public `LogError` type and uses `map_err` to construct and unpack `LogError.Io(Int)`. A deliberately incorrect assertion must fail on the same line at every stage.
 
-Stage-1 accepts up to four `Int` or `Bool` fields per variant. Fieldless enums keep their integer representation. For an enum with payloads the generated C holds a tag and enough slots for the widest variant. Constructors zero unused slots, so derived equality can compare the tag and all slots. The compiler uses its own `MatchMember.Field(Int)` to select the payload slot when emitting a match binding. A generated test exercises all 31 field combinations of length zero through four. Another 47 invalid programs check diagnostic codes and lines for constructors, patterns and capabilities, including local functions named after Clock or Stdio builtins.
+Stage-1 accepts up to 32 variants per enum and four `Int`, `Bool` or `Float64` fields per variant. Fieldless enums keep their integer representation. Payload enums use a tag and a C union of typed structs. Constructors initialize the active variant. The compiler uses its own `MatchMember.Field(Int, Int)` to select the variant and field in a match. Derived equality checks tags before comparing active fields. It equates both signed zeros and all NaNs. A match preserves the sign of zero.
+
+Generated tests exercise all 121 field combinations of length zero through four, in groups of at most 32 variants. Additional cases cover subnormal numbers, infinities, NaNs and signed zeros, including list growth and result extraction. Another 52 invalid programs check diagnostic codes and lines for constructors, patterns and capabilities, including a 33rd variant and local functions named after Clock or Stdio builtins.
 
 A C driver exercises Stage-0 output and the byte-identical Stage-1 and Stage-2 output against the shared runtime. It checks 80 combinations of level, message and destination against Python, including all ASCII controls, malformed UTF-8, multibyte text and both signed integer limits. Invalid text must leave the existing destination untouched. Each successful Stdio event must write once with the mock clock's timestamp. Both a short write and a failed write must produce `LogError.Io(1)`. All 12 allocation failures injected while escaping a long message returned `LogError.Oom` without a partial record or leak. A standalone program also checks restoration of nested Clock and Stdio handlers.
 
@@ -181,11 +183,11 @@ The [Crypto checks](../../tests/stage1_crypto.py) run the original vectors, an i
 
 For a 120-byte message and a 131-byte HMAC key, the driver fails each observed allocation in turn across five fallible exports. All 44 Stage-0 and 36 self-hosted failures returned `CryptoError.Oom` under leak checks. The two self-hosted compilers produced byte-identical test C.
 
-**Remaining scope.** Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes. Its lists grow up to 262,144 elements. Heap ownership tests use the shared runtime. General lifetime proofs, `Float64` and owned enum payloads, ownership of nested aggregates, mutable and owning closure captures, nonnumeric constants and general trait dispatch remain open.
+**Remaining scope.** Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes. Its lists grow up to 262,144 elements. Heap ownership tests use the shared runtime. General lifetime proofs, owned enum payloads, ownership of nested aggregates, mutable and owning closure captures, nonnumeric constants and general trait dispatch remain open.
 
-The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R307 in Http at line 783 and Json at line 21, and R002 in Sort at line 3. First errors do not measure how much implementation remains.
+The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R307 in Http at line 783 and Json at line 22, and R002 in Sort at line 3. First errors do not measure how much implementation remains.
 
-Next, extend the scalar enum layout for [Json](../../std/json.rain) to carry `JNum(Float64)` and handle ownership of `JStr(Bytes)`.
+[Json](../../std/json.rain) now gets past `JNum(Float64)`. Next, implement ownership of `JStr(Bytes)`. Verify that list access, pattern matching, discarded values and failed allocations release each owned string exactly once. Json also needs wildcard arms and linear document handling.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -201,4 +203,4 @@ Move the necessary callback, map_err, effect and isolate semantics into Phase 2 
 
 ## Verification scope
 
-The Linux fast tier covered the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The six-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `3915471d456d6e61`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux fast tier covered the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The six-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `8c8bf1c261eff2fe`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.

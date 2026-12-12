@@ -204,32 +204,88 @@ def check_layouts(td, stages, compiler, runtime):
     arms = []
     cases = []
     for width in range(5):
-        for types in itertools.product(("Int", "Bool"), repeat=width):
+        for types in itertools.product(("Int", "Bool", "Float64"), repeat=width):
             name = f"V{len(variants)}"
             fields = [f"x{i}" for i in range(width)]
-            values = ["true" if ty == "Bool" else str(i + 7) for i, ty in enumerate(types)]
+            values = [{"Int": str(i + 7), "Bool": "true", "Float64": str(i + 1.25)}[ty]
+                      for i, ty in enumerate(types)]
             alternative = values.copy()
             if width:
-                alternative[-1] = "false" if types[-1] == "Bool" else "-3"
+                alternative[-1] = {"Int": "-3", "Bool": "false", "Float64": "-3.5"}[types[-1]]
             variants.append(name + arguments(types))
-            checks = [x if ty == "Bool" else f"{x} == {v}" for ty, x, v in zip(types, fields, values)]
-            arms.append(f"        Shape.{name}{arguments(fields)} => {{ return {' and '.join(checks) or 'true'} }}")
+            fields_ok = [x if ty == "Bool" else f"{x} == {v}" for ty, x, v in zip(types, fields, values)]
+            arms.append(f"        Shape.{name}{arguments(fields)} => {{ return {' and '.join(fields_ok) or 'true'} }}")
             v = f"Shape.{name}{arguments(values)}"
             if width == 1:
                 v = v[:-1] + ",)"
-            cases.append(f"    expect(valid({v}))")
-            cases.append(f"    expect(Eq.eq(read {v}, read {v}))")
+            checks = [f"    expect(valid({v}))"]
+            checks.append(f"    expect(Eq.eq(read {v}, read {v}))")
             if width:
                 alt = f"Shape.{name}{arguments(alternative)}"
-                cases.append(f"    expect(not Eq.eq(read {v}, read {alt}))")
-                cases.append(f"    expect(not valid({alt}))")
-    source = ("module ScalarShapes\n\nderive(Eq)\nenum Shape {\n    " + ",\n    ".join(variants) +
-              "\n}\n\nfn valid(s: Shape) -> Bool {\n    match s {\n" + "\n".join(arms) +
-              '\n    }\n}\n\ntest "all scalar payload shapes" {\n' + "\n".join(cases) + "\n}\n")
+                checks.append(f"    expect(not Eq.eq(read {v}, read {alt}))")
+                checks.append(f"    expect(not valid({alt}))")
+            cases.append("\n".join(checks))
     path = td / "scalar_shapes.rain"
-    path.write_text(source)
-    compare_execution(td, stages, compiler, runtime, path, (), [0])
+    for start in range(0, len(variants), 32):
+        group = slice(start, start + 32)
+        source = ("module ScalarShapes\n\nderive(Eq)\nenum Shape {\n    " +
+                  ",\n    ".join(variants[group]) + "\n}\n\nfn valid(s: Shape) -> Bool {\n    match s {\n" +
+                  "\n".join(arms[group]) + '\n    }\n}\n\ntest "all scalar payload shapes" {\n' +
+                  "\n".join(cases[group]) + "\n}\n")
+        path.write_text(source)
+        compare_execution(td, stages, compiler, runtime, path, (), [0])
     print("PASS construction, matching and equality for", len(variants), "scalar payload layouts")
+
+    path.write_text("""module NumericVariants
+derive(Eq)
+enum Number {
+    None,
+    I(Int),
+    Real(Float64),
+    Pair(Float64, Bool, Int, Float64)
+}
+
+fn bits(n: Number) -> Int {
+    match n {
+        Number.None => { return 0 }
+        Number.I(x) => { return x }
+        Number.Real(x) => { return float_to_bits(x) }
+        Number.Pair(x, b, i, y) => {
+            if b { return float_to_bits(x) }
+            return float_to_bits(y)
+        }
+    }
+}
+
+test "match preserves bits and derived equality uses Rain float equality" {
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let min = -9223372036854775807 - 1
+    expect_eq(bits(Number.Real(-0.0)), min)
+    expect_eq(bits(Number.Pair(-0.0, true, 2, inf)), min)
+    expect_eq(bits(Number.Pair(nan, false, 1, inf)), float_to_bits(inf))
+    expect_eq(bits(Number.Real(float_from_bits(1))), 1)
+    expect_eq(bits(Number.I(min)), min)
+    expect(Eq.eq(read Number.Real(-0.0), read Number.Real(0.0)))
+    expect(Eq.eq(read Number.Pair(nan, true, 5, -0.0), read Number.Pair(-nan, true, 5, 0.0)))
+    expect(not Eq.eq(read Number.Real(nan), read Number.Real(inf)))
+    expect(not Eq.eq(read Number.Real(inf), read Number.Real(-inf)))
+    expect(not Eq.eq(read Number.I(min), read Number.I(0)))
+    expect(not Eq.eq(read Number.I(0), read Number.Real(0.0)))
+    expect(not Eq.eq(read Number.None, read Number.Real(0.0)))
+}
+
+test "numeric variants survive list growth and result extraction" {
+    with var xs = try list_new(Number, 1) {
+        _ = try list_push(inout xs, Number.Real(-0.0))
+        _ = try list_push(inout xs, Number.Pair(3.5, false, 9, 7.125))
+        expect_eq(bits(try list_get(read xs, 0)), -9223372036854775807 - 1)
+        expect_eq(bits(try list_pop(inout xs)), float_to_bits(7.125))
+    } close list_free(take xs)
+}
+""")
+    compare_execution(td, stages, compiler, runtime, path, (), [0, 0])
+    print("PASS mixed numeric variants, signed zeros, subnormals, infinities and NaNs")
 
 
 def check_rejections(td, stages):
@@ -245,6 +301,10 @@ def check_rejections(td, stages):
         ("_ = E.B(\n        true)", "R303"),
         ("_ = E.B(false, 2)", "R309"),
         ("_ = E.B(1, 2, 3, 4, 5)", "R003"),
+        ("_ = Number.Real(1)", "R303"),
+        ("_ = Number.Real(false)", "R303"),
+        ("_ = Number.Real(1.0, 2.0)", "R309"),
+        ("_ = E.B(1.0)", "R303"),
         ("_ = Multi.Pair(1, 2)", "R303"),
         ("_ = Multi.Pair(1)", "R309"),
         ("match e { E.A() => {} E.B(n) => {} }", "R002"),
@@ -280,10 +340,11 @@ def check_rejections(td, stages):
     for body, code in cases:
         bad.write_text("module BadLog\nderive(Eq) enum E { A, B(Int) }\n"
                        "fn now() -> Int with Clock { return clock_wall_ms() }\n"
-                       "enum Multi { Pair(Int, Bool) }\n"
+                       "enum Number { Real(Float64) }\nenum Multi { Pair(Int, Bool) }\n"
                        "fn f(e: E, m: Multi, s: read Bytes) -> Int {\n    " + body + "\n    return 0\n}\n")
         check_error(stages, bad, code)
     declarations = [("A()", "R002"), ("A(Int,)", "R002"), ("A(Int, Int, Int, Int, Bool)", "R003")]
+    declarations.append((",\n".join(f"V{i}(Float64)" for i in range(33)), "R003"))
     for variant, code in declarations:
         bad.write_text(f"module BadLog\nenum Many {{ {variant} }}\n")
         check_error(stages, bad, code)
