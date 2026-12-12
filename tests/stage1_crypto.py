@@ -177,6 +177,7 @@ def check_driver(td, cache, compiler, driver, generated):
     data = b"".join(raw for raw, _ in inputs)
     includes, archive = driver["runtime_compile_args"](cache, sanitize=True, sim=True)
     env = dict(os.environ, RAIN_SIM_FAULTS="oom", RAIN_CHECK_LEAKS="1", UBSAN_OPTIONS="halt_on_error=1")
+    fault_sites = []
     for code, prefix in [(ref.read_text(), "rain_Crypto_"), (generated.decode(), "rain_fn_")]:
         source = td / "crypto_driver.c"
         binary = source.with_suffix("")
@@ -185,19 +186,22 @@ def check_driver(td, cache, compiler, driver, generated):
                           DRIVER.replace("rain_fn_", prefix))
         compile_sanitized(compiler, ([*includes, "-DRAIN_SIM_MODE"], archive), source, binary)
 
+        sites = []
+
         def invoke(body, mask=0):
             result = subprocess.run([binary], input=body, capture_output=True, timeout=30,
                                     env=dict(env, RAIN_SIM_FAULT_MASK=hex(mask)))
             assert result.returncode == 0, result.stderr[:2000]
             trace = json.loads(result.stderr.split(b"RAIN_SIM_TRACE:")[1])
             assert trace["faults"] == int(bool(mask)), trace
+            if mask:
+                sites.append((body[:1], trace["fired"][0]))
             return result.stdout.decode().splitlines(), trace["events"]
 
         actual, _ = invoke(data)
         assert len(actual) == len(inputs), (len(actual), len(inputs))
         for line, (raw, want) in zip(actual, inputs):
             assert line == want, (prefix, raw[:40], line[:150], want[:150])
-        failures = 0
         for op in (b"s", b"S", b"x", b"h", b"H"):
             body = packet(op, bytes(range(131)), bytes(range(120)))
             success, count = invoke(body)
@@ -205,8 +209,9 @@ def check_driver(td, cache, compiler, driver, generated):
             for i in range(count):
                 output, _ = invoke(body, 1 << i)
                 assert output == ["err 2"], (op, i, output)
-            failures += count
-        print("PASS", prefix, len(inputs), "Crypto vectors and", failures, "allocation failures")
+        fault_sites.append(sites)
+        print("PASS", prefix, len(inputs), "Crypto vectors and", len(sites), "allocation failures")
+    assert fault_sites[0] == fault_sites[1], fault_sites
 
 
 SCRIPT = """module CryptoScript

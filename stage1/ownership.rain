@@ -1,0 +1,210 @@
+module Ownership
+
+import Lex
+import Resolve
+
+pub fn aggregate(syms: read List(Rec), ty: Int) -> Result(Bool, Int) {
+    if ty < 100 or ty >= 200 {
+        return ok(false)
+    }
+    for r in read syms {
+        if r.tag == 7 {
+            return ok(false)
+        }
+        if r.tag == 2 and r.a == ty and r.b == 3 {
+            return ok(true)
+        }
+        if r.tag == 9 and r.a == ty {
+            var j = 0
+            while j < r.c {
+                if try Resolve.variant_field(read syms, r.d, j) == 3 {
+                    return ok(true)
+                }
+                j +%= 1
+            }
+        }
+    }
+    return ok(false)
+}
+
+pub fn managed(syms: read List(Rec), ty: Int) -> Result(Bool, Int) {
+    var payload = ty
+    if ty >= 300 {
+        let error_ty = try Resolve.get_res_err(read syms, ty)
+        if error_ty == 3 or try aggregate(read syms, error_ty) {
+            return ok(true)
+        }
+        payload = try Resolve.get_res_ok(read syms, ty)
+    }
+    return ok(payload == 3 or try aggregate(read syms, payload))
+}
+
+pub fn check_fields(syms: read List(Rec), st: inout State) -> Result(Unit, Int) {
+    for field in read syms {
+        if field.tag == 2 and field.b != 3 and try managed(read syms, field.b) {
+            st.unit_id = field.unit_id
+            Resolve.set_err(inout st, 307, field.c)
+            return ok(())
+        }
+    }
+    return ok(())
+}
+
+fn render[r, s](out: inout ByteBuf, ty: Int, name: Slice(r), code: Slice(s)) -> Result(Unit, Int) {
+    for ch in code {
+        if ch == '@' {
+            try buf_append_int(inout out, ty)
+        } else if ch == '$' {
+            try buf_append_slice(inout out, name)
+        } else {
+            try buf_push_byte(inout out, ch)
+        }
+    }
+    return ok(())
+}
+
+fn field[r](out: inout ByteBuf, name: Slice(r), owned: Bool, copy: Bool) -> Result(Unit, Int) {
+    if not copy {
+        if owned {
+            try render(inout out, 0, name, str_slice("    rain_drop_Bytes(&p->$);\n"))
+        }
+    } else if owned {
+        try render(inout out, 0, name, str_slice("    if (!checked) p->$ = rain_clone_Bytes(&s->$);\n    else if (!rain_clone_try_Bytes(&s->$, &p->$)) goto fail;\n"))
+    } else {
+        try render(inout out, 0, name, str_slice("    p->$ = s->$;\n"))
+    }
+    return ok(())
+}
+
+fn members(src: read ByteBuf, syms: read List(Rec), out: inout ByteBuf, ty: Int, copy: Bool) -> Result(Unit, Int) {
+    for r in read syms {
+        if r.tag == 2 and r.a == ty {
+            try field(inout out, try buf_slice(read src, r.s0, r.l0), r.b == 3, copy)
+        }
+        if r.tag == 9 and r.a == ty and r.c > 0 {
+            try buf_append_slice(inout out, str_slice("    if (p->tag == "))
+            try buf_append_int(inout out, r.b)
+            try buf_append_slice(inout out, str_slice(") {\n"))
+            var j = 0
+            while j < r.c {
+                with var f = try buf_new(48) {
+                    try buf_append_slice(inout f, str_slice("payload.v"))
+                    try buf_append_int(inout f, r.b)
+                    try buf_append_slice(inout f, str_slice(".f"))
+                    try buf_append_int(inout f, j)
+                    let owned = try Resolve.variant_field(read syms, r.d, j) == 3
+                    try field(inout out, try buf_slice(read f, 0, buf_len(read f)), owned, copy)
+                } close buf_free(take f)
+                j +%= 1
+            }
+            try buf_append_slice(inout out, str_slice("    }\n"))
+        }
+    }
+    return ok(())
+}
+
+pub fn emit(src: read ByteBuf, syms: read List(Rec), out: inout ByteBuf, ty: Int) -> Result(Unit, Int) {
+    let empty = str_slice("")
+    try render(inout out, ty, empty, str_slice(" RainStageType_@;\n"))
+    try render(inout out, ty, empty, str_slice("static inline void rain_stage_drop_@(RainStageType_@ *p) {\n"))
+    if ty == 3 {
+        try buf_append_slice(inout out, str_slice("    rain_drop_Bytes(p);\n"))
+    } else if ty >= 300 {
+        let success = try Resolve.get_res_ok(read syms, ty)
+        let failure = try Resolve.get_res_err(read syms, ty)
+        if try managed(read syms, success) {
+            try render(inout out, success, empty, str_slice("    if (p->is_ok) rain_stage_drop_@(&p->ok);\n"))
+        }
+        if try managed(read syms, failure) {
+            try render(inout out, failure, empty, str_slice("    if (!p->is_ok) rain_stage_drop_@(&p->err);\n"))
+        }
+    } else {
+        try members(read src, read syms, inout out, ty, false)
+    }
+    try buf_append_slice(inout out, str_slice("    memset(p, 0, sizeof(*p));\n}\n"))
+    try render(inout out, ty, empty, str_slice("static inline bool rain_stage_copy_@(const RainStageType_@ *s, RainStageType_@ *p, bool checked) {\n"))
+    if ty == 3 {
+        try buf_append_slice(inout out, str_slice("    if (!checked) { *p = rain_clone_Bytes(s); return true; }\n    return rain_clone_try_Bytes(s, p);\n}\n"))
+    } else if ty >= 300 {
+        let success = try Resolve.get_res_ok(read syms, ty)
+        let failure = try Resolve.get_res_err(read syms, ty)
+        try buf_append_slice(inout out, str_slice("    *p = *s;\n"))
+        if try managed(read syms, success) {
+            try render(inout out, success, empty, str_slice("    if (s->is_ok) return rain_stage_copy_@(&s->ok, &p->ok, checked);\n"))
+        }
+        if try managed(read syms, failure) {
+            try render(inout out, failure, empty, str_slice("    if (!s->is_ok) return rain_stage_copy_@(&s->err, &p->err, checked);\n"))
+        }
+        try buf_append_slice(inout out, str_slice("    return true;\n}\n"))
+    } else {
+        try buf_append_slice(inout out, str_slice("    memset(p, 0, sizeof(*p));\n"))
+        let info = try Resolve.enum_info(read syms, ty)
+        if info.count > 0 {
+            try buf_append_slice(inout out, str_slice("    p->tag = s->tag;\n"))
+        }
+        try members(read src, read syms, inout out, ty, true)
+        try render(inout out, ty, empty, str_slice("    return true;\nfail:\n    rain_stage_drop_@(p);\n    return false;\n}\n"))
+    }
+    try render(inout out, ty, empty, str_slice("static inline RainStageType_@ rain_stage_clone_@(const RainStageType_@ *s) { RainStageType_@ v; if (!rain_stage_copy_@(s, &v, false)) abort(); return v; }\n"))
+    try render(inout out, ty, empty, str_slice("static inline RainStageType_@ rain_stage_take_@(RainStageType_@ *s) { RainStageType_@ v = *s; memset(s, 0, sizeof(*s)); return v; }\n"))
+    return render(inout out, ty, empty, str_slice("static inline void rain_stage_replace_@(RainStageType_@ *p, RainStageType_@ v) { rain_stage_drop_@(p); *p = v; }\n"))
+}
+
+fn emit_storage[r](out: inout ByteBuf, ty: Int, name: Slice(r), shared: Bool, managed: Bool) -> Result(Unit, Int) {
+    try render(inout out, ty, name, str_slice("static inline RainRes_List_$_Int rain_list_new_$(int64_t cap) {\n"))
+    if shared {
+        try render(inout out, ty, name, str_slice("    if (cap <= 0 || cap > 1048576) return (RainRes_List_$_Int){ .err = 1 };\n"))
+        try render(inout out, ty, name, str_slice("    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"list_new\")) return (RainRes_List_$_Int){ .err = 2 };\n"))
+    } else {
+        try render(inout out, ty, name, str_slice("    if (cap <= 0 || cap > 262144) return (RainRes_List_$_Int){ .err = 1 };\n"))
+    }
+    try render(inout out, ty, name, str_slice("    RainStageType_@ *p = calloc((size_t)cap, sizeof(*p));\n    if (!p) return (RainRes_List_$_Int){ .err = 2 };\n"))
+    if shared {
+        try buf_append_slice(inout out, str_slice("    rain_alloc_inc();\n"))
+    }
+    try render(inout out, ty, name, str_slice("    return (RainRes_List_$_Int){ .is_ok = true, .ok = {p, 0, (uint32_t)cap} };\n}\n"))
+    try render(inout out, ty, name, str_slice("static inline int rain_list_free_$(Rain_List_$ xs) {\n"))
+    if managed {
+        try render(inout out, ty, name, str_slice("    for (uint32_t i = 0; i < xs.len; ++i) rain_stage_drop_@(&xs.items[i]);\n"))
+    }
+    if shared {
+        try buf_append_slice(inout out, str_slice("    if (xs.items) rain_alloc_dec();\n"))
+    }
+    try buf_append_slice(inout out, str_slice("    free(xs.items);\n    return 0;\n}\n"))
+    try render(inout out, ty, name, str_slice("static inline int64_t rain_list_len_$(const Rain_List_$ *xs) { return xs->len; }\n"))
+    try render(inout out, ty, name, str_slice("static inline RainRes_Int_Int rain_list_push_$(Rain_List_$ *xs, RainStageType_@ v) {\n    if (xs->len == xs->cap) {\n"))
+    if shared {
+        try buf_append_slice(inout out, str_slice("        const uint32_t limit = 1048576u;\n        if (xs->cap >= limit || rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"list_grow\")) goto fail;\n"))
+    } else {
+        try buf_append_slice(inout out, str_slice("        const uint32_t limit = 262144u;\n        if (xs->cap >= limit) goto fail;\n"))
+    }
+    try buf_append_slice(inout out, str_slice("        uint32_t cap = xs->cap > limit / 2u ? limit : xs->cap * 2u;\n        if (!cap || sizeof(*xs->items) > SIZE_MAX / cap) goto fail;\n"))
+    try buf_append_slice(inout out, str_slice("        void *p = realloc(xs->items, cap * sizeof(*xs->items));\n        if (!p) goto fail;\n        xs->items = p; xs->cap = cap;\n    }\n"))
+    try buf_append_slice(inout out, str_slice("    uint32_t i = xs->len++; xs->items[i] = v;\n    return (RainRes_Int_Int){ .is_ok = true, .ok = i };\nfail:\n"))
+    if managed {
+        try render(inout out, ty, name, str_slice("    rain_stage_drop_@(&v);\n"))
+    }
+    return buf_append_slice(inout out, str_slice("    return (RainRes_Int_Int){ .err = 2 };\n}\n"))
+}
+
+pub fn emit_list[r](out: inout ByteBuf, ty: Int, name: Slice(r), shared: Bool, managed: Bool) -> Result(Unit, Int) {
+    if not managed {
+        try render(inout out, ty, name, str_slice(" RainStageType_@;\n"))
+    }
+    try emit_storage(inout out, ty, name, shared, managed)
+    try render(inout out, ty, name, str_slice("static inline RainRes_$_Int rain_list_get_$(const Rain_List_$ *xs, int64_t i) {\n    if ((uint64_t)i >= xs->len) return (RainRes_$_Int){ .err = 1 };\n"))
+    if managed {
+        try render(inout out, ty, name, str_slice("    RainStageType_@ v;\n    if (!rain_stage_copy_@(&xs->items[i], &v, true)) return (RainRes_$_Int){ .err = 2 };\n"))
+    } else {
+        try render(inout out, ty, name, str_slice("    RainStageType_@ v = xs->items[i];\n"))
+    }
+    try render(inout out, ty, name, str_slice("    return (RainRes_$_Int){ .is_ok = true, .ok = v };\n}\n"))
+    try render(inout out, ty, name, str_slice("static inline RainRes_Unit_Int rain_list_set_$(Rain_List_$ *xs, int64_t i, RainStageType_@ v) {\n"))
+    if managed {
+        try render(inout out, ty, name, str_slice("    if ((uint64_t)i >= xs->len) { rain_stage_drop_@(&v); return (RainRes_Unit_Int){ .err = 1 }; }\n    rain_stage_replace_@(&xs->items[i], v);\n"))
+    } else {
+        try buf_append_slice(inout out, str_slice("    if ((uint64_t)i >= xs->len) return (RainRes_Unit_Int){ .err = 1 };\n    xs->items[i] = v;\n"))
+    }
+    try buf_append_slice(inout out, str_slice("    return (RainRes_Unit_Int){ .is_ok = true };\n}\n"))
+    return render(inout out, ty, name, str_slice("static inline RainRes_$_Int rain_list_pop_$(Rain_List_$ *xs) {\n    if (!xs->len) return (RainRes_$_Int){ .err = 1 };\n    return (RainRes_$_Int){ .is_ok = true, .ok = xs->items[--xs->len] };\n}\n"))
+}

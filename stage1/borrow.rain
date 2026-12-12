@@ -53,7 +53,7 @@ pub fn subslice_ok(base: Int, size: Bounds, lo: Bounds, hi: Bounds, first: Int, 
     if lo.lo < 0 {
         return false
     }
-    let ordered = lo.hi <= hi.lo or (last >= 0 and (first == last or lo.upper == last))
+    let ordered = lo.hi <= hi.lo or (first >= 0 and hi.lower == first) or (last >= 0 and (first == last or lo.upper == last))
     let fits = hi.hi <= 0 or hi.hi <= size.lo or (base >= 0 and hi.owner == base)
     return ordered and fits
 }

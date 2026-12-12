@@ -19,6 +19,7 @@ pub value struct Bounds {
     other: Int,
     since: Int,
     strict: Bool,
+    lower: Int,
     upper: Int,
     region: Int
 }
@@ -83,7 +84,7 @@ pub fn peek_tok(toks: read List(Tok), pos: Int) -> Tok {
 }
 
 pub fn all_ints() -> Bounds {
-    return Bounds { lo: -9223372036854775807 -% 1, hi: 9223372036854775807, owner: -1, other: -1, since: -1, strict: false, upper: -1, region: 0 }
+    return Bounds { lo: -9223372036854775807 -% 1, hi: 9223372036854775807, owner: -1, other: -1, since: -1, strict: false, lower: -1, upper: -1, region: 0 }
 }
 
 fn symbol(tag: Int, owner: Int, start: Int, len: Int, target: Int) -> Rec {
@@ -676,7 +677,7 @@ fn scan_enum(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
                     return ok(())
                 }
                 let field_ty = try parse_type_ref(read src, read toks, inout syms, inout st)
-                if field_ty != 1 and field_ty != 2 and field_ty != 6 {
+                if field_ty != 1 and field_ty != 2 and field_ty != 3 and field_ty != 6 {
                     set_err(inout st, 307, field.line)
                 }
                 _ = try list_push(inout syms, symbol(VARIANT_FIELD, st.unit_id, field.start, field.len, field_ty))
@@ -812,7 +813,7 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
                 let ft = eat_tok(read toks, inout st, 1)
                 _ = eat_tok(read toks, inout st, 55)
                 let fty = try parse_type_ref(read src, read toks, inout syms, inout st)
-                _ = try list_push(inout syms, Rec { tag: 2, unit_id: -1, exported: false, s0: ft.start, l0: ft.len, a: tid, b: fty, c: 0, d: 0, bounds: branded(st.type_region) })
+                _ = try list_push(inout syms, Rec { tag: 2, unit_id: st.unit_id, exported: false, s0: ft.start, l0: ft.len, a: tid, b: fty, c: ft.line, d: 0, bounds: branded(st.type_region) })
                 if peek_tok(read toks, st.pos).kind == 54 {
                     set_pos(inout st, st.pos +% 1)
                 }
@@ -927,7 +928,7 @@ pub fn find_local_idx(src: read ByteBuf, syms: read List(Rec), var_start: Int, s
 }
 
 pub fn exact_int(x: Int) -> Bounds {
-    return Bounds { lo: x, hi: x, owner: -1, other: -1, since: -1, strict: false, upper: -1, region: 0 }
+    return Bounds { lo: x, hi: x, owner: -1, other: -1, since: -1, strict: false, lower: -1, upper: -1, region: 0 }
 }
 
 fn const_operand(src: read ByteBuf, toks: read List(Tok), syms: read List(Rec), st: inout State, ty: Int, line: Int, depth: Int) -> Result(Int, Int) {
@@ -1017,6 +1018,87 @@ pub fn collect_declarations(src: read ByteBuf, toks: read List(Tok), syms: inout
             i = i + 1
         }
         pass = pass +% 1
+    }
+    return ok(())
+}
+
+pub fn cleanup_call(src: read ByteBuf, toks: read List(Tok), syms: read List(Rec), st: inout State) -> Result(Rec, Int) {
+    var target = st.unit_id
+    let prefix = peek_tok(read toks, st.pos)
+    if prefix.kind == 2 {
+        set_pos(inout st, st.pos +% 1)
+        _ = eat_tok(read toks, inout st, 56)
+        target = try imported_unit(read src, read syms, prefix, st.unit_id)
+    }
+    let name = eat_tok(read toks, inout st, 1)
+    _ = eat_tok(read toks, inout st, 52)
+    _ = eat_tok(read toks, inout st, 27)
+    let arg = eat_tok(read toks, inout st, 1)
+    _ = eat_tok(read toks, inout st, 53)
+    return ok(Rec { tag: 8, unit_id: target, exported: false, s0: arg.start, l0: arg.len, a: name.start, b: name.len, c: 0, d: 0, bounds: all_ints() })
+}
+
+pub fn check_cleanup(src: read ByteBuf, syms: read List(Rec), st: inout State, call: Rec, local: Rec, line: Int) -> Result(Rec, Int) {
+    var cleanup = call
+    if not try slices_same(read src, call.s0, call.l0, local.s0, local.l0) {
+        set_err(inout st, 204, line)
+    }
+    let name = try buf_slice(read src, call.a, call.b)
+    if call.unit_id == st.unit_id and slice_eq(name, str_slice("buf_free")) {
+        if local.a != 4 {
+            set_err(inout st, 204, line)
+        }
+        cleanup.c = 1
+    } else if call.unit_id == st.unit_id and slice_eq(name, str_slice("list_free")) {
+        if local.a < 200 or local.a >= 300 {
+            set_err(inout st, 204, line)
+        }
+        cleanup.c = 2
+        cleanup.d = try get_list_elem(read syms, local.a)
+    } else {
+        let idx = try find_fn_rec(read src, read syms, call.a, call.b, call.unit_id)
+        if idx < 0 or call.unit_id < 0 {
+            set_err(inout st, 204, line)
+            return ok(cleanup)
+        }
+        let decl = try list_get(read syms, idx)
+        if decl.a != 0 or decl.d != 1 or (call.unit_id != st.unit_id and not decl.exported) {
+            set_err(inout st, 204, line)
+            return ok(cleanup)
+        }
+        let arg = try find_param_rec(read syms, decl.c, 0)
+        if arg.b != 0 or arg.c != local.a or not try is_linear_ty(read syms, local.a) {
+            set_err(inout st, 204, line)
+        }
+        var effect = 1
+        while effect <= 10000 {
+            if has_eff(decl.b, effect) and not has_eff(st.cur_effs, effect) {
+                set_err(inout st, 501, line)
+            }
+            effect = effect *% 10
+        }
+    }
+    return ok(cleanup)
+}
+
+pub fn check_field_names(src: read ByteBuf, syms: read List(Rec), st: inout State, ty: Int, starts: read List(Int), lengths: read List(Int), line: Int) -> Result(Unit, Int) {
+    var count = 0
+    for f in read syms {
+        if f.tag == 2 and f.a == ty {
+            var found = false
+            for i, start in read starts {
+                if try slices_same(read src, f.s0, f.l0, start, try list_get(read lengths, i)) {
+                    found = true
+                }
+            }
+            if not found {
+                set_err(inout st, 305, line)
+            }
+            count +%= 1
+        }
+    }
+    if count != list_len(read starts) {
+        set_err(inout st, 305, line)
     }
     return ok(())
 }

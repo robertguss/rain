@@ -40,7 +40,10 @@ fn json_oom(code: Int) -> JsonError {
     return JsonError.Oom
 }
 
-fn json_oob(code: Int) -> JsonError {
+fn json_list_error(code: Int) -> JsonError {
+    if code == 2 {
+        return JsonError.Oom
+    }
     return JsonError.OutOfBounds
 }
 
@@ -60,11 +63,11 @@ pub fn root_idx(doc: read JsonDoc) -> Int {
 }
 
 pub fn get_node(doc: read JsonDoc, idx: Int) -> Result(JsonVal, JsonError) {
-    return map_err(list_get(read doc.nodes, idx), json_oob)
+    return map_err(list_get(read doc.nodes, idx), json_list_error)
 }
 
 pub fn arr_len(doc: read JsonDoc, arr_idx: Int) -> Result(Int, JsonError) {
-    let v = try map_err(list_get(read doc.nodes, arr_idx), json_oob)
+    let v = try map_err(list_get(read doc.nodes, arr_idx), json_list_error)
     match v {
         JsonVal.JArr(_, cnt) => {
             return ok(cnt)
@@ -76,13 +79,13 @@ pub fn arr_len(doc: read JsonDoc, arr_idx: Int) -> Result(Int, JsonError) {
 }
 
 pub fn arr_get(doc: read JsonDoc, arr_idx: Int, pos: Int) -> Result(Int, JsonError) {
-    let v = try map_err(list_get(read doc.nodes, arr_idx), json_oob)
+    let v = try map_err(list_get(read doc.nodes, arr_idx), json_list_error)
     match v {
         JsonVal.JArr(start, cnt) => {
             if pos < 0 or pos >= cnt {
                 return err(JsonError.OutOfBounds)
             }
-            return map_err(list_get(read doc.arr_items, start +% pos), json_oob)
+            return map_err(list_get(read doc.arr_items, start +% pos), json_list_error)
         }
         _ => {
             return err(JsonError.InvalidType)
@@ -91,11 +94,11 @@ pub fn arr_get(doc: read JsonDoc, arr_idx: Int, pos: Int) -> Result(Int, JsonErr
 }
 
 pub fn obj_get(doc: read JsonDoc, obj_idx: Int, key: read Bytes) -> Result(Int, JsonError) {
-    let v = try map_err(list_get(read doc.nodes, obj_idx), json_oob)
+    let v = try map_err(list_get(read doc.nodes, obj_idx), json_list_error)
     match v {
         JsonVal.JObj(start, cnt) => {
             for k in 0 .. cnt {
-                let ent = try map_err(list_get(read doc.obj_entries, start +% k), json_oob)
+                let ent = try map_err(list_get(read doc.obj_entries, start +% k), json_list_error)
                 if bytes_eq(read ent.key, read key) {
                     return ok(ent.val_idx)
                 }
@@ -515,7 +518,7 @@ fn encode_node(doc: read JsonDoc, idx: Int, out: inout ByteBuf, depth: Int) -> R
     if depth > 64 {
         return err(JsonError.DepthLimit)
     }
-    let v = try map_err(list_get(read doc.nodes, idx), json_oob)
+    let v = try map_err(list_get(read doc.nodes, idx), json_list_error)
     match v {
         JsonVal.JNull => {
             return map_err(buf_append_slice(inout out, str_slice("null")), json_oom)
@@ -541,7 +544,7 @@ fn encode_node(doc: read JsonDoc, idx: Int, out: inout ByteBuf, depth: Int) -> R
                 if k > 0 {
                     try map_err(buf_push_byte(inout out, 44), json_oom)
                 }
-                let ci = try map_err(list_get(read doc.arr_items, start +% k), json_oob)
+                let ci = try map_err(list_get(read doc.arr_items, start +% k), json_list_error)
                 try encode_node(read doc, ci, inout out, depth +% 1)
             }
             return map_err(buf_push_byte(inout out, 93), json_oom)
@@ -552,7 +555,7 @@ fn encode_node(doc: read JsonDoc, idx: Int, out: inout ByteBuf, depth: Int) -> R
                 if k > 0 {
                     try map_err(buf_push_byte(inout out, 44), json_oom)
                 }
-                let ent = try map_err(list_get(read doc.obj_entries, start +% k), json_oob)
+                let ent = try map_err(list_get(read doc.obj_entries, start +% k), json_list_error)
                 try encode_string(read ent.key, inout out)
                 try map_err(buf_push_byte(inout out, 58), json_oom)
                 try encode_node(read doc, ent.val_idx, inout out, depth +% 1)

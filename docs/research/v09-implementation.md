@@ -99,13 +99,13 @@ The test runner prints one integer per entry-module test. Zero indicates success
 
 ### Modular bootstrap and codecs
 
-Stage-1 and Stage-2 compile and execute the unmodified tests for **9 of 12** standard library modules. The passing modules are [Fmt](../../std/fmt.rain), [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain), [Path](../../std/path.rain), [Cli](../../std/cli.rain), [Log](../../std/log.rain), [Url](../../std/url.rain), [Math](../../std/math.rain) and [Crypto](../../std/crypto.rain). The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) uses the lexer and the [numeric module](../../stage1/numeric.rain) to evaluate constants. The [borrow checker](../../stage1/borrow.rain) uses the lexer and resolver. The [index checker](../../stage1/indexing.rain) tracks bounds across mutations. The compiler imports all five. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
+Stage-1 and Stage-2 compile and execute the unmodified tests for **10 of 12** standard library modules. The passing modules are [Fmt](../../std/fmt.rain), [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain), [Path](../../std/path.rain), [Cli](../../std/cli.rain), [Log](../../std/log.rain), [Url](../../std/url.rain), [Math](../../std/math.rain), [Crypto](../../std/crypto.rain) and [Json](../../std/json.rain). The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) uses the lexer and the [numeric module](../../stage1/numeric.rain) to evaluate constants. The [borrow checker](../../stage1/borrow.rain) uses the lexer and resolver. The [index checker](../../stage1/indexing.rain) tracks bounds across mutations. The [ownership module](../../stage1/ownership.rain) generates cleanup, copy and list operations. The compiler imports all six. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
 
 ```sh
 bin/rain build --sanitize stage1/rainc1.rain -o /tmp/rainc1
-/tmp/rainc1 emit --dep stage1/lex.rain --dep stage1/resolve.rain --dep stage1/borrow.rain --dep stage1/numeric.rain --dep stage1/indexing.rain stage1/rainc1.rain /tmp/stage2.c
+/tmp/rainc1 emit --dep stage1/lex.rain --dep stage1/resolve.rain --dep stage1/borrow.rain --dep stage1/numeric.rain --dep stage1/indexing.rain --dep stage1/ownership.rain stage1/rainc1.rain /tmp/stage2.c
 clang -std=c17 -O1 -fsanitize=address,undefined /tmp/stage2.c -o /tmp/rainc2
-/tmp/rainc2 emit --dep stage1/indexing.rain --dep stage1/numeric.rain --dep stage1/borrow.rain --dep stage1/resolve.rain --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
+/tmp/rainc2 emit --dep stage1/ownership.rain --dep stage1/indexing.rain --dep stage1/numeric.rain --dep stage1/borrow.rain --dep stage1/resolve.rain --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
 cmp /tmp/stage2.c /tmp/stage3.c
 ```
 
@@ -183,13 +183,21 @@ A length fact records the binding and the point where the length was observed. P
 
 The [Crypto checks](../../tests/stage1_crypto.py) run the original vectors, an importing client, a deliberately failing assertion and a standalone HMAC program. They compare the first diagnostic code and line on 36 invalid programs. The sanitized driver checks all six exports against 2,621 cases using Python's SHA-256, HMAC, hexadecimal and byte equality results. Cases include binary data, padding and key boundaries, unequal lengths and the hex encoder's size limit. Equality tests check results only. They give no timing guarantee.
 
-For a 120-byte message and a 131-byte HMAC key, the driver fails each observed allocation in turn across five fallible exports. All 44 Stage-0 and 36 self-hosted failures returned `CryptoError.Oom` under leak checks. The two self-hosted compilers produced byte-identical test C.
+For a 120-byte message and a 131-byte HMAC key, the driver fails each observed allocation in turn across five fallible exports. Both implementations now exercise the same 44 allocation failures. Each returned `CryptoError.Oom` under leak checks. The two self-hosted compilers produced byte-identical test C.
 
-**Remaining scope.** Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes. Its lists grow up to 262,144 elements. Heap ownership tests use the shared runtime. General lifetime proofs, owned enum payloads, ownership of nested aggregates, mutable and owning closure captures, nonnumeric constants and general trait dispatch remain open.
+### Json and owned payloads
 
-The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R307 in Http at line 783 and Json at line 22, and R002 in Sort at line 3. First errors do not measure how much implementation remains.
+The [Json checks](../../tests/stage1_json.py) run both original inline tests, six [client tests](../../tests/v09/json_client.rain), a deliberately failing assertion and a standalone parse, lookup and encode program. The client exercises qualified `close` and `defer` calls to `Json.free_doc`. A node retrieved with `Json.get_node` retains its own string after the document is freed. The checker compares diagnostic codes and lines with Stage-0 on 42 invalid programs, including stale slice bounds, incorrect cleanup targets, borrowed moves, incomplete destructuring and reuse after a move.
 
-[Json](../../std/json.rain) now gets past `JNum(Float64)`. Next, implement ownership of `JStr(Bytes)`. Verify that list access, pattern matching, discarded values and failed allocations release each owned string exactly once. Linear document handling also remains open.
+The shared runtime stores owned `Bytes` directly in record fields and enum variants. Matching or destructuring transfers bound strings and leaves discarded fields for cleanup. A `Result` drops only its active payload. Propagating an error with `try` preserves the error while cleaning up surrounding values. Lists copy on `list_get`, move on `list_pop`, and drop replaced or rejected elements. A two-string test injects failures at list creation, growth and each field copy. If the second copy fails, the first copy must be reclaimed without touching the source.
+
+The sanitized driver compares encoded bytes and exact error codes across 413 inputs, including seeded documents, strings at the inline storage boundary, malformed Unicode, depth limits and growing arrays and objects. Python also decodes successful outputs and compares them with the inputs. The simulator checks the same 62 allocation failures in Stage-0 and the self-hosted output. Json previously reported an invalid index when a valid lookup ran out of memory copying a key or string. Both implementations now return `JsonError.Oom` for that failure and preserve `JsonError.OutOfBounds` for a bad index.
+
+**Remaining scope.** Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes and lists of up to 262,144 elements. Heap and allocation-failure checks use the shared runtime. General lifetime proofs, nested owned aggregates, owning `map_err` callbacks, mutable and owning closure captures, nonnumeric constants and general trait dispatch remain open. Stage-1 rejects a record containing another owned record or enum with R307.
+
+The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R307 in Http at line 783 and R002 in Sort at line 3. First errors do not measure how much implementation remains.
+
+Next, start with [Sort](../../std/sort.rain). Check generic list specialization and `Ord.cmp` on scalar types before adding comparator callbacks and captured state. Compare with Stage-0 on empty, sorted, reversed, duplicate-heavy and random lists, including invalid type arguments and capture modes. [Http](../../std/http.rain) then needs linear streams, Net effects, handler callbacks and isolation.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -205,4 +213,4 @@ Move the necessary callback, map_err, effect and isolate semantics into Phase 2 
 
 ## Verification scope
 
-The Linux fast tier covered the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The six-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `c6a99052735ef2d9`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux fast tier covered the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The seven-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `03f335ed4f1951e4`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.
