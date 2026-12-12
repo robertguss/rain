@@ -147,7 +147,9 @@ The [Log checks](../../tests/stage1_log.py) run both original Log tests and an [
 
 Stage-1 accepts up to 32 variants per enum and four `Int`, `Bool` or `Float64` fields per variant. Fieldless enums keep their integer representation. Payload enums use a tag and a C union of typed structs. Constructors initialize the active variant. The compiler uses its own `MatchMember.Field(Int, Int)` to select the variant and field in a match. Derived equality checks tags before comparing active fields. It equates both signed zeros and all NaNs. A match preserves the sign of zero.
 
-Generated tests exercise all 121 field combinations of length zero through four, in groups of at most 32 variants. Additional cases cover subnormal numbers, infinities, NaNs and signed zeros, including list growth and result extraction. Another 52 invalid programs check diagnostic codes and lines for constructors, patterns and capabilities, including a 33rd variant and local functions named after Clock or Stdio builtins.
+Enum matches evaluate the input once and select the first matching arm in source order. A wildcard (`_ => { ... }`) covers the remaining variants, including variants with payloads. Bindings stay local to the selected arm. The bootstrap still requires explicit `ok` and `err` arms for `Result`.
+
+Generated tests exercise all 121 field combinations of length zero through four, in groups of at most 32 variants. Additional cases cover subnormal numbers, infinities, NaNs and signed zeros, including list growth and result extraction. Another 56 invalid programs check diagnostic codes and lines for constructors, patterns and capabilities, including a 33rd variant and local functions named after Clock or Stdio builtins.
 
 A C driver exercises Stage-0 output and the byte-identical Stage-1 and Stage-2 output against the shared runtime. It checks 80 combinations of level, message and destination against Python, including all ASCII controls, malformed UTF-8, multibyte text and both signed integer limits. Invalid text must leave the existing destination untouched. Each successful Stdio event must write once with the mock clock's timestamp. Both a short write and a failed write must produce `LogError.Io(1)`. All 12 allocation failures injected while escaping a long message returned `LogError.Oom` without a partial record or leak. A standalone program also checks restoration of nested Clock and Stdio handlers.
 
@@ -187,7 +189,7 @@ For a 120-byte message and a 131-byte HMAC key, the driver fails each observed a
 
 The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R307 in Http at line 783 and Json at line 22, and R002 in Sort at line 3. First errors do not measure how much implementation remains.
 
-[Json](../../std/json.rain) now gets past `JNum(Float64)`. Next, implement ownership of `JStr(Bytes)`. Verify that list access, pattern matching, discarded values and failed allocations release each owned string exactly once. Json also needs wildcard arms and linear document handling.
+[Json](../../std/json.rain) now gets past `JNum(Float64)`. Next, implement ownership of `JStr(Bytes)`. Verify that list access, pattern matching, discarded values and failed allocations release each owned string exactly once. Linear document handling also remains open.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -203,4 +205,4 @@ Move the necessary callback, map_err, effect and isolate semantics into Phase 2 
 
 ## Verification scope
 
-The Linux fast tier covered the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The six-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `8c8bf1c261eff2fe`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux fast tier covered the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The six-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `c6a99052735ef2d9`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.

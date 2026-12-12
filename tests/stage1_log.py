@@ -257,6 +257,44 @@ fn bits(n: Number) -> Int {
     }
 }
 
+enum Color {
+    Red,
+    Blue
+}
+
+fn real_or(n: Number, other: Float64) -> Float64 {
+    match n {
+        Number.Real(x) => { return x }
+        _ => { return other }
+    }
+}
+
+fn next(c: inout Int) -> Color {
+    c +%= 1
+    return Color.Blue
+}
+
+test "wildcards respect source order and evaluate the scrutinee once" {
+    expect(real_or(Number.Real(1.25), 0.0) == 1.25)
+    expect(real_or(Number.None, -2.0) == -2.0)
+    expect(real_or(Number.Pair(1.0, true, 3, 4.5), 7.0) == 7.0)
+    var c = 0
+    match next(inout c) {
+        Color.Red => { c +%= 100 }
+        _ => { c +%= 2 }
+    }
+    expect_eq(c, 3)
+    match next(inout c) {
+        _ => { c +%= 4 }
+        Color.Blue => { c +%= 100 }
+    }
+    expect_eq(c, 8)
+    match next(inout c) {
+        _ => { c +%= 1 }
+    }
+    expect_eq(c, 10)
+}
+
 test "match preserves bits and derived equality uses Rain float equality" {
     let nan = 0.0 / 0.0
     let inf = 1.0 / 0.0
@@ -284,8 +322,8 @@ test "numeric variants survive list growth and result extraction" {
     } close list_free(take xs)
 }
 """)
-    compare_execution(td, stages, compiler, runtime, path, (), [0, 0])
-    print("PASS mixed numeric variants, signed zeros, subnormals, infinities and NaNs")
+    compare_execution(td, stages, compiler, runtime, path, (), [0, 0, 0])
+    print("PASS ordered wildcard arms, mixed numeric variants, signed zeros, subnormals, infinities and NaNs")
 
 
 def check_rejections(td, stages):
@@ -307,6 +345,10 @@ def check_rejections(td, stages):
         ("_ = E.B(1.0)", "R303"),
         ("_ = Multi.Pair(1, 2)", "R303"),
         ("_ = Multi.Pair(1)", "R309"),
+        ("match e {}", "R002"),
+        ("match e { E.A => {} E.A => {} _ => {} }", "R312"),
+        ("match e { _ => { let n = true +% 1 } }", "R303"),
+        ("match e { E.B(x) => {} _ => { _ = x } }", "R301"),
         ("match e { E.A() => {} E.B(n) => {} }", "R002"),
         ("match e { E.A => {} E.B() => {} }", "R002"),
         ("match e { E.A => {} E.B(n,) => {} }", "R002"),
