@@ -223,11 +223,17 @@ For a counted `for` loop, the compiler scans the body for assignments and `inout
 
 Only a stable pass can emit code. The checker allows eight passes per loop and 32 retries per function or test. If it exhausts either budget without a proof, it reports the original failure. The [loop tests](../../tests/stage1_loops.py) exercise increments, a countdown, early exits and checked indexing. They compare diagnostic codes and locations with Stage-0 for 25 invalid programs including mutations through `inout`, nested loops, wrapping overflow and stale bounds after a break. Two cases require another pass even after a later arithmetic failure, because an earlier read or subtraction is unsafe on the next iteration.
 
+### Http parser coverage
+
+The [Http checks](../../tests/stage1_http.py) build a temporary module from the declarations before `parse_req_isolated` and the original `http_err_code` and inline test. This exercises the request and response parsers, chunked decoding and response writer without compiling the isolated parser or socket code. The complete [Http module](../../std/http.rain) stays in the strict inventory.
+
+An additional test checks every incomplete prefix of a request, then copies its long method and target into an owned record. The simulator fails each allocation in turn. Both compilers must report `HttpError.Oom` and release any earlier allocation. A client writes a response with an embedded zero byte, parses it from a growing buffer and checks both the header and the body. Clearing the buffer after the last use is legal. Three earlier clears must produce R104 at the same line as Stage-0.
+
 ### Remaining scope
 
 Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes and lists of up to 262,144 elements. Heap and allocation-failure checks use the shared runtime. General lifetime proofs, nested owned aggregates, owning `map_err` callbacks, general closure captures, nonnumeric constants and general trait dispatch remain open. Stage-1 rejects a record containing another owned record or enum with R307.
 
-The strict inventory supplies imports for Json and Log. It exits with status 1 because [Http](../../std/http.rain) reports R307 at the first `TcpStream` parameter on line 783. The remaining work includes linear streams, Net effects, handler callbacks and isolation.
+The strict inventory supplies imports for Json and Log. It exits with status 1 because [Http](../../std/http.rain) reports R307 at the first `TcpStream` parameter on line 783. The next steps are to check `isolate` and `yield` in the owned request path, add linear `TcpStream` and `TcpListener` handling under `Net`, then support handler callbacks with three read parameters and one mutable output buffer. The final gate runs the unmodified module, its inline test and an importing client against the shared runtime.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
