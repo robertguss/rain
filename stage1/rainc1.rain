@@ -208,6 +208,16 @@ fn emit_fn_name(src: read ByteBuf, syms: read List(Rec), start: Int, len: Int, o
     return emit_src(read src, start, len, inout out)
 }
 
+fn emit_callable(src: read ByteBuf, syms: read List(Rec), fr: Rec, out: inout ByteBuf) -> Result(Unit, Int) {
+    if fr.tag == ORDER_INSTANCE {
+        try buf_append_slice(inout out, str_slice("rain_inst_"))
+        try buf_append_int(inout out, fr.c)
+        try buf_push_byte(inout out, 95)
+        return emit_src(read src, fr.s0, fr.l0, inout out)
+    }
+    return emit_fn_name(read src, read syms, fr.s0, fr.l0, fr.unit_id, inout out)
+}
+
 fn emit_with_cleanups(src: read ByteBuf, syms: read List(Rec), var_start: Int, out: inout ByteBuf) -> Result(Unit, Int) {
     return emit_cleanups_except(read src, read syms, var_start, inout out, -1)
 }
@@ -1112,7 +1122,7 @@ fn named_mapper(src: read ByteBuf, toks: read List(Tok), syms: read List(Rec), s
         return ok(input)
     }
     let fr = try list_get(read syms, index)
-    if fr.d != 1 {
+    if fr.tag == ORDER_TEMPLATE or fr.d != 1 {
         Resolve.set_err(inout st, 303, callback.line)
         return ok(input)
     }
@@ -1528,6 +1538,35 @@ fn emit_trait(src: read ByteBuf, syms: read List(Rec), st: inout State, out: ino
     return ok(temporary(ty, tid, Resolve.all_ints()))
 }
 
+fn infer_order(syms: read List(Rec), st: inout State, fr: Rec, args: read List(Val), line: Int) -> Result(Int, Int) {
+    for i in 0 .. smaller(fr.d, list_len(read args)) {
+        let param = try Resolve.find_param_rec(read syms, fr.c, i)
+        if Resolve.abstract_type(param.c) {
+            let arg = try list_get(read args, i)
+            var element = arg.ty
+            if param.c == PARAM_LIST {
+                if not Indexing.is_list(element) {
+                    Resolve.set_err(inout st, 303, line)
+                    return ok(0)
+                }
+                element = try Resolve.get_list_elem(read syms, element)
+            }
+            if element == 5 {
+                if param.c == PARAM_LIST or arg.bounds.region != 1 {
+                    Resolve.set_err(inout st, 303, line)
+                    return ok(0)
+                }
+            } else if element != 1 and element != 2 and element != 3 and element != 6 {
+                Resolve.set_err(inout st, 315, line)
+                return ok(0)
+            }
+            return ok(element)
+        }
+    }
+    Resolve.set_err(inout st, 303, line)
+    return ok(0)
+}
+
 fn dispatch_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, ct: Tok, args: read List(Val), modes: read List(Int)) -> Result(Val, Int) {
     if ct.kind == 83 {
         return emit_trait(read src, read syms, inout st, inout out, ct, read args, read modes)
@@ -1622,7 +1661,14 @@ fn dispatch_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         fidx = try Resolve.find_fn_rec(read src, read syms, ct.start, ct.len, st.unit_id)
     }
     if fidx >= 0 {
-        let fr = try list_get(read syms, fidx)
+        var fr = try list_get(read syms, fidx)
+        if fr.tag == ORDER_TEMPLATE {
+            let element = try infer_order(read syms, inout st, fr, read args, ct.line)
+            if element == 0 {
+                return ok(temporary(1, 0, Resolve.all_ints()))
+            }
+            fr = try Resolve.specialize(inout syms, inout st, fidx, element)
+        }
         if fr.d != list_len(read args) {
             Resolve.set_err(inout st, 309, ct.line)
             return ok(temporary(fr.a, 0, Resolve.all_ints()))
@@ -1648,7 +1694,7 @@ fn dispatch_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         _ = try emit_str(inout out, read sp)
         _ = try buf_append_int(inout out, tid)
         _ = try emit_str(inout out, read eq)
-        _ = try emit_fn_name(read src, read syms, ct.start, ct.len, fr.unit_id, inout out)
+        _ = try emit_callable(read src, read syms, fr, inout out)
         _ = try emit_str(inout out, read lp)
         var i = 0
         while i < list_len(read args) {
@@ -1678,7 +1724,11 @@ fn dispatch_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
                     j = j + 1
                 }
             }
-            if pr.b != mode and (pr.b == 2 or mode == 2 or av.is_var == 1) {
+            if fr.tag == ORDER_INSTANCE and pr.b == 1 {
+                if try list_get(read modes, i) >= 2 {
+                    Resolve.set_err(inout st, 310, ct.line)
+                }
+            } else if pr.b != mode and (pr.b == 2 or mode == 2 or av.is_var == 1) {
                 Resolve.set_err(inout st, 310, ct.line)
             }
             if pr.b == 2 {
@@ -4074,7 +4124,7 @@ fn emit_fn_sig_c(src: read ByteBuf, syms: read List(Rec), fr: Rec, out: inout By
     _ = try emit_str(inout out, read st_kw)
     _ = try emit_c_type(read src, read syms, fr.a, inout out)
     _ = try emit_str(inout out, read rp)
-    _ = try emit_fn_name(read src, read syms, fr.s0, fr.l0, fr.unit_id, inout out)
+    _ = try emit_callable(read src, read syms, fr, inout out)
     _ = try emit_str(inout out, read lp)
     if fr.d == 0 {
         let vd = "void"
@@ -4107,6 +4157,119 @@ fn emit_fn_sig_c(src: read ByteBuf, syms: read List(Rec), fr: Rec, out: inout By
     return emit_str(inout out, read rp2)
 }
 
+fn emit_function(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, fr: Rec, line: Int) -> Result(Unit, Int) {
+    _ = try emit_fn_sig_c(read src, read syms, fr, inout out)
+    let ob = " {\n"
+    _ = try emit_str(inout out, read ob)
+    let vstart = list_len(read syms)
+    st.cur_ret = fr.a
+    st.region_scope = fr.s0
+    st.ret_region = fr.bounds.region
+    st.cur_effs = fr.b
+    st.scope_depth = 0
+    st.loop_retries = 0
+    st.var_start = vstart
+    var pi = 0
+    while pi < fr.d {
+        let pr = try Resolve.find_param_rec(read syms, fr.c, pi)
+        let unused = "    (void)"
+        let end = ";\n"
+        _ = try emit_str(inout out, read unused)
+        _ = try emit_src(read src, pr.s0, pr.l0, inout out)
+        _ = try emit_str(inout out, read end)
+        var is_p = 0
+        if pr.b == 1 {
+            is_p = 1
+        } else if pr.b == 2 {
+            is_p = 3
+        }
+        var ls = 0
+        if pr.b == 0 and try Resolve.is_linear_ty(read syms, pr.c) {
+            ls = 1
+        }
+        let index = try list_push(inout syms, Rec { tag: 7, unit_id: -1, exported: false, s0: pr.s0, l0: pr.l0, a: pr.c, b: is_p, c: 0, d: ls, bounds: pr.bounds })
+        if st.test_mode and pr.b == 0 and try Ownership.managed(read syms, pr.c) {
+            _ = try list_push(inout syms, Rec { tag: 8, unit_id: -1, exported: false, s0: pr.s0, l0: pr.l0, a: pr.c, b: 0, c: 5, d: index, bounds: Resolve.all_ints() })
+        }
+        pi = pi + 1
+    }
+    let ret = try parse_block(read src, read toks, inout syms, inout st, inout out)
+    if not ret {
+        _ = try check_unconsumed(read syms, vstart, 0, inout st, line)
+        _ = try emit_with_cleanups(read src, read syms, vstart, inout out)
+    }
+    _ = try deactivate_scope(inout syms, vstart, 0)
+    if fr.a == 0 {
+        let r0 = "    return 0;\n"
+        _ = try emit_str(inout out, read r0)
+    }
+    let cb = "}\n\n"
+    _ = try emit_str(inout out, read cb)
+    return ok(())
+}
+
+fn emit_instance(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, index: Int) -> Result(Unit, Int) {
+    let fr = try list_get(read syms, index -% 1)
+    let info = try list_get(read syms, index)
+    if fr.tag != ORDER_INSTANCE or info.tag != INSTANCE_INFO {
+        return err(1)
+    }
+    st.unit_id = info.unit_id
+    st.param_token = info.b
+    st.param_type = info.d
+    st.pos = info.c
+    let name = Resolve.peek_tok(read toks, info.b -% 2)
+    try emit_function(read src, read toks, inout syms, inout st, inout out, fr, name.line)
+    st.param_token = -1
+    st.param_type = 0
+    return ok(())
+}
+
+fn check_unused_syntax(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, index: Int) -> Result(Unit, Int) {
+    let template = try list_get(read syms, index)
+    let limit = list_len(read syms)
+    for i in index +% 2 .. limit {
+        let r = try list_get(read syms, i)
+        if r.tag == INSTANCE_INFO and r.a == template.c {
+            return ok(())
+        }
+    }
+    var probe = st
+    var scratch = try buf_new(256)
+    defer buf_free(take scratch)
+    _ = try Resolve.specialize(inout syms, inout probe, index, 1)
+    let info = list_len(read syms) -% 1
+    try emit_instance(read src, read toks, inout syms, inout probe, inout scratch, info)
+    while list_len(read syms) > limit {
+        _ = try list_pop(inout syms)
+    }
+    if probe.err_code == 2 {
+        st.unit_id = probe.unit_id
+        Resolve.set_err(inout st, 2, probe.err_line)
+    }
+    return ok(())
+}
+
+fn emit_instances(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Unit, Int) {
+    var i = 0
+    while st.err_code == 0 and i < list_len(read syms) {
+        let entry = try list_get(read syms, i)
+        if entry.tag == INSTANCE_INFO {
+            try emit_instance(read src, read toks, inout syms, inout st, inout out, i)
+        }
+        i +%= 1
+    }
+    i = 0
+    while st.err_code == 0 and i < list_len(read syms) {
+        let entry = try list_get(read syms, i)
+        if entry.tag == ORDER_TEMPLATE {
+            try check_unused_syntax(read src, read toks, inout syms, inout st, i)
+        }
+        i +%= 1
+    }
+    return ok(())
+}
+
 fn emit_bodies_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Unit, Int) {
     while st.err_code == 0 and Resolve.peek_tok(read toks, st.pos).kind != 0 {
         if Resolve.peek_tok(read toks, st.pos).kind == 35 {
@@ -4131,53 +4294,11 @@ fn emit_bodies_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Re
             while Resolve.peek_tok(read toks, st.pos).kind != 50 and Resolve.peek_tok(read toks, st.pos).kind != 0 {
                 Resolve.set_pos(inout st, st.pos +% 1)
             }
-            _ = try emit_fn_sig_c(read src, read syms, fr, inout out)
-            let ob = " {\n"
-            _ = try emit_str(inout out, read ob)
-            let vstart = list_len(read syms)
-            st.cur_ret = fr.a
-            st.region_scope = fnt.start
-            st.ret_region = fr.bounds.region
-            st.cur_effs = fr.b
-            st.scope_depth = 0
-            st.loop_retries = 0
-            st.var_start = vstart
-            var pi = 0
-            while pi < fr.d {
-                let pr = try Resolve.find_param_rec(read syms, fr.c, pi)
-                let unused = "    (void)"
-                let end = ";\n"
-                _ = try emit_str(inout out, read unused)
-                _ = try emit_src(read src, pr.s0, pr.l0, inout out)
-                _ = try emit_str(inout out, read end)
-                var is_p = 0
-                if pr.b == 1 {
-                    is_p = 1
-                } else if pr.b == 2 {
-                    is_p = 3
-                }
-                var ls = 0
-                if pr.b == 0 and try Resolve.is_linear_ty(read syms, pr.c) {
-                    ls = 1
-                }
-                let index = try list_push(inout syms, Rec { tag: 7, unit_id: -1, exported: false, s0: pr.s0, l0: pr.l0, a: pr.c, b: is_p, c: 0, d: ls, bounds: pr.bounds })
-                if st.test_mode and pr.b == 0 and try Ownership.managed(read syms, pr.c) {
-                    _ = try list_push(inout syms, Rec { tag: 8, unit_id: -1, exported: false, s0: pr.s0, l0: pr.l0, a: pr.c, b: 0, c: 5, d: index, bounds: Resolve.all_ints() })
-                }
-                pi = pi + 1
+            if fr.tag == ORDER_TEMPLATE {
+                Resolve.skip_balanced_braces(read toks, inout st)
+            } else {
+                try emit_function(read src, read toks, inout syms, inout st, inout out, fr, fnt.line)
             }
-            let ret = try parse_block(read src, read toks, inout syms, inout st, inout out)
-            if not ret {
-                _ = try check_unconsumed(read syms, vstart, 0, inout st, fnt.line)
-                _ = try emit_with_cleanups(read src, read syms, vstart, inout out)
-            }
-            _ = try deactivate_scope(inout syms, vstart, 0)
-            if fr.a == 0 {
-                let r0 = "    return 0;\n"
-                _ = try emit_str(inout out, read r0)
-            }
-            let cb = "}\n\n"
-            _ = try emit_str(inout out, read cb)
         } else {
             Resolve.set_pos(inout st, st.pos +% 1)
         }
@@ -4438,7 +4559,7 @@ fn emit_header_all(src: read ByteBuf, syms: read List(Rec), hdr: inout ByteBuf, 
     i = 0
     while i < list_len(read syms) {
         let r = try list_get(read syms, i)
-        if r.tag == 3 {
+        if r.tag == 3 or r.tag == ORDER_INSTANCE {
             _ = try emit_fn_sig_c(read src, read syms, r, inout hdr)
             let sc = ";\n"
             _ = try emit_str(inout hdr, read sc)
@@ -4488,7 +4609,7 @@ fn compile_file(mode_emit: Bool, test_mode: Bool, forbid_comments: Bool, in_path
     defer buf_free(take body)
     var hdr = try buf_new(1048576)
     defer buf_free(take hdr)
-    var st = State { pos: 0, tmp_id: 0, cur_ret: 1, region_scope: -1, type_region: 0, ret_region: 0, cur_effs: 0, scope_depth: 0, loop_mark: 0, loop_retries: 0, mapper_id: 0, capture_start: -1, var_start: 0, err_code: 0, err_line: 0, struct_seq: 0, fn_seq: 0, list_seq: 0, res_seq: 0, writes: 0, test_mode: test_mode, test_count: 0, in_test: false, unit_id: 0 }
+    var st = State { pos: 0, tmp_id: 0, cur_ret: 1, region_scope: -1, param_token: -1, param_type: 0, type_region: 0, ret_region: 0, cur_effs: 0, scope_depth: 0, loop_mark: 0, loop_retries: 0, mapper_id: 0, capture_start: -1, var_start: 0, err_code: 0, err_line: 0, struct_seq: 0, fn_seq: 0, list_seq: 0, res_seq: 0, writes: 0, test_mode: test_mode, test_count: 0, in_test: false, unit_id: 0 }
     let lr = Lex.lex_all(read src, inout toks, forbid_comments)
     _ = try Resolve.add_unit(read src, read toks, inout syms, inout st, 0, lr)
     _ = try load_dependencies(inout src, inout toks, inout syms, inout st, forbid_comments)
@@ -4515,6 +4636,7 @@ fn compile_file(mode_emit: Bool, test_mode: Bool, forbid_comments: Bool, in_path
         _ = try emit_bodies_pass(read src, read toks, inout syms, inout st, inout body)
         i = i + 1
     }
+    try emit_instances(read src, read toks, inout syms, inout st, inout body)
     if st.err_code != 0 {
         let j_pre = "{\"ok\":false,\"code\":\"R"
         let j_mid = "\",\"line\":"

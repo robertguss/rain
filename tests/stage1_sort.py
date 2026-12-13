@@ -1,5 +1,6 @@
 import os
 import random
+import re
 import runpy
 import subprocess
 
@@ -11,16 +12,29 @@ from stage1_fmt import compare_execution, compile_sanitized
 SORT = ROOT / "std/sort.rain"
 
 
-def concrete_sort(ty):
+def ordered_functions():
     source = SORT.read_text()
     functions = []
     for name in ("sort_list", "is_sorted", "binary_search"):
-        signature = f"pub fn {name}[T: Ord]"
-        start = source.index(signature)
-        body = source[start:source.index("\n}", start) + 2]
-        functions.append(body.replace("[T: Ord]", "").replace("List(T)", f"List({ty})")
-                         .replace("needle: read T", f"needle: read {ty}"))
+        start = source.index(f"pub fn {name}[T: Ord]")
+        functions.append(source[start:source.index("\n}", start) + 2])
     return "\n\n".join(functions)
+
+
+def driver_module(ty):
+    return ordered_functions() + f"""
+pub fn reorder(xs: inout List({ty})) -> Unit {{
+    sort_list(inout xs)
+}}
+
+pub fn ordered(xs: read List({ty})) -> Bool {{
+    return is_sorted(read xs)
+}}
+
+pub fn find_key(xs: read List({ty}), needle: read {ty}) -> Int {{
+    return binary_search(read xs, read needle)
+}}
+"""
 
 
 PROGRAM = r'''module Order
@@ -98,7 +112,7 @@ def check_sort(td, cache, compiler, stages):
     driver = runpy.run_path(str(ROOT / "tools/rain.py"))
     runtime = driver["runtime_compile_args"](cache, sanitize=True)
     source = td / "order.rain"
-    program = PROGRAM + "\n" + concrete_sort("Bytes") + "\n"
+    program = PROGRAM + "\n" + driver_module("Bytes") + "\n"
     source.write_text(program + '\ntest "ordering" { expect_eq(try probe(), 0) }\n')
     generated = compare_execution(td, stages, compiler, runtime, source, (), [0])
     rainc = driver["ensure_rainc"](cache)
@@ -128,6 +142,7 @@ def check_sort(td, cache, compiler, stages):
     print("PASS built-in ordering, failed swaps, heap Bytes sorting and standalone output")
     check_int_sort(td, compiler, stages, runtime, rainc)
     check_rejections(td, stages)
+    check_templates(td, stages, compiler, runtime)
 
 
 BYTES_DRIVER = r"""
@@ -144,14 +159,14 @@ int main(void) {
     Rain_List_Bytes xs = { .items = words, .len = 256, .cap = 256 };
     uint32_t before = g_rain_sim_events;
     assert(before == 256);
-    assert(!rain_fn_is_sorted(&xs));
-    rain_fn_sort_list(&xs);
-    assert(rain_fn_is_sorted(&xs));
+    assert(!rain_fn_ordered(&xs));
+    rain_fn_reorder(&xs);
+    assert(rain_fn_ordered(&xs));
     for (unsigned i = 0; i < 256; ++i) {
-        assert(rain_fn_binary_search(&xs, &words[i]) == (int64_t)i);
+        assert(rain_fn_find_key(&xs, &words[i]) == (int64_t)i);
     }
     Rain_Bytes missing = rain_bytes_lit("", 0);
-    assert(rain_fn_binary_search(&xs, &missing) == -1);
+    assert(rain_fn_find_key(&xs, &missing) == -1);
     assert(xs.items == words && xs.len == 256 && g_rain_sim_events == before);
     for (unsigned i = 0; i < 256; ++i) {
         assert(rain_bytes_ptr(&words[i]) == original[i]);
@@ -189,18 +204,18 @@ int main(void) {
             values[i] = (int64_t)v;
         }
         Rain_List_Int xs = { .items = values, .len = len, .cap = 4096 };
-        printf("%d ", (int)rain_fn_is_sorted(&xs));
-        rain_fn_sort_list(&xs);
-        assert(rain_fn_is_sorted(&xs));
+        printf("%d ", (int)rain_fn_ordered(&xs));
+        rain_fn_reorder(&xs);
+        assert(rain_fn_ordered(&xs));
         for (unsigned i = 0; i < len; ++i) {
-            int64_t found = rain_fn_binary_search(&xs, &values[i]);
+            int64_t found = rain_fn_find_key(&xs, &values[i]);
             assert((uint64_t)found < len && values[found] == values[i]);
         }
         int64_t probes[] = { INT64_MIN, -1, 0, 1, INT64_MAX };
         for (unsigned i = 0; i < 5; ++i) {
             bool present = false;
             for (unsigned j = 0; j < len; ++j) present |= values[j] == probes[i];
-            int64_t found = rain_fn_binary_search(&xs, &probes[i]);
+            int64_t found = rain_fn_find_key(&xs, &probes[i]);
             if (present) assert((uint64_t)found < len && values[found] == probes[i]);
             else assert(found == -1);
         }
@@ -215,7 +230,7 @@ int main(void) {
 
 def check_int_sort(td, compiler, stages, runtime, rainc):
     source = td / "int_sort.rain"
-    source.write_text("module Order\n\n" + concrete_sort("Int") +
+    source.write_text("module Order\n\n" + driver_module("Int") +
                       '\n\ntest "empty" { with var xs = try list_new(Int, 1) { sort_list(inout xs) } close list_free(take xs) }\n')
     generated = compare_execution(td, stages, compiler, runtime, source, (), [0])
     rng = random.Random(0x0D09)
@@ -235,7 +250,7 @@ def check_int_sort(td, compiler, stages, runtime, rainc):
             before, *actual = map(int, row.split())
             expected = sorted(xs)
             assert before == int(xs == expected) and actual == expected, (prefix, i, len(xs))
-    print("PASS concrete sort, order checks and binary search on", len(cases), "Int lists")
+    print("PASS generic sort, order checks and binary search on", len(cases), "Int lists")
 
 
 def check_rejections(td, stages):
@@ -265,3 +280,161 @@ def check_rejections(td, stages):
                        "    " + stmt + "\n}\n")
         check_error(stages, bad, code)
     print("PASS ordering and swap diagnostics on", len(cases), "invalid programs")
+
+
+ORDER_CLIENT = """module OrderClient
+
+import Order
+
+fn ignored[T: Ord](x: read T) -> Int {
+    return compare(read x, read x)
+}
+
+fn forward[Key: Ord](xs: inout List(Key), needle: read Key) -> Int {
+    Order.sort_list(inout xs)
+    return Order.binary_search(read xs, read needle)
+}
+
+fn compare[A: Ord](a: read A, b: read A) -> Int {
+    return Ord.cmp(read a, read b)
+}
+
+fn first_match[A: Ord](xs: read List(A), needle: read A) -> Int {
+    let n = list_len(read xs)
+    var i = 0
+    while i < n {
+        if compare(read xs[i], read needle) == 0 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn give_back[T: Ord](item: take T) -> T {
+    return item
+}
+
+fn compare_again[T: Ord](a: read T, b: read T, again: Bool) -> Int {
+    if again {
+        return compare_again(read a, read b, false)
+    }
+    return compare(read a, read b)
+}
+
+fn sorted[T: Ord](xs: inout List(T)) -> Bool {
+    Order.sort_list(inout xs)
+    return Order.is_sorted(read xs)
+}
+
+test "one instance per type and function across modules" {
+    with var numbers = try list_new(Int, 1) {
+        _ = try list_push(inout numbers, 18)
+        _ = try list_push(inout numbers, -5)
+        expect_eq(first_match(read numbers, read 18), 0)
+        expect_eq(forward(inout numbers, read 18), 1)
+        expect_eq(first_match(read numbers, read 18), 1)
+        expect_eq(compare_again(read 5, read 2, true), 1)
+        expect(sorted(inout numbers))
+        expect_eq(forward(inout numbers, read 10), -1)
+    } close list_free(take numbers)
+    with var names = try list_new(Bytes, 1) {
+        let key = "this search key is on the heap"
+        _ = try list_push(inout names, "this search key is on the heap")
+        _ = try list_push(inout names, "abc")
+        expect_eq(forward(inout names, read key), 1)
+        expect(sorted(inout names))
+        expect_eq(first_match(read names, read key), 1)
+        expect_eq(compare(key, key), 0)
+        let returned = give_back(take key)
+        expect_eq(first_match(read names, read returned), 1)
+    } close list_free(take names)
+    with var flags = try list_new(Bool, 1) {
+        _ = try list_push(inout flags, true)
+        _ = try list_push(inout flags, false)
+        expect_eq(forward(inout flags, read true), 1)
+        expect(sorted(inout flags))
+    } close list_free(take flags)
+    with var floats = try list_new(Float64, 1) {
+        let nan = 0.0 / 0.0
+        _ = try list_push(inout floats, nan)
+        _ = try list_push(inout floats, -0.0)
+        _ = try list_push(inout floats, 2.0)
+        expect_eq(forward(inout floats, read nan), 2)
+        expect_eq(forward(inout floats, read 0.0), 0)
+        expect(sorted(inout floats))
+    } close list_free(take floats)
+    expect_eq(compare(str_slice("abc"), str_slice("abcd")), -1)
+}
+"""
+
+
+def check_templates(td, stages, compiler, runtime):
+    module = td / "order.rain"
+    module.write_text("module Order\n\n" + ordered_functions() + "\n")
+    client = td / "order_client.rain"
+    client.write_text(ORDER_CLIENT)
+    code = compare_execution(td, stages, compiler, runtime, client, ("--dep", module), [0])
+    names = re.findall(rb"^static [^\n]+ rain_inst_\d+_(\w+)\([^\n]*\) \{$", code, re.M)
+    for name in (b"sort_list", b"is_sorted", b"binary_search", b"forward", b"sorted"):
+        assert names.count(name) == 4, names
+    assert b"ignored" not in names and names.count(b"compare") == 3, names
+    assert names.count(b"compare_again") == 1 and names.count(b"first_match") == 2, names
+    print("PASS imported generic ordering on Int, Bytes, Bool and Float64 with instance reuse")
+    check_generic_errors(td, stages, module)
+
+
+def check_generic_errors(td, stages, module):
+    path = td / "broken_order.rain"
+    prelude = """module BrokenOrder
+import Order
+
+struct Key { n: Int }
+
+fn compare[K: Ord](a: read K, b: read K) -> Int {
+    return Ord.cmp(read a, read b)
+}
+
+fn unused[V: Ord]() -> Int { return 0 }
+
+fn bad[r](xs: inout List(Int), keys: inout List(Key), borrowed: Slice(r)) -> Unit {
+    var i = 1
+    let key = Key { n: 3 }
+"""
+    cases = [
+        ("R303", "compare(read i, read true)"),
+        ("R303", "compare(read borrowed, read borrowed)"),
+        ("R303", 'compare(read str_slice("x"), read borrowed)'),
+        ("R303", "unused()"),
+        ("R303", "Order.is_sorted(read i)"),
+        ("R303", 'Order.binary_search(read xs, read "wrong")'),
+        ("R309", "compare(read i)"),
+        ("R309", "Order.is_sorted(read xs, read xs)"),
+        ("R310", "compare(inout i, read 1)"),
+        ("R310", "compare(take i, read 1)"),
+        ("R310", "Order.sort_list(read xs)"),
+        ("R310", "Order.is_sorted(inout xs)"),
+        ("R315", "compare(read key, read key)"),
+        ("R315", "compare(read (), read ())"),
+        ("R315", "Order.sort_list(inout keys)"),
+        ("R315", "Order.binary_search(read keys, read key)"),
+    ]
+    for code, call in cases:
+        path.write_text(prelude + "    _ = " + call + "\n}\n")
+        check_error(stages, path, code, ("--dep", module))
+    bodies = [
+        ("R002", "fn f[T: Ord](x: read T) -> Int { return }"),
+        ("R002", "fn f[T: Ord](x: read T) -> Int { let k = return }"),
+        ("R315", "fn f[T: Missing](x: read T) -> Int { return 0 }"),
+        ("R303", "fn f[T: Ord](x: read T) -> Int { return x }\n"
+                 "fn g() -> Int { return f(read false) }"),
+        ("R106", "fn f[T: Ord](x: read T) -> T { return x }\n"
+                 'fn g() -> Bytes { return f(read "hello") }'),
+        ("R206", "fn f[T: Ord](x: take T) -> T { return x }\n"
+                 'fn g() -> Bytes { let x = "moved" let y = f(take x) return x }'),
+    ]
+    for code, body in bodies:
+        path.write_text("module BrokenOrder\n" + body + "\n")
+        check_error(stages, path, code)
+    print("PASS generic inference, modes, constraints, bodies and lifetimes on",
+          len(cases) + len(bodies), "invalid programs")

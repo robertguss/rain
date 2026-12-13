@@ -7,6 +7,12 @@ const MODULE_RECORD: Int = 13
 const IMPORT_RECORD: Int = 14
 const VARIANT_FIELD: Int = 17
 const REGION_PARAM: Int = 18
+pub const ORDER_TEMPLATE: Int = 22
+const TEMPLATE_INFO: Int = 23
+pub const ORDER_INSTANCE: Int = 24
+pub const INSTANCE_INFO: Int = 25
+pub const PARAM_TYPE: Int = 7
+pub const PARAM_LIST: Int = 8
 const VARIANT_COUNT_MAX: Int = 32
 pub const VARIANT_ARG_MAX: Int = 4
 const VISITING: Int = 1
@@ -42,6 +48,8 @@ pub value struct State {
     tmp_id: Int,
     cur_ret: Int,
     region_scope: Int,
+    param_token: Int,
+    param_type: Int,
     type_region: Int,
     ret_region: Int,
     cur_effs: Int,
@@ -260,7 +268,7 @@ pub fn find_fn_rec(src: read ByteBuf, syms: read List(Rec), s: Int, l: Int, owne
     var i = 0
     while i < list_len(read syms) {
         let r = try list_get(read syms, i)
-        if r.tag == 3 and r.unit_id == owner {
+        if (r.tag == 3 or r.tag == ORDER_TEMPLATE) and r.unit_id == owner {
             if try slices_same(read src, r.s0, r.l0, s, l) {
                 return ok(i)
             }
@@ -464,10 +472,37 @@ pub fn view_struct(syms: read List(Rec), ty: Int) -> Result(Bool, Int) {
     return ok(false)
 }
 
+fn type_parameter(src: read ByteBuf, toks: read List(Tok), st: inout State) -> Result(Unit, Int) {
+    set_pos(inout st, st.pos +% 1)
+    st.param_token = st.pos
+    st.param_type = PARAM_TYPE
+    _ = eat_tok(read toks, inout st, 2)
+    _ = eat_tok(read toks, inout st, 55)
+    let bound = eat_tok(read toks, inout st, 2)
+    if not slice_eq(try buf_slice(read src, bound.start, bound.len), str_slice("Ord")) {
+        set_err(inout st, 315, bound.line)
+    }
+    _ = eat_tok(read toks, inout st, 80)
+    return ok(())
+}
+
+pub fn abstract_type(ty: Int) -> Bool {
+    return ty == PARAM_TYPE or ty == PARAM_LIST
+}
+
 pub fn parse_type_ref(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State) -> Result(Int, Int) {
     st.type_region = 0
     let t = peek_tok(read toks, st.pos)
     set_pos(inout st, st.pos +% 1)
+    if st.param_token >= 0 {
+        let param = peek_tok(read toks, st.param_token)
+        if try slices_same(read src, param.start, param.len, t.start, t.len) {
+            if st.param_type == 5 {
+                st.type_region = 1
+            }
+            return ok(st.param_type)
+        }
+    }
     let t_int = "Int"
     if try slice_is(read src, t.start, t.len, read t_int) {
         return ok(1)
@@ -507,6 +542,13 @@ pub fn parse_type_ref(src: read ByteBuf, toks: read List(Tok), syms: inout List(
         _ = eat_tok(read toks, inout st, 52)
         let elem = try parse_type_ref(read src, read toks, inout syms, inout st)
         _ = eat_tok(read toks, inout st, 53)
+        if elem == PARAM_TYPE {
+            return ok(PARAM_LIST)
+        }
+        if elem == PARAM_LIST {
+            set_err(inout st, 307, t.line)
+            return ok(0)
+        }
         return intern_list_ty(inout syms, inout st, elem)
     }
     let t_res = "Result"
@@ -519,6 +561,10 @@ pub fn parse_type_ref(src: read ByteBuf, toks: read List(Tok), syms: inout List(
         _ = eat_tok(read toks, inout st, 53)
         if st.type_region != 0 {
             set_err(inout st, 101, t.line)
+        }
+        if abstract_type(ok_t) or abstract_type(er_t) {
+            set_err(inout st, 307, t.line)
+            return ok(0)
         }
         st.type_region = region
         return intern_res_ty(inout syms, inout st, ok_t, er_t)
@@ -588,6 +634,9 @@ pub fn skip_balanced_braces(toks: read List(Tok), st: inout State) -> Unit {
         else if k == 51 {
             depth = depth - 1
         }
+    }
+    if depth > 0 {
+        set_err(inout st, 2, peek_tok(read toks, st.pos).line)
     }
 }
 
@@ -823,7 +872,14 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
         } else if peek_tok(read toks, st.pos).kind == 14 {
             set_pos(inout st, st.pos +% 1)
             let fnt = eat_tok(read toks, inout st, 1)
-            _ = try declare_regions(read src, read toks, inout syms, inout st, fnt, false)
+            var kind = 3
+            if peek_tok(read toks, st.pos).kind == 79 and peek_tok(read toks, st.pos +% 1).kind == 2 {
+                kind = ORDER_TEMPLATE
+                st.region_scope = fnt.start
+                try type_parameter(read src, read toks, inout st)
+            } else {
+                _ = try declare_regions(read src, read toks, inout syms, inout st, fnt, false)
+            }
             let fseq = st.fn_seq
             st.fn_seq +%= 1
             _ = eat_tok(read toks, inout st, 52)
@@ -879,7 +935,12 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
             if try find_fn_rec(read src, read syms, fnt.start, fnt.len, st.unit_id) >= 0 {
                 set_err(inout st, 308, fnt.line)
             }
-            _ = try list_push(inout syms, Rec { tag: 3, unit_id: st.unit_id, exported: exported, s0: fnt.start, l0: fnt.len, a: rty, b: effs, c: fseq, d: pcnt, bounds: branded(st.type_region) })
+            _ = try list_push(inout syms, Rec { tag: kind, unit_id: st.unit_id, exported: exported, s0: fnt.start, l0: fnt.len, a: rty, b: effs, c: fseq, d: pcnt, bounds: branded(st.type_region) })
+            if kind == ORDER_TEMPLATE {
+                _ = try list_push(inout syms, Rec { tag: TEMPLATE_INFO, unit_id: st.unit_id, exported: false, s0: 0, l0: 0, a: fseq, b: st.param_token, c: st.pos, d: 0, bounds: all_ints() })
+                st.param_token = -1
+                st.param_type = 0
+            }
             skip_balanced_braces(read toks, inout st)
         } else {
             set_pos(inout st, st.pos +% 1)
@@ -898,6 +959,54 @@ pub fn find_param_rec(syms: read List(Rec), fseq: Int, pidx: Int) -> Result(Rec,
         i = i + 1
     }
     return err(1)
+}
+
+fn substitute(syms: inout List(Rec), st: inout State, ty: Int, element: Int) -> Result(Int, Int) {
+    if ty == PARAM_TYPE {
+        return ok(element)
+    }
+    if ty == PARAM_LIST {
+        return intern_list_ty(inout syms, inout st, element)
+    }
+    return ok(ty)
+}
+
+pub fn specialize(syms: inout List(Rec), st: inout State, index: Int, element: Int) -> Result(Rec, Int) {
+    let template = try list_get(read syms, index)
+    var info = try list_get(read syms, index +% 1)
+    if info.tag != TEMPLATE_INFO or info.a != template.c {
+        return err(1)
+    }
+    var i = index +% 2
+    while i < list_len(read syms) {
+        let r = try list_get(read syms, i)
+        if r.tag == INSTANCE_INFO and r.a == template.c and r.d == element {
+            return list_get(read syms, i -% 1)
+        }
+        i +%= 1
+    }
+    var instance = template
+    instance.tag = ORDER_INSTANCE
+    instance.c = st.fn_seq
+    st.fn_seq +%= 1
+    instance.a = try substitute(inout syms, inout st, template.a, element)
+    if instance.a == 5 {
+        instance.bounds = branded(1)
+    }
+    for j in 0 .. template.d {
+        var param = try find_param_rec(read syms, template.c, j)
+        param.a = instance.c
+        param.c = try substitute(inout syms, inout st, param.c, element)
+        if param.c == 5 {
+            param.bounds = branded(1)
+        }
+        _ = try list_push(inout syms, param)
+    }
+    info.tag = INSTANCE_INFO
+    info.d = element
+    _ = try list_push(inout syms, instance)
+    _ = try list_push(inout syms, info)
+    return ok(instance)
 }
 
 pub fn find_field(src: read ByteBuf, syms: read List(Rec), sty: Int, fs: Int, fl: Int) -> Result(Rec, Int) {
@@ -1063,7 +1172,7 @@ pub fn check_cleanup(src: read ByteBuf, syms: read List(Rec), st: inout State, c
             return ok(cleanup)
         }
         let decl = try list_get(read syms, idx)
-        if decl.a != 0 or decl.d != 1 or (call.unit_id != st.unit_id and not decl.exported) {
+        if decl.tag == ORDER_TEMPLATE or decl.a != 0 or decl.d != 1 or (call.unit_id != st.unit_id and not decl.exported) {
             set_err(inout st, 204, line)
             return ok(cleanup)
         }
