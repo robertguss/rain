@@ -95,6 +95,7 @@ def check_loops(td, cache, compiler, stages):
         "i -%= 1",
         "reset(inout i)",
         "if flag { reset(inout i) }",
+        "if flag { reset(inout i) } i += 1",
         "if flag { reset(inout i) continue } i = 1",
         "if flag { reset(inout i) continue } return 0",
         "while flag { reset(inout i) break }",
@@ -105,6 +106,7 @@ def check_loops(td, cache, compiler, stages):
         "i = -1",
         "if flag { i = -1 continue } i = i + 1",
         "i = i -% 1",
+        "if flag { reset(inout i) } i += 1",
         "reset(inout i)",
     ):
         cases.append(("R504", f"while i < n {{\n        let x = xs[i]\n        {update}\n    }}"))

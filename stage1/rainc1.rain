@@ -3433,19 +3433,22 @@ fn parse_while(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
             try Indexing.seed_loop(inout syms, read saved, st.var_start, mark)
         }
         try while_pass(read src, read toks, inout syms, inout st, inout body, line)
-        if st.err_code == 0 {
-            if pass == 0 or not try Indexing.widen_loop(read syms, inout saved, st.var_start, mark) {
-                try Indexing.leave_loop(inout syms, read saved, st.var_start)
-                return buf_append_slice(inout out, try buf_slice(read body, 0, buf_len(read body)))
-            }
-        } else if pass == 0 and candidates and (st.err_code == 503 or st.err_code == 504) {
+        let failed_proof = st.err_code == 503 or st.err_code == 504
+        if pass == 0 and candidates and failed_proof {
             diagnostic = st.err_code
             failed_line = st.err_line
-        } else {
+        } else if st.err_code != 0 and not failed_proof {
             return ok(())
+        } else if pass == 0 or not try Indexing.widen_loop(read syms, inout saved, st.var_start, mark) {
+            if st.err_code != 0 {
+                return ok(())
+            }
+            try Indexing.leave_loop(inout syms, read saved, st.var_start)
+            return buf_append_slice(inout out, try buf_slice(read body, 0, buf_len(read body)))
         }
         if st.loop_retries >= LOOP_RETRIES or pass +% 1 == LOOP_PASSES {
-            Resolve.set_err(inout st, diagnostic, failed_line)
+            st.err_code = diagnostic
+            st.err_line = failed_line
             return ok(())
         }
         let attempts = st.loop_retries
