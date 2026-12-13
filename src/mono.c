@@ -1069,8 +1069,8 @@ static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) 
     if (strcmp(c, "str_slice") == 0) {
         return type_make(ctx->arena, "Slice", type_make(ctx->arena, "static", NULL, NULL), NULL);
     }
-    if (strcmp(c, "is_ok") == 0 || strcmp(c, "slice_eq") == 0 || strcmp(c, "bytes_eq") == 0 ||
-        strcmp(c, "slice_eq_bytes") == 0) {
+    if (strcmp(c, "is_ok") == 0 || strcmp(c, "slice_eq") == 0 || strcmp(c, "slice_ct_eq") == 0 ||
+        strcmp(c, "bytes_eq") == 0 || strcmp(c, "slice_eq_bytes") == 0) {
         return type_make(ctx->arena, "Bool", NULL, NULL);
     }
     if (strcmp(c, "print_int") == 0 || strcmp(c, "bytes_print") == 0 ||
@@ -2051,13 +2051,118 @@ static void clone_decls_for_mono(RainArena *arena, Program *prog) {
     }
 }
 
-void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl) {
+static bool gen_struct_instantiated(const Program *prog, const StructDef *gs) {
+    for (uint32_t i = 0u; i < prog->struct_count; i++) {
+        if (strcmp(prog->structs[i].gen_base, gs->name) == 0) { return true; }
+    }
+    return false;
+}
+
+static bool gen_enum_instantiated(const Program *prog, const EnumDef *ge) {
+    for (uint32_t i = 0u; i < prog->enum_count; i++) {
+        if (strcmp(prog->enums[i].gen_base, ge->name) == 0) { return true; }
+    }
+    return false;
+}
+
+static bool gen_fn_instantiated(const Program *prog, const FnDef *gf) {
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        if (strcmp(prog->fns[i].gen_base, gf->name) == 0 &&
+            strcmp(prog->fns[i].origin_module, gf->origin_module) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool make_template_placeholders(
+    MonoCtx *ctx, char kind_tag, uint32_t decl_idx, uint32_t tcnt,
+    const char bounds[][RAIN_TRAIT_BOUND_MAX][RAIN_IDENT_LEN_MAX],
+    const uint32_t bcounts[], uint32_t line, TypeRef *out_targs[RAIN_TYPE_PARAM_MAX]) {
+    for (uint32_t p = 0u; p < tcnt; p++) {
+        StructDef ph;
+        memset(&ph, 0, sizeof(ph));
+        snprintf(ph.name, sizeof(ph.name), "__rain_gen_%c%u_%u", kind_tag, decl_idx, p);
+        strncpy(ph.origin_module, ctx->prog->module_name, RAIN_IDENT_LEN_MAX - 1u);
+        ph.kind = SK_VALUE;
+        ph.line = line;
+        if (!prog_push_struct(ctx->arena, ctx->prog, ph)) {
+            diag_add(ctx->dl, "R003", line, 1u, "too many structs during template check",
+                     "split module");
+            return false;
+        }
+        out_targs[p] = type_make(ctx->arena, ph.name, NULL, NULL);
+        for (uint32_t b = 0u; b < bcounts[p]; b++) {
+            seed_placeholder_trait_impl(ctx->arena, ctx->prog, bounds[p][b],
+                                        out_targs[p], line, ctx->dl);
+        }
+    }
+    return ctx->dl->count == 0u;
+}
+
+static void seed_uninstantiated_generics(MonoCtx *ctx) {
+    Program *p = ctx->prog;
+    TypeRef *targs[RAIN_TYPE_PARAM_MAX];
+    char mname[RAIN_IDENT_LEN_MAX];
+    for (uint32_t i = 0u; i < ctx->gen_struct_count && ctx->dl->count == 0u; i++) {
+        const StructDef *gs = &ctx->gen_structs[i];
+        if (strcmp(gs->origin_module, p->module_name) != 0 || gen_struct_instantiated(p, gs)) {
+            continue;
+        }
+        if (make_template_placeholders(ctx, 's', i, gs->type_param_count, gs->type_bounds,
+                                       gs->type_bound_count, gs->line, targs)) {
+            (void)instantiate_struct(ctx, gs, targs, gs->type_param_count, mname, gs->line, 0u);
+        }
+    }
+    for (uint32_t i = 0u; i < ctx->gen_enum_count && ctx->dl->count == 0u; i++) {
+        const EnumDef *ge = &ctx->gen_enums[i];
+        if (strcmp(ge->origin_module, p->module_name) != 0 || gen_enum_instantiated(p, ge)) {
+            continue;
+        }
+        if (make_template_placeholders(ctx, 'e', i, ge->type_param_count, ge->type_bounds,
+                                       ge->type_bound_count, ge->line, targs)) {
+            (void)instantiate_enum(ctx, ge, targs, ge->type_param_count, mname, ge->line, 0u);
+        }
+    }
+    for (uint32_t i = 0u; i < ctx->gen_fn_count && ctx->dl->count == 0u; i++) {
+        const FnDef *gf = &ctx->gen_fns[i];
+        if (gf->is_extern || strcmp(gf->origin_module, p->module_name) != 0 ||
+            gen_fn_instantiated(p, gf)) {
+            continue;
+        }
+        if (make_template_placeholders(ctx, 'f', i, gf->type_param_count, gf->type_bounds,
+                                       gf->type_bound_count, gf->line, targs)) {
+            (void)instantiate_fn(ctx, gf, targs, gf->type_param_count, mname, gf->line);
+        }
+    }
+}
+
+static void run_mono_fixpoint(MonoCtx *ctx) {
+    for (uint32_t iter = 0u; iter < 64u && ctx->dl->count == 0u; iter++) {
+        ctx->changed = false;
+        mono_pass_once(ctx);
+        if (!ctx->changed) { break; }
+    }
+    if (ctx->dl->count == 0u && ctx->changed) {
+        diag_add(ctx->dl, "R303", 1u, 1u,
+                 "polymorphic generic instantiation depth limit exceeded (64 passes)",
+                 "avoid deeply chained or recursive generic instantiations");
+    }
+}
+
+void monomorphize_program(RainArena *arena, Program *prog, MonoRealCounts *out_real,
+                          DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
+    assert(out_real != NULL);
     assert(dl != NULL);
     clone_decls_for_mono(arena, prog);
     seed_and_validate_traits(arena, prog, dl);
-    if (dl->count != 0u) { return; }
+    if (dl->count != 0u) {
+        *out_real = (MonoRealCounts){prog->struct_count, prog->enum_count,
+                                     prog->fn_count, prog->impl_count};
+        return;
+    }
     RainArena sc = arena_carve_top(arena, 16u * 1024u * 1024u);
     MonoCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -2066,16 +2171,15 @@ void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl) {
     ctx.prog = prog;
     ctx.dl = dl;
     partition_generics(&ctx);
-    for (uint32_t iter = 0u; iter < 64u && dl->count == 0u; iter++) {
-        ctx.changed = false;
-        mono_pass_once(&ctx);
-        if (!ctx.changed) { break; }
-    }
-    if (dl->count == 0u && ctx.changed) {
-        diag_add(dl, "R303", 1u, 1u,
-                 "polymorphic generic instantiation depth limit exceeded (64 passes)",
-                 "avoid deeply chained or recursive generic instantiations");
-    }
+    run_mono_fixpoint(&ctx);
     if (dl->count == 0u) { validate_concrete_derive_fields(arena, prog, dl); }
+    *out_real = (MonoRealCounts){prog->struct_count, prog->enum_count,
+                                 prog->fn_count, prog->impl_count};
+    if (dl->count == 0u) {
+        seed_uninstantiated_generics(&ctx);
+        if (dl->count == 0u && prog->fn_count > out_real->fns) {
+            run_mono_fixpoint(&ctx);
+        }
+    }
     arena_release_top(arena, &sc);
 }

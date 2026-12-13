@@ -1243,3 +1243,47 @@ bool resolve_trait_call(RainArena *arena, const Program *prog, const TraitDef *t
     *out_ret = subst_self_type(arena, tm->ret_type, self_ty, 0u);
     return true;
 }
+
+void seed_placeholder_trait_impl(RainArena *arena, Program *prog, const char *trait_name,
+                                 TypeRef *target_ty, uint32_t line, DiagList *dl) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    assert(trait_name != NULL);
+    assert(target_ty != NULL);
+    const TraitDef *td = find_trait_def(prog, trait_name);
+    if (td == NULL || type_implements_trait(prog, trait_name, target_ty)) { return; }
+    ImplDef imp;
+    memset(&imp, 0, sizeof(imp));
+    strncpy(imp.trait_name, trait_name, RAIN_IDENT_LEN_MAX - 1u);
+    strncpy(imp.origin_module, prog->module_name, RAIN_IDENT_LEN_MAX - 1u);
+    imp.target_type = target_ty;
+    imp.line = line;
+    if (!prog_push_impl(arena, prog, imp)) {
+        diag_add(dl, "R003", line, 1u, "too many impls during template check", "split module");
+        return;
+    }
+    for (uint32_t m = 0u; m < td->method_count; m++) {
+        const FnDef *tm = &td->methods[m];
+        FnDef fn = *tm;
+        build_impl_fn_name(td->name, target_ty, tm->name, fn.name);
+        strncpy(fn.origin_module, prog->module_name, RAIN_IDENT_LEN_MAX - 1u);
+        fn.is_pub = false;
+        fn.is_extern = true;
+        fn.type_param_count = 0u;
+        fn.generic_param_count = tm->region_param_count;
+        if (tm->param_count > 0u) {
+            fn.params = (ParamDef *)arena_alloc(arena, sizeof(ParamDef) * (size_t)tm->param_count);
+            for (uint32_t p = 0u; p < tm->param_count; p++) {
+                fn.params[p] = tm->params[p];
+                fn.params[p].type_ref = subst_self_type(arena, tm->params[p].type_ref,
+                                                        target_ty, 0u);
+            }
+        }
+        fn.ret_type = subst_self_type(arena, tm->ret_type, target_ty, 0u);
+        if (!prog_push_fn(arena, prog, fn)) {
+            diag_add(dl, "R003", line, 1u, "too many functions during template check",
+                     "split module");
+            return;
+        }
+    }
+}

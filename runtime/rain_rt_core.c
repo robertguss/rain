@@ -84,17 +84,26 @@ void rain_cleanup_pop_to(uint32_t mark) {
 }
 _Noreturn void rain_trap(int64_t code) {
     Rain_Unwind *unwind = rain_existing_unwind();
-    if (unwind && unwind->isolate_top > 0u) {
-        uint32_t idx = unwind->isolate_top - 1u;
-        uint32_t mark = unwind->isolates[idx].cleanup_mark;
-        unwind->isolates[idx].trap_code = code;
-        while (unwind->cleanup_top > mark) {
-            unwind->cleanup_top -= 1u;
-            Rain_CleanupEntry ce = unwind->cleanups[unwind->cleanup_top];
-            ce.fn(ce.ctx);
+    if (unwind) {
+        while (unwind->isolate_top > 0u &&
+               unwind->isolates[unwind->isolate_top - 1u].unwinding) {
+            unwind->isolate_top -= 1u;
+            unwind->isolates[unwind->isolate_top].unwinding = false;
         }
-        unwind->isolate_top = idx;
-        longjmp(unwind->isolates[idx].jb, 1);
+        if (unwind->isolate_top > 0u) {
+            uint32_t idx = unwind->isolate_top - 1u;
+            uint32_t mark = unwind->isolates[idx].cleanup_mark;
+            unwind->isolates[idx].trap_code = code;
+            unwind->isolates[idx].unwinding = true;
+            while (unwind->cleanup_top > mark) {
+                unwind->cleanup_top -= 1u;
+                Rain_CleanupEntry ce = unwind->cleanups[unwind->cleanup_top];
+                ce.fn(ce.ctx);
+            }
+            unwind->isolates[idx].unwinding = false;
+            unwind->isolate_top = idx;
+            longjmp(unwind->isolates[idx].jb, 1);
+        }
     }
     abort();
 }
@@ -240,6 +249,23 @@ RainRes_Float64_Int rain_slice_parse_float(Rain_Slice s) {
     if (!valid)
         return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };
     return (RainRes_Float64_Int){ .is_ok = true, .ok = v };
+}
+bool rain_slice_ct_eq(Rain_Slice a, Rain_Slice b) {
+    static const uint8_t zero_byte = 0u;
+    const volatile uint8_t *pa = a.len > 0u ? (const volatile uint8_t *)a.ptr : &zero_byte;
+    const volatile uint8_t *pb = b.len > 0u ? (const volatile uint8_t *)b.ptr : &zero_byte;
+    uint32_t max_len = a.len > b.len ? a.len : b.len;
+    volatile uint32_t acc = a.len ^ b.len;
+    for (uint32_t i = 0u; i < max_len; i++) {
+        uint32_t ia = i < a.len ? i : 0u;
+        uint32_t ib = i < b.len ? i : 0u;
+        uint8_t ma = (uint8_t)(0u - (uint32_t)(i < a.len));
+        uint8_t mb = (uint8_t)(0u - (uint32_t)(i < b.len));
+        uint8_t ba = (uint8_t)(pa[ia] & ma);
+        uint8_t bb = (uint8_t)(pb[ib] & mb);
+        acc |= (uint32_t)(ba ^ bb);
+    }
+    return acc == 0u;
 }
 int g_rain_argc = 0;
 char **g_rain_argv = NULL;

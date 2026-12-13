@@ -2,9 +2,9 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Remediation Roadmap (`0.8.2-dev`, Phases 0–4)
+## Current Phase: Remediation Roadmap (`0.8.2-dev`, Phase 0 Complete; Phases 1–4 Remaining)
 
-Rain is executing the locked remediation roadmap in [`docs/ROADMAP.md`](docs/ROADMAP.md) — starting with **Phase 0** (closing reproduced Stage-0 soundness bugs and runtime/crypto correctness bugs), followed by **Phase 1** (pruning `stage1/` and Stage-0 sediment to restore `< 2 min` fast checks), **Phase 2** (hardening VOPR, `--emit-certs`, formal models, and reproducible benchmarks), **Phase 3** (runtime resilience, tooling, and general-purpose `std/`), and **Phase 4** (self-hosting decision gate).
+Rain is executing the locked remediation roadmap in [`docs/ROADMAP.md`](docs/ROADMAP.md) — **Phase 0** (Stage-0 soundness & runtime/crypto correctness fixes + `tests/pr10_phase0_soundness.py`) is complete; next is **Phase 1** (pruning `stage1/` and Stage-0 sediment to restore `< 2 min` fast checks), followed by **Phase 2** (hardening VOPR, `--emit-certs`, formal models, and reproducible benchmarks), **Phase 3** (runtime resilience, tooling, and general-purpose `std/`), and **Phase 4** (self-hosting decision gate).
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Architectural pillars, non-goals, and pre-1.0 SemVer policy.

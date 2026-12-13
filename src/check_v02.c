@@ -571,9 +571,39 @@ static void check_match_enum_pat(Checker *ck, MatchArm *arm, const TypeRef *sty,
     }
 }
 
+static bool wild_covers_linear(const Program *prog, const TypeRef *sty, const MatchCov *cov) {
+    assert(prog != NULL);
+    assert(sty != NULL);
+    assert(cov != NULL);
+    if (strcmp(sty->name, "Result") == 0 && sty->arg0 != NULL && sty->arg1 != NULL) {
+        bool ok_lin = !cov->seen_ok && type_is_linear(prog, sty->arg0, 0u);
+        bool err_lin = !cov->seen_err && type_is_linear(prog, sty->arg1, 0u);
+        return ok_lin || err_lin;
+    }
+    const EnumDef *ed = find_enum_def(prog, sty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            if (cov->seen_var[v]) { continue; }
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (type_is_linear(prog, ed->variants[v].fields[f], 0u)) { return true; }
+            }
+        }
+        return false;
+    }
+    return type_is_linear(prog, sty, 0u);
+}
+
 static void check_match_arm_pat(Checker *ck, MatchArm *arm, const TypeRef *sty,
                                 Env *aenv, MatchCov *cov, uint32_t scope_depth) {
-    if (arm->kind == PAT_WILD) { cov->has_wild = true; return; }
+    if (arm->kind == PAT_WILD) {
+        if (wild_covers_linear(ck->prog, sty, cov)) {
+            diag_add(ck->dl, "R201", arm->line, 1u,
+                     "cannot discard linear value with wildcard '_' match arm",
+                     "match and consume every linear variant explicitly");
+        }
+        cov->has_wild = true;
+        return;
+    }
     if (arm->kind == PAT_INT) {
         if (!type_eq(sty, &TY_INT)) {
             diag_add(ck->dl, "R303", arm->line, 1u, "Int pattern on non-Int match", "match Int");
@@ -679,6 +709,10 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         bool aret = check_block(ck, arm->body, arm->body_count, aenv, ret_ty, effs,
                                 scope_depth + 1u);
         any_mut = any_mut || ck->when_mutated;
+        for (uint32_t k = 0u; k < env->count; k++) {
+            merge_arena_monotonic(ck, &env->items[k], aenv->items[k].arena_removed,
+                                  aenv->items[k].arena_infallible, arm->line, 1u);
+        }
         if (!aret) {
             all_ret = false;
             check_unconsumed_from(ck, aenv, env->count, arm->line, "match arm exit");
@@ -698,10 +732,6 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
             for (uint32_t k = 0u; k < env->count; k++) {
                 merge_loans(&ck->env_arena, &env->items[k].loans, &aenv->items[k].loans);
                 merged_moved[k] = merged_moved[k] || aenv->items[k].moved;
-                env->items[k].arena_removed = env->items[k].arena_removed ||
-                                              aenv->items[k].arena_removed;
-                env->items[k].arena_infallible = env->items[k].arena_infallible ||
-                                                 aenv->items[k].arena_infallible;
             }
             intersect_cown_neqs(ref_env, aenv);
         }

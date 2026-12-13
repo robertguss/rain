@@ -3118,7 +3118,7 @@ static bool check_iv_block(IChecker *ic, Stmt **stmts, uint32_t count, IState *s
 }
 
 void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cert_path,
-                                DiagList *dl) {
+                                uint32_t real_fn_count, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
@@ -3138,7 +3138,8 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cer
         FnDef *fn = &prog->fns[i];
         if (fn->is_extern || fn->is_derived) { continue; }
         iv_sc.offset_bytes = 0u;
-        IChecker ic = {&iv_sc, prog, dl, fn->effects, 0u, NULL, cert_out, fn->name, &cert_count};
+        FILE *fn_certs = i < real_fn_count ? cert_out : NULL;
+        IChecker ic = {&iv_sc, prog, dl, fn->effects, 0u, NULL, fn_certs, fn->name, &cert_count};
         IState *s = istate_new(&iv_sc);
         for (uint32_t p = 0u; p < fn->param_count; p++) {
             istate_push(s, fn->params[p].name, fn->params[p].type_ref, iv_top());

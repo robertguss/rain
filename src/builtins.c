@@ -312,14 +312,14 @@ static TypeRef *check_slice_builtin(Checker *ck, Expr *e, Env *env,
         return &TY_RES_INT;
     }
     if (e->u.call.arg_count != 2u) {
-        diag_add(ck->dl, "R309", e->line, e->col, "slice_eq expects 2 Slice arguments",
+        diag_add(ck->dl, "R309", e->line, e->col, "slice comparison expects 2 Slice arguments",
                  "pass two slices");
         return &TY_BOOL;
     }
     TypeRef *a = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
     TypeRef *b = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
     if (strcmp(a->name, "Slice") != 0 || strcmp(b->name, "Slice") != 0) {
-        diag_add(ck->dl, "R303", e->line, e->col, "slice_eq expects (Slice, Slice)",
+        diag_add(ck->dl, "R303", e->line, e->col, "slice comparison expects (Slice, Slice)",
                  "pass two slices");
     }
     return &TY_BOOL;
@@ -927,7 +927,7 @@ static bool check_builtin_dispatch(Checker *ck, Expr *e, Env *env, TypeRef *ret_
     }
     if (strcmp(c, "str_slice") == 0 || strcmp(c, "slice_len") == 0 ||
         strcmp(c, "slice_print") == 0 || strcmp(c, "slice_byte_at") == 0 ||
-        strcmp(c, "slice_eq") == 0) {
+        strcmp(c, "slice_eq") == 0 || strcmp(c, "slice_ct_eq") == 0) {
         *out_type = check_slice_builtin(ck, e, env, ret_ty, effs);
         return true;
     }

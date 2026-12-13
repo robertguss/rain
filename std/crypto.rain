@@ -429,23 +429,7 @@ pub fn hmac_sha256_hex[rk, rm](key: Slice(rk), msg: Slice(rm)) -> Result(Bytes, 
 }
 
 pub fn ct_eq[r1, r2](a: Slice(r1), b: Slice(r2)) -> Bool {
-    let na = slice_len(a)
-    let nb = slice_len(b)
-    var diff = na ^ nb
-    let lim = if_min(na, nb)
-    for i in 0 .. lim {
-        if i < na and i < nb {
-            diff = diff | (a[i] ^ b[i])
-        }
-    }
-    return diff == 0
-}
-
-fn if_min(a: Int, b: Int) -> Int {
-    if a < b {
-        return a
-    }
-    return b
+    return slice_ct_eq(a, b)
 }
 
 fn crypto_err_code(e: CryptoError) -> Int {

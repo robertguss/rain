@@ -653,7 +653,6 @@ struct Stmt {
 
 enum {
     EFF_NET = 1u << 0,
-    EFF_ALLOC = 1u << 1,
     EFF_PANIC = 1u << 2,
     EFF_FILES = 1u << 3,
     EFF_CLOCK = 1u << 4,
@@ -814,7 +813,17 @@ bool wire_struct_layout_ok(const Program *prog, const StructDef *sd, uint32_t de
                            uint32_t *out_size);
 bool wire_field_offset(const Program *prog, const StructDef *sd, const char *fname,
                        uint32_t *out_off, const FieldDef **out_fd);
-void monomorphize_program(RainArena *arena, Program *prog, DiagList *dl);
+typedef struct {
+    uint32_t structs;
+    uint32_t enums;
+    uint32_t fns;
+    uint32_t impls;
+} MonoRealCounts;
+
+void monomorphize_program(RainArena *arena, Program *prog, MonoRealCounts *out_real,
+                          DiagList *dl);
+void seed_placeholder_trait_impl(RainArena *arena, Program *prog, const char *trait_name,
+                                 TypeRef *target_ty, uint32_t line, DiagList *dl);
 void compute_sync_callgraph(RainArena *arena, Program *prog);
 void seed_and_validate_traits(RainArena *arena, Program *prog, DiagList *dl);
 void validate_all_derives_syntax(const Program *prog, DiagList *dl);
@@ -899,7 +908,7 @@ void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl);
 void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagList *dl);
 ParamMode builtin_param_mode(const char *c, uint32_t idx);
 void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cert_path,
-                                DiagList *dl);
+                                uint32_t real_fn_count, DiagList *dl);
 bool emit_iface(const Program *prog, const char *out_path, const char *debug_path, DiagList *dl);
 bool emit_c17(RainArena *arena, const Program *prog, const char *out_path, EmitMode mode,
               const char *src_path, bool emit_lines, DiagList *dl);

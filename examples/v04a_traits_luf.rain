@@ -83,7 +83,7 @@ fn parse_frame_at[r](buf: Slice(r), off: Int) -> Int {
     return -1
 }
 
-fn run_demo() -> Result(Int, Int) with Alloc {
+fn run_demo() -> Result(Int, Int) {
     var sum = 0
     with var xs = try list_new(Pair, 4) {
         let p1 = Pair { k: 10, v: 20 }
@@ -151,7 +151,7 @@ test "traits and luf end-to-end" {
     expect_eq(parse_frame_at(raw, 0), 12)
 }
 
-fn main() -> Int with Alloc, Stdio {
+fn main() -> Int with Stdio {
     let ans = unwrap_or(run_demo(), -1)
     print_int(ans)
     return 0

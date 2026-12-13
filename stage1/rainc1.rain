@@ -2563,7 +2563,7 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
             }
             rty = 1
         }
-    } else if try Resolve.slice_is(read src, ct.start, ct.len, read b_se) {
+    } else if try Resolve.slice_is(read src, ct.start, ct.len, read b_se) or slice_eq(name, str_slice("slice_ct_eq")) {
         rty = 2
     }
     else if try Resolve.slice_is(read src, ct.start, ct.len, read b_seb) {
@@ -5026,6 +5026,7 @@ fn emit_runtime_helpers_c(out: inout ByteBuf) -> Result(Unit, Int) {
     _ = try emit_str(inout out, read find)
     let b5 = "static inline int64_t rain_slice_len(Rain_Slice s) { return (int64_t)s.len; }\n"
     let b6 = "static inline bool rain_slice_eq(Rain_Slice a, Rain_Slice b) { return a.len == b.len && (a.len == 0u || memcmp(a.ptr, b.ptr, a.len) == 0); }\n"
+    let b6c = "static inline bool rain_slice_ct_eq(Rain_Slice a, Rain_Slice b) { static const uint8_t z = 0u; const volatile uint8_t *pa = a.len ? (const volatile uint8_t *)a.ptr : &z; const volatile uint8_t *pb = b.len ? (const volatile uint8_t *)b.ptr : &z; uint32_t m = a.len > b.len ? a.len : b.len; volatile uint32_t acc = a.len ^ b.len; for (uint32_t i = 0u; i < m; i++) { uint8_t ba = (uint8_t)(pa[i < a.len ? i : 0u] & (uint8_t)(0u - (uint32_t)(i < a.len))); uint8_t bb = (uint8_t)(pb[i < b.len ? i : 0u] & (uint8_t)(0u - (uint32_t)(i < b.len))); acc |= (uint32_t)(ba ^ bb); } return acc == 0u; }\n"
     let b7 = "static inline bool rain_slice_eq_bytes(Rain_Slice s, const Rain_Bytes *b) { return s.len == b->len && (s.len == 0u || memcmp(s.ptr, b->data, s.len) == 0); }\n"
     _ = try emit_str(inout out, read b1)
     _ = try emit_str(inout out, read b2)
@@ -5033,6 +5034,7 @@ fn emit_runtime_helpers_c(out: inout ByteBuf) -> Result(Unit, Int) {
     _ = try emit_str(inout out, read b4)
     _ = try emit_str(inout out, read b5)
     _ = try emit_str(inout out, read b6)
+    _ = try emit_str(inout out, read b6c)
     _ = try emit_str(inout out, read b7)
     let grow = "static inline bool rain_buf_grow(Rain_ByteBuf *b, uint32_t add) {\n    uint64_t need = (uint64_t)b->len + add;\n    if (need <= b->cap) return true;\n    if (need > 16777216u) return false;\n    uint32_t cap = b->cap ? b->cap : 16u;\n    while (cap < need) cap *= 2u;\n    if (cap > 16777216u) cap = 16777216u;\n    uint8_t *data = realloc(b->data, cap);\n    if (!data) return false;\n    b->data = data;\n    b->cap = cap;\n    return true;\n}\n"
     _ = try emit_str(inout out, read grow)

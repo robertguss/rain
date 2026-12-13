@@ -6,7 +6,7 @@ Rain compiles to C17 via a zero-dependency C17 compiler (`rainc`) and C17 runtim
 
 **[Documentation Site](https://robertguss.github.io/rain/)** · **[Language Reference](docs/REFERENCE.md)** · **[Charter](docs/CHARTER.md)** · **[Roadmap](docs/ROADMAP.md)** · **[TigerStyle](docs/STYLE.md)**
 
-> **Status: Experimental Pre-1.0 (`0.8.2-dev`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Not ready for production or external developer adoption. Rain is currently executing an audit-driven remediation roadmap ([`docs/ROADMAP.md`](docs/ROADMAP.md), Phases 0–4) to close reproduced Stage-0 soundness bugs, remove legacy `stage1/` drag, replace verification theater with hard invariants, and mature the runtime, tooling, and `std/`.
+> **Status: Experimental Pre-1.0 (`0.8.2-dev`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Not ready for production or external developer adoption. Rain is executing an audit-driven remediation roadmap ([`docs/ROADMAP.md`](docs/ROADMAP.md)): **Phase 0** (Stage-0 soundness & runtime/crypto correctness fixes) is complete; **Phases 1–4** remain (pruning `stage1/` drag, replacing verification theater with hard invariants, and maturing the runtime, tooling, and `std/`).
 
 ---
 
@@ -61,8 +61,8 @@ Two concurrent tasks acquire `(alice, bob)` and `(bob, alice)` in opposite order
 
 ## Architecture & Current Reality
 
-- **Memory model:** Flat call-site modes (`read`, `inout`, `take`), signature-only lexical regions (`[r]`), 32-byte SSO auto-dropped `Bytes`, monotonic `Arena(T)` + generational `Pool(T)`, and must-consume `Linear` resources (`with ... close`, `defer`). *(Known Stage-0 soundness bugs in `cown_neq` shadowing, `_` linear matches, and loop-branch monotonic `Arena` joins are scheduled first in Phase 0.)*
-- **Concurrency & capabilities:** Scoped `with cown` + `when`, structured `scope { spawn ... }` over cooperative M:N fibers (`epoll` on Linux, `kqueue` on macOS), and lexical effect clauses (`with Net, Files, Clock, Env, Stdio, Entropy, Process, Signal, Ffi, Panic`). *(Entry-module enforcement on non-`Ffi` OS handlers and `Alloc` tracking are slated for Phase 0; runtime blocking-syscall and `abort()` cleanup is slated for Phase 3.)*
+- **Memory model:** Flat call-site modes (`read`, `inout`, `take`), signature-only lexical regions (`[r]`), 32-byte SSO auto-dropped `Bytes`, monotonic `Arena(T)` + generational `Pool(T)`, and must-consume `Linear` resources (`with ... close`, `defer`).
+- **Concurrency & capabilities:** Scoped `with cown` + `when`, structured `scope { spawn ... }` over cooperative M:N fibers (`epoll` on Linux, `kqueue` on macOS), and lexical effect clauses (`with Net, Files, Clock, Env, Stdio, Entropy, Process, Signal, Ffi, Panic`) with real OS handlers restricted to the entry module. *(Runtime blocking-syscall and `abort()` cleanup is slated for Phase 3.)*
 - **Built-in deterministic simulator (`rain sim`):** Single-token cooperative scheduler injecting simulated network, file, clock, crash, and OOM faults with 1-minimal trace shrinking. *(Known limits: 4,096-event cap and plaintext TLS bypass in sim mode, tracked in Phase 2.)*
 - **Compiler & toolchain:** Zero-dependency C17 Stage-0 compiler ([`src/`](src/)) + C17 runtime archive ([`runtime/`](runtime/)), invoked by a Python 3 CLI ([`tools/rain.py`](tools/rain.py)) requiring `clang` and `ar` on macOS (Apple Silicon) or Linux. All build artifacts live in `$RAIN_CACHE_DIR` (`~/.cache/rain`), leaving `0` bytes in your repo.
 - **Formal models & verification (`formal/`, `grammar/`):**

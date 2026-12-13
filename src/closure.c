@@ -287,7 +287,8 @@ TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
     }
     for (uint32_t i = 0u; i < env->count; i++) {
         merge_loans(&ck->env_arena, &env->items[i].loans, &cenv->items[i].loans);
-        if (cenv->items[i].arena_infallible) { env->items[i].arena_infallible = true; }
+        merge_arena_monotonic(ck, &env->items[i], cenv->items[i].arena_removed,
+                              cenv->items[i].arena_infallible, e->line, e->col);
     }
     return ty;
 }

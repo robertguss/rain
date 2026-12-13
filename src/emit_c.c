@@ -1643,6 +1643,7 @@ static void emit_expr_isolate(Emitter *em, const Expr *e, const char *ct, const 
     fprintf(o, "    if (_iso_i_%u >= RAIN_ISOLATE_MAX) abort();\n", iid);
     fprintf(o, "    g_rain_isolates[_iso_i_%u].cleanup_mark = g_rain_cleanup_top;\n", iid);
     fprintf(o, "    g_rain_isolates[_iso_i_%u].trap_code = 0LL;\n", iid);
+    fprintf(o, "    g_rain_isolates[_iso_i_%u].unwinding = false;\n", iid);
     fprintf(o, "    if (setjmp(g_rain_isolates[_iso_i_%u].jb) == 0) {\n", iid);
     uint32_t p_id = em->iso_id;
     uint32_t p_mg = em->iso_saved_managed;

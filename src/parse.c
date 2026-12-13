@@ -1643,7 +1643,7 @@ static FnDef parse_fn_sig_core(Parser *p, bool is_pub, const char *mod_name, boo
             } else if (bit == 0u) {
                 diag_add(p->dl, "R501", ef.line, ef.col,
                          "unknown effect in function signature",
-                         "valid: Net, Files, Clock, Env, Stdio, Alloc, Panic, Ffi, "
+                         "valid: Net, Files, Clock, Env, Stdio, Panic, Ffi, "
                          "Entropy, Process, Signal");
             } else {
                 fd.effects |= bit;

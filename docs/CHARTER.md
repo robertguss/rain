@@ -33,7 +33,7 @@ Rain is an experimental, pre-1.0 **native systems programming language** targeti
 ### Pillar 3 — Safe Concurrency: Scoped `Cown`s + Structured `scope` + Lexical Effects
 - **Shared mutable state:** Scoped `with cown name = init { ... }` + `when (read a, inout b) { ... }` replaces raw mutexes. Runtime acquisition sorts cown addresses canonically to prevent lock-ordering deadlocks, paired with static nested-`when` / ABBA checks (`R606`).
 - **Structured fork-join & uncolored I/O:** `scope { spawn [reads, take moved, var writes] { ... } }` runs structured concurrent tasks backed by M:N cooperative fibers over `epoll` (Linux) / `kqueue` (macOS) when an evented `Net` handler is active — without `async`/`await` function coloring.
-- **Lexical effects:** Effect clauses (`with Net, Files, Clock, Env, Stdio, Entropy, Process, Signal, Ffi, Panic`) and `handle` / `isolate` blocks separate pure computation from OS capabilities and trapping operations. *(Closing current entry-module capability enforcement gaps is Phase 0 in [`docs/ROADMAP.md`](ROADMAP.md).)*
+- **Lexical effects:** Effect clauses (`with Net, Files, Clock, Env, Stdio, Entropy, Process, Signal, Ffi, Panic`) and `handle` / `isolate` blocks separate pure computation from OS capabilities and trapping operations; real OS handlers are restricted to the entry module while libraries may install `Mock*` handlers or declare `with <Effect>`.
 
 ### Pillar 4 — Explicit Capabilities & Audited C-ABI FFI
 - Capabilities enter explicitly through effect rows and lexical handlers (swappable with deterministic mocks in `test` and `rain sim`).

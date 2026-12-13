@@ -166,6 +166,8 @@ void check_decl_type_wf_in_fn(Checker *ck, const TypeRef *ty, uint32_t line);
 void check_map_set_key_sync(Checker *ck, const TypeRef *kt, uint32_t line, uint32_t col);
 void clear_var_cown_neqs(Env *env, const char *name);
 void intersect_cown_neqs(Env *dst, const Env *other);
+void merge_arena_monotonic(Checker *ck, VarBind *dst, bool removed, bool infallible,
+                           uint32_t line, uint32_t col);
 bool is_foreign_linear(const Program *prog, const StructDef *sd);
 bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
                                uint32_t effs, uint32_t *out_missing_eff);

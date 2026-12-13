@@ -43,7 +43,12 @@ enum {
 enum { RAIN_ISOLATE_MAX = 32u, RAIN_CLEANUP_MAX = 512u };
 typedef void (*Rain_CleanupFn)(void *);
 typedef struct { Rain_CleanupFn fn; void *ctx; } Rain_CleanupEntry;
-typedef struct { jmp_buf jb; uint32_t cleanup_mark; int64_t trap_code; } Rain_IsolateFrame;
+typedef struct {
+    jmp_buf jb;
+    uint32_t cleanup_mark;
+    int64_t trap_code;
+    bool unwinding;
+} Rain_IsolateFrame;
 typedef struct {
     Rain_CleanupEntry cleanups[RAIN_CLEANUP_MAX];
     Rain_IsolateFrame isolates[RAIN_ISOLATE_MAX];
@@ -292,6 +297,7 @@ RainRes_Unit_Int rain_bytes_append(Rain_Bytes *d, const Rain_Bytes *s);
 RainRes_Unit_Int rain_bytes_append_int(Rain_Bytes *d, int64_t n);
 RainRes_Bytes_Int rain_bytes_from_slice(Rain_Slice s);
 bool rain_slice_eq_bytes(Rain_Slice s, const Rain_Bytes *b);
+bool rain_slice_ct_eq(Rain_Slice a, Rain_Slice b);
 RainRes_Int_Int rain_slice_find_byte(Rain_Slice s, int64_t start, int64_t ch);
 RainRes_Int_Int rain_slice_parse_int(Rain_Slice s);
 bool rain_buf_grow(Rain_ByteBuf *b, uint32_t add);

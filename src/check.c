@@ -46,9 +46,26 @@ void env_push(Checker *ck, Env *env, VarBind bind, uint32_t line) {
         }
         env->items = next;
     }
+    if (env->cown_neq_count > 0u) {
+        clear_var_cown_neqs(env, bind.name);
+    }
     bind.env_index = env->count;
     env->items[env->count] = bind;
     env->count += 1u;
+}
+
+void merge_arena_monotonic(Checker *ck, VarBind *dst, bool removed, bool infallible,
+                           uint32_t line, uint32_t col) {
+    assert(ck != NULL);
+    assert(dst != NULL);
+    bool had_both = dst->arena_removed && dst->arena_infallible;
+    dst->arena_removed = dst->arena_removed || removed;
+    dst->arena_infallible = dst->arena_infallible || infallible;
+    if (!had_both && dst->arena_removed && dst->arena_infallible) {
+        diag_add(ck->dl, "R109", line, col,
+                 "cannot mix arena_remove and infallible a[h] indexing on the same Arena",
+                 "use Pool(T) for removable slots or arena_get(read a, h)");
+    }
 }
 
 void owner_region_for_var(const VarBind *bind, char out[RAIN_IDENT_LEN_MAX]) {
@@ -2070,6 +2087,8 @@ static bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         check_unconsumed_from(ck, eenv, env->count, st->line, "else block exit");
     }
     for (uint32_t k = 0u; k < env->count; k++) {
+        bool rem = tenv->items[k].arena_removed || eenv->items[k].arena_removed;
+        bool inf = tenv->items[k].arena_infallible || eenv->items[k].arena_infallible;
         if (!tret && !eret) {
             if (env->items[k].is_linear && tenv->items[k].moved != eenv->items[k].moved) {
                 diag_add(ck->dl, "R203", st->line, st->col,
@@ -2079,15 +2098,12 @@ static bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
             merge_loans(&ck->env_arena, &env->items[k].loans, &tenv->items[k].loans);
             merge_loans(&ck->env_arena, &env->items[k].loans, &eenv->items[k].loans);
             env->items[k].moved = tenv->items[k].moved || eenv->items[k].moved;
-            env->items[k].arena_removed = tenv->items[k].arena_removed ||
-                                          eenv->items[k].arena_removed;
-            env->items[k].arena_infallible = tenv->items[k].arena_infallible ||
-                                             eenv->items[k].arena_infallible;
         } else if (tret && !eret) {
             env->items[k] = eenv->items[k];
         } else if (eret && !tret) {
             env->items[k] = tenv->items[k];
         }
+        merge_arena_monotonic(ck, &env->items[k], rem, inf, st->line, st->col);
     }
     if (!tret && !eret) {
         copy_cown_neqs(env, tenv);
@@ -2458,9 +2474,8 @@ static void check_loop_body_post(Checker *ck, const Stmt *st, Env *env, Env *len
                      "declare and close the linear variable inside the loop body");
         }
         merge_loans(&ck->env_arena, &env->items[k].loans, &lenv->items[k].loans);
-        env->items[k].arena_removed = env->items[k].arena_removed || lenv->items[k].arena_removed;
-        env->items[k].arena_infallible = env->items[k].arena_infallible ||
-                                         lenv->items[k].arena_infallible;
+        merge_arena_monotonic(ck, &env->items[k], lenv->items[k].arena_removed,
+                              lenv->items[k].arena_infallible, st->line, st->col);
     }
     intersect_cown_neqs(env, lenv);
 }
@@ -2675,12 +2690,18 @@ static bool valid_effect_handler(uint32_t bit, const char *h) {
         return strcmp(h, "MockProcess") == 0 || strcmp(h, "OsProcess") == 0;
     }
     if (bit == EFF_SIGNAL) { return strcmp(h, "MockSignal") == 0 || strcmp(h, "OsSignal") == 0; }
-    if (bit == EFF_ALLOC) {
-        return strcmp(h, "SysAlloc") == 0 || strcmp(h, "HeapAlloc") == 0 ||
-               strcmp(h, "MockAlloc") == 0;
-    }
     if (bit == EFF_FFI) { return strcmp(h, "AuditedFfi") == 0; }
     return false;
+}
+
+static bool is_real_os_handler(const char *h) {
+    assert(h != NULL);
+    return strcmp(h, "OsFiles") == 0 || strcmp(h, "OsClock") == 0 ||
+           strcmp(h, "OsEnv") == 0 || strcmp(h, "OsStdio") == 0 ||
+           strcmp(h, "OsEntropy") == 0 || strcmp(h, "OsProcess") == 0 ||
+           strcmp(h, "OsSignal") == 0 || strcmp(h, "Blocking") == 0 ||
+           strcmp(h, "IoUring") == 0 || strcmp(h, "Loopback") == 0 ||
+           strcmp(h, "AuditedFfi") == 0;
 }
 
 static bool check_stmt_handle(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
@@ -2695,10 +2716,14 @@ static bool check_stmt_handle(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         diag_add(ck->dl, "R501", st->line, st->col,
                  "unknown capability effect or invalid handler name in 'handle'",
                  "use valid effect/handler pair (e.g. handle Net with Blocking/MockNet)");
-    } else if (added == EFF_FFI && ck->prog->is_lib_module) {
-        diag_add(ck->dl, "R502", st->line, st->col,
-                 "handle Ffi with AuditedFfi is only permitted in the entry module",
-                 "expose 'with Ffi' on public functions so callers opt in explicitly");
+    } else if (ck->prog->is_lib_module && is_real_os_handler(st->u.handle_st.handler)) {
+        const char *code = (added == EFF_FFI) ? "R502" : "R501";
+        char msg[180];
+        snprintf(msg, sizeof(msg),
+                 "handle %s with %s is only permitted in the entry module",
+                 st->u.handle_st.effect, st->u.handle_st.handler);
+        diag_add(ck->dl, code, st->line, st->col, msg,
+                 "expose the capability in 'with ...' on public functions so callers opt in");
     }
     Env *henv = env_clone(ck, env);
     bool bumped = ck->managed_depth < RAIN_TABLE_HARD_MAX;
@@ -3983,7 +4008,8 @@ void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagL
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
-    monomorphize_program(arena, prog, dl);
+    MonoRealCounts real = {0u, 0u, 0u, 0u};
+    monomorphize_program(arena, prog, &real, dl);
     if (dl->count != 0u) {
         return;
     }
@@ -4014,6 +4040,10 @@ void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagL
     arena_release_top(arena, &env_sc);
     verify_post_sync_callgraph(arena, prog, dl);
     if (dl->count == 0u) {
-        check_intervals_and_bounds(arena, prog, cert_path, dl);
+        check_intervals_and_bounds(arena, prog, cert_path, real.fns, dl);
     }
+    prog->struct_count = real.structs;
+    prog->enum_count = real.enums;
+    prog->fn_count = real.fns;
+    prog->impl_count = real.impls;
 }

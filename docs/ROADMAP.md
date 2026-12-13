@@ -8,31 +8,31 @@ This document is the locked macro remediation roadmap for Rain (`0.8.2-dev`, unb
 
 ## Current Baseline (`0.8.2-dev`)
 
-- **Working core:** Zero-dependency C17 Stage-0 compiler (`src/`), extracted C17 runtime archive (`runtime/`), global content-addressed LRU cache (`~/.cache/rain`, `0` bytes repo bloat), relocatable CLI (`bin/rain`, `tools/install_prefix.py`, `packaging/homebrew/rain.rb`), audited FFI manifest/constructor/FP-state checks, `38` Lean 4 locked theorems + `18` tamper checks, dual TLA+ TLC models, `12` pure-Rain `std/` modules, and `43` examples passing under ASan/UBSan/TSan and VOPR simulation.
-- **Open trust blockers (audited at `c952f79`):** Six reproduced Stage-0 soundness/correctness bugs in safe Rain, three immediate runtime/crypto bugs, `stage1/` architectural dead end (`8,542` LOC AST-less emitter rejecting `35/43` examples and pushing `--tier fast` to ~17 min), weakened VOPR/certificate/repair checks, and workload-shaped `std/` & CLI tooling gaps.
+- **Working core:** Zero-dependency C17 Stage-0 compiler (`src/`), extracted C17 runtime archive (`runtime/`), global content-addressed LRU cache (`~/.cache/rain`, `0` bytes repo bloat), relocatable CLI (`bin/rain`, `tools/install_prefix.py`, `packaging/homebrew/rain.rb`), audited FFI manifest/constructor/FP-state checks, entry-module OS capability enforcement, uninstantiated generic template checking, `38` Lean 4 locked theorems + `18` tamper checks, dual TLA+ TLC models, `12` pure-Rain `std/` modules, and `43` examples passing under ASan/UBSan/TSan and VOPR simulation.
+- **Remaining remediation backlog (Phases 1–4):** `stage1/` architectural dead end (`8,542` LOC AST-less emitter rejecting `35/43` examples and pushing `--tier fast` to ~16.5 min), Stage-0 builtin/scratch sediment, weakened VOPR/certificate/repair checks, and workload-shaped `std/` & CLI tooling gaps.
 
 ---
 
-## Phase 0 — Soundness, Correctness & Truth Stop-Bleeding *(Next — requires `/plan`)*
+## Phase 0 — Soundness, Correctness & Truth Stop-Bleeding *(Complete)*
 
-Close every reproduced safe-Rain soundness bug, fix immediate runtime/crypto defects, and eliminate overstated claims.
+Closed every reproduced safe-Rain soundness bug, fixed immediate runtime/crypto defects, and synced living documentation.
 
-- [ ] **Stage-0 soundness & compiler correctness (`src/`):**
-  - Clear `env->cown_neq_a/b` on `let` shadowing in `src/check.c` (closes live safe-Rain heap-UAF via `when (a, b)` aliasing).
-  - Reject wildcard `_` match arms on linear scrutinees with `R201` in `src/check_v02.c` (closes live linear resource leak).
-  - Reject `arena_removed && arena_infallible` contradictions across `if/else`, `match`, and loop joins in `src/check.c` and `src/check_v02.c` (closes live monotonic `Arena` ABA/leak bypass).
-  - Restrict all real OS capability handlers (`OsFiles`, `OsProcess`, `OsEnv`, `OsClock`, `OsStdio`, `OsEntropy`, `OsSignal`, `Blocking`, `IoUring`) to the entry module (matching `AuditedFfi` in `src/check.c`), and either enforce or remove dead `EFF_ALLOC`.
-  - Check uninstantiated generic bodies (or fail closed) instead of silently stripping broken generics in `src/mono.c`.
+- [x] **Stage-0 soundness & compiler correctness (`src/`):**
+  - Clear `env->cown_neq_a/b` on shadowing bindings in `env_push` (`src/check.c`) — closes live safe-Rain heap-UAF via `when (a, b)` aliasing.
+  - Reject wildcard `_` match arms covering any uncovered linear variant with `R201` (`src/check_v02.c`) — closes live linear resource leak.
+  - Reject `arena_removed && arena_infallible` contradictions across `if/else`, `match`, loop, `continue`/`break`, and closure joins via `merge_arena_monotonic` (`src/check.c`, `src/check_v02.c`, `src/closure.c`) — closes live monotonic `Arena` ABA/leak bypass.
+  - Restrict all real OS capability handlers (`OsFiles`, `OsProcess`, `OsEnv`, `OsClock`, `OsStdio`, `OsEntropy`, `OsSignal`, `Blocking`, `IoUring`, `Loopback`, `AuditedFfi`) to the entry module (`src/check.c`) and delete dead unenforced `EFF_ALLOC`.
+  - Check uninstantiated local generic functions, structs, and enums via opaque placeholder specializations truncated before C emission and excluded from `--emit-certs` (`src/mono.c`, `src/trait.c`, `src/check.c`, `src/interval.c`).
   - Fix `.raini` string constant double-escaping in `src/emit_rt.c` (`emit_iface_str_lit`).
-- [ ] **Immediate runtime & crypto fixes (`runtime/`, `std/crypto.rain`):**
-  - Replace `dup(root_fd)` with `openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)` in `runtime/rain_rt_v06.c` (closes concurrent `dir_list_dir` cursor race) and require `S_ISREG` in `rain_dir_open_file`.
-  - Decrement `unwind->isolate_top` before invoking cleanup callbacks in `runtime/rain_rt_core.c` (`rain_trap`).
-  - Lower `Crypto.ct_eq` to a compiler-barrier-protected constant-time runtime helper that does not short-circuit on `min(na, nb)` length (or remove constant-time claims).
-- [ ] **Exit gate:** All 6 reproduced Stage-0 exploits and 3 runtime/crypto bugs become permanent regression tests in `tests/` (proving rejection/fix under ASan/UBSan + `RAIN_CHECK_LEAKS=1`), and living docs match code reality.
+- [x] **Immediate runtime & crypto fixes (`runtime/`, `std/crypto.rain`):**
+  - Replace `dup(root_fd)` with `openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` in `runtime/rain_rt_v06.c` and enforce `O_NONBLOCK` + `S_ISREG` in `rain_dir_open_file` (rejecting dirs with `err(1)` and FIFOs/special files with `err(3)`).
+  - Guard `Rain_IsolateFrame` with an `unwinding` flag in `runtime/rain_rt_core.c` (`rain_trap`) so trapping cleanups unwind cleanly to enclosing isolates without clobbering `jmp_buf` on nested isolates.
+  - Lower `Crypto.ct_eq` to non-inline `rain_slice_ct_eq` (`slice_ct_eq`) in `runtime/rain_rt_core.c` using `volatile` reads and accumulator over `max(a.len, b.len)` bytes.
+- [x] **Exit gate:** Permanent positive + negative regression suite [`tests/pr10_phase0_soundness.py`](../tests/pr10_phase0_soundness.py) wired into `tests/run_all.py`; full `tests/run_all.py --tier fast` passed (`16m34s`, ASan/UBSan/TSan + `RAIN_CHECK_LEAKS=1` + `0` comments + TigerStyle + `0` repo bloat).
 
 ---
 
-## Phase 1 — Aggressive Pruning, Compiler Hygiene & Fast-Loop Recovery *(Pending `/plan`)*
+## Phase 1 — Aggressive Pruning, Compiler Hygiene & Fast-Loop Recovery *(Next — requires `/plan`)*
 
 Cut architectural drag and restore a fast edit-verify loop.
 

@@ -1813,10 +1813,28 @@ static void emit_iface_derive_prefix(FILE *o, const char derives[][RAIN_IDENT_LE
     fprintf(o, ") ");
 }
 
+static uint8_t decode_iface_rain_byte(const char *s, uint32_t len, uint32_t *idx) {
+    uint32_t i = *idx;
+    if (s[i] == '\\' && i + 1u < len) {
+        char e = s[i + 1u];
+        *idx = i + 2u;
+        if (e == 'n') { return (uint8_t)'\n'; }
+        if (e == 'r') { return (uint8_t)'\r'; }
+        if (e == 't') { return (uint8_t)'\t'; }
+        if (e == '\\') { return (uint8_t)'\\'; }
+        if (e == '"') { return (uint8_t)'"'; }
+        if (e == '0') { return 0u; }
+        return (uint8_t)e;
+    }
+    *idx = i + 1u;
+    return (uint8_t)s[i];
+}
+
 static void emit_iface_str_lit(FILE *o, const char *bytes, uint32_t length) {
     fputc('"', o);
-    for (uint32_t i = 0u; i < length; i++) {
-        unsigned char c = (unsigned char)bytes[i];
+    uint32_t i = 0u;
+    while (i < length) {
+        uint8_t c = decode_iface_rain_byte(bytes, length, &i);
         if (c == '\\') { fputs("\\\\", o); }
         else if (c == '"') { fputs("\\\"", o); }
         else if (c == '\n') { fputs("\\n", o); }

@@ -5985,10 +5985,10 @@ def check_phase2_typed_errors_and_map_err(cache_dir: pathlib.Path) -> None:
             "derive(Eq)\n"
             "enum E { Oom, Io(Int), Bad(Int) }\n"
             "fn to_io(c: Int) -> E { return E.Io(c) }\n"
-            "fn mk_buf(n: Int) -> Result(ByteBuf, E) with Alloc {\n"
+            "fn mk_buf(n: Int) -> Result(ByteBuf, E) {\n"
             "    return map_err(buf_new(n), |e| { return E.Oom })\n"
             "}\n"
-            "fn mk_bytes() -> Result(Bytes, E) with Alloc {\n"
+            "fn mk_bytes() -> Result(Bytes, E) {\n"
             "    with var b = try mk_buf(8) {\n"
             "        try map_err(buf_push_byte(inout b, 65), |e| { return E.Oom })\n"
             "        try map_err(buf_push_byte(inout b, 66), |e| { return E.Oom })\n"
@@ -5999,7 +5999,7 @@ def check_phase2_typed_errors_and_map_err(cache_dir: pathlib.Path) -> None:
             "fn map_gen[T](r: Result(T, Int)) -> Result(T, E) {\n"
             "    return map_err(r, |c| { return E.Bad(c) })\n"
             "}\n"
-            "fn main() -> Int with Alloc {\n"
+            "fn main() -> Int {\n"
             "    var calls = 0\n"
             "    let r_ok: Result(Int, Int) = ok(40)\n"
             "    let m_ok = map_err(r_ok, |c| { calls = calls +% 1\n return E.Bad(c) })\n"
@@ -6021,11 +6021,11 @@ def check_phase2_typed_errors_and_map_err(cache_dir: pathlib.Path) -> None:
             raise AssertionError(f"map_err positive run failed: {run_pos.stdout} {run_pos.stderr}")
         neg_cases = [
             ("r105", "R105", "module N1\nfn main() -> Int { let f: fn(Int) -> Int = |x| { return x }\n let r: Result(Int, Int) = err(1)\n _ = map_err(r, |e| { return f })\n return 0 }\n"),
-            ("r107", "R107", "module N2\nfn main() -> Int with Alloc { let r = buf_new(8)\n let f = |e: Int| -> Int { if is_ok(read r) { return e }\n return 0 }\n let r2 = map_err(r, f)\n match r2 { ok(b) => { buf_free(b) } err(_) => {} }\n return 0 }\n"),
-            ("r203", "R203", "module N3\nfn main() -> Int with Alloc { let s = \"hi\"\n let r: Result(Int, Int) = err(1)\n _ = map_err(r, |e| { return s })\n return 0 }\n"),
+            ("r107", "R107", "module N2\nfn main() -> Int { let r = buf_new(8)\n let f = |e: Int| -> Int { if is_ok(read r) { return e }\n return 0 }\n let r2 = map_err(r, f)\n match r2 { ok(b) => { buf_free(b) } err(_) => {} }\n return 0 }\n"),
+            ("r203", "R203", "module N3\nfn main() -> Int { let s = \"hi\"\n let r: Result(Int, Int) = err(1)\n _ = map_err(r, |e| { return s })\n return 0 }\n"),
             ("r501", "R501", "module N4\nfn bad() -> Result(Int, Int) { let r: Result(Int, Int) = err(1)\n return map_err(r, |e| { _ = clock_now_ms()\n return e }) }\nfn main() -> Int { return 0 }\n"),
             ("r606", "R606", "module N5\nfn bad(f: fn(Int) -> Int) -> Int { with cown c = 1 { when (inout c) { let r: Result(Int, Int) = err(c)\n _ = map_err(r, f) } }\n return 0 }\nfn main() -> Int { return 0 }\n"),
-            ("r201", "R201", "module N6\nfn bad() -> Result(Int, Int) with Alloc { let b = try map_err(buf_new(8), |e| { return e })\n return ok(1) }\nfn main() -> Int { return 0 }\n"),
+            ("r201", "R201", "module N6\nfn bad() -> Result(Int, Int) { let b = try map_err(buf_new(8), |e| { return e })\n return ok(1) }\nfn main() -> Int { return 0 }\n"),
         ]
         for label, code, src_txt in neg_cases:
             np = td / f"neg_{label}.rain"
@@ -6129,6 +6129,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr7_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr8_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr9_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr10_*.py"))
         edge_seeds = "100" if tier == "fast" else "5000"
         for suite in suites:
             extra = ["--seeds", edge_seeds] if suite == "pr7_edge.py" else []

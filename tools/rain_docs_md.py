@@ -18,7 +18,7 @@ RAIN_TYPES = frozenset({
     "Handle", "PoolHandle", "Arena", "FrozenArena", "Pool", "List", "Map",
     "Set", "Cown", "Result", "File", "Dir", "FileStat", "TcpListener",
     "TcpStream", "UdpSocket", "UdpPacket", "UnixListener", "UnixStream",
-    "Net", "Files", "Clock", "Env", "Stdio", "Alloc", "Panic", "Ffi",
+    "Net", "Files", "Clock", "Env", "Stdio", "Panic", "Ffi",
     "Entropy", "Process", "Signal", "Eq", "Hash", "Ord", "Self",
     "u8", "u16", "u32", "i8", "i16", "i32", "i64", "f32", "f64",
 })

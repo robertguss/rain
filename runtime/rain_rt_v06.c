@@ -88,7 +88,10 @@ static int rain_dir_walk_parent(int root_fd, const char *rel, size_t len,
     }
 }
 static int rain_dir_walk_dir(int root_fd, const char *rel, size_t len) {
-    if (len == 0u || (len == 1u && rel[0] == '.')) return dup(root_fd);
+    if (len == 0u || (len == 1u && rel[0] == '.')) {
+        int dfd = openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        return dfd < 0 ? -rain_dir_lookup_error(errno) : dfd;
+    }
     char leaf[256]; int pfd = -1; bool owned = false;
     int w = rain_dir_walk_parent(root_fd, rel, len, leaf, &pfd, &owned);
     if (w < 0) return w;
@@ -491,10 +494,20 @@ RainRes_File_Int rain_dir_open_file(
     if (w < 0) return (RainRes_File_Int){ .err = -w };
     int fl = (mode == 0) ? O_RDONLY : (mode == 1) ? (O_WRONLY | O_CREAT | O_TRUNC)
            : (mode == 2) ? (O_WRONLY | O_CREAT | O_APPEND) : (O_RDWR | O_CREAT);
-    int fd = openat(pfd, leaf, fl | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int fd = openat(pfd, leaf, fl | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
     int se = errno;
     if (owned) close(pfd);
     if (fd < 0) return (RainRes_File_Int){ .err = rain_dir_lookup_error(se) };
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        bool is_dir = (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode));
+        close(fd);
+        return (RainRes_File_Int){ .err = is_dir ? 1 : 3 };
+    }
+    int cur_fl = fcntl(fd, F_GETFL);
+    if (cur_fl >= 0 && (cur_fl & O_NONBLOCK) != 0) {
+        (void)fcntl(fd, F_SETFL, cur_fl & ~O_NONBLOCK);
+    }
     return (RainRes_File_Int){ .is_ok = true, .ok = { .fd = fd, .mode = (int)mode } };
 }
 RainRes_FileStat_Int rain_dir_stat(
