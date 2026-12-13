@@ -328,17 +328,17 @@ fn join_bounds(x: Bounds, y: Bounds) -> Bounds {
 }
 
 fn int_bounds(k: Int, x: Bounds, y: Bounds) -> Result(Bounds, Int) {
-    if k == 67 or k == 77 {
+    if k == 67 or k == 72 or k == 75 or k == 77 {
         let lo = try add_checked(x.lo, y.lo)
         let hi = try add_checked(x.hi, y.hi)
         return ok(Bounds { lo: lo, hi: hi, owner: -1, other: -1, since: -1, strict: false, lower: -1, upper: -1, region: 0 })
     }
-    if k == 68 or k == 78 {
+    if k == 68 or k == 73 or k == 76 or k == 78 {
         let lo = try sub_checked(x.lo, y.hi)
         let hi = try sub_checked(x.hi, y.lo)
         return ok(Bounds { lo: lo, hi: hi, owner: -1, other: -1, since: -1, strict: false, lower: -1, upper: -1, region: 0 })
     }
-    if k == 69 {
+    if k == 69 or k == 74 {
         let a = try mul_checked(x.lo, y.lo)
         let b = try mul_checked(x.lo, y.hi)
         let c = try mul_checked(x.hi, y.lo)
@@ -352,7 +352,7 @@ fn int_bounds(k: Int, x: Bounds, y: Bounds) -> Result(Bounds, Int) {
 
 fn prove_int(st: inout State, k: Int, line: Int, x: Bounds, y: Bounds) -> Bounds {
     let span = int_bounds(k, x, y)
-    if not is_ok(span) and not Resolve.has_eff(st.cur_effs, 1) {
+    if not is_ok(span) and (k < 72 or k > 76) and not Resolve.has_eff(st.cur_effs, 1) {
         Resolve.set_err(inout st, 503, line)
     }
     return unwrap_or(span, Resolve.all_ints())
@@ -3089,6 +3089,7 @@ fn emit_test_body(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec)
     st.cur_effs = 0
     st.var_start = list_len(read syms)
     st.scope_depth = 0
+    st.loop_retries = 0
     st.in_test = true
     st.ret_region = 0
     st.region_scope = -1
@@ -3385,6 +3386,82 @@ fn emit_handler(src: read ByteBuf, st: inout State, out: inout ByteBuf, effect: 
     return ok(())
 }
 
+fn while_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, line: Int) -> Result(Unit, Int) {
+    let mark = st.loop_mark
+    try buf_append_slice(inout out, str_slice("    for (;;) {\n"))
+    let cv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 0)
+    if cv.ty != 2 {
+        Resolve.set_err(inout st, 304, line)
+    }
+    try emit_with_cleanups(read src, read syms, mark, inout out)
+    try deactivate_defers(inout syms, mark)
+    try buf_append_slice(inout out, str_slice("    if (!_t"))
+    try buf_append_int(inout out, cv.tmp)
+    try buf_append_slice(inout out, str_slice(") break;\n"))
+    try refine_int(inout syms, cv.guard, true)
+    let stopped = try parse_block(read src, read toks, inout syms, inout st, inout out)
+    if not stopped {
+        try Indexing.back_edge(inout syms, mark)
+    }
+    try check_loop_moves(inout syms, inout st, line, true)
+    return end_loop(read syms, mark, inout out)
+}
+
+const LOOP_PASSES: Int = 8
+const LOOP_RETRIES: Int = 32
+
+fn parse_while(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, line: Int) -> Result(Unit, Int) {
+    let start = st
+    let mark = list_len(read syms)
+    var saved = try list_new(Rec, larger(1, mark -% st.var_start))
+    defer list_free(take saved)
+    var candidates = false
+    for i in st.var_start .. mark {
+        let local = try list_get(read syms, i)
+        _ = try list_push(inout saved, local)
+        if Indexing.candidate(local) {
+            candidates = true
+        }
+    }
+    var body = try buf_new(256)
+    defer buf_free(take body)
+    var diagnostic = 0
+    var failed_line = line
+    for pass in 0 .. LOOP_PASSES {
+        try enter_loop(inout syms, inout st, -1, 0)
+        if pass > 0 {
+            try Indexing.seed_loop(inout syms, read saved, st.var_start, mark)
+        }
+        try while_pass(read src, read toks, inout syms, inout st, inout body, line)
+        if st.err_code == 0 {
+            if pass == 0 or not try Indexing.widen_loop(read syms, inout saved, st.var_start, mark) {
+                try Indexing.leave_loop(inout syms, read saved, st.var_start)
+                return buf_append_slice(inout out, try buf_slice(read body, 0, buf_len(read body)))
+            }
+        } else if pass == 0 and candidates and (st.err_code == 503 or st.err_code == 504) {
+            diagnostic = st.err_code
+            failed_line = st.err_line
+        } else {
+            return ok(())
+        }
+        if st.loop_retries >= LOOP_RETRIES or pass +% 1 == LOOP_PASSES {
+            Resolve.set_err(inout st, diagnostic, failed_line)
+            return ok(())
+        }
+        let attempts = st.loop_retries
+        st = start
+        st.loop_retries = attempts +% 1
+        while list_len(read syms) > mark {
+            _ = try list_pop(inout syms)
+        }
+        for i, local in read saved {
+            _ = try list_set(inout syms, st.var_start +% i, local)
+        }
+        buf_clear(inout body)
+    }
+    return err(1)
+}
+
 fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Bool, Int) {
     let t = Resolve.peek_tok(read toks, st.pos)
     if t.kind == 45 or t.kind == 46 {
@@ -3394,6 +3471,9 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
             return ok(false)
         }
         _ = try check_unconsumed(read syms, st.loop_mark, 0, inout st, t.line)
+        if t.kind == 45 {
+            try Indexing.back_edge(inout syms, st.loop_mark)
+        }
         _ = try check_loop_moves(inout syms, inout st, t.line, false)
         _ = try emit_with_cleanups(read src, read syms, st.loop_mark, inout out)
         if t.kind == 46 {
@@ -3694,43 +3774,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
     }
     if t.kind == 19 {
         Resolve.set_pos(inout st, st.pos +% 1)
-        _ = try enter_loop(inout syms, inout st, -1, 0)
-        let f0 = "    for (;;) {\n"
-        _ = try emit_str(inout out, read f0)
-        let cv = try parse_expr(read src, read toks, inout syms, inout st, inout out, 0)
-        if cv.ty != 2 {
-            Resolve.set_err(inout st, 304, t.line)
-        }
-        _ = try emit_with_cleanups(read src, read syms, st.loop_mark, inout out)
-        _ = try deactivate_defers(inout syms, st.loop_mark)
-        let br0 = "    if (!_t"
-        let br1 = ") break;\n"
-        _ = try emit_str(inout out, read br0)
-        _ = try buf_append_int(inout out, cv.tmp)
-        _ = try emit_str(inout out, read br1)
-        let limit = list_len(read syms)
-        var saved = try list_new(Bounds, larger(1, limit -% st.var_start))
-        defer list_free(take saved)
-        var i = st.var_start
-        while i < limit {
-            let r = try list_get(read syms, i)
-            _ = try list_push(inout saved, r.bounds)
-            i = i + 1
-        }
-        _ = try refine_int(inout syms, cv.guard, true)
-        _ = try parse_block(read src, read toks, inout syms, inout st, inout out)
-        let loop_id = st.loop_mark
-        _ = try check_loop_moves(inout syms, inout st, t.line, true)
-        i = st.var_start
-        while i < limit {
-            var r = try list_get(read syms, i)
-            if r.tag == 7 and r.a == 1 {
-                r.bounds = try list_get(read saved, i -% st.var_start)
-                _ = try list_set(inout syms, i, r)
-            }
-            i = i + 1
-        }
-        _ = try end_loop(read syms, loop_id, inout out)
+        try parse_while(read src, read toks, inout syms, inout st, inout out, t.line)
         return ok(false)
     }
     if t.kind == 24 {
@@ -4093,6 +4137,7 @@ fn emit_bodies_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Re
             st.ret_region = fr.bounds.region
             st.cur_effs = fr.b
             st.scope_depth = 0
+            st.loop_retries = 0
             st.var_start = vstart
             var pi = 0
             while pi < fr.d {
@@ -4440,7 +4485,7 @@ fn compile_file(mode_emit: Bool, test_mode: Bool, forbid_comments: Bool, in_path
     defer buf_free(take body)
     var hdr = try buf_new(1048576)
     defer buf_free(take hdr)
-    var st = State { pos: 0, tmp_id: 0, cur_ret: 1, region_scope: -1, type_region: 0, ret_region: 0, cur_effs: 0, scope_depth: 0, loop_mark: 0, mapper_id: 0, capture_start: -1, var_start: 0, err_code: 0, err_line: 0, struct_seq: 0, fn_seq: 0, list_seq: 0, res_seq: 0, writes: 0, test_mode: test_mode, test_count: 0, in_test: false, unit_id: 0 }
+    var st = State { pos: 0, tmp_id: 0, cur_ret: 1, region_scope: -1, type_region: 0, ret_region: 0, cur_effs: 0, scope_depth: 0, loop_mark: 0, loop_retries: 0, mapper_id: 0, capture_start: -1, var_start: 0, err_code: 0, err_line: 0, struct_seq: 0, fn_seq: 0, list_seq: 0, res_seq: 0, writes: 0, test_mode: test_mode, test_count: 0, in_test: false, unit_id: 0 }
     let lr = Lex.lex_all(read src, inout toks, forbid_comments)
     _ = try Resolve.add_unit(read src, read toks, inout syms, inout st, 0, lr)
     _ = try load_dependencies(inout src, inout toks, inout syms, inout st, forbid_comments)

@@ -110,3 +110,81 @@ pub fn check(syms: inout List(Rec), st: inout State, base: Int, size: Bounds, in
     Resolve.set_err(inout st, 504, line)
     return ok(())
 }
+
+const LOOP_RANGE: Int = 21
+
+pub fn candidate(local: Rec) -> Bool {
+    let full = Resolve.all_ints()
+    return local.tag == 7 and local.a == 1 and local.b >= 2 and local.c >= 0 and (local.bounds.lo > full.lo or local.bounds.hi < full.hi)
+}
+
+pub fn seed_loop(syms: inout List(Rec), saved: read List(Rec), start: Int, mark: Int) -> Result(Unit, Int) {
+    var frame = try list_get(read syms, mark)
+    frame.s0 = list_len(read syms)
+    for i, local in read saved {
+        if candidate(local) {
+            var span = Resolve.all_ints()
+            span.lo = local.bounds.lo
+            span.hi = local.bounds.hi
+            let slot = start +% i
+            var active = try list_get(read syms, slot)
+            active.bounds = span
+            _ = try list_set(inout syms, slot, active)
+            _ = try list_push(inout syms, Rec { tag: LOOP_RANGE, unit_id: -1, exported: false, s0: 0, l0: 0, a: slot, b: 0, c: 0, d: 0, bounds: span })
+            frame.l0 +%= 1
+        }
+    }
+    return list_set(inout syms, mark, frame)
+}
+
+pub fn back_edge(syms: inout List(Rec), mark: Int) -> Result(Unit, Int) {
+    let frame = try list_get(read syms, mark)
+    let full = Resolve.all_ints()
+    for i in frame.s0 .. frame.s0 +% frame.l0 {
+        var head = try list_get(read syms, i)
+        if head.tag != LOOP_RANGE {
+            return err(1)
+        }
+        let actual = try list_get(read syms, head.a)
+        var span = head.bounds
+        if actual.bounds.lo < head.bounds.lo {
+            span.lo = full.lo
+        }
+        if actual.bounds.hi > head.bounds.hi {
+            span.hi = full.hi
+        }
+        head.bounds = span
+        _ = try list_set(inout syms, i, head)
+    }
+    return ok(())
+}
+
+pub fn widen_loop(syms: read List(Rec), saved: inout List(Rec), start: Int, mark: Int) -> Result(Bool, Int) {
+    let frame = try list_get(read syms, mark)
+    var changed = false
+    for i in frame.s0 .. frame.s0 +% frame.l0 {
+        let head = try list_get(read syms, i)
+        let slot = head.a -% start
+        var local = try list_get(read saved, slot)
+        if local.bounds.lo != head.bounds.lo or local.bounds.hi != head.bounds.hi {
+            local.bounds = head.bounds
+            _ = try list_set(inout saved, slot, local)
+            changed = true
+        }
+    }
+    return ok(changed)
+}
+
+pub fn leave_loop(syms: inout List(Rec), saved: read List(Rec), start: Int) -> Result(Unit, Int) {
+    for i, local in read saved {
+        if local.tag == 7 and local.a == 1 {
+            var current = try list_get(read syms, start +% i)
+            current.bounds = local.bounds
+            if local.b >= 2 {
+                current.bounds = Resolve.all_ints()
+            }
+            _ = try list_set(inout syms, start +% i, current)
+        }
+    }
+    return ok(())
+}

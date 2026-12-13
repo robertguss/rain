@@ -197,9 +197,15 @@ The sanitized driver compares encoded bytes and exact error codes across 413 inp
 
 Stage-1 emits `Ord.cmp` for `Int`, `Bool`, `Bytes` and `Slice` alongside `Float64`. Integer comparison works across the full signed range. Byte strings and slices compare by content, then by length when one is a prefix. `list_swap` checks both indices before moving either element. It exchanges the stored values in place, including records with owned strings, without cloning or changing the list length.
 
-The [Sort tests](../../tests/stage1_sort.py) copy the body of [`sort_list`](../../std/sort.rain) and give it concrete `Int` and `Bytes` signatures. Stage-0 and the self-hosted compilers sort 76 integer lists of up to 4,096 elements, comparing every element with Python’s `sorted`. The cases include signed limits, reversed lists, repeated keys and seeded random data. Shared and standalone builds exercise byte-string sorting, embedded zeros, invalid indices, self-swaps and record ownership. A simulator test shuffles 256 heap strings with a 47-byte common prefix and every possible final byte. Both builds using the shared runtime preserve all 256 original buffers in sorted order with zero allocation events during sorting. Seventeen invalid programs check diagnostic codes and lines across the three stages.
+The [Sort tests](../../tests/stage1_sort.py) exercise the [`sort_list`, `is_sorted` and `binary_search` bodies](../../std/sort.rain) with concrete `Int` and `Bytes` signatures. They check ordering before and after sorting and verify both present and absent search keys. Stage-0 and the self-hosted compilers sort 76 integer lists of up to 4,096 elements, comparing every element with Python’s `sorted`. The cases include signed limits, reversed lists, repeated keys and seeded random data. Shared and standalone builds exercise byte-string sorting, embedded zeros, invalid indices, self-swaps and record ownership. A simulator test shuffles 256 heap strings with a 47-byte common prefix and every possible final byte. Both builds using the shared runtime preserve all 256 original buffers in sorted order with zero allocation events during sorting. Seventeen invalid programs check diagnostic codes and lines across the three stages.
 
-Only the test harness substitutes concrete types. The unmodified Sort module still requires generic functions, trait constraints and comparator callbacks. Even with concrete `Int` parameters, Stage-1 reports R503 at `i - 1` in `is_sorted` and `hi - lo` in `binary_search`. It discards mutable integer bounds at loop entry. Stage-0 proves both subtractions safe.
+Only the test harness substitutes concrete types. The unmodified Sort module still requires generic functions, trait constraints and comparator callbacks.
+
+### Integer bounds in while loops
+
+Stage-1 first checks each loop with unknown mutable integer ranges. If that loses an arithmetic or indexing proof, the compiler retries with the numeric ranges known at entry. Each `continue` and the end of a body that can fall through contribute a range for the next iteration. If a bound fails on either path, Stage-1 widens that endpoint to the corresponding signed limit, discards the attempted output and checks again. A `break` or `return` cannot reach the next iteration. After the loop, mutable integers again have unknown bounds. Wrapping arithmetic retains a numeric range only if every possible result fits.
+
+Only a stable pass can emit code. The checker allows eight passes per loop and 32 retries per function or test. If it exhausts either budget without a proof, it reports the original failure. The [loop tests](../../tests/stage1_loops.py) exercise increments, a countdown, early exits and checked indexing. They compare diagnostic codes and locations with Stage-0 for 18 invalid programs including mutations through `inout`, nested loops, wrapping overflow and stale bounds after a break.
 
 ### Remaining scope
 
@@ -207,7 +213,7 @@ Stage-1 needs explicit dependency files. Resolution uses declared module names a
 
 The strict inventory supplies imports for Json and Log. It exits with status 1. The first failures are R307 in Http at line 783 and R002 in Sort at line 3. First errors do not measure how much implementation remains.
 
-Next, preserve bounds that hold at loop entry and after every path back to the loop condition, including `continue`. Reject unsafe counter updates and mutations through `inout`. Then specialize constrained functions for the caller’s element type, test missing and incompatible trait implementations, and add comparator callbacks with captured state. [Http](../../std/http.rain) then needs linear streams, Net effects, handler callbacks and isolation.
+Next, specialize constrained functions for the caller’s element type, test missing and incompatible trait implementations, and add comparator callbacks with captured state. [Http](../../std/http.rain) then needs linear streams, Net effects, handler callbacks and isolation.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -223,4 +229,4 @@ Move the necessary callback, map_err, effect and isolate semantics into Phase 2 
 
 ## Verification scope
 
-The Linux fast tier ran in two parts. After correcting the JSON test to accept the encoding of `-0.0` as `0`, we reran self-hosting and all subsequent checks. Coverage included the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The seven-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `1012595e1a85d204`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux fast tier ran in two parts. After correcting the JSON test to accept the encoding of `-0.0` as `0`, we reran self-hosting and all subsequent checks. Coverage included the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The seven-module bootstrap produced identical Stage-2 and Stage-3 C with SHA-256 prefix `188a7d7b90f2ec70`. The earlier 5,000-seed RESP check was separate from this run. The full tier, macOS run and fresh blind trial remain outstanding.

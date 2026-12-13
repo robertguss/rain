@@ -13,9 +13,14 @@ SORT = ROOT / "std/sort.rain"
 
 def concrete_sort(ty):
     source = SORT.read_text()
-    start = source.index("pub fn sort_list[T: Ord]")
-    body = source[start:source.index("\n}", start) + 2]
-    return body.replace("sort_list[T: Ord]", "sort_" + ty.lower()).replace("List(T)", f"List({ty})")
+    functions = []
+    for name in ("sort_list", "is_sorted", "binary_search"):
+        signature = f"pub fn {name}[T: Ord]"
+        start = source.index(signature)
+        body = source[start:source.index("\n}", start) + 2]
+        functions.append(body.replace("[T: Ord]", "").replace("List(T)", f"List({ty})")
+                         .replace("needle: read T", f"needle: read {ty}"))
+    return "\n\n".join(functions)
 
 
 PROGRAM = r'''module Order
@@ -56,7 +61,17 @@ fn probe() -> Result(Int, Int) {
         if Ord.cmp(read first, read "a long heap allocated string z") != 0 {
             return err(8)
         }
-        sort_bytes(inout xs)
+        if is_sorted(read xs) {
+            return err(11)
+        }
+        sort_list(inout xs)
+        if not is_sorted(read xs) or binary_search(read xs, read first) != 2 {
+            return err(12)
+        }
+        let missing = "a long heap allocated string m"
+        if binary_search(read xs, read missing) != -1 {
+            return err(13)
+        }
         let last = try list_get(read xs, 2)
         let middle = try list_get(read xs, 1)
         let smallest = try list_get(read xs, 0)
@@ -94,7 +109,7 @@ def check_sort(td, cache, compiler, stages):
     for binary, _ in sort_binaries(source, generated, BYTES_DRIVER, compiler, sim, rainc):
         result = subprocess.run([binary], env=env, capture_output=True, timeout=15)
         assert result.returncode == 0, result.stderr[:1000]
-    print("PASS in-place Sort.sort_list on 256 heap strings with no allocation events")
+    print("PASS in-place sort, order checks and binary search on 256 heap strings with no allocation events")
 
     source.write_text(program + '\nfn main() -> Int { return unwrap_or(probe(), 1) }\n')
     reference = td / "order_ref"
@@ -129,7 +144,14 @@ int main(void) {
     Rain_List_Bytes xs = { .items = words, .len = 256, .cap = 256 };
     uint32_t before = g_rain_sim_events;
     assert(before == 256);
-    rain_fn_sort_bytes(&xs);
+    assert(!rain_fn_is_sorted(&xs));
+    rain_fn_sort_list(&xs);
+    assert(rain_fn_is_sorted(&xs));
+    for (unsigned i = 0; i < 256; ++i) {
+        assert(rain_fn_binary_search(&xs, &words[i]) == (int64_t)i);
+    }
+    Rain_Bytes missing = rain_bytes_lit("", 0);
+    assert(rain_fn_binary_search(&xs, &missing) == -1);
     assert(xs.items == words && xs.len == 256 && g_rain_sim_events == before);
     for (unsigned i = 0; i < 256; ++i) {
         assert(rain_bytes_ptr(&words[i]) == original[i]);
@@ -167,7 +189,21 @@ int main(void) {
             values[i] = (int64_t)v;
         }
         Rain_List_Int xs = { .items = values, .len = len, .cap = 4096 };
-        rain_fn_sort_int(&xs);
+        printf("%d ", (int)rain_fn_is_sorted(&xs));
+        rain_fn_sort_list(&xs);
+        assert(rain_fn_is_sorted(&xs));
+        for (unsigned i = 0; i < len; ++i) {
+            int64_t found = rain_fn_binary_search(&xs, &values[i]);
+            assert((uint64_t)found < len && values[found] == values[i]);
+        }
+        int64_t probes[] = { INT64_MIN, -1, 0, 1, INT64_MAX };
+        for (unsigned i = 0; i < 5; ++i) {
+            bool present = false;
+            for (unsigned j = 0; j < len; ++j) present |= values[j] == probes[i];
+            int64_t found = rain_fn_binary_search(&xs, &probes[i]);
+            if (present) assert((uint64_t)found < len && values[found] == probes[i]);
+            else assert(found == -1);
+        }
         assert(xs.items == values && xs.len == len);
         for (unsigned i = 0; i < len; ++i) printf("%lld ", (long long)values[i]);
         putchar('\n');
@@ -180,7 +216,7 @@ int main(void) {
 def check_int_sort(td, compiler, stages, runtime, rainc):
     source = td / "int_sort.rain"
     source.write_text("module Order\n\n" + concrete_sort("Int") +
-                      '\n\ntest "empty" { with var xs = try list_new(Int, 1) { sort_int(inout xs) } close list_free(take xs) }\n')
+                      '\n\ntest "empty" { with var xs = try list_new(Int, 1) { sort_list(inout xs) } close list_free(take xs) }\n')
     generated = compare_execution(td, stages, compiler, runtime, source, (), [0])
     rng = random.Random(0x0D09)
     cases = [[2**63 - 1, -(2**63), 0, 1, -1, 2**63 - 1]]
@@ -196,8 +232,10 @@ def check_int_sort(td, compiler, stages, runtime, rainc):
         rows = result.stdout.splitlines()
         assert len(rows) == len(cases)
         for i, (row, xs) in enumerate(zip(rows, cases)):
-            assert list(map(int, row.split())) == sorted(xs), (prefix, i, len(xs))
-    print("PASS concrete Sort.sort_list against Python on", len(cases), "Int lists")
+            before, *actual = map(int, row.split())
+            expected = sorted(xs)
+            assert before == int(xs == expected) and actual == expected, (prefix, i, len(xs))
+    print("PASS concrete sort, order checks and binary search on", len(cases), "Int lists")
 
 
 def check_rejections(td, stages):

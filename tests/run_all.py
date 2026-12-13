@@ -2550,6 +2550,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         from stage1_math import check_math
         from stage1_crypto import check_crypto
         from stage1_json import check_json
+        from stage1_loops import check_loops
         from stage1_sort import check_sort
         from stage1_modules import check_modules
         from stage1_path import check_path
@@ -2565,6 +2566,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         check_math(td, cache_dir, cc, (s1_bin, s2_bin))
         check_crypto(td, cache_dir, cc, (s1_bin, s2_bin))
         check_json(td, cache_dir, cc, (s1_bin, s2_bin))
+        check_loops(td, cache_dir, cc, (s1_bin, s2_bin))
         check_sort(td, cache_dir, cc, (s1_bin, s2_bin))
         library_frontend((s1_bin, s2_bin))
 
