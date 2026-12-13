@@ -1,51 +1,49 @@
 # Rain TigerStyle
 
-Rain's engineering style adapts [TigerBeetle's TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) to a formally verified, zero-comment native compiler and systems runtime. Design goals are ordered strictly: **Safety -> Performance -> Developer Experience**.
+Rain adapts [TigerBeetle's TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) to a zero-comment C17 compiler and systems runtime. Design goals are ordered strictly: **Safety -> Performance -> Developer Experience**.
 
 ---
 
 ## 1. Safety & Control Flow
 
-- **Hard function length cap: `<= 70` lines** per C function in `src/`. Split large passes by centralizing control flow (`switch`/`if`) in the parent and extracting pure leaf helpers ("push `if`s up and `for`s down").
-- **Hard line length cap: `<= 100` columns** across `src/`, `grammar/`, `tools/`, and `formal/`, using 4-space indentation.
+- **Hard function length cap: `<= 70` lines** per C function in `src/` and `runtime/`. Split large passes by keeping control flow in parent functions and extracting cohesive helpers.
+- **Hard line length cap: `<= 100` columns** across `src/`, `runtime/`, `grammar/`, `tools/`, and `formal/*.py`, using 4-space indentation.
 - **Explicit upper bounds on everything:**
-  - Every parser/checker recursion tracks `depth` against `RAIN_AST_DEPTH_MAX` (128), returning diagnostic `R003` rather than overflowing the stack.
-  - Every table, token buffer, environment, and loop has an explicit finite cap (`RAIN_TOKEN_COUNT_MAX`, `RAIN_ENV_COUNT_MAX`, `RAIN_ARG_COUNT_MAX`, `RAIN_FIELD_COUNT_MAX`, `RAIN_REGION_PARAM_MAX` in `src/rainc.h`).
+  - Every parser and checker recursion tracks `depth` against `RAIN_AST_DEPTH_MAX` (`128`), emitting diagnostic `R003` rather than overflowing the stack.
+  - Tables, token streams, arenas, and runtime pools carry explicit hard bounds (`src/rainc.h`, `runtime/rain_rt_internal.h`).
 - **Operating errors vs. programmer bugs:**
-  - Invalid user `.rain` source (syntax errors, depth overflow, type/linearity/region/effect violations) is an **operating error**: emit a structured `--json` diagnostic `R####` and exit cleanly without crashing.
-  - Violated internal invariants (null resolved type after `check_program`, out-of-bounds table index, unexpected AST tag in `emit_c`) are **programmer bugs**: crash immediately via `assert(...)`.
+  - Invalid user `.rain` source (syntax errors, depth/cap overflow, type/linearity/region/effect violations) is an **operating error**: emit a structured `--json` diagnostic `R####` and exit cleanly without crashing.
+  - Violated internal compiler invariants (null resolved type after `check_program`, out-of-bounds table index, unexpected AST tag in `emit_c`) are **programmer bugs**: crash immediately via `assert(...)`.
 - **Assertion discipline:**
-  - Maintain high assertion density across `src/` (target `>= 2` assertions per non-trivial function).
-  - **Paired assertions:** assert invariants at both producer and consumer boundaries (e.g., `parse.c` node creation paired with `check.c` validation and `emit_c.c` lowering).
+  - Maintain paired assertions at producer/consumer boundaries and encode layout/limit invariants with `_Static_assert`.
   - **Split compound assertions:** write `assert(a); assert(b);` instead of `assert(a && b);`.
-  - **Assert positive and negative space** and encode struct/limit sanity checks with `_Static_assert`.
-  - Use executable assertions instead of prose comments to lock surprising invariants.
+  - Use executable assertions rather than prose comments to lock non-obvious invariants.
 - **Upfront arena memory management (`src/`):**
-  - `rainc` allocates AST, token, and type-checker structures from one upfront bounded bump arena (`RainArena`) initialized at startup and released in a single teardown call on exit — zero scattered `malloc`/`realloc` leaks.
-  - In the native `Cown`/`when` concurrency runtime, enforce strict TigerStyle: **zero recursion and zero dynamic allocation after initialization**.
+  - `rainc` allocates AST, token, and checker state from one upfront bounded bump arena (`RainArena`) torn down in a single call on exit.
 - **Explicit integer widths & positive invariants:**
-  - Prefer `uint32_t`, `int64_t`, `uint64_t`, and `size_t` (only for raw byte/memory sizes) over ambiguous `int` for indices and counts.
-  - State comparisons positively (`if (index < count) { ... } else { ... }`) and brace multi-line `if` branches.
+  - Prefer `uint32_t`, `int64_t`, `uint64_t`, and `size_t` over ambiguous `int` for indices, counts, and byte sizes.
+  - State comparisons positively and brace multi-line `if` branches.
 
 ---
 
-## 2. Naming & Clarity
+## 2. Naming & Zero-Comment Policy
 
-- **`snake_case`** for C/Python/Rain functions, variables, and files; **`PascalCase`** for types, structs, effects, and modules.
-- **Big-endian qualifiers & units last:** `depth_max`, `byte_count`, `arena_cap_bytes`, `field_index` (not `max_depth` or `num_fields`).
+- **`snake_case`** for C/Python/Rain functions, variables, and files; **`PascalCase`** for types, structs, enums, traits, effects, and modules.
+- **Big-endian qualifiers & units last:** `depth_max`, `byte_count`, `arena_cap_bytes`, `field_index`.
 - **Distinguish `index`, `count`, and `size`:** `index` is 0-based, `count` is element count, `size` is byte size.
-- **No sloppy abbreviations** (`source`/`target` symmetry over `src`/`dst` when writing new code; `count`/`index`/`capacity` over cryptic shorthands).
-- **Zero code comments (locked Charter override):**
-  - Unlike TigerBeetle's prose-comment rule, Rain strictly forbids comments in all source files (`.c`, `.h`, `.y`, `.lean`, `.py`, `.tla`, `.cfg`, `.rain`).
-  - Honor TigerStyle's *"always say why"* through **executable `_Static_assert`/`assert` invariants**, **descriptive git commit messages**, and **Markdown documentation** under `docs/`.
+- **Zero code comments (Charter rule):**
+  - Source files across this repository (`.c`, `.h`, `.y`, `.lean`, `.py`, `.tla`, `.cfg`, `.rain`) must contain zero comments.
+  - Record rationale in Markdown docs (`docs/`), executable assertions, and git commit messages.
 
 ---
 
 ## 3. Mechanical Enforcement
 
-`tests/run_all.py` enforces the objective rules automatically on every run:
-1. Every C function in `src/` is `<= 70` lines (verified with C literal stripping and multi-line signature tracking).
-2. Every line across `src/`, `grammar/`, `tools/`, and `formal/*.py` is `<= 100` columns, with zero compound `assert(a && b)` statements.
-3. Zero code comments across `src/`, `tools/`, `grammar/` (excluding `reject/` fixtures), `formal/`, `examples/`, `std/`, `stage1/`, and `tests/`, plus `rain format --check --forbid-comments` across all `.rain` files.
+`tests/run_all.py` (`audit_tiger_style` and `audit_zero_comments`) enforces objective rules automatically:
+1. Every C function in `src/` and `runtime/` is `<= 70` lines.
+2. Every line across `src/`, `runtime/`, `grammar/`, `tools/`, and `formal/*.py` is `<= 100` columns, with zero compound `assert(a && b)` statements in `src/` and `runtime/`.
+3. Zero code comments across `src/`, `runtime/`, `tools/`, `grammar/` (excluding `reject/` fixtures), `formal/`, `examples/`, `std/`, `stage1/`, and `tests/`, plus `rain format --check --forbid-comments` across all tracked `.rain` files.
 4. Zero compiler warnings under `-std=c17 -Wall -Wextra -Werror` and clean execution under ASan + UBSan.
 5. Zero bytes of build artifacts left in the repository.
+
+*(Known gap tracked in [`docs/ROADMAP.md`](ROADMAP.md) Phases 1 & 4: `stage1/` is currently exempted from the `<= 70`-line function and `<= 100`-column checks.)*

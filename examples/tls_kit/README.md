@@ -13,7 +13,7 @@ Import `tls_kit.Tls` from an example in the parent directory, or add the kit as 
 - `tls_shutdown(inout conn)` sends a TLS close notification. `tls_close(take conn)` releases the TLS object and socket, including when a handshake or shutdown failed. `tls_close_ctx(take ctx)` releases the TLS context.
 - Context creation and closure require `Ffi`. Connection operations require `Ffi` and `Net`. Use `Files` to read PEM material before creating contexts.
 
-A failed attach, accept, or connect closes the transferred socket. Protocol failures use error 90. Transport failures can surface the original Rain error. When `sim_is_active()` is true, the same API routes plaintext through the deterministic network simulator. Certificate validation and encryption are exercised by native runs.
+A failed attach, accept, or connect closes the transferred socket. Fallible operations return `Result(..., TlsError)` (`InvalidConfig`, `HandshakeFailed`, `ProtocolError`, `Io(Int)`, `Oom`). When `sim_is_active()` is true, the same API bypasses OpenSSL and routes raw plaintext through the deterministic network simulator; certificate validation and TLS encryption are exercised only by native runs.
 
 ## Run the example
 

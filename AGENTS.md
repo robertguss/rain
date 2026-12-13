@@ -2,22 +2,24 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Rain v0.8 Complete (`v0.8-0` – `v0.8c`: Installable Relocatable `rain` CLI & Homebrew Packaging, `18/18` `RepairSafety` Diagnostic Verification, Blind v0.8 Agent Trial, Arena-Grown Dynamic Compiler Tables, Linear-Safe `map_err` & Typed `std/` + `Tls` Error Enums, Work-Stealing M:N Fibers & Bulk TLS 1.3 FFI, and `37/37` Lean 4 Proofs with `--emit-certs`)
+## Current Phase: Remediation Roadmap (`0.8.2-dev`, Phases 0–4)
+
+Rain is executing the locked remediation roadmap in [`docs/ROADMAP.md`](docs/ROADMAP.md) — starting with **Phase 0** (closing reproduced Stage-0 soundness bugs and runtime/crypto correctness bugs), followed by **Phase 1** (pruning `stage1/` and Stage-0 sediment to restore `< 2 min` fast checks), **Phase 2** (hardening VOPR, `--emit-certs`, formal models, and reproducible benchmarks), **Phase 3** (runtime resilience, tooling, and general-purpose `std/`), and **Phase 4** (self-hosting decision gate).
 
 Authority order (highest first):
-1. [`docs/CHARTER.md`](docs/CHARTER.md) — Locked architectural pillars and non-goals.
-2. [`docs/REFERENCE.md`](docs/REFERENCE.md) — Rain v0.8 syntax and static semantics contract.
+1. [`docs/CHARTER.md`](docs/CHARTER.md) — Architectural pillars, non-goals, and pre-1.0 SemVer policy.
+2. [`docs/REFERENCE.md`](docs/REFERENCE.md) — Current Rain syntax and static semantics contract.
 3. [`docs/STYLE.md`](docs/STYLE.md) — Rain TigerStyle engineering, assertion, arena, and function-cap rules.
-4. [`docs/ROADMAP.md`](docs/ROADMAP.md) — Ordered milestones and exit gates.
+4. [`docs/ROADMAP.md`](docs/ROADMAP.md) — Locked Phases 0–4 remediation roadmap and exit gates.
 
-Do not violate any locked Charter decision without explicit human approval.
+Do not violate any locked Charter decision without explicit human approval. Keep only essential living docs in the repo — no archive folders or point-in-time reports (git history is the archive) — and update the living docs as each phase lands so documentation always matches code truth.
 
 ## Code & Verification Rules
 
-- **Zero code comments** in any source file (`.c`, `.h`, `.y`, `.lean`, `.py`, `.tla`, `.cfg`, `.rain`). Capture rationale, design trade-offs, and evidence in Markdown files instead.
+- **Zero code comments** in any source file (`.c`, `.h`, `.y`, `.lean`, `.py`, `.tla`, `.cfg`, `.rain`). Capture rationale and evidence in Markdown living docs, executable assertions, and commit messages instead.
 - **Zero repo build bloat:** Never commit build caches, `.o` files, `.lake/`, `target/`, or binaries. Place all temporary outputs in `/tmp` or `~/.cache/rain`.
-- **Rain TigerStyle (`docs/STYLE.md`):** Zero external dependencies, `-std=c17 -Wall -Wextra -Werror`, `<= 70` lines per C function, `<= 100` columns per line in `src/`, upfront bounded bump arena (`RainArena`), explicit loop/recursion bounds (`RAIN_AST_DEPTH_MAX`), paired assertions + `_Static_assert`, and verified under `-fsanitize=address,undefined` (ASan + UBSan).
-- **Hardened Lean 4 hygiene:** `-DwarningAsError=true -DautoImplicit=false`, `0 sorry`, constructive/`propext` axioms, and pass `formal/kernel_check.py` (rejecting `unsafe`, `@[implemented_by]`, `@[csimp]`, `@[extern]`, `import all`, and baseline theorem weakening).
-- **Unambiguous syntax gate:** `grammar/rain.y` must compile cleanly under GNU Bison 3.8+ with `%define lr.type ielr` and `%expect 0` (0 shift/reduce, 0 reduce/reduce conflicts).
-- **Unbounded pre-1.0 SemVer (`docs/CHARTER.md` §3):** `0.<minor>.<patch>` (`0.9` -> `0.10` -> `0.11` ..., patch bumps for incremental slices, `-dev` on `main` between tags, `RAIN_VERSION` in `tools/rain.py` as single source of truth; never roll over to `1.0.0` without explicit human approval).
-- **Irrefutable verification:** Every milestone must ship automated positive and negative tests that are executed and reported honestly.
+- **Rain TigerStyle (`docs/STYLE.md`):** Zero external C dependencies in `src/` and `runtime/`, `-std=c17 -Wall -Wextra -Werror`, `<= 70` lines per C function in `src/` and `runtime/`, `<= 100` columns per line across `src/`, `runtime/`, `grammar/`, `tools/`, and `formal/*.py`, upfront bounded bump arena (`RainArena`), explicit loop/recursion bounds (`RAIN_AST_DEPTH_MAX`), paired assertions + `_Static_assert`, and verified under `-fsanitize=address,undefined` (ASan + UBSan).
+- **Hardened Lean 4 hygiene:** `-DwarningAsError=true -DautoImplicit=false`, `0 sorry`, constructive/`propext` axioms, and pass `formal/kernel_check.py --test-tamper` (rejecting `unsafe`, `@[implemented_by]`, `@[csimp]`, `@[extern]`, `import all`, and baseline theorem weakening).
+- **Syntax gate:** `grammar/rain.y` must compile cleanly under GNU Bison 3.8+ with `%define lr.type ielr` and `%expect 0` (0 shift/reduce, 0 reduce/reduce conflicts).
+- **Unbounded pre-1.0 SemVer (`docs/CHARTER.md` §3):** `0.<minor>.<patch>` (`0.9` -> `0.10` -> `0.11` ..., `-dev` between tags, `RAIN_VERSION` in `tools/rain.py` as single source of truth; never roll over to `1.0.0` without explicit human approval).
+- **Irrefutable verification:** Every phase ships automated positive and negative tests that are executed and reported honestly, without weakening assertions or masking gaps.

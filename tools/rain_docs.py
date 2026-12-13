@@ -15,7 +15,6 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from rain_docs_assets import SITE_CSS, SITE_JS, render_home_body, render_shell
 from rain_docs_md import extract_rain_exports, highlight_rain, render_markdown
-from rain_docs_zed import render_zed_body
 
 
 REPO_ROOT = SCRIPT_DIR.parent
@@ -44,26 +43,13 @@ def load_slice(rel_path: str, start_line: int, end_line: int) -> str:
 
 
 def build_route_map() -> Dict[str, str]:
-    routes: Dict[str, str] = {
+    return {
         "README.md": "docs/readme.html",
         "docs/CHARTER.md": "docs/charter.html",
         "docs/REFERENCE.md": "docs/reference.html",
         "docs/ROADMAP.md": "docs/roadmap.html",
         "docs/STYLE.md": "docs/style.html",
-        "docs/compare/README.md": "compare/index.html",
-        "docs/compare/rust.md": "compare/rust.html",
-        "docs/compare/go.md": "compare/go.html",
-        "docs/compare/zig.md": "compare/zig.html",
-        "docs/compare/c.md": "compare/c.html",
-        "docs/decisions/000-mission-and-spike-plan.md": "research/000-mission-and-spike-plan.html",
-        "spikes/README.md": "spikes/index.html",
     }
-    for p in sorted((REPO_ROOT / "docs" / "research").glob("*.md")):
-        routes[f"docs/research/{p.name}"] = f"research/{p.stem}.html"
-    for p in sorted((REPO_ROOT / "spikes").glob("*/REPORT.md")):
-        slug = p.parent.name
-        routes[f"spikes/{slug}/REPORT.md"] = f"spikes/{slug}.html"
-    return routes
 
 
 def make_resolver(
@@ -97,17 +83,11 @@ def resolve_md_href(
         else:
             parts.append(part)
     norm = "/".join(parts)
-    if norm in ("docs/zed.html", "zed.html"):
-        return f"{rel_root}zed.html"
     if norm in routes:
         target = f"{rel_root}{routes[norm]}"
         if frag and not re.fullmatch(r"L\d+(?:-L?\d+)?", frag):
             return f"{target}#{frag}"
         return target
-    if norm.rstrip("/") == "docs/research":
-        return f"{rel_root}research/15-v07-pressure-test.html"
-    if norm.rstrip("/") == "spikes":
-        return f"{rel_root}spikes/index.html"
     if norm.rstrip("/") == "std":
         return f"{rel_root}stdlib.html"
     if norm.rstrip("/") == "examples":
@@ -117,19 +97,9 @@ def resolve_md_href(
 
 
 def build_sidebar_groups() -> List[Tuple[str, List[Tuple[str, str]]]]:
-    research_links: List[Tuple[str, str]] = [
-        ("Mission & Spike Plan", "research/000-mission-and-spike-plan.html"),
-    ]
-    for p in sorted((REPO_ROOT / "docs" / "research").glob("*.md"), reverse=True):
-        label = p.stem.replace("-", " ").title()
-        research_links.append((label, f"research/{p.stem}.html"))
-    spike_links: List[Tuple[str, str]] = [("Spike Lab Overview", "spikes/index.html")]
-    for p in sorted((REPO_ROOT / "spikes").glob("*/REPORT.md")):
-        slug = p.parent.name
-        spike_links.append((slug.replace("-", " ").title(), f"spikes/{slug}.html"))
     return [
         (
-            "Core living docs",
+            "Living docs",
             [
                 ("Quickstart & Overview", "docs/readme.html"),
                 ("Language Reference", "docs/reference.html"),
@@ -145,19 +115,6 @@ def build_sidebar_groups() -> List[Tuple[str, List[Tuple[str, str]]]]:
                 ("Capstone Workloads", "workloads.html"),
             ],
         ),
-        (
-            "Comparisons",
-            [
-                ("Overview (Rust, Go, Zig, C)", "compare/index.html"),
-                ("Rain vs. Rust", "compare/rust.html"),
-                ("Rain vs. Go", "compare/go.html"),
-                ("Rain vs. Zig", "compare/zig.html"),
-                ("Rain vs. C (C17/C23)", "compare/c.html"),
-                ("Rain vs. Zed (WIP audit)", "zed.html"),
-            ],
-        ),
-        ("Research archive", research_links),
-        ("Phase 0 spikes", spike_links),
     ]
 
 
@@ -301,11 +258,11 @@ def build_workloads_page(
     search_items: List[Dict[str, str]],
 ) -> str:
     notes = {
-        "edge_proxy": "TLS 1.3 reverse proxy with Base64 bearer auth, Signal drain, 5,000 VOPR.",
-        "http_gateway": "HTTP/1.1 API gateway, CWE-22 Dir server, UnixSocket IPC, 5,000 VOPR.",
-        "telemetry_node": "Authenticated UDP/TCP telemetry node with wire(be) f64, 5,000 VOPR.",
-        "resp_db": "Multi-client RESP/KV database with Robin Hood Map and WAL, 5,000 VOPR.",
-        "raft_lite": "3-node Raft-lite consensus cluster with partitions & crashes, 1,000 VOPR.",
+        "edge_proxy": "TLS 1.3 reverse proxy (native TLS, plaintext transport in sim mode).",
+        "http_gateway": "HTTP/1.1 API gateway, CWE-22 Dir server, UnixSocket IPC.",
+        "telemetry_node": "Authenticated UDP/TCP telemetry node with wire(be) f64.",
+        "resp_db": "Multi-client RESP/KV database with Robin Hood Map and WAL.",
+        "raft_lite": "3-node Raft-lite consensus cluster with partitions and crashes.",
         "event_broker": "Concurrent pub/sub event broker with WAL persistence and Cowns.",
         "kv_store": "4-shard concurrent BoC key-value store with linear WAL durability.",
         "http_server": "5-thread concurrent HTTP/1.1 TCP server with zero-copy routing.",
@@ -313,8 +270,8 @@ def build_workloads_page(
     }
     toc: List[Tuple[int, str, str]] = []
     sections: List[str] = [
-        "<p>Every Rain release ships complete end-to-end systems workloads verified under "
-        "ASan/UBSan, ThreadSanitizer, and parallel VOPR fault injection.</p>"
+        "<p>Systems workloads in <code>examples/workloads/</code> exercised under "
+        "ASan/UBSan, ThreadSanitizer, and deterministic simulation.</p>"
     ]
     for path in sorted((REPO_ROOT / "examples" / "workloads").glob("*.rain")):
         mod, loc, _, tests = extract_rain_exports(path)
@@ -345,11 +302,11 @@ def build_workloads_page(
         groups,
         "./",
         "workloads.html",
-        prev_next=(("Standard Library", "stdlib.html"), ("Comparing Rain", "compare/index.html")),
+        prev_next=(("Standard Library", "stdlib.html"), None),
     )
     return render_shell(
         "Capstone Workloads · Rain",
-        "Real systems applications built and verified in Rain v0.7.",
+        "Systems workloads exercised in Rain (pre-1.0).",
         "./",
         "workloads",
         body,
@@ -361,10 +318,7 @@ def generate_site(out_dir: pathlib.Path) -> None:
     if out_dir.exists():
         shutil.rmtree(out_dir)
     (out_dir / "assets").mkdir(parents=True, exist_ok=True)
-    (out_dir / "compare").mkdir(parents=True, exist_ok=True)
     (out_dir / "docs").mkdir(parents=True, exist_ok=True)
-    (out_dir / "research").mkdir(parents=True, exist_ok=True)
-    (out_dir / "spikes").mkdir(parents=True, exist_ok=True)
 
     (out_dir / ".nojekyll").write_text("")
     (out_dir / "assets" / "site.css").write_text(SITE_CSS + "\n")
@@ -378,13 +332,7 @@ def generate_site(out_dir: pathlib.Path) -> None:
             "title": "Rain Home",
             "url": "index.html",
             "section": "Overview",
-            "summary": "Editorial overview, verified metrics, and live code examples",
-        },
-        {
-            "title": "Rain v0.7 vs. Zed",
-            "url": "zed.html",
-            "section": "Comparisons",
-            "summary": "Source-verified audit of Zed (b5bc26f) and response to rain.html",
+            "summary": "Overview, current repository metrics, and live code examples",
         },
     ]
 
@@ -412,26 +360,15 @@ def generate_site(out_dir: pathlib.Path) -> None:
         ),
     ]
     home_html = render_shell(
-        "Rain · Formally Verified Native Systems Language",
-        "Rain v0.7: zero-dependency C17 systems language with region memory safety, "
-        "deadlock-free concurrency, parallel VOPR simulation, and Lean 4 proofs.",
+        "Rain · Experimental Pre-1.0 Systems Language",
+        "Rain (pre-1.0): C17 compiler and runtime with region memory safety, "
+        "scoped concurrency, deterministic simulation, and mechanized Lean 4 models.",
         "./",
         "home",
         render_home_body(metrics, samples),
-        "Rain · Zero-dependency C17 compiler and verified systems runtime",
+        "Rain · Experimental pre-1.0 C17 compiler and systems runtime",
     )
     (out_dir / "index.html").write_text(home_html)
-
-    zed_html = render_shell(
-        "Rain v0.7 and Zed: Source-Verified Comparative Response",
-        "Direct code, test, and formal-proof audit of Zed (b5bc26f) and factual response "
-        "to Zed's comparative review of Rain (ab0fd7c).",
-        "./",
-        "compare",
-        f'<main class="page">{render_zed_body()}</main>',
-        "Published from robertguss/rain · Direct source audit of Rain ab0fd7c and Zed b5bc26f",
-    )
-    (out_dir / "zed.html").write_text(zed_html)
 
     (out_dir / "stdlib.html").write_text(build_stdlib_page(groups, search_items))
     (out_dir / "workloads.html").write_text(build_workloads_page(groups, search_items))
@@ -450,22 +387,12 @@ def generate_site(out_dir: pathlib.Path) -> None:
 
         body_md, title, toc = render_markdown(raw, _res, drop_first_h1=True)
         page_title = title or pathlib.PurePosixPath(src_rel).stem
-        is_archive = out_rel.startswith(("research/", "spikes/"))
-        is_compare = out_rel.startswith("compare/")
-        active_nav = "compare" if is_compare else "reference"
-        archive_msg = ""
-        if is_archive:
-            archive_msg = (
-                "Point-in-time historical archive retained verbatim as an engineering record. "
-                f'For current Rain v0.7 semantics, see <a href="{rel_root}docs/reference.html">'
-                "Language Reference</a>."
-            )
         idx = pos_map.get(out_rel, -1)
         prv = flat_pages[idx - 1] if idx > 0 else None
         nxt = flat_pages[idx + 1] if 0 <= idx < len(flat_pages) - 1 else None
         meta_line = (
             f'Source: <a href="{GH_MAIN}{src_rel}"><code>{src_rel}</code></a>'
-            + (" · Historical archive" if is_archive else " · Living documentation")
+            " · Living documentation"
         )
         doc_html = render_doc_layout(
             page_title,
@@ -475,15 +402,13 @@ def generate_site(out_dir: pathlib.Path) -> None:
             groups,
             rel_root,
             out_rel,
-            archive_banner=archive_msg,
             prev_next=(prv, nxt),
-            wide=(out_rel == "compare/index.html"),
         )
         full = render_shell(
             f"{page_title} · Rain",
             f"Rain documentation rendered directly from {src_rel}.",
             rel_root,
-            active_nav,
+            "reference",
             doc_html,
             "Rain Documentation · Generated from main",
         )
@@ -491,15 +416,10 @@ def generate_site(out_dir: pathlib.Path) -> None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(full)
 
-        section_name = (
-            "Comparisons"
-            if is_compare
-            else ("Research Archive" if is_archive else "Living Docs")
-        )
         search_items.append({
             "title": page_title,
             "url": out_rel,
-            "section": section_name,
+            "section": "Living Docs",
             "summary": src_rel,
         })
         for lvl, slug, htxt in toc:
@@ -507,7 +427,7 @@ def generate_site(out_dir: pathlib.Path) -> None:
                 search_items.append({
                     "title": f"{page_title}: {htxt}",
                     "url": f"{out_rel}#{slug}",
-                    "section": section_name,
+                    "section": "Living Docs",
                     "summary": htxt,
                 })
 
@@ -521,13 +441,13 @@ def verify_site(out_dir: pathlib.Path) -> None:
     assert "transition: all" not in css, "transition: all found in site.css"
     assert "prefers-reduced-motion" in css, "missing prefers-reduced-motion query"
     assert "/*" not in js, "JS comment found in site.js"
-    for name in ("index.html", "zed.html", "stdlib.html", "workloads.html"):
+    for name in ("index.html", "stdlib.html", "workloads.html"):
         text = (out_dir / name).read_text()
         assert "\u2014" not in text, f"em-dash found in {name}"
         assert " \u2013 " not in text, f"spaced en-dash found in {name}"
 
     html_files = sorted(out_dir.rglob("*.html"))
-    assert len(html_files) >= 25, f"expected >= 25 HTML files, got {len(html_files)}"
+    assert len(html_files) >= 8, f"expected >= 8 HTML files, got {len(html_files)}"
     ids_by_file: Dict[pathlib.Path, set] = {}
     for p in html_files:
         txt = p.read_text()

@@ -22,12 +22,6 @@ def main() -> int:
         for rel in (
             ".nojekyll",
             "index.html",
-            "zed.html",
-            "compare/index.html",
-            "compare/rust.html",
-            "compare/go.html",
-            "compare/zig.html",
-            "compare/c.html",
             "stdlib.html",
             "workloads.html",
             "docs/reference.html",
@@ -35,15 +29,14 @@ def main() -> int:
             "docs/roadmap.html",
             "docs/style.html",
             "docs/readme.html",
-            "research/15-v07-pressure-test.html",
-            "research/18-v08-phase2-results.html",
-            "research/19-v08-pressure-test.html",
-            "spikes/index.html",
             "assets/site.css",
             "assets/site.js",
             "search-index.json",
         ):
             assert (tmp / rel).is_file(), f"missing generated file: {rel}"
+
+        for removed in ("zed.html", "compare", "research", "spikes"):
+            assert not (tmp / removed).exists(), f"stale archive path still generated: {removed}"
 
         std_html = (tmp / "stdlib.html").read_text()
         for mod in ("Base64", "Cli", "Crypto", "Fmt", "Http", "Json",
@@ -54,9 +47,9 @@ def main() -> int:
         for wl in ("edge_proxy", "http_gateway", "telemetry_node", "resp_db", "raft_lite"):
             assert wl in wl_html, f"missing workload {wl} in workloads.html"
 
-        cmp_html = (tmp / "compare" / "rust.html").read_text()
-        assert "Rain vs. Rust" in cmp_html
-        assert "Where Rust Wins Decisively Today" in cmp_html
+        roadmap_html = (tmp / "docs" / "roadmap.html").read_text()
+        assert "Phase 0" in roadmap_html
+        assert "Phase 4" in roadmap_html
 
         home_html = (tmp / "index.html").read_text()
         locks = json.loads((REPO_ROOT / "formal/baseline.json").read_text())

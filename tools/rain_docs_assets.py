@@ -1317,7 +1317,7 @@ def render_shell(
         ("reference", "Docs", f"{rel_root}docs/reference.html"),
         ("stdlib", "Stdlib", f"{rel_root}stdlib.html"),
         ("workloads", "Workloads", f"{rel_root}workloads.html"),
-        ("compare", "Compare", f"{rel_root}compare/index.html"),
+        ("roadmap", "Roadmap", f"{rel_root}docs/roadmap.html"),
     ]
     nav_html = []
     for key, label, href in nav_items:
@@ -1384,41 +1384,41 @@ def render_home_body(
     return (
         '<main class="page">'
         '<section class="home-opening">'
-        "<h1>Native systems code, formally verified from day one.</h1>"
-        "<p class=\"deck\">Rain is a zero-dependency C17 systems language with region "
-        "memory safety, deadlock-free concurrency, parallel deterministic simulation, and "
-        "mechanized Lean 4 soundness proofs.</p>"
+        "<h1>Native systems code with explicit safety boundaries.</h1>"
+        "<p class=\"deck\">Rain is an experimental pre-1.0 native systems language with a "
+        "zero-dependency C17 compiler and runtime, region memory safety, scoped concurrency, "
+        "deterministic simulation, and mechanized Lean 4 models.</p>"
         '<a class="primary-cta" href="docs/reference.html">Read Language Reference</a>'
         '<div class="code-stage">'
         '<div class="stage-head">'
         '<div class="tablist" role="tablist" aria-label="Rain code examples">'
         + "".join(tab_btns)
-        + '</div><span class="stage-file">Live verified excerpts from examples/</span></div>'
+        + '</div><span class="stage-file">Excerpts from examples/</span></div>'
         + "".join(tab_panels)
         + "</div></section>"
         "<section>"
-        "<h2>Engineered for real systems workloads and small error surfaces</h2>"
-        "<p>Every capability in Rain ships end-to-end across its C17 compiler, Bison IELR(1) "
-        "grammar, sanitizer test matrix, and deterministic simulator.</p>"
+        "<h2>Engineered for real systems code and honest trust boundaries</h2>"
+        "<p>See the active remediation roadmap in <code>docs/ROADMAP.md</code> for current "
+        "soundness, verification, and standard-library exit gates.</p>"
         '<div class="pillars-grid">'
-        '<article class="pillar"><h3>Zero-dependency C17 core</h3>'
-        "<p>Upfront bounded arena compilation, sub-second incremental builds in one global "
-        "content-addressed LRU cache, and zero bytes of per-repository build bloat.</p>"
+        '<article class="pillar"><h3>Zero-dependency C17 compiler and runtime</h3>'
+        "<p>Upfront bounded arena compilation via Python 3 + Clang driver into one global "
+        "content-addressed LRU cache, leaving zero bytes of per-repository build bloat.</p>"
         f'<p class="pillar-metric">{metrics["src_loc"]} LOC across {metrics["src_files"]} '
-        "C17 files · 0 Bison conflicts</p></article>"
-        '<article class="pillar"><h3>Mechanized Lean 4 and dual TLA+ gates</h3>'
-        "<p>Constructive Lean 4 soundness theorems locked by SHA-256 definition hashes and "
-        "tamper self-tests, paired with exhaustive TLC models of Cown locks and M:N fibers.</p>"
+        "C17 compiler files · 0 Bison conflicts</p></article>"
+        '<article class="pillar"><h3>Mechanized Lean 4 and dual TLA+ models</h3>'
+        "<p>Constructive Lean 4 abstract models locked by SHA-256 definition hashes and "
+        "tamper self-tests, paired with TLC models of Cown locks and M:N fibers.</p>"
         f'<p class="pillar-metric">{metrics["theorems"]} locked Lean theorems · '
-        f'{metrics["definitions"]} locked defs · 14 tamper checks</p></article>'
-        '<article class="pillar"><h3>Built-in parallel VOPR simulation</h3>'
-        "<p>Compile any module into a single-token cooperative scheduler with fault-injected "
-        "TCP/UDP partitions, torn-write WAL crashes, OOM, and 1-minimal trace shrinking.</p>"
-        '<p class="pillar-metric">21,000+ VOPR seeds verified across 5 capstones</p></article>'
+        f'{metrics["definitions"]} locked defs · 18 tamper checks</p></article>'
+        '<article class="pillar"><h3>Built-in deterministic simulation</h3>'
+        "<p>Compile modules into a single-token cooperative scheduler with fault-injected "
+        "TCP/UDP partitions, WAL crashes, OOM, and 1-minimal trace shrinking.</p>"
+        '<p class="pillar-metric">5 multi-feature workloads under rain sim</p></article>'
         '<article class="pillar"><h3>Uncolored M:N fibers and zero-copy wire I/O</h3>'
-        "<p>Structured fork-join scopes run on guarded-stack kqueue/epoll fibers alongside "
-        "Wuffs/LUF bounds-proved slices, compact wire structs, and an audited TLS 1.3 kit.</p>"
-        '<p class="pillar-metric">5,000 live conns at 7,782 conn/s · 1.23 GiB/s TLS 1.3</p>'
+        "<p>Structured fork-join scopes run on 64 KiB guard-paged epoll/kqueue fibers "
+        "alongside Wuffs/LUF bounds-checked slices, compact wire structs, and audited FFI.</p>"
+        '<p class="pillar-metric">Pre-1.0 active remediation (Phases 0 to 4)</p>'
         "</article></div></section>"
         "<section>"
         "<h2>Documentation directory</h2>"
@@ -1427,12 +1427,12 @@ def render_home_body(
         '<div class="dir-grid">'
         '<div class="dir-col"><h3>Core living docs</h3><ul class="dir-list">'
         '<li><a href="docs/reference.html">Language Reference</a>'
-        '<span class="dir-desc">Complete syntax, ownership, effects, builtins, and stdlib</span>'
+        '<span class="dir-desc">Current syntax, ownership, effects, builtins, and stdlib</span>'
         "</li>"
         '<li><a href="docs/charter.html">Rain Charter</a>'
-        '<span class="dir-desc">Six locked architectural pillars and non-goals</span></li>'
+        '<span class="dir-desc">Architectural pillars, non-goals, and pre-1.0 SemVer</span></li>'
         '<li><a href="docs/roadmap.html">Roadmap</a>'
-        '<span class="dir-desc">Verified milestone gates from Spike Lab through v0.8</span></li>'
+        '<span class="dir-desc">Locked remediation phases (Phase 0 through Phase 4)</span></li>'
         '<li><a href="docs/style.html">Rain TigerStyle</a>'
         '<span class="dir-desc">70-line C caps, 100-col limit, arenas, and assertions</span></li>'
         "</ul></div>"
@@ -1444,23 +1444,7 @@ def render_home_body(
         '<span class="dir-desc">Edge Proxy, HTTP Gateway, Telemetry Node, RESP DB, Raft-Lite'
         "</span></li>"
         '<li><a href="docs/readme.html">Quickstart and CLI Guide</a>'
-        '<span class="dir-desc">Full verification suite, CLI flags, and example runs</span></li>'
-        "</ul></div>"
-        '<div class="dir-col"><h3>Comparisons and research</h3><ul class="dir-list">'
-        '<li><a href="compare/index.html">Comparing Rain (Rust, Go, Zig, C)</a>'
-        '<span class="dir-desc">Honest architecture trade-offs, code side-by-sides, and benchmarks'
-        "</span></li>"
-        '<li><a href="zed.html">Rain v0.7 vs. Zed (WIP audit)</a>'
-        '<span class="dir-desc">Source-verified response to zedlanguage.github.io/rain.html'
-        "</span></li>"
-        '<li><a href="research/19-v08-pressure-test.html">Rain v0.8 Pressure-Test Report</a>'
-        '<span class="dir-desc">Consolidated Phase 0-3 benchmarks, RepairSafety, and blind trial'
-        "</span></li>"
-        '<li><a href="research/17-v08-phase1-results.html">v0.8a Benchmarks and Measurements</a>'
-        '<span class="dir-desc">Work-stealing M:N fibers, async DNS, and 1.23 GiB/s TLS 1.3'
-        "</span></li>"
-        '<li><a href="spikes/index.html">Phase 0 Empirical Spike Lab</a>'
-        '<span class="dir-desc">Four pre-Stage-0 spikes validating memory, BoC, and cache</span>'
+        '<span class="dir-desc">Local setup, CLI flags, verification commands, and status</span>'
         "</li>"
         "</ul></div></div></section></main>"
     )
