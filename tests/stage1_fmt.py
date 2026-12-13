@@ -40,6 +40,18 @@ def compile_sanitized(compiler, runtime, c, binary):
                     "-lm", "-o", binary], cwd=ROOT, check=True, timeout=60)
 
 
+def driver_binaries(module, source, generated, driver, compiler, runtime, rainc):
+    c = source.with_suffix(".c")
+    binary = c.with_suffix("")
+    subprocess.run([rainc, "emit-c", "--mode", "test", source, "-o", c], check=True, timeout=30)
+    for code, prefix in [(c.read_text(), f"rain_{module}_"), (generated.decode(), "rain_fn_")]:
+        assert code.count("int main(void)") == 1
+        c.write_text(code.replace("int main(void)", "int inline_suite(void)") +
+                     driver.replace("rain_fn_", prefix))
+        compile_sanitized(compiler, runtime, c, binary)
+        yield binary, prefix
+
+
 def compare_execution(td, stages, compiler, runtime, source, dep, expected):
     reference = run_json(*CLI, "test", "--json", "--sanitize", source)
     assert [t["code"] for t in reference["tests"]] == expected, reference

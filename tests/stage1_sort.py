@@ -6,23 +6,32 @@ import subprocess
 
 from pr9_contracts import CLI, ROOT
 from stage1_codecs import check_error
-from stage1_fmt import compare_execution, compile_sanitized
+from stage1_fmt import compare_execution, driver_binaries
 
 
 SORT = ROOT / "std/sort.rain"
 
 
-def ordered_functions():
-    source = SORT.read_text()
-    functions = []
-    for name in ("sort_list", "is_sorted", "binary_search"):
-        start = source.index(f"pub fn {name}[T: Ord]")
-        functions.append(source[start:source.index("\n}", start) + 2])
-    return "\n\n".join(functions)
-
-
 def driver_module(ty):
-    return ordered_functions() + f"""
+    functions = SORT.read_text().split('test "', 1)[0].removeprefix("module Sort")
+    return functions + f"""
+fn descending(a: read {ty}, b: read {ty}) -> Int {{
+    return Ord.cmp(read b, read a)
+}}
+
+fn via[T](xs: inout List(T), cmp: fn(read T, read T) -> Int) -> Unit {{
+    sort_by(inout xs, cmp)
+}}
+
+pub fn reverse_order(xs: inout List({ty})) -> Bool {{
+    via(inout xs, descending)
+    return is_sorted_by(read xs, descending)
+}}
+
+pub fn reverse_find(xs: read List({ty}), needle: read {ty}) -> Int {{
+    return binary_search_by(read xs, read needle, descending)
+}}
+
 pub fn reorder(xs: inout List({ty})) -> Unit {{
     sort_list(inout xs)
 }}
@@ -111,6 +120,8 @@ fn probe() -> Result(Int, Int) {
 def check_sort(td, cache, compiler, stages):
     driver = runpy.run_path(str(ROOT / "tools/rain.py"))
     runtime = driver["runtime_compile_args"](cache, sanitize=True)
+    compare_execution(td, stages, compiler, runtime, SORT, (), [0])
+    print("PASS unmodified std.Sort stress test under both bootstrap stages")
     source = td / "order.rain"
     program = PROGRAM + "\n" + driver_module("Bytes") + "\n"
     source.write_text(program + '\ntest "ordering" { expect_eq(try probe(), 0) }\n')
@@ -120,7 +131,7 @@ def check_sort(td, cache, compiler, stages):
     sim = ([*includes, "-DRAIN_SIM_MODE"], archive)
     env = dict(os.environ, RAIN_SIM_FAULTS="oom", RAIN_SIM_FAULT_MASK="0",
                RAIN_CHECK_LEAKS="1", UBSAN_OPTIONS="halt_on_error=1")
-    for binary, _ in sort_binaries(source, generated, BYTES_DRIVER, compiler, sim, rainc):
+    for binary, _ in driver_binaries("Order", source, generated, BYTES_DRIVER, compiler, sim, rainc):
         result = subprocess.run([binary], env=env, capture_output=True, timeout=15)
         assert result.returncode == 0, result.stderr[:1000]
     print("PASS in-place sort, order checks and binary search on 256 heap strings with no allocation events")
@@ -167,6 +178,13 @@ int main(void) {
     }
     Rain_Bytes missing = rain_bytes_lit("", 0);
     assert(rain_fn_find_key(&xs, &missing) == -1);
+    assert(rain_fn_reverse_order(&xs));
+    for (unsigned i = 0; i < 256; ++i) {
+        assert(rain_bytes_ptr(&words[i]) == original[255 - i]);
+        assert(rain_fn_reverse_find(&xs, &words[i]) == (int64_t)i);
+    }
+    assert(rain_fn_reverse_find(&xs, &missing) == -1);
+    rain_fn_reorder(&xs);
     assert(xs.items == words && xs.len == 256 && g_rain_sim_events == before);
     for (unsigned i = 0; i < 256; ++i) {
         assert(rain_bytes_ptr(&words[i]) == original[i]);
@@ -178,18 +196,6 @@ int main(void) {
     return 0;
 }
 """
-
-
-def sort_binaries(source, generated, driver, compiler, runtime, rainc):
-    c = source.with_suffix(".c")
-    binary = c.with_suffix("")
-    subprocess.run([rainc, "emit-c", "--mode", "test", source, "-o", c], check=True, timeout=30)
-    for code, prefix in [(c.read_text(), "rain_Order_"), (generated.decode(), "rain_fn_")]:
-        assert code.count("int main(void)") == 1
-        c.write_text(code.replace("int main(void)", "int inline_suite(void)") +
-                     driver.replace("rain_fn_", prefix))
-        compile_sanitized(compiler, runtime, c, binary)
-        yield binary, prefix
 
 
 INT_DRIVER = r"""
@@ -221,6 +227,12 @@ int main(void) {
         }
         assert(xs.items == values && xs.len == len);
         for (unsigned i = 0; i < len; ++i) printf("%lld ", (long long)values[i]);
+        assert(rain_fn_reverse_order(&xs));
+        for (unsigned i = 0; i < len; ++i) {
+            int64_t found = rain_fn_reverse_find(&xs, &values[i]);
+            assert((uint64_t)found < len && values[found] == values[i]);
+            printf("%lld ", (long long)values[i]);
+        }
         putchar('\n');
     }
     return 0;
@@ -240,7 +252,7 @@ def check_int_sort(td, compiler, stages, runtime, rainc):
                       [rng.randrange(-3, 4) for _ in range(n)],
                       [rng.randrange(-(2**63), 2**63) for _ in range(n)]])
     data = "".join(" ".join(map(str, [len(xs), *xs])) + "\n" for xs in cases)
-    for binary, prefix in sort_binaries(source, generated, INT_DRIVER, compiler, runtime, rainc):
+    for binary, prefix in driver_binaries("Order", source, generated, INT_DRIVER, compiler, runtime, rainc):
         result = subprocess.run([binary], input=data, capture_output=True, text=True, timeout=15,
                                 env=dict(os.environ, UBSAN_OPTIONS="halt_on_error=1"))
         assert result.returncode == 0, result.stderr[:1000]
@@ -249,8 +261,8 @@ def check_int_sort(td, compiler, stages, runtime, rainc):
         for i, (row, xs) in enumerate(zip(rows, cases)):
             before, *actual = map(int, row.split())
             expected = sorted(xs)
-            assert before == int(xs == expected) and actual == expected, (prefix, i, len(xs))
-    print("PASS generic sort, order checks and binary search on", len(cases), "Int lists")
+            assert before == int(xs == expected) and actual == expected + expected[::-1], (prefix, i, len(xs))
+    print("PASS ascending and descending sort, order checks and binary search on", len(cases), "Int lists")
 
 
 def check_rejections(td, stages):
@@ -284,15 +296,49 @@ def check_rejections(td, stages):
 
 ORDER_CLIENT = """module OrderClient
 
-import Order
+import std.Sort
+import Policy
+
+struct Row { label: Bytes, score: Int }
+
+fn rank(a: read Row, b: read Row) -> Int {
+    return Ord.cmp(read a.score, read b.score)
+}
+
+fn sort_count(xs: inout List(Row), count: inout Int, reverse: read Bool) -> Unit {
+    Sort.sort_by(inout xs, |a, b| {
+        count +%= 1
+        if reverse {
+            return rank(read b, read a)
+        }
+        return rank(read a, read b)
+    })
+}
+
+fn check_rows(xs: read List(Row), cmp: fn(read Row, read Row) -> Int) -> Bool {
+    let alias = cmp
+    return Sort.is_sorted_by(read xs, |x, y| { return alias(read x, read y) })
+}
+
+fn pair(one: fn(read Int, read Int) -> Int, two: fn(read Int, read Int) -> Int) -> Int {
+    return one(2, 1) +% two(3, 4)
+}
+
+fn reverse(cb: fn(read Int, read Int) -> Int, x: inout Int) -> Unit {
+    x = cb(3, 1)
+}
+
+fn snapshot(n: Int, cb: fn(read Int, read Int) -> Int) -> Int {
+    return cb(n, 2) +% n
+}
 
 fn ignored[T: Ord](x: read T) -> Int {
     return compare(read x, read x)
 }
 
 fn forward[Key: Ord](xs: inout List(Key), needle: read Key) -> Int {
-    Order.sort_list(inout xs)
-    return Order.binary_search(read xs, read needle)
+    Sort.sort_list(inout xs)
+    return Sort.binary_search(read xs, read needle)
 }
 
 fn compare[A: Ord](a: read A, b: read A) -> Int {
@@ -323,11 +369,38 @@ fn compare_again[T: Ord](a: read T, b: read T, again: Bool) -> Int {
 }
 
 fn sorted[T: Ord](xs: inout List(T)) -> Bool {
-    Order.sort_list(inout xs)
-    return Order.is_sorted(read xs)
+    Sort.sort_list(inout xs)
+    return Sort.is_sorted(read xs)
 }
 
 test "one instance per type and function across modules" {
+    var number = 0
+    let offset = 11
+    reverse(|a, b| { return a -% b +% offset }, inout number)
+    expect_eq(number, 13)
+    expect_eq(pair(|a, b| { return number +% a }, |a, b| { return number -% b }), 24)
+    expect_eq(snapshot(number, |a, b| { number = b return a }), 26)
+    expect_eq(number, 2)
+    with var rows = try list_new(Row, 1) {
+        _ = try list_push(inout rows, Row { label: "heap allocated label for the first row", score: 1 })
+        _ = try list_push(inout rows, Row { label: "heap allocated label for the next row", score: 2 })
+        var count = 0
+        sort_count(inout rows, inout count, read true)
+        expect(count > 0)
+        expect(not check_rows(read rows, rank))
+        let first = try list_get(read rows, 0)
+        expect_eq(first.score, 2)
+        let expected = "heap allocated label for the next row"
+        expect(Sort.is_sorted_by(read rows, |x: read Row, y: read Row| -> Int {
+            if Ord.cmp(read expected, read x.label) == 0 {
+                return -1
+            }
+            return 1
+        }))
+        Sort.sort_by(inout rows, rank)
+        expect(check_rows(read rows, rank))
+        expect_eq(Sort.binary_search_by(read rows, read first, rank), 1)
+    } close list_free(take rows)
     with var numbers = try list_new(Int, 1) {
         _ = try list_push(inout numbers, 18)
         _ = try list_push(inout numbers, -5)
@@ -337,6 +410,9 @@ test "one instance per type and function across modules" {
         expect_eq(compare_again(read 5, read 2, true), 1)
         expect(sorted(inout numbers))
         expect_eq(forward(inout numbers, read 10), -1)
+        Sort.sort_by(inout numbers, Policy.descending)
+        expect_eq(try list_get(read numbers, 0), 18)
+        expect(Sort.is_sorted_by(read numbers, Policy.descending))
     } close list_free(take numbers)
     with var names = try list_new(Bytes, 1) {
         let key = "this search key is on the heap"
@@ -370,24 +446,36 @@ test "one instance per type and function across modules" {
 
 
 def check_templates(td, stages, compiler, runtime):
-    module = td / "order.rain"
-    module.write_text("module Order\n\n" + ordered_functions() + "\n")
+    policy = td / "policy.rain"
+    policy.write_text("""module Policy
+
+pub fn descending(a: read Int, b: read Int) -> Int {
+    return Ord.cmp(read b, read a)
+}
+
+fn hidden(a: read Int, b: read Int) -> Int { return 0 }
+""")
+    deps = ("--dep", policy, "--dep", SORT)
     client = td / "order_client.rain"
     client.write_text(ORDER_CLIENT)
-    code = compare_execution(td, stages, compiler, runtime, client, ("--dep", module), [0])
+    code = compare_execution(td, stages, compiler, runtime, client, deps, [0])
     names = re.findall(rb"^static [^\n]+ rain_inst_\d+_(\w+)\([^\n]*\) \{$", code, re.M)
     for name in (b"sort_list", b"is_sorted", b"binary_search", b"forward", b"sorted"):
         assert names.count(name) == 4, names
     assert b"ignored" not in names and names.count(b"compare") == 3, names
     assert names.count(b"compare_again") == 1 and names.count(b"first_match") == 2, names
     print("PASS imported generic ordering on Int, Bytes, Bool and Float64 with instance reuse")
-    check_generic_errors(td, stages, module)
+    for invalid in ("Policy.hidden", "Policy.absent", "Absent.descending"):
+        client.write_text(ORDER_CLIENT.replace("Policy.descending", invalid))
+        check_error(stages, client, "R301", deps)
+    check_generic_errors(td, stages, SORT)
+    check_comparator_errors(td, stages)
 
 
 def check_generic_errors(td, stages, module):
     path = td / "broken_order.rain"
     prelude = """module BrokenOrder
-import Order
+import std.Sort
 
 struct Key { n: Int }
 
@@ -406,18 +494,18 @@ fn bad[r](xs: inout List(Int), keys: inout List(Key), borrowed: Slice(r)) -> Uni
         ("R303", "compare(read borrowed, read borrowed)"),
         ("R303", 'compare(read str_slice("x"), read borrowed)'),
         ("R303", "unused()"),
-        ("R303", "Order.is_sorted(read i)"),
-        ("R303", 'Order.binary_search(read xs, read "wrong")'),
+        ("R303", "Sort.is_sorted(read i)"),
+        ("R303", 'Sort.binary_search(read xs, read "wrong")'),
         ("R309", "compare(read i)"),
-        ("R309", "Order.is_sorted(read xs, read xs)"),
+        ("R309", "Sort.is_sorted(read xs, read xs)"),
         ("R310", "compare(inout i, read 1)"),
         ("R310", "compare(take i, read 1)"),
-        ("R310", "Order.sort_list(read xs)"),
-        ("R310", "Order.is_sorted(inout xs)"),
+        ("R310", "Sort.sort_list(read xs)"),
+        ("R310", "Sort.is_sorted(inout xs)"),
         ("R315", "compare(read key, read key)"),
         ("R315", "compare(read (), read ())"),
-        ("R315", "Order.sort_list(inout keys)"),
-        ("R315", "Order.binary_search(read keys, read key)"),
+        ("R315", "Sort.sort_list(inout keys)"),
+        ("R315", "Sort.binary_search(read keys, read key)"),
     ]
     for code, call in cases:
         path.write_text(prelude + "    _ = " + call + "\n}\n")
@@ -438,3 +526,62 @@ fn bad[r](xs: inout List(Int), keys: inout List(Key), borrowed: Slice(r)) -> Uni
         check_error(stages, path, code)
     print("PASS generic inference, modes, constraints, bodies and lifetimes on",
           len(cases) + len(bodies), "invalid programs")
+
+
+def check_comparator_errors(td, stages):
+    path = td / "bad_comparator.rain"
+    prelude = """module BadComparator
+import std.Sort
+
+fn cmp(a: read Int, b: read Int) -> Int { return 0 }
+fn by_value(a: Int, b: Int) -> Int { return 0 }
+fn wrong(a: read Bool, b: read Bool) -> Int { return 0 }
+fn boolean(a: read Int, b: read Int) -> Bool { return false }
+fn unary(a: Int) -> Int { return a }
+fn noisy(a: read Int, b: read Int) -> Int with Stdio { return 0 }
+
+fn reverse(cb: fn(read Int, read Int) -> Int, x: inout Int) -> Unit {}
+fn pair(one: fn(read Int, read Int) -> Int, two: fn(read Int, read Int) -> Int) -> Unit {}
+fn borrow(x: read Int, cb: fn(read Int, read Int) -> Int) -> Unit {}
+
+fn bad(xs: inout List(Int), i: inout Int, cb: fn(read Int, read Int) -> Int) -> Unit {
+    let x = 1
+"""
+    callbacks = [
+        ("R303", "by_value"),
+        ("R303", "wrong"),
+        ("R303", "boolean"),
+        ("R303", "unary"),
+        ("R501", "noisy"),
+        ("R301", "missing"),
+        ("R303", "2"),
+        ("R310", "read cmp"),
+        ("R002", "|a, a| { return a }"),
+        ("R309", "|a| { return a }"),
+        ("R309", "|a, b, c| { return a }"),
+        ("R303", "|a: read Bool, b: read Bool| { return 1 }"),
+        ("R303", "|a, b| -> Bool { return false }"),
+        ("R303", "|a, b| { return true }"),
+        ("R311", "|a, b| { _ = a }"),
+        ("R503", "|a, b| { return a - b }"),
+        ("R503", "|a, b| { i += 1 return 0 }"),
+        ("R107", "|a, b| { return list_len(read xs) }"),
+        ("R302", "|a, b| { x = 3 return x }"),
+        ("R302", "|a, b| { a = 3 return a }"),
+    ]
+    cases = [(code, f"Sort.sort_by(inout xs, {expr})") for code, expr in callbacks]
+    cases.extend([
+        ("R105", "var alias = cb"),
+        ("R107", "reverse(|a, b| { return i }, inout i)"),
+        ("R107", "pair(|a, b| { i = 1 return a }, |a, b| { i = 2 return b })"),
+        ("R107", "borrow(read i, |a, b| { i = 2 return b })"),
+        ("R309", "_ = cb(1)"),
+        ("R303", "_ = cb(1, true)"),
+        ("R310", "_ = cb(inout i, read i)"),
+        ("R503", "var k = 1\n    Sort.sort_by(inout xs, |a, b| { k = -1 return 1 })\n    _ = k - 1"),
+    ])
+    for code, call in cases:
+        path.write_text(prelude + "    " + call + "\n}\n")
+        check_error(stages, path, code, ("--dep", SORT))
+    print("PASS comparator signature, effect, capture and call diagnostics on",
+          len(cases), "invalid programs")

@@ -2522,7 +2522,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         s2_c = td / "stage2.c"
         s2_bin = td / "rainc1_stage2"
         s3_c = td / "stage3.c"
-        modules = ("lex", "resolve", "borrow", "numeric", "indexing", "ownership")
+        modules = ("lex", "resolve", "borrow", "numeric", "indexing", "ownership", "callbacks")
 
         def bootstrap(stage, dependencies, output):
             flags = [arg for name in dependencies for arg in ("--dep", f"stage1/{name}.rain")]

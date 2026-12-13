@@ -188,3 +188,33 @@ pub fn leave_loop(syms: inout List(Rec), saved: read List(Rec), start: Int) -> R
     }
     return ok(())
 }
+
+pub fn before_arg(toks: read List(Tok), start: Int, pos: Int) -> Int {
+    var before = pos -% 1
+    while before > start and Resolve.peek_tok(read toks, before).kind == 52 {
+        before -%= 1
+    }
+    return Resolve.peek_tok(read toks, before).kind
+}
+
+pub fn for_writes(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: State) -> Result(Unit, Int) {
+    var end = st
+    Resolve.skip_balanced_braces(read toks, inout end)
+    for i in st.pos .. end.pos {
+        let token = Resolve.peek_tok(read toks, i)
+        if token.kind != 1 {
+            continue
+        }
+        if before_arg(read toks, st.pos, i) == 26 or assignment(Resolve.peek_tok(read toks, i +% 1).kind) {
+            let index = try Resolve.find_local_idx(read src, read syms, st.var_start, token.start, token.len)
+            if index >= 0 {
+                var binding = try list_get(read syms, index)
+                if binding.a == 1 and binding.b >= 2 {
+                    binding.bounds = Resolve.all_ints()
+                    _ = try list_set(inout syms, index, binding)
+                }
+            }
+        }
+    }
+    return ok(())
+}

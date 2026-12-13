@@ -111,6 +111,11 @@ def check_loops(td, cache, compiler, stages):
     ):
         cases.append(("R504", f"while i < n {{\n        let x = xs[i]\n        {update}\n    }}"))
     cases.extend([
+        ("R503", "for j in 0 .. 2 { let k = i - 1 i = -1 }"),
+        ("R504", "if i < n { for j in 0 .. 2 { let x = xs[i] i = -1 } }"),
+        ("R504", "if i < n { for j in 0 .. 2 { reset(inout i) } return xs[i] }"),
+        ("R504", "if i < n { for j in 0 .. 2 { let x = xs[i] reset(inout i) } }"),
+        ("R504", "if i < n { for j in 0 .. 2 { let x = xs[i] if flag { i = -1 continue } } }"),
         ("R503", "while i < n { let prev = i - 1 reset(inout i) break }\n    return i - 1"),
         ("R503", "while i > 0 { let next = i + 1 i += 1 }"),
         ("R503", "while flag { let next = i + 1 i = 9223372036854775807 continue }"),
