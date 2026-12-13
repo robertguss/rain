@@ -1053,7 +1053,11 @@ fn parse_unary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
         _ = try emit_str(inout out, read r4)
         _ = try buf_append_int(inout out, inner.tmp)
         _ = try emit_str(inout out, read r5)
-        return ok(forward_temp(ok_t, tid, inner))
+        var unwrapped = forward_temp(ok_t, tid, inner)
+        if ok_t == 1 and inner.is_var == 0 {
+            unwrapped.bounds = inner.bounds
+        }
+        return ok(unwrapped)
     }
     return parse_postfix(read src, read toks, inout syms, inout st, inout out, allow_slit)
 }
@@ -2080,7 +2084,18 @@ fn emit_network(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), 
         try emit_val_expr(read src, arg, ptr, inout out)
     }
     try buf_append_slice(inout out, str_slice(");\n"))
-    return owned_temp(inout syms, st.shared, temporary(ty, tid, Resolve.all_ints()))
+    var span = Resolve.all_ints()
+    if spec.output == 1 {
+        span.lo = 0
+        span.hi = 16777216
+        if not spec.fallible {
+            span.hi = 65535
+            if spec.count == 0 {
+                span.hi = 3
+            }
+        }
+    }
+    return owned_temp(inout syms, st.shared, temporary(ty, tid, span))
 }
 
 fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, ct: Tok, args: read List(Val), modes: read List(Int)) -> Result(Val, Int) {
@@ -2250,6 +2265,8 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
     let b_sw = "stdio_write"
     let b_sml = "stdio_mock_len"
     let b_cwm = "clock_wall_ms"
+    let now = "clock_now_ms"
+    let tick = "clock_tick"
     let b_se = "slice_eq"
     let b_seb = "slice_eq_bytes"
     let b_sl = "slice_len"
@@ -2263,10 +2280,46 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
     let push = "bytes_push_byte"
     let is_at = try Resolve.slice_is(read src, ct.start, ct.len, read at)
     let is_append = try Resolve.slice_is(read src, ct.start, ct.len, read append)
-    let spec = Numeric.signature(try buf_slice(read src, ct.start, ct.len))
-    if spec.count > 0 {
-        if list_len(read args) != spec.count {
+    let name = try buf_slice(read src, ct.start, ct.len)
+    let spec = Numeric.signature(name)
+    let effect = byte_effect(name)
+    if effect != 0 {
+        if not Resolve.has_eff(st.cur_effs, effect) {
+            Resolve.set_err(inout st, 501, ct.line)
+        }
+        var arity = 1
+        if slice_eq(name, str_slice("env_mock_set")) {
+            arity = 2
+            rty = 0
+        } else if slice_eq(name, str_slice("file_write")) {
+            arity = 2
+            rty = try Resolve.intern_res_ty(inout syms, inout st, 1, 1)
+            bounds.lo = 0
+            bounds.hi = 16777216
+        } else if slice_eq(name, str_slice("file_sync")) {
+            rty = try Resolve.intern_res_ty(inout syms, inout st, 0, 1)
+        } else {
+            rty = try Resolve.intern_res_ty(inout syms, inout st, 3, 1)
+        }
+        if list_len(read args) != arity {
             Resolve.set_err(inout st, 309, ct.line)
+        }
+        for i, arg in read args {
+            if arg.ty != 3 {
+                Resolve.set_err(inout st, 303, ct.line)
+            } else if try list_get(read modes, i) >= 2 {
+                Resolve.set_err(inout st, 310, ct.line)
+            }
+        }
+        ptr0 = 1
+        ptr1 = 1
+    } else if spec.count > 0 {
+        if list_len(read args) != spec.count {
+            if spec.input == 5 {
+                Resolve.set_err(inout st, 303, ct.line)
+            } else {
+                Resolve.set_err(inout st, 309, ct.line)
+            }
             return ok(temporary(1, 0, Resolve.all_ints()))
         }
         for i, arg in read args {
@@ -2435,6 +2488,8 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
             Resolve.set_err(inout st, 501, ct.line)
         }
         rty = try Resolve.intern_res_ty(inout syms, inout st, 1, 1)
+        bounds.lo = 0
+        bounds.hi = 16777216
         ptr0 = 1
         ptr1 = 1
     } else if try Resolve.slice_is(read src, ct.start, ct.len, read b_ac) {
@@ -2475,6 +2530,8 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
         }
         rty = 1
         ptr0 = 1
+        bounds.lo = -1
+        bounds.hi = 16777216
     } else if try Resolve.slice_is(read src, ct.start, ct.len, read b_sml) {
         if not Resolve.has_eff(st.cur_effs, 1000) {
             Resolve.set_err(inout st, 501, ct.line)
@@ -2484,14 +2541,28 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
         }
         rty = 1
         bounds = Bounds { lo: 0, hi: 9223372036854775807, owner: -1, other: -1, since: -1, strict: false, lower: -1, upper: -1, region: 0 }
-    } else if try Resolve.slice_is(read src, ct.start, ct.len, read b_cwm) {
+    } else if try Resolve.slice_is(read src, ct.start, ct.len, read b_cwm) or try Resolve.slice_is(read src, ct.start, ct.len, read now) or try Resolve.slice_is(read src, ct.start, ct.len, read tick) {
         if not Resolve.has_eff(st.cur_effs, 10000) {
             Resolve.set_err(inout st, 501, ct.line)
         }
-        if list_len(read args) != 0 {
-            Resolve.set_err(inout st, 309, ct.line)
+        if try Resolve.slice_is(read src, ct.start, ct.len, read tick) {
+            if list_len(read args) != 1 {
+                Resolve.set_err(inout st, 309, ct.line)
+            } else if (try list_get(read args, 0)).ty != 1 {
+                Resolve.set_err(inout st, 303, ct.line)
+            } else if try list_get(read modes, 0) >= 2 {
+                Resolve.set_err(inout st, 310, ct.line)
+            }
+            rty = 0
+        } else {
+            if list_len(read args) != 0 {
+                Resolve.set_err(inout st, 309, ct.line)
+            }
+            if try Resolve.slice_is(read src, ct.start, ct.len, read now) {
+                bounds.lo = 0
+            }
+            rty = 1
         }
-        rty = 1
     } else if try Resolve.slice_is(read src, ct.start, ct.len, read b_se) {
         rty = 2
     }
@@ -5216,6 +5287,34 @@ fn load_dependencies(src: inout ByteBuf, toks: inout List(Tok), syms: inout List
     return ok(())
 }
 
+fn byte_effect[r](name: Slice(r)) -> Int {
+    if slice_eq(name, str_slice("file_read")) or slice_eq(name, str_slice("file_write")) or slice_eq(name, str_slice("file_sync")) {
+        return 10
+    }
+    if slice_eq(name, str_slice("env_get")) or slice_eq(name, str_slice("env_mock_set")) {
+        return 100
+    }
+    return 0
+}
+
+fn needs_shared_runtime(src: read ByteBuf, toks: read List(Tok)) -> Result(Bool, Int) {
+    for i, token in read toks {
+        if token.kind == 1 and Resolve.peek_tok(read toks, i +% 1).kind == 52 {
+            let callee = try buf_slice(read src, token.start, token.len)
+            if byte_effect(callee) != 0 or slice_eq(callee, str_slice("clock_now_ms")) or slice_eq(callee, str_slice("clock_tick")) or slice_eq(callee, str_slice("slice_parse_int")) {
+                return ok(true)
+            }
+        }
+        if token.kind == 2 {
+            let name = try buf_slice(read src, token.start, token.len)
+            if slice_eq(name, str_slice("Net")) or slice_eq(name, str_slice("TcpListener")) or slice_eq(name, str_slice("TcpStream")) {
+                return ok(true)
+            }
+        }
+    }
+    return ok(false)
+}
+
 fn compile_file(mode_emit: Bool, test_mode: Bool, forbid_comments: Bool, in_path: read Bytes, out_path: read Bytes) -> Result(Int, Int) with Env, Files, Stdio {
     var src = try file_read_buf(read in_path, 1048576)
     defer buf_free(take src)
@@ -5232,7 +5331,7 @@ fn compile_file(mode_emit: Bool, test_mode: Bool, forbid_comments: Bool, in_path
     _ = try Resolve.add_unit(read src, read toks, inout syms, inout st, 0, lr)
     _ = try load_dependencies(inout src, inout toks, inout syms, inout st, forbid_comments)
     if not st.shared {
-        st.shared = try Network.required(read src, read toks)
+        st.shared = try needs_shared_runtime(read src, read toks)
     }
     var order = try list_new(Int, list_len(read syms))
     defer list_free(take order)

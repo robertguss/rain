@@ -11,6 +11,7 @@ import sys
 import tempfile
 import tokenize
 from typing import List, Set, Tuple
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 
@@ -2469,7 +2470,8 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
 def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     cc = "/usr/bin/clang" if (sys.platform == "darwin" and pathlib.Path("/usr/bin/clang").is_file()) else "clang"
-    with tempfile.TemporaryDirectory(prefix="rain-stage1-boot-") as tmpd:
+    with (patch.dict(os.environ, RAIN_CHECK_LEAKS="1", UBSAN_OPTIONS="halt_on_error=1"),
+          tempfile.TemporaryDirectory(prefix="rain-stage1-boot-") as tmpd):
         td = pathlib.Path(tmpd)
         s1_bin = td / "rainc1_stage1"
         b1 = run_cmd([sys.executable, str(RAIN_CLI), "build", "--sanitize", "stage1/rainc1.rain", "-o", str(s1_bin)], env=env)
@@ -2542,7 +2544,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         if h2 != h3:
             raise AssertionError(f"Stage-2 vs Stage-3 fixed-point SHA-256 mismatch: {h2} != {h3}")
 
-        from pr9_contracts import compare_arithmetic, library_frontend
+        from pr9_contracts import compare_arithmetic, example_frontend, library_frontend
         from stage1_cli import check_cli
         from stage1_codecs import check_codecs
         from stage1_fmt import check_fmt
@@ -2573,6 +2575,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         check_isolation(td, cache_dir, cc, (s1_bin, s2_bin))
         check_http(td, cache_dir, cc, (s1_bin, s2_bin))
         assert library_frontend((s1_bin, s2_bin))
+        example_frontend((s1_bin, s2_bin))
 
         ll2_c = td / "ll2.c"
         ll2_bin = td / "ll2"

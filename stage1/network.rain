@@ -11,18 +11,6 @@ pub struct NetSpec {
     fallible: Bool,
 }
 
-pub fn required(src: read ByteBuf, toks: read List(Tok)) -> Result(Bool, Int) {
-    for i, token in read toks {
-        if token.kind == 2 {
-            let name = try buf_slice(read src, token.start, token.len)
-            if slice_eq(name, str_slice("Net")) or slice_eq(name, str_slice("TcpListener")) or slice_eq(name, str_slice("TcpStream")) {
-                return ok(true)
-            }
-        }
-    }
-    return ok(false)
-}
-
 fn op(count: Int, first: Int, second: Int, output: Int, fallible: Bool) -> NetSpec {
     return NetSpec { count: count, first: first, second: second, output: output, fallible: fallible }
 }

@@ -878,8 +878,8 @@ static Interval builtin_return_iv(const Program *prog, const IState *s, const Ex
     if (strcmp(c, "slice_find_byte") == 0) { return iv_make(0, 16777215); }
     if (strcmp(c, "args_count") == 0) { return iv_make(0, 2147483647); }
     if (strcmp(c, "net_handler_kind") == 0) { return iv_make(0, 3); }
-    if (strcmp(c, "file_write") == 0 || strcmp(c, "stdio_write") == 0 ||
-        strcmp(c, "tcp_send") == 0) {
+    if (strcmp(c, "stdio_write") == 0) { return iv_make(-1, 16777216); }
+    if (strcmp(c, "file_write") == 0 || strcmp(c, "tcp_send") == 0) {
         return iv_make(0, 16777216);
     }
     if (strcmp(c, "file_write_buf") == 0 || strcmp(c, "file_append_buf") == 0 ||

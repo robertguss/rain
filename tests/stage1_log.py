@@ -418,3 +418,59 @@ def check_log(td, cache, compiler, stages):
     check_standalone(td, compiler, stages)
     check_layouts(td, stages, compiler, runtime)
     check_rejections(td, stages)
+    check_capabilities(td, stages, compiler, runtime)
+
+
+CAPABILITIES = r'''module CapabilityTests
+
+fn shifted(msg: read Bytes) -> Int with Stdio {
+    let written = stdio_write(read msg)
+    return written - 9223372036854775807
+}
+
+test "mock file and environment own independent copies" {
+    handle Files with MockFiles {
+        handle Env with MockEnv {
+            let path = "/virtual/capabilities"
+            let key = "RAIN_CAPABILITIES"
+            let original = "a message long enough to require heap storage"
+            env_mock_set(read key, read original)
+            let from_env = try env_get(read key)
+            expect_eq(try file_write(read path, read from_env), bytes_len(read original))
+            try file_sync(read path)
+            env_mock_set(read key, "replacement")
+            let from_disk = try file_read(read path)
+            _ = try file_write(read path, "replacement")
+            expect_eq(Ord.cmp(read from_disk, read original), 0)
+            expect_eq(Ord.cmp(read from_env, read original), 0)
+        }
+    }
+    handle Stdio with MockStdio {
+        expect_eq(shifted(""), -9223372036854775807)
+    }
+}
+'''
+
+
+def check_capabilities(td, stages, compiler, runtime):
+    example = ROOT / "examples/os_capabilities.rain"
+    compare_execution(td, stages, compiler, runtime, example, (), [0])
+    path = td / "capabilities.rain"
+    path.write_text(CAPABILITIES)
+    compare_execution(td, stages, compiler, runtime, path, (), [0])
+    path.write_text(CAPABILITIES.replace("return written - 9223372036854775807",
+                                         "return written - 9223372036854775807 - 1"))
+    check_error(stages, path, "R503")
+    for code, effects, call in [
+        ("R501", "", 'env_get("x")'),
+        ("R501", "", 'file_read("x")'),
+        ("R309", " with Env", 'env_mock_set("x")'),
+        ("R309", " with Files", "file_sync()"),
+        ("R303", " with Env", 'env_mock_set("x", 1)'),
+        ("R303", " with Files", 'file_write("x", true)'),
+        ("R310", " with Files", "file_read(take x)"),
+    ]:
+        path.write_text("module BadCapabilities\nfn bad(x: Bytes) -> Unit" +
+                        effects + " {\n    _ = " + call + "\n}\n")
+        check_error(stages, path, code)
+    print("PASS five OS capabilities, heap-backed mock copies and output failure bounds")

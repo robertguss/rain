@@ -1,17 +1,17 @@
 module Numeric
 
-pub value struct FloatBuiltin {
+pub value struct NumericBuiltin {
     count: Int,
     input: Int,
     output: Int,
     fallible: Bool
 }
 
-fn builtin(count: Int, input: Int, output: Int, fallible: Bool) -> FloatBuiltin {
-    return FloatBuiltin { count: count, input: input, output: output, fallible: fallible }
+fn builtin(count: Int, input: Int, output: Int, fallible: Bool) -> NumericBuiltin {
+    return NumericBuiltin { count: count, input: input, output: output, fallible: fallible }
 }
 
-pub fn signature[r](name: Slice(r)) -> FloatBuiltin {
+pub fn signature[r](name: Slice(r)) -> NumericBuiltin {
     if slice_eq(name, str_slice("int_to_float")) or slice_eq(name, str_slice("float_from_bits")) {
         return builtin(1, 1, 6, false)
     }
@@ -32,6 +32,9 @@ pub fn signature[r](name: Slice(r)) -> FloatBuiltin {
     }
     if slice_eq(name, str_slice("float_fma")) {
         return builtin(3, 6, 6, false)
+    }
+    if slice_eq(name, str_slice("slice_parse_int")) {
+        return builtin(1, 5, 1, true)
     }
     if slice_eq(name, str_slice("slice_parse_float")) {
         return builtin(1, 5, 6, true)

@@ -153,30 +153,74 @@ fn main() -> Int {
     print("PASS generated arithmetic, guarded signed and wrapping boundary outputs")
 
 
-def library_frontend(stages):
-    paths = sorted((ROOT / "std").glob("*.rain"))
-    assert len(paths) >= 12
-    gaps = []
+def dependencies(entry, modules):
+    seen = {entry}
+    pending = [entry]
+    while pending:
+        path = pending.pop()
+        for name in re.findall(r"^import ([\w.]+)$", path.read_text(), re.MULTILINE):
+            prefix, _, module = name.rpartition(".")
+            folder = path.parent
+            if prefix:
+                base = ROOT if prefix == "std" else ROOT / "examples"
+                folder = base.joinpath(*prefix.split("."))
+            dep = modules[folder, module]
+            if dep not in seen:
+                seen.add(dep)
+                pending.append(dep)
+    return [arg for dep in sorted(seen - {entry}) for arg in ("--dep", dep)]
+
+
+def frontend_gaps(stages, folder):
+    paths = sorted((ROOT / folder).rglob("*.rain"))
+    modules = {}
+    for path in set(paths).union((ROOT / "std").glob("*.rain")):
+        declaration = re.search(r"^module (\w+)$", path.read_text(), re.MULTILINE)
+        if declaration:
+            key = (path.parent, declaration[1])
+            assert key not in modules, (key, path)
+            modules[key] = path
+    gaps = {}
     for path in paths:
         assert run_json(*CLI, "check", "--json", path)["ok"], path
-        deps = []
-        for name in re.findall(r"^import std\.([A-Za-z0-9_]+)$", path.read_text(), re.MULTILINE):
-            deps.extend(("--dep", path.with_name(name.lower() + ".rain")))
+        deps = dependencies(path, modules)
         results = [run_json(stage, "check", *deps, path) for stage in stages]
         assert all(r == results[0] for r in results), (path, results)
         if not results[0]["ok"]:
-            r = results[0]
-            gaps.append(f"{path.stem} {r['code']} at {r['line']}")
-    print("Stage-1 std frontend acceptance", len(paths) - len(gaps), "of", len(paths))
-    if gaps:
-        print("OPEN", ", ".join(gaps))
+            gaps[path] = results[0]
+    print("Stage-1", folder, "frontend acceptance", len(paths) - len(gaps), "of", len(paths))
+    return paths, gaps
+
+
+def library_frontend(stages):
+    paths, gaps = frontend_gaps(stages, "std")
+    assert len(paths) >= 12
+    for path, result in gaps.items():
+        print("OPEN", path.stem, result["code"], "at", result["line"])
     return not gaps
+
+
+def example_frontend(stages, verbose=False):
+    paths, gaps = frontend_gaps(stages, "examples")
+    passing = {path.relative_to(ROOT / "examples").as_posix() for path in paths if path not in gaps}
+    baseline = {
+        "fibonacci.rain", "linear_ledger.rain", "panic_free_math.rain", "os_capabilities.rain",
+        "multi_module/app.rain", "multi_module/math_ops.rain", "multi_module/vault.rain",
+        "v07b_closure_spec.rain",
+    }
+    if verbose:
+        for path, result in gaps.items():
+            print("OPEN", path.relative_to(ROOT), result["code"], result.get("module", ""), result["line"])
+    assert baseline <= passing, sorted(baseline - passing)
 
 
 def main():
     if sys.argv[1:]:
+        if len(sys.argv) >= 3 and sys.argv[1] == "--check-examples":
+            example_frontend(sys.argv[2:], verbose=True)
+            return
         if sys.argv[1] != "--require-std-check" or len(sys.argv) < 3:
-            raise SystemExit("usage: pr9_contracts.py [--require-std-check COMPILER ...]")
+            raise SystemExit("usage: pr9_contracts.py [--require-std-check|--check-examples COMPILER ...]")
         raise SystemExit(int(not library_frontend(sys.argv[2:])))
     with tempfile.TemporaryDirectory(prefix="rain-contracts-") as td:
         root = Path(td)

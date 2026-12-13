@@ -6,7 +6,7 @@ import subprocess
 
 from pr9_contracts import CLI, ROOT
 from stage1_codecs import check_error
-from stage1_fmt import compare_execution, driver_binaries
+from stage1_fmt import compare_execution, compile_sanitized, driver_binaries
 
 
 SORT = ROOT / "std/sort.rain"
@@ -154,6 +154,7 @@ def check_sort(td, cache, compiler, stages):
     check_int_sort(td, compiler, stages, runtime, rainc)
     check_rejections(td, stages)
     check_templates(td, stages, compiler, runtime)
+    check_closure_example(td, stages, compiler, runtime)
 
 
 BYTES_DRIVER = r"""
@@ -585,3 +586,79 @@ fn bad(xs: inout List(Int), i: inout Int, cb: fn(read Int, read Int) -> Int) -> 
         check_error(stages, path, code, ("--dep", SORT))
     print("PASS comparator signature, effect, capture and call diagnostics on",
           len(cases), "invalid programs")
+
+
+CLOCK = r'''module ClockTests
+
+test "deterministic clock and signed integers" {
+    handle Clock with MockClock {
+        let start = clock_now_ms()
+        clock_tick(37)
+        expect_eq(clock_now_ms() -% start, 37)
+        clock_tick(9223372036854775807)
+        expect_eq(clock_now_ms(), 9223372036854775807)
+        clock_tick(-9223372036854775807 -% 1)
+        expect_eq(clock_now_ms(), 0)
+    }
+    expect_eq(try slice_parse_int(str_slice("-9223372036854775808")), -9223372036854775807 -% 1)
+    expect_eq(try slice_parse_int(str_slice("9223372036854775807")), 9223372036854775807)
+    expect_eq(unwrap_err_or(slice_parse_int(str_slice("9223372036854775808")), 0), 2)
+    expect_eq(unwrap_err_or(slice_parse_int(str_slice("-9223372036854775809")), 0), 2)
+    expect_eq(unwrap_err_or(slice_parse_int(str_slice("1\0")), 0), 1)
+}
+'''
+
+
+def closure_checksum(count):
+    mask = (1 << 64) - 1
+    seed = 123456789
+    values = []
+    for _ in range(count):
+        seed = (seed * 6364136223846793005 + 1442695040888963407) & mask
+        values.append(seed if seed < 1 << 63 else seed - (1 << 64))
+    checksum = 0
+    for value in sorted(values, key=lambda x: x ^ 1431655765):
+        checksum = ((checksum * 1099511628211) ^ value) & mask
+    return checksum if checksum < 1 << 63 else checksum - (1 << 64)
+
+
+def check_closure_example(td, stages, compiler, runtime):
+    source = ROOT / "examples/v07b_closure_spec.rain"
+    deps = ("--dep", SORT)
+    compare_execution(td, stages, compiler, runtime, source, deps, [0])
+    binary = td / "closure_example"
+    c = binary.with_suffix(".c")
+    generated = []
+    env = dict(os.environ, RAIN_CHECK_LEAKS="1", UBSAN_OPTIONS="halt_on_error=1")
+    checksums = {count: closure_checksum(count) for count in (1, 4096, 200000)}
+    for stage in (None, *stages):
+        if stage is None:
+            subprocess.run([*CLI, "build", "--sanitize", source, "-o", binary], check=True, timeout=60)
+        else:
+            subprocess.run([stage, "emit", *deps, source, c], check=True, timeout=30)
+            generated.append(c.read_bytes())
+            compile_sanitized(compiler, runtime, c, binary)
+        for count, expected in checksums.items():
+            args = [] if count == 200000 else [str(count)]
+            run = subprocess.run([binary, *args], env=env, capture_output=True, check=True, timeout=30)
+            elapsed, checksum = map(int, run.stdout.splitlines())
+            assert elapsed >= 0 and checksum == expected, (stage, count, run)
+        for args, code in [(["no"], 1), (["9223372036854775808"], 2), (["1", "2"], 1)]:
+            run = subprocess.run([binary, *args], env=env, capture_output=True, timeout=10)
+            assert run.returncode == code and not run.stdout and not run.stderr, (stage, args, run)
+    assert generated[0] == generated[1]
+    clock = td / "clock.rain"
+    clock.write_text(CLOCK)
+    compare_execution(td, stages, compiler, runtime, clock, (), [0])
+    for code, effect, call in [
+        ("R501", "", "clock_now_ms()"),
+        ("R501", "", "clock_tick(10)"),
+        ("R309", " with Clock", "clock_tick()"),
+        ("R309", " with Clock", "clock_now_ms(1)"),
+        ("R303", " with Clock", "clock_tick(false)"),
+        ("R303", "", "slice_parse_int()"),
+        ("R303", "", 'slice_parse_int("42")'),
+    ]:
+        clock.write_text("module BadClock\nfn bad() -> Unit" + effect + " {\n    _ = " + call + "\n}\n")
+        check_error(stages, clock, code)
+    print("PASS v0.7b closure example, independent sort checksums, mock clock and integer boundaries")

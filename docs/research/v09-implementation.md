@@ -256,9 +256,28 @@ The bootstrap suite requires every module to pass frontend checking, including d
 | Sort | Generic lists, trait constraints, comparator callbacks, captured state and bounds |
 | Http | Handler callbacks, isolate, Net effects and linear streams |
 
-Phase 3 completes the remaining concurrency, tooling and certificate coverage and checks the generated-C fixed point. Stage-0 remains the reference while disagreements are open.
+## Phase 3 example coverage
+
+All 43 Rain source files in `examples/` pass Stage-0 checking. Stage-1 and Stage-2 currently accept the same eight, including the three files of the multi-module example. This inventory counts source files. Executing a workload requires separate tests. The [inventory](../../tests/pr9_contracts.py) supplies transitive dependencies, compares both self-hosted stages and fails on a regression in any of the eight passing files. To list the first diagnostic for every open example, run
+
+```sh
+python3 -B tests/pr9_contracts.py --check-examples /tmp/rainc1 /tmp/rainc2
+```
+
+The [closure example](../../examples/v07b_closure_spec.rain) runs unchanged. The [Sort checks](../../tests/stage1_sort.py) compare the original inline test across all three compilers and run each executable with 1, 4,096 and 200,000 elements. A Python implementation generates the same signed values, sorts them by the masked key and computes the expected checksum independently. The test checks that elapsed time is nonnegative. It makes no performance claim about closure specialization. Invalid counts, overflow and excess arguments must produce the same exit codes without printing results.
+
+The [capability checks](../../tests/stage1_log.py) run the original [OS capabilities](../../examples/os_capabilities.rain) inline test under mock Files, Clock, Env, Stdio and Net handlers. A second test replaces heap-backed values in both stores and checks that the earlier copies survive. The mock clock tests cover saturation at both endpoints. Stage-1 uses the shared runtime for programs calling `clock_now_ms`, `clock_tick`, `env_get`, `env_mock_set`, `file_read`, `file_write`, `file_sync` or `slice_parse_int`, as well as programs using Net or TCP types.
+
+The reference checker and Stage-1 include `-1` in the range of `stdio_write`, since an output or flush error can return that value. Subtracting the largest signed integer from the result still fits. Subtracting one more can overflow and must report R503. Both cases have regression tests.
+
+### Next gates
+
+1. Run [v0.6a](../../examples/v06a_closures.rain) unchanged. Start with by-value callback parameters, then check explicit Panic effects and the last use of a locally bound capturing closure. Compare against its expected result of 319 and the existing rejection corpus.
+2. Extend capability handling for [v0.6b](../../examples/v06b_os_caps.rain), including Unix streams. Check resource release on success, error and panic before covering concurrent calls.
+3. Add cown ownership and scoped spawning for [v0.6c](../../examples/v06c_std_http_math.rain) and [v0.7a](../../examples/v07a_mn_fibers.rain). Verify real execution and deterministic replay. Signal and TLS workloads still need package and FFI support.
+4. Complete the tooling, certificate, dual-OS and blind-trial gates in the [architecture plan](20-v09-architecture-plan.md). Stage-0 remains the reference.
 
 
 ## Verification scope
 
-The Linux fast tier passed end to end at the Sort milestone. Coverage included the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The ten-module bootstrap with TCP produced identical Stage-2 and Stage-3 C with SHA-256 prefix `7971c8771c2a7530`. Separate checks covered 168 loop variants, 256 generic calls to same-named functions in two modules under both dependency orders, and the earlier 5,000-seed RESP run. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux fast tier passed during the Http and capability work. The checker and certificate suites also passed separately after the output range correction. A second bootstrap run enabled leak checks throughout, and the example inventory ran separately with both sanitized compilers. Coverage included the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The ten-module bootstrap with capability operations produced identical Stage-2 and Stage-3 C with SHA-256 prefix `48e587fbc5020b66`. Separate checks covered 168 loop variants, 256 generic calls to same-named functions in two modules under both dependency orders, and the earlier 5,000-seed RESP run. The full tier, macOS run and fresh blind trial remain outstanding.
