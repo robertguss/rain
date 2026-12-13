@@ -1,0 +1,91 @@
+module Isolation
+
+import Lex
+import Resolve
+import Ownership
+
+pub const UNWIND: Int = 30
+
+pub fn outer(st: State, index: Int) -> Bool {
+    return index >= 0 and index < st.iso_base
+}
+
+pub fn render[r](out: inout ByteBuf, id: Int, code: Slice(r)) -> Result(Unit, Int) {
+    return Ownership.render(inout out, id, str_slice(""), code)
+}
+
+pub fn enter(out: inout ByteBuf, id: Int) -> Result(Unit, Int) {
+    try render(inout out, id, str_slice(" _t@ = {0};\n    {\n    if (g_rain_isolate_top >= RAIN_ISOLATE_MAX) abort();\n    const uint32_t _iso_@ = g_rain_isolate_top++;\n"))
+    return render(inout out, id, str_slice("    g_rain_isolates[_iso_@].cleanup_mark = g_rain_cleanup_top;\n    if (setjmp(g_rain_isolates[_iso_@].jb) == 0) {\n"))
+}
+
+pub fn leave(out: inout ByteBuf, id: Int) -> Result(Unit, Int) {
+    try render(inout out, id, str_slice("    } else {\n        _t@.err = g_rain_isolates[_iso_@].trap_code;\n    }\n"))
+    return render(inout out, id, str_slice("    if (0) goto _done_@;\n    _done_@: ;\n    }\n"))
+}
+
+fn adapter(syms: inout List(Rec), index: Int, drop: Rec) -> Result(Int, Int) {
+    for i in index +% 1 .. list_len(read syms) {
+        let item = try list_get(read syms, i)
+        if item.tag == UNWIND and item.s0 == index {
+            return ok(i)
+        }
+    }
+    var wrapper = drop
+    wrapper.tag = UNWIND
+    wrapper.s0 = index
+    return list_push(inout syms, wrapper)
+}
+
+pub fn protect(src: read ByteBuf, syms: inout List(Rec), st: inout State, out: inout ByteBuf, id: Int, line: Int) -> Result(Bool, Int) {
+    var start = st.var_start
+    if st.capture_start >= 0 {
+        start = st.capture_start
+    }
+    if st.iso_base >= 0 {
+        start = st.iso_base
+    }
+    var saved = false
+    let end = list_len(read syms)
+    for i in start .. end {
+        let drop = try list_get(read syms, i)
+        if drop.tag == 7 and drop.c >= 0 and drop.d == 1 {
+            Resolve.set_err(inout st, 201, line)
+        }
+        if drop.tag != 8 or drop.d < 0 {
+            continue
+        }
+        if not saved {
+            try render(inout out, id, str_slice("    const uint32_t _mark_@ = g_rain_cleanup_top;\n"))
+            saved = true
+        }
+        let slot = try adapter(inout syms, i, drop)
+        try render(inout out, slot, str_slice("    rain_cleanup_push(rain_unwind_@, &"))
+        if drop.c == 3 {
+            try render(inout out, drop.d, str_slice("_t@"))
+        } else if drop.c == 6 {
+            try render(inout out, drop.d, str_slice("_pc_@"))
+        } else {
+            try buf_append_slice(inout out, try buf_slice(read src, drop.s0, drop.l0))
+        }
+        try buf_append_slice(inout out, str_slice(");\n"))
+    }
+    return ok(saved)
+}
+
+pub fn release(out: inout ByteBuf, id: Int, saved: Bool) -> Result(Unit, Int) {
+    if saved {
+        try render(inout out, id, str_slice("    rain_cleanup_pop_to(_mark_@);\n"))
+    }
+    return ok(())
+}
+
+pub fn standalone(out: inout ByteBuf) -> Result(Unit, Int) {
+    try buf_append_slice(inout out, str_slice("#include <setjmp.h>\nenum { RAIN_ISOLATE_MAX = 32, RAIN_CLEANUP_MAX = 512 };\n"))
+    try buf_append_slice(inout out, str_slice("static struct { jmp_buf jb; uint32_t cleanup_mark; int64_t trap_code; } g_rain_isolates[RAIN_ISOLATE_MAX];\nstatic uint32_t g_rain_isolate_top, g_rain_cleanup_top;\n"))
+    try buf_append_slice(inout out, str_slice("typedef struct { void (*fn)(void *); void *ctx; } RainStageCleanup;\nstatic RainStageCleanup rain_stage_stack[RAIN_CLEANUP_MAX];\n"))
+    try buf_append_slice(inout out, str_slice("static inline void rain_cleanup_push(void (*fn)(void *), void *ctx) {\n    if (!g_rain_isolate_top) return;\n    if (g_rain_cleanup_top >= RAIN_CLEANUP_MAX) abort();\n    rain_stage_stack[g_rain_cleanup_top++] = (RainStageCleanup){fn, ctx};\n}\n"))
+    try buf_append_slice(inout out, str_slice("static inline void rain_cleanup_pop_to(uint32_t mark) { g_rain_cleanup_top = mark; }\nstatic _Noreturn void rain_trap(int64_t code) {\n    if (!g_rain_isolate_top) abort();\n    uint32_t i = g_rain_isolate_top - 1;\n"))
+    try buf_append_slice(inout out, str_slice("    while (g_rain_cleanup_top > g_rain_isolates[i].cleanup_mark) {\n        RainStageCleanup entry = rain_stage_stack[--g_rain_cleanup_top];\n        entry.fn(entry.ctx);\n    }\n"))
+    return buf_append_slice(inout out, str_slice("    g_rain_isolates[i].trap_code = code;\n    g_rain_isolate_top = i;\n    longjmp(g_rain_isolates[i].jb, 1);\n}\n"))
+}

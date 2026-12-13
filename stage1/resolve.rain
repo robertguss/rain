@@ -60,6 +60,9 @@ pub value struct State {
     loop_mark: Int,
     loop_retries: Int,
     mapper_id: Int,
+    iso_base: Int,
+    iso_id: Int,
+    iso_ty: Int,
     capture_start: Int,
     var_start: Int,
     err_code: Int,
@@ -1214,7 +1217,7 @@ pub fn check_cleanup(src: read ByteBuf, syms: read List(Rec), st: inout State, c
             return ok(cleanup)
         }
         let decl = try list_get(read syms, idx)
-        if template_kind(decl.tag) or decl.a != 0 or decl.d != 1 or (call.unit_id != st.unit_id and not decl.exported) {
+        if template_kind(decl.tag) or has_eff(decl.b, 1) or decl.a != 0 or decl.d != 1 or (call.unit_id != st.unit_id and not decl.exported) {
             set_err(inout st, 204, line)
             return ok(cleanup)
         }

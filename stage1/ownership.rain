@@ -28,15 +28,22 @@ pub fn aggregate(syms: read List(Rec), ty: Int) -> Result(Bool, Int) {
 }
 
 pub fn managed(syms: read List(Rec), ty: Int) -> Result(Bool, Int) {
-    var payload = ty
-    if ty >= 300 {
-        let error_ty = try Resolve.get_res_err(read syms, ty)
-        if error_ty == 3 or try aggregate(read syms, error_ty) {
-            return ok(true)
-        }
-        payload = try Resolve.get_res_ok(read syms, ty)
+    return managed_at(read syms, ty, 0)
+}
+
+fn managed_at(syms: read List(Rec), ty: Int, depth: Int) -> Result(Bool, Int) {
+    if ty < 300 {
+        return ok(ty == 3 or try aggregate(read syms, ty))
     }
-    return ok(payload == 3 or try aggregate(read syms, payload))
+    if depth >= 128 {
+        return err(1)
+    }
+    let success = try Resolve.get_res_ok(read syms, ty)
+    let failure = try Resolve.get_res_err(read syms, ty)
+    if try managed_at(read syms, success, depth +% 1) {
+        return ok(true)
+    }
+    return managed_at(read syms, failure, depth +% 1)
 }
 
 pub fn check_fields(syms: read List(Rec), st: inout State) -> Result(Unit, Int) {
@@ -50,7 +57,7 @@ pub fn check_fields(syms: read List(Rec), st: inout State) -> Result(Unit, Int) 
     return ok(())
 }
 
-fn render[r, s](out: inout ByteBuf, ty: Int, name: Slice(r), code: Slice(s)) -> Result(Unit, Int) {
+pub fn render[r, s](out: inout ByteBuf, ty: Int, name: Slice(r), code: Slice(s)) -> Result(Unit, Int) {
     for ch in code {
         if ch == '@' {
             try buf_append_int(inout out, ty)

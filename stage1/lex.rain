@@ -182,6 +182,12 @@ fn classify_kw(src: read ByteBuf, start: Int, len: Int) -> Result(Int, Int) {
     if slice_eq_bytes(sl, read k_continue) {
         return ok(45)
     }
+    if slice_eq(sl, str_slice("isolate")) {
+        return ok(47)
+    }
+    if slice_eq(sl, str_slice("yield")) {
+        return ok(48)
+    }
     let k_us = "_"
     if slice_eq_bytes(sl, read k_us) {
         return ok(58)

@@ -38,9 +38,9 @@ def check_http_parser(td, cache, compiler, stages):
     runtime = driver["runtime_compile_args"](cache, sanitize=True)
     source = HTTP.read_text()
     parser = td / "http_parser.rain"
-    parser.write_text(source[:source.index("fn parse_req_isolated(")] +
+    parser.write_text(source[:source.index("fn recv_more(")] +
                       source[source.index("fn http_err_code("):] + OWNED)
-    generated = compare_execution(td, stages, compiler, runtime, parser, (), [0, 0])
+    generated = compare_execution(td, stages, compiler, runtime, parser, (), [0, 0, 0])
     check_allocations(driver, cache, compiler, parser, generated)
     deps = ("--dep", parser)
     client = td / "http_client.rain"
@@ -53,6 +53,13 @@ def check_http_parser(td, cache, compiler, stages):
 
 
 OWNED = r'''
+fn copy_from_buffer[r](wire: Slice(r)) -> Result(ParsedReqOwned, HttpError) {
+    with var rx = try map_err(buf_new(slice_len(wire)), http_oom) {
+        try map_err(buf_append_slice(inout rx, wire), http_oom)
+        return parse_req_isolated(read rx)
+    } close buf_free(take rx)
+}
+
 pub fn copy_head() -> Result(Int, Int) {
     let wire = str_slice("METHODLONGENOUGHTOGROWONTHEHEAP /a/target/long/enough/to/require/a/heap/allocation HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nabc")
     for i in 0 .. slice_len(wire) {
@@ -61,7 +68,7 @@ pub fn copy_head() -> Result(Int, Int) {
             return err(11)
         }
     }
-    let req = try map_err(own_request(wire), http_err_code)
+    let req = try map_err(copy_from_buffer(wire), http_err_code)
     if req.total_len != slice_len(wire) or req.is_chunked or not req.keep_alive {
         return err(12)
     }
@@ -72,6 +79,13 @@ pub fn copy_head() -> Result(Int, Int) {
         return err(14)
     }
     return ok(42)
+}
+
+test "isolation preserves request errors" {
+    let partial = str_slice("GET / HTTP/1.1\r\n")
+    let malformed = str_slice("GET / HTTP/1.1\r\n\r\n")
+    expect_eq(http_err_code(unwrap_err_or(copy_from_buffer(partial), HttpError.Oom)), 1)
+    expect_eq(http_err_code(unwrap_err_or(copy_from_buffer(malformed), HttpError.Oom)), 2)
 }
 
 test "incremental parsing and owned method and target" {
@@ -96,8 +110,8 @@ def check_allocations(driver, cache, compiler, parser, generated):
     binaries = driver_binaries("Http", parser, generated, DRIVER, compiler, runtime, rainc)
     for binary, prefix in binaries:
         output, trace = simulate(binary, env, b"", 0)
-        assert output == [b"42"] and trace["events"] == 2, (prefix, output, trace)
-        for mask in (1, 2):
+        assert output == [b"42"] and trace["events"] == 3, (prefix, output, trace)
+        for mask in (1, 2, 4):
             output, trace = simulate(binary, env, b"", mask)
             assert output == [b"-8"], (prefix, mask, output, trace)
-    print("PASS Http request prefixes and rollback at both owned string allocations")
+    print("PASS isolated Http request prefixes, buffer and both string allocation failures")

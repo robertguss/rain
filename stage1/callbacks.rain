@@ -68,6 +68,9 @@ pub fn named(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
         let slot = try Resolve.find_local_idx(read src, read syms, st.var_start, name.start, name.len)
         if slot >= 0 {
             let binding = try list_get(read syms, slot)
+            if slot < st.iso_base {
+                Resolve.set_err(inout st, 608, name.line)
+            }
             if binding.a != COMPARATOR or binding.bounds.owner != element {
                 Resolve.set_err(inout st, 303, name.line)
             }
@@ -135,6 +138,9 @@ fn same(src: read ByteBuf, a: Tok, b: Tok) -> Result(Bool, Int) {
 
 fn capture(syms: inout List(Rec), st: inout State, id: Int, slot: Int, write: Bool, line: Int) -> Result(Unit, Int) {
     var binding = try list_get(read syms, slot)
+    if slot < st.iso_base and (write or binding.a == COMPARATOR) {
+        Resolve.set_err(inout st, 608, line)
+    }
     if binding.d == 2 {
         Resolve.set_err(inout st, 206, line)
     } else if write and binding.b < 2 {
