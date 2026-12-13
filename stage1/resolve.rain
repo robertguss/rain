@@ -13,7 +13,10 @@ pub const GENERIC_INSTANCE: Int = 24
 pub const INSTANCE_INFO: Int = 25
 pub const PARAM_TYPE: Int = 7
 pub const PARAM_LIST: Int = 8
-pub const COMPARATOR: Int = 9
+pub const CALLBACK: Int = 9
+pub const TCP_STREAM: Int = 10
+pub const TCP_LISTENER: Int = 11
+pub const NET_EFFECT: Int = 100000
 pub const GENERIC_TEMPLATE: Int = 26
 const VARIANT_COUNT_MAX: Int = 32
 pub const VARIANT_ARG_MAX: Int = 4
@@ -52,7 +55,7 @@ pub value struct State {
     region_scope: Int,
     param_token: Int,
     param_type: Int,
-    comparators: Bool,
+    callbacks: Bool,
     type_region: Int,
     ret_region: Int,
     cur_effs: Int,
@@ -72,6 +75,7 @@ pub value struct State {
     list_seq: Int,
     res_seq: Int,
     writes: Int,
+    shared: Bool,
     test_mode: Bool,
     test_count: Int,
     in_test: Bool,
@@ -385,7 +389,7 @@ pub fn get_res_err(syms: read List(Rec), ty: Int) -> Result(Int, Int) {
 }
 
 pub fn is_linear_ty(syms: read List(Rec), ty: Int) -> Result(Bool, Int) {
-    if ty == 4 {
+    if ty == 4 or ty == TCP_STREAM or ty == TCP_LISTENER {
         return ok(true)
     }
     if ty >= 200 and ty < 300 {
@@ -537,6 +541,13 @@ pub fn parse_type_ref(src: read ByteBuf, toks: read List(Tok), syms: inout List(
     if try slice_is(read src, t.start, t.len, read t_bytes) {
         return ok(3)
     }
+    let name = try buf_slice(read src, t.start, t.len)
+    if slice_eq(name, str_slice("TcpStream")) {
+        return ok(TCP_STREAM)
+    }
+    if slice_eq(name, str_slice("TcpListener")) {
+        return ok(TCP_LISTENER)
+    }
     let t_bb = "ByteBuf"
     if try slice_is(read src, t.start, t.len, read t_bb) {
         return ok(4)
@@ -611,6 +622,9 @@ pub fn eff_flag_by_name(src: read ByteBuf, s: Int, l: Int) -> Result(Int, Int) {
     let e_e = "Env"
     if try slice_is(read src, s, l, read e_e) {
         return ok(100)
+    }
+    if slice_eq(try buf_slice(read src, s, l), str_slice("Net")) {
+        return ok(NET_EFFECT)
     }
     let clock = "Clock"
     if try slice_is(read src, s, l, read clock) {
@@ -839,21 +853,84 @@ fn scan_structs_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(R
     return ok(())
 }
 
-fn comparator_element(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State) -> Result(Int, Int) {
+const CALLBACK_SIGNATURE: Int = 31
+const CALLBACK_PARAM: Int = 32
+
+fn intern_signature(syms: inout List(Rec), params: read List(Rec)) -> Result(Int, Int) {
+    let count = list_len(read params)
+    for i, rec in read syms {
+        if rec.tag == CALLBACK_SIGNATURE and rec.a == count {
+            var matches = true
+            for j, param in read params {
+                let existing = try list_get(read syms, i +% j +% 1)
+                if existing.b != param.b or existing.c != param.c {
+                    matches = false
+                    break
+                }
+            }
+            if matches {
+                return ok(i)
+            }
+        }
+    }
+    var generic = 0
+    for j, param in read params {
+        if param.c == PARAM_TYPE {
+            generic = 1
+        }
+    }
+    let id = try list_push(inout syms, Rec { tag: CALLBACK_SIGNATURE, unit_id: -1, exported: false, s0: 0, l0: 0, a: count, b: generic, c: 0, d: 0, bounds: all_ints() })
+    for j, param in read params {
+        _ = try list_push(inout syms, param)
+    }
+    return ok(id)
+}
+
+pub fn instantiate_signature(syms: inout List(Rec), signature: Int, element: Int) -> Result(Int, Int) {
+    let header = try list_get(read syms, signature)
+    if header.b == 0 {
+        return ok(signature)
+    }
+    var params = try list_new(Rec, header.a)
+    defer list_free(take params)
+    for i in 0 .. header.a {
+        var param = try list_get(read syms, signature +% i +% 1)
+        if param.c == PARAM_TYPE {
+            param.c = element
+        }
+        _ = try list_push(inout params, param)
+    }
+    return intern_signature(inout syms, read params)
+}
+
+fn callback_type(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State) -> Result(Int, Int) {
     let keyword = eat_tok(read toks, inout st, 14)
     _ = eat_tok(read toks, inout st, 52)
-    _ = eat_tok(read toks, inout st, 25)
-    let first = try parse_type_ref(read src, read toks, inout syms, inout st)
-    _ = eat_tok(read toks, inout st, 54)
-    _ = eat_tok(read toks, inout st, 25)
-    let second = try parse_type_ref(read src, read toks, inout syms, inout st)
+    var params = try list_new(Rec, 4)
+    defer list_free(take params)
+    while st.err_code == 0 and peek_tok(read toks, st.pos).kind != 53 {
+        let mode = peek_tok(read toks, st.pos).kind
+        if mode != 25 and mode != 26 {
+            set_err(inout st, 303, keyword.line)
+            break
+        }
+        set_pos(inout st, st.pos +% 1)
+        let ty = try parse_type_ref(read src, read toks, inout syms, inout st)
+        if ty == PARAM_LIST or ty == 5 or ty >= 200 or try view_struct(read syms, ty) {
+            set_err(inout st, 303, keyword.line)
+        }
+        _ = try list_push(inout params, Rec { tag: CALLBACK_PARAM, unit_id: -1, exported: false, s0: 0, l0: 0, a: 0, b: mode -% 24, c: ty, d: 0, bounds: all_ints() })
+        if peek_tok(read toks, st.pos).kind != 54 {
+            break
+        }
+        set_pos(inout st, st.pos +% 1)
+    }
     _ = eat_tok(read toks, inout st, 53)
     _ = eat_tok(read toks, inout st, 60)
-    let ret = try parse_type_ref(read src, read toks, inout syms, inout st)
-    if first != second or ret != 1 or first == PARAM_LIST or first == 5 or first >= 200 or try is_linear_ty(read syms, first) {
+    if try parse_type_ref(read src, read toks, inout syms, inout st) != 1 {
         set_err(inout st, 303, keyword.line)
     }
-    return ok(first)
+    return intern_signature(inout syms, read params)
 }
 
 fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State) -> Result(Unit, Int) {
@@ -935,14 +1012,14 @@ fn scan_decls_pass(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
                 if pm != 0 and peek_tok(read toks, st.pos).kind == 79 {
                     region = try region_arg(read src, read toks, read syms, inout st, 80)
                 }
-                var pty = COMPARATOR
+                var pty = CALLBACK
                 var span = branded(region)
                 if peek_tok(read toks, st.pos).kind == 14 {
                     if pm != 0 {
                         set_err(inout st, 310, pt.line)
                     }
-                    span.owner = try comparator_element(read src, read toks, inout syms, inout st)
-                    st.comparators = true
+                    span.owner = try callback_type(read src, read toks, inout syms, inout st)
+                    st.callbacks = true
                 } else {
                     pty = try parse_type_ref(read src, read toks, inout syms, inout st)
                     if region == 0 {
@@ -1037,9 +1114,9 @@ pub fn specialize(syms: inout List(Rec), st: inout State, index: Int, element: I
         var param = try find_param_rec(read syms, template.c, j)
         param.a = instance.c
         param.c = try substitute(inout syms, inout st, param.c, element)
-        if param.c == COMPARATOR and param.bounds.owner == PARAM_TYPE {
+        if param.c == CALLBACK {
             var span = param.bounds
-            span.owner = element
+            span.owner = try instantiate_signature(inout syms, span.owner, element)
             param.bounds = span
         }
         if param.c == 5 {
@@ -1204,6 +1281,17 @@ pub fn check_cleanup(src: read ByteBuf, syms: read List(Rec), st: inout State, c
             set_err(inout st, 204, line)
         }
         cleanup.c = 1
+    } else if call.unit_id == st.unit_id and (slice_eq(name, str_slice("tcp_close_stream")) or slice_eq(name, str_slice("tcp_close_listener"))) {
+        cleanup.c = TCP_LISTENER
+        if slice_eq(name, str_slice("tcp_close_stream")) {
+            cleanup.c = TCP_STREAM
+        }
+        if local.a != cleanup.c {
+            set_err(inout st, 204, line)
+        }
+        if not has_eff(st.cur_effs, NET_EFFECT) {
+            set_err(inout st, 501, line)
+        }
     } else if call.unit_id == st.unit_id and slice_eq(name, str_slice("list_free")) {
         if local.a < 200 or local.a >= 300 {
             set_err(inout st, 204, line)
@@ -1226,7 +1314,7 @@ pub fn check_cleanup(src: read ByteBuf, syms: read List(Rec), st: inout State, c
             set_err(inout st, 204, line)
         }
         var effect = 1
-        while effect <= 10000 {
+        while effect <= NET_EFFECT {
             if has_eff(decl.b, effect) and not has_eff(st.cur_effs, effect) {
                 set_err(inout st, 501, line)
             }

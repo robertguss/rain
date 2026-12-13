@@ -4,31 +4,31 @@ import Lex
 import Resolve
 import Indexing
 
-pub const NAMED_COMPARE: Int = 27
-pub const INLINE_COMPARE: Int = 28
+pub const NAMED_CALLBACK: Int = 27
+pub const INLINE_CALLBACK: Int = 28
 pub const CAPTURE: Int = 29
 
-pub fn dispatch(src: read ByteBuf, syms: read List(Rec), st: State, ct: Tok) -> Result(Int, Int) {
-    if not st.comparators or ct.kind == 83 {
+pub fn dispatch(src: read ByteBuf, syms: read List(Rec), st: State, ct: Tok, callback: Int) -> Result(Int, Int) {
+    if not st.callbacks or ct.kind == 83 {
         return ok(-1)
     }
     if ct.kind == 82 {
         return ok(ct.num)
     }
-    if try local(read src, read syms, st, ct) >= 0 {
+    if callback >= 0 {
         return ok(-1)
     }
     return Resolve.find_fn_rec(read src, read syms, ct.start, ct.len, st.unit_id)
 }
 
 pub fn local(src: read ByteBuf, syms: read List(Rec), st: State, name: Tok) -> Result(Int, Int) {
-    if not st.comparators or name.kind != 1 {
+    if not st.callbacks or name.kind != 1 {
         return ok(-1)
     }
     let slot = try Resolve.find_local_idx(read src, read syms, st.var_start, name.start, name.len)
     if slot >= 0 {
         let binding = try list_get(read syms, slot)
-        if binding.a == COMPARATOR {
+        if binding.a == CALLBACK {
             return ok(binding.bounds.owner)
         }
     }
@@ -40,7 +40,7 @@ pub fn expected(syms: read List(Rec), target: Int, index: Int) -> Result(Int, In
         let fr = try list_get(read syms, target)
         if index < fr.d {
             let pr = try Resolve.find_param_rec(read syms, fr.c, index)
-            if pr.c == COMPARATOR {
+            if pr.c == CALLBACK {
                 return ok(pr.bounds.owner)
             }
         }
@@ -48,7 +48,7 @@ pub fn expected(syms: read List(Rec), target: Int, index: Int) -> Result(Int, In
     return ok(-1)
 }
 
-pub fn named(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, element: Int) -> Result(Int, Int) {
+pub fn named(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, signature: Int) -> Result(Int, Int) {
     var owner = st.unit_id
     let first = Resolve.peek_tok(read toks, st.pos)
     if first.kind == 2 {
@@ -71,7 +71,7 @@ pub fn named(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
             if slot < st.iso_base {
                 Resolve.set_err(inout st, 608, name.line)
             }
-            if binding.a != COMPARATOR or binding.bounds.owner != element {
+            if binding.a != CALLBACK or binding.bounds.owner != signature {
                 Resolve.set_err(inout st, 303, name.line)
             }
             return ok(-1)
@@ -86,32 +86,34 @@ pub fn named(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
     if owner != st.unit_id and not fn_rec.exported {
         Resolve.set_err(inout st, 301, first.line)
     }
-    if fn_rec.tag != 3 or fn_rec.d != 2 or fn_rec.a != 1 {
+    let shape = try list_get(read syms, signature)
+    if fn_rec.tag != 3 or fn_rec.d != shape.a or fn_rec.a != 1 {
         Resolve.set_err(inout st, 303, name.line)
         return ok(-1)
     }
-    for i in 0 .. 2 {
+    for i in 0 .. shape.a {
+        let expected_param = try list_get(read syms, signature +% i +% 1)
         let param = try Resolve.find_param_rec(read syms, fn_rec.c, i)
-        if param.b != 1 or param.c != element or param.bounds.region != 0 {
+        if param.b != expected_param.b or param.c != expected_param.c or param.bounds.region != 0 {
             Resolve.set_err(inout st, 303, name.line)
         }
     }
     var effect = 1
-    while effect <= 10000 {
+    while effect <= NET_EFFECT {
         if Resolve.has_eff(fn_rec.b, effect) and (effect == 1 or not Resolve.has_eff(st.cur_effs, effect)) {
             Resolve.set_err(inout st, 501, name.line)
         }
         effect = effect *% 10
     }
     for i, r in read syms {
-        if r.tag == NAMED_COMPARE and r.a == index {
+        if r.tag == NAMED_CALLBACK and r.a == index {
             return ok(i)
         }
     }
-    return list_push(inout syms, Rec { tag: NAMED_COMPARE, unit_id: owner, exported: false, s0: 0, l0: 0, a: index, b: element, c: 0, d: 0, bounds: Resolve.all_ints() })
+    return list_push(inout syms, Rec { tag: NAMED_CALLBACK, unit_id: owner, exported: false, s0: 0, l0: 0, a: index, b: signature, c: 0, d: 0, bounds: Resolve.all_ints() })
 }
 
-fn parameter(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, element: Int) -> Result(Int, Int) {
+fn parameter(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, param: Rec) -> Result(Int, Int) {
     let pos = st.pos
     let name = Resolve.peek_tok(read toks, pos)
     if name.kind != 1 and name.kind != 58 {
@@ -121,11 +123,11 @@ fn parameter(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st:
     Resolve.set_pos(inout st, pos +% 1)
     if Resolve.peek_tok(read toks, st.pos).kind == 55 {
         Resolve.set_pos(inout st, st.pos +% 1)
-        if Resolve.peek_tok(read toks, st.pos).kind != 25 {
+        if Resolve.peek_tok(read toks, st.pos).kind != param.b +% 24 {
             Resolve.set_err(inout st, 303, name.line)
         }
-        _ = Resolve.eat_tok(read toks, inout st, 25)
-        if try Resolve.parse_type_ref(read src, read toks, inout syms, inout st) != element {
+        _ = Resolve.eat_tok(read toks, inout st, param.b +% 24)
+        if try Resolve.parse_type_ref(read src, read toks, inout syms, inout st) != param.c {
             Resolve.set_err(inout st, 303, name.line)
         }
     }
@@ -138,7 +140,7 @@ fn same(src: read ByteBuf, a: Tok, b: Tok) -> Result(Bool, Int) {
 
 fn capture(syms: inout List(Rec), st: inout State, id: Int, slot: Int, write: Bool, line: Int) -> Result(Unit, Int) {
     var binding = try list_get(read syms, slot)
-    if slot < st.iso_base and (write or binding.a == COMPARATOR) {
+    if slot < st.iso_base and (write or binding.a == CALLBACK) {
         Resolve.set_err(inout st, 608, line)
     }
     if binding.d == 2 {
@@ -169,15 +171,38 @@ fn capture(syms: inout List(Rec), st: inout State, id: Int, slot: Int, write: Bo
     return ok(())
 }
 
-pub fn literal(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, element: Int) -> Result(Int, Int) {
-    let open = Resolve.eat_tok(read toks, inout st, 88)
-    let first = try parameter(read src, read toks, inout syms, inout st, element)
-    if Resolve.peek_tok(read toks, st.pos).kind != 54 {
-        Resolve.set_err(inout st, 309, open.line)
-        return ok(-1)
+const CALLBACK_NAME: Int = 33
+
+fn is_param(src: read ByteBuf, toks: read List(Tok), names: read List(Int), token: Tok) -> Result(Bool, Int) {
+    for i, pos in read names {
+        if try same(read src, token, Resolve.peek_tok(read toks, pos)) {
+            return ok(true)
+        }
     }
-    Resolve.set_pos(inout st, st.pos +% 1)
-    let second = try parameter(read src, read toks, inout syms, inout st, element)
+    return ok(false)
+}
+
+pub fn literal(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, signature: Int) -> Result(Int, Int) {
+    let open = Resolve.eat_tok(read toks, inout st, 88)
+    let shape = try list_get(read syms, signature)
+    var names = try list_new(Int, 4)
+    defer list_free(take names)
+    for i in 0 .. shape.a {
+        if i > 0 {
+            if Resolve.peek_tok(read toks, st.pos).kind != 54 {
+                Resolve.set_err(inout st, 309, open.line)
+                return ok(-1)
+            }
+            Resolve.set_pos(inout st, st.pos +% 1)
+        }
+        let param = try list_get(read syms, signature +% i +% 1)
+        let pos = try parameter(read src, read toks, inout syms, inout st, param)
+        let name = Resolve.peek_tok(read toks, pos)
+        if name.kind == 1 and try is_param(read src, read toks, read names, name) {
+            Resolve.set_err(inout st, 2, open.line)
+        }
+        _ = try list_push(inout names, pos)
+    }
     if Resolve.peek_tok(read toks, st.pos).kind != 88 {
         Resolve.set_err(inout st, 309, open.line)
         return ok(-1)
@@ -189,26 +214,25 @@ pub fn literal(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
             Resolve.set_err(inout st, 303, open.line)
         }
     }
-    let a = Resolve.peek_tok(read toks, first)
-    let b = Resolve.peek_tok(read toks, second)
-    if a.kind == 1 and try same(read src, a, b) {
-        Resolve.set_err(inout st, 2, open.line)
+    let base = list_len(read syms)
+    for i, pos in read names {
+        _ = try list_push(inout syms, Rec { tag: CALLBACK_NAME, unit_id: -1, exported: false, s0: pos, l0: 0, a: 0, b: 0, c: 0, d: 0, bounds: Resolve.all_ints() })
     }
     let start = st.pos
     Resolve.skip_balanced_braces(read toks, inout st)
-    var info = Rec { tag: INLINE_COMPARE, unit_id: st.unit_id, exported: false, s0: first, l0: second, a: start, b: element, c: st.cur_effs, d: 0, bounds: Resolve.all_ints() }
+    var info = Rec { tag: INLINE_CALLBACK, unit_id: st.unit_id, exported: false, s0: base, l0: shape.a, a: start, b: signature, c: st.cur_effs, d: 0, bounds: Resolve.all_ints() }
     let id = try list_push(inout syms, info)
     for i in start .. st.pos {
         let token = Resolve.peek_tok(read toks, i)
         let before = Resolve.peek_tok(read toks, i -% 1).kind
         let next = Resolve.peek_tok(read toks, i +% 1).kind
-        if token.kind != 1 or before == 56 or next == 55 or try same(read src, token, a) or try same(read src, token, b) {
+        if token.kind != 1 or before == 56 or next == 55 or try is_param(read src, read toks, read names, token) {
             continue
         }
         let slot = try Resolve.find_local_idx(read src, read syms, st.var_start, token.start, token.len)
         if slot >= 0 {
             let binding = try list_get(read syms, slot)
-            if next == 52 and binding.a != COMPARATOR {
+            if next == 52 and binding.a != CALLBACK {
                 continue
             }
             let mode = Indexing.before_arg(read toks, start, i)

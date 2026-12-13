@@ -8,6 +8,7 @@ import Indexing
 import Ownership
 import Callbacks
 import Isolation
+import Network
 
 value struct Guard {
     yes: Int,
@@ -48,6 +49,12 @@ fn next_tmp(st: inout State) -> Int {
 }
 
 fn emit_mangle(src: read ByteBuf, syms: read List(Rec), ty: Int, out: inout ByteBuf) -> Result(Unit, Int) {
+    if ty == TCP_STREAM {
+        return buf_append_slice(inout out, str_slice("TcpStream"))
+    }
+    if ty == TCP_LISTENER {
+        return buf_append_slice(inout out, str_slice("TcpListener"))
+    }
     if ty == 0 {
         let s = "Unit"
         return emit_str(inout out, read s)
@@ -108,8 +115,14 @@ fn emit_mangle(src: read ByteBuf, syms: read List(Rec), ty: Int, out: inout Byte
 }
 
 fn emit_c_type(src: read ByteBuf, syms: read List(Rec), ty: Int, out: inout ByteBuf) -> Result(Unit, Int) {
-    if ty == COMPARATOR {
-        return buf_append_slice(inout out, str_slice("RainStageCompare"))
+    if ty == TCP_STREAM {
+        return buf_append_slice(inout out, str_slice("Rain_TcpStream"))
+    }
+    if ty == TCP_LISTENER {
+        return buf_append_slice(inout out, str_slice("Rain_TcpListener"))
+    }
+    if ty == CALLBACK {
+        return buf_append_slice(inout out, str_slice("RainStageCallback"))
     }
     if ty == 0 {
         let s = "int"
@@ -246,6 +259,10 @@ fn emit_cleanups_except(src: read ByteBuf, syms: read List(Rec), var_start: Int,
                 let restore = "g_rain_caps = (_pc_"
                 _ = try emit_str(inout out, read restore)
                 _ = try buf_append_int(inout out, r.d)
+            } else if r.c == TCP_STREAM {
+                try buf_append_slice(inout out, str_slice("rain_tcp_close_stream("))
+            } else if r.c == TCP_LISTENER {
+                try buf_append_slice(inout out, str_slice("rain_tcp_close_listener("))
             } else if r.c == 1 {
                 let bf = "rain_buf_free("
                 _ = try emit_str(inout out, read bf)
@@ -1266,12 +1283,12 @@ fn emit_capture_env(src: read ByteBuf, syms: read List(Rec), out: inout ByteBuf,
     return buf_append_slice(inout out, str_slice("};\n"))
 }
 
-fn parse_comparator(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, element: Int) -> Result(Val, Int) {
+fn parse_callback(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, signature: Int) -> Result(Val, Int) {
     let name = Resolve.peek_tok(read toks, st.pos)
     var id = -1
     var count = 0
     if name.kind == 88 {
-        id = try Callbacks.literal(read src, read toks, inout syms, inout st, element)
+        id = try Callbacks.literal(read src, read toks, inout syms, inout st, signature)
         if id >= 0 {
             count = (try list_get(read syms, id)).d
             if count > 0 {
@@ -1279,16 +1296,16 @@ fn parse_comparator(src: read ByteBuf, toks: read List(Tok), syms: inout List(Re
             }
         }
     } else {
-        id = try Callbacks.named(read src, read toks, inout syms, inout st, element)
+        id = try Callbacks.named(read src, read toks, inout syms, inout st, signature)
     }
     let tid = next_tmp(inout st)
-    try buf_append_slice(inout out, str_slice("    RainStageCompare _t"))
+    try buf_append_slice(inout out, str_slice("    RainStageCallback _t"))
     try buf_append_int(inout out, tid)
     try buf_append_slice(inout out, str_slice(" = "))
     if id < 0 {
         try emit_src(read src, name.start, name.len, inout out)
     } else {
-        try buf_append_slice(inout out, str_slice("{rain_compare_"))
+        try buf_append_slice(inout out, str_slice("{rain_callback_"))
         try buf_append_int(inout out, id)
         if count > 0 {
             try buf_append_slice(inout out, str_slice(", _cap_"))
@@ -1300,11 +1317,11 @@ fn parse_comparator(src: read ByteBuf, toks: read List(Tok), syms: inout List(Re
     }
     try buf_append_slice(inout out, str_slice(";\n"))
     var span = Resolve.all_ints()
-    span.owner = element
+    span.owner = signature
     if count > 0 {
         span.other = id
     }
-    return ok(temporary(COMPARATOR, tid, span))
+    return ok(temporary(CALLBACK, tid, span))
 }
 
 fn emit_builtin_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, ct: Tok) -> Result(Val, Int) {
@@ -1361,7 +1378,8 @@ fn emit_builtin_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(R
         _ = try emit_str(inout out, read p4)
         return ok(temporary(rty, tid, Resolve.all_ints()))
     }
-    let target = try Callbacks.dispatch(read src, read syms, st, ct)
+    let callback = try Callbacks.local(read src, read syms, st, ct)
+    let target = try Callbacks.dispatch(read src, read syms, st, ct, callback)
     with var args = try list_new(Val, 16) {
         with var modes = try list_new(Int, 16) {
             while st.err_code == 0 and Resolve.peek_tok(read toks, st.pos).kind != 53 and Resolve.peek_tok(read toks, st.pos).kind != 0 {
@@ -1379,6 +1397,12 @@ fn emit_builtin_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(R
                     am = 3
                     Resolve.set_pos(inout st, st.pos +% 1)
                 }
+                if callback >= 0 and am == 0 {
+                    let index = list_len(read args)
+                    if index < (try list_get(read syms, callback)).a {
+                        am = (try list_get(read syms, callback +% 1 +% index)).b
+                    }
+                }
                 if st.iso_base >= 0 and am == 2 {
                     var pos = st.pos
                     while Resolve.peek_tok(read toks, pos).kind == 52 {
@@ -1391,16 +1415,17 @@ fn emit_builtin_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(R
                     }
                 }
                 var av = temporary(0, 0, Resolve.all_ints())
-                var element = try Callbacks.expected(read syms, target, list_len(read args))
-                if element >= 0 {
+                var signature = try Callbacks.expected(read syms, target, list_len(read args))
+                if signature >= 0 {
                     if am != 0 {
                         Resolve.set_err(inout st, 310, ct.line)
                     }
-                    if element == PARAM_TYPE {
+                    if (try list_get(read syms, signature)).b != 0 {
                         let fr = try list_get(read syms, target)
-                        element = try infer_element(read syms, inout st, fr, read args, ct.line)
+                        let element = try infer_element(read syms, inout st, fr, read args, ct.line)
+                        signature = try Resolve.instantiate_signature(inout syms, signature, element)
                     }
-                    av = try parse_comparator(read src, read toks, inout syms, inout st, inout out, element)
+                    av = try parse_callback(read src, read toks, inout syms, inout st, inout out, signature)
                 } else {
                     av = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
                 }
@@ -1443,11 +1468,11 @@ fn check_captures(syms: read List(Rec), st: inout State, args: read List(Val), m
                     Resolve.set_err(inout st, 107, line)
                 }
             }
-            if arg.ty == COMPARATOR and arg.bounds.other > id {
+            if arg.ty == CALLBACK and arg.bounds.other > id {
                 try Callbacks.check_overlap(read syms, inout st, cap, arg.bounds.other, line)
             }
         }
-        if cap.a != 1 and cap.a != 2 and cap.a != 6 and not ((cap.a == 3 or cap.a == COMPARATOR) and cap.b == 1) {
+        if cap.a != 1 and cap.a != 2 and cap.a != 6 and not ((cap.a == 3 or cap.a == CALLBACK) and cap.b == 1) {
             Resolve.set_err(inout st, 203, line)
         }
     }
@@ -1457,7 +1482,7 @@ fn check_captures(syms: read List(Rec), st: inout State, args: read List(Val), m
 fn check_call_loans(src: read ByteBuf, toks: read List(Tok), syms: read List(Rec), st: inout State, args: read List(Val), modes: read List(Int), target: Int, line: Int) -> Result(Unit, Int) {
     for i, arg in read args {
         let mode = try list_get(read modes, i)
-        if arg.ty == COMPARATOR and arg.bounds.other >= 0 {
+        if arg.ty == CALLBACK and arg.bounds.other >= 0 {
             try check_captures(read syms, inout st, read args, read modes, target, arg.bounds.other, line)
         }
         if mode >= 2 and arg.vidx >= 0 and (arg.ty == 3 or arg.ty == 4) {
@@ -1711,8 +1736,30 @@ fn infer_element(syms: read List(Rec), st: inout State, fr: Rec, args: read List
     return ok(0)
 }
 
-fn invoke_comparator(src: read ByteBuf, st: inout State, out: inout ByteBuf, ct: Tok, args: read List(Val), modes: read List(Int), element: Int) -> Result(Val, Int) {
-    if list_len(read args) != 2 {
+fn check_inout(syms: inout List(Rec), st: inout State, ct: Tok, av: Val) -> Result(Unit, Int) {
+    if av.is_var != 1 {
+        Resolve.set_err(inout st, 310, ct.line)
+    } else {
+        let binding = try list_get(read syms, av.vidx)
+        if binding.b < 2 {
+            Resolve.set_err(inout st, 302, ct.line)
+        }
+    }
+    if av.is_var == 1 and (av.ty == 4 or Indexing.is_list(av.ty)) {
+        try Indexing.invalidate(inout syms, inout st, av.vidx)
+    }
+    if av.is_var == 1 and av.ty == 1 {
+        var local = try list_get(read syms, av.vidx)
+        st.writes +%= 1
+        local.bounds = Resolve.all_ints()
+        _ = try list_set(inout syms, av.vidx, local)
+    }
+    return ok(())
+}
+
+fn invoke_callback(src: read ByteBuf, syms: inout List(Rec), st: inout State, out: inout ByteBuf, ct: Tok, args: read List(Val), modes: read List(Int), signature: Int) -> Result(Val, Int) {
+    let shape = try list_get(read syms, signature)
+    if list_len(read args) != shape.a {
         Resolve.set_err(inout st, 309, ct.line)
         return ok(temporary(1, 0, Resolve.all_ints()))
     }
@@ -1724,15 +1771,39 @@ fn invoke_comparator(src: read ByteBuf, st: inout State, out: inout ByteBuf, ct:
     try buf_append_slice(inout out, str_slice(".call("))
     try emit_src(read src, ct.start, ct.len, inout out)
     try buf_append_slice(inout out, str_slice(".env"))
+    if shape.a == 0 {
+        try buf_append_slice(inout out, str_slice(", NULL"))
+    } else {
+        try buf_append_slice(inout out, str_slice(", (void *[]){"))
+    }
     for i, arg in read args {
-        if arg.ty != element {
+        let param = try list_get(read syms, signature +% i +% 1)
+        if arg.ty != param.c {
             Resolve.set_err(inout st, 303, ct.line)
         }
-        if try list_get(read modes, i) >= 2 {
+        let mode = try list_get(read modes, i)
+        if (param.b == 1 and mode >= 2) or (param.b == 2 and mode != 2) {
             Resolve.set_err(inout st, 310, ct.line)
         }
-        try buf_append_slice(inout out, str_slice(", &_t"))
-        try buf_append_int(inout out, arg.tmp)
+        if param.b == 2 {
+            if arg.is_var != 1 {
+                Resolve.set_err(inout st, 302, ct.line)
+            }
+            try check_inout(inout syms, inout st, ct, arg)
+            for j, other in read args {
+                if j != i and arg.vidx >= 0 and arg.vidx == other.vidx {
+                    Resolve.set_err(inout st, 107, ct.line)
+                }
+            }
+        }
+        if i > 0 {
+            try buf_append_slice(inout out, str_slice(", "))
+        }
+        try buf_append_slice(inout out, str_slice("(void *)"))
+        try emit_val_expr(read src, arg, 1, inout out)
+    }
+    if shape.a > 0 {
+        try buf_append_slice(inout out, str_slice("}"))
     }
     try buf_append_slice(inout out, str_slice(");\n"))
     return ok(temporary(1, tid, Resolve.all_ints()))
@@ -1742,12 +1813,12 @@ fn dispatch_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
     if ct.kind == 83 {
         return emit_trait(read src, read syms, inout st, inout out, ct, read args, read modes)
     }
-    let cmp_type = try Callbacks.local(read src, read syms, st, ct)
-    if cmp_type >= 0 {
+    let callback_type = try Callbacks.local(read src, read syms, st, ct)
+    if callback_type >= 0 {
         if st.iso_base >= 0 and Isolation.outer(st, try Resolve.find_local_idx(read src, read syms, st.var_start, ct.start, ct.len)) {
             Resolve.set_err(inout st, 608, ct.line)
         }
-        return invoke_comparator(read src, inout st, inout out, ct, read args, read modes, cmp_type)
+        return invoke_callback(read src, inout syms, inout st, inout out, ct, read args, read modes, callback_type)
     }
     let b_is_ok = "is_ok"
     if ct.kind != 82 and try Resolve.slice_is(read src, ct.start, ct.len, read b_is_ok) {
@@ -1863,7 +1934,7 @@ fn dispatch_call(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         } else {
             region = try emit_call_args(read src, read toks, inout syms, inout st, inout out, ct, read args, read modes, fr, tid)
         }
-        return owned_temp(inout syms, st.test_mode, temporary(fr.a, tid, Resolve.branded(region)))
+        return owned_temp(inout syms, st.shared, temporary(fr.a, tid, Resolve.branded(region)))
     }
     return dispatch_std_builtin(read src, read toks, inout syms, inout st, inout out, ct, read args, read modes)
 }
@@ -1874,7 +1945,7 @@ fn emit_call_args(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec)
         return_region = 1
     }
     var effect = 1
-    while effect <= 10000 {
+    while effect <= NET_EFFECT {
         if Resolve.has_eff(fr.b, effect) and not Resolve.has_eff(st.cur_effs, effect) {
             Resolve.set_err(inout st, 501, ct.line)
         }
@@ -1927,25 +1998,9 @@ fn emit_call_args(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec)
             Resolve.set_err(inout st, 310, ct.line)
         }
         if pr.b == 2 {
-            if av.is_var != 1 {
-                Resolve.set_err(inout st, 310, ct.line)
-            } else {
-                let binding = try list_get(read syms, av.vidx)
-                if binding.b < 2 {
-                    Resolve.set_err(inout st, 302, ct.line)
-                }
-            }
+            try check_inout(inout syms, inout st, ct, av)
         }
-        if pr.b == 2 and av.is_var == 1 and (av.ty == 4 or Indexing.is_list(av.ty)) {
-            try Indexing.invalidate(inout syms, inout st, av.vidx)
-        }
-        if pr.b == 2 and av.is_var == 1 and av.ty == 1 {
-            var local = try list_get(read syms, av.vidx)
-            st.writes +%= 1
-            local.bounds = Resolve.all_ints()
-            _ = try list_set(inout syms, av.vidx, local)
-        }
-        if av.ty != pr.c or (pr.c == COMPARATOR and av.bounds.owner != pr.bounds.owner) {
+        if av.ty != pr.c or (pr.c == CALLBACK and av.bounds.owner != pr.bounds.owner) {
             Resolve.set_err(inout st, 303, ct.line)
         }
         var want_ptr = 0
@@ -1955,7 +2010,7 @@ fn emit_call_args(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec)
         else {
             _ = try mark_arg_taken(read src, read toks, inout syms, av, inout st, ct.line)
         }
-        if st.test_mode and want_ptr == 0 and try Ownership.managed(read syms, av.ty) {
+        if st.shared and want_ptr == 0 and try Ownership.managed(read syms, av.ty) {
             _ = try emit_transfer(read src, inout syms, inout out, av)
         } else {
             _ = try emit_val_expr(read src, av, want_ptr, inout out)
@@ -1970,7 +2025,74 @@ fn emit_call_args(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec)
     return ok(return_region)
 }
 
+fn emit_network(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, ct: Tok, args: read List(Val), modes: read List(Int), spec: NetSpec) -> Result(Val, Int) {
+    if not Resolve.has_eff(st.cur_effs, NET_EFFECT) {
+        Resolve.set_err(inout st, 501, ct.line)
+    }
+    if list_len(read args) != spec.count {
+        var code = 309
+        if spec.count == 1 and spec.first == 1 {
+            code = 303
+        }
+        Resolve.set_err(inout st, code, ct.line)
+        return ok(temporary(1, 0, Resolve.all_ints()))
+    }
+    var ty = spec.output
+    if spec.fallible {
+        ty = try Resolve.intern_res_ty(inout syms, inout st, ty, 1)
+    }
+    let tid = next_tmp(inout st)
+    try emit_c_type(read src, read syms, ty, inout out)
+    try buf_append_slice(inout out, str_slice(" _t"))
+    try buf_append_int(inout out, tid)
+    try buf_append_slice(inout out, str_slice(" = rain_"))
+    try emit_src(read src, ct.start, ct.len, inout out)
+    try buf_append_slice(inout out, str_slice("("))
+    for i, arg in read args {
+        if i > 0 {
+            try buf_append_slice(inout out, str_slice(", "))
+        }
+        let mode = try list_get(read modes, i)
+        let expected = Network.parameter(read spec, i)
+        if arg.ty != expected {
+            Resolve.set_err(inout st, 303, ct.line)
+        }
+        var ptr = 1
+        if ty == 0 {
+            try mark_arg_taken(read src, read toks, inout syms, arg, inout st, ct.line)
+            if mode == 1 or mode == 2 {
+                Resolve.set_err(inout st, 310, ct.line)
+            }
+            ptr = 0
+        } else if spec.count == 3 and i == 1 {
+            if mode != 2 {
+                Resolve.set_err(inout st, 310, ct.line)
+            } else if arg.vidx < 0 or (try list_get(read syms, arg.vidx)).b < 2 {
+                Resolve.set_err(inout st, 302, ct.line)
+            } else {
+                try Indexing.invalidate(inout syms, inout st, arg.vidx)
+            }
+        } else if mode >= 2 {
+            Resolve.set_err(inout st, 310, ct.line)
+        } else if expected == 1 {
+            ptr = 0
+        }
+        try emit_val_expr(read src, arg, ptr, inout out)
+    }
+    try buf_append_slice(inout out, str_slice(");\n"))
+    return owned_temp(inout syms, st.shared, temporary(ty, tid, Resolve.all_ints()))
+}
+
 fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, ct: Tok, args: read List(Val), modes: read List(Int)) -> Result(Val, Int) {
+    if ct.len >= 4 {
+        let prefix = try buf_slice(read src, ct.start, 4)
+        if slice_eq(prefix, str_slice("tcp_")) or slice_eq(prefix, str_slice("net_")) {
+            let spec = Network.signature(try buf_slice(read src, ct.start, ct.len))
+            if spec.count >= 0 {
+                return emit_network(read src, read toks, inout syms, inout st, inout out, ct, read args, read modes, spec)
+            }
+        }
+    }
     let b_lf = "list_free"
     let b_ll = "list_len"
     let b_lp = "list_push"
@@ -2079,7 +2201,7 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
             let cm = ", "
             _ = try emit_str(inout out, read cm)
             let ai = try list_get(read args, i)
-            if st.test_mode and try Ownership.managed(read syms, et) and ((is_lp and i == 1) or (is_ls and i == 2)) {
+            if st.shared and try Ownership.managed(read syms, et) and ((is_lp and i == 1) or (is_ls and i == 2)) {
                 _ = try emit_transfer(read src, inout syms, inout out, ai)
             } else {
                 _ = try emit_val_expr(read src, ai, 0, inout out)
@@ -2094,7 +2216,7 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
         } else if is_lpop {
             try Indexing.invalidate(inout syms, inout st, a0.vidx)
         }
-        return owned_temp(inout syms, st.test_mode, temporary(rty, tid, extent))
+        return owned_temp(inout syms, st.shared, temporary(rty, tid, extent))
     }
     var rty = 1
     var bounds = Resolve.all_ints()
@@ -2490,7 +2612,7 @@ fn dispatch_std_builtin(src: read ByteBuf, toks: read List(Tok), syms: inout Lis
     let cl = ");\n"
     _ = try emit_str(inout out, read cl)
     try Isolation.release(inout out, tid, protected)
-    return owned_temp(inout syms, st.test_mode, temporary(rty, tid, bounds))
+    return owned_temp(inout syms, st.shared, temporary(rty, tid, bounds))
 }
 
 fn emit_subslice(src: read ByteBuf, st: inout State, out: inout ByteBuf, base: Val, lo: Val, hi: Val, line: Int) -> Result(Val, Int) {
@@ -2715,7 +2837,7 @@ fn emit_variant(src: read ByteBuf, syms: inout List(Rec), st: inout State, out: 
                     _ = try emit_str(inout out, read comma)
                 }
                 let arg = try list_get(read args, i)
-                if st.test_mode and arg.ty == 3 {
+                if st.shared and arg.ty == 3 {
                     try emit_transfer(read src, inout syms, inout out, arg)
                 } else {
                     _ = try emit_str(inout out, read temp)
@@ -2729,7 +2851,7 @@ fn emit_variant(src: read ByteBuf, syms: inout List(Rec), st: inout State, out: 
         _ = try emit_str(inout out, read finish)
     }
     _ = try emit_str(inout out, read end)
-    return owned_temp(inout syms, st.test_mode, temporary(ty, tid, Resolve.all_ints()))
+    return owned_temp(inout syms, st.shared, temporary(ty, tid, Resolve.all_ints()))
 }
 
 fn parse_isolate(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Val, Int) {
@@ -2761,7 +2883,7 @@ fn parse_isolate(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
     if payload == 5 or try Resolve.view_struct(read syms, payload) {
         span.region = 1
     }
-    return owned_temp(inout syms, st.test_mode, temporary(ty, id, span))
+    return owned_temp(inout syms, st.shared, temporary(ty, id, span))
 }
 
 fn parse_yield(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Bool, Int) {
@@ -2772,7 +2894,7 @@ fn parse_yield(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
     }
     let result = try parse_expr(read src, read toks, inout syms, inout st, inout out, 1)
     try mark_arg_taken(read src, read toks, inout syms, result, inout st, keyword.line)
-    if result.ty == COMPARATOR {
+    if result.ty == CALLBACK {
         Resolve.set_err(inout st, 105, keyword.line)
     } else if result.bounds.region != 0 and result.bounds.region != 1 {
         Resolve.set_err(inout st, 101, keyword.line)
@@ -2785,7 +2907,7 @@ fn parse_yield(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
     }
     try check_unconsumed(read syms, st.iso_base, 0, inout st, keyword.line)
     try Isolation.render(inout out, st.iso_id, str_slice("    _t@.ok = "))
-    if st.test_mode and try Ownership.managed(read syms, result.ty) {
+    if st.shared and try Ownership.managed(read syms, result.ty) {
         try emit_transfer(read src, inout syms, inout out, result)
     } else {
         try emit_val_expr(read src, result, 0, inout out)
@@ -2855,7 +2977,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
         _ = try emit_str(inout out, read cm)
         _ = try buf_append_int(inout out, dlen)
         _ = try emit_str(inout out, read ucl)
-        return owned_temp(inout syms, st.test_mode, temporary(3, tid, Resolve.all_ints()))
+        return owned_temp(inout syms, st.shared, temporary(3, tid, Resolve.all_ints()))
     }
     if t.kind == 52 {
         Resolve.set_pos(inout st, st.pos +% 1)
@@ -3014,7 +3136,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
                         _ = try emit_src(read src, try list_get(read fnames_s, i), try list_get(read fnames_l, i), inout out)
                         _ = try emit_str(inout out, read fe)
                         let arg = try list_get(read ftmps, i)
-                        if st.test_mode and arg.ty == 3 {
+                        if st.shared and arg.ty == 3 {
                             try emit_transfer(read src, inout syms, inout out, arg)
                         } else {
                             try emit_val_expr(read src, arg, 0, inout out)
@@ -3023,7 +3145,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
                     }
                     let cl = " };\n"
                     _ = try emit_str(inout out, read cl)
-                    return owned_temp(inout syms, st.test_mode, temporary(sty, tid, Resolve.branded(region)))
+                    return owned_temp(inout syms, st.shared, temporary(sty, tid, Resolve.branded(region)))
                 } close list_free(take ftmps)
             } close list_free(take fnames_l)
         } close list_free(take fnames_s)
@@ -3048,7 +3170,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
             return ok(temporary(1, 0, Resolve.all_ints()))
         }
         let lr = try list_get(read syms, lidx)
-        if Isolation.outer(st, lidx) and lr.a == COMPARATOR {
+        if Isolation.outer(st, lidx) and lr.a == CALLBACK {
             Resolve.set_err(inout st, 608, t.line)
         }
         if lr.d == 2 {
@@ -3084,7 +3206,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
             return ok(temporary(lr.a, tid, captured))
         }
         var cleanup = -1
-        if st.test_mode and try Ownership.managed(read syms, lr.a) and lidx +% 1 < list_len(read syms) {
+        if st.shared and try Ownership.managed(read syms, lr.a) and lidx +% 1 < list_len(read syms) {
             let drop = try list_get(read syms, lidx +% 1)
             if drop.tag == 8 and drop.c == 5 and drop.d == lidx {
                 cleanup = lidx +% 1
@@ -3098,7 +3220,7 @@ fn parse_primary(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
 }
 
 fn parse_block(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf) -> Result(Bool, Int) {
-    _ = Resolve.eat_tok(read toks, inout st, 50)
+    let open = Resolve.eat_tok(read toks, inout st, 50)
     let depth = st.scope_depth +% 1
     let defer_mark = list_len(read syms)
     st.scope_depth = depth
@@ -3109,9 +3231,9 @@ fn parse_block(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), s
             returned = true
         }
     }
-    let end_tok = Resolve.eat_tok(read toks, inout st, 51)
+    _ = Resolve.eat_tok(read toks, inout st, 51)
     if not returned {
-        _ = try check_unconsumed(read syms, st.var_start, depth, inout st, end_tok.line)
+        _ = try check_unconsumed(read syms, st.var_start, depth, inout st, open.line)
         _ = try emit_with_cleanups(read src, read syms, defer_mark, inout out)
     }
     _ = try deactivate_defers(inout syms, defer_mark)
@@ -3139,7 +3261,7 @@ fn bind_payload(src: read ByteBuf, syms: inout List(Rec), st: inout State, out: 
         payload_state = 1
     }
     let indent = "    "
-    let owns_payload = st.test_mode and try Ownership.managed(read syms, payload)
+    let owns_payload = st.shared and try Ownership.managed(read syms, payload)
     _ = try emit_str(inout out, read indent)
     _ = try emit_c_type(read src, read syms, payload, inout out)
     _ = try buf_push_byte(inout out, 32)
@@ -3248,7 +3370,7 @@ fn emit_arm_condition(out: inout ByteBuf, val: Val, tagged: Bool, first: Bool, i
 }
 
 fn own_scrutinee(src: read ByteBuf, syms: inout List(Rec), st: inout State, out: inout ByteBuf, val: Val) -> Result(Val, Int) {
-    if st.test_mode and try Ownership.managed(read syms, val.ty) {
+    if st.shared and try Ownership.managed(read syms, val.ty) {
         let id = next_tmp(inout st)
         try buf_append_slice(inout out, str_slice("    "))
         try emit_c_type(read src, read syms, val.ty, inout out)
@@ -3710,6 +3832,17 @@ fn emit_handler(src: read ByteBuf, st: inout State, out: inout ByteBuf, effect: 
         field = "clock_h"
         os = "OsClock"
         mock = "MockClock"
+    } else if effect == NET_EFFECT {
+        field = "net_h"
+        os = "Blocking"
+        mock = "MockNet"
+        let handler = try buf_slice(read src, name.start, name.len)
+        if slice_eq(handler, str_slice("IoUring")) {
+            return buf_append_slice(inout out, str_slice("    g_rain_caps.net_h = 2;\n"))
+        }
+        if slice_eq(handler, str_slice("Loopback")) {
+            mock = "Loopback"
+        }
     } else if effect != 10 {
         Resolve.set_err(inout st, 501, name.line)
         return ok(())
@@ -3927,7 +4060,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
                                     let ind = "    "
                                     let sp = " "
                                     var eq = " = _t"
-                                    if st.test_mode and fty == 3 {
+                                    if st.shared and fty == 3 {
                                         eq = " = rain_stage_take_3(&_t"
                                     }
                                     let dt = "."
@@ -3940,7 +4073,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
                                     _ = try buf_append_int(inout out, iv.tmp)
                                     _ = try emit_str(inout out, read dt)
                                     _ = try emit_src(read src, fs, fl, inout out)
-                                    if st.test_mode and fty == 3 {
+                                    if st.shared and fty == 3 {
                                         try buf_push_byte(inout out, 41)
                                     }
                                     _ = try emit_str(inout out, read sc)
@@ -3950,7 +4083,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
                                     }
                                     let span = Borrow.projection(field, iv.bounds)
                                     let local = try list_push(inout syms, Rec { tag: 7, unit_id: -1, exported: false, s0: bs, l0: bl, a: fty, b: 0, c: st.scope_depth, d: ls, bounds: span })
-                                    if st.test_mode and fty == 3 {
+                                    if st.shared and fty == 3 {
                                         _ = try list_push(inout syms, Rec { tag: 8, unit_id: -1, exported: false, s0: bs, l0: bl, a: fty, b: 0, c: 5, d: local, bounds: Resolve.all_ints() })
                                     }
                                 }
@@ -3973,7 +4106,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         _ = Resolve.eat_tok(read toks, inout st, 57)
         let first = Resolve.peek_tok(read toks, st.pos)
         let iv = try parse_rhs(read src, read toks, inout syms, inout st, inout out)
-        if t.kind == 16 and iv.ty == COMPARATOR {
+        if t.kind == 16 and iv.ty == CALLBACK {
             Resolve.set_err(inout st, 105, nt.line)
         }
         if declared >= 0 and (declared != iv.ty or (declared_region != 0 and iv.bounds.region != 1 and declared_region != iv.bounds.region)) {
@@ -3988,7 +4121,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         _ = try emit_c_type(read src, read syms, iv.ty, inout out)
         _ = try emit_str(inout out, read sp)
         _ = try emit_src(read src, nt.start, nt.len, inout out)
-        if st.test_mode and try Ownership.managed(read syms, iv.ty) {
+        if st.shared and try Ownership.managed(read syms, iv.ty) {
             let assign = " = "
             _ = try emit_str(inout out, read assign)
             _ = try emit_transfer(read src, inout syms, inout out, iv)
@@ -4013,7 +4146,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
             binding.region = declared_region
         }
         let index = try list_push(inout syms, Rec { tag: 7, unit_id: -1, exported: false, s0: nt.start, l0: nt.len, a: iv.ty, b: bf, c: st.scope_depth, d: ls, bounds: binding })
-        if st.test_mode and try Ownership.managed(read syms, iv.ty) {
+        if st.shared and try Ownership.managed(read syms, iv.ty) {
             _ = try list_push(inout syms, Rec { tag: 8, unit_id: -1, exported: false, s0: nt.start, l0: nt.len, a: iv.ty, b: 0, c: 5, d: index, bounds: Resolve.all_ints() })
         }
         return ok(false)
@@ -4052,7 +4185,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
             Resolve.set_err(inout st, 303, t.line)
         }
         _ = try check_unconsumed(read syms, st.var_start, 0, inout st, t.line)
-        if st.test_mode and rv.cleanup < 0 and try Ownership.managed(read syms, rv.ty) {
+        if st.shared and rv.cleanup < 0 and try Ownership.managed(read syms, rv.ty) {
             try buf_append_slice(inout out, str_slice("    _t"))
             try buf_append_int(inout out, rv.tmp)
             try buf_append_slice(inout out, str_slice(" = rain_stage_clone_"))
@@ -4323,7 +4456,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
         }
         if target_ty < 0 {
             Resolve.set_err(inout st, 305, ft.line)
-        } else if target_ty != av.ty or (target_ty == COMPARATOR and lr.bounds.owner != av.bounds.owner) or (opk != 57 and target_ty != 1 and (target_ty != 6 or opk < 77)) {
+        } else if target_ty != av.ty or (target_ty == CALLBACK and lr.bounds.owner != av.bounds.owner) or (opk != 57 and target_ty != 1 and (target_ty != 6 or opk < 77)) {
             Resolve.set_err(inout st, 303, t.line)
         }
         if av.bounds.region != 0 {
@@ -4375,7 +4508,7 @@ fn parse_stmt(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st
             try buf_push_byte(inout lhs, 93)
         }
         let lsl = try buf_slice(read lhs, 0, buf_len(read lhs))
-        if st.test_mode and opk == 57 and try Ownership.managed(read syms, target_ty) {
+        if st.shared and opk == 57 and try Ownership.managed(read syms, target_ty) {
             let replace = "    rain_stage_replace_"
             let sep = ", "
             let end = ");\n"
@@ -4529,7 +4662,7 @@ fn emit_function(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec),
             ls = 1
         }
         let index = try list_push(inout syms, Rec { tag: 7, unit_id: -1, exported: false, s0: pr.s0, l0: pr.l0, a: pr.c, b: is_p, c: 0, d: ls, bounds: pr.bounds })
-        if st.test_mode and pr.b == 0 and try Ownership.managed(read syms, pr.c) {
+        if st.shared and pr.b == 0 and try Ownership.managed(read syms, pr.c) {
             _ = try list_push(inout syms, Rec { tag: 8, unit_id: -1, exported: false, s0: pr.s0, l0: pr.l0, a: pr.c, b: 0, c: 5, d: index, bounds: Resolve.all_ints() })
         }
         pi = pi + 1
@@ -4591,20 +4724,22 @@ fn check_unused_syntax(src: read ByteBuf, toks: read List(Tok), syms: inout List
     return ok(())
 }
 
-fn comparator_signature(out: inout ByteBuf, index: Int) -> Result(Unit, Int) {
-    try buf_append_slice(inout out, str_slice("static int64_t rain_compare_"))
+fn callback_signature(out: inout ByteBuf, index: Int) -> Result(Unit, Int) {
+    try buf_append_slice(inout out, str_slice("static int64_t rain_callback_"))
     try buf_append_int(inout out, index)
-    return buf_append_slice(inout out, str_slice("(void **_env, const void *_a, const void *_b)"))
+    return buf_append_slice(inout out, str_slice("(void **_env, void *const *_args)"))
 }
 
-fn bind_comparator(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), out: inout ByteBuf, index: Int, info: Rec) -> Result(Unit, Int) {
-    for i in 0 .. info.d +% 2 {
+fn bind_callback(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), out: inout ByteBuf, index: Int, info: Rec) -> Result(Unit, Int) {
+    for i in 0 .. info.d +% info.l0 {
         var binding = Rec { tag: 7, unit_id: -1, exported: false, s0: 0, l0: 0, a: info.b, b: 1, c: 0, d: 0, bounds: Resolve.all_ints() }
-        if i < 2 {
-            var pos = info.s0
-            if i == 1 {
-                pos = info.l0
+        if i < info.l0 {
+            let param = try list_get(read syms, info.b +% i +% 1)
+            binding.a = param.c
+            if param.b == 2 {
+                binding.b = 3
             }
+            let pos = (try list_get(read syms, info.s0 +% i)).s0
             let name = Resolve.peek_tok(read toks, pos)
             if name.kind == 58 {
                 continue
@@ -4612,12 +4747,12 @@ fn bind_comparator(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
             binding.s0 = name.start
             binding.l0 = name.len
         } else {
-            let cap = try list_get(read syms, index +% i -% 1)
+            let cap = try list_get(read syms, index +% 1 +% i -% info.l0)
             binding.s0 = cap.s0
             binding.l0 = cap.l0
             binding.a = cap.a
             binding.b = cap.b
-            if cap.a == COMPARATOR {
+            if cap.a == CALLBACK {
                 binding.b = 0
                 binding.bounds = cap.bounds
             }
@@ -4627,23 +4762,23 @@ fn bind_comparator(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
             try buf_append_slice(inout out, str_slice("    const "))
         }
         try emit_c_type(read src, read syms, binding.a, inout out)
-        if binding.a == COMPARATOR {
+        if binding.a == CALLBACK {
             try buf_append_slice(inout out, str_slice(" "))
         } else {
             try buf_append_slice(inout out, str_slice(" *"))
         }
         try emit_src(read src, binding.s0, binding.l0, inout out)
-        if i == 0 {
-            try buf_append_slice(inout out, str_slice(" = _a"))
-        } else if i == 1 {
-            try buf_append_slice(inout out, str_slice(" = _b"))
+        if i < info.l0 {
+            try buf_append_slice(inout out, str_slice(" = _args["))
+            try buf_append_int(inout out, i)
+            try buf_append_slice(inout out, str_slice("]"))
         } else {
-            if binding.a == COMPARATOR {
-                try buf_append_slice(inout out, str_slice(" = *(const RainStageCompare *)_env["))
+            if binding.a == CALLBACK {
+                try buf_append_slice(inout out, str_slice(" = *(const RainStageCallback *)_env["))
             } else {
                 try buf_append_slice(inout out, str_slice(" = _env["))
             }
-            try buf_append_int(inout out, i -% 2)
+            try buf_append_int(inout out, i -% info.l0)
             try buf_append_slice(inout out, str_slice("]"))
         }
         try buf_append_slice(inout out, str_slice("; (void)"))
@@ -4653,14 +4788,23 @@ fn bind_comparator(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
     return ok(())
 }
 
-fn emit_comparator(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, index: Int, info: Rec) -> Result(Unit, Int) {
-    try comparator_signature(inout out, index)
-    try buf_append_slice(inout out, str_slice(" {\n    (void)_env; (void)_a; (void)_b;\n"))
-    if info.tag == NAMED_COMPARE {
+fn emit_callback(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec), st: inout State, out: inout ByteBuf, index: Int, info: Rec) -> Result(Unit, Int) {
+    try callback_signature(inout out, index)
+    try buf_append_slice(inout out, str_slice(" {\n    (void)_env; (void)_args;\n"))
+    if info.tag == NAMED_CALLBACK {
         let fr = try list_get(read syms, info.a)
         try buf_append_slice(inout out, str_slice("    return "))
         try emit_callable(read src, read syms, fr, inout out)
-        return buf_append_slice(inout out, str_slice("(_a, _b);\n}\n\n"))
+        try buf_append_slice(inout out, str_slice("("))
+        for i in 0 .. fr.d {
+            if i > 0 {
+                try buf_append_slice(inout out, str_slice(", "))
+            }
+            try buf_append_slice(inout out, str_slice("_args["))
+            try buf_append_int(inout out, i)
+            try buf_append_slice(inout out, str_slice("]"))
+        }
+        return buf_append_slice(inout out, str_slice(");\n}\n\n"))
     }
     st.unit_id = info.unit_id
     st.pos = info.a
@@ -4674,7 +4818,7 @@ fn emit_comparator(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec
     st.loop_retries = 0
     st.loop_mark = 0
     st.var_start = list_len(read syms)
-    try bind_comparator(read src, read toks, inout syms, inout out, index, info)
+    try bind_callback(read src, read toks, inout syms, inout out, index, info)
     if not try parse_block(read src, read toks, inout syms, inout st, inout out) {
         Resolve.set_err(inout st, 311, Resolve.peek_tok(read toks, info.a).line)
     }
@@ -4688,8 +4832,8 @@ fn emit_instances(src: read ByteBuf, toks: read List(Tok), syms: inout List(Rec)
         let entry = try list_get(read syms, i)
         if entry.tag == INSTANCE_INFO {
             try emit_instance(read src, read toks, inout syms, inout st, inout out, i)
-        } else if entry.tag == NAMED_COMPARE or entry.tag == INLINE_COMPARE {
-            try emit_comparator(read src, read toks, inout syms, inout st, inout out, i, entry)
+        } else if entry.tag == NAMED_CALLBACK or entry.tag == INLINE_CALLBACK {
+            try emit_callback(read src, read toks, inout syms, inout st, inout out, i, entry)
         }
         i +%= 1
     }
@@ -4887,6 +5031,10 @@ fn emit_unwind(src: read ByteBuf, syms: read List(Rec), out: inout ByteBuf, id: 
         try Isolation.render(inout out, drop.a, str_slice("rain_stage_drop_@(p);"))
     } else if drop.c == 6 {
         try buf_append_slice(inout out, str_slice("g_rain_caps = *(Rain_CapCtx *)p;"))
+    } else if drop.c == TCP_STREAM {
+        try buf_append_slice(inout out, str_slice("rain_tcp_close_stream(*(Rain_TcpStream *)p);"))
+    } else if drop.c == TCP_LISTENER {
+        try buf_append_slice(inout out, str_slice("rain_tcp_close_listener(*(Rain_TcpListener *)p);"))
     } else if drop.c == 1 {
         try buf_append_slice(inout out, str_slice("rain_buf_free(*(Rain_ByteBuf *)p);"))
     } else if drop.c == 2 {
@@ -4968,7 +5116,7 @@ fn emit_header_all(src: read ByteBuf, syms: read List(Rec), hdr: inout ByteBuf, 
     i = 0
     while i < list_len(read syms) {
         let r = try list_get(read syms, i)
-        let builtin = r.tag == 6 and r.b == 1 and ((r.a >= 0 and r.a <= 6) or try Resolve.get_list_elem(read syms, r.a) == 3)
+        let builtin = r.tag == 6 and r.b == 1 and ((r.a >= 0 and r.a <= 6) or r.a == TCP_STREAM or r.a == TCP_LISTENER or try Resolve.get_list_elem(read syms, r.a) == 3)
         if r.tag == 6 and not (shared and builtin) {
             let p0 = "typedef struct { bool is_ok; "
             let p1 = " ok; "
@@ -5017,12 +5165,12 @@ fn emit_header_all(src: read ByteBuf, syms: read List(Rec), hdr: inout ByteBuf, 
         }
         i = i + 1
     }
-    try buf_append_slice(inout hdr, str_slice("typedef struct { int64_t (*call)(void **, const void *, const void *); void **env; } RainStageCompare;\n"))
+    try buf_append_slice(inout hdr, str_slice("typedef struct { int64_t (*call)(void **, void *const *); void **env; } RainStageCallback;\n"))
     i = 0
     while i < list_len(read syms) {
         let r = try list_get(read syms, i)
-        if r.tag == NAMED_COMPARE or r.tag == INLINE_COMPARE {
-            try comparator_signature(inout hdr, i)
+        if r.tag == NAMED_CALLBACK or r.tag == INLINE_CALLBACK {
+            try callback_signature(inout hdr, i)
             try buf_append_slice(inout hdr, str_slice(";\n"))
         } else if r.tag == 3 or r.tag == GENERIC_INSTANCE {
             _ = try emit_fn_sig_c(read src, read syms, r, inout hdr)
@@ -5079,10 +5227,13 @@ fn compile_file(mode_emit: Bool, test_mode: Bool, forbid_comments: Bool, in_path
     defer buf_free(take body)
     var hdr = try buf_new(1048576)
     defer buf_free(take hdr)
-    var st = State { pos: 0, tmp_id: 0, cur_ret: 1, region_scope: -1, param_token: -1, param_type: 0, comparators: false, type_region: 0, ret_region: 0, cur_effs: 0, scope_depth: 0, loop_mark: 0, loop_retries: 0, mapper_id: 0, iso_base: -1, iso_id: 0, iso_ty: -1, capture_start: -1, var_start: 0, err_code: 0, err_line: 0, struct_seq: 0, fn_seq: 0, list_seq: 0, res_seq: 0, writes: 0, test_mode: test_mode, test_count: 0, in_test: false, unit_id: 0 }
+    var st = State { pos: 0, tmp_id: 0, cur_ret: 1, region_scope: -1, param_token: -1, param_type: 0, callbacks: false, type_region: 0, ret_region: 0, cur_effs: 0, scope_depth: 0, loop_mark: 0, loop_retries: 0, mapper_id: 0, iso_base: -1, iso_id: 0, iso_ty: -1, capture_start: -1, var_start: 0, err_code: 0, err_line: 0, struct_seq: 0, fn_seq: 0, list_seq: 0, res_seq: 0, writes: 0, shared: test_mode, test_mode: test_mode, test_count: 0, in_test: false, unit_id: 0 }
     let lr = Lex.lex_all(read src, inout toks, forbid_comments)
     _ = try Resolve.add_unit(read src, read toks, inout syms, inout st, 0, lr)
     _ = try load_dependencies(inout src, inout toks, inout syms, inout st, forbid_comments)
+    if not st.shared {
+        st.shared = try Network.required(read src, read toks)
+    }
     var order = try list_new(Int, list_len(read syms))
     defer list_free(take order)
     if st.err_code == 0 {
@@ -5138,7 +5289,7 @@ fn compile_file(mode_emit: Bool, test_mode: Bool, forbid_comments: Bool, in_path
         if test_mode and st.test_count == 0 {
             return ok(2)
         }
-        _ = try emit_header_all(read src, read syms, inout hdr, test_mode)
+        _ = try emit_header_all(read src, read syms, inout hdr, st.shared)
         let bsl = try buf_slice(read body, 0, buf_len(read body))
         _ = try buf_append_slice(inout hdr, bsl)
         _ = try file_write_buf(read out_path, read hdr)

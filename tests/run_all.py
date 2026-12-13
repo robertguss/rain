@@ -2522,7 +2522,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         s2_c = td / "stage2.c"
         s2_bin = td / "rainc1_stage2"
         s3_c = td / "stage3.c"
-        modules = ("lex", "resolve", "borrow", "numeric", "indexing", "ownership", "callbacks", "isolation")
+        modules = ("lex", "resolve", "borrow", "numeric", "indexing", "ownership", "callbacks", "isolation", "network")
 
         def bootstrap(stage, dependencies, output):
             flags = [arg for name in dependencies for arg in ("--dep", f"stage1/{name}.rain")]
@@ -2552,7 +2552,7 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         from stage1_json import check_json
         from stage1_loops import check_loops
         from stage1_sort import check_sort
-        from stage1_http import check_http_parser
+        from stage1_http import check_http
         from stage1_isolation import check_isolation
         from stage1_modules import check_modules
         from stage1_path import check_path
@@ -2571,8 +2571,8 @@ def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
         check_loops(td, cache_dir, cc, (s1_bin, s2_bin))
         check_sort(td, cache_dir, cc, (s1_bin, s2_bin))
         check_isolation(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_http_parser(td, cache_dir, cc, (s1_bin, s2_bin))
-        library_frontend((s1_bin, s2_bin))
+        check_http(td, cache_dir, cc, (s1_bin, s2_bin))
+        assert library_frontend((s1_bin, s2_bin))
 
         ll2_c = td / "ll2.c"
         ll2_bin = td / "ll2"

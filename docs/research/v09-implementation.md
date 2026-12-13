@@ -99,13 +99,13 @@ The test runner prints one integer per entry-module test. Zero indicates success
 
 ### Modular bootstrap and codecs
 
-Stage-1 and Stage-2 compile and execute the unmodified tests for **11 of 12** standard library modules. The passing modules are [Fmt](../../std/fmt.rain), [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain), [Path](../../std/path.rain), [Cli](../../std/cli.rain), [Log](../../std/log.rain), [Url](../../std/url.rain), [Math](../../std/math.rain), [Crypto](../../std/crypto.rain), [Json](../../std/json.rain) and [Sort](../../std/sort.rain). The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) uses the lexer and the [numeric module](../../stage1/numeric.rain) to evaluate constants. The [borrow checker](../../stage1/borrow.rain) uses the lexer and resolver. The [index checker](../../stage1/indexing.rain) tracks bounds across mutations. The [ownership module](../../stage1/ownership.rain) generates cleanup, copy and list operations. The [callback module](../../stage1/callbacks.rain) resolves comparator arguments and checks captures. The [isolation module](../../stage1/isolation.rain) emits trap frames and registers live resources for cleanup. The compiler imports all eight. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
+Stage-1 and Stage-2 compile and execute the unmodified tests for **12 of 12** standard library modules. The passing modules are [Fmt](../../std/fmt.rain), [Utf8](../../std/utf8.rain), [Base64](../../std/base64.rain), [Path](../../std/path.rain), [Cli](../../std/cli.rain), [Log](../../std/log.rain), [Url](../../std/url.rain), [Math](../../std/math.rain), [Crypto](../../std/crypto.rain), [Json](../../std/json.rain), [Sort](../../std/sort.rain) and [Http](../../std/http.rain). The [lexer](../../stage1/lex.rain) owns token definitions, keyword recognition and scanning. The [resolver](../../stage1/resolve.rain) uses the lexer and the [numeric module](../../stage1/numeric.rain) to evaluate constants. The [borrow checker](../../stage1/borrow.rain) uses the lexer and resolver. The [index checker](../../stage1/indexing.rain) tracks bounds across mutations. The [ownership module](../../stage1/ownership.rain) generates cleanup, copy and list operations. The [callback module](../../stage1/callbacks.rain) resolves callback arguments and checks captures. The [isolation module](../../stage1/isolation.rain) emits trap frames and registers live resources for cleanup. The [network module](../../stage1/network.rain) describes the TCP operations. The compiler imports all nine. Stage-0 discovers the sibling files. Supply every dependency once with `--dep` when rebuilding with Stage-1 or Stage-2. The bootstrap deliberately reverses the order between builds.
 
 ```sh
 bin/rain build --sanitize stage1/rainc1.rain -o /tmp/rainc1
-/tmp/rainc1 emit --dep stage1/lex.rain --dep stage1/resolve.rain --dep stage1/borrow.rain --dep stage1/numeric.rain --dep stage1/indexing.rain --dep stage1/ownership.rain --dep stage1/callbacks.rain --dep stage1/isolation.rain stage1/rainc1.rain /tmp/stage2.c
+/tmp/rainc1 emit --dep stage1/lex.rain --dep stage1/resolve.rain --dep stage1/borrow.rain --dep stage1/numeric.rain --dep stage1/indexing.rain --dep stage1/ownership.rain --dep stage1/callbacks.rain --dep stage1/isolation.rain --dep stage1/network.rain stage1/rainc1.rain /tmp/stage2.c
 clang -std=c17 -O1 -fsanitize=address,undefined /tmp/stage2.c -o /tmp/rainc2
-/tmp/rainc2 emit --dep stage1/isolation.rain --dep stage1/callbacks.rain --dep stage1/ownership.rain --dep stage1/indexing.rain --dep stage1/numeric.rain --dep stage1/borrow.rain --dep stage1/resolve.rain --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
+/tmp/rainc2 emit --dep stage1/network.rain --dep stage1/isolation.rain --dep stage1/callbacks.rain --dep stage1/ownership.rain --dep stage1/indexing.rain --dep stage1/numeric.rain --dep stage1/borrow.rain --dep stage1/resolve.rain --dep stage1/lex.rain stage1/rainc1.rain /tmp/stage3.c
 cmp /tmp/stage2.c /tmp/stage3.c
 ```
 
@@ -213,7 +213,7 @@ The compiler also specializes a single unconstrained `[T]` for the three compara
 
 The importing client sorts records containing heap strings, counts comparisons through an `inout` capture, and calls a comparator through an immutable alias inside another closure. Captures support mutable integers, booleans and floats, plus read-only strings and comparators. A possible write invalidates the captured integer’s bounds even if the list may be empty. The compiler checks conflicts against arguments on both sides of the closure and against other captures. Passing a scalar by value takes a copy before the callback runs, so the callback can still update the original. The tests compare the diagnostic code and line for 31 invalid programs, including inaccessible functions, conflicting borrows, mutable callback bindings, missing effects, mismatched signatures and unchecked arithmetic.
 
-Capture discovery scans names in the closure body, so local shadowing can cause conservative rejections. Other callback signatures, escaping closures and ownership transfer through captures remain outside this implementation.
+Capture discovery scans names in the closure body, so local shadowing can cause conservative rejections. Escaping closures and ownership transfer through captures remain outside this implementation.
 
 ### Integer bounds in while loops
 
@@ -231,9 +231,13 @@ The compiler registers live cleanup actions before a potentially trapping operat
 
 The [isolation checks](../../tests/stage1_isolation.py) run the original nested buffer and list example, repeated traps, owned yields, handler restoration and 32 invalid programs. A standalone test records the order of two closers during both panic and success. The tests exercise the sequential language subset. Concurrent scopes and cowns are outside this coverage.
 
-### Http parser coverage
+### Http and TCP
 
-The [Http checks](../../tests/stage1_http.py) build a temporary module from the declarations before `recv_more` and the original `http_err_code` and inline test. This includes `parse_req_isolated`, the response writer and chunked decoding. The full [Http module](../../std/http.rain) stays in the strict inventory.
+The [Http checks](../../tests/stage1_http.py) run the original [Http module](../../std/http.rain), including its RFC 9112 test, and compare the generated programs with Stage-0. A loopback client sends a POST containing a zero byte through a named handler and a closure that counts calls. Each handler reads the method, target and request buffer, then writes to the response buffer. The compiler matches callback parameters by position, type and mode. Signatures can mix `read` and `inout` parameters and return `Int`. Mutable calls invalidate numeric bounds and must respect live borrows.
+
+`TcpListener` and `TcpStream` are linear. The compiler checks the `Net` effect, verifies that the closer matches the handle and emits cleanup for normal returns, errors and panic. Tests rebind a listener's port after a trap, observe EOF on the peer after a trapped accept, and verify restoration of a surrounding mock handler. The negative cases cover effect propagation, moves, aliasing, mutable arguments and callback signatures.
+
+For programs that use `Net` or TCP types, ordinary `emit` selects the shared runtime. Compile the generated C with the runtime headers and matching archive as for `emit-tests`. The compiler bootstrap remains standalone. A separate client built with `emit` sends two requests to a loopback server. It verifies exact request bytes, skips a 100 response, decodes a chunked binary payload and rejects a response exceeding the caller's limit.
 
 An additional test checks every incomplete prefix of a request. It then sends the complete request through the isolated parser and checks its long method and target after freeing the input buffer. Incomplete and malformed headers retain their distinct errors. The simulator fails the buffer allocation and each string allocation in turn. Both compilers must report `HttpError.Oom` and release any earlier allocation. A client writes a response with an embedded zero byte, parses it from a growing buffer and checks both the header and the body. Clearing the buffer after the last use is legal. Three earlier clears must produce R104 at the same line as Stage-0.
 
@@ -241,7 +245,7 @@ An additional test checks every incomplete prefix of a request. It then sends th
 
 Stage-1 needs explicit dependency files. Resolution uses declared module names and does not implement package discovery. The standalone runtime still uses 1,024-byte inline Bytes and lists of up to 262,144 elements. Heap and allocation-failure checks use the shared runtime. General lifetime proofs, nested owned aggregates, owning `map_err` callbacks, general closure captures, nonnumeric constants and general trait dispatch remain open. Stage-1 rejects a record containing another owned record or enum with R307.
 
-The strict inventory supplies imports for Json and Log. It exits with status 1 because [Http](../../std/http.rain) reports R307 at the first `TcpStream` parameter on line 783. The next steps are to add linear `TcpStream` and `TcpListener` handling under `Net`, then support handler callbacks with three read parameters and one mutable output buffer. The final gate runs the unmodified module, its inline test and an importing client against the shared runtime.
+The bootstrap suite requires every module to pass frontend checking, including dependencies for Json and Log. To run just this check, use `python3 -B tests/pr9_contracts.py --require-std-check /tmp/rainc1 /tmp/rainc2`. The per-module tests separately compile and run the generated C against the sanitized shared runtime.
 
 | Client group | Required capabilities beyond parsing declarations |
 | --- | --- |
@@ -257,4 +261,4 @@ Phase 3 completes the remaining concurrency, tooling and certificate coverage an
 
 ## Verification scope
 
-The Linux fast tier passed end to end at the Sort milestone. Coverage included the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The nine-module bootstrap with isolation produced identical Stage-2 and Stage-3 C with SHA-256 prefix `0de8ed78da94c72d`. Separate checks covered 168 loop variants, 256 generic calls to same-named functions in two modules under both dependency orders, and the earlier 5,000-seed RESP run. The full tier, macOS run and fresh blind trial remain outstanding.
+The Linux fast tier passed end to end at the Sort milestone. Coverage included the TLA+ models and negative controls, ASan/UBSan, TSan, Lean differential oracle, packaging, style and build-artifact audits. The ten-module bootstrap with TCP produced identical Stage-2 and Stage-3 C with SHA-256 prefix `7971c8771c2a7530`. Separate checks covered 168 loop variants, 256 generic calls to same-named functions in two modules under both dependency orders, and the earlier 5,000-seed RESP run. The full tier, macOS run and fresh blind trial remain outstanding.
