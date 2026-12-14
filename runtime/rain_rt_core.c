@@ -7,8 +7,6 @@ _Thread_local int64_t g_rain_test_fail_line = 0LL;
 _Thread_local bool g_rain_test_has_eq = false;
 _Thread_local Rain_FiberLocals *g_rain_fiber_locals;
 
-bool rain_fiber_active(void) { return g_rain_fiber_locals != NULL; }
-
 void *rain_fiber_local(unsigned key, size_t size, const void *init,
                                     void (*drop)(void *)) {
     assert(g_rain_fiber_locals);
@@ -41,10 +39,6 @@ void *rain_fiber_copy_arg(const void *arg, size_t size) {
     return data;
 }
 _Thread_local Rain_Unwind g_rain_thread_unwind;
-static inline Rain_Unwind *rain_existing_unwind(void) {
-    if (!rain_fiber_active()) return &g_rain_thread_unwind;
-    return g_rain_fiber_locals->slots[RAIN_SLOT_UNWIND].data;
-}
 Rain_Unwind *rain_current_unwind(void) {
     Rain_Unwind *unwind = rain_existing_unwind();
     if (unwind) return unwind;
@@ -69,21 +63,6 @@ __attribute__((destructor)) static void rain_leak_dtor(void) {
     }
 }
 #endif
-uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx) {
-    Rain_Unwind *unwind = rain_existing_unwind();
-    if (!unwind) return 0u;
-    uint32_t mark = unwind->cleanup_top;
-    if (unwind->isolate_top > 0u) {
-        if (mark >= RAIN_CLEANUP_MAX) abort();
-        unwind->cleanups[mark] = (Rain_CleanupEntry){ fn, ctx };
-        unwind->cleanup_top = mark + 1u;
-    }
-    return mark;
-}
-void rain_cleanup_pop_to(uint32_t mark) {
-    Rain_Unwind *unwind = rain_existing_unwind();
-    if (unwind && unwind->cleanup_top > mark) unwind->cleanup_top = mark;
-}
 _Noreturn void rain_trap(int64_t code) {
     Rain_Unwind *unwind = rain_existing_unwind();
     if (unwind) {
@@ -148,7 +127,7 @@ RainRes_ByteBuf_Int rain_buf_new(int64_t cap) {
         return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 1 };
     if (rain_sim_fault(RAIN_SIM_OOM, "oom", "buf_new"))
         return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 2 };
-    uint8_t *p = (uint8_t *)calloc((size_t)cap, 1u);
+    uint8_t *p = (uint8_t *)malloc((size_t)cap);
     if (!p) return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 2 };
     rain_alloc_inc();
     return (RainRes_ByteBuf_Int){ .is_ok = true,
@@ -157,52 +136,6 @@ RainRes_ByteBuf_Int rain_buf_new(int64_t cap) {
 int rain_buf_free(Rain_ByteBuf b) {
     if (b.data) rain_alloc_dec();
     free(b.data); return 0;
-}
-int64_t rain_buf_len(const Rain_ByteBuf *b) {
-    return (int64_t)b->len;
-}
-int64_t rain_buf_cap(const Rain_ByteBuf *b) {
-    return (int64_t)b->cap;
-}
-int rain_buf_clear(Rain_ByteBuf *b) { b->len = 0u; return 0; }
-RainRes_Int_Int rain_buf_byte_at(const Rain_ByteBuf *b, int64_t i) {
-    if (i < 0 || (uint64_t)i >= (uint64_t)b->len)
-        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
-    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)b->data[i] };
-}
-RainRes_Unit_Int rain_buf_push_byte(Rain_ByteBuf *b, int64_t v) {
-    if (v < 0 || v > 255 || !rain_buf_grow(b, 1u))
-        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
-    b->data[b->len++] = (uint8_t)v;
-    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
-}
-RainRes_Unit_Int rain_buf_append_bytes(Rain_ByteBuf *b, const Rain_Bytes *s) {
-    uint32_t sl = rain_bytes_raw_len(s);
-    if (!rain_buf_grow(b, sl))
-        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
-    if (sl > 0u) memcpy(b->data + b->len, rain_bytes_ptr(s), sl);
-    b->len += sl;
-    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
-}
-RainRes_Unit_Int rain_buf_append_slice(Rain_ByteBuf *b, Rain_Slice s) {
-    if (!rain_buf_grow(b, s.len))
-        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
-    if (s.len > 0u) memcpy(b->data + b->len, s.ptr, s.len);
-    b->len += s.len;
-    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
-}
-RainRes_Unit_Int rain_buf_append_int(Rain_ByteBuf *b, int64_t n) {
-    uint8_t digits[RAIN_DECIMAL_MAX];
-    Rain_Slice text = rain_decimal(digits, n);
-    assert(text.len > 0u);
-    assert(text.len <= RAIN_DECIMAL_MAX);
-    return rain_buf_append_slice(b, text);
-}
-RainRes_Slice_Int rain_buf_slice(const Rain_ByteBuf *b, int64_t s, int64_t n) {
-    if (s < 0 || n < 0 || (uint64_t)s + (uint64_t)n > (uint64_t)b->len)
-        return (RainRes_Slice_Int){ .is_ok = false, .err = 1 };
-    return (RainRes_Slice_Int){ .is_ok = true,
-        .ok = { .ptr = b->data + (uint32_t)s, .len = (uint32_t)n } };
 }
 RainRes_Unit_Int rain_buf_append_float(Rain_ByteBuf *b, double x) {
     char tmp[64]; int k = 0;

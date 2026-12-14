@@ -190,7 +190,13 @@ extern _Thread_local int64_t g_rain_test_exp;
 extern _Thread_local int64_t g_rain_test_got;
 extern _Thread_local int64_t g_rain_test_fail_line;
 extern _Thread_local bool g_rain_test_has_eq;
-bool rain_fiber_active(void);
+extern _Thread_local Rain_FiberLocals *g_rain_fiber_locals;
+extern _Thread_local Rain_Unwind g_rain_thread_unwind;
+static inline bool rain_fiber_active(void) { return g_rain_fiber_locals != NULL; }
+static inline Rain_Unwind *rain_existing_unwind(void) {
+    if (__builtin_expect(g_rain_fiber_locals == NULL, 1)) return &g_rain_thread_unwind;
+    return (Rain_Unwind *)g_rain_fiber_locals->slots[RAIN_SLOT_UNWIND].data;
+}
 Rain_Unwind *rain_current_unwind(void);
 #ifdef RAIN_RELEASE
 static inline void rain_alloc_inc(void) {}
@@ -199,22 +205,60 @@ static inline void rain_alloc_dec(void) {}
 void rain_alloc_inc(void);
 void rain_alloc_dec(void);
 #endif
-uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx);
-void rain_cleanup_pop_to(uint32_t mark);
+static inline uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx) {
+    Rain_Unwind *unwind = rain_existing_unwind();
+    if (__builtin_expect(!unwind || unwind->isolate_top == 0u, 1)) return 0u;
+    uint32_t mark = unwind->cleanup_top;
+    if (mark >= RAIN_CLEANUP_MAX) abort();
+    unwind->cleanups[mark] = (Rain_CleanupEntry){ fn, ctx };
+    unwind->cleanup_top = mark + 1u;
+    return mark;
+}
+static inline void rain_cleanup_pop_to(uint32_t mark) {
+    Rain_Unwind *unwind = rain_existing_unwind();
+    if (__builtin_expect(!unwind || unwind->cleanup_top <= mark, 1)) return;
+    unwind->cleanup_top = mark;
+}
 _Noreturn void rain_trap(int64_t code);
 int rain_panic(int64_t code);
 uint64_t rain_map_next_seed(void);
+bool rain_buf_grow(Rain_ByteBuf *b, uint32_t add);
 RainRes_ByteBuf_Int rain_buf_new(int64_t cap);
 int rain_buf_free(Rain_ByteBuf b);
-int64_t rain_buf_len(const Rain_ByteBuf *b);
-int64_t rain_buf_cap(const Rain_ByteBuf *b);
-int rain_buf_clear(Rain_ByteBuf *b);
-RainRes_Int_Int rain_buf_byte_at(const Rain_ByteBuf *b, int64_t i);
-RainRes_Unit_Int rain_buf_push_byte(Rain_ByteBuf *b, int64_t v);
-RainRes_Unit_Int rain_buf_append_bytes(Rain_ByteBuf *b, const Rain_Bytes *s);
-RainRes_Unit_Int rain_buf_append_slice(Rain_ByteBuf *b, Rain_Slice s);
-RainRes_Unit_Int rain_buf_append_int(Rain_ByteBuf *b, int64_t n);
-RainRes_Slice_Int rain_buf_slice(const Rain_ByteBuf *b, int64_t s, int64_t n);
+static inline int64_t rain_buf_len(const Rain_ByteBuf *b) { return (int64_t)b->len; }
+static inline int64_t rain_buf_cap(const Rain_ByteBuf *b) { return (int64_t)b->cap; }
+static inline int rain_buf_clear(Rain_ByteBuf *b) { b->len = 0u; return 0; }
+static inline RainRes_Int_Int rain_buf_byte_at(const Rain_ByteBuf *b, int64_t i) {
+    if (i < 0 || (uint64_t)i >= (uint64_t)b->len)
+        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
+    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)b->data[i] };
+}
+static inline RainRes_Unit_Int rain_buf_push_byte(Rain_ByteBuf *b, int64_t v) {
+    if (__builtin_expect((uint64_t)v > 255ull, 0))
+        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
+    if (__builtin_expect(b->len >= b->cap, 0)) {
+        if (!rain_buf_grow(b, 1u)) return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
+    }
+    b->data[b->len++] = (uint8_t)v;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+static inline RainRes_Unit_Int rain_buf_append_raw(Rain_ByteBuf *b, const uint8_t *p, uint32_t n) {
+    if (__builtin_expect(b->cap - b->len < n, 0)) {
+        if (!rain_buf_grow(b, n)) return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
+    }
+    if (n > 0u) memcpy(b->data + b->len, p, n);
+    b->len += n;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+static inline RainRes_Unit_Int rain_buf_append_slice(Rain_ByteBuf *b, Rain_Slice s) {
+    return rain_buf_append_raw(b, s.ptr, s.len);
+}
+static inline RainRes_Slice_Int rain_buf_slice(const Rain_ByteBuf *b, int64_t s, int64_t n) {
+    if (s < 0 || n < 0 || (uint64_t)s + (uint64_t)n > (uint64_t)b->len)
+        return (RainRes_Slice_Int){ .is_ok = false, .err = 1 };
+    return (RainRes_Slice_Int){ .is_ok = true,
+        .ok = { .ptr = b->data + (uint32_t)s, .len = (uint32_t)n } };
+}
 RainRes_Unit_Int rain_buf_append_float(Rain_ByteBuf *b, double x);
 RainRes_Float64_Int rain_slice_parse_float(Rain_Slice s);
 extern int g_rain_argc;
@@ -297,16 +341,7 @@ int rain_env_mock_set(const Rain_Bytes *k, const Rain_Bytes *v);
 RainRes_Bytes_Int rain_env_get(const Rain_Bytes *k);
 int64_t rain_stdio_write(const Rain_Bytes *msg);
 int64_t rain_stdio_mock_len(void);
-RainRes_Int_Int rain_bytes_byte_at(const Rain_Bytes *b, int64_t i);
-bool rain_bytes_eq(const Rain_Bytes *a, const Rain_Bytes *b);
-RainRes_Unit_Int rain_bytes_append(Rain_Bytes *d, const Rain_Bytes *s);
-RainRes_Unit_Int rain_bytes_append_int(Rain_Bytes *d, int64_t n);
-RainRes_Bytes_Int rain_bytes_from_slice(Rain_Slice s);
-bool rain_slice_eq_bytes(Rain_Slice s, const Rain_Bytes *b);
 bool rain_slice_ct_eq(Rain_Slice a, Rain_Slice b);
-RainRes_Int_Int rain_slice_find_byte(Rain_Slice s, int64_t start, int64_t ch);
-RainRes_Int_Int rain_slice_parse_int(Rain_Slice s);
-bool rain_buf_grow(Rain_ByteBuf *b, uint32_t add);
 int64_t rain_args_count(void);
 RainRes_Bytes_Int rain_args_get(int64_t idx);
 RainRes_Int_Int rain_file_write_buf(const Rain_Bytes *path, const Rain_ByteBuf *b);
@@ -562,10 +597,11 @@ static inline uint32_t rain_bytes_raw_len(const Rain_Bytes *b) {
     return b->tag == RAIN_BYTES_HEAP_TAG ? b->u.heap.len : (uint32_t)b->tag;
 }
 static inline void rain_drop_Bytes(Rain_Bytes *b) {
-    if (b->tag == RAIN_BYTES_HEAP_TAG && b->u.heap.ptr != NULL) {
-        free(b->u.heap.ptr); rain_alloc_dec();
+    if (__builtin_expect(b->tag == RAIN_BYTES_HEAP_TAG, 0)) {
+        if (b->u.heap.ptr != NULL) { free(b->u.heap.ptr); rain_alloc_dec(); }
+        b->u.heap.ptr = NULL; b->u.heap.len = 0u; b->u.heap.cap = 0u;
     }
-    memset(b, 0, sizeof(*b));
+    b->tag = 0u;
 }
 static void rain_cu_drop_Bytes(void *p) { rain_drop_Bytes((Rain_Bytes *)p); }
 static inline bool rain_bytes_reserve(Rain_Bytes *b, uint32_t need) {
@@ -606,7 +642,8 @@ static inline bool rain_bytes_from_raw(const uint8_t *s, uint32_t n, Rain_Bytes 
     out->u.heap.len = n; return true;
 }
 static inline bool rain_clone_try_Bytes(const Rain_Bytes *s, Rain_Bytes *o) {
-    return rain_bytes_from_raw(rain_bytes_ptr(s), rain_bytes_raw_len(s), o);
+    if (__builtin_expect(s->tag != RAIN_BYTES_HEAP_TAG, 1)) { *o = *s; return true; }
+    return rain_bytes_from_raw(s->u.heap.ptr, s->u.heap.len, o);
 }
 static inline Rain_Bytes rain_bytes_lit(const char *s, uint32_t n) {
     Rain_Bytes b; memset(&b, 0, sizeof(b));
@@ -678,25 +715,160 @@ static inline RainRes_Bytes_Int rain_clone_Res_Bytes_Int(const RainRes_Bytes_Int
 }
 static void rain_cu_drop_Res_Bytes_Int(void *p) { rain_drop_Res_Bytes_Int((RainRes_Bytes_Int *)p); }
 
+enum { RAIN_DECIMAL_MAX = 20u };
+_Static_assert(sizeof("-9223372036854775808") - 1u == RAIN_DECIMAL_MAX, "signed decimal");
+static inline Rain_Slice rain_decimal(uint8_t digits[static RAIN_DECIMAL_MAX], int64_t n) {
+    static const char pairs[201] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    uint64_t magnitude = n < 0 ? 0ull - (uint64_t)n : (uint64_t)n;
+    uint32_t start = RAIN_DECIMAL_MAX;
+    while (magnitude >= 100ull) {
+        uint64_t q = magnitude / 100ull;
+        uint32_t r = (uint32_t)(magnitude - q * 100ull) * 2u;
+        magnitude = q;
+        start -= 2u;
+        digits[start] = (uint8_t)pairs[r];
+        digits[start + 1u] = (uint8_t)pairs[r + 1u];
+    }
+    if (magnitude >= 10ull) {
+        uint32_t r = (uint32_t)magnitude * 2u;
+        start -= 2u;
+        digits[start] = (uint8_t)pairs[r];
+        digits[start + 1u] = (uint8_t)pairs[r + 1u];
+    } else {
+        digits[--start] = (uint8_t)('0' + magnitude);
+    }
+    if (n < 0) digits[--start] = '-';
+    assert(start < RAIN_DECIMAL_MAX);
+    return (Rain_Slice){ .ptr = digits + start, .len = RAIN_DECIMAL_MAX - start };
+}
+static inline RainRes_Unit_Int rain_buf_append_bytes(Rain_ByteBuf *b, const Rain_Bytes *s) {
+    return rain_buf_append_raw(b, rain_bytes_ptr(s), rain_bytes_raw_len(s));
+}
+static inline RainRes_Unit_Int rain_buf_append_int(Rain_ByteBuf *b, int64_t n) {
+    uint8_t digits[RAIN_DECIMAL_MAX];
+    Rain_Slice text = rain_decimal(digits, n);
+    return rain_buf_append_raw(b, text.ptr, text.len);
+}
+static inline RainRes_Int_Int rain_bytes_byte_at(const Rain_Bytes *b, int64_t i) {
+    uint32_t bl = rain_bytes_raw_len(b);
+    if (i < 0 || (uint64_t)i >= (uint64_t)bl)
+        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
+    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)rain_bytes_ptr(b)[i] };
+}
+static inline bool rain_bytes_eq(const Rain_Bytes *a, const Rain_Bytes *b) {
+    uint32_t al = rain_bytes_raw_len(a); uint32_t bl = rain_bytes_raw_len(b);
+    return al == bl && (al == 0u || memcmp(rain_bytes_ptr(a), rain_bytes_ptr(b), al) == 0);
+}
+static inline RainRes_Unit_Int rain_bytes_append(Rain_Bytes *d, const Rain_Bytes *s) {
+    uint32_t dl = rain_bytes_raw_len(d); uint32_t sl = rain_bytes_raw_len(s);
+    if ((uint64_t)dl + (uint64_t)sl > 16777216ull || !rain_bytes_reserve(d, dl + sl))
+        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
+    uint8_t *dp = rain_bytes_mut_ptr(d);
+    if (sl > 0u) memcpy(dp + dl, rain_bytes_ptr(s), sl);
+    dp[dl + sl] = 0u;
+    if (d->tag == RAIN_BYTES_HEAP_TAG) d->u.heap.len = dl + sl;
+    else d->tag = (uint8_t)(dl + sl);
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+static inline RainRes_Unit_Int rain_bytes_append_int(Rain_Bytes *d, int64_t n) {
+    uint8_t digits[RAIN_DECIMAL_MAX];
+    Rain_Slice text = rain_decimal(digits, n);
+    uint32_t length = rain_bytes_raw_len(d);
+    if (!rain_bytes_reserve(d, length + text.len))
+        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
+    uint8_t *dest = rain_bytes_mut_ptr(d);
+    memcpy(dest + length, text.ptr, text.len);
+    length += text.len;
+    dest[length] = 0u;
+    if (d->tag == RAIN_BYTES_HEAP_TAG) d->u.heap.len = length;
+    else d->tag = (uint8_t)length;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+static inline RainRes_Bytes_Int rain_bytes_from_slice(Rain_Slice s) {
+    Rain_Bytes b;
+    if (!rain_bytes_from_raw(s.ptr, s.len, &b))
+        return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 };
+    return (RainRes_Bytes_Int){ .is_ok = true, .ok = b };
+}
+static inline bool rain_slice_eq_bytes(Rain_Slice s, const Rain_Bytes *b) {
+    uint32_t bl = rain_bytes_raw_len(b);
+    return s.len == bl && (s.len == 0u || memcmp(s.ptr, rain_bytes_ptr(b), s.len) == 0);
+}
+static inline RainRes_Int_Int rain_slice_find_byte(Rain_Slice s, int64_t start, int64_t ch) {
+    if (start < 0 || (uint64_t)start >= (uint64_t)s.len || ch < 0 || ch > 255)
+        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
+    const void *hit = memchr(s.ptr + (uint32_t)start, (int)ch, (size_t)(s.len - (uint32_t)start));
+    if (!hit) return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
+    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)((const uint8_t *)hit - s.ptr) };
+}
+static inline RainRes_Int_Int rain_slice_parse_int(Rain_Slice s) {
+    if (s.len == 0u) return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
+    uint32_t i = 0u; bool neg = false;
+    if (s.ptr[0] == '-') { neg = true; i = 1u; }
+    if (i >= s.len) return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
+    int64_t acc = 0;
+    for (; i < s.len; i++) {
+        uint8_t c = s.ptr[i];
+        if (c < '0' || c > '9') return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
+        int64_t d = (int64_t)(c - '0');
+        if (__builtin_mul_overflow(acc, 10, &acc) ||
+            __builtin_add_overflow(acc, neg ? -d : d, &acc))
+            return (RainRes_Int_Int){ .is_ok = false, .err = 2 };
+    }
+    return (RainRes_Int_Int){ .is_ok = true, .ok = acc };
+}
 static inline uint64_t rain_mix_u64(uint64_t z) {
     z += 0x9e3779b97f4a7c15ull;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
     return z ^ (z >> 31);
 }
-static inline int64_t rain_hash_raw_bytes(const uint8_t *p, uint32_t n) {
-    uint64_t h = 14695981039346656037ull;
-    for (uint32_t i = 0u; i < n; i++) {
-        h ^= (uint64_t)p[i]; h *= 1099511628211ull;
-    }
-    return (int64_t)rain_mix_u64(h ^ (uint64_t)n);
+static inline uint64_t rain_wymix(uint64_t a, uint64_t b) {
+#ifdef __SIZEOF_INT128__
+    __uint128_t p = (__uint128_t)a * (__uint128_t)b;
+    return (uint64_t)p ^ (uint64_t)(p >> 64);
+#else
+    return rain_mix_u64(a ^ b);
+#endif
+}
+static inline uint64_t rain_load_u64(const uint8_t *p) {
+    uint64_t v = 0ull; memcpy(&v, p, 8u); return v;
+}
+static inline uint32_t rain_load_u32(const uint8_t *p) {
+    uint32_t v = 0u; memcpy(&v, p, 4u); return v;
 }
 static inline uint64_t rain_hash_bytes_keyed(const uint8_t *p, uint32_t n, uint64_t seed) {
-    uint64_t h = 14695981039346656037ull ^ seed;
-    for (uint32_t i = 0u; i < n; i++) {
-        h ^= (uint64_t)p[i]; h *= 1099511628211ull;
+    const uint64_t k0 = 0xa0761d6478bd642full;
+    const uint64_t k1 = 0xe7037ed1a0b428dbull;
+    const uint64_t k2 = 0x8ebc6af09c88c6e3ull;
+    uint64_t s = seed ^ rain_wymix(seed ^ k0, k1);
+    uint64_t a = 0ull, b = 0ull;
+    if (n <= 16u) {
+        if (n >= 4u) {
+            uint32_t m = (n >> 3u) << 2u;
+            a = ((uint64_t)rain_load_u32(p) << 32u) | (uint64_t)rain_load_u32(p + m);
+            b = ((uint64_t)rain_load_u32(p + n - 4u) << 32u) |
+                (uint64_t)rain_load_u32(p + n - 4u - m);
+        } else if (n > 0u) {
+            a = ((uint64_t)p[0] << 16u) | ((uint64_t)p[n >> 1u] << 8u) | (uint64_t)p[n - 1u];
+        }
+    } else {
+        uint32_t rem = n;
+        const uint8_t *q = p;
+        while (rem > 16u) {
+            s = rain_wymix(rain_load_u64(q) ^ k1, rain_load_u64(q + 8u) ^ s);
+            q += 16u; rem -= 16u;
+        }
+        a = rain_load_u64(p + n - 16u);
+        b = rain_load_u64(p + n - 8u);
     }
-    return rain_mix_u64(h ^ ((uint64_t)n * 0x9e3779b97f4a7c15ull) ^ seed);
+    return rain_wymix(k1 ^ (uint64_t)n, rain_wymix(a ^ k1, b ^ s) ^ k2);
+}
+static inline int64_t rain_hash_raw_bytes(const uint8_t *p, uint32_t n) {
+    return (int64_t)rain_hash_bytes_keyed(p, n, 0x5241494e563039ull);
 }
 static inline int64_t rain_cmp_raw_bytes(const uint8_t *a, uint32_t an, const uint8_t *b,
     uint32_t bn) {

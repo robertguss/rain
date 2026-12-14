@@ -35,21 +35,6 @@ enum {
     RAIN_FD_TO_PAGES = 256u
 };
 _Static_assert(RAIN_FD_TO_PAGE * RAIN_FD_TO_PAGES == RAIN_FD_CAP_MAX, "fd timeout ceiling");
-enum { RAIN_DECIMAL_MAX = 20u };
-_Static_assert(sizeof("-9223372036854775808") - 1u == RAIN_DECIMAL_MAX, "signed decimal");
-static inline Rain_Slice rain_decimal(uint8_t digits[static RAIN_DECIMAL_MAX], int64_t n) {
-    uint64_t magnitude = n < 0 ? 0ull - (uint64_t)n : (uint64_t)n;
-    uint32_t start = RAIN_DECIMAL_MAX;
-    do {
-        assert(start > 1u);
-        digits[--start] = (uint8_t)('0' + magnitude % 10u);
-        magnitude /= 10u;
-    } while (magnitude != 0u && start > 1u);
-    assert(magnitude == 0u);
-    if (n < 0) digits[--start] = '-';
-    assert(start < RAIN_DECIMAL_MAX);
-    return (Rain_Slice){ .ptr = digits + start, .len = RAIN_DECIMAL_MAX - start };
-}
 static inline int64_t rain_time_add(int64_t t, int64_t advance) {
     assert(t >= 0);
     assert(advance >= 0);
