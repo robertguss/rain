@@ -108,7 +108,9 @@ def check_editor(cli, env, workspace):
     assert [x["location"]["uri"] for x in ws] == [dormant.as_uri()], ws
     assert [x["label"] for x in got[6]["result"]] == ["chooser"], got[6]
     assert {"parse_request", "request"} <= {x["label"] for x in got[7]["result"]}
-    assert got[8]["result"] == got[9]["result"] == got[10]["result"] == []
+    assert got[8]["result"] == got[10]["result"] == []
+    labels9 = {x["label"] for x in got[9]["result"]}
+    assert "Http" in labels9 and "parse_request" not in labels9, got[9]
 
 
 def check_package(cli, env, workspace):

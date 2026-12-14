@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and verify Rain docs site
         run: |
-          python3 -B tools/rain_docs.py --out /tmp/rain-pages-site --check
+          python3 -B site/build.py --out /tmp/rain-pages-site --check
           python3 -B tests/test_docs_site.py
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

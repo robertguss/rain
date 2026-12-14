@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import pathlib
@@ -10,6 +11,11 @@ sys.dont_write_bytecode = True
 REPO = pathlib.Path(__file__).resolve().parent.parent
 RAIN = REPO / "tools" / "rain.py"
 RUNTIME = REPO / "runtime"
+sys.path.insert(0, str(REPO / "tools"))
+import rain as rain_cli
+import rain_diff
+import rain_lsp
+import rain_mcp
 
 
 def run_cmd(cmd: list[str], env: dict[str, str], timeout: int = 120) -> subprocess.CompletedProcess:
@@ -187,6 +193,191 @@ def check_proc_fork_fallback_and_vma_layout(tmp: pathlib.Path, env: dict[str, st
     assert "u->fd >= 4096" not in sys_src and "s->fd >= 16384" not in sys_src
 
 
+def lsp_roundtrip(env: dict[str, str], messages: list[dict]) -> list[dict]:
+    stream = io.BytesIO()
+    for msg in messages:
+        data = json.dumps({"jsonrpc": "2.0", **msg}).encode("utf-8")
+        stream.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
+    res = subprocess.run(
+        [sys.executable, "-B", str(RAIN), "lsp"],
+        cwd=REPO,
+        input=stream.getvalue(),
+        env=env,
+        capture_output=True,
+        timeout=90,
+    )
+    assert res.returncode == 0, res.stderr
+    parts = io.BytesIO(res.stdout)
+    out = []
+    while hdr := parts.readline():
+        length = int(hdr.decode("ascii").split(":", 1)[1])
+        assert parts.readline() == b"\r\n"
+        out.append(json.loads(parts.read(length)))
+    return out
+
+
+def check_lsp_cache_coalesce_and_completions(tmp: pathlib.Path, env: dict[str, str]) -> None:
+    ws = tmp / "lsp_ws"
+    ws.mkdir()
+    helper = ws / "helper.rain"
+    helper.write_text("module Helper\npub fn answer() -> Int { return 42 }\n", encoding="utf-8")
+    app = ws / "app.rain"
+    base = (
+        "module App\n"
+        "import std.Http\n"
+        "import Helper\n"
+        "fn local_helper(x: Int) -> Int { return x +% 1 }\n"
+        "fn main() -> Int { return local_helper(Helper.answer()) }\n"
+    )
+    app.write_text(base, encoding="utf-8")
+
+    old_cache_env = os.environ.get("RAIN_CACHE_DIR")
+    os.environ["RAIN_CACHE_DIR"] = env["RAIN_CACHE_DIR"]
+    try:
+        rainc = rain_cli.ensure_rainc(rain_cli.cache_root(), sanitize=False)
+        dep_cache: dict = {}
+        cold_stats: dict = {}
+        info1 = rain_lsp.inspect_project(
+            rain_cli, rainc, app, {app: base}, dep_cache=dep_cache, stats=cold_stats
+        )
+        assert info1["ok"], info1
+        assert cold_stats["rainc_calls"] >= 3, cold_stats
+
+        warm_stats: dict = {}
+        edited = base.replace("x +% 1", "x +% 2")
+        info2 = rain_lsp.inspect_project(
+            rain_cli, rainc, app, {app: edited}, dep_cache=dep_cache, stats=warm_stats
+        )
+        assert info2["ok"], info2
+        assert warm_stats["rainc_calls"] == 1, warm_stats
+
+        inv_stats: dict = {}
+        new_helper = "module Helper\npub fn answer() -> Int { return 99 }\npub fn extra() -> Int { return 1 }\n"
+        info3 = rain_lsp.inspect_project(
+            rain_cli, rainc, app, {app: edited, helper: new_helper},
+            dep_cache=dep_cache, stats=inv_stats,
+        )
+        assert info3["ok"], info3
+        assert inv_stats["rainc_calls"] == 3, inv_stats
+        assert any(s["name"] == "extra" for s in info3["imported_symbols"]), info3
+    finally:
+        if old_cache_env is None:
+            os.environ.pop("RAIN_CACHE_DIR", None)
+        else:
+            os.environ["RAIN_CACHE_DIR"] = old_cache_env
+
+    uri = app.as_uri()
+    msgs = [
+        {"method": "initialize", "id": 1, "params": {"rootUri": ws.as_uri()}},
+        {"method": "textDocument/didOpen", "params": {
+            "textDocument": {"uri": uri, "languageId": "rain", "version": 1, "text": base}
+        }},
+    ]
+    for idx in range(2, 22):
+        msgs.append({
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": uri, "version": idx},
+                "contentChanges": [{"text": base.replace("x +% 1", f"x +% {idx}")}],
+            },
+        })
+    probe_src = base + "fn probe() -> Int { let a = lo\n    ret\n    let b = Http\n    // ret\n    return 0\n}\n"
+    msgs += [
+        {"method": "textDocument/didChange", "params": {
+            "textDocument": {"uri": uri, "version": 22},
+            "contentChanges": [{"text": probe_src}],
+        }},
+        {"method": "textDocument/completion", "id": 2, "params": {
+            "textDocument": {"uri": uri}, "position": {"line": 5, "character": len("fn probe() -> Int { let a = lo")}
+        }},
+        {"method": "textDocument/completion", "id": 3, "params": {
+            "textDocument": {"uri": uri}, "position": {"line": 6, "character": len("    ret")}
+        }},
+        {"method": "textDocument/completion", "id": 4, "params": {
+            "textDocument": {"uri": uri}, "position": {"line": 7, "character": len("    let b = Http")}
+        }},
+        {"method": "textDocument/completion", "id": 5, "params": {
+            "textDocument": {"uri": uri}, "position": {"line": 8, "character": len("    // ret")}
+        }},
+        {"method": "shutdown", "id": 9},
+        {"method": "exit"},
+    ]
+    got = lsp_roundtrip(env, msgs)
+    pub_diags = [m for m in got if m.get("method") == "textDocument/publishDiagnostics"]
+    assert len(pub_diags) <= 3, f"expected burst didChange coalescing, got {len(pub_diags)} publishes"
+    replies = {m["id"]: m["result"] for m in got if "id" in m}
+    assert "local_helper" in {x["label"] for x in replies[2]}, replies[2]
+    assert {"return", "retry"} <= {x["label"] for x in replies[3]}, replies[3]
+    assert {"Http", "HttpError"} <= {x["label"] for x in replies[4]}, replies[4]
+    assert replies[5] == [], replies[5]
+
+
+def check_compiler_backed_diff_and_mcp(tmp: pathlib.Path, env: dict[str, str]) -> None:
+    assert not (REPO / "tools" / "rain_docs.py").exists()
+    assert (REPO / "site" / "build.py").is_file()
+
+    d_mock = tmp / "diff_mock.rain"
+    d_mock2 = tmp / "diff_mock2.rain"
+    d_os = tmp / "diff_os.rain"
+    d_mock.write_text(
+        "module Cap\nfn run() -> Int {\n    handle Files with MockFiles {\n        return 0\n    }\n}\n",
+        encoding="utf-8",
+    )
+    d_mock2.write_text(
+        "module Cap\nfn run() -> Int {\n    handle Clock with MockClock {\n        return 0\n    }\n}\n",
+        encoding="utf-8",
+    )
+    d_os.write_text(
+        "module Cap\nfn run() -> Int {\n    handle Files with OsFiles {\n        return 0\n    }\n}\n",
+        encoding="utf-8",
+    )
+    r_mock = rain_diff.compute_semantic_diff(d_mock, d_mock2)
+    assert not r_mock["capability_escalation"] and r_mock["handler_deltas"], r_mock
+    r_esc = rain_diff.compute_semantic_diff(d_mock, d_os)
+    assert r_esc["capability_escalation"], r_esc
+    assert r_esc["handler_deltas"] == [
+        {"owner": "run", "added_handlers": ["Files:OsFiles"], "removed_handlers": ["Files:MockFiles"]}
+    ], r_esc
+
+    bad_calls = [
+        ("rain_sim", {"path": str(d_mock), "seeds": 0}),
+        ("rain_sim", {"path": str(d_mock), "rate": 101}),
+        ("rain_sim", {"path": str(d_mock), "jobs": 99}),
+        ("rain_sim", {"path": str(d_mock), "faults": "bogus"}),
+        ("rain_sim", {"path": str(d_mock), "mode": "nope"}),
+        ("rain_check", {"path": str(tmp / "missing.rain")}),
+        ("rain_check", {"path": str(d_mock), "extra": True}),
+        ("rain_check", ["not-a-dict"]),
+    ]
+    for tname, targs in bad_calls:
+        out = rain_mcp.call_tool(tname, targs)
+        assert out["isError"], (tname, targs, out)
+        payload = json.loads(out["content"][0]["text"])
+        assert payload["ok"] is False and payload["error"], payload
+
+    timeout_env = dict(env, RAIN_MCP_TIMEOUT="0.05")
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "rain_sim",
+            "arguments": {"path": "examples/sim_kv_cluster.rain", "seeds": 100},
+        }},
+    ]
+    mcp_res = subprocess.run(
+        [sys.executable, "-B", str(RAIN), "mcp"],
+        cwd=REPO,
+        input="\n".join(json.dumps(r) for r in reqs) + "\n",
+        env=timeout_env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert mcp_res.returncode == 0, mcp_res.stderr
+    resps = [json.loads(ln) for ln in mcp_res.stdout.splitlines() if ln.strip()]
+    assert len(resps) == 2 and resps[1]["result"]["isError"], resps
+    assert "timed out" in resps[1]["result"]["content"][0]["text"], resps[1]
+
+
 def main() -> int:
     env = os.environ.copy()
     with tempfile.TemporaryDirectory(prefix="rain-phase3-rt-") as td:
@@ -196,10 +387,13 @@ def main() -> int:
         check_evented_and_rejected_iouring(tmp, env)
         check_release_zero_alloc_atomics(tmp, env)
         check_proc_fork_fallback_and_vma_layout(tmp, env)
+        check_lsp_cache_coalesce_and_completions(tmp, env)
+        check_compiler_backed_diff_and_mcp(tmp, env)
     print(
-        "PASS [Phase 3A runtime] Evented handler + IoUring rejected, "
+        "PASS [Phase 3A/3B runtime & tooling] Evented handler + IoUring rejected, "
         "0 alloc atomics in --release, Linux proc_run fork/close_range fallback, "
-        "unified 1M FD ceiling & 2-VMA bottom-guard fiber stacks"
+        "1M FD ceiling & 2-VMA stacks, LSP .raini cache + coalescing + unqualified completion, "
+        "compiler-backed rain diff handler_deltas, hardened rain mcp + site/build.py"
     )
     return 0
 

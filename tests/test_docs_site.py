@@ -13,7 +13,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 def main() -> int:
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="rain-docs-test-"))
     try:
-        cmd = [sys.executable, "-B", str(REPO_ROOT / "tools" / "rain_docs.py"),
+        cmd = [sys.executable, "-B", str(REPO_ROOT / "site" / "build.py"),
                "--out", str(tmp), "--check"]
         res = subprocess.run(cmd, cwd=REPO_ROOT, text=True, capture_output=True)
         if res.returncode != 0:
@@ -56,7 +56,7 @@ def main() -> int:
         assert f"{len(locks['theorems'])} locked Lean theorems" in home_html
         assert f"{len(locks['definitions'])} locked defs" in home_html
 
-        bad_cmd = [sys.executable, "-B", str(REPO_ROOT / "tools" / "rain_docs.py"),
+        bad_cmd = [sys.executable, "-B", str(REPO_ROOT / "site" / "build.py"),
                    "--out", str(REPO_ROOT / "bad_out")]
         bad_res = subprocess.run(bad_cmd, cwd=REPO_ROOT, text=True, capture_output=True)
         assert bad_res.returncode != 0, "expected rain_docs to reject in-repo --out"

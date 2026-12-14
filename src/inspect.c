@@ -53,7 +53,9 @@ static uint32_t declaration(const RefWalker *rw, TokKind kw, const char *name, u
 typedef struct {
     const StructDef *sd;
     const EnumDef *ed;
+    const TraitDef *td;
     const FnDef *fn;
+    const ConstDef *cd;
 } SymMeta;
 
 static void print_type_ref_chars(const TypeRef *ty, uint32_t depth) {
@@ -83,6 +85,93 @@ static void print_type_ref_chars(const TypeRef *ty, uint32_t depth) {
         }
         putchar(')');
     }
+}
+
+static void print_fn_sig_chars(const FnDef *fn) {
+    assert(fn != NULL);
+    fputs("fn ", stdout);
+    json_print_chars(fn->name, strlen(fn->name));
+    putchar('(');
+    for (uint32_t k = 0u; k < fn->param_count; k++) {
+        if (k > 0u) { fputs(", ", stdout); }
+        if (fn->params[k].mode == MODE_READ) { fputs("read ", stdout); }
+        else if (fn->params[k].mode == MODE_INOUT) { fputs("inout ", stdout); }
+        else if (fn->params[k].mode == MODE_TAKE) { fputs("take ", stdout); }
+        print_type_ref_chars(fn->params[k].type_ref, 0u);
+    }
+    fputs(") -> ", stdout);
+    if (fn->ret_type != NULL) { print_type_ref_chars(fn->ret_type, 0u); }
+    else { fputs("Unit", stdout); }
+    if (fn->effects != 0u) {
+        fputs(" with ", stdout);
+        bool first = true;
+        for (const RainEffect *e = RAIN_EFFECTS; e->name != NULL; e++) {
+            if ((fn->effects & e->bit) != 0u) {
+                if (!first) { fputs(", ", stdout); }
+                json_print_chars(e->name, strlen(e->name));
+                first = false;
+            }
+        }
+    }
+}
+
+static void print_const_expr_chars(const Expr *e, uint32_t d) {
+    if (e == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
+    if (e->kind == EX_INT) {
+        printf("%lld", (long long)e->u.int_value);
+    } else if (e->kind == EX_FLOAT) {
+        printf("%.17g", e->u.float_value);
+    } else if (e->kind == EX_BOOL) {
+        fputs(e->u.bool_value ? "true" : "false", stdout);
+    } else if (e->kind == EX_STR) {
+        fputs("\\\"", stdout);
+        json_print_chars(e->u.str_lit.bytes, e->u.str_lit.length);
+        fputs("\\\"", stdout);
+    } else if (e->kind == EX_VAR) {
+        json_print_chars(e->u.var_name, strlen(e->u.var_name));
+    } else if (e->kind == EX_UNARY) {
+        putchar(e->u.unary.op == TK_MINUS ? '-' : (e->u.unary.op == TK_NOT ? '!' : '~'));
+        print_const_expr_chars(e->u.unary.operand, d + 1u);
+    } else if (e->kind == EX_BINARY) {
+        putchar('(');
+        print_const_expr_chars(e->u.binary.lhs, d + 1u);
+        printf(" %d ", (int)e->u.binary.op);
+        print_const_expr_chars(e->u.binary.rhs, d + 1u);
+        putchar(')');
+    }
+}
+
+static void print_const_value_json(const ConstDef *cd) {
+    assert(cd != NULL);
+    fputs(",\"value\":\"", stdout);
+    if (cd->has_const_val && cd->type_ref != NULL) {
+        if (strcmp(cd->type_ref->name, "Bool") == 0) {
+            fputs(cd->bool_val ? "true" : "false", stdout);
+        } else if (strcmp(cd->type_ref->name, "Float64") == 0 ||
+                   strcmp(cd->type_ref->name, "f64") == 0) {
+            printf("%.17g", cd->float_val);
+        } else {
+            printf("%lld", (long long)cd->int_val);
+        }
+    } else if (cd->init != NULL) {
+        print_const_expr_chars(cd->init, 0u);
+    }
+    putchar('"');
+}
+
+static void print_methods_json(const FnDef *methods, uint32_t count) {
+    fputs(",\"methods\":[", stdout);
+    for (uint32_t i = 0u; i < count; i++) {
+        if (i > 0u) { putchar(','); }
+        fputs("{\"name\":", stdout);
+        json_print_string(methods[i].name);
+        fputs(",\"signature\":\"", stdout);
+        print_fn_sig_chars(&methods[i]);
+        fputs("\",\"effects\":", stdout);
+        print_effects_array(methods[i].effects);
+        putchar('}');
+    }
+    putchar(']');
 }
 
 static void print_struct_fields_json(const StructDef *sd) {
@@ -156,8 +245,11 @@ static void print_symbol(RefWalker *rw, TokKind kw, const char *kind, const char
     json_print_chars(rw->tokens[start].start, (size_t)(end - rw->tokens[start].start));
     fputs("\",\"effects\":", stdout);
     print_effects_array(fn != NULL ? fn->effects : 0u);
+    if (fn != NULL) { printf(",\"extern\":%s", fn->is_extern ? "true" : "false"); }
     if (meta.sd != NULL) { print_struct_fields_json(meta.sd); }
     else if (meta.ed != NULL) { print_enum_variants_json(meta.ed); }
+    else if (meta.td != NULL) { print_methods_json(meta.td->methods, meta.td->method_count); }
+    else if (meta.cd != NULL) { print_const_value_json(meta.cd); }
     putchar('}');
 }
 
@@ -197,36 +289,38 @@ static void print_selected_symbol(RefWalker *rw, bool imported, TokKind kw, cons
     }
 }
 
-static void print_symbols(RefWalker *rw, bool imported) {
+static void print_symbols(RefWalker *rw, const Program *checked, bool imported) {
     const Program *p = rw->prog;
     for (uint32_t i = 0u; i < p->struct_count; i++) {
         const StructDef *s = &p->structs[i];
-        SymMeta m = {s, NULL, NULL};
+        SymMeta m = {s, NULL, NULL, NULL, NULL};
         print_selected_symbol(rw, imported, TK_STRUCT, "struct", s->name, s->origin_module,
                               s->line, s->is_pub, m);
     }
     for (uint32_t i = 0u; i < p->enum_count; i++) {
         const EnumDef *e = &p->enums[i];
-        SymMeta m = {NULL, e, NULL};
+        SymMeta m = {NULL, e, NULL, NULL, NULL};
         print_selected_symbol(rw, imported, TK_ENUM, "enum", e->name, e->origin_module,
                               e->line, e->is_pub, m);
     }
     for (uint32_t i = 0u; i < p->trait_count; i++) {
         const TraitDef *t = &p->traits[i];
-        SymMeta m = {NULL, NULL, NULL};
+        SymMeta m = {NULL, NULL, t, NULL, NULL};
         print_selected_symbol(rw, imported, TK_TRAIT, "trait", t->name, t->origin_module,
                               t->line, t->is_pub, m);
     }
     for (uint32_t i = 0u; i < p->const_count; i++) {
         const ConstDef *c = &p->consts[i];
-        SymMeta m = {NULL, NULL, NULL};
+        const ConstDef *ev = (checked != NULL && i < checked->const_count)
+            ? &checked->consts[i] : c;
+        SymMeta m = {NULL, NULL, NULL, NULL, ev};
         print_selected_symbol(rw, imported, TK_CONST, "const", c->name, c->origin_module,
                               c->line, c->is_pub, m);
     }
     for (uint32_t i = 0u; i < p->fn_count; i++) {
         const FnDef *f = &p->fns[i];
         bool exported = f->is_pub && !f->is_extern && strcmp(f->name, "main") != 0;
-        SymMeta m = {NULL, NULL, f};
+        SymMeta m = {NULL, NULL, NULL, f, NULL};
         print_selected_symbol(rw, imported, TK_FN, "function", f->name, f->origin_module,
                               f->line, exported, m);
     }
@@ -481,6 +575,209 @@ static void walk_program_refs(RefWalker *rw, const Program *prog, const Program 
     }
 }
 
+static bool impl_is_exported(const Program *p, const char *trait_name, const char *target_name) {
+    for (uint32_t i = 0u; i < p->trait_count; i++) {
+        if (strcmp(p->traits[i].name, trait_name) == 0 && !p->traits[i].is_pub) { return false; }
+    }
+    for (uint32_t i = 0u; i < p->struct_count; i++) {
+        if (strcmp(p->structs[i].name, target_name) == 0) { return p->structs[i].is_pub; }
+    }
+    for (uint32_t i = 0u; i < p->enum_count; i++) {
+        if (strcmp(p->enums[i].name, target_name) == 0) { return p->enums[i].is_pub; }
+    }
+    return true;
+}
+
+static bool has_impl_pair(const Program *p, const char *trait_name, const char *target_name) {
+    for (uint32_t i = 0u; i < p->impl_count; i++) {
+        const ImplDef *im = &p->impls[i];
+        if (strcmp(p->module_name, im->origin_module) == 0 &&
+            im->target_type != NULL &&
+            strcmp(im->trait_name, trait_name) == 0 &&
+            strcmp(im->target_type->name, target_name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void print_unexpanded_derives(const Program *p, bool *first) {
+    for (uint32_t i = 0u; i < p->struct_count; i++) {
+        const StructDef *s = &p->structs[i];
+        if (strcmp(p->module_name, s->origin_module) != 0) { continue; }
+        for (uint32_t d = 0u; d < s->derive_count; d++) {
+            if (has_impl_pair(p, s->derives[d], s->name)) { continue; }
+            if (!*first) { putchar(','); }
+            *first = false;
+            fputs("{\"trait\":", stdout);
+            json_print_string(s->derives[d]);
+            fputs(",\"target\":", stdout);
+            json_print_string(s->name);
+            printf(",\"exported\":%s,\"derived\":true,\"methods\":[]}",
+                   s->is_pub ? "true" : "false");
+        }
+    }
+    for (uint32_t i = 0u; i < p->enum_count; i++) {
+        const EnumDef *e = &p->enums[i];
+        if (strcmp(p->module_name, e->origin_module) != 0) { continue; }
+        for (uint32_t d = 0u; d < e->derive_count; d++) {
+            if (has_impl_pair(p, e->derives[d], e->name)) { continue; }
+            if (!*first) { putchar(','); }
+            *first = false;
+            fputs("{\"trait\":", stdout);
+            json_print_string(e->derives[d]);
+            fputs(",\"target\":", stdout);
+            json_print_string(e->name);
+            printf(",\"exported\":%s,\"derived\":true,\"methods\":[]}",
+                   e->is_pub ? "true" : "false");
+        }
+    }
+}
+
+static void print_impls_json(const Program *p) {
+    bool first = true;
+    for (uint32_t i = 0u; i < p->impl_count; i++) {
+        const ImplDef *im = &p->impls[i];
+        if (strcmp(p->module_name, im->origin_module) != 0) { continue; }
+        const char *tname = im->target_type != NULL ? im->target_type->name : "";
+        bool pub_im = impl_is_exported(p, im->trait_name, tname);
+        if (!first) { putchar(','); }
+        first = false;
+        fputs("{\"trait\":", stdout);
+        json_print_string(im->trait_name);
+        fputs(",\"target\":\"", stdout);
+        if (im->target_type != NULL) { print_type_ref_chars(im->target_type, 0u); }
+        printf("\",\"exported\":%s,\"derived\":%s",
+               pub_im ? "true" : "false",
+               (im->method_count > 0u && im->methods[0].is_derived) ? "true" : "false");
+        print_methods_json(im->methods, im->method_count);
+        putchar('}');
+    }
+    print_unexpanded_derives(p, &first);
+}
+
+static void walk_stmts_handlers(Stmt **stmts, uint32_t cnt, const char *owner,
+                                bool *first, uint32_t d);
+
+static void walk_expr_handlers(const Expr *e, const char *owner, bool *first, uint32_t d) {
+    if (e == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
+    if (e->kind == EX_ISOLATE) {
+        walk_stmts_handlers(e->u.isolate_ex.body, e->u.isolate_ex.body_count,
+                            owner, first, d + 1u);
+    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
+        walk_stmts_handlers(e->u.closure->body, e->u.closure->body_count,
+                            owner, first, d + 1u);
+    } else if (e->kind == EX_WHEN) {
+        for (uint32_t i = 0u; i < e->u.when_ex.arm_count; i++) {
+            walk_stmts_handlers(e->u.when_ex.arms[i].body,
+                                e->u.when_ex.arms[i].body_count, owner, first, d + 1u);
+        }
+    } else if (e->kind == EX_CALL) {
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            walk_expr_handlers(e->u.call.args[i].expr, owner, first, d + 1u);
+        }
+    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
+        walk_expr_handlers(e->u.wrap.inner, owner, first, d + 1u);
+    }
+}
+
+static void walk_stmt_handlers_extra(const Stmt *st, const char *owner,
+                                     bool *first, uint32_t d) {
+    if (st->kind == ST_HANDLE) {
+        if (!*first) { putchar(','); }
+        *first = false;
+        fputs("{\"owner\":", stdout);
+        json_print_string(owner);
+        fputs(",\"effect\":", stdout);
+        json_print_string(st->u.handle_st.effect);
+        fputs(",\"handler\":", stdout);
+        json_print_string(st->u.handle_st.handler);
+        printf(",\"line\":%u}", st->line);
+        walk_stmts_handlers(st->u.handle_st.body, st->u.handle_st.body_count,
+                            owner, first, d + 1u);
+    } else if (st->kind == ST_MATCH) {
+        for (uint32_t i = 0u; i < st->u.match_st.arm_count; i++) {
+            walk_stmts_handlers(st->u.match_st.arms[i].body,
+                                st->u.match_st.arms[i].body_count, owner, first, d + 1u);
+        }
+    } else if (st->kind == ST_WITH) {
+        walk_expr_handlers(st->u.with_st.init, owner, first, d + 1u);
+        walk_stmts_handlers(st->u.with_st.body, st->u.with_st.body_count, owner, first, d + 1u);
+    } else if (st->kind == ST_WITH_COWN) {
+        walk_expr_handlers(st->u.with_cown_st.init, owner, first, d + 1u);
+        walk_stmts_handlers(st->u.with_cown_st.body, st->u.with_cown_st.body_count,
+                            owner, first, d + 1u);
+    } else if (st->kind == ST_WHEN) {
+        for (uint32_t i = 0u; i < st->u.when_st.arm_count; i++) {
+            walk_stmts_handlers(st->u.when_st.arms[i].body,
+                                st->u.when_st.arms[i].body_count, owner, first, d + 1u);
+        }
+    } else if (st->kind == ST_SCOPE) {
+        walk_stmts_handlers(st->u.scope_st.body, st->u.scope_st.body_count, owner, first, d + 1u);
+    } else if (st->kind == ST_SPAWN) {
+        walk_stmts_handlers(st->u.spawn_st->body, st->u.spawn_st->body_count,
+                            owner, first, d + 1u);
+    } else if (st->kind == ST_FOR_RANGE) {
+        walk_stmts_handlers(st->u.for_range_st.body, st->u.for_range_st.body_count,
+                            owner, first, d + 1u);
+    } else if (st->kind == ST_FOR_EACH) {
+        walk_stmts_handlers(st->u.for_each_st.body, st->u.for_each_st.body_count,
+                            owner, first, d + 1u);
+    }
+}
+
+static void walk_stmts_handlers(Stmt **stmts, uint32_t cnt, const char *owner,
+                                bool *first, uint32_t d) {
+    if (stmts == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
+    for (uint32_t i = 0u; i < cnt; i++) {
+        const Stmt *st = stmts[i];
+        if (st == NULL) { continue; }
+        if (st->kind == ST_LET) {
+            walk_expr_handlers(st->u.let_st.init, owner, first, d + 1u);
+        } else if (st->kind == ST_ASSIGN) {
+            walk_expr_handlers(st->u.assign_st.value, owner, first, d + 1u);
+        } else if (st->kind == ST_DISCARD) {
+            walk_expr_handlers(st->u.discard_st.value, owner, first, d + 1u);
+        } else if (st->kind == ST_RETURN) {
+            walk_expr_handlers(st->u.ret_st.value, owner, first, d + 1u);
+        } else if (st->kind == ST_CALL) {
+            walk_expr_handlers(st->u.call_st.call_expr, owner, first, d + 1u);
+        } else if (st->kind == ST_IF) {
+            walk_stmts_handlers(st->u.if_st.then_stmts, st->u.if_st.then_count,
+                                owner, first, d + 1u);
+            walk_stmts_handlers(st->u.if_st.else_stmts, st->u.if_st.else_count,
+                                owner, first, d + 1u);
+        } else if (st->kind == ST_WHILE) {
+            walk_stmts_handlers(st->u.while_st.body, st->u.while_st.body_count,
+                                owner, first, d + 1u);
+        } else {
+            walk_stmt_handlers_extra(st, owner, first, d);
+        }
+    }
+}
+
+static void print_handlers_json(const Program *p) {
+    bool first = true;
+    for (uint32_t i = 0u; i < p->fn_count; i++) {
+        const FnDef *fn = &p->fns[i];
+        if (!fn->is_extern && strcmp(p->module_name, fn->origin_module) == 0) {
+            walk_stmts_handlers(fn->body, fn->body_count, fn->name, &first, 0u);
+        }
+    }
+    for (uint32_t i = 0u; i < p->impl_count; i++) {
+        const ImplDef *im = &p->impls[i];
+        if (strcmp(p->module_name, im->origin_module) != 0) { continue; }
+        for (uint32_t m = 0u; m < im->method_count; m++) {
+            walk_stmts_handlers(im->methods[m].body, im->methods[m].body_count,
+                                im->methods[m].name, &first, 0u);
+        }
+    }
+    for (uint32_t t = 0u; t < p->test_count; t++) {
+        walk_stmts_handlers(p->tests[t].body, p->tests[t].body_count,
+                            p->tests[t].name, &first, 0u);
+    }
+}
+
 void inspect_print_json(const Program *prog, const Program *checked, const Token *tokens,
                         uint32_t count, const DiagList *dl, const char *path) {
     assert(dl != NULL);
@@ -493,10 +790,15 @@ void inspect_print_json(const Program *prog, const Program *checked, const Token
     diag_print_items(dl);
     fputs("],\"symbols\":[", stdout);
     RefWalker rw = {prog, tokens, count, true, false};
-    if (prog != NULL) { print_symbols(&rw, false); }
+    if (prog != NULL) { print_symbols(&rw, checked, false); }
     fputs("],\"imported_symbols\":[", stdout);
     rw.first = true;
-    if (prog != NULL) { print_symbols(&rw, true); }
+    if (prog != NULL) { print_symbols(&rw, checked, true); }
+    fputs("],\"impls\":[", stdout);
+    if (checked != NULL) { print_impls_json(checked); }
+    else if (prog != NULL) { print_impls_json(prog); }
+    fputs("],\"handlers\":[", stdout);
+    if (prog != NULL) { print_handlers_json(prog); }
     fputs("],\"references\":[", stdout);
     if (prog != NULL) { walk_program_refs(&rw, prog, checked); }
     fputs("]}\n", stdout);

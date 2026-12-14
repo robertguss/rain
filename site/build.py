@@ -13,8 +13,8 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from rain_docs_assets import SITE_CSS, SITE_JS, render_home_body, render_shell
-from rain_docs_md import extract_rain_exports, highlight_rain, render_markdown
+from assets import SITE_CSS, SITE_JS, render_home_body, render_shell
+from md import extract_rain_exports, highlight_rain, render_markdown
 
 
 REPO_ROOT = SCRIPT_DIR.parent

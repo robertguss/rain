@@ -139,6 +139,7 @@ def audit_zero_comments() -> None:
         REPO_ROOT / "examples",
         REPO_ROOT / "std",
         REPO_ROOT / "benchmarks",
+        REPO_ROOT / "site",
         REPO_ROOT / "tests",
     ]
     violations: List[str] = []
@@ -169,7 +170,7 @@ def audit_zero_comments() -> None:
                 violations.append(f"{rel}: comment token at line(s) {sorted(set(lines))}")
     if violations:
         raise AssertionError("Zero-comment audit failed:\n" + "\n".join(violations))
-    print("PASS [zero-comment audit] 0 comments across src/ runtime/ tools/ grammar/ formal/ examples/ std/ benchmarks/ tests/")
+    print("PASS [zero-comment audit] 0 comments across src/ runtime/ tools/ grammar/ formal/ examples/ std/ benchmarks/ site/ tests/")
 
 
 WAL_EXAMPLES = {
@@ -2983,6 +2984,7 @@ def audit_tiger_style() -> None:
         + sorted((REPO_ROOT / "grammar").glob("*.[cy]"))
         + sorted((REPO_ROOT / "grammar").glob("*.py"))
         + sorted((REPO_ROOT / "tools").glob("*.py"))
+        + sorted((REPO_ROOT / "site").glob("*.py"))
         + sorted((REPO_ROOT / "formal").glob("*.py"))
     )
     for p in col_targets:

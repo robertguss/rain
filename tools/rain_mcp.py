@@ -1,8 +1,9 @@
 import json
+import os
 import pathlib
 import subprocess
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 sys.dont_write_bytecode = True
 
@@ -16,6 +17,8 @@ from rain import RAIN_VERSION
 from rain_diff import compute_semantic_diff
 from rain_format import format_file
 
+VALID_FAULTS: Set[str] = {"net", "files", "clock", "oom", "sched"}
+VALID_MODES: Set[str] = {"fail-fast", "explore"}
 
 TOOL_SPECS: List[Dict[str, Any]] = [
     {
@@ -31,6 +34,7 @@ TOOL_SPECS: List[Dict[str, Any]] = [
                 "forbid_comments": {"type": "boolean"},
             },
             "required": ["path"],
+            "additionalProperties": False,
         },
     },
     {
@@ -44,6 +48,7 @@ TOOL_SPECS: List[Dict[str, Any]] = [
                 "forbid_comments": {"type": "boolean"},
             },
             "required": ["path"],
+            "additionalProperties": False,
         },
     },
     {
@@ -56,23 +61,24 @@ TOOL_SPECS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
-                "seeds": {"type": "integer"},
+                "seeds": {"type": "integer", "minimum": 1, "maximum": 10000},
                 "seed": {"type": "string"},
                 "mask": {"type": "string"},
                 "faults": {"type": "string"},
-                "rate": {"type": "integer"},
-                "mode": {"type": "string"},
-                "jobs": {"type": "integer"},
+                "rate": {"type": "integer", "minimum": 0, "maximum": 100},
+                "mode": {"type": "string", "enum": sorted(VALID_MODES)},
+                "jobs": {"type": "integer", "minimum": 1, "maximum": 16},
                 "shrink": {"type": "boolean"},
                 "sanitize": {"type": "boolean"},
             },
             "required": ["path"],
+            "additionalProperties": False,
         },
     },
     {
         "name": "rain_diff",
         "description": (
-            "Audit semantic public-API, capability, effect, and FFI deltas "
+            "Audit semantic public-API, capability, effect, handler, and FFI deltas "
             "between two Rain files."
         ),
         "inputSchema": {
@@ -82,6 +88,7 @@ TOOL_SPECS: List[Dict[str, Any]] = [
                 "new_path": {"type": "string"},
             },
             "required": ["old_path", "new_path"],
+            "additionalProperties": False,
         },
     },
     {
@@ -95,85 +102,227 @@ TOOL_SPECS: List[Dict[str, Any]] = [
                 "forbid_comments": {"type": "boolean"},
             },
             "required": ["path"],
+            "additionalProperties": False,
         },
     },
 ]
 
+SPEC_BY_NAME: Dict[str, Dict[str, Any]] = {spec["name"]: spec for spec in TOOL_SPECS}
 
-def call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-    if name == "rain_check":
-        cmd = [sys.executable, "-B", str(RAIN_CLI), "check", "--json"]
-        if args.get("sanitize"):
-            cmd.append("--sanitize")
-        if args.get("forbid_comments"):
-            cmd.append("--forbid-comments")
-        cmd.append(str(args["path"]))
-        res = subprocess.run(cmd, text=True, capture_output=True)
-        out = res.stdout.strip() or json.dumps({"ok": False, "error": res.stderr.strip()})
-        return {"content": [{"type": "text", "text": out}], "isError": res.returncode != 0}
 
-    if name == "rain_test":
-        cmd = [sys.executable, "-B", str(RAIN_CLI), "test", "--json"]
-        if args.get("sanitize"):
+def mcp_timeout() -> float:
+    raw = os.environ.get("RAIN_MCP_TIMEOUT", "120")
+    try:
+        val = float(raw)
+    except ValueError:
+        return 120.0
+    return max(0.05, val)
+
+
+def err_result(message: str) -> Dict[str, Any]:
+    payload = json.dumps({"ok": False, "error": message})
+    return {"content": [{"type": "text", "text": payload}], "isError": True}
+
+
+def check_keys(name: str, args: Any) -> Optional[str]:
+    if not isinstance(args, dict):
+        return "arguments must be a JSON object"
+    spec = SPEC_BY_NAME[name]["inputSchema"]
+    allowed = set(spec["properties"].keys())
+    unknown = sorted(set(args.keys()) - allowed)
+    if unknown:
+        return f"unknown argument(s) for {name}: {', '.join(unknown)}"
+    for req in spec.get("required", []):
+        if req not in args:
+            return f"missing required argument '{req}'"
+    return None
+
+
+def validate_file_path(
+    args: Dict[str, Any], key: str
+) -> Tuple[Optional[pathlib.Path], Optional[str]]:
+    val = args.get(key)
+    if not isinstance(val, str) or not val or "\x00" in val:
+        return None, f"argument '{key}' must be a non-empty file path string"
+    p = pathlib.Path(val)
+    if not p.is_file():
+        return None, f"file not found for '{key}': {val}"
+    return p, None
+
+
+def validate_bool(args: Dict[str, Any], key: str) -> Tuple[bool, Optional[str]]:
+    if key not in args or args[key] is None:
+        return False, None
+    if not isinstance(args[key], bool):
+        return False, f"argument '{key}' must be a boolean"
+    return args[key], None
+
+
+def validate_int(
+    args: Dict[str, Any], key: str, lo: int, hi: int
+) -> Tuple[Optional[int], Optional[str]]:
+    if key not in args or args[key] is None:
+        return None, None
+    val = args[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None, f"argument '{key}' must be an integer"
+    if not (lo <= val <= hi):
+        return None, f"argument '{key}' must be between {lo} and {hi}"
+    return val, None
+
+
+def validate_str(
+    args: Dict[str, Any], key: str, max_len: int = 128
+) -> Tuple[Optional[str], Optional[str]]:
+    if key not in args or args[key] is None:
+        return None, None
+    val = args[key]
+    if not isinstance(val, str) or not val or "\x00" in val or len(val) > max_len:
+        return None, f"argument '{key}' must be a non-empty string"
+    return val, None
+
+
+def run_subproc(cmd: List[str]) -> Dict[str, Any]:
+    timeout = mcp_timeout()
+    try:
+        res = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return err_result(f"command timed out after {timeout:g}s")
+    out = res.stdout.strip() or json.dumps({"ok": False, "error": res.stderr.strip()})
+    return {"content": [{"type": "text", "text": out}], "isError": res.returncode != 0}
+
+
+def call_sim(args: Dict[str, Any]) -> Dict[str, Any]:
+    path, err = validate_file_path(args, "path")
+    if err:
+        return err_result(err)
+    seeds, err = validate_int(args, "seeds", 1, 10000)
+    if err:
+        return err_result(err)
+    rate, err = validate_int(args, "rate", 0, 100)
+    if err:
+        return err_result(err)
+    jobs, err = validate_int(args, "jobs", 1, 16)
+    if err:
+        return err_result(err)
+    seed, err = validate_str(args, "seed", 64)
+    if err:
+        return err_result(err)
+    mask, err = validate_str(args, "mask", 64)
+    if err:
+        return err_result(err)
+    faults, err = validate_str(args, "faults", 64)
+    if err:
+        return err_result(err)
+    if faults is not None:
+        parts = [p.strip() for p in faults.split(",") if p.strip()]
+        if not parts or any(p not in VALID_FAULTS for p in parts):
+            return err_result(f"invalid faults list: {faults}")
+    mode, err = validate_str(args, "mode", 32)
+    if err:
+        return err_result(err)
+    if mode is not None and mode not in VALID_MODES:
+        return err_result(f"invalid mode: {mode}")
+    shrink, err = validate_bool(args, "shrink")
+    if err:
+        return err_result(err)
+    sanitize, err = validate_bool(args, "sanitize")
+    if err:
+        return err_result(err)
+    cmd = [sys.executable, "-B", str(RAIN_CLI), "sim", "--json"]
+    if seeds is not None:
+        cmd += ["--seeds", str(seeds)]
+    if seed is not None:
+        cmd += ["--seed", seed]
+    if mask is not None:
+        cmd += ["--mask", mask]
+    if faults is not None:
+        cmd += ["--faults", faults]
+    if rate is not None:
+        cmd += ["--rate", str(rate)]
+    if mode is not None:
+        cmd += ["--mode", mode]
+    if jobs is not None:
+        cmd += ["--jobs", str(jobs)]
+    if shrink:
+        cmd.append("--shrink")
+    if sanitize:
+        cmd.append("--sanitize")
+    cmd.append(str(path))
+    return run_subproc(cmd)
+
+
+def call_tool(name: str, args: Any) -> Dict[str, Any]:
+    if not isinstance(name, str) or name not in SPEC_BY_NAME:
+        return err_result(f"unknown tool {name}")
+    err = check_keys(name, args)
+    if err:
+        return err_result(err)
+
+    if name in ("rain_check", "rain_test"):
+        path, err = validate_file_path(args, "path")
+        if err:
+            return err_result(err)
+        sanitize, err = validate_bool(args, "sanitize")
+        if err:
+            return err_result(err)
+        forbid, err = validate_bool(args, "forbid_comments")
+        if err:
+            return err_result(err)
+        sub = "check" if name == "rain_check" else "test"
+        cmd = [sys.executable, "-B", str(RAIN_CLI), sub, "--json"]
+        if sanitize:
             cmd.append("--sanitize")
-        if args.get("forbid_comments"):
+        if forbid:
             cmd.append("--forbid-comments")
-        cmd.append(str(args["path"]))
-        res = subprocess.run(cmd, text=True, capture_output=True)
-        out = res.stdout.strip() or json.dumps({"ok": False, "error": res.stderr.strip()})
-        return {"content": [{"type": "text", "text": out}], "isError": res.returncode != 0}
+        cmd.append(str(path))
+        return run_subproc(cmd)
 
     if name == "rain_sim":
-        cmd = [sys.executable, "-B", str(RAIN_CLI), "sim", "--json"]
-        if args.get("seeds") is not None:
-            cmd += ["--seeds", str(args["seeds"])]
-        if args.get("seed"):
-            cmd += ["--seed", str(args["seed"])]
-        if args.get("mask"):
-            cmd += ["--mask", str(args["mask"])]
-        if args.get("faults"):
-            cmd += ["--faults", str(args["faults"])]
-        if args.get("rate") is not None:
-            cmd += ["--rate", str(args["rate"])]
-        if args.get("mode"):
-            cmd += ["--mode", str(args["mode"])]
-        if args.get("jobs") is not None:
-            cmd += ["--jobs", str(args["jobs"])]
-        if args.get("shrink"):
-            cmd.append("--shrink")
-        if args.get("sanitize"):
-            cmd.append("--sanitize")
-        cmd.append(str(args["path"]))
-        res = subprocess.run(cmd, text=True, capture_output=True)
-        out = res.stdout.strip() or json.dumps({"ok": False, "error": res.stderr.strip()})
-        return {"content": [{"type": "text", "text": out}], "isError": res.returncode != 0}
+        return call_sim(args)
 
     if name == "rain_diff":
-        report = compute_semantic_diff(
-            pathlib.Path(args["old_path"]), pathlib.Path(args["new_path"])
-        )
+        old_p, err = validate_file_path(args, "old_path")
+        if err:
+            return err_result(err)
+        new_p, err = validate_file_path(args, "new_path")
+        if err:
+            return err_result(err)
+        try:
+            report = compute_semantic_diff(old_p, new_p)
+        except (OSError, ValueError) as exc:
+            return err_result(str(exc))
         return {"content": [{"type": "text", "text": json.dumps(report)}], "isError": False}
 
     if name == "rain_format":
-        p = pathlib.Path(args["path"])
+        path, err = validate_file_path(args, "path")
+        if err:
+            return err_result(err)
+        write_flag, err = validate_bool(args, "write")
+        if err:
+            return err_result(err)
+        forbid, err = validate_bool(args, "forbid_comments")
+        if err:
+            return err_result(err)
         try:
             formatted, changed = format_file(
-                p,
-                check_only=False,
-                write_in_place=bool(args.get("write")),
-                forbid_comments=bool(args.get("forbid_comments")),
+                path, check_only=False, write_in_place=write_flag, forbid_comments=forbid
             )
-            payload = {"path": str(p), "changed": changed, "formatted": formatted}
+            payload = {"path": str(path), "changed": changed, "formatted": formatted}
             return {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
-        except ValueError as exc:
-            err_json = json.dumps({"ok": False, "error": str(exc)})
-            return {"content": [{"type": "text", "text": err_json}], "isError": True}
+        except (OSError, ValueError) as exc:
+            return err_result(str(exc))
 
-    err_unk = json.dumps({"ok": False, "error": f"unknown tool {name}"})
-    return {"content": [{"type": "text", "text": err_unk}], "isError": True}
+    return err_result(f"unknown tool {name}")
 
 
-def handle_request(req: Dict[str, Any]) -> Dict[str, Any] | None:
+def handle_request(req: Any) -> Dict[str, Any] | None:
+    if not isinstance(req, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request"},
+        }
     method = req.get("method")
     req_id = req.get("id")
     if method == "notifications/initialized":
@@ -193,7 +342,9 @@ def handle_request(req: Dict[str, Any]) -> Dict[str, Any] | None:
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOL_SPECS}}
     if method == "tools/call":
-        params = req.get("params", {})
+        params = req.get("params")
+        if not isinstance(params, dict):
+            return {"jsonrpc": "2.0", "id": req_id, "result": err_result("params must be object")}
         result = call_tool(params.get("name", ""), params.get("arguments", {}))
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
     if req_id is None:
