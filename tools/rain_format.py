@@ -277,15 +277,18 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
     saved_parens: List[int] = []
     paren_depth = 0
     inline_depth = 0
-    cont_indent = False
+    line_paren_indent = 0
+    line_in_paren = False
     prev_top_group = ""
 
-    def flush_line(extra_indent: bool = False) -> None:
-        nonlocal prev_top_group, cont_indent
+    def flush_line(next_indent: int = 0) -> None:
+        nonlocal prev_top_group, line_paren_indent, line_in_paren
         if not buf:
+            line_paren_indent = next_indent
+            line_in_paren = next_indent > 0
             return
         text = render_inline(buf)
-        if len(stack) == 0 and not cont_indent:
+        if len(stack) == 0 and line_paren_indent == 0 and not line_in_paren:
             k0, t0 = buf[0]
             t1 = buf[1][1] if len(buf) > 1 else ""
             grp = decl_group(k0, t0, t1)
@@ -297,26 +300,26 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
             if grp == "derive" and buf[-1][1] != ")":
                 grp = "decl"
             prev_top_group = grp
-        lvl = len(stack) + (1 if cont_indent else 0)
+        lvl = len(stack) + line_paren_indent
         lines.append(f"{'    ' * lvl}{text}")
         buf.clear()
-        cont_indent = extra_indent
+        line_paren_indent = next_indent
+        line_in_paren = next_indent > 0
 
     i = 0
     n = len(tokens)
     while i < n:
         kind, val = tokens[i]
         if kind == "NL":
-            if paren_depth == 0 and inline_depth == 0 and buf:
-                flush_line(False)
+            if inline_depth == 0 and buf:
+                flush_line(paren_depth)
             i += 1
             continue
         if kind == "COMMENT" and (paren_depth > 0 or inline_depth > 0):
-            was_empty = len(buf) == 0
-            if was_empty:
-                cont_indent = True
+            if not buf:
+                line_paren_indent = paren_depth
             buf.append((kind, val))
-            flush_line(True)
+            flush_line(paren_depth)
             i += 1
             continue
         if val in ("(", "["):
@@ -326,6 +329,8 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
             continue
         if val in (")", "]"):
             paren_depth = max(0, paren_depth - 1)
+            if not buf:
+                line_paren_indent = paren_depth
             buf.append((kind, val))
             i += 1
             continue
@@ -339,7 +344,7 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
             )
             if is_ml_clos:
                 buf.append((kind, val))
-                flush_line(False)
+                flush_line(0)
                 saved_parens.append(paren_depth)
                 paren_depth = 0
                 stack.append("CLOSURE")
@@ -355,7 +360,7 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
             if i + 1 < n and tokens[i + 1][0] == "COMMENT":
                 buf.append(tokens[i + 1])
                 i += 1
-            flush_line(False)
+            flush_line(0)
             stack.append("STRUCT" if is_struct else "BLOCK")
             i += 1
             continue
@@ -365,7 +370,7 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
                 buf.append((kind, val))
                 i += 1
                 continue
-            flush_line(False)
+            flush_line(0)
             popped = stack.pop() if stack else ""
             if popped == "CLOSURE" and saved_parens:
                 paren_depth = saved_parens.pop()
@@ -377,6 +382,7 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
                 or (nxt == "or" and nxt2 == "when")
                 or (popped == "CLOSURE" and nxt in (")", ","))
             ):
+                line_paren_indent = 0
                 buf.append((kind, val))
             else:
                 indent = "    " * len(stack)
@@ -394,13 +400,13 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
             if i + 1 < n and tokens[i + 1][0] == "COMMENT":
                 buf.append(tokens[i + 1])
                 i += 1
-            flush_line(False)
+            flush_line(0)
             i += 1
             continue
         buf.append((kind, val))
         i += 1
 
-    flush_line(False)
+    flush_line(0)
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -436,9 +442,16 @@ def main() -> int:
     forbid_comments = "--forbid-comments" in args
     files = [a for a in args if not a.startswith("--")]
     if not files:
-        cwd = pathlib.Path.cwd()
-        if (cwd / "rain.toml").is_file() and (cwd / "src").is_dir():
-            files = [str(p) for p in sorted((cwd / "src").rglob("*.rain"))]
+        tools_dir = str(pathlib.Path(__file__).resolve().parent)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from rain import find_project_root, project_src_dir
+
+        proj = find_project_root()
+        if proj is not None:
+            src_dir = project_src_dir(proj)
+            if src_dir.is_dir():
+                files = [str(p) for p in sorted(src_dir.rglob("*.rain"))]
     if not files:
         print(
             "usage: rain format [--check] [--write] [--forbid-comments] FILE...",

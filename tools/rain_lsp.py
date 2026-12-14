@@ -252,8 +252,18 @@ def inspection_order(cli, entry, buffers, inputs):
         edges[path] = []
         names = (cli.IMPORT_RE.findall(cli.strip_line_comments(buffers[path]))
                  if path in buffers else cli.parse_imports(path))
+        mod_src = cli.module_project_src(path, entry.parent)
         for name in names:
-            dep = cli.resolve_module_path(path.parent, name, deps).resolve()
+            dep = cli.resolve_module_path(path.parent, name, deps, project_src=mod_src).resolve()
+            if dep not in buffers and not dep.is_file() and mod_src is not None:
+                parts = name.split(".")
+                if parts[0] != "std" and parts[0] not in deps:
+                    base_d = mod_src
+                    for seg in parts[:-1]:
+                        base_d = base_d / seg
+                    alt = cli.find_mod_in_dir(base_d, parts[-1]).resolve()
+                    if alt in buffers or alt.is_file():
+                        dep = alt
             inputs.add(dep)
             if dep not in buffers and not dep.is_file():
                 raise ValueError(f"{path}: cannot resolve import {name}")
@@ -634,6 +644,178 @@ class RainLspServer:
         rng = source_range(lines, item["line"], item["col"], len(item["name"]))
         return {"uri": dest, "range": rng}
 
+    def handle_references(self, uri, line, character, include_decl=True):
+        hit = self.target(uri, line, character)
+        if not hit:
+            return []
+        dest_uri, def_item = hit
+        dest_path = uri_to_path(dest_uri)
+        if dest_path is None:
+            return []
+        target_file = str(dest_path.resolve())
+        target_line = def_item["line"]
+        target_col = def_item["col"]
+        target_name = def_item["name"]
+        out = []
+        seen = set()
+
+        def add_loc(loc_uri, loc_lines, ln, col, width):
+            rng = source_range(loc_lines, ln, col, width)
+            key = (
+                loc_uri,
+                rng["start"]["line"],
+                rng["start"]["character"],
+                rng["end"]["line"],
+                rng["end"]["character"],
+            )
+            if key not in seen:
+                seen.add(key)
+                out.append({"uri": loc_uri, "range": rng})
+
+        if include_decl:
+            try:
+                add_loc(
+                    dest_uri,
+                    self.text(dest_uri).split("\n"),
+                    target_line,
+                    target_col,
+                    len(target_name),
+                )
+            except (OSError, UnicodeError):
+                pass
+        buffers = {}
+        overlays = {}
+        for doc_u, doc_txt in self.docs.items():
+            dp = uri_to_path(doc_u)
+            if dp is not None:
+                buffers[dp] = doc_txt
+                overlays[dp] = doc_u
+        cand_paths = set(self.workspace_files())
+        cur_p = uri_to_path(uri)
+        if cur_p is not None:
+            cand_paths.add(cur_p)
+        for path in sorted(cand_paths):
+            cand_uri = overlays.get(path, path.as_uri())
+            try:
+                src_text = self.docs[cand_uri] if cand_uri in self.docs else path.read_text(
+                    encoding="utf-8"
+                )
+            except (OSError, UnicodeError):
+                continue
+            if target_name not in src_text:
+                continue
+            info = (
+                self.cached_info(cand_uri)
+                if cand_uri in self.docs
+                else inspect_project(
+                    self.rain_cli, self.rainc, path, buffers, dep_cache=self.dep_cache
+                )
+            )
+            if not info or info.get("file") != str(path):
+                continue
+            cand_lines = src_text.split("\n")
+            for ref in info.get("references", []):
+                if ref.get("name") != target_name:
+                    continue
+                ref_file = str(pathlib.Path(ref.get("def_file", str(path))).resolve())
+                if (ref_file, ref.get("def_line"), ref.get("def_col")) == (
+                    target_file,
+                    target_line,
+                    target_col,
+                ):
+                    add_loc(cand_uri, cand_lines, ref["line"], ref["col"], len(ref["name"]))
+        return sorted(
+            out,
+            key=lambda loc: (
+                loc["uri"],
+                loc["range"]["start"]["line"],
+                loc["range"]["start"]["character"],
+            ),
+        )
+
+    def build_quickfix(self, uri, lines, diag):
+        ln = diag.get("line", 0)
+        if ln < 1 or ln > len(lines):
+            return None
+        line_text = lines[ln - 1]
+        code = diag.get("code", "")
+        hint = diag.get("fix_hint", "") or ""
+        edit = None
+        title = ""
+        if code == "R002" and "_ = expr" in hint and "let _ = " in line_text:
+            pos = line_text.index("let _ = ")
+            edit = (pos, pos + len("let _ = "), "_ = ")
+            title = "Replace 'let _ = ' with '_ = '"
+        elif code == "R501" and "Evented" in hint and "IoUring" in line_text:
+            pos = line_text.index("IoUring")
+            edit = (pos, pos + len("IoUring"), "Evented")
+            title = "Replace 'IoUring' with 'Evented'"
+        elif code == "R307":
+            m = re.search(r"write '([A-Za-z0-9_]+)'", hint)
+            if m:
+                sym = m.group(1)
+                qm = re.search(rf"\b[A-Z][A-Za-z0-9_]*\.{re.escape(sym)}\b", line_text)
+                if qm:
+                    edit = (qm.start(), qm.end(), sym)
+                    title = f"Use unqualified '{sym}'"
+        elif code == "R202" and "_ =" in hint:
+            lead = len(line_text) - len(line_text.lstrip(" \t"))
+            if not line_text[lead:].startswith("_ = "):
+                edit = (lead, lead, "_ = ")
+                title = "Discard Result with '_ = '"
+        elif code == "R503":
+            for op, wrap in (("+", "+%"), ("-", "-%"), ("*", "*%")):
+                if wrap not in hint:
+                    continue
+                col0 = max(0, diag.get("col", 1) - 1)
+                idx = line_text.find(f" {op} ", max(0, col0 - 2))
+                if idx < 0:
+                    idx = line_text.find(f" {op} ")
+                if idx >= 0:
+                    edit = (idx + 1, idx + 2, wrap)
+                    title = f"Use wrapping operator '{wrap}'"
+                    break
+        if edit is None:
+            return None
+        sc, ec, new_text = edit
+        rng = {
+            "start": {"line": ln - 1, "character": utf16_length(line_text[:sc])},
+            "end": {"line": ln - 1, "character": utf16_length(line_text[:ec])},
+        }
+        return {
+            "title": title,
+            "kind": "quickfix",
+            "edit": {"changes": {uri: [{"range": rng, "newText": new_text}]}},
+        }
+
+    def handle_code_action(self, uri, req_range):
+        path = self.resolve_allowed_uri(uri)
+        if path is None or not isinstance(req_range, dict):
+            return []
+        info = self.cached_info(uri)
+        if not info or info.get("file") != str(path):
+            return []
+        try:
+            lines = self.text(uri).split("\n")
+        except (OSError, UnicodeError):
+            return []
+        start_ln = req_range.get("start", {}).get("line", 0)
+        end_ln = req_range.get("end", {}).get("line", start_ln)
+        actions = []
+        seen = set()
+        for diag in info.get("diagnostics", []):
+            d_ln = diag.get("line", 0) - 1
+            if not (start_ln <= d_ln <= end_ln):
+                continue
+            action = self.build_quickfix(uri, lines, diag)
+            if action is None:
+                continue
+            key = (action["title"], d_ln)
+            if key not in seen:
+                seen.add(key)
+                actions.append(action)
+        return actions
+
     def handle_symbols(self, uri):
         path = self.resolve_allowed_uri(uri)
         if path is None:
@@ -874,6 +1056,8 @@ class RainLspServer:
                         "textDocumentSync": 1,
                         "hoverProvider": True,
                         "definitionProvider": True,
+                        "referencesProvider": True,
+                        "codeActionProvider": True,
                         "documentSymbolProvider": True,
                         "workspaceSymbolProvider": True,
                         "completionProvider": {"triggerCharacters": ["."]},
@@ -911,6 +1095,17 @@ class RainLspServer:
             uri = self.doc_uri(params)
             pos = self.parse_position(params)
             res = self.handle_definition(uri, pos[0], pos[1]) if pos else None
+            write_lsp_message(out_s, {"jsonrpc": "2.0", "id": req_id, "result": res})
+        elif method == "textDocument/references":
+            uri = self.doc_uri(params)
+            pos = self.parse_position(params)
+            ctx = params.get("context")
+            inc = bool(ctx.get("includeDeclaration", True)) if isinstance(ctx, dict) else True
+            res = self.handle_references(uri, pos[0], pos[1], include_decl=inc) if pos else []
+            write_lsp_message(out_s, {"jsonrpc": "2.0", "id": req_id, "result": res})
+        elif method == "textDocument/codeAction":
+            uri = self.doc_uri(params)
+            res = self.handle_code_action(uri, params.get("range"))
             write_lsp_message(out_s, {"jsonrpc": "2.0", "id": req_id, "result": res})
         elif method == "textDocument/documentSymbol":
             uri = self.doc_uri(params)

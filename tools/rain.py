@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from typing import Dict, List, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 sys.dont_write_bytecode = True
 
@@ -151,6 +151,17 @@ def enforce_lru(root: pathlib.Path, pinned: Set[str]) -> None:
                 size = sum(f.lstat().st_size for f in p.rglob("*") if not f.is_dir())
             tick += 1
             meta[rel] = {"tick": tick, "size": size, "stamp": stamp}
+    lsp_ifaces = root / "lsp_ifaces"
+    if lsp_ifaces.is_dir():
+        for p in sorted(lsp_ifaces.iterdir(), key=lambda p: p.lstat().st_mtime_ns):
+            if not p.is_file() or p.is_symlink():
+                continue
+            rel = f"lsp_ifaces/{p.name}"
+            stamp = p.lstat().st_mtime_ns
+            if meta.get(rel, {}).get("stamp") == stamp:
+                continue
+            tick += 1
+            meta[rel] = {"tick": tick, "size": p.lstat().st_size, "stamp": stamp}
     for rel in pinned:
         p = root / rel
         if p.is_file():
@@ -173,6 +184,26 @@ def enforce_lru(root: pathlib.Path, pinned: Set[str]) -> None:
     tmp = meta_path.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(meta))
     tmp.replace(meta_path)
+
+
+_STACK_CLASH_FLAGS: Dict[str, List[str]] = {}
+
+
+def stack_clash_flags(cc: str) -> List[str]:
+    if sys.platform != "linux":
+        return []
+    cached = _STACK_CLASH_FLAGS.get(cc)
+    if cached is not None:
+        return list(cached)
+    res = subprocess.run(
+        [cc, "-fstack-clash-protection", "-x", "c", "-", "-fsyntax-only"],
+        input="int main(void){return 0;}\n",
+        text=True,
+        capture_output=True,
+    )
+    val = ["-fstack-clash-protection"] if res.returncode == 0 else []
+    _STACK_CLASH_FLAGS[cc] = val
+    return list(val)
 
 
 def find_cc() -> str:
@@ -242,7 +273,7 @@ def build_runtime_archive_to(
         opt,
         "-I",
         str(rt_dir),
-    ]
+    ] + stack_clash_flags(cc)
     cc_is_san = sanitize or tsan or ("san" in pathlib.Path(cc).name.lower())
     if not cc_is_san:
         flags += ["-ffunction-sections", "-fdata-sections"]
@@ -317,8 +348,9 @@ def ensure_runtime_archive(
     cc = find_cc()
     opt = "-O3" if release else ("-O1" if (sanitize or tsan) else "-O0")
     san_tag = b"tsan" if tsan else (b"san" if sanitize else b"std")
+    scp_tag = b"scp" if stack_clash_flags(cc) else b"noscp"
     key = hash_parts(
-        [cc.encode(), opt.encode(), san_tag, b"sim" if sim else b"real"]
+        [cc.encode(), opt.encode(), san_tag, scp_tag, b"sim" if sim else b"real"]
         + [p.read_bytes() for p in RUNTIME_FILES]
     )
     arc_path = rt_cache / f"librain_rt-{key[:16]}.a"
@@ -353,12 +385,20 @@ def version_string() -> str:
     return f"rain {RAIN_VERSION} ({os_name}-{arch})"
 
 
-def default_project_entry() -> pathlib.Path | None:
-    cwd = pathlib.Path.cwd()
-    manifest = cwd / "rain.toml"
-    if not manifest.is_file():
-        return None
+def find_project_root(start: pathlib.Path | None = None) -> pathlib.Path | None:
+    cur = (start if start is not None else pathlib.Path.cwd()).resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for cand in (cur, *cur.parents):
+        if (cand / "rain.toml").is_file():
+            return cand
+    return None
+
+
+def project_src_dir(manifest_dir: pathlib.Path) -> pathlib.Path:
+    base = manifest_dir.resolve()
     src_rel = "src"
+    manifest = base / "rain.toml"
     try:
         meta = tomllib.loads(manifest.read_text(encoding="utf-8"))
         pkg = meta.get("package", {})
@@ -366,8 +406,43 @@ def default_project_entry() -> pathlib.Path | None:
             src_rel = pkg["src_dir"]
     except (OSError, tomllib.TOMLDecodeError):
         pass
-    cand = cwd / src_rel / "main.rain"
+    cand = (base / src_rel).resolve()
+    return cand if cand.is_relative_to(base) else (base / "src").resolve()
+
+
+def default_project_entry() -> pathlib.Path | None:
+    proj = find_project_root()
+    if proj is None:
+        return None
+    cand = project_src_dir(proj) / "main.rain"
     return cand if cand.is_file() else None
+
+
+TEST_DECL_RE = re.compile(r'^\s*test\s+"', re.MULTILINE)
+
+
+def has_inline_tests(src_path: pathlib.Path) -> bool:
+    try:
+        cleaned = strip_line_comments(src_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return False
+    return bool(TEST_DECL_RE.search(cleaned))
+
+
+def discover_project_tests() -> List[pathlib.Path]:
+    proj = find_project_root()
+    if proj is None:
+        return []
+    src_dir = project_src_dir(proj)
+    found: List[pathlib.Path] = []
+    if src_dir.is_dir():
+        for p in sorted(src_dir.rglob("*.rain")):
+            if p.is_file() and not p.is_symlink() and has_inline_tests(p):
+                found.append(p)
+    if found:
+        return found
+    entry = src_dir / "main.rain"
+    return [entry] if entry.is_file() else []
 
 
 def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
@@ -523,10 +598,17 @@ def find_mod_in_dir(search_dir: pathlib.Path, mod_name: str) -> pathlib.Path:
 
 
 def resolve_module_path(
-    base_dir: pathlib.Path, raw_imp: str, deps: Dict[str, pathlib.Path]
+    base_dir: pathlib.Path,
+    raw_imp: str,
+    deps: Dict[str, pathlib.Path],
+    project_src: pathlib.Path | None = None,
 ) -> pathlib.Path:
     if "." not in raw_imp:
-        return find_mod_in_dir(base_dir, raw_imp)
+        cand = find_mod_in_dir(base_dir, raw_imp)
+        if cand.is_file() or project_src is None:
+            return cand
+        root_cand = find_mod_in_dir(project_src, raw_imp)
+        return root_cand if root_cand.is_file() else cand
     parts = raw_imp.split(".")
     mod_name = parts[-1]
     pkg = parts[0]
@@ -567,7 +649,33 @@ def resolve_module_path(
     root_dir = base_dir
     for s in parts[:-1]:
         root_dir = root_dir / s
-    return find_mod_in_dir(root_dir, mod_name)
+    cand = find_mod_in_dir(root_dir, mod_name)
+    if cand.is_file() or project_src is None:
+        return cand
+    proj_dir = project_src
+    for s in parts[:-1]:
+        proj_dir = proj_dir / s
+    root_cand = find_mod_in_dir(proj_dir, mod_name)
+    return root_cand if root_cand.is_file() else cand
+
+
+def module_project_src(
+    mod_path: pathlib.Path, entry_dir: pathlib.Path
+) -> pathlib.Path | None:
+    import rain_pkg
+
+    rp = mod_path.resolve()
+    mdir = rain_pkg.find_manifest_dir(rp.parent, REPO_ROOT)
+    if mdir is not None:
+        ps = project_src_dir(mdir)
+        if rp.is_relative_to(ps):
+            return ps
+        if rp.is_relative_to(mdir.resolve()):
+            return mdir.resolve()
+    ed = entry_dir.resolve()
+    if rp.is_relative_to(ed):
+        return ed
+    return None
 
 
 def collect_module_order(
@@ -607,8 +715,9 @@ def collect_module_order(
         local_deps = dict(root_deps)
         local_deps.update(load(rp.parent))
         deps: List[pathlib.Path] = []
+        mod_src = module_project_src(rp, base_dir)
         for mod in parse_imports(rp):
-            dp = resolve_module_path(rp.parent, mod, local_deps)
+            dp = resolve_module_path(rp.parent, mod, local_deps, project_src=mod_src)
             if not dp.is_file():
                 continue
             deps.append(dp.resolve())
@@ -674,12 +783,15 @@ def build_module_obj(
     objs_dir.mkdir(parents=True, exist_ok=True)
     opt = "-O3" if release else ("-O1" if sanitize else "-O0")
     src_bytes = mod_path.read_bytes()
+    cc_bin = find_cc()
+    scp = stack_clash_flags(cc_bin)
     key_parts = [
         rainc_cache_tag(rainc),
         runtime_header_tag(),
         opt.encode(),
         b"lto" if lto else b"nolto",
         b"san" if sanitize else b"std",
+        b"scp" if scp else b"noscp",
         b"sim" if sim else b"real",
         b"fc" if forbid_comments else b"c_ok",
         mode.encode(),
@@ -722,7 +834,7 @@ def build_module_obj(
             extra = extra + ["-DRAIN_SIM_MODE"]
         cres = subprocess.run(
             [
-                find_cc(),
+                cc_bin,
                 "-std=c17",
                 "-ffp-contract=off",
                 "-Wall",
@@ -733,6 +845,7 @@ def build_module_obj(
                 "-Werror",
                 opt,
             ]
+            + scp
             + extra
             + ["-I", str(RUNTIME_DIR), "-c", str(c_tmp), "-o", str(o_tmp)],
             text=True,
@@ -1054,7 +1167,7 @@ def audit_macho_object(
         if kind == 0x00 and n_val == 0:
             continue
         sym = raw_name[1:] if raw_name.startswith("_") else raw_name
-        if sym.startswith(SANITIZER_SYM_PFX):
+        if allow_san and sym.startswith(SANITIZER_SYM_PFX):
             continue
         if sym not in expected_set:
             ffi_error(f"FFI library '{lib_name}' exports unlisted symbol '{sym}'")
@@ -1162,7 +1275,7 @@ def audit_ffi_artifact(
         sym, stype = parts[0], parts[1]
         if stype == "U":
             continue
-        if sym.startswith(SANITIZER_SYM_PFX):
+        if allow_san and sym.startswith(SANITIZER_SYM_PFX):
             continue
         if sym not in expected_set:
             ffi_error(f"FFI library '{lib_name}' exports unlisted symbol '{sym}'")
@@ -1253,10 +1366,13 @@ def build_ffi_archive(
     a_tmp = arc_path.with_name(scratch_name + ".a")
     m_tmp = arc_path.with_name(scratch_name + ".deps.tmp")
     extra = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sanitize else []
+    scp = stack_clash_flags(cc)
+    allow_san = sanitize or ("san" in pathlib.Path(cc).name.lower())
     try:
         c_tmp.write_bytes(raw_bytes)
         cres = subprocess.run(
             [cc, "-std=c17", "-Wall", "-Wextra", "-Werror", opt]
+            + scp
             + extra
             + ["-iquote", str(base_dir), "-MMD", "-MF", str(d_tmp)]
             + compile_flags
@@ -1280,7 +1396,7 @@ def build_ffi_archive(
                     ffi_error(f"FFI header SHA-256 mismatch for '{hp.name}'")
             hdr_entries.append([str(hp), got])
             hdr_parts.append(f"{hp}:{got}".encode())
-        defined_text = audit_ffi_artifact(o_tmp, sym_list, name, allow_san=True)
+        defined_text = audit_ffi_artifact(o_tmp, sym_list, name, allow_san=allow_san)
         ares = subprocess.run(
             ["ar", "rcs", str(a_tmp), str(o_tmp)], text=True, capture_output=True
         )
@@ -1446,6 +1562,7 @@ def build_rain_target(
     rt_lib = ensure_runtime_archive(
         root, release=release, sanitize=sanitize, sim=sim, pinned=pinned
     )
+    use_rdyn = (not release) and (sys.platform == "linux")
     link_key = hash_parts(
         [
             rainc_cache_tag(rainc),
@@ -1454,6 +1571,7 @@ def build_rain_target(
             b"rel" if release else b"dev",
             b"lto" if use_lto else b"nolto",
             b"san" if sanitize else b"std",
+            b"rdyn" if use_rdyn else b"nordyn",
             b"sim" if sim else b"real",
         ]
         + [o.name.encode() for o in objs]
@@ -1467,6 +1585,8 @@ def build_rain_target(
             if release
             else (["-fsanitize=address,undefined"] if sanitize else [])
         )
+        if use_rdyn:
+            extra = extra + ["-rdynamic"]
         cc_bin = find_cc()
         if not sanitize and "san" not in pathlib.Path(cc_bin).name.lower():
             extra = extra + (
@@ -1573,13 +1693,133 @@ def run_inspect(
     return 0 if result["ok"] else 1
 
 
+def format_test_failures(payload: Dict[str, Any], src_path: pathlib.Path) -> List[str]:
+    lines: List[str] = []
+    for item in payload.get("tests", []):
+        if item.get("ok"):
+            continue
+        name = item.get("name", "<unnamed>")
+        line = item.get("line")
+        loc = f"{src_path}:{line}" if line else str(src_path)
+        if "expected" in item and "actual" in item:
+            detail = f"expected {item['expected']}, got {item['actual']}"
+        else:
+            detail = f"err({item.get('code', 1)})"
+        lines.append(f'  FAIL "{name}" ({loc}): {detail}')
+    return lines
+
+
+def run_test_targets(
+    rainc: pathlib.Path,
+    root: pathlib.Path,
+    targets: List[pathlib.Path],
+    release: bool,
+    sanitize: bool,
+    as_json: bool,
+    ffi_manifest: pathlib.Path | None,
+    forbid_comments: bool,
+) -> int:
+    if len(targets) == 1:
+        src_path = targets[0]
+        b = build_rain_target(
+            rainc,
+            root,
+            src_path,
+            "test",
+            release=release,
+            sanitize=sanitize,
+            ffi_manifest=ffi_manifest,
+            forbid_comments=forbid_comments,
+        )
+        res = subprocess.run([str(b)], text=True, capture_output=True)
+        if as_json:
+            sys.stdout.write(res.stdout)
+        else:
+            try:
+                payload = json.loads(res.stdout)
+                status = "PASS" if payload["ok"] else "FAIL"
+                print(
+                    f"{status} {payload['module']}: "
+                    f"{payload['passed']} passed, {payload['failed']} failed"
+                )
+                for line in format_test_failures(payload, src_path):
+                    print(line)
+            except json.JSONDecodeError:
+                sys.stdout.write(res.stdout)
+        sys.stderr.write(res.stderr)
+        return res.returncode
+    total_passed = 0
+    total_failed = 0
+    all_ok = True
+    modules_out: List[Dict[str, Any]] = []
+    flat_tests: List[Dict[str, Any]] = []
+    for src_path in targets:
+        b = build_rain_target(
+            rainc,
+            root,
+            src_path,
+            "test",
+            release=release,
+            sanitize=sanitize,
+            ffi_manifest=ffi_manifest,
+            forbid_comments=forbid_comments,
+        )
+        res = subprocess.run([str(b)], text=True, capture_output=True)
+        sys.stderr.write(res.stderr)
+        try:
+            payload = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            all_ok = False
+            if not as_json:
+                sys.stdout.write(res.stdout)
+            continue
+        payload["file"] = str(src_path)
+        modules_out.append(payload)
+        total_passed += int(payload.get("passed", 0))
+        total_failed += int(payload.get("failed", 0))
+        if not payload.get("ok") or res.returncode != 0:
+            all_ok = False
+        for item in payload.get("tests", []):
+            entry = dict(item)
+            entry["module"] = payload.get("module", "")
+            entry["file"] = str(src_path)
+            flat_tests.append(entry)
+        if not as_json:
+            status = "PASS" if payload["ok"] else "FAIL"
+            print(
+                f"{status} {payload['module']}: "
+                f"{payload['passed']} passed, {payload['failed']} failed"
+            )
+            for line in format_test_failures(payload, src_path):
+                print(line)
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": all_ok,
+                    "passed": total_passed,
+                    "failed": total_failed,
+                    "modules": modules_out,
+                    "tests": flat_tests,
+                }
+            )
+        )
+    else:
+        total_status = "PASS" if all_ok else "FAIL"
+        print(
+            f"{total_status} TOTAL: {total_passed} passed, {total_failed} failed "
+            f"across {len(targets)} modules"
+        )
+    return 0 if all_ok else 1
+
+
 def main() -> int:
     args = sys.argv[1:]
     if not args:
         print(
             "usage: rain version|init|new|doc|check|inspect|build|run|test|sim|"
             "format|diff|lock|lsp|mcp [--json] [--release] [--sanitize] "
-            "[--ffi MANIFEST] [FILE] [-o OUT]",
+            "[--ffi MANIFEST] [FILE] [-o OUT] [-- ARGS...]",
             file=sys.stderr,
         )
         return 2
@@ -1629,6 +1869,17 @@ def main() -> int:
         from rain_sim import main as sim_main
         sys.argv = ["rain sim"] + rest
         return sim_main()
+    prog_args: List[str] = []
+    if "--" in rest:
+        sep = rest.index("--")
+        prog_args = rest[sep + 1 :]
+        rest = rest[:sep]
+    if prog_args and cmd != "run":
+        print(
+            f"rain {cmd}: arguments after '--' are only supported by 'rain run'",
+            file=sys.stderr,
+        )
+        return 2
     sanitize = "--sanitize" in rest
     release = "--release" in rest
     as_json = "--json" in rest
@@ -1653,13 +1904,56 @@ def main() -> int:
         else:
             files.append(rest[i])
             i += 1
-    if not files:
+    if len(files) > 1 and cmd != "test":
+        print(
+            f"rain {cmd}: expected at most one source file (pass program args after '--')",
+            file=sys.stderr,
+        )
+        return 2
+    test_targets: List[pathlib.Path] = []
+    if cmd == "test":
+        if files:
+            for item in files:
+                p = pathlib.Path(item)
+                if p.is_dir():
+                    test_targets.extend(
+                        f for f in sorted(p.rglob("*.rain"))
+                        if f.is_file() and not f.is_symlink() and has_inline_tests(f)
+                    )
+                else:
+                    test_targets.append(p)
+        else:
+            test_targets = discover_project_tests()
+        if not test_targets:
+            print(
+                "rain test: no Rain source file given and no rain.toml found "
+                "in current or parent directories",
+                file=sys.stderr,
+            )
+            return 2
+    elif not files:
         entry = default_project_entry()
         if entry is None:
+            print(
+                f"rain {cmd}: no Rain source file given and no rain.toml found "
+                "in current or parent directories",
+                file=sys.stderr,
+            )
             return 2
         files = [str(entry)]
     root = cache_root()
     rainc = ensure_rainc(root, sanitize=sanitize)
+    if cmd == "test":
+        return run_test_targets(
+            rainc,
+            root,
+            test_targets,
+            release=release,
+            sanitize=sanitize,
+            as_json=as_json,
+            ffi_manifest=ffi_manifest,
+            forbid_comments=forbid_comments,
+        )
     src_path = pathlib.Path(files[0])
     if cmd == "check":
         return run_check(
@@ -1700,33 +1994,7 @@ def main() -> int:
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
         )
-        return subprocess.run([str(b)]).returncode
-    if cmd == "test":
-        b = build_rain_target(
-            rainc,
-            root,
-            src_path,
-            "test",
-            release=release,
-            sanitize=sanitize,
-            ffi_manifest=ffi_manifest,
-            forbid_comments=forbid_comments,
-        )
-        res = subprocess.run([str(b)], text=True, capture_output=True)
-        if as_json:
-            sys.stdout.write(res.stdout)
-        else:
-            try:
-                payload = json.loads(res.stdout)
-                status = "PASS" if payload["ok"] else "FAIL"
-                print(
-                    f"{status} {payload['module']}: "
-                    f"{payload['passed']} passed, {payload['failed']} failed"
-                )
-            except json.JSONDecodeError:
-                sys.stdout.write(res.stdout)
-        sys.stderr.write(res.stderr)
-        return res.returncode
+        return subprocess.run([str(b)] + prog_args).returncode
     print(f"unknown subcommand '{cmd}'", file=sys.stderr)
     return 2
 

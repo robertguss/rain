@@ -2953,6 +2953,7 @@ static void emit_one_closure_fn(Emitter *em, Expr *e) {
     uint32_t id = ++em->closure_seq;
     cd->emit_id = id;
     FILE *o = em->out;
+    emit_line_directive(em, e->line);
     emit_closure_ctx_and_sig(o, cd, id);
     const FnDef *saved_fn = em->cur_fn;
     uint32_t saved_mg = em->managed_count;

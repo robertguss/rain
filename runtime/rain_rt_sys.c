@@ -496,13 +496,17 @@ RainRes_Int_Int rain_tcp_send_buf(const Rain_TcpStream *s, const Rain_ByteBuf *b
 }
 static RainRes_Int_Int rain_tcp_read(int fd, uint8_t *p, uint32_t n, int flags) {
     flags = rain_event_socket_flags(flags);
+    int64_t to_ms = rain_fd_timeout_get(fd);
+    int64_t until = to_ms > 0 ? rain_time_add(rain_monotonic_ms(), to_ms) : -1;
     for (;;) {
         ssize_t r = recv(fd, p, n, flags);
         if (r >= 0) return (RainRes_Int_Int){ .is_ok = true, .ok = r };
         if (errno == EINTR) continue;
         if (errno != EAGAIN && errno != EWOULDBLOCK) return (RainRes_Int_Int){ .err = 1 };
         if (!rain_socket_evented()) return (RainRes_Int_Int){ .err = 12 };
-        int w = rain_event_wait_fd(fd, false, rain_fd_timeout_get(fd));
+        int64_t rem = until < 0 ? 0 : until - rain_monotonic_ms();
+        if (until >= 0 && rem <= 0) return (RainRes_Int_Int){ .err = 12 };
+        int w = rain_event_wait_fd(fd, false, until < 0 ? 0 : rem);
         if (w <= 0) return (RainRes_Int_Int){ .err = w == 0 ? 12 : 1 };
     }
 }
