@@ -89,6 +89,8 @@ typedef struct {
     FILE *cert_out;
     const char *fn_name;
     uint32_t *cert_count;
+    uint32_t *proved_count;
+    uint32_t *dropped_count;
 } IChecker;
 
 typedef struct {
@@ -985,10 +987,23 @@ static void cert_fprint_luf_edges(FILE *out, const IState *s,
     fputc(']', out);
 }
 
+static void cert_record_drop(IChecker *ic, uint32_t line, uint32_t col, const char *kind) {
+    assert(ic != NULL);
+    assert(ic->dropped_count != NULL);
+    (*ic->dropped_count)++;
+    char msg[160];
+    snprintf(msg, sizeof(msg), "cannot emit certificate for proved %s site", kind);
+    diag_add(ic->dl, "R902", line, col, msg,
+             "every proved Wuffs/LUF site must emit a verifiable Lean certificate");
+}
+
 static void cert_begin(IChecker *ic, const char *kind, uint32_t line, uint32_t col) {
     if ((*ic->cert_count)++ > 0u) { fputs(",\n", ic->cert_out); }
     fputs("  {\"kind\":", ic->cert_out);
     cert_fprint_json_str(ic->cert_out, kind);
+    fputs(",\"module\":", ic->cert_out);
+    cert_fprint_json_str(ic->cert_out,
+                         ic->prog->module_name[0] != '\0' ? ic->prog->module_name : "");
     fputs(",\"fn\":", ic->cert_out);
     cert_fprint_json_str(ic->cert_out, ic->fn_name != NULL ? ic->fn_name : "");
     fprintf(ic->cert_out, ",\"line\":%u,\"col\":%u", (unsigned)line, (unsigned)col);
@@ -997,11 +1012,13 @@ static void cert_begin(IChecker *ic, const char *kind, uint32_t line, uint32_t c
 static void cert_emit_arith(IChecker *ic, const IState *s, uint32_t line, uint32_t col,
                             const char *op, Interval a, Interval b, int32_t li, int32_t ri) {
     if (ic->cert_out == NULL || ic->dry_depth > 0u) { return; }
+    (*ic->proved_count)++;
     size_t emark = ic->arena->offset_bytes;
     CertLufEdge *edges = NULL;
     uint32_t ecount = 0u;
     if (strcmp(op, "sub_luf") == 0 && s != NULL && li >= 0 && ri >= 0) {
         if (!luf_collect_chain(ic->arena, s, (uint32_t)li, (uint32_t)ri, &edges, &ecount)) {
+            cert_record_drop(ic, line, col, "arith_safe");
             ic->arena->offset_bytes = emark;
             return;
         }
@@ -1024,6 +1041,7 @@ static void cert_emit_arith(IChecker *ic, const IState *s, uint32_t line, uint32
 static void cert_emit_width(IChecker *ic, uint32_t line, uint32_t col,
                             Interval v, int64_t wlo, int64_t whi) {
     if (ic->cert_out == NULL || ic->dry_depth > 0u) { return; }
+    (*ic->proved_count)++;
     cert_begin(ic, "width_fits", line, col);
     fprintf(ic->cert_out, ",\"v_lo\":%lld,\"v_hi\":%lld,\"w_lo\":%lld,\"w_hi\":%lld}",
             (long long)v.lo, (long long)v.hi, (long long)wlo, (long long)whi);
@@ -1033,6 +1051,7 @@ static void cert_emit_index(IChecker *ic, const IState *s, uint32_t line, uint32
                             Interval idx_iv, int64_t len_lo, int64_t expr_off,
                             const RelLenWit *wit) {
     if (ic->cert_out == NULL || ic->dry_depth > 0u) { return; }
+    (*ic->proved_count)++;
     const char *mode = "interval";
     int32_t iv = -1;
     int32_t av = -1;
@@ -1051,6 +1070,7 @@ static void cert_emit_index(IChecker *ic, const IState *s, uint32_t line, uint32
             mode = "luf_rel";
             if (iv < 0 || av < 0 ||
                 !luf_collect_chain(ic->arena, s, (uint32_t)iv, (uint32_t)av, &edges, &ecount)) {
+                cert_record_drop(ic, line, col, "index_bounds");
                 ic->arena->offset_bytes = emark;
                 return;
             }
@@ -1099,33 +1119,32 @@ static const char *sub_hi_mode_name(SubHiMode m) {
 static void cert_emit_subslice(IChecker *ic, const IState *s, uint32_t line, uint32_t col,
                                const SubsliceCertData *d) {
     if (ic->cert_out == NULL || ic->dry_depth > 0u) { return; }
+    (*ic->proved_count)++;
     size_t emark = ic->arena->offset_bytes;
     CertLufEdge *oe = NULL;
     CertLufEdge *he = NULL;
     uint32_t oc = 0u;
     uint32_t hc = 0u;
     bool ord_luf = (d->ord_mode == SUB_ORD_LUF || d->ord_mode == SUB_ORD_END_LEN_LUF);
+    bool drop = false;
     if (d->ord_mode == SUB_ORD_LUF) {
-        if (d->e_var < 0 || d->s_var < 0 ||
-            !luf_collect_chain(ic->arena, s, (uint32_t)d->e_var, (uint32_t)d->s_var, &oe, &oc)) {
-            ic->arena->offset_bytes = emark;
-            return;
-        }
+        drop = d->e_var < 0 || d->s_var < 0 ||
+               !luf_collect_chain(ic->arena, s, (uint32_t)d->e_var,
+                                  (uint32_t)d->s_var, &oe, &oc);
     } else if (d->ord_mode == SUB_ORD_END_LEN_LUF) {
-        if (d->s_var < 0 || d->ord_anchor < 0 ||
-            !luf_collect_chain(ic->arena, s, (uint32_t)d->s_var,
-                               (uint32_t)d->ord_anchor, &oe, &oc)) {
-            ic->arena->offset_bytes = emark;
-            return;
-        }
+        drop = d->s_var < 0 || d->ord_anchor < 0 ||
+               !luf_collect_chain(ic->arena, s, (uint32_t)d->s_var,
+                                  (uint32_t)d->ord_anchor, &oe, &oc);
     }
-    if (d->hi_mode == SUB_HI_LUF_REL) {
-        if (d->e_var < 0 || d->hi_anchor < 0 ||
-            !luf_collect_chain(ic->arena, s, (uint32_t)d->e_var,
-                               (uint32_t)d->hi_anchor, &he, &hc)) {
-            ic->arena->offset_bytes = emark;
-            return;
-        }
+    if (!drop && d->hi_mode == SUB_HI_LUF_REL) {
+        drop = d->e_var < 0 || d->hi_anchor < 0 ||
+               !luf_collect_chain(ic->arena, s, (uint32_t)d->e_var,
+                                  (uint32_t)d->hi_anchor, &he, &hc);
+    }
+    if (drop) {
+        cert_record_drop(ic, line, col, "subslice_bounds");
+        ic->arena->offset_bytes = emark;
+        return;
     }
     cert_begin(ic, "subslice_bounds", line, col);
     fprintf(ic->cert_out, ",\"s_lo\":%lld,\"s_hi\":%lld,\"e_lo\":%lld,\"e_hi\":%lld",
@@ -1439,6 +1458,9 @@ static void check_wire_view_len(IChecker *ic, const Expr *e, IState *s) {
             resolve_subslice_witness(ic, sl, s, st_iv, en_iv, need, &d);
             if (d.ok_lo && d.ok_ord && d.ok_hi) {
                 cert_emit_subslice(ic, s, e->line, e->col, &d);
+            } else {
+                (*ic->proved_count)++;
+                cert_record_drop(ic, e->line, e->col, "wire_view");
             }
         } else {
             memset(&d, 0, sizeof(d));
@@ -3087,6 +3109,8 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cer
     assert(dl != NULL);
     FILE *cert_out = NULL;
     uint32_t cert_count = 0u;
+    uint32_t proved_count = 0u;
+    uint32_t dropped_count = 0u;
     if (cert_path != NULL) {
         cert_out = fopen(cert_path, "wb");
         if (cert_out == NULL) {
@@ -3102,7 +3126,8 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cer
         if (fn->is_extern || fn->is_derived) { continue; }
         iv_sc.offset_bytes = 0u;
         FILE *fn_certs = i < real_fn_count ? cert_out : NULL;
-        IChecker ic = {&iv_sc, prog, dl, fn->effects, 0u, NULL, fn_certs, fn->name, &cert_count};
+        IChecker ic = {&iv_sc, prog, dl, fn->effects, 0u, NULL, fn_certs, fn->name,
+                       &cert_count, &proved_count, &dropped_count};
         IState *s = istate_new(&iv_sc);
         for (uint32_t p = 0u; p < fn->param_count; p++) {
             istate_push(s, fn->params[p].name, fn->params[p].type_ref, iv_top());
@@ -3111,7 +3136,8 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cer
     }
     for (uint32_t t = 0u; t < prog->test_count; t++) {
         iv_sc.offset_bytes = 0u;
-        IChecker ic = {&iv_sc, prog, dl, 0u, 0u, NULL, cert_out, prog->tests[t].name, &cert_count};
+        IChecker ic = {&iv_sc, prog, dl, 0u, 0u, NULL, cert_out, prog->tests[t].name,
+                       &cert_count, &proved_count, &dropped_count};
         IState *s = istate_new(&iv_sc);
         (void)check_iv_block(&ic, prog->tests[t].body, prog->tests[t].body_count, s);
     }
@@ -3122,6 +3148,9 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cer
         if (fclose(cert_out) != 0 || io_err) {
             diag_add(dl, "R901", 1u, 1u, "failed writing certificate output file",
                      "check disk space and output path permissions");
+        } else if (cert_count != proved_count || dropped_count != 0u) {
+            diag_add(dl, "R902", 1u, 1u, "certificate emission incomplete (emitted != proved)",
+                     "every proved Wuffs/LUF site must emit a verifiable certificate");
         }
     }
 }

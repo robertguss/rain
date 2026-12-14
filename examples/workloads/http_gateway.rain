@@ -13,6 +13,31 @@ value struct GatewayStats {
     ewma_ms: Float64
 }
 
+value struct GatewayAcks {
+    static_ok: Int,
+    traversal_403: Int,
+    proxy_ok: Int,
+    smuggle_400: Int,
+    admin_count: Int,
+    admin_checked: Bool,
+    audit_ok: Bool,
+    bad_status: Bool
+}
+
+value struct GatewayRun {
+    score: Int,
+    stats: GatewayStats,
+    acks: GatewayAcks
+}
+
+fn empty_acks() -> GatewayAcks {
+    return GatewayAcks { static_ok: 0, traversal_403: 0, proxy_ok: 0, smuggle_400: 0, admin_count: 0, admin_checked: false, audit_ok: false, bad_status: false }
+}
+
+fn empty_stats() -> GatewayStats {
+    return GatewayStats { served_ok: 0, served_403: 0, proxy_ok: 0, ewma_ms: 1.0 }
+}
+
 value struct RouteHit {
     route_id: Int,
     hits: Int
@@ -237,13 +262,18 @@ fn check_audit(path: read Bytes) -> Result(Int, Int) with Files {
     return ok(100)
 }
 
-fn run_gateway_scenario() -> Result(Int, Int) {
+fn run_gateway_checked() -> Result(GatewayRun, Int) {
     handle Files with OsFiles {
         let root = try dir_temp()
         let result = run_gateway_in_fixture(read root)
         cleanup_static_root(read root)
         return result
     }
+}
+
+fn run_gateway_scenario() -> Result(Int, Int) {
+    let run = try run_gateway_checked()
+    return ok(run.score)
 }
 
 fn path_err_code(e: PathError) -> Int {
@@ -268,7 +298,7 @@ fn cli_err_code(e: CliError) -> Int {
     }
 }
 
-fn run_gateway_in_fixture(root: read Bytes) -> Result(Int, Int) {
+fn run_gateway_in_fixture(root: read Bytes) -> Result(GatewayRun, Int) {
     let admin_sock = try map_err(Path.join(read root, "admin.sock"), path_err_code)
     let wal_path = try map_err(Path.join(read root, "audit.log"), path_err_code)
     var cli_ok = 0
@@ -299,12 +329,13 @@ fn run_gateway_in_fixture(root: read Bytes) -> Result(Int, Int) {
         if not sim_fault_fired(10) and not sim_fault_fired(2) {
             return err(90)
         }
-        return ok(cli_ok)
+        return ok(GatewayRun { score: cli_ok, stats: empty_stats(), acks: empty_acks() })
     }
     var cli_score: Int = 0
     var admin_ok: Int = 0
     var replies_valid = true
-    with cown stats_c = (GatewayStats { served_ok: 0, served_403: 0, proxy_ok: 0, ewma_ms: 1.0 }) {
+    var acks = empty_acks()
+    with cown stats_c = empty_stats() {
         with cown back_port_c = 0 {
             with cown gw_port_c = 0 {
                 with cown admin_ready_c = 0 {
@@ -469,7 +500,7 @@ fn run_gateway_in_fixture(root: read Bytes) -> Result(Int, Int) {
                                                     }
                                                 }
                                             }
-                                            spawn [gw_port_c, back_port_c, admin_ready_c, admin_sock, proxy_sent_c, stats_c, var cli_score, var admin_ok, var replies_valid] {
+                                            spawn [gw_port_c, back_port_c, admin_ready_c, admin_sock, proxy_sent_c, stats_c, var cli_score, var admin_ok, var replies_valid, var acks] {
                                                 let gp = when (read gw_port_c) {
                                                     if gw_port_c == 0 {
                                                         retry
@@ -488,11 +519,14 @@ fn run_gateway_in_fixture(root: read Bytes) -> Result(Int, Int) {
                                                                             if st == 200 {
                                                                                 if body_equals(read rb, "<h1>Rain v0.6 Gateway</h1>") {
                                                                                     cli_score = cli_score +% 200
+                                                                                    acks.static_ok = acks.static_ok +% 1
                                                                                 } else {
                                                                                     replies_valid = false
+                                                                                    acks.bad_status = true
                                                                                 }
                                                                             } else if not ((st == 403 and sim_fault_fired(2)) or ((st == 404 or st == 503) and (sim_fault_fired(10) or sim_fault_fired(2)))) {
                                                                                 replies_valid = false
+                                                                                acks.bad_status = true
                                                                             }
                                                                             done = true
                                                                         }
@@ -519,8 +553,10 @@ fn run_gateway_in_fixture(root: read Bytes) -> Result(Int, Int) {
                                                                         ok(st) => {
                                                                             if st == 403 {
                                                                                 cli_score = cli_score +% 200
+                                                                                acks.traversal_403 = acks.traversal_403 +% 1
                                                                             } else if not (st == 503 and (sim_fault_fired(10) or sim_fault_fired(2))) {
                                                                                 replies_valid = false
+                                                                                acks.bad_status = true
                                                                             }
                                                                             done = true
                                                                         }
@@ -548,11 +584,14 @@ fn run_gateway_in_fixture(root: read Bytes) -> Result(Int, Int) {
                                                                             if st == 200 {
                                                                                 if body_equals(read rb, "backend-payload:/api/data") {
                                                                                     cli_score = cli_score +% 200
+                                                                                    acks.proxy_ok = acks.proxy_ok +% 1
                                                                                 } else {
                                                                                     replies_valid = false
+                                                                                    acks.bad_status = true
                                                                                 }
                                                                             } else if not ((st == 502 and (sim_fault_fired(11) or sim_fault_fired(2))) or (st == 503 and (sim_fault_fired(10) or sim_fault_fired(2)))) {
                                                                                 replies_valid = false
+                                                                                acks.bad_status = true
                                                                             }
                                                                             done = true
                                                                         }
@@ -585,8 +624,10 @@ fn run_gateway_in_fixture(root: read Bytes) -> Result(Int, Int) {
                                                                                     ok(status) => {
                                                                                         if status == 400 {
                                                                                             cli_score = cli_score +% 200
+                                                                                            acks.smuggle_400 = acks.smuggle_400 +% 1
                                                                                         } else {
                                                                                             replies_valid = false
+                                                                                            acks.bad_status = true
                                                                                         }
                                                                                     }
                                                                                     err(_) => {
@@ -650,10 +691,13 @@ fn run_gateway_in_fixture(root: read Bytes) -> Result(Int, Int) {
                                                                                         let expected = when (read stats_c) {
                                                                                             yield stats_c.served_ok +% stats_c.served_403
                                                                                         }
+                                                                                        acks.admin_checked = true
+                                                                                        acks.admin_count = count
                                                                                         if count == expected {
                                                                                             admin_ok = 100
                                                                                         } else {
                                                                                             replies_valid = false
+                                                                                            acks.bad_status = true
                                                                                         }
                                                                                     }
                                                                                     err(_) => {
@@ -683,7 +727,19 @@ fn run_gateway_in_fixture(root: read Bytes) -> Result(Int, Int) {
                 }
             }
         }
-        if not replies_valid {
+        let final_stats = when (read stats_c) {
+            yield stats_c
+        }
+        if not replies_valid or acks.bad_status {
+            return err(90)
+        }
+        if final_stats.served_ok < acks.static_ok +% acks.proxy_ok or
+        final_stats.proxy_ok < acks.proxy_ok or
+        final_stats.served_403 < acks.traversal_403 {
+            return err(90)
+        }
+        if acks.admin_checked and
+        final_stats.served_ok +% final_stats.served_403 < acks.admin_count {
             return err(90)
         }
         var sort_score = 0
@@ -709,20 +765,19 @@ fn run_gateway_in_fixture(root: read Bytes) -> Result(Int, Int) {
             match audit {
                 ok(points) => {
                     audit_ok = points
+                    acks.audit_ok = points == 100
                 }
                 err(e) => {
                     return err(e)
                 }
             }
         }
-        let stats_bonus = when (read stats_c) {
-            var b = 0
-            if stats_c.served_ok >= 2 and stats_c.served_403 >= 1 and stats_c.proxy_ok >= 1 and stats_c.ewma_ms > 0.0 {
-                b = 100
-            }
-            yield b
+        var stats_bonus = 0
+        if final_stats.served_ok >= 2 and final_stats.served_403 >= 1 and final_stats.proxy_ok >= 1 and final_stats.ewma_ms > 0.0 {
+            stats_bonus = 100
         }
-        return ok(cli_ok +% cli_score +% admin_ok +% sort_score +% audit_ok +% stats_bonus)
+        let total = cli_ok +% cli_score +% admin_ok +% sort_score +% audit_ok +% stats_bonus
+        return ok(GatewayRun { score: total, stats: final_stats, acks: acks })
     }
 }
 
@@ -732,13 +787,28 @@ fn main() -> Int {
 }
 
 test "v06d_http_gateway_capstone" {
-    let r = run_gateway_scenario()
+    let r = run_gateway_checked()
     match r {
-        ok(score) => {
+        ok(run) => {
+            expect(not run.acks.bad_status)
+            expect(run.stats.served_ok >= run.acks.static_ok +% run.acks.proxy_ok)
+            expect(run.stats.proxy_ok >= run.acks.proxy_ok)
+            expect(run.stats.served_403 >= run.acks.traversal_403)
+            if run.acks.admin_checked {
+                expect(run.stats.served_ok +% run.stats.served_403 >= run.acks.admin_count)
+            }
             if not sim_fault_fired(2) and not sim_fault_fired(10) and not sim_fault_fired(11) {
-                expect_eq(score, 1300)
+                expect_eq(run.score, 1300)
+                expect_eq(run.acks.static_ok, 1)
+                expect_eq(run.acks.traversal_403, 1)
+                expect_eq(run.acks.proxy_ok, 1)
+                expect_eq(run.acks.smuggle_400, 1)
+                expect(run.acks.admin_checked and run.acks.audit_ok)
+                expect_eq(run.stats.served_ok, 2)
+                expect_eq(run.stats.served_403, 1)
+                expect_eq(run.stats.proxy_ok, 1)
             } else {
-                expect(score >= 100 and score <= 1300)
+                expect(run.score >= 100 and run.score <= 1300)
             }
         }
         err(e) => {

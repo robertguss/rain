@@ -8,8 +8,8 @@ This document is the locked macro remediation roadmap for Rain (`0.8.2-dev`, unb
 
 ## Current Baseline (`0.8.2-dev`)
 
-- **Working core:** Zero-dependency C17 Stage-0 compiler (`22` `src/*.c` modules with declarative `211`-entry builtin registry and high-water `RainArena` scratch tracking), extracted C17 runtime archive (`11` `runtime/*.c` modules), global content-addressed LRU cache (`~/.cache/rain`, `0` bytes repo bloat), relocatable CLI (`bin/rain`, `tools/install_prefix.py`, `packaging/homebrew/rain.rb`), audited FFI manifest/constructor/FP-state checks, entry-module OS capability enforcement, uninstantiated generic template checking, GNU Bison IELR(1) conflict-freedom oracle with differential `src/parse.c` parity, `38` Lean 4 locked theorems + `18` tamper checks, dual TLA+ TLC models, `12` pure-Rain `std/` modules, `43` examples passing under ASan/UBSan/TSan and VOPR simulation, and a `< 2` minute `--tier fast` verification loop (`112.4s`).
-- **Remaining remediation backlog (Phases 2–4):** Weakened VOPR/certificate/repair checks, workload-shaped `std/` & CLI/runtime resilience gaps, and the deferred Phase 4 self-hosting decision gate.
+- **Working core:** Zero-dependency C17 Stage-0 compiler (`22` `src/*.c` modules with declarative `211`-entry builtin registry, high-water `RainArena` scratch tracking, and multi-module `--emit-certs` with `R902` site completeness), extracted C17 runtime archive (`11` `runtime/*.c` modules with fail-loud `RAIN_SIM_EV_MAX` overflow), global content-addressed LRU cache (`~/.cache/rain`, `0` bytes repo bloat), relocatable CLI (`bin/rain`, `tools/install_prefix.py`, `packaging/homebrew/rain.rb`), audited FFI manifest/constructor/FP-state checks, entry-module OS capability enforcement, uninstantiated generic template checking, GNU Bison IELR(1) conflict-freedom oracle with differential `src/parse.c` parity, `38` locked Lean 4 theorems (`33` core proofs + `5` structural lemmas, `18` tamper checks), strengthened dual TLA+ TLC models (`4` negative ablations), reproducible `benchmarks/` harness, `12` pure-Rain `std/` modules, `43` examples passing under ASan/UBSan/TSan and mutation-tested VOPR simulation, and a `~2` minute `--tier fast` verification loop (`131.3s` with all Phase 2 suites).
+- **Remaining remediation backlog (Phases 3–4):** Runtime resilience (`IoUring`/blocking syscalls, `--release` alloc atomics, musl `proc_run`, FD/VMA limits, `abort()` cleanup), tooling (`rain lsp`/`diff`/`mcp`), general-purpose `std/` cleanup, and the deferred Phase 4 self-hosting decision gate.
 
 ---
 
@@ -48,25 +48,25 @@ Cut architectural drag and restored a fast edit-verify loop.
 
 ---
 
-## Phase 2 — Real Verification Rigor (Replace Theater with Signal) *(Next — requires `/plan`)*
+## Phase 2 — Real Verification Rigor (Replace Theater with Signal) *(Complete)*
 
-Make every formal, simulation, repair, and performance claim independently verifiable and hard to game.
+Replaced weakened checks with mutation-tested invariants, multi-module certificate completeness, strengthened formal models, and reproducible benchmarks.
 
-- [ ] **Harden VOPR & workload assertions:**
-  - Fail loudly (never silently disable fault injection) when `RAIN_SIM_EV_MAX` (`4,096`) is exceeded in `runtime/rain_rt_sim.c`.
-  - Upgrade `examples/workloads/http_gateway.rain` and `examples/workloads/edge_proxy.rain` to verify exact acknowledged-request invariants (matching `resp_db.rain`) paired with negative mutation controls.
-  - Stop describing plaintext-transport `edge_proxy` simulation as TLS VOPR (either run OpenSSL memory-BIO TLS under simulation or label it explicitly as plaintext-transport proxy VOPR).
-- [ ] **Honest `--emit-certs`, Lean, and TLA+ coverage:**
-  - Emit and verify Wuffs/LUF certificates across **all imported modules** (not entry-only) and enforce site completeness (`emitted_certs == proved_sites`, failing on silent drops).
-  - Audit `formal/RainCore.lean` and separate core proofs from trivial helper lemmas in reporting; remove or strengthen `RainCownRuntime.tla` so it actually models lock sorting and contention.
-- [ ] **Reproducible benchmarks & genuine repair tests:**
-  - Commit reproducible benchmark harnesses under `benchmarks/` (including any external-language baselines if published in docs); never cite unversioned `/tmp` runs in repo docs.
-  - Replace hardcoded fixtures in `tests/pr8_phase3_repair.py` with real hint-driven repair + execution checks (or drop the `RepairSafety` label).
-- [ ] **Exit gate:** Every metric published in `README.md` or `docs/` reproduces from a single committed repo command, VOPR workloads fail on deliberate invariant mutations, and `--emit-certs` verifies complete multi-module builds.
+- [x] **Hardened VOPR & workload assertions:**
+  - `runtime/rain_rt_sim.c` and `tools/rain_sim.py` fail loudly (`RAIN_SIM_OVERFLOW`, `rc=98`, `"overflow": true`, no silent disablement or misleading shrink) whenever `RAIN_SIM_EV_MAX` (`4,096`) is exceeded.
+  - Upgraded `examples/workloads/http_gateway.rain` and `examples/workloads/edge_proxy.rain` to enforce unconditional acknowledged-request invariants (`GatewayAcks` / `ClientAcks`, security & rate-limit ceilings, server accounting cross-checks even under faults), verified by `6/6` negative VOPR mutation controls in [`tests/pr12_phase2_rigor.py`](../tests/pr12_phase2_rigor.py).
+  - Explicitly separated native OpenSSL 3 TLS 1.3 verification (`tests/pr7_tls.py`, `tests/pr7_edge.py`) from **plaintext-transport proxy VOPR** simulation across tests and docs.
+- [x] **Honest `--emit-certs`, Lean, and TLA+ coverage:**
+  - Upgraded `tools/rain.py` (`run_check`) and `src/interval.c` to emit and Lean-verify Wuffs/LUF certificates across **all imported modules** (`503/503` corpus certs across `9` modules on `edge_proxy.rain`, up from `204` entry-only) and enforce site completeness (`cert_count == proved_count && dropped_count == 0`, failing with `R902` on any drop).
+  - Classified `formal/kernel_check.py`'s `38` locked theorems honestly into `33` core proofs + `5` structural lemmas without modifying `formal/baseline.json`; strengthened `formal/tla/RainCownRuntime.tla` to model true opposite-order ABBA contention (`1,329` distinct states, up from `247`) with two live negative TLC ablations (unsorted ABBA deadlock + dropped version bump lost wakeup).
+- [x] **Reproducible benchmarks & genuine hint-driven repair checks:**
+  - Committed single-command reproducible benchmark harness in [`benchmarks/run_benchmarks.py`](../benchmarks/run_benchmarks.py) and [`benchmarks/README.md`](../benchmarks/README.md) (compiler latency/RSS/minflt, Rain `--release` vs C17 `-O3` Wuffs checksum, `Map` churn, `Sort.sort_by`, optional TLS 1.3 `edge_proxy`, `0` bytes repo bloat).
+  - Replaced `RepairSafety` in [`tests/pr8_phase3_repair.py`](../tests/pr8_phase3_repair.py) with `DiagnosticFixHint`: `10` genuinely hint-driven programmatic auto-repairs + `8` guidance refactors (`18/18` statically checked AND executed under ASan/UBSan + `2` negative hint-dependence checks).
+- [x] **Exit gate:** Permanent suite [`tests/pr12_phase2_rigor.py`](../tests/pr12_phase2_rigor.py) wired into `tests/run_all.py`; full `tests/run_all.py --tier fast` passed in `131.3s` (`2m11s`, `jobs=8`) with `0` comments (including `benchmarks/`), TigerStyle (`1,210` C fns `<= 70` lines, `760` assertions), and `0` bytes repo bloat.
 
 ---
 
-## Phase 3 — Runtime Resilience, Real Tooling & General-Purpose `std/` *(Pending `/plan`)*
+## Phase 3 — Runtime Resilience, Real Tooling & General-Purpose `std/` *(Next — requires `/plan`)*
 
 Turn prototype runtime, editor tooling, and workload-shaped `std/` modules into dependable systems foundations.
 

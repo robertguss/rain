@@ -87,6 +87,16 @@ LOCKED_THEOREMS = [
     "RainCore.tagged_view_matches_probe",
 ]
 
+STRUCTURAL_LEMMAS = {
+    "RainCore.wrong_arena_handle_impossible",
+    "RainCore.handler_discharges_net_effect",
+    "RainCore.tombstone_sep_comm",
+    "RainCore.frozen_arena_read_preserves_state",
+    "RainCore.isolate_discharges_panic_effect",
+}
+
+CORE_THEOREMS = [t for t in LOCKED_THEOREMS if t not in STRUCTURAL_LEMMAS]
+
 MOD_PFX = r"(?:(?:private|protected|noncomputable|partial|opaque)\s+)*"
 DECL_KWS = (
     r"(?:abbrev|inductive|structure|def|theorem|lemma|instance|class|axiom|namespace|section)"
@@ -481,9 +491,16 @@ def main() -> int:
         return 1
     nt = len(baseline["theorems"])
     nd = len(baseline["definitions"])
+    if len(CORE_THEOREMS) + len(STRUCTURAL_LEMMAS) != len(LOCKED_THEOREMS):
+        print("FAIL [KernelCheck]: theorem classification partition mismatch")
+        return 1
+    if set(CORE_THEOREMS) | STRUCTURAL_LEMMAS != set(LOCKED_THEOREMS):
+        print("FAIL [KernelCheck]: theorem classification coverage mismatch")
+        return 1
     print(
-        f"PASS [KernelCheck] {nt}/{nt} locked theorems + {nd}/{nd} locked definitions verified "
-        f"(0 sorry, constructive/propext only)"
+        f"PASS [KernelCheck] {nt}/{nt} locked theorems "
+        f"({len(CORE_THEOREMS)} core proofs + {len(STRUCTURAL_LEMMAS)} structural lemmas) "
+        f"+ {nd}/{nd} locked definitions verified (0 sorry, constructive/propext only)"
     )
 
     if "--test-tamper" in sys.argv:

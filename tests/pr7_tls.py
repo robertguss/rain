@@ -240,7 +240,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rain-v07c-tls-") as tmp:
         native_tls(pathlib.Path(tmp), env)
         faults = simulate_tls(env)
-    print(f"PASS TLS 1.3 HTTPS, SIGINT/SIGTERM drain, peer checks and 50 VOPR seeds ({faults} faults)")
+    print(
+        f"PASS TLS 1.3 HTTPS (native), SIGINT/SIGTERM drain, peer checks and "
+        f"50 plaintext-transport VOPR seeds ({faults} faults)"
+    )
 
 
 if __name__ == "__main__":

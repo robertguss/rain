@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import tomllib
 from typing import Dict, List, Set, Tuple
 
@@ -1504,35 +1505,56 @@ def run_check(
     order, deps_map = collect_module_order(src_path)
     entry_resolved = src_path.resolve()
     iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
-    for mod in order:
-        if mod != entry_resolved:
-            dep_ifaces = [iface_cache[d] for d in deps_map[mod]]
-            iface_cache[mod] = ensure_iface(
-                rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments
-            )
-            m_args = [str(rainc), "check", "--mode", "obj"] + (["--json"] if as_json else [])
-            if forbid_comments:
-                m_args.append("--forbid-comments")
-            for ipath, _ in dep_ifaces:
-                m_args += ["-I", str(ipath)]
-            m_args.append(str(mod))
-            m_res = subprocess.run(m_args, capture_output=True, text=True)
-            if m_res.returncode != 0:
-                sys.stdout.write(m_res.stdout)
-                sys.stderr.write(m_res.stderr)
-                enforce_lru(root, pinned)
-                return m_res.returncode
-    c_args = [str(rainc), "check"] + (["--json"] if as_json else [])
-    if forbid_comments:
-        c_args.append("--forbid-comments")
-    if emit_certs is not None:
-        c_args += ["--emit-certs", str(emit_certs)]
-    for d in deps_map[entry_resolved]:
-        c_args += ["-I", str(iface_cache[d][0])]
-    c_args.append(str(src_path))
-    result = subprocess.run(c_args).returncode
-    enforce_lru(root, pinned)
-    return result
+    cert_dir_ctx = (
+        tempfile.TemporaryDirectory(prefix="rain-certs-")
+        if emit_certs is not None
+        else None
+    )
+    merged_certs: List[Dict[str, object]] = []
+    try:
+        cert_tmp = pathlib.Path(cert_dir_ctx.name) if cert_dir_ctx is not None else None
+        for idx, mod in enumerate(order):
+            if mod != entry_resolved:
+                dep_ifaces = [iface_cache[d] for d in deps_map[mod]]
+                iface_cache[mod] = ensure_iface(
+                    rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments
+                )
+                m_args = [str(rainc), "check", "--mode", "obj"] + (["--json"] if as_json else [])
+                if forbid_comments:
+                    m_args.append("--forbid-comments")
+                mod_cert = cert_tmp / f"mod_{idx}.certs.json" if cert_tmp is not None else None
+                if mod_cert is not None:
+                    m_args += ["--emit-certs", str(mod_cert)]
+                for ipath, _ in dep_ifaces:
+                    m_args += ["-I", str(ipath)]
+                m_args.append(str(mod))
+                m_res = subprocess.run(m_args, capture_output=True, text=True)
+                if m_res.returncode != 0:
+                    sys.stdout.write(m_res.stdout)
+                    sys.stderr.write(m_res.stderr)
+                    enforce_lru(root, pinned)
+                    return m_res.returncode
+                if mod_cert is not None:
+                    merged_certs.extend(json.loads(mod_cert.read_text(encoding="utf-8")))
+        c_args = [str(rainc), "check"] + (["--json"] if as_json else [])
+        if forbid_comments:
+            c_args.append("--forbid-comments")
+        entry_cert = cert_tmp / "entry.certs.json" if cert_tmp is not None else None
+        if entry_cert is not None:
+            c_args += ["--emit-certs", str(entry_cert)]
+        for d in deps_map[entry_resolved]:
+            c_args += ["-I", str(iface_cache[d][0])]
+        c_args.append(str(src_path))
+        result = subprocess.run(c_args).returncode
+        if result == 0 and emit_certs is not None and entry_cert is not None:
+            merged_certs.extend(json.loads(entry_cert.read_text(encoding="utf-8")))
+            emit_certs.parent.mkdir(parents=True, exist_ok=True)
+            emit_certs.write_text(json.dumps(merged_certs, indent=2) + "\n", encoding="utf-8")
+        enforce_lru(root, pinned)
+        return result
+    finally:
+        if cert_dir_ctx is not None:
+            cert_dir_ctx.cleanup()
 
 
 def run_inspect(

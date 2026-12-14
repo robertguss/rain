@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import pathlib
@@ -52,7 +53,7 @@ fn main() -> Int {
 """
 
 
-def run_emit_and_verify(src: pathlib.Path, out_json: pathlib.Path) -> List[Dict[str, Any]]:
+def run_emit_only(src: pathlib.Path, out_json: pathlib.Path) -> List[Dict[str, Any]]:
     r = subprocess.run(
         [sys.executable, "-B", str(RAIN), "check", "--emit-certs", str(out_json), str(src)],
         cwd=REPO,
@@ -62,14 +63,17 @@ def run_emit_and_verify(src: pathlib.Path, out_json: pathlib.Path) -> List[Dict[
     assert r.returncode == 0, f"rain check --emit-certs failed on {src}:\n{r.stdout}\n{r.stderr}"
     certs = json.loads(out_json.read_text(encoding="utf-8"))
     assert isinstance(certs, list) and len(certs) > 0, f"no certificates emitted for {src}"
+    return certs
+
+
+def run_verify_certs(certs_json: pathlib.Path, label: str) -> None:
     v = subprocess.run(
-        [sys.executable, "-B", str(CHECK_CERTS), str(out_json)],
+        [sys.executable, "-B", str(CHECK_CERTS), str(certs_json)],
         cwd=REPO,
         text=True,
         capture_output=True,
     )
-    assert v.returncode == 0, f"Lean check_certs failed on {src}:\n{v.stdout}\n{v.stderr}"
-    return certs
+    assert v.returncode == 0, f"Lean check_certs failed on {label}:\n{v.stdout}\n{v.stderr}"
 
 
 def assert_tamper_rejected(
@@ -103,21 +107,42 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="rain-certs-") as td:
         tmp = pathlib.Path(td)
+        all_corpus_certs: List[Dict[str, Any]] = []
         for rel in CORPUS:
             src = REPO / rel
             out_json = tmp / (src.stem + ".certs.json")
-            certs = run_emit_and_verify(src, out_json)
+            certs = run_emit_only(src, out_json)
             all_certs_by_file[rel] = certs
+            all_corpus_certs.extend(certs)
             total_certs += len(certs)
             for c in certs:
+                assert isinstance(c.get("module"), str) and c["module"], (
+                    f"missing module metadata on cert in {rel}: {c}"
+                )
                 k = c["kind"]
                 class_totals[k] = class_totals.get(k, 0) + 1
                 if c.get("luf_edges") or c.get("hi_luf_edges"):
                     luf_total += 1
 
+        edge_mods = {c["module"] for c in all_certs_by_file["examples/workloads/edge_proxy.rain"]}
+        assert "EdgeProxy" in edge_mods and len(edge_mods) >= 5, (
+            f"expected multi-module certs for edge_proxy.rain, got {sorted(edge_mods)}"
+        )
+        telem_mods = {
+            c["module"] for c in all_certs_by_file["examples/workloads/telemetry_node.rain"]
+        }
+        assert "TelemetryNode" in telem_mods and len(telem_mods) >= 3, (
+            f"expected multi-module certs for telemetry_node.rain, got {sorted(telem_mods)}"
+        )
+
         synth_src = tmp / "luf_multihop.rain"
         synth_src.write_text(SYNTHETIC_LUF_RAIN, encoding="utf-8")
-        synth_certs = run_emit_and_verify(synth_src, tmp / "luf_multihop.certs.json")
+        synth_certs = run_emit_only(synth_src, tmp / "luf_multihop.certs.json")
+        combined_json = tmp / "combined.certs.json"
+        combined_json.write_text(
+            json.dumps(all_corpus_certs + synth_certs), encoding="utf-8"
+        )
+        run_verify_certs(combined_json, "corpus + luf_multihop")
         assert any(
             c["kind"] == "index_bounds"
             and c.get("witness_mode") == "luf_rel"
@@ -143,23 +168,20 @@ def main() -> int:
         arith_c = next(c for c in wuffs_certs if c["kind"] == "arith_safe" and c["op"] == "add")
         bad_arith = copy.deepcopy(arith_c)
         bad_arith["a_hi"] = 9223372036854775807
-        assert_tamper_rejected(tmp, "arith_overflow", arith_c, bad_arith)
-
         width_c = next(c for c in telem_certs if c["kind"] == "width_fits")
         bad_width = copy.deepcopy(width_c)
         bad_width["v_hi"] = bad_width["w_hi"] + 1
-        assert_tamper_rejected(tmp, "width_exceeds", width_c, bad_width)
 
         idx_c = next(
-            c for c in wuffs_certs if c["kind"] == "index_bounds" and c["witness_mode"] == "rel_direct"
+            c
+            for c in wuffs_certs
+            if c["kind"] == "index_bounds" and c["witness_mode"] == "rel_direct"
         )
         bad_idx_lo = copy.deepcopy(idx_c)
         bad_idx_lo["i_lo"] = -1
-        assert_tamper_rejected(tmp, "index_neg_lo", idx_c, bad_idx_lo)
 
         bad_idx_rel = copy.deepcopy(idx_c)
         bad_idx_rel["rel_offset"] = bad_idx_rel["expr_offset"]
-        assert_tamper_rejected(tmp, "index_bad_rel", idx_c, bad_idx_rel)
 
         luf_sub = next(
             c
@@ -170,24 +192,39 @@ def main() -> int:
         )
         bad_sub_lo = copy.deepcopy(luf_sub)
         bad_sub_lo["s_lo"] = -1
-        assert_tamper_rejected(tmp, "subslice_neg_start", luf_sub, bad_sub_lo)
 
         bad_luf_delta = copy.deepcopy(luf_sub)
         bad_luf_delta["luf_edges"][0]["delta"] = -bad_luf_delta["luf_edges"][0]["delta"]
-        assert_tamper_rejected(tmp, "luf_flipped_delta", luf_sub, bad_luf_delta)
 
         bad_luf_link = copy.deepcopy(luf_sub)
         bad_luf_link["luf_edges"][0]["lhs"] = "tampered#999"
-        assert_tamper_rejected(tmp, "luf_broken_chain", luf_sub, bad_luf_link)
 
         bad_need = copy.deepcopy(luf_sub)
         bad_need["need_len"] = bad_need["luf_edges"][0]["delta"] + 1
-        assert_tamper_rejected(tmp, "wire_view_need_exceeds", luf_sub, bad_need)
+
+        tamper_cases = [
+            ("arith_overflow", arith_c, bad_arith),
+            ("width_exceeds", width_c, bad_width),
+            ("index_neg_lo", idx_c, bad_idx_lo),
+            ("index_bad_rel", idx_c, bad_idx_rel),
+            ("subslice_neg_start", luf_sub, bad_sub_lo),
+            ("luf_flipped_delta", luf_sub, bad_luf_delta),
+            ("luf_broken_chain", luf_sub, bad_luf_link),
+            ("wire_view_need_exceeds", luf_sub, bad_need),
+        ]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(assert_tamper_rejected, tmp, nm, base, bad)
+                for nm, base, bad in tamper_cases
+            ]
+            for fut in futs:
+                fut.result()
 
     summary = ", ".join(f"{k}={v}" for k, v in sorted(class_totals.items()))
     print(
-        f"PASS [v0.8b Wuffs/LUF Lean certs] {total_certs}/{total_certs} corpus certs "
-        f"({summary}, luf={luf_total}) + multi-hop LUF + 8 negative JSON tampers rejected"
+        f"PASS [v0.8b Wuffs/LUF Lean certs] {total_certs}/{total_certs} multi-module corpus certs "
+        f"({summary}, luf={luf_total}, edge_mods={len(edge_mods)}) + multi-hop LUF + "
+        f"8 negative JSON tampers rejected"
     )
     return 0
 

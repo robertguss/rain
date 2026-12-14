@@ -7,20 +7,32 @@ VARIABLES pc, owner, bal, version, snap1, snap2, waiters, waitMu, sleeping
 
 vars == <<pc, owner, bal, version, snap1, snap2, waiters, waitMu, sleeping>>
 
-First(t) ==
+Req1(t) ==
+    IF t = 2 THEN 2
+    ELSE IF t = 3 THEN 1
+    ELSE 3
+
+Req2(t) ==
     IF t = 2 THEN 1
+    ELSE IF t = 3 THEN 2
     ELSE 2
 
+First(t) ==
+    IF Req1(t) <= Req2(t) THEN Req1(t)
+    ELSE Req2(t)
+
 Second(t) ==
-    IF t = 2 THEN 2
-    ELSE 3
+    IF Req1(t) <= Req2(t) THEN Req2(t)
+    ELSE Req1(t)
 
 Src(t) ==
     IF t = 2 THEN 2
+    ELSE IF t = 3 THEN 2
     ELSE 3
 
 Dst(t) ==
     IF t = 2 THEN 1
+    ELSE IF t = 3 THEN 1
     ELSE 2
 
 Init ==
@@ -35,7 +47,7 @@ Init ==
     /\ sleeping = [t \in Threads |-> FALSE]
 
 MutAcquireFirst(t) ==
-    /\ t \in {2, 3}
+    /\ t \in Threads \ {1}
     /\ pc[t] = "idle"
     /\ owner[First(t)] = 0
     /\ owner' = [owner EXCEPT ![First(t)] = t]
@@ -43,7 +55,7 @@ MutAcquireFirst(t) ==
     /\ UNCHANGED <<bal, version, snap1, snap2, waiters, waitMu, sleeping>>
 
 MutAcquireSecondAndTransfer(t) ==
-    /\ t \in {2, 3}
+    /\ t \in Threads \ {1}
     /\ pc[t] = "lock1"
     /\ owner[Second(t)] = 0
     /\ owner' = [owner EXCEPT ![Second(t)] = t]
@@ -54,7 +66,7 @@ MutAcquireSecondAndTransfer(t) ==
     /\ UNCHANGED <<version, snap1, snap2, waiters, waitMu, sleeping>>
 
 MutBumpAndRelease(t) ==
-    /\ t \in {2, 3}
+    /\ t \in Threads \ {1}
     /\ pc[t] = "lock2"
     /\ version' = [version EXCEPT ![First(t)] = @ + 1, ![Second(t)] = @ + 1]
     /\ owner' = [owner EXCEPT ![Second(t)] = 0, ![First(t)] = 0]
@@ -62,7 +74,7 @@ MutBumpAndRelease(t) ==
     /\ UNCHANGED <<bal, snap1, snap2, waiters, waitMu, sleeping>>
 
 MutNotifyCheck(t) ==
-    /\ t \in {2, 3}
+    /\ t \in Threads \ {1}
     /\ pc[t] = "notify_check"
     /\ IF waiters = 0
        THEN /\ pc' = [pc EXCEPT ![t] = "done"]
@@ -73,7 +85,7 @@ MutNotifyCheck(t) ==
             /\ UNCHANGED <<owner, bal, version, snap1, snap2, waiters, sleeping>>
 
 MutBroadcastAndUnlock(t) ==
-    /\ t \in {2, 3}
+    /\ t \in Threads \ {1}
     /\ pc[t] = "notify_broadcast"
     /\ waitMu = t
     /\ sleeping' = [u \in Threads |-> FALSE]
@@ -163,7 +175,7 @@ StutterDone ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ \E t \in {2, 3} :
+    \/ \E t \in Threads \ {1} :
            MutAcquireFirst(t)
         \/ MutAcquireSecondAndTransfer(t)
         \/ MutBumpAndRelease(t)
@@ -195,7 +207,7 @@ TypeOK ==
     /\ sleeping \in [Threads -> BOOLEAN]
 
 CanonicalOrder ==
-    \A t \in {2, 3} :
+    \A t \in Threads \ {1} :
         pc[t] = "lock2" => (First(t) < Second(t) /\ owner[First(t)] = t /\ owner[Second(t)] = t)
 
 LockHierarchyDisjoint ==

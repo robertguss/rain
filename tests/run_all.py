@@ -23,6 +23,7 @@ RAIN_CLI = REPO_ROOT / "tools" / "rain.py"
 
 def run_cmd(cmd: List[str], env: dict | None = None) -> subprocess.CompletedProcess[str]:
     merged = os.environ.copy()
+    merged["PYTHONDONTWRITEBYTECODE"] = "1"
     if env:
         merged.update(env)
     return subprocess.run(cmd, cwd=REPO_ROOT, text=True, capture_output=True, env=merged)
@@ -137,6 +138,7 @@ def audit_zero_comments() -> None:
         REPO_ROOT / "formal",
         REPO_ROOT / "examples",
         REPO_ROOT / "std",
+        REPO_ROOT / "benchmarks",
         REPO_ROOT / "tests",
     ]
     violations: List[str] = []
@@ -167,7 +169,7 @@ def audit_zero_comments() -> None:
                 violations.append(f"{rel}: comment token at line(s) {sorted(set(lines))}")
     if violations:
         raise AssertionError("Zero-comment audit failed:\n" + "\n".join(violations))
-    print("PASS [zero-comment audit] 0 comments across src/ runtime/ tools/ grammar/ formal/ examples/ std/ tests/")
+    print("PASS [zero-comment audit] 0 comments across src/ runtime/ tools/ grammar/ formal/ examples/ std/ benchmarks/ tests/")
 
 
 WAL_EXAMPLES = {
@@ -6220,6 +6222,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr9_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr10_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr11_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr12_*.py"))
         scale_suite = "pr8_phase2_scale.py"
         parallel_suites = [s for s in suites if s != scale_suite]
         heavy_first = [
@@ -6231,6 +6234,8 @@ def main() -> int:
             "pr7_tls.py",
             "pr7_spawn.py",
             "pr11_phase1_hygiene.py",
+            "pr12_phase2_rigor.py",
+            "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",
         ]
@@ -6251,14 +6256,20 @@ def main() -> int:
                 print(out, flush=True)
 
         jobs: List[Tuple[str, Callable[[pathlib.Path], None]]] = [
+            ("formal/kernel_check.py", run_kernel_check),
             ("shared_wal_group", shared_wal_group),
-            ("tsan_pure", lambda c: check_boc_multithread_tsan(c, only_wal=False)),
-            ("inline_tests_pure", lambda c: check_inline_tests(c, only_wal=False)),
-            ("cutoff_and_encap", check_cutoff_and_encapsulation),
+            (
+                "pr7_edge.py",
+                lambda c, ex=["--seeds", edge_seeds]: run_subprocess_suite("pr7_edge.py", ex, c),
+            ),
+            ("pr9_containers.py", lambda c: run_subprocess_suite("pr9_containers.py", [], c)),
+            ("negative_positive", check_negative_and_positive_cases),
             ("examples_chunk_0", lambda c, s=ex_chunks[0]: check_examples(c, only=s)),
             ("examples_chunk_1", lambda c, s=ex_chunks[1]: check_examples(c, only=s)),
             ("examples_chunk_2", lambda c, s=ex_chunks[2]: check_examples(c, only=s)),
-            ("formal/kernel_check.py", run_kernel_check),
+            ("tsan_pure", lambda c: check_boc_multithread_tsan(c, only_wal=False)),
+            ("inline_tests_pure", lambda c: check_inline_tests(c, only_wal=False)),
+            ("cutoff_and_encap", check_cutoff_and_encapsulation),
             (
                 "formal/tla/check_tla.py",
                 lambda _c: run_command_gate(
@@ -6275,15 +6286,15 @@ def main() -> int:
             ),
         ]
         for suite in ordered_suites:
-            extra = ["--seeds", edge_seeds] if suite == "pr7_edge.py" else []
-            jobs.append((suite, lambda c, s=suite, ex=extra: run_subprocess_suite(s, ex, c)))
+            if suite in ("pr7_edge.py", "pr9_containers.py"):
+                continue
+            jobs.append((suite, lambda c, s=suite: run_subprocess_suite(s, [], c)))
 
         jobs.extend([
             ("v06d_lsp_lock_gateway", lambda c: check_v06d_lsp_lock_and_gateway(c, tier)),
             ("v04d_resp_db_vopr", lambda c: check_v04d_resp_db_vopr_hammer(c, tier)),
             ("v05d_telemetry_vopr", lambda c: check_v05d_telemetry_vopr_hammer(c, tier)),
             ("deterministic_sim", lambda c: check_deterministic_sim(c, tier)),
-            ("negative_positive", check_negative_and_positive_cases),
             ("v04_adversarial", check_v04_adversarial_regressions),
             ("v06b_os_caps", check_v06b_os_caps),
             ("v06c_float_std", check_v06c_float_and_std),

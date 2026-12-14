@@ -77,6 +77,8 @@ def encode_edges(edges: Any, var_ids: Dict[str, int]) -> str:
 
 
 def cert_to_lean(cert: Dict[str, Any]) -> str:
+    if "module" in cert and not isinstance(cert["module"], str):
+        raise ValueError("module must be a string")
     kind = cert.get("kind")
     var_ids: Dict[str, int] = {}
 

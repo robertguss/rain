@@ -107,7 +107,10 @@ def run_sim_once(
         tr.setdefault("fired", [])
         return False, -9, out_s, err_s, tr
     trace = parse_trace(res.stderr)
-    ok = res.returncode == 0
+    overflow = bool(trace.get("overflow", False)) or res.returncode == 98
+    if overflow:
+        trace["overflow"] = True
+    ok = res.returncode == 0 and not overflow
     return ok, res.returncode, res.stdout, res.stderr, trace
 
 
@@ -276,6 +279,7 @@ def main() -> int:
 
     passed = 0
     failed = 0
+    overflows = 0
     total_events = 0
     total_faults = 0
     first_fail: Optional[Dict[str, Any]] = None
@@ -318,17 +322,21 @@ def main() -> int:
             passed += 1
         else:
             failed += 1
+            is_overflow = bool(trace.get("overflow", False)) or rc == 98
+            if is_overflow:
+                overflows += 1
             if first_fail is None:
                 first_fail = {
                     "seed": hex(s),
                     "rc": rc,
                     "deadlock": bool(trace.get("deadlock", False)),
+                    "overflow": is_overflow,
                     "mask": trace.get("mask", "0x0"),
                     "fired": trace.get("fired", []),
                     "stdout": out.strip(),
                     "stderr": extract_stderr_snippet(err),
                 }
-                if cfg["shrink"] and cfg["mask"] is None:
+                if cfg["shrink"] and cfg["mask"] is None and not is_overflow:
                     raw_mask = int(trace.get("mask", "0x0"), 0)
                     if raw_mask != 0:
                         min_mask, min_trace, shrink_steps = shrink_fault_mask(
@@ -360,6 +368,7 @@ def main() -> int:
         "seeds_run": passed + failed,
         "passed": passed,
         "failed": failed,
+        "overflows": overflows,
         "events_observed": total_events,
         "faults_injected": total_faults,
         "first_failure": first_fail,
@@ -376,6 +385,10 @@ def main() -> int:
         if first_fail and first_fail.get("deadlock"):
             print(
                 f"DEADLOCK DETECTED on seed {first_fail['seed']} (rc={first_fail['rc']})"
+            )
+        if first_fail and first_fail.get("overflow"):
+            print(
+                f"SIM EVENT OVERFLOW on seed {first_fail['seed']} (rc={first_fail['rc']})"
             )
         if first_fail and first_fail.get("stderr"):
             print(f"STDERR ({first_fail['seed']}): {first_fail['stderr']}")

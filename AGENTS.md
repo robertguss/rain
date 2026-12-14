@@ -2,9 +2,9 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Remediation Roadmap (`0.8.2-dev`, Phases 0–1 Complete; Phases 2–4 Remaining)
+## Current Phase: Remediation Roadmap (`0.8.2-dev`, Phases 0–2 Complete; Phases 3–4 Remaining)
 
-Rain is executing the locked remediation roadmap in [`docs/ROADMAP.md`](docs/ROADMAP.md) — **Phase 0** (Stage-0 soundness & runtime/crypto fixes + `tests/pr10_phase0_soundness.py`) and **Phase 1** (`stage1/` pruning, `RainArena` high-water fix, declarative `211`-entry builtin registry, `src/emit_iface.c` split, version-free filenames, differential Bison/Stage-0 syntax parity, `tests/pr11_phase1_hygiene.py`, and `< 2 min` `--tier fast` verification) are complete; next is **Phase 2** (hardening VOPR, `--emit-certs`, formal models, and reproducible benchmarks), followed by **Phase 3** (runtime resilience, tooling, and general-purpose `std/`), and **Phase 4** (self-hosting decision gate).
+Rain is executing the locked remediation roadmap in [`docs/ROADMAP.md`](docs/ROADMAP.md) — **Phases 0–2** (Stage-0 soundness & runtime/crypto fixes, `stage1/` pruning, Stage-0 hygiene, `< 2 min` `--tier fast` verification, fail-loud `RAIN_SIM_EV_MAX`, mutation-tested `http_gateway`/`edge_proxy` VOPR invariants, multi-module `--emit-certs` with `R902` completeness, honest `33` core + `5` structural Lean reporting, strengthened ABBA `RainCownRuntime.tla`, reproducible `benchmarks/`, and executed `DiagnosticFixHint` checks) are complete; next is **Phase 3** (runtime resilience, tooling, and general-purpose `std/`), followed by **Phase 4** (self-hosting decision gate).
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Architectural pillars, non-goals, and pre-1.0 SemVer policy.

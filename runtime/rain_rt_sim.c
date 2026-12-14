@@ -4,6 +4,7 @@
 pthread_mutex_t g_rain_sim_mu = PTHREAD_MUTEX_INITIALIZER;
 bool g_rain_sim_inited = false;
 bool g_rain_sim_deadlock = false;
+bool g_rain_sim_overflow = false;
 uint64_t g_rain_sim_seed = 1ull;
 uint64_t g_rain_sim_ent_st = 0ull;
 uint64_t g_rain_sim_fault_rng = 0x9e3779b97f4a7c15ull;
@@ -41,8 +42,11 @@ static void rain_sim_fprint_mask(FILE *fp, const uint64_t w[64]) {
         fprintf(fp, "%016llx", (unsigned long long)w[k]);
 }
 static void rain_sim_dump_trace(void) {
-    fprintf(stderr, "RAIN_SIM_TRACE:{\"events\":%u,\"faults\":%u,\"deadlock\":%s,\"mask\":\"",
-        g_rain_sim_events, g_rain_sim_fired_cnt, g_rain_sim_deadlock ? "true" : "false");
+    fprintf(stderr,
+        "RAIN_SIM_TRACE:{\"events\":%u,\"faults\":%u,\"deadlock\":%s,\"overflow\":%s,\"mask\":\"",
+        g_rain_sim_events, g_rain_sim_fired_cnt,
+        g_rain_sim_deadlock ? "true" : "false",
+        g_rain_sim_overflow ? "true" : "false");
     rain_sim_fprint_mask(stderr, g_rain_sim_fired_mask);
     fprintf(stderr, "\",\"fired\":[");
     bool first = true;
@@ -91,13 +95,18 @@ static inline bool rain_sim_fault_locked(uint32_t kind, const char *kn, const ch
     if ((g_rain_sim_kinds & kind) == 0u && (g_rain_sim_kinds != 0u ||
         !g_rain_sim_use_mask)) return false;
     uint32_t ev = g_rain_sim_events++;
-    bool fire = false;
-    if (ev < RAIN_SIM_EV_MAX) {
-        g_rain_sim_ev_kind[ev] = kn; g_rain_sim_ev_op[ev] = op;
-        fire = g_rain_sim_use_mask
-            ? (((g_rain_sim_mask[ev / 64u] >> (ev % 64u)) & 1ull) != 0ull)
-            : ((rain_sim_step_rng(&g_rain_sim_fault_rng) % 100ull) < (uint64_t)g_rain_sim_rate);
+    if (ev >= RAIN_SIM_EV_MAX) {
+        g_rain_sim_overflow = true;
+        fprintf(stderr, "RAIN_SIM_OVERFLOW: event count exceeded RAIN_SIM_EV_MAX (%u)\n",
+                (unsigned)RAIN_SIM_EV_MAX);
+        rain_sim_dump_trace();
+        fflush(stderr);
+        _Exit(98);
     }
+    g_rain_sim_ev_kind[ev] = kn; g_rain_sim_ev_op[ev] = op;
+    bool fire = g_rain_sim_use_mask
+        ? (((g_rain_sim_mask[ev / 64u] >> (ev % 64u)) & 1ull) != 0ull)
+        : ((rain_sim_step_rng(&g_rain_sim_fault_rng) % 100ull) < (uint64_t)g_rain_sim_rate);
     if (fire) {
         atomic_fetch_or(&g_rain_sim_fired_kinds, kind);
         g_rain_sim_fired_cnt += 1u;

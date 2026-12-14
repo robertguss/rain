@@ -430,8 +430,11 @@ def main():
             print("PASS TSan " + json.dumps(report), flush=True)
         if args.mode in ("vopr", "all"):
             result = vopr(args.seeds)
-            print(f"PASS edge proxy VOPR {result['passed']}/{args.seeds} "
-                  f"({result['events_observed']} events, {result['faults_injected']} faults)", flush=True)
+            print(
+                f"PASS edge proxy plaintext-transport VOPR {result['passed']}/{args.seeds} "
+                f"({result['events_observed']} events, {result['faults_injected']} faults)",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":
