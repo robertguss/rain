@@ -7,7 +7,6 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import time
 from typing import Any, Dict, List, Tuple
 
 sys.dont_write_bytecode = True
@@ -15,44 +14,144 @@ sys.dont_write_bytecode = True
 REPO = pathlib.Path(__file__).resolve().parent.parent
 RAIN = REPO / "tools" / "rain.py"
 
-WUFFS_RAIN_TMPL = """module BenchWuffs
+MEASURE_C_SRC = """#define _DEFAULT_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/resource.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
-fn sum_bytes(n: Int) -> Int {
-    let data = str_slice("0123456789abcdef0123456789abcdef")
-    let len = slice_len(data)
-    var acc = 0
-    var i = 0
-    while i < n {
-        let idx = i & 31
-        if idx >= 0 and idx < len {
-            acc = acc +% data[idx] *% ((i & 7) +% 1)
-        }
-        i = i +% 1
+int main(int argc, char **argv) {
+    if (argc < 2) { return 2; }
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull < 0) { return 3; }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    pid_t pid = fork();
+    if (pid < 0) { close(devnull); return 4; }
+    if (pid == 0) {
+        dup2(devnull, 1);
+        dup2(devnull, 2);
+        close(devnull);
+        execv(argv[1], &argv[1]);
+        _exit(127);
     }
-    return acc
+    close(devnull);
+    int status = 0;
+    struct rusage ru;
+    if (wait4(pid, &status, 0, &ru) < 0) { return 5; }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) { return 6; }
+    double dt_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                   (double)(t1.tv_nsec - t0.tv_nsec) / 1000000.0;
+#ifdef __APPLE__
+    long rss_kib = ru.ru_maxrss / 1024L;
+#else
+    long rss_kib = ru.ru_maxrss;
+#endif
+    printf("%.3f %ld %ld\\n", dt_ms, rss_kib, ru.ru_minflt);
+    return 0;
+}
+"""
+
+WUFFS_RAIN_SRC = """module BenchWuffs
+
+fn parse_iters() -> Int with Env {
+    match args_get(1) {
+        ok(arg) => {
+            match bytes_slice(read arg, 0, bytes_len(read arg)) {
+                ok(sl) => {
+                    return unwrap_or(slice_parse_int(sl), 0)
+                }
+                err(_) => {
+                    return 0
+                }
+            }
+        }
+        err(_) => {
+            return 0
+        }
+    }
+}
+
+fn sum_bytes(n: Int) -> Result(Int, Int) with Clock {
+    with var buf = try buf_new(4096) {
+        var seed = 2463534242
+        for k in 0 .. 4096 {
+            _ = k
+            seed = (seed *% 1103515245) +% 12345
+            _ = try buf_push_byte(inout buf, (seed >> 16) & 255)
+        }
+        let data = try buf_slice(read buf, 0, 4096)
+        let len = slice_len(data)
+        let t0 = clock_now_ms()
+        var acc = 1469598103934665603
+        var i = 0
+        while i < n {
+            let idx = (acc ^ i) & 4095
+            if idx >= 0 and idx < len {
+                acc = (acc *% 131) +% data[idx] +% 1
+            }
+            i = i +% 1
+        }
+        let dt = clock_now_ms() -% t0
+        print_int(dt)
+        return ok(acc)
+    } close buf_free(take buf)
 }
 
 fn main() -> Int {
-    print_int(sum_bytes(__ITERS__))
+    var iters = 0
+    handle Env with OsEnv {
+        iters = parse_iters()
+    }
+    var acc = 0
+    handle Clock with OsClock {
+        acc = unwrap_or(sum_bytes(iters), 0)
+    }
+    print_int(acc)
     return 0
 }
 """
 
-WUFFS_C_TMPL = """#include <stdint.h>
+WUFFS_C_SRC = """#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 
-static int64_t sum_bytes(int64_t n) {
-    const unsigned char data[32] = "0123456789abcdef0123456789abcdef";
-    uint64_t acc = 0;
-    for (int64_t i = 0; i < n; i++) {
-        int64_t idx = i & 31;
-        acc += (uint64_t)data[idx] * (uint64_t)((i & 7) + 1);
+static int64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int64_t sum_bytes(int64_t n, int64_t *out_ms) {
+    uint8_t data[4096];
+    int64_t seed = 2463534242LL;
+    for (int i = 0; i < 4096; i++) {
+        seed = (int64_t)((uint64_t)seed * 1103515245ull + 12345ull);
+        data[i] = (uint8_t)((seed >> 16) & 255LL);
     }
+    int64_t t0 = now_ms();
+    uint64_t acc = 1469598103934665603ull;
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t idx = (acc ^ (uint64_t)i) & 4095ull;
+        acc = acc * 131ull + (uint64_t)data[idx] + 1ull;
+    }
+    *out_ms = now_ms() - t0;
     return (int64_t)acc;
 }
 
-int main(void) {
-    printf("%lld\\n", (long long)sum_bytes(__ITERS__LL));
+int main(int argc, char **argv) {
+    int64_t n = argc > 1 ? strtoll(argv[1], NULL, 10) : 0;
+    int64_t dt = 0;
+    int64_t acc = sum_bytes(n, &dt);
+    printf("%lld\\n%lld\\n", (long long)dt, (long long)acc);
     return 0;
 }
 """
@@ -65,30 +164,25 @@ def run_checked(cmd: List[str], env: Dict[str, str]) -> str:
     return res.stdout
 
 
-def spawn_measure(cmd: List[str], env: Dict[str, str]) -> Tuple[float, int, int]:
-    devnull = os.open(os.devnull, os.O_RDWR)
-    try:
-        t0 = time.monotonic()
-        pid = os.posix_spawn(
-            cmd[0],
-            cmd,
-            env,
-            file_actions=[
-                (os.POSIX_SPAWN_DUP2, devnull, 1),
-                (os.POSIX_SPAWN_DUP2, devnull, 2),
-            ],
-        )
-        _, status, ru = os.wait4(pid, 0)
-        dt_ms = (time.monotonic() - t0) * 1000.0
-    finally:
-        os.close(devnull)
-    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
-        raise RuntimeError(f"measured command failed ({status}): {cmd}")
-    rss_kib = ru.ru_maxrss // 1024 if sys.platform == "darwin" else ru.ru_maxrss
-    return dt_ms, int(rss_kib), int(ru.ru_minflt)
+def build_measure_helper(tmp: pathlib.Path, env: Dict[str, str]) -> pathlib.Path:
+    src = tmp / "measure_exec.c"
+    exe = tmp / "measure_exec"
+    src.write_text(MEASURE_C_SRC, encoding="utf-8")
+    cc = env.get("RAIN_CC", "clang")
+    run_checked([cc, "-std=c17", "-O2", str(src), "-o", str(exe)], env)
+    return exe
+
+
+def spawn_measure(
+    helper: pathlib.Path, cmd: List[str], env: Dict[str, str]
+) -> Tuple[float, int, int]:
+    out = run_checked([str(helper), *cmd], env).strip()
+    dt_s, rss_s, flt_s = out.split()
+    return float(dt_s), int(rss_s), int(flt_s)
 
 
 def bench_compiler(
+    helper: pathlib.Path,
     rainc: pathlib.Path,
     cache_dir: pathlib.Path,
     env: Dict[str, str],
@@ -119,7 +213,7 @@ def bench_compiler(
         rss_vals: List[int] = []
         flt_vals: List[int] = []
         for _ in range(runs):
-            dt_ms, rss_kib, minflt = spawn_measure(cmd, env)
+            dt_ms, rss_kib, minflt = spawn_measure(helper, cmd, env)
             times.append(dt_ms)
             rss_vals.append(rss_kib)
             flt_vals.append(minflt)
@@ -141,8 +235,8 @@ def bench_wuffs_vs_c(
     c_src = tmp / "wuffs_bench.c"
     rain_bin = tmp / "wuffs_rain"
     c_bin = tmp / "wuffs_c"
-    rain_src.write_text(WUFFS_RAIN_TMPL.replace("__ITERS__", str(iters)), encoding="utf-8")
-    c_src.write_text(WUFFS_C_TMPL.replace("__ITERS__", str(iters)), encoding="utf-8")
+    rain_src.write_text(WUFFS_RAIN_SRC, encoding="utf-8")
+    c_src.write_text(WUFFS_C_SRC, encoding="utf-8")
     run_checked(
         [sys.executable, "-B", str(RAIN), "build", "--release", str(rain_src), "-o", str(rain_bin)],
         env,
@@ -153,20 +247,22 @@ def bench_wuffs_vs_c(
     c_times: List[float] = []
     rain_sum = ""
     c_sum = ""
+    iters_arg = str(iters)
     for idx in range(runs):
         pair = [("rain", rain_bin), ("c17", c_bin)]
         if idx % 2 == 1:
             pair.reverse()
         for tag, exe in pair:
-            t0 = time.monotonic()
-            out = run_checked([str(exe)], env).strip()
-            dt = (time.monotonic() - t0) * 1000.0
+            raw = run_checked([str(exe), iters_arg], env)
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            dt = float(lines[0])
+            csum = lines[1]
             if tag == "rain":
                 rain_times.append(dt)
-                rain_sum = out
+                rain_sum = csum
             else:
                 c_times.append(dt)
-                c_sum = out
+                c_sum = csum
     if rain_sum != c_sum or not rain_sum:
         raise AssertionError(f"checksum mismatch: rain={rain_sum!r} c17={c_sum!r}")
     r_med = statistics.median(rain_times)
@@ -232,7 +328,7 @@ def main() -> int:
     args = parser.parse_args()
 
     runs = 2 if args.smoke else 5
-    wuffs_iters = 500_000 if args.smoke else 10_000_000
+    wuffs_iters = 2_000_000 if args.smoke else 100_000_000
     env = os.environ.copy()
     with tempfile.TemporaryDirectory(prefix="rain-bench-") as td:
         tmp = pathlib.Path(td)
@@ -241,8 +337,9 @@ def main() -> int:
         sys.path.insert(0, str(REPO / "tools"))
         import rain
 
+        helper = build_measure_helper(tmp, env)
         rainc = rain.ensure_rainc(cache_dir, sanitize=False)
-        compiler = bench_compiler(rainc, cache_dir, env, runs)
+        compiler = bench_compiler(helper, rainc, cache_dir, env, runs)
         wuffs = bench_wuffs_vs_c(tmp, env, wuffs_iters, runs)
         runtime = bench_runtime_cases(tmp, env, args.smoke, runs)
         edge: Dict[str, Any] | None = None

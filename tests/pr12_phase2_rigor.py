@@ -168,8 +168,10 @@ def check_benchmarks_smoke(env: dict[str, str]) -> None:
     data = json.loads(res.stdout)
     assert data["mode"] == "smoke", data
     comp = {row["name"]: row for row in data["compiler"]}
+    assert comp["compiler_check_fibonacci"]["max_rss_kib"] < 8192, comp
     assert comp["compiler_check_fibonacci"]["median_minflt"] < 1500, comp
-    assert data["wuffs_vs_c17"]["checksum"] == 167718750, data["wuffs_vs_c17"]
+    assert data["wuffs_vs_c17"]["iters"] == 2000000, data["wuffs_vs_c17"]
+    assert data["wuffs_vs_c17"]["checksum"] == -1614808903755380533, data["wuffs_vs_c17"]
     rt = {row["name"]: row for row in data["runtime"]}
     assert rt["hashmap_churn"]["checksum"] == 1777780, rt
     assert "sort_by_closure" in rt, rt
