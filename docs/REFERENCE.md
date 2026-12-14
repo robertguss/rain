@@ -1,6 +1,6 @@
 # Rain Language Reference (`0.8.2-dev`)
 
-This reference documents Rain's current syntax, static semantics, runtime capabilities, and standard library behavior. [`grammar/rain.y`](../grammar/rain.y) is a standalone GNU Bison IELR(1) reference grammar (`0` conflicts) checked alongside `rainc`'s hand-written parser (`src/parse.c`). Active soundness and runtime remediation items are tracked in [`ROADMAP.md`](ROADMAP.md).
+This reference documents Rain's current syntax, static semantics, runtime capabilities, and standard library behavior. `src/parse.c` is the normative zero-dependency C17 parser; [`grammar/rain.y`](../grammar/rain.y) is a non-normative GNU Bison IELR(1) conflict-freedom oracle (`%expect 0`) cross-checked via differential parse parity against `rainc` in `grammar/check_grammar.py`. Active verification and runtime remediation items are tracked in [`ROADMAP.md`](ROADMAP.md).
 
 ---
 

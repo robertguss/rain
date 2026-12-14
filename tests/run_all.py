@@ -1,4 +1,5 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -9,9 +10,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tokenize
-from typing import List, Set, Tuple
-from unittest.mock import patch
+from typing import Callable, List, Set, Tuple
 
 sys.dont_write_bytecode = True
 
@@ -136,7 +137,6 @@ def audit_zero_comments() -> None:
         REPO_ROOT / "formal",
         REPO_ROOT / "examples",
         REPO_ROOT / "std",
-        REPO_ROOT / "stage1",
         REPO_ROOT / "tests",
     ]
     violations: List[str] = []
@@ -167,10 +167,22 @@ def audit_zero_comments() -> None:
                 violations.append(f"{rel}: comment token at line(s) {sorted(set(lines))}")
     if violations:
         raise AssertionError("Zero-comment audit failed:\n" + "\n".join(violations))
-    print("PASS [zero-comment audit] 0 comments across src/ runtime/ tools/ grammar/ formal/ examples/ stage1/ tests/")
+    print("PASS [zero-comment audit] 0 comments across src/ runtime/ tools/ grammar/ formal/ examples/ std/ tests/")
 
 
-def check_examples(cache_dir: pathlib.Path) -> None:
+WAL_EXAMPLES = {
+    "examples/os_capabilities.rain",
+    "examples/v04c_io_std.rain",
+    "examples/v03b_vopr_sim.rain",
+    "examples/workloads/raft_lite.rain",
+    "examples/workloads/kv_store.rain",
+    "examples/workloads/event_broker.rain",
+    "examples/workloads/resp_db.rain",
+    "examples/workloads/telemetry_node.rain",
+}
+
+
+def check_examples(cache_dir: pathlib.Path, only: Set[str] | None = None) -> None:
     expected = [
         ("examples/fibonacci.rain", ["55", "55", "832040"]),
         ("examples/linear_ledger.rain", ["300", "3", "700", "800", "1", "700", "101", "70", "202", "1"]),
@@ -210,6 +222,8 @@ def check_examples(cache_dir: pathlib.Path) -> None:
     ]
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for rel, want in expected:
+        if only is not None and rel not in only:
+            continue
         for mode_name, extra in [("dev+sanitize", ["--sanitize"]), ("release", ["--release"])]:
             res = run_cmd([sys.executable, str(RAIN_CLI), "run"] + extra + [rel], env=env)
             if res.returncode != 0:
@@ -1565,9 +1579,19 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
     print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 6}/{len(cases) + 6} safety cases")
 
 
-def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
+WAL_INLINE_TESTS = {
+    "examples/os_capabilities.rain",
+    "examples/workloads/kv_store.rain",
+    "examples/workloads/event_broker.rain",
+    "examples/v03b_vopr_sim.rain",
+    "examples/workloads/raft_lite.rain",
+    "examples/workloads/resp_db.rain",
+}
+
+
+def check_inline_tests(cache_dir: pathlib.Path, only_wal: bool) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
-    for rel, want_passed in [
+    all_tests = [
         ("examples/multi_module/vault.rain", 1),
         ("examples/multi_module/math_ops.rain", 2),
         ("examples/multi_module/app.rain", 2),
@@ -1591,21 +1615,35 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         ("examples/v04a_traits_luf.rain", 1),
         ("examples/v04b_map_set.rain", 1),
         ("examples/workloads/resp_db.rain", 1),
-    ]:
+    ]
+    selected = [
+        item for item in all_tests
+        if (item[0] in WAL_INLINE_TESTS) == only_wal
+    ]
+    passed_total = 0
+    for rel, want_passed in selected:
         res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
-        pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
-        pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
-        pathlib.Path("/tmp/rain_resp_db.wal").unlink(missing_ok=True)
-        pathlib.Path("/tmp/rain_resp_db.tmp").unlink(missing_ok=True)
-        for nid in (0, 1, 2):
-            pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
+        if only_wal:
+            pathlib.Path("/tmp/rain_m41_probe.txt").unlink(missing_ok=True)
+            pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
+            pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
+            pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
+            pathlib.Path("/tmp/rain_resp_db.wal").unlink(missing_ok=True)
+            pathlib.Path("/tmp/rain_resp_db.tmp").unlink(missing_ok=True)
+            for nid in (0, 1, 2):
+                pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
         if res.returncode != 0:
             raise AssertionError(f"rain test {rel} failed: {res.stdout} {res.stderr}")
         payload = json.loads(res.stdout)
         if not payload["ok"] or payload["passed"] != want_passed or payload["failed"] != 0:
             raise AssertionError(f"unexpected test payload for {rel}: {payload}")
-    print("PASS [rain test --json --sanitize] 25/25 inline tests across 23 modules")
+        passed_total += want_passed
+    tag = "wal" if only_wal else "pure"
+    print(f"PASS [rain test --json --sanitize {tag}] {passed_total}/{passed_total} inline tests across {len(selected)} modules")
 
+
+def check_cutoff_and_encapsulation(cache_dir: pathlib.Path) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
         fp.write_text("module FailCase\ntest \"should fail\" {\n    expect_eq(1, 2)\n}\n")
@@ -1620,6 +1658,17 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
     work = pathlib.Path(tempfile.mkdtemp(prefix="rain-cutoff-"))
     cutoff_cache = pathlib.Path(tempfile.mkdtemp(prefix="rain-cutoff-cache-"))
     try:
+        for sub in ("toolchain", "runtime"):
+            src_dir = cache_dir / sub
+            if src_dir.is_dir():
+                dst_dir = cutoff_cache / sub
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                for item in src_dir.iterdir():
+                    if item.is_file():
+                        try:
+                            os.link(item, dst_dir / item.name)
+                        except OSError:
+                            shutil.copy2(item, dst_dir / item.name)
         proj = work / "proj"
         shutil.copytree(REPO_ROOT / "examples" / "multi_module", proj)
         cenv = {"RAIN_CACHE_DIR": str(cutoff_cache), "RAIN_CACHE_STATS": "1"}
@@ -1693,7 +1742,7 @@ def check_multi_module_and_tests(cache_dir: pathlib.Path) -> None:
         shutil.rmtree(cutoff_cache, ignore_errors=True)
 
 
-def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
+def check_boc_multithread_tsan(cache_dir: pathlib.Path, only_wal: bool) -> None:
     cc = "/usr/bin/clang" if (sys.platform == "darwin" and pathlib.Path("/usr/bin/clang").is_file()) else "clang"
     rainc = next((cache_dir / "toolchain").glob("rainc-*"))
     sys.path.insert(0, str(RAIN_CLI.parent))
@@ -1702,64 +1751,45 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
     _, san_rt = rain.runtime_compile_args(cache_dir, sanitize=True)
     with tempfile.TemporaryDirectory(prefix="rain-boc-tsan-") as tmpd:
         td = pathlib.Path(tmpd)
-        boc_c = td / "boc.c"
-        eres = run_cmd([str(rainc), "emit-c", "--mode", "bin", "examples/boc_bank.rain", "-o", str(boc_c)])
-        if eres.returncode != 0:
-            raise AssertionError(f"emit-c boc_bank failed: {eres.stderr}")
-        for label, flags, rt_arc in [
-            ("TSan", ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt),
-            ("ASan+UBSan", ["-O1", "-fsanitize=address,undefined", "-pthread"], san_rt),
-        ]:
-            bin_p = td / f"boc_{label}"
-            cr = subprocess.run([cc, "-std=c17", "-ffp-contract=off"] + flags + inc_flags + [str(boc_c), str(rt_arc), "-o", str(bin_p), "-lm"], text=True, capture_output=True)
-            if cr.returncode != 0:
-                raise AssertionError(f"compile {label} boc harness failed: {cr.stderr}")
-            rr = subprocess.run([str(bin_p)], text=True, capture_output=True, timeout=20)
-            if rr.returncode != 0:
-                raise AssertionError(f"run {label} boc harness failed rc={rr.returncode}: {rr.stderr}")
-            lines = [ln.strip() for ln in rr.stdout.strip().splitlines() if ln.strip()]
-            if lines != ["1000", "1000", "1000", "3000"]:
-                raise AssertionError(f"{label} balance conservation violated: {lines}")
-        par_c = td / "boc_parallel.c"
-        peres = run_cmd([str(rainc), "emit-c", "--mode", "bin", "examples/boc_parallel.rain", "-o", str(par_c)])
-        if peres.returncode != 0:
-            raise AssertionError(f"emit-c boc_parallel failed: {peres.stderr}")
-        par_tsan = td / "boc_parallel_tsan"
-        pcr = subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread", "-pthread", *inc_flags, str(par_c), str(tsan_rt), "-o", str(par_tsan), "-lm"], text=True, capture_output=True)
-        if pcr.returncode != 0:
-            raise AssertionError(f"compile boc_parallel TSan failed: {pcr.stderr}")
-        prr = subprocess.run([str(par_tsan)], text=True, capture_output=True, timeout=20)
-        if prr.returncode != 0 or [ln.strip() for ln in prr.stdout.strip().splitlines()] != ["6000", "3000"]:
-            raise AssertionError(f"boc_parallel TSan failed rc={prr.returncode} out={prr.stdout!r} err={prr.stderr!r}")
-        for wrel, wwant in [
-            ("examples/workloads/kv_store.rain", ["4000", "4000", "4"]),
-            ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"]),
-            ("examples/workloads/event_broker.rain", ["6607"]),
-            ("examples/region_memory_v02.rain", ["155", "648", "48"]),
-            ("examples/boc_retry_or.rain", ["2422"]),
-            ("examples/sim_kv_cluster.rain", ["1020"]),
-            ("examples/v03b_vopr_sim.rain", ["611"]),
-            ("examples/v03c_isolate.rain", ["505"]),
-            ("examples/workloads/raft_lite.rain", ["1616"]),
-            ("examples/v07a_mn_fibers.rain", ["220"]),
-        ]:
-            wc = td / (pathlib.Path(wrel).stem + ".c")
-            wbin = td / (pathlib.Path(wrel).stem + "_tsan")
+        if only_wal:
+            single_workloads = [
+                ("examples/workloads/kv_store.rain", ["4000", "4000", "4"], ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt, "kv_store_tsan"),
+                ("examples/workloads/event_broker.rain", ["6607"], ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt, "event_broker_tsan"),
+                ("examples/v03b_vopr_sim.rain", ["611"], ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt, "v03b_vopr_sim_tsan"),
+                ("examples/workloads/raft_lite.rain", ["1616"], ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt, "raft_lite_tsan"),
+            ]
+            multi_workloads = [("resp_db", "1111"), ("telemetry_node", "2225")]
+        else:
+            single_workloads = [
+                ("examples/boc_bank.rain", ["1000", "1000", "1000", "3000"], ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt, "boc_TSan"),
+                ("examples/boc_bank.rain", ["1000", "1000", "1000", "3000"], ["-O1", "-fsanitize=address,undefined", "-pthread"], san_rt, "boc_ASan"),
+                ("examples/boc_parallel.rain", ["6000", "3000"], ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt, "boc_parallel_tsan"),
+                ("examples/workloads/http_server.rain", ["4", "200", "200", "200", "404", "4", "3", "1", "350"], ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt, "http_server_tsan"),
+                ("examples/region_memory_v02.rain", ["155", "648", "48"], ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt, "region_memory_tsan"),
+                ("examples/boc_retry_or.rain", ["2422"], ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt, "boc_retry_or_tsan"),
+                ("examples/sim_kv_cluster.rain", ["1020"], ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt, "sim_kv_cluster_tsan"),
+                ("examples/v03c_isolate.rain", ["505"], ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt, "v03c_isolate_tsan"),
+                ("examples/v07a_mn_fibers.rain", ["220"], ["-O1", "-fsanitize=thread", "-pthread"], tsan_rt, "v07a_mn_fibers_tsan"),
+            ]
+            multi_workloads = [("http_gateway", "1300")]
+
+        def compile_single(item: Tuple[str, List[str], List[str], pathlib.Path, str]) -> Tuple[str, List[str], pathlib.Path]:
+            wrel, wwant, wflags, wrt, wname = item
+            wc = td / f"{wname}.c"
+            wbin = td / wname
             we = run_cmd([str(rainc), "emit-c", "--mode", "bin", wrel, "-o", str(wc)])
             if we.returncode != 0:
                 raise AssertionError(f"emit-c {wrel} failed: {we.stderr}")
-            wcr = subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread", "-pthread", *inc_flags, str(wc), str(tsan_rt), "-o", str(wbin), "-lm"], text=True, capture_output=True)
+            wcr = subprocess.run(
+                [cc, "-std=c17", "-ffp-contract=off", *wflags, *inc_flags, str(wc), str(wrt), "-o", str(wbin), "-lm"],
+                text=True, capture_output=True,
+            )
             if wcr.returncode != 0:
-                raise AssertionError(f"compile {wrel} TSan failed: {wcr.stderr}")
-            wrr = subprocess.run([str(wbin)], text=True, capture_output=True, timeout=20)
-            pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
-            pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
-            pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
-            for nid in (0, 1, 2):
-                pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
-            if wrr.returncode != 0 or [ln.strip() for ln in wrr.stdout.strip().splitlines()] != wwant:
-                raise AssertionError(f"{wrel} TSan failed rc={wrr.returncode} out={wrr.stdout!r} err={wrr.stderr!r}")
-        for name, expected in [("resp_db", "1111"), ("telemetry_node", "2225"), ("http_gateway", "1300")]:
+                raise AssertionError(f"compile {wname} failed: {wcr.stderr}")
+            return wname, wwant, wbin
+
+        def compile_multi(item: Tuple[str, str]) -> Tuple[str, List[str], pathlib.Path]:
+            name, expected = item
             source = (REPO_ROOT / "examples" / "workloads" / f"{name}.rain").resolve()
             order, deps = rain.collect_module_order(source)
             interfaces = {}
@@ -1778,10 +1808,27 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path) -> None:
             exe = td / f"{name}_tsan"
             subprocess.run([cc, "-std=c17", "-O1", "-ffp-contract=off", "-fsanitize=thread",
                             "-pthread", *inc_flags, *compiled, str(tsan_rt), "-o", exe, "-lm"], check=True)
-            result = subprocess.run([exe], text=True, capture_output=True, timeout=30)
-            if result.returncode != 0 or result.stdout.splitlines() != [expected]:
-                raise AssertionError(f"{name} TSan failed: {result.stdout!r} {result.stderr}")
-    print("PASS [TSan + ASan/UBSan] 8-thread BoC, 4-thread scope/spawn, KV store, HTTP/1.1 TCP server, event broker, FrozenArena, retry/or, v03b/c, 3-node Raft-lite, RESP KV DB & Telemetry Node: 0 deadlocks, 0 races")
+            return name, [expected], exe
+
+        with ThreadPoolExecutor(max_workers=4) as tpool:
+            sfuts = [tpool.submit(compile_single, it) for it in single_workloads]
+            mfuts = [tpool.submit(compile_multi, it) for it in multi_workloads]
+            built = [f.result() for f in sfuts] + [f.result() for f in mfuts]
+
+        for wname, wwant, wbin in built:
+            wrr = subprocess.run([str(wbin)], text=True, capture_output=True, timeout=30)
+            if only_wal:
+                pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
+                pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
+                pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
+                pathlib.Path("/tmp/rain_resp_db.wal").unlink(missing_ok=True)
+                pathlib.Path("/tmp/rain_resp_db.tmp").unlink(missing_ok=True)
+                for nid in (0, 1, 2):
+                    pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
+            if wrr.returncode != 0 or [ln.strip() for ln in wrr.stdout.strip().splitlines() if ln.strip()] != wwant:
+                raise AssertionError(f"{wname} failed rc={wrr.returncode} out={wrr.stdout!r} err={wrr.stderr!r}")
+    tag = "WAL workloads" if only_wal else "pure workloads"
+    print(f"PASS [TSan + ASan/UBSan {tag}] {len(built)}/{len(built)} threaded workloads: 0 deadlocks, 0 races")
 
 
 def check_ffi_security_gates(cache_dir: pathlib.Path) -> None:
@@ -2467,133 +2514,6 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
     )
 
 
-def check_stage1_self_hosting(cache_dir: pathlib.Path) -> None:
-    env = {"RAIN_CACHE_DIR": str(cache_dir)}
-    cc = "/usr/bin/clang" if (sys.platform == "darwin" and pathlib.Path("/usr/bin/clang").is_file()) else "clang"
-    with (patch.dict(os.environ, RAIN_CHECK_LEAKS="1", UBSAN_OPTIONS="halt_on_error=1"),
-          tempfile.TemporaryDirectory(prefix="rain-stage1-boot-") as tmpd):
-        td = pathlib.Path(tmpd)
-        s1_bin = td / "rainc1_stage1"
-        b1 = run_cmd([sys.executable, str(RAIN_CLI), "build", "--sanitize", "stage1/rainc1.rain", "-o", str(s1_bin)], env=env)
-        if b1.returncode != 0:
-            raise AssertionError(f"Stage-0 failed to build stage1/rainc1.rain:\n{b1.stdout}\n{b1.stderr}")
-
-        for rel, want in [
-            ("examples/fibonacci.rain", ["55", "55", "832040"]),
-            ("examples/panic_free_math.rain", ["47", "1", "2", "-4", "4", "4", "3"]),
-            ("examples/linear_ledger.rain", ["300", "3", "700", "800", "1", "700", "101", "70", "202", "1"]),
-        ]:
-            c_out = td / (pathlib.Path(rel).stem + ".c")
-            b_out = td / pathlib.Path(rel).stem
-            er = run_cmd([str(s1_bin), "emit", rel, str(c_out)], env=env)
-            if er.returncode != 0:
-                raise AssertionError(f"Stage-1 emit failed on {rel}: {er.stdout} {er.stderr}")
-            cr = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=address,undefined", str(c_out), "-o", str(b_out)], text=True, capture_output=True)
-            if cr.returncode != 0:
-                raise AssertionError(f"clang failed on Stage-1 C for {rel}: {cr.stderr}")
-            rr = subprocess.run([str(b_out)], text=True, capture_output=True, timeout=15)
-            got = [ln.strip() for ln in rr.stdout.strip().splitlines() if ln.strip()]
-            if rr.returncode != 0 or got != want:
-                raise AssertionError(f"Stage-1 compiled {rel} mismatch: rc={rr.returncode} got={got} want={want}")
-
-        pos_cmt = td / "pos_comment.rain"
-        pos_cmt.write_text("module T\n// allowed in Rain v0.2\nfn main() -> Int { return 0 }\n")
-        pcr = run_cmd([str(s1_bin), "check", str(pos_cmt)], env=env)
-        if pcr.returncode != 0 or not json.loads(pcr.stdout.strip()).get("ok"):
-            raise AssertionError(f"Stage-1 should accept '//' comment by default: {pcr.stdout}")
-        fcr1 = run_cmd([str(s1_bin), "check", "--forbid-comments", str(pos_cmt)], env=env)
-        if fcr1.returncode == 0 or json.loads(fcr1.stdout.strip()).get("code") != "R001":
-            raise AssertionError(f"Stage-1 --forbid-comments expected R001: {fcr1.stdout}")
-
-        neg_cases = [
-            ("neg_div", "module T\nfn bad(a: Int, b: Int) -> Int { return a / b }\nfn main() -> Int { return 0 }\n", "R501"),
-            ("neg_leak", "module T\nlinear struct Tx { amt: Int }\nfn bad() -> Int { let t = Tx { amt: 1 }\n return 0 }\nfn main() -> Int { return 0 }\n", "R201"),
-            ("neg_branch", "module T\nlinear struct Tx { amt: Int }\nfn drop_tx(t: take Tx) -> Unit { let Tx { amt: _ } = t }\nfn bad(f: Bool) -> Int { let t = Tx { amt: 1 }\n if f { drop_tx(take t) }\n return 0 }\nfn main() -> Int { return 0 }\n", "R203"),
-            ("neg_ret_type", "module T\nfn bad() -> Int { return true }\nfn main() -> Int { return 0 }\n", "R303"),
-            ("neg_double_defer", "module T\nfn bad() -> Result(Int, Int) { var xs = try list_new(Int, 4)\n defer list_free(take xs)\n defer list_free(take xs)\n return ok(0) }\nfn main() -> Int { return 0 }\n", "R205"),
-            ("neg_let_mut", "module T\nfn bad() -> Int { let x = 1\n x = 2\n return x }\nfn main() -> Int { return 0 }\n", "R302"),
-        ]
-        for cname, code, want_code in neg_cases:
-            np = td / f"{cname}.rain"
-            np.write_text(code)
-            nr = run_cmd([str(s1_bin), "check", str(np)], env=env)
-            payload = json.loads(nr.stdout.strip())
-            if nr.returncode == 0 or payload.get("ok") or payload.get("code") != want_code:
-                raise AssertionError(f"Stage-1 negative case {cname} expected {want_code}, got rc={nr.returncode} payload={payload}")
-
-        s2_c = td / "stage2.c"
-        s2_bin = td / "rainc1_stage2"
-        s3_c = td / "stage3.c"
-        modules = ("lex", "resolve", "borrow", "numeric", "indexing", "ownership", "callbacks", "isolation", "network")
-
-        def bootstrap(stage, dependencies, output):
-            flags = [arg for name in dependencies for arg in ("--dep", f"stage1/{name}.rain")]
-            return run_cmd([str(stage), "emit", *flags, "stage1/rainc1.rain", str(output)], env=env)
-
-        e2 = bootstrap(s1_bin, modules, s2_c)
-        if e2.returncode != 0:
-            raise AssertionError(f"Stage-1 self-compile failed: {e2.stdout} {e2.stderr}")
-        c2 = subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=address,undefined", str(s2_c), "-o", str(s2_bin)], text=True, capture_output=True)
-        if c2.returncode != 0:
-            raise AssertionError(f"clang failed on Stage-2 C: {c2.stderr}")
-        e3 = bootstrap(s2_bin, reversed(modules), s3_c)
-        if e3.returncode != 0:
-            raise AssertionError(f"Stage-2 self-compile failed: {e3.stdout} {e3.stderr}")
-        h2 = hashlib.sha256(s2_c.read_bytes()).hexdigest()
-        h3 = hashlib.sha256(s3_c.read_bytes()).hexdigest()
-        if h2 != h3:
-            raise AssertionError(f"Stage-2 vs Stage-3 fixed-point SHA-256 mismatch: {h2} != {h3}")
-
-        from pr9_contracts import compare_arithmetic, example_frontend, library_frontend
-        from stage1_cli import check_cli
-        from stage1_codecs import check_codecs
-        from stage1_fmt import check_fmt
-        from stage1_log import check_log
-        from stage1_math import check_math
-        from stage1_crypto import check_crypto
-        from stage1_json import check_json
-        from stage1_loops import check_loops
-        from stage1_sort import check_sort
-        from stage1_http import check_http
-        from stage1_isolation import check_isolation
-        from stage1_modules import check_modules
-        from stage1_path import check_path
-        from stage1_url import check_url
-        compare_arithmetic(td, s1_bin, s2_bin)
-        check_modules(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_fmt(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_codecs(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_path(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_cli(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_log(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_url(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_math(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_crypto(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_json(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_loops(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_sort(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_isolation(td, cache_dir, cc, (s1_bin, s2_bin))
-        check_http(td, cache_dir, cc, (s1_bin, s2_bin))
-        assert library_frontend((s1_bin, s2_bin))
-        example_frontend((s1_bin, s2_bin))
-
-        ll2_c = td / "ll2.c"
-        ll2_bin = td / "ll2"
-        if run_cmd([str(s2_bin), "emit", "examples/linear_ledger.rain", str(ll2_c)], env=env).returncode != 0:
-            raise AssertionError("Stage-2 failed to compile examples/linear_ledger.rain")
-        if subprocess.run([cc, "-std=c17", "-O1", "-fsanitize=address,undefined", str(ll2_c), "-o", str(ll2_bin)], text=True, capture_output=True).returncode != 0:
-            raise AssertionError("clang failed on Stage-2 linear_ledger.c")
-        ll2_r = subprocess.run([str(ll2_bin)], text=True, capture_output=True, timeout=15)
-        if ll2_r.returncode != 0 or [ln.strip() for ln in ll2_r.stdout.strip().splitlines()] != ["300", "3", "700", "800", "1", "700", "101", "70", "202", "1"]:
-            raise AssertionError(f"Stage-2 compiled linear_ledger mismatch: {ll2_r.stdout!r}")
-
-        for source in sorted((REPO_ROOT / "stage1").glob("*.rain")):
-            fmt_chk = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(source)], env=env)
-            if fmt_chk.returncode != 0:
-                raise AssertionError(f"{source} is not canonically formatted")
-    print(f"PASS [M5.2 Stage-1 self-hosting] Stage-1/Stage-2 bootstrap + 6 negative checks + Stage-2==Stage-3 fixed point (sha256={h2[:16]}...)")
-
-
 def check_lru_cache_eviction() -> None:
     lru_dir = pathlib.Path(tempfile.mkdtemp(prefix="rain-lru-test-"))
     try:
@@ -3120,7 +3040,6 @@ def audit_tiger_style() -> None:
     rain_targets = (
         sorted((REPO_ROOT / "examples").rglob("*.rain"))
         + sorted((REPO_ROOT / "std").rglob("*.rain"))
-        + sorted((REPO_ROOT / "stage1").rglob("*.rain"))
     )
     fmt_violations: List[str] = []
     for rf in rain_targets:
@@ -6073,88 +5992,360 @@ def check_v09_phase0_runtime_archive(cache_dir: pathlib.Path) -> None:
     )
 
 
+def prewarm_seed_cache(seed_cache: pathlib.Path, workers: int) -> None:
+    tools_dir = str(RAIN_CLI.parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import rain
+    formal_dir = str(REPO_ROOT / "formal")
+    if formal_dir not in sys.path:
+        sys.path.insert(0, formal_dir)
+    import check_certs
+
+    (seed_cache / "toolchain").mkdir(parents=True, exist_ok=True)
+    (seed_cache / "runtime").mkdir(parents=True, exist_ok=True)
+    (seed_cache / "ifaces").mkdir(parents=True, exist_ok=True)
+    (seed_cache / "objs").mkdir(parents=True, exist_ok=True)
+
+    def build_compiler(sanitize: bool) -> pathlib.Path:
+        sub = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-cc-"))
+        try:
+            built = rain.ensure_rainc(sub, sanitize=sanitize)
+            dst = seed_cache / "toolchain" / built.name
+            shutil.copy2(built, dst)
+            return dst
+        finally:
+            shutil.rmtree(sub, ignore_errors=True)
+
+    def build_rt(release: bool, sanitize: bool, sim: bool, tsan: bool) -> pathlib.Path:
+        sub = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-rt-"))
+        try:
+            built = rain.ensure_runtime_archive(
+                sub, release=release, sanitize=sanitize, sim=sim, tsan=tsan, pinned=set()
+            )
+            dst = seed_cache / "runtime" / built.name
+            shutil.copy2(built, dst)
+            return dst
+        finally:
+            shutil.rmtree(sub, ignore_errors=True)
+
+    tasks: List[Callable[[], object]] = [
+        lambda: build_compiler(False),
+        lambda: build_compiler(True),
+        lambda: build_rt(False, False, False, False),
+        lambda: build_rt(True, False, False, False),
+        lambda: build_rt(False, True, False, False),
+        lambda: build_rt(False, True, True, False),
+        lambda: build_rt(False, False, False, True),
+        check_certs.ensure_raincore_olean,
+    ]
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(tasks)))) as pool:
+        futs = [pool.submit(fn) for fn in tasks]
+        rainc_std = futs[0].result()
+        for fut in futs[1:]:
+            fut.result()
+
+    std_mods = [
+        "Base64", "Cli", "Crypto", "Fmt", "Http", "Json",
+        "Log", "Math", "Path", "Sort", "Url", "Utf8",
+    ]
+    stub_dir = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-std-"))
+    try:
+        stub = stub_dir / "prewarm_std.rain"
+        stub.write_text(
+            "module PrewarmStd\n"
+            + "".join(f"import std.{m}\n" for m in std_mods)
+            + "fn main() -> Int { return 0 }\n",
+            encoding="utf-8",
+        )
+
+        def build_std_mode(release: bool, sanitize: bool, sim: bool) -> None:
+            sub = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-std-cache-"))
+            try:
+                clone_seed_cache(seed_cache, sub)
+                rain.build_rain_target(
+                    rainc_std,
+                    sub,
+                    stub,
+                    "bin",
+                    release=release,
+                    sanitize=sanitize,
+                    sim=sim,
+                )
+                for folder in ("ifaces", "objs"):
+                    sdir = sub / folder
+                    if not sdir.is_dir():
+                        continue
+                    for item in sdir.iterdir():
+                        if not item.is_file():
+                            continue
+                        dst = seed_cache / folder / item.name
+                        if not dst.exists():
+                            tmp = dst.with_suffix(f".{os.getpid()}.{id(item)}.tmp")
+                            shutil.copy2(item, tmp)
+                            tmp.replace(dst)
+            finally:
+                shutil.rmtree(sub, ignore_errors=True)
+
+        std_modes = [
+            (False, False, False),
+            (False, True, False),
+            (True, False, False),
+            (False, True, True),
+        ]
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(std_modes)))) as pool:
+            sfuts = [pool.submit(build_std_mode, rel, san, sim) for rel, san, sim in std_modes]
+            for fut in sfuts:
+                fut.result()
+    finally:
+        shutil.rmtree(stub_dir, ignore_errors=True)
+
+
+def clone_seed_cache(seed_cache: pathlib.Path, worker_dir: pathlib.Path) -> pathlib.Path:
+    for sub in ("toolchain", "runtime", "ifaces", "objs"):
+        src_dir = seed_cache / sub
+        if not src_dir.is_dir():
+            continue
+        dst_dir = worker_dir / sub
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for item in src_dir.iterdir():
+            if not item.is_file():
+                continue
+            dst = dst_dir / item.name
+            try:
+                os.link(item, dst)
+            except OSError:
+                shutil.copy2(item, dst)
+    return worker_dir
+
+
+def run_isolated_job(
+    seed_cache: pathlib.Path,
+    label: str,
+    fn: Callable[[pathlib.Path], None],
+) -> Tuple[str, float]:
+    t0 = time.monotonic()
+    wdir = pathlib.Path(tempfile.mkdtemp(prefix="rain-worker-cache-"))
+    try:
+        clone_seed_cache(seed_cache, wdir)
+        fn(wdir)
+    finally:
+        shutil.rmtree(wdir, ignore_errors=True)
+    return label, time.monotonic() - t0
+
+
+def run_subprocess_suite(suite: str, extra: List[str], cache_dir: pathlib.Path) -> None:
+    result = run_cmd(
+        [sys.executable, "-B", f"tests/{suite}", *extra],
+        env={"RAIN_CACHE_DIR": str(cache_dir)},
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"{suite} regressions: {result.stdout}\n{result.stderr}")
+    out = result.stdout.strip()
+    if out:
+        print(out, flush=True)
+
+
+def run_command_gate(cmd: List[str], cache_dir: pathlib.Path | None, banner: str | None) -> None:
+    env = {"RAIN_CACHE_DIR": str(cache_dir)} if cache_dir is not None else None
+    res = run_cmd(cmd, env=env)
+    if res.returncode != 0:
+        raise AssertionError(f"{' '.join(cmd)} failed:\n{res.stdout}\n{res.stderr}")
+    if banner is not None:
+        print(banner, flush=True)
+    else:
+        out = res.stdout.strip()
+        if out:
+            print(out, flush=True)
+
+
 def main() -> int:
+    t_start = time.monotonic()
     default_tier = os.environ.get("RAIN_TEST_TIER", "full")
     if default_tier not in ("fast", "full"):
         raise ValueError(f"invalid RAIN_TEST_TIER: {default_tier!r}")
+    default_jobs = max(1, min(8, os.cpu_count() or 4))
     parser = argparse.ArgumentParser()
     parser.add_argument("--tier", choices=("fast", "full"), default=default_tier)
+    parser.add_argument("--jobs", type=int, default=default_jobs)
     args = parser.parse_args()
     tier = args.tier
+    workers = max(1, args.jobs)
     before = snapshot_repo_files()
 
-    g = run_cmd([sys.executable, "grammar/check_grammar.py"])
-    if g.returncode != 0:
-        sys.stderr.write(g.stdout + g.stderr)
-        return 1
-    print("PASS [M1.1 grammar] Bison IELR(1) 0 conflicts + fixtures")
-
-    f = run_cmd([sys.executable, "formal/kernel_check.py", "--test-tamper"])
-    if f.returncode != 0:
-        sys.stderr.write(f.stdout + f.stderr)
-        return 1
-    print(f.stdout.strip())
-
-    tla = run_cmd([sys.executable, "formal/tla/check_tla.py"])
-    if tla.returncode != 0:
-        sys.stderr.write(tla.stdout + tla.stderr)
-        return 1
-    print(tla.stdout.strip())
-
-    cache_dir = pathlib.Path(tempfile.mkdtemp(prefix="rain-suite-cache-"))
+    seed_cache = pathlib.Path(tempfile.mkdtemp(prefix="rain-seed-cache-"))
     try:
-        check_examples(cache_dir)
-        check_negative_and_positive_cases(cache_dir)
-        check_multi_module_and_tests(cache_dir)
-        check_ffi_security_gates(cache_dir)
-        check_agent_tooling(cache_dir)
-        check_v03_adversarial_regressions(cache_dir)
-        check_v04a_traits_and_luf(cache_dir)
-        check_v04b_map_and_set(cache_dir)
-        check_v04c_io_std_parallel_vopr(cache_dir)
-        check_v04d_resp_db_vopr_hammer(cache_dir, tier)
-        check_v04_adversarial_regressions(cache_dir)
-        check_v05a_sso_and_for(cache_dir)
-        check_v05b_float_and_derive(cache_dir)
-        check_v05c_io_std_and_dwarf(cache_dir)
-        check_v05d_telemetry_vopr_hammer(cache_dir, tier)
-        check_v06a_closures(cache_dir)
-        check_v06b_os_caps(cache_dir)
-        check_v06c_float_and_std(cache_dir)
-        check_v06d_lsp_lock_and_gateway(cache_dir, tier)
-        check_phase2_typed_errors_and_map_err(cache_dir)
-        check_v09_phase0_runtime_archive(cache_dir)
+        prewarm_seed_cache(seed_cache, workers)
+
+        def shared_wal_group(cdir: pathlib.Path) -> None:
+            check_examples(cdir, only=WAL_EXAMPLES)
+            check_inline_tests(cdir, only_wal=True)
+            check_boc_multithread_tsan(cdir, only_wal=True)
+
+        pure_examples = [
+            "examples/fibonacci.rain",
+            "examples/linear_ledger.rain",
+            "examples/panic_free_math.rain",
+            "examples/http_slice.rain",
+            "examples/arena_graph.rain",
+            "examples/multi_module/app.rain",
+            "examples/boc_bank.rain",
+            "examples/boc_parallel.rain",
+            "examples/net_effects.rain",
+            "examples/ffi_demo/app.rain",
+            "examples/workloads/http_server.rain",
+            "examples/wuffs_bounds.rain",
+            "examples/ergonomics_v02.rain",
+            "examples/region_memory_v02.rain",
+            "examples/boc_retry_or.rain",
+            "examples/sim_kv_cluster.rain",
+            "examples/v03a_generics_wire.rain",
+            "examples/v03c_isolate.rain",
+            "examples/v04a_traits_luf.rain",
+            "examples/v04b_map_set.rain",
+            "examples/v05a_sso_for.rain",
+            "examples/v05b_float_derive.rain",
+            "examples/v05c_io_std.rain",
+            "examples/v06a_closures.rain",
+            "examples/v06b_os_caps.rain",
+            "examples/v06c_std_http_math.rain",
+            "examples/workloads/http_gateway.rain",
+        ]
+        ex_chunks = [set(pure_examples[i::3]) for i in range(3)]
+
         suites = [f"pr4_{s}.py" for s in ("loops", "emitter", "traits", "io", "library", "tooling")]
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr5_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr7_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr8_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr9_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr10_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr11_*.py"))
+        scale_suite = "pr8_phase2_scale.py"
+        parallel_suites = [s for s in suites if s != scale_suite]
+        heavy_first = [
+            "pr7_edge.py",
+            "pr8_phase3_cli.py",
+            "pr7_closure.py",
+            "pr8_phase1.py",
+            "pr9_containers.py",
+            "pr7_tls.py",
+            "pr7_spawn.py",
+            "pr11_phase1_hygiene.py",
+            "pr8_phase2_certs.py",
+            "pr10_phase0_soundness.py",
+        ]
+        ordered_suites = [s for s in heavy_first if s in parallel_suites] + [
+            s for s in parallel_suites if s not in heavy_first
+        ]
         edge_seeds = "100" if tier == "fast" else "5000"
-        for suite in suites:
-            extra = ["--seeds", edge_seeds] if suite == "pr7_edge.py" else []
-            result = run_cmd([sys.executable, "-B", f"tests/{suite}", *extra],
-                             env={"RAIN_CACHE_DIR": str(cache_dir)})
-            if result.returncode != 0:
-                raise AssertionError(f"{suite} regressions: {result.stdout}\n{result.stderr}")
-            print(result.stdout.strip())
-        check_deterministic_sim(cache_dir, tier)
-        check_lean_differential_oracle(cache_dir)
-        check_stage1_self_hosting(cache_dir)
-        check_boc_multithread_tsan(cache_dir)
-    finally:
-        shutil.rmtree(cache_dir, ignore_errors=True)
 
-    check_lru_cache_eviction()
-    audit_zero_comments()
-    audit_tiger_style()
+        def run_kernel_check(_c: pathlib.Path) -> None:
+            res = run_cmd(
+                [sys.executable, "formal/kernel_check.py", "--test-tamper"],
+                env={"RAIN_LEAN_JOBS": str(max(1, min(4, workers)))},
+            )
+            if res.returncode != 0:
+                raise AssertionError(f"formal/kernel_check.py failed:\n{res.stdout}\n{res.stderr}")
+            out = res.stdout.strip()
+            if out:
+                print(out, flush=True)
+
+        jobs: List[Tuple[str, Callable[[pathlib.Path], None]]] = [
+            ("shared_wal_group", shared_wal_group),
+            ("tsan_pure", lambda c: check_boc_multithread_tsan(c, only_wal=False)),
+            ("inline_tests_pure", lambda c: check_inline_tests(c, only_wal=False)),
+            ("cutoff_and_encap", check_cutoff_and_encapsulation),
+            ("examples_chunk_0", lambda c, s=ex_chunks[0]: check_examples(c, only=s)),
+            ("examples_chunk_1", lambda c, s=ex_chunks[1]: check_examples(c, only=s)),
+            ("examples_chunk_2", lambda c, s=ex_chunks[2]: check_examples(c, only=s)),
+            ("formal/kernel_check.py", run_kernel_check),
+            (
+                "formal/tla/check_tla.py",
+                lambda _c: run_command_gate(
+                    [sys.executable, "formal/tla/check_tla.py"], None, None
+                ),
+            ),
+            (
+                "grammar/check_grammar.py",
+                lambda c: run_command_gate(
+                    [sys.executable, "grammar/check_grammar.py"],
+                    c,
+                    "PASS [M1.1 grammar] Bison IELR(1) 0 conflicts + differential src/parse.c parity",
+                ),
+            ),
+        ]
+        for suite in ordered_suites:
+            extra = ["--seeds", edge_seeds] if suite == "pr7_edge.py" else []
+            jobs.append((suite, lambda c, s=suite, ex=extra: run_subprocess_suite(s, ex, c)))
+
+        jobs.extend([
+            ("v06d_lsp_lock_gateway", lambda c: check_v06d_lsp_lock_and_gateway(c, tier)),
+            ("v04d_resp_db_vopr", lambda c: check_v04d_resp_db_vopr_hammer(c, tier)),
+            ("v05d_telemetry_vopr", lambda c: check_v05d_telemetry_vopr_hammer(c, tier)),
+            ("deterministic_sim", lambda c: check_deterministic_sim(c, tier)),
+            ("negative_positive", check_negative_and_positive_cases),
+            ("v04_adversarial", check_v04_adversarial_regressions),
+            ("v06b_os_caps", check_v06b_os_caps),
+            ("v06c_float_std", check_v06c_float_and_std),
+            ("v05c_io_std_dwarf", check_v05c_io_std_and_dwarf),
+            ("v04c_io_std_vopr", check_v04c_io_std_parallel_vopr),
+            ("lean_diff_oracle", check_lean_differential_oracle),
+            ("v03_adversarial", check_v03_adversarial_regressions),
+            ("v06a_closures", check_v06a_closures),
+            ("v05b_float_derive", check_v05b_float_and_derive),
+            ("v05a_sso_for", check_v05a_sso_and_for),
+            ("v04a_traits_luf", check_v04a_traits_and_luf),
+            ("v04b_map_set", check_v04b_map_and_set),
+            ("ffi_security", check_ffi_security_gates),
+            ("agent_tooling", check_agent_tooling),
+            ("phase2_typed_errors", check_phase2_typed_errors_and_map_err),
+            ("v09_runtime_archive", check_v09_phase0_runtime_archive),
+            ("lru_cache_eviction", lambda _c: check_lru_cache_eviction()),
+            ("zero_comments", lambda _c: audit_zero_comments()),
+            ("tiger_style", lambda _c: audit_tiger_style()),
+        ])
+
+        errors: List[str] = []
+        timings: List[Tuple[float, str]] = []
+        if workers == 1:
+            for label, fn in jobs:
+                lb, dt = run_isolated_job(seed_cache, label, fn)
+                timings.append((dt, lb))
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                fut_map = {
+                    pool.submit(run_isolated_job, seed_cache, label, fn): label
+                    for label, fn in jobs
+                }
+                for fut in as_completed(fut_map):
+                    label = fut_map[fut]
+                    try:
+                        lb, dt = fut.result()
+                        timings.append((dt, lb))
+                    except Exception as exc:
+                        errors.append(f"[{label}] {exc}")
+        if errors:
+            raise AssertionError("Verification failures:\n" + "\n\n".join(errors))
+
+        if scale_suite in suites:
+            lb, dt = run_isolated_job(
+                seed_cache,
+                scale_suite,
+                lambda c: run_subprocess_suite(scale_suite, [], c),
+            )
+            timings.append((dt, lb))
+    finally:
+        shutil.rmtree(seed_cache, ignore_errors=True)
 
     after = snapshot_repo_files()
     diff = sorted(after - before)
     if diff:
         raise AssertionError(f"Zero-repo-bloat violated! New files left in repo: {diff}")
+    elapsed = time.monotonic() - t_start
+    top = ", ".join(f"{lb}={dt:.1f}s" for dt, lb in sorted(timings, reverse=True)[:6])
+    print(f"PASS [slowest jobs] {top}")
     print("PASS [zero-repo-bloat] 0 bytes of build artifacts created in repo")
-    print(f"\nALL RAIN VERIFICATION CHECKS PASSED (tier={tier})")
+    print(f"\nALL RAIN VERIFICATION CHECKS PASSED (tier={tier}, jobs={workers}, elapsed={elapsed:.1f}s)")
     return 0
 
 

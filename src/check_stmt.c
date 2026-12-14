@@ -165,16 +165,14 @@ void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
-    RainArena env_sc = arena_carve_top(arena, (size_t)RAIN_ENV_SCRATCH_BYTES);
     Checker ck;
     memset(&ck, 0, sizeof(ck));
     ck.arena = arena;
-    ck.env_arena = env_sc;
+    ck.env_arena = arena_carve_top(arena, (size_t)RAIN_ENV_SCRATCH_BYTES);
     ck.prog = prog;
     ck.dl = dl;
     check_consts(&ck);
-    env_sc.offset_bytes = env_sc.capacity_bytes;
-    arena_release_top(arena, &env_sc);
+    arena_release_top(arena, &ck.env_arena);
 }
 
 TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
@@ -399,7 +397,7 @@ void clear_var_cown_neqs(Env *env, const char *name) {
     env->cown_neq_count = out;
 }
 
-void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs) {
+void check_stmt_assign(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs) {
     assert(ck != NULL);
     assert(st != NULL);
     Expr *lhs = st->u.assign_st.lhs;

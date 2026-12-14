@@ -1,3 +1,5 @@
+import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -5,6 +7,7 @@ import sys
 
 
 ROOT = pathlib.Path(__file__).resolve().parent
+REPO = ROOT.parent
 BUILD = pathlib.Path("/tmp/rain-grammar-build")
 
 
@@ -16,6 +19,70 @@ def find_bison() -> str:
     if not found:
         raise RuntimeError("GNU Bison 3.8+ not found")
     return found
+
+
+def ensure_stage0_rainc() -> pathlib.Path:
+    tools_dir = str(REPO / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import rain
+    cache_env = os.environ.get("RAIN_CACHE_DIR")
+    cache_root = pathlib.Path(cache_env) if cache_env else (BUILD / "cache")
+    cache_root.mkdir(parents=True, exist_ok=True)
+    return rain.ensure_rainc(cache_root)
+
+
+def rainc_parse_codes(rainc: pathlib.Path, path: pathlib.Path) -> list[str]:
+    r = subprocess.run(
+        [str(rainc), "check", "--json", str(path)],
+        text=True,
+        capture_output=True,
+    )
+    if not r.stdout.strip():
+        return ["R900"]
+    data = json.loads(r.stdout)
+    return [
+        d["code"]
+        for d in data.get("diagnostics", [])
+        if d.get("code", "").startswith("R0")
+    ]
+
+
+def check_accept_case(
+    bison_bin: pathlib.Path,
+    rainc: pathlib.Path,
+    path: pathlib.Path,
+    label: str,
+) -> bool:
+    r = subprocess.run([str(bison_bin), str(path)], text=True, capture_output=True)
+    if r.returncode != 0:
+        print(f"FAIL {label} [bison]: {r.stderr.strip()}")
+        return False
+    codes = rainc_parse_codes(rainc, path)
+    if codes:
+        print(f"FAIL {label} [rainc drift]: parse errors {codes}")
+        return False
+    print(f"PASS {label}")
+    return True
+
+
+def check_reject_case(
+    bison_bin: pathlib.Path,
+    rainc: pathlib.Path,
+    path: pathlib.Path,
+    label: str,
+) -> bool:
+    r = subprocess.run([str(bison_bin), str(path)], text=True, capture_output=True)
+    if r.returncode == 0:
+        print(f"FAIL {label} [bison]: unexpectedly accepted")
+        return False
+    codes = rainc_parse_codes(rainc, path)
+    if not codes:
+        print(f"FAIL {label} [rainc drift]: unexpectedly parsed without R0xx error")
+        return False
+    first = r.stderr.strip().splitlines()[0]
+    print(f"PASS {label} ({first}; rainc={codes[0]})")
+    return True
 
 
 def main() -> int:
@@ -63,34 +130,28 @@ def main() -> int:
         return 1
     print("PASS [C17 compile] clean under -Wall -Wextra -Werror")
 
+    rainc = ensure_stage0_rainc()
     failures = 0
+    accept_count = 0
+    reject_count = 0
     accept_dir = ROOT / "fixtures" / "accept"
     reject_dir = ROOT / "fixtures" / "reject"
     for p in sorted(accept_dir.glob("*.rain")):
-        r = subprocess.run([str(bin_path), str(p)], text=True, capture_output=True)
-        if r.returncode != 0:
+        accept_count += 1
+        if not check_accept_case(bin_path, rainc, p, f"accept/{p.name}"):
             failures += 1
-            print(f"FAIL accept/{p.name}: {r.stderr.strip()}")
-        else:
-            print(f"PASS accept/{p.name}")
-    for sub in ("examples", "stage1", "std"):
-        sub_dir = ROOT.parent / sub
+    for sub in ("examples", "std"):
+        sub_dir = REPO / sub
         if sub_dir.is_dir():
             for p in sorted(sub_dir.rglob("*.rain")):
                 rel = p.relative_to(sub_dir).as_posix()
-                r = subprocess.run([str(bin_path), str(p)], text=True, capture_output=True)
-                if r.returncode != 0:
+                accept_count += 1
+                if not check_accept_case(bin_path, rainc, p, f"{sub}/{rel}"):
                     failures += 1
-                    print(f"FAIL {sub}/{rel}: {r.stderr.strip()}")
-                else:
-                    print(f"PASS {sub}/{rel}")
     for p in sorted(reject_dir.glob("*.rain")):
-        r = subprocess.run([str(bin_path), str(p)], text=True, capture_output=True)
-        if r.returncode == 0:
+        reject_count += 1
+        if not check_reject_case(bin_path, rainc, p, f"reject/{p.name}"):
             failures += 1
-            print(f"FAIL reject/{p.name}: unexpectedly accepted")
-        else:
-            print(f"PASS reject/{p.name} ({r.stderr.strip().splitlines()[0]})")
     inline_rejects = [
         ("method_call_expr", "module T\nfn main() -> Int { let x = 1\n return x.foo(2) }\n"),
         ("upper_call_expr", "module T\nfn main() -> Int { return Foo(1) }\n"),
@@ -105,13 +166,15 @@ def main() -> int:
     for rname, rsrc in inline_rejects:
         rp = BUILD / f"{rname}.rain"
         rp.write_text(rsrc)
-        r = subprocess.run([str(bin_path), str(rp)], text=True, capture_output=True)
-        if r.returncode == 0:
+        reject_count += 1
+        if not check_reject_case(bin_path, rainc, rp, f"inline_reject/{rname}"):
             failures += 1
-            print(f"FAIL inline_reject/{rname}: unexpectedly accepted")
-        else:
-            print(f"PASS inline_reject/{rname}")
     shutil.rmtree(BUILD, ignore_errors=True)
+    if failures == 0:
+        print(
+            f"PASS [differential syntax parity] Bison IELR(1) and src/parse.c agreed on "
+            f"{accept_count} accept and {reject_count} reject cases"
+        )
     return 1 if failures else 0
 
 

@@ -252,7 +252,8 @@ def run_scaling_curve(td, env, rainc_opt, rainc_san):
 def main():
     with tempfile.TemporaryDirectory(prefix="rain-p2-scale-") as tmpd:
         td = Path(tmpd)
-        cache_dir = td / "cache"
+        cache_dir = Path(os.environ.get("RAIN_CACHE_DIR", str(td / "cache")))
+        cache_dir.mkdir(parents=True, exist_ok=True)
         env = {**os.environ, **SAN_ENV, "RAIN_CACHE_DIR": str(cache_dir)}
         rainc_opt = build_rainc(cache_dir, sanitize=False)
         rainc_san = build_rainc(cache_dir, sanitize=True)

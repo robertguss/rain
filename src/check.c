@@ -1,5 +1,5 @@
 #include "check_int.h"
-#include "builtins_v06.h"
+#include "builtin_reg.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -1114,57 +1114,9 @@ static bool path_overlaps_list(char list[][128], uint32_t count, const char *tar
 
 ParamMode builtin_param_mode(const char *c, uint32_t idx) {
     assert(c != NULL);
-    if (idx == 0u) {
-        if (strcmp(c, "map_put") == 0 || strcmp(c, "map_remove") == 0 ||
-            strcmp(c, "map_clear") == 0 || strcmp(c, "set_add") == 0 ||
-            strcmp(c, "set_remove") == 0 || strcmp(c, "set_clear") == 0 ||
-            strcmp(c, "list_push") == 0 || strcmp(c, "list_set") == 0 ||
-            strcmp(c, "list_swap") == 0 ||
-            strcmp(c, "list_pop") == 0 || strcmp(c, "list_clear") == 0 ||
-            strcmp(c, "buf_clear") == 0 || strcmp(c, "buf_push_byte") == 0 ||
-            strcmp(c, "buf_append_bytes") == 0 || strcmp(c, "buf_append_slice") == 0 ||
-            strcmp(c, "buf_append_int") == 0 || strcmp(c, "buf_append_float") == 0 ||
-            strcmp(c, "bytes_push_byte") == 0 ||
-            strcmp(c, "bytes_append") == 0 || strcmp(c, "bytes_append_int") == 0 ||
-            strcmp(c, "arena_push") == 0 || strcmp(c, "arena_set") == 0 ||
-            strcmp(c, "arena_remove") == 0 || strcmp(c, "pool_push") == 0 ||
-            strcmp(c, "pool_set") == 0 || strcmp(c, "pool_remove") == 0 ||
-            strcmp(c, "wire_append") == 0 || strcmp(c, "entropy_fill") == 0 ||
-            strcmp(c, "stdio_read_line") == 0) {
-            return MODE_INOUT;
-        }
-        if (strcmp(c, "map_free") == 0 || strcmp(c, "set_free") == 0 ||
-            strcmp(c, "list_free") == 0 || strcmp(c, "buf_free") == 0 ||
-            strcmp(c, "arena_free") == 0 || strcmp(c, "pool_free") == 0 ||
-            strcmp(c, "freeze") == 0 || strcmp(c, "frozen_free") == 0 ||
-            strcmp(c, "tcp_close_listener") == 0 || strcmp(c, "tcp_close_stream") == 0 ||
-            strcmp(c, "file_close") == 0 || strcmp(c, "udp_close") == 0 ||
-            strcmp(c, "dir_close") == 0 || strcmp(c, "unix_close_listener") == 0 ||
-            strcmp(c, "unix_close_stream") == 0 ||
-            strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0 ||
-            strcmp(c, "map_err") == 0) {
-            return MODE_TAKE;
-        }
-        return MODE_READ;
-    }
-    if (idx == 1u) {
-        if (strcmp(c, "tcp_recv_buf") == 0 || strcmp(c, "file_read_chunk") == 0 ||
-            strcmp(c, "udp_recv_from_buf") == 0 || strcmp(c, "unix_recv_buf") == 0) {
-            return MODE_INOUT;
-        }
-        if (strcmp(c, "list_push") == 0 || strcmp(c, "arena_push") == 0 ||
-            strcmp(c, "pool_push") == 0 || strcmp(c, "unwrap_or") == 0 ||
-            strcmp(c, "unwrap_err_or") == 0 || strcmp(c, "map_err") == 0) {
-            return MODE_TAKE;
-        }
-        return MODE_READ;
-    }
-    if ((idx == 2u || idx == 3u) && strcmp(c, "proc_run") == 0) { return MODE_INOUT; }
-    if (idx == 2u && (strcmp(c, "list_set") == 0 || strcmp(c, "arena_set") == 0 ||
-                      strcmp(c, "pool_set") == 0)) {
-        return MODE_TAKE;
-    }
-    return MODE_READ;
+    const BuiltinSpec *spec = builtin_spec_find(c);
+    if (spec == NULL || idx >= 4u) { return MODE_READ; }
+    return (ParamMode)spec->param_modes[idx];
 }
 
 void check_builtin_arg_modes(Checker *ck, const Expr *e) {
@@ -2120,40 +2072,17 @@ bool match_builtin_with_closer(const char *close_mod, const char *close_fn, cons
                                uint32_t effs, uint32_t *out_missing_eff) {
     *out_missing_eff = 0u;
     if (close_mod[0] != '\0') { return false; }
-    if (strcmp(close_fn, "arena_free") == 0 && strcmp(t->name, "Arena") == 0) { return true; }
-    if (strcmp(close_fn, "frozen_free") == 0 && strcmp(t->name, "FrozenArena") == 0) {
-        return true;
-    }
-    if (strcmp(close_fn, "pool_free") == 0 && strcmp(t->name, "Pool") == 0) { return true; }
-    if (strcmp(close_fn, "list_free") == 0 && strcmp(t->name, "List") == 0) { return true; }
-    if (strcmp(close_fn, "map_free") == 0 && strcmp(t->name, "Map") == 0) { return true; }
-    if (strcmp(close_fn, "set_free") == 0 && strcmp(t->name, "Set") == 0) { return true; }
-    if (strcmp(close_fn, "buf_free") == 0 && strcmp(t->name, "ByteBuf") == 0) { return true; }
-    if ((strcmp(close_fn, "tcp_close_listener") == 0 && strcmp(t->name, "TcpListener") == 0) ||
-        (strcmp(close_fn, "tcp_close_stream") == 0 && strcmp(t->name, "TcpStream") == 0) ||
-        (strcmp(close_fn, "udp_close") == 0 && strcmp(t->name, "UdpSocket") == 0) ||
-        (strcmp(close_fn, "unix_close_listener") == 0 && strcmp(t->name, "UnixListener") == 0) ||
-        (strcmp(close_fn, "unix_close_stream") == 0 && strcmp(t->name, "UnixStream") == 0)) {
-        if ((effs & EFF_NET) == 0u) { *out_missing_eff = EFF_NET; }
-        return true;
-    }
-    if ((strcmp(close_fn, "file_close") == 0 && strcmp(t->name, "File") == 0) ||
-        (strcmp(close_fn, "dir_close") == 0 && strcmp(t->name, "Dir") == 0)) {
-        if ((effs & EFF_FILES) == 0u) { *out_missing_eff = EFF_FILES; }
-        return true;
-    }
-    return false;
+    const BuiltinSpec *spec = builtin_spec_find(close_fn);
+    if (spec == NULL || spec->closer_type == NULL) { return false; }
+    if (strcmp(spec->closer_type, t->name) != 0) { return false; }
+    if (spec->effect != 0u && (effs & spec->effect) == 0u) { *out_missing_eff = spec->effect; }
+    return true;
 }
 
 bool is_blocking_io_closer(const char *close_fn) {
     assert(close_fn != NULL);
-    return strcmp(close_fn, "tcp_close_listener") == 0 ||
-           strcmp(close_fn, "tcp_close_stream") == 0 ||
-           strcmp(close_fn, "udp_close") == 0 ||
-           strcmp(close_fn, "file_close") == 0 ||
-           strcmp(close_fn, "dir_close") == 0 ||
-           strcmp(close_fn, "unix_close_listener") == 0 ||
-           strcmp(close_fn, "unix_close_stream") == 0;
+    const BuiltinSpec *spec = builtin_spec_find(close_fn);
+    return spec != NULL && spec->closer_type != NULL && (spec->flags & BF_BLOCKS_WHEN) != 0u;
 }
 
 void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
@@ -2895,7 +2824,7 @@ static bool check_stmt(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     switch (st->kind) {
         case ST_LET: check_stmt_let(ck, st, env, ret_ty, effs, scope_depth); return false;
         case ST_UNPACK: check_stmt_unpack(ck, st, env, ret_ty, effs, scope_depth); return false;
-        case ST_ASSIGN: check_stmt_assign_v02(ck, st, env, ret_ty, effs); return false;
+        case ST_ASSIGN: check_stmt_assign(ck, st, env, ret_ty, effs); return false;
         case ST_DISCARD: {
             TypeRef *t = check_expr(ck, st->u.discard_st.value, env, ret_ty, effs, MODE_TAKE);
             if (type_is_linear(ck->prog, t, 0u)) {
@@ -3415,7 +3344,6 @@ void compute_sync_callgraph(RainArena *arena, Program *prog) {
         }
         if (!changed) { break; }
     }
-    sc.offset_bytes = sc.capacity_bytes;
     arena_release_top(arena, &sc);
     for (uint32_t i = 0u; i < prog->impl_count; i++) {
         const ImplDef *imp = &prog->impls[i];
@@ -4014,11 +3942,10 @@ void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagL
         return;
     }
     compute_sync_callgraph(arena, prog);
-    RainArena env_sc = arena_carve_top(arena, (size_t)RAIN_ENV_SCRATCH_BYTES);
     Checker ck;
     memset(&ck, 0, sizeof(ck));
     ck.arena = arena;
-    ck.env_arena = env_sc;
+    ck.env_arena = arena_carve_top(arena, (size_t)RAIN_ENV_SCRATCH_BYTES);
     ck.prog = prog;
     ck.dl = dl;
     check_type_decls(&ck);
@@ -4036,8 +3963,7 @@ void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagL
             check_unconsumed_from(&ck, &env, 0u, prog->tests[t].line, "test block exit");
         }
     }
-    env_sc.offset_bytes = env_sc.capacity_bytes;
-    arena_release_top(arena, &env_sc);
+    arena_release_top(arena, &ck.env_arena);
     verify_post_sync_callgraph(arena, prog, dl);
     if (dl->count == 0u) {
         check_intervals_and_bounds(arena, prog, cert_path, real.fns, dl);

@@ -48,6 +48,7 @@ typedef struct {
     uint8_t *base;
     size_t offset_bytes;
     size_t capacity_bytes;
+    size_t high_water_bytes;
 } RainArena;
 
 typedef enum {

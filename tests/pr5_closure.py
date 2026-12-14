@@ -258,14 +258,15 @@ int main(void) {
 
 def main():
     with TemporaryDirectory(prefix="rain-pr5-closure-", dir="/tmp") as tmp:
-        env = dict(os.environ, RAIN_CACHE_DIR=tmp, PYTHONDONTWRITEBYTECODE="1",
+        cache = Path(os.environ.get("RAIN_CACHE_DIR", tmp))
+        env = dict(os.environ, RAIN_CACHE_DIR=str(cache), PYTHONDONTWRITEBYTECODE="1",
                    UBSAN_OPTIONS="halt_on_error=1")
         source = Path(tmp) / "visit.rain"
         if len(sys.argv) == 2:
             checker = [sys.argv[1]]
         else:
             driver = runpy.run_path(str(ROOT / "tools" / "rain.py"))
-            checker = [str(driver["ensure_rainc"](Path(tmp)))]
+            checker = [str(driver["ensure_rainc"](cache))]
         count = 0
         for name, body, code in cases():
             source.write_text("module Visit\n" + body + "\n")

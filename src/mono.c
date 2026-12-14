@@ -1,5 +1,5 @@
 #include "rainc.h"
-#include "builtins_v06.h"
+#include "builtin_reg.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -881,21 +881,6 @@ static TypeRef *infer_map_set_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys, 
         return type_make(ctx->arena, "Result",
                          type_make(ctx->arena, "List", atys[0]->arg0, NULL), t_int);
     }
-    if (strcmp(c, "map_put") == 0 || strcmp(c, "set_add") == 0) {
-        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Bool", NULL, NULL), t_int);
-    }
-    if (strcmp(c, "map_has_slice") == 0 || strcmp(c, "set_has_slice") == 0 ||
-        strcmp(c, "map_has") == 0 || strcmp(c, "set_has") == 0 || strcmp(c, "set_remove") == 0) {
-        return type_make(ctx->arena, "Bool", NULL, NULL);
-    }
-    if (strcmp(c, "map_len") == 0 || strcmp(c, "map_cap") == 0 ||
-        strcmp(c, "set_len") == 0 || strcmp(c, "set_cap") == 0) {
-        return t_int;
-    }
-    if (strcmp(c, "map_free") == 0 || strcmp(c, "map_clear") == 0 ||
-        strcmp(c, "set_free") == 0 || strcmp(c, "set_clear") == 0) {
-        return type_make(ctx->arena, "Unit", NULL, NULL);
-    }
     return NULL;
 }
 
@@ -916,110 +901,7 @@ static TypeRef *infer_wire_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *a
         TypeRef *wv = type_make(ctx->arena, "WireView", wt, r);
         return strcmp(c, "wire_view") == 0 ? wv : type_make(ctx->arena, "Result", wv, t_int);
     }
-    if (strcmp(c, "wire_to_bytes") == 0 || strcmp(c, "bytes_from_slice") == 0 ||
-        strcmp(c, "file_read") == 0 || strcmp(c, "tcp_recv") == 0 ||
-        strcmp(c, "net_loopback_roundtrip") == 0 || strcmp(c, "tcp_echo_roundtrip") == 0 ||
-        strcmp(c, "env_get") == 0 || strcmp(c, "args_get") == 0) {
-        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Bytes", NULL, NULL), t_int);
-    }
     return NULL;
-}
-
-static TypeRef *infer_io_handle_mono(MonoCtx *ctx, const char *c, TypeRef *t_int) {
-    if (strcmp(c, "tcp_listen") == 0) {
-        return type_make(ctx->arena, "Result",
-                         type_make(ctx->arena, "TcpListener", NULL, NULL), t_int);
-    }
-    if (strcmp(c, "tcp_accept") == 0 || strcmp(c, "tcp_connect_local") == 0) {
-        return type_make(ctx->arena, "Result",
-                         type_make(ctx->arena, "TcpStream", NULL, NULL), t_int);
-    }
-    if (strcmp(c, "file_open") == 0) {
-        return type_make(ctx->arena, "Result", type_make(ctx->arena, "File", NULL, NULL), t_int);
-    }
-    if (strcmp(c, "file_read_chunk") == 0 || strcmp(c, "file_write_chunk") == 0 ||
-        strcmp(c, "file_seek") == 0 || strcmp(c, "file_size") == 0 ||
-        strcmp(c, "udp_send_to") == 0) {
-        return type_make(ctx->arena, "Result", t_int, t_int);
-    }
-    if (strcmp(c, "file_sync_fd") == 0 || strcmp(c, "udp_set_timeout") == 0 ||
-        strcmp(c, "list_swap") == 0) {
-        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
-    }
-    if (strcmp(c, "file_close") == 0 || strcmp(c, "udp_close") == 0) {
-        return type_make(ctx->arena, "Unit", NULL, NULL);
-    }
-    if (strcmp(c, "udp_bind") == 0) {
-        return type_make(ctx->arena, "Result",
-                         type_make(ctx->arena, "UdpSocket", NULL, NULL), t_int);
-    }
-    if (strcmp(c, "udp_local_port") == 0 || strcmp(c, "process_id") == 0) { return t_int; }
-    if (strcmp(c, "udp_recv_from_buf") == 0) {
-        return type_make(ctx->arena, "Result",
-                         type_make(ctx->arena, "UdpPacket", NULL, NULL), t_int);
-    }
-    return v06_builtin_result(ctx->arena, c);
-}
-
-static TypeRef *infer_sys_or_math_mono(MonoCtx *ctx, const char *c, TypeRef *t_int) {
-    assert(ctx != NULL);
-    assert(c != NULL);
-    if (strcmp(c, "div_checked") == 0 || strcmp(c, "div_floor") == 0 ||
-        strcmp(c, "div_ceil") == 0 || strcmp(c, "div_exact") == 0 ||
-        strcmp(c, "add_checked") == 0 || strcmp(c, "sub_checked") == 0 ||
-        strcmp(c, "mul_checked") == 0 || strcmp(c, "list_push") == 0 ||
-        strcmp(c, "file_write") == 0 || strcmp(c, "file_write_buf") == 0 ||
-        strcmp(c, "file_append_buf") == 0 || strcmp(c, "tcp_send") == 0 ||
-        strcmp(c, "tcp_send_buf") == 0 || strcmp(c, "tcp_recv_buf") == 0 ||
-        strcmp(c, "buf_byte_at") == 0 || strcmp(c, "slice_byte_at") == 0) {
-        return type_make(ctx->arena, "Result", t_int, t_int);
-    }
-    if (strcmp(c, "file_rename") == 0 || strcmp(c, "file_remove") == 0 ||
-        strcmp(c, "tcp_set_timeout") == 0 || strcmp(c, "buf_push_byte") == 0 ||
-        strcmp(c, "buf_append_slice") == 0 || strcmp(c, "buf_append_bytes") == 0 ||
-        strcmp(c, "buf_append_int") == 0 || strcmp(c, "buf_append_float") == 0 ||
-        strcmp(c, "bytes_push_byte") == 0 || strcmp(c, "bytes_append") == 0 ||
-        strcmp(c, "bytes_append_int") == 0 || strcmp(c, "wire_append") == 0 ||
-        strcmp(c, "list_set") == 0 || strcmp(c, "arena_set") == 0 ||
-        strcmp(c, "pool_set") == 0) {
-        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
-    }
-    if (strcmp(c, "bytes_from_slice") == 0) {
-        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Bytes", NULL, NULL), t_int);
-    }
-    if (strcmp(c, "int_to_float") == 0 || strcmp(c, "float_from_bits") == 0 ||
-        strcmp(c, "float_abs") == 0 || strcmp(c, "float_sqrt") == 0 ||
-        strcmp(c, "float_floor") == 0 || strcmp(c, "float_ceil") == 0 ||
-        strcmp(c, "float_trunc") == 0 || strcmp(c, "float_min") == 0 ||
-        strcmp(c, "float_max") == 0 || strcmp(c, "float_fma") == 0) {
-        return type_make(ctx->arena, "Float64", NULL, NULL);
-    }
-    if (strcmp(c, "float_to_int") == 0) {
-        return type_make(ctx->arena, "Result", t_int, t_int);
-    }
-    if (strcmp(c, "slice_parse_float") == 0) {
-        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Float64", NULL, NULL),
-                         t_int);
-    }
-    if (strcmp(c, "float_is_nan") == 0 || strcmp(c, "float_is_finite") == 0) {
-        return type_make(ctx->arena, "Bool", NULL, NULL);
-    }
-    if (strcmp(c, "float_to_bits") == 0) { return t_int; }
-    if (strcmp(c, "print_float") == 0) { return type_make(ctx->arena, "Unit", NULL, NULL); }
-    if (strcmp(c, "buf_append_float") == 0) {
-        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL), t_int);
-    }
-    if (strcmp(c, "file_exists") == 0 || strcmp(c, "sim_is_active") == 0 ||
-        strcmp(c, "sim_fault_fired") == 0) {
-        return type_make(ctx->arena, "Bool", NULL, NULL);
-    }
-    if (strcmp(c, "bytes_slice") == 0 || strcmp(c, "buf_slice") == 0 ||
-        strcmp(c, "map_get_view") == 0) {
-        TypeRef *sl = type_make(ctx->arena, "Slice",
-                                type_make(ctx->arena, "static", NULL, NULL), NULL);
-        return type_make(ctx->arena, "Result", sl, t_int);
-    }
-    return infer_io_handle_mono(ctx, c, t_int);
 }
 
 static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) {
@@ -1031,8 +913,17 @@ static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) 
     if (ms != NULL) { return ms; }
     TypeRef *wr = infer_wire_builtin_mono(ctx, e, atys, t_int);
     if (wr != NULL) { return wr; }
-    TypeRef *sm = infer_sys_or_math_mono(ctx, c, t_int);
-    if (sm != NULL) { return sm; }
+    const BuiltinSpec *spec = builtin_spec_find(c);
+    if (spec != NULL) {
+        TypeRef *rt = builtin_spec_result(ctx->arena, spec);
+        if (rt != NULL) { return rt; }
+    }
+    if (strcmp(c, "bytes_slice") == 0 || strcmp(c, "buf_slice") == 0 ||
+        strcmp(c, "map_get_view") == 0) {
+        TypeRef *sl = type_make(ctx->arena, "Slice",
+                                type_make(ctx->arena, "static", NULL, NULL), NULL);
+        return type_make(ctx->arena, "Result", sl, t_int);
+    }
     if ((strcmp(c, "list_new") == 0 || strcmp(c, "arena_new") == 0 ||
          strcmp(c, "pool_new") == 0) && e->u.call.arg_count == 2u) {
         TypeRef *et = extract_call_type_arg(ctx, e);
@@ -1059,23 +950,12 @@ static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) 
     if (strcmp(c, "cown_read") == 0 && e->u.call.arg_count == 1u && atys[0] != NULL) {
         return atys[0]->arg0;
     }
-    if (strcmp(c, "buf_new") == 0 || strcmp(c, "file_read_buf") == 0) {
-        return type_make(ctx->arena, "Result", type_make(ctx->arena, "ByteBuf", NULL, NULL), t_int);
-    }
     if ((strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) &&
         e->u.call.arg_count == 2u && atys[0] != NULL) {
         return strcmp(c, "unwrap_or") == 0 ? atys[0]->arg0 : atys[0]->arg1;
     }
     if (strcmp(c, "str_slice") == 0) {
         return type_make(ctx->arena, "Slice", type_make(ctx->arena, "static", NULL, NULL), NULL);
-    }
-    if (strcmp(c, "is_ok") == 0 || strcmp(c, "slice_eq") == 0 || strcmp(c, "slice_ct_eq") == 0 ||
-        strcmp(c, "bytes_eq") == 0 || strcmp(c, "slice_eq_bytes") == 0) {
-        return type_make(ctx->arena, "Bool", NULL, NULL);
-    }
-    if (strcmp(c, "print_int") == 0 || strcmp(c, "bytes_print") == 0 ||
-        strcmp(c, "slice_print") == 0) {
-        return type_make(ctx->arena, "Unit", NULL, NULL);
     }
     return t_int;
 }

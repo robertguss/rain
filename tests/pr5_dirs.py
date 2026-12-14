@@ -25,7 +25,7 @@ static struct dirent *read_entry(DIR *dir) {
 #define readdir read_entry
 #define main rain_example_main
 #include "runtime.c"
-#include "rain_rt_v06.c"
+#include "rain_rt_os.c"
 #undef main
 #undef readdir
 

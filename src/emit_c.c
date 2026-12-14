@@ -1,4 +1,5 @@
 #include "rainc.h"
+#include "builtin_reg.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -807,71 +808,10 @@ static bool emit_call_list(Emitter *em, const Expr *e, const char *ct, const cha
     return false;
 }
 
-static bool builtin_v06_arg_needs_ptr(const char *c, uint32_t idx) {
-    if (strcmp(c, "proc_run") == 0) { return idx <= 3u; }
-    if (strcmp(c, "proc_mock_register") == 0) { return idx == 0u || idx == 2u || idx == 3u; }
-    if (strcmp(c, "udp_send_to_addr") == 0) { return idx == 0u || idx == 1u || idx == 3u; }
-    if (strcmp(c, "sim_dns_register") == 0 || strcmp(c, "unix_send_buf") == 0 ||
-        strcmp(c, "unix_recv_buf") == 0 || strcmp(c, "dir_open_file") == 0 ||
-        strcmp(c, "dir_stat") == 0 || strcmp(c, "dir_list_dir") == 0 ||
-        strcmp(c, "dir_create_sub") == 0) {
-        return idx == 0u || idx == 1u;
-    }
-    if (idx != 0u) { return false; }
-    return strcmp(c, "tcp_listen_addr") == 0 || strcmp(c, "tcp_connect") == 0 ||
-           strcmp(c, "tcp_accept_for") == 0 ||
-           strcmp(c, "udp_bind_addr") == 0 || strcmp(c, "dns_resolve") == 0 ||
-           strcmp(c, "unix_listen") == 0 || strcmp(c, "unix_accept") == 0 ||
-           strcmp(c, "unix_connect") == 0 || strcmp(c, "unix_set_timeout") == 0 ||
-           strcmp(c, "dir_create") == 0 || strcmp(c, "dir_remove") == 0 ||
-           strcmp(c, "dir_list") == 0 || strcmp(c, "file_stat") == 0 ||
-           strcmp(c, "dir_open") == 0 || strcmp(c, "entropy_fill") == 0 ||
-           strcmp(c, "stdio_read_line") == 0 || strcmp(c, "stdio_mock_push_input") == 0;
-}
-
 static bool builtin_arg_needs_ptr(const char *callee, uint32_t index) {
-    if (strncmp(callee, "__trait_", 8) == 0) {
-        return true;
-    }
-    if (builtin_v06_arg_needs_ptr(callee, index)) {
-        return true;
-    }
-    if (strcmp(callee, "udp_send_to") == 0) {
-        return index == 0u || index == 2u;
-    }
-    if (strcmp(callee, "file_write") == 0 || strcmp(callee, "env_mock_set") == 0 ||
-        strcmp(callee, "buf_append_bytes") == 0 || strcmp(callee, "file_write_buf") == 0 ||
-        strcmp(callee, "file_append_buf") == 0 || strcmp(callee, "file_rename") == 0 ||
-        strcmp(callee, "file_read_chunk") == 0 || strcmp(callee, "file_write_chunk") == 0 ||
-        strcmp(callee, "udp_recv_from_buf") == 0 ||
-        strcmp(callee, "bytes_eq") == 0 || strcmp(callee, "bytes_append") == 0 ||
-        strcmp(callee, "tcp_send") == 0 || strcmp(callee, "tcp_send_buf") == 0 ||
-        strcmp(callee, "tcp_recv_buf") == 0) {
-        return index == 0u || index == 1u;
-    }
-    if (strcmp(callee, "slice_eq_bytes") == 0) {
-        return index == 1u;
-    }
-    if (index != 0u) { return false; }
-    return strcmp(callee, "bytes_len") == 0 || strcmp(callee, "bytes_print") == 0 ||
-           strcmp(callee, "bytes_push_byte") == 0 || strcmp(callee, "bytes_slice") == 0 ||
-           strcmp(callee, "bytes_byte_at") == 0 || strcmp(callee, "bytes_append_int") == 0 ||
-           strcmp(callee, "buf_len") == 0 || strcmp(callee, "buf_cap") == 0 ||
-           strcmp(callee, "buf_clear") == 0 || strcmp(callee, "buf_byte_at") == 0 ||
-           strcmp(callee, "buf_push_byte") == 0 || strcmp(callee, "buf_append_slice") == 0 ||
-           strcmp(callee, "buf_append_int") == 0 || strcmp(callee, "buf_append_float") == 0 ||
-           strcmp(callee, "buf_slice") == 0 ||
-           strcmp(callee, "file_read_buf") == 0 || strcmp(callee, "file_open") == 0 ||
-           strcmp(callee, "file_seek") == 0 || strcmp(callee, "file_size") == 0 ||
-           strcmp(callee, "file_sync_fd") == 0 || strcmp(callee, "udp_local_port") == 0 ||
-           strcmp(callee, "udp_set_timeout") == 0 || strcmp(callee, "tcp_local_port") == 0 ||
-           strcmp(callee, "tcp_accept") == 0 || strcmp(callee, "tcp_recv") == 0 ||
-           strcmp(callee, "tcp_set_timeout") == 0 ||
-           strcmp(callee, "net_loopback_roundtrip") == 0 ||
-           strcmp(callee, "tcp_echo_roundtrip") == 0 ||
-           strcmp(callee, "file_read") == 0 || strcmp(callee, "file_sync") == 0 ||
-           strcmp(callee, "file_remove") == 0 || strcmp(callee, "file_exists") == 0 ||
-           strcmp(callee, "env_get") == 0 || strcmp(callee, "stdio_write") == 0;
+    if (strncmp(callee, "__trait_", 8) == 0) { return true; }
+    const BuiltinSpec *spec = builtin_spec_find(callee);
+    return spec != NULL && builtin_spec_arg_needs_ptr(spec, index);
 }
 
 static bool emit_closure_call_head(Emitter *em, const Expr *e, const char *ct,

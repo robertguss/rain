@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -19,21 +20,22 @@ RAIN_VERSION = "0.8.2-dev"
 SRC_NAMES = [
     "rainc.h",
     "check_int.h",
-    "builtins_v06.h",
+    "builtin_reg.h",
     "base.c",
     "region.c",
     "lex.c",
     "parse.c",
     "trait.c",
     "mono.c",
+    "builtin_reg.c",
     "builtins.c",
-    "builtins_sys.c",
-    "builtins_v06.c",
+    "builtins_containers.c",
     "interval.c",
-    "check_v02.c",
+    "check_stmt.c",
     "closure.c",
     "check.c",
     "emit_rt.c",
+    "emit_iface.c",
     "emit_map.c",
     "emit_c.c",
     "inspect.c",
@@ -50,7 +52,7 @@ RUNTIME_NAMES = [
     "rain_rt_sim.c",
     "rain_rt_cap.c",
     "rain_rt_sys.c",
-    "rain_rt_v06.c",
+    "rain_rt_os.c",
     "rain_rt_signal.c",
 ]
 
@@ -257,10 +259,9 @@ def build_runtime_archive_to(
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir)
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        objs: List[str] = []
-        for name in RUNTIME_NAMES:
-            if not name.endswith(".c"):
-                continue
+        c_names = [name for name in RUNTIME_NAMES if name.endswith(".c")]
+
+        def compile_unit(name: str) -> str:
             src = rt_dir / name
             obj = tmp_dir / f"{pathlib.Path(name).stem}.o"
             res = subprocess.run(
@@ -271,7 +272,11 @@ def build_runtime_archive_to(
             if res.returncode != 0:
                 sys.stderr.write(res.stderr)
                 raise SystemExit(1)
-            objs.append(str(obj))
+            return str(obj)
+
+        jobs = max(1, min(len(c_names), os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            objs = list(pool.map(compile_unit, c_names))
         a_tmp.unlink(missing_ok=True)
         ares = subprocess.run(
             ["ar", "rcs", str(a_tmp)] + objs,
@@ -390,16 +395,40 @@ def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
                 "-Wextra",
                 "-Werror",
             ]
-        c_srcs = [str(p) for p in SRC_FILES if p.suffix == ".c"]
-        res = subprocess.run(
-            [cc] + flags + c_srcs + ["-lm", "-o", str(tmp)],
-            text=True,
-            capture_output=True,
-        )
-        if res.returncode != 0:
-            sys.stderr.write(res.stderr)
-            raise SystemExit(1)
-        tmp.replace(bin_path)
+        c_srcs = [p for p in SRC_FILES if p.suffix == ".c"]
+        obj_dir = tc_dir / f".rainc-objs-{key[:12]}.{os.getpid()}"
+        try:
+            if obj_dir.exists():
+                shutil.rmtree(obj_dir)
+            obj_dir.mkdir(parents=True, exist_ok=True)
+
+            def compile_src(src_p: pathlib.Path) -> str:
+                obj = obj_dir / f"{src_p.stem}.o"
+                cres = subprocess.run(
+                    [cc] + flags + ["-c", str(src_p), "-o", str(obj)],
+                    text=True,
+                    capture_output=True,
+                )
+                if cres.returncode != 0:
+                    sys.stderr.write(cres.stderr)
+                    raise SystemExit(1)
+                return str(obj)
+
+            jobs = max(1, min(len(c_srcs), os.cpu_count() or 4))
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                objs = list(pool.map(compile_src, c_srcs))
+            res = subprocess.run(
+                [cc] + flags + objs + ["-lm", "-o", str(tmp)],
+                text=True,
+                capture_output=True,
+            )
+            if res.returncode != 0:
+                sys.stderr.write(res.stderr)
+                raise SystemExit(1)
+            tmp.replace(bin_path)
+        finally:
+            tmp.unlink(missing_ok=True)
+            shutil.rmtree(obj_dir, ignore_errors=True)
     enforce_lru(root, {f"toolchain/{bin_path.name}"})
     return bin_path
 

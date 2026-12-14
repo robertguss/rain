@@ -148,7 +148,11 @@ def check_lexers(work, env):
 def main():
     with tempfile.TemporaryDirectory(prefix="rain-pr4-traits-", dir="/tmp") as tmp:
         work = pathlib.Path(tmp)
-        env = dict(os.environ, RAIN_CACHE_DIR=str(work / "cache"), UBSAN_OPTIONS="halt_on_error=1")
+        env = dict(
+            os.environ,
+            RAIN_CACHE_DIR=os.environ.get("RAIN_CACHE_DIR", str(work / "cache")),
+            UBSAN_OPTIONS="halt_on_error=1",
+        )
         check_traits(work, env)
         check_lexers(work, env)
     print("PASS PR4 trait, inference, and lexer regressions")

@@ -1,4 +1,5 @@
 #include "rainc.h"
+#include "builtin_reg.h"
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -846,58 +847,20 @@ static Interval builtin_return_iv(const Program *prog, const IState *s, const Ex
     }
     if ((strcmp(c, "bytes_len") == 0 || strcmp(c, "buf_len") == 0 ||
          strcmp(c, "slice_len") == 0 || strcmp(c, "list_len") == 0) &&
-        e->u.call.arg_count == 1u) {
-        if (e->u.call.args[0].expr->kind == EX_VAR) {
-            const IVar *v = istate_find_c(s, e->u.call.args[0].expr->u.var_name);
-            if (v != NULL && v->is_container) { return v->len_range; }
-        }
-        if (strcmp(c, "list_len") == 0) { return iv_make(0, 1048576); }
-        return iv_make(0, 16777216);
+        e->u.call.arg_count == 1u && e->u.call.args[0].expr->kind == EX_VAR) {
+        const IVar *v = istate_find_c(s, e->u.call.args[0].expr->u.var_name);
+        if (v != NULL && v->is_container) { return v->len_range; }
     }
-    if (strcmp(c, "list_cap") == 0) { return iv_make(0, 1048576); }
-    if (strcmp(c, "map_cap") == 0 || strcmp(c, "set_cap") == 0) {
-        return iv_make(0, 2097152);
-    }
-    if (strcmp(c, "map_len") == 0 || strcmp(c, "set_len") == 0) {
-        return iv_make(0, 1835008);
-    }
-    if (strcmp(c, "buf_cap") == 0) { return iv_make(0, 16777216); }
-    if (strcmp(c, "arena_len") == 0 || strcmp(c, "pool_len") == 0 ||
-        strcmp(c, "frozen_len") == 0) {
-        return iv_make(0, 65536);
-    }
-    if (strcmp(c, "handle_id") == 0 || strcmp(c, "pool_handle_id") == 0 ||
-        strcmp(c, "tcp_local_port") == 0) {
-        return iv_make(0, 65535);
-    }
-    if (strcmp(c, "bytes_byte_at") == 0 || strcmp(c, "buf_byte_at") == 0 ||
-        strcmp(c, "slice_byte_at") == 0) {
-        return iv_make(0, 255);
-    }
-    if (strcmp(c, "list_push") == 0) { return iv_make(0, 1048575); }
-    if (strcmp(c, "slice_find_byte") == 0) { return iv_make(0, 16777215); }
-    if (strcmp(c, "args_count") == 0) { return iv_make(0, 2147483647); }
-    if (strcmp(c, "net_handler_kind") == 0) { return iv_make(0, 3); }
-    if (strcmp(c, "stdio_write") == 0) { return iv_make(-1, 16777216); }
-    if (strcmp(c, "file_write") == 0 || strcmp(c, "tcp_send") == 0) {
-        return iv_make(0, 16777216);
-    }
-    if (strcmp(c, "file_write_buf") == 0 || strcmp(c, "file_append_buf") == 0 ||
-        strcmp(c, "tcp_send_buf") == 0 || strcmp(c, "tcp_recv_buf") == 0) {
-        return iv_make(0, 16777216);
-    }
-    if (strcmp(c, "clock_now_ms") == 0 || strcmp(c, "stdio_mock_len") == 0) {
-        return iv_make(0, INT64_MAX);
+    const BuiltinSpec *spec = builtin_spec_find(c);
+    if (spec != NULL && (spec->flags & BF_HAS_IV) != 0u) {
+        return iv_make(spec->iv_lo, spec->iv_hi);
     }
     return iv_top();
 }
 
 static bool is_append_only_builtin(const char *c) {
-    return strcmp(c, "list_push") == 0 || strcmp(c, "buf_push_byte") == 0 ||
-           strcmp(c, "buf_append_bytes") == 0 || strcmp(c, "buf_append_slice") == 0 ||
-           strcmp(c, "buf_append_int") == 0 || strcmp(c, "wire_append") == 0 ||
-           strcmp(c, "tcp_recv_buf") == 0 || strcmp(c, "bytes_push_byte") == 0 ||
-           strcmp(c, "bytes_append") == 0 || strcmp(c, "bytes_append_int") == 0;
+    const BuiltinSpec *spec = builtin_spec_find(c);
+    return spec != NULL && (spec->flags & BF_APPEND_ONLY) != 0u;
 }
 
 static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops);
@@ -3152,7 +3115,6 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cer
         IState *s = istate_new(&iv_sc);
         (void)check_iv_block(&ic, prog->tests[t].body, prog->tests[t].body_count, s);
     }
-    iv_sc.offset_bytes = iv_sc.capacity_bytes;
     arena_release_top(arena, &iv_sc);
     if (cert_out != NULL) {
         fputs(cert_count > 0u ? "\n]\n" : "]\n", cert_out);

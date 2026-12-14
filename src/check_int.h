@@ -182,16 +182,14 @@ bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,
                  TypeRef *ret_ty, uint32_t effs, uint32_t scope_depth);
 bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                         uint32_t effs, TypeRef **out_type);
-bool check_sys_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
-                            uint32_t effs, TypeRef **out_type);
-bool check_v06_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
-                            uint32_t effs, TypeRef **out_type);
+bool check_container_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                  uint32_t effs, TypeRef **out_type);
 void check_consts(Checker *ck);
 TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs);
 bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                       uint32_t effs, uint32_t scope_depth);
 void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t scope_depth);
-void check_stmt_assign_v02(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs);
+void check_stmt_assign(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs);
 bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                           uint32_t effs, uint32_t scope_depth);
 TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *out_has_retry,

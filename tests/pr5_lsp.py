@@ -152,7 +152,11 @@ def main():
     cli = sys.argv[1:] or [sys.executable, "-B", str(ROOT / "tools/rain.py")]
     with TemporaryDirectory(prefix="rain-pr5-lsp-") as tmp:
         root = Path(tmp).resolve()
-        env = dict(os.environ, RAIN_CACHE_DIR=str(root / "cache"), PYTHONDONTWRITEBYTECODE="1")
+        env = dict(
+            os.environ,
+            RAIN_CACHE_DIR=os.environ.get("RAIN_CACHE_DIR", str(root / "cache")),
+            PYTHONDONTWRITEBYTECODE="1",
+        )
         check_cli(cli, env, root)
         init, stop = check_lsp(cli, env, root)
         check_editor_errors(cli, env, root, init, stop)

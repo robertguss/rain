@@ -1,10 +1,12 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -265,138 +267,140 @@ def audit_source(source: str, baseline: Dict[str, Any]) -> List[str]:
 
 
 def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
+    def check_simple(mutated: str, fail_msg: str, pass_msg: str) -> Tuple[bool, str]:
+        if mutated == source or not audit_source(mutated, baseline):
+            return False, fail_msg
+        return True, pass_msg
+
+    def check_mutation(
+        old: str,
+        new: str,
+        drift_prefix: str | None,
+        missing_msg: str,
+        drift_msg: str,
+        kernel_msg: str,
+        pass_msg: str,
+    ) -> Tuple[bool, str]:
+        if source.count(old) != 1:
+            return False, missing_msg
+        errors = audit_source(source.replace(old, new), baseline)
+        if drift_prefix is not None and not any(e.startswith(drift_prefix) for e in errors):
+            return False, drift_msg
+        if not any(e.startswith("lean kernel failed") for e in errors):
+            return False, kernel_msg
+        return True, pass_msg
+
     tampered_weak = source.replace(
         "out ≠ .trapped := by",
         "True := by trivial\n\ntheorem unused_orig {r : EffectRow} {e : Expr} {out : Outcome} "
         "(ht : HasEffect r e) (hnp : r.panic = false) (heval : Eval e out) : out ≠ .trapped := by",
     )
-    if not audit_source(tampered_weak, baseline):
-        print("FAIL [TamperTest] weakened theorem signature was NOT caught")
-        return 1
-    print("PASS [TamperTest] weakened theorem signature caught by baseline lock")
-
-    tampered_sorry = source + "\ntheorem sneaky : False := by sorry\n"
-    if not audit_source(tampered_sorry, baseline):
-        print("FAIL [TamperTest] sorry injection was NOT caught")
-        return 1
-    print("PASS [TamperTest] sorry injection caught by KernelCheck")
-
-    tampered_def = source.replace("else s l", "else none", 1)
-    if tampered_def == source or not audit_source(tampered_def, baseline):
-        print("FAIL [TamperTest] definition mutation was NOT caught")
-        return 1
-    print("PASS [TamperTest] core definition mutation caught by SHA-256 definition lock")
-
-    sso_mutations = [
-        ("SsoBytes.overwrite", "store := (dst.drop s).2", "store := s"),
-        ("SsoAssignment.unwind", "a.dst.ownedLocs ++ a.src.ownedLocs", "a.src.ownedLocs"),
-    ]
-    for name, old, new in sso_mutations:
-        if source.count(old) != 1:
-            print(f"FAIL [TamperTest] missing or ambiguous mutation site in {name}")
-            return 1
-        errors = audit_source(source.replace(old, new), baseline)
-        drift = f"definition drift on 'def:{name}'"
-        if not any(e.startswith(drift) for e in errors):
-            print(f"FAIL [TamperTest] missing baseline lock on {name}")
-            return 1
-        if not any(e.startswith("lean kernel failed") for e in errors):
-            print(f"FAIL [TamperTest] proof still accepted leaking {name}")
-            return 1
-        print(f"PASS [TamperTest] proof and definition lock rejected leaking {name}")
-
-    join_guard = "(empty : s.pending = 0)"
-    if source.count(join_guard) != 1:
-        print("FAIL [TamperTest] missing or ambiguous fiber join guard")
-        return 1
-    errors = audit_source(source.replace(join_guard, "(empty : True)"), baseline)
-    if not any(e.startswith("definition drift on 'inductive:FiberScopeStep'") for e in errors):
-        print("FAIL [TamperTest] missing baseline lock on fiber scope transitions")
-        return 1
-    if not any(e.startswith("lean kernel failed") for e in errors):
-        print("FAIL [TamperTest] proof still accepted a premature fiber join")
-        return 1
-    print("PASS [TamperTest] proof and definition lock rejected a premature fiber join")
-
-    direct = "| some target => .direct target"
-    if source.count(direct) != 1:
-        print("FAIL [TamperTest] missing or ambiguous callback specialization branch")
-        return 1
-    altered = "| some target => .direct { target with captures := target.captures + 1 }"
-    errors = audit_source(source.replace(direct, altered), baseline)
-    if not any(e.startswith("definition drift on 'def:CallbackRoute.specialize'") for e in errors):
-        print("FAIL [TamperTest] missing definition lock on callback specialization")
-        return 1
-    if not any(e.startswith("lean kernel failed") for e in errors):
-        print("FAIL [TamperTest] proof accepted altered callback captures")
-        return 1
-    print("PASS [TamperTest] proof and definition lock rejected altered callback captures")
-
-    ring = "bytes := min capacity (s.bytes + 1)"
-    if source.count(ring) != 1:
-        print("FAIL [TamperTest] missing or ambiguous signal-pipe notification")
-        return 1
-    errors = audit_source(source.replace(ring, "bytes := s.bytes"), baseline)
-    if not any(e.startswith("definition drift on 'inductive:SignalPipeStep'") for e in errors):
-        print("FAIL [TamperTest] missing definition lock on signal-pipe transitions")
-        return 1
-    if not any(e.startswith("lean kernel failed") for e in errors):
-        print("FAIL [TamperTest] proof accepted a missing signal-pipe notification")
-        return 1
-    print("PASS [TamperTest] proof and definition lock rejected a dropped signal notification")
-
-    rering = "writers := if (s.pending.clear sig).any then s.writers + 1 else s.writers"
-    if source.count(rering) != 1:
-        print("FAIL [TamperTest] missing or ambiguous multi-signal re-ring")
-        return 1
-    errors = audit_source(source.replace(rering, "writers := s.writers"), baseline)
-    if not any(e.startswith("definition drift on 'inductive:SignalPipeStep'") for e in errors):
-        print("FAIL [TamperTest] missing definition lock on multi-signal re-ring")
-        return 1
-    if not any(e.startswith("lean kernel failed") for e in errors):
-        print("FAIL [TamperTest] proof accepted dropped multi-signal re-ring")
-        return 1
-    print("PASS [TamperTest] proof and definition lock rejected dropped multi-signal re-ring")
-
-    empty_guard = "(empty : s.pending.any = false)"
-    if source.count(empty_guard) != 1:
-        print("FAIL [TamperTest] missing or ambiguous signal pollEmpty guard")
-        return 1
-    errors = audit_source(source.replace(empty_guard, "(empty : True)"), baseline)
-    if not any(e.startswith("lean kernel failed") for e in errors):
-        print("FAIL [TamperTest] proof accepted unguarded pollEmpty")
-        return 1
-    print("PASS [TamperTest] proof rejected unguarded signal pollEmpty")
-
     decoy = source.replace(
         "def SignalMask.empty : SignalMask :=",
         "namespace Decoy\n def SignalMask.empty : SignalMask :=\n  ⟨true, true, true⟩\nend Decoy\n"
         "def SignalMask.empty : SignalMask :=",
         1,
     )
-    if not audit_source(decoy, baseline):
-        print("FAIL [TamperTest] namespace Decoy + indented shadow was NOT caught")
-        return 1
-    print("PASS [TamperTest] namespace Decoy + indented shadow bypass caught by KernelCheck")
-
-    tampered_not = source + '\nnotation "spoof_sig" => True\n'
-    if not audit_source(tampered_not, baseline):
-        print("FAIL [TamperTest] notation spoofing was NOT caught")
-        return 1
-    print("PASS [TamperTest] notation/macro spoofing caught by KernelCheck")
-
-    tampered_eval = source + "\n#eval IO.Process.exit 0\n"
-    if not audit_source(tampered_eval, baseline):
-        print("FAIL [TamperTest] #eval injection was NOT caught")
-        return 1
-    print("PASS [TamperTest] #eval injection caught by KernelCheck")
-
-    tampered_attr = source + "\n@[inline, implemented_by id] def sneak (x : Nat) := x\n"
-    if not audit_source(tampered_attr, baseline):
-        print("FAIL [TamperTest] compound @[..., implemented_by] was NOT caught")
-        return 1
-    print("PASS [TamperTest] compound attribute bypass caught by KernelCheck")
-
+    cases: List[Callable[[], Tuple[bool, str]]] = [
+        lambda: check_simple(
+            tampered_weak,
+            "FAIL [TamperTest] weakened theorem signature was NOT caught",
+            "PASS [TamperTest] weakened theorem signature caught by baseline lock",
+        ),
+        lambda: check_simple(
+            source + "\ntheorem sneaky : False := by sorry\n",
+            "FAIL [TamperTest] sorry injection was NOT caught",
+            "PASS [TamperTest] sorry injection caught by KernelCheck",
+        ),
+        lambda: check_simple(
+            source.replace("else s l", "else none", 1),
+            "FAIL [TamperTest] definition mutation was NOT caught",
+            "PASS [TamperTest] core definition mutation caught by SHA-256 definition lock",
+        ),
+        lambda: check_mutation(
+            "store := (dst.drop s).2",
+            "store := s",
+            "definition drift on 'def:SsoBytes.overwrite'",
+            "FAIL [TamperTest] missing or ambiguous mutation site in SsoBytes.overwrite",
+            "FAIL [TamperTest] missing baseline lock on SsoBytes.overwrite",
+            "FAIL [TamperTest] proof still accepted leaking SsoBytes.overwrite",
+            "PASS [TamperTest] proof and definition lock rejected leaking SsoBytes.overwrite",
+        ),
+        lambda: check_mutation(
+            "a.dst.ownedLocs ++ a.src.ownedLocs",
+            "a.src.ownedLocs",
+            "definition drift on 'def:SsoAssignment.unwind'",
+            "FAIL [TamperTest] missing or ambiguous mutation site in SsoAssignment.unwind",
+            "FAIL [TamperTest] missing baseline lock on SsoAssignment.unwind",
+            "FAIL [TamperTest] proof still accepted leaking SsoAssignment.unwind",
+            "PASS [TamperTest] proof and definition lock rejected leaking SsoAssignment.unwind",
+        ),
+        lambda: check_mutation(
+            "(empty : s.pending = 0)",
+            "(empty : True)",
+            "definition drift on 'inductive:FiberScopeStep'",
+            "FAIL [TamperTest] missing or ambiguous fiber join guard",
+            "FAIL [TamperTest] missing baseline lock on fiber scope transitions",
+            "FAIL [TamperTest] proof still accepted a premature fiber join",
+            "PASS [TamperTest] proof and definition lock rejected a premature fiber join",
+        ),
+        lambda: check_mutation(
+            "| some target => .direct target",
+            "| some target => .direct { target with captures := target.captures + 1 }",
+            "definition drift on 'def:CallbackRoute.specialize'",
+            "FAIL [TamperTest] missing or ambiguous callback specialization branch",
+            "FAIL [TamperTest] missing definition lock on callback specialization",
+            "FAIL [TamperTest] proof accepted altered callback captures",
+            "PASS [TamperTest] proof and definition lock rejected altered callback captures",
+        ),
+        lambda: check_mutation(
+            "bytes := min capacity (s.bytes + 1)",
+            "bytes := s.bytes",
+            "definition drift on 'inductive:SignalPipeStep'",
+            "FAIL [TamperTest] missing or ambiguous signal-pipe notification",
+            "FAIL [TamperTest] missing definition lock on signal-pipe transitions",
+            "FAIL [TamperTest] proof accepted a missing signal-pipe notification",
+            "PASS [TamperTest] proof and definition lock rejected a dropped signal notification",
+        ),
+        lambda: check_mutation(
+            "writers := if (s.pending.clear sig).any then s.writers + 1 else s.writers",
+            "writers := s.writers",
+            "definition drift on 'inductive:SignalPipeStep'",
+            "FAIL [TamperTest] missing or ambiguous multi-signal re-ring",
+            "FAIL [TamperTest] missing definition lock on multi-signal re-ring",
+            "FAIL [TamperTest] proof accepted dropped multi-signal re-ring",
+            "PASS [TamperTest] proof and definition lock rejected dropped multi-signal re-ring",
+        ),
+        lambda: check_mutation(
+            "(empty : s.pending.any = false)",
+            "(empty : True)",
+            None,
+            "FAIL [TamperTest] missing or ambiguous signal pollEmpty guard",
+            "",
+            "FAIL [TamperTest] proof accepted unguarded pollEmpty",
+            "PASS [TamperTest] proof rejected unguarded signal pollEmpty",
+        ),
+        lambda: check_simple(
+            decoy,
+            "FAIL [TamperTest] namespace Decoy + indented shadow was NOT caught",
+            "PASS [TamperTest] namespace Decoy + indented shadow bypass caught by KernelCheck",
+        ),
+        lambda: check_simple(
+            source + '\nnotation "spoof_sig" => True\n',
+            "FAIL [TamperTest] notation spoofing was NOT caught",
+            "PASS [TamperTest] notation/macro spoofing caught by KernelCheck",
+        ),
+        lambda: check_simple(
+            source + "\n#eval IO.Process.exit 0\n",
+            "FAIL [TamperTest] #eval injection was NOT caught",
+            "PASS [TamperTest] #eval injection caught by KernelCheck",
+        ),
+        lambda: check_simple(
+            source + "\n@[inline, implemented_by id] def sneak (x : Nat) := x\n",
+            "FAIL [TamperTest] compound @[..., implemented_by] was NOT caught",
+            "PASS [TamperTest] compound attribute bypass caught by KernelCheck",
+        ),
+    ]
     mutations = [
         (
             "rhTaggedView",
@@ -424,19 +428,29 @@ def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
         ),
     ]
     for dname, old, new, label in mutations:
-        if source.count(old) != 1:
-            print(f"FAIL [TamperTest] missing or ambiguous mutation site in {dname}")
-            return 1
-        errors = audit_source(source.replace(old, new), baseline)
-        drift = f"definition drift on 'def:{dname}'"
-        if not any(e.startswith(drift) for e in errors):
-            print(f"FAIL [TamperTest] missing definition lock on {dname}")
-            return 1
-        if not any(e.startswith("lean kernel failed") for e in errors):
-            print(f"FAIL [TamperTest] proof still accepted {label}")
-            return 1
-        print(f"PASS [TamperTest] proof and definition lock rejected {label}")
-    return 0
+        cases.append(
+            lambda d=dname, o=old, n=new, lb=label: check_mutation(
+                o,
+                n,
+                f"definition drift on 'def:{d}'",
+                f"FAIL [TamperTest] missing or ambiguous mutation site in {d}",
+                f"FAIL [TamperTest] missing definition lock on {d}",
+                f"FAIL [TamperTest] proof still accepted {lb}",
+                f"PASS [TamperTest] proof and definition lock rejected {lb}",
+            )
+        )
+
+    env_jobs = os.environ.get("RAIN_LEAN_JOBS")
+    workers = int(env_jobs) if env_jobs and env_jobs.isdigit() else (os.cpu_count() or 4)
+    workers = max(1, min(8, workers))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(lambda fn: fn(), cases))
+    rc = 0
+    for ok, msg in results:
+        print(msg)
+        if not ok:
+            rc = 1
+    return rc
 
 
 def main() -> int:

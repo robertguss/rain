@@ -8,8 +8,8 @@ This document is the locked macro remediation roadmap for Rain (`0.8.2-dev`, unb
 
 ## Current Baseline (`0.8.2-dev`)
 
-- **Working core:** Zero-dependency C17 Stage-0 compiler (`src/`), extracted C17 runtime archive (`runtime/`), global content-addressed LRU cache (`~/.cache/rain`, `0` bytes repo bloat), relocatable CLI (`bin/rain`, `tools/install_prefix.py`, `packaging/homebrew/rain.rb`), audited FFI manifest/constructor/FP-state checks, entry-module OS capability enforcement, uninstantiated generic template checking, `38` Lean 4 locked theorems + `18` tamper checks, dual TLA+ TLC models, `12` pure-Rain `std/` modules, and `43` examples passing under ASan/UBSan/TSan and VOPR simulation.
-- **Remaining remediation backlog (Phases 1–4):** `stage1/` architectural dead end (`8,542` LOC AST-less emitter rejecting `35/43` examples and pushing `--tier fast` to ~16.5 min), Stage-0 builtin/scratch sediment, weakened VOPR/certificate/repair checks, and workload-shaped `std/` & CLI tooling gaps.
+- **Working core:** Zero-dependency C17 Stage-0 compiler (`22` `src/*.c` modules with declarative `211`-entry builtin registry and high-water `RainArena` scratch tracking), extracted C17 runtime archive (`11` `runtime/*.c` modules), global content-addressed LRU cache (`~/.cache/rain`, `0` bytes repo bloat), relocatable CLI (`bin/rain`, `tools/install_prefix.py`, `packaging/homebrew/rain.rb`), audited FFI manifest/constructor/FP-state checks, entry-module OS capability enforcement, uninstantiated generic template checking, GNU Bison IELR(1) conflict-freedom oracle with differential `src/parse.c` parity, `38` Lean 4 locked theorems + `18` tamper checks, dual TLA+ TLC models, `12` pure-Rain `std/` modules, `43` examples passing under ASan/UBSan/TSan and VOPR simulation, and a `< 2` minute `--tier fast` verification loop (`112.4s`).
+- **Remaining remediation backlog (Phases 2–4):** Weakened VOPR/certificate/repair checks, workload-shaped `std/` & CLI/runtime resilience gaps, and the deferred Phase 4 self-hosting decision gate.
 
 ---
 
@@ -19,36 +19,36 @@ Closed every reproduced safe-Rain soundness bug, fixed immediate runtime/crypto 
 
 - [x] **Stage-0 soundness & compiler correctness (`src/`):**
   - Clear `env->cown_neq_a/b` on shadowing bindings in `env_push` (`src/check.c`) — closes live safe-Rain heap-UAF via `when (a, b)` aliasing.
-  - Reject wildcard `_` match arms covering any uncovered linear variant with `R201` (`src/check_v02.c`) — closes live linear resource leak.
-  - Reject `arena_removed && arena_infallible` contradictions across `if/else`, `match`, loop, `continue`/`break`, and closure joins via `merge_arena_monotonic` (`src/check.c`, `src/check_v02.c`, `src/closure.c`) — closes live monotonic `Arena` ABA/leak bypass.
+  - Reject wildcard `_` match arms covering any uncovered linear variant with `R201` (`src/check_stmt.c`, formerly `src/check_v02.c`) — closes live linear resource leak.
+  - Reject `arena_removed && arena_infallible` contradictions across `if/else`, `match`, loop, `continue`/`break`, and closure joins via `merge_arena_monotonic` (`src/check.c`, `src/check_stmt.c`, `src/closure.c`) — closes live monotonic `Arena` ABA/leak bypass.
   - Restrict all real OS capability handlers (`OsFiles`, `OsProcess`, `OsEnv`, `OsClock`, `OsStdio`, `OsEntropy`, `OsSignal`, `Blocking`, `IoUring`, `Loopback`, `AuditedFfi`) to the entry module (`src/check.c`) and delete dead unenforced `EFF_ALLOC`.
   - Check uninstantiated local generic functions, structs, and enums via opaque placeholder specializations truncated before C emission and excluded from `--emit-certs` (`src/mono.c`, `src/trait.c`, `src/check.c`, `src/interval.c`).
-  - Fix `.raini` string constant double-escaping in `src/emit_rt.c` (`emit_iface_str_lit`).
+  - Fix `.raini` string constant double-escaping in `src/emit_iface.c` (`emit_iface_str_lit`, extracted from `src/emit_rt.c` in Phase 1).
 - [x] **Immediate runtime & crypto fixes (`runtime/`, `std/crypto.rain`):**
-  - Replace `dup(root_fd)` with `openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` in `runtime/rain_rt_v06.c` and enforce `O_NONBLOCK` + `S_ISREG` in `rain_dir_open_file` (rejecting dirs with `err(1)` and FIFOs/special files with `err(3)`).
+  - Replace `dup(root_fd)` with `openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` in `runtime/rain_rt_os.c` (formerly `runtime/rain_rt_v06.c`) and enforce `O_NONBLOCK` + `S_ISREG` in `rain_dir_open_file` (rejecting dirs with `err(1)` and FIFOs/special files with `err(3)`).
   - Guard `Rain_IsolateFrame` with an `unwinding` flag in `runtime/rain_rt_core.c` (`rain_trap`) so trapping cleanups unwind cleanly to enclosing isolates without clobbering `jmp_buf` on nested isolates.
   - Lower `Crypto.ct_eq` to non-inline `rain_slice_ct_eq` (`slice_ct_eq`) in `runtime/rain_rt_core.c` using `volatile` reads and accumulator over `max(a.len, b.len)` bytes.
 - [x] **Exit gate:** Permanent positive + negative regression suite [`tests/pr10_phase0_soundness.py`](../tests/pr10_phase0_soundness.py) wired into `tests/run_all.py`; full `tests/run_all.py --tier fast` passed (`16m34s`, ASan/UBSan/TSan + `RAIN_CHECK_LEAKS=1` + `0` comments + TigerStyle + `0` repo bloat).
 
 ---
 
-## Phase 1 — Aggressive Pruning, Compiler Hygiene & Fast-Loop Recovery *(Next — requires `/plan`)*
+## Phase 1 — Aggressive Pruning, Compiler Hygiene & Fast-Loop Recovery *(Complete)*
 
-Cut architectural drag and restore a fast edit-verify loop.
+Cut architectural drag and restored a fast edit-verify loop.
 
-- [ ] **Freeze/remove the AST-less `stage1/` dead end:**
-  - Remove `stage1/` and its `12` `stage1_*.py` bootstrap suites from the active compiler tree and default `--tier fast` gate (preserved in git history) until Stage-0 semantics stabilize and Phase 4 decides whether to start a clean AST/IR self-hosted compiler.
-  - Restore `tests/run_all.py --tier fast` wall time from ~17 minutes to `< 2` minutes on Linux x86-64.
-- [ ] **Stage-0 structural cleanup (`src/`):**
-  - Eliminate the `64 MiB` per-pass `memset` page-fault storm in `src/base.c` (`arena_release_top` zeroes only actual high-water usage).
-  - Consolidate the 6 parallel builtin string tables (`check.c`, `builtins.c`, `builtins_sys.c`, `builtins_v06.c`, `mono.c`, `interval.c`, `emit_c.c`) into a single declarative builtin registry.
-  - Split `.raini` interface emission (`src/emit_rt.c:1718-2092`) into its own module and clean up version-stamped filenames (`check_v02.c`, `builtins_v06.c`).
-  - Decide whether to make `grammar/rain.y` the actual `rainc` parser or formally document it as a non-normative syntax reference (eliminating silent drift).
-- [ ] **Exit gate:** `tests/run_all.py --tier fast` completes in `< 2` minutes with zero skipped Stage-0 safety/formal/TSan/sanitizer checks, zero repo bloat, and all living docs updated.
+- [x] **Removed the AST-less `stage1/` dead end:**
+  - Deleted `stage1/` (`10` files), all `14` `tests/stage1_*.py` bootstrap suites, and `8` Stage-1-only fixtures under `tests/v09/` (preserved in git history) until Stage-0 semantics stabilize and Phase 4 decides whether to start a clean AST/IR self-hosted compiler.
+  - Parallelized `tools/rain.py` (`src/*.c` and `runtime/*.c`), `tools/install_prefix.py`, `formal/kernel_check.py --test-tamper`, and `tests/run_all.py` with hardlinked pre-warmed worker caches, restoring `tests/run_all.py --tier fast` wall time from `16m34s` to **`112.4s` (`1m53s`)** on Linux x86-64 with zero skipped checks.
+- [x] **Stage-0 structural cleanup (`src/`, `runtime/`, `grammar/`):**
+  - Eliminated the `64 MiB` per-pass `memset` page-fault storm via `RainArena.high_water_bytes` (`src/base.c`, `src/rainc.h`), dropping `rainc check examples/fibonacci.rain` from `111,260 KiB` RSS / `30,802` minor faults to `2,816 KiB` RSS / `153` minor faults.
+  - Consolidated the 6 parallel builtin string tables into a single declarative registry (`src/builtin_reg.h`, `src/builtin_reg.c`: `211` unique specs, `143/143` C runtime ABI matches) and deleted `src/builtins_v06.{c,h}`.
+  - Split `.raini` interface emission into `src/emit_iface.c` and eliminated all version-stamped C filenames (`src/check_stmt.c`, `src/builtins_containers.c`, `runtime/rain_rt_os.c`).
+  - Formally scoped `grammar/rain.y` as a non-normative GNU Bison 3.8+ IELR(1) conflict-freedom oracle alongside normative `src/parse.c`, backed by differential parse parity (`64` accept / `14` reject cases) in `grammar/check_grammar.py`.
+- [x] **Exit gate:** Permanent regression suite [`tests/pr11_phase1_hygiene.py`](../tests/pr11_phase1_hygiene.py) wired into `tests/run_all.py`; full `tests/run_all.py --tier fast` passed in `112.4s` (`< 120s`, `jobs=8`) with zero skipped checks, `0` comments, TigerStyle (`1,209` C functions `<= 70` lines, `758` assertions), and `0` bytes repo bloat.
 
 ---
 
-## Phase 2 — Real Verification Rigor (Replace Theater with Signal) *(Pending `/plan`)*
+## Phase 2 — Real Verification Rigor (Replace Theater with Signal) *(Next — requires `/plan`)*
 
 Make every formal, simulation, repair, and performance claim independently verifiable and hard to game.
 

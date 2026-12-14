@@ -11,11 +11,13 @@ bool arena_init(RainArena *arena, size_t capacity_bytes) {
         arena->base = NULL;
         arena->offset_bytes = 0;
         arena->capacity_bytes = 0;
+        arena->high_water_bytes = 0;
         return false;
     }
     arena->base = memory;
     arena->offset_bytes = 0;
     arena->capacity_bytes = capacity_bytes;
+    arena->high_water_bytes = 0;
     assert(arena->base != NULL);
     return true;
 }
@@ -30,8 +32,17 @@ void *arena_alloc(RainArena *arena, size_t size_bytes) {
         abort();
     }
     void *ptr = arena->base + aligned;
+    if (aligned < arena->high_water_bytes) {
+        size_t dirty = arena->high_water_bytes - aligned;
+        size_t zero_len = size_bytes < dirty ? size_bytes : dirty;
+        memset(ptr, 0, zero_len);
+    }
     arena->offset_bytes = aligned + size_bytes;
+    if (arena->offset_bytes > arena->high_water_bytes) {
+        arena->high_water_bytes = arena->offset_bytes;
+    }
     assert(arena->offset_bytes <= arena->capacity_bytes);
+    assert(arena->high_water_bytes <= arena->capacity_bytes);
     return ptr;
 }
 
@@ -61,8 +72,12 @@ void *arena_grow_array(RainArena *arena, const void *old_ptr, uint32_t old_count
         memcpy(mem, old_ptr, old_bytes);
     }
     memset(mem + old_bytes, 0, new_bytes - old_bytes);
+    if (arena->offset_bytes > arena->high_water_bytes) {
+        arena->high_water_bytes = arena->offset_bytes;
+    }
     *cap = next;
     assert(arena->offset_bytes <= arena->capacity_bytes);
+    assert(arena->high_water_bytes <= arena->capacity_bytes);
     return mem;
 }
 
@@ -197,12 +212,13 @@ RainArena arena_carve_top(RainArena *arena, size_t scratch_bytes) {
     assert(scratch_bytes > 0u);
     size_t aligned = (scratch_bytes + 15u) & ~(size_t)15u;
     if (aligned > arena->capacity_bytes ||
-        arena->offset_bytes > arena->capacity_bytes - aligned) {
+        arena->offset_bytes > arena->capacity_bytes - aligned ||
+        arena->high_water_bytes > arena->capacity_bytes - aligned) {
         fprintf(stderr, "rainc internal error: upfront arena capacity exhausted\n");
         abort();
     }
     arena->capacity_bytes -= aligned;
-    RainArena scratch = {arena->base + arena->capacity_bytes, 0u, aligned};
+    RainArena scratch = {arena->base + arena->capacity_bytes, 0u, aligned, 0u};
     return scratch;
 }
 
@@ -210,13 +226,18 @@ void arena_release_top(RainArena *arena, RainArena *scratch) {
     assert(arena != NULL);
     assert(scratch != NULL);
     assert(scratch->base == arena->base + arena->capacity_bytes);
-    if (scratch->offset_bytes > 0u) {
-        memset(scratch->base, 0, scratch->offset_bytes);
+    assert(scratch->high_water_bytes <= scratch->capacity_bytes);
+    size_t clear_bytes = scratch->high_water_bytes > scratch->offset_bytes
+                             ? scratch->high_water_bytes
+                             : scratch->offset_bytes;
+    if (clear_bytes > 0u) {
+        memset(scratch->base, 0, clear_bytes);
     }
     arena->capacity_bytes += scratch->capacity_bytes;
     scratch->base = NULL;
     scratch->offset_bytes = 0u;
     scratch->capacity_bytes = 0u;
+    scratch->high_water_bytes = 0u;
 }
 
 void arena_destroy(RainArena *arena) {
@@ -225,6 +246,7 @@ void arena_destroy(RainArena *arena) {
     arena->base = NULL;
     arena->offset_bytes = 0;
     arena->capacity_bytes = 0;
+    arena->high_water_bytes = 0;
 }
 
 void diag_init(DiagList *dl, RainArena *arena) {

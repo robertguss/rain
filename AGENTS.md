@@ -2,9 +2,9 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Remediation Roadmap (`0.8.2-dev`, Phase 0 Complete; Phases 1–4 Remaining)
+## Current Phase: Remediation Roadmap (`0.8.2-dev`, Phases 0–1 Complete; Phases 2–4 Remaining)
 
-Rain is executing the locked remediation roadmap in [`docs/ROADMAP.md`](docs/ROADMAP.md) — **Phase 0** (Stage-0 soundness & runtime/crypto correctness fixes + `tests/pr10_phase0_soundness.py`) is complete; next is **Phase 1** (pruning `stage1/` and Stage-0 sediment to restore `< 2 min` fast checks), followed by **Phase 2** (hardening VOPR, `--emit-certs`, formal models, and reproducible benchmarks), **Phase 3** (runtime resilience, tooling, and general-purpose `std/`), and **Phase 4** (self-hosting decision gate).
+Rain is executing the locked remediation roadmap in [`docs/ROADMAP.md`](docs/ROADMAP.md) — **Phase 0** (Stage-0 soundness & runtime/crypto fixes + `tests/pr10_phase0_soundness.py`) and **Phase 1** (`stage1/` pruning, `RainArena` high-water fix, declarative `211`-entry builtin registry, `src/emit_iface.c` split, version-free filenames, differential Bison/Stage-0 syntax parity, `tests/pr11_phase1_hygiene.py`, and `< 2 min` `--tier fast` verification) are complete; next is **Phase 2** (hardening VOPR, `--emit-certs`, formal models, and reproducible benchmarks), followed by **Phase 3** (runtime resilience, tooling, and general-purpose `std/`), and **Phase 4** (self-hosting decision gate).
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Architectural pillars, non-goals, and pre-1.0 SemVer policy.
@@ -20,6 +20,6 @@ Do not violate any locked Charter decision without explicit human approval. Keep
 - **Zero repo build bloat:** Never commit build caches, `.o` files, `.lake/`, `target/`, or binaries. Place all temporary outputs in `/tmp` or `~/.cache/rain`.
 - **Rain TigerStyle (`docs/STYLE.md`):** Zero external C dependencies in `src/` and `runtime/`, `-std=c17 -Wall -Wextra -Werror`, `<= 70` lines per C function in `src/` and `runtime/`, `<= 100` columns per line across `src/`, `runtime/`, `grammar/`, `tools/`, and `formal/*.py`, upfront bounded bump arena (`RainArena`), explicit loop/recursion bounds (`RAIN_AST_DEPTH_MAX`), paired assertions + `_Static_assert`, and verified under `-fsanitize=address,undefined` (ASan + UBSan).
 - **Hardened Lean 4 hygiene:** `-DwarningAsError=true -DautoImplicit=false`, `0 sorry`, constructive/`propext` axioms, and pass `formal/kernel_check.py --test-tamper` (rejecting `unsafe`, `@[implemented_by]`, `@[csimp]`, `@[extern]`, `import all`, and baseline theorem weakening).
-- **Syntax gate:** `grammar/rain.y` must compile cleanly under GNU Bison 3.8+ with `%define lr.type ielr` and `%expect 0` (0 shift/reduce, 0 reduce/reduce conflicts).
+- **Syntax gate:** `grammar/rain.y` is the non-normative GNU Bison 3.8+ IELR(1) conflict-freedom oracle (`%define lr.type ielr`, `%expect 0`) cross-checked via differential parse parity against normative `src/parse.c` (`grammar/check_grammar.py`).
 - **Unbounded pre-1.0 SemVer (`docs/CHARTER.md` §3):** `0.<minor>.<patch>` (`0.9` -> `0.10` -> `0.11` ..., `-dev` between tags, `RAIN_VERSION` in `tools/rain.py` as single source of truth; never roll over to `1.0.0` without explicit human approval).
 - **Irrefutable verification:** Every phase ships automated positive and negative tests that are executed and reported honestly, without weakening assertions or masking gaps.

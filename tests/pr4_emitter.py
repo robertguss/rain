@@ -140,7 +140,8 @@ def directive(path, source, statement):
 def main():
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="rain-emitter-") as tmp:
         root = Path(tmp)
-        compiler = rain.ensure_rainc(root / "cache")
+        cache = Path(os.environ.get("RAIN_CACHE_DIR", str(root / "cache")))
+        compiler = rain.ensure_rainc(cache)
         source, origin = root / "checks.rain", root / "origin.rain"
         iface, generated, binary = root / "origin.raini", root / "checks.c", root / "checks"
         origin.write_text(ORIGIN)

@@ -78,7 +78,7 @@ fn convert(v: Int) -> Result(Int, Int) {
     print("PASS R505 hint-driven reject and truncate repairs, including swapped contracts")
 
 
-def compare_arithmetic(td, *stages):
+def check_stage0_arithmetic(td):
     path = td / "arithmetic.rain"
     valid = [
         "return x +% 2", "return x -% 2", "return x *% 2",
@@ -108,16 +108,11 @@ def compare_arithmetic(td, *stages):
         assert zero["ok"] == (body in valid), (body, zero)
         if not zero["ok"]:
             assert any(d["code"] == "R503" and d["line"] == 3 for d in zero["diagnostics"]), zero
-        for stage in stages:
-            result = run_json(stage, "check", path)
-            assert result["ok"] == zero["ok"], (body, stage, result, zero)
-            if not result["ok"]:
-                assert result["code"] == "R503" and result["line"] == 3, (body, result)
-    arithmetic_output(td, stages)
-    print("PASS signed arithmetic across", len(stages) + 1, "stages,", len(valid), "positive and", len(invalid), "negative cases")
+    arithmetic_output(td)
+    print("PASS signed arithmetic on Stage-0,", len(valid), "positive and", len(invalid), "negative cases")
 
 
-def arithmetic_output(td, stages):
+def arithmetic_output(td):
     path = td / "arithmetic.rain"
     path.write_text("""module T
 fn bounded(x: Int) -> Int {
@@ -138,96 +133,19 @@ fn main() -> Int {
 }
 """)
     expected = ["-31", "29", "-9223372036854775808", "-2"]
-    commands = [[*CLI, "run", "--sanitize", path]]
-    for i, stage in enumerate(stages):
-        source = td / f"arith{i}.c"
-        binary = source.with_suffix("")
-        subprocess.run([stage, "emit", path, source], cwd=ROOT, check=True, timeout=30)
-        subprocess.run([os.environ.get("RAIN_CC", "clang"), "-std=c17", "-O1",
-                        "-fsanitize=address,undefined", source, "-o", binary],
-                       cwd=ROOT, check=True, timeout=60)
-        commands.append([binary])
-    for command in commands:
-        output = subprocess.check_output(command, cwd=ROOT, text=True, timeout=60)
-        assert output.splitlines() == expected, (command, output)
+    output = subprocess.check_output([*CLI, "run", "--sanitize", path], cwd=ROOT, text=True, timeout=60)
+    assert output.splitlines() == expected, output
     print("PASS generated arithmetic, guarded signed and wrapping boundary outputs")
 
 
-def dependencies(entry, modules):
-    seen = {entry}
-    pending = [entry]
-    while pending:
-        path = pending.pop()
-        for name in re.findall(r"^import ([\w.]+)$", path.read_text(), re.MULTILINE):
-            prefix, _, module = name.rpartition(".")
-            folder = path.parent
-            if prefix:
-                base = ROOT if prefix == "std" else ROOT / "examples"
-                folder = base.joinpath(*prefix.split("."))
-            dep = modules[folder, module]
-            if dep not in seen:
-                seen.add(dep)
-                pending.append(dep)
-    return [arg for dep in sorted(seen - {entry}) for arg in ("--dep", dep)]
-
-
-def frontend_gaps(stages, folder):
-    paths = sorted((ROOT / folder).rglob("*.rain"))
-    modules = {}
-    for path in set(paths).union((ROOT / "std").glob("*.rain")):
-        declaration = re.search(r"^module (\w+)$", path.read_text(), re.MULTILINE)
-        if declaration:
-            key = (path.parent, declaration[1])
-            assert key not in modules, (key, path)
-            modules[key] = path
-    gaps = {}
-    for path in paths:
-        assert run_json(*CLI, "check", "--json", path)["ok"], path
-        deps = dependencies(path, modules)
-        results = [run_json(stage, "check", *deps, path) for stage in stages]
-        assert all(r == results[0] for r in results), (path, results)
-        if not results[0]["ok"]:
-            gaps[path] = results[0]
-    print("Stage-1", folder, "frontend acceptance", len(paths) - len(gaps), "of", len(paths))
-    return paths, gaps
-
-
-def library_frontend(stages):
-    paths, gaps = frontend_gaps(stages, "std")
-    assert len(paths) >= 12
-    for path, result in gaps.items():
-        print("OPEN", path.stem, result["code"], "at", result["line"])
-    return not gaps
-
-
-def example_frontend(stages, verbose=False):
-    paths, gaps = frontend_gaps(stages, "examples")
-    passing = {path.relative_to(ROOT / "examples").as_posix() for path in paths if path not in gaps}
-    baseline = {
-        "fibonacci.rain", "linear_ledger.rain", "panic_free_math.rain", "os_capabilities.rain",
-        "multi_module/app.rain", "multi_module/math_ops.rain", "multi_module/vault.rain",
-        "v07b_closure_spec.rain",
-    }
-    if verbose:
-        for path, result in gaps.items():
-            print("OPEN", path.relative_to(ROOT), result["code"], result.get("module", ""), result["line"])
-    assert baseline <= passing, sorted(baseline - passing)
-
-
 def main():
-    if sys.argv[1:]:
-        if len(sys.argv) >= 3 and sys.argv[1] == "--check-examples":
-            example_frontend(sys.argv[2:], verbose=True)
-            return
-        if sys.argv[1] != "--require-std-check" or len(sys.argv) < 3:
-            raise SystemExit("usage: pr9_contracts.py [--require-std-check|--check-examples COMPILER ...]")
-        raise SystemExit(int(not library_frontend(sys.argv[2:])))
     with tempfile.TemporaryDirectory(prefix="rain-contracts-") as td:
         root = Path(td)
         os.environ.setdefault("RAIN_CACHE_DIR", str(root / "cache"))
         os.environ["RAIN_CHECK_LEAKS"] = "1"
         recovery(root)
         repair_intent(root)
+        check_stage0_arithmetic(root)
 
 
 if __name__ == "__main__":

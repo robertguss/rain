@@ -1,4 +1,5 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import pathlib
 import shutil
@@ -31,26 +32,44 @@ CLI_TOOLS = [
 def compile_rainc(cc: str, out_bin: pathlib.Path) -> None:
     out_bin.parent.mkdir(parents=True, exist_ok=True)
     tmp_bin = out_bin.with_suffix(f".{os.getpid()}.tmp")
-    c_srcs = [str(REPO_ROOT / "src" / name) for name in rain.SRC_NAMES if name.endswith(".c")]
-    cmd = [
-        cc,
-        "-std=c17",
-        "-O3",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        *c_srcs,
-        "-lm",
-        "-o",
-        str(tmp_bin),
-    ]
-    res = subprocess.run(cmd, text=True, capture_output=True)
-    if res.returncode != 0:
+    obj_dir = out_bin.parent / f".rainc-objs.{os.getpid()}"
+    c_names = [name for name in rain.SRC_NAMES if name.endswith(".c")]
+    flags = ["-std=c17", "-O3", "-Wall", "-Wextra", "-Werror"]
+    try:
+        if obj_dir.exists():
+            shutil.rmtree(obj_dir)
+        obj_dir.mkdir(parents=True, exist_ok=True)
+
+        def compile_one(name: str) -> str:
+            src = REPO_ROOT / "src" / name
+            obj = obj_dir / f"{pathlib.Path(name).stem}.o"
+            res = subprocess.run(
+                [cc, *flags, "-c", str(src), "-o", str(obj)],
+                text=True,
+                capture_output=True,
+            )
+            if res.returncode != 0:
+                sys.stderr.write(res.stderr)
+                raise SystemExit(res.returncode)
+            return str(obj)
+
+        jobs = max(1, min(len(c_names), os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            objs = list(pool.map(compile_one, c_names))
+        lres = subprocess.run(
+            [cc, *flags, *objs, "-lm", "-o", str(tmp_bin)],
+            text=True,
+            capture_output=True,
+        )
+        if lres.returncode != 0:
+            tmp_bin.unlink(missing_ok=True)
+            sys.stderr.write(lres.stderr)
+            raise SystemExit(lres.returncode)
+        tmp_bin.chmod(0o755)
+        tmp_bin.replace(out_bin)
+    finally:
         tmp_bin.unlink(missing_ok=True)
-        sys.stderr.write(res.stderr)
-        raise SystemExit(res.returncode)
-    tmp_bin.chmod(0o755)
-    tmp_bin.replace(out_bin)
+        shutil.rmtree(obj_dir, ignore_errors=True)
 
 
 def install_prefix(prefix: pathlib.Path, cc: str) -> None:
@@ -89,12 +108,23 @@ def install_prefix(prefix: pathlib.Path, cc: str) -> None:
     for name in rain.RUNTIME_NAMES:
         shutil.copy2(REPO_ROOT / "runtime" / name, runtime_dst / name)
 
-    rain.build_runtime_archive_to(
-        libexec_dir / "librain_rt_dev.a", runtime_dst, cc, release=False
-    )
-    rain.build_runtime_archive_to(
-        libexec_dir / "librain_rt_rel.a", runtime_dst, cc, release=True
-    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_dev = pool.submit(
+            rain.build_runtime_archive_to,
+            libexec_dir / "librain_rt_dev.a",
+            runtime_dst,
+            cc,
+            False,
+        )
+        f_rel = pool.submit(
+            rain.build_runtime_archive_to,
+            libexec_dir / "librain_rt_rel.a",
+            runtime_dst,
+            cc,
+            True,
+        )
+        f_dev.result()
+        f_rel.result()
 
 
 def main() -> int:

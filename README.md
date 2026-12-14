@@ -6,7 +6,7 @@ Rain compiles to C17 via a zero-dependency C17 compiler (`rainc`) and C17 runtim
 
 **[Documentation Site](https://robertguss.github.io/rain/)** · **[Language Reference](docs/REFERENCE.md)** · **[Charter](docs/CHARTER.md)** · **[Roadmap](docs/ROADMAP.md)** · **[TigerStyle](docs/STYLE.md)**
 
-> **Status: Experimental Pre-1.0 (`0.8.2-dev`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Not ready for production or external developer adoption. Rain is executing an audit-driven remediation roadmap ([`docs/ROADMAP.md`](docs/ROADMAP.md)): **Phase 0** (Stage-0 soundness & runtime/crypto correctness fixes) is complete; **Phases 1–4** remain (pruning `stage1/` drag, replacing verification theater with hard invariants, and maturing the runtime, tooling, and `std/`).
+> **Status: Experimental Pre-1.0 (`0.8.2-dev`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Not ready for production or external developer adoption. Rain is executing an audit-driven remediation roadmap ([`docs/ROADMAP.md`](docs/ROADMAP.md)): **Phases 0–1** (Stage-0 soundness & runtime/crypto fixes, `stage1/` pruning, Stage-0 hygiene, and `< 2` minute fast-tier verification) are complete; **Phases 2–4** remain (replacing verification theater with hard invariants, maturing runtime/tooling/`std/`, and the deferred self-hosting decision gate).
 
 ---
 
@@ -66,7 +66,7 @@ Two concurrent tasks acquire `(alice, bob)` and `(bob, alice)` in opposite order
 - **Built-in deterministic simulator (`rain sim`):** Single-token cooperative scheduler injecting simulated network, file, clock, crash, and OOM faults with 1-minimal trace shrinking. *(Known limits: 4,096-event cap and plaintext TLS bypass in sim mode, tracked in Phase 2.)*
 - **Compiler & toolchain:** Zero-dependency C17 Stage-0 compiler ([`src/`](src/)) + C17 runtime archive ([`runtime/`](runtime/)), invoked by a Python 3 CLI ([`tools/rain.py`](tools/rain.py)) requiring `clang` and `ar` on macOS (Apple Silicon) or Linux. All build artifacts live in `$RAIN_CACHE_DIR` (`~/.cache/rain`), leaving `0` bytes in your repo.
 - **Formal models & verification (`formal/`, `grammar/`):**
-  - Standalone GNU Bison 3.8+ IELR(1) reference grammar ([`grammar/rain.y`](grammar/rain.y), `0` shift/reduce & `0` reduce/reduce conflicts; note `rainc` currently uses a separate hand-written parser in `src/parse.c`).
+  - Non-normative GNU Bison 3.8+ IELR(1) conflict-freedom oracle ([`grammar/rain.y`](grammar/rain.y), `0` shift/reduce & `0` reduce/reduce conflicts) cross-checked by differential parse parity against `rainc`'s normative zero-dependency C17 parser (`src/parse.c`).
   - `38` locked Lean `v4.36.0` theorems (`188` SHA-256-locked definitions, `18` tamper checks in [`formal/kernel_check.py`](formal/kernel_check.py)) plus `--emit-certs` leaf arithmetic/LUF certificate checking and two TLA+ TLC models (`RainCownRuntime`, `RainFiberScheduler`). Formal proofs verify abstract models and per-site arithmetic deductions; the C17 compiler and runtime remain in the TCB.
 - **Standard library (`std/`) & examples (`examples/`):** `12` pure-Rain modules (`http`, `json`, `crypto`, `sort`, `math`, `url`, `base64`, `utf8`, `path`, `cli`, `fmt`, `log`) and `43` examples including `5` multi-feature workloads (`edge_proxy`, `http_gateway`, `telemetry_node`, `resp_db`, `raft_lite`).
 

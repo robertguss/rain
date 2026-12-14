@@ -24,7 +24,7 @@ static ssize_t checked_random(void *out, size_t len, unsigned int flags) {
 #endif
 #define main rain_example_main
 #include "runtime.c"
-#include "rain_rt_v06.c"
+#include "rain_rt_os.c"
 #undef main
 #include <signal.h>
 

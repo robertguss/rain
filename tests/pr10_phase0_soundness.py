@@ -549,7 +549,7 @@ def test_dir_concurrent_and_nonreg(td, env):
     cc = os.environ.get("RAIN_CC", "clang")
     rt_srcs = [
         str(ROOT / "runtime" / f"rain_rt_{u}.c")
-        for u in ("core", "cown", "fiber_ctx", "fiber", "sim", "cap", "sys", "v06", "signal")
+        for u in ("core", "cown", "fiber_ctx", "fiber", "sim", "cap", "sys", "os", "signal")
     ]
     comp = run_cmd(
         [
@@ -653,7 +653,7 @@ def test_rain_trap_reentrancy(td, env):
     cc = os.environ.get("RAIN_CC", "clang")
     rt_srcs = [
         str(ROOT / "runtime" / f"rain_rt_{u}.c")
-        for u in ("core", "cown", "fiber_ctx", "fiber", "sim", "cap", "sys", "v06", "signal")
+        for u in ("core", "cown", "fiber_ctx", "fiber", "sim", "cap", "sys", "os", "signal")
     ]
     comp = run_cmd(
         [

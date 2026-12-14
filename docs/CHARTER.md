@@ -47,9 +47,9 @@ Rain is an experimental, pre-1.0 **native systems programming language** targeti
 
 ### Pillar 6 — Verification Gates & Repository Hygiene
 - **Stage-0 reference compiler (`src/`):** Clean, zero-dependency C17 following [`docs/STYLE.md`](STYLE.md) and tested under ASan + UBSan + TSan.
-- **Syntax reference (`grammar/rain.y`):** GNU Bison 3.8+ IELR(1) grammar with `%expect 0` conflicts. *(Note: `grammar/rain.y` is currently a standalone reference recognizer alongside hand-written `src/parse.c`; unifying or formally scoping it is tracked in Phase 1 of [`docs/ROADMAP.md`](ROADMAP.md).)*
+- **Syntax oracle (`grammar/rain.y`):** Non-normative GNU Bison 3.8+ IELR(1) conflict-freedom oracle (`%expect 0` shift/reduce and reduce/reduce conflicts) verified via differential parse parity against `rainc`'s normative zero-dependency hand-written C17 parser (`src/parse.c`) in `grammar/check_grammar.py`.
 - **Hardened Lean `v4.36.0` & TLA+ gates (`formal/`):** Zero `sorry`, `-DwarningAsError=true -DautoImplicit=false`, `propext`-only axioms, SHA-256 definition locks and tamper tests in `formal/kernel_check.py`, plus TLC model checks in `formal/tla/`. Formal proofs verify abstract models and local `--emit-certs` deductions; the C17 compiler and runtime remain in the TCB.
-- **Comments policy:** Single-form `//` line comments are valid Rain syntax for external users (`/*`, `#`, `--` are illegal). Passing `--forbid-comments` rejects `//` and is strictly enforced across 100% of this repository (`src/`, `runtime/`, `tools/`, `grammar/`, `formal/`, `examples/`, `std/`, `stage1/`, `tests/`), keeping rationale in Markdown docs, executable assertions, and git commits.
+- **Comments policy:** Single-form `//` line comments are valid Rain syntax for external users (`/*`, `#`, `--` are illegal). Passing `--forbid-comments` rejects `//` and is strictly enforced across 100% of this repository (`src/`, `runtime/`, `tools/`, `grammar/`, `formal/`, `examples/`, `std/`, `tests/`), keeping rationale in Markdown docs, executable assertions, and git commits.
 
 ---
 

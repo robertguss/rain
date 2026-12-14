@@ -171,8 +171,8 @@ fn main() -> Int {
 def main():
     with TemporaryDirectory(dir="/tmp", prefix="rain-pr5-types-") as td:
         temp = Path(td)
-        env = dict(os.environ, RAIN_CACHE_DIR=str(temp / "cache"), UBSAN_OPTIONS="halt_on_error=1")
-        cache = Path(os.environ.get("RAIN_CACHE_DIR", str(temp)))
+        cache = Path(os.environ.get("RAIN_CACHE_DIR", str(temp / "cache")))
+        env = dict(os.environ, RAIN_CACHE_DIR=str(cache), UBSAN_OPTIONS="halt_on_error=1")
         checker = sys.argv[1] if len(sys.argv) == 2 else rain.ensure_rainc(cache, sanitize=True)
         src = temp / "types.rain"
         for name, body, code in cases():

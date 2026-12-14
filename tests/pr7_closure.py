@@ -184,11 +184,12 @@ def check_budget(directory, compiler, cc, env):
 def main():
     with TemporaryDirectory(prefix="rain-pr7-closure-", dir="/tmp") as tmp:
         directory = Path(tmp)
-        env = dict(os.environ, RAIN_CACHE_DIR=tmp, RAIN_CHECK_LEAKS="1",
+        cache = Path(os.environ.get("RAIN_CACHE_DIR", tmp))
+        env = dict(os.environ, RAIN_CACHE_DIR=str(cache), RAIN_CHECK_LEAKS="1",
                    UBSAN_OPTIONS="halt_on_error=1",
                    ASAN_OPTIONS="detect_stack_use_after_return=1")
         driver = runpy.run_path(str(ROOT / "tools" / "rain.py"))
-        compiler = sys.argv[1] if len(sys.argv) == 2 else str(driver["ensure_rainc"](directory))
+        compiler = sys.argv[1] if len(sys.argv) == 2 else str(driver["ensure_rainc"](cache))
         cc = driver["find_cc"]()
         check_specializations(directory, compiler, cc, env)
         check_budget(directory, compiler, cc, env)

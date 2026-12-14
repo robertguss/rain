@@ -190,8 +190,8 @@ fn visit(a: read Outer, b: read Outer) -> Bool {{
 
 def main():
     with TemporaryDirectory(prefix="rain-pr4-loops-", dir="/tmp") as tmp:
-        env = dict(os.environ, RAIN_CACHE_DIR=tmp, PYTHONDONTWRITEBYTECODE="1",
-                   UBSAN_OPTIONS="halt_on_error=1")
+        env = dict(os.environ, RAIN_CACHE_DIR=os.environ.get("RAIN_CACHE_DIR", tmp),
+                   PYTHONDONTWRITEBYTECODE="1", UBSAN_OPTIONS="halt_on_error=1")
         checker = sys.argv[1:] or [sys.executable, str(ROOT / "tools" / "rain.py")]
         source = Path(tmp) / "checks.rain"
         count = 0

@@ -138,7 +138,8 @@ test "imported generic" {
 def main():
     with TemporaryDirectory(prefix="rain-pr5-intervals-", dir="/tmp") as tmp:
         root = Path(tmp)
-        compiler = sys.argv[1] if len(sys.argv) == 2 else rain.ensure_rainc(root, sanitize=True)
+        cache = Path(os.environ.get("RAIN_CACHE_DIR", str(root)))
+        compiler = sys.argv[1] if len(sys.argv) == 2 else rain.ensure_rainc(cache, sanitize=True)
         source = root / "checks.rain"
         count = 0
         for name, body, diagnostic in cases():
