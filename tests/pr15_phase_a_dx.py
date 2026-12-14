@@ -537,7 +537,7 @@ def check_formatter_lsp_and_vscode_grammar(tmp: pathlib.Path, env: dict[str, str
 def main() -> int:
     env = os.environ.copy()
     with tempfile.TemporaryDirectory(prefix="rain-phase-a-dx-") as td:
-        tmp = pathlib.Path(td)
+        tmp = pathlib.Path(td).resolve()
         if "RAIN_CACHE_DIR" not in env:
             env["RAIN_CACHE_DIR"] = str(tmp / "cache")
         check_cli_args_walkup_root_imports_and_tests(tmp, env)

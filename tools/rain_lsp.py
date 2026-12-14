@@ -359,6 +359,8 @@ def inspect_project(
     dep_cache=None, stats=None,
 ):
     entry = entry.resolve()
+    if buffers is not None:
+        buffers = {pathlib.Path(k).resolve(): v for k, v in buffers.items()}
     inputs = set() if inputs is None else inputs
     errors = io.StringIO()
     cache_dir = cli.cache_root() / "lsp_ifaces"
