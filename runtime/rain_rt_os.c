@@ -753,6 +753,7 @@ static int rain_dns_getaddrinfo_fiber(const char *host, const char *serv,
         if (g_rain_fiber_hooks.sleep_ms != NULL) g_rain_fiber_hooks.sleep_ms(1);
         else sched_yield();
     }
+    rain_event_forget_fd(pfd[0]);
     (void)close(pfd[0]);
     *out = job.res;
     return job.rc;
@@ -833,12 +834,12 @@ RainRes_TcpListener_Int rain_tcp_listen_addr(
     if (rain_getaddrinfo_dispatch(hbuf, pstr, &hints, &res) != 0 || !res)
         return (RainRes_TcpListener_Int){ .err = 1 };
     int fd = -1;
+    bool evented = rain_socket_evented();
     for (struct addrinfo *p = res; p; p = p->ai_next) {
-        fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        fd = rain_socket_open(p->ai_family, p->ai_socktype, p->ai_protocol, evented);
         if (fd < 0) continue;
-        rain_fd_setup(fd);
         int one = 1; (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        if (rain_event_prepare_fd(fd) && bind(fd, p->ai_addr, p->ai_addrlen) == 0 &&
+        if (bind(fd, p->ai_addr, p->ai_addrlen) == 0 &&
             listen(fd, SOMAXCONN > 1024 ? SOMAXCONN : 1024) == 0) break;
         close(fd); fd = -1;
     }
@@ -876,11 +877,10 @@ RainRes_TcpStream_Int rain_tcp_connect(
     if (grc != 0 || !res)
         return (RainRes_TcpStream_Int){ .err = 2 };
     int fd = -1;
+    bool evented = rain_socket_evented();
     for (struct addrinfo *p = res; p; p = p->ai_next) {
-        fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        fd = rain_socket_open(p->ai_family, p->ai_socktype, p->ai_protocol, evented);
         if (fd < 0) continue;
-        rain_fd_setup(fd);
-        if (!rain_event_prepare_fd(fd)) { close(fd); fd = -1; continue; }
         int rc; do { rc = connect(fd, p->ai_addr, p->ai_addrlen); }
         while (rc != 0 && errno == EINTR);
         if (rc != 0 && errno == EINPROGRESS) {
@@ -889,10 +889,12 @@ RainRes_TcpStream_Int rain_tcp_connect(
                 getsockopt(fd, SOL_SOCKET, SO_ERROR, &ev, &el) == 0 && ev == 0) rc = 0;
         }
         if (rc == 0) break;
+        rain_event_forget_fd(fd);
         close(fd); fd = -1;
     }
     freeaddrinfo(res);
     if (fd < 0) return (RainRes_TcpStream_Int){ .err = 2 };
+    rain_tcp_set_nodelay(fd);
     rain_fd_timeout_set(fd, 0LL);
     return (RainRes_TcpStream_Int){ .is_ok = true, .ok = { .fd = fd } };
 #endif
@@ -919,12 +921,11 @@ RainRes_UdpSocket_Int rain_udp_bind_addr(
     if (rain_getaddrinfo_dispatch(hbuf, pstr, &hints, &res) != 0 || !res)
         return (RainRes_UdpSocket_Int){ .err = 1 };
     int fd = -1;
+    bool evented = rain_socket_evented();
     for (struct addrinfo *p = res; p; p = p->ai_next) {
-        fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        fd = rain_socket_open(p->ai_family, p->ai_socktype, p->ai_protocol, evented);
         if (fd < 0) continue;
-        rain_fd_setup(fd);
-        if (rain_event_prepare_fd(fd) && rain_udp_send_buffer(fd) &&
-            bind(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+        if (rain_udp_send_buffer(fd) && bind(fd, p->ai_addr, p->ai_addrlen) == 0) break;
         close(fd); fd = -1;
     }
     freeaddrinfo(res);
@@ -997,13 +998,11 @@ RainRes_UnixListener_Int rain_unix_listen(const Rain_Bytes *path) {
     Rain_UnixListener ul = { .fd = tr.ok.fd };
     return (RainRes_UnixListener_Int){ .is_ok = true, .ok = ul };
 #else
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = rain_socket_open(AF_UNIX, SOCK_STREAM, 0, rain_socket_evented());
     if (fd < 0) return (RainRes_UnixListener_Int){ .err = 1 };
-    rain_fd_setup(fd);
     struct sockaddr_un sa; memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX; memcpy(sa.sun_path, pbuf, pl + 1u);
-    if (!rain_event_prepare_fd(fd) ||
-        bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
         listen(fd, SOMAXCONN > 1024 ? SOMAXCONN : 1024) != 0) {
         close(fd); return (RainRes_UnixListener_Int){ .err = 2 };
     }
@@ -1047,12 +1046,8 @@ RainRes_UnixStream_Int rain_unix_connect(const Rain_Bytes *path) {
     return (RainRes_UnixStream_Int){ .is_ok = true,
         .ok = { .fd = tr.ok.fd } };
 #else
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = rain_socket_open(AF_UNIX, SOCK_STREAM, 0, rain_socket_evented());
     if (fd < 0) return (RainRes_UnixStream_Int){ .err = 1 };
-    rain_fd_setup(fd);
-    if (!rain_event_prepare_fd(fd)) {
-        close(fd); return (RainRes_UnixStream_Int){ .err = 1 };
-    }
     struct sockaddr_un sa; memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX; memcpy(sa.sun_path, pbuf, pl + 1u);
     int rc; do { rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa)); }
@@ -1062,7 +1057,10 @@ RainRes_UnixStream_Int rain_unix_connect(const Rain_Bytes *path) {
         if (rain_event_wait_fd(fd, true, 5000LL) > 0 &&
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &ev, &el) == 0 && ev == 0) rc = 0;
     }
-    if (rc != 0) { close(fd); return (RainRes_UnixStream_Int){ .err = 2 }; }
+    if (rc != 0) {
+        rain_event_forget_fd(fd); close(fd);
+        return (RainRes_UnixStream_Int){ .err = 2 };
+    }
     rain_fd_timeout_set(fd, 0LL);
     return (RainRes_UnixStream_Int){ .is_ok = true,
         .ok = { .fd = fd } };
@@ -1095,7 +1093,7 @@ int rain_unix_close_listener(Rain_UnixListener l) {
     Rain_TcpListener tl = { .fd = l.fd, .port = 0u };
     return rain_sim_tcp_close_listener(tl);
 #else
-    if (l.fd >= 0) close(l.fd);
+    if (l.fd >= 0) { rain_event_forget_fd(l.fd); close(l.fd); }
     return 0;
 #endif
 }

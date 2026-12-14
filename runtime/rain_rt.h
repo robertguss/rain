@@ -167,6 +167,7 @@ typedef struct {
     void (*wait_versions)(Rain_CownHeader **ptrs, const uint64_t *snaps, uint32_t count);
     int (*wait_fd)(int fd, bool want_wr, int64_t to_ms);
     void (*sleep_ms)(int64_t ms);
+    void (*forget_fd)(int fd);
 } Rain_FiberHooks;
 extern Rain_FiberHooks g_rain_fiber_hooks;
 #ifndef RAIN_SIM_MODE

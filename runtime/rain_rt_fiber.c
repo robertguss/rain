@@ -31,7 +31,11 @@ typedef struct Rain_FiberChunk {
     Rain_Fiber items[RAIN_FIBER_CHUNK_CAP];
 } Rain_FiberChunk;
 typedef struct { Rain_Fiber *head, *tail; } Rain_FiberQueue;
-typedef struct { Rain_Fiber *readers, *writers; } Rain_FdSlot;
+typedef struct {
+    Rain_Fiber *readers, *writers;
+    uint64_t armed_gen;
+    uint8_t armed_mask;
+} Rain_FdSlot;
 typedef struct {
     Rain_FiberContext context;
     Rain_FiberStack spare[RAIN_FIBER_REUSE];
@@ -47,8 +51,45 @@ typedef struct {
     _Atomic uint32_t cown_wait_count, join_wait_count;
     _Atomic bool cown_dirty, join_dirty, idle;
     pthread_t thread;
+#ifdef __linux__
+    int reactor, wake_fd;
+#else
     int reactor, wake[2];
+#endif
 } Rain_Worker;
+static _Atomic(_Atomic uint64_t *) g_rain_fd_gen_pages[RAIN_FD_TO_PAGES];
+static inline uint64_t rain_fd_gen_get(int fd) {
+    if (fd < 0 || (uint32_t)fd >= RAIN_FD_CAP_MAX) return 0ull;
+    uint32_t p = (uint32_t)fd / RAIN_FD_TO_PAGE;
+    _Atomic uint64_t *page = atomic_load_explicit(&g_rain_fd_gen_pages[p], memory_order_acquire);
+    if (!page) return 0ull;
+    return atomic_load_explicit(&page[(uint32_t)fd % RAIN_FD_TO_PAGE], memory_order_acquire);
+}
+static inline void rain_fd_gen_bump(int fd) {
+    if (fd < 0 || (uint32_t)fd >= RAIN_FD_CAP_MAX) return;
+    uint32_t p = (uint32_t)fd / RAIN_FD_TO_PAGE;
+    _Atomic uint64_t *page = atomic_load_explicit(&g_rain_fd_gen_pages[p], memory_order_acquire);
+    if (!page) {
+        _Atomic uint64_t *fresh = (_Atomic uint64_t *)calloc(RAIN_FD_TO_PAGE, sizeof(*fresh));
+        if (!fresh) return;
+        _Atomic uint64_t *expected = NULL;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_rain_fd_gen_pages[p], &expected, fresh,
+                memory_order_release, memory_order_acquire)) {
+            page = fresh;
+        } else {
+            free(fresh);
+            page = expected;
+        }
+    }
+    atomic_fetch_add_explicit(&page[(uint32_t)fd % RAIN_FD_TO_PAGE], 1ull, memory_order_release);
+}
+static void rain_fd_gen_free_all(void) {
+    for (uint32_t p = 0u; p < RAIN_FD_TO_PAGES; p++) {
+        _Atomic uint64_t *page = atomic_exchange(&g_rain_fd_gen_pages[p], NULL);
+        if (page) free(page);
+    }
+}
 pthread_once_t g_rain_workers_once = PTHREAD_ONCE_INIT;
 pthread_mutex_t g_rain_fiber_mu = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_rain_fiber_cv = PTHREAD_COND_INITIALIZER;
@@ -98,24 +139,29 @@ static int rain_fiber_fd_apply(Rain_Worker *worker, int fd, unsigned prev,
     if (prev == next) return 0;
 #ifdef __linux__
     struct epoll_event event = {0};
-    event.events = ((next & 1u) ? EPOLLIN : 0u) | ((next & 2u) ? EPOLLOUT : 0u);
+    event.events = ((next & 1u) ? EPOLLIN : 0u) | ((next & 2u) ? EPOLLOUT : 0u) | EPOLLET;
     event.data.u64 = (uint64_t)(uint32_t)fd + 1ull;
     int op = prev == 0u ? EPOLL_CTL_ADD : (next == 0u ? EPOLL_CTL_DEL : EPOLL_CTL_MOD);
-    return epoll_ctl(worker->reactor, op, fd, &event);
+    int rc = epoll_ctl(worker->reactor, op, fd, &event);
+    if (rc != 0 && op == EPOLL_CTL_ADD && errno == EEXIST)
+        rc = epoll_ctl(worker->reactor, EPOLL_CTL_MOD, fd, &event);
+    if (rc != 0 && op == EPOLL_CTL_DEL && (errno == ENOENT || errno == EBADF)) return 0;
+    return rc;
 #elif defined(__APPLE__)
     struct kevent evs[2];
     int count = 0;
     if ((prev & 1u) != (next & 1u)) {
-        int fl = (next & 1u) ? EV_ADD : EV_DELETE;
+        uint16_t fl = (next & 1u) ? (uint16_t)(EV_ADD | EV_CLEAR) : (uint16_t)EV_DELETE;
         EV_SET(&evs[count++], (uintptr_t)fd, EVFILT_READ, fl, 0, 0, (void *)1);
     }
     if ((prev & 2u) != (next & 2u)) {
-        int fl = (next & 2u) ? EV_ADD : EV_DELETE;
+        uint16_t fl = (next & 2u) ? (uint16_t)(EV_ADD | EV_CLEAR) : (uint16_t)EV_DELETE;
         EV_SET(&evs[count++], (uintptr_t)fd, EVFILT_WRITE, fl, 0, 0, (void *)1);
     }
     int rc;
     do { rc = kevent(worker->reactor, evs, count, NULL, 0, NULL); }
     while (rc < 0 && errno == EINTR);
+    if (rc < 0 && next == 0u && (errno == ENOENT || errno == EBADF)) return 0;
     return rc;
 #else
     (void)worker; (void)fd; (void)prev; (void)next; errno = ENOSYS; return -1;
@@ -200,9 +246,6 @@ static bool rain_fiber_fd_ensure(Rain_Worker *w, int fd) {
     w->fd_cap = ncap;
     return true;
 }
-static inline unsigned rain_fd_mask(const Rain_FdSlot *slot) {
-    return (slot->readers ? 1u : 0u) | (slot->writers ? 2u : 0u);
-}
 static inline void rain_fd_list_push(Rain_Fiber **head, Rain_Fiber *f) {
     f->fd_prev = NULL;
     f->fd_next = *head;
@@ -219,37 +262,61 @@ static inline void rain_fd_list_unlink(Rain_Fiber **head, Rain_Fiber *f) {
 static int rain_fiber_fd_add(Rain_Worker *w, Rain_Fiber *f) {
     if (!rain_fiber_fd_ensure(w, f->fd)) return -1;
     Rain_FdSlot *slot = &w->fd_table[f->fd];
-    unsigned prev = rain_fd_mask(slot);
+    uint64_t gen = rain_fd_gen_get(f->fd);
+    if (slot->armed_mask != 0u && slot->armed_gen != gen) slot->armed_mask = 0u;
+    unsigned prev = slot->armed_mask;
+    unsigned want = f->write ? 2u : 1u;
+    unsigned next = prev | want;
+    if (prev != next) {
+        if (rain_fiber_fd_apply(w, f->fd, prev, next) != 0) return -1;
+        slot->armed_mask = (uint8_t)next;
+        slot->armed_gen = gen;
+    }
     Rain_Fiber **list = f->write ? &slot->writers : &slot->readers;
     rain_fd_list_push(list, f);
-    unsigned next = rain_fd_mask(slot);
-    if (rain_fiber_fd_apply(w, f->fd, prev, next) != 0) {
-        rain_fd_list_unlink(list, f);
-        return -1;
-    }
     return 0;
 }
 static void rain_fiber_fd_del(Rain_Worker *w, Rain_Fiber *f) {
     assert(f->fd >= 0);
     assert((uint32_t)f->fd < w->fd_cap);
     Rain_FdSlot *slot = &w->fd_table[f->fd];
-    unsigned prev = rain_fd_mask(slot);
     Rain_Fiber **list = f->write ? &slot->writers : &slot->readers;
     rain_fd_list_unlink(list, f);
-    unsigned next = rain_fd_mask(slot);
-    (void)rain_fiber_fd_apply(w, f->fd, prev, next);
+}
+static void rain_fiber_fd_forget(int fd) {
+    if (fd < 0 || (uint32_t)fd >= RAIN_FD_CAP_MAX) return;
+    rain_fd_gen_bump(fd);
+    Rain_Worker *w = g_rain_worker;
+    if (!w || (uint32_t)fd >= w->fd_cap) return;
+    Rain_FdSlot *slot = &w->fd_table[fd];
+    if (slot->armed_mask == 0u) return;
+    (void)rain_fiber_fd_apply(w, fd, slot->armed_mask, 0u);
+    slot->armed_mask = 0u;
 }
 static inline void rain_fiber_waker_drain(int fd) {
+#ifdef __linux__
+    uint64_t val = 0ull;
+    ssize_t count;
+    do { count = read(fd, &val, sizeof(val)); } while (count < 0 && errno == EINTR);
+#else
     char bytes[128];
     ssize_t count;
     do { count = read(fd, bytes, sizeof(bytes)); }
     while (count > 0 || (count < 0 && errno == EINTR));
+#endif
 }
 static inline void rain_worker_wake(Rain_Worker *w) {
+#ifdef __linux__
+    const uint64_t one = 1ull;
+    ssize_t n;
+    do { n = write(w->wake_fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) abort();
+#else
     const char byte = 0;
     ssize_t n;
     do { n = write(w->wake[1], &byte, 1); } while (n < 0 && errno == EINTR);
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) abort();
+#endif
 }
 static inline void rain_fiber_wake_one_idle(unsigned start) {
     unsigned workers = atomic_load(&g_rain_worker_count);
@@ -299,11 +366,8 @@ static void rain_fiber_wake_list(Rain_Worker *w, Rain_Fiber **list) {
 static void rain_fiber_wake_fd(Rain_Worker *w, int fd, bool rd, bool wr) {
     if (fd < 0 || (uint32_t)fd >= w->fd_cap) return;
     Rain_FdSlot *slot = &w->fd_table[fd];
-    unsigned prev = rain_fd_mask(slot);
     if (rd && slot->readers) rain_fiber_wake_list(w, &slot->readers);
     if (wr && slot->writers) rain_fiber_wake_list(w, &slot->writers);
-    unsigned next = rain_fd_mask(slot);
-    if (prev != next) (void)rain_fiber_fd_apply(w, fd, prev, next);
 }
 static void rain_fiber_events(Rain_Worker *worker, int ms) {
 #ifdef __linux__
@@ -321,7 +385,7 @@ static void rain_fiber_events(Rain_Worker *worker, int ms) {
     for (int i = 0; i < count; i++) {
 #ifdef __linux__
         if (events[i].data.u64 == 0ull) {
-            rain_fiber_waker_drain(worker->wake[0]); continue;
+            rain_fiber_waker_drain(worker->wake_fd); continue;
         }
         int fd = (int)(events[i].data.u64 - 1ull);
         uint32_t ev = events[i].events;
@@ -497,15 +561,18 @@ static void *rain_worker_main(void *raw) {
                 budget = 0u;
                 rain_fiber_events(worker, 0);
                 rain_worker_check_notifications(worker);
-                rain_timer_expire(worker, rain_monotonic_ms());
+                if (worker->timer_count > 0u) rain_timer_expire(worker, rain_monotonic_ms());
             }
             continue;
         }
         budget = 0u;
-        int64_t now = rain_monotonic_ms();
-        rain_timer_expire(worker, now);
-        if (worker->local_ready.head != NULL) continue;
-        int ms = rain_timer_next_ms(worker, now);
+        int ms = -1;
+        if (worker->timer_count > 0u) {
+            int64_t now = rain_monotonic_ms();
+            rain_timer_expire(worker, now);
+            if (worker->local_ready.head != NULL) continue;
+            ms = rain_timer_next_ms(worker, now);
+        }
         atomic_store(&worker->idle, true);
         if (atomic_load(&g_rain_workers_stop) ||
             atomic_load(&g_rain_stealable) > 0u ||
@@ -516,7 +583,7 @@ static void *rain_worker_main(void *raw) {
         rain_fiber_events(worker, ms);
         atomic_store(&worker->idle, false);
         rain_worker_check_notifications(worker);
-        rain_timer_expire(worker, rain_monotonic_ms());
+        if (worker->timer_count > 0u) rain_timer_expire(worker, rain_monotonic_ms());
     }
     for (unsigned i = 0; i < worker->spare_count; i++)
         rain_fiber_stack_unmap(&worker->spare[i]);
@@ -534,12 +601,18 @@ static void rain_workers_shutdown(void) {
     for (unsigned i = 0; i < count; i++) {
         Rain_Worker *w = &g_rain_workers[i];
         (void)close(w->reactor);
+#ifdef __linux__
+        (void)close(w->wake_fd);
+#else
         (void)close(w->wake[0]);
         (void)close(w->wake[1]);
+#endif
         (void)pthread_mutex_destroy(&w->ready_mu);
         free(w->fd_table);
         free(w->timers);
     }
+    g_rain_fiber_hooks.forget_fd = NULL;
+    rain_fd_gen_free_all();
     Rain_FiberChunk *chunk = g_rain_fiber_chunks;
     while (chunk) {
         Rain_FiberChunk *nxt = chunk->next;
@@ -557,12 +630,12 @@ static void rain_worker_open(Rain_Worker *worker, unsigned id) {
     if (pthread_mutex_init(&worker->ready_mu, NULL) != 0) abort();
 #ifdef __linux__
     worker->reactor = epoll_create1(EPOLL_CLOEXEC);
+    worker->wake_fd = eventfd(0u, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (worker->reactor < 0 || worker->wake_fd < 0) abort();
+    if (rain_fiber_watch_wake(worker, worker->wake_fd) != 0) abort();
 #elif defined(__APPLE__)
     worker->reactor = kqueue();
     if (worker->reactor >= 0 && fcntl(worker->reactor, F_SETFD, FD_CLOEXEC) != 0) abort();
-#else
-    worker->reactor = -1;
-#endif
     if (worker->reactor < 0 || pipe(worker->wake) != 0) abort();
     for (unsigned end = 0; end < 2; end++) {
         int fd = worker->wake[end];
@@ -570,6 +643,25 @@ static void rain_worker_open(Rain_Worker *worker, unsigned id) {
             abort();
     }
     if (rain_fiber_watch_wake(worker, worker->wake[0]) != 0) abort();
+#else
+    worker->reactor = -1;
+    abort();
+#endif
+}
+static void rain_workers_presize_fdtable(int src_fd) {
+#ifdef __linux__
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    rlim_t target = 1024;
+    if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur <= target) {
+        if (rl.rlim_cur <= 64) return;
+        target = rl.rlim_cur - 1;
+    }
+    int dupfd = fcntl(src_fd, F_DUPFD_CLOEXEC, (int)target);
+    if (dupfd >= 0) (void)close(dupfd);
+#else
+    (void)src_fd;
+#endif
 }
 static inline int rain_fiber_wait_fd(int fd, bool write, int64_t ms);
 static inline void rain_fiber_sleep_ms(int64_t ms);
@@ -581,6 +673,7 @@ static void rain_workers_init(void) {
     g_rain_fiber_hooks.wait_versions = rain_fiber_wait_versions;
     g_rain_fiber_hooks.wait_fd = rain_fiber_wait_fd;
     g_rain_fiber_hooks.sleep_ms = rain_fiber_sleep_ms;
+    g_rain_fiber_hooks.forget_fd = rain_fiber_fd_forget;
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     unsigned count = cpus < 1 ? 1u :
                      cpus > RAIN_FIBER_MAX_WORKERS ? RAIN_FIBER_MAX_WORKERS :
@@ -588,6 +681,7 @@ static void rain_workers_init(void) {
     g_rain_workers = calloc(count, sizeof(*g_rain_workers));
     if (!g_rain_workers) abort();
     for (unsigned i = 0; i < count; i++) rain_worker_open(&g_rain_workers[i], i);
+    rain_workers_presize_fdtable(g_rain_workers[0].reactor);
     atomic_store(&g_rain_worker_count, count);
     for (unsigned i = 0; i < count; i++)
         if (pthread_create(&g_rain_workers[i].thread, NULL, rain_worker_main,

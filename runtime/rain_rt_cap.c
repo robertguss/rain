@@ -48,6 +48,8 @@ static RainRes_Bytes_Int rain_net_roundtrip(const Rain_Bytes *in, bool evented) 
     if (!evented || (fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0 &&
                      fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0))
         err = rain_loopback_copy(fds[0], fds[1], in, &out, evented);
+    rain_event_forget_fd(fds[0]);
+    rain_event_forget_fd(fds[1]);
     close(fds[0]); close(fds[1]);
     if (err) { rain_drop_Bytes(&out); return (RainRes_Bytes_Int){ .err = err }; }
     return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };

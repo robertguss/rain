@@ -237,7 +237,8 @@ __attribute__((destructor)) static void rain_fd_to_dtor(void) {
         if (page) free(page);
     }
 }
-void rain_fd_setup(int fd) {
+#if !(defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK))
+static void rain_fd_setup(int fd) {
     int dfl = fcntl(fd, F_GETFD, 0);
     if (dfl >= 0) (void)fcntl(fd, F_SETFD, dfl | FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
@@ -245,6 +246,7 @@ void rain_fd_setup(int fd) {
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
 }
+#endif
 static inline bool rain_fd_set_status(int fd, int flags) {
     int rc;
     do { rc = fcntl(fd, F_SETFL, flags); } while (rc < 0 && errno == EINTR);
@@ -255,8 +257,28 @@ static inline bool rain_fd_set_nonblocking(int fd, bool nonblocking) {
     int want = nonblocking ? flags | O_NONBLOCK : flags & ~O_NONBLOCK;
     return flags >= 0 && (flags == want || rain_fd_set_status(fd, want));
 }
-bool rain_event_prepare_fd(int fd) {
-    return !rain_socket_evented() || rain_fd_set_nonblocking(fd, true);
+int rain_socket_open(int domain, int type, int proto, bool nonblock) {
+#if defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+    int fl = type | SOCK_CLOEXEC | (nonblock ? SOCK_NONBLOCK : 0);
+    return socket(domain, fl, proto);
+#else
+    int fd = socket(domain, type, proto);
+    if (fd < 0) return -1;
+    rain_fd_setup(fd);
+    if (nonblock && !rain_fd_set_nonblocking(fd, true)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+#endif
+}
+void rain_tcp_set_nodelay(int fd) {
+#ifdef TCP_NODELAY
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
 }
 static inline int rain_event_socket_flags(int flags) {
     return rain_socket_evented() ? flags | MSG_DONTWAIT : flags;
@@ -312,11 +334,17 @@ static inline int rain_socket_accept_for(int fd, int64_t ms) {
     int64_t until = ms < 0 ? -1 : rain_time_add(rain_monotonic_ms(), ms);
     if ((evented || ms >= 0) && !rain_fd_set_nonblocking(fd, true)) return -1;
     for (;;) {
+#if defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+        int cfd = accept4(fd, NULL, NULL, SOCK_CLOEXEC | (evented ? SOCK_NONBLOCK : 0));
+#else
         int cfd = accept(fd, NULL, NULL);
+#endif
         int accept_error = errno;
         if (cfd >= 0) {
+#if !(defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK))
             rain_fd_setup(cfd);
             if (!rain_fd_set_nonblocking(cfd, evented)) { close(cfd); return -1; }
+#endif
             rain_fd_timeout_set(cfd, 0LL); return cfd;
         }
         bool interrupted = accept_error == EINTR;
@@ -343,9 +371,8 @@ RainRes_TcpListener_Int rain_tcp_listen(int64_t port) {
 #ifdef RAIN_SIM_MODE
     return rain_sim_tcp_listen("127.0.0.1", port);
 #endif
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = rain_socket_open(AF_INET, SOCK_STREAM, 0, rain_socket_evented());
     if (fd < 0) return (RainRes_TcpListener_Int){ .is_ok = false, .err = 1 };
-    rain_fd_setup(fd);
     int one = 1; (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -353,9 +380,6 @@ RainRes_TcpListener_Int rain_tcp_listen(int64_t port) {
     if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0 ||
         listen(fd, SOMAXCONN > 1024 ? SOMAXCONN : 1024) != 0) {
         close(fd); return (RainRes_TcpListener_Int){ .is_ok = false, .err = 2 };
-    }
-    if (!rain_event_prepare_fd(fd)) {
-        close(fd); return (RainRes_TcpListener_Int){ .err = 1 };
     }
     socklen_t alen = sizeof(a);
     (void)getsockname(fd, (struct sockaddr *)&a, &alen);
@@ -372,6 +396,7 @@ static inline RainRes_TcpStream_Int rain_tcp_accept_wait(
 #else
     int cfd = rain_socket_accept_for(l->fd, ms);
     if (cfd < 0) return (RainRes_TcpStream_Int){ .err = errno == ETIMEDOUT ? 12 : 1 };
+    rain_tcp_set_nodelay(cfd);
     return (RainRes_TcpStream_Int){ .is_ok = true, .ok = { .fd = cfd } };
 #endif
 }
@@ -393,12 +418,8 @@ RainRes_TcpStream_Int rain_tcp_connect_local(int64_t port) {
 #ifdef RAIN_SIM_MODE
     return rain_sim_tcp_connect("127.0.0.1", port);
 #endif
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = rain_socket_open(AF_INET, SOCK_STREAM, 0, rain_socket_evented());
     if (fd < 0) return (RainRes_TcpStream_Int){ .is_ok = false, .err = 1 };
-    rain_fd_setup(fd);
-    if (!rain_event_prepare_fd(fd)) {
-        close(fd); return (RainRes_TcpStream_Int){ .err = 1 };
-    }
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     a.sin_port = htons((uint16_t)port);
@@ -410,8 +431,10 @@ RainRes_TcpStream_Int rain_tcp_connect_local(int64_t port) {
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &errv, &elen) == 0 && errv == 0) rc = 0;
     }
     if (rc != 0) {
+        rain_event_forget_fd(fd);
         close(fd); return (RainRes_TcpStream_Int){ .is_ok = false, .err = 2 };
     }
+    rain_tcp_set_nodelay(fd);
     rain_fd_timeout_set(fd, 0LL);
     return (RainRes_TcpStream_Int){ .is_ok = true, .ok = { .fd = fd } };
 }
@@ -518,14 +541,19 @@ int rain_tcp_close_stream(Rain_TcpStream s) {
 #ifdef RAIN_SIM_MODE
     return rain_sim_tcp_close_stream(s);
 #endif
-    if (s.fd >= 0) { rain_fd_timeout_set(s.fd, 0LL); close(s.fd); }
+    if (s.fd >= 0) {
+        rain_event_forget_fd(s.fd);
+        rain_fd_timeout_set(s.fd, 0LL);
+        close(s.fd);
+    }
     return 0;
 }
 int rain_tcp_close_listener(Rain_TcpListener l) {
 #ifdef RAIN_SIM_MODE
     return rain_sim_tcp_close_listener(l);
 #endif
-    if (l.fd >= 0) close(l.fd); return 0;
+    if (l.fd >= 0) { rain_event_forget_fd(l.fd); close(l.fd); }
+    return 0;
 }
 typedef struct { Rain_MockStore *store; Rain_MockEntry *e; uint32_t off; }
     Rain_MockOpen;
@@ -779,10 +807,9 @@ RainRes_UdpSocket_Int rain_udp_bind(int64_t port) {
 #ifdef RAIN_SIM_MODE
     return rain_sim_udp_bind("127.0.0.1", port);
 #endif
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = rain_socket_open(AF_INET, SOCK_DGRAM, 0, rain_socket_evented());
     if (fd < 0) return (RainRes_UdpSocket_Int){ .is_ok = false, .err = 1 };
-    rain_fd_setup(fd);
-    if (!rain_udp_send_buffer(fd) || !rain_event_prepare_fd(fd)) {
+    if (!rain_udp_send_buffer(fd)) {
         close(fd); return (RainRes_UdpSocket_Int){ .err = 1 };
     }
     struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
@@ -882,7 +909,11 @@ int rain_udp_close(Rain_UdpSocket u) {
 #ifdef RAIN_SIM_MODE
     return rain_sim_udp_close(u);
 #endif
-    if (u.fd >= 0) { rain_fd_timeout_set(u.fd, 0LL); close(u.fd); }
+    if (u.fd >= 0) {
+        rain_event_forget_fd(u.fd);
+        rain_fd_timeout_set(u.fd, 0LL);
+        close(u.fd);
+    }
     return 0;
 }
 

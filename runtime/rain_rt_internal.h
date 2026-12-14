@@ -17,13 +17,16 @@
 #include <spawn.h>
 #include <signal.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <sys/mman.h>
 #ifdef __APPLE__
 #include <sys/event.h>
 #elif defined(__linux__)
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #endif
 enum {
@@ -389,9 +392,13 @@ bool rain_valid_path(const Rain_Bytes *p);
 bool rain_cpath_copy(const Rain_Bytes *p, char out[1025]);
 RainRes_Int_Int rain_mock_file_write_raw(const Rain_Bytes *path, const uint8_t *buf, uint32_t len);
 void rain_fd_timeout_set(int fd, int64_t ms);
-void rain_fd_setup(int fd);
-bool rain_event_prepare_fd(int fd);
+int rain_socket_open(int domain, int type, int proto, bool nonblock);
+void rain_tcp_set_nodelay(int fd);
 int rain_event_wait_fd(int fd, bool want_wr, int64_t to_ms);
+static inline void rain_event_forget_fd(int fd) {
+    if (fd >= 0 && g_rain_fiber_hooks.forget_fd != NULL)
+        g_rain_fiber_hooks.forget_fd(fd);
+}
 int rain_socket_accept(int fd);
 RainRes_Int_Int rain_tcp_send_raw(int fd, const uint8_t *p, uint32_t len);
 RainRes_File_Int rain_mock_stream_open(const Rain_Bytes *path, int64_t mode);

@@ -273,6 +273,7 @@ RainRes_Int_Int rain_signal_wait(int64_t ms) {
     int fd = fcntl(channel->fd[0], F_DUPFD_CLOEXEC, 0);
     if (fd < 0) return (RainRes_Int_Int){ .err = 1 };
     RainRes_Int_Int result = rain_signal_wait_on(channel, fd, until);
+    rain_event_forget_fd(fd);
     (void)close(fd);
     return result;
 #endif
