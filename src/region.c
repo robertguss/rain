@@ -4,6 +4,21 @@
 const StructDef *find_struct_def(const Program *prog, const char *name) {
     assert(prog != NULL);
     assert(name != NULL);
+    const SymIndex *si = &prog->struct_idx;
+    if (si->slots != NULL && si->cap > 0u && si->count == prog->struct_count) {
+        uint32_t mask = si->cap - 1u;
+        uint32_t pos = sym_hash_str(name) & mask;
+        for (uint32_t step = 0u; step < si->cap; step++) {
+            uint32_t cur = si->slots[pos];
+            if (cur == 0u) { return NULL; }
+            if (cur - 1u < prog->struct_count &&
+                strcmp(prog->structs[cur - 1u].name, name) == 0) {
+                return &prog->structs[cur - 1u];
+            }
+            pos = (pos + 1u) & mask;
+        }
+        return NULL;
+    }
     for (uint32_t index = 0u; index < prog->struct_count; index++) {
         if (strcmp(prog->structs[index].name, name) == 0) {
             return &prog->structs[index];
@@ -15,6 +30,21 @@ const StructDef *find_struct_def(const Program *prog, const char *name) {
 const EnumDef *find_enum_def(const Program *prog, const char *name) {
     assert(prog != NULL);
     assert(name != NULL);
+    const SymIndex *si = &prog->enum_idx;
+    if (si->slots != NULL && si->cap > 0u && si->count == prog->enum_count) {
+        uint32_t mask = si->cap - 1u;
+        uint32_t pos = sym_hash_str(name) & mask;
+        for (uint32_t step = 0u; step < si->cap; step++) {
+            uint32_t cur = si->slots[pos];
+            if (cur == 0u) { return NULL; }
+            if (cur - 1u < prog->enum_count &&
+                strcmp(prog->enums[cur - 1u].name, name) == 0) {
+                return &prog->enums[cur - 1u];
+            }
+            pos = (pos + 1u) & mask;
+        }
+        return NULL;
+    }
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
         if (strcmp(prog->enums[i].name, name) == 0) {
             return &prog->enums[i];
@@ -26,6 +56,21 @@ const EnumDef *find_enum_def(const Program *prog, const char *name) {
 const ConstDef *find_const_def(const Program *prog, const char *name) {
     assert(prog != NULL);
     assert(name != NULL);
+    const SymIndex *si = &prog->const_idx;
+    if (si->slots != NULL && si->cap > 0u && si->count == prog->const_count) {
+        uint32_t mask = si->cap - 1u;
+        uint32_t pos = sym_hash_str(name) & mask;
+        for (uint32_t step = 0u; step < si->cap; step++) {
+            uint32_t cur = si->slots[pos];
+            if (cur == 0u) { return NULL; }
+            if (cur - 1u < prog->const_count &&
+                strcmp(prog->consts[cur - 1u].name, name) == 0) {
+                return &prog->consts[cur - 1u];
+            }
+            pos = (pos + 1u) & mask;
+        }
+        return NULL;
+    }
     for (uint32_t i = 0u; i < prog->const_count; i++) {
         if (strcmp(prog->consts[i].name, name) == 0) {
             return &prog->consts[i];
@@ -38,10 +83,52 @@ const FnDef *find_fn_def(const Program *prog, const char *mod_name, const char *
     assert(prog != NULL);
     assert(name != NULL);
     const char *want_mod = (mod_name != NULL && mod_name[0] != '\0') ? mod_name : prog->module_name;
+    const SymIndex *si = &prog->fn_idx;
+    if (si->slots != NULL && si->cap > 0u && si->count == prog->fn_count) {
+        uint32_t mask = si->cap - 1u;
+        uint32_t pos = sym_hash_str(name) & mask;
+        for (uint32_t step = 0u; step < si->cap; step++) {
+            uint32_t cur = si->slots[pos];
+            if (cur == 0u) { return NULL; }
+            if (cur - 1u < prog->fn_count) {
+                const FnDef *fn = &prog->fns[cur - 1u];
+                if (strcmp(fn->name, name) == 0 && strcmp(fn->origin_module, want_mod) == 0) {
+                    return fn;
+                }
+            }
+            pos = (pos + 1u) & mask;
+        }
+        return NULL;
+    }
     for (uint32_t index = 0u; index < prog->fn_count; index++) {
         const FnDef *fn = &prog->fns[index];
         if (strcmp(fn->name, name) == 0 && strcmp(fn->origin_module, want_mod) == 0) {
             return fn;
+        }
+    }
+    return NULL;
+}
+
+const FnDef *find_fn_by_name(const Program *prog, const char *name) {
+    assert(prog != NULL);
+    assert(name != NULL);
+    const SymIndex *si = &prog->fn_idx;
+    if (si->slots != NULL && si->cap > 0u && si->count == prog->fn_count) {
+        uint32_t mask = si->cap - 1u;
+        uint32_t pos = sym_hash_str(name) & mask;
+        for (uint32_t step = 0u; step < si->cap; step++) {
+            uint32_t cur = si->slots[pos];
+            if (cur == 0u) { return NULL; }
+            if (cur - 1u < prog->fn_count && strcmp(prog->fns[cur - 1u].name, name) == 0) {
+                return &prog->fns[cur - 1u];
+            }
+            pos = (pos + 1u) & mask;
+        }
+        return NULL;
+    }
+    for (uint32_t index = 0u; index < prog->fn_count; index++) {
+        if (strcmp(prog->fns[index].name, name) == 0) {
+            return &prog->fns[index];
         }
     }
     return NULL;

@@ -1000,7 +1000,7 @@ static inline RainRes_List_Bytes_Int rain_list_new_Bytes(int64_t cap) {
         return (RainRes_List_Bytes_Int){ .is_ok = false, .err = 1 };
     if (rain_sim_fault(RAIN_SIM_OOM, "oom", "list_new"))
         return (RainRes_List_Bytes_Int){ .is_ok = false, .err = 2 };
-    Rain_Bytes *p = (Rain_Bytes *)calloc((size_t)cap, sizeof(Rain_Bytes));
+    Rain_Bytes *p = (Rain_Bytes *)malloc((size_t)cap * sizeof(Rain_Bytes));
     if (!p) return (RainRes_List_Bytes_Int){ .is_ok = false, .err = 2 };
     rain_alloc_inc();
     return (RainRes_List_Bytes_Int){ .is_ok = true,

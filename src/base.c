@@ -108,6 +108,167 @@ bool prog_push_import(RainArena *arena, Program *prog, const char *name, const c
     return true;
 }
 
+uint32_t sym_hash_str(const char *s) {
+    assert(s != NULL);
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p != 0u; p++) {
+        h ^= (uint32_t)(*p);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static bool sym_index_alloc(RainArena *arena, SymIndex *si, uint32_t need) {
+    uint32_t cap = 64u;
+    while (cap < RAIN_TABLE_HARD_MAX * 2u && cap < need * 2u) {
+        cap <<= 1u;
+    }
+    if (cap <= need) { return false; }
+    si->slots = (uint32_t *)arena_alloc(arena, sizeof(uint32_t) * (size_t)cap);
+    si->cap = cap;
+    return true;
+}
+
+static void sym_put_struct(const Program *prog, SymIndex *si, uint32_t idx) {
+    uint32_t mask = si->cap - 1u;
+    uint32_t pos = sym_hash_str(prog->structs[idx].name) & mask;
+    for (uint32_t step = 0u; step < si->cap; step++) {
+        uint32_t cur = si->slots[pos];
+        if (cur == 0u) {
+            si->slots[pos] = idx + 1u;
+            return;
+        }
+        if (strcmp(prog->structs[cur - 1u].name, prog->structs[idx].name) == 0) {
+            return;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static void sym_put_enum(const Program *prog, SymIndex *si, uint32_t idx) {
+    uint32_t mask = si->cap - 1u;
+    uint32_t pos = sym_hash_str(prog->enums[idx].name) & mask;
+    for (uint32_t step = 0u; step < si->cap; step++) {
+        uint32_t cur = si->slots[pos];
+        if (cur == 0u) {
+            si->slots[pos] = idx + 1u;
+            return;
+        }
+        if (strcmp(prog->enums[cur - 1u].name, prog->enums[idx].name) == 0) {
+            return;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static void sym_put_const(const Program *prog, SymIndex *si, uint32_t idx) {
+    uint32_t mask = si->cap - 1u;
+    uint32_t pos = sym_hash_str(prog->consts[idx].name) & mask;
+    for (uint32_t step = 0u; step < si->cap; step++) {
+        uint32_t cur = si->slots[pos];
+        if (cur == 0u) {
+            si->slots[pos] = idx + 1u;
+            return;
+        }
+        if (strcmp(prog->consts[cur - 1u].name, prog->consts[idx].name) == 0) {
+            return;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static void sym_put_fn(const Program *prog, SymIndex *si, uint32_t idx) {
+    uint32_t mask = si->cap - 1u;
+    uint32_t pos = sym_hash_str(prog->fns[idx].name) & mask;
+    for (uint32_t step = 0u; step < si->cap; step++) {
+        uint32_t cur = si->slots[pos];
+        if (cur == 0u) {
+            si->slots[pos] = idx + 1u;
+            return;
+        }
+        const FnDef *ef = &prog->fns[cur - 1u];
+        const FnDef *nf = &prog->fns[idx];
+        if (strcmp(ef->name, nf->name) == 0 &&
+            strcmp(ef->origin_module, nf->origin_module) == 0) {
+            return;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static void prog_index_struct(RainArena *arena, Program *prog, uint32_t idx) {
+    SymIndex *si = &prog->struct_idx;
+    if (si->cap == 0u || (idx + 1u) * 2u > si->cap || si->count != idx) {
+        if (!sym_index_alloc(arena, si, prog->struct_count)) { return; }
+        for (uint32_t i = 0u; i < prog->struct_count; i++) {
+            sym_put_struct(prog, si, i);
+        }
+    } else {
+        sym_put_struct(prog, si, idx);
+    }
+    si->count = prog->struct_count;
+}
+
+static void prog_index_enum(RainArena *arena, Program *prog, uint32_t idx) {
+    SymIndex *si = &prog->enum_idx;
+    if (si->cap == 0u || (idx + 1u) * 2u > si->cap || si->count != idx) {
+        if (!sym_index_alloc(arena, si, prog->enum_count)) { return; }
+        for (uint32_t i = 0u; i < prog->enum_count; i++) {
+            sym_put_enum(prog, si, i);
+        }
+    } else {
+        sym_put_enum(prog, si, idx);
+    }
+    si->count = prog->enum_count;
+}
+
+static void prog_index_const(RainArena *arena, Program *prog, uint32_t idx) {
+    SymIndex *si = &prog->const_idx;
+    if (si->cap == 0u || (idx + 1u) * 2u > si->cap || si->count != idx) {
+        if (!sym_index_alloc(arena, si, prog->const_count)) { return; }
+        for (uint32_t i = 0u; i < prog->const_count; i++) {
+            sym_put_const(prog, si, i);
+        }
+    } else {
+        sym_put_const(prog, si, idx);
+    }
+    si->count = prog->const_count;
+}
+
+static void prog_index_fn(RainArena *arena, Program *prog, uint32_t idx) {
+    SymIndex *si = &prog->fn_idx;
+    if (si->cap == 0u || (idx + 1u) * 2u > si->cap || si->count != idx) {
+        if (!sym_index_alloc(arena, si, prog->fn_count)) { return; }
+        for (uint32_t i = 0u; i < prog->fn_count; i++) {
+            sym_put_fn(prog, si, i);
+        }
+    } else {
+        sym_put_fn(prog, si, idx);
+    }
+    si->count = prog->fn_count;
+}
+
+void prog_rebuild_indexes(RainArena *arena, Program *prog) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    prog->struct_idx = (SymIndex){NULL, 0u, 0u};
+    prog->enum_idx = (SymIndex){NULL, 0u, 0u};
+    prog->const_idx = (SymIndex){NULL, 0u, 0u};
+    prog->fn_idx = (SymIndex){NULL, 0u, 0u};
+    if (prog->struct_count > 0u) {
+        prog_index_struct(arena, prog, prog->struct_count - 1u);
+    }
+    if (prog->enum_count > 0u) {
+        prog_index_enum(arena, prog, prog->enum_count - 1u);
+    }
+    if (prog->const_count > 0u) {
+        prog_index_const(arena, prog, prog->const_count - 1u);
+    }
+    if (prog->fn_count > 0u) {
+        prog_index_fn(arena, prog, prog->fn_count - 1u);
+    }
+}
+
 bool prog_push_struct(RainArena *arena, Program *prog, StructDef sd) {
     assert(arena != NULL);
     assert(prog != NULL);
@@ -118,7 +279,9 @@ bool prog_push_struct(RainArena *arena, Program *prog, StructDef sd) {
         if (next == NULL) { return false; }
         prog->structs = next;
     }
-    prog->structs[prog->struct_count++] = sd;
+    uint32_t idx = prog->struct_count++;
+    prog->structs[idx] = sd;
+    prog_index_struct(arena, prog, idx);
     return true;
 }
 
@@ -132,7 +295,9 @@ bool prog_push_enum(RainArena *arena, Program *prog, EnumDef ed) {
         if (next == NULL) { return false; }
         prog->enums = next;
     }
-    prog->enums[prog->enum_count++] = ed;
+    uint32_t idx = prog->enum_count++;
+    prog->enums[idx] = ed;
+    prog_index_enum(arena, prog, idx);
     return true;
 }
 
@@ -146,7 +311,9 @@ bool prog_push_const(RainArena *arena, Program *prog, ConstDef cd) {
         if (next == NULL) { return false; }
         prog->consts = next;
     }
-    prog->consts[prog->const_count++] = cd;
+    uint32_t idx = prog->const_count++;
+    prog->consts[idx] = cd;
+    prog_index_const(arena, prog, idx);
     return true;
 }
 
@@ -188,7 +355,9 @@ bool prog_push_fn(RainArena *arena, Program *prog, FnDef fn) {
         if (next == NULL) { return false; }
         prog->fns = next;
     }
-    prog->fns[prog->fn_count++] = fn;
+    uint32_t idx = prog->fn_count++;
+    prog->fns[idx] = fn;
+    prog_index_fn(arena, prog, idx);
     return true;
 }
 

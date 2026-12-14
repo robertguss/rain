@@ -2937,10 +2937,7 @@ static const FnDef *find_lowered_impl_fn(const Program *prog, const char *trait_
     }
     char mname[RAIN_IDENT_LEN_MAX];
     build_impl_fn_name(trait_name, ty, method_name, mname);
-    for (uint32_t i = 0u; i < prog->fn_count; i++) {
-        if (strcmp(prog->fns[i].name, mname) == 0) { return &prog->fns[i]; }
-    }
-    return NULL;
+    return find_fn_by_name(prog, mname);
 }
 
 void check_map_set_key_sync(Checker *ck, const TypeRef *kt, uint32_t line, uint32_t col) {
@@ -2985,364 +2982,457 @@ static bool is_map_set_keyed_op(const char *c) {
            strcmp(c, "set_remove") == 0;
 }
 
-static bool call_expr_has_flag(const Program *prog, const Expr *e, bool scope_only) {
-    const char *c = e->u.call.callee;
-    const FnDef *callee = find_fn_def(prog, e->u.call.callee_mod, c);
-    if (callee != NULL) {
-        return scope_only ? callee->uses_scope : callee->uses_cown_sync;
-    }
-    if (e->u.call.callee_mod[0] != '\0') {
-        if (find_trait_def(prog, e->u.call.callee_mod) != NULL) {
-            for (uint32_t i = 0u; i < prog->impl_count; i++) {
-                if (strcmp(prog->impls[i].trait_name, e->u.call.callee_mod) != 0) { continue; }
-                for (uint32_t m = 0u; m < prog->impls[i].method_count; m++) {
-                    const FnDef *im = &prog->impls[i].methods[m];
-                    if (strcmp(im->name, c) == 0 &&
-                        (scope_only ? im->uses_scope : im->uses_cown_sync)) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-    if (!scope_only && is_sync_builtin_name(c)) { return true; }
-    if (is_map_set_keyed_op(c) && e->u.call.arg_count >= 1u &&
-        e->u.call.args[0].expr->resolved_type != NULL &&
-        e->u.call.args[0].expr->resolved_type->arg0 != NULL) {
-        const TypeRef *kt = e->u.call.args[0].expr->resolved_type->arg0;
-        const FnDef *ef = find_lowered_impl_fn(prog, "Eq", kt, "eq");
-        const FnDef *hf = find_lowered_impl_fn(prog, "Hash", kt, "hash");
-        if (ef != NULL && (scope_only ? ef->uses_scope : ef->uses_cown_sync)) { return true; }
-        if (hf != NULL && (scope_only ? hf->uses_scope : hf->uses_cown_sync)) { return true; }
-    }
-    return false;
-}
+enum {
+    CG_SYNC = 1u,
+    CG_SCOPE = 2u
+};
 
-static bool closer_has_flag(const Program *prog, const char *mod, const char *fn, bool scope_only) {
-    const FnDef *cfn = find_fn_def(prog, mod, fn);
-    if (cfn != NULL) { return scope_only ? cfn->uses_scope : cfn->uses_cown_sync; }
-    return !scope_only && mod[0] == '\0' && is_sync_builtin_name(fn);
-}
+typedef struct {
+    uint32_t to;
+    uint32_t next;
+    uint8_t mask;
+} CgEdge;
 
 typedef struct {
     RainArena *arena;
     const Program *prog;
+    uint32_t *impl_base;
+    uint32_t total;
+    uint8_t *flags;
+    uint32_t *head;
+    CgEdge *edges;
+    uint32_t edge_count;
+    uint32_t edge_cap;
     const char **locals;
-    uint32_t count;
-    uint32_t cap;
-} FlagScan;
+    uint32_t local_count;
+    uint32_t local_cap;
+    uint32_t cur_node;
+} CgBuild;
 
-static bool flagscan_push(FlagScan *scan, const char *name) {
-    if (scan->count >= scan->cap) {
+static uint32_t cg_fn_node(const Program *prog, const FnDef *fn) {
+    assert(fn >= prog->fns);
+    assert(fn < prog->fns + prog->fn_count);
+    return (uint32_t)(fn - prog->fns);
+}
+
+static void cg_add_edge(CgBuild *b, uint32_t from, uint32_t to, uint8_t mask) {
+    if (from == to || mask == 0u) { return; }
+    assert(from < b->total);
+    assert(to < b->total);
+    if (b->edge_count >= b->edge_cap) {
+        CgEdge *next = (CgEdge *)arena_grow_array(
+            b->arena, b->edges, b->edge_count, &b->edge_cap,
+            sizeof(CgEdge), RAIN_TOKEN_HARD_MAX);
+        if (next == NULL) {
+            b->flags[to] |= mask;
+            return;
+        }
+        b->edges = next;
+    }
+    uint32_t id = b->edge_count++;
+    b->edges[id].to = to;
+    b->edges[id].next = b->head[from];
+    b->edges[id].mask = mask;
+    b->head[from] = id;
+}
+
+static bool cg_local_push(CgBuild *b, const char *name) {
+    if (b->local_count >= b->local_cap) {
         const char **next = (const char **)arena_grow_array(
-            scan->arena, scan->locals, scan->count, &scan->cap,
+            b->arena, b->locals, b->local_count, &b->local_cap,
             sizeof(const char *), RAIN_TABLE_HARD_MAX);
         if (next == NULL) { return false; }
-        scan->locals = next;
+        b->locals = next;
     }
-    scan->locals[scan->count++] = name;
+    b->locals[b->local_count++] = name;
     return true;
 }
 
-static bool scan_local(const FlagScan *scan, const char *name) {
-    return name_in_list(scan->locals, scan->count, name);
+static bool cg_is_local(const CgBuild *b, const char *name) {
+    return name_in_list(b->locals, b->local_count, name);
 }
 
-static const FnDef *flag_reference(const FlagScan *scan, const Expr *e) {
+static const FnDef *cg_flag_ref(const CgBuild *b, const Expr *e) {
     if (e->kind == EX_FN_REF) {
-        return find_fn_def(scan->prog, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name);
+        return find_fn_def(b->prog, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name);
     }
-    if (e->kind == EX_VAR && !scan_local(scan, e->u.var_name)) {
-        return find_fn_def(scan->prog, "", e->u.var_name);
+    if (e->kind == EX_VAR && !cg_is_local(b, e->u.var_name)) {
+        return find_fn_def(b->prog, "", e->u.var_name);
     }
     if (e->kind == EX_FIELD && e->u.field.base->kind == EX_TYPE_ARG) {
-        return find_fn_def(scan->prog, e->u.field.base->u.type_arg_name, e->u.field.field_name);
+        return find_fn_def(b->prog, e->u.field.base->u.type_arg_name, e->u.field.field_name);
     }
     return NULL;
 }
 
-static bool scope_reference(const FlagScan *scan, const Expr *e) {
-    const FnDef *fn = flag_reference(scan, e);
-    return fn != NULL && fn->uses_scope;
-}
-
-static bool maybe_fn_init(const FlagScan *scan, const Expr *e) {
+static bool cg_maybe_fn_init(const CgBuild *b, const Expr *e) {
     if (e->resolved_type != NULL) { return type_is_fn(e->resolved_type); }
     return e->kind == EX_CLOSURE || e->kind == EX_FN_REF ||
            (e->kind == EX_FIELD && e->u.field.base->kind == EX_TYPE_ARG) ||
-           (e->kind == EX_VAR && (scan_local(scan, e->u.var_name) ||
-                                  flag_reference(scan, e) != NULL));
+           (e->kind == EX_VAR && (cg_is_local(b, e->u.var_name) || cg_flag_ref(b, e) != NULL));
 }
 
-static bool block_has_flag(FlagScan *scan, Stmt *const *stmts, uint32_t count,
-                           bool scope_only);
+static void cg_add_closer(CgBuild *b, const char *mod, const char *fn) {
+    const FnDef *cfn = find_fn_def(b->prog, mod, fn);
+    if (cfn != NULL) {
+        cg_add_edge(b, cg_fn_node(b->prog, cfn), b->cur_node, CG_SYNC | CG_SCOPE);
+    } else if (mod[0] == '\0' && is_sync_builtin_name(fn)) {
+        b->flags[b->cur_node] |= CG_SYNC;
+    }
+}
 
-static bool params_have_flag(FlagScan *scan, const ParamDef *params, uint32_t n,
-                             Stmt *const *body, uint32_t count, bool scope_only) {
-    uint32_t base = scan->count;
+static void cg_visit_expr(CgBuild *b, const Expr *e);
+static void cg_visit_block(CgBuild *b, Stmt *const *stmts, uint32_t count);
+
+static void cg_visit_params(CgBuild *b, const ParamDef *params, uint32_t n,
+                            Stmt *const *body, uint32_t count) {
+    uint32_t base = b->local_count;
     for (uint32_t i = 0u; i < n; i++) {
         if (params[i].type_ref != NULL && !type_is_fn(params[i].type_ref)) { continue; }
-        if (!flagscan_push(scan, params[i].name)) { scan->count = base; return true; }
+        if (!cg_local_push(b, params[i].name)) {
+            b->flags[b->cur_node] |= (CG_SYNC | CG_SCOPE);
+            b->local_count = base;
+            return;
+        }
     }
-    bool found = block_has_flag(scan, body, count, scope_only);
-    scan->count = base;
-    return found;
+    cg_visit_block(b, body, count);
+    b->local_count = base;
 }
 
-static bool expr_has_flag(FlagScan *scan, const Expr *e, bool scope_only) {
-    if (e == NULL) { return false; }
-    if (scope_only && scope_reference(scan, e)) { return true; }
-    if (e->kind == EX_FIELD) { return expr_has_flag(scan, e->u.field.base, scope_only); }
-    if (e->kind == EX_INDEX) {
-        return expr_has_flag(scan, e->u.index_expr.base, scope_only) ||
-               expr_has_flag(scan, e->u.index_expr.index, scope_only);
+static void cg_visit_call(CgBuild *b, const Expr *e) {
+    const char *c = e->u.call.callee;
+    if (e->u.call.is_closure_call ||
+        (e->u.call.callee_mod[0] == '\0' && cg_is_local(b, c))) {
+        b->flags[b->cur_node] |= CG_SYNC;
     }
-    if (e->kind == EX_SUBSLICE) {
-        return expr_has_flag(scan, e->u.subslice.base, scope_only) ||
-               expr_has_flag(scan, e->u.subslice.start, scope_only) ||
-               expr_has_flag(scan, e->u.subslice.end, scope_only);
-    }
-    if (e->kind == EX_UNARY) { return expr_has_flag(scan, e->u.unary.operand, scope_only); }
-    if (e->kind == EX_BINARY) {
-        return expr_has_flag(scan, e->u.binary.lhs, scope_only) ||
-               expr_has_flag(scan, e->u.binary.rhs, scope_only);
-    }
-    if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
-        return expr_has_flag(scan, e->u.wrap.inner, scope_only);
-    }
-    if (e->kind == EX_STRUCT_LIT) {
-        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
-            if (expr_has_flag(scan, e->u.slit.inits[i].value, scope_only)) { return true; }
-        }
-        return false;
-    }
-    if (e->kind == EX_ENUM_LIT) {
-        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
-            if (expr_has_flag(scan, e->u.elit.args[i], scope_only)) { return true; }
-        }
-        return false;
-    }
-    if (e->kind == EX_WHEN) {
-        if (!scope_only) { return true; }
-        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
-            if (block_has_flag(scan, e->u.when_ex.arms[a].body,
-                               e->u.when_ex.arms[a].body_count, true)) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if (e->kind == EX_ISOLATE) {
-        return block_has_flag(scan, e->u.isolate_ex.body, e->u.isolate_ex.body_count, scope_only);
-    }
-    if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
-        return params_have_flag(scan, e->u.closure->params, e->u.closure->param_count,
-                                e->u.closure->body, e->u.closure->body_count, scope_only);
-    }
-    if (e->kind != EX_CALL) { return false; }
-    if (!scope_only && (e->u.call.is_closure_call ||
-        (e->u.call.callee_mod[0] == '\0' && scan_local(scan, e->u.call.callee)))) { return true; }
-    if (!scope_only && e->u.call.callee_mod[0] == '\0' &&
-        strcmp(e->u.call.callee, "map_err") == 0 && e->u.call.arg_count == 2u) {
+    if (e->u.call.callee_mod[0] == '\0' &&
+        strcmp(c, "map_err") == 0 && e->u.call.arg_count == 2u) {
         const Expr *fe = e->u.call.args[1].expr;
         if (fe->kind != EX_CLOSURE) {
-            const FnDef *ref = flag_reference(scan, fe);
-            if (ref == NULL || ref->uses_cown_sync) { return true; }
+            const FnDef *ref = cg_flag_ref(b, fe);
+            if (ref == NULL) {
+                b->flags[b->cur_node] |= CG_SYNC;
+            } else {
+                cg_add_edge(b, cg_fn_node(b->prog, ref), b->cur_node, CG_SYNC);
+            }
         }
     }
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
-        if (expr_has_flag(scan, e->u.call.args[i].expr, scope_only)) { return true; }
+        cg_visit_expr(b, e->u.call.args[i].expr);
     }
-    return call_expr_has_flag(scan->prog, e, scope_only);
+    const FnDef *callee = find_fn_def(b->prog, e->u.call.callee_mod, c);
+    if (callee != NULL) {
+        cg_add_edge(b, cg_fn_node(b->prog, callee), b->cur_node, CG_SYNC | CG_SCOPE);
+        return;
+    }
+    if (e->u.call.callee_mod[0] != '\0') {
+        if (find_trait_def(b->prog, e->u.call.callee_mod) != NULL) {
+            for (uint32_t i = 0u; i < b->prog->impl_count; i++) {
+                if (strcmp(b->prog->impls[i].trait_name, e->u.call.callee_mod) != 0) { continue; }
+                for (uint32_t m = 0u; m < b->prog->impls[i].method_count; m++) {
+                    if (strcmp(b->prog->impls[i].methods[m].name, c) == 0) {
+                        cg_add_edge(b, b->impl_base[i] + m, b->cur_node, CG_SYNC | CG_SCOPE);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (is_sync_builtin_name(c)) { b->flags[b->cur_node] |= CG_SYNC; }
+    if (is_map_set_keyed_op(c) && e->u.call.arg_count >= 1u &&
+        e->u.call.args[0].expr->resolved_type != NULL &&
+        e->u.call.args[0].expr->resolved_type->arg0 != NULL) {
+        const TypeRef *kt = e->u.call.args[0].expr->resolved_type->arg0;
+        const FnDef *ef = find_lowered_impl_fn(b->prog, "Eq", kt, "eq");
+        const FnDef *hf = find_lowered_impl_fn(b->prog, "Hash", kt, "hash");
+        if (ef != NULL) {
+            cg_add_edge(b, cg_fn_node(b->prog, ef), b->cur_node, CG_SYNC | CG_SCOPE);
+        }
+        if (hf != NULL) {
+            cg_add_edge(b, cg_fn_node(b->prog, hf), b->cur_node, CG_SYNC | CG_SCOPE);
+        }
+    }
 }
 
-static bool stmt_has_flag_extra(FlagScan *scan, const Stmt *st, bool scope_only) {
+static void cg_visit_expr(CgBuild *b, const Expr *e) {
+    if (e == NULL) { return; }
+    const FnDef *sref = cg_flag_ref(b, e);
+    if (sref != NULL) {
+        cg_add_edge(b, cg_fn_node(b->prog, sref), b->cur_node, CG_SCOPE);
+    }
+    if (e->kind == EX_FIELD) { cg_visit_expr(b, e->u.field.base); return; }
+    if (e->kind == EX_INDEX) {
+        cg_visit_expr(b, e->u.index_expr.base);
+        cg_visit_expr(b, e->u.index_expr.index);
+        return;
+    }
+    if (e->kind == EX_SUBSLICE) {
+        cg_visit_expr(b, e->u.subslice.base);
+        cg_visit_expr(b, e->u.subslice.start);
+        cg_visit_expr(b, e->u.subslice.end);
+        return;
+    }
+    if (e->kind == EX_UNARY) { cg_visit_expr(b, e->u.unary.operand); return; }
+    if (e->kind == EX_BINARY) {
+        cg_visit_expr(b, e->u.binary.lhs);
+        cg_visit_expr(b, e->u.binary.rhs);
+        return;
+    }
+    if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
+        cg_visit_expr(b, e->u.wrap.inner);
+        return;
+    }
+    if (e->kind == EX_STRUCT_LIT) {
+        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
+            cg_visit_expr(b, e->u.slit.inits[i].value);
+        }
+        return;
+    }
+    if (e->kind == EX_ENUM_LIT) {
+        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
+            cg_visit_expr(b, e->u.elit.args[i]);
+        }
+        return;
+    }
+    if (e->kind == EX_WHEN) {
+        b->flags[b->cur_node] |= CG_SYNC;
+        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+            cg_visit_block(b, e->u.when_ex.arms[a].body, e->u.when_ex.arms[a].body_count);
+        }
+        return;
+    }
+    if (e->kind == EX_ISOLATE) {
+        cg_visit_block(b, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+        return;
+    }
+    if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
+        cg_visit_params(b, e->u.closure->params, e->u.closure->param_count,
+                        e->u.closure->body, e->u.closure->body_count);
+        return;
+    }
+    if (e->kind == EX_CALL) { cg_visit_call(b, e); }
+}
+
+static void cg_visit_stmt_extra(CgBuild *b, const Stmt *st) {
     if (st->kind == ST_WITH_COWN) {
-        return expr_has_flag(scan, st->u.with_cown_st.init, scope_only) ||
-               (st->u.with_cown_st.has_close &&
-                closer_has_flag(scan->prog, st->u.with_cown_st.close_mod,
-                                st->u.with_cown_st.close_fn, scope_only)) ||
-               block_has_flag(scan, st->u.with_cown_st.body,
-                              st->u.with_cown_st.body_count, scope_only);
+        cg_visit_expr(b, st->u.with_cown_st.init);
+        if (st->u.with_cown_st.has_close) {
+            cg_add_closer(b, st->u.with_cown_st.close_mod, st->u.with_cown_st.close_fn);
+        }
+        cg_visit_block(b, st->u.with_cown_st.body, st->u.with_cown_st.body_count);
+        return;
     }
     if (st->kind == ST_WITH) {
-        return expr_has_flag(scan, st->u.with_st.init, scope_only) ||
-               closer_has_flag(scan->prog, st->u.with_st.close_mod,
-                               st->u.with_st.close_fn, scope_only) ||
-               block_has_flag(scan, st->u.with_st.body, st->u.with_st.body_count, scope_only);
+        cg_visit_expr(b, st->u.with_st.init);
+        cg_add_closer(b, st->u.with_st.close_mod, st->u.with_st.close_fn);
+        cg_visit_block(b, st->u.with_st.body, st->u.with_st.body_count);
+        return;
     }
     if (st->kind == ST_MATCH) {
-        if (expr_has_flag(scan, st->u.match_st.scrutinee, scope_only)) { return true; }
+        cg_visit_expr(b, st->u.match_st.scrutinee);
         for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
-            if (block_has_flag(scan, st->u.match_st.arms[a].body,
-                               st->u.match_st.arms[a].body_count, scope_only)) {
-                return true;
-            }
+            cg_visit_block(b, st->u.match_st.arms[a].body, st->u.match_st.arms[a].body_count);
         }
-        return false;
+        return;
     }
     if (st->kind == ST_DEFER) {
-        return closer_has_flag(scan->prog, st->u.defer_st.close_mod,
-                               st->u.defer_st.close_fn, scope_only);
+        cg_add_closer(b, st->u.defer_st.close_mod, st->u.defer_st.close_fn);
+        return;
     }
     if (st->kind == ST_HANDLE) {
-        return block_has_flag(scan, st->u.handle_st.body, st->u.handle_st.body_count, scope_only);
+        cg_visit_block(b, st->u.handle_st.body, st->u.handle_st.body_count);
     }
-    return false;
 }
 
-static bool stmt_has_flag(FlagScan *scan, const Stmt *st, bool scope_only) {
-    if (st->kind == ST_SCOPE || st->kind == ST_SPAWN) { return true; }
+static void cg_visit_stmt(CgBuild *b, const Stmt *st) {
+    if (st->kind == ST_SCOPE || st->kind == ST_SPAWN) {
+        b->flags[b->cur_node] |= (CG_SYNC | CG_SCOPE);
+        return;
+    }
     if (st->kind == ST_WHEN) {
-        if (!scope_only) { return true; }
+        b->flags[b->cur_node] |= CG_SYNC;
         for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
-            if (block_has_flag(scan, st->u.when_st.arms[a].body,
-                               st->u.when_st.arms[a].body_count, true)) {
-                return true;
-            }
+            cg_visit_block(b, st->u.when_st.arms[a].body, st->u.when_st.arms[a].body_count);
         }
-        return false;
+        return;
     }
-    if (st->kind == ST_LET) { return expr_has_flag(scan, st->u.let_st.init, scope_only); }
-    if (st->kind == ST_UNPACK) { return expr_has_flag(scan, st->u.unpack_st.init, scope_only); }
+    if (st->kind == ST_LET) { cg_visit_expr(b, st->u.let_st.init); return; }
+    if (st->kind == ST_UNPACK) { cg_visit_expr(b, st->u.unpack_st.init); return; }
     if (st->kind == ST_ASSIGN) {
-        return expr_has_flag(scan, st->u.assign_st.lhs, scope_only) ||
-               expr_has_flag(scan, st->u.assign_st.value, scope_only);
+        cg_visit_expr(b, st->u.assign_st.lhs);
+        cg_visit_expr(b, st->u.assign_st.value);
+        return;
     }
-    if (st->kind == ST_DISCARD) { return expr_has_flag(scan, st->u.discard_st.value, scope_only); }
-    if (st->kind == ST_RETURN) { return expr_has_flag(scan, st->u.ret_st.value, scope_only); }
-    if (st->kind == ST_YIELD) { return expr_has_flag(scan, st->u.yield_st.value, scope_only); }
-    if (st->kind == ST_CALL) { return expr_has_flag(scan, st->u.call_st.call_expr, scope_only); }
+    if (st->kind == ST_DISCARD) { cg_visit_expr(b, st->u.discard_st.value); return; }
+    if (st->kind == ST_RETURN) { cg_visit_expr(b, st->u.ret_st.value); return; }
+    if (st->kind == ST_YIELD) { cg_visit_expr(b, st->u.yield_st.value); return; }
+    if (st->kind == ST_CALL) { cg_visit_expr(b, st->u.call_st.call_expr); return; }
     if (st->kind == ST_IF) {
-        return expr_has_flag(scan, st->u.if_st.cond, scope_only) ||
-               block_has_flag(scan, st->u.if_st.then_stmts, st->u.if_st.then_count, scope_only) ||
-               block_has_flag(scan, st->u.if_st.else_stmts, st->u.if_st.else_count, scope_only);
+        cg_visit_expr(b, st->u.if_st.cond);
+        cg_visit_block(b, st->u.if_st.then_stmts, st->u.if_st.then_count);
+        cg_visit_block(b, st->u.if_st.else_stmts, st->u.if_st.else_count);
+        return;
     }
     if (st->kind == ST_WHILE) {
-        return expr_has_flag(scan, st->u.while_st.cond, scope_only) ||
-               block_has_flag(scan, st->u.while_st.body, st->u.while_st.body_count, scope_only);
+        cg_visit_expr(b, st->u.while_st.cond);
+        cg_visit_block(b, st->u.while_st.body, st->u.while_st.body_count);
+        return;
     }
     if (st->kind == ST_FOR_RANGE) {
-        return expr_has_flag(scan, st->u.for_range_st.start, scope_only) ||
-               expr_has_flag(scan, st->u.for_range_st.end, scope_only) ||
-               block_has_flag(scan, st->u.for_range_st.body,
-                              st->u.for_range_st.body_count, scope_only);
+        cg_visit_expr(b, st->u.for_range_st.start);
+        cg_visit_expr(b, st->u.for_range_st.end);
+        cg_visit_block(b, st->u.for_range_st.body, st->u.for_range_st.body_count);
+        return;
     }
     if (st->kind == ST_FOR_EACH) {
-        return expr_has_flag(scan, st->u.for_each_st.iter, scope_only) ||
-               block_has_flag(scan, st->u.for_each_st.body,
-                              st->u.for_each_st.body_count, scope_only);
+        cg_visit_expr(b, st->u.for_each_st.iter);
+        cg_visit_block(b, st->u.for_each_st.body, st->u.for_each_st.body_count);
+        return;
     }
-    return stmt_has_flag_extra(scan, st, scope_only);
+    cg_visit_stmt_extra(b, st);
 }
 
-static bool block_has_flag(FlagScan *scan, Stmt *const *stmts, uint32_t count,
-                           bool scope_only) {
-    uint32_t base = scan->count;
-    bool found = false;
-    for (uint32_t i = 0u; !found && i < count; i++) {
+static void cg_visit_block(CgBuild *b, Stmt *const *stmts, uint32_t count) {
+    uint32_t base = b->local_count;
+    for (uint32_t i = 0u; i < count; i++) {
         const Stmt *st = stmts[i];
-        found = stmt_has_flag(scan, st, scope_only);
-        if (st->kind == ST_LET && maybe_fn_init(scan, st->u.let_st.init)) {
-            if (!flagscan_push(scan, st->u.let_st.name)) { found = true; break; }
-        }
-    }
-    scan->count = base;
-    return found;
-}
-
-static bool derived_field_has_flag(const Program *prog, const char *tr, const TypeRef *ty,
-                                   bool scope_only) {
-    if (is_storage_width_type(ty)) { return false; }
-    const char *m = strcmp(tr, "Eq") == 0 ? "eq" : (strcmp(tr, "Hash") == 0 ? "hash" : "cmp");
-    const FnDef *fn = find_lowered_impl_fn(prog, tr, ty, m);
-    return fn != NULL && (scope_only ? fn->uses_scope : fn->uses_cown_sync);
-}
-
-static bool fn_body_has_flag(RainArena *sc, const Program *prog, const FnDef *fn,
-                             bool scope_only) {
-    if (!fn->is_derived) {
-        size_t mark = sc->offset_bytes;
-        FlagScan scan = {.arena = sc, .prog = prog};
-        bool res = params_have_flag(&scan, fn->params, fn->param_count, fn->body, fn->body_count,
-                                    scope_only);
-        sc->offset_bytes = mark;
-        return res;
-    }
-    const char *tr = fn->derived_trait;
-    const StructDef *sd = find_struct_def(prog, fn->derived_target);
-    if (sd != NULL) {
-        for (uint32_t f = 0u; f < sd->field_count; f++) {
-            if (derived_field_has_flag(prog, tr, sd->fields[f].type_ref, scope_only)) {
-                return true;
+        cg_visit_stmt(b, st);
+        if (st->kind == ST_LET && cg_maybe_fn_init(b, st->u.let_st.init)) {
+            if (!cg_local_push(b, st->u.let_st.name)) {
+                b->flags[b->cur_node] |= (CG_SYNC | CG_SCOPE);
+                break;
             }
         }
     }
-    const EnumDef *ed = find_enum_def(prog, fn->derived_target);
+    b->local_count = base;
+}
+
+static void cg_add_derived_field(CgBuild *b, const char *tr, const TypeRef *ty) {
+    if (is_storage_width_type(ty)) { return; }
+    const char *m = strcmp(tr, "Eq") == 0 ? "eq" : (strcmp(tr, "Hash") == 0 ? "hash" : "cmp");
+    const FnDef *fn = find_lowered_impl_fn(b->prog, tr, ty, m);
+    if (fn != NULL) {
+        cg_add_edge(b, cg_fn_node(b->prog, fn), b->cur_node, CG_SYNC | CG_SCOPE);
+    }
+}
+
+static void cg_visit_derived(CgBuild *b, const FnDef *fn) {
+    const char *tr = fn->derived_trait;
+    const StructDef *sd = find_struct_def(b->prog, fn->derived_target);
+    if (sd != NULL) {
+        for (uint32_t f = 0u; f < sd->field_count; f++) {
+            cg_add_derived_field(b, tr, sd->fields[f].type_ref);
+        }
+    }
+    const EnumDef *ed = find_enum_def(b->prog, fn->derived_target);
     if (ed != NULL) {
         for (uint32_t v = 0u; v < ed->variant_count; v++) {
             const VariantDef *vd = &ed->variants[v];
             for (uint32_t f = 0u; f < vd->field_count; f++) {
-                if (derived_field_has_flag(prog, tr, vd->fields[f], scope_only)) { return true; }
+                cg_add_derived_field(b, tr, vd->fields[f]);
             }
         }
     }
-    return false;
 }
 
-static bool update_sync_fn(RainArena *sc, const Program *prog, FnDef *fn) {
-    if (fn->is_extern) { return false; }
-    bool changed = false;
-    if (!fn->uses_cown_sync && fn_body_has_flag(sc, prog, fn, false)) {
-        fn->uses_cown_sync = true;
-        changed = true;
+static void cg_propagate(CgBuild *b, FnDef **nodes) {
+    uint32_t qcap = b->total * 2u + 1u;
+    uint32_t *q = (uint32_t *)arena_alloc(b->arena, sizeof(uint32_t) * (size_t)qcap);
+    uint32_t qh = 0u;
+    uint32_t qt = 0u;
+    for (uint32_t v = 0u; v < b->total; v++) {
+        if (b->flags[v] != 0u) { q[qt++] = v; }
     }
-    if (!fn->uses_scope && fn_body_has_flag(sc, prog, fn, true)) {
-        fn->uses_scope = true;
-        changed = true;
+    while (qh < qt) {
+        uint32_t v = q[qh++];
+        uint8_t fv = b->flags[v];
+        for (uint32_t eid = b->head[v]; eid != 0u; eid = b->edges[eid].next) {
+            uint32_t to = b->edges[eid].to;
+            uint8_t add = (uint8_t)(fv & b->edges[eid].mask);
+            if ((b->flags[to] & add) != add) {
+                b->flags[to] |= add;
+                assert(qt < qcap);
+                q[qt++] = to;
+            }
+        }
     }
-    return changed;
+    for (uint32_t v = 0u; v < b->total; v++) {
+        nodes[v]->uses_cown_sync = ((b->flags[v] & CG_SYNC) != 0u);
+        nodes[v]->uses_scope = ((b->flags[v] & CG_SCOPE) != 0u);
+    }
+}
+
+static uint32_t cg_init_nodes(RainArena *sc, Program *prog, FnDef ***out_nodes,
+                              uint32_t **out_impl_base, uint8_t **out_flags) {
+    uint32_t total = prog->fn_count;
+    uint32_t *ibase = NULL;
+    if (prog->impl_count > 0u) {
+        ibase = (uint32_t *)arena_alloc(sc, sizeof(uint32_t) * (size_t)prog->impl_count);
+        for (uint32_t i = 0u; i < prog->impl_count; i++) {
+            ibase[i] = total;
+            total += prog->impls[i].method_count;
+        }
+    }
+    *out_impl_base = ibase;
+    if (total == 0u) { return 0u; }
+    FnDef **nodes = (FnDef **)arena_alloc(sc, sizeof(FnDef *) * (size_t)total);
+    uint8_t *flags = (uint8_t *)arena_alloc(sc, sizeof(uint8_t) * (size_t)total);
+    uint32_t blocking = EFF_NET | EFF_FILES | EFF_FFI | EFF_PROCESS;
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        nodes[i] = &prog->fns[i];
+    }
+    for (uint32_t i = 0u; i < prog->impl_count; i++) {
+        for (uint32_t m = 0u; m < prog->impls[i].method_count; m++) {
+            nodes[ibase[i] + m] = &prog->impls[i].methods[m];
+        }
+    }
+    for (uint32_t u = 0u; u < total; u++) {
+        bool has_blk = ((nodes[u]->effects & blocking) != 0u);
+        if (nodes[u]->is_extern) {
+            flags[u] = (uint8_t)((nodes[u]->uses_cown_sync || has_blk ? CG_SYNC : 0u) |
+                                 (nodes[u]->uses_scope ? CG_SCOPE : 0u));
+        } else {
+            flags[u] = has_blk ? CG_SYNC : 0u;
+        }
+    }
+    *out_nodes = nodes;
+    *out_flags = flags;
+    return total;
 }
 
 void compute_sync_callgraph(RainArena *arena, Program *prog) {
     assert(arena != NULL);
     assert(prog != NULL);
-    RainArena sc = arena_carve_top(arena, 2u * 1024u * 1024u);
-    uint32_t blocking = EFF_NET | EFF_FILES | EFF_FFI | EFF_PROCESS;
-    for (uint32_t i = 0u; i < prog->fn_count; i++) {
-        bool has_blk = ((prog->fns[i].effects & blocking) != 0u);
-        if (prog->fns[i].is_extern) {
-            prog->fns[i].uses_cown_sync = prog->fns[i].uses_cown_sync || has_blk;
-        } else {
-            prog->fns[i].uses_cown_sync = has_blk;
-            prog->fns[i].uses_scope = false;
-        }
-    }
-    for (uint32_t i = 0u; i < prog->impl_count; i++) {
-        for (uint32_t m = 0u; m < prog->impls[i].method_count; m++) {
-            FnDef *fn = &prog->impls[i].methods[m];
-            bool has_blk = ((fn->effects & blocking) != 0u);
-            if (fn->is_extern) {
-                fn->uses_cown_sync = fn->uses_cown_sync || has_blk;
+    RainArena sc = arena_carve_top(arena, 8u * 1024u * 1024u);
+    FnDef **nodes = NULL;
+    uint32_t *ibase = NULL;
+    uint8_t *flags = NULL;
+    uint32_t total = cg_init_nodes(&sc, prog, &nodes, &ibase, &flags);
+    if (total > 0u) {
+        CgBuild b;
+        memset(&b, 0, sizeof(b));
+        b.arena = &sc;
+        b.prog = prog;
+        b.impl_base = ibase;
+        b.total = total;
+        b.flags = flags;
+        b.head = (uint32_t *)arena_alloc(&sc, sizeof(uint32_t) * (size_t)total);
+        b.edge_cap = total * 4u + 16u;
+        if (b.edge_cap > RAIN_TOKEN_HARD_MAX) { b.edge_cap = RAIN_TOKEN_HARD_MAX; }
+        b.edges = (CgEdge *)arena_alloc(&sc, sizeof(CgEdge) * (size_t)b.edge_cap);
+        b.edge_count = 1u;
+        for (uint32_t u = 0u; u < total; u++) {
+            if (nodes[u]->is_extern) { continue; }
+            b.cur_node = u;
+            b.local_count = 0u;
+            if (nodes[u]->is_derived) {
+                cg_visit_derived(&b, nodes[u]);
             } else {
-                fn->uses_cown_sync = has_blk;
-                fn->uses_scope = false;
+                cg_visit_params(&b, nodes[u]->params, nodes[u]->param_count,
+                                nodes[u]->body, nodes[u]->body_count);
             }
         }
-    }
-    uint32_t max_it = prog->fn_count + prog->impl_count * 4u + 1u;
-    for (uint32_t iter = 0u; iter <= max_it; iter++) {
-        bool changed = false;
-        for (uint32_t i = 0u; i < prog->fn_count; i++) {
-            if (update_sync_fn(&sc, prog, &prog->fns[i])) { changed = true; }
-        }
-        for (uint32_t i = 0u; i < prog->impl_count; i++) {
-            for (uint32_t m = 0u; m < prog->impls[i].method_count; m++) {
-                if (update_sync_fn(&sc, prog, &prog->impls[i].methods[m])) { changed = true; }
-            }
-        }
-        if (!changed) { break; }
+        cg_propagate(&b, nodes);
     }
     arena_release_top(arena, &sc);
     for (uint32_t i = 0u; i < prog->impl_count; i++) {
@@ -3972,4 +4062,5 @@ void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagL
     prog->enum_count = real.enums;
     prog->fn_count = real.fns;
     prog->impl_count = real.impls;
+    prog_rebuild_indexes(arena, prog);
 }

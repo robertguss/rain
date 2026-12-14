@@ -725,6 +725,12 @@ typedef struct {
 } TestDef;
 
 typedef struct {
+    uint32_t *slots;
+    uint32_t cap;
+    uint32_t count;
+} SymIndex;
+
+typedef struct {
     char module_name[RAIN_IDENT_LEN_MAX];
     char (*imports)[RAIN_IDENT_LEN_MAX];
     const char **import_sources;
@@ -734,12 +740,15 @@ typedef struct {
     StructDef *structs;
     uint32_t struct_count;
     uint32_t struct_cap;
+    SymIndex struct_idx;
     EnumDef *enums;
     uint32_t enum_count;
     uint32_t enum_cap;
+    SymIndex enum_idx;
     ConstDef *consts;
     uint32_t const_count;
     uint32_t const_cap;
+    SymIndex const_idx;
     TraitDef *traits;
     uint32_t trait_count;
     uint32_t trait_cap;
@@ -749,6 +758,7 @@ typedef struct {
     FnDef *fns;
     uint32_t fn_count;
     uint32_t fn_cap;
+    SymIndex fn_idx;
     TestDef *tests;
     uint32_t test_count;
     uint32_t test_cap;
@@ -791,6 +801,8 @@ bool prog_push_trait(RainArena *arena, Program *prog, TraitDef td);
 bool prog_push_impl(RainArena *arena, Program *prog, ImplDef imp);
 bool prog_push_fn(RainArena *arena, Program *prog, FnDef fn);
 bool prog_push_test(RainArena *arena, Program *prog, TestDef td);
+uint32_t sym_hash_str(const char *s);
+void prog_rebuild_indexes(RainArena *arena, Program *prog);
 
 void diag_init(DiagList *dl, RainArena *arena);
 void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
@@ -866,6 +878,7 @@ const StructDef *find_struct_def(const Program *prog, const char *name);
 const EnumDef *find_enum_def(const Program *prog, const char *name);
 const ConstDef *find_const_def(const Program *prog, const char *name);
 const FnDef *find_fn_def(const Program *prog, const char *mod_name, const char *name);
+const FnDef *find_fn_by_name(const Program *prog, const char *name);
 bool program_has_import(const Program *prog, const char *mod_name);
 uint32_t effect_bit_by_name(const char *name);
 typedef struct { uint32_t bit; const char *name; } RainEffect;

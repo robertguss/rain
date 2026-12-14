@@ -230,7 +230,13 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
     }
     bool inspect = strcmp(cli->cmd, "inspect") == 0;
     Program surface = {0};
-    if (inspect && prog != NULL) { surface = *prog; }
+    if (inspect && prog != NULL) {
+        surface = *prog;
+        surface.struct_idx = (SymIndex){NULL, 0u, 0u};
+        surface.enum_idx = (SymIndex){NULL, 0u, 0u};
+        surface.const_idx = (SymIndex){NULL, 0u, 0u};
+        surface.fn_idx = (SymIndex){NULL, 0u, 0u};
+    }
     if (dl->count == 0u && prog != NULL) {
         check_program(arena, prog, cli->emit_certs_path, dl);
     }

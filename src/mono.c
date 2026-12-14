@@ -1817,6 +1817,7 @@ static void partition_generics(MonoCtx *ctx) {
         }
     }
     p->fn_count = fout;
+    prog_rebuild_indexes(ctx->arena, p);
 }
 
 static void mono_pass_types(MonoCtx *ctx) {

@@ -1188,7 +1188,7 @@ static void emit_list_ops_for(FILE *o, const Program *prog, const char *tn,
     fprintf(o, "        return (RainRes_List_%s_Int){ .is_ok = false, .err = 1 };\n", tn);
     fprintf(o, "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"list_new\"))\n");
     fprintf(o, "        return (RainRes_List_%s_Int){ .is_ok = false, .err = 2 };\n", tn);
-    fprintf(o, "    %s *p = (%s *)calloc((size_t)cap, sizeof(%s));\n", ct, ct, ct);
+    fprintf(o, "    %s *p = (%s *)malloc((size_t)cap * sizeof(%s));\n", ct, ct, ct);
     fprintf(o, "    if (!p) return (RainRes_List_%s_Int){ .is_ok = false, .err = 2 };\n", tn);
     fprintf(o, "    rain_alloc_inc();\n");
     fprintf(o, "    return (RainRes_List_%s_Int){ .is_ok = true,\n", tn);
@@ -1210,22 +1210,22 @@ static void emit_list_ops_for(FILE *o, const Program *prog, const char *tn,
                 tn);
     }
     fprintf(o, "    xs->len = 0u; return 0;\n}\n");
+    fprintf(o, "static __attribute__((unused, noinline)) bool rain_list_grow_%s(Rain_List_%s *xs)"
+               " {\n", tn, tn);
+    fprintf(o, "    uint64_t nc = xs->cap == 0u ? 8ull : (uint64_t)xs->cap * 2ull;\n");
+    fprintf(o, "    if (nc > 1048576ull) nc = 1048576ull;\n");
+    fprintf(o, "    if (xs->len >= nc || rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"list_grow\"))\n");
+    fprintf(o, "        return false;\n");
+    fprintf(o, "    bool was_null = (xs->items == NULL);\n");
+    fprintf(o, "    %s *np = (%s *)realloc(xs->items, (size_t)nc * sizeof(%s));\n", ct, ct, ct);
+    fprintf(o, "    if (!np) return false;\n");
+    fprintf(o, "    if (was_null) rain_alloc_inc();\n");
+    fprintf(o, "    xs->items = np; xs->cap = (uint32_t)nc; return true;\n}\n");
     fprintf(o, "static inline RainRes_Int_Int rain_list_push_%s(Rain_List_%s *xs, %s v) {\n",
             tn, tn, ct);
-    fprintf(o, "    if (xs->len >= xs->cap) {\n");
-    fprintf(o, "        uint64_t nc = xs->cap == 0u ? 8ull : (uint64_t)xs->cap * 2ull;\n");
-    fprintf(o, "        if (nc > 1048576ull) nc = 1048576ull;\n");
-    fprintf(o, "        if (xs->len >= nc || "
-               "rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"list_grow\")) {\n");
-    if (drop) { fprintf(o, "            rain_drop_%s(&v);\n", tn); }
-    fprintf(o, "            return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n        }\n");
-    fprintf(o, "        bool was_null = (xs->items == NULL);\n");
-    fprintf(o, "        %s *np = (%s *)realloc(xs->items, (size_t)nc * sizeof(%s));\n", ct, ct, ct);
-    fprintf(o, "        if (!np) {\n");
-    if (drop) { fprintf(o, "            rain_drop_%s(&v);\n", tn); }
-    fprintf(o, "            return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n        }\n");
-    fprintf(o, "        if (was_null) rain_alloc_inc();\n");
-    fprintf(o, "        xs->items = np; xs->cap = (uint32_t)nc;\n    }\n");
+    fprintf(o, "    if (xs->len >= xs->cap && !rain_list_grow_%s(xs)) {\n", tn);
+    if (drop) { fprintf(o, "        rain_drop_%s(&v);\n", tn); }
+    fprintf(o, "        return (RainRes_Int_Int){ .is_ok = false, .err = 2 };\n    }\n");
     fprintf(o, "    uint32_t idx = xs->len++; xs->items[idx] = v;\n");
     fprintf(o, "    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)idx };\n}\n");
     emit_list_access_ops(o, tn, ct, drop);
