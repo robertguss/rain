@@ -31,7 +31,7 @@ fn main() -> Int {
     handle Net with Blocking {
         r_block = unwrap_or(echo_request(read msg), -1)
     }
-    handle Net with IoUring {
+    handle Net with Evented {
         r_iouring = unwrap_or(echo_request(read msg), -1)
     }
     handle Net with MockNet {
@@ -42,7 +42,7 @@ fn main() -> Int {
     print_int(r_mock)
     var p1 = 0
     var p2 = 0
-    handle Net with IoUring {
+    handle Net with Evented {
         scope {
             spawn [msg, var p1] {
                 p1 = unwrap_or(echo_request(read msg), -1)
@@ -64,7 +64,7 @@ test "lexical Net handlers run same function under all three backends" {
     handle Net with Blocking {
         b = try echo_request(read msg)
     }
-    handle Net with IoUring {
+    handle Net with Evented {
         k = try echo_request(read msg)
     }
     handle Net with MockNet {

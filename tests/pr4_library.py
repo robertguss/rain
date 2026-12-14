@@ -151,7 +151,7 @@ def workloads(td):
     src.write_text(path.read_text().split('test "telemetry_node')[0] + r'''
 test "failed connection never enters accept" {
     handle Files with OsFiles {
-        handle Net with IoUring {
+        handle Net with Evented {
             let done_ok = SenderState { ready: true, succeeded: true, code: 0 }
             let done_err = SenderState { ready: true, succeeded: false, code: 77 }
             with cown udp_p = 0 {

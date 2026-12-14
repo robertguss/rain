@@ -13,7 +13,7 @@ module ConcurrentLog
 import std.Log
 
 fn main() -> Int {
-    handle Net with IoUring {
+    handle Net with Evented {
         handle Clock with MockClock {
             handle Stdio with OsStdio {
                 scope {

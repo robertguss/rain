@@ -160,7 +160,7 @@ fn run_sort_check() -> Result(Int, Int) {
 
 fn main() -> Int with Stdio {
     var net_bytes = 0
-    handle Net with IoUring {
+    handle Net with Evented {
         net_bytes = unwrap_or(run_tcp_4kb_roundtrip(), -1)
     }
     var file_bytes = 0

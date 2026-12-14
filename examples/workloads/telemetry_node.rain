@@ -564,7 +564,7 @@ fn run_workload() -> Result(ReplayResult, Int) with Net, Files {
 fn main() -> Int {
     var out = -1
     handle Files with OsFiles {
-        handle Net with IoUring {
+        handle Net with Evented {
             match run_workload() {
                 ok(v) => {
                     if v.expected == v.replayed {
@@ -585,7 +585,7 @@ fn main() -> Int {
 
 test "telemetry_node_vopr_end_to_end" {
     handle Files with OsFiles {
-        handle Net with IoUring {
+        handle Net with Evented {
             match run_workload() {
                 ok(v) => {
                     expect_eq(v.replayed, v.expected)

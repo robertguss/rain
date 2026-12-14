@@ -2606,7 +2606,7 @@ static bool check_stmt_break_continue(Checker *ck, const Stmt *st, const Env *en
 static bool valid_effect_handler(uint32_t bit, const char *h) {
     if (bit == EFF_NET) {
         return strcmp(h, "MockNet") == 0 || strcmp(h, "Loopback") == 0 ||
-               strcmp(h, "Blocking") == 0 || strcmp(h, "IoUring") == 0;
+               strcmp(h, "Blocking") == 0 || strcmp(h, "Evented") == 0;
     }
     if (bit == EFF_FILES) { return strcmp(h, "MockFiles") == 0 || strcmp(h, "OsFiles") == 0; }
     if (bit == EFF_CLOCK) { return strcmp(h, "MockClock") == 0 || strcmp(h, "OsClock") == 0; }
@@ -2629,7 +2629,7 @@ static bool is_real_os_handler(const char *h) {
            strcmp(h, "OsEnv") == 0 || strcmp(h, "OsStdio") == 0 ||
            strcmp(h, "OsEntropy") == 0 || strcmp(h, "OsProcess") == 0 ||
            strcmp(h, "OsSignal") == 0 || strcmp(h, "Blocking") == 0 ||
-           strcmp(h, "IoUring") == 0 || strcmp(h, "Loopback") == 0 ||
+           strcmp(h, "Evented") == 0 || strcmp(h, "Loopback") == 0 ||
            strcmp(h, "AuditedFfi") == 0;
 }
 
@@ -2644,7 +2644,7 @@ static bool check_stmt_handle(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     } else if (!valid_effect_handler(added, st->u.handle_st.handler)) {
         diag_add(ck->dl, "R501", st->line, st->col,
                  "unknown capability effect or invalid handler name in 'handle'",
-                 "use valid effect/handler pair (e.g. handle Net with Blocking/MockNet)");
+                 "use valid effect/handler pair (e.g. handle Net with Evented/Blocking/MockNet)");
     } else if (ck->prog->is_lib_module && is_real_os_handler(st->u.handle_st.handler)) {
         const char *code = (added == EFF_FFI) ? "R502" : "R501";
         char msg[180];

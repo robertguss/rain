@@ -47,7 +47,7 @@ test "mock signal scopes do not bleed" {
 }
 
 test "listener deadline keeps shutdown responsive" {
-    handle Net with IoUring {
+    handle Net with Evented {
         with listener = try tcp_listen(0) {
             match tcp_accept_for(read listener, 1) {
                 ok(stream) => {

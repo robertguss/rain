@@ -244,7 +244,7 @@ fn run_native() -> Result(Int, Int) with Net, Ffi, Process, Env, Signal, Files {
 }
 
 fn app() -> Result(Int, Int) {
-    handle Net with IoUring {
+    handle Net with Evented {
         handle Ffi with AuditedFfi {
             handle Env with OsEnv {
                 handle Process with OsProcess {

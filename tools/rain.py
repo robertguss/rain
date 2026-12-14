@@ -246,7 +246,9 @@ def build_runtime_archive_to(
     cc_is_san = sanitize or tsan or ("san" in pathlib.Path(cc).name.lower())
     if not cc_is_san:
         flags += ["-ffunction-sections", "-fdata-sections"]
-    if not release:
+    if release:
+        flags.append("-DRAIN_RELEASE")
+    else:
         flags.append("-g")
     if sanitize:
         flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
@@ -708,7 +710,7 @@ def build_module_obj(
             sys.stdout.write(eres.stdout)
             raise SystemExit(eres.returncode)
         extra = (
-            (["-flto=thin"] if lto else [])
+            (["-DRAIN_RELEASE"] + (["-flto=thin"] if lto else []))
             if release
             else (
                 ["-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]

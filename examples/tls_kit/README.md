@@ -1,6 +1,6 @@
 # OpenSSL 3 TLS kit
 
-The kit exposes TLS 1.3 over Rain TCP streams through a SHA-256-pinned OpenSSL 3 shim. Rain owns each socket and moves ciphertext between the socket and a bounded OpenSSL BIO pair. The shim never opens sockets or certificate files. Use `Net` with `IoUring` to let TLS operations park in the worker reactor. The caller can set a TCP timeout before passing a stream to the kit.
+The kit exposes TLS 1.3 over Rain TCP streams through a SHA-256-pinned OpenSSL 3 shim. Rain owns each socket and moves ciphertext between the socket and a bounded OpenSSL BIO pair. The shim never opens sockets or certificate files. Use `Net` with `Evented` to let TLS operations park in the worker reactor. The caller can set a TCP timeout before passing a stream to the kit.
 
 ## Rain API
 

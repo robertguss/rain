@@ -89,7 +89,7 @@ fn worker(id: Int, gate: Cown(Gate)) -> Unit with Clock {
 }
 
 fn main() -> Int {
-    handle Net with IoUring {
+    handle Net with Evented {
         handle Clock with OsClock {
             with cown gate = (Gate { arrived: 0, released: false, finished: 0 }) {
                 scope {
@@ -242,7 +242,7 @@ fn serve() -> Result(Int, Int) with Net, Stdio {{
 }}
 
 fn main() -> Int {{
-    handle Net with IoUring {{
+    handle Net with Evented {{
         handle Stdio with OsStdio {{
             match serve() {{
                 ok(n) => {{
@@ -408,7 +408,7 @@ fn run_native() -> Result(Int, Int) with Net {
 fn main() -> Int {
     if sim_is_active() {
         sim_dns_register("svc.rain.local", "10.0.0.7")
-        handle Net with IoUring {
+        handle Net with Evented {
             match dns_resolve("svc.rain.local") {
                 ok(ips) => {
                     var good = false
@@ -433,7 +433,7 @@ fn main() -> Int {
         }
         return 0
     }
-    handle Net with IoUring {
+    handle Net with Evented {
         match run_native() {
             ok(total) => {
                 print_int(total)

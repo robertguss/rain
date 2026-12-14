@@ -48,7 +48,7 @@ test "Blocking Net in a fiber does not stall its worker" {
     handle Net with Blocking {
         with cown received = 0 {
             with cown ready = false {
-                handle Net with IoUring {
+                handle Net with Evented {
                     handle Clock with OsClock {
                         scope {
                             for index in 0 .. 8 {
@@ -233,7 +233,7 @@ fn main() -> Int {
         yield x
     }
     if unwrap_err_or(tr, 0) != 90 { return 1 }
-    handle Net with IoUring {
+    handle Net with Evented {
         handle Files with MockFiles {
             handle Clock with OsClock {
                 match tcp_listen(0) {
@@ -318,7 +318,7 @@ fn count() -> Int {
 }
 
 fn main() -> Int {
-    handle Net with IoUring {
+    handle Net with Evented {
         print_int(count())
     }
     return 0

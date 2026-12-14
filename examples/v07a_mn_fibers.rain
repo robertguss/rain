@@ -133,7 +133,7 @@ fn exercise() -> Result(Int, Int) with Net, Clock {
 }
 
 fn run() -> Result(Int, Int) {
-    handle Net with IoUring {
+    handle Net with Evented {
         handle Clock with OsClock {
             return exercise()
         }

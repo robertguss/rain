@@ -203,13 +203,39 @@ bool rain_file_exists(const Rain_Bytes *path) {
     return access(pbuf, F_OK) == 0;
 }
 
-_Atomic int64_t g_rain_fd_to[16384];
+static _Atomic(_Atomic int64_t *) g_rain_fd_to_pages[RAIN_FD_TO_PAGES];
 static inline int64_t rain_fd_timeout_get(int fd) {
-    if (fd < 0 || fd >= 16384) return 0LL;
-    return atomic_load(&g_rain_fd_to[fd]);
+    if (fd < 0 || (uint32_t)fd >= RAIN_FD_CAP_MAX) return 0LL;
+    uint32_t p = (uint32_t)fd / RAIN_FD_TO_PAGE;
+    _Atomic int64_t *page = atomic_load_explicit(&g_rain_fd_to_pages[p], memory_order_acquire);
+    if (!page) return 0LL;
+    return atomic_load_explicit(&page[(uint32_t)fd % RAIN_FD_TO_PAGE], memory_order_relaxed);
 }
 void rain_fd_timeout_set(int fd, int64_t ms) {
-    if (fd >= 0 && fd < 16384) atomic_store(&g_rain_fd_to[fd], ms);
+    if (fd < 0 || (uint32_t)fd >= RAIN_FD_CAP_MAX) return;
+    uint32_t p = (uint32_t)fd / RAIN_FD_TO_PAGE;
+    _Atomic int64_t *page = atomic_load_explicit(&g_rain_fd_to_pages[p], memory_order_acquire);
+    if (!page) {
+        if (ms == 0LL) return;
+        _Atomic int64_t *fresh = (_Atomic int64_t *)calloc(RAIN_FD_TO_PAGE, sizeof(*fresh));
+        if (!fresh) return;
+        _Atomic int64_t *expected = NULL;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_rain_fd_to_pages[p], &expected, fresh,
+                memory_order_release, memory_order_acquire)) {
+            page = fresh;
+        } else {
+            free(fresh);
+            page = expected;
+        }
+    }
+    atomic_store_explicit(&page[(uint32_t)fd % RAIN_FD_TO_PAGE], ms, memory_order_relaxed);
+}
+__attribute__((destructor)) static void rain_fd_to_dtor(void) {
+    for (uint32_t p = 0u; p < RAIN_FD_TO_PAGES; p++) {
+        _Atomic int64_t *page = atomic_exchange(&g_rain_fd_to_pages[p], NULL);
+        if (page) free(page);
+    }
 }
 void rain_fd_setup(int fd) {
     int dfl = fcntl(fd, F_GETFD, 0);
@@ -391,7 +417,7 @@ RainRes_TcpStream_Int rain_tcp_connect_local(int64_t port) {
 }
 RainRes_Unit_Int rain_tcp_set_timeout(const Rain_TcpStream *s, int64_t ms) {
     if (s->fd < 0 || ms < 0 || ms > 3600000LL ||
-        (rain_socket_evented() && s->fd >= 16384))
+        (rain_socket_evented() && (uint32_t)s->fd >= RAIN_FD_CAP_MAX))
         return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
 #ifdef RAIN_SIM_MODE
     return rain_sim_tcp_set_timeout(s, ms);
@@ -805,7 +831,7 @@ RainRes_Int_Int rain_udp_send_to(const Rain_UdpSocket *u, int64_t port, const Ra
 }
 RainRes_Unit_Int rain_udp_set_timeout(const Rain_UdpSocket *u, int64_t ms) {
     if (u->fd < 0 || ms < 0 || ms > 3600000LL ||
-        (rain_socket_evented() && u->fd >= 4096))
+        (rain_socket_evented() && (uint32_t)u->fd >= RAIN_FD_CAP_MAX))
         return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
 #ifdef RAIN_SIM_MODE
     return rain_sim_udp_set_timeout(u, ms);

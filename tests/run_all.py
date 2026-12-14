@@ -3651,7 +3651,7 @@ def check_v04c_io_std_parallel_vopr(cache_dir: pathlib.Path) -> None:
             'test "sim timeout and atomic rename" {\n'
             "    expect(sim_is_active())\n"
             "    var ec = 0\n"
-            "    handle Net with IoUring {\n"
+            "    handle Net with Evented {\n"
             "        ec = unwrap_or(check_timeout(), 0)\n"
             "    }\n"
             "    expect_eq(ec, 12)\n"
@@ -4726,7 +4726,7 @@ def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
             "    } close udp_close(take u)\n"
             "}\n"
             "test \"udp timeout\" {\n"
-            "    handle Net with IoUring {\n"
+            "    handle Net with Evented {\n"
             "        let code = try run_to()\n"
             "        expect_eq(code, 12)\n"
             "    }\n"
@@ -5310,7 +5310,7 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
             "module EvNet\n"
             "fn main() -> Int {\n"
             "    var ok_cnt = 0\n"
-            "    handle Net with IoUring {\n"
+            "    handle Net with Evented {\n"
             "        match udp_bind_addr(\"127.0.0.1\", 0) {\n"
             "            ok(u0) => {\n"
             "                with var u = u0 {\n"
@@ -5348,7 +5348,7 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
         )
         ev_r = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(ev_prog)], env=env)
         if ev_r.returncode != 0 or ev_r.stdout.strip() != "2":
-            raise AssertionError(f"v06b IoUring net test failed: {ev_r.stdout} {ev_r.stderr}")
+            raise AssertionError(f"v06b Evented net test failed: {ev_r.stdout} {ev_r.stderr}")
 
         neg_cases = [
             (
@@ -5471,7 +5471,7 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
                 )
     print(
         f"PASS [v0.6b OS Capabilities & CWE-22 Dir] examples/v06b_os_caps.rain + 50-seed VOPR "
-        f"+ symlink O_NOFOLLOW + IoUring + determinism + {len(neg_cases)} negative gates"
+        f"+ symlink O_NOFOLLOW + Evented + determinism + {len(neg_cases)} negative gates"
     )
 
 
@@ -6223,6 +6223,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr10_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr11_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr12_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr13_*.py"))
         scale_suite = "pr8_phase2_scale.py"
         parallel_suites = [s for s in suites if s != scale_suite]
         heavy_first = [
@@ -6235,6 +6236,7 @@ def main() -> int:
             "pr7_spawn.py",
             "pr11_phase1_hygiene.py",
             "pr12_phase2_rigor.py",
+            "pr13_phase3_runtime_tooling.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",

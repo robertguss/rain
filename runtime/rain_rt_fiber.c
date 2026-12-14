@@ -3,9 +3,8 @@
 #ifndef RAIN_SIM_MODE
 enum {
     RAIN_FIBER_MAX_WORKERS = 64, RAIN_FIBER_CHUNK_CAP = 256,
-    RAIN_FIBER_MAX_CHUNKS = 256, RAIN_FIBER_REUSE = 16,
+    RAIN_FIBER_MAX_CHUNKS = 256, RAIN_FIBER_REUSE = 64,
     RAIN_FIBER_ARG_INLINE = 256, RAIN_FIBER_IO_BUDGET = 32,
-    RAIN_FIBER_FD_CAP_MAX = 1048576,
     RAIN_RUNNABLE = 0, RAIN_WAIT_FD = 1, RAIN_WAIT_TIMER = 2,
     RAIN_WAIT_COWN = 3, RAIN_WAIT_JOIN = 4, RAIN_FINISHED = 5
 };
@@ -188,12 +187,12 @@ static inline int rain_timer_next_ms(const Rain_Worker *w, int64_t now) {
     return diff > INT_MAX ? INT_MAX : (int)diff;
 }
 static bool rain_fiber_fd_ensure(Rain_Worker *w, int fd) {
-    if (fd < 0 || (uint32_t)fd >= RAIN_FIBER_FD_CAP_MAX) { errno = EBADF; return 0; }
+    if (fd < 0 || (uint32_t)fd >= RAIN_FD_CAP_MAX) { errno = EBADF; return 0; }
     uint32_t need = (uint32_t)fd + 1u;
     if (need <= w->fd_cap) return true;
     uint32_t ncap = w->fd_cap ? w->fd_cap : 64u;
     while (ncap < need) ncap *= 2u;
-    if (ncap > RAIN_FIBER_FD_CAP_MAX) ncap = RAIN_FIBER_FD_CAP_MAX;
+    if (ncap > RAIN_FD_CAP_MAX) ncap = RAIN_FD_CAP_MAX;
     Rain_FdSlot *tbl = realloc(w->fd_table, (size_t)ncap * sizeof(*tbl));
     if (!tbl) { errno = ENOMEM; return false; }
     memset(tbl + w->fd_cap, 0, (size_t)(ncap - w->fd_cap) * sizeof(*tbl));
@@ -440,7 +439,10 @@ static void rain_worker_run(Rain_Worker *worker, Rain_Fiber *fiber) {
 }
 static void rain_worker_prepare(Rain_Worker *worker, Rain_Fiber *fiber) {
     if (worker->spare_count) fiber->stack = worker->spare[--worker->spare_count];
-    else if (!rain_fiber_stack_map(&fiber->stack)) abort();
+    else if (!rain_fiber_stack_map(&fiber->stack)) {
+        fprintf(stderr, "RAIN_FATAL: fiber stack mmap failed (check vm.max_map_count)\n");
+        abort();
+    }
     rain_fiber_seed(&fiber->context, &fiber->stack, rain_worker_entry);
 }
 static Rain_Fiber *rain_worker_pop_steal(Rain_Worker *victim) {

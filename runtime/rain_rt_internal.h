@@ -24,7 +24,14 @@
 #elif defined(__linux__)
 #include <sys/epoll.h>
 #include <sys/random.h>
+#include <sys/syscall.h>
 #endif
+enum {
+    RAIN_FD_CAP_MAX = 1048576u,
+    RAIN_FD_TO_PAGE = 4096u,
+    RAIN_FD_TO_PAGES = 256u
+};
+_Static_assert(RAIN_FD_TO_PAGE * RAIN_FD_TO_PAGES == RAIN_FD_CAP_MAX, "fd timeout ceiling");
 enum { RAIN_DECIMAL_MAX = 20u };
 _Static_assert(sizeof("-9223372036854775808") - 1u == RAIN_DECIMAL_MAX, "signed decimal");
 static inline Rain_Slice rain_decimal(uint8_t digits[static RAIN_DECIMAL_MAX], int64_t n) {

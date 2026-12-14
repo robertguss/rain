@@ -224,7 +224,7 @@ fn main() -> Int {
         f_res = unwrap_or(exercise_streaming_file(), -1)
     }
     var u_res = 0
-    handle Net with IoUring {
+    handle Net with Evented {
         u_res = unwrap_or(exercise_udp_roundtrip(), -1)
     }
     let s_res = unwrap_or(exercise_std_modules(), -1)
@@ -238,7 +238,7 @@ test "v05c streaming file udp and std modules" {
     handle Files with OsFiles {
         try check_sim_ok(exercise_streaming_file(), true, false)
     }
-    handle Net with IoUring {
+    handle Net with Evented {
         try check_sim_ok(exercise_udp_roundtrip(), false, true)
     }
     handle Net with Blocking {

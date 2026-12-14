@@ -1710,7 +1710,7 @@ static void emit_stmt_handle(Emitter *em, const Stmt *st) {
     if (strcmp(eff, "Net") == 0) {
         field = "net_h";
         if (strcmp(hnd, "Blocking") == 0) { tag = "RAIN_CAP_OS"; }
-        else if (strcmp(hnd, "IoUring") == 0) { tag = "RAIN_CAP_EVENT"; }
+        else if (strcmp(hnd, "Evented") == 0) { tag = "RAIN_CAP_EVENT"; }
     } else if (strcmp(eff, "Files") == 0) {
         field = "files_h";
         if (strcmp(hnd, "OsFiles") == 0) { tag = "RAIN_CAP_OS"; }

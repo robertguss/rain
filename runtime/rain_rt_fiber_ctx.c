@@ -99,7 +99,7 @@ bool rain_fiber_stack_map(Rain_FiberStack *stack) {
     if (page <= 0 || page > RAIN_FIBER_STACK_BYTES) return false;
     size_t guard = (size_t)page;
     if (RAIN_FIBER_STACK_BYTES % guard != 0u) return false;
-    size_t bytes = RAIN_FIBER_STACK_BYTES + 2u * guard;
+    size_t bytes = RAIN_FIBER_STACK_BYTES + guard;
     void *mapping = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (mapping == MAP_FAILED) return false;
     uint8_t *bottom = (uint8_t *)mapping + guard;

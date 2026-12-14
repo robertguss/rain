@@ -110,7 +110,7 @@ def native_tls(directory, env):
         "    }\n"
         "}\n"
         "fn main() -> Int {\n"
-        "    handle Net with IoUring {\n"
+        "    handle Net with Evented {\n"
         "        handle Ffi with AuditedFfi {\n"
         "            handle Files with OsFiles {\n"
         "                handle Env with OsEnv {\n"

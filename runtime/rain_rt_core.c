@@ -50,6 +50,7 @@ Rain_Unwind *rain_current_unwind(void) {
     if (unwind) return unwind;
     return rain_fiber_local(RAIN_SLOT_UNWIND, sizeof(Rain_Unwind), NULL, NULL);
 }
+#ifndef RAIN_RELEASE
 _Atomic int64_t g_rain_live_allocs = 0LL;
 _Atomic bool g_rain_leak_checked = false;
 void rain_alloc_inc(void) {
@@ -67,6 +68,7 @@ __attribute__((destructor)) static void rain_leak_dtor(void) {
         abort();
     }
 }
+#endif
 uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx) {
     Rain_Unwind *unwind = rain_existing_unwind();
     if (!unwind) return 0u;

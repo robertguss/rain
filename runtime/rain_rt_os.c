@@ -758,6 +758,16 @@ static int rain_dns_getaddrinfo_fiber(const char *host, const char *serv,
     return job.rc;
 }
 #endif
+#ifndef RAIN_SIM_MODE
+static int rain_getaddrinfo_dispatch(const char *host, const char *serv,
+                                     const struct addrinfo *hints,
+                                     struct addrinfo **out) {
+    char num_ip[64];
+    if (rain_fiber_active() && !rain_numeric_ip(host, num_ip))
+        return rain_dns_getaddrinfo_fiber(host, serv, hints, out);
+    return getaddrinfo(host, serv, hints, out);
+}
+#endif
 RainRes_List_Bytes_Int rain_dns_resolve(const Rain_Bytes *host) {
     if (rain_sim_fault(RAIN_SIM_NET, "net", "dns_resolve"))
         return (RainRes_List_Bytes_Int){ .err = 11 };
@@ -780,9 +790,7 @@ RainRes_List_Bytes_Int rain_dns_resolve(const Rain_Bytes *host) {
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *res = NULL;
 #ifndef RAIN_SIM_MODE
-    int grc = rain_fiber_active()
-              ? rain_dns_getaddrinfo_fiber(hbuf, NULL, &hints, &res)
-              : getaddrinfo(hbuf, NULL, &hints, &res);
+    int grc = rain_getaddrinfo_dispatch(hbuf, NULL, &hints, &res);
 #else
     int grc = getaddrinfo(hbuf, NULL, &hints, &res);
 #endif
@@ -822,7 +830,7 @@ RainRes_TcpListener_Int rain_tcp_listen_addr(
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_PASSIVE;
     struct addrinfo *res = NULL;
-    if (getaddrinfo(hbuf, pstr, &hints, &res) != 0 || !res)
+    if (rain_getaddrinfo_dispatch(hbuf, pstr, &hints, &res) != 0 || !res)
         return (RainRes_TcpListener_Int){ .err = 1 };
     int fd = -1;
     for (struct addrinfo *p = res; p; p = p->ai_next) {
@@ -864,10 +872,7 @@ RainRes_TcpStream_Int rain_tcp_connect(
     struct addrinfo hints; memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *res = NULL;
-    char num_ip[64];
-    int grc = (rain_fiber_active() && !rain_numeric_ip(hbuf, num_ip))
-              ? rain_dns_getaddrinfo_fiber(hbuf, pstr, &hints, &res)
-              : getaddrinfo(hbuf, pstr, &hints, &res);
+    int grc = rain_getaddrinfo_dispatch(hbuf, pstr, &hints, &res);
     if (grc != 0 || !res)
         return (RainRes_TcpStream_Int){ .err = 2 };
     int fd = -1;
@@ -911,7 +916,7 @@ RainRes_UdpSocket_Int rain_udp_bind_addr(
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_DGRAM;
     hints.ai_flags = AI_PASSIVE;
     struct addrinfo *res = NULL;
-    if (getaddrinfo(hbuf, pstr, &hints, &res) != 0 || !res)
+    if (rain_getaddrinfo_dispatch(hbuf, pstr, &hints, &res) != 0 || !res)
         return (RainRes_UdpSocket_Int){ .err = 1 };
     int fd = -1;
     for (struct addrinfo *p = res; p; p = p->ai_next) {
@@ -948,7 +953,7 @@ RainRes_Int_Int rain_udp_send_to_addr(
     struct addrinfo hints; memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_DGRAM;
     struct addrinfo *res = NULL;
-    if (getaddrinfo(hbuf, pstr, &hints, &res) != 0 || !res)
+    if (rain_getaddrinfo_dispatch(hbuf, pstr, &hints, &res) != 0 || !res)
         return (RainRes_Int_Int){ .err = 1 };
     RainRes_Int_Int sent = { .err = 1 };
     for (struct addrinfo *p = res; p; p = p->ai_next) {
@@ -1307,8 +1312,55 @@ fail:
 #if defined(__linux__)
 extern int posix_spawn_file_actions_addclosefrom_np(posix_spawn_file_actions_t *, int)
     __attribute__((weak));
+static void rain_proc_close_fds_from(int lowfd) {
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, (unsigned)lowfd, ~0u, 0u) == 0) return;
+#endif
+    int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        DIR *dir = fdopendir(dfd);
+        if (dir) {
+            struct dirent *de;
+            while ((de = readdir(dir)) != NULL) {
+                char *end = NULL;
+                long v = strtol(de->d_name, &end, 10);
+                if (end && *end == '\0' && v >= (long)lowfd && v != (long)dfd && v <= INT_MAX)
+                    close((int)v);
+            }
+            closedir(dir);
+            return;
+        }
+        close(dfd);
+    }
+    long lim = sysconf(_SC_OPEN_MAX);
+    if (lim < 1024L) lim = 1024L;
+    if (lim > 65536L) lim = 65536L;
+    for (int fd = lowfd; fd < (int)lim; fd++) close(fd);
+}
+static int rain_proc_spawn_fork(pid_t *pid, char **argv, int out, int err) {
+    pid_t child = fork();
+    if (child < 0) return errno ? errno : EAGAIN;
+    if (child == 0) {
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull < 0 || dup2(devnull, STDIN_FILENO) < 0 ||
+            dup2(out, STDOUT_FILENO) < 0 || dup2(err, STDERR_FILENO) < 0) _exit(127);
+        rain_proc_close_fds_from(3);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    *pid = child;
+    return 0;
+}
 #endif
 static int rain_proc_spawn(pid_t *pid, char **argv, int out, int err) {
+#if defined(__linux__)
+#ifndef RAIN_FORCE_PROC_FORK
+    if (!posix_spawn_file_actions_addclosefrom_np)
+        return rain_proc_spawn_fork(pid, argv, out, err);
+#else
+    return rain_proc_spawn_fork(pid, argv, out, err);
+#endif
+#endif
     posix_spawn_file_actions_t fa; posix_spawnattr_t attr;
     int rc = posix_spawn_file_actions_init(&fa);
     if (rc != 0) return rc;
@@ -1320,8 +1372,7 @@ static int rain_proc_spawn(pid_t *pid, char **argv, int out, int err) {
 #ifdef __APPLE__
     if (!rc) rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
 #elif defined(__linux__)
-    if (!rc) rc = posix_spawn_file_actions_addclosefrom_np
-                  ? posix_spawn_file_actions_addclosefrom_np(&fa, 3) : ENOTSUP;
+    if (!rc) rc = posix_spawn_file_actions_addclosefrom_np(&fa, 3);
 #else
     rc = ENOTSUP;
 #endif

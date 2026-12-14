@@ -768,7 +768,7 @@ fn run_native() -> Result(Unit, Int) with Net, Files, Ffi, Clock, Env, Signal, S
 }
 
 fn daemon() -> Result(Unit, Int) {
-    handle Net with IoUring {
+    handle Net with Evented {
         handle Ffi with AuditedFfi {
             handle Files with OsFiles {
                 handle Env with OsEnv {
@@ -1088,7 +1088,7 @@ test "edge proxy authorization, containment, keep-alive forwarding, throttling a
                 }
             }
         }
-        handle Net with IoUring {
+        handle Net with Evented {
             handle Ffi with AuditedFfi {
                 handle Clock with MockClock {
                     handle Signal with MockSignal {

@@ -292,7 +292,7 @@ def test_capability_boundaries_and_alloc(td, env):
         ("Process", "OsProcess", "return 0", "R501"),
         ("Signal", "OsSignal", "_ = signal_poll()", "R501"),
         ("Net", "Blocking", "return 0", "R501"),
-        ("Net", "IoUring", "return 0", "R501"),
+        ("Net", "Evented", "return 0", "R501"),
         ("Net", "Loopback", "return 0", "R501"),
         ("Ffi", "AuditedFfi", "return 0", "R502"),
     ]

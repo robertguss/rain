@@ -191,8 +191,13 @@ extern _Thread_local int64_t g_rain_test_fail_line;
 extern _Thread_local bool g_rain_test_has_eq;
 bool rain_fiber_active(void);
 Rain_Unwind *rain_current_unwind(void);
+#ifdef RAIN_RELEASE
+static inline void rain_alloc_inc(void) {}
+static inline void rain_alloc_dec(void) {}
+#else
 void rain_alloc_inc(void);
 void rain_alloc_dec(void);
+#endif
 uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx);
 void rain_cleanup_pop_to(uint32_t mark);
 _Noreturn void rain_trap(int64_t code);

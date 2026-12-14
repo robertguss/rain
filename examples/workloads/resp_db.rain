@@ -745,7 +745,7 @@ fn run_workload_checked(out_acks: inout Acks, out_recovery: inout Result(Recover
     var c2_score = 0
     var acks = no_acks()
     with cown port_c = 0 {
-        handle Net with IoUring {
+        handle Net with Evented {
             handle Files with OsFiles {
                 scope {
                     spawn [port_c, wal_path, tmp_path, var srv_ops] {
