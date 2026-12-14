@@ -239,17 +239,33 @@ pub fn arr_get(doc: read JsonDoc, arr_idx: Int, pos: Int) -> Result(Int, JsonErr
     }
 }
 
+fn entry_key_eq(ent: read JsonEntry, key: read Bytes) -> Bool {
+    return bytes_eq(read ent.key, read key)
+}
+
+fn entry_val_idx(ent: read JsonEntry) -> Int {
+    return ent.val_idx
+}
+
+fn find_entry_val(entries: read List(JsonEntry), start: Int, cnt: Int, key: read Bytes) -> Result(Int, JsonError) {
+    for k in 0 .. cnt {
+        let ei = start +% k
+        if ei >= 0 and ei < list_len(read entries) {
+            if entry_key_eq(read entries[ei], read key) {
+                return ok(entry_val_idx(read entries[ei]))
+            }
+        } else {
+            return err(JsonError.OutOfBounds)
+        }
+    }
+    return err(JsonError.NotFound)
+}
+
 pub fn obj_get(doc: read JsonDoc, obj_idx: Int, key: read Bytes) -> Result(Int, JsonError) {
     let v = try map_err(list_get(read doc.nodes, obj_idx), json_list_error)
     match v {
         JsonVal.JObj(start, cnt) => {
-            for k in 0 .. cnt {
-                let ent = try map_err(list_get(read doc.obj_entries, start +% k), json_list_error)
-                if bytes_eq(read ent.key, read key) {
-                    return ok(ent.val_idx)
-                }
-            }
-            return err(JsonError.NotFound)
+            return find_entry_val(read doc.obj_entries, start, cnt, read key)
         }
         _ => {
             return err(JsonError.InvalidType)
@@ -257,18 +273,20 @@ pub fn obj_get(doc: read JsonDoc, obj_idx: Int, key: read Bytes) -> Result(Int, 
     }
 }
 
-fn is_ws(c: Int) -> Bool {
-    return c == 32 or c == 9 or c == 10 or c == 13
-}
-
 fn skip_ws[r](s: Slice(r), pos: inout Int) -> Unit {
     let n = slice_len(s)
-    while pos >= 0 and pos < n {
-        if not is_ws(s[pos]) {
+    var p = pos
+    while p >= 0 and p < n {
+        let c = s[p]
+        if c > 32 {
             break
         }
-        pos = pos +% 1
+        if c != 32 and c != 9 and c != 10 and c != 13 {
+            break
+        }
+        p = p +% 1
     }
+    pos = p
 }
 
 fn hex_val(c: Int) -> Int {
@@ -324,136 +342,205 @@ fn append_utf8_cp(b: inout ByteBuf, cp: Int) -> Result(Unit, JsonError) {
     return map_err(buf_push_byte(inout b, 128 | (cp & 63)), json_oom)
 }
 
-fn parse_string[r](s: Slice(r), pos: inout Int) -> Result(Bytes, JsonError) {
+fn parse_string_escaped[r](s: Slice(r), pos: inout Int, start: Int, out: inout ByteBuf) -> Result(Bytes, JsonError) {
     let n = slice_len(s)
-    if pos < 0 or pos >= n {
+    buf_clear(inout out)
+    if start >= 0 and start <= pos and pos <= n and pos > start {
+        try map_err(buf_append_slice(inout out, s[start .. pos]), json_oom)
+    }
+    var run = pos
+    while pos >= 0 and pos < n {
+        let c = s[pos]
+        if c == 34 {
+            if run >= 0 and run <= pos and pos <= n and pos > run {
+                try map_err(buf_append_slice(inout out, s[run .. pos]), json_oom)
+            }
+            pos = pos +% 1
+            let sl = try map_err(buf_slice(read out, 0, buf_len(read out)), json_oom)
+            if not Utf8.is_valid(sl) {
+                return err(JsonError.InvalidUnicode)
+            }
+            return map_err(bytes_from_slice(sl), json_oom)
+        }
+        if c < 32 {
+            return err(JsonError.InvalidSyntax)
+        }
+        if c != 92 {
+            pos = pos +% 1
+            continue
+        }
+        if run >= 0 and run <= pos and pos <= n and pos > run {
+            try map_err(buf_append_slice(inout out, s[run .. pos]), json_oom)
+        }
+        pos = pos +% 1
+        if pos < 0 or pos >= n {
+            return err(JsonError.UnexpectedEof)
+        }
+        let esc = s[pos]
+        pos = pos +% 1
+        if esc == 34 or esc == 92 or esc == 47 {
+            try map_err(buf_push_byte(inout out, esc), json_oom)
+        } else if esc == 98 {
+            try map_err(buf_push_byte(inout out, 8), json_oom)
+        } else if esc == 102 {
+            try map_err(buf_push_byte(inout out, 12), json_oom)
+        } else if esc == 110 {
+            try map_err(buf_push_byte(inout out, 10), json_oom)
+        } else if esc == 114 {
+            try map_err(buf_push_byte(inout out, 13), json_oom)
+        } else if esc == 116 {
+            try map_err(buf_push_byte(inout out, 9), json_oom)
+        } else if esc == 117 {
+            var cp = try parse_hex4(s, inout pos)
+            if cp >= 55296 and cp <= 56319 {
+                if pos +% 2 > n or pos < 0 or pos >= n {
+                    return err(JsonError.InvalidUnicode)
+                }
+                let p1 = pos +% 1
+                if p1 < 0 or p1 >= n or s[pos] != 92 or s[p1] != 117 {
+                    return err(JsonError.InvalidUnicode)
+                }
+                pos = pos +% 2
+                let lo = try parse_hex4(s, inout pos)
+                if lo < 56320 or lo > 57343 {
+                    return err(JsonError.InvalidUnicode)
+                }
+                cp = 65536 +% (((cp - 55296) << 10) | (lo - 56320))
+            } else if cp >= 56320 and cp <= 57343 {
+                return err(JsonError.InvalidUnicode)
+            }
+            try append_utf8_cp(inout out, cp)
+        } else {
+            return err(JsonError.InvalidSyntax)
+        }
+        run = pos
+    }
+    return err(JsonError.UnexpectedEof)
+}
+
+fn parse_string[r](s: Slice(r), pos: inout Int, esc_buf: inout ByteBuf) -> Result(Bytes, JsonError) {
+    let n = slice_len(s)
+    var p = pos
+    if p < 0 or p >= n {
         return err(JsonError.UnexpectedEof)
     }
-    if s[pos] != 34 {
+    if s[p] != 34 {
         return err(JsonError.InvalidSyntax)
     }
-    pos = pos +% 1
-    with var out = try map_err(buf_new(32), json_oom) {
-        while pos >= 0 and pos < n {
-            let c = s[pos]
-            pos = pos +% 1
-            if c == 34 {
-                let sl = try map_err(buf_slice(read out, 0, buf_len(read out)), json_oom)
-                if not Utf8.is_valid(sl) {
+    p = p +% 1
+    let start = p
+    var ascii_only = true
+    while p >= 0 and p < n {
+        let c = s[p]
+        if c == 34 {
+            let end = p
+            pos = p +% 1
+            if start >= 0 and start <= end and end <= n {
+                let raw = s[start .. end]
+                if not ascii_only and not Utf8.is_valid(raw) {
                     return err(JsonError.InvalidUnicode)
                 }
-                return map_err(bytes_from_slice(sl), json_oom)
+                return map_err(bytes_from_slice(raw), json_oom)
             }
-            if c < 32 {
-                return err(JsonError.InvalidSyntax)
-            }
-            if c != 92 {
-                try map_err(buf_push_byte(inout out, c), json_oom)
-                continue
-            }
-            if pos < 0 or pos >= n {
-                return err(JsonError.UnexpectedEof)
-            }
-            let esc = s[pos]
-            pos = pos +% 1
-            if esc == 34 or esc == 92 or esc == 47 {
-                try map_err(buf_push_byte(inout out, esc), json_oom)
-            } else if esc == 98 {
-                try map_err(buf_push_byte(inout out, 8), json_oom)
-            } else if esc == 102 {
-                try map_err(buf_push_byte(inout out, 12), json_oom)
-            } else if esc == 110 {
-                try map_err(buf_push_byte(inout out, 10), json_oom)
-            } else if esc == 114 {
-                try map_err(buf_push_byte(inout out, 13), json_oom)
-            } else if esc == 116 {
-                try map_err(buf_push_byte(inout out, 9), json_oom)
-            } else if esc == 117 {
-                var cp = try parse_hex4(s, inout pos)
-                if cp >= 55296 and cp <= 56319 {
-                    if pos +% 2 > n or pos < 0 or pos >= n {
-                        return err(JsonError.InvalidUnicode)
-                    }
-                    let p1 = pos +% 1
-                    if p1 < 0 or p1 >= n or s[pos] != 92 or s[p1] != 117 {
-                        return err(JsonError.InvalidUnicode)
-                    }
-                    pos = pos +% 2
-                    let lo = try parse_hex4(s, inout pos)
-                    if lo < 56320 or lo > 57343 {
-                        return err(JsonError.InvalidUnicode)
-                    }
-                    cp = 65536 +% (((cp - 55296) << 10) | (lo - 56320))
-                } else if cp >= 56320 and cp <= 57343 {
-                    return err(JsonError.InvalidUnicode)
-                }
-                try append_utf8_cp(inout out, cp)
-            } else {
-                return err(JsonError.InvalidSyntax)
-            }
+            return err(JsonError.InvalidSyntax)
         }
-        return err(JsonError.UnexpectedEof)
-    } close buf_free(take out)
+        if c < 32 {
+            pos = p
+            return err(JsonError.InvalidSyntax)
+        }
+        if c == 92 {
+            pos = p
+            return parse_string_escaped(s, inout pos, start, inout esc_buf)
+        }
+        if c >= 128 {
+            ascii_only = false
+        }
+        p = p +% 1
+    }
+    pos = p
+    return err(JsonError.UnexpectedEof)
 }
 
 fn parse_number_val[r](s: Slice(r), pos: inout Int) -> Result(JsonVal, JsonError) {
     let n = slice_len(s)
-    let start = pos
+    var p = pos
+    let start = p
+    var neg = false
     var is_float = false
-    if pos >= 0 and pos < n and s[pos] == 45 {
-        pos = pos +% 1
+    var acc = 0
+    var int_digits = 0
+    if p >= 0 and p < n and s[p] == 45 {
+        neg = true
+        p = p +% 1
     }
-    if pos < 0 or pos >= n {
+    if p < 0 or p >= n {
+        pos = p
         return err(JsonError.InvalidNumber)
     }
-    if s[pos] == 48 {
-        pos = pos +% 1
-    } else if s[pos] >= 49 and s[pos] <= 57 {
-        while pos >= 0 and pos < n {
-            if s[pos] < 48 or s[pos] > 57 {
+    if s[p] == 48 {
+        p = p +% 1
+        int_digits = 1
+    } else if s[p] >= 49 and s[p] <= 57 {
+        while p >= 0 and p < n {
+            let ch = s[p]
+            if ch < 48 or ch > 57 {
                 break
             }
-            pos = pos +% 1
+            if int_digits < 18 {
+                acc = acc *% 10 +% (ch -% 48)
+            }
+            int_digits = int_digits +% 1
+            p = p +% 1
         }
     } else {
+        pos = p
         return err(JsonError.InvalidNumber)
     }
-    if pos >= 0 and pos < n and s[pos] == 46 {
+    if p >= 0 and p < n and s[p] == 46 {
         is_float = true
-        pos = pos +% 1
-        let d0 = pos
-        while pos >= 0 and pos < n {
-            if s[pos] < 48 or s[pos] > 57 {
+        p = p +% 1
+        let d0 = p
+        while p >= 0 and p < n {
+            if s[p] < 48 or s[p] > 57 {
                 break
             }
-            pos = pos +% 1
+            p = p +% 1
         }
-        if pos == d0 {
+        if p == d0 {
+            pos = p
             return err(JsonError.InvalidNumber)
         }
     }
-    if pos >= 0 and pos < n and (s[pos] == 101 or s[pos] == 69) {
+    if p >= 0 and p < n and (s[p] == 101 or s[p] == 69) {
         is_float = true
-        pos = pos +% 1
-        if pos >= 0 and pos < n and (s[pos] == 43 or s[pos] == 45) {
-            pos = pos +% 1
+        p = p +% 1
+        if p >= 0 and p < n and (s[p] == 43 or s[p] == 45) {
+            p = p +% 1
         }
-        let e0 = pos
-        while pos >= 0 and pos < n {
-            if s[pos] < 48 or s[pos] > 57 {
+        let e0 = p
+        while p >= 0 and p < n {
+            if s[p] < 48 or s[p] > 57 {
                 break
             }
-            pos = pos +% 1
+            p = p +% 1
         }
-        if pos == e0 {
+        if p == e0 {
+            pos = p
             return err(JsonError.InvalidNumber)
         }
     }
-    if start < 0 or pos < start or pos > n {
+    pos = p
+    if not is_float and int_digits > 0 and int_digits <= 18 {
+        if neg {
+            return ok(JsonVal.JInt(0 -% acc))
+        }
+        return ok(JsonVal.JInt(acc))
+    }
+    if start < 0 or p < start or p > n {
         return err(JsonError.InvalidNumber)
     }
     if not is_float {
-        match slice_parse_int(s[start .. pos]) {
+        match slice_parse_int(s[start .. p]) {
             ok(iv) => {
                 return ok(JsonVal.JInt(iv))
             }
@@ -461,7 +548,7 @@ fn parse_number_val[r](s: Slice(r), pos: inout Int) -> Result(JsonVal, JsonError
             }
         }
     }
-    let fv = try map_err(slice_parse_float(s[start .. pos]), json_num_err)
+    let fv = try map_err(slice_parse_float(s[start .. p]), json_num_err)
     return ok(JsonVal.JNum(fv))
 }
 
@@ -482,7 +569,7 @@ fn match_lit[r](s: Slice(r), pos: inout Int, lit: Slice(static)) -> Bool {
     return false
 }
 
-fn parse_val[r](s: Slice(r), pos: inout Int, nodes: inout List(JsonVal), arr_items: inout List(Int), obj_entries: inout List(JsonEntry), depth: Int) -> Result(Int, JsonError) {
+fn parse_val[r](s: Slice(r), pos: inout Int, nodes: inout List(JsonVal), arr_items: inout List(Int), obj_entries: inout List(JsonEntry), arr_scratch: inout List(Int), obj_scratch: inout List(JsonEntry), esc_buf: inout ByteBuf, depth: Int) -> Result(Int, JsonError) {
     if depth > 64 {
         return err(JsonError.DepthLimit)
     }
@@ -511,130 +598,200 @@ fn parse_val[r](s: Slice(r), pos: inout Int, nodes: inout List(JsonVal), arr_ite
         return map_err(list_push(inout nodes, JsonVal.JBool(false)), json_oom)
     }
     if c == 34 {
-        let str_v = try parse_string(s, inout pos)
+        let str_v = try parse_string(s, inout pos, inout esc_buf)
         return map_err(list_push(inout nodes, JsonVal.JStr(str_v)), json_oom)
     }
     if c == 91 {
         pos = pos +% 1
         skip_ws(s, inout pos)
-        with var elems = try map_err(list_new(Int, 8), json_oom) {
-            if pos >= 0 and pos < n and s[pos] == 93 {
-                pos = pos +% 1
-            } else {
-                while true {
-                    let elem_idx = try parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, depth +% 1)
-                    _ = try map_err(list_push(inout elems, elem_idx), json_oom)
-                    skip_ws(s, inout pos)
-                    if pos < 0 or pos >= n {
-                        return err(JsonError.UnexpectedEof)
-                    }
-                    if s[pos] == 44 {
-                        pos = pos +% 1
-                        continue
-                    }
-                    if s[pos] == 93 {
-                        pos = pos +% 1
-                        break
-                    }
-                    return err(JsonError.InvalidSyntax)
+        let base = list_len(read arr_scratch)
+        if pos >= 0 and pos < n and s[pos] == 93 {
+            pos = pos +% 1
+        } else {
+            while true {
+                let elem_idx = try parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, inout arr_scratch, inout obj_scratch, inout esc_buf, depth +% 1)
+                _ = try map_err(list_push(inout arr_scratch, elem_idx), json_oom)
+                skip_ws(s, inout pos)
+                if pos < 0 or pos >= n {
+                    return err(JsonError.UnexpectedEof)
                 }
+                if s[pos] == 44 {
+                    pos = pos +% 1
+                    continue
+                }
+                if s[pos] == 93 {
+                    pos = pos +% 1
+                    break
+                }
+                return err(JsonError.InvalidSyntax)
             }
-            let start = list_len(read arr_items)
-            let cnt = list_len(read elems)
-            for item in read elems {
-                _ = try map_err(list_push(inout arr_items, item), json_oom)
+        }
+        let top = list_len(read arr_scratch)
+        let cnt = top -% base
+        let start = list_len(read arr_items)
+        var k = 0
+        while k < cnt {
+            let si = base +% k
+            if si >= 0 and si < list_len(read arr_scratch) {
+                _ = try map_err(list_push(inout arr_items, arr_scratch[si]), json_oom)
             }
-            return map_err(list_push(inout nodes, JsonVal.JArr(start, cnt)), json_oom)
-        } close list_free(take elems)
+            k = k +% 1
+        }
+        var p = cnt
+        while p > 0 {
+            _ = list_pop(inout arr_scratch)
+            p = p -% 1
+        }
+        return map_err(list_push(inout nodes, JsonVal.JArr(start, cnt)), json_oom)
     }
     if c == 123 {
         pos = pos +% 1
         skip_ws(s, inout pos)
-        with var ents = try map_err(list_new(JsonEntry, 8), json_oom) {
-            if pos >= 0 and pos < n and s[pos] == 125 {
-                pos = pos +% 1
-            } else {
-                while true {
-                    skip_ws(s, inout pos)
-                    let k = try parse_string(s, inout pos)
-                    skip_ws(s, inout pos)
-                    if pos < 0 or pos >= n {
-                        return err(JsonError.UnexpectedEof)
-                    }
-                    if s[pos] != 58 {
-                        return err(JsonError.InvalidSyntax)
-                    }
-                    pos = pos +% 1
-                    let v_idx = try parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, depth +% 1)
-                    _ = try map_err(list_push(inout ents, JsonEntry { key: k, val_idx: v_idx }), json_oom)
-                    skip_ws(s, inout pos)
-                    if pos < 0 or pos >= n {
-                        return err(JsonError.UnexpectedEof)
-                    }
-                    if s[pos] == 44 {
-                        pos = pos +% 1
-                        continue
-                    }
-                    if s[pos] == 125 {
-                        pos = pos +% 1
-                        break
-                    }
+        let ent_base = list_len(read obj_entries)
+        let base = list_len(read obj_scratch)
+        var direct_cnt = 0
+        var spilled = false
+        if pos >= 0 and pos < n and s[pos] == 125 {
+            pos = pos +% 1
+        } else {
+            while true {
+                skip_ws(s, inout pos)
+                let k = try parse_string(s, inout pos, inout esc_buf)
+                skip_ws(s, inout pos)
+                if pos < 0 or pos >= n {
+                    return err(JsonError.UnexpectedEof)
+                }
+                if s[pos] != 58 {
                     return err(JsonError.InvalidSyntax)
                 }
+                pos = pos +% 1
+                skip_ws(s, inout pos)
+                if pos < 0 or pos >= n {
+                    return err(JsonError.UnexpectedEof)
+                }
+                let vc = s[pos]
+                if not spilled and (vc == 123 or vc == 91) {
+                    var mv = direct_cnt
+                    while mv > 0 {
+                        let old_e = try map_err(list_pop(inout obj_entries), json_oom)
+                        _ = try map_err(list_push(inout obj_scratch, old_e), json_oom)
+                        mv = mv -% 1
+                    }
+                    var rlo = 0
+                    var rhi = direct_cnt -% 1
+                    while rlo < rhi {
+                        _ = list_swap(inout obj_scratch, base +% rlo, base +% rhi)
+                        rlo = rlo +% 1
+                        rhi = rhi -% 1
+                    }
+                    spilled = true
+                }
+                let v_idx = try parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, inout arr_scratch, inout obj_scratch, inout esc_buf, depth +% 1)
+                if not spilled {
+                    _ = try map_err(list_push(inout obj_entries, JsonEntry { key: k, val_idx: v_idx }), json_oom)
+                    direct_cnt = direct_cnt +% 1
+                } else {
+                    _ = try map_err(list_push(inout obj_scratch, JsonEntry { key: k, val_idx: v_idx }), json_oom)
+                }
+                skip_ws(s, inout pos)
+                if pos < 0 or pos >= n {
+                    return err(JsonError.UnexpectedEof)
+                }
+                if s[pos] == 44 {
+                    pos = pos +% 1
+                    continue
+                }
+                if s[pos] == 125 {
+                    pos = pos +% 1
+                    break
+                }
+                return err(JsonError.InvalidSyntax)
             }
-            let start = list_len(read obj_entries)
-            let cnt = list_len(read ents)
-            for k in 0 .. cnt {
-                let ent = try map_err(list_get(read ents, k), json_oom)
-                _ = try map_err(list_push(inout obj_entries, ent), json_oom)
-            }
-            return map_err(list_push(inout nodes, JsonVal.JObj(start, cnt)), json_oom)
-        } close list_free(take ents)
+        }
+        if not spilled {
+            return map_err(list_push(inout nodes, JsonVal.JObj(ent_base, direct_cnt)), json_oom)
+        }
+        let top = list_len(read obj_scratch)
+        let cnt = top -% base
+        let start = list_len(read obj_entries)
+        var rem = cnt
+        while rem > 0 {
+            let ent = try map_err(list_pop(inout obj_scratch), json_oom)
+            _ = try map_err(list_push(inout obj_entries, ent), json_oom)
+            rem = rem -% 1
+        }
+        var lo = 0
+        var hi = cnt -% 1
+        while lo < hi {
+            _ = list_swap(inout obj_entries, start +% lo, start +% hi)
+            lo = lo +% 1
+            hi = hi -% 1
+        }
+        return map_err(list_push(inout nodes, JsonVal.JObj(start, cnt)), json_oom)
     }
     let nv = try parse_number_val(s, inout pos)
     return map_err(list_push(inout nodes, nv), json_oom)
 }
 
+fn clamp_cap(v: Int, lo: Int, hi: Int) -> Int {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
 pub fn parse[r](s: Slice(r)) -> Result(JsonDoc, JsonError) {
-    var nodes = try map_err(list_new(JsonVal, 16), json_oom)
-    match list_new(Int, 16) {
-        err(_) => {
-            list_free(take nodes)
-            return err(JsonError.Oom)
-        }
-        ok(arr0) => {
-            var arr_items = arr0
-            match list_new(JsonEntry, 16) {
-                err(_) => {
-                    list_free(take arr_items)
-                    list_free(take nodes)
-                    return err(JsonError.Oom)
-                }
-                ok(obj0) => {
-                    var obj_entries = obj0
-                    var pos = 0
-                    match parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, 0) {
-                        ok(root) => {
-                            skip_ws(s, inout pos)
-                            if pos != slice_len(s) {
-                                list_free(take obj_entries)
+    let slen = slice_len(s)
+    let cap_nodes = clamp_cap(slen >> 3, 16, 65536)
+    let cap_items = clamp_cap(slen >> 4, 16, 65536)
+    with var arr_scratch = try map_err(list_new(Int, cap_items), json_oom) {
+        with var obj_scratch = try map_err(list_new(JsonEntry, 64), json_oom) {
+            with var esc_buf = try map_err(buf_new(64), json_oom) {
+                var nodes = try map_err(list_new(JsonVal, cap_nodes), json_oom)
+                match list_new(Int, cap_items) {
+                    err(_) => {
+                        list_free(take nodes)
+                        return err(JsonError.Oom)
+                    }
+                    ok(arr0) => {
+                        var arr_items = arr0
+                        match list_new(JsonEntry, cap_nodes) {
+                            err(_) => {
                                 list_free(take arr_items)
                                 list_free(take nodes)
-                                return err(JsonError.InvalidSyntax)
+                                return err(JsonError.Oom)
                             }
-                            return ok(JsonDoc { nodes: nodes, arr_items: arr_items, obj_entries: obj_entries, root: root })
-                        }
-                        err(e) => {
-                            list_free(take obj_entries)
-                            list_free(take arr_items)
-                            list_free(take nodes)
-                            return err(e)
+                            ok(obj0) => {
+                                var obj_entries = obj0
+                                var pos = 0
+                                match parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, inout arr_scratch, inout obj_scratch, inout esc_buf, 0) {
+                                    ok(root) => {
+                                        skip_ws(s, inout pos)
+                                        if pos != slen {
+                                            list_free(take obj_entries)
+                                            list_free(take arr_items)
+                                            list_free(take nodes)
+                                            return err(JsonError.InvalidSyntax)
+                                        }
+                                        return ok(JsonDoc { nodes: nodes, arr_items: arr_items, obj_entries: obj_entries, root: root })
+                                    }
+                                    err(e) => {
+                                        list_free(take obj_entries)
+                                        list_free(take arr_items)
+                                        list_free(take nodes)
+                                        return err(e)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-    }
+            } close buf_free(take esc_buf)
+        } close list_free(take obj_scratch)
+    } close list_free(take arr_scratch)
 }
 
 fn hex_nib(v: Int) -> Int {
@@ -647,7 +804,19 @@ fn hex_nib(v: Int) -> Int {
 
 fn encode_string(s: read Bytes, out: inout ByteBuf) -> Result(Unit, JsonError) {
     try map_err(buf_push_byte(inout out, 34), json_oom)
-    for c in read s {
+    let sl = try map_err(bytes_slice(read s, 0, bytes_len(read s)), json_oom)
+    let n = slice_len(sl)
+    var i = 0
+    var run = 0
+    while i < n {
+        let c = sl[i]
+        if c >= 32 and c != 34 and c != 92 {
+            i = i +% 1
+            continue
+        }
+        if run >= 0 and run <= i and i <= n and i > run {
+            try map_err(buf_append_slice(inout out, sl[run .. i]), json_oom)
+        }
         if c == 34 {
             try map_err(buf_append_slice(inout out, str_slice("\\\"")), json_oom)
         } else if c == 92 {
@@ -662,15 +831,24 @@ fn encode_string(s: read Bytes, out: inout ByteBuf) -> Result(Unit, JsonError) {
             try map_err(buf_append_slice(inout out, str_slice("\\r")), json_oom)
         } else if c == 9 {
             try map_err(buf_append_slice(inout out, str_slice("\\t")), json_oom)
-        } else if c < 32 {
+        } else {
             try map_err(buf_append_slice(inout out, str_slice("\\u00")), json_oom)
             try map_err(buf_push_byte(inout out, hex_nib(c >> 4)), json_oom)
             try map_err(buf_push_byte(inout out, hex_nib(c & 15)), json_oom)
-        } else {
-            try map_err(buf_push_byte(inout out, c), json_oom)
         }
+        i = i +% 1
+        run = i
+    }
+    if run >= 0 and run <= n and n > run {
+        try map_err(buf_append_slice(inout out, sl[run .. n]), json_oom)
     }
     return map_err(buf_push_byte(inout out, 34), json_oom)
+}
+
+fn encode_entry(doc: read JsonDoc, ent: read JsonEntry, out: inout ByteBuf, depth: Int) -> Result(Unit, JsonError) {
+    try encode_string(read ent.key, inout out)
+    try map_err(buf_push_byte(inout out, 58), json_oom)
+    return encode_node(read doc, ent.val_idx, inout out, depth)
 }
 
 fn encode_node(doc: read JsonDoc, idx: Int, out: inout ByteBuf, depth: Int) -> Result(Unit, JsonError) {
@@ -702,29 +880,45 @@ fn encode_node(doc: read JsonDoc, idx: Int, out: inout ByteBuf, depth: Int) -> R
         }
         JsonVal.JArr(start, cnt) => {
             try map_err(buf_push_byte(inout out, 91), json_oom)
-            for k in 0 .. cnt {
-                if k > 0 {
-                    try map_err(buf_push_byte(inout out, 44), json_oom)
-                }
-                let ci = try map_err(list_get(read doc.arr_items, start +% k), json_list_error)
-                try encode_node(read doc, ci, inout out, depth +% 1)
-            }
+            try encode_arr_items(read doc, read doc.arr_items, start, cnt, inout out, depth)
             return map_err(buf_push_byte(inout out, 93), json_oom)
         }
         JsonVal.JObj(start, cnt) => {
             try map_err(buf_push_byte(inout out, 123), json_oom)
-            for k in 0 .. cnt {
-                if k > 0 {
-                    try map_err(buf_push_byte(inout out, 44), json_oom)
-                }
-                let ent = try map_err(list_get(read doc.obj_entries, start +% k), json_list_error)
-                try encode_string(read ent.key, inout out)
-                try map_err(buf_push_byte(inout out, 58), json_oom)
-                try encode_node(read doc, ent.val_idx, inout out, depth +% 1)
-            }
+            try encode_obj_entries(read doc, read doc.obj_entries, start, cnt, inout out, depth)
             return map_err(buf_push_byte(inout out, 125), json_oom)
         }
     }
+}
+
+fn encode_arr_items(doc: read JsonDoc, items: read List(Int), start: Int, cnt: Int, out: inout ByteBuf, depth: Int) -> Result(Unit, JsonError) {
+    for k in 0 .. cnt {
+        if k > 0 {
+            try map_err(buf_push_byte(inout out, 44), json_oom)
+        }
+        let ai = start +% k
+        if ai >= 0 and ai < list_len(read items) {
+            try encode_node(read doc, items[ai], inout out, depth +% 1)
+        } else {
+            return err(JsonError.OutOfBounds)
+        }
+    }
+    return ok(())
+}
+
+fn encode_obj_entries(doc: read JsonDoc, entries: read List(JsonEntry), start: Int, cnt: Int, out: inout ByteBuf, depth: Int) -> Result(Unit, JsonError) {
+    for k in 0 .. cnt {
+        if k > 0 {
+            try map_err(buf_push_byte(inout out, 44), json_oom)
+        }
+        let ei = start +% k
+        if ei >= 0 and ei < list_len(read entries) {
+            try encode_entry(read doc, read entries[ei], inout out, depth +% 1)
+        } else {
+            return err(JsonError.OutOfBounds)
+        }
+    }
+    return ok(())
 }
 
 pub fn stringify(doc: read JsonDoc, idx: Int, out: inout ByteBuf) -> Result(Unit, JsonError) {
@@ -850,6 +1044,13 @@ test "std json rfc8259 parse encode and rejects" {
             } close free_doc(take doc2)
         } close buf_free(take out)
     } close free_doc(take doc)
+    let mixed = str_slice("{\"a\":1,\"b\":{\"x\":2,\"y\":3},\"c\":[4,5],\"d\":\"tail\"}")
+    with var mdoc = try map_err(parse(mixed), json_err_code) {
+        with var mout = try buf_new(128) {
+            try map_err(encode(read mdoc, inout mout), json_err_code)
+            expect(slice_eq(try buf_slice(read mout, 0, buf_len(read mout)), mixed))
+        } close buf_free(take mout)
+    } close free_doc(take mdoc)
     match parse(str_slice("[1, 2,]")) {
         ok(d) => {
             free_doc(take d)
