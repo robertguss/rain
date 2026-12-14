@@ -8,62 +8,52 @@ pub enum FmtError {
 
 fn map_buf_err(code: Int) -> FmtError {
     if code == 2 {
-        return FmtError.BufferFull
+        return FmtError.Oom
     }
-    return FmtError.Oom
+    return FmtError.BufferFull
+}
+
+pub fn append_slice[r](b: inout ByteBuf, s: Slice(r)) -> Result(Unit, FmtError) {
+    return map_err(buf_append_slice(inout b, s), map_buf_err)
 }
 
 pub fn append_str(b: inout ByteBuf, s: Slice(static)) -> Result(Unit, FmtError) {
     return map_err(buf_append_slice(inout b, s), map_buf_err)
 }
 
+pub fn append_bytes(b: inout ByteBuf, s: read Bytes) -> Result(Unit, FmtError) {
+    return map_err(buf_append_bytes(inout b, read s), map_buf_err)
+}
+
+pub fn append_int(b: inout ByteBuf, n: Int) -> Result(Unit, FmtError) {
+    return map_err(buf_append_int(inout b, n), map_buf_err)
+}
+
+pub fn append_float(b: inout ByteBuf, f: Float64) -> Result(Unit, FmtError) {
+    return map_err(buf_append_float(inout b, f), map_buf_err)
+}
+
+pub fn append_bool(b: inout ByteBuf, v: Bool) -> Result(Unit, FmtError) {
+    if v {
+        return map_err(buf_append_slice(inout b, str_slice("true")), map_buf_err)
+    }
+    return map_err(buf_append_slice(inout b, str_slice("false")), map_buf_err)
+}
+
 pub fn append_crlf(b: inout ByteBuf) -> Result(Unit, FmtError) {
     return map_err(buf_append_slice(inout b, str_slice("\r\n")), map_buf_err)
+}
+
+pub fn append_line[r](b: inout ByteBuf, s: Slice(r)) -> Result(Unit, FmtError) {
+    try map_err(buf_append_slice(inout b, s), map_buf_err)
+    return map_err(buf_push_byte(inout b, 10), map_buf_err)
 }
 
 pub fn append_kv_line(b: inout ByteBuf, k: read Bytes, v: read Bytes) -> Result(Unit, FmtError) {
     try map_err(buf_append_bytes(inout b, read k), map_buf_err)
     try map_err(buf_append_slice(inout b, str_slice("=")), map_buf_err)
     try map_err(buf_append_bytes(inout b, read v), map_buf_err)
-    return map_err(buf_append_slice(inout b, str_slice("\n")), map_buf_err)
-}
-
-pub fn resp_simple(b: inout ByteBuf, msg: Slice(static)) -> Result(Unit, FmtError) {
-    try map_err(buf_push_byte(inout b, 43), map_buf_err)
-    try map_err(buf_append_slice(inout b, msg), map_buf_err)
-    return append_crlf(inout b)
-}
-
-pub fn resp_err(b: inout ByteBuf, msg: Slice(static)) -> Result(Unit, FmtError) {
-    try map_err(buf_append_slice(inout b, str_slice("-ERR ")), map_buf_err)
-    try map_err(buf_append_slice(inout b, msg), map_buf_err)
-    return append_crlf(inout b)
-}
-
-pub fn resp_int(b: inout ByteBuf, n: Int) -> Result(Unit, FmtError) {
-    try map_err(buf_push_byte(inout b, 58), map_buf_err)
-    try map_err(buf_append_int(inout b, n), map_buf_err)
-    return append_crlf(inout b)
-}
-
-pub fn resp_nil(b: inout ByteBuf) -> Result(Unit, FmtError) {
-    return map_err(buf_append_slice(inout b, str_slice("$-1\r\n")), map_buf_err)
-}
-
-pub fn resp_bulk(b: inout ByteBuf, val: read Bytes) -> Result(Unit, FmtError) {
-    try map_err(buf_push_byte(inout b, 36), map_buf_err)
-    try map_err(buf_append_int(inout b, bytes_len(read val)), map_buf_err)
-    try append_crlf(inout b)
-    try map_err(buf_append_bytes(inout b, read val), map_buf_err)
-    return append_crlf(inout b)
-}
-
-pub fn resp_bulk_slice[r](b: inout ByteBuf, val: Slice(r)) -> Result(Unit, FmtError) {
-    try map_err(buf_push_byte(inout b, 36), map_buf_err)
-    try map_err(buf_append_int(inout b, slice_len(val)), map_buf_err)
-    try append_crlf(inout b)
-    try map_err(buf_append_slice(inout b, val), map_buf_err)
-    return append_crlf(inout b)
+    return map_err(buf_push_byte(inout b, 10), map_buf_err)
 }
 
 fn fmt_err_code(e: FmtError) -> Int {
@@ -77,22 +67,28 @@ fn fmt_err_code(e: FmtError) -> Int {
     }
 }
 
-test "std fmt resp helpers" {
+test "std fmt general helpers and error mapping" {
+    expect(Eq.eq(read map_buf_err(2), read FmtError.Oom))
+    expect(Eq.eq(read map_buf_err(1), read FmtError.BufferFull))
     with var b = try buf_new(128) {
-        try map_err(resp_simple(inout b, str_slice("PONG")), fmt_err_code)
-        let v: Bytes = "hello"
-        try map_err(resp_bulk(inout b, read v), fmt_err_code)
-        try map_err(resp_bulk_slice(inout b, str_slice("world")), fmt_err_code)
-        try map_err(resp_int(inout b, 7), fmt_err_code)
-        try map_err(resp_nil(inout b), fmt_err_code)
-        try map_err(resp_err(inout b, str_slice("bad")), fmt_err_code)
+        try map_err(append_str(inout b, str_slice("n=")), fmt_err_code)
+        try map_err(append_int(inout b, -42), fmt_err_code)
+        try map_err(append_str(inout b, str_slice(" f=")), fmt_err_code)
+        try map_err(append_float(inout b, 3.5), fmt_err_code)
+        try map_err(append_str(inout b, str_slice(" ok=")), fmt_err_code)
+        try map_err(append_bool(inout b, true), fmt_err_code)
+        try map_err(append_str(inout b, str_slice(" no=")), fmt_err_code)
+        try map_err(append_bool(inout b, false), fmt_err_code)
+        try map_err(append_crlf(inout b), fmt_err_code)
         let sl = try buf_slice(read b, 0, buf_len(read b))
-        expect(slice_eq(sl, str_slice("+PONG\r\n$5\r\nhello\r\n$5\r\nworld\r\n:7\r\n$-1\r\n-ERR bad\r\n")))
+        expect(slice_eq(sl, str_slice("n=-42 f=3.5 ok=true no=false\r\n")))
         buf_clear(inout b)
         let k: Bytes = "k"
-        try map_err(append_str(inout b, str_slice("pre:")), fmt_err_code)
+        let v: Bytes = "hello"
+        try map_err(append_bytes(inout b, read k), fmt_err_code)
+        try map_err(append_line(inout b, str_slice(":")), fmt_err_code)
         try map_err(append_kv_line(inout b, read k, read v), fmt_err_code)
         let sl2 = try buf_slice(read b, 0, buf_len(read b))
-        expect(slice_eq(sl2, str_slice("pre:k=hello\n")))
+        expect(slice_eq(sl2, str_slice("k:\nk=hello\n")))
     } close buf_free(take b)
 }

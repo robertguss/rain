@@ -123,12 +123,13 @@ fn run_atomic_file_cycle() -> Result(Int, Int) with Files {
     let tmp: Bytes = "/tmp/rain_v04c_snap.tmp"
     let dst: Bytes = "/tmp/rain_v04c_snap.db"
     with var b1 = try buf_new(64) {
-        try map_err(Fmt.resp_simple(inout b1, str_slice("OK")), fmt_err_code)
+        try map_err(Fmt.append_line(inout b1, str_slice("init")), fmt_err_code)
         _ = try file_write_buf(read tmp, read b1)
     } close buf_free(take b1)
     with var b2 = try buf_new(64) {
+        let key: Bytes = "data"
         let val: Bytes = "rain-v04"
-        try map_err(Fmt.resp_bulk(inout b2, read val), fmt_err_code)
+        try map_err(Fmt.append_kv_line(inout b2, read key, read val), fmt_err_code)
         _ = try file_append_buf(read tmp, read b2)
     } close buf_free(take b2)
     try file_sync(read tmp)

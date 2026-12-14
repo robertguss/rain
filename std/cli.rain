@@ -53,6 +53,35 @@ fn starts_with_dash(s: read Bytes) -> Bool {
     return s[0] == '-'
 }
 
+fn list_contains_bytes(xs: read List(Bytes), needle: read Bytes) -> Bool {
+    for item in read xs {
+        if bytes_eq(read item, read needle) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn has_flag_with(args: read List(Bytes), value_opts: read List(Bytes), flag: read Bytes) -> Bool {
+    var skip_next = false
+    for a in read args {
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if bytes_eq(read a, "--") {
+            return false
+        }
+        if bytes_eq(read a, read flag) {
+            return true
+        }
+        if list_contains_bytes(read value_opts, read a) {
+            skip_next = true
+        }
+    }
+    return false
+}
+
 pub fn has_flag(args: read List(Bytes), flag: read Bytes) -> Bool {
     for a in read args {
         if bytes_eq(read a, "--") {
@@ -63,6 +92,40 @@ pub fn has_flag(args: read List(Bytes), flag: read Bytes) -> Bool {
         }
     }
     return false
+}
+
+pub fn get_option_with(args: read List(Bytes), value_opts: read List(Bytes), key: read Bytes) -> Result(Bytes, CliError) {
+    let kl = bytes_len(read key)
+    var skip_next = false
+    for i, a in read args {
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if bytes_eq(read a, "--") {
+            return err(CliError.NotFound)
+        }
+        if bytes_eq(read a, read key) {
+            return map_err(list_get(read args, i +% 1), |e| {
+                if e == 2 {
+                    return CliError.Oom
+                }
+                return CliError.MissingValue
+            })
+        }
+        let al = bytes_len(read a)
+        if al > kl and try map_err(bytes_byte_at(read a, kl), cli_oom) == '=' {
+            let pfx = try map_err(bytes_slice(read a, 0, kl), cli_oom)
+            if slice_eq_bytes(pfx, read key) {
+                let val_sl = try map_err(bytes_slice(read a, kl +% 1, al -% (kl +% 1)), cli_oom)
+                return map_err(bytes_from_slice(val_sl), cli_oom)
+            }
+        }
+        if list_contains_bytes(read value_opts, read a) {
+            skip_next = true
+        }
+    }
+    return err(CliError.NotFound)
 }
 
 pub fn get_option(args: read List(Bytes), key: read Bytes) -> Result(Bytes, CliError) {
@@ -100,6 +163,52 @@ fn is_positional(a: read Bytes, raw_mode: inout Bool) -> Bool {
         return false
     }
     return not starts_with_dash(read a)
+}
+
+pub fn positional_count_with(args: read List(Bytes), value_opts: read List(Bytes)) -> Int {
+    var cnt = 0
+    var raw_mode = false
+    var skip_next = false
+    for a in read args {
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if not raw_mode and list_contains_bytes(read value_opts, read a) {
+            skip_next = true
+            continue
+        }
+        if is_positional(read a, inout raw_mode) {
+            cnt = cnt +% 1
+        }
+    }
+    return cnt
+}
+
+pub fn positional_at_with(args: read List(Bytes), value_opts: read List(Bytes), idx: Int) -> Result(Bytes, CliError) {
+    if idx < 0 {
+        return err(CliError.OutOfRange)
+    }
+    var cur = 0
+    var raw_mode = false
+    var skip_next = false
+    for i, a in read args {
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if not raw_mode and list_contains_bytes(read value_opts, read a) {
+            skip_next = true
+            continue
+        }
+        if is_positional(read a, inout raw_mode) {
+            if cur == idx {
+                return map_err(list_get(read args, i), cli_oom)
+            }
+            cur = cur +% 1
+        }
+    }
+    return err(CliError.NotFound)
 }
 
 pub fn positional_count(args: read List(Bytes)) -> Int {
@@ -147,38 +256,41 @@ fn cli_err_code(e: CliError) -> Int {
     }
 }
 
-test "cli_flags_options_and_positionals" {
-    match list_new(Bytes, 8) {
-        ok(a0) => {
-            with var args = a0 {
-                _ = list_push(inout args, "--verbose")
-                _ = list_push(inout args, "--port=8080")
-                _ = list_push(inout args, "--host")
-                _ = list_push(inout args, "127.0.0.1")
-                _ = list_push(inout args, "serve")
-                _ = list_push(inout args, "--")
-                _ = list_push(inout args, "--not-a-flag")
-                expect(has_flag(read args, "--verbose"))
-                expect(not has_flag(read args, "--not-a-flag"))
-                let p = unwrap_or(get_option(read args, "--port"), "")
-                expect(bytes_eq(read p, "8080"))
-                let h = unwrap_or(get_option(read args, "--host"), "")
-                expect(bytes_eq(read h, "127.0.0.1"))
-                expect(Eq.eq(read unwrap_err_or(get_option(read args, "--missing"), CliError.Oom), read CliError.NotFound))
-                expect_eq(positional_count(read args), 3)
-                expect(bytes_eq(try map_err(positional_at(read args, 0), cli_err_code), "127.0.0.1"))
-                expect(Eq.eq(read unwrap_err_or(positional_at(read args, -1), CliError.Oom), read CliError.OutOfRange))
-                expect(Eq.eq(read unwrap_err_or(positional_at(read args, 3), CliError.Oom), read CliError.NotFound))
-                let p1 = unwrap_or(positional_at(read args, 1), "")
-                expect(bytes_eq(read p1, "serve"))
-                let p2 = unwrap_or(positional_at(read args, 2), "")
-                expect(bytes_eq(read p2, "--not-a-flag"))
-            } close list_free(take args)
-        }
-        err(_) => {
-            expect(false)
-        }
-    }
+test "cli_flags_options_and_schema_aware_positionals" {
+    with var vopts = try list_new(Bytes, 4) {
+        _ = try list_push(inout vopts, "--host")
+        _ = try list_push(inout vopts, "--port")
+        with var args = try list_new(Bytes, 8) {
+            _ = try list_push(inout args, "--verbose")
+            _ = try list_push(inout args, "--port=8080")
+            _ = try list_push(inout args, "--host")
+            _ = try list_push(inout args, "127.0.0.1")
+            _ = try list_push(inout args, "serve")
+            _ = try list_push(inout args, "--")
+            _ = try list_push(inout args, "--not-a-flag")
+            expect(has_flag_with(read args, read vopts, "--verbose"))
+            expect(not has_flag_with(read args, read vopts, "--not-a-flag"))
+            let p = unwrap_or(get_option_with(read args, read vopts, "--port"), "")
+            expect(bytes_eq(read p, "8080"))
+            let h = unwrap_or(get_option_with(read args, read vopts, "--host"), "")
+            expect(bytes_eq(read h, "127.0.0.1"))
+            expect(Eq.eq(read unwrap_err_or(get_option_with(read args, read vopts, "--missing"), CliError.Oom), read CliError.NotFound))
+            expect_eq(positional_count_with(read args, read vopts), 2)
+            expect(bytes_eq(try map_err(positional_at_with(read args, read vopts, 0), cli_err_code), "serve"))
+            expect(bytes_eq(try map_err(positional_at_with(read args, read vopts, 1), cli_err_code), "--not-a-flag"))
+            expect(Eq.eq(read unwrap_err_or(positional_at_with(read args, read vopts, -1), CliError.Oom), read CliError.OutOfRange))
+            expect(Eq.eq(read unwrap_err_or(positional_at_with(read args, read vopts, 2), CliError.Oom), read CliError.NotFound))
+            expect_eq(positional_count(read args), 3)
+        } close list_free(take args)
+        with var args2 = try list_new(Bytes, 4) {
+            _ = try list_push(inout args2, "--host")
+            _ = try list_push(inout args2, "--verbose")
+            _ = try list_push(inout args2, "run")
+            expect(not has_flag_with(read args2, read vopts, "--verbose"))
+            expect_eq(positional_count_with(read args2, read vopts), 1)
+            expect(bytes_eq(try map_err(positional_at_with(read args2, read vopts, 0), cli_err_code), "run"))
+        } close list_free(take args2)
+    } close list_free(take vopts)
     with var args = try list_new(Bytes, 8) {
         _ = try list_push(inout args, "--literal=--")
         _ = try list_push(inout args, "--empty=")

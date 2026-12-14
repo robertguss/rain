@@ -126,6 +126,9 @@ fn decode_sample(doc: read JsonDoc) -> Result(ParsedSample, Int) {
             }
             return ok(ParsedSample { host: host, metric: metric, val: v })
         }
+        JsonVal.JInt(iv) => {
+            return ok(ParsedSample { host: host, metric: metric, val: int_to_float(iv) })
+        }
         _ => {
             return err(BAD_PACKET)
         }

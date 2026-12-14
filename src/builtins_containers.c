@@ -198,6 +198,13 @@ static TypeRef *check_set_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
     return &TY_BOOL;
 }
 
+static bool is_list_mut_place(const Expr *e) {
+    if (e == NULL) { return false; }
+    if (e->kind == EX_VAR && !e->is_const_ref) { return true; }
+    if (e->kind == EX_FIELD) { return is_list_mut_place(e->u.field.base); }
+    return false;
+}
+
 static TypeRef *check_list_basic(Checker *ck, Expr *e, Env *env,
                                  TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
@@ -231,7 +238,7 @@ static TypeRef *check_list_basic(Checker *ck, Expr *e, Env *env,
         diag_add(ck->dl, "R309", e->line, e->col, "expected 1 List argument", "pass List");
         return (is_free || is_clear) ? &TY_UNIT : &TY_INT;
     }
-    if (is_clear && e->u.call.args[0].expr->kind != EX_VAR) {
+    if (is_clear && !is_list_mut_place(e->u.call.args[0].expr)) {
         diag_add(ck->dl, "R302", e->line, e->col, "inout List must be mutable var", "use var");
     }
     ParamMode mode = is_free ? MODE_TAKE : (is_clear ? MODE_INOUT : MODE_READ);
@@ -259,7 +266,7 @@ static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
                  "check list builtin signature");
         return &TY_RES_INT;
     }
-    if (mut_list && e->u.call.args[0].expr->kind != EX_VAR) {
+    if (mut_list && !is_list_mut_place(e->u.call.args[0].expr)) {
         diag_add(ck->dl, "R302", e->line, e->col, "inout List must be mutable var", "use var");
     }
     TypeRef *lt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs,

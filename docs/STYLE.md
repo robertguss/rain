@@ -7,7 +7,7 @@ Rain adapts [TigerBeetle's TigerStyle](https://github.com/tigerbeetle/tigerbeetl
 ## 1. Safety & Control Flow
 
 - **Hard function length cap: `<= 70` lines** per C function in `src/` and `runtime/`. Split large passes by keeping control flow in parent functions and extracting cohesive helpers.
-- **Hard line length cap: `<= 100` columns** across `src/`, `runtime/`, `grammar/`, `tools/`, and `formal/*.py`, using 4-space indentation.
+- **Hard line length cap: `<= 100` columns** across `src/`, `runtime/`, `grammar/`, `tools/`, `site/`, and `formal/*.py`, using 4-space indentation.
 - **Explicit upper bounds on everything:**
   - Every parser and checker recursion tracks `depth` against `RAIN_AST_DEPTH_MAX` (`128`), emitting diagnostic `R003` rather than overflowing the stack.
   - Tables, token streams, arenas, and runtime pools carry explicit hard bounds (`src/rainc.h`, `runtime/rain_rt_internal.h`).
@@ -41,7 +41,7 @@ Rain adapts [TigerBeetle's TigerStyle](https://github.com/tigerbeetle/tigerbeetl
 
 `tests/run_all.py` (`audit_tiger_style` and `audit_zero_comments`) enforces objective rules automatically:
 1. Every C function in `src/` and `runtime/` is `<= 70` lines.
-2. Every line across `src/`, `runtime/`, `grammar/`, `tools/`, and `formal/*.py` is `<= 100` columns, with zero compound `assert(a && b)` statements in `src/` and `runtime/`.
-3. Zero code comments across `src/`, `runtime/`, `tools/`, `grammar/` (excluding `reject/` fixtures), `formal/`, `examples/`, `std/`, `benchmarks/`, and `tests/`, plus `rain format --check --forbid-comments` across all tracked `.rain` files.
+2. Every line across `src/`, `runtime/`, `grammar/`, `tools/`, `site/`, and `formal/*.py` is `<= 100` columns, with zero compound `assert(a && b)` statements in `src/` and `runtime/`.
+3. Zero code comments across `src/`, `runtime/`, `tools/`, `grammar/` (excluding `reject/` fixtures), `formal/`, `examples/`, `std/`, `benchmarks/`, `site/`, and `tests/`, plus `rain format --check --forbid-comments` across all tracked `.rain` files.
 4. Zero compiler warnings under `-std=c17 -Wall -Wextra -Werror` and clean execution under ASan + UBSan.
 5. Zero bytes of build artifacts left in the repository.

@@ -6,7 +6,7 @@ Rain compiles to C17 via a zero-dependency C17 compiler (`rainc`) and C17 runtim
 
 **[Documentation Site](https://robertguss.github.io/rain/)** · **[Language Reference](docs/REFERENCE.md)** · **[Charter](docs/CHARTER.md)** · **[Roadmap](docs/ROADMAP.md)** · **[TigerStyle](docs/STYLE.md)**
 
-> **Status: Experimental Pre-1.0 (`0.8.2-dev`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Not ready for production or external developer adoption. Rain is executing an audit-driven remediation roadmap ([`docs/ROADMAP.md`](docs/ROADMAP.md)): **Phases 0–2** (Stage-0 soundness & runtime/crypto fixes, `stage1/` pruning, Stage-0 hygiene, `< 2` minute fast-tier verification, hardened VOPR invariants, multi-module `--emit-certs` completeness, strengthened TLA+/Lean audits, and reproducible benchmarks) are complete; **Phases 3–4** remain (maturing runtime resilience, tooling, and general-purpose `std/`, plus the deferred self-hosting decision gate).
+> **Status: Experimental Pre-1.0 (`0.8.2-dev`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Not ready for production or external developer adoption. Rain is executing an audit-driven remediation roadmap ([`docs/ROADMAP.md`](docs/ROADMAP.md)): **Phases 0–3** (Stage-0 soundness & runtime/crypto fixes, `stage1/` pruning, Stage-0 hygiene, `< 2` minute fast-tier verification, hardened VOPR invariants, multi-module `--emit-certs` completeness, strengthened TLA+/Lean audits, reproducible benchmarks, `Evented` runtime hardening with zero `--release` alloc atomics & unified 1M FD / 2-VMA stacks, cached/debounced `rain lsp`, compiler-backed `rain diff`, hardened `rain mcp`, and generalized `std/` modules) are complete; **Phase 4** remains (self-hosting decision gate).
 
 ---
 
@@ -62,7 +62,7 @@ Two concurrent tasks acquire `(alice, bob)` and `(bob, alice)` in opposite order
 ## Architecture & Current Reality
 
 - **Memory model:** Flat call-site modes (`read`, `inout`, `take`), signature-only lexical regions (`[r]`), 32-byte SSO auto-dropped `Bytes`, monotonic `Arena(T)` + generational `Pool(T)`, and must-consume `Linear` resources (`with ... close`, `defer`).
-- **Concurrency & capabilities:** Scoped `with cown` + `when`, structured `scope { spawn ... }` over cooperative M:N fibers (`epoll` on Linux, `kqueue` on macOS), and lexical effect clauses (`with Net, Files, Clock, Env, Stdio, Entropy, Process, Signal, Ffi, Panic`) with real OS handlers restricted to the entry module. *(Runtime blocking-syscall and `abort()` cleanup is slated for Phase 3.)*
+- **Concurrency & capabilities:** Scoped `with cown` + `when`, structured `scope { spawn ... }` over cooperative M:N fibers (`handle Net with Evented` over `epoll` on Linux / `kqueue` on macOS, unified `1,048,576` FD ceiling, 2-VMA bottom-guard fiber stacks, zero `--release` alloc atomics, async DNS offload across all addr-based net calls), and lexical effect clauses (`with Net, Files, Clock, Env, Stdio, Entropy, Process, Signal, Ffi, Panic`) with real OS handlers restricted to the entry module.
 - **Built-in deterministic simulator (`rain sim`):** Single-token cooperative scheduler injecting simulated network, file, clock, crash, and OOM faults with 1-minimal trace shrinking and fail-loud `RAIN_SIM_EV_MAX` (`4,096`) overflow detection (`rc=98`). Note that `edge_proxy` / `tls_kit` simulation runs **plaintext-transport proxy VOPR** for bit-for-bit determinism, while real OpenSSL 3 TLS 1.3 is verified natively under ASan/UBSan and TSan.
 - **Compiler & toolchain:** Zero-dependency C17 Stage-0 compiler ([`src/`](src/)) + C17 runtime archive ([`runtime/`](runtime/)), invoked by a Python 3 CLI ([`tools/rain.py`](tools/rain.py)) requiring `clang` and `ar` on macOS (Apple Silicon) or Linux. All build artifacts live in `$RAIN_CACHE_DIR` (`~/.cache/rain`), leaving `0` bytes in your repo.
 - **Formal models & verification (`formal/`, `grammar/`):**
@@ -129,7 +129,7 @@ RAIN_CC=clang UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/run_all.py
 | `rain format [--check\|--write] [--forbid-comments] [FILE...]` | Format Rain source into canonical style |
 | `rain doc [--json] [--out DIR] FILE_OR_DIR` | Generate Markdown or JSON API docs from `rainc inspect --json` |
 | `rain inspect [--json] FILE` / `lsp` | Semantic inspection and stdio Language Server |
-| `rain lock` / `diff` / `mcp` | Dependency lockfile (path/pinned-git-SHA), token diff, and stdio MCP server |
+| `rain lock` / `diff` / `mcp` | Dependency lockfile (path/pinned-git-SHA), compiler-backed semantic/capability diff, and validated stdio MCP server |
 
 ---
 

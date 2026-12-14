@@ -8,8 +8,8 @@ This document is the locked macro remediation roadmap for Rain (`0.8.2-dev`, unb
 
 ## Current Baseline (`0.8.2-dev`)
 
-- **Working core:** Zero-dependency C17 Stage-0 compiler (`22` `src/*.c` modules with declarative `211`-entry builtin registry, high-water `RainArena` scratch tracking, and multi-module `--emit-certs` with `R902` site completeness), extracted C17 runtime archive (`11` `runtime/*.c` modules with fail-loud `RAIN_SIM_EV_MAX` overflow), global content-addressed LRU cache (`~/.cache/rain`, `0` bytes repo bloat), relocatable CLI (`bin/rain`, `tools/install_prefix.py`, `packaging/homebrew/rain.rb`), audited FFI manifest/constructor/FP-state checks, entry-module OS capability enforcement, uninstantiated generic template checking, GNU Bison IELR(1) conflict-freedom oracle with differential `src/parse.c` parity, `38` locked Lean 4 theorems (`33` core proofs + `5` structural lemmas, `18` tamper checks), strengthened dual TLA+ TLC models (`4` negative ablations), reproducible `benchmarks/` harness, `12` pure-Rain `std/` modules, `43` examples passing under ASan/UBSan/TSan and mutation-tested VOPR simulation, and a `~2` minute `--tier fast` verification loop (`131.3s` with all Phase 2 suites).
-- **Remaining remediation backlog (Phases 3–4):** Runtime resilience (`IoUring`/blocking syscalls, `--release` alloc atomics, musl `proc_run`, FD/VMA limits, `abort()` cleanup), tooling (`rain lsp`/`diff`/`mcp`), general-purpose `std/` cleanup, and the deferred Phase 4 self-hosting decision gate.
+- **Working core:** Zero-dependency C17 Stage-0 compiler (`22` `src/*.c` modules with declarative `211`-entry builtin registry, high-water `RainArena` scratch tracking, AST/handler-aware `rainc inspect --json`, and multi-module `--emit-certs` with `R902` site completeness), extracted C17 runtime archive (`11` `runtime/*.c` modules with `Evented` `epoll`/`kqueue` reactor, zero `--release` alloc atomics, Linux `close_range`/`/proc/self/fd` `proc_run` fallback, offloaded DNS across all addr-based net calls, unified `1,048,576` FD ceiling, 2-VMA bottom-guard fiber stacks, and fail-loud `RAIN_SIM_EV_MAX` overflow), global content-addressed LRU cache (`~/.cache/rain`, `0` bytes repo bloat), relocatable CLI (`bin/rain`, `tools/install_prefix.py`, `packaging/homebrew/rain.rb`), cached/debounced `rain lsp` with unqualified completions, compiler-backed `rain diff` with body handler escalation auditing, schema-validated/timed `rain mcp`, separate `site/build.py` docs builder, audited FFI manifest/constructor/FP-state checks, entry-module OS capability enforcement, uninstantiated generic template checking, GNU Bison IELR(1) conflict-freedom oracle with differential `src/parse.c` parity, `38` locked Lean 4 theorems (`33` core proofs + `5` structural lemmas, `18` tamper checks), strengthened dual TLA+ TLC models (`4` negative ablations), reproducible `benchmarks/` harness, `12` general-purpose pure-Rain `std/` modules, `43` examples passing under ASan/UBSan/TSan and mutation-tested VOPR simulation, and a `~2` minute `--tier fast` verification loop.
+- **Remaining roadmap (Phase 4):** Deferred self-hosting decision gate (evaluate whether Rain needs a self-hosted compiler versus maintaining the compact C17 `rainc`).
 
 ---
 
@@ -21,7 +21,7 @@ Closed every reproduced safe-Rain soundness bug, fixed immediate runtime/crypto 
   - Clear `env->cown_neq_a/b` on shadowing bindings in `env_push` (`src/check.c`) — closes live safe-Rain heap-UAF via `when (a, b)` aliasing.
   - Reject wildcard `_` match arms covering any uncovered linear variant with `R201` (`src/check_stmt.c`, formerly `src/check_v02.c`) — closes live linear resource leak.
   - Reject `arena_removed && arena_infallible` contradictions across `if/else`, `match`, loop, `continue`/`break`, and closure joins via `merge_arena_monotonic` (`src/check.c`, `src/check_stmt.c`, `src/closure.c`) — closes live monotonic `Arena` ABA/leak bypass.
-  - Restrict all real OS capability handlers (`OsFiles`, `OsProcess`, `OsEnv`, `OsClock`, `OsStdio`, `OsEntropy`, `OsSignal`, `Blocking`, `IoUring`, `Loopback`, `AuditedFfi`) to the entry module (`src/check.c`) and delete dead unenforced `EFF_ALLOC`.
+  - Restrict all real OS capability handlers (`OsFiles`, `OsProcess`, `OsEnv`, `OsClock`, `OsStdio`, `OsEntropy`, `OsSignal`, `Blocking`, `Evented` [formerly `IoUring`], `Loopback`, `AuditedFfi`) to the entry module (`src/check.c`) and delete dead unenforced `EFF_ALLOC`.
   - Check uninstantiated local generic functions, structs, and enums via opaque placeholder specializations truncated before C emission and excluded from `--emit-certs` (`src/mono.c`, `src/trait.c`, `src/check.c`, `src/interval.c`).
   - Fix `.raini` string constant double-escaping in `src/emit_iface.c` (`emit_iface_str_lit`, extracted from `src/emit_rt.c` in Phase 1).
 - [x] **Immediate runtime & crypto fixes (`runtime/`, `std/crypto.rain`):**
@@ -66,30 +66,31 @@ Replaced weakened checks with mutation-tested invariants, multi-module certifica
 
 ---
 
-## Phase 3 — Runtime Resilience, Real Tooling & General-Purpose `std/` *(Next — requires `/plan`)*
+## Phase 3 — Runtime Resilience, Real Tooling & General-Purpose `std/` *(Complete)*
 
-Turn prototype runtime, editor tooling, and workload-shaped `std/` modules into dependable systems foundations.
+Turned prototype runtime, editor tooling, and workload-shaped `std/` modules into dependable systems foundations.
 
-- [ ] **Runtime hardening (`runtime/`):**
-  - Rename `IoUring` handler to `Evented` (or implement real Linux `io_uring`), and document or offload blocking syscalls (`File`, `Dir`, `proc_run`, remaining `getaddrinfo` calls).
-  - Guard `rain_alloc_inc`/`dec` behind `#ifdef RAIN_CHECK_LEAKS` (removing global `seq_cst` atomic contention in `--release`).
-  - Fix Linux `proc_run` descriptor-closing fallback (`close_range` / `/proc/self/fd`) so musl and older glibc work.
-  - Unify FD table ceilings across TCP/UDP/reactor, address Linux `vm.max_map_count` fiber stack VMA cliff, and convert host/capacity `abort()` sites reachable from `Panic`-free Rain into recoverable errors or explicit documented resource-exhaustion contracts.
-- [ ] **Tooling cleanup (`tools/`):**
-  - Fix `tools/rain_lsp.py` to reuse `.raini` caches and debounce edits instead of spawning uncached subprocess storms per keystroke; expand completion beyond `UpperIdent.`.
-  - Rebuild `tools/rain_diff.py` on `rainc inspect --json` (including body capability analysis) or delete it; add timeouts and argument validation to `tools/rain_mcp.py` or drop it; move the static site builder (`tools/rain_docs*.py`) out of `tools/`.
-- [ ] **General-purpose `std/` (`std/`):**
-  - Move Redis RESP2 helpers out of `std/fmt.rain` into `examples/workloads/resp_db.rain`; fix unreachable `FmtError.Oom`.
-  - Generalize `std/log.rain` beyond hardcoded `req_id`/`latency_ms` fields.
-  - Add schema-aware option parsing to `std/cli.rain` (fixing `--opt val pos` positional corruption).
-  - Add custom request/response headers to `std/http.rain` and fix `reason_phrase` fallback mapping.
-  - Add JSON construction, object-key iteration, and 64-bit integer fidelity to `std/json.rain`.
-  - Replace `std/sort.rain`'s 20-variable stack ladder and 21-bit index packing with safe bounds.
-- [ ] **Exit gate:** Non-demo systems programs run cleanly under load without hitting artificial 16 MiB/abort cliffs, `rain lsp` stays responsive on multi-module projects, and `std/` APIs cover real general-purpose use cases cleanly.
+- [x] **Runtime hardening (`runtime/`, `src/`):**
+  - Renamed the `IoUring` Net handler to `Evented` (`src/check.c`, `src/emit_c.c`, `examples/`, `tests/`), offloaded `tcp_listen_addr`, `udp_bind_addr`, and `udp_send_to_addr` onto `rain_dns_getaddrinfo_fiber` (`rain_getaddrinfo_dispatch` in `runtime/rain_rt_os.c`), and documented synchronous blocking syscalls (`File`, `Dir`, `proc_run`, `stdio`) and irreducible host-OOM `abort()` contracts in `docs/REFERENCE.md`.
+  - Guarded `rain_alloc_inc`/`rain_alloc_dec` and `g_rain_live_allocs`/`rain_leak_dtor` behind `#ifndef RAIN_RELEASE` (`runtime/rain_rt.h`, `runtime/rain_rt_core.c`) and passed `-DRAIN_RELEASE` in `tools/rain.py`, eliminating global `seq_cst` atomic contention in `--release` binaries.
+  - Added Linux `rain_proc_close_fds_from` (`SYS_close_range` -> `/proc/self/fd` -> `_SC_OPEN_MAX`) + `rain_proc_spawn_fork` fallback in `runtime/rain_rt_os.c` so musl and older glibc execute `proc_run` without leaking FDs.
+  - Unified TCP/UDP/Unix/reactor FD ceilings at `RAIN_FD_CAP_MAX = 1,048,576` with a lock-free 2-level timeout page table (`runtime/rain_rt_sys.c`), switched fiber stacks to 2-VMA bottom-only guard pages (`RAIN_FIBER_STACK_BYTES + guard`) with `RAIN_FIBER_REUSE = 64` and actionable `stderr` diagnostics on `mmap` failure (`runtime/rain_rt_fiber_ctx.c`).
+- [x] **Tooling cleanup (`tools/`, `site/`, `src/inspect.c`):**
+  - Moved the static docs site builder out of `tools/` into `site/` (`site/build.py`, `site/assets.py`, `site/md.py`) and enforced `site/` under zero-comment and `<= 100`-col TigerStyle lint.
+  - Upgraded `tools/rain_lsp.py` with persistent content-addressed `.raini` + export caching under `$RAIN_CACHE_DIR/lsp_ifaces/` (1 `rainc` invocation per warm edit), `LspStreamReader` `select`-based burst `didChange` coalescing, and unqualified completion for local symbols, imported modules/types/consts, and Rain keywords.
+  - Extended `src/inspect.c` with `"impls"`, `"handlers"`, trait `"methods"`, function `"extern"`, and const `"value"`, rebuilt `tools/rain_diff.py` on `rainc inspect --json` (adding `handler_deltas` live OS capability escalation detection), and hardened `tools/rain_mcp.py` with strict schema/range validation and configurable subprocess timeouts (`RAIN_MCP_TIMEOUT`).
+- [x] **General-purpose `std/` (`std/`):**
+  - Moved RESP2 helpers out of `std/fmt.rain` into `examples/workloads/resp_db.rain`, fixed inverted `FmtError.Oom` (`code == 2`) mapping, and added general-purpose `append_slice`/`append_bytes`/`append_int`/`append_float`/`append_bool`/`append_line`.
+  - Generalized `std/log.rain` with `LogVal` (`LStr`/`LInt`/`LBool`), `LogField`, `write_fields`/`emit_fields_stdio`, and `write_msg`/`emit_msg_stdio`.
+  - Added schema-aware `positional_count_with`, `positional_at_with`, `get_option_with`, and `has_flag_with` to `std/cli.rain` (fixing `--opt val pos` positional corruption).
+  - Fixed `std/http.rain`'s `reason_phrase` fallback (standard RFC 9110 codes + empty phrase `""` for unknown codes) and added `HttpHeader`, `write_response_headers`, and `request_with_headers` with strict CRLF/framing-injection rejection (`HttpError.Malformed`).
+  - Added `JsonVal.JInt(Int)` (exact 64-bit integer fidelity), `as_int`/`as_float`, `obj_len`/`obj_entry_at`, document builder (`new_doc`, `add_*`, `set_root`), and `stringify` to `std/json.rain` (enabled by mutating struct `List` fields in `src/builtins_containers.c`).
+  - Replaced `std/sort.rain`'s 20-variable stack ladder and 21-bit packed indices with zero-allocation bounded-depth recursive introsort (`sort_range`, `sort_range_by`, `<= 63` stack frames, strict `O(n log n)` bad-split heapsort fallback).
+- [x] **Exit gate:** Permanent suites [`tests/pr13_phase3_runtime_tooling.py`](../tests/pr13_phase3_runtime_tooling.py) and [`tests/pr14_phase3_stdlib.py`](../tests/pr14_phase3_stdlib.py) wired into `tests/run_all.py`; full `tests/run_all.py --tier fast` passed with ASan/UBSan/TSan, `0` comments, TigerStyle, and `0` bytes repo bloat.
 
 ---
 
-## Phase 4 — Self-Hosting Decision Gate (`0.10+`) *(Deferred)*
+## Phase 4 — Self-Hosting Decision Gate (`0.10+`) *(Next — requires decision gate)*
 
 Only after Phases 0–3 stabilize Stage-0 semantics, runtime contracts, and `std/`:
 

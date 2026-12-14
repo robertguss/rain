@@ -18,6 +18,7 @@ pub enum JsonError {
 pub enum JsonVal {
     JNull,
     JBool(Bool),
+    JInt(Int),
     JNum(Float64),
     JStr(Bytes),
     JArr(Int, Int),
@@ -64,6 +65,151 @@ pub fn root_idx(doc: read JsonDoc) -> Int {
 
 pub fn get_node(doc: read JsonDoc, idx: Int) -> Result(JsonVal, JsonError) {
     return map_err(list_get(read doc.nodes, idx), json_list_error)
+}
+
+pub fn as_int(v: JsonVal) -> Result(Int, JsonError) {
+    match v {
+        JsonVal.JInt(n) => {
+            return ok(n)
+        }
+        _ => {
+            return err(JsonError.InvalidType)
+        }
+    }
+}
+
+pub fn as_float(v: JsonVal) -> Result(Float64, JsonError) {
+    match v {
+        JsonVal.JNum(f) => {
+            return ok(f)
+        }
+        JsonVal.JInt(n) => {
+            return ok(int_to_float(n))
+        }
+        _ => {
+            return err(JsonError.InvalidType)
+        }
+    }
+}
+
+pub fn new_doc() -> Result(JsonDoc, JsonError) {
+    var nodes = try map_err(list_new(JsonVal, 16), json_oom)
+    match list_new(Int, 16) {
+        err(_) => {
+            list_free(take nodes)
+            return err(JsonError.Oom)
+        }
+        ok(arr0) => {
+            var arr_items = arr0
+            match list_new(JsonEntry, 16) {
+                err(_) => {
+                    list_free(take arr_items)
+                    list_free(take nodes)
+                    return err(JsonError.Oom)
+                }
+                ok(obj_entries) => {
+                    return ok(JsonDoc { nodes: nodes, arr_items: arr_items, obj_entries: obj_entries, root: -1 })
+                }
+            }
+        }
+    }
+}
+
+pub fn set_root(doc: inout JsonDoc, idx: Int) -> Result(Unit, JsonError) {
+    if idx < 0 or idx >= list_len(read doc.nodes) {
+        return err(JsonError.OutOfBounds)
+    }
+    doc.root = idx
+    return ok(())
+}
+
+pub fn add_null(doc: inout JsonDoc) -> Result(Int, JsonError) {
+    return map_err(list_push(inout doc.nodes, JsonVal.JNull()), json_oom)
+}
+
+pub fn add_bool(doc: inout JsonDoc, v: Bool) -> Result(Int, JsonError) {
+    return map_err(list_push(inout doc.nodes, JsonVal.JBool(v)), json_oom)
+}
+
+pub fn add_int(doc: inout JsonDoc, v: Int) -> Result(Int, JsonError) {
+    return map_err(list_push(inout doc.nodes, JsonVal.JInt(v)), json_oom)
+}
+
+pub fn add_num(doc: inout JsonDoc, v: Float64) -> Result(Int, JsonError) {
+    return map_err(list_push(inout doc.nodes, JsonVal.JNum(v)), json_oom)
+}
+
+pub fn add_str(doc: inout JsonDoc, s: read Bytes) -> Result(Int, JsonError) {
+    let sl = try map_err(bytes_slice(read s, 0, bytes_len(read s)), json_oom)
+    if not Utf8.is_valid(sl) {
+        return err(JsonError.InvalidUnicode)
+    }
+    let copy = try map_err(bytes_from_slice(sl), json_oom)
+    return map_err(list_push(inout doc.nodes, JsonVal.JStr(copy)), json_oom)
+}
+
+pub fn add_arr(doc: inout JsonDoc, items: read List(Int)) -> Result(Int, JsonError) {
+    let n_nodes = list_len(read doc.nodes)
+    for item in read items {
+        if item < 0 or item >= n_nodes {
+            return err(JsonError.OutOfBounds)
+        }
+    }
+    let start = list_len(read doc.arr_items)
+    let cnt = list_len(read items)
+    for item in read items {
+        _ = try map_err(list_push(inout doc.arr_items, item), json_oom)
+    }
+    return map_err(list_push(inout doc.nodes, JsonVal.JArr(start, cnt)), json_oom)
+}
+
+pub fn add_obj(doc: inout JsonDoc, entries: read List(JsonEntry)) -> Result(Int, JsonError) {
+    let n_nodes = list_len(read doc.nodes)
+    let cnt = list_len(read entries)
+    for k in 0 .. cnt {
+        let ent = try map_err(list_get(read entries, k), json_oom)
+        if ent.val_idx < 0 or ent.val_idx >= n_nodes {
+            return err(JsonError.OutOfBounds)
+        }
+        let ek = ent.key
+        let ksl = try map_err(bytes_slice(read ek, 0, bytes_len(read ek)), json_oom)
+        if not Utf8.is_valid(ksl) {
+            return err(JsonError.InvalidUnicode)
+        }
+    }
+    let start = list_len(read doc.obj_entries)
+    for k in 0 .. cnt {
+        let ent = try map_err(list_get(read entries, k), json_oom)
+        _ = try map_err(list_push(inout doc.obj_entries, ent), json_oom)
+    }
+    return map_err(list_push(inout doc.nodes, JsonVal.JObj(start, cnt)), json_oom)
+}
+
+pub fn obj_len(doc: read JsonDoc, obj_idx: Int) -> Result(Int, JsonError) {
+    let v = try map_err(list_get(read doc.nodes, obj_idx), json_list_error)
+    match v {
+        JsonVal.JObj(_, cnt) => {
+            return ok(cnt)
+        }
+        _ => {
+            return err(JsonError.InvalidType)
+        }
+    }
+}
+
+pub fn obj_entry_at(doc: read JsonDoc, obj_idx: Int, pos: Int) -> Result(JsonEntry, JsonError) {
+    let v = try map_err(list_get(read doc.nodes, obj_idx), json_list_error)
+    match v {
+        JsonVal.JObj(start, cnt) => {
+            if pos < 0 or pos >= cnt {
+                return err(JsonError.OutOfBounds)
+            }
+            return map_err(list_get(read doc.obj_entries, start +% pos), json_list_error)
+        }
+        _ => {
+            return err(JsonError.InvalidType)
+        }
+    }
 }
 
 pub fn arr_len(doc: read JsonDoc, arr_idx: Int) -> Result(Int, JsonError) {
@@ -250,9 +396,10 @@ fn parse_string[r](s: Slice(r), pos: inout Int) -> Result(Bytes, JsonError) {
     } close buf_free(take out)
 }
 
-fn parse_number[r](s: Slice(r), pos: inout Int) -> Result(Float64, JsonError) {
+fn parse_number_val[r](s: Slice(r), pos: inout Int) -> Result(JsonVal, JsonError) {
     let n = slice_len(s)
     let start = pos
+    var is_float = false
     if pos >= 0 and pos < n and s[pos] == 45 {
         pos = pos +% 1
     }
@@ -272,6 +419,7 @@ fn parse_number[r](s: Slice(r), pos: inout Int) -> Result(Float64, JsonError) {
         return err(JsonError.InvalidNumber)
     }
     if pos >= 0 and pos < n and s[pos] == 46 {
+        is_float = true
         pos = pos +% 1
         let d0 = pos
         while pos >= 0 and pos < n {
@@ -285,6 +433,7 @@ fn parse_number[r](s: Slice(r), pos: inout Int) -> Result(Float64, JsonError) {
         }
     }
     if pos >= 0 and pos < n and (s[pos] == 101 or s[pos] == 69) {
+        is_float = true
         pos = pos +% 1
         if pos >= 0 and pos < n and (s[pos] == 43 or s[pos] == 45) {
             pos = pos +% 1
@@ -303,7 +452,17 @@ fn parse_number[r](s: Slice(r), pos: inout Int) -> Result(Float64, JsonError) {
     if start < 0 or pos < start or pos > n {
         return err(JsonError.InvalidNumber)
     }
-    return map_err(slice_parse_float(s[start .. pos]), json_num_err)
+    if not is_float {
+        match slice_parse_int(s[start .. pos]) {
+            ok(iv) => {
+                return ok(JsonVal.JInt(iv))
+            }
+            err(_) => {
+            }
+        }
+    }
+    let fv = try map_err(slice_parse_float(s[start .. pos]), json_num_err)
+    return ok(JsonVal.JNum(fv))
 }
 
 fn match_lit[r](s: Slice(r), pos: inout Int, lit: Slice(static)) -> Bool {
@@ -432,8 +591,8 @@ fn parse_val[r](s: Slice(r), pos: inout Int, nodes: inout List(JsonVal), arr_ite
             return map_err(list_push(inout nodes, JsonVal.JObj(start, cnt)), json_oom)
         } close list_free(take ents)
     }
-    let fv = try parse_number(s, inout pos)
-    return map_err(list_push(inout nodes, JsonVal.JNum(fv)), json_oom)
+    let nv = try parse_number_val(s, inout pos)
+    return map_err(list_push(inout nodes, nv), json_oom)
 }
 
 pub fn parse[r](s: Slice(r)) -> Result(JsonDoc, JsonError) {
@@ -529,6 +688,9 @@ fn encode_node(doc: read JsonDoc, idx: Int, out: inout ByteBuf, depth: Int) -> R
             }
             return map_err(buf_append_slice(inout out, str_slice("false")), json_oom)
         }
+        JsonVal.JInt(iv) => {
+            return map_err(buf_append_int(inout out, iv), json_oom)
+        }
         JsonVal.JNum(f) => {
             if not float_is_finite(f) {
                 return map_err(buf_append_slice(inout out, str_slice("null")), json_oom)
@@ -563,6 +725,10 @@ fn encode_node(doc: read JsonDoc, idx: Int, out: inout ByteBuf, depth: Int) -> R
             return map_err(buf_push_byte(inout out, 125), json_oom)
         }
     }
+}
+
+pub fn stringify(doc: read JsonDoc, idx: Int, out: inout ByteBuf) -> Result(Unit, JsonError) {
+    return encode_node(read doc, idx, inout out, 0)
 }
 
 pub fn encode(doc: read JsonDoc, out: inout ByteBuf) -> Result(Unit, JsonError) {

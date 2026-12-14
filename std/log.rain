@@ -9,6 +9,17 @@ pub enum LogError {
     Oom
 }
 
+pub enum LogVal {
+    LStr(Bytes),
+    LInt(Int),
+    LBool(Bool)
+}
+
+pub struct LogField {
+    key: Bytes,
+    val: LogVal
+}
+
 fn log_oom(code: Int) -> LogError {
     return LogError.Oom
 }
@@ -41,15 +52,39 @@ fn append_string(text: read Bytes, out: inout ByteBuf) -> Result(Unit, LogError)
     return map_err(buf_push_byte(inout out, 34), log_oom)
 }
 
-fn render(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: Int, timestamp: Int, out: inout ByteBuf) -> Result(Unit, LogError) {
+fn append_val(v: LogVal, out: inout ByteBuf) -> Result(Unit, LogError) {
+    match v {
+        LogVal.LStr(s) => {
+            return append_string(read s, inout out)
+        }
+        LogVal.LInt(n) => {
+            return map_err(buf_append_int(inout out, n), log_oom)
+        }
+        LogVal.LBool(b) => {
+            if b {
+                return map_err(buf_append_slice(inout out, str_slice("true")), log_oom)
+            }
+            return map_err(buf_append_slice(inout out, str_slice("false")), log_oom)
+        }
+    }
+}
+
+fn render_fields(level: read Bytes, msg: read Bytes, fields: read List(LogField), timestamp: Int, out: inout ByteBuf) -> Result(Unit, LogError) {
     try map_err(buf_append_slice(inout out, str_slice("{\"level\":")), log_oom)
     try append_string(read level, inout out)
     try map_err(buf_append_slice(inout out, str_slice(",\"msg\":")), log_oom)
     try append_string(read msg, inout out)
-    try map_err(buf_append_slice(inout out, str_slice(",\"req_id\":")), log_oom)
-    try map_err(buf_append_int(inout out, req_id), log_oom)
-    try map_err(buf_append_slice(inout out, str_slice(",\"latency_ms\":")), log_oom)
-    try map_err(buf_append_int(inout out, latency_ms), log_oom)
+    let n = list_len(read fields)
+    for i in 0 .. n {
+        let f = try map_err(list_get(read fields, i), log_oom)
+        if bytes_len(read f.key) == 0 {
+            return err(LogError.InvalidField)
+        }
+        try map_err(buf_push_byte(inout out, 44), log_oom)
+        try append_string(read f.key, inout out)
+        try map_err(buf_push_byte(inout out, 58), log_oom)
+        try append_val(f.val, inout out)
+    }
     if timestamp >= 0 {
         try map_err(buf_append_slice(inout out, str_slice(",\"timestamp_ms\":")), log_oom)
         try map_err(buf_append_int(inout out, timestamp), log_oom)
@@ -57,18 +92,18 @@ fn render(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: Int, time
     return map_err(buf_push_byte(inout out, 125), log_oom)
 }
 
-pub fn write_event(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: Int, out: inout ByteBuf) -> Result(Unit, LogError) {
+pub fn write_fields(level: read Bytes, msg: read Bytes, fields: read List(LogField), out: inout ByteBuf) -> Result(Unit, LogError) {
     with var line = try map_err(buf_new(128), log_oom) {
-        try render(read level, read msg, req_id, latency_ms, -1, inout line)
+        try render_fields(read level, read msg, read fields, -1, inout line)
         try map_err(buf_push_byte(inout line, 10), log_oom)
         let sl = try map_err(buf_slice(read line, 0, buf_len(read line)), log_oom)
         return map_err(buf_append_slice(inout out, sl), log_oom)
     } close buf_free(take line)
 }
 
-pub fn emit_stdio(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: Int) -> Result(Int, LogError) with Clock, Stdio {
+pub fn emit_fields_stdio(level: read Bytes, msg: read Bytes, fields: read List(LogField)) -> Result(Int, LogError) with Clock, Stdio {
     with var line = try map_err(buf_new(128), log_oom) {
-        try render(read level, read msg, req_id, latency_ms, clock_wall_ms(), inout line)
+        try render_fields(read level, read msg, read fields, clock_wall_ms(), inout line)
         let sl = try map_err(buf_slice(read line, 0, buf_len(read line)), log_oom)
         let text = try map_err(bytes_from_slice(sl), log_oom)
         let sent = stdio_write(read text)
@@ -77,6 +112,34 @@ pub fn emit_stdio(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: I
         }
         return ok(sent)
     } close buf_free(take line)
+}
+
+pub fn write_msg(level: read Bytes, msg: read Bytes, out: inout ByteBuf) -> Result(Unit, LogError) {
+    with var empty = try map_err(list_new(LogField, 1), log_oom) {
+        return write_fields(read level, read msg, read empty, inout out)
+    } close list_free(take empty)
+}
+
+pub fn emit_msg_stdio(level: read Bytes, msg: read Bytes) -> Result(Int, LogError) with Clock, Stdio {
+    with var empty = try map_err(list_new(LogField, 1), log_oom) {
+        return emit_fields_stdio(read level, read msg, read empty)
+    } close list_free(take empty)
+}
+
+pub fn write_event(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: Int, out: inout ByteBuf) -> Result(Unit, LogError) {
+    with var fields = try map_err(list_new(LogField, 2), log_oom) {
+        _ = try map_err(list_push(inout fields, LogField { key: "req_id", val: LogVal.LInt(req_id) }), log_oom)
+        _ = try map_err(list_push(inout fields, LogField { key: "latency_ms", val: LogVal.LInt(latency_ms) }), log_oom)
+        return write_fields(read level, read msg, read fields, inout out)
+    } close list_free(take fields)
+}
+
+pub fn emit_stdio(level: read Bytes, msg: read Bytes, req_id: Int, latency_ms: Int) -> Result(Int, LogError) with Clock, Stdio {
+    with var fields = try map_err(list_new(LogField, 2), log_oom) {
+        _ = try map_err(list_push(inout fields, LogField { key: "req_id", val: LogVal.LInt(req_id) }), log_oom)
+        _ = try map_err(list_push(inout fields, LogField { key: "latency_ms", val: LogVal.LInt(latency_ms) }), log_oom)
+        return emit_fields_stdio(read level, read msg, read fields)
+    } close list_free(take fields)
 }
 
 fn log_err_code(e: LogError) -> Int {
@@ -93,7 +156,7 @@ fn log_err_code(e: LogError) -> Int {
     }
 }
 
-test "JSON lines escape controls, preserve UTF-8, and reject malformed text" {
+test "JSON lines support arbitrary fields, escape controls, and reject malformed text" {
     with var out = try buf_new(1) {
         try buf_push_byte(inout out, 33)
         try map_err(write_event("info", "café \"quoted\"\\\n", 77, 8, inout out), log_err_code)
@@ -111,6 +174,18 @@ test "JSON lines escape controls, preserve UTF-8, and reject malformed text" {
             }
         }
         expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)), expected))
+        buf_clear(inout out)
+        with var fs = try list_new(LogField, 4) {
+            _ = try list_push(inout fs, LogField { key: "service", val: LogVal.LStr("ingest") })
+            _ = try list_push(inout fs, LogField { key: "retries", val: LogVal.LInt(3) })
+            _ = try list_push(inout fs, LogField { key: "tls", val: LogVal.LBool(true) })
+            try map_err(write_fields("warn", "retrying", read fs, inout out), log_err_code)
+            let got2 = try buf_slice(read out, 0, buf_len(read out))
+            expect(slice_eq(got2, str_slice("{\"level\":\"warn\",\"msg\":\"retrying\",\"service\":\"ingest\",\"retries\":3,\"tls\":true}\n")))
+        } close list_free(take fs)
+        buf_clear(inout out)
+        try map_err(write_msg("debug", "ping", inout out), log_err_code)
+        expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)), str_slice("{\"level\":\"debug\",\"msg\":\"ping\"}\n")))
     } close buf_free(take out)
 }
 
@@ -122,6 +197,9 @@ test "mock Clock and Stdio use one complete event" {
             let expected = str_slice("{\"level\":\"info\",\"msg\":\"event\",\"req_id\":-1,\"latency_ms\":0,\"timestamp_ms\":1700000001000}")
             expect_eq(n, slice_len(expected))
             expect_eq(stdio_mock_len() -% before, n)
+            let n2 = try map_err(emit_msg_stdio("info", "boot"), log_err_code)
+            let exp2 = str_slice("{\"level\":\"info\",\"msg\":\"boot\",\"timestamp_ms\":1700000001000}")
+            expect_eq(n2, slice_len(exp2))
         }
     }
 }
