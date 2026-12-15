@@ -17,8 +17,8 @@ from rain import RAIN_VERSION
 from rain_diff import compute_semantic_diff
 from rain_format import format_file
 
-VALID_FAULTS: Set[str] = {"net", "files", "clock", "oom", "sched"}
-VALID_MODES: Set[str] = {"fail-fast", "explore"}
+VALID_FAULTS: Set[str] = {"net", "files", "clock", "oom", "sched", "crash", "all", "none"}
+VALID_MODES: Set[str] = {"auto", "test", "run", "bin"}
 
 TOOL_SPECS: List[Dict[str, Any]] = [
     {

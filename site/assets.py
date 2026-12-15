@@ -1398,8 +1398,8 @@ def render_home_body(
         + "</div></section>"
         "<section>"
         "<h2>Engineered for real systems code and honest trust boundaries</h2>"
-        "<p>See the active remediation roadmap in <code>docs/ROADMAP.md</code> for current "
-        "soundness, verification, and standard-library exit gates.</p>"
+        "<p>See the roadmap in <code>docs/ROADMAP.md</code> for completed remediation "
+        "phases (0–4) and the active pre-1.0 dogfooding &amp; adoption milestones.</p>"
         '<div class="pillars-grid">'
         '<article class="pillar"><h3>Zero-dependency C17 compiler and runtime</h3>'
         "<p>Upfront bounded arena compilation via Python 3 + Clang driver into one global "
@@ -1418,7 +1418,7 @@ def render_home_body(
         '<article class="pillar"><h3>Uncolored M:N fibers and zero-copy wire I/O</h3>'
         "<p>Structured fork-join scopes run on 64 KiB guard-paged epoll/kqueue fibers "
         "alongside Wuffs/LUF bounds-checked slices, compact wire structs, and audited FFI.</p>"
-        '<p class="pillar-metric">Pre-1.0 active remediation (Phases 0 to 4)</p>'
+        '<p class="pillar-metric">Phases 0–4 done · 0.9+ dogfood readiness</p>'
         "</article></div></section>"
         "<section>"
         "<h2>Documentation directory</h2>"

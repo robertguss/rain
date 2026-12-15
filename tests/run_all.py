@@ -6227,6 +6227,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr12_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr13_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr14_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr15_*.py"))
         scale_suite = "pr8_phase2_scale.py"
         parallel_suites = [s for s in suites if s != scale_suite]
         heavy_first = [
@@ -6241,6 +6242,7 @@ def main() -> int:
             "pr12_phase2_rigor.py",
             "pr13_phase3_runtime_tooling.py",
             "pr14_phase3_stdlib.py",
+            "pr15_phase_a_dx.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",
@@ -6317,6 +6319,7 @@ def main() -> int:
             ("agent_tooling", check_agent_tooling),
             ("phase2_typed_errors", check_phase2_typed_errors_and_map_err),
             ("v09_runtime_archive", check_v09_phase0_runtime_archive),
+            ("test_docs_site.py", lambda c: run_subprocess_suite("test_docs_site.py", [], c)),
             ("lru_cache_eviction", lambda _c: check_lru_cache_eviction()),
             ("zero_comments", lambda _c: audit_zero_comments()),
             ("tiger_style", lambda _c: audit_tiger_style()),

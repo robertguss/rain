@@ -1339,6 +1339,9 @@ static int rain_proc_spawn_fork(pid_t *pid, char **argv, int out, int err) {
     pid_t child = fork();
     if (child < 0) return errno ? errno : EAGAIN;
     if (child == 0) {
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        (void)sigprocmask(SIG_SETMASK, &empty_mask, NULL);
         int devnull = open("/dev/null", O_RDONLY);
         if (devnull < 0 || dup2(devnull, STDIN_FILENO) < 0 ||
             dup2(out, STDOUT_FILENO) < 0 || dup2(err, STDERR_FILENO) < 0) _exit(127);
@@ -1364,12 +1367,17 @@ static int rain_proc_spawn(pid_t *pid, char **argv, int out, int err) {
     if (rc != 0) return rc;
     rc = posix_spawnattr_init(&attr);
     if (rc != 0) { posix_spawn_file_actions_destroy(&fa); return rc; }
-    rc = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    rc = posix_spawnattr_setsigmask(&attr, &empty_mask);
+    if (!rc) rc = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
     if (!rc) rc = posix_spawn_file_actions_adddup2(&fa, out, STDOUT_FILENO);
     if (!rc) rc = posix_spawn_file_actions_adddup2(&fa, err, STDERR_FILENO);
 #ifdef __APPLE__
-    if (!rc) rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (!rc) rc = posix_spawnattr_setflags(&attr,
+        POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK);
 #elif defined(__linux__)
+    if (!rc) rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
     if (!rc) rc = posix_spawn_file_actions_addclosefrom_np(&fa, 3);
 #else
     rc = ENOTSUP;

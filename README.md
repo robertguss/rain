@@ -122,13 +122,13 @@ RAIN_CC=clang UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/run_all.py
 | `rain version` | Print toolchain version and host target (`rain 0.8.2-dev (<os>-<arch>)`) |
 | `rain new <NAME>` / `rain init [DIR]` | Scaffold a zero-comment Rain project (`rain.toml`, `src/main.rain`, `.gitignore`) |
 | `rain check [--json] [--emit-certs OUT] [FILE]` | Type-, borrow-, bounds-, concurrency-, and effect-check (optionally emitting complete multi-module Wuffs/LUF JSON certificates) |
-| `rain run [--release] [--sanitize] [FILE]` | Compile and run a Rain program natively |
+| `rain run [--release] [--sanitize] [FILE] [-- ARGS...]` | Compile and run a Rain program natively (forwarding args after `--`) |
 | `rain build [--release] [FILE] [-o OUT]` | Build a standalone native binary |
-| `rain test [--json] [--sanitize] [FILE]` | Execute inline `test "..." { ... }` blocks |
+| `rain test [--json] [--sanitize] [FILE...]` | Execute inline `test "..." { ... }` blocks across a file or all project modules |
 | `rain sim [--jobs N] [--seeds N] [--shrink] [FILE]` | Run deterministic fault-injection simulation and trace shrinking |
 | `rain format [--check\|--write] [--forbid-comments] [FILE...]` | Format Rain source into canonical style |
 | `rain doc [--json] [--out DIR] FILE_OR_DIR` | Generate Markdown or JSON API docs from `rainc inspect --json` |
-| `rain inspect [--json] FILE` / `lsp` | Semantic inspection and stdio Language Server |
+| `rain inspect [--json] FILE` / `lsp` | Semantic inspection and stdio Language Server (hover, definition, references, code actions, completions, formatting; VS Code grammar in [`editors/vscode/`](editors/vscode/)) |
 | `rain lock` / `diff` / `mcp` | Dependency lockfile (path/pinned-git-SHA), compiler-backed semantic/capability diff, and validated stdio MCP server |
 
 ---

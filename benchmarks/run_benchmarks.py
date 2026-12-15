@@ -14,7 +14,8 @@ sys.dont_write_bytecode = True
 REPO = pathlib.Path(__file__).resolve().parent.parent
 RAIN = REPO / "tools" / "rain.py"
 
-MEASURE_C_SRC = """#define _DEFAULT_SOURCE
+MEASURE_C_SRC = """#define _DARWIN_C_SOURCE
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <fcntl.h>
 #include <stdint.h>

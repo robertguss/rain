@@ -97,6 +97,36 @@ Turned prototype runtime, editor tooling, and workload-shaped `std/` modules int
 
 ---
 
+## Post-Remediation Track (`0.9+` — Real-World Dogfooding & External Adoption)
+
+### Phase A — Day-1 Survival, Debuggability & Verified Bugfixes *(Complete)*
+
+Closed the immediate external-developer CLI/project/editor papercuts and verified runtime/FFI/MCP bugs before building standalone dogfood apps:
+
+- [x] **CLI, multi-file imports & test DX (`tools/rain.py`, `tools/rain_format.py`, `tools/rain_lsp.py`):**
+  - Forward program arguments via `rain run [FILE] -- ARGS...`; walk up parent directories to locate `rain.toml`; resolve local imports against both importing directory and `[package].src_dir` across `rain` and `rain lsp`.
+  - Project-wide `rain test` discovery across all `[package].src_dir` modules containing inline `test "..."` blocks, printing failing test name, `file:line`, and expected/actual or error code in default output.
+  - Preserve explicit multi-line parenthesized signatures/calls in `rain format` and honor `[package].src_dir` via walk-up `rain.toml` discovery.
+  - Add `textDocument/references`, `textDocument/codeAction` (surfacing mechanical `fix_hint` quick-fixes), and LRU eviction for `$RAIN_CACHE_DIR/lsp_ifaces/` in `rain lsp`.
+- [x] **Runtime, security, MCP & debuggability (`runtime/`, `src/emit_c.c`, `tools/`):**
+  - Emit `RAIN_PANIC: code=<code> (<reason>)` + symbolicated stack backtrace (`<execinfo.h>` + Linux dev `-rdynamic`) on uncaught traps outside `isolate`; emit `#line` directives for closure helper definitions (`src/emit_c.c`).
+  - Reset child signal masks in `rain_proc_spawn` / `rain_proc_spawn_fork` (`runtime/rain_rt_os.c`), enforce monotonic total deadline in `rain_tcp_read` (`runtime/rain_rt_sys.c`), isolate `rain_env_get`/`rain_env_mock_set` from host `getenv()` under `RAIN_SIM_MODE` (`runtime/rain_rt_cap.c`), and enable `-fstack-clash-protection` on Linux clang builds.
+  - Enforce `allow_san=sanitize` strictly during FFI symbol/constructor auditing (`tools/rain.py`), sync `rain_mcp.py` `VALID_FAULTS`/`VALID_MODES` with `rain_sim.py`, add minimal VS Code TextMate syntax grammar (`editors/vscode/`), sync `docs/REFERENCE.md` + `site/assets.py`, and wire `tests/test_docs_site.py` + `tests/pr15_phase_a_dx.py` into `tests/run_all.py`.
+
+### Phase B — Dogfood-Driven Core & `std/` Upgrades *(Next, `0.9.x` -> `0.10.0`)*
+
+Driven directly by building standalone apps outside `examples/` (`logq` CLI analyzer, `caskd` Bitcask KV store with `rain sim`, concurrent HTTP/HTTPS load generator, FFI-backed SQLite/zstd tool):
+
+- [ ] Allow `EX_FIELD` in mutating/slicing builtins (`buf_*`, `map_*`, `set_*`, `bytes_*`, `x[a..b]`), hash-fallback `mono_mangle_name` / C mangling past 63 bytes, fix cross-module generic `.raini` symbol qualification, add `0x`/`0b`/`_` literals, `u64` + fixed byte arrays in `wire`, and flat multi-binding `handle` / `with cown`.
+- [ ] Add `stderr` + raw binary `stdout`/`stdin`, peer IP on `tcp_accept` + sender IP on `udp_recv_from_buf`, fix `map_keys` > 1M ceiling, compose `> 1` FFI manifest + flexible `pkg-config` + `Float64`/`Slice` across FFI.
+- [ ] Add `std.Str`, `std.Time` (UTC/RFC3339), `std.Rand`/`Uuid`, `Crypto.hex_decode`; upgrade `std.Http` (concurrent `serve`, request/response headers, custom `Content-Type`, keep-alive, configurable timeouts) and graduate TLS out of `examples/tls_kit/` with TLS 1.2+1.3 and OS trust store.
+
+### Phase C — Credible External Pre-1.0 Alpha *(Planned, `0.10.x` -> `0.11.0`)*
+
+- [ ] Ship a standalone flagship Rain app (`caskd` + `rain sim` fault writeup), publish a 15-minute cookbook and explicit "Known Limits" page, improve `rain_pkg.py` local-dev `path` + git-tag workflow, and tighten apples-to-apples comparisons in `benchmarks/compare_langs.py`.
+
+---
+
 ## Explicit Non-Goals (Deferred Indefinitely)
 
 - **`1.0.0` graduation:** Requires explicit human sign-off after external-user stability is proven over time.

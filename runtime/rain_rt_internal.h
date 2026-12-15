@@ -20,6 +20,9 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <sys/mman.h>
+#if defined(__APPLE__) || defined(__GLIBC__)
+#include <execinfo.h>
+#endif
 #ifdef __APPLE__
 #include <sys/event.h>
 #elif defined(__linux__)

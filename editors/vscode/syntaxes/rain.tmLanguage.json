@@ -1,0 +1,119 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Rain",
+  "scopeName": "source.rain",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#chars" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#functions" },
+    { "include": "#types" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.rain",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.rain",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.rain",
+              "match": "\\\\[nrt\\\\\"'0]"
+            }
+          ]
+        }
+      ]
+    },
+    "chars": {
+      "patterns": [
+        {
+          "name": "constant.character.rain",
+          "match": "'(?:\\\\[nrt\\\\\"'0]|[^'\\\\])'"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.rain",
+          "match": "\\b[0-9]+(?:\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)\\b"
+        },
+        {
+          "name": "constant.numeric.integer.rain",
+          "match": "\\b[0-9]+\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.rain",
+          "match": "\\b(?:if|else|while|for|in|break|continue|match|return|try|with|close|defer|when|cown|retry|yield|isolate|handle|scope|spawn)\\b"
+        },
+        {
+          "name": "keyword.declaration.rain",
+          "match": "\\b(?:module|import|pub|derive|value|linear|arena|wire|struct|enum|const|trait|impl|extern|fn|test|let|var)\\b"
+        },
+        {
+          "name": "storage.modifier.rain",
+          "match": "\\b(?:read|inout|take)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.rain",
+          "match": "\\b(?:and|or|not)\\b"
+        },
+        {
+          "name": "constant.language.rain",
+          "match": "\\b(?:true|false|ok|err)\\b"
+        },
+        {
+          "name": "storage.type.primitive.rain",
+          "match": "\\b(?:u8|u16|u32|i8|i16|i32|i64|f32|f64)\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([a-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.rain" },
+            "2": { "name": "entity.name.function.rain" }
+          }
+        },
+        {
+          "name": "entity.name.function.call.rain",
+          "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*(?:\\[[^\\]]*\\])?\\s*\\()"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "entity.name.type.rain",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.rain",
+          "match": "(?:\\+%=|-%=|\\+%|-%|\\*%|\\+=|-=|->|=>|\\.\\.|==|!=|<=|>=|<<|>>|[+\\-*/%&|^=<>!])"
+        }
+      ]
+    }
+  }
+}

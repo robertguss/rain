@@ -349,7 +349,11 @@ int64_t rain_process_id(void) {
 #endif
 }
 int rain_env_mock_set(const Rain_Bytes *k, const Rain_Bytes *v) {
+#ifdef RAIN_SIM_MODE
+    if (g_rain_caps.env_h != RAIN_CAP_MOCK && g_rain_caps.env_h != RAIN_CAP_OS) return 0;
+#else
     if (g_rain_caps.env_h != RAIN_CAP_MOCK) return 0;
+#endif
     Rain_MockStore *store = rain_mock_current(true);
     Rain_Bytes data = rain_clone_Bytes(v);
     (void)pthread_mutex_lock(&g_rain_mock_mu);
@@ -366,6 +370,9 @@ RainRes_Bytes_Int rain_env_get(const Rain_Bytes *k) {
     if (g_rain_caps.env_h == RAIN_CAP_MOCK) return rain_mock_get(k, true);
     if (g_rain_caps.env_h != RAIN_CAP_OS)
         return (RainRes_Bytes_Int){ .is_ok = false, .err = 9 };
+#ifdef RAIN_SIM_MODE
+    return rain_mock_get(k, true);
+#else
     char kbuf[1025];
     if (!rain_cpath_copy(k, kbuf))
         return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 };
@@ -376,6 +383,7 @@ RainRes_Bytes_Int rain_env_get(const Rain_Bytes *k) {
             (uint32_t)strlen(val), &out))
         return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 };
     return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };
+#endif
 }
 _Thread_local int64_t g_rain_thread_stdio_bytes;
 static inline int64_t *rain_current_stdio_bytes(void) {

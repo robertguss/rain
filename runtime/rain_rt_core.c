@@ -63,6 +63,22 @@ __attribute__((destructor)) static void rain_leak_dtor(void) {
     }
 }
 #endif
+static const char *rain_trap_reason(int64_t code) {
+    if (code == 90LL) return "arithmetic domain or division by zero";
+    if (code == 91LL) return "signed integer overflow";
+    if (code == 92LL) return "byte value out of range";
+    return "panic";
+}
+static void rain_print_trap_backtrace(int64_t code) {
+    fprintf(stderr, "RAIN_PANIC: code=%lld (%s)\n",
+            (long long)code, rain_trap_reason(code));
+    fflush(stderr);
+#if defined(__APPLE__) || defined(__GLIBC__)
+    void *frames[32];
+    int count = backtrace(frames, 32);
+    if (count > 0) backtrace_symbols_fd(frames, count, STDERR_FILENO);
+#endif
+}
 _Noreturn void rain_trap(int64_t code) {
     Rain_Unwind *unwind = rain_existing_unwind();
     if (unwind) {
@@ -86,6 +102,7 @@ _Noreturn void rain_trap(int64_t code) {
             longjmp(unwind->isolates[idx].jb, 1);
         }
     }
+    rain_print_trap_backtrace(code);
     abort();
 }
 int rain_panic(int64_t code) { rain_trap(code); }
