@@ -40,7 +40,7 @@ def main() -> int:
 
         std_html = (tmp / "stdlib.html").read_text()
         for mod in ("Base64", "Cli", "Crypto", "Fmt", "Http", "Json",
-                    "Log", "Math", "Path", "Sort", "Url", "Utf8"):
+                    "Log", "Math", "Path", "Sort", "Str", "Url", "Utf8"):
             assert f"import std.{mod}" in std_html, f"missing std.{mod} in stdlib.html"
 
         wl_html = (tmp / "workloads.html").read_text()

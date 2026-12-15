@@ -1906,6 +1906,10 @@ static Interval eval_call_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
         e->u.call.arg_count == 2u) {
         return iv_join(a0_iv, a1_iv);
     }
+    if (e->u.call.callee_mod[0] == '\0' && strcmp(e->u.call.callee, "map_err") == 0 &&
+        e->u.call.arg_count == 2u) {
+        return a0_iv;
+    }
     return builtin_return_iv(ic->prog, s, e);
 }
 

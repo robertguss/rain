@@ -223,7 +223,7 @@ def rainc_cache_tag(rainc: pathlib.Path) -> str:
 
 def inspection_order(cli, entry, buffers, inputs):
     if buffers is None:
-        return cli.collect_module_order(entry)
+        return cli.collect_module_order(entry, allow_missing=True)
     import rain_pkg
     manifest = rain_pkg.find_manifest_dir(entry.parent, cli.REPO_ROOT)
     locked = manifest is not None and (manifest / "rain.lock").is_file()

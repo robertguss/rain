@@ -680,6 +680,7 @@ def module_project_src(
 
 def collect_module_order(
     entry: pathlib.Path,
+    allow_missing: bool = False,
 ) -> Tuple[List[pathlib.Path], Dict[pathlib.Path, List[pathlib.Path]]]:
     import rain_pkg
 
@@ -719,7 +720,13 @@ def collect_module_order(
         for mod in parse_imports(rp):
             dp = resolve_module_path(rp.parent, mod, local_deps, project_src=mod_src)
             if not dp.is_file():
-                continue
+                if allow_missing:
+                    continue
+                print(
+                    f"{rp}: import error: module '{mod}' not found (expected {dp})",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
             deps.append(dp.resolve())
             visit(dp)
         active.remove(rp)

@@ -241,6 +241,13 @@ static TypeRef *check_result_builtin(Checker *ck, Expr *e, Env *env,
     return exp;
 }
 
+static bool is_sliceable_owner_expr(const Expr *e, uint32_t depth) {
+    if (e == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (e->kind == EX_VAR) { return true; }
+    if (e->kind == EX_FIELD) { return is_sliceable_owner_expr(e->u.field.base, depth + 1u); }
+    return false;
+}
+
 static TypeRef *check_slice_view_builtin(Checker *ck, Expr *e, Env *env,
                                          TypeRef *ret_ty, uint32_t effs) {
     const char *name = e->u.call.callee;
@@ -260,11 +267,13 @@ static TypeRef *check_slice_view_builtin(Checker *ck, Expr *e, Env *env,
                  "check argument types");
     }
     char reg[RAIN_IDENT_LEN_MAX] = "@tmp";
-    if (e->u.call.args[0].expr->kind != EX_VAR) {
+    const Expr *a0 = e->u.call.args[0].expr;
+    const char *root = is_sliceable_owner_expr(a0, 0u) ? expr_root_var(a0) : NULL;
+    if (root == NULL) {
         diag_add(ck->dl, "R101", e->line, e->col, "cannot slice temporary Bytes/ByteBuf expression",
                  "bind owner to a local variable first");
     } else {
-        VarBind *vb = env_find(env, e->u.call.args[0].expr->u.var_name);
+        VarBind *vb = env_find(env, root);
         if (vb != NULL) { owner_region_for_var(vb, reg); }
     }
     TypeRef *slice_ty = type_make(ck->arena, "Slice", type_make(ck->arena, reg, NULL, NULL), NULL);

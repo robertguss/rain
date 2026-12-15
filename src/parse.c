@@ -431,6 +431,37 @@ static void report_bad_primary(Parser *p, Token tok) {
     (void)expect_tok(p, TK_LOWER, "expression");
 }
 
+static void parse_closure_params(Parser *p, ClosureData *cd) {
+    while (peek(p, 0u).kind != TK_PIPE && peek(p, 0u).kind != TK_EOF && !p->failed) {
+        if (cd->param_count >= RAIN_FN_TYPE_PARAM_MAX) {
+            diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
+                     "too many closure parameters", "keep closure parameters <= 8");
+            p->failed = true;
+            break;
+        }
+        uint32_t idx = cd->param_count;
+        if (peek(p, 0u).kind == TK_UNDERSCORE) {
+            Token pn = advance_tok(p);
+            snprintf(cd->params[idx].name, RAIN_IDENT_LEN_MAX, "_u%u", idx);
+            cd->params[idx].line = pn.line;
+        } else {
+            Token pn = expect_tok(p, TK_LOWER, "closure parameter name");
+            copy_ident(cd->params[idx].name, pn);
+            check_param_name(p, cd->params, idx, pn);
+            cd->params[idx].line = pn.line;
+        }
+        cd->params[idx].mode = MODE_TAKE;
+        if (match_tok(p, TK_COLON)) {
+            cd->params[idx].mode = parse_callback_mode(p);
+            cd->params[idx].type_ref = parse_type(p);
+            cd->param_has_type[idx] = true;
+        }
+        cd->param_count += 1u;
+        if (!match_tok(p, TK_COMMA)) { break; }
+    }
+    (void)expect_tok(p, TK_PIPE, "'|'");
+}
+
 static Expr *parse_closure_expr(Parser *p) {
     assert(p != NULL);
     Token pipe_tok = expect_tok(p, TK_PIPE, "'|'");
@@ -441,28 +472,7 @@ static Expr *parse_closure_expr(Parser *p) {
     ClosureData *cd = (ClosureData *)arena_alloc(p->arena, sizeof(ClosureData));
     expr->u.closure = cd;
     if (!match_tok(p, TK_PIPE)) {
-        while (peek(p, 0u).kind != TK_PIPE && peek(p, 0u).kind != TK_EOF && !p->failed) {
-            if (cd->param_count >= RAIN_FN_TYPE_PARAM_MAX) {
-                diag_add(p->dl, "R003", peek(p, 0u).line, peek(p, 0u).col,
-                         "too many closure parameters", "keep closure parameters <= 8");
-                p->failed = true;
-                break;
-            }
-            uint32_t idx = cd->param_count;
-            Token pn = expect_tok(p, TK_LOWER, "closure parameter name");
-            copy_ident(cd->params[idx].name, pn);
-            check_param_name(p, cd->params, idx, pn);
-            cd->params[idx].line = pn.line;
-            cd->params[idx].mode = MODE_TAKE;
-            if (match_tok(p, TK_COLON)) {
-                cd->params[idx].mode = parse_callback_mode(p);
-                cd->params[idx].type_ref = parse_type(p);
-                cd->param_has_type[idx] = true;
-            }
-            cd->param_count += 1u;
-            if (!match_tok(p, TK_COMMA)) { break; }
-        }
-        (void)expect_tok(p, TK_PIPE, "'|'");
+        parse_closure_params(p, cd);
     }
     if (match_tok(p, TK_ARROW)) {
         cd->ret_annot = parse_callback_return(p);
@@ -482,14 +492,27 @@ static Expr *parse_closure_expr(Parser *p) {
             } while (match_tok(p, TK_COMMA) && !p->failed);
         }
     }
-    cd->body = parse_block(p, &cd->body_count);
+    if (match_tok(p, TK_FAT_ARROW)) {
+        Token at = peek(p, 0u);
+        Stmt *rst = (Stmt *)arena_alloc(p->arena, sizeof(Stmt));
+        rst->kind = ST_RETURN;
+        rst->line = at.line;
+        rst->col = at.col;
+        rst->u.ret_st.value = parse_expr(p, true);
+        Stmt **body = (Stmt **)arena_alloc(p->arena, sizeof(Stmt *));
+        body[0] = rst;
+        cd->body = body;
+        cd->body_count = 1u;
+        cd->is_expr_body = true;
+    } else {
+        cd->body = parse_block(p, &cd->body_count);
+    }
     return expr;
 }
 
 static Expr *parse_primary(Parser *p, bool allow_slit) {
     assert(p != NULL);
     Token tok = peek(p, 0u);
-    if (allow_slit && tok.kind == TK_PIPE) { return parse_closure_expr(p); }
     if (tok.kind == TK_LPAREN) {
         (void)advance_tok(p);
         if (match_tok(p, TK_RPAREN)) {
@@ -603,6 +626,47 @@ static Expr *parse_postfix(Parser *p, bool allow_slit) {
     return expr;
 }
 
+static Expr *build_try_else_expr(Parser *p, Token tok, Expr *inner, Expr *alt) {
+    Stmt *rst = (Stmt *)arena_alloc(p->arena, sizeof(Stmt));
+    rst->kind = ST_RETURN;
+    rst->line = alt->line;
+    rst->col = alt->col;
+    rst->u.ret_st.value = alt;
+    Stmt **body = (Stmt **)arena_alloc(p->arena, sizeof(Stmt *));
+    body[0] = rst;
+    ClosureData *cd = (ClosureData *)arena_alloc(p->arena, sizeof(ClosureData));
+    snprintf(cd->params[0].name, RAIN_IDENT_LEN_MAX, "_rain_te");
+    cd->params[0].line = alt->line;
+    cd->params[0].mode = MODE_TAKE;
+    cd->param_count = 1u;
+    cd->body = body;
+    cd->body_count = 1u;
+    Expr *clos = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    clos->kind = EX_CLOSURE;
+    clos->line = alt->line;
+    clos->col = alt->col;
+    clos->u.closure = cd;
+    Expr *call = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    call->kind = EX_CALL;
+    call->line = tok.line;
+    call->col = tok.col;
+    snprintf(call->u.call.callee, RAIN_IDENT_LEN_MAX, "map_err");
+    call->u.call.args = (CallArg *)arena_alloc(p->arena, sizeof(CallArg) * 2u);
+    call->u.call.arg_count = 2u;
+    call->u.call.args[0].expr = inner;
+    call->u.call.args[0].mode = MODE_TAKE;
+    call->u.call.args[0].line = inner->line;
+    call->u.call.args[1].expr = clos;
+    call->u.call.args[1].mode = MODE_TAKE;
+    call->u.call.args[1].line = alt->line;
+    Expr *res = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    res->kind = EX_TRY;
+    res->line = tok.line;
+    res->col = tok.col;
+    res->u.wrap.inner = call;
+    return res;
+}
+
 static Expr *parse_unary(Parser *p, bool allow_slit) {
     Token tok = peek(p, 0u);
     if (!enter_depth(p, tok)) {
@@ -611,11 +675,17 @@ static Expr *parse_unary(Parser *p, bool allow_slit) {
     Expr *result = NULL;
     if (tok.kind == TK_TRY) {
         (void)advance_tok(p);
-        result = (Expr *)arena_alloc(p->arena, sizeof(Expr));
-        result->kind = EX_TRY;
-        result->line = tok.line;
-        result->col = tok.col;
-        result->u.wrap.inner = parse_unary(p, allow_slit);
+        Expr *inner = parse_postfix(p, allow_slit);
+        if (match_tok(p, TK_ELSE)) {
+            Expr *alt = parse_unary(p, allow_slit);
+            result = build_try_else_expr(p, tok, inner, alt);
+        } else {
+            result = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+            result->kind = EX_TRY;
+            result->line = tok.line;
+            result->col = tok.col;
+            result->u.wrap.inner = inner;
+        }
     } else if (tok.kind == TK_MINUS || tok.kind == TK_NOT || tok.kind == TK_TILDE) {
         (void)advance_tok(p);
         result = (Expr *)arena_alloc(p->arena, sizeof(Expr));
@@ -750,6 +820,11 @@ static Expr *parse_expr(Parser *p, bool allow_slit) {
     Token tok = peek(p, 0u);
     if (!enter_depth(p, tok)) {
         return (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    }
+    if (allow_slit && tok.kind == TK_PIPE) {
+        Expr *ce = parse_closure_expr(p);
+        leave_depth(p);
+        return ce;
     }
     Expr *lhs = parse_and(p, allow_slit);
     while (peek(p, 0u).kind == TK_OR && !p->failed) {
@@ -1147,21 +1222,28 @@ static Expr *parse_lvalue(Parser *p) {
 static Stmt *parse_try_call_stmt(Parser *p, Stmt *st, Token tok) {
     (void)advance_tok(p);
     Token nt = peek(p, 0u);
-    bool ok_call = (nt.kind == TK_LOWER && peek(p, 1u).kind == TK_LPAREN) ||
+    bool ok_call = (nt.kind == TK_LOWER) ||
                    (nt.kind == TK_UPPER && peek(p, 1u).kind == TK_DOT &&
                     peek(p, 2u).kind == TK_LOWER && peek(p, 3u).kind == TK_LPAREN);
     if (!ok_call) {
         diag_add(p->dl, "R002", nt.line, nt.col,
-                 "statement 'try' requires a direct function call",
-                 "write 'try fn_call(...)' or '_ = try expr'");
+                 "statement 'try' requires a variable or function call",
+                 "write 'try res', 'try fn_call(...)', or '_ = try expr'");
         p->failed = true;
         return st;
     }
-    Expr *w = (Expr *)arena_alloc(p->arena, sizeof(Expr));
-    w->kind = EX_TRY;
-    w->line = tok.line;
-    w->col = tok.col;
-    w->u.wrap.inner = parse_primary(p, true);
+    Expr *inner = parse_primary(p, true);
+    Expr *w = NULL;
+    if (match_tok(p, TK_ELSE)) {
+        Expr *alt = parse_unary(p, true);
+        w = build_try_else_expr(p, tok, inner, alt);
+    } else {
+        w = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+        w->kind = EX_TRY;
+        w->line = tok.line;
+        w->col = tok.col;
+        w->u.wrap.inner = inner;
+    }
     st->kind = ST_CALL;
     st->u.call_st.call_expr = w;
     return st;

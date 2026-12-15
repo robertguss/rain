@@ -199,10 +199,60 @@ static bool lexer_scan_float_tail(Lexer *lx, size_t start_index, uint32_t start_
     return lexer_push(lx, tok);
 }
 
+static int64_t hex_digit_val(unsigned char c) {
+    if (c >= '0' && c <= '9') { return (int64_t)(c - '0'); }
+    if (c >= 'a' && c <= 'f') { return (int64_t)(10 + (c - 'a')); }
+    if (c >= 'A' && c <= 'F') { return (int64_t)(10 + (c - 'A')); }
+    return -1;
+}
+
+static bool lexer_scan_hex(Lexer *lx, size_t start_index, uint32_t start_col) {
+    lx->index += 2u;
+    lx->col += 2u;
+    size_t dstart = lx->index;
+    int64_t value = 0;
+    bool overflow = false;
+    while (lx->index < lx->length_bytes) {
+        int64_t d = hex_digit_val((unsigned char)lx->source[lx->index]);
+        if (d < 0) { break; }
+        int64_t scaled = 0;
+        if (__builtin_mul_overflow(value, 16, &scaled) ||
+            __builtin_add_overflow(scaled, d, &value)) {
+            overflow = true;
+        }
+        lx->index += 1u;
+        lx->col += 1u;
+    }
+    bool bad_tail = lx->index < lx->length_bytes &&
+                    (isalnum((unsigned char)lx->source[lx->index]) || lx->source[lx->index] == '_');
+    if (lx->index == dstart || bad_tail) {
+        while (lx->index < lx->length_bytes &&
+               (isalnum((unsigned char)lx->source[lx->index]) || lx->source[lx->index] == '_')) {
+            lx->index += 1u;
+            lx->col += 1u;
+        }
+        diag_add(lx->dl, "R001", lx->line, start_col, "invalid hexadecimal integer literal",
+                 "use 0x followed by hex digits 0-9, a-f, A-F");
+    } else if (overflow) {
+        diag_add(lx->dl, "R001", lx->line, start_col,
+                 "integer literal overflows 64-bit signed Int",
+                 "use a value within 64-bit signed Int range (<= 0x7fffffffffffffff)");
+    }
+    Token tok = {
+        TK_INT, lx->source + start_index, (uint32_t)(lx->index - start_index),
+        lx->line, start_col, value, 0.0
+    };
+    return lexer_push(lx, tok);
+}
+
 static bool lexer_scan_number(Lexer *lx) {
     assert(lx != NULL);
     size_t start_index = lx->index;
     uint32_t start_col = lx->col;
+    if (lx->source[lx->index] == '0' && lx->index + 1u < lx->length_bytes &&
+        (lx->source[lx->index + 1u] == 'x' || lx->source[lx->index + 1u] == 'X')) {
+        return lexer_scan_hex(lx, start_index, start_col);
+    }
     int64_t value = 0;
     bool overflow = false;
     while (lx->index < lx->length_bytes && isdigit((unsigned char)lx->source[lx->index])) {

@@ -162,6 +162,10 @@ def main() -> int:
             "module T\nfn main() -> Result(Int, Int) { try -1\n return ok(0) }\n",
         ),
         ("bad_str_escape", "module T\nfn main() -> Int { let s = \"a\\qb\"\n return 0 }\n"),
+        ("bad_hex_empty", "module T\nfn main() -> Int { return 0x }\n"),
+        ("bad_hex_tail", "module T\nfn main() -> Int { return 0x1g }\n"),
+        ("bad_hex_overflow", "module T\nfn main() -> Int { return 0x8000000000000000 }\n"),
+        ("try_try_unparen", "module T\nfn f() -> Result(Int, Int) { return ok(try try ok(1)) }\n"),
     ]
     for rname, rsrc in inline_rejects:
         rp = BUILD / f"{rname}.rain"
