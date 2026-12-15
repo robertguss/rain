@@ -434,7 +434,11 @@ void check_stmt_assign(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_
     }
     const Expr *rhs = st->u.assign_st.value;
     const VarBind *src = rhs->kind == EX_VAR ? env_find(env, rhs->u.var_name) : NULL;
-    ClosureLoans owners = src ? clone_loans(&ck->env_arena, &src->loans)
+    bool plain_copy = src != NULL && src->is_free &&
+                      !type_has_ptr_view(ck->prog, src->type_ref, 0u) &&
+                      !type_has_any_region(ck->prog, src->type_ref);
+    ClosureLoans owners = (src != NULL && !plain_copy)
+                              ? clone_loans(&ck->env_arena, &src->loans)
                               : resolve_borrow_owners(ck, env, rt);
     if (strcmp(rt->name, "Cown") == 0 && rt->arg1 != NULL &&
         (lhs->kind != EX_VAR || lt->arg1 == NULL)) {

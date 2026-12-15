@@ -394,5 +394,6 @@ bool rain_udp_send_buffer(int fd);
 RainRes_Int_Int rain_udp_send_addr(int fd, const Rain_ByteBuf *buf,
     const struct sockaddr *addr, socklen_t addr_len);
 bool rain_vdir_file_ok(const Rain_Bytes *path, bool sim, bool scoped);
+bool rain_vdir_exists(const Rain_Bytes *path, bool sim);
 void rain_vdir_note_parent(const Rain_Bytes *path, bool sim);
 #endif

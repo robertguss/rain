@@ -193,7 +193,8 @@ bool rain_file_exists(const Rain_Bytes *path) {
     if (g_rain_caps.files_h == RAIN_CAP_MOCK) {
         Rain_MockStore *store = rain_mock_current(false);
         (void)pthread_mutex_lock(&g_rain_mock_mu);
-        bool ok = rain_mock_find_in(store, path, false, false) != NULL;
+        bool ok = rain_mock_find_in(store, path, false, false) != NULL ||
+                  rain_vdir_exists(path, false);
         (void)pthread_mutex_unlock(&g_rain_mock_mu);
         return ok;
     }

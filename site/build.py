@@ -202,7 +202,8 @@ def build_stdlib_page(
         "<p>Every standard library module in Rain is written in pure, zero-comment Rain "
         "and extracted directly from <code>std/*.rain</code> at build time.</p>"
     ]
-    for path in sorted((REPO_ROOT / "std").glob("*.rain")):
+    std_paths = sorted((REPO_ROOT / "std").glob("*.rain"))
+    for path in std_paths:
         mod, loc, exports, tests = extract_rain_exports(path)
         slug = f"std-{path.stem}"
         toc.append((2, slug, f"std.{mod}"))
@@ -232,7 +233,7 @@ def build_stdlib_page(
         )
     body = render_doc_layout(
         "Standard Library",
-        "Auto-generated directly from std/*.rain (12 pure-Rain modules)",
+        f"Auto-generated directly from std/*.rain ({len(std_paths)} pure-Rain modules)",
         "".join(sections),
         toc,
         groups,

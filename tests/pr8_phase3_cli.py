@@ -100,7 +100,10 @@ def main() -> int:
         assert rt_dev.is_file() and rt_dev.stat().st_size > 0, "missing libexec/rain/librain_rt_dev.a"
         assert rt_rel.is_file() and rt_rel.stat().st_size > 0, "missing libexec/rain/librain_rt_rel.a"
         std_installed = sorted((prefix / "share" / "rain" / "std").glob("*.rain"))
-        assert len(std_installed) == 12, f"expected 12 std modules, got {len(std_installed)}"
+        std_expected = sorted((REPO / "std").glob("*.rain"))
+        assert len(std_installed) == len(std_expected), (
+            f"expected {len(std_expected)} std modules, got {len(std_installed)}"
+        )
         src_installed = list((prefix / "share" / "rain" / "src").glob("*.[ch]"))
         assert len(src_installed) == len(rain_cli.SRC_NAMES), (
             f"expected {len(rain_cli.SRC_NAMES)} src files, got {len(src_installed)}"
@@ -232,11 +235,11 @@ def main() -> int:
         std_doc = run(["rain", "doc", "--json", str(prefix / "share" / "rain" / "std")], work_dir, env)
         assert std_doc.returncode == 0, f"rain doc std failed: {std_doc.stdout} {std_doc.stderr}"
         sdata = json.loads(std_doc.stdout)
-        assert sdata["ok"] is True and len(sdata["modules"]) == 12
+        assert sdata["ok"] is True and len(sdata["modules"]) == len(std_expected)
         by_mod = {m["module"]: m for m in sdata["modules"]}
         assert set(by_mod.keys()) == {
             "Base64", "Cli", "Crypto", "Fmt", "Http", "Json",
-            "Log", "Math", "Path", "Sort", "Url", "Utf8",
+            "Log", "Math", "Path", "Sort", "Str", "Url", "Utf8",
         }
         assert any(c["name"] == "PI" for c in by_mod["Math"]["consts"])
         assert any(

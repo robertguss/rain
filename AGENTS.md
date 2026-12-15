@@ -2,9 +2,9 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Phases 0–4 + Phase A Complete (`0.8.2-dev`; C17 Stage-0 Retained, Ready for Dogfooding)
+## Current Phase: Phases 0–4 + Phase A + Phase B1 Complete (`0.8.2-dev`; C17 Stage-0 Retained)
 
-Rain has completed the locked remediation roadmap in [`docs/ROADMAP.md`](docs/ROADMAP.md) — **Phases 0–4** (soundness, runtime/crypto hardening, `stage1/` pruning, `~2 min` `--tier fast` verification, mutation-tested VOPR, multi-module `--emit-certs`, Lean/TLA+ hardening, `Evented` runtime, generalized `std/`, and C17 Stage-0 retention) plus **Phase A** (Day-1 survival & bugfixes: `rain run -- ARGS...`, walk-up `rain.toml` + package-root imports, project-wide `rain test` with failure details, `RAIN_PANIC` backtraces + closure `#line`, `proc_run` child sigmask reset, `rain_tcp_read` monotonic deadline, `RAIN_SIM_MODE` env isolation, Linux `-fstack-clash-protection`, strict FFI `allow_san` audit, synced `rain mcp` sim schema, multi-line `rain format`, `rain lsp` `references` + `codeAction` + LRU cache eviction, `editors/vscode/` TextMate grammar, and `test_docs_site.py` wired into CI).
+Rain has completed the locked remediation roadmap in [`docs/ROADMAP.md`](docs/ROADMAP.md) — **Phases 0–4**, **Phase A** (Day-1 survival & bugfixes), and **Phase B1** (dogfood-driven compiler/runtime/CLI fixes: `file_exists(dir)` sim/mock parity, `for x in read List(Int)` loan fix, library inline `test` OS handlers, explicit missing-import errors, synchronous `when` `read`-captures, `bytes_clone`, `EX_FIELD` slicing, `stderr`/raw `Stdio`, `0x` hex literals, statement `try <var>`, lazy `try ... else ...`, `|...| => expr` arrow closures, Wuffs `map_err` interval forwarding, and `std.Str`).
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Architectural pillars, non-goals, and pre-1.0 SemVer policy.

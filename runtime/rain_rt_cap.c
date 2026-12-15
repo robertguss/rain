@@ -391,18 +391,30 @@ static inline int64_t *rain_current_stdio_bytes(void) {
     return rain_fiber_local(RAIN_SLOT_STDIO, sizeof(int64_t), NULL, NULL);
 }
 #define g_rain_mock_stdio_bytes (*rain_current_stdio_bytes())
-int64_t rain_stdio_write(const Rain_Bytes *msg) {
+static int64_t rain_stdio_emit(FILE *fp, const Rain_Bytes *msg, bool nl) {
     uint32_t ml = rain_bytes_raw_len(msg);
     if (g_rain_caps.stdio_h == RAIN_CAP_MOCK) {
         g_rain_mock_stdio_bytes += (int64_t)ml;
         return (int64_t)ml;
     }
     if (g_rain_caps.stdio_h != RAIN_CAP_OS) return 0LL;
-    flockfile(stdout);
-    bool ok = fwrite(rain_bytes_ptr(msg), 1, ml, stdout) == ml &&
-              fputc('\n', stdout) != EOF && fflush(stdout) == 0;
-    funlockfile(stdout);
+    flockfile(fp);
+    bool ok = fwrite(rain_bytes_ptr(msg), 1, ml, fp) == ml &&
+              (!nl || fputc('\n', fp) != EOF) && fflush(fp) == 0;
+    funlockfile(fp);
     return ok ? (int64_t)ml : -1;
+}
+int64_t rain_stdio_write(const Rain_Bytes *msg) {
+    return rain_stdio_emit(stdout, msg, true);
+}
+int64_t rain_stdio_write_raw(const Rain_Bytes *msg) {
+    return rain_stdio_emit(stdout, msg, false);
+}
+int64_t rain_stdio_write_err(const Rain_Bytes *msg) {
+    return rain_stdio_emit(stderr, msg, true);
+}
+int64_t rain_stdio_write_err_raw(const Rain_Bytes *msg) {
+    return rain_stdio_emit(stderr, msg, false);
 }
 int64_t rain_stdio_mock_len(void) {
     return g_rain_mock_stdio_bytes;

@@ -177,7 +177,8 @@ static TypeRef *resolve_closure_ret_and_effs(Checker *ck, Expr *e, const FnTypeS
                                              uint32_t effs, FnTypeSig *out_sig,
                                              uint32_t *out_body_effs) {
     ClosureData *cd = e->u.closure;
-    bool open_ret = (esig != NULL && esig->ret_type == NULL);
+    bool open_ret = (esig != NULL && esig->ret_type == NULL) ||
+                    (esig == NULL && cd->is_expr_body);
     TypeRef *rt = open_ret ? NULL : &TY_UNIT;
     if (cd->ret_annot != NULL) {
         check_decl_type_wf_in_fn(ck, cd->ret_annot, e->line);
@@ -400,7 +401,12 @@ void attach_binding_loans(Checker *ck, VarBind *bind, const Env *env, const Expr
     if (!type_is_fn(bind->type_ref)) {
         if (init->kind == EX_VAR) {
             const VarBind *src = env_find((Env *)env, init->u.var_name);
-            if (src != NULL) { bind->loans = clone_loans(&ck->env_arena, &src->loans); }
+            bool plain_copy = src != NULL && src->is_free &&
+                              !type_has_ptr_view(ck->prog, src->type_ref, 0u) &&
+                              !type_has_any_region(ck->prog, src->type_ref);
+            if (src != NULL && !plain_copy) {
+                bind->loans = clone_loans(&ck->env_arena, &src->loans);
+            }
         }
         return;
     }

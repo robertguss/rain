@@ -117,6 +117,7 @@ typedef struct {
     uint32_t block_depth;
     const Stmt *cur_stmt;
     const FnDef *cur_fn;
+    bool in_test;
 } Checker;
 
 extern TypeRef TY_INT;

@@ -194,6 +194,14 @@ bool rain_vdir_file_ok(const Rain_Bytes *path, bool sim, bool scoped) {
     size_t n = rain_bytes_raw_len(path);
     return !rain_vdir_find(ds, p, n) && (!scoped || rain_vdir_parent(ds, p, n));
 }
+bool rain_vdir_exists(const Rain_Bytes *path, bool sim) {
+    uint32_t n = rain_bytes_raw_len(path);
+    if (n == 0u || n > 1024u) return false;
+    char dp[1025];
+    uint32_t dl = 0u;
+    rain_norm_dir_cstr(path, dp, &dl);
+    return rain_vdir_find(rain_vdir_table(sim), dp, dl) != NULL;
+}
 void rain_vdir_note_parent(const Rain_Bytes *path, bool sim) {
     Rain_VDir *d = rain_vdir_parent(rain_vdir_table(sim),
         (const char *)rain_bytes_ptr(path), rain_bytes_raw_len(path));

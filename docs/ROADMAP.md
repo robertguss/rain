@@ -113,13 +113,16 @@ Closed the immediate external-developer CLI/project/editor papercuts and verifie
   - Reset child signal masks in `rain_proc_spawn` / `rain_proc_spawn_fork` (`runtime/rain_rt_os.c`), enforce monotonic total deadline in `rain_tcp_read` (`runtime/rain_rt_sys.c`), isolate `rain_env_get`/`rain_env_mock_set` from host `getenv()` under `RAIN_SIM_MODE` (`runtime/rain_rt_cap.c`), and enable `-fstack-clash-protection` on Linux clang builds.
   - Enforce `allow_san=sanitize` strictly during FFI symbol/constructor auditing (`tools/rain.py`), sync `rain_mcp.py` `VALID_FAULTS`/`VALID_MODES` with `rain_sim.py`, add minimal VS Code TextMate syntax grammar (`editors/vscode/`), sync `docs/REFERENCE.md` + `site/assets.py`, and wire `tests/test_docs_site.py` + `tests/pr15_phase_a_dx.py` into `tests/run_all.py`.
 
-### Phase B — Dogfood-Driven Core & `std/` Upgrades *(Next, `0.9.x` -> `0.10.0`)*
+### Phase B — Dogfood-Driven Core & `std/` Upgrades *(In Progress: Phase B1 Complete, Phase B2 Next)*
 
-Driven directly by building standalone apps outside `examples/` (`logq` CLI analyzer, `caskd` Bitcask KV store with `rain sim`, concurrent HTTP/HTTPS load generator, FFI-backed SQLite/zstd tool):
+Driven directly by building standalone apps outside `examples/` (`logq` streaming JSONL analyzer and `caskd` Bitcask KV daemon + 300-seed `rain sim` VOPR suite):
 
-- [ ] Allow `EX_FIELD` in mutating/slicing builtins (`buf_*`, `map_*`, `set_*`, `bytes_*`, `x[a..b]`), hash-fallback `mono_mangle_name` / C mangling past 63 bytes, fix cross-module generic `.raini` symbol qualification, add `0x`/`0b`/`_` literals, `u64` + fixed byte arrays in `wire`, and flat multi-binding `handle` / `with cown`.
-- [ ] Add `stderr` + raw binary `stdout`/`stdin`, peer IP on `tcp_accept` + sender IP on `udp_recv_from_buf`, fix `map_keys` > 1M ceiling, compose `> 1` FFI manifest + flexible `pkg-config` + `Float64`/`Slice` across FFI.
-- [ ] Add `std.Str`, `std.Time` (UTC/RFC3339), `std.Rand`/`Uuid`, `Crypto.hex_decode`; upgrade `std.Http` (concurrent `serve`, request/response headers, custom `Content-Type`, keep-alive, configurable timeouts) and graduate TLS out of `examples/tls_kit/` with TLS 1.2+1.3 and OS trust store.
+- [x] **Phase B1 — Dogfood bugs, `when` concurrency & daily ergonomics:**
+  - Fixed `rain_sim_vfs_exists` and `MockFiles` `file_exists(dir)` directory parity (`runtime/rain_rt_os.c`, `runtime/rain_rt_sim.c`, `runtime/rain_rt_sys.c`), `for sid in read List(Int)` false `R101` loan propagation (`src/closure.c`, `src/check_stmt.c`), library inline `test` OS handlers under `--mode obj` (`src/check.c`), and silent missing-import skips in `tools/rain.py` (`collect_module_order`).
+  - Relaxed synchronous `when (...)` `R601` to permit `read` borrows of outer values and copying outer `Free` values while strictly preserving `R601` against outer mutation/assignment, non-`Free` moves, outer callbacks, and unlisted outer `Cown`s (`src/check.c`).
+  - Added `bytes_clone`, rooted `EX_FIELD` slicing in `bytes_slice`/`buf_slice`, `stdio_write_raw`/`stdio_write_err`/`stdio_write_err_raw`, `0x` hexadecimal integer literals (`src/lex.c`, `grammar/lex.c`, `tools/rain_format.py`, VS Code grammar), statement-position `try <var>`, lazy `try expr else err_expr`, expression-bodied closures `|x| => expr` / `|_| => expr` (0-conflict Bison IELR(1)), Wuffs interval forwarding through `map_err`, and `std.Str` (`std/str.rain`).
+- [ ] **Phase B2 — Deeper language, networking & stdlib upgrades:**
+  - Upgrade `std.Http` (concurrent `serve`, request headers, custom `Content-Type`, keep-alive, configurable timeouts), add `defer { ... }` / `errdefer`, improve NLL-in-loop borrow precision and Wuffs relational length propagation, shortest-float JSON formatting, linear elements inside `Map`/`List`, flat multi-binding `handle` / `with cown`, `std.Time` / `std.Rand` / `Crypto.hex_decode`, and graduate TLS out of `examples/tls_kit/`.
 
 ### Phase C — Credible External Pre-1.0 Alpha *(Planned, `0.10.x` -> `0.11.0`)*
 

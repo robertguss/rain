@@ -340,6 +340,9 @@ int64_t rain_process_id(void);
 int rain_env_mock_set(const Rain_Bytes *k, const Rain_Bytes *v);
 RainRes_Bytes_Int rain_env_get(const Rain_Bytes *k);
 int64_t rain_stdio_write(const Rain_Bytes *msg);
+int64_t rain_stdio_write_raw(const Rain_Bytes *msg);
+int64_t rain_stdio_write_err(const Rain_Bytes *msg);
+int64_t rain_stdio_write_err_raw(const Rain_Bytes *msg);
 int64_t rain_stdio_mock_len(void);
 bool rain_slice_ct_eq(Rain_Slice a, Rain_Slice b);
 int64_t rain_args_count(void);
@@ -644,6 +647,12 @@ static inline bool rain_bytes_from_raw(const uint8_t *s, uint32_t n, Rain_Bytes 
 static inline bool rain_clone_try_Bytes(const Rain_Bytes *s, Rain_Bytes *o) {
     if (__builtin_expect(s->tag != RAIN_BYTES_HEAP_TAG, 1)) { *o = *s; return true; }
     return rain_bytes_from_raw(s->u.heap.ptr, s->u.heap.len, o);
+}
+static inline RainRes_Bytes_Int rain_bytes_clone(const Rain_Bytes *s) {
+    Rain_Bytes out;
+    if (!rain_clone_try_Bytes(s, &out))
+        return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 };
+    return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };
 }
 static inline Rain_Bytes rain_bytes_lit(const char *s, uint32_t n) {
     Rain_Bytes b; memset(&b, 0, sizeof(b));

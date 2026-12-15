@@ -457,8 +457,8 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R401",
         ),
         (
-            "reject_when_capture_mutable_var",
-            "module T\nstruct A { v: Int }\nfn bad() -> Int { with cown c = (A { v: 1 }) { var m = 5\n when (c) { c = A { v: m } }\n return m } }\n",
+            "reject_when_inout_outer_var",
+            "module T\nfn bump(x: inout Int) -> Unit { x = x +% 1 }\nstruct A { v: Int }\nfn bad() -> Int { with cown c = (A { v: 1 }) { var m = 5\n when (c) { bump(inout m) }\n return m } }\n",
             "R601",
         ),
         (
@@ -467,13 +467,13 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R601",
         ),
         (
-            "reject_when_capture_owned_bytes",
-            "module T\nstruct A { v: Int }\nfn bad() -> Int { with cown c = (A { v: 1 }) { let b = \"hi\"\n when (c) { c = A { v: bytes_len(read b) } }\n return 0 } }\n",
+            "reject_when_take_outer_owned_bytes",
+            "module T\nfn eat(b: take Bytes) -> Int { return bytes_len(read b) }\nstruct A { v: Int }\nfn bad() -> Int { with cown c = (A { v: 1 }) { let b = \"hi\"\n when (c) { c = A { v: eat(take b) } }\n return 0 } }\n",
             "R601",
         ),
         (
-            "reject_when_capture_slice_view",
-            "module T\nstruct A { v: Int }\nfn bad() -> Result(Int, Int) { with cown c = (A { v: 1 }) { let b = \"hi\"\n let s = try bytes_slice(read b, 0, 1)\n when (c) { c = A { v: slice_len(s) } }\n return ok(0) } }\n",
+            "reject_when_outer_cown_ref",
+            "module T\nstruct A { v: Int }\nfn bad() -> Int { with cown c = (A { v: 1 }) { with cown d = 2 { when (c) { c = A { v: cown_id(d) } } }\n return 0 } }\n",
             "R601",
         ),
         (
@@ -749,7 +749,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         (
             "reject_field_mut_while_sliced",
             "module T\nstruct P { buf: Bytes, x: Int }\nfn bad() -> Result(Int, Int) { var p = P { buf: \"abc\", x: 1 }\n let s = try bytes_slice(read p.buf, 0, 2)\n p.x = 2\n return ok(slice_len(s)) }\n",
-            "R101",
+            "R104",
         ),
         (
             "reject_index_mut_slice",
@@ -6228,6 +6228,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr13_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr14_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr15_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr16_*.py"))
         scale_suite = "pr8_phase2_scale.py"
         parallel_suites = [s for s in suites if s != scale_suite]
         heavy_first = [
@@ -6243,6 +6244,7 @@ def main() -> int:
             "pr13_phase3_runtime_tooling.py",
             "pr14_phase3_stdlib.py",
             "pr15_phase_a_dx.py",
+            "pr16_phase_b1_dogfood.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",

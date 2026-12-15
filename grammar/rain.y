@@ -41,7 +41,6 @@ void yyerror(const char *s);
 %left SHL SHR
 %left '+' '-' PLUS_WRAP MINUS_WRAP
 %left '*' '/' '%' STAR_WRAP
-%right KW_NOT UNARY_MINUS '~' KW_TRY
 
 %%
 
@@ -317,9 +316,15 @@ stmt
     | KW_SCOPE '{' stmt stmt_list '}'
     | KW_SPAWN '[' opt_capture_list ']' block
     | LOWER_IDENT '(' opt_call_args ')'
-    | KW_TRY LOWER_IDENT '(' opt_call_args ')'
+    | KW_TRY LOWER_IDENT opt_try_else
+    | KW_TRY LOWER_IDENT '(' opt_call_args ')' opt_try_else
     | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
-    | KW_TRY UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
+    | KW_TRY UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')' opt_try_else
+    ;
+
+opt_try_else
+    :
+    | KW_ELSE unary_expr
     ;
 
 opt_type_annot
@@ -450,31 +455,40 @@ capture_item
     ;
 
 expr
-    : KW_TRY expr
-    | expr KW_OR expr
-    | expr KW_AND expr
-    | expr EQEQ expr
-    | expr BANGEQ expr
-    | expr '<' expr
-    | expr '>' expr
-    | expr LE expr
-    | expr GE expr
-    | expr '|' expr
-    | expr '^' expr
-    | expr '&' expr
-    | expr SHL expr
-    | expr SHR expr
-    | expr '+' expr
-    | expr '-' expr
-    | expr PLUS_WRAP expr
-    | expr MINUS_WRAP expr
-    | expr '*' expr
-    | expr STAR_WRAP expr
-    | expr '/' expr
-    | expr '%' expr
-    | KW_NOT expr
-    | '~' expr
-    | '-' expr %prec UNARY_MINUS
+    : closure_expr
+    | or_expr
+    ;
+
+or_expr
+    : or_expr KW_OR or_expr
+    | or_expr KW_AND or_expr
+    | or_expr EQEQ or_expr
+    | or_expr BANGEQ or_expr
+    | or_expr '<' or_expr
+    | or_expr '>' or_expr
+    | or_expr LE or_expr
+    | or_expr GE or_expr
+    | or_expr '|' or_expr
+    | or_expr '^' or_expr
+    | or_expr '&' or_expr
+    | or_expr SHL or_expr
+    | or_expr SHR or_expr
+    | or_expr '+' or_expr
+    | or_expr '-' or_expr
+    | or_expr PLUS_WRAP or_expr
+    | or_expr MINUS_WRAP or_expr
+    | or_expr '*' or_expr
+    | or_expr STAR_WRAP or_expr
+    | or_expr '/' or_expr
+    | or_expr '%' or_expr
+    | unary_expr
+    ;
+
+unary_expr
+    : KW_TRY postfix_expr opt_try_else
+    | KW_NOT unary_expr
+    | '~' unary_expr
+    | '-' unary_expr
     | postfix_expr
     ;
 
@@ -513,12 +527,16 @@ primary_expr
     | KW_ERR '(' expr ')'
     | '(' ')'
     | '(' expr ')'
-    | closure_expr
     ;
 
 closure_expr
-    : '|' '|' opt_closure_ret block
-    | '|' closure_param_list opt_comma '|' opt_closure_ret block
+    : '|' '|' opt_closure_ret closure_body
+    | '|' closure_param_list opt_comma '|' opt_closure_ret closure_body
+    ;
+
+closure_body
+    : block
+    | FAT_ARROW expr
     ;
 
 opt_closure_ret
@@ -540,12 +558,13 @@ opt_callback_mode
 
 closure_param
     : LOWER_IDENT
+    | UNDERSCORE
     | LOWER_IDENT ':' opt_callback_mode type_expr
+    | UNDERSCORE ':' opt_callback_mode type_expr
     ;
 
 cond_expr
-    : KW_TRY cond_expr
-    | cond_expr KW_OR cond_expr
+    : cond_expr KW_OR cond_expr
     | cond_expr KW_AND cond_expr
     | cond_expr EQEQ cond_expr
     | cond_expr BANGEQ cond_expr
@@ -566,9 +585,19 @@ cond_expr
     | cond_expr STAR_WRAP cond_expr
     | cond_expr '/' cond_expr
     | cond_expr '%' cond_expr
-    | KW_NOT cond_expr
-    | '~' cond_expr
-    | '-' cond_expr %prec UNARY_MINUS
+    | cond_unary
+    ;
+
+opt_cond_try_else
+    :
+    | KW_ELSE cond_unary
+    ;
+
+cond_unary
+    : KW_TRY cond_postfix opt_cond_try_else
+    | KW_NOT cond_unary
+    | '~' cond_unary
+    | '-' cond_unary
     | cond_postfix
     ;
 

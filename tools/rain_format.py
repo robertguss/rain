@@ -19,7 +19,7 @@ UNARY_PREV = {
     "", "(", "[", ",", ":", "=", "==", "!=", "<=", ">=", "=>", "+%", "-%", "*%",
     "+=", "-=", "+%=", "-%=", "<<", ">>", "..",
     "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "~",
-    "return", "yield", "try", "and", "or", "not", "{",
+    "return", "yield", "try", "else", "and", "or", "not", "{",
 }
 TOP_STARTERS = {
     "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
@@ -86,6 +86,13 @@ def tokenize_rain(src: str, forbid_comments: bool = False) -> List[Tuple[str, st
             i = j
             continue
         if c.isdigit():
+            if c == "0" and i + 1 < n and src[i + 1] in ("x", "X"):
+                j = i + 2
+                while j < n and src[j] in "0123456789abcdefABCDEF":
+                    j += 1
+                tokens.append(("INT", src[i:j]))
+                i = j
+                continue
             j = i + 1
             while j < n and src[j].isdigit():
                 j += 1
@@ -195,7 +202,7 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
         elif val == "(":
             need_space = (
                 prev_val in (
-                    "when", "if", "while", "return", "yield", "try",
+                    "when", "if", "while", "return", "yield", "try", "else",
                     "and", "or", "not", ":", ",",
                 )
                 or prev_val in BIN_OPS
@@ -228,10 +235,10 @@ def is_inline_brace(buf: List[Tuple[str, str]], depth: int, paren_depth: int) ->
     if paren_depth > 0:
         return True
     block_kws = (
-        "fn", "trait", "impl", "handle", "match", "if", "else", "while", "for", "with",
+        "fn", "trait", "impl", "handle", "match", "if", "while", "for", "with",
         "when", "scope", "spawn", "defer", "isolate",
     )
-    if any(t[1] in block_kws for t in buf) or any(t[1] == "|" for t in buf):
+    if any(t[1] in block_kws for t in buf) or buf[0][1] == "else" or any(t[1] == "|" for t in buf):
         return False
     if len(buf) >= 2 and buf[-2][1] == ".":
         return False

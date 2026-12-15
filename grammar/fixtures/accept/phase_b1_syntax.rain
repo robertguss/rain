@@ -1,0 +1,30 @@
+module PhaseB1Syntax
+
+enum E {
+    Oom,
+    Io(Int)
+}
+
+fn helper(x: Int) -> Result(Int, Int) {
+    if x < 0 {
+        return err(0x01)
+    }
+    return ok(x +% 0xFF)
+}
+
+fn unit_op(ok_flag: Bool) -> Result(Unit, Int) {
+    if not ok_flag {
+        return err(0x02)
+    }
+    return ok(())
+}
+
+fn demo() -> Result(Int, E) {
+    let a = try helper(0x10) else E.Oom
+    let b = try map_err(helper(0X2a), |c| => E.Io(c))
+    let c = try map_err(helper(1), |_| => E.Oom)
+    let u = unit_op(true)
+    try u else E.Oom
+    let f = |x: Int, y: Int| => x +% y
+    return ok(f(a, b) +% c)
+}

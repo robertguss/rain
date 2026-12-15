@@ -340,6 +340,7 @@ typedef struct {
     uint32_t emit_id;
     TypeRef *resolved_ret;
     uint32_t used_effects;
+    bool is_expr_body;
 } ClosureData;
 
 typedef struct {

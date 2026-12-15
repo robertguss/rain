@@ -415,6 +415,26 @@ void check_scope_parent_access(Checker *ck, const VarBind *bind, ParamMode mode,
     }
 }
 
+static void check_when_outer_access(Checker *ck, const VarBind *bind, ParamMode expect_mode,
+                                    uint32_t line, uint32_t col) {
+    if (type_is_fn(bind->type_ref)) {
+        diag_add(ck->dl, "R601", line, col, "cannot use outer callback inside 'when' block",
+                 "create or invoke callbacks outside 'when'");
+    } else if (type_has_cown(ck->prog, bind->type_ref, 0u)) {
+        diag_add(ck->dl, "R601", line, col,
+                 "cannot reference or pass outer Cown inside 'when' block",
+                 "list all required cowns in the 'when (...)' header");
+    } else if (expect_mode == MODE_INOUT) {
+        diag_add(ck->dl, "R601", line, col,
+                 "cannot pass outer variable as 'inout' inside 'when' block",
+                 "only mutate cowns listed in when(...) or locals declared inside when");
+    } else if (expect_mode == MODE_TAKE && !bind->is_free) {
+        diag_add(ck->dl, "R601", line, col,
+                 "cannot move or consume outer non-Free variable inside 'when' block",
+                 "pass outer data by 'read' instead of 'take'");
+    }
+}
+
 void check_var_access_barriers(Checker *ck, const VarBind *bind, ParamMode expect_mode,
                                uint32_t line, uint32_t col) {
     assert(ck != NULL);
@@ -447,17 +467,7 @@ void check_var_access_barriers(Checker *ck, const VarBind *bind, ParamMode expec
         }
     }
     if (ck->when_depth > 0u && bind->scope_depth < ck->when_min_scope) {
-        bool bad_cap = bind->is_mut || !bind->is_free || bind->is_ptr_view ||
-                       type_is_fn(bind->type_ref) ||
-                       bind->is_arena_handle || type_has_any_region(ck->prog, bind->type_ref);
-        if (bad_cap) {
-            char msg[180];
-            snprintf(msg, sizeof(msg),
-                     "cannot capture mutable, non-Free, or region-borrowed '%s' in when",
-                     bind->name);
-            diag_add(ck->dl, "R601", line, col, msg,
-                     "wrap shared mutable state in Cown(T) or capture immutable Free values only");
-        }
+        check_when_outer_access(ck, bind, expect_mode, line, col);
     }
 }
 
@@ -2645,7 +2655,8 @@ static bool check_stmt_handle(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         diag_add(ck->dl, "R501", st->line, st->col,
                  "unknown capability effect or invalid handler name in 'handle'",
                  "use valid effect/handler pair (e.g. handle Net with Evented/Blocking/MockNet)");
-    } else if (ck->prog->is_lib_module && is_real_os_handler(st->u.handle_st.handler)) {
+    } else if (ck->prog->is_lib_module && !ck->in_test &&
+               is_real_os_handler(st->u.handle_st.handler)) {
         const char *code = (added == EFF_FFI) ? "R502" : "R501";
         char msg[180];
         snprintf(msg, sizeof(msg),
@@ -4043,6 +4054,7 @@ void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagL
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         check_one_fn(&ck, &prog->fns[i]);
     }
+    ck.in_test = true;
     for (uint32_t t = 0u; t < prog->test_count; t++) {
         ck.env_arena.offset_bytes = 0u;
         Env env;
@@ -4053,6 +4065,7 @@ void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagL
             check_unconsumed_from(&ck, &env, 0u, prog->tests[t].line, "test block exit");
         }
     }
+    ck.in_test = false;
     arena_release_top(arena, &ck.env_arena);
     verify_post_sync_callgraph(arena, prog, dl);
     if (dl->count == 0u) {

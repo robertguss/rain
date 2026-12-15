@@ -538,6 +538,7 @@ bool rain_sim_vfs_exists(const Rain_Bytes *path) {
             rain_sim_path_eq(g_rain_sim_files[i].path, g_rain_sim_files[i].path_len,
                 path)) { ok = true; break; }
     }
+    if (!ok) ok = rain_vdir_exists(path, true);
     (void)pthread_mutex_unlock(&g_rain_sim_mu); return ok;
 }
 static bool rain_sim_covers(const char *bound, const char *ip) {

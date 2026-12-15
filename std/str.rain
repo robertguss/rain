@@ -1,0 +1,241 @@
+module Str
+
+derive(Eq)
+pub enum StrError {
+    NotFound,
+    Oom
+}
+
+pub fn ascii_lower(b: Int) -> Int {
+    if b >= 65 and b <= 90 {
+        return b +% 32
+    }
+    return b
+}
+
+pub fn ascii_upper(b: Int) -> Int {
+    if b >= 97 and b <= 122 {
+        return b -% 32
+    }
+    return b
+}
+
+pub fn is_ascii_space(b: Int) -> Bool {
+    return b == 32 or b == 9 or b == 10 or b == 13
+}
+
+pub fn eq_ci[r, s](a: Slice(r), b: Slice(s)) -> Bool {
+    let na = slice_len(a)
+    let nb = slice_len(b)
+    if na != nb {
+        return false
+    }
+    var i = 0
+    while i < na and i < nb {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i = i +% 1
+    }
+    return true
+}
+
+pub fn starts_with[r, s](haystack: Slice(r), prefix: Slice(s)) -> Bool {
+    let nh = slice_len(haystack)
+    let np = slice_len(prefix)
+    if np > nh {
+        return false
+    }
+    return slice_eq(haystack[0 .. np], prefix)
+}
+
+pub fn ends_with[r, s](haystack: Slice(r), suffix: Slice(s)) -> Bool {
+    let nh = slice_len(haystack)
+    let ns = slice_len(suffix)
+    if ns > nh {
+        return false
+    }
+    let off = nh -% ns
+    if off < 0 or off > nh {
+        return false
+    }
+    return slice_eq(haystack[off .. nh], suffix)
+}
+
+pub fn find_byte[r](s: Slice(r), needle: Int, from: Int) -> Result(Int, StrError) {
+    return map_err(slice_find_byte(s, from, needle), |_| => StrError.NotFound)
+}
+
+pub fn rfind_byte[r](s: Slice(r), needle: Int) -> Result(Int, StrError) {
+    let n = slice_len(s)
+    var i = n
+    while i > 0 {
+        i = i -% 1
+        if i >= 0 and i < n and s[i] == needle {
+            return ok(i)
+        }
+    }
+    return err(StrError.NotFound)
+}
+
+pub fn find[r, s](haystack: Slice(r), needle: Slice(s), from: Int) -> Result(Int, StrError) {
+    let nh = slice_len(haystack)
+    let nn = slice_len(needle)
+    var start = from
+    if start < 0 {
+        start = 0
+    }
+    if nn == 0 {
+        if start <= nh {
+            return ok(start)
+        }
+        return err(StrError.NotFound)
+    }
+    if nn > nh or start > nh -% nn {
+        return err(StrError.NotFound)
+    }
+    let lim = nh -% nn
+    var i = start
+    while i <= lim {
+        let end = i +% nn
+        if i >= 0 and end >= i and end <= nh {
+            if slice_eq(haystack[i .. end], needle) {
+                return ok(i)
+            }
+        }
+        i = i +% 1
+    }
+    return err(StrError.NotFound)
+}
+
+pub fn contains[r, s](haystack: Slice(r), needle: Slice(s)) -> Bool {
+    return is_ok(find(haystack, needle, 0))
+}
+
+pub fn contains_ci[r, s](haystack: Slice(r), needle: Slice(s)) -> Bool {
+    let nh = slice_len(haystack)
+    let nn = slice_len(needle)
+    if nn == 0 {
+        return true
+    }
+    if nn > nh {
+        return false
+    }
+    let lim = nh -% nn
+    var i = 0
+    while i <= lim {
+        let end = i +% nn
+        if i >= 0 and end >= i and end <= nh {
+            if eq_ci(haystack[i .. end], needle) {
+                return true
+            }
+        }
+        i = i +% 1
+    }
+    return false
+}
+
+pub fn trim_start[r](s: Slice(r)) -> Slice(r) {
+    let n = slice_len(s)
+    var lo = 0
+    while lo < n and is_ascii_space(s[lo]) {
+        lo = lo +% 1
+    }
+    if lo >= 0 and lo <= n {
+        return s[lo .. n]
+    }
+    return s[0 .. 0]
+}
+
+pub fn trim_end[r](s: Slice(r)) -> Slice(r) {
+    let n = slice_len(s)
+    var hi = n
+    while hi > 0 {
+        let prev = hi -% 1
+        if prev < 0 or prev >= n or not is_ascii_space(s[prev]) {
+            break
+        }
+        hi = prev
+    }
+    if hi >= 0 and hi <= n {
+        return s[0 .. hi]
+    }
+    return s[0 .. 0]
+}
+
+pub fn trim[r](s: Slice(r)) -> Slice(r) {
+    return trim_end(trim_start(s))
+}
+
+pub fn strip_prefix[r, s](haystack: Slice(r), prefix: Slice(s)) -> Result(Slice(r), StrError) {
+    let nh = slice_len(haystack)
+    let np = slice_len(prefix)
+    if np > nh {
+        return err(StrError.NotFound)
+    }
+    if not slice_eq(haystack[0 .. np], prefix) {
+        return err(StrError.NotFound)
+    }
+    return ok(haystack[np .. nh])
+}
+
+pub fn strip_suffix[r, s](haystack: Slice(r), suffix: Slice(s)) -> Result(Slice(r), StrError) {
+    let nh = slice_len(haystack)
+    let ns = slice_len(suffix)
+    if ns > nh {
+        return err(StrError.NotFound)
+    }
+    let off = nh -% ns
+    if off < 0 or off > nh {
+        return err(StrError.NotFound)
+    }
+    if not slice_eq(haystack[off .. nh], suffix) {
+        return err(StrError.NotFound)
+    }
+    return ok(haystack[0 .. off])
+}
+
+pub fn to_lower_buf[r](s: Slice(r), out: inout ByteBuf) -> Result(Unit, StrError) {
+    for b in s {
+        try buf_push_byte(inout out, ascii_lower(b)) else StrError.Oom
+    }
+    return ok(())
+}
+
+pub fn to_upper_buf[r](s: Slice(r), out: inout ByteBuf) -> Result(Unit, StrError) {
+    for b in s {
+        try buf_push_byte(inout out, ascii_upper(b)) else StrError.Oom
+    }
+    return ok(())
+}
+
+test "std str slice search, trim, strip, and case helpers" {
+    let sample = str_slice("  Hello, Rain World! \r\n")
+    expect(slice_eq(trim(sample), str_slice("Hello, Rain World!")))
+    expect(slice_eq(trim_start(sample), str_slice("Hello, Rain World! \r\n")))
+    expect(slice_eq(trim_end(sample), str_slice("  Hello, Rain World!")))
+    let clean = trim(sample)
+    expect(starts_with(clean, str_slice("Hello")))
+    expect(not starts_with(clean, str_slice("hello")))
+    expect(ends_with(clean, str_slice("World!")))
+    expect(eq_ci(str_slice("RainLang"), str_slice("rainlang")))
+    expect(not eq_ci(str_slice("Rain"), str_slice("Rust")))
+    expect(contains(clean, str_slice("Rain")))
+    expect(contains_ci(clean, str_slice("rain world")))
+    expect(not contains_ci(clean, str_slice("python")))
+    expect_eq(try find_byte(clean, 'R', 0) else 1, 7)
+    expect_eq(try rfind_byte(clean, 'l') else 2, 15)
+    expect_eq(try find(clean, str_slice("Rain"), 0) else 3, 7)
+    expect(not is_ok(find(clean, str_slice("missing"), 0)))
+    let rest = try strip_prefix(clean, str_slice("Hello, ")) else 4
+    expect(slice_eq(rest, str_slice("Rain World!")))
+    let core = try strip_suffix(rest, str_slice(" World!")) else 5
+    expect(slice_eq(core, str_slice("Rain")))
+    with var out = try buf_new(32) {
+        try to_lower_buf(core, inout out) else 6
+        expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)), str_slice("rain")))
+        buf_clear(inout out)
+        try to_upper_buf(core, inout out) else 7
+        expect(slice_eq(try buf_slice(read out, 0, buf_len(read out)), str_slice("RAIN")))
+    } close buf_free(take out)
+}

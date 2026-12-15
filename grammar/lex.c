@@ -145,8 +145,35 @@ static int lex_char_or_str(unsigned char c) {
     return STR_LIT;
 }
 
+static int lex_hex_lit(void) {
+    g_pos += 2u;
+    size_t dstart = g_pos;
+    int64_t val = 0;
+    bool ovf = false;
+    while (g_pos < g_len && isxdigit((unsigned char)g_src[g_pos])) {
+        unsigned char hc = (unsigned char)g_src[g_pos];
+        int64_t d = isdigit(hc) ? (int64_t)(hc - '0')
+                                : (int64_t)(10 + (tolower(hc) - 'a'));
+        int64_t sc = 0;
+        if (__builtin_mul_overflow(val, 16, &sc) ||
+            __builtin_add_overflow(sc, d, &val)) {
+            ovf = true;
+        }
+        g_pos++;
+    }
+    if (g_pos == dstart || ovf) { return ILLEGAL; }
+    if (g_pos < g_len && (isalnum((unsigned char)g_src[g_pos]) || g_src[g_pos] == '_')) {
+        return ILLEGAL;
+    }
+    return INT_LIT;
+}
+
 static int lex_num_or_ident(unsigned char c) {
     if (isdigit(c)) {
+        if (c == '0' && g_pos + 1u < g_len &&
+            (g_src[g_pos + 1u] == 'x' || g_src[g_pos + 1u] == 'X')) {
+            return lex_hex_lit();
+        }
         size_t num_start = g_pos;
         int64_t val = 0;
         bool ovf = false;
