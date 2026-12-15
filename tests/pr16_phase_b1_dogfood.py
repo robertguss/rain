@@ -208,10 +208,10 @@ test "when reads outer Owned, Slice, and Free var and yields Owned Bytes cleanly
 """
     p = tmp / "when_ergo.rain"
     p.write_text(src)
-    r = run_rain(
-        ["test", "--sanitize", str(p)],
-        env={"RAIN_CHECK_LEAKS": "1", "ASAN_OPTIONS": "detect_leaks=1"},
-    )
+    env = {"RAIN_CHECK_LEAKS": "1"}
+    if sys.platform == "linux":
+        env["ASAN_OPTIONS"] = "detect_leaks=1"
+    r = run_rain(["test", "--sanitize", str(p)], env=env)
     assert r.returncode == 0, f"when_ergo failed:\n{r.stdout}\n{r.stderr}"
 
     expect_diag(
@@ -312,7 +312,8 @@ fn main() -> Int {
     assert rb.returncode == 0, f"bytes_stdio build failed:\n{rb.stdout}\n{rb.stderr}"
     env = dict(os.environ)
     env["RAIN_CHECK_LEAKS"] = "1"
-    env["ASAN_OPTIONS"] = "detect_leaks=1"
+    if sys.platform == "linux":
+        env["ASAN_OPTIONS"] = "detect_leaks=1"
     rr = subprocess.run([str(bin_p)], env=env, text=True, capture_output=True)
     assert rr.returncode == 0, f"bytes_stdio rc={rr.returncode} stderr={rr.stderr}"
     assert rr.stdout == "raw-out:line-out\n", f"unexpected stdout: {rr.stdout!r}"
