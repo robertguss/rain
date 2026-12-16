@@ -170,9 +170,12 @@ static TypeRef *check_map_err_builtin(Checker *ck, Expr *e, Env *env,
                  "call map_err(result, |e| { ... })");
         return &TY_UNIT;
     }
+    uint32_t err_before = ck->dl->count;
     TypeRef *rt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_TAKE);
+    bool inner_errored = (ck->dl->count > err_before);
     bool is_res = (strcmp(rt->name, "Result") == 0 && rt->arg0 != NULL && rt->arg1 != NULL);
-    if (!is_res) {
+    bool is_te = e->u.call.is_try_else;
+    if (!is_res && !is_te) {
         diag_add(ck->dl, "R303", e->line, e->col, "map_err first argument must be Result(T, E1)",
                  "pass a Result value");
     }
@@ -180,16 +183,21 @@ static TypeRef *check_map_err_builtin(Checker *ck, Expr *e, Env *env,
     memset(&esig, 0, sizeof(esig));
     esig.param_count = 1u;
     esig.param_modes[0] = MODE_TAKE;
-    esig.param_types[0] = is_res ? rt->arg1 : &TY_INT;
+    esig.param_types[0] = is_res ? rt->arg1 : &TY_UNIT;
     esig.ret_type = NULL;
     const FnTypeSig *saved_exp = ck->expected_fn_sig;
     uint32_t saved_pend = ck->pending_linear_temps;
     if (type_is_linear(ck->prog, rt, 0u)) { ck->pending_linear_temps += 1u; }
-    ck->expected_fn_sig = is_res ? &esig : NULL;
+    ck->expected_fn_sig = (is_res || is_te || inner_errored) ? &esig : NULL;
     TypeRef *ft = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_TAKE);
     ck->expected_fn_sig = saved_exp;
     ck->pending_linear_temps = saved_pend;
-    if (!is_res) { return rt; }
+    if (!is_res) {
+        if (is_te && inner_errored && type_is_fn(ft) && ft->fn_sig->ret_type != NULL) {
+            return type_make(ck->arena, "Result", &TY_UNIT, ft->fn_sig->ret_type);
+        }
+        return rt;
+    }
     if (!type_is_fn(ft) || ft->fn_sig->param_count != 1u ||
         ft->fn_sig->param_modes[0] != MODE_TAKE || !type_eq(ft->fn_sig->param_types[0], rt->arg1)) {
         diag_add(ck->dl, "R303", e->u.call.args[1].line, 1u,

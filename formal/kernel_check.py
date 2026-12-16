@@ -190,7 +190,7 @@ def query_lean_kernel(
         "-Dlinter.unusedVariables=true",
         "--stdin",
     ]
-    res = subprocess.run(cmd, input=script, text=True, capture_output=True)
+    res = subprocess.run(cmd, input=script, text=True, capture_output=True, cwd=ROOT)
     if res.returncode != 0:
         return res.returncode, {}, {}, (res.stdout + "\n" + res.stderr).strip()
 

@@ -872,38 +872,83 @@ def ffi_error(message: str) -> None:
     raise SystemExit(1)
 
 
-def ffi_manifest_path(
-    entry_path: pathlib.Path,
-    extern_modules: List[pathlib.Path],
-    manifest_arg: pathlib.Path | None,
-) -> pathlib.Path | None:
-    if manifest_arg is not None:
-        return manifest_arg.resolve()
-    entry_dir = entry_path.resolve().parent
-    local = entry_dir / "rain.ffi.json"
-    if local.is_file():
-        return local.resolve()
-    candidates = {p.resolve().parent / "rain.ffi.json" for p in extern_modules}
-    found = {p.resolve() for p in candidates if p.is_file()}
-    if not found:
-        return None
+def collect_locked_pkg_roots(entry_pkg_root: pathlib.Path | None) -> List[pathlib.Path]:
+    if entry_pkg_root is None or not (entry_pkg_root / "rain.lock").is_file():
+        return []
     import rain_pkg
 
-    locked_roots: List[pathlib.Path] = []
-    mdir = rain_pkg.find_manifest_dir(entry_dir, REPO_ROOT)
-    if mdir is not None and (mdir / "rain.lock").is_file():
-        dep_map, _ = rain_pkg.resolve_manifest_deps(mdir, cache_root(), require_lock=True)
-        locked_roots = [d.resolve() for d in dep_map.values()]
-    for cand in sorted(found):
-        if cand.is_relative_to(entry_dir):
-            continue
-        if any(cand.is_relative_to(r) for r in locked_roots):
-            continue
-        ffi_error(f"unpinned external FFI manifest {cand} requires rain.lock or explicit --ffi")
-    if len(found) > 1:
-        locations = ", ".join(str(p) for p in sorted(found))
-        ffi_error(f"multiple FFI manifests ({locations}); select one explicitly with --ffi")
-    return next(iter(found), None)
+    roots: List[pathlib.Path] = []
+    seen: Set[pathlib.Path] = {entry_pkg_root.resolve()}
+    queue: List[pathlib.Path] = [entry_pkg_root.resolve()]
+    while queue:
+        cur = queue.pop(0)
+        dep_map, _ = rain_pkg.resolve_manifest_deps(cur, cache_root(), require_lock=True)
+        for dep in dep_map.values():
+            rd = dep.resolve()
+            if rd not in seen:
+                seen.add(rd)
+                roots.append(rd)
+                if (rd / "rain.toml").is_file():
+                    queue.append(rd)
+    return roots
+
+
+def find_module_ffi_manifest(
+    mod_path: pathlib.Path,
+    entry_dir: pathlib.Path,
+    local_root: pathlib.Path,
+) -> pathlib.Path | None:
+    import rain_pkg
+
+    rp = mod_path.resolve()
+    direct = rp.parent / "rain.ffi.json"
+    if direct.is_file():
+        return direct.resolve()
+    mod_pkg = rain_pkg.find_manifest_dir(rp.parent, REPO_ROOT)
+    if mod_pkg is not None:
+        pkg_ffi = mod_pkg / "rain.ffi.json"
+        if pkg_ffi.is_file():
+            return pkg_ffi.resolve()
+    if rp.is_relative_to(local_root):
+        for cand in (local_root / "rain.ffi.json", entry_dir / "rain.ffi.json"):
+            if cand.is_file():
+                return cand.resolve()
+    return None
+
+
+def resolve_ffi_manifests(
+    entry_path: pathlib.Path,
+    externs: Dict[pathlib.Path, List[str]],
+    needed: List[str],
+    manifest_arg: pathlib.Path | None,
+) -> List[Tuple[pathlib.Path, List[str]]]:
+    if manifest_arg is not None:
+        mp = manifest_arg.resolve()
+        if not mp.is_file():
+            ffi_error(f"FFI extern(s) {needed} require a SHA-256-pinned rain.ffi.json manifest")
+        return [(mp, needed)]
+    import rain_pkg
+
+    entry_dir = entry_path.resolve().parent
+    entry_pkg = rain_pkg.find_manifest_dir(entry_dir, REPO_ROOT)
+    local_root = entry_pkg.resolve() if entry_pkg is not None else entry_dir
+    locked_roots = collect_locked_pkg_roots(entry_pkg)
+    grouped: Dict[pathlib.Path, List[str]] = {}
+    for mod_path, syms in externs.items():
+        cand = find_module_ffi_manifest(mod_path, entry_dir, local_root)
+        if cand is None or not cand.is_file():
+            ffi_error(f"FFI extern(s) {syms} require a SHA-256-pinned rain.ffi.json manifest")
+        if not cand.is_relative_to(local_root) and not any(
+            cand.is_relative_to(r) for r in locked_roots
+        ):
+            ffi_error(
+                f"unpinned external FFI manifest {cand} requires rain.lock or explicit --ffi"
+            )
+        bucket = grouped.setdefault(cand, [])
+        for sym in syms:
+            if sym not in bucket:
+                bucket.append(sym)
+    return sorted(grouped.items(), key=lambda item: str(item[0]))
 
 
 def ffi_names(spec: dict, key: str, pattern: re.Pattern[str]) -> List[str]:
@@ -1438,26 +1483,16 @@ def ffi_link_lib_hashes(link_flags: List[str]) -> List[str]:
     return out
 
 
-def resolve_ffi_archives(
-    rainc: pathlib.Path,
-    root: pathlib.Path,
-    entry_path: pathlib.Path,
-    mods: List[pathlib.Path],
-    manifest_arg: pathlib.Path | None,
-    release: bool,
+def build_manifest_ffi_archives(
+    manifest: pathlib.Path,
+    mod_needed: List[str],
+    ffi_dir: pathlib.Path,
+    cc: str,
+    opt: str,
     sanitize: bool,
     pinned: Set[str],
-) -> Tuple[List[pathlib.Path], List[str], List[str]]:
-    externs = {p: syms for p in mods if (syms := scan_ffi_externs(rainc, p))}
-    needed = list(dict.fromkeys(s for syms in externs.values() for s in syms))
-    if not needed and manifest_arg is None:
-        return [], [], []
-    try:
-        manifest = ffi_manifest_path(entry_path, list(externs), manifest_arg)
-    except (OSError, RuntimeError) as exc:
-        ffi_error(f"invalid FFI manifest path: {exc}")
-    if manifest is None or not manifest.is_file():
-        ffi_error(f"FFI extern(s) {needed} require a SHA-256-pinned rain.ffi.json manifest")
+    global_allowed: Dict[str, pathlib.Path],
+) -> Tuple[List[pathlib.Path], List[str], List[str], str]:
     try:
         spec = json.loads(manifest.read_text())
     except (OSError, ValueError) as exc:
@@ -1465,18 +1500,18 @@ def resolve_ffi_archives(
     if not isinstance(spec, dict):
         ffi_error(f"FFI manifest {manifest} must be a JSON object")
     shims, allowed = ffi_shim_inputs(manifest.parent, spec)
-    missing = [sym for sym in needed if sym not in allowed]
+    missing = [sym for sym in mod_needed if sym not in allowed]
     if missing:
-        ffi_error(f"FFI symbol(s) {missing} not audited/pinned in {manifest.name}")
-
+        ffi_error(f"FFI symbol(s) {missing} not audited/pinned in {manifest}")
+    dups = sorted(sym for sym in allowed if sym in global_allowed)
+    if dups:
+        ffi_error(f"duplicate FFI symbol(s) {dups} across FFI manifests")
+    for sym in allowed:
+        global_allowed[sym] = manifest
     cflags, link_flags, package_key = ffi_pkg_options(spec)
-    ffi_dir = root / "ffi"
-    ffi_dir.mkdir(parents=True, exist_ok=True)
-    cc = find_cc()
-    opt = "-O3" if release else ("-O1" if sanitize else "-O0")
     archives: List[pathlib.Path] = []
     hashes: List[str] = []
-    all_defined: Set[str] = set()
+    defined_here: Set[str] = set()
     for name, _, digest, archived, raw_bytes, sym_list, pinned_hdrs in shims:
         if archived:
             staged = ffi_dir / f"{name}-{digest[:16]}.a"
@@ -1484,7 +1519,7 @@ def resolve_ffi_archives(
                 tmp = staged.with_suffix(f".{os.getpid()}.tmp")
                 tmp.write_bytes(raw_bytes)
                 tmp.replace(staged)
-            all_defined.update(audit_ffi_artifact(staged, sym_list, name))
+            defined_here.update(audit_ffi_artifact(staged, sym_list, name))
             pinned.add(f"ffi/{staged.name}")
             archives.append(staged)
             hashes.append(digest)
@@ -1504,16 +1539,56 @@ def resolve_ffi_archives(
                 name, raw_bytes, manifest.parent, pinned_hdrs, sym_list,
                 arc_path, deps_path, cc, opt, cflags, sanitize,
             )
-        all_defined.update(defined)
+        defined_here.update(defined)
         pinned.add(f"ffi/{arc_path.name}")
         pinned.add(f"ffi/{deps_path.name}")
         archives.append(arc_path)
         hashes.append(akey)
         hashes.append(hdr_hash)
-    unbacked = [sym for sym in needed if sym not in all_defined]
+    unbacked = [sym for sym in mod_needed if sym not in defined_here]
     if unbacked:
         ffi_error(f"FFI symbol(s) {unbacked} not defined by any audited FFI library")
-    return archives, hashes + [package_key] + ffi_link_lib_hashes(link_flags), link_flags
+    return archives, hashes, link_flags, package_key
+
+
+def resolve_ffi_archives(
+    rainc: pathlib.Path,
+    root: pathlib.Path,
+    entry_path: pathlib.Path,
+    mods: List[pathlib.Path],
+    manifest_arg: pathlib.Path | None,
+    release: bool,
+    sanitize: bool,
+    pinned: Set[str],
+) -> Tuple[List[pathlib.Path], List[str], List[str]]:
+    externs = {p: syms for p in mods if (syms := scan_ffi_externs(rainc, p))}
+    needed = list(dict.fromkeys(s for syms in externs.values() for s in syms))
+    if not needed and manifest_arg is None:
+        return [], [], []
+    try:
+        manifest_groups = resolve_ffi_manifests(entry_path, externs, needed, manifest_arg)
+    except (OSError, RuntimeError) as exc:
+        ffi_error(f"invalid FFI manifest path: {exc}")
+    ffi_dir = root / "ffi"
+    ffi_dir.mkdir(parents=True, exist_ok=True)
+    cc = find_cc()
+    opt = "-O3" if release else ("-O1" if sanitize else "-O0")
+    archives: List[pathlib.Path] = []
+    hashes: List[str] = []
+    pkg_keys: List[str] = []
+    merged_links: List[str] = []
+    global_allowed: Dict[str, pathlib.Path] = {}
+    for manifest, mod_needed in manifest_groups:
+        m_arcs, m_hashes, m_links, pkg_key = build_manifest_ffi_archives(
+            manifest, mod_needed, ffi_dir, cc, opt, sanitize, pinned, global_allowed
+        )
+        archives.extend(m_arcs)
+        hashes.extend(m_hashes)
+        pkg_keys.append(pkg_key)
+        for flag in m_links:
+            if flag not in merged_links:
+                merged_links.append(flag)
+    return archives, hashes + pkg_keys + ffi_link_lib_hashes(merged_links), merged_links
 
 
 def build_rain_target(
@@ -1824,7 +1899,7 @@ def main() -> int:
     args = sys.argv[1:]
     if not args:
         print(
-            "usage: rain version|init|new|doc|check|inspect|build|run|test|sim|"
+            "usage: rain version|init|new|doc|ffi|check|inspect|build|run|test|sim|"
             "format|diff|lock|lsp|mcp [--json] [--release] [--sanitize] "
             "[--ffi MANIFEST] [FILE] [-o OUT] [-- ARGS...]",
             file=sys.stderr,
@@ -1844,6 +1919,9 @@ def main() -> int:
     if cmd == "doc":
         from rain_doc import main as doc_main
         return doc_main(rest)
+    if cmd == "ffi":
+        from rain_ffi import main as ffi_main
+        return ffi_main(rest, REPO_ROOT)
     if cmd == "mcp":
         from rain_mcp import serve_stdio
         return serve_stdio()

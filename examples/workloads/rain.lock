@@ -3,4 +3,4 @@ version = 1
 [[package]]
 name = "tls_kit"
 source = "path:../tls_kit"
-sha256 = "66b5de2e62ac29ff4bc2ed727224f45c943199bdd2b77d553eb2f5c95c4fa750"
+sha256 = "bbe73bf87641e80361b48be82adf4c8d8cac92a56d9dc3c3e19f90f8f41926f9"

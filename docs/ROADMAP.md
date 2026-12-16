@@ -113,15 +113,18 @@ Closed the immediate external-developer CLI/project/editor papercuts and verifie
   - Reset child signal masks in `rain_proc_spawn` / `rain_proc_spawn_fork` (`runtime/rain_rt_os.c`), enforce monotonic total deadline in `rain_tcp_read` (`runtime/rain_rt_sys.c`), isolate `rain_env_get`/`rain_env_mock_set` from host `getenv()` under `RAIN_SIM_MODE` (`runtime/rain_rt_cap.c`), and enable `-fstack-clash-protection` on Linux clang builds.
   - Enforce `allow_san=sanitize` strictly during FFI symbol/constructor auditing (`tools/rain.py`), sync `rain_mcp.py` `VALID_FAULTS`/`VALID_MODES` with `rain_sim.py`, add minimal VS Code TextMate syntax grammar (`editors/vscode/`), sync `docs/REFERENCE.md` + `site/assets.py`, and wire `tests/test_docs_site.py` + `tests/pr15_phase_a_dx.py` into `tests/run_all.py`.
 
-### Phase B — Dogfood-Driven Core & `std/` Upgrades *(In Progress: Phase B1 Complete, Phase B2 Next)*
+### Phase B — Dogfood-Driven Core & `std/` Upgrades *(In Progress: Phases B1 & B2 Complete)*
 
-Driven directly by building standalone apps outside `examples/` (`logq` streaming JSONL analyzer and `caskd` Bitcask KV daemon + 300-seed `rain sim` VOPR suite):
+Driven directly by building standalone apps outside `examples/` (`logq` streaming JSONL analyzer, `caskd` Bitcask KV daemon + 300-seed `rain sim` VOPR suite, and `sqlite_kit` + `stash` audited FFI / `rain.lock` note vault):
 
 - [x] **Phase B1 — Dogfood bugs, `when` concurrency & daily ergonomics:**
   - Fixed `rain_sim_vfs_exists` and `MockFiles` `file_exists(dir)` directory parity (`runtime/rain_rt_os.c`, `runtime/rain_rt_sim.c`, `runtime/rain_rt_sys.c`), `for sid in read List(Int)` false `R101` loan propagation (`src/closure.c`, `src/check_stmt.c`), library inline `test` OS handlers under `--mode obj` (`src/check.c`), and silent missing-import skips in `tools/rain.py` (`collect_module_order`).
   - Relaxed synchronous `when (...)` `R601` to permit `read` borrows of outer values and copying outer `Free` values while strictly preserving `R601` against outer mutation/assignment, non-`Free` moves, outer callbacks, and unlisted outer `Cown`s (`src/check.c`).
   - Added `bytes_clone`, rooted `EX_FIELD` slicing in `bytes_slice`/`buf_slice`, `stdio_write_raw`/`stdio_write_err`/`stdio_write_err_raw`, `0x` hexadecimal integer literals (`src/lex.c`, `grammar/lex.c`, `tools/rain_format.py`, VS Code grammar), statement-position `try <var>`, lazy `try expr else err_expr`, expression-bodied closures `|x| => expr` / `|_| => expr` (0-conflict Bison IELR(1)), Wuffs interval forwarding through `map_err`, and `std.Str` (`std/str.rain`).
-- [ ] **Phase B2 — Deeper language, networking & stdlib upgrades:**
+- [x] **Phase B2 — Multi-FFI composition, FFI ABI, lockfile hygiene & CLI DX:**
+  - Added per-package `rain.ffi.json` discovery at `rain.toml` package roots and multi-package FFI manifest composition with strict per-module symbol ownership, cross-manifest duplicate-symbol rejection, isolated per-manifest `cflags`, and transitive `rain.lock` trust checks (`tools/rain.py`).
+  - Added `rain ffi pin [--check]` (`tools/rain_ffi.py`, wired into `tools/install_prefix.py`), `Float64` and `Slice(r)` C-ABI FFI support (`src/check.c`, `src/emit_c.c`), build-inputs-only `rain.lock` hashing with `0644` permissions (`tools/rain_pkg.py`), `rain doc <ModuleName>` resolution (`tools/rain_doc.py`), non-cascading `try expr else E` diagnostics (`src/parse.c`, `src/builtins.c`), and root `lean-toolchain` (`leanprover/lean4:v4.36.0`).
+- [ ] **Phase B3 (Optional) — Deeper language & stdlib upgrades:**
   - Upgrade `std.Http` (concurrent `serve`, request headers, custom `Content-Type`, keep-alive, configurable timeouts), add `defer { ... }` / `errdefer`, improve NLL-in-loop borrow precision and Wuffs relational length propagation, shortest-float JSON formatting, linear elements inside `Map`/`List`, flat multi-binding `handle` / `with cown`, `std.Time` / `std.Rand` / `Crypto.hex_decode`, and graduate TLS out of `examples/tls_kit/`.
 
 ### Phase C — Credible External Pre-1.0 Alpha *(Planned, `0.10.x` -> `0.11.0`)*

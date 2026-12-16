@@ -31,9 +31,53 @@ def toml_quote(text: str) -> str:
     return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
+BUILD_INPUT_NAMES = {"rain.toml", "rain.lock", "rain.ffi.json"}
+BUILD_INPUT_EXTS = {".rain", ".c", ".h", ".a"}
+
+
+def ffi_referenced_files(root: pathlib.Path, manifest_path: pathlib.Path) -> set[pathlib.Path]:
+    refs: set[pathlib.Path] = set()
+    try:
+        spec = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return refs
+    if not isinstance(spec, dict):
+        return refs
+    base = manifest_path.parent
+    libs = spec.get("libraries", [])
+    if not isinstance(libs, list):
+        return refs
+    for lib in libs:
+        if not isinstance(lib, dict):
+            continue
+        for key in ("source", "archive"):
+            rel = lib.get(key)
+            if isinstance(rel, str) and rel and "\x00" not in rel:
+                cand = pathlib.Path(os.path.normpath(base / rel))
+                if cand.is_relative_to(root):
+                    refs.add(cand)
+        hdrs = lib.get("headers")
+        if isinstance(hdrs, dict):
+            for rel in hdrs:
+                if isinstance(rel, str) and rel and "\x00" not in rel:
+                    cand = pathlib.Path(os.path.normpath(base / rel))
+                    if cand.is_relative_to(root):
+                        refs.add(cand)
+    return refs
+
+
+def is_build_input(path: pathlib.Path, extra_refs: set[pathlib.Path]) -> bool:
+    return (
+        path.name in BUILD_INPUT_NAMES
+        or path.suffix in BUILD_INPUT_EXTS
+        or pathlib.Path(os.path.normpath(path)) in extra_refs
+    )
+
+
 def hash_pkg_tree(pkg_dir: pathlib.Path) -> str:
     root = pkg_dir.resolve()
-    files: List[Tuple[str, pathlib.Path]] = []
+    raw_files: List[pathlib.Path] = []
+    extra_refs: set[pathlib.Path] = set()
     if not root.is_dir():
         fail(f"package directory not found: {root}")
     for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error):
@@ -45,9 +89,16 @@ def hash_pkg_tree(pkg_dir: pathlib.Path) -> str:
             if fname == ".git":
                 continue
             full = pathlib.Path(dirpath) / fname
-            if not stat.S_ISREG(full.lstat().st_mode):
-                fail(f"package tree contains a non-regular file: {full.relative_to(root)}")
-            files.append((full.relative_to(root).as_posix(), full))
+            if fname == "rain.ffi.json" and stat.S_ISREG(full.lstat().st_mode):
+                extra_refs.update(ffi_referenced_files(root, full))
+            raw_files.append(full)
+    files: List[Tuple[str, pathlib.Path]] = []
+    for full in raw_files:
+        if not is_build_input(full, extra_refs):
+            continue
+        if not stat.S_ISREG(full.lstat().st_mode):
+            fail(f"package tree contains a non-regular file: {full.relative_to(root)}")
+        files.append((full.relative_to(root).as_posix(), full))
     files.sort(key=lambda pair: pair[0])
     h = hashlib.sha256()
     for rel, full in files:
@@ -235,6 +286,7 @@ def write_lockfile(manifest_dir: pathlib.Path, root_cache: pathlib.Path) -> path
     try:
         with stream:
             stream.write("\n".join(lines))
+        os.chmod(stream.name, 0o644)
         os.replace(stream.name, lock_path)
     finally:
         pathlib.Path(stream.name).unlink(missing_ok=True)

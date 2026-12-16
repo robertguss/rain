@@ -917,10 +917,14 @@ static void emit_call_invoke(Emitter *em, const Expr *e, const FnDef *fn, const 
         const char *sep = i == 0u ? "" : ", ";
         bool ffi_bytes = is_ffi && fn->params[i].mode == MODE_READ &&
                          strcmp(fn->params[i].type_ref->name, "Bytes") == 0;
+        bool ffi_slice = is_ffi && fn->params[i].mode == MODE_TAKE &&
+                         strcmp(fn->params[i].type_ref->name, "Slice") == 0;
         if (buf_ids[i] != 0u) {
             fprintf(o, "%s_fd_%u, _fc_%u, &_fl_%u", sep, buf_ids[i], buf_ids[i], buf_ids[i]);
         } else if (ffi_bytes) {
             fprintf(o, "%srain_bytes_ptr(%s), rain_bytes_raw_len(%s)", sep, avars[i], avars[i]);
+        } else if (ffi_slice) {
+            fprintf(o, "%s(%s).ptr, (%s).len", sep, avars[i], avars[i]);
         } else {
             fprintf(o, "%s%s", sep, avars[i]);
         }
@@ -2403,6 +2407,10 @@ static void emit_ffi_sig(FILE *o, const FnDef *fn) {
             char pn[96];
             c_safe_ident(pd->name, pn);
             if (pd->mode == MODE_READ && strcmp(pd->type_ref->name, "Bytes") == 0) {
+                fprintf(o, "%sconst uint8_t *%s_ptr, uint32_t %s_len", sep, pn, pn);
+                continue;
+            }
+            if (pd->mode == MODE_TAKE && strcmp(pd->type_ref->name, "Slice") == 0) {
                 fprintf(o, "%sconst uint8_t *%s_ptr, uint32_t %s_len", sep, pn, pn);
                 continue;
             }

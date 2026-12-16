@@ -162,6 +162,29 @@ def parse_args(args: List[str]) -> Tuple[bool, pathlib.Path | None, bool, List[s
     return as_json, out_dir, forbid_comments, targets
 
 
+def resolve_doc_target(rain: Any, raw: str) -> pathlib.Path | None:
+    direct = pathlib.Path(raw)
+    if direct.exists():
+        return direct
+    if raw == "std":
+        return rain.STD_DIR
+    import rain_pkg
+
+    cwd = pathlib.Path.cwd()
+    mdir = rain_pkg.find_manifest_dir(cwd, rain.REPO_ROOT)
+    deps: Dict[str, pathlib.Path] = {}
+    project_src: pathlib.Path | None = None
+    if mdir is not None:
+        deps, _ = rain_pkg.resolve_manifest_deps(mdir, rain.cache_root(), verify_lock=True)
+        project_src = rain.project_src_dir(mdir)
+    if raw in deps:
+        return deps[raw]
+    cand = rain.resolve_module_path(cwd, raw, deps, project_src=project_src)
+    if cand.is_file():
+        return cand
+    return None
+
+
 def main(args: List[str]) -> int:
     import rain
 
@@ -174,15 +197,20 @@ def main(args: List[str]) -> int:
         auto = default_doc_target()
         if auto is None:
             print(
-                "usage: rain doc [--json] [--out DIR] [--forbid-comments] FILE_OR_DIR",
+                "usage: rain doc [--json] [--out DIR] [--forbid-comments] "
+                "FILE_OR_DIR_OR_MODULE",
                 file=sys.stderr,
             )
             return 2
         target = auto
     elif len(targets) == 1:
-        target = pathlib.Path(targets[0])
+        resolved = resolve_doc_target(rain, targets[0])
+        if resolved is None:
+            print(f"no .rain files or module found for '{targets[0]}'", file=sys.stderr)
+            return 1
+        target = resolved
     else:
-        print("rain doc accepts a single FILE_OR_DIR target", file=sys.stderr)
+        print("rain doc accepts a single FILE_OR_DIR_OR_MODULE target", file=sys.stderr)
         return 2
 
     files = collect_rain_files(target)

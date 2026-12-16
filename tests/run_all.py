@@ -562,8 +562,8 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R502",
         ),
         (
-            "reject_ffi_slice_param",
-            "module T\nextern fn bad_slice[r](s: Slice(r)) -> Int with Ffi\nfn main() -> Int { return 0 }\n",
+            "reject_ffi_slice_return",
+            "module T\nextern fn bad_slice() -> Slice(static) with Ffi\nfn main() -> Int { return 0 }\n",
             "R502",
         ),
         (
@@ -2464,6 +2464,7 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
         driver.write_text(core_src + lean_eval_defs + "\ndef main : IO Unit := do\n" + "\n".join(cases_lean) + "\n")
         lr = subprocess.run(
             ["lean", "-DwarningAsError=true", "-DautoImplicit=false", "--run", str(driver)],
+            cwd=REPO_ROOT,
             text=True,
             capture_output=True,
             timeout=60,
@@ -6229,6 +6230,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr14_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr15_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr16_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr17_*.py"))
         scale_suite = "pr8_phase2_scale.py"
         parallel_suites = [s for s in suites if s != scale_suite]
         heavy_first = [
@@ -6245,6 +6247,7 @@ def main() -> int:
             "pr14_phase3_stdlib.py",
             "pr15_phase_a_dx.py",
             "pr16_phase_b1_dogfood.py",
+            "pr17_phase_b2_ffi_dx.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",

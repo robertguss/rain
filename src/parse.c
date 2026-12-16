@@ -641,6 +641,7 @@ static Expr *build_try_else_expr(Parser *p, Token tok, Expr *inner, Expr *alt) {
     cd->param_count = 1u;
     cd->body = body;
     cd->body_count = 1u;
+    cd->is_expr_body = true;
     Expr *clos = (Expr *)arena_alloc(p->arena, sizeof(Expr));
     clos->kind = EX_CLOSURE;
     clos->line = alt->line;
@@ -653,6 +654,7 @@ static Expr *build_try_else_expr(Parser *p, Token tok, Expr *inner, Expr *alt) {
     snprintf(call->u.call.callee, RAIN_IDENT_LEN_MAX, "map_err");
     call->u.call.args = (CallArg *)arena_alloc(p->arena, sizeof(CallArg) * 2u);
     call->u.call.arg_count = 2u;
+    call->u.call.is_try_else = true;
     call->u.call.args[0].expr = inner;
     call->u.call.args[0].mode = MODE_TAKE;
     call->u.call.args[0].line = inner->line;
