@@ -321,7 +321,7 @@ def main():
         manifest_write(other / "rain.ffi.json", {"libraries": []})
         both = APP.replace("import kit.Kit", "import kit.Kit\nimport extra.Extra")
         app.write_text(both.replace("Kit.major()", "Kit.major() +% Extra.auxiliary()"))
-        rejects(cli(env, "build", app), "multiple FFI manifests")
+        rejects(cli(env, "build", app), "not audited/pinned")
         explicit = cli(env, "sim", "--ffi", manifest, "--seeds", "1", "--json", app)
         assert explicit.returncode == 0 and json.loads(explicit.stdout)["passed"] == 1, explicit
         check_pkg_cache(root, env, app, manifest, spec)

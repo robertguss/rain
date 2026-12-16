@@ -164,7 +164,9 @@ def cert_to_lean(cert: Dict[str, Any]) -> str:
 
 
 def ensure_raincore_olean() -> pathlib.Path:
-    ver = subprocess.run(["lean", "--version"], text=True, capture_output=True, check=True).stdout
+    ver = subprocess.run(
+        ["lean", "--version"], text=True, capture_output=True, check=True, cwd=ROOT
+    ).stdout
     digest = hashlib.sha256(CORE_FILE.read_bytes() + ver.encode("utf-8")).hexdigest()[:16]
     cache_dir = pathlib.Path.home() / ".cache" / "rain" / "lean" / digest
     olean = cache_dir / "RainCore.olean"
@@ -181,7 +183,7 @@ def ensure_raincore_olean() -> pathlib.Path:
         str(tmp_olean),
         str(CORE_FILE),
     ]
-    res = subprocess.run(cmd, text=True, capture_output=True)
+    res = subprocess.run(cmd, text=True, capture_output=True, cwd=ROOT)
     if res.returncode != 0:
         tmp_olean.unlink(missing_ok=True)
         raise RuntimeError(f"failed compiling RainCore.lean:\n{res.stdout}\n{res.stderr}")
@@ -239,6 +241,7 @@ def verify_cert_file(cert_path: pathlib.Path) -> Tuple[bool, Dict[str, int], str
             env=env,
             text=True,
             capture_output=True,
+            cwd=ROOT,
         )
     finally:
         driver.unlink(missing_ok=True)

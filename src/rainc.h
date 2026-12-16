@@ -415,6 +415,7 @@ struct Expr {
             CallArg *args;
             uint32_t arg_count;
             bool is_closure_call;
+            bool is_try_else;
             TypeRef *closure_type;
         } call;
         struct {
