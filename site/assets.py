@@ -1388,7 +1388,7 @@ def render_home_body(
         "<p class=\"deck\">Rain is an experimental pre-1.0 native systems language with a "
         "zero-dependency C17 compiler and runtime, region memory safety, scoped concurrency, "
         "deterministic simulation, and mechanized Lean 4 models.</p>"
-        '<a class="primary-cta" href="docs/reference.html">Read Language Reference</a>'
+        '<a class="primary-cta" href="docs/quickstart.html">Read 15-Minute Quickstart</a>'
         '<div class="code-stage">'
         '<div class="stage-head">'
         '<div class="tablist" role="tablist" aria-label="Rain code examples">'
@@ -1418,7 +1418,7 @@ def render_home_body(
         '<article class="pillar"><h3>Uncolored M:N fibers and zero-copy wire I/O</h3>'
         "<p>Structured fork-join scopes run on 64 KiB guard-paged epoll/kqueue fibers "
         "alongside Wuffs/LUF bounds-checked slices, compact wire structs, and audited FFI.</p>"
-        '<p class="pillar-metric">Phases 0–4 done · 0.9+ dogfood readiness</p>'
+        '<p class="pillar-metric">v0.9.0 pre-1.0 external alpha</p>'
         "</article></div></section>"
         "<section>"
         "<h2>Documentation directory</h2>"
@@ -1426,6 +1426,9 @@ def render_home_body(
         "on <code>main</code> so the site stays synchronized with the codebase.</p>"
         '<div class="dir-grid">'
         '<div class="dir-col"><h3>Core living docs</h3><ul class="dir-list">'
+        '<li><a href="docs/quickstart.html">Quickstart and Known Limits</a>'
+        '<span class="dir-desc">Install, 15-minute walkthrough, FFI, sim, and caveats</span>'
+        "</li>"
         '<li><a href="docs/reference.html">Language Reference</a>'
         '<span class="dir-desc">Current syntax, ownership, effects, builtins, and stdlib</span>'
         "</li>"

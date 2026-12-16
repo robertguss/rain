@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Pre-1.0 release tag to publish (e.g. v0.8.1; defaults to github.ref_name)"
+        description: "Pre-1.0 release tag to publish (e.g. v0.9.0; defaults to github.ref_name)"
         required: false
         default: ""
 
@@ -15,16 +15,19 @@ permissions:
   contents: write
 
 jobs:
-  publish:
-    name: Publish GitHub Release
+  verify_tag:
+    name: Verify pre-1.0 tag
     if: startsWith(github.ref, 'refs/tags/v0.') || github.event.inputs.tag != ''
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       - name: Verify pre-1.0 tag matches RAIN_VERSION
+        id: check
         env:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
@@ -42,17 +45,97 @@ jobs:
               raise SystemExit(f"tools/rain.py RAIN_VERSION={got!r} != tag {want!r}")
           print(f"VERIFIED {tag} == RAIN_VERSION {want}")
           PY
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Build relocatable tarball (${{ matrix.target }})
+    needs: [verify_tag]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-linux
+          - os: macos-latest
+            target: aarch64-macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify_tag.outputs.tag }}
+
+      - name: Install clang on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang python3
+
+      - name: Build and smoke-test relocatable prefix
+        env:
+          TAG: ${{ needs.verify_tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="/tmp/rain-${TAG}-${TARGET}"
+          rm -rf "$STAGE"
+          python3 -B tools/install_prefix.py --prefix "$STAGE" --cc clang
+
+          SMOKE="/tmp/rain-smoke-${TARGET}"
+          rm -rf "$SMOKE"
+          mkdir -p "$SMOKE"
+          export RAIN_CACHE_DIR="$SMOKE/cache"
+          "$STAGE/bin/rain" version | grep -F "rain ${TAG#v} ("
+          (
+            cd "$SMOKE"
+            "$STAGE/bin/rain" new demo
+            cd demo
+            "$STAGE/bin/rain" check
+            "$STAGE/bin/rain" test
+            OUT=$("$STAGE/bin/rain" run)
+            test "$OUT" = "42"
+            "$STAGE/bin/rain" format --check --forbid-comments
+            "$STAGE/bin/rain" doc std.Json | grep -F "stringify"
+          )
+
+          ARCHIVE="/tmp/rain-${TAG}-${TARGET}.tar.gz"
+          tar -C /tmp -czf "$ARCHIVE" "rain-${TAG}-${TARGET}"
+          rm -rf "$SMOKE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarball-${{ matrix.target }}
+          path: /tmp/rain-${{ needs.verify_tag.outputs.tag }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify_tag, package]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd /tmp/release-assets
+          sha256sum rain-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
-          name: Rain ${{ github.event.inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.verify_tag.outputs.tag }}
+          name: Rain ${{ needs.verify_tag.outputs.tag }}
           generate_release_notes: true
+          files: |
+            /tmp/release-assets/rain-*.tar.gz
+            /tmp/release-assets/SHA256SUMS.txt
 
   homebrew:
     name: Update Homebrew Tap
-    needs: [publish]
-    if: startsWith(github.ref, 'refs/tags/v0.') || github.event.inputs.tag != ''
+    needs: [verify_tag, publish]
     runs-on: ubuntu-latest
     steps:
       - name: Check Homebrew tap token
@@ -70,13 +153,13 @@ jobs:
       - if: steps.check_token.outputs.enabled == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          ref: ${{ needs.verify_tag.outputs.tag }}
 
       - name: Update robertguss/homebrew-tap Formula/rain.rb
         if: steps.check_token.outputs.enabled == 'true'
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          TAG: ${{ needs.verify_tag.outputs.tag }}
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"

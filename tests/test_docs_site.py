@@ -1,5 +1,7 @@
 import json
+import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +31,7 @@ def main() -> int:
             "docs/roadmap.html",
             "docs/style.html",
             "docs/readme.html",
+            "docs/quickstart.html",
             "assets/site.css",
             "assets/site.js",
             "search-index.json",
@@ -67,8 +70,44 @@ def main() -> int:
         for u in urls:
             assert (tmp / u).is_file(), f"search index points to missing page: {u}"
 
+        qs_md = (REPO_ROOT / "docs" / "QUICKSTART.md").read_text(encoding="utf-8")
+        rain_blocks = re.findall(r"```rain\n(.*?)```", qs_md, re.DOTALL)
+        assert len(rain_blocks) >= 1, "expected at least one ```rain block in docs/QUICKSTART.md"
+        qs_file = tmp / "quickstart_demo.rain"
+        qs_file.write_text(rain_blocks[0], encoding="utf-8")
+        qs_env = dict(os.environ, RAIN_CACHE_DIR=str(tmp / "cache"), RAIN_CHECK_LEAKS="1")
+        cli = [sys.executable, "-B", str(REPO_ROOT / "tools" / "rain.py")]
+        f_res = subprocess.run(
+            cli + ["format", "--check", "--forbid-comments", str(qs_file)],
+            cwd=REPO_ROOT,
+            env=qs_env,
+            text=True,
+            capture_output=True,
+        )
+        assert f_res.returncode == 0, f"QUICKSTART snippet format failed:\n{f_res.stdout}\n{f_res.stderr}"
+        t_res = subprocess.run(
+            cli + ["test", "--sanitize", str(qs_file)],
+            cwd=REPO_ROOT,
+            env=qs_env,
+            text=True,
+            capture_output=True,
+        )
+        assert t_res.returncode == 0 and "1 passed, 0 failed" in t_res.stdout, (
+            f"QUICKSTART snippet test failed:\n{t_res.stdout}\n{t_res.stderr}"
+        )
+        r_res = subprocess.run(
+            cli + ["run", str(qs_file), "--", "9090"],
+            cwd=REPO_ROOT,
+            env=qs_env,
+            text=True,
+            capture_output=True,
+        )
+        assert r_res.returncode == 0 and r_res.stdout.strip() == "9090", (
+            f"QUICKSTART snippet run failed:\n{r_res.stdout}\n{r_res.stderr}"
+        )
+
         print(
-            f"PASS [test_docs_site] verified build, stdlib, workloads, "
+            f"PASS [test_docs_site] verified build, stdlib, workloads, quickstart snippet, "
             f"search ({len(items)} items)"
         )
         return 0
