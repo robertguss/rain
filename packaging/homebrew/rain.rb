@@ -30,11 +30,12 @@ class Rain < Formula
     end
     system "#{bin}/rain", "new", "smoke"
     cd "smoke" do
-      system "#{bin}/rain", "check", "src/main.rain"
-      system "#{bin}/rain", "test", "src/main.rain"
-      assert_equal "42\n", shell_output("#{bin}/rain run src/main.rain")
-      system "#{bin}/rain", "format", "--check", "--forbid-comments", "src/main.rain"
+      system "#{bin}/rain", "check"
+      system "#{bin}/rain", "test"
+      assert_equal "42\n", shell_output("#{bin}/rain run")
+      system "#{bin}/rain", "format", "--check", "--forbid-comments"
       assert_match "add_bounded", shell_output("#{bin}/rain doc src/main.rain")
+      assert_match "stringify", shell_output("#{bin}/rain doc std.Json")
     end
   end
 end

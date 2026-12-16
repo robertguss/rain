@@ -2,9 +2,9 @@
 
 Working guidelines for AI agents collaborating on Rain.
 
-## Current Phase: Phases 0–4 + Phase A + Phases B1–B2 Complete (`0.8.2-dev`; C17 Stage-0 Retained)
+## Current Phase: Phases 0–4 + Phases A, B1–B2, & C Complete (`0.9.0`; C17 Stage-0 Retained)
 
-Rain has completed the locked remediation roadmap in [`docs/ROADMAP.md`](docs/ROADMAP.md) — **Phases 0–4**, **Phase A** (Day-1 survival & bugfixes), **Phase B1** (dogfood-driven compiler/runtime/CLI fixes, synchronous `when` `read`-captures, `try ... else ...`, arrow closures, `stderr`, hex literals, and `std.Str`), and **Phase B2** (multi-package FFI composition + package-root `rain.ffi.json` discovery, `rain ffi pin`, `Float64`/`Slice(r)` C-ABI FFI, build-inputs-only `0644` `rain.lock`, `rain doc <ModuleName>`, non-cascading `try ... else` diagnostics, and `lean-toolchain` pin).
+Rain has completed the locked remediation roadmap in [`docs/ROADMAP.md`](docs/ROADMAP.md) — **Phases 0–4**, **Phase A** (Day-1 survival & bugfixes), **Phase B1** (dogfood-driven compiler/runtime/CLI fixes, synchronous `when` `read`-captures, `try ... else ...`, arrow closures, `stderr`, hex literals, and `std.Str`), **Phase B2** (multi-package FFI composition + package-root `rain.ffi.json` discovery, `rain ffi pin`, `Float64`/`Slice(r)` C-ABI FFI, build-inputs-only `0644` `rain.lock`, `rain doc <ModuleName>`, non-cascading `try ... else` diagnostics, and `lean-toolchain` pin), and **Phase C** (`v0.9.0` pre-1.0 release pipeline with `aarch64-macos` + `x86_64-linux` tarballs, Homebrew formula, and [`docs/QUICKSTART.md`](docs/QUICKSTART.md) onboarding + Known Limits).
 
 Authority order (highest first):
 1. [`docs/CHARTER.md`](docs/CHARTER.md) — Architectural pillars, non-goals, and pre-1.0 SemVer policy.

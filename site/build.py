@@ -45,6 +45,7 @@ def load_slice(rel_path: str, start_line: int, end_line: int) -> str:
 def build_route_map() -> Dict[str, str]:
     return {
         "README.md": "docs/readme.html",
+        "docs/QUICKSTART.md": "docs/quickstart.html",
         "docs/CHARTER.md": "docs/charter.html",
         "docs/REFERENCE.md": "docs/reference.html",
         "docs/ROADMAP.md": "docs/roadmap.html",
@@ -101,7 +102,8 @@ def build_sidebar_groups() -> List[Tuple[str, List[Tuple[str, str]]]]:
         (
             "Living docs",
             [
-                ("Quickstart & Overview", "docs/readme.html"),
+                ("Overview & CLI", "docs/readme.html"),
+                ("Quickstart & Limits", "docs/quickstart.html"),
                 ("Language Reference", "docs/reference.html"),
                 ("Rain Charter", "docs/charter.html"),
                 ("Roadmap", "docs/roadmap.html"),

@@ -1,0 +1,239 @@
+# Rain Quickstart & Known Limits (`0.9.0`)
+
+Get from zero to a verified native binary, deterministic fault simulation, and audited C-ABI FFI package in ~15 minutes.
+
+---
+
+## 1. Install Rain
+
+**Requirements:** `clang`, `ar`, and `python3` (3.11+) on macOS (Apple Silicon or Intel) or Linux.
+
+### Homebrew (Recommended)
+
+```bash
+brew install robertguss/tap/rain
+rain version
+```
+
+### Prebuilt Relocatable Tarball (No Homebrew)
+
+Download the archive for your host from [GitHub Releases](https://github.com/robertguss/rain/releases) (`rain-v0.9.0-aarch64-macos.tar.gz` or `rain-v0.9.0-x86_64-linux.tar.gz`):
+
+```bash
+VER=v0.9.0
+TARGET=x86_64-linux
+curl -fsSLO "https://github.com/robertguss/rain/releases/download/${VER}/rain-${VER}-${TARGET}.tar.gz"
+curl -fsSLO "https://github.com/robertguss/rain/releases/download/${VER}/SHA256SUMS.txt"
+sha256sum --ignore-missing -c SHA256SUMS.txt
+tar -xzf "rain-${VER}-${TARGET}.tar.gz" -C "$HOME/.local" --strip-components=1
+export PATH="$HOME/.local/bin:$PATH"
+rain version
+```
+
+*(On macOS Apple Silicon, set `TARGET=aarch64-macos` and verify with `shasum -a 256 -c`.)*
+
+### Build & Install from Source
+
+```bash
+git clone https://github.com/robertguss/rain.git
+cd rain
+python3 -B tools/install_prefix.py --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+rain version
+```
+
+All compilation artifacts, runtime archives, and `.raini` interfaces live under `$RAIN_CACHE_DIR` (default `~/.cache/rain`). Rain writes `0` bytes of build artifacts into your project directory.
+
+---
+
+## 2. Your First Project
+
+```bash
+rain new hello_rain
+cd hello_rain
+rain check
+rain test --sanitize
+rain run
+rain build --release -o /tmp/hello_rain
+/tmp/hello_rain
+```
+
+`rain new` scaffolds:
+
+- `rain.toml` — package metadata, `[package].src_dir = "src"`, and `[dependencies]`
+- `src/main.rain` — entry module with an inline `test "..."` block
+- `.gitignore`
+
+Forward CLI arguments to your binary with `--`:
+
+```bash
+rain run -- --flag value
+```
+
+---
+
+## 3. Everyday Idioms: Modes, Linear Cleanup, `try ... else`, & `std/`
+
+Rain has no GC and no lifetime annotations at call sites. Every borrow or move is explicit (`read`, `inout`, `take`), every linear resource (`ByteBuf`, `List`, `Map`, `File`, `TcpStream`, or user `linear struct`) is closed deterministically via `with ... close`, and `try expr else err_val` maps errors lazily:
+
+```rain
+module Main
+
+import std.Cli
+import std.Str
+
+derive(Eq)
+enum AppError {
+    BadArgs,
+    Oom
+}
+
+fn parse_port(raw: read Bytes) -> Result(Int, AppError) {
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw)) else AppError.Oom
+    let trimmed = Str.trim(sl)
+    return map_err(slice_parse_int(trimmed), |_| => AppError.BadArgs)
+}
+
+fn run_app() -> Result(Int, AppError) with Env, Stdio {
+    with var argv = try Cli.collect_args() else AppError.Oom {
+        if Cli.positional_count(read argv) == 0 {
+            _ = stdio_write("usage: hello_rain <port>")
+            return ok(8080)
+        }
+        let arg = try Cli.positional_at(read argv, 0) else AppError.BadArgs
+        let port = try parse_port(read arg)
+        return ok(port)
+    } close list_free(take argv)
+}
+
+fn main() -> Int {
+    handle Env with OsEnv {
+        handle Stdio with OsStdio {
+            match run_app() {
+                ok(port) => {
+                    print_int(port)
+                    return 0
+                }
+                err(_) => {
+                    _ = stdio_write_err("error: expected integer port")
+                    return 2
+                }
+            }
+        }
+    }
+}
+
+test "parse_port trims whitespace and rejects non-numeric input" {
+    let p = try parse_port("  9000 \n") else 1
+    expect_eq(p, 9000)
+    match parse_port("abc") {
+        ok(_) => {
+            expect(false)
+        }
+        err(e) => {
+            expect(Eq.eq(read e, read AppError.BadArgs))
+        }
+    }
+}
+```
+
+Inspect any standard library or dependency module directly from your terminal:
+
+```bash
+rain doc std.Str
+rain doc std.Json
+rain doc std.Http
+```
+
+---
+
+## 4. Deterministic Fault-Injection Simulation (`rain sim`)
+
+Because every OS capability (`Net`, `Files`, `Clock`, `Env`, `Stdio`, `Entropy`, `Process`, `Signal`) enters through lexical effects and handlers, `rain sim` compiles the exact same code into a single-token deterministic cooperative scheduler and injects network partitions, file I/O errors, WAL torn writes, clock jumps, OOM failures, and scheduling interleavings:
+
+```bash
+rain sim --jobs 4 --seeds 100 --faults net,files,clock,oom,sched,crash --rate 15 --sanitize
+```
+
+When a seed fails an invariant, re-run with `--shrink` to delta-shrink the failing fault schedule to a 1-minimal reproducer:
+
+```bash
+rain sim --seed 0x2a --faults net,files,clock,oom,sched,crash --rate 15 --shrink --sanitize
+```
+
+---
+
+## 5. Multi-Package Dependencies & Audited C-ABI FFI
+
+### Dependencies (`rain.toml` + `rain.lock`)
+
+Declare local `path` or pinned 40-hex `git` dependencies in `rain.toml`:
+
+```toml
+[package]
+name = "my_app"
+version = "0.1.0"
+src_dir = "src"
+
+[dependencies]
+sqlite_kit = { path = "../sqlite_kit" }
+```
+
+Lock build inputs (`.rain`, `rain.toml`, `rain.lock`, `rain.ffi.json`, `.c`, `.h`, `.a`, and pinned FFI files — ignoring `README.md` and `.DS_Store`):
+
+```bash
+rain lock
+rain doc sqlite_kit.Sqlite
+```
+
+### Audited C-ABI FFI (`with Ffi` + `rain.ffi.json`)
+
+Place `rain.ffi.json` at your package root next to `rain.toml` (or beside your binding module):
+
+```json
+{
+  "pkg_config": ["sqlite3"],
+  "system_libs": ["sqlite3"],
+  "libraries": [
+    {
+      "name": "sqlite_shim",
+      "source": "sqlite_shim.c",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "symbols": ["rain_sqlite_open", "rain_sqlite_close"]
+    }
+  ]
+}
+```
+
+Pin or verify SHA-256 digests whenever you update a C shim or pinned header:
+
+```bash
+rain ffi pin
+rain ffi pin --check
+```
+
+`extern fn ... with Ffi` supports `Int`, `Float64`, `Bool`, `Unit`, `Slice(r)`, `read Bytes`, and `inout ByteBuf` parameters, and `Int`/`Float64`/`Bool`/`Unit` returns. Multiple FFI packages compose automatically with strict per-package symbol ownership, constructor audits, and automatic hardware FP-state save/restore across every foreign call.
+
+---
+
+## 6. Editor Support & Agent Tooling
+
+- **LSP:** Point your editor's Rain client at `rain lsp` (hover, go-to-definition, references, diagnostics, quick-fix code actions, completions, formatting).
+- **VS Code syntax highlighting:** Install or copy [`editors/vscode/`](../editors/vscode/) into `~/.vscode/extensions/rain-lang`.
+- **Canonical formatting:** `rain format --write` (and `rain format --check --forbid-comments` in CI).
+- **Semantic & capability diff:** `rain diff OLD.rain NEW.rain` highlights exported signature changes and live OS capability handler escalations.
+- **MCP server:** `rain mcp` exposes `rain_check`, `rain_inspect`, `rain_test`, `rain_sim`, and `rain_diff` over stdio JSON-RPC.
+
+---
+
+## 7. Known Limits
+
+Rain `0.9.0` is an **experimental pre-1.0 release** (unbounded `0.<minor>.<patch>` SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Be aware of these current boundaries before adopting it:
+
+1. **Syntax and `std/` APIs are not frozen.** Breaking improvements may land between `0.x` releases until an explicit human `1.0.0` decision.
+2. **Platforms:** **macOS (Apple Silicon & Intel) and Linux** only. Windows is not supported.
+3. **Reserved keywords:** `handle` and `close` are globally reserved keywords (`handle Net with ...`, `with ... close ...`), so identifiers like `fn close(...)` or field `handle` must use names such as `close_db` or `hid`.
+4. **No escaping heap closures, proc macros, or `build.rs`.** Closures (`|x| => expr` and `|x| { ... }`) are stack/scope-bound and cannot be returned or stored in structs/containers.
+5. **Linear container elements:** `Owned` types (`Bytes`, plain structs containing `Bytes`) auto-drop cleanly inside `List(T)` / `Map(K, V)`, while `linear struct` handles (`File`, `TcpStream`, custom FFI handles) remain explicitly scoped via `with ... close` rather than stored directly in generic containers.
+6. **Networking & TLS:** `std.Http` implements HTTP/1.1 (no HTTP/2 or QUIC). TLS 1.3 currently ships as an audited OpenSSL 3 FFI kit under [`examples/tls_kit/`](../examples/tls_kit/); `rain sim` runs TLS workloads over a deterministic plaintext transport while native runs exercise real OpenSSL 3 TLS 1.3.
+7. **Formal verification trust boundary:** Rain's `38` Lean 4 theorems, `2` TLA+ TLC models, and multi-module `--emit-certs` Wuffs/LUF proofs verify abstract models and per-site arithmetic/bounds deductions; the zero-dependency C17 compiler (`src/`) and runtime (`runtime/`) remain in the trusted computing base (verified under ASan, UBSan, TSan, and mutation-tested VOPR).
