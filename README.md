@@ -93,6 +93,12 @@ Two concurrent tasks acquire `(alice, bob)` and `(bob, alice)` in opposite order
 
 ---
 
+## Built with Rain
+
+- **[`drain`](https://github.com/robertguss/drain)** — A Redis Core-compatible, pipelined RESP2 server written from scratch in pure Rain (`8,203` LOC, `14` modules, zero external C dependencies): Strings, Hashes, Lists + blocking `BLPOP`/`BRPOP` (`when ... retry`), Sets, Sorted Sets, `SCAN` (`TYPE`)/`HSCAN`/`SSCAN`/`ZSCAN`, `WATCH`/`UNWATCH` + `MULTI`/`EXEC`/`DISCARD`, Pub/Sub, group-commit AOF + `BGREWRITEAOF`, and `200/200`-seed sanitized VOPR simulation. Compiles to a **`716 KB`** `--release` binary (`3.6 MB` idle RSS) and runs `1.36M SET/s` / `1.41M LPOP/s` / `1.15M ZADD/s` (`P=16`, `16c`) head-to-head with stock `redis-server 7.0.15` (`1.27M` / `936k` / `871k`).
+
+---
+
 ## Run Directly from a Checkout
 
 ```bash
