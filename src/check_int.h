@@ -176,6 +176,8 @@ bool is_blocking_io_closer(const char *close_fn);
 void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
                        const TypeRef *res_ty, uint32_t effs, uint32_t line, uint32_t col);
 const char *expr_root_var(const Expr *expr);
+bool is_owner_path_expr(const Expr *e, uint32_t depth);
+bool is_mut_place_expr(const Expr *e, uint32_t depth);
 void owner_region_for_var(const VarBind *bind, char out[RAIN_IDENT_LEN_MAX]);
 TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                     uint32_t effs, ParamMode expect_mode);

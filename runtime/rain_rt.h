@@ -228,6 +228,16 @@ int rain_buf_free(Rain_ByteBuf b);
 static inline int64_t rain_buf_len(const Rain_ByteBuf *b) { return (int64_t)b->len; }
 static inline int64_t rain_buf_cap(const Rain_ByteBuf *b) { return (int64_t)b->cap; }
 static inline int rain_buf_clear(Rain_ByteBuf *b) { b->len = 0u; return 0; }
+static inline RainRes_Unit_Int rain_buf_consume_front(Rain_ByteBuf *b, int64_t n) {
+    if (n < 0 || (uint64_t)n > (uint64_t)b->len)
+        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
+    if (n > 0) {
+        uint32_t rem = b->len - (uint32_t)n;
+        if (rem > 0u) memmove(b->data, b->data + (uint32_t)n, rem);
+        b->len = rem;
+    }
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
 static inline RainRes_Int_Int rain_buf_byte_at(const Rain_ByteBuf *b, int64_t i) {
     if (i < 0 || (uint64_t)i >= (uint64_t)b->len)
         return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
@@ -435,6 +445,11 @@ static inline RainRes_Int_Int rain_div_checked(int64_t a, int64_t b) {
     if (b == 0 || (a == INT64_MIN && b == -1))
         return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
     return (RainRes_Int_Int){ .is_ok = true, .ok = a / b };
+}
+static inline RainRes_Int_Int rain_rem_checked(int64_t a, int64_t b) {
+    if (b == 0 || (a == INT64_MIN && b == -1))
+        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
+    return (RainRes_Int_Int){ .is_ok = true, .ok = a % b };
 }
 static inline RainRes_Int_Int rain_div_floor(int64_t a, int64_t b) {
     if (b == 0 || (a == INT64_MIN && b == -1))

@@ -547,7 +547,8 @@ static void check_gen_call_bounds(const Program *prog, const FnDef *fn, const Ge
         check_map_set_key_bound(fn, tp, e->line, e->col, dl);
         return;
     }
-    if (e->u.call.callee_mod[0] != '\0') {
+    if (e->u.call.callee_mod[0] != '\0' &&
+        find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee) == NULL) {
         const TraitDef *td = find_trait_def(prog, e->u.call.callee_mod);
         if (td != NULL) {
             for (uint32_t a = 0u; a < e->u.call.arg_count; a++) {

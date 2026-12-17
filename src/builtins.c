@@ -50,12 +50,12 @@ static bool check_table_builtin(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     for (uint32_t i = 0u; i < spec->arity; i++) {
         const CallArg *arg = &e->u.call.args[i];
         ParamMode mode = (ParamMode)spec->param_modes[i];
-        if (mode == MODE_INOUT && arg->expr->kind != EX_VAR) {
+        const char *root = is_mut_place_expr(arg->expr, 0u) ? expr_root_var(arg->expr) : NULL;
+        if (mode == MODE_INOUT && root == NULL) {
             diag_add(ck->dl, "R302", e->line, e->col, "inout argument must be a mutable var",
                      "bind value to 'var' or 'with var'");
-        } else if (i == 0u && (spec->flags & BF_ALIAS_ARG1) != 0u && arg->expr->kind == EX_VAR) {
-            check_expr_alias_owner(ck, env, arg->expr->u.var_name,
-                                   e->u.call.args[1].expr, e->line);
+        } else if (i == 0u && (spec->flags & BF_ALIAS_ARG1) != 0u && root != NULL) {
+            check_expr_alias_owner(ck, env, root, e->u.call.args[1].expr, e->line);
         }
         TypeRef *got = check_expr(ck, arg->expr, env, ret_ty, effs, mode);
         if (!builtin_arg_matches(got, spec->arg_types[i])) {
@@ -249,10 +249,17 @@ static TypeRef *check_result_builtin(Checker *ck, Expr *e, Env *env,
     return exp;
 }
 
-static bool is_sliceable_owner_expr(const Expr *e, uint32_t depth) {
+bool is_owner_path_expr(const Expr *e, uint32_t depth) {
     if (e == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
     if (e->kind == EX_VAR) { return true; }
-    if (e->kind == EX_FIELD) { return is_sliceable_owner_expr(e->u.field.base, depth + 1u); }
+    if (e->kind == EX_FIELD) { return is_owner_path_expr(e->u.field.base, depth + 1u); }
+    return false;
+}
+
+bool is_mut_place_expr(const Expr *e, uint32_t depth) {
+    if (e == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (e->kind == EX_VAR && !e->is_const_ref) { return true; }
+    if (e->kind == EX_FIELD) { return is_mut_place_expr(e->u.field.base, depth + 1u); }
     return false;
 }
 
@@ -276,7 +283,7 @@ static TypeRef *check_slice_view_builtin(Checker *ck, Expr *e, Env *env,
     }
     char reg[RAIN_IDENT_LEN_MAX] = "@tmp";
     const Expr *a0 = e->u.call.args[0].expr;
-    const char *root = is_sliceable_owner_expr(a0, 0u) ? expr_root_var(a0) : NULL;
+    const char *root = is_owner_path_expr(a0, 0u) ? expr_root_var(a0) : NULL;
     if (root == NULL) {
         diag_add(ck->dl, "R101", e->line, e->col, "cannot slice temporary Bytes/ByteBuf expression",
                  "bind owner to a local variable first");

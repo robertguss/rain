@@ -19,6 +19,7 @@ static TypeRef TY_LIST_BYTES = {.name = "List", .arg0 = &TY_BYTES, .arg1 = NULL}
 static const BuiltinSpec BUILTIN_SPECS[] = {
     {"print_int", 0u, 0u, 1u, {M_R}, &TY_UNIT, {&TY_INT}, NULL, 0, 0},
     {"div_checked", 0u, F_FALL, 2u, {M_R, M_R}, &TY_INT, {&TY_INT, &TY_INT}, NULL, 0, 0},
+    {"rem_checked", 0u, F_FALL, 2u, {M_R, M_R}, &TY_INT, {&TY_INT, &TY_INT}, NULL, 0, 0},
     {"div_floor", 0u, F_FALL, 2u, {M_R, M_R}, &TY_INT, {&TY_INT, &TY_INT}, NULL, 0, 0},
     {"div_ceil", 0u, F_FALL, 2u, {M_R, M_R}, &TY_INT, {&TY_INT, &TY_INT}, NULL, 0, 0},
     {"div_exact", 0u, F_FALL, 2u, {M_R, M_R}, &TY_INT, {&TY_INT, &TY_INT}, NULL, 0, 0},
@@ -61,6 +62,7 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
     {"buf_len", 0u, F_IV, 1u, {M_R}, &TY_INT, {&TY_BYTEBUF}, NULL, 0, 16777216},
     {"buf_cap", 0u, F_IV, 1u, {M_R}, &TY_INT, {&TY_BYTEBUF}, NULL, 0, 16777216},
     {"buf_clear", 0u, 0u, 1u, {M_I}, &TY_UNIT, {&TY_BYTEBUF}, NULL, 0, 0},
+    {"buf_consume_front", 0u, F_FALL, 2u, {M_I, M_R}, &TY_UNIT, {&TY_BYTEBUF, &TY_INT}, NULL, 0, 0},
     {"buf_byte_at", 0u, F_FALL | F_IV, 2u, {M_R, M_R}, &TY_INT,
      {&TY_BYTEBUF, &TY_INT}, NULL, 0, 255},
     {"buf_push_byte", 0u, F_FALL | F_APP | F_ALI, 2u, {M_I, M_R}, &TY_UNIT,

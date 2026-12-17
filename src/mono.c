@@ -1257,7 +1257,15 @@ static TypeRef *rewrite_call_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     }
     const FnDef *gf = find_gen_fn(ctx, mod, name);
     const FnDef *cf = gf == NULL ? find_fn_def(ctx->prog, mod, name) : NULL;
-    const TraitDef *td = mod[0] != '\0' ? find_trait_def(ctx->prog, mod) : NULL;
+    const TraitDef *td = (mod[0] != '\0' && gf == NULL && cf == NULL)
+                             ? find_trait_def(ctx->prog, mod) : NULL;
+    if (td != NULL && program_has_import(ctx->prog, mod)) {
+        bool has_m = false;
+        for (uint32_t m = 0u; m < td->method_count; m++) {
+            if (strcmp(td->methods[m].name, name) == 0) { has_m = true; break; }
+        }
+        if (!has_m) { td = NULL; }
+    }
     TypeRef *atys[RAIN_ARG_COUNT_MAX] = {0};
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         Expr *arg = e->u.call.args[i].expr;

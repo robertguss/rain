@@ -770,7 +770,7 @@ static TypeRef *check_expr_binary(Checker *ck, Expr *e, Env *env, TypeRef *ret_t
     }
     if ((op == TK_SLASH || op == TK_PERCENT) && (effs & EFF_PANIC) == 0u) {
         diag_add(ck->dl, "R501", e->line, e->col, "raw '/' or '%' requires 'with Panic'",
-                 "use div_checked(a, b) or add 'with Panic' to function signature");
+                 "use div_checked/rem_checked(a, b) or add 'with Panic' to function signature");
     }
     if (op == TK_SLASH || op == TK_PERCENT) {
         check_unmanaged_linear_for_panic(ck, env, e->line);

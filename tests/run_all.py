@@ -234,12 +234,13 @@ def check_examples(cache_dir: pathlib.Path, only: Set[str] | None = None) -> Non
             got = [ln.strip() for ln in res.stdout.strip().splitlines() if ln.strip()]
             if got != want:
                 raise AssertionError(f"{rel} ({mode_name}) stdout mismatch: got {got}, want {want}")
-        pathlib.Path("/tmp/rain_m41_probe.txt").unlink(missing_ok=True)
-        pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
-        pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
-        pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
-        for nid in (0, 1, 2):
-            pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
+        if rel in WAL_EXAMPLES:
+            pathlib.Path("/tmp/rain_m41_probe.txt").unlink(missing_ok=True)
+            pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
+            pathlib.Path("/tmp/rain_v02_broker.wal").unlink(missing_ok=True)
+            pathlib.Path("/tmp/rain_v03b_vopr.wal").unlink(missing_ok=True)
+            for nid in (0, 1, 2):
+                pathlib.Path(f"/tmp/rain_raft_n{nid}.wal").unlink(missing_ok=True)
         print(f"PASS [native run dev+san & release] {rel} -> {want}")
 
 
@@ -6231,6 +6232,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr15_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr16_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr17_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr18_*.py"))
         scale_suite = "pr8_phase2_scale.py"
         parallel_suites = [s for s in suites if s != scale_suite]
         heavy_first = [
@@ -6248,6 +6250,7 @@ def main() -> int:
             "pr15_phase_a_dx.py",
             "pr16_phase_b1_dogfood.py",
             "pr17_phase_b2_ffi_dx.py",
+            "pr18_v091_drain_gaps.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",
