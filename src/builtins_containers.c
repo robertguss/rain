@@ -56,7 +56,7 @@ static TypeRef *check_map_basic(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         diag_add(ck->dl, "R309", e->line, e->col, "expected 1 Map argument", "pass Map");
         return (is_free || is_clear) ? &TY_UNIT : &TY_INT;
     }
-    if (is_clear && e->u.call.args[0].expr->kind != EX_VAR) {
+    if (is_clear && !is_mut_place_expr(e->u.call.args[0].expr, 0u)) {
         diag_add(ck->dl, "R302", e->line, e->col, "inout Map must be mutable var", "use var");
     }
     ParamMode mode = is_free ? MODE_TAKE : (is_clear ? MODE_INOUT : MODE_READ);
@@ -88,13 +88,14 @@ static TypeRef *check_map_slice(Checker *ck, Expr *e, Env *env, TypeRef *mt, Typ
         diag_add(ck->dl, "R303", e->line, e->col, "map_get_view requires Bytes values",
                  "use map_get_slice for an owned result");
     }
-    Expr *owner = e->u.call.args[0].expr;
+    const Expr *owner = e->u.call.args[0].expr;
     char reg[RAIN_IDENT_LEN_MAX] = "@tmp";
-    if (owner->kind != EX_VAR) {
+    const char *root = is_owner_path_expr(owner, 0u) ? expr_root_var(owner) : NULL;
+    if (root == NULL) {
         diag_add(ck->dl, "R101", e->line, e->col, "map_get_view needs a stable Map owner",
                  "bind the map to a local variable first");
     } else {
-        VarBind *vb = env_find(env, owner->u.var_name);
+        VarBind *vb = env_find(env, root);
         if (vb != NULL) { owner_region_for_var(vb, reg); }
     }
     TypeRef *sl = type_make(ck->arena, "Slice", type_make(ck->arena, reg, NULL, NULL), NULL);
@@ -115,7 +116,7 @@ static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
                  "check map builtin signature");
         return strcmp(c, "map_has") == 0 ? &TY_BOOL : &TY_RES_INT;
     }
-    if (is_mut && e->u.call.args[0].expr->kind != EX_VAR) {
+    if (is_mut && !is_mut_place_expr(e->u.call.args[0].expr, 0u)) {
         diag_add(ck->dl, "R302", e->line, e->col, "inout Map must be mutable var", "use var");
     }
     TypeRef *mt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs,
@@ -170,7 +171,7 @@ static TypeRef *check_set_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
     }
     bool is_mut = strcmp(c, "set_clear") == 0 || strcmp(c, "set_add") == 0 ||
                   strcmp(c, "set_remove") == 0;
-    if (is_mut && e->u.call.args[0].expr->kind != EX_VAR) {
+    if (is_mut && !is_mut_place_expr(e->u.call.args[0].expr, 0u)) {
         diag_add(ck->dl, "R302", e->line, e->col, "inout Set must be mutable var", "use var");
     }
     ParamMode mode = strcmp(c, "set_free") == 0 ? MODE_TAKE : (is_mut ? MODE_INOUT : MODE_READ);
@@ -196,13 +197,6 @@ static TypeRef *check_set_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
     }
     if (strcmp(c, "set_add") == 0) { return type_make(ck->arena, "Result", &TY_BOOL, &TY_INT); }
     return &TY_BOOL;
-}
-
-static bool is_list_mut_place(const Expr *e) {
-    if (e == NULL) { return false; }
-    if (e->kind == EX_VAR && !e->is_const_ref) { return true; }
-    if (e->kind == EX_FIELD) { return is_list_mut_place(e->u.field.base); }
-    return false;
 }
 
 static TypeRef *check_list_basic(Checker *ck, Expr *e, Env *env,
@@ -238,7 +232,7 @@ static TypeRef *check_list_basic(Checker *ck, Expr *e, Env *env,
         diag_add(ck->dl, "R309", e->line, e->col, "expected 1 List argument", "pass List");
         return (is_free || is_clear) ? &TY_UNIT : &TY_INT;
     }
-    if (is_clear && !is_list_mut_place(e->u.call.args[0].expr)) {
+    if (is_clear && !is_mut_place_expr(e->u.call.args[0].expr, 0u)) {
         diag_add(ck->dl, "R302", e->line, e->col, "inout List must be mutable var", "use var");
     }
     ParamMode mode = is_free ? MODE_TAKE : (is_clear ? MODE_INOUT : MODE_READ);
@@ -266,7 +260,7 @@ static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
                  "check list builtin signature");
         return &TY_RES_INT;
     }
-    if (mut_list && !is_list_mut_place(e->u.call.args[0].expr)) {
+    if (mut_list && !is_mut_place_expr(e->u.call.args[0].expr, 0u)) {
         diag_add(ck->dl, "R302", e->line, e->col, "inout List must be mutable var", "use var");
     }
     TypeRef *lt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs,
@@ -368,11 +362,12 @@ static TypeRef *check_wire_builtins(Checker *ck, Expr *e, Env *env,
                      "pass ByteBuf and wire struct value");
             return &TY_RES_UNIT;
         }
-        if (e->u.call.args[0].expr->kind != EX_VAR) {
+        const Expr *ba = e->u.call.args[0].expr;
+        const char *root = is_mut_place_expr(ba, 0u) ? expr_root_var(ba) : NULL;
+        if (root == NULL) {
             diag_add(ck->dl, "R302", e->line, e->col, "inout ByteBuf must be var", "declare var");
         } else {
-            check_expr_alias_owner(ck, env, e->u.call.args[0].expr->u.var_name,
-                                   e->u.call.args[1].expr, e->line);
+            check_expr_alias_owner(ck, env, root, e->u.call.args[1].expr, e->line);
         }
         TypeRef *bt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_INOUT);
         TypeRef *vt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);

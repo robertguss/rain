@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Set, Tuple
 
 sys.dont_write_bytecode = True
 
-RAIN_VERSION = "0.9.0"
+RAIN_VERSION = "0.9.1-dev"
 
 SRC_NAMES = [
     "rainc.h",

@@ -1,6 +1,6 @@
 import pathlib
 import sys
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 
 KEYWORDS = {
@@ -442,13 +442,32 @@ def first_diff_line(raw: str, formatted: str) -> int:
     return 1
 
 
+def expand_format_targets(
+    raw_targets: List[str],
+) -> Tuple[List[pathlib.Path], Optional[str]]:
+    out: List[pathlib.Path] = []
+    for raw in raw_targets:
+        tp = pathlib.Path(raw)
+        if not tp.exists():
+            return [], f"path not found: {raw}"
+        if tp.is_dir():
+            found = sorted(tp.rglob("*.rain"))
+            if not found:
+                return [], f"no .rain files found in {raw}"
+            out.extend(found)
+        else:
+            out.append(tp)
+    return out, None
+
+
 def main() -> int:
     args = sys.argv[1:]
     check_only = "--check" in args
     write_flag = "--write" in args
     forbid_comments = "--forbid-comments" in args
-    files = [a for a in args if not a.startswith("--")]
-    if not files:
+    raw_targets = [a for a in args if not a.startswith("--")]
+    paths: List[pathlib.Path] = []
+    if not raw_targets:
         tools_dir = str(pathlib.Path(__file__).resolve().parent)
         if tools_dir not in sys.path:
             sys.path.insert(0, tools_dir)
@@ -458,16 +477,20 @@ def main() -> int:
         if proj is not None:
             src_dir = project_src_dir(proj)
             if src_dir.is_dir():
-                files = [str(p) for p in sorted(src_dir.rglob("*.rain"))]
-    if not files:
+                paths = sorted(src_dir.rglob("*.rain"))
+    else:
+        paths, err = expand_format_targets(raw_targets)
+        if err is not None:
+            print(f"format error: {err}", file=sys.stderr)
+            return 1
+    if not paths:
         print(
-            "usage: rain format [--check] [--write] [--forbid-comments] FILE...",
+            "usage: rain format [--check] [--write] [--forbid-comments] FILE_OR_DIR...",
             file=sys.stderr,
         )
         return 2
     rc = 0
-    for f in files:
-        p = pathlib.Path(f)
+    for p in paths:
         try:
             raw = p.read_text()
             formatted, changed = format_file(
@@ -476,7 +499,7 @@ def main() -> int:
                 write_in_place=write_flag,
                 forbid_comments=forbid_comments,
             )
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             print(f"format error in {p}: {exc}", file=sys.stderr)
             return 1
         if check_only:
