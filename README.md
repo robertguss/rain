@@ -6,7 +6,7 @@ Rain compiles to C17 via a zero-dependency C17 compiler (`rainc`) and C17 runtim
 
 **[Documentation Site](https://robertguss.github.io/rain/)** · **[Quickstart & Known Limits](docs/QUICKSTART.md)** · **[Language Reference](docs/REFERENCE.md)** · **[Charter](docs/CHARTER.md)** · **[Roadmap](docs/ROADMAP.md)** · **[TigerStyle](docs/STYLE.md)**
 
-> **Status: Experimental Pre-1.0 Alpha (`0.9.0`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Ready for early external developer evaluation on macOS (Apple Silicon & Intel) and Linux; syntax and `std/` APIs are not yet frozen for production (`1.0.0`). See **[Known Limits](docs/QUICKSTART.md#7-known-limits)** before evaluating.
+> **Status: Experimental Pre-1.0 Alpha (`0.9.1`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Ready for early external developer evaluation on macOS (Apple Silicon & Intel) and Linux; syntax and `std/` APIs are not yet frozen for production (`1.0.0`). See **[Known Limits](docs/QUICKSTART.md#7-known-limits)** before evaluating.
 
 ---
 
@@ -127,7 +127,7 @@ RAIN_CC=clang UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/run_all.py
 
 | Command | What it does |
 | --- | --- |
-| `rain version` | Print toolchain version and host target (`rain 0.9.0 (<os>-<arch>)`) |
+| `rain version` | Print toolchain version and host target (`rain 0.9.1 (<os>-<arch>)`) |
 | `rain new <NAME>` / `rain init [DIR]` | Scaffold a zero-comment Rain project (`rain.toml`, `src/main.rain`, `.gitignore`) |
 | `rain check [--json] [--emit-certs OUT] [FILE]` | Type-, borrow-, bounds-, concurrency-, and effect-check (optionally emitting complete multi-module Wuffs/LUF JSON certificates) |
 | `rain run [--release] [--sanitize] [FILE] [-- ARGS...]` | Compile and run a Rain program natively (forwarding args after `--`) |
