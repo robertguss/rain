@@ -1,12 +1,12 @@
 # Rain Roadmap
 
-This document is the locked macro remediation roadmap for Rain (`0.9.0`, unbounded pre-1.0 SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Historical phase logs, pressure-test reports, and pre-Stage-0 spikes remain available in git history.
+This document is the locked macro remediation roadmap for Rain (`0.9.1`, unbounded pre-1.0 SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Historical phase logs, pressure-test reports, and pre-Stage-0 spikes remain available in git history.
 
 **Execution rule:** Each phase below receives its own deep-dive `/plan` before execution. No phase closes until its exit gates pass with automated positive and negative verification, and living docs (`README.md`, `AGENTS.md`, `docs/CHARTER.md`, `docs/REFERENCE.md`, `docs/STYLE.md`, `docs/ROADMAP.md`) are updated to match the resulting code.
 
 ---
 
-## Current Baseline (`0.9.0`)
+## Current Baseline (`0.9.1`)
 
 - **Working core:** Zero-dependency C17 Stage-0 compiler (`22` `src/*.c` modules with declarative `211`-entry builtin registry, high-water `RainArena` scratch tracking, AST/handler-aware `rainc inspect --json`, and multi-module `--emit-certs` with `R902` site completeness), extracted C17 runtime archive (`11` `runtime/*.c` modules with `Evented` `epoll`/`kqueue` reactor, zero `--release` alloc atomics, Linux `close_range`/`/proc/self/fd` `proc_run` fallback, offloaded DNS across all addr-based net calls, unified `1,048,576` FD ceiling, 2-VMA bottom-guard fiber stacks, and fail-loud `RAIN_SIM_EV_MAX` overflow), global content-addressed LRU cache (`~/.cache/rain`, `0` bytes repo bloat), relocatable CLI (`bin/rain`, `tools/install_prefix.py`, `packaging/homebrew/rain.rb`), cached/debounced `rain lsp` with unqualified completions, compiler-backed `rain diff` with body handler escalation auditing, schema-validated/timed `rain mcp`, separate `site/build.py` docs builder, audited FFI manifest/constructor/FP-state checks, entry-module OS capability enforcement, uninstantiated generic template checking, GNU Bison IELR(1) conflict-freedom oracle with differential `src/parse.c` parity, `38` locked Lean 4 theorems (`33` core proofs + `5` structural lemmas, `18` tamper checks), strengthened dual TLA+ TLC models (`4` negative ablations), reproducible `benchmarks/` harness, `12` general-purpose pure-Rain `std/` modules, `43` examples passing under ASan/UBSan/TSan and mutation-tested VOPR simulation, and a `~2` minute `--tier fast` verification loop (`140.5s` with all Phase 0–3 suites).
 - **Remediation status:** Phases 0–4 complete. Phase 4 locked the decision to keep the zero-dependency C17 Stage-0 `rainc` as Rain's sole compiler and defer self-hosting until real-world external dogfooding stabilizes the language.
