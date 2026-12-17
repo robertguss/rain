@@ -280,6 +280,153 @@ def test_rain_format_dir_arg(tmp):
     assert "no .rain files found" in r_empty.stderr and "Traceback" not in r_empty.stderr
 
 
+def test_transitive_opaque_linear_field(tmp):
+    proj = tmp / "trans_proj"
+    proj.mkdir()
+    (proj / "leaf.rain").write_text(
+        """module Leaf
+pub linear struct LeafStore {
+    items: List(Int),
+}
+pub fn make_leaf() -> Result(LeafStore, Int) {
+    let xs = try list_new(Int, 4)
+    return ok(LeafStore { items: xs })
+}
+pub fn free_leaf(l: take LeafStore) -> Unit {
+    let LeafStore { items: xs } = l
+    list_free(take xs)
+}
+pub fn add(l: inout LeafStore, v: Int) -> Result(Int, Int) {
+    return list_push(inout l.items, v)
+}
+pub fn count(l: read LeafStore) -> Int {
+    return list_len(read l.items)
+}
+"""
+    )
+    (proj / "mid.rain").write_text(
+        """module Mid
+import Leaf
+pub linear struct MidDb {
+    leaf: LeafStore,
+}
+pub fn make_db() -> Result(MidDb, Int) {
+    let l = try Leaf.make_leaf()
+    return ok(MidDb { leaf: l })
+}
+pub fn free_db(db: take MidDb) -> Unit {
+    let MidDb { leaf: l } = db
+    Leaf.free_leaf(take l)
+}
+pub fn push(db: inout MidDb, v: Int) -> Result(Int, Int) {
+    return Leaf.add(inout db.leaf, v)
+}
+pub fn len(db: read MidDb) -> Int {
+    return Leaf.count(read db.leaf)
+}
+"""
+    )
+    top = proj / "top.rain"
+    top.write_text(
+        """module Top
+import Mid
+test "opaque transitive linear field compiles and runs without re-importing Leaf" {
+    with var db = try Mid.make_db() {
+        _ = try Mid.push(inout db, 11)
+        _ = try Mid.push(inout db, 22)
+        expect_eq(Mid.len(read db), 2)
+    } close Mid.free_db(take db)
+}
+"""
+    )
+    r = run_rain(["test", "--sanitize", str(top)], env=sanitize_env())
+    assert r.returncode == 0, f"transitive opaque test failed:\n{r.stdout}\n{r.stderr}"
+    ri = run_rain(["inspect", str(top)])
+    assert ri.returncode == 0, f"transitive inspect failed:\n{ri.stdout}\n{ri.stderr}"
+
+    bad_call = proj / "top_bad_call.rain"
+    bad_call.write_text(
+        """module TopBadCall
+import Mid
+fn bad() -> Result(Int, Int) {
+    with var l = try Leaf.make_leaf() {
+        return ok(0)
+    } close Leaf.free_leaf(take l)
+}
+"""
+    )
+    rc1 = run_rain(["check", "--json", str(bad_call)])
+    assert rc1.returncode != 0
+    codes1 = {d["code"] for d in json.loads(rc1.stdout).get("diagnostics", [])}
+    assert "R401" in codes1, f"expected R401, got {codes1}"
+
+    bad_field = proj / "top_bad_field.rain"
+    bad_field.write_text(
+        """module TopBadField
+import Mid
+fn bad(db: read MidDb) -> Int {
+    _ = db.leaf
+    return 0
+}
+"""
+    )
+    rc2 = run_rain(["check", "--json", str(bad_field)])
+    assert rc2.returncode != 0
+    codes2 = {d["code"] for d in json.loads(rc2.stdout).get("diagnostics", [])}
+    assert "R403" in codes2, f"expected R403, got {codes2}"
+
+
+def test_module_named_hash_coexists_with_trait(tmp, rainc):
+    proj = tmp / "hash_mod_proj"
+    proj.mkdir()
+    (proj / "hash.rain").write_text(
+        """module Hash
+pub fn make_tag() -> Int {
+    return 77
+}
+"""
+    )
+    user = proj / "use_hash.rain"
+    user.write_text(
+        """module UseHash
+import Hash
+test "imported module Hash resolves module fn and still allows Hash.hash trait" {
+    expect_eq(Hash.make_tag(), 77)
+    let h = Hash.hash(42)
+    expect(h != 0)
+}
+"""
+    )
+    r = run_rain(["test", "--sanitize", str(user)], env=sanitize_env())
+    assert r.returncode == 0, f"module Hash test failed:\n{r.stdout}\n{r.stderr}"
+
+    bad_mod = proj / "bad_mod_call.rain"
+    bad_mod.write_text(
+        """module BadModCall
+import Hash
+fn bad() -> Int {
+    return Hash.nope()
+}
+"""
+    )
+    r_bad_mod = run_rain(["check", "--json", str(bad_mod)])
+    assert r_bad_mod.returncode != 0
+    codes_bm = {d["code"] for d in json.loads(r_bad_mod.stdout).get("diagnostics", [])}
+    assert "R402" in codes_bm, f"expected R402, got {codes_bm}"
+
+    expect_diag(
+        rainc,
+        tmp,
+        "neg_trait_hash_no_import",
+        """module NegTraitHash
+fn bad() -> Int {
+    return Hash.nope()
+}
+""",
+        "R315",
+    )
+
+
 def main():
     sys.path.insert(0, str(REPO / "tools"))
     import rain as rain_cli
@@ -290,8 +437,10 @@ def main():
         test_struct_field_containers_and_views(tmp, rainc)
         test_buf_consume_front_and_rem_checked(tmp, rainc)
         test_rain_format_dir_arg(tmp)
+        test_transitive_opaque_linear_field(tmp)
+        test_module_named_hash_coexists_with_trait(tmp, rainc)
     print("PASS [pr18_v091_drain_gaps] struct Map/Set/ByteBuf, map_get_view, buf_consume_front, "
-          "rem_checked, format DIR")
+          "rem_checked, format DIR, transitive .raini, module Hash")
 
 
 if __name__ == "__main__":

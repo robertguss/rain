@@ -738,6 +738,25 @@ def collect_module_order(
     return order, deps_map
 
 
+def transitive_deps(
+    mod: pathlib.Path,
+    deps_map: Dict[pathlib.Path, List[pathlib.Path]],
+) -> List[pathlib.Path]:
+    seen: Set[pathlib.Path] = set()
+    out: List[pathlib.Path] = []
+
+    def walk(cur: pathlib.Path) -> None:
+        for d in deps_map.get(cur, []):
+            if d in seen:
+                continue
+            seen.add(d)
+            walk(d)
+            out.append(d)
+
+    walk(mod)
+    return out
+
+
 def ensure_iface(
     rainc: pathlib.Path,
     root: pathlib.Path,
@@ -1616,7 +1635,7 @@ def build_rain_target(
     entry_resolved = entry_path.resolve()
     use_lto = release and len(order) > 1
     for mod in order:
-        dep_ifaces = [iface_cache[d] for d in deps_map[mod]]
+        dep_ifaces = [iface_cache[d] for d in transitive_deps(mod, deps_map)]
         if mod != entry_resolved:
             iface_cache[mod] = ensure_iface(
                 rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments,
@@ -1719,7 +1738,7 @@ def run_check(
         cert_tmp = pathlib.Path(cert_dir_ctx.name) if cert_dir_ctx is not None else None
         for idx, mod in enumerate(order):
             if mod != entry_resolved:
-                dep_ifaces = [iface_cache[d] for d in deps_map[mod]]
+                dep_ifaces = [iface_cache[d] for d in transitive_deps(mod, deps_map)]
                 iface_cache[mod] = ensure_iface(
                     rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments
                 )
@@ -1746,7 +1765,7 @@ def run_check(
         entry_cert = cert_tmp / "entry.certs.json" if cert_tmp is not None else None
         if entry_cert is not None:
             c_args += ["--emit-certs", str(entry_cert)]
-        for d in deps_map[entry_resolved]:
+        for d in transitive_deps(entry_resolved, deps_map):
             c_args += ["-I", str(iface_cache[d][0])]
         c_args.append(str(src_path))
         result = subprocess.run(c_args).returncode

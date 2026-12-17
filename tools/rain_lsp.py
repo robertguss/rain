@@ -390,7 +390,7 @@ def inspect_project(
                                 exports[(mod_name, item["kind"], item["name"])] = item
                         continue
                 args = ["--json"] + (["--forbid-comments"] if forbid_comments else [])
-                for dep in edges[path]:
+                for dep in cli.transitive_deps(path, edges):
                     args += ["-I", str(interfaces[dep])]
                 source = path
                 if buffers is not None and path in buffers:
