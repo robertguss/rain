@@ -34,6 +34,16 @@ def expect_diag(rainc, tmp, name, src, code):
     assert code in codes, f"{name}: expected {code}, got {codes}: {diags}"
 
 
+def sanitize_env():
+    env = {
+        "RAIN_CHECK_LEAKS": "1",
+        "UBSAN_OPTIONS": "halt_on_error=1",
+    }
+    if sys.platform.startswith("linux"):
+        env["ASAN_OPTIONS"] = "detect_leaks=1"
+    return env
+
+
 def test_struct_field_containers_and_views(tmp, rainc):
     src = """module StructFieldContainers
 linear struct Inner {
@@ -106,12 +116,7 @@ test "struct-field Map, Set, ByteBuf mutation and map_get_view work with 0 leaks
 """
     p = tmp / "struct_containers.rain"
     p.write_text(src)
-    env = {
-        "RAIN_CHECK_LEAKS": "1",
-        "ASAN_OPTIONS": "detect_leaks=1",
-        "UBSAN_OPTIONS": "halt_on_error=1",
-    }
-    r = run_rain(["test", "--sanitize", str(p)], env=env)
+    r = run_rain(["test", "--sanitize", str(p)], env=sanitize_env())
     assert r.returncode == 0, f"struct_containers failed:\n{r.stdout}\n{r.stderr}"
 
     expect_diag(
@@ -224,12 +229,7 @@ test "rem_checked handles signs, zero, and INT64_MIN % -1 without UB" {
 """
     p = tmp / "buf_and_rem.rain"
     p.write_text(src)
-    env = {
-        "RAIN_CHECK_LEAKS": "1",
-        "ASAN_OPTIONS": "detect_leaks=1",
-        "UBSAN_OPTIONS": "halt_on_error=1",
-    }
-    r = run_rain(["test", "--sanitize", str(p)], env=env)
+    r = run_rain(["test", "--sanitize", str(p)], env=sanitize_env())
     assert r.returncode == 0, f"buf_and_rem failed:\n{r.stdout}\n{r.stderr}"
 
     expect_diag(
@@ -284,7 +284,7 @@ def main():
     sys.path.insert(0, str(REPO / "tools"))
     import rain as rain_cli
 
-    rainc = rain_cli.ensure_rainc(REPO)
+    rainc = rain_cli.ensure_rainc(rain_cli.cache_root())
     with tempfile.TemporaryDirectory(prefix="rain_pr18_") as td:
         tmp = pathlib.Path(td)
         test_struct_field_containers_and_views(tmp, rainc)
