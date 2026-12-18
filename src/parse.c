@@ -1126,6 +1126,7 @@ static MatchArm parse_match_arm(Parser *p) {
 static Stmt *parse_match_stmt(Parser *p, Stmt *st) {
     (void)advance_tok(p);
     st->kind = ST_MATCH;
+    st->u.match_st.is_read = match_tok(p, TK_READ);
     st->u.match_st.scrutinee = parse_expr(p, false);
     (void)expect_tok(p, TK_LBRACE, "'{'");
     MatchArm *buf = NULL;
@@ -1157,9 +1158,10 @@ static Stmt *parse_match_stmt(Parser *p, Stmt *st) {
     return st;
 }
 
-static Stmt *parse_defer_stmt(Parser *p, Stmt *st) {
+static Stmt *parse_defer_stmt(Parser *p, Stmt *st, bool is_errdefer) {
     (void)advance_tok(p);
     st->kind = ST_DEFER;
+    st->u.defer_st.is_errdefer = is_errdefer;
     if (peek(p, 0u).kind == TK_UPPER && peek(p, 1u).kind == TK_DOT) {
         copy_ident(st->u.defer_st.close_mod, advance_tok(p));
         (void)advance_tok(p);
@@ -1405,8 +1407,8 @@ static Stmt *parse_stmt(Parser *p) {
     if (tok.kind == TK_WITH) {
         return parse_with_stmt(p, st);
     }
-    if (tok.kind == TK_DEFER) {
-        return parse_defer_stmt(p, st);
+    if (tok.kind == TK_DEFER || tok.kind == TK_ERRDEFER) {
+        return parse_defer_stmt(p, st, tok.kind == TK_ERRDEFER);
     }
     if (tok.kind == TK_WHEN) {
         return parse_when_stmt(p, st);

@@ -39,6 +39,13 @@ void *rain_fiber_copy_arg(const void *arg, size_t size) {
     return data;
 }
 _Thread_local Rain_Unwind g_rain_thread_unwind;
+void rain_cu_errdefer(void *ctx) {
+    Rain_ErrDeferCtx *c = (Rain_ErrDeferCtx *)ctx;
+    if (c && c->armed && *c->armed) {
+        *c->armed = false;
+        c->fn(c->val);
+    }
+}
 Rain_Unwind *rain_current_unwind(void) {
     Rain_Unwind *unwind = rain_existing_unwind();
     if (unwind) return unwind;

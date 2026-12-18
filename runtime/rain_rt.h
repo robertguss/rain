@@ -43,6 +43,8 @@ enum {
 enum { RAIN_ISOLATE_MAX = 32u, RAIN_CLEANUP_MAX = 512u };
 typedef void (*Rain_CleanupFn)(void *);
 typedef struct { Rain_CleanupFn fn; void *ctx; } Rain_CleanupEntry;
+typedef struct { bool *armed; void *val; Rain_CleanupFn fn; } Rain_ErrDeferCtx;
+void rain_cu_errdefer(void *ctx);
 typedef struct {
     jmp_buf jb;
     uint32_t cleanup_mark;

@@ -23,6 +23,7 @@ typedef struct {
     bool is_for_borrow;
     bool is_arena_handle;
     bool is_managed;
+    bool is_err_managed;
     bool managed_by_arena_free;
     bool arena_removed;
     bool arena_infallible;
@@ -152,6 +153,8 @@ void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
                       bool is_take, bool is_reassign, uint32_t line, uint32_t col);
 void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,
                            uint32_t line, const char *ctx);
+void check_unconsumed_err_from(Checker *ck, const Env *env, uint32_t start_index,
+                               uint32_t line, const char *ctx);
 bool env_has_unmanaged_linear(const Checker *ck, const Env *env);
 void check_unmanaged_linear_for_panic(Checker *ck, const Env *env, uint32_t line);
 void check_scope_parent_access(Checker *ck, const VarBind *bind, ParamMode mode,
@@ -191,7 +194,8 @@ void check_consts(Checker *ck);
 TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs);
 bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                       uint32_t effs, uint32_t scope_depth);
-void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t scope_depth);
+void check_stmt_defer(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                      uint32_t effs, uint32_t scope_depth);
 void check_stmt_assign(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs);
 bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                           uint32_t effs, uint32_t scope_depth);
