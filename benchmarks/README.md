@@ -1,6 +1,6 @@
 # Rain Benchmarks
 
-Single-command, reproducible benchmark harness compiling all binaries into temporary directories and `$RAIN_CACHE_DIR` (`0` bytes of repository build artifacts).
+Single-command, reproducible benchmark harness compiling all binaries into temporary directories and `$RAIN_CACHE_DIR` (`0` bytes of repository build artifacts). See [`docs/BENCHMARKS.md`](../docs/BENCHMARKS.md) for full isolated-VM 6-language results and methodology.
 
 ## Run
 
@@ -17,8 +17,8 @@ python3 -B benchmarks/run_benchmarks.py --smoke --json
 # Include full 1,050-connection native OpenSSL 3 TLS 1.3 edge_proxy stress benchmark
 python3 -B benchmarks/run_benchmarks.py --include-edge
 
-# Head-to-head Rain vs C17 vs Rust vs Go comparison (interleaved 5-run medians, verified checksums)
-python3 -B benchmarks/compare_langs.py
+# Head-to-head Rain vs C17 vs C++20 vs Rust (+ serde/tokio) vs Zig vs Go (interleaved medians, verified checksums)
+python3 -B benchmarks/compare_langs.py --runs 7
 ```
 
 ## What Each Benchmark Measures
