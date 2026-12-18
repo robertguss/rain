@@ -126,16 +126,22 @@ typedef struct {
 } Rain_SimTask;
 #endif
 #ifdef RAIN_SIM_MODE
-enum { RAIN_SIM_FILE_MAX = 65536u };
+enum {
+    RAIN_SIM_FILE_MIN = 1024u,
+    RAIN_SIM_FILE_MAX = 65536u,
+    RAIN_SIM_FILE_HARD_MAX = 16777216u
+};
 #endif
 #ifdef RAIN_SIM_MODE
 typedef struct {
     uint8_t path[1024];
     uint32_t path_len;
-    uint8_t pending[RAIN_SIM_FILE_MAX];
+    uint8_t *pending;
     uint32_t plen;
-    uint8_t durable[RAIN_SIM_FILE_MAX];
+    uint32_t pcap;
+    uint8_t *durable;
     uint32_t dlen;
+    uint32_t dcap;
     bool has_dur;
     bool dirty;
     bool used;

@@ -84,6 +84,7 @@ typedef enum {
     TK_WITH,
     TK_CLOSE,
     TK_DEFER,
+    TK_ERRDEFER,
     TK_WHEN,
     TK_COWN,
     TK_RETRY,
@@ -596,6 +597,7 @@ struct Stmt {
             uint32_t body_count;
         } for_each_st;
         struct {
+            bool is_read;
             Expr *scrutinee;
             MatchArm *arms;
             uint32_t arm_count;
@@ -624,6 +626,7 @@ struct Stmt {
             char close_arg[RAIN_IDENT_LEN_MAX];
         } with_cown_st;
         struct {
+            bool is_errdefer;
             char close_mod[RAIN_IDENT_LEN_MAX];
             char close_fn[RAIN_IDENT_LEN_MAX];
             char close_arg[RAIN_IDENT_LEN_MAX];

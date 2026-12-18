@@ -152,6 +152,32 @@ def main() -> int:
         reject_count += 1
         if not check_reject_case(bin_path, rainc, p, f"reject/{p.name}"):
             failures += 1
+    inline_accepts = [
+        (
+            "errdefer_and_match_read",
+            "module T\nenum E { A, B(Int) }\n"
+            "fn f(x: read E) -> Result(Int, Int) {\n"
+            "    var xs = try list_new(Int, 4)\n"
+            "    errdefer list_free(take xs)\n"
+            "    match read x { E.A => { list_free(take xs)\n return ok(0) }\n"
+            "        E.B(n) => { list_free(take xs)\n return ok(n) } }\n"
+            "}\n",
+        ),
+        (
+            "errdefer_mod_closer",
+            "module T\nfn f() -> Result(Int, Int) {\n"
+            "    let a = try list_new(Int, 2)\n"
+            "    errdefer M.drop_it(take a)\n"
+            "    return ok(0)\n"
+            "}\n",
+        ),
+    ]
+    for aname, asrc in inline_accepts:
+        ap = BUILD / f"{aname}.rain"
+        ap.write_text(asrc)
+        accept_count += 1
+        if not check_accept_case(bin_path, rainc, ap, f"inline_accept/{aname}"):
+            failures += 1
     inline_rejects = [
         ("method_call_expr", "module T\nfn main() -> Int { let x = 1\n return x.foo(2) }\n"),
         ("upper_call_expr", "module T\nfn main() -> Int { return Foo(1) }\n"),
@@ -166,6 +192,9 @@ def main() -> int:
         ("bad_hex_tail", "module T\nfn main() -> Int { return 0x1g }\n"),
         ("bad_hex_overflow", "module T\nfn main() -> Int { return 0x8000000000000000 }\n"),
         ("try_try_unparen", "module T\nfn f() -> Result(Int, Int) { return ok(try try ok(1)) }\n"),
+        ("errdefer_no_take", "module T\nfn f() -> Int { errdefer close_it(x)\n return 0 }\n"),
+        ("errdefer_block", "module T\nfn f() -> Int { errdefer { return 0 }\n return 0 }\n"),
+        ("match_inout", "module T\nfn f(x: Int) -> Int { match inout x { _ => { return 0 } } }\n"),
     ]
     for rname, rsrc in inline_rejects:
         rp = BUILD / f"{rname}.rain"

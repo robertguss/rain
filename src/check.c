@@ -326,14 +326,15 @@ void check_owner_lock(Checker *ck, const Env *env, const char *owner_name,
     }
 }
 
-void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,
-                           uint32_t line, const char *ctx) {
+static void check_unconsumed_mode(Checker *ck, const Env *env, uint32_t start_index,
+                                  uint32_t line, const char *ctx, bool is_err_exit) {
     assert(ck != NULL);
     assert(env != NULL);
     assert(start_index <= env->count);
     for (uint32_t index = start_index; index < env->count; index++) {
         const VarBind *bind = &env->items[index];
-        if (bind->is_linear && !bind->moved && !bind->is_managed) {
+        bool managed = bind->is_managed || (is_err_exit && bind->is_err_managed);
+        if (bind->is_linear && !bind->moved && !managed) {
             char msg[200];
             char hint[200];
             snprintf(msg, sizeof(msg), "linear resource '%s' not consumed before %s",
@@ -346,6 +347,16 @@ void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,
     }
 }
 
+void check_unconsumed_from(Checker *ck, const Env *env, uint32_t start_index,
+                           uint32_t line, const char *ctx) {
+    check_unconsumed_mode(ck, env, start_index, line, ctx, false);
+}
+
+void check_unconsumed_err_from(Checker *ck, const Env *env, uint32_t start_index,
+                               uint32_t line, const char *ctx) {
+    check_unconsumed_mode(ck, env, start_index, line, ctx, true);
+}
+
 bool env_has_unmanaged_linear(const Checker *ck, const Env *env) {
     assert(ck != NULL);
     assert(env != NULL);
@@ -353,7 +364,8 @@ bool env_has_unmanaged_linear(const Checker *ck, const Env *env) {
         return true;
     }
     for (uint32_t i = 0u; i < env->count; i++) {
-        if (env->items[i].is_linear && !env->items[i].moved && !env->items[i].is_managed) {
+        const VarBind *b = &env->items[i];
+        if (b->is_linear && !b->moved && !b->is_managed && !b->is_err_managed) {
             return true;
         }
     }
@@ -370,7 +382,7 @@ void check_unmanaged_linear_for_panic(Checker *ck, const Env *env, uint32_t line
     }
     for (uint32_t i = 0u; i < env->count; i++) {
         const VarBind *b = &env->items[i];
-        if (b->is_linear && !b->moved && !b->is_managed) {
+        if (b->is_linear && !b->moved && !b->is_managed && !b->is_err_managed) {
             char msg[200];
             snprintf(msg, sizeof(msg),
                      "unmanaged linear resource '%s' could leak on panic", b->name);
@@ -837,7 +849,7 @@ static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
         uint32_t base_env = ck->closure_depth > 0u
                                 ? ck->closure_stack[ck->closure_depth - 1u].base_env
                                 : 0u;
-        check_unconsumed_from(ck, env, base_env, e->line, "try early error return");
+        check_unconsumed_err_from(ck, env, base_env, e->line, "try early error return");
         return it->arg0;
     }
     TypeRef *eff_ret = (ret_ty == NULL && ck->infer_ret_slot != NULL)
@@ -2694,7 +2706,10 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     if (st->kind == ST_WITH_COWN) {
         return check_stmt_with_cown(ck, st, env, ret_ty, effs, scope_depth);
     }
-    if (st->kind == ST_DEFER) { check_stmt_defer(ck, st, env, effs, scope_depth); return false; }
+    if (st->kind == ST_DEFER) {
+        check_stmt_defer(ck, st, env, ret_ty, effs, scope_depth);
+        return false;
+    }
     if (st->kind == ST_WHEN) {
         check_stmt_when(ck, st, env, ret_ty, effs, scope_depth);
         return false;
@@ -2825,7 +2840,11 @@ static bool check_stmt_return(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, 
     uint32_t base_env = ck->closure_depth > 0u
                             ? ck->closure_stack[ck->closure_depth - 1u].base_env
                             : 0u;
-    check_unconsumed_from(ck, env, base_env, st->line, "return");
+    if (st->u.ret_st.value->kind == EX_ERR) {
+        check_unconsumed_err_from(ck, env, base_env, st->line, "return");
+    } else {
+        check_unconsumed_from(ck, env, base_env, st->line, "return");
+    }
     return true;
 }
 

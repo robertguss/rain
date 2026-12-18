@@ -87,7 +87,7 @@ static TypeRef *check_test_builtin(Checker *ck, Expr *e, Env *env,
                  "temporary linear resource could leak on failed expect",
                  "bind linear resources to 'with ... close' or 'defer' first");
     }
-    check_unconsumed_from(ck, env, 0u, e->line, "expect early failure");
+    check_unconsumed_err_from(ck, env, 0u, e->line, "expect early failure");
     bool valid_ret = (ret_ty != NULL) && (strcmp(ret_ty->name, "Result") == 0) &&
                      (ret_ty->arg1 != NULL) && type_eq(ret_ty->arg1, &TY_INT);
     if (!valid_ret) {

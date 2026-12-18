@@ -1,4 +1,4 @@
-# Rain Quickstart & Known Limits (`0.9.1`)
+# Rain Quickstart & Known Limits (`0.10.0`)
 
 Get from zero to a verified native binary, deterministic fault simulation, and audited C-ABI FFI package in ~15 minutes.
 
@@ -17,10 +17,10 @@ rain version
 
 ### Prebuilt Relocatable Tarball (No Homebrew)
 
-Download the archive for your host from [GitHub Releases](https://github.com/robertguss/rain/releases) (`rain-v0.9.1-aarch64-macos.tar.gz` or `rain-v0.9.1-x86_64-linux.tar.gz`):
+Download the archive for your host from [GitHub Releases](https://github.com/robertguss/rain/releases) (`rain-v0.10.0-aarch64-macos.tar.gz` or `rain-v0.10.0-x86_64-linux.tar.gz`):
 
 ```bash
-VER=v0.9.1
+VER=v0.10.0
 TARGET=x86_64-linux
 curl -fsSLO "https://github.com/robertguss/rain/releases/download/${VER}/rain-${VER}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/robertguss/rain/releases/download/${VER}/SHA256SUMS.txt"
@@ -53,6 +53,7 @@ rain new hello_rain
 cd hello_rain
 rain check
 rain test --sanitize
+rain test --filter parse_port --sanitize
 rain run
 rain build --release -o /tmp/hello_rain
 /tmp/hello_rain
@@ -74,7 +75,7 @@ rain run -- --flag value
 
 ## 3. Everyday Idioms: Modes, Linear Cleanup, `try ... else`, & `std/`
 
-Rain has no GC and no lifetime annotations at call sites. Every borrow or move is explicit (`read`, `inout`, `take`), every linear resource (`ByteBuf`, `List`, `Map`, `File`, `TcpStream`, or user `linear struct`) is closed deterministically via `with ... close`, and `try expr else err_val` maps errors lazily:
+Rain has no GC and no lifetime annotations at call sites. Every borrow or move is explicit (`read`, `inout`, `take`), every linear resource (`ByteBuf`, `List`, `Map`, `File`, `TcpStream`, or user `linear struct`) is closed deterministically via `with ... close`, `defer`, or `errdefer` (for fallible constructors returning `Result`), `match read expr` inspects borrowed enums/Results without moving or cloning, and `try expr else err_val` maps errors lazily:
 
 ```rain
 module Main
@@ -155,6 +156,12 @@ Because every OS capability (`Net`, `Files`, `Clock`, `Env`, `Stdio`, `Entropy`,
 rain sim --jobs 4 --seeds 100 --faults net,files,clock,oom,sched,crash --rate 15 --sanitize
 ```
 
+For larger storage or distributed workloads, raise the deterministic VOPR event and virtual-file ceilings (defaults: `4096` events, `65536` bytes):
+
+```bash
+rain sim --jobs 4 --seeds 100 --max-events 32768 --max-file-bytes 1048576 --faults files,clock,oom,crash --rate 10 --sanitize
+```
+
 When a seed fails an invariant, re-run with `--shrink` to delta-shrink the failing fault schedule to a 1-minimal reproducer:
 
 ```bash
@@ -218,7 +225,7 @@ rain ffi pin --check
 
 ## 6. Editor Support & Agent Tooling
 
-- **LSP:** Point your editor's Rain client at `rain lsp` (hover, go-to-definition, references, diagnostics, quick-fix code actions, completions, formatting).
+- **LSP & Editor configs:** Point your editor's Rain client at `rain lsp` (hover, go-to-definition, references, diagnostics, quick-fix code actions including `R106` `match read`, completions, formatting). Copy-pasteable Neovim (`vim.lsp.config`), Helix, Zed, and VS Code setups live in [`editors/vscode/README.md`](../editors/vscode/README.md).
 - **VS Code syntax highlighting:** Install or copy [`editors/vscode/`](../editors/vscode/) into `~/.vscode/extensions/rain-lang`.
 - **Canonical formatting:** `rain format --write` (and `rain format --check --forbid-comments` in CI).
 - **Semantic & capability diff:** `rain diff OLD.rain NEW.rain` highlights exported signature changes and live OS capability handler escalations.
@@ -228,7 +235,7 @@ rain ffi pin --check
 
 ## 7. Known Limits
 
-Rain `0.9.1` is an **experimental pre-1.0 release** (unbounded `0.<minor>.<patch>` SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Be aware of these current boundaries before adopting it:
+Rain `0.10.0` is an **experimental pre-1.0 release** (unbounded `0.<minor>.<patch>` SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Be aware of these current boundaries before adopting it:
 
 1. **Syntax and `std/` APIs are not frozen.** Breaking improvements may land between `0.x` releases until an explicit human `1.0.0` decision.
 2. **Platforms:** **macOS (Apple Silicon & Intel) and Linux** only. Windows is not supported.

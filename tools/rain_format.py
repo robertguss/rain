@@ -7,7 +7,7 @@ KEYWORDS = {
     "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
     "trait", "impl", "for", "in", "derive", "extern", "fn", "test", "let", "var", "if",
     "else", "while", "break", "continue", "match", "return", "try", "with", "close",
-    "defer", "when", "cown", "retry", "yield", "isolate", "handle", "scope", "spawn",
+    "defer", "errdefer", "when", "cown", "retry", "yield", "isolate", "handle", "scope", "spawn",
     "read", "inout", "take", "ok", "err", "true", "false", "and", "or", "not",
 }
 BIN_OPS = {
@@ -236,7 +236,7 @@ def is_inline_brace(buf: List[Tuple[str, str]], depth: int, paren_depth: int) ->
         return True
     block_kws = (
         "fn", "trait", "impl", "handle", "match", "if", "while", "for", "with",
-        "when", "scope", "spawn", "defer", "isolate",
+        "when", "scope", "spawn", "defer", "errdefer", "isolate",
     )
     if any(t[1] in block_kws for t in buf) or buf[0][1] == "else" or any(t[1] == "|" for t in buf):
         return False

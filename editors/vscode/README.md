@@ -14,6 +14,45 @@ ln -s "$(pwd)/editors/vscode" "$HOME/.vscode/extensions/rain-lang"
 
 Rain ships a built-in stdio Language Server (`rain lsp`) supporting diagnostics, hover, go-to-definition, find-all-references, quick-fix code actions, document/workspace symbols, completions, and formatting.
 
-- **Neovim (`nvim-lspconfig`):** launch `cmd = { "rain", "lsp" }` for filetype `rain` with root markers `rain.toml` or `.git`.
-- **Helix (`languages.toml`):** configure `[language-server.rain-lsp]` with `command = "rain"`, `args = ["lsp"]`.
-- **VS Code:** point a generic LSP extension (or workspace client) at `rain lsp` over stdio for language ID `rain`.
+### Neovim (`0.11+` `vim.lsp.config`)
+
+```lua
+vim.filetype.add({ extension = { rain = "rain" } })
+vim.lsp.config("rain", {
+  cmd = { "rain", "lsp" },
+  filetypes = { "rain" },
+  root_markers = { "rain.toml", ".git" },
+})
+vim.lsp.enable("rain")
+```
+
+### Helix (`~/.config/helix/languages.toml`)
+
+```toml
+[language-server.rain-lsp]
+command = "rain"
+args = ["lsp"]
+
+[[language]]
+name = "rain"
+scope = "source.rain"
+file-types = ["rain"]
+roots = ["rain.toml", ".git"]
+language-servers = ["rain-lsp"]
+```
+
+### Zed (`settings.json`)
+
+```json
+{
+  "lsp": {
+    "rain-lsp": {
+      "binary": { "path": "rain", "arguments": ["lsp"] }
+    }
+  }
+}
+```
+
+### VS Code / Cursor / Windsurf
+
+Symlink `editors/vscode/` into `~/.vscode/extensions/rain-lang` for syntax highlighting and connect any stdio LSP client to `rain lsp` for language ID `rain`.

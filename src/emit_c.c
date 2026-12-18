@@ -25,6 +25,8 @@ typedef struct {
     char var[96];
     char closer[160];
     ManagedKind kind;
+    bool is_errdefer;
+    uint32_t arm_id;
     uint32_t cap_id;
     uint32_t cu_mark;
 } ManagedSlot;
@@ -40,6 +42,7 @@ typedef struct {
     const char *name;
     char ident[96];
     bool is_ptr;
+    uint32_t errdefer_arm_id;
 } LocalBinding;
 
 typedef struct {
@@ -129,7 +132,16 @@ static void push_local_slot(Emitter *em, const char *name, const char *ident, bo
     LocalBinding *b = &em->locals[em->local_count++];
     b->name = name;
     b->is_ptr = is_ptr;
+    b->errdefer_arm_id = 0u;
     snprintf(b->ident, sizeof(b->ident), "%s", ident);
+}
+
+static LocalBinding *resolve_local_mut(Emitter *em, const char *name) {
+    for (uint32_t i = em->local_count; i > 0u; i--) {
+        if (strcmp(em->locals[i - 1u].name, name) == 0) { return &em->locals[i - 1u]; }
+    }
+    assert(false);
+    return NULL;
 }
 
 static void bind_local(Emitter *em, const char *name, bool is_ptr, char ident[96]) {
@@ -194,9 +206,16 @@ static uint32_t claim_managed_slot(Emitter *em, uint32_t line) {
     return idx;
 }
 
-static void emit_managed_one(FILE *o, const Emitter *em, uint32_t idx) {
+static void emit_managed_one_mode(FILE *o, const Emitter *em, uint32_t idx, bool is_err_exit) {
     const ManagedSlot *ms = &em->managed[idx];
     fprintf(o, "    rain_cleanup_pop_to(rk_cleanup_mark_%u);\n", ms->cu_mark);
+    if (ms->is_errdefer) {
+        if (is_err_exit) {
+            fprintf(o, "    if (_ed_arm_%u) { _ed_arm_%u = false; %s(%s); }\n",
+                    ms->arm_id, ms->arm_id, ms->closer, ms->var);
+        }
+        return;
+    }
     if (ms->kind == MG_CAP) {
         fprintf(o, "    g_rain_caps = _prev_caps_%u;\n", ms->cap_id);
     } else if (ms->kind == MG_DROP) {
@@ -213,6 +232,10 @@ static void emit_managed_one(FILE *o, const Emitter *em, uint32_t idx) {
     } else {
         fprintf(o, "    %s(%s);\n", ms->closer, ms->var);
     }
+}
+
+static void emit_managed_one(FILE *o, const Emitter *em, uint32_t idx) {
+    emit_managed_one_mode(o, em, idx, false);
 }
 
 static uint32_t push_drop_managed(Emitter *em, const char *cvar, const TypeRef *ty) {
@@ -245,7 +268,7 @@ static void emit_managed_down_to(Emitter *em, uint32_t target) {
     }
 }
 
-static void emit_managed_cleanups(Emitter *em) {
+static void emit_managed_cleanups_mode(Emitter *em, bool is_err_exit) {
     assert(em != NULL);
     assert(em->managed_count <= em->managed_cap);
     for (uint32_t i = em->when_lock_count; i > 0u; i--) {
@@ -254,7 +277,7 @@ static void emit_managed_cleanups(Emitter *em) {
         fprintf(em->out, "    rain_cown_release_all(_wl_%u, _wn_%u);\n", lid, lid);
     }
     for (uint32_t i = em->managed_count; i > 0u; i--) {
-        emit_managed_one(em->out, em, i - 1u);
+        emit_managed_one_mode(em->out, em, i - 1u, is_err_exit);
     }
 }
 
@@ -560,7 +583,7 @@ static bool emit_call_expect_or_result(Emitter *em, const Expr *e, const char *c
                        "g_rain_test_exp = (int64_t)(%s); g_rain_test_has_eq = true;\n",
                     e->line, a0, a1);
         }
-        emit_managed_cleanups(em);
+        emit_managed_cleanups_mode(em, true);
         fprintf(o, "        %s _fail = { .is_ok = false, .err = %uLL }; return _fail;\n    }\n",
                 ret_ct, e->line);
         fprintf(o, "    int %s = 0;\n", out_var);
@@ -1127,7 +1150,7 @@ static void emit_expr_compound(Emitter *em, const Expr *e, const char *ct, const
         emit_expr(em, e->u.wrap.inner, iv);
         c_type_name(em->cur_fn->ret_type, ret_ct);
         fprintf(o, "    if (!%s.is_ok) {\n", iv);
-        emit_managed_cleanups(em);
+        emit_managed_cleanups_mode(em, true);
         fprintf(o, "        %s _err_ret = { .is_ok = false, .err = %s.err };\n", ret_ct, iv);
         fprintf(o, "        return _err_ret;\n    }\n    %s %s = %s.ok;\n", ct, out_var, iv);
         return;
@@ -1307,6 +1330,9 @@ static void emit_expr_access(Emitter *em, const Expr *e, const char *ct, const c
             }
         } else {
             fprintf(o, "    %s %s = %s;\n", ct, out_var, vn);
+            if (b->errdefer_arm_id != 0u) {
+                fprintf(o, "    _ed_arm_%u = false;\n", b->errdefer_arm_id);
+            }
             if (type_needs_drop(em->prog, e->resolved_type, 0u)) {
                 fprintf(o, "    memset(&%s, 0, sizeof(%s));\n", vn, vn);
             }
@@ -1636,6 +1662,9 @@ static void emit_spawn_env(Emitter *em, const SpawnBlock *sb, uint32_t slot) {
         const SpawnCapture *cap = &sb->captures[c];
         if (!cap->is_take) { continue; }
         const LocalBinding *b = resolve_local(em, cap->name);
+        if (b->errdefer_arm_id != 0u) {
+            fprintf(o, "    _ed_arm_%u = false;\n", b->errdefer_arm_id);
+        }
         char ct[128];
         c_type_name(cap->resolved_type, ct);
         fprintf(o, "    %s%s = (%s){0};\n", b->is_ptr ? "*" : "", b->ident, ct);
@@ -1928,7 +1957,42 @@ static bool block_ended_jump(Stmt *const *stmts, uint32_t count) {
            last->kind == ST_CONTINUE || last->kind == ST_RETRY || last->kind == ST_YIELD;
 }
 
-static void emit_match_arm_bind(Emitter *em, const MatchArm *arm, const char *sv) {
+static void emit_match_arm_bind_read(Emitter *em, const MatchArm *arm, const char *sp) {
+    FILE *o = em->out;
+    if (arm->kind == PAT_OK || arm->kind == PAT_ERR) {
+        if (arm->is_discard[0]) { return; }
+        const char *fld = arm->kind == PAT_OK ? "ok" : "err";
+        char ct[128];
+        char bn[96];
+        c_type_name(arm->bind_types[0], ct);
+        bool is_ptr = !type_is_free(em->prog, arm->bind_types[0], 0u);
+        bind_local(em, arm->binds[0], is_ptr, bn);
+        if (is_ptr) {
+            fprintf(o, "        const %s *%s = &((%s)->%s);\n", ct, bn, sp, fld);
+        } else {
+            fprintf(o, "        %s %s = (%s)->%s;\n", ct, bn, sp, fld);
+        }
+        return;
+    }
+    char vn[96];
+    c_safe_ident(arm->variant_name, vn);
+    for (uint32_t b = 0u; b < arm->bind_count; b++) {
+        if (arm->is_discard[b]) { continue; }
+        char ct[128];
+        char bn[96];
+        c_type_name(arm->bind_types[b], ct);
+        bool is_ptr = !type_is_free(em->prog, arm->bind_types[b], 0u);
+        bind_local(em, arm->binds[b], is_ptr, bn);
+        if (is_ptr) {
+            fprintf(o, "        const %s *%s = &((%s)->u.%s._%u);\n", ct, bn, sp, vn, b);
+        } else {
+            fprintf(o, "        %s %s = (%s)->u.%s._%u;\n", ct, bn, sp, vn, b);
+        }
+    }
+}
+
+static void emit_match_arm_bind(Emitter *em, const MatchArm *arm, const char *sv, bool is_read) {
+    if (is_read) { emit_match_arm_bind_read(em, arm, sv); return; }
     FILE *o = em->out;
     if (arm->kind == PAT_OK || arm->kind == PAT_ERR) {
         const char *fld = arm->kind == PAT_OK ? "ok" : "err";
@@ -1964,46 +2028,64 @@ static void emit_match_arm_bind(Emitter *em, const MatchArm *arm, const char *sv
     }
 }
 
+static void emit_match_arm_head(Emitter *em, const MatchArm *arm, const TypeRef *sty,
+                                const char *sv, bool is_read, uint32_t i) {
+    FILE *o = em->out;
+    const char *pfx = (i == 0u) ? "if" : "else if";
+    if (arm->kind == PAT_WILD) {
+        fprintf(o, "    %s {\n", i == 0u ? "if (true)" : "else");
+        if (!is_read && type_needs_drop(em->prog, sty, 0u)) {
+            char sm[128];
+            c_mangle_name(sty, sm);
+            fprintf(o, "        rain_drop_%s(&%s);\n", sm, sv);
+        }
+    } else if (arm->kind == PAT_INT) {
+        fprintf(o, is_read ? "    %s (*(%s) == " : "    %s (%s == ", pfx, sv);
+        emit_i64_lit(o, arm->int_val);
+        fprintf(o, ") {\n");
+    } else if (arm->kind == PAT_BOOL) {
+        fprintf(o, is_read ? "    %s (*(%s) == %s) {\n" : "    %s (%s == %s) {\n",
+                pfx, sv, arm->bool_val ? "true" : "false");
+    } else if (arm->kind == PAT_OK || arm->kind == PAT_ERR) {
+        const char *neg = arm->kind == PAT_OK ? "" : "!";
+        fprintf(o, is_read ? "    %s (%s(%s)->is_ok) {\n" : "    %s (%s%s.is_ok) {\n",
+                pfx, neg, sv);
+        emit_match_arm_bind(em, arm, sv, is_read);
+    } else {
+        char vt[160];
+        c_enum_tag_ident(arm->enum_name, arm->variant_name, vt);
+        fprintf(o, is_read ? "    %s ((%s)->tag == %s) {\n" : "    %s (%s.tag == %s) {\n",
+                pfx, sv, vt);
+        emit_match_arm_bind(em, arm, sv, is_read);
+    }
+}
+
 static void emit_stmt_match(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
     uint32_t tmark = em->managed_count;
-    char sv[RAIN_IDENT_LEN_MAX];
-    emit_expr(em, st->u.match_st.scrutinee, sv);
-    pop_managed_to(em, tmark);
+    bool is_read = st->u.match_st.is_read;
+    char sv[RAIN_LREF_BUF];
+    if (is_read) {
+        emit_var_or_addr(em, st->u.match_st.scrutinee, sv);
+    } else {
+        emit_expr(em, st->u.match_st.scrutinee, sv);
+        pop_managed_to(em, tmark);
+    }
     const TypeRef *sty = st->u.match_st.scrutinee->resolved_type;
     bool has_wild = false;
+    bool all_jump = st->u.match_st.arm_count > 0u;
     fprintf(o, "    {\n");
     for (uint32_t i = 0u; i < st->u.match_st.arm_count; i++) {
         const MatchArm *arm = &st->u.match_st.arms[i];
-        const char *pfx = (i == 0u) ? "if" : "else if";
         uint32_t amark = em->managed_count;
         uint32_t lmark = em->local_count;
-        if (arm->kind == PAT_WILD) {
-            has_wild = true;
-            fprintf(o, "    %s {\n", i == 0u ? "if (true)" : "else");
-            if (type_needs_drop(em->prog, sty, 0u)) {
-                char sm[128];
-                c_mangle_name(sty, sm);
-                fprintf(o, "        rain_drop_%s(&%s);\n", sm, sv);
-            }
-        } else if (arm->kind == PAT_INT) {
-            fprintf(o, "    %s (%s == ", pfx, sv);
-            emit_i64_lit(o, arm->int_val);
-            fprintf(o, ") {\n");
-        } else if (arm->kind == PAT_BOOL) {
-            fprintf(o, "    %s (%s == %s) {\n", pfx, sv, arm->bool_val ? "true" : "false");
-        } else if (arm->kind == PAT_OK || arm->kind == PAT_ERR) {
-            fprintf(o, "    %s (%s%s.is_ok) {\n", pfx, arm->kind == PAT_OK ? "" : "!", sv);
-            emit_match_arm_bind(em, arm, sv);
-        } else {
-            char vt[160];
-            c_enum_tag_ident(arm->enum_name, arm->variant_name, vt);
-            fprintf(o, "    %s (%s.tag == %s) {\n", pfx, sv, vt);
-            emit_match_arm_bind(em, arm, sv);
-        }
+        if (arm->kind == PAT_WILD) { has_wild = true; }
+        emit_match_arm_head(em, arm, sty, sv, is_read, i);
         emit_block(em, arm->body, arm->body_count);
         em->local_count = lmark;
-        if (block_ended_jump(arm->body, arm->body_count)) { em->managed_count = amark; }
+        bool jumped = block_ended_jump(arm->body, arm->body_count);
+        if (!jumped) { all_jump = false; }
+        if (jumped) { em->managed_count = amark; }
         else { pop_managed_to(em, amark); }
         fprintf(o, "    }\n");
     }
@@ -2011,6 +2093,10 @@ static void emit_stmt_match(Emitter *em, const Stmt *st) {
         fprintf(o, "    else { __builtin_unreachable(); }\n");
     }
     fprintf(o, "    }\n");
+    if (is_read) {
+        if (all_jump) { em->managed_count = tmark; }
+        else { pop_managed_to(em, tmark); }
+    }
 }
 
 static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
@@ -2187,26 +2273,43 @@ static void emit_stmt_while(Emitter *em, const Stmt *st) {
     em->loop_depth -= 1u;
 }
 
+static void emit_stmt_defer(Emitter *em, const Stmt *st) {
+    FILE *o = em->out;
+    uint32_t idx = claim_managed_slot(em, st->line);
+    if (idx == UINT32_MAX) { return; }
+    char closer[160];
+    char dct[128];
+    resolve_closer_sym(em->prog, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
+                       st->u.defer_st.arg_type, closer);
+    c_type_name(st->u.defer_st.arg_type, dct);
+    LocalBinding *lb = resolve_local_mut(em, st->u.defer_st.close_arg);
+    const char *vn = lb->ident;
+    uint32_t tid = find_or_add_tramp(em, false, dct, closer);
+    uint32_t cm = ++em->tmp_id;
+    ManagedSlot *ms = &em->managed[idx];
+    strncpy(ms->var, vn, sizeof(ms->var) - 1u);
+    strncpy(ms->closer, closer, sizeof(ms->closer) - 1u);
+    ms->kind = MG_VAL;
+    ms->cu_mark = cm;
+    if (st->u.defer_st.is_errdefer) {
+        fprintf(o, "    bool _ed_arm_%u = true;\n", cm);
+        fprintf(o, "    Rain_ErrDeferCtx _ed_ctx_%u = { &_ed_arm_%u, &%s, rain_cu_t_%u };\n",
+                cm, cm, vn, tid);
+        fprintf(o, "    uint32_t rk_cleanup_mark_%u = "
+                   "rain_cleanup_push(rain_cu_errdefer, &_ed_ctx_%u);\n", cm, cm);
+        ms->is_errdefer = true;
+        ms->arm_id = cm;
+        lb->errdefer_arm_id = cm;
+    } else {
+        fprintf(o, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
+                cm, tid, vn);
+    }
+}
+
 static void emit_stmt_jump_or_branch(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
     if (st->kind == ST_DEFER) {
-        uint32_t idx = claim_managed_slot(em, st->line);
-        if (idx == UINT32_MAX) { return; }
-        char closer[160];
-        char dct[128];
-        resolve_closer_sym(em->prog, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
-                           st->u.defer_st.arg_type, closer);
-        c_type_name(st->u.defer_st.arg_type, dct);
-        const char *vn = resolve_local(em, st->u.defer_st.close_arg)->ident;
-        uint32_t tid = find_or_add_tramp(em, false, dct, closer);
-        uint32_t cm = ++em->tmp_id;
-        fprintf(o, "    uint32_t rk_cleanup_mark_%u = rain_cleanup_push(rain_cu_t_%u, &%s);\n",
-                cm, tid, vn);
-        ManagedSlot *ms = &em->managed[idx];
-        strncpy(ms->var, vn, sizeof(ms->var) - 1u);
-        strncpy(ms->closer, closer, sizeof(ms->closer) - 1u);
-        ms->kind = MG_VAL;
-        ms->cu_mark = cm;
+        emit_stmt_defer(em, st);
         return;
     }
     if (st->kind == ST_BREAK || st->kind == ST_CONTINUE) {
@@ -2347,7 +2450,7 @@ static void emit_stmt(Emitter *em, const Stmt *st) {
         case ST_RETURN: {
             char ev[RAIN_IDENT_LEN_MAX];
             emit_expr(em, st->u.ret_st.value, ev);
-            emit_managed_cleanups(em);
+            emit_managed_cleanups_mode(em, st->u.ret_st.value->kind == EX_ERR);
             fprintf(o, "    return %s;\n", ev);
             return;
         }
@@ -2482,7 +2585,9 @@ static void emit_test_runner(Emitter *em, const Program *prog) {
         fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n\n");
     }
     fprintf(o, "int main(void) {\n");
-    fprintf(o, "    uint32_t passed = 0u; uint32_t failed = 0u;\n");
+    fprintf(o, "    const char *filt = getenv(\"RAIN_TEST_FILTER\");\n");
+    fprintf(o, "    uint32_t passed = 0u; uint32_t failed = 0u; uint32_t skipped = 0u;\n");
+    fprintf(o, "    bool first_out = true;\n");
     fprintf(o, "    printf(\"{\\\"module\\\":\\\"%%s\\\",\\\"tests\\\":[\", ");
     emit_json_c_str(o, prog->module_name, (uint32_t)strlen(prog->module_name), false);
     fprintf(o, ");\n");
@@ -2490,24 +2595,30 @@ static void emit_test_runner(Emitter *em, const Program *prog) {
         const TestDef *td = &prog->tests[i];
         const char *nb = td->name_bytes != NULL ? td->name_bytes : td->name;
         uint32_t nl = td->name_bytes != NULL ? td->name_len : (uint32_t)strlen(td->name);
-        fprintf(o, "    {\n        g_rain_test_fail_line = 0LL; g_rain_test_has_eq = false;\n"
-                   "        RainRes_Unit_Int r = rain_test_%u();\n", i);
-        fprintf(o, "        if (r.is_ok) passed += 1u; else failed += 1u;\n");
-        fprintf(o, "        printf(\"%%s{\\\"name\\\":\\\"%%s\\\",\\\"ok\\\":%%s,"
-                   "\\\"code\\\":%%lld\", \"%s\", ", i == 0u ? "" : ",");
+        fprintf(o, "    {\n        const char *tname = ");
         emit_json_c_str(o, nb, nl, td->name_bytes != NULL);
-        fprintf(o, ", r.is_ok ? \"true\" : \"false\", r.is_ok ? 0LL : (long long)r.err);\n");
-        fprintf(o, "        if (!r.is_ok && g_rain_test_fail_line > 0LL) {\n");
-        fprintf(o, "            printf(\",\\\"line\\\":%%lld\", "
+        fprintf(o, ";\n        if (filt && filt[0] && strstr(tname, filt) == NULL) {\n");
+        fprintf(o, "            skipped += 1u;\n        } else {\n");
+        fprintf(o, "            g_rain_test_fail_line = 0LL; g_rain_test_has_eq = false;\n"
+                   "            RainRes_Unit_Int r = rain_test_%u();\n", i);
+        fprintf(o, "            if (r.is_ok) passed += 1u; else failed += 1u;\n");
+        fprintf(o, "            printf(\"%%s{\\\"name\\\":\\\"%%s\\\",\\\"ok\\\":%%s,"
+                   "\\\"code\\\":%%lld\", first_out ? \"\" : \",\", tname, "
+                   "r.is_ok ? \"true\" : \"false\", r.is_ok ? 0LL : (long long)r.err);\n");
+        fprintf(o, "            first_out = false;\n");
+        fprintf(o, "            if (!r.is_ok && g_rain_test_fail_line > 0LL) {\n");
+        fprintf(o, "                printf(\",\\\"line\\\":%%lld\", "
                    "(long long)g_rain_test_fail_line);\n");
-        fprintf(o, "            if (g_rain_test_has_eq)\n");
-        fprintf(o, "                printf(\",\\\"expected\\\":%%lld,\\\"actual\\\":%%lld\",\n");
-        fprintf(o, "                       (long long)g_rain_test_exp, "
-                   "(long long)g_rain_test_got);\n        }\n");
-        fprintf(o, "        printf(\"}\");\n    }\n");
+        fprintf(o, "                if (g_rain_test_has_eq)\n"
+                   "                    printf(\",\\\"expected\\\":%%lld,"
+                   "\\\"actual\\\":%%lld\",\n");
+        fprintf(o, "                           (long long)g_rain_test_exp, "
+                   "(long long)g_rain_test_got);\n            }\n");
+        fprintf(o, "            printf(\"}\");\n        }\n    }\n");
     }
-    fprintf(o, "    printf(\"],\\\"ok\\\":%%s,\\\"passed\\\":%%u,\\\"failed\\\":%%u}\\n\","
-               " failed == 0u ? \"true\" : \"false\", passed, failed);\n");
+    fprintf(o, "    printf(\"],\\\"ok\\\":%%s,\\\"passed\\\":%%u,\\\"failed\\\":%%u,"
+               "\\\"skipped\\\":%%u}\\n\", failed == 0u ? \"true\" : \"false\", "
+               "passed, failed, skipped);\n");
     fprintf(o, "    return failed == 0u ? 0 : 1;\n}\n");
 }
 

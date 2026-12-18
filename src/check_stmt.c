@@ -461,19 +461,31 @@ void check_stmt_assign(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_
     }
     if (lhs->kind == EX_VAR) {
         b->moved = false;
+        b->is_err_managed = false;
         clear_var_cown_neqs(env, b->name);
         merge_loans(&ck->env_arena, &b->loans, &owners);
     }
 }
 
-void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t scope_depth) {
+void check_stmt_defer(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                      uint32_t effs, uint32_t scope_depth) {
     assert(ck != NULL);
     assert(st != NULL);
+    bool is_err = st->u.defer_st.is_errdefer;
     if (ck->managed_depth >= RAIN_TABLE_HARD_MAX) {
         diag_add(ck->dl, "R003", st->line, st->col,
                  "too many active with/defer/handle cleanups", "split into smaller functions");
     } else {
         ck->managed_depth += 1u;
+    }
+    if (is_err) {
+        TypeRef *eff_ret = (ret_ty == NULL && ck->infer_ret_slot != NULL)
+                               ? *ck->infer_ret_slot : ret_ty;
+        if (eff_ret == NULL || strcmp(eff_ret->name, "Result") != 0 || eff_ret->arg1 == NULL) {
+            diag_add(ck->dl, "R306", st->line, st->col,
+                     "'errdefer' is only valid in functions returning Result(T, E)",
+                     "change return type to Result(T, E) or use 'defer'");
+        }
     }
     VarBind *bind = env_find(env, st->u.defer_st.close_arg);
     if (bind == NULL) {
@@ -486,7 +498,7 @@ void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t s
                  "place defer immediately after acquiring resource");
         return;
     }
-    if (bind->is_managed) {
+    if (bind->is_managed || bind->is_err_managed) {
         diag_add(ck->dl, "R205", st->line, st->col, "resource is already managed by with/defer",
                  "do not register two closers for the same resource");
         return;
@@ -514,9 +526,13 @@ void check_stmt_defer(Checker *ck, Stmt *st, Env *env, uint32_t effs, uint32_t s
         check_user_closer(ck, st->u.defer_st.close_mod, st->u.defer_st.close_fn,
                           bind->type_ref, effs, st->line, st->col);
     }
-    bind->is_managed = true;
+    if (is_err) {
+        bind->is_err_managed = true;
+    } else {
+        bind->is_managed = true;
+    }
     bind->managed_by_arena_free =
-        (is_builtin && strcmp(st->u.defer_st.close_fn, "arena_free") == 0);
+        (!is_err && is_builtin && strcmp(st->u.defer_st.close_fn, "arena_free") == 0);
     st->u.defer_st.arg_type = bind->type_ref;
 }
 
@@ -529,8 +545,33 @@ typedef struct {
     bool has_wild;
 } MatchCov;
 
-static void check_match_enum_pat(Checker *ck, MatchArm *arm, const TypeRef *sty,
-                                 Env *aenv, MatchCov *cov, uint32_t scope_depth) {
+static void bind_match_payload(Checker *ck, const Stmt *st, const Env *env, Env *aenv,
+                               const char *name, TypeRef *pt, const TypeRef *sty,
+                               uint32_t scope_depth, uint32_t line) {
+    VarBind nb = make_local_bind(ck, aenv, name, pt, false, false, scope_depth + 1u);
+    if (st->u.match_st.is_read) {
+        nb.is_linear = false;
+        if (!nb.is_free) {
+            nb.is_param = true;
+            nb.param_mode = MODE_READ;
+            ClosureLoans sloans = resolve_borrow_owners(ck, env, sty);
+            merge_loans(&ck->env_arena, &nb.loans, &sloans);
+            const char *root = expr_root_var(st->u.match_st.scrutinee);
+            const VarBind *owner = root == NULL ? NULL : env_find((Env *)env, root);
+            if (owner != NULL) {
+                mark_loan(&ck->env_arena, &nb.loans, (uint32_t)(owner - env->items), false);
+            }
+            if (has_known_loans(&nb.loans)) {
+                nb.is_ptr_view = true;
+                nb.is_for_borrow = true;
+            }
+        }
+    }
+    env_push(ck, aenv, nb, line);
+}
+
+static void check_match_enum_pat(Checker *ck, const Stmt *st, MatchArm *arm, const TypeRef *sty,
+                                 const Env *env, Env *aenv, MatchCov *cov, uint32_t scope_depth) {
     const EnumDef *ed = find_enum_def(ck->prog, sty->name);
     if (ed == NULL || strcmp(ed->name, arm->enum_name) != 0) {
         diag_add(ck->dl, "R303", arm->line, 1u, "enum pattern mismatches match scrutinee type",
@@ -561,14 +602,13 @@ static void check_match_enum_pat(Checker *ck, MatchArm *arm, const TypeRef *sty,
     for (uint32_t k = 0u; k < n; k++) {
         arm->bind_types[k] = vd->fields[k];
         if (arm->is_discard[k]) {
-            if (type_is_linear(ck->prog, vd->fields[k], 0u)) {
+            if (!st->u.match_st.is_read && type_is_linear(ck->prog, vd->fields[k], 0u)) {
                 diag_add(ck->dl, "R201", arm->line, 1u, "cannot discard linear enum payload",
                          "bind and consume the linear field");
             }
         } else {
-            VarBind nb = make_local_bind(ck, aenv, arm->binds[k], vd->fields[k],
-                                         false, false, scope_depth + 1u);
-            env_push(ck, aenv, nb, arm->line);
+            bind_match_payload(ck, st, env, aenv, arm->binds[k], vd->fields[k],
+                               sty, scope_depth, arm->line);
         }
     }
 }
@@ -595,10 +635,10 @@ static bool wild_covers_linear(const Program *prog, const TypeRef *sty, const Ma
     return type_is_linear(prog, sty, 0u);
 }
 
-static void check_match_arm_pat(Checker *ck, MatchArm *arm, const TypeRef *sty,
-                                Env *aenv, MatchCov *cov, uint32_t scope_depth) {
+static void check_match_arm_pat(Checker *ck, const Stmt *st, MatchArm *arm, const TypeRef *sty,
+                                const Env *env, Env *aenv, MatchCov *cov, uint32_t scope_depth) {
     if (arm->kind == PAT_WILD) {
-        if (wild_covers_linear(ck->prog, sty, cov)) {
+        if (!st->u.match_st.is_read && wild_covers_linear(ck->prog, sty, cov)) {
             diag_add(ck->dl, "R201", arm->line, 1u,
                      "cannot discard linear value with wildcard '_' match arm",
                      "match and consume every linear variant explicitly");
@@ -636,18 +676,17 @@ static void check_match_arm_pat(Checker *ck, MatchArm *arm, const TypeRef *sty,
         TypeRef *pt = (arm->kind == PAT_OK) ? sty->arg0 : sty->arg1;
         arm->bind_types[0] = pt;
         if (arm->is_discard[0]) {
-            if (type_is_linear(ck->prog, pt, 0u)) {
+            if (!st->u.match_st.is_read && type_is_linear(ck->prog, pt, 0u)) {
                 diag_add(ck->dl, "R201", arm->line, 1u, "cannot discard linear Result payload",
                          "bind and consume the linear payload");
             }
         } else {
-            VarBind nb = make_local_bind(ck, aenv, arm->binds[0], pt, false, false,
-                                         scope_depth + 1u);
-            env_push(ck, aenv, nb, arm->line);
+            bind_match_payload(ck, st, env, aenv, arm->binds[0], pt,
+                               sty, scope_depth, arm->line);
         }
         return;
     }
-    check_match_enum_pat(ck, arm, sty, aenv, cov, scope_depth);
+    check_match_enum_pat(ck, st, arm, sty, env, aenv, cov, scope_depth);
 }
 
 static void check_match_exhaustive(Checker *ck, const Stmt *st, const TypeRef *sty,
@@ -686,11 +725,37 @@ static void check_match_exhaustive(Checker *ck, const Stmt *st, const TypeRef *s
              "non-exhaustive match requires wildcard '_' arm", "add '_ => { ... }' arm");
 }
 
+static TypeRef *check_match_scrutinee(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                                      uint32_t effs) {
+    Expr *scr = st->u.match_st.scrutinee;
+    if (st->u.match_st.is_read) {
+        TypeRef *sty = check_expr(ck, scr, env, ret_ty, effs, MODE_READ);
+        if (expr_root_var(scr) == NULL && type_is_linear(ck->prog, sty, 0u)) {
+            diag_add(ck->dl, "R201", st->line, st->col,
+                     "cannot 'match read' an unowned linear temporary",
+                     "bind the linear value to a local variable first");
+        }
+        return sty;
+    }
+    if (scr->kind == EX_VAR && !scr->is_const_ref) {
+        VarBind *b = env_find(env, scr->u.var_name);
+        bool is_borrowed = b != NULL && b->is_param &&
+                           (b->param_mode == MODE_READ || b->param_mode == MODE_INOUT);
+        if (b != NULL && !b->moved && is_borrowed && !b->is_free) {
+            diag_add(ck->dl, "R106", scr->line, scr->col, "cannot move borrowed parameter",
+                     "use 'match read <expr>' to inspect a borrowed value without moving it");
+            scr->resolved_type = b->type_ref;
+            return b->type_ref;
+        }
+    }
+    return check_expr(ck, scr, env, ret_ty, effs, MODE_TAKE);
+}
+
 bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                       uint32_t effs, uint32_t scope_depth) {
     assert(ck != NULL);
     assert(st != NULL);
-    TypeRef *sty = check_expr(ck, st->u.match_st.scrutinee, env, ret_ty, effs, MODE_TAKE);
+    TypeRef *sty = check_match_scrutinee(ck, st, env, ret_ty, effs);
     MatchCov cov;
     memset(&cov, 0, sizeof(cov));
     bool all_ret = st->u.match_st.arm_count > 0u;
@@ -706,7 +771,7 @@ bool check_stmt_match(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     for (uint32_t i = 0u; i < st->u.match_st.arm_count; i++) {
         MatchArm *arm = &st->u.match_st.arms[i];
         Env *aenv = env_clone(ck, env);
-        check_match_arm_pat(ck, arm, sty, aenv, &cov, scope_depth);
+        check_match_arm_pat(ck, st, arm, sty, env, aenv, &cov, scope_depth);
         ck->when_mutated = pre_mut;
         bool aret = check_block(ck, arm->body, arm->body_count, aenv, ret_ty, effs,
                                 scope_depth + 1u);

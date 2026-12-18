@@ -48,6 +48,7 @@ static const KwEntry KEYWORDS[] = {
     {"with", KW_WITH},
     {"close", KW_CLOSE},
     {"defer", KW_DEFER},
+    {"errdefer", KW_ERRDEFER},
     {"when", KW_WHEN},
     {"cown", KW_COWN},
     {"retry", KW_RETRY},
