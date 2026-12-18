@@ -1,12 +1,12 @@
 # Rain Roadmap
 
-This document is the locked macro remediation roadmap for Rain (`0.9.1`, unbounded pre-1.0 SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Historical phase logs, pressure-test reports, and pre-Stage-0 spikes remain available in git history.
+This document is the locked macro remediation roadmap for Rain (`0.10.0`, unbounded pre-1.0 SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Historical phase logs, pressure-test reports, and pre-Stage-0 spikes remain available in git history.
 
 **Execution rule:** Each phase below receives its own deep-dive `/plan` before execution. No phase closes until its exit gates pass with automated positive and negative verification, and living docs (`README.md`, `AGENTS.md`, `docs/CHARTER.md`, `docs/REFERENCE.md`, `docs/STYLE.md`, `docs/ROADMAP.md`) are updated to match the resulting code.
 
 ---
 
-## Current Baseline (`0.9.1`)
+## Current Baseline (`0.10.0`)
 
 - **Working core:** Zero-dependency C17 Stage-0 compiler (`22` `src/*.c` modules with declarative `211`-entry builtin registry, high-water `RainArena` scratch tracking, AST/handler-aware `rainc inspect --json`, and multi-module `--emit-certs` with `R902` site completeness), extracted C17 runtime archive (`11` `runtime/*.c` modules with `Evented` `epoll`/`kqueue` reactor, zero `--release` alloc atomics, Linux `close_range`/`/proc/self/fd` `proc_run` fallback, offloaded DNS across all addr-based net calls, unified `1,048,576` FD ceiling, 2-VMA bottom-guard fiber stacks, and fail-loud `RAIN_SIM_EV_MAX` overflow), global content-addressed LRU cache (`~/.cache/rain`, `0` bytes repo bloat), relocatable CLI (`bin/rain`, `tools/install_prefix.py`, `packaging/homebrew/rain.rb`), cached/debounced `rain lsp` with unqualified completions, compiler-backed `rain diff` with body handler escalation auditing, schema-validated/timed `rain mcp`, separate `site/build.py` docs builder, audited FFI manifest/constructor/FP-state checks, entry-module OS capability enforcement, uninstantiated generic template checking, GNU Bison IELR(1) conflict-freedom oracle with differential `src/parse.c` parity, `38` locked Lean 4 theorems (`33` core proofs + `5` structural lemmas, `18` tamper checks), strengthened dual TLA+ TLC models (`4` negative ablations), reproducible `benchmarks/` harness, `12` general-purpose pure-Rain `std/` modules, `43` examples passing under ASan/UBSan/TSan and mutation-tested VOPR simulation, and a `~2` minute `--tier fast` verification loop (`140.5s` with all Phase 0–3 suites).
 - **Remediation status:** Phases 0–4 complete. Phase 4 locked the decision to keep the zero-dependency C17 Stage-0 `rainc` as Rain's sole compiler and defer self-hosting until real-world external dogfooding stabilizes the language.
@@ -127,11 +127,24 @@ Driven directly by building standalone apps outside `examples/` (`logq` streamin
 - [ ] **Phase B3 (Optional) — Deeper language & stdlib upgrades:**
   - Upgrade `std.Http` (concurrent `serve`, request headers, custom `Content-Type`, keep-alive, configurable timeouts), add `defer { ... }` / `errdefer`, improve NLL-in-loop borrow precision and Wuffs relational length propagation, shortest-float JSON formatting, linear elements inside `Map`/`List`, flat multi-binding `handle` / `with cown`, `std.Time` / `std.Rand` / `Crypto.hex_decode`, and graduate TLS out of `examples/tls_kit/`.
 
-### Phase C — External Pre-1.0 Alpha Release (`v0.9.0`) *(Complete)*
+### Phase C — External Pre-1.0 Alpha Release (`v0.9.0` / `v0.9.1`) *(Complete)*
 
 - [x] **Distribution & Onboarding:**
   - Upgraded [`.github/workflows/release.yml`](../.github/workflows/release.yml) to build, smoke-test, and publish relocatable `x86_64-linux` and `aarch64-macos` tarballs + `SHA256SUMS.txt` on `v0.*` tags alongside automated `robertguss/homebrew-tap` formula updates (`packaging/homebrew/rain.rb`).
-  - Published [`docs/QUICKSTART.md`](QUICKSTART.md) (5-minute install, 15-minute walkthrough verified end-to-end by `tests/test_docs_site.py`, FFI/simulation workflows, and explicit Known Limits), synced [`README.md`](../README.md) and [`site/build.py`](../site/build.py), and bumped `RAIN_VERSION` to `0.9.0`.
+  - Published [`docs/QUICKSTART.md`](QUICKSTART.md) (5-minute install, 15-minute walkthrough verified end-to-end by `tests/test_docs_site.py`, FFI/simulation workflows, and explicit Known Limits), synced [`README.md`](../README.md) and [`site/build.py`](../site/build.py), and bumped `RAIN_VERSION` through `0.9.1`.
+
+### Phase D — Systems Ergonomics, High-Scale VOPR & Editor DX (`v0.10.0`) *(Complete)*
+
+Driven directly by 17,686 LOC of standalone systems dogfooding (`drain` 8,203 LOC + `raindb` 9,483 LOC):
+
+- [x] **Linear & Enum Ergonomics (`src/`, `runtime/`, `grammar/`):**
+  - Added `errdefer [Mod.]close_fn(take x)` for flat, deterministic LIFO cleanup on `try`, `return err(...)`, failing `expect`/`expect_eq`, and `isolate` trap unwinding while disarming automatically upon `take`/struct move on `ok(...)` happy paths (`src/lex.c`, `src/parse.c`, `src/check.c`, `src/check_stmt.c`, `src/builtins.c`, `src/emit_c.c`, `runtime/rain_rt_core.c`).
+  - Added explicit `match read expr { ... }` for zero-copy, zero-clone borrowed enum and `Result` inspection backed by Rain's existing static loan/UAF checker (`R104`/`R105`/`R106`/`R201`).
+  - Preserved GNU Bison 3.8+ IELR(1) `%expect 0` (0 shift/reduce, 0 reduce/reduce conflicts) and differential parse parity (`grammar/rain.y`, `grammar/lex.c`, `grammar/check_grammar.py`).
+- [x] **Configurable VOPR Ceilings & Developer DX (`runtime/`, `tools/`, `editors/`):**
+  - Replaced fixed `4,096`-event and `64 KiB`-file `rain sim` ceilings with configurable `--max-events` (`64..262144`) and `--max-file-bytes` (`1024..16777216`) backed by dynamically allocated, leak-free sim trace arrays, arbitrary-width hex fault masks (`--mask` / `--shrink`), and lazily grown heap VFS buffers (`runtime/rain_rt_sim.c`, `tools/rain_sim.py`, `tools/rain_mcp.py`).
+  - Added `rain test --filter <substr>` (`src/emit_c.c`, `tools/rain.py`, `tools/rain_mcp.py`), `errdefer` + `R106` `match read` quick-fix code action in `tools/rain_lsp.py`, formatter/TextMate grammar updates, and Neovim/Helix/Zed/VS Code setup guides (`editors/vscode/README.md`).
+  - Wired permanent regression suite [`tests/pr19_v010_ergonomics.py`](../tests/pr19_v010_ergonomics.py) into `tests/run_all.py` and bumped `RAIN_VERSION` to `0.10.0`.
 
 ---
 

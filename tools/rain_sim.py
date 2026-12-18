@@ -144,24 +144,55 @@ def shrink_fault_mask(
     if ok0:
         return init_mask, tr0, steps
     best_trace = tr0
-    changed = True
-    while changed:
-        changed = False
-        nbits = cur_mask.bit_length()
-        for bit in range(nbits):
-            if (cur_mask & (1 << bit)) == 0:
+    bits = [b for b in range(cur_mask.bit_length()) if (cur_mask & (1 << b)) != 0]
+    n = 2
+    while len(bits) > 1:
+        chunk_size = max(1, (len(bits) + n - 1) // n)
+        reduced = False
+        for start in range(0, len(bits), chunk_size):
+            subset = bits[start : start + chunk_size]
+            if len(subset) == len(bits):
                 continue
-            cand = cur_mask & ~(1 << bit)
+            cand = 0
+            for b in subset:
+                cand |= 1 << b
             ok, _, _, _, tr = run_sim_once(
                 bin_path, seed, faults, rate, mask=cand,
                 max_events=max_events, max_file_bytes=max_file_bytes,
             )
             steps += 1
             if not ok:
+                bits = subset
                 cur_mask = cand
                 best_trace = tr
-                changed = True
+                n = 2
+                reduced = True
                 break
+        if reduced:
+            continue
+        for start in range(0, len(bits), chunk_size):
+            comp = bits[:start] + bits[start + chunk_size :]
+            if not comp:
+                continue
+            cand = 0
+            for b in comp:
+                cand |= 1 << b
+            ok, _, _, _, tr = run_sim_once(
+                bin_path, seed, faults, rate, mask=cand,
+                max_events=max_events, max_file_bytes=max_file_bytes,
+            )
+            steps += 1
+            if not ok:
+                bits = comp
+                cur_mask = cand
+                best_trace = tr
+                n = max(n - 1, 2)
+                reduced = True
+                break
+        if not reduced:
+            if n >= len(bits):
+                break
+            n = min(len(bits), n * 2)
     return cur_mask, best_trace, steps
 
 

@@ -21,7 +21,7 @@ void yyerror(const char *s);
 %token KW_STRUCT KW_ENUM KW_CONST KW_EXTERN KW_FN KW_TEST KW_LET KW_VAR
 %token KW_TRAIT KW_IMPL KW_FOR KW_IN KW_DERIVE
 %token KW_IF KW_ELSE KW_WHILE KW_BREAK KW_CONTINUE KW_MATCH KW_RETURN
-%token KW_TRY KW_WITH KW_CLOSE KW_DEFER
+%token KW_TRY KW_WITH KW_CLOSE KW_DEFER KW_ERRDEFER
 %token KW_WHEN KW_COWN KW_RETRY KW_YIELD KW_ISOLATE KW_HANDLE KW_SCOPE KW_SPAWN
 %token KW_READ KW_INOUT KW_TAKE KW_OK KW_ERR KW_TRUE KW_FALSE
 %token KW_AND KW_OR KW_NOT
@@ -304,6 +304,7 @@ stmt
     | KW_WHILE cond_expr block
     | for_stmt
     | KW_MATCH cond_expr '{' match_arm_list '}'
+    | KW_MATCH KW_READ cond_expr '{' match_arm_list '}'
     | KW_WITH KW_COWN LOWER_IDENT '=' cond_expr block opt_cown_close
     | KW_WITH opt_var LOWER_IDENT '=' cond_expr block
       KW_CLOSE LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
@@ -311,6 +312,8 @@ stmt
       KW_CLOSE UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | KW_DEFER LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | KW_DEFER UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
+    | KW_ERRDEFER LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
+    | KW_ERRDEFER UPPER_IDENT '.' LOWER_IDENT '(' KW_TAKE LOWER_IDENT ')'
     | when_chain
     | KW_HANDLE UPPER_IDENT KW_WITH UPPER_IDENT block
     | KW_SCOPE '{' stmt stmt_list '}'
