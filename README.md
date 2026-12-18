@@ -88,7 +88,7 @@ Two concurrent tasks acquire `(alice, bob)` and `(bob, alice)` in opposite order
 - **Formal models & verification (`formal/`, `grammar/`):**
   - Non-normative GNU Bison 3.8+ IELR(1) conflict-freedom oracle ([`grammar/rain.y`](grammar/rain.y), `0` shift/reduce & `0` reduce/reduce conflicts) cross-checked by differential parse parity against `rainc`'s normative zero-dependency C17 parser (`src/parse.c`).
   - `38` locked Lean `v4.36.0` theorems (pinned via [`lean-toolchain`](lean-toolchain): `33` core proofs + `5` structural lemmas, `188` SHA-256-locked definitions, `18` tamper checks in [`formal/kernel_check.py`](formal/kernel_check.py)), multi-module `--emit-certs` Wuffs/LUF certificate checking with `R902` site completeness, and two TLA+ TLC models (`RainCownRuntime` ABBA canonical lock sort + `RainFiberScheduler`, `4` negative ablations). Formal proofs verify abstract models and per-site arithmetic deductions; the C17 compiler and runtime remain in the TCB.
-- **Reproducible benchmarks (`benchmarks/`):** Single-command harness ([`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py)) measuring compiler latency/RSS/page-faults, Rain `--release` vs C17 `-O3`, `Map` churn, `Sort.sort_by`, and optional native TLS 1.3 `edge_proxy` throughput with `0` bytes repo bloat.
+- **Reproducible benchmarks (`benchmarks/`, [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)):** Single-command harnesses measuring Rain compiler latency/RSS ([`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py)) and a **6-language head-to-head suite** ([`benchmarks/compare_langs.py`](benchmarks/compare_langs.py): **Rain `0.10.0` vs C17, C++20, Rust + `serde_json`/`tokio`, Zig `0.17.1`, and Go `1.27.5`**) with verified cross-language checksums and `0` bytes repo bloat — matching C17/C++20 `-O3` on 100M safe slice indexing (`221 ms`, `14.4 KB` stripped) and leading 50k concurrent TCP echo RTTs (`282 ms`, `46.7 KB` binary, `106 ms` build vs `tokio` `316 ms` / Go `343 ms`).
 - **Standard library (`std/`) & examples (`examples/`):** `13` pure-Rain modules (`http`, `json`, `str`, `crypto`, `sort`, `math`, `url`, `base64`, `utf8`, `path`, `cli`, `fmt`, `log`) and `43` examples including `5` multi-feature workloads (`edge_proxy`, `http_gateway`, `telemetry_node`, `resp_db`, `raft_lite`).
 
 ---
@@ -155,6 +155,7 @@ RAIN_CC=clang UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/run_all.py
 Only essential living documents are kept in this repository (historical logs and archived spikes live in git history):
 
 - [`docs/QUICKSTART.md`](docs/QUICKSTART.md) — 5-minute install, 15-minute walkthrough, FFI/sim guide, and honest Known Limits.
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — 6-language head-to-head benchmarks (Rain vs C17, C++20, Rust, Zig, Go) with full methodology and caveats.
 - [`docs/REFERENCE.md`](docs/REFERENCE.md) — Current Rain syntax, static semantics, runtime capabilities, and `std/` contract.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Locked remediation roadmap (Phases 0–4) and post-remediation adoption milestones.
 - [`docs/CHARTER.md`](docs/CHARTER.md) — Architectural pillars, non-goals, and pre-1.0 versioning policy.

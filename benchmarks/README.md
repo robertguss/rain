@@ -1,6 +1,6 @@
 # Rain Benchmarks
 
-Single-command, reproducible benchmark harness compiling all binaries into temporary directories and `$RAIN_CACHE_DIR` (`0` bytes of repository build artifacts).
+Single-command, reproducible benchmark harness compiling all binaries into temporary directories and `$RAIN_CACHE_DIR` (`0` bytes of repository build artifacts). See [`docs/BENCHMARKS.md`](../docs/BENCHMARKS.md) for full isolated-VM 6-language results and methodology.
 
 ## Run
 
