@@ -66,6 +66,8 @@ TOOL_SPECS: List[Dict[str, Any]] = [
                 "mask": {"type": "string"},
                 "faults": {"type": "string"},
                 "rate": {"type": "integer", "minimum": 0, "maximum": 100},
+                "max_events": {"type": "integer", "minimum": 64, "maximum": 262144},
+                "max_file_bytes": {"type": "integer", "minimum": 1024, "maximum": 16777216},
                 "mode": {"type": "string", "enum": sorted(VALID_MODES)},
                 "jobs": {"type": "integer", "minimum": 1, "maximum": 16},
                 "shrink": {"type": "boolean"},
@@ -202,13 +204,19 @@ def call_sim(args: Dict[str, Any]) -> Dict[str, Any]:
     rate, err = validate_int(args, "rate", 0, 100)
     if err:
         return err_result(err)
+    max_events, err = validate_int(args, "max_events", 64, 262144)
+    if err:
+        return err_result(err)
+    max_file_bytes, err = validate_int(args, "max_file_bytes", 1024, 16777216)
+    if err:
+        return err_result(err)
     jobs, err = validate_int(args, "jobs", 1, 16)
     if err:
         return err_result(err)
     seed, err = validate_str(args, "seed", 64)
     if err:
         return err_result(err)
-    mask, err = validate_str(args, "mask", 64)
+    mask, err = validate_str(args, "mask", 65540)
     if err:
         return err_result(err)
     faults, err = validate_str(args, "faults", 64)
@@ -240,6 +248,10 @@ def call_sim(args: Dict[str, Any]) -> Dict[str, Any]:
         cmd += ["--faults", faults]
     if rate is not None:
         cmd += ["--rate", str(rate)]
+    if max_events is not None:
+        cmd += ["--max-events", str(max_events)]
+    if max_file_bytes is not None:
+        cmd += ["--max-file-bytes", str(max_file_bytes)]
     if mode is not None:
         cmd += ["--mode", mode]
     if jobs is not None:

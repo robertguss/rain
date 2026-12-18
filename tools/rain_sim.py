@@ -75,6 +75,8 @@ def run_sim_once(
     faults: str,
     rate: int,
     mask: Optional[int] = None,
+    max_events: Optional[int] = None,
+    max_file_bytes: Optional[int] = None,
 ) -> Tuple[bool, int, str, str, Dict[str, Any]]:
     env = os.environ.copy()
     env["RAIN_SIM_SEED"] = hex(seed)
@@ -84,6 +86,14 @@ def run_sim_once(
         env["RAIN_SIM_FAULT_MASK"] = hex(mask)
     else:
         env.pop("RAIN_SIM_FAULT_MASK", None)
+    if max_events is not None:
+        env["RAIN_SIM_MAX_EVENTS"] = str(max_events)
+    else:
+        env.pop("RAIN_SIM_MAX_EVENTS", None)
+    if max_file_bytes is not None:
+        env["RAIN_SIM_MAX_FILE_BYTES"] = str(max_file_bytes)
+    else:
+        env.pop("RAIN_SIM_MAX_FILE_BYTES", None)
     try:
         res = subprocess.run(
             [str(bin_path)], text=True, capture_output=True, env=env, timeout=30
@@ -120,11 +130,16 @@ def shrink_fault_mask(
     faults: str,
     rate: int,
     init_mask: int,
+    max_events: Optional[int] = None,
+    max_file_bytes: Optional[int] = None,
 ) -> Tuple[int, Dict[str, Any], int]:
     cur_mask = init_mask
     best_trace: Dict[str, Any] = {}
     steps = 0
-    ok0, _, _, _, tr0 = run_sim_once(bin_path, seed, faults, rate, mask=cur_mask)
+    ok0, _, _, _, tr0 = run_sim_once(
+        bin_path, seed, faults, rate, mask=cur_mask,
+        max_events=max_events, max_file_bytes=max_file_bytes,
+    )
     steps += 1
     if ok0:
         return init_mask, tr0, steps
@@ -137,7 +152,10 @@ def shrink_fault_mask(
             if (cur_mask & (1 << bit)) == 0:
                 continue
             cand = cur_mask & ~(1 << bit)
-            ok, _, _, _, tr = run_sim_once(bin_path, seed, faults, rate, mask=cand)
+            ok, _, _, _, tr = run_sim_once(
+                bin_path, seed, faults, rate, mask=cand,
+                max_events=max_events, max_file_bytes=max_file_bytes,
+            )
             steps += 1
             if not ok:
                 cur_mask = cand
@@ -161,11 +179,17 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
         "as_json": False,
         "file": None,
         "ffi_manifest": None,
+        "max_events": None,
+        "max_file_bytes": None,
     }
+    val_flags = (
+        "--seeds", "--seed", "--mask", "--faults", "--rate", "--jobs",
+        "--mode", "--ffi", "--max-events", "--max-file-bytes",
+    )
     i = 0
     while i < len(args):
         a = args[i]
-        if a in ("--seeds", "--seed", "--mask", "--faults", "--rate", "--jobs", "--mode", "--ffi"):
+        if a in val_flags:
             if i + 1 >= len(args):
                 raise ValueError(f"missing value for {a}")
             val = args[i + 1]
@@ -179,6 +203,10 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
                 cfg["faults"] = val
             elif a == "--rate":
                 cfg["rate"] = int(val)
+            elif a == "--max-events":
+                cfg["max_events"] = int(val, 0)
+            elif a == "--max-file-bytes":
+                cfg["max_file_bytes"] = int(val, 0)
             elif a == "--jobs":
                 if val in ("0", "auto"):
                     cfg["jobs"] = os.cpu_count() or 1
@@ -212,6 +240,10 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
         raise ValueError("--seeds must be >= 1")
     if cfg["rate"] < 0 or cfg["rate"] > 100:
         raise ValueError("--rate must be between 0 and 100")
+    if cfg["max_events"] is not None and not (64 <= cfg["max_events"] <= 262144):
+        raise ValueError("--max-events must be between 64 and 262144")
+    if cfg["max_file_bytes"] is not None and not (1024 <= cfg["max_file_bytes"] <= 16777216):
+        raise ValueError("--max-file-bytes must be between 1024 and 16777216")
     raw_faults = [tok.strip() for tok in cfg["faults"].split(",") if tok.strip()]
     if not raw_faults:
         raise ValueError("--faults cannot be empty")
@@ -244,8 +276,9 @@ def main() -> int:
     if not cfg["file"]:
         print(
             "usage: rain sim [--seeds N] [--seed HEX] [--mask HEX] [--faults LIST] "
-            "[--rate PCT] [--jobs N] [--mode auto|test|run|bin] [--shrink] "
-            "[--sanitize] [--json] [--ffi MANIFEST] FILE",
+            "[--rate PCT] [--max-events N] [--max-file-bytes N] [--jobs N] "
+            "[--mode auto|test|run|bin] [--shrink] [--sanitize] [--json] "
+            "[--ffi MANIFEST] FILE",
             file=sys.stderr,
         )
         return 2
@@ -292,7 +325,8 @@ def main() -> int:
         try:
             futs = [
                 pool.submit(
-                    run_sim_once, bin_path, s, cfg["faults"], cfg["rate"], cfg["mask"]
+                    run_sim_once, bin_path, s, cfg["faults"], cfg["rate"], cfg["mask"],
+                    cfg["max_events"], cfg["max_file_bytes"],
                 )
                 for s in seed_list
             ]
@@ -308,7 +342,8 @@ def main() -> int:
     else:
         for idx, s in enumerate(seed_list):
             ok, rc, out, err, trace = run_sim_once(
-                bin_path, s, cfg["faults"], cfg["rate"], mask=cfg["mask"]
+                bin_path, s, cfg["faults"], cfg["rate"], mask=cfg["mask"],
+                max_events=cfg["max_events"], max_file_bytes=cfg["max_file_bytes"],
             )
             results_by_idx[idx] = (s, ok, rc, out, err, trace)
             if not ok:
@@ -340,8 +375,14 @@ def main() -> int:
                     raw_mask = int(trace.get("mask", "0x0"), 0)
                     if raw_mask != 0:
                         min_mask, min_trace, shrink_steps = shrink_fault_mask(
-                            bin_path, s, cfg["faults"], cfg["rate"], raw_mask
+                            bin_path, s, cfg["faults"], cfg["rate"], raw_mask,
+                            max_events=cfg["max_events"], max_file_bytes=cfg["max_file_bytes"],
                         )
+                        extra_lim = ""
+                        if cfg["max_events"] is not None:
+                            extra_lim += f" --max-events {cfg['max_events']}"
+                        if cfg["max_file_bytes"] is not None:
+                            extra_lim += f" --max-file-bytes {cfg['max_file_bytes']}"
                         shrunk_info = {
                             "seed": hex(s),
                             "original_mask": hex(raw_mask),
@@ -351,8 +392,8 @@ def main() -> int:
                             "fired": min_trace.get("fired", []),
                             "replay_cmd": (
                                 f"rain sim --seed {hex(s)} --mask {hex(min_mask)} "
-                                f"--faults {cfg['faults']} --rate {cfg['rate']} "
-                                f"--mode {cfg['mode']}"
+                                f"--faults {cfg['faults']} --rate {cfg['rate']}"
+                                f"{extra_lim} --mode {cfg['mode']}"
                                 + (f" --ffi {cfg['ffi_manifest']}" if cfg["ffi_manifest"] else "")
                                 + f" {cfg['file']}"
                             ),
@@ -365,6 +406,8 @@ def main() -> int:
         "mode": cfg["mode"],
         "faults": cfg["faults"],
         "rate": cfg["rate"],
+        "max_events": cfg["max_events"] if cfg["max_events"] is not None else 4096,
+        "max_file_bytes": cfg["max_file_bytes"] if cfg["max_file_bytes"] is not None else 65536,
         "seeds_run": passed + failed,
         "passed": passed,
         "failed": failed,

@@ -37,7 +37,8 @@ enum {
 typedef struct { Rain_FiberSlot slots[RAIN_SLOT_COUNT]; } Rain_FiberLocals;
 enum {
     RAIN_SIM_NET = 1u, RAIN_SIM_FILES = 2u, RAIN_SIM_CLOCK = 4u, RAIN_SIM_OOM = 8u,
-    RAIN_SIM_SCHED = 16u, RAIN_SIM_CRASH = 32u, RAIN_SIM_EV_MAX = 4096u,
+    RAIN_SIM_SCHED = 16u, RAIN_SIM_CRASH = 32u, RAIN_SIM_EV_MIN = 64u,
+    RAIN_SIM_EV_MAX = 4096u, RAIN_SIM_EV_HARD_MAX = 262144u,
     RAIN_SIM_TASK_MAX = 4096u, RAIN_SIM_WAIT_MAX = 64u
 };
 enum { RAIN_ISOLATE_MAX = 32u, RAIN_CLEANUP_MAX = 512u };
@@ -299,7 +300,10 @@ extern uint32_t g_rain_sim_rate;
 extern bool g_rain_sim_use_mask;
 #endif
 #ifdef RAIN_SIM_MODE
-extern uint64_t g_rain_sim_mask[64];
+extern uint64_t *g_rain_sim_mask;
+#endif
+#ifdef RAIN_SIM_MODE
+extern uint32_t g_rain_sim_ev_max;
 #endif
 #ifdef RAIN_SIM_MODE
 extern uint32_t g_rain_sim_events;
