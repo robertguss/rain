@@ -44,6 +44,7 @@ RAIN_KEYWORDS = (
     "derive",
     "else",
     "enum",
+    "errdefer",
     "extern",
     "false",
     "fn",
@@ -765,6 +766,11 @@ class RainLspServer:
             if not line_text[lead:].startswith("_ = "):
                 edit = (lead, lead, "_ = ")
                 title = "Discard Result with '_ = '"
+        elif code == "R106" and "match read" in hint:
+            mm = re.search(r"\bmatch\s+(?!read\b)", line_text)
+            if mm:
+                edit = (mm.start(), mm.end(), "match read ")
+                title = "Use 'match read' to inspect without moving"
         elif code == "R503":
             for op, wrap in (("+", "+%"), ("-", "-%"), ("*", "*%")):
                 if wrap not in hint:

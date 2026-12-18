@@ -1819,7 +1819,13 @@ def run_test_targets(
     as_json: bool,
     ffi_manifest: pathlib.Path | None,
     forbid_comments: bool,
+    test_filter: str | None = None,
 ) -> int:
+    run_env = os.environ.copy()
+    if test_filter:
+        run_env["RAIN_TEST_FILTER"] = test_filter
+    else:
+        run_env.pop("RAIN_TEST_FILTER", None)
     if len(targets) == 1:
         src_path = targets[0]
         b = build_rain_target(
@@ -1832,25 +1838,36 @@ def run_test_targets(
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
         )
-        res = subprocess.run([str(b)], text=True, capture_output=True)
-        if as_json:
-            sys.stdout.write(res.stdout)
-        else:
-            try:
-                payload = json.loads(res.stdout)
-                status = "PASS" if payload["ok"] else "FAIL"
-                print(
-                    f"{status} {payload['module']}: "
-                    f"{payload['passed']} passed, {payload['failed']} failed"
-                )
-                for line in format_test_failures(payload, src_path):
-                    print(line)
-            except json.JSONDecodeError:
-                sys.stdout.write(res.stdout)
+        res = subprocess.run([str(b)], text=True, capture_output=True, env=run_env)
         sys.stderr.write(res.stderr)
-        return res.returncode
+        try:
+            payload = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            sys.stdout.write(res.stdout)
+            return res.returncode
+        matched = int(payload.get("passed", 0)) + int(payload.get("failed", 0))
+        no_match = bool(test_filter) and matched == 0
+        if no_match:
+            payload["ok"] = False
+            payload["error"] = f"no tests matched --filter '{test_filter}'"
+        if as_json:
+            print(json.dumps(payload))
+        else:
+            status = "PASS" if payload["ok"] else "FAIL"
+            skipped = int(payload.get("skipped", 0))
+            skip_s = f" ({skipped} filtered)" if skipped > 0 else ""
+            print(
+                f"{status} {payload['module']}: "
+                f"{payload['passed']} passed, {payload['failed']} failed{skip_s}"
+            )
+            if no_match:
+                print(f"FAIL: no tests matched --filter '{test_filter}'")
+            for line in format_test_failures(payload, src_path):
+                print(line)
+        return 0 if (payload.get("ok") and res.returncode == 0 and not no_match) else 1
     total_passed = 0
     total_failed = 0
+    total_skipped = 0
     all_ok = True
     modules_out: List[Dict[str, Any]] = []
     flat_tests: List[Dict[str, Any]] = []
@@ -1865,7 +1882,7 @@ def run_test_targets(
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
         )
-        res = subprocess.run([str(b)], text=True, capture_output=True)
+        res = subprocess.run([str(b)], text=True, capture_output=True, env=run_env)
         sys.stderr.write(res.stderr)
         try:
             payload = json.loads(res.stdout)
@@ -1876,8 +1893,12 @@ def run_test_targets(
             continue
         payload["file"] = str(src_path)
         modules_out.append(payload)
-        total_passed += int(payload.get("passed", 0))
-        total_failed += int(payload.get("failed", 0))
+        mod_passed = int(payload.get("passed", 0))
+        mod_failed = int(payload.get("failed", 0))
+        mod_skipped = int(payload.get("skipped", 0))
+        total_passed += mod_passed
+        total_failed += mod_failed
+        total_skipped += mod_skipped
         if not payload.get("ok") or res.returncode != 0:
             all_ok = False
         for item in payload.get("tests", []):
@@ -1885,30 +1906,37 @@ def run_test_targets(
             entry["module"] = payload.get("module", "")
             entry["file"] = str(src_path)
             flat_tests.append(entry)
-        if not as_json:
+        if not as_json and (not test_filter or mod_passed + mod_failed > 0):
             status = "PASS" if payload["ok"] else "FAIL"
+            skip_s = f" ({mod_skipped} filtered)" if mod_skipped > 0 else ""
             print(
                 f"{status} {payload['module']}: "
-                f"{payload['passed']} passed, {payload['failed']} failed"
+                f"{mod_passed} passed, {mod_failed} failed{skip_s}"
             )
             for line in format_test_failures(payload, src_path):
                 print(line)
+    no_match = bool(test_filter) and (total_passed + total_failed == 0)
+    if no_match:
+        all_ok = False
     if as_json:
-        print(
-            json.dumps(
-                {
-                    "ok": all_ok,
-                    "passed": total_passed,
-                    "failed": total_failed,
-                    "modules": modules_out,
-                    "tests": flat_tests,
-                }
-            )
-        )
+        out_obj: Dict[str, Any] = {
+            "ok": all_ok,
+            "passed": total_passed,
+            "failed": total_failed,
+            "skipped": total_skipped,
+            "modules": modules_out,
+            "tests": flat_tests,
+        }
+        if no_match:
+            out_obj["error"] = f"no tests matched --filter '{test_filter}'"
+        print(json.dumps(out_obj))
     else:
+        if no_match:
+            print(f"FAIL: no tests matched --filter '{test_filter}'")
         total_status = "PASS" if all_ok else "FAIL"
+        skip_s = f" ({total_skipped} filtered)" if total_skipped > 0 else ""
         print(
-            f"{total_status} TOTAL: {total_passed} passed, {total_failed} failed "
+            f"{total_status} TOTAL: {total_passed} passed, {total_failed} failed{skip_s} "
             f"across {len(targets)} modules"
         )
     return 0 if all_ok else 1
@@ -1991,6 +2019,7 @@ def main() -> int:
     out_path = None
     ffi_manifest = None
     emit_certs = None
+    test_filter = None
     files: List[str] = []
     i = 0
     while i < len(rest):
@@ -2005,9 +2034,18 @@ def main() -> int:
         elif rest[i] == "--emit-certs" and i + 1 < len(rest):
             emit_certs = pathlib.Path(rest[i + 1])
             i += 2
+        elif rest[i] == "--filter":
+            if i + 1 >= len(rest) or not rest[i + 1]:
+                print("rain test: --filter requires a non-empty substring", file=sys.stderr)
+                return 2
+            test_filter = rest[i + 1]
+            i += 2
         else:
             files.append(rest[i])
             i += 1
+    if test_filter is not None and cmd != "test":
+        print(f"rain {cmd}: --filter is only supported by 'rain test'", file=sys.stderr)
+        return 2
     if len(files) > 1 and cmd != "test":
         print(
             f"rain {cmd}: expected at most one source file (pass program args after '--')",
@@ -2057,6 +2095,7 @@ def main() -> int:
             as_json=as_json,
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
+            test_filter=test_filter,
         )
     src_path = pathlib.Path(files[0])
     if cmd == "check":

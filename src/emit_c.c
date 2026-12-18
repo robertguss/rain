@@ -2585,7 +2585,9 @@ static void emit_test_runner(Emitter *em, const Program *prog) {
         fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n\n");
     }
     fprintf(o, "int main(void) {\n");
-    fprintf(o, "    uint32_t passed = 0u; uint32_t failed = 0u;\n");
+    fprintf(o, "    const char *filt = getenv(\"RAIN_TEST_FILTER\");\n");
+    fprintf(o, "    uint32_t passed = 0u; uint32_t failed = 0u; uint32_t skipped = 0u;\n");
+    fprintf(o, "    bool first_out = true;\n");
     fprintf(o, "    printf(\"{\\\"module\\\":\\\"%%s\\\",\\\"tests\\\":[\", ");
     emit_json_c_str(o, prog->module_name, (uint32_t)strlen(prog->module_name), false);
     fprintf(o, ");\n");
@@ -2593,24 +2595,30 @@ static void emit_test_runner(Emitter *em, const Program *prog) {
         const TestDef *td = &prog->tests[i];
         const char *nb = td->name_bytes != NULL ? td->name_bytes : td->name;
         uint32_t nl = td->name_bytes != NULL ? td->name_len : (uint32_t)strlen(td->name);
-        fprintf(o, "    {\n        g_rain_test_fail_line = 0LL; g_rain_test_has_eq = false;\n"
-                   "        RainRes_Unit_Int r = rain_test_%u();\n", i);
-        fprintf(o, "        if (r.is_ok) passed += 1u; else failed += 1u;\n");
-        fprintf(o, "        printf(\"%%s{\\\"name\\\":\\\"%%s\\\",\\\"ok\\\":%%s,"
-                   "\\\"code\\\":%%lld\", \"%s\", ", i == 0u ? "" : ",");
+        fprintf(o, "    {\n        const char *tname = ");
         emit_json_c_str(o, nb, nl, td->name_bytes != NULL);
-        fprintf(o, ", r.is_ok ? \"true\" : \"false\", r.is_ok ? 0LL : (long long)r.err);\n");
-        fprintf(o, "        if (!r.is_ok && g_rain_test_fail_line > 0LL) {\n");
-        fprintf(o, "            printf(\",\\\"line\\\":%%lld\", "
+        fprintf(o, ";\n        if (filt && filt[0] && strstr(tname, filt) == NULL) {\n");
+        fprintf(o, "            skipped += 1u;\n        } else {\n");
+        fprintf(o, "            g_rain_test_fail_line = 0LL; g_rain_test_has_eq = false;\n"
+                   "            RainRes_Unit_Int r = rain_test_%u();\n", i);
+        fprintf(o, "            if (r.is_ok) passed += 1u; else failed += 1u;\n");
+        fprintf(o, "            printf(\"%%s{\\\"name\\\":\\\"%%s\\\",\\\"ok\\\":%%s,"
+                   "\\\"code\\\":%%lld\", first_out ? \"\" : \",\", tname, "
+                   "r.is_ok ? \"true\" : \"false\", r.is_ok ? 0LL : (long long)r.err);\n");
+        fprintf(o, "            first_out = false;\n");
+        fprintf(o, "            if (!r.is_ok && g_rain_test_fail_line > 0LL) {\n");
+        fprintf(o, "                printf(\",\\\"line\\\":%%lld\", "
                    "(long long)g_rain_test_fail_line);\n");
-        fprintf(o, "            if (g_rain_test_has_eq)\n");
-        fprintf(o, "                printf(\",\\\"expected\\\":%%lld,\\\"actual\\\":%%lld\",\n");
-        fprintf(o, "                       (long long)g_rain_test_exp, "
-                   "(long long)g_rain_test_got);\n        }\n");
-        fprintf(o, "        printf(\"}\");\n    }\n");
+        fprintf(o, "                if (g_rain_test_has_eq)\n"
+                   "                    printf(\",\\\"expected\\\":%%lld,"
+                   "\\\"actual\\\":%%lld\",\n");
+        fprintf(o, "                           (long long)g_rain_test_exp, "
+                   "(long long)g_rain_test_got);\n            }\n");
+        fprintf(o, "            printf(\"}\");\n        }\n    }\n");
     }
-    fprintf(o, "    printf(\"],\\\"ok\\\":%%s,\\\"passed\\\":%%u,\\\"failed\\\":%%u}\\n\","
-               " failed == 0u ? \"true\" : \"false\", passed, failed);\n");
+    fprintf(o, "    printf(\"],\\\"ok\\\":%%s,\\\"passed\\\":%%u,\\\"failed\\\":%%u,"
+               "\\\"skipped\\\":%%u}\\n\", failed == 0u ? \"true\" : \"false\", "
+               "passed, failed, skipped);\n");
     fprintf(o, "    return failed == 0u ? 0 : 1;\n}\n");
 }
 

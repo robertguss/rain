@@ -30,6 +30,7 @@ TOOL_SPECS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
+                "filter": {"type": "string"},
                 "sanitize": {"type": "boolean"},
                 "forbid_comments": {"type": "boolean"},
             },
@@ -44,6 +45,7 @@ TOOL_SPECS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
+                "filter": {"type": "string"},
                 "sanitize": {"type": "boolean"},
                 "forbid_comments": {"type": "boolean"},
             },
@@ -281,12 +283,19 @@ def call_tool(name: str, args: Any) -> Dict[str, Any]:
         forbid, err = validate_bool(args, "forbid_comments")
         if err:
             return err_result(err)
+        test_filter = None
+        if name == "rain_test":
+            test_filter, err = validate_str(args, "filter", 128)
+            if err:
+                return err_result(err)
         sub = "check" if name == "rain_check" else "test"
         cmd = [sys.executable, "-B", str(RAIN_CLI), sub, "--json"]
         if sanitize:
             cmd.append("--sanitize")
         if forbid:
             cmd.append("--forbid-comments")
+        if test_filter is not None:
+            cmd += ["--filter", test_filter]
         cmd.append(str(path))
         return run_subproc(cmd)
 

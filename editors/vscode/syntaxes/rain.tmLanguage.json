@@ -64,7 +64,7 @@
       "patterns": [
         {
           "name": "keyword.control.rain",
-          "match": "\\b(?:if|else|while|for|in|break|continue|match|return|try|with|close|defer|when|cown|retry|yield|isolate|handle|scope|spawn)\\b"
+          "match": "\\b(?:if|else|while|for|in|break|continue|match|return|try|with|close|defer|errdefer|when|cown|retry|yield|isolate|handle|scope|spawn)\\b"
         },
         {
           "name": "keyword.declaration.rain",
