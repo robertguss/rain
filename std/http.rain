@@ -73,12 +73,13 @@ fn ascii_lower(b: Int) -> Int {
 
 fn slice_eq_ci[r, s](a: Slice(r), b: Slice(s)) -> Bool {
     let n = slice_len(a)
-    if n != slice_len(b) {
+    let bn = slice_len(b)
+    if n != bn {
         return false
     }
     var i = 0
-    while i < n {
-        if ascii_lower(sbyte(a, i)) != ascii_lower(sbyte(b, i)) {
+    while i < n and i < bn {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
             return false
         }
         i = i +% 1
@@ -86,15 +87,53 @@ fn slice_eq_ci[r, s](a: Slice(r), b: Slice(s)) -> Bool {
     return true
 }
 
+fn slice_eq_ci_at[r, s](a: Slice(r), off: Int, b: Slice(s), m: Int) -> Bool {
+    let alen = slice_len(a)
+    let blen = slice_len(b)
+    if off < 0 or m < 0 or m > blen or off > alen -% m {
+        return false
+    }
+    var i = 0
+    while i < m {
+        let idx = off +% i
+        if idx >= 0 and idx < alen and i < blen {
+            if ascii_lower(a[idx]) != ascii_lower(b[i]) {
+                return false
+            }
+        }
+        i = i +% 1
+    }
+    return true
+}
+
+fn eq_ci_lower_at[r, s](a: Slice(r), off: Int, low: Slice(s), m: Int) -> Bool {
+    let alen = slice_len(a)
+    let blen = slice_len(low)
+    if off < 0 or m < 0 or m > blen or off > alen -% m {
+        return false
+    }
+    var i = 0
+    while i < m {
+        let idx = off +% i
+        if idx >= 0 and idx < alen and i < blen {
+            if ascii_lower(a[idx]) != low[i] {
+                return false
+            }
+        }
+        i = i +% 1
+    }
+    return true
+}
+
+const TCHAR_LO: Int = 288068722172624896
+const TCHAR_HI: Int = 6341068274398134270
+
 fn is_tchar(b: Int) -> Bool {
-    if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) {
-        return true
+    if b >= 64 and b < 128 {
+        return ((TCHAR_HI >> (b -% 64)) & 1) != 0
     }
-    if b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 {
-        return true
-    }
-    if b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126 {
-        return true
+    if b >= 0 and b < 64 {
+        return ((TCHAR_LO >> b) & 1) != 0
     }
     return false
 }
@@ -102,31 +141,45 @@ fn is_tchar(b: Int) -> Bool {
 fn trim_ows[r](s: Slice(r)) -> Slice(r) {
     let n = slice_len(s)
     var lo = 0
-    while lo < n and (sbyte(s, lo) == 32 or sbyte(s, lo) == 9) {
+    while lo < n {
+        let b = s[lo]
+        if b != 32 and b != 9 {
+            break
+        }
         lo = lo +% 1
     }
     var hi = n
-    while hi > lo and (sbyte(s, hi -% 1) == 32 or sbyte(s, hi -% 1) == 9) {
+    while hi > lo {
+        let idx = hi -% 1
+        if idx >= 0 and idx < n {
+            let b = s[idx]
+            if b != 32 and b != 9 {
+                break
+            }
+        }
         hi = hi -% 1
     }
     return ssub(s, lo, hi)
 }
 
-fn find_header_end[r](raw: Slice(r)) -> Result(Int, HttpError) {
-    return find_header_from(raw, 0)
-}
-
 fn find_header_from[r](raw: Slice(r), start: Int) -> Result(Int, HttpError) {
     let n = slice_len(raw)
     var i = start
-    if i > 0 and sbyte(raw, i) == 10 and sbyte(raw, i -% 1) == 13 {
+    if i < 0 {
+        i = 0
+    }
+    if i > 0 and i < n and raw[i] == 10 and sbyte(raw, i -% 1) == 13 {
         i = i +% 1
     }
-    while i < n {
+    while i >= 0 and i < n {
         if i >= MAX_HTTP_HEADERS {
             return err(HttpError.PayloadTooLarge)
         }
-        let ch = sbyte(raw, i)
+        let ch = raw[i]
+        if ch >= 32 and ch != 127 {
+            i = i +% 1
+            continue
+        }
         if ch == 13 {
             if i +% 1 >= n {
                 return err(HttpError.Incomplete)
@@ -146,13 +199,11 @@ fn find_header_from[r](raw: Slice(r), start: Int) -> Result(Int, HttpError) {
             i = i +% 2
             continue
         }
-        if ch == 10 {
-            return err(HttpError.Malformed)
+        if ch == 9 {
+            i = i +% 1
+            continue
         }
-        if (ch < 32 and ch != 9) or ch == 127 {
-            return err(HttpError.Malformed)
-        }
-        i = i +% 1
+        return err(HttpError.Malformed)
     }
     return err(HttpError.Incomplete)
 }
@@ -165,7 +216,7 @@ fn parse_uint_strict[r](s: Slice(r)) -> Result(Int, HttpError) {
     var acc: Int = 0
     var i = 0
     while i < n {
-        let d = sbyte(s, i)
+        let d = s[i]
         if d < 48 or d > 57 {
             return err(HttpError.Malformed)
         }
@@ -243,8 +294,9 @@ fn skip_ows[r](s: Slice(r), start: Int) -> Int {
 }
 
 fn token_end[r](s: Slice(r), start: Int) -> Int {
+    let n = slice_len(s)
     var i = start
-    while i < slice_len(s) and is_tchar(sbyte(s, i)) {
+    while i >= 0 and i < n and is_tchar(s[i]) {
         i = i +% 1
     }
     return i
@@ -368,34 +420,61 @@ pub fn decode_chunked[r](src: Slice(r), out: inout ByteBuf) -> Result(Int, HttpE
 
 pub fn header_get[r, s](headers_block: Slice(r), name: Slice(s)) -> Result(Slice(r), HttpError) {
     let n = slice_len(headers_block)
+    let nlen = slice_len(name)
+    if nlen == 0 {
+        return err(HttpError.HeaderNotFound)
+    }
     var pos = 0
     while pos < n {
-        var le = pos
-        while le +% 1 < n {
-            if sbyte(headers_block, le) == 13 and sbyte(headers_block, le +% 1) == 10 {
+        let col = pos +% nlen
+        if col >= 0 and col < n and headers_block[col] == 58 {
+            if slice_eq_ci_at(headers_block, pos, name, nlen) {
+                var le = n
+                match slice_find_byte(headers_block, col +% 1, 13) {
+                    ok(cr) => {
+                        le = cr
+                    }
+                    err(_) => {}
+                }
+                var lo = col +% 1
+                while lo >= 0 and lo < le and lo < n {
+                    let b = headers_block[lo]
+                    if b != 32 and b != 9 {
+                        break
+                    }
+                    lo = lo +% 1
+                }
+                var hi = le
+                while hi > lo {
+                    let idx = hi -% 1
+                    if idx >= 0 and idx < n {
+                        let b = headers_block[idx]
+                        if b != 32 and b != 9 {
+                            break
+                        }
+                    }
+                    hi = hi -% 1
+                }
+                return ok(ssub(headers_block, lo, hi))
+            }
+        }
+        match slice_find_byte(headers_block, pos, 13) {
+            ok(cr) => {
+                if cr == pos {
+                    break
+                }
+                pos = cr +% 2
+            }
+            err(_) => {
                 break
             }
-            le = le +% 1
         }
-        if le == pos {
-            break
-        }
-        var col = pos
-        while col < le and sbyte(headers_block, col) != 58 {
-            col = col +% 1
-        }
-        if col > pos and col < le {
-            let k = ssub(headers_block, pos, col)
-            if slice_eq_ci(k, name) {
-                return ok(trim_ows(ssub(headers_block, col +% 1, le)))
-            }
-        }
-        pos = le +% 2
     }
     return err(HttpError.HeaderNotFound)
 }
 
-value struct HeaderMeta {
+value struct HeaderPass {
+    hdr_end: Int,
     has_cl: Bool,
     cl: Int,
     has_te: Bool,
@@ -404,145 +483,251 @@ value struct HeaderMeta {
     conn_keep: Bool
 }
 
-fn validate_headers[r](hb: Slice(r), request_fields: Bool) -> Result(HeaderMeta, HttpError) {
-    let n = slice_len(hb)
+fn parse_headers_pass[r](raw: Slice(r), start: Int, request_fields: Bool) -> Result(HeaderPass, HttpError) {
+    let n = slice_len(raw)
     var has_cl = false
     var cl: Int = 0
     var has_te = false
     var has_host = false
     var conn_close = false
     var conn_keep = false
-    var pos = 0
-    while pos < n {
-        var le = pos
-        while le +% 1 < n {
-            if sbyte(hb, le) == 13 and sbyte(hb, le +% 1) == 10 {
-                break
+    var pos = start
+    while pos >= 0 and pos < n {
+        if pos >= MAX_HTTP_HEADERS {
+            return err(HttpError.PayloadTooLarge)
+        }
+        let first = raw[pos]
+        if first == 13 {
+            if pos +% 1 >= n {
+                return err(HttpError.Incomplete)
             }
-            le = le +% 1
+            if pos +% 2 > MAX_HTTP_HEADERS {
+                return err(HttpError.PayloadTooLarge)
+            }
+            if sbyte(raw, pos +% 1) != 10 {
+                return err(HttpError.Malformed)
+            }
+            return ok(HeaderPass { hdr_end: pos +% 2, has_cl: has_cl, cl: cl, has_te: has_te, has_host: has_host, conn_close: conn_close, conn_keep: conn_keep })
         }
-        if le == pos {
-            break
+        if first == 10 {
+            return err(HttpError.Malformed)
         }
-        let first = sbyte(hb, pos)
         if first == 32 or first == 9 {
             return err(HttpError.Smuggling)
         }
         var col = pos
-        while col < le and sbyte(hb, col) != 58 {
-            if not is_tchar(sbyte(hb, col)) {
+        while col >= 0 and col < n and col < MAX_HTTP_HEADERS {
+            let b = raw[col]
+            if b == 58 {
+                break
+            }
+            if not is_tchar(b) {
                 return err(HttpError.Malformed)
             }
             col = col +% 1
         }
-        if col == pos or col >= le {
+        if col >= MAX_HTTP_HEADERS {
+            return err(HttpError.PayloadTooLarge)
+        }
+        if col >= n {
+            return err(HttpError.Incomplete)
+        }
+        if col == pos {
             return err(HttpError.Malformed)
         }
-        let k = ssub(hb, pos, col)
-        let v = trim_ows(ssub(hb, col +% 1, le))
-        if slice_eq_ci(k, str_slice("content-length")) {
-            if has_cl or has_te {
-                return err(HttpError.Smuggling)
+        var le = col +% 1
+        while le >= 0 and le < n and le < MAX_HTTP_HEADERS {
+            let ch = raw[le]
+            if ch >= 32 and ch != 127 {
+                le = le +% 1
+                continue
             }
-            cl = try parse_uint_strict(v)
-            has_cl = true
-        } else if slice_eq_ci(k, str_slice("transfer-encoding")) {
-            if has_te or has_cl {
-                return err(HttpError.Smuggling)
+            if ch == 13 {
+                break
             }
-            if not slice_eq_ci(v, str_slice("chunked")) {
-                return err(HttpError.Smuggling)
+            if ch == 9 {
+                le = le +% 1
+                continue
             }
-            has_te = true
-        } else if request_fields and slice_eq_ci(k, str_slice("host")) {
-            if has_host or slice_len(v) == 0 {
-                return err(HttpError.Malformed)
-            }
-            has_host = true
-        } else if slice_eq_ci(k, str_slice("connection")) {
-            var i = 0
-            while i < slice_len(v) {
-                let start = i
-                while i < slice_len(v) and sbyte(v, i) != 44 {
-                    i = i +% 1
-                }
-                let opt = trim_ows(ssub(v, start, i))
-                if token_end(opt, 0) != slice_len(opt) {
+            return err(HttpError.Malformed)
+        }
+        if le >= MAX_HTTP_HEADERS {
+            return err(HttpError.PayloadTooLarge)
+        }
+        if le >= n or le +% 1 >= n {
+            return err(HttpError.Incomplete)
+        }
+        if sbyte(raw, le +% 1) != 10 {
+            return err(HttpError.Malformed)
+        }
+        let klen = col -% pos
+        let f_low = ascii_lower(first)
+        if klen == 4 and request_fields and f_low == 104 {
+            if eq_ci_lower_at(raw, pos, str_slice("host"), 4) {
+                let v = trim_ows(ssub(raw, col +% 1, le))
+                if has_host or slice_len(v) == 0 {
                     return err(HttpError.Malformed)
                 }
-                if slice_eq_ci(opt, str_slice("close")) {
-                    conn_close = true
-                } else if slice_eq_ci(opt, str_slice("keep-alive")) {
-                    conn_keep = true
+                has_host = true
+            }
+        } else if klen == 10 and f_low == 99 {
+            if eq_ci_lower_at(raw, pos, str_slice("connection"), 10) {
+                let v = trim_ows(ssub(raw, col +% 1, le))
+                var i = 0
+                let vn = slice_len(v)
+                while i < vn {
+                    let s0 = i
+                    while i < vn and v[i] != 44 {
+                        i = i +% 1
+                    }
+                    let opt = trim_ows(ssub(v, s0, i))
+                    let on = slice_len(opt)
+                    if on == 10 and eq_ci_lower_at(opt, 0, str_slice("keep-alive"), 10) {
+                        conn_keep = true
+                    } else if on == 5 and eq_ci_lower_at(opt, 0, str_slice("close"), 5) {
+                        conn_close = true
+                    } else if token_end(opt, 0) != on {
+                        return err(HttpError.Malformed)
+                    }
+                    i = i +% 1
                 }
-                i = i +% 1
+            }
+        } else if klen == 14 and f_low == 99 {
+            if eq_ci_lower_at(raw, pos, str_slice("content-length"), 14) {
+                if has_cl or has_te {
+                    return err(HttpError.Smuggling)
+                }
+                let v = trim_ows(ssub(raw, col +% 1, le))
+                cl = try parse_uint_strict(v)
+                has_cl = true
+            }
+        } else if klen == 17 and f_low == 116 {
+            if eq_ci_lower_at(raw, pos, str_slice("transfer-encoding"), 17) {
+                if has_te or has_cl {
+                    return err(HttpError.Smuggling)
+                }
+                let v = trim_ows(ssub(raw, col +% 1, le))
+                if slice_len(v) != 7 or not eq_ci_lower_at(v, 0, str_slice("chunked"), 7) {
+                    return err(HttpError.Smuggling)
+                }
+                has_te = true
             }
         }
         pos = le +% 2
     }
-    return ok(HeaderMeta { has_cl: has_cl, cl: cl, has_te: has_te, has_host: has_host, conn_close: conn_close, conn_keep: conn_keep })
+    return err(HttpError.Incomplete)
+}
+
+fn check_partial_tail[r](raw: Slice(r), start: Int) -> HttpError {
+    let n = slice_len(raw)
+    var i = start
+    while i >= 0 and i < n {
+        if i >= MAX_HTTP_HEADERS {
+            return HttpError.PayloadTooLarge
+        }
+        let ch = raw[i]
+        if ch == 13 {
+            if i +% 1 >= n {
+                return HttpError.Incomplete
+            }
+            if sbyte(raw, i +% 1) != 10 {
+                return HttpError.Malformed
+            }
+            i = i +% 2
+            continue
+        }
+        if ch == 10 or (ch < 32 and ch != 9) or ch == 127 {
+            return HttpError.Malformed
+        }
+        i = i +% 1
+    }
+    return HttpError.Incomplete
 }
 
 fn request_head[r](raw: Slice(r)) -> Result(HttpReqView(r), HttpError) {
-    let hdr_end = try find_header_end(raw)
-    var line_end = 0
-    while line_end +% 1 < hdr_end {
-        if sbyte(raw, line_end) == 13 and sbyte(raw, line_end +% 1) == 10 {
-            break
-        }
-        line_end = line_end +% 1
-    }
-    if line_end == 0 {
-        return err(HttpError.Malformed)
+    let n = slice_len(raw)
+    if n == 0 {
+        return err(HttpError.Incomplete)
     }
     var sp1 = 0
-    while sp1 < line_end and sbyte(raw, sp1) != 32 {
-        if not is_tchar(sbyte(raw, sp1)) {
+    while sp1 < n and sp1 < MAX_HTTP_HEADERS {
+        let b = raw[sp1]
+        if b == 32 {
+            break
+        }
+        if not is_tchar(b) {
             return err(HttpError.Malformed)
         }
         sp1 = sp1 +% 1
     }
-    if sp1 == 0 or sp1 >= line_end {
+    if sp1 >= MAX_HTTP_HEADERS {
+        return err(HttpError.PayloadTooLarge)
+    }
+    if sp1 >= n {
+        return err(HttpError.Incomplete)
+    }
+    if sp1 == 0 {
         return err(HttpError.Malformed)
     }
     let t_start = sp1 +% 1
     var sp2 = t_start
-    while sp2 < line_end and sbyte(raw, sp2) != 32 {
-        if not target_byte(sbyte(raw, sp2)) {
+    while sp2 < n and sp2 < MAX_HTTP_HEADERS {
+        let b = raw[sp2]
+        if b == 32 {
+            break
+        }
+        if b <= 32 or b >= 127 {
             return err(HttpError.Malformed)
         }
         sp2 = sp2 +% 1
     }
-    if sp2 == t_start or sp2 >= line_end {
+    if sp2 >= MAX_HTTP_HEADERS {
+        return err(HttpError.PayloadTooLarge)
+    }
+    if sp2 >= n {
+        return err(HttpError.Incomplete)
+    }
+    if sp2 == t_start {
         return err(HttpError.Malformed)
     }
     let v_start = sp2 +% 1
-    if line_end -% v_start != 8 {
+    if v_start +% 10 > MAX_HTTP_HEADERS {
+        return err(HttpError.PayloadTooLarge)
+    }
+    if v_start +% 10 > n {
+        return err(check_partial_tail(raw, v_start))
+    }
+    if sbyte(raw, v_start) != 72 or sbyte(raw, v_start +% 1) != 84 or sbyte(raw, v_start +% 2) != 84 or sbyte(raw, v_start +% 3) != 80 or sbyte(raw, v_start +% 4) != 47 or sbyte(raw, v_start +% 5) != 49 or sbyte(raw, v_start +% 6) != 46 {
         return err(HttpError.Malformed)
     }
-    let ver = ssub(raw, v_start, line_end)
+    let v7 = sbyte(raw, v_start +% 7)
     var minor = -1
-    if slice_eq(ver, str_slice("HTTP/1.1")) {
+    if v7 == 49 {
         minor = 1
-    } else if slice_eq(ver, str_slice("HTTP/1.0")) {
+    } else if v7 == 48 {
         minor = 0
     } else {
         return err(HttpError.Malformed)
     }
-    let hb = ssub(raw, line_end +% 2, hdr_end -% 2)
-    let meta = try validate_headers(hb, true)
-    if minor == 1 and not meta.has_host {
+    if sbyte(raw, v_start +% 8) != 13 or sbyte(raw, v_start +% 9) != 10 {
         return err(HttpError.Malformed)
     }
-    if minor == 0 and meta.has_te {
+    let hb_start = v_start +% 10
+    let pass = try parse_headers_pass(raw, hb_start, true)
+    let hdr_end = pass.hdr_end
+    if minor == 1 and not pass.has_host {
+        return err(HttpError.Malformed)
+    }
+    if minor == 0 and pass.has_te {
         return err(HttpError.Smuggling)
     }
-    if meta.cl > MAX_HTTP_WIRE -% hdr_end {
+    if pass.cl > MAX_HTTP_WIRE -% hdr_end {
         return err(HttpError.PayloadTooLarge)
     }
-    let total = hdr_end +% meta.cl
-    let ka = not meta.conn_close and (minor == 1 or meta.conn_keep)
-    return ok(HttpReqView { method: ssub(raw, 0, sp1), target: ssub(raw, t_start, sp2), version_minor: minor, headers_block: hb, body_offset: hdr_end, content_length: meta.cl, is_chunked: meta.has_te, keep_alive: ka, total_len: total })
+    let hb = ssub(raw, hb_start, hdr_end -% 2)
+    let total = hdr_end +% pass.cl
+    let ka = not pass.conn_close and (minor == 1 or pass.conn_keep)
+    return ok(HttpReqView { method: ssub(raw, 0, sp1), target: ssub(raw, t_start, sp2), version_minor: minor, headers_block: hb, body_offset: hdr_end, content_length: pass.cl, is_chunked: pass.has_te, keep_alive: ka, total_len: total })
 }
 
 pub fn parse_request_head[r](raw: Slice(r)) -> Result(HttpReqView(r), HttpError) {
@@ -573,13 +758,34 @@ fn body_allowed(status: Int) -> Bool {
 }
 
 fn response_head[r](raw: Slice(r), head: Bool) -> Result(HttpResView(r), HttpError) {
-    let hdr_end = try find_header_end(raw)
+    let n = slice_len(raw)
+    if n == 0 {
+        return err(HttpError.Incomplete)
+    }
     var line_end = 0
-    while line_end +% 1 < hdr_end {
-        if sbyte(raw, line_end) == 13 and sbyte(raw, line_end +% 1) == 10 {
+    while line_end < n and line_end < MAX_HTTP_HEADERS {
+        let ch = raw[line_end]
+        if ch >= 32 and ch != 127 {
+            line_end = line_end +% 1
+            continue
+        }
+        if ch == 13 {
             break
         }
-        line_end = line_end +% 1
+        if ch == 9 {
+            line_end = line_end +% 1
+            continue
+        }
+        return err(HttpError.Malformed)
+    }
+    if line_end >= MAX_HTTP_HEADERS {
+        return err(HttpError.PayloadTooLarge)
+    }
+    if line_end >= n or line_end +% 1 >= n {
+        return err(HttpError.Incomplete)
+    }
+    if sbyte(raw, line_end +% 1) != 10 {
+        return err(HttpError.Malformed)
     }
     if line_end < 13 or sbyte(raw, 12) != 32 {
         return err(HttpError.Malformed)
@@ -589,25 +795,27 @@ fn response_head[r](raw: Slice(r), head: Bool) -> Result(HttpResView(r), HttpErr
         return err(HttpError.Malformed)
     }
     let status = try parse_uint_strict(ssub(raw, 9, 12))
-    let hb = ssub(raw, line_end +% 2, hdr_end -% 2)
-    let meta = try validate_headers(hb, false)
-    if status < 100 or status > 599 or (sbyte(raw, 7) == 48 and meta.has_te) {
+    let hb_start = line_end +% 2
+    let pass = try parse_headers_pass(raw, hb_start, false)
+    let hdr_end = pass.hdr_end
+    if status < 100 or status > 599 or (sbyte(raw, 7) == 48 and pass.has_te) {
         return err(HttpError.Malformed)
     }
     var total = hdr_end
     var cl = 0
     var chunked = false
     if not head and body_allowed(status) {
-        if meta.cl > MAX_HTTP_WIRE -% hdr_end {
+        if pass.cl > MAX_HTTP_WIRE -% hdr_end {
             return err(HttpError.PayloadTooLarge)
         }
-        cl = meta.cl
-        chunked = meta.has_te
+        cl = pass.cl
+        chunked = pass.has_te
         total = hdr_end +% cl
-        if not meta.has_te and not meta.has_cl {
+        if not pass.has_te and not pass.has_cl {
             total = -1
         }
     }
+    let hb = ssub(raw, hb_start, hdr_end -% 2)
     return ok(HttpResView { status: status, headers_block: hb, body_offset: hdr_end, content_length: cl, is_chunked: chunked, total_len: total })
 }
 
@@ -1377,4 +1585,28 @@ test "http_rfc9112_smuggling_and_chunked" {
     expect(Eq.eq(read unwrap_err_or(parse_request(smuggle_ctl), HttpError.Oom), read HttpError.Malformed))
     let missing_host = str_slice("GET / HTTP/1.1\r\n\r\n")
     expect(Eq.eq(read unwrap_err_or(parse_request(missing_host), HttpError.Oom), read HttpError.Malformed))
+    expect(Eq.eq(read unwrap_err_or(parse_request(str_slice("GET")), HttpError.Oom), read HttpError.Incomplete))
+    expect(Eq.eq(read unwrap_err_or(parse_request(str_slice("GET / HTTP/1")), HttpError.Oom), read HttpError.Incomplete))
+    expect(Eq.eq(read unwrap_err_or(parse_request(str_slice("GET / HTTP/1.1\r\nHost: h\r\n")), HttpError.Oom), read HttpError.Incomplete))
+    expect(Eq.eq(read unwrap_err_or(parse_request(str_slice("GET / HTTP/1.1\rX")), HttpError.Oom), read HttpError.Malformed))
+    expect(Eq.eq(read unwrap_err_or(parse_request(str_slice("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")), HttpError.Oom), read HttpError.Malformed))
+    expect(Eq.eq(read unwrap_err_or(parse_request(str_slice("GET / HTTP/1.1\r\nHost: \r\n\r\n")), HttpError.Oom), read HttpError.Malformed))
+    expect(Eq.eq(read unwrap_err_or(parse_request(str_slice("GET / HTTP/1.1\r\nHost: h\r\nBad Name: 1\r\n\r\n")), HttpError.Oom), read HttpError.Malformed))
+    expect(Eq.eq(read unwrap_err_or(parse_request(str_slice("GET / HTTP/1.1\r\nHost: h\r\nConnection: bad opt\r\n\r\n")), HttpError.Oom), read HttpError.Malformed))
+    let pfx_req = str_slice("GET / HTTP/1.1\r\nHost-Extra: wrong\r\nHo: short\r\nHost: right\r\n\r\n")
+    match parse_request(pfx_req) {
+        ok(r) => {
+            match header_get(r.headers_block, str_slice("host")) {
+                ok(hv) => {
+                    expect(slice_eq(hv, str_slice("right")))
+                }
+                err(_) => {
+                    expect(false)
+                }
+            }
+        }
+        err(_) => {
+            expect(false)
+        }
+    }
 }

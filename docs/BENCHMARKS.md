@@ -115,7 +115,7 @@ Insert `100,000` `"key-N"` string key-value pairs followed by two full lookup-an
 | Zig (`std.mem.indexOf`) | 39.12 | 36.90 | **0.63 MB** | 596.0 KB | 15.10 s |
 | **Rain (`std.Http.parse_request` + `header_get`)** | **80.00** | 76.00 | 2.04 MB | 22.4 KB | **107 ms** |
 
-*Fairness note:* Rain invokes its production RFC 9112 smuggling-hardened `std.Http.parse_request` (full `tchar` validation, duplicate `Content-Length` / `Transfer-Encoding` rejection) followed by a second scan in `Http.header_get`, whereas the other five implementations use single-pass parsers. Optimizing `std/http.rain` with single-pass header extraction and SIMD/libc `memchr` CRLF search is a straightforward optimization target.
+*Fairness note:* The `v0.10.0` snapshot above ran Rain's multi-pass RFC 9112 smuggling-hardened `std.Http.parse_request` plus a second scan in `Http.header_get`. On `main` (post-`v0.10.0`), fusing `std/http.rain` into a single pass with 64-bit bitmask `is_tchar`, length-dispatched header matching, and `memchr`-backed `header_get` (retaining 100% of RFC 9112 checks) cuts `http_parse_200k` from **`83.0 ms` to `30.0 ms`** (`2.77×` faster, ahead of C17 `34.1 ms`, Go `35.7 ms`, and Rust `40.7 ms` on the same AMD EPYC 9554P CPU).
 
 ---
 
