@@ -6338,6 +6338,7 @@ def main() -> int:
             ("v09_runtime_archive", check_v09_phase0_runtime_archive),
             ("test_docs_site.py", lambda c: run_subprocess_suite("test_docs_site.py", [], c)),
             ("test_audit.py", lambda c: run_subprocess_suite("test_audit.py", [], c)),
+            ("test_proof_diag.py", lambda c: run_subprocess_suite("test_proof_diag.py", [], c)),
             ("lru_cache_eviction", lambda _c: check_lru_cache_eviction()),
             ("zero_comments", lambda _c: audit_zero_comments()),
             ("tiger_style", lambda _c: audit_tiger_style()),

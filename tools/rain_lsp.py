@@ -588,14 +588,21 @@ class RainLspServer:
         foreign = bool(info.get("file") and path is not None and pathlib.Path(info["file"]) != path)
         for d in info.get("diagnostics", []):
             msg = d["message"]
+            proof = d.get("proof")
+            if isinstance(proof, dict) and proof.get("missing"):
+                miss = ", ".join(str(x) for x in proof["missing"])
+                msg += f" [missing: {miss}]"
             if d.get("fix_hint"):
                 msg += f" (hint: {d['fix_hint']})"
             if foreign:
                 msg = f"{info['file']}:{d['line']}:{d['col']}: {msg}"
             rng = source_range(lines, 1 if foreign else d["line"],
                                1 if foreign else d["col"], None)
-            diags.append({"range": rng, "severity": 1, "code": d["code"],
-                          "source": "rainc", "message": msg})
+            item = {"range": rng, "severity": 1, "code": d["code"],
+                    "source": "rainc", "message": msg}
+            if isinstance(proof, dict):
+                item["data"] = {"proof": proof}
+            diags.append(item)
         return {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
                 "params": {"uri": uri, "diagnostics": diags}}
 
