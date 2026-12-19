@@ -31,7 +31,8 @@ static void emit_rain_type(FILE *o, const TypeRef *ty) {
 }
 
 static void emit_iface_effects(FILE *o, const FnDef *fn) {
-    if (fn->effects == 0u && !fn->uses_cown_sync && !fn->uses_scope) {
+    bool sync_out = fn->uses_cown_sync || fn->param_sync_mask != 0u;
+    if (fn->effects == 0u && !sync_out && !fn->uses_scope) {
         return;
     }
     fprintf(o, " with ");
@@ -42,7 +43,7 @@ static void emit_iface_effects(FILE *o, const FnDef *fn) {
             first = false;
         }
     }
-    if (fn->uses_cown_sync) {
+    if (sync_out) {
         fprintf(o, "%sCownSync", first ? "" : ", ");
         first = false;
     }

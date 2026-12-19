@@ -1771,6 +1771,29 @@ static void diag_arg_count(Checker *ck, const Expr *e, const FnDef *fn) {
     diag_add(ck->dl, "R309", e->line, e->col, msg, hint);
 }
 
+static void check_call_param_sync(Checker *ck, const Expr *e, const FnDef *fn) {
+    if (ck->when_depth == 0u || fn->param_sync_mask == 0u) { return; }
+    for (uint32_t i = 0u; i < e->u.call.arg_count && i < 64u; i++) {
+        if ((fn->param_sync_mask & (UINT64_C(1) << i)) == 0u) { continue; }
+        const Expr *arg = e->u.call.args[i].expr;
+        if (arg->kind == EX_CLOSURE) { continue; }
+        bool bad = true;
+        if (arg->kind == EX_FN_REF) {
+            const FnDef *ref = find_fn_def(ck->prog, arg->u.fn_ref.mod_name,
+                                           arg->u.fn_ref.fn_name);
+            bad = (ref == NULL || ref->uses_cown_sync || ref->param_sync_mask != 0u);
+        }
+        if (bad) {
+            char msg[180];
+            snprintf(msg, sizeof(msg),
+                     "cannot pass opaque or blocking callback to '%s' inside when", fn->name);
+            diag_add(ck->dl, "R606", e->line, e->col, msg,
+                     "pass a non-blocking function/closure or move the call outside when");
+            return;
+        }
+    }
+}
+
 TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRef *ret_ty,
                          uint32_t effs, const VarBind *callee) {
     if (ck->when_depth > 0u && fn->uses_cown_sync) {
@@ -1809,6 +1832,7 @@ TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRe
     ck->pending_linear_temps = saved_pend;
     check_call_args_cross_conflict(ck, env, e, fn);
     check_call_closure_loans(ck, env, e, fn, callee);
+    check_call_param_sync(ck, e, fn);
     return type_subst_region(ck->arena, fn->ret_type, &rmap, 0u);
 }
 
@@ -3050,18 +3074,31 @@ typedef struct {
 } CgEdge;
 
 typedef struct {
+    uint32_t caller;
+    uint32_t callee;
+    const Expr *call_expr;
+} CgCallSite;
+
+typedef struct {
     RainArena *arena;
     const Program *prog;
     uint32_t *impl_base;
     uint32_t total;
     uint8_t *flags;
+    uint64_t *param_sync;
     uint32_t *head;
     CgEdge *edges;
     uint32_t edge_count;
     uint32_t edge_cap;
+    CgCallSite *sites;
+    uint32_t site_count;
+    uint32_t site_cap;
     const char **locals;
     uint32_t local_count;
     uint32_t local_cap;
+    const ParamDef *cur_params;
+    uint32_t cur_param_count;
+    const char *cur_origin;
     uint32_t cur_node;
 } CgBuild;
 
@@ -3108,12 +3145,51 @@ static bool cg_is_local(const CgBuild *b, const char *name) {
     return name_in_list(b->locals, b->local_count, name);
 }
 
+static uint32_t cg_param_index(const CgBuild *b, const char *name) {
+    if (cg_is_local(b, name)) { return UINT32_MAX; }
+    for (uint32_t i = 0u; i < b->cur_param_count && i < 64u; i++) {
+        if (strcmp(b->cur_params[i].name, name) == 0 &&
+            (b->cur_params[i].type_ref == NULL || type_is_fn(b->cur_params[i].type_ref))) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+static bool cg_fn_has_fn_param(const FnDef *fn) {
+    for (uint32_t i = 0u; i < fn->param_count && i < 64u; i++) {
+        if (fn->params[i].type_ref == NULL || type_is_fn(fn->params[i].type_ref)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void cg_record_callsite(CgBuild *b, uint32_t callee_id, const Expr *e) {
+    if (b->site_count >= b->site_cap) {
+        CgCallSite *next = (CgCallSite *)arena_grow_array(
+            b->arena, b->sites, b->site_count, &b->site_cap,
+            sizeof(CgCallSite), RAIN_TOKEN_HARD_MAX);
+        if (next == NULL) {
+            b->flags[b->cur_node] |= CG_SYNC;
+            return;
+        }
+        b->sites = next;
+    }
+    b->sites[b->site_count++] = (CgCallSite){b->cur_node, callee_id, e};
+}
+
 static const FnDef *cg_flag_ref(const CgBuild *b, const Expr *e) {
     if (e->kind == EX_FN_REF) {
         return find_fn_def(b->prog, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name);
     }
-    if (e->kind == EX_VAR && !cg_is_local(b, e->u.var_name)) {
-        return find_fn_def(b->prog, "", e->u.var_name);
+    if (e->kind == EX_VAR && !cg_is_local(b, e->u.var_name) &&
+        cg_param_index(b, e->u.var_name) == UINT32_MAX) {
+        const FnDef *f = find_fn_def(b->prog, "", e->u.var_name);
+        if (f == NULL && b->cur_origin != NULL && b->cur_origin[0] != '\0') {
+            f = find_fn_def(b->prog, b->cur_origin, e->u.var_name);
+        }
+        return f;
     }
     if (e->kind == EX_FIELD && e->u.field.base->kind == EX_TYPE_ARG) {
         return find_fn_def(b->prog, e->u.field.base->u.type_arg_name, e->u.field.field_name);
@@ -3157,19 +3233,27 @@ static void cg_visit_params(CgBuild *b, const ParamDef *params, uint32_t n,
 
 static void cg_visit_call(CgBuild *b, const Expr *e) {
     const char *c = e->u.call.callee;
-    if (e->u.call.is_closure_call ||
-        (e->u.call.callee_mod[0] == '\0' && cg_is_local(b, c))) {
+    uint32_t pidx = (e->u.call.callee_mod[0] == '\0') ? cg_param_index(b, c) : UINT32_MAX;
+    if (pidx < 64u) {
+        b->param_sync[b->cur_node] |= (UINT64_C(1) << pidx);
+    } else if (e->u.call.is_closure_call ||
+               (e->u.call.callee_mod[0] == '\0' && cg_is_local(b, c))) {
         b->flags[b->cur_node] |= CG_SYNC;
     }
     if (e->u.call.callee_mod[0] == '\0' &&
         strcmp(c, "map_err") == 0 && e->u.call.arg_count == 2u) {
         const Expr *fe = e->u.call.args[1].expr;
         if (fe->kind != EX_CLOSURE) {
-            const FnDef *ref = cg_flag_ref(b, fe);
-            if (ref == NULL) {
-                b->flags[b->cur_node] |= CG_SYNC;
+            uint32_t mp = (fe->kind == EX_VAR) ? cg_param_index(b, fe->u.var_name) : UINT32_MAX;
+            if (mp < 64u) {
+                b->param_sync[b->cur_node] |= (UINT64_C(1) << mp);
             } else {
-                cg_add_edge(b, cg_fn_node(b->prog, ref), b->cur_node, CG_SYNC);
+                const FnDef *ref = cg_flag_ref(b, fe);
+                if (ref == NULL) {
+                    b->flags[b->cur_node] |= CG_SYNC;
+                } else {
+                    cg_add_edge(b, cg_fn_node(b->prog, ref), b->cur_node, CG_SYNC);
+                }
             }
         }
     }
@@ -3178,7 +3262,11 @@ static void cg_visit_call(CgBuild *b, const Expr *e) {
     }
     const FnDef *callee = find_fn_def(b->prog, e->u.call.callee_mod, c);
     if (callee != NULL) {
-        cg_add_edge(b, cg_fn_node(b->prog, callee), b->cur_node, CG_SYNC | CG_SCOPE);
+        uint32_t cid = cg_fn_node(b->prog, callee);
+        cg_add_edge(b, cid, b->cur_node, CG_SYNC | CG_SCOPE);
+        if (cg_fn_has_fn_param(callee)) {
+            cg_record_callsite(b, cid, e);
+        }
         return;
     }
     if (e->u.call.callee_mod[0] != '\0') {
@@ -3391,7 +3479,47 @@ static void cg_visit_derived(CgBuild *b, const FnDef *fn) {
     }
 }
 
-static void cg_propagate(CgBuild *b, FnDef **nodes) {
+static bool cg_site_step(CgBuild *b, FnDef **nodes) {
+    bool changed = false;
+    for (uint32_t s = 0u; s < b->site_count; s++) {
+        uint32_t u = b->sites[s].caller;
+        uint32_t v = b->sites[s].callee;
+        uint64_t pmask = b->param_sync[v];
+        if (pmask == 0u) { continue; }
+        const Expr *e = b->sites[s].call_expr;
+        b->cur_params = nodes[u]->params;
+        b->cur_param_count = nodes[u]->param_count;
+        b->cur_origin = nodes[u]->origin_module;
+        b->local_count = 0u;
+        for (uint32_t j = 0u; j < e->u.call.arg_count && j < 64u; j++) {
+            if ((pmask & (UINT64_C(1) << j)) == 0u) { continue; }
+            const Expr *arg = e->u.call.args[j].expr;
+            if (arg->kind == EX_CLOSURE) { continue; }
+            uint32_t pidx = (arg->kind == EX_VAR) ? cg_param_index(b, arg->u.var_name) : UINT32_MAX;
+            if (pidx < 64u) {
+                uint64_t bit = UINT64_C(1) << pidx;
+                if ((b->param_sync[u] & bit) == 0u) {
+                    b->param_sync[u] |= bit;
+                    changed = true;
+                }
+                continue;
+            }
+            const FnDef *ref = cg_flag_ref(b, arg);
+            bool bad = (ref == NULL);
+            if (!bad) {
+                uint32_t rid = cg_fn_node(b->prog, ref);
+                bad = ((b->flags[rid] & CG_SYNC) != 0u || b->param_sync[rid] != 0u);
+            }
+            if (bad && (b->flags[u] & CG_SYNC) == 0u) {
+                b->flags[u] |= CG_SYNC;
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+static void cg_propagate_edges(CgBuild *b) {
     uint32_t qcap = b->total * 2u + 1u;
     uint32_t *q = (uint32_t *)arena_alloc(b->arena, sizeof(uint32_t) * (size_t)qcap);
     uint32_t qh = 0u;
@@ -3412,9 +3540,26 @@ static void cg_propagate(CgBuild *b, FnDef **nodes) {
             }
         }
     }
+}
+
+static void cg_propagate(CgBuild *b, FnDef **nodes) {
+    uint32_t pass = 0u;
+    for (; pass < 64u; pass++) {
+        cg_propagate_edges(b);
+        if (!cg_site_step(b, nodes)) { break; }
+    }
+    if (pass == 64u) {
+        for (uint32_t s = 0u; s < b->site_count; s++) {
+            if (b->param_sync[b->sites[s].callee] != 0u) {
+                b->flags[b->sites[s].caller] |= CG_SYNC;
+            }
+        }
+        cg_propagate_edges(b);
+    }
     for (uint32_t v = 0u; v < b->total; v++) {
         nodes[v]->uses_cown_sync = ((b->flags[v] & CG_SYNC) != 0u);
         nodes[v]->uses_scope = ((b->flags[v] & CG_SCOPE) != 0u);
+        nodes[v]->param_sync_mask = b->param_sync[v];
     }
 }
 
@@ -3472,6 +3617,7 @@ void compute_sync_callgraph(RainArena *arena, Program *prog) {
         b.impl_base = ibase;
         b.total = total;
         b.flags = flags;
+        b.param_sync = (uint64_t *)arena_alloc(&sc, sizeof(uint64_t) * (size_t)total);
         b.head = (uint32_t *)arena_alloc(&sc, sizeof(uint32_t) * (size_t)total);
         b.edge_cap = total * 4u + 16u;
         if (b.edge_cap > RAIN_TOKEN_HARD_MAX) { b.edge_cap = RAIN_TOKEN_HARD_MAX; }
@@ -3481,11 +3627,13 @@ void compute_sync_callgraph(RainArena *arena, Program *prog) {
             if (nodes[u]->is_extern) { continue; }
             b.cur_node = u;
             b.local_count = 0u;
+            b.cur_params = nodes[u]->params;
+            b.cur_param_count = nodes[u]->param_count;
+            b.cur_origin = nodes[u]->origin_module;
             if (nodes[u]->is_derived) {
                 cg_visit_derived(&b, nodes[u]);
             } else {
-                cg_visit_params(&b, nodes[u]->params, nodes[u]->param_count,
-                                nodes[u]->body, nodes[u]->body_count);
+                cg_visit_block(&b, nodes[u]->body, nodes[u]->body_count);
             }
         }
         cg_propagate(&b, nodes);
@@ -3959,6 +4107,28 @@ static void check_post_sync_expr(const Program *prog, DiagList *dl, const Expr *
         }
         check_post_sync_fn(prog, dl, e->u.call.callee_mod, e->u.call.callee,
                            e->line, e->col, in_when, in_iso);
+        if (in_when) {
+            const FnDef *cf = find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
+            if (cf != NULL && cf->param_sync_mask != 0u) {
+                for (uint32_t i = 0u; i < e->u.call.arg_count && i < 64u; i++) {
+                    if ((cf->param_sync_mask & (UINT64_C(1) << i)) == 0u) { continue; }
+                    const Expr *arg = e->u.call.args[i].expr;
+                    if (arg->kind == EX_CLOSURE) { continue; }
+                    bool bad = true;
+                    if (arg->kind == EX_FN_REF) {
+                        const FnDef *ref = find_fn_def(prog, arg->u.fn_ref.mod_name,
+                                                       arg->u.fn_ref.fn_name);
+                        bad = (ref == NULL || ref->uses_cown_sync || ref->param_sync_mask != 0u);
+                    }
+                    if (bad) {
+                        diag_add(dl, "R606", e->line, e->col,
+                                 "callback passed inside when transitively uses cown sync",
+                                 "pass a non-blocking callback or move the call outside when");
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 

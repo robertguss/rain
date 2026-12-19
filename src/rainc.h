@@ -694,6 +694,7 @@ typedef struct {
     uint32_t effects;
     bool uses_cown_sync;
     bool uses_scope;
+    uint64_t param_sync_mask;
     const char *debug_path;
     const char *src_start;
     const char *signature_end;
