@@ -184,6 +184,8 @@ const char *expr_root_var(const Expr *expr);
 bool is_owner_path_expr(const Expr *e, uint32_t depth);
 bool is_mut_place_expr(const Expr *e, uint32_t depth);
 void owner_region_for_var(const VarBind *bind, char out[RAIN_IDENT_LEN_MAX]);
+void slab_region_for_path(const Expr *e, const VarBind *bind, bool is_pool,
+                          char out[RAIN_IDENT_LEN_MAX]);
 TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                     uint32_t effs, ParamMode expect_mode);
 bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,

@@ -309,9 +309,10 @@ static TypeRef *check_str_slice_builtin(Checker *ck, Expr *e) {
 static bool extract_slab_arg(Checker *ck, Expr *arg_expr, Env *env, TypeRef *ret_ty,
                              uint32_t effs, ParamMode mode, const char *want_type,
                              TypeRef **out_elem, char out_reg[RAIN_IDENT_LEN_MAX]) {
-    if (mode == MODE_INOUT && arg_expr->kind != EX_VAR) {
+    if (mode == MODE_INOUT && !is_mut_place_expr(arg_expr, 0u)) {
         diag_add(ck->dl, "R302", arg_expr->line, arg_expr->col,
-                 "inout arena/pool argument must be mutable variable", "declare with var");
+                 "inout arena/pool argument must be mutable variable or field path",
+                 "declare root binding with var");
     }
     TypeRef *aty = check_expr(ck, arg_expr, env, ret_ty, effs, mode);
     if (strcmp(aty->name, want_type) != 0 || aty->arg0 == NULL) {
@@ -323,10 +324,11 @@ static bool extract_slab_arg(Checker *ck, Expr *arg_expr, Env *env, TypeRef *ret
         return false;
     }
     *out_elem = aty->arg0;
-    if (arg_expr->kind == EX_VAR) {
-        VarBind *vb = env_find(env, arg_expr->u.var_name);
+    if (is_owner_path_expr(arg_expr, 0u)) {
+        const char *root = expr_root_var(arg_expr);
+        VarBind *vb = root != NULL ? env_find(env, root) : NULL;
         if (vb != NULL) {
-            owner_region_for_var(vb, out_reg);
+            slab_region_for_path(arg_expr, vb, strcmp(want_type, "Pool") == 0, out_reg);
             return true;
         }
     }
@@ -535,8 +537,10 @@ static TypeRef *check_arena_builtin(Checker *ck, Expr *e, Env *env,
         }
         (void)extract_slab_arg(ck, e->u.call.args[0].expr, env, ret_ty, effs,
                                is_get ? MODE_READ : MODE_INOUT, cname, &elem, areg);
-        if (strcmp(name, "arena_remove") == 0 && e->u.call.args[0].expr->kind == EX_VAR) {
-            VarBind *vb = env_find(env, e->u.call.args[0].expr->u.var_name);
+        if (strcmp(name, "arena_remove") == 0 &&
+            is_owner_path_expr(e->u.call.args[0].expr, 0u)) {
+            const char *root = expr_root_var(e->u.call.args[0].expr);
+            VarBind *vb = root != NULL ? env_find(env, root) : NULL;
             if (vb != NULL) {
                 bool captured = ck->closure_depth != 0u && (uint32_t)(vb - env->items) <
                                 ck->closure_stack[ck->closure_depth - 1u].base_env;

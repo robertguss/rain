@@ -79,6 +79,35 @@ void owner_region_for_var(const VarBind *bind, char out[RAIN_IDENT_LEN_MAX]) {
     snprintf(out, RAIN_IDENT_LEN_MAX, "@%s", bind->name);
 }
 
+static bool append_field_path(const Expr *e, char out[RAIN_IDENT_LEN_MAX],
+                              size_t *len, uint32_t depth) {
+    if (e == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (e->kind == EX_VAR) { return true; }
+    if (e->kind != EX_FIELD) { return false; }
+    if (!append_field_path(e->u.field.base, out, len, depth + 1u)) { return false; }
+    size_t flen = strlen(e->u.field.field_name);
+    if (*len + 1u + flen >= RAIN_IDENT_LEN_MAX) { return false; }
+    out[(*len)++] = '.';
+    memcpy(out + *len, e->u.field.field_name, flen);
+    *len += flen;
+    out[*len] = '\0';
+    return true;
+}
+
+void slab_region_for_path(const Expr *e, const VarBind *bind, bool is_pool,
+                          char out[RAIN_IDENT_LEN_MAX]) {
+    assert(e != NULL);
+    assert(bind != NULL);
+    assert(out != NULL);
+    owner_region_for_var(bind, out);
+    if (is_pool || e->kind == EX_VAR) { return; }
+    size_t len = strlen(out);
+    if (!append_field_path(e, out, &len, 0u)) {
+        strncpy(out, "@tmp", RAIN_IDENT_LEN_MAX - 1u);
+        out[RAIN_IDENT_LEN_MAX - 1u] = '\0';
+    }
+}
+
 typedef struct {
     RainArena *arena;
     const Env *env;
@@ -88,12 +117,18 @@ typedef struct {
 static bool add_region_owners(void *ctx, const char *region) {
     OwnerScan *scan = ctx;
     const Env *env = scan->env;
-    const VarBind *local = region[0] == '@' ? env_find((Env *)env, region + 1) : NULL;
+    char base[RAIN_IDENT_LEN_MAX];
+    const char *dot = strchr(region, '.');
+    size_t blen = dot != NULL ? (size_t)(dot - region) : strlen(region);
+    if (blen >= RAIN_IDENT_LEN_MAX) { blen = RAIN_IDENT_LEN_MAX - 1u; }
+    memcpy(base, region, blen);
+    base[blen] = '\0';
+    const VarBind *local = base[0] == '@' ? env_find((Env *)env, base + 1) : NULL;
     if (local != NULL) {
         mark_loan(scan->arena, &scan->loans, (uint32_t)(local - env->items), false);
     }
     for (uint32_t i = 0u; i < env->count; i++) {
-        if (strcmp(env->items[i].owner_region_param, region) == 0) {
+        if (strcmp(env->items[i].owner_region_param, base) == 0) {
             mark_loan(scan->arena, &scan->loans, i, false);
         }
     }
@@ -693,8 +728,9 @@ static TypeRef *check_expr_index(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty
     if ((strcmp(base_ty->name, "Arena") == 0 || strcmp(base_ty->name, "FrozenArena") == 0) &&
         base_ty->arg0 != NULL) {
         char areg[RAIN_IDENT_LEN_MAX] = "@tmp";
-        if (e->u.index_expr.base->kind == EX_VAR) {
-            VarBind *vb = env_find(env, e->u.index_expr.base->u.var_name);
+        if (is_owner_path_expr(e->u.index_expr.base, 0u)) {
+            const char *root = expr_root_var(e->u.index_expr.base);
+            VarBind *vb = root != NULL ? env_find(env, root) : NULL;
             if (vb != NULL) {
                 if (vb->arena_removed) {
                     diag_add(ck->dl, "R109", e->line, e->col,
@@ -702,7 +738,7 @@ static TypeRef *check_expr_index(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty
                              "use Pool(T) for removable slabs or arena_get");
                 }
                 vb->arena_infallible = true;
-                owner_region_for_var(vb, areg);
+                slab_region_for_path(e->u.index_expr.base, vb, false, areg);
             }
         }
         if (strcmp(idx_ty->name, "Handle") != 0 || idx_ty->arg0 == NULL || idx_ty->arg1 == NULL) {
