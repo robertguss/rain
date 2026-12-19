@@ -1176,6 +1176,129 @@ static void cert_emit_subslice(IChecker *ic, const IState *s, uint32_t line, uin
     ic->arena->offset_bytes = emark;
 }
 
+static void fmt_iv_fact(char *dst, size_t n, const char *name, Interval iv) {
+    if (iv.lo == INT64_MIN && iv.hi == INT64_MAX) {
+        snprintf(dst, n, "%s in [INT64_MIN, INT64_MAX]", name);
+    } else if (iv.lo == INT64_MIN) {
+        snprintf(dst, n, "%s in [INT64_MIN, %lld]", name, (long long)iv.hi);
+    } else if (iv.hi == INT64_MAX) {
+        snprintf(dst, n, "%s in [%lld, INT64_MAX]", name, (long long)iv.lo);
+    } else {
+        snprintf(dst, n, "%s in [%lld, %lld]", name, (long long)iv.lo, (long long)iv.hi);
+    }
+}
+
+static void build_index_proof_goal(const IState *s, const Expr *base, const Expr *idx,
+                                   Interval idx_iv, int64_t len_lo, bool ok_lo, bool ok_hi,
+                                   ProofGoal *g) {
+    const char *bn = (base->kind == EX_VAR) ? base->u.var_name : "container";
+    const char *in = (idx->kind == EX_VAR) ? idx->u.var_name : "idx";
+    const char *lf = len_fn_for_type(base->resolved_type);
+    const char *lp = len_arg_prefix(base->resolved_type);
+    char buf[160];
+    snprintf(buf, sizeof(buf), "0 <= %s && %s < %s(%s%s)", in, in, lf, lp, bn);
+    proof_goal_init(g, buf);
+    fmt_iv_fact(buf, sizeof(buf), in, idx_iv);
+    proof_goal_add_est(g, buf);
+    if (ok_lo) {
+        snprintf(buf, sizeof(buf), "0 <= %s", in);
+        proof_goal_add_est(g, buf);
+    } else {
+        snprintf(buf, sizeof(buf), "0 <= %s", in);
+        proof_goal_add_miss(g, buf);
+    }
+    if (ok_hi) {
+        snprintf(buf, sizeof(buf), "%s < %s(%s%s)", in, lf, lp, bn);
+        proof_goal_add_est(g, buf);
+    } else {
+        RelLenWit lw = {0};
+        if (base->kind == EX_VAR && idx->kind == EX_VAR &&
+            find_var_le_len_wit(s, idx->u.var_name, base->u.var_name, 0, &lw)) {
+            snprintf(buf, sizeof(buf), "%s <= %s(%s%s)", in, lf, lp, bn);
+            proof_goal_add_est(g, buf);
+        } else if (len_lo > 0) {
+            snprintf(buf, sizeof(buf), "%s(%s%s) >= %lld", lf, lp, bn, (long long)len_lo);
+            proof_goal_add_est(g, buf);
+        }
+        snprintf(buf, sizeof(buf), "%s < %s(%s%s)", in, lf, lp, bn);
+        proof_goal_add_miss(g, buf);
+    }
+}
+
+static void build_subslice_proof_goal(const Expr *e, const SubsliceCertData *d, ProofGoal *g) {
+    const Expr *base = e->u.subslice.base;
+    const Expr *se = e->u.subslice.start;
+    const Expr *ee = e->u.subslice.end;
+    const char *bn = (base->kind == EX_VAR) ? base->u.var_name : "container";
+    const char *sn = (se->kind == EX_VAR) ? se->u.var_name : "start";
+    const char *en = (ee->kind == EX_VAR) ? ee->u.var_name : "end";
+    const char *lf = len_fn_for_type(base->resolved_type);
+    const char *lp = len_arg_prefix(base->resolved_type);
+    char buf[160];
+    snprintf(buf, sizeof(buf), "0 <= %s && %s <= %s && %s <= %s(%s%s)",
+             sn, sn, en, en, lf, lp, bn);
+    proof_goal_init(g, buf);
+    fmt_iv_fact(buf, sizeof(buf), sn, d->st_iv);
+    proof_goal_add_est(g, buf);
+    fmt_iv_fact(buf, sizeof(buf), en, d->en_iv);
+    proof_goal_add_est(g, buf);
+    if (!d->ok_lo) {
+        snprintf(buf, sizeof(buf), "0 <= %s", sn);
+        proof_goal_add_miss(g, buf);
+    }
+    if (d->ok_ord) {
+        snprintf(buf, sizeof(buf), "%s <= %s", sn, en);
+        proof_goal_add_est(g, buf);
+    } else {
+        snprintf(buf, sizeof(buf), "%s <= %s", sn, en);
+        proof_goal_add_miss(g, buf);
+    }
+    if (d->ok_hi) {
+        snprintf(buf, sizeof(buf), "%s <= %s(%s%s)", en, lf, lp, bn);
+        proof_goal_add_est(g, buf);
+    } else {
+        snprintf(buf, sizeof(buf), "%s <= %s(%s%s)", en, lf, lp, bn);
+        proof_goal_add_miss(g, buf);
+    }
+}
+
+static void build_width_proof_goal(const char *label, Interval iv,
+                                   int64_t slo, int64_t shi, ProofGoal *g) {
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s in [%lld, %lld]", label, (long long)slo, (long long)shi);
+    proof_goal_init(g, buf);
+    fmt_iv_fact(buf, sizeof(buf), label, iv);
+    proof_goal_add_est(g, buf);
+    if (iv.lo < slo) {
+        snprintf(buf, sizeof(buf), "%s >= %lld", label, (long long)slo);
+        proof_goal_add_miss(g, buf);
+    }
+    if (iv.hi > shi) {
+        snprintf(buf, sizeof(buf), "%s <= %lld", label, (long long)shi);
+        proof_goal_add_miss(g, buf);
+    }
+}
+
+static void build_arith_proof_goal(const char *lhs, const char *sym, const char *rhs,
+                                   Interval a, Interval b, __int128 lo, __int128 hi,
+                                   ProofGoal *g) {
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s %s %s in [INT64_MIN, INT64_MAX]", lhs, sym, rhs);
+    proof_goal_init(g, buf);
+    fmt_iv_fact(buf, sizeof(buf), lhs, a);
+    proof_goal_add_est(g, buf);
+    fmt_iv_fact(buf, sizeof(buf), rhs, b);
+    proof_goal_add_est(g, buf);
+    if (lo < (__int128)INT64_MIN) {
+        snprintf(buf, sizeof(buf), "%s %s %s >= INT64_MIN", lhs, sym, rhs);
+        proof_goal_add_miss(g, buf);
+    }
+    if (hi > (__int128)INT64_MAX) {
+        snprintf(buf, sizeof(buf), "%s %s %s <= INT64_MAX", lhs, sym, rhs);
+        proof_goal_add_miss(g, buf);
+    }
+}
+
 static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval idx_iv) {
     if (ic->dry_depth > 0u) { return; }
     const Expr *base = e->u.index_expr.base;
@@ -1217,8 +1340,10 @@ static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval 
         snprintf(hint, sizeof(hint),
                  "guard with 'if %s >= 0 and %s < %s(%s%s)' before indexing %s[%s]",
                  in, in, lf, lp, bn, bn, in);
-        diag_add(ic->dl, "R504", e->line, e->col,
-                 "cannot prove index is within bounds [0, len)", hint);
+        ProofGoal goal;
+        build_index_proof_goal(s, base, idx, idx_iv, len_lo, ok_lo, ok_hi, &goal);
+        diag_add_proof(ic->dl, "R504", e->line, e->col,
+                       "cannot prove index is within bounds [0, len)", hint, &goal);
     } else {
         cert_emit_index(ic, s, e->line, e->col, idx_iv, len_lo, ioff, wit.ok ? &wit : NULL);
     }
@@ -1376,8 +1501,10 @@ static void check_subslice_bounds(IChecker *ic, const Expr *e, const IState *s,
         snprintf(hint, sizeof(hint),
                  "guard with 'if %s >= 0 and %s <= %s and %s <= %s(%s%s)' before %s[%s .. %s]",
                  sn, sn, en, en, lf, lp, bn, bn, sn, en);
-        diag_add(ic->dl, "R504", e->line, e->col,
-                 "cannot prove subslice bounds 0 <= start <= end <= len", hint);
+        ProofGoal goal;
+        build_subslice_proof_goal(e, &d, &goal);
+        diag_add_proof(ic->dl, "R504", e->line, e->col,
+                       "cannot prove subslice bounds 0 <= start <= end <= len", hint, &goal);
     } else {
         cert_emit_subslice(ic, s, e->line, e->col, &d);
     }
@@ -1417,8 +1544,11 @@ static void check_storage_fits(IChecker *ic, StorageWidth sw, const char *fname,
                  "reject out-of-range input with 'if v < %lld or v > %lld'; "
                  "use a mask like 'v & %lld' only for intentional low-bit truncation",
                  (long long)slo, (long long)shi, (long long)shi);
-        diag_add(ic->dl, "R505", line, col, msg, slo == 0 ? hint :
-                 "guard signed values with 'if' using the field range before assigning");
+        ProofGoal goal;
+        build_width_proof_goal(fname, iv, slo, shi, &goal);
+        diag_add_proof(ic->dl, "R505", line, col, msg, slo == 0 ? hint :
+                       "guard signed values with 'if' using the field range before assigning",
+                       &goal);
     } else {
         cert_emit_width(ic, line, col, iv, slo, shi);
     }
@@ -1447,9 +1577,19 @@ static void check_wire_view_len(IChecker *ic, const Expr *e, IState *s) {
         snprintf(msg, sizeof(msg),
                  "cannot prove slice length >= wire_size(%s) (%lld bytes)",
                  sd->name, (long long)need);
-        diag_add(ic->dl, "R504", e->line, e->col, msg,
-                 "guard 'if slice_len(s) >= wire_size(T)', slice 'xs[off .. off + wire_size(T)]', "
-                 "or use wire_view_checked(T, s)");
+        const char *sn = (sl->kind == EX_VAR) ? sl->u.var_name : "s";
+        ProofGoal goal;
+        char ob[160];
+        snprintf(ob, sizeof(ob), "slice_len(%s) >= %lld", sn, (long long)need);
+        proof_goal_init(&goal, ob);
+        char est[128];
+        snprintf(est, sizeof(est), "slice_len(%s) >= %lld", sn, (long long)have_lo);
+        proof_goal_add_est(&goal, est);
+        proof_goal_add_miss(&goal, ob);
+        diag_add_proof(ic->dl, "R504", e->line, e->col, msg,
+                       "guard 'if slice_len(s) >= wire_size(T)', "
+                       "slice 'xs[off .. off + wire_size(T)]', "
+                       "or use wire_view_checked(T, s)", &goal);
     } else if (ic->cert_out != NULL) {
         SubsliceCertData d;
         if (sl->kind == EX_SUBSLICE) {
@@ -1525,10 +1665,13 @@ static Interval bitwise_nonneg_upper(Interval a, Interval b) {
     return iv_make(0, (int64_t)(mask & (uint64_t)INT64_MAX));
 }
 
-static void check_binary_arith_diag(IChecker *ic, Expr *e, TokKind op, bool safe) {
+static void check_binary_arith_diag(IChecker *ic, Expr *e, TokKind op, bool safe,
+                                    Interval a, Interval b, __int128 lo, __int128 hi) {
     e->u.binary.arith_proved_safe = safe;
     if (!safe && (ic->effs & EFF_PANIC) == 0u) {
         const char *sym = (op == TK_PLUS) ? "+" : (op == TK_MINUS) ? "-" : "*";
+        const char *ln = (e->u.binary.lhs->kind == EX_VAR) ? e->u.binary.lhs->u.var_name : "lhs";
+        const char *rn = (e->u.binary.rhs->kind == EX_VAR) ? e->u.binary.rhs->u.var_name : "rhs";
         char msg[180];
         snprintf(msg, sizeof(msg), "arithmetic '%s' cannot be proved overflow-free", sym);
         bool has_field = (e->u.binary.lhs->kind == EX_FIELD || e->u.binary.rhs->kind == EX_FIELD);
@@ -1538,7 +1681,9 @@ static void check_binary_arith_diag(IChecker *ic, Expr *e, TokKind op, bool safe
             : "bound operands or handle overflow with *_checked (add_checked, sub_checked, "
               "mul_checked); use +%, -%, *% only for intentional wrapping, "
               "or 'with Panic' to allow traps";
-        diag_add(ic->dl, "R503", e->line, e->col, msg, hint);
+        ProofGoal goal;
+        build_arith_proof_goal(ln, sym, rn, a, b, lo, hi, &goal);
+        diag_add_proof(ic->dl, "R503", e->line, e->col, msg, hint, &goal);
     } else if (!safe && e->u.binary.has_unmanaged_linear) {
         diag_add(ic->dl, "R201", e->line, e->col,
                  "unmanaged linear resource could leak on overflow trap",
@@ -1589,7 +1734,7 @@ static Interval eval_binary_checked_arith(IChecker *ic, Expr *e, const IState *s
     }
     bool safe = i128_fits_i64(lo, hi);
     if (check_ops && ic->dry_depth == 0u) {
-        check_binary_arith_diag(ic, e, op, safe);
+        check_binary_arith_diag(ic, e, op, safe, a, b, lo, hi);
         if (safe) { cert_emit_arith(ic, s, e->line, e->col, cop, a, b, li, ri); }
     }
     return safe ? iv_make((int64_t)lo, (int64_t)hi) : iv_clamp_i128(lo, hi);
@@ -1808,9 +1953,19 @@ static Interval eval_unary_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) 
         if (safe) {
             cert_emit_arith(ic, s, e->line, e->col, "neg", ov, iv_const(0), -1, -1);
         } else if ((ic->effs & EFF_PANIC) == 0u) {
-            diag_add(ic->dl, "R503", e->line, e->col,
-                     "unary '-' cannot be proved overflow-free (INT64_MIN)",
-                     "guard operand > INT64_MIN or add 'with Panic'");
+            const char *on = (e->u.unary.operand->kind == EX_VAR)
+                ? e->u.unary.operand->u.var_name : "operand";
+            ProofGoal goal;
+            char ob[160];
+            snprintf(ob, sizeof(ob), "%s > INT64_MIN", on);
+            proof_goal_init(&goal, ob);
+            char est[128];
+            fmt_iv_fact(est, sizeof(est), on, ov);
+            proof_goal_add_est(&goal, est);
+            proof_goal_add_miss(&goal, ob);
+            diag_add_proof(ic->dl, "R503", e->line, e->col,
+                           "unary '-' cannot be proved overflow-free (INT64_MIN)",
+                           "guard operand > INT64_MIN or add 'with Panic'", &goal);
         } else if (e->u.unary.has_unmanaged_linear) {
             diag_add(ic->dl, "R201", e->line, e->col,
                      "unmanaged linear resource could leak on unary '-' overflow trap",
@@ -2884,9 +3039,12 @@ static void check_iv_assign_target(IChecker *ic, Stmt *st, Expr *lhs,
             if (byte_safe) {
                 cert_emit_width(ic, st->line, st->col, res_iv, 0, 255);
             } else if ((ic->effs & EFF_PANIC) == 0u) {
-                diag_add(ic->dl, "R503", st->line, st->col,
-                         "byte index assignment cannot be proved within [0, 255]",
-                         "mask with '& 255', bound value to [0, 255], or add 'with Panic'");
+                ProofGoal goal;
+                build_width_proof_goal("byte", res_iv, 0, 255, &goal);
+                diag_add_proof(ic->dl, "R503", st->line, st->col,
+                               "byte index assignment cannot be proved within [0, 255]",
+                               "mask with '& 255', bound value to [0, 255], or add 'with Panic'",
+                               &goal);
             } else if (st->u.assign_st.has_unmanaged_linear) {
                 diag_add(ic->dl, "R201", st->line, st->col,
                          "unmanaged linear resource could leak on byte trap",
@@ -2966,9 +3124,13 @@ static void check_iv_assign(IChecker *ic, Stmt *st, IState *s) {
                     const char *cop = (op == TK_PLUSEQ) ? "add" : "sub";
                     cert_emit_arith(ic, s, st->line, st->col, cop, cur_iv, val_iv, -1, -1);
                 } else if ((ic->effs & EFF_PANIC) == 0u) {
-                    diag_add(ic->dl, "R503", st->line, st->col,
-                             "compound assignment cannot be proved overflow-free",
-                             "bound operands, use +%=/-%=, or add 'with Panic'");
+                    const char *ln = (lhs->kind == EX_VAR) ? lhs->u.var_name : "lhs";
+                    const char *sym = (op == TK_PLUSEQ) ? "+" : "-";
+                    ProofGoal goal;
+                    build_arith_proof_goal(ln, sym, "rhs", cur_iv, val_iv, lo, hi, &goal);
+                    diag_add_proof(ic->dl, "R503", st->line, st->col,
+                                   "compound assignment cannot be proved overflow-free",
+                                   "bound operands, use +%=/-%=, or add 'with Panic'", &goal);
                 } else if (st->u.assign_st.has_unmanaged_linear) {
                     diag_add(ic->dl, "R201", st->line, st->col,
                              "unmanaged linear resource could leak on compound overflow trap",

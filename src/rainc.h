@@ -769,12 +769,23 @@ typedef struct {
     uint32_t test_cap;
 } Program;
 
+#define RAIN_PROOF_FACT_MAX 4u
+
+typedef struct {
+    char obligation[160];
+    char established[RAIN_PROOF_FACT_MAX][128];
+    uint32_t established_count;
+    char missing[RAIN_PROOF_FACT_MAX][128];
+    uint32_t missing_count;
+} ProofGoal;
+
 typedef struct {
     char code[16];
     uint32_t line;
     uint32_t col;
     char message[256];
     char fix_hint[256];
+    const ProofGoal *proof;
 } Diag;
 
 typedef struct {
@@ -812,6 +823,11 @@ void prog_rebuild_indexes(RainArena *arena, Program *prog);
 void diag_init(DiagList *dl, RainArena *arena);
 void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
               const char *msg, const char *hint);
+void proof_goal_init(ProofGoal *goal, const char *obligation);
+void proof_goal_add_est(ProofGoal *goal, const char *fact);
+void proof_goal_add_miss(ProofGoal *goal, const char *fact);
+void diag_add_proof(DiagList *dl, const char *code, uint32_t line, uint32_t col,
+                    const char *msg, const char *hint, const ProofGoal *goal);
 void diag_print_json(const DiagList *dl, const char *path);
 void diag_print_items(const DiagList *dl);
 void json_print_string(const char *text);

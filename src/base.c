@@ -451,6 +451,47 @@ void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
     }
 }
 
+void proof_goal_init(ProofGoal *goal, const char *obligation) {
+    assert(goal != NULL);
+    assert(obligation != NULL);
+    memset(goal, 0, sizeof(*goal));
+    strncpy(goal->obligation, obligation, sizeof(goal->obligation) - 1u);
+}
+
+void proof_goal_add_est(ProofGoal *goal, const char *fact) {
+    assert(goal != NULL);
+    assert(fact != NULL);
+    if (goal->established_count < RAIN_PROOF_FACT_MAX) {
+        char *dst = goal->established[goal->established_count];
+        strncpy(dst, fact, sizeof(goal->established[0]) - 1u);
+        dst[sizeof(goal->established[0]) - 1u] = '\0';
+        goal->established_count += 1u;
+    }
+}
+
+void proof_goal_add_miss(ProofGoal *goal, const char *fact) {
+    assert(goal != NULL);
+    assert(fact != NULL);
+    if (goal->missing_count < RAIN_PROOF_FACT_MAX) {
+        char *dst = goal->missing[goal->missing_count];
+        strncpy(dst, fact, sizeof(goal->missing[0]) - 1u);
+        dst[sizeof(goal->missing[0]) - 1u] = '\0';
+        goal->missing_count += 1u;
+    }
+}
+
+void diag_add_proof(DiagList *dl, const char *code, uint32_t line, uint32_t col,
+                    const char *msg, const char *hint, const ProofGoal *goal) {
+    assert(dl != NULL);
+    uint32_t before = dl->count;
+    diag_add(dl, code, line, col, msg, hint);
+    if (goal != NULL && dl->count > before && dl->arena != NULL) {
+        ProofGoal *copy = (ProofGoal *)arena_alloc(dl->arena, sizeof(ProofGoal));
+        memcpy(copy, goal, sizeof(ProofGoal));
+        dl->items[before].proof = copy;
+    }
+}
+
 void json_print_chars(const char *text, size_t len) {
     assert(text != NULL);
     for (size_t i = 0u; i < len; i++) {
@@ -479,6 +520,23 @@ void json_print_string(const char *text) {
     putchar('"');
 }
 
+static void diag_print_proof_json(const ProofGoal *p) {
+    assert(p != NULL);
+    printf(",\"proof\":{\"obligation\":");
+    json_print_string(p->obligation);
+    printf(",\"established\":[");
+    for (uint32_t i = 0u; i < p->established_count; i++) {
+        if (i > 0u) { putchar(','); }
+        json_print_string(p->established[i]);
+    }
+    printf("],\"missing\":[");
+    for (uint32_t i = 0u; i < p->missing_count; i++) {
+        if (i > 0u) { putchar(','); }
+        json_print_string(p->missing[i]);
+    }
+    printf("]}");
+}
+
 void diag_print_items(const DiagList *dl) {
     assert(dl != NULL);
     for (uint32_t index = 0; index < dl->count; index++) {
@@ -492,6 +550,9 @@ void diag_print_items(const DiagList *dl) {
         json_print_string(entry->message);
         printf(",\"fix_hint\":");
         json_print_string(entry->fix_hint);
+        if (entry->proof != NULL) {
+            diag_print_proof_json(entry->proof);
+        }
         putchar('}');
     }
 }
@@ -506,6 +567,24 @@ void diag_print_json(const DiagList *dl, const char *path) {
     printf("]}\n");
 }
 
+static void diag_print_proof_text(const ProofGoal *p) {
+    assert(p != NULL);
+    fprintf(stderr, "  goal: %s", p->obligation);
+    if (p->established_count > 0u) {
+        fprintf(stderr, " | known: ");
+        for (uint32_t i = 0u; i < p->established_count; i++) {
+            fprintf(stderr, "%s%s", i > 0u ? ", " : "", p->established[i]);
+        }
+    }
+    if (p->missing_count > 0u) {
+        fprintf(stderr, " | missing: ");
+        for (uint32_t i = 0u; i < p->missing_count; i++) {
+            fprintf(stderr, "%s%s", i > 0u ? ", " : "", p->missing[i]);
+        }
+    }
+    fputc('\n', stderr);
+}
+
 void diag_print_text(const DiagList *dl, const char *path) {
     assert(dl != NULL);
     assert(path != NULL);
@@ -517,6 +596,9 @@ void diag_print_text(const DiagList *dl, const char *path) {
         const Diag *entry = &dl->items[index];
         fprintf(stderr, "%s:%u:%u: %s: %s (hint: %s)\n",
                 path, entry->line, entry->col, entry->code, entry->message, entry->fix_hint);
+        if (entry->proof != NULL) {
+            diag_print_proof_text(entry->proof);
+        }
     }
 }
 
