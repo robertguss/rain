@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Set, Tuple
 
 sys.dont_write_bytecode = True
 
-RAIN_VERSION = "0.10.0"
+RAIN_VERSION = "0.11.0-dev"
 
 SRC_NAMES = [
     "rainc.h",
@@ -1946,7 +1946,7 @@ def main() -> int:
     args = sys.argv[1:]
     if not args:
         print(
-            "usage: rain version|init|new|doc|ffi|check|inspect|build|run|test|sim|"
+            "usage: rain version|init|new|doc|ffi|audit|check|inspect|build|run|test|sim|"
             "format|diff|lock|lsp|mcp [--json] [--release] [--sanitize] "
             "[--ffi MANIFEST] [FILE] [-o OUT] [-- ARGS...]",
             file=sys.stderr,
@@ -1993,6 +1993,9 @@ def main() -> int:
         from rain_format import main as format_main
         sys.argv = ["rain format"] + rest
         return format_main()
+    if cmd == "audit":
+        from rain_audit import main as audit_main
+        return audit_main(rest)
     if cmd == "diff":
         from rain_diff import main as diff_main
         sys.argv = ["rain diff"] + rest

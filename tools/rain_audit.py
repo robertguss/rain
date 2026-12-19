@@ -1,0 +1,334 @@
+import copy
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple
+
+sys.dont_write_bytecode = True
+
+TOOLS_DIR = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = TOOLS_DIR.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import rain as rain_cli
+import rain_diff
+import rain_ffi
+
+TCB_COMPONENTS: List[str] = [
+    "rainc (C17 Stage-0 compiler: src/)",
+    "runtime (C17 archive: runtime/)",
+    "host C toolchain (clang, ar, linker)",
+    "host libc, OS kernel, and hardware",
+]
+
+
+def file_sha256(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_check_step(
+    entry: pathlib.Path,
+    emit_certs: bool,
+    forbid_comments: bool,
+) -> Tuple[bool, int, List[str], Optional[pathlib.Path], Optional[tempfile.TemporaryDirectory]]:
+    cert_dir: Optional[tempfile.TemporaryDirectory] = None
+    cert_file: Optional[pathlib.Path] = None
+    cmd = [sys.executable, "-B", str(TOOLS_DIR / "rain.py"), "check", "--json"]
+    if forbid_comments:
+        cmd.append("--forbid-comments")
+    if emit_certs:
+        cert_dir = tempfile.TemporaryDirectory(prefix="rain-audit-certs-")
+        cert_file = pathlib.Path(cert_dir.name) / "audit.certs.json"
+        cmd += ["--emit-certs", str(cert_file)]
+    cmd.append(str(entry))
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        err_txt = (res.stdout + "\n" + res.stderr).strip()
+        return False, 0, [f"rain check failed: {err_txt[:400]}"], cert_file, cert_dir
+    sites = 0
+    if cert_file is not None and cert_file.is_file():
+        data = json.loads(cert_file.read_text(encoding="utf-8"))
+        sites = len(data) if isinstance(data, list) else 0
+    return True, sites, [], cert_file, cert_dir
+
+
+def verify_lean_certs(cert_file: pathlib.Path) -> Tuple[bool, Optional[str]]:
+    checker = REPO_ROOT / "formal" / "check_certs.py"
+    if not checker.is_file():
+        return False, f"Lean certificate checker not found at {checker}"
+    res = subprocess.run(
+        [sys.executable, "-B", str(checker), str(cert_file)],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout).strip()
+        return False, f"Lean certificate check failed: {msg[:400]}"
+    return True, None
+
+
+def audit_ffi_manifests(
+    entry: pathlib.Path,
+    externs_by_mod: Dict[pathlib.Path, List[str]],
+    manifest_arg: Optional[pathlib.Path],
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    needed: List[str] = []
+    for syms in externs_by_mod.values():
+        for sym in syms:
+            if sym not in needed:
+                needed.append(sym)
+    if not needed and manifest_arg is None:
+        return [], []
+    errors: List[str] = []
+    try:
+        resolved = rain_cli.resolve_ffi_manifests(entry, externs_by_mod, needed, manifest_arg)
+    except SystemExit:
+        return [], [f"missing or unpinned rain.ffi.json for FFI extern(s): {', '.join(needed)}"]
+    out: List[Dict[str, Any]] = []
+    for mpath, syms in resolved:
+        try:
+            raw_spec = json.loads(mpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            errors.append(f"invalid FFI manifest {mpath}: {exc}")
+            continue
+        if not isinstance(raw_spec, dict):
+            errors.append(f"invalid FFI manifest {mpath}: expected JSON object")
+            continue
+        spec_copy = copy.deepcopy(raw_spec)
+        try:
+            _, mismatches = rain_ffi.pin_manifest_data(mpath.parent, spec_copy)
+        except SystemExit:
+            errors.append(f"FFI manifest pin check failed for {mpath}")
+            continue
+        libs_out: List[Dict[str, Any]] = []
+        for lib in raw_spec.get("libraries", []):
+            if not isinstance(lib, dict):
+                continue
+            src_or_arc = lib.get("source") or lib.get("archive") or ""
+            raw_hdrs = lib.get("headers")
+            libs_out.append({
+                "name": str(lib.get("name", "")),
+                "artifact": str(src_or_arc),
+                "sha256": str(lib.get("sha256", "")),
+                "headers": dict(raw_hdrs) if isinstance(raw_hdrs, dict) else {},
+            })
+        pinned_ok = len(mismatches) == 0
+        if not pinned_ok:
+            errors.append(f"FFI SHA-256 mismatch in {mpath}: {', '.join(mismatches)}")
+        out.append({
+            "path": str(mpath),
+            "sha256": file_sha256(mpath),
+            "symbols": sorted(syms),
+            "pinned_ok": pinned_ok,
+            "mismatches": mismatches,
+            "libraries": libs_out,
+        })
+    return out, errors
+
+
+def compute_trust_receipt(
+    entry_path: pathlib.Path,
+    emit_certs: bool = False,
+    verify_lean: bool = False,
+    forbid_comments: bool = False,
+    ffi_manifest: Optional[pathlib.Path] = None,
+) -> Dict[str, Any]:
+    entry = entry_path.resolve()
+    if not entry.is_file():
+        raise ValueError(f"Rain source file not found: {entry}")
+    need_certs = emit_certs or verify_lean
+    rainc = rain_cli.ensure_rainc(rain_cli.cache_root(), sanitize=False)
+    order, _ = rain_cli.collect_module_order(entry)
+    check_ok, sites_emitted, errors, cert_file, cert_dir = run_check_step(
+        entry, emit_certs=need_certs, forbid_comments=forbid_comments
+    )
+    lean_verified = False
+    try:
+        if check_ok and verify_lean and cert_file is not None:
+            lean_ok, lean_err = verify_lean_certs(cert_file)
+            lean_verified = lean_ok
+            if not lean_ok and lean_err:
+                errors.append(lean_err)
+    finally:
+        if cert_dir is not None:
+            cert_dir.cleanup()
+
+    modules_out: List[Dict[str, Any]] = []
+    os_handlers: List[Dict[str, str]] = []
+    mock_handlers: List[Dict[str, str]] = []
+    panic_fns: List[str] = []
+    uncaught_in_main = False
+    externs_by_mod: Dict[pathlib.Path, List[str]] = {}
+    all_externs: List[str] = []
+
+    for mod in order:
+        surf = rain_diff.extract_module_surface(mod)
+        mname = surf.get("module") or mod.stem
+        modules_out.append({
+            "name": mname,
+            "path": str(mod),
+            "sha256": file_sha256(mod),
+        })
+        for owner, items in sorted(surf.get("handlers", {}).items()):
+            for item in sorted(items):
+                eff, _, hname = item.partition(":")
+                rec = {"module": mname, "owner": owner, "effect": eff, "handler": hname}
+                if hname in rain_diff.LIVE_HANDLERS:
+                    os_handlers.append(rec)
+                else:
+                    mock_handlers.append(rec)
+        for fn_name, meta in sorted(surf.get("fns", {}).items()):
+            effs = meta.get("effects", [])
+            if "Panic" in effs:
+                panic_fns.append(f"{mname}.{fn_name}")
+                if mod == entry and fn_name == "main":
+                    uncaught_in_main = True
+        syms = rain_cli.scan_ffi_externs(rainc, mod)
+        if syms:
+            externs_by_mod[mod] = syms
+            for s in syms:
+                if s not in all_externs:
+                    all_externs.append(s)
+
+    ffi_manifests, ffi_errors = audit_ffi_manifests(entry, externs_by_mod, ffi_manifest)
+    errors.extend(ffi_errors)
+
+    tcb = list(TCB_COMPONENTS)
+    if all_externs:
+        tcb.append(f"linked foreign C code ({len(all_externs)} extern symbol(s))")
+    if verify_lean:
+        tcb.append("Lean v4.36.0 kernel (formal/check_certs.py)")
+
+    ok = check_ok and len(errors) == 0
+    return {
+        "schema": "rain.trust_receipt.v1",
+        "ok": ok,
+        "rain_version": rain_cli.RAIN_VERSION,
+        "entry": str(entry),
+        "entry_sha256": file_sha256(entry),
+        "modules": modules_out,
+        "os_handlers": os_handlers,
+        "mock_handlers": mock_handlers,
+        "panic_sites": {
+            "functions_with_panic": sorted(panic_fns),
+            "uncaught_in_main": uncaught_in_main,
+        },
+        "ffi": {
+            "extern_symbols": sorted(all_externs),
+            "manifests": ffi_manifests,
+        },
+        "wuffs_certs": {
+            "checked": check_ok,
+            "certs_emitted": need_certs and check_ok,
+            "sites_emitted": sites_emitted,
+            "lean_verified": lean_verified,
+        },
+        "tcb": tcb,
+        "errors": errors,
+    }
+
+
+def print_receipt_text(receipt: Dict[str, Any]) -> None:
+    status = "OK" if receipt["ok"] else "FAIL"
+    print(f"AUDIT {status} {receipt['entry']} (rain {receipt['rain_version']})")
+    print(f"  entry_sha256 : {receipt['entry_sha256'][:16]}...")
+    print(f"  modules      : {len(receipt['modules'])}")
+    handlers = receipt["os_handlers"]
+    if handlers:
+        hlist = ", ".join(f"{h['effect']}:{h['handler']}({h['owner']})" for h in handlers)
+    else:
+        hlist = "none"
+    print(f"  os_handlers  : {hlist}")
+    pinfo = receipt["panic_sites"]
+    pfns = pinfo["functions_with_panic"]
+    print(
+        f"  panic_sites  : {len(pfns)} function(s)"
+        f" (uncaught_in_main={str(pinfo['uncaught_in_main']).lower()})"
+    )
+    ffi = receipt["ffi"]
+    syms = ffi["extern_symbols"]
+    if syms:
+        all_pin = all(m["pinned_ok"] for m in ffi["manifests"]) and len(ffi["manifests"]) > 0
+        print(f"  ffi_externs  : {', '.join(syms)} (pinned_ok={str(all_pin).lower()})")
+    else:
+        print("  ffi_externs  : none")
+    wc = receipt["wuffs_certs"]
+    print(
+        f"  wuffs_certs  : checked={str(wc['checked']).lower()}"
+        f" sites={wc['sites_emitted']} lean_verified={str(wc['lean_verified']).lower()}"
+    )
+    print(f"  tcb          : {'; '.join(receipt['tcb'])}")
+    for err in receipt["errors"]:
+        print(f"  error        : {err}", file=sys.stderr)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    raw = sys.argv[1:] if argv is None else argv
+    as_json = False
+    emit_certs = False
+    verify_lean = False
+    forbid_comments = False
+    ffi_manifest: Optional[pathlib.Path] = None
+    files: List[str] = []
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        if tok == "--json":
+            as_json = True
+            i += 1
+        elif tok == "--certs":
+            emit_certs = True
+            i += 1
+        elif tok == "--verify-lean":
+            verify_lean = True
+            i += 1
+        elif tok == "--forbid-comments":
+            forbid_comments = True
+            i += 1
+        elif tok == "--ffi" and i + 1 < len(raw):
+            ffi_manifest = pathlib.Path(raw[i + 1])
+            i += 2
+        elif tok.startswith("--"):
+            print(f"rain audit: unknown option '{tok}'", file=sys.stderr)
+            return 2
+        else:
+            files.append(tok)
+            i += 1
+    if len(files) > 1:
+        print(
+            "usage: rain audit [--json] [--certs] [--verify-lean] [--ffi FILE] [FILE]",
+            file=sys.stderr,
+        )
+        return 2
+    if files:
+        entry = pathlib.Path(files[0])
+    else:
+        default_entry = rain_cli.default_project_entry()
+        if default_entry is None:
+            print("rain audit: expected a .rain file or rain.toml project", file=sys.stderr)
+            return 2
+        entry = default_entry
+    try:
+        receipt = compute_trust_receipt(
+            entry,
+            emit_certs=emit_certs,
+            verify_lean=verify_lean,
+            forbid_comments=forbid_comments,
+            ffi_manifest=ffi_manifest,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"rain audit: {exc}", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(receipt, indent=2))
+    else:
+        print_receipt_text(receipt)
+    return 0 if receipt["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -146,6 +146,7 @@ RAIN_CC=clang UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/run_all.py
 | `rain doc [--json] [--out DIR] FILE_OR_DIR_OR_MODULE` | Generate Markdown or JSON API docs for a path, `std.<Mod>`, or dependency module |
 | `rain ffi pin [--check] [MANIFEST_OR_DIR]` | Recompute or verify SHA-256 digests in `rain.ffi.json` |
 | `rain inspect [--json] FILE` / `lsp` | Semantic inspection and stdio Language Server (hover, definition, references, code actions, completions, formatting; VS Code grammar in [`editors/vscode/`](editors/vscode/)) |
+| `rain audit [--json] [--certs] [--verify-lean] [FILE]` | Emit a deterministic Binary Trust Receipt (OS handlers, `with Panic`, pinned `with Ffi` SHA-256s, Wuffs cert counts, and TCB boundary) |
 | `rain lock` / `diff` / `mcp` | Build-inputs-only dependency lockfile (`0644`), compiler-backed semantic/capability diff, and validated stdio MCP server |
 
 ---
@@ -155,6 +156,7 @@ RAIN_CC=clang UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/run_all.py
 Only essential living documents are kept in this repository (historical logs and archived spikes live in git history):
 
 - [`docs/QUICKSTART.md`](docs/QUICKSTART.md) — 5-minute install, 15-minute walkthrough, FFI/sim guide, and honest Known Limits.
+- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — Explicit Guarantee-vs-Evidence matrix, Stage-0 TCB boundary, and non-guarantees.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — 6-language head-to-head benchmarks (Rain vs C17, C++20, Rust, Zig, Go) with full methodology and caveats.
 - [`docs/REFERENCE.md`](docs/REFERENCE.md) — Current Rain syntax, static semantics, runtime capabilities, and `std/` contract.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Locked remediation roadmap (Phases 0–4) and post-remediation adoption milestones.

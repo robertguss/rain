@@ -1,0 +1,65 @@
+# Rain Threat Model & Verification Boundary
+
+This document states exactly what **Rain** verifies mechanically, what remains in the Trusted Computing Base (TCB), and what Rain does **not** guarantee.
+
+Run `rain audit [--json] [--certs] [FILE]` to generate a machine-readable **Binary Trust Receipt** (`rain.trust_receipt.v1`) for any Rain entry point.
+
+---
+
+## 1. Guarantee-vs-Evidence Matrix
+
+| Property | Enforcing Mechanism | Formal / Automated Evidence | Remaining Trusted Assumptions |
+| --- | --- | --- | --- |
+| **Syntax & grammar determinism** | Hand-written C17 parser (`src/parse.c`) | Cross-checked via differential parse parity against GNU Bison 3.8+ IELR(1) `%expect 0` oracle (`grammar/rain.y`, `grammar/check_grammar.py`) | Parser-to-AST semantic fidelity in `src/parse.c` |
+| **Memory safety (no UAF, no dangling slice views, exact-once linear cleanup)** | MVS call modes (`read`/`inout`/`take`), signature-only regions (`[r]`), `Linear` state machine (`src/check.c`, `src/region.c`, `src/check_stmt.c`) | Abstract Lean 4 models (`38` locked theorems in `formal/RainCore.lean`, `18` anti-tamper checks in `formal/kernel_check.py`) + ASan/UBSan test & VOPR suites | `src/check.c`, `src/region.c`, `src/emit_c.c`, `runtime/`, `clang -O3` |
+| **Bounds & overflow safety (`xs[i]`, `xs[a..b]`, checked `+`/`-`/`*`, widths)** | Intraprocedural Wuffs intervals + PLDI'25 LUF (`src/interval.c`) | Per-site JSON certificates (`rain check --emit-certs`) independently verified by Lean `v4.36.0` (`formal/check_certs.py`) + `R902` emission-count completeness | Soundness of interval/relational premises established by `src/interval.c` (hardened further in Slice 4 provenance checks) |
+| **Deadlock-free `Cown` acquisition & M:N fiber scheduling** | Static `R606` nested-`when` / I/O-in-`when` bans + canonical `(cid, addr)` lock sort (`runtime/rain_rt_cown.c`, `runtime/rain_rt_fiber.c`) | Lean 4 canonical lock-order proof + two bounded TLA+ TLC models (`RainCownRuntime`, `RainFiberScheduler`, `4` negative ablations) + TSan/ASan tests | C17 runtime implementation fidelity (`runtime/rain_rt_cown.c`, `runtime/rain_rt_fiber.c`) and OS thread/epoll/kqueue semantics |
+| **Effect & capability confinement** | Lexical `with Net, Files, Clock, Env, Stdio, Entropy, Process, Signal, Ffi, Panic` clauses + entry-module OS handler rule (`R501`/`R502`) | Static call-graph effect checking (`src/check.c`), `rain diff` handler-escalation audits, and `rain audit` trust receipts | Soundness of `src/check.c`; non-entry libraries cannot install OS handlers unless invoked via an audited `with Ffi` symbol |
+| **Fault-contained `isolate` unwinding** | Lexical `isolate { ... }` with LIFO cleanup (`with`, `defer`, armed `errdefer`, `Bytes` SSO drop, `Cown` release) | Lean 4 LIFO unwind model + ASan/UBSan + `RAIN_CHECK_LEAKS=1` leak-check tests | C17 `setjmp`/`longjmp` & runtime unwind frame bookkeeping (`runtime/rain_rt_core.c`) |
+| **Deterministic IEEE-754 `Float64`** | `-ffp-contract=off`, canonical quiet NaN (`0x7ff8000000000000`), total-order `Eq`/`Hash`/`Ord`, hardware `MXCSR`/`FPCR` save/restore around FFI | Lean 4 canonicalization lemma + cross-platform unit tests | Host CPU IEEE-754 compliance and `clang` `-ffp-contract=off` lowering |
+| **C-ABI FFI supply-chain integrity (`with Ffi`)** | Per-package `rain.ffi.json` SHA-256 pinning (sources, archives, `-MMD` headers), `nm`/`objdump` constructor & global bans (`tools/rain_ffi.py`, `tools/rain.py`) | Automated SHA-256 verification (`rain ffi pin --check`, `rain audit`) and binary symbol inspection | **Functional & memory safety inside foreign C code is NOT verified by Rain** (external trust assumption) |
+| **Application functional correctness & crash recovery** | Inline `test` blocks + built-in deterministic fault simulator (`rain sim` VOPR: `net,files,clock,oom,sched,crash` + `--shrink`) | Multi-hundred/thousand-seed sanitized VOPR soaks + application linearizability oracles (e.g., `rainkv`, `raindb`, `drain`) | Simulation tests bounded finite fault schedules; it is not a universal deductive proof of arbitrary functional specifications |
+
+---
+
+## 2. Trusted Computing Base (TCB)
+
+When you compile and run a native Rain binary, the following components are trusted:
+
+1. **Stage-0 C17 compiler (`src/`):** Lexer, parser, type/mode/region/linear/effect checker, Wuffs/LUF interval prover, monomorphizer, and C17 emitter.
+2. **Stage-0 C17 runtime (`runtime/`):** Arena/pool/map/bytes primitives, `Cown` lock sorting, M:N cooperative fiber scheduler (`epoll`/`kqueue`), OS capability wrappers, and deterministic simulator runtime.
+3. **Host C toolchain & platform:** `clang`, `ar`, system linker, libc, kernel, and CPU hardware.
+4. **Python CLI wrapper (`tools/`):** Dependency resolution (`rain_pkg.py`), FFI manifest enforcement (`rain_ffi.py`), cache management (`$RAIN_CACHE_DIR`), and `rain audit`.
+5. **External Lean kernel (when `--verify-lean` is used):** Lean `v4.36.0` (`lean-toolchain`), constrained to constructive/`propext` axioms and checked by `formal/kernel_check.py --test-tamper`.
+6. **Linked foreign code (`with Ffi`):** Every `extern` C symbol listed in `rain.ffi.json` is an **unchecked trust edge** for memory safety and side effects; Rain pins its source/archive/header digests and blocks init constructors, but cannot prove the C body safe.
+
+---
+
+## 3. Explicit Non-Guarantees
+
+Rain explicitly does **not** claim to prevent:
+
+- **Arbitrary functional bugs:** Rain's static proofs cover memory, linearity, regions, effects, and bounds/overflow safety—not domain-specific postconditions (e.g., that a sorting algorithm preserves a permutation or a distributed protocol preserves linearizability). Use `rain test`, `rain sim` VOPR, and differential testing for functional correctness.
+- **Stack exhaustion or OS OOM kills:** Recursive call depth and heap limits depend on host OS configuration; `isolate` catches Rain runtime traps, not arbitrary OS `SIGKILL` or kernel OOM-killer terminations.
+- **Foreign C undefined behavior:** Any `with Ffi` C function can corrupt process memory, bypass Rain's effect system, or trigger UB. Always audit the `ffi` section of `rain audit --json`.
+- **Constant-time / side-channel security:** `slice_ct_eq` provides constant-time byte comparison, but Rain does not verify general timing or microarchitectural side-channel freedom across compiled programs.
+- **Hostile build environments:** Compromised `$RAIN_CACHE_DIR`, host compilers (`clang`), or unpinned local build scripts are outside the threat model.
+
+---
+
+## 4. Auditing Any Binary with `rain audit`
+
+Before shipping or deploying a Rain service, inspect its trust surface in one command:
+
+```bash
+# Human-readable trust receipt
+rain audit examples/workloads/http_gateway.rain
+
+# Machine-readable JSON trust receipt including Wuffs/LUF certificate counts
+rain audit --json --certs examples/workloads/http_gateway.rain
+
+# Full audit including Lean 4 verification of emitted Wuffs/LUF certificates
+rain audit --json --certs --verify-lean examples/workloads/http_gateway.rain
+```
+
+`rain audit` exits non-zero if `rainc check` fails, any `rain.ffi.json` SHA-256 digest is stale/tampered, `--certs` emission fails `R902` completeness, or `--verify-lean` fails Lean 4 kernel checking.
