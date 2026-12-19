@@ -212,6 +212,31 @@ pub fn obj_entry_at(doc: read JsonDoc, obj_idx: Int, pos: Int) -> Result(JsonEnt
     }
 }
 
+pub fn has_duplicate_keys(doc: read JsonDoc) -> Result(Bool, JsonError) {
+    let n_nodes = list_len(read doc.nodes)
+    for i in 0 .. n_nodes {
+        let v = try map_err(list_get(read doc.nodes, i), json_list_error)
+        match v {
+            JsonVal.JObj(start, cnt) => {
+                if cnt > 1 {
+                    with var seen = try map_err(set_new(Bytes, cnt), json_oom) {
+                        for k in 0 .. cnt {
+                            let ent = try map_err(list_get(read doc.obj_entries, start +% k), json_list_error)
+                            let inserted = try map_err(set_add(inout seen, ent.key), json_oom)
+                            if not inserted {
+                                return ok(true)
+                            }
+                        }
+                    } close set_free(take seen)
+                }
+            }
+            _ => {
+            }
+        }
+    }
+    return ok(false)
+}
+
 pub fn arr_len(doc: read JsonDoc, arr_idx: Int) -> Result(Int, JsonError) {
     let v = try map_err(list_get(read doc.nodes, arr_idx), json_list_error)
     match v {
@@ -1046,11 +1071,15 @@ test "std json rfc8259 parse encode and rejects" {
     } close free_doc(take doc)
     let mixed = str_slice("{\"a\":1,\"b\":{\"x\":2,\"y\":3},\"c\":[4,5],\"d\":\"tail\"}")
     with var mdoc = try map_err(parse(mixed), json_err_code) {
+        expect(not try map_err(has_duplicate_keys(read mdoc), json_err_code))
         with var mout = try buf_new(128) {
             try map_err(encode(read mdoc, inout mout), json_err_code)
             expect(slice_eq(try buf_slice(read mout, 0, buf_len(read mout)), mixed))
         } close buf_free(take mout)
     } close free_doc(take mdoc)
+    with var ddoc = try map_err(parse(str_slice("{\"a\":1,\"b\":{\"x\":2,\"x\":3}}")), json_err_code) {
+        expect(try map_err(has_duplicate_keys(read ddoc), json_err_code))
+    } close free_doc(take ddoc)
     match parse(str_slice("[1, 2,]")) {
         ok(d) => {
             free_doc(take d)

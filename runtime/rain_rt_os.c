@@ -1445,20 +1445,69 @@ RainRes_Int_Int rain_proc_run(
     return (RainRes_Int_Int){ .is_ok = true, .ok = code };
 #endif
 }
-typedef struct { uint8_t data[1024]; uint32_t len, pos; } Rain_MockLine;
-typedef struct { Rain_MockLine lines[16]; uint32_t head, tail; } Rain_MockInput;
-_Thread_local Rain_MockInput g_rain_mock_input_tls;
+enum { RAIN_MOCK_LINE_CAP = 64u, RAIN_MOCK_LINE_MAX_BYTES = 16777216u };
+typedef struct { uint8_t *data; uint32_t len, pos; } Rain_MockLine;
+typedef struct {
+    Rain_MockLine lines[RAIN_MOCK_LINE_CAP]; uint32_t head, tail;
+} Rain_MockInput;
+static pthread_key_t g_rain_mock_input_key;
+static pthread_once_t g_rain_mock_input_once = PTHREAD_ONCE_INIT;
+static Rain_MockInput g_rain_mock_input_main;
+static pthread_t g_rain_mock_main_tid;
+static bool g_rain_mock_main_init = false;
+static void rain_mock_input_clear(Rain_MockInput *input) {
+    if (!input) return;
+    for (uint32_t i = 0u; i < RAIN_MOCK_LINE_CAP; i++) {
+        free(input->lines[i].data);
+        input->lines[i].data = NULL;
+        input->lines[i].len = 0u;
+        input->lines[i].pos = 0u;
+    }
+    input->head = 0u;
+    input->tail = 0u;
+}
+static void rain_mock_input_drop(void *p) {
+    rain_mock_input_clear((Rain_MockInput *)p);
+    free(p);
+}
+static void rain_mock_input_atexit(void) { rain_mock_input_clear(&g_rain_mock_input_main); }
+static void rain_mock_input_key_init(void) {
+    (void)pthread_key_create(&g_rain_mock_input_key, rain_mock_input_drop);
+    g_rain_mock_main_tid = pthread_self();
+    g_rain_mock_main_init = true;
+    (void)atexit(rain_mock_input_atexit);
+}
 static Rain_MockInput *rain_stdio_mock_input(void) {
-    if (!rain_fiber_active()) return &g_rain_mock_input_tls;
-    return rain_fiber_local(RAIN_SLOT_INPUT, sizeof(Rain_MockInput), NULL, NULL);
+    if (rain_fiber_active()) {
+        return rain_fiber_local(RAIN_SLOT_INPUT, sizeof(Rain_MockInput),
+                                NULL, rain_mock_input_drop);
+    }
+    (void)pthread_once(&g_rain_mock_input_once, rain_mock_input_key_init);
+    if (g_rain_mock_main_init && pthread_equal(pthread_self(), g_rain_mock_main_tid)) {
+        return &g_rain_mock_input_main;
+    }
+    Rain_MockInput *in = (Rain_MockInput *)pthread_getspecific(g_rain_mock_input_key);
+    if (!in) {
+        in = (Rain_MockInput *)calloc(1u, sizeof(Rain_MockInput));
+        if (!in) abort();
+        (void)pthread_setspecific(g_rain_mock_input_key, in);
+    }
+    return in;
 }
 int rain_stdio_mock_push_input(const Rain_Bytes *line) {
     Rain_MockInput *input = rain_stdio_mock_input();
-    uint32_t next = (input->tail + 1u) % 16u;
+    uint32_t next = (input->tail + 1u) % RAIN_MOCK_LINE_CAP;
     if (next == input->head) return 0;
-    uint32_t n = rain_bytes_raw_len(line); if (n > 1024u) n = 1024u;
+    uint32_t n = rain_bytes_raw_len(line);
+    if (n > RAIN_MOCK_LINE_MAX_BYTES) n = RAIN_MOCK_LINE_MAX_BYTES;
     Rain_MockLine *tail = &input->lines[input->tail];
-    if (n > 0u) memcpy(tail->data, rain_bytes_ptr(line), n);
+    free(tail->data);
+    tail->data = NULL;
+    if (n > 0u) {
+        tail->data = (uint8_t *)malloc((size_t)n);
+        if (!tail->data) return 0;
+        memcpy(tail->data, rain_bytes_ptr(line), n);
+    }
     tail->pos = 0u; tail->len = n; input->tail = next;
     return 0;
 }
@@ -1471,13 +1520,19 @@ RainRes_Int_Int rain_stdio_read_line(Rain_ByteBuf *buf, int64_t max_b) {
         Rain_MockLine *ml = &input->lines[input->head];
         uint32_t left = ml->len - ml->pos;
         uint32_t n = left < (uint32_t)max_b ? left : (uint32_t)max_b;
-        const uint8_t *start = ml->data + ml->pos;
-        const uint8_t *nl = memchr(start, '\n', n);
+        const uint8_t *start = ml->data ? ml->data + ml->pos : NULL;
+        const uint8_t *nl = (start && n > 0u) ? memchr(start, '\n', n) : NULL;
         if (nl) n = (uint32_t)(nl - start) + 1u;
         if (!rain_buf_grow(buf, n)) return (RainRes_Int_Int){ .err = 2 };
         if (n > 0u) memcpy(buf->data + buf->len, start, n);
         buf->len += n; ml->pos += n;
-        if (ml->pos == ml->len) input->head = (input->head + 1u) % 16u;
+        if (ml->pos == ml->len) {
+            free(ml->data);
+            ml->data = NULL;
+            ml->len = 0u;
+            ml->pos = 0u;
+            input->head = (input->head + 1u) % RAIN_MOCK_LINE_CAP;
+        }
         return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)n };
     }
     if (g_rain_caps.stdio_h != RAIN_CAP_OS) return (RainRes_Int_Int){ .err = 9 };

@@ -418,25 +418,36 @@ pub fn decode_chunked[r](src: Slice(r), out: inout ByteBuf) -> Result(Int, HttpE
     return ok(total)
 }
 
-pub fn header_get[r, s](headers_block: Slice(r), name: Slice(s)) -> Result(Slice(r), HttpError) {
+pub value struct HttpHeaderMatch[r] {
+    val: Slice(r),
+    next_pos: Int
+}
+
+pub fn header_get_from[r, s](headers_block: Slice(r), name: Slice(s), start_pos: Int) -> Result(HttpHeaderMatch(r), HttpError) {
     let n = slice_len(headers_block)
     let nlen = slice_len(name)
-    if nlen == 0 {
+    if nlen == 0 or start_pos < 0 {
         return err(HttpError.HeaderNotFound)
     }
-    var pos = 0
+    var pos = start_pos
     while pos < n {
-        let col = pos +% nlen
-        if col >= 0 and col < n and headers_block[col] == 58 {
-            if slice_eq_ci_at(headers_block, pos, name, nlen) {
-                var le = n
-                match slice_find_byte(headers_block, col +% 1, 13) {
-                    ok(cr) => {
-                        le = cr
-                    }
-                    err(_) => {
-                    }
+        var next_line = n
+        var le = n
+        match slice_find_byte(headers_block, pos, 13) {
+            ok(cr) => {
+                if cr == pos {
+                    break
                 }
+                le = cr
+                next_line = cr +% 2
+            }
+            err(_) => {
+                next_line = n
+            }
+        }
+        let col = pos +% nlen
+        if col >= 0 and col < le and col < n and headers_block[col] == 58 {
+            if slice_eq_ci_at(headers_block, pos, name, nlen) {
                 var lo = col +% 1
                 while lo >= 0 and lo < le and lo < n {
                     let b = headers_block[lo]
@@ -456,22 +467,17 @@ pub fn header_get[r, s](headers_block: Slice(r), name: Slice(s)) -> Result(Slice
                     }
                     hi = hi -% 1
                 }
-                return ok(ssub(headers_block, lo, hi))
+                return ok(HttpHeaderMatch { val: ssub(headers_block, lo, hi), next_pos: next_line })
             }
         }
-        match slice_find_byte(headers_block, pos, 13) {
-            ok(cr) => {
-                if cr == pos {
-                    break
-                }
-                pos = cr +% 2
-            }
-            err(_) => {
-                break
-            }
-        }
+        pos = next_line
     }
     return err(HttpError.HeaderNotFound)
+}
+
+pub fn header_get[r, s](headers_block: Slice(r), name: Slice(s)) -> Result(Slice(r), HttpError) {
+    let m = try header_get_from(headers_block, name, 0)
+    return ok(m.val)
 }
 
 value struct HeaderPass {
@@ -1600,6 +1606,38 @@ test "http_rfc9112_smuggling_and_chunked" {
             match header_get(r.headers_block, str_slice("host")) {
                 ok(hv) => {
                     expect(slice_eq(hv, str_slice("right")))
+                }
+                err(_) => {
+                    expect(false)
+                }
+            }
+        }
+        err(_) => {
+            expect(false)
+        }
+    }
+    let multi_req = str_slice("GET / HTTP/1.1\r\nHost: h\r\nCookie: a=1\r\nX-Other: skip\r\ncookie: b=2\r\n\r\n")
+    match parse_request(multi_req) {
+        ok(r) => {
+            match header_get_from(r.headers_block, str_slice("Cookie"), 0) {
+                ok(m1) => {
+                    expect(slice_eq(m1.val, str_slice("a=1")))
+                    match header_get_from(r.headers_block, str_slice("Cookie"), m1.next_pos) {
+                        ok(m2) => {
+                            expect(slice_eq(m2.val, str_slice("b=2")))
+                            match header_get_from(r.headers_block, str_slice("Cookie"), m2.next_pos) {
+                                ok(_) => {
+                                    expect(false)
+                                }
+                                err(e) => {
+                                    expect(Eq.eq(read e, read HttpError.HeaderNotFound))
+                                }
+                            }
+                        }
+                        err(_) => {
+                            expect(false)
+                        }
+                    }
                 }
                 err(_) => {
                     expect(false)
