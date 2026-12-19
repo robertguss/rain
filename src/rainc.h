@@ -894,6 +894,8 @@ typedef struct {
 
 void build_impl_fn_name(const char *trait_name, const TypeRef *target_ty,
                         const char *method_name, char out[RAIN_IDENT_LEN_MAX]);
+const FnDef *find_lowered_impl_fn(const Program *prog, const char *trait_name,
+                                  const TypeRef *ty, const char *method_name);
 void resolve_trait_c_symbol(const Program *prog, const char *trait_name,
                             const TypeRef *target_ty, const char *method_name,
                             char out_sym[160]);

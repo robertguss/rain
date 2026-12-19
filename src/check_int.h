@@ -172,7 +172,9 @@ void clear_var_cown_neqs(Env *env, const char *name);
 void intersect_cown_neqs(Env *dst, const Env *other);
 void merge_arena_monotonic(Checker *ck, VarBind *dst, bool removed, bool infallible,
                            uint32_t line, uint32_t col);
-bool is_foreign_linear(const Program *prog, const StructDef *sd);
+const char *checker_active_module(const Checker *ck);
+bool checker_can_access_mod(const Checker *ck, const char *mod);
+bool is_foreign_linear(const Checker *ck, const StructDef *sd);
 bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
                                uint32_t effs, uint32_t *out_missing_eff);
 bool is_blocking_io_closer(const char *close_fn);

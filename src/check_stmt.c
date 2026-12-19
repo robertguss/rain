@@ -275,7 +275,7 @@ static TypeRef *check_lvalue_field(Checker *ck, Expr *lhs, const TypeRef *bt) {
         lhs->resolved_type = &TY_UNIT;
         return &TY_UNIT;
     }
-    if (is_foreign_linear(ck->prog, sd)) {
+    if (is_foreign_linear(ck, sd)) {
         diag_add(ck->dl, "R403", lhs->line, lhs->col,
                  "cannot mutate field of foreign linear struct",
                  "call the defining module's public functions instead");

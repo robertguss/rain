@@ -40,7 +40,13 @@ typedef struct {
     TypeRef *ret_inferred;
     bool depth_overflow;
     bool changed;
+    const char *cur_origin;
 } MonoCtx;
+
+static bool mono_in_foreign_gen(const MonoCtx *ctx) {
+    return ctx->cur_origin != NULL && ctx->cur_origin[0] != '\0' &&
+           strcmp(ctx->cur_origin, ctx->prog->module_name) != 0;
+}
 
 _Static_assert(RAIN_TYPE_PARAM_MAX <= RAIN_REGION_PARAM_MAX, "type params fit generic cap");
 
@@ -1255,11 +1261,18 @@ static TypeRef *rewrite_call_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
         }
         return sig->ret_type;
     }
+    if (mod[0] == '\0' && mono_in_foreign_gen(ctx)) {
+        if (find_gen_fn(ctx, ctx->cur_origin, name) != NULL ||
+            find_fn_def(ctx->prog, ctx->cur_origin, name) != NULL) {
+            strcpy(e->u.call.callee_mod, ctx->cur_origin);
+            mod = e->u.call.callee_mod;
+        }
+    }
     const FnDef *gf = find_gen_fn(ctx, mod, name);
     const FnDef *cf = gf == NULL ? find_fn_def(ctx->prog, mod, name) : NULL;
     const TraitDef *td = (mod[0] != '\0' && gf == NULL && cf == NULL)
                              ? find_trait_def(ctx->prog, mod) : NULL;
-    if (td != NULL && program_has_import(ctx->prog, mod)) {
+    if (td != NULL && (program_has_import(ctx->prog, mod) || mono_in_foreign_gen(ctx))) {
         bool has_m = false;
         for (uint32_t m = 0u; m < td->method_count; m++) {
             if (strcmp(td->methods[m].name, name) == 0) { has_m = true; break; }
@@ -1291,12 +1304,33 @@ static TypeRef *rewrite_call_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     return infer_builtin_mono(ctx, e, atys);
 }
 
-static void rewrite_closer(MonoCtx *ctx, const char *mod, char fn[RAIN_IDENT_LEN_MAX],
-                           TypeRef *arg_ty, uint32_t line, uint32_t col) {
+static void rewrite_closer(MonoCtx *ctx, char mod[RAIN_IDENT_LEN_MAX],
+                           char fn[RAIN_IDENT_LEN_MAX], TypeRef *arg_ty,
+                           uint32_t line, uint32_t col) {
     assert(ctx != NULL);
+    assert(mod != NULL);
     assert(fn != NULL);
+    if (mod[0] == '\0' && mono_in_foreign_gen(ctx)) {
+        if (find_gen_fn(ctx, ctx->cur_origin, fn) != NULL ||
+            find_fn_def(ctx->prog, ctx->cur_origin, fn) != NULL) {
+            strcpy(mod, ctx->cur_origin);
+        }
+    }
     const FnDef *gf = find_gen_fn(ctx, mod, fn);
-    if (gf == NULL) { return; }
+    if (gf == NULL) {
+        if (mod[0] != '\0' && arg_ty != NULL) {
+            const TraitDef *td = find_trait_def(ctx->prog, mod);
+            if (td != NULL) {
+                const FnDef *im = find_lowered_impl_fn(ctx->prog, td->name, arg_ty, fn);
+                if (im != NULL) {
+                    strcpy(mod, im->origin_module);
+                    strcpy(fn, im->name);
+                    ctx->changed = true;
+                }
+            }
+        }
+        return;
+    }
     TypeRef *bound[RAIN_TYPE_PARAM_MAX];
     memset(bound, 0, sizeof(bound));
     if (gf->param_count == 1u && arg_ty != NULL) {
@@ -1329,7 +1363,8 @@ static TypeRef *rewrite_field_or_idx(MonoCtx *ctx, Expr *e, MonoEnv *menv, uint3
     assert(e != NULL);
     if (e->kind == EX_FIELD) {
         if (e->u.field.base->kind == EX_TYPE_ARG &&
-            program_has_import(ctx->prog, e->u.field.base->u.type_arg_name)) {
+            (program_has_import(ctx->prog, e->u.field.base->u.type_arg_name) ||
+             mono_in_foreign_gen(ctx))) {
             const FnDef *mf = find_fn_def(ctx->prog, e->u.field.base->u.type_arg_name,
                                           e->u.field.field_name);
             if (mf != NULL) { return mono_fn_def_type(ctx, mf); }
@@ -1889,7 +1924,9 @@ static void mono_pass_once(MonoCtx *ctx) {
             Stmt **body = p->fns[i].body;
             uint32_t bcnt = p->fns[i].body_count;
             TypeRef *rty = p->fns[i].ret_type;
+            ctx->cur_origin = p->fns[i].origin_module;
             rewrite_block(ctx, body, bcnt, &menv, rty, 0u);
+            ctx->cur_origin = NULL;
         }
         ctx->scratch->offset_bytes = mark;
     }

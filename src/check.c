@@ -400,11 +400,29 @@ const char *expr_root_var(const Expr *expr) {
     return NULL;
 }
 
-bool is_foreign_linear(const Program *prog, const StructDef *sd) {
+const char *checker_active_module(const Checker *ck) {
+    assert(ck != NULL);
+    if (ck->cur_fn != NULL && ck->cur_fn->origin_module[0] != '\0') {
+        return ck->cur_fn->origin_module;
+    }
+    return ck->prog->module_name;
+}
+
+bool checker_can_access_mod(const Checker *ck, const char *mod) {
+    assert(ck != NULL);
+    if (program_has_import(ck->prog, mod)) { return true; }
+    if (strcmp(mod, checker_active_module(ck)) == 0) { return true; }
+    return ck->cur_fn != NULL && ck->cur_fn->gen_base[0] != '\0' &&
+           ck->cur_fn->origin_module[0] != '\0' &&
+           strcmp(ck->cur_fn->origin_module, ck->prog->module_name) != 0;
+}
+
+bool is_foreign_linear(const Checker *ck, const StructDef *sd) {
     if (sd == NULL || sd->kind != SK_LINEAR) {
         return false;
     }
-    return sd->origin_module[0] != '\0' && strcmp(sd->origin_module, prog->module_name) != 0;
+    const char *active = checker_active_module(ck);
+    return sd->origin_module[0] != '\0' && strcmp(sd->origin_module, active) != 0;
 }
 
 enum {
@@ -496,7 +514,7 @@ static TypeRef *check_expr_var(Checker *ck, Expr *e, Env *env, uint32_t effs,
             e->is_const_ref = true;
             return cd->type_ref;
         }
-        const FnDef *fn = find_fn_def(ck->prog, "", e->u.var_name);
+        const FnDef *fn = find_fn_def(ck->prog, checker_active_module(ck), e->u.var_name);
         if (fn != NULL) {
             return check_fn_ref_expr(ck, e, fn, effs);
         }
@@ -571,7 +589,7 @@ static TypeRef *check_struct_field_access(Checker *ck, const Expr *e, const Type
                  "access fields only on structs or WireView(T, r)");
         return &TY_UNIT;
     }
-    if (!is_wv && is_foreign_linear(ck->prog, sd)) {
+    if (!is_wv && is_foreign_linear(ck, sd)) {
         char msg[200];
         snprintf(msg, sizeof(msg), "cannot read field '%s' of foreign linear struct '%s'",
                  e->u.field.field_name, sd->name);
@@ -613,7 +631,7 @@ static TypeRef *check_struct_field_access(Checker *ck, const Expr *e, const Type
 static TypeRef *check_expr_field(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                                  uint32_t effs, ParamMode expect_mode) {
     if (e->u.field.base->kind == EX_TYPE_ARG &&
-        program_has_import(ck->prog, e->u.field.base->u.type_arg_name)) {
+        checker_can_access_mod(ck, e->u.field.base->u.type_arg_name)) {
         const FnDef *mf = find_fn_def(ck->prog, e->u.field.base->u.type_arg_name,
                                       e->u.field.field_name);
         if (mf != NULL) { return check_fn_ref_expr(ck, e, mf, effs); }
@@ -1003,7 +1021,7 @@ static TypeRef *check_expr_struct_lit(Checker *ck, Expr *e, Env *env,
         diag_add(ck->dl, "R307", e->line, e->col, msg, "declare struct before constructing it");
         return &TY_UNIT;
     }
-    if (is_foreign_linear(ck->prog, sd)) {
+    if (is_foreign_linear(ck, sd)) {
         char msg[200];
         snprintf(msg, sizeof(msg), "cannot construct foreign linear struct '%s' outside '%s'",
                  sd->name, sd->origin_module);
@@ -1806,7 +1824,8 @@ static TypeRef *check_expr_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
             return check_closure_call(ck, e, vb, env, ret_ty, effs);
         }
     }
-    if (e->u.call.callee_mod[0] != '\0' && !program_has_import(ck->prog, e->u.call.callee_mod)) {
+    if (e->u.call.callee_mod[0] != '\0' &&
+        !checker_can_access_mod(ck, e->u.call.callee_mod)) {
         char msg[180];
         snprintf(msg, sizeof(msg), "module '%s' is not imported", e->u.call.callee_mod);
         diag_add(ck->dl, "R401", e->line, e->col, msg, "add 'import ModuleName' at top of file");
@@ -1972,7 +1991,7 @@ static void check_stmt_unpack(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                  "check struct name");
         return;
     }
-    if (is_foreign_linear(ck->prog, sd)) {
+    if (is_foreign_linear(ck, sd)) {
         char msg[200];
         snprintf(msg, sizeof(msg), "cannot destructure foreign linear struct '%s' outside '%s'",
                  sd->name, sd->origin_module);
@@ -2112,6 +2131,9 @@ void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
                        const TypeRef *res_ty, uint32_t effs, uint32_t line, uint32_t col) {
     assert(ck != NULL);
     const FnDef *cfn = find_fn_def(ck->prog, cmod, cfn_name);
+    if (cfn == NULL && cmod[0] == '\0') {
+        cfn = find_fn_def(ck->prog, checker_active_module(ck), cfn_name);
+    }
     bool valid = cfn != NULL && cfn->param_count == 1u &&
                  cfn->params[0].mode == MODE_TAKE && type_eq(cfn->params[0].type_ref, res_ty);
     if (!valid) {
@@ -2962,8 +2984,8 @@ static void check_ffi_extern_sig(Checker *ck, const FnDef *fn) {
     }
 }
 
-static const FnDef *find_lowered_impl_fn(const Program *prog, const char *trait_name,
-                                         const TypeRef *ty, const char *method_name) {
+const FnDef *find_lowered_impl_fn(const Program *prog, const char *trait_name,
+                                  const TypeRef *ty, const char *method_name) {
     if (prog == NULL || ty == NULL) { return NULL; }
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Slice") == 0) {
