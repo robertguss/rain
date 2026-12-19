@@ -344,6 +344,15 @@ static void emit_ref(RefWalker *rw, const Token *id, const char *name, const cha
     putchar('}');
 }
 
+static void emit_builtin_ref(RefWalker *rw, const Token *id, const char *name) {
+    if (!rw->first) { putchar(','); }
+    rw->first = false;
+    fputs("{\"name\":", stdout);
+    json_print_string(name);
+    printf(",\"kind\":\"builtin\",\"line\":%u,\"col\":%u,\"def_module\":\"builtin\"}",
+           id->line, id->col);
+}
+
 static void symbol_ref(RefWalker *rw, const Expr *e) {
     uint32_t i = token_index(rw, e->line, e->col);
     if (i >= rw->count) { return; }
@@ -365,6 +374,7 @@ static void symbol_ref(RefWalker *rw, const Expr *e) {
     if (e->kind == EX_CALL || e->kind == EX_FN_REF) {
         const FnDef *f = find_fn_def(rw->prog, mod, name);
         if (f != NULL) { emit_ref(rw, id, name, "function", TK_FN, f->origin_module, f->line); }
+        else if (e->kind == EX_CALL && e->u.call.is_builtin) { emit_builtin_ref(rw, id, name); }
     } else if (e->kind == EX_STRUCT_LIT) {
         const StructDef *s = find_struct_def(rw->prog, name);
         if (s != NULL) { emit_ref(rw, id, name, "struct", TK_STRUCT, s->origin_module, s->line); }

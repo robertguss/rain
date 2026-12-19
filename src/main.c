@@ -164,6 +164,12 @@ static Program *parse_iface_source(RainArena *arena, char *src, size_t len, cons
 }
 
 static void load_ifaces(RainArena *arena, Program *prog, const CliArgs *cli, DiagList *dl) {
+    const char **loaded = NULL;
+    if (cli->iface_count > 0u) {
+        loaded = (const char **)arena_alloc(
+            arena, sizeof(const char *) * (size_t)cli->iface_count);
+    }
+    uint32_t loaded_count = 0u;
     for (uint32_t i = 0u; i < cli->iface_count; i++) {
         size_t ilen = 0u;
         char *isrc = read_source_into_arena(arena, cli->ifaces[i], &ilen);
@@ -175,7 +181,20 @@ static void load_ifaces(RainArena *arena, Program *prog, const CliArgs *cli, Dia
         const char *origin = NULL;
         Program *iface = parse_iface_source(arena, isrc, ilen, cli->ifaces[i], &origin, dl);
         if (dl->count != 0u || iface == NULL) { return; }
+        for (uint32_t j = 0u; j < loaded_count; j++) {
+            if (strcmp(loaded[j], iface->module_name) == 0) {
+                char msg[160];
+                snprintf(msg, sizeof(msg),
+                         "duplicate imported module name '%s' across distinct files",
+                         iface->module_name);
+                diag_add(dl, "R401", 1u, 1u, msg,
+                         "rename one of the colliding modules so module names are unique");
+                return;
+            }
+        }
+        loaded[loaded_count++] = iface->module_name;
         merge_imported_iface(arena, prog, iface, dl);
+        if (dl->count != 0u) { return; }
         for (uint32_t m = 0u; m < prog->import_count; m++) {
             if (strcmp(prog->imports[m], iface->module_name) == 0) {
                 prog->import_sources[m] = origin;

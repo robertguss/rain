@@ -2114,6 +2114,15 @@ void merge_imported_iface(RainArena *arena, Program *prog, const Program *iface,
     assert(prog != NULL);
     assert(iface != NULL);
     assert(dl != NULL);
+    if (strcmp(iface->module_name, prog->module_name) == 0) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "imported module '%s' collides with current module name",
+                 iface->module_name);
+        diag_add(dl, "R401", 1u, 1u, msg,
+                 "rename the local module to avoid shadowing an imported or stdlib module");
+        return;
+    }
     merge_imported_enums_consts(arena, prog, iface, dl);
     merge_imported_traits_impls(arena, prog, iface, dl);
     for (uint32_t i = 0u; i < iface->struct_count; i++) {

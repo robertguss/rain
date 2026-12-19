@@ -1797,6 +1797,7 @@ TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRe
 static TypeRef *check_expr_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
     TypeRef *builtin_ret = NULL;
     if (check_builtin_call(ck, e, env, ret_ty, effs, &builtin_ret)) {
+        e->u.call.is_builtin = true;
         return builtin_ret;
     }
     if (e->u.call.callee_mod[0] == '\0') {
@@ -3772,8 +3773,10 @@ static void check_one_struct_decl(Checker *ck, const StructDef *sd) {
                            (sub != NULL && sub->wire_endian != WIRE_NONE);
             if (!ok_wire) {
                 diag_add(ck->dl, "R303", sd->fields[f].line, 1u,
-                         "wire struct fields must be compact widths (u8..i64) or wire structs",
-                         "use u8, u16, u32, i8, i16, i32, i64, or nested wire struct");
+                         "wire struct fields must be compact widths (u8..i64, f32, f64)"
+                         " or wire structs",
+                         "use u8, u16, u32, i8, i16, i32, i64, f32, f64,"
+                         " or nested wire struct");
             }
         }
         check_decl_type_wf(ck, ft, sd->region_params,

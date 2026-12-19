@@ -70,7 +70,7 @@ void __tsan_destroy_fiber(void *);
 #else
 #define RAIN_FIBER_NOINSTRUMENT __attribute__((no_sanitize("address", "thread")))
 #endif
-enum { RAIN_FIBER_STACK_BYTES = 64u * 1024u };
+enum { RAIN_FIBER_STACK_BYTES = 256u * 1024u };
 typedef struct {
     void *mapping; size_t mapping_size; uint8_t *bottom; size_t size;
 } Rain_FiberStack;
