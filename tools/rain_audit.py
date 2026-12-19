@@ -56,15 +56,17 @@ def run_check_step(
     return True, sites, [], cert_file, cert_dir
 
 
-def verify_lean_certs(cert_file: pathlib.Path) -> Tuple[bool, Optional[str]]:
+def verify_lean_certs(
+    cert_file: pathlib.Path, source_path: Optional[pathlib.Path] = None
+) -> Tuple[bool, Optional[str]]:
     checker = REPO_ROOT / "formal" / "check_certs.py"
     if not checker.is_file():
         return False, f"Lean certificate checker not found at {checker}"
-    res = subprocess.run(
-        [sys.executable, "-B", str(checker), str(cert_file)],
-        capture_output=True,
-        text=True,
-    )
+    cmd = [sys.executable, "-B", str(checker)]
+    if source_path is not None:
+        cmd += ["--source", str(source_path)]
+    cmd.append(str(cert_file))
+    res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         msg = (res.stderr or res.stdout).strip()
         return False, f"Lean certificate check failed: {msg[:400]}"
@@ -149,7 +151,7 @@ def compute_trust_receipt(
     lean_verified = False
     try:
         if check_ok and verify_lean and cert_file is not None:
-            lean_ok, lean_err = verify_lean_certs(cert_file)
+            lean_ok, lean_err = verify_lean_certs(cert_file, source_path=entry)
             lean_verified = lean_ok
             if not lean_ok and lean_err:
                 errors.append(lean_err)
