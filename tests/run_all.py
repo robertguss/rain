@@ -6147,6 +6147,20 @@ def run_isolated_job(
     return label, time.monotonic() - t0
 
 
+def check_cert_provenance_tamper(cache_dir: pathlib.Path) -> None:
+    result = run_cmd(
+        [sys.executable, "-B", "formal/check_certs.py", "--test-provenance-tamper"],
+        env={"RAIN_CACHE_DIR": str(cache_dir)},
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"cert_provenance_tamper regressions: {result.stdout}\n{result.stderr}"
+        )
+    out = result.stdout.strip()
+    if out:
+        print(out, flush=True)
+
+
 def run_subprocess_suite(suite: str, extra: List[str], cache_dir: pathlib.Path) -> None:
     result = run_cmd(
         [sys.executable, "-B", f"tests/{suite}", *extra],
@@ -6340,6 +6354,11 @@ def main() -> int:
             ("test_audit.py", lambda c: run_subprocess_suite("test_audit.py", [], c)),
             ("test_proof_diag.py", lambda c: run_subprocess_suite("test_proof_diag.py", [], c)),
             ("test_twin_specs.py", lambda c: run_subprocess_suite("test_twin_specs.py", [], c)),
+            (
+                "test_diff_fuzz.py",
+                lambda c: run_subprocess_suite("test_diff_fuzz.py", ["--count", "30"], c),
+            ),
+            ("cert_provenance_tamper", check_cert_provenance_tamper),
             ("lru_cache_eviction", lambda _c: check_lru_cache_eviction()),
             ("zero_comments", lambda _c: audit_zero_comments()),
             ("tiger_style", lambda _c: audit_tiger_style()),
