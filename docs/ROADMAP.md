@@ -1,12 +1,12 @@
 # Rain Roadmap
 
-This document is the locked macro remediation roadmap for Rain (`0.10.0`, unbounded pre-1.0 SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Historical phase logs, pressure-test reports, and pre-Stage-0 spikes remain available in git history.
+This document is the locked macro remediation roadmap for Rain (`0.11.0`, unbounded pre-1.0 SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Historical phase logs, pressure-test reports, and pre-Stage-0 spikes remain available in git history.
 
 **Execution rule:** Each phase below receives its own deep-dive `/plan` before execution. No phase closes until its exit gates pass with automated positive and negative verification, and living docs (`README.md`, `AGENTS.md`, `docs/CHARTER.md`, `docs/REFERENCE.md`, `docs/STYLE.md`, `docs/ROADMAP.md`) are updated to match the resulting code.
 
 ---
 
-## Current Baseline (`0.10.0`)
+## Current Baseline (`0.11.0`)
 
 - **Working core:** Zero-dependency C17 Stage-0 compiler (`22` `src/*.c` modules with declarative `211`-entry builtin registry, high-water `RainArena` scratch tracking, AST/handler-aware `rainc inspect --json`, and multi-module `--emit-certs` with `R902` site completeness), extracted C17 runtime archive (`11` `runtime/*.c` modules with `Evented` `epoll`/`kqueue` reactor, zero `--release` alloc atomics, Linux `close_range`/`/proc/self/fd` `proc_run` fallback, offloaded DNS across all addr-based net calls, unified `1,048,576` FD ceiling, 2-VMA bottom-guard fiber stacks, and fail-loud `RAIN_SIM_EV_MAX` overflow), global content-addressed LRU cache (`~/.cache/rain`, `0` bytes repo bloat), relocatable CLI (`bin/rain`, `tools/install_prefix.py`, `packaging/homebrew/rain.rb`), cached/debounced `rain lsp` with unqualified completions, compiler-backed `rain diff` with body handler escalation auditing, schema-validated/timed `rain mcp`, separate `site/build.py` docs builder, audited FFI manifest/constructor/FP-state checks, entry-module OS capability enforcement, uninstantiated generic template checking, GNU Bison IELR(1) conflict-freedom oracle with differential `src/parse.c` parity, `38` locked Lean 4 theorems (`33` core proofs + `5` structural lemmas, `18` tamper checks), strengthened dual TLA+ TLC models (`4` negative ablations), reproducible `benchmarks/` harness, `12` general-purpose pure-Rain `std/` modules, `43` examples passing under ASan/UBSan/TSan and mutation-tested VOPR simulation, and a `~2` minute `--tier fast` verification loop (`140.5s` with all Phase 0–3 suites).
 - **Remediation status:** Phases 0–4 complete. Phase 4 locked the decision to keep the zero-dependency C17 Stage-0 `rainc` as Rain's sole compiler and defer self-hosting until real-world external dogfooding stabilizes the language.
@@ -145,6 +145,20 @@ Driven directly by 17,686 LOC of standalone systems dogfooding (`drain` 8,203 LO
   - Replaced fixed `4,096`-event and `64 KiB`-file `rain sim` ceilings with configurable `--max-events` (`64..262144`) and `--max-file-bytes` (`1024..16777216`) backed by dynamically allocated, leak-free sim trace arrays, arbitrary-width hex fault masks (`--mask` / `--shrink`), and lazily grown heap VFS buffers (`runtime/rain_rt_sim.c`, `tools/rain_sim.py`, `tools/rain_mcp.py`).
   - Added `rain test --filter <substr>` (`src/emit_c.c`, `tools/rain.py`, `tools/rain_mcp.py`), `errdefer` + `R106` `match read` quick-fix code action in `tools/rain_lsp.py`, formatter/TextMate grammar updates, and Neovim/Helix/Zed/VS Code setup guides (`editors/vscode/README.md`).
   - Wired permanent regression suite [`tests/pr19_v010_ergonomics.py`](../tests/pr19_v010_ergonomics.py) into `tests/run_all.py` and bumped `RAIN_VERSION` to `0.10.0`.
+
+### Phase E — Trust & Rigor, Differential Verification & HTTP Fast Path (`v0.11.0`) *(Complete)*
+
+- [x] **Explicit Threat Model & Binary Trust Receipts (`docs/THREAT_MODEL.md`, `tools/rain_audit.py`):**
+  - Published [`docs/THREAT_MODEL.md`](THREAT_MODEL.md) with a Guarantee-vs-Evidence matrix, Stage-0 TCB boundary, and explicit non-guarantees.
+  - Shipped `rain audit [--json] [--certs] [--verify-lean] [FILE]` (`rain.trust_receipt.v1`) plus the `rain_audit` MCP tool (`tools/rain_audit.py`, `tools/rain_mcp.py`, `tests/test_audit.py`).
+- [x] **Structured Proof-Goal Diagnostics (`src/rainc.h`, `src/base.c`, `src/interval.c`, `tools/rain_lsp.py`):**
+  - Attached arena-allocated `ProofGoal` payloads (`obligation`, `established`, `missing`) to all `R503`/`R504`/`R505` proof-failure sites across JSON, text, LSP, and MCP outputs (`tests/test_proof_diag.py`).
+- [x] **Twin-Spec Stdlib Verification, Trait Laws & `std.Http` `2.77×` Speedup (`std/http.rain`, `tests/test_twin_specs.py`):**
+  - Fused `std.Http.parse_request` into a single-pass RFC 9112 parser with 64-bit bitmask `is_tchar` and `memchr`-backed `header_get` (`83.0 ms` -> `30.0 ms`, `2.77×` faster), plus 6-language benchmark suite (`docs/BENCHMARKS.md`).
+  - Added compiled sanitized twin-spec suites for `std.Http` (2,024 cases), `std.Json` (507 docs), `std.Sort` (100 cases), `Map` (5,000 ops), and `Eq`/`Hash`/`Ord` trait laws + 2 negative controls.
+- [x] **Independent Core Evaluator, 3-Way Differential Fuzzer & Certificate Provenance Hardening (`tests/ref_eval.py`, `tests/test_diff_fuzz.py`, `src/base.c`, `src/interval.c`, `formal/check_certs.py`):**
+  - Built zero-dependency operational semantics evaluator (`tests/ref_eval.py`) and 3-way differential fuzzer asserting `ref_eval(src) == native(--sanitize -O0) == native(--release -O3)` plus operator-mutation negative control.
+  - Added C17 FIPS 180-4 `source_sha256` + per-certificate `prov` guard/version metadata in `src/interval.c` and independent provenance + site-completeness verification + 4-control `--test-provenance-tamper` self-test in `formal/check_certs.py`.
 
 ---
 

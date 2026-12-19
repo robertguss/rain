@@ -61,6 +61,6 @@ Rain uses **unbounded pre-1.0 Semantic Versioning (`0.<minor>.<patch>`)** modele
 - **Release cadence:**
   - `0.<minor>.0` marks major architectural milestones.
   - `0.<minor>.<patch>` covers incremental fixes, soundness patches, tooling updates, and non-milestone slices.
-  - Unreleased development commits carry a `-dev` suffix between tagged releases (current release: `0.10.0`).
+  - Unreleased development commits carry a `-dev` suffix between tagged releases (current release: `0.11.0`).
 - **Single source of truth:** `RAIN_VERSION` in [`tools/rain.py`](../tools/rain.py) is the sole canonical version string shared across `rain version`, `rain lsp`, and `rain mcp`.
 - **`1.0.0` graduation gate:** `1.0.0` is never an automatic bump. It requires explicit human sign-off once soundness, runtime resilience, standard library APIs, and external-user stability are proven over time.

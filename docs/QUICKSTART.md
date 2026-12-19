@@ -1,4 +1,4 @@
-# Rain Quickstart & Known Limits (`0.11.0-dev`)
+# Rain Quickstart & Known Limits (`0.11.0`)
 
 Get from zero to a statically checked native binary with mechanized core models, deterministic fault simulation, and audited C-ABI FFI in ~15 minutes. See [`docs/THREAT_MODEL.md`](THREAT_MODEL.md) for the exact verification boundary and run `rain audit --json` to inspect any binary's trust surface.
 
@@ -17,10 +17,10 @@ rain version
 
 ### Prebuilt Relocatable Tarball (No Homebrew)
 
-Download the archive for your host from [GitHub Releases](https://github.com/robertguss/rain/releases) (`rain-v0.10.0-aarch64-macos.tar.gz` or `rain-v0.10.0-x86_64-linux.tar.gz`):
+Download the archive for your host from [GitHub Releases](https://github.com/robertguss/rain/releases) (`rain-v0.11.0-aarch64-macos.tar.gz` or `rain-v0.11.0-x86_64-linux.tar.gz`):
 
 ```bash
-VER=v0.10.0
+VER=v0.11.0
 TARGET=x86_64-linux
 curl -fsSLO "https://github.com/robertguss/rain/releases/download/${VER}/rain-${VER}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/robertguss/rain/releases/download/${VER}/SHA256SUMS.txt"
@@ -235,7 +235,7 @@ rain ffi pin --check
 
 ## 7. Known Limits
 
-Rain `0.10.0` is an **experimental pre-1.0 release** (unbounded `0.<minor>.<patch>` SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Be aware of these current boundaries before adopting it:
+Rain `0.11.0` is an **experimental pre-1.0 release** (unbounded `0.<minor>.<patch>` SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Be aware of these current boundaries before adopting it:
 
 1. **Syntax and `std/` APIs are not frozen.** Breaking improvements may land between `0.x` releases until an explicit human `1.0.0` decision.
 2. **Platforms:** **macOS (Apple Silicon & Intel) and Linux** only. Windows is not supported.
