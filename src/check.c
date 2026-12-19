@@ -3237,7 +3237,10 @@ static bool cg_maybe_fn_init(const CgBuild *b, const Expr *e) {
     if (e->resolved_type != NULL) { return type_is_fn(e->resolved_type); }
     return e->kind == EX_CLOSURE || e->kind == EX_FN_REF ||
            (e->kind == EX_FIELD && e->u.field.base->kind == EX_TYPE_ARG) ||
-           (e->kind == EX_VAR && (cg_is_local(b, e->u.var_name) || cg_flag_ref(b, e) != NULL));
+           (e->kind == EX_VAR &&
+            (cg_is_local(b, e->u.var_name) ||
+             cg_param_index(b, e->u.var_name) != UINT32_MAX ||
+             cg_flag_ref(b, e) != NULL));
 }
 
 static void cg_add_closer(CgBuild *b, const char *mod, const char *fn) {

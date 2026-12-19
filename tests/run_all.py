@@ -5158,14 +5158,15 @@ def check_v06a_closures(cache_dir: pathlib.Path) -> None:
             "R606",
             "module BadWhenHof\n"
             "fn apply(x: Int, f: fn(Int) -> Int) -> Int { return f(x) }\n"
-            "fn main() -> Int {\n"
+            "fn run(f: fn(Int) -> Int) -> Int {\n"
             "    with cown c = 1 {\n"
             "        when (inout c) {\n"
-            "            c = apply(c, |v| { return v +% 1 })\n"
+            "            c = apply(c, f)\n"
             "        }\n"
             "    }\n"
             "    return 0\n"
-            "}\n",
+            "}\n"
+            "fn main() -> Int { return 0 }\n",
         ),
         (
             "r608_outer_closure_in_isolate",
