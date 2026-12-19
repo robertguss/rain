@@ -414,8 +414,38 @@ def default_project_entry() -> pathlib.Path | None:
     proj = find_project_root()
     if proj is None:
         return None
-    cand = project_src_dir(proj) / "main.rain"
+    base = proj.resolve()
+    src_dir = project_src_dir(proj)
+    try:
+        meta = tomllib.loads((base / "rain.toml").read_text(encoding="utf-8"))
+        pkg = meta.get("package", {})
+        entry_rel = pkg.get("entry") if isinstance(pkg, dict) else None
+        if isinstance(entry_rel, str) and entry_rel and "\x00" not in entry_rel:
+            for root_dir in (base, src_dir):
+                raw = root_dir / entry_rel
+                if raw.is_symlink():
+                    continue
+                cand = raw.resolve()
+                if cand.is_relative_to(base) and cand.is_file():
+                    return cand
+            return None
+    except (OSError, tomllib.TOMLDecodeError):
+        pass
+    cand = src_dir / "main.rain"
     return cand if cand.is_file() else None
+
+
+def discover_project_sources() -> List[pathlib.Path]:
+    proj = find_project_root()
+    if proj is None:
+        return []
+    src_dir = project_src_dir(proj)
+    if not src_dir.is_dir():
+        return []
+    return [
+        p for p in sorted(src_dir.rglob("*.rain"))
+        if p.is_file() and not p.is_symlink()
+    ]
 
 
 TEST_DECL_RE = re.compile(r'^\s*test\s+"', re.MULTILINE)
@@ -1780,6 +1810,62 @@ def run_check(
             cert_dir_ctx.cleanup()
 
 
+def run_check_targets(
+    rainc: pathlib.Path,
+    root: pathlib.Path,
+    targets: List[pathlib.Path],
+    as_json: bool,
+    forbid_comments: bool = False,
+    emit_certs: pathlib.Path | None = None,
+) -> int:
+    if len(targets) == 1:
+        return run_check(
+            rainc,
+            root,
+            targets[0],
+            as_json,
+            forbid_comments=forbid_comments,
+            emit_certs=emit_certs,
+        )
+    if emit_certs is not None:
+        print("rain check: --emit-certs requires a single entry file", file=sys.stderr)
+        return 2
+    pinned: Set[str] = pin_rainc(root, rainc)
+    iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
+    checked: Set[pathlib.Path] = set()
+    checked_files: List[str] = []
+    for src_path in targets:
+        order, deps_map = collect_module_order(src_path)
+        for mod in order:
+            if mod in checked:
+                continue
+            dep_ifaces = [iface_cache[d] for d in transitive_deps(mod, deps_map)]
+            if mod not in iface_cache:
+                iface_cache[mod] = ensure_iface(
+                    rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments
+                )
+            m_args = [str(rainc), "check", "--mode", "obj"] + (["--json"] if as_json else [])
+            if forbid_comments:
+                m_args.append("--forbid-comments")
+            for ipath, _ in dep_ifaces:
+                m_args += ["-I", str(ipath)]
+            m_args.append(str(mod))
+            m_res = subprocess.run(m_args, capture_output=True, text=True)
+            if m_res.returncode != 0:
+                sys.stdout.write(m_res.stdout)
+                sys.stderr.write(m_res.stderr)
+                enforce_lru(root, pinned)
+                return m_res.returncode
+            checked.add(mod)
+            checked_files.append(str(mod))
+    if as_json:
+        print(json.dumps({"ok": True, "files": checked_files, "diagnostics": []}))
+    else:
+        print(f"OK ({len(checked_files)} modules)")
+    enforce_lru(root, pinned)
+    return 0
+
+
 def run_inspect(
     rainc: pathlib.Path,
     root: pathlib.Path,
@@ -2056,6 +2142,7 @@ def main() -> int:
         )
         return 2
     test_targets: List[pathlib.Path] = []
+    check_targets: List[pathlib.Path] = []
     if cmd == "test":
         if files:
             for item in files:
@@ -2078,14 +2165,27 @@ def main() -> int:
             return 2
     elif not files:
         entry = default_project_entry()
-        if entry is None:
+        if entry is not None:
+            files = [str(entry)]
+            check_targets = [entry]
+        elif cmd == "check":
+            check_targets = discover_project_sources()
+            if not check_targets:
+                print(
+                    "rain check: no Rain source file given and no rain.toml found "
+                    "in current or parent directories",
+                    file=sys.stderr,
+                )
+                return 2
+        else:
             print(
                 f"rain {cmd}: no Rain source file given and no rain.toml found "
                 "in current or parent directories",
                 file=sys.stderr,
             )
             return 2
-        files = [str(entry)]
+    else:
+        check_targets = [pathlib.Path(files[0])]
     root = cache_root()
     rainc = ensure_rainc(root, sanitize=sanitize)
     if cmd == "test":
@@ -2100,16 +2200,16 @@ def main() -> int:
             forbid_comments=forbid_comments,
             test_filter=test_filter,
         )
-    src_path = pathlib.Path(files[0])
     if cmd == "check":
-        return run_check(
+        return run_check_targets(
             rainc,
             root,
-            src_path,
+            check_targets,
             as_json,
             forbid_comments=forbid_comments,
             emit_certs=emit_certs,
         )
+    src_path = pathlib.Path(files[0])
     if cmd == "inspect":
         return run_inspect(rainc, root, src_path, forbid_comments=forbid_comments)
     if cmd == "build":

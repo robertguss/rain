@@ -211,6 +211,31 @@ def load_lock_hashes(lock_path: pathlib.Path) -> Dict[str, Tuple[str, str]]:
     return out
 
 
+def validate_pkg_subdir(pkg: str, raw: object) -> str:
+    if not isinstance(raw, str) or not raw or "\x00" in raw or "\\" in raw:
+        fail(f"git dependency '{pkg}' has invalid subdir")
+    if raw.startswith("/"):
+        fail(f"git dependency '{pkg}' subdir must be relative")
+    cleaned = raw[:-1] if raw.endswith("/") and len(raw) > 1 else raw
+    parts = cleaned.split("/")
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        fail(f"git dependency '{pkg}' subdir contains invalid path segment")
+    return "/".join(parts)
+
+
+def resolve_pkg_subdir(repo_dir: pathlib.Path, pkg: str, subdir: str) -> pathlib.Path:
+    root = repo_dir.resolve()
+    cur = root
+    for part in subdir.split("/"):
+        cur = cur / part
+        if cur.is_symlink():
+            fail(f"git dependency '{pkg}' subdir traverses symlink: {part}")
+    dep_dir = cur.resolve()
+    if not dep_dir.is_relative_to(root) or not dep_dir.is_dir():
+        fail(f"git dependency '{pkg}' subdir not found: {subdir}")
+    return dep_dir
+
+
 def resolve_manifest_deps(
     manifest_dir: pathlib.Path,
     root_cache: pathlib.Path,
@@ -240,12 +265,21 @@ def resolve_manifest_deps(
             val = val["path"]
         if isinstance(val, str) and val:
             source = f"path:{val}"
-        elif isinstance(val, dict) and set(val) == {"git", "rev"} and isinstance(val["git"], str):
+        elif (
+            isinstance(val, dict)
+            and set(val) in ({"git", "rev"}, {"git", "rev", "subdir"})
+            and isinstance(val["git"], str)
+        ):
             url = val["git"]
             rev = val["rev"]
             if not isinstance(rev, str):
                 fail(f"git dependency '{pkg}' missing string rev")
-            source = f"git:{url}#{rev.lower()}"
+            subdir = validate_pkg_subdir(pkg, val["subdir"]) if "subdir" in val else None
+            source = (
+                f"git:{url}#{rev.lower()}:{subdir}"
+                if subdir is not None
+                else f"git:{url}#{rev.lower()}"
+            )
         else:
             fail(f"invalid dependency specification for '{pkg}'")
         if locked is not None and source != locked[pkg][0]:
@@ -256,7 +290,13 @@ def resolve_manifest_deps(
                 fail(f"dependency '{pkg}' cannot contain its own consumer")
             sha = hash_pkg_tree(dep_dir)
         else:
-            dep_dir, sha = fetch_git_pkg(val["git"], val["rev"], root_cache)
+            repo_dir, repo_sha = fetch_git_pkg(val["git"], val["rev"], root_cache)
+            if "subdir" in val:
+                sub = validate_pkg_subdir(pkg, val["subdir"])
+                dep_dir = resolve_pkg_subdir(repo_dir, pkg, sub)
+                sha = hash_pkg_tree(dep_dir)
+            else:
+                dep_dir, sha = repo_dir, repo_sha
         if locked is not None and sha != locked[pkg][1]:
             fail(f"lockfile integrity mismatch for dependency '{pkg}'")
         deps[pkg] = dep_dir
