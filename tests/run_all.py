@@ -1981,7 +1981,14 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
         if [r["id"] for r in resps] != [1, 2, 3, 4, 5, 6, 7]:
             raise AssertionError(f"unexpected MCP response ids: {resps}")
         tool_names = [t["name"] for t in resps[1]["result"]["tools"]]
-        if tool_names != ["rain_check", "rain_test", "rain_sim", "rain_diff", "rain_format"]:
+        if tool_names != [
+            "rain_check",
+            "rain_test",
+            "rain_sim",
+            "rain_diff",
+            "rain_format",
+            "rain_audit",
+        ]:
             raise AssertionError(f"unexpected MCP tool list: {tool_names}")
         chk_res = json.loads(resps[2]["result"]["content"][0]["text"])
         tst_res = json.loads(resps[3]["result"]["content"][0]["text"])
@@ -6330,6 +6337,7 @@ def main() -> int:
             ("phase2_typed_errors", check_phase2_typed_errors_and_map_err),
             ("v09_runtime_archive", check_v09_phase0_runtime_archive),
             ("test_docs_site.py", lambda c: run_subprocess_suite("test_docs_site.py", [], c)),
+            ("test_audit.py", lambda c: run_subprocess_suite("test_audit.py", [], c)),
             ("lru_cache_eviction", lambda _c: check_lru_cache_eviction()),
             ("zero_comments", lambda _c: audit_zero_comments()),
             ("tiger_style", lambda _c: audit_tiger_style()),

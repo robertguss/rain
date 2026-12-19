@@ -1,6 +1,6 @@
-# Rain Quickstart & Known Limits (`0.10.0`)
+# Rain Quickstart & Known Limits (`0.11.0-dev`)
 
-Get from zero to a verified native binary, deterministic fault simulation, and audited C-ABI FFI package in ~15 minutes.
+Get from zero to a statically checked native binary with mechanized core models, deterministic fault simulation, and audited C-ABI FFI in ~15 minutes. See [`docs/THREAT_MODEL.md`](THREAT_MODEL.md) for the exact verification boundary and run `rain audit --json` to inspect any binary's trust surface.
 
 ---
 

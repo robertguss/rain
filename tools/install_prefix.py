@@ -23,6 +23,7 @@ CLI_TOOLS = [
     "rain_ffi.py",
     "rain_format.py",
     "rain_diff.py",
+    "rain_audit.py",
     "rain_lsp.py",
     "rain_mcp.py",
     "rain_pkg.py",

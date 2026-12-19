@@ -14,6 +14,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from rain import RAIN_VERSION
+from rain_audit import compute_trust_receipt
 from rain_diff import compute_semantic_diff
 from rain_format import format_file
 
@@ -103,6 +104,24 @@ TOOL_SPECS: List[Dict[str, Any]] = [
             "properties": {
                 "path": {"type": "string"},
                 "write": {"type": "boolean"},
+                "forbid_comments": {"type": "boolean"},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "rain_audit",
+        "description": (
+            "Generate a deterministic Binary Trust Receipt (OS handlers, with Panic, "
+            "pinned with Ffi SHA-256s, Wuffs cert counts, and TCB boundary)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "certs": {"type": "boolean"},
+                "verify_lean": {"type": "boolean"},
                 "forbid_comments": {"type": "boolean"},
             },
             "required": ["path"],
@@ -331,6 +350,33 @@ def call_tool(name: str, args: Any) -> Dict[str, Any]:
             )
             payload = {"path": str(path), "changed": changed, "formatted": formatted}
             return {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
+        except (OSError, ValueError) as exc:
+            return err_result(str(exc))
+
+    if name == "rain_audit":
+        path, err = validate_file_path(args, "path")
+        if err:
+            return err_result(err)
+        certs, err = validate_bool(args, "certs")
+        if err:
+            return err_result(err)
+        verify_lean, err = validate_bool(args, "verify_lean")
+        if err:
+            return err_result(err)
+        forbid, err = validate_bool(args, "forbid_comments")
+        if err:
+            return err_result(err)
+        try:
+            receipt = compute_trust_receipt(
+                path,
+                emit_certs=certs,
+                verify_lean=verify_lean,
+                forbid_comments=forbid,
+            )
+            return {
+                "content": [{"type": "text", "text": json.dumps(receipt)}],
+                "isError": not receipt["ok"],
+            }
         except (OSError, ValueError) as exc:
             return err_result(str(exc))
 

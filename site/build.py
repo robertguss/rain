@@ -46,6 +46,8 @@ def build_route_map() -> Dict[str, str]:
     return {
         "README.md": "docs/readme.html",
         "docs/QUICKSTART.md": "docs/quickstart.html",
+        "docs/THREAT_MODEL.md": "docs/threat_model.html",
+        "docs/BENCHMARKS.md": "docs/benchmarks.html",
         "docs/CHARTER.md": "docs/charter.html",
         "docs/REFERENCE.md": "docs/reference.html",
         "docs/ROADMAP.md": "docs/roadmap.html",
@@ -104,6 +106,8 @@ def build_sidebar_groups() -> List[Tuple[str, List[Tuple[str, str]]]]:
             [
                 ("Overview & CLI", "docs/readme.html"),
                 ("Quickstart & Limits", "docs/quickstart.html"),
+                ("Threat Model", "docs/threat_model.html"),
+                ("Benchmarks", "docs/benchmarks.html"),
                 ("Language Reference", "docs/reference.html"),
                 ("Rain Charter", "docs/charter.html"),
                 ("Roadmap", "docs/roadmap.html"),
