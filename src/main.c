@@ -211,6 +211,9 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
     Program *prog = NULL;
     if (dl->count == 0u) {
         prog = parse_tokens(arena, tokens, token_count, dl);
+        if (prog != NULL) {
+            rain_sha256_hex((const uint8_t *)source, source_len, prog->source_sha256);
+        }
     }
     if (strcmp(cli->cmd, "ffi-symbols") == 0) {
         if (dl->count == 0u && prog != NULL) { print_ffi_symbols_json(prog); }

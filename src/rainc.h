@@ -737,6 +737,7 @@ typedef struct {
 
 typedef struct {
     char module_name[RAIN_IDENT_LEN_MAX];
+    char source_sha256[65];
     char (*imports)[RAIN_IDENT_LEN_MAX];
     const char **import_sources;
     uint32_t import_count;
@@ -808,6 +809,7 @@ void *arena_grow_array(RainArena *arena, const void *old_ptr, uint32_t old_count
 RainArena arena_carve_top(RainArena *arena, size_t scratch_bytes);
 void arena_release_top(RainArena *arena, RainArena *scratch);
 void arena_destroy(RainArena *arena);
+void rain_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]);
 
 bool prog_push_import(RainArena *arena, Program *prog, const char *name, const char *src);
 bool prog_push_struct(RainArena *arena, Program *prog, StructDef sd);

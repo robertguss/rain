@@ -28,6 +28,15 @@ typedef struct {
     uint32_t word_count;
 } CaptureSet;
 
+typedef enum {
+    PROV_PARAM = 0,
+    PROV_CONST,
+    PROV_ASSIGN,
+    PROV_BRANCH_GUARD,
+    PROV_LOOP_COND,
+    PROV_BUILTIN
+} ProvOrigin;
+
 typedef struct {
     char name[RAIN_IDENT_LEN_MAX];
     Interval range;
@@ -38,6 +47,9 @@ typedef struct {
     bool is_when_cown;
     const TypeRef *cown_type;
     CaptureSet callback_writes;
+    uint32_t ver;
+    uint32_t origin_line;
+    uint8_t origin_kind;
 } IVar;
 
 typedef struct {
@@ -88,9 +100,12 @@ typedef struct {
     LoopEdge *edge;
     FILE *cert_out;
     const char *fn_name;
+    const char *fn_origin_mod;
     uint32_t *cert_count;
     uint32_t *proved_count;
     uint32_t *dropped_count;
+    uint32_t cur_guard_line;
+    uint8_t cur_origin_kind;
 } IChecker;
 
 typedef struct {
@@ -589,6 +604,7 @@ static void istate_invalidate_var(IState *s, const char *name, bool keep_lt_len)
     int32_t vidx = istate_find_idx(s, name);
     if (vidx >= 0 && !keep_lt_len) {
         luf_detach(s, (uint32_t)vidx);
+        s->vars[vidx].ver += 1u;
     }
     uint32_t out = 0u;
     for (uint32_t i = 0u; i < s->fact_count; i++) {
@@ -997,13 +1013,42 @@ static void cert_record_drop(IChecker *ic, uint32_t line, uint32_t col, const ch
              "every proved Wuffs/LUF site must emit a verifiable Lean certificate");
 }
 
+static const char *prov_origin_name(uint8_t k) {
+    switch (k) {
+        case PROV_CONST: return "const";
+        case PROV_ASSIGN: return "assign";
+        case PROV_BRANCH_GUARD: return "branch_guard";
+        case PROV_LOOP_COND: return "loop_cond";
+        case PROV_BUILTIN: return "builtin_range";
+        default: return "param";
+    }
+}
+
+static void cert_fprint_prov(FILE *out, const IState *s, int32_t var_idx) {
+    fputs(",\"prov\":{", out);
+    if (s != NULL && var_idx >= 0 && (uint32_t)var_idx < s->var_count) {
+        const IVar *v = &s->vars[var_idx];
+        fputs("\"origin\":", out);
+        cert_fprint_json_str(out, prov_origin_name(v->origin_kind));
+        fprintf(out, ",\"guard_line\":%u,\"var\":", (unsigned)v->origin_line);
+        cert_fprint_json_str(out, v->name);
+        fprintf(out, ",\"var_ver\":%u}", (unsigned)v->ver);
+    } else {
+        fputs("\"origin\":\"const\",\"guard_line\":0,\"var\":\"\",\"var_ver\":0}", out);
+    }
+}
+
 static void cert_begin(IChecker *ic, const char *kind, uint32_t line, uint32_t col) {
     if ((*ic->cert_count)++ > 0u) { fputs(",\n", ic->cert_out); }
+    const char *mod = ic->prog->module_name;
+    bool from_other = ic->fn_origin_mod != NULL && ic->fn_origin_mod[0] != '\0' &&
+                      strcmp(ic->fn_origin_mod, mod) != 0;
     fputs("  {\"kind\":", ic->cert_out);
     cert_fprint_json_str(ic->cert_out, kind);
     fputs(",\"module\":", ic->cert_out);
-    cert_fprint_json_str(ic->cert_out,
-                         ic->prog->module_name[0] != '\0' ? ic->prog->module_name : "");
+    cert_fprint_json_str(ic->cert_out, from_other ? ic->fn_origin_mod : mod);
+    fputs(",\"source_sha256\":", ic->cert_out);
+    cert_fprint_json_str(ic->cert_out, from_other ? "" : ic->prog->source_sha256);
     fputs(",\"fn\":", ic->cert_out);
     cert_fprint_json_str(ic->cert_out, ic->fn_name != NULL ? ic->fn_name : "");
     fprintf(ic->cert_out, ",\"line\":%u,\"col\":%u", (unsigned)line, (unsigned)col);
@@ -1034,6 +1079,7 @@ static void cert_emit_arith(IChecker *ic, const IState *s, uint32_t line, uint32
     cert_fprint_var(ic->cert_out, s, ri);
     fputs(",\"luf_edges\":", ic->cert_out);
     cert_fprint_luf_edges(ic->cert_out, s, edges, ecount);
+    cert_fprint_prov(ic->cert_out, s, li >= 0 ? li : ri);
     fputc('}', ic->cert_out);
     ic->arena->offset_bytes = emark;
 }
@@ -1043,13 +1089,15 @@ static void cert_emit_width(IChecker *ic, uint32_t line, uint32_t col,
     if (ic->cert_out == NULL || ic->dry_depth > 0u) { return; }
     (*ic->proved_count)++;
     cert_begin(ic, "width_fits", line, col);
-    fprintf(ic->cert_out, ",\"v_lo\":%lld,\"v_hi\":%lld,\"w_lo\":%lld,\"w_hi\":%lld}",
+    fprintf(ic->cert_out, ",\"v_lo\":%lld,\"v_hi\":%lld,\"w_lo\":%lld,\"w_hi\":%lld",
             (long long)v.lo, (long long)v.hi, (long long)wlo, (long long)whi);
+    cert_fprint_prov(ic->cert_out, NULL, -1);
+    fputc('}', ic->cert_out);
 }
 
 static void cert_emit_index(IChecker *ic, const IState *s, uint32_t line, uint32_t col,
                             Interval idx_iv, int64_t len_lo, int64_t expr_off,
-                            const RelLenWit *wit) {
+                            const RelLenWit *wit, int32_t prov_var) {
     if (ic->cert_out == NULL || ic->dry_depth > 0u) { return; }
     (*ic->proved_count)++;
     const char *mode = "interval";
@@ -1088,6 +1136,7 @@ static void cert_emit_index(IChecker *ic, const IState *s, uint32_t line, uint32
     cert_fprint_i128(ic->cert_out, rel_off);
     fprintf(ic->cert_out, ",\"trans_gap\":%lld,\"luf_edges\":", (long long)tgap);
     cert_fprint_luf_edges(ic->cert_out, s, edges, ecount);
+    cert_fprint_prov(ic->cert_out, s, iv >= 0 ? iv : prov_var);
     fputc('}', ic->cert_out);
     ic->arena->offset_bytes = emark;
 }
@@ -1172,6 +1221,7 @@ static void cert_emit_subslice(IChecker *ic, const IState *s, uint32_t line, uin
     cert_fprint_luf_edges(ic->cert_out, s, ord_luf ? oe : he, ord_luf ? oc : hc);
     fputs(",\"hi_luf_edges\":", ic->cert_out);
     cert_fprint_luf_edges(ic->cert_out, s, ord_luf ? he : NULL, ord_luf ? hc : 0u);
+    cert_fprint_prov(ic->cert_out, s, d->e_var >= 0 ? d->e_var : d->s_var);
     fputc('}', ic->cert_out);
     ic->arena->offset_bytes = emark;
 }
@@ -1345,7 +1395,8 @@ static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval 
         diag_add_proof(ic->dl, "R504", e->line, e->col,
                        "cannot prove index is within bounds [0, len)", hint, &goal);
     } else {
-        cert_emit_index(ic, s, e->line, e->col, idx_iv, len_lo, ioff, wit.ok ? &wit : NULL);
+        int32_t pv = (idx->kind == EX_VAR) ? istate_find_idx(s, idx->u.var_name) : -1;
+        cert_emit_index(ic, s, e->line, e->col, idx_iv, len_lo, ioff, wit.ok ? &wit : NULL, pv);
     }
 }
 
@@ -1632,7 +1683,8 @@ static void i128_mul_bounds(__int128 alo, __int128 ahi, __int128 blo, __int128 b
     *out_hi = hi;
 }
 
-static void apply_cond_fact(IChecker *ic, IState *s, const Expr *cond, bool truth);
+static void apply_cond_fact_at(IChecker *ic, IState *s, const Expr *cond, bool truth,
+                               uint32_t line, uint8_t origin);
 
 static void join_short_circuit_state(IState *s, const IState *rs, uint32_t base_vars) {
     for (uint32_t k = 0u; k < base_vars; k++) {
@@ -1747,7 +1799,7 @@ static Interval eval_binary_iv(IChecker *ic, Expr *e, IState *s, bool check_ops)
         uint32_t base_v = s->var_count;
         size_t mark = ic->arena->offset_bytes;
         IState *rs = istate_clone(ic, s);
-        apply_cond_fact(ic, rs, e->u.binary.lhs, op == TK_AND);
+        apply_cond_fact_at(ic, rs, e->u.binary.lhs, op == TK_AND, e->line, PROV_BRANCH_GUARD);
         (void)eval_expr_iv(ic, e->u.binary.rhs, rs, check_ops);
         join_short_circuit_state(s, rs, base_v);
         ic->arena->offset_bytes = mark;
@@ -2164,11 +2216,20 @@ static void luf_propagate_range(IState *s, uint32_t vidx) {
     }
 }
 
-static void refine_var_bound(const Program *prog, IState *s, const Expr *e,
+static void istate_mark_prov(IState *s, const char *name, uint32_t line, uint8_t kind) {
+    if (line == 0u) { return; }
+    IVar *v = istate_find(s, name);
+    if (v != NULL) {
+        v->origin_line = line;
+        v->origin_kind = kind;
+    }
+}
+
+static void refine_var_bound(IChecker *ic, IState *s, const Expr *e,
                              __int128 lo, __int128 hi) {
     char vn[RAIN_IDENT_LEN_MAX];
     int64_t off = 0;
-    if (extract_var_plus_const(prog, s, e, vn, &off)) {
+    if (extract_var_plus_const(ic->prog, s, e, vn, &off)) {
         int32_t vi = istate_find_idx(s, vn);
         if (vi >= 0) {
             IVar *v = &s->vars[vi];
@@ -2176,8 +2237,14 @@ static void refine_var_bound(const Program *prog, IState *s, const Expr *e,
             __int128 nhi = hi < (__int128)INT64_MAX ? hi - (__int128)off : (__int128)INT64_MAX;
             Interval m = iv_meet(v->range, iv_clamp_i128(nlo, nhi));
             if (m.lo <= m.hi) {
-                v->range = m;
-                luf_propagate_range(s, (uint32_t)vi);
+                if (m.lo != v->range.lo || m.hi != v->range.hi) {
+                    v->range = m;
+                    if (ic->cur_guard_line > 0u) {
+                        v->origin_line = ic->cur_guard_line;
+                        v->origin_kind = ic->cur_origin_kind;
+                    }
+                    luf_propagate_range(s, (uint32_t)vi);
+                }
             }
             if (v->len_of[0] != '\0') {
                 IVar *cv = istate_find(s, v->len_of);
@@ -2199,34 +2266,39 @@ static void refine_var_bound(const Program *prog, IState *s, const Expr *e,
     }
 }
 
-static void record_cmp_facts(const Program *prog, IState *s, TokKind op,
+static void record_cmp_facts(IChecker *ic, IState *s, TokKind op,
                              const Expr *lhs, const Expr *rhs) {
     char lv[RAIN_IDENT_LEN_MAX];
     char rc[RAIN_IDENT_LEN_MAX];
     int64_t loff = 0;
     int64_t rconst = 0;
-    if (op == TK_LT && extract_var_plus_const(prog, s, lhs, lv, &loff) && loff >= 0 &&
+    if (op == TK_LT && extract_var_plus_const(ic->prog, s, lhs, lv, &loff) && loff >= 0 &&
         extract_len_target(s, rhs, rc)) {
         istate_add_fact(s, RF_VAR_LT_LEN, lv, rc, loff);
         if (loff > 0) { istate_add_fact(s, RF_VAR_LT_LEN, lv, rc, 0); }
-    } else if (op == TK_LE && extract_var_plus_const(prog, s, lhs, lv, &loff) &&
+        istate_mark_prov(s, lv, ic->cur_guard_line, ic->cur_origin_kind);
+    } else if (op == TK_LE && extract_var_plus_const(ic->prog, s, lhs, lv, &loff) &&
                extract_len_target(s, rhs, rc)) {
         istate_add_fact(s, RF_VAR_LE_LEN, lv, rc, loff);
         if (loff > 0) { istate_add_fact(s, RF_VAR_LT_LEN, lv, rc, loff - 1); }
+        istate_mark_prov(s, lv, ic->cur_guard_line, ic->cur_origin_kind);
     } else if (op == TK_LE && lhs->kind == EX_VAR && rhs->kind == EX_BINARY &&
                rhs->u.binary.op == TK_MINUS &&
-               eval_static_const_int(prog, s, rhs->u.binary.rhs, &rconst) && rconst >= 0 &&
+               eval_static_const_int(ic->prog, s, rhs->u.binary.rhs, &rconst) && rconst >= 0 &&
                extract_len_target(s, rhs->u.binary.lhs, rc)) {
         istate_add_fact(s, RF_VAR_LE_LEN, lhs->u.var_name, rc, rconst);
         if (rconst >= 1) {
             istate_add_fact(s, RF_VAR_LT_LEN, lhs->u.var_name, rc, rconst - 1);
         }
+        istate_mark_prov(s, lhs->u.var_name, ic->cur_guard_line, ic->cur_origin_kind);
     }
     if (lhs->kind == EX_VAR && rhs->kind == EX_VAR) {
         if (op == TK_LT) {
             istate_add_fact(s, RF_VAR_LT_VAR, lhs->u.var_name, rhs->u.var_name, 0);
+            istate_mark_prov(s, lhs->u.var_name, ic->cur_guard_line, ic->cur_origin_kind);
         } else if (op == TK_LE) {
             istate_add_fact(s, RF_VAR_LE_VAR, lhs->u.var_name, rhs->u.var_name, 0);
+            istate_mark_prov(s, lhs->u.var_name, ic->cur_guard_line, ic->cur_origin_kind);
         }
     }
 }
@@ -2245,18 +2317,18 @@ static void apply_cond_leaf(IChecker *ic, IState *s, TokKind op, const Expr *lhs
     Interval li = eval_expr_iv(ic, (Expr *)lhs, s, false);
     Interval ri = eval_expr_iv(ic, (Expr *)rhs, s, false);
     if (op == TK_LT) {
-        refine_var_bound(ic->prog, s, lhs, (__int128)INT64_MIN, (__int128)ri.hi - 1);
-        refine_var_bound(ic->prog, s, rhs, (__int128)li.lo + 1, (__int128)INT64_MAX);
-        record_cmp_facts(ic->prog, s, op, lhs, rhs);
+        refine_var_bound(ic, s, lhs, (__int128)INT64_MIN, (__int128)ri.hi - 1);
+        refine_var_bound(ic, s, rhs, (__int128)li.lo + 1, (__int128)INT64_MAX);
+        record_cmp_facts(ic, s, op, lhs, rhs);
     } else if (op == TK_LE) {
-        refine_var_bound(ic->prog, s, lhs, (__int128)INT64_MIN, (__int128)ri.hi);
-        refine_var_bound(ic->prog, s, rhs, (__int128)li.lo, (__int128)INT64_MAX);
-        record_cmp_facts(ic->prog, s, op, lhs, rhs);
+        refine_var_bound(ic, s, lhs, (__int128)INT64_MIN, (__int128)ri.hi);
+        refine_var_bound(ic, s, rhs, (__int128)li.lo, (__int128)INT64_MAX);
+        record_cmp_facts(ic, s, op, lhs, rhs);
     } else if (op == TK_EQEQ) {
         Interval m = iv_meet(li, ri);
         if (m.lo <= m.hi) {
-            refine_var_bound(ic->prog, s, lhs, (__int128)m.lo, (__int128)m.hi);
-            refine_var_bound(ic->prog, s, rhs, (__int128)m.lo, (__int128)m.hi);
+            refine_var_bound(ic, s, lhs, (__int128)m.lo, (__int128)m.hi);
+            refine_var_bound(ic, s, rhs, (__int128)m.lo, (__int128)m.hi);
         }
         char lv[RAIN_IDENT_LEN_MAX];
         char rv[RAIN_IDENT_LEN_MAX];
@@ -2273,11 +2345,24 @@ static void apply_cond_leaf(IChecker *ic, IState *s, TokKind op, const Expr *lhs
         }
     } else if (op == TK_BANGEQ && rhs->kind == EX_INT) {
         if (li.lo == rhs->u.int_value) {
-            refine_var_bound(ic->prog, s, lhs, (__int128)li.lo + 1, (__int128)INT64_MAX);
+            refine_var_bound(ic, s, lhs, (__int128)li.lo + 1, (__int128)INT64_MAX);
         } else if (li.hi == rhs->u.int_value) {
-            refine_var_bound(ic->prog, s, lhs, (__int128)INT64_MIN, (__int128)li.hi - 1);
+            refine_var_bound(ic, s, lhs, (__int128)INT64_MIN, (__int128)li.hi - 1);
         }
     }
+}
+
+static void apply_cond_fact(IChecker *ic, IState *s, const Expr *cond, bool truth);
+
+static void apply_cond_fact_at(IChecker *ic, IState *s, const Expr *cond, bool truth,
+                               uint32_t line, uint8_t origin) {
+    uint32_t prev_line = ic->cur_guard_line;
+    uint8_t prev_orig = ic->cur_origin_kind;
+    ic->cur_guard_line = line;
+    ic->cur_origin_kind = origin;
+    apply_cond_fact(ic, s, cond, truth);
+    ic->cur_guard_line = prev_line;
+    ic->cur_origin_kind = prev_orig;
 }
 
 static void apply_cond_fact(IChecker *ic, IState *s, const Expr *cond, bool truth) {
@@ -2655,8 +2740,8 @@ static bool check_iv_if(IChecker *ic, Stmt *st, IState *s) {
     size_t mark = ic->arena->offset_bytes;
     IState *ts = istate_clone(ic, s);
     IState *es = istate_clone(ic, s);
-    apply_cond_fact(ic, ts, st->u.if_st.cond, true);
-    apply_cond_fact(ic, es, st->u.if_st.cond, false);
+    apply_cond_fact_at(ic, ts, st->u.if_st.cond, true, st->line, PROV_BRANCH_GUARD);
+    apply_cond_fact_at(ic, es, st->u.if_st.cond, false, st->line, PROV_BRANCH_GUARD);
     bool tret = check_iv_block(ic, st->u.if_st.then_stmts, st->u.if_st.then_count, ts);
     istate_pop_to(ts, base_vars);
     bool eret = st->u.if_st.else_count > 0u
@@ -2776,6 +2861,7 @@ static void seed_for_range_var(IState *bs, const ILoop *loop) {
     const char *index = loop->st->u.for_range_st.var_name;
     TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u, NULL};
     istate_push(bs, index, &ti, loop->indices);
+    istate_mark_prov(bs, index, loop->st->line, PROV_LOOP_COND);
     if (loop->lower != NULL) { istate_add_fact(bs, RF_VAR_LE_VAR, loop->lower, index, 0); }
     if (loop->upper != NULL) { istate_add_fact(bs, RF_VAR_LT_VAR, index, loop->upper, 0); }
     if (loop->len_owner[0] != '\0') {
@@ -2790,6 +2876,7 @@ static void seed_for_each_vars(IState *bs, const Stmt *st) {
     if (mlen <= 0) { mlen = 16777216; }
     if (st->u.for_each_st.has_index) {
         istate_push(bs, st->u.for_each_st.index_name, &ti, iv_make(0, mlen - 1));
+        istate_mark_prov(bs, st->u.for_each_st.index_name, st->line, PROV_LOOP_COND);
         if (st->u.for_each_st.iter->kind == EX_VAR) {
             istate_add_fact(bs, RF_VAR_LT_LEN, st->u.for_each_st.index_name,
                             st->u.for_each_st.iter->u.var_name, 0);
@@ -2825,7 +2912,7 @@ static void init_loop(IChecker *ic, ILoop *loop, IState *s, ModSet *ms) {
 static bool check_loop_pass(IChecker *ic, const ILoop *loop, IState *body, LoopEdge *edge) {
     if (loop->cond != NULL) {
         (void)eval_expr_iv(ic, loop->cond, body, true);
-        apply_cond_fact(ic, body, loop->cond, true);
+        apply_cond_fact_at(ic, body, loop->cond, true, loop->st->line, PROV_LOOP_COND);
     } else if (loop->st->kind == ST_FOR_RANGE) {
         seed_for_range_var(body, loop);
     } else {
@@ -2881,7 +2968,7 @@ static void check_iv_loop(IChecker *ic, Stmt *st, IState *s) {
         ic->dry_depth++;
         (void)eval_expr_iv(ic, loop.cond, s, true);
         ic->dry_depth--;
-        apply_cond_fact(ic, s, loop.cond, false);
+        apply_cond_fact_at(ic, s, loop.cond, false, st->line, PROV_LOOP_COND);
     }
     if (exit.reached) { istate_join(s, exit.state); }
     if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
@@ -2916,6 +3003,9 @@ static void bind_var_from_expr(const Program *prog, IState *s, const char *name,
     if (nv_idx < 0) { return; }
     IVar *nv = &s->vars[nv_idx];
     nv->callback_writes = writes;
+    nv->ver = 1u;
+    nv->origin_line = init->line;
+    nv->origin_kind = (init->kind == EX_INT) ? PROV_CONST : PROV_ASSIGN;
     if (init->kind == EX_STR) {
         uint32_t dlen = decoded_str_len_iv(init->u.str_lit.bytes, init->u.str_lit.length);
         nv->len_range = iv_const((int64_t)dlen);
@@ -3087,6 +3177,8 @@ static void update_var_after_assign(IChecker *ic, IState *s, const char *vname,
     if (li >= 0) {
         IVar *v = &s->vars[li];
         v->range = res_iv;
+        v->origin_line = rhs->line;
+        v->origin_kind = (rhs->kind == EX_INT) ? PROV_CONST : PROV_ASSIGN;
         v->len_of[0] = '\0';
         if (v->is_container) {
             v->len_range = known_len ? new_len : iv_make(0, v->max_len);
@@ -3293,7 +3385,7 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cer
         iv_sc.offset_bytes = 0u;
         FILE *fn_certs = i < real_fn_count ? cert_out : NULL;
         IChecker ic = {&iv_sc, prog, dl, fn->effects, 0u, NULL, fn_certs, fn->name,
-                       &cert_count, &proved_count, &dropped_count};
+                       fn->origin_module, &cert_count, &proved_count, &dropped_count, 0u, 0u};
         IState *s = istate_new(&iv_sc);
         for (uint32_t p = 0u; p < fn->param_count; p++) {
             istate_push(s, fn->params[p].name, fn->params[p].type_ref, iv_top());
@@ -3303,7 +3395,7 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cer
     for (uint32_t t = 0u; t < prog->test_count; t++) {
         iv_sc.offset_bytes = 0u;
         IChecker ic = {&iv_sc, prog, dl, 0u, 0u, NULL, cert_out, prog->tests[t].name,
-                       &cert_count, &proved_count, &dropped_count};
+                       "", &cert_count, &proved_count, &dropped_count, 0u, 0u};
         IState *s = istate_new(&iv_sc);
         (void)check_iv_block(&ic, prog->tests[t].body, prog->tests[t].body_count, s);
     }
