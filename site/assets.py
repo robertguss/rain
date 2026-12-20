@@ -1416,9 +1416,9 @@ def render_home_body(
         "TCP/UDP partitions, WAL crashes, OOM, and 1-minimal trace shrinking.</p>"
         '<p class="pillar-metric">5 multi-feature workloads under rain sim</p></article>'
         '<article class="pillar"><h3>Uncolored M:N fibers and zero-copy wire I/O</h3>'
-        "<p>Structured fork-join scopes run on 64 KiB guard-paged epoll/kqueue fibers "
+        "<p>Structured fork-join scopes run on 256 KiB guard-paged epoll/kqueue fibers "
         "alongside Wuffs/LUF bounds-checked slices, compact wire structs, and audited FFI.</p>"
-        '<p class="pillar-metric">v0.11.0 pre-1.0 external alpha</p>'
+        '<p class="pillar-metric">v0.12.0 pre-1.0 external alpha</p>'
         "</article></div></section>"
         "<section>"
         "<h2>Documentation directory</h2>"

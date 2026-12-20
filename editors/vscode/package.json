@@ -2,7 +2,7 @@
   "name": "rain-lang",
   "displayName": "Rain Language",
   "description": "Syntax highlighting and language configuration for the Rain programming language.",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "publisher": "rain-lang",
   "engines": {
     "vscode": "^1.85.0"

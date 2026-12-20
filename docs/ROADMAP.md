@@ -1,12 +1,12 @@
 # Rain Roadmap
 
-This document is the locked macro remediation roadmap for Rain (`0.11.0`, unbounded pre-1.0 SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Historical phase logs, pressure-test reports, and pre-Stage-0 spikes remain available in git history.
+This document is the locked macro remediation roadmap for Rain (`0.12.0`, unbounded pre-1.0 SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Historical phase logs, pressure-test reports, and pre-Stage-0 spikes remain available in git history.
 
 **Execution rule:** Each phase below receives its own deep-dive `/plan` before execution. No phase closes until its exit gates pass with automated positive and negative verification, and living docs (`README.md`, `AGENTS.md`, `docs/CHARTER.md`, `docs/REFERENCE.md`, `docs/STYLE.md`, `docs/ROADMAP.md`) are updated to match the resulting code.
 
 ---
 
-## Current Baseline (`0.11.0`)
+## Current Baseline (`0.12.0`)
 
 - **Working core:** Zero-dependency C17 Stage-0 compiler (`22` `src/*.c` modules with declarative `211`-entry builtin registry, high-water `RainArena` scratch tracking, AST/handler-aware `rainc inspect --json`, and multi-module `--emit-certs` with `R902` site completeness), extracted C17 runtime archive (`11` `runtime/*.c` modules with `Evented` `epoll`/`kqueue` reactor, zero `--release` alloc atomics, Linux `close_range`/`/proc/self/fd` `proc_run` fallback, offloaded DNS across all addr-based net calls, unified `1,048,576` FD ceiling, 2-VMA bottom-guard fiber stacks, and fail-loud `RAIN_SIM_EV_MAX` overflow), global content-addressed LRU cache (`~/.cache/rain`, `0` bytes repo bloat), relocatable CLI (`bin/rain`, `tools/install_prefix.py`, `packaging/homebrew/rain.rb`), cached/debounced `rain lsp` with unqualified completions, compiler-backed `rain diff` with body handler escalation auditing, schema-validated/timed `rain mcp`, separate `site/build.py` docs builder, audited FFI manifest/constructor/FP-state checks, entry-module OS capability enforcement, uninstantiated generic template checking, GNU Bison IELR(1) conflict-freedom oracle with differential `src/parse.c` parity, `38` locked Lean 4 theorems (`33` core proofs + `5` structural lemmas, `18` tamper checks), strengthened dual TLA+ TLC models (`4` negative ablations), reproducible `benchmarks/` harness, `12` general-purpose pure-Rain `std/` modules, `43` examples passing under ASan/UBSan/TSan and mutation-tested VOPR simulation, and a `~2` minute `--tier fast` verification loop (`140.5s` with all Phase 0–3 suites).
 - **Remediation status:** Phases 0–4 complete. Phase 4 locked the decision to keep the zero-dependency C17 Stage-0 `rainc` as Rain's sole compiler and defer self-hosting until real-world external dogfooding stabilizes the language.
@@ -159,6 +159,18 @@ Driven directly by 17,686 LOC of standalone systems dogfooding (`drain` 8,203 LO
 - [x] **Independent Core Evaluator, 3-Way Differential Fuzzer & Certificate Provenance Hardening (`tests/ref_eval.py`, `tests/test_diff_fuzz.py`, `src/base.c`, `src/interval.c`, `formal/check_certs.py`):**
   - Built zero-dependency operational semantics evaluator (`tests/ref_eval.py`) and 3-way differential fuzzer asserting `ref_eval(src) == native(--sanitize -O0) == native(--release -O3)` plus operator-mutation negative control.
   - Added C17 FIPS 180-4 `source_sha256` + per-certificate `prov` guard/version metadata in `src/interval.c` and independent provenance + site-completeness verification + 4-control `--test-provenance-tamper` self-test in `formal/check_certs.py`.
+
+### Phase F — Mist Dogfooding Compiler, Stdlib & Package Fixes (`v0.12.0`) *(Complete)*
+
+- [x] **Runtime, Diagnostics, Tooling & Stdlib Hardening (Batch A; [`tests/pr20_v011_mist_dogfood.py`](../tests/pr20_v011_mist_dogfood.py)):**
+  - Raised fiber stack size (`RAIN_FIBER_STACK_BYTES`) from `64 KiB` to `256 KiB` (`runtime/rain_rt_internal.h`) and replaced the fixed `1024`-byte `MockStdio` line limit with a dynamic, leak-free input queue up to `16 MiB` (`runtime/rain_rt_os.c`).
+  - Added structured `R401` module-name collision diagnostics (`src/parse.c`, `src/main.c`), authoritative `"kind": "builtin"` references in `rain inspect --json` (`src/inspect.c`), and `f32`/`f64` coverage in the `R303` `wire` field hint (`src/check.c`).
+  - Supported optional `[package].entry`, no-file `rain check` discovery for library-only packages (`tools/rain.py`), and validated symlink-free `{ git, rev, subdir }` dependencies with subdir-scoped SHA-256 lock digests (`tools/rain_pkg.py`).
+  - Added `Http.header_get_from` (`HttpHeaderMatch`), `Crypto.sha1` / `Crypto.sha1_hex`, and O(N) `Json.has_duplicate_keys` (`std/http.rain`, `std/crypto.rain`, `std/json.rain`).
+- [x] **Cross-Package Generics, Callback-Sync Polymorphism & Struct-Field Slabs (Batch B; [`tests/pr21_v012_batch_b_compiler.py`](../tests/pr21_v012_batch_b_compiler.py)):**
+  - Added origin-module-scoped call qualification, foreign generic `linear struct` access (preserving external `R403`), and trait-qualified closers (`close Trait.method(take x)`) in `src/mono.c` / `src/check.c`.
+  - Made `compute_sync_callgraph` (`R606`) callback-sync-polymorphic via `param_sync_mask`, allowing pure HOF callbacks such as `Sort.sort_by` inside `when (...)` while preserving conservative rejection of blocking/opaque callbacks and non-generic `extern fn` HOFs (`src/check.c`, `src/emit_iface.c`).
+  - Enabled `Pool(T)` and `Arena(T)` operations directly on rooted struct-field paths (`w.entities`, `w.nodes`, `w.nodes[h]`) with root-owner `Pool` regions and field-qualified `Arena` regions preventing cross-field `R109` indexing (`src/builtins.c`, `src/check.c`).
 
 ---
 
