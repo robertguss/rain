@@ -1,6 +1,6 @@
 # Rain Charter
 
-This document defines the architectural pillars, non-goals, and versioning policy for Rain. For current language behavior see [`docs/REFERENCE.md`](REFERENCE.md); for active remediation priorities see [`docs/ROADMAP.md`](ROADMAP.md).
+This document defines the architectural pillars, non-goals, and versioning policy for Rain. For current language behavior see [`docs/REFERENCE.md`](REFERENCE.md); for active `0.13+` milestones see [`docs/STRATEGIC_ROADMAP.md`](STRATEGIC_ROADMAP.md) (and completed `0.9`–`0.12` remediation gates in [`docs/ROADMAP.md`](ROADMAP.md)).
 
 ---
 

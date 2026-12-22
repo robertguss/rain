@@ -50,6 +50,7 @@ def build_route_map() -> Dict[str, str]:
         "docs/BENCHMARKS.md": "docs/benchmarks.html",
         "docs/CHARTER.md": "docs/charter.html",
         "docs/REFERENCE.md": "docs/reference.html",
+        "docs/STRATEGIC_ROADMAP.md": "docs/strategic_roadmap.html",
         "docs/ROADMAP.md": "docs/roadmap.html",
         "docs/STYLE.md": "docs/style.html",
     }
@@ -110,7 +111,8 @@ def build_sidebar_groups() -> List[Tuple[str, List[Tuple[str, str]]]]:
                 ("Benchmarks", "docs/benchmarks.html"),
                 ("Language Reference", "docs/reference.html"),
                 ("Rain Charter", "docs/charter.html"),
-                ("Roadmap", "docs/roadmap.html"),
+                ("Strategic Roadmap", "docs/strategic_roadmap.html"),
+                ("Remediation History", "docs/roadmap.html"),
                 ("Rain TigerStyle", "docs/style.html"),
             ],
         ),

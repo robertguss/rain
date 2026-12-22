@@ -1,10 +1,15 @@
 # Rain Strategic Roadmap — General-Purpose Systems Language
 
-This document defines the multi-phase strategic roadmap for evolving Rain from its current `0.13.0-dev` (post-`v0.12.0`) baseline into a **general-purpose native systems programming language**—a daily-driver default replacement for Rust across CLIs, compilers, storage engines, web backends/frameworks, OS kernels/embedded firmware, WebAssembly apps, and native desktop applications.
+This document defines the multi-phase strategic roadmap for evolving Rain from its `0.13.0-dev` (post-`v0.12.0`) baseline into a **daily-driver general-purpose systems programming language on macOS (Apple Silicon) and Linux (plus portable WebAssembly/WASI)**—the default choice over Rust for CLIs, parsers, compilers, storage engines, concurrent network services, web backends, embedded C-interop libraries, and deterministic sandboxed modules.
 
 **Scope principle:** Every milestone below adds general-purpose language, compiler, runtime, interop, or standard-library primitives. Never add single-app hacks to `rainc` or `runtime/`.
 
-**Execution rule (matching [`docs/ROADMAP.md`](ROADMAP.md)):** Each sub-phase receives its own deep-dive `/plan` before implementation. No sub-phase closes until automated positive and negative tests pass under ASan/UBSan/TSan, TigerStyle (`<= 70`-line C functions, `<= 100` cols, `0` comments, `0` repo bloat), Bison IELR(1) `%expect 0` differential parse parity, Lean/TLA+ verification gates, and living docs (`README.md`, `AGENTS.md`, `docs/CHARTER.md`, `docs/REFERENCE.md`, `docs/ROADMAP.md`) are synced to code truth.
+**Execution rule (extending [`docs/ROADMAP.md`](ROADMAP.md)):** Each sub-phase receives its own deep-dive `/plan` before implementation. No sub-phase closes until:
+1. Automated positive and negative tests pass under ASan/UBSan/TSan and `RAIN_CHECK_LEAKS=1`.
+2. TigerStyle (`<= 70`-line C functions, `<= 100` cols, `0` comments, `0` repo bloat) and GNU Bison 3.8+ IELR(1) `%expect 0` differential parse parity pass.
+3. Hardened Lean `v4.36.0` (`formal/kernel_check.py --test-tamper`, **additive-only new theorems** preserving all `38` SHA-256-locked theorems in `formal/baseline.json` unless explicit human sign-off updates the baseline), multi-module `--emit-certs` (`R902`), and TLA+ TLC gates pass.
+4. **Warm-cache incremental compile latency stays `<= 300 ms`** as measured by [`benchmarks/run_benchmarks.py`](../benchmarks/run_benchmarks.py).
+5. Living docs (`README.md`, `AGENTS.md`, `docs/CHARTER.md`, `docs/REFERENCE.md`, `docs/THREAT_MODEL.md`, `docs/ROADMAP.md`, `docs/STRATEGIC_ROADMAP.md`) are synced to code truth.
 
 ---
 
@@ -12,15 +17,15 @@ This document defines the multi-phase strategic roadmap for evolving Rain from i
 
 ### North Star
 
-Deliver **Rust-class memory safety and C-class native performance** with **Go-class compile loops (~150–300 ms incremental edits), zero repository build bloat, uncolored concurrency, explicit capabilities, and deterministic fault simulation (`rain sim`)** across every major systems domain.
+Deliver **Rust-class memory safety and C-class native performance** with **Go-class compile loops (~150–300 ms warm incremental edits), zero repository build bloat, uncolored concurrency, explicit capabilities, and deterministic fault simulation (`rain sim`)** across macOS, Linux, and WASI systems workloads.
 
 ### Non-Negotiable Guardrails (Do Not Recreate Rust's Pain Points)
 
 As Rain grows in generality, protect the invariants that make it faster and clearer than Rust:
 
 1. **Zero procedural macros and zero `build.rs`.** Keep compile-time code generation restricted to fast, deterministic compiler intrinsics (`derive(...)`) and declarative, SHA-256-pinned manifests (`rain.toml`, `rain.lock`, `rain.ffi.json`).
-2. **Zero `async`/`await` function coloring.** Keep uncolored M:N cooperative fibers (`scope`/`spawn` + `Evented` `epoll`/`kqueue`/IOCP) and lexical capability handlers.
-3. **Zero call-site lifetime graphs.** Keep flat call-site parameter modes (`read`, `inout`, `take`), signature-only lexical regions (`[r]`), and region-branded `Arena`/`Handle` indexing.
+2. **Zero `async`/`await` function coloring.** Keep uncolored M:N cooperative fibers (`scope`/`spawn` + `Evented` `epoll`/`kqueue`) and lexical capability handlers.
+3. **Zero call-site lifetime graphs.** Keep flat call-site parameter modes (`read`, `inout`, `take`), signature-only lexical regions (`[r]`), and region-branded `Arena`/`Pool` handle indexing.
 4. **Zero repository build bloat.** Keep all compiler objects, archives, `.raini` interfaces, and binaries inside `$RAIN_CACHE_DIR` (`~/.cache/rain`) with interface-hash cutoffs.
 5. **Keep VOPR (`rain sim`), lexical effects, and audited FFI first-class.** Fast builds alone compete with Zig and Go; fast builds plus compile-time memory safety plus deterministic fault simulation is Rain's durable differentiator.
 6. **Keep C17 Stage-0 `rainc` compact and zero-dependency** per [`docs/ROADMAP.md`](ROADMAP.md) Phase 4 until external dogfooding stabilizes the general-purpose language surface.
@@ -29,28 +34,26 @@ As Rain grows in generality, protect the invariants that make it faster and clea
 
 ## 2. Charter Evolutions Requiring Explicit Sign-Off
 
-Per [`AGENTS.md`](../AGENTS.md), locked [`docs/CHARTER.md`](CHARTER.md) and [`docs/ROADMAP.md`](ROADMAP.md) decisions require explicit human approval before code changes land. Three items in this roadmap intentionally evolve prior v0.12.0 constraints:
+Per [`AGENTS.md`](../AGENTS.md), locked [`docs/CHARTER.md`](CHARTER.md) and [`docs/ROADMAP.md`](ROADMAP.md) decisions require explicit human approval before code changes land. Only **one** committed milestone in this roadmap alters a locked `v0.12.0` Charter pillar (while risky TCB/platform expansions are explicitly deferred in [§6](#6-deferred-post-adoption-horizons-non-committed)):
 
-| Sub-Phase | Current v0.12.0 Contract | Proposed General-Purpose Evolution |
+| Sub-Phase | Current `v0.12.0` Contract ([`docs/CHARTER.md`](CHARTER.md) Pillar 2) | Proposed Evolution (Requires Sign-Off at Phase 1A `/plan`) |
 | :--- | :--- | :--- |
-| **Phase 1A** | Pure heap containers (`List`, `Map`, `Set`, `ByteBuf`, `Arena`, `Pool`) are `Linear` (manual `with ... close` / `defer`, rejected inside containers via `R303`). | Reclassify pure memory containers as `Owned` (deterministic compiler-emitted LIFO drop, arbitrarily nestable), reserving `Linear` strictly for side-effectful/external obligations (`File`, `Dir`, sockets, locks, transactions, user `linear struct`s). |
-| **Phase 3A** | All memory access is safe Rain or external `with Ffi` C shims; `librain_rt` assumes POSIX OS APIs. | Add an explicit freestanding target (`--target freestanding`) and a strictly audited lexical effect (`with Unsafe` / `with Hardware`) for volatile MMIO, raw pointers, and bare-metal/kernel allocators. |
-| **Phase 3C** | Windows support is listed under Explicit Non-Goals in `docs/ROADMAP.md`. | Promote Windows (`x86_64-windows-msvc` / `clang-cl` + Win32 runtime) to a supported target once Phases 1–2 stabilize. |
+| **Phase 1A** | Pure heap containers (`List`, `Map`, `Set`, `ByteBuf`, `Arena`, `FrozenArena`, `Pool`) are `Linear` (manual `with ... close` / `defer`, rejected inside containers via `R303`). | Reclassify value-oriented heap containers (`List`, `Map`, `Set`, `ByteBuf`) as **move-only `Owned`** (deterministic compiler-emitted LIFO `rain_drop_<T>`, nestable without implicit deep-cloning). Keep handle-anchoring `Arena`, `FrozenArena`, and `Pool` **forbidden inside dynamic containers** (preserving static `R109`/`R106` region safety), and reserve `Linear` strictly for side-effectful/external obligations (`File`, `Dir`, sockets, locks, transactions, user `linear struct`s). |
 
 ---
 
 ## 3. Baseline Reality (`0.13.0-dev` / Post-`v0.12.0`)
 
 What Rain already has:
-- Flat call-site borrow modes (`read`/`inout`/`take`), inferred lexical regions (`[r]`), NLL view release, monotonic `Arena(T)` + `FrozenArena(T)` + generational `Pool(T)`, `Cown`/`when` canonical lock ordering, structured `scope`/`spawn` over M:N fibers, lexical effect handlers, `isolate` fault containment, `errdefer`, `match read`, monomorphized generics, static traits + `derive(Eq, Hash, Ord)`, `wire(le/be)` packed structs, Wuffs/LUF proof certificates + Lean 4 / TLA+ models, audited C-ABI FFI, `rain.lock`, `rain lsp`, `rain audit`, and 13 pure-Rain `std/` modules.
+- Flat call-site borrow modes (`read`/`inout`/`take`), inferred lexical regions (`[r]`), NLL view release, rooted struct-field `Arena(T)` + `FrozenArena(T)` + generational `Pool(T)`, `Cown`/`when` canonical lock ordering with callback-polymorphic `R606`, structured `scope`/`spawn` over 256 KiB guard-paged M:N fibers, lexical effect handlers, `isolate` fault containment, `errdefer`, `match read`, monomorphized cross-package generics, static traits + `derive(Eq, Hash, Ord)`, `wire(le/be)` packed structs, Wuffs/LUF proof certificates + Lean 4 / TLA+ models, audited multi-package C-ABI FFI, `rain.lock`, `rain lsp`, `rain audit`, and `13` pure-Rain `std/` modules.
 
-What currently blocks Rain from being a daily-driver Rust replacement:
-- Pure memory containers are `Linear` and non-nestable (`src/builtins_containers.c` `R303`), forcing manual teardown boilerplate on every app struct and prohibiting `List(List(T))` / `Map(Bytes, List(T))`.
-- No fixed-size stack/const arrays (`[T; N]`) and no standalone scalar integer/float widths (`u8`..`u64`, `i8`..`i64`, `f32`) outside struct fields (`R303`)—evidenced by `std/crypto.rain` needing a 190-line `if` ladder for `sha256_k(i)` and a heap `List(Int)` for 32-bit word schedules.
-- Global **16 MiB (`16,777,216`-byte)** ceiling hardcoded across `Bytes`, `ByteBuf`, file helpers, and Wuffs interval bounds (`runtime/rain_rt.h`, `src/interval.c`, `src/builtin_reg.c`).
-- Statement-only `if`/`match`, no storable non-capturing `fn(...)` pointers, and no `derive(Clone, Json)`.
-- FFI (`tools/rain.py`, `src/check.c` `R502`) restricts arguments/returns to scalars + `Slice`/`Bytes`/`ByteBuf`, forbids C-to-Rain callbacks, forbids `-framework` linker flags and Objective-C `.m` shims, rejects archives with init sections or unlisted symbols, and cannot export Rain as a C library (`--lib`).
-- POSIX-only runtime (`runtime/rain_rt_internal.h`) with no freestanding/bare-metal, WebAssembly, or Windows targets.
+What currently blocks Rain from being a daily-driver Rust replacement on macOS and Linux:
+- Value containers (`List`, `Map`, `Set`, `ByteBuf`) are `Linear` and non-nestable (`src/region.c` / `src/builtins_containers.c` `R303`), forcing manual teardown boilerplate on every struct; meanwhile `Bytes`-style `Owned` access in `src/emit_rt.c` / `src/emit_map.c` (`list_get`, `map_get`, and `MODE_READ` `map_put`) implicitly clones values, and `Rain_Unwind.cleanups` is hardcoded to `RAIN_CLEANUP_MAX = 512` (`runtime/rain_rt.h`).
+- No fixed-size stack/const arrays (`[T; N]`); compact widths (`u8`, `u16`, `u32`, `i8`, `i16`, `i32`, `i64`, `f32`, `f64`) are restricted to struct fields (`src/check.c` `R303`, auto-widening to `Int`/`Float64` on read); and **`u64` does not exist yet** because Wuffs `Interval` bounds (`src/interval.c`, `src/rainc.h`) use signed `int64_t`—evidenced by `std/crypto.rain` needing a 192-line `if` ladder for `sha256_k(i)` and a heap `List(Int)` for 32-bit word schedules.
+- Hardcoded capacity ceilings across memory containers: **`16 MiB` (`16,777,216` B)** on `Bytes`, `ByteBuf`, `Slice` Wuffs seeds, and `std/{base64,url,http}.rain`; **`1,048,576` items** on `List` (`src/emit_rt.c`, `src/interval.c`); and **`2,097,152` slots** (~1.83M keys) on `Map`/`Set` (`src/emit_map.c`).
+- Statement-only `if`/`match`, residual NLL-in-loop borrow friction, no storable non-capturing `fn(...)` pointers, and no `derive(Clone, Json)`.
+- FFI (`tools/rain.py`, `src/check.c` `R502`) restricts arguments/returns to scalars + `Slice`/`Bytes`/`ByteBuf`, lacks `extern struct` and C-to-Rain callbacks, forbids macOS `-framework` flags and `.m` shims, rejects C++ system archives with static constructors even when explicitly trusted by the root app, and cannot export Rain as a C library (`--lib`).
+- `runtime/` mixes pure C17 data helpers with POSIX OS/scheduler APIs, preventing `wasm32-wasip1` / `wasm32` compilation.
 
 ---
 
@@ -60,118 +63,115 @@ What currently blocks Rain from being a daily-driver Rust replacement:
 
 *Unlocks: Reaching for Rain over Rust by default for CLIs, parsers, compilers, storage engines, network services, and backend APIs.*
 
-#### Phase 1A — `Owned` Auto-Dropped & Nestable Heap Containers
-- **Goal:** Separate pure heap-memory ownership (`Owned`, deterministic compiler-emitted LIFO `rain_drop_<T>`—identical to `Bytes` today) from side-effectful resource obligations (`Linear`).
+#### Phase 1A — Move-Only `Owned` & Nestable Heap Containers + NLL-in-Loop Precision
+- **Goal:** Separate move-only heap-memory ownership (`Owned`, deterministic compiler-emitted LIFO `rain_drop_<T>` with **zero implicit deep-cloning**) from handle-anchoring regions (`Arena`/`Pool`) and side-effectful resource obligations (`Linear`).
 - **Scope:**
-  - Reclassify `List(T)`, `Map(K, V)`, `Set(K)`, `ByteBuf`, `Arena(T)`, `FrozenArena(T)`, and `Pool(T)` as `Owned` (keep explicit `*_free(take x)` as early-drop/compatibility no-op or deterministic release).
-  - Permit `Owned` container types as elements/values inside `List(T)`, `Map(K, V)`, `Arena(T)`, and `Pool(T)` (lifting the `R303` ban on nested containers while keeping `R303` against region-borrowed and true `Linear` OS handles unless explicitly moved/consumed).
-  - Generate recursive LIFO `rain_drop_<T>` destructors for nested containers and structs/enums owning them, including across `return`, `try`, `break`/`continue`, `isolate` trap unwinds, and `spawn` exits.
-  - Keep `File`, `Dir`, `TcpListener`, `TcpStream`, `UdpSocket`, `UnixListener`, `UnixStream`, and user-declared `linear struct`s strictly `Linear`.
-- **Touchpoints:** `src/check.c`, `src/check_stmt.c`, `src/builtins_containers.c`, `src/mono.c`, `src/emit_c.c`, `src/emit_rt.c`, `src/emit_iface.c`, `runtime/rain_rt.h`, `formal/RainCore.lean`.
-- **Exit Gate:** Nested `List(List(Bytes))`, `Map(Bytes, List(Int))`, and structs holding multiple containers compile and pass ASan/UBSan + `RAIN_CHECK_LEAKS=1` + VOPR OOM/trap fault injection with `0` leaked bytes; true `Linear` resources still fail with `R201` if unconsumed.
+  - Reclassify `List(T)`, `Map(K, V)`, `Set(K)`, and `ByteBuf` as **move-only `Owned`** (retaining explicit `*_free(take x)` for deterministic early release and compatibility) and permit them as nested elements/values inside `List`, `Map`, `Arena`, and `Pool`.
+  - Keep `Arena(T)`, `FrozenArena(T)`, and `Pool(T)` **forbidden inside dynamic containers** (`R303`), preserving static `@var` / `@var.field` region branding (`R109` cross-arena safety and `R106` live-handle UAF protection); keep `File`, `Dir`, `TcpListener`, `TcpStream`, `UdpSocket`, `UnixListener`, `UnixStream`, and user `linear struct`s strictly `Linear`.
+  - Eliminate silent $O(N)$ deep-clone traps on nested containers: change `map_put(inout m, k, take v)` to move `v` in $O(1)$ (matching `list_push`/`list_set`), add static-loan-checked **in-place borrowed element access** (`read`/`inout` indexing and scoped `map` borrowing without cloning, reserving deep copies for explicit clone calls), and tighten **NLL-in-loop borrow release** so loop-local container borrows release cleanly at iteration boundaries.
+  - Generate recursive LIFO `rain_drop_<T>` destructors across `return`, `try`, `break`/`continue`, `isolate` trap unwinds, and `spawn` exits; replace the fixed `RAIN_CLEANUP_MAX = 512` array in `runtime/rain_rt.h` with a dynamically grown, leak-free unwind stack that pops loop-scoped temporaries per iteration.
+  - Add **additive** Lean 4 theorems in `formal/RainCore.lean` modeling nested move-only `Owned` drop and `isolate` unwind without altering the `38` locked theorem signatures in `formal/baseline.json`.
+- **Touchpoints:** `src/check.c`, `src/check_stmt.c`, `src/region.c`, `src/builtins_containers.c`, `src/mono.c`, `src/emit_c.c`, `src/emit_rt.c`, `src/emit_map.c`, `src/emit_iface.c`, `runtime/rain_rt.h`, `runtime/rain_rt_core.c`, `formal/RainCore.lean`.
+- **Exit Gate:** Nested `List(List(Bytes))`, `Map(Bytes, List(Int))`, and structs owning multiple containers compile with zero implicit deep-clones on `map_put`/borrow, pass ASan/UBSan + `RAIN_CHECK_LEAKS=1` + >512-slot `isolate` unwind + VOPR OOM/trap injection with `0` leaked bytes; `List(Arena(Int))` fails with `R303`; unconsumed `Linear` handles still fail with `R201`; warm incremental compile stays `<= 300 ms`.
 
-#### Phase 1B — Fixed-Size Arrays (`[T; N]`) & Full Scalar Widths
-- **Goal:** Enable zero-allocation stack/const tables and exact-width systems arithmetic required by crypto, codecs, kernels, and high-throughput engines.
+#### Phase 1B — Fixed-Size Arrays (`[T; N]`), First-Class Scalar Widths & Wuffs `__int128` Bounds
+- **Goal:** Enable zero-allocation stack/const tables and exact-width systems arithmetic required by crypto, codecs, storage engines, and binary protocols without bifurcating Rain's numeric types.
 - **Scope:**
-  - Add fixed-size value/owned arrays (`[T; N]` or `Array(T, N)`) supporting top-level `const` lookup tables, stack allocation, Wuffs-proved zero-check indexing `arr[i]`, slicing to `Slice(r)` (for `[u8; N]`), and `for` iteration.
-  - Promote `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `f32`, `f64` from storage-only struct fields to first-class local/parameter/return types with explicit widening/narrowing conversions (zero silent truncation; Wuffs interval seeding from exact type bounds).
-  - Dogfood immediately by replacing the 190-line `sha256_k(i)` ladder and heap `List(Int)` schedule in `std/crypto.rain` with `const SHA256_K: [u32; 64]` and stack `[u32; 64]`.
-- **Touchpoints:** `src/lex.c`, `src/parse.c`, `grammar/rain.y`, `src/check.c`, `src/interval.c`, `src/emit_c.c`, `src/emit_iface.c`, `std/crypto.rain`, `tools/rain_format.py`.
-- **Exit Gate:** GNU Bison `%expect 0` + differential parse parity; Wuffs/Lean certificates verify array bounds and width conversions; `std/crypto.rain` NIST/RFC vectors pass with zero heap allocation in compression loops.
+  - Add fixed-size value/owned arrays (`[T; N]`) supporting top-level `const` lookup tables, stack allocation, Wuffs-proved zero-check indexing `arr[i]`, zero-copy slicing to `Slice(r)` for `[u8; N]`, and `for` iteration.
+  - Make **`i64` a canonical alias for `Int`** and **`f64` a canonical alias for `Float64`** (one unified 64-bit integer and float type across `std/` and user code).
+  - Introduce `u64` and promote `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `f32` to first-class local, parameter, return, array, and container element types with bidirectional contextual literal typing (`let k: u32 = 0x428a2f98`), explicit widening/narrowing conversions (zero silent truncation), and non-breaking `wire`/compact-struct field migration.
+  - Widen Wuffs/LUF `Interval` bounds (`src/interval.c`, `src/rainc.h`) from `int64_t` to `__int128` (plus additive Lean 4 unsigned/width certificate theorems and relational length propagation) so `u64` `[0, 2^64 - 1]` and exact width bounds verify cleanly.
+  - Enforce deterministic IEEE-754 **`f32` canonical quiet-NaN (`0x7fc00000`)** normalization and total-order `Eq`/`Hash`/`Ord` matching `Float64`.
+  - Dogfood immediately in `std/crypto.rain` by replacing the 192-line `sha256_k(i)` ladder and heap `List(Int)` schedule with `const SHA256_K: [u32; 64]` and stack `[u32; 64]`, and adding `Crypto.hex_decode`.
+- **Touchpoints:** `src/rainc.h`, `src/lex.c`, `src/parse.c`, `grammar/rain.y`, `src/check.c`, `src/interval.c`, `src/emit_c.c`, `src/emit_rt.c`, `src/emit_iface.c`, `formal/RainCore.lean`, `formal/check_certs.py`, `std/crypto.rain`, `tools/rain_format.py`.
+- **Exit Gate:** GNU Bison `%expect 0` + differential parse parity; Wuffs/Lean certificates verify `[T; N]` bounds, `u64` `__int128` intervals, and width conversions; `f32` NaN canonicalization passes twin-spec/trait-law checks; `std/crypto.rain` NIST/RFC vectors pass with zero heap allocation in compression loops.
 
-#### Phase 1C — Lift the Global 16 MiB Buffer Ceiling
-- **Goal:** Remove the `16,777,216`-byte hard wall that blocks real-world document, media, database, and GPU-buffer workloads.
+#### Phase 1C — Lift Hardcoded Container Ceilings (`Bytes`/`ByteBuf`, `List`, `Map`/`Set`)
+- **Goal:** Remove the `16 MiB` byte wall, `1M`-item `List` wall, and `2M`-slot `Map`/`Set` wall blocking compilers, databases, document processors, and media/buffer workloads without triggering `R503` overflow cascades.
 - **Scope:**
-  - Upgrade `Bytes` and `ByteBuf` length/capacity internals (`runtime/rain_rt.h`, `runtime/rain_rt_core.c`) to support large buffers safely (retaining 23B SSO inline fast path and checked overflow arithmetic on growth).
-  - Keep explicit caller-supplied `max_bytes` limits on network/file I/O APIs (`file_read_buf`, `tcp_recv_buf`, `std.Http`, `rain sim --max-file-bytes`) instead of hardcoding `16777216` inside the memory container itself.
-  - Update Wuffs interval seeds in `src/builtin_reg.c` and `src/interval.c` so bounds proofs remain sound for larger lengths without breaking `R503`/`R504` ergonomics.
-- **Exit Gate:** Cleanly allocate, slice, hash, and round-trip >32 MiB buffers under ASan/UBSan + `RAIN_CHECK_LEAKS=1`; `rain sim` OOM and `--max-file-bytes` ceilings still fail deterministically with zero leaks.
+  - Upgrade `Bytes`, `ByteBuf`, and `Slice` capacity/length limits (`runtime/rain_rt.h`, `runtime/rain_rt_core.c`, retaining 32-byte `Rain_Bytes` 23B SSO fast path and checked growth arithmetic) alongside `List` (`src/emit_rt.c`, currently `1,048,576`) and `Map`/`Set` (`src/emit_map.c`, currently `2,097,152`), and remove hardcoded `16777216` internal buffer caps in `std/{base64,url,http}.rain`.
+  - Set an explicit, bounded static Wuffs maximum length (e.g., `INT32_MAX` `2,147,483,647` for 32-bit container lengths or `2^48` for 64-bit lengths—**never `INT64_MAX`**) in `src/interval.c` and `src/builtin_reg.c` so `n * 8`, `n * 4`, and `off + len` remain statically overflow-free in signed arithmetic without degrading `R503`/`R504` ergonomics.
+  - Retain explicit caller-supplied `max_bytes` limits on untrusted network/file/sim I/O boundaries (`file_read_buf`, `tcp_recv_buf`, `std.Http`, `rain sim --max-file-bytes`).
+- **Touchpoints:** `runtime/rain_rt.h`, `runtime/rain_rt_core.c`, `src/emit_rt.c`, `src/emit_map.c`, `src/builtin_reg.c`, `src/interval.c`, `std/base64.rain`, `std/url.rain`, `std/http.rain`.
+- **Exit Gate:** Cleanly allocate, slice, hash, and round-trip >64 MiB buffers and >2M-element `List`/`Map` workloads under ASan/UBSan + `RAIN_CHECK_LEAKS=1`; `503+` corpus Wuffs/Lean certificates pass `R902` with zero new `R503` regressions; `rain sim` OOM and `--max-file-bytes` ceilings still fail deterministically with zero leaks.
 
-#### Phase 1D — Expression Control Flow, Storable `fn` Pointers & `derive(Clone, Json)`
-- **Goal:** Eliminate daily verbosity without adding proc macros or escaping heap closures.
+#### Phase 1D — Expression Control Flow, Effect/Sync-Safe `fn` Pointers & `derive(Clone, Json)`
+- **Goal:** Eliminate daily verbosity while preserving `%expect 0` grammar determinism, lexical capability confinement, and `Cown` deadlock freedom.
 - **Scope:**
-  - Allow `if`/`else` and `match`/`match read` in expression position when all branches agree on type (preserving linear-arm consistency `R203`).
-  - Allow **non-capturing function pointers** (`fn(...) -> Ret` bound to top-level functions or capture-free lambdas) as `Free` values storable in structs, enums, and containers (while keeping capturing stack closures strictly non-escaping via `R105`).
-  - Add compiler-intrinsic `derive(Clone)` (deep clone returning `Result(Self, Int)` or infallible clone for `Free` types) and `derive(Json)` (generating `to_json` / `from_json` against `std.Json` with zero runtime reflection and zero proc-macro build cost).
-- **Touchpoints:** `src/parse.c`, `grammar/rain.y`, `src/check.c`, `src/closure.c`, `src/trait.c`, `src/emit_c.c`, `src/emit_iface.c`.
-- **Exit Gate:** Zero Bison conflicts; `R105` still rejects storing capturing closures; `derive(Json)` round-trips nested structs/enums/lists/maps cleanly and passes twin-spec tests.
+  - Unify value-producing `if`/`else` and `match`/`match read` expressions with Rain's existing `when`/`isolate` block-value rules—verified in `grammar/rain.y` (`%expect 0`) *before* `src/parse.c` so semicolon-less newline boundaries and `must_use` `Result` checks remain conflict-free and `R203`-consistent.
+  - Allow **non-capturing function pointers** (`fn(...) -> Ret`, bound to top-level functions or capture-free lambdas) as `Free` values storable in structs, enums, and containers:
+    - Stored `fn(...) -> Ret` types are **pure (zero effects) and `sync` (`when`-safe) by default**; effectful function pointers require an explicit `fn(...) -> Ret with <Effects>` type signature checked at bind and indirect-call sites (`R501`/`R502`), and `R606` rejects calling non-`sync` indirect `fn` pointers inside `when (...)` (keeping capturing stack closures non-escaping via `R105`).
+  - Add compiler-intrinsic `derive(Clone)` (explicit `clone(read self) -> Result(Self, Int)` for `Owned` types, infallible for `Free` types) and `derive(Json)` (generating `to_json` / `from_json` against `std.Json` with shortest-roundtrip float formatting, VOPR OOM propagation, `Json.has_duplicate_keys` enforcement, and zero runtime reflection).
+- **Touchpoints:** `grammar/rain.y`, `src/parse.c`, `src/check.c`, `src/closure.c`, `src/trait.c`, `src/emit_c.c`, `src/emit_iface.c`, `std/json.rain`.
+- **Exit Gate:** Zero Bison conflicts + differential parse parity; negative tests confirm stored `fn` pointers cannot smuggle unlisted effects (`R501`/`R502`), re-enter `when` (`R606`), or capture locals (`R105`); `derive(Clone, Json)` round-trips nested structs/enums/lists/maps under VOPR OOM and twin-spec suites.
 
 ---
 
-### Phase 2 — Universal C/OS Interop & Core `std` / Ecosystem Kits
+### Phase 2 — Universal C/OS Interop & Core `std/` / Ecosystem Kits
 
-*Unlocks: Web frameworks, full-stack services, embedded database/search tools, crypto utilities, and incremental Rain embedding inside existing C/Rust/Swift/Python codebases.*
+*Unlocks: Web backends, embedded database/crypto/compression packages, macOS system framework bindings, and incremental Rain adoption inside existing C/Rust/Swift/Python codebases.*
 
 #### Phase 2A — Generalized Audited C/OS FFI
-- **Goal:** Make wrapping any C, Objective-C, or OS framework library ergonomic while preserving Rain's explicit `with Ffi` and SHA-256 supply-chain verification.
+- **Goal:** Make wrapping C and macOS system libraries ergonomic while preserving explicit `with Ffi`, entry-module capability confinement, and SHA-256 supply-chain trust receipts.
 - **Scope:**
-  - Support `extern struct` (C-ABI layout), opaque typed handles (`ExternPtr(Tag)`), and **non-capturing C-to-Rain callback trampolines** (`extern "C" fn(...)`) so C event loops, SQLite hooks, and OS APIs can invoke Rain safely.
-  - Extend `rain.ffi.json` in `tools/rain.py`:
-    - Allow macOS `"frameworks": ["Metal", "AppKit", "CoreText", ...]` linking (`-framework`).
-    - Support SHA-256-pinned Objective-C (`.m`) shims alongside `.c` shims on macOS.
-    - Support explicit opt-in audit profiles for trusted system/C++ libraries (e.g., Skia, SDL3, SQLite) while keeping strict constructor-ban and exact-symbol-list auditing as the default.
-  - Maintain automatic hardware FP-state (`MXCSR`/`FPCR`) save/restore across every FFI call.
-- **Exit Gate:** Positive + negative FFI audit suites verify pinned `.m` shims, `-framework` links, C-to-Rain callbacks under ASan/UBSan/TSan, and rejection of tampered/unpinned headers, frameworks, or symbols.
+  - Support `extern struct` (C-ABI layout), opaque typed handles (`ExternPtr(Tag)`), and **non-capturing C-to-Rain callback trampolines** (`extern "C" fn(...)`) with strict **foreign-entry boundary invariants**:
+    - **Trap barrier:** Never `longjmp` across a foreign C stack frame (C17 UB); trap cleanly or return an error status at the `extern "C"` boundary.
+    - **Thread & capability hygiene:** Safely handle foreign OS threads where `g_rain_fiber_locals == NULL` and forbid ambient OS capability escalation.
+    - **Inverse FP-state guard:** Save host `MXCSR`/`FPCR`, enforce Rain canonical IEEE-754 state on callback entry, and restore host FP state on exit (mirroring Rain-to-C FFI).
+  - Extend `rain.ffi.json` in `tools/rain.py` and `tools/rain_audit.py`:
+    - Allow macOS `"frameworks": ["Metal", "AppKit", "CoreText", ...]` linking (`-framework`) and SHA-256-pinned Objective-C (`.m`) shims on macOS.
+    - Keep strict constructor-ban (`.init_array`/`__mod_init_func`) and exact-symbol-list auditing as the universal default (which pure-C libraries like SQLite3 already satisfy); permit explicit opt-in native-init profiles for C++ system archives (e.g., Skia) **only in the root application's `rain.ffi.json`** (rejected in transitive `rain.lock` dependencies so third-party packages cannot execute pre-`main` code) and flag them prominently in `rain audit` trust receipts.
+- **Exit Gate:** Positive + negative FFI audit suites verify pinned `.c`/`.m` shims, `-framework` links, C-to-Rain callback trap/FP/thread invariants under ASan/UBSan/TSan, rejection of constructor profiles in transitive dependencies, and rejection of tampered headers or symbols.
 
 #### Phase 2B — Embeddable C Library Export (`rain build --lib`)
-- **Goal:** Let Rain compile into a standalone static (`.a`) or shared (`.dylib`/`.so`) library with an auto-generated C17 header (`.h`) for explicit `export fn` entrypoints.
+- **Goal:** Compile Rain modules into standalone static (`.a`) or shared (`.dylib`/`.so`) libraries with an auto-generated C17 header (`.h`) for explicit `export fn` entrypoints.
 - **Scope:**
-  - Add `export fn` (or `pub extern "C" fn`) validated against C-ABI boundary types.
-  - Add `rain build --lib [--shared] [FILE] -o OUT` emitting the archive/shared library (bundling `librain_rt` cleanly without symbol collisions) plus a generated `.h` file.
-- **Exit Gate:** Automated C and Rust host harness tests compile against a Rain-built `.a` and `.dylib`, call exported Rain functions concurrently under ASan/TSan, and verify zero leaks.
+  - Add `export fn` validated against C-ABI boundary types and wrapped in Phase 2A's foreign-entry trap barrier, thread/runtime init guard, and inverse `MXCSR`/`FPCR` save/canonicalize/restore prologue.
+  - Add `rain build --lib [--shared] [FILE] -o OUT` bundling `librain_rt` cleanly without symbol collisions and emitting `<out>.h`.
+- **Exit Gate:** Automated C and Rust host harnesses link against Rain-built `.a` and `.dylib`/`.so` artifacts, call `export fn` entrypoints concurrently from foreign OS threads under ASan/TSan, verify FP-state preservation, and pass `RAIN_CHECK_LEAKS=1`.
 
-#### Phase 2C — General-Purpose Pure-Rain `std/` Additions
-- **Goal:** Cover the small set of standard-library modules almost every real application hits on day one.
+#### Phase 2C — High-Leverage Pure-Rain `std/` Additions & `std.Http` Server Upgrade
+- **Goal:** Cover the core systems modules applications need on day one while keeping domain formats in external packages.
 - **Scope:**
-  - `std.Time`: Civil calendar dates, ISO-8601 / RFC 3339 parsing and formatting, UTC/duration arithmetic.
-  - `std.Regex`: Linear-time NFA / PikeVM engine (guaranteed $O(n \cdot m)$ worst case, zero backtracking ReDoS, 100% VOPR-compatible).
-  - `std.Csv`: Streaming RFC 4180 CSV/TSV parser and writer with proper quoting/escaping.
-- **Exit Gate:** Twin-spec differential suites + fuzz/edge-case tests + ASan/UBSan + VOPR OOM pass for all three modules.
+  - **`std.Http` upgrade:** Concurrent `serve` over uncolored `Evented` fibers, HTTP/1.1 keep-alive connection reuse, configurable read/write/idle timeouts, custom response headers, and bounded streaming bodies.
+  - **`std.Time`:** Civil calendar dates, ISO-8601 / RFC 3339 parsing and formatting, and UTC/monotonic duration arithmetic.
+  - **`std.Rand`:** Deterministic seedable PRNG (WyRand / ChaCha-based) + `Entropy`/VOPR-integrated seeding, unbiased bounded range generation, and slice/list shuffling.
+  - **`std.Regex`:** Linear-time Thompson NFA / PikeVM engine (guaranteed $O(n \cdot m)$ worst-case time, zero backtracking ReDoS, 100% VOPR-compatible).
+- **Exit Gate:** Twin-spec differential suites + fuzz/edge-case tests + ASan/UBSan/TSan + VOPR fault-injection soaks pass for all four modules within the `<= 300 ms` incremental compile budget.
 
-#### Phase 2D — Reusable Audited-FFI Ecosystem Packages (Separate Git Repos via `rain.lock`)
+#### Phase 2D — Reusable Audited-FFI & Pure-Rain Ecosystem Packages (Separate Git Repos via `rain.lock`)
 - Build clean, standalone, SHA-256-pinned packages consumed via `rain.toml` + `rain.lock` (never bloating core `std/`):
-  - **`rain-sqlite`**: SQLite3 amalgamation + FTS5/BM25 wrapper with linear `Db`/`Stmt` handles and deterministic mock/in-memory testing.
-  - **`rain-crypto`**: Audited wrapper over OpenSSL 3 EVP or libsodium providing AES-256-GCM, ChaCha20-Poly1305, Ed25519, X25519, and Argon2id (graduating TLS 1.3 out of `examples/tls_kit`).
-  - **`rain-zip`**: Audited `miniz`/`zlib` wrapper + pure-Rain ZIP archive reader/writer (unlocks gzip, PNG, OOXML, EPUB, packaging).
+  - **`rain-sqlite`**: SQLite3 amalgamation + FTS5/BM25 wrapper with linear `Db`/`Stmt` handles and deterministic in-memory/VOPR testing.
+  - **`rain-crypto`**: Audited wrapper over OpenSSL 3 EVP or libsodium providing AES-256-GCM, ChaCha20-Poly1305, Ed25519, X25519, and Argon2id (graduating TLS 1.3 out of `examples/tls_kit/`).
+  - **`rain-zip`**: Audited `miniz`/`zlib` wrapper + pure-Rain ZIP/gzip reader and writer.
+  - **`rain-csv`**: Streaming RFC 4180 CSV/TSV reader and writer in pure Rain.
 
 ---
 
-### Phase 3 — Portability Targets (Kernels, Web, Windows)
+### Phase 3 — Freestanding Pure-C17 Core Split & WebAssembly/WASI Target
 
-*Unlocks: Bare-metal kernels/firmware, browser/edge WebAssembly apps, and commercial cross-platform desktop software.*
+*Unlocks: Portable browser/edge/plugin WebAssembly modules and a strict OS-free core runtime archive without expanding Rain's safe-memory TCB.*
 
-#### Phase 3A — Freestanding / Bare-Metal Target (`--target freestanding`) & `with Unsafe`
-- **Goal:** Make Rain viable for OS kernels, bootloaders, drivers, and microcontrollers—leveraging Rain's clean C17 backend.
+#### Phase 3A — Pure-C17 Runtime Split (`rain_rt_core` vs `rain_rt_os`)
+- **Goal:** Separate pure data/arithmetic C17 runtime helpers from POSIX OS capabilities and fiber scheduling—preserving Rain's zero-unchecked-pointer safety model.
 - **Scope:**
-  - Split `runtime/` into `rain_rt_core` (freestanding C17: integer/float/slice/Wuffs helpers, pluggable allocator & trap hooks, zero POSIX headers) and `rain_rt_os` (POSIX/Win32 OS capabilities and fiber scheduler).
-  - Add `--target freestanding` / `--cc-target <triple>` in `tools/rain.py` to emit standalone C17 / cross-compiled `.o` objects without linking `libc` or POSIX.
-  - Introduce an explicit lexical capability (`with Unsafe` / `with Hardware`, restricted like `with Ffi` and audited by `rain audit`) exposing volatile MMIO reads/writes, raw typed pointers, alignment-checked casts, and bounded inline-asm/trap hooks.
-- **Exit Gate:** Cross-compile a freestanding Rain kernel/firmware smoke test (`x86_64-none-elf` or `aarch64-none-elf`) with zero `libc` symbols (`nm -u` verified) and boot/verify in QEMU or freestanding host harness.
+  - Factor `runtime/` into `rain_rt_core` (pure freestanding-clean C17: integer/float/NaN/slice/bytes/container/Wuffs helpers, pluggable allocator & trap hooks, zero POSIX headers) and `rain_rt_os` (macOS/Linux POSIX capabilities, `Cown` threads, and `epoll`/`kqueue` M:N fibers).
+- **Exit Gate:** `rain_rt_core` compiles with `-std=c17 -ffreestanding -Wall -Wextra -Werror` and zero POSIX/OS undefined symbols (`nm -u` verified), while full native fast-tier CI remains green.
 
-#### Phase 3B — WebAssembly Target (`wasm32-wasi` & `wasm32-unknown-unknown`)
-- **Goal:** Run Rain modules in browsers, edge workers, and sandboxed plugin hosts.
+#### Phase 3B — WebAssembly Target (`wasm32-wasip1` & `wasm32-unknown-unknown`)
+- **Goal:** Run deterministic Rain modules in browsers, edge workers, and sandboxed WASI plugin hosts.
 - **Scope:**
-  - Wire `clang --target=wasm32-wasi` / `wasm32` in `tools/rain.py` against `rain_rt_core` + a thin WASI/browser runtime shim (single-threaded cooperative scheduler for `scope`/`spawn` on WASM, deterministic `Float64` canonical NaNs preserved).
-- **Exit Gate:** Compile and execute Rain `std.Json`, `std.Http`, `std.Crypto`, and `std.Regex` test suites inside `wasmtime` with identical checksums to native builds.
-
-#### Phase 3C — Windows Support (`x86_64-windows-msvc` / `clang-cl`)
-- **Goal:** Make Rain a first-class cross-platform desktop and CLI language across macOS, Linux, and Windows.
-- **Scope:**
-  - Implement `runtime/rain_rt_win32.c`: Win32 file/directory handles (`CreateFileW` + path-escape defense), `WSAPoll`/IOCP evented networking, `SRWLOCK`/`CONDITION_VARIABLE` cowns, `VirtualAlloc` bottom-guard fiber stacks, `BCryptGenRandom` entropy, and `CreateProcessW` subprocesses.
-  - Update `tools/rain.py` driver, `ar`/`llvm-lib`, PE/COFF FFI symbol/constructor auditing, and `.github/workflows/{ci,release}.yml` for `windows-latest`.
-- **Exit Gate:** Fast-tier verification suite and FFI audit tests pass natively on `windows-latest` CI runner; release workflow publishes `x86_64-windows` archives alongside macOS and Linux.
+  - Wire `clang --target=wasm32-wasip1` and `wasm32-unknown-unknown` in `tools/rain.py` against `rain_rt_core` + a thin WASI/host capability shim (single-threaded cooperative fiber scheduler for `scope`/`spawn`, canonical quiet-NaN `Float64`/`f32` determinism preserved).
+- **Exit Gate:** Compile and execute `std.Json`, `std.Http` parsers, `std.Crypto`, `std.Rand`, and `std.Regex` test suites inside `wasmtime` with identical checksums to native `aarch64-macos` and `x86_64-linux` builds.
 
 ---
 
 ### Phase 4 — Domain Ecosystems Built *In* Rain
 
-Once Phases 1–3 are in place, higher-level frameworks live cleanly as external Rain packages with zero compiler specialization:
+Once Phases 1–3 are complete, higher-level frameworks live cleanly as external Rain packages (`rain.toml` + `rain.lock`) with zero compiler specialization:
 
-1. **Web Framework Kit (`rain-web`):** Router, typed middleware, cookies/sessions, HTML templating, WebSockets, TLS 1.3, and SQLite/Postgres pools over Rain's uncolored `Evented` fibers—with full VOPR simulation of entire HTTP applications under crashes and network faults.
-2. **Lean Native GUI Kit (`rain-ui`):**
-   - Pure-Rain arena-backed Flexbox/Grid layout engine (`Arena(Node)` + `Handle(Node, r)`), Elm-style retained tree and message dispatch, hit-testing, and deterministic headless PNG/tree testing (~10k–15k LOC).
-   - Thin audited C/ObjC platform backend wrapping **SDL3 + Skia** (cross-platform) or **AppKit + CoreText + Metal** (macOS-native) rather than reimplementing millions of lines of font shaping, GPU backends, and OS accessibility from scratch.
-3. **Graphics / Audio / Systems Kits:** Thin audited wrappers over `sokol` / `SDL3` / `WebGPU` / `Metal` unlocked directly by Phase 2A and Phase 1B.
+1. **Web Framework Kit (`rain-web`):** Typed router, middleware, cookies/sessions, HTML templating, WebSockets, TLS 1.3 (`rain-crypto`), and SQLite/Postgres pools over Rain's uncolored `Evented` fibers—with end-to-end `rain sim` VOPR fault simulation of entire HTTP services.
+2. **Graphics, Audio & Native Media Kits:** Thin audited `rain.ffi.json` packages wrapping `sokol`, `SDL3`, `WebGPU`, or macOS `Metal`/`CoreAudio`, unlocked directly by Phase 1B (`[T; N]` + `f32`/`u32`) and Phase 2A (`extern struct`, `-framework`, callbacks).
 
 ---
 
@@ -179,8 +179,18 @@ Once Phases 1–3 are in place, higher-level frameworks live cleanly as external
 
 Work strictly one sub-phase at a time, starting each with `/plan`:
 
-1. **Start here -> Phase 1A (`Owned` heap containers + nested `List`/`Map`):** Highest immediate daily-ergonomics payoff across every future Rain program.
-2. **Phase 1B (`[T; N]` fixed arrays + `u8..u64`/`f32` scalars):** Unlocks clean low-level systems/crypto/codec code and eliminates workarounds like `std/crypto.rain`'s `sha256_k` ladder.
-3. **Phase 1C (lift 16 MiB cap) + Phase 1D (expression `if`/`match`, storable `fn` pointers, `derive(Clone, Json)`):** Completes the "feels better than Rust" daily-driver core.
-4. **Phase 2A + 2B (generalized audited FFI + `rain build --lib`):** Unlocks the entire C/OS ecosystem and incremental adoption in existing codebases.
-5. **Phase 2C + 2D (`std.Time`/`Regex`/`Csv` + `rain-sqlite`/`crypto`/`zip`),** then **Phase 3 (Freestanding -> WASM -> Windows)** and **Phase 4** driven by real projects.
+1. **Start here -> Phase 1A (Move-only `Owned` heap containers + nested `List`/`Map` + borrowed access + NLL-in-loop):** Highest immediate daily-ergonomics payoff across every Rain program.
+2. **Phase 1B (`[T; N]` fixed arrays + `u8..u64`/`f32` scalars + `__int128` Wuffs bounds):** Unlocks zero-allocation crypto/codec/protocol code and eliminates `std/crypto.rain`'s 192-line `sha256_k` ladder.
+3. **Phase 1C (lift `16 MiB` / `1M` `List` / `2M` `Map` caps) + Phase 1D (expression `if`/`match`, pure/effect-typed `fn` pointers, `derive(Clone, Json)`):** Completes the daily-driver core language.
+4. **Phase 2A + 2B (generalized audited FFI + `rain build --lib`):** Unlocks C/macOS libraries and incremental embedding inside existing C/Rust/Swift/Python codebases.
+5. **Phase 2C + 2D (`std.Http` `serve` + `std.Time`/`Rand`/`Regex` + `rain-sqlite`/`crypto`/`zip`/`csv`),** followed by **Phase 3 (`rain_rt_core` split + WASM/WASI)** and **Phase 4** packages driven by real applications.
+
+---
+
+## 6. Deferred / Post-Adoption Horizons (Non-Committed)
+
+To keep Stage-0 `rainc` (`~31.5k` LOC C17) fast, auditable, and focused on macOS + Linux + WASI systems software, the following directions are **explicitly out of committed scope** until Phases 1–3 ship and external adoption proves clear pull (each requires separate Charter sign-off before scheduling):
+
+- **Bare-Metal Kernel / MMIO `with Unsafe` (`x86_64-none-elf` / `aarch64-none-elf`):** Adding raw pointer arithmetic, volatile MMIO, and inline assembly inside pure Rain alters [`docs/THREAT_MODEL.md`](THREAT_MODEL.md)'s core guarantee that unchecked memory operations live strictly across audited `rain.ffi.json` C boundaries. Deferred unless real kernel/firmware workloads justify expanding the language TCB beyond thin pinned C/ASM shims + Phase 3A's `rain_rt_core`.
+- **Windows Native Target (`x86_64-windows-msvc` / Win32 IOCP + PE/COFF FFI Audit):** Remains a non-goal per [`docs/ROADMAP.md`](ROADMAP.md) while Rain optimizes for macOS (Apple Silicon) and Linux; revisiting requires dedicated Win32 `Dir` symlink-confinement (`openat` parity), guard-page fiber assembly, and PE `.CRT$XCU` constructor auditing.
+- **Pure-Rain Retained GUI Engine (`rain-ui` Flexbox/Grid + Skia/AppKit):** Building and maintaining a 15k+ LOC GUI layout/widget toolkit is outside the core toolchain's mission; Phase 2A provides all FFI primitives needed for external GUI experiments.

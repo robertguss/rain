@@ -28,6 +28,7 @@ def main() -> int:
             "workloads.html",
             "docs/reference.html",
             "docs/charter.html",
+            "docs/strategic_roadmap.html",
             "docs/roadmap.html",
             "docs/style.html",
             "docs/readme.html",
@@ -84,7 +85,9 @@ def main() -> int:
             text=True,
             capture_output=True,
         )
-        assert f_res.returncode == 0, f"QUICKSTART snippet format failed:\n{f_res.stdout}\n{f_res.stderr}"
+        assert f_res.returncode == 0, (
+            f"QUICKSTART snippet format failed:\n{f_res.stdout}\n{f_res.stderr}"
+        )
         t_res = subprocess.run(
             cli + ["test", "--sanitize", str(qs_file)],
             cwd=REPO_ROOT,

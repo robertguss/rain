@@ -4,7 +4,7 @@
 
 Rain compiles to C17 via a zero-dependency C17 compiler (`rainc`) and C17 runtime archive (`runtime/`), orchestrated by a Python 3 + Clang CLI driver into a single global cache (`~/.cache/rain`) with zero per-repository build artifacts.
 
-**[Documentation Site](https://robertguss.github.io/rain/)** · **[Quickstart & Known Limits](docs/QUICKSTART.md)** · **[Language Reference](docs/REFERENCE.md)** · **[Charter](docs/CHARTER.md)** · **[Roadmap](docs/ROADMAP.md)** · **[TigerStyle](docs/STYLE.md)**
+**[Documentation Site](https://robertguss.github.io/rain/)** · **[Quickstart & Known Limits](docs/QUICKSTART.md)** · **[Language Reference](docs/REFERENCE.md)** · **[Charter](docs/CHARTER.md)** · **[Strategic Roadmap](docs/STRATEGIC_ROADMAP.md)** · **[TigerStyle](docs/STYLE.md)**
 
 > **Status: Experimental Pre-1.0 Alpha (`0.12.0`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Ready for early external developer evaluation on macOS (Apple Silicon & Intel) and Linux; syntax and `std/` APIs are not yet frozen for production (`1.0.0`). See **[Known Limits](docs/QUICKSTART.md#7-known-limits)** before evaluating.
 
@@ -159,7 +159,8 @@ Only essential living documents are kept in this repository (historical logs and
 - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — Explicit Guarantee-vs-Evidence matrix, Stage-0 TCB boundary, and non-guarantees.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — 6-language head-to-head benchmarks (Rain vs C17, C++20, Rust, Zig, Go) with full methodology and caveats.
 - [`docs/REFERENCE.md`](docs/REFERENCE.md) — Current Rain syntax, static semantics, runtime capabilities, and `std/` contract.
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Locked remediation roadmap (Phases 0–4) and post-remediation adoption milestones.
+- [`docs/STRATEGIC_ROADMAP.md`](docs/STRATEGIC_ROADMAP.md) — Active `0.13+` general-purpose strategic roadmap, guardrails, and exit gates.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Completed `0.9`–`0.12` remediation roadmap (Phases 0–4) and dogfooding milestones (Phases A–F).
 - [`docs/CHARTER.md`](docs/CHARTER.md) — Architectural pillars, non-goals, and pre-1.0 versioning policy.
 - [`docs/STYLE.md`](docs/STYLE.md) — Rain TigerStyle engineering and mechanical lint rules.
 - [`AGENTS.md`](AGENTS.md) — Working rules for AI agents collaborating on this repository.
