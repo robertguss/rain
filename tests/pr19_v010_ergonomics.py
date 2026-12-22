@@ -239,8 +239,8 @@ def test_errdefer_negative(rainc, tmp):
     expect_diag(
         rainc, tmp, "ed_leak_ok",
         "module T\nfn f() -> Result(Int, Int) {\n"
-        "    let xs = try list_new(Int, 2)\n"
-        "    errdefer list_free(take xs)\n"
+        "    let xs = try pool_new(Int, 2)\n"
+        "    errdefer pool_free(take xs)\n"
         "    return ok(0)\n"
         "}\n",
         "R201",
@@ -249,8 +249,8 @@ def test_errdefer_negative(rainc, tmp):
         rainc, tmp, "ed_leak_ambig_ret",
         "module T\nfn other() -> Result(Int, Int) { return ok(1) }\n"
         "fn f() -> Result(Int, Int) {\n"
-        "    let xs = try list_new(Int, 2)\n"
-        "    errdefer list_free(take xs)\n"
+        "    let xs = try pool_new(Int, 2)\n"
+        "    errdefer pool_free(take xs)\n"
         "    return other()\n"
         "}\n",
         "R201",
@@ -260,8 +260,8 @@ def test_errdefer_negative(rainc, tmp):
         "module T\nfn f() -> Result(Int, Int) {\n"
         "    var i = 0\n"
         "    while i < 1 {\n"
-        "        let xs = try list_new(Int, 2)\n"
-        "        errdefer list_free(take xs)\n"
+        "        let xs = try pool_new(Int, 2)\n"
+        "        errdefer pool_free(take xs)\n"
         "        break\n"
         "    }\n"
         "    return ok(0)\n"
@@ -434,7 +434,7 @@ test "match read on borrowed param, local twice, temp owned, Result, and linear 
     )
     expect_diag(
         rainc, tmp, "mr_linear_temp",
-        "module T\nfn mk() -> Result(List(Int), Int) { return list_new(Int, 2) }\n"
+        "module T\nfn mk() -> Result(Pool(Int), Int) { return pool_new(Int, 2) }\n"
         "fn f() -> Int {\n"
         "    match read mk() { ok(_) => { return 1 }\n err(_) => { return 0 } }\n"
         "}\n",

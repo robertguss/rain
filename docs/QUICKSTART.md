@@ -75,7 +75,7 @@ rain run -- --flag value
 
 ## 3. Everyday Idioms: Modes, Linear Cleanup, `try ... else`, & `std/`
 
-Rain has no GC and no lifetime annotations at call sites. Every borrow or move is explicit (`read`, `inout`, `take`), every linear resource (`ByteBuf`, `List`, `Map`, `File`, `TcpStream`, or user `linear struct`) is closed deterministically via `with ... close`, `defer`, or `errdefer` (for fallible constructors returning `Result`), `match read expr` inspects borrowed enums/Results without moving or cloning, and `try expr else err_val` maps errors lazily:
+Rain has no GC and no lifetime annotations at call sites. Every borrow or move is explicit (`read`, `inout`, `take`), heap value containers (`Bytes`, `List`, `Map`, `Set`, `ByteBuf`) are move-only `Owned` (auto-dropped deterministically and nestable, with optional early `*_free(take x)` / `with ... close`), side-effectful or handle-anchoring `Linear` resources (`Arena`, `Pool`, `File`, `Dir`, `TcpStream`, or user `linear struct`) are closed deterministically via `with ... close`, `defer`, or `errdefer` (for fallible constructors returning `Result`), `match read expr` inspects borrowed enums/Results without moving or cloning, and `try expr else err_val` maps errors lazily:
 
 ```rain
 module Main
@@ -241,6 +241,6 @@ Rain `0.12.0` is an **experimental pre-1.0 release** (unbounded `0.<minor>.<patc
 2. **Platforms:** **macOS (Apple Silicon & Intel) and Linux** only. Windows is not supported.
 3. **Reserved keywords:** `handle` and `close` are globally reserved keywords (`handle Net with ...`, `with ... close ...`), so identifiers like `fn close(...)` or field `handle` must use names such as `close_db` or `hid`.
 4. **No escaping heap closures, proc macros, or `build.rs`.** Closures (`|x| => expr` and `|x| { ... }`) are stack/scope-bound and cannot be returned or stored in structs/containers.
-5. **Linear container elements:** `Owned` types (`Bytes`, plain structs containing `Bytes`) auto-drop cleanly inside `List(T)` / `Map(K, V)`, while `linear struct` handles (`File`, `TcpStream`, custom FFI handles) remain explicitly scoped via `with ... close` rather than stored directly in generic containers.
+5. **Linear container elements:** Move-only `Owned` types (`Bytes`, `List(T)`, `Map(K, V)`, `Set(K)`, `ByteBuf`, and structs/enums owning them) nest and auto-drop cleanly inside `List(T)` / `Map(K, V)` / `Arena(T)` / `Pool(T)`, while `Linear` handles (`Arena`, `FrozenArena`, `Pool`, `File`, `Dir`, `TcpStream`, custom `linear struct`s) remain explicitly scoped via `with ... close` / `defer` / `errdefer` rather than stored inside dynamic containers (`R303`).
 6. **Networking & TLS:** `std.Http` implements HTTP/1.1 (no HTTP/2 or QUIC). TLS 1.3 currently ships as an audited OpenSSL 3 FFI kit under [`examples/tls_kit/`](../examples/tls_kit/); `rain sim` runs TLS workloads over a deterministic plaintext transport while native runs exercise real OpenSSL 3 TLS 1.3.
 7. **Formal verification trust boundary:** Rain's `38` Lean 4 theorems, `2` TLA+ TLC models, and multi-module `--emit-certs` Wuffs/LUF proofs verify abstract models and per-site arithmetic/bounds deductions; the zero-dependency C17 compiler (`src/`) and runtime (`runtime/`) remain in the trusted computing base (verified under ASan, UBSan, TSan, and mutation-tested VOPR).

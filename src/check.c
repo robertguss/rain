@@ -300,14 +300,14 @@ bool var_used_later(const Checker *ck, const VarBind *v) {
     }
     for (uint32_t d = ck->block_depth; d > 0u; d--) {
         const BlockSlice *bs = &ck->block_stack[d - 1u];
+        if (bs->scope_depth < v->scope_depth) {
+            break;
+        }
         if (bs->loop_cond != NULL && expr_uses_var(bs->loop_cond, v->name)) {
             return true;
         }
         if (block_uses_var(bs->stmts, bs->next_idx, bs->count, v->name)) {
             return true;
-        }
-        if (bs->scope_depth < v->scope_depth) {
-            break;
         }
     }
     return false;
@@ -656,6 +656,10 @@ static TypeRef *check_struct_field_access(Checker *ck, const Expr *e, const Type
             diag_add(ck->dl, "R202", e->line, e->col,
                      "cannot move linear field out of struct via '.' projection",
                      "destructure struct with 'let Struct { ... } = val' to consume fields");
+        } else if (expect_mode == MODE_TAKE && type_has_owned_container(ck->prog, res, 0u)) {
+            diag_add(ck->dl, "R106", e->line, e->col,
+                     "cannot copy or move container-owning field out of struct via '.'",
+                     "borrow field with 'read s.field' / 'inout s.field' or destructure struct");
         }
         return res;
     }
@@ -722,37 +726,54 @@ static TypeRef *check_expr_subslice(Checker *ck, Expr *e, Env *env,
     return type_make(ck->arena, "Slice", type_make(ck->arena, "@err", NULL, NULL), NULL);
 }
 
-static TypeRef *check_expr_index(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
-    TypeRef *base_ty = check_expr(ck, e->u.index_expr.base, env, ret_ty, effs, MODE_READ);
+static TypeRef *check_arena_index_expr(Checker *ck, const Expr *e, Env *env, TypeRef *base_ty,
+                                       const TypeRef *idx_ty, ParamMode expect_mode) {
+    if (expect_mode == MODE_INOUT && strcmp(base_ty->name, "FrozenArena") == 0) {
+        diag_add(ck->dl, "R302", e->line, e->col,
+                 "cannot mutate element of immutable FrozenArena via inout",
+                 "mutate Arena before calling freeze");
+    }
+    char areg[RAIN_IDENT_LEN_MAX] = "@tmp";
+    if (is_owner_path_expr(e->u.index_expr.base, 0u)) {
+        const char *root = expr_root_var(e->u.index_expr.base);
+        VarBind *vb = root != NULL ? env_find(env, root) : NULL;
+        if (vb != NULL) {
+            if (vb->arena_removed) {
+                diag_add(ck->dl, "R109", e->line, e->col,
+                         "cannot infallibly index Arena after arena_remove",
+                         "use Pool(T) for removable slabs or arena_get");
+            }
+            vb->arena_infallible = true;
+            slab_region_for_path(e->u.index_expr.base, vb, false, areg);
+        }
+    }
+    if (strcmp(idx_ty->name, "Handle") != 0 || idx_ty->arg0 == NULL || idx_ty->arg1 == NULL) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "Arena/FrozenArena index requires Handle(T, r)", "pass Handle(T, r)");
+    } else if (!type_eq(idx_ty->arg0, base_ty->arg0)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "Handle element type mismatches Arena(T)",
+                 "pass Handle matching Arena element type");
+    } else if (strcmp(idx_ty->arg1->name, areg) != 0) {
+        diag_add(ck->dl, "R109", e->line, e->col,
+                 "cross-arena Handle misuse in arena[h] indexing",
+                 "index Arena/FrozenArena only with Handles from that exact arena");
+    }
+    if (expect_mode == MODE_TAKE && type_has_owned_container(ck->prog, base_ty->arg0, 0u)) {
+        diag_add(ck->dl, "R106", e->line, e->col,
+                 "cannot copy or move container-owning element out of Arena",
+                 "borrow element in place with 'read arena[h]' or 'inout arena[h]'");
+    }
+    return base_ty->arg0;
+}
+
+static TypeRef *check_expr_index(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                 uint32_t effs, ParamMode expect_mode) {
+    ParamMode bmode = (expect_mode == MODE_INOUT) ? MODE_INOUT : MODE_READ;
+    TypeRef *base_ty = check_expr(ck, e->u.index_expr.base, env, ret_ty, effs, bmode);
     TypeRef *idx_ty = check_expr(ck, e->u.index_expr.index, env, ret_ty, effs, MODE_READ);
     if ((strcmp(base_ty->name, "Arena") == 0 || strcmp(base_ty->name, "FrozenArena") == 0) &&
         base_ty->arg0 != NULL) {
-        char areg[RAIN_IDENT_LEN_MAX] = "@tmp";
-        if (is_owner_path_expr(e->u.index_expr.base, 0u)) {
-            const char *root = expr_root_var(e->u.index_expr.base);
-            VarBind *vb = root != NULL ? env_find(env, root) : NULL;
-            if (vb != NULL) {
-                if (vb->arena_removed) {
-                    diag_add(ck->dl, "R109", e->line, e->col,
-                             "cannot infallibly index Arena after arena_remove",
-                             "use Pool(T) for removable slabs or arena_get");
-                }
-                vb->arena_infallible = true;
-                slab_region_for_path(e->u.index_expr.base, vb, false, areg);
-            }
-        }
-        if (strcmp(idx_ty->name, "Handle") != 0 || idx_ty->arg0 == NULL || idx_ty->arg1 == NULL) {
-            diag_add(ck->dl, "R303", e->line, e->col,
-                     "Arena/FrozenArena index requires Handle(T, r)", "pass Handle(T, r)");
-        } else if (!type_eq(idx_ty->arg0, base_ty->arg0)) {
-            diag_add(ck->dl, "R303", e->line, e->col, "Handle element type mismatches Arena(T)",
-                     "pass Handle matching Arena element type");
-        } else if (strcmp(idx_ty->arg1->name, areg) != 0) {
-            diag_add(ck->dl, "R109", e->line, e->col,
-                     "cross-arena Handle misuse in arena[h] indexing",
-                     "index Arena/FrozenArena only with Handles from that exact arena");
-        }
-        return base_ty->arg0;
+        return check_arena_index_expr(ck, e, env, base_ty, idx_ty, expect_mode);
     }
     if (!type_eq(idx_ty, &TY_INT)) {
         diag_add(ck->dl, "R303", e->line, e->col, "index expression must have type Int",
@@ -760,9 +781,19 @@ static TypeRef *check_expr_index(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty
     }
     if (strcmp(base_ty->name, "Slice") == 0 || strcmp(base_ty->name, "Bytes") == 0 ||
         strcmp(base_ty->name, "ByteBuf") == 0) {
+        if (expect_mode == MODE_INOUT) {
+            diag_add(ck->dl, "R302", e->line, e->col,
+                     "cannot pass byte element of Bytes/ByteBuf/Slice as inout",
+                     "assign byte element via 'buf[i] = val' instead");
+        }
         return &TY_INT;
     }
     if (strcmp(base_ty->name, "List") == 0 && base_ty->arg0 != NULL) {
+        if (expect_mode == MODE_TAKE && type_has_owned_container(ck->prog, base_ty->arg0, 0u)) {
+            diag_add(ck->dl, "R106", e->line, e->col,
+                     "cannot copy or move container-owning element out of List",
+                     "borrow in place with 'read xs[i]', 'inout xs[i]', or 'for x in read xs'");
+        }
         return base_ty->arg0;
     }
     char msg[180];
@@ -1202,6 +1233,14 @@ void check_builtin_arg_modes(Checker *ck, const Expr *e) {
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         const CallArg *ca = &e->u.call.args[i];
         if (ca->expr->kind == EX_TYPE_ARG) { continue; }
+        if (strcmp(c, "map_put") == 0 && i == 2u) {
+            if (ca->has_explicit_mode && ca->mode == MODE_INOUT) {
+                diag_add(ck->dl, "R310", ca->line, 1u,
+                         "map_put value mode must be 'read' or 'take'",
+                         "pass value with 'read' or 'take'");
+            }
+            continue;
+        }
         ParamMode exp = builtin_param_mode(c, i);
         if (exp == MODE_INOUT && (!ca->has_explicit_mode || ca->mode != MODE_INOUT)) {
             diag_add(ck->dl, "R310", ca->line, 1u,
@@ -1678,10 +1717,11 @@ static void check_inout_field_writable(Checker *ck, const Expr *arg_expr, uint32
     for (const Expr *cur = arg_expr; cur != NULL; ) {
         if (cur->kind == EX_INDEX) {
             const TypeRef *ibt = cur->u.index_expr.base->resolved_type;
-            if (ibt != NULL && strcmp(ibt->name, "FrozenArena") == 0) {
+            if (ibt != NULL && strcmp(ibt->name, "List") != 0 &&
+                strcmp(ibt->name, "Arena") != 0) {
                 diag_add(ck->dl, "R302", line, 1u,
-                         "cannot mutate element of immutable FrozenArena via inout",
-                         "mutate Arena before calling freeze");
+                         "cannot mutate element of this indexed container via inout",
+                         "pass inout only on mutable List(T) or Arena(T) elements");
                 return;
             }
             cur = cur->u.index_expr.base;
@@ -1719,14 +1759,14 @@ static void check_user_call_arg(Checker *ck, const FnDef *fn, const ParamDef *pd
         diag_add(ck->dl, "R310", arg->line, 1u, "argument mode mismatches parameter mode",
                  "use matching read/inout/take mode");
     }
-    bool is_field_lval = (arg->expr->kind == EX_VAR || arg->expr->kind == EX_FIELD) &&
+    bool is_place_lval = is_mut_place_expr(arg->expr, 0u) &&
                          expr_root_var(arg->expr) != NULL;
-    if (pd->mode == MODE_INOUT && !is_field_lval) {
+    if (pd->mode == MODE_INOUT && !is_place_lval) {
         diag_add(ck->dl, "R302", arg->line, 1u,
-                 "inout argument must be a mutable variable or field path",
+                 "inout argument must be a mutable variable, field, or element path",
                  "bind value to a 'var' before passing inout");
     }
-    if (pd->mode == MODE_INOUT && arg->expr->kind == EX_FIELD) {
+    if (pd->mode == MODE_INOUT && (arg->expr->kind == EX_FIELD || arg->expr->kind == EX_INDEX)) {
         VarBind *rb = env_find(env, expr_root_var(arg->expr));
         if (rb != NULL && !rb->is_mut && !(rb->is_param && rb->param_mode == MODE_INOUT)) {
             diag_add(ck->dl, "R302", arg->line, 1u,
@@ -1960,7 +2000,7 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         }
         case EX_VAR: res = check_expr_var(ck, e, env, effs, expect_mode); break;
         case EX_FIELD: res = check_expr_field(ck, e, env, ret_ty, effs, expect_mode); break;
-        case EX_INDEX: res = check_expr_index(ck, e, env, ret_ty, effs); break;
+        case EX_INDEX: res = check_expr_index(ck, e, env, ret_ty, effs, expect_mode); break;
         case EX_SUBSLICE: res = check_expr_subslice(ck, e, env, ret_ty, effs); break;
         case EX_UNARY: res = check_expr_unary(ck, e, env, ret_ty, effs); break;
         case EX_BINARY: res = check_expr_binary(ck, e, env, ret_ty, effs); break;
@@ -2526,7 +2566,7 @@ static void check_stmt_while(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     apply_cown_neq_cond(lenv, st->u.while_st.cond, true);
     if (ck->block_depth < RAIN_AST_DEPTH_MAX) {
         BlockSlice bs = {st->u.while_st.body, st->u.while_st.body_count, 0u,
-                         scope_depth + 1u, st->u.while_st.cond};
+                         scope_depth, st->u.while_st.cond};
         ck->block_stack[ck->block_depth++] = bs;
     }
     loop_push_frame(ck, lenv);
@@ -2563,7 +2603,7 @@ static void check_stmt_for_range(Checker *ck, Stmt *st, Env *env, TypeRef *ret_t
     uint32_t base_cnt = lenv->count;
     if (ck->block_depth < RAIN_AST_DEPTH_MAX) {
         BlockSlice bs = {st->u.for_range_st.body, st->u.for_range_st.body_count, 0u,
-                         scope_depth + 1u, NULL};
+                         scope_depth, NULL};
         ck->block_stack[ck->block_depth++] = bs;
     }
     loop_push_frame(ck, lenv);
@@ -2647,7 +2687,7 @@ static void check_stmt_for_each(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty
     uint32_t base_cnt = lenv->count;
     if (ck->block_depth < RAIN_AST_DEPTH_MAX) {
         BlockSlice bs = {st->u.for_each_st.body, st->u.for_each_st.body_count, 0u,
-                         scope_depth + 1u, st->u.for_each_st.iter};
+                         scope_depth, st->u.for_each_st.iter};
         ck->block_stack[ck->block_depth++] = bs;
     }
     loop_push_frame(ck, lenv);
@@ -3094,6 +3134,7 @@ static bool is_map_set_keyed_op(const char *c) {
            strcmp(c, "map_has_slice") == 0 || strcmp(c, "set_has_slice") == 0 ||
            strcmp(c, "map_put") == 0 || strcmp(c, "map_get") == 0 ||
            strcmp(c, "map_has") == 0 || strcmp(c, "map_remove") == 0 ||
+           strcmp(c, "map_with") == 0 || strcmp(c, "map_modify") == 0 ||
            strcmp(c, "set_add") == 0 || strcmp(c, "set_has") == 0 ||
            strcmp(c, "set_remove") == 0;
 }
@@ -3279,9 +3320,13 @@ static void cg_visit_call(CgBuild *b, const Expr *e) {
                (e->u.call.callee_mod[0] == '\0' && cg_is_local(b, c))) {
         b->flags[b->cur_node] |= CG_SYNC;
     }
-    if (e->u.call.callee_mod[0] == '\0' &&
-        strcmp(c, "map_err") == 0 && e->u.call.arg_count == 2u) {
-        const Expr *fe = e->u.call.args[1].expr;
+    bool is_me = e->u.call.callee_mod[0] == '\0' &&
+                 strcmp(c, "map_err") == 0 && e->u.call.arg_count == 2u;
+    bool is_mw = e->u.call.callee_mod[0] == '\0' &&
+                 (strcmp(c, "map_with") == 0 || strcmp(c, "map_modify") == 0) &&
+                 e->u.call.arg_count == 3u;
+    if (is_me || is_mw) {
+        const Expr *fe = e->u.call.args[is_mw ? 2u : 1u].expr;
         if (fe->kind != EX_CLOSURE) {
             uint32_t mp = (fe->kind == EX_VAR) ? cg_param_index(b, fe->u.var_name) : UINT32_MAX;
             if (mp < 64u) {

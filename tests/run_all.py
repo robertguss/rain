@@ -573,13 +573,13 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "R502",
         ),
         (
-            "reject_list_linear_leak",
-            "module T\nfn bad() -> Result(Int, Int) { var xs = try list_new(Int, 4)\n _ = try list_push(inout xs, 1)\n return ok(list_len(read xs)) }\n",
+            "reject_pool_linear_leak",
+            "module T\nfn bad() -> Result(Int, Int) { var xs = try pool_new(Int, 4)\n _ = try pool_push(inout xs, 1)\n return ok(pool_len(read xs)) }\n",
             "R201",
         ),
         (
-            "reject_bytebuf_linear_leak",
-            "module T\nfn bad() -> Result(Int, Int) { var b = try buf_new(64)\n _ = try buf_push_byte(inout b, 65)\n return ok(buf_len(read b)) }\n",
+            "reject_frozen_arena_linear_leak",
+            "module T\nfn bad() -> Result(Int, Int) { var a = try arena_new(Int, 4)\n let fa = freeze(take a)\n return ok(frozen_len(read fa)) }\n",
             "R201",
         ),
         (
@@ -914,7 +914,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         ),
         (
             "reject_scoped_linear_cown_missing_close",
-            "module T\nfn bad() -> Result(Int, Int) { with cown q = try list_new(Int, 4) { when (read q) { _ = list_len(read q) } }\n return ok(0) }\n",
+            "module T\nfn bad() -> Result(Int, Int) { with cown q = try pool_new(Int, 4) { when (read q) { _ = pool_len(read q) } }\n return ok(0) }\n",
             "R201",
         ),
         (
@@ -1088,7 +1088,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         ),
         (
             "reject_nested_try_linear_temp_leak",
-            "module T\nfn both(a: take List(Int), b: take List(Int)) -> Unit { list_free(take a)\n list_free(take b) }\nfn bad() -> Result(Unit, Int) { both(try list_new(Int, 4), try list_new(Int, 4))\n return ok(()) }\n",
+            "module T\nfn both(a: take Pool(Int), b: take Pool(Int)) -> Unit { pool_free(take a)\n pool_free(take b) }\nfn bad() -> Result(Unit, Int) { both(try pool_new(Int, 4), try pool_new(Int, 4))\n return ok(()) }\n",
             "R201",
         ),
         (
@@ -1268,7 +1268,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         ),
         (
             "v03c_reject_isolate_yield_linear",
-            "module T\nfn bad() -> Int { let r = isolate { match buf_new(8) { ok(b) => { yield b } err(_) => { panic(1) } } }\n _ = r\n return 0 }\n",
+            "module T\nfn bad() -> Int { let r = isolate { match pool_new(Int, 8) { ok(b) => { yield b } err(_) => { panic(1) } } }\n _ = r\n return 0 }\n",
             "R608",
         ),
         (
@@ -1293,12 +1293,12 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         ),
         (
             "v03c_reject_unmanaged_linear_on_panic",
-            "module T\nfn bad() -> Result(Int, Int) with Panic { let b = try buf_new(16)\n panic(7)\n buf_free(take b)\n return ok(0) }\n",
+            "module T\nfn bad() -> Result(Int, Int) with Panic { let b = try pool_new(Int, 16)\n panic(7)\n pool_free(take b)\n return ok(0) }\n",
             "R201",
         ),
         (
             "v03c_reject_unmanaged_linear_on_overflow_trap",
-            "module T\nfn bad(x: Int) -> Result(Int, Int) with Panic { let b = try buf_new(16)\n let y = x + 1\n buf_free(take b)\n return ok(y) }\n",
+            "module T\nfn bad(x: Int) -> Result(Int, Int) with Panic { let b = try pool_new(Int, 16)\n let y = x + 1\n pool_free(take b)\n return ok(y) }\n",
             "R201",
         ),
         (
@@ -2610,7 +2610,7 @@ def check_v03_adversarial_regressions(cache_dir: pathlib.Path) -> None:
         ),
         (
             "c3a_expect_with_live_linear",
-            "module T\ntest \"leak on expect\" {\n    match buf_new(16) {\n        ok(b0) => {\n            var b = b0\n            expect(false)\n            buf_free(take b)\n        }\n        err(_) => {}\n    }\n}\n",
+            "module T\ntest \"leak on expect\" {\n    match pool_new(Int, 16) {\n        ok(b0) => {\n            var b = b0\n            expect(false)\n            pool_free(take b)\n        }\n        err(_) => {}\n    }\n}\n",
             "R201",
         ),
         (
@@ -2670,7 +2670,7 @@ def check_v03_adversarial_regressions(cache_dir: pathlib.Path) -> None:
         ),
         (
             "c11a_linear_field_projection_move",
-            "module T\nlinear struct Holder { b: ByteBuf }\nfn bad(h: take Holder) -> ByteBuf {\n    return h.b\n}\n",
+            "module T\nlinear struct Holder { b: Pool(Int) }\nfn bad(h: take Holder) -> Pool(Int) {\n    return h.b\n}\n",
             "R202",
         ),
         (
@@ -3380,22 +3380,22 @@ def check_v04b_map_and_set(cache_dir: pathlib.Path) -> None:
 
         neg_cases = [
             (
-                "map_leak_on_exit",
-                "fn bad() -> Result(Int, Int) {\n"
-                "    var m = try map_new(Int, Int, 8)\n"
-                "    return ok(map_len(read m))\n"
+                "map_copy_borrowed_forbidden",
+                "fn bad(m: read Map(Int, Int)) -> Int {\n"
+                "    let m2 = m\n"
+                "    return map_len(read m2)\n"
                 "}\n"
                 "fn main() -> Int { return 0 }\n",
-                "R201",
+                "R106",
             ),
             (
-                "set_leak_on_exit",
-                "fn bad() -> Result(Int, Int) {\n"
-                "    var s = try set_new(Int, 8)\n"
-                "    return ok(set_len(read s))\n"
+                "set_copy_borrowed_forbidden",
+                "fn bad(s: read Set(Int)) -> Int {\n"
+                "    let s2 = s\n"
+                "    return set_len(read s2)\n"
                 "}\n"
                 "fn main() -> Int { return 0 }\n",
-                "R201",
+                "R106",
             ),
             (
                 "map_key_missing_eq_hash",
@@ -3434,9 +3434,8 @@ def check_v04b_map_and_set(cache_dir: pathlib.Path) -> None:
             (
                 "map_linear_value_forbidden",
                 "fn bad() -> Result(Int, Int) {\n"
-                "    with var m = try map_new(Int, ByteBuf, 8) {\n"
-                "        return ok(map_len(read m))\n"
-                "    } close map_free(take m)\n"
+                "    var m = try map_new(Int, Pool(Int), 8)\n"
+                "    return ok(map_len(read m))\n"
                 "}\n"
                 "fn main() -> Int { return 0 }\n",
                 "R303",
@@ -3883,13 +3882,13 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             (
                 "temp_linear_rvalue_is_ok",
                 "module T\n"
-                "fn bad() -> Bool { return is_ok(map_new(Int, Int, 8)) }\n",
+                "fn bad() -> Bool { return is_ok(pool_new(Int, 8)) }\n",
                 "R201",
             ),
             (
                 "temp_linear_rvalue_try_borrow",
                 "module T\n"
-                "fn bad() -> Result(Int, Int) { return ok(map_len(try map_new(Int, Int, 8))) }\n",
+                "fn bad() -> Result(Int, Int) { return ok(pool_len(try pool_new(Int, 8))) }\n",
                 "R201",
             ),
             (
@@ -3904,11 +3903,11 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
                 "while_reinit_moved_linear",
                 "module T\n"
                 "fn bad() -> Result(Int, Int) {\n"
-                "    var m = try map_new(Int, Int, 8)\n"
-                "    map_free(take m)\n"
+                "    var m = try pool_new(Int, 8)\n"
+                "    pool_free(take m)\n"
                 "    var i = 0\n"
                 "    while i < 3 {\n"
-                "        m = try map_new(Int, Int, 8)\n"
+                "        m = try pool_new(Int, 8)\n"
                 "        i = i + 1\n"
                 "    }\n"
                 "    return ok(0)\n"
@@ -4319,9 +4318,9 @@ def check_v05a_sso_and_for(cache_dir: pathlib.Path) -> None:
             "break_unmanaged_linear",
             "fn bad() -> Result(Int, Int) {\n"
             "    for i in 0 .. 4 {\n"
-            "        var b = try buf_new(8)\n"
+            "        var b = try pool_new(Int, 8)\n"
             "        if i == 1 { break }\n"
-            "        buf_free(take b)\n"
+            "        pool_free(take b)\n"
             "    }\n"
             "    return ok(0)\n"
             "}\nfn main() -> Int { return 0 }\n",
@@ -4331,9 +4330,9 @@ def check_v05a_sso_and_for(cache_dir: pathlib.Path) -> None:
             "continue_unmanaged_linear",
             "fn bad() -> Result(Int, Int) {\n"
             "    for i in 0 .. 4 {\n"
-            "        var b = try buf_new(8)\n"
+            "        var b = try pool_new(Int, 8)\n"
             "        if i == 1 { continue }\n"
-            "        buf_free(take b)\n"
+            "        pool_free(take b)\n"
             "    }\n"
             "    return ok(0)\n"
             "}\nfn main() -> Int { return 0 }\n",
@@ -5958,7 +5957,7 @@ def check_phase2_typed_errors_and_map_err(cache_dir: pathlib.Path) -> None:
             ("r203", "R203", "module N3\nfn main() -> Int { let s = \"hi\"\n let r: Result(Int, Int) = err(1)\n _ = map_err(r, |e| { return s })\n return 0 }\n"),
             ("r501", "R501", "module N4\nfn bad() -> Result(Int, Int) { let r: Result(Int, Int) = err(1)\n return map_err(r, |e| { _ = clock_now_ms()\n return e }) }\nfn main() -> Int { return 0 }\n"),
             ("r606", "R606", "module N5\nfn bad(f: fn(Int) -> Int) -> Int { with cown c = 1 { when (inout c) { let r: Result(Int, Int) = err(c)\n _ = map_err(r, f) } }\n return 0 }\nfn main() -> Int { return 0 }\n"),
-            ("r201", "R201", "module N6\nfn bad() -> Result(Int, Int) { let b = try map_err(buf_new(8), |e| { return e })\n return ok(1) }\nfn main() -> Int { return 0 }\n"),
+            ("r201", "R201", "module N6\nfn bad() -> Result(Int, Int) { let b = try map_err(pool_new(Int, 8), |e| { return e })\n return ok(1) }\nfn main() -> Int { return 0 }\n"),
         ]
         for label, code, src_txt in neg_cases:
             np = td / f"neg_{label}.rain"
@@ -6258,6 +6257,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr19_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr20_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr21_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr22_*.py"))
         scale_suite = "pr8_phase2_scale.py"
         parallel_suites = [s for s in suites if s != scale_suite]
         heavy_first = [
@@ -6279,6 +6279,7 @@ def main() -> int:
             "pr19_v010_ergonomics.py",
             "pr20_v011_mist_dogfood.py",
             "pr21_v012_batch_b_compiler.py",
+            "pr22_phase1a_owned_containers.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",

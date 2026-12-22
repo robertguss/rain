@@ -563,7 +563,6 @@ static void bind_match_payload(Checker *ck, const Stmt *st, const Env *env, Env 
             }
             if (has_known_loans(&nb.loans)) {
                 nb.is_ptr_view = true;
-                nb.is_for_borrow = true;
             }
         }
     }

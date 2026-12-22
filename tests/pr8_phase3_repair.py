@@ -390,8 +390,8 @@ GUIDANCE_CASES: List[RepairCase] = [
         broken=(
             "module T\n"
             "fn leak_buf() -> Result(Int, Int) {\n"
-            "    let b = try buf_new(16)\n"
-            "    return ok(buf_len(read b))\n"
+            "    let b = try pool_new(Int, 16)\n"
+            "    return ok(pool_len(read b))\n"
             "}\n"
         ),
         hint_tokens=["'b'", "with var b", "close"],
@@ -399,17 +399,17 @@ GUIDANCE_CASES: List[RepairCase] = [
         repair=lambda _src, _hint: (
             "module T\n"
             "fn leak_buf() -> Result(Int, Int) {\n"
-            "    with var b = try buf_new(16) {\n"
-            "        try buf_append_bytes(inout b, \"rain\")\n"
-            "        return ok(buf_len(read b))\n"
-            "    } close buf_free(take b)\n"
+            "    with var b = try pool_new(Int, 16) {\n"
+            "        _ = try pool_push(inout b, 42)\n"
+            "        return ok(pool_len(read b))\n"
+            "    } close pool_free(take b)\n"
             "}\n"
             "fn main() -> Int {\n"
             "    print_int(unwrap_or(leak_buf(), -1))\n"
             "    return 0\n"
             "}\n"
         ),
-        expected_stdout="4",
+        expected_stdout="1",
     ),
     RepairCase(
         name="R206_spawn_use_after_take",

@@ -39,6 +39,37 @@ void *rain_fiber_copy_arg(const void *arg, size_t size) {
     return data;
 }
 _Thread_local Rain_Unwind g_rain_thread_unwind;
+enum { RAIN_CLEANUP_HARD_MAX = 1048576u };
+static void rain_unwind_drop(void *ptr) {
+    Rain_Unwind *u = (Rain_Unwind *)ptr;
+    if (u != NULL) {
+        free(u->heap_cleanups);
+        u->heap_cleanups = NULL;
+        u->cleanup_cap = 0u;
+        free(u);
+    }
+}
+__attribute__((destructor)) static void rain_thread_unwind_dtor(void) {
+    free(g_rain_thread_unwind.heap_cleanups);
+    g_rain_thread_unwind.heap_cleanups = NULL;
+    g_rain_thread_unwind.cleanup_cap = 0u;
+}
+bool rain_unwind_grow(Rain_Unwind *u) {
+    assert(u != NULL);
+    uint32_t cur = u->cleanup_cap ? u->cleanup_cap : RAIN_CLEANUP_MAX;
+    assert(u->cleanup_top >= cur);
+    if (cur >= RAIN_CLEANUP_HARD_MAX) return false;
+    uint32_t next = cur > RAIN_CLEANUP_HARD_MAX / 2u ? RAIN_CLEANUP_HARD_MAX : cur * 2u;
+    size_t bytes = (size_t)next * sizeof(Rain_CleanupEntry);
+    Rain_CleanupEntry *buf = (Rain_CleanupEntry *)realloc(u->heap_cleanups, bytes);
+    if (buf == NULL) return false;
+    if (u->heap_cleanups == NULL) {
+        memcpy(buf, u->inl_cleanups, (size_t)u->cleanup_top * sizeof(Rain_CleanupEntry));
+    }
+    u->heap_cleanups = buf;
+    u->cleanup_cap = next;
+    return true;
+}
 void rain_cu_errdefer(void *ctx) {
     Rain_ErrDeferCtx *c = (Rain_ErrDeferCtx *)ctx;
     if (c && c->armed && *c->armed) {
@@ -49,7 +80,7 @@ void rain_cu_errdefer(void *ctx) {
 Rain_Unwind *rain_current_unwind(void) {
     Rain_Unwind *unwind = rain_existing_unwind();
     if (unwind) return unwind;
-    return rain_fiber_local(RAIN_SLOT_UNWIND, sizeof(Rain_Unwind), NULL, NULL);
+    return rain_fiber_local(RAIN_SLOT_UNWIND, sizeof(Rain_Unwind), NULL, rain_unwind_drop);
 }
 #ifndef RAIN_RELEASE
 _Atomic int64_t g_rain_live_allocs = 0LL;
@@ -101,7 +132,7 @@ _Noreturn void rain_trap(int64_t code) {
             unwind->isolates[idx].unwinding = true;
             while (unwind->cleanup_top > mark) {
                 unwind->cleanup_top -= 1u;
-                Rain_CleanupEntry ce = unwind->cleanups[unwind->cleanup_top];
+                Rain_CleanupEntry ce = rain_unwind_entries(unwind)[unwind->cleanup_top];
                 ce.fn(ce.ctx);
             }
             unwind->isolates[idx].unwinding = false;

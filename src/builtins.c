@@ -58,6 +58,15 @@ static bool check_table_builtin(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
             check_expr_alias_owner(ck, env, root, e->u.call.args[1].expr, e->line);
         }
         TypeRef *got = check_expr(ck, arg->expr, env, ret_ty, effs, mode);
+        if (mode == MODE_INOUT && arg->expr->kind == EX_INDEX) {
+            const TypeRef *ibt = arg->expr->u.index_expr.base->resolved_type;
+            if (ibt == NULL || (strcmp(ibt->name, "List") != 0 &&
+                                strcmp(ibt->name, "Arena") != 0)) {
+                diag_add(ck->dl, "R302", arg->line, 1u,
+                         "cannot pass indexed slot of this container as inout",
+                         "pass inout only on var List(T) or Arena(T) elements");
+            }
+        }
         if (!builtin_arg_matches(got, spec->arg_types[i])) {
             char want_s[96], got_s[96], msg[240];
             fmt_type_ref(spec->arg_types[i], want_s, sizeof(want_s));
@@ -260,6 +269,7 @@ bool is_mut_place_expr(const Expr *e, uint32_t depth) {
     if (e == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
     if (e->kind == EX_VAR && !e->is_const_ref) { return true; }
     if (e->kind == EX_FIELD) { return is_mut_place_expr(e->u.field.base, depth + 1u); }
+    if (e->kind == EX_INDEX) { return is_mut_place_expr(e->u.index_expr.base, depth + 1u); }
     return false;
 }
 
@@ -554,6 +564,11 @@ static TypeRef *check_arena_builtin(Checker *ck, Expr *e, Env *env,
         }
         TypeRef *hty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
         check_handle_matches_slab(ck, hty, hname, elem, areg, e->line, e->col);
+        if (is_get && type_has_owned_container(ck->prog, elem, 0u)) {
+            diag_add(ck->dl, "R106", e->line, e->col,
+                     "cannot copy container-owning element out of Arena or Pool",
+                     "borrow in place with 'read arena[h]' or 'inout arena[h]'");
+        }
         return is_get ? type_make(ck->arena, "Result", elem, &TY_INT) : &TY_RES_UNIT;
     }
     return check_arena_set_op(ck, e, env, ret_ty, effs, cname, hname);

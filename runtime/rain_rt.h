@@ -53,9 +53,10 @@ typedef struct {
     bool unwinding;
 } Rain_IsolateFrame;
 typedef struct {
-    Rain_CleanupEntry cleanups[RAIN_CLEANUP_MAX];
+    Rain_CleanupEntry inl_cleanups[RAIN_CLEANUP_MAX];
+    Rain_CleanupEntry *heap_cleanups;
     Rain_IsolateFrame isolates[RAIN_ISOLATE_MAX];
-    uint32_t cleanup_top, isolate_top;
+    uint32_t cleanup_top, cleanup_cap, isolate_top;
 } Rain_Unwind;
 enum { RAIN_BYTES_SSO_MAX = 23u, RAIN_BYTES_HEAP_TAG = 0xFFu };
 typedef struct {
@@ -82,7 +83,7 @@ typedef struct { int fd; } Rain_UnixListener;
 typedef struct { int fd; } Rain_UnixStream;
 typedef struct { int64_t size; bool is_dir; int64_t mtime_ms; } Rain_FileStat;
 
-typedef struct { Rain_Bytes *items; uint32_t len; uint32_t cap; } Rain_List_Bytes;
+typedef struct Rain_List_Bytes { Rain_Bytes *items; uint32_t len; uint32_t cap; } Rain_List_Bytes;
 typedef struct RainRes_Int_Int { bool is_ok; int64_t ok; int64_t err; } RainRes_Int_Int;
 typedef struct RainRes_Float64_Int { bool is_ok; double ok; int64_t err; } RainRes_Float64_Int;
 typedef struct RainRes_Unit_Int { bool is_ok; int ok; int64_t err; } RainRes_Unit_Int;
@@ -208,12 +209,19 @@ static inline void rain_alloc_dec(void) {}
 void rain_alloc_inc(void);
 void rain_alloc_dec(void);
 #endif
+bool rain_unwind_grow(Rain_Unwind *unwind);
+static inline Rain_CleanupEntry *rain_unwind_entries(Rain_Unwind *u) {
+    return u->heap_cleanups != NULL ? u->heap_cleanups : u->inl_cleanups;
+}
 static inline uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx) {
     Rain_Unwind *unwind = rain_existing_unwind();
     if (__builtin_expect(!unwind || unwind->isolate_top == 0u, 1)) return 0u;
     uint32_t mark = unwind->cleanup_top;
-    if (mark >= RAIN_CLEANUP_MAX) abort();
-    unwind->cleanups[mark] = (Rain_CleanupEntry){ fn, ctx };
+    uint32_t cap = unwind->cleanup_cap ? unwind->cleanup_cap : RAIN_CLEANUP_MAX;
+    if (__builtin_expect(mark >= cap, 0)) {
+        if (!rain_unwind_grow(unwind)) abort();
+    }
+    rain_unwind_entries(unwind)[mark] = (Rain_CleanupEntry){ fn, ctx };
     unwind->cleanup_top = mark + 1u;
     return mark;
 }
@@ -228,6 +236,18 @@ uint64_t rain_map_next_seed(void);
 bool rain_buf_grow(Rain_ByteBuf *b, uint32_t add);
 RainRes_ByteBuf_Int rain_buf_new(int64_t cap);
 int rain_buf_free(Rain_ByteBuf b);
+static inline void rain_drop_ByteBuf(Rain_ByteBuf *b) {
+    if (b->data != NULL) { free(b->data); rain_alloc_dec(); }
+    b->data = NULL; b->len = 0u; b->cap = 0u;
+}
+static inline void rain_cu_drop_ByteBuf(void *p) { rain_drop_ByteBuf((Rain_ByteBuf *)p); }
+static inline void rain_drop_Res_ByteBuf_Int(RainRes_ByteBuf_Int *p) {
+    if (p->is_ok) rain_drop_ByteBuf(&p->ok);
+    memset(p, 0, sizeof(*p));
+}
+static inline void rain_cu_drop_Res_ByteBuf_Int(void *p) {
+    rain_drop_Res_ByteBuf_Int((RainRes_ByteBuf_Int *)p);
+}
 static inline int64_t rain_buf_len(const Rain_ByteBuf *b) { return (int64_t)b->len; }
 static inline int64_t rain_buf_cap(const Rain_ByteBuf *b) { return (int64_t)b->cap; }
 static inline int rain_buf_clear(Rain_ByteBuf *b) { b->len = 0u; return 0; }
@@ -627,7 +647,7 @@ static inline void rain_drop_Bytes(Rain_Bytes *b) {
     }
     b->tag = 0u;
 }
-static void rain_cu_drop_Bytes(void *p) { rain_drop_Bytes((Rain_Bytes *)p); }
+static inline void rain_cu_drop_Bytes(void *p) { rain_drop_Bytes((Rain_Bytes *)p); }
 static inline bool rain_bytes_reserve(Rain_Bytes *b, uint32_t need) {
     if (need > 16777216u) return false;
     if (b->tag != RAIN_BYTES_HEAP_TAG) {
@@ -743,7 +763,9 @@ static inline RainRes_Bytes_Int rain_clone_Res_Bytes_Int(const RainRes_Bytes_Int
     if (s->is_ok) o.ok = rain_clone_Bytes(&s->ok);
     return o;
 }
-static void rain_cu_drop_Res_Bytes_Int(void *p) { rain_drop_Res_Bytes_Int((RainRes_Bytes_Int *)p); }
+static inline void rain_cu_drop_Res_Bytes_Int(void *p) {
+    rain_drop_Res_Bytes_Int((RainRes_Bytes_Int *)p);
+}
 
 enum { RAIN_DECIMAL_MAX = 20u };
 _Static_assert(sizeof("-9223372036854775808") - 1u == RAIN_DECIMAL_MAX, "signed decimal");
@@ -1040,6 +1062,20 @@ static inline int rain_list_free_Bytes(Rain_List_Bytes xs) {
     if (xs.items) { for (uint32_t i = 0u; i < xs.len; i++) rain_drop_Bytes(&xs.items[i]); }
     if (xs.items) rain_alloc_dec();
     free(xs.items); return 0;
+}
+static inline void rain_drop_List_Bytes(Rain_List_Bytes *p) {
+    (void)rain_list_free_Bytes(*p);
+    memset(p, 0, sizeof(*p));
+}
+static inline void rain_cu_drop_List_Bytes(void *p) {
+    rain_drop_List_Bytes((Rain_List_Bytes *)p);
+}
+static inline void rain_drop_Res_List_Bytes_Int(RainRes_List_Bytes_Int *p) {
+    if (p->is_ok) rain_drop_List_Bytes(&p->ok);
+    memset(p, 0, sizeof(*p));
+}
+static inline void rain_cu_drop_Res_List_Bytes_Int(void *p) {
+    rain_drop_Res_List_Bytes_Int((RainRes_List_Bytes_Int *)p);
 }
 static inline int64_t rain_list_len_Bytes(const Rain_List_Bytes *xs) {
     return (int64_t)xs->len;

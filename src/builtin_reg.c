@@ -276,6 +276,8 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
     {"map_has_slice", 0u, F_POLY, 2u, {M_R, M_R}, &TY_BOOL, {NULL}, NULL, 0, 0},
     {"map_get_view", 0u, F_POLY, 2u, {M_R, M_R}, NULL, {NULL}, NULL, 0, 0},
     {"map_keys", 0u, F_POLY, 1u, {M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"map_with", 0u, F_POLY, 3u, {M_R, M_R, M_T}, NULL, {NULL}, NULL, 0, 0},
+    {"map_modify", 0u, F_POLY, 3u, {M_I, M_R, M_T}, NULL, {NULL}, NULL, 0, 0},
     {"set_new", 0u, F_POLY, 2u, {M_R, M_R}, NULL, {NULL}, NULL, 0, 0},
     {"set_free", 0u, F_POLY, 1u, {M_T}, &TY_UNIT, {NULL}, "Set", 0, 0},
     {"set_len", 0u, F_POLY | F_IV, 1u, {M_R}, &TY_INT, {NULL}, NULL, 0, 1835008},

@@ -82,6 +82,11 @@ static TypeRef *check_map_slice(Checker *ck, Expr *e, Env *env, TypeRef *mt, Typ
     }
     if (strcmp(c, "map_has_slice") == 0) { return &TY_BOOL; }
     if (strcmp(c, "map_get_slice") == 0) {
+        if (type_has_owned_container(ck->prog, mt->arg1, 0u)) {
+            diag_add(ck->dl, "R106", e->line, e->col,
+                     "cannot copy container-owning value out of Map",
+                     "borrow in place with 'map_with' / 'map_modify' or extract with 'map_remove'");
+        }
         return type_make(ck->arena, "Result", mt->arg1, &TY_INT);
     }
     if (!type_eq(mt->arg1, &TY_BYTES)) {
@@ -102,8 +107,98 @@ static TypeRef *check_map_slice(Checker *ck, Expr *e, Env *env, TypeRef *mt, Typ
     return type_make(ck->arena, "Result", sl, &TY_INT);
 }
 
+static void check_map_access_cb(Checker *ck, const Expr *e, Env *env, TypeRef *mt,
+                                TypeRef *kt, TypeRef *ft, ParamMode m_mode, uint32_t effs) {
+    const Expr *fe = e->u.call.args[2].expr;
+    const FnTypeSig *sig = ft->fn_sig;
+    check_no_fn_escape(ck, sig->ret_type, "map callback return type", e->line, e->col);
+    check_callback_return(sig->ret_type, ck->dl, e->line, e->col);
+    if ((sig->effects & EFF_PANIC) != 0u) {
+        if ((effs & EFF_PANIC) == 0u) {
+            diag_add(ck->dl, "R501", e->line, e->col,
+                     "map callback requires unhandled 'Panic' effect",
+                     "add 'with Panic' or pass a panic-free callback");
+        }
+        check_unmanaged_linear_for_panic(ck, env, e->line);
+    }
+    if (ck->when_depth > 0u && fe->kind != EX_CLOSURE) {
+        bool bad = true;
+        if (fe->kind == EX_FN_REF) {
+            const FnDef *ref = find_fn_def(ck->prog, fe->u.fn_ref.mod_name, fe->u.fn_ref.fn_name);
+            bad = (ref == NULL || ref->uses_cown_sync);
+        }
+        if (bad) {
+            diag_add(ck->dl, "R606", e->line, e->col,
+                     "cannot invoke opaque or blocking callback inside when",
+                     "use an inline non-blocking closure or call outside when");
+        }
+    }
+    ParamDef params[3];
+    memset(params, 0, sizeof(params));
+    params[0].mode = m_mode;
+    params[0].type_ref = mt;
+    params[1].mode = MODE_READ;
+    params[1].type_ref = kt;
+    params[2].mode = MODE_TAKE;
+    params[2].type_ref = ft;
+    FnDef synth;
+    memset(&synth, 0, sizeof(synth));
+    snprintf(synth.name, sizeof(synth.name), "%s", e->u.call.callee);
+    synth.params = params;
+    synth.param_count = 3u;
+    synth.ret_type = sig->ret_type;
+    check_call_closure_loans(ck, env, e, &synth, NULL);
+}
+
+static TypeRef *check_map_with_op(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
+    bool is_mod = strcmp(e->u.call.callee, "map_modify") == 0;
+    if (e->u.call.arg_count != 3u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "expected (map, key, closure)",
+                 "pass Map, key, and |v| { ... } closure");
+        return &TY_RES_INT;
+    }
+    if (is_mod && !is_mut_place_expr(e->u.call.args[0].expr, 0u)) {
+        diag_add(ck->dl, "R302", e->line, e->col, "inout Map must be mutable var", "use var");
+    }
+    ParamMode m_mode = is_mod ? MODE_INOUT : MODE_READ;
+    TypeRef *mt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, m_mode);
+    if (strcmp(mt->name, "Map") != 0 || mt->arg0 == NULL || mt->arg1 == NULL) {
+        diag_add(ck->dl, "R303", e->line, e->col, "expected Map(K, V)", "pass Map(K, V)");
+        return &TY_RES_INT;
+    }
+    check_map_set_key_sync(ck, mt->arg0, e->line, e->col);
+    TypeRef *kt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+    if (!type_eq(kt, mt->arg0)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "map key type mismatch", "match K");
+    }
+    FnTypeSig esig;
+    memset(&esig, 0, sizeof(esig));
+    esig.param_count = 1u;
+    esig.param_modes[0] = is_mod ? MODE_INOUT : MODE_READ;
+    esig.param_types[0] = mt->arg1;
+    const FnTypeSig *saved_exp = ck->expected_fn_sig;
+    ck->expected_fn_sig = &esig;
+    TypeRef *ft = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs, MODE_TAKE);
+    ck->expected_fn_sig = saved_exp;
+    ParamMode want_pm = is_mod ? MODE_INOUT : MODE_READ;
+    if (!type_is_fn(ft) || ft->fn_sig->param_count != 1u ||
+        ft->fn_sig->param_modes[0] != want_pm ||
+        !type_eq(ft->fn_sig->param_types[0], mt->arg1)) {
+        diag_add(ck->dl, "R303", e->u.call.args[2].line, 1u,
+                 is_mod ? "map_modify expects fn(inout V) -> R"
+                        : "map_with expects fn(read V) -> R",
+                 "pass a closure matching the Map value type and borrow mode");
+        return &TY_RES_INT;
+    }
+    check_map_access_cb(ck, e, env, mt, kt, ft, m_mode, effs);
+    return type_make(ck->arena, "Result", ft->fn_sig->ret_type, &TY_INT);
+}
+
 static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
+    if (strcmp(c, "map_with") == 0 || strcmp(c, "map_modify") == 0) {
+        return check_map_with_op(ck, e, env, ret_ty, effs);
+    }
     if (strcmp(c, "map_new") == 0 || strcmp(c, "map_free") == 0 || strcmp(c, "map_len") == 0 ||
         strcmp(c, "map_cap") == 0 || strcmp(c, "map_clear") == 0 || strcmp(c, "map_keys") == 0) {
         return check_map_basic(ck, e, env, ret_ty, effs);
@@ -135,13 +230,27 @@ static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
         diag_add(ck->dl, "R303", e->line, e->col, "map key type mismatch", "match K");
     }
     if (is_put) {
-        TypeRef *vt = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs, MODE_READ);
+        CallArg *va = &e->u.call.args[2];
+        bool must_take = type_has_owned_container(ck->prog, mt->arg1, 0u);
+        bool use_take = must_take || (va->has_explicit_mode && va->mode == MODE_TAKE);
+        if (must_take && (!va->has_explicit_mode || va->mode != MODE_TAKE)) {
+            diag_add(ck->dl, "R310", va->line, 1u,
+                     "container-owning Map value must be moved with explicit 'take'",
+                     "pass value with 'take' to move into Map without implicit deep-cloning");
+        }
+        va->mode = use_take ? MODE_TAKE : MODE_READ;
+        TypeRef *vt = check_expr(ck, va->expr, env, ret_ty, effs, va->mode);
         if (!type_eq(vt, mt->arg1)) {
             diag_add(ck->dl, "R303", e->line, e->col, "map value type mismatch", "match V");
         }
         return type_make(ck->arena, "Result", &TY_BOOL, &TY_INT);
     }
     if (strcmp(c, "map_has") == 0) { return &TY_BOOL; }
+    if (strcmp(c, "map_get") == 0 && type_has_owned_container(ck->prog, mt->arg1, 0u)) {
+        diag_add(ck->dl, "R106", e->line, e->col,
+                 "cannot copy container-owning value out of Map",
+                 "borrow in place with 'map_with' / 'map_modify' or extract with 'map_remove'");
+    }
     return type_make(ck->arena, "Result", mt->arg1, &TY_INT);
 }
 
@@ -285,6 +394,11 @@ static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
         diag_add(ck->dl, "R303", e->line, e->col, "list index must be Int", "pass Int");
     }
     if (strcmp(c, "list_get") == 0) {
+        if (type_has_owned_container(ck->prog, et, 0u)) {
+            diag_add(ck->dl, "R106", e->line, e->col,
+                     "cannot copy container-owning element out of List",
+                     "borrow in place with 'read xs[i]', 'inout xs[i]', or 'for x in read xs'");
+        }
         return type_make(ck->arena, "Result", et, &TY_INT);
     }
     TypeRef *vt = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs,
@@ -398,7 +512,8 @@ bool check_container_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_t
          strcmp(c, "map_get") == 0 || strcmp(c, "map_has") == 0 || strcmp(c, "map_remove") == 0 ||
          strcmp(c, "map_len") == 0 || strcmp(c, "map_cap") == 0 || strcmp(c, "map_clear") == 0 ||
          strcmp(c, "map_get_slice") == 0 || strcmp(c, "map_has_slice") == 0 ||
-         strcmp(c, "map_get_view") == 0 || strcmp(c, "map_keys") == 0)) {
+         strcmp(c, "map_get_view") == 0 || strcmp(c, "map_keys") == 0 ||
+         strcmp(c, "map_with") == 0 || strcmp(c, "map_modify") == 0)) {
         *out_type = check_map_ops(ck, e, env, ret_ty, effs);
         return true;
     }

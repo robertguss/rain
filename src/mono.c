@@ -1243,6 +1243,32 @@ static TypeRef *rewrite_map_err_call(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     return exp_ty;
 }
 
+static TypeRef *rewrite_map_access_call(MonoCtx *ctx, Expr *e, MonoEnv *menv,
+                                        TypeRef *exp_ty, uint32_t d) {
+    bool is_mod = strcmp(e->u.call.callee, "map_modify") == 0;
+    TypeRef *mt = rewrite_expr(ctx, e->u.call.args[0].expr, menv, NULL, d + 1u);
+    TypeRef *khint = (mt != NULL && strcmp(mt->name, "Map") == 0) ? mt->arg0 : NULL;
+    (void)rewrite_expr(ctx, e->u.call.args[1].expr, menv, khint, d + 1u);
+    TypeRef *fhint = NULL;
+    if (mt != NULL && strcmp(mt->name, "Map") == 0 && mt->arg1 != NULL) {
+        fhint = type_make(ctx->arena, "@fn", NULL, NULL);
+        FnTypeSig *fs = (FnTypeSig *)arena_alloc(ctx->arena, sizeof(FnTypeSig));
+        memset(fs, 0, sizeof(*fs));
+        fs->param_count = 1u;
+        fs->param_modes[0] = is_mod ? MODE_INOUT : MODE_READ;
+        fs->param_types[0] = mt->arg1;
+        fs->ret_type = (exp_ty != NULL && strcmp(exp_ty->name, "Result") == 0)
+                           ? exp_ty->arg0 : NULL;
+        fhint->fn_sig = fs;
+    }
+    TypeRef *ft = rewrite_expr(ctx, e->u.call.args[2].expr, menv, fhint, d + 1u);
+    if (type_is_fn(ft) && ft->fn_sig->ret_type != NULL) {
+        return type_make(ctx->arena, "Result", ft->fn_sig->ret_type,
+                         type_make(ctx->arena, "Int", NULL, NULL));
+    }
+    return exp_ty;
+}
+
 static TypeRef *rewrite_call_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
                                   TypeRef *exp_ty, uint32_t d) {
     assert(ctx != NULL);
@@ -1251,6 +1277,10 @@ static TypeRef *rewrite_call_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     const char *name = e->u.call.callee;
     if (mod[0] == '\0' && strcmp(name, "map_err") == 0 && e->u.call.arg_count == 2u) {
         return rewrite_map_err_call(ctx, e, menv, exp_ty, d);
+    }
+    if (mod[0] == '\0' && (strcmp(name, "map_with") == 0 || strcmp(name, "map_modify") == 0) &&
+        e->u.call.arg_count == 3u) {
+        return rewrite_map_access_call(ctx, e, menv, exp_ty, d);
     }
     TypeRef *local = mod[0] == '\0' ? menv_find(menv, name) : NULL;
     if (type_is_fn(local)) {

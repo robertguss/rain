@@ -158,7 +158,7 @@ def test_linear_wildcard_match(td, env):
             "main.rain": (
                 "module WildLinRes\n"
                 "fn main() -> Int {\n"
-                "    match buf_new(32) { _ => {} }\n"
+                "    match pool_new(Int, 32) { _ => {} }\n"
                 "    return 0\n"
                 "}\n"
             )
@@ -174,9 +174,9 @@ def test_linear_wildcard_match(td, env):
             "main.rain": (
                 "module WildFirstLin\n"
                 "fn main() -> Int {\n"
-                "    match buf_new(32) {\n"
+                "    match pool_new(Int, 32) {\n"
                 "        _ => {}\n"
-                "        ok(b) => { buf_free(take b) }\n"
+                "        ok(b) => { pool_free(take b) }\n"
                 "    }\n"
                 "    return 0\n"
                 "}\n"
@@ -192,7 +192,7 @@ def test_linear_wildcard_match(td, env):
         {
             "main.rain": (
                 "module WildLinEnum\n"
-                "enum Boxed { Empty, Buf(ByteBuf) }\n"
+                "enum Boxed { Empty, Buf(Pool(Int)) }\n"
                 "fn drop_it(v: take Boxed) -> Int {\n"
                 "    match v { _ => {} }\n"
                 "    return 0\n"
@@ -385,7 +385,7 @@ def test_uninstantiated_generics(td, env):
         ("gen_missing_eff", "fn bad[T](x: T) -> Int { return clock_now_ms() }\n", "R501"),
         (
             "gen_linear_leak",
-            "fn bad[T](x: T) -> Result(Int, Int) { let b = try buf_new(8)\n return ok(1) }\n",
+            "fn bad[T](x: T) -> Result(Int, Int) { let b = try pool_new(Int, 8)\n return ok(1) }\n",
             "R201",
         ),
         (

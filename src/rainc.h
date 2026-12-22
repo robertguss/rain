@@ -919,6 +919,7 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_fn(const TypeRef *ty);
 bool type_has_fn(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth);
+bool type_has_owned_container(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_cown(const Program *prog, const TypeRef *ty, uint32_t depth);

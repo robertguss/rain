@@ -118,14 +118,14 @@ fn visit(xs: read List(Int)) -> Unit {
 }
 """, None
     for jump in ["continue", "break"]:
-        for consume, code in [("", "R201"), ("buf_free(take b)", None)]:
+        for consume, code in [("", "R201"), ("pool_free(take b)", None)]:
             yield f"outer-linear-{jump}-{code}", f"""
 fn visit(flag: Bool) -> Result(Unit, Int) {{
-    var b = try buf_new(1)
-    buf_free(take b)
+    var b = try pool_new(Int, 1)
+    pool_free(take b)
     for i in 0 .. 2 {{
         if flag {{
-            b = try buf_new(1)
+            b = try pool_new(Int, 1)
             {consume}
             {jump}
         }}

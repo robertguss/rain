@@ -374,9 +374,7 @@ bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
     if (strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "FrozenArena") == 0 ||
-        strcmp(ty->name, "Pool") == 0 || strcmp(ty->name, "List") == 0 ||
-        strcmp(ty->name, "Map") == 0 || strcmp(ty->name, "Set") == 0 ||
-        strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
+        strcmp(ty->name, "Pool") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
         strcmp(ty->name, "TcpStream") == 0 || strcmp(ty->name, "File") == 0 ||
         strcmp(ty->name, "UdpSocket") == 0 || strcmp(ty->name, "Dir") == 0 ||
         strcmp(ty->name, "UnixListener") == 0 || strcmp(ty->name, "UnixStream") == 0) {
@@ -464,7 +462,11 @@ bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
     if (ty->fn_sig != NULL) { return false; }
-    if (strcmp(ty->name, "Bytes") == 0) { return true; }
+    if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "List") == 0 ||
+        strcmp(ty->name, "Map") == 0 || strcmp(ty->name, "Set") == 0 ||
+        strcmp(ty->name, "ByteBuf") == 0) {
+        return true;
+    }
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
         strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
@@ -472,8 +474,6 @@ bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth) {
         strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
         strcmp(ty->name, "Cown") == 0 || strcmp(ty->name, "Arena") == 0 ||
         strcmp(ty->name, "FrozenArena") == 0 || strcmp(ty->name, "Pool") == 0 ||
-        strcmp(ty->name, "List") == 0 || strcmp(ty->name, "Map") == 0 ||
-        strcmp(ty->name, "Set") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
         strcmp(ty->name, "TcpListener") == 0 || strcmp(ty->name, "TcpStream") == 0 ||
         strcmp(ty->name, "File") == 0 || strcmp(ty->name, "UdpSocket") == 0 ||
         strcmp(ty->name, "UdpPacket") == 0 || strcmp(ty->name, "Dir") == 0 ||
@@ -504,6 +504,36 @@ bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth) {
         if (type_needs_drop(prog, sd->fields[i].type_ref, depth + 1u)) {
             return true;
         }
+    }
+    return false;
+}
+
+bool type_has_owned_container(const Program *prog, const TypeRef *ty, uint32_t depth) {
+    assert(prog != NULL);
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX || ty->fn_sig != NULL) { return false; }
+    if (strcmp(ty->name, "List") == 0 || strcmp(ty->name, "Map") == 0 ||
+        strcmp(ty->name, "Set") == 0 || strcmp(ty->name, "ByteBuf") == 0) {
+        return true;
+    }
+    if (strcmp(ty->name, "Result") == 0) {
+        return type_has_owned_container(prog, ty->arg0, depth + 1u) ||
+               type_has_owned_container(prog, ty->arg1, depth + 1u);
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (type_has_owned_container(prog, ed->variants[v].fields[f], depth + 1u)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd == NULL || sd->wire_endian != WIRE_NONE) { return false; }
+    for (uint32_t i = 0u; i < sd->field_count; i++) {
+        if (type_has_owned_container(prog, sd->fields[i].type_ref, depth + 1u)) { return true; }
     }
     return false;
 }

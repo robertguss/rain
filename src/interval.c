@@ -1967,6 +1967,7 @@ static void apply_call_side_effects(IChecker *ic, const Expr *e, IState *s) {
         const CallArg *ca = &e->u.call.args[i];
         const char *vn = iv_root_var(ca->expr);
         if (vn == NULL || !iv_arg_is_inout(e, i, fn, is_builtin)) { continue; }
+        if (ca->expr->kind != EX_VAR) { continue; }
         if (is_builtin && (strcmp(c, "list_set") == 0 || strcmp(c, "list_swap") == 0)) { continue; }
         IVar *iv = istate_find(s, vn);
         if (is_builtin && is_append_only_builtin(c)) {
@@ -2535,7 +2536,7 @@ static void collect_expr_mods(const Program *prog, const Expr *e, ModSet *ms) {
             collect_expr_mods(prog, ca->expr, ms);
             const char *rv = iv_root_var(ca->expr);
             if (rv != NULL && iv_arg_is_inout(e, i, fn, is_b)) {
-                modset_add(ms, rv, !keep_len);
+                modset_add(ms, rv, !(keep_len || ca->expr->kind != EX_VAR));
             }
         }
     }

@@ -3193,4 +3193,104 @@ theorem wuffs_cert_subslice_luf_sound
   have hsLeE : s ≤ e := Int.sub_nonneg.mp (Int.le_trans hneed hneedSat)
   exact ⟨Int.le_trans hzero hs.1, hsLeE, hhiSat, hneedSat⟩
 
+inductive OwnedTree where
+  | movedZero : OwnedTree
+  | leafHeap : Loc → OwnedTree
+  | container : Loc → List OwnedTree → OwnedTree
+
+def OwnedTree.ownedLocs : OwnedTree → List Loc
+  | .movedZero => []
+  | .leafHeap l => [l]
+  | .container buf kids =>
+    let rec go : List OwnedTree → List Loc
+      | [] => [buf]
+      | c :: cs => OwnedTree.ownedLocs c ++ go cs
+    go kids
+
+def dropOwnedTree : OwnedTree → Store → OwnedTree × Store
+  | .movedZero, s => (.movedZero, s)
+  | .leafHeap l, s => (.movedZero, s.freeLoc l)
+  | .container buf kids, s =>
+    let rec go : List OwnedTree → Store → Store
+      | [], cur => cur.freeLoc buf
+      | c :: cs, cur => go cs (dropOwnedTree c cur).2
+    (.movedZero, go kids s)
+
+def moveOwnedTree (t : OwnedTree) : OwnedTree × OwnedTree :=
+  (t, .movedZero)
+
+def deferTrampolineClose (t : OwnedTree) (s : Store) : OwnedTree × Store :=
+  let moved := moveOwnedTree t
+  (moved.2, (dropOwnedTree moved.1 s).2)
+
+private theorem unwindCleanups_append :
+    ∀ (xs ys : List Loc) (s : Store),
+      unwindCleanups s (xs ++ ys) = unwindCleanups (unwindCleanups s xs) ys
+  | [], _, _ => rfl
+  | x :: rest, ys, s => unwindCleanups_append rest ys (s.freeLoc x)
+
+private theorem dropOwnedTree_eq_unwind :
+    ∀ (t : OwnedTree) (s : Store),
+      dropOwnedTree t s = (.movedZero, unwindCleanups s t.ownedLocs)
+  | .movedZero, _ => rfl
+  | .leafHeap _, _ => rfl
+  | .container buf kids, s => by
+    unfold dropOwnedTree OwnedTree.ownedLocs
+    congr 1
+    let rec goEq : ∀ (ks : List OwnedTree) (cur : Store),
+        dropOwnedTree.go buf ks cur = unwindCleanups cur (OwnedTree.ownedLocs.go buf ks)
+      | [], _ => rfl
+      | c :: cs, cur => by
+        unfold dropOwnedTree.go OwnedTree.ownedLocs.go
+        rw [dropOwnedTree_eq_unwind c cur, goEq cs, unwindCleanups_append]
+    exact goEq kids s
+
+theorem owned_nested_drop_frees_all_zero_leak (t : OwnedTree) (s : Store) :
+    let moved := moveOwnedTree t
+    let afterSrc := dropOwnedTree moved.2 s
+    let afterDst := dropOwnedTree moved.1 afterSrc.2
+    moved.2 = .movedZero ∧
+    afterSrc.2 = s ∧
+    afterDst.1 = .movedZero ∧
+    afterDst.1.ownedLocs = [] ∧
+    (∀ l r p, l ∈ t.ownedLocs → s l = some { region := r, state := .alive p } →
+      afterDst.2 l = some { region := r, state := .freed }) ∧
+    (∀ l, l ∉ t.ownedLocs → afterDst.2 l = s l) := by
+  have heq : dropOwnedTree t s = (.movedZero, unwindCleanups s t.ownedLocs) :=
+    dropOwnedTree_eq_unwind t s
+  refine ⟨rfl, rfl, ?_, ?_, ?_, ?_⟩
+  · change (dropOwnedTree t s).1 = .movedZero
+    rw [heq]
+  · change (dropOwnedTree t s).1.ownedLocs = []
+    rw [heq]
+    rfl
+  · intro l r p hm hs
+    change (dropOwnedTree t s).2 l = _
+    rw [heq]
+    exact unwind_frees_in_region t.ownedLocs s l r hm (.alive p) hs
+  · intro l hn
+    change (dropOwnedTree t s).2 l = _
+    rw [heq]
+    exact unwindCleanups_preserves_outer t.ownedLocs s l hn
+
+theorem owned_defer_then_autodrop_idempotent (t : OwnedTree) (s : Store) :
+    let afterCloser := deferTrampolineClose t s
+    let afterAutoDrop := dropOwnedTree afterCloser.1 afterCloser.2
+    afterCloser.1 = .movedZero ∧
+    afterAutoDrop = afterCloser ∧
+    (∀ l r p, l ∈ t.ownedLocs → s l = some { region := r, state := .alive p } →
+      afterAutoDrop.2 l = some { region := r, state := .freed }) ∧
+    (∀ l, l ∉ t.ownedLocs → afterAutoDrop.2 l = s l) := by
+  have heq : dropOwnedTree t s = (.movedZero, unwindCleanups s t.ownedLocs) :=
+    dropOwnedTree_eq_unwind t s
+  refine ⟨rfl, rfl, ?_, ?_⟩
+  · intro l r p hm hs
+    change (dropOwnedTree t s).2 l = _
+    rw [heq]
+    exact unwind_frees_in_region t.ownedLocs s l r hm (.alive p) hs
+  · intro l hn
+    change (dropOwnedTree t s).2 l = _
+    rw [heq]
+    exact unwindCleanups_preserves_outer t.ownedLocs s l hn
+
 end RainCore

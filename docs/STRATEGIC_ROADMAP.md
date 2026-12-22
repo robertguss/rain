@@ -36,22 +36,21 @@ As Rain grows in generality, protect the invariants that make it faster and clea
 
 Per [`AGENTS.md`](../AGENTS.md), locked [`docs/CHARTER.md`](CHARTER.md) and [`docs/ROADMAP.md`](ROADMAP.md) decisions require explicit human approval before code changes land. Only **one** committed milestone in this roadmap alters a locked `v0.12.0` Charter pillar (while risky TCB/platform expansions are explicitly deferred in [§6](#6-deferred-post-adoption-horizons-non-committed)):
 
-| Sub-Phase | Current `v0.12.0` Contract ([`docs/CHARTER.md`](CHARTER.md) Pillar 2) | Proposed Evolution (Requires Sign-Off at Phase 1A `/plan`) |
+| Sub-Phase | Original `v0.12.0` Contract ([`docs/CHARTER.md`](CHARTER.md) Pillar 2) | Approved Evolution (Signed Off & Landed in Phase 1A) |
 | :--- | :--- | :--- |
-| **Phase 1A** | Pure heap containers (`List`, `Map`, `Set`, `ByteBuf`, `Arena`, `FrozenArena`, `Pool`) are `Linear` (manual `with ... close` / `defer`, rejected inside containers via `R303`). | Reclassify value-oriented heap containers (`List`, `Map`, `Set`, `ByteBuf`) as **move-only `Owned`** (deterministic compiler-emitted LIFO `rain_drop_<T>`, nestable without implicit deep-cloning). Keep handle-anchoring `Arena`, `FrozenArena`, and `Pool` **forbidden inside dynamic containers** (preserving static `R109`/`R106` region safety), and reserve `Linear` strictly for side-effectful/external obligations (`File`, `Dir`, sockets, locks, transactions, user `linear struct`s). |
+| **Phase 1A (Landed)** | Pure heap containers (`List`, `Map`, `Set`, `ByteBuf`, `Arena`, `FrozenArena`, `Pool`) were `Linear` (manual `with ... close` / `defer`, rejected inside containers via `R303`). | Reclassified value-oriented heap containers (`List`, `Map`, `Set`, `ByteBuf`) as **move-only `Owned`** (deterministic compiler-emitted LIFO `rain_drop_<T>`, nestable without implicit deep-cloning). Kept handle-anchoring `Arena`, `FrozenArena`, and `Pool` **forbidden inside dynamic containers** (`R303`, preserving static `R109`/`R106` region safety), and reserved `Linear` strictly for handle-anchoring/side-effectful obligations (`Arena`, `FrozenArena`, `Pool`, `File`, `Dir`, sockets, user `linear struct`s). |
 
 ---
 
 ## 3. Baseline Reality (`0.13.0-dev` / Post-`v0.12.0`)
 
 What Rain already has:
-- Flat call-site borrow modes (`read`/`inout`/`take`), inferred lexical regions (`[r]`), NLL view release, rooted struct-field `Arena(T)` + `FrozenArena(T)` + generational `Pool(T)`, `Cown`/`when` canonical lock ordering with callback-polymorphic `R606`, structured `scope`/`spawn` over 256 KiB guard-paged M:N fibers, lexical effect handlers, `isolate` fault containment, `errdefer`, `match read`, monomorphized cross-package generics, static traits + `derive(Eq, Hash, Ord)`, `wire(le/be)` packed structs, Wuffs/LUF proof certificates + Lean 4 / TLA+ models, audited multi-package C-ABI FFI, `rain.lock`, `rain lsp`, `rain audit`, and `13` pure-Rain `std/` modules.
+- Flat call-site borrow modes (`read`/`inout`/`take`), inferred lexical regions (`[r]`), intra-iteration NLL view release, move-only auto-dropped nestable `Owned` containers (`List`, `Map`, `Set`, `ByteBuf`) with $O(1)$ `map_put(..., take v)`, single-probe `map_with`/`map_modify`, in-place `read`/`inout` `List`/`Arena` indexing, and dynamically grown `Rain_Unwind`, rooted struct-field `Arena(T)` + `FrozenArena(T)` + generational `Pool(T)`, `Cown`/`when` canonical lock ordering with callback-polymorphic `R606`, structured `scope`/`spawn` over 256 KiB guard-paged M:N fibers, lexical effect handlers, `isolate` fault containment, `errdefer`, `match read`, monomorphized cross-package generics, static traits + `derive(Eq, Hash, Ord)`, `wire(le/be)` packed structs, Wuffs/LUF proof certificates + Lean 4 / TLA+ models, audited multi-package C-ABI FFI, `rain.lock`, `rain lsp`, `rain audit`, and `13` pure-Rain `std/` modules.
 
 What currently blocks Rain from being a daily-driver Rust replacement on macOS and Linux:
-- Value containers (`List`, `Map`, `Set`, `ByteBuf`) are `Linear` and non-nestable (`src/region.c` / `src/builtins_containers.c` `R303`), forcing manual teardown boilerplate on every struct; meanwhile `Bytes`-style `Owned` access in `src/emit_rt.c` / `src/emit_map.c` (`list_get`, `map_get`, and `MODE_READ` `map_put`) implicitly clones values, and `Rain_Unwind.cleanups` is hardcoded to `RAIN_CLEANUP_MAX = 512` (`runtime/rain_rt.h`).
 - No fixed-size stack/const arrays (`[T; N]`); compact widths (`u8`, `u16`, `u32`, `i8`, `i16`, `i32`, `i64`, `f32`, `f64`) are restricted to struct fields (`src/check.c` `R303`, auto-widening to `Int`/`Float64` on read); and **`u64` does not exist yet** because Wuffs `Interval` bounds (`src/interval.c`, `src/rainc.h`) use signed `int64_t`—evidenced by `std/crypto.rain` needing a 192-line `if` ladder for `sha256_k(i)` and a heap `List(Int)` for 32-bit word schedules.
 - Hardcoded capacity ceilings across memory containers: **`16 MiB` (`16,777,216` B)** on `Bytes`, `ByteBuf`, `Slice` Wuffs seeds, and `std/{base64,url,http}.rain`; **`1,048,576` items** on `List` (`src/emit_rt.c`, `src/interval.c`); and **`2,097,152` slots** (~1.83M keys) on `Map`/`Set` (`src/emit_map.c`).
-- Statement-only `if`/`match`, residual NLL-in-loop borrow friction, no storable non-capturing `fn(...)` pointers, and no `derive(Clone, Json)`.
+- Statement-only `if`/`match`, no storable non-capturing `fn(...)` pointers, and no `derive(Clone, Json)`.
 - FFI (`tools/rain.py`, `src/check.c` `R502`) restricts arguments/returns to scalars + `Slice`/`Bytes`/`ByteBuf`, lacks `extern struct` and C-to-Rain callbacks, forbids macOS `-framework` flags and `.m` shims, rejects C++ system archives with static constructors even when explicitly trusted by the root app, and cannot export Rain as a C library (`--lib`).
 - `runtime/` mixes pure C17 data helpers with POSIX OS/scheduler APIs, preventing `wasm32-wasip1` / `wasm32` compilation.
 
@@ -63,7 +62,7 @@ What currently blocks Rain from being a daily-driver Rust replacement on macOS a
 
 *Unlocks: Reaching for Rain over Rust by default for CLIs, parsers, compilers, storage engines, network services, and backend APIs.*
 
-#### Phase 1A — Move-Only `Owned` & Nestable Heap Containers + NLL-in-Loop Precision
+#### Phase 1A — Move-Only `Owned` & Nestable Heap Containers + NLL-in-Loop Precision (Complete)
 - **Goal:** Separate move-only heap-memory ownership (`Owned`, deterministic compiler-emitted LIFO `rain_drop_<T>` with **zero implicit deep-cloning**) from handle-anchoring regions (`Arena`/`Pool`) and side-effectful resource obligations (`Linear`).
 - **Scope:**
   - Reclassify `List(T)`, `Map(K, V)`, `Set(K)`, and `ByteBuf` as **move-only `Owned`** (retaining explicit `*_free(take x)` for deterministic early release and compatibility) and permit them as nested elements/values inside `List`, `Map`, `Arena`, and `Pool`.
@@ -179,8 +178,8 @@ Once Phases 1–3 are complete, higher-level frameworks live cleanly as external
 
 Work strictly one sub-phase at a time, starting each with `/plan`:
 
-1. **Start here -> Phase 1A (Move-only `Owned` heap containers + nested `List`/`Map` + borrowed access + NLL-in-loop):** Highest immediate daily-ergonomics payoff across every Rain program.
-2. **Phase 1B (`[T; N]` fixed arrays + `u8..u64`/`f32` scalars + `__int128` Wuffs bounds):** Unlocks zero-allocation crypto/codec/protocol code and eliminates `std/crypto.rain`'s 192-line `sha256_k` ladder.
+1. **Phase 1A (Complete):** Move-only `Owned` heap containers + nested `List`/`Map` + borrowed access (`map_with`/`map_modify`, `read`/`inout` indexing) + dynamic `Rain_Unwind` + NLL-in-loop (`tests/pr22_phase1a_owned_containers.py`).
+2. **Start here -> Phase 1B (`[T; N]` fixed arrays + `u8..u64`/`f32` scalars + `__int128` Wuffs bounds):** Unlocks zero-allocation crypto/codec/protocol code and eliminates `std/crypto.rain`'s 192-line `sha256_k` ladder.
 3. **Phase 1C (lift `16 MiB` / `1M` `List` / `2M` `Map` caps) + Phase 1D (expression `if`/`match`, pure/effect-typed `fn` pointers, `derive(Clone, Json)`):** Completes the daily-driver core language.
 4. **Phase 2A + 2B (generalized audited FFI + `rain build --lib`):** Unlocks C/macOS libraries and incremental embedding inside existing C/Rust/Swift/Python codebases.
 5. **Phase 2C + 2D (`std.Http` `serve` + `std.Time`/`Rand`/`Regex` + `rain-sqlite`/`crypto`/`zip`/`csv`),** followed by **Phase 3 (`rain_rt_core` split + WASM/WASI)** and **Phase 4** packages driven by real applications.
