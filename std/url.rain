@@ -9,7 +9,7 @@ pub enum UrlError {
     Oom
 }
 
-const MAX_BUFFER: Int = 16777216
+const MAX_BUFFER: Int = 2147483647
 
 fn url_oom(code: Int) -> UrlError {
     return UrlError.Oom

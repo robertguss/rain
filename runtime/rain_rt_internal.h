@@ -129,7 +129,7 @@ typedef struct {
 enum {
     RAIN_SIM_FILE_MIN = 1024u,
     RAIN_SIM_FILE_MAX = 65536u,
-    RAIN_SIM_FILE_HARD_MAX = 16777216u
+    RAIN_SIM_FILE_HARD_MAX = 268435456u
 };
 #endif
 #ifdef RAIN_SIM_MODE
@@ -284,6 +284,7 @@ RainRes_Int_Int rain_sim_vfs_write(const Rain_Bytes *path, const uint8_t *buf, u
 #endif
 #ifdef RAIN_SIM_MODE
 int64_t rain_sim_vfs_read(const Rain_Bytes *path, uint8_t *out, uint32_t cap);
+RainRes_Bytes_Int rain_sim_vfs_read_bytes(const Rain_Bytes *path);
 #endif
 #ifdef RAIN_SIM_MODE
 RainRes_Unit_Int rain_sim_vfs_sync(const Rain_Bytes *path);

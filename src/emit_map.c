@@ -125,7 +125,7 @@ static void emit_place_and_grow(FILE *o, const Table *t) {
     fprintf(o, "            Rain_%sSlot_%s tmp = *sl; *sl = item; item = tmp;\n", t->type, s);
     fprintf(o, "        }\n        item.psl++; idx = (idx + 1u) & mask;\n    }\n    abort();\n}\n");
     fprintf(o, "static inline bool rain_%s_grow_%s(Rain_%s_%s *m) {\n", p, s, t->type, s);
-    fprintf(o, "    if (m->cap >= 2097152u) return false;\n");
+    fprintf(o, "    if (m->cap >= RAIN_MAP_MAX_CAP) return false;\n");
     fprintf(o, "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"%s_grow\")) return false;\n", p);
     fprintf(o, "    Rain_%s_%s next = { .cap = m->cap * 2u, .seed = m->seed };\n", t->type, s);
     fprintf(o, "    next.slots = calloc(next.cap, sizeof(*next.slots));\n");
@@ -146,7 +146,7 @@ static void emit_put_take(FILE *o, const Table *t, const char *vn, const char *v
     if (vd) { fprintf(o, "        rain_drop_%s(&m->slots[probe.idx].val);\n", vn); }
     fprintf(o, "        m->slots[probe.idx].val = v;\n");
     fprintf(o, "        return (RainRes_Bool_Int){ .is_ok = true, .ok = false };\n    }\n");
-    fprintf(o, "    if ((m->len + 1u) * 8u > m->cap * 7u) {\n");
+    fprintf(o, "    if ((uint64_t)(m->len + 1u) * 8ull > (uint64_t)m->cap * 7ull) {\n");
     fprintf(o, "        if (!rain_map_grow_%s(m)) {\n", s);
     if (vd) { fprintf(o, "            rain_drop_%s(&v);\n", vn); }
     fprintf(o, "            return (RainRes_Bool_Int){ .err = 2 };\n        }\n");
@@ -185,7 +185,7 @@ static void emit_put(FILE *o, const Table *t, const char *vn, const char *vct, b
         fprintf(o, "        m->slots[probe.idx].val = *v;\n");
     }
     fprintf(o, "        return (RainRes_Bool_Int){ .is_ok = true, .ok = false };\n    }\n");
-    fprintf(o, "    if ((m->len + 1u) * 8u > m->cap * 7u) {\n");
+    fprintf(o, "    if ((uint64_t)(m->len + 1u) * 8ull > (uint64_t)m->cap * 7ull) {\n");
     fprintf(o, "        if (!rain_%s_grow_%s(m)) return (RainRes_Bool_Int){ .err = 2 };\n", p, s);
     fprintf(o, "        probe.psl = 1u;\n    }\n");
     fprintf(o, "    Rain_%sSlot_%s item;\n", t->type, s);

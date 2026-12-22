@@ -6264,6 +6264,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr21_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr22_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr23_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr24_*.py"))
         scale_suite = "pr8_phase2_scale.py"
         parallel_suites = [s for s in suites if s != scale_suite]
         heavy_first = [
@@ -6287,6 +6288,7 @@ def main() -> int:
             "pr21_v012_batch_b_compiler.py",
             "pr22_phase1a_owned_containers.py",
             "pr23_phase1b_arrays_widths.py",
+            "pr24_phase1c_container_ceilings.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",

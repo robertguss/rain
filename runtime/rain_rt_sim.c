@@ -478,6 +478,36 @@ int64_t rain_sim_vfs_read(const Rain_Bytes *path, uint8_t *out, uint32_t cap) {
     }
     (void)pthread_mutex_unlock(&g_rain_sim_mu); return -1;
 }
+RainRes_Bytes_Int rain_sim_vfs_read_bytes(const Rain_Bytes *path) {
+    uint32_t want = 0u; bool found = false;
+    (void)pthread_mutex_lock(&g_rain_sim_mu);
+    for (uint32_t i = 0u; i < 32u; i++) {
+        if (g_rain_sim_files[i].used &&
+            rain_sim_path_eq(g_rain_sim_files[i].path, g_rain_sim_files[i].path_len, path)) {
+            want = g_rain_sim_files[i].plen; found = true; break;
+        }
+    }
+    (void)pthread_mutex_unlock(&g_rain_sim_mu);
+    if (!found) return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 };
+    Rain_Bytes out = {0};
+    if (!rain_bytes_reserve(&out, want)) return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 };
+    (void)pthread_mutex_lock(&g_rain_sim_mu);
+    found = false; uint32_t n = 0u;
+    for (uint32_t i = 0u; i < 32u; i++) {
+        if (g_rain_sim_files[i].used &&
+            rain_sim_path_eq(g_rain_sim_files[i].path, g_rain_sim_files[i].path_len, path)) {
+            n = g_rain_sim_files[i].plen < want ? g_rain_sim_files[i].plen : want;
+            uint8_t *dst = rain_bytes_mut_ptr(&out);
+            if (n > 0u) memcpy(dst, g_rain_sim_files[i].pending, n);
+            dst[n] = 0u; found = true; break;
+        }
+    }
+    (void)pthread_mutex_unlock(&g_rain_sim_mu);
+    if (!found) { rain_drop_Bytes(&out); return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 }; }
+    if (out.tag == RAIN_BYTES_HEAP_TAG) out.u.heap.len = n;
+    else out.tag = (uint8_t)n;
+    return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };
+}
 RainRes_Unit_Int rain_sim_vfs_sync(const Rain_Bytes *path) {
     (void)pthread_mutex_lock(&g_rain_sim_mu);
     for (uint32_t i = 0u; i < 32u; i++) {
@@ -1028,7 +1058,7 @@ RainRes_Unit_Int rain_sim_tcp_set_timeout(const Rain_TcpStream *st, int64_t ms) 
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
 }
 RainRes_Int_Int rain_sim_tcp_recv_buf(const Rain_TcpStream *st, Rain_ByteBuf *buf, int64_t max_b) {
-    if (max_b <= 0 || max_b > 16777216)
+    if (max_b <= 0 || max_b > (int64_t)RAIN_BYTES_MAX)
         return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
     (void)pthread_mutex_lock(&g_rain_sim_mu);
     int me = rain_sim_ensure_main_locked();
@@ -1115,7 +1145,7 @@ RainRes_File_Int rain_sim_file_open(const Rain_Bytes *p, int64_t m) {
     return rain_sim_file_open_impl(p, m, false);
 }
 RainRes_Int_Int rain_sim_file_read_chunk(const Rain_File *f, Rain_ByteBuf *buf, int64_t max_b) {
-    if (max_b <= 0 || max_b > 16777216 || f->fd < 0)
+    if (max_b <= 0 || max_b > (int64_t)RAIN_BYTES_MAX || f->fd < 0)
         return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
     (void)pthread_mutex_lock(&g_rain_sim_mu);
     Rain_SimOpenFile *of = rain_sim_file_lookup(f->fd);

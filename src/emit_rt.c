@@ -1320,9 +1320,10 @@ static void emit_list_ops_for(FILE *o, const Program *prog, const char *tn,
     c_type_name(elem_ty, ct);
     bool drop = type_needs_drop(prog, elem_ty, 0u);
     fprintf(o, "\nstatic inline RainRes_List_%s_Int rain_list_new_%s(int64_t cap) {\n", tn, tn);
-    fprintf(o, "    if (cap <= 0 || cap > 1048576)\n");
+    fprintf(o, "    if (cap <= 0 || cap > (int64_t)RAIN_LIST_MAX)\n");
     fprintf(o, "        return (RainRes_List_%s_Int){ .is_ok = false, .err = 1 };\n", tn);
-    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"list_new\"))\n");
+    fprintf(o, "    if ((uint64_t)cap > SIZE_MAX / sizeof(%s) ||\n", ct);
+    fprintf(o, "        rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"list_new\"))\n");
     fprintf(o, "        return (RainRes_List_%s_Int){ .is_ok = false, .err = 2 };\n", tn);
     fprintf(o, "    %s *p = (%s *)malloc((size_t)cap * sizeof(%s));\n", ct, ct, ct);
     fprintf(o, "    if (!p) return (RainRes_List_%s_Int){ .is_ok = false, .err = 2 };\n", tn);
@@ -1353,9 +1354,9 @@ static void emit_list_ops_for(FILE *o, const Program *prog, const char *tn,
     fprintf(o, "static __attribute__((unused, noinline)) bool rain_list_grow_%s(Rain_List_%s *xs)"
                " {\n", tn, tn);
     fprintf(o, "    uint64_t nc = xs->cap == 0u ? 8ull : (uint64_t)xs->cap * 2ull;\n");
-    fprintf(o, "    if (nc > 1048576ull) nc = 1048576ull;\n");
-    fprintf(o, "    if (xs->len >= nc || rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"list_grow\"))\n");
-    fprintf(o, "        return false;\n");
+    fprintf(o, "    if (nc > (uint64_t)RAIN_LIST_MAX) nc = (uint64_t)RAIN_LIST_MAX;\n");
+    fprintf(o, "    if ((uint64_t)xs->len >= nc || nc > SIZE_MAX / sizeof(%s) ||\n", ct);
+    fprintf(o, "        rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"list_grow\")) return false;\n");
     fprintf(o, "    bool was_null = (xs->items == NULL);\n");
     fprintf(o, "    %s *np = (%s *)realloc(xs->items, (size_t)nc * sizeof(%s));\n", ct, ct, ct);
     fprintf(o, "    if (!np) return false;\n");

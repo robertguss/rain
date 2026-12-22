@@ -225,7 +225,7 @@ pub fn hex_encode[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
     if n == 0 {
         return ok("")
     }
-    if n > 8388608 {
+    if n > 1073741823 {
         return err(CryptoError.InputTooLarge)
     }
     with var out = try map_err(buf_new(n *% 2), crypto_oom) {
@@ -245,9 +245,6 @@ pub fn hex_decode[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
     }
     if n == 0 {
         return ok("")
-    }
-    if n > 16777216 {
-        return err(CryptoError.InputTooLarge)
     }
     let pairs = n >> 1
     with var out = try map_err(buf_new(pairs), crypto_oom) {

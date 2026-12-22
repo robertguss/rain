@@ -273,8 +273,8 @@ def parse_cli(args: List[str]) -> Dict[str, Any]:
         raise ValueError("--rate must be between 0 and 100")
     if cfg["max_events"] is not None and not (64 <= cfg["max_events"] <= 262144):
         raise ValueError("--max-events must be between 64 and 262144")
-    if cfg["max_file_bytes"] is not None and not (1024 <= cfg["max_file_bytes"] <= 16777216):
-        raise ValueError("--max-file-bytes must be between 1024 and 16777216")
+    if cfg["max_file_bytes"] is not None and not (1024 <= cfg["max_file_bytes"] <= 268435456):
+        raise ValueError("--max-file-bytes must be between 1024 and 268435456")
     raw_faults = [tok.strip() for tok in cfg["faults"].split(",") if tok.strip()]
     if not raw_faults:
         raise ValueError("--faults cannot be empty")

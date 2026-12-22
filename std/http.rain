@@ -13,7 +13,9 @@ pub enum HttpError {
     Oom
 }
 
+pub const DEFAULT_MAX_HTTP_WIRE: Int = 16777216
 const MAX_HTTP_WIRE: Int = 16777216
+const MAX_HTTP_BUFFER: Int = 2147483647
 const MAX_HTTP_HEADERS: Int = 65536
 
 fn http_oom(code: Int) -> HttpError {
@@ -249,7 +251,7 @@ fn parse_hex_size[r](s: Slice(r)) -> Result(Int, HttpError) {
             return err(HttpError.InvalidChunk)
         }
         acc = (acc << 4) | d
-        if acc > 16777216 {
+        if acc > MAX_HTTP_BUFFER {
             return err(HttpError.PayloadTooLarge)
         }
         i = i +% 1
@@ -370,7 +372,7 @@ value struct ChunkStep {
     next_pos: Int
 }
 
-fn chunk_step[r](src: Slice(r), pos: Int) -> Result(ChunkStep, HttpError) {
+fn chunk_step_capped[r](src: Slice(r), pos: Int, max_wire: Int) -> Result(ChunkStep, HttpError) {
     let le = try line_stop(src, pos)
     let size = try chunk_size(ssub(src, pos, le))
     let start = le +% 2
@@ -379,7 +381,7 @@ fn chunk_step[r](src: Slice(r), pos: Int) -> Result(ChunkStep, HttpError) {
         return ok(ChunkStep { start: start, size: 0, next_pos: end })
     }
     let end = start +% size
-    if end +% 2 > MAX_HTTP_WIRE {
+    if end +% 2 > max_wire {
         return err(HttpError.PayloadTooLarge)
     }
     if end +% 2 <= slice_len(src) {
@@ -390,10 +392,14 @@ fn chunk_step[r](src: Slice(r), pos: Int) -> Result(ChunkStep, HttpError) {
     return ok(ChunkStep { start: start, size: size, next_pos: end +% 2 })
 }
 
-fn scan_chunked_total[r](src: Slice(r)) -> Result(Int, HttpError) {
+fn chunk_step[r](src: Slice(r), pos: Int) -> Result(ChunkStep, HttpError) {
+    return chunk_step_capped(src, pos, MAX_HTTP_BUFFER)
+}
+
+fn scan_chunked_total_capped[r](src: Slice(r), max_wire: Int) -> Result(Int, HttpError) {
     var pos = 0
-    while pos < MAX_HTTP_WIRE {
-        let c = try chunk_step(src, pos)
+    while pos < max_wire {
+        let c = try chunk_step_capped(src, pos, max_wire)
         if c.next_pos > slice_len(src) {
             return err(HttpError.Incomplete)
         }
@@ -405,11 +411,15 @@ fn scan_chunked_total[r](src: Slice(r)) -> Result(Int, HttpError) {
     return err(HttpError.PayloadTooLarge)
 }
 
+fn scan_chunked_total[r](src: Slice(r)) -> Result(Int, HttpError) {
+    return scan_chunked_total_capped(src, MAX_HTTP_WIRE)
+}
+
 pub fn decode_chunked[r](src: Slice(r), out: inout ByteBuf) -> Result(Int, HttpError) {
-    let total = try scan_chunked_total(src)
+    let total = try scan_chunked_total_capped(src, MAX_HTTP_BUFFER)
     var pos = 0
     while pos < total {
-        let c = try chunk_step(src, pos)
+        let c = try chunk_step_capped(src, pos, MAX_HTTP_BUFFER)
         if c.size != 0 {
             try map_err(buf_append_slice(inout out, ssub(src, c.start, c.start +% c.size)), http_oom)
         }
@@ -764,7 +774,7 @@ fn body_allowed(status: Int) -> Bool {
     return status >= 200 and status != 204 and status != 304
 }
 
-fn response_head[r](raw: Slice(r), head: Bool) -> Result(HttpResView(r), HttpError) {
+fn response_head_capped[r](raw: Slice(r), head: Bool, max_wire: Int) -> Result(HttpResView(r), HttpError) {
     let n = slice_len(raw)
     if n == 0 {
         return err(HttpError.Incomplete)
@@ -812,7 +822,7 @@ fn response_head[r](raw: Slice(r), head: Bool) -> Result(HttpResView(r), HttpErr
     var cl = 0
     var chunked = false
     if not head and body_allowed(status) {
-        if pass.cl > MAX_HTTP_WIRE -% hdr_end {
+        if pass.cl > max_wire -% hdr_end {
             return err(HttpError.PayloadTooLarge)
         }
         cl = pass.cl
@@ -824,6 +834,10 @@ fn response_head[r](raw: Slice(r), head: Bool) -> Result(HttpResView(r), HttpErr
     }
     let hb = ssub(raw, hb_start, hdr_end -% 2)
     return ok(HttpResView { status: status, headers_block: hb, body_offset: hdr_end, content_length: cl, is_chunked: chunked, total_len: total })
+}
+
+fn response_head[r](raw: Slice(r), head: Bool) -> Result(HttpResView(r), HttpError) {
+    return response_head_capped(raw, head, MAX_HTTP_WIRE)
 }
 
 pub fn parse_response_for[r](raw: Slice(r), head: Bool, eof: Bool) -> Result(HttpResView(r), HttpError) {
@@ -1089,8 +1103,12 @@ fn recv_more(s: read TcpStream, rx: inout ByteBuf, limit: Int) -> Result(Int, Ht
     if want <= 0 {
         return err(HttpError.PayloadTooLarge)
     }
-    if want > 16384 {
-        want = 16384
+    var step = 16384
+    if limit > DEFAULT_MAX_HTTP_WIRE {
+        step = 262144
+    }
+    if want > step {
+        want = step
     }
     return map_err(tcp_recv_buf(read s, inout rx, want), http_io)
 }
@@ -1146,8 +1164,8 @@ fn read_to_capped(s: read TcpStream, rx: inout ByteBuf, end: Int, cap: Int) -> R
 
 fn read_payload_capped(s: read TcpStream, rx: inout ByteBuf, off: Int, total: Int, chunked: Bool, max_wire: Int) -> Result(Int, HttpError) with Net {
     var cap = max_wire
-    if cap <= 0 or cap > MAX_HTTP_WIRE {
-        cap = MAX_HTTP_WIRE
+    if cap <= 0 or cap > MAX_HTTP_BUFFER {
+        cap = MAX_HTTP_BUFFER
     }
     if chunked {
         var pos = off
@@ -1340,7 +1358,7 @@ fn host_literal(host: read Bytes) -> Result(Bool, HttpError) {
 
 fn response_info(rx: read ByteBuf, head: Bool) -> Result(ParsedRes, HttpError) {
     let sl = try map_err(buf_slice(read rx, 0, buf_len(read rx)), http_oom)
-    let res = try response_head(sl, head)
+    let res = try response_head_capped(sl, head, MAX_HTTP_BUFFER)
     return ok(ParsedRes { status: res.status, off: res.body_offset, total: res.total_len, chunked: res.is_chunked })
 }
 
@@ -1404,13 +1422,18 @@ pub fn request_with_headers(host: read Bytes, port: Int, method: read Bytes, tar
             try map_err(buf_append_bytes(inout req, "\r\nContent-Length: "), http_oom)
             try map_err(buf_append_int(inout req, bytes_len(read body)), http_oom)
             try map_err(buf_append_bytes(inout req, "\r\nConnection: close\r\n\r\n"), http_oom)
-            if buf_len(read req) > MAX_HTTP_HEADERS or bytes_len(read body) > MAX_HTTP_WIRE -% buf_len(read req) {
+            if buf_len(read req) > MAX_HTTP_HEADERS or bytes_len(read body) > MAX_HTTP_BUFFER -% buf_len(read req) {
                 return err(HttpError.PayloadTooLarge)
             }
-            if bytes_len(read body) > 0 {
+            if bytes_len(read body) > 0 and bytes_len(read body) <= 65536 {
                 try map_err(buf_append_bytes(inout req, read body), http_oom)
+                _ = try map_err(tcp_send_buf(read s, read req), http_io)
+            } else {
+                _ = try map_err(tcp_send_buf(read s, read req), http_io)
+                if bytes_len(read body) > 0 {
+                    _ = try map_err(tcp_send(read s, read body), http_io)
+                }
             }
-            _ = try map_err(tcp_send_buf(read s, read req), http_io)
         } close buf_free(take req)
         with var rx = try map_err(buf_new(4096), http_oom) {
             let head = bytes_eq(read method, "HEAD")
@@ -1435,9 +1458,13 @@ pub fn request_with_headers(host: read Bytes, port: Int, method: read Bytes, tar
                     try shift_buf_prefix(inout rx, res.off)
                     continue
                 }
-                var wire_cap = MAX_HTTP_WIRE
-                if max_response >= 0 and max_response <= MAX_HTTP_WIRE -% res.off {
-                    wire_cap = res.off +% max_response
+                var wire_cap = DEFAULT_MAX_HTTP_WIRE
+                if max_response >= 0 {
+                    if max_response <= MAX_HTTP_BUFFER -% res.off {
+                        wire_cap = res.off +% max_response
+                    } else {
+                        wire_cap = MAX_HTTP_BUFFER
+                    }
                 }
                 let end = try read_payload_capped(read s, inout rx, res.off, res.total, res.chunked, wire_cap)
                 try copy_payload(read rx, res.off, end, res.chunked, inout out_body)
@@ -1456,7 +1483,7 @@ pub fn request_capped(host: read Bytes, port: Int, method: read Bytes, target: r
 }
 
 pub fn request(host: read Bytes, port: Int, method: read Bytes, target: read Bytes, body: read Bytes, out_body: inout ByteBuf) -> Result(Int, HttpError) with Net {
-    return request_capped(read host, port, read method, read target, read body, MAX_HTTP_WIRE, inout out_body)
+    return request_capped(read host, port, read method, read target, read body, -1, inout out_body)
 }
 
 fn http_err_code(e: HttpError) -> Int {

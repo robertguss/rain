@@ -272,16 +272,7 @@ RainRes_Bytes_Int rain_file_read(const Rain_Bytes *path) {
     if (rain_sim_fault(RAIN_SIM_FILES, "files", "file_read"))
         return (RainRes_Bytes_Int){ .is_ok = false, .err = 10 };
 #ifdef RAIN_SIM_MODE
-    if (g_rain_caps.files_h == RAIN_CAP_OS) {
-        uint8_t *tmp = (uint8_t *)malloc(65536u);
-        if (!tmp) return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 };
-        int64_t n = rain_sim_vfs_read(path, tmp, 65536u);
-        if (n < 0) { free(tmp); return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 }; }
-        Rain_Bytes out;
-        bool ok = rain_bytes_from_raw(tmp, (uint32_t)n, &out); free(tmp);
-        if (!ok) return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 };
-        return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };
-    }
+    if (g_rain_caps.files_h == RAIN_CAP_OS) return rain_sim_vfs_read_bytes(path);
 #endif
     if (g_rain_caps.files_h == RAIN_CAP_MOCK) return rain_mock_get(path, false);
     if (g_rain_caps.files_h != RAIN_CAP_OS)
@@ -296,7 +287,8 @@ RainRes_Bytes_Int rain_file_read(const Rain_Bytes *path) {
         size_t nr = fread(ch, 1u, sizeof(ch), fp);
         if (nr > 0u) {
             uint32_t cur = rain_bytes_raw_len(&out);
-            if (!rain_bytes_reserve(&out, cur + (uint32_t)nr)) {
+            if ((uint64_t)cur + (uint64_t)nr > (uint64_t)RAIN_BYTES_MAX ||
+                !rain_bytes_reserve(&out, cur + (uint32_t)nr)) {
                 fclose(fp); rain_drop_Bytes(&out);
                 return (RainRes_Bytes_Int){ .is_ok = false, .err = 2 };
             }
@@ -423,11 +415,11 @@ int64_t rain_stdio_mock_len(void) {
 bool rain_buf_grow(Rain_ByteBuf *b, uint32_t add) {
     uint64_t need = (uint64_t)b->len + (uint64_t)add;
     if (need <= (uint64_t)b->cap) return true;
-    if (need > 16777216ull) return false;
+    if (need > (uint64_t)RAIN_BYTES_MAX) return false;
     if (rain_sim_fault(RAIN_SIM_OOM, "oom", "buf_grow")) return false;
     uint64_t nc = b->cap == 0u ? 16ull : (uint64_t)b->cap;
-    while (nc < need) nc *= 2ull;
-    if (nc > 16777216ull) nc = 16777216ull;
+    while (nc < need && nc < (uint64_t)RAIN_BYTES_MAX) nc *= 2ull;
+    if (nc > (uint64_t)RAIN_BYTES_MAX) nc = (uint64_t)RAIN_BYTES_MAX;
     bool was_null = (b->data == NULL);
     uint8_t *np = (uint8_t *)realloc(b->data, (size_t)nc);
     if (!np) return false;

@@ -49,7 +49,11 @@ def crypto_bounds(td):
               f'            expect(bytes_eq(try map_err(Crypto.sha256_hex(all_hex), ce), "{hex_digest}"))',
               '            expect(bytes_eq(try map_err(Crypto.hex_encode(str_slice("")), ce), ""))',
               "            let over = try buf_slice(read raw, 0, 8388609)",
-              "            expect(Eq.eq(read unwrap_err_or(Crypto.hex_encode(over), CryptoError.Oom), read CryptoError.InputTooLarge))",
+              "            let over_hex = try map_err(Crypto.hex_encode(over), ce)",
+              "            expect_eq(bytes_len(read over_hex), 16777218)",
+              "            let over_sl = try bytes_slice(read over_hex, 0, 16777218)",
+              "            let over_dec = try map_err(Crypto.hex_decode(over_sl), ce)",
+              "            expect(slice_eq(try bytes_slice(read over_dec, 0, 8388609), over))",
               "        } close buf_free(take raw)", "    }", "}"]
     src = td / "boundaries.rain"
     src.write_text("\n".join(lines) + "\n")

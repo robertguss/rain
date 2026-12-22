@@ -59,6 +59,10 @@ typedef struct {
     uint32_t cleanup_top, cleanup_cap, isolate_top;
 } Rain_Unwind;
 enum { RAIN_BYTES_SSO_MAX = 23u, RAIN_BYTES_HEAP_TAG = 0xFFu };
+#define RAIN_BYTES_MAX 2147483647u
+#define RAIN_LIST_MAX 2147483647u
+#define RAIN_MAP_MAX_CAP 1073741824u
+#define RAIN_MAP_MAX_LEN 939524096u
 typedef struct {
     union { struct { uint8_t *ptr;
     uint32_t len;
@@ -705,31 +709,31 @@ static inline void rain_drop_Bytes(Rain_Bytes *b) {
 }
 static inline void rain_cu_drop_Bytes(void *p) { rain_drop_Bytes((Rain_Bytes *)p); }
 static inline bool rain_bytes_reserve(Rain_Bytes *b, uint32_t need) {
-    if (need > 16777216u) return false;
+    if (need > RAIN_BYTES_MAX) return false;
     if (b->tag != RAIN_BYTES_HEAP_TAG) {
         if (need <= RAIN_BYTES_SSO_MAX) return true;
         if (rain_sim_fault(RAIN_SIM_OOM, "oom", "bytes_grow"))
             return false;
-        uint32_t nc = 32u;
-        while (nc < need && nc < 16777216u) nc *= 2u;
-        if (nc > 16777216u) nc = 16777216u;
+        uint64_t nc = 32ull;
+        while (nc < (uint64_t)need && nc < (uint64_t)RAIN_BYTES_MAX) nc *= 2ull;
+        if (nc > (uint64_t)RAIN_BYTES_MAX) nc = (uint64_t)RAIN_BYTES_MAX;
         uint8_t *p = (uint8_t *)malloc((size_t)nc + 1u);
         if (!p) return false;
         uint32_t old_n = (uint32_t)b->tag;
         if (old_n > 0u) memcpy(p, b->u.inl, old_n);
         p[old_n] = 0u; rain_alloc_inc();
         memset(b, 0, sizeof(*b)); b->u.heap.ptr = p;
-        b->u.heap.len = old_n; b->u.heap.cap = nc;
+        b->u.heap.len = old_n; b->u.heap.cap = (uint32_t)nc;
         b->tag = RAIN_BYTES_HEAP_TAG; return true;
     }
     if (need <= b->u.heap.cap) return true;
     if (rain_sim_fault(RAIN_SIM_OOM, "oom", "bytes_grow")) return false;
-    uint32_t nc = b->u.heap.cap < 32u ? 32u : b->u.heap.cap;
-    while (nc < need && nc < 16777216u) nc *= 2u;
-    if (nc > 16777216u) nc = 16777216u;
+    uint64_t nc = b->u.heap.cap < 32u ? 32ull : (uint64_t)b->u.heap.cap;
+    while (nc < (uint64_t)need && nc < (uint64_t)RAIN_BYTES_MAX) nc *= 2ull;
+    if (nc > (uint64_t)RAIN_BYTES_MAX) nc = (uint64_t)RAIN_BYTES_MAX;
     uint8_t *np = (uint8_t *)realloc(b->u.heap.ptr, (size_t)nc + 1u);
     if (!np) return false;
-    b->u.heap.ptr = np; b->u.heap.cap = nc; return true;
+    b->u.heap.ptr = np; b->u.heap.cap = (uint32_t)nc; return true;
 }
 static inline bool rain_bytes_from_raw(const uint8_t *s, uint32_t n, Rain_Bytes *out) {
     memset(out, 0, sizeof(*out));
@@ -775,7 +779,7 @@ static inline int rain_bytes_print(const Rain_Bytes *b) {
 }
 static inline RainRes_Unit_Int rain_bytes_push_byte(Rain_Bytes *b, int64_t v) {
     uint32_t n = rain_bytes_raw_len(b);
-    if (v < 0 || v > 255 || !rain_bytes_reserve(b, n + 1u))
+    if (v < 0 || v > 255 || n >= RAIN_BYTES_MAX || !rain_bytes_reserve(b, n + 1u))
         return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
     uint8_t *p = rain_bytes_mut_ptr(b); p[n] = (uint8_t)v; p[n + 1u] = 0u;
     if (b->tag == RAIN_BYTES_HEAP_TAG) b->u.heap.len = n + 1u;
@@ -872,7 +876,7 @@ static inline bool rain_bytes_eq(const Rain_Bytes *a, const Rain_Bytes *b) {
 }
 static inline RainRes_Unit_Int rain_bytes_append(Rain_Bytes *d, const Rain_Bytes *s) {
     uint32_t dl = rain_bytes_raw_len(d); uint32_t sl = rain_bytes_raw_len(s);
-    if ((uint64_t)dl + (uint64_t)sl > 16777216ull || !rain_bytes_reserve(d, dl + sl))
+    if ((uint64_t)dl + (uint64_t)sl > (uint64_t)RAIN_BYTES_MAX || !rain_bytes_reserve(d, dl + sl))
         return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
     uint8_t *dp = rain_bytes_mut_ptr(d);
     if (sl > 0u) memcpy(dp + dl, rain_bytes_ptr(s), sl);
@@ -885,7 +889,8 @@ static inline RainRes_Unit_Int rain_bytes_append_int(Rain_Bytes *d, int64_t n) {
     uint8_t digits[RAIN_DECIMAL_MAX];
     Rain_Slice text = rain_decimal(digits, n);
     uint32_t length = rain_bytes_raw_len(d);
-    if (!rain_bytes_reserve(d, length + text.len))
+    if ((uint64_t)length + (uint64_t)text.len > (uint64_t)RAIN_BYTES_MAX ||
+        !rain_bytes_reserve(d, length + text.len))
         return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
     uint8_t *dest = rain_bytes_mut_ptr(d);
     memcpy(dest + length, text.ptr, text.len);
@@ -1081,12 +1086,12 @@ static inline int64_t rain___trait_Ord_i32_cmp(const int32_t *a, const int32_t *
 }
 
 static inline uint32_t rain_map_round_cap(int64_t cap) {
-    if (cap < 0 || cap > 1048576) return 0u;
-    uint32_t want = cap <= 4 ? 8u : (uint32_t)cap;
-    uint32_t c = 8u;
-    while (c < want && c < 2097152u) c <<= 1u;
-    if ((uint64_t)want * 8ull > (uint64_t)c * 7ull && c < 2097152u) c <<= 1u;
-    return c;
+    if (cap < 0 || cap > (int64_t)RAIN_MAP_MAX_LEN) return 0u;
+    uint64_t want = cap <= 4 ? 8ull : (uint64_t)cap;
+    uint64_t c = 8ull;
+    while (c < want && c < (uint64_t)RAIN_MAP_MAX_CAP) c <<= 1u;
+    if (want * 8ull > c * 7ull && c < (uint64_t)RAIN_MAP_MAX_CAP) c <<= 1u;
+    return (uint32_t)c;
 }
 static inline uint16_t rain_rd_u16_le(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8u));
@@ -1164,9 +1169,10 @@ static inline void rain_wr_f64_be(uint8_t *p, double v) {
 }
 enum { RAIN_UDP_PAYLOAD_MAX = 65507u };
 static inline RainRes_List_Bytes_Int rain_list_new_Bytes(int64_t cap) {
-    if (cap <= 0 || cap > 1048576)
+    if (cap <= 0 || cap > (int64_t)RAIN_LIST_MAX)
         return (RainRes_List_Bytes_Int){ .is_ok = false, .err = 1 };
-    if (rain_sim_fault(RAIN_SIM_OOM, "oom", "list_new"))
+    if ((uint64_t)cap > SIZE_MAX / sizeof(Rain_Bytes) ||
+        rain_sim_fault(RAIN_SIM_OOM, "oom", "list_new"))
         return (RainRes_List_Bytes_Int){ .is_ok = false, .err = 2 };
     Rain_Bytes *p = (Rain_Bytes *)malloc((size_t)cap * sizeof(Rain_Bytes));
     if (!p) return (RainRes_List_Bytes_Int){ .is_ok = false, .err = 2 };
@@ -1206,8 +1212,9 @@ static inline int rain_list_clear_Bytes(Rain_List_Bytes *xs) {
 static inline RainRes_Int_Int rain_list_push_Bytes(Rain_List_Bytes *xs, Rain_Bytes v) {
     if (xs->len >= xs->cap) {
         uint64_t nc = xs->cap == 0u ? 8ull : (uint64_t)xs->cap * 2ull;
-        if (nc > 1048576ull) nc = 1048576ull;
-        if (xs->len >= nc || rain_sim_fault(RAIN_SIM_OOM, "oom", "list_grow")) {
+        if (nc > (uint64_t)RAIN_LIST_MAX) nc = (uint64_t)RAIN_LIST_MAX;
+        if ((uint64_t)xs->len >= nc || nc > SIZE_MAX / sizeof(Rain_Bytes) ||
+            rain_sim_fault(RAIN_SIM_OOM, "oom", "list_grow")) {
             rain_drop_Bytes(&v);
             return (RainRes_Int_Int){ .is_ok = false, .err = 2 };
         }

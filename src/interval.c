@@ -245,9 +245,9 @@ static int64_t container_max_len(const TypeRef *ty) {
     if (is_array_type(ty)) { return (int64_t)array_type_len(ty); }
     if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
         strcmp(ty->name, "Slice") == 0) {
-        return 16777216;
+        return RAIN_BYTES_MAX_LEN;
     }
-    if (strcmp(ty->name, "List") == 0) { return 1048576; }
+    if (strcmp(ty->name, "List") == 0) { return RAIN_LIST_MAX_LEN; }
     return 0;
 }
 
@@ -1542,7 +1542,7 @@ static Interval subslice_len_iv(const Program *prog, const IState *s, const Expr
         int64_t vdiff = 0;
         if (strcmp(sv, ev) == 0 || luf_diff(s, ev, sv, &vdiff)) {
             __int128 diff = (__int128)vdiff + (__int128)eoff - (__int128)soff;
-            if (diff >= 0 && diff <= 16777216) { return iv_const((int64_t)diff); }
+            if (diff >= 0 && diff <= RAIN_BYTES_MAX_LEN) { return iv_const((int64_t)diff); }
         }
     }
     int64_t sc = 0;
@@ -1550,9 +1550,9 @@ static Interval subslice_len_iv(const Program *prog, const IState *s, const Expr
     if (eval_static_const_int(prog, s, e->u.subslice.start, &sc) &&
         eval_static_const_int(prog, s, e->u.subslice.end, &ec) && ec >= sc) {
         __int128 diff = (__int128)ec - (__int128)sc;
-        if (diff <= 16777216) { return iv_const((int64_t)diff); }
+        if (diff <= RAIN_BYTES_MAX_LEN) { return iv_const((int64_t)diff); }
     }
-    return iv_make(0, 16777216);
+    return iv_make(0, RAIN_BYTES_MAX_LEN);
 }
 
 static void resolve_subslice_ord(IChecker *ic, const Expr *e, const IState *s,
@@ -3115,7 +3115,7 @@ static void seed_for_each_vars(IState *bs, const Stmt *st) {
     static const TypeRef ti = {.name = "Int"};
     const TypeRef *ity = st->u.for_each_st.iter_type;
     int64_t mlen = container_max_len(ity);
-    if (mlen <= 0) { mlen = 16777216; }
+    if (mlen <= 0) { mlen = RAIN_BYTES_MAX_LEN; }
     if (st->u.for_each_st.has_index) {
         istate_push(bs, st->u.for_each_st.index_name, &ti, iv_make(0, mlen - 1));
         istate_mark_prov(bs, st->u.for_each_st.index_name, st->line, PROV_LOOP_COND);

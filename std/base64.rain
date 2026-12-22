@@ -8,7 +8,7 @@ pub enum Base64Error {
     Oom
 }
 
-const MAX_BUFFER: Int = 16777216
+const MAX_BUFFER: Int = 2147483647
 
 fn oom_err(code: Int) -> Base64Error {
     return Base64Error.Oom

@@ -178,7 +178,7 @@ uint64_t rain_map_next_seed(void) {
 #endif
 }
 RainRes_ByteBuf_Int rain_buf_new(int64_t cap) {
-    if (cap <= 0 || cap > 16777216)
+    if (cap <= 0 || cap > (int64_t)RAIN_BYTES_MAX)
         return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 1 };
     if (rain_sim_fault(RAIN_SIM_OOM, "oom", "buf_new"))
         return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 2 };
@@ -221,7 +221,7 @@ RainRes_Unit_Int rain_buf_append_f32(Rain_ByteBuf *b, float x) {
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
 }
 static bool rain_check_float_syntax(Rain_Slice s) {
-    if (s.len == 0u || s.len > 16777216u) return false;
+    if (s.len == 0u || s.len > RAIN_BYTES_MAX) return false;
     uint32_t p = 0u;
     if (s.ptr[p] == '+' || s.ptr[p] == '-') p++;
     uint32_t d1 = 0u, d2 = 0u;

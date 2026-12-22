@@ -44,7 +44,13 @@ _Static_assert(RAIN_ARG_COUNT_MAX <= 64, "argument bound invariant");
 _Static_assert(RAIN_REGION_PARAM_MAX <= 16, "region param bound invariant");
 _Static_assert(RAIN_TABLE_HARD_MAX >= 1024, "minimum table hard bound");
 _Static_assert(RAIN_TOKEN_HARD_MAX >= 131072, "minimum token hard bound");
-_Static_assert(RAIN_WIRE_SIZE_MAX <= 16777216, "wire struct fits in ByteBuf");
+#define RAIN_BYTES_MAX_LEN 2147483647LL
+#define RAIN_LIST_MAX_LEN 2147483647LL
+#define RAIN_MAP_MAX_SLOTS 1073741824LL
+#define RAIN_MAP_MAX_ITEMS 939524096LL
+
+_Static_assert(RAIN_WIRE_SIZE_MAX <= RAIN_BYTES_MAX_LEN, "wire struct fits in ByteBuf");
+_Static_assert(RAIN_MAP_MAX_ITEMS == (RAIN_MAP_MAX_SLOTS / 8LL) * 7LL, "map 7/8 load");
 _Static_assert(RAIN_ARRAY_BYTES_MAX <= RAIN_WIRE_SIZE_MAX, "array fits stack/wire cap");
 
 typedef __int128 rain_i128;

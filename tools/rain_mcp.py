@@ -70,7 +70,7 @@ TOOL_SPECS: List[Dict[str, Any]] = [
                 "faults": {"type": "string"},
                 "rate": {"type": "integer", "minimum": 0, "maximum": 100},
                 "max_events": {"type": "integer", "minimum": 64, "maximum": 262144},
-                "max_file_bytes": {"type": "integer", "minimum": 1024, "maximum": 16777216},
+                "max_file_bytes": {"type": "integer", "minimum": 1024, "maximum": 268435456},
                 "mode": {"type": "string", "enum": sorted(VALID_MODES)},
                 "jobs": {"type": "integer", "minimum": 1, "maximum": 16},
                 "shrink": {"type": "boolean"},
@@ -228,7 +228,7 @@ def call_sim(args: Dict[str, Any]) -> Dict[str, Any]:
     max_events, err = validate_int(args, "max_events", 64, 262144)
     if err:
         return err_result(err)
-    max_file_bytes, err = validate_int(args, "max_file_bytes", 1024, 16777216)
+    max_file_bytes, err = validate_int(args, "max_file_bytes", 1024, 268435456)
     if err:
         return err_result(err)
     jobs, err = validate_int(args, "jobs", 1, 16)

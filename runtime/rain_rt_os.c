@@ -1154,7 +1154,7 @@ int64_t rain_entropy_u64(void) {
 #endif
 }
 RainRes_Int_Int rain_entropy_fill(Rain_ByteBuf *buf, int64_t len) {
-    if (len < 0 || len > 16777216) return (RainRes_Int_Int){ .err = 1 };
+    if (len < 0 || len > (int64_t)RAIN_BYTES_MAX) return (RainRes_Int_Int){ .err = 1 };
     if (g_rain_caps.entropy_h != RAIN_CAP_OS && g_rain_caps.entropy_h != RAIN_CAP_MOCK)
         return (RainRes_Int_Int){ .err = 9 };
     if (!rain_buf_grow(buf, (uint32_t)len)) return (RainRes_Int_Int){ .err = 2 };
@@ -1445,7 +1445,7 @@ RainRes_Int_Int rain_proc_run(
     return (RainRes_Int_Int){ .is_ok = true, .ok = code };
 #endif
 }
-enum { RAIN_MOCK_LINE_CAP = 64u, RAIN_MOCK_LINE_MAX_BYTES = 16777216u };
+enum { RAIN_MOCK_LINE_CAP = 64u, RAIN_MOCK_LINE_MAX_BYTES = RAIN_BYTES_MAX };
 typedef struct { uint8_t *data; uint32_t len, pos; } Rain_MockLine;
 typedef struct {
     Rain_MockLine lines[RAIN_MOCK_LINE_CAP]; uint32_t head, tail;
@@ -1512,7 +1512,7 @@ int rain_stdio_mock_push_input(const Rain_Bytes *line) {
     return 0;
 }
 RainRes_Int_Int rain_stdio_read_line(Rain_ByteBuf *buf, int64_t max_b) {
-    if (max_b <= 0 || max_b > 16777216) return (RainRes_Int_Int){ .err = 1 };
+    if (max_b <= 0 || max_b > (int64_t)RAIN_BYTES_MAX) return (RainRes_Int_Int){ .err = 1 };
     if (g_rain_caps.stdio_h == RAIN_CAP_MOCK) {
         Rain_MockInput *input = rain_stdio_mock_input();
         if (input->head == input->tail)

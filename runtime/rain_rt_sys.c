@@ -87,11 +87,12 @@ RainRes_Int_Int rain_file_append_buf(const Rain_Bytes *path, const Rain_ByteBuf 
             (void)pthread_mutex_unlock(&g_rain_mock_mu);
             return rain_mock_file_write_raw(path, b->data, b->len);
         }
-        uint32_t n = rain_bytes_raw_len(&e->value) + b->len;
-        if (!rain_bytes_reserve(&e->value, n)) {
+        uint64_t n64 = (uint64_t)rain_bytes_raw_len(&e->value) + (uint64_t)b->len;
+        if (n64 > (uint64_t)RAIN_BYTES_MAX || !rain_bytes_reserve(&e->value, (uint32_t)n64)) {
             (void)pthread_mutex_unlock(&g_rain_mock_mu);
             return (RainRes_Int_Int){ .err = 2 };
         }
+        uint32_t n = (uint32_t)n64;
         uint8_t *dst = rain_bytes_mut_ptr(&e->value);
         if (b->len) memcpy(dst + n - b->len, b->data, b->len);
         dst[n] = 0u; e->tick = g_rain_mock_clock_ms;
@@ -515,7 +516,7 @@ RainRes_Int_Int rain_tcp_recv_buf(const Rain_TcpStream *s, Rain_ByteBuf *buf, in
 #ifdef RAIN_SIM_MODE
     return rain_sim_tcp_recv_buf(s, buf, max_b);
 #endif
-    if (max_b <= 0 || max_b > 16777216)
+    if (max_b <= 0 || max_b > (int64_t)RAIN_BYTES_MAX)
         return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
     uint32_t want = (uint32_t)max_b;
     if (!rain_buf_grow(buf, want))
@@ -611,7 +612,7 @@ static bool rain_mock_stream_meta_fd(int fd, int op, int64_t off,
     Rain_MockOpen *of = rain_mock_stream_locked(fd);
     if (!of) { (void)pthread_mutex_unlock(&g_rain_mock_mu); return false; }
     if (op == 0) {
-        if (off < 0 || off > 16777216) *out = (RainRes_Int_Int){ .err = 1 };
+        if (off < 0 || off > (int64_t)RAIN_BYTES_MAX) *out = (RainRes_Int_Int){ .err = 1 };
         else { of->off = (uint32_t)off; *out = (RainRes_Int_Int){ .is_ok = true,
             .ok = off }; }
     } else if (op == 1) {
@@ -626,7 +627,7 @@ static bool rain_mock_stream_read_fd(int fd, int mode, Rain_ByteBuf *b,
     (void)pthread_mutex_lock(&g_rain_mock_mu);
     Rain_MockOpen *of = rain_mock_stream_locked(fd);
     if (!of) { (void)pthread_mutex_unlock(&g_rain_mock_mu); return false; }
-    if ((mode != 0 && mode != 3) || max_b <= 0 || max_b > 16777216) {
+    if ((mode != 0 && mode != 3) || max_b <= 0 || max_b > (int64_t)RAIN_BYTES_MAX) {
         (void)pthread_mutex_unlock(&g_rain_mock_mu);
         *out = (RainRes_Int_Int){ .err = 1 }; return true;
     }
@@ -657,7 +658,7 @@ static bool rain_mock_stream_write_fd(int fd, int mode, const Rain_ByteBuf *b,
     }
     Rain_Bytes *v = &of->e->value; uint32_t n = rain_bytes_raw_len(v);
     uint32_t off = mode == 2 ? n : of->off;
-    if (b->len > 16777216u - off || !rain_bytes_reserve(v, off + b->len > n ?
+    if (b->len > RAIN_BYTES_MAX - off || !rain_bytes_reserve(v, off + b->len > n ?
         off + b->len : n)) {
         (void)pthread_mutex_unlock(&g_rain_mock_mu);
         *out = (RainRes_Int_Int){ .err = 2 }; return true;
@@ -704,7 +705,7 @@ RainRes_Int_Int rain_file_read_chunk(const Rain_File *f, Rain_ByteBuf *buf, int6
 #ifdef RAIN_SIM_MODE
     return rain_sim_file_read_chunk(f, buf, max_b);
 #endif
-    if (f->fd < 0 || max_b <= 0 || max_b > 16777216)
+    if (f->fd < 0 || max_b <= 0 || max_b > (int64_t)RAIN_BYTES_MAX)
         return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
     if (f->mode != 0 && f->mode != 3) return (RainRes_Int_Int){ .err = 1 };
     if ((uint64_t)buf->len + (uint64_t)max_b > buf->cap) {
