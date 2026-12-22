@@ -219,6 +219,7 @@ struct FnTypeSig {
     uint32_t param_count;
     TypeRef *ret_type;
     uint32_t effects;
+    bool uses_cown_sync;
 };
 
 struct TypeRef {
@@ -333,6 +334,8 @@ typedef enum {
     EX_ERR,
     EX_WHEN,
     EX_ISOLATE,
+    EX_IF,
+    EX_MATCH,
     EX_CLOSURE,
     EX_FN_REF
 } ExprKind;
@@ -357,6 +360,9 @@ typedef struct {
     uint32_t emit_id;
     TypeRef *resolved_ret;
     uint32_t used_effects;
+    uint32_t actual_effects;
+    bool actual_cown_sync;
+    bool actual_uses_scope;
     bool is_expr_body;
 } ClosureData;
 
@@ -432,6 +438,7 @@ struct Expr {
             CallArg *args;
             uint32_t arg_count;
             bool is_closure_call;
+            bool closure_is_unsync;
             bool is_builtin;
             bool is_try_else;
             TypeRef *closure_type;
@@ -473,11 +480,13 @@ struct Expr {
             Stmt **body;
             uint32_t body_count;
         } isolate_ex;
+        Stmt *branch_stmt;
         ClosureData *closure;
         struct {
             char mod_name[RAIN_IDENT_LEN_MAX];
             char fn_name[RAIN_IDENT_LEN_MAX];
             uint32_t emit_id;
+            bool sync_required;
         } fn_ref;
     } u;
 };
@@ -720,6 +729,7 @@ typedef struct {
     bool uses_cown_sync;
     bool uses_scope;
     uint64_t param_sync_mask;
+    uint64_t param_escape_mask;
     const char *debug_path;
     const char *src_start;
     const char *signature_end;
@@ -966,6 +976,7 @@ bool type_assignable(const TypeRef *got, const TypeRef *want);
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_fn(const TypeRef *ty);
+bool fn_sig_is_unsync(const FnTypeSig *sig);
 bool type_has_fn(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_has_owned_container(const Program *prog, const TypeRef *ty, uint32_t depth);
@@ -1017,5 +1028,6 @@ void emit_all_array_trait_ops(FILE *out, const Program *prog, const MapSetTable 
 void emit_wire_decode_field_val(FILE *out, const Program *prog, const TypeRef *ft,
                                 bool is_be, const char *src_expr, const char *lhs_expr);
 void emit_all_map_set_ops(FILE *out, const Program *prog, const MapSetTable *mst);
+void emit_all_json_derive_ops(RainArena *arena, FILE *out, const Program *prog);
 
 #endif

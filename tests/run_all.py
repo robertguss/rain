@@ -4964,7 +4964,7 @@ def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full"
             "fn main() -> Int { return 0 }\n"
         )
         mr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_match_expr)], env=env)
-        if mr.returncode == 0 or "statement, not an expression" not in mr.stdout:
+        if mr.returncode == 0 or "must yield a value" not in mr.stdout:
             raise AssertionError(f"v05d match-in-expr hint regression failed: {mr.stdout}")
         bad_when_expr = td / "bad_when_expr.rain"
         bad_when_expr.write_text(
@@ -5004,7 +5004,8 @@ def check_v06a_closures(cache_dir: pathlib.Path) -> None:
             "R105",
             "module BadRetClos\n"
             "fn make() -> fn(Int) -> Int {\n"
-            "    return |x: Int| -> Int { return x }\n"
+            "    let k = 1\n"
+            "    return |x: Int| -> Int { return x +% k }\n"
             "}\n"
             "fn main() -> Int { return 0 }\n",
         ),
@@ -5013,13 +5014,21 @@ def check_v06a_closures(cache_dir: pathlib.Path) -> None:
             "R105",
             "module BadStructClos\n"
             "struct Box { cb: fn(Int) -> Int }\n"
-            "fn main() -> Int { return 0 }\n",
+            "fn main() -> Int {\n"
+            "    let k = 1\n"
+            "    let b = Box { cb: |x: Int| -> Int { return x +% k } }\n"
+            "    _ = b\n"
+            "    return 0\n"
+            "}\n",
         ),
         (
             "r105_list_elem",
             "R105",
             "module BadListClos\n"
-            "fn f(xs: read List(fn(Int) -> Int)) -> Int { return list_len(read xs) }\n"
+            "fn f(xs: inout List(fn(Int) -> Int)) -> Result(Unit, Int) {\n"
+            "    let k = 1\n"
+            "    return list_push(inout xs, |x: Int| -> Int { return x +% k })\n"
+            "}\n"
             "fn main() -> Int { return 0 }\n",
         ),
         (
@@ -5027,7 +5036,8 @@ def check_v06a_closures(cache_dir: pathlib.Path) -> None:
             "R105",
             "module BadVarClos\n"
             "fn main() -> Int {\n"
-            "    var f = |x: Int| -> Int { return x }\n"
+            "    let k = 1\n"
+            "    var f = |x: Int| -> Int { return x +% k }\n"
             "    return f(1)\n"
             "}\n",
         ),
@@ -5036,7 +5046,8 @@ def check_v06a_closures(cache_dir: pathlib.Path) -> None:
             "R105",
             "module BadSpawnClos\n"
             "fn main() -> Int {\n"
-            "    let f = |x: Int| -> Int { return x }\n"
+            "    let k = 1\n"
+            "    let f = |x: Int| -> Int { return x +% k }\n"
             "    scope {\n"
             "        spawn [f] {\n"
             "            _ = f(1)\n"
@@ -5957,7 +5968,7 @@ def check_phase2_typed_errors_and_map_err(cache_dir: pathlib.Path) -> None:
         if run_pos.returncode != 0 or run_pos.stdout.strip() != "153":
             raise AssertionError(f"map_err positive run failed: {run_pos.stdout} {run_pos.stderr}")
         neg_cases = [
-            ("r105", "R105", "module N1\nfn main() -> Int { let f: fn(Int) -> Int = |x| { return x }\n let r: Result(Int, Int) = err(1)\n _ = map_err(r, |e| { return f })\n return 0 }\n"),
+            ("r105", "R105", "module N1\nfn main() -> Int { let k = 1\n let f = |x: Int| -> Int { return x +% k }\n let r: Result(Int, Int) = err(1)\n _ = map_err(r, |e| { return f })\n return 0 }\n"),
             ("r107", "R107", "module N2\nfn main() -> Int { let r = buf_new(8)\n let f = |e: Int| -> Int { if is_ok(read r) { return e }\n return 0 }\n let r2 = map_err(r, f)\n match r2 { ok(b) => { buf_free(b) } err(_) => {} }\n return 0 }\n"),
             ("r203", "R203", "module N3\nfn main() -> Int { let s = \"hi\"\n let r: Result(Int, Int) = err(1)\n _ = map_err(r, |e| { return s })\n return 0 }\n"),
             ("r501", "R501", "module N4\nfn bad() -> Result(Int, Int) { let r: Result(Int, Int) = err(1)\n return map_err(r, |e| { _ = clock_now_ms()\n return e }) }\nfn main() -> Int { return 0 }\n"),
@@ -6289,6 +6300,7 @@ def main() -> int:
             "pr22_phase1a_owned_containers.py",
             "pr23_phase1b_arrays_widths.py",
             "pr24_phase1c_container_ceilings.py",
+            "pr25_phase1d_expr_fnptr_derive.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",

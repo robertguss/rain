@@ -7,6 +7,7 @@ typedef struct {
     bool drop0;
     bool drop1;
     bool can_clone;
+    bool try_clone;
     char m0[128];
     char m1[128];
 } ResultDropInfo;
@@ -413,7 +414,8 @@ static void emit_result_typedef_depth(TypeCollector *tc, const TypeRef *ty, uint
             snprintf(ri->ctype, sizeof(ri->ctype), "%s", rname);
             ri->drop0 = d0;
             ri->drop1 = d1;
-            ri->can_clone = !type_has_owned_container(tc->prog, ty, 0u);
+            ri->try_clone = !type_is_linear(tc->prog, ty, 0u);
+            ri->can_clone = ri->try_clone && !type_has_owned_container(tc->prog, ty, 0u);
             if (d0) { c_mangle_name(ty->arg0, ri->m0); }
             if (d1) { c_mangle_name(ty->arg1, ri->m1); }
         }
@@ -721,6 +723,9 @@ static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
         }
     } else if (e->kind == EX_ISOLATE) {
         scan_block_types(tc, e->u.isolate_ex.body, e->u.isolate_ex.body_count, emit_res);
+    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        Stmt *bs = e->u.branch_stmt;
+        scan_block_types(tc, &bs, 1u, emit_res);
     } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
         const ClosureData *cd = e->u.closure;
         for (uint32_t i = 0u; i < cd->param_count; i++) {
@@ -796,8 +801,8 @@ static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t cou
 static void seed_builtin_results(TypeCollector *tc) {
     assert(tc != NULL);
     static const char *const k_builtin_res[] = {
-        "RainRes_Int_Int", "RainRes_Float64_Int", "RainRes_f32_Int", "RainRes_Unit_Int",
-        "RainRes_Slice_Int", "RainRes_Bytes_Int", "RainRes_Bool_Int",
+        "RainRes_Int_Int", "RainRes_u64_Int", "RainRes_Float64_Int", "RainRes_f32_Int",
+        "RainRes_Unit_Int", "RainRes_Slice_Int", "RainRes_Bytes_Int", "RainRes_Bool_Int",
         "RainRes_ByteBuf_Int", "RainRes_TcpListener_Int", "RainRes_TcpStream_Int",
         "RainRes_File_Int", "RainRes_UdpSocket_Int", "RainRes_UdpPacket_Int",
         "RainRes_Dir_Int", "RainRes_UnixListener_Int", "RainRes_UnixStream_Int",
@@ -824,7 +829,7 @@ static void seed_builtin_results(TypeCollector *tc) {
 }
 
 static void emit_clone_struct(FILE *o, const Program *prog, const StructDef *sd,
-                              const char *mn, const char *ct) {
+                              const char *mn, const char *ct, bool emit_infallible) {
     fprintf(o, "static inline bool rain_clone_try_%s(const %s *s, %s *o) {\n", mn, ct, ct);
     fprintf(o, "    *o = *s;\n");
     for (uint32_t f = 0u; f < sd->field_count; f++) {
@@ -844,6 +849,7 @@ static void emit_clone_struct(FILE *o, const Program *prog, const StructDef *sd,
                 fm, fn, fn, mn);
     }
     fprintf(o, "    return true;\n}\n");
+    if (!emit_infallible) { return; }
     fprintf(o, "static inline %s rain_clone_%s(const %s *s) {\n", ct, mn, ct);
     fprintf(o, "    %s o = *s;\n", ct);
     for (uint32_t f = 0u; f < sd->field_count; f++) {
@@ -865,24 +871,25 @@ static void emit_drop_clone_struct(FILE *o, const Program *prog, const StructDef
     c_mangle_name(&st, mn);
     c_type_name(&st, ct);
     fprintf(o, "static inline void rain_drop_%s(%s *p) {\n", mn, ct);
-    for (uint32_t f = 0u; f < sd->field_count; f++) {
-        if (!type_needs_drop(prog, sd->fields[f].type_ref, 0u)) { continue; }
+    for (uint32_t f = sd->field_count; f > 0u; f--) {
+        const FieldDef *fd = &sd->fields[f - 1u];
+        if (!type_needs_drop(prog, fd->type_ref, 0u)) { continue; }
         char fm[128];
         char fn[96];
-        c_mangle_name(sd->fields[f].type_ref, fm);
-        c_safe_ident(sd->fields[f].name, fn);
+        c_mangle_name(fd->type_ref, fm);
+        c_safe_ident(fd->name, fn);
         fprintf(o, "    rain_drop_%s(&p->%s);\n", fm, fn);
     }
     fprintf(o, "    memset(p, 0, sizeof(*p));\n}\n");
-    if (!type_has_owned_container(prog, &st, 0u)) {
-        emit_clone_struct(o, prog, sd, mn, ct);
+    if (!type_is_linear(prog, &st, 0u)) {
+        emit_clone_struct(o, prog, sd, mn, ct, !type_has_owned_container(prog, &st, 0u));
     }
     fprintf(o, "static inline void rain_cu_drop_%s(void *p) { rain_drop_%s((%s *)p); }\n",
             mn, mn, ct);
 }
 
 static void emit_clone_enum(FILE *o, const Program *prog, const EnumDef *ed,
-                            const char *mn, const char *ct) {
+                            const char *mn, const char *ct, bool emit_infallible) {
     fprintf(o, "static inline bool rain_clone_try_%s(const %s *s, %s *o) {\n", mn, ct, ct);
     fprintf(o, "    *o = *s;\n    switch (s->tag) {\n");
     for (uint32_t v = 0u; v < ed->variant_count; v++) {
@@ -907,6 +914,7 @@ static void emit_clone_enum(FILE *o, const Program *prog, const EnumDef *ed,
         fprintf(o, "            break;\n        }\n");
     }
     fprintf(o, "        default: break;\n    }\n    return true;\n}\n");
+    if (!emit_infallible) { return; }
     fprintf(o, "static inline %s rain_clone_%s(const %s *s) {\n", ct, mn, ct);
     fprintf(o, "    %s o = *s;\n    switch (s->tag) {\n", ct);
     for (uint32_t v = 0u; v < ed->variant_count; v++) {
@@ -940,17 +948,18 @@ static void emit_drop_clone_enum(FILE *o, const Program *prog, const EnumDef *ed
         c_enum_tag_ident(ed->name, ed->variants[v].name, vt);
         c_safe_ident(ed->variants[v].name, vn);
         fprintf(o, "        case %s:", vt);
-        for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
-            if (!type_needs_drop(prog, ed->variants[v].fields[f], 0u)) { continue; }
+        for (uint32_t f = ed->variants[v].field_count; f > 0u; f--) {
+            uint32_t fi = f - 1u;
+            if (!type_needs_drop(prog, ed->variants[v].fields[fi], 0u)) { continue; }
             char fm[128];
-            c_mangle_name(ed->variants[v].fields[f], fm);
-            fprintf(o, " rain_drop_%s(&p->u.%s._%u);", fm, vn, f);
+            c_mangle_name(ed->variants[v].fields[fi], fm);
+            fprintf(o, " rain_drop_%s(&p->u.%s._%u);", fm, vn, fi);
         }
         fprintf(o, " break;\n");
     }
     fprintf(o, "        default: break;\n    }\n    memset(p, 0, sizeof(*p));\n}\n");
-    if (!type_has_owned_container(prog, &et, 0u)) {
-        emit_clone_enum(o, prog, ed, mn, ct);
+    if (!type_is_linear(prog, &et, 0u)) {
+        emit_clone_enum(o, prog, ed, mn, ct, !type_has_owned_container(prog, &et, 0u));
     }
     fprintf(o, "static inline void rain_cu_drop_%s(void *p) { rain_drop_%s((%s *)p); }\n",
             mn, mn, ct);
@@ -961,7 +970,7 @@ static void emit_drop_clone_result(FILE *o, const ResultDropInfo *ri) {
     if (ri->drop0) { fprintf(o, "    if (p->is_ok) rain_drop_%s(&p->ok);\n", ri->m0); }
     if (ri->drop1) { fprintf(o, "    if (!p->is_ok) rain_drop_%s(&p->err);\n", ri->m1); }
     fprintf(o, "    memset(p, 0, sizeof(*p));\n}\n");
-    if (ri->can_clone) {
+    if (ri->try_clone) {
         fprintf(o, "static inline bool rain_clone_try_%s(const %s *s, %s *o) {\n",
                 ri->mangle, ri->ctype, ri->ctype);
         fprintf(o, "    *o = *s;\n");
@@ -972,6 +981,8 @@ static void emit_drop_clone_result(FILE *o, const ResultDropInfo *ri) {
             fprintf(o, "    if (!s->is_ok) return rain_clone_try_%s(&s->err, &o->err);\n", ri->m1);
         }
         fprintf(o, "    return true;\n}\n");
+    }
+    if (ri->can_clone) {
         fprintf(o, "static inline %s rain_clone_%s(const %s *s) {\n",
                 ri->ctype, ri->mangle, ri->ctype);
         fprintf(o, "    %s o = *s;\n", ri->ctype);
@@ -991,16 +1002,29 @@ static void emit_container_drop_fwds(FILE *o, const TypeCollector *tc) {
         if (strcmp(tn, "Bytes") == 0) { continue; }
         fprintf(o, "static inline void rain_drop_List_%s(Rain_List_%s *p);\n", tn, tn);
         fprintf(o, "static inline void rain_cu_drop_List_%s(void *p);\n", tn);
+        if (!type_is_linear(tc->prog, tc->list_types[i], 0u)) {
+            fprintf(o, "static inline bool rain_clone_try_List_%s("
+                       "const Rain_List_%s *s, Rain_List_%s *o);\n", tn, tn, tn);
+        }
     }
     for (uint32_t i = 0u; i < tc->mst->map_count; i++) {
         const char *mn = tc->mst->map_mangles[i];
         fprintf(o, "static inline void rain_drop_Map_%s(Rain_Map_%s *p);\n", mn, mn);
         fprintf(o, "static inline void rain_cu_drop_Map_%s(void *p);\n", mn);
+        if (!type_is_linear(tc->prog, tc->mst->map_keys[i], 0u) &&
+            !type_is_linear(tc->prog, tc->mst->map_vals[i], 0u)) {
+            fprintf(o, "static inline bool rain_clone_try_Map_%s("
+                       "const Rain_Map_%s *s, Rain_Map_%s *o);\n", mn, mn, mn);
+        }
     }
     for (uint32_t i = 0u; i < tc->mst->set_count; i++) {
         const char *kn = tc->mst->set_mangles[i];
         fprintf(o, "static inline void rain_drop_Set_%s(Rain_Set_%s *p);\n", kn, kn);
         fprintf(o, "static inline void rain_cu_drop_Set_%s(void *p);\n", kn);
+        if (!type_is_linear(tc->prog, tc->mst->set_keys[i], 0u)) {
+            fprintf(o, "static inline bool rain_clone_try_Set_%s("
+                       "const Rain_Set_%s *s, Rain_Set_%s *o);\n", kn, kn, kn);
+        }
     }
     for (uint32_t i = 0u; i < tc->mst->arr_count; i++) {
         const TypeRef *aty = tc->mst->arr_types[i];
@@ -1008,6 +1032,10 @@ static void emit_container_drop_fwds(FILE *o, const TypeCollector *tc) {
         const char *am = tc->mst->arr_mangles[i];
         fprintf(o, "static inline void rain_drop_%s(Rain_%s *p);\n", am, am);
         fprintf(o, "static inline void rain_cu_drop_%s(void *p);\n", am);
+        if (!type_is_linear(tc->prog, aty->arg0, 0u)) {
+            fprintf(o, "static inline bool rain_clone_try_%s(const Rain_%s *s, Rain_%s *o);\n",
+                    am, am, am);
+        }
     }
 }
 
@@ -1024,6 +1052,18 @@ static void emit_array_drop_bodies(FILE *o, const Program *prog, const TypeColle
                    "    memset(p, 0, sizeof(*p));\n}\n", am, am, alen, em);
         fprintf(o, "static inline void rain_cu_drop_%s(void *p) {\n"
                    "    rain_drop_%s((Rain_%s *)p);\n}\n", am, am, am);
+        if (!type_is_linear(prog, aty->arg0, 0u)) {
+            fprintf(o, "static inline bool rain_clone_try_%s(const Rain_%s *s, Rain_%s *o) {\n"
+                       "    memset(o, 0, sizeof(*o));\n"
+                       "    for (uint32_t i = 0u; i < %uu; i++) {\n"
+                       "        if (!rain_clone_try_%s(&s->data[i], &o->data[i])) {\n"
+                       "            for (uint32_t j = i; j > 0u; j--) "
+                       "rain_drop_%s(&o->data[j - 1u]);\n"
+                       "            memset(o, 0, sizeof(*o));\n"
+                       "            return false;\n        }\n    }\n"
+                       "    return true;\n}\n",
+                    am, am, am, alen, em, em);
+        }
     }
 }
 
@@ -1039,9 +1079,11 @@ static void emit_all_drop_and_clone_ops(FILE *o, const Program *prog, const Type
         c_mangle_name(&st, mn);
         c_type_name(&st, ct);
         fprintf(o, "static inline void rain_drop_%s(%s *p);\n", mn, ct);
-        if (!type_has_owned_container(prog, &st, 0u)) {
+        if (!type_is_linear(prog, &st, 0u)) {
             fprintf(o, "static inline bool rain_clone_try_%s(const %s *s, %s *o);\n", mn, ct, ct);
-            fprintf(o, "static inline %s rain_clone_%s(const %s *s);\n", ct, mn, ct);
+            if (!type_has_owned_container(prog, &st, 0u)) {
+                fprintf(o, "static inline %s rain_clone_%s(const %s *s);\n", ct, mn, ct);
+            }
         }
     }
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
@@ -1054,17 +1096,21 @@ static void emit_all_drop_and_clone_ops(FILE *o, const Program *prog, const Type
         c_mangle_name(&et, mn);
         c_type_name(&et, ct);
         fprintf(o, "static inline void rain_drop_%s(%s *p);\n", mn, ct);
-        if (!type_has_owned_container(prog, &et, 0u)) {
+        if (!type_is_linear(prog, &et, 0u)) {
             fprintf(o, "static inline bool rain_clone_try_%s(const %s *s, %s *o);\n", mn, ct, ct);
-            fprintf(o, "static inline %s rain_clone_%s(const %s *s);\n", ct, mn, ct);
+            if (!type_has_owned_container(prog, &et, 0u)) {
+                fprintf(o, "static inline %s rain_clone_%s(const %s *s);\n", ct, mn, ct);
+            }
         }
     }
     for (uint32_t i = 0u; i < tc->res_drop_count; i++) {
         const ResultDropInfo *ri = &tc->res_drops[i];
         fprintf(o, "static inline void rain_drop_%s(%s *p);\n", ri->mangle, ri->ctype);
-        if (ri->can_clone) {
+        if (ri->try_clone) {
             fprintf(o, "static inline bool rain_clone_try_%s(const %s *s, %s *o);\n",
                     ri->mangle, ri->ctype, ri->ctype);
+        }
+        if (ri->can_clone) {
             fprintf(o, "static inline %s rain_clone_%s(const %s *s);\n",
                     ri->ctype, ri->mangle, ri->ctype);
         }
@@ -1309,6 +1355,26 @@ static void emit_list_access_ops(FILE *o, const char *tn, const char *ct,
     fprintf(o, "    return (RainRes_%s_Int){ .is_ok = true, .ok = out };\n}\n", tn);
 }
 
+static void emit_list_clone_for(FILE *o, const char *tn, const char *ct, bool drop) {
+    fprintf(o, "static inline bool rain_clone_try_List_%s("
+               "const Rain_List_%s *s, Rain_List_%s *o) {\n"
+               "    uint32_t cap = s->len > 0u ? s->len : (s->cap > 0u ? s->cap : 4u);\n"
+               "    RainRes_List_%s_Int r = rain_list_new_%s((int64_t)cap);\n"
+               "    if (!r.is_ok) { memset(o, 0, sizeof(*o)); return false; }\n",
+            tn, tn, tn, tn, tn);
+    if (drop) {
+        fprintf(o, "    for (uint32_t i = 0u; i < s->len; i++) {\n"
+                   "        if (!rain_clone_try_%s(&s->items[i], &r.ok.items[i])) {\n"
+                   "            r.ok.len = i; rain_drop_List_%s(&r.ok);\n"
+                   "            memset(o, 0, sizeof(*o)); return false;\n        }\n    }\n",
+                tn, tn);
+    } else {
+        fprintf(o, "    if (s->len > 0u) memcpy(r.ok.items, s->items,"
+                   " (size_t)s->len * sizeof(%s));\n", ct);
+    }
+    fprintf(o, "    r.ok.len = s->len; *o = r.ok; return true;\n}\n");
+}
+
 static void emit_list_ops_for(FILE *o, const Program *prog, const char *tn,
                               const TypeRef *elem_ty) {
     assert(o != NULL);
@@ -1341,6 +1407,9 @@ static void emit_list_ops_for(FILE *o, const Program *prog, const char *tn,
                "    (void)rain_list_free_%s(*p); memset(p, 0, sizeof(*p));\n}\n", tn, tn, tn);
     fprintf(o, "static inline void rain_cu_drop_List_%s(void *p) {\n"
                "    rain_drop_List_%s((Rain_List_%s *)p);\n}\n", tn, tn, tn);
+    if (!type_is_linear(prog, elem_ty, 0u)) {
+        emit_list_clone_for(o, tn, ct, drop);
+    }
     fprintf(o, "static inline int64_t rain_list_len_%s(const Rain_List_%s *xs) {\n", tn, tn);
     fprintf(o, "    return (int64_t)xs->len;\n}\n");
     fprintf(o, "static inline int64_t rain_list_cap_%s(const Rain_List_%s *xs) {\n", tn, tn);
@@ -1492,8 +1561,42 @@ static void emit_enum_body(FILE *o, const EnumDef *ed) {
     fprintf(o, "        int _unit;\n    } u;\n};\n\n");
 }
 
+static void emit_fn_type_typedef(FILE *o, TypeCollector *tc, uint32_t idx, uint32_t depth);
+static void emit_val_type_ready(TypeCollector *tc, const TypeRef *ty, uint32_t depth);
+
+static void emit_struct_type_ready(TypeCollector *tc, const StructDef *sd,
+                                   uint32_t idx, uint32_t depth) {
+    if (tc->s_done[idx]) { return; }
+    tc->s_done[idx] = true;
+    for (uint32_t f = 0u; f < sd->field_count; f++) {
+        emit_val_type_ready(tc, sd->fields[f].type_ref, depth + 1u);
+    }
+    char sc[128];
+    c_sym_ident(sd->name, "Rain_", "RainG_", sc, sizeof(sc));
+    fprintf(tc->out, "struct %s {\n", sc);
+    if (sd->field_count == 0u) { fprintf(tc->out, "    uint8_t _empty;\n"); }
+    for (uint32_t f = 0u; f < sd->field_count; f++) {
+        char fct[128], fn[96];
+        c_type_name(sd->fields[f].type_ref, fct);
+        c_safe_ident(sd->fields[f].name, fn);
+        fprintf(tc->out, "    %s %s;\n", fct, fn);
+    }
+    fprintf(tc->out, "};\n\n");
+}
+
 static void emit_val_type_ready(TypeCollector *tc, const TypeRef *ty, uint32_t depth) {
     if (ty == NULL || tc->prog == NULL || depth >= RAIN_AST_DEPTH_MAX) { return; }
+    if (ty->fn_sig != NULL) {
+        char fm[128];
+        c_mangle_name(ty, fm);
+        for (uint32_t i = 0u; i < tc->fn_count; i++) {
+            if (strcmp(tc->fns[i], fm) == 0) {
+                emit_fn_type_typedef(tc->out, tc, i, depth + 1u);
+                return;
+            }
+        }
+        return;
+    }
     if (is_array_type(ty)) {
         char am[128];
         c_mangle_name(ty, am);
@@ -1518,25 +1621,7 @@ static void emit_val_type_ready(TypeCollector *tc, const TypeRef *ty, uint32_t d
     for (uint32_t i = 0u; i < tc->prog->struct_count; i++) {
         const StructDef *sd = &tc->prog->structs[i];
         if (strcmp(sd->name, ty->name) == 0) {
-            if (tc->s_done[i]) { return; }
-            tc->s_done[i] = true;
-            for (uint32_t f = 0u; f < sd->field_count; f++) {
-                emit_val_type_ready(tc, sd->fields[f].type_ref, depth + 1u);
-            }
-            char sc[128];
-            c_sym_ident(sd->name, "Rain_", "RainG_", sc, sizeof(sc));
-            fprintf(tc->out, "struct %s {\n", sc);
-            if (sd->field_count == 0u) {
-                fprintf(tc->out, "    uint8_t _empty;\n");
-            }
-            for (uint32_t f = 0u; f < sd->field_count; f++) {
-                char fct[128];
-                char fn[96];
-                c_type_name(sd->fields[f].type_ref, fct);
-                c_safe_ident(sd->fields[f].name, fn);
-                fprintf(tc->out, "    %s %s;\n", fct, fn);
-            }
-            fprintf(tc->out, "};\n\n");
+            emit_struct_type_ready(tc, sd, i, depth);
             return;
         }
     }
@@ -1599,12 +1684,12 @@ static void emit_fn_type_typedef(FILE *o, TypeCollector *tc, uint32_t idx, uint3
                 }
             }
         }
-        emit_result_typedef(tc, sig->param_types[p]);
+        emit_result_fwd(tc, sig->param_types[p]);
     }
-    emit_result_typedef(tc, sig->ret_type);
+    emit_result_fwd(tc, sig->ret_type);
     char rct[128];
     c_type_name(sig->ret_type, rct);
-    fprintf(o, "typedef struct { %s (*fn)(void *_ctx", rct);
+    fprintf(o, "struct Rain_%s { %s (*fn)(void *_ctx", tc->fns[idx], rct);
     for (uint32_t p = 0u; p < sig->param_count; p++) {
         char pct[128];
         c_type_name(sig->param_types[p], pct);
@@ -1612,10 +1697,13 @@ static void emit_fn_type_typedef(FILE *o, TypeCollector *tc, uint32_t idx, uint3
         else if (sig->param_modes[p] == MODE_INOUT) { fprintf(o, ", %s *", pct); }
         else { fprintf(o, ", %s", pct); }
     }
-    fprintf(o, "); void *ctx; } Rain_%s;\n", tc->fns[idx]);
+    fprintf(o, "); void *ctx; };\n");
 }
 
 static void emit_all_user_and_result_types(FILE *o, const Program *prog, TypeCollector *tc) {
+    for (uint32_t i = 0u; i < tc->fn_count; i++) {
+        emit_fn_type_typedef(o, tc, i, 0u);
+    }
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         if (prog->structs[i].type_param_count > 0u) { continue; }
         TypeRef st = {"", NULL, NULL, {NULL}, 0u, NULL};
@@ -1669,6 +1757,11 @@ static void emit_all_user_and_result_types(FILE *o, const Program *prog, TypeCol
     }
     for (uint32_t i = 0u; i < tc->fn_count; i++) {
         emit_fn_type_typedef(o, tc, i, 0u);
+        const FnTypeSig *sig = tc->fn_types[i]->fn_sig;
+        for (uint32_t p = 0u; p < sig->param_count; p++) {
+            emit_result_typedef(tc, sig->param_types[p]);
+        }
+        emit_result_typedef(tc, sig->ret_type);
     }
 }
 
@@ -1727,6 +1820,9 @@ static void emit_user_fwd_and_collect(FILE *o, const Program *prog, TypeCollecto
             const char *am = tc->mst->arr_mangles[i];
             fprintf(o, "typedef struct Rain_%s Rain_%s;\n", am, am);
         }
+    }
+    for (uint32_t i = 0u; i < tc->fn_count; i++) {
+        fprintf(o, "typedef struct Rain_%s Rain_%s;\n", tc->fns[i], tc->fns[i]);
     }
 }
 

@@ -89,6 +89,7 @@ typedef struct { int64_t size; bool is_dir; int64_t mtime_ms; } Rain_FileStat;
 
 typedef struct Rain_List_Bytes { Rain_Bytes *items; uint32_t len; uint32_t cap; } Rain_List_Bytes;
 typedef struct RainRes_Int_Int { bool is_ok; int64_t ok; int64_t err; } RainRes_Int_Int;
+typedef struct RainRes_u64_Int { bool is_ok; uint64_t ok; int64_t err; } RainRes_u64_Int;
 typedef struct RainRes_Float64_Int { bool is_ok; double ok; int64_t err; } RainRes_Float64_Int;
 typedef struct RainRes_f32_Int { bool is_ok; float ok; int64_t err; } RainRes_f32_Int;
 typedef struct RainRes_Unit_Int { bool is_ok; int ok; int64_t err; } RainRes_Unit_Int;
@@ -253,6 +254,21 @@ static inline void rain_drop_Res_ByteBuf_Int(RainRes_ByteBuf_Int *p) {
 static inline void rain_cu_drop_Res_ByteBuf_Int(void *p) {
     rain_drop_Res_ByteBuf_Int((RainRes_ByteBuf_Int *)p);
 }
+static inline bool rain_clone_try_ByteBuf(const Rain_ByteBuf *s, Rain_ByteBuf *o) {
+    uint32_t cap = s->len > 0u ? s->len : (s->cap > 0u ? s->cap : 16u);
+    RainRes_ByteBuf_Int r = rain_buf_new((int64_t)cap);
+    if (!r.is_ok) { memset(o, 0, sizeof(*o)); return false; }
+    if (s->len > 0u) memcpy(r.ok.data, s->data, s->len);
+    r.ok.len = s->len;
+    *o = r.ok;
+    return true;
+}
+static inline bool rain_clone_try_Res_ByteBuf_Int(const RainRes_ByteBuf_Int *s,
+                                                  RainRes_ByteBuf_Int *o) {
+    *o = *s;
+    if (s->is_ok) return rain_clone_try_ByteBuf(&s->ok, &o->ok);
+    return true;
+}
 static inline int64_t rain_buf_len(const Rain_ByteBuf *b) { return (int64_t)b->len; }
 static inline int64_t rain_buf_cap(const Rain_ByteBuf *b) { return (int64_t)b->cap; }
 static inline int rain_buf_clear(Rain_ByteBuf *b) { b->len = 0u; return 0; }
@@ -301,8 +317,11 @@ static inline RainRes_Slice_Int rain_raw_slice(const uint8_t *p, uint32_t bl,
 static inline RainRes_Slice_Int rain_buf_slice(const Rain_ByteBuf *b, int64_t s, int64_t n) {
     return rain_raw_slice(b->data, b->len, s, n);
 }
+RainRes_Unit_Int rain_buf_append_u64(Rain_ByteBuf *b, uint64_t x);
 RainRes_Unit_Int rain_buf_append_float(Rain_ByteBuf *b, double x);
 RainRes_Unit_Int rain_buf_append_f32(Rain_ByteBuf *b, float x);
+RainRes_Unit_Int rain_buf_append_json_float(Rain_ByteBuf *b, double x);
+RainRes_Unit_Int rain_buf_append_json_f32(Rain_ByteBuf *b, float x);
 RainRes_Float64_Int rain_slice_parse_float(Rain_Slice s);
 RainRes_f32_Int rain_slice_parse_f32(Rain_Slice s);
 extern int g_rain_argc;
@@ -933,6 +952,19 @@ static inline RainRes_Int_Int rain_slice_parse_int(Rain_Slice s) {
     }
     return (RainRes_Int_Int){ .is_ok = true, .ok = acc };
 }
+static inline RainRes_u64_Int rain_slice_parse_u64(Rain_Slice s) {
+    if (s.len == 0u) return (RainRes_u64_Int){ .is_ok = false, .err = 1 };
+    uint64_t acc = 0ull;
+    for (uint32_t i = 0u; i < s.len; i++) {
+        uint8_t c = s.ptr[i];
+        if (c < '0' || c > '9') return (RainRes_u64_Int){ .is_ok = false, .err = 1 };
+        uint64_t d = (uint64_t)(c - '0');
+        if (__builtin_mul_overflow(acc, 10ull, &acc) ||
+            __builtin_add_overflow(acc, d, &acc))
+            return (RainRes_u64_Int){ .is_ok = false, .err = 2 };
+    }
+    return (RainRes_u64_Int){ .is_ok = true, .ok = acc };
+}
 static inline uint64_t rain_mix_u64(uint64_t z) {
     z += 0x9e3779b97f4a7c15ull;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
@@ -1198,6 +1230,28 @@ static inline void rain_drop_Res_List_Bytes_Int(RainRes_List_Bytes_Int *p) {
 }
 static inline void rain_cu_drop_Res_List_Bytes_Int(void *p) {
     rain_drop_Res_List_Bytes_Int((RainRes_List_Bytes_Int *)p);
+}
+static inline bool rain_clone_try_List_Bytes(const Rain_List_Bytes *s, Rain_List_Bytes *o) {
+    uint32_t cap = s->len > 0u ? s->len : (s->cap > 0u ? s->cap : 4u);
+    RainRes_List_Bytes_Int r = rain_list_new_Bytes((int64_t)cap);
+    if (!r.is_ok) { memset(o, 0, sizeof(*o)); return false; }
+    for (uint32_t i = 0u; i < s->len; i++) {
+        if (!rain_clone_try_Bytes(&s->items[i], &r.ok.items[i])) {
+            r.ok.len = i;
+            rain_drop_List_Bytes(&r.ok);
+            memset(o, 0, sizeof(*o));
+            return false;
+        }
+    }
+    r.ok.len = s->len;
+    *o = r.ok;
+    return true;
+}
+static inline bool rain_clone_try_Res_List_Bytes_Int(const RainRes_List_Bytes_Int *s,
+                                                     RainRes_List_Bytes_Int *o) {
+    *o = *s;
+    if (s->is_ok) return rain_clone_try_List_Bytes(&s->ok, &o->ok);
+    return true;
 }
 static inline int64_t rain_list_len_Bytes(const Rain_List_Bytes *xs) {
     return (int64_t)xs->len;

@@ -46,6 +46,12 @@ typedef struct {
     uint32_t errdefer_arm_id;
 } LocalBinding;
 
+typedef enum {
+    EY_WHEN = 0,
+    EY_ISO,
+    EY_BRANCH
+} EmitYieldMode;
+
 typedef struct {
     RainArena *arena;
     const Program *prog;
@@ -69,7 +75,10 @@ typedef struct {
     char iso_yield_var[RAIN_IDENT_LEN_MAX];
     char iso_yield_ct[128];
     uint32_t iso_saved_managed;
-    bool yield_to_isolate;
+    uint32_t branch_id;
+    char branch_yield_var[RAIN_IDENT_LEN_MAX];
+    uint32_t branch_saved_managed;
+    EmitYieldMode yield_mode;
     uint32_t loop_managed_base[RAIN_AST_DEPTH_MAX];
     uint32_t loop_ids[RAIN_AST_DEPTH_MAX];
     uint32_t loop_depth;
@@ -1198,8 +1207,52 @@ static void emit_call_invoke(Emitter *em, const Expr *e, const FnDef *fn, const 
     }
 }
 
+static bool emit_call_clone_or_json(Emitter *em, const Expr *e, const char *ct,
+                                    const char *out_var) {
+    FILE *o = em->out;
+    const char *c = e->u.call.callee;
+    if (e->u.call.callee_mod[0] != '\0') { return false; }
+    if (strcmp(c, "__clone_free") == 0) {
+        char av[RAIN_LREF_BUF];
+        emit_var_or_addr(em, e->u.call.args[0].expr, av);
+        fprintf(o, "    %s %s = *(%s);\n", ct, out_var, av);
+        return true;
+    }
+    if (strcmp(c, "__clone_try") == 0) {
+        char av[RAIN_LREF_BUF], mn[128];
+        const TypeRef *aty = e->u.call.args[0].expr->resolved_type;
+        emit_var_or_addr(em, e->u.call.args[0].expr, av);
+        if (!type_needs_drop(em->prog, aty, 0u)) {
+            fprintf(o, "    %s %s = { .is_ok = true, .ok = *(%s) };\n", ct, out_var, av);
+        } else {
+            c_mangle_name(aty, mn);
+            fprintf(o, "    %s %s; memset(&%s, 0, sizeof(%s));\n"
+                       "    if (rain_clone_try_%s(%s, &%s.ok)) %s.is_ok = true;"
+                       " else %s.err = 2;\n",
+                    ct, out_var, out_var, out_var, mn, av, out_var, out_var, out_var);
+        }
+        return true;
+    }
+    if (strcmp(c, "__json_to") == 0) {
+        char av[RAIN_LREF_BUF], mn[128];
+        emit_var_or_addr(em, e->u.call.args[0].expr, av);
+        c_mangle_name(e->u.call.args[0].expr->resolved_type, mn);
+        fprintf(o, "    %s %s = rain_json_to_%s(%s);\n", ct, out_var, mn, av);
+        return true;
+    }
+    if (strcmp(c, "__json_from") == 0) {
+        char sv[RAIN_IDENT_LEN_MAX], mn[128];
+        emit_expr(em, e->u.call.args[1].expr, sv);
+        c_mangle_name(e->u.call.args[0].expr->type_arg_ref, mn);
+        fprintf(o, "    %s %s = rain_json_from_%s(%s);\n", ct, out_var, mn, sv);
+        return true;
+    }
+    return false;
+}
+
 static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     if (emit_call_closure(em, e, ct, out_var) ||
+        emit_call_clone_or_json(em, e, ct, out_var) ||
         emit_call_expect_or_result(em, e, ct, out_var) ||
         emit_call_scalar_or_array(em, e, ct, out_var) ||
         emit_call_arena(em, e, ct, out_var) ||
@@ -1708,6 +1761,8 @@ static void emit_expr_lit(FILE *o, const Expr *e, const char *ct, const char *ou
     }
 }
 
+static void emit_expr_branch(Emitter *em, const Expr *e, const char *ct, const char *out_var);
+
 static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MAX]) {
     assert(em != NULL);
     assert(e != NULL);
@@ -1746,6 +1801,9 @@ static void emit_expr(Emitter *em, const Expr *e, char out_var[RAIN_IDENT_LEN_MA
             return;
         case EX_ISOLATE:
             emit_expr_isolate(em, e, ct, out_var);
+            return;
+        case EX_IF: case EX_MATCH:
+            emit_expr_branch(em, e, ct, out_var);
             return;
         case EX_BINARY: case EX_TRY: case EX_STRUCT_LIT: case EX_ENUM_LIT:
         case EX_ARRAY_LIT: case EX_ARRAY_REPEAT:
@@ -1833,13 +1891,13 @@ static void emit_when_arm_body(Emitter *em, const WhenArm *arm, uint32_t wid,
     uint32_t saved_locals = em->local_count;
     uint32_t prev_arm = em->when_arm_id;
     uint32_t prev_mg = em->when_saved_managed;
-    bool prev_yi = em->yield_to_isolate;
+    EmitYieldMode prev_ym = em->yield_mode;
     char prev_yv[RAIN_IDENT_LEN_MAX];
     memcpy(prev_yv, em->when_yield_var, sizeof(prev_yv));
     em->when_lock_ids[em->when_lock_count++] = lid;
     em->when_arm_id = lid;
     em->when_saved_managed = em->managed_count;
-    em->yield_to_isolate = false;
+    em->yield_mode = EY_WHEN;
     snprintf(em->when_yield_var, RAIN_IDENT_LEN_MAX, "%s", yield_var != NULL ? yield_var : "");
     fprintf(o, "    {\n");
     for (uint32_t i = 0u; i < cnt; i++) {
@@ -1856,7 +1914,7 @@ static void emit_when_arm_body(Emitter *em, const WhenArm *arm, uint32_t wid,
     em->when_lock_count -= 1u;
     em->when_arm_id = prev_arm;
     em->when_saved_managed = prev_mg;
-    em->yield_to_isolate = prev_yi;
+    em->yield_mode = prev_ym;
     memcpy(em->when_yield_var, prev_yv, sizeof(prev_yv));
     if (multi_or_retry || yield_var != NULL) {
         fprintf(o, "    _rain_when_end_%u: ;\n", lid);
@@ -1902,20 +1960,20 @@ static void emit_expr_isolate(Emitter *em, const Expr *e, const char *ct, const 
     fprintf(o, "    if (setjmp(g_rain_isolates[_iso_i_%u].jb) == 0) {\n", iid);
     uint32_t p_id = em->iso_id;
     uint32_t p_mg = em->iso_saved_managed;
-    bool p_yi = em->yield_to_isolate;
+    EmitYieldMode p_ym = em->yield_mode;
     char p_yv[RAIN_IDENT_LEN_MAX];
     char p_yc[128];
     memcpy(p_yv, em->iso_yield_var, sizeof(p_yv));
     memcpy(p_yc, em->iso_yield_ct, sizeof(p_yc));
     em->iso_id = iid;
     em->iso_saved_managed = em->managed_count;
-    em->yield_to_isolate = true;
+    em->yield_mode = EY_ISO;
     snprintf(em->iso_yield_var, sizeof(em->iso_yield_var), "%s", out_var);
     snprintf(em->iso_yield_ct, sizeof(em->iso_yield_ct), "%s", ct);
     emit_block(em, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
     em->iso_id = p_id;
     em->iso_saved_managed = p_mg;
-    em->yield_to_isolate = p_yi;
+    em->yield_mode = p_ym;
     memcpy(em->iso_yield_var, p_yv, sizeof(p_yv));
     memcpy(em->iso_yield_ct, p_yc, sizeof(p_yc));
     fprintf(o, "    } else {\n");
@@ -1923,6 +1981,28 @@ static void emit_expr_isolate(Emitter *em, const Expr *e, const char *ct, const 
                "g_rain_isolates[_iso_i_%u].trap_code };\n", out_var, ct, iid);
     fprintf(o, "    }\n    if (0) goto _rain_iso_end_%u;\n    _rain_iso_end_%u: ;\n    }\n",
             iid, iid);
+}
+
+static void emit_expr_branch(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
+    FILE *o = em->out;
+    uint32_t bid = ++em->tmp_id;
+    fprintf(o, "    %s %s; memset(&%s, 0, sizeof(%s));\n", ct, out_var, out_var, out_var);
+    uint32_t p_id = em->branch_id;
+    uint32_t p_mg = em->branch_saved_managed;
+    EmitYieldMode p_ym = em->yield_mode;
+    char p_yv[RAIN_IDENT_LEN_MAX];
+    memcpy(p_yv, em->branch_yield_var, sizeof(p_yv));
+    em->branch_id = bid;
+    em->branch_saved_managed = em->managed_count;
+    em->yield_mode = EY_BRANCH;
+    snprintf(em->branch_yield_var, sizeof(em->branch_yield_var), "%s", out_var);
+    Stmt *bs = e->u.branch_stmt;
+    if (bs != NULL) { emit_block(em, &bs, 1u); }
+    em->branch_id = p_id;
+    em->branch_saved_managed = p_mg;
+    em->yield_mode = p_ym;
+    memcpy(em->branch_yield_var, p_yv, sizeof(p_yv));
+    fprintf(o, "    if (0) goto _rain_br_end_%u;\n    _rain_br_end_%u: ;\n", bid, bid);
 }
 
 static void emit_stmt_when(Emitter *em, const Stmt *st) {
@@ -2618,11 +2698,15 @@ static void emit_stmt_jump_or_branch(Emitter *em, const Stmt *st) {
     if (st->kind == ST_YIELD) {
         char yv[RAIN_IDENT_LEN_MAX];
         emit_expr(em, st->u.yield_st.value, yv);
-        if (em->yield_to_isolate) {
+        if (em->yield_mode == EY_ISO) {
             fprintf(o, "    %s = (%s){ .is_ok = true, .ok = %s };\n",
                     em->iso_yield_var, em->iso_yield_ct, yv);
             emit_managed_down_to(em, em->iso_saved_managed);
             fprintf(o, "    g_rain_isolate_top -= 1u;\n    goto _rain_iso_end_%u;\n", em->iso_id);
+        } else if (em->yield_mode == EY_BRANCH) {
+            fprintf(o, "    %s = %s;\n", em->branch_yield_var, yv);
+            emit_managed_down_to(em, em->branch_saved_managed);
+            fprintf(o, "    goto _rain_br_end_%u;\n", em->branch_id);
         } else {
             fprintf(o, "    %s = %s;\n", em->when_yield_var, yv);
             emit_managed_down_to(em, em->when_saved_managed);
@@ -2917,6 +3001,9 @@ static void emit_spawn_helpers_in_expr(Emitter *em, const Expr *e) {
         }
     } else if (e->kind == EX_ISOLATE) {
         emit_spawn_helpers_in_block(em, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        Stmt *bs = e->u.branch_stmt;
+        emit_spawn_helpers_in_block(em, &bs, 1u);
     } else if (e->kind == EX_FIELD) { emit_spawn_helpers_in_expr(em, e->u.field.base); }
     else if (e->kind == EX_INDEX) {
         emit_spawn_helpers_in_expr(em, e->u.index_expr.base);
@@ -3075,6 +3162,9 @@ static void collect_tramps_expr(Emitter *em, const Expr *e) {
         }
     } else if (e->kind == EX_ISOLATE) {
         collect_tramps_block(em, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        Stmt *bs = e->u.branch_stmt;
+        collect_tramps_block(em, &bs, 1u);
     } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
         collect_tramps_block(em, e->u.closure->body, e->u.closure->body_count);
     } else if (e->kind == EX_FIELD) { collect_tramps_expr(em, e->u.field.base); }
@@ -3439,7 +3529,8 @@ static void register_closure_spec(Emitter *em, const Expr *call) {
     }
     for (uint32_t i = 0u; i < fn->param_count; i++) {
         const ParamDef *param = &fn->params[i];
-        if (param->mode == MODE_INOUT || !type_is_fn(param->type_ref)) {
+        if (param->mode == MODE_INOUT || !type_is_fn(param->type_ref) ||
+            (i < 64u && (fn->param_escape_mask & (UINT64_C(1) << i)) != 0u)) {
             arguments &= ~(UINT64_C(1) << i);
         }
     }
@@ -3497,6 +3588,9 @@ static void emit_closure_helpers_expr(Emitter *em, Expr *e) {
         }
     } else if (e->kind == EX_ISOLATE) {
         emit_closure_helpers_block(em, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        Stmt *bs = e->u.branch_stmt;
+        emit_closure_helpers_block(em, &bs, 1u);
     }
 }
 
@@ -3689,6 +3783,7 @@ bool emit_c17(RainArena *arena, const Program *prog, const char *out_path, EmitM
     emit_bytes_constants(o, prog);
     emit_array_constants(o, prog);
     emit_all_map_set_ops(o, prog, &mst);
+    emit_all_json_derive_ops(arena, o, prog);
     Emitter em;
     memset(&em, 0, sizeof(em));
     em.arena = arena;

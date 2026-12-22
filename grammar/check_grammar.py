@@ -183,6 +183,29 @@ def main() -> int:
             "    return K\n"
             "}\n",
         ),
+        (
+            "expr_if_match_and_fn_effects",
+            "module T\n"
+            "struct H { cb: fn(Int) -> Int with Files + Clock }\n"
+            "fn mk() -> (fn(Int) -> Int with Stdio + Clock) {\n"
+            "    return |x: Int| -> Int with Stdio, Clock => x\n"
+            "}\n"
+            "fn f(c: Bool, r: Result(Int, Int)) -> Int {\n"
+            "    let xs = list_new(fn(Int) -> Int with Clock, 2)\n"
+            "    let a = if c {\n"
+            "        yield 1\n"
+            "    } else if not c {\n"
+            "        yield match read r { ok(v) => { yield v } err(e) => { yield e } }\n"
+            "    } else {\n"
+            "        yield 0\n"
+            "    }\n"
+            "    _ = xs\n"
+            "    return match r {\n"
+            "        ok(v) => { yield if v > a { yield v } else { yield a } }\n"
+            "        err(_) => { yield 0 }\n"
+            "    }\n"
+            "}\n",
+        ),
     ]
     for aname, asrc in inline_accepts:
         ap = BUILD / f"{aname}.rain"
@@ -211,6 +234,14 @@ def main() -> int:
         ("errdefer_no_take", "module T\nfn f() -> Int { errdefer close_it(x)\n return 0 }\n"),
         ("errdefer_block", "module T\nfn f() -> Int { errdefer { return 0 }\n return 0 }\n"),
         ("match_inout", "module T\nfn f(x: Int) -> Int { match inout x { _ => { return 0 } } }\n"),
+        (
+            "if_expr_no_else",
+            "module T\nfn f(c: Bool) -> Int { let x = if c { yield 1 }\n return x }\n",
+        ),
+        (
+            "if_expr_in_binop",
+            "module T\nfn f(c: Bool) -> Int { return 1 + if c { yield 1 } else { yield 2 } }\n",
+        ),
     ]
     for rname, rsrc in inline_rejects:
         rp = BUILD / f"{rname}.rain"

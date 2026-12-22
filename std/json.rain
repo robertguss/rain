@@ -34,6 +34,8 @@ pub linear struct JsonDoc {
     nodes: List(JsonVal),
     arr_items: List(Int),
     obj_entries: List(JsonEntry),
+    big_u64_idxs: List(Int),
+    big_u64_vals: List(u64),
     root: Int
 }
 
@@ -53,7 +55,9 @@ fn json_num_err(code: Int) -> JsonError {
 }
 
 pub fn free_doc(doc: take JsonDoc) -> Unit {
-    let JsonDoc { nodes: ns, arr_items: ai, obj_entries: oe, root: _ } = doc
+    let JsonDoc { nodes: ns, arr_items: ai, obj_entries: oe, big_u64_idxs: bi, big_u64_vals: bv, root: _ } = doc
+    list_free(take bv)
+    list_free(take bi)
     list_free(take oe)
     list_free(take ai)
     list_free(take ns)
@@ -94,25 +98,15 @@ pub fn as_float(v: JsonVal) -> Result(Float64, JsonError) {
 
 pub fn new_doc() -> Result(JsonDoc, JsonError) {
     var nodes = try map_err(list_new(JsonVal, 16), json_oom)
-    match list_new(Int, 16) {
-        err(_) => {
-            list_free(take nodes)
-            return err(JsonError.Oom)
-        }
-        ok(arr0) => {
-            var arr_items = arr0
-            match list_new(JsonEntry, 16) {
-                err(_) => {
-                    list_free(take arr_items)
-                    list_free(take nodes)
-                    return err(JsonError.Oom)
-                }
-                ok(obj_entries) => {
-                    return ok(JsonDoc { nodes: nodes, arr_items: arr_items, obj_entries: obj_entries, root: -1 })
-                }
-            }
-        }
-    }
+    errdefer list_free(take nodes)
+    var arr_items = try map_err(list_new(Int, 16), json_oom)
+    errdefer list_free(take arr_items)
+    var obj_entries = try map_err(list_new(JsonEntry, 16), json_oom)
+    errdefer list_free(take obj_entries)
+    var big_u64_idxs = try map_err(list_new(Int, 4), json_oom)
+    errdefer list_free(take big_u64_idxs)
+    let big_u64_vals = try map_err(list_new(u64, 4), json_oom)
+    return ok(JsonDoc { nodes: nodes, arr_items: arr_items, obj_entries: obj_entries, big_u64_idxs: big_u64_idxs, big_u64_vals: big_u64_vals, root: -1 })
 }
 
 pub fn set_root(doc: inout JsonDoc, idx: Int) -> Result(Unit, JsonError) {
@@ -133,6 +127,48 @@ pub fn add_bool(doc: inout JsonDoc, v: Bool) -> Result(Int, JsonError) {
 
 pub fn add_int(doc: inout JsonDoc, v: Int) -> Result(Int, JsonError) {
     return map_err(list_push(inout doc.nodes, JsonVal.JInt(v)), json_oom)
+}
+
+pub fn add_u64(doc: inout JsonDoc, v: u64) -> Result(Int, JsonError) {
+    if v <= 9223372036854775807 {
+        return map_err(list_push(inout doc.nodes, JsonVal.JInt(truncate(i64, v))), json_oom)
+    }
+    let idx = list_len(read doc.nodes)
+    _ = try map_err(list_push(inout doc.big_u64_idxs, idx), json_oom)
+    _ = try map_err(list_push(inout doc.big_u64_vals, v), json_oom)
+    return map_err(list_push(inout doc.nodes, JsonVal.JNum(f64(v))), json_oom)
+}
+
+fn find_big_u64(b_idxs: read List(Int), b_vals: read List(u64), idx: Int, out_val: inout u64) -> Bool {
+    let n = list_len(read b_idxs)
+    for k in 0 .. n {
+        if k >= 0 and k < list_len(read b_idxs) and k < list_len(read b_vals) {
+            if b_idxs[k] == idx {
+                out_val = b_vals[k]
+                return true
+            }
+        }
+    }
+    return false
+}
+
+pub fn node_as_u64(doc: read JsonDoc, idx: Int) -> Result(u64, JsonError) {
+    var big: u64 = 0
+    if find_big_u64(read doc.big_u64_idxs, read doc.big_u64_vals, idx, inout big) {
+        return ok(big)
+    }
+    let v = try get_node(read doc, idx)
+    match v {
+        JsonVal.JInt(n) => {
+            if n < 0 {
+                return err(JsonError.InvalidNumber)
+            }
+            return ok(truncate(u64, n))
+        }
+        _ => {
+            return err(JsonError.InvalidType)
+        }
+    }
 }
 
 pub fn add_num(doc: inout JsonDoc, v: Float64) -> Result(Int, JsonError) {
@@ -291,6 +327,32 @@ pub fn obj_get(doc: read JsonDoc, obj_idx: Int, key: read Bytes) -> Result(Int, 
     match v {
         JsonVal.JObj(start, cnt) => {
             return find_entry_val(read doc.obj_entries, start, cnt, read key)
+        }
+        _ => {
+            return err(JsonError.InvalidType)
+        }
+    }
+}
+
+fn find_entry_val_slice[r](entries: read List(JsonEntry), start: Int, cnt: Int, key: Slice(r)) -> Result(Int, JsonError) {
+    for k in 0 .. cnt {
+        let ei = start +% k
+        if ei >= 0 and ei < list_len(read entries) {
+            if slice_eq_bytes(key, read entries[ei].key) {
+                return ok(entry_val_idx(read entries[ei]))
+            }
+        } else {
+            return err(JsonError.OutOfBounds)
+        }
+    }
+    return err(JsonError.NotFound)
+}
+
+pub fn obj_get_slice[r](doc: read JsonDoc, obj_idx: Int, key: Slice(r)) -> Result(Int, JsonError) {
+    let v = try map_err(list_get(read doc.nodes, obj_idx), json_list_error)
+    match v {
+        JsonVal.JObj(start, cnt) => {
+            return find_entry_val_slice(read doc.obj_entries, start, cnt, key)
         }
         _ => {
             return err(JsonError.InvalidType)
@@ -486,7 +548,8 @@ fn parse_string[r](s: Slice(r), pos: inout Int, esc_buf: inout ByteBuf) -> Resul
     return err(JsonError.UnexpectedEof)
 }
 
-fn parse_number_val[r](s: Slice(r), pos: inout Int) -> Result(JsonVal, JsonError) {
+fn parse_number_val[r](s: Slice(r), pos: inout Int, has_big_u64: inout Bool, big_u64: inout u64) -> Result(JsonVal, JsonError) {
+    has_big_u64 = false
     let n = slice_len(s)
     var p = pos
     let start = p
@@ -570,6 +633,16 @@ fn parse_number_val[r](s: Slice(r), pos: inout Int) -> Result(JsonVal, JsonError
                 return ok(JsonVal.JInt(iv))
             }
             err(_) => {
+                if not neg {
+                    match slice_parse_u64(s[start .. p]) {
+                        ok(uv) => {
+                            has_big_u64 = true
+                            big_u64 = uv
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
             }
         }
     }
@@ -594,7 +667,7 @@ fn match_lit[r](s: Slice(r), pos: inout Int, lit: Slice(static)) -> Bool {
     return false
 }
 
-fn parse_val[r](s: Slice(r), pos: inout Int, nodes: inout List(JsonVal), arr_items: inout List(Int), obj_entries: inout List(JsonEntry), arr_scratch: inout List(Int), obj_scratch: inout List(JsonEntry), esc_buf: inout ByteBuf, depth: Int) -> Result(Int, JsonError) {
+fn parse_val[r](s: Slice(r), pos: inout Int, nodes: inout List(JsonVal), arr_items: inout List(Int), obj_entries: inout List(JsonEntry), big_idxs: inout List(Int), big_vals: inout List(u64), arr_scratch: inout List(Int), obj_scratch: inout List(JsonEntry), esc_buf: inout ByteBuf, depth: Int) -> Result(Int, JsonError) {
     if depth > 64 {
         return err(JsonError.DepthLimit)
     }
@@ -634,7 +707,7 @@ fn parse_val[r](s: Slice(r), pos: inout Int, nodes: inout List(JsonVal), arr_ite
             pos = pos +% 1
         } else {
             while true {
-                let elem_idx = try parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, inout arr_scratch, inout obj_scratch, inout esc_buf, depth +% 1)
+                let elem_idx = try parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, inout big_idxs, inout big_vals, inout arr_scratch, inout obj_scratch, inout esc_buf, depth +% 1)
                 _ = try map_err(list_push(inout arr_scratch, elem_idx), json_oom)
                 skip_ws(s, inout pos)
                 if pos < 0 or pos >= n {
@@ -711,7 +784,7 @@ fn parse_val[r](s: Slice(r), pos: inout Int, nodes: inout List(JsonVal), arr_ite
                     }
                     spilled = true
                 }
-                let v_idx = try parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, inout arr_scratch, inout obj_scratch, inout esc_buf, depth +% 1)
+                let v_idx = try parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, inout big_idxs, inout big_vals, inout arr_scratch, inout obj_scratch, inout esc_buf, depth +% 1)
                 if not spilled {
                     _ = try map_err(list_push(inout obj_entries, JsonEntry { key: k, val_idx: v_idx }), json_oom)
                     direct_cnt = direct_cnt +% 1
@@ -754,7 +827,14 @@ fn parse_val[r](s: Slice(r), pos: inout Int, nodes: inout List(JsonVal), arr_ite
         }
         return map_err(list_push(inout nodes, JsonVal.JObj(start, cnt)), json_oom)
     }
-    let nv = try parse_number_val(s, inout pos)
+    var has_big = false
+    var big_v: u64 = 0
+    let nv = try parse_number_val(s, inout pos, inout has_big, inout big_v)
+    let idx = list_len(read nodes)
+    if has_big {
+        _ = try map_err(list_push(inout big_idxs, idx), json_oom)
+        _ = try map_err(list_push(inout big_vals, big_v), json_oom)
+    }
     return map_err(list_push(inout nodes, nv), json_oom)
 }
 
@@ -776,44 +856,22 @@ pub fn parse[r](s: Slice(r)) -> Result(JsonDoc, JsonError) {
         with var obj_scratch = try map_err(list_new(JsonEntry, 64), json_oom) {
             with var esc_buf = try map_err(buf_new(64), json_oom) {
                 var nodes = try map_err(list_new(JsonVal, cap_nodes), json_oom)
-                match list_new(Int, cap_items) {
-                    err(_) => {
-                        list_free(take nodes)
-                        return err(JsonError.Oom)
-                    }
-                    ok(arr0) => {
-                        var arr_items = arr0
-                        match list_new(JsonEntry, cap_nodes) {
-                            err(_) => {
-                                list_free(take arr_items)
-                                list_free(take nodes)
-                                return err(JsonError.Oom)
-                            }
-                            ok(obj0) => {
-                                var obj_entries = obj0
-                                var pos = 0
-                                match parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, inout arr_scratch, inout obj_scratch, inout esc_buf, 0) {
-                                    ok(root) => {
-                                        skip_ws(s, inout pos)
-                                        if pos != slen {
-                                            list_free(take obj_entries)
-                                            list_free(take arr_items)
-                                            list_free(take nodes)
-                                            return err(JsonError.InvalidSyntax)
-                                        }
-                                        return ok(JsonDoc { nodes: nodes, arr_items: arr_items, obj_entries: obj_entries, root: root })
-                                    }
-                                    err(e) => {
-                                        list_free(take obj_entries)
-                                        list_free(take arr_items)
-                                        list_free(take nodes)
-                                        return err(e)
-                                    }
-                                }
-                            }
-                        }
-                    }
+                errdefer list_free(take nodes)
+                var arr_items = try map_err(list_new(Int, cap_items), json_oom)
+                errdefer list_free(take arr_items)
+                var obj_entries = try map_err(list_new(JsonEntry, cap_nodes), json_oom)
+                errdefer list_free(take obj_entries)
+                var big_idxs = try map_err(list_new(Int, 4), json_oom)
+                errdefer list_free(take big_idxs)
+                var big_vals = try map_err(list_new(u64, 4), json_oom)
+                errdefer list_free(take big_vals)
+                var pos = 0
+                let root = try parse_val(s, inout pos, inout nodes, inout arr_items, inout obj_entries, inout big_idxs, inout big_vals, inout arr_scratch, inout obj_scratch, inout esc_buf, 0)
+                skip_ws(s, inout pos)
+                if pos != slen {
+                    return err(JsonError.InvalidSyntax)
                 }
+                return ok(JsonDoc { nodes: nodes, arr_items: arr_items, obj_entries: obj_entries, big_u64_idxs: big_idxs, big_u64_vals: big_vals, root: root })
             } close buf_free(take esc_buf)
         } close list_free(take obj_scratch)
     } close list_free(take arr_scratch)
@@ -870,6 +928,14 @@ fn encode_string(s: read Bytes, out: inout ByteBuf) -> Result(Unit, JsonError) {
     return map_err(buf_push_byte(inout out, 34), json_oom)
 }
 
+pub fn encode_str(s: read Bytes, out: inout ByteBuf) -> Result(Unit, JsonError) {
+    let sl = try map_err(bytes_slice(read s, 0, bytes_len(read s)), json_oom)
+    if not Utf8.is_valid(sl) {
+        return err(JsonError.InvalidUnicode)
+    }
+    return encode_string(read s, inout out)
+}
+
 fn encode_entry(doc: read JsonDoc, ent: read JsonEntry, out: inout ByteBuf, depth: Int) -> Result(Unit, JsonError) {
     try encode_string(read ent.key, inout out)
     try map_err(buf_push_byte(inout out, 58), json_oom)
@@ -895,10 +961,14 @@ fn encode_node(doc: read JsonDoc, idx: Int, out: inout ByteBuf, depth: Int) -> R
             return map_err(buf_append_int(inout out, iv), json_oom)
         }
         JsonVal.JNum(f) => {
+            var big: u64 = 0
+            if find_big_u64(read doc.big_u64_idxs, read doc.big_u64_vals, idx, inout big) {
+                return map_err(buf_append_u64(inout out, big), json_oom)
+            }
             if not float_is_finite(f) {
                 return map_err(buf_append_slice(inout out, str_slice("null")), json_oom)
             }
-            return map_err(buf_append_float(inout out, f), json_oom)
+            return map_err(buf_append_json_float(inout out, f), json_oom)
         }
         JsonVal.JStr(st) => {
             return encode_string(read st, inout out)

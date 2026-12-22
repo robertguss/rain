@@ -980,6 +980,162 @@ def run_sort_map_laws(td: pathlib.Path, env: dict) -> None:
     assert res.stdout.strip() == "0", res.stdout
 
 
+DERIVE_TWIN_RAIN = """module DeriveTwinDriver
+
+import std.Json
+
+derive(Eq, Clone, Json)
+enum TwinTag {
+    Idle,
+    Level(i32),
+    Pair(u8, Bytes)
+}
+
+derive(Clone, Json)
+struct TwinRecord {
+    seq: u64,
+    f64_v: Float64,
+    f32_v: f32,
+    arr: [i16; 3],
+    tag: TwinTag,
+    items: List(Int),
+    meta: Map(Bytes, Int)
+}
+
+fn next_u64(s: inout u64) -> u64 {
+    s = s +% 0x9e3779b97f4a7c15
+    var z = s
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    return z ^ (z >> 31)
+}
+
+fn make_k(id: u64) -> Result(Bytes, Int) {
+    with var b = try buf_new(24) {
+        try buf_append_slice(inout b, str_slice("mk_"))
+        try buf_append_u64(inout b, id)
+        return bytes_from_slice(try buf_slice(read b, 0, buf_len(read b)))
+    } close buf_free(take b)
+}
+
+fn build_record(rng: inout u64, idx: Int) -> Result(TwinRecord, Int) {
+    let r0 = next_u64(inout rng)
+    let seq: u64 = if idx == 0 {
+        yield 18446744073709551615
+    } else if idx == 1 {
+        yield 9223372036854775808
+    } else {
+        yield r0
+    }
+    let f64_v = if (idx & 3) == 0 {
+        yield 0.1
+    } else if (idx & 3) == 1 {
+        yield -0.0
+    } else if (idx & 3) == 2 {
+        yield 3.14
+    } else {
+        yield f64(truncate(i32, r0 & 1023)) * 0.25
+    }
+    let f32_v = if (idx & 3) == 0 {
+        yield f32(0.1)
+    } else if (idx & 3) == 1 {
+        yield -f32(0.0)
+    } else {
+        yield f32(3.14)
+    }
+    let tag = if (idx & 3) == 0 {
+        yield TwinTag.Idle
+    } else if (idx & 3) == 1 {
+        yield TwinTag.Level(truncate(i32, (r0 & 255)) -% 100)
+    } else {
+        yield TwinTag.Pair(truncate(u8, r0 & 255), try make_k(r0 & 15))
+    }
+    var items = try list_new(Int, 4)
+    let n_it = truncate(i64, r0 & 3)
+    var i = 0
+    while i < n_it {
+        _ = try list_push(inout items, truncate(i64, next_u64(inout rng) & 65535) -% 32768)
+        i = i +% 1
+    }
+    var meta = try map_new(Bytes, Int, 8)
+    let n_m = truncate(i64, (r0 >> 4) & 3) +% 1
+    var m = 0
+    while m < n_m {
+        let mk = try make_k(next_u64(inout rng) & 31)
+        _ = try map_put(inout meta, read mk, m *% 17 -% 9)
+        m = m +% 1
+    }
+    return ok(TwinRecord {
+        seq: seq,
+        f64_v: f64_v,
+        f32_v: f32_v,
+        arr: [
+            truncate(i16, idx),
+            truncate(i16, 0 -% idx),
+            truncate(i16, r0 & 127),
+        ],
+        tag: tag,
+        items: items,
+        meta: meta,
+    })
+}
+
+fn run_derive_corpus() -> Result(Int, Int) {
+    var rng: u64 = 20261222
+    var i = 0
+    while i < 120 {
+        let rec = try build_record(inout rng, i)
+        let jb_orig = try map_err(Json.to_json(read rec), |_| => 40)
+        let cloned = try Clone.clone(read rec)
+        if not Eq.eq(read rec.tag, read cloned.tag) or rec.seq != cloned.seq {
+            return err(41)
+        }
+        let jb = try map_err(Json.to_json(read cloned), |_| => 42)
+        if not bytes_eq(read jb_orig, read jb) {
+            return err(421)
+        }
+        let jsl = try bytes_slice(read jb, 0, bytes_len(read jb))
+        let parsed = try map_err(Json.from_json(TwinRecord, jsl), |_| => 43)
+        let jb_back = try map_err(Json.to_json(read parsed), |_| => 431)
+        if not bytes_eq(read jb_orig, read jb_back) or not Eq.eq(read rec.tag, read parsed.tag) {
+            return err(44)
+        }
+        slice_print(jsl)
+        i = i +% 1
+    }
+    return ok(120)
+}
+
+fn main() -> Int {
+    match run_derive_corpus() {
+        ok(_) => { return 0 }
+        err(_) => { return 2 }
+    }
+}
+"""
+
+
+def run_derive_clone_json_twin(td: pathlib.Path, env: dict) -> int:
+    exe = build_sanitized(DERIVE_TWIN_RAIN, "derive_twin", td)
+    res = subprocess.run([str(exe)], env=env, text=True, capture_output=True, timeout=60)
+    assert res.returncode == 0, f"derive_twin failed ({res.returncode}):\n{res.stdout}\n{res.stderr}"
+    lines = res.stdout.splitlines()
+    assert len(lines) == 120, f"expected 120 json lines, got {len(lines)}"
+    for idx, line in enumerate(lines):
+        obj = json.loads(line)
+        meta_keys = list(obj["meta"].keys())
+        assert meta_keys == sorted(meta_keys), f"unsorted map keys at #{idx}: {meta_keys}"
+        if idx == 0:
+            assert obj["seq"] == 18446744073709551615
+            assert '"f64_v":0.1,"f32_v":0.1,' in line, line
+        elif idx == 1:
+            assert obj["seq"] == 9223372036854775808
+            assert '"f64_v":0,"f32_v":0,' in line, line
+        elif (idx & 3) == 2:
+            assert '"f64_v":3.14,"f32_v":3.14,' in line, line
+    return len(lines)
+
+
 def main() -> int:
     env = os.environ.copy()
     env["RAIN_CHECK_LEAKS"] = "1"
@@ -989,9 +1145,11 @@ def main() -> int:
         n_http = run_http_twin(td, env)
         n_json = run_json_twin(td, env)
         run_sort_map_laws(td, env)
+        n_derive = run_derive_clone_json_twin(td, env)
     print(
         f"PASS [test_twin_specs] std.Http ({n_http} cases), std.Json ({n_json} docs), "
-        f"std.Sort (100 cases), Map (5000 ops), Eq/Hash/Ord laws + 2 negative controls (ASan+UBSan+leaks)"
+        f"std.Sort (100 cases), Map (5000 ops), Eq/Hash/Ord laws + 2 negative controls, "
+        f"derive(Clone, Json) ({n_derive} records) (ASan+UBSan+leaks)"
     )
     return 0
 

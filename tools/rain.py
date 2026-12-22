@@ -38,6 +38,7 @@ SRC_NAMES = [
     "emit_rt.c",
     "emit_iface.c",
     "emit_map.c",
+    "emit_json.c",
     "emit_c.c",
     "inspect.c",
     "main.c",

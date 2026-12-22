@@ -13,8 +13,13 @@ const TraitDef *find_trait_def(const Program *prog, const char *name) {
     return NULL;
 }
 
+static bool is_intrinsic_derive_trait(const char *name) {
+    return strcmp(name, "Clone") == 0 || strcmp(name, "Json") == 0;
+}
+
 static bool is_builtin_trait_name(const char *name) {
-    return strcmp(name, "Eq") == 0 || strcmp(name, "Hash") == 0 || strcmp(name, "Ord") == 0;
+    return strcmp(name, "Eq") == 0 || strcmp(name, "Hash") == 0 || strcmp(name, "Ord") == 0 ||
+           is_intrinsic_derive_trait(name);
 }
 
 static bool is_builtin_trait_prim(const TypeRef *ty) {
@@ -27,10 +32,78 @@ static bool is_builtin_trait_prim(const TypeRef *ty) {
 static bool type_implements_trait_d(const Program *prog, const char *trait_name,
                                     const TypeRef *ty, uint32_t depth);
 
+static bool has_derive_name(const char derives[][RAIN_IDENT_LEN_MAX], uint32_t cnt,
+                            const char *tr) {
+    for (uint32_t i = 0u; i < cnt; i++) {
+        if (strcmp(derives[i], tr) == 0) { return true; }
+    }
+    return false;
+}
+
+static bool is_builtin_clone_or_json(const Program *prog, const char *tr, const TypeRef *ty,
+                                     uint32_t d) {
+    bool is_cl = strcmp(tr, "Clone") == 0;
+    if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
+        strcmp(ty->name, "Bool") == 0 || strcmp(ty->name, "Bytes") == 0 ||
+        is_storage_width_type(ty)) {
+        return true;
+    }
+    if (is_cl && (strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
+                  strcmp(ty->name, "Slice") == 0 || strcmp(ty->name, "Handle") == 0 ||
+                  strcmp(ty->name, "PoolHandle") == 0 || strcmp(ty->name, "WireView") == 0 ||
+                  ty->fn_sig != NULL)) {
+        return true;
+    }
+    if (is_array_type(ty) || strcmp(ty->name, "List") == 0 ||
+        (is_cl && strcmp(ty->name, "Set") == 0)) {
+        return prog == NULL || type_implements_trait_d(prog, tr, ty->arg0, d + 1u);
+    }
+    if (strcmp(ty->name, "Map") == 0) {
+        if (!is_cl && (ty->arg0 == NULL || strcmp(ty->arg0->name, "Bytes") != 0)) {
+            return false;
+        }
+        return prog == NULL ||
+               (type_implements_trait_d(prog, tr, ty->arg0, d + 1u) &&
+                type_implements_trait_d(prog, tr, ty->arg1, d + 1u));
+    }
+    if (is_cl && strcmp(ty->name, "Result") == 0) {
+        return prog == NULL ||
+               (type_implements_trait_d(prog, tr, ty->arg0, d + 1u) &&
+                type_implements_trait_d(prog, tr, ty->arg1, d + 1u));
+    }
+    if (prog == NULL) { return false; }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd != NULL && has_derive_name(sd->derives, sd->derive_count, tr)) {
+        if (sd->gen_base[0] == '\0') { return true; }
+        for (uint32_t f = 0u; f < sd->field_count; f++) {
+            if (!type_implements_trait_d(prog, tr, sd->fields[f].type_ref, d + 1u)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL && has_derive_name(ed->derives, ed->derive_count, tr)) {
+        if (ed->gen_base[0] == '\0') { return true; }
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                if (!type_implements_trait_d(prog, tr, ed->variants[v].fields[f], d + 1u)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 static bool is_builtin_trait_impl(const Program *prog, const char *trait_name,
                                   const TypeRef *ty, uint32_t depth) {
     if (!is_builtin_trait_name(trait_name) || ty == NULL || depth >= RAIN_AST_DEPTH_MAX) {
         return false;
+    }
+    if (is_intrinsic_derive_trait(trait_name)) {
+        return is_builtin_clone_or_json(prog, trait_name, ty, depth);
     }
     if (is_builtin_trait_prim(ty)) { return true; }
     if (is_array_type(ty)) {
@@ -169,14 +242,26 @@ static TraitDef make_builtin_trait(RainArena *arena, const char *tname, const ch
     return td;
 }
 
+static TraitDef make_marker_trait(const char *tname) {
+    TraitDef td;
+    memset(&td, 0, sizeof(td));
+    strncpy(td.name, tname, RAIN_IDENT_LEN_MAX - 1u);
+    strcpy(td.origin_module, "__builtin__");
+    td.is_pub = true;
+    return td;
+}
+
 static void seed_builtin_traits(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
     if (!prog_push_trait(arena, prog, make_builtin_trait(arena, "Eq", "eq", 2u, "Bool")) ||
         !prog_push_trait(arena, prog, make_builtin_trait(arena, "Hash", "hash", 1u, "Int")) ||
-        !prog_push_trait(arena, prog, make_builtin_trait(arena, "Ord", "cmp", 2u, "Int"))) {
-        diag_add(dl, "R003", 1u, 1u, "too many traits (no room for built-in Eq/Hash/Ord)",
+        !prog_push_trait(arena, prog, make_builtin_trait(arena, "Ord", "cmp", 2u, "Int")) ||
+        !prog_push_trait(arena, prog, make_marker_trait("Clone")) ||
+        !prog_push_trait(arena, prog, make_marker_trait("Json"))) {
+        diag_add(dl, "R003", 1u, 1u,
+                 "too many traits (no room for built-in Eq/Hash/Ord/Clone/Json)",
                  "reduce number of user trait declarations");
     }
 }
@@ -354,6 +439,15 @@ static void validate_one_impl(RainArena *arena, Program *prog, uint32_t idx, Dia
         char msg[180];
         snprintf(msg, sizeof(msg), "unknown trait '%s' in impl", imp->trait_name);
         diag_add(dl, "R315", imp->line, 1u, msg, "declare trait or import its module");
+        return;
+    }
+    if (is_intrinsic_derive_trait(imp->trait_name)) {
+        if (imp->target_type != NULL && strncmp(imp->target_type->name, "__rain_gen_", 11u) == 0) {
+            return;
+        }
+        diag_add(dl, "R315", imp->line, 1u,
+                 "Clone and Json are compiler-intrinsic traits; manual impl blocks are forbidden",
+                 "annotate your struct or enum with derive(Clone) / derive(Json)");
         return;
     }
     if (is_builtin_trait_impl(prog, imp->trait_name, imp->target_type, 0u)) {
@@ -570,7 +664,10 @@ static void check_gen_call_bounds(const Program *prog, const FnDef *fn, const Ge
         const TraitDef *td = find_trait_def(prog, e->u.call.callee_mod);
         if (td != NULL) {
             for (uint32_t a = 0u; a < e->u.call.arg_count; a++) {
-                const char *tp = find_var_tparam(fn, gs, e->u.call.args[a].expr);
+                const Expr *ae = e->u.call.args[a].expr;
+                const char *tp = (ae != NULL && ae->kind == EX_TYPE_ARG)
+                                     ? lookup_tparam_name(fn, ae->u.type_arg_name)
+                                     : find_var_tparam(fn, gs, ae);
                 if (tp != NULL && !type_param_has_bound(fn, tp, td->name)) {
                     char msg[200];
                     snprintf(msg, sizeof(msg),
@@ -652,6 +749,9 @@ static void scan_gen_closure(const Program *prog, const FnDef *fn, GenVarScope *
     gs->count = mark;
 }
 
+static void scan_gen_bounds_stmt(const Program *prog, const FnDef *fn, GenVarScope *gs,
+                                 const Stmt *st, DiagList *dl);
+
 static void scan_gen_bounds_expr(const Program *prog, const FnDef *fn, GenVarScope *gs,
                                  const Expr *e, DiagList *dl) {
     assert(prog != NULL);
@@ -708,6 +808,8 @@ static void scan_gen_bounds_expr(const Program *prog, const FnDef *fn, GenVarSco
             scan_gen_bounds_block(prog, fn, gs, e->u.when_ex.arms[a].body,
                                   e->u.when_ex.arms[a].body_count, dl);
         }
+    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        scan_gen_bounds_stmt(prog, fn, gs, e->u.branch_stmt, dl);
     }
 }
 
@@ -843,7 +945,7 @@ static void check_decl_trait_bounds(const Program *prog,
             if (find_trait_def(prog, bounds[t][b]) == NULL) {
                 diag_add(dl, "R315", line, 1u,
                          "unknown trait in generic type parameter bound",
-                         "declare trait or use built-in Eq, Hash, Ord");
+                         "declare trait or use built-in Eq, Hash, Ord, Clone, Json");
             }
         }
     }
@@ -854,8 +956,8 @@ static void validate_user_traits(const Program *prog, DiagList *dl) {
         const TraitDef *td = &prog->traits[i];
         if (is_builtin_trait_name(td->name)) {
             diag_add(dl, "R315", td->line, 1u,
-                     "cannot redeclare built-in trait Eq, Hash, or Ord",
-                     "implement built-in traits directly with 'impl Eq for Type'");
+                     "cannot redeclare built-in trait Eq, Hash, Ord, Clone, or Json",
+                     "use derive(...) or implement Eq/Hash/Ord directly");
         }
         for (uint32_t j = 0u; j < i; j++) {
             if (strcmp(td->name, prog->traits[j].name) == 0) {
@@ -886,7 +988,8 @@ static void validate_derive_list(const char derives[][RAIN_IDENT_LEN_MAX], uint3
         if (!is_builtin_trait_name(derives[i])) {
             char msg[180];
             snprintf(msg, sizeof(msg), "cannot derive unsupported trait '%s'", derives[i]);
-            diag_add(dl, "R315", line, 1u, msg, "derive supports Eq, Hash, and Ord");
+            diag_add(dl, "R315", line, 1u, msg,
+                     "derive supports Eq, Hash, Ord, Clone, and Json");
         }
         for (uint32_t j = 0u; j < i; j++) {
             if (strcmp(derives[i], derives[j]) == 0) {
@@ -1006,7 +1109,7 @@ void synthesize_derived_for_struct(RainArena *arena, Program *prog, const Struct
     strncpy(self_ty.name, sd->name, RAIN_IDENT_LEN_MAX - 1u);
     for (uint32_t d = 0u; d < sd->derive_count; d++) {
         const char *tr = sd->derives[d];
-        if (!is_builtin_trait_name(tr)) { continue; }
+        if (!is_builtin_trait_name(tr) || is_intrinsic_derive_trait(tr)) { continue; }
         if (!strict_fields && find_impl_def(prog, tr, &self_ty) != NULL) { continue; }
         if (!derived_struct_fields_ok(prog, sd, tr, strict_fields, dl)) { continue; }
         const char *om = strict_fields ? sd->origin_module : prog->module_name;
@@ -1032,7 +1135,7 @@ void synthesize_derived_for_enum(RainArena *arena, Program *prog, const EnumDef 
     strncpy(self_ty.name, ed->name, RAIN_IDENT_LEN_MAX - 1u);
     for (uint32_t d = 0u; d < ed->derive_count; d++) {
         const char *tr = ed->derives[d];
-        if (!is_builtin_trait_name(tr)) { continue; }
+        if (!is_builtin_trait_name(tr) || is_intrinsic_derive_trait(tr)) { continue; }
         if (!strict_fields && find_impl_def(prog, tr, &self_ty) != NULL) { continue; }
         if (!derived_enum_fields_ok(prog, ed, tr, strict_fields, dl)) { continue; }
         const char *om = strict_fields ? ed->origin_module : prog->module_name;
@@ -1055,7 +1158,10 @@ void synthesize_derived_impls(RainArena *arena, Program *prog, DiagList *dl) {
         const StructDef *sd = &prog->structs[i];
         if (sd->type_param_count > 0u || sd->derive_count == 0u) { continue; }
         for (uint32_t d = 0u; d < sd->derive_count; d++) {
-            if (!is_builtin_trait_name(sd->derives[d])) { continue; }
+            if (!is_builtin_trait_name(sd->derives[d]) ||
+                is_intrinsic_derive_trait(sd->derives[d])) {
+                continue;
+            }
             ImplDef imp = make_derived_impl_def(
                 arena, sd->derives[d], sd->name, sd->origin_module, "", sd->line, sd);
             if (!prog_push_impl(arena, prog, imp)) {
@@ -1069,7 +1175,10 @@ void synthesize_derived_impls(RainArena *arena, Program *prog, DiagList *dl) {
         if (ed->type_param_count > 0u || ed->derive_count == 0u) { continue; }
         if (strcmp(ed->origin_module, prog->module_name) != 0) { continue; }
         for (uint32_t d = 0u; d < ed->derive_count; d++) {
-            if (!is_builtin_trait_name(ed->derives[d])) { continue; }
+            if (!is_builtin_trait_name(ed->derives[d]) ||
+                is_intrinsic_derive_trait(ed->derives[d])) {
+                continue;
+            }
             ImplDef imp = make_derived_impl_def(
                 arena, ed->derives[d], ed->name, ed->origin_module, "", ed->line, NULL);
             if (!prog_push_impl(arena, prog, imp)) {

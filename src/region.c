@@ -246,6 +246,12 @@ TypeRef *type_make_array(RainArena *arena, TypeRef *elem, uint32_t len, bool has
 static bool has_region_variable(const TypeRef *ty, uint32_t depth) {
     if (ty == NULL) { return false; }
     if (depth >= RAIN_AST_DEPTH_MAX) { return true; }
+    if (ty->fn_sig != NULL) {
+        for (uint32_t i = 0u; i < ty->fn_sig->param_count; i++) {
+            if (has_region_variable(ty->fn_sig->param_types[i], depth + 1u)) { return true; }
+        }
+        return has_region_variable(ty->fn_sig->ret_type, depth + 1u);
+    }
     if (is_array_type(ty)) { return has_region_variable(ty->arg0, depth + 1u); }
     if (is_storage_width_type(ty)) { return false; }
     char initial = ty->name[0];
@@ -269,6 +275,12 @@ void check_callback_return(const TypeRef *ty, DiagList *dl, uint32_t line, uint3
 
 bool type_is_fn(const TypeRef *ty) {
     return ty != NULL && ty->fn_sig != NULL;
+}
+
+bool fn_sig_is_unsync(const FnTypeSig *sig) {
+    if (sig == NULL) { return false; }
+    uint32_t blk = EFF_NET | EFF_FILES | EFF_FFI | EFF_PROCESS;
+    return sig->uses_cown_sync || (sig->effects & blk) != 0u;
 }
 
 typedef struct {
@@ -337,7 +349,8 @@ static bool fn_sig_eq(const FnTypeSig *a, const FnTypeSig *b, bool allow_sub_eff
     if (a->param_count != b->param_count) { return false; }
     if (allow_sub_eff) {
         if ((a->effects & ~b->effects) != 0u) { return false; }
-    } else if (a->effects != b->effects) {
+        if (fn_sig_is_unsync(a) && !fn_sig_is_unsync(b)) { return false; }
+    } else if (a->effects != b->effects || a->uses_cown_sync != b->uses_cown_sync) {
         return false;
     }
     if (!type_eq(a->ret_type, b->ret_type)) { return false; }
@@ -696,6 +709,14 @@ bool type_matches_region(const Program *prog, const TypeRef *ty, RegionPredicate
     assert(prog != NULL);
     if (ty == NULL) { return false; }
     if (depth >= RAIN_AST_DEPTH_MAX) { return true; }
+    if (ty->fn_sig != NULL) {
+        for (uint32_t i = 0u; i < ty->fn_sig->param_count; i++) {
+            if (type_matches_region(prog, ty->fn_sig->param_types[i], pred, ctx, depth + 1u)) {
+                return true;
+            }
+        }
+        return type_matches_region(prog, ty->fn_sig->ret_type, pred, ctx, depth + 1u);
+    }
     if (is_array_type(ty)) { return type_matches_region(prog, ty->arg0, pred, ctx, depth + 1u); }
     if (strcmp(ty->name, "Slice") == 0) { return match_region(ty->arg0, pred, ctx); }
     if ((strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
@@ -720,6 +741,13 @@ bool type_matches_region(const Program *prog, const TypeRef *ty, RegionPredicate
 const char *type_find_local_region(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return NULL; }
+    if (ty->fn_sig != NULL) {
+        for (uint32_t i = 0u; i < ty->fn_sig->param_count; i++) {
+            const char *rp = type_find_local_region(prog, ty->fn_sig->param_types[i], depth + 1u);
+            if (rp != NULL) { return rp; }
+        }
+        return type_find_local_region(prog, ty->fn_sig->ret_type, depth + 1u);
+    }
     if (is_array_type(ty)) { return type_find_local_region(prog, ty->arg0, depth + 1u); }
     if (strcmp(ty->name, "Slice") == 0 && ty->arg0 != NULL) {
         return ty->arg0->name[0] == '@' ? ty->arg0->name : NULL;
@@ -754,8 +782,7 @@ bool type_forbidden_in_container(const Program *prog, const TypeRef *ty) {
     assert(prog != NULL);
     if (ty == NULL) { return true; }
     if (type_is_linear(prog, ty, 0u) || type_has_ptr_view(prog, ty, 0u) ||
-        type_has_arena_handle(prog, ty, 0u) || type_has_any_region(prog, ty) ||
-        type_has_fn(prog, ty, 0u)) {
+        type_has_arena_handle(prog, ty, 0u) || type_has_any_region(prog, ty)) {
         return true;
     }
     if (is_array_type(ty)) { return type_forbidden_in_container(prog, ty->arg0); }

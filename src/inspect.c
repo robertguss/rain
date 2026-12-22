@@ -455,6 +455,9 @@ static void walk_expr_refs(RefWalker *rw, const Expr *e, uint32_t d) {
         for (uint32_t i = 0u; i < e->u.when_ex.arm_count; i++) {
             walk_stmts_refs(rw, e->u.when_ex.arms[i].body, e->u.when_ex.arms[i].body_count, d + 1u);
         }
+    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        Stmt *bs = e->u.branch_stmt;
+        walk_stmts_refs(rw, &bs, 1u, d + 1u);
     }
 }
 
@@ -712,6 +715,9 @@ static void walk_expr_handlers(const Expr *e, const char *owner, bool *first, ui
         }
     } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
         walk_expr_handlers(e->u.wrap.inner, owner, first, d + 1u);
+    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        Stmt *bs = e->u.branch_stmt;
+        walk_stmts_handlers(&bs, 1u, owner, first, d + 1u);
     }
 }
 

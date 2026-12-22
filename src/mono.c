@@ -37,6 +37,9 @@ typedef struct {
     uint32_t gen_fn_cap;
     uint32_t mono_count;
     TypeRef *yield_inferred;
+    TypeRef *yield_exp;
+    TypeRef *cur_fn_ret;
+    bool in_yield_expr;
     TypeRef *ret_inferred;
     bool depth_overflow;
     bool changed;
@@ -180,6 +183,7 @@ static TypeRef *clone_type_subst(MonoCtx *ctx, const TypeRef *ty,
 }
 
 static Expr *clone_expr_subst(MonoCtx *ctx, const Expr *e, const TypeSubst *sub, uint32_t depth);
+static Stmt *clone_stmt_subst(MonoCtx *ctx, const Stmt *st, const TypeSubst *sub, uint32_t depth);
 static Stmt **clone_block_subst(MonoCtx *ctx, Stmt *const *stmts, uint32_t count,
                                 const TypeSubst *sub, uint32_t depth);
 
@@ -230,6 +234,8 @@ static Expr *clone_expr_compound(MonoCtx *ctx, const Expr *e, Expr *out,
     } else if (e->kind == EX_ISOLATE) {
         out->u.isolate_ex.body = clone_block_subst(ctx, e->u.isolate_ex.body,
                                                    e->u.isolate_ex.body_count, sub, depth + 1u);
+    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        out->u.branch_stmt = clone_stmt_subst(ctx, e->u.branch_stmt, sub, depth + 1u);
     } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
         ClosureData *nc = (ClosureData *)arena_alloc(arena, sizeof(ClosureData));
         *nc = *e->u.closure;
@@ -265,6 +271,12 @@ static Expr *clone_expr_subst(MonoCtx *ctx, const Expr *e, const TypeSubst *sub,
         out->type_arg_ref = clone_type_subst(ctx, e->type_arg_ref, sub, e->line, depth + 1u);
     }
     if (e->kind == EX_TYPE_ARG) {
+        if (out->type_arg_ref == NULL && sub != NULL) {
+            TypeRef *rep = subst_lookup(sub, e->u.type_arg_name);
+            if (rep != NULL) {
+                out->type_arg_ref = clone_type_subst(ctx, rep, NULL, e->line, depth + 1u);
+            }
+        }
         if (out->type_arg_ref != NULL) {
             strncpy(out->u.type_arg_name, out->type_arg_ref->name, RAIN_IDENT_LEN_MAX - 1u);
             out->u.type_arg_name[RAIN_IDENT_LEN_MAX - 1u] = '\0';
@@ -911,6 +923,28 @@ static TypeRef *infer_wire_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *a
     return NULL;
 }
 
+static TypeRef *infer_clone_json_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys, TypeRef *t_int) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "__clone_free") == 0 && e->u.call.arg_count == 1u) {
+        return atys[0] != NULL ? atys[0] : t_int;
+    }
+    if (strcmp(c, "__clone_try") == 0 && e->u.call.arg_count == 1u) {
+        return atys[0] != NULL ? type_make(ctx->arena, "Result", atys[0], t_int) : t_int;
+    }
+    if (strcmp(c, "__json_to") == 0 && e->u.call.arg_count == 1u) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Bytes", NULL, NULL),
+                         type_make(ctx->arena, "JsonError", NULL, NULL));
+    }
+    if (strcmp(c, "__json_from") == 0 && e->u.call.arg_count == 2u) {
+        TypeRef *tt = extract_call_type_arg_at(ctx, e, 0u);
+        rewrite_type(ctx, tt, e->line, 0u);
+        if (tt != NULL) { e->u.call.args[0].expr->type_arg_ref = tt; }
+        return tt != NULL ? type_make(ctx->arena, "Result", tt,
+                                      type_make(ctx->arena, "JsonError", NULL, NULL)) : t_int;
+    }
+    return NULL;
+}
+
 static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) {
     assert(ctx != NULL);
     assert(e != NULL);
@@ -920,6 +954,8 @@ static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) 
     if (ms != NULL) { return ms; }
     TypeRef *wr = infer_wire_builtin_mono(ctx, e, atys, t_int);
     if (wr != NULL) { return wr; }
+    TypeRef *cj = infer_clone_json_mono(ctx, e, atys, t_int);
+    if (cj != NULL) { return cj; }
     const BuiltinSpec *spec = builtin_spec_find(c);
     if (spec != NULL) {
         TypeRef *rt = builtin_spec_result(ctx->arena, spec);
@@ -1281,10 +1317,123 @@ static TypeRef *rewrite_map_access_call(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     return exp_ty;
 }
 
+static TypeRef *rewrite_clone_call(MonoCtx *ctx, Expr *e, MonoEnv *menv, uint32_t d) {
+    const char *name = e->u.call.callee;
+    if (strcmp(name, "clone") != 0 && strcmp(name, "try_clone") != 0) {
+        diag_add(ctx->dl, "R315", e->line, e->col,
+                 "trait 'Clone' only provides 'clone' and 'try_clone'",
+                 "call Clone.clone(read x) or Clone.try_clone(read x)");
+        return NULL;
+    }
+    if (e->u.call.arg_count != 1u) {
+        diag_add(ctx->dl, "R309", e->line, e->col, "Clone method expects 1 argument",
+                 "pass 1 read argument");
+        return NULL;
+    }
+    TypeRef *at = rewrite_expr(ctx, e->u.call.args[0].expr, menv, NULL, d + 1u);
+    if (at == NULL) { return NULL; }
+    if (!type_implements_trait(ctx->prog, "Clone", at)) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "type '%s' does not implement trait 'Clone'", at->name);
+        diag_add(ctx->dl, "R315", e->line, e->col, msg,
+                 "add derive(Clone) on struct/enum; Linear types cannot be cloned");
+        return NULL;
+    }
+    if (strcmp(name, "clone") == 0 && strncmp(at->name, "__rain_gen_", 11u) == 0) {
+        diag_add(ctx->dl, "R315", e->line, e->col,
+                 "Clone.clone return type depends on Free vs Owned; use Clone.try_clone",
+                 "call Clone.try_clone(read x) -> Result(T, Int) in generic [T: Clone] fns");
+        return NULL;
+    }
+    bool is_free = strcmp(name, "clone") == 0 && type_is_free(ctx->prog, at, 0u);
+    e->u.call.callee_mod[0] = '\0';
+    strcpy(e->u.call.callee, is_free ? "__clone_free" : "__clone_try");
+    ctx->changed = true;
+    return is_free ? at : type_make(ctx->arena, "Result", at,
+                                    type_make(ctx->arena, "Int", NULL, NULL));
+}
+
+static TypeRef *rewrite_json_trait_call(MonoCtx *ctx, Expr *e, MonoEnv *menv, uint32_t d) {
+    const char *name = e->u.call.callee;
+    if (find_enum_def(ctx->prog, "JsonError") == NULL) {
+        diag_add(ctx->dl, "R315", e->line, e->col,
+                 "Json.to_json and Json.from_json require 'import std.Json'",
+                 "add 'import std.Json' at top of module");
+        return NULL;
+    }
+    TypeRef *jerr = type_make(ctx->arena, "JsonError", NULL, NULL);
+    if (strcmp(name, "to_json") == 0) {
+        if (e->u.call.arg_count != 1u) {
+            diag_add(ctx->dl, "R309", e->line, e->col, "Json.to_json expects 1 argument",
+                     "call Json.to_json(read val)");
+            return NULL;
+        }
+        TypeRef *at = rewrite_expr(ctx, e->u.call.args[0].expr, menv, NULL, d + 1u);
+        if (at == NULL) { return NULL; }
+        if (!type_implements_trait(ctx->prog, "Json", at)) {
+            char msg[200];
+            snprintf(msg, sizeof(msg), "type '%s' does not implement trait 'Json'", at->name);
+            diag_add(ctx->dl, "R315", e->line, e->col, msg,
+                     "add derive(Json) on struct/enum and ensure all fields implement Json");
+            return NULL;
+        }
+        e->u.call.callee_mod[0] = '\0';
+        strcpy(e->u.call.callee, "__json_to");
+        ctx->changed = true;
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Bytes", NULL, NULL), jerr);
+    }
+    if (e->u.call.arg_count != 2u) {
+        diag_add(ctx->dl, "R309", e->line, e->col, "Json.from_json expects (Type, slice)",
+                 "call Json.from_json(MyType, slice)");
+        return NULL;
+    }
+    TypeRef *tt = extract_call_type_arg_at(ctx, e, 0u);
+    if (tt == NULL) {
+        diag_add(ctx->dl, "R303", e->line, e->col,
+                 "first argument to Json.from_json must be a type",
+                 "call Json.from_json(MyType, slice)");
+        return NULL;
+    }
+    rewrite_type(ctx, tt, e->line, 0u);
+    e->u.call.args[0].expr->type_arg_ref = tt;
+    (void)rewrite_expr(ctx, e->u.call.args[1].expr, menv, NULL, d + 1u);
+    if (!type_implements_trait(ctx->prog, "Json", tt)) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "type '%s' does not implement trait 'Json'", tt->name);
+        diag_add(ctx->dl, "R315", e->line, e->col, msg,
+                 "add derive(Json) on struct/enum and ensure all fields implement Json");
+        return NULL;
+    }
+    e->u.call.callee_mod[0] = '\0';
+    strcpy(e->u.call.callee, "__json_from");
+    ctx->changed = true;
+    return type_make(ctx->arena, "Result", tt, jerr);
+}
+
+static bool rewrite_clone_or_json_call(MonoCtx *ctx, Expr *e, MonoEnv *menv,
+                                       uint32_t d, TypeRef **out_ret) {
+    const char *mod = e->u.call.callee_mod;
+    const char *name = e->u.call.callee;
+    if (strcmp(mod, "Clone") == 0) {
+        *out_ret = rewrite_clone_call(ctx, e, menv, d);
+        return true;
+    }
+    if (strcmp(mod, "Json") == 0 &&
+        (strcmp(name, "to_json") == 0 || strcmp(name, "from_json") == 0)) {
+        *out_ret = rewrite_json_trait_call(ctx, e, menv, d);
+        return true;
+    }
+    return false;
+}
+
 static TypeRef *rewrite_call_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
                                   TypeRef *exp_ty, uint32_t d) {
     assert(ctx != NULL);
     assert(e != NULL);
+    TypeRef *cj_ret = NULL;
+    if (rewrite_clone_or_json_call(ctx, e, menv, d, &cj_ret)) {
+        return cj_ret;
+    }
     const char *mod = e->u.call.callee_mod;
     const char *name = e->u.call.callee;
     if (mod[0] == '\0' && strcmp(name, "map_err") == 0 && e->u.call.arg_count == 2u) {
@@ -1452,12 +1601,36 @@ static TypeRef *rewrite_field_or_idx(MonoCtx *ctx, Expr *e, MonoEnv *menv, uint3
     return type_make(ctx->arena, "Slice", reg, NULL);
 }
 
+static void rewrite_block(MonoCtx *ctx, Stmt **stmts, uint32_t count, MonoEnv *menv,
+                          TypeRef *fn_ret, uint32_t depth);
+
+static TypeRef *rewrite_branch_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
+                                    TypeRef *exp_ty, uint32_t d) {
+    TypeRef *saved_y = ctx->yield_inferred;
+    TypeRef *saved_ye = ctx->yield_exp;
+    bool saved_iy = ctx->in_yield_expr;
+    ctx->yield_inferred = NULL;
+    ctx->yield_exp = exp_ty;
+    ctx->in_yield_expr = true;
+    uint32_t saved = menv->count;
+    Stmt *bs = e->u.branch_stmt;
+    if (bs != NULL) { rewrite_block(ctx, &bs, 1u, menv, ctx->cur_fn_ret, d + 1u); }
+    menv->count = saved;
+    TypeRef *res = exp_ty != NULL ? exp_ty : ctx->yield_inferred;
+    ctx->yield_inferred = saved_y;
+    ctx->yield_exp = saved_ye;
+    ctx->in_yield_expr = saved_iy;
+    return res;
+}
+
 static TypeRef *rewrite_when_or_iso(MonoCtx *ctx, Expr *e, MonoEnv *menv,
                                     TypeRef *exp_ty, uint32_t d) {
     assert(ctx != NULL);
     assert(e != NULL);
     TypeRef *saved_y = ctx->yield_inferred;
+    bool saved_iy = ctx->in_yield_expr;
     ctx->yield_inferred = NULL;
+    ctx->in_yield_expr = false;
     if (e->kind == EX_WHEN) {
         for (uint32_t i = 0u; i < e->u.when_ex.arm_count; i++) {
             uint32_t saved = menv->count;
@@ -1473,6 +1646,7 @@ static TypeRef *rewrite_when_or_iso(MonoCtx *ctx, Expr *e, MonoEnv *menv,
         }
         TypeRef *res = exp_ty != NULL ? exp_ty : ctx->yield_inferred;
         ctx->yield_inferred = saved_y;
+        ctx->in_yield_expr = saved_iy;
         return res;
     }
     uint32_t saved = menv->count;
@@ -1482,6 +1656,7 @@ static TypeRef *rewrite_when_or_iso(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     menv->count = saved;
     TypeRef *yt = inner_exp != NULL ? inner_exp : ctx->yield_inferred;
     ctx->yield_inferred = saved_y;
+    ctx->in_yield_expr = saved_iy;
     if (exp_ty != NULL) { return exp_ty; }
     if (yt != NULL) {
         return type_make(ctx->arena, "Result", yt, type_make(ctx->arena, "Int", NULL, NULL));
@@ -1501,7 +1676,8 @@ static TypeRef *mono_fn_def_type(MonoCtx *ctx, const FnDef *fn) {
         sig->param_types[i] = fn->params[i].type_ref;
     }
     sig->ret_type = fn->ret_type;
-    sig->effects = fn->effects & EFF_PANIC;
+    sig->effects = fn->effects;
+    sig->uses_cown_sync = fn->uses_cown_sync || fn->param_sync_mask != 0u;
     ty->fn_sig = sig;
     return ty;
 }
@@ -1539,11 +1715,15 @@ static TypeRef *rewrite_closure_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     bool open_ret = (cd->ret_annot == NULL && esig != NULL && esig->ret_type == NULL);
     check_callback_return(rt, ctx->dl, e->line, e->col);
     sig->ret_type = rt != NULL ? rt : type_make(ctx->arena, "Unit", NULL, NULL);
-    sig->effects = (cd->eff_annot & EFF_PANIC) | (esig != NULL ? (esig->effects & EFF_PANIC) : 0u);
+    sig->effects = cd->eff_annot | (esig != NULL ? esig->effects : 0u);
+    sig->uses_cown_sync = esig != NULL ? esig->uses_cown_sync : false;
     ty->fn_sig = sig;
     TypeRef *saved_ri = ctx->ret_inferred;
+    TypeRef *saved_fr = ctx->cur_fn_ret;
     ctx->ret_inferred = NULL;
+    ctx->cur_fn_ret = rt;
     rewrite_block(ctx, cd->body, cd->body_count, menv, rt, d + 1u);
+    ctx->cur_fn_ret = saved_fr;
     if (open_ret && ctx->ret_inferred != NULL) {
         sig->ret_type = ctx->ret_inferred;
         check_callback_return(sig->ret_type, ctx->dl, e->line, e->col);
@@ -1588,6 +1768,20 @@ static TypeRef *rewrite_binary_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     if (lt != NULL && is_numeric_scalar_type(lt)) { return lt; }
     if (rt != NULL && is_numeric_scalar_type(rt)) { return rt; }
     return type_make(ctx->arena, "Int", NULL, NULL);
+}
+
+static TypeRef *rewrite_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv, TypeRef *exp_ty, uint32_t d);
+
+static TypeRef *rewrite_ok_err_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
+                                    TypeRef *exp_ty, uint32_t d) {
+    TypeRef *sub_exp = (exp_ty != NULL && strcmp(exp_ty->name, "Result") == 0)
+                           ? (e->kind == EX_OK ? exp_ty->arg0 : exp_ty->arg1) : NULL;
+    TypeRef *wt = rewrite_expr(ctx, e->u.wrap.inner, menv, sub_exp, d + 1u);
+    if (exp_ty != NULL) { return exp_ty; }
+    if (e->kind == EX_OK && wt != NULL) {
+        return type_make(ctx->arena, "Result", wt, type_make(ctx->arena, "Int", NULL, NULL));
+    }
+    return NULL;
 }
 
 static TypeRef *rewrite_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv, TypeRef *exp_ty, uint32_t d) {
@@ -1639,20 +1833,16 @@ static TypeRef *rewrite_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv, TypeRef *exp_
         return (it != NULL && strcmp(it->name, "Result") == 0) ? it->arg0 : NULL;
     }
     if (e->kind == EX_OK || e->kind == EX_ERR) {
-        TypeRef *sub_exp = (exp_ty != NULL && strcmp(exp_ty->name, "Result") == 0)
-                               ? (e->kind == EX_OK ? exp_ty->arg0 : exp_ty->arg1) : NULL;
-        TypeRef *wt = rewrite_expr(ctx, e->u.wrap.inner, menv, sub_exp, d + 1u);
-        if (exp_ty != NULL) { return exp_ty; }
-        if (e->kind == EX_OK && wt != NULL) {
-            return type_make(ctx->arena, "Result", wt, type_make(ctx->arena, "Int", NULL, NULL));
-        }
-        return NULL;
+        return rewrite_ok_err_expr(ctx, e, menv, exp_ty, d);
     }
     if (e->kind == EX_STRUCT_LIT) { return rewrite_struct_lit(ctx, e, menv, exp_ty, d); }
     if (e->kind == EX_ENUM_LIT) { return rewrite_enum_lit(ctx, e, menv, exp_ty, d); }
     if (e->kind == EX_CALL) { return rewrite_call_expr(ctx, e, menv, exp_ty, d); }
     if (e->kind == EX_WHEN || e->kind == EX_ISOLATE) {
         return rewrite_when_or_iso(ctx, e, menv, exp_ty, d);
+    }
+    if (e->kind == EX_IF || e->kind == EX_MATCH) {
+        return rewrite_branch_expr(ctx, e, menv, exp_ty, d);
     }
     if (e->kind == EX_CLOSURE) {
         return rewrite_closure_expr(ctx, e, menv, exp_ty, d);
@@ -1856,7 +2046,8 @@ static void rewrite_block(MonoCtx *ctx, Stmt **stmts, uint32_t count, MonoEnv *m
             TypeRef *rt = rewrite_expr(ctx, st->u.ret_st.value, menv, fn_ret, depth + 1u);
             if (ctx->ret_inferred == NULL && rt != NULL) { ctx->ret_inferred = rt; }
         } else if (st->kind == ST_YIELD) {
-            TypeRef *yt = rewrite_expr(ctx, st->u.yield_st.value, menv, fn_ret, depth + 1u);
+            TypeRef *yexp = ctx->in_yield_expr ? ctx->yield_exp : fn_ret;
+            TypeRef *yt = rewrite_expr(ctx, st->u.yield_st.value, menv, yexp, depth + 1u);
             if (ctx->yield_inferred == NULL && yt != NULL) { ctx->yield_inferred = yt; }
         } else if (st->kind == ST_IF) {
             (void)rewrite_expr(ctx, st->u.if_st.cond, menv, NULL, depth + 1u);
@@ -2003,7 +2194,9 @@ static void mono_pass_once(MonoCtx *ctx) {
             uint32_t bcnt = p->fns[i].body_count;
             TypeRef *rty = p->fns[i].ret_type;
             ctx->cur_origin = p->fns[i].origin_module;
+            ctx->cur_fn_ret = rty;
             rewrite_block(ctx, body, bcnt, &menv, rty, 0u);
+            ctx->cur_fn_ret = NULL;
             ctx->cur_origin = NULL;
         }
         ctx->scratch->offset_bytes = mark;
@@ -2013,7 +2206,9 @@ static void mono_pass_once(MonoCtx *ctx) {
     for (uint32_t i = 0u; i < p->test_count; i++) {
         size_t mark = ctx->scratch->offset_bytes;
         MonoEnv menv = {ctx->scratch, NULL, 0u, 0u};
+        ctx->cur_fn_ret = test_ret;
         rewrite_block(ctx, p->tests[i].body, p->tests[i].body_count, &menv, test_ret, 0u);
+        ctx->cur_fn_ret = NULL;
         ctx->scratch->offset_bytes = mark;
     }
 }

@@ -111,7 +111,6 @@ static void check_map_access_cb(Checker *ck, const Expr *e, Env *env, TypeRef *m
                                 TypeRef *kt, TypeRef *ft, ParamMode m_mode, uint32_t effs) {
     const Expr *fe = e->u.call.args[2].expr;
     const FnTypeSig *sig = ft->fn_sig;
-    check_no_fn_escape(ck, sig->ret_type, "map callback return type", e->line, e->col);
     check_callback_return(sig->ret_type, ck->dl, e->line, e->col);
     if ((sig->effects & EFF_PANIC) != 0u) {
         if ((effs & EFF_PANIC) == 0u) {
@@ -126,6 +125,10 @@ static void check_map_access_cb(Checker *ck, const Expr *e, Env *env, TypeRef *m
         if (fe->kind == EX_FN_REF) {
             const FnDef *ref = find_fn_def(ck->prog, fe->u.fn_ref.mod_name, fe->u.fn_ref.fn_name);
             bad = (ref == NULL || ref->uses_cown_sync);
+        } else if (fe->kind == EX_VAR && !fe->is_const_ref) {
+            const VarBind *vb = env_find(env, fe->u.var_name);
+            bad = (vb == NULL || vb->fn_may_capture || fn_sig_is_unsync(sig) ||
+                   vb->fn_hidden_sync);
         }
         if (bad) {
             diag_add(ck->dl, "R606", e->line, e->col,
@@ -243,7 +246,8 @@ static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
         }
         va->mode = use_take ? MODE_TAKE : MODE_READ;
         TypeRef *vt = check_expr_expect(ck, va->expr, env, ret_ty, effs, va->mode, mt->arg1);
-        if (!type_eq(vt, mt->arg1)) {
+        check_storable_fn_expr(ck, env, va->expr, mt->arg1, "map_put value", va->line, 1u);
+        if (!type_assignable(vt, mt->arg1)) {
             diag_add(ck->dl, "R303", e->line, e->col, "map value type mismatch", "match V");
         }
         return type_make(ck->arena, "Result", &TY_BOOL, &TY_INT);
@@ -388,7 +392,9 @@ static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
     if (strcmp(c, "list_push") == 0) {
         TypeRef *vt = check_expr_expect(ck, e->u.call.args[1].expr, env, ret_ty, effs,
                                         MODE_TAKE, et);
-        if (!type_eq(vt, et)) {
+        check_storable_fn_expr(ck, env, e->u.call.args[1].expr, et, "list_push",
+                               e->line, e->col);
+        if (!type_assignable(vt, et)) {
             diag_add(ck->dl, "R303", e->line, e->col, "list_push value mismatch", "match T");
         }
         return &TY_RES_INT;
@@ -407,7 +413,10 @@ static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
     }
     TypeRef *vt = check_expr_expect(ck, e->u.call.args[2].expr, env, ret_ty, effs,
                                     swap ? MODE_READ : MODE_TAKE, swap ? &TY_INT : et);
-    if (!type_eq(vt, swap ? &TY_INT : et)) {
+    if (!swap) {
+        check_storable_fn_expr(ck, env, e->u.call.args[2].expr, et, "list_set", e->line, e->col);
+    }
+    if (!(swap ? type_eq(vt, &TY_INT) : type_assignable(vt, et))) {
         diag_add(ck->dl, "R303", e->line, e->col, "list argument type mismatch",
                  swap ? "pass an Int index" : "match the element type");
     }

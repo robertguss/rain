@@ -151,6 +151,17 @@ ClosureLoans resolve_borrow_owners(Checker *ck, const Env *env, const TypeRef *t
 
 static bool block_uses_var(Stmt *const *stmts, uint32_t start, uint32_t count, const char *name);
 
+static bool when_expr_uses_var(const Expr *e, const char *name) {
+    for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+        const WhenArm *arm = &e->u.when_ex.arms[a];
+        for (uint32_t c = 0u; c < arm->cown_count; c++) {
+            if (strcmp(arm->cowns[c], name) == 0) { return true; }
+        }
+        if (block_uses_var(arm->body, 0u, arm->body_count, name)) { return true; }
+    }
+    return false;
+}
+
 static bool expr_uses_var(const Expr *e, const char *name) {
     if (e == NULL) { return false; }
     if (e->kind == EX_VAR) { return strcmp(e->u.var_name, name) == 0; }
@@ -192,17 +203,13 @@ static bool expr_uses_var(const Expr *e, const char *name) {
         }
         return false;
     }
-    if (e->kind == EX_WHEN) {
-        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
-            const WhenArm *arm = &e->u.when_ex.arms[a];
-            for (uint32_t c = 0u; c < arm->cown_count; c++) {
-                if (strcmp(arm->cowns[c], name) == 0) { return true; }
-            }
-            if (block_uses_var(arm->body, 0u, arm->body_count, name)) { return true; }
-        }
-    }
+    if (e->kind == EX_WHEN) { return when_expr_uses_var(e, name); }
     if (e->kind == EX_ISOLATE) {
         return block_uses_var(e->u.isolate_ex.body, 0u, e->u.isolate_ex.body_count, name);
+    }
+    if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        Stmt *bs = e->u.branch_stmt;
+        return block_uses_var(&bs, 0u, 1u, name);
     }
     if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
         return block_uses_var(e->u.closure->body, 0u, e->u.closure->body_count, name);
@@ -496,7 +503,7 @@ void check_scope_parent_access(Checker *ck, const VarBind *bind, ParamMode mode,
 
 static void check_when_outer_access(Checker *ck, const VarBind *bind, ParamMode expect_mode,
                                     uint32_t line, uint32_t col) {
-    if (type_is_fn(bind->type_ref)) {
+    if (type_is_fn(bind->type_ref) && bind->fn_may_capture) {
         diag_add(ck->dl, "R601", line, col, "cannot use outer callback inside 'when' block",
                  "create or invoke callbacks outside 'when'");
     } else if (type_has_cown(ck->prog, bind->type_ref, 0u)) {
@@ -528,7 +535,7 @@ void check_var_access_barriers(Checker *ck, const VarBind *bind, ParamMode expec
                  "add variable to spawn [...] capture list");
     }
     if (ck->isolate_depth > 0u && bind->scope_depth < ck->isolate_min_scope) {
-        if (type_is_fn(bind->type_ref)) {
+        if (type_is_fn(bind->type_ref) && (bind->fn_may_capture || bind->fn_hidden_scope)) {
             diag_add(ck->dl, "R608", line, col, "cannot use outer callback inside isolate",
                      "create the callback inside isolate");
         } else if (type_has_cown(ck->prog, bind->type_ref, 0u)) {
@@ -861,7 +868,17 @@ static void fmt_type_ref_d(const TypeRef *t, char *out, size_t cap, uint32_t dep
         if (t->fn_sig->ret_type != NULL) {
             fmt_type_ref_d(t->fn_sig->ret_type, rt, sizeof(rt), depth + 1u);
         }
-        const char *ef = (t->fn_sig->effects & EFF_PANIC) != 0u ? " with Panic" : "";
+        char ef[80] = "";
+        size_t used = 0u;
+        for (const RainEffect *e = RAIN_EFFECTS; e->name != NULL; e++) {
+            if ((t->fn_sig->effects & e->bit) == 0u) { continue; }
+            int n = snprintf(ef + used, sizeof(ef) - used, "%s%s",
+                             used == 0u ? " with " : " + ", e->name);
+            if (n > 0 && (size_t)n < sizeof(ef) - used) { used += (size_t)n; }
+        }
+        if (t->fn_sig->uses_cown_sync && used + 14u < sizeof(ef)) {
+            snprintf(ef + used, sizeof(ef) - used, "%sCownSync", used == 0u ? " with " : " + ");
+        }
         snprintf(out, cap, "fn(%u params) -> %s%s", t->fn_sig->param_count, rt, ef);
         return;
     }
@@ -1084,6 +1101,9 @@ static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env, TypeRef *ret
     if (e->kind == EX_TRY) {
         return check_expr_try_only(ck, e, env, it, eff_ret);
     }
+    check_storable_fn_expr(ck, env, e->u.wrap.inner, inner_want != NULL ? inner_want : it,
+                           e->kind == EX_OK ? "ok(...) payload" : "err(...) payload",
+                           e->line, e->col);
     if (eff_ret == NULL || strcmp(eff_ret->name, "Result") != 0 ||
         eff_ret->arg0 == NULL || eff_ret->arg1 == NULL) {
         diag_add(ck->dl, "R306", e->line, e->col, "ok/err in function not returning Result",
@@ -1255,6 +1275,7 @@ static TypeRef *check_expr_struct_lit(Checker *ck, Expr *e, Env *env,
             }
         }
         TypeRef *got = check_expr_expect(ck, fi->value, env, ret_ty, effs, MODE_TAKE, expected);
+        check_storable_fn_expr(ck, env, fi->value, expected, "struct field", fi->line, 1u);
         if (type_is_linear(ck->prog, got, 0u)) { ck->pending_linear_temps += 1u; }
         check_struct_field_init(ck, sd, fi, expected, got, &rmap);
     }
@@ -1688,15 +1709,6 @@ void check_call_args_cross_conflict(Checker *ck, const Env *env, const Expr *e,
     }
 }
 
-static bool name_in_list(const char *const *list, uint32_t count, const char *target) {
-    for (uint32_t index = 0u; index < count; index++) {
-        if (strcmp(list[index], target) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static void check_call_alias(Checker *ck, ParamMode mode, const char *path, uint32_t line,
                              char reads[][128], uint32_t *rcnt,
                              char writes[][128], uint32_t *wcnt) {
@@ -1962,6 +1974,12 @@ static void check_user_call_arg(Checker *ck, const FnDef *fn, const ParamDef *pd
     check_scoped_cown_escape(ck, fn, at, arg->line);
     if (!bind_user_call_region(ck, fn, pd, arg, at, env, rmap)) { return; }
     TypeRef *expected = type_subst_region(ck->arena, pd->type_ref, rmap, 0u);
+    uint32_t p_idx = (uint32_t)(pd - fn->params);
+    if (p_idx < 64u && (fn->param_escape_mask & (UINT64_C(1) << p_idx)) != 0u) {
+        uint32_t ec = (arg->expr->col > 0u) ? arg->expr->col : 1u;
+        check_storable_fn_expr(ck, env, arg->expr, expected, "escaping fn parameter",
+                               arg->line, ec);
+    }
     bool ok_arg = (pd->mode == MODE_INOUT) ? type_eq(at, expected)
                                            : type_assignable(at, expected);
     if (!ok_arg) {
@@ -1976,6 +1994,7 @@ static void check_user_call_arg(Checker *ck, const FnDef *fn, const ParamDef *pd
 }
 
 static void check_call_effects(Checker *ck, const Expr *e, const FnDef *fn, uint32_t effs) {
+    ck_note_closure_eff(ck, fn->effects, fn->uses_cown_sync, fn->uses_scope);
     uint32_t missing = fn->effects & ~effs;
     if (missing == 0u) { return; }
     char names[96] = "";
@@ -2006,7 +2025,7 @@ static void diag_arg_count(Checker *ck, const Expr *e, const FnDef *fn) {
     diag_add(ck->dl, "R309", e->line, e->col, msg, hint);
 }
 
-static void check_call_param_sync(Checker *ck, const Expr *e, const FnDef *fn) {
+static void check_call_param_sync(Checker *ck, const Expr *e, const FnDef *fn, const Env *env) {
     if (ck->when_depth == 0u || fn->param_sync_mask == 0u) { return; }
     for (uint32_t i = 0u; i < e->u.call.arg_count && i < 64u; i++) {
         if ((fn->param_sync_mask & (UINT64_C(1) << i)) == 0u) { continue; }
@@ -2017,6 +2036,10 @@ static void check_call_param_sync(Checker *ck, const Expr *e, const FnDef *fn) {
             const FnDef *ref = find_fn_def(ck->prog, arg->u.fn_ref.mod_name,
                                            arg->u.fn_ref.fn_name);
             bad = (ref == NULL || ref->uses_cown_sync || ref->param_sync_mask != 0u);
+        } else if (arg->kind == EX_VAR && !arg->is_const_ref) {
+            const VarBind *vb = env_find((Env *)env, arg->u.var_name);
+            bad = (vb == NULL || !type_is_fn(vb->type_ref) || vb->fn_may_capture ||
+                   fn_sig_is_unsync(vb->type_ref->fn_sig) || vb->fn_hidden_sync);
         }
         if (bad) {
             char msg[180];
@@ -2067,7 +2090,7 @@ TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRe
     ck->pending_linear_temps = saved_pend;
     check_call_args_cross_conflict(ck, env, e, fn);
     check_call_closure_loans(ck, env, e, fn, callee);
-    check_call_param_sync(ck, e, fn);
+    check_call_param_sync(ck, e, fn, env);
     return type_subst_region(ck->arena, fn->ret_type, &rmap, 0u);
 }
 
@@ -2214,6 +2237,8 @@ static TypeRef *check_expr_array_lit(Checker *ck, Expr *e, Env *env, TypeRef *re
             diag_add(ck->dl, "R303", e->u.array_lit.elems[i]->line, e->u.array_lit.elems[i]->col,
                      "array literal element type mismatch", "all array elements must match T");
         }
+        check_storable_fn_expr(ck, env, e->u.array_lit.elems[i], first_ty, "array literal",
+                               e->u.array_lit.elems[i]->line, e->u.array_lit.elems[i]->col);
     }
     ck->pending_linear_temps = saved_pend;
     if (type_forbidden_in_container(ck->prog, first_ty)) {
@@ -2250,6 +2275,8 @@ static TypeRef *check_expr_array_repeat(Checker *ck, Expr *e, Env *env, TypeRef 
     TypeRef *vt = check_expr_expect(ck, e->u.array_repeat.value, env, ret_ty, effs,
                                     MODE_TAKE, elem_want);
     if (elem_want != NULL && type_assignable(vt, elem_want)) { vt = (TypeRef *)elem_want; }
+    check_storable_fn_expr(ck, env, e->u.array_repeat.value, vt, "array repeat literal",
+                           e->line, e->col);
     if (type_forbidden_in_container(ck->prog, vt)) {
         diag_add(ck->dl, "R303", e->line, e->col,
                  "fixed array element type cannot be linear, closure, or region-borrowed",
@@ -2271,9 +2298,14 @@ static TypeRef *check_expr_array_repeat(Checker *ck, Expr *e, Env *env, TypeRef 
 TypeRef *check_expr_expect(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                            uint32_t effs, ParamMode expect_mode, const TypeRef *want_ty) {
     const TypeRef *saved = ck->expected_val_type;
+    const FnTypeSig *saved_fn = ck->expected_fn_sig;
     ck->expected_val_type = want_ty;
+    if (want_ty != NULL && want_ty->fn_sig != NULL) {
+        ck->expected_fn_sig = want_ty->fn_sig;
+    }
     TypeRef *res = check_expr(ck, e, env, ret_ty, effs, expect_mode);
     ck->expected_val_type = saved;
+    ck->expected_fn_sig = saved_fn;
     return res;
 }
 
@@ -2342,6 +2374,10 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
             res = check_expr_isolate(ck, e, env, ret_ty, effs,
                                      env->count > 0u ? env->items[env->count - 1u].scope_depth
                                                      : 0u);
+            break;
+        case EX_IF:
+        case EX_MATCH:
+            res = check_expr_branch(ck, e, env, ret_ty, effs, want_ty);
             break;
         case EX_CLOSURE: res = check_expr_closure(ck, e, env, effs); break;
         case EX_FN_REF: res = e->resolved_type != NULL ? e->resolved_type : &TY_UNIT; break;
@@ -2457,7 +2493,8 @@ Env *env_clone(Checker *ck, const Env *src) {
     copy->items = NULL;
     copy->cap = 0u;
     if (src->count > 0u) {
-        uint32_t cap = src->count < 16u ? 16u : src->count;
+        uint32_t cap = src->count + RAIN_VARIANT_ARG_MAX;
+        if (cap < 16u) { cap = 16u; }
         copy->items = (VarBind *)arena_alloc(&ck->env_arena, sizeof(VarBind) * (size_t)cap);
         memcpy(copy->items, src->items, sizeof(VarBind) * (size_t)src->count);
         copy->cap = cap;
@@ -2470,8 +2507,8 @@ Env *env_clone(Checker *ck, const Env *src) {
     return copy;
 }
 
-static bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
-                          uint32_t effs, uint32_t scope_depth) {
+bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                   uint32_t effs, uint32_t scope_depth) {
     TypeRef *ct = check_expr(ck, st->u.if_st.cond, env, ret_ty, effs, MODE_READ);
     if (!type_eq(ct, &TY_BOOL)) {
         diag_add(ck->dl, "R304", st->line, st->col, "if condition must be Bool",
@@ -2528,13 +2565,14 @@ static bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     return tret && eret;
 }
 
-bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
-                               uint32_t effs, uint32_t *out_missing_eff) {
+bool match_builtin_with_closer(Checker *ck, const char *close_mod, const char *close_fn,
+                               const TypeRef *t, uint32_t effs, uint32_t *out_missing_eff) {
     *out_missing_eff = 0u;
     if (close_mod[0] != '\0') { return false; }
     const BuiltinSpec *spec = builtin_spec_find(close_fn);
     if (spec == NULL || spec->closer_type == NULL) { return false; }
     if (strcmp(spec->closer_type, t->name) != 0) { return false; }
+    ck_note_closure_eff(ck, spec->effect, (spec->flags & BF_BLOCKS_WHEN) != 0u, false);
     if (spec->effect != 0u && (effs & spec->effect) == 0u) { *out_missing_eff = spec->effect; }
     return true;
 }
@@ -2554,6 +2592,9 @@ void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
     }
     bool valid = cfn != NULL && cfn->param_count == 1u &&
                  cfn->params[0].mode == MODE_TAKE && type_eq(cfn->params[0].type_ref, res_ty);
+    if (cfn != NULL) {
+        ck_note_closure_eff(ck, cfn->effects, cfn->uses_cown_sync, cfn->uses_scope);
+    }
     if (!valid) {
         diag_add(ck->dl, "R204", line, col, "invalid close function for managed resource",
                  "close function must take 1 'take' parameter of the resource type");
@@ -2588,7 +2629,7 @@ static bool check_stmt_with(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                  "pass the with-bound variable to close");
     }
     uint32_t missing_eff = 0u;
-    bool is_builtin_close = match_builtin_with_closer(st->u.with_st.close_mod,
+    bool is_builtin_close = match_builtin_with_closer(ck, st->u.with_st.close_mod,
                                                       st->u.with_st.close_fn,
                                                       t, effs, &missing_eff);
     if (is_builtin_close && missing_eff != 0u) {
@@ -2691,7 +2732,9 @@ static void check_spawn_loan(Checker *ck, Env *env, const VarBind *ob, const Spa
 
 static bool check_spawn_capture(Checker *ck, Env *env, VarBind *ob, const SpawnCapture *cap,
                                 uint32_t effs) {
-    check_no_fn_escape(ck, ob->type_ref, "spawn capture", cap->line, 1u);
+    Expr ve = {.kind = EX_VAR, .line = cap->line, .col = 1u, .resolved_type = ob->type_ref};
+    memcpy(ve.u.var_name, ob->name, RAIN_IDENT_LEN_MAX);
+    check_storable_fn_expr(ck, env, &ve, ob->type_ref, "spawn capture", cap->line, 1u);
     if (cap->is_take) {
         if (type_has_any_region(ck->prog, ob->type_ref)) {
             diag_add(ck->dl, "R101", cap->line, 1u, "cannot transfer a region-bound capture",
@@ -2762,6 +2805,7 @@ static void bind_spawn_capture(Checker *ck, Env *env, Env *child, SpawnCapture *
 
 static void check_spawn_body(Checker *ck, SpawnBlock *sb, Env *env, TypeRef *ret_ty,
                              uint32_t effs, uint32_t scope_depth) {
+    ck_note_closure_eff(ck, 0u, true, true);
     ParallelScope *frame = ck->parallel_scope;
     if (frame == NULL || frame->closure_depth != ck->closure_depth ||
         ck->when_depth > 0u || ck->isolate_depth > 0u) {
@@ -2797,6 +2841,7 @@ static void check_spawn_body(Checker *ck, SpawnBlock *sb, Env *env, TypeRef *ret
 
 static bool check_stmt_scope(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                              uint32_t effs, uint32_t scope_depth) {
+    ck_note_closure_eff(ck, 0u, true, true);
     if (ck->when_depth > 0u || ck->isolate_depth > 0u) {
         diag_add(ck->dl, ck->when_depth > 0u ? "R606" : "R608", st->line, st->col,
                  "cannot start 'scope' inside when or isolate",
@@ -3129,8 +3174,16 @@ static bool check_stmt_handle(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     } else {
         ck->managed_depth += 1u;
     }
+    uint32_t prev_lh[RAIN_AST_DEPTH_MAX];
+    for (uint32_t i = 0u; i < ck->closure_depth; i++) {
+        prev_lh[i] = ck->closure_stack[i].local_handled_effs;
+        ck->closure_stack[i].local_handled_effs |= added;
+    }
     bool hret = check_block(ck, st->u.handle_st.body, st->u.handle_st.body_count,
                             henv, ret_ty, effs | added, scope_depth + 1u);
+    for (uint32_t i = 0u; i < ck->closure_depth; i++) {
+        ck->closure_stack[i].local_handled_effs = prev_lh[i];
+    }
     if (bumped) { ck->managed_depth -= 1u; }
     if (!hret) {
         check_unconsumed_from(ck, henv, env->count, st->line, "handle block exit");
@@ -3200,8 +3253,11 @@ static void check_stmt_let(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     ck->expected_fn_sig = (annot != NULL) ? annot->fn_sig : NULL;
     TypeRef *t = check_expr_expect(ck, st->u.let_st.init, env, init_ret, effs, MODE_TAKE, annot);
     ck->expected_fn_sig = saved_exp;
-    if (st->u.let_st.is_mut) {
-        check_no_fn_escape(ck, t, "mutable 'var' binding", st->line, st->col);
+    if (st->u.let_st.is_mut || annot != NULL) {
+        check_storable_fn_expr(ck, env, st->u.let_st.init, annot != NULL ? annot : t,
+                               st->u.let_st.is_mut ? "mutable 'var' binding"
+                                                   : "typed fn(...) binding",
+                               st->line, st->col);
     }
     bool cown_erase = annot != NULL && strcmp(t->name, "Cown") == 0 && t->arg1 != NULL &&
                       strcmp(annot->name, "Cown") == 0 && annot->arg1 == NULL;
@@ -3260,7 +3316,8 @@ static bool check_stmt_return(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, 
     TypeRef *exp_ret = (ret_ty == NULL && ck->infer_ret_slot != NULL)
                            ? *ck->infer_ret_slot : ret_ty;
     TypeRef *t = check_expr_expect(ck, st->u.ret_st.value, env, exp_ret, effs, MODE_TAKE, exp_ret);
-    check_no_fn_escape(ck, t, "return", st->line, st->col);
+    check_storable_fn_expr(ck, env, st->u.ret_st.value, exp_ret != NULL ? exp_ret : t,
+                           "return", st->line, st->col);
     const char *ret_reg = type_find_local_region(ck->prog, t, 0u);
     if (ret_reg != NULL) {
         char msg[180];
@@ -3478,6 +3535,11 @@ typedef struct {
 } CgCallSite;
 
 typedef struct {
+    const char *name;
+    bool may_sync;
+} CgLocal;
+
+typedef struct {
     RainArena *arena;
     const Program *prog;
     uint32_t *impl_base;
@@ -3491,7 +3553,7 @@ typedef struct {
     CgCallSite *sites;
     uint32_t site_count;
     uint32_t site_cap;
-    const char **locals;
+    CgLocal *locals;
     uint32_t local_count;
     uint32_t local_cap;
     const ParamDef *cur_params;
@@ -3527,20 +3589,32 @@ static void cg_add_edge(CgBuild *b, uint32_t from, uint32_t to, uint8_t mask) {
     b->head[from] = id;
 }
 
-static bool cg_local_push(CgBuild *b, const char *name) {
+static bool cg_local_push(CgBuild *b, const char *name, bool may_sync) {
     if (b->local_count >= b->local_cap) {
-        const char **next = (const char **)arena_grow_array(
+        CgLocal *next = (CgLocal *)arena_grow_array(
             b->arena, b->locals, b->local_count, &b->local_cap,
-            sizeof(const char *), RAIN_TABLE_HARD_MAX);
+            sizeof(CgLocal), RAIN_TABLE_HARD_MAX);
         if (next == NULL) { return false; }
         b->locals = next;
     }
-    b->locals[b->local_count++] = name;
+    b->locals[b->local_count++] = (CgLocal){name, may_sync};
     return true;
 }
 
 static bool cg_is_local(const CgBuild *b, const char *name) {
-    return name_in_list(b->locals, b->local_count, name);
+    for (uint32_t i = b->local_count; i > 0u; i--) {
+        if (strcmp(b->locals[i - 1u].name, name) == 0) { return true; }
+    }
+    return false;
+}
+
+static bool cg_local_may_sync(const CgBuild *b, const char *name) {
+    for (uint32_t i = b->local_count; i > 0u; i--) {
+        if (strcmp(b->locals[i - 1u].name, name) == 0) {
+            return b->locals[i - 1u].may_sync;
+        }
+    }
+    return false;
 }
 
 static uint32_t cg_param_index(const CgBuild *b, const char *name) {
@@ -3622,7 +3696,7 @@ static void cg_visit_params(CgBuild *b, const ParamDef *params, uint32_t n,
     uint32_t base = b->local_count;
     for (uint32_t i = 0u; i < n; i++) {
         if (params[i].type_ref != NULL && !type_is_fn(params[i].type_ref)) { continue; }
-        if (!cg_local_push(b, params[i].name)) {
+        if (!cg_local_push(b, params[i].name, true)) {
             b->flags[b->cur_node] |= (CG_SYNC | CG_SCOPE);
             b->local_count = base;
             return;
@@ -3652,8 +3726,9 @@ static void cg_visit_call(CgBuild *b, const Expr *e) {
     uint32_t pidx = (e->u.call.callee_mod[0] == '\0') ? cg_param_index(b, c) : UINT32_MAX;
     if (pidx < 64u) {
         b->param_sync[b->cur_node] |= (UINT64_C(1) << pidx);
-    } else if (e->u.call.is_closure_call ||
-               (e->u.call.callee_mod[0] == '\0' && cg_is_local(b, c))) {
+    } else if (e->u.call.is_closure_call) {
+        if (e->u.call.closure_is_unsync) { b->flags[b->cur_node] |= CG_SYNC; }
+    } else if (e->u.call.callee_mod[0] == '\0' && cg_local_may_sync(b, c)) {
         b->flags[b->cur_node] |= CG_SYNC;
     }
     bool is_me = e->u.call.callee_mod[0] == '\0' &&
@@ -3704,6 +3779,31 @@ static void cg_visit_call(CgBuild *b, const Expr *e) {
             cg_add_edge(b, cg_fn_node(b->prog, hf), b->cur_node, CG_SYNC | CG_SCOPE);
         }
     }
+}
+
+static void cg_visit_ctrl_expr(CgBuild *b, const Expr *e) {
+    if (e->kind == EX_WHEN) {
+        b->flags[b->cur_node] |= CG_SYNC;
+        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+            cg_visit_block(b, e->u.when_ex.arms[a].body, e->u.when_ex.arms[a].body_count);
+        }
+        return;
+    }
+    if (e->kind == EX_ISOLATE) {
+        cg_visit_block(b, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+        return;
+    }
+    if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        Stmt *bs = e->u.branch_stmt;
+        cg_visit_block(b, &bs, 1u);
+        return;
+    }
+    if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
+        cg_visit_params(b, e->u.closure->params, e->u.closure->param_count,
+                        e->u.closure->body, e->u.closure->body_count);
+        return;
+    }
+    if (e->kind == EX_CALL) { cg_visit_call(b, e); }
 }
 
 static void cg_visit_expr(CgBuild *b, const Expr *e) {
@@ -3757,23 +3857,7 @@ static void cg_visit_expr(CgBuild *b, const Expr *e) {
         cg_visit_expr(b, e->u.array_repeat.count_expr);
         return;
     }
-    if (e->kind == EX_WHEN) {
-        b->flags[b->cur_node] |= CG_SYNC;
-        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
-            cg_visit_block(b, e->u.when_ex.arms[a].body, e->u.when_ex.arms[a].body_count);
-        }
-        return;
-    }
-    if (e->kind == EX_ISOLATE) {
-        cg_visit_block(b, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
-        return;
-    }
-    if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
-        cg_visit_params(b, e->u.closure->params, e->u.closure->param_count,
-                        e->u.closure->body, e->u.closure->body_count);
-        return;
-    }
-    if (e->kind == EX_CALL) { cg_visit_call(b, e); }
+    cg_visit_ctrl_expr(b, e);
 }
 
 static void cg_visit_stmt_extra(CgBuild *b, const Stmt *st) {
@@ -3861,7 +3945,19 @@ static void cg_visit_block(CgBuild *b, Stmt *const *stmts, uint32_t count) {
         const Stmt *st = stmts[i];
         cg_visit_stmt(b, st);
         if (st->kind == ST_LET && cg_maybe_fn_init(b, st->u.let_st.init)) {
-            if (!cg_local_push(b, st->u.let_st.name)) {
+            bool ms = true;
+            const TypeRef *at = st->u.let_st.annot_type;
+            const Expr *in = st->u.let_st.init;
+            const FnDef *ir = cg_flag_ref(b, in);
+            if (at != NULL && type_is_fn(at)) {
+                ms = fn_sig_is_unsync(at->fn_sig);
+            } else if (in->kind == EX_CLOSURE) {
+                ms = false;
+            } else if (ir != NULL) {
+                cg_add_edge(b, cg_fn_node(b->prog, ir), b->cur_node, CG_SYNC | CG_SCOPE);
+                ms = cg_fn_has_fn_param(ir);
+            }
+            if (!cg_local_push(b, st->u.let_st.name, ms)) {
                 b->flags[b->cur_node] |= (CG_SYNC | CG_SCOPE);
                 break;
             }
@@ -3929,6 +4025,9 @@ static bool cg_site_step(CgBuild *b, FnDef **nodes) {
             if (!bad) {
                 uint32_t rid = cg_fn_node(b->prog, ref);
                 bad = ((b->flags[rid] & CG_SYNC) != 0u || b->param_sync[rid] != 0u);
+            } else if (arg->kind != EX_VAR && arg->resolved_type != NULL &&
+                       type_is_fn(arg->resolved_type)) {
+                bad = fn_sig_is_unsync(arg->resolved_type->fn_sig);
             }
             if (bad && (b->flags[u] & CG_SYNC) == 0u) {
                 b->flags[u] |= CG_SYNC;
@@ -4021,6 +4120,8 @@ static uint32_t cg_init_nodes(RainArena *sc, Program *prog, FnDef ***out_nodes,
     return total;
 }
 
+static void compute_param_escapes(Program *prog);
+
 void compute_sync_callgraph(RainArena *arena, Program *prog) {
     assert(arena != NULL);
     assert(prog != NULL);
@@ -4072,6 +4173,7 @@ void compute_sync_callgraph(RainArena *arena, Program *prog) {
             }
         }
     }
+    compute_param_escapes(prog);
 }
 
 static bool region_param_declared(const char (*rparams)[RAIN_IDENT_LEN_MAX], uint32_t rcount,
@@ -4243,10 +4345,6 @@ static void check_decl_array_wf(Checker *ck, const TypeRef *ty, uint32_t line, u
         diag_add(ck->dl, "R303", line, 1u,
                  "fixed array length must be between 1 and 65536", "use 1 <= N <= 65536");
     }
-    if (type_has_fn(ck->prog, ty->arg0, 0u)) {
-        check_no_fn_escape(ck, ty->arg0, "array element type", line, 1u);
-        return;
-    }
     if (type_forbidden_in_container(ck->prog, ty->arg0)) {
         diag_add(ck->dl, "R303", line, 1u,
                  "fixed array element type cannot be linear or region-borrowed",
@@ -4311,24 +4409,16 @@ static void check_decl_map_set_wf(Checker *ck, const TypeRef *ty, uint32_t ac,
 static void check_decl_fn_type_wf(Checker *ck, const TypeRef *ty,
                                   const char (*rparams)[RAIN_IDENT_LEN_MAX], uint32_t rcount,
                                   bool allow_cown_reg, uint32_t line, uint32_t depth) {
-    if (!allow_cown_reg || depth > 0u) {
-        check_no_fn_escape(ck, ty, "type declaration", line, 1u);
-        return;
-    }
     const FnTypeSig *sig = ty->fn_sig;
     for (uint32_t i = 0u; i < sig->param_count; i++) {
-        check_decl_type_wf(ck, sig->param_types[i], rparams, rcount, true, line, 0u);
+        check_decl_type_wf(ck, sig->param_types[i], rparams, rcount,
+                           allow_cown_reg, line, depth + 1u);
     }
-    check_no_fn_escape(ck, sig->ret_type, "fn return type", line, 1u);
     check_decl_type_wf(ck, sig->ret_type, rparams, rcount, false, line, depth + 1u);
 }
 
 static void check_decl_container_wf(Checker *ck, const TypeRef *ty, uint32_t ac,
                                     uint32_t line, uint32_t depth) {
-    if (ac == 1u && ty->arg0 != NULL && type_has_fn(ck->prog, ty->arg0, 0u)) {
-        check_no_fn_escape(ck, ty->arg0, "container element type", line, 1u);
-        return;
-    }
     if (ac != 1u || ty->arg0 == NULL || type_forbidden_in_container(ck->prog, ty->arg0)) {
         diag_add(ck->dl, "R303", line, 1u,
                  "container element type cannot be linear or region-borrowed",
@@ -4393,8 +4483,6 @@ static void check_decl_type_wf(Checker *ck, const TypeRef *ty,
             diag_add(ck->dl, "R303", line, 1u, "Result requires (OkType, ErrType)", "Result(T, E)");
             return;
         }
-        check_no_fn_escape(ck, ty->arg0, "Result type", line, 1u);
-        check_no_fn_escape(ck, ty->arg1, "Result type", line, 1u);
         check_decl_type_wf(ck, ty->arg0, rparams, rcount, allow_cown_reg, line, depth + 1u);
         check_decl_type_wf(ck, ty->arg1, rparams, rcount, allow_cown_reg, line, depth + 1u);
         return;
@@ -4568,6 +4656,8 @@ static void check_one_fn(Checker *ck, FnDef *fn) {
         b.is_arena_handle = type_has_arena_handle(ck->prog, fn->params[p].type_ref, 0u);
         b.param_mode = fn->params[p].mode;
         b.is_param = true;
+        b.fn_may_capture = type_is_fn(b.type_ref) && p < 64u &&
+                           ((fn->param_escape_mask & (UINT64_C(1) << p)) == 0u);
         env_push(ck, &env, b, fn->params[p].line);
     }
     for (uint32_t p = 0u; p < env.count; p++) {
@@ -4625,6 +4715,9 @@ static void check_post_sync_call(const Program *prog, DiagList *dl, const Expr *
         if (arg->kind == EX_FN_REF) {
             const FnDef *ref = find_fn_def(prog, arg->u.fn_ref.mod_name, arg->u.fn_ref.fn_name);
             bad = (ref == NULL || ref->uses_cown_sync || ref->param_sync_mask != 0u);
+        } else if (arg->kind != EX_VAR && arg->resolved_type != NULL &&
+                   type_is_fn(arg->resolved_type)) {
+            bad = fn_sig_is_unsync(arg->resolved_type->fn_sig);
         }
         if (bad) {
             diag_add(dl, "R606", e->line, e->col,
@@ -4676,12 +4769,23 @@ static void check_post_sync_expr(const Program *prog, DiagList *dl, const Expr *
     } else if (e->kind == EX_ISOLATE) {
         check_post_sync_block(prog, dl, e->u.isolate_ex.body,
                               e->u.isolate_ex.body_count, in_when, true);
+    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        Stmt *bs = e->u.branch_stmt;
+        check_post_sync_block(prog, dl, &bs, 1u, in_when, in_iso);
     } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
         check_post_sync_block(prog, dl, e->u.closure->body,
                               e->u.closure->body_count, in_when, in_iso);
     } else if (e->kind == EX_FN_REF) {
         check_post_sync_fn(prog, dl, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name,
                            e->line, e->col, in_when, in_iso);
+        if (e->u.fn_ref.sync_required) {
+            const FnDef *rf = find_fn_def(prog, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name);
+            if (rf != NULL && (rf->uses_cown_sync || rf->param_sync_mask != 0u)) {
+                diag_add(dl, "R606", e->line, e->col,
+                         "sync fn(...) pointer cannot bind function transitively using cown sync",
+                         "annotate fn(...) type with blocking effect or 'with CownSync'");
+            }
+        }
     } else if (e->kind == EX_CALL) {
         check_post_sync_call(prog, dl, e, in_when, in_iso);
     }
@@ -4948,6 +5052,9 @@ static void resolve_early_expr(EarlyArrayCtx *ctx, Expr *e, uint32_t depth) {
         }
     } else if (e->kind == EX_ISOLATE) {
         resolve_early_block(ctx, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        Stmt *bs = e->u.branch_stmt;
+        resolve_early_block(ctx, &bs, 1u);
     } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
         for (uint32_t i = 0u; i < e->u.closure->param_count; i++) {
             resolve_early_type(ctx, e->u.closure->params[i].type_ref, e->line, 0u);
@@ -5091,6 +5198,292 @@ void resolve_early_consts_and_arrays(RainArena *arena, Program *prog, DiagList *
     ctx.tcount = 0u;
     for (uint32_t t = 0u; t < prog->test_count; t++) {
         resolve_early_block(&ctx, prog->tests[t].body, prog->tests[t].body_count);
+    }
+}
+
+typedef struct {
+    const Program *prog;
+    const char *origin;
+    const char *names[64];
+    uint64_t bits[64];
+    uint32_t count;
+    uint64_t escaped;
+} PeCtx;
+
+static uint64_t pe_lookup(const PeCtx *c, const char *name) {
+    for (uint32_t i = c->count; i > 0u; i--) {
+        if (strcmp(c->names[i - 1u], name) == 0) { return c->bits[i - 1u]; }
+    }
+    return 0u;
+}
+
+static void pe_push(PeCtx *c, const char *name, uint64_t bits) {
+    if (c->count < 64u) {
+        c->names[c->count] = name;
+        c->bits[c->count] = bits;
+        c->count += 1u;
+    } else if (bits != 0u) {
+        c->escaped |= bits;
+    }
+}
+
+static bool pe_arg_escapes(const PeCtx *c, const Expr *e, uint32_t j) {
+    if (j >= 64u) { return true; }
+    const char *m = e->u.call.callee_mod;
+    const char *fn = e->u.call.callee;
+    if (m[0] == '\0') {
+        if (pe_lookup(c, fn) != 0u) { return true; }
+        if (strcmp(fn, "map_err") == 0 && e->u.call.arg_count == 2u && j == 1u) {
+            return false;
+        }
+        if ((strcmp(fn, "map_with") == 0 || strcmp(fn, "map_modify") == 0) &&
+            e->u.call.arg_count == 3u && j == 2u) {
+            return false;
+        }
+    }
+    const FnDef *cf = find_fn_def(c->prog, m, fn);
+    if (cf == NULL && m[0] == '\0' && c->origin != NULL && c->origin[0] != '\0') {
+        cf = find_fn_def(c->prog, c->origin, fn);
+    }
+    if (cf != NULL) {
+        return (cf->param_escape_mask & (UINT64_C(1) << j)) != 0u;
+    }
+    if (m[0] != '\0' && find_trait_def(c->prog, m) != NULL) {
+        bool any = false;
+        for (uint32_t i = 0u; i < c->prog->impl_count; i++) {
+            if (strcmp(c->prog->impls[i].trait_name, m) != 0) { continue; }
+            for (uint32_t k = 0u; k < c->prog->impls[i].method_count; k++) {
+                if (strcmp(c->prog->impls[i].methods[k].name, fn) != 0) { continue; }
+                any = true;
+                if ((c->prog->impls[i].methods[k].param_escape_mask &
+                     (UINT64_C(1) << j)) != 0u) {
+                    return true;
+                }
+            }
+        }
+        if (any) { return false; }
+    }
+    return true;
+}
+
+static void pe_visit_block(PeCtx *c, Stmt *const *stmts, uint32_t count);
+
+static void pe_visit_expr(PeCtx *c, const Expr *e);
+
+static void pe_visit_expr_compound(PeCtx *c, const Expr *e) {
+    if (e->kind == EX_ARRAY_REPEAT) {
+        pe_visit_expr(c, e->u.array_repeat.value);
+        pe_visit_expr(c, e->u.array_repeat.count_expr);
+    } else if (e->kind == EX_WHEN) {
+        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+            pe_visit_block(c, e->u.when_ex.arms[a].body, e->u.when_ex.arms[a].body_count);
+        }
+    } else if (e->kind == EX_ISOLATE) {
+        pe_visit_block(c, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        Stmt *bs = e->u.branch_stmt;
+        pe_visit_block(c, &bs, 1u);
+    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
+        uint32_t sv = c->count;
+        for (uint32_t i = 0u; i < e->u.closure->param_count; i++) {
+            pe_push(c, e->u.closure->params[i].name, 0u);
+        }
+        pe_visit_block(c, e->u.closure->body, e->u.closure->body_count);
+        c->count = sv;
+    } else if (e->kind == EX_CALL) {
+        for (uint32_t j = 0u; j < e->u.call.arg_count; j++) {
+            const Expr *arg = e->u.call.args[j].expr;
+            if (!pe_arg_escapes(c, e, j) && arg->kind == EX_VAR && !arg->is_const_ref) {
+                continue;
+            }
+            pe_visit_expr(c, arg);
+        }
+    }
+}
+
+static void pe_visit_expr(PeCtx *c, const Expr *e) {
+    if (e == NULL) { return; }
+    if (e->kind == EX_VAR && !e->is_const_ref) {
+        c->escaped |= pe_lookup(c, e->u.var_name);
+    } else if (e->kind == EX_FIELD) {
+        pe_visit_expr(c, e->u.field.base);
+    } else if (e->kind == EX_INDEX) {
+        pe_visit_expr(c, e->u.index_expr.base);
+        pe_visit_expr(c, e->u.index_expr.index);
+    } else if (e->kind == EX_SUBSLICE) {
+        pe_visit_expr(c, e->u.subslice.base);
+        pe_visit_expr(c, e->u.subslice.start);
+        pe_visit_expr(c, e->u.subslice.end);
+    } else if (e->kind == EX_UNARY) {
+        pe_visit_expr(c, e->u.unary.operand);
+    } else if (e->kind == EX_BINARY) {
+        pe_visit_expr(c, e->u.binary.lhs);
+        pe_visit_expr(c, e->u.binary.rhs);
+    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
+        pe_visit_expr(c, e->u.wrap.inner);
+    } else if (e->kind == EX_STRUCT_LIT) {
+        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
+            pe_visit_expr(c, e->u.slit.inits[i].value);
+        }
+    } else if (e->kind == EX_ENUM_LIT) {
+        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
+            pe_visit_expr(c, e->u.elit.args[i]);
+        }
+    } else if (e->kind == EX_ARRAY_LIT) {
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            pe_visit_expr(c, e->u.array_lit.elems[i]);
+        }
+    } else {
+        pe_visit_expr_compound(c, e);
+    }
+}
+
+static void pe_visit_stmt_extra(PeCtx *c, const Stmt *st) {
+    if (st->kind == ST_MATCH) {
+        pe_visit_expr(c, st->u.match_st.scrutinee);
+        for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
+            uint32_t sv = c->count;
+            for (uint32_t b = 0u; b < st->u.match_st.arms[a].bind_count; b++) {
+                if (!st->u.match_st.arms[a].is_discard[b]) {
+                    pe_push(c, st->u.match_st.arms[a].binds[b], 0u);
+                }
+            }
+            pe_visit_block(c, st->u.match_st.arms[a].body, st->u.match_st.arms[a].body_count);
+            c->count = sv;
+        }
+    } else if (st->kind == ST_WITH) {
+        pe_visit_expr(c, st->u.with_st.init);
+        uint32_t sv = c->count;
+        pe_push(c, st->u.with_st.name, 0u);
+        pe_visit_block(c, st->u.with_st.body, st->u.with_st.body_count);
+        c->count = sv;
+    } else if (st->kind == ST_WITH_COWN) {
+        pe_visit_expr(c, st->u.with_cown_st.init);
+        uint32_t sv = c->count;
+        pe_push(c, st->u.with_cown_st.name, 0u);
+        pe_visit_block(c, st->u.with_cown_st.body, st->u.with_cown_st.body_count);
+        c->count = sv;
+    } else if (st->kind == ST_WHEN) {
+        for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+            pe_visit_block(c, st->u.when_st.arms[a].body, st->u.when_st.arms[a].body_count);
+        }
+    } else if (st->kind == ST_SCOPE) {
+        pe_visit_block(c, st->u.scope_st.body, st->u.scope_st.body_count);
+    } else if (st->kind == ST_SPAWN) {
+        for (uint32_t i = 0u; i < st->u.spawn_st->capture_count; i++) {
+            c->escaped |= pe_lookup(c, st->u.spawn_st->captures[i].name);
+        }
+        pe_visit_block(c, st->u.spawn_st->body, st->u.spawn_st->body_count);
+    } else if (st->kind == ST_HANDLE) {
+        pe_visit_block(c, st->u.handle_st.body, st->u.handle_st.body_count);
+    }
+}
+
+static void pe_visit_block(PeCtx *c, Stmt *const *stmts, uint32_t count) {
+    uint32_t sv = c->count;
+    for (uint32_t i = 0u; i < count; i++) {
+        const Stmt *st = stmts[i];
+        if (st->kind == ST_LET) {
+            const Expr *in = st->u.let_st.init;
+            if (!st->u.let_st.is_mut && st->u.let_st.annot_type == NULL &&
+                in->kind == EX_VAR && !in->is_const_ref) {
+                pe_push(c, st->u.let_st.name, pe_lookup(c, in->u.var_name));
+            } else {
+                pe_visit_expr(c, in);
+                pe_push(c, st->u.let_st.name, 0u);
+            }
+        } else if (st->kind == ST_UNPACK) {
+            pe_visit_expr(c, st->u.unpack_st.init);
+            for (uint32_t b = 0u; b < st->u.unpack_st.bind_count; b++) {
+                if (!st->u.unpack_st.binds[b].is_discard) {
+                    pe_push(c, st->u.unpack_st.binds[b].bind_name, 0u);
+                }
+            }
+        } else if (st->kind == ST_ASSIGN) {
+            pe_visit_expr(c, st->u.assign_st.lhs);
+            pe_visit_expr(c, st->u.assign_st.value);
+        } else if (st->kind == ST_DISCARD) {
+            pe_visit_expr(c, st->u.discard_st.value);
+        } else if (st->kind == ST_RETURN) {
+            pe_visit_expr(c, st->u.ret_st.value);
+        } else if (st->kind == ST_YIELD) {
+            pe_visit_expr(c, st->u.yield_st.value);
+        } else if (st->kind == ST_CALL) {
+            pe_visit_expr(c, st->u.call_st.call_expr);
+        } else if (st->kind == ST_IF) {
+            pe_visit_expr(c, st->u.if_st.cond);
+            pe_visit_block(c, st->u.if_st.then_stmts, st->u.if_st.then_count);
+            pe_visit_block(c, st->u.if_st.else_stmts, st->u.if_st.else_count);
+        } else if (st->kind == ST_WHILE) {
+            pe_visit_expr(c, st->u.while_st.cond);
+            pe_visit_block(c, st->u.while_st.body, st->u.while_st.body_count);
+        } else if (st->kind == ST_FOR_RANGE) {
+            pe_visit_expr(c, st->u.for_range_st.start);
+            pe_visit_expr(c, st->u.for_range_st.end);
+            uint32_t lv = c->count;
+            pe_push(c, st->u.for_range_st.var_name, 0u);
+            pe_visit_block(c, st->u.for_range_st.body, st->u.for_range_st.body_count);
+            c->count = lv;
+        } else if (st->kind == ST_FOR_EACH) {
+            pe_visit_expr(c, st->u.for_each_st.iter);
+            uint32_t lv = c->count;
+            if (st->u.for_each_st.has_index) {
+                pe_push(c, st->u.for_each_st.index_name, 0u);
+            }
+            pe_push(c, st->u.for_each_st.item_name, 0u);
+            pe_visit_block(c, st->u.for_each_st.body, st->u.for_each_st.body_count);
+            c->count = lv;
+        } else {
+            pe_visit_stmt_extra(c, st);
+        }
+    }
+    c->count = sv;
+}
+
+static bool pe_scan_fn(const Program *prog, FnDef *fn) {
+    if (fn->is_extern || fn->is_derived) { return false; }
+    PeCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.prog = prog;
+    ctx.origin = fn->origin_module;
+    uint64_t tracked = 0u;
+    for (uint32_t p = 0u; p < fn->param_count && p < 64u; p++) {
+        uint64_t bit = type_is_fn(fn->params[p].type_ref) ? (UINT64_C(1) << p) : 0u;
+        tracked |= bit;
+        pe_push(&ctx, fn->params[p].name, bit);
+    }
+    if (tracked == 0u) { return false; }
+    pe_visit_block(&ctx, fn->body, fn->body_count);
+    uint64_t next = fn->param_escape_mask | (ctx.escaped & tracked);
+    if (next != fn->param_escape_mask) {
+        fn->param_escape_mask = next;
+        return true;
+    }
+    return false;
+}
+
+static void compute_param_escapes(Program *prog) {
+    for (uint32_t pass = 0u; pass < 64u; pass++) {
+        bool changed = false;
+        for (uint32_t i = 0u; i < prog->fn_count; i++) {
+            if (pe_scan_fn(prog, &prog->fns[i])) { changed = true; }
+        }
+        for (uint32_t i = 0u; i < prog->impl_count; i++) {
+            ImplDef *imp = &prog->impls[i];
+            for (uint32_t m = 0u; m < imp->method_count; m++) {
+                if (pe_scan_fn(prog, &imp->methods[m])) { changed = true; }
+                const FnDef *lfn = find_lowered_impl_fn(prog, imp->trait_name,
+                                                        imp->target_type,
+                                                        imp->methods[m].name);
+                if (lfn != NULL &&
+                    (imp->methods[m].param_escape_mask | lfn->param_escape_mask) !=
+                        imp->methods[m].param_escape_mask) {
+                    imp->methods[m].param_escape_mask |= lfn->param_escape_mask;
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) { break; }
     }
 }
 

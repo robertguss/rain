@@ -244,17 +244,23 @@ array_len_spec
     | LOWER_IDENT
     ;
 
+fn_type_effect_list
+    : UPPER_IDENT
+    | fn_type_effect_list '+' UPPER_IDENT
+    ;
+
 ret_type_expr
     : UPPER_IDENT
     | UPPER_IDENT '(' type_arg_list ')'
     | LOWER_IDENT
     | '[' type_expr ';' array_len_spec ']'
     | KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr
+    | '(' type_expr ')'
     ;
 
 type_expr
     : ret_type_expr
-    | KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr KW_WITH UPPER_IDENT
+    | KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr KW_WITH fn_type_effect_list
     ;
 
 opt_fn_param_types
@@ -299,7 +305,7 @@ stmt
     | KW_BREAK
     | KW_CONTINUE
     | KW_RETRY
-    | KW_YIELD expr
+    | KW_YIELD rhs_expr
     | if_stmt
     | KW_WHILE cond_expr block
     | for_stmt
@@ -340,10 +346,18 @@ opt_type_args
     | '(' type_arg_list ')'
     ;
 
+if_expr
+    : KW_IF cond_expr block KW_ELSE block
+    | KW_IF cond_expr block KW_ELSE if_expr
+    ;
+
 rhs_expr
     : expr
     | when_chain
     | KW_ISOLATE block
+    | if_expr
+    | KW_MATCH cond_expr '{' match_arm_list '}'
+    | KW_MATCH KW_READ cond_expr '{' match_arm_list '}'
     ;
 
 opt_cown_close
@@ -671,6 +685,8 @@ call_arg_list
 compound_type_arg
     : UPPER_IDENT '(' type_arg_list ')'
     | '[' compound_type_arg ';' array_len_spec ']'
+    | KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr
+    | KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr KW_WITH fn_type_effect_list
     ;
 
 call_arg

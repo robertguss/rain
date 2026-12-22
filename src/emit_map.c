@@ -328,6 +328,92 @@ static void emit_set_basic(FILE *o, const char *kn, bool k_drop) {
     fprintf(o, "    s->len = 0u; return 0;\n}\n");
 }
 
+static void emit_map_clone(FILE *o, const char *mn, const char *kn, const char *vn,
+                           bool k_drop, bool v_drop) {
+    fprintf(o, "static inline bool rain_clone_try_Map_%s("
+               "const Rain_Map_%s *s, Rain_Map_%s *o) {\n"
+               "    uint32_t rc = s->cap > 0u ? s->cap : 8u;\n"
+               "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"map_new\"))"
+               " { memset(o, 0, sizeof(*o)); return false; }\n"
+               "    Rain_MapSlot_%s *p = (Rain_MapSlot_%s *)calloc(rc, sizeof(Rain_MapSlot_%s));\n"
+               "    if (!p) { memset(o, 0, sizeof(*o)); return false; }\n"
+               "    rain_alloc_inc();\n"
+               "    Rain_Map_%s r = { .slots = p, .len = 0u, .cap = rc, .seed = s->seed };\n",
+            mn, mn, mn, mn, mn, mn, mn);
+    if (!k_drop && !v_drop) {
+        fprintf(o, "    if (s->slots && s->cap > 0u) {"
+                   " memcpy(p, s->slots, (size_t)s->cap * sizeof(*p)); r.len = s->len; }\n");
+    } else {
+        fprintf(o, "    for (uint32_t i = 0u; s->slots && i < s->cap; i++) {\n"
+                   "        if (!s->slots[i].psl) continue;\n"
+                   "        Rain_MapSlot_%s it; memset(&it, 0, sizeof(it));\n"
+                   "        it.hash = s->slots[i].hash; it.psl = s->slots[i].psl;\n", mn);
+        if (k_drop) {
+            fprintf(o, "        if (!rain_clone_try_%s(&s->slots[i].key, &it.key))"
+                       " { rain_drop_Map_%s(&r); memset(o, 0, sizeof(*o)); return false; }\n",
+                    kn, mn);
+        } else {
+            fprintf(o, "        it.key = s->slots[i].key;\n");
+        }
+        if (v_drop) {
+            fprintf(o, "        if (!rain_clone_try_%s(&s->slots[i].val, &it.val)) {\n", vn);
+            if (k_drop) { fprintf(o, "            rain_drop_%s(&it.key);\n", kn); }
+            fprintf(o, "            rain_drop_Map_%s(&r); memset(o, 0, sizeof(*o));"
+                       " return false;\n        }\n", mn);
+        } else {
+            fprintf(o, "        it.val = s->slots[i].val;\n");
+        }
+        fprintf(o, "        p[i] = it; r.len++;\n    }\n");
+    }
+    fprintf(o, "    *o = r; return true;\n}\n");
+}
+
+static void emit_set_clone(FILE *o, const char *kn, bool k_drop) {
+    fprintf(o, "static inline bool rain_clone_try_Set_%s("
+               "const Rain_Set_%s *s, Rain_Set_%s *o) {\n"
+               "    uint32_t rc = s->cap > 0u ? s->cap : 8u;\n"
+               "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"set_new\"))"
+               " { memset(o, 0, sizeof(*o)); return false; }\n"
+               "    Rain_SetSlot_%s *p = (Rain_SetSlot_%s *)calloc(rc, sizeof(Rain_SetSlot_%s));\n"
+               "    if (!p) { memset(o, 0, sizeof(*o)); return false; }\n"
+               "    rain_alloc_inc();\n"
+               "    Rain_Set_%s r = { .slots = p, .len = 0u, .cap = rc, .seed = s->seed };\n",
+            kn, kn, kn, kn, kn, kn, kn);
+    if (!k_drop) {
+        fprintf(o, "    if (s->slots && s->cap > 0u) {"
+                   " memcpy(p, s->slots, (size_t)s->cap * sizeof(*p)); r.len = s->len; }\n");
+    } else {
+        fprintf(o, "    for (uint32_t i = 0u; s->slots && i < s->cap; i++) {\n"
+                   "        if (!s->slots[i].psl) continue;\n"
+                   "        Rain_SetSlot_%s it; memset(&it, 0, sizeof(it));\n"
+                   "        it.hash = s->slots[i].hash; it.psl = s->slots[i].psl;\n"
+                   "        if (!rain_clone_try_%s(&s->slots[i].key, &it.key))"
+                   " { rain_drop_Set_%s(&r); memset(o, 0, sizeof(*o)); return false; }\n"
+                   "        p[i] = it; r.len++;\n    }\n", kn, kn, kn);
+    }
+    fprintf(o, "    *o = r; return true;\n}\n");
+}
+
+static void emit_one_set_ops(FILE *o, const Program *prog, const MapSetTable *mst, uint32_t i) {
+    const TypeRef *kt = mst->set_keys[i];
+    char kct[128], eq_sym[160], hash_sym[160];
+    c_type_name(kt, kct);
+    resolve_trait_c_symbol(prog, "Eq", kt, "eq", eq_sym);
+    resolve_trait_c_symbol(prog, "Hash", kt, "hash", hash_sym);
+    bool kd = type_needs_drop(prog, kt, 0u);
+    fprintf(o, "\nstruct Rain_SetSlot_%s { %s key; uint32_t psl, hash; };\n",
+            mst->set_mangles[i], kct);
+    const char *kn = mst->set_mangles[i];
+    Table t = {"Set", "set", kn, kn, kct, eq_sym, hash_sym, kt, kd};
+    emit_set_basic(o, kn, kd);
+    if (!type_is_linear(prog, kt, 0u)) { emit_set_clone(o, kn, kd); }
+    emit_probe(o, &t, false);
+    emit_place_and_grow(o, &t);
+    emit_put(o, &t, NULL, NULL, false);
+    emit_remove(o, &t, NULL, NULL);
+    if (strcmp(kt->name, "Bytes") == 0) { emit_probe(o, &t, true); }
+}
+
 void emit_all_map_set_ops(FILE *o, const Program *prog, const MapSetTable *mst) {
     assert(o != NULL);
     assert(prog != NULL);
@@ -338,12 +424,7 @@ void emit_all_map_set_ops(FILE *o, const Program *prog, const MapSetTable *mst) 
     for (uint32_t i = 0u; i < mst->map_count; i++) {
         const TypeRef *kt = mst->map_keys[i];
         const TypeRef *vt = mst->map_vals[i];
-        char kn[128];
-        char vn[128];
-        char kct[128];
-        char vct[128];
-        char eq_sym[160];
-        char hash_sym[160];
+        char kn[128], vn[128], kct[128], vct[128], eq_sym[160], hash_sym[160];
         c_mangle_name(kt, kn);
         c_mangle_name(vt, vn);
         c_type_name(kt, kct);
@@ -356,6 +437,9 @@ void emit_all_map_set_ops(FILE *o, const Program *prog, const MapSetTable *mst) 
         fprintf(o, "\nstruct Rain_MapSlot_%s { %s key; %s val; uint32_t psl, hash; };\n",
                 mst->map_mangles[i], kct, vct);
         emit_map_alloc_and_basic(o, mst->map_mangles[i], kn, vn, kd, vd);
+        if (!type_is_linear(prog, kt, 0u) && !type_is_linear(prog, vt, 0u)) {
+            emit_map_clone(o, mst->map_mangles[i], kn, vn, kd, vd);
+        }
         Table t = {"Map", "map", mst->map_mangles[i], kn, kct, eq_sym, hash_sym, kt, kd};
         emit_probe(o, &t, false);
         emit_place_and_grow(o, &t);
@@ -373,24 +457,7 @@ void emit_all_map_set_ops(FILE *o, const Program *prog, const MapSetTable *mst) 
         }
     }
     for (uint32_t i = 0u; i < mst->set_count; i++) {
-        const TypeRef *kt = mst->set_keys[i];
-        char kct[128];
-        char eq_sym[160];
-        char hash_sym[160];
-        c_type_name(kt, kct);
-        resolve_trait_c_symbol(prog, "Eq", kt, "eq", eq_sym);
-        resolve_trait_c_symbol(prog, "Hash", kt, "hash", hash_sym);
-        bool kd = type_needs_drop(prog, kt, 0u);
-        fprintf(o, "\nstruct Rain_SetSlot_%s { %s key; uint32_t psl, hash; };\n",
-                mst->set_mangles[i], kct);
-        const char *kn = mst->set_mangles[i];
-        Table t = {"Set", "set", kn, kn, kct, eq_sym, hash_sym, kt, kd};
-        emit_set_basic(o, kn, kd);
-        emit_probe(o, &t, false);
-        emit_place_and_grow(o, &t);
-        emit_put(o, &t, NULL, NULL, false);
-        emit_remove(o, &t, NULL, NULL);
-        if (strcmp(kt->name, "Bytes") == 0) { emit_probe(o, &t, true); }
+        emit_one_set_ops(o, prog, mst, i);
     }
     if (mst->map_count > 0u || mst->set_count > 0u) {
         fprintf(o, "\n");

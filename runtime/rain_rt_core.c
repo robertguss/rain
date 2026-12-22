@@ -192,6 +192,15 @@ int rain_buf_free(Rain_ByteBuf b) {
     if (b.data) rain_alloc_dec();
     free(b.data); return 0;
 }
+RainRes_Unit_Int rain_buf_append_u64(Rain_ByteBuf *b, uint64_t x) {
+    char tmp[32];
+    int k = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)x);
+    if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))
+        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
+    memcpy(b->data + b->len, tmp, (size_t)k);
+    b->len += (uint32_t)k;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
 RainRes_Unit_Int rain_buf_append_float(Rain_ByteBuf *b, double x) {
     char tmp[64]; int k = 0;
     if (isnan(x)) { memcpy(tmp, "NaN", 3u); k = 3; }
@@ -218,6 +227,36 @@ RainRes_Unit_Int rain_buf_append_f32(Rain_ByteBuf *b, float x) {
     if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))
         return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
     memcpy(b->data + b->len, tmp, (size_t)k); b->len += (uint32_t)k;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+RainRes_Unit_Int rain_buf_append_json_float(Rain_ByteBuf *b, double x) {
+    if (!isfinite(x)) return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
+    double v = (x == 0.0) ? 0.0 : x;
+    char tmp[64];
+    int k = 0;
+    for (int p = 15; p <= 17; p++) {
+        k = snprintf(tmp, sizeof(tmp), "%.*g", p, v);
+        if (p == 17 || (k > 0 && strtod(tmp, NULL) == v)) break;
+    }
+    if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))
+        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
+    memcpy(b->data + b->len, tmp, (size_t)k);
+    b->len += (uint32_t)k;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+RainRes_Unit_Int rain_buf_append_json_f32(Rain_ByteBuf *b, float x) {
+    if (!isfinite(x)) return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
+    float v = (x == 0.0f) ? 0.0f : x;
+    char tmp[64];
+    int k = 0;
+    for (int p = 6; p <= 9; p++) {
+        k = snprintf(tmp, sizeof(tmp), "%.*g", p, (double)v);
+        if (p == 9 || (k > 0 && strtof(tmp, NULL) == v && (float)strtod(tmp, NULL) == v)) break;
+    }
+    if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))
+        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
+    memcpy(b->data + b->len, tmp, (size_t)k);
+    b->len += (uint32_t)k;
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
 }
 static bool rain_check_float_syntax(Rain_Slice s) {

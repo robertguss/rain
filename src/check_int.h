@@ -28,10 +28,14 @@ typedef struct {
     bool arena_removed;
     bool arena_infallible;
     bool is_when_cown;
+    bool is_param;
+    bool fn_may_capture;
+    bool fn_hidden_sync;
+    bool fn_hidden_scope;
+    bool moved;
     ClosureLoans loans;
     ParamMode param_mode;
-    bool is_param;
-    bool moved;
+    uint32_t fn_hidden_effects;
     uint32_t moved_line;
 } VarBind;
 
@@ -69,12 +73,17 @@ typedef struct {
     uint32_t outer_when_depth;
     uint32_t outer_spawn_depth;
     uint32_t outer_isolate_depth;
+    uint32_t local_handled_effs;
+    uint32_t actual_effects;
+    bool actual_cown_sync;
+    bool actual_uses_scope;
 } ClosureFrame;
 
 typedef enum {
     YIELD_NONE = 0,
     YIELD_WHEN,
-    YIELD_ISOLATE
+    YIELD_ISOLATE,
+    YIELD_BRANCH
 } YieldTarget;
 
 typedef struct ParallelScope {
@@ -102,6 +111,15 @@ typedef struct {
     uint32_t isolate_min_scope;
     TypeRef *isolate_yield_type;
     uint32_t isolate_base_env;
+    TypeRef *branch_yield_type;
+    const TypeRef *branch_want_type;
+    uint32_t branch_base_env;
+    uint32_t branch_base_scope;
+    Env *branch_out_env;
+    ClosureLoans branch_yield_loans;
+    ClosureLoans last_branch_loans;
+    const Expr *last_branch_expr;
+    bool branch_saw_yield;
     YieldTarget yield_target;
     uint32_t spawn_depth;
     uint32_t spawn_min_scope;
@@ -179,8 +197,8 @@ void merge_arena_monotonic(Checker *ck, VarBind *dst, bool removed, bool infalli
 const char *checker_active_module(const Checker *ck);
 bool checker_can_access_mod(const Checker *ck, const char *mod);
 bool is_foreign_linear(const Checker *ck, const StructDef *sd);
-bool match_builtin_with_closer(const char *close_mod, const char *close_fn, const TypeRef *t,
-                               uint32_t effs, uint32_t *out_missing_eff);
+bool match_builtin_with_closer(Checker *ck, const char *close_mod, const char *close_fn,
+                               const TypeRef *t, uint32_t effs, uint32_t *out_missing_eff);
 bool is_blocking_io_closer(const char *close_fn);
 void check_user_closer(Checker *ck, const char *cmod, const char *cfn_name,
                        const TypeRef *res_ty, uint32_t effs, uint32_t line, uint32_t col);
@@ -215,6 +233,10 @@ bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
 TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *out_has_retry,
                           bool is_expr, Env *env, TypeRef *ret_ty,
                           uint32_t effs, uint32_t scope_depth, uint32_t line, uint32_t col);
+bool check_stmt_if(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
+                   uint32_t effs, uint32_t scope_depth);
+TypeRef *check_expr_branch(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                           uint32_t effs, const TypeRef *want_ty);
 TypeRef *check_expr_isolate(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                             uint32_t effs, uint32_t scope_depth);
 bool check_stmt_retry(Checker *ck, Stmt *st, Env *env);
@@ -237,8 +259,10 @@ TypeRef *check_user_call(Checker *ck, Expr *e, const FnDef *fn, Env *env, TypeRe
                          uint32_t effs, const VarBind *callee);
 void check_closure_mut_borrow_read(Checker *ck, const Env *env, const char *name,
                                    uint32_t line, uint32_t col);
-void check_no_fn_escape(Checker *ck, const TypeRef *ty, const char *where,
-                        uint32_t line, uint32_t col);
+void ck_note_closure_eff(Checker *ck, uint32_t eff_mask, bool is_sync, bool is_scope);
+void check_storable_fn_expr(Checker *ck, const Env *env, const Expr *expr,
+                            const TypeRef *target_ty, const char *where,
+                            uint32_t line, uint32_t col);
 void fmt_type_ref(const TypeRef *ty, char *buf, size_t cap);
 
 #endif

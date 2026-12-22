@@ -105,7 +105,7 @@ fn visit(f: fn(Cown(Int)) -> Cown(Int)) -> Unit {
     with cown x = 1 { _ = f(x) }
 }
 """, "R101"
-    yield "cown-payload", "fn visit(f: fn() -> Int) -> Unit { with cown x = f { _ = cown_id(x) } }", "R105"
+    yield "cown-payload", "fn visit() -> Unit { let k = 1\n let f = || => k\n with cown x = f { _ = cown_id(x) } }", "R105"
     yield "closure-retry", """
 fn visit() -> Unit { with cown x = 0 { when (read x) { let f = || { retry } } } }
 """, "R607"

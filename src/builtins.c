@@ -15,31 +15,42 @@ static bool builtin_arg_matches(const TypeRef *got, const TypeRef *want) {
     return type_eq(got, want);
 }
 
-static bool check_table_builtin(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
-                                uint32_t effs, TypeRef **out_type) {
-    const BuiltinSpec *spec = builtin_spec_find(e->u.call.callee);
-    if (spec == NULL || (spec->flags & BF_POLY) != 0u) { return false; }
-    if ((spec->flags & BF_BLOCKS_WHEN) != 0u && ck->when_depth > 0u) {
-        char msg[160];
-        if (spec->effect != 0u) {
-            snprintf(msg, sizeof(msg),
-                     "cannot perform blocking %s call '%s' inside a 'when' block",
-                     effect_name_by_bit(spec->effect), spec->name);
-        } else {
-            snprintf(msg, sizeof(msg), "cannot call '%s' inside a 'when' block", spec->name);
+static void check_table_builtin_effects(Checker *ck, const BuiltinSpec *spec, const Expr *e,
+                                        Env *env, uint32_t effs) {
+    if ((spec->flags & BF_BLOCKS_WHEN) != 0u) {
+        ck_note_closure_eff(ck, 0u, true, false);
+        if (ck->when_depth > 0u) {
+            char msg[160];
+            if (spec->effect != 0u) {
+                snprintf(msg, sizeof(msg),
+                         "cannot perform blocking %s call '%s' inside a 'when' block",
+                         effect_name_by_bit(spec->effect), spec->name);
+            } else {
+                snprintf(msg, sizeof(msg), "cannot call '%s' inside a 'when' block", spec->name);
+            }
+            diag_add(ck->dl, "R606", e->line, e->col, msg, "perform OS I/O outside 'when' blocks");
         }
-        diag_add(ck->dl, "R606", e->line, e->col, msg, "perform OS I/O outside 'when' blocks");
     }
-    if (spec->effect != 0u && (effs & spec->effect) == 0u) {
-        const char *en = effect_name_by_bit(spec->effect);
-        char msg[160], hint[160];
-        snprintf(msg, sizeof(msg), "builtin '%s' requires '%s' effect", spec->name, en);
-        snprintf(hint, sizeof(hint), "add 'with %s' or wrap in 'handle %s with ...'", en, en);
-        diag_add(ck->dl, "R501", e->line, e->col, msg, hint);
+    if (spec->effect != 0u) {
+        ck_note_closure_eff(ck, spec->effect, false, false);
+        if ((effs & spec->effect) == 0u) {
+            const char *en = effect_name_by_bit(spec->effect);
+            char msg[160], hint[160];
+            snprintf(msg, sizeof(msg), "builtin '%s' requires '%s' effect", spec->name, en);
+            snprintf(hint, sizeof(hint), "add 'with %s' or wrap in 'handle %s with ...'", en, en);
+            diag_add(ck->dl, "R501", e->line, e->col, msg, hint);
+        }
     }
     if ((spec->effect & EFF_PANIC) != 0u) {
         check_unmanaged_linear_for_panic(ck, env, e->line);
     }
+}
+
+static bool check_table_builtin(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                uint32_t effs, TypeRef **out_type) {
+    const BuiltinSpec *spec = builtin_spec_find(e->u.call.callee);
+    if (spec == NULL || (spec->flags & BF_POLY) != 0u) { return false; }
+    check_table_builtin_effects(ck, spec, e, env, effs);
     *out_type = builtin_spec_result(ck->arena, spec);
     if (e->u.call.arg_count != spec->arity) {
         char msg[160];
@@ -140,7 +151,6 @@ static void check_map_err_callback_rules(Checker *ck, const Expr *e, Env *env,
                                          const TypeRef *rt, const TypeRef *ft, uint32_t effs) {
     const Expr *a1 = e->u.call.args[1].expr;
     const FnTypeSig *sig = ft->fn_sig;
-    check_no_fn_escape(ck, sig->ret_type, "map_err return type", e->line, e->col);
     check_callback_return(sig->ret_type, ck->dl, e->line, e->col);
     if ((sig->effects & EFF_PANIC) != 0u) {
         if ((effs & EFF_PANIC) == 0u) {
@@ -505,10 +515,28 @@ static TypeRef *check_arena_set_op(Checker *ck, Expr *e, Env *env, TypeRef *ret_
     check_handle_matches_slab(ck, hty, hname, elem, areg, e->line, e->col);
     TypeRef *vty = check_expr_expect(ck, e->u.call.args[2].expr, env, ret_ty, effs,
                                      MODE_TAKE, elem);
-    if (!type_eq(vty, elem)) {
+    check_storable_fn_expr(ck, env, e->u.call.args[2].expr, elem, "slab set", e->line, e->col);
+    if (!type_assignable(vty, elem)) {
         diag_add(ck->dl, "R303", e->line, e->col, "set element type mismatch", "match T");
     }
     return &TY_RES_UNIT;
+}
+
+static void check_arena_remove_target(Checker *ck, const Expr *arg0, Env *env,
+                                      uint32_t line, uint32_t col) {
+    if (!is_owner_path_expr(arg0, 0u)) { return; }
+    const char *root = expr_root_var(arg0);
+    VarBind *vb = root != NULL ? env_find(env, root) : NULL;
+    if (vb == NULL) { return; }
+    bool captured = ck->closure_depth != 0u &&
+                    (uint32_t)(vb - env->items) <
+                        ck->closure_stack[ck->closure_depth - 1u].base_env;
+    if (vb->arena_infallible || vb->is_param || captured) {
+        diag_add(ck->dl, "R109", line, col,
+                 "cannot call arena_remove on monotonic or borrowed inout Arena",
+                 "use Pool(T) when removing slots");
+    }
+    vb->arena_removed = true;
 }
 
 static TypeRef *check_arena_builtin(Checker *ck, Expr *e, Env *env,
@@ -538,7 +566,9 @@ static TypeRef *check_arena_builtin(Checker *ck, Expr *e, Env *env,
                                cname, &elem, areg);
         TypeRef *vty = check_expr_expect(ck, e->u.call.args[1].expr, env, ret_ty, effs,
                                          MODE_TAKE, elem);
-        if (!type_eq(vty, elem)) {
+        check_storable_fn_expr(ck, env, e->u.call.args[1].expr, elem, "slab push",
+                               e->line, e->col);
+        if (!type_assignable(vty, elem)) {
             diag_add(ck->dl, "R303", e->line, e->col, "push element type mismatch", "match T");
         }
         TypeRef *hty = type_make(ck->arena, hname, elem, type_make(ck->arena, areg, NULL, NULL));
@@ -554,20 +584,8 @@ static TypeRef *check_arena_builtin(Checker *ck, Expr *e, Env *env,
         }
         (void)extract_slab_arg(ck, e->u.call.args[0].expr, env, ret_ty, effs,
                                is_get ? MODE_READ : MODE_INOUT, cname, &elem, areg);
-        if (strcmp(name, "arena_remove") == 0 &&
-            is_owner_path_expr(e->u.call.args[0].expr, 0u)) {
-            const char *root = expr_root_var(e->u.call.args[0].expr);
-            VarBind *vb = root != NULL ? env_find(env, root) : NULL;
-            if (vb != NULL) {
-                bool captured = ck->closure_depth != 0u && (uint32_t)(vb - env->items) <
-                                ck->closure_stack[ck->closure_depth - 1u].base_env;
-                if (vb->arena_infallible || vb->is_param || captured) {
-                    diag_add(ck->dl, "R109", e->line, e->col,
-                             "cannot call arena_remove on monotonic or borrowed inout Arena",
-                             "use Pool(T) when removing slots");
-                }
-                vb->arena_removed = true;
-            }
+        if (strcmp(name, "arena_remove") == 0) {
+            check_arena_remove_target(ck, e->u.call.args[0].expr, env, e->line, e->col);
         }
         TypeRef *hty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
         check_handle_matches_slab(ck, hty, hname, elem, areg, e->line, e->col);
@@ -762,9 +780,54 @@ static bool check_trait_prim_builtin(Checker *ck, Expr *e, Env *env, TypeRef *re
     return true;
 }
 
+static bool check_clone_or_json_builtin(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                        uint32_t effs, TypeRef **out_type) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "__clone_free") == 0 || strcmp(c, "__clone_try") == 0) {
+        TypeRef *at = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_implements_trait(ck->prog, "Clone", at)) {
+            diag_add(ck->dl, "R315", e->line, e->col, "type does not implement Clone",
+                     "add derive(Clone) on struct/enum");
+        }
+        *out_type = strcmp(c, "__clone_free") == 0 ? at : type_make(ck->arena, "Result", at,
+                                                                    &TY_INT);
+        return true;
+    }
+    if (strcmp(c, "__json_to") == 0) {
+        TypeRef *at = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+        if (!type_implements_trait(ck->prog, "Json", at)) {
+            diag_add(ck->dl, "R315", e->line, e->col, "type does not implement Json",
+                     "add derive(Json) on struct/enum");
+        }
+        *out_type = type_make(ck->arena, "Result", &TY_BYTES,
+                              type_make(ck->arena, "JsonError", NULL, NULL));
+        return true;
+    }
+    if (strcmp(c, "__json_from") == 0) {
+        TypeRef *tt = coerce_type_arg_expr(ck->arena, ck->prog, e->u.call.args[0].expr, 0u);
+        if (tt == NULL) { tt = &TY_INT; }
+        check_decl_type_wf_in_fn(ck, tt, e->line);
+        TypeRef *st = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+        if (strcmp(st->name, "Slice") != 0) {
+            diag_add(ck->dl, "R303", e->u.call.args[1].line, 1u,
+                     "second argument to Json.from_json must be Slice(r)",
+                     "pass a Slice(r) via bytes_slice / buf_slice / str_slice");
+        }
+        if (!type_implements_trait(ck->prog, "Json", tt)) {
+            diag_add(ck->dl, "R315", e->line, e->col, "type does not implement Json",
+                     "add derive(Json) on struct/enum");
+        }
+        *out_type = type_make(ck->arena, "Result", tt,
+                              type_make(ck->arena, "JsonError", NULL, NULL));
+        return true;
+    }
+    return false;
+}
+
 static bool check_builtin_dispatch(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                                    uint32_t effs, TypeRef **out_type) {
-    if (check_trait_prim_builtin(ck, e, env, ret_ty, effs, out_type) ||
+    if (check_clone_or_json_builtin(ck, e, env, ret_ty, effs, out_type) ||
+        check_trait_prim_builtin(ck, e, env, ret_ty, effs, out_type) ||
         check_table_builtin(ck, e, env, ret_ty, effs, out_type)) {
         return true;
     }

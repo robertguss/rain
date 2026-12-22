@@ -2,16 +2,103 @@
 #include <stdio.h>
 #include <string.h>
 
-void check_no_fn_escape(Checker *ck, const TypeRef *ty, const char *where,
-                        uint32_t line, uint32_t col) {
+void ck_note_closure_eff(Checker *ck, uint32_t eff_mask, bool is_sync, bool is_scope) {
+    assert(ck != NULL);
+    for (uint32_t i = 0u; i < ck->closure_depth; i++) {
+        ClosureFrame *cf = &ck->closure_stack[i];
+        cf->actual_effects |= (eff_mask & ~cf->local_handled_effs);
+        if (is_sync) { cf->actual_cown_sync = true; }
+        if (is_scope) { cf->actual_uses_scope = true; }
+    }
+}
+
+static void extract_fn_expr_caps(const Checker *ck, const Env *env, const Expr *e,
+                                 uint32_t *out_effs, bool *out_sync, bool *out_scope,
+                                 bool *out_may_cap) {
+    *out_effs = 0u;
+    *out_sync = false;
+    *out_scope = false;
+    *out_may_cap = false;
+    if (e == NULL) { return; }
+    if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
+        const ClosureData *cd = e->u.closure;
+        *out_may_cap = (cd->capture_count > 0u);
+        *out_effs = cd->actual_effects | cd->eff_annot;
+        *out_sync = cd->actual_cown_sync || ((cd->actual_effects &
+                    (EFF_NET | EFF_FILES | EFF_FFI | EFF_PROCESS)) != 0u);
+        *out_scope = cd->actual_uses_scope;
+        return;
+    }
+    if (e->kind == EX_FN_REF) {
+        const FnDef *fn = find_fn_def(ck->prog, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name);
+        if (fn != NULL) {
+            *out_effs = fn->effects;
+            *out_sync = fn->uses_cown_sync || fn->param_sync_mask != 0u ||
+                        ((fn->effects & (EFF_NET | EFF_FILES | EFF_FFI | EFF_PROCESS)) != 0u);
+            *out_scope = fn->uses_scope;
+        }
+        return;
+    }
+    if (e->kind == EX_VAR && !e->is_const_ref) {
+        const VarBind *vb = env_find((Env *)env, e->u.var_name);
+        if (vb != NULL && type_is_fn(vb->type_ref)) {
+            const FnTypeSig *vs = vb->type_ref->fn_sig;
+            *out_may_cap = vb->fn_may_capture;
+            *out_effs = vs->effects | vb->fn_hidden_effects;
+            *out_sync = fn_sig_is_unsync(vs) || vb->fn_hidden_sync;
+            *out_scope = vb->fn_hidden_scope;
+            return;
+        }
+    }
+    if (e->resolved_type != NULL && e->resolved_type->fn_sig != NULL) {
+        *out_effs = e->resolved_type->fn_sig->effects;
+        *out_sync = fn_sig_is_unsync(e->resolved_type->fn_sig);
+    }
+}
+
+void check_storable_fn_expr(Checker *ck, const Env *env, const Expr *e,
+                            const TypeRef *target_ty, const char *where,
+                            uint32_t line, uint32_t col) {
     assert(ck != NULL);
     assert(where != NULL);
-    if (ty == NULL || !type_has_fn(ck->prog, ty, 0u)) { return; }
-    char msg[200];
-    snprintf(msg, sizeof(msg),
-             "non-escaping closure/fn value cannot escape via %s", where);
-    diag_add(ck->dl, "R105", line, col, msg,
-             "keep fn/closure values as local bindings or direct call arguments only");
+    const TypeRef *ty = target_ty != NULL ? target_ty : (e != NULL ? e->resolved_type : NULL);
+    if (ty == NULL || !type_is_fn(ty)) { return; }
+    uint32_t used_effs = 0u;
+    bool used_sync = false;
+    bool used_scope = false;
+    bool may_cap = false;
+    extract_fn_expr_caps(ck, env, e, &used_effs, &used_sync, &used_scope, &may_cap);
+    if (may_cap) {
+        char msg[200];
+        snprintf(msg, sizeof(msg),
+                 "non-escaping closure/fn value cannot escape via %s", where);
+        diag_add(ck->dl, "R105", line, col, msg,
+                 "keep fn/closure values as local bindings or direct call arguments only");
+        return;
+    }
+    const FnTypeSig *tsig = ty->fn_sig;
+    uint32_t unlisted = used_effs & ~tsig->effects;
+    if ((unlisted & EFF_FFI) != 0u) {
+        diag_add(ck->dl, "R502", line, col,
+                 "stored fn(...) pointer cannot smuggle unlisted 'Ffi' effect",
+                 "annotate fn(...) type with 'with Ffi'");
+    } else if (unlisted != 0u) {
+        diag_add(ck->dl, "R501", line, col,
+                 "stored fn(...) pointer cannot bind function or closure with unlisted effect(s)",
+                 "annotate fn(...) type with 'with <Effect>' (or '+ <Effect>')");
+    }
+    if (!fn_sig_is_unsync(tsig) && e != NULL && e->kind == EX_FN_REF) {
+        ((Expr *)e)->u.fn_ref.sync_required = true;
+    }
+    if (used_scope) {
+        diag_add(ck->dl, "R608", line, col,
+                 "cannot store task-spawning (scope/spawn) function in fn(...) pointer",
+                 "keep parallel scope/spawn functions as direct calls");
+    } else if (used_sync && !fn_sig_is_unsync(tsig)) {
+        diag_add(ck->dl, "R606", line, col,
+                 "sync fn(...) pointer cannot bind function/closure using 'when' or blocking I/O",
+                 "annotate fn(...) type with blocking effect or 'with CownSync'");
+    }
 }
 
 void closure_check_take_outer(Checker *ck, const Env *env, const VarBind *bind,
@@ -73,7 +160,7 @@ void closure_record_capture(Checker *ck, const Env *env, const VarBind *bind, bo
     }
 }
 
-static TypeRef *build_fn_type_from_def(Checker *ck, const FnDef *fn) {
+static TypeRef *build_fn_type_from_def(Checker *ck, const FnDef *fn, const FnTypeSig *esig) {
     assert(ck != NULL);
     assert(fn != NULL);
     if (fn->region_param_count != 0u) {
@@ -90,7 +177,15 @@ static TypeRef *build_fn_type_from_def(Checker *ck, const FnDef *fn) {
         sig->param_types[i] = fn->params[i].type_ref;
     }
     sig->ret_type = fn->ret_type;
-    sig->effects = fn->effects & EFF_PANIC;
+    bool open_ret = (esig != NULL && esig->ret_type == NULL);
+    if (esig != NULL && !open_ret) {
+        sig->effects = (fn->effects & esig->effects) | (fn->effects & EFF_PANIC);
+        sig->uses_cown_sync = esig->uses_cown_sync &&
+                              (fn->uses_cown_sync || fn->param_sync_mask != 0u);
+    } else {
+        sig->effects = fn->effects;
+        sig->uses_cown_sync = fn->uses_cown_sync || fn->param_sync_mask != 0u;
+    }
     ty->fn_sig = sig;
     return ty;
 }
@@ -102,7 +197,7 @@ TypeRef *check_fn_ref_expr(Checker *ck, Expr *e, const FnDef *fn, uint32_t effs)
     if (is_c_ffi_fn(ck->prog, fn)) {
         diag_add(ck->dl, "R502", e->line, e->col,
                  "cannot pass C-ABI extern fn directly as closure value",
-                 "wrap the FFI call in an inline closure |...| { ... }");
+                 "wrap the FFI call in a Rain fn or closure with 'with Ffi'");
     }
     if (fn->param_count > RAIN_FN_TYPE_PARAM_MAX) {
         diag_add(ck->dl, "R003", e->line, e->col,
@@ -114,27 +209,29 @@ TypeRef *check_fn_ref_expr(Checker *ck, Expr *e, const FnDef *fn, uint32_t effs)
         diag_add(ck->dl, "R608", e->line, e->col, "task-launching callback inside isolate",
                  "keep scope/spawn functions outside isolate blocks");
     }
-    uint32_t cap_effs = fn->effects & ~EFF_PANIC;
-    if ((cap_effs & ~effs) != 0u) {
-        char msg[180];
-        snprintf(msg, sizeof(msg),
-                 "function '%s' requires capability effect(s) not active at call site", fn->name);
-        diag_add(ck->dl, "R501", e->line, e->col, msg,
-                 "add required 'with ...' or wrap call in 'handle'");
-    }
     const FnTypeSig *esig = ck->expected_fn_sig;
     bool open_ret = (esig != NULL && esig->ret_type == NULL);
+    uint32_t covered = (esig != NULL && !open_ret) ? esig->effects : 0u;
+    uint32_t cap_effs = (fn->effects & ~EFF_PANIC) & ~covered;
+    if (esig != NULL && (cap_effs & ~effs) != 0u) {
+        char msg[180];
+        snprintf(msg, sizeof(msg),
+                 "function '%s' requires capability effect(s) not active or declared on fn(...)",
+                 fn->name);
+        diag_add(ck->dl, (cap_effs & EFF_FFI) != 0u ? "R502" : "R501", e->line, e->col, msg,
+                 "add 'with ...' on fn(...) type or activate capability at call site");
+    }
     if ((fn->effects & EFF_PANIC) != 0u && esig != NULL &&
         (open_ret ? (effs & EFF_PANIC) == 0u : (esig->effects & EFF_PANIC) == 0u)) {
         diag_add(ck->dl, "R501", e->line, e->col,
-                 "panic-capable function cannot be passed to panic-free fn(...) parameter",
-                 "make function panic-free or annotate parameter with 'with Panic'");
+                 "panic-capable function cannot be passed to panic-free fn(...) type",
+                 "make function panic-free or annotate fn(...) type with 'with Panic'");
     }
     e->kind = EX_FN_REF;
     memset(&e->u.fn_ref, 0, sizeof(e->u.fn_ref));
     strncpy(e->u.fn_ref.mod_name, fn->origin_module, RAIN_IDENT_LEN_MAX - 1u);
     strncpy(e->u.fn_ref.fn_name, fn->name, RAIN_IDENT_LEN_MAX - 1u);
-    return build_fn_type_from_def(ck, fn);
+    return build_fn_type_from_def(ck, fn, esig);
 }
 
 static bool resolve_closure_params(Checker *ck, Expr *e, const FnTypeSig *esig,
@@ -182,7 +279,6 @@ static TypeRef *resolve_closure_ret_and_effs(Checker *ck, Expr *e, const FnTypeS
     TypeRef *rt = open_ret ? NULL : &TY_UNIT;
     if (cd->ret_annot != NULL) {
         check_decl_type_wf_in_fn(ck, cd->ret_annot, e->line);
-        check_no_fn_escape(ck, cd->ret_annot, "closure return type", e->line, e->col);
         rt = cd->ret_annot;
         if (esig != NULL && !open_ret && !type_assignable(rt, esig->ret_type)) {
             diag_add(ck->dl, "R303", e->line, e->col,
@@ -192,24 +288,29 @@ static TypeRef *resolve_closure_ret_and_effs(Checker *ck, Expr *e, const FnTypeS
     } else if (esig != NULL && !open_ret) {
         rt = esig->ret_type;
     }
+    uint32_t exp_effs = (esig != NULL && !open_ret) ? esig->effects : 0u;
     bool decl_panic = (cd->eff_annot & EFF_PANIC) != 0u;
-    bool exp_panic = (esig != NULL) && ((esig->effects & EFF_PANIC) != 0u);
+    bool exp_panic = (exp_effs & EFF_PANIC) != 0u;
     if (decl_panic && esig != NULL && (open_ret ? (effs & EFF_PANIC) == 0u : !exp_panic)) {
         diag_add(ck->dl, "R501", e->line, e->col,
-                 "closure declares 'with Panic' but expected panic-free fn(...) parameter",
-                 "remove 'with Panic' or annotate parameter with 'with Panic'");
+                 "closure declares 'with Panic' but expected panic-free fn(...) signature",
+                 "remove 'with Panic' or annotate fn(...) type with 'with Panic'");
     }
     uint32_t cap_annot = cd->eff_annot & ~EFF_PANIC;
-    if ((cap_annot & ~effs) != 0u) {
+    if (esig != NULL && !open_ret && ((cap_annot & ~exp_effs) & ~effs) != 0u) {
         diag_add(ck->dl, "R501", e->line, e->col,
-                 "closure requires capability effect(s) not active in enclosing scope",
-                 "add 'with ...' on enclosing function or wrap in 'handle'");
+                 "closure declares effect(s) not permitted by expected fn(...) or enclosing scope",
+                 "annotate expected fn(...) type with 'with ...'");
     }
     bool allow_panic = decl_panic || exp_panic;
     out_sig->ret_type = rt != NULL ? rt : &TY_UNIT;
-    out_sig->effects = allow_panic ? EFF_PANIC : 0u;
+    out_sig->effects = (esig != NULL && !open_ret)
+                           ? ((cap_annot & exp_effs) | (allow_panic ? EFF_PANIC : 0u))
+                           : (cap_annot | (allow_panic ? EFF_PANIC : 0u));
+    out_sig->uses_cown_sync = (esig != NULL && !open_ret) ? esig->uses_cown_sync : false;
     cd->resolved_ret = out_sig->ret_type;
-    cd->used_effects = (effs & ~EFF_PANIC) | (allow_panic ? EFF_PANIC : 0u);
+    cd->used_effects = (effs & ~EFF_PANIC) | (exp_effs & ~EFF_PANIC) | cap_annot |
+                       (allow_panic ? EFF_PANIC : 0u);
     *out_body_effs = cd->used_effects;
     return rt;
 }
@@ -217,6 +318,7 @@ static TypeRef *resolve_closure_ret_and_effs(Checker *ck, Expr *e, const FnTypeS
 static bool run_closure_body(Checker *ck, ClosureData *cd, Env *cenv, TypeRef **rt,
                              uint32_t body_effs, uint32_t cscope, uint32_t base_env) {
     ClosureFrame *cf = &ck->closure_stack[ck->closure_depth++];
+    memset(cf, 0, sizeof(*cf));
     cf->data = cd;
     cf->base_env = base_env;
     cf->outer_when_depth = ck->when_depth;
@@ -231,6 +333,9 @@ static bool run_closure_body(Checker *ck, ClosureData *cd, Env *cenv, TypeRef **
     ck->yield_target = YIELD_NONE;
     ck->infer_ret_slot = (*rt == NULL) ? &inf_ret : NULL;
     bool ret = check_block(ck, cd->body, cd->body_count, cenv, *rt, body_effs, cscope + 1u);
+    cd->actual_effects = cf->actual_effects | (cd->eff_annot & EFF_PANIC);
+    cd->actual_cown_sync = cf->actual_cown_sync;
+    cd->actual_uses_scope = cf->actual_uses_scope;
     ck->infer_ret_slot = saved_inf;
     ck->yield_target = saved_yt;
     ck->pending_linear_temps = pending;
@@ -379,7 +484,7 @@ ClosureLoans closure_expr_loans(Checker *ck, const Env *env, const Expr *e) {
         const VarBind *v = env_find((Env *)env, name);
         if (v != NULL && type_is_fn(v->type_ref)) {
             loans = clone_loans(&ck->env_arena, &v->loans);
-            loans.unknown |= v->is_param;
+            loans.unknown |= v->fn_may_capture && v->is_param;
         }
     } else if (e->kind == EX_CLOSURE) {
         const ClosureData *cd = e->u.closure;
@@ -388,7 +493,7 @@ ClosureLoans closure_expr_loans(Checker *ck, const Env *env, const Expr *e) {
             assert(cc->binding_index < env->count);
             const VarBind *v = &env->items[cc->binding_index];
             mark_loan(&ck->env_arena, &loans, cc->binding_index, cc->is_mut);
-            loans.unknown |= type_is_fn(v->type_ref) && v->is_param;
+            loans.unknown |= type_is_fn(v->type_ref) && v->fn_may_capture && v->is_param;
             merge_loans(&ck->env_arena, &loans, &v->loans);
         }
     }
@@ -407,11 +512,22 @@ void attach_binding_loans(Checker *ck, VarBind *bind, const Env *env, const Expr
             if (src != NULL && !plain_copy) {
                 bind->loans = clone_loans(&ck->env_arena, &src->loans);
             }
+        } else if (init == ck->last_branch_expr) {
+            merge_loans(&ck->env_arena, &bind->loans, &ck->last_branch_loans);
         }
         return;
     }
     bind->loans = closure_expr_loans(ck, env, init);
     bind->is_ptr_view |= has_known_loans(&bind->loans);
+    uint32_t heff = 0u;
+    bool hsync = false;
+    bool hscope = false;
+    bool mcap = false;
+    extract_fn_expr_caps(ck, env, init, &heff, &hsync, &hscope, &mcap);
+    bind->fn_may_capture = mcap;
+    bind->fn_hidden_effects = heff;
+    bind->fn_hidden_sync = hsync;
+    bind->fn_hidden_scope = hscope;
 }
 
 static bool loans_conflict(const ClosureLoans *a, const ClosureLoans *b) {
@@ -450,7 +566,7 @@ void check_call_closure_loans(Checker *ck, Env *env, const Expr *e, const FnDef 
     ClosureLoans args = {0};
     if (callee != NULL) {
         captures = clone_loans(&ck->env_arena, &callee->loans);
-        captures.unknown |= callee->is_param;
+        captures.unknown |= callee->fn_may_capture && callee->is_param;
     }
     bool scoped = false;
     for (uint32_t i = 0u; i < fn->param_count; i++) {
@@ -502,14 +618,20 @@ TypeRef *check_closure_call(Checker *ck, Expr *e, const VarBind *vb, Env *env,
     fn.params = params;
     fn.param_count = sig->param_count;
     fn.ret_type = sig->ret_type;
-    fn.effects = sig->effects;
-    fn.uses_cown_sync = true;
+    fn.effects = sig->effects | vb->fn_hidden_effects;
+    fn.uses_cown_sync = (vb->is_param && vb->fn_may_capture) ||
+                        fn_sig_is_unsync(sig) || vb->fn_hidden_sync;
+    fn.uses_scope = (vb->is_param && vb->fn_may_capture) || vb->fn_hidden_scope;
     for (uint32_t i = 0u; i < sig->param_count; i++) {
         snprintf(params[i].name, sizeof(params[i].name), "arg%u", i + 1u);
         params[i].mode = sig->param_modes[i];
         params[i].type_ref = sig->param_types[i];
+        if (i < 64u && type_is_fn(sig->param_types[i])) {
+            fn.param_escape_mask |= (UINT64_C(1) << i);
+        }
     }
     e->u.call.is_closure_call = true;
+    e->u.call.closure_is_unsync = fn.uses_cown_sync;
     e->u.call.closure_type = vb->type_ref;
     return check_user_call(ck, e, &fn, env, ret_ty, effs, vb);
 }

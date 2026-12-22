@@ -1,5 +1,6 @@
 #include "rainc.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct {
@@ -147,16 +148,22 @@ static TypeRef *parse_fn_type(Parser *p, bool allow_eff) {
     (void)expect_tok(p, TK_ARROW, "'->'");
     sig->ret_type = parse_callback_return(p);
     if (allow_eff && match_tok(p, TK_WITH)) {
-        Token ef = expect_tok(p, TK_UPPER, "effect name (Panic)");
-        char ename[RAIN_IDENT_LEN_MAX];
-        copy_ident(ename, ef);
-        if (strcmp(ename, "Panic") == 0) {
-            sig->effects |= EFF_PANIC;
-        } else {
-            diag_add(p->dl, "R501", ef.line, ef.col,
-                     "only 'with Panic' may be annotated on fn(...) parameter types",
-                     "capability effects are checked contextually at the call site");
-        }
+        do {
+            Token ef = expect_tok(p, TK_UPPER, "effect name");
+            char ename[RAIN_IDENT_LEN_MAX];
+            copy_ident(ename, ef);
+            uint32_t bit = effect_bit_by_name(ename);
+            if (strcmp(ename, "CownSync") == 0) {
+                sig->uses_cown_sync = true;
+            } else if (bit != 0u) {
+                sig->effects |= bit;
+            } else {
+                diag_add(p->dl, "R501", ef.line, ef.col,
+                         "unknown effect in fn(...) type signature",
+                         "use Stdio, Files, Net, Clock, Entropy, "
+                         "Env, Process, Signal, Ffi, or Panic");
+            }
+        } while (match_tok(p, TK_PLUS) && !p->failed);
     }
     return ty;
 }
@@ -195,6 +202,13 @@ static TypeRef *parse_type_mode(Parser *p, bool allow_fn_eff) {
         TypeRef *fty = parse_fn_type(p, allow_fn_eff);
         leave_depth(p);
         return fty;
+    }
+    if (tok.kind == TK_LPAREN) {
+        (void)advance_tok(p);
+        TypeRef *pty = parse_type_mode(p, true);
+        (void)expect_tok(p, TK_RPAREN, "')'");
+        leave_depth(p);
+        return pty;
     }
     if (tok.kind == TK_LBRACKET) {
         TypeRef *aty = parse_array_type(p);
@@ -237,14 +251,16 @@ static Expr *parse_expr(Parser *p, bool allow_slit);
 
 static bool is_compound_type_ref(const TypeRef *tr, uint32_t depth) {
     if (tr == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (tr->fn_sig != NULL) { return true; }
     if (is_array_type(tr)) { return is_compound_type_ref(tr->arg0, depth + 1u); }
-    return tr->fn_sig == NULL && tr->arg0 != NULL && tr->name[0] >= 'A' && tr->name[0] <= 'Z';
+    return tr->arg0 != NULL && tr->name[0] >= 'A' && tr->name[0] <= 'Z';
 }
 
 static Expr *try_parse_compound_type_arg(Parser *p) {
     bool maybe_upper = (peek(p, 0u).kind == TK_UPPER && peek(p, 1u).kind == TK_LPAREN);
     bool maybe_arr = (peek(p, 0u).kind == TK_LBRACKET);
-    if (!maybe_upper && !maybe_arr) {
+    bool maybe_fn = (peek(p, 0u).kind == TK_FN);
+    if (!maybe_upper && !maybe_arr && !maybe_fn) {
         return NULL;
     }
     uint32_t saved_pos = p->pos;
@@ -452,10 +468,11 @@ static Expr *parse_upper_primary(Parser *p, Token tok, bool allow_slit) {
 }
 
 static void report_bad_primary(Parser *p, Token tok) {
-    if (tok.kind == TK_MATCH) {
+    if (tok.kind == TK_IF || tok.kind == TK_MATCH) {
         diag_add(p->dl, "R002", tok.line, tok.col,
-                 "expected expression ('match' is a statement, not an expression)",
-                 "declare a 'var' before 'match' and assign to it inside each arm");
+                 "expected expression ('if'/'match' expressions cannot nest inside operators)",
+                 "bind with 'let x = if ... { yield ... } else { yield ... }' "
+                 "or 'let x = match ...'");
         p->failed = true;
         return;
     }
@@ -1087,6 +1104,38 @@ static void parse_when_arms(Parser *p, WhenArm **out_arms, uint32_t *out_count) 
     }
 }
 
+static Stmt *parse_match_stmt(Parser *p, Stmt *st);
+
+static Stmt *parse_if_expr_stmt(Parser *p) {
+    Token if_tok = advance_tok(p);
+    Stmt *st = (Stmt *)arena_alloc(p->arena, sizeof(Stmt));
+    st->kind = ST_IF;
+    st->line = if_tok.line;
+    st->col = if_tok.col;
+    if (!enter_depth(p, if_tok)) { return st; }
+    st->u.if_st.cond = parse_expr(p, false);
+    st->u.if_st.then_stmts = parse_block(p, &st->u.if_st.then_count);
+    if (!match_tok(p, TK_ELSE)) {
+        Token et = peek(p, 0u);
+        diag_add(p->dl, "R002", et.line, et.col,
+                 "value-producing 'if' expression requires an 'else' branch",
+                 "add 'else { yield ... }' to cover all paths");
+        p->failed = true;
+        leave_depth(p);
+        return st;
+    }
+    if (peek(p, 0u).kind == TK_IF) {
+        Stmt **arr = (Stmt **)arena_alloc(p->arena, sizeof(Stmt *));
+        arr[0] = parse_if_expr_stmt(p);
+        st->u.if_st.else_stmts = arr;
+        st->u.if_st.else_count = 1u;
+    } else {
+        st->u.if_st.else_stmts = parse_block(p, &st->u.if_st.else_count);
+    }
+    leave_depth(p);
+    return st;
+}
+
 static Expr *parse_rhs_expr(Parser *p) {
     if (peek(p, 0u).kind == TK_WHEN) {
         Token wtok = peek(p, 0u);
@@ -1104,6 +1153,27 @@ static Expr *parse_rhs_expr(Parser *p) {
         e->line = itok.line;
         e->col = itok.col;
         e->u.isolate_ex.body = parse_block(p, &e->u.isolate_ex.body_count);
+        return e;
+    }
+    if (peek(p, 0u).kind == TK_IF) {
+        Token itok = peek(p, 0u);
+        Expr *e = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+        e->kind = EX_IF;
+        e->line = itok.line;
+        e->col = itok.col;
+        e->u.branch_stmt = parse_if_expr_stmt(p);
+        return e;
+    }
+    if (peek(p, 0u).kind == TK_MATCH) {
+        Token mtok = peek(p, 0u);
+        Stmt *ms = (Stmt *)arena_alloc(p->arena, sizeof(Stmt));
+        ms->line = mtok.line;
+        ms->col = mtok.col;
+        Expr *e = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+        e->kind = EX_MATCH;
+        e->line = mtok.line;
+        e->col = mtok.col;
+        e->u.branch_stmt = parse_match_stmt(p, ms);
         return e;
     }
     return parse_expr(p, true);
@@ -1392,7 +1462,7 @@ static Stmt *parse_stmt_simple(Parser *p, Stmt *st, Token tok) {
     if (tok.kind == TK_YIELD) {
         (void)advance_tok(p);
         st->kind = ST_YIELD;
-        st->u.yield_st.value = parse_expr(p, true);
+        st->u.yield_st.value = parse_rhs_expr(p);
         return st;
     }
     if (tok.kind == TK_LOWER && peek(p, 1u).kind == TK_LPAREN) {
@@ -1821,6 +1891,8 @@ static FnDef parse_fn_sig_core(Parser *p, bool is_pub, const char *mod_name, boo
                 fd.uses_cown_sync = true;
             } else if (fd.is_extern && strcmp(ename, "TaskScope") == 0) {
                 fd.uses_scope = true;
+            } else if (fd.is_extern && strncmp(ename, "FnEscape_", 9u) == 0) {
+                fd.param_escape_mask = (uint64_t)strtoull(ename + 9u, NULL, 16);
             } else if (bit == 0u) {
                 diag_add(p->dl, "R501", ef.line, ef.col,
                          "unknown effect in function signature",

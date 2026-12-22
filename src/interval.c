@@ -96,12 +96,20 @@ typedef struct {
 } ILoop;
 
 typedef struct {
+    IState *state;
+    uint32_t base;
+    Interval val_iv;
+    bool reached;
+} BranchYield;
+
+typedef struct {
     RainArena *arena;
     const Program *prog;
     DiagList *dl;
     uint32_t effs;
     uint32_t dry_depth;
     LoopEdge *edge;
+    BranchYield *branch_yield;
     FILE *cert_out;
     const char *fn_name;
     const char *fn_origin_mod;
@@ -2274,13 +2282,37 @@ static Interval eval_isolate_iv(IChecker *ic, const Expr *e, IState *s) {
     IState *is = istate_clone(ic, s);
     uint32_t prev_effs = ic->effs;
     LoopEdge *saved_edge = ic->edge;
+    BranchYield *saved_by = ic->branch_yield;
     ic->effs |= EFF_PANIC;
     ic->edge = NULL;
+    ic->branch_yield = NULL;
     (void)check_iv_block(ic, e->u.isolate_ex.body, e->u.isolate_ex.body_count, is);
     ic->effs = prev_effs;
     ic->edge = saved_edge;
+    ic->branch_yield = saved_by;
     if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
     return iv_type_top(e->resolved_type);
+}
+
+static bool check_iv_stmt(IChecker *ic, Stmt *st, IState *s);
+
+static Interval eval_branch_iv(IChecker *ic, const Expr *e, IState *s) {
+    uint32_t base_v = s->var_count;
+    size_t mark = ic->arena->offset_bytes;
+    BranchYield by = {istate_new(ic->arena), base_v, iv_make(1, 0), false};
+    BranchYield *saved_by = ic->branch_yield;
+    ic->branch_yield = &by;
+    IState *ws = istate_clone(ic, s);
+    if (e->u.branch_stmt != NULL) {
+        (void)check_iv_stmt(ic, e->u.branch_stmt, ws);
+    }
+    ic->branch_yield = saved_by;
+    if (by.reached) {
+        istate_copy_from(s, by.state);
+        s->var_count = base_v;
+    }
+    if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
+    return by.reached ? by.val_iv : iv_type_top(e->resolved_type);
 }
 
 static Interval eval_call_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
@@ -2404,6 +2436,8 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
             return iv_top();
         case EX_WHEN: return eval_when_iv(ic, e, s);
         case EX_ISOLATE: return eval_isolate_iv(ic, e, s);
+        case EX_IF:
+        case EX_MATCH: return eval_branch_iv(ic, e, s);
         case EX_CLOSURE: return eval_closure_iv(ic, e, s);
         case EX_FN_REF: return iv_top();
         case EX_CALL: return eval_call_iv(ic, e, s, check_ops);
@@ -2745,6 +2779,9 @@ static void collect_expr_mods(const Program *prog, const Expr *e, ModSet *ms) {
             collect_block_mods(prog, e->u.when_ex.arms[a].body,
                                e->u.when_ex.arms[a].body_count, ms);
         }
+    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
+        Stmt *bs = e->u.branch_stmt;
+        collect_block_mods(prog, &bs, 1u, ms);
     } else if (e->kind == EX_CALL) {
         bool is_b;
         const FnDef *fn = iv_callee(prog, e, &is_b);
@@ -3556,9 +3593,26 @@ static bool check_iv_stmt(IChecker *ic, Stmt *st, IState *s) {
         case ST_MATCH: return check_iv_match(ic, st, s);
         case ST_DEFER: return false;
         case ST_RETRY: return true;
-        case ST_YIELD:
-            (void)eval_expr_iv(ic, st->u.yield_st.value, s, true);
+        case ST_YIELD: {
+            Interval yiv = eval_expr_iv(ic, st->u.yield_st.value, s, true);
+            BranchYield *by = ic->branch_yield;
+            if (by != NULL) {
+                if (!by->reached) {
+                    by->val_iv = yiv;
+                    istate_copy_from(by->state, s);
+                    istate_pop_to(by->state, by->base);
+                    by->reached = true;
+                } else {
+                    by->val_iv = iv_join(by->val_iv, yiv);
+                    size_t mark = ic->arena->offset_bytes;
+                    IState *out = istate_clone(ic, s);
+                    istate_pop_to(out, by->base);
+                    istate_join(by->state, out);
+                    if (istate_all_before(by->state, mark)) { ic->arena->offset_bytes = mark; }
+                }
+            }
             return true;
+        }
         case ST_WITH:
         case ST_WITH_COWN:
         case ST_WHEN:
@@ -3607,7 +3661,7 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cer
         if (fn->is_extern || fn->is_derived) { continue; }
         iv_sc.offset_bytes = 0u;
         FILE *fn_certs = i < real_fn_count ? cert_out : NULL;
-        IChecker ic = {&iv_sc, prog, dl, fn->effects, 0u, NULL, fn_certs, fn->name,
+        IChecker ic = {&iv_sc, prog, dl, fn->effects, 0u, NULL, NULL, fn_certs, fn->name,
                        fn->origin_module, &cert_count, &proved_count, &dropped_count, 0u, 0u};
         IState *s = istate_new(&iv_sc);
         for (uint32_t p = 0u; p < fn->param_count; p++) {
@@ -3618,7 +3672,7 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cer
     }
     for (uint32_t t = 0u; t < prog->test_count; t++) {
         iv_sc.offset_bytes = 0u;
-        IChecker ic = {&iv_sc, prog, dl, 0u, 0u, NULL, cert_out, prog->tests[t].name,
+        IChecker ic = {&iv_sc, prog, dl, 0u, 0u, NULL, NULL, cert_out, prog->tests[t].name,
                        "", &cert_count, &proved_count, &dropped_count, 0u, 0u};
         IState *s = istate_new(&iv_sc);
         (void)check_iv_block(&ic, prog->tests[t].body, prog->tests[t].body_count, s);

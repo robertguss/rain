@@ -2,6 +2,11 @@
 #include <stdio.h>
 #include <string.h>
 
+static bool fn_type_has_eff_annot(const TypeRef *ty) {
+    return ty != NULL && ty->fn_sig != NULL &&
+           (ty->fn_sig->effects != 0u || ty->fn_sig->uses_cown_sync);
+}
+
 static void emit_rain_type(FILE *o, const TypeRef *ty) {
     assert(ty != NULL);
     if (is_array_type(ty)) {
@@ -20,8 +25,23 @@ static void emit_rain_type(FILE *o, const TypeRef *ty) {
             emit_rain_type(o, sig->param_types[k]);
         }
         fprintf(o, ") -> ");
+        bool paren_ret = fn_type_has_eff_annot(sig->ret_type);
+        if (paren_ret) { fputc('(', o); }
         emit_rain_type(o, sig->ret_type);
-        if ((sig->effects & EFF_PANIC) != 0u) { fprintf(o, " with Panic"); }
+        if (paren_ret) { fputc(')', o); }
+        if (sig->effects != 0u || sig->uses_cown_sync) {
+            fprintf(o, " with ");
+            bool first = true;
+            for (const RainEffect *e = RAIN_EFFECTS; e->name != NULL; e++) {
+                if ((sig->effects & e->bit) != 0u) {
+                    fprintf(o, "%s%s", first ? "" : " + ", e->name);
+                    first = false;
+                }
+            }
+            if (sig->uses_cown_sync) {
+                fprintf(o, "%sCownSync", first ? "" : " + ");
+            }
+        }
         return;
     }
     fprintf(o, "%s", ty->name);
@@ -38,7 +58,8 @@ static void emit_rain_type(FILE *o, const TypeRef *ty) {
 
 static void emit_iface_effects(FILE *o, const FnDef *fn) {
     bool sync_out = fn->uses_cown_sync || fn->param_sync_mask != 0u;
-    if (fn->effects == 0u && !sync_out && !fn->uses_scope) {
+    bool esc_out = fn->param_escape_mask != 0u;
+    if (fn->effects == 0u && !sync_out && !fn->uses_scope && !esc_out) {
         return;
     }
     fprintf(o, " with ");
@@ -55,6 +76,11 @@ static void emit_iface_effects(FILE *o, const FnDef *fn) {
     }
     if (fn->uses_scope) {
         fprintf(o, "%sTaskScope", first ? "" : ", ");
+        first = false;
+    }
+    if (esc_out) {
+        fprintf(o, "%sFnEscape_%llx", first ? "" : ", ",
+                (unsigned long long)fn->param_escape_mask);
     }
 }
 
@@ -84,7 +110,10 @@ static void emit_iface_fn(FILE *o, const FnDef *fn) {
         emit_rain_type(o, pd->type_ref);
     }
     fprintf(o, ") -> ");
+    bool paren_ret = fn_type_has_eff_annot(fn->ret_type);
+    if (paren_ret) { fputc('(', o); }
     emit_rain_type(o, fn->ret_type);
+    if (paren_ret) { fputc(')', o); }
     emit_iface_effects(o, fn);
     fprintf(o, "\n");
 }
@@ -105,6 +134,18 @@ static void emit_iface_derive_prefix(FILE *o, const char derives[][RAIN_IDENT_LE
         fprintf(o, "%s%s", i == 0u ? "" : ", ", derives[i]);
     }
     fprintf(o, ") ");
+}
+
+static void emit_iface_intrinsic_derives(FILE *o, const char derives[][RAIN_IDENT_LEN_MAX],
+                                         uint32_t dcnt) {
+    uint32_t out = 0u;
+    for (uint32_t i = 0u; i < dcnt; i++) {
+        if (strcmp(derives[i], "Clone") == 0 || strcmp(derives[i], "Json") == 0) {
+            fprintf(o, "%s%s", out == 0u ? "derive(" : ", ", derives[i]);
+            out += 1u;
+        }
+    }
+    if (out > 0u) { fprintf(o, ") "); }
 }
 
 static uint8_t decode_iface_rain_byte(const char *s, uint32_t len, uint32_t *idx) {
@@ -240,6 +281,8 @@ static void emit_iface_enums_consts(FILE *o, const Program *prog, bool lines) {
         if (lines) { fprintf(o, "@%u\n", ed->line); }
         if (ed->type_param_count > 0u) {
             emit_iface_derive_prefix(o, ed->derives, ed->derive_count);
+        } else {
+            emit_iface_intrinsic_derives(o, ed->derives, ed->derive_count);
         }
         fprintf(o, "pub enum %s", ed->name);
         if (ed->type_param_count > 0u) {
@@ -436,6 +479,8 @@ bool emit_iface(const Program *prog, const char *out_path, const char *debug_pat
         if (lines) { fprintf(o, "@%u\n", sd->line); }
         if (sd->type_param_count > 0u || sd->region_param_count > 0u) {
             emit_iface_derive_prefix(o, sd->derives, sd->derive_count);
+        } else {
+            emit_iface_intrinsic_derives(o, sd->derives, sd->derive_count);
         }
         const char *k = (sd->wire_endian == WIRE_LE) ? "wire(le) "
                       : (sd->wire_endian == WIRE_BE) ? "wire(be) "

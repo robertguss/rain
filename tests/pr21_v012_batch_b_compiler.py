@@ -238,9 +238,14 @@ fn main() -> Int {
 
     (d / "bad_opaque_cb.rain").write_text("""module BadOpaqueCb
 import std.Sort
-fn cmp_asc(a: read Int, b: read Int) -> Int { return a -% b }
+fn sync_cmp(a: read Int, b: read Int) -> Int {
+    with cown k = 0 {
+        when (read k) { _ = k }
+    }
+    return a -% b
+}
 fn main() -> Int {
-    let cb: fn(read Int, read Int) -> Int = cmp_asc
+    let cb: fn(read Int, read Int) -> Int with CownSync = sync_cmp
     match list_new(Int, 2) {
         ok(xs) => {
             with cown c = xs {

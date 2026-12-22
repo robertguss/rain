@@ -332,31 +332,29 @@ GUIDANCE_CASES: List[RepairCase] = [
         broken=(
             "module T\n"
             "fn pick(flag: Bool) -> Int {\n"
-            "    let x = match flag {\n"
-            "        true => { return 1 }\n"
-            "        false => { return 2 }\n"
+            "    return 10 +% match flag {\n"
+            "        true => { yield 1 }\n"
+            "        false => { yield 2 }\n"
             "    }\n"
-            "    return x\n"
             "}\n"
         ),
-        hint_tokens=["var", "match", "arm"],
-        msg_tokens=["statement"],
+        hint_tokens=["let x =", "match"],
+        msg_tokens=["'if'/'match' expressions"],
         repair=lambda _src, _hint: (
             "module T\n"
             "fn pick(flag: Bool) -> Int {\n"
-            "    var x = 0\n"
-            "    match flag {\n"
-            "        true => { x = 1 }\n"
-            "        false => { x = 2 }\n"
+            "    let x = match flag {\n"
+            "        true => { yield 1 }\n"
+            "        false => { yield 2 }\n"
             "    }\n"
-            "    return x\n"
+            "    return 10 +% x\n"
             "}\n"
             "fn main() -> Int {\n"
             "    print_int(pick(true) +% pick(false))\n"
             "    return 0\n"
             "}\n"
         ),
-        expected_stdout="3",
+        expected_stdout="23",
     ),
     RepairCase(
         name="R105_closure_escape",
@@ -365,7 +363,8 @@ GUIDANCE_CASES: List[RepairCase] = [
         broken=(
             "module T\n"
             "fn make_inc() -> fn(Int) -> Int {\n"
-            "    let f = |x: Int| -> Int { return x +% 1 }\n"
+            "    let k = 1\n"
+            "    let f = |x: Int| -> Int { return x +% k }\n"
             "    return f\n"
             "}\n"
         ),

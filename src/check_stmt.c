@@ -312,6 +312,8 @@ TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, ui
     for (uint32_t i = 0u; i < n; i++) {
         TypeRef *at = check_expr_expect(ck, e->u.elit.args[i], env, ret_ty, effs,
                                         MODE_TAKE, vd->fields[i]);
+        check_storable_fn_expr(ck, env, e->u.elit.args[i], vd->fields[i], "enum variant payload",
+                               e->u.elit.args[i]->line, e->u.elit.args[i]->col);
         if (type_is_linear(ck->prog, at, 0u)) { ck->pending_linear_temps += 1u; }
         if (type_has_any_region(ck->prog, at)) {
             diag_add(ck->dl, "R101", e->u.elit.args[i]->line, e->u.elit.args[i]->col,
@@ -484,6 +486,18 @@ void clear_var_cown_neqs(Env *env, const char *name) {
     env->cown_neq_count = out;
 }
 
+static void check_compound_assign(Checker *ck, const Stmt *st, const TypeRef *lt,
+                                  const TypeRef *rt) {
+    bool ok_int = is_int_scalar_type(lt) && type_eq(lt, rt);
+    bool ok_flt = is_float_scalar_type(lt) && type_eq(lt, rt) &&
+                  (st->u.assign_st.op == TK_PLUSEQ || st->u.assign_st.op == TK_MINUSEQ);
+    if (!ok_int && !ok_flt) {
+        diag_add(ck->dl, "R303", st->line, st->col,
+                 "compound assignment requires matching integer (or +/-= on float)",
+                 "use +=, -=, +%=, or -%= on integers, or +=/-= on f32/Float64");
+    }
+}
+
 void check_stmt_assign(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs) {
     assert(ck != NULL);
     assert(st != NULL);
@@ -507,18 +521,11 @@ void check_stmt_assign(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_
     bool is_compound = (st->u.assign_st.op != TK_EQ);
     TypeRef *rt = check_expr_expect(ck, st->u.assign_st.value, env, ret_ty, effs,
                                     is_compound ? MODE_READ : MODE_TAKE, lt);
-    check_no_fn_escape(ck, rt, "assignment", st->line, st->col);
     if (is_compound) {
-        bool ok_int = is_int_scalar_type(lt) && type_eq(lt, rt);
-        bool ok_flt = is_float_scalar_type(lt) && type_eq(lt, rt) &&
-                      (st->u.assign_st.op == TK_PLUSEQ || st->u.assign_st.op == TK_MINUSEQ);
-        if (!ok_int && !ok_flt) {
-            diag_add(ck->dl, "R303", st->line, st->col,
-                     "compound assignment requires matching integer (or +/-= on float)",
-                     "use +=, -=, +%=, or -%= on integers, or +=/-= on f32/Float64");
-        }
+        check_compound_assign(ck, st, lt, rt);
         return;
     }
+    check_storable_fn_expr(ck, env, st->u.assign_st.value, lt, "assignment", st->line, st->col);
     const Expr *rhs = st->u.assign_st.value;
     const VarBind *src = rhs->kind == EX_VAR ? env_find(env, rhs->u.var_name) : NULL;
     bool plain_copy = src != NULL && src->is_free &&
@@ -527,6 +534,9 @@ void check_stmt_assign(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_
     ClosureLoans owners = (src != NULL && !plain_copy)
                               ? clone_loans(&ck->env_arena, &src->loans)
                               : resolve_borrow_owners(ck, env, rt);
+    if (rhs == ck->last_branch_expr) {
+        merge_loans(&ck->env_arena, &owners, &ck->last_branch_loans);
+    }
     if (strcmp(rt->name, "Cown") == 0 && rt->arg1 != NULL &&
         (lhs->kind != EX_VAR || lt->arg1 == NULL)) {
         diag_add(ck->dl, "R101", st->line, st->col,
@@ -597,7 +607,7 @@ void check_stmt_defer(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         return;
     }
     uint32_t missing_eff = 0u;
-    bool is_builtin = match_builtin_with_closer(st->u.defer_st.close_mod,
+    bool is_builtin = match_builtin_with_closer(ck, st->u.defer_st.close_mod,
                                                 st->u.defer_st.close_fn,
                                                 bind->type_ref, effs, &missing_eff);
     if (is_builtin && missing_eff != 0u) {
@@ -917,7 +927,7 @@ static void check_cown_closer(Checker *ck, const Stmt *st, const TypeRef *pt, ui
     }
     uint32_t missing_eff = 0u;
     bool builtin_ok = match_builtin_with_closer(
-        st->u.with_cown_st.close_mod, st->u.with_cown_st.close_fn, pt, effs, &missing_eff);
+        ck, st->u.with_cown_st.close_mod, st->u.with_cown_st.close_fn, pt, effs, &missing_eff);
     if (builtin_ok && missing_eff != 0u) {
         diag_add(ck->dl, "R501", st->line, st->col,
                  missing_eff == EFF_FILES ? "with cown close requires unhandled 'Files' effect"
@@ -942,7 +952,8 @@ bool check_stmt_with_cown(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     assert(ck != NULL);
     assert(st != NULL);
     TypeRef *pt = check_expr(ck, st->u.with_cown_st.init, env, ret_ty, effs, MODE_TAKE);
-    check_no_fn_escape(ck, pt, "cown payload", st->line, st->col);
+    check_storable_fn_expr(ck, env, st->u.with_cown_st.init, pt, "cown payload",
+                           st->line, st->col);
     if (type_has_ptr_view(ck->prog, pt, 0u) || type_has_arena_handle(ck->prog, pt, 0u) ||
         type_has_any_region(ck->prog, pt)) {
         diag_add(ck->dl, "R602", st->line, st->col,
@@ -1089,6 +1100,7 @@ TypeRef *check_when_chain(Checker *ck, WhenArm *arms, uint32_t arm_count, bool *
         uint32_t p_wi = ck->when_isolate_depth;
         YieldTarget p_tgt = ck->yield_target;
         ck->when_depth += 1u;
+        ck_note_closure_eff(ck, 0u, true, false);
         ck->when_min_scope = scope_depth + 1u;
         ck->when_mutated = false;
         ck->when_saw_retry = false;
@@ -1181,20 +1193,88 @@ TypeRef *check_expr_isolate(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     return type_make(ck->arena, "Result", yt != NULL ? yt : &TY_UNIT, &TY_INT);
 }
 
+static void check_branch_yield(Checker *ck, const Stmt *st, Env *env, TypeRef *yt) {
+    const Expr *val = st->u.yield_st.value;
+    const VarBind *src = (val->kind == EX_VAR) ? env_find(env, val->u.var_name) : NULL;
+    bool plain = src != NULL && src->is_free &&
+                 !type_has_ptr_view(ck->prog, src->type_ref, 0u) &&
+                 !type_has_any_region(ck->prog, src->type_ref);
+    ClosureLoans yloans = (src != NULL && !plain)
+                              ? clone_loans(&ck->env_arena, &src->loans)
+                              : resolve_borrow_owners(ck, env, yt);
+    if (val == ck->last_branch_expr) {
+        merge_loans(&ck->env_arena, &yloans, &ck->last_branch_loans);
+    }
+    bool local_escape = false;
+    for (uint32_t oi = 0u; oi < env->count; oi++) {
+        if (closure_has_loan(&yloans, oi, false)) {
+            if (oi >= ck->branch_base_env || env->items[oi].scope_depth > ck->branch_base_scope) {
+                local_escape = true;
+            } else {
+                mark_loan(&ck->env_arena, &ck->branch_yield_loans, oi, false);
+            }
+        }
+    }
+    if (local_escape || (!has_known_loans(&yloans) &&
+                         type_find_local_region(ck->prog, yt, 0u) != NULL)) {
+        diag_add(ck->dl, "R101", st->line, st->col,
+                 "region escape: cannot yield value borrowing a branch-local variable",
+                 "yield an owned value or borrow from an outer variable");
+    } else if (ck->branch_yield_type == NULL) {
+        ck->branch_yield_type = yt;
+    } else if (!type_assignable(yt, ck->branch_yield_type)) {
+        if (type_assignable(ck->branch_yield_type, yt)) {
+            ck->branch_yield_type = yt;
+        } else {
+            diag_add(ck->dl, "R303", st->line, st->col,
+                     "inconsistent yield types across branches",
+                     "yield compatible types on every branch");
+        }
+    }
+    if (!ck->branch_saw_yield) {
+        ck->branch_out_env = env_clone(ck, env);
+        ck->branch_saw_yield = true;
+    } else {
+        for (uint32_t k = 0u; k < ck->branch_base_env; k++) {
+            if (env->items[k].is_linear &&
+                env->items[k].moved != ck->branch_out_env->items[k].moved) {
+                diag_add(ck->dl, "R203", st->line, st->col,
+                         "linear value consumed inconsistently across yield branches",
+                         "consume linear values in all yielding branches or none");
+            }
+            merge_loans(&ck->env_arena, &ck->branch_out_env->items[k].loans,
+                        &env->items[k].loans);
+            ck->branch_out_env->items[k].moved =
+                ck->branch_out_env->items[k].moved || env->items[k].moved;
+        }
+        intersect_cown_neqs(ck->branch_out_env, env);
+    }
+    check_unconsumed_from(ck, env, ck->branch_base_env, st->line, "yield");
+}
+
 bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t effs) {
     assert(ck != NULL);
     assert(st != NULL);
     if (ck->yield_target == YIELD_NONE) {
         diag_add(ck->dl, "R605", st->line, st->col,
-                 "'yield' is only valid inside a value-producing 'when' or 'isolate' expression",
-                 "use 'yield v' inside 'let x = when (...) { ... }' or 'let r = isolate { ... }'");
+                 "'yield' is only valid inside a value-producing if/match/when/isolate expression",
+                 "use 'yield v' inside 'let x = if/match/when/isolate ...'");
         return true;
     }
-    TypeRef *ywant = (ck->yield_target == YIELD_ISOLATE)
-                         ? ck->isolate_yield_type : ck->when_yield_type;
+    const TypeRef *ywant = (ck->yield_target == YIELD_ISOLATE) ? ck->isolate_yield_type
+                         : (ck->yield_target == YIELD_BRANCH)
+                             ? (ck->branch_yield_type != NULL
+                                    ? (const TypeRef *)ck->branch_yield_type
+                                    : ck->branch_want_type)
+                             : ck->when_yield_type;
     TypeRef *yt = check_expr_expect(ck, st->u.yield_st.value, env, ret_ty, effs,
                                     MODE_TAKE, ywant);
-    check_no_fn_escape(ck, yt, "yield", st->line, st->col);
+    check_storable_fn_expr(ck, env, st->u.yield_st.value, ywant != NULL ? ywant : yt,
+                           "yield", st->line, st->col);
+    if (ck->yield_target == YIELD_BRANCH) {
+        check_branch_yield(ck, st, env, yt);
+        return true;
+    }
     const char *yreg = type_find_local_region(ck->prog, yt, 0u);
     if (yreg != NULL) {
         diag_add(ck->dl, "R101", st->line, st->col,
@@ -1222,4 +1302,58 @@ bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t
     uint32_t base = (ck->yield_target == YIELD_ISOLATE) ? ck->isolate_base_env : ck->when_base_env;
     check_unconsumed_from(ck, env, base, st->line, "yield");
     return true;
+}
+
+TypeRef *check_expr_branch(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                           uint32_t effs, const TypeRef *want_ty) {
+    assert(ck != NULL);
+    assert(e != NULL);
+    assert(e->u.branch_stmt != NULL);
+    YieldTarget p_tgt = ck->yield_target;
+    TypeRef *p_yt = ck->branch_yield_type;
+    const TypeRef *p_want = ck->branch_want_type;
+    uint32_t p_be = ck->branch_base_env;
+    uint32_t p_bs = ck->branch_base_scope;
+    Env *p_out = ck->branch_out_env;
+    ClosureLoans p_loans = ck->branch_yield_loans;
+    bool p_saw = ck->branch_saw_yield;
+    uint32_t cur_scope = env->count > 0u ? env->items[env->count - 1u].scope_depth : 0u;
+    ck->yield_target = YIELD_BRANCH;
+    ck->branch_yield_type = NULL;
+    ck->branch_want_type = want_ty;
+    ck->branch_base_env = env->count;
+    ck->branch_base_scope = cur_scope;
+    ck->branch_out_env = NULL;
+    memset(&ck->branch_yield_loans, 0, sizeof(ClosureLoans));
+    ck->branch_saw_yield = false;
+    bool term = (e->kind == EX_IF)
+                    ? check_stmt_if(ck, e->u.branch_stmt, env, ret_ty, effs, cur_scope)
+                    : check_stmt_match(ck, e->u.branch_stmt, env, ret_ty, effs, cur_scope);
+    if (!term) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 e->kind == EX_IF
+                     ? "every non-diverging branch of an 'if' expression must yield a value"
+                     : "every non-diverging arm of a 'match' expression must yield a value",
+                 "end each branch with 'yield expr' (or return/break/continue)");
+    } else if (ck->branch_saw_yield && ck->branch_out_env != NULL) {
+        for (uint32_t k = 0u; k < env->count; k++) {
+            env->items[k].moved = ck->branch_out_env->items[k].moved;
+            merge_loans(&ck->env_arena, &env->items[k].loans, &ck->branch_out_env->items[k].loans);
+        }
+        intersect_cown_neqs(env, ck->branch_out_env);
+    }
+    TypeRef *res = ck->branch_yield_type != NULL
+                       ? ck->branch_yield_type
+                       : (want_ty != NULL ? (TypeRef *)(uintptr_t)want_ty : &TY_UNIT);
+    ck->last_branch_expr = e;
+    ck->last_branch_loans = ck->branch_yield_loans;
+    ck->yield_target = p_tgt;
+    ck->branch_yield_type = p_yt;
+    ck->branch_want_type = p_want;
+    ck->branch_base_env = p_be;
+    ck->branch_base_scope = p_bs;
+    ck->branch_out_env = p_out;
+    ck->branch_yield_loans = p_loans;
+    ck->branch_saw_yield = p_saw;
+    return res;
 }
