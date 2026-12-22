@@ -21,11 +21,23 @@ static bool is_builtin_trait_prim(const TypeRef *ty) {
     if (ty == NULL) { return false; }
     return strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
            strcmp(ty->name, "Bool") == 0 || strcmp(ty->name, "Bytes") == 0 ||
-           strcmp(ty->name, "Slice") == 0;
+           strcmp(ty->name, "Slice") == 0 || is_storage_width_type(ty);
 }
 
-static bool is_builtin_trait_impl(const char *trait_name, const TypeRef *ty) {
-    return is_builtin_trait_name(trait_name) && is_builtin_trait_prim(ty);
+static bool type_implements_trait_d(const Program *prog, const char *trait_name,
+                                    const TypeRef *ty, uint32_t depth);
+
+static bool is_builtin_trait_impl(const Program *prog, const char *trait_name,
+                                  const TypeRef *ty, uint32_t depth) {
+    if (!is_builtin_trait_name(trait_name) || ty == NULL || depth >= RAIN_AST_DEPTH_MAX) {
+        return false;
+    }
+    if (is_builtin_trait_prim(ty)) { return true; }
+    if (is_array_type(ty)) {
+        if (prog == NULL) { return true; }
+        return type_implements_trait_d(prog, trait_name, ty->arg0, depth + 1u);
+    }
+    return false;
 }
 
 static const char *impl_type_tag(const TypeRef *ty, char buf[96]) {
@@ -57,7 +69,7 @@ void build_impl_fn_name(const char *trait_name, const TypeRef *target_ty,
     assert(out != NULL);
     char tag[96];
     (void)impl_type_tag(target_ty, tag);
-    if (is_builtin_trait_impl(trait_name, target_ty)) {
+    if (is_builtin_trait_impl(NULL, trait_name, target_ty, 0u)) {
         snprintf(out, RAIN_IDENT_LEN_MAX, "__trait_%s_%s_%s", trait_name, tag, method_name);
         return;
     }
@@ -121,12 +133,17 @@ void resolve_trait_c_symbol(const Program *prog, const char *trait_name,
     c_fn_symbol(prog, mod, fn_name, out_sym);
 }
 
-bool type_implements_trait(const Program *prog, const char *trait_name, const TypeRef *ty) {
+static bool type_implements_trait_d(const Program *prog, const char *trait_name,
+                                    const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     assert(trait_name != NULL);
-    if (ty == NULL) { return false; }
-    if (is_builtin_trait_impl(trait_name, ty)) { return true; }
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (is_builtin_trait_impl(prog, trait_name, ty, depth)) { return true; }
     return find_impl_def(prog, trait_name, ty) != NULL;
+}
+
+bool type_implements_trait(const Program *prog, const char *trait_name, const TypeRef *ty) {
+    return type_implements_trait_d(prog, trait_name, ty, 0u);
 }
 
 static TraitDef make_builtin_trait(RainArena *arena, const char *tname, const char *mname,
@@ -197,8 +214,15 @@ static bool target_origin_module(const Program *prog, const TypeRef *ty,
     uint32_t ac = type_arg_count(ty);
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Unit") == 0 ||
-        strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "Float64") == 0) {
+        strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "Float64") == 0 ||
+        is_storage_width_type(ty)) {
         if (ac != 0u) { return false; }
+        strcpy(out_mod, "__builtin__");
+        return true;
+    }
+    if (is_array_type(ty)) {
+        char sub[RAIN_IDENT_LEN_MAX];
+        if (!target_origin_module(prog, ty->arg0, sub, depth + 1u)) { return false; }
         strcpy(out_mod, "__builtin__");
         return true;
     }
@@ -332,13 +356,7 @@ static void validate_one_impl(RainArena *arena, Program *prog, uint32_t idx, Dia
         diag_add(dl, "R315", imp->line, 1u, msg, "declare trait or import its module");
         return;
     }
-    if (is_storage_width_type(imp->target_type)) {
-        diag_add(dl, "R303", imp->line, 1u,
-                 "cannot implement trait for storage-only width type",
-                 "implement traits for structs, enums, or Int");
-        return;
-    }
-    if (is_builtin_trait_impl(imp->trait_name, imp->target_type)) {
+    if (is_builtin_trait_impl(prog, imp->trait_name, imp->target_type, 0u)) {
         diag_add(dl, "R315", imp->line, 1u,
                  "coherence violation: built-in trait impl already exists for primitive type",
                  "use a wrapper struct to define custom trait behavior");
@@ -857,12 +875,6 @@ static void validate_user_traits(const Program *prog, DiagList *dl) {
     }
 }
 
-static const TypeRef *derive_widened_type(RainArena *arena, const TypeRef *ft) {
-    if (!is_storage_width_type(ft)) { return ft; }
-    bool is_flt = is_float_storage_width(storage_width_by_name(ft->name));
-    return type_make(arena, is_flt ? "Float64" : "Int", NULL, NULL);
-}
-
 static void validate_derive_list(const char derives[][RAIN_IDENT_LEN_MAX], uint32_t dcnt,
                                  bool forbid_kind, uint32_t line, DiagList *dl) {
     if (dcnt == 0u) { return; }
@@ -941,11 +953,11 @@ static ImplDef make_derived_impl_def(RainArena *arena, const char *tr_name, cons
     return imp;
 }
 
-static bool derived_struct_fields_ok(RainArena *arena, const Program *prog, const StructDef *sd,
+static bool derived_struct_fields_ok(const Program *prog, const StructDef *sd,
                                      const char *tr_name, bool strict, DiagList *dl) {
     bool ok = true;
     for (uint32_t f = 0u; f < sd->field_count; f++) {
-        const TypeRef *wt = derive_widened_type(arena, sd->fields[f].type_ref);
+        const TypeRef *wt = sd->fields[f].type_ref;
         if (!type_implements_trait(prog, tr_name, wt)) {
             if (strict) {
                 char msg[220];
@@ -961,12 +973,12 @@ static bool derived_struct_fields_ok(RainArena *arena, const Program *prog, cons
     return ok;
 }
 
-static bool derived_enum_fields_ok(RainArena *arena, const Program *prog, const EnumDef *ed,
+static bool derived_enum_fields_ok(const Program *prog, const EnumDef *ed,
                                    const char *tr_name, bool strict, DiagList *dl) {
     bool ok = true;
     for (uint32_t v = 0u; v < ed->variant_count; v++) {
         for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
-            const TypeRef *wt = derive_widened_type(arena, ed->variants[v].fields[f]);
+            const TypeRef *wt = ed->variants[v].fields[f];
             if (!type_implements_trait(prog, tr_name, wt)) {
                 if (strict) {
                     char msg[220];
@@ -996,7 +1008,7 @@ void synthesize_derived_for_struct(RainArena *arena, Program *prog, const Struct
         const char *tr = sd->derives[d];
         if (!is_builtin_trait_name(tr)) { continue; }
         if (!strict_fields && find_impl_def(prog, tr, &self_ty) != NULL) { continue; }
-        if (!derived_struct_fields_ok(arena, prog, sd, tr, strict_fields, dl)) { continue; }
+        if (!derived_struct_fields_ok(prog, sd, tr, strict_fields, dl)) { continue; }
         const char *om = strict_fields ? sd->origin_module : prog->module_name;
         const char *gb = strict_fields ? "" : sd->gen_base;
         ImplDef imp = make_derived_impl_def(arena, tr, sd->name, om, gb, sd->line, sd);
@@ -1022,7 +1034,7 @@ void synthesize_derived_for_enum(RainArena *arena, Program *prog, const EnumDef 
         const char *tr = ed->derives[d];
         if (!is_builtin_trait_name(tr)) { continue; }
         if (!strict_fields && find_impl_def(prog, tr, &self_ty) != NULL) { continue; }
-        if (!derived_enum_fields_ok(arena, prog, ed, tr, strict_fields, dl)) { continue; }
+        if (!derived_enum_fields_ok(prog, ed, tr, strict_fields, dl)) { continue; }
         const char *om = strict_fields ? ed->origin_module : prog->module_name;
         const char *gb = strict_fields ? "" : ed->gen_base;
         ImplDef imp = make_derived_impl_def(arena, tr, ed->name, om, gb, ed->line, NULL);
@@ -1069,13 +1081,14 @@ void synthesize_derived_impls(RainArena *arena, Program *prog, DiagList *dl) {
 }
 
 void validate_concrete_derive_fields(RainArena *arena, const Program *prog, DiagList *dl) {
+    (void)arena;
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         const StructDef *sd = &prog->structs[i];
         if (sd->gen_base[0] != '\0' || sd->derive_count == 0u) { continue; }
         if (strcmp(sd->origin_module, prog->module_name) != 0) { continue; }
         for (uint32_t d = 0u; d < sd->derive_count; d++) {
             if (is_builtin_trait_name(sd->derives[d])) {
-                (void)derived_struct_fields_ok(arena, prog, sd, sd->derives[d], true, dl);
+                (void)derived_struct_fields_ok(prog, sd, sd->derives[d], true, dl);
             }
         }
     }
@@ -1085,7 +1098,7 @@ void validate_concrete_derive_fields(RainArena *arena, const Program *prog, Diag
         if (strcmp(ed->origin_module, prog->module_name) != 0) { continue; }
         for (uint32_t d = 0u; d < ed->derive_count; d++) {
             if (is_builtin_trait_name(ed->derives[d])) {
-                (void)derived_enum_fields_ok(arena, prog, ed, ed->derives[d], true, dl);
+                (void)derived_enum_fields_ok(prog, ed, ed->derives[d], true, dl);
             }
         }
     }
@@ -1228,7 +1241,7 @@ bool resolve_trait_call(RainArena *arena, const Program *prog, const TraitDef *t
     }
     char sym[RAIN_IDENT_LEN_MAX];
     build_impl_fn_name(td->name, self_ty, tm->name, sym);
-    if (is_builtin_trait_impl(td->name, self_ty)) {
+    if (is_builtin_trait_impl(prog, td->name, self_ty, 0u)) {
         call_expr->u.call.callee_mod[0] = '\0';
         strcpy(call_expr->u.call.callee, sym);
     } else {

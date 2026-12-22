@@ -40,7 +40,7 @@ fn multi_hop_luf[r](buf: Slice(r), base: Int) -> Int {
             let b4 = buf[mid]
             let span = top - base
             let h = SmallHdr { tag: hdr.tag, flags: hdr.flags, pad: 0, seq: hdr.seq }
-            return h.tag + h.flags + b0 + b4 + span
+            return i64(h.tag) + i64(h.flags) + b0 + b4 + span
         }
     }
     return 0

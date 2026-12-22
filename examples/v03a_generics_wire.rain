@@ -77,10 +77,10 @@ fn count_matching_pairs(xs: read List(Pair(Int, Bool))) -> Int {
 
 fn blend_pixel(p: Pixel, bump: Int) -> Pixel {
     var out = p
-    let next_r = (out.r + (bump & 255)) & 255
+    let next_r = u8((i64(out.r) + (bump & 255)) & 255)
     out.r = next_r
     let Pixel { r: rr, g: gg, b: bb, a: aa } = out
-    let avg = (rr + gg + bb) & 255
+    let avg = u8((i64(rr) + i64(gg) + i64(bb)) & 255)
     return Pixel { r: avg, g: gg, b: bb, a: aa }
 }
 
@@ -89,7 +89,7 @@ fn parse_raft_at[r](pkt: Slice(r), off: Int) -> Int {
     if off >= 0 and off <= slice_len(pkt) - hdr_sz {
         let seg = pkt[off .. off + hdr_sz]
         let view = wire_view(RaftHeader, seg)
-        return view.tag.magic +% view.tag.kind +% view.term +% view.sender +% view.delta +% view.offset
+        return i64(view.tag.magic) +% i64(view.tag.kind) +% view.term +% i64(view.sender) +% i64(view.delta) +% i64(view.offset)
     }
     return -1
 }
@@ -123,8 +123,8 @@ fn run_demo() -> Result(Int, Int) {
     let le_bytes = try wire_to_bytes(le_rec)
     let le_sl = le_bytes[0 .. bytes_len(read le_bytes)]
     let le_dec = try wire_decode(LittleRec, le_sl)
-    let le_chk = le_dec.code +% le_dec.signed_val
-    return ok(px2.r +% opt_sum +% pairs_sum +% parsed +% le_chk)
+    let le_chk = i64(le_dec.code) +% i64(le_dec.signed_val)
+    return ok(i64(px2.r) +% opt_sum +% pairs_sum +% parsed +% le_chk)
 }
 
 fn main() -> Int {

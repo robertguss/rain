@@ -132,6 +132,7 @@ static TokKind single_char_token(uint8_t ch) {
         case ']': return TK_RBRACKET;
         case ',': return TK_COMMA;
         case ':': return TK_COLON;
+        case ';': return TK_SEMI;
         case '.': return TK_DOT;
         case '=': return TK_EQ;
         case '<': return TK_LT;
@@ -211,14 +212,14 @@ static bool lexer_scan_hex(Lexer *lx, size_t start_index, uint32_t start_col) {
     lx->index += 2u;
     lx->col += 2u;
     size_t dstart = lx->index;
-    int64_t value = 0;
+    uint64_t value = 0u;
     bool overflow = false;
     while (lx->index < lx->length_bytes) {
         int64_t d = hex_digit_val((unsigned char)lx->source[lx->index]);
         if (d < 0) { break; }
-        int64_t scaled = 0;
-        if (__builtin_mul_overflow(value, 16, &scaled) ||
-            __builtin_add_overflow(scaled, d, &value)) {
+        uint64_t scaled = 0u;
+        if (__builtin_mul_overflow(value, 16u, &scaled) ||
+            __builtin_add_overflow(scaled, (uint64_t)d, &value)) {
             overflow = true;
         }
         lx->index += 1u;
@@ -236,8 +237,8 @@ static bool lexer_scan_hex(Lexer *lx, size_t start_index, uint32_t start_col) {
                  "use 0x followed by hex digits 0-9, a-f, A-F");
     } else if (overflow) {
         diag_add(lx->dl, "R001", lx->line, start_col,
-                 "integer literal overflows 64-bit signed Int",
-                 "use a value within 64-bit signed Int range (<= 0x7fffffffffffffff)");
+                 "integer literal overflows 64-bit unsigned range",
+                 "use a value <= 0xffffffffffffffff");
     }
     Token tok = {
         TK_INT, lx->source + start_index, (uint32_t)(lx->index - start_index),
@@ -254,12 +255,12 @@ static bool lexer_scan_number(Lexer *lx) {
         (lx->source[lx->index + 1u] == 'x' || lx->source[lx->index + 1u] == 'X')) {
         return lexer_scan_hex(lx, start_index, start_col);
     }
-    int64_t value = 0;
+    uint64_t value = 0u;
     bool overflow = false;
     while (lx->index < lx->length_bytes && isdigit((unsigned char)lx->source[lx->index])) {
-        int64_t scaled = 0;
-        int64_t digit = (int64_t)(lx->source[lx->index] - '0');
-        if (__builtin_mul_overflow(value, 10, &scaled) ||
+        uint64_t scaled = 0u;
+        uint64_t digit = (uint64_t)(lx->source[lx->index] - '0');
+        if (__builtin_mul_overflow(value, 10u, &scaled) ||
             __builtin_add_overflow(scaled, digit, &value)) {
             overflow = true;
         }
@@ -275,8 +276,8 @@ static bool lexer_scan_number(Lexer *lx) {
     }
     if (overflow) {
         diag_add(lx->dl, "R001", lx->line, start_col,
-                 "integer literal overflows 64-bit signed Int",
-                 "use a value within 64-bit signed Int range");
+                 "integer literal overflows 64-bit unsigned range",
+                 "use a value <= 18446744073709551615");
     }
     Token tok = {
         TK_INT, lx->source + start_index, (uint32_t)(lx->index - start_index),

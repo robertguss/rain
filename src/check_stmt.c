@@ -3,73 +3,111 @@
 #include <stdio.h>
 #include <string.h>
 
-static bool eval_const_int(const Program *prog, const Expr *e, int64_t *out) {
+bool eval_const_i128(const Program *prog, const Expr *e, rain_i128 *out) {
     assert(prog != NULL);
     assert(out != NULL);
     if (e == NULL) { return false; }
-    if (e->kind == EX_INT) { *out = e->u.int_value; return true; }
+    if (e->kind == EX_INT) {
+        *out = (rain_i128)e->u.int_value;
+        return true;
+    }
     if (e->kind == EX_TYPE_ARG || e->kind == EX_VAR) {
         const char *nm = (e->kind == EX_TYPE_ARG) ? e->u.type_arg_name : e->u.var_name;
         const ConstDef *cd = find_const_def(prog, nm);
-        if (cd != NULL && cd->has_const_val && type_eq(cd->type_ref, &TY_INT)) {
+        if (cd != NULL && cd->has_const_val && is_int_scalar_type(cd->type_ref)) {
             *out = cd->int_val;
             return true;
         }
         return false;
     }
     if (e->kind == EX_UNARY) {
-        int64_t v = 0;
-        if (!eval_const_int(prog, e->u.unary.operand, &v)) { return false; }
+        rain_i128 v = 0;
+        if (!eval_const_i128(prog, e->u.unary.operand, &v)) { return false; }
         if (e->u.unary.op == TK_MINUS) {
-            if (v == INT64_MIN) { return false; }
             *out = -v;
             return true;
         }
         if (e->u.unary.op == TK_TILDE) {
-            *out = (int64_t)(~(uint64_t)v);
+            *out = ~v;
             return true;
         }
         return false;
     }
     if (e->kind == EX_BINARY) {
-        int64_t a = 0;
-        int64_t b = 0;
-        if (!eval_const_int(prog, e->u.binary.lhs, &a) ||
-            !eval_const_int(prog, e->u.binary.rhs, &b)) {
+        rain_i128 a = 0;
+        rain_i128 b = 0;
+        if (!eval_const_i128(prog, e->u.binary.lhs, &a) ||
+            !eval_const_i128(prog, e->u.binary.rhs, &b)) {
             return false;
         }
         TokKind op = e->u.binary.op;
         if (op == TK_PLUS || op == TK_PLUS_WRAP) {
-            *out = (int64_t)((uint64_t)a + (uint64_t)b);
-            return op == TK_PLUS_WRAP || !__builtin_add_overflow(a, b, out);
+            return !__builtin_add_overflow(a, b, out);
         }
         if (op == TK_MINUS || op == TK_MINUS_WRAP) {
-            *out = (int64_t)((uint64_t)a - (uint64_t)b);
-            return op == TK_MINUS_WRAP || !__builtin_sub_overflow(a, b, out);
+            return !__builtin_sub_overflow(a, b, out);
         }
         if (op == TK_STAR || op == TK_STAR_WRAP) {
-            *out = (int64_t)((uint64_t)a * (uint64_t)b);
-            return op == TK_STAR_WRAP || !__builtin_mul_overflow(a, b, out);
+            return !__builtin_mul_overflow(a, b, out);
         }
-        if (op == TK_AMP) { *out = (int64_t)((uint64_t)a & (uint64_t)b); return true; }
-        if (op == TK_PIPE) { *out = (int64_t)((uint64_t)a | (uint64_t)b); return true; }
-        if (op == TK_CARET) { *out = (int64_t)((uint64_t)a ^ (uint64_t)b); return true; }
-        if (op == TK_SHL) {
-            *out = (b < 0 || b >= 64) ? 0 : (int64_t)((uint64_t)a << (uint32_t)b);
+        if (op == TK_AMP && a >= 0 && b >= 0) {
+            *out = (rain_i128)((unsigned __int128)a & (unsigned __int128)b);
             return true;
         }
-        if (op == TK_SHR) {
-            if (b < 0 || b >= 64) { *out = (a < 0) ? -1 : 0; return true; }
-            uint64_t u = (uint64_t)a >> (uint32_t)b;
-            if (a < 0 && b > 0) { u |= (~0ULL << (64u - (uint32_t)b)); }
-            *out = (int64_t)u;
+        if (op == TK_PIPE && a >= 0 && b >= 0) {
+            *out = (rain_i128)((unsigned __int128)a | (unsigned __int128)b);
+            return true;
+        }
+        if (op == TK_CARET && a >= 0 && b >= 0) {
+            *out = (rain_i128)((unsigned __int128)a ^ (unsigned __int128)b);
+            return true;
+        }
+        if (op == TK_SHL && b >= 0 && b < 64) {
+            *out = (rain_i128)((uint64_t)a << (uint32_t)b);
+            return true;
+        }
+        if (op == TK_SHR && b >= 0 && b < 64) {
+            *out = (a < 0) ? (a >> (uint32_t)b) : (rain_i128)((uint64_t)a >> (uint32_t)b);
             return true;
         }
     }
     return false;
 }
 
-static bool eval_const_float(const Program *prog, const Expr *e, double *out) {
+bool eval_const_int_typed(const Program *prog, const Expr *e, const TypeRef *ty,
+                          rain_i128 *out) {
+    rain_i128 raw = 0;
+    if (!eval_const_i128(prog, e, &raw)) { return false; }
+    rain_i128 lo = 0;
+    rain_i128 hi = 0;
+    if (!type_int_bounds128(ty, &lo, &hi)) { return false; }
+    if (e->kind == EX_UNARY && e->u.unary.op == TK_TILDE && is_unsigned_int_type(ty)) {
+        uint32_t bits = int_scalar_bits(ty);
+        uint64_t mask = (bits == 64u) ? UINT64_MAX : ((UINT64_C(1) << bits) - 1u);
+        rain_i128 sub = 0;
+        if (!eval_const_i128(prog, e->u.unary.operand, &sub)) { return false; }
+        raw = (rain_i128)((~(uint64_t)sub) & mask);
+    } else if (e->kind == EX_BINARY &&
+               (e->u.binary.op == TK_PLUS_WRAP || e->u.binary.op == TK_MINUS_WRAP ||
+                e->u.binary.op == TK_STAR_WRAP || e->u.binary.op == TK_SHL)) {
+        uint32_t bits = int_scalar_bits(ty);
+        uint64_t mask = (bits == 64u) ? UINT64_MAX : ((UINT64_C(1) << bits) - 1u);
+        uint64_t u = ((uint64_t)(unsigned __int128)raw) & mask;
+        if (is_unsigned_int_type(ty)) {
+            raw = (rain_i128)u;
+        } else if (bits == 64u) {
+            raw = (rain_i128)(int64_t)u;
+        } else {
+            uint64_t sbit = UINT64_C(1) << (bits - 1u);
+            raw = (u & sbit) != 0u ? (rain_i128)((int64_t)(u | ~mask)) : (rain_i128)u;
+        }
+    }
+    if (raw < lo || raw > hi) { return false; }
+    *out = raw;
+    return true;
+}
+
+bool eval_const_float(const Program *prog, const Expr *e, double *out) {
     assert(prog != NULL);
     assert(out != NULL);
     if (e == NULL) { return false; }
@@ -77,7 +115,7 @@ static bool eval_const_float(const Program *prog, const Expr *e, double *out) {
     if (e->kind == EX_TYPE_ARG || e->kind == EX_VAR) {
         const char *nm = (e->kind == EX_TYPE_ARG) ? e->u.type_arg_name : e->u.var_name;
         const ConstDef *cd = find_const_def(prog, nm);
-        if (cd != NULL && cd->has_const_val && type_eq(cd->type_ref, &TY_FLOAT64)) {
+        if (cd != NULL && cd->has_const_val && is_float_scalar_type(cd->type_ref)) {
             *out = cd->float_val;
             return isfinite(*out);
         }
@@ -105,6 +143,50 @@ static bool eval_const_float(const Program *prog, const Expr *e, double *out) {
     return false;
 }
 
+static bool check_const_array_elem(const Program *prog, const Expr *el, const TypeRef *ety,
+                                   uint32_t depth) {
+    if (el == NULL || ety == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (is_int_scalar_type(ety)) {
+        rain_i128 iv = 0;
+        return eval_const_int_typed(prog, el, ety, &iv);
+    }
+    if (is_float_scalar_type(ety)) {
+        double fv = 0.0;
+        if (!eval_const_float(prog, el, &fv)) { return false; }
+        return strcmp(ety->name, "f32") != 0 || isfinite((float)fv);
+    }
+    if (type_eq(ety, &TY_BOOL)) {
+        if (el->kind == EX_BOOL) { return true; }
+        if (el->kind == EX_TYPE_ARG || el->kind == EX_VAR) {
+            const char *nm = (el->kind == EX_TYPE_ARG) ? el->u.type_arg_name : el->u.var_name;
+            const ConstDef *cd = find_const_def(prog, nm);
+            return cd != NULL && cd->has_const_val && type_eq(cd->type_ref, &TY_BOOL);
+        }
+        return false;
+    }
+    if (is_array_type(ety)) {
+        if (el->kind == EX_TYPE_ARG || el->kind == EX_VAR) {
+            const char *nm = (el->kind == EX_TYPE_ARG) ? el->u.type_arg_name : el->u.var_name;
+            const ConstDef *cd = find_const_def(prog, nm);
+            return cd != NULL && cd->is_array_const && type_eq(cd->type_ref, ety);
+        }
+        uint32_t want = array_type_len(ety);
+        if (el->kind == EX_ARRAY_LIT && el->u.array_lit.count == want) {
+            for (uint32_t i = 0u; i < want; i++) {
+                if (!check_const_array_elem(prog, el->u.array_lit.elems[i],
+                                            ety->arg0, depth + 1u)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (el->kind == EX_ARRAY_REPEAT && el->u.array_repeat.resolved_count == want) {
+            return check_const_array_elem(prog, el->u.array_repeat.value, ety->arg0, depth + 1u);
+        }
+    }
+    return false;
+}
+
 static void check_const_group(Checker *ck, bool imported) {
     assert(ck != NULL);
     assert(ck->prog != NULL);
@@ -113,28 +195,33 @@ static void check_const_group(Checker *ck, bool imported) {
         bool external = cd->origin_module[0] != '\0' &&
                         strcmp(cd->origin_module, ck->prog->module_name) != 0;
         if (external != imported) { continue; }
+        check_decl_type_wf_in_fn(ck, cd->type_ref, cd->line);
         Env empty;
         memset(&empty, 0, sizeof(empty));
-        TypeRef *it = check_expr(ck, cd->init, &empty, &TY_UNIT, 0u, MODE_READ);
+        TypeRef *it = check_expr_expect(ck, cd->init, &empty, &TY_UNIT, 0u, MODE_READ,
+                                        cd->type_ref);
         if (!type_assignable(it, cd->type_ref)) {
             diag_add(ck->dl, "R303", cd->line, 1u, "const initializer type mismatch",
                      "match declared const type");
             continue;
         }
-        if (type_eq(cd->type_ref, &TY_INT)) {
-            if (eval_const_int(ck->prog, cd->init, &cd->int_val)) {
+        if (is_int_scalar_type(cd->type_ref)) {
+            rain_i128 iv = 0;
+            if (eval_const_int_typed(ck->prog, cd->init, cd->type_ref, &iv)) {
+                cd->int_val = iv;
                 cd->has_const_val = true;
             } else {
                 diag_add(ck->dl, "R303", cd->line, 1u,
-                         "Int const must be a compile-time constant expression",
+                         "integer const must be an in-range compile-time constant expression",
                          "use integer/char literals, consts, and constant arithmetic");
             }
-        } else if (type_eq(cd->type_ref, &TY_FLOAT64)) {
-            if (eval_const_float(ck->prog, cd->init, &cd->float_val)) {
+        } else if (is_float_scalar_type(cd->type_ref)) {
+            if (eval_const_float(ck->prog, cd->init, &cd->float_val) &&
+                (strcmp(cd->type_ref->name, "f32") != 0 || isfinite((float)cd->float_val))) {
                 cd->has_const_val = true;
             } else {
                 diag_add(ck->dl, "R303", cd->line, 1u,
-                         "Float64 const must be a finite compile-time constant expression",
+                         "float const must be a finite compile-time constant expression",
                          "use finite float literals, consts, and +/-/*// arithmetic");
             }
         } else if (type_eq(cd->type_ref, &TY_BOOL) && cd->init->kind == EX_BOOL) {
@@ -146,10 +233,14 @@ static void check_const_group(Checker *ck, bool imported) {
                    strcmp(cd->type_ref->arg0->name, "static") == 0 &&
                    cd->init->kind == EX_CALL && strcmp(cd->init->u.call.callee, "str_slice") == 0) {
             cd->has_const_val = true;
+        } else if (is_array_type(cd->type_ref) && check_const_array_elem(ck->prog, cd->init,
+                                                                         cd->type_ref, 0u)) {
+            cd->has_const_val = true;
+            cd->is_array_const = true;
         } else {
             diag_add(ck->dl, "R303", cd->line, 1u,
                      "unsupported const type or non-constant initializer",
-                     "const supports Int, Float64, Bool, Bytes, or Slice(static) literals");
+                     "const supports scalars, Bytes, Slice(static), or constant [T; N] arrays");
         }
     }
 }
@@ -165,6 +256,7 @@ void eval_module_consts(RainArena *arena, Program *prog, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
+    resolve_early_consts_and_arrays(arena, prog, dl);
     Checker ck;
     memset(&ck, 0, sizeof(ck));
     ck.arena = arena;
@@ -218,7 +310,8 @@ TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, ui
     uint32_t n = e->u.elit.arg_count < vd->field_count ? e->u.elit.arg_count : vd->field_count;
     uint32_t saved_pend = ck->pending_linear_temps;
     for (uint32_t i = 0u; i < n; i++) {
-        TypeRef *at = check_expr(ck, e->u.elit.args[i], env, ret_ty, effs, MODE_TAKE);
+        TypeRef *at = check_expr_expect(ck, e->u.elit.args[i], env, ret_ty, effs,
+                                        MODE_TAKE, vd->fields[i]);
         if (type_is_linear(ck->prog, at, 0u)) { ck->pending_linear_temps += 1u; }
         if (type_has_any_region(ck->prog, at)) {
             diag_add(ck->dl, "R101", e->u.elit.args[i]->line, e->u.elit.args[i]->col,
@@ -284,13 +377,7 @@ static TypeRef *check_lvalue_field(Checker *ck, Expr *lhs, const TypeRef *bt) {
     }
     for (uint32_t i = 0u; i < sd->field_count; i++) {
         if (strcmp(sd->fields[i].name, lhs->u.field.field_name) == 0) {
-            TypeRef *ft = sd->fields[i].type_ref;
-            if (is_storage_width_type(ft)) {
-                lhs->resolved_type = is_float_storage_width(storage_width_by_name(ft->name))
-                                         ? &TY_FLOAT64 : &TY_INT;
-            } else {
-                lhs->resolved_type = ft;
-            }
+            lhs->resolved_type = sd->fields[i].type_ref;
             return lhs->resolved_type;
         }
     }
@@ -323,7 +410,7 @@ static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
             diag_add(ck->dl, "R303", lhs->line, lhs->col, "index assignment requires Int index",
                      "pass an Int index");
         }
-        if (strcmp(bt->name, "List") == 0 && bt->arg0 != NULL) {
+        if ((is_array_type(bt) || strcmp(bt->name, "List") == 0) && bt->arg0 != NULL) {
             lhs->resolved_type = bt->arg0;
             return bt->arg0;
         }
@@ -333,7 +420,7 @@ static TypeRef *check_lvalue_type(Checker *ck, Expr *lhs, Env *env,
         }
         diag_add(ck->dl, "R302", lhs->line, lhs->col,
                  "cannot assign through index on immutable or non-indexable type",
-                 "mutate only var/inout List(T), Arena(T), ByteBuf, or Bytes");
+                 "mutate only var/inout [T; N], List(T), Arena(T), ByteBuf, or Bytes");
         lhs->resolved_type = &TY_UNIT;
         return &TY_UNIT;
     }
@@ -418,17 +505,17 @@ void check_stmt_assign(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_
     }
     st->u.assign_st.has_unmanaged_linear = env_has_unmanaged_linear(ck, env);
     bool is_compound = (st->u.assign_st.op != TK_EQ);
-    TypeRef *rt = check_expr(ck, st->u.assign_st.value, env, ret_ty, effs,
-                             is_compound ? MODE_READ : MODE_TAKE);
+    TypeRef *rt = check_expr_expect(ck, st->u.assign_st.value, env, ret_ty, effs,
+                                    is_compound ? MODE_READ : MODE_TAKE, lt);
     check_no_fn_escape(ck, rt, "assignment", st->line, st->col);
     if (is_compound) {
-        bool ok_int = type_eq(lt, &TY_INT) && type_eq(rt, &TY_INT);
-        bool ok_flt = type_eq(lt, &TY_FLOAT64) && type_eq(rt, &TY_FLOAT64) &&
+        bool ok_int = is_int_scalar_type(lt) && type_eq(lt, rt);
+        bool ok_flt = is_float_scalar_type(lt) && type_eq(lt, rt) &&
                       (st->u.assign_st.op == TK_PLUSEQ || st->u.assign_st.op == TK_MINUSEQ);
         if (!ok_int && !ok_flt) {
             diag_add(ck->dl, "R303", st->line, st->col,
-                     "compound assignment requires matching Int (or +/-= on Float64)",
-                     "use +=, -=, +%=, or -%= on Int, or +=/-= on Float64");
+                     "compound assignment requires matching integer (or +/-= on float)",
+                     "use +=, -=, +%=, or -%= on integers, or +=/-= on f32/Float64");
         }
         return;
     }
@@ -646,8 +733,16 @@ static void check_match_arm_pat(Checker *ck, const Stmt *st, MatchArm *arm, cons
         return;
     }
     if (arm->kind == PAT_INT) {
-        if (!type_eq(sty, &TY_INT)) {
-            diag_add(ck->dl, "R303", arm->line, 1u, "Int pattern on non-Int match", "match Int");
+        rain_i128 lo = 0;
+        rain_i128 hi = 0;
+        if (!type_int_bounds128(sty, &lo, &hi)) {
+            diag_add(ck->dl, "R303", arm->line, 1u,
+                     "integer pattern requires integer match scrutinee",
+                     "match an Int or exact-width integer");
+        } else if (arm->int_val < lo || arm->int_val > hi) {
+            diag_add(ck->dl, "R303", arm->line, 1u,
+                     "integer match pattern out of range for scrutinee width",
+                     "use a pattern literal within the scrutinee integer range");
         }
         return;
     }
@@ -1095,7 +1190,10 @@ bool check_stmt_yield(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, uint32_t
                  "use 'yield v' inside 'let x = when (...) { ... }' or 'let r = isolate { ... }'");
         return true;
     }
-    TypeRef *yt = check_expr(ck, st->u.yield_st.value, env, ret_ty, effs, MODE_TAKE);
+    TypeRef *ywant = (ck->yield_target == YIELD_ISOLATE)
+                         ? ck->isolate_yield_type : ck->when_yield_type;
+    TypeRef *yt = check_expr_expect(ck, st->u.yield_st.value, env, ret_ty, effs,
+                                    MODE_TAKE, ywant);
     check_no_fn_escape(ck, yt, "yield", st->line, st->col);
     const char *yreg = type_find_local_region(ck->prog, yt, 0u);
     if (yreg != NULL) {

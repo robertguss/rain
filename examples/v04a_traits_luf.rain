@@ -77,7 +77,7 @@ fn parse_frame_at[r](buf: Slice(r), off: Int) -> Int {
             let hdr = wire_view(FrameHdr, seg)
             let b0 = buf[off]
             let span = end - off
-            return hdr.magic + hdr.kind + hdr.seq + hdr.len + b0 + span
+            return i64(hdr.magic) + i64(hdr.kind) + i64(hdr.seq) + i64(hdr.len) + b0 + span
         }
     }
     return -1

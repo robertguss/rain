@@ -3,9 +3,9 @@ module RespDb
 import std.Sort
 import std.Fmt
 
-const WAL_MAGIC: Int = 21060
-const OP_SET: Int = 1
-const OP_DEL: Int = 2
+const WAL_MAGIC: u16 = 21060
+const OP_SET: u8 = 1
+const OP_DEL: u8 = 2
 const CMD_PING: Int = 1
 const CMD_SET: Int = 2
 const CMD_GET: Int = 3
@@ -40,20 +40,20 @@ fn crc_slice[r](s: Slice(r)) -> Int {
     return Hash.hash(read s) & 2147483647
 }
 
-fn wal_checksum(op: Int, k: read Bytes, v: read Bytes) -> Int {
+fn wal_checksum(op: u8, k: read Bytes, v: read Bytes) -> u32 {
     let h1 = crc_bytes(read k)
     let h2 = crc_bytes(read v)
-    return ((h1 *% 31) ^ h2 ^ (op *% 131)) & 2147483647
+    return truncate(u32, ((h1 *% 31) ^ h2 ^ (i64(op) *% 131)) & 2147483647)
 }
 
-fn wal_append_rec(path: read Bytes, op: Int, k: read Bytes, v: read Bytes) -> Result(Int, Int) with Files {
+fn wal_append_rec(path: read Bytes, op: u8, k: read Bytes, v: read Bytes) -> Result(Int, Int) with Files {
     let kl = bytes_len(read k)
     let vl = bytes_len(read v)
-    if kl > 65535 or vl > 65535 {
+    if kl < 0 or kl > 65535 or vl < 0 or vl > 65535 {
         return err(1)
     }
-    let cs = wal_checksum(op, read k, read v) & 2147483647
-    let hdr = WalHdr { magic: WAL_MAGIC, op: op & 255, flags: 0, klen: kl, vlen: vl, crc: cs }
+    let cs = wal_checksum(op, read k, read v)
+    let hdr = WalHdr { magic: WAL_MAGIC, op: op, flags: 0, klen: u16(kl), vlen: u16(vl), crc: cs }
     with var b = try buf_new(64) {
         try wire_append(inout b, hdr)
         try buf_append_bytes(inout b, read k)
@@ -77,11 +77,11 @@ fn wal_compact(wal_path: read Bytes, tmp_path: read Bytes, kv: read Map(Bytes, B
                     let v = unwrap_or(vr, "")
                     let kl = bytes_len(read k)
                     let vl = bytes_len(read v)
-                    if kl > 65535 or vl > 65535 {
+                    if kl < 0 or kl > 65535 or vl < 0 or vl > 65535 {
                         return err(1)
                     }
-                    let cs = wal_checksum(OP_SET, read k, read v) & 2147483647
-                    let hdr = WalHdr { magic: WAL_MAGIC, op: OP_SET, flags: 1, klen: kl, vlen: vl, crc: cs }
+                    let cs = wal_checksum(OP_SET, read k, read v)
+                    let hdr = WalHdr { magic: WAL_MAGIC, op: OP_SET, flags: 1, klen: u16(kl), vlen: u16(vl), crc: cs }
                     try wire_append(inout snap, hdr)
                     try buf_append_bytes(inout snap, read k)
                     try buf_append_bytes(inout snap, read v)
@@ -123,13 +123,15 @@ fn wal_replay(path: read Bytes, kv: inout Map(Bytes, Bytes), idx: inout Set(Byte
                 if hdr.magic != WAL_MAGIC or (hdr.op != OP_SET and hdr.op != OP_DEL) {
                     break
                 }
-                let kend = hsz +% hdr.klen
-                let vend = kend +% hdr.vlen
+                let klen = i64(hdr.klen)
+                let vlen = i64(hdr.vlen)
+                let kend = hsz +% klen
+                let vend = kend +% vlen
                 if not try read_wal_part(read f, inout raw, vend) {
                     break
                 }
-                let kb = try bytes_from_slice(try buf_slice(read raw, hsz, hdr.klen))
-                let vb = try bytes_from_slice(try buf_slice(read raw, kend, hdr.vlen))
+                let kb = try bytes_from_slice(try buf_slice(read raw, hsz, klen))
+                let vb = try bytes_from_slice(try buf_slice(read raw, kend, vlen))
                 if hdr.crc != wal_checksum(hdr.op, read kb, read vb) {
                     break
                 }

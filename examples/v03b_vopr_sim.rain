@@ -1,6 +1,6 @@
 module V03bVoprSim
 
-const WAL_MAGIC: Int = 77
+const WAL_MAGIC: u8 = 77
 const WAL_REC_SIZE: Int = 8
 
 wire(be) struct WalEntry {
@@ -82,7 +82,7 @@ fn wal_read_durable_sum(path: read Bytes) -> Result(Int, Int) with Files {
                     let seg = buf[off .. off + rsz]
                     let vw = wire_view(WalEntry, seg)
                     if vw.magic == WAL_MAGIC {
-                        sum +%= vw.val
+                        sum +%= i64(vw.val)
                     }
                     off = off + rsz
                 }
@@ -109,7 +109,7 @@ fn verify_wal_durability(path: read Bytes, in_sim: Bool) -> Result(Int, Int) wit
         let e3 = WalEntry { magic: WAL_MAGIC, pad: 0, seq: 3, val: 999 }
         try wire_append(inout b, e3)
     } else {
-        try buf_push_byte(inout b, WAL_MAGIC)
+        try buf_push_byte(inout b, i64(WAL_MAGIC))
         try buf_push_byte(inout b, 0)
         try buf_push_byte(inout b, 3)
     }

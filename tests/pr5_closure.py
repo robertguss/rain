@@ -91,8 +91,8 @@ fn visit(f: fn(inout Int, inout Int) -> Unit, p: inout Pair) -> Unit {
 }
 """, None
     yield "compact-field", """
-value struct Small { n: u8 }
-fn visit(f: fn(inout Int) -> Unit, p: inout Small) -> Unit { f(inout p.n) }
+wire(be) struct Small { n: u8 }
+fn visit[r](f: fn(inout u8) -> Unit, v: WireView(Small, r)) -> Unit { f(inout v.n) }
 """, "R302"
     yield "nested-calls", """
 fn visit(f: fn(read Int, Int) -> Unit, bump: fn(inout Int) -> Int) -> Unit {

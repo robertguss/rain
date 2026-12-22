@@ -208,7 +208,7 @@ def check_members(cli, env, workspace):
         "enum Status { Ready, Failed(Int) }\n"
         "fn main() -> Int {\n"
         "    let p = Pkt { magic: 1, flags: 2 }\n"
-        "    let s = Status.Failed(p.magic)\n"
+        "    let s = Status.Failed(i64(p.magic))\n"
         "    let e = HttpError.Io(1)\n"
         "    _ = s\n"
         "    _ = e\n"

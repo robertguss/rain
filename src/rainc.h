@@ -23,6 +23,8 @@ enum {
     RAIN_CLOSURE_CAP_MAX = 16,
     RAIN_WIRE_DEPTH_MAX = 16,
     RAIN_WIRE_SIZE_MAX = 1048576,
+    RAIN_ARRAY_LEN_MAX = 65536,
+    RAIN_ARRAY_BYTES_MAX = 1048576,
     RAIN_WHEN_COWN_MAX = 8,
     RAIN_WHEN_ARM_MAX = 8,
     RAIN_SPAWN_CAP_MAX = 16,
@@ -43,6 +45,9 @@ _Static_assert(RAIN_REGION_PARAM_MAX <= 16, "region param bound invariant");
 _Static_assert(RAIN_TABLE_HARD_MAX >= 1024, "minimum table hard bound");
 _Static_assert(RAIN_TOKEN_HARD_MAX >= 131072, "minimum token hard bound");
 _Static_assert(RAIN_WIRE_SIZE_MAX <= 16777216, "wire struct fits in ByteBuf");
+_Static_assert(RAIN_ARRAY_BYTES_MAX <= RAIN_WIRE_SIZE_MAX, "array fits stack/wire cap");
+
+typedef __int128 rain_i128;
 
 typedef struct {
     uint8_t *base;
@@ -130,6 +135,7 @@ typedef enum {
     TK_RBRACKET,
     TK_COMMA,
     TK_COLON,
+    TK_SEMI,
     TK_DOT,
     TK_EQ,
     TK_LT,
@@ -155,7 +161,7 @@ typedef struct {
     uint32_t length;
     uint32_t line;
     uint32_t col;
-    int64_t int_value;
+    uint64_t int_value;
     double float_value;
 } Token;
 
@@ -177,6 +183,7 @@ typedef enum {
     SW_U8,
     SW_U16,
     SW_U32,
+    SW_U64,
     SW_I8,
     SW_I16,
     SW_I32,
@@ -289,10 +296,11 @@ typedef struct {
     bool is_pub;
     TypeRef *type_ref;
     Expr *init;
-    int64_t int_val;
+    rain_i128 int_val;
     double float_val;
     bool bool_val;
     bool has_const_val;
+    bool is_array_const;
     uint32_t line;
 } ConstDef;
 
@@ -312,6 +320,8 @@ typedef enum {
     EX_CALL,
     EX_STRUCT_LIT,
     EX_ENUM_LIT,
+    EX_ARRAY_LIT,
+    EX_ARRAY_REPEAT,
     EX_TRY,
     EX_OK,
     EX_ERR,
@@ -375,7 +385,7 @@ struct Expr {
     TypeRef *type_arg_ref;
     bool is_const_ref;
     union {
-        int64_t int_value;
+        uint64_t int_value;
         double float_value;
         bool bool_value;
         struct {
@@ -437,6 +447,15 @@ struct Expr {
             uint32_t variant_index;
         } elit;
         struct {
+            Expr **elems;
+            uint32_t count;
+        } array_lit;
+        struct {
+            Expr *value;
+            Expr *count_expr;
+            uint32_t resolved_count;
+        } array_repeat;
+        struct {
             Expr *inner;
         } wrap;
         struct {
@@ -483,7 +502,7 @@ typedef struct {
     bool is_discard[RAIN_VARIANT_ARG_MAX];
     TypeRef *bind_types[RAIN_VARIANT_ARG_MAX];
     uint32_t bind_count;
-    int64_t int_val;
+    rain_i128 int_val;
     bool bool_val;
     Stmt **body;
     uint32_t body_count;
@@ -841,11 +860,31 @@ void inspect_print_json(const Program *surface, const Program *checked, const To
                         uint32_t count, const DiagList *dl, const char *path);
 
 StorageWidth storage_width_by_name(const char *name);
+StorageWidth wire_field_storage_width(const TypeRef *ty);
 bool is_storage_width_type(const TypeRef *ty);
 bool is_float_storage_width(StorageWidth w);
+bool is_int_scalar_type(const TypeRef *ty);
+bool is_unsigned_int_type(const TypeRef *ty);
+bool is_float_scalar_type(const TypeRef *ty);
+bool is_numeric_scalar_type(const TypeRef *ty);
+uint32_t int_scalar_bits(const TypeRef *ty);
 uint32_t storage_width_bytes(StorageWidth w);
 const char *storage_width_c_type(StorageWidth w);
 void storage_width_bounds(StorageWidth w, int64_t *out_lo, int64_t *out_hi);
+void storage_width_bounds128(StorageWidth w, rain_i128 *out_lo, rain_i128 *out_hi);
+bool type_int_bounds128(const TypeRef *ty, rain_i128 *out_lo, rain_i128 *out_hi);
+void i128_to_str(rain_i128 v, char *buf, size_t cap);
+bool is_array_type(const TypeRef *ty);
+bool array_type_has_len(const TypeRef *ty, uint32_t *out_len);
+uint32_t array_type_len(const TypeRef *ty);
+TypeRef *type_make_array(RainArena *arena, TypeRef *elem, uint32_t len, bool has_len,
+                         const char *len_const);
+TypeRef *coerce_type_arg_expr(RainArena *arena, const Program *prog, Expr *e, uint32_t depth);
+bool eval_const_i128(const Program *prog, const Expr *e, rain_i128 *out);
+bool eval_const_int_typed(const Program *prog, const Expr *e, const TypeRef *ty, rain_i128 *out);
+bool eval_const_float(const Program *prog, const Expr *e, double *out);
+bool wire_type_byte_size(const Program *prog, const TypeRef *ty, uint32_t depth,
+                         uint32_t *out_size);
 uint32_t wire_struct_byte_size(const Program *prog, const StructDef *sd, uint32_t depth);
 bool wire_struct_layout_ok(const Program *prog, const StructDef *sd, uint32_t depth,
                            uint32_t *out_size);
@@ -891,6 +930,10 @@ typedef struct {
     const TypeRef **set_keys;
     uint32_t set_count;
     uint32_t set_cap;
+    char (*arr_mangles)[128];
+    const TypeRef **arr_types;
+    uint32_t arr_count;
+    uint32_t arr_cap;
 } MapSetTable;
 
 void build_impl_fn_name(const char *trait_name, const TypeRef *target_ty,
@@ -964,6 +1007,9 @@ void c_safe_ident(const char *name, char buf[96]);
 void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
 void emit_runtime_preamble(RainArena *arena, FILE *out, const Program *prog,
                            MapSetTable *mst, DiagList *dl);
+void emit_all_array_trait_ops(FILE *out, const Program *prog, const MapSetTable *mst);
+void emit_wire_decode_field_val(FILE *out, const Program *prog, const TypeRef *ft,
+                                bool is_be, const char *src_expr, const char *lhs_expr);
 void emit_all_map_set_ops(FILE *out, const Program *prog, const MapSetTable *mst);
 
 #endif

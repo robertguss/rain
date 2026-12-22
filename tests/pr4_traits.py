@@ -62,6 +62,9 @@ trait Positive { fn positive(a: read Self) -> Bool }
 impl Positive for Float64 {
     fn positive(a: read Float64) -> Bool { return a > 0.0 }
 }
+impl Positive for f32 {
+    fn positive(a: read f32) -> Bool { return a > 0.0 }
+}
 value struct Sample { x: f32, y: f64 }
 fn inspect(p: read UdpPacket) -> Bool {
     return Eq.eq(read p.port, read p.len) or Hash.hash(read p.port) == Hash.hash(read p.len)
@@ -69,7 +72,7 @@ fn inspect(p: read UdpPacket) -> Bool {
 fn main() -> Int {
     let s = Sample { x: 1.25, y: 2.5 }
     let Sample { x: first, y: second } = s
-    if Positive.positive(read first) and Hash.hash(read first) == Hash.hash(1.25)
+    if Positive.positive(read first) and Hash.hash(read first) == Hash.hash(f32(1.25))
         and Hash.hash(read second) == Hash.hash(2.5) { return 0 }
     return 1
 }

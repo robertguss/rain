@@ -93,8 +93,8 @@ def apply_subslice_guard_hint(src: str, hint: str) -> str:
 
 
 def apply_mask_hint(src: str, hint: str) -> str:
-    mask = extract_regex(r"'(v & \d+)'", hint, "quoted bitmask")
-    return src.replace("tag: v", f"tag: {mask}")
+    mask = extract_regex(r"'((?:truncate|u8)\([^']+\))'", hint, "quoted truncation cast")
+    return src.replace("u8(v)", mask)
 
 
 AUTO_APPLY_CASES: List[RepairCase] = [
@@ -309,16 +309,16 @@ AUTO_APPLY_CASES: List[RepairCase] = [
             "    tag: u8,\n"
             "}\n"
             "fn mk(v: Int) -> Packet {\n"
-            "    return Packet { tag: v }\n"
+            "    return Packet { tag: u8(v) }\n"
             "}\n"
             "fn main() -> Int {\n"
             "    let p = mk(260)\n"
-            "    print_int(p.tag)\n"
+            "    print_int(i64(p.tag))\n"
             "    return 0\n"
             "}\n"
         ),
-        hint_tokens=["if", "v & 255"],
-        msg_tokens=["tag", "[0, 255]"],
+        hint_tokens=["if v < 0 or v > 255", "truncate(u8, v)"],
+        msg_tokens=["u8(v)", "[0, 255]"],
         repair=apply_mask_hint,
         expected_stdout="4",
     ),
@@ -678,7 +678,7 @@ def check_negative_hint_dependence(tmp: pathlib.Path, env: dict[str, str]) -> No
     assert r1["ok"] is False and any(d["code"] == "R504" for d in r1["diagnostics"]), r1
 
     mask_case = next(c for c in AUTO_APPLY_CASES if c.name == "R505_compact_width")
-    weak_mask = mask_case.repair(mask_case.broken, "use 'v & 511'")
+    weak_mask = mask_case.repair(mask_case.broken, "use 'u8(v & 511)'")
     p2 = tmp / "neg_weak_mask.rain"
     p2.write_text(weak_mask, encoding="utf-8")
     r2 = check_json(p2, env)

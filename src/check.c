@@ -1,10 +1,14 @@
 #include "check_int.h"
 #include "builtin_reg.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 TypeRef TY_INT = {"Int", NULL, NULL, {NULL}, 0u, NULL};
 TypeRef TY_FLOAT64 = {"Float64", NULL, NULL, {NULL}, 0u, NULL};
+TypeRef TY_F32 = {"f32", NULL, NULL, {NULL}, 0u, NULL};
+TypeRef TY_U32 = {"u32", NULL, NULL, {NULL}, 0u, NULL};
+TypeRef TY_U64 = {"u64", NULL, NULL, {NULL}, 0u, NULL};
 TypeRef TY_BOOL = {"Bool", NULL, NULL, {NULL}, 0u, NULL};
 TypeRef TY_UNIT = {"Unit", NULL, NULL, {NULL}, 0u, NULL};
 TypeRef TY_BYTES = {"Bytes", NULL, NULL, {NULL}, 0u, NULL};
@@ -202,6 +206,16 @@ static bool expr_uses_var(const Expr *e, const char *name) {
     }
     if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
         return block_uses_var(e->u.closure->body, 0u, e->u.closure->body_count, name);
+    }
+    if (e->kind == EX_ARRAY_LIT) {
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            if (expr_uses_var(e->u.array_lit.elems[i], name)) { return true; }
+        }
+        return false;
+    }
+    if (e->kind == EX_ARRAY_REPEAT) {
+        return expr_uses_var(e->u.array_repeat.value, name) ||
+               expr_uses_var(e->u.array_repeat.count_expr, name);
     }
     return false;
 }
@@ -635,11 +649,13 @@ static TypeRef *check_struct_field_access(Checker *ck, const Expr *e, const Type
     for (uint32_t index = 0u; index < sd->field_count; index++) {
         if (strcmp(sd->fields[index].name, e->u.field.field_name) != 0) { continue; }
         TypeRef *fty = sd->fields[index].type_ref;
-        if (is_storage_width_type(fty)) {
-            return is_float_storage_width(storage_width_by_name(fty->name))
-                       ? &TY_FLOAT64 : &TY_INT;
+        if (is_wv) {
+            const StructDef *sub = find_struct_def(ck->prog, fty->name);
+            if (sub != NULL && sub->wire_endian != WIRE_NONE) {
+                return type_make(ck->arena, "WireView", fty, base_ty->arg1);
+            }
+            return fty;
         }
-        if (is_wv) { return type_make(ck->arena, "WireView", fty, base_ty->arg1); }
         TypeRef *res = fty;
         if (sd->region_param_count > 0u) {
             RegionMap rmap;
@@ -721,8 +737,30 @@ static TypeRef *check_expr_subslice(Checker *ck, Expr *e, Env *env,
         }
         return type_make(ck->arena, "Slice", type_make(ck->arena, reg, NULL, NULL), NULL);
     }
-    diag_add(ck->dl, "R303", e->line, e->col, "subslice requires Slice(r), Bytes, or ByteBuf",
-             "use xs[start .. end] only on Slice, Bytes, or ByteBuf");
+    if (is_array_type(base_ty)) {
+        if (strcmp(base_ty->arg0->name, "u8") != 0) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "subslice on fixed array requires [u8; N] (Slice(r) is a byte view)",
+                     "use [u8; N] for zero-copy byte slicing");
+            return type_make(ck->arena, "Slice", type_make(ck->arena, "@err", NULL, NULL), NULL);
+        }
+        if (e->u.subslice.base->is_const_ref) {
+            return type_make(ck->arena, "Slice", type_make(ck->arena, "static", NULL, NULL), NULL);
+        }
+        char reg[RAIN_IDENT_LEN_MAX] = "@tmp";
+        if (!is_owner_path_expr(e->u.subslice.base, 0u)) {
+            diag_add(ck->dl, "R101", e->line, e->col, "cannot subslice temporary [u8; N] array",
+                     "bind array to a local variable or const first");
+        } else {
+            const char *root = expr_root_var(e->u.subslice.base);
+            VarBind *vb = root != NULL ? env_find(env, root) : NULL;
+            if (vb != NULL) { owner_region_for_var(vb, reg); }
+        }
+        return type_make(ck->arena, "Slice", type_make(ck->arena, reg, NULL, NULL), NULL);
+    }
+    diag_add(ck->dl, "R303", e->line, e->col,
+             "subslice requires Slice(r), Bytes, ByteBuf, or [u8; N]",
+             "use xs[start .. end] only on Slice, Bytes, ByteBuf, or [u8; N]");
     return type_make(ck->arena, "Slice", type_make(ck->arena, "@err", NULL, NULL), NULL);
 }
 
@@ -796,84 +834,183 @@ static TypeRef *check_expr_index(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty
         }
         return base_ty->arg0;
     }
+    if (is_array_type(base_ty)) {
+        if (expect_mode == MODE_TAKE && type_needs_drop(ck->prog, base_ty->arg0, 0u)) {
+            diag_add(ck->dl, "R106", e->line, e->col,
+                     "cannot copy or move owned element out of fixed array",
+                     "borrow in place with 'read arr[i]', 'inout arr[i]', or 'for x in read arr'");
+        }
+        return base_ty->arg0;
+    }
+    char bt[96];
     char msg[180];
-    snprintf(msg, sizeof(msg), "cannot index value of type '%s'", base_ty->name);
+    fmt_type_ref(base_ty, bt, sizeof(bt));
+    snprintf(msg, sizeof(msg), "cannot index value of type '%s'", bt);
     diag_add(ck->dl, "R303", e->line, e->col, msg,
-             "index only Slice, Bytes, ByteBuf, List(T), Arena(T), or FrozenArena(T)");
+             "index only Slice, Bytes, ByteBuf, [T; N], List(T), Arena(T), or FrozenArena(T)");
     return &TY_UNIT;
 }
 
-void fmt_type_ref(const TypeRef *t, char *out, size_t cap) {
-    if (t == NULL) {
+static void fmt_type_ref_d(const TypeRef *t, char *out, size_t cap, uint32_t depth) {
+    if (t == NULL || depth >= 16u) {
         snprintf(out, cap, "Unknown");
         return;
     }
     if (t->fn_sig != NULL) {
-        const char *rt = t->fn_sig->ret_type != NULL ? t->fn_sig->ret_type->name : "Unit";
+        char rt[48] = "Unit";
+        if (t->fn_sig->ret_type != NULL) {
+            fmt_type_ref_d(t->fn_sig->ret_type, rt, sizeof(rt), depth + 1u);
+        }
         const char *ef = (t->fn_sig->effects & EFF_PANIC) != 0u ? " with Panic" : "";
         snprintf(out, cap, "fn(%u params) -> %s%s", t->fn_sig->param_count, rt, ef);
         return;
     }
+    if (is_array_type(t)) {
+        char eb[64];
+        fmt_type_ref_d(t->arg0, eb, sizeof(eb), depth + 1u);
+        snprintf(out, cap, "[%s; %s]", eb, t->arg1->name);
+        return;
+    }
     if (t->arg0 != NULL && t->arg1 != NULL) {
-        snprintf(out, cap, "%s(%s, %s)", t->name, t->arg0->name, t->arg1->name);
+        char a0[48];
+        char a1[48];
+        fmt_type_ref_d(t->arg0, a0, sizeof(a0), depth + 1u);
+        fmt_type_ref_d(t->arg1, a1, sizeof(a1), depth + 1u);
+        snprintf(out, cap, "%s(%s, %s)", t->name, a0, a1);
     } else if (t->arg0 != NULL) {
-        snprintf(out, cap, "%s(%s)", t->name, t->arg0->name);
+        char a0[64];
+        fmt_type_ref_d(t->arg0, a0, sizeof(a0), depth + 1u);
+        snprintf(out, cap, "%s(%s)", t->name, a0);
     } else {
         snprintf(out, cap, "%s", t->name);
     }
 }
 
-static TypeRef *check_expr_binary(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
+void fmt_type_ref(const TypeRef *t, char *out, size_t cap) {
+    fmt_type_ref_d(t, out, cap, 0u);
+}
+
+static bool is_num_lit_tree(const Expr *e, uint32_t depth) {
+    if (e == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (e->kind == EX_INT || e->kind == EX_FLOAT) { return true; }
+    if (e->kind == EX_UNARY) {
+        return (e->u.unary.op == TK_MINUS || e->u.unary.op == TK_TILDE) &&
+               is_num_lit_tree(e->u.unary.operand, depth + 1u);
+    }
+    if (e->kind == EX_BINARY) {
+        TokKind op = e->u.binary.op;
+        bool arith = op == TK_PLUS || op == TK_MINUS || op == TK_STAR || op == TK_SLASH ||
+                     op == TK_PERCENT || op == TK_PLUS_WRAP || op == TK_MINUS_WRAP ||
+                     op == TK_STAR_WRAP || op == TK_AMP || op == TK_PIPE || op == TK_CARET ||
+                     op == TK_SHL || op == TK_SHR;
+        return arith && is_num_lit_tree(e->u.binary.lhs, depth + 1u) &&
+               is_num_lit_tree(e->u.binary.rhs, depth + 1u);
+    }
+    return false;
+}
+
+static void check_binary_operands(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                  uint32_t effs, const TypeRef *op_want,
+                                  TypeRef **out_lt, TypeRef **out_rt) {
+    TokKind op = e->u.binary.op;
+    if (op == TK_SHL || op == TK_SHR) {
+        *out_lt = check_expr_expect(ck, e->u.binary.lhs, env, ret_ty, effs, MODE_READ, op_want);
+        *out_rt = check_expr(ck, e->u.binary.rhs, env, ret_ty, effs, MODE_READ);
+        return;
+    }
+    bool ll = is_num_lit_tree(e->u.binary.lhs, 0u);
+    bool rl = is_num_lit_tree(e->u.binary.rhs, 0u);
+    if (!ll && rl) {
+        *out_lt = check_expr_expect(ck, e->u.binary.lhs, env, ret_ty, effs, MODE_READ, op_want);
+        const TypeRef *rw = is_numeric_scalar_type(*out_lt) ? *out_lt : op_want;
+        *out_rt = check_expr_expect(ck, e->u.binary.rhs, env, ret_ty, effs, MODE_READ, rw);
+    } else if (ll && !rl) {
+        *out_rt = check_expr_expect(ck, e->u.binary.rhs, env, ret_ty, effs, MODE_READ, op_want);
+        const TypeRef *lw = is_numeric_scalar_type(*out_rt) ? *out_rt : op_want;
+        *out_lt = check_expr_expect(ck, e->u.binary.lhs, env, ret_ty, effs, MODE_READ, lw);
+    } else {
+        *out_lt = check_expr_expect(ck, e->u.binary.lhs, env, ret_ty, effs, MODE_READ, op_want);
+        *out_rt = check_expr_expect(ck, e->u.binary.rhs, env, ret_ty, effs, MODE_READ, op_want);
+    }
+}
+
+static TypeRef *check_expr_bool_bin(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                    uint32_t effs) {
     TypeRef *lt = check_expr(ck, e->u.binary.lhs, env, ret_ty, effs, MODE_READ);
     TypeRef *rt = check_expr(ck, e->u.binary.rhs, env, ret_ty, effs, MODE_READ);
+    if (!type_eq(lt, &TY_BOOL) || !type_eq(rt, &TY_BOOL)) {
+        char ls[96], rs[96], msg[240];
+        fmt_type_ref(lt, ls, sizeof(ls));
+        fmt_type_ref(rt, rs, sizeof(rs));
+        snprintf(msg, sizeof(msg),
+                 "boolean operator requires Bool operands, got %s and %s", ls, rs);
+        diag_add(ck->dl, "R303", e->line, e->col, msg, "convert both operands to Bool");
+    }
+    return &TY_BOOL;
+}
+
+static TypeRef *check_expr_binary(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                  uint32_t effs, const TypeRef *want_ty) {
     TokKind op = e->u.binary.op;
-    if (op == TK_AND || op == TK_OR) {
-        if (!type_eq(lt, &TY_BOOL) || !type_eq(rt, &TY_BOOL)) {
-            char ls[96];
-            char rs[96];
-            char msg[240];
-            fmt_type_ref(lt, ls, sizeof(ls));
-            fmt_type_ref(rt, rs, sizeof(rs));
-            snprintf(msg, sizeof(msg),
-                     "boolean operator requires Bool operands, got %s and %s", ls, rs);
-            diag_add(ck->dl, "R303", e->line, e->col, msg,
-                     "convert or unwrap both operands to Bool");
-        }
-        return &TY_BOOL;
-    }
-    if (op == TK_EQEQ || op == TK_BANGEQ || op == TK_LT || op == TK_GT ||
-        op == TK_LE || op == TK_GE) {
-        bool is_eq = (op == TK_EQEQ || op == TK_BANGEQ);
-        bool ok_scalar = type_eq(lt, &TY_INT) || type_eq(lt, &TY_FLOAT64) ||
-                         (is_eq && type_eq(lt, &TY_BOOL));
-        if (!type_eq(lt, rt) || !ok_scalar) {
+    if (op == TK_AND || op == TK_OR) { return check_expr_bool_bin(ck, e, env, ret_ty, effs); }
+    bool is_cmp = (op == TK_EQEQ || op == TK_BANGEQ || op == TK_LT || op == TK_GT ||
+                   op == TK_LE || op == TK_GE);
+    const TypeRef *op_want = (!is_cmp && want_ty != NULL && is_numeric_scalar_type(want_ty))
+                                 ? want_ty : NULL;
+    TypeRef *lt = NULL;
+    TypeRef *rt = NULL;
+    check_binary_operands(ck, e, env, ret_ty, effs, op_want, &lt, &rt);
+    if (is_cmp) {
+        bool ok_s = is_numeric_scalar_type(lt) ||
+                    ((op == TK_EQEQ || op == TK_BANGEQ) && type_eq(lt, &TY_BOOL));
+        if (!type_eq(lt, rt) || !ok_s) {
             diag_add(ck->dl, "R303", e->line, e->col,
-                     "comparison operators require matching Int/Float64 (or Bool for ==/!=)",
-                     "compare Int/Float64/Bool scalars or use bytes_eq/slice_eq");
+                     "comparison requires matching numeric scalars (or Bool for ==/!=)",
+                     "compare matching scalar widths or use Eq.eq/bytes_eq/slice_eq");
         }
         return &TY_BOOL;
     }
-    if (type_eq(lt, &TY_FLOAT64) && type_eq(rt, &TY_FLOAT64)) {
+    if (op == TK_SHL || op == TK_SHR) {
+        if (!is_int_scalar_type(lt) || (!type_eq(rt, lt) && !type_eq(rt, &TY_INT))) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "shift requires integer LHS and matching width or Int shift count",
+                     "pass an integer LHS and Int or matching-width shift count");
+        }
+        return is_int_scalar_type(lt) ? lt : &TY_INT;
+    }
+    if (!type_eq(lt, rt)) {
+        char ls[96], rs[96], msg[240];
+        fmt_type_ref(lt, ls, sizeof(ls));
+        fmt_type_ref(rt, rs, sizeof(rs));
+        snprintf(msg, sizeof(msg),
+                 "binary operator requires matching scalar types, got %s and %s", ls, rs);
+        diag_add(ck->dl, "R303", e->line, e->col, msg,
+                 "convert explicitly with u32(...), i64(...), f64(...), etc.");
+        return is_numeric_scalar_type(lt) ? lt : &TY_INT;
+    }
+    if (is_float_scalar_type(lt)) {
         if (op != TK_PLUS && op != TK_MINUS && op != TK_STAR && op != TK_SLASH) {
             diag_add(ck->dl, "R303", e->line, e->col,
-                     "operator not supported on Float64 (use +, -, *, /)",
-                     "use IEEE-754 +, -, *, / or float_* builtins");
+                     "operator not supported on float type (use +, -, *, /)",
+                     "use IEEE-754 +, -, *, / or f32_*/float_* builtins");
         }
-        return &TY_FLOAT64;
+        return lt;
     }
-    if (!type_eq(lt, &TY_INT) || !type_eq(rt, &TY_INT)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "arithmetic requires matching Int or Float64",
-                 "convert with int_to_float or float_to_int");
-    }
-    if ((op == TK_SLASH || op == TK_PERCENT) && (effs & EFF_PANIC) == 0u) {
-        diag_add(ck->dl, "R501", e->line, e->col, "raw '/' or '%' requires 'with Panic'",
-                 "use div_checked/rem_checked(a, b) or add 'with Panic' to function signature");
+    if (!is_int_scalar_type(lt)) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "arithmetic/bitwise operator requires integer or float scalar operands",
+                 "use matching integer or float scalar types");
+        return &TY_INT;
     }
     if (op == TK_SLASH || op == TK_PERCENT) {
+        if ((effs & EFF_PANIC) == 0u) {
+            diag_add(ck->dl, "R501", e->line, e->col, "raw '/' or '%' requires 'with Panic'",
+                     "use div_checked/rem_checked(a, b) or add 'with Panic'");
+        }
         check_unmanaged_linear_for_panic(ck, env, e->line);
     }
     e->u.binary.has_unmanaged_linear = env_has_unmanaged_linear(ck, env);
-    return &TY_INT;
+    return lt;
 }
 
 static void diag_try_err_mismatch(Checker *ck, const Expr *e,
@@ -893,52 +1030,60 @@ static void diag_try_err_mismatch(Checker *ck, const Expr *e,
     diag_add(ck->dl, "R306", e->line, e->col, msg, hint);
 }
 
-static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
-                                    TypeRef *ret_ty, uint32_t effs) {
-    TypeRef *it = check_expr(ck, e->u.wrap.inner, env, ret_ty, effs, MODE_TAKE);
-    if (e->kind == EX_TRY) {
-        const ClosureFrame *cf = ck->closure_depth ? &ck->closure_stack[ck->closure_depth - 1u]
-                                                   : NULL;
-        if (ck->isolate_depth > (cf ? cf->outer_isolate_depth : 0u)) {
-            diag_add(ck->dl, "R608", e->line, e->col,
-                     "cannot use 'try' directly inside 'isolate' block",
-                     "match Result inside isolate or move fallible logic into a helper fn");
-        } else if (ck->when_depth > (cf ? cf->outer_when_depth : 0u) ||
-                   ck->spawn_depth > (cf ? cf->outer_spawn_depth : 0u)) {
-            diag_add(ck->dl, "R605", e->line, e->col,
-                     "cannot use 'try' directly inside when/spawn block",
-                     "move fallible logic into a helper fn called inside block");
-        }
-        if (strcmp(it->name, "Result") != 0 || it->arg0 == NULL || it->arg1 == NULL) {
-            char got[96];
-            char msg[180];
-            fmt_type_ref(it, got, sizeof(got));
-            snprintf(msg, sizeof(msg), "'try' requires Result(T, E), got %s", got);
-            diag_add(ck->dl, "R306", e->line, e->col, msg,
-                     "remove 'try' or apply it only to a Result(T, E) expression");
-            return &TY_UNIT;
-        }
-        TypeRef *eff_ret = (ret_ty == NULL && ck->infer_ret_slot != NULL)
-                               ? *ck->infer_ret_slot : ret_ty;
-        if (eff_ret == NULL || strcmp(eff_ret->name, "Result") != 0 || eff_ret->arg1 == NULL) {
-            diag_add(ck->dl, "R306", e->line, e->col, "'try' in function not returning Result",
-                     "change return type to Result(T, E)");
-        } else if (!type_eq(it->arg1, eff_ret->arg1)) {
-            diag_try_err_mismatch(ck, e, it->arg1, eff_ret->arg1);
-        }
-        if (ck->pending_linear_temps > 0u) {
-            diag_add(ck->dl, "R201", e->line, e->col,
-                     "linear argument evaluated before 'try' would leak on early error return",
-                     "bind fallible 'try' results to 'let'/'var' variables first");
-        }
-        uint32_t base_env = ck->closure_depth > 0u
-                                ? ck->closure_stack[ck->closure_depth - 1u].base_env
-                                : 0u;
-        check_unconsumed_err_from(ck, env, base_env, e->line, "try early error return");
-        return it->arg0;
+static TypeRef *check_expr_try_only(Checker *ck, Expr *e, Env *env, TypeRef *it, TypeRef *eff_ret) {
+    const ClosureFrame *cf = ck->closure_depth ? &ck->closure_stack[ck->closure_depth - 1u] : NULL;
+    if (ck->isolate_depth > (cf ? cf->outer_isolate_depth : 0u)) {
+        diag_add(ck->dl, "R608", e->line, e->col,
+                 "cannot use 'try' directly inside 'isolate' block",
+                 "match Result inside isolate or move fallible logic into a helper fn");
+    } else if (ck->when_depth > (cf ? cf->outer_when_depth : 0u) ||
+               ck->spawn_depth > (cf ? cf->outer_spawn_depth : 0u)) {
+        diag_add(ck->dl, "R605", e->line, e->col,
+                 "cannot use 'try' directly inside when/spawn block",
+                 "move fallible logic into a helper fn called inside block");
     }
+    if (strcmp(it->name, "Result") != 0 || it->arg0 == NULL || it->arg1 == NULL) {
+        char got[96], msg[180];
+        fmt_type_ref(it, got, sizeof(got));
+        snprintf(msg, sizeof(msg), "'try' requires Result(T, E), got %s", got);
+        diag_add(ck->dl, "R306", e->line, e->col, msg,
+                 "remove 'try' or apply it only to a Result(T, E) expression");
+        return &TY_UNIT;
+    }
+    if (eff_ret == NULL || strcmp(eff_ret->name, "Result") != 0 || eff_ret->arg1 == NULL) {
+        diag_add(ck->dl, "R306", e->line, e->col, "'try' in function not returning Result",
+                 "change return type to Result(T, E)");
+    } else if (!type_eq(it->arg1, eff_ret->arg1)) {
+        diag_try_err_mismatch(ck, e, it->arg1, eff_ret->arg1);
+    }
+    if (ck->pending_linear_temps > 0u) {
+        diag_add(ck->dl, "R201", e->line, e->col,
+                 "linear argument evaluated before 'try' would leak on early error return",
+                 "bind fallible 'try' results to 'let'/'var' variables first");
+    }
+    uint32_t base_env = ck->closure_depth > 0u
+                            ? ck->closure_stack[ck->closure_depth - 1u].base_env
+                            : 0u;
+    check_unconsumed_err_from(ck, env, base_env, e->line, "try early error return");
+    return it->arg0;
+}
+
+static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                    uint32_t effs, const TypeRef *want_ty) {
     TypeRef *eff_ret = (ret_ty == NULL && ck->infer_ret_slot != NULL)
                            ? *ck->infer_ret_slot : ret_ty;
+    if (e->kind != EX_TRY && want_ty != NULL && strcmp(want_ty->name, "Result") == 0 &&
+        want_ty->arg0 != NULL && want_ty->arg1 != NULL) {
+        eff_ret = (TypeRef *)want_ty;
+    }
+    const TypeRef *inner_want = NULL;
+    if (e->kind != EX_TRY && eff_ret != NULL && strcmp(eff_ret->name, "Result") == 0) {
+        inner_want = (e->kind == EX_OK) ? eff_ret->arg0 : eff_ret->arg1;
+    }
+    TypeRef *it = check_expr_expect(ck, e->u.wrap.inner, env, ret_ty, effs, MODE_TAKE, inner_want);
+    if (e->kind == EX_TRY) {
+        return check_expr_try_only(ck, e, env, it, eff_ret);
+    }
     if (eff_ret == NULL || strcmp(eff_ret->name, "Result") != 0 ||
         eff_ret->arg0 == NULL || eff_ret->arg1 == NULL) {
         diag_add(ck->dl, "R306", e->line, e->col, "ok/err in function not returning Result",
@@ -955,9 +1100,11 @@ static TypeRef *check_expr_try_wrap(Checker *ck, Expr *e, Env *env,
         return eff_ret;
     }
     if (!type_assignable(it, expected)) {
-        char msg[160];
+        char eb[64], gb[64], msg[180];
+        fmt_type_ref(expected, eb, sizeof(eb));
+        fmt_type_ref(it, gb, sizeof(gb));
         snprintf(msg, sizeof(msg), "%s payload mismatch: expected %s, got %s",
-                 e->kind == EX_OK ? "ok" : "err", expected->name, it->name);
+                 e->kind == EX_OK ? "ok" : "err", eb, gb);
         diag_add(ck->dl, "R303", e->line, e->col, msg, "match declared Result payload type");
     }
     return eff_ret;
@@ -1058,17 +1205,6 @@ static void check_struct_field_init(Checker *ck, const StructDef *sd, const Fiel
                  "keep scoped cowns local to their 'with cown' block");
         return;
     }
-    if (is_storage_width_type(expected)) {
-        bool is_flt = is_float_storage_width(storage_width_by_name(expected->name));
-        if (is_flt && !type_eq(got, &TY_FLOAT64)) {
-            diag_add(ck->dl, "R303", fi->line, 1u, "compact float field requires Float64 value",
-                     "pass a Float64 expression");
-        } else if (!is_flt && !type_eq(got, &TY_INT)) {
-            diag_add(ck->dl, "R303", fi->line, 1u, "compact integer field requires Int value",
-                     "pass an Int expression whose value Wuffs can prove fits the field width");
-        }
-        return;
-    }
     if (sd->region_param_count > 0u) {
         if (!unify_type_regions(ck, expected, got, rmap, fi->line, true, false)) { return; }
     }
@@ -1118,7 +1254,7 @@ static TypeRef *check_expr_struct_lit(Checker *ck, Expr *e, Env *env,
                 break;
             }
         }
-        TypeRef *got = check_expr(ck, fi->value, env, ret_ty, effs, MODE_TAKE);
+        TypeRef *got = check_expr_expect(ck, fi->value, env, ret_ty, effs, MODE_TAKE, expected);
         if (type_is_linear(ck->prog, got, 0u)) { ck->pending_linear_temps += 1u; }
         check_struct_field_init(ck, sd, fi, expected, got, &rmap);
     }
@@ -1168,6 +1304,17 @@ static bool expr_uses_owner(const Env *env, const Expr *e, const char *owner, ui
                 return true;
             }
         }
+    }
+    if (e->kind == EX_ARRAY_LIT) {
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            if (expr_uses_owner(env, e->u.array_lit.elems[i], owner, depth + 1u)) {
+                return true;
+            }
+        }
+    }
+    if (e->kind == EX_ARRAY_REPEAT) {
+        return expr_uses_owner(env, e->u.array_repeat.value, owner, depth + 1u) ||
+               expr_uses_owner(env, e->u.array_repeat.count_expr, owner, depth + 1u);
     }
     return false;
 }
@@ -1320,6 +1467,13 @@ static void collect_expr_muts(Checker *ck, const Env *env, const Expr *e,
         for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
             collect_expr_muts(ck, env, e->u.elit.args[i], ms, depth + 1u);
         }
+    } else if (e->kind == EX_ARRAY_LIT) {
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            collect_expr_muts(ck, env, e->u.array_lit.elems[i], ms, depth + 1u);
+        }
+    } else if (e->kind == EX_ARRAY_REPEAT) {
+        collect_expr_muts(ck, env, e->u.array_repeat.value, ms, depth + 1u);
+        collect_expr_muts(ck, env, e->u.array_repeat.count_expr, ms, depth + 1u);
     } else if (e->kind == EX_WHEN) {
         for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
             for (uint32_t c = 0u; c < e->u.when_ex.arms[a].cown_count; c++) {
@@ -1369,6 +1523,39 @@ static bool lvalue_conflicts_mut(const Env *env, const Expr *e, const char *mpat
 }
 
 static bool expr_conflicts_mut(Checker *ck, const Env *env, const Expr *e, const char *mpath,
+                               const char *mroot, uint32_t depth);
+
+static bool expr_list_conflicts_mut(Checker *ck, const Env *env, const Expr *e,
+                                    const char *mpath, const char *mroot, uint32_t depth) {
+    if (e->kind == EX_STRUCT_LIT) {
+        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
+            if (expr_conflicts_mut(ck, env, e->u.slit.inits[i].value, mpath, mroot, depth)) {
+                return true;
+            }
+        }
+    } else if (e->kind == EX_ENUM_LIT) {
+        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
+            if (expr_conflicts_mut(ck, env, e->u.elit.args[i], mpath, mroot, depth)) {
+                return true;
+            }
+        }
+    } else if (e->kind == EX_CALL) {
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            if (expr_conflicts_mut(ck, env, e->u.call.args[i].expr, mpath, mroot, depth)) {
+                return true;
+            }
+        }
+    } else if (e->kind == EX_ARRAY_LIT) {
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            if (expr_conflicts_mut(ck, env, e->u.array_lit.elems[i], mpath, mroot, depth)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool expr_conflicts_mut(Checker *ck, const Env *env, const Expr *e, const char *mpath,
                                const char *mroot, uint32_t depth) {
     if (e == NULL) { return false; }
     if (depth >= RAIN_AST_DEPTH_MAX) { return true; }
@@ -1378,8 +1565,7 @@ static bool expr_conflicts_mut(Checker *ck, const Env *env, const Expr *e, const
         if (ob && closure_has_loan(&loans, (uint32_t)(ob - env->items), false)) { return true; }
     }
     if ((e->kind == EX_VAR || e->kind == EX_FIELD) && expr_root_var(e) != NULL) {
-        if (lvalue_conflicts_mut(env, e, mpath, mroot)) { return true; }
-        return false;
+        return lvalue_conflicts_mut(env, e, mpath, mroot);
     }
     if (e->kind == EX_FIELD) {
         return expr_conflicts_mut(ck, env, e->u.field.base, mpath, mroot, depth + 1u);
@@ -1403,29 +1589,9 @@ static bool expr_conflicts_mut(Checker *ck, const Env *env, const Expr *e, const
     if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
         return expr_conflicts_mut(ck, env, e->u.wrap.inner, mpath, mroot, depth + 1u);
     }
-    if (e->kind == EX_STRUCT_LIT) {
-        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
-            if (expr_conflicts_mut(ck, env, e->u.slit.inits[i].value, mpath, mroot, depth + 1u)) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if (e->kind == EX_ENUM_LIT) {
-        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
-            if (expr_conflicts_mut(ck, env, e->u.elit.args[i], mpath, mroot, depth + 1u)) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if (e->kind == EX_CALL) {
-        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
-            if (expr_conflicts_mut(ck, env, e->u.call.args[i].expr, mpath, mroot, depth + 1u)) {
-                return true;
-            }
-        }
-        return false;
+    if (e->kind == EX_STRUCT_LIT || e->kind == EX_ENUM_LIT ||
+        e->kind == EX_CALL || e->kind == EX_ARRAY_LIT) {
+        return expr_list_conflicts_mut(ck, env, e, mpath, mroot, depth + 1u);
     }
     if (e->kind == EX_WHEN) {
         for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
@@ -1433,6 +1599,10 @@ static bool expr_conflicts_mut(Checker *ck, const Env *env, const Expr *e, const
                 if (paths_overlap(mpath, e->u.when_ex.arms[a].cowns[c])) { return true; }
             }
         }
+    }
+    if (e->kind == EX_ARRAY_REPEAT) {
+        return expr_conflicts_mut(ck, env, e->u.array_repeat.value, mpath, mroot, depth + 1u) ||
+               expr_conflicts_mut(ck, env, e->u.array_repeat.count_expr, mpath, mroot, depth + 1u);
     }
     return false;
 }
@@ -1718,10 +1888,10 @@ static void check_inout_field_writable(Checker *ck, const Expr *arg_expr, uint32
         if (cur->kind == EX_INDEX) {
             const TypeRef *ibt = cur->u.index_expr.base->resolved_type;
             if (ibt != NULL && strcmp(ibt->name, "List") != 0 &&
-                strcmp(ibt->name, "Arena") != 0) {
+                strcmp(ibt->name, "Arena") != 0 && !is_array_type(ibt)) {
                 diag_add(ck->dl, "R302", line, 1u,
                          "cannot mutate element of this indexed container via inout",
-                         "pass inout only on mutable List(T) or Arena(T) elements");
+                         "pass inout only on mutable [T; N], List(T), or Arena(T) elements");
                 return;
             }
             cur = cur->u.index_expr.base;
@@ -1733,21 +1903,10 @@ static void check_inout_field_writable(Checker *ck, const Expr *arg_expr, uint32
     }
     if (arg_expr->kind != EX_FIELD) { return; }
     const TypeRef *bty = arg_expr->u.field.base->resolved_type;
-    if (bty == NULL) { return; }
-    bool bad = strcmp(bty->name, "WireView") == 0;
-    const StructDef *fsd = find_struct_def(ck->prog, bty->name);
-    if (fsd != NULL) {
-        for (uint32_t fi = 0u; fi < fsd->field_count; fi++) {
-            if (strcmp(fsd->fields[fi].name, arg_expr->u.field.field_name) == 0 &&
-                is_storage_width_type(fsd->fields[fi].type_ref)) {
-                bad = true;
-            }
-        }
-    }
-    if (bad) {
+    if (bty != NULL && strcmp(bty->name, "WireView") == 0) {
         diag_add(ck->dl, "R302", line, 1u,
-                 "cannot pass compact storage or WireView field as inout",
-                 "read field into a local var, mutate it, and assign back");
+                 "cannot pass WireView field as inout",
+                 "read field into a local var, mutate it, and encode back");
     }
 }
 
@@ -1790,7 +1949,7 @@ static void check_user_call_arg(Checker *ck, const FnDef *fn, const ParamDef *pd
     const FnTypeSig *saved_exp = ck->expected_fn_sig;
     TypeRef *sub_pt = type_subst_region(ck->arena, pd->type_ref, rmap, 0u);
     ck->expected_fn_sig = (sub_pt != NULL) ? sub_pt->fn_sig : NULL;
-    TypeRef *at = check_expr(ck, arg->expr, env, ret_ty, effs, pd->mode);
+    TypeRef *at = check_expr_expect(ck, arg->expr, env, ret_ty, effs, pd->mode, sub_pt);
     ck->expected_fn_sig = saved_exp;
     if (pd->mode == MODE_INOUT) {
         const char *rv = expr_root_var(arg->expr);
@@ -1955,24 +2114,189 @@ static TypeRef *check_expr_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     return check_user_call(ck, e, fn, env, ret_ty, effs, NULL);
 }
 
-static TypeRef *check_expr_unary(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
-    TypeRef *op_ty = check_expr(ck, e->u.unary.operand, env, ret_ty, effs, MODE_READ);
+static bool array_inline_bytes_ok(const Program *prog, const TypeRef *ty, uint32_t depth,
+                                  uint64_t *out_bytes);
+
+static TypeRef *check_int_lit_expr(Checker *ck, const Expr *e, const TypeRef *want_ty) {
+    TypeRef *ty = (want_ty != NULL && is_int_scalar_type(want_ty))
+                      ? type_make(ck->arena, want_ty->name, NULL, NULL) : &TY_INT;
+    rain_i128 lo = 0;
+    rain_i128 hi = 0;
+    (void)type_int_bounds128(ty, &lo, &hi);
+    rain_i128 val = (rain_i128)e->u.int_value;
+    if (val < lo || val > hi) {
+        char vbuf[64], msg[180];
+        i128_to_str(val, vbuf, sizeof(vbuf));
+        snprintf(msg, sizeof(msg), "integer literal %s out of range for type '%s'",
+                 vbuf, ty->name);
+        diag_add(ck->dl, "R303", e->line, e->col, msg,
+                 "use an in-range literal or annotate with a wider type (e.g. u64)");
+    }
+    return ty;
+}
+
+static TypeRef *check_expr_unary(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                 uint32_t effs, const TypeRef *want_ty) {
     if (e->u.unary.op == TK_NOT) {
+        TypeRef *op_ty = check_expr(ck, e->u.unary.operand, env, ret_ty, effs, MODE_READ);
         if (!type_eq(op_ty, &TY_BOOL)) {
             diag_add(ck->dl, "R303", e->line, e->col, "'not' requires Bool",
                      "pass a Bool expression");
         }
         return &TY_BOOL;
     }
-    if (e->u.unary.op == TK_MINUS && type_eq(op_ty, &TY_FLOAT64)) {
-        return &TY_FLOAT64;
+    if (e->u.unary.op == TK_MINUS && e->u.unary.operand->kind == EX_INT) {
+        TypeRef *ty = (want_ty != NULL && is_int_scalar_type(want_ty))
+                          ? type_make(ck->arena, want_ty->name, NULL, NULL) : &TY_INT;
+        e->u.unary.operand->resolved_type = ty;
+        if (is_unsigned_int_type(ty)) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "unary '-' is not allowed on unsigned integer types",
+                     "use '-%' wrapping subtraction or a signed integer type");
+            return ty;
+        }
+        rain_i128 lo = 0, hi = 0;
+        (void)type_int_bounds128(ty, &lo, &hi);
+        rain_i128 val = -(rain_i128)e->u.unary.operand->u.int_value;
+        if (val < lo || val > hi) {
+            char vbuf[64], msg[180];
+            i128_to_str(val, vbuf, sizeof(vbuf));
+            snprintf(msg, sizeof(msg), "integer literal %s out of range for type '%s'",
+                     vbuf, ty->name);
+            diag_add(ck->dl, "R303", e->line, e->col, msg, "use an in-range signed literal");
+        } else {
+            e->u.unary.neg_proved_safe = true;
+        }
+        return ty;
     }
-    if (!type_eq(op_ty, &TY_INT)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "unary '-'/'~' requires Int (or '-' on Float64)",
-                 "pass an Int or Float64 expression");
+    const TypeRef *sub_want = (want_ty != NULL && is_numeric_scalar_type(want_ty)) ? want_ty : NULL;
+    TypeRef *op_ty = check_expr_expect(ck, e->u.unary.operand, env, ret_ty, effs,
+                                       MODE_READ, sub_want);
+    if (e->u.unary.op == TK_MINUS && is_float_scalar_type(op_ty)) {
+        return op_ty;
+    }
+    if (e->u.unary.op == TK_MINUS && is_unsigned_int_type(op_ty)) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "unary '-' is not allowed on unsigned integer types",
+                 "use '0 -% x' or convert to a signed integer type first");
+        return op_ty;
+    }
+    if (!is_int_scalar_type(op_ty)) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "unary '-'/'~' requires integer scalar (or '-' on f32/Float64)",
+                 "pass an integer or float expression");
+        return &TY_INT;
     }
     e->u.unary.has_unmanaged_linear = env_has_unmanaged_linear(ck, env);
-    return &TY_INT;
+    return op_ty;
+}
+
+static TypeRef *check_expr_array_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                     uint32_t effs, const TypeRef *want_ty) {
+    uint32_t cnt = e->u.array_lit.count;
+    if (cnt == 0u || cnt > RAIN_ARRAY_LEN_MAX) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "fixed array length must be between 1 and 65536", "use 1 <= N <= 65536");
+        return &TY_UNIT;
+    }
+    const TypeRef *elem_want = is_array_type(want_ty) ? want_ty->arg0 : NULL;
+    TypeRef *first_ty = NULL;
+    uint32_t saved_pend = ck->pending_linear_temps;
+    for (uint32_t i = 0u; i < cnt; i++) {
+        const TypeRef *ew = elem_want != NULL ? elem_want : first_ty;
+        TypeRef *et = check_expr_expect(ck, e->u.array_lit.elems[i], env, ret_ty, effs,
+                                        MODE_TAKE, ew);
+        if (type_is_linear(ck->prog, et, 0u)) { ck->pending_linear_temps += 1u; }
+        if (i == 0u) {
+            first_ty = (elem_want != NULL && type_assignable(et, elem_want))
+                           ? (TypeRef *)elem_want : et;
+        } else if (!type_assignable(et, first_ty)) {
+            diag_add(ck->dl, "R303", e->u.array_lit.elems[i]->line, e->u.array_lit.elems[i]->col,
+                     "array literal element type mismatch", "all array elements must match T");
+        }
+    }
+    ck->pending_linear_temps = saved_pend;
+    if (type_forbidden_in_container(ck->prog, first_ty)) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "fixed array element type cannot be linear, closure, or region-borrowed",
+                 "store Free or Owned types without region borrows in [T; N]");
+    }
+    TypeRef *arr_ty = type_make_array(ck->arena, first_ty, cnt, true, NULL);
+    uint64_t bytes = 0u;
+    if (!array_inline_bytes_ok(ck->prog, arr_ty, 0u, &bytes)) {
+        diag_add(ck->dl, "R311", e->line, e->col,
+                 "fixed array exceeds 1 MiB inline byte limit", "keep [T; N] <= 1 MiB");
+    }
+    return arr_ty;
+}
+
+static TypeRef *check_expr_array_repeat(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                                        uint32_t effs, const TypeRef *want_ty) {
+    (void)check_expr(ck, e->u.array_repeat.count_expr, env, ret_ty, effs, MODE_READ);
+    rain_i128 cnt128 = 0;
+    uint32_t cnt = 1u;
+    if (!eval_const_i128(ck->prog, e->u.array_repeat.count_expr, &cnt128)) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "array repeat count must be a compile-time integer constant",
+                 "use an integer literal or integer const for N in [val; N]");
+    } else if (cnt128 < 1 || cnt128 > (rain_i128)RAIN_ARRAY_LEN_MAX) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "fixed array length must be between 1 and 65536", "use 1 <= N <= 65536");
+    } else {
+        cnt = (uint32_t)cnt128;
+    }
+    e->u.array_repeat.resolved_count = cnt;
+    const TypeRef *elem_want = is_array_type(want_ty) ? want_ty->arg0 : NULL;
+    TypeRef *vt = check_expr_expect(ck, e->u.array_repeat.value, env, ret_ty, effs,
+                                    MODE_TAKE, elem_want);
+    if (elem_want != NULL && type_assignable(vt, elem_want)) { vt = (TypeRef *)elem_want; }
+    if (type_forbidden_in_container(ck->prog, vt)) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "fixed array element type cannot be linear, closure, or region-borrowed",
+                 "store Free or Owned types without region borrows in [T; N]");
+    } else if (cnt > 1u && !type_is_free(ck->prog, vt, 0u)) {
+        diag_add(ck->dl, "R202", e->line, e->col,
+                 "array repeat [val; N] with N > 1 requires a Free element type",
+                 "move-only Owned values cannot be duplicated; use [val; 1] or a loop");
+    }
+    TypeRef *arr_ty = type_make_array(ck->arena, vt, cnt, true, NULL);
+    uint64_t bytes = 0u;
+    if (!array_inline_bytes_ok(ck->prog, arr_ty, 0u, &bytes)) {
+        diag_add(ck->dl, "R311", e->line, e->col,
+                 "fixed array exceeds 1 MiB inline byte limit", "keep [T; N] <= 1 MiB");
+    }
+    return arr_ty;
+}
+
+TypeRef *check_expr_expect(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                           uint32_t effs, ParamMode expect_mode, const TypeRef *want_ty) {
+    const TypeRef *saved = ck->expected_val_type;
+    ck->expected_val_type = want_ty;
+    TypeRef *res = check_expr(ck, e, env, ret_ty, effs, expect_mode);
+    ck->expected_val_type = saved;
+    return res;
+}
+
+static TypeRef *check_float_lit_expr(Checker *ck, const Expr *e, const TypeRef *want_ty) {
+    if (want_ty != NULL && strcmp(want_ty->name, "f32") == 0) {
+        if (!isfinite((float)e->u.float_value) && isfinite(e->u.float_value)) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "float literal overflows f32 range", "use Float64 or smaller literal");
+        }
+        return &TY_F32;
+    }
+    return &TY_FLOAT64;
+}
+
+static TypeRef *check_type_arg_expr(Checker *ck, Expr *e) {
+    const ConstDef *cd = find_const_def(ck->prog, e->u.type_arg_name);
+    if (cd != NULL) {
+        e->is_const_ref = true;
+        return cd->type_ref;
+    }
+    diag_add(ck->dl, "R301", e->line, e->col, "unexpected type name in expression",
+             "use a declared const, enum variant, or struct literal");
+    return &TY_UNIT;
 }
 
 TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
@@ -1980,33 +2304,31 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
     assert(ck != NULL);
     assert(e != NULL);
     assert(env != NULL);
+    const TypeRef *want_ty = ck->expected_val_type;
+    ck->expected_val_type = NULL;
     TypeRef *res = &TY_UNIT;
     switch (e->kind) {
-        case EX_INT: res = &TY_INT; break;
-        case EX_FLOAT: res = &TY_FLOAT64; break;
+        case EX_INT: res = check_int_lit_expr(ck, e, want_ty); break;
+        case EX_ARRAY_LIT:
+            res = check_expr_array_lit(ck, e, env, ret_ty, effs, want_ty);
+            break;
+        case EX_ARRAY_REPEAT:
+            res = check_expr_array_repeat(ck, e, env, ret_ty, effs, want_ty);
+            break;
+        case EX_FLOAT: res = check_float_lit_expr(ck, e, want_ty); break;
         case EX_BOOL: res = &TY_BOOL; break;
         case EX_UNIT: res = &TY_UNIT; break;
         case EX_STR: res = &TY_BYTES; break;
-        case EX_TYPE_ARG: {
-            const ConstDef *cd = find_const_def(ck->prog, e->u.type_arg_name);
-            if (cd != NULL) {
-                res = cd->type_ref;
-            } else {
-                diag_add(ck->dl, "R301", e->line, e->col, "unexpected type name in expression",
-                         "use a declared const, enum variant, or struct literal");
-                res = &TY_UNIT;
-            }
-            break;
-        }
+        case EX_TYPE_ARG: res = check_type_arg_expr(ck, e); break;
         case EX_VAR: res = check_expr_var(ck, e, env, effs, expect_mode); break;
         case EX_FIELD: res = check_expr_field(ck, e, env, ret_ty, effs, expect_mode); break;
         case EX_INDEX: res = check_expr_index(ck, e, env, ret_ty, effs, expect_mode); break;
         case EX_SUBSLICE: res = check_expr_subslice(ck, e, env, ret_ty, effs); break;
-        case EX_UNARY: res = check_expr_unary(ck, e, env, ret_ty, effs); break;
-        case EX_BINARY: res = check_expr_binary(ck, e, env, ret_ty, effs); break;
+        case EX_UNARY: res = check_expr_unary(ck, e, env, ret_ty, effs, want_ty); break;
+        case EX_BINARY: res = check_expr_binary(ck, e, env, ret_ty, effs, want_ty); break;
         case EX_TRY:
         case EX_OK:
-        case EX_ERR: res = check_expr_try_wrap(ck, e, env, ret_ty, effs); break;
+        case EX_ERR: res = check_expr_try_wrap(ck, e, env, ret_ty, effs, want_ty); break;
         case EX_STRUCT_LIT: res = check_expr_struct_lit(ck, e, env, ret_ty, effs); break;
         case EX_ENUM_LIT: res = check_expr_enum_lit(ck, e, env, ret_ty, effs); break;
         case EX_CALL: res = check_expr_call(ck, e, env, ret_ty, effs); break;
@@ -2062,10 +2384,6 @@ static TypeRef *unpack_field_type(Checker *ck, const StructDef *sd, const TypeRe
         }
         seen[fj] = true;
         TypeRef *fty = sd->fields[fj].type_ref;
-        if (is_storage_width_type(fty)) {
-            return is_float_storage_width(storage_width_by_name(fty->name))
-                       ? &TY_FLOAT64 : &TY_INT;
-        }
         if (sd->region_param_count > 0u) {
             RegionMap rmap;
             rmap.count = 0u;
@@ -2638,8 +2956,11 @@ static TypeRef *resolve_for_each_item(Checker *ck, Stmt *st, TypeRef *ity) {
     if (strcmp(ity->name, "List") == 0 && ity->arg0 != NULL) {
         return ity->arg0;
     }
+    if (is_array_type(ity)) {
+        return ity->arg0;
+    }
     diag_add(ck->dl, "R303", st->line, st->col,
-             "for-in requires Slice(r), Bytes, ByteBuf, or List(T)",
+             "for-in requires Slice(r), Bytes, ByteBuf, [T; N], or List(T)",
              "iterate over an ordered container with 'for x in read xs'");
     return &TY_INT;
 }
@@ -2867,12 +3188,7 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
 static void check_stmt_let(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                            uint32_t effs, uint32_t scope_depth) {
     TypeRef *annot = st->u.let_st.annot_type;
-    if (annot != NULL && is_storage_width_type(annot)) {
-        diag_add(ck->dl, "R303", st->line, st->col,
-                 "compact storage widths are only allowed on struct fields",
-                 "use Int for local variables and expressions");
-        annot = &TY_INT;
-    } else if (annot != NULL) {
+    if (annot != NULL) {
         check_decl_type_wf_in_fn(ck, annot, st->line);
     }
     TypeRef *init_ret = ret_ty;
@@ -2882,7 +3198,7 @@ static void check_stmt_let(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
     }
     const FnTypeSig *saved_exp = ck->expected_fn_sig;
     ck->expected_fn_sig = (annot != NULL) ? annot->fn_sig : NULL;
-    TypeRef *t = check_expr(ck, st->u.let_st.init, env, init_ret, effs, MODE_TAKE);
+    TypeRef *t = check_expr_expect(ck, st->u.let_st.init, env, init_ret, effs, MODE_TAKE, annot);
     ck->expected_fn_sig = saved_exp;
     if (st->u.let_st.is_mut) {
         check_no_fn_escape(ck, t, "mutable 'var' binding", st->line, st->col);
@@ -2943,7 +3259,7 @@ static bool check_stmt_return(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, 
     }
     TypeRef *exp_ret = (ret_ty == NULL && ck->infer_ret_slot != NULL)
                            ? *ck->infer_ret_slot : ret_ty;
-    TypeRef *t = check_expr(ck, st->u.ret_st.value, env, exp_ret, effs, MODE_TAKE);
+    TypeRef *t = check_expr_expect(ck, st->u.ret_st.value, env, exp_ret, effs, MODE_TAKE, exp_ret);
     check_no_fn_escape(ck, t, "return", st->line, st->col);
     const char *ret_reg = type_find_local_region(ck->prog, t, 0u);
     if (ret_reg != NULL) {
@@ -2956,8 +3272,10 @@ static bool check_stmt_return(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty, 
         check_callback_return(t, ck->dl, st->line, st->col);
         *ck->infer_ret_slot = t;
     } else if (exp_ret != NULL && !type_assignable(t, exp_ret)) {
-        char msg[160];
-        snprintf(msg, sizeof(msg), "return mismatch: expected %s, got %s", exp_ret->name, t->name);
+        char eb[64], gb[64], msg[180];
+        fmt_type_ref(exp_ret, eb, sizeof(eb));
+        fmt_type_ref(t, gb, sizeof(gb));
+        snprintf(msg, sizeof(msg), "return mismatch: expected %s, got %s", eb, gb);
         diag_add(ck->dl, "R303", st->line, st->col, msg, "match function return type");
     }
     uint32_t base_env = ck->closure_depth > 0u
@@ -3087,8 +3405,10 @@ static void check_ffi_extern_sig(Checker *ck, const FnDef *fn) {
 const FnDef *find_lowered_impl_fn(const Program *prog, const char *trait_name,
                                   const TypeRef *ty, const char *method_name) {
     if (prog == NULL || ty == NULL) { return NULL; }
-    if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Bool") == 0 ||
-        strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Slice") == 0) {
+    if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
+        strcmp(ty->name, "Bool") == 0 || strcmp(ty->name, "Bytes") == 0 ||
+        strcmp(ty->name, "Slice") == 0 || is_storage_width_type(ty) ||
+        is_array_type(ty)) {
         return NULL;
     }
     char mname[RAIN_IDENT_LEN_MAX];
@@ -3098,6 +3418,7 @@ const FnDef *find_lowered_impl_fn(const Program *prog, const char *trait_name,
 
 void check_map_set_key_sync(Checker *ck, const TypeRef *kt, uint32_t line, uint32_t col) {
     assert(ck != NULL);
+    while (is_array_type(kt)) { kt = kt->arg0; }
     if (kt == NULL) { return; }
     const FnDef *eq_fn = find_lowered_impl_fn(ck->prog, "Eq", kt, "eq");
     const FnDef *hash_fn = find_lowered_impl_fn(ck->prog, "Hash", kt, "hash");
@@ -3311,6 +3632,21 @@ static void cg_visit_params(CgBuild *b, const ParamDef *params, uint32_t n,
     b->local_count = base;
 }
 
+static void cg_visit_map_callback(CgBuild *b, const Expr *fe) {
+    if (fe->kind == EX_CLOSURE) { return; }
+    uint32_t mp = (fe->kind == EX_VAR) ? cg_param_index(b, fe->u.var_name) : UINT32_MAX;
+    if (mp < 64u) {
+        b->param_sync[b->cur_node] |= (UINT64_C(1) << mp);
+    } else {
+        const FnDef *ref = cg_flag_ref(b, fe);
+        if (ref == NULL) {
+            b->flags[b->cur_node] |= CG_SYNC;
+        } else {
+            cg_add_edge(b, cg_fn_node(b->prog, ref), b->cur_node, CG_SYNC);
+        }
+    }
+}
+
 static void cg_visit_call(CgBuild *b, const Expr *e) {
     const char *c = e->u.call.callee;
     uint32_t pidx = (e->u.call.callee_mod[0] == '\0') ? cg_param_index(b, c) : UINT32_MAX;
@@ -3326,20 +3662,7 @@ static void cg_visit_call(CgBuild *b, const Expr *e) {
                  (strcmp(c, "map_with") == 0 || strcmp(c, "map_modify") == 0) &&
                  e->u.call.arg_count == 3u;
     if (is_me || is_mw) {
-        const Expr *fe = e->u.call.args[is_mw ? 2u : 1u].expr;
-        if (fe->kind != EX_CLOSURE) {
-            uint32_t mp = (fe->kind == EX_VAR) ? cg_param_index(b, fe->u.var_name) : UINT32_MAX;
-            if (mp < 64u) {
-                b->param_sync[b->cur_node] |= (UINT64_C(1) << mp);
-            } else {
-                const FnDef *ref = cg_flag_ref(b, fe);
-                if (ref == NULL) {
-                    b->flags[b->cur_node] |= CG_SYNC;
-                } else {
-                    cg_add_edge(b, cg_fn_node(b->prog, ref), b->cur_node, CG_SYNC);
-                }
-            }
-        }
+        cg_visit_map_callback(b, e->u.call.args[is_mw ? 2u : 1u].expr);
     }
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         cg_visit_expr(b, e->u.call.args[i].expr);
@@ -3371,6 +3694,7 @@ static void cg_visit_call(CgBuild *b, const Expr *e) {
         e->u.call.args[0].expr->resolved_type != NULL &&
         e->u.call.args[0].expr->resolved_type->arg0 != NULL) {
         const TypeRef *kt = e->u.call.args[0].expr->resolved_type->arg0;
+        while (is_array_type(kt)) { kt = kt->arg0; }
         const FnDef *ef = find_lowered_impl_fn(b->prog, "Eq", kt, "eq");
         const FnDef *hf = find_lowered_impl_fn(b->prog, "Hash", kt, "hash");
         if (ef != NULL) {
@@ -3420,6 +3744,17 @@ static void cg_visit_expr(CgBuild *b, const Expr *e) {
         for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
             cg_visit_expr(b, e->u.elit.args[i]);
         }
+        return;
+    }
+    if (e->kind == EX_ARRAY_LIT) {
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            cg_visit_expr(b, e->u.array_lit.elems[i]);
+        }
+        return;
+    }
+    if (e->kind == EX_ARRAY_REPEAT) {
+        cg_visit_expr(b, e->u.array_repeat.value);
+        cg_visit_expr(b, e->u.array_repeat.count_expr);
         return;
     }
     if (e->kind == EX_WHEN) {
@@ -3536,6 +3871,7 @@ static void cg_visit_block(CgBuild *b, Stmt *const *stmts, uint32_t count) {
 }
 
 static void cg_add_derived_field(CgBuild *b, const char *tr, const TypeRef *ty) {
+    while (is_array_type(ty)) { ty = ty->arg0; }
     if (is_storage_width_type(ty)) { return; }
     const char *m = strcmp(tr, "Eq") == 0 ? "eq" : (strcmp(tr, "Hash") == 0 ? "hash" : "cmp");
     const FnDef *fn = find_lowered_impl_fn(b->prog, tr, ty, m);
@@ -3811,10 +4147,121 @@ static void check_decl_named_type_wf(Checker *ck, const TypeRef *ty, uint32_t ac
     }
 }
 
+static bool compound_inline_bytes_ok(const Program *prog, const TypeRef *ty, uint32_t depth,
+                                     uint64_t *out_bytes);
+
+static bool array_inline_bytes_ok(const Program *prog, const TypeRef *ty, uint32_t depth,
+                                  uint64_t *out_bytes) {
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (is_array_type(ty)) {
+        uint32_t len = 0u;
+        if (!array_type_has_len(ty, &len) || len == 0u || len > RAIN_ARRAY_LEN_MAX) {
+            return false;
+        }
+        uint64_t elem_b = 0u;
+        if (!array_inline_bytes_ok(prog, ty->arg0, depth + 1u, &elem_b)) { return false; }
+        if (elem_b > (uint64_t)RAIN_ARRAY_BYTES_MAX / (uint64_t)len) { return false; }
+        *out_bytes = elem_b * (uint64_t)len;
+        return *out_bytes <= (uint64_t)RAIN_ARRAY_BYTES_MAX;
+    }
+    StorageWidth sw = wire_field_storage_width(ty);
+    if (sw != SW_NONE) {
+        *out_bytes = (uint64_t)storage_width_bytes(sw);
+        return true;
+    }
+    if (strcmp(ty->name, "Bool") == 0 || strcmp(ty->name, "Unit") == 0) {
+        *out_bytes = 1u;
+        return true;
+    }
+    if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Slice") == 0) {
+        *out_bytes = 16u;
+        return true;
+    }
+    if (strcmp(ty->name, "ByteBuf") == 0 || strcmp(ty->name, "List") == 0 ||
+        strcmp(ty->name, "Map") == 0 || strcmp(ty->name, "Set") == 0) {
+        *out_bytes = 32u;
+        return true;
+    }
+    return compound_inline_bytes_ok(prog, ty, depth, out_bytes);
+}
+
+static bool compound_inline_bytes_ok(const Program *prog, const TypeRef *ty, uint32_t depth,
+                                     uint64_t *out_bytes) {
+    if (strcmp(ty->name, "Result") == 0) {
+        uint64_t b0 = 8u, b1 = 8u;
+        if (!array_inline_bytes_ok(prog, ty->arg0, depth + 1u, &b0) ||
+            !array_inline_bytes_ok(prog, ty->arg1, depth + 1u, &b1)) {
+            return false;
+        }
+        *out_bytes = 8u + (b0 > b1 ? b0 : b1);
+        return *out_bytes <= (uint64_t)RAIN_ARRAY_BYTES_MAX;
+    }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd != NULL) {
+        uint64_t sum = 0u;
+        for (uint32_t i = 0u; i < sd->field_count; i++) {
+            uint64_t fb = 0u;
+            if (!array_inline_bytes_ok(prog, sd->fields[i].type_ref, depth + 1u, &fb)) {
+                return false;
+            }
+            sum += fb;
+            if (sum > (uint64_t)RAIN_ARRAY_BYTES_MAX) { return false; }
+        }
+        *out_bytes = sum > 0u ? sum : 1u;
+        return true;
+    }
+    const EnumDef *ed = find_enum_def(prog, ty->name);
+    if (ed != NULL) {
+        uint64_t mx = 0u;
+        for (uint32_t v = 0u; v < ed->variant_count; v++) {
+            uint64_t vs = 0u;
+            for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
+                uint64_t fb = 0u;
+                if (!array_inline_bytes_ok(prog, ed->variants[v].fields[f], depth + 1u, &fb)) {
+                    return false;
+                }
+                vs += fb;
+                if (vs > (uint64_t)RAIN_ARRAY_BYTES_MAX) { return false; }
+            }
+            if (vs > mx) { mx = vs; }
+        }
+        *out_bytes = 8u + mx;
+        return *out_bytes <= (uint64_t)RAIN_ARRAY_BYTES_MAX;
+    }
+    *out_bytes = 16u;
+    return true;
+}
+
 static void check_decl_type_wf(Checker *ck, const TypeRef *ty,
                                const char (*rparams)[RAIN_IDENT_LEN_MAX], uint32_t rcount,
-                               bool allow_cown_reg, bool allow_storage,
-                               uint32_t line, uint32_t depth);
+                               bool allow_cown_reg, uint32_t line, uint32_t depth);
+
+static void check_decl_array_wf(Checker *ck, const TypeRef *ty, uint32_t line, uint32_t depth) {
+    uint32_t alen = 0u;
+    bool ok_len = array_type_has_len(ty, &alen) && alen >= 1u && alen <= RAIN_ARRAY_LEN_MAX;
+    if (!ok_len) {
+        diag_add(ck->dl, "R303", line, 1u,
+                 "fixed array length must be between 1 and 65536", "use 1 <= N <= 65536");
+    }
+    if (type_has_fn(ck->prog, ty->arg0, 0u)) {
+        check_no_fn_escape(ck, ty->arg0, "array element type", line, 1u);
+        return;
+    }
+    if (type_forbidden_in_container(ck->prog, ty->arg0)) {
+        diag_add(ck->dl, "R303", line, 1u,
+                 "fixed array element type cannot be linear or region-borrowed",
+                 "store Free or Owned types without region borrows in [T; N]");
+        return;
+    }
+    check_decl_type_wf(ck, ty->arg0, NULL, 0u, false, line, depth + 1u);
+    if (ok_len) {
+        uint64_t bytes = 0u;
+        if (!array_inline_bytes_ok(ck->prog, ty, 0u, &bytes)) {
+            diag_add(ck->dl, "R311", line, 1u,
+                     "fixed array exceeds 1 MiB inline byte limit", "keep [T; N] <= 1 MiB");
+        }
+    }
+}
 
 static void check_decl_handle_wf(Checker *ck, const TypeRef *ty, uint32_t ac,
                                  const char (*rparams)[RAIN_IDENT_LEN_MAX], uint32_t rcount,
@@ -3824,7 +4271,7 @@ static void check_decl_handle_wf(Checker *ck, const TypeRef *ty, uint32_t ac,
                  "specify element type and region parameter");
         return;
     }
-    check_decl_type_wf(ck, ty->arg0, rparams, rcount, false, false, line, depth + 1u);
+    check_decl_type_wf(ck, ty->arg0, rparams, rcount, false, line, depth + 1u);
     if (strcmp(ty->arg1->name, "static") == 0 ||
         !region_param_declared(rparams, rcount, ty->arg1->name)) {
         diag_add(ck->dl, "R101", line, 1u, "undeclared or forbidden region on Handle",
@@ -3849,9 +4296,9 @@ static void check_decl_map_set_wf(Checker *ck, const TypeRef *ty, uint32_t ac,
                  "store value or owned types without region borrows");
         return;
     }
-    check_decl_type_wf(ck, ty->arg0, NULL, 0u, false, false, line, depth + 1u);
+    check_decl_type_wf(ck, ty->arg0, NULL, 0u, false, line, depth + 1u);
     if (is_map) {
-        check_decl_type_wf(ck, ty->arg1, NULL, 0u, false, false, line, depth + 1u);
+        check_decl_type_wf(ck, ty->arg1, NULL, 0u, false, line, depth + 1u);
     }
     if (!type_implements_trait(ck->prog, "Eq", ty->arg0) ||
         !type_implements_trait(ck->prog, "Hash", ty->arg0)) {
@@ -3870,10 +4317,10 @@ static void check_decl_fn_type_wf(Checker *ck, const TypeRef *ty,
     }
     const FnTypeSig *sig = ty->fn_sig;
     for (uint32_t i = 0u; i < sig->param_count; i++) {
-        check_decl_type_wf(ck, sig->param_types[i], rparams, rcount, true, false, line, 0u);
+        check_decl_type_wf(ck, sig->param_types[i], rparams, rcount, true, line, 0u);
     }
     check_no_fn_escape(ck, sig->ret_type, "fn return type", line, 1u);
-    check_decl_type_wf(ck, sig->ret_type, rparams, rcount, false, false, line, depth + 1u);
+    check_decl_type_wf(ck, sig->ret_type, rparams, rcount, false, line, depth + 1u);
 }
 
 static void check_decl_container_wf(Checker *ck, const TypeRef *ty, uint32_t ac,
@@ -3887,27 +4334,23 @@ static void check_decl_container_wf(Checker *ck, const TypeRef *ty, uint32_t ac,
                  "container element type cannot be linear or region-borrowed",
                  "store value or owned types without region borrows");
     } else {
-        check_decl_type_wf(ck, ty->arg0, NULL, 0u, false, false, line, depth + 1u);
+        check_decl_type_wf(ck, ty->arg0, NULL, 0u, false, line, depth + 1u);
     }
 }
 
 static void check_decl_type_wf(Checker *ck, const TypeRef *ty,
                                const char (*rparams)[RAIN_IDENT_LEN_MAX], uint32_t rcount,
-                               bool allow_cown_reg, bool allow_storage,
-                               uint32_t line, uint32_t depth) {
+                               bool allow_cown_reg, uint32_t line, uint32_t depth) {
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return; }
     if (ty->fn_sig != NULL) {
         check_decl_fn_type_wf(ck, ty, rparams, rcount, allow_cown_reg, line, depth);
         return;
     }
-    if (is_storage_width_type(ty)) {
-        if (!allow_storage) {
-            diag_add(ck->dl, "R303", line, 1u,
-                     "compact storage widths (u8..i64) are only valid on struct fields",
-                     "use Int in function signatures, enums, and containers");
-        }
+    if (is_array_type(ty)) {
+        check_decl_array_wf(ck, ty, line, depth);
         return;
     }
+    if (is_storage_width_type(ty)) { return; }
     uint32_t ac = type_arg_count(ty);
     if (strcmp(ty->name, "Slice") == 0) {
         if (ac != 1u) {
@@ -3928,7 +4371,7 @@ static void check_decl_type_wf(Checker *ck, const TypeRef *ty,
         return;
     }
     if (strcmp(ty->name, "Cown") == 0) {
-        check_decl_type_wf(ck, ty->arg0, NULL, 0u, false, false, line, depth + 1u);
+        check_decl_type_wf(ck, ty->arg0, NULL, 0u, false, line, depth + 1u);
         if (ty->arg1 != NULL && (!allow_cown_reg || strcmp(ty->arg1->name, "static") == 0 ||
             !region_param_declared(rparams, rcount, ty->arg1->name))) {
             diag_add(ck->dl, "R101", line, 1u, "scoped Cown(T, r) cannot appear in this type",
@@ -3952,8 +4395,8 @@ static void check_decl_type_wf(Checker *ck, const TypeRef *ty,
         }
         check_no_fn_escape(ck, ty->arg0, "Result type", line, 1u);
         check_no_fn_escape(ck, ty->arg1, "Result type", line, 1u);
-        check_decl_type_wf(ck, ty->arg0, rparams, rcount, allow_cown_reg, false, line, depth + 1u);
-        check_decl_type_wf(ck, ty->arg1, rparams, rcount, allow_cown_reg, false, line, depth + 1u);
+        check_decl_type_wf(ck, ty->arg0, rparams, rcount, allow_cown_reg, line, depth + 1u);
+        check_decl_type_wf(ck, ty->arg1, rparams, rcount, allow_cown_reg, line, depth + 1u);
         return;
     }
     check_decl_named_type_wf(ck, ty, ac, rparams, rcount, line);
@@ -3964,12 +4407,15 @@ void check_decl_type_wf_in_fn(Checker *ck, const TypeRef *ty, uint32_t line) {
     if (ty == NULL) { return; }
     const char (*rp)[RAIN_IDENT_LEN_MAX] = ck->cur_fn != NULL ? ck->cur_fn->region_params : NULL;
     uint32_t rc = ck->cur_fn != NULL ? ck->cur_fn->region_param_count : 0u;
-    check_decl_type_wf(ck, ty, rp, rc, true, false, line, 0u);
+    check_decl_type_wf(ck, ty, rp, rc, true, line, 0u);
 }
 
 static bool type_reaches_by_val(const Program *prog, const char *target, const TypeRef *ty,
                                 uint32_t depth) {
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (is_array_type(ty)) {
+        return type_reaches_by_val(prog, target, ty->arg0, depth + 1u);
+    }
     if (strcmp(ty->name, "Result") == 0) {
         return type_reaches_by_val(prog, target, ty->arg0, depth + 1u) ||
                type_reaches_by_val(prog, target, ty->arg1, depth + 1u);
@@ -3997,6 +4443,18 @@ static bool type_reaches_by_val(const Program *prog, const char *target, const T
     return false;
 }
 
+static bool is_valid_wire_field_type(const Program *prog, const TypeRef *ft, uint32_t depth) {
+    if (ft == NULL || depth >= RAIN_WIRE_DEPTH_MAX) { return false; }
+    if (wire_field_storage_width(ft) != SW_NONE) { return true; }
+    if (is_array_type(ft)) {
+        uint32_t alen = 0u;
+        return array_type_has_len(ft, &alen) && alen >= 1u && alen <= RAIN_ARRAY_LEN_MAX &&
+               is_valid_wire_field_type(prog, ft->arg0, depth + 1u);
+    }
+    const StructDef *sub = find_struct_def(prog, ft->name);
+    return sub != NULL && sub->wire_endian != WIRE_NONE;
+}
+
 static void check_one_struct_decl(Checker *ck, const StructDef *sd) {
     for (uint32_t a = 0u; a < sd->region_param_count; a++) {
         for (uint32_t b = 0u; b < a; b++) {
@@ -4006,39 +4464,39 @@ static void check_one_struct_decl(Checker *ck, const StructDef *sd) {
             }
         }
     }
-    if (sd->wire_endian != WIRE_NONE) {
-        if (sd->region_param_count > 0u) {
-            diag_add(ck->dl, "R303", sd->line, 1u,
-                     "wire structs cannot have region parameters",
-                     "remove [r] from wire(le/be) struct");
+    if (sd->wire_endian != WIRE_NONE && sd->region_param_count > 0u) {
+        diag_add(ck->dl, "R303", sd->line, 1u,
+                 "wire structs cannot have region parameters",
+                 "remove [r] from wire(le/be) struct");
+    }
+    bool has_cycle = false;
+    bool has_bad_wire = false;
+    for (uint32_t f = 0u; f < sd->field_count; f++) {
+        const TypeRef *ft = sd->fields[f].type_ref;
+        if (type_reaches_by_val(ck->prog, sd->name, ft, 0u)) {
+            has_cycle = true;
+            diag_add(ck->dl, sd->wire_endian != WIRE_NONE ? "R311" : "R303",
+                     sd->fields[f].line, 1u,
+                     "recursive by-value cycle in struct definition",
+                     "break cycle using Handle(T, r), PoolHandle(T, r), or List(T)");
+            continue;
         }
+        if (sd->wire_endian != WIRE_NONE && !is_valid_wire_field_type(ck->prog, ft, 0u)) {
+            has_bad_wire = true;
+            diag_add(ck->dl, "R303", sd->fields[f].line, 1u,
+                     "wire struct fields must be scalar widths (u8..u64, i8..i64, f32, f64),"
+                     " fixed wire arrays, or wire structs",
+                     "use u8..u64, i8..i64, f32, f64, [T; N], or nested wire struct");
+        }
+        check_decl_type_wf(ck, ft, sd->region_params,
+                           sd->region_param_count, false, sd->fields[f].line, 0u);
+    }
+    if (sd->wire_endian != WIRE_NONE && !has_cycle && !has_bad_wire) {
         uint32_t wsz = 0u;
         if (!wire_struct_layout_ok(ck->prog, sd, 0u, &wsz)) {
             diag_add(ck->dl, "R311", sd->line, 1u,
                      "wire struct is empty or exceeds max nesting depth (16) or size (1 MiB)",
                      "keep wire structs non-empty, <= 16 levels deep, and <= 1 MiB");
-        }
-    }
-    for (uint32_t f = 0u; f < sd->field_count; f++) {
-        const TypeRef *ft = sd->fields[f].type_ref;
-        if (sd->wire_endian != WIRE_NONE) {
-            const StructDef *sub = find_struct_def(ck->prog, ft->name);
-            bool ok_wire = is_storage_width_type(ft) ||
-                           (sub != NULL && sub->wire_endian != WIRE_NONE);
-            if (!ok_wire) {
-                diag_add(ck->dl, "R303", sd->fields[f].line, 1u,
-                         "wire struct fields must be compact widths (u8..i64, f32, f64)"
-                         " or wire structs",
-                         "use u8, u16, u32, i8, i16, i32, i64, f32, f64,"
-                         " or nested wire struct");
-            }
-        }
-        check_decl_type_wf(ck, ft, sd->region_params,
-                           sd->region_param_count, false, true, sd->fields[f].line, 0u);
-        if (type_reaches_by_val(ck->prog, sd->name, ft, 0u)) {
-            diag_add(ck->dl, "R303", sd->fields[f].line, 1u,
-                     "recursive by-value cycle in struct definition",
-                     "break cycle using Handle(T, r), PoolHandle(T, r), or List(T)");
         }
     }
 }
@@ -4052,13 +4510,14 @@ static void check_type_decls(Checker *ck) {
         const EnumDef *ed = &ck->prog->enums[e];
         for (uint32_t v = 0u; v < ed->variant_count; v++) {
             for (uint32_t f = 0u; f < ed->variants[v].field_count; f++) {
-                check_decl_type_wf(ck, ed->variants[v].fields[f], NULL, 0u,
-                                   false, false, ed->variants[v].line, 0u);
-                if (type_reaches_by_val(ck->prog, ed->name, ed->variants[v].fields[f], 0u)) {
+                const TypeRef *vf = ed->variants[v].fields[f];
+                if (type_reaches_by_val(ck->prog, ed->name, vf, 0u)) {
                     diag_add(ck->dl, "R303", ed->variants[v].line, 1u,
                              "recursive by-value cycle in enum definition",
                              "break cycle using Handle(T, r), PoolHandle(T, r), or List(T)");
+                    continue;
                 }
+                check_decl_type_wf(ck, vf, NULL, 0u, false, ed->variants[v].line, 0u);
             }
         }
     }
@@ -4073,10 +4532,10 @@ static void check_type_decls(Checker *ck) {
                          "declare [r] on function signature");
             }
             check_decl_type_wf(ck, pd->type_ref, fn->region_params, fn->region_param_count,
-                               true, false, pd->line, 0u);
+                               true, pd->line, 0u);
         }
         check_decl_type_wf(ck, fn->ret_type, fn->region_params, fn->region_param_count,
-                           false, false, fn->line, 0u);
+                           false, fn->line, 0u);
     }
 }
 
@@ -4146,6 +4605,37 @@ static void check_post_sync_fn(const Program *prog, DiagList *dl, const char *mo
 }
 
 static void check_post_sync_expr(const Program *prog, DiagList *dl, const Expr *e,
+                                 bool in_when, bool in_iso);
+
+static void check_post_sync_call(const Program *prog, DiagList *dl, const Expr *e,
+                                 bool in_when, bool in_iso) {
+    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        check_post_sync_expr(prog, dl, e->u.call.args[i].expr, in_when, in_iso);
+    }
+    check_post_sync_fn(prog, dl, e->u.call.callee_mod, e->u.call.callee,
+                       e->line, e->col, in_when, in_iso);
+    if (!in_when) { return; }
+    const FnDef *cf = find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
+    if (cf == NULL || cf->param_sync_mask == 0u) { return; }
+    for (uint32_t i = 0u; i < e->u.call.arg_count && i < 64u; i++) {
+        if ((cf->param_sync_mask & (UINT64_C(1) << i)) == 0u) { continue; }
+        const Expr *arg = e->u.call.args[i].expr;
+        if (arg->kind == EX_CLOSURE) { continue; }
+        bool bad = true;
+        if (arg->kind == EX_FN_REF) {
+            const FnDef *ref = find_fn_def(prog, arg->u.fn_ref.mod_name, arg->u.fn_ref.fn_name);
+            bad = (ref == NULL || ref->uses_cown_sync || ref->param_sync_mask != 0u);
+        }
+        if (bad) {
+            diag_add(dl, "R606", e->line, e->col,
+                     "callback passed inside when transitively uses cown sync",
+                     "pass a non-blocking callback or move the call outside when");
+            break;
+        }
+    }
+}
+
+static void check_post_sync_expr(const Program *prog, DiagList *dl, const Expr *e,
                                  bool in_when, bool in_iso) {
     if (e == NULL) { return; }
     if (e->kind == EX_FIELD) { check_post_sync_expr(prog, dl, e->u.field.base, in_when, in_iso); }
@@ -4171,6 +4661,13 @@ static void check_post_sync_expr(const Program *prog, DiagList *dl, const Expr *
         for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
             check_post_sync_expr(prog, dl, e->u.elit.args[i], in_when, in_iso);
         }
+    } else if (e->kind == EX_ARRAY_LIT) {
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            check_post_sync_expr(prog, dl, e->u.array_lit.elems[i], in_when, in_iso);
+        }
+    } else if (e->kind == EX_ARRAY_REPEAT) {
+        check_post_sync_expr(prog, dl, e->u.array_repeat.value, in_when, in_iso);
+        check_post_sync_expr(prog, dl, e->u.array_repeat.count_expr, in_when, in_iso);
     } else if (e->kind == EX_WHEN) {
         for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
             check_post_sync_block(prog, dl, e->u.when_ex.arms[a].body,
@@ -4186,33 +4683,7 @@ static void check_post_sync_expr(const Program *prog, DiagList *dl, const Expr *
         check_post_sync_fn(prog, dl, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name,
                            e->line, e->col, in_when, in_iso);
     } else if (e->kind == EX_CALL) {
-        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
-            check_post_sync_expr(prog, dl, e->u.call.args[i].expr, in_when, in_iso);
-        }
-        check_post_sync_fn(prog, dl, e->u.call.callee_mod, e->u.call.callee,
-                           e->line, e->col, in_when, in_iso);
-        if (in_when) {
-            const FnDef *cf = find_fn_def(prog, e->u.call.callee_mod, e->u.call.callee);
-            if (cf != NULL && cf->param_sync_mask != 0u) {
-                for (uint32_t i = 0u; i < e->u.call.arg_count && i < 64u; i++) {
-                    if ((cf->param_sync_mask & (UINT64_C(1) << i)) == 0u) { continue; }
-                    const Expr *arg = e->u.call.args[i].expr;
-                    if (arg->kind == EX_CLOSURE) { continue; }
-                    bool bad = true;
-                    if (arg->kind == EX_FN_REF) {
-                        const FnDef *ref = find_fn_def(prog, arg->u.fn_ref.mod_name,
-                                                       arg->u.fn_ref.fn_name);
-                        bad = (ref == NULL || ref->uses_cown_sync || ref->param_sync_mask != 0u);
-                    }
-                    if (bad) {
-                        diag_add(dl, "R606", e->line, e->col,
-                                 "callback passed inside when transitively uses cown sync",
-                                 "pass a non-blocking callback or move the call outside when");
-                        break;
-                    }
-                }
-            }
-        }
+        check_post_sync_call(prog, dl, e, in_when, in_iso);
     }
 }
 
@@ -4334,10 +4805,303 @@ static void verify_post_sync_callgraph(RainArena *arena, Program *prog, DiagList
     }
 }
 
+TypeRef *coerce_type_arg_expr(RainArena *arena, const Program *prog, Expr *e, uint32_t depth) {
+    assert(arena != NULL);
+    assert(prog != NULL);
+    if (e == NULL || depth >= RAIN_AST_DEPTH_MAX) { return NULL; }
+    if (e->kind == EX_TYPE_ARG) {
+        if (e->type_arg_ref != NULL) { return e->type_arg_ref; }
+        TypeRef *tr = type_make(arena, e->u.type_arg_name, NULL, NULL);
+        e->type_arg_ref = tr;
+        return tr;
+    }
+    if (e->kind == EX_VAR && storage_width_by_name(e->u.var_name) != SW_NONE) {
+        TypeRef *tr = type_make(arena, e->u.var_name, NULL, NULL);
+        e->kind = EX_TYPE_ARG;
+        memset(&e->u, 0, sizeof(e->u));
+        strncpy(e->u.type_arg_name, tr->name, RAIN_IDENT_LEN_MAX - 1u);
+        e->type_arg_ref = tr;
+        return tr;
+    }
+    if (e->kind == EX_ARRAY_REPEAT) {
+        TypeRef *elem = coerce_type_arg_expr(arena, prog, e->u.array_repeat.value, depth + 1u);
+        if (elem == NULL) { return NULL; }
+        rain_i128 len = 0;
+        TypeRef *tr = NULL;
+        if (eval_const_i128(prog, e->u.array_repeat.count_expr, &len)) {
+            uint32_t ul = (len >= 1 && len <= (rain_i128)RAIN_ARRAY_LEN_MAX) ? (uint32_t)len : 0u;
+            tr = type_make_array(arena, elem, ul, true, NULL);
+        } else if (e->u.array_repeat.count_expr->kind == EX_TYPE_ARG) {
+            tr = type_make_array(arena, elem, 0u, false,
+                                 e->u.array_repeat.count_expr->u.type_arg_name);
+        } else {
+            tr = type_make_array(arena, elem, 0u, true, NULL);
+        }
+        e->kind = EX_TYPE_ARG;
+        memset(&e->u, 0, sizeof(e->u));
+        strncpy(e->u.type_arg_name, "__Array", RAIN_IDENT_LEN_MAX - 1u);
+        e->type_arg_ref = tr;
+        return tr;
+    }
+    return NULL;
+}
+
+typedef struct {
+    const Program *prog;
+    DiagList *dl;
+    const char (*tparams)[RAIN_IDENT_LEN_MAX];
+    uint32_t tcount;
+} EarlyArrayCtx;
+
+static void resolve_early_type(EarlyArrayCtx *ctx, TypeRef *ty, uint32_t line, uint32_t depth) {
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return; }
+    if (ty->fn_sig != NULL) {
+        for (uint32_t i = 0u; i < ty->fn_sig->param_count; i++) {
+            resolve_early_type(ctx, ty->fn_sig->param_types[i], line, depth + 1u);
+        }
+        resolve_early_type(ctx, ty->fn_sig->ret_type, line, depth + 1u);
+        return;
+    }
+    if (is_array_type(ty)) {
+        resolve_early_type(ctx, ty->arg0, line, depth + 1u);
+        uint32_t alen = 0u;
+        if (!array_type_has_len(ty, &alen)) {
+            const char *cname = ty->arg1->name;
+            bool is_tp = false;
+            for (uint32_t i = 0u; i < ctx->tcount; i++) {
+                if (strcmp(ctx->tparams[i], cname) == 0) { is_tp = true; break; }
+            }
+            const ConstDef *cd = is_tp ? NULL : find_const_def(ctx->prog, cname);
+            if (is_tp) {
+                diag_add(ctx->dl, "R303", line, 1u,
+                         "type parameter cannot be used as fixed array length",
+                         "use an integer literal or integer const for N in [T; N]");
+                strcpy(ty->arg1->name, "1");
+            } else if (cd == NULL || !is_int_scalar_type(cd->type_ref) || !cd->has_const_val) {
+                diag_add(ctx->dl, "R303", line, 1u,
+                         "array length constant must be an in-range integer const",
+                         "declare 'const N: Int = ...' before using [T; N]");
+                strcpy(ty->arg1->name, "1");
+            } else if (cd->int_val < 1 || cd->int_val > (rain_i128)RAIN_ARRAY_LEN_MAX) {
+                diag_add(ctx->dl, "R303", line, 1u,
+                         "fixed array length must be between 1 and 65536", "use 1 <= N <= 65536");
+                strcpy(ty->arg1->name, "1");
+            } else {
+                snprintf(ty->arg1->name, RAIN_IDENT_LEN_MAX, "%u", (uint32_t)cd->int_val);
+            }
+        }
+        return;
+    }
+    for (uint32_t i = 0u; i < type_arg_count(ty); i++) {
+        resolve_early_type(ctx, type_arg_at(ty, i), line, depth + 1u);
+    }
+}
+
+static void resolve_early_block(EarlyArrayCtx *ctx, Stmt *const *stmts, uint32_t count);
+
+static void resolve_early_expr(EarlyArrayCtx *ctx, Expr *e, uint32_t depth) {
+    if (e == NULL || depth >= RAIN_AST_DEPTH_MAX) { return; }
+    if (e->type_arg_ref != NULL) { resolve_early_type(ctx, e->type_arg_ref, e->line, 0u); }
+    if (e->kind == EX_FIELD) { resolve_early_expr(ctx, e->u.field.base, depth + 1u); }
+    else if (e->kind == EX_INDEX) {
+        resolve_early_expr(ctx, e->u.index_expr.base, depth + 1u);
+        resolve_early_expr(ctx, e->u.index_expr.index, depth + 1u);
+    } else if (e->kind == EX_SUBSLICE) {
+        resolve_early_expr(ctx, e->u.subslice.base, depth + 1u);
+        resolve_early_expr(ctx, e->u.subslice.start, depth + 1u);
+        resolve_early_expr(ctx, e->u.subslice.end, depth + 1u);
+    } else if (e->kind == EX_UNARY) {
+        resolve_early_expr(ctx, e->u.unary.operand, depth + 1u);
+    } else if (e->kind == EX_BINARY) {
+        resolve_early_expr(ctx, e->u.binary.lhs, depth + 1u);
+        resolve_early_expr(ctx, e->u.binary.rhs, depth + 1u);
+    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
+        resolve_early_expr(ctx, e->u.wrap.inner, depth + 1u);
+    } else if (e->kind == EX_CALL) {
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            resolve_early_expr(ctx, e->u.call.args[i].expr, depth + 1u);
+        }
+    } else if (e->kind == EX_STRUCT_LIT) {
+        for (uint32_t i = 0u; i < e->u.slit.type_arg_count; i++) {
+            resolve_early_type(ctx, e->u.slit.type_args[i], e->line, 0u);
+        }
+        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
+            resolve_early_expr(ctx, e->u.slit.inits[i].value, depth + 1u);
+        }
+    } else if (e->kind == EX_ENUM_LIT) {
+        for (uint32_t i = 0u; i < e->u.elit.type_arg_count; i++) {
+            resolve_early_type(ctx, e->u.elit.type_args[i], e->line, 0u);
+        }
+        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
+            resolve_early_expr(ctx, e->u.elit.args[i], depth + 1u);
+        }
+    } else if (e->kind == EX_ARRAY_LIT) {
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            resolve_early_expr(ctx, e->u.array_lit.elems[i], depth + 1u);
+        }
+    } else if (e->kind == EX_ARRAY_REPEAT) {
+        resolve_early_expr(ctx, e->u.array_repeat.value, depth + 1u);
+        resolve_early_expr(ctx, e->u.array_repeat.count_expr, depth + 1u);
+    } else if (e->kind == EX_WHEN) {
+        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+            resolve_early_block(ctx, e->u.when_ex.arms[a].body, e->u.when_ex.arms[a].body_count);
+        }
+    } else if (e->kind == EX_ISOLATE) {
+        resolve_early_block(ctx, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
+        for (uint32_t i = 0u; i < e->u.closure->param_count; i++) {
+            resolve_early_type(ctx, e->u.closure->params[i].type_ref, e->line, 0u);
+        }
+        resolve_early_type(ctx, e->u.closure->ret_annot, e->line, 0u);
+        resolve_early_block(ctx, e->u.closure->body, e->u.closure->body_count);
+    }
+}
+
+static void resolve_early_stmt(EarlyArrayCtx *ctx, Stmt *st) {
+    if (st == NULL) { return; }
+    if (st->kind == ST_LET) {
+        resolve_early_type(ctx, st->u.let_st.annot_type, st->line, 0u);
+        resolve_early_expr(ctx, st->u.let_st.init, 0u);
+    } else if (st->kind == ST_UNPACK) {
+        for (uint32_t i = 0u; i < st->u.unpack_st.type_arg_count; i++) {
+            resolve_early_type(ctx, st->u.unpack_st.type_args[i], st->line, 0u);
+        }
+        resolve_early_expr(ctx, st->u.unpack_st.init, 0u);
+    } else if (st->kind == ST_ASSIGN) {
+        resolve_early_expr(ctx, st->u.assign_st.lhs, 0u);
+        resolve_early_expr(ctx, st->u.assign_st.value, 0u);
+    } else if (st->kind == ST_DISCARD) { resolve_early_expr(ctx, st->u.discard_st.value, 0u); }
+    else if (st->kind == ST_RETURN) { resolve_early_expr(ctx, st->u.ret_st.value, 0u); }
+    else if (st->kind == ST_YIELD) { resolve_early_expr(ctx, st->u.yield_st.value, 0u); }
+    else if (st->kind == ST_CALL) { resolve_early_expr(ctx, st->u.call_st.call_expr, 0u); }
+    else if (st->kind == ST_IF) {
+        resolve_early_expr(ctx, st->u.if_st.cond, 0u);
+        resolve_early_block(ctx, st->u.if_st.then_stmts, st->u.if_st.then_count);
+        resolve_early_block(ctx, st->u.if_st.else_stmts, st->u.if_st.else_count);
+    } else if (st->kind == ST_WHILE) {
+        resolve_early_expr(ctx, st->u.while_st.cond, 0u);
+        resolve_early_block(ctx, st->u.while_st.body, st->u.while_st.body_count);
+    } else if (st->kind == ST_FOR_RANGE) {
+        resolve_early_expr(ctx, st->u.for_range_st.start, 0u);
+        resolve_early_expr(ctx, st->u.for_range_st.end, 0u);
+        resolve_early_block(ctx, st->u.for_range_st.body, st->u.for_range_st.body_count);
+    } else if (st->kind == ST_FOR_EACH) {
+        resolve_early_expr(ctx, st->u.for_each_st.iter, 0u);
+        resolve_early_block(ctx, st->u.for_each_st.body, st->u.for_each_st.body_count);
+    } else if (st->kind == ST_MATCH) {
+        resolve_early_expr(ctx, st->u.match_st.scrutinee, 0u);
+        for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
+            resolve_early_block(ctx, st->u.match_st.arms[a].body,
+                                st->u.match_st.arms[a].body_count);
+        }
+    } else if (st->kind == ST_WITH) {
+        resolve_early_expr(ctx, st->u.with_st.init, 0u);
+        resolve_early_block(ctx, st->u.with_st.body, st->u.with_st.body_count);
+    } else if (st->kind == ST_WITH_COWN) {
+        resolve_early_expr(ctx, st->u.with_cown_st.init, 0u);
+        resolve_early_block(ctx, st->u.with_cown_st.body, st->u.with_cown_st.body_count);
+    } else if (st->kind == ST_WHEN) {
+        for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+            resolve_early_block(ctx, st->u.when_st.arms[a].body, st->u.when_st.arms[a].body_count);
+        }
+    } else if (st->kind == ST_SCOPE) {
+        resolve_early_block(ctx, st->u.scope_st.body, st->u.scope_st.body_count);
+    } else if (st->kind == ST_SPAWN) {
+        resolve_early_block(ctx, st->u.spawn_st->body, st->u.spawn_st->body_count);
+    } else if (st->kind == ST_HANDLE) {
+        resolve_early_block(ctx, st->u.handle_st.body, st->u.handle_st.body_count);
+    }
+}
+
+static void resolve_early_block(EarlyArrayCtx *ctx, Stmt *const *stmts, uint32_t count) {
+    for (uint32_t i = 0u; i < count; i++) {
+        resolve_early_stmt(ctx, stmts[i]);
+    }
+}
+
+static void preeval_int_consts(Program *prog) {
+    for (uint32_t pass = 0u; pass < prog->const_count; pass++) {
+        bool progress = false;
+        for (uint32_t i = 0u; i < prog->const_count; i++) {
+            ConstDef *cd = &prog->consts[i];
+            if (cd->has_const_val || !is_int_scalar_type(cd->type_ref)) { continue; }
+            rain_i128 raw = 0;
+            if (eval_const_int_typed(prog, cd->init, cd->type_ref, &raw)) {
+                cd->int_val = raw;
+                cd->has_const_val = true;
+                progress = true;
+            }
+        }
+        if (!progress) { break; }
+    }
+}
+
+void resolve_early_consts_and_arrays(RainArena *arena, Program *prog, DiagList *dl) {
+    (void)arena;
+    assert(prog != NULL);
+    assert(dl != NULL);
+    preeval_int_consts(prog);
+    EarlyArrayCtx ctx = {prog, dl, NULL, 0u};
+    for (uint32_t s = 0u; s < prog->struct_count; s++) {
+        ctx.tparams = prog->structs[s].type_params;
+        ctx.tcount = prog->structs[s].type_param_count;
+        for (uint32_t f = 0u; f < prog->structs[s].field_count; f++) {
+            resolve_early_type(&ctx, prog->structs[s].fields[f].type_ref,
+                               prog->structs[s].fields[f].line, 0u);
+        }
+    }
+    for (uint32_t e = 0u; e < prog->enum_count; e++) {
+        ctx.tparams = prog->enums[e].type_params;
+        ctx.tcount = prog->enums[e].type_param_count;
+        for (uint32_t v = 0u; v < prog->enums[e].variant_count; v++) {
+            for (uint32_t f = 0u; f < prog->enums[e].variants[v].field_count; f++) {
+                resolve_early_type(&ctx, prog->enums[e].variants[v].fields[f],
+                                   prog->enums[e].variants[v].line, 0u);
+            }
+        }
+    }
+    ctx.tparams = NULL;
+    ctx.tcount = 0u;
+    for (uint32_t c = 0u; c < prog->const_count; c++) {
+        resolve_early_type(&ctx, prog->consts[c].type_ref, prog->consts[c].line, 0u);
+        resolve_early_expr(&ctx, prog->consts[c].init, 0u);
+    }
+    for (uint32_t i = 0u; i < prog->impl_count; i++) {
+        resolve_early_type(&ctx, prog->impls[i].target_type, prog->impls[i].line, 0u);
+        for (uint32_t m = 0u; m < prog->impls[i].method_count; m++) {
+            FnDef *fn = &prog->impls[i].methods[m];
+            for (uint32_t p = 0u; p < fn->param_count; p++) {
+                resolve_early_type(&ctx, fn->params[p].type_ref, fn->params[p].line, 0u);
+            }
+            resolve_early_type(&ctx, fn->ret_type, fn->line, 0u);
+            resolve_early_block(&ctx, fn->body, fn->body_count);
+        }
+    }
+    for (uint32_t f = 0u; f < prog->fn_count; f++) {
+        FnDef *fn = &prog->fns[f];
+        ctx.tparams = fn->type_params;
+        ctx.tcount = fn->type_param_count;
+        for (uint32_t p = 0u; p < fn->param_count; p++) {
+            resolve_early_type(&ctx, fn->params[p].type_ref, fn->params[p].line, 0u);
+        }
+        resolve_early_type(&ctx, fn->ret_type, fn->line, 0u);
+        resolve_early_block(&ctx, fn->body, fn->body_count);
+    }
+    ctx.tparams = NULL;
+    ctx.tcount = 0u;
+    for (uint32_t t = 0u; t < prog->test_count; t++) {
+        resolve_early_block(&ctx, prog->tests[t].body, prog->tests[t].body_count);
+    }
+}
+
 void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagList *dl) {
     assert(arena != NULL);
     assert(prog != NULL);
     assert(dl != NULL);
+    resolve_early_consts_and_arrays(arena, prog, dl);
+    if (dl->count != 0u) {
+        return;
+    }
     MonoRealCounts real = {0u, 0u, 0u, 0u};
     monomorphize_program(arena, prog, &real, dl);
     if (dl->count != 0u) {

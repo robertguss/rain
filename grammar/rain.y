@@ -220,19 +220,12 @@ param_list
     ;
 
 param_decl
-    : LOWER_IDENT ':' opt_mode type_expr
-    ;
-
-opt_mode
-    :
-    | KW_READ opt_mode_region
-    | KW_INOUT opt_mode_region
-    | KW_TAKE
-    ;
-
-opt_mode_region
-    :
-    | '[' LOWER_IDENT ']'
+    : LOWER_IDENT ':' type_expr
+    | LOWER_IDENT ':' KW_READ type_expr
+    | LOWER_IDENT ':' KW_READ '[' LOWER_IDENT ']' type_expr
+    | LOWER_IDENT ':' KW_INOUT type_expr
+    | LOWER_IDENT ':' KW_INOUT '[' LOWER_IDENT ']' type_expr
+    | LOWER_IDENT ':' KW_TAKE type_expr
     ;
 
 opt_effects
@@ -245,10 +238,17 @@ effect_list
     | effect_list ',' UPPER_IDENT
     ;
 
+array_len_spec
+    : INT_LIT
+    | UPPER_IDENT
+    | LOWER_IDENT
+    ;
+
 ret_type_expr
     : UPPER_IDENT
     | UPPER_IDENT '(' type_arg_list ')'
     | LOWER_IDENT
+    | '[' type_expr ';' array_len_spec ']'
     | KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr
     ;
 
@@ -528,8 +528,15 @@ primary_expr
     | LOWER_IDENT '(' opt_call_args ')'
     | KW_OK '(' expr ')'
     | KW_ERR '(' expr ')'
+    | '[' expr ';' expr ']'
+    | '[' array_elem_list opt_comma ']'
     | '(' ')'
     | '(' expr ')'
+    ;
+
+array_elem_list
+    : expr
+    | array_elem_list ',' expr
     ;
 
 closure_expr
@@ -635,6 +642,8 @@ cond_primary
     | LOWER_IDENT '(' opt_call_args ')'
     | KW_OK '(' expr ')'
     | KW_ERR '(' expr ')'
+    | '[' expr ';' expr ']'
+    | '[' array_elem_list opt_comma ']'
     | '(' ')'
     | '(' expr ')'
     ;
@@ -659,12 +668,17 @@ call_arg_list
     | call_arg_list ',' call_arg
     ;
 
+compound_type_arg
+    : UPPER_IDENT '(' type_arg_list ')'
+    | '[' compound_type_arg ';' array_len_spec ']'
+    ;
+
 call_arg
     : expr
     | KW_READ expr
     | KW_INOUT expr
     | KW_TAKE expr
-    | UPPER_IDENT '(' type_arg_list ')'
+    | compound_type_arg
     ;
 
 opt_field_init_list

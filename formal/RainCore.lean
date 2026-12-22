@@ -3293,4 +3293,303 @@ theorem owned_defer_then_autodrop_idempotent (t : OwnedTree) (s : Store) :
     rw [heq]
     exact unwindCleanups_preserves_outer t.ownedLocs s l hn
 
+def fitsBoundsBool (x wLo wHi : Int) : Bool :=
+  decide (wLo ≤ x ∧ x ≤ wHi)
+
+def checkBoundedArith (op : WuffsOp) (aLo aHi bLo bHi wLo wHi : Int) : Bool :=
+  match op with
+  | .add =>
+      decide (aLo ≤ aHi ∧ bLo ≤ bHi) &&
+      fitsBoundsBool (aLo + bLo) wLo wHi && fitsBoundsBool (aHi + bHi) wLo wHi
+  | .sub =>
+      decide (aLo ≤ aHi ∧ bLo ≤ bHi) &&
+      fitsBoundsBool (aLo - bHi) wLo wHi && fitsBoundsBool (aHi - bLo) wLo wHi
+  | .subRel =>
+      decide (aLo ≤ aHi ∧ bLo ≤ bHi ∧ wLo ≤ 0 ∧ aHi - bLo ≤ wHi)
+  | .subLuf =>
+      false
+  | .mul =>
+      decide (aLo ≤ aHi ∧ bLo ≤ bHi) &&
+      fitsBoundsBool (aLo * bLo) wLo wHi && fitsBoundsBool (aLo * bHi) wLo wHi &&
+      fitsBoundsBool (aHi * bLo) wLo wHi && fitsBoundsBool (aHi * bHi) wLo wHi
+  | .neg =>
+      decide (aLo ≤ aHi) &&
+      fitsBoundsBool (-aHi) wLo wHi && fitsBoundsBool (-aLo) wLo wHi
+
+def boundedArithPremise (op : WuffsOp) (aLo aHi bLo bHi a b : Int) : Prop :=
+  (aLo ≤ a ∧ a ≤ aHi) ∧ (bLo ≤ b ∧ b ≤ bHi) ∧
+    match op with
+    | .subRel => b ≤ a
+    | _ => True
+
+private theorem fitsBoundsBool_sound (x wLo wHi : Int)
+    (h : fitsBoundsBool x wLo wHi = true) :
+    wLo ≤ x ∧ x ≤ wHi := by
+  unfold fitsBoundsBool at h
+  exact of_decide_eq_true h
+
+theorem wuffs_cert_bounded_arith_sound (op : WuffsOp) (aLo aHi bLo bHi wLo wHi a b : Int)
+    (hcheck : checkBoundedArith op aLo aHi bLo bHi wLo wHi = true)
+    (hprem : boundedArithPremise op aLo aHi bLo bHi a b) :
+    wLo ≤ arithResult op a b ∧ arithResult op a b ≤ wHi := by
+  rcases hprem with ⟨ha, hb, hside⟩
+  cases op with
+  | add =>
+    simp only [checkBoundedArith, Bool.and_eq_true, decide_eq_true_eq] at hcheck
+    rcases hcheck with ⟨⟨_, hlo⟩, hhi⟩
+    have h1 := fitsBoundsBool_sound _ _ _ hlo
+    have h2 := fitsBoundsBool_sound _ _ _ hhi
+    simp only [arithResult]
+    exact ⟨Int.le_trans h1.1 (Int.add_le_add ha.1 hb.1),
+           Int.le_trans (Int.add_le_add ha.2 hb.2) h2.2⟩
+  | sub =>
+    simp only [checkBoundedArith, Bool.and_eq_true, decide_eq_true_eq] at hcheck
+    rcases hcheck with ⟨⟨_, hlo⟩, hhi⟩
+    have h1 := fitsBoundsBool_sound _ _ _ hlo
+    have h2 := fitsBoundsBool_sound _ _ _ hhi
+    simp only [arithResult]
+    exact ⟨Int.le_trans h1.1 (int_sub_le_sub ha.1 hb.2),
+           Int.le_trans (int_sub_le_sub ha.2 hb.1) h2.2⟩
+  | subRel =>
+    simp only [checkBoundedArith, decide_eq_true_eq] at hcheck
+    rcases hcheck with ⟨_, _, hwlo, htop⟩
+    dsimp only at hside
+    have hnonneg : 0 ≤ a - b := Int.sub_nonneg.mpr hside
+    simp only [arithResult]
+    exact ⟨Int.le_trans hwlo hnonneg,
+           Int.le_trans (int_sub_le_sub ha.2 hb.1) htop⟩
+  | subLuf =>
+    cases hcheck
+  | mul =>
+    simp only [checkBoundedArith, Bool.and_eq_true, decide_eq_true_eq] at hcheck
+    rcases hcheck with ⟨⟨⟨⟨_, hll⟩, hlh⟩, hhl⟩, hhh⟩
+    have c1 := fitsBoundsBool_sound _ _ _ hll
+    have c2 := fitsBoundsBool_sound _ _ _ hlh
+    have c3 := fitsBoundsBool_sound _ _ _ hhl
+    have c4 := fitsBoundsBool_sound _ _ _ hhh
+    have hblo := mul_in_range_right aLo aHi a bLo wLo wHi ha c1 c3
+    have hbhi := mul_in_range_right aLo aHi a bHi wLo wHi ha c2 c4
+    simp only [arithResult]
+    exact mul_in_range_left a bLo bHi b wLo wHi hb hblo hbhi
+  | neg =>
+    simp only [checkBoundedArith, Bool.and_eq_true, decide_eq_true_eq] at hcheck
+    rcases hcheck with ⟨⟨_, hlo⟩, hhi⟩
+    have h1 := fitsBoundsBool_sound _ _ _ hlo
+    have h2 := fitsBoundsBool_sound _ _ _ hhi
+    simp only [arithResult]
+    exact ⟨Int.le_trans h1.1 (Int.neg_le_neg ha.2),
+           Int.le_trans (Int.neg_le_neg ha.1) h2.2⟩
+
+structure Ieee32 where
+  sign : Bool
+  exp : Nat
+  mant : Nat
+  deriving DecidableEq, Repr
+
+def Ieee32.Valid (x : Ieee32) : Prop :=
+  x.exp < 256 ∧ x.mant < 8388608
+
+def Ieee32.isNaN (x : Ieee32) : Bool :=
+  decide (x.exp = 255 ∧ x.mant > 0)
+
+def Ieee32.isZero (x : Ieee32) : Bool :=
+  decide (x.exp = 0 ∧ x.mant = 0)
+
+def Ieee32.canonNaN (x : Ieee32) : Ieee32 :=
+  if x.isNaN then { sign := false, exp := 255, mant := 4194304 } else x
+
+def Ieee32.canon (x : Ieee32) : Ieee32 :=
+  if x.isNaN then { sign := false, exp := 255, mant := 4194304 }
+  else if x.isZero then { sign := false, exp := 0, mant := 0 }
+  else x
+
+def Ieee32.magKey (x : Ieee32) : Nat :=
+  x.exp * 8388608 + x.mant
+
+def Ieee32.orderKey (x : Ieee32) : Nat :=
+  let c := x.canon
+  if c.sign then 2147483647 - c.magKey
+  else 2147483648 + c.magKey
+
+def Ieee32.totalEq (a b : Ieee32) : Bool :=
+  decide (a.orderKey = b.orderKey)
+
+def Ieee32.totalLe (a b : Ieee32) : Prop :=
+  a.orderKey ≤ b.orderKey
+
+def Ieee32.totalCmp (a b : Ieee32) : Ordering :=
+  if a.orderKey < b.orderKey then Ordering.lt
+  else if b.orderKey < a.orderKey then Ordering.gt
+  else Ordering.eq
+
+theorem f32_canon_idempotent (x : Ieee32) :
+    x.canonNaN.canonNaN = x.canonNaN ∧
+    x.canon.canon = x.canon ∧
+    (x.isNaN = true → x.canonNaN = { sign := false, exp := 255, mant := 4194304 } ∧
+      x.canonNaN.magKey = 2143289344) ∧
+    (x.Valid → x.canon.Valid) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · unfold Ieee32.canonNaN
+    split
+    · decide
+    · simp
+  · unfold Ieee32.canon
+    split
+    · decide
+    · split
+      · decide
+      · simp
+  · intro hnan
+    unfold Ieee32.canonNaN Ieee32.magKey
+    simp [hnan]
+  · intro hv
+    unfold Ieee32.canon Ieee32.Valid
+    split
+    · decide
+    · split
+      · decide
+      · exact hv
+
+private theorem ieee32_mag_bound (e m : Nat) (he : e < 256) (hm : m < 8388608) :
+    e * 8388608 + m ≤ 2147483647 := by
+  have h1 : e ≤ 255 := Nat.le_of_lt_succ he
+  have h2 : e * 8388608 ≤ 255 * 8388608 := Nat.mul_le_mul_right _ h1
+  have h3 : m ≤ 8388607 := Nat.le_of_lt_succ hm
+  exact Nat.add_le_add h2 h3
+
+private theorem ieee32_mag_inj (ea ma eb mb : Nat)
+    (hma : ma < 8388608) (hmb : mb < 8388608)
+    (heq : ea * 8388608 + ma = eb * 8388608 + mb) :
+    ea = eb ∧ ma = mb := by
+  have he : ea = eb := by
+    rcases Nat.lt_trichotomy ea eb with hlt | heq' | hgt
+    · have h1 : ea * 8388608 + ma < (ea + 1) * 8388608 := by
+        rw [Nat.succ_mul]
+        exact Nat.add_lt_add_left hma _
+      have h2 : (ea + 1) * 8388608 ≤ eb * 8388608 := Nat.mul_le_mul_right _ hlt
+      have h3 : eb * 8388608 ≤ eb * 8388608 + mb := Nat.le_add_right _ _
+      exact absurd heq (Nat.ne_of_lt (Nat.lt_of_lt_of_le h1 (Nat.le_trans h2 h3)))
+    · exact heq'
+    · have h1 : eb * 8388608 + mb < (eb + 1) * 8388608 := by
+        rw [Nat.succ_mul]
+        exact Nat.add_lt_add_left hmb _
+      have h2 : (eb + 1) * 8388608 ≤ ea * 8388608 := Nat.mul_le_mul_right _ hgt
+      have h3 : ea * 8388608 ≤ ea * 8388608 + ma := Nat.le_add_right _ _
+      exact absurd heq.symm (Nat.ne_of_lt (Nat.lt_of_lt_of_le h1 (Nat.le_trans h2 h3)))
+  subst he
+  exact ⟨rfl, Nat.add_left_cancel heq⟩
+
+private theorem ieee32_orderKey_injective_on_canon
+    (a b : Ieee32) (hva : a.Valid) (hvb : b.Valid)
+    (heq : a.orderKey = b.orderKey) :
+    a.canon = b.canon := by
+  have hca : a.canon.Valid := (f32_canon_idempotent a).2.2.2 hva
+  have hcb : b.canon.Valid := (f32_canon_idempotent b).2.2.2 hvb
+  rcases hca with ⟨hea, hma⟩
+  rcases hcb with ⟨heb, hmb⟩
+  unfold Ieee32.orderKey Ieee32.magKey at heq
+  generalize a.canon = ca at heq hea hma ⊢
+  generalize b.canon = cb at heq heb hmb ⊢
+  cases ca with
+  | mk sa ea ma =>
+    cases cb with
+    | mk sb eb mb =>
+      cases sa <;> cases sb
+      · simp at heq
+        rcases ieee32_mag_inj ea ma eb mb hma hmb heq with ⟨rfl, rfl⟩
+        rfl
+      · simp at heq
+        have hlt : 2147483647 - (eb * 8388608 + mb) < 2147483648 + (ea * 8388608 + ma) :=
+          Nat.lt_of_le_of_lt (Nat.sub_le _ _)
+            (Nat.lt_of_lt_of_le (Nat.lt_succ_self _) (Nat.le_add_right _ _))
+        exact absurd heq (Nat.ne_of_gt hlt)
+      · simp at heq
+        have hlt : 2147483647 - (ea * 8388608 + ma) < 2147483648 + (eb * 8388608 + mb) :=
+          Nat.lt_of_le_of_lt (Nat.sub_le _ _)
+            (Nat.lt_of_lt_of_le (Nat.lt_succ_self _) (Nat.le_add_right _ _))
+        exact absurd heq (Nat.ne_of_lt hlt)
+      · simp at heq
+        have hba := ieee32_mag_bound ea ma hea hma
+        have hbb := ieee32_mag_bound eb mb heb hmb
+        have hmag : ea * 8388608 + ma = eb * 8388608 + mb :=
+          nat_sub_inj 2147483647 _ _ hba hbb heq
+        rcases ieee32_mag_inj ea ma eb mb hma hmb hmag with ⟨rfl, rfl⟩
+        rfl
+
+theorem f32_order_key_laws
+    (a b c : Ieee32)
+    (hva : a.Valid) (hvb : b.Valid) :
+    a.totalLe a ∧
+    (a.totalLe b → b.totalLe c → a.totalLe c) ∧
+    (a.totalLe b ∨ b.totalLe a) ∧
+    (a.totalLe b → b.totalLe a → a.canon = b.canon) ∧
+    (({ sign := true, exp := 0, mant := 0 } : Ieee32).orderKey =
+      ({ sign := false, exp := 0, mant := 0 } : Ieee32).orderKey) ∧
+    (∀ x y : Ieee32, x.isNaN = true → y.isNaN = true →
+      x.orderKey = y.orderKey ∧
+      ({ sign := false, exp := 255, mant := 0 } : Ieee32).orderKey < x.orderKey) ∧
+    ((a.totalEq b = true ↔ a.totalCmp b = .eq) ∧
+      (a.totalEq b = true → a.orderKey = b.orderKey)) := by
+  refine ⟨Nat.le_refl _, fun h1 h2 => Nat.le_trans h1 h2, Nat.le_total _ _, ?_, rfl, ?_, ?_⟩
+  · intro h1 h2
+    exact ieee32_orderKey_injective_on_canon a b hva hvb (Nat.le_antisymm h1 h2)
+  · intro x y hx hy
+    have hkx : x.orderKey = 2147483648 + (255 * 8388608 + 4194304) := by
+      unfold Ieee32.orderKey Ieee32.canon Ieee32.magKey
+      simp [hx]
+    have hky : y.orderKey = 2147483648 + (255 * 8388608 + 4194304) := by
+      unfold Ieee32.orderKey Ieee32.canon Ieee32.magKey
+      simp [hy]
+    rw [hkx, hky]
+    refine ⟨rfl, ?_⟩
+    decide
+  · refine ⟨?_, ?_⟩
+    · unfold Ieee32.totalEq Ieee32.totalCmp
+      simp only [decide_eq_true_eq]
+      constructor
+      · intro heq
+        rw [heq]
+        simp
+      · intro hcmp
+        split at hcmp
+        · cases hcmp
+        · split at hcmp
+          · cases hcmp
+          · exact Nat.le_antisymm (Nat.le_of_not_lt ‹¬b.orderKey < a.orderKey›)
+              (Nat.le_of_not_lt ‹¬a.orderKey < b.orderKey›)
+    · unfold Ieee32.totalEq
+      exact of_decide_eq_true
+
+theorem fixed_array_bounds_sound
+    (n : Nat) (iLo iHi idx : Int)
+    (mode : IndexWitnessMode) (env : Nat → Int)
+    (idxVar anchorVar : Nat) (exprOff relOff transGap : Int)
+    (edges : List LufEdge)
+    (sLo sHi eLo eHi needLen s e : Int)
+    (ordMode : SubsliceOrdMode) (hiMode : SubsliceHiMode)
+    (sVar eVar ordAnchorVar hiAnchorVar : Nat)
+    (sOff eOff ordRelOff hiRelOff : Int)
+    (ordEdges hiEdges : List LufEdge) :
+    (WuffsCert.check
+        (.indexBounds iLo iHi (Int.ofNat n) mode idxVar anchorVar
+          exprOff relOff transGap edges) = true →
+      indexPremise iLo iHi (Int.ofNat n) idx (Int.ofNat n) mode env idxVar anchorVar
+        exprOff relOff transGap edges →
+      0 ≤ idx ∧ idx < Int.ofNat n) ∧
+    (WuffsCert.check
+        (.subsliceBounds sLo sHi eLo eHi (Int.ofNat n) needLen ordMode hiMode
+          sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff
+          ordEdges hiEdges) = true →
+      subslicePremise sLo sHi eLo eHi (Int.ofNat n) s e (Int.ofNat n) ordMode hiMode
+        env sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff
+        ordEdges hiEdges →
+      0 ≤ s ∧ s ≤ e ∧ e ≤ Int.ofNat n ∧ needLen ≤ e - s) := by
+  refine ⟨?_, ?_⟩
+  · exact (wuffs_cert_width_and_index_sound 0 0 0 0 0 iLo iHi (Int.ofNat n) idx (Int.ofNat n)
+      mode env idxVar anchorVar exprOff relOff transGap edges).2
+  · intro hchk hprem
+    exact wuffs_cert_subslice_luf_sound sLo sHi eLo eHi (Int.ofNat n) needLen s e (Int.ofNat n)
+      ordMode hiMode env sVar eVar ordAnchorVar hiAnchorVar sOff eOff ordRelOff hiRelOff
+      ordEdges hiEdges hchk hprem
+
 end RainCore

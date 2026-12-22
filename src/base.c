@@ -607,6 +607,7 @@ StorageWidth storage_width_by_name(const char *name) {
     if (strcmp(name, "u8") == 0) { return SW_U8; }
     if (strcmp(name, "u16") == 0) { return SW_U16; }
     if (strcmp(name, "u32") == 0) { return SW_U32; }
+    if (strcmp(name, "u64") == 0) { return SW_U64; }
     if (strcmp(name, "i8") == 0) { return SW_I8; }
     if (strcmp(name, "i16") == 0) { return SW_I16; }
     if (strcmp(name, "i32") == 0) { return SW_I32; }
@@ -616,12 +617,56 @@ StorageWidth storage_width_by_name(const char *name) {
     return SW_NONE;
 }
 
+StorageWidth wire_field_storage_width(const TypeRef *ty) {
+    if (ty == NULL || ty->arg0 != NULL || ty->fn_sig != NULL) { return SW_NONE; }
+    if (strcmp(ty->name, "Int") == 0) { return SW_I64; }
+    if (strcmp(ty->name, "Float64") == 0) { return SW_F64; }
+    return storage_width_by_name(ty->name);
+}
+
 bool is_storage_width_type(const TypeRef *ty) {
-    return ty != NULL && ty->arg0 == NULL && storage_width_by_name(ty->name) != SW_NONE;
+    if (ty == NULL || ty->arg0 != NULL || ty->fn_sig != NULL) { return false; }
+    StorageWidth w = storage_width_by_name(ty->name);
+    return w != SW_NONE && w != SW_I64 && w != SW_F64;
 }
 
 bool is_float_storage_width(StorageWidth w) {
     return w == SW_F32 || w == SW_F64;
+}
+
+bool is_int_scalar_type(const TypeRef *ty) {
+    if (ty == NULL || ty->arg0 != NULL || ty->fn_sig != NULL) { return false; }
+    if (strcmp(ty->name, "Int") == 0) { return true; }
+    StorageWidth w = storage_width_by_name(ty->name);
+    return w == SW_U8 || w == SW_U16 || w == SW_U32 || w == SW_U64 ||
+           w == SW_I8 || w == SW_I16 || w == SW_I32 || w == SW_I64;
+}
+
+bool is_unsigned_int_type(const TypeRef *ty) {
+    if (ty == NULL || ty->arg0 != NULL || ty->fn_sig != NULL) { return false; }
+    StorageWidth w = storage_width_by_name(ty->name);
+    return w == SW_U8 || w == SW_U16 || w == SW_U32 || w == SW_U64;
+}
+
+bool is_float_scalar_type(const TypeRef *ty) {
+    if (ty == NULL || ty->arg0 != NULL || ty->fn_sig != NULL) { return false; }
+    return strcmp(ty->name, "Float64") == 0 || strcmp(ty->name, "f64") == 0 ||
+           strcmp(ty->name, "f32") == 0;
+}
+
+bool is_numeric_scalar_type(const TypeRef *ty) {
+    return is_int_scalar_type(ty) || is_float_scalar_type(ty);
+}
+
+uint32_t int_scalar_bits(const TypeRef *ty) {
+    if (ty == NULL) { return 64u; }
+    StorageWidth w = wire_field_storage_width(ty);
+    switch (w) {
+        case SW_U8: case SW_I8: return 8u;
+        case SW_U16: case SW_I16: return 16u;
+        case SW_U32: case SW_I32: return 32u;
+        default: return 64u;
+    }
 }
 
 uint32_t storage_width_bytes(StorageWidth w) {
@@ -629,7 +674,7 @@ uint32_t storage_width_bytes(StorageWidth w) {
         case SW_U8: case SW_I8: return 1u;
         case SW_U16: case SW_I16: return 2u;
         case SW_U32: case SW_I32: case SW_F32: return 4u;
-        case SW_I64: case SW_F64: return 8u;
+        case SW_U64: case SW_I64: case SW_F64: return 8u;
         default: return 0u;
     }
 }
@@ -639,6 +684,7 @@ const char *storage_width_c_type(StorageWidth w) {
         case SW_U8: return "uint8_t";
         case SW_U16: return "uint16_t";
         case SW_U32: return "uint32_t";
+        case SW_U64: return "uint64_t";
         case SW_I8: return "int8_t";
         case SW_I16: return "int16_t";
         case SW_I32: return "int32_t";
@@ -649,19 +695,87 @@ const char *storage_width_c_type(StorageWidth w) {
     }
 }
 
-void storage_width_bounds(StorageWidth w, int64_t *out_lo, int64_t *out_hi) {
+void storage_width_bounds128(StorageWidth w, rain_i128 *out_lo, rain_i128 *out_hi) {
     assert(out_lo != NULL);
     assert(out_hi != NULL);
     switch (w) {
-        case SW_U8:  *out_lo = 0;           *out_hi = 255; break;
-        case SW_U16: *out_lo = 0;           *out_hi = 65535; break;
-        case SW_U32: *out_lo = 0;           *out_hi = 4294967295LL; break;
-        case SW_I8:  *out_lo = -128;        *out_hi = 127; break;
-        case SW_I16: *out_lo = -32768;      *out_hi = 32767; break;
+        case SW_U8:  *out_lo = 0; *out_hi = 255; break;
+        case SW_U16: *out_lo = 0; *out_hi = 65535; break;
+        case SW_U32: *out_lo = 0; *out_hi = 4294967295LL; break;
+        case SW_U64: *out_lo = 0; *out_hi = (rain_i128)UINT64_MAX; break;
+        case SW_I8:  *out_lo = -128; *out_hi = 127; break;
+        case SW_I16: *out_lo = -32768; *out_hi = 32767; break;
         case SW_I32: *out_lo = -2147483648LL; *out_hi = 2147483647LL; break;
-        case SW_I64: *out_lo = INT64_MIN;   *out_hi = INT64_MAX; break;
-        default:     *out_lo = INT64_MIN;   *out_hi = INT64_MAX; break;
+        case SW_I64: *out_lo = (rain_i128)INT64_MIN; *out_hi = (rain_i128)INT64_MAX; break;
+        default:     *out_lo = (rain_i128)INT64_MIN; *out_hi = (rain_i128)INT64_MAX; break;
     }
+}
+
+bool type_int_bounds128(const TypeRef *ty, rain_i128 *out_lo, rain_i128 *out_hi) {
+    if (!is_int_scalar_type(ty)) { return false; }
+    storage_width_bounds128(wire_field_storage_width(ty), out_lo, out_hi);
+    return true;
+}
+
+void storage_width_bounds(StorageWidth w, int64_t *out_lo, int64_t *out_hi) {
+    assert(out_lo != NULL);
+    assert(out_hi != NULL);
+    rain_i128 lo = 0;
+    rain_i128 hi = 0;
+    storage_width_bounds128(w, &lo, &hi);
+    *out_lo = (lo < (rain_i128)INT64_MIN) ? INT64_MIN : (int64_t)lo;
+    *out_hi = (hi > (rain_i128)INT64_MAX) ? INT64_MAX : (int64_t)hi;
+}
+
+void i128_to_str(rain_i128 v, char *buf, size_t cap) {
+    assert(buf != NULL);
+    assert(cap >= 2u);
+    if (v == 0) {
+        buf[0] = '0';
+        buf[1] = '\0';
+        return;
+    }
+    bool neg = (v < 0);
+    unsigned __int128 mag = neg ? ((unsigned __int128)(-(v + 1)) + 1u) : (unsigned __int128)v;
+    char rev[64];
+    size_t n = 0u;
+    while (mag > 0u && n < sizeof(rev)) {
+        rev[n++] = (char)('0' + (unsigned)(mag % 10u));
+        mag /= 10u;
+    }
+    size_t out = 0u;
+    if (neg && out + 1u < cap) { buf[out++] = '-'; }
+    while (n > 0u && out + 1u < cap) {
+        buf[out++] = rev[--n];
+    }
+    buf[out] = '\0';
+}
+
+bool wire_type_byte_size(const Program *prog, const TypeRef *ty, uint32_t depth,
+                         uint32_t *out_size) {
+    assert(prog != NULL);
+    assert(out_size != NULL);
+    *out_size = 0u;
+    if (ty == NULL || depth >= RAIN_WIRE_DEPTH_MAX) { return false; }
+    if (is_array_type(ty)) {
+        uint32_t alen = 0u;
+        if (!array_type_has_len(ty, &alen) || alen == 0u || alen > RAIN_ARRAY_LEN_MAX) {
+            return false;
+        }
+        uint32_t elem_sz = 0u;
+        if (!wire_type_byte_size(prog, ty->arg0, depth + 1u, &elem_sz)) { return false; }
+        uint64_t prod = (uint64_t)elem_sz * (uint64_t)alen;
+        if (prod == 0u || prod > (uint64_t)RAIN_WIRE_SIZE_MAX) { return false; }
+        *out_size = (uint32_t)prod;
+        return true;
+    }
+    StorageWidth sw = wire_field_storage_width(ty);
+    if (sw != SW_NONE) {
+        *out_size = storage_width_bytes(sw);
+        return *out_size > 0u;
+    }
+    const StructDef *sub = find_struct_def(prog, ty->name);
+    return wire_struct_layout_ok(prog, sub, depth + 1u, out_size);
 }
 
 bool wire_struct_layout_ok(const Program *prog, const StructDef *sd, uint32_t depth,
@@ -675,19 +789,11 @@ bool wire_struct_layout_ok(const Program *prog, const StructDef *sd, uint32_t de
     }
     uint64_t total = 0u;
     for (uint32_t i = 0u; i < sd->field_count; i++) {
-        const TypeRef *ft = sd->fields[i].type_ref;
-        if (ft == NULL) { return false; }
-        StorageWidth sw = storage_width_by_name(ft->name);
-        if (sw != SW_NONE && ft->arg0 == NULL) {
-            total += (uint64_t)storage_width_bytes(sw);
-        } else {
-            const StructDef *sub = find_struct_def(prog, ft->name);
-            uint32_t sub_sz = 0u;
-            if (!wire_struct_layout_ok(prog, sub, depth + 1u, &sub_sz)) {
-                return false;
-            }
-            total += (uint64_t)sub_sz;
+        uint32_t fsz = 0u;
+        if (!wire_type_byte_size(prog, sd->fields[i].type_ref, depth, &fsz)) {
+            return false;
         }
+        total += (uint64_t)fsz;
         if (total > (uint64_t)RAIN_WIRE_SIZE_MAX) {
             return false;
         }
@@ -717,14 +823,9 @@ bool wire_field_offset(const Program *prog, const StructDef *sd, const char *fna
             if (out_fd != NULL) { *out_fd = &sd->fields[i]; }
             return true;
         }
-        const TypeRef *ft = sd->fields[i].type_ref;
-        StorageWidth sw = storage_width_by_name(ft->name);
-        if (sw != SW_NONE) {
-            off += storage_width_bytes(sw);
-        } else {
-            const StructDef *sub = find_struct_def(prog, ft->name);
-            off += wire_struct_byte_size(prog, sub, 0u);
-        }
+        uint32_t fsz = 0u;
+        (void)wire_type_byte_size(prog, sd->fields[i].type_ref, 0u, &fsz);
+        off += fsz;
     }
     return false;
 }

@@ -498,6 +498,10 @@ static bool mono_encode_type(const TypeRef *ty, char buf[RAIN_IDENT_LEN_MAX], ui
         }
         return append_key(buf, "$o") && mono_encode_type(sig->ret_type, buf, depth + 1u);
     }
+    if (is_array_type(ty)) {
+        snprintf(tag, sizeof(tag), "$A%s$", ty->arg1->name);
+        return append_key(buf, tag) && mono_encode_type(ty->arg0, buf, depth + 1u);
+    }
     if (!append_key(buf, ty->name)) { return false; }
     uint32_t ac = type_arg_count(ty);
     if (ac > 0u) {
@@ -518,10 +522,7 @@ static bool mono_mangle_name(MonoCtx *ctx, const char *base, TypeRef *const *arg
     int n = snprintf(out, RAIN_IDENT_LEN_MAX, "%s$%u", base, count);
     bool fits = n >= 0 && (size_t)n < RAIN_IDENT_LEN_MAX;
     for (uint32_t i = 0u; fits && i < count; i++) {
-        if (args[i] == NULL || is_storage_width_type(args[i])) {
-            diag_add(ctx->dl, "R303", line, 1u,
-                     "compact storage width cannot be used as a generic type argument",
-                     "use Int for generic type arguments");
+        if (args[i] == NULL) {
             return false;
         }
         if (has_nonstatic_region_arg(ctx->prog, args[i], 0u)) {
@@ -849,15 +850,15 @@ static void rewrite_block(MonoCtx *ctx, Stmt **stmts, uint32_t count, MonoEnv *m
 static TypeRef *extract_call_type_arg_at(MonoCtx *ctx, const Expr *e, uint32_t idx) {
     assert(ctx != NULL);
     assert(e != NULL);
-    if (e->u.call.arg_count <= idx || e->u.call.args[idx].expr == NULL ||
-        e->u.call.args[idx].expr->kind != EX_TYPE_ARG) {
+    if (e->u.call.arg_count <= idx || e->u.call.args[idx].expr == NULL) {
         return NULL;
     }
-    const Expr *a = e->u.call.args[idx].expr;
-    if (a->type_arg_ref != NULL) {
-        return clone_type_subst(ctx, a->type_arg_ref, NULL, e->line, 0u);
+    Expr *a = e->u.call.args[idx].expr;
+    TypeRef *coerced = coerce_type_arg_expr(ctx->arena, ctx->prog, a, 0u);
+    if (coerced != NULL) {
+        return clone_type_subst(ctx, coerced, NULL, e->line, 0u);
     }
-    return type_make(ctx->arena, a->u.type_arg_name, NULL, NULL);
+    return NULL;
 }
 
 static TypeRef *extract_call_type_arg(MonoCtx *ctx, const Expr *e) {
@@ -925,11 +926,22 @@ static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) 
         if (rt != NULL) { return rt; }
     }
     if (strcmp(c, "bytes_slice") == 0 || strcmp(c, "buf_slice") == 0 ||
-        strcmp(c, "map_get_view") == 0) {
+        strcmp(c, "array_slice") == 0 || strcmp(c, "map_get_view") == 0) {
         TypeRef *sl = type_make(ctx->arena, "Slice",
                                 type_make(ctx->arena, "static", NULL, NULL), NULL);
         return type_make(ctx->arena, "Result", sl, t_int);
     }
+    if (storage_width_by_name(c) != SW_NONE && e->u.call.arg_count == 1u) {
+        return type_make(ctx->arena, c, NULL, NULL);
+    }
+    if (strcmp(c, "cast_checked") == 0 && e->u.call.arg_count == 2u) {
+        TypeRef *tt = extract_call_type_arg(ctx, e);
+        return tt != NULL ? type_make(ctx->arena, "Result", tt, t_int) : NULL;
+    }
+    if (strcmp(c, "truncate") == 0 && e->u.call.arg_count == 2u) {
+        return extract_call_type_arg(ctx, e);
+    }
+    if (strcmp(c, "array_len") == 0) { return t_int; }
     if ((strcmp(c, "list_new") == 0 || strcmp(c, "arena_new") == 0 ||
          strcmp(c, "pool_new") == 0) && e->u.call.arg_count == 2u) {
         TypeRef *et = extract_call_type_arg(ctx, e);
@@ -1382,9 +1394,8 @@ static void rewrite_closer(MonoCtx *ctx, char mod[RAIN_IDENT_LEN_MAX],
 }
 
 static TypeRef *mono_field_value_type(MonoCtx *ctx, TypeRef *ft) {
-    if (!is_storage_width_type(ft)) { return ft; }
-    bool is_flt = is_float_storage_width(storage_width_by_name(ft->name));
-    return type_make(ctx->arena, is_flt ? "Float64" : "Int", NULL, NULL);
+    (void)ctx;
+    return ft;
 }
 
 static TypeRef *mono_fn_def_type(MonoCtx *ctx, const FnDef *fn);
@@ -1415,10 +1426,9 @@ static TypeRef *rewrite_field_or_idx(MonoCtx *ctx, Expr *e, MonoEnv *menv, uint3
         for (uint32_t i = 0u; i < sd->field_count; i++) {
             if (strcmp(sd->fields[i].name, e->u.field.field_name) == 0) {
                 TypeRef *ft = sd->fields[i].type_ref;
-                if (is_storage_width_type(ft)) {
-                    return mono_field_value_type(ctx, ft);
+                if (is_wv && wire_field_storage_width(ft) == SW_NONE) {
+                    return type_make(ctx->arena, "WireView", ft, bt->arg1);
                 }
-                if (is_wv) { return type_make(ctx->arena, "WireView", ft, bt->arg1); }
                 return ft;
             }
         }
@@ -1427,7 +1437,8 @@ static TypeRef *rewrite_field_or_idx(MonoCtx *ctx, Expr *e, MonoEnv *menv, uint3
     if (e->kind == EX_INDEX) {
         TypeRef *bt = rewrite_expr(ctx, e->u.index_expr.base, menv, NULL, d + 1u);
         (void)rewrite_expr(ctx, e->u.index_expr.index, menv, NULL, d + 1u);
-        if (bt != NULL && (strcmp(bt->name, "List") == 0 || strcmp(bt->name, "Arena") == 0 ||
+        if (bt != NULL && (is_array_type(bt) || strcmp(bt->name, "List") == 0 ||
+                           strcmp(bt->name, "Arena") == 0 ||
                            strcmp(bt->name, "FrozenArena") == 0)) {
             return bt->arg0;
         }
@@ -1542,12 +1553,58 @@ static TypeRef *rewrite_closure_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
     return ty;
 }
 
+static TypeRef *rewrite_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv, TypeRef *exp_ty, uint32_t d);
+
+static TypeRef *rewrite_array_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
+                                   TypeRef *exp_ty, uint32_t d) {
+    TypeRef *ehint = (exp_ty != NULL && is_array_type(exp_ty)) ? exp_ty->arg0 : NULL;
+    if (e->kind == EX_ARRAY_LIT) {
+        TypeRef *et = ehint;
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            TypeRef *it = rewrite_expr(ctx, e->u.array_lit.elems[i], menv, ehint, d + 1u);
+            if (et == NULL && it != NULL) { et = it; ehint = it; }
+        }
+        if (et == NULL) { et = type_make(ctx->arena, "Int", NULL, NULL); }
+        return type_make_array(ctx->arena, et, e->u.array_lit.count, true, "");
+    }
+    TypeRef *et = rewrite_expr(ctx, e->u.array_repeat.value, menv, ehint, d + 1u);
+    (void)rewrite_expr(ctx, e->u.array_repeat.count_expr, menv, NULL, d + 1u);
+    rain_i128 nval = 0;
+    uint32_t alen = (eval_const_i128(ctx->prog, e->u.array_repeat.count_expr, &nval) &&
+                     nval >= 1 && nval <= RAIN_ARRAY_LEN_MAX) ? (uint32_t)nval : 1u;
+    if (et == NULL) { et = type_make(ctx->arena, "Int", NULL, NULL); }
+    return type_make_array(ctx->arena, et, alen, true, "");
+}
+
+static TypeRef *rewrite_binary_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv,
+                                    TypeRef *exp_ty, uint32_t d) {
+    TokKind op = e->u.binary.op;
+    bool is_cmp = (op == TK_EQEQ || op == TK_BANGEQ || op == TK_LT || op == TK_GT ||
+                   op == TK_LE || op == TK_GE || op == TK_AND || op == TK_OR);
+    TypeRef *sub_exp = is_cmp ? NULL : exp_ty;
+    TypeRef *lt = rewrite_expr(ctx, e->u.binary.lhs, menv, sub_exp, d + 1u);
+    TypeRef *rt = rewrite_expr(ctx, e->u.binary.rhs, menv, sub_exp != NULL ? sub_exp : lt, d + 1u);
+    if (is_cmp) { return type_make(ctx->arena, "Bool", NULL, NULL); }
+    if (lt != NULL && is_numeric_scalar_type(lt)) { return lt; }
+    if (rt != NULL && is_numeric_scalar_type(rt)) { return rt; }
+    return type_make(ctx->arena, "Int", NULL, NULL);
+}
+
 static TypeRef *rewrite_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv, TypeRef *exp_ty, uint32_t d) {
     assert(ctx != NULL);
     assert(menv != NULL);
     if (e == NULL || d >= RAIN_AST_DEPTH_MAX) { return NULL; }
-    if (e->kind == EX_INT) { return type_make(ctx->arena, "Int", NULL, NULL); }
-    if (e->kind == EX_FLOAT) { return type_make(ctx->arena, "Float64", NULL, NULL); }
+    if (e->kind == EX_INT) {
+        if (exp_ty != NULL && is_int_scalar_type(exp_ty)) { return exp_ty; }
+        return type_make(ctx->arena, "Int", NULL, NULL);
+    }
+    if (e->kind == EX_FLOAT) {
+        if (exp_ty != NULL && is_float_scalar_type(exp_ty)) { return exp_ty; }
+        return type_make(ctx->arena, "Float64", NULL, NULL);
+    }
+    if (e->kind == EX_ARRAY_LIT || e->kind == EX_ARRAY_REPEAT) {
+        return rewrite_array_expr(ctx, e, menv, exp_ty, d);
+    }
     if (e->kind == EX_BOOL) { return type_make(ctx->arena, "Bool", NULL, NULL); }
     if (e->kind == EX_UNIT) { return type_make(ctx->arena, "Unit", NULL, NULL); }
     if (e->kind == EX_STR) { return type_make(ctx->arena, "Bytes", NULL, NULL); }
@@ -1572,20 +1629,10 @@ static TypeRef *rewrite_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv, TypeRef *exp_
         return rewrite_field_or_idx(ctx, e, menv, d);
     }
     if (e->kind == EX_UNARY) {
-        return rewrite_expr(ctx, e->u.unary.operand, menv, NULL, d + 1u);
+        return rewrite_expr(ctx, e->u.unary.operand, menv, exp_ty, d + 1u);
     }
     if (e->kind == EX_BINARY) {
-        TypeRef *lt = rewrite_expr(ctx, e->u.binary.lhs, menv, NULL, d + 1u);
-        (void)rewrite_expr(ctx, e->u.binary.rhs, menv, NULL, d + 1u);
-        TokKind op = e->u.binary.op;
-        if (op == TK_EQEQ || op == TK_BANGEQ || op == TK_LT || op == TK_GT ||
-            op == TK_LE || op == TK_GE || op == TK_AND || op == TK_OR) {
-            return type_make(ctx->arena, "Bool", NULL, NULL);
-        }
-        if (lt != NULL && strcmp(lt->name, "Float64") == 0) {
-            return type_make(ctx->arena, "Float64", NULL, NULL);
-        }
-        return type_make(ctx->arena, "Int", NULL, NULL);
+        return rewrite_binary_expr(ctx, e, menv, exp_ty, d);
     }
     if (e->kind == EX_TRY) {
         TypeRef *it = rewrite_expr(ctx, e->u.wrap.inner, menv, NULL, d + 1u);
@@ -1710,7 +1757,8 @@ static void rewrite_stmt_for(MonoCtx *ctx, Stmt *st, MonoEnv *menv,
                       type_make(ctx->arena, "Int", NULL, NULL));
         }
         TypeRef *elt = type_make(ctx->arena, "Int", NULL, NULL);
-        if (it != NULL && strcmp(it->name, "List") == 0 && it->arg0 != NULL) {
+        if (it != NULL && (is_array_type(it) || strcmp(it->name, "List") == 0) &&
+            it->arg0 != NULL) {
             elt = it->arg0;
         }
         menv_push(menv, st->u.for_each_st.item_name, elt);

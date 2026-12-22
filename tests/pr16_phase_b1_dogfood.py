@@ -383,7 +383,7 @@ fn pipeline() -> Result(Int, MyErr) {
         try buf_push_byte(inout b, 0x41) else MyErr.Oom
         try buf_push_byte(inout b, 0X42) else MyErr.Oom
         let ch = try buf_byte_at(read b, 0) else MyErr.Oom
-        let fr = MiniFrame { magic: 0xEDB88320, tag: ch }
+        let fr = MiniFrame { magic: 0xEDB88320, tag: truncate(u8, ch) }
         let res_u = unit_ok(true)
         try res_u else MyErr.Bad
         let sl = try buf_slice(read b, 0, buf_len(read b)) else MyErr.Oom
@@ -391,7 +391,7 @@ fn pipeline() -> Result(Int, MyErr) {
             return err(MyErr.Bad)
         }
         let add = |x: Int, y: Int| => x +% y
-        return ok(add(fr.magic, fr.tag))
+        return ok(add(i64(fr.magic), i64(fr.tag)))
     } close buf_free(take b)
 }
 
@@ -432,7 +432,8 @@ test "hex literals, try-else, statement try, arrow closures, Wuffs map_err, and 
     rt = run_rain(["test", "--sanitize", str(p)])
     assert rt.returncode == 0, f"phase_b1_ergo failed:\n{rt.stdout}\n{rt.stderr}"
 
-    expect_diag(rainc, tmp, "bad_hex_overflow", "module T\nfn f() -> Int { return 0x8000000000000000 }\n", "R001")
+    expect_diag(rainc, tmp, "bad_hex_overflow_u64", "module T\nfn f() -> u64 { return 0x10000000000000000 }\n", "R001")
+    expect_diag(rainc, tmp, "bad_hex_overflow_i64", "module T\nfn f() -> Int { return 0x8000000000000000 }\n", "R303")
     expect_diag(rainc, tmp, "bad_hex_empty", "module T\nfn f() -> Int { return 0x }\n", "R001")
     expect_diag(rainc, tmp, "bad_hex_tail", "module T\nfn f() -> Int { return 0x1z }\n", "R001")
     expect_diag(

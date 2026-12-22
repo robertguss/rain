@@ -4,6 +4,12 @@
 
 static void emit_rain_type(FILE *o, const TypeRef *ty) {
     assert(ty != NULL);
+    if (is_array_type(ty)) {
+        fprintf(o, "[");
+        emit_rain_type(o, ty->arg0);
+        fprintf(o, "; %u]", array_type_len(ty));
+        return;
+    }
     if (ty->fn_sig != NULL) {
         const FnTypeSig *sig = ty->fn_sig;
         fprintf(o, "fn(");
@@ -134,6 +140,99 @@ static void emit_iface_str_lit(FILE *o, const char *bytes, uint32_t length) {
     fputc('"', o);
 }
 
+static void emit_iface_const_val(FILE *o, const Program *prog, const Expr *el,
+                                 const TypeRef *ty) {
+    if (is_int_scalar_type(ty)) {
+        rain_i128 iv = 0;
+        (void)eval_const_int_typed(prog, el, ty, &iv);
+        char ib[64];
+        i128_to_str(iv, ib, sizeof(ib));
+        fprintf(o, "%s", ib);
+    } else if (is_float_scalar_type(ty)) {
+        double fv = 0.0;
+        (void)eval_const_float(prog, el, &fv);
+        char fb[64];
+        if (strcmp(ty->name, "f32") == 0) {
+            snprintf(fb, sizeof(fb), "%.9g", (double)(float)fv);
+        } else {
+            snprintf(fb, sizeof(fb), "%.17g", fv);
+        }
+        bool has_dot = strchr(fb, '.') != NULL || strchr(fb, 'e') != NULL ||
+                       strchr(fb, 'E') != NULL;
+        fprintf(o, "%s%s", fb, has_dot ? "" : ".0");
+    } else if (strcmp(ty->name, "Bool") == 0) {
+        bool bv = (el->kind == EX_BOOL) ? el->u.bool_value : false;
+        if (el->kind == EX_TYPE_ARG || el->kind == EX_VAR) {
+            const char *nm = (el->kind == EX_TYPE_ARG) ? el->u.type_arg_name : el->u.var_name;
+            const ConstDef *sub = find_const_def(prog, nm);
+            if (sub != NULL) { bv = sub->bool_val; }
+        }
+        fprintf(o, "%s", bv ? "true" : "false");
+    } else if (is_array_type(ty)) {
+        if (el->kind == EX_TYPE_ARG || el->kind == EX_VAR) {
+            const char *nm = (el->kind == EX_TYPE_ARG) ? el->u.type_arg_name : el->u.var_name;
+            const ConstDef *sub = find_const_def(prog, nm);
+            if (sub != NULL && sub->init != NULL) {
+                emit_iface_const_val(o, prog, sub->init, ty);
+                return;
+            }
+        }
+        uint32_t alen = array_type_len(ty);
+        fputc('[', o);
+        if (el->kind == EX_ARRAY_REPEAT) {
+            emit_iface_const_val(o, prog, el->u.array_repeat.value, ty->arg0);
+            fprintf(o, "; %u", alen);
+        } else {
+            for (uint32_t k = 0u; k < alen && k < el->u.array_lit.count; k++) {
+                if (k > 0u) { fputs(", ", o); }
+                emit_iface_const_val(o, prog, el->u.array_lit.elems[k], ty->arg0);
+            }
+        }
+        fputc(']', o);
+    }
+}
+
+static void emit_iface_one_const(FILE *o, const Program *prog, const ConstDef *cd, bool lines) {
+    if (lines) { fprintf(o, "@%u\n", cd->line); }
+    if (is_int_scalar_type(cd->type_ref)) {
+        char ib[64];
+        i128_to_str(cd->int_val, ib, sizeof(ib));
+        fprintf(o, "pub const %s: %s = %s\n", cd->name, cd->type_ref->name, ib);
+    } else if (is_float_scalar_type(cd->type_ref)) {
+        char fb[64];
+        if (strcmp(cd->type_ref->name, "f32") == 0) {
+            snprintf(fb, sizeof(fb), "%.9g", (double)(float)cd->float_val);
+        } else {
+            snprintf(fb, sizeof(fb), "%.17g", cd->float_val);
+        }
+        bool has_dot = strchr(fb, '.') != NULL || strchr(fb, 'e') != NULL ||
+                       strchr(fb, 'E') != NULL;
+        fprintf(o, "pub const %s: %s = %s%s\n",
+                cd->name, cd->type_ref->name, fb, has_dot ? "" : ".0");
+    } else if (strcmp(cd->type_ref->name, "Bool") == 0) {
+        fprintf(o, "pub const %s: Bool = %s\n", cd->name, cd->bool_val ? "true" : "false");
+    } else if (strcmp(cd->type_ref->name, "Bytes") == 0 &&
+               cd->init != NULL && cd->init->kind == EX_STR) {
+        fprintf(o, "pub const %s: Bytes = ", cd->name);
+        emit_iface_str_lit(o, cd->init->u.str_lit.bytes, cd->init->u.str_lit.length);
+        fputc('\n', o);
+    } else if (strcmp(cd->type_ref->name, "Slice") == 0 &&
+               cd->init != NULL && cd->init->kind == EX_CALL &&
+               cd->init->u.call.arg_count == 1u &&
+               cd->init->u.call.args[0].expr->kind == EX_STR) {
+        const Expr *se = cd->init->u.call.args[0].expr;
+        fprintf(o, "pub const %s: Slice(static) = str_slice(", cd->name);
+        emit_iface_str_lit(o, se->u.str_lit.bytes, se->u.str_lit.length);
+        fputs(")\n", o);
+    } else if (is_array_type(cd->type_ref) && cd->init != NULL) {
+        fprintf(o, "pub const %s: ", cd->name);
+        emit_rain_type(o, cd->type_ref);
+        fputs(" = ", o);
+        emit_iface_const_val(o, prog, cd->init, cd->type_ref);
+        fputc('\n', o);
+    }
+}
+
 static void emit_iface_enums_consts(FILE *o, const Program *prog, bool lines) {
     for (uint32_t i = 0u; i < prog->enum_count; i++) {
         const EnumDef *ed = &prog->enums[i];
@@ -169,35 +268,7 @@ static void emit_iface_enums_consts(FILE *o, const Program *prog, bool lines) {
     for (uint32_t i = 0u; i < prog->const_count; i++) {
         const ConstDef *cd = &prog->consts[i];
         if (!cd->is_pub || strcmp(cd->origin_module, prog->module_name) != 0) { continue; }
-        if (lines) { fprintf(o, "@%u\n", cd->line); }
-        if (strcmp(cd->type_ref->name, "Int") == 0) {
-            if (cd->int_val == INT64_MIN) {
-                fprintf(o, "pub const %s: Int = (-9223372036854775807 - 1)\n", cd->name);
-            } else {
-                fprintf(o, "pub const %s: Int = %lld\n", cd->name, (long long)cd->int_val);
-            }
-        } else if (strcmp(cd->type_ref->name, "Float64") == 0) {
-            char fb[64];
-            snprintf(fb, sizeof(fb), "%.17g", cd->float_val);
-            bool has_dot = strchr(fb, '.') != NULL || strchr(fb, 'e') != NULL ||
-                           strchr(fb, 'E') != NULL;
-            fprintf(o, "pub const %s: Float64 = %s%s\n", cd->name, fb, has_dot ? "" : ".0");
-        } else if (strcmp(cd->type_ref->name, "Bool") == 0) {
-            fprintf(o, "pub const %s: Bool = %s\n", cd->name, cd->bool_val ? "true" : "false");
-        } else if (strcmp(cd->type_ref->name, "Bytes") == 0 &&
-                   cd->init != NULL && cd->init->kind == EX_STR) {
-            fprintf(o, "pub const %s: Bytes = ", cd->name);
-            emit_iface_str_lit(o, cd->init->u.str_lit.bytes, cd->init->u.str_lit.length);
-            fputc('\n', o);
-        } else if (strcmp(cd->type_ref->name, "Slice") == 0 &&
-                   cd->init != NULL && cd->init->kind == EX_CALL &&
-                   cd->init->u.call.arg_count == 1u &&
-                   cd->init->u.call.args[0].expr->kind == EX_STR) {
-            const Expr *se = cd->init->u.call.args[0].expr;
-            fprintf(o, "pub const %s: Slice(static) = str_slice(", cd->name);
-            emit_iface_str_lit(o, se->u.str_lit.bytes, se->u.str_lit.length);
-            fputs(")\n", o);
-        }
+        emit_iface_one_const(o, prog, cd, lines);
     }
 }
 

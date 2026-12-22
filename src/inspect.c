@@ -75,6 +75,14 @@ static void print_type_ref_chars(const TypeRef *ty, uint32_t depth) {
         if ((sig->effects & EFF_PANIC) != 0u) { fputs(" with Panic", stdout); }
         return;
     }
+    if (is_array_type(ty)) {
+        putchar('[');
+        print_type_ref_chars(ty->arg0, depth + 1u);
+        fputs("; ", stdout);
+        json_print_chars(ty->arg1->name, strlen(ty->arg1->name));
+        putchar(']');
+        return;
+    }
     json_print_chars(ty->name, strlen(ty->name));
     uint32_t ac = type_arg_count(ty);
     if (ac > 0u) {
@@ -118,7 +126,20 @@ static void print_fn_sig_chars(const FnDef *fn) {
 static void print_const_expr_chars(const Expr *e, uint32_t d) {
     if (e == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
     if (e->kind == EX_INT) {
-        printf("%lld", (long long)e->u.int_value);
+        printf("%llu", (unsigned long long)e->u.int_value);
+    } else if (e->kind == EX_ARRAY_LIT) {
+        putchar('[');
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            if (i > 0u) { fputs(", ", stdout); }
+            print_const_expr_chars(e->u.array_lit.elems[i], d + 1u);
+        }
+        putchar(']');
+    } else if (e->kind == EX_ARRAY_REPEAT) {
+        putchar('[');
+        print_const_expr_chars(e->u.array_repeat.value, d + 1u);
+        fputs("; ", stdout);
+        print_const_expr_chars(e->u.array_repeat.count_expr, d + 1u);
+        putchar(']');
     } else if (e->kind == EX_FLOAT) {
         printf("%.17g", e->u.float_value);
     } else if (e->kind == EX_BOOL) {
@@ -147,11 +168,14 @@ static void print_const_value_json(const ConstDef *cd) {
     if (cd->has_const_val && cd->type_ref != NULL) {
         if (strcmp(cd->type_ref->name, "Bool") == 0) {
             fputs(cd->bool_val ? "true" : "false", stdout);
-        } else if (strcmp(cd->type_ref->name, "Float64") == 0 ||
-                   strcmp(cd->type_ref->name, "f64") == 0) {
+        } else if (is_float_scalar_type(cd->type_ref)) {
             printf("%.17g", cd->float_val);
+        } else if (is_array_type(cd->type_ref) && cd->init != NULL) {
+            print_const_expr_chars(cd->init, 0u);
         } else {
-            printf("%lld", (long long)cd->int_val);
+            char ibuf[64];
+            i128_to_str(cd->int_val, ibuf, sizeof(ibuf));
+            fputs(ibuf, stdout);
         }
     } else if (cd->init != NULL) {
         print_const_expr_chars(cd->init, 0u);

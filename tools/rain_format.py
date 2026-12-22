@@ -16,7 +16,7 @@ BIN_OPS = {
     "=", "<", ">", "+", "*", "/", "%", "&", "|", "^", "and", "or",
 }
 UNARY_PREV = {
-    "", "(", "[", ",", ":", "=", "==", "!=", "<=", ">=", "=>", "+%", "-%", "*%",
+    "", "(", "[", ",", ":", ";", "=", "==", "!=", "<=", ">=", "=>", "+%", "-%", "*%",
     "+=", "-=", "+%=", "-%=", "<<", ">>", "..",
     "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "~",
     "return", "yield", "try", "else", "and", "or", "not", "{",
@@ -134,7 +134,7 @@ def tokenize_rain(src: str, forbid_comments: bool = False) -> List[Tuple[str, st
             tokens.append(("OP", two))
             i += 2
             continue
-        if c in "{}()[],:.=<>+-*/%&|^~":
+        if c in "{}()[],:;.=<>+-*/%&|^~":
             tokens.append(("PUNCT", c))
             i += 1
             continue
@@ -195,7 +195,7 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
             clos_open_just_now = True
         elif prev_val == "-" and val in ("-", "-=", "-%", "-%="):
             need_space = True
-        elif val in (")", "]", ",", ".", ":"):
+        elif val in (")", "]", ",", ".", ":", ";"):
             need_space = False
         elif prev_val in ("(", "[", ".", "~"):
             need_space = False
@@ -203,13 +203,32 @@ def render_inline(toks: List[Tuple[str, str]]) -> str:
             need_space = (
                 prev_val in (
                     "when", "if", "while", "return", "yield", "try", "else",
-                    "and", "or", "not", ":", ",",
+                    "and", "or", "not", ":", ",", ";",
                 )
                 or prev_val in BIN_OPS
                 or prev_val == "-"
             )
         elif val == "[":
-            need_space = prev_val == "spawn"
+            is_mode_reg_close = (
+                prev_val == "]"
+                and idx >= 4
+                and toks[idx - 4][1] in ("read", "inout")
+                and toks[idx - 3][1] == "["
+            )
+            if is_mode_reg_close:
+                need_space = True
+            elif prev_kind in ("LOWER", "UPPER", "STR") or prev_val in (")", "]", "(", "["):
+                need_space = False
+            elif (
+                prev_val in ("read", "inout")
+                and idx + 3 < len(toks)
+                and toks[idx + 1][0] == "LOWER"
+                and toks[idx + 2][1] == "]"
+                and toks[idx + 3][1] not in (",", ")")
+            ):
+                need_space = False
+            else:
+                need_space = True
         elif val == "{":
             need_space = True
         elif prev_val == "{":

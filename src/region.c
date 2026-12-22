@@ -202,9 +202,52 @@ void type_set_arg(TypeRef *ty, uint32_t idx, TypeRef *val) {
     }
 }
 
+bool is_array_type(const TypeRef *ty) {
+    return ty != NULL && ty->fn_sig == NULL && strcmp(ty->name, "__Array") == 0 &&
+           ty->arg0 != NULL && ty->arg1 != NULL;
+}
+
+bool array_type_has_len(const TypeRef *ty, uint32_t *out_len) {
+    if (!is_array_type(ty)) { return false; }
+    const char *s = ty->arg1->name;
+    if (s[0] < '0' || s[0] > '9') { return false; }
+    uint64_t v = 0u;
+    for (size_t i = 0u; s[i] != '\0'; i++) {
+        if (s[i] < '0' || s[i] > '9') { return false; }
+        v = v * 10u + (uint64_t)(s[i] - '0');
+        if (v > (uint64_t)UINT32_MAX) { v = (uint64_t)UINT32_MAX; break; }
+    }
+    if (out_len != NULL) { *out_len = (uint32_t)v; }
+    return true;
+}
+
+uint32_t array_type_len(const TypeRef *ty) {
+    uint32_t n = 0u;
+    return array_type_has_len(ty, &n) ? n : 0u;
+}
+
+TypeRef *type_make_array(RainArena *arena, TypeRef *elem, uint32_t len, bool has_len,
+                         const char *len_const) {
+    assert(arena != NULL);
+    char lbuf[RAIN_IDENT_LEN_MAX];
+    if (has_len) {
+        snprintf(lbuf, sizeof(lbuf), "%u", len);
+    } else if (len_const != NULL && len_const[0] != '\0') {
+        strncpy(lbuf, len_const, sizeof(lbuf) - 1u);
+        lbuf[sizeof(lbuf) - 1u] = '\0';
+    } else {
+        strcpy(lbuf, "0");
+    }
+    TypeRef *lty = (TypeRef *)arena_alloc(arena, sizeof(TypeRef));
+    strncpy(lty->name, lbuf, RAIN_IDENT_LEN_MAX - 1u);
+    return type_make(arena, "__Array", elem, lty);
+}
+
 static bool has_region_variable(const TypeRef *ty, uint32_t depth) {
     if (ty == NULL) { return false; }
     if (depth >= RAIN_AST_DEPTH_MAX) { return true; }
+    if (is_array_type(ty)) { return has_region_variable(ty->arg0, depth + 1u); }
+    if (is_storage_width_type(ty)) { return false; }
     char initial = ty->name[0];
     if (initial == '_' || (initial == '@' && !type_is_fn(ty)) ||
         (initial >= 'a' && initial <= 'z')) {
@@ -363,8 +406,13 @@ bool type_assignable(const TypeRef *got, const TypeRef *want) {
 TypeRef *type_make(RainArena *arena, const char *name, TypeRef *arg0, TypeRef *arg1) {
     assert(arena != NULL);
     assert(name != NULL);
+    const char *canon = name;
+    if (arg0 == NULL && arg1 == NULL) {
+        if (strcmp(name, "i64") == 0) { canon = "Int"; }
+        else if (strcmp(name, "f64") == 0) { canon = "Float64"; }
+    }
     TypeRef *ty = (TypeRef *)arena_alloc(arena, sizeof(TypeRef));
-    strncpy(ty->name, name, RAIN_IDENT_LEN_MAX - 1u);
+    strncpy(ty->name, canon, RAIN_IDENT_LEN_MAX - 1u);
     ty->arg0 = arg0;
     ty->arg1 = arg1;
     return ty;
@@ -373,6 +421,7 @@ TypeRef *type_make(RainArena *arena, const char *name, TypeRef *arg0, TypeRef *a
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (is_array_type(ty)) { return type_is_linear(prog, ty->arg0, depth + 1u); }
     if (strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "FrozenArena") == 0 ||
         strcmp(ty->name, "Pool") == 0 || strcmp(ty->name, "TcpListener") == 0 ||
         strcmp(ty->name, "TcpStream") == 0 || strcmp(ty->name, "File") == 0 ||
@@ -410,6 +459,7 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return true; }
     if (ty->fn_sig != NULL) { return true; }
+    if (is_array_type(ty)) { return type_is_free(prog, ty->arg0, depth + 1u); }
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
         strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
@@ -462,6 +512,7 @@ bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
     if (ty->fn_sig != NULL) { return false; }
+    if (is_array_type(ty)) { return type_needs_drop(prog, ty->arg0, depth + 1u); }
     if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "List") == 0 ||
         strcmp(ty->name, "Map") == 0 || strcmp(ty->name, "Set") == 0 ||
         strcmp(ty->name, "ByteBuf") == 0) {
@@ -511,6 +562,10 @@ bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth) {
 bool type_has_owned_container(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX || ty->fn_sig != NULL) { return false; }
+    if (is_array_type(ty)) {
+        return type_needs_drop(prog, ty->arg0, depth + 1u) ||
+               type_has_owned_container(prog, ty->arg0, depth + 1u);
+    }
     if (strcmp(ty->name, "List") == 0 || strcmp(ty->name, "Map") == 0 ||
         strcmp(ty->name, "Set") == 0 || strcmp(ty->name, "ByteBuf") == 0) {
         return true;
@@ -541,6 +596,7 @@ bool type_has_owned_container(const Program *prog, const TypeRef *ty, uint32_t d
 bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (is_array_type(ty)) { return type_has_ptr_view(prog, ty->arg0, depth + 1u); }
     if (strcmp(ty->name, "Slice") == 0) {
         return ty->arg0 == NULL || strcmp(ty->arg0->name, "static") != 0;
     }
@@ -576,6 +632,7 @@ bool type_has_ptr_view(const Program *prog, const TypeRef *ty, uint32_t depth) {
 bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (is_array_type(ty)) { return type_has_arena_handle(prog, ty->arg0, depth + 1u); }
     if (strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0) { return true; }
     if (strcmp(ty->name, "Slice") == 0) { return false; }
     if (strcmp(ty->name, "Result") == 0) {
@@ -639,6 +696,7 @@ bool type_matches_region(const Program *prog, const TypeRef *ty, RegionPredicate
     assert(prog != NULL);
     if (ty == NULL) { return false; }
     if (depth >= RAIN_AST_DEPTH_MAX) { return true; }
+    if (is_array_type(ty)) { return type_matches_region(prog, ty->arg0, pred, ctx, depth + 1u); }
     if (strcmp(ty->name, "Slice") == 0) { return match_region(ty->arg0, pred, ctx); }
     if ((strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
          strcmp(ty->name, "WireView") == 0 || strcmp(ty->name, "Cown") == 0) &&
@@ -662,6 +720,7 @@ bool type_matches_region(const Program *prog, const TypeRef *ty, RegionPredicate
 const char *type_find_local_region(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return NULL; }
+    if (is_array_type(ty)) { return type_find_local_region(prog, ty->arg0, depth + 1u); }
     if (strcmp(ty->name, "Slice") == 0 && ty->arg0 != NULL) {
         return ty->arg0->name[0] == '@' ? ty->arg0->name : NULL;
     }
@@ -696,9 +755,10 @@ bool type_forbidden_in_container(const Program *prog, const TypeRef *ty) {
     if (ty == NULL) { return true; }
     if (type_is_linear(prog, ty, 0u) || type_has_ptr_view(prog, ty, 0u) ||
         type_has_arena_handle(prog, ty, 0u) || type_has_any_region(prog, ty) ||
-        type_has_fn(prog, ty, 0u) || is_storage_width_type(ty)) {
+        type_has_fn(prog, ty, 0u)) {
         return true;
     }
+    if (is_array_type(ty)) { return type_forbidden_in_container(prog, ty->arg0); }
     const StructDef *sd = find_struct_def(prog, ty->name);
     return sd != NULL && sd->region_param_count > 0u;
 }
@@ -706,6 +766,7 @@ bool type_forbidden_in_container(const Program *prog, const TypeRef *ty) {
 const char *type_extract_region(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return NULL; }
+    if (is_array_type(ty)) { return type_extract_region(prog, ty->arg0, depth + 1u); }
     if (strcmp(ty->name, "Slice") == 0 && ty->arg0 != NULL) {
         if (strcmp(ty->arg0->name, "static") == 0) { return NULL; }
         return ty->arg0->name;
@@ -782,6 +843,10 @@ TypeRef *type_subst_region(RainArena *arena, const TypeRef *ty, const RegionMap 
         ns->ret_type = type_subst_region(arena, ty->fn_sig->ret_type, rmap, depth + 1u);
         out->fn_sig = ns;
         return out;
+    }
+    if (is_array_type(ty)) {
+        TypeRef *elem = type_subst_region(arena, ty->arg0, rmap, depth + 1u);
+        return type_make(arena, "__Array", elem, ty->arg1);
     }
     const char *mapped = region_map_lookup(rmap, ty->name);
     if (mapped != NULL && ty->arg0 == NULL && ty->arg1 == NULL) {

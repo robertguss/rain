@@ -29,7 +29,7 @@ fn inspect(flag: Bool, xs: read Bytes) -> Int {{
         x = 11
         break
     }}
-    return Octet {{ n: x }}.n
+    return i64(Octet {{ n: u8(x) }}.n)
 }}
 """, code
         for value, code in [("opaque()", "R505"), ("7", None)]:
@@ -43,7 +43,7 @@ fn inspect(flag: Bool, xs: read Bytes) -> Int {{
         }}
         break
     }}
-    return Octet {{ n: x }}.n
+    return i64(Octet {{ n: u8(x) }}.n)
 }}
 """, code
     yield "nested-exits", prefix + """
@@ -58,7 +58,7 @@ fn inspect(flag: Bool) -> Int {
         x = 9
         break
     }
-    return Octet { n: x }.n
+    return i64(Octet { n: u8(x) }.n)
 }
 """, None
     mutate = "fn unchanged(xs: inout List(Int)) -> Unit { _ = list_len(read xs) }\n"
@@ -72,7 +72,7 @@ fn inspect(r: Result(Int, Int)) -> Int {
             err(_) => { return opaque() }
         }
     }
-    return Octet { n: x }.n
+    return i64(Octet { n: u8(x) }.n)
 }
 """, None
     yield "inner-break-feeds-outer-exit", prefix + """
@@ -85,7 +85,7 @@ fn inspect() -> Int {
         }
         break
     }
-    return Octet { n: x }.n
+    return i64(Octet { n: u8(x) }.n)
 }
 """, "R505"
     for direct in (True, False):

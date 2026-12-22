@@ -102,7 +102,7 @@ static int lex_punct(unsigned char c) {
             }
         }
     }
-    if (strchr("{}()[],:.=<>+-*/%&|^~", (int)c) != NULL) {
+    if (strchr("{}()[],:;.=<>+-*/%&|^~", (int)c) != NULL) {
         g_pos++;
         return (int)c;
     }
@@ -149,14 +149,14 @@ static int lex_char_or_str(unsigned char c) {
 static int lex_hex_lit(void) {
     g_pos += 2u;
     size_t dstart = g_pos;
-    int64_t val = 0;
+    uint64_t val = 0u;
     bool ovf = false;
     while (g_pos < g_len && isxdigit((unsigned char)g_src[g_pos])) {
         unsigned char hc = (unsigned char)g_src[g_pos];
-        int64_t d = isdigit(hc) ? (int64_t)(hc - '0')
-                                : (int64_t)(10 + (tolower(hc) - 'a'));
-        int64_t sc = 0;
-        if (__builtin_mul_overflow(val, 16, &sc) ||
+        uint64_t d = isdigit(hc) ? (uint64_t)(hc - '0')
+                                 : (uint64_t)(10 + (tolower(hc) - 'a'));
+        uint64_t sc = 0u;
+        if (__builtin_mul_overflow(val, 16u, &sc) ||
             __builtin_add_overflow(sc, d, &val)) {
             ovf = true;
         }
@@ -176,12 +176,12 @@ static int lex_num_or_ident(unsigned char c) {
             return lex_hex_lit();
         }
         size_t num_start = g_pos;
-        int64_t val = 0;
+        uint64_t val = 0u;
         bool ovf = false;
         while (g_pos < g_len && isdigit((unsigned char)g_src[g_pos])) {
-            int64_t sc = 0;
-            int64_t d = (int64_t)(g_src[g_pos] - '0');
-            if (__builtin_mul_overflow(val, 10, &sc) ||
+            uint64_t sc = 0u;
+            uint64_t d = (uint64_t)(g_src[g_pos] - '0');
+            if (__builtin_mul_overflow(val, 10u, &sc) ||
                 __builtin_add_overflow(sc, d, &val)) {
                 ovf = true;
             }

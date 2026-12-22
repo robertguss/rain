@@ -161,6 +161,30 @@ static TypeRef *parse_fn_type(Parser *p, bool allow_eff) {
     return ty;
 }
 
+static TypeRef *parse_array_type(Parser *p) {
+    (void)advance_tok(p);
+    TypeRef *elem = parse_type_mode(p, true);
+    (void)expect_tok(p, TK_SEMI, "';'");
+    Token ltok = peek(p, 0u);
+    TypeRef *aty = NULL;
+    if (ltok.kind == TK_INT) {
+        (void)advance_tok(p);
+        uint32_t alen = (ltok.int_value <= (uint64_t)UINT32_MAX)
+                            ? (uint32_t)ltok.int_value : UINT32_MAX;
+        aty = type_make_array(p->arena, elem, alen, true, "");
+    } else if (ltok.kind == TK_UPPER || ltok.kind == TK_LOWER) {
+        (void)advance_tok(p);
+        char cname[RAIN_IDENT_LEN_MAX];
+        copy_ident(cname, ltok);
+        aty = type_make_array(p->arena, elem, 0u, false, cname);
+    } else {
+        (void)expect_tok(p, TK_INT, "array length literal or const name");
+        aty = type_make_array(p->arena, elem, 0u, true, "");
+    }
+    (void)expect_tok(p, TK_RBRACKET, "']'");
+    return aty;
+}
+
 static TypeRef *parse_type_mode(Parser *p, bool allow_fn_eff) {
     assert(p != NULL);
     Token tok = peek(p, 0u);
@@ -172,15 +196,20 @@ static TypeRef *parse_type_mode(Parser *p, bool allow_fn_eff) {
         leave_depth(p);
         return fty;
     }
-    TypeRef *ty = (TypeRef *)arena_alloc(p->arena, sizeof(TypeRef));
-    if (tok.kind == TK_UPPER || tok.kind == TK_LOWER) {
-        (void)advance_tok(p);
-        copy_ident(ty->name, tok);
-    } else {
+    if (tok.kind == TK_LBRACKET) {
+        TypeRef *aty = parse_array_type(p);
+        leave_depth(p);
+        return aty;
+    }
+    if (tok.kind != TK_UPPER && tok.kind != TK_LOWER) {
         (void)expect_tok(p, TK_UPPER, "type name");
         leave_depth(p);
-        return ty;
+        return (TypeRef *)arena_alloc(p->arena, sizeof(TypeRef));
     }
+    (void)advance_tok(p);
+    char tname[RAIN_IDENT_LEN_MAX];
+    copy_ident(tname, tok);
+    TypeRef *ty = type_make(p->arena, tname, NULL, NULL);
     if (tok.kind == TK_UPPER && match_tok(p, TK_LPAREN)) {
         uint32_t ac = 0u;
         do {
@@ -206,8 +235,16 @@ static TypeRef *parse_type(Parser *p) {
 
 static Expr *parse_expr(Parser *p, bool allow_slit);
 
+static bool is_compound_type_ref(const TypeRef *tr, uint32_t depth) {
+    if (tr == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (is_array_type(tr)) { return is_compound_type_ref(tr->arg0, depth + 1u); }
+    return tr->fn_sig == NULL && tr->arg0 != NULL && tr->name[0] >= 'A' && tr->name[0] <= 'Z';
+}
+
 static Expr *try_parse_compound_type_arg(Parser *p) {
-    if (peek(p, 0u).kind != TK_UPPER || peek(p, 1u).kind != TK_LPAREN) {
+    bool maybe_upper = (peek(p, 0u).kind == TK_UPPER && peek(p, 1u).kind == TK_LPAREN);
+    bool maybe_arr = (peek(p, 0u).kind == TK_LBRACKET);
+    if (!maybe_upper && !maybe_arr) {
         return NULL;
     }
     uint32_t saved_pos = p->pos;
@@ -216,12 +253,13 @@ static Expr *try_parse_compound_type_arg(Parser *p) {
     Token ut = peek(p, 0u);
     TypeRef *tr = parse_type(p);
     TokKind after = peek(p, 0u).kind;
-    if (!p->failed && (after == TK_COMMA || after == TK_RPAREN)) {
+    if (!p->failed && p->dl->count == saved_dl && is_compound_type_ref(tr, 0u) &&
+        (after == TK_COMMA || after == TK_RPAREN)) {
         Expr *te = (Expr *)arena_alloc(p->arena, sizeof(Expr));
         te->kind = EX_TYPE_ARG;
         te->line = ut.line;
         te->col = ut.col;
-        copy_ident(te->u.type_arg_name, ut);
+        strncpy(te->u.type_arg_name, tr->name, RAIN_IDENT_LEN_MAX - 1u);
         te->type_arg_ref = tr;
         return te;
     }
@@ -510,9 +548,61 @@ static Expr *parse_closure_expr(Parser *p) {
     return expr;
 }
 
+static Expr *parse_array_primary(Parser *p, Token lb) {
+    (void)advance_tok(p);
+    Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+    expr->line = lb.line;
+    expr->col = lb.col;
+    if (!enter_depth(p, lb)) { return expr; }
+    if (peek(p, 0u).kind == TK_RBRACKET) {
+        diag_add(p->dl, "R002", lb.line, lb.col, "empty array literal '[]' is not allowed",
+                 "arrays must contain at least one element");
+        p->failed = true;
+        leave_depth(p);
+        return expr;
+    }
+    Expr *first = parse_expr(p, true);
+    if (match_tok(p, TK_SEMI)) {
+        Expr *cnt = parse_expr(p, true);
+        (void)expect_tok(p, TK_RBRACKET, "']'");
+        expr->kind = EX_ARRAY_REPEAT;
+        expr->u.array_repeat.value = first;
+        expr->u.array_repeat.count_expr = cnt;
+        leave_depth(p);
+        return expr;
+    }
+    uint32_t cap = 8u;
+    uint32_t count = 0u;
+    Expr **elems = (Expr **)arena_alloc(p->arena, sizeof(Expr *) * (size_t)cap);
+    elems[count++] = first;
+    while (match_tok(p, TK_COMMA) && !p->failed) {
+        if (peek(p, 0u).kind == TK_RBRACKET || peek(p, 0u).kind == TK_EOF) { break; }
+        if (count >= cap) {
+            Expr **next = (Expr **)arena_grow_array(
+                p->arena, elems, count, &cap, sizeof(Expr *), RAIN_ARRAY_LEN_MAX);
+            if (next == NULL) {
+                diag_add(p->dl, "R003", lb.line, lb.col,
+                         "array literal exceeds maximum length (65536)",
+                         "keep fixed array length <= 65536");
+                p->failed = true;
+                break;
+            }
+            elems = next;
+        }
+        elems[count++] = parse_expr(p, true);
+    }
+    (void)expect_tok(p, TK_RBRACKET, "']'");
+    expr->kind = EX_ARRAY_LIT;
+    expr->u.array_lit.elems = elems;
+    expr->u.array_lit.count = count;
+    leave_depth(p);
+    return expr;
+}
+
 static Expr *parse_primary(Parser *p, bool allow_slit) {
     assert(p != NULL);
     Token tok = peek(p, 0u);
+    if (tok.kind == TK_LBRACKET) { return parse_array_primary(p, tok); }
     if (tok.kind == TK_LPAREN) {
         (void)advance_tok(p);
         if (match_tok(p, TK_RPAREN)) {
@@ -1081,11 +1171,11 @@ static MatchArm parse_match_arm(Parser *p) {
     } else if (tok.kind == TK_INT || tok.kind == TK_CHAR) {
         (void)advance_tok(p);
         arm.kind = PAT_INT;
-        arm.int_val = tok.int_value;
+        arm.int_val = (rain_i128)tok.int_value;
     } else if (match_tok(p, TK_MINUS)) {
         Token nt = expect_tok(p, TK_INT, "integer literal");
         arm.kind = PAT_INT;
-        arm.int_val = -nt.int_value;
+        arm.int_val = -(rain_i128)nt.int_value;
     } else if (tok.kind == TK_OK || tok.kind == TK_ERR) {
         (void)advance_tok(p);
         arm.kind = (tok.kind == TK_OK) ? PAT_OK : PAT_ERR;
@@ -1561,7 +1651,8 @@ static void parse_opt_generic_params(Parser *p,
             }
             char nm[RAIN_IDENT_LEN_MAX];
             copy_ident(nm, reg_tok);
-            if (strcmp(nm, "static") == 0 || has_param_name(out_regs, rc, nm)) {
+            if (strcmp(nm, "static") == 0 || storage_width_by_name(nm) != SW_NONE ||
+                has_param_name(out_regs, rc, nm)) {
                 diag_add(p->dl, "R305", reg_tok.line, reg_tok.col,
                          "duplicate or reserved region parameter name",
                          "use distinct lowercase region names like r, r1");
@@ -1665,15 +1756,19 @@ static ParamDef *parse_fn_params(Parser *p, uint32_t *out_count) {
         memset(&buf[count], 0, sizeof(ParamDef));
         if (match_tok(p, TK_READ)) {
             pm = MODE_READ;
-            if (match_tok(p, TK_LBRACKET)) {
-                copy_ident(buf[count].mode_region, expect_tok(p, TK_LOWER, "region name"));
-                (void)expect_tok(p, TK_RBRACKET, "']'");
+            if (peek(p, 0u).kind == TK_LBRACKET && peek(p, 1u).kind == TK_LOWER &&
+                peek(p, 2u).kind == TK_RBRACKET) {
+                (void)advance_tok(p);
+                copy_ident(buf[count].mode_region, advance_tok(p));
+                (void)advance_tok(p);
             }
         } else if (match_tok(p, TK_INOUT)) {
             pm = MODE_INOUT;
-            if (match_tok(p, TK_LBRACKET)) {
-                copy_ident(buf[count].mode_region, expect_tok(p, TK_LOWER, "region name"));
-                (void)expect_tok(p, TK_RBRACKET, "']'");
+            if (peek(p, 0u).kind == TK_LBRACKET && peek(p, 1u).kind == TK_LOWER &&
+                peek(p, 2u).kind == TK_RBRACKET) {
+                (void)advance_tok(p);
+                copy_ident(buf[count].mode_region, advance_tok(p));
+                (void)advance_tok(p);
             }
         } else {
             (void)match_tok(p, TK_TAKE);

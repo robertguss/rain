@@ -18,6 +18,7 @@ static TypeRef TY_LIST_BYTES = {.name = "List", .arg0 = &TY_BYTES, .arg1 = NULL}
 
 static const BuiltinSpec BUILTIN_SPECS[] = {
     {"print_int", 0u, 0u, 1u, {M_R}, &TY_UNIT, {&TY_INT}, NULL, 0, 0},
+    {"print_u64", 0u, 0u, 1u, {M_R}, &TY_UNIT, {&TY_U64}, NULL, 0, 0},
     {"div_checked", 0u, F_FALL, 2u, {M_R, M_R}, &TY_INT, {&TY_INT, &TY_INT}, NULL, 0, 0},
     {"rem_checked", 0u, F_FALL, 2u, {M_R, M_R}, &TY_INT, {&TY_INT, &TY_INT}, NULL, 0, 0},
     {"div_floor", 0u, F_FALL, 2u, {M_R, M_R}, &TY_INT, {&TY_INT, &TY_INT}, NULL, 0, 0},
@@ -44,6 +45,20 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
     {"float_max", 0u, 0u, 2u, {M_R, M_R}, &TY_FLOAT64, {&TY_FLOAT64, &TY_FLOAT64}, NULL, 0, 0},
     {"float_fma", 0u, 0u, 3u, {M_R, M_R, M_R}, &TY_FLOAT64,
      {&TY_FLOAT64, &TY_FLOAT64, &TY_FLOAT64}, NULL, 0, 0},
+    {"f32_from_bits", 0u, 0u, 1u, {M_R}, &TY_F32, {&TY_U32}, NULL, 0, 0},
+    {"f32_to_bits", 0u, 0u, 1u, {M_R}, &TY_U32, {&TY_F32}, NULL, 0, 0},
+    {"f32_is_nan", 0u, 0u, 1u, {M_R}, &TY_BOOL, {&TY_F32}, NULL, 0, 0},
+    {"f32_is_finite", 0u, 0u, 1u, {M_R}, &TY_BOOL, {&TY_F32}, NULL, 0, 0},
+    {"print_f32", 0u, 0u, 1u, {M_R}, &TY_UNIT, {&TY_F32}, NULL, 0, 0},
+    {"f32_abs", 0u, 0u, 1u, {M_R}, &TY_F32, {&TY_F32}, NULL, 0, 0},
+    {"f32_sqrt", 0u, 0u, 1u, {M_R}, &TY_F32, {&TY_F32}, NULL, 0, 0},
+    {"f32_floor", 0u, 0u, 1u, {M_R}, &TY_F32, {&TY_F32}, NULL, 0, 0},
+    {"f32_ceil", 0u, 0u, 1u, {M_R}, &TY_F32, {&TY_F32}, NULL, 0, 0},
+    {"f32_trunc", 0u, 0u, 1u, {M_R}, &TY_F32, {&TY_F32}, NULL, 0, 0},
+    {"f32_min", 0u, 0u, 2u, {M_R, M_R}, &TY_F32, {&TY_F32, &TY_F32}, NULL, 0, 0},
+    {"f32_max", 0u, 0u, 2u, {M_R, M_R}, &TY_F32, {&TY_F32, &TY_F32}, NULL, 0, 0},
+    {"f32_fma", 0u, 0u, 3u, {M_R, M_R, M_R}, &TY_F32,
+     {&TY_F32, &TY_F32, &TY_F32}, NULL, 0, 0},
     {"bytes_len", 0u, F_IV, 1u, {M_R}, &TY_INT, {&TY_BYTES}, NULL, 0, 16777216},
     {"bytes_print", 0u, 0u, 1u, {M_R}, &TY_UNIT, {&TY_BYTES}, NULL, 0, 0},
     {"bytes_push_byte", 0u, F_FALL | F_APP, 2u, {M_I, M_R}, &TY_UNIT,
@@ -75,6 +90,8 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
      {&TY_BYTEBUF, &TY_INT}, NULL, 0, 0},
     {"buf_append_float", 0u, F_FALL | F_ALI, 2u, {M_I, M_R}, &TY_UNIT,
      {&TY_BYTEBUF, &TY_FLOAT64}, NULL, 0, 0},
+    {"buf_append_f32", 0u, F_FALL | F_ALI, 2u, {M_I, M_R}, &TY_UNIT,
+     {&TY_BYTEBUF, &TY_F32}, NULL, 0, 0},
     {"slice_len", 0u, F_IV, 1u, {M_R}, &TY_INT, {&TY_ANY_SLICE}, NULL, 0, 16777216},
     {"slice_print", 0u, 0u, 1u, {M_R}, &TY_UNIT, {&TY_ANY_SLICE}, NULL, 0, 0},
     {"slice_byte_at", 0u, F_FALL | F_IV, 2u, {M_R, M_R}, &TY_INT,
@@ -86,6 +103,7 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
      {&TY_ANY_SLICE, &TY_INT, &TY_INT}, NULL, 0, 16777215},
     {"slice_parse_int", 0u, F_FALL, 1u, {M_R}, &TY_INT, {&TY_ANY_SLICE}, NULL, 0, 0},
     {"slice_parse_float", 0u, F_FALL, 1u, {M_R}, &TY_FLOAT64, {&TY_ANY_SLICE}, NULL, 0, 0},
+    {"slice_parse_f32", 0u, F_FALL, 1u, {M_R}, &TY_F32, {&TY_ANY_SLICE}, NULL, 0, 0},
     {"net_handler_kind", EFF_NET, F_BLK | F_IV, 0u, {0}, &TY_INT, {NULL}, NULL, 0, 3},
     {"net_loopback_roundtrip", EFF_NET, F_FB, 1u, {M_R}, &TY_BYTES, {&TY_BYTES}, NULL, 0, 0},
     {"tcp_echo_roundtrip", EFF_NET, F_FB, 1u, {M_R}, &TY_BYTES, {&TY_BYTES}, NULL, 0, 0},
@@ -287,6 +305,20 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
     {"set_has", 0u, F_POLY, 2u, {M_R, M_R}, &TY_BOOL, {NULL}, NULL, 0, 0},
     {"set_has_slice", 0u, F_POLY, 2u, {M_R, M_R}, &TY_BOOL, {NULL}, NULL, 0, 0},
     {"set_remove", 0u, F_POLY, 2u, {M_I, M_R}, &TY_BOOL, {NULL}, NULL, 0, 0},
+    {"array_len", 0u, F_POLY | F_IV, 1u, {M_R}, &TY_INT, {NULL}, NULL, 1, 65536},
+    {"array_slice", 0u, F_POLY, 3u, {M_R, M_R, M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"cast_checked", 0u, F_POLY, 2u, {M_R, M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"truncate", 0u, F_POLY, 2u, {M_R, M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"u8", 0u, F_POLY, 1u, {M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"u16", 0u, F_POLY, 1u, {M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"u32", 0u, F_POLY, 1u, {M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"u64", 0u, F_POLY, 1u, {M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"i8", 0u, F_POLY, 1u, {M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"i16", 0u, F_POLY, 1u, {M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"i32", 0u, F_POLY, 1u, {M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"i64", 0u, F_POLY, 1u, {M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"f32", 0u, F_POLY, 1u, {M_R}, NULL, {NULL}, NULL, 0, 0},
+    {"f64", 0u, F_POLY, 1u, {M_R}, NULL, {NULL}, NULL, 0, 0},
 };
 
 const BuiltinSpec *builtin_spec_table(size_t *out_count) {
@@ -322,7 +354,8 @@ bool builtin_spec_arg_needs_ptr(const BuiltinSpec *spec, uint32_t idx) {
     if (spec->param_modes[idx] == MODE_TAKE) { return false; }
     const TypeRef *ty = spec->arg_types[idx];
     if (ty == NULL) { return false; }
-    if (ty == &TY_INT || ty == &TY_FLOAT64 || ty == &TY_BOOL || ty == &TY_ANY_SLICE) {
+    if (ty == &TY_INT || ty == &TY_FLOAT64 || ty == &TY_BOOL || ty == &TY_ANY_SLICE ||
+        is_numeric_scalar_type(ty)) {
         return false;
     }
     return true;

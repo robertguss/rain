@@ -53,8 +53,8 @@ def repair_intent(td):
     broken = """module Conversion
 value struct Packet { tag: u8 }
 fn convert(v: Int) -> Result(Int, Int) {
-    let packet = Packet { tag: v }
-    return ok(packet.tag)
+    let packet = Packet { tag: u8(v) }
+    return ok(i64(packet.tag))
 }
 """
     path.write_text(broken)
@@ -64,7 +64,7 @@ fn convert(v: Int) -> Result(Int, Int) {
     assert "reject" in hint and "truncation" in hint, hint
     policies = [
         broken.replace("    let packet", f"    {guard} {{ return err(1) }}\n    let packet"),
-        broken.replace("tag: v", f"tag: {mask}"),
+        broken.replace("u8(v)", mask),
     ]
     for i, policy in enumerate(policies):
         for truncate in (False, True):

@@ -112,7 +112,9 @@ def check_builtin_registry_parity(cache_dir: Path, td: Path) -> None:
             mode = modes[i] if i < len(modes) else "M_R"
             ty = atypes[i]
             want_ptr = mode != "M_T" and ty not in (
-                "&TY_INT", "&TY_FLOAT64", "&TY_BOOL", "&TY_ANY_SLICE"
+                "&TY_INT", "&TY_FLOAT64", "&TY_BOOL", "&TY_ANY_SLICE",
+                "&TY_U8", "&TY_U16", "&TY_U32", "&TY_U64",
+                "&TY_I8", "&TY_I16", "&TY_I32", "&TY_F32",
             )
             got_ptr = "*" in c_params[i]
             assert want_ptr == got_ptr, (name, i, ty, mode, c_params[i])

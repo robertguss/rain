@@ -8,8 +8,8 @@ import SimExpect
 
 const BAD_PACKET: Int = 301
 const LOG_ERROR_BASE: Int = 1000
-const FRAME_MAGIC: Int = 21582
-const LOG_MAGIC: Int = 19534
+const FRAME_MAGIC: u16 = 21582
+const LOG_MAGIC: u16 = 19534
 const HMAC_SECRET: Slice(static) = str_slice("rain-v05-telemetry-secret-key")
 
 derive(Eq, Hash, Ord)
@@ -75,6 +75,9 @@ fn crypto_err_code(e: CryptoError) -> Int {
     match e {
         CryptoError.InputTooLarge => {
             return 1
+        }
+        CryptoError.InvalidHex => {
+            return BAD_PACKET
         }
         CryptoError.Oom => {
             return 2
@@ -188,11 +191,11 @@ fn parse_tcp_frames(raw: read ByteBuf, aggs: inout Map(MetricKey, MetricAgg)) ->
         }
         let seg = sl[off .. end]
         let view = wire_view(TelemetryBinFrame, seg)
-        if view.magic == FRAME_MAGIC and float_is_finite(view.temp) and float_is_finite(view.reading) {
+        if view.magic == FRAME_MAGIC and f32_is_finite(view.temp) and float_is_finite(view.reading) {
             var host_b = "tcp-node-"
-            try bytes_append_int(inout host_b, view.node_id)
+            try bytes_append_int(inout host_b, i64(view.node_id))
             let metric_b = "sensor_val"
-            let combined = float_fma(view.reading, 1.0, view.temp)
+            let combined = float_fma(view.reading, 1.0, f64(view.temp))
             try agg_record(inout aggs, read host_b, read metric_b, combined)
             ingested = ingested +% 1
         }
@@ -217,10 +220,10 @@ fn write_segmented_log(path: read Bytes, aggs: read Map(MetricKey, MetricAgg)) -
                 let agg = try map_get(read aggs, read k)
                 let hl = bytes_len(read k.host)
                 let ml = bytes_len(read k.metric)
-                if hl > 65535 or ml > 65535 {
+                if hl < 0 or hl > 65535 or ml < 0 or ml > 65535 {
                     return err(1)
                 }
-                let hdr = LogRecHdr { magic: LOG_MAGIC, flags: 1, host_len: hl, metric_len: ml, reading: agg.sum }
+                let hdr = LogRecHdr { magic: LOG_MAGIC, flags: 1, host_len: u16(hl), metric_len: u16(ml), reading: agg.sum }
                 with var rec = try buf_new(64) {
                     try wire_append(inout rec, hdr)
                     try buf_append_bytes(inout rec, read k.host)
@@ -271,12 +274,14 @@ fn replay_segmented_log(path: read Bytes, commit: LogCommit, expected: inout Map
                 if hdr.magic != LOG_MAGIC or hdr.flags != 1 {
                     break
                 }
-                let body_end = hend + hdr.host_len + hdr.metric_len
+                let hlen = i64(hdr.host_len)
+                let mlen = i64(hdr.metric_len)
+                let body_end = hend + hlen + mlen
                 if body_end > total or body_end > commit.size {
                     break
                 }
-                let host = try bytes_from_slice(try buf_slice(read raw, hend, hdr.host_len))
-                let metric = try bytes_from_slice(try buf_slice(read raw, hend +% hdr.host_len, hdr.metric_len))
+                let host = try bytes_from_slice(try buf_slice(read raw, hend, hlen))
+                let metric = try bytes_from_slice(try buf_slice(read raw, hend +% hlen, mlen))
                 let key = MetricKey { host: host, metric: metric }
                 let agg = try map_get(read expected, read key)
                 if not float_is_finite(hdr.reading) or not (agg.sum == hdr.reading) {

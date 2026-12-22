@@ -31,7 +31,7 @@ fn risky_parse_helper(pkt: read Bytes, force_panic: Bool) -> Int with Panic {
                         }
                         let seg = pkt[0 .. hsz]
                         let v = wire_view(UntrustedHdr, seg)
-                        let q = v.amount / v.divisor
+                        let q = i64(v.amount) / i64(v.divisor)
                         return q +% list_len(read items) +% buf_len(read scratch)
                     } close list_free(take items)
                 }

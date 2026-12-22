@@ -57,14 +57,15 @@ static bool check_table_builtin(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         } else if (i == 0u && (spec->flags & BF_ALIAS_ARG1) != 0u && root != NULL) {
             check_expr_alias_owner(ck, env, root, e->u.call.args[1].expr, e->line);
         }
-        TypeRef *got = check_expr(ck, arg->expr, env, ret_ty, effs, mode);
+        TypeRef *want_arg = (spec->arg_types[i] != &TY_ANY_SLICE) ? spec->arg_types[i] : NULL;
+        TypeRef *got = check_expr_expect(ck, arg->expr, env, ret_ty, effs, mode, want_arg);
         if (mode == MODE_INOUT && arg->expr->kind == EX_INDEX) {
             const TypeRef *ibt = arg->expr->u.index_expr.base->resolved_type;
-            if (ibt == NULL || (strcmp(ibt->name, "List") != 0 &&
+            if (ibt == NULL || (!is_array_type(ibt) && strcmp(ibt->name, "List") != 0 &&
                                 strcmp(ibt->name, "Arena") != 0)) {
                 diag_add(ck->dl, "R302", arg->line, 1u,
                          "cannot pass indexed slot of this container as inout",
-                         "pass inout only on var List(T) or Arena(T) elements");
+                         "pass inout only on var [T; N], List(T), or Arena(T) elements");
             }
         }
         if (!builtin_arg_matches(got, spec->arg_types[i])) {
@@ -122,11 +123,15 @@ static TypeRef *check_test_builtin(Checker *ck, Expr *e, Env *env,
                  "call expect_eq(actual, expected)");
         return &TY_UNIT;
     }
-    TypeRef *lt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
-    TypeRef *rt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
-    if (!type_eq(lt, &TY_INT) || !type_eq(rt, &TY_INT)) {
-        diag_add(ck->dl, "R303", e->line, e->col, "expect_eq requires (Int, Int)",
-                 "compare two Int expressions");
+    Expr *a0 = e->u.call.args[0].expr;
+    Expr *a1 = e->u.call.args[1].expr;
+    TypeRef *lt = check_expr(ck, a0, env, ret_ty, effs, MODE_READ);
+    TypeRef *rt = check_expr_expect(ck, a1, env, ret_ty, effs, MODE_READ,
+                                    is_int_scalar_type(lt) ? lt : &TY_INT);
+    if (!is_int_scalar_type(lt) || !type_eq(lt, rt)) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "expect_eq requires two matching integer expressions",
+                 "compare two matching Int or exact-width integer expressions");
     }
     return &TY_UNIT;
 }
@@ -438,16 +443,16 @@ static TypeRef *check_arena_ops_basic(Checker *ck, Expr *e, Env *env,
     const char *cname = is_pool ? "Pool" : "Arena";
     const char *hname = is_pool ? "PoolHandle" : "Handle";
     if (strcmp(name, "arena_new") == 0 || strcmp(name, "pool_new") == 0) {
-        if (e->u.call.arg_count != 2u || e->u.call.args[0].expr->kind != EX_TYPE_ARG) {
+        TypeRef *elem = (e->u.call.arg_count == 2u)
+                            ? coerce_type_arg_expr(ck->arena, ck->prog,
+                                                   e->u.call.args[0].expr, 0u)
+                            : NULL;
+        if (e->u.call.arg_count != 2u || elem == NULL) {
             diag_add(ck->dl, "R309", e->line, e->col, "new expects (TypeName, cap)",
                      "pass element type name and Int capacity");
             return &TY_RES_INT;
         }
-        Expr *ta = e->u.call.args[0].expr;
-        TypeRef *elem = ta->type_arg_ref != NULL ? ta->type_arg_ref
-                                                 : type_make(ck->arena, ta->u.type_arg_name,
-                                                             NULL, NULL);
-        ta->resolved_type = elem;
+        e->u.call.args[0].expr->resolved_type = elem;
         TypeRef *cap_ty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
         if (!type_eq(cap_ty, &TY_INT)) {
             diag_add(ck->dl, "R303", e->line, e->col, "capacity must be Int", "pass Int");
@@ -498,7 +503,8 @@ static TypeRef *check_arena_set_op(Checker *ck, Expr *e, Env *env, TypeRef *ret_
                            cname, &elem, areg);
     TypeRef *hty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
     check_handle_matches_slab(ck, hty, hname, elem, areg, e->line, e->col);
-    TypeRef *vty = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs, MODE_TAKE);
+    TypeRef *vty = check_expr_expect(ck, e->u.call.args[2].expr, env, ret_ty, effs,
+                                     MODE_TAKE, elem);
     if (!type_eq(vty, elem)) {
         diag_add(ck->dl, "R303", e->line, e->col, "set element type mismatch", "match T");
     }
@@ -530,7 +536,8 @@ static TypeRef *check_arena_builtin(Checker *ck, Expr *e, Env *env,
         }
         (void)extract_slab_arg(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_INOUT,
                                cname, &elem, areg);
-        TypeRef *vty = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_TAKE);
+        TypeRef *vty = check_expr_expect(ck, e->u.call.args[1].expr, env, ret_ty, effs,
+                                         MODE_TAKE, elem);
         if (!type_eq(vty, elem)) {
             diag_add(ck->dl, "R303", e->line, e->col, "push element type mismatch", "match T");
         }
@@ -615,6 +622,102 @@ static bool is_slab_builtin_name(const char *c) {
            strcmp(c, "pool_handle_id") == 0;
 }
 
+static TypeRef *check_array_builtin(Checker *ck, Expr *e, Env *env,
+                                    TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "array_len") == 0) {
+        if (e->u.call.arg_count != 1u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "array_len expects 1 array argument",
+                     "call array_len(read arr)");
+            return &TY_INT;
+        }
+        TypeRef *at = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+        if (!is_array_type(at)) {
+            diag_add(ck->dl, "R303", e->line, e->col, "array_len expects [T; N] argument",
+                     "pass a fixed-size [T; N] array");
+        }
+        return &TY_INT;
+    }
+    if (e->u.call.arg_count != 3u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "array_slice expects (read arr, start, len)",
+                 "call array_slice(read arr, start, len)");
+        return &TY_RES_INT;
+    }
+    Expr *a0 = e->u.call.args[0].expr;
+    TypeRef *bty = check_expr(ck, a0, env, ret_ty, effs, MODE_READ);
+    TypeRef *sty = check_expr_expect(ck, e->u.call.args[1].expr, env, ret_ty, effs,
+                                     MODE_READ, &TY_INT);
+    TypeRef *lty = check_expr_expect(ck, e->u.call.args[2].expr, env, ret_ty, effs,
+                                     MODE_READ, &TY_INT);
+    if (!is_array_type(bty) || strcmp(bty->arg0->name, "u8") != 0 ||
+        !type_eq(sty, &TY_INT) || !type_eq(lty, &TY_INT)) {
+        diag_add(ck->dl, "R303", e->line, e->col, "array_slice expects (read [u8; N], Int, Int)",
+                 "slice only [u8; N] byte arrays with Int start and length");
+    }
+    char reg[RAIN_IDENT_LEN_MAX] = "@tmp";
+    if ((a0->kind == EX_VAR && a0->is_const_ref) ||
+        (a0->kind == EX_TYPE_ARG && find_const_def(ck->prog, a0->u.type_arg_name) != NULL)) {
+        strcpy(reg, "static");
+    } else {
+        const char *root = is_owner_path_expr(a0, 0u) ? expr_root_var(a0) : NULL;
+        if (root == NULL) {
+            diag_add(ck->dl, "R101", e->line, e->col, "cannot slice temporary [u8; N] expression",
+                     "bind [u8; N] array to a local variable or const first");
+        } else {
+            VarBind *vb = env_find(env, root);
+            if (vb != NULL) { owner_region_for_var(vb, reg); }
+        }
+    }
+    TypeRef *sl = type_make(ck->arena, "Slice", type_make(ck->arena, reg, NULL, NULL), NULL);
+    return type_make(ck->arena, "Result", sl, &TY_INT);
+}
+
+static TypeRef *check_scalar_cast_builtin(Checker *ck, Expr *e, Env *env,
+                                          TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (storage_width_by_name(c) != SW_NONE) {
+        TypeRef *dst = type_make(ck->arena, c, NULL, NULL);
+        if (e->u.call.arg_count != 1u) {
+            diag_add(ck->dl, "R309", e->line, e->col, "scalar width conversion expects 1 argument",
+                     "pass 1 numeric scalar expression");
+            return dst;
+        }
+        TypeRef *src = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+        if (!is_numeric_scalar_type(src)) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "scalar conversion requires an integer or float scalar",
+                     "pass u8..u64, i8..i64, Int, f32, or f64");
+        } else if (is_float_scalar_type(src) && is_int_scalar_type(dst)) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "float-to-integer conversion may fail on NaN, Inf, or overflow",
+                     "use cast_checked(TargetWidth, val) or float_to_int(val)");
+        }
+        return dst;
+    }
+    bool is_trunc = strcmp(c, "truncate") == 0;
+    TypeRef *dst = (e->u.call.arg_count == 2u)
+                       ? coerce_type_arg_expr(ck->arena, ck->prog, e->u.call.args[0].expr, 0u)
+                       : NULL;
+    if (e->u.call.arg_count != 2u || dst == NULL ||
+        (is_trunc ? !is_int_scalar_type(dst) : !is_numeric_scalar_type(dst))) {
+        diag_add(ck->dl, e->u.call.arg_count != 2u ? "R309" : "R303", e->line, e->col,
+                 is_trunc ? "truncate expects (IntWidthType, int_expr)"
+                          : "cast_checked expects (NumericType, numeric_expr)",
+                 is_trunc ? "call truncate(u32, val) with integer target and source"
+                          : "call cast_checked(u16, val) with numeric target and source");
+        return is_trunc ? &TY_INT : &TY_RES_INT;
+    }
+    e->u.call.args[0].expr->resolved_type = dst;
+    TypeRef *src = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+    if (is_trunc ? !is_int_scalar_type(src) : !is_numeric_scalar_type(src)) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 is_trunc ? "truncate source must be an integer scalar"
+                          : "cast_checked source must be a numeric scalar",
+                 "pass an integer or float scalar expression");
+    }
+    return is_trunc ? dst : type_make(ck->arena, "Result", dst, &TY_INT);
+}
+
 static bool check_trait_prim_builtin(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                                      uint32_t effs, TypeRef **out_type) {
     const char *c = e->u.call.callee;
@@ -623,25 +726,34 @@ static bool check_trait_prim_builtin(Checker *ck, Expr *e, Env *env, TypeRef *re
     bool is_hash = strncmp(c, "__trait_Hash_", 13) == 0;
     bool is_ord = strncmp(c, "__trait_Ord_", 12) == 0;
     if (!is_eq && !is_hash && !is_ord) { return false; }
-    const char *rest = is_eq ? c + 11 : (is_hash ? c + 13 : c + 12);
-    const char *want_ty = strncmp(rest, "Int_", 4) == 0 ? "Int"
-                        : strncmp(rest, "Float64_", 8) == 0 ? "Float64"
-                        : strncmp(rest, "Bool_", 5) == 0 ? "Bool"
-                        : strncmp(rest, "Bytes_", 6) == 0 ? "Bytes"
-                        : strncmp(rest, "Slice_", 6) == 0 ? "Slice" : NULL;
-    if (want_ty == NULL) { return false; }
-    const char *meth = rest + strlen(want_ty) + 1u;
+    const char *tr_name = is_eq ? "Eq" : (is_hash ? "Hash" : "Ord");
     const char *want_meth = is_eq ? "eq" : (is_hash ? "hash" : "cmp");
-    if (strcmp(meth, want_meth) != 0) { return false; }
+    const char *want_sfx = is_eq ? "_eq" : (is_hash ? "_hash" : "_cmp");
+    size_t clen = strlen(c);
+    size_t slen = strlen(want_sfx);
+    if (clen <= slen || strcmp(c + clen - slen, want_sfx) != 0) { return false; }
     uint32_t arity = is_hash ? 1u : 2u;
     if (e->u.call.arg_count != arity) {
         diag_add(ck->dl, "R309", e->line, e->col, "wrong argument count for trait method",
                  "check trait method arity");
+        *out_type = is_eq ? &TY_BOOL : &TY_INT;
+        return true;
     }
-    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
-        TypeRef *at = check_expr(ck, e->u.call.args[i].expr, env, ret_ty, effs, MODE_READ);
-        if (strcmp(at->name, want_ty) != 0) {
-            diag_add(ck->dl, "R303", e->u.call.args[i].line, 1u,
+    TypeRef *a0 = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+    char expected_sym[RAIN_IDENT_LEN_MAX];
+    build_impl_fn_name(tr_name, a0, want_meth, expected_sym);
+    if (strcmp(expected_sym, c) != 0 || !type_implements_trait(ck->prog, tr_name, a0)) {
+        diag_add(ck->dl, "R303", e->u.call.args[0].line, 1u,
+                 "argument type mismatch for built-in trait method",
+                 "pass matching argument types");
+    }
+    if (arity == 2u) {
+        TypeRef *a1 = check_expr_expect(ck, e->u.call.args[1].expr, env, ret_ty, effs,
+                                        MODE_READ, a0);
+        bool ok_pair = (strcmp(a0->name, "Slice") == 0 && strcmp(a1->name, "Slice") == 0) ||
+                       type_eq(a0, a1);
+        if (!ok_pair) {
+            diag_add(ck->dl, "R303", e->u.call.args[1].line, 1u,
                      "argument type mismatch for built-in trait method",
                      "pass matching argument types");
         }
@@ -682,6 +794,15 @@ static bool check_builtin_dispatch(Checker *ck, Expr *e, Env *env, TypeRef *ret_
     }
     if (strcmp(c, "str_slice") == 0) {
         *out_type = check_str_slice_builtin(ck, e);
+        return true;
+    }
+    if (strcmp(c, "array_len") == 0 || strcmp(c, "array_slice") == 0) {
+        *out_type = check_array_builtin(ck, e, env, ret_ty, effs);
+        return true;
+    }
+    if (storage_width_by_name(c) != SW_NONE || strcmp(c, "cast_checked") == 0 ||
+        strcmp(c, "truncate") == 0) {
+        *out_type = check_scalar_cast_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
     if (is_slab_builtin_name(c)) {

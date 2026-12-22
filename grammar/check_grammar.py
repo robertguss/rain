@@ -171,6 +171,18 @@ def main() -> int:
             "    return ok(0)\n"
             "}\n",
         ),
+        (
+            "arrays_and_u64_syntax",
+            "module T\n"
+            "const N: Int = 4\n"
+            "const K: [u32; 4] = [0x428a2f98, 1, 2, 3,]\n"
+            "fn f[r](a: read [u8; N], b: read[r] [u8; 4], c: inout [u64; 2]) -> [u32; 4] {\n"
+            "    let w: [u64; 2] = [0xffffffffffffffff; 2]\n"
+            "    let xs = list_new([List(Int); 2], 4)\n"
+            "    _ = a\n    _ = b\n    _ = c\n    _ = w\n    _ = xs\n"
+            "    return K\n"
+            "}\n",
+        ),
     ]
     for aname, asrc in inline_accepts:
         ap = BUILD / f"{aname}.rain"
@@ -190,7 +202,11 @@ def main() -> int:
         ("bad_str_escape", "module T\nfn main() -> Int { let s = \"a\\qb\"\n return 0 }\n"),
         ("bad_hex_empty", "module T\nfn main() -> Int { return 0x }\n"),
         ("bad_hex_tail", "module T\nfn main() -> Int { return 0x1g }\n"),
-        ("bad_hex_overflow", "module T\nfn main() -> Int { return 0x8000000000000000 }\n"),
+        ("bad_hex_overflow", "module T\nfn main() -> Int { return 0x10000000000000000 }\n"),
+        ("bad_dec_overflow", "module T\nfn main() -> Int { return 18446744073709551616 }\n"),
+        ("bad_empty_array_lit", "module T\nfn main() -> Int { let a = []\n return 0 }\n"),
+        ("bad_array_type_no_len", "module T\nfn main(a: [u32;]) -> Int { return 0 }\n"),
+        ("bad_semi_stmt", "module T\nfn main() -> Int { let x = 1;\n return x }\n"),
         ("try_try_unparen", "module T\nfn f() -> Result(Int, Int) { return ok(try try ok(1)) }\n"),
         ("errdefer_no_take", "module T\nfn f() -> Int { errdefer close_it(x)\n return 0 }\n"),
         ("errdefer_block", "module T\nfn f() -> Int { errdefer { return 0 }\n return 0 }\n"),

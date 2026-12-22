@@ -103,7 +103,7 @@ __attribute__((destructor)) static void rain_leak_dtor(void) {
 #endif
 static const char *rain_trap_reason(int64_t code) {
     if (code == 90LL) return "arithmetic domain or division by zero";
-    if (code == 91LL) return "signed integer overflow";
+    if (code == 91LL) return "integer overflow";
     if (code == 92LL) return "byte value out of range";
     return "panic";
 }
@@ -206,9 +206,22 @@ RainRes_Unit_Int rain_buf_append_float(Rain_ByteBuf *b, double x) {
     memcpy(b->data + b->len, tmp, (size_t)k); b->len += (uint32_t)k;
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
 }
-RainRes_Float64_Int rain_slice_parse_float(Rain_Slice s) {
-    if (s.len == 0u || s.len > 16777216u)
-        return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };
+RainRes_Unit_Int rain_buf_append_f32(Rain_ByteBuf *b, float x) {
+    char tmp[64]; int k = 0;
+    if (isnan(x)) { memcpy(tmp, "NaN", 3u); k = 3; }
+    else if (isinf(x)) {
+        if (signbit(x)) { memcpy(tmp, "-Inf", 4u); k = 4; }
+        else { memcpy(tmp, "Inf", 3u); k = 3; }
+    } else {
+        k = snprintf(tmp, sizeof(tmp), "%.9g", x == 0.0f ? 0.0 : (double)x);
+    }
+    if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))
+        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
+    memcpy(b->data + b->len, tmp, (size_t)k); b->len += (uint32_t)k;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+static bool rain_check_float_syntax(Rain_Slice s) {
+    if (s.len == 0u || s.len > 16777216u) return false;
     uint32_t p = 0u;
     if (s.ptr[p] == '+' || s.ptr[p] == '-') p++;
     uint32_t d1 = 0u, d2 = 0u;
@@ -217,17 +230,18 @@ RainRes_Float64_Int rain_slice_parse_float(Rain_Slice s) {
         p++;
         while (p < s.len && s.ptr[p] >= '0' && s.ptr[p] <= '9') { p++; d2++; }
     }
-    if (d1 == 0u && d2 == 0u)
-        return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };
+    if (d1 == 0u && d2 == 0u) return false;
     if (p < s.len && (s.ptr[p] == 'e' || s.ptr[p] == 'E')) {
         p++;
         if (p < s.len && (s.ptr[p] == '+' || s.ptr[p] == '-')) p++;
         uint32_t ed = 0u;
         while (p < s.len && s.ptr[p] >= '0' && s.ptr[p] <= '9') { p++; ed++; }
-        if (ed == 0u)
-            return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };
+        if (ed == 0u) return false;
     }
-    if (p != s.len)
+    return p == s.len;
+}
+RainRes_Float64_Int rain_slice_parse_float(Rain_Slice s) {
+    if (!rain_check_float_syntax(s))
         return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };
     char local[128];
     char *buf = s.len < sizeof(local) ? local : malloc((size_t)s.len + 1u);
@@ -239,6 +253,20 @@ RainRes_Float64_Int rain_slice_parse_float(Rain_Slice s) {
     if (!valid)
         return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };
     return (RainRes_Float64_Int){ .is_ok = true, .ok = v };
+}
+RainRes_f32_Int rain_slice_parse_f32(Rain_Slice s) {
+    if (!rain_check_float_syntax(s))
+        return (RainRes_f32_Int){ .is_ok = false, .err = 1 };
+    char local[128];
+    char *buf = s.len < sizeof(local) ? local : malloc((size_t)s.len + 1u);
+    if (!buf) return (RainRes_f32_Int){ .err = 2 };
+    memcpy(buf, s.ptr, s.len); buf[s.len] = 0;
+    char *end = NULL; float v = strtof(buf, &end);
+    bool valid = end == buf + s.len && isfinite(v);
+    if (buf != local) free(buf);
+    if (!valid)
+        return (RainRes_f32_Int){ .is_ok = false, .err = 1 };
+    return (RainRes_f32_Int){ .is_ok = true, .ok = rain_f32_canon(v) };
 }
 bool rain_slice_ct_eq(Rain_Slice a, Rain_Slice b) {
     static const uint8_t zero_byte = 0u;

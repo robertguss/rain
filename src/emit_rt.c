@@ -45,6 +45,7 @@ typedef struct {
     uint32_t fn_cap;
     bool *s_done;
     bool *e_done;
+    bool *arr_done;
     const Program *prog;
     MapSetTable *mst;
     DiagList *dl;
@@ -82,7 +83,7 @@ static bool is_runtime_rain_type(const char *name) {
     };
     static const char *const pfx[] = {
         "SpawnEnv_", "CownCell_", "List_", "Map_", "MapSlot_", "Set_", "SetSlot_",
-        "Arena_", "FrozenArena_", "Pool_", "PoolHandle_", "Handle_", "Cown_", "Fn_"
+        "Arena_", "FrozenArena_", "Pool_", "PoolHandle_", "Handle_", "Cown_", "Fn_", "Arr_"
     };
     for (size_t i = 0u; i < sizeof(exact) / sizeof(exact[0]); i++) {
         if (strcmp(name, exact[i]) == 0) { return true; }
@@ -185,6 +186,18 @@ void c_mangle_name(const TypeRef *ty, char buf[128]) {
         snprintf(buf, 128, "Fn_%016llx", (unsigned long long)h);
         return;
     }
+    if (is_array_type(ty)) {
+        char a0[128];
+        c_mangle_name(ty->arg0, a0);
+        uint32_t alen = array_type_len(ty);
+        if (strlen(a0) > 88u) {
+            uint64_t h = fnv1a_bytes(14695981039346656037ULL, a0);
+            snprintf(buf, 128, "Arr_%u_H%016llx", alen, (unsigned long long)h);
+        } else {
+            snprintf(buf, 128, "Arr_%u_%s", alen, a0);
+        }
+        return;
+    }
     if (strcmp(ty->name, "Slice") == 0) {
         strcpy(buf, "Slice");
         return;
@@ -234,10 +247,10 @@ void c_mangle_name(const TypeRef *ty, char buf[128]) {
 void c_type_name(const TypeRef *ty, char buf[128]) {
     assert(ty != NULL);
     assert(buf != NULL);
-    if (ty->fn_sig != NULL) {
-        char fm[128];
-        c_mangle_name(ty, fm);
-        snprintf(buf, 128, "Rain_%s", fm);
+    if (ty->fn_sig != NULL || is_array_type(ty)) {
+        char m[128];
+        c_mangle_name(ty, m);
+        snprintf(buf, 128, "Rain_%s", m);
         return;
     }
     if (strcmp(ty->name, "Int") == 0) { strcpy(buf, "int64_t"); return; }
@@ -567,6 +580,26 @@ static void record_set_key(TypeCollector *tc, const TypeRef *kt) {
     mst->set_keys[idx] = kt;
 }
 
+static void record_array_type(TypeCollector *tc, const TypeRef *ty) {
+    assert(tc != NULL);
+    assert(tc->mst != NULL);
+    char am[128];
+    c_mangle_name(ty, am);
+    MapSetTable *mst = tc->mst;
+    for (uint32_t i = 0u; i < mst->arr_count; i++) {
+        if (strcmp(mst->arr_mangles[i], am) == 0) { return; }
+    }
+    if (mst->arr_count >= mst->arr_cap &&
+        !tc_grow_name_type(tc->arena, &mst->arr_mangles, &mst->arr_types,
+                           mst->arr_count, &mst->arr_cap)) {
+        diag_add(tc->dl, "R003", 1u, 1u, "too many [T; N] array types", "split module");
+        return;
+    }
+    uint32_t idx = mst->arr_count++;
+    snprintf(mst->arr_mangles[idx], sizeof(mst->arr_mangles[0]), "%s", am);
+    mst->arr_types[idx] = ty;
+}
+
 static void record_fn_type(TypeCollector *tc, const TypeRef *ty) {
     assert(tc != NULL);
     if (ty == NULL || ty->fn_sig == NULL) { return; }
@@ -611,6 +644,11 @@ static void scan_type_arenas(TypeCollector *tc, const TypeRef *ty) {
         }
         scan_type_arenas(tc, ty->fn_sig->ret_type);
         record_fn_type(tc, ty);
+        return;
+    }
+    if (is_array_type(ty)) {
+        scan_type_arenas(tc, ty->arg0);
+        record_array_type(tc, ty);
         return;
     }
     scan_type_arenas(tc, ty->arg0);
@@ -669,6 +707,13 @@ static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
         for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
             scan_expr_types(tc, e->u.elit.args[i], emit_res);
         }
+    } else if (e->kind == EX_ARRAY_LIT) {
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            scan_expr_types(tc, e->u.array_lit.elems[i], emit_res);
+        }
+    } else if (e->kind == EX_ARRAY_REPEAT) {
+        scan_expr_types(tc, e->u.array_repeat.value, emit_res);
+        scan_expr_types(tc, e->u.array_repeat.count_expr, emit_res);
     } else if (e->kind == EX_WHEN) {
         for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
             scan_block_types(tc, e->u.when_ex.arms[a].body,
@@ -691,7 +736,11 @@ static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
 static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t count, bool emit_res) {
     for (uint32_t i = 0u; i < count; i++) {
         const Stmt *st = stmts[i];
-        if (st->kind == ST_LET) { scan_expr_types(tc, st->u.let_st.init, emit_res); }
+        if (st->kind == ST_LET) {
+            if (emit_res) { emit_result_typedef(tc, st->u.let_st.inferred_type); }
+            else { scan_type_arenas(tc, st->u.let_st.inferred_type); }
+            scan_expr_types(tc, st->u.let_st.init, emit_res);
+        }
         else if (st->kind == ST_UNPACK) { scan_expr_types(tc, st->u.unpack_st.init, emit_res); }
         else if (st->kind == ST_ASSIGN) {
             scan_expr_types(tc, st->u.assign_st.lhs, emit_res);
@@ -747,7 +796,7 @@ static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t cou
 static void seed_builtin_results(TypeCollector *tc) {
     assert(tc != NULL);
     static const char *const k_builtin_res[] = {
-        "RainRes_Int_Int", "RainRes_Float64_Int", "RainRes_Unit_Int",
+        "RainRes_Int_Int", "RainRes_Float64_Int", "RainRes_f32_Int", "RainRes_Unit_Int",
         "RainRes_Slice_Int", "RainRes_Bytes_Int", "RainRes_Bool_Int",
         "RainRes_ByteBuf_Int", "RainRes_TcpListener_Int", "RainRes_TcpStream_Int",
         "RainRes_File_Int", "RainRes_UdpSocket_Int", "RainRes_UdpPacket_Int",
@@ -953,6 +1002,29 @@ static void emit_container_drop_fwds(FILE *o, const TypeCollector *tc) {
         fprintf(o, "static inline void rain_drop_Set_%s(Rain_Set_%s *p);\n", kn, kn);
         fprintf(o, "static inline void rain_cu_drop_Set_%s(void *p);\n", kn);
     }
+    for (uint32_t i = 0u; i < tc->mst->arr_count; i++) {
+        const TypeRef *aty = tc->mst->arr_types[i];
+        if (!type_needs_drop(tc->prog, aty->arg0, 0u)) { continue; }
+        const char *am = tc->mst->arr_mangles[i];
+        fprintf(o, "static inline void rain_drop_%s(Rain_%s *p);\n", am, am);
+        fprintf(o, "static inline void rain_cu_drop_%s(void *p);\n", am);
+    }
+}
+
+static void emit_array_drop_bodies(FILE *o, const Program *prog, const TypeCollector *tc) {
+    for (uint32_t i = 0u; i < tc->mst->arr_count; i++) {
+        const TypeRef *aty = tc->mst->arr_types[i];
+        if (!type_needs_drop(prog, aty->arg0, 0u)) { continue; }
+        const char *am = tc->mst->arr_mangles[i];
+        char em[128];
+        c_mangle_name(aty->arg0, em);
+        uint32_t alen = array_type_len(aty);
+        fprintf(o, "static inline void rain_drop_%s(Rain_%s *p) {\n"
+                   "    for (uint32_t i = %uu; i > 0u; i--) rain_drop_%s(&p->data[i - 1u]);\n"
+                   "    memset(p, 0, sizeof(*p));\n}\n", am, am, alen, em);
+        fprintf(o, "static inline void rain_cu_drop_%s(void *p) {\n"
+                   "    rain_drop_%s((Rain_%s *)p);\n}\n", am, am, am);
+    }
 }
 
 static void emit_all_drop_and_clone_ops(FILE *o, const Program *prog, const TypeCollector *tc) {
@@ -1016,6 +1088,7 @@ static void emit_all_drop_and_clone_ops(FILE *o, const Program *prog, const Type
     for (uint32_t i = 0u; i < tc->res_drop_count; i++) {
         emit_drop_clone_result(o, &tc->res_drops[i]);
     }
+    emit_array_drop_bodies(o, prog, tc);
 }
 
 static void emit_arena_mut_ops_for(FILE *o, const char *tn, const char *ct,
@@ -1420,6 +1493,23 @@ static void emit_enum_body(FILE *o, const EnumDef *ed) {
 
 static void emit_val_type_ready(TypeCollector *tc, const TypeRef *ty, uint32_t depth) {
     if (ty == NULL || tc->prog == NULL || depth >= RAIN_AST_DEPTH_MAX) { return; }
+    if (is_array_type(ty)) {
+        char am[128];
+        c_mangle_name(ty, am);
+        for (uint32_t i = 0u; i < tc->mst->arr_count; i++) {
+            if (strcmp(tc->mst->arr_mangles[i], am) == 0) {
+                if (tc->arr_done[i]) { return; }
+                tc->arr_done[i] = true;
+                emit_val_type_ready(tc, ty->arg0, depth + 1u);
+                char ect[128];
+                c_type_name(ty->arg0, ect);
+                fprintf(tc->out, "struct Rain_%s { %s data[%uu]; };\n",
+                        am, ect, array_type_len(ty));
+                return;
+            }
+        }
+        return;
+    }
     if (strcmp(ty->name, "Result") == 0) {
         emit_result_typedef_depth(tc, ty, depth);
         return;
@@ -1537,6 +1627,9 @@ static void emit_all_user_and_result_types(FILE *o, const Program *prog, TypeCol
         strncpy(et.name, prog->enums[i].name, RAIN_IDENT_LEN_MAX - 1u);
         emit_val_type_ready(tc, &et, 0u);
     }
+    for (uint32_t i = 0u; i < tc->mst->arr_count; i++) {
+        emit_val_type_ready(tc, tc->mst->arr_types[i], 0u);
+    }
     TypeRef ti = {"Int", NULL, NULL, {NULL}, 0u, NULL};
     emit_list_and_sys_results(o, tc);
     emit_slab_result_typedefs(tc);
@@ -1551,6 +1644,10 @@ static void emit_all_user_and_result_types(FILE *o, const Program *prog, TypeCol
             emit_result_typedef(tc, &rw);
             emit_result_typedef(tc, &rwv);
         }
+    }
+    for (uint32_t i = 0u; i < prog->const_count; i++) {
+        scan_type_arenas(tc, prog->consts[i].type_ref);
+        scan_expr_types(tc, prog->consts[i].init, false);
     }
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         if (prog->fns[i].type_param_count > 0u) { continue; }
@@ -1602,6 +1699,10 @@ static void emit_user_fwd_and_collect(FILE *o, const Program *prog, TypeCollecto
         }
         fprintf(o, " } %s;\ntypedef struct %s %s;\n", etc, ec, ec);
     }
+    for (uint32_t i = 0u; i < prog->const_count; i++) {
+        scan_type_arenas(tc, prog->consts[i].type_ref);
+        scan_expr_types(tc, prog->consts[i].init, false);
+    }
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         if (prog->fns[i].type_param_count > 0u) { continue; }
         scan_type_arenas(tc, prog->fns[i].ret_type);
@@ -1618,41 +1719,113 @@ static void emit_user_fwd_and_collect(FILE *o, const Program *prog, TypeCollecto
         fprintf(o, "typedef struct Rain_CownCell_%s Rain_CownCell_%s;\n", tn, tn);
         fprintf(o, "typedef Rain_CownCell_%s *Rain_Cown_%s;\n", tn, tn);
     }
+    if (tc->mst->arr_count > 0u) {
+        tc->arr_done = (bool *)arena_alloc(tc->arena, sizeof(bool) * (size_t)tc->mst->arr_count);
+        memset(tc->arr_done, 0, sizeof(bool) * (size_t)tc->mst->arr_count);
+        for (uint32_t i = 0u; i < tc->mst->arr_count; i++) {
+            const char *am = tc->mst->arr_mangles[i];
+            fprintf(o, "typedef struct Rain_%s Rain_%s;\n", am, am);
+        }
+    }
 }
 
 static uint32_t wire_field_bytes(const Program *prog, const TypeRef *ft) {
-    StorageWidth sw = storage_width_by_name(ft->name);
-    if (sw != SW_NONE) { return storage_width_bytes(sw); }
-    return wire_struct_byte_size(prog, find_struct_def(prog, ft->name), 0u);
+    uint32_t sz = 0u;
+    (void)wire_type_byte_size(prog, ft, 0u, &sz);
+    return sz;
+}
+
+static void emit_wire_enc_field_val(FILE *o, const Program *prog, const TypeRef *ft,
+                                    bool is_be, const char *dst_expr, const char *val_expr,
+                                    uint32_t depth) {
+    const char *es = is_be ? "be" : "le";
+    StorageWidth sw = wire_field_storage_width(ft);
+    if (sw == SW_U8 || sw == SW_I8) {
+        fprintf(o, "    (%s)[0] = (uint8_t)(%s);\n", dst_expr, val_expr);
+    } else if (sw == SW_U16 || sw == SW_I16) {
+        fprintf(o, "    rain_wr_u16_%s(%s, (uint16_t)(%s));\n", es, dst_expr, val_expr);
+    } else if (sw == SW_U32 || sw == SW_I32) {
+        fprintf(o, "    rain_wr_u32_%s(%s, (uint32_t)(%s));\n", es, dst_expr, val_expr);
+    } else if (sw == SW_U64 || sw == SW_I64) {
+        fprintf(o, "    rain_wr_u64_%s(%s, (uint64_t)(%s));\n", es, dst_expr, val_expr);
+    } else if (sw == SW_F32) {
+        fprintf(o, "    rain_wr_f32_%s(%s, %s);\n", es, dst_expr, val_expr);
+    } else if (sw == SW_F64) {
+        fprintf(o, "    rain_wr_f64_%s(%s, %s);\n", es, dst_expr, val_expr);
+    } else if (is_array_type(ft)) {
+        uint32_t alen = array_type_len(ft);
+        uint32_t esz = wire_field_bytes(prog, ft->arg0);
+        char sub_dst[160], sub_val[160];
+        fprintf(o, "    for (uint32_t _wi%u = 0u; _wi%u < %uu; _wi%u++) {\n",
+                depth, depth, alen, depth);
+        snprintf(sub_dst, sizeof(sub_dst), "(%s) + _wi%u * %uu", dst_expr, depth, esz);
+        snprintf(sub_val, sizeof(sub_val), "(%s).data[_wi%u]", val_expr, depth);
+        emit_wire_enc_field_val(o, prog, ft->arg0, is_be, sub_dst, sub_val, depth + 1u);
+        fprintf(o, "    }\n");
+    } else {
+        char fwm[128];
+        c_mangle_name(ft, fwm);
+        fprintf(o, "    rain_wire_enc_%s(%s, %s);\n", fwm, dst_expr, val_expr);
+    }
+}
+
+static void emit_wire_dec_depth(FILE *o, const Program *prog, const TypeRef *ft,
+                                bool is_be, const char *src_expr, const char *lhs_expr,
+                                uint32_t depth) {
+    const char *es = is_be ? "be" : "le";
+    StorageWidth sw = wire_field_storage_width(ft);
+    if (sw == SW_U8) { fprintf(o, "    %s = (%s)[0];\n", lhs_expr, src_expr); }
+    else if (sw == SW_I8) { fprintf(o, "    %s = (int8_t)(%s)[0];\n", lhs_expr, src_expr); }
+    else if (sw == SW_U16) {
+        fprintf(o, "    %s = rain_rd_u16_%s(%s);\n", lhs_expr, es, src_expr);
+    } else if (sw == SW_I16) {
+        fprintf(o, "    %s = (int16_t)rain_rd_u16_%s(%s);\n", lhs_expr, es, src_expr);
+    } else if (sw == SW_U32) {
+        fprintf(o, "    %s = rain_rd_u32_%s(%s);\n", lhs_expr, es, src_expr);
+    } else if (sw == SW_I32) {
+        fprintf(o, "    %s = (int32_t)rain_rd_u32_%s(%s);\n", lhs_expr, es, src_expr);
+    } else if (sw == SW_U64) {
+        fprintf(o, "    %s = rain_rd_u64_%s(%s);\n", lhs_expr, es, src_expr);
+    } else if (sw == SW_I64) {
+        fprintf(o, "    %s = (int64_t)rain_rd_u64_%s(%s);\n", lhs_expr, es, src_expr);
+    } else if (sw == SW_F32) {
+        fprintf(o, "    %s = rain_rd_f32_%s(%s);\n", lhs_expr, es, src_expr);
+    } else if (sw == SW_F64) {
+        fprintf(o, "    %s = rain_rd_f64_%s(%s);\n", lhs_expr, es, src_expr);
+    } else if (is_array_type(ft)) {
+        uint32_t alen = array_type_len(ft);
+        uint32_t esz = wire_field_bytes(prog, ft->arg0);
+        char sub_src[160], sub_lhs[160];
+        fprintf(o, "    for (uint32_t _wd%u = 0u; _wd%u < %uu; _wd%u++) {\n",
+                depth, depth, alen, depth);
+        snprintf(sub_src, sizeof(sub_src), "(%s) + _wd%u * %uu", src_expr, depth, esz);
+        snprintf(sub_lhs, sizeof(sub_lhs), "(%s).data[_wd%u]", lhs_expr, depth);
+        emit_wire_dec_depth(o, prog, ft->arg0, is_be, sub_src, sub_lhs, depth + 1u);
+        fprintf(o, "    }\n");
+    } else {
+        char fwm[128];
+        c_mangle_name(ft, fwm);
+        fprintf(o, "    %s = rain_wire_dec_raw_%s(%s);\n", lhs_expr, fwm, src_expr);
+    }
+}
+
+void emit_wire_decode_field_val(FILE *o, const Program *prog, const TypeRef *ft,
+                                bool is_be, const char *src_expr, const char *lhs_expr) {
+    emit_wire_dec_depth(o, prog, ft, is_be, src_expr, lhs_expr, 0u);
 }
 
 static void emit_wire_enc_dec(FILE *o, const Program *prog, const StructDef *sd,
                               const char *wm, const char *ct) {
-    const char *es = sd->wire_endian == WIRE_BE ? "be" : "le";
+    bool is_be = sd->wire_endian == WIRE_BE;
     fprintf(o, "\nstatic inline void rain_wire_enc_%s(uint8_t *dst, %s v) {\n", wm, ct);
     uint32_t off = 0u;
     for (uint32_t i = 0u; i < sd->field_count; i++) {
         const FieldDef *fd = &sd->fields[i];
-        char fn[96];
+        char fn[96], de[64], ve[128];
         c_safe_ident(fd->name, fn);
-        StorageWidth sw = storage_width_by_name(fd->type_ref->name);
-        if (sw == SW_U8 || sw == SW_I8) {
-            fprintf(o, "    dst[%uu] = (uint8_t)v.%s;\n", off, fn);
-        } else if (sw == SW_U16 || sw == SW_I16) {
-            fprintf(o, "    rain_wr_u16_%s(dst + %uu, (uint16_t)v.%s);\n", es, off, fn);
-        } else if (sw == SW_U32 || sw == SW_I32) {
-            fprintf(o, "    rain_wr_u32_%s(dst + %uu, (uint32_t)v.%s);\n", es, off, fn);
-        } else if (sw == SW_I64) {
-            fprintf(o, "    rain_wr_u64_%s(dst + %uu, (uint64_t)v.%s);\n", es, off, fn);
-        } else if (sw == SW_F32) {
-            fprintf(o, "    rain_wr_f32_%s(dst + %uu, v.%s);\n", es, off, fn);
-        } else if (sw == SW_F64) {
-            fprintf(o, "    rain_wr_f64_%s(dst + %uu, v.%s);\n", es, off, fn);
-        } else {
-            char fwm[128];
-            c_mangle_name(fd->type_ref, fwm);
-            fprintf(o, "    rain_wire_enc_%s(dst + %uu, v.%s);\n", fwm, off, fn);
-        }
+        snprintf(de, sizeof(de), "dst + %uu", off);
+        snprintf(ve, sizeof(ve), "v.%s", fn);
+        emit_wire_enc_field_val(o, prog, fd->type_ref, is_be, de, ve, 0u);
         off += wire_field_bytes(prog, fd->type_ref);
     }
     fprintf(o, "}\nstatic inline %s rain_wire_dec_raw_%s(const uint8_t *src) {\n", ct, wm);
@@ -1660,31 +1833,11 @@ static void emit_wire_enc_dec(FILE *o, const Program *prog, const StructDef *sd,
     off = 0u;
     for (uint32_t i = 0u; i < sd->field_count; i++) {
         const FieldDef *fd = &sd->fields[i];
-        char fn[96];
+        char fn[96], se[64], le[128];
         c_safe_ident(fd->name, fn);
-        StorageWidth sw = storage_width_by_name(fd->type_ref->name);
-        if (sw == SW_U8) { fprintf(o, "    v.%s = src[%uu];\n", fn, off); }
-        else if (sw == SW_I8) { fprintf(o, "    v.%s = (int8_t)src[%uu];\n", fn, off); }
-        else if (sw == SW_U16) {
-            fprintf(o, "    v.%s = rain_rd_u16_%s(src + %uu);\n", fn, es, off);
-        }
-        else if (sw == SW_I16) {
-            fprintf(o, "    v.%s = (int16_t)rain_rd_u16_%s(src + %uu);\n", fn, es, off);
-        } else if (sw == SW_U32) {
-            fprintf(o, "    v.%s = rain_rd_u32_%s(src + %uu);\n", fn, es, off);
-        } else if (sw == SW_I32) {
-            fprintf(o, "    v.%s = (int32_t)rain_rd_u32_%s(src + %uu);\n", fn, es, off);
-        } else if (sw == SW_I64) {
-            fprintf(o, "    v.%s = (int64_t)rain_rd_u64_%s(src + %uu);\n", fn, es, off);
-        } else if (sw == SW_F32) {
-            fprintf(o, "    v.%s = rain_rd_f32_%s(src + %uu);\n", fn, es, off);
-        } else if (sw == SW_F64) {
-            fprintf(o, "    v.%s = rain_rd_f64_%s(src + %uu);\n", fn, es, off);
-        } else {
-            char fwm[128];
-            c_mangle_name(fd->type_ref, fwm);
-            fprintf(o, "    v.%s = rain_wire_dec_raw_%s(src + %uu);\n", fn, fwm, off);
-        }
+        snprintf(se, sizeof(se), "src + %uu", off);
+        snprintf(le, sizeof(le), "v.%s", fn);
+        emit_wire_dec_depth(o, prog, fd->type_ref, is_be, se, le, 0u);
         off += wire_field_bytes(prog, fd->type_ref);
     }
     fprintf(o, "    return v;\n}\n");
@@ -1734,7 +1887,8 @@ static void emit_all_wire_ops(FILE *o, const Program *prog, bool done[], uint32_
     done[idx] = true;
     for (uint32_t f = 0u; f < sd->field_count; f++) {
         const TypeRef *ft = sd->fields[f].type_ref;
-        if (!is_storage_width_type(ft)) {
+        while (is_array_type(ft)) { ft = ft->arg0; }
+        if (wire_field_storage_width(ft) == SW_NONE) {
             for (uint32_t j = 0u; j < prog->struct_count; j++) {
                 if (strcmp(prog->structs[j].name, ft->name) == 0) {
                     emit_all_wire_ops(o, prog, done, j, d + 1u);
@@ -1790,4 +1944,43 @@ void emit_runtime_preamble(RainArena *arena, FILE *o, const Program *prog,
         emit_list_ops_for(o, prog, tc.lists[i], tc.list_types[i]);
     }
     fprintf(o, "\n");
+}
+
+void emit_all_array_trait_ops(FILE *o, const Program *prog, const MapSetTable *mst) {
+    assert(o != NULL);
+    assert(prog != NULL);
+    assert(mst != NULL);
+    for (uint32_t i = 0u; i < mst->arr_count; i++) {
+        const TypeRef *aty = mst->arr_types[i];
+        const TypeRef *ety = aty->arg0;
+        uint32_t alen = array_type_len(aty);
+        char act[128], sym[160], esym[160];
+        c_type_name(aty, act);
+        if (type_implements_trait(prog, "Eq", aty)) {
+            resolve_trait_c_symbol(prog, "Eq", aty, "eq", sym);
+            resolve_trait_c_symbol(prog, "Eq", ety, "eq", esym);
+            fprintf(o, "static inline bool %s(const %s *a, const %s *b) {\n"
+                       "    for (uint32_t i = 0u; i < %uu; i++) {\n"
+                       "        if (!%s(&a->data[i], &b->data[i])) return false;\n    }\n"
+                       "    return true;\n}\n", sym, act, act, alen, esym);
+        }
+        if (type_implements_trait(prog, "Hash", aty)) {
+            resolve_trait_c_symbol(prog, "Hash", aty, "hash", sym);
+            resolve_trait_c_symbol(prog, "Hash", ety, "hash", esym);
+            fprintf(o, "static inline int64_t %s(const %s *a) {\n"
+                       "    uint64_t h = 14695981039346656037ull;\n"
+                       "    for (uint32_t i = 0u; i < %uu; i++) {\n"
+                       "        h = rain_mix_u64(h ^ (uint64_t)%s(&a->data[i]));\n    }\n"
+                       "    return (int64_t)h;\n}\n", sym, act, alen, esym);
+        }
+        if (type_implements_trait(prog, "Ord", aty)) {
+            resolve_trait_c_symbol(prog, "Ord", aty, "cmp", sym);
+            resolve_trait_c_symbol(prog, "Ord", ety, "cmp", esym);
+            fprintf(o, "static inline int64_t %s(const %s *a, const %s *b) {\n"
+                       "    for (uint32_t i = 0u; i < %uu; i++) {\n"
+                       "        int64_t c = %s(&a->data[i], &b->data[i]);\n"
+                       "        if (c != 0LL) return c;\n    }\n"
+                       "    return 0LL;\n}\n", sym, act, act, alen, esym);
+        }
+    }
 }

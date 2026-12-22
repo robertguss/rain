@@ -49,6 +49,9 @@ HI_MODE_MAP = {
 GUARD_KEYWORDS = {"if", "while", "for", "else"}
 ASSIGN_OPS = {"=", "+=", "-=", "+%=", "-%="}
 DECL_PREFIXES = {"fn", "struct", "enum", "trait", "impl"}
+SCALAR_TYPE_NAMES = {
+    "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
+}
 NON_INDEX_PREV = {
     "spawn", "impl", "fn", "struct", "enum", "trait", "return", "let", "var",
     "if", "while", "for", "match", "in", "else", "yield", "try", "and", "or",
@@ -112,8 +115,21 @@ def cert_to_lean(cert: Dict[str, Any]) -> str:
         rv = vid("rhs_var")
         edges = encode_edges(cert.get("luf_edges", []), var_ids)
         return (
-            f"RainCore.WuffsCert.arithSafe {op} {a_lo} {a_hi} "
-            f"{b_lo} {b_hi} {lv} {rv} {edges}"
+            f"RainCore.WuffsCert.check (RainCore.WuffsCert.arithSafe {op} "
+            f"{a_lo} {a_hi} {b_lo} {b_hi} {lv} {rv} {edges})"
+        )
+
+    if kind == "bounded_arith_safe":
+        op = OP_MAP[cert["op"]]
+        a_lo = lean_int(cert["a_lo"])
+        a_hi = lean_int(cert["a_hi"])
+        b_lo = lean_int(cert["b_lo"])
+        b_hi = lean_int(cert["b_hi"])
+        w_lo = lean_int(cert["w_lo"])
+        w_hi = lean_int(cert["w_hi"])
+        return (
+            f"RainCore.checkBoundedArith {op} {a_lo} {a_hi} "
+            f"{b_lo} {b_hi} {w_lo} {w_hi}"
         )
 
     if kind == "width_fits":
@@ -121,7 +137,10 @@ def cert_to_lean(cert: Dict[str, Any]) -> str:
         v_hi = lean_int(cert["v_hi"])
         w_lo = lean_int(cert["w_lo"])
         w_hi = lean_int(cert["w_hi"])
-        return f"RainCore.WuffsCert.widthFits {v_lo} {v_hi} {w_lo} {w_hi}"
+        return (
+            f"RainCore.WuffsCert.check "
+            f"(RainCore.WuffsCert.widthFits {v_lo} {v_hi} {w_lo} {w_hi})"
+        )
 
     if kind == "index_bounds":
         i_lo = lean_int(cert["i_lo"])
@@ -135,8 +154,8 @@ def cert_to_lean(cert: Dict[str, Any]) -> str:
         tgap = lean_int(cert.get("trans_gap", 0))
         edges = encode_edges(cert.get("luf_edges", []), var_ids)
         return (
-            f"RainCore.WuffsCert.indexBounds {i_lo} {i_hi} {len_lo} {mode} "
-            f"{iv} {av} {eoff} {roff} {tgap} {edges}"
+            f"RainCore.WuffsCert.check (RainCore.WuffsCert.indexBounds "
+            f"{i_lo} {i_hi} {len_lo} {mode} {iv} {av} {eoff} {roff} {tgap} {edges})"
         )
 
     if kind == "subslice_bounds":
@@ -168,9 +187,9 @@ def cert_to_lean(cert: Dict[str, Any]) -> str:
         oe = encode_edges(raw_ord, var_ids)
         he = encode_edges(raw_hi, var_ids)
         return (
-            f"RainCore.WuffsCert.subsliceBounds {s_lo} {s_hi} {e_lo} {e_hi} "
-            f"{len_lo} {need} {ord_m} {hi_m} {sv} {ev} {oa} {ha} "
-            f"{soff} {eoff} {oro} {hro} {oe} {he}"
+            f"RainCore.WuffsCert.check (RainCore.WuffsCert.subsliceBounds "
+            f"{s_lo} {s_hi} {e_lo} {e_hi} {len_lo} {need} {ord_m} {hi_m} "
+            f"{sv} {ev} {oa} {ha} {soff} {eoff} {oro} {hro} {oe} {he})"
         )
 
     raise ValueError(f"unknown certificate kind: {kind!r}")
@@ -282,6 +301,12 @@ def scan_source_sites(
             t_idx = i + 2
             if toks[t_idx][1] in ("read", "inout", "take") and t_idx + 1 < n:
                 t_idx += 1
+                if (
+                    t_idx + 3 < n
+                    and toks[t_idx][0] == "["
+                    and toks[t_idx + 2][0] == "]"
+                ):
+                    t_idx += 3
             if toks[t_idx][1] in ("Arena", "FrozenArena"):
                 arena_vars.add(text)
         if kind == "{":
@@ -305,24 +330,32 @@ def scan_source_sites(
             if is_base_expr and not is_decl_generic and not is_arena:
                 j = i + 1
                 bdepth = 1
+                pdepth = 0
                 has_dotdot = False
+                has_array_sep = False
                 while j < n and bdepth > 0:
-                    if toks[j][0] == "[":
+                    tk_j = toks[j][0]
+                    if tk_j == "[":
                         bdepth += 1
-                    elif toks[j][0] == "]":
+                    elif tk_j == "]":
                         bdepth -= 1
-                    elif toks[j][0] == ".." and bdepth == 1:
+                    elif tk_j == "(":
+                        pdepth += 1
+                    elif tk_j == ")" and pdepth > 0:
+                        pdepth -= 1
+                    elif tk_j == ".." and bdepth == 1 and pdepth == 0:
                         has_dotdot = True
+                    elif tk_j in (";", ",") and bdepth == 1 and pdepth == 0:
+                        has_array_sep = True
                     j += 1
                 after = toks[j][0] if j < n else ""
                 first_in = toks[i + 1] if i + 1 < n else ("", "", 0, 0)
-                is_type_call = (
-                    not has_dotdot
-                    and after == "("
-                    and first_in[0] == "ID"
-                    and first_in[1][:1].isupper()
+                first_is_type = first_in[0] == "[" or (
+                    first_in[0] == "ID"
+                    and (first_in[1][:1].isupper() or first_in[1] in SCALAR_TYPE_NAMES)
                 )
-                if not is_type_call and j > i + 2:
+                is_type_call = not has_dotdot and after == "(" and first_is_type
+                if not is_type_call and not has_array_sep and j > i + 2:
                     skind = "subslice_bounds" if has_dotdot else "index_bounds"
                     sites.append((skind, line, col))
         i += 1
@@ -483,19 +516,19 @@ def verify_cert_file(
     lean_lines = [
         "import RainCore",
         "",
-        "def certs : List (Nat × RainCore.WuffsCert) := [",
+        "def certChecks : List (Nat × Bool) := [",
         ",\n".join(terms),
         "]",
         "",
         "def main : IO UInt32 := do",
         "  let mut failed : Nat := 0",
-        "  for (idx, cert) in certs do",
-        "    if !(RainCore.WuffsCert.check cert) then",
+        "  for (idx, ok) in certChecks do",
+        "    if !ok then",
         '      IO.eprintln s!"FAIL cert #{idx}"',
         "      failed := failed + 1",
         "  if failed > 0 then",
         "    return 1",
-        '  IO.println s!"VERIFIED {certs.length}"',
+        '  IO.println s!"VERIFIED {certChecks.length}"',
         "  return 0",
         "",
     ]

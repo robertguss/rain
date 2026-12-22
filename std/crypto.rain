@@ -3,268 +3,90 @@ module Crypto
 derive(Eq)
 pub enum CryptoError {
     InputTooLarge,
+    InvalidHex,
     Oom
 }
 
-const MASK32: Int = 4294967295
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+const HEX_DEC_LUT: [i8; 256] = [
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1, -1, -1, -1,
+    -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
+]
 
 fn crypto_oom(code: Int) -> CryptoError {
+    _ = code
     return CryptoError.Oom
 }
 
-fn rotr32(x: Int, n: Int) -> Int {
-    let u = x & MASK32
-    let r = u >> n
-    let l = (u << (32 -% n)) & MASK32
-    return r | l
+fn rotr32(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32 -% n))
 }
 
-fn rotl32(x: Int, n: Int) -> Int {
-    let u = x & MASK32
-    let l = (u << n) & MASK32
-    let r = u >> (32 -% n)
-    return l | r
-}
-
-fn sha256_k(i: Int) -> Int {
-    if i < 16 {
-        if i == 0 {
-            return 1116352408
-        }
-        if i == 1 {
-            return 1899447441
-        }
-        if i == 2 {
-            return 3049323471
-        }
-        if i == 3 {
-            return 3921009573
-        }
-        if i == 4 {
-            return 961987163
-        }
-        if i == 5 {
-            return 1508970993
-        }
-        if i == 6 {
-            return 2453635748
-        }
-        if i == 7 {
-            return 2870763221
-        }
-        if i == 8 {
-            return 3624381080
-        }
-        if i == 9 {
-            return 310598401
-        }
-        if i == 10 {
-            return 607225278
-        }
-        if i == 11 {
-            return 1426881987
-        }
-        if i == 12 {
-            return 1925078388
-        }
-        if i == 13 {
-            return 2162078206
-        }
-        if i == 14 {
-            return 2614888103
-        }
-        return 3248222580
-    }
-    if i < 32 {
-        if i == 16 {
-            return 3835390401
-        }
-        if i == 17 {
-            return 4022224774
-        }
-        if i == 18 {
-            return 264347078
-        }
-        if i == 19 {
-            return 604807628
-        }
-        if i == 20 {
-            return 770255983
-        }
-        if i == 21 {
-            return 1249150122
-        }
-        if i == 22 {
-            return 1555081692
-        }
-        if i == 23 {
-            return 1996064986
-        }
-        if i == 24 {
-            return 2554220882
-        }
-        if i == 25 {
-            return 2821834349
-        }
-        if i == 26 {
-            return 2952996808
-        }
-        if i == 27 {
-            return 3210313671
-        }
-        if i == 28 {
-            return 3336571891
-        }
-        if i == 29 {
-            return 3584528711
-        }
-        if i == 30 {
-            return 113926993
-        }
-        return 338241895
-    }
-    if i < 48 {
-        if i == 32 {
-            return 666307205
-        }
-        if i == 33 {
-            return 773529912
-        }
-        if i == 34 {
-            return 1294757372
-        }
-        if i == 35 {
-            return 1396182291
-        }
-        if i == 36 {
-            return 1695183700
-        }
-        if i == 37 {
-            return 1986661051
-        }
-        if i == 38 {
-            return 2177026350
-        }
-        if i == 39 {
-            return 2456956037
-        }
-        if i == 40 {
-            return 2730485921
-        }
-        if i == 41 {
-            return 2820302411
-        }
-        if i == 42 {
-            return 3259730800
-        }
-        if i == 43 {
-            return 3345764771
-        }
-        if i == 44 {
-            return 3516065817
-        }
-        if i == 45 {
-            return 3600352804
-        }
-        if i == 46 {
-            return 4094571909
-        }
-        return 275423344
-    }
-    if i == 48 {
-        return 430227734
-    }
-    if i == 49 {
-        return 506948616
-    }
-    if i == 50 {
-        return 659060556
-    }
-    if i == 51 {
-        return 883997877
-    }
-    if i == 52 {
-        return 958139571
-    }
-    if i == 53 {
-        return 1322822218
-    }
-    if i == 54 {
-        return 1537002063
-    }
-    if i == 55 {
-        return 1747873779
-    }
-    if i == 56 {
-        return 1955562222
-    }
-    if i == 57 {
-        return 2024104815
-    }
-    if i == 58 {
-        return 2227730452
-    }
-    if i == 59 {
-        return 2361852424
-    }
-    if i == 60 {
-        return 2428436474
-    }
-    if i == 61 {
-        return 2756734187
-    }
-    if i == 62 {
-        return 3204031479
-    }
-    return 3329325298
+fn rotl32(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> (32 -% n))
 }
 
 value struct Sha256State {
-    h0: Int,
-    h1: Int,
-    h2: Int,
-    h3: Int,
-    h4: Int,
-    h5: Int,
-    h6: Int,
-    h7: Int
+    h0: u32,
+    h1: u32,
+    h2: u32,
+    h3: u32,
+    h4: u32,
+    h5: u32,
+    h6: u32,
+    h7: u32
 }
 
 fn sha256_init() -> Sha256State {
-    return Sha256State { h0: 1779033703, h1: 3144134277, h2: 1013904242, h3: 2773480762, h4: 1359893119, h5: 2600822924, h6: 528734635, h7: 1541459225 }
+    return Sha256State { h0: 0x6a09e667, h1: 0xbb67ae85, h2: 0x3c6ef372, h3: 0xa54ff53a, h4: 0x510e527f, h5: 0x9b05688c, h6: 0x1f83d9ab, h7: 0x5be0cd19 }
 }
 
-fn sha256_compress[r](st: Sha256State, blk: Slice(r), off: Int, w: inout List(Int)) -> Sha256State {
+fn sha256_compress[r](st: Sha256State, blk: Slice(r), off: Int, w: inout [u32; 64]) -> Sha256State {
     let blen = slice_len(blk)
-    let wlen = list_len(read w)
-    if wlen < 64 {
-        return st
-    }
     for i in 0 .. 16 {
         let p0 = off +% (i *% 4)
         let p1 = p0 +% 1
         let p2 = p0 +% 2
         let p3 = p0 +% 3
-        var word = 0
+        var word: u32 = 0
         if p0 >= 0 and p0 < blen and p1 >= 0 and p1 < blen and p2 >= 0 and p2 < blen and p3 >= 0 and p3 < blen {
-            let b0 = blk[p0]
-            let b1 = blk[p1]
-            let b2 = blk[p2]
-            let b3 = blk[p3]
-            word = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & MASK32
+            let b0 = u32(blk[p0])
+            let b1 = u32(blk[p1])
+            let b2 = u32(blk[p2])
+            let b3 = u32(blk[p3])
+            word = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
         }
         w[i] = word
     }
     for i in 16 .. 64 {
-        let j15 = i - 15
-        let j2 = i - 2
-        let j16 = i - 16
-        let j7 = i - 7
-        let w15 = w[j15]
-        let w2 = w[j2]
-        let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ ((w15 & MASK32) >> 3)
-        let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ ((w2 & MASK32) >> 10)
-        w[i] = (w[j16] +% s0 +% w[j7] +% s1) & MASK32
+        let w15 = w[i - 15]
+        let w2 = w[i - 2]
+        let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+        let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+        w[i] = w[i - 16] +% s0 +% w[i - 7] +% s1
     }
     var a = st.h0
     var b = st.h1
@@ -276,30 +98,74 @@ fn sha256_compress[r](st: Sha256State, blk: Slice(r), off: Int, w: inout List(In
     var h = st.h7
     for i in 0 .. 64 {
         let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
-        let ch = (e & f) ^ (((~e) & MASK32) & g)
-        let wi = w[i]
-        let t1 = (h +% s1 +% ch +% sha256_k(i) +% wi) & MASK32
+        let ch = (e & f) ^ ((~e) & g)
+        let t1 = h +% s1 +% ch +% SHA256_K[i] +% w[i]
         let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
         let maj = (a & b) ^ (a & c) ^ (b & c)
-        let t2 = (s0 +% maj) & MASK32
+        let t2 = s0 +% maj
         h = g
         g = f
         f = e
-        e = (d +% t1) & MASK32
+        e = d +% t1
         d = c
         c = b
         b = a
-        a = (t1 +% t2) & MASK32
+        a = t1 +% t2
     }
-    return Sha256State { h0: (st.h0 +% a) & MASK32, h1: (st.h1 +% b) & MASK32, h2: (st.h2 +% c) & MASK32, h3: (st.h3 +% d) & MASK32, h4: (st.h4 +% e) & MASK32, h5: (st.h5 +% f) & MASK32, h6: (st.h6 +% g) & MASK32, h7: (st.h7 +% h) & MASK32 }
+    return Sha256State { h0: st.h0 +% a, h1: st.h1 +% b, h2: st.h2 +% c, h3: st.h3 +% d, h4: st.h4 +% e, h5: st.h5 +% f, h6: st.h6 +% g, h7: st.h7 +% h }
 }
 
-fn push_u32_be(out: inout ByteBuf, v: Int) -> Result(Unit, CryptoError) {
-    try map_err(buf_push_byte(inout out, (v >> 24) & 255), crypto_oom)
-    try map_err(buf_push_byte(inout out, (v >> 16) & 255), crypto_oom)
-    try map_err(buf_push_byte(inout out, (v >> 8) & 255), crypto_oom)
-    try map_err(buf_push_byte(inout out, v & 255), crypto_oom)
-    return ok(())
+fn build_md_pad[r](s: Slice(r), split: Int, bit_len: u64, tail: inout [u8; 128]) -> Int {
+    let n = slice_len(s)
+    let rem = n -% split
+    for j in 0 .. 64 {
+        if j < rem {
+            let pos = split +% j
+            if pos >= 0 and pos < n {
+                tail[j] = u8(s[pos])
+            }
+        }
+    }
+    if rem >= 0 and rem < 64 {
+        tail[rem] = 0x80
+    }
+    var len_off = 56
+    var pad_len = 64
+    if rem >= 56 {
+        len_off = 120
+        pad_len = 128
+    }
+    let hi = truncate(u32, bit_len >> 32)
+    let lo = truncate(u32, bit_len)
+    if len_off >= 0 and len_off <= 120 {
+        tail[len_off] = truncate(u8, hi >> 24)
+        tail[len_off + 1] = truncate(u8, hi >> 16)
+        tail[len_off + 2] = truncate(u8, hi >> 8)
+        tail[len_off + 3] = truncate(u8, hi)
+        tail[len_off + 4] = truncate(u8, lo >> 24)
+        tail[len_off + 5] = truncate(u8, lo >> 16)
+        tail[len_off + 6] = truncate(u8, lo >> 8)
+        tail[len_off + 7] = truncate(u8, lo)
+    }
+    return pad_len
+}
+
+fn put_u32_be_32(out: inout [u8; 32], off: Int, v: u32) -> Unit {
+    if off >= 0 and off <= 28 {
+        out[off] = truncate(u8, v >> 24)
+        out[off + 1] = truncate(u8, v >> 16)
+        out[off + 2] = truncate(u8, v >> 8)
+        out[off + 3] = truncate(u8, v)
+    }
+}
+
+fn put_u32_be_20(out: inout [u8; 20], off: Int, v: u32) -> Unit {
+    if off >= 0 and off <= 16 {
+        out[off] = truncate(u8, v >> 24)
+        out[off + 1] = truncate(u8, v >> 16)
+        out[off + 2] = truncate(u8, v >> 8)
+        out[off + 3] = truncate(u8, v)
+    }
 }
 
 fn sha256_prefixed[rp, r](prefix: Slice(rp), s: Slice(r)) -> Result(Bytes, CryptoError) {
@@ -308,52 +174,38 @@ fn sha256_prefixed[rp, r](prefix: Slice(rp), s: Slice(r)) -> Result(Bytes, Crypt
     if plen != 0 and plen != 64 {
         return err(CryptoError.InputTooLarge)
     }
-    let bit_len = (n +% plen) *% 8
-    with var w = try map_err(list_new(Int, 64), crypto_oom) {
-        for i in 0 .. 64 {
-            _ = i
-            _ = try map_err(list_push(inout w, 0), crypto_oom)
-        }
-        var st = sha256_init()
-        if plen == 64 {
-            st = sha256_compress(st, prefix, 0, inout w)
-        }
-        let split = n -% (n & 63)
-        var off = 0
-        while off < split {
-            st = sha256_compress(st, s, off, inout w)
-            off = off +% 64
-        }
-        with var tail = try map_err(buf_new(128), crypto_oom) {
-            if split < 0 or split > n {
-                return err(CryptoError.InputTooLarge)
-            }
-            try map_err(buf_append_slice(inout tail, s[split .. n]), crypto_oom)
-            try map_err(buf_push_byte(inout tail, 128), crypto_oom)
-            while (buf_len(read tail) & 63) != 56 {
-                try map_err(buf_push_byte(inout tail, 0), crypto_oom)
-            }
-            try push_u32_be(inout tail, (bit_len >> 32) & MASK32)
-            try push_u32_be(inout tail, bit_len & MASK32)
-            let padded = try map_err(buf_slice(read tail, 0, buf_len(read tail)), crypto_oom)
-            st = sha256_compress(st, padded, 0, inout w)
-            if slice_len(padded) == 128 {
-                st = sha256_compress(st, padded, 64, inout w)
-            }
-        } close buf_free(take tail)
-        with var dig = try map_err(buf_new(32), crypto_oom) {
-            try push_u32_be(inout dig, st.h0)
-            try push_u32_be(inout dig, st.h1)
-            try push_u32_be(inout dig, st.h2)
-            try push_u32_be(inout dig, st.h3)
-            try push_u32_be(inout dig, st.h4)
-            try push_u32_be(inout dig, st.h5)
-            try push_u32_be(inout dig, st.h6)
-            try push_u32_be(inout dig, st.h7)
-            let sl = try map_err(buf_slice(read dig, 0, 32), crypto_oom)
-            return map_err(bytes_from_slice(sl), crypto_oom)
-        } close buf_free(take dig)
-    } close list_free(take w)
+    let bit_len = u64(n + plen) *% 8
+    var w: [u32; 64] = [0; 64]
+    var st = sha256_init()
+    if plen == 64 {
+        st = sha256_compress(st, prefix, 0, inout w)
+    }
+    let split = n -% (n & 63)
+    if split < 0 or split > n {
+        return err(CryptoError.InputTooLarge)
+    }
+    var off = 0
+    while off < split {
+        st = sha256_compress(st, s, off, inout w)
+        off = off +% 64
+    }
+    var tail: [u8; 128] = [0; 128]
+    let pad_len = build_md_pad(s, split, bit_len, inout tail)
+    let padded = tail[0 .. 128]
+    st = sha256_compress(st, padded, 0, inout w)
+    if pad_len == 128 {
+        st = sha256_compress(st, padded, 64, inout w)
+    }
+    var dig: [u8; 32] = [0; 32]
+    put_u32_be_32(inout dig, 0, st.h0)
+    put_u32_be_32(inout dig, 4, st.h1)
+    put_u32_be_32(inout dig, 8, st.h2)
+    put_u32_be_32(inout dig, 12, st.h3)
+    put_u32_be_32(inout dig, 16, st.h4)
+    put_u32_be_32(inout dig, 20, st.h5)
+    put_u32_be_32(inout dig, 24, st.h6)
+    put_u32_be_32(inout dig, 28, st.h7)
+    return map_err(bytes_from_slice(dig[0 .. 32]), crypto_oom)
 }
 
 pub fn sha256[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
@@ -386,6 +238,36 @@ pub fn hex_encode[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
     } close buf_free(take out)
 }
 
+pub fn hex_decode[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
+    let n = slice_len(s)
+    if (n & 1) != 0 {
+        return err(CryptoError.InvalidHex)
+    }
+    if n == 0 {
+        return ok("")
+    }
+    if n > 16777216 {
+        return err(CryptoError.InputTooLarge)
+    }
+    let pairs = n >> 1
+    with var out = try map_err(buf_new(pairs), crypto_oom) {
+        for k in 0 .. pairs {
+            let idx = k * 2
+            if idx >= 0 and idx + 1 < n {
+                let hi = HEX_DEC_LUT[s[idx]]
+                let lo = HEX_DEC_LUT[s[idx + 1]]
+                if hi < 0 or lo < 0 {
+                    return err(CryptoError.InvalidHex)
+                }
+                let byte_val = (i64(hi) << 4) | i64(lo)
+                try map_err(buf_push_byte(inout out, byte_val), crypto_oom)
+            }
+        }
+        let sl = try map_err(buf_slice(read out, 0, buf_len(read out)), crypto_oom)
+        return map_err(bytes_from_slice(sl), crypto_oom)
+    } close buf_free(take out)
+}
+
 pub fn sha256_hex[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
     let raw = try sha256(s)
     let sl = try map_err(bytes_slice(read raw, 0, bytes_len(read raw)), crypto_oom)
@@ -393,34 +275,31 @@ pub fn sha256_hex[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
 }
 
 value struct Sha1State {
-    h0: Int,
-    h1: Int,
-    h2: Int,
-    h3: Int,
-    h4: Int
+    h0: u32,
+    h1: u32,
+    h2: u32,
+    h3: u32,
+    h4: u32
 }
 
 fn sha1_init() -> Sha1State {
-    return Sha1State { h0: 1732584193, h1: 4023233417, h2: 2562383102, h3: 271733878, h4: 3285377520 }
+    return Sha1State { h0: 0x67452301, h1: 0xefcdab89, h2: 0x98badcfe, h3: 0x10325476, h4: 0xc3d2e1f0 }
 }
 
-fn sha1_compress[r](st: Sha1State, blk: Slice(r), off: Int, w: inout List(Int)) -> Sha1State {
+fn sha1_compress[r](st: Sha1State, blk: Slice(r), off: Int, w: inout [u32; 80]) -> Sha1State {
     let blen = slice_len(blk)
-    if list_len(read w) < 80 {
-        return st
-    }
     for i in 0 .. 16 {
         let p0 = off +% (i *% 4)
         let p1 = p0 +% 1
         let p2 = p0 +% 2
         let p3 = p0 +% 3
-        var word = 0
+        var word: u32 = 0
         if p0 >= 0 and p0 < blen and p1 >= 0 and p1 < blen and p2 >= 0 and p2 < blen and p3 >= 0 and p3 < blen {
-            let b0 = blk[p0]
-            let b1 = blk[p1]
-            let b2 = blk[p2]
-            let b3 = blk[p3]
-            word = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & MASK32
+            let b0 = u32(blk[p0])
+            let b1 = u32(blk[p1])
+            let b2 = u32(blk[p2])
+            let b3 = u32(blk[p3])
+            word = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
         }
         w[i] = word
     }
@@ -434,73 +313,59 @@ fn sha1_compress[r](st: Sha1State, blk: Slice(r), off: Int, w: inout List(Int)) 
     var d = st.h3
     var e = st.h4
     for i in 0 .. 80 {
-        var f = 0
-        var k = 0
+        var f: u32 = 0
+        var k: u32 = 0
         if i < 20 {
-            f = (b & c) | (((~b) & MASK32) & d)
-            k = 1518500249
+            f = (b & c) | ((~b) & d)
+            k = 0x5a827999
         } else if i < 40 {
             f = b ^ c ^ d
-            k = 1859775393
+            k = 0x6ed9eba1
         } else if i < 60 {
             f = (b & c) | (b & d) | (c & d)
-            k = 2400959708
+            k = 0x8f1bbcdc
         } else {
             f = b ^ c ^ d
-            k = 3395469782
+            k = 0xca62c1d6
         }
-        let temp = (rotl32(a, 5) +% f +% e +% k +% w[i]) & MASK32
+        let temp = rotl32(a, 5) +% f +% e +% k +% w[i]
         e = d
         d = c
         c = rotl32(b, 30)
         b = a
         a = temp
     }
-    return Sha1State { h0: (st.h0 +% a) & MASK32, h1: (st.h1 +% b) & MASK32, h2: (st.h2 +% c) & MASK32, h3: (st.h3 +% d) & MASK32, h4: (st.h4 +% e) & MASK32 }
+    return Sha1State { h0: st.h0 +% a, h1: st.h1 +% b, h2: st.h2 +% c, h3: st.h3 +% d, h4: st.h4 +% e }
 }
 
 pub fn sha1[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
     let n = slice_len(s)
-    let bit_len = n *% 8
-    with var w = try map_err(list_new(Int, 80), crypto_oom) {
-        for i in 0 .. 80 {
-            _ = i
-            _ = try map_err(list_push(inout w, 0), crypto_oom)
-        }
-        var st = sha1_init()
-        let split = n -% (n & 63)
-        var off = 0
-        while off < split {
-            st = sha1_compress(st, s, off, inout w)
-            off = off +% 64
-        }
-        with var tail = try map_err(buf_new(128), crypto_oom) {
-            if split < 0 or split > n {
-                return err(CryptoError.InputTooLarge)
-            }
-            try map_err(buf_append_slice(inout tail, s[split .. n]), crypto_oom)
-            try map_err(buf_push_byte(inout tail, 128), crypto_oom)
-            while (buf_len(read tail) & 63) != 56 {
-                try map_err(buf_push_byte(inout tail, 0), crypto_oom)
-            }
-            try push_u32_be(inout tail, (bit_len >> 32) & MASK32)
-            try push_u32_be(inout tail, bit_len & MASK32)
-            let padded = try map_err(buf_slice(read tail, 0, buf_len(read tail)), crypto_oom)
-            st = sha1_compress(st, padded, 0, inout w)
-            if slice_len(padded) == 128 {
-                st = sha1_compress(st, padded, 64, inout w)
-            }
-        } close buf_free(take tail)
-        with var dig = try map_err(buf_new(20), crypto_oom) {
-            try push_u32_be(inout dig, st.h0)
-            try push_u32_be(inout dig, st.h1)
-            try push_u32_be(inout dig, st.h2)
-            try push_u32_be(inout dig, st.h3)
-            try push_u32_be(inout dig, st.h4)
-            let sl = try map_err(buf_slice(read dig, 0, 20), crypto_oom)
-            return map_err(bytes_from_slice(sl), crypto_oom)
-        } close buf_free(take dig)
-    } close list_free(take w)
+    let bit_len = u64(n) *% 8
+    var w: [u32; 80] = [0; 80]
+    var st = sha1_init()
+    let split = n -% (n & 63)
+    if split < 0 or split > n {
+        return err(CryptoError.InputTooLarge)
+    }
+    var off = 0
+    while off < split {
+        st = sha1_compress(st, s, off, inout w)
+        off = off +% 64
+    }
+    var tail: [u8; 128] = [0; 128]
+    let pad_len = build_md_pad(s, split, bit_len, inout tail)
+    let padded = tail[0 .. 128]
+    st = sha1_compress(st, padded, 0, inout w)
+    if pad_len == 128 {
+        st = sha1_compress(st, padded, 64, inout w)
+    }
+    var dig: [u8; 20] = [0; 20]
+    put_u32_be_20(inout dig, 0, st.h0)
+    put_u32_be_20(inout dig, 4, st.h1)
+    put_u32_be_20(inout dig, 8, st.h2)
+    put_u32_be_20(inout dig, 12, st.h3)
+    put_u32_be_20(inout dig, 16, st.h4)
+    return map_err(bytes_from_slice(dig[0 .. 20]), crypto_oom)
 }
 
 pub fn sha1_hex[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
@@ -510,40 +375,39 @@ pub fn sha1_hex[r](s: Slice(r)) -> Result(Bytes, CryptoError) {
 }
 
 pub fn hmac_sha256[rk, rm](key: Slice(rk), msg: Slice(rm)) -> Result(Bytes, CryptoError) {
-    with var kblock = try map_err(buf_new(64), crypto_oom) {
-        if slice_len(key) > 64 {
-            let hk = try sha256(key)
-            try map_err(buf_append_bytes(inout kblock, read hk), crypto_oom)
-        } else {
-            try map_err(buf_append_slice(inout kblock, key), crypto_oom)
-        }
-        while buf_len(read kblock) < 64 {
-            try map_err(buf_push_byte(inout kblock, 0), crypto_oom)
-        }
-        with var inner = try map_err(buf_new(64), crypto_oom) {
-            for i in 0 .. 64 {
-                var kb = 0
-                if i < buf_len(read kblock) {
-                    kb = kblock[i]
-                }
-                try map_err(buf_push_byte(inout inner, kb ^ 54), crypto_oom)
+    var kblock: [u8; 64] = [0; 64]
+    let klen = slice_len(key)
+    if klen > 64 {
+        let hk = try sha256(key)
+        let hsl = try map_err(bytes_slice(read hk, 0, bytes_len(read hk)), crypto_oom)
+        let hn = slice_len(hsl)
+        for i in 0 .. 32 {
+            if i < hn {
+                kblock[i] = u8(hsl[i])
             }
-            let in_sl = try map_err(buf_slice(read inner, 0, buf_len(read inner)), crypto_oom)
-            let in_hash = try sha256_prefixed(in_sl, msg)
-            with var outer = try map_err(buf_new(96), crypto_oom) {
-                for i in 0 .. 64 {
-                    var kb = 0
-                    if i < buf_len(read kblock) {
-                        kb = kblock[i]
-                    }
-                    try map_err(buf_push_byte(inout outer, kb ^ 92), crypto_oom)
-                }
-                try map_err(buf_append_bytes(inout outer, read in_hash), crypto_oom)
-                let out_sl = try map_err(buf_slice(read outer, 0, buf_len(read outer)), crypto_oom)
-                return sha256(out_sl)
-            } close buf_free(take outer)
-        } close buf_free(take inner)
-    } close buf_free(take kblock)
+        }
+    } else {
+        for i in 0 .. 64 {
+            if i < klen {
+                kblock[i] = u8(key[i])
+            }
+        }
+    }
+    var ipad: [u8; 64] = [0; 64]
+    var opad: [u8; 96] = [0; 96]
+    for i in 0 .. 64 {
+        ipad[i] = kblock[i] ^ 0x36
+        opad[i] = kblock[i] ^ 0x5c
+    }
+    let in_hash = try sha256_prefixed(ipad[0 .. 64], msg)
+    let in_sl = try map_err(bytes_slice(read in_hash, 0, bytes_len(read in_hash)), crypto_oom)
+    let in_n = slice_len(in_sl)
+    for i in 0 .. 32 {
+        if i < in_n {
+            opad[64 + i] = u8(in_sl[i])
+        }
+    }
+    return sha256(opad[0 .. 96])
 }
 
 pub fn hmac_sha256_hex[rk, rm](key: Slice(rk), msg: Slice(rm)) -> Result(Bytes, CryptoError) {
@@ -563,6 +427,9 @@ fn crypto_err_code(e: CryptoError) -> Int {
         }
         CryptoError.Oom => {
             return 2
+        }
+        CryptoError.InvalidHex => {
+            return 3
         }
     }
 }
@@ -605,5 +472,16 @@ test "std crypto nist sha256 and rfc4231 hmac vectors" {
     expect(bytes_eq(read s1_448, "84983e441c3bd26ebaae4aa1f95129e5e54670f1"))
     let s1_ws = try map_err(sha1_hex(str_slice("dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11")), crypto_err_code)
     expect(bytes_eq(read s1_ws, "b37a4f2cc0624f1690f64606cf385945b2bec4ea"))
+    let d_empty = try map_err(hex_decode(str_slice("")), crypto_err_code)
+    expect(bytes_eq(read d_empty, ""))
+    let d_mixed = try map_err(hex_decode(str_slice("48656c6C6F21")), crypto_err_code)
+    expect(bytes_eq(read d_mixed, "Hello!"))
+    let raw_sha = try map_err(sha256(str_slice("abc")), crypto_err_code)
+    let h_sl = try bytes_slice(read h_abc, 0, bytes_len(read h_abc))
+    let dec_sha = try map_err(hex_decode(h_sl), crypto_err_code)
+    expect(bytes_eq(read raw_sha, read dec_sha))
+    expect_eq(crypto_err_code(unwrap_err_or(hex_decode(str_slice("abc")), CryptoError.Oom)), 3)
+    expect_eq(crypto_err_code(unwrap_err_or(hex_decode(str_slice("0g")), CryptoError.Oom)), 3)
+    expect_eq(crypto_err_code(unwrap_err_or(hex_decode(str_slice("zz")), CryptoError.Oom)), 3)
     return ok(())
 }

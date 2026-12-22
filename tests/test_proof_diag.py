@@ -101,7 +101,7 @@ def test_r504_subslice_and_wire_view() -> None:
         "}\n\n"
         "fn peek[r](s: Slice(r)) -> Int {\n"
         "    let h = wire_view(Hdr, s)\n"
-        "    return h.tag\n"
+        "    return i64(h.tag)\n"
         "}\n"
     )
     wd = first_diag(wire_src, "R504")
@@ -142,16 +142,16 @@ def test_r503_arith_and_r505_width() -> None:
         "}\n\n"
         "fn make(x: Int) -> ByteBox {\n"
         "    if x >= 0 and x <= 300 {\n"
-        "        return ByteBox { b: x }\n"
+        "        return ByteBox { b: u8(x) }\n"
         "    }\n"
         "    return ByteBox { b: 0 }\n"
         "}\n"
     )
     wd = first_diag(w_src, "R505")
     wp = wd["proof"]
-    assert wp["obligation"] == "b in [0, 255]", wp
-    assert "b in [0, 300]" in wp["established"], wp
-    assert wp["missing"] == ["b <= 255"], wp
+    assert wp["obligation"] == "x in [0, 255]", wp
+    assert "x in [0, 300]" in wp["established"], wp
+    assert wp["missing"] == ["x <= 255"], wp
 
 
 def test_non_proof_compat_lsp_and_mcp() -> None:

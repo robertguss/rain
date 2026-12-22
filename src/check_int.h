@@ -113,6 +113,7 @@ typedef struct {
     ClosureFrame closure_stack[RAIN_AST_DEPTH_MAX];
     uint32_t closure_depth;
     const FnTypeSig *expected_fn_sig;
+    const TypeRef *expected_val_type;
     TypeRef **infer_ret_slot;
     BlockSlice block_stack[RAIN_AST_DEPTH_MAX];
     uint32_t block_depth;
@@ -123,6 +124,9 @@ typedef struct {
 
 extern TypeRef TY_INT;
 extern TypeRef TY_FLOAT64;
+extern TypeRef TY_F32;
+extern TypeRef TY_U32;
+extern TypeRef TY_U64;
 extern TypeRef TY_BOOL;
 extern TypeRef TY_UNIT;
 extern TypeRef TY_BYTES;
@@ -188,6 +192,11 @@ void slab_region_for_path(const Expr *e, const VarBind *bind, bool is_pool,
                           char out[RAIN_IDENT_LEN_MAX]);
 TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                     uint32_t effs, ParamMode expect_mode);
+TypeRef *check_expr_expect(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
+                           uint32_t effs, ParamMode expect_mode, const TypeRef *want_ty);
+TypeRef *coerce_type_arg_expr(RainArena *arena, const Program *prog, Expr *e, uint32_t depth);
+bool eval_const_i128(const Program *prog, const Expr *e, rain_i128 *out);
+void resolve_early_consts_and_arrays(RainArena *arena, Program *prog, DiagList *dl);
 bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,
                  TypeRef *ret_ty, uint32_t effs, uint32_t scope_depth);
 bool check_builtin_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,

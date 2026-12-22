@@ -131,6 +131,9 @@ fn crypto_code(e: CryptoError) -> Int {
         CryptoError.InputTooLarge => {
             return 122
         }
+        CryptoError.InvalidHex => {
+            return 122
+        }
         CryptoError.Oom => {
             return 2
         }

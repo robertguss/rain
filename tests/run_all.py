@@ -1127,39 +1127,44 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             None,
         ),
         (
-            "v03a_reject_storage_width_in_fn_param",
-            "module T\nfn bad(x: u8) -> Int { return 0 }\n",
-            "R303",
+            "v03a_accept_storage_width_in_fn_param",
+            "module T\nfn ok_fn(x: u8) -> u8 { return x }\n",
+            None,
         ),
         (
-            "v03a_reject_storage_width_in_let_annot",
-            "module T\nfn bad() -> Int { let x: u16 = 5\n return x }\n",
-            "R303",
+            "v03a_accept_storage_width_in_let_annot",
+            "module T\nfn ok_fn() -> u16 { let x: u16 = 5\n return x }\n",
+            None,
         ),
         (
-            "v03a_reject_storage_width_as_generic_arg",
-            "module T\nvalue struct Box[T] { val: T }\nfn bad() -> Int { let b = Box(u8) { val: 1 }\n return b.val }\n",
+            "v03a_accept_storage_width_as_generic_arg",
+            "module T\nvalue struct Box[T] { val: T }\nfn ok_fn() -> u8 { let b = Box(u8) { val: 1 }\n return b.val }\n",
+            None,
+        ),
+        (
+            "v03a_reject_storage_field_implicit_narrow",
+            "module T\nvalue struct Px { r: u8 }\nfn bad(x: Int) -> Px { return Px { r: x } }\n",
             "R303",
         ),
         (
             "v03a_reject_storage_field_init_overflow",
-            "module T\nvalue struct Px { r: u8 }\nfn bad(x: Int) -> Px { return Px { r: x } }\n",
+            "module T\nvalue struct Px { r: u8 }\nfn bad(x: Int) -> Px { return Px { r: u8(x) } }\n",
             "R505",
         ),
         (
             "v03a_reject_storage_field_assign_overflow",
             "module T\nvalue struct Px { r: u8 }\nfn bad(p: Px) -> Px { var q = p\n q.r += 1\n return q }\n",
-            "R505",
+            "R503",
         ),
         (
-            "v03a_reject_storage_field_wrap_assign",
-            "module T\nvalue struct Px { r: u8 }\nfn bad(p: Px) -> Px { var q = p\n q.r +%= 1\n return q }\n",
-            "R505",
+            "v03a_accept_storage_field_wrap_assign",
+            "module T\nvalue struct Px { r: u8 }\nfn ok_fn(p: Px) -> Px { var q = p\n q.r +%= 1\n return q }\n",
+            None,
         ),
         (
-            "v03a_reject_storage_field_inout",
+            "v03a_reject_storage_field_inout_mismatch",
             "module T\nvalue struct Px { r: u8 }\nfn inc(x: inout Int) -> Unit { x +%= 1 }\nfn bad(p: Px) -> Px { var q = p\n inc(inout q.r)\n return q }\n",
-            "R302",
+            "R303",
         ),
         (
             "v03a_reject_non_wire_field_in_wire_struct",
@@ -1183,12 +1188,12 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         ),
         (
             "v03a_reject_unproved_wire_view_len",
-            "module T\nwire(be) struct Hdr { a: u32, b: u32 }\nfn bad[r](s: Slice(r)) -> Int { let v = wire_view(Hdr, s)\n return v.a }\n",
+            "module T\nwire(be) struct Hdr { a: u32, b: u32 }\nfn bad[r](s: Slice(r)) -> Int { let v = wire_view(Hdr, s)\n return i64(v.a) }\n",
             "R504",
         ),
         (
             "v03a_reject_wire_view_borrow_mutation",
-            "module T\nwire(be) struct Hdr { a: u32 }\nfn bad() -> Result(Int, Int) { var b = try buf_new(8)\n defer buf_free(take b)\n try wire_append(inout b, Hdr { a: 7 })\n let sl = b[0 .. buf_len(read b)]\n let v = try wire_view_checked(Hdr, sl)\n try buf_push_byte(inout b, 1)\n return ok(v.a) }\n",
+            "module T\nwire(be) struct Hdr { a: u32 }\nfn bad() -> Result(Int, Int) { var b = try buf_new(8)\n defer buf_free(take b)\n try wire_append(inout b, Hdr { a: 7 })\n let sl = b[0 .. buf_len(read b)]\n let v = try wire_view_checked(Hdr, sl)\n try buf_push_byte(inout b, 1)\n return ok(i64(v.a)) }\n",
             "R104",
         ),
         (
@@ -3227,7 +3232,7 @@ def check_v04a_traits_and_luf(cache_dir: pathlib.Path) -> None:
                 "            off = off + 1\n"
                 "            let seg = buf[off .. end]\n"
                 "            let v = wire_view(H, seg)\n"
-                "            return v.a\n"
+                "            return i64(v.a)\n"
                 "        }\n"
                 "    }\n"
                 "    return 0\n"
@@ -3268,7 +3273,7 @@ def check_v04a_traits_and_luf(cache_dir: pathlib.Path) -> None:
                 "                off = off + 1\n"
                 "                let seg = buf[off .. end]\n"
                 "                let v = wire_view(H, seg)\n"
-                "                return v.a\n"
+                "                return i64(v.a)\n"
                 "            }\n"
                 "        }\n"
                 "    }\n"
@@ -3787,7 +3792,7 @@ def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full") 
             "        if end > total { return sum }\n"
             "        let seg = sl[off .. end]\n"
             "        let h = wire_view(Hdr, seg)\n"
-            "        sum = sum +% h.magic +% h.code\n"
+            "        sum = sum +% i64(h.magic) +% i64(h.code)\n"
             "        off = end\n"
             "    }\n"
             "    return sum\n"
@@ -4596,8 +4601,8 @@ def check_v05b_float_and_derive(cache_dir: pathlib.Path) -> None:
                 "R001",
             ),
             (
-                "f32_standalone_var",
-                "fn main() -> Int { let x: f32 = 1.0\n _ = x\n return 0 }\n",
+                "f32_overflow_literal",
+                "fn main() -> Int { let x: f32 = 1.0e40\n _ = x\n return 0 }\n",
                 "R303",
             ),
             (
@@ -6258,6 +6263,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr20_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr21_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr22_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr23_*.py"))
         scale_suite = "pr8_phase2_scale.py"
         parallel_suites = [s for s in suites if s != scale_suite]
         heavy_first = [
@@ -6280,6 +6286,7 @@ def main() -> int:
             "pr20_v011_mist_dogfood.py",
             "pr21_v012_batch_b_compiler.py",
             "pr22_phase1a_owned_containers.py",
+            "pr23_phase1b_arrays_widths.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",

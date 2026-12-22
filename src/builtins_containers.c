@@ -2,9 +2,8 @@
 #include <string.h>
 
 static TypeRef *resolve_type_arg_expr(Checker *ck, Expr *ta) {
-    TypeRef *t = ta->type_arg_ref != NULL ? ta->type_arg_ref
-                                          : type_make(ck->arena, ta->u.type_arg_name, NULL, NULL);
-    ta->resolved_type = t;
+    TypeRef *t = coerce_type_arg_expr(ck->arena, ck->prog, ta, 0u);
+    if (t != NULL) { ta->resolved_type = t; }
     return t;
 }
 
@@ -27,14 +26,15 @@ static void check_map_set_key_type(Checker *ck, const TypeRef *kt, uint32_t line
 static TypeRef *check_map_basic(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
     if (strcmp(c, "map_new") == 0) {
-        if (e->u.call.arg_count != 3u || e->u.call.args[0].expr->kind != EX_TYPE_ARG ||
-            e->u.call.args[1].expr->kind != EX_TYPE_ARG) {
+        TypeRef *kt = (e->u.call.arg_count == 3u)
+                          ? resolve_type_arg_expr(ck, e->u.call.args[0].expr) : NULL;
+        TypeRef *vt = (e->u.call.arg_count == 3u)
+                          ? resolve_type_arg_expr(ck, e->u.call.args[1].expr) : NULL;
+        if (e->u.call.arg_count != 3u || kt == NULL || vt == NULL) {
             diag_add(ck->dl, "R309", e->line, e->col, "map_new expects (KeyType, ValType, cap)",
                      "call map_new(Bytes, Int, 16)");
             return &TY_RES_INT;
         }
-        TypeRef *kt = resolve_type_arg_expr(ck, e->u.call.args[0].expr);
-        TypeRef *vt = resolve_type_arg_expr(ck, e->u.call.args[1].expr);
         TypeRef *ct = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs, MODE_READ);
         if (!type_eq(ct, &TY_INT)) {
             diag_add(ck->dl, "R303", e->line, e->col, "map_new cap must be Int", "pass Int");
@@ -167,7 +167,8 @@ static TypeRef *check_map_with_op(Checker *ck, Expr *e, Env *env, TypeRef *ret_t
         return &TY_RES_INT;
     }
     check_map_set_key_sync(ck, mt->arg0, e->line, e->col);
-    TypeRef *kt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
+    TypeRef *kt = check_expr_expect(ck, e->u.call.args[1].expr, env, ret_ty, effs,
+                                    MODE_READ, mt->arg0);
     if (!type_eq(kt, mt->arg0)) {
         diag_add(ck->dl, "R303", e->line, e->col, "map key type mismatch", "match K");
     }
@@ -221,9 +222,11 @@ static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
         return strcmp(c, "map_has") == 0 ? &TY_BOOL : &TY_RES_INT;
     }
     check_map_set_key_sync(ck, mt->arg0, e->line, e->col);
-    TypeRef *kt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
-    if (strcmp(c, "map_get_view") == 0 || strcmp(c, "map_get_slice") == 0 ||
-        strcmp(c, "map_has_slice") == 0) {
+    bool is_slice_op = strcmp(c, "map_get_view") == 0 || strcmp(c, "map_get_slice") == 0 ||
+                       strcmp(c, "map_has_slice") == 0;
+    TypeRef *kt = check_expr_expect(ck, e->u.call.args[1].expr, env, ret_ty, effs,
+                                    MODE_READ, is_slice_op ? NULL : mt->arg0);
+    if (is_slice_op) {
         return check_map_slice(ck, e, env, mt, kt);
     }
     if (!type_eq(kt, mt->arg0)) {
@@ -239,7 +242,7 @@ static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
                      "pass value with 'take' to move into Map without implicit deep-cloning");
         }
         va->mode = use_take ? MODE_TAKE : MODE_READ;
-        TypeRef *vt = check_expr(ck, va->expr, env, ret_ty, effs, va->mode);
+        TypeRef *vt = check_expr_expect(ck, va->expr, env, ret_ty, effs, va->mode, mt->arg1);
         if (!type_eq(vt, mt->arg1)) {
             diag_add(ck->dl, "R303", e->line, e->col, "map value type mismatch", "match V");
         }
@@ -257,12 +260,13 @@ static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
 static TypeRef *check_set_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
     if (strcmp(c, "set_new") == 0) {
-        if (e->u.call.arg_count != 2u || e->u.call.args[0].expr->kind != EX_TYPE_ARG) {
+        TypeRef *kt = (e->u.call.arg_count == 2u)
+                          ? resolve_type_arg_expr(ck, e->u.call.args[0].expr) : NULL;
+        if (e->u.call.arg_count != 2u || kt == NULL) {
             diag_add(ck->dl, "R309", e->line, e->col, "set_new expects (KeyType, cap)",
                      "call set_new(Bytes, 16)");
             return &TY_RES_INT;
         }
-        TypeRef *kt = resolve_type_arg_expr(ck, e->u.call.args[0].expr);
         TypeRef *ct = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
         if (!type_eq(ct, &TY_INT)) {
             diag_add(ck->dl, "R303", e->line, e->col, "set_new cap must be Int", "pass Int");
@@ -293,8 +297,10 @@ static TypeRef *check_set_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
         return (strcmp(c, "set_free") == 0 || strcmp(c, "set_clear") == 0) ? &TY_UNIT : &TY_INT;
     }
     check_map_set_key_sync(ck, st->arg0, e->line, e->col);
-    TypeRef *kt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
-    if (strcmp(c, "set_has_slice") == 0) {
+    bool is_sl = strcmp(c, "set_has_slice") == 0;
+    TypeRef *kt = check_expr_expect(ck, e->u.call.args[1].expr, env, ret_ty, effs,
+                                    MODE_READ, is_sl ? NULL : st->arg0);
+    if (is_sl) {
         if (!type_eq(st->arg0, &TY_BYTES) || strcmp(kt->name, "Slice") != 0) {
             diag_add(ck->dl, "R303", e->line, e->col, "expected Set(Bytes) and Slice(r)",
                      "pass a Bytes set and a slice, or use set_has with a matching key");
@@ -312,16 +318,13 @@ static TypeRef *check_list_basic(Checker *ck, Expr *e, Env *env,
                                  TypeRef *ret_ty, uint32_t effs) {
     const char *c = e->u.call.callee;
     if (strcmp(c, "list_new") == 0) {
-        if (e->u.call.arg_count != 2u || e->u.call.args[0].expr->kind != EX_TYPE_ARG) {
+        TypeRef *et = (e->u.call.arg_count == 2u)
+                          ? resolve_type_arg_expr(ck, e->u.call.args[0].expr) : NULL;
+        if (e->u.call.arg_count != 2u || et == NULL) {
             diag_add(ck->dl, "R309", e->line, e->col, "list_new expects (TypeName, cap)",
                      "call list_new(Int, 64)");
             return &TY_RES_INT;
         }
-        Expr *ta = e->u.call.args[0].expr;
-        TypeRef *et = ta->type_arg_ref != NULL ? ta->type_arg_ref
-                                               : type_make(ck->arena, ta->u.type_arg_name,
-                                                           NULL, NULL);
-        ta->resolved_type = et;
         TypeRef *ct = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_READ);
         if (!type_eq(ct, &TY_INT)) {
             diag_add(ck->dl, "R303", e->line, e->col, "list_new cap must be Int", "pass Int");
@@ -383,7 +386,8 @@ static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
         return type_make(ck->arena, "Result", et, &TY_INT);
     }
     if (strcmp(c, "list_push") == 0) {
-        TypeRef *vt = check_expr(ck, e->u.call.args[1].expr, env, ret_ty, effs, MODE_TAKE);
+        TypeRef *vt = check_expr_expect(ck, e->u.call.args[1].expr, env, ret_ty, effs,
+                                        MODE_TAKE, et);
         if (!type_eq(vt, et)) {
             diag_add(ck->dl, "R303", e->line, e->col, "list_push value mismatch", "match T");
         }
@@ -401,8 +405,8 @@ static TypeRef *check_list_ops(Checker *ck, Expr *e, Env *env,
         }
         return type_make(ck->arena, "Result", et, &TY_INT);
     }
-    TypeRef *vt = check_expr(ck, e->u.call.args[2].expr, env, ret_ty, effs,
-                             swap ? MODE_READ : MODE_TAKE);
+    TypeRef *vt = check_expr_expect(ck, e->u.call.args[2].expr, env, ret_ty, effs,
+                                    swap ? MODE_READ : MODE_TAKE, swap ? &TY_INT : et);
     if (!type_eq(vt, swap ? &TY_INT : et)) {
         diag_add(ck->dl, "R303", e->line, e->col, "list argument type mismatch",
                  swap ? "pass an Int index" : "match the element type");

@@ -86,6 +86,7 @@ typedef struct { int64_t size; bool is_dir; int64_t mtime_ms; } Rain_FileStat;
 typedef struct Rain_List_Bytes { Rain_Bytes *items; uint32_t len; uint32_t cap; } Rain_List_Bytes;
 typedef struct RainRes_Int_Int { bool is_ok; int64_t ok; int64_t err; } RainRes_Int_Int;
 typedef struct RainRes_Float64_Int { bool is_ok; double ok; int64_t err; } RainRes_Float64_Int;
+typedef struct RainRes_f32_Int { bool is_ok; float ok; int64_t err; } RainRes_f32_Int;
 typedef struct RainRes_Unit_Int { bool is_ok; int ok; int64_t err; } RainRes_Unit_Int;
 typedef struct RainRes_Slice_Int { bool is_ok; Rain_Slice ok; int64_t err; } RainRes_Slice_Int;
 typedef struct RainRes_Bytes_Int { bool is_ok; Rain_Bytes ok; int64_t err; } RainRes_Bytes_Int;
@@ -286,14 +287,20 @@ static inline RainRes_Unit_Int rain_buf_append_raw(Rain_ByteBuf *b, const uint8_
 static inline RainRes_Unit_Int rain_buf_append_slice(Rain_ByteBuf *b, Rain_Slice s) {
     return rain_buf_append_raw(b, s.ptr, s.len);
 }
-static inline RainRes_Slice_Int rain_buf_slice(const Rain_ByteBuf *b, int64_t s, int64_t n) {
-    if (s < 0 || n < 0 || (uint64_t)s + (uint64_t)n > (uint64_t)b->len)
+static inline RainRes_Slice_Int rain_raw_slice(const uint8_t *p, uint32_t bl,
+                                               int64_t s, int64_t n) {
+    if (s < 0 || n < 0 || (uint64_t)s + (uint64_t)n > (uint64_t)bl)
         return (RainRes_Slice_Int){ .is_ok = false, .err = 1 };
     return (RainRes_Slice_Int){ .is_ok = true,
-        .ok = { .ptr = b->data + (uint32_t)s, .len = (uint32_t)n } };
+        .ok = { .ptr = p + (uint32_t)s, .len = (uint32_t)n } };
+}
+static inline RainRes_Slice_Int rain_buf_slice(const Rain_ByteBuf *b, int64_t s, int64_t n) {
+    return rain_raw_slice(b->data, b->len, s, n);
 }
 RainRes_Unit_Int rain_buf_append_float(Rain_ByteBuf *b, double x);
+RainRes_Unit_Int rain_buf_append_f32(Rain_ByteBuf *b, float x);
 RainRes_Float64_Int rain_slice_parse_float(Rain_Slice s);
+RainRes_f32_Int rain_slice_parse_f32(Rain_Slice s);
 extern int g_rain_argc;
 extern char **g_rain_argv;
 extern _Atomic uint64_t g_rain_cown_seq;
@@ -467,6 +474,9 @@ RainRes_Int_Int rain_signal_wait(int64_t ms);
 static inline int rain_print_int(int64_t x) {
     printf("%lld\n", (long long)x); return 0;
 }
+static inline int rain_print_u64(uint64_t x) {
+    printf("%llu\n", (unsigned long long)x); return 0;
+}
 static inline RainRes_Int_Int rain_div_checked(int64_t a, int64_t b) {
     if (b == 0 || (a == INT64_MIN && b == -1))
         return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
@@ -600,6 +610,52 @@ static inline int rain_print_float(double x) {
     if (isnan(x)) { puts("NaN"); return 0; }
     if (isinf(x)) { puts(signbit(x) ? "-Inf" : "Inf"); return 0; }
     printf("%.17g\n", x == 0.0 ? 0.0 : x); return 0;
+}
+static inline float rain_f32_canon(float x) {
+    if (isnan(x)) {
+        uint32_t b = 0x7fc00000u; float f = 0.0f;
+        memcpy(&f, &b, 4u); return f;
+    }
+    return x;
+}
+static inline uint32_t rain_f32_to_bits(float x) {
+    float c = rain_f32_canon(x); uint32_t b = 0u;
+    memcpy(&b, &c, 4u); return b;
+}
+static inline float rain_f32_from_bits(uint32_t b) {
+    float f = 0.0f; memcpy(&f, &b, 4u); return rain_f32_canon(f);
+}
+static inline uint32_t rain_f32_order_key(float x) {
+    uint32_t b = 0u;
+    if (isnan(x)) { b = 0x7fc00000u; }
+    else if (x == 0.0f) { b = 0u; }
+    else { memcpy(&b, &x, 4u); }
+    return (b >> 31u) ? ~b : (b ^ 0x80000000u);
+}
+static inline bool rain_f32_is_nan(float x) { return isnan(x) != 0; }
+static inline bool rain_f32_is_finite(float x) { return isfinite(x) != 0; }
+static inline float rain_f32_abs(float x) { return fabsf(x); }
+static inline float rain_f32_sqrt(float x) { return rain_f32_canon(sqrtf(x)); }
+static inline float rain_f32_floor(float x) { return rain_f32_canon(floorf(x)); }
+static inline float rain_f32_ceil(float x) { return rain_f32_canon(ceilf(x)); }
+static inline float rain_f32_trunc(float x) { return rain_f32_canon(truncf(x)); }
+static inline float rain_f32_min(float a, float b) {
+    if (isnan(a) || isnan(b)) return rain_f32_canon(NAN);
+    if (a == 0.0f && b == 0.0f) return signbit(a) ? a : b;
+    return a < b ? a : b;
+}
+static inline float rain_f32_max(float a, float b) {
+    if (isnan(a) || isnan(b)) return rain_f32_canon(NAN);
+    if (a == 0.0f && b == 0.0f) return signbit(a) ? b : a;
+    return a > b ? a : b;
+}
+static inline float rain_f32_fma(float a, float b, float c) {
+    return rain_f32_canon(fmaf(a, b, c));
+}
+static inline int rain_print_f32(float x) {
+    if (isnan(x)) { puts("NaN"); return 0; }
+    if (isinf(x)) { puts(signbit(x) ? "-Inf" : "Inf"); return 0; }
+    printf("%.9g\n", x == 0.0f ? 0.0 : (double)x); return 0;
 }
 #if defined(__x86_64__)
 typedef struct { uint32_t mxcsr; uint16_t x87cw; } Rain_FpState;
@@ -963,6 +1019,66 @@ static inline int64_t rain___trait_Ord_Float64_cmp(const double *a, const double
     uint64_t kb = rain_float64_order_key(*b);
     return ka < kb ? -1LL : (ka > kb ? 1LL : 0LL);
 }
+static inline bool rain___trait_Eq_f32_eq(const float *a, const float *b) {
+    return rain_f32_order_key(*a) == rain_f32_order_key(*b);
+}
+static inline int64_t rain___trait_Hash_f32_hash(const float *x) {
+    return (int64_t)rain_mix_u64((uint64_t)rain_f32_order_key(*x));
+}
+static inline int64_t rain___trait_Ord_f32_cmp(const float *a, const float *b) {
+    uint32_t ka = rain_f32_order_key(*a);
+    uint32_t kb = rain_f32_order_key(*b);
+    return ka < kb ? -1LL : (ka > kb ? 1LL : 0LL);
+}
+static inline bool rain___trait_Eq_u8_eq(const uint8_t *a, const uint8_t *b) { return *a == *b; }
+static inline bool rain___trait_Eq_u16_eq(const uint16_t *a, const uint16_t *b) { return *a == *b; }
+static inline bool rain___trait_Eq_u32_eq(const uint32_t *a, const uint32_t *b) { return *a == *b; }
+static inline bool rain___trait_Eq_u64_eq(const uint64_t *a, const uint64_t *b) { return *a == *b; }
+static inline bool rain___trait_Eq_i8_eq(const int8_t *a, const int8_t *b) { return *a == *b; }
+static inline bool rain___trait_Eq_i16_eq(const int16_t *a, const int16_t *b) { return *a == *b; }
+static inline bool rain___trait_Eq_i32_eq(const int32_t *a, const int32_t *b) { return *a == *b; }
+static inline int64_t rain___trait_Hash_u8_hash(const uint8_t *x) {
+    return (int64_t)rain_mix_u64((uint64_t)(*x));
+}
+static inline int64_t rain___trait_Hash_u16_hash(const uint16_t *x) {
+    return (int64_t)rain_mix_u64((uint64_t)(*x));
+}
+static inline int64_t rain___trait_Hash_u32_hash(const uint32_t *x) {
+    return (int64_t)rain_mix_u64((uint64_t)(*x));
+}
+static inline int64_t rain___trait_Hash_u64_hash(const uint64_t *x) {
+    return (int64_t)rain_mix_u64(*x);
+}
+static inline int64_t rain___trait_Hash_i8_hash(const int8_t *x) {
+    return (int64_t)rain_mix_u64((uint64_t)(int64_t)(*x));
+}
+static inline int64_t rain___trait_Hash_i16_hash(const int16_t *x) {
+    return (int64_t)rain_mix_u64((uint64_t)(int64_t)(*x));
+}
+static inline int64_t rain___trait_Hash_i32_hash(const int32_t *x) {
+    return (int64_t)rain_mix_u64((uint64_t)(int64_t)(*x));
+}
+static inline int64_t rain___trait_Ord_u8_cmp(const uint8_t *a, const uint8_t *b) {
+    return (*a > *b) ? 1LL : ((*a < *b) ? -1LL : 0LL);
+}
+static inline int64_t rain___trait_Ord_u16_cmp(const uint16_t *a, const uint16_t *b) {
+    return (*a > *b) ? 1LL : ((*a < *b) ? -1LL : 0LL);
+}
+static inline int64_t rain___trait_Ord_u32_cmp(const uint32_t *a, const uint32_t *b) {
+    return (*a > *b) ? 1LL : ((*a < *b) ? -1LL : 0LL);
+}
+static inline int64_t rain___trait_Ord_u64_cmp(const uint64_t *a, const uint64_t *b) {
+    return (*a > *b) ? 1LL : ((*a < *b) ? -1LL : 0LL);
+}
+static inline int64_t rain___trait_Ord_i8_cmp(const int8_t *a, const int8_t *b) {
+    return (*a > *b) ? 1LL : ((*a < *b) ? -1LL : 0LL);
+}
+static inline int64_t rain___trait_Ord_i16_cmp(const int16_t *a, const int16_t *b) {
+    return (*a > *b) ? 1LL : ((*a < *b) ? -1LL : 0LL);
+}
+static inline int64_t rain___trait_Ord_i32_cmp(const int32_t *a, const int32_t *b) {
+    return (*a > *b) ? 1LL : ((*a < *b) ? -1LL : 0LL);
+}
 
 static inline uint32_t rain_map_round_cap(int64_t cap) {
     if (cap < 0 || cap > 1048576) return 0u;
@@ -1017,16 +1133,16 @@ static inline void rain_wr_u64_be(uint8_t *p, uint64_t v) {
     rain_wr_u32_be(p + 4u, (uint32_t)v);
 }
 static inline float rain_rd_f32_le(const uint8_t *p) {
-    uint32_t b = rain_rd_u32_le(p); float f; memcpy(&f, &b, 4u); return f;
+    uint32_t b = rain_rd_u32_le(p); float f; memcpy(&f, &b, 4u); return rain_f32_canon(f);
 }
 static inline float rain_rd_f32_be(const uint8_t *p) {
-    uint32_t b = rain_rd_u32_be(p); float f; memcpy(&f, &b, 4u); return f;
+    uint32_t b = rain_rd_u32_be(p); float f; memcpy(&f, &b, 4u); return rain_f32_canon(f);
 }
 static inline double rain_rd_f64_le(const uint8_t *p) {
-    uint64_t b = rain_rd_u64_le(p); double d; memcpy(&d, &b, 8u); return d;
+    uint64_t b = rain_rd_u64_le(p); double d; memcpy(&d, &b, 8u); return rain_float_canon(d);
 }
 static inline double rain_rd_f64_be(const uint8_t *p) {
-    uint64_t b = rain_rd_u64_be(p); double d; memcpy(&d, &b, 8u); return d;
+    uint64_t b = rain_rd_u64_be(p); double d; memcpy(&d, &b, 8u); return rain_float_canon(d);
 }
 static inline void rain_wr_f32_le(uint8_t *p, float v) {
     uint32_t b = 0x7fc00000u;
