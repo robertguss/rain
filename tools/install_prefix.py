@@ -107,7 +107,7 @@ def install_prefix(prefix: pathlib.Path, cc: str) -> None:
     for name in rain.SRC_NAMES:
         shutil.copy2(REPO_ROOT / "src" / name, src_dst / name)
 
-    for name in rain.RUNTIME_NAMES:
+    for name in rain.ALL_RUNTIME_NAMES:
         shutil.copy2(REPO_ROOT / "runtime" / name, runtime_dst / name)
 
     with ThreadPoolExecutor(max_workers=4) as pool:

@@ -6290,8 +6290,9 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr27_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr28_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr29_*.py"))
-        scale_suite = "pr8_phase2_scale.py"
-        parallel_suites = [s for s in suites if s != scale_suite]
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr30_*.py"))
+        serial_suites = ("pr8_phase2_scale.py", "pr28_phase2c_stdlib_and_http.py")
+        parallel_suites = [s for s in suites if s not in serial_suites]
         heavy_first = [
             "pr7_edge.py",
             "pr8_phase3_cli.py",
@@ -6319,6 +6320,7 @@ def main() -> int:
             "pr27_phase2b_embeddable_c_lib.py",
             "pr28_phase2c_stdlib_and_http.py",
             "pr29_phase3a_core_runtime_split.py",
+            "pr30_phase3b_wasm_wasi.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",
@@ -6431,13 +6433,14 @@ def main() -> int:
         if errors:
             raise AssertionError("Verification failures:\n" + "\n\n".join(errors))
 
-        if scale_suite in suites:
-            lb, dt = run_isolated_job(
-                seed_cache,
-                scale_suite,
-                lambda c: run_subprocess_suite(scale_suite, [], c),
-            )
-            timings.append((dt, lb))
+        for s_suite in serial_suites:
+            if s_suite in suites:
+                lb, dt = run_isolated_job(
+                    seed_cache,
+                    s_suite,
+                    lambda c, s=s_suite: run_subprocess_suite(s, [], c),
+                )
+                timings.append((dt, lb))
     finally:
         shutil.rmtree(seed_cache, ignore_errors=True)
 

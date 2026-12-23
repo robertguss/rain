@@ -316,7 +316,7 @@ static inline void rain_fp_restore(Rain_FpState s) { (void)s; }
 static inline void rain_fp_set_canonical(void) {}
 #endif
 
-#if RAIN_IS_FREESTANDING
+#if RAIN_IS_FREESTANDING && !defined(RAIN_WASM_RT)
 static inline uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx) {
     (void)fn; (void)ctx; return 0u;
 }
@@ -476,8 +476,37 @@ static inline RainRes_Int_Int rain_sub_checked(int64_t a, int64_t b) {
         return (RainRes_Int_Int){ .is_ok = false, .err = 2 };
     return (RainRes_Int_Int){ .is_ok = true, .ok = r };
 }
+static inline bool rain_u64_mul_ovf(uint64_t a, uint64_t b, uint64_t *out) {
+#if defined(__SIZEOF_INT128__) && !defined(__wasm__)
+    return __builtin_mul_overflow(a, b, out);
+#else
+    *out = a * b;
+    uint64_t a0 = (uint32_t)a, a1 = a >> 32u;
+    uint64_t b0 = (uint32_t)b, b1 = b >> 32u;
+    if (a1 != 0ull && b1 != 0ull) return true;
+    uint64_t m1 = a1 * b0, m2 = a0 * b1;
+    uint64_t mid = m1 + m2;
+    if (mid < m1 || (mid >> 32u) != 0ull) return true;
+    uint64_t lo = a0 * b0;
+    return lo > UINT64_MAX - (mid << 32u);
+#endif
+}
+static inline bool rain_i64_mul_ovf(int64_t a, int64_t b, int64_t *out) {
+#if defined(__SIZEOF_INT128__) && !defined(__wasm__)
+    return __builtin_mul_overflow(a, b, out);
+#else
+    *out = (int64_t)((uint64_t)a * (uint64_t)b);
+    if (a == 0LL || b == 0LL) return false;
+    uint64_t ua = a < 0LL ? (0ull - (uint64_t)a) : (uint64_t)a;
+    uint64_t ub = b < 0LL ? (0ull - (uint64_t)b) : (uint64_t)b;
+    uint64_t up = 0ull;
+    if (rain_u64_mul_ovf(ua, ub, &up)) return true;
+    uint64_t lim = ((a < 0LL) != (b < 0LL)) ? ((uint64_t)INT64_MAX + 1ull) : (uint64_t)INT64_MAX;
+    return up > lim;
+#endif
+}
 static inline RainRes_Int_Int rain_mul_checked(int64_t a, int64_t b) {
-    int64_t r = 0; if (__builtin_mul_overflow(a, b, &r))
+    int64_t r = 0; if (rain_i64_mul_ovf(a, b, &r))
         return (RainRes_Int_Int){ .is_ok = false, .err = 2 };
     return (RainRes_Int_Int){ .is_ok = true, .ok = r };
 }
@@ -498,7 +527,7 @@ static inline int64_t rain_sub_trap(int64_t a, int64_t b) {
     return r;
 }
 static inline int64_t rain_mul_trap(int64_t a, int64_t b) {
-    int64_t r = 0; if (__builtin_mul_overflow(a, b, &r)) rain_trap(91LL);
+    int64_t r = 0; if (rain_i64_mul_ovf(a, b, &r)) rain_trap(91LL);
     return r;
 }
 static inline int64_t rain_neg_trap(int64_t a) {
@@ -904,7 +933,7 @@ static inline RainRes_Int_Int rain_slice_parse_int(Rain_Slice s) {
         uint8_t c = s.ptr[i];
         if (c < '0' || c > '9') return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
         int64_t d = (int64_t)(c - '0');
-        if (__builtin_mul_overflow(acc, 10, &acc) ||
+        if (rain_i64_mul_ovf(acc, 10LL, &acc) ||
             __builtin_add_overflow(acc, neg ? -d : d, &acc))
             return (RainRes_Int_Int){ .is_ok = false, .err = 2 };
     }
@@ -917,7 +946,7 @@ static inline RainRes_u64_Int rain_slice_parse_u64(Rain_Slice s) {
         uint8_t c = s.ptr[i];
         if (c < '0' || c > '9') return (RainRes_u64_Int){ .is_ok = false, .err = 1 };
         uint64_t d = (uint64_t)(c - '0');
-        if (__builtin_mul_overflow(acc, 10ull, &acc) ||
+        if (rain_u64_mul_ovf(acc, 10ull, &acc) ||
             __builtin_add_overflow(acc, d, &acc))
             return (RainRes_u64_Int){ .is_ok = false, .err = 2 };
     }
@@ -930,7 +959,7 @@ static inline uint64_t rain_mix_u64(uint64_t z) {
     return z ^ (z >> 31);
 }
 static inline uint64_t rain_wymix(uint64_t a, uint64_t b) {
-#ifdef __SIZEOF_INT128__
+#if defined(__SIZEOF_INT128__) && !defined(__wasm__)
     __uint128_t p = (__uint128_t)a * (__uint128_t)b;
     return (uint64_t)p ^ (uint64_t)(p >> 64);
 #else

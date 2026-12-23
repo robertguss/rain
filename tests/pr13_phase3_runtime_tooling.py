@@ -177,7 +177,11 @@ def check_proc_fork_fallback_and_vma_layout(tmp: pathlib.Path, env: dict[str, st
         encoding="utf-8",
     )
     exe = tmp / "rt_probe"
-    rt_srcs = [str(p) for p in sorted(RUNTIME.glob("rain_rt_*.c"))]
+    rt_srcs = [
+        str(p)
+        for p in sorted(RUNTIME.glob("rain_rt_*.c"))
+        if not p.name.startswith("rain_rt_wasm")
+    ]
     res = run_cmd(
         [
             cc, "-std=c17", "-O1", "-DRAIN_FORCE_PROC_FORK",

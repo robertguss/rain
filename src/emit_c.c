@@ -231,7 +231,7 @@ static void emit_managed_one_mode(FILE *o, const Emitter *em, uint32_t idx, bool
     } else if (ms->kind == MG_DROP) {
         fprintf(o, "    %s(&%s);\n", ms->closer, ms->var);
     } else if (ms->kind == MG_COWN) {
-        fprintf(o, "    (void)pthread_mutex_destroy(&%s.hdr.mu);\n", ms->var);
+        fprintf(o, "    rain_cown_hdr_destroy(&%s.hdr.mu);\n", ms->var);
         if (ms->closer[0] != '\0') {
             if (strncmp(ms->closer, "rain_drop_", 10u) == 0) {
                 fprintf(o, "    %s(&%s.val);\n", ms->closer, ms->var);
@@ -924,6 +924,40 @@ static bool emit_call_map_set(Emitter *em, const Expr *e, const char *ct, const 
     return true;
 }
 
+static void emit_cast_checked_int(Emitter *em, const TypeRef *src_ty, const TypeRef *dst_ty,
+                                  const char *xv, const char *ct, const char *dct,
+                                  const char *out_var) {
+    FILE *o = em->out;
+    rain_i128 slo = 0, shi = 0, lo = 0, hi = 0;
+    (void)type_int_bounds128(src_ty, &slo, &shi);
+    (void)type_int_bounds128(dst_ty, &lo, &hi);
+    if (slo >= lo && shi <= hi) {
+        fprintf(o, "    %s %s = { .is_ok = true, .ok = (%s)(%s) };\n", ct, out_var, dct, xv);
+        return;
+    }
+    uint32_t id = ++em->tmp_id;
+    if (slo >= lo) {
+        fprintf(o, "    uint64_t _cv_%u = (uint64_t)(%s);\n", id, xv);
+        fprintf(o, "    %s %s = (_cv_%u > %lluULL)"
+                   " ? (%s){ .is_ok = false, .err = 1 }"
+                   " : (%s){ .is_ok = true, .ok = (%s)_cv_%u };\n",
+                ct, out_var, id, (unsigned long long)(uint64_t)hi, ct, ct, dct, id);
+    } else if (shi <= hi) {
+        fprintf(o, "    int64_t _cv_%u = (int64_t)(%s);\n", id, xv);
+        fprintf(o, "    %s %s = (_cv_%u < %lldLL)"
+                   " ? (%s){ .is_ok = false, .err = 1 }"
+                   " : (%s){ .is_ok = true, .ok = (%s)(uint64_t)_cv_%u };\n",
+                ct, out_var, id, (long long)(int64_t)lo, ct, ct, dct, id);
+    } else {
+        fprintf(o, "    int64_t _cv_%u = (int64_t)(%s);\n", id, xv);
+        fprintf(o, "    %s %s = (_cv_%u < %lldLL || _cv_%u > %lldLL)"
+                   " ? (%s){ .is_ok = false, .err = 1 }"
+                   " : (%s){ .is_ok = true, .ok = (%s)_cv_%u };\n",
+                ct, out_var, id, (long long)(int64_t)lo, id, (long long)(int64_t)hi,
+                ct, ct, dct, id);
+    }
+}
+
 static void emit_cast_checked_op(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     FILE *o = em->out;
     const Expr *src_e = e->u.call.args[1].expr;
@@ -975,16 +1009,7 @@ static void emit_cast_checked_op(Emitter *em, const Expr *e, const char *ct, con
         }
         return;
     }
-    rain_i128 lo = 0, hi = 0;
-    (void)type_int_bounds128(dst_ty, &lo, &hi);
-    uint32_t id = ++em->tmp_id;
-    fprintf(o, "    __int128 _cv_%u = (__int128)(%s);\n", id, xv);
-    fprintf(o, "    %s %s = (_cv_%u < (__int128)", ct, out_var, id);
-    emit_typed_int_c_lit(o, dst_ty, lo);
-    fprintf(o, " || _cv_%u > (__int128)", id);
-    emit_typed_int_c_lit(o, dst_ty, hi);
-    fprintf(o, ") ? (%s){ .is_ok = false, .err = 1 }"
-               " : (%s){ .is_ok = true, .ok = (%s)_cv_%u };\n", ct, ct, dct, id);
+    emit_cast_checked_int(em, src_ty, dst_ty, xv, ct, dct, out_var);
 }
 
 static bool emit_call_scalar_or_array(Emitter *em, const Expr *e, const char *ct,
@@ -1420,7 +1445,10 @@ static void emit_expr_binary_int(FILE *o, const Expr *e, const TypeRef *lty,
     }
     if ((op == TK_PLUS || op == TK_MINUS || op == TK_STAR) && !e->u.binary.arith_proved_safe) {
         const char *bfn = (op == TK_PLUS) ? "__builtin_add_overflow"
-                        : (op == TK_MINUS) ? "__builtin_sub_overflow" : "__builtin_mul_overflow";
+                        : (op == TK_MINUS) ? "__builtin_sub_overflow"
+                        : (bits == 64u) ? (is_unsigned_int_type(lty) ? "rain_u64_mul_ovf"
+                                                                     : "rain_i64_mul_ovf")
+                                        : "__builtin_mul_overflow";
         fprintf(o, "    %s %s = 0;\n    if (%s(%s, %s, &%s)) rain_trap(91LL);\n",
                 ct, out_var, bfn, lv, rv, out_var);
         return;
@@ -2032,7 +2060,7 @@ static void emit_expr_isolate(Emitter *em, const Expr *e, const char *ct, const 
     fprintf(o, "    g_rain_isolates[_iso_i_%u].cleanup_mark = g_rain_cleanup_top;\n", iid);
     fprintf(o, "    g_rain_isolates[_iso_i_%u].trap_code = 0LL;\n", iid);
     fprintf(o, "    g_rain_isolates[_iso_i_%u].unwinding = false;\n", iid);
-    fprintf(o, "    if (setjmp(g_rain_isolates[_iso_i_%u].jb) == 0) {\n", iid);
+    fprintf(o, "    if (RAIN_ISO_SETJMP(g_rain_isolates[_iso_i_%u].jb) == 0) {\n", iid);
     uint32_t p_id = em->iso_id;
     uint32_t p_mg = em->iso_saved_managed;
     EmitYieldMode p_ym = em->yield_mode;
@@ -2560,7 +2588,7 @@ static void emit_stmt_with_cown(Emitter *em, const Stmt *st) {
         snprintf(closer, sizeof(closer), "rain_drop_%s", m);
     }
     fprintf(o, "    {\n    Rain_CownCell_%s %s;\n", m, cell_name);
-    fprintf(o, "    (void)pthread_mutex_init(&%s.hdr.mu, NULL);\n", cell_name);
+    fprintf(o, "    rain_cown_hdr_init(&%s.hdr.mu);\n", cell_name);
     fprintf(o, "    atomic_init(&%s.hdr.version, 0ull);\n", cell_name);
     fprintf(o, "    %s.hdr.cid = atomic_fetch_add(&g_rain_cown_seq, 1ull);\n", cell_name);
     fprintf(o, "    %s.val = %s;\n", cell_name, iv);
@@ -3031,11 +3059,10 @@ static void emit_test_runner(Emitter *em, const Program *prog) {
         assert(em->managed_count == 0u);
         fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n\n");
     }
-    fprintf(o, "int main(void) {\n");
-    fprintf(o, "    const char *filt = getenv(\"RAIN_TEST_FILTER\");\n");
+    fprintf(o, "int main(int argc, char **argv) {\n    (void)argc; (void)argv;\n");
     fprintf(o, "    uint32_t passed = 0u; uint32_t failed = 0u; uint32_t skipped = 0u;\n");
     fprintf(o, "    bool first_out = true;\n");
-    fprintf(o, "    printf(\"{\\\"module\\\":\\\"%%s\\\",\\\"tests\\\":[\", ");
+    fprintf(o, "    rain_test_json_begin(");
     emit_json_c_str(o, prog->module_name, (uint32_t)strlen(prog->module_name), false);
     fprintf(o, ");\n");
     for (uint32_t i = 0u; i < prog->test_count; i++) {
@@ -3044,28 +3071,17 @@ static void emit_test_runner(Emitter *em, const Program *prog) {
         uint32_t nl = td->name_bytes != NULL ? td->name_len : (uint32_t)strlen(td->name);
         fprintf(o, "    {\n        const char *tname = ");
         emit_json_c_str(o, nb, nl, td->name_bytes != NULL);
-        fprintf(o, ";\n        if (filt && filt[0] && strstr(tname, filt) == NULL) {\n");
+        fprintf(o, ";\n        if (!rain_test_should_run(tname)) {\n");
         fprintf(o, "            skipped += 1u;\n        } else {\n");
         fprintf(o, "            g_rain_test_fail_line = 0LL; g_rain_test_has_eq = false;\n"
                    "            RainRes_Unit_Int r = rain_test_%u();\n", i);
         fprintf(o, "            if (r.is_ok) passed += 1u; else failed += 1u;\n");
-        fprintf(o, "            printf(\"%%s{\\\"name\\\":\\\"%%s\\\",\\\"ok\\\":%%s,"
-                   "\\\"code\\\":%%lld\", first_out ? \"\" : \",\", tname, "
-                   "r.is_ok ? \"true\" : \"false\", r.is_ok ? 0LL : (long long)r.err);\n");
-        fprintf(o, "            first_out = false;\n");
-        fprintf(o, "            if (!r.is_ok && g_rain_test_fail_line > 0LL) {\n");
-        fprintf(o, "                printf(\",\\\"line\\\":%%lld\", "
-                   "(long long)g_rain_test_fail_line);\n");
-        fprintf(o, "                if (g_rain_test_has_eq)\n"
-                   "                    printf(\",\\\"expected\\\":%%lld,"
-                   "\\\"actual\\\":%%lld\",\n");
-        fprintf(o, "                           (long long)g_rain_test_exp, "
-                   "(long long)g_rain_test_got);\n            }\n");
-        fprintf(o, "            printf(\"}\");\n        }\n    }\n");
+        fprintf(o, "            rain_test_json_case(first_out, tname, r.is_ok, "
+                   "r.is_ok ? 0LL : r.err, g_rain_test_fail_line, g_rain_test_has_eq, "
+                   "g_rain_test_exp, g_rain_test_got);\n");
+        fprintf(o, "            first_out = false;\n        }\n    }\n");
     }
-    fprintf(o, "    printf(\"],\\\"ok\\\":%%s,\\\"passed\\\":%%u,\\\"failed\\\":%%u,"
-               "\\\"skipped\\\":%%u}\\n\", failed == 0u ? \"true\" : \"false\", "
-               "passed, failed, skipped);\n");
+    fprintf(o, "    rain_test_json_end(passed, failed, skipped);\n");
     fprintf(o, "    return failed == 0u ? 0 : 1;\n}\n");
 }
 
@@ -3383,7 +3399,7 @@ static void emit_all_cleanup_trampolines(Emitter *em, const Program *prog, EmitM
             fprintf(em->out, "static void rain_cu_t_%u(void *p) {\n", i);
             fprintf(em->out, "    Rain_CownCell_%s *c = (Rain_CownCell_%s *)p;\n",
                     tr->ctype, tr->ctype);
-            fprintf(em->out, "    (void)pthread_mutex_destroy(&c->hdr.mu);\n");
+            fprintf(em->out, "    rain_cown_hdr_destroy(&c->hdr.mu);\n");
             if (tr->closer[0] != '\0') {
                 if (strncmp(tr->closer, "rain_drop_", 10u) == 0) {
                     fprintf(em->out, "    %s(&c->val);\n", tr->closer);

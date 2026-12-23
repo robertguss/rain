@@ -172,13 +172,30 @@ RainRes_Int_Int rain_signal_wait(int64_t ms);
 #define g_rain_caps (*rain_current_caps())
 #define g_rain_mock_clock_ms (*rain_current_mock_clock())
 
-#if !RAIN_IS_FREESTANDING
+#include <stdatomic.h>
+
+#if !RAIN_IS_FREESTANDING && !defined(RAIN_WASM_RT)
 #include <pthread.h>
 #include <setjmp.h>
-#include <stdatomic.h>
 #include <stdio.h>
+#define RAIN_TLS _Thread_local
+typedef pthread_mutex_t Rain_CownMutex;
+typedef jmp_buf Rain_JmpBuf;
+#define RAIN_ISO_SETJMP(jb) setjmp(jb)
+static inline void rain_cown_hdr_init(Rain_CownMutex *m) { (void)pthread_mutex_init(m, NULL); }
+static inline void rain_cown_hdr_destroy(Rain_CownMutex *m) { (void)pthread_mutex_destroy(m); }
+static inline void rain_cown_unlock_one(Rain_CownMutex *m) { (void)pthread_mutex_unlock(m); }
+#else
+#define RAIN_TLS
+typedef uint32_t Rain_CownMutex;
+typedef uintptr_t Rain_JmpBuf;
+#define RAIN_ISO_SETJMP(jb) ((void)(jb), 0)
+static inline void rain_cown_hdr_init(Rain_CownMutex *m) { *m = 0u; }
+static inline void rain_cown_hdr_destroy(Rain_CownMutex *m) { (void)m; }
+static inline void rain_cown_unlock_one(Rain_CownMutex *m) { *m = 0u; }
+#endif
 
-typedef struct { pthread_mutex_t mu; _Atomic uint64_t version; uint64_t cid; } Rain_CownHeader;
+typedef struct { Rain_CownMutex mu; _Atomic uint64_t version; uint64_t cid; } Rain_CownHeader;
 typedef struct Rain_ScopeTask Rain_ScopeTask;
 typedef struct {
     Rain_ScopeTask *tasks;
@@ -192,7 +209,7 @@ enum {
 };
 typedef struct { Rain_FiberSlot slots[RAIN_SLOT_COUNT]; } Rain_FiberLocals;
 typedef struct {
-    jmp_buf jb;
+    Rain_JmpBuf jb;
     uint32_t cleanup_mark;
     int64_t trap_code;
     bool unwinding;
@@ -201,7 +218,7 @@ typedef struct {
     Rain_CleanupEntry inl_cleanups[RAIN_CLEANUP_MAX];
     Rain_CleanupEntry *heap_cleanups;
     Rain_IsolateFrame isolates[RAIN_ISOLATE_MAX];
-    uint32_t cleanup_top, cleanup_cap, isolate_top, foreign_floor;
+    uint32_t cleanup_top, cleanup_cap, isolate_top, foreign_floor, cu_floor;
 } Rain_Unwind;
 
 typedef struct { Rain_CownHeader **ptrs; uint32_t uniq; } Rain_WhenLockCtx;
@@ -229,14 +246,23 @@ typedef struct {
 } Rain_FiberHooks;
 extern Rain_FiberHooks g_rain_fiber_hooks;
 
-extern _Thread_local int64_t g_rain_test_exp;
-extern _Thread_local int64_t g_rain_test_got;
-extern _Thread_local int64_t g_rain_test_fail_line;
-extern _Thread_local bool g_rain_test_has_eq;
-extern _Thread_local Rain_FiberLocals *g_rain_fiber_locals;
-extern _Thread_local Rain_Unwind g_rain_thread_unwind;
-extern _Thread_local Rain_CapCtx g_rain_thread_caps;
+extern RAIN_TLS int64_t g_rain_test_exp;
+extern RAIN_TLS int64_t g_rain_test_got;
+extern RAIN_TLS int64_t g_rain_test_fail_line;
+extern RAIN_TLS bool g_rain_test_has_eq;
+extern RAIN_TLS Rain_FiberLocals *g_rain_fiber_locals;
+extern RAIN_TLS Rain_Unwind g_rain_thread_unwind;
+extern RAIN_TLS Rain_CapCtx g_rain_thread_caps;
 
+bool rain_test_should_run(const char *tname);
+void rain_test_json_begin(const char *mod_name);
+void rain_test_json_case(bool first, const char *tname, bool is_ok, int64_t code,
+    int64_t line, bool has_eq, int64_t exp_v, int64_t got_v);
+void rain_test_json_end(uint32_t passed, uint32_t failed, uint32_t skipped);
+
+#if RAIN_IS_FREESTANDING && !defined(RAIN_WASM_RT)
+static inline bool rain_fiber_active(void) { return false; }
+#else
 static inline bool rain_fiber_active(void) { return g_rain_fiber_locals != NULL; }
 static inline Rain_Unwind *rain_existing_unwind(void) {
     if (__builtin_expect(g_rain_fiber_locals == NULL, 1)) return &g_rain_thread_unwind;
@@ -249,7 +275,11 @@ static inline Rain_CleanupEntry *rain_unwind_entries(Rain_Unwind *u) {
 }
 static inline uint32_t rain_cleanup_push(Rain_CleanupFn fn, void *ctx) {
     Rain_Unwind *unwind = rain_existing_unwind();
+#if !defined(RAIN_WASM_RT)
     if (__builtin_expect(!unwind || unwind->isolate_top == 0u, 1)) return 0u;
+#else
+    if (__builtin_expect(!unwind, 0)) return 0u;
+#endif
     uint32_t mark = unwind->cleanup_top;
     uint32_t cap = unwind->cleanup_cap ? unwind->cleanup_cap : RAIN_CLEANUP_MAX;
     if (__builtin_expect(mark >= cap, 0)) {
@@ -270,9 +300,11 @@ typedef struct {
     Rain_CapCtx prev_caps;
     Rain_FpState host_fp;
     uint32_t prev_floor;
+    uint32_t prev_cu_floor;
 } Rain_ForeignEntryGuard;
 Rain_ForeignEntryGuard rain_foreign_enter(void);
 void rain_foreign_exit(const Rain_ForeignEntryGuard *g);
+#endif
 
 extern int g_rain_argc;
 extern char **g_rain_argv;
@@ -297,9 +329,15 @@ extern uint32_t g_rain_sim_events;
 extern int64_t g_rain_sim_clock;
 #endif
 
+#if RAIN_IS_FREESTANDING && !defined(RAIN_WASM_RT)
+extern Rain_Unwind g_rain_bare_unwind;
+#define g_rain_cleanup_top (g_rain_bare_unwind.cleanup_top)
+#define g_rain_isolates (g_rain_bare_unwind.isolates)
+#define g_rain_isolate_top (g_rain_bare_unwind.isolate_top)
+#else
 #define g_rain_cleanup_top (rain_current_unwind()->cleanup_top)
 #define g_rain_isolates (rain_current_unwind()->isolates)
 #define g_rain_isolate_top (rain_current_unwind()->isolate_top)
-
 #endif
+
 #endif

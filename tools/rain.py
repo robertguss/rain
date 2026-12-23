@@ -76,6 +76,21 @@ OS_RUNTIME_NAMES = OS_RUNTIME_HEADERS + OS_RUNTIME_SRCS
 
 RUNTIME_NAMES = CORE_RUNTIME_HEADERS + OS_RUNTIME_HEADERS + OS_RUNTIME_SRCS + CORE_RUNTIME_SRCS
 
+WASM_RUNTIME_HEADERS = [
+    "rain_rt_wasm.h",
+]
+
+WASM_RUNTIME_SRCS = [
+    "rain_rt_wasm.c",
+    "rain_rt_wasm_cap.c",
+]
+
+WASM_RUNTIME_NAMES = WASM_RUNTIME_HEADERS + WASM_RUNTIME_SRCS
+
+ALL_RUNTIME_NAMES = RUNTIME_NAMES + WASM_RUNTIME_NAMES
+
+VALID_TARGETS = ("native", "wasm32-wasip1", "wasm32-unknown-unknown")
+
 
 def resolve_layout() -> Tuple[
     pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path
@@ -111,8 +126,12 @@ SRC_FILES = [SRC_DIR / name for name in SRC_NAMES]
 CORE_RUNTIME_FILES = [RUNTIME_DIR / name for name in CORE_RUNTIME_NAMES]
 OS_RUNTIME_FILES = [RUNTIME_DIR / name for name in CORE_RUNTIME_HEADERS + OS_RUNTIME_NAMES]
 RUNTIME_FILES = [RUNTIME_DIR / name for name in RUNTIME_NAMES]
+WASM_RUNTIME_FILES = [
+    RUNTIME_DIR / name for name in CORE_RUNTIME_HEADERS + ["rain_rt.h"] + WASM_RUNTIME_NAMES
+]
 _RAINC_TAG_CACHE: Dict[Tuple[str, int, int], bytes] = {}
 _RT_HDR_TAG_CACHE: Dict[Tuple[Any, ...], bytes] = {}
+_WASM_TC_CACHE: Tuple[str, str, str] | None = None
 IMPORT_RE = re.compile(
     r"^\s*import\s+((?:[a-z][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)\s*$",
     re.MULTILINE,
@@ -277,10 +296,172 @@ def find_cc() -> str:
     return shutil.which("clang") or "clang"
 
 
+def is_wasm_target(target: str) -> bool:
+    return target in ("wasm32-wasip1", "wasm32-unknown-unknown")
+
+
+def _cc_supports_wasm32(cc_path: str) -> bool:
+    try:
+        res = subprocess.run(
+            [
+                cc_path,
+                "--target=wasm32-unknown-unknown",
+                "-x",
+                "c",
+                "-",
+                "-c",
+                "-o",
+                os.devnull,
+            ],
+            input="int rk_wasm_probe(void) { return 0; }\n",
+            text=True,
+            capture_output=True,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
+def find_wasm_toolchain() -> Tuple[str, str, str]:
+    global _WASM_TC_CACHE
+    if _WASM_TC_CACHE is not None and not os.environ.get("RAIN_WASM_CC"):
+        return _WASM_TC_CACHE
+    cc_cands: List[str] = []
+    if os.environ.get("RAIN_WASM_CC"):
+        cc_cands.append(os.environ["RAIN_WASM_CC"])
+    cc_cands.extend(
+        [
+            find_cc(),
+            "/opt/homebrew/opt/llvm/bin/clang",
+            "/usr/local/opt/llvm/bin/clang",
+            "clang-20",
+            "clang-19",
+            "clang-18",
+            "clang",
+        ]
+    )
+    wasm_cc = ""
+    for cand in cc_cands:
+        resolved = cand if os.path.isabs(cand) else (shutil.which(cand) or "")
+        if resolved and pathlib.Path(resolved).is_file() and _cc_supports_wasm32(resolved):
+            wasm_cc = resolved
+            break
+    if not wasm_cc:
+        print(
+            "WebAssembly target requires an LLVM clang with wasm32 support "
+            "(install Homebrew llvm on macOS or clang on Linux, or set RAIN_WASM_CC)",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    cc_dir = pathlib.Path(wasm_cc).resolve().parent
+    ld_cands: List[str] = []
+    if os.environ.get("RAIN_WASM_LD"):
+        ld_cands.append(os.environ["RAIN_WASM_LD"])
+    ld_cands.extend(
+        [
+            str(cc_dir / "wasm-ld"),
+            "wasm-ld",
+            "wasm-ld-20",
+            "wasm-ld-19",
+            "wasm-ld-18",
+            "/opt/homebrew/opt/llvm/bin/wasm-ld",
+            "/usr/local/opt/llvm/bin/wasm-ld",
+        ]
+    )
+    wasm_ld = ""
+    for cand in ld_cands:
+        resolved = cand if os.path.isabs(cand) else (shutil.which(cand) or "")
+        if resolved and pathlib.Path(resolved).is_file():
+            wasm_ld = resolved
+            break
+    if not wasm_ld:
+        print(
+            "WebAssembly target requires wasm-ld on PATH "
+            "(install lld / Homebrew llvm, or set RAIN_WASM_LD)",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    ar_cands: List[str] = []
+    if os.environ.get("RAIN_WASM_AR"):
+        ar_cands.append(os.environ["RAIN_WASM_AR"])
+    ar_cands.extend(
+        [
+            str(cc_dir / "llvm-ar"),
+            "llvm-ar",
+            "llvm-ar-20",
+            "llvm-ar-19",
+            "llvm-ar-18",
+            "/opt/homebrew/opt/llvm/bin/llvm-ar",
+            "/usr/local/opt/llvm/bin/llvm-ar",
+        ]
+    )
+    if sys.platform != "darwin":
+        ar_cands.append("ar")
+    wasm_ar = ""
+    for cand in ar_cands:
+        resolved = cand if os.path.isabs(cand) else (shutil.which(cand) or "")
+        if resolved and pathlib.Path(resolved).is_file():
+            wasm_ar = resolved
+            break
+    if not wasm_ar:
+        print(
+            "WebAssembly target requires llvm-ar (install llvm / Homebrew llvm, "
+            "or set RAIN_WASM_AR)",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    _WASM_TC_CACHE = (wasm_cc, wasm_ld, wasm_ar)
+    return _WASM_TC_CACHE
+
+
+def find_wasmtime() -> str:
+    cands: List[str] = []
+    if os.environ.get("RAIN_WASMTIME"):
+        cands.append(os.environ["RAIN_WASMTIME"])
+    cands.extend(
+        [
+            "wasmtime",
+            str(pathlib.Path.home() / ".wasmtime" / "bin" / "wasmtime"),
+            "/usr/local/bin/wasmtime",
+            "/opt/homebrew/bin/wasmtime",
+        ]
+    )
+    for cand in cands:
+        resolved = cand if os.path.isabs(cand) else (shutil.which(cand) or "")
+        if resolved and pathlib.Path(resolved).is_file() and os.access(resolved, os.X_OK):
+            return resolved
+    print(
+        "running WebAssembly targets requires wasmtime on PATH "
+        "(https://wasmtime.dev or set RAIN_WASMTIME)",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+
+def wasm_exec_cmd(
+    wasm_path: pathlib.Path,
+    prog_args: List[str],
+    env_map: Dict[str, str] | None = None,
+) -> List[str]:
+    wt = find_wasmtime()
+    cmd = [wt, "run"]
+    src_env = env_map if env_map is not None else os.environ
+    for key in ("RAIN_TEST_FILTER", "RAIN_CHECK_LEAKS"):
+        if key in src_env:
+            cmd.extend(["--env", f"{key}={src_env[key]}"])
+    cmd.append(str(wasm_path))
+    if prog_args:
+        cmd.append("--")
+        cmd.extend(prog_args)
+    return cmd
+
+
 def rainc_cache_tag(rainc: pathlib.Path) -> bytes:
     if rainc.parent.name == "toolchain" and rainc.name.startswith("rainc-"):
         return rainc.name.encode()
-    if rainc.parent.name == "runtime" and rainc.name.startswith("librain_rt-"):
+    if rainc.parent.name == "runtime" and rainc.name.startswith(
+        ("librain_rt-", "librain_rt_core-", "librain_rt_wasi-", "librain_rt_wasm-")
+    ):
         return rainc.name.encode()
     st = rainc.stat()
     ckey = (str(rainc), st.st_size, st.st_mtime_ns)
@@ -322,6 +503,7 @@ def _archive_c_units(
     cc: str,
     c_names: List[str],
     flags: List[str],
+    ar_bin: str = "ar",
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = out_path.parent / f".rt-{out_path.stem}.{os.getpid()}"
@@ -349,7 +531,7 @@ def _archive_c_units(
             objs = list(pool.map(compile_unit, c_names))
         a_tmp.unlink(missing_ok=True)
         ares = subprocess.run(
-            ["ar", "rcs", str(a_tmp)] + objs,
+            [ar_bin, "rcs", str(a_tmp)] + objs,
             text=True,
             capture_output=True,
         )
@@ -585,6 +767,82 @@ def ensure_runtime_archive(
     else:
         enforce_lru(root, {rel_pin})
     return arc_path
+
+
+def ensure_wasm_runtime_archives(
+    root: pathlib.Path,
+    target: str,
+    release: bool = False,
+    pinned: Set[str] | None = None,
+) -> Tuple[pathlib.Path, pathlib.Path]:
+    missing = [str(p) for p in CORE_RUNTIME_FILES + WASM_RUNTIME_FILES if not p.is_file()]
+    if missing:
+        print(
+            f"rain wasm runtime files missing under {RUNTIME_DIR}: {missing[0]}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    rt_cache = root / "runtime"
+    rt_cache.mkdir(parents=True, exist_ok=True)
+    wasm_cc, _, wasm_ar = find_wasm_toolchain()
+    opt = "-O3" if release else "-O0"
+    fs_inc = cc_freestanding_inc_flags(wasm_cc)
+    base_flags = [
+        f"--target={target}",
+        "-std=c17",
+        "-ffreestanding",
+        "-DRAIN_FREESTANDING",
+        "-DRAIN_WASM_RT",
+        "-fno-math-errno",
+        "-ffp-contract=off",
+        "-ffunction-sections",
+        "-fdata-sections",
+        *fs_inc,
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        opt,
+        "-I",
+        str(RUNTIME_DIR),
+    ] + (["-DRAIN_RELEASE"] if release else ["-g"])
+    core_key = hash_parts(
+        [wasm_cc.encode(), wasm_ar.encode(), target.encode(), opt.encode(), b"wasm_core_v1"]
+        + [p.read_bytes() for p in CORE_RUNTIME_FILES]
+    )
+    core_arc = rt_cache / f"librain_rt_core-wasm-{core_key[:16]}.a"
+    if not core_arc.is_file():
+        _archive_c_units(
+            core_arc, RUNTIME_DIR, wasm_cc, list(CORE_RUNTIME_SRCS), base_flags, ar_bin=wasm_ar
+        )
+    wasi_val = "1" if target == "wasm32-wasip1" else "0"
+    pfx = "librain_rt_wasi" if target == "wasm32-wasip1" else "librain_rt_wasm"
+    wasm_key = hash_parts(
+        [
+            wasm_cc.encode(),
+            wasm_ar.encode(),
+            target.encode(),
+            opt.encode(),
+            wasi_val.encode(),
+            b"wasm_shim_v1",
+        ]
+        + [p.read_bytes() for p in WASM_RUNTIME_FILES]
+    )
+    wasm_arc = rt_cache / f"{pfx}-{wasm_key[:16]}.a"
+    if not wasm_arc.is_file():
+        _archive_c_units(
+            wasm_arc,
+            RUNTIME_DIR,
+            wasm_cc,
+            list(WASM_RUNTIME_SRCS),
+            base_flags + [f"-DRAIN_WASM_WASI={wasi_val}"],
+            ar_bin=wasm_ar,
+        )
+    pins = {f"runtime/{core_arc.name}", f"runtime/{wasm_arc.name}"}
+    if pinned is not None:
+        pinned.update(pins)
+    else:
+        enforce_lru(root, pins)
+    return core_arc, wasm_arc
 
 
 def runtime_compile_args(
@@ -1079,13 +1337,19 @@ def build_module_obj(
     sim: bool = False,
     forbid_comments: bool = False,
     lto: bool = False,
+    target: str = "native",
 ) -> Tuple[pathlib.Path, bool]:
     objs_dir = root / "objs"
     objs_dir.mkdir(parents=True, exist_ok=True)
     opt = "-O3" if release else ("-O1" if sanitize else "-O0")
     src_bytes = mod_path.read_bytes()
-    cc_bin = find_cc()
-    scp = stack_clash_flags(cc_bin)
+    wasm_mode = is_wasm_target(target)
+    if wasm_mode:
+        cc_bin, _, _ = find_wasm_toolchain()
+        scp: List[str] = []
+    else:
+        cc_bin = find_cc()
+        scp = stack_clash_flags(cc_bin)
     key_parts = [
         rainc_cache_tag(rainc),
         runtime_header_tag(),
@@ -1099,6 +1363,8 @@ def build_module_obj(
         mode.encode(),
         src_bytes,
     ]
+    if wasm_mode:
+        key_parts.extend([target.encode(), cc_bin.encode()])
     if not release:
         key_parts.append(os.fsencode(mod_path.resolve()))
     for _, h in dep_ifaces:
@@ -1129,42 +1395,69 @@ def build_module_obj(
             sys.stderr.write(eres.stderr)
             sys.stdout.write(eres.stdout)
             raise SystemExit(eres.returncode)
-        extra = (
-            (["-DRAIN_RELEASE"] + (["-flto=thin"] if lto else []))
-            if release
-            else (
+        if wasm_mode:
+            c_cmd = (
                 [
-                    "-g",
-                    "-fsanitize=address,undefined",
-                    "-fno-sanitize=function",
-                    "-fno-omit-frame-pointer",
+                    cc_bin,
+                    f"--target={target}",
+                    "-std=c17",
+                    "-ffreestanding",
+                    "-DRAIN_FREESTANDING",
+                    "-DRAIN_WASM_RT",
+                    "-fno-math-errno",
+                    "-ffp-contract=off",
+                    "-ffunction-sections",
+                    "-fdata-sections",
+                    *cc_freestanding_inc_flags(cc_bin),
+                    "-Wall",
+                    "-Wextra",
+                    "-Wno-unused-function",
+                    "-Wno-unused-variable",
+                    "-Wno-unused-but-set-variable",
+                    "-Werror",
+                    opt,
                 ]
-                if sanitize
-                else ["-g"]
+                + (["-DRAIN_RELEASE"] if release else ["-g"])
+                + ["-I", str(RUNTIME_DIR), "-c", str(c_tmp), "-o", str(o_tmp)]
             )
-        )
-        if sim:
-            extra = extra + ["-DRAIN_SIM_MODE"]
-        cres = subprocess.run(
-            [
-                cc_bin,
-                "-std=c17",
-                "-fPIC",
-                "-ffp-contract=off",
-                "-Wall",
-                "-Wextra",
-                "-Wno-unused-function",
-                "-Wno-unused-variable",
-                "-Wno-unused-but-set-variable",
-                "-Werror",
-                opt,
-            ]
-            + scp
-            + extra
-            + ["-I", str(RUNTIME_DIR), "-c", str(c_tmp), "-o", str(o_tmp)],
-            text=True,
-            capture_output=True,
-        )
+            cres = subprocess.run(c_cmd, text=True, capture_output=True)
+        else:
+            extra = (
+                (["-DRAIN_RELEASE"] + (["-flto=thin"] if lto else []))
+                if release
+                else (
+                    [
+                        "-g",
+                        "-fsanitize=address,undefined",
+                        "-fno-sanitize=function",
+                        "-fno-omit-frame-pointer",
+                    ]
+                    if sanitize
+                    else ["-g"]
+                )
+            )
+            if sim:
+                extra = extra + ["-DRAIN_SIM_MODE"]
+            cres = subprocess.run(
+                [
+                    cc_bin,
+                    "-std=c17",
+                    "-fPIC",
+                    "-ffp-contract=off",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wno-unused-function",
+                    "-Wno-unused-variable",
+                    "-Wno-unused-but-set-variable",
+                    "-Werror",
+                    opt,
+                ]
+                + scp
+                + extra
+                + ["-I", str(RUNTIME_DIR), "-c", str(c_tmp), "-o", str(o_tmp)],
+                text=True,
+                capture_output=True,
+            )
         c_tmp.unlink(missing_ok=True)
         if cres.returncode != 0:
             h_tmp.unlink(missing_ok=True)
@@ -2028,6 +2321,23 @@ def resolve_ffi_archives(
     return archives, hashes + pkg_keys + ffi_link_lib_hashes(merged_links), merged_links
 
 
+def reject_wasm_ffi_if_present(
+    rainc: pathlib.Path,
+    mods: List[pathlib.Path],
+    manifest_arg: pathlib.Path | None,
+    target: str,
+) -> None:
+    if manifest_arg is not None:
+        ffi_error(f"C FFI manifests (--ffi) are not supported on WebAssembly target '{target}'")
+    for p in mods:
+        syms = scan_ffi_externs(rainc, p)
+        if syms:
+            ffi_error(
+                f"C FFI extern(s) {syms} in {p.name} are not supported "
+                f"on WebAssembly target '{target}'"
+            )
+
+
 def build_rain_target(
     rainc: pathlib.Path,
     root: pathlib.Path,
@@ -2038,20 +2348,28 @@ def build_rain_target(
     ffi_manifest: pathlib.Path | None = None,
     sim: bool = False,
     forbid_comments: bool = False,
+    target: str = "native",
 ) -> pathlib.Path:
     bins_dir = root / "bins"
     bins_dir.mkdir(parents=True, exist_ok=True)
     pinned: Set[str] = pin_rainc(root, rainc)
     order, deps_map = collect_module_order(entry_path)
-    ffi_archives, ffi_hashes, ffi_flags = resolve_ffi_archives(
-        rainc, root, entry_path, order, ffi_manifest, release, sanitize, pinned
-    )
+    wasm_mode = is_wasm_target(target)
+    if wasm_mode:
+        reject_wasm_ffi_if_present(rainc, order, ffi_manifest, target)
+        ffi_archives: List[pathlib.Path] = []
+        ffi_hashes: List[str] = []
+        ffi_flags: List[str] = []
+    else:
+        ffi_archives, ffi_hashes, ffi_flags = resolve_ffi_archives(
+            rainc, root, entry_path, order, ffi_manifest, release, sanitize, pinned
+        )
     iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
     objs: List[pathlib.Path] = []
     hits = 0
     misses = 0
     entry_resolved = entry_path.resolve()
-    use_lto = release and len(order) > 1
+    use_lto = (not wasm_mode) and release and len(order) > 1
     for mod in order:
         dep_ifaces = [iface_cache[d] for d in transitive_deps(mod, deps_map)]
         if mod != entry_resolved:
@@ -2072,12 +2390,58 @@ def build_rain_target(
             sim=sim,
             forbid_comments=forbid_comments,
             lto=use_lto,
+            target=target,
         )
         objs.append(obj_path)
         if was_hit:
             hits += 1
         else:
             misses += 1
+    if wasm_mode:
+        _, wasm_ld, _ = find_wasm_toolchain()
+        rt_core_lib, rt_wasm_lib = ensure_wasm_runtime_archives(
+            root, target, release=release, pinned=pinned
+        )
+        link_key = hash_parts(
+            [
+                rainc_cache_tag(rainc),
+                rainc_cache_tag(rt_core_lib),
+                rainc_cache_tag(rt_wasm_lib),
+                target.encode(),
+                entry_mode.encode(),
+                b"rel" if release else b"dev",
+            ]
+            + [o.name.encode() for o in objs]
+        )
+        bin_path = bins_dir / f"{link_key[:24]}.wasm"
+        if not bin_path.is_file():
+            b_tmp = bins_dir / f"{link_key[:24]}.{os.getpid()}.wasm"
+            lres = subprocess.run(
+                [
+                    wasm_ld,
+                    "--gc-sections",
+                    "--stack-first",
+                    "-z",
+                    "stack-size=1048576",
+                    "--entry=_start",
+                    "--export=_start",
+                ]
+                + [str(o) for o in objs]
+                + [str(rt_wasm_lib), str(rt_core_lib), "-o", str(b_tmp)],
+                text=True,
+                capture_output=True,
+            )
+            if lres.returncode != 0:
+                b_tmp.unlink(missing_ok=True)
+                sys.stderr.write(lres.stderr)
+                raise SystemExit(1)
+            b_tmp.replace(bin_path)
+        pinned.add(f"bins/{bin_path.name}")
+        enforce_lru(root, pinned)
+        if os.environ.get("RAIN_CACHE_STATS") == "1":
+            stats = {"obj_hits": hits, "obj_misses": misses, "modules": len(order)}
+            sys.stderr.write(json.dumps(stats) + "\n")
+        return bin_path
     rt_lib = ensure_runtime_archive(
         root, release=release, sanitize=sanitize, sim=sim, pinned=pinned
     )
@@ -2287,14 +2651,22 @@ def build_rain_library(
     out_path: pathlib.Path | None = None,
     ffi_manifest: pathlib.Path | None = None,
     forbid_comments: bool = False,
+    target: str = "native",
 ) -> Tuple[pathlib.Path, pathlib.Path]:
     libs_dir = root / "libs"
     libs_dir.mkdir(parents=True, exist_ok=True)
     pinned: Set[str] = pin_rainc(root, rainc)
     order, deps_map = collect_module_order(entry_path)
-    ffi_archives, ffi_hashes, ffi_flags = resolve_ffi_archives(
-        rainc, root, entry_path, order, ffi_manifest, release, sanitize, pinned
-    )
+    wasm_mode = is_wasm_target(target)
+    if wasm_mode:
+        reject_wasm_ffi_if_present(rainc, order, ffi_manifest, target)
+        ffi_archives: List[pathlib.Path] = []
+        ffi_hashes: List[str] = []
+        ffi_flags: List[str] = []
+    else:
+        ffi_archives, ffi_hashes, ffi_flags = resolve_ffi_archives(
+            rainc, root, entry_path, order, ffi_manifest, release, sanitize, pinned
+        )
     iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
     objs: List[pathlib.Path] = []
     entry_resolved = entry_path.resolve()
@@ -2309,12 +2681,67 @@ def build_rain_library(
         mode = "lib" if mod == entry_resolved else "obj"
         obj_path, _ = build_module_obj(
             rainc, root, mod, dep_ifaces, mode, release, sanitize, pinned,
-            forbid_comments=forbid_comments, lto=False,
+            forbid_comments=forbid_comments, lto=False, target=target,
         )
         objs.append(obj_path)
         if mod == entry_resolved:
             entry_hdr = obj_path.with_suffix(".h")
     export_syms = scan_export_symbols(rainc, entry_resolved)
+    if wasm_mode:
+        _, wasm_ld, _ = find_wasm_toolchain()
+        rt_core_lib, rt_wasm_lib = ensure_wasm_runtime_archives(
+            root, target, release=release, pinned=pinned
+        )
+        link_key = hash_parts(
+            [
+                rainc_cache_tag(rainc),
+                rainc_cache_tag(rt_core_lib),
+                rainc_cache_tag(rt_wasm_lib),
+                target.encode(),
+                b"wasm_lib_v1",
+                b"rel" if release else b"dev",
+            ]
+            + [o.name.encode() for o in objs]
+            + [s.encode() for s in export_syms]
+        )
+        lib_path = libs_dir / f"librain_{link_key[:24]}.wasm"
+        hdr_path = libs_dir / f"librain_{link_key[:24]}.h"
+        if not lib_path.is_file() or not hdr_path.is_file():
+            tag = f"{link_key[:16]}.{os.getpid()}"
+            lib_tmp = libs_dir / f".lib-{tag}.wasm"
+            hdr_tmp = libs_dir / f".hdr-{tag}.h"
+            try:
+                exp_flags = ["--export=rain_wasm_alloc", "--export=rain_wasm_free"] + [
+                    f"--export={s}" for s in export_syms
+                ]
+                lres = subprocess.run(
+                    [
+                        wasm_ld,
+                        "--gc-sections",
+                        "--stack-first",
+                        "-z",
+                        "stack-size=1048576",
+                        "--no-entry",
+                        *exp_flags,
+                    ]
+                    + [str(o) for o in objs]
+                    + [str(rt_wasm_lib), str(rt_core_lib), "-o", str(lib_tmp)],
+                    text=True,
+                    capture_output=True,
+                )
+                if lres.returncode != 0:
+                    sys.stderr.write(lres.stderr)
+                    raise SystemExit(1)
+                shutil.copy2(entry_hdr, hdr_tmp)
+                hdr_tmp.replace(hdr_path)
+                lib_tmp.replace(lib_path)
+            finally:
+                lib_tmp.unlink(missing_ok=True)
+                hdr_tmp.unlink(missing_ok=True)
+        pinned.add(f"libs/{lib_path.name}")
+        pinned.add(f"libs/{hdr_path.name}")
+        enforce_lru(root, pinned)
+        return lib_path, hdr_path
     rt_lib = ensure_runtime_archive(root, release=release, sanitize=sanitize, pinned=pinned)
     ext = (".dylib" if sys.platform == "darwin" else ".so") if shared else ".a"
     base_parts = (
@@ -2522,12 +2949,14 @@ def run_test_targets(
     ffi_manifest: pathlib.Path | None,
     forbid_comments: bool,
     test_filter: str | None = None,
+    target: str = "native",
 ) -> int:
     run_env = os.environ.copy()
     if test_filter:
         run_env["RAIN_TEST_FILTER"] = test_filter
     else:
         run_env.pop("RAIN_TEST_FILTER", None)
+    wasm_mode = is_wasm_target(target)
     if len(targets) == 1:
         src_path = targets[0]
         b = build_rain_target(
@@ -2539,8 +2968,10 @@ def run_test_targets(
             sanitize=sanitize,
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
+            target=target,
         )
-        res = subprocess.run([str(b)], text=True, capture_output=True, env=run_env)
+        exec_cmd = wasm_exec_cmd(b, [], run_env) if wasm_mode else [str(b)]
+        res = subprocess.run(exec_cmd, text=True, capture_output=True, env=run_env)
         sys.stderr.write(res.stderr)
         try:
             payload = json.loads(res.stdout)
@@ -2583,8 +3014,10 @@ def run_test_targets(
             sanitize=sanitize,
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
+            target=target,
         )
-        res = subprocess.run([str(b)], text=True, capture_output=True, env=run_env)
+        exec_cmd = wasm_exec_cmd(b, [], run_env) if wasm_mode else [str(b)]
+        res = subprocess.run(exec_cmd, text=True, capture_output=True, env=run_env)
         sys.stderr.write(res.stderr)
         try:
             payload = json.loads(res.stdout)
@@ -2650,7 +3083,7 @@ def main() -> int:
         print(
             "usage: rain version|init|new|doc|ffi|audit|check|inspect|build|run|test|sim|"
             "format|diff|lock|lsp|mcp [--json] [--release] [--sanitize] [--lib] [--shared] "
-            "[--ffi MANIFEST] [FILE] [-o OUT] [-- ARGS...]",
+            "[--target TRIPLE] [--ffi MANIFEST] [FILE] [-o OUT] [-- ARGS...]",
             file=sys.stderr,
         )
         return 2
@@ -2727,6 +3160,7 @@ def main() -> int:
     ffi_manifest = None
     emit_certs = None
     test_filter = None
+    target = "native"
     files: List[str] = []
     i = 0
     while i < len(rest):
@@ -2743,6 +3177,15 @@ def main() -> int:
         elif rest[i] == "--emit-certs" and i + 1 < len(rest):
             emit_certs = pathlib.Path(rest[i + 1])
             i += 2
+        elif rest[i] == "--target":
+            if i + 1 >= len(rest) or not rest[i + 1]:
+                print(
+                    f"rain {cmd}: --target requires one of {', '.join(VALID_TARGETS)}",
+                    file=sys.stderr,
+                )
+                return 2
+            target = rest[i + 1]
+            i += 2
         elif rest[i] == "--filter":
             if i + 1 >= len(rest) or not rest[i + 1]:
                 print("rain test: --filter requires a non-empty substring", file=sys.stderr)
@@ -2752,12 +3195,47 @@ def main() -> int:
         else:
             files.append(rest[i])
             i += 1
+    if target not in VALID_TARGETS:
+        print(
+            f"rain {cmd}: unsupported --target '{target}' "
+            f"(expected one of {', '.join(VALID_TARGETS)})",
+            file=sys.stderr,
+        )
+        return 2
+    if target != "native" and cmd not in ("build", "run", "test"):
+        print(
+            f"rain {cmd}: --target is only supported by 'rain build', 'rain run', and 'rain test'",
+            file=sys.stderr,
+        )
+        return 2
     if (build_lib or build_shared) and cmd != "build":
         print(f"rain {cmd}: --lib/--shared are only supported by 'rain build'", file=sys.stderr)
         return 2
     if build_shared and not build_lib:
         print("rain build: --shared requires --lib", file=sys.stderr)
         return 2
+    if is_wasm_target(target):
+        if sanitize:
+            print(
+                f"rain {cmd}: --sanitize is not supported on WebAssembly target '{target}'",
+                file=sys.stderr,
+            )
+            return 2
+        if build_shared:
+            print(
+                f"rain build: --shared does not apply to WebAssembly target '{target}'; "
+                f"use 'rain build --lib --target {target}' to emit a standalone .wasm library",
+                file=sys.stderr,
+            )
+            return 2
+        if target == "wasm32-unknown-unknown" and (cmd != "build" or not build_lib):
+            print(
+                f"rain {cmd}: --target wasm32-unknown-unknown has no OS/WASI entrypoint; "
+                "use 'rain build --lib --target wasm32-unknown-unknown' "
+                "(or --target wasm32-wasip1)",
+                file=sys.stderr,
+            )
+            return 2
     if test_filter is not None and cmd != "test":
         print(f"rain {cmd}: --filter is only supported by 'rain test'", file=sys.stderr)
         return 2
@@ -2825,6 +3303,7 @@ def main() -> int:
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
             test_filter=test_filter,
+            target=target,
         )
     if cmd == "check":
         return run_check_targets(
@@ -2850,12 +3329,13 @@ def main() -> int:
                 out_path=out_path,
                 ffi_manifest=ffi_manifest,
                 forbid_comments=forbid_comments,
+                target=target,
             )
             if out_path is not None:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 hdr_out = (
                     out_path.with_suffix(".h")
-                    if out_path.suffix in (".a", ".so", ".dylib")
+                    if out_path.suffix in (".a", ".so", ".dylib", ".wasm")
                     else pathlib.Path(f"{out_path}.h")
                 )
                 shutil.copy2(lib_p, out_path)
@@ -2873,6 +3353,7 @@ def main() -> int:
             sanitize=sanitize,
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
+            target=target,
         )
         if out_path:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2891,8 +3372,10 @@ def main() -> int:
             sanitize=sanitize,
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
+            target=target,
         )
-        return subprocess.run([str(b)] + prog_args).returncode
+        exec_cmd = wasm_exec_cmd(b, prog_args) if is_wasm_target(target) else ([str(b)] + prog_args)
+        return subprocess.run(exec_cmd).returncode
     print(f"unknown subcommand '{cmd}'", file=sys.stderr)
     return 2
 

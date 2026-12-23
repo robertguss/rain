@@ -103,7 +103,9 @@ Rain_ForeignEntryGuard rain_foreign_enter(void) {
     g.prev_caps = g_rain_thread_caps;
     memset(&g_rain_thread_caps, 0, sizeof(g_rain_thread_caps));
     g.prev_floor = g_rain_thread_unwind.foreign_floor;
+    g.prev_cu_floor = g_rain_thread_unwind.cu_floor;
     g_rain_thread_unwind.foreign_floor = g_rain_thread_unwind.isolate_top;
+    g_rain_thread_unwind.cu_floor = g_rain_thread_unwind.cleanup_top;
     g.host_fp = rain_fp_save();
     rain_fp_set_canonical();
     return g;
@@ -112,9 +114,39 @@ Rain_ForeignEntryGuard rain_foreign_enter(void) {
 void rain_foreign_exit(const Rain_ForeignEntryGuard *g) {
     assert(g != NULL);
     rain_fp_restore(g->host_fp);
+    g_rain_thread_unwind.cu_floor = g->prev_cu_floor;
     g_rain_thread_unwind.foreign_floor = g->prev_floor;
     g_rain_thread_caps = g->prev_caps;
     g_rain_fiber_locals = g->prev_fiber;
+}
+
+bool rain_test_should_run(const char *tname) {
+    const char *filt = getenv("RAIN_TEST_FILTER");
+    if (!filt || !filt[0]) return true;
+    return strstr(tname, filt) != NULL;
+}
+
+void rain_test_json_begin(const char *mod_name) {
+    printf("{\"module\":\"%s\",\"tests\":[", mod_name);
+}
+
+void rain_test_json_case(bool first, const char *tname, bool is_ok, int64_t code,
+                         int64_t line, bool has_eq, int64_t exp_v, int64_t got_v) {
+    printf("%s{\"name\":\"%s\",\"ok\":%s,\"code\":%lld",
+           first ? "" : ",", tname, is_ok ? "true" : "false", (long long)code);
+    if (!is_ok && line > 0LL) {
+        printf(",\"line\":%lld", (long long)line);
+        if (has_eq) {
+            printf(",\"expected\":%lld,\"actual\":%lld",
+                   (long long)exp_v, (long long)got_v);
+        }
+    }
+    printf("}");
+}
+
+void rain_test_json_end(uint32_t passed, uint32_t failed, uint32_t skipped) {
+    printf("],\"ok\":%s,\"passed\":%u,\"failed\":%u,\"skipped\":%u}\n",
+           failed == 0u ? "true" : "false", passed, failed, skipped);
 }
 
 Rain_Unwind *rain_current_unwind(void) {

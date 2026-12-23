@@ -117,8 +117,8 @@ def main() -> int:
             f"expected {len(rain_cli.SRC_NAMES)} src files, got {len(src_installed)}"
         )
         rt_installed = list((prefix / "share" / "rain" / "runtime").glob("*.[ch]"))
-        assert len(rt_installed) == len(rain_cli.RUNTIME_NAMES), (
-            f"expected {len(rain_cli.RUNTIME_NAMES)} runtime files, got {len(rt_installed)}"
+        assert len(rt_installed) == len(rain_cli.ALL_RUNTIME_NAMES), (
+            f"expected {len(rain_cli.ALL_RUNTIME_NAMES)} runtime files, got {len(rt_installed)}"
         )
         prefix_before = snapshot_tree(prefix)
 

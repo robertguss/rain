@@ -224,16 +224,18 @@ rain ffi pin --check
 
 `extern fn ... with Ffi` supports exact-width and 64-bit scalars (`u8..u64`, `i8..i64`/`Int`, `f32`, `f64`/`Float64`), `Bool`, `-> Unit` (`void`), C17-layout `extern struct`s, nominal `ExternPtr(Tag)` handles, non-capturing `extern "C" fn(...)` callback trampolines, `Slice(r)`, `read Bytes`, and `inout ByteBuf`. Manifests also support macOS `"frameworks"` + SHA-256-pinned ARC `.m` shims and root-only `"profile": "native_init"` (flagged in `rain audit` and rejected in dependencies). Multiple FFI packages compose automatically with strict per-package symbol ownership, constructor audits, and bidirectional hardware FP-state guards across foreign calls and callbacks.
 
-### Exporting Rain as a C/C++/Rust Library (`export fn` + `rain build --lib`)
+### Exporting Rain as a C/C++/Rust or WebAssembly Library (`export fn` + `rain build --lib` / `--target`)
 
-Mark root-module entrypoints with `export fn` and build a standalone static archive (`.a`) or shared library (`.so` on Linux, `.dylib` on macOS) plus an auto-generated `<out>.h` C17/C++20 header:
+Mark root-module entrypoints with `export fn` and build a standalone static archive (`.a`), shared library (`.so` on Linux, `.dylib` on macOS), or zero-sysroot WebAssembly module (`.wasm`) plus an auto-generated `<out>.h` C17/C++20 header:
 
 ```bash
 rain build --lib --release src/lib.rain -o /tmp/libmy_codec.a
 rain build --lib --shared --release src/lib.rain -o /tmp/libmy_codec.so
+rain build --lib --release --target wasm32-unknown-unknown src/lib.rain -o /tmp/my_codec.wasm
+rain test --target wasm32-wasip1 std/json.rain
 ```
 
-`rain build --lib` bundles `librain_rt` with `-fPIC` and localizes all internal runtime/module symbols so only your `export fn` symbols are globally visible (multiple Rain `.a` archives link into the same C, C++, or Rust binary with zero symbol collisions). Every `export fn` automatically enforces Rain's `foreign_floor` trap barrier, foreign-`pthread` unwind cleanup, and `MXCSR`/`FPCR` floating-point save/restore guards.
+`rain build --lib` bundles `librain_rt` with `-fPIC` and localizes all internal runtime/module symbols so only your `export fn` symbols are globally visible (multiple Rain `.a` archives link into the same C, C++, or Rust binary with zero symbol collisions). WebAssembly builds (`--target wasm32-wasip1` for WASI Preview 1 commands/tests/reactors inside `wasmtime`, and `--lib --target wasm32-unknown-unknown` for `0`-import browser/edge `.wasm` modules exporting `memory`, `rain_wasm_alloc`, `rain_wasm_free`, and your `export fn`s) require only LLVM `clang` + `wasm-ld` (`wasmtime` for `run`/`test`) with zero `wasi-sdk` download. Every `export fn` automatically enforces Rain's `foreign_floor` trap barrier, unwind cleanup, and NaN/FP-state canonicalization guards.
 
 ---
 
@@ -252,7 +254,7 @@ rain build --lib --shared --release src/lib.rain -o /tmp/libmy_codec.so
 Rain `0.12.0` is an **experimental pre-1.0 release** (unbounded `0.<minor>.<patch>` SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Be aware of these current boundaries before adopting it:
 
 1. **Syntax and `std/` APIs are not frozen.** Breaking improvements may land between `0.x` releases until an explicit human `1.0.0` decision.
-2. **Platforms:** **macOS (Apple Silicon & Intel) and Linux** only. Windows is not supported.
+2. **Platforms:** Native builds support **macOS (Apple Silicon & Intel) and Linux** (Windows is not supported). Cross-compilation supports **`wasm32-wasip1`** (WASI Preview 1 `Stdio`/`Clock`/`Entropy`/`Env` + single-threaded cooperative `scope`/`spawn`; live POSIX sockets/files/processes return `err(9)` and runtime traps terminate the Wasm instance after LIFO cleanups) and **`wasm32-unknown-unknown`** (`--lib` zero-import `export fn` modules).
 3. **Reserved keywords:** `handle` and `close` are globally reserved keywords (`handle Net with ...`, `with ... close ...`), so identifiers like `fn close(...)` or field `handle` must use names such as `close_db` or `hid`.
 4. **No escaping heap closures, proc macros, or `build.rs`.** Non-capturing `fn(...)` and `extern "C" fn(...)` pointers are `Free` storable values, while capturing closures (`|x| => expr` and `|x| { ... }`) are stack/scope-bound and cannot be returned or stored in structs/containers (`R105`).
 5. **Linear container elements:** Move-only `Owned` types (`Bytes`, `List(T)`, `Map(K, V)`, `Set(K)`, `ByteBuf`, and structs/enums owning them) nest and auto-drop cleanly inside `List(T)` / `Map(K, V)` / `Arena(T)` / `Pool(T)`, while `Linear` handles (`Arena`, `FrozenArena`, `Pool`, `File`, `Dir`, `TcpStream`, custom `linear struct`s) remain explicitly scoped via `with ... close` / `defer` / `errdefer` rather than stored inside dynamic containers (`R303`).

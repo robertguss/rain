@@ -164,7 +164,10 @@ def check_module_layout_and_filenames() -> None:
     src_actual = sorted(p.name for p in (ROOT / "src").glob("*.[ch]"))
     rt_actual = sorted(p.name for p in (ROOT / "runtime").glob("*.[ch]"))
     assert sorted(driver["SRC_NAMES"]) == src_actual, (driver["SRC_NAMES"], src_actual)
-    assert sorted(driver["RUNTIME_NAMES"]) == rt_actual, (driver["RUNTIME_NAMES"], rt_actual)
+    assert sorted(driver["ALL_RUNTIME_NAMES"]) == rt_actual, (
+        driver["ALL_RUNTIME_NAMES"],
+        rt_actual,
+    )
     assert "emit_iface.c" in src_actual and "builtin_reg.c" in src_actual
     assert not (ROOT / "stage1").exists(), "stage1/ should be removed in Phase 1"
     versioned = [n for n in src_actual + rt_actual if re.search(r"_v0\d", n)]

@@ -1479,7 +1479,7 @@ static void emit_cown_runtime(FILE *o, const TypeCollector *tc) {
         fprintf(o, "struct Rain_CownCell_%s { Rain_CownHeader hdr; %s val; };\n", tn, ct);
         fprintf(o, "static inline %s rain_cown_read_%s(Rain_Cown_%s c) {\n", ct, tn, tn);
         fprintf(o, "    rain_sim_sched_yield(); rain_cown_lock_one(&c->hdr); %s v = c->val;\n", ct);
-        fprintf(o, "    (void)pthread_mutex_unlock(&c->hdr.mu); return v;\n}\n");
+        fprintf(o, "    rain_cown_unlock_one(&c->hdr.mu); return v;\n}\n");
     }
 }
 
