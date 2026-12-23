@@ -141,7 +141,7 @@ static const char *rain_trap_reason(int64_t code) {
     if (code == 90LL) return "arithmetic domain or division by zero";
     if (code == 91LL) return "integer overflow";
     if (code == 92LL) return "byte value out of range";
-    if (code == 93LL) return "null pointer passed across extern C callback";
+    if (code == 93LL) return "null pointer passed across C ABI boundary";
     return "panic";
 }
 static void rain_print_trap_backtrace(int64_t code) {

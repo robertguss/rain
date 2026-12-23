@@ -187,6 +187,8 @@ def compute_trust_receipt(
     os_handlers: List[Dict[str, str]] = []
     mock_handlers: List[Dict[str, str]] = []
     panic_fns: List[str] = []
+    c_exports: List[str] = []
+    uncaught_in_exports: List[str] = []
     uncaught_in_main = False
     externs_by_mod: Dict[pathlib.Path, List[str]] = {}
     all_externs: List[str] = []
@@ -208,11 +210,16 @@ def compute_trust_receipt(
                 else:
                     mock_handlers.append(rec)
         for fn_name, meta in sorted(surf.get("fns", {}).items()):
+            is_cexp = mod == entry and bool(meta.get("c_export", False))
+            if is_cexp:
+                c_exports.append(fn_name)
             effs = meta.get("effects", [])
             if "Panic" in effs:
                 panic_fns.append(f"{mname}.{fn_name}")
                 if mod == entry and fn_name == "main":
                     uncaught_in_main = True
+                if is_cexp:
+                    uncaught_in_exports.append(fn_name)
         syms = rain_cli.scan_ffi_externs(rainc, mod)
         if syms:
             externs_by_mod[mod] = syms
@@ -255,12 +262,14 @@ def compute_trust_receipt(
         "rain_version": rain_cli.RAIN_VERSION,
         "entry": str(entry),
         "entry_sha256": file_sha256(entry),
+        "c_exports": sorted(c_exports),
         "modules": modules_out,
         "os_handlers": os_handlers,
         "mock_handlers": mock_handlers,
         "panic_sites": {
             "functions_with_panic": sorted(panic_fns),
             "uncaught_in_main": uncaught_in_main,
+            "uncaught_in_exports": sorted(uncaught_in_exports),
         },
         "ffi": {
             "extern_symbols": sorted(all_externs),
@@ -284,6 +293,8 @@ def print_receipt_text(receipt: Dict[str, Any]) -> None:
     print(f"AUDIT {status} {receipt['entry']} (rain {receipt['rain_version']})")
     print(f"  entry_sha256 : {receipt['entry_sha256'][:16]}...")
     print(f"  modules      : {len(receipt['modules'])}")
+    if receipt.get("c_exports"):
+        print(f"  c_exports    : {', '.join(receipt['c_exports'])}")
     handlers = receipt["os_handlers"]
     if handlers:
         hlist = ", ".join(f"{h['effect']}:{h['handler']}({h['owner']})" for h in handlers)

@@ -72,6 +72,7 @@ def build_module_doc(
             "signature": sym["signature"],
             "effects": list(sym.get("effects", [])),
             "extern": bool(sym.get("extern", False)),
+            "c_export": bool(sym.get("c_export", False)),
         }
         if "fields" in sym:
             entry["fields"] = list(sym["fields"])

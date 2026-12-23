@@ -6,6 +6,7 @@ typedef struct {
     const char *cmd;
     const char *src_path;
     const char *out_path;
+    const char *emit_header_path;
     const char *emit_certs_path;
     const char **ifaces;
     uint32_t iface_count;
@@ -21,7 +22,8 @@ static bool parse_cli_args(RainArena *arena, int argc, char **argv, CliArgs *out
     memset(out, 0, sizeof(*out));
     if (argc < 3) {
         fprintf(stderr, "usage: rainc check|inspect|iface|emit-c [--json] [-I IFACE]"
-                        " [--mode obj|bin|test] [--emit-certs OUT] FILE [-o OUT]\n");
+                        " [--mode obj|bin|test|lib] [--emit-header H] [--emit-certs OUT]"
+                        " FILE [-o OUT]\n");
         return false;
     }
     out->cmd = argv[1];
@@ -36,6 +38,8 @@ static bool parse_cli_args(RainArena *arena, int argc, char **argv, CliArgs *out
             out->emit_lines = true;
         } else if (strcmp(argv[index], "-o") == 0 && index + 1u < uargc) {
             out->out_path = argv[++index];
+        } else if (strcmp(argv[index], "--emit-header") == 0 && index + 1u < uargc) {
+            out->emit_header_path = argv[++index];
         } else if (strcmp(argv[index], "--emit-certs") == 0 && index + 1u < uargc) {
             out->emit_certs_path = argv[++index];
         } else if (strcmp(argv[index], "-I") == 0 && index + 1u < uargc) {
@@ -44,6 +48,7 @@ static bool parse_cli_args(RainArena *arena, int argc, char **argv, CliArgs *out
             const char *m = argv[++index];
             if (strcmp(m, "obj") == 0) { out->emit_mode = EMIT_OBJ; }
             else if (strcmp(m, "test") == 0) { out->emit_mode = EMIT_TEST; }
+            else if (strcmp(m, "lib") == 0) { out->emit_mode = EMIT_LIB; }
             else { out->emit_mode = EMIT_BIN; }
         } else {
             out->src_path = argv[index];
@@ -218,6 +223,20 @@ static void print_ffi_symbols_json(const Program *prog) {
     fputs("]\n", stdout);
 }
 
+static void print_export_symbols_json(const Program *prog) {
+    assert(prog != NULL);
+    fputc('[', stdout);
+    bool first = true;
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        const FnDef *fn = &prog->fns[i];
+        if (!fn->is_export || fn->is_extern) { continue; }
+        if (!first) { fputc(',', stdout); }
+        first = false;
+        json_print_string(fn->name);
+    }
+    fputs("]\n", stdout);
+}
+
 static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *source,
                          size_t source_len, DiagList *dl) {
     assert(arena != NULL);
@@ -236,6 +255,10 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
     }
     if (strcmp(cli->cmd, "ffi-symbols") == 0) {
         if (dl->count == 0u && prog != NULL) { print_ffi_symbols_json(prog); }
+        return;
+    }
+    if (strcmp(cli->cmd, "export-symbols") == 0) {
+        if (dl->count == 0u && prog != NULL) { print_export_symbols_json(prog); }
         return;
     }
     if (dl->count == 0u && prog != NULL) {
@@ -271,6 +294,9 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
         } else {
             (void)emit_c17(arena, prog, cli->out_path, cli->emit_mode, cli->src_path,
                            cli->emit_lines, dl);
+            if (dl->count == 0u && cli->emit_header_path != NULL) {
+                (void)emit_c_header(arena, prog, cli->emit_header_path, dl);
+            }
         }
     }
 }

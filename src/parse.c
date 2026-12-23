@@ -2149,6 +2149,14 @@ static void parse_one_decl_item(Parser *p, Program *prog, Token tok, bool is_pub
             diag_add(p->dl, "R003", tok.line, tok.col, "too many impls", "split module");
             p->failed = true;
         }
+    } else if (tok.kind == TK_EXPORT && !is_pub) {
+        (void)expect_tok(p, TK_EXPORT, "'export'");
+        FnDef fn = parse_fn_decl_mode(p, true, prog->module_name, false);
+        fn.is_export = true;
+        if (!prog_push_fn(p->arena, prog, fn)) {
+            diag_add(p->dl, "R003", tok.line, tok.col, "too many functions", "split module");
+            p->failed = true;
+        }
     } else if (tok.kind == TK_EXTERN || tok.kind == TK_FN) {
         FnDef fn = parse_fn_decl(p, is_pub, prog->module_name);
         if (!prog_push_fn(p->arena, prog, fn)) {
@@ -2163,7 +2171,7 @@ static void parse_one_decl_item(Parser *p, Program *prog, Token tok, bool is_pub
         }
     } else {
         diag_add(p->dl, "R002", tok.line, tok.col, "unexpected top-level declaration",
-                 "expected struct, enum, const, trait, impl, fn, extern fn, or test");
+                 "expected struct, enum, const, trait, impl, fn, export fn, extern fn, or test");
         p->failed = true;
     }
 }

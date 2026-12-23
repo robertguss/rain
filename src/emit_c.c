@@ -3570,6 +3570,16 @@ static void emit_c_callback_trampoline(FILE *o, uint32_t tid, const FnTypeSig *s
         else { fprintf(o, "%s_a%u", sep, p); }
     }
     fprintf(o, ");\n");
+    for (uint32_t p = 0u; p < sig->param_count; p++) {
+        if (sig->param_modes[p] == MODE_INOUT) {
+            const char *tn = sig->param_types[p]->name;
+            if (strcmp(tn, "Float64") == 0) {
+                fprintf(o, "    *_a%u = rain_float_canon(*_a%u);\n", p, p);
+            } else if (strcmp(tn, "f32") == 0) {
+                fprintf(o, "    *_a%u = rain_f32_canon(*_a%u);\n", p, p);
+            }
+        }
+    }
     if (!is_void && strcmp(sig->ret_type->name, "Float64") == 0) {
         fprintf(o, "    _ret = rain_float_canon(_ret);\n");
     } else if (!is_void && strcmp(sig->ret_type->name, "f32") == 0) {
@@ -3838,14 +3848,15 @@ static void emit_specialized_param(Emitter *em, const ParamDef *param,
             ct, helper, id, index);
 }
 
-static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
+static void emit_user_fn_def(Emitter *em, const FnDef *fn, EmitMode mode) {
     assert(em != NULL);
     assert(fn != NULL);
     FILE *o = em->out;
     em->cur_fn = fn;
     em->managed_count = 0u;
     assert(em->local_count == 0u);
-    bool exported = fn->is_pub && fn->gen_base[0] == '\0' && strcmp(fn->name, "main") != 0;
+    bool exported = mode != EMIT_LIB && fn->is_pub && fn->gen_base[0] == '\0' &&
+                    strcmp(fn->name, "main") != 0;
     if (!fn->is_derived) { emit_line_directive(em, fn->line); }
     const ClosureSpec *spec = em->closure_spec;
     fprintf(o, "%s", spec != NULL ? "static inline " : exported ? "" : "static ");
@@ -3881,20 +3892,20 @@ static void emit_user_fn_def(Emitter *em, const FnDef *fn) {
     fprintf(o, "}\n\n");
 }
 
-static void emit_specializations(Emitter *em) {
+static void emit_specializations(Emitter *em, EmitMode mode) {
     const char *src_path = em->src_path;
     for (uint32_t i = 0u; i < em->closure_spec_count; i++) {
         const ClosureSpec *spec = &em->closure_specs[i];
         const FnDef *fn = spec->callee;
         em->src_path = fn->debug_path != NULL ? fn->debug_path : src_path;
         em->closure_spec = spec;
-        emit_user_fn_def(em, fn);
+        emit_user_fn_def(em, fn, mode);
     }
     em->src_path = src_path;
     em->closure_spec = NULL;
 }
 
-static void emit_prototypes(FILE *o, const Program *prog) {
+static void emit_prototypes(FILE *o, const Program *prog, EmitMode mode) {
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         const FnDef *fn = &prog->fns[i];
         if (fn->type_param_count > 0u) { continue; }
@@ -3909,13 +3920,112 @@ static void emit_prototypes(FILE *o, const Program *prog) {
             emit_ffi_sig(o, fn);
             fprintf(o, ";\n");
         } else if (!fn->is_extern) {
-            bool exported = fn->is_pub && fn->gen_base[0] == '\0' && strcmp(fn->name, "main") != 0;
+            bool exported = mode != EMIT_LIB && fn->is_pub && fn->gen_base[0] == '\0' &&
+                            strcmp(fn->name, "main") != 0;
             fprintf(o, "%s", exported ? "" : "static ");
             emit_fn_sig(o, prog, fn, NULL);
             fprintf(o, ";\n");
         }
     }
     fprintf(o, "\n");
+}
+
+static void emit_export_param_prep(FILE *o, const FnDef *fn) {
+    for (uint32_t p = 0u; p < fn->param_count; p++) {
+        const ParamDef *pd = &fn->params[p];
+        char pn[96];
+        c_safe_ident(pd->name, pn);
+        const char *tn = pd->type_ref->name;
+        bool is_f64 = strcmp(tn, "Float64") == 0;
+        bool is_f32 = strcmp(tn, "f32") == 0;
+        if (pd->mode == MODE_TAKE && strcmp(tn, "Slice") == 0) {
+            fprintf(o, "    if (%s_len > 2147483647u) rain_trap(92LL);\n", pn);
+            fprintf(o, "    if (%s_len > 0u && %s_ptr == NULL) rain_trap(93LL);\n", pn, pn);
+            fprintf(o, "    Rain_Slice _sl_%u = { %s_len == 0u ? (const uint8_t *)\"\" : %s_ptr,"
+                       " %s_len };\n", p, pn, pn, pn);
+            continue;
+        }
+        if (pd->mode == MODE_READ || pd->mode == MODE_INOUT) {
+            fprintf(o, "    if (%s == NULL) rain_trap(93LL);\n", pn);
+        }
+        if (pd->mode == MODE_TAKE && (is_f64 || is_f32)) {
+            fprintf(o, "    %s = %s(%s);\n", pn,
+                    is_f64 ? "rain_float_canon" : "rain_f32_canon", pn);
+        } else if (pd->mode == MODE_INOUT && (is_f64 || is_f32)) {
+            fprintf(o, "    *%s = %s(*%s);\n", pn,
+                    is_f64 ? "rain_float_canon" : "rain_f32_canon", pn);
+        } else if (pd->mode == MODE_READ && (is_f64 || is_f32)) {
+            fprintf(o, "    const %s _ca_%u = %s(*%s);\n",
+                    is_f64 ? "double" : "float", p,
+                    is_f64 ? "rain_float_canon" : "rain_f32_canon", pn);
+        }
+    }
+}
+
+static void emit_one_c_export_wrapper(Emitter *em, const Program *prog, const FnDef *fn) {
+    FILE *o = em->out;
+    bool is_void = strcmp(fn->ret_type->name, "Unit") == 0;
+    char rct[128];
+    char tsym[160];
+    if (is_void) { strcpy(rct, "void"); }
+    else { c_type_name(fn->ret_type, rct); }
+    c_fn_symbol(prog, fn->origin_module, fn->name, tsym);
+    emit_line_directive(em, fn->line);
+    fprintf(o, "__attribute__((visibility(\"default\"))) ");
+    emit_ffi_sig(o, fn);
+    fprintf(o, " {\n    Rain_ForeignEntryGuard _fg = rain_foreign_enter();\n");
+    emit_export_param_prep(o, fn);
+    fprintf(o, is_void ? "    (void)%s(" : "    %s _ret = %s(", is_void ? tsym : rct, tsym);
+    for (uint32_t p = 0u; p < fn->param_count; p++) {
+        const ParamDef *pd = &fn->params[p];
+        const char *sep = p == 0u ? "" : ", ";
+        const char *tn = pd->type_ref->name;
+        char pn[96];
+        c_safe_ident(pd->name, pn);
+        if (pd->mode == MODE_TAKE && strcmp(tn, "Slice") == 0) {
+            fprintf(o, "%s_sl_%u", sep, p);
+        } else if (pd->mode == MODE_READ &&
+                   (strcmp(tn, "Float64") == 0 || strcmp(tn, "f32") == 0)) {
+            fprintf(o, "%s&_ca_%u", sep, p);
+        } else {
+            fprintf(o, "%s%s", sep, pn);
+        }
+    }
+    fprintf(o, ");\n");
+    for (uint32_t p = 0u; p < fn->param_count; p++) {
+        const ParamDef *pd = &fn->params[p];
+        if (pd->mode == MODE_INOUT) {
+            char pn[96];
+            c_safe_ident(pd->name, pn);
+            if (strcmp(pd->type_ref->name, "Float64") == 0) {
+                fprintf(o, "    *%s = rain_float_canon(*%s);\n", pn, pn);
+            } else if (strcmp(pd->type_ref->name, "f32") == 0) {
+                fprintf(o, "    *%s = rain_f32_canon(*%s);\n", pn, pn);
+            }
+        }
+    }
+    if (!is_void && strcmp(fn->ret_type->name, "Float64") == 0) {
+        fprintf(o, "    _ret = rain_float_canon(_ret);\n");
+    } else if (!is_void && strcmp(fn->ret_type->name, "f32") == 0) {
+        fprintf(o, "    _ret = rain_f32_canon(_ret);\n");
+    }
+    fprintf(o, "    rain_foreign_exit(&_fg);\n");
+    fprintf(o, is_void ? "    return;\n}\n\n" : "    return _ret;\n}\n\n");
+}
+
+static void emit_lib_exports(Emitter *em, const Program *prog, DiagList *dl) {
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        const FnDef *fn = &prog->fns[i];
+        if (fn->is_export && !fn->is_extern && fn->gen_base[0] == '\0') {
+            emit_one_c_export_wrapper(em, prog, fn);
+            count += 1u;
+        }
+    }
+    if (count == 0u) {
+        diag_add(dl, "R502", 1u, 1u, "library target declares no 'export fn' entrypoints",
+                 "mark at least one C-ABI function with 'export fn'");
+    }
 }
 
 bool emit_c17(RainArena *arena, const Program *prog, const char *out_path, EmitMode mode,
@@ -3936,7 +4046,7 @@ bool emit_c17(RainArena *arena, const Program *prog, const char *out_path, EmitM
         fclose(o);
         return false;
     }
-    emit_prototypes(o, prog);
+    emit_prototypes(o, prog, mode);
     emit_all_array_trait_ops(o, prog, &mst);
     emit_bytes_constants(o, prog);
     emit_array_constants(o, prog);
@@ -3953,16 +4063,18 @@ bool emit_c17(RainArena *arena, const Program *prog, const char *out_path, EmitM
     emit_all_cleanup_trampolines(&em, prog, mode);
     emit_all_closure_helpers(&em, prog, mode);
     emit_all_spawn_helpers(&em, prog, mode);
-    emit_specializations(&em);
+    emit_specializations(&em, mode);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         if (!prog->fns[i].is_extern && prog->fns[i].type_param_count == 0u) {
             const FnDef *fn = &prog->fns[i];
             em.src_path = fn->debug_path != NULL ? fn->debug_path : src_path;
-            emit_user_fn_def(&em, fn);
+            emit_user_fn_def(&em, fn, mode);
             em.src_path = src_path;
         }
     }
-    if (mode == EMIT_TEST) {
+    if (mode == EMIT_LIB) {
+        emit_lib_exports(&em, prog, dl);
+    } else if (mode == EMIT_TEST) {
         emit_test_runner(&em, prog);
     } else if (mode == EMIT_BIN) {
         const FnDef *mfn = find_fn_def(prog, "", "main");

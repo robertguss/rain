@@ -40,6 +40,7 @@ SRC_NAMES = [
     "emit_map.c",
     "emit_json.c",
     "emit_c.c",
+    "emit_hdr.c",
     "inspect.c",
     "main.c",
 ]
@@ -268,6 +269,7 @@ def build_runtime_archive_to(
     opt = "-O3" if release else ("-O1" if (sanitize or tsan) else "-O0")
     flags = [
         "-std=c17",
+        "-fPIC",
         "-ffp-contract=off",
         "-Wall",
         "-Wextra",
@@ -285,7 +287,11 @@ def build_runtime_archive_to(
     else:
         flags.append("-g")
     if sanitize:
-        flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        flags += [
+            "-fsanitize=address,undefined",
+            "-fno-sanitize=function",
+            "-fno-omit-frame-pointer",
+        ]
     if tsan:
         flags += ["-fsanitize=thread", "-fno-omit-frame-pointer"]
     if sim:
@@ -350,10 +356,10 @@ def ensure_runtime_archive(
     rt_cache.mkdir(parents=True, exist_ok=True)
     cc = find_cc()
     opt = "-O3" if release else ("-O1" if (sanitize or tsan) else "-O0")
-    san_tag = b"tsan" if tsan else (b"san" if sanitize else b"std")
+    san_tag = b"tsan" if tsan else (b"san_nofn" if sanitize else b"std")
     scp_tag = b"scp" if stack_clash_flags(cc) else b"noscp"
     key = hash_parts(
-        [cc.encode(), opt.encode(), san_tag, scp_tag, b"sim" if sim else b"real"]
+        [cc.encode(), opt.encode(), b"pic", san_tag, scp_tag, b"sim" if sim else b"real"]
         + [p.read_bytes() for p in RUNTIME_FILES]
     )
     arc_path = rt_cache / f"librain_rt-{key[:16]}.a"
@@ -413,7 +419,7 @@ def project_src_dir(manifest_dir: pathlib.Path) -> pathlib.Path:
     return cand if cand.is_relative_to(base) else (base / "src").resolve()
 
 
-def default_project_entry() -> pathlib.Path | None:
+def default_project_entry(prefer_lib: bool = False) -> pathlib.Path | None:
     proj = find_project_root()
     if proj is None:
         return None
@@ -434,8 +440,12 @@ def default_project_entry() -> pathlib.Path | None:
             return None
     except (OSError, tomllib.TOMLDecodeError):
         pass
-    cand = src_dir / "main.rain"
-    return cand if cand.is_file() else None
+    names = ("lib.rain", "main.rain") if prefer_lib else ("main.rain", "lib.rain")
+    for name in names:
+        cand = src_dir / name
+        if cand.is_file():
+            return cand
+    return None
 
 
 def discover_project_sources() -> List[pathlib.Path]:
@@ -474,8 +484,11 @@ def discover_project_tests() -> List[pathlib.Path]:
                 found.append(p)
     if found:
         return found
-    entry = src_dir / "main.rain"
-    return [entry] if entry.is_file() else []
+    for name in ("main.rain", "lib.rain"):
+        entry = src_dir / name
+        if entry.is_file():
+            return [entry]
+    return []
 
 
 def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
@@ -611,6 +624,23 @@ def scan_ffi_externs(rainc: pathlib.Path, mod_path: pathlib.Path) -> List[str]:
         ffi_error(f"invalid rainc ffi-symbols output for {mod_path}: {exc}")
     if not isinstance(syms, list):
         ffi_error(f"invalid rainc ffi-symbols output for {mod_path}")
+    return [s for s in syms if isinstance(s, str)]
+
+
+def scan_export_symbols(rainc: pathlib.Path, mod_path: pathlib.Path) -> List[str]:
+    res = subprocess.run(
+        [str(rainc), "export-symbols", str(mod_path)], text=True, capture_output=True
+    )
+    if res.returncode != 0:
+        sys.stderr.write(res.stderr)
+        sys.stdout.write(res.stdout)
+        raise SystemExit(res.returncode)
+    try:
+        syms = json.loads(res.stdout)
+    except ValueError as exc:
+        ffi_error(f"invalid rainc export-symbols output for {mod_path}: {exc}")
+    if not isinstance(syms, list):
+        ffi_error(f"invalid rainc export-symbols output for {mod_path}")
     return [s for s in syms if isinstance(s, str)]
 
 
@@ -848,8 +878,9 @@ def build_module_obj(
         rainc_cache_tag(rainc),
         runtime_header_tag(),
         opt.encode(),
+        b"pic",
         b"lto" if lto else b"nolto",
-        b"san" if sanitize else b"std",
+        b"san_nofn" if sanitize else b"std",
         b"scp" if scp else b"noscp",
         b"sim" if sim else b"real",
         b"fc" if forbid_comments else b"c_ok",
@@ -862,11 +893,16 @@ def build_module_obj(
         key_parts.append(h.encode())
     key = hash_parts(key_parts)
     obj_path = objs_dir / f"{key[:24]}.o"
-    hit = obj_path.is_file()
+    hdr_path = objs_dir / f"{key[:24]}.h"
+    want_hdr = mode == "lib"
+    hit = obj_path.is_file() and (not want_hdr or hdr_path.is_file())
     if not hit:
         c_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.c"
         o_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.o"
+        h_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.h"
         cmd = [str(rainc), "emit-c", "--mode", mode]
+        if want_hdr:
+            cmd += ["--emit-header", str(h_tmp)]
         if not release:
             cmd.append("--emit-lines")
         if forbid_comments:
@@ -877,6 +913,7 @@ def build_module_obj(
         eres = subprocess.run(cmd, text=True, capture_output=True)
         if eres.returncode != 0:
             c_tmp.unlink(missing_ok=True)
+            h_tmp.unlink(missing_ok=True)
             sys.stderr.write(eres.stderr)
             sys.stdout.write(eres.stdout)
             raise SystemExit(eres.returncode)
@@ -884,7 +921,12 @@ def build_module_obj(
             (["-DRAIN_RELEASE"] + (["-flto=thin"] if lto else []))
             if release
             else (
-                ["-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+                [
+                    "-g",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize=function",
+                    "-fno-omit-frame-pointer",
+                ]
                 if sanitize
                 else ["-g"]
             )
@@ -895,6 +937,7 @@ def build_module_obj(
             [
                 cc_bin,
                 "-std=c17",
+                "-fPIC",
                 "-ffp-contract=off",
                 "-Wall",
                 "-Wextra",
@@ -912,10 +955,15 @@ def build_module_obj(
         )
         c_tmp.unlink(missing_ok=True)
         if cres.returncode != 0:
+            h_tmp.unlink(missing_ok=True)
             sys.stderr.write(cres.stderr)
             raise SystemExit(1)
+        if want_hdr:
+            h_tmp.replace(hdr_path)
         o_tmp.replace(obj_path)
     pinned.add(f"objs/{obj_path.name}")
+    if want_hdr:
+        pinned.add(f"objs/{hdr_path.name}")
     return obj_path, hit
 
 
@@ -1562,7 +1610,11 @@ def build_ffi_archive(
     a_tmp = arc_path.with_name(scratch_name + ".a")
     m_tmp = arc_path.with_name(scratch_name + ".deps.tmp")
     objc = ["-ObjC", "-fobjc-arc"] if src_ext == ".m" else []
-    extra = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sanitize else []
+    extra = (
+        ["-fsanitize=address,undefined", "-fno-sanitize=function", "-fno-omit-frame-pointer"]
+        if sanitize
+        else []
+    )
     scp = stack_clash_flags(cc)
     allow_san = sanitize or ("san" in pathlib.Path(cc).name.lower())
     try:
@@ -1570,7 +1622,7 @@ def build_ffi_archive(
         cres = subprocess.run(
             [cc]
             + objc
-            + ["-std=c17", "-Wall", "-Wextra", "-Werror", opt]
+            + ["-std=c17", "-fPIC", "-Wall", "-Wextra", "-Werror", opt]
             + scp
             + extra
             + ["-iquote", str(base_dir), "-MMD", "-MF", str(d_tmp)]
@@ -1681,7 +1733,9 @@ def build_manifest_ffi_archives(
             archives.append(staged)
             hashes.append(digest)
             continue
-        key_parts = [cc, opt, str(sanitize), digest, package_key, src_ext, profile, *cflags]
+        key_parts = [
+            cc, opt, "pic_nofn", str(sanitize), digest, package_key, src_ext, profile, *cflags
+        ]
         akey = hash_parts([part.encode() for part in key_parts])
         arc_path = ffi_dir / f"{name}-{akey[:16]}.a"
         deps_path = arc_path.with_suffix(".deps.json")
@@ -1836,7 +1890,9 @@ def build_rain_target(
         extra = (
             (["-flto=thin"] if use_lto else [])
             if release
-            else (["-fsanitize=address,undefined"] if sanitize else [])
+            else (
+                ["-fsanitize=address,undefined", "-fno-sanitize=function"] if sanitize else []
+            )
         )
         if use_rdyn:
             extra = extra + ["-rdynamic"]
@@ -1866,6 +1922,232 @@ def build_rain_target(
         stats = {"obj_hits": hits, "obj_misses": misses, "modules": len(order)}
         sys.stderr.write(json.dumps(stats) + "\n")
     return bin_path
+
+
+def link_static_rain_lib(
+    objs: List[pathlib.Path],
+    rt_lib: pathlib.Path,
+    ffi_archives: List[pathlib.Path],
+    export_syms: List[str],
+    sanitize: bool,
+    merged_o: pathlib.Path,
+    exp_file: pathlib.Path,
+    lib_tmp: pathlib.Path,
+) -> None:
+    if sys.platform == "darwin":
+        lines = [f"_{s}\n" for s in export_syms]
+        if sanitize:
+            lines += ["___asan*\n", "___ubsan*\n", "___tsan*\n"]
+        exp_file.write_text("".join(lines), encoding="utf-8")
+        lres = subprocess.run(
+            ["/usr/bin/ld", "-r", "-exported_symbols_list", str(exp_file)]
+            + [str(o) for o in objs]
+            + [str(rt_lib)]
+            + [str(a) for a in ffi_archives]
+            + ["-o", str(merged_o)],
+            text=True,
+            capture_output=True,
+        )
+        if lres.returncode != 0:
+            sys.stderr.write(lres.stderr)
+            raise SystemExit(1)
+    else:
+        ld_bin = shutil.which("ld") or "ld"
+        objcopy_bin = shutil.which("objcopy") or shutil.which("llvm-objcopy") or "objcopy"
+        step1_o = merged_o.with_suffix(".step1.o")
+        try:
+            lres = subprocess.run(
+                [ld_bin, "-r", "-("]
+                + [str(o) for o in objs]
+                + [str(rt_lib)]
+                + [str(a) for a in ffi_archives]
+                + ["-)", "-o", str(step1_o)],
+                text=True,
+                capture_output=True,
+            )
+            if lres.returncode != 0:
+                sys.stderr.write(lres.stderr)
+                raise SystemExit(1)
+            gres = subprocess.run(
+                [ld_bin, "-r", "--force-group-allocation", str(step1_o), "-o", str(merged_o)],
+                text=True,
+                capture_output=True,
+            )
+            if gres.returncode != 0:
+                sys.stderr.write(gres.stderr)
+                raise SystemExit(1)
+        finally:
+            step1_o.unlink(missing_ok=True)
+        keep_lines = [f"{s}\n" for s in export_syms]
+        if sanitize:
+            keep_lines += ["___asan_globals_registered\n", "__asan_globals_registered\n"]
+        exp_file.write_text("".join(keep_lines), encoding="utf-8")
+        ores = subprocess.run(
+            [objcopy_bin, f"--keep-global-symbols={exp_file}", str(merged_o)],
+            text=True,
+            capture_output=True,
+        )
+        if ores.returncode != 0:
+            sys.stderr.write(ores.stderr)
+            raise SystemExit(1)
+    ares = subprocess.run(
+        ["ar", "rcs", str(lib_tmp), str(merged_o)], text=True, capture_output=True
+    )
+    if ares.returncode != 0:
+        sys.stderr.write(ares.stderr)
+        raise SystemExit(1)
+
+
+def link_shared_rain_lib(
+    objs: List[pathlib.Path],
+    rt_lib: pathlib.Path,
+    ffi_archives: List[pathlib.Path],
+    ffi_flags: List[str],
+    export_syms: List[str],
+    soname: str,
+    release: bool,
+    sanitize: bool,
+    exp_file: pathlib.Path,
+    lib_tmp: pathlib.Path,
+) -> None:
+    cc_bin = find_cc()
+    extra = (
+        []
+        if release
+        else (["-fsanitize=address,undefined", "-fno-sanitize=function"] if sanitize else [])
+    )
+    if not sanitize and "san" not in pathlib.Path(cc_bin).name.lower():
+        extra += ["-Wl,-dead_strip"] if sys.platform == "darwin" else ["-Wl,--gc-sections"]
+    if sys.platform == "darwin":
+        lines = [f"_{s}\n" for s in export_syms]
+        if sanitize:
+            lines += ["___asan*\n", "___ubsan*\n", "___tsan*\n"]
+        exp_file.write_text("".join(lines), encoding="utf-8")
+        cmd = (
+            [
+                cc_bin,
+                "-dynamiclib",
+                "-pthread",
+                f"-Wl,-install_name,@rpath/{soname}",
+                f"-Wl,-exported_symbols_list,{exp_file}",
+            ]
+            + extra
+            + [str(o) for o in objs]
+            + [str(rt_lib)]
+            + [str(a) for a in ffi_archives]
+            + ffi_flags
+            + ["-lm", "-o", str(lib_tmp)]
+        )
+    else:
+        globals_txt = "".join(f"    {s};\n" for s in export_syms)
+        exp_file.write_text(
+            f"{{\n  global:\n{globals_txt}  local:\n    *;\n}};\n", encoding="utf-8"
+        )
+        cmd = (
+            [
+                cc_bin,
+                "-shared",
+                "-pthread",
+                "-fPIC",
+                f"-Wl,--version-script={exp_file}",
+                f"-Wl,-soname,{soname}",
+            ]
+            + extra
+            + [str(o) for o in objs]
+            + [str(rt_lib)]
+            + [str(a) for a in ffi_archives]
+            + ffi_flags
+            + ["-lm", "-o", str(lib_tmp)]
+        )
+    lres = subprocess.run(cmd, text=True, capture_output=True)
+    if lres.returncode != 0:
+        sys.stderr.write(lres.stderr)
+        raise SystemExit(1)
+
+
+def build_rain_library(
+    rainc: pathlib.Path,
+    root: pathlib.Path,
+    entry_path: pathlib.Path,
+    shared: bool,
+    release: bool,
+    sanitize: bool,
+    out_path: pathlib.Path | None = None,
+    ffi_manifest: pathlib.Path | None = None,
+    forbid_comments: bool = False,
+) -> Tuple[pathlib.Path, pathlib.Path]:
+    libs_dir = root / "libs"
+    libs_dir.mkdir(parents=True, exist_ok=True)
+    pinned: Set[str] = pin_rainc(root, rainc)
+    order, deps_map = collect_module_order(entry_path)
+    ffi_archives, ffi_hashes, ffi_flags = resolve_ffi_archives(
+        rainc, root, entry_path, order, ffi_manifest, release, sanitize, pinned
+    )
+    iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
+    objs: List[pathlib.Path] = []
+    entry_resolved = entry_path.resolve()
+    entry_hdr = libs_dir / "unused.h"
+    for mod in order:
+        dep_ifaces = [iface_cache[d] for d in transitive_deps(mod, deps_map)]
+        if mod != entry_resolved:
+            iface_cache[mod] = ensure_iface(
+                rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments,
+                debug_lines=not release,
+            )
+        mode = "lib" if mod == entry_resolved else "obj"
+        obj_path, _ = build_module_obj(
+            rainc, root, mod, dep_ifaces, mode, release, sanitize, pinned,
+            forbid_comments=forbid_comments, lto=False,
+        )
+        objs.append(obj_path)
+        if mod == entry_resolved:
+            entry_hdr = obj_path.with_suffix(".h")
+    export_syms = scan_export_symbols(rainc, entry_resolved)
+    rt_lib = ensure_runtime_archive(root, release=release, sanitize=sanitize, pinned=pinned)
+    ext = (".dylib" if sys.platform == "darwin" else ".so") if shared else ".a"
+    base_parts = (
+        [
+            rainc_cache_tag(rainc),
+            rainc_cache_tag(rt_lib),
+            b"shared" if shared else b"static_2pass_asan",
+            b"rel" if release else b"dev",
+            b"san_nofn" if sanitize else b"std",
+        ]
+        + [o.name.encode() for o in objs]
+        + [h.encode() for h in ffi_hashes + ffi_flags + export_syms]
+    )
+    base_key = hash_parts(base_parts)
+    soname = out_path.name if (shared and out_path is not None) else f"librain_{base_key[:16]}{ext}"
+    link_key = hash_parts([base_key.encode(), soname.encode()]) if shared else base_key
+    lib_path = libs_dir / f"librain_{link_key[:24]}{ext}"
+    hdr_path = libs_dir / f"librain_{link_key[:24]}.h"
+    if not lib_path.is_file() or not hdr_path.is_file():
+        tag = f"{link_key[:16]}.{os.getpid()}"
+        merged_o = libs_dir / f".merge-{tag}.o"
+        exp_file = libs_dir / f".exp-{tag}.txt"
+        lib_tmp = libs_dir / f".lib-{tag}{ext}"
+        hdr_tmp = libs_dir / f".hdr-{tag}.h"
+        try:
+            if shared:
+                link_shared_rain_lib(
+                    objs, rt_lib, ffi_archives, ffi_flags, export_syms, soname,
+                    release, sanitize, exp_file, lib_tmp,
+                )
+            else:
+                link_static_rain_lib(
+                    objs, rt_lib, ffi_archives, export_syms, sanitize,
+                    merged_o, exp_file, lib_tmp,
+                )
+            shutil.copy2(entry_hdr, hdr_tmp)
+            hdr_tmp.replace(hdr_path)
+            lib_tmp.replace(lib_path)
+        finally:
+            for tmp in (merged_o, exp_file, lib_tmp, hdr_tmp):
+                tmp.unlink(missing_ok=True)
+    pinned.add(f"libs/{lib_path.name}")
+    pinned.add(f"libs/{hdr_path.name}")
+    enforce_lru(root, pinned)
+    return lib_path, hdr_path
 
 
 def run_check(
@@ -2155,7 +2437,7 @@ def main() -> int:
     if not args:
         print(
             "usage: rain version|init|new|doc|ffi|audit|check|inspect|build|run|test|sim|"
-            "format|diff|lock|lsp|mcp [--json] [--release] [--sanitize] "
+            "format|diff|lock|lsp|mcp [--json] [--release] [--sanitize] [--lib] [--shared] "
             "[--ffi MANIFEST] [FILE] [-o OUT] [-- ARGS...]",
             file=sys.stderr,
         )
@@ -2227,6 +2509,8 @@ def main() -> int:
     release = "--release" in rest
     as_json = "--json" in rest
     forbid_comments = "--forbid-comments" in rest
+    build_lib = "--lib" in rest
+    build_shared = "--shared" in rest
     out_path = None
     ffi_manifest = None
     emit_certs = None
@@ -2234,7 +2518,9 @@ def main() -> int:
     files: List[str] = []
     i = 0
     while i < len(rest):
-        if rest[i] in ("--sanitize", "--release", "--json", "--forbid-comments"):
+        if rest[i] in (
+            "--sanitize", "--release", "--json", "--forbid-comments", "--lib", "--shared"
+        ):
             i += 1
         elif rest[i] == "-o" and i + 1 < len(rest):
             out_path = pathlib.Path(rest[i + 1])
@@ -2254,6 +2540,12 @@ def main() -> int:
         else:
             files.append(rest[i])
             i += 1
+    if (build_lib or build_shared) and cmd != "build":
+        print(f"rain {cmd}: --lib/--shared are only supported by 'rain build'", file=sys.stderr)
+        return 2
+    if build_shared and not build_lib:
+        print("rain build: --shared requires --lib", file=sys.stderr)
+        return 2
     if test_filter is not None and cmd != "test":
         print(f"rain {cmd}: --filter is only supported by 'rain test'", file=sys.stderr)
         return 2
@@ -2286,7 +2578,7 @@ def main() -> int:
             )
             return 2
     elif not files:
-        entry = default_project_entry()
+        entry = default_project_entry(prefer_lib=build_lib)
         if entry is not None:
             files = [str(entry)]
             check_targets = [entry]
@@ -2335,6 +2627,31 @@ def main() -> int:
     if cmd == "inspect":
         return run_inspect(rainc, root, src_path, forbid_comments=forbid_comments)
     if cmd == "build":
+        if build_lib:
+            lib_p, hdr_p = build_rain_library(
+                rainc,
+                root,
+                src_path,
+                shared=build_shared,
+                release=release,
+                sanitize=sanitize,
+                out_path=out_path,
+                ffi_manifest=ffi_manifest,
+                forbid_comments=forbid_comments,
+            )
+            if out_path is not None:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                hdr_out = (
+                    out_path.with_suffix(".h")
+                    if out_path.suffix in (".a", ".so", ".dylib")
+                    else pathlib.Path(f"{out_path}.h")
+                )
+                shutil.copy2(lib_p, out_path)
+                shutil.copy2(hdr_p, hdr_out)
+                print(f"BUILT {out_path}")
+            else:
+                print(f"BUILT {lib_p}")
+            return 0
         b = build_rain_target(
             rainc,
             root,
@@ -2346,6 +2663,7 @@ def main() -> int:
             forbid_comments=forbid_comments,
         )
         if out_path:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(b, out_path)
             print(f"BUILT {out_path}")
         else:

@@ -3513,6 +3513,85 @@ static void check_ffi_extern_sig(Checker *ck, const FnDef *fn) {
     }
 }
 
+static void check_export_fn_regions_and_sig(Checker *ck, const FnDef *fn) {
+    for (uint32_t r = 0u; r < fn->region_param_count; r++) {
+        bool bound = false;
+        for (uint32_t p = 0u; p < fn->param_count; p++) {
+            const ParamDef *pd = &fn->params[p];
+            if (pd->mode == MODE_TAKE && strcmp(pd->type_ref->name, "Slice") == 0 &&
+                pd->type_ref->arg0 != NULL &&
+                strcmp(pd->type_ref->arg0->name, fn->region_params[r]) == 0) {
+                bound = true;
+            }
+        }
+        if (!bound) {
+            diag_add(ck->dl, "R502", fn->line, 1u,
+                     "export fn region parameter must bind a Slice(r) input parameter",
+                     "bind [r] via a 'Slice(r)' parameter or remove unused region parameter");
+        }
+    }
+    for (uint32_t p = 0u; p < fn->param_count; p++) {
+        const ParamDef *pd = &fn->params[p];
+        bool ok_slice = (pd->mode == MODE_TAKE) && (pd->mode_region[0] == '\0') &&
+                        strcmp(pd->type_ref->name, "Slice") == 0 && pd->type_ref->arg0 != NULL;
+        bool ok_c = (pd->mode_region[0] == '\0') &&
+                    is_c_abi_value_type(ck->prog, pd->type_ref, false, 0u);
+        if (!ok_c && !ok_slice) {
+            char msg[180];
+            snprintf(msg, sizeof(msg),
+                     "parameter '%s' of type '%s' cannot cross export fn C-ABI boundary",
+                     pd->name, pd->type_ref->name);
+            diag_add(ck->dl, "R502", pd->line, 1u, msg,
+                     "use C-ABI scalars (u8..u64, i8..i64, Int, f32, Float64, Bool), "
+                     "ExternPtr(Tag), non-empty extern struct, extern \"C\" fn, or Slice(r)");
+        }
+    }
+    if (!type_eq(fn->ret_type, &TY_UNIT) &&
+        !is_c_abi_value_type(ck->prog, fn->ret_type, false, 0u)) {
+        char msg[180];
+        snprintf(msg, sizeof(msg),
+                 "return type '%s' cannot cross export fn C-ABI boundary", fn->ret_type->name);
+        diag_add(ck->dl, "R502", fn->line, 1u, msg,
+                 "return Unit (void), a C-ABI scalar, ExternPtr(Tag), non-empty extern struct, "
+                 "or extern \"C\" fn(...)");
+    }
+}
+
+static void check_export_fn_decl(Checker *ck, const FnDef *fn) {
+    assert(ck != NULL);
+    assert(fn != NULL);
+    if (fn->gen_base[0] != '\0') { return; }
+    if (ck->prog->is_lib_module) {
+        diag_add(ck->dl, "R502", fn->line, 1u,
+                 "export fn is only permitted in the root library entry module",
+                 "keep 'export fn' in the root library file (or set 'entry' in rain.toml)");
+    }
+    if (is_c_reserved_export_name(fn->name)) {
+        char msg[180];
+        snprintf(msg, sizeof(msg),
+                 "export fn name '%s' is reserved in C/C++ or the Rain runtime", fn->name);
+        diag_add(ck->dl, "R502", fn->line, 1u, msg,
+                 "choose a distinct C identifier not starting with '_' or 'rain_'");
+    }
+    if (fn->type_param_count > 0u) {
+        diag_add(ck->dl, "R502", fn->line, 1u,
+                 "export fn cannot declare generic type parameters",
+                 "export concrete C-ABI functions wrapping generic Rain helpers");
+        return;
+    }
+    uint32_t bad_effs = fn->effects & ~EFF_PANIC;
+    if ((bad_effs & EFF_FFI) != 0u) {
+        diag_add(ck->dl, "R502", fn->line, 1u,
+                 "export fn cannot expose unhandled 'Ffi' effect to C callers",
+                 "wrap FFI calls in 'handle Ffi with AuditedFfi { ... }' inside export fn");
+    } else if (bad_effs != 0u) {
+        diag_add(ck->dl, "R501", fn->line, 1u,
+                 "export fn cannot expose unhandled OS capability effect(s) to C callers",
+                 "discharge capabilities with 'handle <Effect> with <Handler> { ... }' in body");
+    }
+    check_export_fn_regions_and_sig(ck, fn);
+}
+
 const FnDef *find_lowered_impl_fn(const Program *prog, const char *trait_name,
                                   const TypeRef *ty, const char *method_name) {
     if (prog == NULL || ty == NULL) { return NULL; }
@@ -4757,6 +4836,9 @@ static void check_type_decls(Checker *ck) {
         }
         check_decl_type_wf(ck, fn->ret_type, fn->region_params, fn->region_param_count,
                            false, fn->line, 0u);
+        if (fn->is_export) {
+            check_export_fn_decl(ck, fn);
+        }
     }
 }
 
@@ -5641,6 +5723,14 @@ void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagL
     resolve_early_consts_and_arrays(arena, prog, dl);
     if (dl->count != 0u) {
         return;
+    }
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        if (prog->fns[i].is_export && prog->fns[i].type_param_count > 0u) {
+            diag_add(dl, "R502", prog->fns[i].line, 1u,
+                     "export fn cannot declare generic type parameters",
+                     "export concrete C-ABI functions wrapping generic Rain helpers");
+            return;
+        }
     }
     MonoRealCounts real = {0u, 0u, 0u, 0u};
     monomorphize_program(arena, prog, &real, dl);

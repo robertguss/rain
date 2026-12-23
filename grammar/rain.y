@@ -18,7 +18,7 @@ void yyerror(const char *s);
 }
 
 %token KW_MODULE KW_IMPORT KW_PUB KW_VALUE KW_LINEAR KW_ARENA
-%token KW_STRUCT KW_ENUM KW_CONST KW_EXTERN KW_FN KW_TEST KW_LET KW_VAR
+%token KW_STRUCT KW_ENUM KW_CONST KW_EXTERN KW_EXPORT KW_FN KW_TEST KW_LET KW_VAR
 %token KW_TRAIT KW_IMPL KW_FOR KW_IN KW_DERIVE
 %token KW_IF KW_ELSE KW_WHILE KW_BREAK KW_CONTINUE KW_MATCH KW_RETURN
 %token KW_TRY KW_WITH KW_CLOSE KW_DEFER KW_ERRDEFER
@@ -84,6 +84,7 @@ decl
     | opt_pub trait_decl
     | impl_decl
     | opt_pub fn_decl
+    | KW_EXPORT fn_decl
     | opt_pub KW_EXTERN fn_sig
     | test_decl
     ;

@@ -80,6 +80,7 @@ typedef enum {
     TK_IN,
     TK_DERIVE,
     TK_EXTERN,
+    TK_EXPORT,
     TK_FN,
     TK_TEST,
     TK_LET,
@@ -208,7 +209,8 @@ typedef enum {
 typedef enum {
     EMIT_BIN = 0,
     EMIT_OBJ,
-    EMIT_TEST
+    EMIT_TEST,
+    EMIT_LIB
 } EmitMode;
 
 typedef struct TypeRef TypeRef;
@@ -717,6 +719,7 @@ typedef struct {
     char gen_base[RAIN_IDENT_LEN_MAX];
     bool is_pub;
     bool is_extern;
+    bool is_export;
     bool is_derived;
     char derived_trait[RAIN_IDENT_LEN_MAX];
     char derived_target[RAIN_IDENT_LEN_MAX];
@@ -1021,6 +1024,7 @@ void check_intervals_and_bounds(RainArena *arena, Program *prog, const char *cer
 bool emit_iface(const Program *prog, const char *out_path, const char *debug_path, DiagList *dl);
 bool emit_c17(RainArena *arena, const Program *prog, const char *out_path, EmitMode mode,
               const char *src_path, bool emit_lines, DiagList *dl);
+bool emit_c_header(RainArena *arena, const Program *prog, const char *hdr_path, DiagList *dl);
 void c_mangle_name(const TypeRef *ty, char buf[128]);
 void c_map_mangle_suffix(const TypeRef *kt, const TypeRef *vt, char buf[128]);
 void c_type_name(const TypeRef *ty, char buf[128]);
@@ -1028,6 +1032,7 @@ void c_sym_ident(const char *name, const char *std_pfx, const char *gen_pfx,
                  char *buf, size_t cap);
 void c_enum_tag_ident(const char *enum_name, const char *var_name, char buf[160]);
 void c_safe_ident(const char *name, char buf[96]);
+bool is_c_reserved_export_name(const char *s);
 void c_fn_symbol(const Program *prog, const char *origin_mod, const char *name, char buf[160]);
 void emit_runtime_preamble(RainArena *arena, FILE *out, const Program *prog,
                            MapSetTable *mst, DiagList *dl);

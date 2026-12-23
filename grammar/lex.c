@@ -33,6 +33,7 @@ static const KwEntry KEYWORDS[] = {
     {"in", KW_IN},
     {"derive", KW_DERIVE},
     {"extern", KW_EXTERN},
+    {"export", KW_EXPORT},
     {"fn", KW_FN},
     {"test", KW_TEST},
     {"let", KW_LET},

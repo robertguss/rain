@@ -510,7 +510,7 @@ bool emit_iface(const Program *prog, const char *out_path, const char *debug_pat
     emit_iface_traits_impls(o, prog, lines);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         const FnDef *fn = &prog->fns[i];
-        if (!fn->is_pub || fn->is_extern || fn->gen_base[0] != '\0' ||
+        if (!fn->is_pub || fn->is_extern || fn->is_export || fn->gen_base[0] != '\0' ||
             strncmp(fn->name, "__impl_", 7u) == 0 ||
             strcmp(fn->name, "main") == 0 || strcmp(fn->origin_module, prog->module_name) != 0) {
             continue;

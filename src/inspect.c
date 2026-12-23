@@ -247,6 +247,7 @@ static void print_symbol(RefWalker *rw, TokKind kw, const char *kind, const char
         start -= 4u;
     }
     if (start > 0u && rw->tokens[start - 1u].kind == TK_PUB) { start--; }
+    if (start > 0u && rw->tokens[start - 1u].kind == TK_EXPORT) { start--; }
     const char *end = id->start + id->length;
     if (fn != NULL && fn->src_start == rw->tokens[i - 1u].start &&
         fn->signature_end != NULL && fn->signature_end >= end) {
@@ -269,7 +270,10 @@ static void print_symbol(RefWalker *rw, TokKind kw, const char *kind, const char
     json_print_chars(rw->tokens[start].start, (size_t)(end - rw->tokens[start].start));
     fputs("\",\"effects\":", stdout);
     print_effects_array(fn != NULL ? fn->effects : 0u);
-    if (fn != NULL) { printf(",\"extern\":%s", fn->is_extern ? "true" : "false"); }
+    if (fn != NULL) {
+        printf(",\"extern\":%s,\"c_export\":%s",
+               fn->is_extern ? "true" : "false", fn->is_export ? "true" : "false");
+    }
     if (meta.sd != NULL) {
         printf(",\"extern\":%s", meta.sd->kind == SK_EXTERN ? "true" : "false");
         print_struct_fields_json(meta.sd);

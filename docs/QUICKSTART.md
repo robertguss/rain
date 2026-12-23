@@ -221,6 +221,17 @@ rain ffi pin --check
 
 `extern fn ... with Ffi` supports exact-width and 64-bit scalars (`u8..u64`, `i8..i64`/`Int`, `f32`, `f64`/`Float64`), `Bool`, `-> Unit` (`void`), C17-layout `extern struct`s, nominal `ExternPtr(Tag)` handles, non-capturing `extern "C" fn(...)` callback trampolines, `Slice(r)`, `read Bytes`, and `inout ByteBuf`. Manifests also support macOS `"frameworks"` + SHA-256-pinned ARC `.m` shims and root-only `"profile": "native_init"` (flagged in `rain audit` and rejected in dependencies). Multiple FFI packages compose automatically with strict per-package symbol ownership, constructor audits, and bidirectional hardware FP-state guards across foreign calls and callbacks.
 
+### Exporting Rain as a C/C++/Rust Library (`export fn` + `rain build --lib`)
+
+Mark root-module entrypoints with `export fn` and build a standalone static archive (`.a`) or shared library (`.so` on Linux, `.dylib` on macOS) plus an auto-generated `<out>.h` C17/C++20 header:
+
+```bash
+rain build --lib --release src/lib.rain -o /tmp/libmy_codec.a
+rain build --lib --shared --release src/lib.rain -o /tmp/libmy_codec.so
+```
+
+`rain build --lib` bundles `librain_rt` with `-fPIC` and localizes all internal runtime/module symbols so only your `export fn` symbols are globally visible (multiple Rain `.a` archives link into the same C, C++, or Rust binary with zero symbol collisions). Every `export fn` automatically enforces Rain's `foreign_floor` trap barrier, foreign-`pthread` unwind cleanup, and `MXCSR`/`FPCR` floating-point save/restore guards.
+
 ---
 
 ## 6. Editor Support & Agent Tooling

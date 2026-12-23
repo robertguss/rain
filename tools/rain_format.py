@@ -4,7 +4,7 @@ from typing import List, Optional, Tuple
 
 
 KEYWORDS = {
-    "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
+    "module", "import", "pub", "export", "value", "linear", "arena", "struct", "enum", "const",
     "trait", "impl", "for", "in", "derive", "extern", "fn", "test", "let", "var", "if",
     "else", "while", "break", "continue", "match", "return", "try", "with", "close",
     "defer", "errdefer", "when", "cown", "retry", "yield", "isolate", "handle", "scope", "spawn",
@@ -22,7 +22,7 @@ UNARY_PREV = {
     "return", "yield", "try", "else", "and", "or", "not", "{",
 }
 TOP_STARTERS = {
-    "module", "import", "pub", "value", "linear", "arena", "struct", "enum", "const",
+    "module", "import", "pub", "export", "value", "linear", "arena", "struct", "enum", "const",
     "trait", "impl", "derive", "extern", "fn", "test",
 }
 

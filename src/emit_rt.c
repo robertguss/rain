@@ -80,7 +80,7 @@ static bool is_runtime_rain_type(const char *name) {
         "CleanupEntry", "CleanupFn", "IsolateFrame", "Unwind", "Worker",
         "SignalChannel", "MockEntry", "MockStore", "MockOpen", "Fiber",
         "FiberContext", "FiberRegs", "FiberStack", "FiberLocals", "FiberSlot",
-        "FiberQueue", "FdWait", "FdWatch", "SignalFrame", "FpState"
+        "FiberQueue", "FdWait", "FdWatch", "SignalFrame", "FpState", "ForeignEntryGuard"
     };
     static const char *const pfx[] = {
         "SpawnEnv_", "CownCell_", "List_", "Map_", "MapSlot_", "Set_", "SetSlot_",
@@ -128,7 +128,7 @@ static bool is_c_reserved_word(const char *s) {
         "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
         "unsigned", "void", "volatile", "while", "bool", "true", "false",
         "errno", "stdin", "stdout", "stderr", "main", "abort", "exit", "free",
-        "calloc", "realloc", "memcpy", "memset", "memcmp", "printf", "snprintf",
+        "malloc", "calloc", "realloc", "memcpy", "memset", "memcmp", "printf", "snprintf",
         "_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex", "_Generic",
         "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local"
     };
@@ -136,6 +136,28 @@ static bool is_c_reserved_word(const char *s) {
         if (strcmp(s, kw[i]) == 0) {
             return true;
         }
+    }
+    return false;
+}
+
+bool is_c_reserved_export_name(const char *s) {
+    assert(s != NULL);
+    if (s[0] == '\0' || s[0] == '_' || is_c_reserved_word(s) ||
+        strncmp(s, "rain_", 5u) == 0 || strncmp(s, "Rain_", 5u) == 0 ||
+        strncmp(s, "RainG_", 6u) == 0 || strncmp(s, "RainRes_", 8u) == 0 ||
+        strncmp(s, "RainTag", 7u) == 0 || strncmp(s, "rk_", 3u) == 0) {
+        return true;
+    }
+    static const char *const cxx[] = {
+        "alignas", "alignof", "class", "constexpr", "consteval", "constinit",
+        "co_await", "co_return", "co_yield", "decltype", "delete", "explicit",
+        "friend", "mutable", "namespace", "new", "noexcept", "nullptr",
+        "operator", "private", "protected", "public", "reinterpret_cast",
+        "static_assert", "static_cast", "template", "this", "thread_local",
+        "throw", "try", "typeid", "typename", "using", "virtual", "wchar_t"
+    };
+    for (size_t i = 0u; i < sizeof(cxx) / sizeof(cxx[0]); i++) {
+        if (strcmp(s, cxx[i]) == 0) { return true; }
     }
     return false;
 }

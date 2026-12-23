@@ -16,7 +16,7 @@ static const KwMap KEYWORD_TABLE[] = {
     {"struct", TK_STRUCT},   {"enum", TK_ENUM},     {"const", TK_CONST},
     {"trait", TK_TRAIT},     {"impl", TK_IMPL},     {"for", TK_FOR},
     {"in", TK_IN},           {"derive", TK_DERIVE}, {"extern", TK_EXTERN},
-    {"fn", TK_FN},           {"test", TK_TEST},     {"let", TK_LET},
+    {"export", TK_EXPORT},   {"fn", TK_FN},         {"test", TK_TEST},     {"let", TK_LET},
     {"var", TK_VAR},         {"if", TK_IF},         {"else", TK_ELSE},
     {"while", TK_WHILE},     {"break", TK_BREAK},   {"continue", TK_CONTINUE},
     {"match", TK_MATCH},

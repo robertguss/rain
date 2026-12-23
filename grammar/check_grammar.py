@@ -227,6 +227,22 @@ def main() -> int:
             "    return 0\n"
             "}\n",
         ),
+        (
+            "export_fn_decls",
+            "module T\n"
+            "extern struct CtxTag {}\n"
+            "extern struct Vec2i { x: i32, y: i32 }\n"
+            "export fn c_ping() -> Unit {}\n"
+            "export fn c_hash_slice[r](\n"
+            "    s: Slice(r),\n"
+            "    ctx: ExternPtr(CtxTag),\n"
+            "    io: inout Vec2i,\n"
+            ") -> i32 with Panic {\n"
+            "    _ = ctx\n"
+            "    io.x = io.x +% i32(1)\n"
+            "    return truncate(i32, slice_len(s))\n"
+            "}\n",
+        ),
     ]
     for aname, asrc in inline_accepts:
         ap = BUILD / f"{aname}.rain"
@@ -277,6 +293,18 @@ def main() -> int:
         (
             "bad_extern_decl",
             "module T\nextern const X: Int = 1\n",
+        ),
+        (
+            "pub_export_fn",
+            "module T\npub export fn f(x: i32) -> i32 { return x }\n",
+        ),
+        (
+            "export_extern_fn",
+            "module T\nexport extern fn f(x: i32) -> i32 with Ffi\n",
+        ),
+        (
+            "export_struct_decl",
+            "module T\nexport struct S { x: i32 }\n",
         ),
     ]
     for rname, rsrc in inline_rejects:
