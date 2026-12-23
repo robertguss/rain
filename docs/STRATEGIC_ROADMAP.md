@@ -1,6 +1,6 @@
 # Rain Strategic Roadmap — General-Purpose Systems Language
 
-This document defines the multi-phase strategic roadmap for evolving Rain from its `0.13.0-dev` (post-`v0.12.0`) baseline into a **daily-driver general-purpose systems programming language on macOS (Apple Silicon) and Linux (plus portable WebAssembly/WASI)**—the default choice over Rust for CLIs, parsers, compilers, storage engines, concurrent network services, web backends, embedded C-interop libraries, and deterministic sandboxed modules.
+This document defines the multi-phase strategic roadmap for evolving Rain (`0.13.0`, post-`v0.12.0`) into a **daily-driver general-purpose systems programming language on macOS (Apple Silicon) and Linux (plus portable WebAssembly/WASI)**—the default choice over Rust for CLIs, parsers, compilers, storage engines, concurrent network services, web backends, embedded C-interop libraries, and deterministic sandboxed modules.
 
 **Scope principle:** Every milestone below adds general-purpose language, compiler, runtime, interop, or standard-library primitives. Never add single-app hacks to `rainc` or `runtime/`.
 
@@ -42,13 +42,13 @@ Per [`AGENTS.md`](../AGENTS.md), locked [`docs/CHARTER.md`](CHARTER.md) and [`do
 
 ---
 
-## 3. Baseline Reality (`0.13.0-dev` / Post-`v0.12.0`)
+## 3. Baseline Reality (`0.13.0` / Post-`v0.12.0`)
 
 What Rain already has:
 - Flat call-site borrow modes (`read`/`inout`/`take`), inferred lexical regions (`[r]`), intra-iteration NLL view release, value-producing `if`/`else` and `match`/`match read` (`yield`) expressions with Wuffs interval joins, `.rodata` `const` and stack fixed-size arrays (`[T; N]` with zero-copy `[u8; N]` slicing and LIFO `Owned` drop), unified `i64 == Int` & `f64 == Float64`, first-class exact-width `Free` scalars (`u8..u64`, `i8..i32`, `f32` with `0x7fc00000` quiet-NaN canonicalization, bidirectional contextual literals, and `T(x)`/`cast_checked`/`truncate` conversions), effect/sync-safe non-capturing `Free` `fn(...) -> Ret [with E1 + E2]` pointers (with cross-module `.raini` `FnEscape_<hex>` `R105` non-escaping stack closure enforcement), 128-bit saturating `__int128` Wuffs/LUF proof certificates, move-only auto-dropped nestable `Owned` containers (`Bytes`/`ByteBuf`/`List` up to `INT32_MAX` `2,147,483,647`, `Map`/`Set` up to `2^30` slots / `939,524,096` items) with $O(1)$ `map_put(..., take v)`, single-probe `map_with`/`map_modify`, in-place `read`/`inout` `List`/`Arena`/`[T; N]` indexing, and dynamically grown `Rain_Unwind`, rooted struct-field `Arena(T)` + `FrozenArena(T)` + generational `Pool(T)`, `Cown`/`when` canonical lock ordering with callback-polymorphic `R606`, structured `scope`/`spawn` over 256 KiB guard-paged M:N fibers, lexical effect handlers, `isolate` fault containment, `errdefer`, `match read`, monomorphized cross-package generics, static traits + `derive(Eq, Hash, Ord, Clone, Json)` (with shortest-roundtrip `f64`/`f32` JSON floats, lossless `u64`, and sorted-key `Map(Bytes, V)` encoding), `wire(le/be)` packed structs, Lean 4 / TLA+ models, generalized audited multi-package C/OS FFI (`extern struct`, `ExternPtr(Tag)`, `extern "C" fn(...)` callbacks, macOS `"frameworks"` & `.m` shims, root-only `"native_init"`), embeddable C library export (`export fn` + `rain build --lib [--shared]` emitting collision-free `-fPIC` `.a`/`.so`/`.dylib` + `<out>.h`), freestanding pure-C17 `librain_rt_core.a` (`-ffreestanding -nostdinc`, zero external undefined symbols, `Rain_CoreHooks`, 16B-aligned bump arena) + zero-sysroot WebAssembly targets (`--target wasm32-wasip1` and `0`-import `--target wasm32-unknown-unknown`), `rain.lock`, `rain lsp`, `rain audit`, and `16` pure-Rain `std/` modules (including `std.Time`, `std.Rand`, linear-time `std.Regex`, concurrent/streaming `std.Http`, and zero-heap `Crypto.sha1`/`sha256_compress` + `Crypto.hex_decode`).
 
 What remains after completing all core language/compiler/runtime/stdlib phases (Phases 1A–1D, 2A–2C, 3A–3B):
-- External SHA-256-pinned ecosystem packages consumed via `rain.toml` + `rain.lock` (`rain-sqlite`, `rain-crypto`, `rain-zip`, `rain-csv` in Phase 2D; `rain-web` and native media/graphics kits in Phase 4) plus cutting a `v0.13.0` release tag & binaries (`aarch64-macos` + `x86_64-linux` + Homebrew tap) so external repos can pin the new `0.13` toolchain.
+- External SHA-256-pinned ecosystem packages consumed via `rain.toml` + `rain.lock` (`rain-sqlite`, `rain-crypto`, `rain-zip`, `rain-csv` in Phase 2D; `rain-web` and native media/graphics kits in Phase 4).
 
 ---
 

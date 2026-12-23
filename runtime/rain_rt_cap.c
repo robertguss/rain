@@ -45,18 +45,15 @@ void *rain_fiber_copy_arg(const void *arg, size_t size) {
 enum { RAIN_CLEANUP_HARD_MAX = 1048576u };
 static pthread_once_t g_rain_unwind_tsd_once = PTHREAD_ONCE_INIT;
 static pthread_key_t g_rain_unwind_tsd_key;
+static atomic_bool g_rain_unwind_tsd_ready = false;
 
 static void rain_unwind_tsd_dtor(void *ptr) {
-    Rain_Unwind *u = (Rain_Unwind *)ptr;
-    if (u != NULL) {
-        free(u->heap_cleanups);
-        u->heap_cleanups = NULL;
-        u->cleanup_cap = 0u;
-    }
+    free(ptr);
 }
 
 static void rain_unwind_tsd_init(void) {
     if (pthread_key_create(&g_rain_unwind_tsd_key, rain_unwind_tsd_dtor) != 0) abort();
+    atomic_store_explicit(&g_rain_unwind_tsd_ready, true, memory_order_release);
 }
 
 static void rain_unwind_drop(void *ptr) {
@@ -70,6 +67,9 @@ static void rain_unwind_drop(void *ptr) {
 }
 
 __attribute__((destructor)) static void rain_thread_unwind_dtor(void) {
+    if (atomic_load_explicit(&g_rain_unwind_tsd_ready, memory_order_acquire)) {
+        (void)pthread_setspecific(g_rain_unwind_tsd_key, NULL);
+    }
     free(g_rain_thread_unwind.heap_cleanups);
     g_rain_thread_unwind.heap_cleanups = NULL;
     g_rain_thread_unwind.cleanup_cap = 0u;
@@ -86,13 +86,13 @@ bool rain_unwind_grow(Rain_Unwind *u) {
     if (buf == NULL) return false;
     if (u->heap_cleanups == NULL) {
         memcpy(buf, u->inl_cleanups, (size_t)u->cleanup_top * sizeof(Rain_CleanupEntry));
-        if (u == &g_rain_thread_unwind) {
-            (void)pthread_once(&g_rain_unwind_tsd_once, rain_unwind_tsd_init);
-            (void)pthread_setspecific(g_rain_unwind_tsd_key, u);
-        }
     }
     u->heap_cleanups = buf;
     u->cleanup_cap = next;
+    if (u == &g_rain_thread_unwind) {
+        (void)pthread_once(&g_rain_unwind_tsd_once, rain_unwind_tsd_init);
+        (void)pthread_setspecific(g_rain_unwind_tsd_key, buf);
+    }
     return true;
 }
 

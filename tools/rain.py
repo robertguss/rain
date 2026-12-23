@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Set, Tuple
 
 sys.dont_write_bytecode = True
 
-RAIN_VERSION = "0.13.0-dev"
+RAIN_VERSION = "0.13.0"
 
 SRC_NAMES = [
     "rainc.h",
@@ -364,6 +364,8 @@ def find_wasm_toolchain() -> Tuple[str, str, str]:
             "wasm-ld-20",
             "wasm-ld-19",
             "wasm-ld-18",
+            "/opt/homebrew/opt/lld/bin/wasm-ld",
+            "/usr/local/opt/lld/bin/wasm-ld",
             "/opt/homebrew/opt/llvm/bin/wasm-ld",
             "/usr/local/opt/llvm/bin/wasm-ld",
         ]
@@ -2512,8 +2514,6 @@ def link_static_rain_lib(
 ) -> None:
     if sys.platform == "darwin":
         lines = [f"_{s}\n" for s in export_syms]
-        if sanitize:
-            lines += ["___asan*\n", "___ubsan*\n", "___tsan*\n"]
         exp_file.write_text("".join(lines), encoding="utf-8")
         lres = subprocess.run(
             ["/usr/bin/ld", "-r", "-exported_symbols_list", str(exp_file)]
@@ -2596,8 +2596,6 @@ def link_shared_rain_lib(
         extra += ["-Wl,-dead_strip"] if sys.platform == "darwin" else ["-Wl,--gc-sections"]
     if sys.platform == "darwin":
         lines = [f"_{s}\n" for s in export_syms]
-        if sanitize:
-            lines += ["___asan*\n", "___ubsan*\n", "___tsan*\n"]
         exp_file.write_text("".join(lines), encoding="utf-8")
         cmd = (
             [

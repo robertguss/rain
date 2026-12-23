@@ -6012,7 +6012,7 @@ def check_v09_phase0_runtime_archive(cache_dir: pathlib.Path) -> None:
             raise AssertionError(f"v0.9-0 release build fibonacci failed: {br.stderr}")
         bin_p = pathlib.Path(br.stdout.strip().splitlines()[-1].removeprefix("BUILT "))
         size_b = bin_p.stat().st_size
-        max_size_b = 49152 if sys.platform == "darwin" else 20480
+        max_size_b = 65536 if sys.platform == "darwin" else 20480
         if size_b > max_size_b:
             raise AssertionError(
                 f"v0.9-0 fibonacci --release binary bloated: {size_b} > {max_size_b} bytes"

@@ -6,7 +6,7 @@ Rain compiles to C17 via a zero-dependency C17 compiler (`rainc`) and C17 runtim
 
 **[Documentation Site](https://robertguss.github.io/rain/)** · **[Quickstart & Known Limits](docs/QUICKSTART.md)** · **[Language Reference](docs/REFERENCE.md)** · **[Charter](docs/CHARTER.md)** · **[Strategic Roadmap](docs/STRATEGIC_ROADMAP.md)** · **[TigerStyle](docs/STYLE.md)**
 
-> **Status: Experimental Pre-1.0 Alpha (`0.12.0`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Ready for early external developer evaluation on macOS (Apple Silicon & Intel) and Linux; syntax and `std/` APIs are not yet frozen for production (`1.0.0`). See **[Known Limits](docs/QUICKSTART.md#7-known-limits)** before evaluating.
+> **Status: Experimental Pre-1.0 Alpha (`0.13.0`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Ready for early external developer evaluation on macOS (Apple Silicon & Intel) and Linux (plus `wasm32-wasip1` / `wasm32-unknown-unknown` cross-compilation); syntax and `std/` APIs are not yet frozen for production (`1.0.0`). See **[Known Limits](docs/QUICKSTART.md#7-known-limits)** before evaluating.
 
 ---
 
@@ -135,12 +135,12 @@ RAIN_CC=clang UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/run_all.py
 
 | Command | What it does |
 | --- | --- |
-| `rain version` | Print toolchain version and host target (`rain 0.12.0 (<os>-<arch>)`) |
+| `rain version` | Print toolchain version and host target (`rain 0.13.0 (<os>-<arch>)`) |
 | `rain new <NAME>` / `rain init [DIR]` | Scaffold a zero-comment Rain project (`rain.toml`, `src/main.rain`, `.gitignore`) |
 | `rain check [--json] [--emit-certs OUT] [FILE]` | Type-, borrow-, bounds-, concurrency-, and effect-check (optionally emitting complete multi-module Wuffs/LUF JSON certificates) |
-| `rain run [--release] [--sanitize] [FILE] [-- ARGS...]` | Compile and run a Rain program natively (forwarding args after `--`) |
-| `rain build [--release] [FILE] [-o OUT]` | Build a standalone native binary |
-| `rain test [--json] [--sanitize] [FILE...]` | Execute inline `test "..." { ... }` blocks across a file or all project modules |
+| `rain run [--release] [--sanitize] [--target TRIPLE] [FILE] [-- ARGS...]` | Compile and run a Rain program natively or via `wasmtime` (`--target wasm32-wasip1`) |
+| `rain build [--release] [--lib [--shared]] [--target TRIPLE] [FILE] [-o OUT]` | Build a standalone native/WASI binary, static/shared C library (`.a`/`.so`/`.dylib` + `.h`), or `.wasm` module |
+| `rain test [--json] [--sanitize] [--filter SUB] [--target TRIPLE] [FILE...]` | Execute inline `test "..." { ... }` blocks natively or inside `wasmtime` |
 | `rain sim [--jobs N] [--seeds N] [--shrink] [FILE]` | Run deterministic fault-injection simulation and trace shrinking |
 | `rain format [--check\|--write] [--forbid-comments] [FILE...]` | Format Rain source into canonical style |
 | `rain doc [--json] [--out DIR] FILE_OR_DIR_OR_MODULE` | Generate Markdown or JSON API docs for a path, `std.<Mod>`, or dependency module |

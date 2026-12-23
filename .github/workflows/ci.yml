@@ -31,12 +31,15 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang bison python3 openjdk-21-jre-headless curl libssl-dev pkg-config
+          sudo apt-get install -y clang lld bison python3 openjdk-21-jre-headless curl libssl-dev pkg-config xz-utils
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v29.0.1/wasmtime-v29.0.1-x86_64-linux.tar.xz | tar -xJ --strip-components=1 -C "$HOME/.local/bin" wasmtime-v29.0.1-x86_64-linux/wasmtime
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install toolchain dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install bison openssl@3 pkg-config
+          brew install bison openssl@3 pkg-config llvm lld wasmtime
           openssl_pkgconfig="$(brew --prefix openssl@3)/lib/pkgconfig"
           echo "PKG_CONFIG_PATH=$openssl_pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
 
