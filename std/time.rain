@@ -1,0 +1,475 @@
+module Time
+
+derive(Eq)
+pub enum TimeError {
+    InvalidFormat,
+    InvalidDate,
+    InvalidTime,
+    InvalidOffset,
+    Overflow,
+    Oom
+}
+
+pub const MS_PER_SEC: Int = 1000
+pub const MS_PER_MIN: Int = 60000
+pub const MS_PER_HOUR: Int = 3600000
+pub const MS_PER_DAY: Int = 86400000
+pub const MIN_CIVIL_UNIX_MS: Int = -62167219200000
+pub const MAX_CIVIL_UNIX_MS: Int = 253402300799999
+
+derive(Eq, Ord, Clone)
+pub value struct CivilDateTime {
+    year: Int,
+    month: Int,
+    day: Int,
+    hour: Int,
+    minute: Int,
+    second: Int,
+    millisecond: Int
+}
+
+derive(Eq, Clone)
+pub value struct OffsetDateTime {
+    civil: CivilDateTime,
+    offset_min: Int,
+    unix_ms: Int
+}
+
+fn time_oom(code: Int) -> TimeError {
+    _ = code
+    return TimeError.Oom
+}
+
+fn time_overflow(code: Int) -> TimeError {
+    _ = code
+    return TimeError.Overflow
+}
+
+fn floor_div(a: Int, b: Int) -> Int {
+    return unwrap_or(div_floor(a, b), 0)
+}
+
+fn floor_mod(a: Int, b: Int) -> Int {
+    let q = floor_div(a, b)
+    return a -% (q *% b)
+}
+
+pub fn is_leap_year(year: Int) -> Bool {
+    let mod4 = floor_mod(year, 4)
+    let mod100 = floor_mod(year, 100)
+    let mod400 = floor_mod(year, 400)
+    return mod4 == 0 and (mod100 != 0 or mod400 == 0)
+}
+
+pub fn days_in_month(year: Int, month: Int) -> Result(Int, TimeError) {
+    if year < 0 or year > 9999 or month < 1 or month > 12 {
+        return err(TimeError.InvalidDate)
+    }
+    if month == 2 {
+        if is_leap_year(year) {
+            return ok(29)
+        }
+        return ok(28)
+    }
+    if month == 4 or month == 6 or month == 9 or month == 11 {
+        return ok(30)
+    }
+    return ok(31)
+}
+
+pub fn validate_civil(dt: CivilDateTime) -> Result(CivilDateTime, TimeError) {
+    let dim = try days_in_month(dt.year, dt.month)
+    if dt.day < 1 or dt.day > dim {
+        return err(TimeError.InvalidDate)
+    }
+    if dt.hour < 0 or dt.hour > 23 or dt.minute < 0 or dt.minute > 59 or dt.second < 0 or dt.second > 59 or dt.millisecond < 0 or dt.millisecond > 999 {
+        return err(TimeError.InvalidTime)
+    }
+    return ok(dt)
+}
+
+fn days_from_civil_raw(year: Int, month: Int, day: Int) -> Int {
+    let y = if month <= 2 {
+        yield year -% 1
+    } else {
+        yield year
+    }
+    let era = floor_div(y, 400)
+    let yoe = y -% (era *% 400)
+    let mp = if month > 2 {
+        yield month -% 3
+    } else {
+        yield month +% 9
+    }
+    let doy = floor_div((153 *% mp) +% 2, 5) +% day -% 1
+    let doe = (yoe *% 365) +% floor_div(yoe, 4) -% floor_div(yoe, 100) +% doy
+    return (era *% 146097) +% doe -% 719468
+}
+
+fn civil_from_days_raw(days: Int, ms_of_day: Int) -> CivilDateTime {
+    let z = days +% 719468
+    let era = floor_div(z, 146097)
+    let doe = z -% (era *% 146097)
+    let yoe_num = doe -% floor_div(doe, 1460) +% floor_div(doe, 36524) -% floor_div(doe, 146096)
+    let yoe = floor_div(yoe_num, 365)
+    let y = yoe +% (era *% 400)
+    let doy = doe -% ((365 *% yoe) +% floor_div(yoe, 4) -% floor_div(yoe, 100))
+    let mp = floor_div((5 *% doy) +% 2, 153)
+    let day = doy -% floor_div((153 *% mp) +% 2, 5) +% 1
+    let month = if mp < 10 {
+        yield mp +% 3
+    } else {
+        yield mp -% 9
+    }
+    let year = if month <= 2 {
+        yield y +% 1
+    } else {
+        yield y
+    }
+    let hour = floor_div(ms_of_day, MS_PER_HOUR)
+    let rem_h = ms_of_day -% (hour *% MS_PER_HOUR)
+    let minute = floor_div(rem_h, MS_PER_MIN)
+    let rem_m = rem_h -% (minute *% MS_PER_MIN)
+    let second = floor_div(rem_m, MS_PER_SEC)
+    let millisecond = rem_m -% (second *% MS_PER_SEC)
+    return CivilDateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: second, millisecond: millisecond }
+}
+
+pub fn from_unix_ms(unix_ms: Int) -> Result(CivilDateTime, TimeError) {
+    if unix_ms < MIN_CIVIL_UNIX_MS or unix_ms > MAX_CIVIL_UNIX_MS {
+        return err(TimeError.Overflow)
+    }
+    let days = floor_div(unix_ms, MS_PER_DAY)
+    let ms_of_day = unix_ms -% (days *% MS_PER_DAY)
+    return ok(civil_from_days_raw(days, ms_of_day))
+}
+
+pub fn from_unix_ms_offset(unix_ms: Int, offset_min: Int) -> Result(OffsetDateTime, TimeError) {
+    if offset_min < -1439 or offset_min > 1439 {
+        return err(TimeError.InvalidOffset)
+    }
+    let local_ms = try map_err(add_checked(unix_ms, offset_min *% MS_PER_MIN), time_overflow)
+    let civil = try from_unix_ms(local_ms)
+    return ok(OffsetDateTime { civil: civil, offset_min: offset_min, unix_ms: unix_ms })
+}
+
+pub fn to_unix_ms(dt: CivilDateTime) -> Result(Int, TimeError) {
+    let clean = try validate_civil(dt)
+    let days = days_from_civil_raw(clean.year, clean.month, clean.day)
+    let day_ms = (clean.hour *% MS_PER_HOUR) +% (clean.minute *% MS_PER_MIN) +% (clean.second *% MS_PER_SEC) +% clean.millisecond
+    return ok((days *% MS_PER_DAY) +% day_ms)
+}
+
+pub fn to_unix_ms_offset(dt: CivilDateTime, offset_min: Int) -> Result(Int, TimeError) {
+    if offset_min < -1439 or offset_min > 1439 {
+        return err(TimeError.InvalidOffset)
+    }
+    let local_ms = try to_unix_ms(dt)
+    let utc_ms = try map_err(sub_checked(local_ms, offset_min *% MS_PER_MIN), time_overflow)
+    if utc_ms < MIN_CIVIL_UNIX_MS or utc_ms > MAX_CIVIL_UNIX_MS {
+        return err(TimeError.Overflow)
+    }
+    return ok(utc_ms)
+}
+
+pub fn weekday(unix_ms: Int) -> Int {
+    let days = floor_div(unix_ms, MS_PER_DAY)
+    return floor_mod(days +% 3, 7) +% 1
+}
+
+pub fn day_of_year(dt: CivilDateTime) -> Result(Int, TimeError) {
+    let clean = try validate_civil(dt)
+    let jan1 = days_from_civil_raw(clean.year, 1, 1)
+    let cur = days_from_civil_raw(clean.year, clean.month, clean.day)
+    return ok((cur -% jan1) +% 1)
+}
+
+fn sbyte[r](s: Slice(r), idx: Int) -> Int {
+    if idx >= 0 and idx < slice_len(s) {
+        return s[idx]
+    }
+    return -1
+}
+
+fn parse_digits[r](s: Slice(r), off: Int, count: Int) -> Result(Int, TimeError) {
+    let n = slice_len(s)
+    if off < 0 or count <= 0 or off +% count > n {
+        return err(TimeError.InvalidFormat)
+    }
+    var acc = 0
+    var i = 0
+    while i < count {
+        let ch = sbyte(s, off +% i)
+        if ch < 48 or ch > 57 {
+            return err(TimeError.InvalidFormat)
+        }
+        acc = (acc *% 10) +% (ch -% 48)
+        i = i +% 1
+    }
+    return ok(acc)
+}
+
+pub fn parse_date[r](s: Slice(r)) -> Result(CivilDateTime, TimeError) {
+    if slice_len(s) != 10 {
+        return err(TimeError.InvalidFormat)
+    }
+    if sbyte(s, 4) != 45 or sbyte(s, 7) != 45 {
+        return err(TimeError.InvalidFormat)
+    }
+    let yr = try parse_digits(s, 0, 4)
+    let mo = try parse_digits(s, 5, 2)
+    let dy = try parse_digits(s, 8, 2)
+    let dt = CivilDateTime { year: yr, month: mo, day: dy, hour: 0, minute: 0, second: 0, millisecond: 0 }
+    return validate_civil(dt)
+}
+
+pub fn parse_rfc3339[r](s: Slice(r)) -> Result(OffsetDateTime, TimeError) {
+    let n = slice_len(s)
+    if n < 20 {
+        return err(TimeError.InvalidFormat)
+    }
+    if sbyte(s, 4) != 45 or sbyte(s, 7) != 45 {
+        return err(TimeError.InvalidFormat)
+    }
+    let sep = sbyte(s, 10)
+    if sep != 84 and sep != 116 and sep != 32 {
+        return err(TimeError.InvalidFormat)
+    }
+    if sbyte(s, 13) != 58 or sbyte(s, 16) != 58 {
+        return err(TimeError.InvalidFormat)
+    }
+    let yr = try parse_digits(s, 0, 4)
+    let mo = try parse_digits(s, 5, 2)
+    let dy = try parse_digits(s, 8, 2)
+    let hr = try parse_digits(s, 11, 2)
+    let mi = try parse_digits(s, 14, 2)
+    let sc = try parse_digits(s, 17, 2)
+    var pos = 19
+    var ms = 0
+    if sbyte(s, pos) == 46 {
+        pos = pos +% 1
+        var fdigits = 0
+        var scale = 100
+        while pos < n {
+            let ch = sbyte(s, pos)
+            if ch < 48 or ch > 57 {
+                break
+            }
+            fdigits = fdigits +% 1
+            if fdigits > 9 {
+                return err(TimeError.InvalidFormat)
+            }
+            if scale > 0 {
+                ms = ms +% ((ch -% 48) *% scale)
+                scale = floor_div(scale, 10)
+            }
+            pos = pos +% 1
+        }
+        if fdigits == 0 {
+            return err(TimeError.InvalidFormat)
+        }
+    }
+    if pos >= n {
+        return err(TimeError.InvalidFormat)
+    }
+    var off_min = 0
+    let tz = sbyte(s, pos)
+    if tz == 90 or tz == 122 {
+        if pos +% 1 != n {
+            return err(TimeError.InvalidFormat)
+        }
+    } else if tz == 43 or tz == 45 {
+        if pos +% 6 != n or sbyte(s, pos +% 3) != 58 {
+            return err(TimeError.InvalidFormat)
+        }
+        let oh = try parse_digits(s, pos +% 1, 2)
+        let om = try parse_digits(s, pos +% 4, 2)
+        if oh > 23 or om > 59 {
+            return err(TimeError.InvalidOffset)
+        }
+        let mag = (oh *% 60) +% om
+        off_min = if tz == 45 {
+            yield 0 -% mag
+        } else {
+            yield mag
+        }
+    } else {
+        return err(TimeError.InvalidFormat)
+    }
+    let civil = try validate_civil(CivilDateTime { year: yr, month: mo, day: dy, hour: hr, minute: mi, second: sc, millisecond: ms })
+    let unix_ms = try to_unix_ms_offset(civil, off_min)
+    return ok(OffsetDateTime { civil: civil, offset_min: off_min, unix_ms: unix_ms })
+}
+
+fn push_2d(out: inout ByteBuf, v: Int) -> Result(Unit, TimeError) {
+    let d1 = floor_div(v, 10)
+    let d0 = v -% (d1 *% 10)
+    try map_err(buf_push_byte(inout out, 48 +% d1), time_oom)
+    try map_err(buf_push_byte(inout out, 48 +% d0), time_oom)
+    return ok(())
+}
+
+fn push_3d(out: inout ByteBuf, v: Int) -> Result(Unit, TimeError) {
+    let d2 = floor_div(v, 100)
+    let r2 = v -% (d2 *% 100)
+    try map_err(buf_push_byte(inout out, 48 +% d2), time_oom)
+    return push_2d(inout out, r2)
+}
+
+fn push_4d(out: inout ByteBuf, v: Int) -> Result(Unit, TimeError) {
+    let hi = floor_div(v, 100)
+    let lo = v -% (hi *% 100)
+    try push_2d(inout out, hi)
+    return push_2d(inout out, lo)
+}
+
+pub fn append_date(dt: CivilDateTime, out: inout ByteBuf) -> Result(Unit, TimeError) {
+    let clean = try validate_civil(dt)
+    try push_4d(inout out, clean.year)
+    try map_err(buf_push_byte(inout out, 45), time_oom)
+    try push_2d(inout out, clean.month)
+    try map_err(buf_push_byte(inout out, 45), time_oom)
+    return push_2d(inout out, clean.day)
+}
+
+pub fn append_rfc3339_offset(odt: OffsetDateTime, include_ms: Bool, out: inout ByteBuf) -> Result(Unit, TimeError) {
+    if odt.offset_min < -1439 or odt.offset_min > 1439 {
+        return err(TimeError.InvalidOffset)
+    }
+    let clean = try validate_civil(odt.civil)
+    try append_date(clean, inout out)
+    try map_err(buf_push_byte(inout out, 84), time_oom)
+    try push_2d(inout out, clean.hour)
+    try map_err(buf_push_byte(inout out, 58), time_oom)
+    try push_2d(inout out, clean.minute)
+    try map_err(buf_push_byte(inout out, 58), time_oom)
+    try push_2d(inout out, clean.second)
+    if include_ms {
+        try map_err(buf_push_byte(inout out, 46), time_oom)
+        try push_3d(inout out, clean.millisecond)
+    }
+    if odt.offset_min == 0 {
+        try map_err(buf_push_byte(inout out, 90), time_oom)
+        return ok(())
+    }
+    let sign_b = if odt.offset_min < 0 {
+        yield 45
+    } else {
+        yield 43
+    }
+    let mag = if odt.offset_min < 0 {
+        yield 0 -% odt.offset_min
+    } else {
+        yield odt.offset_min
+    }
+    let oh = floor_div(mag, 60)
+    let om = mag -% (oh *% 60)
+    try map_err(buf_push_byte(inout out, sign_b), time_oom)
+    try push_2d(inout out, oh)
+    try map_err(buf_push_byte(inout out, 58), time_oom)
+    return push_2d(inout out, om)
+}
+
+pub fn append_rfc3339(unix_ms: Int, include_ms: Bool, out: inout ByteBuf) -> Result(Unit, TimeError) {
+    let odt = try from_unix_ms_offset(unix_ms, 0)
+    return append_rfc3339_offset(odt, include_ms, inout out)
+}
+
+pub fn format_date(dt: CivilDateTime) -> Result(Bytes, TimeError) {
+    var b = try map_err(buf_new(16), time_oom)
+    try append_date(dt, inout b)
+    let sl = try map_err(buf_slice(read b, 0, buf_len(read b)), time_oom)
+    return map_err(bytes_from_slice(sl), time_oom)
+}
+
+pub fn format_rfc3339(unix_ms: Int) -> Result(Bytes, TimeError) {
+    var b = try map_err(buf_new(32), time_oom)
+    try append_rfc3339(unix_ms, false, inout b)
+    let sl = try map_err(buf_slice(read b, 0, buf_len(read b)), time_oom)
+    return map_err(bytes_from_slice(sl), time_oom)
+}
+
+pub fn format_rfc3339_ms(unix_ms: Int) -> Result(Bytes, TimeError) {
+    var b = try map_err(buf_new(32), time_oom)
+    try append_rfc3339(unix_ms, true, inout b)
+    let sl = try map_err(buf_slice(read b, 0, buf_len(read b)), time_oom)
+    return map_err(bytes_from_slice(sl), time_oom)
+}
+
+pub fn now_utc_ms() -> Int with Clock {
+    return clock_wall_ms()
+}
+
+pub fn now_mono_ms() -> Int with Clock {
+    return clock_now_ms()
+}
+
+pub fn elapsed_ms(start_mono_ms: Int) -> Int with Clock {
+    let cur = clock_now_ms()
+    if cur <= start_mono_ms {
+        return 0
+    }
+    return cur -% start_mono_ms
+}
+
+pub fn add_ms(ts_ms: Int, delta_ms: Int) -> Result(Int, TimeError) {
+    return map_err(add_checked(ts_ms, delta_ms), time_overflow)
+}
+
+pub fn diff_ms(end_ms: Int, start_ms: Int) -> Result(Int, TimeError) {
+    return map_err(sub_checked(end_ms, start_ms), time_overflow)
+}
+
+fn time_err_code(e: TimeError) -> Int {
+    match e {
+        TimeError.InvalidFormat => {
+            return 1
+        }
+        TimeError.InvalidDate => {
+            return 2
+        }
+        TimeError.InvalidTime => {
+            return 3
+        }
+        TimeError.InvalidOffset => {
+            return 4
+        }
+        TimeError.Overflow => {
+            return 5
+        }
+        TimeError.Oom => {
+            return 6
+        }
+    }
+}
+
+test "std time gregorian calendar, negative epoch, and rfc3339 roundtrip" {
+    expect_eq(weekday(0), 4)
+    expect(not is_leap_year(1900))
+    expect(is_leap_year(2000))
+    expect(is_leap_year(2024))
+    let ep0 = try map_err(format_rfc3339_ms(0), time_err_code)
+    expect(bytes_eq(read ep0, "1970-01-01T00:00:00.000Z"))
+    let neg1 = try map_err(format_rfc3339_ms(-1), time_err_code)
+    expect(bytes_eq(read neg1, "1969-12-31T23:59:59.999Z"))
+    let min_s = try map_err(format_rfc3339_ms(MIN_CIVIL_UNIX_MS), time_err_code)
+    expect(bytes_eq(read min_s, "0000-01-01T00:00:00.000Z"))
+    let max_s = try map_err(format_rfc3339_ms(MAX_CIVIL_UNIX_MS), time_err_code)
+    expect(bytes_eq(read max_s, "9999-12-31T23:59:59.999Z"))
+    let p = try map_err(parse_rfc3339(str_slice("2024-02-29T18:30:45.25+05:30")), time_err_code)
+    expect_eq(p.offset_min, 330)
+    expect_eq(p.civil.millisecond, 250)
+    let utc_fmt = try map_err(format_rfc3339_ms(p.unix_ms), time_err_code)
+    expect(bytes_eq(read utc_fmt, "2024-02-29T13:00:45.250Z"))
+    expect_eq(try map_err(day_of_year(p.civil), time_err_code), 60)
+    expect(Eq.eq(read unwrap_err_or(parse_rfc3339(str_slice("2023-02-29T00:00:00Z")), TimeError.Oom), read TimeError.InvalidDate))
+    expect(Eq.eq(read unwrap_err_or(parse_rfc3339(str_slice("2024-02-29T23:59:60Z")), TimeError.Oom), read TimeError.InvalidTime))
+    expect(Eq.eq(read unwrap_err_or(parse_rfc3339(str_slice("2024-02-29T12:00:00+24:00")), TimeError.Oom), read TimeError.InvalidOffset))
+    handle Clock with MockClock {
+        let t0 = now_mono_ms()
+        let w0 = now_utc_ms()
+        clock_tick(250)
+        expect_eq(elapsed_ms(t0), 250)
+        expect_eq(try map_err(diff_ms(now_utc_ms(), w0), time_err_code), 250)
+    }
+}

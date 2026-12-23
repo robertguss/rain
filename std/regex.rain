@@ -1,0 +1,1432 @@
+module Regex
+
+import std.Utf8
+
+pub const MAX_REGEX_INSTS: Int = 4096
+pub const MAX_REGEX_DEPTH: Int = 64
+pub const MAX_REGEX_CAPTURES: Int = 32
+
+derive(Eq)
+pub enum RegexError {
+    InvalidSyntax,
+    InvalidEscape,
+    InvalidClass,
+    InvalidRepeat,
+    UnsupportedFeature,
+    PatternTooLarge,
+    Oom
+}
+
+derive(Eq, Clone)
+pub value struct Span {
+    start: Int,
+    end: Int
+}
+
+derive(Eq, Clone)
+pub value struct Match {
+    matched: Bool,
+    start: Int,
+    end: Int
+}
+
+pub struct Captures {
+    matched: Bool,
+    group_count: Int,
+    slots: List(Int)
+}
+
+pub struct Regex {
+    group_count: Int,
+    inst_op: List(u8),
+    inst_a: List(i32),
+    inst_b: List(i32),
+    class_ranges: List(i32)
+}
+
+const NODE_EMPTY: u8 = 0
+const NODE_CHAR: u8 = 1
+const NODE_CHAR_CI: u8 = 2
+const NODE_ANY_NOT_NL: u8 = 3
+const NODE_CLASS: u8 = 4
+const NODE_NEG_CLASS: u8 = 5
+const NODE_BOL: u8 = 6
+const NODE_EOL: u8 = 7
+const NODE_WORD_B: u8 = 8
+const NODE_NOT_WORD_B: u8 = 9
+const NODE_CONCAT: u8 = 10
+const NODE_ALT: u8 = 11
+const NODE_GROUP: u8 = 12
+const NODE_REPEAT: u8 = 13
+const INST_CHAR: u8 = 1
+const INST_CHAR_CI: u8 = 2
+const INST_ANY_NOT_NL: u8 = 3
+const INST_ANY_ALL: u8 = 4
+const INST_CLASS: u8 = 5
+const INST_NEG_CLASS: u8 = 6
+const INST_BOL: u8 = 7
+const INST_EOL: u8 = 8
+const INST_WORD_B: u8 = 9
+const INST_NOT_WORD_B: u8 = 10
+const INST_SAVE: u8 = 11
+const INST_JMP: u8 = 12
+const INST_SPLIT: u8 = 13
+const INST_MATCH: u8 = 14
+
+struct ParseCtx {
+    pos: Int,
+    case_i: Bool,
+    next_group: Int,
+    nk: List(u8),
+    na: List(i32),
+    nb: List(i32),
+    nc: List(i32),
+    nd: List(i32),
+    ranges: List(i32)
+}
+
+struct EmitCtx {
+    op: List(u8),
+    a: List(i32),
+    b: List(i32)
+}
+
+fn rx_oom(code: Int) -> RegexError {
+    _ = code
+    return RegexError.Oom
+}
+
+fn ascii_lower(cp: Int) -> Int {
+    if cp >= 65 and cp <= 90 {
+        return cp +% 32
+    }
+    return cp
+}
+
+fn ascii_upper(cp: Int) -> Int {
+    if cp >= 97 and cp <= 122 {
+        return cp -% 32
+    }
+    return cp
+}
+
+fn is_ascii_alpha(cp: Int) -> Bool {
+    return (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122)
+}
+
+fn is_word_byte(b: Int) -> Bool {
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+}
+
+fn sbyte[r](s: Slice(r), idx: Int) -> Int {
+    if idx >= 0 and idx < slice_len(s) {
+        return s[idx]
+    }
+    return -1
+}
+
+fn step_rune_or_byte[r](s: Slice(r), off: Int) -> Utf8Step {
+    match Utf8.next_rune(s, off) {
+        ok(st) => {
+            return st
+        }
+        err(_) => {
+            return Utf8Step { rune: sbyte(s, off), next_offset: off +% 1 }
+        }
+    }
+}
+
+fn hex_val(b: Int) -> Int {
+    if b >= 48 and b <= 57 {
+        return b -% 48
+    }
+    if b >= 65 and b <= 70 {
+        return b -% 55
+    }
+    if b >= 97 and b <= 102 {
+        return b -% 87
+    }
+    return -1
+}
+
+fn push_node(ctx: inout ParseCtx, k: u8, a: Int, b: Int, c: Int, d: Int) -> Result(Int, RegexError) {
+    let idx = list_len(read ctx.nk)
+    if idx >= MAX_REGEX_INSTS {
+        return err(RegexError.PatternTooLarge)
+    }
+    _ = try map_err(list_push(inout ctx.nk, k), rx_oom)
+    _ = try map_err(list_push(inout ctx.na, truncate(i32, a)), rx_oom)
+    _ = try map_err(list_push(inout ctx.nb, truncate(i32, b)), rx_oom)
+    _ = try map_err(list_push(inout ctx.nc, truncate(i32, c)), rx_oom)
+    _ = try map_err(list_push(inout ctx.nd, truncate(i32, d)), rx_oom)
+    return ok(idx)
+}
+
+fn push_range_pair(ctx: inout ParseCtx, lo: Int, hi: Int) -> Result(Unit, RegexError) {
+    if list_len(read ctx.ranges) >= (MAX_REGEX_INSTS *% 4) {
+        return err(RegexError.PatternTooLarge)
+    }
+    _ = try map_err(list_push(inout ctx.ranges, truncate(i32, lo)), rx_oom)
+    _ = try map_err(list_push(inout ctx.ranges, truncate(i32, hi)), rx_oom)
+    return ok(())
+}
+
+fn push_range_ci(ctx: inout ParseCtx, lo: Int, hi: Int) -> Result(Unit, RegexError) {
+    try push_range_pair(inout ctx, lo, hi)
+    if not ctx.case_i {
+        return ok(())
+    }
+    var u_lo = lo
+    if u_lo < 65 {
+        u_lo = 65
+    }
+    var u_hi = hi
+    if u_hi > 90 {
+        u_hi = 90
+    }
+    if u_lo <= u_hi {
+        try push_range_pair(inout ctx, u_lo +% 32, u_hi +% 32)
+    }
+    var l_lo = lo
+    if l_lo < 97 {
+        l_lo = 97
+    }
+    var l_hi = hi
+    if l_hi > 122 {
+        l_hi = 122
+    }
+    if l_lo <= l_hi {
+        try push_range_pair(inout ctx, l_lo -% 32, l_hi -% 32)
+    }
+    return ok(())
+}
+
+fn push_shorthand_ranges(ctx: inout ParseCtx, code: Int) -> Result(Bool, RegexError) {
+    if code == 100 {
+        try push_range_pair(inout ctx, 48, 57)
+        return ok(false)
+    }
+    if code == 68 {
+        try push_range_pair(inout ctx, 48, 57)
+        return ok(true)
+    }
+    if code == 119 {
+        try push_range_pair(inout ctx, 48, 57)
+        try push_range_pair(inout ctx, 65, 90)
+        try push_range_pair(inout ctx, 95, 95)
+        try push_range_pair(inout ctx, 97, 122)
+        return ok(false)
+    }
+    if code == 87 {
+        try push_range_pair(inout ctx, 48, 57)
+        try push_range_pair(inout ctx, 65, 90)
+        try push_range_pair(inout ctx, 95, 95)
+        try push_range_pair(inout ctx, 97, 122)
+        return ok(true)
+    }
+    if code == 115 {
+        try push_range_pair(inout ctx, 9, 13)
+        try push_range_pair(inout ctx, 32, 32)
+        return ok(false)
+    }
+    if code == 83 {
+        try push_range_pair(inout ctx, 9, 13)
+        try push_range_pair(inout ctx, 32, 32)
+        return ok(true)
+    }
+    return err(RegexError.InvalidEscape)
+}
+
+fn push_negated_shorthand_in_class(ctx: inout ParseCtx, code: Int) -> Result(Unit, RegexError) {
+    if code == 68 {
+        try push_range_pair(inout ctx, 0, 47)
+        return push_range_pair(inout ctx, 58, 1114111)
+    }
+    if code == 87 {
+        try push_range_pair(inout ctx, 0, 47)
+        try push_range_pair(inout ctx, 58, 64)
+        try push_range_pair(inout ctx, 91, 94)
+        try push_range_pair(inout ctx, 96, 96)
+        return push_range_pair(inout ctx, 123, 1114111)
+    }
+    if code == 83 {
+        try push_range_pair(inout ctx, 0, 8)
+        try push_range_pair(inout ctx, 14, 31)
+        return push_range_pair(inout ctx, 33, 1114111)
+    }
+    return err(RegexError.InvalidEscape)
+}
+
+fn parse_escaped_scalar[r](pat: Slice(r), ctx: inout ParseCtx) -> Result(Int, RegexError) {
+    let n = slice_len(pat)
+    if ctx.pos >= n {
+        return err(RegexError.InvalidEscape)
+    }
+    let ch = sbyte(pat, ctx.pos)
+    ctx.pos = ctx.pos +% 1
+    if ch == 116 {
+        return ok(9)
+    }
+    if ch == 110 {
+        return ok(10)
+    }
+    if ch == 114 {
+        return ok(13)
+    }
+    if ch == 102 {
+        return ok(12)
+    }
+    if ch == 118 {
+        return ok(11)
+    }
+    if ch == 48 {
+        return ok(0)
+    }
+    if ch == 120 {
+        if ctx.pos +% 2 > n {
+            return err(RegexError.InvalidEscape)
+        }
+        let h1 = hex_val(sbyte(pat, ctx.pos))
+        let h2 = hex_val(sbyte(pat, ctx.pos +% 1))
+        if h1 < 0 or h2 < 0 {
+            return err(RegexError.InvalidEscape)
+        }
+        ctx.pos = ctx.pos +% 2
+        return ok((h1 << 4) | h2)
+    }
+    if ch >= 49 and ch <= 57 {
+        return err(RegexError.UnsupportedFeature)
+    }
+    if is_ascii_alpha(ch) {
+        return err(RegexError.InvalidEscape)
+    }
+    return ok(ch)
+}
+
+fn parse_char_class[r](pat: Slice(r), ctx: inout ParseCtx) -> Result(Int, RegexError) {
+    let n = slice_len(pat)
+    var neg = false
+    if ctx.pos < n and sbyte(pat, ctx.pos) == 94 {
+        neg = true
+        ctx.pos = ctx.pos +% 1
+    }
+    let start_pair = list_len(read ctx.ranges)
+    var first = true
+    var closed = false
+    while ctx.pos < n {
+        let b = sbyte(pat, ctx.pos)
+        if b == 93 and not first {
+            ctx.pos = ctx.pos +% 1
+            closed = true
+            break
+        }
+        first = false
+        var have_lo = false
+        var lo_cp = 0
+        if b == 92 {
+            ctx.pos = ctx.pos +% 1
+            if ctx.pos >= n {
+                return err(RegexError.InvalidEscape)
+            }
+            let esc = sbyte(pat, ctx.pos)
+            if esc == 100 or esc == 119 or esc == 115 {
+                ctx.pos = ctx.pos +% 1
+                _ = try push_shorthand_ranges(inout ctx, esc)
+            } else if esc == 68 or esc == 87 or esc == 83 {
+                ctx.pos = ctx.pos +% 1
+                try push_negated_shorthand_in_class(inout ctx, esc)
+            } else {
+                lo_cp = try parse_escaped_scalar(pat, inout ctx)
+                have_lo = true
+            }
+        } else {
+            let st = step_rune_or_byte(pat, ctx.pos)
+            ctx.pos = st.next_offset
+            lo_cp = st.rune
+            have_lo = true
+        }
+        if have_lo {
+            if ctx.pos +% 1 < n and sbyte(pat, ctx.pos) == 45 and sbyte(pat, ctx.pos +% 1) != 93 {
+                ctx.pos = ctx.pos +% 1
+                var hi_cp = 0
+                if sbyte(pat, ctx.pos) == 92 {
+                    ctx.pos = ctx.pos +% 1
+                    let esc2 = sbyte(pat, ctx.pos)
+                    if esc2 == 100 or esc2 == 68 or esc2 == 119 or esc2 == 87 or esc2 == 115 or esc2 == 83 {
+                        return err(RegexError.InvalidClass)
+                    }
+                    hi_cp = try parse_escaped_scalar(pat, inout ctx)
+                } else {
+                    let st2 = step_rune_or_byte(pat, ctx.pos)
+                    ctx.pos = st2.next_offset
+                    hi_cp = st2.rune
+                }
+                if hi_cp < lo_cp {
+                    return err(RegexError.InvalidClass)
+                }
+                try push_range_ci(inout ctx, lo_cp, hi_cp)
+            } else {
+                try push_range_ci(inout ctx, lo_cp, lo_cp)
+            }
+        }
+    }
+    if not closed {
+        return err(RegexError.InvalidClass)
+    }
+    let total_vals = list_len(read ctx.ranges) -% start_pair
+    if total_vals <= 0 {
+        return err(RegexError.InvalidClass)
+    }
+    let k = if neg {
+        yield NODE_NEG_CLASS
+    } else {
+        yield NODE_CLASS
+    }
+    return push_node(inout ctx, k, start_pair, total_vals, 0, 0)
+}
+
+fn make_char_node(ctx: inout ParseCtx, cp: Int) -> Result(Int, RegexError) {
+    if ctx.case_i and is_ascii_alpha(cp) {
+        return push_node(inout ctx, NODE_CHAR_CI, ascii_lower(cp), 0, 0, 0)
+    }
+    return push_node(inout ctx, NODE_CHAR, cp, 0, 0, 0)
+}
+
+fn parse_brace_bounds[r](pat: Slice(r), ctx: inout ParseCtx) -> Result(Span, RegexError) {
+    let n = slice_len(pat)
+    var min_v = 0
+    var min_digits = 0
+    while ctx.pos < n {
+        let ch = sbyte(pat, ctx.pos)
+        if ch < 48 or ch > 57 {
+            break
+        }
+        min_digits = min_digits +% 1
+        min_v = (min_v *% 10) +% (ch -% 48)
+        if min_v > MAX_REGEX_INSTS {
+            return err(RegexError.PatternTooLarge)
+        }
+        ctx.pos = ctx.pos +% 1
+    }
+    if min_digits == 0 or ctx.pos >= n {
+        return err(RegexError.InvalidRepeat)
+    }
+    var max_v = min_v
+    if sbyte(pat, ctx.pos) == 44 {
+        ctx.pos = ctx.pos +% 1
+        if ctx.pos < n and sbyte(pat, ctx.pos) == 125 {
+            max_v = -1
+        } else {
+            var mv = 0
+            var mdigits = 0
+            while ctx.pos < n {
+                let ch = sbyte(pat, ctx.pos)
+                if ch < 48 or ch > 57 {
+                    break
+                }
+                mdigits = mdigits +% 1
+                mv = (mv *% 10) +% (ch -% 48)
+                if mv > MAX_REGEX_INSTS {
+                    return err(RegexError.PatternTooLarge)
+                }
+                ctx.pos = ctx.pos +% 1
+            }
+            if mdigits == 0 {
+                return err(RegexError.InvalidRepeat)
+            }
+            max_v = mv
+        }
+    }
+    if ctx.pos >= n or sbyte(pat, ctx.pos) != 125 {
+        return err(RegexError.InvalidRepeat)
+    }
+    ctx.pos = ctx.pos +% 1
+    if max_v != -1 and max_v < min_v {
+        return err(RegexError.InvalidRepeat)
+    }
+    return ok(Span { start: min_v, end: max_v })
+}
+
+fn parse_alt[r](pat: Slice(r), ctx: inout ParseCtx, depth: Int) -> Result(Int, RegexError) {
+    if depth > MAX_REGEX_DEPTH {
+        return err(RegexError.PatternTooLarge)
+    }
+    var lhs = try parse_concat(pat, inout ctx, depth)
+    let n = slice_len(pat)
+    while ctx.pos < n and sbyte(pat, ctx.pos) == 124 {
+        ctx.pos = ctx.pos +% 1
+        let rhs = try parse_concat(pat, inout ctx, depth)
+        lhs = try push_node(inout ctx, NODE_ALT, lhs, rhs, 0, 0)
+    }
+    return ok(lhs)
+}
+
+fn parse_concat[r](pat: Slice(r), ctx: inout ParseCtx, depth: Int) -> Result(Int, RegexError) {
+    let n = slice_len(pat)
+    var acc = -1
+    while ctx.pos < n {
+        let pk = sbyte(pat, ctx.pos)
+        if pk == 124 or pk == 41 {
+            break
+        }
+        let item = try parse_repeat(pat, inout ctx, depth)
+        if acc < 0 {
+            acc = item
+        } else {
+            acc = try push_node(inout ctx, NODE_CONCAT, acc, item, 0, 0)
+        }
+    }
+    if acc < 0 {
+        return push_node(inout ctx, NODE_EMPTY, 0, 0, 0, 0)
+    }
+    return ok(acc)
+}
+
+fn is_non_quantifiable(ctx: read ParseCtx, node: Int) -> Bool {
+    let k = unwrap_or(list_get(read ctx.nk, node), NODE_EMPTY)
+    return k == NODE_BOL or k == NODE_EOL or k == NODE_WORD_B or k == NODE_NOT_WORD_B
+}
+
+fn parse_repeat[r](pat: Slice(r), ctx: inout ParseCtx, depth: Int) -> Result(Int, RegexError) {
+    let atom = try parse_atom(pat, inout ctx, depth)
+    let n = slice_len(pat)
+    if ctx.pos >= n {
+        return ok(atom)
+    }
+    let q = sbyte(pat, ctx.pos)
+    var min_r = -1
+    var max_r = -1
+    if q == 42 {
+        ctx.pos = ctx.pos +% 1
+        min_r = 0
+        max_r = -1
+    } else if q == 43 {
+        ctx.pos = ctx.pos +% 1
+        min_r = 1
+        max_r = -1
+    } else if q == 63 {
+        ctx.pos = ctx.pos +% 1
+        min_r = 0
+        max_r = 1
+    } else if q == 123 {
+        ctx.pos = ctx.pos +% 1
+        let sp = try parse_brace_bounds(pat, inout ctx)
+        min_r = sp.start
+        max_r = sp.end
+    } else {
+        return ok(atom)
+    }
+    if is_non_quantifiable(read ctx, atom) {
+        return err(RegexError.InvalidRepeat)
+    }
+    var greedy = 1
+    if ctx.pos < n and sbyte(pat, ctx.pos) == 63 {
+        greedy = 0
+        ctx.pos = ctx.pos +% 1
+    }
+    if ctx.pos < n {
+        let nxt = sbyte(pat, ctx.pos)
+        if nxt == 42 or nxt == 43 or nxt == 63 or nxt == 123 {
+            return err(RegexError.InvalidRepeat)
+        }
+    }
+    return push_node(inout ctx, NODE_REPEAT, atom, min_r, max_r, greedy)
+}
+
+fn parse_group_open[r](pat: Slice(r), ctx: inout ParseCtx, depth: Int) -> Result(Int, RegexError) {
+    let n = slice_len(pat)
+    if depth +% 1 > MAX_REGEX_DEPTH {
+        return err(RegexError.PatternTooLarge)
+    }
+    if ctx.pos < n and sbyte(pat, ctx.pos) == 63 {
+        ctx.pos = ctx.pos +% 1
+        if ctx.pos >= n {
+            return err(RegexError.InvalidSyntax)
+        }
+        let nxt = sbyte(pat, ctx.pos)
+        if nxt == 61 or nxt == 33 or nxt == 60 {
+            return err(RegexError.UnsupportedFeature)
+        }
+        if nxt == 58 {
+            ctx.pos = ctx.pos +% 1
+            let saved_ci = ctx.case_i
+            let sub = try parse_alt(pat, inout ctx, depth +% 1)
+            ctx.case_i = saved_ci
+            if ctx.pos >= n or sbyte(pat, ctx.pos) != 41 {
+                return err(RegexError.InvalidSyntax)
+            }
+            ctx.pos = ctx.pos +% 1
+            return ok(sub)
+        }
+        var new_ci = ctx.case_i
+        var saw_flag = false
+        var neg_flag = false
+        while ctx.pos < n {
+            let fc = sbyte(pat, ctx.pos)
+            if fc == 45 {
+                neg_flag = true
+                ctx.pos = ctx.pos +% 1
+            } else if fc == 105 {
+                saw_flag = true
+                new_ci = not neg_flag
+                ctx.pos = ctx.pos +% 1
+            } else {
+                break
+            }
+        }
+        if not saw_flag or ctx.pos >= n {
+            return err(RegexError.InvalidSyntax)
+        }
+        let term = sbyte(pat, ctx.pos)
+        if term == 41 {
+            ctx.pos = ctx.pos +% 1
+            ctx.case_i = new_ci
+            return push_node(inout ctx, NODE_EMPTY, 0, 0, 0, 0)
+        }
+        if term == 58 {
+            ctx.pos = ctx.pos +% 1
+            let saved_ci = ctx.case_i
+            ctx.case_i = new_ci
+            let sub = try parse_alt(pat, inout ctx, depth +% 1)
+            ctx.case_i = saved_ci
+            if ctx.pos >= n or sbyte(pat, ctx.pos) != 41 {
+                return err(RegexError.InvalidSyntax)
+            }
+            ctx.pos = ctx.pos +% 1
+            return ok(sub)
+        }
+        return err(RegexError.InvalidSyntax)
+    }
+    let gid = ctx.next_group
+    if gid >= MAX_REGEX_CAPTURES {
+        return err(RegexError.PatternTooLarge)
+    }
+    ctx.next_group = gid +% 1
+    let saved_ci = ctx.case_i
+    let inner = try parse_alt(pat, inout ctx, depth +% 1)
+    ctx.case_i = saved_ci
+    if ctx.pos >= n or sbyte(pat, ctx.pos) != 41 {
+        return err(RegexError.InvalidSyntax)
+    }
+    ctx.pos = ctx.pos +% 1
+    return push_node(inout ctx, NODE_GROUP, gid, inner, 0, 0)
+}
+
+fn parse_atom[r](pat: Slice(r), ctx: inout ParseCtx, depth: Int) -> Result(Int, RegexError) {
+    let n = slice_len(pat)
+    if ctx.pos >= n {
+        return err(RegexError.InvalidSyntax)
+    }
+    let b = sbyte(pat, ctx.pos)
+    if b == 42 or b == 43 or b == 63 or b == 123 {
+        return err(RegexError.InvalidRepeat)
+    }
+    if b == 41 {
+        return err(RegexError.InvalidSyntax)
+    }
+    if b == 40 {
+        ctx.pos = ctx.pos +% 1
+        return parse_group_open(pat, inout ctx, depth)
+    }
+    if b == 91 {
+        ctx.pos = ctx.pos +% 1
+        return parse_char_class(pat, inout ctx)
+    }
+    if b == 46 {
+        ctx.pos = ctx.pos +% 1
+        return push_node(inout ctx, NODE_ANY_NOT_NL, 0, 0, 0, 0)
+    }
+    if b == 94 {
+        ctx.pos = ctx.pos +% 1
+        return push_node(inout ctx, NODE_BOL, 0, 0, 0, 0)
+    }
+    if b == 36 {
+        ctx.pos = ctx.pos +% 1
+        return push_node(inout ctx, NODE_EOL, 0, 0, 0, 0)
+    }
+    if b == 92 {
+        ctx.pos = ctx.pos +% 1
+        if ctx.pos >= n {
+            return err(RegexError.InvalidEscape)
+        }
+        let esc = sbyte(pat, ctx.pos)
+        if esc == 65 {
+            ctx.pos = ctx.pos +% 1
+            return push_node(inout ctx, NODE_BOL, 0, 0, 0, 0)
+        }
+        if esc == 122 {
+            ctx.pos = ctx.pos +% 1
+            return push_node(inout ctx, NODE_EOL, 0, 0, 0, 0)
+        }
+        if esc == 98 {
+            ctx.pos = ctx.pos +% 1
+            return push_node(inout ctx, NODE_WORD_B, 0, 0, 0, 0)
+        }
+        if esc == 66 {
+            ctx.pos = ctx.pos +% 1
+            return push_node(inout ctx, NODE_NOT_WORD_B, 0, 0, 0, 0)
+        }
+        if esc == 100 or esc == 68 or esc == 119 or esc == 87 or esc == 115 or esc == 83 {
+            ctx.pos = ctx.pos +% 1
+            let start_p = list_len(read ctx.ranges)
+            let is_neg = try push_shorthand_ranges(inout ctx, esc)
+            let cnt = list_len(read ctx.ranges) -% start_p
+            let nk = if is_neg {
+                yield NODE_NEG_CLASS
+            } else {
+                yield NODE_CLASS
+            }
+            return push_node(inout ctx, nk, start_p, cnt, 0, 0)
+        }
+        let cp = try parse_escaped_scalar(pat, inout ctx)
+        return make_char_node(inout ctx, cp)
+    }
+    let st = step_rune_or_byte(pat, ctx.pos)
+    ctx.pos = st.next_offset
+    return make_char_node(inout ctx, st.rune)
+}
+
+fn emit_push(em: inout EmitCtx, op: u8, a: Int, b: Int) -> Result(Int, RegexError) {
+    let pc = list_len(read em.op)
+    if pc >= MAX_REGEX_INSTS {
+        return err(RegexError.PatternTooLarge)
+    }
+    _ = try map_err(list_push(inout em.op, op), rx_oom)
+    _ = try map_err(list_push(inout em.a, truncate(i32, a)), rx_oom)
+    _ = try map_err(list_push(inout em.b, truncate(i32, b)), rx_oom)
+    return ok(pc)
+}
+
+fn emit_patch(em: inout EmitCtx, pc: Int, a: Int, b: Int) -> Result(Unit, RegexError) {
+    try map_err(list_set(inout em.a, pc, truncate(i32, a)), rx_oom)
+    try map_err(list_set(inout em.b, pc, truncate(i32, b)), rx_oom)
+    return ok(())
+}
+
+fn emit_star_node(p: read ParseCtx, em: inout EmitCtx, sub: Int, greedy: Bool, depth: Int) -> Result(Unit, RegexError) {
+    let sp = try emit_push(inout em, INST_SPLIT, 0, 0)
+    let sub_pc = list_len(read em.op)
+    try emit_node(p, inout em, sub, depth +% 1)
+    _ = try emit_push(inout em, INST_JMP, sp, 0)
+    let after_pc = list_len(read em.op)
+    if greedy {
+        return emit_patch(inout em, sp, sub_pc, after_pc)
+    }
+    return emit_patch(inout em, sp, after_pc, sub_pc)
+}
+
+fn emit_plus_node(p: read ParseCtx, em: inout EmitCtx, sub: Int, greedy: Bool, depth: Int) -> Result(Unit, RegexError) {
+    let sub_pc = list_len(read em.op)
+    try emit_node(p, inout em, sub, depth +% 1)
+    let sp = try emit_push(inout em, INST_SPLIT, 0, 0)
+    let after_pc = list_len(read em.op)
+    if greedy {
+        return emit_patch(inout em, sp, sub_pc, after_pc)
+    }
+    return emit_patch(inout em, sp, after_pc, sub_pc)
+}
+
+fn emit_repeat_node(p: read ParseCtx, em: inout EmitCtx, sub: Int, min_r: Int, max_r: Int, greedy: Bool, depth: Int) -> Result(Unit, RegexError) {
+    if max_r == 0 {
+        return ok(())
+    }
+    if max_r < 0 {
+        if min_r <= 0 {
+            return emit_star_node(p, inout em, sub, greedy, depth)
+        }
+        var k = 0
+        while k < min_r -% 1 {
+            try emit_node(p, inout em, sub, depth +% 1)
+            k = k +% 1
+        }
+        return emit_plus_node(p, inout em, sub, greedy, depth)
+    }
+    var k = 0
+    while k < min_r {
+        try emit_node(p, inout em, sub, depth +% 1)
+        k = k +% 1
+    }
+    let opt_cnt = max_r -% min_r
+    if opt_cnt <= 0 {
+        return ok(())
+    }
+    var splits = try map_err(list_new(Int, opt_cnt), rx_oom)
+    var subs = try map_err(list_new(Int, opt_cnt), rx_oom)
+    var j = 0
+    while j < opt_cnt {
+        let sp = try emit_push(inout em, INST_SPLIT, 0, 0)
+        let spc = list_len(read em.op)
+        _ = try map_err(list_push(inout splits, sp), rx_oom)
+        _ = try map_err(list_push(inout subs, spc), rx_oom)
+        try emit_node(p, inout em, sub, depth +% 1)
+        j = j +% 1
+    }
+    let after_pc = list_len(read em.op)
+    var m = 0
+    while m < opt_cnt {
+        let sp = unwrap_or(list_get(read splits, m), 0)
+        let spc = unwrap_or(list_get(read subs, m), 0)
+        if greedy {
+            try emit_patch(inout em, sp, spc, after_pc)
+        } else {
+            try emit_patch(inout em, sp, after_pc, spc)
+        }
+        m = m +% 1
+    }
+    return ok(())
+}
+
+fn emit_node(p: read ParseCtx, em: inout EmitCtx, node: Int, depth: Int) -> Result(Unit, RegexError) {
+    if depth > (MAX_REGEX_DEPTH +% 8) {
+        return err(RegexError.PatternTooLarge)
+    }
+    let k = unwrap_or(list_get(read p.nk, node), NODE_EMPTY)
+    let z32: i32 = 0
+    let a = i64(unwrap_or(list_get(read p.na, node), z32))
+    let b = i64(unwrap_or(list_get(read p.nb, node), z32))
+    let c = i64(unwrap_or(list_get(read p.nc, node), z32))
+    let d = i64(unwrap_or(list_get(read p.nd, node), z32))
+    if k == NODE_EMPTY {
+        return ok(())
+    }
+    if k == NODE_CHAR {
+        _ = try emit_push(inout em, INST_CHAR, a, 0)
+        return ok(())
+    }
+    if k == NODE_CHAR_CI {
+        _ = try emit_push(inout em, INST_CHAR_CI, a, 0)
+        return ok(())
+    }
+    if k == NODE_ANY_NOT_NL {
+        _ = try emit_push(inout em, INST_ANY_NOT_NL, 0, 0)
+        return ok(())
+    }
+    if k == NODE_CLASS {
+        _ = try emit_push(inout em, INST_CLASS, a, b)
+        return ok(())
+    }
+    if k == NODE_NEG_CLASS {
+        _ = try emit_push(inout em, INST_NEG_CLASS, a, b)
+        return ok(())
+    }
+    if k == NODE_BOL {
+        _ = try emit_push(inout em, INST_BOL, 0, 0)
+        return ok(())
+    }
+    if k == NODE_EOL {
+        _ = try emit_push(inout em, INST_EOL, 0, 0)
+        return ok(())
+    }
+    if k == NODE_WORD_B {
+        _ = try emit_push(inout em, INST_WORD_B, 0, 0)
+        return ok(())
+    }
+    if k == NODE_NOT_WORD_B {
+        _ = try emit_push(inout em, INST_NOT_WORD_B, 0, 0)
+        return ok(())
+    }
+    if k == NODE_CONCAT {
+        try emit_node(p, inout em, a, depth +% 1)
+        return emit_node(p, inout em, b, depth +% 1)
+    }
+    if k == NODE_GROUP {
+        _ = try emit_push(inout em, INST_SAVE, a *% 2, 0)
+        try emit_node(p, inout em, b, depth +% 1)
+        _ = try emit_push(inout em, INST_SAVE, (a *% 2) +% 1, 0)
+        return ok(())
+    }
+    if k == NODE_ALT {
+        let sp = try emit_push(inout em, INST_SPLIT, 0, 0)
+        let a_pc = list_len(read em.op)
+        try emit_node(p, inout em, a, depth +% 1)
+        let jp = try emit_push(inout em, INST_JMP, 0, 0)
+        let b_pc = list_len(read em.op)
+        try emit_node(p, inout em, b, depth +% 1)
+        let end_pc = list_len(read em.op)
+        try emit_patch(inout em, sp, a_pc, b_pc)
+        return emit_patch(inout em, jp, end_pc, 0)
+    }
+    if k == NODE_REPEAT {
+        return emit_repeat_node(p, inout em, a, b, c, d != 0, depth)
+    }
+    return ok(())
+}
+
+pub fn compile[r](pattern: Slice(r)) -> Result(Regex, RegexError) {
+    var p = ParseCtx { pos: 0, case_i: false, next_group: 1, nk: try map_err(list_new(u8, 32), rx_oom), na: try map_err(list_new(i32, 32), rx_oom), nb: try map_err(list_new(i32, 32), rx_oom), nc: try map_err(list_new(i32, 32), rx_oom), nd: try map_err(list_new(i32, 32), rx_oom), ranges: try map_err(list_new(i32, 16), rx_oom) }
+    let root = if slice_len(pattern) == 0 {
+        yield try push_node(inout p, NODE_EMPTY, 0, 0, 0, 0)
+    } else {
+        yield try parse_alt(pattern, inout p, 0)
+    }
+    if p.pos != slice_len(pattern) {
+        return err(RegexError.InvalidSyntax)
+    }
+    var em = EmitCtx { op: try map_err(list_new(u8, 32), rx_oom), a: try map_err(list_new(i32, 32), rx_oom), b: try map_err(list_new(i32, 32), rx_oom) }
+    _ = try emit_push(inout em, INST_SPLIT, 3, 1)
+    _ = try emit_push(inout em, INST_ANY_ALL, 0, 0)
+    _ = try emit_push(inout em, INST_JMP, 0, 0)
+    _ = try emit_push(inout em, INST_SAVE, 0, 0)
+    try emit_node(read p, inout em, root, 0)
+    _ = try emit_push(inout em, INST_SAVE, 1, 0)
+    _ = try emit_push(inout em, INST_MATCH, 0, 0)
+    let ParseCtx { pos: _, case_i: _, next_group: gc, nk: _, na: _, nb: _, nc: _, nd: _, ranges: rngs } = p
+    let EmitCtx { op: eop, a: ea, b: eb } = em
+    return ok(Regex { group_count: gc, inst_op: eop, inst_a: ea, inst_b: eb, class_ranges: rngs })
+}
+
+pub fn group_count(re: read Regex) -> Int {
+    return re.group_count
+}
+
+fn class_contains(ranges: read List(i32), start_idx: Int, total_vals: Int, cp: Int) -> Bool {
+    let z32: i32 = 0
+    let neg1: i32 = -1
+    var i = 0
+    while i +% 1 < total_vals {
+        let lo = i64(unwrap_or(list_get(ranges, start_idx +% i), z32))
+        let hi = i64(unwrap_or(list_get(ranges, start_idx +% i +% 1), neg1))
+        if cp >= lo and cp <= hi {
+            return true
+        }
+        i = i +% 2
+    }
+    return false
+}
+
+fn is_word_boundary_at[r](hay: Slice(r), pos: Int) -> Bool {
+    let n = slice_len(hay)
+    let left_w = if pos > 0 and pos <= n {
+        yield is_word_byte(sbyte(hay, pos -% 1))
+    } else {
+        yield false
+    }
+    let right_w = if pos >= 0 and pos < n {
+        yield is_word_byte(sbyte(hay, pos))
+    } else {
+        yield false
+    }
+    return left_w != right_w
+}
+
+struct VmState {
+    stride: Int,
+    step_gen: Int,
+    visited: List(Int),
+    clist_pc: List(Int),
+    clist_slots: List(Int),
+    nlist_pc: List(Int),
+    nlist_slots: List(Int),
+    work_slots: List(Int),
+    stk_pc: List(Int),
+    stk_slot: List(Int),
+    stk_old: List(Int)
+}
+
+fn new_vm_state(num_insts: Int, stride: Int) -> Result(VmState, RegexError) {
+    var vis = try map_err(list_new(Int, num_insts), rx_oom)
+    var i = 0
+    while i < num_insts {
+        _ = try map_err(list_push(inout vis, 0), rx_oom)
+        i = i +% 1
+    }
+    var ws = try map_err(list_new(Int, stride), rx_oom)
+    var s = 0
+    while s < stride {
+        _ = try map_err(list_push(inout ws, -1), rx_oom)
+        s = s +% 1
+    }
+    return ok(VmState { stride: stride, step_gen: 1, visited: vis, clist_pc: try map_err(list_new(Int, num_insts), rx_oom), clist_slots: try map_err(list_new(Int, num_insts *% stride), rx_oom), nlist_pc: try map_err(list_new(Int, num_insts), rx_oom), nlist_slots: try map_err(list_new(Int, num_insts *% stride), rx_oom), work_slots: ws, stk_pc: try map_err(list_new(Int, 64), rx_oom), stk_slot: try map_err(list_new(Int, 64), rx_oom), stk_old: try map_err(list_new(Int, 64), rx_oom) })
+}
+
+fn add_epsilon_to_nlist[r](
+    re: read Regex,
+    vm: inout VmState,
+    hay: Slice(r),
+    pos: Int,
+    start_pc: Int
+) -> Result(Unit, RegexError) {
+    list_clear(inout vm.stk_pc)
+    list_clear(inout vm.stk_slot)
+    list_clear(inout vm.stk_old)
+    _ = try map_err(list_push(inout vm.stk_pc, start_pc), rx_oom)
+    _ = try map_err(list_push(inout vm.stk_slot, -1), rx_oom)
+    _ = try map_err(list_push(inout vm.stk_old, 0), rx_oom)
+    let n_hay = slice_len(hay)
+    while list_len(read vm.stk_pc) > 0 {
+        let pc = unwrap_or(list_pop(inout vm.stk_pc), 0)
+        let r_slot = unwrap_or(list_pop(inout vm.stk_slot), -1)
+        let old_v = unwrap_or(list_pop(inout vm.stk_old), -1)
+        if r_slot >= 0 {
+            if r_slot < vm.stride {
+                try map_err(list_set(inout vm.work_slots, r_slot, old_v), rx_oom)
+            }
+        } else {
+            let vgen = unwrap_or(list_get(read vm.visited, pc), 0)
+            if vgen != vm.step_gen {
+                try map_err(list_set(inout vm.visited, pc, vm.step_gen), rx_oom)
+                let z8: u8 = 0
+                let z32: i32 = 0
+                let op = unwrap_or(list_get(read re.inst_op, pc), z8)
+                let ia = i64(unwrap_or(list_get(read re.inst_a, pc), z32))
+                let ib = i64(unwrap_or(list_get(read re.inst_b, pc), z32))
+                if op == INST_JMP {
+                    _ = try map_err(list_push(inout vm.stk_pc, ia), rx_oom)
+                    _ = try map_err(list_push(inout vm.stk_slot, -1), rx_oom)
+                    _ = try map_err(list_push(inout vm.stk_old, 0), rx_oom)
+                } else if op == INST_SPLIT {
+                    _ = try map_err(list_push(inout vm.stk_pc, ib), rx_oom)
+                    _ = try map_err(list_push(inout vm.stk_slot, -1), rx_oom)
+                    _ = try map_err(list_push(inout vm.stk_old, 0), rx_oom)
+                    _ = try map_err(list_push(inout vm.stk_pc, ia), rx_oom)
+                    _ = try map_err(list_push(inout vm.stk_slot, -1), rx_oom)
+                    _ = try map_err(list_push(inout vm.stk_old, 0), rx_oom)
+                } else if op == INST_SAVE {
+                    if ia >= 0 and ia < vm.stride {
+                        let prev = unwrap_or(list_get(read vm.work_slots, ia), -1)
+                        _ = try map_err(list_push(inout vm.stk_pc, 0), rx_oom)
+                        _ = try map_err(list_push(inout vm.stk_slot, ia), rx_oom)
+                        _ = try map_err(list_push(inout vm.stk_old, prev), rx_oom)
+                        try map_err(list_set(inout vm.work_slots, ia, pos), rx_oom)
+                    }
+                    _ = try map_err(list_push(inout vm.stk_pc, pc +% 1), rx_oom)
+                    _ = try map_err(list_push(inout vm.stk_slot, -1), rx_oom)
+                    _ = try map_err(list_push(inout vm.stk_old, 0), rx_oom)
+                } else if op == INST_BOL {
+                    if pos == 0 {
+                        _ = try map_err(list_push(inout vm.stk_pc, pc +% 1), rx_oom)
+                        _ = try map_err(list_push(inout vm.stk_slot, -1), rx_oom)
+                        _ = try map_err(list_push(inout vm.stk_old, 0), rx_oom)
+                    }
+                } else if op == INST_EOL {
+                    if pos == n_hay {
+                        _ = try map_err(list_push(inout vm.stk_pc, pc +% 1), rx_oom)
+                        _ = try map_err(list_push(inout vm.stk_slot, -1), rx_oom)
+                        _ = try map_err(list_push(inout vm.stk_old, 0), rx_oom)
+                    }
+                } else if op == INST_WORD_B {
+                    if is_word_boundary_at(hay, pos) {
+                        _ = try map_err(list_push(inout vm.stk_pc, pc +% 1), rx_oom)
+                        _ = try map_err(list_push(inout vm.stk_slot, -1), rx_oom)
+                        _ = try map_err(list_push(inout vm.stk_old, 0), rx_oom)
+                    }
+                } else if op == INST_NOT_WORD_B {
+                    if not is_word_boundary_at(hay, pos) {
+                        _ = try map_err(list_push(inout vm.stk_pc, pc +% 1), rx_oom)
+                        _ = try map_err(list_push(inout vm.stk_slot, -1), rx_oom)
+                        _ = try map_err(list_push(inout vm.stk_old, 0), rx_oom)
+                    }
+                } else {
+                    _ = try map_err(list_push(inout vm.nlist_pc, pc), rx_oom)
+                    var si = 0
+                    while si < vm.stride {
+                        let sv = unwrap_or(list_get(read vm.work_slots, si), -1)
+                        _ = try map_err(list_push(inout vm.nlist_slots, sv), rx_oom)
+                        si = si +% 1
+                    }
+                }
+            }
+        }
+    }
+    return ok(())
+}
+
+fn swap_vm_lists(vm: inout VmState) -> Result(Unit, RegexError) {
+    list_clear(inout vm.clist_pc)
+    list_clear(inout vm.clist_slots)
+    let npc = list_len(read vm.nlist_pc)
+    var i = 0
+    while i < npc {
+        let p = unwrap_or(list_get(read vm.nlist_pc, i), 0)
+        _ = try map_err(list_push(inout vm.clist_pc, p), rx_oom)
+        i = i +% 1
+    }
+    let nsl = list_len(read vm.nlist_slots)
+    var j = 0
+    while j < nsl {
+        let sv = unwrap_or(list_get(read vm.nlist_slots, j), -1)
+        _ = try map_err(list_push(inout vm.clist_slots, sv), rx_oom)
+        j = j +% 1
+    }
+    list_clear(inout vm.nlist_pc)
+    list_clear(inout vm.nlist_slots)
+    return ok(())
+}
+
+fn inst_matches_rune(re: read Regex, op: u8, ia: Int, ib: Int, cp: Int) -> Bool {
+    if op == INST_ANY_ALL {
+        return true
+    }
+    if op == INST_ANY_NOT_NL {
+        return cp != 10
+    }
+    if op == INST_CHAR {
+        return cp == ia
+    }
+    if op == INST_CHAR_CI {
+        return ascii_lower(cp) == ia
+    }
+    if op == INST_CLASS {
+        return class_contains(read re.class_ranges, ia, ib, cp)
+    }
+    if op == INST_NEG_CLASS {
+        return not class_contains(read re.class_ranges, ia, ib, cp)
+    }
+    return false
+}
+
+fn run_pikevm[r](
+    re: read Regex,
+    hay: Slice(r),
+    start_pos: Int,
+    stride: Int,
+    forbid_empty_at: Int
+) -> Result(Captures, RegexError) {
+    let n_hay = slice_len(hay)
+    var best = try map_err(list_new(Int, stride), rx_oom)
+    var s = 0
+    while s < stride {
+        _ = try map_err(list_push(inout best, -1), rx_oom)
+        s = s +% 1
+    }
+    if start_pos < 0 or start_pos > n_hay {
+        return ok(Captures { matched: false, group_count: re.group_count, slots: best })
+    }
+    let num_insts = list_len(read re.inst_op)
+    var vm = try new_vm_state(num_insts, stride)
+    try add_epsilon_to_nlist(re, inout vm, hay, start_pos, 0)
+    try swap_vm_lists(inout vm)
+    var matched = false
+    var pos = start_pos
+    while list_len(read vm.clist_pc) > 0 {
+        let at_eof = pos >= n_hay
+        var cp = -1
+        var next_pos = pos
+        if not at_eof {
+            let st = step_rune_or_byte(hay, pos)
+            cp = st.rune
+            next_pos = st.next_offset
+        }
+        vm.step_gen = vm.step_gen +% 1
+        let thread_cnt = list_len(read vm.clist_pc)
+        let z8: u8 = 0
+        let z32: i32 = 0
+        var ti = 0
+        while ti < thread_cnt {
+            let pc = unwrap_or(list_get(read vm.clist_pc, ti), 0)
+            let op = unwrap_or(list_get(read re.inst_op, pc), z8)
+            let base = ti *% stride
+            if op == INST_MATCH {
+                let s0 = unwrap_or(list_get(read vm.clist_slots, base), -1)
+                let s1 = if stride >= 2 {
+                    yield unwrap_or(list_get(read vm.clist_slots, base +% 1), pos)
+                } else {
+                    yield pos
+                }
+                let skip_empty = forbid_empty_at >= 0 and s0 == forbid_empty_at and s1 == forbid_empty_at
+                if not skip_empty {
+                    matched = true
+                    var k = 0
+                    while k < stride {
+                        let sv = unwrap_or(list_get(read vm.clist_slots, base +% k), -1)
+                        try map_err(list_set(inout best, k, sv), rx_oom)
+                        k = k +% 1
+                    }
+                    break
+                }
+            } else if not at_eof {
+                let ia = i64(unwrap_or(list_get(read re.inst_a, pc), z32))
+                let ib = i64(unwrap_or(list_get(read re.inst_b, pc), z32))
+                if inst_matches_rune(re, op, ia, ib, cp) {
+                    var k = 0
+                    while k < stride {
+                        let sv = unwrap_or(list_get(read vm.clist_slots, base +% k), -1)
+                        try map_err(list_set(inout vm.work_slots, k, sv), rx_oom)
+                        k = k +% 1
+                    }
+                    try add_epsilon_to_nlist(re, inout vm, hay, next_pos, pc +% 1)
+                }
+            }
+            ti = ti +% 1
+        }
+        if at_eof {
+            break
+        }
+        try swap_vm_lists(inout vm)
+        pos = next_pos
+    }
+    return ok(Captures { matched: matched, group_count: re.group_count, slots: best })
+}
+
+pub fn is_match[r](re: read Regex, hay: Slice(r)) -> Result(Bool, RegexError) {
+    let caps = try run_pikevm(re, hay, 0, 2, -1)
+    return ok(caps.matched)
+}
+
+pub fn find_from[r](re: read Regex, hay: Slice(r), start: Int) -> Result(Match, RegexError) {
+    let caps = try run_pikevm(re, hay, start, 2, -1)
+    if not caps.matched {
+        return ok(Match { matched: false, start: -1, end: -1 })
+    }
+    let s0 = unwrap_or(list_get(read caps.slots, 0), -1)
+    let s1 = unwrap_or(list_get(read caps.slots, 1), -1)
+    return ok(Match { matched: true, start: s0, end: s1 })
+}
+
+pub fn find[r](re: read Regex, hay: Slice(r)) -> Result(Match, RegexError) {
+    return find_from(re, hay, 0)
+}
+
+pub fn captures[r](re: read Regex, hay: Slice(r)) -> Result(Captures, RegexError) {
+    return run_pikevm(re, hay, 0, re.group_count *% 2, -1)
+}
+
+pub fn capture_match(caps: read Captures, group: Int) -> Match {
+    if not caps.matched or group < 0 or group >= caps.group_count {
+        return Match { matched: false, start: -1, end: -1 }
+    }
+    let s0 = unwrap_or(list_get(read caps.slots, group *% 2), -1)
+    let s1 = unwrap_or(list_get(read caps.slots, (group *% 2) +% 1), -1)
+    if s0 < 0 or s1 < s0 {
+        return Match { matched: false, start: -1, end: -1 }
+    }
+    return Match { matched: true, start: s0, end: s1 }
+}
+
+pub fn capture_slice[r](caps: read Captures, hay: Slice(r), group: Int) -> Result(Slice(r), RegexError) {
+    let m = capture_match(caps, group)
+    let n = slice_len(hay)
+    if not m.matched or m.start < 0 or m.end < m.start or m.end > n {
+        return err(RegexError.InvalidSyntax)
+    }
+    let s = m.start
+    let e = m.end
+    if s >= 0 and s <= e and e <= n {
+        return ok(hay[s .. e])
+    }
+    return err(RegexError.InvalidSyntax)
+}
+
+pub fn find_all[r](re: read Regex, hay: Slice(r)) -> Result(List(Span), RegexError) {
+    let n = slice_len(hay)
+    var out = try map_err(list_new(Span, 8), rx_oom)
+    var cur = 0
+    var forbid = -1
+    while cur <= n {
+        let caps = try run_pikevm(re, hay, cur, 2, forbid)
+        if not caps.matched {
+            break
+        }
+        let s0 = unwrap_or(list_get(read caps.slots, 0), -1)
+        let s1 = unwrap_or(list_get(read caps.slots, 1), -1)
+        _ = try map_err(list_push(inout out, Span { start: s0, end: s1 }), rx_oom)
+        if s0 == s1 {
+            if s1 >= n {
+                break
+            }
+            cur = s1
+            forbid = s1
+        } else {
+            cur = s1
+            forbid = -1
+        }
+    }
+    return ok(out)
+}
+
+fn ssub_safe[r](s: Slice(r), lo: Int, hi: Int) -> Slice(r) {
+    let n = slice_len(s)
+    if lo >= 0 and lo <= hi and hi <= n {
+        return s[lo .. hi]
+    }
+    return s[0 .. 0]
+}
+
+fn append_replacement[r, s](
+    out: inout ByteBuf,
+    caps: read Captures,
+    hay: Slice(r),
+    repl: Slice(s)
+) -> Result(Unit, RegexError) {
+    let rn = slice_len(repl)
+    var i = 0
+    while i < rn {
+        let ch = sbyte(repl, i)
+        if ch != 36 or i +% 1 >= rn {
+            try map_err(buf_push_byte(inout out, ch), rx_oom)
+            i = i +% 1
+        } else {
+            let nxt = sbyte(repl, i +% 1)
+            if nxt == 36 {
+                try map_err(buf_push_byte(inout out, 36), rx_oom)
+                i = i +% 2
+            } else if nxt >= 48 and nxt <= 57 {
+                var g = nxt -% 48
+                var step = 2
+                if i +% 2 < rn {
+                    let d2 = sbyte(repl, i +% 2)
+                    if d2 >= 48 and d2 <= 57 {
+                        let cand = (g *% 10) +% (d2 -% 48)
+                        if cand < caps.group_count {
+                            g = cand
+                            step = 3
+                        }
+                    }
+                }
+                let gm = capture_match(caps, g)
+                if gm.matched {
+                    try map_err(buf_append_slice(inout out, ssub_safe(hay, gm.start, gm.end)), rx_oom)
+                }
+                i = i +% step
+            } else if nxt == 123 {
+                var k = i +% 2
+                var g = 0
+                var digits = 0
+                while k < rn and sbyte(repl, k) >= 48 and sbyte(repl, k) <= 57 {
+                    g = (g *% 10) +% (sbyte(repl, k) -% 48)
+                    digits = digits +% 1
+                    k = k +% 1
+                }
+                if digits > 0 and k < rn and sbyte(repl, k) == 125 {
+                    let gm = capture_match(caps, g)
+                    if gm.matched {
+                        try map_err(buf_append_slice(inout out, ssub_safe(hay, gm.start, gm.end)), rx_oom)
+                    }
+                    i = k +% 1
+                } else {
+                    try map_err(buf_push_byte(inout out, 36), rx_oom)
+                    i = i +% 1
+                }
+            } else {
+                try map_err(buf_push_byte(inout out, 36), rx_oom)
+                i = i +% 1
+            }
+        }
+    }
+    return ok(())
+}
+
+pub fn replace_first[r, s](re: read Regex, hay: Slice(r), repl: Slice(s)) -> Result(Bytes, RegexError) {
+    let stride = re.group_count *% 2
+    let caps = try run_pikevm(re, hay, 0, stride, -1)
+    if not caps.matched {
+        return map_err(bytes_from_slice(hay), rx_oom)
+    }
+    let m0 = capture_match(read caps, 0)
+    var out = try map_err(buf_new(slice_len(hay) +% slice_len(repl) +% 8), rx_oom)
+    try map_err(buf_append_slice(inout out, ssub_safe(hay, 0, m0.start)), rx_oom)
+    try append_replacement(inout out, read caps, hay, repl)
+    try map_err(buf_append_slice(inout out, ssub_safe(hay, m0.end, slice_len(hay))), rx_oom)
+    let sl = try map_err(buf_slice(read out, 0, buf_len(read out)), rx_oom)
+    return map_err(bytes_from_slice(sl), rx_oom)
+}
+
+pub fn replace_all[r, s](re: read Regex, hay: Slice(r), repl: Slice(s)) -> Result(Bytes, RegexError) {
+    let n = slice_len(hay)
+    let stride = re.group_count *% 2
+    var out = try map_err(buf_new(n +% 16), rx_oom)
+    var copied = 0
+    var cur = 0
+    var forbid = -1
+    while cur <= n {
+        let caps = try run_pikevm(re, hay, cur, stride, forbid)
+        if not caps.matched {
+            break
+        }
+        let m0 = capture_match(read caps, 0)
+        try map_err(buf_append_slice(inout out, ssub_safe(hay, copied, m0.start)), rx_oom)
+        try append_replacement(inout out, read caps, hay, repl)
+        copied = m0.end
+        if m0.start == m0.end {
+            if m0.end >= n {
+                break
+            }
+            cur = m0.end
+            forbid = m0.end
+        } else {
+            cur = m0.end
+            forbid = -1
+        }
+    }
+    try map_err(buf_append_slice(inout out, ssub_safe(hay, copied, n)), rx_oom)
+    let sl = try map_err(buf_slice(read out, 0, buf_len(read out)), rx_oom)
+    return map_err(bytes_from_slice(sl), rx_oom)
+}
+
+pub fn split[r](re: read Regex, hay: Slice(r)) -> Result(List(Span), RegexError) {
+    let spans = try find_all(re, hay)
+    let cnt = list_len(read spans)
+    var out = try map_err(list_new(Span, cnt +% 1), rx_oom)
+    var prev = 0
+    var i = 0
+    while i < cnt {
+        let sp = unwrap_or(list_get(read spans, i), Span { start: 0, end: 0 })
+        _ = try map_err(list_push(inout out, Span { start: prev, end: sp.start }), rx_oom)
+        prev = sp.end
+        i = i +% 1
+    }
+    _ = try map_err(list_push(inout out, Span { start: prev, end: slice_len(hay) }), rx_oom)
+    return ok(out)
+}
+
+fn rx_err_code(e: RegexError) -> Int {
+    match e {
+        RegexError.InvalidSyntax => {
+            return 1
+        }
+        RegexError.InvalidEscape => {
+            return 2
+        }
+        RegexError.InvalidClass => {
+            return 3
+        }
+        RegexError.InvalidRepeat => {
+            return 4
+        }
+        RegexError.UnsupportedFeature => {
+            return 5
+        }
+        RegexError.PatternTooLarge => {
+            return 6
+        }
+        RegexError.Oom => {
+            return 7
+        }
+    }
+}
+
+test "std regex pikevm linear time, captures, utf8, replace, split, and safety caps" {
+    let re_date = try map_err(compile(str_slice("^(\\d{4})-(\\d{2})-(\\d{2})$")), rx_err_code)
+    expect_eq(group_count(read re_date), 4)
+    let caps = try map_err(captures(read re_date, str_slice("2026-12-23")), rx_err_code)
+    expect(caps.matched)
+    expect(slice_eq(try map_err(capture_slice(read caps, str_slice("2026-12-23"), 1), rx_err_code), str_slice("2026")))
+    expect(slice_eq(try map_err(capture_slice(read caps, str_slice("2026-12-23"), 2), rx_err_code), str_slice("12")))
+    expect(slice_eq(try map_err(capture_slice(read caps, str_slice("2026-12-23"), 3), rx_err_code), str_slice("23")))
+    let re_lazy = try map_err(compile(str_slice("<.+?>")), rx_err_code)
+    let ml = try map_err(find(read re_lazy, str_slice("<a><b>")), rx_err_code)
+    expect(ml.matched and ml.start == 0 and ml.end == 3)
+    let re_utf8 = try map_err(compile(str_slice("^λ+$")), rx_err_code)
+    expect(try map_err(is_match(read re_utf8, str_slice("λλλ")), rx_err_code))
+    expect(not (try map_err(is_match(read re_utf8, str_slice("λx")), rx_err_code)))
+    let re_ci = try map_err(compile(str_slice("(?i)\\bhttp/[0-9]\\.[0-9]\\b")), rx_err_code)
+    expect(try map_err(is_match(read re_ci, str_slice("proto HTTP/1.1 ok")), rx_err_code))
+    let re_swap = try map_err(compile(str_slice("(\\w+)=(\\d+)")), rx_err_code)
+    let rep = try map_err(replace_all(read re_swap, str_slice("a=10, b=25"), str_slice("$2:$1")), rx_err_code)
+    expect(bytes_eq(read rep, "10:a, 25:b"))
+    let re_sep = try map_err(compile(str_slice(",\\s*")), rx_err_code)
+    let parts = try map_err(split(read re_sep, str_slice("x, y,  z")), rx_err_code)
+    expect_eq(list_len(read parts), 3)
+    let re_redos = try map_err(compile(str_slice("(a+)+b")), rx_err_code)
+    var evil_buf = try buf_new(4096)
+    for i in 0 .. 2000 {
+        _ = i
+        try buf_push_byte(inout evil_buf, 97)
+    }
+    try buf_push_byte(inout evil_buf, 33)
+    let evil_sl = try buf_slice(read evil_buf, 0, buf_len(read evil_buf))
+    expect(not (try map_err(is_match(read re_redos, evil_sl), rx_err_code)))
+    expect(Eq.eq(read unwrap_err_or(compile(str_slice("(a)\\1")), RegexError.Oom), read RegexError.UnsupportedFeature))
+    expect(Eq.eq(read unwrap_err_or(compile(str_slice("(?=foo)bar")), RegexError.Oom), read RegexError.UnsupportedFeature))
+    expect(Eq.eq(read unwrap_err_or(compile(str_slice("a{5000}")), RegexError.Oom), read RegexError.PatternTooLarge))
+}

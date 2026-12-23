@@ -239,7 +239,8 @@ def main() -> int:
         by_mod = {m["module"]: m for m in sdata["modules"]}
         assert set(by_mod.keys()) == {
             "Base64", "Cli", "Crypto", "Fmt", "Http", "Json",
-            "Log", "Math", "Path", "Sort", "Str", "Url", "Utf8",
+            "Log", "Math", "Path", "Rand", "Regex", "Sort",
+            "Str", "Time", "Url", "Utf8",
         }
         assert any(c["name"] == "PI" for c in by_mod["Math"]["consts"])
         assert any(

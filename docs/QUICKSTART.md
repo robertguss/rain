@@ -144,6 +144,9 @@ Inspect any standard library or dependency module directly from your terminal:
 rain doc std.Str
 rain doc std.Json
 rain doc std.Http
+rain doc std.Time
+rain doc std.Rand
+rain doc std.Regex
 ```
 
 ---
@@ -253,5 +256,5 @@ Rain `0.12.0` is an **experimental pre-1.0 release** (unbounded `0.<minor>.<patc
 3. **Reserved keywords:** `handle` and `close` are globally reserved keywords (`handle Net with ...`, `with ... close ...`), so identifiers like `fn close(...)` or field `handle` must use names such as `close_db` or `hid`.
 4. **No escaping heap closures, proc macros, or `build.rs`.** Non-capturing `fn(...)` and `extern "C" fn(...)` pointers are `Free` storable values, while capturing closures (`|x| => expr` and `|x| { ... }`) are stack/scope-bound and cannot be returned or stored in structs/containers (`R105`).
 5. **Linear container elements:** Move-only `Owned` types (`Bytes`, `List(T)`, `Map(K, V)`, `Set(K)`, `ByteBuf`, and structs/enums owning them) nest and auto-drop cleanly inside `List(T)` / `Map(K, V)` / `Arena(T)` / `Pool(T)`, while `Linear` handles (`Arena`, `FrozenArena`, `Pool`, `File`, `Dir`, `TcpStream`, custom `linear struct`s) remain explicitly scoped via `with ... close` / `defer` / `errdefer` rather than stored inside dynamic containers (`R303`).
-6. **Networking & TLS:** `std.Http` implements HTTP/1.1 (no HTTP/2 or QUIC). TLS 1.3 currently ships as an audited OpenSSL 3 FFI kit under [`examples/tls_kit/`](../examples/tls_kit/); `rain sim` runs TLS workloads over a deterministic plaintext transport while native runs exercise real OpenSSL 3 TLS 1.3.
+6. **Networking & TLS:** `std.Http` implements HTTP/1.1 (including concurrent `Evented` fiber `serve_concurrent`, keep-alive pipelining, Slowloris/idle deadlines, custom headers, and linear `HttpConn` bounded streaming request/chunked response bodies; no HTTP/2 or QUIC). TLS 1.3 currently ships as an audited OpenSSL 3 FFI kit under [`examples/tls_kit/`](../examples/tls_kit/); `rain sim` runs TLS workloads over a deterministic plaintext transport while native runs exercise real OpenSSL 3 TLS 1.3.
 7. **Formal verification trust boundary:** Rain's `38` Lean 4 theorems, `2` TLA+ TLC models, and multi-module `--emit-certs` Wuffs/LUF proofs verify abstract models and per-site arithmetic/bounds deductions; the zero-dependency C17 compiler (`src/`) and runtime (`runtime/`) remain in the trusted computing base (verified under ASan, UBSan, TSan, and mutation-tested VOPR).

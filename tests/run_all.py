@@ -5515,7 +5515,8 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
             [sys.executable, str(RAIN_CLI), "test", "--sanitize", mod_path],
             env=env,
         )
-        if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
+        want_pass = "2 passed, 0 failed" if mod_path == "std/http.rain" else "1 passed, 0 failed"
+        if tr.returncode != 0 or want_pass not in tr.stdout:
             raise AssertionError(f"v06c test {mod_path} failed: {tr.stdout}\n{tr.stderr}")
 
     sr = run_cmd(
@@ -5916,6 +5917,9 @@ def check_phase2_typed_errors_and_map_err(cache_dir: pathlib.Path) -> None:
         "std/json.rain": "pub enum JsonError",
         "std/log.rain": "pub enum LogError",
         "std/path.rain": "pub enum PathError",
+        "std/rand.rain": "pub enum RandError",
+        "std/regex.rain": "pub enum RegexError",
+        "std/time.rain": "pub enum TimeError",
         "std/url.rain": "pub enum UrlError",
         "std/utf8.rain": "pub enum Utf8Error",
         "examples/tls_kit/tls.rain": "pub enum TlsError",
@@ -6076,7 +6080,8 @@ def prewarm_seed_cache(seed_cache: pathlib.Path, workers: int) -> None:
 
     std_mods = [
         "Base64", "Cli", "Crypto", "Fmt", "Http", "Json",
-        "Log", "Math", "Path", "Sort", "Url", "Utf8",
+        "Log", "Math", "Path", "Rand", "Regex", "Sort",
+        "Str", "Time", "Url", "Utf8",
     ]
     stub_dir = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-std-"))
     try:
@@ -6279,6 +6284,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr25_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr26_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr27_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr28_*.py"))
         scale_suite = "pr8_phase2_scale.py"
         parallel_suites = [s for s in suites if s != scale_suite]
         heavy_first = [
@@ -6306,6 +6312,7 @@ def main() -> int:
             "pr25_phase1d_expr_fnptr_derive.py",
             "pr26_phase2a_generalized_ffi.py",
             "pr27_phase2b_embeddable_c_lib.py",
+            "pr28_phase2c_stdlib_and_http.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",

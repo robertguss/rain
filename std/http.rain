@@ -1040,15 +1040,10 @@ fn shift_buf_prefix(rx: inout ByteBuf, consumed: Int) -> Result(Unit, HttpError)
         buf_clear(inout rx)
         return ok(())
     }
-    let rem = cur -% consumed
-    with var tmp = try map_err(buf_new(rem +% 1), http_oom) {
-        let sl = try map_err(buf_slice(read rx, consumed, rem), http_oom)
-        try map_err(buf_append_slice(inout tmp, sl), http_oom)
-        buf_clear(inout rx)
-        let tsl = try map_err(buf_slice(read tmp, 0, rem), http_oom)
-        try map_err(buf_append_slice(inout rx, tsl), http_oom)
-    } close buf_free(take tmp)
-    return ok(())
+    if consumed <= 0 {
+        return ok(())
+    }
+    return map_err(buf_consume_front(inout rx, consumed), http_oom)
 }
 
 struct ParsedReqOwned {
@@ -1335,6 +1330,957 @@ pub fn serve(listener: read TcpListener, max_conns: Int, max_reqs_per_conn: Int,
         c = c +% 1
     }
     return ok(total)
+}
+
+pub fn is_timeout(e: read HttpError) -> Bool {
+    match read e {
+        HttpError.Io(c) => {
+            return c == 12
+        }
+        _ => {
+            return false
+        }
+    }
+}
+
+pub value struct HttpServerConfig {
+    max_conns: Int,
+    max_active_conns: Int,
+    max_reqs_per_conn: Int,
+    max_body_bytes: Int,
+    accept_timeout_ms: Int,
+    idle_timeout_ms: Int,
+    read_timeout_ms: Int,
+    write_timeout_ms: Int
+}
+
+pub fn default_server_config() -> HttpServerConfig {
+    return HttpServerConfig { max_conns: 1024, max_active_conns: 128, max_reqs_per_conn: 64, max_body_bytes: DEFAULT_MAX_HTTP_WIRE, accept_timeout_ms: 0, idle_timeout_ms: 5000, read_timeout_ms: 2000, write_timeout_ms: 2000 }
+}
+
+pub struct HttpReq {
+    method: Bytes,
+    target: Bytes,
+    version_minor: Int,
+    headers_block: Bytes,
+    body: ByteBuf,
+    content_length: Int,
+    is_chunked: Bool,
+    keep_alive: Bool
+}
+
+pub struct HttpResp {
+    status: Int,
+    content_type: Bytes,
+    headers: List(HttpHeader),
+    body: ByteBuf,
+    close_conn: Bool
+}
+
+pub struct HttpReqHead {
+    eof: Bool,
+    method: Bytes,
+    target: Bytes,
+    version_minor: Int,
+    headers_block: Bytes,
+    content_length: Int,
+    is_chunked: Bool,
+    keep_alive: Bool
+}
+
+pub linear struct HttpConn {
+    stream: TcpStream,
+    rx: ByteBuf,
+    cfg: HttpServerConfig,
+    body_mode: Int,
+    body_rem: Int,
+    body_read: Int,
+    req_deadline_ms: Int,
+    served_reqs: Int,
+    keep_alive: Bool,
+    chunked_resp_open: Bool
+}
+
+pub fn req_header_from[r, s](req: read[r] HttpReq, name: Slice(s), start_pos: Int) -> Result(HttpHeaderMatch(r), HttpError) {
+    let hb = try map_err(bytes_slice(read req.headers_block, 0, bytes_len(read req.headers_block)), http_oom)
+    return header_get_from(hb, name, start_pos)
+}
+
+pub fn req_header[r, s](req: read[r] HttpReq, name: Slice(s)) -> Result(Slice(r), HttpError) {
+    let m = try req_header_from(read req, name, 0)
+    return ok(m.val)
+}
+
+pub fn req_body_slice[r](req: read[r] HttpReq) -> Result(Slice(r), HttpError) {
+    return map_err(buf_slice(read req.body, 0, buf_len(read req.body)), http_oom)
+}
+
+pub fn head_header_from[r, s](head: read[r] HttpReqHead, name: Slice(s), start_pos: Int) -> Result(HttpHeaderMatch(r), HttpError) {
+    let hb = try map_err(bytes_slice(read head.headers_block, 0, bytes_len(read head.headers_block)), http_oom)
+    return header_get_from(hb, name, start_pos)
+}
+
+pub fn head_header[r, s](head: read[r] HttpReqHead, name: Slice(s)) -> Result(Slice(r), HttpError) {
+    let m = try head_header_from(read head, name, 0)
+    return ok(m.val)
+}
+
+pub fn resp_set_status(res: inout HttpResp, status: Int) -> Unit {
+    res.status = status
+}
+
+pub fn resp_set_content_type(res: inout HttpResp, content_type: Bytes) -> Unit {
+    res.content_type = content_type
+}
+
+pub fn resp_set_close(res: inout HttpResp, close_conn: Bool) -> Unit {
+    res.close_conn = close_conn
+}
+
+pub fn resp_add_header(res: inout HttpResp, name: Bytes, val: Bytes) -> Result(Unit, HttpError) {
+    try validate_header_pair(read name, read val, false)
+    _ = try map_err(list_push(inout res.headers, HttpHeader { name: name, val: val }), http_oom)
+    return ok(())
+}
+
+pub fn resp_write_bytes(res: inout HttpResp, data: read Bytes) -> Result(Unit, HttpError) {
+    return map_err(buf_append_bytes(inout res.body, read data), http_oom)
+}
+
+pub fn resp_write_slice[r](res: inout HttpResp, data: Slice(r)) -> Result(Unit, HttpError) {
+    return map_err(buf_append_slice(inout res.body, data), http_oom)
+}
+
+fn clamp_sock_timeout(ms: Int) -> Int {
+    if ms <= 0 {
+        return 0
+    }
+    if ms > 3600000 {
+        return 3600000
+    }
+    return ms
+}
+
+fn effective_max_body(cfg: HttpServerConfig) -> Int {
+    let hard_cap = MAX_HTTP_BUFFER -% MAX_HTTP_HEADERS
+    if cfg.max_body_bytes < 0 {
+        return 0
+    }
+    if cfg.max_body_bytes > hard_cap {
+        return hard_cap
+    }
+    return cfg.max_body_bytes
+}
+
+fn request_head_body_capped[r](raw: Slice(r), max_body: Int) -> Result(HttpReqView(r), HttpError) {
+    let n = slice_len(raw)
+    if n == 0 {
+        return err(HttpError.Incomplete)
+    }
+    var sp1 = 0
+    while sp1 < n and sp1 < MAX_HTTP_HEADERS {
+        let b = raw[sp1]
+        if b == 32 {
+            break
+        }
+        if not is_tchar(b) {
+            return err(HttpError.Malformed)
+        }
+        sp1 = sp1 +% 1
+    }
+    if sp1 >= MAX_HTTP_HEADERS {
+        return err(HttpError.PayloadTooLarge)
+    }
+    if sp1 >= n {
+        return err(HttpError.Incomplete)
+    }
+    if sp1 == 0 {
+        return err(HttpError.Malformed)
+    }
+    let t_start = sp1 +% 1
+    var sp2 = t_start
+    while sp2 < n and sp2 < MAX_HTTP_HEADERS {
+        let b = raw[sp2]
+        if b == 32 {
+            break
+        }
+        if b <= 32 or b >= 127 {
+            return err(HttpError.Malformed)
+        }
+        sp2 = sp2 +% 1
+    }
+    if sp2 >= MAX_HTTP_HEADERS {
+        return err(HttpError.PayloadTooLarge)
+    }
+    if sp2 >= n {
+        return err(HttpError.Incomplete)
+    }
+    if sp2 == t_start {
+        return err(HttpError.Malformed)
+    }
+    let v_start = sp2 +% 1
+    if v_start +% 10 > MAX_HTTP_HEADERS {
+        return err(HttpError.PayloadTooLarge)
+    }
+    if v_start +% 10 > n {
+        return err(check_partial_tail(raw, v_start))
+    }
+    if sbyte(raw, v_start) != 72 or sbyte(raw, v_start +% 1) != 84 or sbyte(raw, v_start +% 2) != 84 or sbyte(raw, v_start +% 3) != 80 or sbyte(raw, v_start +% 4) != 47 or sbyte(raw, v_start +% 5) != 49 or sbyte(raw, v_start +% 6) != 46 {
+        return err(HttpError.Malformed)
+    }
+    let v7 = sbyte(raw, v_start +% 7)
+    var minor = -1
+    if v7 == 49 {
+        minor = 1
+    } else if v7 == 48 {
+        minor = 0
+    } else {
+        return err(HttpError.Malformed)
+    }
+    if sbyte(raw, v_start +% 8) != 13 or sbyte(raw, v_start +% 9) != 10 {
+        return err(HttpError.Malformed)
+    }
+    let hb_start = v_start +% 10
+    let pass = try parse_headers_pass(raw, hb_start, true)
+    let hdr_end = pass.hdr_end
+    if minor == 1 and not pass.has_host {
+        return err(HttpError.Malformed)
+    }
+    if minor == 0 and pass.has_te {
+        return err(HttpError.Smuggling)
+    }
+    if pass.cl > max_body {
+        return err(HttpError.PayloadTooLarge)
+    }
+    let hb = ssub(raw, hb_start, hdr_end -% 2)
+    let total = hdr_end +% pass.cl
+    let ka = not pass.conn_close and (minor == 1 or pass.conn_keep)
+    return ok(HttpReqView { method: ssub(raw, 0, sp1), target: ssub(raw, t_start, sp2), version_minor: minor, headers_block: hb, body_offset: hdr_end, content_length: pass.cl, is_chunked: pass.has_te, keep_alive: ka, total_len: total })
+}
+
+fn recv_deadline(
+    s: read TcpStream,
+    rx: inout ByteBuf,
+    limit: Int,
+    deadline_ms: Int,
+    use_idle: Bool,
+    idle_ms: Int
+) -> Result(Int, HttpError) with Net, Clock {
+    if use_idle {
+        _ = tcp_set_timeout(read s, clamp_sock_timeout(idle_ms))
+        return recv_more(read s, inout rx, limit)
+    }
+    if deadline_ms > 0 {
+        let now = clock_now_ms()
+        if now >= deadline_ms {
+            return err(HttpError.Io(12))
+        }
+        let rem = deadline_ms -% now
+        _ = tcp_set_timeout(read s, clamp_sock_timeout(rem))
+        return recv_more(read s, inout rx, limit)
+    }
+    _ = tcp_set_timeout(read s, 0)
+    return recv_more(read s, inout rx, limit)
+}
+
+fn read_headers_timed(
+    s: read TcpStream,
+    rx: inout ByteBuf,
+    cfg: HttpServerConfig
+) -> Result(Int, HttpError) with Net, Clock {
+    var start = 0
+    var deadline_ms = 0
+    if buf_len(read rx) > 0 and cfg.read_timeout_ms > 0 {
+        deadline_ms = clock_now_ms() +% cfg.read_timeout_ms
+    }
+    while buf_len(read rx) <= MAX_HTTP_HEADERS {
+        let n = buf_len(read rx)
+        match buffered_header(read rx, start) {
+            ok(_) => {
+                if deadline_ms == 0 and cfg.read_timeout_ms > 0 {
+                    deadline_ms = clock_now_ms() +% cfg.read_timeout_ms
+                }
+                return ok(deadline_ms)
+            }
+            err(e) => {
+                if not Eq.eq(read e, read HttpError.Incomplete) {
+                    return err(e)
+                }
+            }
+        }
+        if n >= 3 {
+            start = n -% 3
+        }
+        let use_idle = n == 0
+        let got = try recv_deadline(read s, inout rx, MAX_HTTP_HEADERS, deadline_ms, use_idle, cfg.idle_timeout_ms)
+        if got == 0 {
+            if n == 0 {
+                return err(HttpError.Incomplete)
+            }
+            return err(HttpError.Malformed)
+        }
+        if use_idle and cfg.read_timeout_ms > 0 {
+            deadline_ms = clock_now_ms() +% cfg.read_timeout_ms
+        }
+    }
+    return err(HttpError.PayloadTooLarge)
+}
+
+fn read_to_timed(
+    s: read TcpStream,
+    rx: inout ByteBuf,
+    end: Int,
+    cap: Int,
+    deadline_ms: Int
+) -> Result(Unit, HttpError) with Net, Clock {
+    if end > cap {
+        return err(HttpError.PayloadTooLarge)
+    }
+    while buf_len(read rx) < end {
+        if try recv_deadline(read s, inout rx, end, deadline_ms, false, 0) == 0 {
+            return err(HttpError.Malformed)
+        }
+    }
+    return ok(())
+}
+
+fn read_payload_timed(
+    s: read TcpStream,
+    rx: inout ByteBuf,
+    off: Int,
+    total: Int,
+    chunked: Bool,
+    max_body: Int,
+    deadline_ms: Int
+) -> Result(Int, HttpError) with Net, Clock {
+    let wire_cap = if max_body <= MAX_HTTP_BUFFER -% off {
+        yield off +% max_body
+    } else {
+        yield MAX_HTTP_BUFFER
+    }
+    if chunked {
+        var pos = off
+        var decoded_sum = 0
+        while pos < wire_cap {
+            match buffered_chunk(read rx, pos) {
+                ok(c) => {
+                    if decoded_sum +% c.size > max_body or c.next_pos > wire_cap {
+                        return err(HttpError.PayloadTooLarge)
+                    }
+                    if c.size == 0 {
+                        try read_to_timed(read s, inout rx, c.next_pos, wire_cap, deadline_ms)
+                        return ok(c.next_pos)
+                    }
+                    try read_to_timed(read s, inout rx, c.next_pos, wire_cap, deadline_ms)
+                    let tail = try map_err(buf_slice(read rx, c.next_pos -% 2, 2), http_oom)
+                    if not slice_eq(tail, str_slice("\r\n")) {
+                        return err(HttpError.InvalidChunk)
+                    }
+                    decoded_sum = decoded_sum +% c.size
+                    pos = c.next_pos
+                }
+                err(e) => {
+                    if not Eq.eq(read e, read HttpError.Incomplete) {
+                        return err(e)
+                    }
+                    if try recv_deadline(read s, inout rx, wire_cap, deadline_ms, false, 0) == 0 {
+                        return err(HttpError.Malformed)
+                    }
+                }
+            }
+        }
+        return err(HttpError.PayloadTooLarge)
+    }
+    try read_to_timed(read s, inout rx, total, wire_cap, deadline_ms)
+    return ok(total)
+}
+
+struct ParsedFullMeta {
+    has_err: Bool,
+    err_val: HttpError,
+    method: Bytes,
+    target: Bytes,
+    version_minor: Int,
+    headers_block: Bytes,
+    body_offset: Int,
+    content_length: Int,
+    is_chunked: Bool,
+    keep_alive: Bool,
+    total_len: Int
+}
+
+fn full_meta_err(e: HttpError) -> ParsedFullMeta {
+    return ParsedFullMeta { has_err: true, err_val: e, method: "", target: "", version_minor: 1, headers_block: "", body_offset: 0, content_length: 0, is_chunked: false, keep_alive: false, total_len: 0 }
+}
+
+fn own_full_meta[r](sl: Slice(r), max_body: Int) -> Result(ParsedFullMeta, HttpError) {
+    let req = try request_head_body_capped(sl, max_body)
+    let mb = try map_err(bytes_from_slice(req.method), http_oom)
+    let tb = try map_err(bytes_from_slice(req.target), http_oom)
+    let hb = try map_err(bytes_from_slice(req.headers_block), http_oom)
+    return ok(ParsedFullMeta { has_err: false, err_val: HttpError.Incomplete, method: mb, target: tb, version_minor: req.version_minor, headers_block: hb, body_offset: req.body_offset, content_length: req.content_length, is_chunked: req.is_chunked, keep_alive: req.keep_alive, total_len: req.total_len })
+}
+
+fn parse_full_meta_isolated(rx: read ByteBuf, max_body: Int) -> Result(ParsedFullMeta, HttpError) {
+    let sl = try map_err(buf_slice(read rx, 0, buf_len(read rx)), http_oom)
+    let iso = isolate {
+        match own_full_meta(sl, max_body) {
+            ok(m) => {
+                yield m
+            }
+            err(e) => {
+                yield full_meta_err(e)
+            }
+        }
+    }
+    match iso {
+        ok(m) => {
+            if m.has_err {
+                return err(m.err_val)
+            }
+            return ok(m)
+        }
+        err(_) => {
+            return err(HttpError.Malformed)
+        }
+    }
+}
+
+fn send_error_timed(s: read TcpStream, status: Int, write_timeout_ms: Int) -> Result(Unit, HttpError) with Net {
+    _ = tcp_set_timeout(read s, clamp_sock_timeout(write_timeout_ms))
+    return send_bad_request(read s, status)
+}
+
+fn serve_one_configured(
+    s: read TcpStream,
+    rx: inout ByteBuf,
+    cfg: HttpServerConfig,
+    allow_keep: Bool,
+    handler: fn(read HttpReq, inout HttpResp) -> Unit
+) -> Result(Int, HttpError) with Net, Clock {
+    let max_body = effective_max_body(cfg)
+    let deadline_ms = try read_headers_timed(read s, inout rx, cfg)
+    let meta = try parse_full_meta_isolated(read rx, max_body)
+    let total = try read_payload_timed(read s, inout rx, meta.body_offset, meta.total_len, meta.is_chunked, max_body, deadline_ms)
+    var req_body = try map_err(buf_new(64), http_oom)
+    try copy_payload(read rx, meta.body_offset, total, meta.is_chunked, inout req_body)
+    let ParsedFullMeta { has_err: _, err_val: _, method: m_b, target: t_b, version_minor: vmin, headers_block: hb_b, body_offset: _, content_length: cl_v, is_chunked: is_ch, keep_alive: req_ka, total_len: _ } = meta
+    let head_only = bytes_eq(read m_b, "HEAD")
+    let req = HttpReq { method: m_b, target: t_b, version_minor: vmin, headers_block: hb_b, body: req_body, content_length: cl_v, is_chunked: is_ch, keep_alive: req_ka }
+    var resp = HttpResp { status: 200, content_type: "text/plain", headers: try map_err(list_new(HttpHeader, 4), http_oom), body: try map_err(buf_new(128), http_oom), close_conn: false }
+    handler(read req, inout resp)
+    let keep = allow_keep and req.keep_alive and not resp.close_conn
+    var wire = try map_err(buf_new(160), http_oom)
+    let body_sl = try map_err(buf_slice(read resp.body, 0, buf_len(read resp.body)), http_oom)
+    try write_response_headers_for(inout wire, resp.status, read resp.content_type, read resp.headers, body_sl, keep, head_only)
+    _ = tcp_set_timeout(read s, clamp_sock_timeout(cfg.write_timeout_ms))
+    _ = try map_err(tcp_send_buf(read s, read wire), http_io)
+    if keep {
+        return ok(total)
+    }
+    return ok(0)
+}
+
+pub fn serve_conn_with_config(
+    stream: read TcpStream,
+    cfg: HttpServerConfig,
+    handler: fn(read HttpReq, inout HttpResp) -> Unit
+) -> Result(Int, HttpError) with Net, Clock {
+    let max_reqs = if cfg.max_reqs_per_conn <= 0 {
+        yield 1
+    } else {
+        yield cfg.max_reqs_per_conn
+    }
+    var served = 0
+    var rx = try map_err(buf_new(4096), http_oom)
+    while served < max_reqs {
+        let was_idle = buf_len(read rx) == 0
+        match serve_one_configured(read stream, inout rx, cfg, served +% 1 < max_reqs, handler) {
+            ok(consumed) => {
+                served = served +% 1
+                if consumed == 0 or not is_ok(shift_buf_prefix(inout rx, consumed)) {
+                    break
+                }
+            }
+            err(e) => {
+                let idle_close = served > 0 and was_idle and (Eq.eq(read e, read HttpError.Incomplete) or is_timeout(read e))
+                if idle_close {
+                    break
+                }
+                match e {
+                    HttpError.Malformed => {
+                        let sent = send_error_timed(read stream, 400, cfg.write_timeout_ms)
+                        if not is_ok(sent) and served == 0 {
+                            return err(unwrap_err_or(sent, HttpError.Malformed))
+                        }
+                    }
+                    HttpError.Smuggling => {
+                        let sent = send_error_timed(read stream, 400, cfg.write_timeout_ms)
+                        if not is_ok(sent) and served == 0 {
+                            return err(unwrap_err_or(sent, HttpError.Smuggling))
+                        }
+                    }
+                    HttpError.InvalidChunk => {
+                        let sent = send_error_timed(read stream, 400, cfg.write_timeout_ms)
+                        if not is_ok(sent) and served == 0 {
+                            return err(unwrap_err_or(sent, HttpError.InvalidChunk))
+                        }
+                    }
+                    HttpError.InvalidUtf8 => {
+                        let sent = send_error_timed(read stream, 400, cfg.write_timeout_ms)
+                        if not is_ok(sent) and served == 0 {
+                            return err(unwrap_err_or(sent, HttpError.InvalidUtf8))
+                        }
+                    }
+                    HttpError.PayloadTooLarge => {
+                        let sent = send_error_timed(read stream, 413, cfg.write_timeout_ms)
+                        if not is_ok(sent) and served == 0 {
+                            return err(unwrap_err_or(sent, HttpError.PayloadTooLarge))
+                        }
+                    }
+                    HttpError.Incomplete => {
+                    }
+                    _ => {
+                        if served == 0 {
+                            return err(e)
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    return ok(served)
+}
+
+pub fn serve_concurrent[Ctx](
+    listener: read TcpListener,
+    cfg: HttpServerConfig,
+    ctx: Ctx,
+    handler: fn(Ctx, read HttpReq, inout HttpResp) -> Unit with Net + Clock + CownSync
+) -> Result(Int, HttpError) with Net, Clock {
+    if cfg.max_conns <= 0 {
+        return ok(0)
+    }
+    let max_active = if cfg.max_active_conns <= 0 {
+        yield 1
+    } else {
+        yield cfg.max_active_conns
+    }
+    let init_gate: [Int; 2] = [0, 0]
+    with cown gate = init_gate {
+        var accept_err = false
+        var fatal_err = HttpError.Incomplete
+        scope {
+            var c = 0
+            while c < cfg.max_conns {
+                when (inout gate) {
+                    if gate[0] >= max_active {
+                        retry
+                    }
+                    gate[0] = gate[0] +% 1
+                }
+                let acc_res = if cfg.accept_timeout_ms > 0 {
+                    yield tcp_accept_for(read listener, cfg.accept_timeout_ms)
+                } else {
+                    yield tcp_accept(read listener)
+                }
+                match acc_res {
+                    ok(conn) => {
+                        spawn [ctx, cfg, handler, gate, take conn] {
+                            var done_n = 0
+                            with s = conn {
+                                match serve_conn_with_config(read s, cfg, |req: read HttpReq, res: inout HttpResp| {
+                                    handler(ctx, read req, inout res)
+                                }) {
+                                    ok(n) => {
+                                        done_n = n
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            } close tcp_close_stream(take s)
+                            when (inout gate) {
+                                gate[0] = gate[0] -% 1
+                                gate[1] = gate[1] +% done_n
+                            }
+                        }
+                        c = c +% 1
+                    }
+                    err(code) => {
+                        when (inout gate) {
+                            gate[0] = gate[0] -% 1
+                        }
+                        if cfg.accept_timeout_ms > 0 and code == 12 {
+                            break
+                        }
+                        if c == 0 {
+                            accept_err = true
+                            fatal_err = HttpError.Io(code)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if accept_err {
+            return err(fatal_err)
+        }
+        let served_total = when (read gate) {
+            yield gate[1]
+        }
+        return ok(served_total)
+    }
+}
+
+pub fn conn_wrap(stream: take TcpStream, cfg: HttpServerConfig) -> Result(HttpConn, HttpError) with Net {
+    var s = stream
+    errdefer tcp_close_stream(take s)
+    let rx = try map_err(buf_new(4096), http_oom)
+    return ok(HttpConn { stream: s, rx: rx, cfg: cfg, body_mode: 0, body_rem: 0, body_read: 0, req_deadline_ms: 0, served_reqs: 0, keep_alive: true, chunked_resp_open: false })
+}
+
+pub fn conn_close(conn: take HttpConn) -> Unit with Net {
+    let HttpConn { stream: s, rx: rx_b, cfg: _, body_mode: _, body_rem: _, body_read: _, req_deadline_ms: _, served_reqs: _, keep_alive: _, chunked_resp_open: _ } = conn
+    buf_free(take rx_b)
+    tcp_close_stream(take s)
+}
+
+fn empty_req_head(eof: Bool) -> HttpReqHead {
+    return HttpReqHead { eof: eof, method: "", target: "", version_minor: 1, headers_block: "", content_length: 0, is_chunked: false, keep_alive: false }
+}
+
+pub fn conn_read_body_chunk(conn: inout HttpConn, out: inout ByteBuf, max_bytes: Int) -> Result(Int, HttpError) with Net, Clock {
+    if max_bytes <= 0 or conn.body_mode == 0 {
+        return ok(0)
+    }
+    let max_body = effective_max_body(conn.cfg)
+    if conn.body_mode == 1 {
+        if conn.body_rem <= 0 {
+            conn.body_mode = 0
+            return ok(0)
+        }
+        var want = max_bytes
+        if want > conn.body_rem {
+            want = conn.body_rem
+        }
+        if buf_len(read conn.rx) == 0 {
+            let step = if want > 65536 {
+                yield 65536
+            } else {
+                yield want
+            }
+            let got = try recv_deadline(read conn.stream, inout conn.rx, step, conn.req_deadline_ms, false, 0)
+            if got == 0 {
+                conn.keep_alive = false
+                return err(HttpError.Malformed)
+            }
+        }
+        var avail = buf_len(read conn.rx)
+        if avail > want {
+            avail = want
+        }
+        let sl = try map_err(buf_slice(read conn.rx, 0, avail), http_oom)
+        try map_err(buf_append_slice(inout out, sl), http_oom)
+        try shift_buf_prefix(inout conn.rx, avail)
+        conn.body_rem = conn.body_rem -% avail
+        conn.body_read = conn.body_read +% avail
+        if conn.body_rem <= 0 {
+            conn.body_mode = 0
+        }
+        return ok(avail)
+    }
+    while conn.body_mode == 2 {
+        if conn.body_rem == -1 {
+            while true {
+                let sl = try map_err(buf_slice(read conn.rx, 0, buf_len(read conn.rx)), http_oom)
+                match line_stop(sl, 0) {
+                    ok(le) => {
+                        let csize = try chunk_size(ssub(sl, 0, le))
+                        if conn.body_read +% csize > max_body {
+                            conn.keep_alive = false
+                            return err(HttpError.PayloadTooLarge)
+                        }
+                        try shift_buf_prefix(inout conn.rx, le +% 2)
+                        if csize == 0 {
+                            conn.body_rem = -2
+                        } else {
+                            conn.body_rem = csize
+                        }
+                        break
+                    }
+                    err(e) => {
+                        if not Eq.eq(read e, read HttpError.Incomplete) {
+                            conn.keep_alive = false
+                            return err(e)
+                        }
+                        if try recv_deadline(read conn.stream, inout conn.rx, MAX_HTTP_HEADERS, conn.req_deadline_ms, false, 0) == 0 {
+                            conn.keep_alive = false
+                            return err(HttpError.Malformed)
+                        }
+                    }
+                }
+            }
+        }
+        if conn.body_rem == -2 {
+            while true {
+                let sl = try map_err(buf_slice(read conn.rx, 0, buf_len(read conn.rx)), http_oom)
+                match trailer_end(sl, 0) {
+                    ok(tend) => {
+                        try shift_buf_prefix(inout conn.rx, tend)
+                        conn.body_mode = 0
+                        conn.body_rem = 0
+                        return ok(0)
+                    }
+                    err(e) => {
+                        if not Eq.eq(read e, read HttpError.Incomplete) {
+                            conn.keep_alive = false
+                            return err(e)
+                        }
+                        if try recv_deadline(read conn.stream, inout conn.rx, MAX_HTTP_HEADERS, conn.req_deadline_ms, false, 0) == 0 {
+                            conn.keep_alive = false
+                            return err(HttpError.Malformed)
+                        }
+                    }
+                }
+            }
+        }
+        if conn.body_rem > 0 {
+            var want = max_bytes
+            if want > conn.body_rem {
+                want = conn.body_rem
+            }
+            if buf_len(read conn.rx) == 0 {
+                let step = if want +% 2 > 65536 {
+                    yield 65536
+                } else {
+                    yield want +% 2
+                }
+                if try recv_deadline(read conn.stream, inout conn.rx, step, conn.req_deadline_ms, false, 0) == 0 {
+                    conn.keep_alive = false
+                    return err(HttpError.Malformed)
+                }
+            }
+            var avail = buf_len(read conn.rx)
+            if avail > want {
+                avail = want
+            }
+            let sl = try map_err(buf_slice(read conn.rx, 0, avail), http_oom)
+            try map_err(buf_append_slice(inout out, sl), http_oom)
+            try shift_buf_prefix(inout conn.rx, avail)
+            conn.body_rem = conn.body_rem -% avail
+            conn.body_read = conn.body_read +% avail
+            if conn.body_rem == 0 {
+                while buf_len(read conn.rx) < 2 {
+                    if try recv_deadline(read conn.stream, inout conn.rx, 16, conn.req_deadline_ms, false, 0) == 0 {
+                        conn.keep_alive = false
+                        return err(HttpError.Malformed)
+                    }
+                }
+                let crlf = try map_err(buf_slice(read conn.rx, 0, 2), http_oom)
+                if not slice_eq(crlf, str_slice("\r\n")) {
+                    conn.keep_alive = false
+                    return err(HttpError.InvalidChunk)
+                }
+                try shift_buf_prefix(inout conn.rx, 2)
+                conn.body_rem = -1
+            }
+            return ok(avail)
+        }
+    }
+    return ok(0)
+}
+
+pub fn conn_next_head(conn: inout HttpConn) -> Result(HttpReqHead, HttpError) with Net, Clock {
+    let max_reqs = if conn.cfg.max_reqs_per_conn <= 0 {
+        yield 1
+    } else {
+        yield conn.cfg.max_reqs_per_conn
+    }
+    if conn.chunked_resp_open or conn.served_reqs >= max_reqs or (conn.served_reqs > 0 and not conn.keep_alive) {
+        return ok(empty_req_head(true))
+    }
+    if conn.body_mode != 0 {
+        var drain = try map_err(buf_new(512), http_oom)
+        while conn.body_mode != 0 {
+            buf_clear(inout drain)
+            _ = try conn_read_body_chunk(inout conn, inout drain, 4096)
+        }
+    }
+    let was_idle = buf_len(read conn.rx) == 0
+    let deadline_ms = match read_headers_timed(read conn.stream, inout conn.rx, conn.cfg) {
+        ok(dl) => {
+            yield dl
+        }
+        err(e) => {
+            if conn.served_reqs > 0 and was_idle and (Eq.eq(read e, read HttpError.Incomplete) or is_timeout(read e)) {
+                conn.keep_alive = false
+                return ok(empty_req_head(true))
+            }
+            conn.keep_alive = false
+            return err(e)
+        }
+    }
+    let max_body = effective_max_body(conn.cfg)
+    let meta = match parse_full_meta_isolated(read conn.rx, max_body) {
+        ok(m) => {
+            yield m
+        }
+        err(e) => {
+            conn.keep_alive = false
+            if Eq.eq(read e, read HttpError.PayloadTooLarge) {
+                _ = send_error_timed(read conn.stream, 413, conn.cfg.write_timeout_ms)
+            } else {
+                _ = send_error_timed(read conn.stream, 400, conn.cfg.write_timeout_ms)
+            }
+            return err(e)
+        }
+    }
+    try shift_buf_prefix(inout conn.rx, meta.body_offset)
+    let ParsedFullMeta { has_err: _, err_val: _, method: m_b, target: t_b, version_minor: vmin, headers_block: hb_b, body_offset: _, content_length: cl_v, is_chunked: is_ch, keep_alive: ka_v, total_len: _ } = meta
+    conn.req_deadline_ms = deadline_ms
+    conn.body_read = 0
+    if is_ch {
+        conn.body_mode = 2
+        conn.body_rem = -1
+    } else if cl_v > 0 {
+        conn.body_mode = 1
+        conn.body_rem = cl_v
+    } else {
+        conn.body_mode = 0
+        conn.body_rem = 0
+    }
+    let allow_more = conn.served_reqs +% 1 < max_reqs
+    conn.keep_alive = allow_more and ka_v
+    conn.served_reqs = conn.served_reqs +% 1
+    return ok(HttpReqHead { eof: false, method: m_b, target: t_b, version_minor: vmin, headers_block: hb_b, content_length: cl_v, is_chunked: is_ch, keep_alive: conn.keep_alive })
+}
+
+pub fn conn_write_response(
+    conn: inout HttpConn,
+    status: Int,
+    content_type: read Bytes,
+    headers: read List(HttpHeader),
+    body: read Bytes,
+    close_conn: Bool
+) -> Result(Unit, HttpError) with Net {
+    if conn.chunked_resp_open {
+        return err(HttpError.Malformed)
+    }
+    if close_conn {
+        conn.keep_alive = false
+    }
+    var wire = try map_err(buf_new(160), http_oom)
+    let sl = try map_err(bytes_slice(read body, 0, bytes_len(read body)), http_oom)
+    try write_response_headers_for(inout wire, status, read content_type, read headers, sl, conn.keep_alive, false)
+    _ = tcp_set_timeout(read conn.stream, clamp_sock_timeout(conn.cfg.write_timeout_ms))
+    _ = try map_err(tcp_send_buf(read conn.stream, read wire), http_io)
+    return ok(())
+}
+
+fn append_hex_len(out: inout ByteBuf, val: Int) -> Result(Unit, HttpError) {
+    let hex = str_slice("0123456789abcdef")
+    if val <= 0 {
+        try map_err(buf_push_byte(inout out, 48), http_oom)
+        return ok(())
+    }
+    var digits: [u8; 16] = [0; 16]
+    var n = 0
+    var cur = val
+    while cur > 0 and n < 16 {
+        let nib = cur & 15
+        digits[n] = truncate(u8, hex[nib])
+        n = n +% 1
+        cur = cur >> 4
+    }
+    var idx = n -% 1
+    while idx >= 0 {
+        if idx < 16 {
+            try map_err(buf_push_byte(inout out, i64(digits[idx])), http_oom)
+        }
+        idx = idx -% 1
+    }
+    return ok(())
+}
+
+pub fn conn_begin_chunked_response(
+    conn: inout HttpConn,
+    status: Int,
+    content_type: read Bytes,
+    headers: read List(HttpHeader),
+    close_conn: Bool
+) -> Result(Unit, HttpError) with Net {
+    if conn.chunked_resp_open or status < 200 or status > 599 or status == 204 or status == 304 {
+        return err(HttpError.Malformed)
+    }
+    let ct = try map_err(bytes_slice(read content_type, 0, bytes_len(read content_type)), http_oom)
+    var i = 0
+    while i < slice_len(ct) {
+        if not field_byte(sbyte(ct, i)) {
+            return err(HttpError.Malformed)
+        }
+        i = i +% 1
+    }
+    try validate_custom_headers(read headers, false)
+    if close_conn {
+        conn.keep_alive = false
+    }
+    var wire = try map_err(buf_new(160), http_oom)
+    try map_err(buf_append_bytes(inout wire, "HTTP/1.1 "), http_oom)
+    try map_err(buf_append_int(inout wire, status), http_oom)
+    try map_err(buf_append_bytes(inout wire, " "), http_oom)
+    let phrase = reason_phrase(status)
+    try map_err(buf_append_bytes(inout wire, read phrase), http_oom)
+    try map_err(buf_append_bytes(inout wire, "\r\nContent-Type: "), http_oom)
+    try map_err(buf_append_bytes(inout wire, read content_type), http_oom)
+    let hn = list_len(read headers)
+    for hi in 0 .. hn {
+        let h = try map_err(list_get(read headers, hi), http_oom)
+        try map_err(buf_append_bytes(inout wire, "\r\n"), http_oom)
+        try map_err(buf_append_bytes(inout wire, read h.name), http_oom)
+        try map_err(buf_append_bytes(inout wire, ": "), http_oom)
+        try map_err(buf_append_bytes(inout wire, read h.val), http_oom)
+    }
+    try map_err(buf_append_bytes(inout wire, "\r\nTransfer-Encoding: chunked"), http_oom)
+    if conn.keep_alive {
+        try map_err(buf_append_bytes(inout wire, "\r\nConnection: keep-alive\r\n\r\n"), http_oom)
+    } else {
+        try map_err(buf_append_bytes(inout wire, "\r\nConnection: close\r\n\r\n"), http_oom)
+    }
+    _ = tcp_set_timeout(read conn.stream, clamp_sock_timeout(conn.cfg.write_timeout_ms))
+    _ = try map_err(tcp_send_buf(read conn.stream, read wire), http_io)
+    conn.chunked_resp_open = true
+    return ok(())
+}
+
+pub fn conn_write_chunk[r](conn: inout HttpConn, chunk: Slice(r)) -> Result(Unit, HttpError) with Net {
+    if not conn.chunked_resp_open {
+        return err(HttpError.Malformed)
+    }
+    let n = slice_len(chunk)
+    if n <= 0 {
+        return ok(())
+    }
+    var wire = try map_err(buf_new(n +% 24), http_oom)
+    try append_hex_len(inout wire, n)
+    try map_err(buf_append_bytes(inout wire, "\r\n"), http_oom)
+    try map_err(buf_append_slice(inout wire, chunk), http_oom)
+    try map_err(buf_append_bytes(inout wire, "\r\n"), http_oom)
+    _ = tcp_set_timeout(read conn.stream, clamp_sock_timeout(conn.cfg.write_timeout_ms))
+    _ = try map_err(tcp_send_buf(read conn.stream, read wire), http_io)
+    return ok(())
+}
+
+pub fn conn_end_chunked_response(conn: inout HttpConn) -> Result(Unit, HttpError) with Net {
+    if not conn.chunked_resp_open {
+        return err(HttpError.Malformed)
+    }
+    conn.chunked_resp_open = false
+    var wire = try map_err(buf_new(8), http_oom)
+    try map_err(buf_append_bytes(inout wire, "0\r\n\r\n"), http_oom)
+    _ = tcp_set_timeout(read conn.stream, clamp_sock_timeout(conn.cfg.write_timeout_ms))
+    _ = try map_err(tcp_send_buf(read conn.stream, read wire), http_io)
+    return ok(())
 }
 
 fn host_literal(host: read Bytes) -> Result(Bool, HttpError) {
@@ -1675,4 +2621,64 @@ test "http_rfc9112_smuggling_and_chunked" {
             expect(false)
         }
     }
+}
+
+test "http_server_config_headers_and_timeout_helpers" {
+    let cfg = default_server_config()
+    expect_eq(cfg.max_conns, 1024)
+    expect_eq(cfg.max_active_conns, 128)
+    expect_eq(cfg.max_reqs_per_conn, 64)
+    expect_eq(cfg.idle_timeout_ms, 5000)
+    expect_eq(cfg.read_timeout_ms, 2000)
+    expect_eq(cfg.write_timeout_ms, 2000)
+    let t_err = HttpError.Io(12)
+    let other_io = HttpError.Io(5)
+    expect(is_timeout(read t_err))
+    expect(not is_timeout(read other_io))
+    expect(not is_timeout(read HttpError.Malformed))
+    var req_b = try buf_new(16)
+    try buf_append_bytes(inout req_b, "{\"ok\":true}")
+    let req = HttpReq { method: "POST", target: "/items", version_minor: 1, headers_block: "Host: api.rain\r\nX-Token: secret-1\r\nX-Tag: alpha\r\nx-tag: beta", body: req_b, content_length: 11, is_chunked: false, keep_alive: true }
+    let tok = try map_err(req_header(read req, str_slice("x-token")), http_err_code)
+    expect(slice_eq(tok, str_slice("secret-1")))
+    let tag1 = try map_err(req_header_from(read req, str_slice("X-Tag"), 0), http_err_code)
+    expect(slice_eq(tag1.val, str_slice("alpha")))
+    let tag2 = try map_err(req_header_from(read req, str_slice("X-Tag"), tag1.next_pos), http_err_code)
+    expect(slice_eq(tag2.val, str_slice("beta")))
+    let bsl = try map_err(req_body_slice(read req), http_err_code)
+    expect(slice_eq(bsl, str_slice("{\"ok\":true}")))
+    let head = HttpReqHead { eof: false, method: "GET", target: "/stream", version_minor: 1, headers_block: "Host: api.rain\r\nAccept: text/event-stream", content_length: 0, is_chunked: true, keep_alive: true }
+    let acc = try map_err(head_header(read head, str_slice("accept")), http_err_code)
+    expect(slice_eq(acc, str_slice("text/event-stream")))
+    var hdrs = try list_new(HttpHeader, 4)
+    var rbody = try buf_new(32)
+    var resp = HttpResp { status: 200, content_type: "text/plain", headers: hdrs, body: rbody, close_conn: false }
+    resp_set_status(inout resp, 201)
+    resp_set_content_type(inout resp, "application/json")
+    resp_set_close(inout resp, true)
+    try map_err(resp_add_header(inout resp, "X-Request-Id", "req-42"), http_err_code)
+    expect(Eq.eq(read unwrap_err_or(resp_add_header(inout resp, "Content-Length", "99"), HttpError.Oom), read HttpError.Malformed))
+    expect(Eq.eq(read unwrap_err_or(resp_add_header(inout resp, "Transfer-Encoding", "chunked"), HttpError.Oom), read HttpError.Malformed))
+    expect(Eq.eq(read unwrap_err_or(resp_add_header(inout resp, "Connection", "close"), HttpError.Oom), read HttpError.Malformed))
+    expect(Eq.eq(read unwrap_err_or(resp_add_header(inout resp, "X-Bad", "a\r\nb"), HttpError.Oom), read HttpError.Malformed))
+    try map_err(resp_write_bytes(inout resp, "{\"id\":42}"), http_err_code)
+    var wire = try buf_new(256)
+    let rsl = try buf_slice(read resp.body, 0, buf_len(read resp.body))
+    try map_err(write_response_headers_for(inout wire, resp.status, read resp.content_type, read resp.headers, rsl, not resp.close_conn, false), http_err_code)
+    let wsl = try buf_slice(read wire, 0, buf_len(read wire))
+    let pres = try map_err(parse_response(wsl), http_err_code)
+    expect_eq(pres.status, 201)
+    let rid = try map_err(header_get(pres.headers_block, str_slice("x-request-id")), http_err_code)
+    expect(slice_eq(rid, str_slice("req-42")))
+    var hex_b = try buf_new(16)
+    try map_err(append_hex_len(inout hex_b, 0), http_err_code)
+    try buf_append_bytes(inout hex_b, ",")
+    try map_err(append_hex_len(inout hex_b, 255), http_err_code)
+    try buf_append_bytes(inout hex_b, ",")
+    try map_err(append_hex_len(inout hex_b, 4096), http_err_code)
+    let hsl = try buf_slice(read hex_b, 0, buf_len(read hex_b))
+    expect(slice_eq(hsl, str_slice("0,ff,1000")))
+    try map_err(shift_buf_prefix(inout hex_b, 5), http_err_code)
+    let hsl2 = try buf_slice(read hex_b, 0, buf_len(read hex_b))
+    expect(slice_eq(hsl2, str_slice("1000")))
 }

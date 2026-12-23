@@ -1,0 +1,301 @@
+module Rand
+
+derive(Eq)
+pub enum RandError {
+    InvalidRange,
+    Oom
+}
+
+derive(Clone)
+pub value struct Rng {
+    key: [u32; 8],
+    counter: u64,
+    block: [u32; 16],
+    word_idx: Int
+}
+
+fn rand_oom(code: Int) -> RandError {
+    _ = code
+    return RandError.Oom
+}
+
+fn rotl32(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> (32 -% n))
+}
+
+fn splitmix64_next(state: inout u64) -> u64 {
+    state = state +% 0x9e3779b97f4a7c15
+    var z = state
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    return z ^ (z >> 31)
+}
+
+fn qround(w: inout [u32; 16], ia: Int, ib: Int, ic: Int, id: Int) -> Unit {
+    if ia >= 0 and ia < 16 and ib >= 0 and ib < 16 and ic >= 0 and ic < 16 and id >= 0 and id < 16 {
+        var a = w[ia]
+        var b = w[ib]
+        var c = w[ic]
+        var d = w[id]
+        a = a +% b
+        d = rotl32(d ^ a, 16)
+        c = c +% d
+        b = rotl32(b ^ c, 12)
+        a = a +% b
+        d = rotl32(d ^ a, 8)
+        c = c +% d
+        b = rotl32(b ^ c, 7)
+        w[ia] = a
+        w[ib] = b
+        w[ic] = c
+        w[id] = d
+    }
+}
+
+fn chacha8_refill(rng: inout Rng) -> Unit {
+    var init: [u32; 16] = [0; 16]
+    init[0] = 0x61707865
+    init[1] = 0x3320646e
+    init[2] = 0x79622d32
+    init[3] = 0x6b206574
+    for i in 0 .. 8 {
+        init[4 + i] = rng.key[i]
+    }
+    init[12] = truncate(u32, rng.counter)
+    init[13] = truncate(u32, rng.counter >> 32)
+    init[14] = 0
+    init[15] = 0
+    var work = init
+    for round in 0 .. 4 {
+        _ = round
+        qround(inout work, 0, 4, 8, 12)
+        qround(inout work, 1, 5, 9, 13)
+        qround(inout work, 2, 6, 10, 14)
+        qround(inout work, 3, 7, 11, 15)
+        qround(inout work, 0, 5, 10, 15)
+        qround(inout work, 1, 6, 11, 12)
+        qround(inout work, 2, 7, 8, 13)
+        qround(inout work, 3, 4, 9, 14)
+    }
+    for i in 0 .. 16 {
+        rng.block[i] = work[i] +% init[i]
+    }
+    rng.counter = rng.counter +% 1
+    rng.word_idx = 0
+}
+
+fn init_from_words(words: [u32; 8]) -> Rng {
+    var rng = Rng { key: words, counter: 0, block: [0; 16], word_idx: 16 }
+    chacha8_refill(inout rng)
+    return rng
+}
+
+pub fn from_key(key: [u8; 32]) -> Rng {
+    var words: [u32; 8] = [0; 8]
+    for i in 0 .. 8 {
+        let base = i * 4
+        let b0 = u32(key[base])
+        let b1 = u32(key[base + 1])
+        let b2 = u32(key[base + 2])
+        let b3 = u32(key[base + 3])
+        words[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+    return init_from_words(words)
+}
+
+pub fn from_seed(seed: u64) -> Rng {
+    var st = seed
+    var words: [u32; 8] = [0; 8]
+    for i in 0 .. 4 {
+        let w = splitmix64_next(inout st)
+        words[i * 2] = truncate(u32, w)
+        words[(i * 2) + 1] = truncate(u32, w >> 32)
+    }
+    return init_from_words(words)
+}
+
+pub fn from_entropy() -> Rng with Entropy {
+    var words: [u32; 8] = [0; 8]
+    for i in 0 .. 4 {
+        let w = truncate(u64, entropy_u64())
+        words[i * 2] = truncate(u32, w)
+        words[(i * 2) + 1] = truncate(u32, w >> 32)
+    }
+    return init_from_words(words)
+}
+
+pub fn next_u32(rng: inout Rng) -> u32 {
+    if rng.word_idx < 0 or rng.word_idx >= 16 {
+        chacha8_refill(inout rng)
+    }
+    let idx = rng.word_idx
+    if idx >= 0 and idx < 16 {
+        let val = rng.block[idx]
+        rng.word_idx = idx +% 1
+        return val
+    }
+    return 0
+}
+
+pub fn next_u64(rng: inout Rng) -> u64 {
+    let lo = u64(next_u32(inout rng))
+    let hi = u64(next_u32(inout rng))
+    return lo | (hi << 32)
+}
+
+pub fn next_bool(rng: inout Rng) -> Bool {
+    return (next_u32(inout rng) & 1) == 1
+}
+
+pub fn next_f64(rng: inout Rng) -> f64 {
+    let mant = next_u64(inout rng) >> 11
+    return f64(mant) * 1.1102230246251565e-16
+}
+
+fn bitmask_u64(max_inclusive: u64) -> u64 {
+    var m = max_inclusive
+    m = m | (m >> 1)
+    m = m | (m >> 2)
+    m = m | (m >> 4)
+    m = m | (m >> 8)
+    m = m | (m >> 16)
+    m = m | (m >> 32)
+    return m
+}
+
+fn draw_below_nonzero(rng: inout Rng, bound: u64) -> u64 {
+    if bound <= 1 {
+        return 0
+    }
+    let mask = bitmask_u64(bound -% 1)
+    while true {
+        let cand = next_u64(inout rng) & mask
+        if cand < bound {
+            return cand
+        }
+    }
+    return 0
+}
+
+pub fn below_u64(rng: inout Rng, bound: u64) -> Result(u64, RandError) {
+    if bound == 0 {
+        return err(RandError.InvalidRange)
+    }
+    return ok(draw_below_nonzero(inout rng, bound))
+}
+
+pub fn range_int(rng: inout Rng, lo: Int, hi: Int) -> Result(Int, RandError) {
+    if lo >= hi {
+        return err(RandError.InvalidRange)
+    }
+    let span = truncate(u64, hi) -% truncate(u64, lo)
+    let off = draw_below_nonzero(inout rng, span)
+    return ok(lo +% truncate(i64, off))
+}
+
+pub fn choose_index(rng: inout Rng, len: Int) -> Result(Int, RandError) {
+    if len <= 0 {
+        return err(RandError.InvalidRange)
+    }
+    return range_int(inout rng, 0, len)
+}
+
+pub fn fill_buf(rng: inout Rng, out: inout ByteBuf, len: Int) -> Result(Int, RandError) {
+    if len < 0 {
+        return err(RandError.InvalidRange)
+    }
+    var rem = len
+    while rem >= 4 {
+        let w = next_u32(inout rng)
+        try map_err(buf_push_byte(inout out, i64(w & 0xff)), rand_oom)
+        try map_err(buf_push_byte(inout out, i64((w >> 8) & 0xff)), rand_oom)
+        try map_err(buf_push_byte(inout out, i64((w >> 16) & 0xff)), rand_oom)
+        try map_err(buf_push_byte(inout out, i64((w >> 24) & 0xff)), rand_oom)
+        rem = rem -% 4
+    }
+    if rem > 0 {
+        var tail = next_u32(inout rng)
+        while rem > 0 {
+            try map_err(buf_push_byte(inout out, i64(tail & 0xff)), rand_oom)
+            tail = tail >> 8
+            rem = rem -% 1
+        }
+    }
+    return ok(len)
+}
+
+pub fn shuffle[T](rng: inout Rng, xs: inout List(T)) -> Unit {
+    let n = list_len(read xs)
+    var i = n -% 1
+    while i > 0 {
+        let span = truncate(u64, i +% 1)
+        let z0: u64 = 0
+        let j = truncate(i64, unwrap_or(below_u64(inout rng, span), z0))
+        _ = list_swap(inout xs, i, j)
+        i = i -% 1
+    }
+}
+
+fn rand_err_code(e: RandError) -> Int {
+    match e {
+        RandError.InvalidRange => {
+            return 1
+        }
+        RandError.Oom => {
+            return 2
+        }
+    }
+}
+
+test "std rand chacha8 determinism, unbiased bounds, entropy, and owned shuffle" {
+    let zero_key: [u8; 32] = [0; 32]
+    var r_zero = from_key(zero_key)
+    expect_eq(i64(next_u32(inout r_zero)), i64(0x2fef003e))
+    expect_eq(i64(next_u32(inout r_zero)), i64(0xd6405f89))
+    var r_zbytes = from_key(zero_key)
+    var zbuf = try buf_new(16)
+    _ = try map_err(fill_buf(inout r_zbytes, inout zbuf, 8), rand_err_code)
+    let zsl = try buf_slice(read zbuf, 0, 8)
+    expect_eq(slice_len(zsl), 8)
+    if slice_len(zsl) == 8 {
+        expect_eq(zsl[0], 0x3e)
+        expect_eq(zsl[1], 0x00)
+        expect_eq(zsl[2], 0xef)
+        expect_eq(zsl[3], 0x2f)
+        expect_eq(zsl[4], 0x89)
+        expect_eq(zsl[5], 0x5f)
+        expect_eq(zsl[6], 0x40)
+        expect_eq(zsl[7], 0xd6)
+    }
+    var r1 = from_seed(42)
+    var r2 = from_seed(42)
+    var r3 = from_seed(43)
+    for k in 0 .. 40 {
+        _ = k
+        expect_eq(truncate(i64, next_u64(inout r1)), truncate(i64, next_u64(inout r2)))
+    }
+    expect(next_u64(inout r1) != next_u64(inout r3))
+    for k in 0 .. 100 {
+        _ = k
+        let fv = next_f64(inout r1)
+        expect(fv >= 0.0 and fv < 1.0)
+        let rv = try map_err(range_int(inout r1, -50, 50), rand_err_code)
+        expect(rv >= -50 and rv < 50)
+    }
+    expect(Eq.eq(read unwrap_err_or(below_u64(inout r1, 0), RandError.Oom), read RandError.InvalidRange))
+    expect(Eq.eq(read unwrap_err_or(range_int(inout r1, 10, 10), RandError.Oom), read RandError.InvalidRange))
+    var items = try list_new(Bytes, 8)
+    _ = try list_push(inout items, "alpha_owned_heap_item_00000001")
+    _ = try list_push(inout items, "beta_owned_heap_item_000000002")
+    _ = try list_push(inout items, "gamma_owned_heap_item_00000003")
+    _ = try list_push(inout items, "delta_owned_heap_item_00000004")
+    shuffle(inout r1, inout items)
+    expect_eq(list_len(read items), 4)
+    handle Entropy with MockEntropy {
+        entropy_mock_seed(777)
+        var e1 = from_entropy()
+        entropy_mock_seed(777)
+        var e2 = from_entropy()
+        expect_eq(truncate(i64, next_u64(inout e1)), truncate(i64, next_u64(inout e2)))
+    }
+}

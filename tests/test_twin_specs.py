@@ -1,11 +1,15 @@
+import datetime
 import json
+import math
 import os
 import pathlib
 import random
+import re
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, List, Tuple
 
 sys.dont_write_bytecode = True
@@ -40,6 +44,13 @@ fn sb[r](s: Slice(r), i: Int) -> Int {
         return s[i]
     }
     return 0
+}
+
+fn ssub[r](s: Slice(r), lo: Int, hi: Int) -> Slice(r) {
+    if lo >= 0 and lo <= hi and hi <= slice_len(s) {
+        return s[lo .. hi]
+    }
+    return s[0 .. 0]
 }
 
 fn read_u32_le[r](s: Slice(r), off: Int) -> Int {
@@ -161,6 +172,13 @@ fn sb[r](s: Slice(r), i: Int) -> Int {
         return s[i]
     }
     return 0
+}
+
+fn ssub[r](s: Slice(r), lo: Int, hi: Int) -> Slice(r) {
+    if lo >= 0 and lo <= hi and hi <= slice_len(s) {
+        return s[lo .. hi]
+    }
+    return s[0 .. 0]
 }
 
 fn read_u32_le[r](s: Slice(r), off: Int) -> Int {
@@ -1136,6 +1154,1110 @@ def run_derive_clone_json_twin(td: pathlib.Path, env: dict) -> int:
     return len(lines)
 
 
+PHASE2C_TWIN_RAIN = """module Phase2cTwinDriver
+
+import std.Time
+import std.Rand
+import std.Regex
+
+fn sb[r](s: Slice(r), i: Int) -> Int {
+    if i >= 0 and i < slice_len(s) {
+        return s[i]
+    }
+    return 0
+}
+
+fn ssub[r](s: Slice(r), lo: Int, hi: Int) -> Slice(r) {
+    if lo >= 0 and lo <= hi and hi <= slice_len(s) {
+        return s[lo .. hi]
+    }
+    return s[0 .. 0]
+}
+
+fn read_u32_le[r](s: Slice(r), off: Int) -> Int {
+    let b0 = sb(s, off)
+    let b1 = sb(s, off +% 1)
+    let b2 = sb(s, off +% 2)
+    let b3 = sb(s, off +% 3)
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn read_i64_le[r](s: Slice(r), off: Int) -> Int {
+    var acc: u64 = 0
+    var i = 0
+    while i < 8 {
+        let b = truncate(u64, sb(s, off +% i) & 255)
+        acc = acc | (b << truncate(u64, i *% 8))
+        i = i +% 1
+    }
+    return truncate(i64, acc)
+}
+
+fn append_hex[r](out: inout ByteBuf, s: Slice(r)) -> Result(Unit, Int) {
+    let hex = str_slice("0123456789abcdef")
+    let n = slice_len(s)
+    if n == 0 {
+        try buf_push_byte(inout out, 45)
+        return ok(())
+    }
+    var i = 0
+    while i < n {
+        let b = s[i]
+        try buf_push_byte(inout out, hex[(b >> 4) & 15])
+        try buf_push_byte(inout out, hex[b & 15])
+        i = i +% 1
+    }
+    return ok(())
+}
+
+fn run_time_corpus(path: read Bytes) -> Result(Int, Int) with Files {
+    var data = try file_read_buf(read path, 4194304)
+    let all = try buf_slice(read data, 0, buf_len(read data))
+    let total = slice_len(all)
+    var pos = 0
+    var line = try buf_new(256)
+    while pos +% 4 <= total {
+        let sz = read_u32_le(all, pos)
+        pos = pos +% 4
+        let end = pos +% sz
+        if pos < 0 or end < pos or end > total or sz < 1 {
+            return err(90)
+        }
+        buf_clear(inout line)
+        let tag = sb(all, pos)
+        if tag == 77 {
+            if sz != 9 {
+                return err(91)
+            }
+            let ms = read_i64_le(all, pos +% 1)
+            match Time.from_unix_ms(ms) {
+                ok(dt) => {
+                    let back = try map_err(Time.to_unix_ms(dt), |_| => 92)
+                    if back != ms {
+                        return err(93)
+                    }
+                    let wd = Time.weekday(ms)
+                    let doy = try map_err(Time.day_of_year(dt), |_| => 931)
+                    let fmt = try map_err(Time.format_rfc3339_ms(ms), |_| => 94)
+                    let fsl = try bytes_slice(read fmt, 0, bytes_len(read fmt))
+                    let reparsed = try map_err(Time.parse_rfc3339(fsl), |_| => 95)
+                    if reparsed.unix_ms != ms {
+                        return err(96)
+                    }
+                    let dfmt = try map_err(Time.format_date(dt), |_| => 97)
+                    let dsl = try bytes_slice(read dfmt, 0, bytes_len(read dfmt))
+                    let pd = try map_err(Time.parse_date(dsl), |_| => 98)
+                    let day_only = CivilDateTime {
+                        year: dt.year,
+                        month: dt.month,
+                        day: dt.day,
+                        hour: 0,
+                        minute: 0,
+                        second: 0,
+                        millisecond: 0
+                    }
+                    if not Eq.eq(read pd, read day_only) {
+                        return err(99)
+                    }
+                    try buf_append_slice(inout line, str_slice("OKM "))
+                    try buf_append_int(inout line, dt.year)
+                    try buf_push_byte(inout line, 32)
+                    try buf_append_int(inout line, dt.month)
+                    try buf_push_byte(inout line, 32)
+                    try buf_append_int(inout line, dt.day)
+                    try buf_push_byte(inout line, 32)
+                    try buf_append_int(inout line, dt.hour)
+                    try buf_push_byte(inout line, 32)
+                    try buf_append_int(inout line, dt.minute)
+                    try buf_push_byte(inout line, 32)
+                    try buf_append_int(inout line, dt.second)
+                    try buf_push_byte(inout line, 32)
+                    try buf_append_int(inout line, dt.millisecond)
+                    try buf_push_byte(inout line, 32)
+                    try buf_append_int(inout line, wd)
+                    try buf_push_byte(inout line, 32)
+                    try buf_append_int(inout line, doy)
+                    try buf_push_byte(inout line, 32)
+                    try buf_append_bytes(inout line, read fmt)
+                    try buf_push_byte(inout line, 32)
+                    try buf_append_bytes(inout line, read dfmt)
+                }
+                err(_) => {
+                    try buf_append_slice(inout line, str_slice("ERRM"))
+                }
+            }
+        } else {
+            let item = ssub(all, pos +% 1, end)
+            match Time.parse_rfc3339(item) {
+                ok(odt) => {
+                    let fmt = try map_err(Time.format_rfc3339_ms(odt.unix_ms), |_| => 101)
+                    try buf_append_slice(inout line, str_slice("OKS "))
+                    try buf_append_int(inout line, odt.unix_ms)
+                    try buf_push_byte(inout line, 32)
+                    try buf_append_bytes(inout line, read fmt)
+                }
+                err(_) => {
+                    try buf_append_slice(inout line, str_slice("ERRS"))
+                }
+            }
+        }
+        let osl = try buf_slice(read line, 0, buf_len(read line))
+        slice_print(osl)
+        pos = end
+    }
+    return ok(0)
+}
+
+fn emit_rng_sample(out: inout ByteBuf, rng: inout Rng, fill_n: Int) -> Result(Unit, Int) {
+    var i = 0
+    while i < 16 {
+        if i > 0 {
+            try buf_push_byte(inout out, 44)
+        }
+        try buf_append_u64(inout out, u64(Rand.next_u32(inout rng)))
+        i = i +% 1
+    }
+    try buf_push_byte(inout out, 32)
+    var j = 0
+    while j < 8 {
+        if j > 0 {
+            try buf_push_byte(inout out, 44)
+        }
+        try buf_append_u64(inout out, Rand.next_u64(inout rng))
+        j = j +% 1
+    }
+    try buf_push_byte(inout out, 32)
+    var b = try buf_new(fill_n +% 8)
+    try map_err(Rand.fill_buf(inout rng, inout b, fill_n), |_| => 110)
+    let bsl = try buf_slice(read b, 0, buf_len(read b))
+    try append_hex(inout out, bsl)
+    return ok(())
+}
+
+fn make_item_label(k: Int) -> Result(Bytes, Int) {
+    var b = try buf_new(16)
+    try buf_append_slice(inout b, str_slice("item_"))
+    try buf_append_int(inout b, k)
+    let sl = try buf_slice(read b, 0, buf_len(read b))
+    return bytes_from_slice(sl)
+}
+
+fn run_rand_twin() -> Result(Int, Int) {
+    let seeds: [u64; 8] = [
+        0,
+        1,
+        42,
+        20261223,
+        0x123456789abcdef0,
+        0xdeadbeefcafebabe,
+        0x8000000000000000,
+        0xffffffffffffffff
+    ]
+    var line = try buf_new(1024)
+    var si = 0
+    while si < 8 {
+        buf_clear(inout line)
+        var rng = Rand.from_seed(seeds[si])
+        try buf_append_slice(inout line, str_slice("SEED "))
+        try buf_append_u64(inout line, seeds[si])
+        try buf_push_byte(inout line, 32)
+        try emit_rng_sample(inout line, inout rng, 100)
+        slice_print(try buf_slice(read line, 0, buf_len(read line)))
+        si = si +% 1
+    }
+    var k = 0
+    while k < 4 {
+        var key: [u8; 32] = [0; 32]
+        var bi = 0
+        while bi < 32 {
+            if k == 1 {
+                key[bi] = truncate(u8, bi)
+            } else if k == 2 {
+                key[bi] = 255
+            } else if k == 3 {
+                key[bi] = truncate(u8, (bi *% 37 +% 11) & 255)
+            }
+            bi = bi +% 1
+        }
+        buf_clear(inout line)
+        var rng = Rand.from_key(key)
+        try buf_append_slice(inout line, str_slice("KEY "))
+        try buf_append_int(inout line, k)
+        try buf_push_byte(inout line, 32)
+        try emit_rng_sample(inout line, inout rng, 73)
+        slice_print(try buf_slice(read line, 0, buf_len(read line)))
+        k = k +% 1
+    }
+    let bounds: [u64; 4] = [3, 5, 7, 13]
+    var urng = Rand.from_seed(987654321)
+    var ui = 0
+    while ui < 4 {
+        let bnd = bounds[ui]
+        var counts: [Int; 16] = [0; 16]
+        var d = 0
+        while d < 26000 {
+            let v = try map_err(Rand.below_u64(inout urng, bnd), |_| => 111)
+            let idx = truncate(i64, v)
+            if idx < 0 or idx >= truncate(i64, bnd) or idx >= 16 {
+                return err(112)
+            }
+            counts[idx] = counts[idx] +% 1
+            d = d +% 1
+        }
+        buf_clear(inout line)
+        try buf_append_slice(inout line, str_slice("CHI "))
+        try buf_append_u64(inout line, bnd)
+        var ci = 0
+        while ci < truncate(i64, bnd) {
+            if ci < 16 {
+                try buf_push_byte(inout line, 32)
+                try buf_append_int(inout line, counts[ci])
+            }
+            ci = ci +% 1
+        }
+        slice_print(try buf_slice(read line, 0, buf_len(read line)))
+        ui = ui +% 1
+    }
+    var srng = Rand.from_seed(5551212)
+    var xs = try list_new(Bytes, 32)
+    var xi = 0
+    while xi < 32 {
+        _ = try list_push(inout xs, try make_item_label(xi))
+        xi = xi +% 1
+    }
+    var moved_any = false
+    var round = 0
+    while round < 20 {
+        Rand.shuffle(inout srng, inout xs)
+        if list_len(read xs) != 32 {
+            return err(113)
+        }
+        var seen: [Bool; 32] = [false; 32]
+        var chk = 0
+        while chk < 32 {
+            let elem = try list_get(read xs, chk)
+            let exp_same = try make_item_label(chk)
+            if not bytes_eq(read elem, read exp_same) {
+                moved_any = true
+            }
+            var match_id = -1
+            var probe = 0
+            while probe < 32 {
+                let cand = try make_item_label(probe)
+                if bytes_eq(read elem, read cand) {
+                    match_id = probe
+                    break
+                }
+                probe = probe +% 1
+            }
+            if match_id < 0 or match_id >= 32 or seen[match_id] {
+                return err(114)
+            }
+            seen[match_id] = true
+            chk = chk +% 1
+        }
+        round = round +% 1
+    }
+    if not moved_any {
+        return err(115)
+    }
+    var f_rng = Rand.from_seed(777)
+    var fi = 0
+    while fi < 1000 {
+        let fv = Rand.next_f64(inout f_rng)
+        if fv < 0.0 or fv >= 1.0 {
+            return err(116)
+        }
+        let rv = try map_err(Rand.range_int(inout f_rng, -50, 50), |_| => 117)
+        if rv < -50 or rv > 50 {
+            return err(118)
+        }
+        fi = fi +% 1
+    }
+    slice_print(str_slice("SHUFFLE_OK"))
+    return ok(0)
+}
+
+fn run_regex_corpus(path: read Bytes) -> Result(Int, Int) with Files {
+    var data = try file_read_buf(read path, 4194304)
+    let all = try buf_slice(read data, 0, buf_len(read data))
+    let total = slice_len(all)
+    var pos = 0
+    var line = try buf_new(1024)
+    while pos +% 4 <= total {
+        let sz = read_u32_le(all, pos)
+        pos = pos +% 4
+        let end = pos +% sz
+        if pos < 0 or end < pos or end > total or sz < 12 {
+            return err(120)
+        }
+        let plen = read_u32_le(all, pos)
+        let hlen = read_u32_le(all, pos +% 4)
+        let rlen = read_u32_le(all, pos +% 8)
+        if 12 +% plen +% hlen +% rlen != sz {
+            return err(121)
+        }
+        let p_off = pos +% 12
+        let h_off = p_off +% plen
+        let r_off = h_off +% hlen
+        let pat_sl = ssub(all, p_off, h_off)
+        let hay_sl = ssub(all, h_off, r_off)
+        let rep_sl = ssub(all, r_off, end)
+        buf_clear(inout line)
+        match Regex.compile(pat_sl) {
+            ok(re) => {
+                let im = try map_err(Regex.is_match(read re, hay_sl), |_| => 122)
+                let fm = try map_err(Regex.find(read re, hay_sl), |_| => 123)
+                let fall = try map_err(Regex.find_all(read re, hay_sl), |_| => 124)
+                let caps = try map_err(Regex.captures(read re, hay_sl), |_| => 125)
+                let rf = try map_err(Regex.replace_first(read re, hay_sl, rep_sl), |_| => 126)
+                let ra = try map_err(Regex.replace_all(read re, hay_sl, rep_sl), |_| => 127)
+                let sp = try map_err(Regex.split(read re, hay_sl), |_| => 128)
+                let im_i = if im { yield 1 } else { yield 0 }
+                try buf_append_slice(inout line, str_slice("OK "))
+                try buf_append_int(inout line, im_i)
+                try buf_push_byte(inout line, 32)
+                if fm.matched {
+                    try buf_append_int(inout line, fm.start)
+                    try buf_push_byte(inout line, 58)
+                    try buf_append_int(inout line, fm.end)
+                } else {
+                    try buf_push_byte(inout line, 45)
+                }
+                try buf_push_byte(inout line, 32)
+                let fn_cnt = list_len(read fall)
+                if fn_cnt == 0 {
+                    try buf_push_byte(inout line, 45)
+                } else {
+                    var fi = 0
+                    while fi < fn_cnt {
+                        if fi > 0 {
+                            try buf_push_byte(inout line, 44)
+                        }
+                        let item = try list_get(read fall, fi)
+                        try buf_append_int(inout line, item.start)
+                        try buf_push_byte(inout line, 58)
+                        try buf_append_int(inout line, item.end)
+                        fi = fi +% 1
+                    }
+                }
+                try buf_push_byte(inout line, 32)
+                if not caps.matched {
+                    try buf_push_byte(inout line, 45)
+                } else {
+                    let gc = caps.group_count
+                    var gi = 0
+                    while gi < gc {
+                        if gi > 0 {
+                            try buf_push_byte(inout line, 44)
+                        }
+                        let gm = Regex.capture_match(read caps, gi)
+                        if gm.matched {
+                            try buf_append_int(inout line, gm.start)
+                            try buf_push_byte(inout line, 58)
+                            try buf_append_int(inout line, gm.end)
+                        } else {
+                            try buf_push_byte(inout line, 45)
+                        }
+                        gi = gi +% 1
+                    }
+                }
+                try buf_push_byte(inout line, 32)
+                try append_hex(inout line, try bytes_slice(read rf, 0, bytes_len(read rf)))
+                try buf_push_byte(inout line, 32)
+                try append_hex(inout line, try bytes_slice(read ra, 0, bytes_len(read ra)))
+                try buf_push_byte(inout line, 32)
+                let sp_cnt = list_len(read sp)
+                var si = 0
+                while si < sp_cnt {
+                    if si > 0 {
+                        try buf_push_byte(inout line, 44)
+                    }
+                    let sitem = try list_get(read sp, si)
+                    try append_hex(inout line, ssub(hay_sl, sitem.start, sitem.end))
+                    si = si +% 1
+                }
+            }
+            err(_) => {
+                try buf_append_slice(inout line, str_slice("ERR"))
+            }
+        }
+        slice_print(try buf_slice(read line, 0, buf_len(read line)))
+        pos = end
+    }
+    return ok(0)
+}
+
+fn run_regex_redos() -> Result(Int, Int) {
+    var b = try buf_new(20016)
+    var i = 0
+    while i < 20000 {
+        try buf_push_byte(inout b, 97)
+        i = i +% 1
+    }
+    try buf_push_byte(inout b, 33)
+    let hay = try buf_slice(read b, 0, buf_len(read b))
+    let r1 = try map_err(Regex.compile(str_slice("(a+)+b")), |_| => 130)
+    let m1 = try map_err(Regex.is_match(read r1, hay), |_| => 131)
+    if m1 {
+        return err(132)
+    }
+    let r2 = try map_err(Regex.compile(str_slice("(a|aa)+b")), |_| => 133)
+    let m2 = try map_err(Regex.is_match(read r2, hay), |_| => 134)
+    if m2 {
+        return err(135)
+    }
+    slice_print(str_slice("REDOS_OK"))
+    return ok(0)
+}
+
+fn main() -> Int {
+    var rc = 0
+    handle Env with OsEnv {
+        match args_get(1) {
+            ok(mode) => {
+                if bytes_eq(read mode, "time") {
+                    match args_get(2) {
+                        ok(p) => {
+                            handle Files with OsFiles {
+                                if not is_ok(run_time_corpus(read p)) {
+                                    rc = 2
+                                }
+                            }
+                        }
+                        err(_) => { rc = 1 }
+                    }
+                } else if bytes_eq(read mode, "rand") {
+                    if not is_ok(run_rand_twin()) {
+                        rc = 3
+                    }
+                } else if bytes_eq(read mode, "regex") {
+                    match args_get(2) {
+                        ok(p) => {
+                            handle Files with OsFiles {
+                                if not is_ok(run_regex_corpus(read p)) {
+                                    rc = 4
+                                }
+                            }
+                        }
+                        err(_) => { rc = 1 }
+                    }
+                } else if bytes_eq(read mode, "redos") {
+                    if not is_ok(run_regex_redos()) {
+                        rc = 5
+                    }
+                } else {
+                    rc = 1
+                }
+            }
+            err(_) => { rc = 1 }
+        }
+    }
+    return rc
+}
+"""
+
+
+MIN_TIME_EPOCH_MS = -62167219200000
+YEAR1_EPOCH_MS = -62135596800000
+MAX_TIME_EPOCH_MS = 253402300799999
+FOUR_HUNDRED_YEARS_MS = 146097 * 86400000
+UNIX_EPOCH_DT = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+def ref_time_from_ms(ms: int) -> str:
+    if ms < MIN_TIME_EPOCH_MS or ms > MAX_TIME_EPOCH_MS:
+        return "ERRM"
+    if ms < YEAR1_EPOCH_MS:
+        dt = UNIX_EPOCH_DT + datetime.timedelta(milliseconds=ms + FOUR_HUNDRED_YEARS_MS)
+        year = dt.year - 400
+    else:
+        dt = UNIX_EPOCH_DT + datetime.timedelta(milliseconds=ms)
+        year = dt.year
+    msec = dt.microsecond // 1000
+    wd = dt.isoweekday()
+    doy = dt.timetuple().tm_yday
+    dstr = f"{year:04d}-{dt.month:02d}-{dt.day:02d}"
+    fmt = f"{dstr}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}.{msec:03d}Z"
+    return (
+        f"OKM {year} {dt.month} {dt.day} {dt.hour} {dt.minute} "
+        f"{dt.second} {msec} {wd} {doy} {fmt} {dstr}"
+    )
+
+
+RFC3339_STRICT_RE = re.compile(
+    r"\A(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:[Zz]|([+-])(\d{2}):(\d{2}))\Z"
+)
+
+
+def ref_time_parse_rfc3339(raw: bytes) -> str:
+    try:
+        s = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return "ERRS"
+    m = RFC3339_STRICT_RE.match(s)
+    if not m:
+        return "ERRS"
+    yr = int(m.group(1))
+    mo = int(m.group(2))
+    dy = int(m.group(3))
+    hr = int(m.group(4))
+    mi = int(m.group(5))
+    sc = int(m.group(6))
+    frac = m.group(7)
+    sign = m.group(8)
+    oh = m.group(9)
+    om = m.group(10)
+    if hr > 23 or mi > 59 or sc > 59:
+        return "ERRS"
+    check_yr = yr + 400 if yr == 0 else yr
+    try:
+        dt = datetime.datetime(check_yr, mo, dy, hr, mi, sc, tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return "ERRS"
+    ms = int((dt - UNIX_EPOCH_DT).total_seconds() * 1000)
+    if yr == 0:
+        ms -= FOUR_HUNDRED_YEARS_MS
+    if frac is not None:
+        ms += int((frac + "000")[:3])
+    if sign is not None:
+        oh_i = int(oh)
+        om_i = int(om)
+        if oh_i > 23 or om_i > 59:
+            return "ERRS"
+        off_ms = (oh_i * 60 + om_i) * 60000
+        if sign == "+":
+            ms -= off_ms
+        else:
+            ms += off_ms
+    if ms < MIN_TIME_EPOCH_MS or ms > MAX_TIME_EPOCH_MS:
+        return "ERRS"
+    expected_from = ref_time_from_ms(ms).split()[-2]
+    return f"OKS {ms} {expected_from}"
+
+
+def run_time_twin(exe: pathlib.Path, td: pathlib.Path, env: dict) -> int:
+    rng = random.Random(20261223)
+    items: List[bytes] = []
+    oracle: List[str] = []
+    fixed_ms = [
+        MIN_TIME_EPOCH_MS - 1,
+        MIN_TIME_EPOCH_MS,
+        MIN_TIME_EPOCH_MS + 1,
+        -62162121600000,
+        YEAR1_EPOCH_MS - 1,
+        YEAR1_EPOCH_MS,
+        -2203977600000,
+        -2203891200000,
+        -86400001,
+        -86400000,
+        -86399999,
+        -1000,
+        -999,
+        -1,
+        0,
+        1,
+        999,
+        1000,
+        951782400000,
+        1709164800000,
+        1734955200123,
+        MAX_TIME_EPOCH_MS - 1,
+        MAX_TIME_EPOCH_MS,
+        MAX_TIME_EPOCH_MS + 1,
+    ]
+    for ms in fixed_ms:
+        items.append(b"M" + struct.pack("<q", ms))
+        oracle.append(ref_time_from_ms(ms))
+    for _ in range(160):
+        ms = rng.randint(MIN_TIME_EPOCH_MS, -1)
+        items.append(b"M" + struct.pack("<q", ms))
+        oracle.append(ref_time_from_ms(ms))
+    for _ in range(160):
+        ms = rng.randint(0, MAX_TIME_EPOCH_MS)
+        items.append(b"M" + struct.pack("<q", ms))
+        oracle.append(ref_time_from_ms(ms))
+    str_cases = [
+        b"1970-01-01T00:00:00Z",
+        b"1970-01-01t00:00:00.000z",
+        b"1969-12-31T23:59:59.999Z",
+        b"0000-01-01T00:00:00Z",
+        b"0000-02-29T12:34:56.789Z",
+        b"9999-12-31T23:59:59.999Z",
+        b"2026-12-23T19:45:01.5+05:30",
+        b"2026-12-23T06:30:00.25-07:45",
+        b"2024-02-29T00:00:00-00:00",
+        b"2024-02-29T23:59:59.123456789+00:00",
+        b"1900-02-28T23:59:59+23:59",
+        b"2000-02-29T00:00:01-23:59",
+        b"",
+        b"2023-02-29T00:00:00Z",
+        b"1900-02-29T00:00:00Z",
+        b"2100-02-29T00:00:00Z",
+        b"2024-00-10T00:00:00Z",
+        b"2024-13-10T00:00:00Z",
+        b"2024-04-31T00:00:00Z",
+        b"2024-01-00T00:00:00Z",
+        b"2024-01-32T00:00:00Z",
+        b"2024-01-01T24:00:00Z",
+        b"2024-01-01T00:60:00Z",
+        b"2024-01-01T00:00:60Z",
+        b"2024-01-01T00:00:00+24:00",
+        b"2024-01-01T00:00:00+00:60",
+        b"2024-01-01T00:00:00.",
+        b"2024-01-01T00:00:00.1234567890Z",
+        b"2024-01-01 00:00:00Z",
+        b"2024-01-01_00:00:00Z",
+        b"2024-01-01T00:00:00Z ",
+        b"0000-01-01T00:00:00+00:01",
+        b"9999-12-31T23:59:00-00:01",
+    ]
+    offsets = ["Z", "z", "+00:00", "-00:00", "+05:30", "-08:00", "+12:45", "-03:15"]
+    fracs = ["", ".0", ".5", ".09", ".123", ".987654", ".123456789"]
+    for _ in range(180):
+        yr = rng.randint(0, 9999)
+        mo = rng.randint(1, 12)
+        dy = rng.randint(1, 31)
+        hr = rng.randint(0, 23)
+        mi = rng.randint(0, 59)
+        sc = rng.randint(0, 59)
+        sep = rng.choice(["T", "t"])
+        fr = rng.choice(fracs)
+        off = rng.choice(offsets)
+        s = f"{yr:04d}-{mo:02d}-{dy:02d}{sep}{hr:02d}:{mi:02d}:{sc:02d}{fr}{off}".encode("ascii")
+        str_cases.append(s)
+    for s in str_cases:
+        items.append(b"S" + s)
+        oracle.append(ref_time_parse_rfc3339(s))
+    corpus = td / "time.bin"
+    write_framed_corpus(corpus, items)
+    res = subprocess.run(
+        [str(exe), "time", str(corpus)], env=env, text=True, capture_output=True, timeout=60
+    )
+    assert res.returncode == 0, f"time twin failed ({res.returncode}):\n{res.stdout}\n{res.stderr}"
+    got_lines = res.stdout.splitlines()
+    assert len(got_lines) == len(oracle), f"count {len(got_lines)} != {len(oracle)}"
+    for idx, (got, want) in enumerate(zip(got_lines, oracle)):
+        if got != want:
+            raise AssertionError(
+                f"std.Time twin mismatch at #{idx} ({items[idx]!r}):\n  want={want}\n  got ={got}"
+            )
+    return len(items)
+
+
+def rotl32(v: int, c: int) -> int:
+    v &= 0xFFFFFFFF
+    return ((v << c) | (v >> (32 - c))) & 0xFFFFFFFF
+
+
+def chacha_qr(st: List[int], a: int, b: int, c: int, d: int) -> None:
+    st[a] = (st[a] + st[b]) & 0xFFFFFFFF
+    st[d] = rotl32(st[d] ^ st[a], 16)
+    st[c] = (st[c] + st[d]) & 0xFFFFFFFF
+    st[b] = rotl32(st[b] ^ st[c], 12)
+    st[a] = (st[a] + st[b]) & 0xFFFFFFFF
+    st[d] = rotl32(st[d] ^ st[a], 8)
+    st[c] = (st[c] + st[d]) & 0xFFFFFFFF
+    st[b] = rotl32(st[b] ^ st[c], 7)
+
+
+class PyChaCha8Rng:
+    def __init__(self, key_words: List[int]) -> None:
+        self.key = [w & 0xFFFFFFFF for w in key_words]
+        self.counter = 0
+        self.buf = [0] * 16
+        self.idx = 16
+
+    @classmethod
+    def from_key(cls, key: bytes) -> "PyChaCha8Rng":
+        return cls(list(struct.unpack("<8I", key)))
+
+    @classmethod
+    def from_seed(cls, seed: int) -> "PyChaCha8Rng":
+        st = seed & 0xFFFFFFFFFFFFFFFF
+        words: List[int] = []
+        for _ in range(4):
+            st = (st + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+            z = st
+            z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+            z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+            z = (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+            words.append(z & 0xFFFFFFFF)
+            words.append((z >> 32) & 0xFFFFFFFF)
+        return cls(words)
+
+    def refill(self) -> None:
+        init = [
+            0x61707865,
+            0x3320646E,
+            0x79622D32,
+            0x6B206574,
+            *self.key,
+            self.counter & 0xFFFFFFFF,
+            (self.counter >> 32) & 0xFFFFFFFF,
+            0,
+            0,
+        ]
+        w = list(init)
+        for _ in range(4):
+            chacha_qr(w, 0, 4, 8, 12)
+            chacha_qr(w, 1, 5, 9, 13)
+            chacha_qr(w, 2, 6, 10, 14)
+            chacha_qr(w, 3, 7, 11, 15)
+            chacha_qr(w, 0, 5, 10, 15)
+            chacha_qr(w, 1, 6, 11, 12)
+            chacha_qr(w, 2, 7, 8, 13)
+            chacha_qr(w, 3, 4, 9, 14)
+        self.buf = [(w[i] + init[i]) & 0xFFFFFFFF for i in range(16)]
+        self.counter = (self.counter + 1) & 0xFFFFFFFFFFFFFFFF
+        self.idx = 0
+
+    def next_u32(self) -> int:
+        if self.idx >= 16:
+            self.refill()
+        v = self.buf[self.idx]
+        self.idx += 1
+        return v
+
+    def next_u64(self) -> int:
+        lo = self.next_u32()
+        hi = self.next_u32()
+        return lo | (hi << 32)
+
+    def fill_bytes(self, count: int) -> bytes:
+        out = bytearray()
+        rem = count
+        while rem >= 4:
+            out.extend(struct.pack("<I", self.next_u32()))
+            rem -= 4
+        if rem > 0:
+            w = self.next_u32()
+            for _ in range(rem):
+                out.append(w & 0xFF)
+                w >>= 8
+        return bytes(out)
+
+
+def fmt_py_rng_sample(rng: PyChaCha8Rng, fill_n: int) -> str:
+    u32s = ",".join(str(rng.next_u32()) for _ in range(16))
+    u64s = ",".join(str(rng.next_u64()) for _ in range(8))
+    raw = rng.fill_bytes(fill_n)
+    hx = raw.hex() if raw else "-"
+    return f"{u32s} {u64s} {hx}"
+
+
+def run_rand_twin(exe: pathlib.Path, env: dict) -> int:
+    res = subprocess.run([str(exe), "rand"], env=env, text=True, capture_output=True, timeout=60)
+    assert res.returncode == 0, f"rand twin failed ({res.returncode}):\n{res.stdout}\n{res.stderr}"
+    lines = res.stdout.splitlines()
+    seeds = [
+        0,
+        1,
+        42,
+        20261223,
+        0x123456789ABCDEF0,
+        0xDEADBEEFCAFEBABE,
+        0x8000000000000000,
+        0xFFFFFFFFFFFFFFFF,
+    ]
+    for i, seed in enumerate(seeds):
+        want = f"SEED {seed} " + fmt_py_rng_sample(PyChaCha8Rng.from_seed(seed), 100)
+        assert lines[i] == want, f"Rand.from_seed({seed}) mismatch:\n  want={want}\n  got ={lines[i]}"
+    for k in range(4):
+        if k == 0:
+            key = bytes(32)
+        elif k == 1:
+            key = bytes(range(32))
+        elif k == 2:
+            key = bytes([255] * 32)
+        else:
+            key = bytes(((bi * 37 + 11) & 255) for bi in range(32))
+        want = f"KEY {k} " + fmt_py_rng_sample(PyChaCha8Rng.from_key(key), 73)
+        assert lines[8 + k] == want, f"Rand.from_key({k}) mismatch:\n  want={want}\n  got ={lines[8 + k]}"
+    for ui, bnd in enumerate([3, 5, 7, 13]):
+        parts = lines[12 + ui].split()
+        assert parts[0] == "CHI" and int(parts[1]) == bnd
+        counts = [int(x) for x in parts[2:]]
+        assert len(counts) == bnd and sum(counts) == 26000
+        exp = 26000.0 / bnd
+        chi2 = sum(((c - exp) ** 2) / exp for c in counts)
+        assert chi2 < 35.0, f"below_u64({bnd}) failed chi-squared uniformity: chi2={chi2}, counts={counts}"
+    assert lines[16] == "SHUFFLE_OK", lines[16]
+    return len(seeds) + 4
+
+
+def translate_anchors_for_py(pat: str) -> str:
+    out: List[str] = []
+    in_cls = False
+    i = 0
+    n = len(pat)
+    while i < n:
+        ch = pat[i]
+        if ch == "\\":
+            if i + 1 < n and pat[i + 1] == "z":
+                out.append(r"\Z")
+                i += 2
+                continue
+            out.append(pat[i : i + 2])
+            i += 2
+            continue
+        if in_cls:
+            if ch == "]":
+                in_cls = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "[":
+            in_cls = True
+            out.append(ch)
+            i += 1
+            if i < n and pat[i] == "^":
+                out.append("^")
+                i += 1
+            if i < n and pat[i] == "]":
+                out.append("]")
+                i += 1
+            continue
+        if ch == "^":
+            out.append(r"\A")
+        elif ch == "$":
+            out.append(r"\Z")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def expand_rain_repl(m: re.Match[str], repl: str) -> str:
+    out: List[str] = []
+    i = 0
+    n = len(repl)
+    ng = len(m.groups()) + 1
+    while i < n:
+        if repl[i] != "$":
+            out.append(repl[i])
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append("$")
+            break
+        nxt = repl[i + 1]
+        if nxt == "$":
+            out.append("$")
+            i += 2
+            continue
+        if nxt == "{":
+            close = repl.find("}", i + 2)
+            if close > i + 2 and repl[i + 2 : close].isdigit():
+                gid = int(repl[i + 2 : close])
+                if 0 <= gid < ng and m.group(gid) is not None:
+                    out.append(m.group(gid))
+                i = close + 1
+                continue
+            out.append("$")
+            i += 1
+            continue
+        if nxt.isdigit():
+            j = i + 2
+            if j < n and repl[j].isdigit():
+                j += 1
+            gid = int(repl[i + 1 : j])
+            if 0 <= gid < ng and m.group(gid) is not None:
+                out.append(m.group(gid))
+            i = j
+            continue
+        out.append("$")
+        i += 1
+    return "".join(out)
+
+
+def ref_regex_case(pat: str, hay: str, repl: str) -> str:
+    rx = re.compile(translate_anchors_for_py(pat), re.ASCII)
+    cp_to_byte = [0] * (len(hay) + 1)
+    acc = 0
+    for idx, ch in enumerate(hay):
+        cp_to_byte[idx] = acc
+        acc += len(ch.encode("utf-8"))
+    cp_to_byte[len(hay)] = acc
+
+    m0 = rx.search(hay)
+    im = 1 if m0 is not None else 0
+    if m0 is None:
+        fm_s = "-"
+        caps_s = "-"
+    else:
+        fm_s = f"{cp_to_byte[m0.start()]}:{cp_to_byte[m0.end()]}"
+        parts: List[str] = []
+        for gi in range(len(m0.groups()) + 1):
+            gs, ge = m0.span(gi)
+            if gs < 0:
+                parts.append("-")
+            else:
+                parts.append(f"{cp_to_byte[gs]}:{cp_to_byte[ge]}")
+        caps_s = ",".join(parts)
+    matches = list(rx.finditer(hay))
+    if not matches:
+        fall_s = "-"
+    else:
+        fall_s = ",".join(f"{cp_to_byte[m.start()]}:{cp_to_byte[m.end()]}" for m in matches)
+    rf_str = rx.sub(lambda m: expand_rain_repl(m, repl), hay, count=1)
+    ra_str = rx.sub(lambda m: expand_rain_repl(m, repl), hay)
+    rf_b = rf_str.encode("utf-8")
+    ra_b = ra_str.encode("utf-8")
+    rf_hx = rf_b.hex() if rf_b else "-"
+    ra_hx = ra_b.hex() if ra_b else "-"
+    sp_parts: List[str] = []
+    prev = 0
+    for m in matches:
+        seg = hay[prev : m.start()].encode("utf-8")
+        sp_parts.append(seg.hex() if seg else "-")
+        prev = m.end()
+    tail = hay[prev:].encode("utf-8")
+    sp_parts.append(tail.hex() if tail else "-")
+    sp_hx = ",".join(sp_parts)
+    return f"OK {im} {fm_s} {fall_s} {caps_s} {rf_hx} {ra_hx} {sp_hx}"
+
+
+def run_regex_twin(exe: pathlib.Path, td: pathlib.Path, env: dict) -> int:
+    patterns_and_repls = [
+        ("", "X"),
+        ("a", "Z"),
+        ("ab", "[$0]"),
+        ("a|ab", "<$0>"),
+        ("ab|a", "<$0>"),
+        ("a*", "[$0]"),
+        ("a*?", "[$0]"),
+        ("a+", "($0)"),
+        ("a+?", "($0)"),
+        ("ab?c", "Y"),
+        ("ab??c", "Y"),
+        ("a{2,4}", "#$0#"),
+        ("a{2,4}?", "#$0#"),
+        ("a{2}", "2A"),
+        ("a{2,}", "AA+"),
+        ("^a+$", "ALL_A"),
+        (r"\Aa+\z", "ALL_A2"),
+        ("^$", "EMPTY"),
+        (r"\bword\b", "W"),
+        (r"\b", "|"),
+        (r"\B", "."),
+        (r"([a-z]+)=([0-9]+)", "$2:$1"),
+        (r"([a-z]+)=([0-9]+)?", "${1}_$2_$$"),
+        (r"((a+)b)+", "$1/$2"),
+        (r"(?:foo|bar)+", "FB"),
+        (r"(?i)http/[0-9]\.[0-9]", "PROTO"),
+        (r"(?i:ab)c", "ABC"),
+        (r"(?i)a(?-i:b)c", "M"),
+        (r"[a-z0-9_-]+", "ID"),
+        (r"[^a-z]+", "_"),
+        (r"[-a]+", "D"),
+        (r"[a-]+", "E"),
+        (r"[]a]+", "B"),
+        (r"\d+", "NUM"),
+        (r"\D+", "NON"),
+        (r"\w+", "WRD"),
+        (r"\W+", "SEP"),
+        (r"\s+", " "),
+        (r"\S+", "TOK"),
+        (r"[\d\s]+", "DS"),
+        (r"<.+?>", "TAG"),
+        (r"<.+>", "BIG"),
+        ("λ+", "L"),
+        ("[α-ω]+", "GR"),
+        ("a.b", "DOT"),
+        ("^café$", "COFFEE"),
+    ]
+    haystacks = [
+        "",
+        "a",
+        "aa",
+        "aaa",
+        "aaaa",
+        "aaaaa",
+        "ab",
+        "aba",
+        "abab",
+        "abc",
+        "ac",
+        "aabbbab",
+        "word sword word! a_word",
+        "key=42&empty=&next=99",
+        "HTTP/1.1 http/1.0 Http/2.0",
+        "Abc ABc abc aBc",
+        "<a><b><c>",
+        "123 456\t789\n0",
+        "-a- ]a]]a",
+        "λ λλ αβγ café aλb a\nb",
+    ]
+    rng = random.Random(20261224)
+    triples: List[Tuple[str, str, str]] = []
+    for pat, repl in patterns_and_repls:
+        chosen = rng.sample(haystacks, 7)
+        if haystacks[0] not in chosen:
+            chosen[0] = ""
+        for hay in chosen:
+            triples.append((pat, hay, repl))
+    targeted = [
+        ("λ+", "λxλλyλλλ", "[$0]"),
+        ("[α-ω]+", "12αβγ34δε56", "<$0>"),
+        ("^café$", "café", "OK"),
+        ("^café$", "cafe", "OK"),
+        ("a.b", "aλb a\nb axb", "($0)"),
+        ("a*?", "ab", "[$0]"),
+        ("a*", "ab", "[$0]"),
+        (r"([a-z]+)-(\d+)", "id-7 and x-42", "${2}_${1}$$"),
+    ]
+    triples.extend(targeted)
+    bad_patterns = [
+        b"(",
+        b"[a-z",
+        b"[z-a]",
+        b"*a",
+        b"a{5,2}",
+        b"(?=a)",
+        b"(?!a)",
+        b"(a)\\1",
+        b"\\",
+    ]
+    items: List[bytes] = []
+    oracle: List[str] = []
+    for pat, hay, repl in triples:
+        pb = pat.encode("utf-8")
+        hb = hay.encode("utf-8")
+        rb = repl.encode("utf-8")
+        items.append(struct.pack("<III", len(pb), len(hb), len(rb)) + pb + hb + rb)
+        oracle.append(ref_regex_case(pat, hay, repl))
+    for bad in bad_patterns:
+        items.append(struct.pack("<III", len(bad), 3, 1) + bad + b"abc" + b"x")
+        oracle.append("ERR")
+    corpus = td / "regex.bin"
+    write_framed_corpus(corpus, items)
+    res = subprocess.run(
+        [str(exe), "regex", str(corpus)], env=env, text=True, capture_output=True, timeout=60
+    )
+    assert res.returncode == 0, f"regex twin failed ({res.returncode}):\n{res.stdout}\n{res.stderr}"
+    got_lines = res.stdout.splitlines()
+    assert len(got_lines) == len(oracle), f"count {len(got_lines)} != {len(oracle)}"
+    for idx, (got, want) in enumerate(zip(got_lines, oracle)):
+        if got != want:
+            info = triples[idx] if idx < len(triples) else bad_patterns[idx - len(triples)]
+            raise AssertionError(
+                f"std.Regex twin mismatch at #{idx} ({info!r}):\n  want={want}\n  got ={got}"
+            )
+    t0 = time.monotonic()
+    redos = subprocess.run([str(exe), "redos"], env=env, text=True, capture_output=True, timeout=10)
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert redos.returncode == 0 and redos.stdout.strip() == "REDOS_OK", (
+        redos.returncode,
+        redos.stdout,
+        redos.stderr,
+    )
+    assert elapsed_ms < 200.0 or not math.isfinite(elapsed_ms), (
+        f"std.Regex 20,000-byte ReDoS check took {elapsed_ms:.1f} ms (>= 200 ms)"
+    )
+    return len(items)
+
+
 def main() -> int:
     env = os.environ.copy()
     env["RAIN_CHECK_LEAKS"] = "1"
@@ -1146,10 +2268,16 @@ def main() -> int:
         n_json = run_json_twin(td, env)
         run_sort_map_laws(td, env)
         n_derive = run_derive_clone_json_twin(td, env)
+        p2c_exe = build_sanitized(PHASE2C_TWIN_RAIN, "phase2c_twin", td)
+        n_time = run_time_twin(p2c_exe, td, env)
+        n_rand = run_rand_twin(p2c_exe, env)
+        n_regex = run_regex_twin(p2c_exe, td, env)
     print(
         f"PASS [test_twin_specs] std.Http ({n_http} cases), std.Json ({n_json} docs), "
         f"std.Sort (100 cases), Map (5000 ops), Eq/Hash/Ord laws + 2 negative controls, "
-        f"derive(Clone, Json) ({n_derive} records) (ASan+UBSan+leaks)"
+        f"derive(Clone, Json) ({n_derive} records), std.Time ({n_time} cases), "
+        f"std.Rand ({n_rand} vectors + chi2 + shuffle), std.Regex ({n_regex} cases + <200ms 20KB ReDoS) "
+        f"(ASan+UBSan+leaks)"
     )
     return 0
 
