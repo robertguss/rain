@@ -206,6 +206,27 @@ def main() -> int:
             "    }\n"
             "}\n",
         ),
+        (
+            "extern_struct_and_extern_c_fn",
+            "module T\n"
+            "pub extern struct DbTag {}\n"
+            "derive(Eq, Clone, Json)\n"
+            "pub extern struct Vec2 {\n"
+            "    x: f32,\n"
+            "    y: f32,\n"
+            "    cb: extern \"C\" fn(ExternPtr(DbTag), i32) -> i32,\n"
+            "}\n"
+            "extern fn c_get_cb(\n"
+            "    h: inout ExternPtr(DbTag),\n"
+            ") -> extern \"C\" fn(read Vec2) -> Unit with Ffi\n"
+            "fn use_null() -> Int {\n"
+            "    let p = extern_ptr_null(DbTag)\n"
+            "    let f = extern_fn_null(extern \"C\" fn(i32) -> Unit)\n"
+            "    let xs = list_new(extern \"C\" fn(i32) -> i32, 2)\n"
+            "    _ = p\n    _ = f\n    _ = xs\n"
+            "    return 0\n"
+            "}\n",
+        ),
     ]
     for aname, asrc in inline_accepts:
         ap = BUILD / f"{aname}.rain"
@@ -241,6 +262,21 @@ def main() -> int:
         (
             "if_expr_in_binop",
             "module T\nfn f(c: Bool) -> Int { return 1 + if c { yield 1 } else { yield 2 } }\n",
+        ),
+        (
+            "extern_bad_abi_str",
+            "module T\nfn f(cb: extern \"Rust\" fn(i32) -> i32) -> Int { return 0 }\n",
+        ),
+        (
+            "extern_c_fn_with_effects",
+            "module T\nfn f() -> Int {\n"
+            "    let cb: extern \"C\" fn(i32) -> i32 with Files = extern_fn_null(Int)\n"
+            "    return 0\n"
+            "}\n",
+        ),
+        (
+            "bad_extern_decl",
+            "module T\nextern const X: Int = 1\n",
         ),
     ]
     for rname, rsrc in inline_rejects:

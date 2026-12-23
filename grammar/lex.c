@@ -143,6 +143,8 @@ static int lex_char_or_str(unsigned char c) {
     }
     if (g_pos >= g_len || g_pos - start > 65537u) { return ILLEGAL; }
     g_pos++;
+    yylval.span.ptr = g_src + start;
+    yylval.span.len = g_pos - start;
     return STR_LIT;
 }
 

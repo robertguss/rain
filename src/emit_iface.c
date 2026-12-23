@@ -17,7 +17,7 @@ static void emit_rain_type(FILE *o, const TypeRef *ty) {
     }
     if (ty->fn_sig != NULL) {
         const FnTypeSig *sig = ty->fn_sig;
-        fprintf(o, "fn(");
+        fprintf(o, "%sfn(", sig->is_extern_c ? "extern \"C\" " : "");
         for (uint32_t k = 0u; k < sig->param_count; k++) {
             if (k > 0u) { fprintf(o, ", "); }
             if (sig->param_modes[k] == MODE_READ) { fprintf(o, "read "); }
@@ -346,6 +346,14 @@ static void emit_iface_struct_params(FILE *o, const StructDef *sd) {
 
 static bool iface_type_is_visible(const Program *prog, const TypeRef *ty, uint32_t depth) {
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (ty->fn_sig != NULL) {
+        for (uint32_t i = 0u; i < ty->fn_sig->param_count; i++) {
+            if (!iface_type_is_visible(prog, ty->fn_sig->param_types[i], depth + 1u)) {
+                return false;
+            }
+        }
+        return iface_type_is_visible(prog, ty->fn_sig->ret_type, depth + 1u);
+    }
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd != NULL && !sd->is_pub && strcmp(sd->origin_module, prog->module_name) == 0) {
         return false;
@@ -486,7 +494,8 @@ bool emit_iface(const Program *prog, const char *out_path, const char *debug_pat
                       : (sd->wire_endian == WIRE_BE) ? "wire(be) "
                       : (sd->kind == SK_VALUE) ? "value "
                       : (sd->kind == SK_LINEAR) ? "linear "
-                      : (sd->kind == SK_ARENA) ? "arena " : "";
+                      : (sd->kind == SK_ARENA) ? "arena "
+                      : (sd->kind == SK_EXTERN) ? "extern " : "";
         fprintf(o, "pub %sstruct %s", k, sd->name);
         emit_iface_struct_params(o, sd);
         fprintf(o, " {\n");

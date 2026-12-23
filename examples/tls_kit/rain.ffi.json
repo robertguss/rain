@@ -10,7 +10,7 @@
     {
       "name": "rain_tls_shim",
       "source": "rain_tls_shim.c",
-      "sha256": "b6b3e8ec33d7cf79f9f30c97bbfcb2c25f0b644421db2824f4d6e5a66e0991d3",
+      "sha256": "7ee15f56766fe2249a9a7770dea3430b66ca2083590cb14b83a9670dba9b8ab3",
       "symbols": [
         "rain_tls_native_server",
         "rain_tls_native_client",

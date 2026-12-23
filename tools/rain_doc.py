@@ -71,6 +71,7 @@ def build_module_doc(
             "line": sym["line"],
             "signature": sym["signature"],
             "effects": list(sym.get("effects", [])),
+            "extern": bool(sym.get("extern", False)),
         }
         if "fields" in sym:
             entry["fields"] = list(sym["fields"])

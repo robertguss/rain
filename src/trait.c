@@ -51,7 +51,7 @@ static bool is_builtin_clone_or_json(const Program *prog, const char *tr, const 
     if (is_cl && (strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "ByteBuf") == 0 ||
                   strcmp(ty->name, "Slice") == 0 || strcmp(ty->name, "Handle") == 0 ||
                   strcmp(ty->name, "PoolHandle") == 0 || strcmp(ty->name, "WireView") == 0 ||
-                  ty->fn_sig != NULL)) {
+                  strcmp(ty->name, "ExternPtr") == 0 || ty->fn_sig != NULL)) {
         return true;
     }
     if (is_array_type(ty) || strcmp(ty->name, "List") == 0 ||
@@ -106,6 +106,10 @@ static bool is_builtin_trait_impl(const Program *prog, const char *trait_name,
         return is_builtin_clone_or_json(prog, trait_name, ty, depth);
     }
     if (is_builtin_trait_prim(ty)) { return true; }
+    if (strcmp(ty->name, "ExternPtr") == 0 &&
+        (strcmp(trait_name, "Eq") == 0 || strcmp(trait_name, "Hash") == 0)) {
+        return true;
+    }
     if (is_array_type(ty)) {
         if (prog == NULL) { return true; }
         return type_implements_trait_d(prog, trait_name, ty->arg0, depth + 1u);
@@ -143,7 +147,8 @@ void build_impl_fn_name(const char *trait_name, const TypeRef *target_ty,
     char tag[96];
     (void)impl_type_tag(target_ty, tag);
     if (is_builtin_trait_impl(NULL, trait_name, target_ty, 0u)) {
-        snprintf(out, RAIN_IDENT_LEN_MAX, "__trait_%s_%s_%s", trait_name, tag, method_name);
+        const char *btag = strcmp(target_ty->name, "ExternPtr") == 0 ? "ExternPtr" : tag;
+        snprintf(out, RAIN_IDENT_LEN_MAX, "__trait_%s_%s_%s", trait_name, btag, method_name);
         return;
     }
     char full[256];
@@ -311,7 +316,7 @@ static bool target_origin_module(const Program *prog, const TypeRef *ty,
         strcpy(out_mod, "__builtin__");
         return true;
     }
-    if (strcmp(ty->name, "Slice") == 0) {
+    if (strcmp(ty->name, "Slice") == 0 || strcmp(ty->name, "ExternPtr") == 0) {
         if (ac != 1u) { return false; }
         strcpy(out_mod, "__builtin__");
         return true;
@@ -1005,6 +1010,12 @@ void validate_all_derives_syntax(const Program *prog, DiagList *dl) {
     assert(dl != NULL);
     for (uint32_t i = 0u; i < prog->struct_count; i++) {
         const StructDef *sd = &prog->structs[i];
+        if (sd->kind == SK_EXTERN && sd->field_count == 0u && sd->derive_count > 0u) {
+            diag_add(dl, "R315", sd->line, 1u,
+                     "cannot derive traits on empty opaque extern struct",
+                     "ExternPtr(Tag) implements Eq, Hash, and Clone automatically");
+            continue;
+        }
         bool bad = (sd->kind == SK_LINEAR || sd->kind == SK_ARENA);
         validate_derive_list(sd->derives, sd->derive_count, bad, sd->line, dl);
     }

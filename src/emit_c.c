@@ -1105,6 +1105,36 @@ static bool emit_closure_call_head(Emitter *em, const Expr *e, const char *ct,
     return true;
 }
 
+static void emit_extern_c_fn_call(Emitter *em, const Expr *e, const FnTypeSig *sig,
+                                  const char *ct, const char *out_var,
+                                  char avars[][RAIN_LREF_BUF]) {
+    FILE *o = em->out;
+    const LocalBinding *b = resolve_local(em, e->u.call.callee);
+    char cref[128];
+    if (b->is_ptr) { snprintf(cref, sizeof(cref), "(*%s)", b->ident); }
+    else { snprintf(cref, sizeof(cref), "%s", b->ident); }
+    uint32_t fp_id = ++em->tmp_id;
+    bool is_void = strcmp(sig->ret_type->name, "Unit") == 0;
+    fprintf(o, "    if ((%s) == NULL) rain_trap(93LL);\n", cref);
+    fprintf(o, "    Rain_FpState _fp_%u = rain_fp_save();\n", fp_id);
+    if (is_void) {
+        fprintf(o, "    (%s)(", cref);
+    } else {
+        fprintf(o, "    %s %s = (%s)(", ct, out_var, cref);
+    }
+    for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+        fprintf(o, "%s%s", i > 0u ? ", " : "", avars[i]);
+    }
+    fprintf(o, ");\n");
+    if (is_void) { fprintf(o, "    %s %s = 0;\n", ct, out_var); }
+    fprintf(o, "    rain_fp_restore(_fp_%u);\n", fp_id);
+    if (strcmp(sig->ret_type->name, "Float64") == 0) {
+        fprintf(o, "    %s = rain_float_canon(%s);\n", out_var, out_var);
+    } else if (strcmp(sig->ret_type->name, "f32") == 0) {
+        fprintf(o, "    %s = rain_f32_canon(%s);\n", out_var, out_var);
+    }
+}
+
 static bool emit_call_closure(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     if (!e->u.call.is_closure_call) { return false; }
     assert(e->u.call.closure_type != NULL);
@@ -1125,6 +1155,10 @@ static bool emit_call_closure(Emitter *em, const Expr *e, const char *ct, const 
     for (uint32_t i = e->u.call.arg_count; i > 0u; i--) {
         const Expr *arg = e->u.call.args[i - 1u].expr;
         transfer_operand(em, guards[i - 1u], arg->resolved_type, avars[i - 1u]);
+    }
+    if (sig->is_extern_c) {
+        emit_extern_c_fn_call(em, e, sig, ct, out_var, avars);
+        return true;
     }
     bool has_env = emit_closure_call_head(em, e, ct, out_var);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
@@ -1178,7 +1212,12 @@ static void emit_call_invoke(Emitter *em, const Expr *e, const FnDef *fn, const 
         fp_id = ++em->tmp_id;
         fprintf(o, "    Rain_FpState _fp_%u = rain_fp_save();\n", fp_id);
     }
-    fprintf(o, "    %s %s = %s(", ct, out_var, sym);
+    bool ffi_void = is_ffi && strcmp(fn->ret_type->name, "Unit") == 0;
+    if (ffi_void) {
+        fprintf(o, "    %s(", sym);
+    } else {
+        fprintf(o, "    %s %s = %s(", ct, out_var, sym);
+    }
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         const char *sep = i == 0u ? "" : ", ";
         bool ffi_bytes = is_ffi && fn->params[i].mode == MODE_READ &&
@@ -1196,8 +1235,14 @@ static void emit_call_invoke(Emitter *em, const Expr *e, const FnDef *fn, const 
         }
     }
     fprintf(o, ");\n");
+    if (ffi_void) { fprintf(o, "    %s %s = 0;\n", ct, out_var); }
     if (is_ffi) {
         fprintf(o, "    rain_fp_restore(_fp_%u);\n", fp_id);
+        if (strcmp(fn->ret_type->name, "Float64") == 0) {
+            fprintf(o, "    %s = rain_float_canon(%s);\n", out_var, out_var);
+        } else if (strcmp(fn->ret_type->name, "f32") == 0) {
+            fprintf(o, "    %s = rain_f32_canon(%s);\n", out_var, out_var);
+        }
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             if (buf_ids[i] == 0u) { continue; }
             uint32_t id = buf_ids[i];
@@ -1250,8 +1295,27 @@ static bool emit_call_clone_or_json(Emitter *em, const Expr *e, const char *ct,
     return false;
 }
 
+static bool emit_call_extern_ffi_builtin(Emitter *em, const Expr *e, const char *ct,
+                                         const char *out_var) {
+    FILE *o = em->out;
+    const char *c = e->u.call.callee;
+    if (e->u.call.callee_mod[0] != '\0') { return false; }
+    if (strcmp(c, "extern_ptr_null") == 0 || strcmp(c, "extern_fn_null") == 0) {
+        fprintf(o, "    %s %s = NULL;\n", ct, out_var);
+        return true;
+    }
+    if (strcmp(c, "extern_ptr_is_null") == 0 || strcmp(c, "extern_fn_is_null") == 0) {
+        char pv[RAIN_IDENT_LEN_MAX];
+        emit_expr(em, e->u.call.args[0].expr, pv);
+        fprintf(o, "    bool %s = (%s == NULL);\n", out_var, pv);
+        return true;
+    }
+    return false;
+}
+
 static void emit_expr_call(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     if (emit_call_closure(em, e, ct, out_var) ||
+        emit_call_extern_ffi_builtin(em, e, ct, out_var) ||
         emit_call_clone_or_json(em, e, ct, out_var) ||
         emit_call_expect_or_result(em, e, ct, out_var) ||
         emit_call_scalar_or_array(em, e, ct, out_var) ||
@@ -1501,8 +1565,12 @@ static void emit_expr_compound(Emitter *em, const Expr *e, const char *ct, const
     if (e->kind == EX_ARRAY_REPEAT) { emit_array_repeat(em, e, ct, out_var); return; }
     if (e->kind == EX_CLOSURE) { emit_expr_closure(em, e, ct, out_var); return; }
     if (e->kind == EX_FN_REF) {
-        fprintf(o, "    %s %s = { .fn = rain_fnwrap_%u, .ctx = NULL };\n",
-                ct, out_var, e->u.fn_ref.emit_id);
+        if (e->u.fn_ref.is_extern_c) {
+            fprintf(o, "    %s %s = rain_c_tramp_%u;\n", ct, out_var, e->u.fn_ref.c_tramp_id);
+        } else {
+            fprintf(o, "    %s %s = { .fn = rain_fnwrap_%u, .ctx = NULL };\n",
+                    ct, out_var, e->u.fn_ref.emit_id);
+        }
         return;
     }
     emit_expr_call(em, e, ct, out_var);
@@ -1727,6 +1795,10 @@ static void emit_capture_frame(Emitter *em, const ClosureData *cd, char env[RAIN
 static void emit_expr_closure(Emitter *em, const Expr *e, const char *ct, const char *out_var) {
     const ClosureData *cd = e->u.closure;
     assert(cd != NULL);
+    if (cd->is_extern_c) {
+        fprintf(em->out, "    %s %s = rain_c_tramp_%u;\n", ct, out_var, cd->c_tramp_id);
+        return;
+    }
     char env[RAIN_LREF_BUF];
     emit_capture_frame(em, cd, env);
     fprintf(em->out, "    %s %s = { .fn = rain_clos_%u, .ctx = %s };\n",
@@ -2867,7 +2939,11 @@ static void emit_block(Emitter *em, Stmt *const *stmts, uint32_t count) {
 static void emit_ffi_sig(FILE *o, const FnDef *fn) {
     assert(fn != NULL);
     char rct[128];
-    c_type_name(fn->ret_type, rct);
+    if (strcmp(fn->ret_type->name, "Unit") == 0) {
+        strcpy(rct, "void");
+    } else {
+        c_type_name(fn->ret_type, rct);
+    }
     fprintf(o, "%s %s(", rct, fn->name);
     if (fn->param_count == 0u) {
         fprintf(o, "void");
@@ -3435,6 +3511,74 @@ static void emit_closure_ctx_and_sig(FILE *o, const ClosureData *cd, uint32_t id
     }
 }
 
+static void emit_c_tramp_param_prep(FILE *o, const FnTypeSig *sig) {
+    for (uint32_t p = 0u; p < sig->param_count; p++) {
+        ParamMode m = sig->param_modes[p];
+        const char *tn = sig->param_types[p]->name;
+        bool is_f64 = strcmp(tn, "Float64") == 0;
+        bool is_f32 = strcmp(tn, "f32") == 0;
+        if (m == MODE_READ || m == MODE_INOUT) {
+            fprintf(o, "    if (_a%u == NULL) rain_trap(93LL);\n", p);
+        }
+        if (m == MODE_TAKE && (is_f64 || is_f32)) {
+            fprintf(o, "    _a%u = %s(_a%u);\n", p,
+                    is_f64 ? "rain_float_canon" : "rain_f32_canon", p);
+        } else if (m == MODE_INOUT && (is_f64 || is_f32)) {
+            fprintf(o, "    *_a%u = %s(*_a%u);\n", p,
+                    is_f64 ? "rain_float_canon" : "rain_f32_canon", p);
+        } else if (m == MODE_READ && (is_f64 || is_f32)) {
+            fprintf(o, "    const %s _ca%u = %s(*_a%u);\n",
+                    is_f64 ? "double" : "float", p,
+                    is_f64 ? "rain_float_canon" : "rain_f32_canon", p);
+        }
+    }
+}
+
+static void emit_c_callback_trampoline(FILE *o, uint32_t tid, const FnTypeSig *sig,
+                                       const char *target_sym, bool pass_null_ctx) {
+    bool is_void = strcmp(sig->ret_type->name, "Unit") == 0;
+    char rct[128];
+    if (is_void) { strcpy(rct, "void"); }
+    else { c_type_name(sig->ret_type, rct); }
+    fprintf(o, "static __attribute__((unused)) %s rain_c_tramp_%u(", rct, tid);
+    if (sig->param_count == 0u) {
+        fprintf(o, "void");
+    } else {
+        for (uint32_t p = 0u; p < sig->param_count; p++) {
+            const char *sep = p == 0u ? "" : ", ";
+            char pct[128];
+            c_type_name(sig->param_types[p], pct);
+            if (sig->param_modes[p] == MODE_READ) { fprintf(o, "%sconst %s *_a%u", sep, pct, p); }
+            else if (sig->param_modes[p] == MODE_INOUT) { fprintf(o, "%s%s *_a%u", sep, pct, p); }
+            else { fprintf(o, "%s%s _a%u", sep, pct, p); }
+        }
+    }
+    fprintf(o, ") {\n    Rain_ForeignEntryGuard _fg = rain_foreign_enter();\n");
+    emit_c_tramp_param_prep(o, sig);
+    if (is_void) {
+        fprintf(o, "    (void)%s(", target_sym);
+    } else {
+        fprintf(o, "    %s _ret = %s(", rct, target_sym);
+    }
+    if (pass_null_ctx) { fprintf(o, "NULL"); }
+    for (uint32_t p = 0u; p < sig->param_count; p++) {
+        const char *sep = (pass_null_ctx || p > 0u) ? ", " : "";
+        const char *tn = sig->param_types[p]->name;
+        bool rd_flt = sig->param_modes[p] == MODE_READ &&
+                      (strcmp(tn, "Float64") == 0 || strcmp(tn, "f32") == 0);
+        if (rd_flt) { fprintf(o, "%s&_ca%u", sep, p); }
+        else { fprintf(o, "%s_a%u", sep, p); }
+    }
+    fprintf(o, ");\n");
+    if (!is_void && strcmp(sig->ret_type->name, "Float64") == 0) {
+        fprintf(o, "    _ret = rain_float_canon(_ret);\n");
+    } else if (!is_void && strcmp(sig->ret_type->name, "f32") == 0) {
+        fprintf(o, "    _ret = rain_f32_canon(_ret);\n");
+    }
+    fprintf(o, "    rain_foreign_exit(&_fg);\n");
+    fprintf(o, is_void ? "    return;\n}\n\n" : "    return _ret;\n}\n\n");
+}
+
 static void emit_one_closure_fn(Emitter *em, Expr *e) {
     assert(e->u.closure != NULL);
     ClosureData *cd = e->u.closure;
@@ -3482,18 +3626,31 @@ static void emit_one_closure_fn(Emitter *em, Expr *e) {
     em->local_count = saved_loc;
     em->when_lock_count = saved_wl;
     em->loop_depth = saved_ld;
+    if (cd->is_extern_c && e->resolved_type != NULL && e->resolved_type->fn_sig != NULL) {
+        uint32_t tid = ++em->closure_seq;
+        cd->c_tramp_id = tid;
+        char csym[64];
+        snprintf(csym, sizeof(csym), "rain_clos_%u", id);
+        emit_c_callback_trampoline(o, tid, e->resolved_type->fn_sig, csym, true);
+    }
 }
 
 static void emit_one_fn_ref_wrap(Emitter *em, Expr *e) {
     assert(e->resolved_type != NULL);
     assert(e->resolved_type->fn_sig != NULL);
+    const FnTypeSig *sig = e->resolved_type->fn_sig;
+    char sym[160];
+    c_fn_symbol(em->prog, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name, sym);
+    if (e->u.fn_ref.is_extern_c) {
+        uint32_t tid = ++em->closure_seq;
+        e->u.fn_ref.c_tramp_id = tid;
+        emit_c_callback_trampoline(em->out, tid, sig, sym, false);
+        return;
+    }
     uint32_t id = ++em->closure_seq;
     e->u.fn_ref.emit_id = id;
-    const FnTypeSig *sig = e->resolved_type->fn_sig;
     char rct[128];
-    char sym[160];
     c_type_name(sig->ret_type, rct);
-    c_fn_symbol(em->prog, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name, sym);
     FILE *o = em->out;
     fprintf(o, "static inline %s rain_fnwrap_%u(void *_raw_ctx", rct, id);
     for (uint32_t p = 0u; p < sig->param_count; p++) {
@@ -3530,6 +3687,7 @@ static void register_closure_spec(Emitter *em, const Expr *call) {
     for (uint32_t i = 0u; i < fn->param_count; i++) {
         const ParamDef *param = &fn->params[i];
         if (param->mode == MODE_INOUT || !type_is_fn(param->type_ref) ||
+            type_is_extern_c_fn(param->type_ref) ||
             (i < 64u && (fn->param_escape_mask & (UINT64_C(1) << i)) != 0u)) {
             arguments &= ~(UINT64_C(1) << i);
         }

@@ -122,7 +122,11 @@ fn main() -> Int { return 0 }
         ("NoBound", LOOP.replace("T: Hash", "T"), "lacks required trait bound 'Hash'"),
         ("LocalNoBound", LOCAL_LOOP, "lacks required trait bound 'Hash'"),
         ("NestedNoEq", bad_nested, "lacks 'Eq'"),
-        ("TooMany", "derive(Eq, Hash, Ord, Eq, Hash)\nstruct S { v: Int }", "at most 4 traits"),
+        (
+            "TooMany",
+            "derive(Eq, Hash, Ord, Clone, Json, Eq, Hash, Ord, Clone)\nstruct S { v: Int }",
+            "at most 8 traits",
+        ),
     ]
     for name, src, error in cases:
         path = program(work, name, src)

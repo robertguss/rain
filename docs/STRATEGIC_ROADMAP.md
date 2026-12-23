@@ -107,17 +107,18 @@ What currently blocks Rain from being a daily-driver Rust replacement on macOS a
 
 *Unlocks: Web backends, embedded database/crypto/compression packages, macOS system framework bindings, and incremental Rain adoption inside existing C/Rust/Swift/Python codebases.*
 
-#### Phase 2A — Generalized Audited C/OS FFI
+#### Phase 2A — Generalized Audited C/OS FFI (Complete)
 - **Goal:** Make wrapping C and macOS system libraries ergonomic while preserving explicit `with Ffi`, entry-module capability confinement, and SHA-256 supply-chain trust receipts.
 - **Scope:**
-  - Support `extern struct` (C-ABI layout), opaque typed handles (`ExternPtr(Tag)`), and **non-capturing C-to-Rain callback trampolines** (`extern "C" fn(...)`) with strict **foreign-entry boundary invariants**:
-    - **Trap barrier:** Never `longjmp` across a foreign C stack frame (C17 UB); trap cleanly or return an error status at the `extern "C"` boundary.
-    - **Thread & capability hygiene:** Safely handle foreign OS threads where `g_rain_fiber_locals == NULL` and forbid ambient OS capability escalation.
-    - **Inverse FP-state guard:** Save host `MXCSR`/`FPCR`, enforce Rain canonical IEEE-754 state on callback entry, and restore host FP state on exit (mirroring Rain-to-C FFI).
-  - Extend `rain.ffi.json` in `tools/rain.py` and `tools/rain_audit.py`:
-    - Allow macOS `"frameworks": ["Metal", "AppKit", "CoreText", ...]` linking (`-framework`) and SHA-256-pinned Objective-C (`.m`) shims on macOS.
-    - Keep strict constructor-ban (`.init_array`/`__mod_init_func`) and exact-symbol-list auditing as the universal default (which pure-C libraries like SQLite3 already satisfy); permit explicit opt-in native-init profiles for C++ system archives (e.g., Skia) **only in the root application's `rain.ffi.json`** (rejected in transitive `rain.lock` dependencies so third-party packages cannot execute pre-`main` code) and flag them prominently in `rain audit` trust receipts.
-- **Exit Gate:** Positive + negative FFI audit suites verify pinned `.c`/`.m` shims, `-framework` links, C-to-Rain callback trap/FP/thread invariants under ASan/UBSan/TSan, rejection of constructor profiles in transitive dependencies, and rejection of tampered headers or symbols.
+  - Support `extern struct` (C-ABI layout + 0-field opaque tag `extern struct Tag {}`), opaque typed handles (`ExternPtr(Tag)` with `extern_ptr_null`/`extern_ptr_is_null` and `Eq`/`Hash`/`Clone`), unified exact-width scalar (`u8..u64`, `i8..i64`/`Int`, `f32`, `f64`/`Float64`) + `void` `-> Unit` C-ABI signatures, and **non-capturing C-to-Rain callback trampolines** (`extern "C" fn(...)`) with strict **foreign-entry boundary invariants**:
+    - **Trap barrier:** Never `longjmp` across a foreign C stack frame (C17 UB); install `foreign_floor = isolate_top` so inner `isolate` blocks inside callbacks recover normally while uncaught traps or `NULL` `read`/`inout` pointer arguments (`code=93`) abort cleanly at the `extern "C"` boundary.
+    - **Thread & capability hygiene:** Safely handle foreign OS threads (`g_rain_fiber_locals == NULL`, `pthread_key_create` TSD destructor freeing grown `heap_cleanups` on foreign `pthread` exit) and zero `g_rain_thread_caps` on callback entry so outer OS capabilities never leak across foreign callbacks.
+    - **Inverse FP-state guard:** Save host `MXCSR`/`x87cw`/`FPCR`, enforce Rain canonical IEEE-754 state + `f32`/`f64` NaN canonicalization on callback entry/exit, and restore host FP state on exit (mirroring Rain-to-C FFI).
+  - Extend `rain.ffi.json` in `tools/rain.py`, `tools/rain_ffi.py`, `tools/rain_pkg.py`, and `tools/rain_audit.py`:
+    - Allow macOS `"frameworks": ["Metal", "AppKit", "CoreText", ...]` linking (`-framework`) and SHA-256-pinned Objective-C (`.m`, `-ObjC -fobjc-arc -std=c17`) shims on macOS (tracked in `rain.lock`).
+    - Keep strict constructor-ban (`.init_array`/`__mod_init_func`/Mach-O ObjC `+load` `__objc_nlclslist`/`__objc_nlcatlist`) and exact-symbol-list auditing as the universal default (`"profile": "strict"`); permit explicit opt-in `"profile": "native_init"` **only in the root application's `rain.ffi.json`** (hard-rejected in transitive and vendored `rain.lock` dependencies) and flag `native_init_libraries` + `WARNING` prominently in `rain audit` trust receipts.
+- **Touchpoints:** `grammar/rain.y`, `src/parse.c`, `src/check.c`, `src/closure.c`, `src/trait.c`, `src/builtins.c`, `src/emit_rt.c`, `src/emit_c.c`, `runtime/rain_rt.h`, `runtime/rain_rt_core.c`, `tools/rain.py`, `tools/rain_ffi.py`, `tools/rain_pkg.py`, `tools/rain_audit.py`, `tests/pr26_phase2a_generalized_ffi.py`.
+- **Exit Gate (Verified):** `tests/pr26_phase2a_generalized_ffi.py`, `tests/pr7_ffi.py`, `tests/pr7_tls.py`, `tests/pr17_phase_b2_ffi_dx.py`, and `tests/test_audit.py` pass across ASan/UBSan/LSan and TSan (`4` foreign `pthread`s + `>512`-cleanup `rain_unwind_grow` TSD teardown with `0` races and `0` leaks), `%expect 0` Bison parity (`71` accept / `30` reject), `38/38` locked Lean 4 theorems (`0` `formal/baseline.json` edits), and `1.35 ms` / `15.96 ms` warm incremental compile (`<= 300 ms`).
 
 #### Phase 2B — Embeddable C Library Export (`rain build --lib`)
 - **Goal:** Compile Rain modules into standalone static (`.a`) or shared (`.dylib`/`.so`) libraries with an auto-generated C17 header (`.h`) for explicit `export fn` entrypoints.

@@ -277,6 +277,10 @@ bool type_is_fn(const TypeRef *ty) {
     return ty != NULL && ty->fn_sig != NULL;
 }
 
+bool type_is_extern_c_fn(const TypeRef *ty) {
+    return ty != NULL && ty->fn_sig != NULL && ty->fn_sig->is_extern_c;
+}
+
 bool fn_sig_is_unsync(const FnTypeSig *sig) {
     if (sig == NULL) { return false; }
     uint32_t blk = EFF_NET | EFF_FILES | EFF_FFI | EFF_PROCESS;
@@ -346,6 +350,7 @@ bool type_has_fn(const Program *prog, const TypeRef *ty, uint32_t depth) {
 static bool fn_sig_eq(const FnTypeSig *a, const FnTypeSig *b, bool allow_sub_eff) {
     assert(a != NULL);
     assert(b != NULL);
+    if (a->is_extern_c != b->is_extern_c) { return false; }
     if (a->param_count != b->param_count) { return false; }
     if (allow_sub_eff) {
         if ((a->effects & ~b->effects) != 0u) { return false; }
@@ -476,7 +481,8 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
         strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
-        strcmp(ty->name, "WireView") == 0 || is_storage_width_type(ty) ||
+        strcmp(ty->name, "WireView") == 0 || strcmp(ty->name, "ExternPtr") == 0 ||
+        is_storage_width_type(ty) ||
         strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
         strcmp(ty->name, "Cown") == 0 || strcmp(ty->name, "UdpPacket") == 0 ||
         strcmp(ty->name, "FileStat") == 0) {
@@ -510,7 +516,7 @@ bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth) {
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd == NULL) { return false; }
     bool free_kind = (sd->kind == SK_VALUE) || (sd->kind == SK_ARENA) ||
-                     (sd->wire_endian != WIRE_NONE) ||
+                     (sd->kind == SK_EXTERN) || (sd->wire_endian != WIRE_NONE) ||
                      (sd->kind == SK_OWNED && sd->region_param_count > 0u);
     if (!free_kind) { return false; }
     for (uint32_t i = 0u; i < sd->field_count; i++) {
@@ -534,7 +540,8 @@ bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth) {
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
         strcmp(ty->name, "Bool") == 0 ||
         strcmp(ty->name, "Unit") == 0 || strcmp(ty->name, "Slice") == 0 ||
-        strcmp(ty->name, "WireView") == 0 || is_storage_width_type(ty) ||
+        strcmp(ty->name, "WireView") == 0 || strcmp(ty->name, "ExternPtr") == 0 ||
+        is_storage_width_type(ty) ||
         strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
         strcmp(ty->name, "Cown") == 0 || strcmp(ty->name, "Arena") == 0 ||
         strcmp(ty->name, "FrozenArena") == 0 || strcmp(ty->name, "Pool") == 0 ||
@@ -561,7 +568,8 @@ bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth) {
         return false;
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
-    if (sd == NULL || sd->wire_endian != WIRE_NONE || sd->kind == SK_LINEAR) {
+    if (sd == NULL || sd->wire_endian != WIRE_NONE || sd->kind == SK_LINEAR ||
+        sd->kind == SK_EXTERN) {
         return false;
     }
     for (uint32_t i = 0u; i < sd->field_count; i++) {
@@ -676,6 +684,7 @@ bool type_has_arena_handle(const Program *prog, const TypeRef *ty, uint32_t dept
 bool type_has_cown(const Program *prog, const TypeRef *ty, uint32_t depth) {
     assert(prog != NULL);
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (strcmp(ty->name, "ExternPtr") == 0) { return false; }
     if (strcmp(ty->name, "Cown") == 0) { return true; }
     if (type_has_cown(prog, ty->arg0, depth + 1u) || type_has_cown(prog, ty->arg1, depth + 1u)) {
         return true;

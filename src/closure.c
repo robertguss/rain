@@ -62,7 +62,7 @@ void check_storable_fn_expr(Checker *ck, const Env *env, const Expr *e,
     assert(ck != NULL);
     assert(where != NULL);
     const TypeRef *ty = target_ty != NULL ? target_ty : (e != NULL ? e->resolved_type : NULL);
-    if (ty == NULL || !type_is_fn(ty)) { return; }
+    if (ty == NULL || !type_is_fn(ty) || type_is_extern_c_fn(ty)) { return; }
     uint32_t used_effs = 0u;
     bool used_sync = false;
     bool used_scope = false;
@@ -178,7 +178,11 @@ static TypeRef *build_fn_type_from_def(Checker *ck, const FnDef *fn, const FnTyp
     }
     sig->ret_type = fn->ret_type;
     bool open_ret = (esig != NULL && esig->ret_type == NULL);
-    if (esig != NULL && !open_ret) {
+    if (esig != NULL && esig->is_extern_c) {
+        sig->is_extern_c = true;
+        sig->effects = 0u;
+        sig->uses_cown_sync = false;
+    } else if (esig != NULL && !open_ret) {
         sig->effects = (fn->effects & esig->effects) | (fn->effects & EFF_PANIC);
         sig->uses_cown_sync = esig->uses_cown_sync &&
                               (fn->uses_cown_sync || fn->param_sync_mask != 0u);
@@ -188,6 +192,30 @@ static TypeRef *build_fn_type_from_def(Checker *ck, const FnDef *fn, const FnTyp
     }
     ty->fn_sig = sig;
     return ty;
+}
+
+static void validate_extern_c_fn_ref(Checker *ck, Expr *e, const FnDef *fn) {
+    uint32_t bad_effs = fn->effects & ~EFF_PANIC;
+    if ((bad_effs & EFF_FFI) != 0u && !is_c_ffi_fn(ck->prog, fn)) {
+        diag_add(ck->dl, "R502", e->line, e->col,
+                 "extern \"C\" callback cannot require 'Ffi' effect",
+                 "keep C-to-Rain callbacks pure or Panic-only");
+    } else if ((bad_effs & ~EFF_FFI) != 0u) {
+        diag_add(ck->dl, "R501", e->line, e->col,
+                 "extern \"C\" callback cannot require OS capability effects",
+                 "keep C callbacks pure; foreign entry zeroes thread capabilities");
+    }
+    if (fn->uses_scope) {
+        diag_add(ck->dl, "R608", e->line, e->col,
+                 "extern \"C\" callback cannot launch scope/spawn tasks",
+                 "keep parallel scope/spawn tasks outside C callbacks");
+    } else if (fn->uses_cown_sync || fn->param_sync_mask != 0u) {
+        diag_add(ck->dl, "R606", e->line, e->col,
+                 "extern \"C\" callback cannot enter 'when' or perform blocking fiber I/O",
+                 "foreign entry detaches fiber context; keep C callbacks synchronous");
+    }
+    e->u.fn_ref.is_extern_c = true;
+    e->u.fn_ref.sync_required = true;
 }
 
 TypeRef *check_fn_ref_expr(Checker *ck, Expr *e, const FnDef *fn, uint32_t effs) {
@@ -210,10 +238,11 @@ TypeRef *check_fn_ref_expr(Checker *ck, Expr *e, const FnDef *fn, uint32_t effs)
                  "keep scope/spawn functions outside isolate blocks");
     }
     const FnTypeSig *esig = ck->expected_fn_sig;
+    bool is_ext_c = (esig != NULL && esig->is_extern_c);
     bool open_ret = (esig != NULL && esig->ret_type == NULL);
     uint32_t covered = (esig != NULL && !open_ret) ? esig->effects : 0u;
     uint32_t cap_effs = (fn->effects & ~EFF_PANIC) & ~covered;
-    if (esig != NULL && (cap_effs & ~effs) != 0u) {
+    if (!is_ext_c && esig != NULL && (cap_effs & ~effs) != 0u) {
         char msg[180];
         snprintf(msg, sizeof(msg),
                  "function '%s' requires capability effect(s) not active or declared on fn(...)",
@@ -221,7 +250,7 @@ TypeRef *check_fn_ref_expr(Checker *ck, Expr *e, const FnDef *fn, uint32_t effs)
         diag_add(ck->dl, (cap_effs & EFF_FFI) != 0u ? "R502" : "R501", e->line, e->col, msg,
                  "add 'with ...' on fn(...) type or activate capability at call site");
     }
-    if ((fn->effects & EFF_PANIC) != 0u && esig != NULL &&
+    if (!is_ext_c && (fn->effects & EFF_PANIC) != 0u && esig != NULL &&
         (open_ret ? (effs & EFF_PANIC) == 0u : (esig->effects & EFF_PANIC) == 0u)) {
         diag_add(ck->dl, "R501", e->line, e->col,
                  "panic-capable function cannot be passed to panic-free fn(...) type",
@@ -231,6 +260,9 @@ TypeRef *check_fn_ref_expr(Checker *ck, Expr *e, const FnDef *fn, uint32_t effs)
     memset(&e->u.fn_ref, 0, sizeof(e->u.fn_ref));
     strncpy(e->u.fn_ref.mod_name, fn->origin_module, RAIN_IDENT_LEN_MAX - 1u);
     strncpy(e->u.fn_ref.fn_name, fn->name, RAIN_IDENT_LEN_MAX - 1u);
+    if (is_ext_c) {
+        validate_extern_c_fn_ref(ck, e, fn);
+    }
     return build_fn_type_from_def(ck, fn, esig);
 }
 
@@ -289,28 +321,38 @@ static TypeRef *resolve_closure_ret_and_effs(Checker *ck, Expr *e, const FnTypeS
         rt = esig->ret_type;
     }
     uint32_t exp_effs = (esig != NULL && !open_ret) ? esig->effects : 0u;
+    bool is_ext_c = (esig != NULL && esig->is_extern_c);
     bool decl_panic = (cd->eff_annot & EFF_PANIC) != 0u;
     bool exp_panic = (exp_effs & EFF_PANIC) != 0u;
-    if (decl_panic && esig != NULL && (open_ret ? (effs & EFF_PANIC) == 0u : !exp_panic)) {
+    if (!is_ext_c && decl_panic && esig != NULL &&
+        (open_ret ? (effs & EFF_PANIC) == 0u : !exp_panic)) {
         diag_add(ck->dl, "R501", e->line, e->col,
                  "closure declares 'with Panic' but expected panic-free fn(...) signature",
                  "remove 'with Panic' or annotate fn(...) type with 'with Panic'");
     }
     uint32_t cap_annot = cd->eff_annot & ~EFF_PANIC;
-    if (esig != NULL && !open_ret && ((cap_annot & ~exp_effs) & ~effs) != 0u) {
+    if (is_ext_c && cap_annot != 0u) {
+        diag_add(ck->dl, (cap_annot & EFF_FFI) != 0u ? "R502" : "R501", e->line, e->col,
+                 "extern \"C\" callback closure cannot declare OS or Ffi capability effects",
+                 "keep C callbacks pure or Panic-only");
+    } else if (!is_ext_c && esig != NULL && !open_ret && ((cap_annot & ~exp_effs) & ~effs) != 0u) {
         diag_add(ck->dl, "R501", e->line, e->col,
                  "closure declares effect(s) not permitted by expected fn(...) or enclosing scope",
                  "annotate expected fn(...) type with 'with ...'");
     }
-    bool allow_panic = decl_panic || exp_panic;
+    bool allow_panic = is_ext_c || decl_panic || exp_panic;
     out_sig->ret_type = rt != NULL ? rt : &TY_UNIT;
-    out_sig->effects = (esig != NULL && !open_ret)
+    out_sig->is_extern_c = is_ext_c;
+    out_sig->effects = is_ext_c ? 0u
+                     : (esig != NULL && !open_ret)
                            ? ((cap_annot & exp_effs) | (allow_panic ? EFF_PANIC : 0u))
                            : (cap_annot | (allow_panic ? EFF_PANIC : 0u));
-    out_sig->uses_cown_sync = (esig != NULL && !open_ret) ? esig->uses_cown_sync : false;
+    out_sig->uses_cown_sync = (!is_ext_c && esig != NULL && !open_ret)
+                                  ? esig->uses_cown_sync : false;
     cd->resolved_ret = out_sig->ret_type;
-    cd->used_effects = (effs & ~EFF_PANIC) | (exp_effs & ~EFF_PANIC) | cap_annot |
-                       (allow_panic ? EFF_PANIC : 0u);
+    cd->used_effects = is_ext_c ? EFF_PANIC
+                                : ((effs & ~EFF_PANIC) | (exp_effs & ~EFF_PANIC) | cap_annot |
+                                   (allow_panic ? EFF_PANIC : 0u));
     *out_body_effs = cd->used_effects;
     return rt;
 }
@@ -343,6 +385,24 @@ static bool run_closure_body(Checker *ck, ClosureData *cd, Env *cenv, TypeRef **
     ck->closure_depth -= 1u;
     if (*rt == NULL) { *rt = (inf_ret != NULL) ? inf_ret : &TY_UNIT; }
     return ret;
+}
+
+static void finalize_extern_c_closure(Checker *ck, const Expr *e, ClosureData *cd) {
+    cd->is_extern_c = true;
+    if (cd->capture_count > 0u) {
+        diag_add(ck->dl, "R105", e->line, e->col,
+                 "extern \"C\" callback closure cannot capture outer variables",
+                 "pass state explicitly via an ExternPtr(Tag) user_data parameter");
+    }
+    if (cd->actual_uses_scope) {
+        diag_add(ck->dl, "R608", e->line, e->col,
+                 "extern \"C\" callback cannot launch scope/spawn tasks",
+                 "keep parallel scope/spawn tasks outside C callbacks");
+    } else if (cd->actual_cown_sync) {
+        diag_add(ck->dl, "R606", e->line, e->col,
+                 "extern \"C\" callback cannot enter 'when' or perform blocking fiber I/O",
+                 "foreign entry detaches fiber context; keep C callbacks synchronous");
+    }
 }
 
 TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
@@ -395,6 +455,9 @@ TypeRef *check_expr_closure(Checker *ck, Expr *e, Env *env, uint32_t effs) {
         merge_loans(&ck->env_arena, &env->items[i].loans, &cenv->items[i].loans);
         merge_arena_monotonic(ck, &env->items[i], cenv->items[i].arena_removed,
                               cenv->items[i].arena_infallible, e->line, e->col);
+    }
+    if (esig != NULL && esig->is_extern_c) {
+        finalize_extern_c_closure(ck, e, cd);
     }
     return ty;
 }
@@ -622,6 +685,10 @@ TypeRef *check_closure_call(Checker *ck, Expr *e, const VarBind *vb, Env *env,
     fn.uses_cown_sync = (vb->is_param && vb->fn_may_capture) ||
                         fn_sig_is_unsync(sig) || vb->fn_hidden_sync;
     fn.uses_scope = (vb->is_param && vb->fn_may_capture) || vb->fn_hidden_scope;
+    if (sig->is_extern_c) {
+        fn.effects |= EFF_FFI;
+        fn.uses_cown_sync = true;
+    }
     for (uint32_t i = 0u; i < sig->param_count; i++) {
         snprintf(params[i].name, sizeof(params[i].name), "arg%u", i + 1u);
         params[i].mode = sig->param_modes[i];

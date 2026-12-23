@@ -945,11 +945,31 @@ static TypeRef *infer_clone_json_mono(MonoCtx *ctx, Expr *e, TypeRef *const *aty
     return NULL;
 }
 
+static TypeRef *infer_extern_ffi_mono(MonoCtx *ctx, Expr *e) {
+    const char *c = e->u.call.callee;
+    if (strcmp(c, "extern_ptr_null") == 0 && e->u.call.arg_count == 1u) {
+        TypeRef *tt = extract_call_type_arg(ctx, e);
+        return tt != NULL ? type_make(ctx->arena, "ExternPtr", tt, NULL) : NULL;
+    }
+    if (strcmp(c, "extern_fn_null") == 0 && e->u.call.arg_count == 1u) {
+        return extract_call_type_arg(ctx, e);
+    }
+    if (strcmp(c, "extern_ptr_is_null") == 0 || strcmp(c, "extern_fn_is_null") == 0) {
+        return type_make(ctx->arena, "Bool", NULL, NULL);
+    }
+    if (strcmp(c, "str_slice") == 0) {
+        return type_make(ctx->arena, "Slice", type_make(ctx->arena, "static", NULL, NULL), NULL);
+    }
+    return NULL;
+}
+
 static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) {
     assert(ctx != NULL);
     assert(e != NULL);
     const char *c = e->u.call.callee;
     TypeRef *t_int = type_make(ctx->arena, "Int", NULL, NULL);
+    TypeRef *ef = infer_extern_ffi_mono(ctx, e);
+    if (ef != NULL) { return ef; }
     TypeRef *ms = infer_map_set_mono(ctx, e, atys, t_int);
     if (ms != NULL) { return ms; }
     TypeRef *wr = infer_wire_builtin_mono(ctx, e, atys, t_int);
@@ -1007,9 +1027,6 @@ static TypeRef *infer_builtin_mono(MonoCtx *ctx, Expr *e, TypeRef *const *atys) 
     if ((strcmp(c, "unwrap_or") == 0 || strcmp(c, "unwrap_err_or") == 0) &&
         e->u.call.arg_count == 2u && atys[0] != NULL) {
         return strcmp(c, "unwrap_or") == 0 ? atys[0]->arg0 : atys[0]->arg1;
-    }
-    if (strcmp(c, "str_slice") == 0) {
-        return type_make(ctx->arena, "Slice", type_make(ctx->arena, "static", NULL, NULL), NULL);
     }
     return t_int;
 }

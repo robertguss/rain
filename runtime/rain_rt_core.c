@@ -40,6 +40,19 @@ void *rain_fiber_copy_arg(const void *arg, size_t size) {
 }
 _Thread_local Rain_Unwind g_rain_thread_unwind;
 enum { RAIN_CLEANUP_HARD_MAX = 1048576u };
+static pthread_once_t g_rain_unwind_tsd_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_rain_unwind_tsd_key;
+static void rain_unwind_tsd_dtor(void *ptr) {
+    Rain_Unwind *u = (Rain_Unwind *)ptr;
+    if (u != NULL) {
+        free(u->heap_cleanups);
+        u->heap_cleanups = NULL;
+        u->cleanup_cap = 0u;
+    }
+}
+static void rain_unwind_tsd_init(void) {
+    if (pthread_key_create(&g_rain_unwind_tsd_key, rain_unwind_tsd_dtor) != 0) abort();
+}
 static void rain_unwind_drop(void *ptr) {
     Rain_Unwind *u = (Rain_Unwind *)ptr;
     if (u != NULL) {
@@ -65,10 +78,33 @@ bool rain_unwind_grow(Rain_Unwind *u) {
     if (buf == NULL) return false;
     if (u->heap_cleanups == NULL) {
         memcpy(buf, u->inl_cleanups, (size_t)u->cleanup_top * sizeof(Rain_CleanupEntry));
+        if (u == &g_rain_thread_unwind) {
+            (void)pthread_once(&g_rain_unwind_tsd_once, rain_unwind_tsd_init);
+            (void)pthread_setspecific(g_rain_unwind_tsd_key, u);
+        }
     }
     u->heap_cleanups = buf;
     u->cleanup_cap = next;
     return true;
+}
+Rain_ForeignEntryGuard rain_foreign_enter(void) {
+    Rain_ForeignEntryGuard g;
+    g.prev_fiber = g_rain_fiber_locals;
+    g_rain_fiber_locals = NULL;
+    g.prev_caps = g_rain_thread_caps;
+    memset(&g_rain_thread_caps, 0, sizeof(g_rain_thread_caps));
+    g.prev_floor = g_rain_thread_unwind.foreign_floor;
+    g_rain_thread_unwind.foreign_floor = g_rain_thread_unwind.isolate_top;
+    g.host_fp = rain_fp_save();
+    rain_fp_set_canonical();
+    return g;
+}
+void rain_foreign_exit(const Rain_ForeignEntryGuard *g) {
+    assert(g != NULL);
+    rain_fp_restore(g->host_fp);
+    g_rain_thread_unwind.foreign_floor = g->prev_floor;
+    g_rain_thread_caps = g->prev_caps;
+    g_rain_fiber_locals = g->prev_fiber;
 }
 void rain_cu_errdefer(void *ctx) {
     Rain_ErrDeferCtx *c = (Rain_ErrDeferCtx *)ctx;
@@ -105,6 +141,7 @@ static const char *rain_trap_reason(int64_t code) {
     if (code == 90LL) return "arithmetic domain or division by zero";
     if (code == 91LL) return "integer overflow";
     if (code == 92LL) return "byte value out of range";
+    if (code == 93LL) return "null pointer passed across extern C callback";
     return "panic";
 }
 static void rain_print_trap_backtrace(int64_t code) {
@@ -120,12 +157,13 @@ static void rain_print_trap_backtrace(int64_t code) {
 _Noreturn void rain_trap(int64_t code) {
     Rain_Unwind *unwind = rain_existing_unwind();
     if (unwind) {
-        while (unwind->isolate_top > 0u &&
+        uint32_t floor = unwind->foreign_floor;
+        while (unwind->isolate_top > floor &&
                unwind->isolates[unwind->isolate_top - 1u].unwinding) {
             unwind->isolate_top -= 1u;
             unwind->isolates[unwind->isolate_top].unwinding = false;
         }
-        if (unwind->isolate_top > 0u) {
+        if (unwind->isolate_top > floor) {
             uint32_t idx = unwind->isolate_top - 1u;
             uint32_t mark = unwind->isolates[idx].cleanup_mark;
             unwind->isolates[idx].trap_code = code;

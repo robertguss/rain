@@ -279,7 +279,7 @@ def is_inline_brace(buf: List[Tuple[str, str]], depth: int, paren_depth: int) ->
     return True
 
 
-def decl_group(first_kind: str, first_tok: str, second_tok: str) -> str:
+def decl_group(first_kind: str, first_tok: str, second_tok: str, third_tok: str = "") -> str:
     if first_kind == "COMMENT":
         return "comment"
     if first_tok == "module":
@@ -288,7 +288,9 @@ def decl_group(first_kind: str, first_tok: str, second_tok: str) -> str:
         return "import"
     if first_tok == "const" or (first_tok == "pub" and second_tok == "const"):
         return "const"
-    if first_tok == "extern" or (first_tok == "pub" and second_tok == "extern"):
+    if (first_tok == "extern" and second_tok == "fn") or (
+        first_tok == "pub" and second_tok == "extern" and third_tok == "fn"
+    ):
         return "extern"
     if first_tok == "derive":
         return "derive"
@@ -317,7 +319,8 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
         if len(stack) == 0 and line_paren_indent == 0 and not line_in_paren:
             k0, t0 = buf[0]
             t1 = buf[1][1] if len(buf) > 1 else ""
-            grp = decl_group(k0, t0, t1)
+            t2 = buf[2][1] if len(buf) > 2 else ""
+            grp = decl_group(k0, t0, t1, t2)
             if lines:
                 if prev_top_group in ("comment", "derive"):
                     pass
@@ -382,6 +385,11 @@ def format_rain(src: str, forbid_comments: bool = False) -> str:
                 i += 1
                 continue
             is_struct = len(stack) == 0 and any(t[1] in ("struct", "enum") for t in buf)
+            if is_struct and i + 1 < n and tokens[i + 1][1] == "}":
+                inline_depth += 1
+                buf.append((kind, val))
+                i += 1
+                continue
             buf.append((kind, val))
             if i + 1 < n and tokens[i + 1][0] == "COMMENT":
                 buf.append(tokens[i + 1])

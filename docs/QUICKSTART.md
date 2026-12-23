@@ -186,7 +186,7 @@ src_dir = "src"
 sqlite_kit = { path = "../sqlite_kit" }
 ```
 
-Lock build inputs (`.rain`, `rain.toml`, `rain.lock`, `rain.ffi.json`, `.c`, `.h`, `.a`, and pinned FFI files — ignoring `README.md` and `.DS_Store`):
+Lock build inputs (`.rain`, `rain.toml`, `rain.lock`, `rain.ffi.json`, `.c`, `.m`, `.h`, `.a`, and pinned FFI files — ignoring `README.md` and `.DS_Store`):
 
 ```bash
 rain lock
@@ -219,7 +219,7 @@ rain ffi pin
 rain ffi pin --check
 ```
 
-`extern fn ... with Ffi` supports `Int`, `Float64`, `Bool`, `Unit`, `Slice(r)`, `read Bytes`, and `inout ByteBuf` parameters, and `Int`/`Float64`/`Bool`/`Unit` returns. Multiple FFI packages compose automatically with strict per-package symbol ownership, constructor audits, and automatic hardware FP-state save/restore across every foreign call.
+`extern fn ... with Ffi` supports exact-width and 64-bit scalars (`u8..u64`, `i8..i64`/`Int`, `f32`, `f64`/`Float64`), `Bool`, `-> Unit` (`void`), C17-layout `extern struct`s, nominal `ExternPtr(Tag)` handles, non-capturing `extern "C" fn(...)` callback trampolines, `Slice(r)`, `read Bytes`, and `inout ByteBuf`. Manifests also support macOS `"frameworks"` + SHA-256-pinned ARC `.m` shims and root-only `"profile": "native_init"` (flagged in `rain audit` and rejected in dependencies). Multiple FFI packages compose automatically with strict per-package symbol ownership, constructor audits, and bidirectional hardware FP-state guards across foreign calls and callbacks.
 
 ---
 
@@ -240,7 +240,7 @@ Rain `0.12.0` is an **experimental pre-1.0 release** (unbounded `0.<minor>.<patc
 1. **Syntax and `std/` APIs are not frozen.** Breaking improvements may land between `0.x` releases until an explicit human `1.0.0` decision.
 2. **Platforms:** **macOS (Apple Silicon & Intel) and Linux** only. Windows is not supported.
 3. **Reserved keywords:** `handle` and `close` are globally reserved keywords (`handle Net with ...`, `with ... close ...`), so identifiers like `fn close(...)` or field `handle` must use names such as `close_db` or `hid`.
-4. **No escaping heap closures, proc macros, or `build.rs`.** Closures (`|x| => expr` and `|x| { ... }`) are stack/scope-bound and cannot be returned or stored in structs/containers.
+4. **No escaping heap closures, proc macros, or `build.rs`.** Non-capturing `fn(...)` and `extern "C" fn(...)` pointers are `Free` storable values, while capturing closures (`|x| => expr` and `|x| { ... }`) are stack/scope-bound and cannot be returned or stored in structs/containers (`R105`).
 5. **Linear container elements:** Move-only `Owned` types (`Bytes`, `List(T)`, `Map(K, V)`, `Set(K)`, `ByteBuf`, and structs/enums owning them) nest and auto-drop cleanly inside `List(T)` / `Map(K, V)` / `Arena(T)` / `Pool(T)`, while `Linear` handles (`Arena`, `FrozenArena`, `Pool`, `File`, `Dir`, `TcpStream`, custom `linear struct`s) remain explicitly scoped via `with ... close` / `defer` / `errdefer` rather than stored inside dynamic containers (`R303`).
 6. **Networking & TLS:** `std.Http` implements HTTP/1.1 (no HTTP/2 or QUIC). TLS 1.3 currently ships as an audited OpenSSL 3 FFI kit under [`examples/tls_kit/`](../examples/tls_kit/); `rain sim` runs TLS workloads over a deterministic plaintext transport while native runs exercise real OpenSSL 3 TLS 1.3.
 7. **Formal verification trust boundary:** Rain's `38` Lean 4 theorems, `2` TLA+ TLC models, and multi-module `--emit-certs` Wuffs/LUF proofs verify abstract models and per-site arithmetic/bounds deductions; the zero-dependency C17 compiler (`src/`) and runtime (`runtime/`) remain in the trusted computing base (verified under ASan, UBSan, TSan, and mutation-tested VOPR).

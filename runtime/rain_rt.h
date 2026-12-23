@@ -56,7 +56,7 @@ typedef struct {
     Rain_CleanupEntry inl_cleanups[RAIN_CLEANUP_MAX];
     Rain_CleanupEntry *heap_cleanups;
     Rain_IsolateFrame isolates[RAIN_ISOLATE_MAX];
-    uint32_t cleanup_top, cleanup_cap, isolate_top;
+    uint32_t cleanup_top, cleanup_cap, isolate_top, foreign_floor;
 } Rain_Unwind;
 enum { RAIN_BYTES_SSO_MAX = 23u, RAIN_BYTES_HEAP_TAG = 0xFFu };
 #define RAIN_BYTES_MAX 2147483647u
@@ -76,6 +76,7 @@ typedef struct {
 _Static_assert(sizeof(Rain_Bytes) == 32u, "Rain_Bytes must be 32 bytes");
 typedef struct { const uint8_t *ptr; uint32_t len; } Rain_Slice;
 typedef struct { const uint8_t *ptr; } Rain_WireView;
+typedef void *Rain_ExternPtr;
 typedef struct { uint8_t *data; uint32_t len; uint32_t cap; } Rain_ByteBuf;
 typedef struct { int fd; uint16_t port; } Rain_TcpListener;
 typedef struct { int fd; } Rain_TcpStream;
@@ -202,6 +203,7 @@ extern _Thread_local int64_t g_rain_test_fail_line;
 extern _Thread_local bool g_rain_test_has_eq;
 extern _Thread_local Rain_FiberLocals *g_rain_fiber_locals;
 extern _Thread_local Rain_Unwind g_rain_thread_unwind;
+extern _Thread_local Rain_CapCtx g_rain_thread_caps;
 static inline bool rain_fiber_active(void) { return g_rain_fiber_locals != NULL; }
 static inline Rain_Unwind *rain_existing_unwind(void) {
     if (__builtin_expect(g_rain_fiber_locals == NULL, 1)) return &g_rain_thread_unwind;
@@ -692,6 +694,10 @@ static inline void rain_fp_restore(Rain_FpState s) {
     __asm__ volatile("ldmxcsr %0" : : "m"(s.mxcsr) : "memory");
     __asm__ volatile("fldcw %0" : : "m"(s.x87cw) : "memory");
 }
+static inline void rain_fp_set_canonical(void) {
+    Rain_FpState s = { .mxcsr = 0x1F80u, .x87cw = 0x037Fu };
+    rain_fp_restore(s);
+}
 #elif defined(__aarch64__)
 typedef struct { uint64_t fpcr; } Rain_FpState;
 static inline Rain_FpState rain_fp_save(void) {
@@ -702,13 +708,26 @@ static inline Rain_FpState rain_fp_save(void) {
 static inline void rain_fp_restore(Rain_FpState s) {
     __asm__ volatile("msr fpcr, %0" : : "r"(s.fpcr) : "memory");
 }
+static inline void rain_fp_set_canonical(void) {
+    Rain_FpState s = { .fpcr = 0ULL };
+    rain_fp_restore(s);
+}
 #else
 typedef fenv_t Rain_FpState;
 static inline Rain_FpState rain_fp_save(void) {
     Rain_FpState s; (void)fegetenv(&s); return s;
 }
 static inline void rain_fp_restore(Rain_FpState s) { (void)fesetenv(&s); }
+static inline void rain_fp_set_canonical(void) { (void)fesetenv(FE_DFL_ENV); }
 #endif
+typedef struct {
+    Rain_FiberLocals *prev_fiber;
+    Rain_CapCtx prev_caps;
+    Rain_FpState host_fp;
+    uint32_t prev_floor;
+} Rain_ForeignEntryGuard;
+Rain_ForeignEntryGuard rain_foreign_enter(void);
+void rain_foreign_exit(const Rain_ForeignEntryGuard *g);
 
 static inline const uint8_t *rain_bytes_ptr(const Rain_Bytes *b) {
     return b->tag == RAIN_BYTES_HEAP_TAG ? b->u.heap.ptr : b->u.inl;
@@ -1115,6 +1134,13 @@ static inline int64_t rain___trait_Ord_i16_cmp(const int16_t *a, const int16_t *
 }
 static inline int64_t rain___trait_Ord_i32_cmp(const int32_t *a, const int32_t *b) {
     return (*a > *b) ? 1LL : ((*a < *b) ? -1LL : 0LL);
+}
+static inline bool rain___trait_Eq_ExternPtr_eq(const Rain_ExternPtr *a,
+                                                const Rain_ExternPtr *b) {
+    return (uintptr_t)*a == (uintptr_t)*b;
+}
+static inline int64_t rain___trait_Hash_ExternPtr_hash(const Rain_ExternPtr *x) {
+    return (int64_t)rain_mix_u64((uint64_t)(uintptr_t)*x);
 }
 
 static inline uint32_t rain_map_round_cap(int64_t cap) {

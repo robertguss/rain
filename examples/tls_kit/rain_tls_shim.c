@@ -226,7 +226,7 @@ int64_t rain_tls_native_client(const uint8_t *ca, uint32_t ca_n) {
     return handle;
 }
 
-int rain_tls_native_close_ctx(int64_t handle) {
+void rain_tls_native_close_ctx(int64_t handle) {
     uint32_t idx = 0u, gen = 0u;
     SSL_CTX *ctx = NULL;
     if (decode_handle(handle, TLS_HANDLE_CTX_BIT, TLS_CTX_MAX, &idx, &gen)) {
@@ -240,7 +240,6 @@ int rain_tls_native_close_ctx(int64_t handle) {
     }
     SSL_CTX_free(ctx);
     ERR_clear_error();
-    return 0;
 }
 
 static bool set_peer(SSL *ssl, const uint8_t *host, uint32_t host_n) {
@@ -305,7 +304,7 @@ int64_t rain_tls_native_attach(int64_t ctx_h, bool server, const uint8_t *host, 
     return handle;
 }
 
-int rain_tls_native_close(int64_t handle) {
+void rain_tls_native_close(int64_t handle) {
     uint32_t idx = 0u, gen = 0u;
     TlsNative *conn = NULL;
     if (decode_handle(handle, TLS_HANDLE_CONN_BIT, TLS_CONN_MAX, &idx, &gen)) {
@@ -319,7 +318,6 @@ int rain_tls_native_close(int64_t handle) {
     }
     free_connection(conn);
     ERR_clear_error();
-    return 0;
 }
 
 static int64_t status(SSL *ssl, int out) {

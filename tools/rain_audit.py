@@ -92,6 +92,7 @@ def audit_ffi_manifests(
         return [], [f"missing or unpinned rain.ffi.json for FFI extern(s): {', '.join(needed)}"]
     out: List[Dict[str, Any]] = []
     for mpath, syms in resolved:
+        is_root = rain_cli.is_root_ffi_manifest(entry, mpath, manifest_arg)
         try:
             raw_spec = json.loads(mpath.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
@@ -100,6 +101,16 @@ def audit_ffi_manifests(
         if not isinstance(raw_spec, dict):
             errors.append(f"invalid FFI manifest {mpath}: expected JSON object")
             continue
+        raw_fws = raw_spec.get("frameworks", [])
+        fws: List[str] = []
+        if not isinstance(raw_fws, list):
+            errors.append(f"invalid FFI frameworks in {mpath}: expected array")
+        else:
+            for fw in raw_fws:
+                if not isinstance(fw, str) or not rain_cli.FFI_FRAMEWORK_RE.fullmatch(fw):
+                    errors.append(f"invalid FFI framework {fw!r} in {mpath}")
+                elif fw not in fws:
+                    fws.append(fw)
         spec_copy = copy.deepcopy(raw_spec)
         try:
             _, mismatches = rain_ffi.pin_manifest_data(mpath.parent, spec_copy)
@@ -110,10 +121,21 @@ def audit_ffi_manifests(
         for lib in raw_spec.get("libraries", []):
             if not isinstance(lib, dict):
                 continue
+            lname = str(lib.get("name", ""))
+            profile = lib.get("profile", "strict")
+            if not isinstance(profile, str) or profile not in rain_cli.FFI_PROFILES:
+                errors.append(f"invalid FFI profile {profile!r} for '{lname}' in {mpath}")
+                profile = str(profile)
+            elif profile == "native_init" and not is_root:
+                errors.append(
+                    f"FFI dependency manifest {mpath} uses forbidden profile"
+                    f" 'native_init' on library '{lname}' (root-only)"
+                )
             src_or_arc = lib.get("source") or lib.get("archive") or ""
             raw_hdrs = lib.get("headers")
             libs_out.append({
-                "name": str(lib.get("name", "")),
+                "name": lname,
+                "profile": profile,
                 "artifact": str(src_or_arc),
                 "sha256": str(lib.get("sha256", "")),
                 "headers": dict(raw_hdrs) if isinstance(raw_hdrs, dict) else {},
@@ -124,7 +146,9 @@ def audit_ffi_manifests(
         out.append({
             "path": str(mpath),
             "sha256": file_sha256(mpath),
+            "is_root": is_root,
             "symbols": sorted(syms),
+            "frameworks": fws,
             "pinned_ok": pinned_ok,
             "mismatches": mismatches,
             "libraries": libs_out,
@@ -199,9 +223,28 @@ def compute_trust_receipt(
     ffi_manifests, ffi_errors = audit_ffi_manifests(entry, externs_by_mod, ffi_manifest)
     errors.extend(ffi_errors)
 
+    all_frameworks: List[str] = []
+    native_init_libs: List[Dict[str, str]] = []
+    for mf in ffi_manifests:
+        for fw in mf.get("frameworks", []):
+            if fw not in all_frameworks:
+                all_frameworks.append(fw)
+        for lib in mf.get("libraries", []):
+            if lib.get("profile") == "native_init":
+                native_init_libs.append({
+                    "manifest": mf["path"],
+                    "library": lib["name"],
+                    "artifact": lib["artifact"],
+                })
+
     tcb = list(TCB_COMPONENTS)
     if all_externs:
         tcb.append(f"linked foreign C code ({len(all_externs)} extern symbol(s))")
+    if all_frameworks:
+        tcb.append(f"macOS system frameworks ({', '.join(all_frameworks)})")
+    if native_init_libs:
+        names = ", ".join(item["library"] for item in native_init_libs)
+        tcb.append(f"pre-main native_init constructors ({names})")
     if verify_lean:
         tcb.append("Lean v4.36.0 kernel (formal/check_certs.py)")
 
@@ -221,6 +264,8 @@ def compute_trust_receipt(
         },
         "ffi": {
             "extern_symbols": sorted(all_externs),
+            "frameworks": all_frameworks,
+            "native_init_libraries": native_init_libs,
             "manifests": ffi_manifests,
         },
         "wuffs_certs": {
@@ -258,6 +303,14 @@ def print_receipt_text(receipt: Dict[str, Any]) -> None:
         print(f"  ffi_externs  : {', '.join(syms)} (pinned_ok={str(all_pin).lower()})")
     else:
         print("  ffi_externs  : none")
+    if ffi.get("frameworks"):
+        print(f"  frameworks   : {', '.join(ffi['frameworks'])}")
+    if ffi.get("native_init_libraries"):
+        names = ", ".join(item["library"] for item in ffi["native_init_libraries"])
+        print(
+            f"  WARNING      : pre-main native_init constructors enabled for root FFI"
+            f" library: {names}"
+        )
     wc = receipt["wuffs_certs"]
     print(
         f"  wuffs_certs  : checked={str(wc['checked']).lower()}"

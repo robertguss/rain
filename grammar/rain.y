@@ -25,8 +25,8 @@ void yyerror(const char *s);
 %token KW_WHEN KW_COWN KW_RETRY KW_YIELD KW_ISOLATE KW_HANDLE KW_SCOPE KW_SPAWN
 %token KW_READ KW_INOUT KW_TAKE KW_OK KW_ERR KW_TRUE KW_FALSE
 %token KW_AND KW_OR KW_NOT
-%token UPPER_IDENT INT_LIT FLOAT_LIT CHAR_LIT STR_LIT
-%token <span> LOWER_IDENT
+%token UPPER_IDENT INT_LIT FLOAT_LIT CHAR_LIT
+%token <span> LOWER_IDENT STR_LIT
 %token ARROW FAT_ARROW EQEQ BANGEQ LE GE UNDERSCORE DOTDOT
 %token PLUS_WRAP MINUS_WRAP STAR_WRAP
 %token PLUSEQ MINUSEQ PLUS_WRAP_EQ MINUS_WRAP_EQ SHL SHR
@@ -138,6 +138,7 @@ struct_kind
     | KW_VALUE
     | KW_LINEAR
     | KW_ARENA
+    | KW_EXTERN
     | LOWER_IDENT '(' LOWER_IDENT ')'
       {
           bool ok_w = ($1.len == 4u && memcmp($1.ptr, "wire", 4u) == 0);
@@ -249,12 +250,23 @@ fn_type_effect_list
     | fn_type_effect_list '+' UPPER_IDENT
     ;
 
+extern_c_abi
+    : KW_EXTERN STR_LIT
+      {
+          if ($2.len != 3u || memcmp($2.ptr, "\"C\"", 3u) != 0) {
+              yyerror("unsupported ABI string");
+              YYERROR;
+          }
+      }
+    ;
+
 ret_type_expr
     : UPPER_IDENT
     | UPPER_IDENT '(' type_arg_list ')'
     | LOWER_IDENT
     | '[' type_expr ';' array_len_spec ']'
     | KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr
+    | extern_c_abi KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr
     | '(' type_expr ')'
     ;
 
@@ -687,6 +699,7 @@ compound_type_arg
     | '[' compound_type_arg ';' array_len_spec ']'
     | KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr
     | KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr KW_WITH fn_type_effect_list
+    | extern_c_abi KW_FN '(' opt_fn_param_types ')' ARROW ret_type_expr
     ;
 
 call_arg

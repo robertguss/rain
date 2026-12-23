@@ -2,11 +2,15 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 from typing import Any, List, Tuple
 
 sys.dont_write_bytecode = True
+
+FFI_FRAMEWORK_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,127}")
+FFI_PROFILES = ("strict", "native_init")
 
 
 def fail(message: str, code: int = 1) -> None:
@@ -52,6 +56,12 @@ def safe_rel_file(base_dir: pathlib.Path, rel: Any, label: str) -> pathlib.Path:
 
 
 def pin_manifest_data(base_dir: pathlib.Path, spec: dict) -> Tuple[int, List[str]]:
+    raw_fws = spec.get("frameworks", [])
+    if not isinstance(raw_fws, list):
+        fail("FFI frameworks must be an array of framework names")
+    for fw in raw_fws:
+        if not isinstance(fw, str) or not FFI_FRAMEWORK_RE.fullmatch(fw):
+            fail(f"invalid FFI framework name {fw!r}")
     libs = spec.get("libraries", [])
     if not isinstance(libs, list):
         fail("FFI libraries must be an array")
@@ -60,11 +70,16 @@ def pin_manifest_data(base_dir: pathlib.Path, spec: dict) -> Tuple[int, List[str
         if not isinstance(lib, dict):
             fail("FFI libraries entries must be objects")
         name = lib.get("name", "<unnamed>")
+        profile = lib.get("profile", "strict")
+        if not isinstance(profile, str) or profile not in FFI_PROFILES:
+            fail(f"FFI library '{name}' has invalid profile {profile!r}")
         choices = [k for k in ("source", "archive") if lib.get(k) not in (None, "")]
         if len(choices) != 1:
             fail(f"FFI library '{name}' must specify one 'source' or 'archive' path")
         kind = choices[0]
         target = safe_rel_file(base_dir, lib[kind], f"library '{name}' {kind}")
+        if kind == "source" and target.suffix not in (".c", ".m"):
+            fail(f"FFI library '{name}' source must end in .c or .m: {lib[kind]}")
         got = hashlib.sha256(target.read_bytes()).hexdigest()
         old = lib.get("sha256")
         if not isinstance(old, str) or old.lower() != got:

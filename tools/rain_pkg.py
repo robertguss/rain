@@ -32,7 +32,7 @@ def toml_quote(text: str) -> str:
 
 
 BUILD_INPUT_NAMES = {"rain.toml", "rain.lock", "rain.ffi.json"}
-BUILD_INPUT_EXTS = {".rain", ".c", ".h", ".a"}
+BUILD_INPUT_EXTS = {".rain", ".c", ".m", ".h", ".a"}
 
 
 def ffi_referenced_files(root: pathlib.Path, manifest_path: pathlib.Path) -> set[pathlib.Path]:

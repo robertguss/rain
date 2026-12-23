@@ -879,7 +879,9 @@ static void fmt_type_ref_d(const TypeRef *t, char *out, size_t cap, uint32_t dep
         if (t->fn_sig->uses_cown_sync && used + 14u < sizeof(ef)) {
             snprintf(ef + used, sizeof(ef) - used, "%sCownSync", used == 0u ? " with " : " + ");
         }
-        snprintf(out, cap, "fn(%u params) -> %s%s", t->fn_sig->param_count, rt, ef);
+        snprintf(out, cap, "%sfn(%u params) -> %s%s",
+                 t->fn_sig->is_extern_c ? "extern \"C\" " : "",
+                 t->fn_sig->param_count, rt, ef);
         return;
     }
     if (is_array_type(t)) {
@@ -1243,6 +1245,11 @@ static TypeRef *check_expr_struct_lit(Checker *ck, Expr *e, Env *env,
         snprintf(msg, sizeof(msg), "unknown struct '%s'", e->u.slit.struct_name);
         diag_add(ck->dl, "R307", e->line, e->col, msg, "declare struct before constructing it");
         return &TY_UNIT;
+    }
+    if (sd->kind == SK_EXTERN && sd->field_count == 0u) {
+        diag_add(ck->dl, "R502", e->line, e->col,
+                 "cannot construct empty opaque extern struct by value",
+                 "pass or store opaque C handles via ExternPtr(Tag)");
     }
     if (is_foreign_linear(ck, sd)) {
         char msg[200];
@@ -2445,6 +2452,11 @@ static void check_stmt_unpack(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                  "check struct name");
         return;
     }
+    if (sd->kind == SK_EXTERN && sd->field_count == 0u) {
+        diag_add(ck->dl, "R502", st->line, st->col,
+                 "cannot destructure empty opaque extern struct",
+                 "use ExternPtr(Tag) for opaque C handles");
+    }
     if (is_foreign_linear(ck, sd)) {
         char msg[200];
         snprintf(msg, sizeof(msg), "cannot destructure foreign linear struct '%s' outside '%s'",
@@ -3423,12 +3435,50 @@ bool check_block(Checker *ck, Stmt **stmts, uint32_t count, Env *env,
     return returned;
 }
 
-static bool is_ffi_scalar_type(const TypeRef *ty) {
-    if (ty == NULL || ty->arg0 != NULL || ty->arg1 != NULL) {
+static bool is_c_abi_value_type(const Program *prog, const TypeRef *ty, bool allow_array,
+                                uint32_t depth) {
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (ty->fn_sig != NULL) {
+        if (!ty->fn_sig->is_extern_c) { return false; }
+        for (uint32_t i = 0u; i < ty->fn_sig->param_count; i++) {
+            if (!is_c_abi_value_type(prog, ty->fn_sig->param_types[i], false, depth + 1u)) {
+                return false;
+            }
+        }
+        return type_eq(ty->fn_sig->ret_type, &TY_UNIT) ||
+               is_c_abi_value_type(prog, ty->fn_sig->ret_type, false, depth + 1u);
+    }
+    if (is_array_type(ty)) {
+        uint32_t alen = 0u;
+        return allow_array && array_type_has_len(ty, &alen) && alen >= 1u &&
+               alen <= RAIN_ARRAY_LEN_MAX &&
+               is_c_abi_value_type(prog, ty->arg0, true, depth + 1u);
+    }
+    if (strcmp(ty->name, "ExternPtr") == 0) {
+        if (type_arg_count(ty) != 1u || ty->arg0 == NULL || ty->arg0->fn_sig != NULL ||
+            is_array_type(ty->arg0) || type_arg_count(ty->arg0) != 0u) {
+            return false;
+        }
+        const StructDef *tsd = find_struct_def(prog, ty->arg0->name);
+        return tsd != NULL && tsd->kind == SK_EXTERN &&
+               tsd->type_param_count == 0u && tsd->region_param_count == 0u;
+    }
+    if (type_arg_count(ty) != 0u) { return false; }
+    if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
+        strcmp(ty->name, "Bool") == 0 || is_storage_width_type(ty)) {
+        return true;
+    }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd == NULL || sd->kind != SK_EXTERN || sd->field_count == 0u ||
+        sd->type_param_count > 0u || sd->region_param_count > 0u) {
         return false;
     }
-    return strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
-           strcmp(ty->name, "Bool") == 0 || strcmp(ty->name, "Unit") == 0;
+    for (uint32_t f = 0u; f < sd->field_count; f++) {
+        if (!is_c_abi_value_type(prog, sd->fields[f].type_ref, true, depth + 1u)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static void check_ffi_extern_sig(Checker *ck, const FnDef *fn) {
@@ -3440,22 +3490,26 @@ static void check_ffi_extern_sig(Checker *ck, const FnDef *fn) {
         bool ok_bytebuf = (pd->mode == MODE_INOUT) && type_eq(pd->type_ref, &TY_BYTEBUF);
         bool ok_slice = (pd->mode == MODE_TAKE) && strcmp(pd->type_ref->name, "Slice") == 0 &&
                         pd->type_ref->arg0 != NULL;
-        if (!is_ffi_scalar_type(pd->type_ref) && !ok_bytes && !ok_bytebuf && !ok_slice) {
+        bool ok_c = is_c_abi_value_type(ck->prog, pd->type_ref, false, 0u);
+        if (!ok_c && !ok_bytes && !ok_bytebuf && !ok_slice) {
             char msg[180];
             snprintf(msg, sizeof(msg),
                      "parameter '%s' of type '%s' cannot cross C-ABI FFI boundary",
                      pd->name, pd->type_ref->name);
             diag_add(ck->dl, "R502", pd->line, 1u, msg,
-                     "use Int, Float64, Bool, Unit, Slice(r), read Bytes, or inout ByteBuf "
-                     "in extern fn ... with Ffi");
+                     "use C-ABI scalars (u8..u64, i8..i64, Int, f32, Float64, Bool), "
+                     "ExternPtr(Tag), extern struct, extern \"C\" fn, Slice(r), read Bytes, "
+                     "or inout ByteBuf");
         }
     }
-    if (!is_ffi_scalar_type(fn->ret_type)) {
+    if (!type_eq(fn->ret_type, &TY_UNIT) &&
+        !is_c_abi_value_type(ck->prog, fn->ret_type, false, 0u)) {
         char msg[180];
         snprintf(msg, sizeof(msg),
                  "return type '%s' cannot cross C-ABI FFI boundary", fn->ret_type->name);
         diag_add(ck->dl, "R502", fn->line, 1u, msg,
-                 "return Int, Float64, Bool, or Unit from extern fn ... with Ffi");
+                 "return Unit (void), a C-ABI scalar, ExternPtr(Tag), non-empty extern struct, "
+                 "or extern \"C\" fn(...)");
     }
 }
 
@@ -3464,8 +3518,8 @@ const FnDef *find_lowered_impl_fn(const Program *prog, const char *trait_name,
     if (prog == NULL || ty == NULL) { return NULL; }
     if (strcmp(ty->name, "Int") == 0 || strcmp(ty->name, "Float64") == 0 ||
         strcmp(ty->name, "Bool") == 0 || strcmp(ty->name, "Bytes") == 0 ||
-        strcmp(ty->name, "Slice") == 0 || is_storage_width_type(ty) ||
-        is_array_type(ty)) {
+        strcmp(ty->name, "Slice") == 0 || strcmp(ty->name, "ExternPtr") == 0 ||
+        is_storage_width_type(ty) || is_array_type(ty)) {
         return NULL;
     }
     char mname[RAIN_IDENT_LEN_MAX];
@@ -3620,6 +3674,10 @@ static bool cg_local_may_sync(const CgBuild *b, const char *name) {
 static uint32_t cg_param_index(const CgBuild *b, const char *name) {
     if (cg_is_local(b, name)) { return UINT32_MAX; }
     for (uint32_t i = 0u; i < b->cur_param_count && i < 64u; i++) {
+        if (b->cur_params[i].type_ref != NULL &&
+            type_is_extern_c_fn(b->cur_params[i].type_ref)) {
+            continue;
+        }
         if (strcmp(b->cur_params[i].name, name) == 0 &&
             (b->cur_params[i].type_ref == NULL || type_is_fn(b->cur_params[i].type_ref))) {
             return i;
@@ -4239,6 +4297,12 @@ static void check_decl_named_type_wf(Checker *ck, const TypeRef *ty, uint32_t ac
                  "declare struct or enum before referencing it");
         return;
     }
+    if (sd != NULL && sd->kind == SK_EXTERN && sd->field_count == 0u) {
+        diag_add(ck->dl, "R502", line, 1u,
+                 "empty opaque extern struct cannot be used by value",
+                 "wrap opaque C tag struct in ExternPtr(Tag)");
+        return;
+    }
     if (sd != NULL && sd->region_param_count > 0u) {
         check_decl_view_struct_wf(ck, sd, ty, rparams, rcount, line);
         return;
@@ -4273,6 +4337,10 @@ static bool array_inline_bytes_ok(const Program *prog, const TypeRef *ty, uint32
     }
     if (strcmp(ty->name, "Bool") == 0 || strcmp(ty->name, "Unit") == 0) {
         *out_bytes = 1u;
+        return true;
+    }
+    if (strcmp(ty->name, "ExternPtr") == 0 || type_is_extern_c_fn(ty)) {
+        *out_bytes = 8u;
         return true;
     }
     if (strcmp(ty->name, "Bytes") == 0 || strcmp(ty->name, "Slice") == 0) {
@@ -4406,6 +4474,27 @@ static void check_decl_map_set_wf(Checker *ck, const TypeRef *ty, uint32_t ac,
     }
 }
 
+static void check_decl_extern_ptr_wf(Checker *ck, const TypeRef *ty, uint32_t ac, uint32_t line) {
+    if (ac != 1u || ty->arg0 == NULL) {
+        diag_add(ck->dl, "R303", line, 1u, "ExternPtr requires 1 struct tag ExternPtr(Tag)",
+                 "write ExternPtr(Tag) where Tag is a declared struct");
+        return;
+    }
+    if (ty->arg0->fn_sig != NULL || is_array_type(ty->arg0) || type_arg_count(ty->arg0) != 0u) {
+        diag_add(ck->dl, "R502", line, 1u,
+                 "ExternPtr(Tag) requires a non-generic, non-region declared struct Tag",
+                 "declare 'extern struct Tag {}' and write ExternPtr(Tag)");
+        return;
+    }
+    const StructDef *tsd = find_struct_def(ck->prog, ty->arg0->name);
+    if (tsd == NULL || tsd->kind != SK_EXTERN ||
+        tsd->type_param_count > 0u || tsd->region_param_count > 0u) {
+        diag_add(ck->dl, "R502", line, 1u,
+                 "ExternPtr(Tag) requires a non-generic, non-region extern struct Tag",
+                 "declare 'extern struct Tag {}' and write ExternPtr(Tag)");
+    }
+}
+
 static void check_decl_fn_type_wf(Checker *ck, const TypeRef *ty,
                                   const char (*rparams)[RAIN_IDENT_LEN_MAX], uint32_t rcount,
                                   bool allow_cown_reg, uint32_t line, uint32_t depth) {
@@ -4413,8 +4502,21 @@ static void check_decl_fn_type_wf(Checker *ck, const TypeRef *ty,
     for (uint32_t i = 0u; i < sig->param_count; i++) {
         check_decl_type_wf(ck, sig->param_types[i], rparams, rcount,
                            allow_cown_reg, line, depth + 1u);
+        if (sig->is_extern_c && !is_c_abi_value_type(ck->prog, sig->param_types[i], false, 0u)) {
+            diag_add(ck->dl, "R502", line, 1u,
+                     "parameter type cannot cross extern \"C\" fn ABI boundary",
+                     "use C-ABI scalars, ExternPtr(Tag), non-empty extern struct, "
+                     "or extern \"C\" fn(...)");
+        }
     }
     check_decl_type_wf(ck, sig->ret_type, rparams, rcount, false, line, depth + 1u);
+    if (sig->is_extern_c && !type_eq(sig->ret_type, &TY_UNIT) &&
+        !is_c_abi_value_type(ck->prog, sig->ret_type, false, 0u)) {
+        diag_add(ck->dl, "R502", line, 1u,
+                 "return type cannot cross extern \"C\" fn ABI boundary",
+                 "return Unit (void), a C-ABI scalar, ExternPtr(Tag), non-empty extern struct, "
+                 "or extern \"C\" fn(...)");
+    }
 }
 
 static void check_decl_container_wf(Checker *ck, const TypeRef *ty, uint32_t ac,
@@ -4442,6 +4544,10 @@ static void check_decl_type_wf(Checker *ck, const TypeRef *ty,
     }
     if (is_storage_width_type(ty)) { return; }
     uint32_t ac = type_arg_count(ty);
+    if (strcmp(ty->name, "ExternPtr") == 0) {
+        check_decl_extern_ptr_wf(ck, ty, ac, line);
+        return;
+    }
     if (strcmp(ty->name, "Slice") == 0) {
         if (ac != 1u) {
             diag_add(ck->dl, "R303", line, 1u, "Slice requires region parameter Slice(r)",
@@ -4543,6 +4649,30 @@ static bool is_valid_wire_field_type(const Program *prog, const TypeRef *ft, uin
     return sub != NULL && sub->wire_endian != WIRE_NONE;
 }
 
+static void check_extern_struct_decl(Checker *ck, const StructDef *sd, bool has_cycle) {
+    bool bad_field = false;
+    for (uint32_t f = 0u; f < sd->field_count; f++) {
+        const TypeRef *ft = sd->fields[f].type_ref;
+        if (!has_cycle && !is_c_abi_value_type(ck->prog, ft, true, 0u)) {
+            bad_field = true;
+            diag_add(ck->dl, "R502", sd->fields[f].line, 1u,
+                     "extern struct field type cannot cross C-ABI layout boundary",
+                     "use exact-width/64-bit scalars, Bool, ExternPtr(Tag), [T; N], "
+                     "non-empty extern struct, or extern \"C\" fn(...)");
+        }
+    }
+    if (sd->field_count > 0u && !has_cycle && !bad_field) {
+        TypeRef sty = {"", NULL, NULL, {NULL}, 0u, NULL};
+        strncpy(sty.name, sd->name, RAIN_IDENT_LEN_MAX - 1u);
+        uint64_t bytes = 0u;
+        if (!array_inline_bytes_ok(ck->prog, &sty, 0u, &bytes)) {
+            diag_add(ck->dl, "R311", sd->line, 1u,
+                     "extern struct exceeds 1 MiB inline byte limit",
+                     "keep extern struct size <= 1 MiB");
+        }
+    }
+}
+
 static void check_one_struct_decl(Checker *ck, const StructDef *sd) {
     for (uint32_t a = 0u; a < sd->region_param_count; a++) {
         for (uint32_t b = 0u; b < a; b++) {
@@ -4586,6 +4716,9 @@ static void check_one_struct_decl(Checker *ck, const StructDef *sd) {
                      "wire struct is empty or exceeds max nesting depth (16) or size (1 MiB)",
                      "keep wire structs non-empty, <= 16 levels deep, and <= 1 MiB");
         }
+    }
+    if (sd->kind == SK_EXTERN) {
+        check_extern_struct_decl(ck, sd, has_cycle);
     }
 }
 
@@ -4656,8 +4789,8 @@ static void check_one_fn(Checker *ck, FnDef *fn) {
         b.is_arena_handle = type_has_arena_handle(ck->prog, fn->params[p].type_ref, 0u);
         b.param_mode = fn->params[p].mode;
         b.is_param = true;
-        b.fn_may_capture = type_is_fn(b.type_ref) && p < 64u &&
-                           ((fn->param_escape_mask & (UINT64_C(1) << p)) == 0u);
+        b.fn_may_capture = type_is_fn(b.type_ref) && !type_is_extern_c_fn(b.type_ref) &&
+                           p < 64u && ((fn->param_escape_mask & (UINT64_C(1) << p)) == 0u);
         env_push(ck, &env, b, fn->params[p].line);
     }
     for (uint32_t p = 0u; p < env.count; p++) {
@@ -4780,7 +4913,11 @@ static void check_post_sync_expr(const Program *prog, DiagList *dl, const Expr *
                            e->line, e->col, in_when, in_iso);
         if (e->u.fn_ref.sync_required) {
             const FnDef *rf = find_fn_def(prog, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name);
-            if (rf != NULL && (rf->uses_cown_sync || rf->param_sync_mask != 0u)) {
+            if (rf != NULL && rf->uses_scope) {
+                diag_add(dl, "R608", e->line, e->col,
+                         "fn(...) pointer cannot bind function transitively launching scope/spawn",
+                         "keep parallel scope/spawn tasks as direct calls");
+            } else if (rf != NULL && (rf->uses_cown_sync || rf->param_sync_mask != 0u)) {
                 diag_add(dl, "R606", e->line, e->col,
                          "sync fn(...) pointer cannot bind function transitively using cown sync",
                          "annotate fn(...) type with blocking effect or 'with CownSync'");
@@ -5150,6 +5287,14 @@ void resolve_early_consts_and_arrays(RainArena *arena, Program *prog, DiagList *
     preeval_int_consts(prog);
     EarlyArrayCtx ctx = {prog, dl, NULL, 0u};
     for (uint32_t s = 0u; s < prog->struct_count; s++) {
+        if (prog->structs[s].kind == SK_EXTERN &&
+            (prog->structs[s].type_param_count > 0u ||
+             prog->structs[s].region_param_count > 0u ||
+             prog->structs[s].generic_param_count > 0u)) {
+            diag_add(dl, "R502", prog->structs[s].line, 1u,
+                     "extern struct cannot declare generic type or region parameters",
+                     "declare concrete C-ABI fields on extern struct");
+        }
         ctx.tparams = prog->structs[s].type_params;
         ctx.tcount = prog->structs[s].type_param_count;
         for (uint32_t f = 0u; f < prog->structs[s].field_count; f++) {
@@ -5448,7 +5593,9 @@ static bool pe_scan_fn(const Program *prog, FnDef *fn) {
     ctx.origin = fn->origin_module;
     uint64_t tracked = 0u;
     for (uint32_t p = 0u; p < fn->param_count && p < 64u; p++) {
-        uint64_t bit = type_is_fn(fn->params[p].type_ref) ? (UINT64_C(1) << p) : 0u;
+        uint64_t bit = (type_is_fn(fn->params[p].type_ref) &&
+                        !type_is_extern_c_fn(fn->params[p].type_ref))
+                           ? (UINT64_C(1) << p) : 0u;
         tracked |= bit;
         pe_push(&ctx, fn->params[p].name, bit);
     }

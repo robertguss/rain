@@ -184,7 +184,8 @@ void c_mangle_name(const TypeRef *ty, char buf[128]) {
     assert(buf != NULL);
     if (ty->fn_sig != NULL) {
         uint64_t h = fn_sig_abi_hash(ty->fn_sig);
-        snprintf(buf, 128, "Fn_%016llx", (unsigned long long)h);
+        snprintf(buf, 128, "%s_%016llx",
+                 ty->fn_sig->is_extern_c ? "CFn" : "Fn", (unsigned long long)h);
         return;
     }
     if (is_array_type(ty)) {
@@ -205,6 +206,7 @@ void c_mangle_name(const TypeRef *ty, char buf[128]) {
     }
     const char *p1 = NULL;
     if (strcmp(ty->name, "WireView") == 0) { p1 = "WireView"; }
+    else if (strcmp(ty->name, "ExternPtr") == 0) { p1 = "ExternPtr"; }
     else if (strcmp(ty->name, "Arena") == 0) { p1 = "Arena"; }
     else if (strcmp(ty->name, "FrozenArena") == 0) { p1 = "FrozenArena"; }
     else if (strcmp(ty->name, "Pool") == 0) { p1 = "Pool"; }
@@ -261,6 +263,7 @@ void c_type_name(const TypeRef *ty, char buf[128]) {
     if (strcmp(ty->name, "Bytes") == 0) { strcpy(buf, "Rain_Bytes"); return; }
     if (strcmp(ty->name, "Slice") == 0) { strcpy(buf, "Rain_Slice"); return; }
     if (strcmp(ty->name, "WireView") == 0) { strcpy(buf, "Rain_WireView"); return; }
+    if (strcmp(ty->name, "ExternPtr") == 0) { strcpy(buf, "Rain_ExternPtr"); return; }
     if (is_storage_width_type(ty)) {
         strcpy(buf, storage_width_c_type(storage_width_by_name(ty->name)));
         return;
@@ -1568,6 +1571,7 @@ static void emit_struct_type_ready(TypeCollector *tc, const StructDef *sd,
                                    uint32_t idx, uint32_t depth) {
     if (tc->s_done[idx]) { return; }
     tc->s_done[idx] = true;
+    if (sd->kind == SK_EXTERN && sd->field_count == 0u) { return; }
     for (uint32_t f = 0u; f < sd->field_count; f++) {
         emit_val_type_ready(tc, sd->fields[f].type_ref, depth + 1u);
     }
@@ -1667,6 +1671,17 @@ static void emit_slab_container_typedefs(FILE *o, TypeCollector *tc) {
     emit_list_typedefs(o, tc);
 }
 
+static void emit_dep_fn_type(FILE *o, TypeCollector *tc, const TypeRef *dep, uint32_t depth) {
+    if (dep == NULL || dep->fn_sig == NULL) { return; }
+    char pm[128];
+    c_mangle_name(dep, pm);
+    for (uint32_t k = 0u; k < tc->fn_count; k++) {
+        if (strcmp(tc->fns[k], pm) == 0) {
+            emit_fn_type_typedef(o, tc, k, depth + 1u);
+        }
+    }
+}
+
 static void emit_fn_type_typedef(FILE *o, TypeCollector *tc, uint32_t idx, uint32_t depth) {
     if (tc->fn_done[idx] || depth >= 16u) { return; }
     tc->fn_done[idx] = true;
@@ -1675,20 +1690,34 @@ static void emit_fn_type_typedef(FILE *o, TypeCollector *tc, uint32_t idx, uint3
     assert(ty->fn_sig != NULL);
     const FnTypeSig *sig = ty->fn_sig;
     for (uint32_t p = 0u; p < sig->param_count; p++) {
-        if (sig->param_types[p]->fn_sig != NULL) {
-            char pm[128];
-            c_mangle_name(sig->param_types[p], pm);
-            for (uint32_t k = 0u; k < tc->fn_count; k++) {
-                if (strcmp(tc->fns[k], pm) == 0) {
-                    emit_fn_type_typedef(o, tc, k, depth + 1u);
-                }
+        emit_dep_fn_type(o, tc, sig->param_types[p], depth);
+        if (!sig->is_extern_c) { emit_result_fwd(tc, sig->param_types[p]); }
+    }
+    emit_dep_fn_type(o, tc, sig->ret_type, depth);
+    if (!sig->is_extern_c) { emit_result_fwd(tc, sig->ret_type); }
+    char rct[128];
+    if (sig->is_extern_c && strcmp(sig->ret_type->name, "Unit") == 0) {
+        strcpy(rct, "void");
+    } else {
+        c_type_name(sig->ret_type, rct);
+    }
+    if (sig->is_extern_c) {
+        fprintf(o, "typedef %s (*Rain_%s)(", rct, tc->fns[idx]);
+        if (sig->param_count == 0u) {
+            fprintf(o, "void");
+        } else {
+            for (uint32_t p = 0u; p < sig->param_count; p++) {
+                const char *sep = p == 0u ? "" : ", ";
+                char pct[128];
+                c_type_name(sig->param_types[p], pct);
+                if (sig->param_modes[p] == MODE_READ) { fprintf(o, "%sconst %s *", sep, pct); }
+                else if (sig->param_modes[p] == MODE_INOUT) { fprintf(o, "%s%s *", sep, pct); }
+                else { fprintf(o, "%s%s", sep, pct); }
             }
         }
-        emit_result_fwd(tc, sig->param_types[p]);
+        fprintf(o, ");\n");
+        return;
     }
-    emit_result_fwd(tc, sig->ret_type);
-    char rct[128];
-    c_type_name(sig->ret_type, rct);
     fprintf(o, "struct Rain_%s { %s (*fn)(void *_ctx", tc->fns[idx], rct);
     for (uint32_t p = 0u; p < sig->param_count; p++) {
         char pct[128];
@@ -1822,7 +1851,11 @@ static void emit_user_fwd_and_collect(FILE *o, const Program *prog, TypeCollecto
         }
     }
     for (uint32_t i = 0u; i < tc->fn_count; i++) {
-        fprintf(o, "typedef struct Rain_%s Rain_%s;\n", tc->fns[i], tc->fns[i]);
+        if (tc->fn_types[i]->fn_sig->is_extern_c) {
+            emit_fn_type_typedef(o, tc, i, 0u);
+        } else {
+            fprintf(o, "typedef struct Rain_%s Rain_%s;\n", tc->fns[i], tc->fns[i]);
+        }
     }
 }
 

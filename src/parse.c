@@ -192,11 +192,32 @@ static TypeRef *parse_array_type(Parser *p) {
     return aty;
 }
 
+static TypeRef *parse_extern_c_fn_type(Parser *p) {
+    (void)expect_tok(p, TK_EXTERN, "'extern'");
+    Token abi = expect_tok(p, TK_STR, "\"C\" ABI string");
+    if (!p->failed && (abi.length != 1u || abi.start[0] != 'C')) {
+        diag_add(p->dl, "R002", abi.line, abi.col,
+                 "unsupported ABI string in extern function pointer type",
+                 "use extern \"C\" fn(...) -> Ret");
+        p->failed = true;
+    }
+    TypeRef *fty = parse_fn_type(p, false);
+    if (fty->fn_sig != NULL) {
+        fty->fn_sig->is_extern_c = true;
+    }
+    return fty;
+}
+
 static TypeRef *parse_type_mode(Parser *p, bool allow_fn_eff) {
     assert(p != NULL);
     Token tok = peek(p, 0u);
     if (!enter_depth(p, tok)) {
         return (TypeRef *)arena_alloc(p->arena, sizeof(TypeRef));
+    }
+    if (tok.kind == TK_EXTERN) {
+        TypeRef *fty = parse_extern_c_fn_type(p);
+        leave_depth(p);
+        return fty;
     }
     if (tok.kind == TK_FN) {
         TypeRef *fty = parse_fn_type(p, allow_fn_eff);
@@ -259,7 +280,7 @@ static bool is_compound_type_ref(const TypeRef *tr, uint32_t depth) {
 static Expr *try_parse_compound_type_arg(Parser *p) {
     bool maybe_upper = (peek(p, 0u).kind == TK_UPPER && peek(p, 1u).kind == TK_LPAREN);
     bool maybe_arr = (peek(p, 0u).kind == TK_LBRACKET);
-    bool maybe_fn = (peek(p, 0u).kind == TK_FN);
+    bool maybe_fn = (peek(p, 0u).kind == TK_FN || peek(p, 0u).kind == TK_EXTERN);
     if (!maybe_upper && !maybe_arr && !maybe_fn) {
         return NULL;
     }
@@ -267,7 +288,7 @@ static Expr *try_parse_compound_type_arg(Parser *p) {
     uint32_t saved_dl = p->dl->count;
     bool saved_fail = p->failed;
     Token ut = peek(p, 0u);
-    TypeRef *tr = parse_type(p);
+    TypeRef *tr = (ut.kind == TK_EXTERN) ? parse_type_mode(p, false) : parse_type(p);
     TokKind after = peek(p, 0u).kind;
     if (!p->failed && p->dl->count == saved_dl && is_compound_type_ref(tr, 0u) &&
         (after == TK_COMMA || after == TK_RPAREN)) {
@@ -278,6 +299,9 @@ static Expr *try_parse_compound_type_arg(Parser *p) {
         strncpy(te->u.type_arg_name, tr->name, RAIN_IDENT_LEN_MAX - 1u);
         te->type_arg_ref = tr;
         return te;
+    }
+    if (ut.kind == TK_EXTERN && p->failed) {
+        return (Expr *)arena_alloc(p->arena, sizeof(Expr));
     }
     p->pos = saved_pos;
     p->dl->count = saved_dl;
@@ -1626,7 +1650,7 @@ static bool is_builtin_type_name(const char *nm) {
     static const char *const B[] = {
         "Int", "Float64", "Bool", "Unit", "Bytes", "ByteBuf", "Slice", "Result",
         "Arena", "FrozenArena", "Pool", "Handle", "PoolHandle",
-        "List", "Map", "Set", "Cown", "WireView", "TcpListener", "TcpStream",
+        "List", "Map", "Set", "Cown", "WireView", "ExternPtr", "TcpListener", "TcpStream",
         "File", "UdpSocket", "UdpPacket", "Dir", "UnixListener", "UnixStream", "FileStat"
     };
     for (size_t i = 0u; i < sizeof(B) / sizeof(B[0]); i++) {
@@ -1742,13 +1766,14 @@ static void parse_struct_modifier(Parser *p, StructDef *sd) {
     if (match_tok(p, TK_VALUE)) { sd->kind = SK_VALUE; return; }
     if (match_tok(p, TK_LINEAR)) { sd->kind = SK_LINEAR; return; }
     if (match_tok(p, TK_ARENA)) { sd->kind = SK_ARENA; return; }
+    if (match_tok(p, TK_EXTERN)) { sd->kind = SK_EXTERN; return; }
     if (peek(p, 0u).kind != TK_LOWER) { return; }
     Token wt = advance_tok(p);
     char wname[RAIN_IDENT_LEN_MAX];
     copy_ident(wname, wt);
     if (strcmp(wname, "wire") != 0) {
         diag_add(p->dl, "R002", wt.line, wt.col, "unknown struct modifier",
-                 "use value, linear, arena, wire(le), or wire(be)");
+                 "use value, linear, arena, extern, wire(le), or wire(be)");
         p->failed = true;
         return;
     }
@@ -2151,8 +2176,9 @@ static void parse_one_decl(Parser *p, Program *prog) {
         dcnt = parse_derive_clause(p, drv);
     }
     Token tok = peek(p, 0u);
+    bool is_ext_struct = (tok.kind == TK_EXTERN && peek(p, 1u).kind == TK_STRUCT);
     if (tok.kind == TK_VALUE || tok.kind == TK_LINEAR ||
-        tok.kind == TK_ARENA || tok.kind == TK_STRUCT ||
+        tok.kind == TK_ARENA || tok.kind == TK_STRUCT || is_ext_struct ||
         (tok.kind == TK_LOWER && peek(p, 1u).kind == TK_LPAREN)) {
         StructDef sd = parse_struct_decl(p, is_pub, prog->module_name);
         sd.derive_count = dcnt;

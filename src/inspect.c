@@ -63,7 +63,7 @@ static void print_type_ref_chars(const TypeRef *ty, uint32_t depth) {
     if (depth >= RAIN_AST_DEPTH_MAX) { return; }
     if (ty->fn_sig != NULL) {
         const FnTypeSig *sig = ty->fn_sig;
-        fputs("fn(", stdout);
+        fputs(sig->is_extern_c ? "extern \\\"C\\\" fn(" : "fn(", stdout);
         for (uint32_t k = 0u; k < sig->param_count; k++) {
             if (k > 0u) { fputs(", ", stdout); }
             if (sig->param_modes[k] == MODE_READ) { fputs("read ", stdout); }
@@ -270,7 +270,10 @@ static void print_symbol(RefWalker *rw, TokKind kw, const char *kind, const char
     fputs("\",\"effects\":", stdout);
     print_effects_array(fn != NULL ? fn->effects : 0u);
     if (fn != NULL) { printf(",\"extern\":%s", fn->is_extern ? "true" : "false"); }
-    if (meta.sd != NULL) { print_struct_fields_json(meta.sd); }
+    if (meta.sd != NULL) {
+        printf(",\"extern\":%s", meta.sd->kind == SK_EXTERN ? "true" : "false");
+        print_struct_fields_json(meta.sd);
+    }
     else if (meta.ed != NULL) { print_enum_variants_json(meta.ed); }
     else if (meta.td != NULL) { print_methods_json(meta.td->methods, meta.td->method_count); }
     else if (meta.cd != NULL) { print_const_value_json(meta.cd); }
@@ -307,7 +310,10 @@ static void print_selected_symbol(RefWalker *rw, bool imported, TokKind kw, cons
         fputs(",\"kind\":", stdout);
         json_print_string(kind);
         print_origin(rw->prog, module, line);
-        if (meta.sd != NULL) { print_struct_fields_json(meta.sd); }
+        if (meta.sd != NULL) {
+            printf(",\"extern\":%s", meta.sd->kind == SK_EXTERN ? "true" : "false");
+            print_struct_fields_json(meta.sd);
+        }
         else if (meta.ed != NULL) { print_enum_variants_json(meta.ed); }
         putchar('}');
     }

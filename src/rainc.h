@@ -15,7 +15,7 @@ enum {
     RAIN_FIELD_COUNT_MAX = 64,
     RAIN_VARIANT_COUNT_MAX = 32,
     RAIN_VARIANT_ARG_MAX = 4,
-    RAIN_TRAIT_BOUND_MAX = 4,
+    RAIN_TRAIT_BOUND_MAX = 8,
     RAIN_TRAIT_METHOD_MAX = 16,
     RAIN_REGION_PARAM_MAX = 8,
     RAIN_TYPE_PARAM_MAX = 8,
@@ -175,7 +175,8 @@ typedef enum {
     SK_OWNED = 0,
     SK_VALUE,
     SK_LINEAR,
-    SK_ARENA
+    SK_ARENA,
+    SK_EXTERN
 } StructKind;
 
 typedef enum {
@@ -220,6 +221,7 @@ struct FnTypeSig {
     TypeRef *ret_type;
     uint32_t effects;
     bool uses_cown_sync;
+    bool is_extern_c;
 };
 
 struct TypeRef {
@@ -358,12 +360,14 @@ typedef struct {
     ClosureCapture captures[RAIN_CLOSURE_CAP_MAX];
     uint32_t capture_count;
     uint32_t emit_id;
+    uint32_t c_tramp_id;
     TypeRef *resolved_ret;
     uint32_t used_effects;
     uint32_t actual_effects;
     bool actual_cown_sync;
     bool actual_uses_scope;
     bool is_expr_body;
+    bool is_extern_c;
 } ClosureData;
 
 typedef struct {
@@ -486,7 +490,9 @@ struct Expr {
             char mod_name[RAIN_IDENT_LEN_MAX];
             char fn_name[RAIN_IDENT_LEN_MAX];
             uint32_t emit_id;
+            uint32_t c_tramp_id;
             bool sync_required;
+            bool is_extern_c;
         } fn_ref;
     } u;
 };
@@ -976,6 +982,7 @@ bool type_assignable(const TypeRef *got, const TypeRef *want);
 bool type_is_linear(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_free(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_is_fn(const TypeRef *ty);
+bool type_is_extern_c_fn(const TypeRef *ty);
 bool fn_sig_is_unsync(const FnTypeSig *sig);
 bool type_has_fn(const Program *prog, const TypeRef *ty, uint32_t depth);
 bool type_needs_drop(const Program *prog, const TypeRef *ty, uint32_t depth);

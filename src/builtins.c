@@ -824,6 +824,59 @@ static bool check_clone_or_json_builtin(Checker *ck, Expr *e, Env *env, TypeRef 
     return false;
 }
 
+static TypeRef *check_extern_ffi_builtin(Checker *ck, Expr *e, Env *env,
+                                         TypeRef *ret_ty, uint32_t effs) {
+    const char *c = e->u.call.callee;
+    if (e->u.call.arg_count != 1u) {
+        diag_add(ck->dl, "R309", e->line, e->col, "extern FFI builtin expects 1 argument",
+                 "pass 1 argument");
+        return (strcmp(c, "extern_ptr_is_null") == 0 || strcmp(c, "extern_fn_is_null") == 0)
+                   ? &TY_BOOL : &TY_INT;
+    }
+    if (strcmp(c, "extern_ptr_null") == 0) {
+        TypeRef *tag = coerce_type_arg_expr(ck->arena, ck->prog, e->u.call.args[0].expr, 0u);
+        if (tag == NULL || tag->fn_sig != NULL || is_array_type(tag) ||
+            type_arg_count(tag) != 0u) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "extern_ptr_null expects a struct Tag type name",
+                     "call extern_ptr_null(MyExternTag)");
+            return &TY_INT;
+        }
+        TypeRef *pty = type_make(ck->arena, "ExternPtr", tag, NULL);
+        check_decl_type_wf_in_fn(ck, pty, e->line);
+        e->u.call.args[0].expr->resolved_type = pty;
+        return pty;
+    }
+    if (strcmp(c, "extern_ptr_is_null") == 0) {
+        TypeRef *pt = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+        if (strcmp(pt->name, "ExternPtr") != 0 || type_arg_count(pt) != 1u) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "extern_ptr_is_null expects an ExternPtr(Tag) argument",
+                     "pass an ExternPtr(Tag) value");
+        }
+        return &TY_BOOL;
+    }
+    if (strcmp(c, "extern_fn_null") == 0) {
+        TypeRef *fty = coerce_type_arg_expr(ck->arena, ck->prog, e->u.call.args[0].expr, 0u);
+        if (fty == NULL || !type_is_extern_c_fn(fty)) {
+            diag_add(ck->dl, "R303", e->line, e->col,
+                     "extern_fn_null expects an extern \"C\" fn(...) -> Ret type",
+                     "call extern_fn_null(extern \"C\" fn(...) -> Ret)");
+            return &TY_INT;
+        }
+        check_decl_type_wf_in_fn(ck, fty, e->line);
+        e->u.call.args[0].expr->resolved_type = fty;
+        return fty;
+    }
+    TypeRef *ft = check_expr(ck, e->u.call.args[0].expr, env, ret_ty, effs, MODE_READ);
+    if (!type_is_extern_c_fn(ft)) {
+        diag_add(ck->dl, "R303", e->line, e->col,
+                 "extern_fn_is_null expects an extern \"C\" fn(...) value",
+                 "pass an extern \"C\" fn(...) pointer");
+    }
+    return &TY_BOOL;
+}
+
 static bool check_builtin_dispatch(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                                    uint32_t effs, TypeRef **out_type) {
     if (check_clone_or_json_builtin(ck, e, env, ret_ty, effs, out_type) ||
@@ -870,6 +923,11 @@ static bool check_builtin_dispatch(Checker *ck, Expr *e, Env *env, TypeRef *ret_
     }
     if (is_slab_builtin_name(c)) {
         *out_type = check_arena_builtin(ck, e, env, ret_ty, effs);
+        return true;
+    }
+    if (strcmp(c, "extern_ptr_null") == 0 || strcmp(c, "extern_ptr_is_null") == 0 ||
+        strcmp(c, "extern_fn_null") == 0 || strcmp(c, "extern_fn_is_null") == 0) {
+        *out_type = check_extern_ffi_builtin(ck, e, env, ret_ty, effs);
         return true;
     }
     return false;
