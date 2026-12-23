@@ -110,7 +110,7 @@ def install_prefix(prefix: pathlib.Path, cc: str) -> None:
     for name in rain.RUNTIME_NAMES:
         shutil.copy2(REPO_ROOT / "runtime" / name, runtime_dst / name)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         f_dev = pool.submit(
             rain.build_runtime_archive_to,
             libexec_dir / "librain_rt_dev.a",
@@ -125,8 +125,24 @@ def install_prefix(prefix: pathlib.Path, cc: str) -> None:
             cc,
             True,
         )
+        f_core_dev = pool.submit(
+            rain.build_core_runtime_archive_to,
+            libexec_dir / "librain_rt_core_dev.a",
+            runtime_dst,
+            cc,
+            False,
+        )
+        f_core_rel = pool.submit(
+            rain.build_core_runtime_archive_to,
+            libexec_dir / "librain_rt_core_rel.a",
+            runtime_dst,
+            cc,
+            True,
+        )
         f_dev.result()
         f_rel.result()
+        f_core_dev.result()
+        f_core_rel.result()
 
 
 def main() -> int:

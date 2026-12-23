@@ -151,11 +151,11 @@ What currently blocks Rain from being a daily-driver Rust replacement on macOS a
 
 *Unlocks: Portable browser/edge/plugin WebAssembly modules and a strict OS-free core runtime archive without expanding Rain's safe-memory TCB.*
 
-#### Phase 3A — Pure-C17 Runtime Split (`rain_rt_core` vs `rain_rt_os`)
+#### Phase 3A — Pure-C17 Runtime Split (`rain_rt_core` vs `rain_rt_os`) (Complete)
 - **Goal:** Separate pure data/arithmetic C17 runtime helpers from POSIX OS capabilities and fiber scheduling—preserving Rain's zero-unchecked-pointer safety model.
 - **Scope:**
-  - Factor `runtime/` into `rain_rt_core` (pure freestanding-clean C17: integer/float/NaN/slice/bytes/container/Wuffs helpers, pluggable allocator & trap hooks, zero POSIX headers) and `rain_rt_os` (macOS/Linux POSIX capabilities, `Cown` threads, and `epoll`/`kqueue` M:N fibers).
-- **Exit Gate:** `rain_rt_core` compiles with `-std=c17 -ffreestanding -Wall -Wextra -Werror` and zero POSIX/OS undefined symbols (`nm -u` verified), while full native fast-tier CI remains green.
+  - Factor `runtime/` into `rain_rt_core` (`librain_rt_core.a` — `runtime/rain_rt_core.{h,c}` + `runtime/rain_rt_float.c`: pure freestanding-clean C17 integer/float/NaN/slice/bytes/container/`wire` helpers, pure-C17 IEEE-754 `trunc`/`floor`/`ceil`/`fma`/`fmaf`, zero-`malloc` locale-independent float parse/format, pluggable `Rain_CoreHooks`, 16B-aligned freestanding bump arena, zero POSIX/hosted headers) and `rain_rt_os` (`librain_rt_os.a` — `runtime/rain_rt.h` + `runtime/rain_rt_cap.c` + macOS/Linux POSIX capabilities, `isolate` unwinding, `Cown` threads, and `epoll`/`kqueue` M:N fibers), routing `rainc` C17 emitters through freestanding-clean `rain_rt_core.h` wrappers.
+- **Exit Gate:** `rain_rt_core` compiles with `-std=c17 -ffreestanding -DRAIN_FREESTANDING -fno-math-errno -nostdinc -isystem <clang-resource>/include -Wall -Wextra -Werror` and zero POSIX/OS/libc/libm undefined symbols (`nm` verified across `-O0`, `-O3`, and `wasm32-unknown-unknown`), pure Rain `export fn` + `std/` modules compile and run linked solely against `librain_rt_core.a`, and full native fast-tier CI remains green (`tests/pr29_phase3a_core_runtime_split.py`).
 
 #### Phase 3B — WebAssembly Target (`wasm32-wasip1` & `wasm32-unknown-unknown`)
 - **Goal:** Run deterministic Rain modules in browsers, edge workers, and sandboxed WASI plugin hosts.
@@ -183,7 +183,8 @@ Work strictly one sub-phase at a time, starting each with `/plan`:
 3. **Phase 1C (Complete):** Lifted `Bytes`/`ByteBuf`/`Slice`/`List` ceilings to `INT32_MAX` (`2,147,483,647`) and `Map`/`Set` to `2^30` slots (`939,524,096` items) with 64-bit growth/load arithmetic, lifted `std/{base64,url,crypto,http}.rain` buffer caps, and retained `16 MiB` default `std.Http` / explicit I/O `max_bytes` guards (`tests/pr24_phase1c_container_ceilings.py`).
 4. **Phase 1D (Complete):** Expression `if`/`else` and `match`/`match read` (`yield`), effect/sync-safe non-capturing `fn` pointers, and `derive(Clone, Json)` (`tests/pr25_phase1d_expr_fnptr_derive.py`).
 5. **Phase 2A–2C (Complete):** Generalized audited C/OS FFI (`extern struct`, `ExternPtr(Tag)`, `extern "C" fn`, macOS `"frameworks"`/`.m` shims, root-only `"native_init"`, `tests/pr26_phase2a_generalized_ffi.py`), embeddable C library export (`export fn` + `rain build --lib [--shared]` emitting collision-free `.a`/`.so`/`.dylib` and `<out>.h`, `tests/pr27_phase2b_embeddable_c_lib.py`), and pure-Rain `std.Time` / `std.Rand` / linear-time `std.Regex` + concurrent/streaming `std.Http` server upgrade (`tests/pr28_phase2c_stdlib_and_http.py`).
-6. **Start here -> Phase 2D (`rain-sqlite` / `rain-crypto` / `rain-zip` / `rain-csv` external packages),** followed by **Phase 3 (`rain_rt_core` split + WASM/WASI)** and **Phase 4** packages driven by real applications.
+6. **Phase 3A (Complete):** Freestanding pure-C17 `librain_rt_core.a` (`rain_rt_core.{h,c}` + `rain_rt_float.c`, `-ffreestanding -nostdinc`, zero external undefined symbols, pure-C17 IEEE-754 math & locale-independent float codecs, `Rain_CoreHooks`, 16B-aligned bump arena) vs hosted `librain_rt_os.a` (`tests/pr29_phase3a_core_runtime_split.py`).
+7. **Start here -> Phase 3B (`wasm32-wasip1` & `wasm32-unknown-unknown` WebAssembly target),** followed by **Phase 2D (`rain-sqlite` / `rain-crypto` / `rain-zip` / `rain-csv` external packages)** and **Phase 4** packages driven by real applications.
 
 ---
 

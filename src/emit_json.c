@@ -220,14 +220,15 @@ static bool emit_jenc_scalar(FILE *o, const TypeRef *ty) {
         return true;
     }
     if (strcmp(ty->name, "f32") == 0 || strcmp(ty->name, "Float64") == 0) {
-        const char *fn = strcmp(ty->name, "f32") == 0 ? "rain_buf_append_json_f32"
-                                                      : "rain_buf_append_json_float";
-        fprintf(o, "    if (!isfinite(*v)) {\n"
+        bool is32 = strcmp(ty->name, "f32") == 0;
+        const char *fin = is32 ? "rain_f32_is_finite" : "rain_float_is_finite";
+        const char *fn = is32 ? "rain_buf_append_json_f32" : "rain_buf_append_json_float";
+        fprintf(o, "    if (!%s(*v)) {\n"
                    "        *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_InvalidNumber };\n"
                    "        return false;\n    }\n"
                    "    if (!%s(out, *v).is_ok) {\n"
                    "        *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_Oom };\n"
-                   "        return false;\n    }\n    return true;\n", fn);
+                   "        return false;\n    }\n    return true;\n", fin, fn);
         return true;
     }
     return false;
@@ -243,7 +244,7 @@ static void emit_jenc_map(FILE *o, const TypeRef *ty) {
           "        if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"json_map_sort\")) {\n"
           "            *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_Oom }; return false;\n"
           "        }\n"
-          "        uint32_t *ix = (uint32_t *)malloc((size_t)v->len * sizeof(uint32_t));\n"
+          "        uint32_t *ix = (uint32_t *)rain_rt_malloc((size_t)v->len * sizeof(uint32_t));\n"
           "        if (!ix) {\n"
           "            *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_Oom }; return false;\n"
           "        }\n"
@@ -259,19 +260,19 @@ static void emit_jenc_map(FILE *o, const TypeRef *ty) {
           "                ix[j] = t;\n            }\n        }\n", o);
     fprintf(o, "        for (uint32_t k = 0u; k < cnt; k++) {\n"
                "            if (k > 0u && !rain_buf_push_byte(out, 44).is_ok) {\n"
-               "                free(ix);\n"
+               "                rain_rt_free(ix);\n"
                "                *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_Oom };\n"
                "                return false;\n            }\n"
                "            RainRes_Unit_JsonError kr = rain_Json_encode_str(\n"
                "                &v->slots[ix[k]].key, out);\n"
-               "            if (!kr.is_ok) { free(ix); *eo = kr.err; return false; }\n"
+               "            if (!kr.is_ok) { rain_rt_free(ix); *eo = kr.err; return false; }\n"
                "            if (!rain_buf_push_byte(out, 58).is_ok) {\n"
-               "                free(ix);\n"
+               "                rain_rt_free(ix);\n"
                "                *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_Oom };\n"
                "                return false;\n            }\n"
                "            if (!rain_jenc_%s(&v->slots[ix[k]].val, out, eo)) {\n"
-               "                free(ix); return false;\n            }\n        }\n"
-               "        free(ix);\n    }\n"
+               "                rain_rt_free(ix); return false;\n            }\n        }\n"
+               "        rain_rt_free(ix);\n    }\n"
                "    if (!rain_buf_push_byte(out, 125).is_ok) {\n"
                "        *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_Oom }; return false;\n"
                "    }\n    return true;\n", vm);
@@ -405,12 +406,12 @@ static bool emit_jdec_float(FILE *o, const TypeRef *ty) {
           "        return false;\n    }\n", o);
     if (is32) {
         fputs("    float fv = (float)dv;\n"
-              "    if (!isfinite(fv)) {\n"
+              "    if (!rain_f32_is_finite(fv)) {\n"
               "        *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_InvalidNumber };\n"
               "        return false;\n    }\n"
               "    *out = rain_f32_canon(fv); return true;\n", o);
     } else {
-        fputs("    if (!isfinite(dv)) {\n"
+        fputs("    if (!rain_float_is_finite(dv)) {\n"
               "        *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_InvalidNumber };\n"
               "        return false;\n    }\n"
               "    *out = rain_float_canon(dv); return true;\n", o);
@@ -482,7 +483,7 @@ static void emit_jdec_map(FILE *o, const TypeRef *ty) {
                "        if (!er.is_ok) {\n"
                "            rain_drop_Map_Bytes_%s(&mr.ok); *eo = er.err; return false;\n"
                "        }\n"
-               "        %s vl; memset(&vl, 0, sizeof(vl));\n"
+               "        %s vl; rain_mem_set(&vl, 0, sizeof(vl));\n"
                "        if (!rain_jdec_%s(doc, er.ok.val_idx, &vl, eo)) {\n"
                "            rain_drop_JsonEntry(&er.ok); rain_drop_Map_Bytes_%s(&mr.ok);\n"
                "            return false;\n        }\n"
@@ -507,7 +508,7 @@ static bool emit_jdec_container(FILE *o, const Program *prog, const TypeRef *ty)
                    "    if (lr.ok != %uLL) {\n"
                    "        *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_InvalidType };\n"
                    "        return false;\n    }\n"
-                   "    memset(out, 0, sizeof(*out));\n"
+                   "    rain_mem_set(out, 0, sizeof(*out));\n"
                    "    for (uint32_t i = 0u; i < %uu; i++) {\n"
                    "        RainRes_Int_JsonError ar = rain_Json_arr_get(doc, idx, (int64_t)i);\n"
                    "        if (!ar.is_ok || !rain_jdec_%s(doc, ar.ok, &out->data[i], eo)) {\n"
@@ -516,7 +517,7 @@ static bool emit_jdec_container(FILE *o, const Program *prog, const TypeRef *ty)
             fprintf(o, "            for (uint32_t j = i; j > 0u; j--) "
                        "rain_drop_%s(&out->data[j - 1u]);\n", em);
         }
-        fputs("            memset(out, 0, sizeof(*out)); return false;\n        }\n    }\n"
+        fputs("            rain_mem_set(out, 0, sizeof(*out)); return false;\n        }\n    }\n"
               "    return true;\n", o);
         return true;
     }
@@ -534,7 +535,7 @@ static bool emit_jdec_container(FILE *o, const Program *prog, const TypeRef *ty)
                    "        RainRes_Int_JsonError ar = rain_Json_arr_get(doc, idx, i);\n"
                    "        if (!ar.is_ok) {\n"
                    "            rain_drop_List_%s(&xr.ok); *eo = ar.err; return false;\n        }\n"
-                   "        %s el; memset(&el, 0, sizeof(el));\n"
+                   "        %s el; rain_mem_set(&el, 0, sizeof(el));\n"
                    "        if (!rain_jdec_%s(doc, ar.ok, &el, eo)) {\n"
                    "            rain_drop_List_%s(&xr.ok); return false;\n        }\n"
                    "        if (!rain_list_push_%s(&xr.ok, el).is_ok) {\n"
@@ -558,7 +559,7 @@ static void emit_jdec_enum_variant(FILE *o, const Program *prog, const char *ena
     c_enum_tag_ident(ename, vd->name, vt);
     c_safe_ident(vd->name, vn);
     uint32_t nl = (uint32_t)strlen(vd->name);
-    fprintf(o, "    if (kl == %uu && memcmp(kp, \"%s\", %uu) == 0) {\n"
+    fprintf(o, "    if (kl == %uu && rain_mem_cmp(kp, \"%s\", %uu) == 0) {\n"
                "        rain_drop_JsonEntry(&er.ok); out->tag = %s;\n",
             nl, vd->name, nl, vt);
     if (vd->field_count == 1u) {
@@ -586,7 +587,7 @@ static void emit_jdec_enum_variant(FILE *o, const Program *prog, const char *ena
             c_mangle_name(vd->fields[j - 1u], pm);
             fprintf(o, "                rain_drop_%s(&out->u.%s._%u);\n", pm, vn, j - 1u);
         }
-        fputs("                memset(out, 0, sizeof(*out)); return false;\n"
+        fputs("                rain_mem_set(out, 0, sizeof(*out)); return false;\n"
               "            }\n        }\n", o);
     }
     fputs("        return true;\n    }\n", o);
@@ -595,7 +596,7 @@ static void emit_jdec_enum_variant(FILE *o, const Program *prog, const char *ena
 static void emit_jdec_enum(FILE *o, const Program *prog, const EnumDef *ed) {
     fputs("    RainRes_JsonVal_JsonError gv = rain_Json_get_node(doc, idx);\n"
           "    if (!gv.is_ok) { *eo = gv.err; return false; }\n"
-          "    memset(out, 0, sizeof(*out));\n"
+          "    rain_mem_set(out, 0, sizeof(*out));\n"
           "    if (gv.ok.tag == RainTagG_JsonVal_JStr) {\n"
           "        uint32_t sl = rain_bytes_raw_len(&gv.ok.u.JStr._0);\n"
           "        const uint8_t *sp = rain_bytes_ptr(&gv.ok.u.JStr._0);\n"
@@ -606,7 +607,7 @@ static void emit_jdec_enum(FILE *o, const Program *prog, const EnumDef *ed) {
         char vt[160];
         c_enum_tag_ident(ed->name, vd->name, vt);
         uint32_t nl = (uint32_t)strlen(vd->name);
-        fprintf(o, "        if (sl == %uu && memcmp(sp, \"%s\", %uu) == 0) {\n"
+        fprintf(o, "        if (sl == %uu && rain_mem_cmp(sp, \"%s\", %uu) == 0) {\n"
                    "            rain_drop_JsonVal(&gv.ok); out->tag = %s; return true;\n"
                    "        }\n", nl, vd->name, nl, vt);
     }
@@ -647,7 +648,7 @@ static void emit_jdec_body(FILE *o, const Program *prog, const TypeRef *ty,
     if (sd != NULL) {
         fputs("    RainRes_Int_JsonError ol = rain_Json_obj_len(doc, idx);\n"
               "    if (!ol.is_ok) { *eo = ol.err; return false; }\n"
-              "    memset(out, 0, sizeof(*out));\n", o);
+              "    rain_mem_set(out, 0, sizeof(*out));\n", o);
         for (uint32_t f = 0u; f < sd->field_count; f++) {
             char fm[128], fn[96];
             c_mangle_name(sd->fields[f].type_ref, fm);
@@ -665,7 +666,8 @@ static void emit_jdec_body(FILE *o, const Program *prog, const TypeRef *ty,
                 c_safe_ident(sd->fields[j - 1u].name, pn);
                 fprintf(o, "            rain_drop_%s(&out->%s);\n", pm, pn);
             }
-            fputs("            memset(out, 0, sizeof(*out)); return false;\n        }\n    }\n", o);
+            fputs("            rain_mem_set(out, 0, sizeof(*out));\n"
+                  "            return false;\n        }\n    }\n", o);
         }
         fputs("    return true;\n}\n", o);
         return;
@@ -714,7 +716,7 @@ static void emit_json_root_wrappers(FILE *o, const JsonEmitList *jl) {
                        "        return (RainRes_%s_JsonError){ .is_ok = false,"
                        " .err = { .tag = RainTagG_JsonError_InvalidSyntax } };\n    }\n"
                        "    int64_t root = rain_Json_root_idx(&pr.ok);\n"
-                       "    %s val; memset(&val, 0, sizeof(val));\n"
+                       "    %s val; rain_mem_set(&val, 0, sizeof(val));\n"
                        "    Rain_JsonError eo = { .tag = RainTagG_JsonError_InvalidType };\n"
                        "    bool ok = rain_jdec_%s(&pr.ok, root, &val, &eo);\n"
                        "    rain_Json_free_doc(pr.ok);\n"

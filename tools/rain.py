@@ -45,19 +45,36 @@ SRC_NAMES = [
     "main.c",
 ]
 
-RUNTIME_NAMES = [
+CORE_RUNTIME_HEADERS = [
+    "rain_rt_core.h",
+]
+
+CORE_RUNTIME_SRCS = [
+    "rain_rt_core.c",
+    "rain_rt_float.c",
+]
+
+CORE_RUNTIME_NAMES = CORE_RUNTIME_HEADERS + CORE_RUNTIME_SRCS
+
+OS_RUNTIME_HEADERS = [
     "rain_rt.h",
     "rain_rt_internal.h",
-    "rain_rt_core.c",
+]
+
+OS_RUNTIME_SRCS = [
+    "rain_rt_cap.c",
     "rain_rt_cown.c",
     "rain_rt_fiber_ctx.c",
     "rain_rt_fiber.c",
     "rain_rt_sim.c",
-    "rain_rt_cap.c",
     "rain_rt_sys.c",
     "rain_rt_os.c",
     "rain_rt_signal.c",
 ]
+
+OS_RUNTIME_NAMES = OS_RUNTIME_HEADERS + OS_RUNTIME_SRCS
+
+RUNTIME_NAMES = CORE_RUNTIME_HEADERS + OS_RUNTIME_HEADERS + OS_RUNTIME_SRCS + CORE_RUNTIME_SRCS
 
 
 def resolve_layout() -> Tuple[
@@ -88,10 +105,14 @@ PREFIX_ROOT, REPO_ROOT, STD_DIR, SRC_DIR, RUNTIME_DIR = resolve_layout()
 PREBUILT_RAINC = PREFIX_ROOT / "libexec" / "rain" / "rainc"
 PREBUILT_RT_DEV = PREFIX_ROOT / "libexec" / "rain" / "librain_rt_dev.a"
 PREBUILT_RT_REL = PREFIX_ROOT / "libexec" / "rain" / "librain_rt_rel.a"
+PREBUILT_RT_CORE_DEV = PREFIX_ROOT / "libexec" / "rain" / "librain_rt_core_dev.a"
+PREBUILT_RT_CORE_REL = PREFIX_ROOT / "libexec" / "rain" / "librain_rt_core_rel.a"
 SRC_FILES = [SRC_DIR / name for name in SRC_NAMES]
+CORE_RUNTIME_FILES = [RUNTIME_DIR / name for name in CORE_RUNTIME_NAMES]
+OS_RUNTIME_FILES = [RUNTIME_DIR / name for name in CORE_RUNTIME_HEADERS + OS_RUNTIME_NAMES]
 RUNTIME_FILES = [RUNTIME_DIR / name for name in RUNTIME_NAMES]
 _RAINC_TAG_CACHE: Dict[Tuple[str, int, int], bytes] = {}
-_RT_HDR_TAG_CACHE: Dict[Tuple[str, int, int], bytes] = {}
+_RT_HDR_TAG_CACHE: Dict[Tuple[Any, ...], bytes] = {}
 IMPORT_RE = re.compile(
     r"^\s*import\s+((?:[a-z][a-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)\s*$",
     re.MULTILINE,
@@ -191,6 +212,43 @@ def enforce_lru(root: pathlib.Path, pinned: Set[str]) -> None:
 
 
 _STACK_CLASH_FLAGS: Dict[str, List[str]] = {}
+_FREESTANDING_INC_FLAGS: Dict[str, List[str]] = {}
+
+
+def cc_freestanding_inc_flags(cc: str) -> List[str]:
+    cached = _FREESTANDING_INC_FLAGS.get(cc)
+    if cached is not None:
+        return list(cached)
+    res = subprocess.run(
+        [cc, "-print-resource-dir"],
+        text=True,
+        capture_output=True,
+    )
+    val: List[str] = []
+    if res.returncode == 0:
+        inc = pathlib.Path(res.stdout.strip()) / "include"
+        if (inc / "stdint.h").is_file():
+            cand = ["-nostdinc", "-isystem", str(inc)]
+            chk = subprocess.run(
+                [
+                    cc,
+                    "-std=c17",
+                    "-ffreestanding",
+                    "-DRAIN_FREESTANDING",
+                    *cand,
+                    "-x",
+                    "c",
+                    "-",
+                    "-fsyntax-only",
+                ],
+                input="#include <float.h>\n#include <limits.h>\n#include <stdint.h>\n",
+                text=True,
+                capture_output=True,
+            )
+            if chk.returncode == 0:
+                val = cand
+    _FREESTANDING_INC_FLAGS[cc] = val
+    return list(val)
 
 
 def stack_clash_flags(cc: str) -> List[str]:
@@ -242,67 +300,36 @@ def pin_rainc(root: pathlib.Path, rainc: pathlib.Path) -> Set[str]:
 
 
 def runtime_header_tag() -> bytes:
+    chdr = RUNTIME_DIR / "rain_rt_core.h"
     hdr = RUNTIME_DIR / "rain_rt.h"
-    if not hdr.is_file():
+    if not chdr.is_file() or not hdr.is_file():
         print(f"rain runtime header missing under {RUNTIME_DIR}", file=sys.stderr)
         raise SystemExit(1)
+    cst = chdr.stat()
     st = hdr.stat()
-    ckey = (str(hdr), st.st_size, st.st_mtime_ns)
+    ckey = (str(chdr), cst.st_size, cst.st_mtime_ns, str(hdr), st.st_size, st.st_mtime_ns)
     cached = _RT_HDR_TAG_CACHE.get(ckey)
     if cached is not None:
         return cached
-    digest = hashlib.sha256(hdr.read_bytes()).hexdigest()[:16].encode()
+    digest = hash_parts([chdr.read_bytes(), hdr.read_bytes()])[:16].encode()
     _RT_HDR_TAG_CACHE[ckey] = digest
     return digest
 
 
-def build_runtime_archive_to(
+def _archive_c_units(
     out_path: pathlib.Path,
     rt_dir: pathlib.Path,
     cc: str,
-    release: bool,
-    sanitize: bool = False,
-    sim: bool = False,
-    tsan: bool = False,
+    c_names: List[str],
+    flags: List[str],
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    opt = "-O3" if release else ("-O1" if (sanitize or tsan) else "-O0")
-    flags = [
-        "-std=c17",
-        "-fPIC",
-        "-ffp-contract=off",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Wno-unused-function",
-        opt,
-        "-I",
-        str(rt_dir),
-    ] + stack_clash_flags(cc)
-    cc_is_san = sanitize or tsan or ("san" in pathlib.Path(cc).name.lower())
-    if not cc_is_san:
-        flags += ["-ffunction-sections", "-fdata-sections"]
-    if release:
-        flags.append("-DRAIN_RELEASE")
-    else:
-        flags.append("-g")
-    if sanitize:
-        flags += [
-            "-fsanitize=address,undefined",
-            "-fno-sanitize=function",
-            "-fno-omit-frame-pointer",
-        ]
-    if tsan:
-        flags += ["-fsanitize=thread", "-fno-omit-frame-pointer"]
-    if sim:
-        flags.append("-DRAIN_SIM_MODE")
     tmp_dir = out_path.parent / f".rt-{out_path.stem}.{os.getpid()}"
     a_tmp = out_path.with_suffix(f".{os.getpid()}.tmp.a")
     try:
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir)
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        c_names = [name for name in RUNTIME_NAMES if name.endswith(".c")]
 
         def compile_unit(name: str) -> str:
             src = rt_dir / name
@@ -334,6 +361,191 @@ def build_runtime_archive_to(
         a_tmp.unlink(missing_ok=True)
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def build_core_runtime_archive_to(
+    out_path: pathlib.Path,
+    rt_dir: pathlib.Path,
+    cc: str,
+    release: bool,
+    sanitize: bool = False,
+    tsan: bool = False,
+) -> None:
+    opt = "-O3" if release else ("-O1" if (sanitize or tsan) else "-O0")
+    flags = [
+        "-std=c17",
+        "-ffreestanding",
+        "-DRAIN_FREESTANDING",
+        "-fno-math-errno",
+        "-fPIC",
+        "-ffp-contract=off",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        opt,
+        "-I",
+        str(rt_dir),
+    ] + stack_clash_flags(cc)
+    cc_is_san = sanitize or tsan or ("san" in pathlib.Path(cc).name.lower())
+    if not cc_is_san:
+        flags += cc_freestanding_inc_flags(cc)
+        flags += ["-ffunction-sections", "-fdata-sections"]
+    if release:
+        flags.append("-DRAIN_RELEASE")
+    else:
+        flags.append("-g")
+    if sanitize:
+        flags += [
+            "-fsanitize=address,undefined",
+            "-fno-sanitize=function",
+            "-fno-omit-frame-pointer",
+        ]
+    if tsan:
+        flags += ["-fsanitize=thread", "-fno-omit-frame-pointer"]
+    _archive_c_units(out_path, rt_dir, cc, list(CORE_RUNTIME_SRCS), flags)
+
+
+def _hosted_rt_flags(
+    rt_dir: pathlib.Path,
+    cc: str,
+    release: bool,
+    sanitize: bool,
+    sim: bool,
+    tsan: bool,
+) -> List[str]:
+    opt = "-O3" if release else ("-O1" if (sanitize or tsan) else "-O0")
+    flags = [
+        "-std=c17",
+        "-fPIC",
+        "-fno-math-errno",
+        "-ffp-contract=off",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-function",
+        opt,
+        "-I",
+        str(rt_dir),
+    ] + stack_clash_flags(cc)
+    cc_is_san = sanitize or tsan or ("san" in pathlib.Path(cc).name.lower())
+    if not cc_is_san:
+        flags += ["-ffunction-sections", "-fdata-sections"]
+    if release:
+        flags.append("-DRAIN_RELEASE")
+    else:
+        flags.append("-g")
+    if sanitize:
+        flags += [
+            "-fsanitize=address,undefined",
+            "-fno-sanitize=function",
+            "-fno-omit-frame-pointer",
+        ]
+    if tsan:
+        flags += ["-fsanitize=thread", "-fno-omit-frame-pointer"]
+    if sim:
+        flags.append("-DRAIN_SIM_MODE")
+    return flags
+
+
+def build_os_runtime_archive_to(
+    out_path: pathlib.Path,
+    rt_dir: pathlib.Path,
+    cc: str,
+    release: bool,
+    sanitize: bool = False,
+    sim: bool = False,
+    tsan: bool = False,
+) -> None:
+    flags = _hosted_rt_flags(rt_dir, cc, release, sanitize, sim, tsan)
+    _archive_c_units(out_path, rt_dir, cc, list(OS_RUNTIME_SRCS), flags)
+
+
+def build_runtime_archive_to(
+    out_path: pathlib.Path,
+    rt_dir: pathlib.Path,
+    cc: str,
+    release: bool,
+    sanitize: bool = False,
+    sim: bool = False,
+    tsan: bool = False,
+) -> None:
+    flags = _hosted_rt_flags(rt_dir, cc, release, sanitize, sim, tsan)
+    c_names = [name for name in RUNTIME_NAMES if name.endswith(".c")]
+    _archive_c_units(out_path, rt_dir, cc, c_names, flags)
+
+
+def ensure_core_runtime_archive(
+    root: pathlib.Path,
+    release: bool = False,
+    sanitize: bool = False,
+    tsan: bool = False,
+    pinned: Set[str] | None = None,
+) -> pathlib.Path:
+    if not sanitize and not tsan and not os.environ.get("RAIN_CC"):
+        prebuilt = PREBUILT_RT_CORE_REL if release else PREBUILT_RT_CORE_DEV
+        if prebuilt.is_file():
+            return prebuilt
+    missing = [str(p) for p in CORE_RUNTIME_FILES if not p.is_file()]
+    if missing:
+        print(f"rain core runtime files missing under {RUNTIME_DIR}: {missing[0]}", file=sys.stderr)
+        raise SystemExit(1)
+    rt_cache = root / "runtime"
+    rt_cache.mkdir(parents=True, exist_ok=True)
+    cc = find_cc()
+    opt = "-O3" if release else ("-O1" if (sanitize or tsan) else "-O0")
+    san_tag = b"tsan" if tsan else (b"san_nofn" if sanitize else b"std")
+    scp_tag = b"scp" if stack_clash_flags(cc) else b"noscp"
+    fs_tag = b"nostdinc" if cc_freestanding_inc_flags(cc) else b"stdinc"
+    key = hash_parts(
+        [cc.encode(), opt.encode(), b"core_pic", san_tag, scp_tag, fs_tag]
+        + [p.read_bytes() for p in CORE_RUNTIME_FILES]
+    )
+    arc_path = rt_cache / f"librain_rt_core-{key[:16]}.a"
+    if not arc_path.is_file():
+        build_core_runtime_archive_to(
+            arc_path, RUNTIME_DIR, cc, release=release, sanitize=sanitize, tsan=tsan
+        )
+    rel_pin = f"runtime/{arc_path.name}"
+    if pinned is not None:
+        pinned.add(rel_pin)
+    else:
+        enforce_lru(root, {rel_pin})
+    return arc_path
+
+
+def ensure_os_runtime_archive(
+    root: pathlib.Path,
+    release: bool = False,
+    sanitize: bool = False,
+    sim: bool = False,
+    tsan: bool = False,
+    pinned: Set[str] | None = None,
+) -> pathlib.Path:
+    missing = [str(p) for p in OS_RUNTIME_FILES if not p.is_file()]
+    if missing:
+        print(f"rain os runtime files missing under {RUNTIME_DIR}: {missing[0]}", file=sys.stderr)
+        raise SystemExit(1)
+    rt_cache = root / "runtime"
+    rt_cache.mkdir(parents=True, exist_ok=True)
+    cc = find_cc()
+    opt = "-O3" if release else ("-O1" if (sanitize or tsan) else "-O0")
+    san_tag = b"tsan" if tsan else (b"san_nofn" if sanitize else b"std")
+    scp_tag = b"scp" if stack_clash_flags(cc) else b"noscp"
+    key = hash_parts(
+        [cc.encode(), opt.encode(), b"os_pic", san_tag, scp_tag, b"sim" if sim else b"real"]
+        + [p.read_bytes() for p in OS_RUNTIME_FILES]
+    )
+    arc_path = rt_cache / f"librain_rt_os-{key[:16]}.a"
+    if not arc_path.is_file():
+        build_os_runtime_archive_to(
+            arc_path, RUNTIME_DIR, cc, release=release, sanitize=sanitize, sim=sim, tsan=tsan
+        )
+    rel_pin = f"runtime/{arc_path.name}"
+    if pinned is not None:
+        pinned.add(rel_pin)
+    else:
+        enforce_lru(root, {rel_pin})
+    return arc_path
 
 
 def ensure_runtime_archive(

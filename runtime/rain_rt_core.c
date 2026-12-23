@@ -1,111 +1,205 @@
-#include "rain_rt_internal.h"
+#include "rain_rt_core.h"
 
-Rain_FiberHooks g_rain_fiber_hooks;
-_Thread_local int64_t g_rain_test_exp = 0LL;
-_Thread_local int64_t g_rain_test_got = 0LL;
-_Thread_local int64_t g_rain_test_fail_line = 0LL;
-_Thread_local bool g_rain_test_has_eq = false;
-_Thread_local Rain_FiberLocals *g_rain_fiber_locals;
+Rain_CoreHooks g_rain_core_hooks;
 
-void *rain_fiber_local(unsigned key, size_t size, const void *init,
-                                    void (*drop)(void *)) {
-    assert(g_rain_fiber_locals);
-    assert(key < RAIN_SLOT_COUNT);
-    Rain_FiberSlot *slot = &g_rain_fiber_locals->slots[key];
-    if (!slot->data) {
-        slot->data = calloc(1, size);
-        if (!slot->data) abort();
-        if (init) memcpy(slot->data, init, size);
-        slot->drop = drop ? drop : free;
-    }
-    return slot->data;
-}
+typedef struct {
+    size_t size;
+    size_t magic;
+} Rain_BumpHdr;
+_Static_assert(sizeof(Rain_BumpHdr) == 16u || sizeof(Rain_BumpHdr) == 8u, "bump header size");
 
-void rain_fiber_drop_locals(Rain_FiberLocals *locals) {
-    for (unsigned i = 0; i < RAIN_SLOT_COUNT; i++) {
-        Rain_FiberSlot *slot = &locals->slots[i];
-        void *data = slot->data;
-        void (*drop)(void *) = slot->drop;
-        slot->data = NULL;
-        slot->drop = NULL;
-        if (data) drop(data);
-    }
+enum { RAIN_BUMP_ALIGN = 16u };
+#define RAIN_BUMP_MAGIC ((size_t)0x5241494e42554d50ull)
+
+static uint8_t *g_rain_bump_base;
+static size_t g_rain_bump_cap;
+static size_t g_rain_bump_off;
+static uint8_t *g_rain_bump_last;
+
+static size_t rain_align16(size_t n) {
+    size_t mask = (size_t)RAIN_BUMP_ALIGN - 1u;
+    if (n > SIZE_MAX - mask) return 0u;
+    return (n + mask) & ~mask;
 }
 
-void *rain_fiber_copy_arg(const void *arg, size_t size) {
-    void *data = malloc(size);
-    if (!data) abort();
-    memcpy(data, arg, size);
-    return data;
+static size_t rain_bump_hdr_span(void) {
+    return sizeof(Rain_BumpHdr) <= 16u ? 16u : rain_align16(sizeof(Rain_BumpHdr));
 }
-_Thread_local Rain_Unwind g_rain_thread_unwind;
-enum { RAIN_CLEANUP_HARD_MAX = 1048576u };
-static pthread_once_t g_rain_unwind_tsd_once = PTHREAD_ONCE_INIT;
-static pthread_key_t g_rain_unwind_tsd_key;
-static void rain_unwind_tsd_dtor(void *ptr) {
-    Rain_Unwind *u = (Rain_Unwind *)ptr;
-    if (u != NULL) {
-        free(u->heap_cleanups);
-        u->heap_cleanups = NULL;
-        u->cleanup_cap = 0u;
+
+void rain_core_set_hooks(const Rain_CoreHooks *hooks) {
+    if (hooks == NULL) {
+        rain_mem_set(&g_rain_core_hooks, 0, sizeof(g_rain_core_hooks));
+        return;
     }
+    g_rain_core_hooks = *hooks;
 }
-static void rain_unwind_tsd_init(void) {
-    if (pthread_key_create(&g_rain_unwind_tsd_key, rain_unwind_tsd_dtor) != 0) abort();
+
+const Rain_CoreHooks *rain_core_get_hooks(void) {
+    return &g_rain_core_hooks;
 }
-static void rain_unwind_drop(void *ptr) {
-    Rain_Unwind *u = (Rain_Unwind *)ptr;
-    if (u != NULL) {
-        free(u->heap_cleanups);
-        u->heap_cleanups = NULL;
-        u->cleanup_cap = 0u;
-        free(u);
+
+static void *rain_bump_alloc(size_t size);
+static void *rain_bump_realloc(void *ptr, size_t new_size);
+static void rain_bump_free(void *ptr);
+
+void rain_core_init_bump_arena(void *buf, size_t cap) {
+    if (buf == NULL || cap < 32u) {
+        g_rain_bump_base = NULL;
+        g_rain_bump_cap = 0u;
+        g_rain_bump_off = 0u;
+        g_rain_bump_last = NULL;
+        if (g_rain_core_hooks.alloc_fn == rain_bump_alloc) {
+            g_rain_core_hooks.alloc_fn = NULL;
+            g_rain_core_hooks.realloc_fn = NULL;
+            g_rain_core_hooks.free_fn = NULL;
+        }
+        return;
     }
+    uintptr_t raw = (uintptr_t)buf;
+    uintptr_t mask = (uintptr_t)RAIN_BUMP_ALIGN - 1u;
+    uintptr_t aligned = (raw + mask) & ~mask;
+    size_t pad = (size_t)(aligned - raw);
+    if (pad >= cap || cap - pad < 32u) {
+        g_rain_bump_base = NULL;
+        g_rain_bump_cap = 0u;
+    } else {
+        g_rain_bump_base = (uint8_t *)aligned;
+        g_rain_bump_cap = cap - pad;
+        g_rain_core_hooks.alloc_fn = rain_bump_alloc;
+        g_rain_core_hooks.realloc_fn = rain_bump_realloc;
+        g_rain_core_hooks.free_fn = rain_bump_free;
+    }
+    g_rain_bump_off = 0u;
+    g_rain_bump_last = NULL;
 }
-__attribute__((destructor)) static void rain_thread_unwind_dtor(void) {
-    free(g_rain_thread_unwind.heap_cleanups);
-    g_rain_thread_unwind.heap_cleanups = NULL;
-    g_rain_thread_unwind.cleanup_cap = 0u;
+
+void rain_core_reset_bump_arena(void) {
+    g_rain_bump_off = 0u;
+    g_rain_bump_last = NULL;
 }
-bool rain_unwind_grow(Rain_Unwind *u) {
-    assert(u != NULL);
-    uint32_t cur = u->cleanup_cap ? u->cleanup_cap : RAIN_CLEANUP_MAX;
-    assert(u->cleanup_top >= cur);
-    if (cur >= RAIN_CLEANUP_HARD_MAX) return false;
-    uint32_t next = cur > RAIN_CLEANUP_HARD_MAX / 2u ? RAIN_CLEANUP_HARD_MAX : cur * 2u;
-    size_t bytes = (size_t)next * sizeof(Rain_CleanupEntry);
-    Rain_CleanupEntry *buf = (Rain_CleanupEntry *)realloc(u->heap_cleanups, bytes);
-    if (buf == NULL) return false;
-    if (u->heap_cleanups == NULL) {
-        memcpy(buf, u->inl_cleanups, (size_t)u->cleanup_top * sizeof(Rain_CleanupEntry));
-        if (u == &g_rain_thread_unwind) {
-            (void)pthread_once(&g_rain_unwind_tsd_once, rain_unwind_tsd_init);
-            (void)pthread_setspecific(g_rain_unwind_tsd_key, u);
+
+size_t rain_core_bump_used(void) {
+    return g_rain_bump_off;
+}
+
+static void *rain_bump_alloc(size_t size) {
+    if (g_rain_bump_base == NULL) return NULL;
+    size_t req = size == 0u ? 1u : size;
+    size_t payload = rain_align16(req);
+    size_t hspan = rain_bump_hdr_span();
+    if (payload == 0u || payload > g_rain_bump_cap - g_rain_bump_off ||
+        hspan > g_rain_bump_cap - g_rain_bump_off - payload) {
+        return NULL;
+    }
+    uint8_t *slot = g_rain_bump_base + g_rain_bump_off;
+    uint8_t *user = slot + hspan;
+    Rain_BumpHdr *hdr = (Rain_BumpHdr *)(void *)(user - sizeof(Rain_BumpHdr));
+    hdr->size = req;
+    hdr->magic = RAIN_BUMP_MAGIC;
+    g_rain_bump_off += hspan + payload;
+    g_rain_bump_last = user;
+    return user;
+}
+
+static void *rain_bump_realloc(void *ptr, size_t new_size) {
+    if (ptr == NULL) return rain_bump_alloc(new_size);
+    if (g_rain_bump_base == NULL) return NULL;
+    uint8_t *u = (uint8_t *)ptr;
+    Rain_BumpHdr *hdr = (Rain_BumpHdr *)(void *)(u - sizeof(Rain_BumpHdr));
+    RAIN_CORE_ASSERT(hdr->magic == RAIN_BUMP_MAGIC);
+    size_t old_size = hdr->size;
+    size_t req = new_size == 0u ? 1u : new_size;
+    if (u == g_rain_bump_last) {
+        size_t old_span = rain_align16(old_size == 0u ? 1u : old_size);
+        size_t new_span = rain_align16(req);
+        if (new_span != 0u && new_span <= old_span + (g_rain_bump_cap - g_rain_bump_off)) {
+            g_rain_bump_off = (size_t)(u - g_rain_bump_base) + new_span;
+            hdr->size = req;
+            return u;
         }
     }
-    u->heap_cleanups = buf;
-    u->cleanup_cap = next;
-    return true;
+    void *np = rain_bump_alloc(req);
+    if (np == NULL) return NULL;
+    size_t copy_n = old_size < req ? old_size : req;
+    if (copy_n > 0u) rain_mem_copy(np, ptr, copy_n);
+    return np;
 }
-Rain_ForeignEntryGuard rain_foreign_enter(void) {
-    Rain_ForeignEntryGuard g;
-    g.prev_fiber = g_rain_fiber_locals;
-    g_rain_fiber_locals = NULL;
-    g.prev_caps = g_rain_thread_caps;
-    memset(&g_rain_thread_caps, 0, sizeof(g_rain_thread_caps));
-    g.prev_floor = g_rain_thread_unwind.foreign_floor;
-    g_rain_thread_unwind.foreign_floor = g_rain_thread_unwind.isolate_top;
-    g.host_fp = rain_fp_save();
-    rain_fp_set_canonical();
-    return g;
+
+static void rain_bump_free(void *ptr) {
+    if (ptr == NULL || g_rain_bump_base == NULL) return;
+    uint8_t *u = (uint8_t *)ptr;
+    if (u == g_rain_bump_last) {
+        size_t hspan = rain_bump_hdr_span();
+        Rain_BumpHdr *hdr = (Rain_BumpHdr *)(void *)(u - sizeof(Rain_BumpHdr));
+        RAIN_CORE_ASSERT(hdr->magic == RAIN_BUMP_MAGIC);
+        hdr->magic = 0u;
+        g_rain_bump_off = (size_t)(u - g_rain_bump_base) - hspan;
+        g_rain_bump_last = NULL;
+    }
 }
-void rain_foreign_exit(const Rain_ForeignEntryGuard *g) {
-    assert(g != NULL);
-    rain_fp_restore(g->host_fp);
-    g_rain_thread_unwind.foreign_floor = g->prev_floor;
-    g_rain_thread_caps = g->prev_caps;
-    g_rain_fiber_locals = g->prev_fiber;
+
+__attribute__((weak)) void *rain_backend_alloc(size_t size) {
+    if (g_rain_core_hooks.alloc_fn != NULL) return g_rain_core_hooks.alloc_fn(size);
+    return rain_bump_alloc(size);
 }
+
+__attribute__((weak)) void *rain_backend_realloc(void *ptr, size_t new_size) {
+    if (g_rain_core_hooks.realloc_fn != NULL) return g_rain_core_hooks.realloc_fn(ptr, new_size);
+    if (g_rain_core_hooks.alloc_fn != NULL) return NULL;
+    return rain_bump_realloc(ptr, new_size);
+}
+
+__attribute__((weak)) void rain_backend_free(void *ptr) {
+    if (g_rain_core_hooks.free_fn != NULL) {
+        g_rain_core_hooks.free_fn(ptr);
+        return;
+    }
+    if (g_rain_core_hooks.alloc_fn != NULL) return;
+    rain_bump_free(ptr);
+}
+
+__attribute__((weak)) bool rain_backend_oom_fault(const char *op) {
+    (void)op;
+    return false;
+}
+
+__attribute__((weak)) _Noreturn void rain_trap(int64_t code) {
+    if (g_rain_core_hooks.trap_fn != NULL) g_rain_core_hooks.trap_fn(code);
+    __builtin_trap();
+}
+
+static uint64_t g_rain_core_seed_seq = 1ull;
+
+__attribute__((weak)) uint64_t rain_backend_seed(void) {
+    if (g_rain_core_hooks.seed_fn != NULL) return g_rain_core_hooks.seed_fn();
+    uint64_t seq = g_rain_core_seed_seq++;
+    return rain_mix_u64(0x5241494e434f5245ull ^ (seq * 0x9e3779b97f4a7c15ull));
+}
+
+__attribute__((weak)) void rain_backend_print(const uint8_t *data, uint32_t len) {
+    if (g_rain_core_hooks.print_fn != NULL) g_rain_core_hooks.print_fn(data, len);
+}
+
+void *rain_core_malloc(size_t size) {
+    return rain_backend_alloc(size);
+}
+
+void *rain_core_calloc(size_t count, size_t elem_size) {
+    if (elem_size != 0u && count > SIZE_MAX / elem_size) return NULL;
+    size_t total = count * elem_size;
+    void *p = rain_backend_alloc(total == 0u ? 1u : total);
+    if (p != NULL && total > 0u) rain_mem_set(p, 0, total);
+    return p;
+}
+
+void *rain_core_realloc(void *ptr, size_t new_size) {
+    return rain_backend_realloc(ptr, new_size);
+}
+
+void rain_core_free(void *ptr) {
+    if (ptr != NULL) rain_backend_free(ptr);
+}
+
 void rain_cu_errdefer(void *ctx) {
     Rain_ErrDeferCtx *c = (Rain_ErrDeferCtx *)ctx;
     if (c && c->armed && *c->armed) {
@@ -113,238 +207,52 @@ void rain_cu_errdefer(void *ctx) {
         c->fn(c->val);
     }
 }
-Rain_Unwind *rain_current_unwind(void) {
-    Rain_Unwind *unwind = rain_existing_unwind();
-    if (unwind) return unwind;
-    return rain_fiber_local(RAIN_SLOT_UNWIND, sizeof(Rain_Unwind), NULL, rain_unwind_drop);
+
+int rain_panic(int64_t code) {
+    rain_trap(code);
 }
-#ifndef RAIN_RELEASE
-_Atomic int64_t g_rain_live_allocs = 0LL;
-_Atomic bool g_rain_leak_checked = false;
-void rain_alloc_inc(void) {
-    atomic_fetch_add(&g_rain_live_allocs, 1LL);
-}
-void rain_alloc_dec(void) {
-    atomic_fetch_sub(&g_rain_live_allocs, 1LL);
-}
-__attribute__((destructor)) static void rain_leak_dtor(void) {
-    if (atomic_exchange(&g_rain_leak_checked, true)) return;
-    const char *chk = getenv("RAIN_CHECK_LEAKS");
-    int64_t live = atomic_load(&g_rain_live_allocs);
-    if (chk && chk[0] == '1' && live != 0LL) {
-        fprintf(stderr, "RAIN_LEAK_DETECTED: %lld\n", (long long)live);
-        abort();
-    }
-}
-#endif
-static const char *rain_trap_reason(int64_t code) {
-    if (code == 90LL) return "arithmetic domain or division by zero";
-    if (code == 91LL) return "integer overflow";
-    if (code == 92LL) return "byte value out of range";
-    if (code == 93LL) return "null pointer passed across C ABI boundary";
-    return "panic";
-}
-static void rain_print_trap_backtrace(int64_t code) {
-    fprintf(stderr, "RAIN_PANIC: code=%lld (%s)\n",
-            (long long)code, rain_trap_reason(code));
-    fflush(stderr);
-#if defined(__APPLE__) || defined(__GLIBC__)
-    void *frames[32];
-    int count = backtrace(frames, 32);
-    if (count > 0) backtrace_symbols_fd(frames, count, STDERR_FILENO);
-#endif
-}
-_Noreturn void rain_trap(int64_t code) {
-    Rain_Unwind *unwind = rain_existing_unwind();
-    if (unwind) {
-        uint32_t floor = unwind->foreign_floor;
-        while (unwind->isolate_top > floor &&
-               unwind->isolates[unwind->isolate_top - 1u].unwinding) {
-            unwind->isolate_top -= 1u;
-            unwind->isolates[unwind->isolate_top].unwinding = false;
-        }
-        if (unwind->isolate_top > floor) {
-            uint32_t idx = unwind->isolate_top - 1u;
-            uint32_t mark = unwind->isolates[idx].cleanup_mark;
-            unwind->isolates[idx].trap_code = code;
-            unwind->isolates[idx].unwinding = true;
-            while (unwind->cleanup_top > mark) {
-                unwind->cleanup_top -= 1u;
-                Rain_CleanupEntry ce = rain_unwind_entries(unwind)[unwind->cleanup_top];
-                ce.fn(ce.ctx);
-            }
-            unwind->isolates[idx].unwinding = false;
-            unwind->isolate_top = idx;
-            longjmp(unwind->isolates[idx].jb, 1);
-        }
-    }
-    rain_print_trap_backtrace(code);
-    abort();
-}
-int rain_panic(int64_t code) { rain_trap(code); }
-_Atomic uint64_t g_rain_map_seq = 1ull;
-_Atomic uint64_t g_rain_map_root = 0ull;
-static inline uint64_t rain_map_root_key(void) {
-    uint64_t rk = atomic_load(&g_rain_map_root);
-    if (rk != 0ull) return rk;
-    uint64_t sd = 0ull;
-#ifdef __APPLE__
-    arc4random_buf(&sd, sizeof(sd));
-#elif defined(__linux__)
-    if (getrandom(&sd, sizeof(sd), 0u) != (ssize_t)sizeof(sd)) {
-        FILE *uf = fopen("/dev/urandom", "rb");
-        if (uf) { (void)fread(&sd, 1u, sizeof(sd), uf); fclose(uf); }
-    }
-#else
-    sd = (uint64_t)time(NULL) ^ (uint64_t)(uintptr_t)&sd;
-#endif
-    sd = rain_mix_u64(sd ^ (uint64_t)(uintptr_t)&g_rain_map_root);
-    if (sd == 0ull) sd = 0x9e3779b97f4a7c15ull;
-    uint64_t exp = 0ull;
-    if (atomic_compare_exchange_strong(&g_rain_map_root, &exp, sd)) return sd;
-    return exp;
-}
+
 uint64_t rain_map_next_seed(void) {
-    uint64_t seq = atomic_fetch_add(&g_rain_map_seq, 1ull);
-#ifdef RAIN_SIM_MODE
-    (void)pthread_mutex_lock(&g_rain_sim_mu); rain_sim_init_locked();
-    uint64_t sd = g_rain_sim_seed;
-    (void)pthread_mutex_unlock(&g_rain_sim_mu);
-    return rain_mix_u64(sd ^ (seq * 0x9e3779b97f4a7c15ull));
-#else
-    return rain_mix_u64(rain_map_root_key() ^ (seq * 0x9e3779b97f4a7c15ull));
-#endif
+    return rain_backend_seed();
 }
+
 RainRes_ByteBuf_Int rain_buf_new(int64_t cap) {
     if (cap <= 0 || cap > (int64_t)RAIN_BYTES_MAX)
         return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 1 };
-    if (rain_sim_fault(RAIN_SIM_OOM, "oom", "buf_new"))
+    if (rain_backend_oom_fault("buf_new"))
         return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 2 };
-    uint8_t *p = (uint8_t *)malloc((size_t)cap);
+    uint8_t *p = (uint8_t *)rain_rt_malloc((size_t)cap);
     if (!p) return (RainRes_ByteBuf_Int){ .is_ok = false, .err = 2 };
     rain_alloc_inc();
     return (RainRes_ByteBuf_Int){ .is_ok = true,
         .ok = { .data = p, .len = 0u, .cap = (uint32_t)cap } };
 }
+
 int rain_buf_free(Rain_ByteBuf b) {
     if (b.data) rain_alloc_dec();
-    free(b.data); return 0;
+    rain_rt_free(b.data);
+    return 0;
 }
-RainRes_Unit_Int rain_buf_append_u64(Rain_ByteBuf *b, uint64_t x) {
-    char tmp[32];
-    int k = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)x);
-    if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))
-        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
-    memcpy(b->data + b->len, tmp, (size_t)k);
-    b->len += (uint32_t)k;
-    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+
+bool rain_buf_grow(Rain_ByteBuf *b, uint32_t add) {
+    RAIN_CORE_ASSERT(b != NULL);
+    uint64_t need = (uint64_t)b->len + (uint64_t)add;
+    if (need <= (uint64_t)b->cap) return true;
+    if (need > (uint64_t)RAIN_BYTES_MAX) return false;
+    if (rain_backend_oom_fault("buf_grow"))
+        return false;
+    uint64_t nc = b->cap == 0u ? 16ull : (uint64_t)b->cap;
+    while (nc < need && nc < (uint64_t)RAIN_BYTES_MAX) nc *= 2ull;
+    if (nc > (uint64_t)RAIN_BYTES_MAX) nc = (uint64_t)RAIN_BYTES_MAX;
+    bool was_null = (b->data == NULL);
+    uint8_t *np = (uint8_t *)rain_rt_realloc(b->data, (size_t)nc);
+    if (!np) return false;
+    if (was_null) rain_alloc_inc();
+    b->data = np;
+    b->cap = (uint32_t)nc;
+    return true;
 }
-RainRes_Unit_Int rain_buf_append_float(Rain_ByteBuf *b, double x) {
-    char tmp[64]; int k = 0;
-    if (isnan(x)) { memcpy(tmp, "NaN", 3u); k = 3; }
-    else if (isinf(x)) {
-        if (signbit(x)) { memcpy(tmp, "-Inf", 4u); k = 4; }
-        else { memcpy(tmp, "Inf", 3u); k = 3; }
-    } else {
-        k = snprintf(tmp, sizeof(tmp), "%.17g", x == 0.0 ? 0.0 : x);
-    }
-    if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))
-        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
-    memcpy(b->data + b->len, tmp, (size_t)k); b->len += (uint32_t)k;
-    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
-}
-RainRes_Unit_Int rain_buf_append_f32(Rain_ByteBuf *b, float x) {
-    char tmp[64]; int k = 0;
-    if (isnan(x)) { memcpy(tmp, "NaN", 3u); k = 3; }
-    else if (isinf(x)) {
-        if (signbit(x)) { memcpy(tmp, "-Inf", 4u); k = 4; }
-        else { memcpy(tmp, "Inf", 3u); k = 3; }
-    } else {
-        k = snprintf(tmp, sizeof(tmp), "%.9g", x == 0.0f ? 0.0 : (double)x);
-    }
-    if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))
-        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
-    memcpy(b->data + b->len, tmp, (size_t)k); b->len += (uint32_t)k;
-    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
-}
-RainRes_Unit_Int rain_buf_append_json_float(Rain_ByteBuf *b, double x) {
-    if (!isfinite(x)) return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
-    double v = (x == 0.0) ? 0.0 : x;
-    char tmp[64];
-    int k = 0;
-    for (int p = 15; p <= 17; p++) {
-        k = snprintf(tmp, sizeof(tmp), "%.*g", p, v);
-        if (p == 17 || (k > 0 && strtod(tmp, NULL) == v)) break;
-    }
-    if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))
-        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
-    memcpy(b->data + b->len, tmp, (size_t)k);
-    b->len += (uint32_t)k;
-    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
-}
-RainRes_Unit_Int rain_buf_append_json_f32(Rain_ByteBuf *b, float x) {
-    if (!isfinite(x)) return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
-    float v = (x == 0.0f) ? 0.0f : x;
-    char tmp[64];
-    int k = 0;
-    for (int p = 6; p <= 9; p++) {
-        k = snprintf(tmp, sizeof(tmp), "%.*g", p, (double)v);
-        if (p == 9 || (k > 0 && strtof(tmp, NULL) == v && (float)strtod(tmp, NULL) == v)) break;
-    }
-    if (k <= 0 || !rain_buf_grow(b, (uint32_t)k))
-        return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
-    memcpy(b->data + b->len, tmp, (size_t)k);
-    b->len += (uint32_t)k;
-    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
-}
-static bool rain_check_float_syntax(Rain_Slice s) {
-    if (s.len == 0u || s.len > RAIN_BYTES_MAX) return false;
-    uint32_t p = 0u;
-    if (s.ptr[p] == '+' || s.ptr[p] == '-') p++;
-    uint32_t d1 = 0u, d2 = 0u;
-    while (p < s.len && s.ptr[p] >= '0' && s.ptr[p] <= '9') { p++; d1++; }
-    if (p < s.len && s.ptr[p] == '.') {
-        p++;
-        while (p < s.len && s.ptr[p] >= '0' && s.ptr[p] <= '9') { p++; d2++; }
-    }
-    if (d1 == 0u && d2 == 0u) return false;
-    if (p < s.len && (s.ptr[p] == 'e' || s.ptr[p] == 'E')) {
-        p++;
-        if (p < s.len && (s.ptr[p] == '+' || s.ptr[p] == '-')) p++;
-        uint32_t ed = 0u;
-        while (p < s.len && s.ptr[p] >= '0' && s.ptr[p] <= '9') { p++; ed++; }
-        if (ed == 0u) return false;
-    }
-    return p == s.len;
-}
-RainRes_Float64_Int rain_slice_parse_float(Rain_Slice s) {
-    if (!rain_check_float_syntax(s))
-        return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };
-    char local[128];
-    char *buf = s.len < sizeof(local) ? local : malloc((size_t)s.len + 1u);
-    if (!buf) return (RainRes_Float64_Int){ .err = 2 };
-    memcpy(buf, s.ptr, s.len); buf[s.len] = 0;
-    char *end = NULL; double v = strtod(buf, &end);
-    bool valid = end == buf + s.len && isfinite(v);
-    if (buf != local) free(buf);
-    if (!valid)
-        return (RainRes_Float64_Int){ .is_ok = false, .err = 1 };
-    return (RainRes_Float64_Int){ .is_ok = true, .ok = v };
-}
-RainRes_f32_Int rain_slice_parse_f32(Rain_Slice s) {
-    if (!rain_check_float_syntax(s))
-        return (RainRes_f32_Int){ .is_ok = false, .err = 1 };
-    char local[128];
-    char *buf = s.len < sizeof(local) ? local : malloc((size_t)s.len + 1u);
-    if (!buf) return (RainRes_f32_Int){ .err = 2 };
-    memcpy(buf, s.ptr, s.len); buf[s.len] = 0;
-    char *end = NULL; float v = strtof(buf, &end);
-    bool valid = end == buf + s.len && isfinite(v);
-    if (buf != local) free(buf);
-    if (!valid)
-        return (RainRes_f32_Int){ .is_ok = false, .err = 1 };
-    return (RainRes_f32_Int){ .is_ok = true, .ok = rain_f32_canon(v) };
-}
+
 bool rain_slice_ct_eq(Rain_Slice a, Rain_Slice b) {
     static const uint8_t zero_byte = 0u;
     const volatile uint8_t *pa = a.len > 0u ? (const volatile uint8_t *)a.ptr : &zero_byte;
@@ -362,5 +270,21 @@ bool rain_slice_ct_eq(Rain_Slice a, Rain_Slice b) {
     }
     return acc == 0u;
 }
-int g_rain_argc = 0;
-char **g_rain_argv = NULL;
+
+#if RAIN_IS_FREESTANDING
+__attribute__((weak)) void *memcpy(void *dst, const void *src, size_t n) {
+    return rain_mem_copy(dst, src, n);
+}
+
+__attribute__((weak)) void *memmove(void *dst, const void *src, size_t n) {
+    return rain_mem_move(dst, src, n);
+}
+
+__attribute__((weak)) void *memset(void *dst, int c, size_t n) {
+    return rain_mem_set(dst, c, n);
+}
+
+__attribute__((weak)) int memcmp(const void *a, const void *b, size_t n) {
+    return rain_mem_cmp(a, b, n);
+}
+#endif

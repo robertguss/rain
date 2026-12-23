@@ -75,7 +75,11 @@ def check_arena_high_water(cache_dir: Path, td: Path) -> None:
 
 def check_builtin_registry_parity(cache_dir: Path, td: Path) -> None:
     reg_src = (ROOT / "src" / "builtin_reg.c").read_text()
-    rt_hdr = (ROOT / "runtime" / "rain_rt.h").read_text()
+    rt_hdr = (
+        (ROOT / "runtime" / "rain_rt_core.h").read_text()
+        + "\n"
+        + (ROOT / "runtime" / "rain_rt.h").read_text()
+    )
     start = reg_src.index("BUILTIN_SPECS[] = {")
     end = reg_src.index("};", start)
     body = reg_src[start:end]

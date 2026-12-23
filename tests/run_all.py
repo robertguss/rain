@@ -5571,7 +5571,11 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
         ctext = fp_c.read_text()
         if '#include "rain_rt.h"' not in ctext:
             raise AssertionError("v06c emitted C missing #include \"rain_rt.h\"")
-        rt_hdr = (REPO_ROOT / "runtime" / "rain_rt.h").read_text()
+        rt_hdr = (
+            (REPO_ROOT / "runtime" / "rain_rt_core.h").read_text()
+            + "\n"
+            + (REPO_ROOT / "runtime" / "rain_rt.h").read_text()
+        )
         for operation in ("return fma(a, b, c);", "return sqrt(x);"):
             if operation not in rt_hdr:
                 raise AssertionError(f"v06c Float64 fast-path missing {operation}")
@@ -6285,6 +6289,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr26_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr27_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr28_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr29_*.py"))
         scale_suite = "pr8_phase2_scale.py"
         parallel_suites = [s for s in suites if s != scale_suite]
         heavy_first = [
@@ -6313,6 +6318,7 @@ def main() -> int:
             "pr26_phase2a_generalized_ffi.py",
             "pr27_phase2b_embeddable_c_lib.py",
             "pr28_phase2c_stdlib_and_http.py",
+            "pr29_phase3a_core_runtime_split.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",
