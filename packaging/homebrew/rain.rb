@@ -1,8 +1,8 @@
 class Rain < Formula
   desc "Native systems language with MVS memory safety, BoC concurrency, and VOPR simulation"
   homepage "https://robertguss.github.io/rain/"
-  url "https://github.com/robertguss/rain/archive/refs/tags/v0.8.0.tar.gz"
-  sha256 "cf03da0410542b4a7ab3d9eab7744efc7c7fd929bf2e7c984c94e4c9765ef4e2"
+  url "https://github.com/robertguss/rain/archive/refs/tags/v0.13.0.tar.gz"
+  sha256 "9803211064de1d2fb3fe8a3579e05c39acfcc9633af8d52fc46ad208a1b1949b"
   head "https://github.com/robertguss/rain.git", branch: "main"
 
   depends_on "python@3.13"
