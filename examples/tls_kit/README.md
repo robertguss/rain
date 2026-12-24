@@ -1,5 +1,7 @@
 # OpenSSL 3 TLS kit
 
+> **Standalone Package Available:** External applications should consume the graduated standalone package at [`github.com/robertguss/rain-crypto`](https://github.com/robertguss/rain-crypto) (`subdir = "tls"`, `import rain_tls.Tls`), which upgrades this example kit to ref-counted `ExternPtr` handles, ALPN negotiation, and `tls_peer_cert_sha256` certificate pinning.
+
 The kit exposes TLS 1.3 over Rain TCP streams through a SHA-256-pinned OpenSSL 3 shim. Rain owns each socket and moves ciphertext between the socket and a bounded OpenSSL BIO pair. The shim never opens sockets or certificate files. Use `Net` with `Evented` to let TLS operations park in the worker reactor. The caller can set a TCP timeout before passing a stream to the kit.
 
 ## Rain API
