@@ -560,6 +560,7 @@ def build_core_runtime_archive_to(
         "-std=c17",
         "-ffreestanding",
         "-DRAIN_FREESTANDING",
+        "-fno-stack-protector",
         "-fno-math-errno",
         "-fPIC",
         "-ffp-contract=off",
@@ -2516,7 +2517,7 @@ def link_static_rain_lib(
         lines = [f"_{s}\n" for s in export_syms]
         exp_file.write_text("".join(lines), encoding="utf-8")
         lres = subprocess.run(
-            ["/usr/bin/ld", "-r", "-exported_symbols_list", str(exp_file)]
+            ["/usr/bin/ld", "-r", "-d", "-exported_symbols_list", str(exp_file)]
             + [str(o) for o in objs]
             + [str(rt_lib)]
             + [str(a) for a in ffi_archives]

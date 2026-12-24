@@ -137,9 +137,9 @@ What remains after completing all core language/compiler/runtime/stdlib phases (
 - **Touchpoints:** `std/http.rain`, `std/time.rain`, `std/rand.rain`, `std/regex.rain`, `tests/test_twin_specs.py`, `tests/pr28_phase2c_stdlib_and_http.py`, `tests/test_docs_site.py`, `tests/run_all.py`.
 - **Exit Gate (Verified):** `tests/test_twin_specs.py` (`557` `std.Time` cases, `12` ChaCha8/SplitMix64 streams + $\chi^2$ uniformity + `Owned` shuffle, `339` `std.Regex` differential cases + `< 200 ms` 20 KB ReDoS check) and `tests/pr28_phase2c_stdlib_and_http.py` (concurrent `Evented` `Http.serve_concurrent`, Slowloris/idle/`413` guards, `HttpConn` chunked streaming keep-alive reuse, and `60/60`-seed sanitized VOPR soak) pass under ASan/UBSan + `RAIN_CHECK_LEAKS=1` within a `155 ms` warm incremental `rain check` (`<= 300 ms` budget, `0` C compiler/runtime or `formal/baseline.json` edits).
 
-#### Phase 2D — Reusable Audited-FFI & Pure-Rain Ecosystem Packages (Separate Git Repos via `rain.lock`)
+#### Phase 2D — Reusable Audited-FFI & Pure-Rain Ecosystem Packages (Separate Git Repos via `rain.lock`) (In Progress: `rain-sqlite` `v0.1.0` Shipped)
 - Build clean, standalone, SHA-256-pinned packages consumed via `rain.toml` + `rain.lock` (never bloating core `std/`):
-  - **`rain-sqlite`**: SQLite3 amalgamation + FTS5/BM25 wrapper with linear `Db`/`Stmt` handles and deterministic in-memory/VOPR testing.
+  - **`rain-sqlite` (`v0.1.0` — Complete, [`github.com/robertguss/rain-sqlite`](https://github.com/robertguss/rain-sqlite)):** Zero-system-dependency bundled SQLite `3.55.0` static amalgamation (`"profile": "strict"`, `0` `pkg_config`, `0` `system_libs`, `0` leaked `sqlite3_*` globals) + FTS5/BM25 (`highlight()`/`snippet()`), JSON1/JSONB, R\*Tree, math functions, `export_bytes` / `open_from_bytes` snapshots, hardened defaults (`SQLITE_DQS=0`, `SQLITE_TRUSTED_SCHEMA=0`, `SQLITE_DEFAULT_FOREIGN_KEYS=1`, `SQLITE_OMIT_LOAD_EXTENSION=1`), UAF-proof ref-counted linear `Db` / `Stmt` / unified `Tx` (`begin`, `begin_immediate`, nested `savepoint` + `errdefer Sqlite.rollback(take tx)`), 200-seed sanitized VOPR simulation + 1-minimal `--shrink`, and 4-thread WAL ASan/TSan concurrency.
   - **`rain-crypto`**: Audited wrapper over OpenSSL 3 EVP or libsodium providing AES-256-GCM, ChaCha20-Poly1305, Ed25519, X25519, and Argon2id (graduating TLS 1.3 out of `examples/tls_kit/`).
   - **`rain-zip`**: Audited `miniz`/`zlib` wrapper + pure-Rain ZIP/gzip reader and writer.
   - **`rain-csv`**: Streaming RFC 4180 CSV/TSV reader and writer in pure Rain.
@@ -184,7 +184,7 @@ Work strictly one sub-phase at a time, starting each with `/plan`:
 5. **Phase 2A–2C (Complete):** Generalized audited C/OS FFI (`extern struct`, `ExternPtr(Tag)`, `extern "C" fn`, macOS `"frameworks"`/`.m` shims, root-only `"native_init"`, `tests/pr26_phase2a_generalized_ffi.py`), embeddable C library export (`export fn` + `rain build --lib [--shared]` emitting collision-free `.a`/`.so`/`.dylib` and `<out>.h`, `tests/pr27_phase2b_embeddable_c_lib.py`), and pure-Rain `std.Time` / `std.Rand` / linear-time `std.Regex` + concurrent/streaming `std.Http` server upgrade (`tests/pr28_phase2c_stdlib_and_http.py`).
 6. **Phase 3A (Complete):** Freestanding pure-C17 `librain_rt_core.a` (`rain_rt_core.{h,c}` + `rain_rt_float.c`, `-ffreestanding -nostdinc`, zero external undefined symbols, pure-C17 IEEE-754 math & locale-independent float codecs, `Rain_CoreHooks`, 16B-aligned bump arena) vs hosted `librain_rt_os.a` (`tests/pr29_phase3a_core_runtime_split.py`).
 7. **Phase 3B (Complete):** Zero-sysroot `wasm32-wasip1` & 0-import `wasm32-unknown-unknown` WebAssembly targets over `librain_rt_core` (`tests/pr30_phase3b_wasm_wasi.py`).
-8. **Start here -> Phase 2D (`rain-sqlite` / `rain-crypto` / `rain-zip` / `rain-csv` external packages)** and **Phase 4** packages driven by real applications.
+8. **Start here -> Phase 2D (`rain-crypto` / `rain-zip` / `rain-csv` external packages; `rain-sqlite` `v0.1.0` complete)** and **Phase 4** packages driven by real applications.
 
 ---
 
