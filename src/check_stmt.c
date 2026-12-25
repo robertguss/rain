@@ -276,11 +276,17 @@ TypeRef *check_expr_enum_lit(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, ui
         if (cd != NULL && e->u.elit.arg_count == 0u) {
             char msg[180];
             char hint[180];
+            char title[96];
+            uint32_t span = (uint32_t)(strlen(e->u.elit.enum_name) + 1u +
+                                       strlen(e->u.elit.variant_name));
             snprintf(msg, sizeof(msg), "constant '%s' cannot be qualified as '%s.%s'",
                      e->u.elit.variant_name, e->u.elit.enum_name, e->u.elit.variant_name);
             snprintf(hint, sizeof(hint), "reference imported constants unqualified: write '%s'",
                      e->u.elit.variant_name);
-            diag_add(ck->dl, "R307", e->line, e->col, msg, hint);
+            snprintf(title, sizeof(title), "Use unqualified '%s'", e->u.elit.variant_name);
+            diag_add_span(ck->dl, "R307", e->line, e->col, e->line, e->col + span, msg, hint);
+            diag_attach_edit(ck->dl, title, e->line, e->col, e->line, e->col + span,
+                             e->u.elit.variant_name);
             return cd->type_ref != NULL ? cd->type_ref : &TY_UNIT;
         }
         char msg[160];
@@ -846,8 +852,11 @@ static TypeRef *check_match_scrutinee(Checker *ck, Stmt *st, Env *env, TypeRef *
         bool is_borrowed = b != NULL && b->is_param &&
                            (b->param_mode == MODE_READ || b->param_mode == MODE_INOUT);
         if (b != NULL && !b->moved && is_borrowed && !b->is_free) {
-            diag_add(ck->dl, "R106", scr->line, scr->col, "cannot move borrowed parameter",
-                     "use 'match read <expr>' to inspect a borrowed value without moving it");
+            diag_add_span(ck->dl, "R106", st->line, st->col, st->line, st->col + 5u,
+                          "cannot move borrowed parameter",
+                          "use 'match read <expr>' to inspect a borrowed value without moving it");
+            diag_attach_edit(ck->dl, "Use 'match read' to inspect without moving",
+                             st->line, st->col, st->line, st->col + 5u, "match read");
             scr->resolved_type = b->type_ref;
             return b->type_ref;
         }

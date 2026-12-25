@@ -240,9 +240,10 @@ static TypeRef *check_map_ops(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty, u
         bool must_take = type_has_owned_container(ck->prog, mt->arg1, 0u);
         bool use_take = must_take || (va->has_explicit_mode && va->mode == MODE_TAKE);
         if (must_take && (!va->has_explicit_mode || va->mode != MODE_TAKE)) {
-            diag_add(ck->dl, "R310", va->line, 1u,
-                     "container-owning Map value must be moved with explicit 'take'",
-                     "pass value with 'take' to move into Map without implicit deep-cloning");
+            emit_mode_mismatch_diag(
+                ck, va, MODE_TAKE,
+                "container-owning Map value must be moved with explicit 'take'",
+                "pass value with 'take' to move into Map without implicit deep-cloning");
         }
         va->mode = use_take ? MODE_TAKE : MODE_READ;
         TypeRef *vt = check_expr_expect(ck, va->expr, env, ret_ty, effs, va->mode, mt->arg1);

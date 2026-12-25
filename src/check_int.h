@@ -186,6 +186,8 @@ void check_var_access_barriers(Checker *ck, const VarBind *bind, ParamMode expec
                                uint32_t line, uint32_t col);
 void check_expr_alias_owner(Checker *ck, const Env *env, const char *writer_owner,
                             const Expr *reader_expr, uint32_t line);
+void emit_mode_mismatch_diag(Checker *ck, const CallArg *ca, ParamMode want,
+                             const char *msg, const char *hint);
 void check_builtin_arg_modes(Checker *ck, const Expr *e);
 void check_call_args_cross_conflict(Checker *ck, const Env *env, const Expr *e,
                                     const FnDef *callee_fn);

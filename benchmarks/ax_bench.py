@@ -212,8 +212,8 @@ def measure_suggested_edits(env: Dict[str, str], tmp: pathlib.Path) -> Dict[str,
             "        Boxed.Empty => { return 0 }\n    }\n}\n"
         ),
         "r310_call_mode": (
-            "module Fix5\n\nfn g(b: read Bytes) -> Int {\n    return bytes_len(read b)\n}\n\n"
-            "fn f(x: read Bytes) -> Int {\n    return g(x)\n}\n"
+            "module Fix5\n\nfn f(xs: inout List(Int)) -> Result(Unit, Int) {\n"
+            "    _ = try list_push(xs, 1) else 1\n    return ok(())\n}\n"
         ),
     }
     unsafe_cases = {

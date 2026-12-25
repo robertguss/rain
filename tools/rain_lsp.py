@@ -538,64 +538,31 @@ class RainLspServer:
         )
 
     def build_quickfix(self, uri, lines, diag):
-        ln = diag.get("line", 0)
-        if ln < 1 or ln > len(lines):
-            return None
-        line_text = lines[ln - 1]
-        code = diag.get("code", "")
-        hint = diag.get("fix_hint", "") or ""
-        edit = None
-        title = ""
-        if code == "R002" and "_ = expr" in hint and "let _ = " in line_text:
-            pos = line_text.index("let _ = ")
-            edit = (pos, pos + len("let _ = "), "_ = ")
-            title = "Replace 'let _ = ' with '_ = '"
-        elif code == "R501" and "Evented" in hint and "IoUring" in line_text:
-            pos = line_text.index("IoUring")
-            edit = (pos, pos + len("IoUring"), "Evented")
-            title = "Replace 'IoUring' with 'Evented'"
-        elif code == "R307":
-            m = re.search(r"write '([A-Za-z0-9_]+)'", hint)
-            if m:
-                sym = m.group(1)
-                qm = re.search(rf"\b[A-Z][A-Za-z0-9_]*\.{re.escape(sym)}\b", line_text)
-                if qm:
-                    edit = (qm.start(), qm.end(), sym)
-                    title = f"Use unqualified '{sym}'"
-        elif code == "R202" and "_ =" in hint:
-            lead = len(line_text) - len(line_text.lstrip(" \t"))
-            if not line_text[lead:].startswith("_ = "):
-                edit = (lead, lead, "_ = ")
-                title = "Discard Result with '_ = '"
-        elif code == "R106" and "match read" in hint:
-            mm = re.search(r"\bmatch\s+(?!read\b)", line_text)
-            if mm:
-                edit = (mm.start(), mm.end(), "match read ")
-                title = "Use 'match read' to inspect without moving"
-        elif code == "R503":
-            for op, wrap in (("+", "+%"), ("-", "-%"), ("*", "*%")):
-                if wrap not in hint:
-                    continue
-                col0 = max(0, diag.get("col", 1) - 1)
-                idx = line_text.find(f" {op} ", max(0, col0 - 2))
-                if idx < 0:
-                    idx = line_text.find(f" {op} ")
-                if idx >= 0:
-                    edit = (idx + 1, idx + 2, wrap)
-                    title = f"Use wrapping operator '{wrap}'"
-                    break
-        if edit is None:
-            return None
-        sc, ec, new_text = edit
-        rng = {
-            "start": {"line": ln - 1, "character": utf16_length(line_text[:sc])},
-            "end": {"line": ln - 1, "character": utf16_length(line_text[:ec])},
-        }
-        return {
-            "title": title,
-            "kind": "quickfix",
-            "edit": {"changes": {uri: [{"range": rng, "newText": new_text}]}},
-        }
+        edits = diag.get("suggested_edits") or []
+        for ed in edits:
+            if ed.get("safety") != "behavior_preserving":
+                continue
+            sl = int(ed.get("line", 0))
+            sc = int(ed.get("col", 0))
+            el = int(ed.get("end_line", sl))
+            ec = int(ed.get("end_col", sc))
+            if sl < 1 or sl > len(lines) or el < 1 or el > len(lines):
+                continue
+            sraw = lines[sl - 1].removesuffix("\r").encode("utf-8")
+            eraw = lines[el - 1].removesuffix("\r").encode("utf-8")
+            schar = utf16_length(sraw[: max(0, sc - 1)].decode("utf-8", errors="ignore"))
+            echar = utf16_length(eraw[: max(0, ec - 1)].decode("utf-8", errors="ignore"))
+            rng = {
+                "start": {"line": sl - 1, "character": schar},
+                "end": {"line": el - 1, "character": echar},
+            }
+            new_text = str(ed.get("replacement", ""))
+            return {
+                "title": str(ed.get("title", "Apply safe fix")),
+                "kind": "quickfix",
+                "edit": {"changes": {uri: [{"range": rng, "newText": new_text}]}},
+            }
+        return None
 
     def handle_code_action(self, uri, req_range):
         path = self.resolve_allowed_uri(uri)

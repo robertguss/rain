@@ -1402,6 +1402,38 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
     return (ParamMode)spec->param_modes[idx];
 }
 
+static const char *mode_kw_str(ParamMode m) {
+    if (m == MODE_INOUT) { return "inout"; }
+    if (m == MODE_TAKE) { return "take"; }
+    return "read";
+}
+
+void emit_mode_mismatch_diag(Checker *ck, const CallArg *ca, ParamMode want,
+                             const char *msg, const char *hint) {
+    assert(ck != NULL);
+    assert(ca != NULL);
+    const char *mkw = mode_kw_str(want);
+    uint32_t col = ca->col > 0u ? ca->col : 1u;
+    if (!ca->has_explicit_mode) {
+        diag_add_span(ck->dl, "R310", ca->line, col, ca->line, col, msg, hint);
+        if (ca->col > 0u) {
+            char title[64];
+            char repl[16];
+            snprintf(title, sizeof(title), "Add call-site mode '%s'", mkw);
+            snprintf(repl, sizeof(repl), "%s ", mkw);
+            diag_attach_edit(ck->dl, title, ca->line, col, ca->line, col, repl);
+        }
+        return;
+    }
+    uint32_t ec = col + ca->mode_len;
+    diag_add_span(ck->dl, "R310", ca->line, col, ca->line, ec, msg, hint);
+    if (ca->col > 0u && ca->mode_len > 0u) {
+        char title[64];
+        snprintf(title, sizeof(title), "Replace call-site mode with '%s'", mkw);
+        diag_attach_edit(ck->dl, title, ca->line, col, ca->line, ec, mkw);
+    }
+}
+
 void check_builtin_arg_modes(Checker *ck, const Expr *e) {
     assert(ck != NULL);
     assert(e != NULL);
@@ -1411,21 +1443,21 @@ void check_builtin_arg_modes(Checker *ck, const Expr *e) {
         if (ca->expr->kind == EX_TYPE_ARG) { continue; }
         if (strcmp(c, "map_put") == 0 && i == 2u) {
             if (ca->has_explicit_mode && ca->mode == MODE_INOUT) {
-                diag_add(ck->dl, "R310", ca->line, 1u,
-                         "map_put value mode must be 'read' or 'take'",
-                         "pass value with 'read' or 'take'");
+                emit_mode_mismatch_diag(ck, ca, MODE_READ,
+                                        "map_put value mode must be 'read' or 'take'",
+                                        "pass value with 'read' or 'take'");
             }
             continue;
         }
         ParamMode exp = builtin_param_mode(c, i);
         if (exp == MODE_INOUT && (!ca->has_explicit_mode || ca->mode != MODE_INOUT)) {
-            diag_add(ck->dl, "R310", ca->line, 1u,
-                     "mutating builtin requires explicit 'inout' argument mode",
-                     "pass argument with 'inout'");
+            emit_mode_mismatch_diag(ck, ca, MODE_INOUT,
+                                    "mutating builtin requires explicit 'inout' argument mode",
+                                    "pass argument with 'inout'");
         } else if (ca->has_explicit_mode && ca->mode != exp) {
-            diag_add(ck->dl, "R310", ca->line, 1u,
-                     "argument mode mismatches builtin parameter mode",
-                     "use matching read/inout/take mode");
+            emit_mode_mismatch_diag(ck, ca, exp,
+                                    "argument mode mismatches builtin parameter mode",
+                                    "use matching read/inout/take mode");
         }
     }
 }
@@ -1935,8 +1967,8 @@ static void check_user_call_arg(Checker *ck, const FnDef *fn, const ParamDef *pd
                                 char reads[][128], uint32_t *rcnt,
                                 char writes[][128], uint32_t *wcnt) {
     if (arg->has_explicit_mode && arg->mode != pd->mode) {
-        diag_add(ck->dl, "R310", arg->line, 1u, "argument mode mismatches parameter mode",
-                 "use matching read/inout/take mode");
+        emit_mode_mismatch_diag(ck, arg, pd->mode, "argument mode mismatches parameter mode",
+                                "use matching read/inout/take mode");
     }
     bool is_place_lval = is_mut_place_expr(arg->expr, 0u) &&
                          expr_root_var(arg->expr) != NULL;
@@ -2126,6 +2158,20 @@ static TypeRef *check_expr_call(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
         char msg[180];
         if (e->u.call.callee_mod[0] != '\0') {
             char hint[180];
+            if (builtin_spec_find(e->u.call.callee) != NULL) {
+                uint32_t span = (uint32_t)(strlen(e->u.call.callee_mod) + 1u +
+                                           strlen(e->u.call.callee));
+                char title[96];
+                snprintf(msg, sizeof(msg), "builtin '%s' cannot be qualified as '%s.%s'",
+                         e->u.call.callee, e->u.call.callee_mod, e->u.call.callee);
+                snprintf(hint, sizeof(hint), "call builtins unqualified: write '%s'",
+                         e->u.call.callee);
+                snprintf(title, sizeof(title), "Use unqualified '%s'", e->u.call.callee);
+                diag_add_span(ck->dl, "R307", e->line, e->col, e->line, e->col + span, msg, hint);
+                diag_attach_edit(ck->dl, title, e->line, e->col, e->line, e->col + span,
+                                 e->u.call.callee);
+                return &TY_UNIT;
+            }
             snprintf(msg, sizeof(msg), "unknown or private function '%s.%s'",
                      e->u.call.callee_mod, e->u.call.callee);
             snprintf(hint, sizeof(hint),
@@ -3173,9 +3219,18 @@ static bool check_stmt_handle(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
                  "use 'isolate { ... }' to catch traps and panics");
         added = 0u;
     } else if (!valid_effect_handler(added, st->u.handle_st.handler)) {
-        diag_add(ck->dl, "R501", st->line, st->col,
-                 "unknown capability effect or invalid handler name in 'handle'",
-                 "use valid effect/handler pair (e.g. handle Net with Evented/Blocking/MockNet)");
+        uint32_t hl = st->u.handle_st.handler_line > 0u ? st->u.handle_st.handler_line : st->line;
+        uint32_t hc = st->u.handle_st.handler_col > 0u ? st->u.handle_st.handler_col : st->col;
+        uint32_t hec = hc + st->u.handle_st.handler_len;
+        diag_add_span(ck->dl, "R501", hl, hc, hl, hec,
+                      "unknown capability effect or invalid handler name in 'handle'",
+                      "use valid effect/handler pair "
+                      "(e.g. handle Net with Evented/Blocking/MockNet)");
+        if (added == EFF_NET && strcmp(st->u.handle_st.handler, "IoUring") == 0 &&
+            st->u.handle_st.handler_len == 7u) {
+            diag_attach_edit(ck->dl, "Replace 'IoUring' with 'Evented'",
+                             hl, hc, hl, hec, "Evented");
+        }
     } else if (ck->prog->is_lib_module && !ck->in_test &&
                is_real_os_handler(st->u.handle_st.handler)) {
         const char *code = (added == EFF_FFI) ? "R502" : "R501";

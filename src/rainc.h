@@ -387,6 +387,8 @@ typedef struct {
     bool has_explicit_mode;
     Expr *expr;
     uint32_t line;
+    uint32_t col;
+    uint32_t mode_len;
 } CallArg;
 
 typedef struct {
@@ -691,6 +693,9 @@ struct Stmt {
         struct {
             char effect[RAIN_IDENT_LEN_MAX];
             char handler[RAIN_IDENT_LEN_MAX];
+            uint32_t handler_line;
+            uint32_t handler_col;
+            uint32_t handler_len;
             Stmt **body;
             uint32_t body_count;
         } handle_st;
@@ -835,12 +840,26 @@ typedef struct {
 } ProofGoal;
 
 typedef struct {
+    char title[96];
+    char safety[32];
+    uint32_t line;
+    uint32_t col;
+    uint32_t end_line;
+    uint32_t end_col;
+    char replacement[128];
+} SuggestedEdit;
+
+typedef struct {
     char code[16];
     uint32_t line;
     uint32_t col;
+    uint32_t end_line;
+    uint32_t end_col;
     char message[256];
     char fix_hint[256];
     const ProofGoal *proof;
+    SuggestedEdit *edits;
+    uint32_t edit_count;
 } Diag;
 
 typedef struct {
@@ -879,6 +898,10 @@ void prog_rebuild_indexes(RainArena *arena, Program *prog);
 void diag_init(DiagList *dl, RainArena *arena);
 void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
               const char *msg, const char *hint);
+void diag_add_span(DiagList *dl, const char *code, uint32_t line, uint32_t col,
+                   uint32_t end_line, uint32_t end_col, const char *msg, const char *hint);
+void diag_attach_edit(DiagList *dl, const char *title, uint32_t line, uint32_t col,
+                      uint32_t end_line, uint32_t end_col, const char *replacement);
 void proof_goal_init(ProofGoal *goal, const char *obligation);
 void proof_goal_add_est(ProofGoal *goal, const char *fact);
 void proof_goal_add_miss(ProofGoal *goal, const char *fact);

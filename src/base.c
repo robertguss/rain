@@ -427,8 +427,8 @@ void diag_init(DiagList *dl, RainArena *arena) {
     dl->capacity = 0u;
 }
 
-void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
-              const char *msg, const char *hint) {
+void diag_add_span(DiagList *dl, const char *code, uint32_t line, uint32_t col,
+                   uint32_t end_line, uint32_t end_col, const char *msg, const char *hint) {
     assert(dl != NULL);
     assert(code != NULL);
     assert(msg != NULL);
@@ -445,10 +445,43 @@ void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
         strncpy(entry->code, code, sizeof(entry->code) - 1);
         entry->line = line;
         entry->col = col;
+        entry->end_line = end_line > 0u ? end_line : line;
+        entry->end_col = end_col > 0u ? end_col : col;
         strncpy(entry->message, msg, sizeof(entry->message) - 1);
         strncpy(entry->fix_hint, hint, sizeof(entry->fix_hint) - 1);
         dl->count += 1;
     }
+}
+
+void diag_add(DiagList *dl, const char *code, uint32_t line, uint32_t col,
+              const char *msg, const char *hint) {
+    diag_add_span(dl, code, line, col, line, col, msg, hint);
+}
+
+void diag_attach_edit(DiagList *dl, const char *title, uint32_t line, uint32_t col,
+                      uint32_t end_line, uint32_t end_col, const char *replacement) {
+    assert(dl != NULL);
+    assert(title != NULL);
+    assert(replacement != NULL);
+    if (dl->count == 0u || dl->arena == NULL) { return; }
+    Diag *entry = &dl->items[dl->count - 1u];
+    uint32_t next_n = entry->edit_count + 1u;
+    SuggestedEdit *arr = (SuggestedEdit *)arena_alloc(
+        dl->arena, sizeof(SuggestedEdit) * (size_t)next_n);
+    if (entry->edit_count > 0u && entry->edits != NULL) {
+        memcpy(arr, entry->edits, sizeof(SuggestedEdit) * (size_t)entry->edit_count);
+    }
+    SuggestedEdit *ed = &arr[entry->edit_count];
+    memset(ed, 0, sizeof(*ed));
+    strncpy(ed->title, title, sizeof(ed->title) - 1u);
+    strncpy(ed->safety, "behavior_preserving", sizeof(ed->safety) - 1u);
+    ed->line = line;
+    ed->col = col;
+    ed->end_line = end_line;
+    ed->end_col = end_col;
+    strncpy(ed->replacement, replacement, sizeof(ed->replacement) - 1u);
+    entry->edits = arr;
+    entry->edit_count = next_n;
 }
 
 void proof_goal_init(ProofGoal *goal, const char *obligation) {
@@ -537,21 +570,45 @@ static void diag_print_proof_json(const ProofGoal *p) {
     printf("]}");
 }
 
+static void diag_print_edits_json(const Diag *entry) {
+    assert(entry != NULL);
+    printf(",\"suggested_edits\":[");
+    for (uint32_t i = 0u; i < entry->edit_count; i++) {
+        const SuggestedEdit *ed = &entry->edits[i];
+        if (i > 0u) { putchar(','); }
+        printf("{\"title\":");
+        json_print_string(ed->title);
+        printf(",\"safety\":");
+        json_print_string(ed->safety);
+        printf(",\"line\":%u,\"col\":%u,\"end_line\":%u,\"end_col\":%u,\"replacement\":",
+               ed->line, ed->col, ed->end_line, ed->end_col);
+        json_print_string(ed->replacement);
+        putchar('}');
+    }
+    putchar(']');
+}
+
 void diag_print_items(const DiagList *dl) {
     assert(dl != NULL);
     for (uint32_t index = 0; index < dl->count; index++) {
         const Diag *entry = &dl->items[index];
+        uint32_t el = entry->end_line > 0u ? entry->end_line : entry->line;
+        uint32_t ec = entry->end_col > 0u ? entry->end_col : entry->col;
         if (index > 0) {
             putchar(',');
         }
         printf("{\"code\":");
         json_print_string(entry->code);
-        printf(",\"line\":%u,\"col\":%u,\"message\":", entry->line, entry->col);
+        printf(",\"line\":%u,\"col\":%u,\"end_line\":%u,\"end_col\":%u,\"message\":",
+               entry->line, entry->col, el, ec);
         json_print_string(entry->message);
         printf(",\"fix_hint\":");
         json_print_string(entry->fix_hint);
         if (entry->proof != NULL) {
             diag_print_proof_json(entry->proof);
+        }
+        if (entry->edit_count > 0u && entry->edits != NULL) {
+            diag_print_edits_json(entry);
         }
         putchar('}');
     }

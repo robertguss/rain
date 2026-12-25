@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define RAIN_PARSE_ERR_MAX 16u
+
 typedef struct {
     RainArena *arena;
     const Token *tokens;
@@ -12,6 +14,8 @@ typedef struct {
     uint32_t depth;
     bool failed;
     bool is_iface;
+    bool had_error;
+    uint32_t err_count;
 } Parser;
 
 static Token peek(const Parser *p, uint32_t offset) {
@@ -41,16 +45,35 @@ static bool match_tok(Parser *p, TokKind kind) {
     return false;
 }
 
+static void tok_display(Token tok, char out[48]) {
+    if (tok.kind == TK_EOF) {
+        strcpy(out, "end of file");
+        return;
+    }
+    uint32_t n = tok.length < 32u ? tok.length : 32u;
+    size_t pos = 0u;
+    out[pos++] = '\'';
+    for (uint32_t i = 0u; i < n && pos < 44u; i++) {
+        unsigned char c = (unsigned char)tok.start[i];
+        out[pos++] = (c >= 0x20u && c < 0x7fu) ? (char)c : '?';
+    }
+    out[pos++] = '\'';
+    out[pos] = '\0';
+}
+
 static Token expect_tok(Parser *p, TokKind kind, const char *what) {
     assert(p != NULL);
     assert(what != NULL);
     Token tok = peek(p, 0u);
     if (tok.kind != kind) {
         if (!p->failed) {
-            char msg[160];
-            snprintf(msg, sizeof(msg), "expected %s", what);
-            diag_add(p->dl, "R002", tok.line, tok.col, msg,
-                     "check syntax against docs/REFERENCE.md");
+            char found[48];
+            char msg[180];
+            tok_display(tok, found);
+            snprintf(msg, sizeof(msg), "expected %s, found %s", what, found);
+            uint32_t ec = tok.col + (tok.length > 0u ? tok.length : 1u);
+            diag_add_span(p->dl, "R002", tok.line, tok.col, tok.line, ec, msg,
+                          "check syntax against docs/AGENT_SPEC.md or docs/REFERENCE.md");
             p->failed = true;
         }
         return tok;
@@ -327,17 +350,22 @@ static CallArg *parse_call_args(Parser *p, uint32_t *out_count) {
             }
             CallArg arg;
             memset(&arg, 0, sizeof(arg));
-            arg.line = peek(p, 0u).line;
+            Token atok = peek(p, 0u);
+            arg.line = atok.line;
+            arg.col = atok.col;
             arg.mode = MODE_TAKE;
             if (match_tok(p, TK_READ)) {
                 arg.mode = MODE_READ;
                 arg.has_explicit_mode = true;
+                arg.mode_len = atok.length;
             } else if (match_tok(p, TK_INOUT)) {
                 arg.mode = MODE_INOUT;
                 arg.has_explicit_mode = true;
+                arg.mode_len = atok.length;
             } else if (match_tok(p, TK_TAKE)) {
                 arg.mode = MODE_TAKE;
                 arg.has_explicit_mode = true;
+                arg.mode_len = atok.length;
             }
             Expr *ct = arg.has_explicit_mode ? NULL : try_parse_compound_type_arg(p);
             arg.expr = ct != NULL ? ct : parse_expr(p, true);
@@ -1444,8 +1472,14 @@ static Stmt *parse_let_or_var_stmt(Parser *p, Stmt *st, Token tok) {
     }
     if (peek(p, 0u).kind == TK_UNDERSCORE) {
         Token ut = advance_tok(p);
-        diag_add(p->dl, "R002", ut.line, ut.col, "unexpected '_' after 'let'/'var'",
-                 "to discard a value, write '_ = expr' instead of 'let _ = expr'");
+        uint32_t ec = ut.col + (ut.length > 0u ? ut.length : 1u);
+        diag_add_span(p->dl, "R002", tok.line, tok.col, ut.line, ec,
+                      "unexpected '_' after 'let'/'var'",
+                      "to discard a value, write '_ = expr' instead of 'let _ = expr'");
+        if (tok.kind == TK_LET && peek(p, 0u).kind == TK_EQ) {
+            diag_attach_edit(p->dl, "Replace 'let _ = ' with '_ = '",
+                             tok.line, tok.col, ut.line, ec, "_");
+        }
         p->failed = true;
         return st;
     }
@@ -1606,7 +1640,11 @@ static Stmt *parse_stmt(Parser *p) {
         st->kind = ST_HANDLE;
         copy_ident(st->u.handle_st.effect, expect_tok(p, TK_UPPER, "effect name"));
         (void)expect_tok(p, TK_WITH, "'with'");
-        copy_ident(st->u.handle_st.handler, expect_tok(p, TK_UPPER, "handler name"));
+        Token htok = expect_tok(p, TK_UPPER, "handler name");
+        copy_ident(st->u.handle_st.handler, htok);
+        st->u.handle_st.handler_line = htok.line;
+        st->u.handle_st.handler_col = htok.col;
+        st->u.handle_st.handler_len = htok.length;
         st->u.handle_st.body = parse_block(p, &st->u.handle_st.body_count);
         return st;
     }
@@ -2213,13 +2251,53 @@ static void parse_one_decl(Parser *p, Program *prog) {
     }
 }
 
+static bool is_decl_starter(TokKind k) {
+    return k == TK_PUB || k == TK_EXPORT || k == TK_EXTERN || k == TK_FN ||
+           k == TK_STRUCT || k == TK_ENUM || k == TK_CONST || k == TK_TRAIT ||
+           k == TK_IMPL || k == TK_TEST || k == TK_DERIVE || k == TK_VALUE ||
+           k == TK_LINEAR || k == TK_ARENA;
+}
+
+static void recover_to_next_decl(Parser *p) {
+    uint32_t bdepth = 0u;
+    bool moved = false;
+    while (peek(p, 0u).kind != TK_EOF) {
+        TokKind k = peek(p, 0u).kind;
+        if (moved && bdepth == 0u && is_decl_starter(k)) {
+            return;
+        }
+        if (k == TK_LBRACE) {
+            bdepth += 1u;
+        } else if (k == TK_RBRACE && bdepth > 0u) {
+            bdepth -= 1u;
+        }
+        (void)advance_tok(p);
+        moved = true;
+    }
+}
+
 static void parse_decls(Parser *p, Program *prog) {
-    while (peek(p, 0u).kind != TK_EOF && !p->failed) {
+    while (peek(p, 0u).kind != TK_EOF) {
+        if (p->failed) {
+            if (p->is_iface || p->err_count >= RAIN_PARSE_ERR_MAX) {
+                break;
+            }
+            p->had_error = true;
+            p->err_count += 1u;
+            p->failed = false;
+            recover_to_next_decl(p);
+            if (peek(p, 0u).kind == TK_EOF) {
+                break;
+            }
+        }
         parse_one_decl(p, prog);
+    }
+    if (p->failed) {
+        p->had_error = true;
     }
     uint32_t total = prog->struct_count + prog->enum_count + prog->const_count +
                      prog->trait_count + prog->impl_count + prog->fn_count + prog->test_count;
-    if (total == 0u && !p->failed) {
+    if (total == 0u && !p->failed && !p->had_error) {
         Token et = peek(p, 0u);
         diag_add(p->dl, "R002", et.line, et.col,
                  "module must contain at least one declaration",
@@ -2234,7 +2312,7 @@ static Program *parse_tokens_impl(RainArena *arena, const Token *tokens, uint32_
     assert(tokens != NULL);
     assert(token_count >= 1u);
     assert(dl != NULL);
-    Parser p = {arena, tokens, token_count, 0u, dl, 0u, false, is_iface};
+    Parser p = {arena, tokens, token_count, 0u, dl, 0u, false, is_iface, false, 0u};
     Program *prog = (Program *)arena_alloc(arena, sizeof(Program));
     if (match_tok(&p, TK_MODULE)) {
         copy_ident(prog->module_name, expect_tok(&p, TK_UPPER, "module name"));
