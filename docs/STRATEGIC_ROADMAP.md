@@ -168,7 +168,7 @@ What remains after completing all core language/compiler/runtime/stdlib phases (
 
 Once Phases 1–3 are complete, higher-level frameworks live cleanly as external Rain packages (`rain.toml` + `rain.lock`) with zero compiler specialization:
 
-1. **Web Framework Kit (`rain-web`):** Typed router, middleware, cookies/sessions, HTML templating, WebSockets, TLS 1.3 (`rain-crypto`), and SQLite/Postgres pools over Rain's uncolored `Evented` fibers—with end-to-end `rain sim` VOPR fault simulation of entire HTTP services.
+1. **Web Framework Kit (`rain-web` `v0.1.0` — Shipped, [`github.com/robertguss/rain-web`](https://github.com/robertguss/rain-web)):** Laravel-idiomatic, compile-time `R501` capability-confined full-stack web framework built over `std.Http`, `rain-sqlite`, and `rain-crypto` (`Evented` fibers, segment-trie + O(1) static router, CORS/CSRF `419`/security-header middleware, BearSSL AES-256-GCM cookie sessions, 14-rule `422` validation, Inertia v3, SQLite WAL fluent `QueryBuilder` + migrations + linear FIFO `WriteGuard` over `Cown(WriteTicket)`, bundled `.agents/skills/`, 6-gate verification including `100/100`-seed VOPR OOM/clock soak, and reproducible 3-way benchmarks vs. Laravel Go `0.5.0` and Laravel Rust `0.5.0`; future iterations can expand into HTML templating, WebSockets, TLS 1.3 via `rain-crypto` `subdir="tls"`, and Postgres pools).
 2. **Graphics, Audio & Native Media Kits:** Thin audited `rain.ffi.json` packages wrapping `sokol`, `SDL3`, `WebGPU`, or macOS `Metal`/`CoreAudio`, unlocked directly by Phase 1B (`[T; N]` + `f32`/`u32`) and Phase 2A (`extern struct`, `-framework`, callbacks).
 
 ---
@@ -186,7 +186,7 @@ Work strictly one sub-phase at a time, starting each with `/plan`:
 7. **Phase 3B (Complete):** Zero-sysroot `wasm32-wasip1` & 0-import `wasm32-unknown-unknown` WebAssembly targets over `librain_rt_core` (`tests/pr30_phase3b_wasm_wasi.py`).
 8. **Phase 2D (Complete):** Standalone SHA-256-pinned ecosystem packages (`rain-sqlite` `v0.1.0`, `rain-crypto` `v0.1.0`, `rain-csv` `v0.1.0`, and `rain-zip` `v0.1.0`) shipped as external repositories consumed via `rain.toml` + `rain.lock`.
 9. **Performance & DX Sprint (`0.14.0-dev`, Complete):** Single-cown `when` fast path + waiter-guard notifications + opt-in `--cpu <generic|native|v3>` (`tests/pr31_phase_a_cown_cpu.py`), zero-DOM streaming `derive(Json)` (`runtime/rain_rt_json.c`) + `Json.to_json_buf` (`tests/pr32_phase_b_streaming_json.py`), keyed 8-way SWAR SwissTable `Map`/`Set` with dense entries & zero-rehash `RainSwissMeta` (`tests/pr33_phase_c_swisstable.py`), fail-closed C17 `rain-fast` CLI launcher (`tools/rain_fast.c`, `tests/pr34_phase_d_fast_cli.py`), and zero-cost-in-release `alloc_count()` builtin (`tests/pr35_phase_e_alloc_count.py`).
-10. **Start here -> Phase 4 (`rain-web` & domain ecosystems built *in* Rain)** driven by real applications.
+10. **Phase 4 (In Progress — `rain-web` `v0.1.0` shipped):** External domain ecosystems built *in* Rain (`rain-web` `v0.1.0` live at `github.com/robertguss/rain-web`; next: graphics/audio/native media kits and deeper `rain-web` extensions driven by real applications).
 
 ---
 
