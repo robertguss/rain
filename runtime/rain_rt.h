@@ -173,18 +173,45 @@ RainRes_Int_Int rain_signal_wait(int64_t ms);
 #define g_rain_mock_clock_ms (*rain_current_mock_clock())
 
 #include <stdatomic.h>
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
 
 #if !RAIN_IS_FREESTANDING && !defined(RAIN_WASM_RT)
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdio.h>
 #define RAIN_TLS _Thread_local
-typedef pthread_mutex_t Rain_CownMutex;
 typedef jmp_buf Rain_JmpBuf;
 #define RAIN_ISO_SETJMP(jb) setjmp(jb)
+#if !defined(RAIN_SIM_MODE) && !defined(__SANITIZE_THREAD__) && !__has_feature(thread_sanitizer)
+#if defined(__linux__)
+#define RAIN_COWN_USE_FUTEX 1
+typedef _Atomic uint32_t Rain_CownMutex;
+void rain_cown_wake_one(_Atomic uint32_t *m);
+static inline void rain_cown_hdr_init(Rain_CownMutex *m) { atomic_init(m, 0u); }
+static inline void rain_cown_hdr_destroy(Rain_CownMutex *m) { (void)m; }
+static inline void rain_cown_unlock_one(Rain_CownMutex *m) {
+    uint32_t prev = atomic_fetch_sub_explicit(m, 1u, memory_order_release);
+    if (__builtin_expect(prev >= 4u && (prev & 2u) == 0u, 0)) {
+        rain_cown_wake_one(m);
+    }
+}
+#elif defined(__APPLE__)
+#include <os/lock.h>
+#define RAIN_COWN_USE_UNFAIR 1
+typedef os_unfair_lock Rain_CownMutex;
+static inline void rain_cown_hdr_init(Rain_CownMutex *m) { *m = OS_UNFAIR_LOCK_INIT; }
+static inline void rain_cown_hdr_destroy(Rain_CownMutex *m) { (void)m; }
+static inline void rain_cown_unlock_one(Rain_CownMutex *m) { os_unfair_lock_unlock(m); }
+#endif
+#endif
+#if !defined(RAIN_COWN_USE_FUTEX) && !defined(RAIN_COWN_USE_UNFAIR)
+typedef pthread_mutex_t Rain_CownMutex;
 static inline void rain_cown_hdr_init(Rain_CownMutex *m) { (void)pthread_mutex_init(m, NULL); }
 static inline void rain_cown_hdr_destroy(Rain_CownMutex *m) { (void)pthread_mutex_destroy(m); }
 static inline void rain_cown_unlock_one(Rain_CownMutex *m) { (void)pthread_mutex_unlock(m); }
+#endif
 #else
 #define RAIN_TLS
 typedef uint32_t Rain_CownMutex;
@@ -321,18 +348,38 @@ void rain_cown_broadcast_if_waiters(void);
 void rain_cown_wait_versions(Rain_CownHeader **ptrs, const uint64_t *snaps, uint32_t count);
 #if !defined(RAIN_SIM_MODE) && !defined(RAIN_WASM_RT) && !RAIN_IS_FREESTANDING
 static inline void rain_cown_acquire_one(Rain_CownHeader *h) {
+#if defined(RAIN_COWN_USE_FUTEX)
+    if (__builtin_expect(
+            (atomic_fetch_or_explicit(&h->mu, 1u, memory_order_acquire) & 1u) != 0u, 0)) {
+        rain_cown_lock_one(h);
+    }
+#elif defined(RAIN_COWN_USE_UNFAIR)
+    os_unfair_lock_lock(&h->mu);
+#else
     if (__builtin_expect(pthread_mutex_trylock(&h->mu) != 0, 0)) {
         rain_cown_lock_one(h);
     }
+#endif
 }
 static inline void rain_cown_unlock_one_hdr(Rain_CownHeader *h) {
-    (void)pthread_mutex_unlock(&h->mu);
+    rain_cown_unlock_one(&h->mu);
 }
 static inline void rain_cown_release_one(Rain_CownHeader *h, bool is_mut) {
     if (is_mut) {
-        atomic_fetch_add_explicit(&h->version, 1ull, memory_order_seq_cst);
+        uint64_t v = atomic_load_explicit(&h->version, memory_order_relaxed);
+        atomic_store_explicit(&h->version, v + 1ull, memory_order_release);
     }
-    (void)pthread_mutex_unlock(&h->mu);
+#if defined(RAIN_COWN_USE_FUTEX)
+    uint32_t prev = atomic_fetch_sub_explicit(
+        &h->mu, 1u, is_mut ? memory_order_seq_cst : memory_order_release);
+    if (__builtin_expect(prev >= 4u && (prev & 2u) == 0u, 0)) rain_cown_wake_one(&h->mu);
+#if !defined(__x86_64__) && !defined(__i386__)
+    if (is_mut) atomic_thread_fence(memory_order_seq_cst);
+#endif
+#else
+    rain_cown_unlock_one(&h->mu);
+    if (is_mut) atomic_thread_fence(memory_order_seq_cst);
+#endif
     if (is_mut && __builtin_expect(
             atomic_load_explicit(&g_rain_cown_waiters_total, memory_order_seq_cst) > 0u, 0)) {
         rain_cown_broadcast_if_waiters();
