@@ -1,4 +1,5 @@
 import argparse
+import ast
 import html
 import json
 import pathlib
@@ -21,18 +22,54 @@ REPO_ROOT = SCRIPT_DIR.parent
 GH_MAIN = "https://github.com/robertguss/rain/blob/main/"
 
 
+def count_tamper_checks() -> int:
+    tree = ast.parse((REPO_ROOT / "formal" / "kernel_check.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "run_tamper_tests":
+            base_cases = 0
+            mut_count = 0
+            for stmt in node.body:
+                targets: List[ast.expr] = []
+                val: ast.expr | None = None
+                if isinstance(stmt, ast.Assign):
+                    targets = list(stmt.targets)
+                    val = stmt.value
+                elif isinstance(stmt, ast.AnnAssign):
+                    targets = [stmt.target]
+                    val = stmt.value
+                if not isinstance(val, ast.List):
+                    continue
+                for tgt in targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "cases":
+                        base_cases = len(val.elts)
+                    elif isinstance(tgt, ast.Name) and tgt.id == "mutations":
+                        mut_count = len(val.elts)
+            return base_cases + mut_count
+    return 0
+
+
+def read_rain_version() -> str:
+    txt = (REPO_ROOT / "tools" / "rain.py").read_text(encoding="utf-8")
+    m = re.search(r'^RAIN_VERSION\s*=\s*"([^"]+)"', txt, re.MULTILINE)
+    return m.group(1) if m else "0.14.0-dev"
+
+
 def collect_metrics() -> Dict[str, str]:
     src_files = sorted((REPO_ROOT / "src").glob("*.[ch]"))
     src_loc = sum(len(p.read_text().splitlines()) for p in src_files)
     base = json.loads((REPO_ROOT / "formal" / "baseline.json").read_text())
     std_files = sorted((REPO_ROOT / "std").glob("*.rain"))
+    std_names = [extract_rain_exports(p)[0] for p in std_files]
     wk_files = sorted((REPO_ROOT / "examples" / "workloads").glob("*.rain"))
     return {
+        "version": read_rain_version(),
         "src_loc": f"{src_loc / 1000:.1f}K",
         "src_files": str(len(src_files)),
         "theorems": str(len(base["theorems"])),
         "definitions": str(len(base["definitions"])),
+        "tamper_checks": str(count_tamper_checks()),
         "std_count": str(len(std_files)),
+        "std_names": ", ".join(std_names),
         "workload_count": str(len(wk_files)),
     }
 
@@ -45,6 +82,7 @@ def load_slice(rel_path: str, start_line: int, end_line: int) -> str:
 def build_route_map() -> Dict[str, str]:
     return {
         "README.md": "docs/readme.html",
+        "docs/AGENT_SPEC.md": "docs/agent_spec.html",
         "docs/QUICKSTART.md": "docs/quickstart.html",
         "docs/THREAT_MODEL.md": "docs/threat_model.html",
         "docs/BENCHMARKS.md": "docs/benchmarks.html",
@@ -106,6 +144,7 @@ def build_sidebar_groups() -> List[Tuple[str, List[Tuple[str, str]]]]:
             "Living docs",
             [
                 ("Overview & CLI", "docs/readme.html"),
+                ("Agent Spec (<4k tok)", "docs/agent_spec.html"),
                 ("Quickstart & Limits", "docs/quickstart.html"),
                 ("Threat Model", "docs/threat_model.html"),
                 ("Benchmarks", "docs/benchmarks.html"),
@@ -413,11 +452,20 @@ def generate_site(out_dir: pathlib.Path) -> None:
             out_rel,
             prev_next=(prv, nxt),
         )
+        active_nav = (
+            "agent_spec"
+            if out_rel == "docs/agent_spec.html"
+            else "benchmarks"
+            if out_rel == "docs/benchmarks.html"
+            else "roadmap"
+            if out_rel in ("docs/strategic_roadmap.html", "docs/roadmap.html")
+            else "reference"
+        )
         full = render_shell(
             f"{page_title} · Rain",
             f"Rain documentation rendered directly from {src_rel}.",
             rel_root,
-            "reference",
+            active_nav,
             doc_html,
             "Rain Documentation · Generated from main",
         )

@@ -1,6 +1,6 @@
-# Rain Quickstart & Known Limits (`0.13.0`)
+# Rain Quickstart & Known Limits (`0.14.0-dev`)
 
-Get from zero to a statically checked native binary with mechanized core models, deterministic fault simulation, and audited C-ABI FFI in ~15 minutes. See [`docs/THREAT_MODEL.md`](THREAT_MODEL.md) for the exact verification boundary and run `rain audit --json` to inspect any binary's trust surface.
+Get from zero to a statically checked native binary with mechanized core models, deterministic fault simulation, and audited C-ABI FFI in ~15 minutes. For AI coding agents, start with the `< 4k`-token CI-compiled [`docs/AGENT_SPEC.md`](AGENT_SPEC.md); see [`docs/THREAT_MODEL.md`](THREAT_MODEL.md) for the exact verification boundary and run `rain audit --json` to inspect any binary's trust surface.
 
 ---
 
@@ -186,14 +186,14 @@ version = "0.1.0"
 src_dir = "src"
 
 [dependencies]
-sqlite_kit = { path = "../sqlite_kit" }
+rain_sqlite = { path = "../rain-sqlite" }
 ```
 
 Lock build inputs (`.rain`, `rain.toml`, `rain.lock`, `rain.ffi.json`, `.c`, `.m`, `.h`, `.a`, and pinned FFI files — ignoring `README.md` and `.DS_Store`):
 
 ```bash
 rain lock
-rain doc sqlite_kit.Sqlite
+rain doc --symbol open rain_sqlite.Sqlite --json
 ```
 
 ### Audited C-ABI FFI (`with Ffi` + `rain.ffi.json`)
@@ -241,22 +241,23 @@ rain test --target wasm32-wasip1 std/json.rain
 
 ## 6. Editor Support & Agent Tooling
 
-- **LSP & Editor configs:** Point your editor's Rain client at `rain lsp` (hover, go-to-definition, references, diagnostics, quick-fix code actions including `R106` `match read`, completions, formatting). Copy-pasteable Neovim (`vim.lsp.config`), Helix, Zed, and VS Code setups live in [`editors/vscode/README.md`](../editors/vscode/README.md).
+- **Low-token agent spec:** Read [`docs/AGENT_SPEC.md`](AGENT_SPEC.md) (`< 4k` tokens, CI-compiled from compiler and `std/*.rain` sources), then query exact signatures with `rain doc --symbol NAME std.Mod --json` or `rain inspect --symbol NAME FILE`, and run zero-disk speculative checks via `rain check --stdin --virtual-path FILE --json`.
+- **LSP & Editor configs:** Point your editor's Rain client at `rain lsp` (hover, go-to-definition, references, diagnostics, behavior-preserving quick-fix code actions powered by `rainc --json` `suggested_edits`, completions, formatting). Copy-pasteable Neovim (`vim.lsp.config`), Helix, Zed, and VS Code setups live in [`editors/vscode/README.md`](../editors/vscode/README.md).
 - **VS Code syntax highlighting:** Install or copy [`editors/vscode/`](../editors/vscode/) into `~/.vscode/extensions/rain-lang`.
-- **Canonical formatting:** `rain format --write` (and `rain format --check --forbid-comments` in CI).
-- **Semantic & capability diff:** `rain diff OLD.rain NEW.rain` highlights exported signature changes and live OS capability handler escalations.
-- **MCP server:** `rain mcp` exposes `rain_check`, `rain_inspect`, `rain_test`, `rain_sim`, and `rain_diff` over stdio JSON-RPC.
+- **Canonical formatting:** `rain format --write` (and `rain format --check --forbid-comments --json` in CI).
+- **Semantic & capability diff:** `rain diff OLD.rain NEW.rain --json` highlights exported signature changes and live OS capability handler escalations.
+- **MCP server:** `rain mcp` exposes 8 read-only/formatting tools (`rain_check`, `rain_doc`, `rain_inspect`, `rain_test`, `rain_sim`, `rain_diff`, `rain_format`, `rain_audit`) over stdio JSON-RPC with `RAIN_MCP_TIMEOUT` enforcement.
 
 ---
 
 ## 7. Known Limits
 
-Rain `0.13.0` is an **experimental pre-1.0 release** (unbounded `0.<minor>.<patch>` SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Be aware of these current boundaries before adopting it:
+Rain `0.14.0-dev` is an **experimental pre-1.0 release** (unbounded `0.<minor>.<patch>` SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). Be aware of these current boundaries before adopting it:
 
 1. **Syntax and `std/` APIs are not frozen.** Breaking improvements may land between `0.x` releases until an explicit human `1.0.0` decision.
-2. **Platforms:** Native builds support **macOS (Apple Silicon & Intel) and Linux** (Windows is not supported). Cross-compilation supports **`wasm32-wasip1`** (WASI Preview 1 `Stdio`/`Clock`/`Entropy`/`Env` + single-threaded cooperative `scope`/`spawn`; live POSIX sockets/files/processes return `err(9)` and runtime traps terminate the Wasm instance after LIFO cleanups) and **`wasm32-unknown-unknown`** (`--lib` zero-import `export fn` modules).
+2. **Platforms:** Native builds support **macOS (Apple Silicon & Intel) and Linux** (Windows is not supported). Cross-compilation supports **`wasm32-wasip1`** (WASI Preview 1 `Stdio`/`Clock`/`Entropy`/`Env` + single-threaded cooperative `scope`/`spawn`; `isolate` (`R502`) and blocking `when { retry }` (`R607`) are rejected at compile time on `wasm32-*`, live POSIX sockets/files/processes return `err(9)`, and runtime traps terminate the Wasm instance after LIFO cleanups) and **`wasm32-unknown-unknown`** (`--lib` zero-import `export fn` modules).
 3. **Reserved keywords:** `handle` and `close` are globally reserved keywords (`handle Net with ...`, `with ... close ...`), so identifiers like `fn close(...)` or field `handle` must use names such as `close_db` or `hid`.
 4. **No escaping heap closures, proc macros, or `build.rs`.** Non-capturing `fn(...)` and `extern "C" fn(...)` pointers are `Free` storable values, while capturing closures (`|x| => expr` and `|x| { ... }`) are stack/scope-bound and cannot be returned or stored in structs/containers (`R105`).
 5. **Linear container elements:** Move-only `Owned` types (`Bytes`, `List(T)`, `Map(K, V)`, `Set(K)`, `ByteBuf`, and structs/enums owning them) nest and auto-drop cleanly inside `List(T)` / `Map(K, V)` / `Arena(T)` / `Pool(T)`, while `Linear` handles (`Arena`, `FrozenArena`, `Pool`, `File`, `Dir`, `TcpStream`, custom `linear struct`s) remain explicitly scoped via `with ... close` / `defer` / `errdefer` rather than stored inside dynamic containers (`R303`).
-6. **Networking & TLS:** `std.Http` implements HTTP/1.1 (including concurrent `Evented` fiber `serve_concurrent`, keep-alive pipelining, Slowloris/idle deadlines, custom headers, and linear `HttpConn` bounded streaming request/chunked response bodies; no HTTP/2 or QUIC). TLS 1.3 currently ships as an audited OpenSSL 3 FFI kit under [`examples/tls_kit/`](../examples/tls_kit/); `rain sim` runs TLS workloads over a deterministic plaintext transport while native runs exercise real OpenSSL 3 TLS 1.3.
-7. **Formal verification trust boundary:** Rain's `38` Lean 4 theorems, `2` TLA+ TLC models, and multi-module `--emit-certs` Wuffs/LUF proofs verify abstract models and per-site arithmetic/bounds deductions; the zero-dependency C17 compiler (`src/`) and runtime (`runtime/`) remain in the trusted computing base (verified under ASan, UBSan, TSan, and mutation-tested VOPR).
+6. **Networking & TLS:** `std.Http` implements HTTP/1.1 (including concurrent `Evented` fiber `serve_concurrent`, keep-alive pipelining, Slowloris/idle deadlines, custom headers, and linear `HttpConn` bounded streaming request/chunked response bodies; no HTTP/2 or QUIC). TLS 1.3 ships as the standalone SHA-256-pinned [`rain-crypto`](https://github.com/robertguss/rain-crypto) package (`subdir = "tls"`, alongside the in-repo OpenSSL 3 FFI reference under [`examples/tls_kit/`](../examples/tls_kit/)); `rain sim` runs TLS workloads over a deterministic plaintext transport while native runs exercise real TLS 1.3.
+7. **Formal verification trust boundary:** Rain's `44` locked Lean 4 theorems (`207` locked defs, `20` tamper checks), `2` TLA+ TLC models, and multi-module `--emit-certs` Wuffs/LUF proofs (`5/5` provenance tamper checks) verify abstract models and per-site arithmetic/bounds deductions; the zero-dependency C17 compiler (`src/`) and runtime (`runtime/`) remain in the trusted computing base (verified under ASan, UBSan, TSan, differential fuzzing, and mutation-tested VOPR).

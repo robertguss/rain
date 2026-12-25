@@ -251,6 +251,7 @@ def main() -> int:
             "    let y: Float64 = Float64(b)\n"
             "    let xs = list_new(Int, 4)\n"
             "    _ = cast_checked(Int, x)\n"
+            "    _ = add_checked(Int(a), 1)\n"
             "    _ = xs\n"
             "    return y\n"
             "}\n",

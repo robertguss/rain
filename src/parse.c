@@ -300,8 +300,22 @@ static bool is_compound_type_ref(const TypeRef *tr, uint32_t depth) {
     return tr->arg0 != NULL && tr->name[0] >= 'A' && tr->name[0] <= 'Z';
 }
 
+static bool is_upper_scalar_cast(Token tok, const char **out_lower) {
+    if (tok.length == 3u && memcmp(tok.start, "Int", 3u) == 0) {
+        *out_lower = "i64";
+        return true;
+    }
+    if (tok.length == 7u && memcmp(tok.start, "Float64", 7u) == 0) {
+        *out_lower = "f64";
+        return true;
+    }
+    return false;
+}
+
 static Expr *try_parse_compound_type_arg(Parser *p) {
-    bool maybe_upper = (peek(p, 0u).kind == TK_UPPER && peek(p, 1u).kind == TK_LPAREN);
+    const char *cast_lower = NULL;
+    bool maybe_upper = (peek(p, 0u).kind == TK_UPPER && peek(p, 1u).kind == TK_LPAREN &&
+                        !is_upper_scalar_cast(peek(p, 0u), &cast_lower));
     bool maybe_arr = (peek(p, 0u).kind == TK_LBRACKET);
     bool maybe_fn = (peek(p, 0u).kind == TK_FN || peek(p, 0u).kind == TK_EXTERN);
     if (!maybe_upper && !maybe_arr && !maybe_fn) {
@@ -463,18 +477,6 @@ static Expr *parse_enum_lit_tail(Parser *p, Token etok, TypeRef *targs[RAIN_TYPE
         (void)expect_tok(p, TK_RPAREN, "')'");
     }
     return expr;
-}
-
-static bool is_upper_scalar_cast(Token tok, const char **out_lower) {
-    if (tok.length == 3u && memcmp(tok.start, "Int", 3u) == 0) {
-        *out_lower = "i64";
-        return true;
-    }
-    if (tok.length == 7u && memcmp(tok.start, "Float64", 7u) == 0) {
-        *out_lower = "f64";
-        return true;
-    }
-    return false;
 }
 
 static Expr *parse_upper_primary(Parser *p, Token tok, bool allow_slit) {
@@ -2283,9 +2285,9 @@ static bool is_decl_starter(TokKind k) {
            k == TK_LINEAR || k == TK_ARENA;
 }
 
-static void recover_to_next_decl(Parser *p) {
+static void recover_to_next_decl(Parser *p, bool already_moved) {
     uint32_t bdepth = 0u;
-    bool moved = false;
+    bool moved = already_moved;
     while (peek(p, 0u).kind != TK_EOF) {
         TokKind k = peek(p, 0u).kind;
         if (moved && bdepth == 0u && is_decl_starter(k)) {
@@ -2303,22 +2305,17 @@ static void recover_to_next_decl(Parser *p) {
 
 static void parse_decls(Parser *p, Program *prog) {
     while (peek(p, 0u).kind != TK_EOF) {
+        uint32_t start_pos = p->pos;
+        parse_one_decl(p, prog);
         if (p->failed) {
+            p->had_error = true;
             if (p->is_iface || p->err_count >= RAIN_PARSE_ERR_MAX) {
                 break;
             }
-            p->had_error = true;
             p->err_count += 1u;
             p->failed = false;
-            recover_to_next_decl(p);
-            if (peek(p, 0u).kind == TK_EOF) {
-                break;
-            }
+            recover_to_next_decl(p, p->pos > start_pos);
         }
-        parse_one_decl(p, prog);
-    }
-    if (p->failed) {
-        p->had_error = true;
     }
     uint32_t total = prog->struct_count + prog->enum_count + prog->const_count +
                      prog->trait_count + prog->impl_count + prog->fn_count + prog->test_count;

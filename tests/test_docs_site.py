@@ -27,6 +27,7 @@ def main() -> int:
             "stdlib.html",
             "workloads.html",
             "docs/reference.html",
+            "docs/agent_spec.html",
             "docs/charter.html",
             "docs/strategic_roadmap.html",
             "docs/roadmap.html",
@@ -60,6 +61,16 @@ def main() -> int:
         locks = json.loads((REPO_ROOT / "formal/baseline.json").read_text())
         assert f"{len(locks['theorems'])} locked Lean theorems" in home_html
         assert f"{len(locks['definitions'])} locked defs" in home_html
+        assert "20 tamper checks" in home_html
+        assert "docs/strategic_roadmap.html" in home_html
+        assert "docs/agent_spec.html" in home_html
+        as_res = subprocess.run(
+            [sys.executable, "-B", str(REPO_ROOT / "tools" / "build_agent_spec.py"), "--check"],
+            cwd=REPO_ROOT,
+            text=True,
+            capture_output=True,
+        )
+        assert as_res.returncode == 0, f"agent_spec check failed:\n{as_res.stdout}\n{as_res.stderr}"
 
         bad_cmd = [sys.executable, "-B", str(REPO_ROOT / "site" / "build.py"),
                    "--out", str(REPO_ROOT / "bad_out")]

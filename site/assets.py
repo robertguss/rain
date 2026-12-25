@@ -1315,9 +1315,10 @@ def render_shell(
 ) -> str:
     nav_items = [
         ("reference", "Docs", f"{rel_root}docs/reference.html"),
+        ("agent_spec", "Agent Spec", f"{rel_root}docs/agent_spec.html"),
         ("stdlib", "Stdlib", f"{rel_root}stdlib.html"),
-        ("workloads", "Workloads", f"{rel_root}workloads.html"),
-        ("roadmap", "Roadmap", f"{rel_root}docs/roadmap.html"),
+        ("benchmarks", "Benchmarks", f"{rel_root}docs/benchmarks.html"),
+        ("roadmap", "Roadmap", f"{rel_root}docs/strategic_roadmap.html"),
     ]
     nav_html = []
     for key, label, href in nav_items:
@@ -1398,8 +1399,8 @@ def render_home_body(
         + "</div></section>"
         "<section>"
         "<h2>Engineered for real systems code and honest trust boundaries</h2>"
-        "<p>See the roadmap in <code>docs/ROADMAP.md</code> for completed remediation "
-        "phases (0–4) and the active pre-1.0 dogfooding &amp; adoption milestones.</p>"
+        "<p>See <code>docs/STRATEGIC_ROADMAP.md</code> for the active pre-1.0 roadmap "
+        "and <code>docs/AGENT_SPEC.md</code> for the low-token AI agent contract.</p>"
         '<div class="pillars-grid">'
         '<article class="pillar"><h3>Zero-dependency C17 compiler and runtime</h3>'
         "<p>Upfront bounded arena compilation via Python 3 + Clang driver into one global "
@@ -1410,15 +1411,17 @@ def render_home_body(
         "<p>Constructive Lean 4 abstract models locked by SHA-256 definition hashes and "
         "tamper self-tests, paired with TLC models of Cown locks and M:N fibers.</p>"
         f'<p class="pillar-metric">{metrics["theorems"]} locked Lean theorems · '
-        f'{metrics["definitions"]} locked defs · 18 tamper checks</p></article>'
+        f'{metrics["definitions"]} locked defs · '
+        f'{metrics["tamper_checks"]} tamper checks</p></article>'
         '<article class="pillar"><h3>Built-in deterministic simulation</h3>'
         "<p>Compile modules into a single-token cooperative scheduler with fault-injected "
         "TCP/UDP partitions, WAL crashes, OOM, and 1-minimal trace shrinking.</p>"
-        '<p class="pillar-metric">5 multi-feature workloads under rain sim</p></article>'
+        f'<p class="pillar-metric">{metrics["workload_count"]} systems workloads under '
+        "rain sim and sanitizers</p></article>"
         '<article class="pillar"><h3>Uncolored M:N fibers and zero-copy wire I/O</h3>'
         "<p>Structured fork-join scopes run on 256 KiB guard-paged epoll/kqueue fibers "
         "alongside Wuffs/LUF bounds-checked slices, compact wire structs, and audited FFI.</p>"
-        '<p class="pillar-metric">v0.13.0 pre-1.0 external alpha</p>'
+        f'<p class="pillar-metric">v{html.escape(metrics["version"])} pre-1.0 release</p>'
         "</article></div></section>"
         "<section>"
         "<h2>Documentation directory</h2>"
@@ -1426,27 +1429,41 @@ def render_home_body(
         "on <code>main</code> so the site stays synchronized with the codebase.</p>"
         '<div class="dir-grid">'
         '<div class="dir-col"><h3>Core living docs</h3><ul class="dir-list">'
+        '<li><a href="docs/agent_spec.html">Agent Spec (&lt;4k tokens)</a>'
+        '<span class="dir-desc">CI-compiled low-token authoring contract for AI agents</span>'
+        "</li>"
         '<li><a href="docs/quickstart.html">Quickstart and Known Limits</a>'
         '<span class="dir-desc">Install, 15-minute walkthrough, FFI, sim, and caveats</span>'
         "</li>"
         '<li><a href="docs/reference.html">Language Reference</a>'
         '<span class="dir-desc">Current syntax, ownership, effects, builtins, and stdlib</span>'
         "</li>"
+        '<li><a href="docs/threat_model.html">Threat Model and Trust Boundary</a>'
+        '<span class="dir-desc">TCB inventory, Lean/cert verification, and rain audit</span>'
+        "</li>"
+        '<li><a href="docs/benchmarks.html">7-Language Benchmarks</a>'
+        '<span class="dir-desc">Isolated VM comparisons vs C17, C++20, Rust, Zig, Go, Blood'
+        "</span></li>"
+        "</ul></div>"
+        '<div class="dir-col"><h3>Governance and roadmaps</h3><ul class="dir-list">'
         '<li><a href="docs/charter.html">Rain Charter</a>'
         '<span class="dir-desc">Architectural pillars, non-goals, and pre-1.0 SemVer</span></li>'
-        '<li><a href="docs/roadmap.html">Roadmap</a>'
-        '<span class="dir-desc">Locked remediation phases (Phase 0 through Phase 4)</span></li>'
+        '<li><a href="docs/strategic_roadmap.html">Strategic Roadmap</a>'
+        '<span class="dir-desc">Active 0.14+ phases, AX tooling, and ecosystem packages</span>'
+        "</li>"
+        '<li><a href="docs/roadmap.html">Remediation History</a>'
+        '<span class="dir-desc">Completed 0.9 through 0.12 remediation record</span></li>'
         '<li><a href="docs/style.html">Rain TigerStyle</a>'
         '<span class="dir-desc">70-line C caps, 100-col limit, arenas, and assertions</span></li>'
         "</ul></div>"
         '<div class="dir-col"><h3>Live code indexes</h3><ul class="dir-list">'
         f'<li><a href="stdlib.html">Standard Library ({metrics["std_count"]} modules)</a>'
-        '<span class="dir-desc">Pure-Rain HTTP, JSON, Crypto, Sort, Math, URL, Base64, Log</span>'
+        f'<span class="dir-desc">Pure-Rain {html.escape(metrics["std_names"])}</span>'
         "</li>"
         f'<li><a href="workloads.html">Capstone Workloads ({metrics["workload_count"]} apps)</a>'
         '<span class="dir-desc">Edge Proxy, HTTP Gateway, Telemetry Node, RESP DB, Raft-Lite'
         "</span></li>"
-        '<li><a href="docs/readme.html">Quickstart and CLI Guide</a>'
+        '<li><a href="docs/readme.html">Overview and CLI Guide</a>'
         '<span class="dir-desc">Local setup, CLI flags, verification commands, and status</span>'
         "</li>"
         "</ul></div></div></section></main>"
