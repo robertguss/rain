@@ -428,16 +428,19 @@ static void emit_jenc_body(FILE *o, const Program *prog, const TypeRef *ty,
     }
     const StructDef *sd = find_struct_def(prog, ty->name);
     if (sd != NULL) {
-        fputs("    if (!rain_buf_push_byte(out, 123).is_ok) {\n"
-              "        *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_Oom }; return false;\n"
-              "    }\n", o);
+        if (sd->field_count == 0u) {
+            fputs("    if (!rain_buf_append_raw(out, (const uint8_t *)\"{}\", 2u).is_ok) {\n"
+                  "        *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_Oom }; return false;\n"
+                  "    }\n    return true;\n}\n", o);
+            return;
+        }
         for (uint32_t f = 0u; f < sd->field_count; f++) {
             char fm[128], fn[96], hdr[128];
             c_mangle_name(sd->fields[f].type_ref, fm);
             c_safe_ident(sd->fields[f].name, fn);
-            (void)snprintf(hdr, sizeof(hdr), "%s\\\"%s\\\":", f > 0u ? "," : "",
+            (void)snprintf(hdr, sizeof(hdr), "%s\\\"%s\\\":", f > 0u ? "," : "{",
                            sd->fields[f].name);
-            uint32_t raw_len = (uint32_t)strlen(sd->fields[f].name) + (f > 0u ? 4u : 3u);
+            uint32_t raw_len = (uint32_t)strlen(sd->fields[f].name) + 4u;
             fprintf(o, "    if (!rain_buf_append_raw(out, (const uint8_t *)\"%s\", %uu).is_ok) {\n"
                        "        *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_Oom };\n"
                        "        return false;\n    }\n"
@@ -569,9 +572,8 @@ static void emit_jdec_array(FILE *o, const Program *prog, const TypeRef *ty) {
 }
 
 static void emit_jdec_list(FILE *o, const TypeRef *ty) {
-    char em[128], ect[128];
+    char em[128];
     c_mangle_name(ty->arg0, em);
-    c_type_name(ty->arg0, ect);
     fprintf(o, "    uint32_t je = 0u;\n"
                "    if (!rain_jcur_open(c, (uint8_t)'[', &je)) {\n"
                "        *eo = rain_je_from_u32(je); return false;\n    }\n"
@@ -582,15 +584,15 @@ static void emit_jdec_list(FILE *o, const TypeRef *ty) {
                "        if (st < 0) {\n"
                "            rain_drop_List_%s(&xs); *eo = rain_je_from_u32(je); return false;\n"
                "        }\n        if (st == 0) break;\n        first = false;\n"
-               "        %s el; rain_mem_set(&el, 0, sizeof(el));\n"
-               "        if (!rain_jdec_%s(c, &el, eo)) {\n"
-               "            rain_drop_List_%s(&xs); return false;\n        }\n"
-               "        if (!rain_list_push_%s(&xs, el).is_ok) {\n"
+               "        if (xs.len >= xs.cap && !rain_list_grow_%s(&xs)) {\n"
                "            rain_drop_List_%s(&xs);\n"
                "            *eo = (Rain_JsonError){ .tag = RainTagG_JsonError_Oom };\n"
-               "            return false;\n        }\n    }\n"
+               "            return false;\n        }\n"
+               "        if (!rain_jdec_%s(c, &xs.items[xs.len], eo)) {\n"
+               "            rain_drop_List_%s(&xs); return false;\n        }\n"
+               "        xs.len += 1u;\n    }\n"
                "    *out = xs; return true;\n",
-            em, em, ect, em, em, em, em);
+            em, em, em, em, em, em);
 }
 
 static bool emit_jdec_container(FILE *o, const Program *prog, const TypeRef *ty) {
@@ -749,6 +751,28 @@ static void emit_jdec_struct_fields(FILE *o, const StructDef *sd) {
             sd->field_count > 0u ? "else " : "");
 }
 
+static void emit_jdec_struct_fast(FILE *o, const StructDef *sd) {
+    if (sd->field_count == 0u || sd->field_count > 32u) { return; }
+    fputs("    do {\n", o);
+    for (uint32_t f = 0u; f < sd->field_count; f++) {
+        char fm[128], fn[96], lit[128];
+        c_mangle_name(sd->fields[f].type_ref, fm);
+        c_safe_ident(sd->fields[f].name, fn);
+        (void)snprintf(lit, sizeof(lit), "%s\\\"%s\\\":", f > 0u ? "," : "",
+                       sd->fields[f].name);
+        uint32_t ll = (uint32_t)strlen(sd->fields[f].name) + (f > 0u ? 4u : 3u);
+        fprintf(o, "        if (c->pos + %uu > c->len ||\n"
+                   "            rain_mem_cmp(c->p + c->pos, \"%s\", %uu) != 0) break;\n"
+                   "        c->pos += %uu;\n"
+                   "        if (!rain_jdec_%s(c, &out->%s, eo)) goto fail;\n"
+                   "        seen |= (1ull << %uu);%s\n",
+                ll, lit, ll, ll, fm, fn, f, f == 0u ? " first = false;" : "");
+    }
+    fputs("        if (c->pos < c->len && c->p[c->pos] == (uint8_t)'}') {\n"
+          "            c->pos += 1u; c->depth -= 1u; return true;\n        }\n"
+          "    } while (0);\n", o);
+}
+
 static void emit_jdec_struct(FILE *o, const Program *prog, const StructDef *sd) {
     bool use_mask = sd->field_count <= 64u;
     fputs("    uint32_t je = 0u;\n"
@@ -762,7 +786,9 @@ static void emit_jdec_struct(FILE *o, const Program *prog, const StructDef *sd) 
         fprintf(o, "    bool seen[%uu]; rain_mem_set(seen, 0, sizeof(seen));\n"
                    "    uint32_t seen_cnt = 0u;\n", sd->field_count);
     }
-    fputs("    bool first = true;\n    for (;;) {\n"
+    fputs("    bool first = true;\n", o);
+    emit_jdec_struct_fast(o, sd);
+    fputs("    for (;;) {\n"
           "        int32_t st = rain_jcur_next_elem(c, (uint8_t)'}', first, &je);\n"
           "        if (st < 0) { *eo = rain_je_from_u32(je); goto fail; }\n"
           "        if (st == 0) break;\n        first = false;\n"

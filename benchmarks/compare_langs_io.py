@@ -46,7 +46,7 @@ fn run_http(n: Int) -> Result(Int, Int) with Clock {
                 let all = try buf_slice(read corpus, 0, buf_len(read corpus))
                 let total = slice_len(all)
                 let host_key = str_slice("host")
-                let t0 = clock_now_ms()
+                let t0 = clock_now_ns()
                 var acc = 1469598103934665603
                 var i = 0
                 while i < n {
@@ -72,7 +72,7 @@ fn run_http(n: Int) -> Result(Int, Int) with Clock {
                     }
                     i = i +% 1
                 }
-                print_int(clock_now_ms() -% t0)
+                print_float(Float64(clock_now_ns() -% t0) / 1000000.0)
                 return ok(acc)
             } close list_free(take lens)
         } close list_free(take offs)
@@ -857,7 +857,7 @@ fn run_bench() -> Result(Int, Int) with Clock {
     with var raw = try buf_new(65536) {
         try build_payload(inout raw)
         let sl = try buf_slice(read raw, 0, buf_len(read raw))
-        let t0 = clock_now_ms()
+        let t0 = clock_now_ns()
         var checksum = 0
         with var out = try buf_new(65536) {
             for r in 0 .. 100 {
@@ -871,7 +871,7 @@ fn run_bench() -> Result(Int, Int) with Clock {
                 checksum +%= buf_len(read out)
             }
         } close buf_free(take out)
-        print_int(clock_now_ms() -% t0)
+        print_float(Float64(clock_now_ns() -% t0) / 1000000.0)
         return ok(checksum)
     } close buf_free(take raw)
 }
@@ -1156,7 +1156,7 @@ fn run_tcp() -> Result(Int, Int) with Net, Clock {
     errdefer list_free(take ls0)
     let lst = try tcp_listen(0)
     let port = tcp_local_port(read lst)
-    let t0 = clock_now_ms()
+    let t0 = clock_now_ns()
     let st0 = TcpStats { total: 0, lats: ls0 }
     with cown stats = st0 {
         scope {
@@ -1181,7 +1181,7 @@ fn run_tcp() -> Result(Int, Int) with Net, Clock {
             var k = 0
             while k < clients {
                 spawn [port, rounds, stats] {
-                    let c0 = clock_now_ms()
+                    let c0 = clock_now_ns()
                     match tcp_connect_local(port) {
                         ok(c0s) => {
                             with c = c0s {
@@ -1198,7 +1198,7 @@ fn run_tcp() -> Result(Int, Int) with Net, Clock {
                                                 r = r +% 1
                                             }
                                             let gb = got_bytes
-                                            let cdt = clock_now_ms() -% c0
+                                            let cdt = clock_now_ns() -% c0
                                             when (inout stats) {
                                                 stats.total = stats.total +% gb
                                                 _ = list_push(inout stats.lats, cdt)
@@ -1215,7 +1215,7 @@ fn run_tcp() -> Result(Int, Int) with Net, Clock {
                 k = k +% 1
             }
         }
-        let dt = clock_now_ms() -% t0
+        let dt = clock_now_ns() -% t0
         let out = when (inout stats) {
             sort_ints(inout stats.lats)
             let n = list_len(read stats.lats)
@@ -1229,10 +1229,10 @@ fn run_tcp() -> Result(Int, Int) with Net, Clock {
             }
             yield TcpOut { total: stats.total, p50: p50, p99: p99 }
         }
-        print_int(dt)
+        print_float(Float64(dt) / 1000000.0)
         print_int(out.total)
-        print_int(out.p50)
-        print_int(out.p99)
+        print_float(Float64(out.p50) / 1000000.0)
+        print_float(Float64(out.p99) / 1000000.0)
         return ok(out.total)
     } close free_stats(take stats)
 }

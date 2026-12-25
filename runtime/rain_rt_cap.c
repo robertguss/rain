@@ -683,6 +683,25 @@ int64_t rain_clock_now_ms(void) {
     int64_t ms = (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
     return ms < 0LL ? 0LL : ms;
 }
+static int64_t rain_ms_to_ns_sat(int64_t ms) {
+    if (ms <= 0LL) return 0LL;
+    if (ms > INT64_MAX / 1000000LL) return INT64_MAX;
+    return ms * 1000000LL;
+}
+int64_t rain_clock_now_ns(void) {
+#ifdef RAIN_SIM_MODE
+    if (g_rain_caps.clock_h == RAIN_CAP_OS || g_rain_caps.clock_h == RAIN_CAP_MOCK)
+        return rain_ms_to_ns_sat(rain_clock_now_ms());
+#endif
+    if (g_rain_caps.clock_h == RAIN_CAP_MOCK)
+        return rain_ms_to_ns_sat(g_rain_mock_clock_ms);
+    if (g_rain_caps.clock_h != RAIN_CAP_OS) return 0LL;
+    struct timespec ts; (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (ts.tv_sec < 0) return 0LL;
+    if ((int64_t)ts.tv_sec > (INT64_MAX - (int64_t)ts.tv_nsec) / 1000000000LL)
+        return INT64_MAX;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
 int rain_clock_tick(int64_t delta_ms) {
     if (g_rain_caps.clock_h == RAIN_CAP_MOCK) {
         int64_t nxt = 0LL;

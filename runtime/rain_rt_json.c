@@ -5,6 +5,13 @@ enum { RAIN_JSON_MAX_DEPTH = 64u, RAIN_JSON_KSET_INL = 4u };
 static bool rain_utf8_valid_raw(const uint8_t *p, uint32_t n) {
     uint32_t i = 0u;
     while (i < n) {
+        while (i + 8u <= n) {
+            uint64_t w = 0ull;
+            rain_mem_copy(&w, p + i, 8u);
+            if ((w & 0x8080808080808080ull) != 0ull) break;
+            i += 8u;
+        }
+        if (i >= n) break;
         uint8_t b0 = p[i];
         if (b0 < 0x80u) { i += 1u; continue; }
         if (b0 >= 0xC2u && b0 <= 0xDFu) {

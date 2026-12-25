@@ -81,6 +81,7 @@ RainRes_Unit_Int rain_file_sync(const Rain_Bytes *path);
 RainRes_Int_Int rain_file_write(const Rain_Bytes *path, const Rain_Bytes *content);
 RainRes_Bytes_Int rain_file_read(const Rain_Bytes *path);
 int64_t rain_clock_now_ms(void);
+int64_t rain_clock_now_ns(void);
 int rain_clock_tick(int64_t delta_ms);
 int64_t rain_process_id(void);
 int rain_env_mock_set(const Rain_Bytes *k, const Rain_Bytes *v);

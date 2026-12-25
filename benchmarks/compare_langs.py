@@ -492,7 +492,7 @@ def main() -> int:
         (
             "sort_2m",
             {
-                "rain": {"path": REPO / "examples/v07b_closure_spec.rain"},
+                "rain": {"src": core.SORT_RAIN},
                 "c17": {"src": core.SORT_C},
                 "cpp20": {"src": core.SORT_CPP},
                 "rust": {"src": core.SORT_RS},
