@@ -309,13 +309,39 @@ void rain_foreign_exit(const Rain_ForeignEntryGuard *g);
 extern int g_rain_argc;
 extern char **g_rain_argv;
 extern _Atomic uint64_t g_rain_cown_seq;
+extern _Atomic uint32_t g_rain_cown_waiters_total;
 void rain_cown_lock_one(Rain_CownHeader *h);
 uint32_t rain_cown_acquire_all(Rain_CownHeader **ptrs, uint32_t count);
 void rain_cown_release_all(Rain_CownHeader **ptrs, uint32_t uniq);
 void rain_cu_when(void *p);
+void rain_cu_when_one(void *p);
 bool rain_cown_bump_versions(Rain_CownHeader **ptrs, const bool *is_mut, uint32_t count);
 void rain_cown_broadcast_if_waiters(void);
 void rain_cown_wait_versions(Rain_CownHeader **ptrs, const uint64_t *snaps, uint32_t count);
+#if !defined(RAIN_SIM_MODE) && !defined(RAIN_WASM_RT) && !RAIN_IS_FREESTANDING
+static inline void rain_cown_acquire_one(Rain_CownHeader *h) {
+    if (__builtin_expect(pthread_mutex_trylock(&h->mu) != 0, 0)) {
+        rain_cown_lock_one(h);
+    }
+}
+static inline void rain_cown_unlock_one_hdr(Rain_CownHeader *h) {
+    (void)pthread_mutex_unlock(&h->mu);
+}
+static inline void rain_cown_release_one(Rain_CownHeader *h, bool is_mut) {
+    if (is_mut) {
+        atomic_fetch_add_explicit(&h->version, 1ull, memory_order_seq_cst);
+    }
+    (void)pthread_mutex_unlock(&h->mu);
+    if (is_mut && __builtin_expect(
+            atomic_load_explicit(&g_rain_cown_waiters_total, memory_order_seq_cst) > 0u, 0)) {
+        rain_cown_broadcast_if_waiters();
+    }
+}
+#else
+void rain_cown_acquire_one(Rain_CownHeader *h);
+void rain_cown_unlock_one_hdr(Rain_CownHeader *h);
+void rain_cown_release_one(Rain_CownHeader *h, bool is_mut);
+#endif
 void rain_spawn_launch(Rain_Scope *group, void *(*fn)(void *), const void *arg, size_t size);
 void rain_scope_join(void *raw);
 

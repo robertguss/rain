@@ -204,6 +204,7 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
      {&TY_DIR, &TY_BYTES}, NULL, 0, 0},
     {"dir_close", EFF_FILES, F_BLK, 1u, {M_T}, &TY_UNIT, {&TY_DIR}, "Dir", 0, 0},
     {"clock_now_ms", EFF_CLOCK, F_IV, 0u, {0}, &TY_INT, {NULL}, NULL, 0, INT64_MAX},
+    {"alloc_count", 0u, F_IV, 0u, {0}, &TY_INT, {NULL}, NULL, 0, INT64_MAX},
     {"clock_tick", EFF_CLOCK, 0u, 1u, {M_R}, &TY_UNIT, {&TY_INT}, NULL, 0, 0},
     {"clock_wall_ms", EFF_CLOCK, 0u, 0u, {0}, &TY_INT, {NULL}, NULL, 0, 0},
     {"clock_sleep_ms", EFF_CLOCK, F_BLK, 1u, {M_R}, &TY_UNIT, {&TY_INT}, NULL, 0, 0},

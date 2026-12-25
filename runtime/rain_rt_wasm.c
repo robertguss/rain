@@ -13,6 +13,7 @@ Rain_CapCtx g_rain_thread_caps;
 int g_rain_argc = 0;
 char **g_rain_argv = NULL;
 _Atomic uint64_t g_rain_cown_seq = 1ull;
+_Atomic uint32_t g_rain_cown_waiters_total = 0u;
 
 typedef struct Rain_WasmBlk {
     size_t span;
@@ -205,14 +206,25 @@ __attribute__((visibility("default"))) void rain_wasm_free(void *ptr) {
     rain_rt_free(ptr);
 }
 
+static int64_t g_wasm_total_allocs;
+
 int64_t rain_wasm_live_allocs(void) {
     return g_wasm_live_blocks;
 }
 
+#ifndef RAIN_RELEASE
+int64_t rain_alloc_count(void) {
+    return g_wasm_total_allocs;
+}
+#endif
+
 void *rain_backend_alloc(size_t size) {
     if (g_rain_core_hooks.alloc_fn != NULL) return g_rain_core_hooks.alloc_fn(size);
     void *p = rain_wasm_raw_alloc(size);
-    if (p != NULL) g_wasm_live_blocks += 1LL;
+    if (p != NULL) {
+        g_wasm_live_blocks += 1LL;
+        g_wasm_total_allocs += 1LL;
+    }
     return p;
 }
 
@@ -428,6 +440,24 @@ void rain_cown_release_all(Rain_CownHeader **ptrs, uint32_t uniq) {
 void rain_cu_when(void *p) {
     Rain_WhenLockCtx *w = (Rain_WhenLockCtx *)p;
     rain_cown_release_all(w->ptrs, w->uniq);
+}
+
+void rain_cu_when_one(void *p) {
+    Rain_CownHeader *h = (Rain_CownHeader *)p;
+    rain_cown_unlock_one(&h->mu);
+}
+
+void rain_cown_acquire_one(Rain_CownHeader *h) {
+    rain_cown_lock_one(h);
+}
+
+void rain_cown_unlock_one_hdr(Rain_CownHeader *h) {
+    rain_cown_unlock_one(&h->mu);
+}
+
+void rain_cown_release_one(Rain_CownHeader *h, bool is_mut) {
+    if (is_mut) atomic_fetch_add(&h->version, 1ull);
+    rain_cown_unlock_one(&h->mu);
 }
 
 bool rain_cown_bump_versions(Rain_CownHeader **ptrs, const bool *is_mut, uint32_t count) {

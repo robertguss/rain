@@ -3,10 +3,20 @@
 pthread_mutex_t g_rain_wait_mu = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_rain_wait_cv = PTHREAD_COND_INITIALIZER;
 _Atomic uint32_t g_rain_waiters = 0u;
+_Atomic uint32_t g_rain_cown_waiters_total = 0u;
 _Atomic uint64_t g_rain_cown_seq = 1ull;
+static inline void rain_cpu_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#endif
+}
 void rain_cown_lock_one(Rain_CownHeader *h) {
-    for (uint32_t s = 0u; s < 64u; s++) {
+    for (uint32_t s = 0u; s < 16u; s++) {
         if (pthread_mutex_trylock(&h->mu) == 0) return;
+        uint32_t spins = 1u << (s < 4u ? s : 4u);
+        for (uint32_t p = 0u; p < spins; p++) rain_cpu_pause();
     }
     (void)pthread_mutex_lock(&h->mu);
 }
@@ -36,6 +46,27 @@ void rain_cu_when(void *p) {
     Rain_WhenLockCtx *w = (Rain_WhenLockCtx *)p;
     rain_cown_release_all(w->ptrs, w->uniq);
 }
+void rain_cu_when_one(void *p) {
+    Rain_CownHeader *h = (Rain_CownHeader *)p;
+    (void)pthread_mutex_unlock(&h->mu);
+    rain_sim_sched_yield();
+}
+#ifdef RAIN_SIM_MODE
+void rain_cown_acquire_one(Rain_CownHeader *h) {
+    rain_sim_sched_yield();
+    rain_cown_lock_one(h);
+}
+void rain_cown_unlock_one_hdr(Rain_CownHeader *h) {
+    (void)pthread_mutex_unlock(&h->mu);
+    rain_sim_sched_yield();
+}
+void rain_cown_release_one(Rain_CownHeader *h, bool is_mut) {
+    if (is_mut) atomic_fetch_add(&h->version, 1ull);
+    (void)pthread_mutex_unlock(&h->mu);
+    rain_sim_sched_yield();
+    if (is_mut) rain_cown_broadcast_if_waiters();
+}
+#endif
 bool rain_cown_bump_versions(Rain_CownHeader **ptrs, const bool *is_mut, uint32_t count) {
     bool any = false;
     for (uint32_t i = 0u; i < count; i++) {
@@ -67,11 +98,13 @@ void rain_cown_wait_versions(Rain_CownHeader **ptrs, const uint64_t *snaps, uint
     }
     (void)pthread_mutex_lock(&g_rain_wait_mu);
     atomic_fetch_add(&g_rain_waiters, 1u);
+    atomic_fetch_add(&g_rain_cown_waiters_total, 1u);
     bool changed = false;
     for (uint32_t i = 0u; i < count; i++) {
         if (atomic_load(&ptrs[i]->version) != snaps[i]) { changed = true; break; }
     }
     if (!changed) (void)pthread_cond_wait(&g_rain_wait_cv, &g_rain_wait_mu);
+    atomic_fetch_sub(&g_rain_cown_waiters_total, 1u);
     atomic_fetch_sub(&g_rain_waiters, 1u);
     (void)pthread_mutex_unlock(&g_rain_wait_mu);
 #endif
