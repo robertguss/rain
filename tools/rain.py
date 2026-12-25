@@ -256,7 +256,82 @@ def enforce_lru(root: pathlib.Path, pinned: Set[str]) -> None:
 
 
 _STACK_CLASH_FLAGS: Dict[str, List[str]] = {}
+_CC_CAPS_CACHE: Dict[str, Dict[str, bool]] = {}
 _FREESTANDING_INC_FLAGS: Dict[str, List[str]] = {}
+
+
+def cc_identity_tag(cc: str) -> bytes:
+    resolved = cc if os.path.isabs(cc) else (shutil.which(cc) or cc)
+    p = pathlib.Path(resolved)
+    try:
+        st = p.stat()
+        return f"{resolved}:{st.st_size}:{st.st_mtime_ns}".encode()
+    except OSError:
+        return resolved.encode()
+
+
+def cc_caps(cc: str) -> Dict[str, bool]:
+    cached = _CC_CAPS_CACHE.get(cc)
+    if cached is not None:
+        return dict(cached)
+    lld_path = shutil.which("ld.lld") or ""
+    lld_tag = cc_identity_tag(lld_path) if lld_path else b"nolld"
+    key = hash_parts([b"cc-caps-v1", sys.platform.encode(), cc_identity_tag(cc), lld_tag])[:20]
+    pdir = cache_root() / "probes"
+    ppath = pdir / f"cc_{key}.json"
+    if ppath.is_file():
+        try:
+            data = json.loads(ppath.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and all(
+                isinstance(data.get(k), bool) for k in ("is_clang", "scp", "lld")
+            ):
+                _CC_CAPS_CACHE[cc] = data
+                return dict(data)
+        except (OSError, ValueError):
+            pass
+    try:
+        vres = subprocess.run([cc, "--version"], text=True, capture_output=True)
+        is_clang = vres.returncode == 0 and "clang" in (vres.stdout + vres.stderr).lower()
+    except OSError:
+        is_clang = False
+    scp = False
+    if sys.platform == "linux":
+        try:
+            sres = subprocess.run(
+                [cc, "-fstack-clash-protection", "-x", "c", "-", "-fsyntax-only"],
+                input="int main(void){return 0;}\n",
+                text=True,
+                capture_output=True,
+            )
+            scp = sres.returncode == 0
+        except OSError:
+            scp = False
+    has_lld = False
+    if sys.platform == "linux" and is_clang and lld_path:
+        pdir.mkdir(parents=True, exist_ok=True)
+        probe_out = pdir / f"lld_{os.getpid()}.bin"
+        try:
+            lres = subprocess.run(
+                [cc, "-fuse-ld=lld", "-x", "c", "-", "-o", str(probe_out)],
+                input="int main(void){return 0;}\n",
+                text=True,
+                capture_output=True,
+            )
+            has_lld = lres.returncode == 0
+        except OSError:
+            has_lld = False
+        finally:
+            probe_out.unlink(missing_ok=True)
+    caps = {"is_clang": is_clang, "scp": scp, "lld": has_lld}
+    try:
+        pdir.mkdir(parents=True, exist_ok=True)
+        ptmp = ppath.with_suffix(f".{os.getpid()}.tmp")
+        ptmp.write_text(json.dumps(caps), encoding="utf-8")
+        ptmp.replace(ppath)
+    except OSError:
+        pass
+    _CC_CAPS_CACHE[cc] = caps
+    return dict(caps)
 
 
 def cc_freestanding_inc_flags(cc: str) -> List[str]:
@@ -301,15 +376,56 @@ def stack_clash_flags(cc: str) -> List[str]:
     cached = _STACK_CLASH_FLAGS.get(cc)
     if cached is not None:
         return list(cached)
-    res = subprocess.run(
-        [cc, "-fstack-clash-protection", "-x", "c", "-", "-fsyntax-only"],
-        input="int main(void){return 0;}\n",
-        text=True,
-        capture_output=True,
-    )
-    val = ["-fstack-clash-protection"] if res.returncode == 0 else []
+    val = ["-fstack-clash-protection"] if cc_caps(cc)["scp"] else []
     _STACK_CLASH_FLAGS[cc] = val
     return list(val)
+
+
+def link_flags_for_native(root: pathlib.Path, cc_bin: str, use_lto: bool) -> List[str]:
+    flags: List[str] = []
+    if sys.platform == "linux":
+        if os.environ.get("RAIN_NO_LLD") != "1" and cc_caps(cc_bin)["lld"]:
+            flags.append("-fuse-ld=lld")
+            if use_lto:
+                tdir = root / "thinlto"
+                tdir.mkdir(parents=True, exist_ok=True)
+                flags.append(f"-Wl,--thinlto-cache-dir={tdir}")
+                flags.append("-Wl,--thinlto-cache-policy=cache_size_bytes=256m")
+    elif sys.platform == "darwin" and use_lto:
+        tdir = root / "thinlto"
+        tdir.mkdir(parents=True, exist_ok=True)
+        flags.append(f"-Wl,-cache_path_lto,{tdir}")
+    return flags
+
+
+def ensure_rt_pch(
+    root: pathlib.Path,
+    cc_bin: str,
+    pch_base: List[str],
+    pinned: Set[str],
+) -> pathlib.Path | None:
+    if os.environ.get("RAIN_NO_PCH") == "1" or not cc_caps(cc_bin)["is_clang"]:
+        return None
+    pch_dir = root / "pch"
+    pch_dir.mkdir(parents=True, exist_ok=True)
+    key = hash_parts(
+        [b"rt-pch-v1", cc_identity_tag(cc_bin), runtime_header_tag()]
+        + [f.encode() for f in pch_base]
+    )[:24]
+    pch_path = pch_dir / f"rt_{key}.pch"
+    if not pch_path.is_file():
+        pch_tmp = pch_dir / f"rt_{key}.{os.getpid()}.pch"
+        res = subprocess.run(
+            pch_base + ["-x", "c-header", str(RUNTIME_DIR / "rain_rt.h"), "-o", str(pch_tmp)],
+            text=True,
+            capture_output=True,
+        )
+        if res.returncode != 0:
+            pch_tmp.unlink(missing_ok=True)
+            return None
+        pch_tmp.replace(pch_path)
+    pinned.add(f"pch/{pch_path.name}")
+    return pch_path
 
 
 def find_cc() -> str:
@@ -1308,7 +1424,26 @@ def strip_line_comments(text: str) -> str:
     return "".join(out)
 
 
-def scan_ffi_externs(rainc: pathlib.Path, mod_path: pathlib.Path) -> List[str]:
+def scan_ffi_externs(
+    rainc: pathlib.Path,
+    mod_path: pathlib.Path,
+    root: pathlib.Path | None = None,
+    pinned: Set[str] | None = None,
+) -> List[str]:
+    croot = root if root is not None else cache_root()
+    iface_dir = croot / "ifaces"
+    iface_dir.mkdir(parents=True, exist_ok=True)
+    fkey = hash_parts([b"ffi-syms-v1", rainc_cache_tag(rainc), mod_path.read_bytes()])[:24]
+    fpath = iface_dir / f"ffi_{fkey}.json"
+    if fpath.is_file():
+        try:
+            cached = json.loads(fpath.read_text(encoding="utf-8"))
+            if isinstance(cached, list) and all(isinstance(s, str) for s in cached):
+                if pinned is not None:
+                    pinned.add(f"ifaces/{fpath.name}")
+                return cached
+        except (OSError, ValueError):
+            pass
     res = subprocess.run(
         [str(rainc), "ffi-symbols", str(mod_path)], text=True, capture_output=True
     )
@@ -1322,7 +1457,13 @@ def scan_ffi_externs(rainc: pathlib.Path, mod_path: pathlib.Path) -> List[str]:
         ffi_error(f"invalid rainc ffi-symbols output for {mod_path}: {exc}")
     if not isinstance(syms, list):
         ffi_error(f"invalid rainc ffi-symbols output for {mod_path}")
-    return [s for s in syms if isinstance(s, str)]
+    out = [s for s in syms if isinstance(s, str)]
+    ftmp = fpath.with_suffix(f".{os.getpid()}.tmp")
+    ftmp.write_text(json.dumps(out), encoding="utf-8")
+    ftmp.replace(fpath)
+    if pinned is not None:
+        pinned.add(f"ifaces/{fpath.name}")
+    return out
 
 
 def scan_export_symbols(rainc: pathlib.Path, mod_path: pathlib.Path) -> List[str]:
@@ -1781,7 +1922,7 @@ def build_module_obj(
             )
             if sim:
                 extra = extra + ["-DRAIN_SIM_MODE"]
-            cres = subprocess.run(
+            base_cmd = (
                 [
                     cc_bin,
                     "-std=c17",
@@ -1798,10 +1939,24 @@ def build_module_obj(
                 + scp
                 + cpu_flags
                 + extra
-                + ["-I", str(RUNTIME_DIR), "-c", str(c_tmp), "-o", str(o_tmp)],
+                + ["-I", str(RUNTIME_DIR)]
+            )
+            pch_path = ensure_rt_pch(root, cc_bin, base_cmd, pinned)
+            pch_flags = ["-include-pch", str(pch_path)] if pch_path is not None else []
+            cres = subprocess.run(
+                base_cmd + pch_flags + ["-c", str(c_tmp), "-o", str(o_tmp)],
                 text=True,
                 capture_output=True,
             )
+            if cres.returncode != 0 and pch_path is not None and (
+                "precompiled header" in cres.stderr.lower()
+            ):
+                pch_path.unlink(missing_ok=True)
+                cres = subprocess.run(
+                    base_cmd + ["-c", str(c_tmp), "-o", str(o_tmp)],
+                    text=True,
+                    capture_output=True,
+                )
         c_tmp.unlink(missing_ok=True)
         if cres.returncode != 0:
             h_tmp.unlink(missing_ok=True)
@@ -2627,7 +2782,7 @@ def resolve_ffi_archives(
     sanitize: bool,
     pinned: Set[str],
 ) -> Tuple[List[pathlib.Path], List[str], List[str]]:
-    externs = {p: syms for p in mods if (syms := scan_ffi_externs(rainc, p))}
+    externs = {p: syms for p in mods if (syms := scan_ffi_externs(rainc, p, root, pinned))}
     needed = list(dict.fromkeys(s for syms in externs.values() for s in syms))
     if not needed and manifest_arg is None:
         return [], [], []
@@ -2825,6 +2980,7 @@ def build_rain_target(
         if use_rdyn:
             extra = extra + ["-rdynamic"]
         cc_bin = find_cc()
+        extra = extra + link_flags_for_native(root, cc_bin, use_lto)
         if not sanitize and "san" not in pathlib.Path(cc_bin).name.lower():
             extra = extra + (
                 ["-Wl,-dead_strip"] if sys.platform == "darwin" else ["-Wl,--gc-sections"]
