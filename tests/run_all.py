@@ -6291,6 +6291,7 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr28_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr29_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr30_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr31_*.py"))
         serial_suites = ("pr8_phase2_scale.py", "pr28_phase2c_stdlib_and_http.py")
         parallel_suites = [s for s in suites if s not in serial_suites]
         heavy_first = [
@@ -6321,6 +6322,7 @@ def main() -> int:
             "pr28_phase2c_stdlib_and_http.py",
             "pr29_phase3a_core_runtime_split.py",
             "pr30_phase3b_wasm_wasi.py",
+            "pr31_v014_phase0_trust.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",
