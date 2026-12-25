@@ -783,11 +783,18 @@ typedef struct {
 
 typedef struct {
     char module_name[RAIN_IDENT_LEN_MAX];
+    char sha256[65];
+} LoadedModSha;
+
+typedef struct {
+    char module_name[RAIN_IDENT_LEN_MAX];
     char source_sha256[65];
     char (*imports)[RAIN_IDENT_LEN_MAX];
     const char **import_sources;
     uint32_t import_count;
     uint32_t import_cap;
+    LoadedModSha *loaded_mod_shas;
+    uint32_t loaded_mod_sha_count;
     bool is_lib_module;
     bool target_wasm;
     StructDef *structs;

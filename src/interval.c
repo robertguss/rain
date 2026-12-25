@@ -1124,17 +1124,29 @@ static void cert_fprint_prov(FILE *out, const IState *s, int32_t var_idx) {
     }
 }
 
+static const char *lookup_mod_sha256(const Program *prog, const char *mod) {
+    if (prog == NULL || mod == NULL) { return ""; }
+    for (uint32_t i = 0u; i < prog->loaded_mod_sha_count; i++) {
+        if (strcmp(prog->loaded_mod_shas[i].module_name, mod) == 0) {
+            return prog->loaded_mod_shas[i].sha256;
+        }
+    }
+    return "";
+}
+
 static void cert_begin(IChecker *ic, const char *kind, uint32_t line, uint32_t col) {
     if ((*ic->cert_count)++ > 0u) { fputs(",\n", ic->cert_out); }
     const char *mod = ic->prog->module_name;
     bool from_other = ic->fn_origin_mod != NULL && ic->fn_origin_mod[0] != '\0' &&
                       strcmp(ic->fn_origin_mod, mod) != 0;
+    const char *sha = from_other ? lookup_mod_sha256(ic->prog, ic->fn_origin_mod)
+                                 : ic->prog->source_sha256;
     fputs("  {\"kind\":", ic->cert_out);
     cert_fprint_json_str(ic->cert_out, kind);
     fputs(",\"module\":", ic->cert_out);
     cert_fprint_json_str(ic->cert_out, from_other ? ic->fn_origin_mod : mod);
     fputs(",\"source_sha256\":", ic->cert_out);
-    cert_fprint_json_str(ic->cert_out, from_other ? "" : ic->prog->source_sha256);
+    cert_fprint_json_str(ic->cert_out, sha);
     fputs(",\"fn\":", ic->cert_out);
     cert_fprint_json_str(ic->cert_out, ic->fn_name != NULL ? ic->fn_name : "");
     fprintf(ic->cert_out, ",\"line\":%u,\"col\":%u", (unsigned)line, (unsigned)col);

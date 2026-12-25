@@ -5,7 +5,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -52,11 +52,13 @@ DECL_PREFIXES = {"fn", "struct", "enum", "trait", "impl"}
 SCALAR_TYPE_NAMES = {
     "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
 }
-NON_INDEX_PREV = {
-    "spawn", "impl", "fn", "struct", "enum", "trait", "return", "let", "var",
-    "if", "while", "for", "match", "in", "else", "yield", "try", "and", "or",
-    "not", "read", "inout", "take", "when", "with", "close", "defer", "errdefer",
+EFFECT_NAMES = {
+    "Net", "Clock", "Fs", "Env", "Stdio", "Proc", "Entropy", "Ffi",
+    "Signal", "Panic", "CownSync",
 }
+FLOAT_TYPE_NAMES = {"Float64", "f64", "f32"}
+LineTok = Tuple[str, str, int, int, int, FrozenSet[int]]
+SiteRec = Tuple[str, int, int, str, bool]
 
 
 def lean_int(v: Any) -> str:
@@ -195,6 +197,13 @@ def cert_to_lean(cert: Dict[str, Any]) -> str:
     raise ValueError(f"unknown certificate kind: {kind!r}")
 
 
+NON_INDEX_PREV = {
+    "spawn", "impl", "fn", "struct", "enum", "trait", "return", "let", "var",
+    "if", "while", "for", "match", "in", "else", "yield", "try", "and", "or",
+    "not", "read", "inout", "take", "when", "with", "close", "defer", "errdefer",
+}
+
+
 def lex_rain_source(src: str) -> List[Tuple[str, str, int, int]]:
     out: List[Tuple[str, str, int, int]] = []
     i = 0
@@ -233,6 +242,22 @@ def lex_rain_source(src: str) -> List[Tuple[str, str, int, int]]:
                 col += 1
             out.append(("STR", '""', line, sc))
             continue
+        if ch == "'":
+            sc = col
+            i += 1
+            col += 1
+            while i < n and src[i] != "'" and src[i] != "\n":
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                    col += 2
+                else:
+                    i += 1
+                    col += 1
+            if i < n and src[i] == "'":
+                i += 1
+                col += 1
+            out.append(("CHAR", "''", line, sc))
+            continue
         if ch.isalpha() or ch == "_":
             st = i
             sc = col
@@ -244,9 +269,21 @@ def lex_rain_source(src: str) -> List[Tuple[str, str, int, int]]:
         if ch.isdigit():
             st = i
             sc = col
+            is_hex = i + 1 < n and src[i] == "0" and src[i + 1] in "xX"
             while i < n and (src[i].isalnum() or src[i] in "_."):
                 if src[i] == "." and i + 1 < n and src[i + 1] == ".":
                     break
+                if (
+                    not is_hex
+                    and src[i] in "eE"
+                    and i + 1 < n
+                    and src[i + 1] in "+-"
+                    and i + 2 < n
+                    and src[i + 2].isdigit()
+                ):
+                    i += 2
+                    col += 2
+                    continue
                 i += 1
                 col += 1
             out.append(("NUM", src[st:i], line, sc))
@@ -273,30 +310,178 @@ def parse_module_name(toks: List[Tuple[str, str, int, int]]) -> str:
     return ""
 
 
+def is_float_lit(kind: str, text: str) -> bool:
+    if kind != "NUM":
+        return False
+    if text.startswith(("0x", "0X", "0b", "0B", "0o", "0O")):
+        return False
+    return "." in text or "e" in text or "E" in text
+
+
+def is_float_token(
+    kind: str,
+    text: str,
+    float_vars: Set[str],
+    float_fns: Set[str],
+) -> bool:
+    if is_float_lit(kind, text):
+        return True
+    if kind != "ID":
+        return False
+    if text in float_vars or text in float_fns or text in FLOAT_TYPE_NAMES:
+        return True
+    return text.startswith("float_") or text.startswith("f32_")
+
+
+def prescan_float_decls(
+    toks: List[Tuple[str, str, int, int]]
+) -> Tuple[Set[str], Set[str]]:
+    float_fns: Set[str] = set()
+    float_consts: Set[str] = set()
+    depth = 0
+    n = len(toks)
+    i = 0
+    while i < n:
+        kind, text, _ln, _col = toks[i]
+        if depth == 0 and text == "const" and i + 3 < n and toks[i + 2][1] == ":":
+            if toks[i + 3][1] in FLOAT_TYPE_NAMES:
+                float_consts.add(toks[i + 1][1])
+        elif depth == 0 and text == "fn" and i + 1 < n and toks[i + 1][0] == "ID":
+            fname = toks[i + 1][1]
+            j = i + 2
+            pdepth = 0
+            while j < n and toks[j][0] != "{":
+                if toks[j][0] == "(":
+                    pdepth += 1
+                elif toks[j][0] == ")" and pdepth > 0:
+                    pdepth -= 1
+                elif (
+                    pdepth == 0
+                    and toks[j][1] == "-"
+                    and j + 2 < n
+                    and toks[j + 1][1] == ">"
+                ):
+                    if toks[j + 2][1] in FLOAT_TYPE_NAMES:
+                        float_fns.add(fname)
+                    break
+                j += 1
+        if kind == "{":
+            depth += 1
+        elif kind == "}":
+            depth = max(0, depth - 1)
+        i += 1
+    return float_fns, float_consts
+
+
+def parse_fn_header(
+    toks: List[Tuple[str, str, int, int]], start: int
+) -> Tuple[str, bool, bool]:
+    n = len(toks)
+    fn_name = toks[start + 1][1] if start + 1 < n and toks[start + 1][0] == "ID" else ""
+    is_gen = False
+    has_panic = False
+    j = start + 2
+    if j < n and toks[j][0] == "[":
+        bdepth = 1
+        j += 1
+        after_colon = False
+        while j < n and bdepth > 0:
+            tk, txt = toks[j][0], toks[j][1]
+            if tk == "[":
+                bdepth += 1
+            elif tk == "]":
+                bdepth -= 1
+            elif tk == ":":
+                after_colon = True
+            elif tk == ",":
+                after_colon = False
+            elif tk == "ID" and not after_colon and txt[:1].isupper():
+                is_gen = True
+            j += 1
+    pdepth = 0
+    in_with = False
+    while j < n and toks[j][0] != "{":
+        tk, txt = toks[j][0], toks[j][1]
+        if tk == "(":
+            pdepth += 1
+        elif tk == ")" and pdepth > 0:
+            pdepth -= 1
+        elif pdepth == 0:
+            if txt == "with":
+                in_with = True
+            elif in_with and txt == "Panic":
+                has_panic = True
+        j += 1
+    return fn_name, is_gen, has_panic
+
+
+def line_has_float_context(
+    toks: List[Tuple[str, str, int, int]],
+    idx: int,
+    float_vars: Set[str],
+    float_fns: Set[str],
+) -> bool:
+    ln = toks[idx][2]
+    k = idx
+    while k > 0 and toks[k - 1][2] == ln:
+        k -= 1
+    n = len(toks)
+    while k < n and toks[k][2] == ln:
+        if is_float_token(toks[k][0], toks[k][1], float_vars, float_fns):
+            return True
+        k += 1
+    return False
+
+
 def scan_source_sites(
     toks: List[Tuple[str, str, int, int]]
-) -> Tuple[List[Tuple[str, int, int]], Dict[int, List[Tuple[str, str, int]]]]:
-    sites: List[Tuple[str, int, int]] = []
-    line_toks: Dict[int, List[Tuple[str, str, int]]] = {}
+) -> Tuple[List[SiteRec], Dict[int, List[LineTok]]]:
+    float_fns, float_consts = prescan_float_decls(toks)
+    sites: List[SiteRec] = []
+    line_toks: Dict[int, List[LineTok]] = {}
     arena_vars: Set[str] = set()
+    float_vars: Set[str] = set(float_consts)
     brace_depth = 0
+    block_stack: List[int] = [0]
+    next_blk = 1
+    block_excl: Dict[int, FrozenSet[int]] = {0: frozenset()}
+    pending_excl: Dict[int, FrozenSet[int]] = {}
     in_exec_body = False
     exec_root_depth = 0
     pending_exec = False
     pending_extern = False
+    pending_isolate = False
+    isolate_depths: List[int] = []
+    cur_fn_name = ""
+    cur_fn_is_gen = False
+    cur_fn_has_panic = False
     n = len(toks)
     i = 0
     while i < n:
         kind, text, line, col = toks[i]
-        line_toks.setdefault(line, []).append((kind, text, brace_depth))
         if brace_depth == 0:
+            is_fn_decl = text == "fn" and i + 1 < n and toks[i + 1][0] == "ID"
+            if is_fn_decl or text in ("test", "struct", "enum", "trait", "impl", "const"):
+                arena_vars.clear()
+                float_vars = set(float_consts)
             if text == "extern":
                 pending_extern = True
-            elif text in ("fn", "test") and not pending_extern:
+            elif is_fn_decl and not pending_extern:
                 pending_exec = True
+                cur_fn_name, cur_fn_is_gen, cur_fn_has_panic = parse_fn_header(toks, i)
+            elif text == "test" and not pending_extern:
+                pending_exec = True
+                cur_fn_name = ""
+                cur_fn_is_gen = False
+                cur_fn_has_panic = False
             elif text in ("struct", "enum", "trait", "const"):
                 pending_exec = False
                 pending_extern = False
+        elif brace_depth == 1 and text == "fn" and i + 1 < n and toks[i + 1][0] == "ID":
+            arena_vars.clear()
+            float_vars = set(float_consts)
+        if text == "isolate" and i + 1 < n and toks[i + 1][0] == "{":
+            pending_isolate = True
         if kind == "ID" and i + 2 < n and toks[i + 1][1] == ":":
             t_idx = i + 2
             if toks[t_idx][1] in ("read", "inout", "take") and t_idx + 1 < n:
@@ -309,55 +494,117 @@ def scan_source_sites(
                     t_idx += 3
             if toks[t_idx][1] in ("Arena", "FrozenArena"):
                 arena_vars.add(text)
+            elif toks[t_idx][1] in FLOAT_TYPE_NAMES:
+                float_vars.add(text)
+        if in_exec_body and text in ("let", "var") and i + 2 < n and toks[i + 1][0] == "ID":
+            vname = toks[i + 1][1]
+            if line_has_float_context(toks, i, float_vars, float_fns):
+                float_vars.add(vname)
         if kind == "{":
+            parent_blk = block_stack[-1]
+            cur_excl = block_excl.get(parent_blk, frozenset()) | pending_excl.pop(
+                brace_depth, frozenset()
+            )
+            line_toks.setdefault(line, []).append(
+                (kind, text, col, brace_depth, parent_blk, cur_excl)
+            )
+            blk_id = next_blk
+            next_blk += 1
+            block_excl[blk_id] = cur_excl
             brace_depth += 1
+            block_stack.append(blk_id)
             if brace_depth == 1 and pending_exec:
                 in_exec_body = True
                 exec_root_depth = 1
                 pending_exec = False
             elif brace_depth == 1:
                 pending_extern = False
+            if pending_isolate:
+                isolate_depths.append(brace_depth)
+                pending_isolate = False
         elif kind == "}":
+            closed_blk = block_stack.pop() if len(block_stack) > 1 else 0
             brace_depth = max(0, brace_depth - 1)
+            nxt_txt = toks[i + 1][1] if i + 1 < n else ""
+            if nxt_txt == "else":
+                pending_excl[brace_depth] = block_excl.get(
+                    closed_blk, frozenset()
+                ) | frozenset((closed_blk,))
+            else:
+                pending_excl.pop(brace_depth, None)
+            cur_blk = block_stack[-1]
+            cur_excl = block_excl.get(cur_blk, frozenset())
+            line_toks.setdefault(line, []).append(
+                (kind, text, col, brace_depth, cur_blk, cur_excl)
+            )
             if in_exec_body and brace_depth < exec_root_depth:
                 in_exec_body = False
-        elif kind == "[" and in_exec_body:
-            prev = toks[i - 1] if i > 0 else ("", "", 0, 0)
-            prev2 = toks[i - 2] if i > 1 else ("", "", 0, 0)
-            is_decl_generic = prev2[1] in DECL_PREFIXES or prev[1] in NON_INDEX_PREV
-            is_base_expr = prev[0] in ("ID", "STR") or prev[1] in (")", "]")
-            is_arena = prev[0] == "ID" and prev[1] in arena_vars
-            if is_base_expr and not is_decl_generic and not is_arena:
-                j = i + 1
-                bdepth = 1
-                pdepth = 0
-                has_dotdot = False
-                has_array_sep = False
-                while j < n and bdepth > 0:
-                    tk_j = toks[j][0]
-                    if tk_j == "[":
-                        bdepth += 1
-                    elif tk_j == "]":
-                        bdepth -= 1
-                    elif tk_j == "(":
-                        pdepth += 1
-                    elif tk_j == ")" and pdepth > 0:
-                        pdepth -= 1
-                    elif tk_j == ".." and bdepth == 1 and pdepth == 0:
-                        has_dotdot = True
-                    elif tk_j in (";", ",") and bdepth == 1 and pdepth == 0:
-                        has_array_sep = True
-                    j += 1
-                after = toks[j][0] if j < n else ""
-                first_in = toks[i + 1] if i + 1 < n else ("", "", 0, 0)
-                first_is_type = first_in[0] == "[" or (
-                    first_in[0] == "ID"
-                    and (first_in[1][:1].isupper() or first_in[1] in SCALAR_TYPE_NAMES)
-                )
-                is_type_call = not has_dotdot and after == "(" and first_is_type
-                if not is_type_call and not has_array_sep and j > i + 2:
-                    skind = "subslice_bounds" if has_dotdot else "index_bounds"
-                    sites.append((skind, line, col))
+            if isolate_depths and brace_depth < isolate_depths[-1]:
+                isolate_depths.pop()
+        else:
+            cur_blk = block_stack[-1]
+            cur_excl = block_excl.get(cur_blk, frozenset()) | pending_excl.get(
+                brace_depth, frozenset()
+            )
+            line_toks.setdefault(line, []).append(
+                (kind, text, col, brace_depth, cur_blk, cur_excl)
+            )
+            if kind == "[" and in_exec_body:
+                prev = toks[i - 1] if i > 0 else ("", "", 0, 0)
+                prev2 = toks[i - 2] if i > 1 else ("", "", 0, 0)
+                is_decl_generic = prev2[1] in DECL_PREFIXES or prev[1] in NON_INDEX_PREV
+                is_base_expr = prev[0] in ("ID", "STR") or prev[1] in (")", "]")
+                is_arena = prev[0] == "ID" and prev[1] in arena_vars
+                if is_base_expr and not is_decl_generic and not is_arena:
+                    j = i + 1
+                    bdepth = 1
+                    pdepth = 0
+                    has_dotdot = False
+                    has_array_sep = False
+                    while j < n and bdepth > 0:
+                        tk_j = toks[j][0]
+                        if tk_j == "[":
+                            bdepth += 1
+                        elif tk_j == "]":
+                            bdepth -= 1
+                        elif tk_j == "(":
+                            pdepth += 1
+                        elif tk_j == ")" and pdepth > 0:
+                            pdepth -= 1
+                        elif tk_j == ".." and bdepth == 1 and pdepth == 0:
+                            has_dotdot = True
+                        elif tk_j in (";", ",") and bdepth == 1 and pdepth == 0:
+                            has_array_sep = True
+                        j += 1
+                    after = toks[j][0] if j < n else ""
+                    first_in = toks[i + 1] if i + 1 < n else ("", "", 0, 0)
+                    first_is_type = first_in[0] == "[" or (
+                        first_in[0] == "ID"
+                        and (first_in[1][:1].isupper() or first_in[1] in SCALAR_TYPE_NAMES)
+                    )
+                    is_type_call = not has_dotdot and after == "(" and first_is_type
+                    if not is_type_call and not has_array_sep and j > i + 2:
+                        skind = "subslice_bounds" if has_dotdot else "index_bounds"
+                        sites.append((skind, line, col, cur_fn_name, cur_fn_is_gen))
+            elif (
+                in_exec_body
+                and not cur_fn_has_panic
+                and not isolate_depths
+                and text in ("+", "-", "*", "+=", "-=")
+            ):
+                nxt = toks[i + 1][1] if i + 1 < n else ""
+                prv = toks[i - 1][1] if i > 0 else ""
+                is_wrap = text in ("+", "-", "*") and nxt == "%"
+                is_arrow = text == "-" and nxt == ">"
+                is_eff = text == "+" and (prv in EFFECT_NAMES or nxt in EFFECT_NAMES)
+                if (
+                    not is_wrap
+                    and not is_arrow
+                    and not is_eff
+                    and not line_has_float_context(toks, i, float_vars, float_fns)
+                ):
+                    akind = "arith_assign" if text in ("+=", "-=") else "arith_safe"
+                    sites.append((akind, line, col, cur_fn_name, cur_fn_is_gen))
         i += 1
     return sites, line_toks
 
@@ -365,7 +612,7 @@ def scan_source_sites(
 def verify_guard_provenance(
     cert: Dict[str, Any],
     idx: int,
-    line_toks: Dict[int, List[Tuple[str, str, int]]],
+    line_toks: Dict[int, List[LineTok]],
     max_line: int,
 ) -> Optional[str]:
     prov = cert.get("prov")
@@ -382,6 +629,7 @@ def verify_guard_provenance(
     if origin not in ("branch_guard", "loop_cond") or gline <= 0:
         return None
     cline = int(cert.get("line", 0))
+    ccol = int(cert.get("col", 0))
     if gline < 1 or gline > cline or gline > max_line:
         return f"cert #{idx} fabricated guard_line {gline} for site at line {cline}"
     gtoks = line_toks.get(gline, [])
@@ -398,11 +646,11 @@ def verify_guard_provenance(
     guard_end = gline
     for ln in range(gline, min(max_line, gline + 4) + 1):
         lt = line_toks.get(ln, [])
-        for tk, txt, _d in lt:
+        for tk, txt, _c, _d, _b, _ex in lt:
             if tk == "ID":
                 cond_ids.add(txt)
         guard_end = ln
-        if any(tk == "{" for tk, _txt, _d in lt):
+        if any(tk == "{" for tk, _txt, _c, _d, _b, _ex in lt):
             break
     if var not in cond_ids:
         return (
@@ -412,12 +660,25 @@ def verify_guard_provenance(
     ctoks = line_toks.get(cline, [])
     if not ctoks:
         return None
-    site_depth = ctoks[0][2]
+    site_tok = ctoks[0]
+    for tok in ctoks:
+        if tok[2] == ccol:
+            site_tok = tok
+            break
+    else:
+        for tok in ctoks:
+            if tok[0] != "}":
+                site_tok = tok
+                break
+    site_depth = site_tok[3]
+    site_excl = site_tok[5]
     for ln in range(guard_end + 1, cline):
         lt = line_toks.get(ln, [])
         for k in range(len(lt) - 1):
-            tk, txt, d = lt[k]
-            ntk, _ntxt, _nd = lt[k + 1]
+            tk, txt, _c, d, blk, _ex = lt[k]
+            ntk = lt[k + 1][0]
+            if blk in site_excl:
+                continue
             if d <= site_depth and tk == "ID" and txt == var and ntk in ASSIGN_OPS:
                 return (
                     f"cert #{idx} stale guard after mutation: "
@@ -438,6 +699,9 @@ def verify_provenance(
     sites, line_toks = scan_source_sites(toks)
     mod_certs = [c for c in certs if c.get("module", "") == mod_name]
     emitted_pos: Set[Tuple[str, int, int]] = set()
+    emitted_arith_pos: Set[Tuple[int, int]] = set()
+    emitted_arith_lines: Set[int] = set()
+    instantiated_templates: Set[str] = set()
     for idx, cert in enumerate(mod_certs):
         csha = cert.get("source_sha256", "")
         if csha != actual_sha:
@@ -449,17 +713,42 @@ def verify_provenance(
         err = verify_guard_provenance(cert, idx, line_toks, max_line)
         if err is not None:
             return False, err
-        emitted_pos.add(
-            (str(cert.get("kind", "")), int(cert.get("line", 0)), int(cert.get("col", 0)))
-        )
-    for skind, sline, scol in sites:
-        if (skind, sline, scol) not in emitted_pos:
+        ckind = str(cert.get("kind", ""))
+        cline = int(cert.get("line", 0))
+        ccol = int(cert.get("col", 0))
+        cfn = str(cert.get("fn", ""))
+        if "$" in cfn:
+            instantiated_templates.add(cfn.split("$", 1)[0])
+        emitted_pos.add((ckind, cline, ccol))
+        if ckind in ("arith_safe", "bounded_arith_safe"):
+            emitted_arith_pos.add((cline, ccol))
+            emitted_arith_lines.add(cline)
+    checked_sites = 0
+    for skind, sline, scol, fn_name, is_gen in sites:
+        if is_gen and fn_name not in instantiated_templates:
+            continue
+        checked_sites += 1
+        if skind == "arith_safe":
+            if (sline, scol) not in emitted_arith_pos and sline not in emitted_arith_lines:
+                return (
+                    False,
+                    f"missing certificate for arith_safe site at "
+                    f"{source_path.name}:{sline}:{scol}",
+                )
+        elif skind == "arith_assign":
+            if sline not in emitted_arith_lines:
+                return (
+                    False,
+                    f"missing certificate for arith_safe site at "
+                    f"{source_path.name}:{sline}:{scol}",
+                )
+        elif (skind, sline, scol) not in emitted_pos:
             return (
                 False,
                 f"missing certificate for {skind} site at "
                 f"{source_path.name}:{sline}:{scol}",
             )
-    return True, f"provenance OK ({len(mod_certs)} certs, {len(sites)} indexed sites)"
+    return True, f"provenance OK ({len(mod_certs)} certs, {checked_sites} checked sites)"
 
 
 def ensure_raincore_olean() -> pathlib.Path:
@@ -660,10 +949,44 @@ def run_provenance_tamper_tests() -> int:
             print(f"FAIL [ProvTamper] #4 stale guard not rejected: {msg4}", file=sys.stderr)
             return 1
 
+        arith_src = (
+            "module ProvArithOnly\n"
+            "\n"
+            "fn add_u8(a: u8, b: u8) -> u8 {\n"
+            "    if a <= 100 and b <= 100 {\n"
+            "        return a + b\n"
+            "    }\n"
+            "    return 0\n"
+            "}\n"
+        )
+        arith_path = tdir / "arith_only.rain"
+        arith_cert = tdir / "arith_only.certs.json"
+        arith_path.write_text(arith_src, encoding="utf-8")
+        r5 = subprocess.run(
+            [str(rainc), "check", "--emit-certs", str(arith_cert), str(arith_path)],
+            capture_output=True,
+            text=True,
+        )
+        if r5.returncode != 0:
+            print(f"FAIL [ProvTamper] arith fixture compile failed:\n{r5.stderr}", file=sys.stderr)
+            return 1
+        ok5_clean, _c5, msg5_clean = verify_cert_file(arith_cert, source_path=arith_path)
+        if not ok5_clean:
+            print(f"FAIL [ProvTamper] clean arith fixture rejected: {msg5_clean}", file=sys.stderr)
+            return 1
+        ok5_strip, msg5_strip = verify_provenance([], arith_path)
+        if ok5_strip or "missing certificate for arith_safe" not in msg5_strip:
+            print(
+                f"FAIL [ProvTamper] #5 stripped arith cert not rejected: {msg5_strip}",
+                file=sys.stderr,
+            )
+            return 1
+
         summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
         print(
             f"PASS [ProvTamper] clean fixture verified by provenance + Lean 4 ({summary}); "
-            "4/4 tamper controls rejected (sha256, omitted_site, fabricated_guard, stale_mutation)"
+            "5/5 tamper controls rejected "
+            "(sha256, omitted_site, fabricated_guard, stale_mutation, stripped_arith)"
         )
     return 0
 

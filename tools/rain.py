@@ -2815,7 +2815,13 @@ def run_check(
             if mod != entry_resolved:
                 dep_ifaces = [iface_cache[d] for d in transitive_deps(mod, deps_map)]
                 iface_cache[mod] = ensure_iface(
-                    rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments
+                    rainc,
+                    root,
+                    mod,
+                    dep_ifaces,
+                    pinned,
+                    forbid_comments=forbid_comments,
+                    debug_lines=(emit_certs is not None),
                 )
                 m_args = [str(rainc), "check", "--mode", "obj"] + (["--json"] if as_json else [])
                 if target != "native":
@@ -2893,7 +2899,13 @@ def run_check_targets(
             dep_ifaces = [iface_cache[d] for d in transitive_deps(mod, deps_map)]
             if mod not in iface_cache:
                 iface_cache[mod] = ensure_iface(
-                    rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments
+                    rainc,
+                    root,
+                    mod,
+                    dep_ifaces,
+                    pinned,
+                    forbid_comments=forbid_comments,
+                    debug_lines=(emit_certs is not None),
                 )
             m_args = [str(rainc), "check", "--mode", "obj"] + (["--json"] if as_json else [])
             if target != "native":

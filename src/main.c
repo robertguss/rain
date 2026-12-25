@@ -172,11 +172,23 @@ static Program *parse_iface_source(RainArena *arena, char *src, size_t len, cons
     return iface;
 }
 
+static void hash_origin_file(RainArena *arena, const char *origin, char out_hex[65]) {
+    out_hex[0] = '\0';
+    if (origin == NULL || origin[0] == '\0') { return; }
+    size_t mark = arena->offset_bytes;
+    size_t olen = 0u;
+    char *obuf = read_source_into_arena(arena, origin, &olen);
+    if (obuf != NULL) { rain_sha256_hex((const uint8_t *)obuf, olen, out_hex); }
+    arena->offset_bytes = mark;
+}
+
 static void load_ifaces(RainArena *arena, Program *prog, const CliArgs *cli, DiagList *dl) {
     const char **loaded = NULL;
     if (cli->iface_count > 0u) {
         loaded = (const char **)arena_alloc(
             arena, sizeof(const char *) * (size_t)cli->iface_count);
+        prog->loaded_mod_shas = (LoadedModSha *)arena_alloc(
+            arena, sizeof(LoadedModSha) * (size_t)cli->iface_count);
     }
     uint32_t loaded_count = 0u;
     for (uint32_t i = 0u; i < cli->iface_count; i++) {
@@ -202,6 +214,9 @@ static void load_ifaces(RainArena *arena, Program *prog, const CliArgs *cli, Dia
             }
         }
         loaded[loaded_count++] = iface->module_name;
+        LoadedModSha *ms = &prog->loaded_mod_shas[prog->loaded_mod_sha_count++];
+        snprintf(ms->module_name, sizeof(ms->module_name), "%s", iface->module_name);
+        hash_origin_file(arena, origin, ms->sha256);
         merge_imported_iface(arena, prog, iface, dl);
         if (dl->count != 0u) { return; }
         for (uint32_t m = 0u; m < prog->import_count; m++) {

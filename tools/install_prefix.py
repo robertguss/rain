@@ -88,8 +88,9 @@ def install_prefix(prefix: pathlib.Path, cc: str) -> None:
     std_dst = share_dir / "std"
     src_dst = share_dir / "src"
     runtime_dst = share_dir / "runtime"
+    formal_dst = share_dir / "formal"
 
-    for d in (bin_dir, libexec_dir, tools_dst, std_dst, src_dst, runtime_dst):
+    for d in (bin_dir, libexec_dir, tools_dst, std_dst, src_dst, runtime_dst, formal_dst):
         d.mkdir(parents=True, exist_ok=True)
 
     compile_rainc(cc, libexec_dir / "rainc")
@@ -109,6 +110,9 @@ def install_prefix(prefix: pathlib.Path, cc: str) -> None:
 
     for name in rain.ALL_RUNTIME_NAMES:
         shutil.copy2(REPO_ROOT / "runtime" / name, runtime_dst / name)
+
+    for fname in ("check_certs.py", "RainCore.lean", "baseline.json"):
+        shutil.copy2(REPO_ROOT / "formal" / fname, formal_dst / fname)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         f_dev = pool.submit(

@@ -158,8 +158,83 @@ def check_multimodule_certs(tmp: pathlib.Path, env: dict[str, str]) -> None:
     assert "HttpGateway" in mods and "Http" in mods and "Sort" in mods, mods
     v = run_cmd([sys.executable, "-B", str(CHECK_CERTS), str(out_json)], env)
     assert v.returncode == 0, (v.stdout, v.stderr)
-    iv_src = (REPO / "src" / "interval.c").read_text(encoding="utf-8")
-    assert "cert_count != proved_count || dropped_count != 0u" in iv_src
+    empty_shas = [c for c in certs if not c.get("source_sha256")]
+    assert not empty_shas, f"imported certs missing source_sha256: {empty_shas[:2]}"
+    check_r902_live_drop(tmp, env)
+
+
+def check_r902_live_drop(tmp: pathlib.Path, env: dict[str, str]) -> None:
+    harness = tmp / "test_r902.c"
+    bin_path = tmp / "test_r902"
+    harness.write_text(
+        '#include "interval.c"\n'
+        '#include <assert.h>\n'
+        '#include <stdio.h>\n'
+        '#include <string.h>\n'
+        'int main(void) {\n'
+        '    RainArena arena;\n'
+        '    assert(arena_init(&arena, 1024u * 1024u));\n'
+        '    DiagList dl;\n'
+        '    diag_init(&dl, &arena);\n'
+        '    Program prog = {0};\n'
+        '    snprintf(prog.module_name, sizeof(prog.module_name), "R902Test");\n'
+        '    FILE *fp = tmpfile();\n'
+        '    assert(fp != NULL);\n'
+        '    uint32_t cert_count = 0u, proved_count = 0u, dropped_count = 0u;\n'
+        '    IChecker ic = {0};\n'
+        '    ic.arena = &arena;\n'
+        '    ic.prog = &prog;\n'
+        '    ic.dl = &dl;\n'
+        '    ic.cert_out = fp;\n'
+        '    ic.cert_count = &cert_count;\n'
+        '    ic.proved_count = &proved_count;\n'
+        '    ic.dropped_count = &dropped_count;\n'
+        '    ic.fn_name = "drop_probe";\n'
+        '    IState st = {0};\n'
+        '    st.var_count = 2u;\n'
+        '    st.var_cap = 2u;\n'
+        '    st.vars = (IVar *)arena_alloc(&arena, sizeof(IVar) * 2u);\n'
+        '    st.luf_parent = (int32_t *)arena_alloc(&arena, sizeof(int32_t) * 2u);\n'
+        '    st.luf_delta = (int64_t *)arena_alloc(&arena, sizeof(int64_t) * 2u);\n'
+        '    snprintf(st.vars[0].name, sizeof(st.vars[0].name), "a");\n'
+        '    snprintf(st.vars[1].name, sizeof(st.vars[1].name), "b");\n'
+        '    st.luf_parent[0] = -1;\n'
+        '    st.luf_parent[1] = -1;\n'
+        '    cert_emit_arith(&ic, &st, 10u, 5u, "sub_luf", iv_const(0), iv_const(0), 0, 1);\n'
+        '    assert(proved_count == 1u);\n'
+        '    assert(cert_count == 0u);\n'
+        '    assert(dropped_count == 1u);\n'
+        '    assert(dl.count == 1u);\n'
+        '    assert(strcmp(dl.items[0].code, "R902") == 0);\n'
+        '    assert(dl.items[0].line == 10u);\n'
+        '    assert(dl.items[0].col == 5u);\n'
+        '    assert(cert_count != proved_count || dropped_count != 0u);\n'
+        '    fclose(fp);\n'
+        '    arena_destroy(&arena);\n'
+        '    return 0;\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    sys.path.insert(0, str(REPO / "tools"))
+    import rain as rain_cli
+    cc = os.environ.get("CC", "clang")
+    c_srcs = [
+        str(REPO / "src" / name)
+        for name in rain_cli.SRC_NAMES
+        if name.endswith(".c") and name not in ("main.c", "interval.c")
+    ]
+    comp = run_cmd(
+        [
+            cc, "-std=c17", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined",
+            "-I", str(REPO / "src"),
+            str(harness), *c_srcs, "-lm", "-o", str(bin_path),
+        ],
+        env,
+    )
+    assert comp.returncode == 0, (comp.stdout, comp.stderr)
+    exec_r = run_cmd([str(bin_path)], env)
+    assert exec_r.returncode == 0, (exec_r.stdout, exec_r.stderr)
 
 
 def check_benchmarks_smoke(env: dict[str, str]) -> None:

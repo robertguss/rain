@@ -85,6 +85,12 @@ LOCKED_THEOREMS = [
     "RainCore.wuffs_cert_width_and_index_sound",
     "RainCore.wuffs_cert_subslice_luf_sound",
     "RainCore.tagged_view_matches_probe",
+    "RainCore.owned_nested_drop_frees_all_zero_leak",
+    "RainCore.owned_defer_then_autodrop_idempotent",
+    "RainCore.wuffs_cert_bounded_arith_sound",
+    "RainCore.f32_canon_idempotent",
+    "RainCore.f32_order_key_laws",
+    "RainCore.fixed_array_bounds_sound",
 ]
 
 STRUCTURAL_LEMMAS = {
@@ -435,6 +441,18 @@ def run_tamper_tests(source: str, baseline: Dict[str, Any]) -> int:
             "| e :: rest => e.delta + lufChainSum rest",
             "| e :: rest => -e.delta + lufChainSum rest",
             "flipped LUF edge delta in lufChainSum",
+        ),
+        (
+            "checkBoundedArith",
+            "fitsBoundsBool (aHi + bHi) wLo wHi",
+            "true",
+            "weakened checkBoundedArith upper bound",
+        ),
+        (
+            "dropOwnedTree",
+            "| [], cur => cur.freeLoc buf",
+            "| [], cur => cur",
+            "leaked container buffer in dropOwnedTree",
         ),
     ]
     for dname, old, new, label in mutations:
