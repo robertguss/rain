@@ -10,7 +10,7 @@ import struct
 import subprocess
 import sys
 import tomllib
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 sys.dont_write_bytecode = True
 
