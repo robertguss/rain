@@ -206,14 +206,25 @@ __attribute__((visibility("default"))) void rain_wasm_free(void *ptr) {
     rain_rt_free(ptr);
 }
 
+static int64_t g_wasm_total_allocs;
+
 int64_t rain_wasm_live_allocs(void) {
     return g_wasm_live_blocks;
 }
 
+#ifndef RAIN_RELEASE
+int64_t rain_alloc_count(void) {
+    return g_wasm_total_allocs;
+}
+#endif
+
 void *rain_backend_alloc(size_t size) {
     if (g_rain_core_hooks.alloc_fn != NULL) return g_rain_core_hooks.alloc_fn(size);
     void *p = rain_wasm_raw_alloc(size);
-    if (p != NULL) g_wasm_live_blocks += 1LL;
+    if (p != NULL) {
+        g_wasm_live_blocks += 1LL;
+        g_wasm_total_allocs += 1LL;
+    }
     return p;
 }
 

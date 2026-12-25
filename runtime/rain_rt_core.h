@@ -213,12 +213,18 @@ static inline int rain_sim_net_heal(void) { return 0; }
 static inline int rain_sim_crash_recover(void) { return 0; }
 #endif
 
-#if defined(RAIN_RELEASE) || RAIN_IS_FREESTANDING
+#if defined(RAIN_RELEASE) || (RAIN_IS_FREESTANDING && !defined(RAIN_WASM_RT))
 static inline void rain_alloc_inc(void) {}
 static inline void rain_alloc_dec(void) {}
+static inline int64_t rain_alloc_count(void) { return 0LL; }
+#elif defined(RAIN_WASM_RT)
+static inline void rain_alloc_inc(void) {}
+static inline void rain_alloc_dec(void) {}
+int64_t rain_alloc_count(void);
 #else
 void rain_alloc_inc(void);
 void rain_alloc_dec(void);
+int64_t rain_alloc_count(void);
 #endif
 
 enum { RAIN_ISOLATE_MAX = 32u, RAIN_CLEANUP_MAX = 512u };

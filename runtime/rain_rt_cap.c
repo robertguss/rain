@@ -157,9 +157,16 @@ Rain_Unwind *rain_current_unwind(void) {
 
 #ifndef RAIN_RELEASE
 _Atomic int64_t g_rain_live_allocs = 0LL;
+_Atomic int64_t g_rain_total_allocs = 0LL;
 _Atomic bool g_rain_leak_checked = false;
-void rain_alloc_inc(void) { atomic_fetch_add(&g_rain_live_allocs, 1LL); }
+void rain_alloc_inc(void) {
+    atomic_fetch_add(&g_rain_live_allocs, 1LL);
+    atomic_fetch_add_explicit(&g_rain_total_allocs, 1LL, memory_order_relaxed);
+}
 void rain_alloc_dec(void) { atomic_fetch_sub(&g_rain_live_allocs, 1LL); }
+int64_t rain_alloc_count(void) {
+    return atomic_load_explicit(&g_rain_total_allocs, memory_order_relaxed);
+}
 __attribute__((destructor)) static void rain_leak_dtor(void) {
     if (atomic_exchange(&g_rain_leak_checked, true)) return;
     const char *chk = getenv("RAIN_CHECK_LEAKS");
