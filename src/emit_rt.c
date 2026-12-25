@@ -201,6 +201,39 @@ static uint64_t fn_sig_abi_hash(const FnTypeSig *sig) {
     return h;
 }
 
+static void format_mangle_1(char buf[128], const char *pfx, const char *a0) {
+    int n = snprintf(buf, 128, "%s_%s", pfx, a0);
+    if (n < 0 || n >= 96) {
+        uint64_t h = fnv1a_bytes(fnv1a_bytes(14695981039346656037ULL, pfx), ":");
+        h = fnv1a_bytes(h, a0);
+        snprintf(buf, 128, "%s_H%016llx", pfx, (unsigned long long)h);
+    }
+}
+
+static void format_mangle_2(char buf[128], const char *pfx, const char *a0, const char *a1) {
+    int n = snprintf(buf, 128, "%s_%s_%s", pfx, a0, a1);
+    if (n < 0 || n >= 96) {
+        uint64_t h = fnv1a_bytes(fnv1a_bytes(14695981039346656037ULL, pfx), ":");
+        h = fnv1a_bytes(fnv1a_bytes(h, a0), ":");
+        h = fnv1a_bytes(h, a1);
+        snprintf(buf, 128, "%s_H%016llx", pfx, (unsigned long long)h);
+    }
+}
+
+static const char *mangle_prefix_1(const char *name) {
+    if (strcmp(name, "WireView") == 0) { return "WireView"; }
+    if (strcmp(name, "ExternPtr") == 0) { return "ExternPtr"; }
+    if (strcmp(name, "Arena") == 0) { return "Arena"; }
+    if (strcmp(name, "FrozenArena") == 0) { return "FrozenArena"; }
+    if (strcmp(name, "Pool") == 0) { return "Pool"; }
+    if (strcmp(name, "PoolHandle") == 0) { return "PoolHandle"; }
+    if (strcmp(name, "List") == 0) { return "List"; }
+    if (strcmp(name, "Set") == 0) { return "Set"; }
+    if (strcmp(name, "Handle") == 0) { return "Handle"; }
+    if (strcmp(name, "Cown") == 0) { return "Cown"; }
+    return NULL;
+}
+
 void c_mangle_name(const TypeRef *ty, char buf[128]) {
     assert(ty != NULL);
     assert(buf != NULL);
@@ -214,7 +247,7 @@ void c_mangle_name(const TypeRef *ty, char buf[128]) {
         char a0[128];
         c_mangle_name(ty->arg0, a0);
         uint32_t alen = array_type_len(ty);
-        if (strlen(a0) > 88u) {
+        if (strlen(a0) > 80u) {
             uint64_t h = fnv1a_bytes(14695981039346656037ULL, a0);
             snprintf(buf, 128, "Arr_%u_H%016llx", alen, (unsigned long long)h);
         } else {
@@ -222,50 +255,35 @@ void c_mangle_name(const TypeRef *ty, char buf[128]) {
         }
         return;
     }
-    if (strcmp(ty->name, "Slice") == 0) {
-        strcpy(buf, "Slice");
-        return;
-    }
-    const char *p1 = NULL;
-    if (strcmp(ty->name, "WireView") == 0) { p1 = "WireView"; }
-    else if (strcmp(ty->name, "ExternPtr") == 0) { p1 = "ExternPtr"; }
-    else if (strcmp(ty->name, "Arena") == 0) { p1 = "Arena"; }
-    else if (strcmp(ty->name, "FrozenArena") == 0) { p1 = "FrozenArena"; }
-    else if (strcmp(ty->name, "Pool") == 0) { p1 = "Pool"; }
-    else if (strcmp(ty->name, "PoolHandle") == 0) { p1 = "PoolHandle"; }
-    else if (strcmp(ty->name, "List") == 0) { p1 = "List"; }
-    else if (strcmp(ty->name, "Set") == 0) { p1 = "Set"; }
-    else if (strcmp(ty->name, "Handle") == 0) { p1 = "Handle"; }
-    else if (strcmp(ty->name, "Cown") == 0) { p1 = "Cown"; }
+    if (strcmp(ty->name, "Slice") == 0) { strcpy(buf, "Slice"); return; }
+    const char *p1 = mangle_prefix_1(ty->name);
     if (p1 != NULL && ty->arg0 != NULL) {
         char a0[128];
         c_mangle_name(ty->arg0, a0);
-        snprintf(buf, 128, "%s_%s", p1, a0);
+        format_mangle_1(buf, p1, a0);
         return;
     }
-    if (strcmp(ty->name, "Map") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
-        char a0[128];
-        char a1[128];
+    if ((strcmp(ty->name, "Map") == 0 || strcmp(ty->name, "Result") == 0) &&
+        ty->arg0 != NULL && ty->arg1 != NULL) {
+        char a0[128], a1[128];
         c_mangle_name(ty->arg0, a0);
         c_mangle_name(ty->arg1, a1);
-        snprintf(buf, 128, "Map_%s_%s", a0, a1);
-        return;
-    }
-    if (strcmp(ty->name, "Result") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
-        char a0[128];
-        char a1[128];
-        c_mangle_name(ty->arg0, a0);
-        c_mangle_name(ty->arg1, a1);
-        snprintf(buf, 128, "Res_%s_%s", a0, a1);
+        format_mangle_2(buf, ty->name[0] == 'M' ? "Map" : "Res", a0, a1);
         return;
     }
     if (strchr(ty->name, '$') == NULL && strchr(ty->name, '_') == NULL &&
-        strchr(ty->name, 'Z') == NULL && strcmp(ty->name, "Res") != 0) {
+        strchr(ty->name, 'Z') == NULL && strcmp(ty->name, "Res") != 0 &&
+        strlen(ty->name) < 96u) {
         snprintf(buf, 128, "%s", ty->name);
         return;
     }
     char esc[112];
     z_escape(ty->name, esc, sizeof(esc));
+    if (strlen(esc) >= 92u) {
+        uint64_t h = fnv1a_bytes(14695981039346656037ULL, ty->name);
+        snprintf(buf, 128, "ZUH%016llx", (unsigned long long)h);
+        return;
+    }
     snprintf(buf, 128, "ZU%s", esc);
 }
 
@@ -290,35 +308,26 @@ void c_type_name(const TypeRef *ty, char buf[128]) {
         strcpy(buf, storage_width_c_type(storage_width_by_name(ty->name)));
         return;
     }
-    const char *p1 = NULL;
-    if (strcmp(ty->name, "Arena") == 0) { p1 = "Rain_Arena"; }
-    else if (strcmp(ty->name, "FrozenArena") == 0) { p1 = "Rain_FrozenArena"; }
-    else if (strcmp(ty->name, "Pool") == 0) { p1 = "Rain_Pool"; }
-    else if (strcmp(ty->name, "PoolHandle") == 0) { p1 = "Rain_PoolHandle"; }
-    else if (strcmp(ty->name, "List") == 0) { p1 = "Rain_List"; }
-    else if (strcmp(ty->name, "Set") == 0) { p1 = "Rain_Set"; }
-    else if (strcmp(ty->name, "Handle") == 0) { p1 = "Rain_Handle"; }
-    else if (strcmp(ty->name, "Cown") == 0) { p1 = "Rain_Cown"; }
-    if (p1 != NULL && ty->arg0 != NULL) {
-        char a0[128];
-        c_mangle_name(ty->arg0, a0);
-        snprintf(buf, 128, "%s_%s", p1, a0);
+    if ((strcmp(ty->name, "Arena") == 0 || strcmp(ty->name, "FrozenArena") == 0 ||
+         strcmp(ty->name, "Pool") == 0 || strcmp(ty->name, "PoolHandle") == 0 ||
+         strcmp(ty->name, "List") == 0 || strcmp(ty->name, "Set") == 0 ||
+         strcmp(ty->name, "Handle") == 0 || strcmp(ty->name, "Cown") == 0) &&
+        ty->arg0 != NULL) {
+        char m[128];
+        c_mangle_name(ty, m);
+        snprintf(buf, 128, "Rain_%s", m);
         return;
     }
     if (strcmp(ty->name, "Map") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
-        char a0[128];
-        char a1[128];
-        c_mangle_name(ty->arg0, a0);
-        c_mangle_name(ty->arg1, a1);
-        snprintf(buf, 128, "Rain_Map_%s_%s", a0, a1);
+        char m[128];
+        c_mangle_name(ty, m);
+        snprintf(buf, 128, "Rain_%s", m);
         return;
     }
     if (strcmp(ty->name, "Result") == 0 && ty->arg0 != NULL && ty->arg1 != NULL) {
-        char a0[128];
-        char a1[128];
-        c_mangle_name(ty->arg0, a0);
-        c_mangle_name(ty->arg1, a1);
-        snprintf(buf, 128, "RainRes_%s_%s", a0, a1);
+        char m[128];
+        c_mangle_name(ty, m);
+        snprintf(buf, 128, "Rain%s", m);
         return;
     }
     c_sym_ident(ty->name, "Rain_", "RainG_", buf, 128);
@@ -704,25 +713,10 @@ static void scan_type_arenas(TypeCollector *tc, const TypeRef *ty) {
 
 static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t count, bool emit_res);
 
-static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
-    if (e == NULL) { return; }
-    if (emit_res) { emit_result_typedef(tc, e->resolved_type); }
-    else { scan_type_arenas(tc, e->resolved_type); }
-    if (e->kind == EX_FIELD) { scan_expr_types(tc, e->u.field.base, emit_res); }
-    else if (e->kind == EX_INDEX) {
-        scan_expr_types(tc, e->u.index_expr.base, emit_res);
-        scan_expr_types(tc, e->u.index_expr.index, emit_res);
-    } else if (e->kind == EX_SUBSLICE) {
-        scan_expr_types(tc, e->u.subslice.base, emit_res);
-        scan_expr_types(tc, e->u.subslice.start, emit_res);
-        scan_expr_types(tc, e->u.subslice.end, emit_res);
-    } else if (e->kind == EX_UNARY) { scan_expr_types(tc, e->u.unary.operand, emit_res); }
-    else if (e->kind == EX_BINARY) {
-        scan_expr_types(tc, e->u.binary.lhs, emit_res);
-        scan_expr_types(tc, e->u.binary.rhs, emit_res);
-    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
-        scan_expr_types(tc, e->u.wrap.inner, emit_res);
-    } else if (e->kind == EX_CALL) {
+static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res);
+
+static void scan_expr_types_compound(TypeCollector *tc, const Expr *e, bool emit_res) {
+    if (e->kind == EX_CALL) {
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             scan_expr_types(tc, e->u.call.args[i].expr, emit_res);
         }
@@ -738,19 +732,11 @@ static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
         for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
             scan_expr_types(tc, e->u.array_lit.elems[i], emit_res);
         }
-    } else if (e->kind == EX_ARRAY_REPEAT) {
-        scan_expr_types(tc, e->u.array_repeat.value, emit_res);
-        scan_expr_types(tc, e->u.array_repeat.count_expr, emit_res);
     } else if (e->kind == EX_WHEN) {
         for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
             scan_block_types(tc, e->u.when_ex.arms[a].body,
                              e->u.when_ex.arms[a].body_count, emit_res);
         }
-    } else if (e->kind == EX_ISOLATE) {
-        scan_block_types(tc, e->u.isolate_ex.body, e->u.isolate_ex.body_count, emit_res);
-    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
-        Stmt *bs = e->u.branch_stmt;
-        scan_block_types(tc, &bs, 1u, emit_res);
     } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
         const ClosureData *cd = e->u.closure;
         for (uint32_t i = 0u; i < cd->param_count; i++) {
@@ -763,63 +749,124 @@ static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
     }
 }
 
-static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t count, bool emit_res) {
-    for (uint32_t i = 0u; i < count; i++) {
-        const Stmt *st = stmts[i];
-        if (st->kind == ST_LET) {
+static void scan_expr_types(TypeCollector *tc, const Expr *e, bool emit_res) {
+    if (e == NULL) { return; }
+    if (emit_res) { emit_result_typedef(tc, e->resolved_type); }
+    else { scan_type_arenas(tc, e->resolved_type); }
+    switch (e->kind) {
+        case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_UNIT: case EX_STR:
+        case EX_TYPE_ARG: case EX_VAR: case EX_FN_REF:
+            return;
+        case EX_FIELD: scan_expr_types(tc, e->u.field.base, emit_res); return;
+        case EX_INDEX:
+            scan_expr_types(tc, e->u.index_expr.base, emit_res);
+            scan_expr_types(tc, e->u.index_expr.index, emit_res);
+            return;
+        case EX_SUBSLICE:
+            scan_expr_types(tc, e->u.subslice.base, emit_res);
+            scan_expr_types(tc, e->u.subslice.start, emit_res);
+            scan_expr_types(tc, e->u.subslice.end, emit_res);
+            return;
+        case EX_UNARY: scan_expr_types(tc, e->u.unary.operand, emit_res); return;
+        case EX_BINARY:
+            scan_expr_types(tc, e->u.binary.lhs, emit_res);
+            scan_expr_types(tc, e->u.binary.rhs, emit_res);
+            return;
+        case EX_TRY: case EX_OK: case EX_ERR:
+            scan_expr_types(tc, e->u.wrap.inner, emit_res);
+            return;
+        case EX_ARRAY_REPEAT:
+            scan_expr_types(tc, e->u.array_repeat.value, emit_res);
+            scan_expr_types(tc, e->u.array_repeat.count_expr, emit_res);
+            return;
+        case EX_ISOLATE:
+            scan_block_types(tc, e->u.isolate_ex.body, e->u.isolate_ex.body_count, emit_res);
+            return;
+        case EX_IF: case EX_MATCH:
+            if (e->u.branch_stmt != NULL) {
+                Stmt *bs = e->u.branch_stmt;
+                scan_block_types(tc, &bs, 1u, emit_res);
+            }
+            return;
+        case EX_CALL: case EX_STRUCT_LIT: case EX_ENUM_LIT:
+        case EX_ARRAY_LIT: case EX_WHEN: case EX_CLOSURE:
+            scan_expr_types_compound(tc, e, emit_res);
+            return;
+    }
+}
+
+static void scan_stmt_types(TypeCollector *tc, const Stmt *st, bool emit_res) {
+    switch (st->kind) {
+        case ST_LET:
             if (emit_res) { emit_result_typedef(tc, st->u.let_st.inferred_type); }
             else { scan_type_arenas(tc, st->u.let_st.inferred_type); }
             scan_expr_types(tc, st->u.let_st.init, emit_res);
-        }
-        else if (st->kind == ST_UNPACK) { scan_expr_types(tc, st->u.unpack_st.init, emit_res); }
-        else if (st->kind == ST_ASSIGN) {
+            return;
+        case ST_UNPACK: scan_expr_types(tc, st->u.unpack_st.init, emit_res); return;
+        case ST_ASSIGN:
             scan_expr_types(tc, st->u.assign_st.lhs, emit_res);
             scan_expr_types(tc, st->u.assign_st.value, emit_res);
-        } else if (st->kind == ST_DISCARD) {
-            scan_expr_types(tc, st->u.discard_st.value, emit_res);
-        } else if (st->kind == ST_RETURN) { scan_expr_types(tc, st->u.ret_st.value, emit_res); }
-        else if (st->kind == ST_CALL) { scan_expr_types(tc, st->u.call_st.call_expr, emit_res); }
-        else if (st->kind == ST_IF) {
+            return;
+        case ST_DISCARD: scan_expr_types(tc, st->u.discard_st.value, emit_res); return;
+        case ST_RETURN: scan_expr_types(tc, st->u.ret_st.value, emit_res); return;
+        case ST_CALL: scan_expr_types(tc, st->u.call_st.call_expr, emit_res); return;
+        case ST_YIELD: scan_expr_types(tc, st->u.yield_st.value, emit_res); return;
+        case ST_BREAK: case ST_CONTINUE: case ST_DEFER: case ST_RETRY: return;
+        case ST_IF:
             scan_expr_types(tc, st->u.if_st.cond, emit_res);
             scan_block_types(tc, st->u.if_st.then_stmts, st->u.if_st.then_count, emit_res);
             scan_block_types(tc, st->u.if_st.else_stmts, st->u.if_st.else_count, emit_res);
-        } else if (st->kind == ST_WHILE) {
+            return;
+        case ST_WHILE:
             scan_expr_types(tc, st->u.while_st.cond, emit_res);
             scan_block_types(tc, st->u.while_st.body, st->u.while_st.body_count, emit_res);
-        } else if (st->kind == ST_FOR_RANGE) {
+            return;
+        case ST_FOR_RANGE:
             scan_expr_types(tc, st->u.for_range_st.start, emit_res);
             scan_expr_types(tc, st->u.for_range_st.end, emit_res);
             scan_block_types(tc, st->u.for_range_st.body, st->u.for_range_st.body_count, emit_res);
-        } else if (st->kind == ST_FOR_EACH) {
+            return;
+        case ST_FOR_EACH:
             scan_expr_types(tc, st->u.for_each_st.iter, emit_res);
             scan_block_types(tc, st->u.for_each_st.body, st->u.for_each_st.body_count, emit_res);
-        } else if (st->kind == ST_MATCH) {
+            return;
+        case ST_MATCH:
             scan_expr_types(tc, st->u.match_st.scrutinee, emit_res);
             for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
                 scan_block_types(tc, st->u.match_st.arms[a].body,
                                  st->u.match_st.arms[a].body_count, emit_res);
             }
-        } else if (st->kind == ST_WITH) {
+            return;
+        case ST_WITH:
             scan_expr_types(tc, st->u.with_st.init, emit_res);
             scan_block_types(tc, st->u.with_st.body, st->u.with_st.body_count, emit_res);
-        } else if (st->kind == ST_WITH_COWN) {
+            return;
+        case ST_WITH_COWN:
             scan_expr_types(tc, st->u.with_cown_st.init, emit_res);
             if (!emit_res) { scan_type_arenas(tc, st->u.with_cown_st.cown_type); }
             scan_block_types(tc, st->u.with_cown_st.body, st->u.with_cown_st.body_count, emit_res);
-        } else if (st->kind == ST_YIELD) {
-            scan_expr_types(tc, st->u.yield_st.value, emit_res);
-        } else if (st->kind == ST_WHEN) {
+            return;
+        case ST_WHEN:
             for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
                 scan_block_types(tc, st->u.when_st.arms[a].body,
                                  st->u.when_st.arms[a].body_count, emit_res);
             }
-        } else if (st->kind == ST_SCOPE) {
+            return;
+        case ST_SCOPE:
             scan_block_types(tc, st->u.scope_st.body, st->u.scope_st.body_count, emit_res);
-        } else if (st->kind == ST_SPAWN) {
+            return;
+        case ST_SPAWN:
             scan_block_types(tc, st->u.spawn_st->body, st->u.spawn_st->body_count, emit_res);
-        } else if (st->kind == ST_HANDLE) {
+            return;
+        case ST_HANDLE:
             scan_block_types(tc, st->u.handle_st.body, st->u.handle_st.body_count, emit_res);
-        }
+            return;
+    }
+}
+
+static void scan_block_types(TypeCollector *tc, Stmt *const *stmts, uint32_t count, bool emit_res) {
+    for (uint32_t i = 0u; i < count; i++) {
+        scan_stmt_types(tc, stmts[i], emit_res);
     }
 }
 

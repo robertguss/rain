@@ -758,63 +758,92 @@ static void scan_gen_bounds_stmt(const Program *prog, const FnDef *fn, GenVarSco
                                  const Stmt *st, DiagList *dl);
 
 static void scan_gen_bounds_expr(const Program *prog, const FnDef *fn, GenVarScope *gs,
+                                 const Expr *e, DiagList *dl);
+
+static void scan_gen_bounds_call(const Program *prog, const FnDef *fn, GenVarScope *gs,
+                                 const Expr *e, DiagList *dl) {
+    check_gen_call_bounds(prog, fn, gs, e, dl);
+    const char *mod = e->u.call.callee_mod;
+    const char *name = e->u.call.callee;
+    const FnTypeSig *local = mod[0] == '\0' ? scoped_callback(fn, gs, name) : NULL;
+    const FnDef *callee = local == NULL ? find_fn_def(prog, mod, name) : NULL;
+    for (uint32_t a = 0u; a < e->u.call.arg_count; a++) {
+        const Expr *arg = e->u.call.args[a].expr;
+        if (arg->kind != EX_CLOSURE) {
+            scan_gen_bounds_expr(prog, fn, gs, arg, dl);
+            continue;
+        }
+        const TypeRef *pt = NULL;
+        if (local != NULL && a < local->param_count) { pt = local->param_types[a]; }
+        if (callee != NULL && a < callee->param_count) { pt = callee->params[a].type_ref; }
+        GenClosureCtx ctx = {pt != NULL ? pt->fn_sig : NULL, callee, e};
+        scan_gen_closure(prog, fn, gs, arg, ctx, dl);
+    }
+}
+
+static void scan_gen_bounds_expr(const Program *prog, const FnDef *fn, GenVarScope *gs,
                                  const Expr *e, DiagList *dl) {
     assert(prog != NULL);
     assert(fn != NULL);
     if (e == NULL) { return; }
-    if (e->kind == EX_CALL) {
-        check_gen_call_bounds(prog, fn, gs, e, dl);
-        const char *mod = e->u.call.callee_mod;
-        const char *name = e->u.call.callee;
-        const FnTypeSig *local = mod[0] == '\0' ? scoped_callback(fn, gs, name) : NULL;
-        const FnDef *callee = local == NULL ? find_fn_def(prog, mod, name) : NULL;
-        for (uint32_t a = 0u; a < e->u.call.arg_count; a++) {
-            const Expr *arg = e->u.call.args[a].expr;
-            if (arg->kind != EX_CLOSURE) {
-                scan_gen_bounds_expr(prog, fn, gs, arg, dl);
-                continue;
+    switch (e->kind) {
+        case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_UNIT: case EX_STR:
+        case EX_TYPE_ARG: case EX_VAR: case EX_FN_REF:
+            return;
+        case EX_CALL: scan_gen_bounds_call(prog, fn, gs, e, dl); return;
+        case EX_CLOSURE: scan_gen_closure(prog, fn, gs, e, (GenClosureCtx){0}, dl); return;
+        case EX_FIELD: scan_gen_bounds_expr(prog, fn, gs, e->u.field.base, dl); return;
+        case EX_INDEX:
+            scan_gen_bounds_expr(prog, fn, gs, e->u.index_expr.base, dl);
+            scan_gen_bounds_expr(prog, fn, gs, e->u.index_expr.index, dl);
+            return;
+        case EX_SUBSLICE:
+            scan_gen_bounds_expr(prog, fn, gs, e->u.subslice.base, dl);
+            scan_gen_bounds_expr(prog, fn, gs, e->u.subslice.start, dl);
+            scan_gen_bounds_expr(prog, fn, gs, e->u.subslice.end, dl);
+            return;
+        case EX_BINARY:
+            scan_gen_bounds_expr(prog, fn, gs, e->u.binary.lhs, dl);
+            scan_gen_bounds_expr(prog, fn, gs, e->u.binary.rhs, dl);
+            return;
+        case EX_UNARY: scan_gen_bounds_expr(prog, fn, gs, e->u.unary.operand, dl); return;
+        case EX_TRY: case EX_OK: case EX_ERR:
+            scan_gen_bounds_expr(prog, fn, gs, e->u.wrap.inner, dl);
+            return;
+        case EX_STRUCT_LIT:
+            for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
+                scan_gen_bounds_expr(prog, fn, gs, e->u.slit.inits[i].value, dl);
             }
-            const TypeRef *pt = NULL;
-            if (local != NULL && a < local->param_count) { pt = local->param_types[a]; }
-            if (callee != NULL && a < callee->param_count) { pt = callee->params[a].type_ref; }
-            GenClosureCtx ctx = {pt != NULL ? pt->fn_sig : NULL, callee, e};
-            scan_gen_closure(prog, fn, gs, arg, ctx, dl);
-        }
-    } else if (e->kind == EX_CLOSURE) {
-        scan_gen_closure(prog, fn, gs, e, (GenClosureCtx){0}, dl);
-    } else if (e->kind == EX_FIELD) {
-        scan_gen_bounds_expr(prog, fn, gs, e->u.field.base, dl);
-    } else if (e->kind == EX_INDEX) {
-        scan_gen_bounds_expr(prog, fn, gs, e->u.index_expr.base, dl);
-        scan_gen_bounds_expr(prog, fn, gs, e->u.index_expr.index, dl);
-    } else if (e->kind == EX_SUBSLICE) {
-        scan_gen_bounds_expr(prog, fn, gs, e->u.subslice.base, dl);
-        scan_gen_bounds_expr(prog, fn, gs, e->u.subslice.start, dl);
-        scan_gen_bounds_expr(prog, fn, gs, e->u.subslice.end, dl);
-    } else if (e->kind == EX_BINARY) {
-        scan_gen_bounds_expr(prog, fn, gs, e->u.binary.lhs, dl);
-        scan_gen_bounds_expr(prog, fn, gs, e->u.binary.rhs, dl);
-    } else if (e->kind == EX_UNARY) {
-        scan_gen_bounds_expr(prog, fn, gs, e->u.unary.operand, dl);
-    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
-        scan_gen_bounds_expr(prog, fn, gs, e->u.wrap.inner, dl);
-    } else if (e->kind == EX_STRUCT_LIT) {
-        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
-            scan_gen_bounds_expr(prog, fn, gs, e->u.slit.inits[i].value, dl);
-        }
-    } else if (e->kind == EX_ENUM_LIT) {
-        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
-            scan_gen_bounds_expr(prog, fn, gs, e->u.elit.args[i], dl);
-        }
-    } else if (e->kind == EX_ISOLATE) {
-        scan_gen_bounds_block(prog, fn, gs, e->u.isolate_ex.body, e->u.isolate_ex.body_count, dl);
-    } else if (e->kind == EX_WHEN) {
-        for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
-            scan_gen_bounds_block(prog, fn, gs, e->u.when_ex.arms[a].body,
-                                  e->u.when_ex.arms[a].body_count, dl);
-        }
-    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
-        scan_gen_bounds_stmt(prog, fn, gs, e->u.branch_stmt, dl);
+            return;
+        case EX_ENUM_LIT:
+            for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
+                scan_gen_bounds_expr(prog, fn, gs, e->u.elit.args[i], dl);
+            }
+            return;
+        case EX_ARRAY_LIT:
+            for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+                scan_gen_bounds_expr(prog, fn, gs, e->u.array_lit.elems[i], dl);
+            }
+            return;
+        case EX_ARRAY_REPEAT:
+            scan_gen_bounds_expr(prog, fn, gs, e->u.array_repeat.value, dl);
+            scan_gen_bounds_expr(prog, fn, gs, e->u.array_repeat.count_expr, dl);
+            return;
+        case EX_ISOLATE:
+            scan_gen_bounds_block(prog, fn, gs, e->u.isolate_ex.body,
+                                  e->u.isolate_ex.body_count, dl);
+            return;
+        case EX_WHEN:
+            for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
+                scan_gen_bounds_block(prog, fn, gs, e->u.when_ex.arms[a].body,
+                                      e->u.when_ex.arms[a].body_count, dl);
+            }
+            return;
+        case EX_IF: case EX_MATCH:
+            if (e->u.branch_stmt != NULL) {
+                scan_gen_bounds_stmt(prog, fn, gs, e->u.branch_stmt, dl);
+            }
+            return;
     }
 }
 
@@ -884,49 +913,57 @@ static void scan_gen_let(const Program *prog, const FnDef *fn, GenVarScope *gs,
 static void scan_gen_bounds_stmt(const Program *prog, const FnDef *fn, GenVarScope *gs,
                                  const Stmt *st, DiagList *dl) {
     assert(st != NULL);
-    if (st->kind == ST_LET) {
-        scan_gen_let(prog, fn, gs, st, dl);
-    } else if (st->kind == ST_UNPACK) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.unpack_st.init, dl);
-    } else if (st->kind == ST_ASSIGN) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.assign_st.lhs, dl);
-        scan_gen_bounds_expr(prog, fn, gs, st->u.assign_st.value, dl);
-    } else if (st->kind == ST_DISCARD) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.discard_st.value, dl);
-    } else if (st->kind == ST_RETURN) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.ret_st.value, dl);
-    } else if (st->kind == ST_CALL) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.call_st.call_expr, dl);
-    } else if (st->kind == ST_YIELD) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.yield_st.value, dl);
-    } else if (st->kind == ST_IF) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.if_st.cond, dl);
-        scan_gen_bounds_block(prog, fn, gs, st->u.if_st.then_stmts, st->u.if_st.then_count, dl);
-        scan_gen_bounds_block(prog, fn, gs, st->u.if_st.else_stmts, st->u.if_st.else_count, dl);
-    } else if (st->kind == ST_WHILE) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.while_st.cond, dl);
-        scan_gen_bounds_block(prog, fn, gs, st->u.while_st.body, st->u.while_st.body_count, dl);
-    } else if (st->kind == ST_FOR_RANGE) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.for_range_st.start, dl);
-        scan_gen_bounds_expr(prog, fn, gs, st->u.for_range_st.end, dl);
-        uint32_t mark = gs->count;
-        gscope_add(gs, st->u.for_range_st.var_name, NULL, NULL);
-        scan_gen_bounds_block(prog, fn, gs, st->u.for_range_st.body,
-                              st->u.for_range_st.body_count, dl);
-        gs->count = mark;
-    } else if (st->kind == ST_FOR_EACH) {
-        scan_gen_bounds_expr(prog, fn, gs, st->u.for_each_st.iter, dl);
-        uint32_t mark = gs->count;
-        const char *elem = find_var_elem_tparam(fn, gs, st->u.for_each_st.iter);
-        if (st->u.for_each_st.has_index) {
-            gscope_add(gs, st->u.for_each_st.index_name, NULL, NULL);
+    switch (st->kind) {
+        case ST_LET: scan_gen_let(prog, fn, gs, st, dl); return;
+        case ST_UNPACK: scan_gen_bounds_expr(prog, fn, gs, st->u.unpack_st.init, dl); return;
+        case ST_ASSIGN:
+            scan_gen_bounds_expr(prog, fn, gs, st->u.assign_st.lhs, dl);
+            scan_gen_bounds_expr(prog, fn, gs, st->u.assign_st.value, dl);
+            return;
+        case ST_DISCARD: scan_gen_bounds_expr(prog, fn, gs, st->u.discard_st.value, dl); return;
+        case ST_RETURN: scan_gen_bounds_expr(prog, fn, gs, st->u.ret_st.value, dl); return;
+        case ST_CALL: scan_gen_bounds_expr(prog, fn, gs, st->u.call_st.call_expr, dl); return;
+        case ST_YIELD: scan_gen_bounds_expr(prog, fn, gs, st->u.yield_st.value, dl); return;
+        case ST_IF:
+            scan_gen_bounds_expr(prog, fn, gs, st->u.if_st.cond, dl);
+            scan_gen_bounds_block(prog, fn, gs, st->u.if_st.then_stmts,
+                                  st->u.if_st.then_count, dl);
+            scan_gen_bounds_block(prog, fn, gs, st->u.if_st.else_stmts,
+                                  st->u.if_st.else_count, dl);
+            return;
+        case ST_WHILE:
+            scan_gen_bounds_expr(prog, fn, gs, st->u.while_st.cond, dl);
+            scan_gen_bounds_block(prog, fn, gs, st->u.while_st.body, st->u.while_st.body_count, dl);
+            return;
+        case ST_FOR_RANGE: {
+            scan_gen_bounds_expr(prog, fn, gs, st->u.for_range_st.start, dl);
+            scan_gen_bounds_expr(prog, fn, gs, st->u.for_range_st.end, dl);
+            uint32_t mark = gs->count;
+            gscope_add(gs, st->u.for_range_st.var_name, NULL, NULL);
+            scan_gen_bounds_block(prog, fn, gs, st->u.for_range_st.body,
+                                  st->u.for_range_st.body_count, dl);
+            gs->count = mark;
+            return;
         }
-        gscope_add(gs, st->u.for_each_st.item_name, elem, NULL);
-        scan_gen_bounds_block(prog, fn, gs, st->u.for_each_st.body,
-                              st->u.for_each_st.body_count, dl);
-        gs->count = mark;
-    } else {
-        scan_gen_bounds_ctrl(prog, fn, gs, st, dl);
+        case ST_FOR_EACH: {
+            scan_gen_bounds_expr(prog, fn, gs, st->u.for_each_st.iter, dl);
+            uint32_t mark = gs->count;
+            const char *elem = find_var_elem_tparam(fn, gs, st->u.for_each_st.iter);
+            if (st->u.for_each_st.has_index) {
+                gscope_add(gs, st->u.for_each_st.index_name, NULL, NULL);
+            }
+            gscope_add(gs, st->u.for_each_st.item_name, elem, NULL);
+            scan_gen_bounds_block(prog, fn, gs, st->u.for_each_st.body,
+                                  st->u.for_each_st.body_count, dl);
+            gs->count = mark;
+            return;
+        }
+        case ST_BREAK: case ST_CONTINUE: case ST_DEFER: case ST_RETRY:
+            return;
+        case ST_MATCH: case ST_WITH: case ST_WITH_COWN: case ST_WHEN:
+        case ST_SCOPE: case ST_SPAWN: case ST_HANDLE:
+            scan_gen_bounds_ctrl(prog, fn, gs, st, dl);
+            return;
     }
 }
 

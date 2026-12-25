@@ -81,8 +81,9 @@ static void jlist_collect_type(JsonEmitList *jl, const Program *prog, const Type
 static void jlist_scan_block(JsonEmitList *jl, const Program *prog, Stmt *const *stmts,
                              uint32_t count);
 
-static void jlist_scan_expr(JsonEmitList *jl, const Program *prog, const Expr *e) {
-    if (e == NULL) { return; }
+static void jlist_scan_expr(JsonEmitList *jl, const Program *prog, const Expr *e);
+
+static void jlist_scan_expr_list(JsonEmitList *jl, const Program *prog, const Expr *e) {
     if (e->kind == EX_CALL) {
         const char *c = e->u.call.callee;
         if (e->u.call.callee_mod[0] == '\0' && strcmp(c, "__json_to") == 0 &&
@@ -95,22 +96,6 @@ static void jlist_scan_expr(JsonEmitList *jl, const Program *prog, const Expr *e
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             jlist_scan_expr(jl, prog, e->u.call.args[i].expr);
         }
-    } else if (e->kind == EX_FIELD) {
-        jlist_scan_expr(jl, prog, e->u.field.base);
-    } else if (e->kind == EX_INDEX) {
-        jlist_scan_expr(jl, prog, e->u.index_expr.base);
-        jlist_scan_expr(jl, prog, e->u.index_expr.index);
-    } else if (e->kind == EX_SUBSLICE) {
-        jlist_scan_expr(jl, prog, e->u.subslice.base);
-        jlist_scan_expr(jl, prog, e->u.subslice.start);
-        jlist_scan_expr(jl, prog, e->u.subslice.end);
-    } else if (e->kind == EX_UNARY) {
-        jlist_scan_expr(jl, prog, e->u.unary.operand);
-    } else if (e->kind == EX_BINARY) {
-        jlist_scan_expr(jl, prog, e->u.binary.lhs);
-        jlist_scan_expr(jl, prog, e->u.binary.rhs);
-    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
-        jlist_scan_expr(jl, prog, e->u.wrap.inner);
     } else if (e->kind == EX_STRUCT_LIT) {
         for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
             jlist_scan_expr(jl, prog, e->u.slit.inits[i].value);
@@ -123,73 +108,130 @@ static void jlist_scan_expr(JsonEmitList *jl, const Program *prog, const Expr *e
         for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
             jlist_scan_expr(jl, prog, e->u.array_lit.elems[i]);
         }
-    } else if (e->kind == EX_ARRAY_REPEAT) {
-        jlist_scan_expr(jl, prog, e->u.array_repeat.value);
     } else if (e->kind == EX_WHEN) {
         for (uint32_t a = 0u; a < e->u.when_ex.arm_count; a++) {
             jlist_scan_block(jl, prog, e->u.when_ex.arms[a].body, e->u.when_ex.arms[a].body_count);
         }
-    } else if (e->kind == EX_ISOLATE) {
-        jlist_scan_block(jl, prog, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
-    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
-        Stmt *bs = e->u.branch_stmt;
-        jlist_scan_block(jl, prog, &bs, 1u);
-    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
-        jlist_scan_block(jl, prog, e->u.closure->body, e->u.closure->body_count);
+    }
+}
+
+static void jlist_scan_expr(JsonEmitList *jl, const Program *prog, const Expr *e) {
+    if (e == NULL) { return; }
+    switch (e->kind) {
+        case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_UNIT: case EX_STR:
+        case EX_TYPE_ARG: case EX_VAR: case EX_FN_REF:
+            return;
+        case EX_FIELD: jlist_scan_expr(jl, prog, e->u.field.base); return;
+        case EX_INDEX:
+            jlist_scan_expr(jl, prog, e->u.index_expr.base);
+            jlist_scan_expr(jl, prog, e->u.index_expr.index);
+            return;
+        case EX_SUBSLICE:
+            jlist_scan_expr(jl, prog, e->u.subslice.base);
+            jlist_scan_expr(jl, prog, e->u.subslice.start);
+            jlist_scan_expr(jl, prog, e->u.subslice.end);
+            return;
+        case EX_UNARY: jlist_scan_expr(jl, prog, e->u.unary.operand); return;
+        case EX_BINARY:
+            jlist_scan_expr(jl, prog, e->u.binary.lhs);
+            jlist_scan_expr(jl, prog, e->u.binary.rhs);
+            return;
+        case EX_TRY: case EX_OK: case EX_ERR:
+            jlist_scan_expr(jl, prog, e->u.wrap.inner);
+            return;
+        case EX_ARRAY_REPEAT:
+            jlist_scan_expr(jl, prog, e->u.array_repeat.value);
+            jlist_scan_expr(jl, prog, e->u.array_repeat.count_expr);
+            return;
+        case EX_ISOLATE:
+            jlist_scan_block(jl, prog, e->u.isolate_ex.body, e->u.isolate_ex.body_count);
+            return;
+        case EX_IF: case EX_MATCH:
+            if (e->u.branch_stmt != NULL) {
+                Stmt *bs = e->u.branch_stmt;
+                jlist_scan_block(jl, prog, &bs, 1u);
+            }
+            return;
+        case EX_CLOSURE:
+            if (e->u.closure != NULL) {
+                jlist_scan_block(jl, prog, e->u.closure->body, e->u.closure->body_count);
+            }
+            return;
+        case EX_CALL: case EX_STRUCT_LIT: case EX_ENUM_LIT:
+        case EX_ARRAY_LIT: case EX_WHEN:
+            jlist_scan_expr_list(jl, prog, e);
+            return;
+    }
+}
+
+static void jlist_scan_stmt(JsonEmitList *jl, const Program *prog, const Stmt *st) {
+    switch (st->kind) {
+        case ST_LET: jlist_scan_expr(jl, prog, st->u.let_st.init); return;
+        case ST_UNPACK: jlist_scan_expr(jl, prog, st->u.unpack_st.init); return;
+        case ST_ASSIGN:
+            jlist_scan_expr(jl, prog, st->u.assign_st.lhs);
+            jlist_scan_expr(jl, prog, st->u.assign_st.value);
+            return;
+        case ST_DISCARD: jlist_scan_expr(jl, prog, st->u.discard_st.value); return;
+        case ST_RETURN: jlist_scan_expr(jl, prog, st->u.ret_st.value); return;
+        case ST_YIELD: jlist_scan_expr(jl, prog, st->u.yield_st.value); return;
+        case ST_CALL: jlist_scan_expr(jl, prog, st->u.call_st.call_expr); return;
+        case ST_BREAK: case ST_CONTINUE: case ST_DEFER: case ST_RETRY: return;
+        case ST_IF:
+            jlist_scan_expr(jl, prog, st->u.if_st.cond);
+            jlist_scan_block(jl, prog, st->u.if_st.then_stmts, st->u.if_st.then_count);
+            jlist_scan_block(jl, prog, st->u.if_st.else_stmts, st->u.if_st.else_count);
+            return;
+        case ST_WHILE:
+            jlist_scan_expr(jl, prog, st->u.while_st.cond);
+            jlist_scan_block(jl, prog, st->u.while_st.body, st->u.while_st.body_count);
+            return;
+        case ST_FOR_RANGE:
+            jlist_scan_expr(jl, prog, st->u.for_range_st.start);
+            jlist_scan_expr(jl, prog, st->u.for_range_st.end);
+            jlist_scan_block(jl, prog, st->u.for_range_st.body, st->u.for_range_st.body_count);
+            return;
+        case ST_FOR_EACH:
+            jlist_scan_expr(jl, prog, st->u.for_each_st.iter);
+            jlist_scan_block(jl, prog, st->u.for_each_st.body, st->u.for_each_st.body_count);
+            return;
+        case ST_MATCH:
+            jlist_scan_expr(jl, prog, st->u.match_st.scrutinee);
+            for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
+                jlist_scan_block(jl, prog, st->u.match_st.arms[a].body,
+                                 st->u.match_st.arms[a].body_count);
+            }
+            return;
+        case ST_WITH:
+            jlist_scan_expr(jl, prog, st->u.with_st.init);
+            jlist_scan_block(jl, prog, st->u.with_st.body, st->u.with_st.body_count);
+            return;
+        case ST_WITH_COWN:
+            jlist_scan_expr(jl, prog, st->u.with_cown_st.init);
+            jlist_scan_block(jl, prog, st->u.with_cown_st.body, st->u.with_cown_st.body_count);
+            return;
+        case ST_WHEN:
+            for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
+                jlist_scan_block(jl, prog, st->u.when_st.arms[a].body,
+                                 st->u.when_st.arms[a].body_count);
+            }
+            return;
+        case ST_SCOPE:
+            jlist_scan_block(jl, prog, st->u.scope_st.body, st->u.scope_st.body_count);
+            return;
+        case ST_SPAWN:
+            jlist_scan_block(jl, prog, st->u.spawn_st->body, st->u.spawn_st->body_count);
+            return;
+        case ST_HANDLE:
+            jlist_scan_block(jl, prog, st->u.handle_st.body, st->u.handle_st.body_count);
+            return;
     }
 }
 
 static void jlist_scan_block(JsonEmitList *jl, const Program *prog, Stmt *const *stmts,
                              uint32_t count) {
     for (uint32_t i = 0u; i < count; i++) {
-        const Stmt *st = stmts[i];
-        if (st->kind == ST_LET) { jlist_scan_expr(jl, prog, st->u.let_st.init); }
-        else if (st->kind == ST_UNPACK) { jlist_scan_expr(jl, prog, st->u.unpack_st.init); }
-        else if (st->kind == ST_ASSIGN) {
-            jlist_scan_expr(jl, prog, st->u.assign_st.lhs);
-            jlist_scan_expr(jl, prog, st->u.assign_st.value);
-        } else if (st->kind == ST_DISCARD) { jlist_scan_expr(jl, prog, st->u.discard_st.value); }
-        else if (st->kind == ST_RETURN) { jlist_scan_expr(jl, prog, st->u.ret_st.value); }
-        else if (st->kind == ST_YIELD) { jlist_scan_expr(jl, prog, st->u.yield_st.value); }
-        else if (st->kind == ST_CALL) { jlist_scan_expr(jl, prog, st->u.call_st.call_expr); }
-        else if (st->kind == ST_IF) {
-            jlist_scan_expr(jl, prog, st->u.if_st.cond);
-            jlist_scan_block(jl, prog, st->u.if_st.then_stmts, st->u.if_st.then_count);
-            jlist_scan_block(jl, prog, st->u.if_st.else_stmts, st->u.if_st.else_count);
-        } else if (st->kind == ST_WHILE) {
-            jlist_scan_expr(jl, prog, st->u.while_st.cond);
-            jlist_scan_block(jl, prog, st->u.while_st.body, st->u.while_st.body_count);
-        } else if (st->kind == ST_FOR_RANGE) {
-            jlist_scan_expr(jl, prog, st->u.for_range_st.start);
-            jlist_scan_expr(jl, prog, st->u.for_range_st.end);
-            jlist_scan_block(jl, prog, st->u.for_range_st.body, st->u.for_range_st.body_count);
-        } else if (st->kind == ST_FOR_EACH) {
-            jlist_scan_expr(jl, prog, st->u.for_each_st.iter);
-            jlist_scan_block(jl, prog, st->u.for_each_st.body, st->u.for_each_st.body_count);
-        } else if (st->kind == ST_MATCH) {
-            jlist_scan_expr(jl, prog, st->u.match_st.scrutinee);
-            for (uint32_t a = 0u; a < st->u.match_st.arm_count; a++) {
-                jlist_scan_block(jl, prog, st->u.match_st.arms[a].body,
-                                 st->u.match_st.arms[a].body_count);
-            }
-        } else if (st->kind == ST_WITH) {
-            jlist_scan_expr(jl, prog, st->u.with_st.init);
-            jlist_scan_block(jl, prog, st->u.with_st.body, st->u.with_st.body_count);
-        } else if (st->kind == ST_WITH_COWN) {
-            jlist_scan_expr(jl, prog, st->u.with_cown_st.init);
-            jlist_scan_block(jl, prog, st->u.with_cown_st.body, st->u.with_cown_st.body_count);
-        } else if (st->kind == ST_WHEN) {
-            for (uint32_t a = 0u; a < st->u.when_st.arm_count; a++) {
-                jlist_scan_block(jl, prog, st->u.when_st.arms[a].body,
-                                 st->u.when_st.arms[a].body_count);
-            }
-        } else if (st->kind == ST_SCOPE) {
-            jlist_scan_block(jl, prog, st->u.scope_st.body, st->u.scope_st.body_count);
-        } else if (st->kind == ST_SPAWN) {
-            jlist_scan_block(jl, prog, st->u.spawn_st->body, st->u.spawn_st->body_count);
-        } else if (st->kind == ST_HANDLE) {
-            jlist_scan_block(jl, prog, st->u.handle_st.body, st->u.handle_st.body_count);
-        }
+        jlist_scan_stmt(jl, prog, stmts[i]);
     }
 }
 

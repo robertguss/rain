@@ -236,6 +236,20 @@ static Expr *clone_expr_compound(MonoCtx *ctx, const Expr *e, Expr *out,
                                                    e->u.isolate_ex.body_count, sub, depth + 1u);
     } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
         out->u.branch_stmt = clone_stmt_subst(ctx, e->u.branch_stmt, sub, depth + 1u);
+    } else if (e->kind == EX_ARRAY_LIT) {
+        if (e->u.array_lit.count > 0u) {
+            size_t sz = sizeof(Expr *) * (size_t)e->u.array_lit.count;
+            out->u.array_lit.elems = (Expr **)arena_alloc(arena, sz);
+            for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+                out->u.array_lit.elems[i] = clone_expr_subst(ctx, e->u.array_lit.elems[i],
+                                                             sub, depth + 1u);
+            }
+        }
+    } else if (e->kind == EX_ARRAY_REPEAT) {
+        out->u.array_repeat.value = clone_expr_subst(ctx, e->u.array_repeat.value,
+                                                     sub, depth + 1u);
+        out->u.array_repeat.count_expr = clone_expr_subst(ctx, e->u.array_repeat.count_expr,
+                                                          sub, depth + 1u);
     } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
         ClosureData *nc = (ClosureData *)arena_alloc(arena, sizeof(ClosureData));
         *nc = *e->u.closure;
@@ -270,37 +284,48 @@ static Expr *clone_expr_subst(MonoCtx *ctx, const Expr *e, const TypeSubst *sub,
     if (e->type_arg_ref != NULL) {
         out->type_arg_ref = clone_type_subst(ctx, e->type_arg_ref, sub, e->line, depth + 1u);
     }
-    if (e->kind == EX_TYPE_ARG) {
-        if (out->type_arg_ref == NULL && sub != NULL) {
-            TypeRef *rep = subst_lookup(sub, e->u.type_arg_name);
-            if (rep != NULL) {
-                out->type_arg_ref = clone_type_subst(ctx, rep, NULL, e->line, depth + 1u);
+    switch (e->kind) {
+        case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_UNIT: case EX_STR:
+        case EX_VAR: case EX_FN_REF:
+            return out;
+        case EX_TYPE_ARG:
+            if (out->type_arg_ref == NULL && sub != NULL) {
+                TypeRef *rep = subst_lookup(sub, e->u.type_arg_name);
+                if (rep != NULL) {
+                    out->type_arg_ref = clone_type_subst(ctx, rep, NULL, e->line, depth + 1u);
+                }
             }
-        }
-        if (out->type_arg_ref != NULL) {
-            strncpy(out->u.type_arg_name, out->type_arg_ref->name, RAIN_IDENT_LEN_MAX - 1u);
-            out->u.type_arg_name[RAIN_IDENT_LEN_MAX - 1u] = '\0';
-        }
-        return out;
-    }
-    if (e->kind == EX_FIELD) {
-        out->u.field.base = clone_expr_subst(ctx, e->u.field.base, sub, depth + 1u);
-    } else if (e->kind == EX_INDEX) {
-        out->u.index_expr.base = clone_expr_subst(ctx, e->u.index_expr.base, sub, depth + 1u);
-        out->u.index_expr.index = clone_expr_subst(ctx, e->u.index_expr.index, sub, depth + 1u);
-    } else if (e->kind == EX_SUBSLICE) {
-        out->u.subslice.base = clone_expr_subst(ctx, e->u.subslice.base, sub, depth + 1u);
-        out->u.subslice.start = clone_expr_subst(ctx, e->u.subslice.start, sub, depth + 1u);
-        out->u.subslice.end = clone_expr_subst(ctx, e->u.subslice.end, sub, depth + 1u);
-    } else if (e->kind == EX_UNARY) {
-        out->u.unary.operand = clone_expr_subst(ctx, e->u.unary.operand, sub, depth + 1u);
-    } else if (e->kind == EX_BINARY) {
-        out->u.binary.lhs = clone_expr_subst(ctx, e->u.binary.lhs, sub, depth + 1u);
-        out->u.binary.rhs = clone_expr_subst(ctx, e->u.binary.rhs, sub, depth + 1u);
-    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
-        out->u.wrap.inner = clone_expr_subst(ctx, e->u.wrap.inner, sub, depth + 1u);
-    } else {
-        return clone_expr_compound(ctx, e, out, sub, depth);
+            if (out->type_arg_ref != NULL) {
+                strncpy(out->u.type_arg_name, out->type_arg_ref->name, RAIN_IDENT_LEN_MAX - 1u);
+                out->u.type_arg_name[RAIN_IDENT_LEN_MAX - 1u] = '\0';
+            }
+            return out;
+        case EX_FIELD:
+            out->u.field.base = clone_expr_subst(ctx, e->u.field.base, sub, depth + 1u);
+            return out;
+        case EX_INDEX:
+            out->u.index_expr.base = clone_expr_subst(ctx, e->u.index_expr.base, sub, depth + 1u);
+            out->u.index_expr.index = clone_expr_subst(ctx, e->u.index_expr.index, sub, depth + 1u);
+            return out;
+        case EX_SUBSLICE:
+            out->u.subslice.base = clone_expr_subst(ctx, e->u.subslice.base, sub, depth + 1u);
+            out->u.subslice.start = clone_expr_subst(ctx, e->u.subslice.start, sub, depth + 1u);
+            out->u.subslice.end = clone_expr_subst(ctx, e->u.subslice.end, sub, depth + 1u);
+            return out;
+        case EX_UNARY:
+            out->u.unary.operand = clone_expr_subst(ctx, e->u.unary.operand, sub, depth + 1u);
+            return out;
+        case EX_BINARY:
+            out->u.binary.lhs = clone_expr_subst(ctx, e->u.binary.lhs, sub, depth + 1u);
+            out->u.binary.rhs = clone_expr_subst(ctx, e->u.binary.rhs, sub, depth + 1u);
+            return out;
+        case EX_TRY: case EX_OK: case EX_ERR:
+            out->u.wrap.inner = clone_expr_subst(ctx, e->u.wrap.inner, sub, depth + 1u);
+            return out;
+        case EX_CALL: case EX_STRUCT_LIT: case EX_ENUM_LIT:
+        case EX_ARRAY_LIT: case EX_ARRAY_REPEAT:
+        case EX_WHEN: case EX_ISOLATE: case EX_IF: case EX_MATCH: case EX_CLOSURE:
+            return clone_expr_compound(ctx, e, out, sub, depth);
     }
     return out;
 }
@@ -402,36 +427,49 @@ static Stmt *clone_stmt_subst(MonoCtx *ctx, const Stmt *st, const TypeSubst *sub
         return out;
     }
     *out = *st;
-    if (st->kind == ST_LET) {
-        out->u.let_st.annot_type = clone_type_subst(ctx, st->u.let_st.annot_type,
-                                                    sub, st->line, depth + 1u);
-        out->u.let_st.init = clone_expr_subst(ctx, st->u.let_st.init, sub, depth + 1u);
-        out->u.let_st.inferred_type = NULL;
-    } else if (st->kind == ST_UNPACK) {
-        for (uint32_t i = 0u; i < st->u.unpack_st.type_arg_count; i++) {
-            out->u.unpack_st.type_args[i] = clone_type_subst(ctx, st->u.unpack_st.type_args[i],
-                                                             sub, st->line, depth + 1u);
-        }
-        if (st->u.unpack_st.bind_count > 0u) {
-            size_t sz = sizeof(FieldBind) * (size_t)st->u.unpack_st.bind_count;
-            out->u.unpack_st.binds = (FieldBind *)arena_alloc(ctx->arena, sz);
-            memcpy(out->u.unpack_st.binds, st->u.unpack_st.binds, sz);
-        }
-        out->u.unpack_st.init = clone_expr_subst(ctx, st->u.unpack_st.init, sub, depth + 1u);
-    } else if (st->kind == ST_ASSIGN) {
-        out->u.assign_st.lhs = clone_expr_subst(ctx, st->u.assign_st.lhs, sub, depth + 1u);
-        out->u.assign_st.value = clone_expr_subst(ctx, st->u.assign_st.value, sub, depth + 1u);
-    } else if (st->kind == ST_DISCARD) {
-        out->u.discard_st.value = clone_expr_subst(ctx, st->u.discard_st.value, sub, depth + 1u);
-    } else if (st->kind == ST_RETURN) {
-        out->u.ret_st.value = clone_expr_subst(ctx, st->u.ret_st.value, sub, depth + 1u);
-    } else if (st->kind == ST_YIELD) {
-        out->u.yield_st.value = clone_expr_subst(ctx, st->u.yield_st.value, sub, depth + 1u);
-    } else if (st->kind == ST_CALL) {
-        out->u.call_st.call_expr = clone_expr_subst(ctx, st->u.call_st.call_expr,
-                                                    sub, depth + 1u);
-    } else {
-        return clone_stmt_ctrl(ctx, st, out, sub, depth);
+    switch (st->kind) {
+        case ST_LET:
+            out->u.let_st.annot_type = clone_type_subst(ctx, st->u.let_st.annot_type,
+                                                        sub, st->line, depth + 1u);
+            out->u.let_st.init = clone_expr_subst(ctx, st->u.let_st.init, sub, depth + 1u);
+            out->u.let_st.inferred_type = NULL;
+            return out;
+        case ST_UNPACK:
+            for (uint32_t i = 0u; i < st->u.unpack_st.type_arg_count; i++) {
+                out->u.unpack_st.type_args[i] = clone_type_subst(ctx, st->u.unpack_st.type_args[i],
+                                                                 sub, st->line, depth + 1u);
+            }
+            if (st->u.unpack_st.bind_count > 0u) {
+                size_t sz = sizeof(FieldBind) * (size_t)st->u.unpack_st.bind_count;
+                out->u.unpack_st.binds = (FieldBind *)arena_alloc(ctx->arena, sz);
+                memcpy(out->u.unpack_st.binds, st->u.unpack_st.binds, sz);
+            }
+            out->u.unpack_st.init = clone_expr_subst(ctx, st->u.unpack_st.init, sub, depth + 1u);
+            return out;
+        case ST_ASSIGN:
+            out->u.assign_st.lhs = clone_expr_subst(ctx, st->u.assign_st.lhs, sub, depth + 1u);
+            out->u.assign_st.value = clone_expr_subst(ctx, st->u.assign_st.value, sub, depth + 1u);
+            return out;
+        case ST_DISCARD:
+            out->u.discard_st.value = clone_expr_subst(ctx, st->u.discard_st.value,
+                                                       sub, depth + 1u);
+            return out;
+        case ST_RETURN:
+            out->u.ret_st.value = clone_expr_subst(ctx, st->u.ret_st.value, sub, depth + 1u);
+            return out;
+        case ST_YIELD:
+            out->u.yield_st.value = clone_expr_subst(ctx, st->u.yield_st.value, sub, depth + 1u);
+            return out;
+        case ST_CALL:
+            out->u.call_st.call_expr = clone_expr_subst(ctx, st->u.call_st.call_expr,
+                                                        sub, depth + 1u);
+            return out;
+        case ST_BREAK: case ST_CONTINUE: case ST_DEFER: case ST_RETRY:
+            return out;
+        case ST_IF: case ST_WHILE: case ST_FOR_RANGE: case ST_FOR_EACH: case ST_MATCH:
+        case ST_WITH: case ST_WITH_COWN: case ST_WHEN: case ST_SCOPE: case ST_SPAWN:
+        case ST_HANDLE:
+            return clone_stmt_ctrl(ctx, st, out, sub, depth);
     }
     return out;
 }
@@ -494,13 +532,60 @@ static bool append_key(char buf[RAIN_IDENT_LEN_MAX], const char *part) {
     return true;
 }
 
+static uint64_t mono_fnv1a_str(uint64_t h, const char *s) {
+    for (size_t i = 0u; s[i] != '\0'; i++) {
+        h ^= (uint64_t)(uint8_t)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool mono_hash_type(const TypeRef *ty, uint64_t *h, uint32_t depth) {
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    const FnTypeSig *sig = ty->fn_sig;
+    char tag[32];
+    if (sig != NULL) {
+        snprintf(tag, sizeof(tag), "$F%u_%c%c%x", sig->param_count,
+                 sig->is_extern_c ? 'c' : 'r',
+                 sig->uses_cown_sync ? 's' : 'u',
+                 (unsigned)sig->effects);
+        *h = mono_fnv1a_str(*h, tag);
+        for (uint32_t i = 0u; i < sig->param_count; i++) {
+            ParamMode mode = sig->param_modes[i];
+            const char *mtag = mode == MODE_READ ? "$r" : (mode == MODE_INOUT ? "$i" : "$t");
+            *h = mono_fnv1a_str(*h, mtag);
+            if (!mono_hash_type(sig->param_types[i], h, depth + 1u)) { return false; }
+        }
+        *h = mono_fnv1a_str(*h, "$o");
+        return mono_hash_type(sig->ret_type, h, depth + 1u);
+    }
+    if (is_array_type(ty)) {
+        snprintf(tag, sizeof(tag), "$A%s$", ty->arg1->name);
+        *h = mono_fnv1a_str(*h, tag);
+        return mono_hash_type(ty->arg0, h, depth + 1u);
+    }
+    *h = mono_fnv1a_str(*h, ty->name);
+    uint32_t ac = type_arg_count(ty);
+    if (ac > 0u) {
+        snprintf(tag, sizeof(tag), "$%u", ac);
+        *h = mono_fnv1a_str(*h, tag);
+    }
+    for (uint32_t i = 0u; i < ac; i++) {
+        *h = mono_fnv1a_str(*h, "$");
+        if (!mono_hash_type(type_arg_at(ty, i), h, depth + 1u)) { return false; }
+    }
+    return true;
+}
+
 static bool mono_encode_type(const TypeRef *ty, char buf[RAIN_IDENT_LEN_MAX], uint32_t depth) {
     if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
     const FnTypeSig *sig = ty->fn_sig;
-    char tag[24];
+    char tag[32];
     if (sig != NULL) {
-        snprintf(tag, sizeof(tag), "$F%u%c", sig->param_count,
-                 (sig->effects & EFF_PANIC) != 0u ? 'p' : 'n');
+        snprintf(tag, sizeof(tag), "$F%u_%c%c%x", sig->param_count,
+                 sig->is_extern_c ? 'c' : 'r',
+                 sig->uses_cown_sync ? 's' : 'u',
+                 (unsigned)sig->effects);
         if (!append_key(buf, tag)) { return false; }
         for (uint32_t i = 0u; i < sig->param_count; i++) {
             ParamMode mode = sig->param_modes[i];
@@ -531,26 +616,39 @@ static bool mono_mangle_name(MonoCtx *ctx, const char *base, TypeRef *const *arg
                              uint32_t count, char out[RAIN_IDENT_LEN_MAX], uint32_t line) {
     assert(ctx != NULL);
     assert(base != NULL);
-    int n = snprintf(out, RAIN_IDENT_LEN_MAX, "%s$%u", base, count);
-    bool fits = n >= 0 && (size_t)n < RAIN_IDENT_LEN_MAX;
-    for (uint32_t i = 0u; fits && i < count; i++) {
-        if (args[i] == NULL) {
-            return false;
-        }
+    for (uint32_t i = 0u; i < count; i++) {
+        if (args[i] == NULL) { return false; }
         if (has_nonstatic_region_arg(ctx->prog, args[i], 0u)) {
             diag_add(ctx->dl, "R303", line, 1u,
                      "generic type argument cannot carry a non-static borrow region",
                      "declare an explicit [r] region parameter instead");
             return false;
         }
+    }
+    int n = snprintf(out, RAIN_IDENT_LEN_MAX, "%s$%u", base, count);
+    bool fits = n >= 0 && (size_t)n < RAIN_IDENT_LEN_MAX;
+    for (uint32_t i = 0u; fits && i < count; i++) {
         fits = append_key(out, "$") && mono_encode_type(args[i], out, 0u);
     }
-    if (!fits) {
-        diag_add(ctx->dl, "R303", line, 1u,
-                 "monomorphized generic name exceeds limit (possible polymorphic recursion)",
-                 "use shorter or non-recursive generic type arguments");
+    if (fits) { return true; }
+    uint64_t h = 14695981039346656037ULL;
+    char hdr[32];
+    snprintf(hdr, sizeof(hdr), "$%u", count);
+    h = mono_fnv1a_str(mono_fnv1a_str(h, base), hdr);
+    for (uint32_t i = 0u; i < count; i++) {
+        h = mono_fnv1a_str(h, "$");
+        if (!mono_hash_type(args[i], &h, 0u)) {
+            diag_add(ctx->dl, "R303", line, 1u,
+                     "monomorphized generic type nesting exceeds depth limit",
+                     "simplify recursive or deeply nested generic type arguments");
+            return false;
+        }
     }
-    return fits;
+    size_t blen = strlen(base);
+    if (blen > 40u) { blen = 40u; }
+    snprintf(out, RAIN_IDENT_LEN_MAX, "%.*s$H%016llx",
+             (int)blen, base, (unsigned long long)h);
+    return true;
 }
 
 static void rewrite_type(MonoCtx *ctx, TypeRef *ty, uint32_t line, uint32_t depth);
@@ -1805,64 +1903,61 @@ static TypeRef *rewrite_expr(MonoCtx *ctx, Expr *e, MonoEnv *menv, TypeRef *exp_
     assert(ctx != NULL);
     assert(menv != NULL);
     if (e == NULL || d >= RAIN_AST_DEPTH_MAX) { return NULL; }
-    if (e->kind == EX_INT) {
-        if (exp_ty != NULL && is_int_scalar_type(exp_ty)) { return exp_ty; }
-        return type_make(ctx->arena, "Int", NULL, NULL);
-    }
-    if (e->kind == EX_FLOAT) {
-        if (exp_ty != NULL && is_float_scalar_type(exp_ty)) { return exp_ty; }
-        return type_make(ctx->arena, "Float64", NULL, NULL);
-    }
-    if (e->kind == EX_ARRAY_LIT || e->kind == EX_ARRAY_REPEAT) {
-        return rewrite_array_expr(ctx, e, menv, exp_ty, d);
-    }
-    if (e->kind == EX_BOOL) { return type_make(ctx->arena, "Bool", NULL, NULL); }
-    if (e->kind == EX_UNIT) { return type_make(ctx->arena, "Unit", NULL, NULL); }
-    if (e->kind == EX_STR) { return type_make(ctx->arena, "Bytes", NULL, NULL); }
-    if (e->kind == EX_TYPE_ARG) {
-        if (e->type_arg_ref != NULL) {
-            rewrite_type(ctx, e->type_arg_ref, e->line, 0u);
-            strncpy(e->u.type_arg_name, e->type_arg_ref->name, RAIN_IDENT_LEN_MAX - 1u);
-            e->u.type_arg_name[RAIN_IDENT_LEN_MAX - 1u] = '\0';
+    switch (e->kind) {
+        case EX_INT:
+            if (exp_ty != NULL && is_int_scalar_type(exp_ty)) { return exp_ty; }
+            return type_make(ctx->arena, "Int", NULL, NULL);
+        case EX_FLOAT:
+            if (exp_ty != NULL && is_float_scalar_type(exp_ty)) { return exp_ty; }
+            return type_make(ctx->arena, "Float64", NULL, NULL);
+        case EX_ARRAY_LIT:
+        case EX_ARRAY_REPEAT:
+            return rewrite_array_expr(ctx, e, menv, exp_ty, d);
+        case EX_BOOL: return type_make(ctx->arena, "Bool", NULL, NULL);
+        case EX_UNIT: return type_make(ctx->arena, "Unit", NULL, NULL);
+        case EX_STR: return type_make(ctx->arena, "Bytes", NULL, NULL);
+        case EX_TYPE_ARG: {
+            if (e->type_arg_ref != NULL) {
+                rewrite_type(ctx, e->type_arg_ref, e->line, 0u);
+                strncpy(e->u.type_arg_name, e->type_arg_ref->name, RAIN_IDENT_LEN_MAX - 1u);
+                e->u.type_arg_name[RAIN_IDENT_LEN_MAX - 1u] = '\0';
+            }
+            const ConstDef *cd = find_const_def(ctx->prog, e->u.type_arg_name);
+            return cd != NULL ? cd->type_ref : NULL;
         }
-        const ConstDef *cd = find_const_def(ctx->prog, e->u.type_arg_name);
-        return cd != NULL ? cd->type_ref : NULL;
-    }
-    if (e->kind == EX_VAR) {
-        TypeRef *vt = menv_find(menv, e->u.var_name);
-        if (vt != NULL) { return vt; }
-        const ConstDef *cd = find_const_def(ctx->prog, e->u.var_name);
-        if (cd != NULL) { return cd->type_ref; }
-        const FnDef *fn = find_fn_def(ctx->prog, "", e->u.var_name);
-        return fn != NULL ? mono_fn_def_type(ctx, fn) : NULL;
-    }
-    if (e->kind == EX_FIELD || e->kind == EX_INDEX || e->kind == EX_SUBSLICE) {
-        return rewrite_field_or_idx(ctx, e, menv, d);
-    }
-    if (e->kind == EX_UNARY) {
-        return rewrite_expr(ctx, e->u.unary.operand, menv, exp_ty, d + 1u);
-    }
-    if (e->kind == EX_BINARY) {
-        return rewrite_binary_expr(ctx, e, menv, exp_ty, d);
-    }
-    if (e->kind == EX_TRY) {
-        TypeRef *it = rewrite_expr(ctx, e->u.wrap.inner, menv, NULL, d + 1u);
-        return (it != NULL && strcmp(it->name, "Result") == 0) ? it->arg0 : NULL;
-    }
-    if (e->kind == EX_OK || e->kind == EX_ERR) {
-        return rewrite_ok_err_expr(ctx, e, menv, exp_ty, d);
-    }
-    if (e->kind == EX_STRUCT_LIT) { return rewrite_struct_lit(ctx, e, menv, exp_ty, d); }
-    if (e->kind == EX_ENUM_LIT) { return rewrite_enum_lit(ctx, e, menv, exp_ty, d); }
-    if (e->kind == EX_CALL) { return rewrite_call_expr(ctx, e, menv, exp_ty, d); }
-    if (e->kind == EX_WHEN || e->kind == EX_ISOLATE) {
-        return rewrite_when_or_iso(ctx, e, menv, exp_ty, d);
-    }
-    if (e->kind == EX_IF || e->kind == EX_MATCH) {
-        return rewrite_branch_expr(ctx, e, menv, exp_ty, d);
-    }
-    if (e->kind == EX_CLOSURE) {
-        return rewrite_closure_expr(ctx, e, menv, exp_ty, d);
+        case EX_VAR: {
+            TypeRef *vt = menv_find(menv, e->u.var_name);
+            if (vt != NULL) { return vt; }
+            const ConstDef *cd = find_const_def(ctx->prog, e->u.var_name);
+            if (cd != NULL) { return cd->type_ref; }
+            const FnDef *fn = find_fn_def(ctx->prog, "", e->u.var_name);
+            return fn != NULL ? mono_fn_def_type(ctx, fn) : NULL;
+        }
+        case EX_FN_REF: {
+            const FnDef *fn = find_fn_def(ctx->prog, e->u.fn_ref.mod_name, e->u.fn_ref.fn_name);
+            return fn != NULL ? mono_fn_def_type(ctx, fn) : NULL;
+        }
+        case EX_FIELD: case EX_INDEX: case EX_SUBSLICE:
+            return rewrite_field_or_idx(ctx, e, menv, d);
+        case EX_UNARY:
+            return rewrite_expr(ctx, e->u.unary.operand, menv, exp_ty, d + 1u);
+        case EX_BINARY:
+            return rewrite_binary_expr(ctx, e, menv, exp_ty, d);
+        case EX_TRY: {
+            TypeRef *it = rewrite_expr(ctx, e->u.wrap.inner, menv, NULL, d + 1u);
+            return (it != NULL && strcmp(it->name, "Result") == 0) ? it->arg0 : NULL;
+        }
+        case EX_OK: case EX_ERR:
+            return rewrite_ok_err_expr(ctx, e, menv, exp_ty, d);
+        case EX_STRUCT_LIT: return rewrite_struct_lit(ctx, e, menv, exp_ty, d);
+        case EX_ENUM_LIT: return rewrite_enum_lit(ctx, e, menv, exp_ty, d);
+        case EX_CALL: return rewrite_call_expr(ctx, e, menv, exp_ty, d);
+        case EX_WHEN: case EX_ISOLATE:
+            return rewrite_when_or_iso(ctx, e, menv, exp_ty, d);
+        case EX_IF: case EX_MATCH:
+            return rewrite_branch_expr(ctx, e, menv, exp_ty, d);
+        case EX_CLOSURE:
+            return rewrite_closure_expr(ctx, e, menv, exp_ty, d);
     }
     return NULL;
 }

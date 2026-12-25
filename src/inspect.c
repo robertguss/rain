@@ -424,11 +424,9 @@ static void symbol_ref(RefWalker *rw, const Expr *e) {
 
 static void walk_stmts_refs(RefWalker *rw, Stmt **stmts, uint32_t cnt, uint32_t d);
 
-static void walk_expr_refs(RefWalker *rw, const Expr *e, uint32_t d) {
-    if (e == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
-    if (e->kind == EX_CALL || e->kind == EX_STRUCT_LIT || e->kind == EX_ENUM_LIT ||
-        e->kind == EX_FN_REF || e->is_const_ref || e->kind == EX_TYPE_ARG ||
-        (rw->in_const && e->kind == EX_VAR)) { symbol_ref(rw, e); }
+static void walk_expr_refs(RefWalker *rw, const Expr *e, uint32_t d);
+
+static void walk_expr_refs_list(RefWalker *rw, const Expr *e, uint32_t d) {
     if (e->kind == EX_CALL) {
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             walk_expr_refs(rw, e->u.call.args[i].expr, d + 1u);
@@ -441,33 +439,67 @@ static void walk_expr_refs(RefWalker *rw, const Expr *e, uint32_t d) {
         for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
             walk_expr_refs(rw, e->u.elit.args[i], d + 1u);
         }
-    } else if (e->kind == EX_BINARY) {
-        walk_expr_refs(rw, e->u.binary.lhs, d + 1u);
-        walk_expr_refs(rw, e->u.binary.rhs, d + 1u);
-    } else if (e->kind == EX_UNARY) {
-        walk_expr_refs(rw, e->u.unary.operand, d + 1u);
-    } else if (e->kind == EX_FIELD) {
-        walk_expr_refs(rw, e->u.field.base, d + 1u);
-    } else if (e->kind == EX_INDEX) {
-        walk_expr_refs(rw, e->u.index_expr.base, d + 1u);
-        walk_expr_refs(rw, e->u.index_expr.index, d + 1u);
-    } else if (e->kind == EX_SUBSLICE) {
-        walk_expr_refs(rw, e->u.subslice.base, d + 1u);
-        walk_expr_refs(rw, e->u.subslice.start, d + 1u);
-        walk_expr_refs(rw, e->u.subslice.end, d + 1u);
-    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
-        walk_expr_refs(rw, e->u.wrap.inner, d + 1u);
-    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
-        walk_stmts_refs(rw, e->u.closure->body, e->u.closure->body_count, d + 1u);
-    } else if (e->kind == EX_ISOLATE) {
-        walk_stmts_refs(rw, e->u.isolate_ex.body, e->u.isolate_ex.body_count, d + 1u);
+    } else if (e->kind == EX_ARRAY_LIT) {
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            walk_expr_refs(rw, e->u.array_lit.elems[i], d + 1u);
+        }
     } else if (e->kind == EX_WHEN) {
         for (uint32_t i = 0u; i < e->u.when_ex.arm_count; i++) {
-            walk_stmts_refs(rw, e->u.when_ex.arms[i].body, e->u.when_ex.arms[i].body_count, d + 1u);
+            walk_stmts_refs(rw, e->u.when_ex.arms[i].body,
+                            e->u.when_ex.arms[i].body_count, d + 1u);
         }
-    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
-        Stmt *bs = e->u.branch_stmt;
-        walk_stmts_refs(rw, &bs, 1u, d + 1u);
+    }
+}
+
+static void walk_expr_refs(RefWalker *rw, const Expr *e, uint32_t d) {
+    if (e == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
+    if (e->kind == EX_CALL || e->kind == EX_STRUCT_LIT || e->kind == EX_ENUM_LIT ||
+        e->kind == EX_FN_REF || e->is_const_ref || e->kind == EX_TYPE_ARG ||
+        (rw->in_const && e->kind == EX_VAR)) { symbol_ref(rw, e); }
+    switch (e->kind) {
+        case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_UNIT: case EX_STR:
+        case EX_TYPE_ARG: case EX_VAR: case EX_FN_REF:
+            return;
+        case EX_ARRAY_REPEAT:
+            walk_expr_refs(rw, e->u.array_repeat.value, d + 1u);
+            walk_expr_refs(rw, e->u.array_repeat.count_expr, d + 1u);
+            return;
+        case EX_BINARY:
+            walk_expr_refs(rw, e->u.binary.lhs, d + 1u);
+            walk_expr_refs(rw, e->u.binary.rhs, d + 1u);
+            return;
+        case EX_UNARY: walk_expr_refs(rw, e->u.unary.operand, d + 1u); return;
+        case EX_FIELD: walk_expr_refs(rw, e->u.field.base, d + 1u); return;
+        case EX_INDEX:
+            walk_expr_refs(rw, e->u.index_expr.base, d + 1u);
+            walk_expr_refs(rw, e->u.index_expr.index, d + 1u);
+            return;
+        case EX_SUBSLICE:
+            walk_expr_refs(rw, e->u.subslice.base, d + 1u);
+            walk_expr_refs(rw, e->u.subslice.start, d + 1u);
+            walk_expr_refs(rw, e->u.subslice.end, d + 1u);
+            return;
+        case EX_TRY: case EX_OK: case EX_ERR:
+            walk_expr_refs(rw, e->u.wrap.inner, d + 1u);
+            return;
+        case EX_CLOSURE:
+            if (e->u.closure != NULL) {
+                walk_stmts_refs(rw, e->u.closure->body, e->u.closure->body_count, d + 1u);
+            }
+            return;
+        case EX_ISOLATE:
+            walk_stmts_refs(rw, e->u.isolate_ex.body, e->u.isolate_ex.body_count, d + 1u);
+            return;
+        case EX_IF: case EX_MATCH:
+            if (e->u.branch_stmt != NULL) {
+                Stmt *bs = e->u.branch_stmt;
+                walk_stmts_refs(rw, &bs, 1u, d + 1u);
+            }
+            return;
+        case EX_CALL: case EX_STRUCT_LIT: case EX_ENUM_LIT:
+        case EX_ARRAY_LIT: case EX_WHEN:
+            walk_expr_refs_list(rw, e, d);
+            return;
     }
 }
 
@@ -493,7 +525,8 @@ static void emit_closer_ref(RefWalker *rw, uint32_t line, uint32_t col, bool aft
         }
         if (i >= rw->count || rw->tokens[i].kind != TK_CLOSE) { return; }
         i++;
-    } else if (i < rw->count && rw->tokens[i].kind == TK_DEFER) {
+    } else if (i < rw->count &&
+               (rw->tokens[i].kind == TK_DEFER || rw->tokens[i].kind == TK_ERRDEFER)) {
         i++;
     }
     if (mod[0] != '\0' && i + 2u < rw->count && rw->tokens[i].kind == TK_UPPER &&
@@ -548,36 +581,40 @@ static void walk_stmt_refs_extra(RefWalker *rw, const Stmt *st, uint32_t d) {
     }
 }
 
-static void walk_stmts_refs(RefWalker *rw, Stmt **stmts, uint32_t cnt, uint32_t d) {
-    if (stmts == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
-    for (uint32_t i = 0u; i < cnt; i++) {
-        const Stmt *st = stmts[i];
-        if (st == NULL) { continue; }
-        if (st->kind == ST_LET) {
-            walk_expr_refs(rw, st->u.let_st.init, d + 1u);
-        } else if (st->kind == ST_UNPACK) {
-            walk_expr_refs(rw, st->u.unpack_st.init, d + 1u);
-        } else if (st->kind == ST_DISCARD) {
-            walk_expr_refs(rw, st->u.discard_st.value, d + 1u);
-        } else if (st->kind == ST_ASSIGN) {
+static void walk_stmt_refs(RefWalker *rw, const Stmt *st, uint32_t d) {
+    switch (st->kind) {
+        case ST_LET: walk_expr_refs(rw, st->u.let_st.init, d + 1u); return;
+        case ST_UNPACK: walk_expr_refs(rw, st->u.unpack_st.init, d + 1u); return;
+        case ST_DISCARD: walk_expr_refs(rw, st->u.discard_st.value, d + 1u); return;
+        case ST_ASSIGN:
             walk_expr_refs(rw, st->u.assign_st.lhs, d + 1u);
             walk_expr_refs(rw, st->u.assign_st.value, d + 1u);
-        } else if (st->kind == ST_RETURN) {
-            walk_expr_refs(rw, st->u.ret_st.value, d + 1u);
-        } else if (st->kind == ST_YIELD) {
-            walk_expr_refs(rw, st->u.yield_st.value, d + 1u);
-        } else if (st->kind == ST_CALL) {
-            walk_expr_refs(rw, st->u.call_st.call_expr, d + 1u);
-        } else if (st->kind == ST_IF) {
+            return;
+        case ST_RETURN: walk_expr_refs(rw, st->u.ret_st.value, d + 1u); return;
+        case ST_YIELD: walk_expr_refs(rw, st->u.yield_st.value, d + 1u); return;
+        case ST_CALL: walk_expr_refs(rw, st->u.call_st.call_expr, d + 1u); return;
+        case ST_IF:
             walk_expr_refs(rw, st->u.if_st.cond, d + 1u);
             walk_stmts_refs(rw, st->u.if_st.then_stmts, st->u.if_st.then_count, d + 1u);
             walk_stmts_refs(rw, st->u.if_st.else_stmts, st->u.if_st.else_count, d + 1u);
-        } else if (st->kind == ST_WHILE) {
+            return;
+        case ST_WHILE:
             walk_expr_refs(rw, st->u.while_st.cond, d + 1u);
             walk_stmts_refs(rw, st->u.while_st.body, st->u.while_st.body_count, d + 1u);
-        } else {
+            return;
+        case ST_BREAK: case ST_CONTINUE: case ST_RETRY:
+            return;
+        case ST_MATCH: case ST_WITH: case ST_WITH_COWN: case ST_DEFER: case ST_WHEN:
+        case ST_SCOPE: case ST_SPAWN: case ST_HANDLE: case ST_FOR_RANGE: case ST_FOR_EACH:
             walk_stmt_refs_extra(rw, st, d);
-        }
+            return;
+    }
+}
+
+static void walk_stmts_refs(RefWalker *rw, Stmt **stmts, uint32_t cnt, uint32_t d) {
+    if (stmts == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
+    for (uint32_t i = 0u; i < cnt; i++) {
+        if (stmts[i] != NULL) { walk_stmt_refs(rw, stmts[i], d); }
     }
 }
 
