@@ -6337,6 +6337,7 @@ def main() -> int:
             "pr35_phase_e_alloc_count.py",
             "pr36_v014_phase0_trust.py",
             "pr37_v014_phase1_ax.py",
+            "pr38_perf_dx_sprint2.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",
