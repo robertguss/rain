@@ -78,6 +78,28 @@ Two concurrent tasks acquire `(alice, bob)` and `(bob, alice)` in opposite order
 
 ---
 
+## Benchmarks: Rain vs. C17, C++20, Rust, Zig, Go & Blood
+
+Measured on a fresh, dedicated **8-vCPU AMD EPYC 9554P** Linux VM (`Ubuntu 24.04.5`, 15 GiB RAM, **7 interleaved runs**, **identical verified 64-bit checksums** across every language). To avoid ISA bias, every compiler is tested symmetrically on **portable `x86-64`** (Tier 1, default below) and **matched `x86-64-v3`** (Tier 2). Full methodology, IQRs, peak RSS, and raw reproduction steps live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
+
+| Workload | **Rain `0.14.0-dev`** *(generic / v3)* | Fastest Rival *(generic / v3)* | Key Comparisons *(generic)* | Rain Bin |
+| --- | ---: | ---: | --- | ---: |
+| **HashMap Churn** *(200K put + 400K get)* | **40.0 ms** / **37.0 ms** | Blood `41.9 / 41.3 ms` | C17 `79.9`, Zig `95.1`, Go `108.6`, Rust `142.1`, C++20 `145.5 ms` | `26.5 KB` |
+| **Typed JSON Round-Trip** *(100K structs)* | 10.0 ms / 10.0 ms | **Blood `8.64 / 7.99 ms`** | Rust `serde_json` `19.4`, Zig `43.7`, Go `69.0 ms` *(0 deps)* | `42.4 KB` |
+| **Concurrent TCP Echo** *(100c × 500 RTTs)* | 145.0 ms *(min 94)* / **88.0 ms** | Rust thr `115.5` / **Rain `88.0 ms`** | Go `128.0`, Rust `tokio` `153.1`, Blood `Pool` `168.6 ms` | `50.7 KB` |
+| **TCP 500-Conn Fan-Out** *(500c × 100 RTTs)* | 131.0 ms *(p99 125)* / **100.0 ms** | Rust `tokio` `129.2` / **Rain `100.0 ms`** | Go `160.9 ms` (`11.5 MB` RSS), Blood `Pool` `timeout >15s` | `50.7 KB` |
+| **Bounds-Checked Loop** *(100M safe iters)* | 230.0 ms / **223.0 ms** | Zig Safe `228.0` / **Rain `223.0 ms`** | Blood `229.7`, C17 `234.5`, C++20 `235.6`, Rust `236.5`, Go `259.7 ms` | `18.4 KB` |
+| **HTTP/1.1 Request Parse** *(200K parses)* | 36.0 ms / 33.0 ms *(RFC 9112)* | **C++20 `15.5 / 14.8 ms`** | Go `34.0`, Zig `35.4`, C17 `39.2`, Rust `41.5`, Blood `47.5 ms` | `26.4 KB` |
+| **Custom-Comparator Sort** *(2M int64s)* | 61.0 ms / 61.0 ms | **Rust `33.9 / 36.9 ms`** | Blood `66.9` (`42.2 v3`), Zig `119.4`, C++20 `137.0`, Go `248.0`, C17 `262.8 ms` | `22.4 KB` |
+| **64-Task Contended Sync** *(1.28M locks)* | 96.0 ms / 117.0 ms *(`Cown`)* | **Zig `16.7 / 24.9 ms`** | Go `49.6`, C17 `52.7`, Rust `59.5`, C++20 `70.6`, Blood `80.8 ms` | `38.6 KB` |
+| **Warm Edit-Check (`--dx`)** *(1-line edit)* | **5.44–5.50 ms** *(`rain check`)* | C17 `25.8 ms` | Rust `27.8–60.9`, Blood `64.9–74.2`, Go `54.9–85.8`, Zig `291–300 ms` | `2.1–2.6 ms` no-op |
+
+- **Where Rain wins:** #1 on HashMap churn (`40 / 37 ms`) and `v3` concurrent TCP networking (`88 / 100 ms`), `1.9×` faster than Rust `serde_json` on typed JSON with zero external crates, zero-overhead bounds safety tied with C17/C++20 `-O3`, fastest fresh-edit type/safety check (`5.4–5.5 ms`), and **`18–51 KB`** stripped binaries (`7–14×` smaller than Blood, `10–20×` smaller than Rust, `44–81×` smaller than Go).
+- **Where Rain honestly trails:** Extreme 64-way single-lock contention (`Cown`/`when` prioritizes deadlock-free multi-resource locking over raw mutex throughput), 2M sort vs Rust's branchless `driftsort` (and Blood under `v3`), typed JSON vs Blood's LLVM-native codec (`8.6 / 8.0 ms` vs `10.0 ms`), minimal HTTP scanning vs C++20 `std::string_view::find` (`15 ms`), 500-connection RSS vs stackless `tokio` (`7.0 MB` vs `3.7 MB`), and warm 1-line edit-to-binary release compiles (`579–857 ms` via full-TU `clang -O3` vs Go `106–167 ms` / C17 `128 ms` / incremental Cargo `392 ms`).
+- **Reproduce in one command:** `python3 -B benchmarks/compare_langs.py --isa generic --runs 7` (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for `--isa v3` and `--dx`).
+
+---
+
 ## Architecture & Current Reality
 
 - **Memory model & ergonomics:** Flat call-site modes (`read`, `inout`, `take`), signature-only lexical regions (`[r]`), value-producing `if`/`else` and `match`/`match read` (`yield`) expressions, first-class exact-width `Free` scalars (`u8..u64`, `i8..i64`/`Int`, `f32`, `f64`/`Float64`) with zero silent truncation, effect/sync-safe non-capturing `Free` `fn(...) -> Ret [with E1 + E2]` pointers (while capturing stack closures stay strictly non-escaping via `R105`), `.rodata` `const` and stack fixed-size arrays (`[T; N]` with zero-copy `[u8; N]` slicing and LIFO drop when `T` is `Owned`), move-only auto-dropped `Owned` `Bytes` (32B 23-byte SSO, up to `2 GiB - 1`) and nestable heap containers (`List` and `ByteBuf` up to `2,147,483,647`, keyed 8-way SWAR SwissTable `Map` and `Set` up to `2^30` slots / `939,524,096` dense entries, with $O(1)$ move `map_put`, single-probe `map_with`/`map_modify`, and in-place `read`/`inout` indexing), compiler-intrinsic `derive(Eq, Hash, Ord, Clone, Json)` (zero-DOM streaming JSON decoding, zero-copy `ByteBuf -> Bytes` handoff, `Json.to_json_buf`, shortest-roundtrip `f64`/`f32` floats, lossless `u64`, and VOPR OOM rollback), monotonic `Arena(T)` + generational `Pool(T)`, `alloc_count()` test assertions (compiled away in `--release`), and must-consume `Linear` resources (`with ... close`, `defer`, `errdefer`).
@@ -88,7 +110,7 @@ Two concurrent tasks acquire `(alice, bob)` and `(bob, alice)` in opposite order
 - **Formal models & verification (`formal/`, `grammar/`):**
   - Non-normative GNU Bison 3.8+ IELR(1) conflict-freedom oracle ([`grammar/rain.y`](grammar/rain.y), `0` shift/reduce & `0` reduce/reduce conflicts) cross-checked by differential parse parity against `rainc`'s normative zero-dependency C17 parser (`src/parse.c`).
   - `38` locked Lean `v4.36.0` theorems (pinned via [`lean-toolchain`](lean-toolchain): `33` core proofs + `5` structural lemmas, `188` SHA-256-locked definitions, `18` tamper checks in [`formal/kernel_check.py`](formal/kernel_check.py), plus additive `OwnedTree`, `checkBoundedArith`, `Ieee32`, and `[T; N]` bounds proofs), 128-bit multi-module `--emit-certs` Wuffs/LUF certificate checking with `R902` site completeness, and two TLA+ TLC models (`RainCownRuntime` ABBA canonical lock sort + `RainFiberScheduler`, `4` negative ablations). Formal proofs verify abstract models and per-site arithmetic deductions; the C17 compiler and runtime remain in the TCB.
-- **Reproducible benchmarks (`benchmarks/`, [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)):** Single-command harnesses measuring Rain compiler latency/RSS ([`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py)) and a **6-language head-to-head suite** ([`benchmarks/compare_langs.py`](benchmarks/compare_langs.py): **Rain `0.10.0` vs C17, C++20, Rust + `serde_json`/`tokio`, Zig `0.17.1`, and Go `1.27.5`**) with verified cross-language checksums and `0` bytes repo bloat — matching C17/C++20 `-O3` on 100M safe slice indexing (`221 ms`, `14.4 KB` stripped) and leading 50k concurrent TCP echo RTTs (`282 ms`, `46.7 KB` binary, `106 ms` build vs `tokio` `316 ms` / Go `343 ms`).
+- **Reproducible benchmarks (`benchmarks/`, [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)):** Single-command harnesses measuring Rain compiler latency/RSS ([`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py)) and a **7-language head-to-head suite** ([`benchmarks/compare_langs.py`](benchmarks/compare_langs.py): **Rain `0.14.0-dev` vs C17, C++20, Rust + `serde_json`/`tokio`, Zig `0.17.1`, Go `1.27.5`, and Blood `0.0.22`**) across symmetric portable `x86-64` and `x86-64-v3` tiers plus fresh-edit CLI DX (`--dx`), with identical verified 64-bit checksums and `0` bytes repo bloat.
 - **Standard library (`std/`) & examples (`examples/`):** `16` pure-Rain modules (`http` with concurrent `Evented` `serve_concurrent`, Slowloris/idle deadlines, & bounded streaming `HttpConn`, `json`, `str`, `time`, `rand`, `regex`, `crypto`, `sort`, `math`, `url`, `base64`, `utf8`, `path`, `cli`, `fmt`, `log`) and `43` examples including `5` multi-feature workloads (`edge_proxy`, `http_gateway`, `telemetry_node`, `resp_db`, `raft_lite`).
 
 ---
@@ -162,7 +184,7 @@ Only essential living documents are kept in this repository (historical logs and
 
 - [`docs/QUICKSTART.md`](docs/QUICKSTART.md) — 5-minute install, 15-minute walkthrough, FFI/sim guide, and honest Known Limits.
 - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — Explicit Guarantee-vs-Evidence matrix, Stage-0 TCB boundary, and non-guarantees.
-- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — 6-language head-to-head benchmarks (Rain vs C17, C++20, Rust, Zig, Go) with full methodology and caveats.
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — 7-language head-to-head benchmarks (Rain vs C17, C++20, Rust, Zig, Go, Blood) on portable `x86-64`, `x86-64-v3`, and CLI DX with full methodology and caveats.
 - [`docs/REFERENCE.md`](docs/REFERENCE.md) — Current Rain syntax, static semantics, runtime capabilities, and `std/` contract.
 - [`docs/STRATEGIC_ROADMAP.md`](docs/STRATEGIC_ROADMAP.md) — Active `0.13+` general-purpose strategic roadmap, guardrails, and exit gates.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Completed `0.9`–`0.12` remediation roadmap (Phases 0–4) and dogfooding milestones (Phases A–F).
