@@ -819,12 +819,25 @@ JSON_RAIN = """module BenchJson
 
 import std.Json
 
+derive(Json)
+struct Item {
+    id: Int,
+    name: Bytes,
+    active: Bool,
+    score: Int
+}
+
+derive(Json)
+struct Batch {
+    items: List(Item)
+}
+
 fn jcode(e: JsonError) -> Int {
     return 1
 }
 
 fn build_payload(out: inout ByteBuf) -> Result(Unit, Int) {
-    try buf_push_byte(inout out, 91)
+    try buf_append_slice(inout out, str_slice("{\\"items\\":["))
     for i in 0 .. 1000 {
         if i > 0 {
             try buf_push_byte(inout out, 44)
@@ -833,11 +846,11 @@ fn build_payload(out: inout ByteBuf) -> Result(Unit, Int) {
         try buf_append_int(inout out, 9007199254740000 +% i)
         try buf_append_slice(inout out, str_slice(",\\"name\\":\\"node-"))
         try buf_append_int(inout out, i)
-        try buf_append_slice(inout out, str_slice("\\",\\"ok\\":true,\\"score\\":"))
+        try buf_append_slice(inout out, str_slice("\\",\\"active\\":true,\\"score\\":"))
         try buf_append_int(inout out, (i *% 17) & 1023)
         try buf_push_byte(inout out, 125)
     }
-    return buf_push_byte(inout out, 93)
+    return buf_append_slice(inout out, str_slice("]}"))
 }
 
 fn run_bench() -> Result(Int, Int) with Clock {
@@ -847,25 +860,15 @@ fn run_bench() -> Result(Int, Int) with Clock {
         let t0 = clock_now_ms()
         var checksum = 0
         with var out = try buf_new(65536) {
-            for r in 0 .. 20 {
+            for r in 0 .. 100 {
                 _ = r
-                with var doc = try map_err(Json.parse(sl), jcode) {
-                    let root = Json.root_idx(read doc)
-                    let n = try map_err(Json.arr_len(read doc, root), jcode)
-                    for i in 0 .. n {
-                        let oi = try map_err(Json.arr_get(read doc, root, i), jcode)
-                        let idi = try map_err(Json.obj_get(read doc, oi, "id"), jcode)
-                        let sci = try map_err(Json.obj_get(read doc, oi, "score"), jcode)
-                        let idn = try map_err(Json.get_node(read doc, idi), jcode)
-                        let idv = try map_err(Json.as_int(idn), jcode)
-                        let scn = try map_err(Json.get_node(read doc, sci), jcode)
-                        let scv = try map_err(Json.as_int(scn), jcode)
-                        checksum +%= (idv & 65535) +% scv
-                    }
-                    buf_clear(inout out)
-                    try map_err(Json.encode(read doc, inout out), jcode)
-                    checksum +%= buf_len(read out)
-                } close Json.free_doc(take doc)
+                let batch = try map_err(Json.from_json(Batch, sl), jcode)
+                for it in read batch.items {
+                    checksum +%= (it.id & 65535) +% it.score
+                }
+                buf_clear(inout out)
+                try map_err(Json.to_json_buf(read batch, inout out), jcode)
+                checksum +%= buf_len(read out)
             }
         } close buf_free(take out)
         print_int(clock_now_ms() -% t0)
@@ -888,25 +891,29 @@ JSON_ZIG = """const std = @import("std");
 const Item = struct {
     id: i64,
     name: []const u8,
-    ok: bool,
+    active: bool,
     score: i64,
+};
+
+const Batch = struct {
+    items: []Item,
 };
 
 fn buildPayload(alloc: std.mem.Allocator) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const w = &out.writer;
-    try w.writeByte('[');
+    try w.writeAll("{\\"items\\":[");
     var i: i64 = 0;
     while (i < 1000) : (i += 1) {
         if (i > 0) try w.writeByte(',');
-        try w.print("{{\\"id\\":{d},\\"name\\":\\"node-{d}\\",\\"ok\\":true,\\"score\\":{d}}}", .{
+        try w.print("{{\\"id\\":{d},\\"name\\":\\"node-{d}\\",\\"active\\":true,\\"score\\":{d}}}", .{
             9007199254740000 + i,
             i,
             (i * 17) & 1023,
         });
     }
-    try w.writeByte(']');
+    try w.writeAll("]}");
     return out.toOwnedSlice();
 }
 
@@ -919,10 +926,10 @@ pub fn main(init: std.process.Init) !void {
     var enc: std.Io.Writer.Allocating = .init(alloc);
     defer enc.deinit();
     var r: usize = 0;
-    while (r < 20) : (r += 1) {
-        const parsed = try std.json.parseFromSlice([]Item, alloc, raw, .{});
+    while (r < 100) : (r += 1) {
+        const parsed = try std.json.parseFromSlice(Batch, alloc, raw, .{});
         defer parsed.deinit();
-        for (parsed.value) |it| {
+        for (parsed.value.items) |it| {
             checksum +%= (it.id & 65535) +% it.score;
         }
         enc.clearRetainingCapacity();
@@ -950,16 +957,20 @@ import (
 )
 
 type Item struct {
-    ID    int64  `json:"id"`
-    Name  string `json:"name"`
-    OK    bool   `json:"ok"`
-    Score int64  `json:"score"`
+    ID     int64  `json:"id"`
+    Name   string `json:"name"`
+    Active bool   `json:"active"`
+    Score  int64  `json:"score"`
+}
+
+type Batch struct {
+    Items []Item `json:"items"`
 }
 
 func buildPayload() []byte {
     var b bytes.Buffer
     b.Grow(65536)
-    b.WriteByte('[')
+    b.WriteString(`{"items":[`)
     for i := int64(0); i < 1000; i++ {
         if i > 0 {
             b.WriteByte(',')
@@ -968,11 +979,11 @@ func buildPayload() []byte {
         b.WriteString(strconv.FormatInt(9007199254740000+i, 10))
         b.WriteString(`,"name":"node-`)
         b.WriteString(strconv.FormatInt(i, 10))
-        b.WriteString(`","ok":true,"score":`)
+        b.WriteString(`","active":true,"score":`)
         b.WriteString(strconv.FormatInt((i*17)&1023, 10))
         b.WriteByte('}')
     }
-    b.WriteByte(']')
+    b.WriteString(`]}`)
     return b.Bytes()
 }
 
@@ -980,15 +991,15 @@ func main() {
     raw := buildPayload()
     t0 := time.Now()
     var checksum int64
-    for r := 0; r < 20; r++ {
-        var items []Item
-        if err := json.Unmarshal(raw, &items); err != nil {
+    for r := 0; r < 100; r++ {
+        var batch Batch
+        if err := json.Unmarshal(raw, &batch); err != nil {
             os.Exit(1)
         }
-        for _, it := range items {
+        for _, it := range batch.Items {
             checksum += (it.ID & 65535) + it.Score
         }
-        enc, err := json.Marshal(items)
+        enc, err := json.Marshal(&batch)
         if err != nil {
             os.Exit(2)
         }
@@ -1017,26 +1028,31 @@ use std::time::Instant;
 struct Item {
     id: i64,
     name: String,
-    ok: bool,
+    active: bool,
     score: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Batch {
+    items: Vec<Item>,
 }
 
 fn build_payload() -> String {
     let mut s = String::with_capacity(65536);
-    s.push('[');
+    s.push_str("{\\"items\\":[");
     for i in 0..1000i64 {
         if i > 0 {
             s.push(',');
         }
         let _ = write!(
             &mut s,
-            "{{\\"id\\":{},\\"name\\":\\"node-{}\\",\\"ok\\":true,\\"score\\":{}}}",
+            "{{\\"id\\":{},\\"name\\":\\"node-{}\\",\\"active\\":true,\\"score\\":{}}}",
             9007199254740000 + i,
             i,
             (i * 17) & 1023
         );
     }
-    s.push(']');
+    s.push_str("]}");
     s
 }
 
@@ -1045,13 +1061,13 @@ fn main() {
     let t0 = Instant::now();
     let mut checksum: i64 = 0;
     let mut out = Vec::with_capacity(65536);
-    for _ in 0..20 {
-        let items: Vec<Item> = serde_json::from_str(&raw).unwrap();
-        for it in &items {
+    for _ in 0..100 {
+        let batch: Batch = serde_json::from_str(&raw).unwrap();
+        for it in &batch.items {
             checksum = checksum.wrapping_add((it.id & 65535) + it.score);
         }
         out.clear();
-        serde_json::to_writer(&mut out, &items).unwrap();
+        serde_json::to_writer(&mut out, &batch).unwrap();
         checksum = checksum.wrapping_add(out.len() as i64);
     }
     let dt = t0.elapsed().as_secs_f64() * 1000.0;
