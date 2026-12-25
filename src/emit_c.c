@@ -66,6 +66,7 @@ typedef struct {
     uint32_t local_count;
     uint32_t local_cap;
     uint32_t *when_lock_ids;
+    bool *when_lock_single;
     uint32_t when_lock_count;
     uint32_t when_lock_cap;
     uint32_t when_arm_id;
@@ -284,7 +285,11 @@ static void emit_managed_cleanups_mode(Emitter *em, bool is_err_exit) {
     for (uint32_t i = em->when_lock_count; i > 0u; i--) {
         uint32_t lid = em->when_lock_ids[i - 1u];
         fprintf(em->out, "    rain_cleanup_pop_to(_wcm_%u);\n", lid);
-        fprintf(em->out, "    rain_cown_release_all(_wl_%u, _wn_%u);\n", lid, lid);
+        if (em->when_lock_single[i - 1u]) {
+            fprintf(em->out, "    rain_cown_unlock_one_hdr(_wh1_%u);\n", lid);
+        } else {
+            fprintf(em->out, "    rain_cown_release_all(_wl_%u, _wn_%u);\n", lid, lid);
+        }
     }
     for (uint32_t i = em->managed_count; i > 0u; i--) {
         emit_managed_one_mode(em->out, em, i - 1u, is_err_exit);
@@ -1934,6 +1939,13 @@ static void emit_when_arm_setup(Emitter *em, const WhenArm *arm, uint32_t lid, b
                                                  : "    Rain_Cown_%s _wc_%u_%u = %s;\n",
                 en, lid, i, b->ident);
     }
+    if (cnt == 1u && !multi) {
+        fprintf(o, "    Rain_CownHeader *_wh1_%u = &_wc_%u_0->hdr;\n", lid, lid);
+        fprintf(o, "    rain_cown_acquire_one(_wh1_%u);\n", lid);
+        fprintf(o, "    uint32_t _wcm_%u = rain_cleanup_push(rain_cu_when_one, _wh1_%u);\n",
+                lid, lid);
+        return;
+    }
     fprintf(o, "    Rain_CownHeader *_wh_%u[%u] = {", lid, cnt);
     for (uint32_t i = 0u; i < cnt; i++) {
         fprintf(o, "%s &_wc_%u_%u->hdr", i == 0u ? "" : ",", lid, i);
@@ -1953,7 +1965,15 @@ static void emit_when_arm_setup(Emitter *em, const WhenArm *arm, uint32_t lid, b
     if (multi) { fprintf(o, "    bool _w_did_retry_%u = false;\n", lid); }
 }
 
-static void emit_when_arm_finish(FILE *o, uint32_t wid, uint32_t lid, uint32_t cnt, bool multi) {
+static void emit_when_arm_finish(FILE *o, uint32_t wid, uint32_t lid, const WhenArm *arm,
+                                 bool multi) {
+    uint32_t cnt = arm->cown_count;
+    if (cnt == 1u && !multi) {
+        fprintf(o, "    rain_cleanup_pop_to(_wcm_%u);\n", lid);
+        fprintf(o, "    rain_cown_release_one(_wh1_%u, %s);\n    }\n",
+                lid, arm->is_read[0] ? "false" : "true");
+        return;
+    }
     if (multi) {
         fprintf(o, "    if (_w_did_retry_%u) {\n", lid);
         fprintf(o, "        for (uint32_t _ri = 0u; _ri < %uu; _ri++) {\n", cnt);
@@ -1983,12 +2003,19 @@ static void emit_when_arm_body(Emitter *em, const WhenArm *arm, uint32_t wid,
                                uint32_t lid, bool multi_or_retry, const char *yield_var) {
     FILE *o = em->out;
     uint32_t cnt = arm->cown_count;
+    bool is_single = cnt == 1u && !multi_or_retry;
     if (em->when_lock_count >= em->when_lock_cap) {
+        uint32_t old_cap = em->when_lock_cap;
         uint32_t *next = (uint32_t *)arena_grow_array(
             em->arena, em->when_lock_ids, em->when_lock_count, &em->when_lock_cap,
             sizeof(uint32_t), RAIN_TABLE_HARD_MAX);
         assert(next != NULL);
         em->when_lock_ids = next;
+        bool *next_s = (bool *)arena_grow_array(
+            em->arena, em->when_lock_single, em->when_lock_count, &old_cap,
+            sizeof(bool), RAIN_TABLE_HARD_MAX);
+        assert(next_s != NULL);
+        em->when_lock_single = next_s;
     }
     emit_when_arm_setup(em, arm, lid, multi_or_retry);
     uint32_t saved_locals = em->local_count;
@@ -1997,7 +2024,8 @@ static void emit_when_arm_body(Emitter *em, const WhenArm *arm, uint32_t wid,
     EmitYieldMode prev_ym = em->yield_mode;
     char prev_yv[RAIN_IDENT_LEN_MAX];
     memcpy(prev_yv, em->when_yield_var, sizeof(prev_yv));
-    em->when_lock_ids[em->when_lock_count++] = lid;
+    em->when_lock_ids[em->when_lock_count] = lid;
+    em->when_lock_single[em->when_lock_count++] = is_single;
     em->when_arm_id = lid;
     em->when_saved_managed = em->managed_count;
     em->yield_mode = EY_WHEN;
@@ -2022,7 +2050,7 @@ static void emit_when_arm_body(Emitter *em, const WhenArm *arm, uint32_t wid,
     if (multi_or_retry || yield_var != NULL) {
         fprintf(o, "    _rain_when_end_%u: ;\n", lid);
     }
-    emit_when_arm_finish(o, wid, lid, cnt, multi_or_retry);
+    emit_when_arm_finish(o, wid, lid, arm, multi_or_retry);
 }
 
 static void emit_when_chain(Emitter *em, const WhenArm *arms, uint32_t arm_count,

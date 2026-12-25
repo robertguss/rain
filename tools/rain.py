@@ -90,6 +90,30 @@ WASM_RUNTIME_NAMES = WASM_RUNTIME_HEADERS + WASM_RUNTIME_SRCS
 ALL_RUNTIME_NAMES = RUNTIME_NAMES + WASM_RUNTIME_NAMES
 
 VALID_TARGETS = ("native", "wasm32-wasip1", "wasm32-unknown-unknown")
+VALID_CPUS = ("generic", "native", "v3")
+
+
+def cc_cpu_flags(cpu: str) -> List[str]:
+    if cpu == "generic":
+        return []
+    mach = platform.machine().lower()
+    if cpu == "native":
+        if mach in ("arm64", "aarch64"):
+            return ["-mcpu=native"]
+        return ["-march=native"]
+    if cpu == "v3":
+        if mach not in ("x86_64", "amd64"):
+            print(
+                f"rain: --cpu v3 requires x86_64 host (detected '{mach}')",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        return ["-march=x86-64-v3"]
+    print(
+        f"rain: unsupported --cpu '{cpu}' (expected one of {', '.join(VALID_CPUS)})",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 
 
 def resolve_layout() -> Tuple[
@@ -554,6 +578,7 @@ def build_core_runtime_archive_to(
     release: bool,
     sanitize: bool = False,
     tsan: bool = False,
+    cpu: str = "generic",
 ) -> None:
     opt = "-O3" if release else ("-O1" if (sanitize or tsan) else "-O0")
     flags = [
@@ -570,7 +595,7 @@ def build_core_runtime_archive_to(
         opt,
         "-I",
         str(rt_dir),
-    ] + stack_clash_flags(cc)
+    ] + stack_clash_flags(cc) + cc_cpu_flags(cpu)
     cc_is_san = sanitize or tsan or ("san" in pathlib.Path(cc).name.lower())
     if not cc_is_san:
         flags += cc_freestanding_inc_flags(cc)
@@ -597,6 +622,7 @@ def _hosted_rt_flags(
     sanitize: bool,
     sim: bool,
     tsan: bool,
+    cpu: str = "generic",
 ) -> List[str]:
     opt = "-O3" if release else ("-O1" if (sanitize or tsan) else "-O0")
     flags = [
@@ -611,7 +637,7 @@ def _hosted_rt_flags(
         opt,
         "-I",
         str(rt_dir),
-    ] + stack_clash_flags(cc)
+    ] + stack_clash_flags(cc) + cc_cpu_flags(cpu)
     cc_is_san = sanitize or tsan or ("san" in pathlib.Path(cc).name.lower())
     if not cc_is_san:
         flags += ["-ffunction-sections", "-fdata-sections"]
@@ -640,8 +666,9 @@ def build_os_runtime_archive_to(
     sanitize: bool = False,
     sim: bool = False,
     tsan: bool = False,
+    cpu: str = "generic",
 ) -> None:
-    flags = _hosted_rt_flags(rt_dir, cc, release, sanitize, sim, tsan)
+    flags = _hosted_rt_flags(rt_dir, cc, release, sanitize, sim, tsan, cpu=cpu)
     _archive_c_units(out_path, rt_dir, cc, list(OS_RUNTIME_SRCS), flags)
 
 
@@ -653,8 +680,9 @@ def build_runtime_archive_to(
     sanitize: bool = False,
     sim: bool = False,
     tsan: bool = False,
+    cpu: str = "generic",
 ) -> None:
-    flags = _hosted_rt_flags(rt_dir, cc, release, sanitize, sim, tsan)
+    flags = _hosted_rt_flags(rt_dir, cc, release, sanitize, sim, tsan, cpu=cpu)
     c_names = [name for name in RUNTIME_NAMES if name.endswith(".c")]
     _archive_c_units(out_path, rt_dir, cc, c_names, flags)
 
@@ -665,8 +693,9 @@ def ensure_core_runtime_archive(
     sanitize: bool = False,
     tsan: bool = False,
     pinned: Set[str] | None = None,
+    cpu: str = "generic",
 ) -> pathlib.Path:
-    if not sanitize and not tsan and not os.environ.get("RAIN_CC"):
+    if cpu == "generic" and not sanitize and not tsan and not os.environ.get("RAIN_CC"):
         prebuilt = PREBUILT_RT_CORE_REL if release else PREBUILT_RT_CORE_DEV
         if prebuilt.is_file():
             return prebuilt
@@ -681,14 +710,15 @@ def ensure_core_runtime_archive(
     san_tag = b"tsan" if tsan else (b"san_nofn" if sanitize else b"std")
     scp_tag = b"scp" if stack_clash_flags(cc) else b"noscp"
     fs_tag = b"nostdinc" if cc_freestanding_inc_flags(cc) else b"stdinc"
-    key = hash_parts(
-        [cc.encode(), opt.encode(), b"core_pic", san_tag, scp_tag, fs_tag]
-        + [p.read_bytes() for p in CORE_RUNTIME_FILES]
-    )
+    cpu_tag = b"" if cpu == "generic" else f"cpu:{cpu}".encode()
+    key_parts = [cc.encode(), opt.encode(), b"core_pic", san_tag, scp_tag, fs_tag]
+    if cpu_tag:
+        key_parts.append(cpu_tag)
+    key = hash_parts(key_parts + [p.read_bytes() for p in CORE_RUNTIME_FILES])
     arc_path = rt_cache / f"librain_rt_core-{key[:16]}.a"
     if not arc_path.is_file():
         build_core_runtime_archive_to(
-            arc_path, RUNTIME_DIR, cc, release=release, sanitize=sanitize, tsan=tsan
+            arc_path, RUNTIME_DIR, cc, release=release, sanitize=sanitize, tsan=tsan, cpu=cpu
         )
     rel_pin = f"runtime/{arc_path.name}"
     if pinned is not None:
@@ -705,6 +735,7 @@ def ensure_os_runtime_archive(
     sim: bool = False,
     tsan: bool = False,
     pinned: Set[str] | None = None,
+    cpu: str = "generic",
 ) -> pathlib.Path:
     missing = [str(p) for p in OS_RUNTIME_FILES if not p.is_file()]
     if missing:
@@ -716,14 +747,16 @@ def ensure_os_runtime_archive(
     opt = "-O3" if release else ("-O1" if (sanitize or tsan) else "-O0")
     san_tag = b"tsan" if tsan else (b"san_nofn" if sanitize else b"std")
     scp_tag = b"scp" if stack_clash_flags(cc) else b"noscp"
-    key = hash_parts(
-        [cc.encode(), opt.encode(), b"os_pic", san_tag, scp_tag, b"sim" if sim else b"real"]
-        + [p.read_bytes() for p in OS_RUNTIME_FILES]
-    )
+    cpu_tag = b"" if cpu == "generic" else f"cpu:{cpu}".encode()
+    key_parts = [cc.encode(), opt.encode(), b"os_pic", san_tag, scp_tag, b"sim" if sim else b"real"]
+    if cpu_tag:
+        key_parts.append(cpu_tag)
+    key = hash_parts(key_parts + [p.read_bytes() for p in OS_RUNTIME_FILES])
     arc_path = rt_cache / f"librain_rt_os-{key[:16]}.a"
     if not arc_path.is_file():
         build_os_runtime_archive_to(
-            arc_path, RUNTIME_DIR, cc, release=release, sanitize=sanitize, sim=sim, tsan=tsan
+            arc_path, RUNTIME_DIR, cc, release=release, sanitize=sanitize,
+            sim=sim, tsan=tsan, cpu=cpu,
         )
     rel_pin = f"runtime/{arc_path.name}"
     if pinned is not None:
@@ -740,8 +773,9 @@ def ensure_runtime_archive(
     sim: bool = False,
     tsan: bool = False,
     pinned: Set[str] | None = None,
+    cpu: str = "generic",
 ) -> pathlib.Path:
-    if not sanitize and not sim and not tsan and not os.environ.get("RAIN_CC"):
+    if cpu == "generic" and not sanitize and not sim and not tsan and not os.environ.get("RAIN_CC"):
         prebuilt = PREBUILT_RT_REL if release else PREBUILT_RT_DEV
         if prebuilt.is_file():
             return prebuilt
@@ -755,14 +789,16 @@ def ensure_runtime_archive(
     opt = "-O3" if release else ("-O1" if (sanitize or tsan) else "-O0")
     san_tag = b"tsan" if tsan else (b"san_nofn" if sanitize else b"std")
     scp_tag = b"scp" if stack_clash_flags(cc) else b"noscp"
-    key = hash_parts(
-        [cc.encode(), opt.encode(), b"pic", san_tag, scp_tag, b"sim" if sim else b"real"]
-        + [p.read_bytes() for p in RUNTIME_FILES]
-    )
+    cpu_tag = b"" if cpu == "generic" else f"cpu:{cpu}".encode()
+    key_parts = [cc.encode(), opt.encode(), b"pic", san_tag, scp_tag, b"sim" if sim else b"real"]
+    if cpu_tag:
+        key_parts.append(cpu_tag)
+    key = hash_parts(key_parts + [p.read_bytes() for p in RUNTIME_FILES])
     arc_path = rt_cache / f"librain_rt-{key[:16]}.a"
     if not arc_path.is_file():
         build_runtime_archive_to(
-            arc_path, RUNTIME_DIR, cc, release=release, sanitize=sanitize, sim=sim, tsan=tsan
+            arc_path, RUNTIME_DIR, cc, release=release, sanitize=sanitize,
+            sim=sim, tsan=tsan, cpu=cpu,
         )
     rel_pin = f"runtime/{arc_path.name}"
     if pinned is not None:
@@ -1341,6 +1377,7 @@ def build_module_obj(
     forbid_comments: bool = False,
     lto: bool = False,
     target: str = "native",
+    cpu: str = "generic",
 ) -> Tuple[pathlib.Path, bool]:
     objs_dir = root / "objs"
     objs_dir.mkdir(parents=True, exist_ok=True)
@@ -1350,9 +1387,11 @@ def build_module_obj(
     if wasm_mode:
         cc_bin, _, _ = find_wasm_toolchain()
         scp: List[str] = []
+        cpu_flags: List[str] = []
     else:
         cc_bin = find_cc()
         scp = stack_clash_flags(cc_bin)
+        cpu_flags = cc_cpu_flags(cpu)
     key_parts = [
         rainc_cache_tag(rainc),
         runtime_header_tag(),
@@ -1366,6 +1405,8 @@ def build_module_obj(
         mode.encode(),
         src_bytes,
     ]
+    if (not wasm_mode) and cpu != "generic":
+        key_parts.append(f"cpu:{cpu}".encode())
     if wasm_mode:
         key_parts.extend([target.encode(), cc_bin.encode()])
     if not release:
@@ -1456,6 +1497,7 @@ def build_module_obj(
                     opt,
                 ]
                 + scp
+                + cpu_flags
                 + extra
                 + ["-I", str(RUNTIME_DIR), "-c", str(c_tmp), "-o", str(o_tmp)],
                 text=True,
@@ -2352,6 +2394,7 @@ def build_rain_target(
     sim: bool = False,
     forbid_comments: bool = False,
     target: str = "native",
+    cpu: str = "generic",
 ) -> pathlib.Path:
     bins_dir = root / "bins"
     bins_dir.mkdir(parents=True, exist_ok=True)
@@ -2394,6 +2437,7 @@ def build_rain_target(
             forbid_comments=forbid_comments,
             lto=use_lto,
             target=target,
+            cpu=cpu,
         )
         objs.append(obj_path)
         if was_hit:
@@ -2446,20 +2490,24 @@ def build_rain_target(
             sys.stderr.write(json.dumps(stats) + "\n")
         return bin_path
     rt_lib = ensure_runtime_archive(
-        root, release=release, sanitize=sanitize, sim=sim, pinned=pinned
+        root, release=release, sanitize=sanitize, sim=sim, pinned=pinned, cpu=cpu
     )
     use_rdyn = (not release) and (sys.platform == "linux")
+    cpu_flags = cc_cpu_flags(cpu)
+    link_parts = [
+        rainc_cache_tag(rainc),
+        rainc_cache_tag(rt_lib),
+        entry_mode.encode(),
+        b"rel" if release else b"dev",
+        b"lto" if use_lto else b"nolto",
+        b"san" if sanitize else b"std",
+        b"rdyn" if use_rdyn else b"nordyn",
+        b"sim" if sim else b"real",
+    ]
+    if cpu != "generic":
+        link_parts.append(f"cpu:{cpu}".encode())
     link_key = hash_parts(
-        [
-            rainc_cache_tag(rainc),
-            rainc_cache_tag(rt_lib),
-            entry_mode.encode(),
-            b"rel" if release else b"dev",
-            b"lto" if use_lto else b"nolto",
-            b"san" if sanitize else b"std",
-            b"rdyn" if use_rdyn else b"nordyn",
-            b"sim" if sim else b"real",
-        ]
+        link_parts
         + [o.name.encode() for o in objs]
         + [h.encode() for h in ffi_hashes + ffi_flags]
     )
@@ -2467,7 +2515,7 @@ def build_rain_target(
     if not bin_path.is_file():
         b_tmp = bins_dir / f"{link_key[:24]}.{os.getpid()}.bin"
         extra = (
-            (["-flto=thin"] if use_lto else [])
+            (["-flto=thin"] + cpu_flags if use_lto else [])
             if release
             else (
                 ["-fsanitize=address,undefined", "-fno-sanitize=function"] if sanitize else []
@@ -2651,6 +2699,7 @@ def build_rain_library(
     ffi_manifest: pathlib.Path | None = None,
     forbid_comments: bool = False,
     target: str = "native",
+    cpu: str = "generic",
 ) -> Tuple[pathlib.Path, pathlib.Path]:
     libs_dir = root / "libs"
     libs_dir.mkdir(parents=True, exist_ok=True)
@@ -2680,7 +2729,7 @@ def build_rain_library(
         mode = "lib" if mod == entry_resolved else "obj"
         obj_path, _ = build_module_obj(
             rainc, root, mod, dep_ifaces, mode, release, sanitize, pinned,
-            forbid_comments=forbid_comments, lto=False, target=target,
+            forbid_comments=forbid_comments, lto=False, target=target, cpu=cpu,
         )
         objs.append(obj_path)
         if mod == entry_resolved:
@@ -2741,7 +2790,9 @@ def build_rain_library(
         pinned.add(f"libs/{hdr_path.name}")
         enforce_lru(root, pinned)
         return lib_path, hdr_path
-    rt_lib = ensure_runtime_archive(root, release=release, sanitize=sanitize, pinned=pinned)
+    rt_lib = ensure_runtime_archive(
+        root, release=release, sanitize=sanitize, pinned=pinned, cpu=cpu
+    )
     ext = (".dylib" if sys.platform == "darwin" else ".so") if shared else ".a"
     base_parts = (
         [
@@ -2949,6 +3000,7 @@ def run_test_targets(
     forbid_comments: bool,
     test_filter: str | None = None,
     target: str = "native",
+    cpu: str = "generic",
 ) -> int:
     run_env = os.environ.copy()
     if test_filter:
@@ -2968,6 +3020,7 @@ def run_test_targets(
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
             target=target,
+            cpu=cpu,
         )
         exec_cmd = wasm_exec_cmd(b, [], run_env) if wasm_mode else [str(b)]
         res = subprocess.run(exec_cmd, text=True, capture_output=True, env=run_env)
@@ -3014,6 +3067,7 @@ def run_test_targets(
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
             target=target,
+            cpu=cpu,
         )
         exec_cmd = wasm_exec_cmd(b, [], run_env) if wasm_mode else [str(b)]
         res = subprocess.run(exec_cmd, text=True, capture_output=True, env=run_env)
@@ -3160,6 +3214,8 @@ def main() -> int:
     emit_certs = None
     test_filter = None
     target = "native"
+    cpu = os.environ.get("RAIN_CPU", "generic") or "generic"
+    cpu_explicit = False
     files: List[str] = []
     i = 0
     while i < len(rest):
@@ -3185,6 +3241,20 @@ def main() -> int:
                 return 2
             target = rest[i + 1]
             i += 2
+        elif rest[i] == "--cpu":
+            if i + 1 >= len(rest) or not rest[i + 1]:
+                print(
+                    f"rain {cmd}: --cpu requires one of {', '.join(VALID_CPUS)}",
+                    file=sys.stderr,
+                )
+                return 2
+            cpu = rest[i + 1]
+            cpu_explicit = True
+            i += 2
+        elif rest[i].startswith("--cpu="):
+            cpu = rest[i].split("=", 1)[1]
+            cpu_explicit = True
+            i += 1
         elif rest[i] == "--filter":
             if i + 1 >= len(rest) or not rest[i + 1]:
                 print("rain test: --filter requires a non-empty substring", file=sys.stderr)
@@ -3194,6 +3264,27 @@ def main() -> int:
         else:
             files.append(rest[i])
             i += 1
+    if cpu not in VALID_CPUS:
+        print(
+            f"rain {cmd}: unsupported --cpu '{cpu}' "
+            f"(expected one of {', '.join(VALID_CPUS)})",
+            file=sys.stderr,
+        )
+        return 2
+    if cpu_explicit and cmd not in ("build", "run", "test"):
+        print(
+            f"rain {cmd}: --cpu is only supported by 'rain build', 'rain run', and 'rain test'",
+            file=sys.stderr,
+        )
+        return 2
+    if is_wasm_target(target) and cpu != "generic":
+        if cpu_explicit:
+            print(
+                f"rain {cmd}: --cpu '{cpu}' is not supported on WebAssembly target '{target}'",
+                file=sys.stderr,
+            )
+            return 2
+        cpu = "generic"
     if target not in VALID_TARGETS:
         print(
             f"rain {cmd}: unsupported --target '{target}' "
@@ -3303,6 +3394,7 @@ def main() -> int:
             forbid_comments=forbid_comments,
             test_filter=test_filter,
             target=target,
+            cpu=cpu,
         )
     if cmd == "check":
         return run_check_targets(
@@ -3329,6 +3421,7 @@ def main() -> int:
                 ffi_manifest=ffi_manifest,
                 forbid_comments=forbid_comments,
                 target=target,
+                cpu=cpu,
             )
             if out_path is not None:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3353,6 +3446,7 @@ def main() -> int:
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
             target=target,
+            cpu=cpu,
         )
         if out_path:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3372,6 +3466,7 @@ def main() -> int:
             ffi_manifest=ffi_manifest,
             forbid_comments=forbid_comments,
             target=target,
+            cpu=cpu,
         )
         exec_cmd = wasm_exec_cmd(b, prog_args) if is_wasm_target(target) else ([str(b)] + prog_args)
         return subprocess.run(exec_cmd).returncode
