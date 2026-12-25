@@ -429,6 +429,47 @@ func main() {
 }
 """
 
+HASHMAP_RAIN = """module BenchHashmap
+
+fn benchmark(count: Int) -> Result(Int, Int) with Clock {
+    var m = try map_new(Bytes, Bytes, count)
+    defer map_free(take m)
+    var checksum = 0
+    let start = clock_now_ms()
+    for i in 0 .. count {
+        var key = "key-"
+        try bytes_append_int(inout key, i)
+        _ = try map_put(inout m, read key, read key)
+    }
+    for pass in 0 .. 2 {
+        _ = pass
+        for i in 0 .. count {
+            var key = "key-"
+            try bytes_append_int(inout key, i)
+            let query = try bytes_slice(read key, 0, bytes_len(read key))
+            let found = try map_get_view(read m, query)
+            if not slice_eq(found, query) {
+                return err(3)
+            }
+            checksum +%= slice_len(found)
+        }
+    }
+    print_int(clock_now_ms() -% start)
+    return ok(checksum)
+}
+
+fn main() -> Int {
+    handle Clock with OsClock {
+        let sum = unwrap_or(benchmark(200000), -1)
+        print_int(sum)
+        if sum != 3777780 {
+            return 1
+        }
+    }
+    return 0
+}
+"""
+
 HASHMAP_C = """#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
@@ -472,13 +513,13 @@ static double now_ms(void) {
 }
 
 int main(void) {
-    const size_t cap = 262144;
+    const size_t cap = 524288;
     const size_t mask = cap - 1;
     Slot *tab = (Slot *)calloc(cap, sizeof(Slot));
     if (!tab) { return 1; }
     double t0 = now_ms();
     char buf[24];
-    for (int i = 0; i < 100000; i++) {
+    for (int i = 0; i < 200000; i++) {
         size_t len = fmt_key(buf, i);
         uint64_t h = fnv1a(buf, len);
         size_t idx = (size_t)h & mask;
@@ -496,7 +537,7 @@ int main(void) {
     }
     int64_t checksum = 0;
     for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; i < 100000; i++) {
+        for (int i = 0; i < 200000; i++) {
             size_t len = fmt_key(buf, i);
             uint64_t h = fnv1a(buf, len);
             size_t idx = (size_t)h & mask;
@@ -517,7 +558,7 @@ int main(void) {
     double dt = now_ms() - t0;
     free(tab);
     printf("%.2f\\n%lld\\n", dt, (long long)checksum);
-    return checksum == 1777780 ? 0 : 1;
+    return checksum == 3777780 ? 0 : 1;
 }
 """
 
@@ -537,17 +578,17 @@ static void fmt_key(std::string &out, int i) {
 
 int main() {
     std::unordered_map<std::string, std::string> m;
-    m.reserve(100000);
+    m.reserve(200000);
     std::string q;
     q.reserve(24);
     auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < 100000; ++i) {
+    for (int i = 0; i < 200000; ++i) {
         fmt_key(q, i);
         m.emplace(q, q);
     }
     int64_t checksum = 0;
     for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < 100000; ++i) {
+        for (int i = 0; i < 200000; ++i) {
             fmt_key(q, i);
             auto it = m.find(q);
             if (it == m.end() || it->second != q) {
@@ -559,7 +600,7 @@ int main() {
     double dt = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
     std::printf("%.2f\\n%lld\\n", dt, static_cast<long long>(checksum));
-    return checksum == 1777780 ? 0 : 1;
+    return checksum == 3777780 ? 0 : 1;
 }
 """
 
@@ -568,17 +609,17 @@ use std::fmt::Write;
 use std::time::Instant;
 
 fn main() {
-    let mut m: HashMap<String, String> = HashMap::with_capacity(100_000);
+    let mut m: HashMap<String, String> = HashMap::with_capacity(200_000);
     let mut checksum: i64 = 0;
     let mut q = String::with_capacity(24);
     let t0 = Instant::now();
-    for i in 0..100_000i64 {
+    for i in 0..200_000i64 {
         q.clear();
         let _ = write!(&mut q, "key-{}", i);
         m.insert(q.clone(), q.clone());
     }
     for _ in 0..2 {
-        for i in 0..100_000i64 {
+        for i in 0..200_000i64 {
             q.clear();
             let _ = write!(&mut q, "key-{}", i);
             match m.get(q.as_str()) {
@@ -589,7 +630,7 @@ fn main() {
     }
     let dt = t0.elapsed().as_secs_f64() * 1000.0;
     println!("{:.2}\\n{}", dt, checksum);
-    if checksum != 1777780 {
+    if checksum != 3777780 {
         std::process::exit(1);
     }
 }
@@ -601,11 +642,11 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     var m = std.StringHashMap([]const u8).init(init.gpa);
     defer m.deinit();
-    try m.ensureTotalCapacity(100_000);
+    try m.ensureTotalCapacity(200_000);
     var qbuf: [24]u8 = undefined;
     const t0 = std.Io.Clock.awake.now(init.io);
     var i: usize = 0;
-    while (i < 100_000) : (i += 1) {
+    while (i < 200_000) : (i += 1) {
         const s = try std.fmt.bufPrint(&qbuf, "key-{d}", .{i});
         const owned = try arena.dupe(u8, s);
         try m.put(owned, owned);
@@ -614,7 +655,7 @@ pub fn main(init: std.process.Init) !void {
     var pass: usize = 0;
     while (pass < 2) : (pass += 1) {
         i = 0;
-        while (i < 100_000) : (i += 1) {
+        while (i < 200_000) : (i += 1) {
             const s = try std.fmt.bufPrint(&qbuf, "key-{d}", .{i});
             const v = m.get(s) orelse return error.MissingKey;
             if (!std.mem.eql(u8, v, s)) return error.BadValue;
@@ -627,7 +668,7 @@ pub fn main(init: std.process.Init) !void {
     var w = std.Io.File.stdout().writer(init.io, &out_buf);
     try w.interface.print("{d:.2}\\n{d}\\n", .{ dt_ms, checksum });
     try w.interface.flush();
-    if (checksum != 1777780) return error.BadChecksum;
+    if (checksum != 3777780) return error.BadChecksum;
 }
 """
 
@@ -641,18 +682,18 @@ import (
 )
 
 func main() {
-    m := make(map[string]string, 100000)
+    m := make(map[string]string, 200000)
     var checksum int64
     buf := make([]byte, 0, 24)
     t0 := time.Now()
-    for i := int64(0); i < 100000; i++ {
+    for i := int64(0); i < 200000; i++ {
         buf = append(buf[:0], "key-"...)
         buf = strconv.AppendInt(buf, i, 10)
         k := string(buf)
         m[k] = k
     }
     for pass := 0; pass < 2; pass++ {
-        for i := int64(0); i < 100000; i++ {
+        for i := int64(0); i < 200000; i++ {
             buf = append(buf[:0], "key-"...)
             buf = strconv.AppendInt(buf, i, 10)
             v, ok := m[string(buf)]
@@ -664,7 +705,7 @@ func main() {
     }
     dt := float64(time.Since(t0).Nanoseconds()) / 1e6
     fmt.Printf("%.2f\\n%d\\n", dt, checksum)
-    if checksum != 1777780 {
+    if checksum != 3777780 {
         os.Exit(1)
     }
 }
