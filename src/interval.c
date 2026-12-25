@@ -637,7 +637,9 @@ static void istate_pop_to(IState *s, uint32_t base_v) {
     while (s->var_count > base_v) {
         luf_detach(s, s->var_count - 1u);
         s->var_count -= 1u;
-        istate_invalidate_var(s, s->vars[s->var_count].name, false);
+        if (strchr(s->vars[s->var_count].name, '.') == NULL) {
+            istate_invalidate_var(s, s->vars[s->var_count].name, false);
+        }
     }
 }
 
@@ -663,39 +665,102 @@ static void istate_add_fact(IState *s, RelFactKind kind, const char *lhs,
     }
 }
 
+static bool iv_path_overlaps(const char *a, const char *b) {
+    if (a == NULL || b == NULL || a[0] == '\0' || b[0] == '\0') { return false; }
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    if (la == lb) { return memcmp(a, b, la) == 0; }
+    if (la < lb) { return memcmp(a, b, la) == 0 && b[la] == '.'; }
+    return memcmp(a, b, lb) == 0 && a[lb] == '.';
+}
+
+static bool iv_expr_path_depth(const Expr *e, char out[RAIN_IDENT_LEN_MAX], uint32_t depth) {
+    if (e == NULL || depth >= 16u) { return false; }
+    if (e->kind == EX_VAR) {
+        size_t n = strlen(e->u.var_name);
+        if (n == 0u || n >= RAIN_IDENT_LEN_MAX) { return false; }
+        memcpy(out, e->u.var_name, n + 1u);
+        return true;
+    }
+    if (e->kind == EX_FIELD) {
+        char base[RAIN_IDENT_LEN_MAX];
+        if (!iv_expr_path_depth(e->u.field.base, base, depth + 1u)) { return false; }
+        size_t bl = strlen(base);
+        size_t fl = strlen(e->u.field.field_name);
+        if (fl == 0u || bl + 1u + fl >= RAIN_IDENT_LEN_MAX) { return false; }
+        memcpy(out, base, bl);
+        out[bl] = '.';
+        memcpy(out + bl + 1u, e->u.field.field_name, fl + 1u);
+        return true;
+    }
+    return false;
+}
+
+static bool iv_expr_path(const Expr *e, char out[RAIN_IDENT_LEN_MAX]) {
+    return iv_expr_path_depth(e, out, 0u);
+}
+
+static IVar *istate_ensure_path_var(IState *s, const char *path, const TypeRef *ty) {
+    IVar *v = istate_find(s, path);
+    if (v != NULL || strchr(path, '.') == NULL || ty == NULL) { return v; }
+    int64_t cap = container_max_len(ty);
+    if (cap <= 0 || !istate_ensure_var_cap(s, s->var_count + 1u)) { return NULL; }
+    uint32_t idx = s->var_count++;
+    IVar *nv = &s->vars[idx];
+    memset(nv, 0, sizeof(*nv));
+    strncpy(nv->name, path, RAIN_IDENT_LEN_MAX - 1u);
+    nv->var_type = ty;
+    nv->range = iv_type_top(ty);
+    nv->is_container = true;
+    nv->max_len = cap;
+    nv->len_range = container_reset_len(nv);
+    s->luf_parent[idx] = (int32_t)idx;
+    s->luf_delta[idx] = 0;
+    return nv;
+}
+
 static void istate_invalidate_var(IState *s, const char *name, bool keep_lt_len) {
     assert(s != NULL);
     assert(name != NULL);
-    int32_t vidx = istate_find_idx(s, name);
-    if (vidx >= 0 && !keep_lt_len) {
-        luf_detach(s, (uint32_t)vidx);
-        s->vars[vidx].ver += 1u;
+    for (uint32_t i = 0u; i < s->var_count; i++) {
+        if (!iv_path_overlaps(s->vars[i].name, name)) { continue; }
+        if (!keep_lt_len) {
+            luf_detach(s, i);
+            s->vars[i].ver += 1u;
+            if (strcmp(s->vars[i].name, name) != 0) {
+                s->vars[i].range = iv_type_top(s->vars[i].var_type);
+                s->vars[i].len_of[0] = '\0';
+                if (s->vars[i].is_container) {
+                    s->vars[i].len_range = container_reset_len(&s->vars[i]);
+                }
+            }
+        } else if (s->vars[i].is_container) {
+            s->vars[i].len_range.hi = s->vars[i].max_len;
+        }
     }
     uint32_t out = 0u;
     for (uint32_t i = 0u; i < s->fact_count; i++) {
         const RelFact *f = &s->facts[i];
-        bool drop = strcmp(f->lhs, name) == 0;
-        if (strcmp(f->rhs, name) == 0) {
-            if (!keep_lt_len || f->kind != RF_VAR_LT_LEN) {
-                drop = true;
-            }
+        bool drop = iv_path_overlaps(f->lhs, name);
+        if (iv_path_overlaps(f->rhs, name)) {
+            if (!keep_lt_len || f->kind != RF_VAR_LT_LEN) { drop = true; }
         }
-        if (!drop) {
-            s->facts[out++] = *f;
-        }
+        if (!drop) { s->facts[out++] = *f; }
     }
     s->fact_count = out;
     for (uint32_t i = 0u; i < s->var_count; i++) {
-        if (strcmp(s->vars[i].len_of, name) == 0) {
+        if (iv_path_overlaps(s->vars[i].len_of, name)) {
             if (keep_lt_len) {
-                istate_add_fact(s, RF_VAR_LE_LEN, s->vars[i].name, name, 0);
+                istate_add_fact(s, RF_VAR_LE_LEN, s->vars[i].name, s->vars[i].len_of, 0);
             }
             s->vars[i].len_of[0] = '\0';
         }
     }
 }
 
-static bool extract_len_target(const IState *s, const Expr *e, char out[RAIN_IDENT_LEN_MAX]) {
+static bool extract_len_target_expr(const IState *s, const Expr *e, char out[RAIN_IDENT_LEN_MAX],
+                                    const TypeRef **out_ty) {
+    if (out_ty != NULL) { *out_ty = NULL; }
     if (e == NULL) { return false; }
     if (e->kind == EX_VAR) {
         const IVar *v = istate_find_c(s, e->u.var_name);
@@ -712,14 +777,17 @@ static bool extract_len_target(const IState *s, const Expr *e, char out[RAIN_IDE
             strcmp(c, "slice_len") == 0 || strcmp(c, "list_len") == 0 ||
             strcmp(c, "array_len") == 0) {
             const Expr *a0 = e->u.call.args[0].expr;
-            if (a0->kind == EX_VAR) {
-                strncpy(out, a0->u.var_name, RAIN_IDENT_LEN_MAX - 1u);
-                out[RAIN_IDENT_LEN_MAX - 1u] = '\0';
+            if (iv_expr_path(a0, out)) {
+                if (out_ty != NULL) { *out_ty = a0->resolved_type; }
                 return true;
             }
         }
     }
     return false;
+}
+
+static bool extract_len_target(const IState *s, const Expr *e, char out[RAIN_IDENT_LEN_MAX]) {
+    return extract_len_target_expr(s, e, out, NULL);
 }
 
 static bool eval_static_const_int(const Program *prog, const IState *s,
@@ -950,9 +1018,12 @@ static Interval builtin_return_iv(const Program *prog, const IState *s, const Ex
     }
     if ((strcmp(c, "bytes_len") == 0 || strcmp(c, "buf_len") == 0 ||
          strcmp(c, "slice_len") == 0 || strcmp(c, "list_len") == 0) &&
-        e->u.call.arg_count == 1u && e->u.call.args[0].expr->kind == EX_VAR) {
-        const IVar *v = istate_find_c(s, e->u.call.args[0].expr->u.var_name);
-        if (v != NULL && v->is_container) { return v->len_range; }
+        e->u.call.arg_count == 1u) {
+        char cpath[RAIN_IDENT_LEN_MAX];
+        if (iv_expr_path(e->u.call.args[0].expr, cpath)) {
+            const IVar *v = istate_find_c(s, cpath);
+            if (v != NULL && v->is_container) { return v->len_range; }
+        }
     }
     const BuiltinSpec *spec = builtin_spec_find(c);
     if (spec != NULL && (spec->flags & BF_HAS_IV) != 0u) {
@@ -1386,7 +1457,9 @@ static void fmt_iv_fact(char *dst, size_t n, const char *name, Interval iv) {
 static void build_index_proof_goal(const IState *s, const Expr *base, const Expr *idx,
                                    Interval idx_iv, int64_t len_lo, bool ok_lo, bool ok_hi,
                                    ProofGoal *g) {
-    const char *bn = (base->kind == EX_VAR) ? base->u.var_name : "container";
+    char bpath[RAIN_IDENT_LEN_MAX];
+    bool has_bp = iv_expr_path(base, bpath);
+    const char *bn = has_bp ? bpath : "expr";
     const char *in = (idx->kind == EX_VAR) ? idx->u.var_name : "idx";
     const char *lf = len_fn_for_type(base->resolved_type);
     const char *lp = len_arg_prefix(base->resolved_type);
@@ -1407,8 +1480,8 @@ static void build_index_proof_goal(const IState *s, const Expr *base, const Expr
         proof_goal_add_est(g, buf);
     } else {
         RelLenWit lw = {0};
-        if (base->kind == EX_VAR && idx->kind == EX_VAR &&
-            find_var_le_len_wit(s, idx->u.var_name, base->u.var_name, 0, &lw)) {
+        if (has_bp && idx->kind == EX_VAR &&
+            find_var_le_len_wit(s, idx->u.var_name, bpath, 0, &lw)) {
             snprintf(buf, sizeof(buf), "%s <= %s(%s%s)", in, lf, lp, bn);
             proof_goal_add_est(g, buf);
         } else if (len_lo > 0) {
@@ -1424,7 +1497,8 @@ static void build_subslice_proof_goal(const Expr *e, const SubsliceCertData *d, 
     const Expr *base = e->u.subslice.base;
     const Expr *se = e->u.subslice.start;
     const Expr *ee = e->u.subslice.end;
-    const char *bn = (base->kind == EX_VAR) ? base->u.var_name : "container";
+    char bpath[RAIN_IDENT_LEN_MAX];
+    const char *bn = iv_expr_path(base, bpath) ? bpath : "expr";
     const char *sn = (se->kind == EX_VAR) ? se->u.var_name : "start";
     const char *en = (ee->kind == EX_VAR) ? ee->u.var_name : "end";
     const char *lf = len_fn_for_type(base->resolved_type);
@@ -1516,13 +1590,14 @@ static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval 
         len_lo = (int64_t)array_type_len(base->resolved_type);
         if (idx_iv.hi < (rain_i128)len_lo) { ok_hi = true; }
     }
+    char cpath[RAIN_IDENT_LEN_MAX];
+    bool has_cp = iv_expr_path(base, cpath);
     if (base->kind == EX_STR) {
         uint32_t dlen = decoded_str_len_iv(base->u.str_lit.bytes, base->u.str_lit.length);
         len_lo = (int64_t)dlen;
         if (idx_iv.hi < (rain_i128)len_lo) { ok_hi = true; }
-    } else if (base->kind == EX_VAR) {
-        const char *cname = base->u.var_name;
-        const IVar *cv = istate_find_c(s, cname);
+    } else if (has_cp) {
+        const IVar *cv = istate_find_c(s, cpath);
         if (cv != NULL && cv->len_range.lo > (rain_i128)len_lo &&
             i128_fits_i64(cv->len_range.lo, cv->len_range.lo)) {
             len_lo = (int64_t)cv->len_range.lo;
@@ -1530,15 +1605,15 @@ static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval 
         if (idx_iv.hi < (rain_i128)len_lo) { ok_hi = true; }
         char ivar[RAIN_IDENT_LEN_MAX];
         if (!ok_hi && extract_var_plus_const(ic->prog, s, idx, ivar, &ioff)) {
-            if (ioff >= 0 && find_var_lt_len_wit(s, ivar, cname, ioff, &wit)) {
+            if (ioff >= 0 && find_var_lt_len_wit(s, ivar, cpath, ioff, &wit)) {
                 ok_hi = true;
-            } else if (ioff < 0 && find_var_le_len_wit(s, ivar, cname, 0, &wit)) {
+            } else if (ioff < 0 && find_var_le_len_wit(s, ivar, cpath, 0, &wit)) {
                 ok_hi = true;
             }
         }
     }
     if (!ok_lo || !ok_hi) {
-        const char *bn = (base->kind == EX_VAR) ? base->u.var_name : "container";
+        const char *bn = has_cp ? cpath : "expr";
         const char *in = (idx->kind == EX_VAR) ? idx->u.var_name : "idx";
         const char *lf = len_fn_for_type(base->resolved_type);
         const char *lp = len_arg_prefix(base->resolved_type);
@@ -1633,13 +1708,14 @@ static void resolve_subslice_hi(IChecker *ic, const Expr *e, const IState *s,
         if (d->en_iv.hi <= (rain_i128)d->len_lo) { d->ok_hi = true; d->hi_mode = SUB_HI_INTERVAL; }
         return;
     }
+    char cname[RAIN_IDENT_LEN_MAX];
     if (is_array_type(base->resolved_type)) {
         d->len_lo = (int64_t)array_type_len(base->resolved_type);
         if (d->en_iv.hi <= (rain_i128)d->len_lo) { d->ok_hi = true; d->hi_mode = SUB_HI_INTERVAL; }
-        if (base->kind != EX_VAR) { return; }
+        if (!iv_expr_path(base, cname)) { return; }
+    } else if (!iv_expr_path(base, cname)) {
+        return;
     }
-    if (base->kind != EX_VAR) { return; }
-    const char *cname = base->u.var_name;
     const IVar *cv = istate_find_c(s, cname);
     if (cv != NULL && cv->len_range.lo > (rain_i128)d->len_lo &&
         i128_fits_i64(cv->len_range.lo, cv->len_range.lo)) {
@@ -1707,7 +1783,8 @@ static void check_subslice_bounds(IChecker *ic, const Expr *e, const IState *s,
         const Expr *base = e->u.subslice.base;
         const Expr *se = e->u.subslice.start;
         const Expr *ee = e->u.subslice.end;
-        const char *bn = (base->kind == EX_VAR) ? base->u.var_name : "container";
+        char bpath[RAIN_IDENT_LEN_MAX];
+        const char *bn = iv_expr_path(base, bpath) ? bpath : "expr";
         const char *sn = (se->kind == EX_VAR) ? se->u.var_name : "start";
         const char *en = (ee->kind == EX_VAR) ? ee->u.var_name : "end";
         const char *lf = len_fn_for_type(base->resolved_type);
@@ -1877,18 +1954,30 @@ static void check_binary_arith_diag(IChecker *ic, Expr *e, TokKind op, bool safe
                                     rain_i128 tlo, rain_i128 thi) {
     e->u.binary.arith_proved_safe = safe;
     if (!safe && (ic->effs & EFF_PANIC) == 0u) {
+        const TypeRef *ty = e->resolved_type;
+        bool is_i64 = (ty == NULL || strcmp(ty->name, "Int") == 0);
         const char *sym = (op == TK_PLUS) ? "+" : (op == TK_MINUS) ? "-" : "*";
         const char *ln = (e->u.binary.lhs->kind == EX_VAR) ? e->u.binary.lhs->u.var_name : "lhs";
         const char *rn = (e->u.binary.rhs->kind == EX_VAR) ? e->u.binary.rhs->u.var_name : "rhs";
         char msg[180];
+        char hint[240];
         snprintf(msg, sizeof(msg), "arithmetic '%s' cannot be proved overflow-free", sym);
         bool has_field = (e->u.binary.lhs->kind == EX_FIELD || e->u.binary.rhs->kind == EX_FIELD);
-        const char *hint = has_field
-            ? "bind struct field to a local 'let' before guarding, use +%, -%, *%, "
-              "*_checked, or add 'with Panic'"
-            : "bound operands or handle overflow with *_checked (add_checked, sub_checked, "
-              "mul_checked); use +%, -%, *% only for intentional wrapping, "
-              "or 'with Panic' to allow traps";
+        if (!is_i64) {
+            snprintf(hint, sizeof(hint),
+                     "add a guard proving bounds for %s, widen operands (e.g. Int(x)/u64(x)), "
+                     "use +%%/-%%/*%% only for intentional wrapping, or add 'with Panic'",
+                     ty->name);
+        } else if (has_field) {
+            snprintf(hint, sizeof(hint),
+                     "bind struct field to a local 'let' before guarding, use add_checked/"
+                     "sub_checked/mul_checked, +%%/-%%/*%% for wrapping, or 'with Panic'");
+        } else {
+            snprintf(hint, sizeof(hint),
+                     "bound operands or handle overflow with *_checked (add_checked, sub_checked, "
+                     "mul_checked); use +%%, -%%, *%% only for intentional wrapping, "
+                     "or 'with Panic'");
+        }
         ProofGoal goal;
         build_arith_proof_goal(ln, sym, rn, a, b, lo, hi, tlo, thi, &goal);
         diag_add_proof(ic->dl, "R503", e->line, e->col, msg, hint, &goal);
@@ -2151,19 +2240,19 @@ static void apply_call_side_effects(IChecker *ic, const Expr *e, IState *s) {
     apply_callback_effects(s, e, NULL);
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         const CallArg *ca = &e->u.call.args[i];
-        const char *vn = iv_root_var(ca->expr);
-        if (vn == NULL || !iv_arg_is_inout(e, i, fn, is_builtin)) { continue; }
-        if (ca->expr->kind != EX_VAR) { continue; }
+        char apath[RAIN_IDENT_LEN_MAX];
+        if (!iv_arg_is_inout(e, i, fn, is_builtin)) { continue; }
+        if (!iv_expr_path(ca->expr, apath)) { continue; }
         if (is_builtin && (strcmp(c, "list_set") == 0 || strcmp(c, "list_swap") == 0)) { continue; }
-        IVar *iv = istate_find(s, vn);
+        IVar *iv = istate_find(s, apath);
         if (is_builtin && is_append_only_builtin(c)) {
-            istate_invalidate_var(s, vn, true);
+            istate_invalidate_var(s, apath, true);
             if (iv != NULL && iv->is_container) {
                 iv->len_range.hi = iv->max_len;
             }
-            istate_invalidate_when_aliases(s, vn, true);
+            istate_invalidate_when_aliases(s, apath, true);
         } else {
-            istate_invalidate_var(s, vn, false);
+            istate_invalidate_var(s, apath, false);
             if (iv != NULL) {
                 iv->range = iv_type_top(iv->var_type);
                 iv->len_of[0] = '\0';
@@ -2173,7 +2262,7 @@ static void apply_call_side_effects(IChecker *ic, const Expr *e, IState *s) {
                     iv->len_range = is_clr ? iv_const(0) : container_reset_len(iv);
                 }
             }
-            istate_invalidate_when_aliases(s, vn, false);
+            istate_invalidate_when_aliases(s, apath, false);
         }
     }
 }
@@ -2511,8 +2600,9 @@ static void refine_var_bound(IChecker *ic, IState *s, const Expr *e,
         off = 0;
     } else if (!extract_var_plus_const(ic->prog, s, e, vn, &off)) {
         char cname[RAIN_IDENT_LEN_MAX];
-        if (extract_len_target(s, e, cname)) {
-            IVar *cv = istate_find(s, cname);
+        const TypeRef *cty = NULL;
+        if (extract_len_target_expr(s, e, cname, &cty)) {
+            IVar *cv = istate_ensure_path_var(s, cname, cty);
             if (cv != NULL) {
                 Interval cm = iv_meet(cv->len_range, iv_clamp_type(NULL, lo, hi));
                 if (cm.lo <= cm.hi) { cv->len_range = cm; }
@@ -2773,6 +2863,16 @@ static const char *iv_root_var(const Expr *e) {
     return NULL;
 }
 
+static void modset_add_lval(const Expr *e, ModSet *ms, bool len_changed) {
+    char path[RAIN_IDENT_LEN_MAX];
+    if (iv_expr_path(e, path)) {
+        modset_add(ms, path, len_changed);
+    } else {
+        const char *rv = iv_root_var(e);
+        if (rv != NULL) { modset_add(ms, rv, false); }
+    }
+}
+
 static void collect_block_mods(const Program *prog, Stmt *const *stmts,
                                uint32_t count, ModSet *ms);
 
@@ -2824,9 +2924,8 @@ static void collect_expr_mods(const Program *prog, const Expr *e, ModSet *ms) {
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             const CallArg *ca = &e->u.call.args[i];
             collect_expr_mods(prog, ca->expr, ms);
-            const char *rv = iv_root_var(ca->expr);
-            if (rv != NULL && iv_arg_is_inout(e, i, fn, is_b)) {
-                modset_add(ms, rv, !(keep_len || ca->expr->kind != EX_VAR));
+            if (iv_arg_is_inout(e, i, fn, is_b)) {
+                modset_add_lval(ca->expr, ms, !keep_len);
             }
         }
     }
@@ -2854,10 +2953,7 @@ static void collect_block_mods(const Program *prog, Stmt *const *stmts,
     for (uint32_t i = 0u; i < count; i++) {
         const Stmt *st = stmts[i];
         if (st->kind == ST_ASSIGN) {
-            const char *rv = iv_root_var(st->u.assign_st.lhs);
-            if (rv != NULL) {
-                modset_add(ms, rv, st->u.assign_st.lhs->kind == EX_VAR);
-            }
+            modset_add_lval(st->u.assign_st.lhs, ms, true);
             collect_expr_mods(prog, st->u.assign_st.lhs, ms);
             collect_expr_mods(prog, st->u.assign_st.value, ms);
         } else if (st->kind == ST_LET) {
@@ -3546,6 +3642,12 @@ static void check_iv_assign(IChecker *ic, Stmt *st, IState *s) {
     check_iv_assign_target(ic, st, lhs, op, res_iv);
     if (lhs->kind == EX_VAR) {
         update_var_after_assign(ic, s, lhs->u.var_name, op, st->u.assign_st.value, res_iv);
+    } else {
+        char lpath[RAIN_IDENT_LEN_MAX];
+        if (iv_expr_path(lhs, lpath)) {
+            istate_invalidate_var(s, lpath, false);
+            istate_invalidate_when_aliases(s, lpath, false);
+        }
     }
 }
 

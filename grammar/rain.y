@@ -24,7 +24,7 @@ void yyerror(const char *s);
 %token KW_TRY KW_WITH KW_CLOSE KW_DEFER KW_ERRDEFER
 %token KW_WHEN KW_COWN KW_RETRY KW_YIELD KW_ISOLATE KW_HANDLE KW_SCOPE KW_SPAWN
 %token KW_READ KW_INOUT KW_TAKE KW_OK KW_ERR KW_TRUE KW_FALSE
-%token KW_AND KW_OR KW_NOT
+%token KW_AND KW_OR KW_NOT KW_SCALAR_UPPER
 %token UPPER_IDENT INT_LIT FLOAT_LIT CHAR_LIT
 %token <span> LOWER_IDENT STR_LIT
 %token ARROW FAT_ARROW EQEQ BANGEQ LE GE UNDERSCORE DOTDOT
@@ -263,6 +263,7 @@ extern_c_abi
 
 ret_type_expr
     : UPPER_IDENT
+    | KW_SCALAR_UPPER
     | UPPER_IDENT '(' type_arg_list ')'
     | LOWER_IDENT
     | '[' type_expr ';' array_len_spec ']'
@@ -338,6 +339,7 @@ stmt
     | KW_SCOPE '{' stmt stmt_list '}'
     | KW_SPAWN '[' opt_capture_list ']' block
     | LOWER_IDENT '(' opt_call_args ')'
+    | KW_SCALAR_UPPER '(' opt_call_args ')'
     | KW_TRY LOWER_IDENT opt_try_else
     | KW_TRY LOWER_IDENT '(' opt_call_args ')' opt_try_else
     | UPPER_IDENT '.' LOWER_IDENT '(' opt_call_args ')'
@@ -525,6 +527,7 @@ unary_expr
 postfix_expr
     : non_upper_postfix
     | UPPER_IDENT
+    | KW_SCALAR_UPPER
     ;
 
 non_upper_postfix
@@ -553,6 +556,7 @@ primary_expr
     | KW_FALSE
     | LOWER_IDENT
     | LOWER_IDENT '(' opt_call_args ')'
+    | KW_SCALAR_UPPER '(' opt_call_args ')'
     | KW_OK '(' expr ')'
     | KW_ERR '(' expr ')'
     | '[' expr ';' expr ']'
@@ -667,6 +671,7 @@ cond_primary
     | KW_FALSE
     | LOWER_IDENT
     | LOWER_IDENT '(' opt_call_args ')'
+    | KW_SCALAR_UPPER '(' opt_call_args ')'
     | KW_OK '(' expr ')'
     | KW_ERR '(' expr ')'
     | '[' expr ';' expr ']'

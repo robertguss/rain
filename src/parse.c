@@ -465,10 +465,35 @@ static Expr *parse_enum_lit_tail(Parser *p, Token etok, TypeRef *targs[RAIN_TYPE
     return expr;
 }
 
+static bool is_upper_scalar_cast(Token tok, const char **out_lower) {
+    if (tok.length == 3u && memcmp(tok.start, "Int", 3u) == 0) {
+        *out_lower = "i64";
+        return true;
+    }
+    if (tok.length == 7u && memcmp(tok.start, "Float64", 7u) == 0) {
+        *out_lower = "f64";
+        return true;
+    }
+    return false;
+}
+
 static Expr *parse_upper_primary(Parser *p, Token tok, bool allow_slit) {
     if (allow_slit && peek(p, 1u).kind == TK_LBRACE) {
         (void)advance_tok(p);
         return parse_struct_lit(p, tok);
+    }
+    const char *cast_lower = NULL;
+    if (peek(p, 1u).kind == TK_LPAREN && is_upper_scalar_cast(tok, &cast_lower)) {
+        (void)advance_tok(p);
+        (void)advance_tok(p);
+        Expr *expr = (Expr *)arena_alloc(p->arena, sizeof(Expr));
+        expr->line = tok.line;
+        expr->col = tok.col;
+        expr->kind = EX_CALL;
+        strcpy(expr->u.call.callee, cast_lower);
+        expr->u.call.args = parse_call_args(p, &expr->u.call.arg_count);
+        (void)expect_tok(p, TK_RPAREN, "')'");
+        return expr;
     }
     if (peek(p, 1u).kind == TK_LPAREN) {
         (void)advance_tok(p);

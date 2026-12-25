@@ -1023,8 +1023,12 @@ static TypeRef *check_expr_binary(Checker *ck, Expr *e, Env *env, TypeRef *ret_t
     }
     if (op == TK_SLASH || op == TK_PERCENT) {
         if ((effs & EFF_PANIC) == 0u) {
+            const char *hint = strcmp(lt->name, "Int") == 0
+                ? "use div_checked/rem_checked(a, b) or add 'with Panic'"
+                : "widen operands to Int for div_checked/rem_checked "
+                  "(e.g. div_checked(Int(a), Int(b))), or guard divisor != 0 and add 'with Panic'";
             diag_add(ck->dl, "R501", e->line, e->col, "raw '/' or '%' requires 'with Panic'",
-                     "use div_checked/rem_checked(a, b) or add 'with Panic'");
+                     hint);
         }
         check_unmanaged_linear_for_panic(ck, env, e->line);
     }
@@ -1669,14 +1673,21 @@ static bool expr_conflicts_mut(Checker *ck, const Env *env, const Expr *e, const
 }
 
 static bool arg_is_free_val_take(const Program *prog, const FnDef *callee_fn,
-                                 const char *callee, uint32_t j) {
+                                 const Expr *e, uint32_t j) {
+    const char *callee = e->u.call.callee;
     ParamMode pm = (callee_fn != NULL && j < callee_fn->param_count)
                        ? callee_fn->params[j].mode
                        : builtin_param_mode(callee, j);
-    if (pm != MODE_TAKE) { return false; }
-    if (callee_fn == NULL || j >= callee_fn->param_count) { return false; }
-    const TypeRef *pt = callee_fn->params[j].type_ref;
-    return type_is_free(prog, pt, 0u) && !type_has_ptr_view(prog, pt, 0u);
+    if (callee_fn != NULL) {
+        if (pm != MODE_TAKE || j >= callee_fn->param_count) { return false; }
+        const TypeRef *pt = callee_fn->params[j].type_ref;
+        return type_is_free(prog, pt, 0u) && !type_has_ptr_view(prog, pt, 0u);
+    }
+    if (pm == MODE_INOUT) { return false; }
+    const CallArg *ca = &e->u.call.args[j];
+    if (ca->has_explicit_mode && ca->mode == MODE_INOUT) { return false; }
+    const TypeRef *at = ca->expr != NULL ? ca->expr->resolved_type : NULL;
+    return at != NULL && type_is_free(prog, at, 0u) && !type_has_ptr_view(prog, at, 0u);
 }
 
 static void report_cross_conflict(Checker *ck, const Env *env, const Expr *e,
@@ -1689,7 +1700,7 @@ static void report_cross_conflict(Checker *ck, const Env *env, const Expr *e,
     }
     for (uint32_t j = 0u; j < e->u.call.arg_count; j++) {
         if (i == j) { continue; }
-        if (!is_nested && arg_is_free_val_take(ck->prog, callee_fn, e->u.call.callee, j)) {
+        if (!is_nested && arg_is_free_val_take(ck->prog, callee_fn, e, j)) {
             continue;
         }
         uint32_t lo = i < j ? i : j;

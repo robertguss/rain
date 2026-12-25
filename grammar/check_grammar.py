@@ -243,6 +243,18 @@ def main() -> int:
             "    return truncate(i32, slice_len(s))\n"
             "}\n",
         ),
+        (
+            "int_and_float64_scalar_casts",
+            "module T\n"
+            "fn widen(a: u32, b: f32) -> Float64 {\n"
+            "    let x: Int = Int(a)\n"
+            "    let y: Float64 = Float64(b)\n"
+            "    let xs = list_new(Int, 4)\n"
+            "    _ = cast_checked(Int, x)\n"
+            "    _ = xs\n"
+            "    return y\n"
+            "}\n",
+        ),
     ]
     for aname, asrc in inline_accepts:
         ap = BUILD / f"{aname}.rain"

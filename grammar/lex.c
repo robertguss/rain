@@ -225,6 +225,10 @@ static int lex_num_or_ident(unsigned char c) {
     if (n == 1u && g_src[start] == '_') { return UNDERSCORE; }
     int kw = lookup_kw(g_src + start, n);
     if (kw != 0) { return kw; }
+    if ((n == 3u && memcmp(g_src + start, "Int", 3u) == 0) ||
+        (n == 7u && memcmp(g_src + start, "Float64", 7u) == 0)) {
+        return KW_SCALAR_UPPER;
+    }
     if (isupper((unsigned char)g_src[start])) { return UPPER_IDENT; }
     yylval.span.ptr = g_src + start;
     yylval.span.len = n;
