@@ -168,7 +168,7 @@ What remains after completing all core language/compiler/runtime/stdlib phases (
 
 Once Phases 1–3 are complete, higher-level frameworks live cleanly as external Rain packages (`rain.toml` + `rain.lock`) with zero compiler specialization:
 
-1. **Web Framework Kit (`rain-web`):** Typed router, middleware, cookies/sessions, HTML templating, WebSockets, TLS 1.3 (`rain-crypto`), and SQLite/Postgres pools over Rain's uncolored `Evented` fibers—with end-to-end `rain sim` VOPR fault simulation of entire HTTP services.
+1. **Web Framework Kit (`rain-web` `v0.1.0` — Shipped, [`github.com/robertguss/rain-web`](https://github.com/robertguss/rain-web)):** Laravel-idiomatic, compile-time `R501` capability-confined full-stack web framework built over `std.Http`, `rain-sqlite`, and `rain-crypto` (`Evented` fibers, segment-trie + O(1) static router, CORS/CSRF `419`/security-header middleware, BearSSL AES-256-GCM cookie sessions, 14-rule `422` validation, Inertia v3, SQLite WAL fluent `QueryBuilder` + migrations + linear FIFO `WriteGuard` over `Cown(WriteTicket)`, bundled `.agents/skills/`, 6-gate verification including `100/100`-seed VOPR OOM/clock soak, and reproducible 3-way benchmarks vs. Laravel Go `0.5.0` and Laravel Rust `0.5.0`; future iterations can expand into HTML templating, WebSockets, TLS 1.3 via `rain-crypto` `subdir="tls"`, and Postgres pools).
 2. **Graphics, Audio & Native Media Kits:** Thin audited `rain.ffi.json` packages wrapping `sokol`, `SDL3`, `WebGPU`, or macOS `Metal`/`CoreAudio`, unlocked directly by Phase 1B (`[T; N]` + `f32`/`u32`) and Phase 2A (`extern struct`, `-framework`, callbacks).
 
 ---
@@ -185,7 +185,7 @@ Work strictly one sub-phase at a time, starting each with `/plan`:
 6. **Phase 3A (Complete):** Freestanding pure-C17 `librain_rt_core.a` (`rain_rt_core.{h,c}` + `rain_rt_float.c`, `-ffreestanding -nostdinc`, zero external undefined symbols, pure-C17 IEEE-754 math & locale-independent float codecs, `Rain_CoreHooks`, 16B-aligned bump arena) vs hosted `librain_rt_os.a` (`tests/pr29_phase3a_core_runtime_split.py`).
 7. **Phase 3B (Complete):** Zero-sysroot `wasm32-wasip1` & 0-import `wasm32-unknown-unknown` WebAssembly targets over `librain_rt_core` (`tests/pr30_phase3b_wasm_wasi.py`).
 8. **Phase 2D (Complete):** Standalone SHA-256-pinned ecosystem packages (`rain-sqlite` `v0.1.0`, `rain-crypto` `v0.1.0`, `rain-csv` `v0.1.0`, and `rain-zip` `v0.1.0`) shipped as external repositories consumed via `rain.toml` + `rain.lock`.
-9. **Start here -> Phase 4 (`rain-web` & domain ecosystems built *in* Rain)** driven by real applications.
+9. **Phase 4 (In Progress — `rain-web` `v0.1.0` shipped):** External domain ecosystems built *in* Rain (`rain-web` `v0.1.0` live at `github.com/robertguss/rain-web`; next: graphics/audio/native media kits and deeper `rain-web` extensions driven by real applications).
 
 ---
 
