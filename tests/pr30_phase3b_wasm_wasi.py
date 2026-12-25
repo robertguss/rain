@@ -353,28 +353,22 @@ fn check_nan_casts_and_scheduler(out: inout ByteBuf) -> Result(Unit, Int) {
                 }
                 spawn [gate, acc] {
                     when (inout gate, inout acc) {
-                        if gate < 2 {
-                            retry
-                        }
-                        acc = acc +% (gate *% 1000)
+                        acc = acc +% 100
                         gate = gate +% 1
                     }
                 }
                 spawn [gate, acc] {
                     when (inout gate, inout acc) {
-                        acc = acc +% (gate *% 100)
+                        acc = acc +% 1000
                         gate = gate +% 1
                     }
                 }
-                let final_acc = when (read gate, read acc) {
-                    if gate < 3 {
-                        retry
-                    }
-                    yield acc
-                }
-                try buf_append_int(inout out, final_acc)
-                try buf_append_slice(inout out, str_slice("\\n"))
             }
+            let final_acc = when (read gate, read acc) {
+                yield acc +% (gate *% 10)
+            }
+            try buf_append_int(inout out, final_acc)
+            try buf_append_slice(inout out, str_slice("\\n"))
         }
     }
     return ok(())

@@ -789,6 +789,7 @@ typedef struct {
     uint32_t import_count;
     uint32_t import_cap;
     bool is_lib_module;
+    bool target_wasm;
     StructDef *structs;
     uint32_t struct_count;
     uint32_t struct_cap;

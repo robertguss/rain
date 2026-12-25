@@ -1047,8 +1047,6 @@ fn shift_buf_prefix(rx: inout ByteBuf, consumed: Int) -> Result(Unit, HttpError)
 }
 
 struct ParsedReqOwned {
-    has_err: Bool,
-    err_val: HttpError,
     method: Bytes,
     target: Bytes,
     body_offset: Int,
@@ -1057,40 +1055,16 @@ struct ParsedReqOwned {
     total_len: Int
 }
 
-fn req_error(e: HttpError) -> ParsedReqOwned {
-    return ParsedReqOwned { has_err: true, err_val: e, method: "", target: "", body_offset: 0, is_chunked: false, keep_alive: false, total_len: 0 }
-}
-
 fn own_request[r](sl: Slice(r)) -> Result(ParsedReqOwned, HttpError) {
     let req = try request_head(sl)
     let mb = try map_err(bytes_from_slice(req.method), http_oom)
     let tb = try map_err(bytes_from_slice(req.target), http_oom)
-    return ok(ParsedReqOwned { has_err: false, err_val: HttpError.Incomplete, method: mb, target: tb, body_offset: req.body_offset, is_chunked: req.is_chunked, keep_alive: req.keep_alive, total_len: req.total_len })
+    return ok(ParsedReqOwned { method: mb, target: tb, body_offset: req.body_offset, is_chunked: req.is_chunked, keep_alive: req.keep_alive, total_len: req.total_len })
 }
 
 fn parse_req_isolated(rx: read ByteBuf) -> Result(ParsedReqOwned, HttpError) {
     let sl = try map_err(buf_slice(read rx, 0, buf_len(read rx)), http_oom)
-    let iso = isolate {
-        match own_request(sl) {
-            ok(po) => {
-                yield po
-            }
-            err(e) => {
-                yield req_error(e)
-            }
-        }
-    }
-    match iso {
-        ok(po) => {
-            if po.has_err {
-                return err(po.err_val)
-            }
-            return ok(po)
-        }
-        err(_) => {
-            return err(HttpError.Malformed)
-        }
-    }
+    return own_request(sl)
 }
 
 fn recv_more(s: read TcpStream, rx: inout ByteBuf, limit: Int) -> Result(Int, HttpError) with Net {
@@ -1696,8 +1670,6 @@ fn read_payload_timed(
 }
 
 struct ParsedFullMeta {
-    has_err: Bool,
-    err_val: HttpError,
     method: Bytes,
     target: Bytes,
     version_minor: Int,
@@ -1709,41 +1681,17 @@ struct ParsedFullMeta {
     total_len: Int
 }
 
-fn full_meta_err(e: HttpError) -> ParsedFullMeta {
-    return ParsedFullMeta { has_err: true, err_val: e, method: "", target: "", version_minor: 1, headers_block: "", body_offset: 0, content_length: 0, is_chunked: false, keep_alive: false, total_len: 0 }
-}
-
 fn own_full_meta[r](sl: Slice(r), max_body: Int) -> Result(ParsedFullMeta, HttpError) {
     let req = try request_head_body_capped(sl, max_body)
     let mb = try map_err(bytes_from_slice(req.method), http_oom)
     let tb = try map_err(bytes_from_slice(req.target), http_oom)
     let hb = try map_err(bytes_from_slice(req.headers_block), http_oom)
-    return ok(ParsedFullMeta { has_err: false, err_val: HttpError.Incomplete, method: mb, target: tb, version_minor: req.version_minor, headers_block: hb, body_offset: req.body_offset, content_length: req.content_length, is_chunked: req.is_chunked, keep_alive: req.keep_alive, total_len: req.total_len })
+    return ok(ParsedFullMeta { method: mb, target: tb, version_minor: req.version_minor, headers_block: hb, body_offset: req.body_offset, content_length: req.content_length, is_chunked: req.is_chunked, keep_alive: req.keep_alive, total_len: req.total_len })
 }
 
 fn parse_full_meta_isolated(rx: read ByteBuf, max_body: Int) -> Result(ParsedFullMeta, HttpError) {
     let sl = try map_err(buf_slice(read rx, 0, buf_len(read rx)), http_oom)
-    let iso = isolate {
-        match own_full_meta(sl, max_body) {
-            ok(m) => {
-                yield m
-            }
-            err(e) => {
-                yield full_meta_err(e)
-            }
-        }
-    }
-    match iso {
-        ok(m) => {
-            if m.has_err {
-                return err(m.err_val)
-            }
-            return ok(m)
-        }
-        err(_) => {
-            return err(HttpError.Malformed)
-        }
-    }
+    return own_full_meta(sl, max_body)
 }
 
 fn send_error_timed(s: read TcpStream, status: Int, write_timeout_ms: Int) -> Result(Unit, HttpError) with Net {
@@ -1764,7 +1712,7 @@ fn serve_one_configured(
     let total = try read_payload_timed(read s, inout rx, meta.body_offset, meta.total_len, meta.is_chunked, max_body, deadline_ms)
     var req_body = try map_err(buf_new(64), http_oom)
     try copy_payload(read rx, meta.body_offset, total, meta.is_chunked, inout req_body)
-    let ParsedFullMeta { has_err: _, err_val: _, method: m_b, target: t_b, version_minor: vmin, headers_block: hb_b, body_offset: _, content_length: cl_v, is_chunked: is_ch, keep_alive: req_ka, total_len: _ } = meta
+    let ParsedFullMeta { method: m_b, target: t_b, version_minor: vmin, headers_block: hb_b, body_offset: _, content_length: cl_v, is_chunked: is_ch, keep_alive: req_ka, total_len: _ } = meta
     let head_only = bytes_eq(read m_b, "HEAD")
     let req = HttpReq { method: m_b, target: t_b, version_minor: vmin, headers_block: hb_b, body: req_body, content_length: cl_v, is_chunked: is_ch, keep_alive: req_ka }
     var resp = HttpResp { status: 200, content_type: "text/plain", headers: try map_err(list_new(HttpHeader, 4), http_oom), body: try map_err(buf_new(128), http_oom), close_conn: false }
@@ -2137,7 +2085,7 @@ pub fn conn_next_head(conn: inout HttpConn) -> Result(HttpReqHead, HttpError) wi
         }
     }
     try shift_buf_prefix(inout conn.rx, meta.body_offset)
-    let ParsedFullMeta { has_err: _, err_val: _, method: m_b, target: t_b, version_minor: vmin, headers_block: hb_b, body_offset: _, content_length: cl_v, is_chunked: is_ch, keep_alive: ka_v, total_len: _ } = meta
+    let ParsedFullMeta { method: m_b, target: t_b, version_minor: vmin, headers_block: hb_b, body_offset: _, content_length: cl_v, is_chunked: is_ch, keep_alive: ka_v, total_len: _ } = meta
     conn.req_deadline_ms = deadline_ms
     conn.body_read = 0
     if is_ch {

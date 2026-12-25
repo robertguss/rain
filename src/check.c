@@ -2378,6 +2378,13 @@ TypeRef *check_expr(Checker *ck, Expr *e, Env *env, TypeRef *ret_ty,
                                    e->line, e->col);
             break;
         case EX_ISOLATE:
+            if (ck->prog->target_wasm && !ck->in_template_dummy) {
+                diag_add(ck->dl, "R502", e->line, e->col,
+                         "isolate fault recovery is unsupported on wasm32 targets "
+                         "(no native setjmp/longjmp)",
+                         "handle errors explicitly with Result or rely on host Wasm trap "
+                         "isolation");
+            }
             res = check_expr_isolate(ck, e, env, ret_ty, effs,
                                      env->count > 0u ? env->items[env->count - 1u].scope_depth
                                                      : 0u);
@@ -3223,7 +3230,16 @@ static bool check_stmt_control(Checker *ck, Stmt *st, Env *env, TypeRef *ret_ty,
         check_stmt_when(ck, st, env, ret_ty, effs, scope_depth);
         return false;
     }
-    if (st->kind == ST_RETRY) { return check_stmt_retry(ck, st, env); }
+    if (st->kind == ST_RETRY) {
+        if (ck->prog->target_wasm && !ck->in_template_dummy) {
+            diag_add(ck->dl, "R607", st->line, st->col,
+                     "blocking 'retry' inside 'when' is unsupported on single-threaded wasm32 "
+                     "targets",
+                     "use non-blocking 'when' or target native macOS/Linux for multi-task Cown "
+                     "waiting");
+        }
+        return check_stmt_retry(ck, st, env);
+    }
     if (st->kind == ST_YIELD) { return check_stmt_yield(ck, st, env, ret_ty, effs); }
     if (st->kind == ST_SCOPE) {
         return check_stmt_scope(ck, st, env, ret_ty, effs, scope_depth);
@@ -5747,8 +5763,10 @@ void check_program(RainArena *arena, Program *prog, const char *cert_path, DiagL
     check_type_decls(&ck);
     check_consts(&ck);
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        ck.in_template_dummy = (i >= real.fns);
         check_one_fn(&ck, &prog->fns[i]);
     }
+    ck.in_template_dummy = false;
     ck.in_test = true;
     for (uint32_t t = 0u; t < prog->test_count; t++) {
         ck.env_arena.offset_bytes = 0u;

@@ -138,6 +138,7 @@ typedef struct {
     const Stmt *cur_stmt;
     const FnDef *cur_fn;
     bool in_test;
+    bool in_template_dummy;
 } Checker;
 
 extern TypeRef TY_INT;

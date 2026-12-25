@@ -14,6 +14,7 @@ typedef struct {
     bool as_json;
     bool forbid_comments;
     bool emit_lines;
+    bool target_wasm;
 } CliArgs;
 
 static bool parse_cli_args(RainArena *arena, int argc, char **argv, CliArgs *out) {
@@ -44,6 +45,9 @@ static bool parse_cli_args(RainArena *arena, int argc, char **argv, CliArgs *out
             out->emit_certs_path = argv[++index];
         } else if (strcmp(argv[index], "-I") == 0 && index + 1u < uargc) {
             out->ifaces[out->iface_count++] = argv[++index];
+        } else if (strcmp(argv[index], "--target") == 0 && index + 1u < uargc) {
+            const char *t = argv[++index];
+            out->target_wasm = (strncmp(t, "wasm32", 6u) == 0);
         } else if (strcmp(argv[index], "--mode") == 0 && index + 1u < uargc) {
             const char *m = argv[++index];
             if (strcmp(m, "obj") == 0) { out->emit_mode = EMIT_OBJ; }
@@ -263,6 +267,7 @@ static void run_pipeline(RainArena *arena, const CliArgs *cli, const char *sourc
     }
     if (dl->count == 0u && prog != NULL) {
         prog->is_lib_module = (cli->emit_mode == EMIT_OBJ);
+        prog->target_wasm = cli->target_wasm;
         load_ifaces(arena, prog, cli, dl);
     }
     if (strcmp(cli->cmd, "iface") == 0 && dl->count == 0u && prog != NULL) {

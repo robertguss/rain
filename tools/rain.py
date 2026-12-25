@@ -1382,6 +1382,8 @@ def build_module_obj(
         o_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.o"
         h_tmp = objs_dir / f"{key[:24]}.{os.getpid()}.h"
         cmd = [str(rainc), "emit-c", "--mode", mode]
+        if target != "native":
+            cmd += ["--target", target]
         if want_hdr:
             cmd += ["--emit-header", str(h_tmp)]
         if not release:
@@ -2795,6 +2797,7 @@ def run_check(
     as_json: bool,
     forbid_comments: bool = False,
     emit_certs: pathlib.Path | None = None,
+    target: str = "native",
 ) -> int:
     pinned: Set[str] = pin_rainc(root, rainc)
     order, deps_map = collect_module_order(src_path)
@@ -2815,6 +2818,8 @@ def run_check(
                     rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments
                 )
                 m_args = [str(rainc), "check", "--mode", "obj"] + (["--json"] if as_json else [])
+                if target != "native":
+                    m_args += ["--target", target]
                 if forbid_comments:
                     m_args.append("--forbid-comments")
                 mod_cert = cert_tmp / f"mod_{idx}.certs.json" if cert_tmp is not None else None
@@ -2832,6 +2837,8 @@ def run_check(
                 if mod_cert is not None:
                     merged_certs.extend(json.loads(mod_cert.read_text(encoding="utf-8")))
         c_args = [str(rainc), "check"] + (["--json"] if as_json else [])
+        if target != "native":
+            c_args += ["--target", target]
         if forbid_comments:
             c_args.append("--forbid-comments")
         entry_cert = cert_tmp / "entry.certs.json" if cert_tmp is not None else None
@@ -2859,6 +2866,7 @@ def run_check_targets(
     as_json: bool,
     forbid_comments: bool = False,
     emit_certs: pathlib.Path | None = None,
+    target: str = "native",
 ) -> int:
     if len(targets) == 1:
         return run_check(
@@ -2868,6 +2876,7 @@ def run_check_targets(
             as_json,
             forbid_comments=forbid_comments,
             emit_certs=emit_certs,
+            target=target,
         )
     if emit_certs is not None:
         print("rain check: --emit-certs requires a single entry file", file=sys.stderr)
@@ -2887,6 +2896,8 @@ def run_check_targets(
                     rainc, root, mod, dep_ifaces, pinned, forbid_comments=forbid_comments
                 )
             m_args = [str(rainc), "check", "--mode", "obj"] + (["--json"] if as_json else [])
+            if target != "native":
+                m_args += ["--target", target]
             if forbid_comments:
                 m_args.append("--forbid-comments")
             for ipath, _ in dep_ifaces:
@@ -3201,9 +3212,10 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
-    if target != "native" and cmd not in ("build", "run", "test"):
+    if target != "native" and cmd not in ("check", "build", "run", "test"):
         print(
-            f"rain {cmd}: --target is only supported by 'rain build', 'rain run', and 'rain test'",
+            f"rain {cmd}: --target is only supported by 'rain check', 'rain build', "
+            "'rain run', and 'rain test'",
             file=sys.stderr,
         )
         return 2
@@ -3227,7 +3239,7 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
-        if target == "wasm32-unknown-unknown" and (cmd != "build" or not build_lib):
+        if target == "wasm32-unknown-unknown" and cmd != "check" and (cmd != "build" or not build_lib):
             print(
                 f"rain {cmd}: --target wasm32-unknown-unknown has no OS/WASI entrypoint; "
                 "use 'rain build --lib --target wasm32-unknown-unknown' "
@@ -3312,6 +3324,7 @@ def main() -> int:
             as_json,
             forbid_comments=forbid_comments,
             emit_certs=emit_certs,
+            target=target,
         )
     src_path = pathlib.Path(files[0])
     if cmd == "inspect":
