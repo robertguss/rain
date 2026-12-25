@@ -1,0 +1,28 @@
+module GradeT04
+
+import AxT04
+
+test "t04_histogram_bounds" {
+    match AxT04.histogram_new(0) {
+        ok(_) => {
+            expect(false)
+        }
+        err(c) => {
+            expect_eq(c, 1)
+        }
+    }
+    var h = try AxT04.histogram_new(4) else 1
+    _ = try AxT04.histogram_bump(inout h, 1) else 1
+    _ = try AxT04.histogram_bump(inout h, 1) else 1
+    _ = try AxT04.histogram_bump(inout h, 3) else 1
+    match AxT04.histogram_bump(inout h, 4) {
+        ok(_) => {
+            expect(false)
+        }
+        err(c) => {
+            expect_eq(c, 1)
+        }
+    }
+    let mx = try AxT04.histogram_max(read h) else 1
+    expect_eq(mx, 2)
+}

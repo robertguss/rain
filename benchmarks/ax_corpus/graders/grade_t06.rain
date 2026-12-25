@@ -1,0 +1,16 @@
+module GradeT06
+
+import AxT06
+
+test "t06_parse_and_match_read" {
+    let b1 = try bytes_from_slice(str_slice("   \t\n ")) else 1
+    let r1 = try AxT06.parse_trimmed_token(read b1) else 1
+    expect_eq(AxT06.describe_score(read r1), 0)
+    let b2 = try bytes_from_slice(str_slice("  -42 \r\n")) else 1
+    let r2 = try AxT06.parse_trimmed_token(read b2) else 1
+    expect_eq(AxT06.describe_score(read r2), -42)
+    expect_eq(AxT06.describe_score(read r2), -42)
+    let b3 = try bytes_from_slice(str_slice("12x")) else 1
+    let r3 = try AxT06.parse_trimmed_token(read b3) else 1
+    expect_eq(AxT06.describe_score(read r3), -1)
+}

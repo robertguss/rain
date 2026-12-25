@@ -1,0 +1,29 @@
+module GradeT07
+
+import AxT07
+
+test "t07_header_extract" {
+    let l1 = try bytes_from_slice(str_slice("Content-Type:  application/json  ")) else 1
+    let k1 = try bytes_from_slice(str_slice("content-type")) else 1
+    let v1 = try AxT07.extract_header_value(read l1, read k1) else 1
+    let exp = try bytes_from_slice(str_slice("application/json")) else 1
+    expect(bytes_eq(read v1, read exp))
+    let l2 = try bytes_from_slice(str_slice("MalformedHeader")) else 1
+    match AxT07.extract_header_value(read l2, read k1) {
+        ok(_) => {
+            expect(false)
+        }
+        err(c) => {
+            expect_eq(c, 1)
+        }
+    }
+    let k2 = try bytes_from_slice(str_slice("X-Other")) else 1
+    match AxT07.extract_header_value(read l1, read k2) {
+        ok(_) => {
+            expect(false)
+        }
+        err(c) => {
+            expect_eq(c, 2)
+        }
+    }
+}

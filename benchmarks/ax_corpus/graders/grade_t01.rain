@@ -1,0 +1,22 @@
+module GradeT01
+
+import AxT01
+
+test "t01_checksum_and_ratio" {
+    let b0 = try bytes_from_slice(str_slice("")) else 1
+    let empty = try AxT01.checksum_u32(read b0) else 1
+    expect_eq(empty, u32(0))
+    let b1 = try bytes_from_slice(str_slice("ABC")) else 1
+    let abc = try AxT01.checksum_u32(read b1) else 1
+    expect_eq(abc, u32(198))
+    let r = try AxT01.scale_ratio(u32(3), u32(2)) else 1
+    expect(r > 1.49 and r < 1.51)
+    match AxT01.scale_ratio(u32(5), u32(0)) {
+        ok(_) => {
+            expect(false)
+        }
+        err(code) => {
+            expect_eq(code, 1)
+        }
+    }
+}

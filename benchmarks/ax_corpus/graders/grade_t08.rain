@@ -1,0 +1,19 @@
+module GradeT08
+
+import AxT08
+
+test "t08_rfc3339_add_seconds" {
+    let ts = try bytes_from_slice(str_slice("2026-01-01T23:59:30Z")) else 1
+    let out = try AxT08.rfc3339_add_seconds(read ts, 45) else 1
+    let exp = try bytes_from_slice(str_slice("2026-01-02T00:00:15Z")) else 1
+    expect(bytes_eq(read out, read exp))
+    let bad = try bytes_from_slice(str_slice("not-a-timestamp")) else 1
+    match AxT08.rfc3339_add_seconds(read bad, 10) {
+        ok(_) => {
+            expect(false)
+        }
+        err(c) => {
+            expect_eq(c, 1)
+        }
+    }
+}

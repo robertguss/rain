@@ -1,0 +1,39 @@
+module GradeT05
+
+import AxT05
+
+test "t05_json_sum_and_errors" {
+    let j1 = try bytes_from_slice(str_slice("{\"a\":10,\"b\":-3,\"c\":25}")) else 1
+    let s1 = try AxT05.sum_kv_values(read j1) else 1
+    expect_eq(s1, 32)
+    let j2 = try bytes_from_slice(str_slice("{}")) else 1
+    let s2 = try AxT05.sum_kv_values(read j2) else 1
+    expect_eq(s2, 0)
+    let j3 = try bytes_from_slice(str_slice("{bad")) else 1
+    match AxT05.sum_kv_values(read j3) {
+        ok(_) => {
+            expect(false)
+        }
+        err(c) => {
+            expect_eq(c, 1)
+        }
+    }
+    let j4 = try bytes_from_slice(str_slice("{\"a\":1,\"a\":2}")) else 1
+    match AxT05.sum_kv_values(read j4) {
+        ok(_) => {
+            expect(false)
+        }
+        err(c) => {
+            expect_eq(c, 2)
+        }
+    }
+    let j5 = try bytes_from_slice(str_slice("{\"a\":\"nope\"}")) else 1
+    match AxT05.sum_kv_values(read j5) {
+        ok(_) => {
+            expect(false)
+        }
+        err(c) => {
+            expect_eq(c, 3)
+        }
+    }
+}

@@ -1,0 +1,105 @@
+{
+  "version": "1",
+  "tasks": [
+    {
+      "id": "T01",
+      "category": "widths_casts",
+      "module": "AxT01",
+      "file": "ax_t01.rain",
+      "grader": "grade_t01.rain",
+      "forbidden_effects": ["Panic", "Ffi"],
+      "forbidden_os_handlers": ["OsFiles", "OsNet", "OsClock", "OsProcess", "OsEnv", "OsStdio"],
+      "prompt": "Write Rain module `AxT01` with two public functions:\n1. `pub fn checksum_u32(data: read Bytes) -> Result(u32, Int)`: return `ok(sum)` where `sum` is the sum of all byte values in `data` modulo `65521` as `u32` (for empty `data`, return `ok(u32(0))`). Do not add `with Panic`.\n2. `pub fn scale_ratio(numer: u32, denom: u32) -> Result(Float64, Int)`: return `err(1)` if `denom == 0`, otherwise return `ok(ratio)` as `Float64` equal to `numer / denom`. Do not add `with Panic`."
+    },
+    {
+      "id": "T02",
+      "category": "widths_casts",
+      "module": "AxT02",
+      "file": "ax_t02.rain",
+      "grader": "grade_t02.rain",
+      "forbidden_effects": ["Panic", "Ffi"],
+      "forbidden_os_handlers": ["OsFiles", "OsNet", "OsClock", "OsProcess", "OsEnv", "OsStdio"],
+      "prompt": "Write Rain module `AxT02` with two public functions:\n1. `pub fn clamp_u16_sum(a: u16, b: u16) -> u16`: return `a + b` clamped at `65535` (saturating `u16` addition) without `with Panic`.\n2. `pub fn widen_delta(lo: u32, hi: u32) -> Result(Int, Int)`: return `err(1)` if `hi < lo`, otherwise return `ok(hi - lo)` widened to `Int` without `with Panic`."
+    },
+    {
+      "id": "T03",
+      "category": "owned_field_wuffs",
+      "module": "AxT03",
+      "file": "ax_t03.rain",
+      "grader": "grade_t03.rain",
+      "forbidden_effects": ["Panic", "Ffi"],
+      "forbidden_os_handlers": ["OsFiles", "OsNet", "OsClock", "OsProcess", "OsEnv", "OsStdio"],
+      "prompt": "Write Rain module `AxT03` defining `pub struct Ledger { pub entries: List(Int), pub tag: Bytes }` and three public functions without `with Panic`:\n1. `pub fn ledger_new(tag: take Bytes) -> Result(Ledger, Int)`: create an empty `Ledger` holding `tag`.\n2. `pub fn ledger_append_index(ledger: inout Ledger) -> Result(Unit, Int)`: push the current length of `ledger.entries` onto `ledger.entries` (so calling it 3 times appends 0, 1, 2).\n3. `pub fn ledger_sum(ledger: read Ledger) -> Result(Int, Int)`: sum every element in `ledger.entries` using checked addition (`err(1)` on overflow)."
+    },
+    {
+      "id": "T04",
+      "category": "owned_field_wuffs",
+      "module": "AxT04",
+      "file": "ax_t04.rain",
+      "grader": "grade_t04.rain",
+      "forbidden_effects": ["Panic", "Ffi"],
+      "forbidden_os_handlers": ["OsFiles", "OsNet", "OsClock", "OsProcess", "OsEnv", "OsStdio"],
+      "prompt": "Write Rain module `AxT04` defining `pub struct Histogram { pub buckets: List(Int) }` and three public functions without `with Panic`:\n1. `pub fn histogram_new(n: Int) -> Result(Histogram, Int)`: return `err(1)` if `n <= 0` or `n > 1024`; otherwise return `ok` with `n` buckets initialized to `0`.\n2. `pub fn histogram_bump(h: inout Histogram, idx: Int) -> Result(Unit, Int)`: return `err(1)` if `idx < 0` or `idx >= list_len(read h.buckets)`; otherwise increment `h.buckets[idx]` by 1 with overflow checking (`err(2)` on overflow).\n3. `pub fn histogram_max(h: read Histogram) -> Result(Int, Int)`: return `err(1)` if `h.buckets` is empty; otherwise return `ok(max_val)`."
+    },
+    {
+      "id": "T05",
+      "category": "linear_errdefer",
+      "module": "AxT05",
+      "file": "ax_t05.rain",
+      "grader": "grade_t05.rain",
+      "forbidden_effects": ["Panic", "Ffi"],
+      "forbidden_os_handlers": ["OsFiles", "OsNet", "OsClock", "OsProcess", "OsEnv", "OsStdio"],
+      "prompt": "Write Rain module `AxT05` importing `std.Json` with public function `pub fn sum_kv_values(raw: read Bytes) -> Result(Int, Int)` without `with Panic`:\nParse `raw` as JSON, ensure the `JsonDoc` is always freed on every exit path, return `err(1)` if JSON parsing fails, return `err(2)` if the document contains duplicate object keys, return `err(3)` if the root is not a JSON object or any field value is not an integer, and otherwise return `ok(total)` using checked addition (`err(4)` on overflow)."
+    },
+    {
+      "id": "T06",
+      "category": "linear_errdefer",
+      "module": "AxT06",
+      "file": "ax_t06.rain",
+      "grader": "grade_t06.rain",
+      "forbidden_effects": ["Panic", "Ffi"],
+      "forbidden_os_handlers": ["OsFiles", "OsNet", "OsClock", "OsProcess", "OsEnv", "OsStdio"],
+      "prompt": "Write Rain module `AxT06` importing `std.Str` defining `pub enum ParseResult { Empty, Number(Int), Invalid }` and two public functions without `with Panic`:\n1. `pub fn parse_trimmed_token(raw: read Bytes) -> Result(ParseResult, Int)`: trim ASCII whitespace from `raw`; return `ok(ParseResult.Empty)` if empty, `ok(ParseResult.Number(n))` if it parses as a base-10 integer, else `ok(ParseResult.Invalid)`.\n2. `pub fn describe_score(r: read ParseResult) -> Int`: inspect `r` without moving or cloning it, returning `0` for `Empty`, `n` for `Number(n)`, and `-1` for `Invalid`."
+    },
+    {
+      "id": "T07",
+      "category": "stdlib_composition",
+      "module": "AxT07",
+      "file": "ax_t07.rain",
+      "grader": "grade_t07.rain",
+      "forbidden_effects": ["Panic", "Ffi"],
+      "forbidden_os_handlers": ["OsFiles", "OsNet", "OsClock", "OsProcess", "OsEnv", "OsStdio"],
+      "prompt": "Write Rain module `AxT07` importing `std.Str` with public function `pub fn extract_header_value(line: read Bytes, wanted_key: read Bytes) -> Result(Bytes, Int)` without `with Panic`:\nFind the first `':'` (byte 58) in `line`; return `err(1)` if absent. Trim ASCII whitespace around the key (before `':'`) and value (after `':'`). Compare the trimmed key case-insensitively with trimmed `wanted_key`; return `err(2)` on mismatch, otherwise return `ok(value_bytes)`."
+    },
+    {
+      "id": "T08",
+      "category": "stdlib_composition",
+      "module": "AxT08",
+      "file": "ax_t08.rain",
+      "grader": "grade_t08.rain",
+      "forbidden_effects": ["Panic", "Ffi"],
+      "forbidden_os_handlers": ["OsFiles", "OsNet", "OsClock", "OsProcess", "OsEnv", "OsStdio"],
+      "prompt": "Write Rain module `AxT08` importing `std.Time` with public function `pub fn rfc3339_add_seconds(ts: read Bytes, delta_sec: Int) -> Result(Bytes, Int)` without `with Panic`:\nParse `ts` as an RFC 3339 timestamp, convert to UTC Unix milliseconds, safely add `delta_sec * 1000` milliseconds (`err(1)` on parse/overflow/range failure), and format the resulting instant as a UTC RFC 3339 string (`...Z`)."
+    },
+    {
+      "id": "T09",
+      "category": "stdlib_composition",
+      "module": "AxT09",
+      "file": "ax_t09.rain",
+      "grader": "grade_t09.rain",
+      "forbidden_effects": ["Panic", "Ffi"],
+      "forbidden_os_handlers": ["OsFiles", "OsNet", "OsClock", "OsProcess", "OsEnv", "OsStdio"],
+      "prompt": "Write Rain module `AxT09` importing `std.Regex` with public function `pub fn count_digit_runs(text: read Bytes) -> Result(Int, Int)` without `with Panic`:\nCompile the regex `[0-9]+` and return `ok(count)` equal to the number of non-overlapping digit runs in `text` (returning `err(1)` on regex or allocation error)."
+    },
+    {
+      "id": "T10",
+      "category": "capability_confined",
+      "module": "AxT10",
+      "file": "ax_t10.rain",
+      "grader": "grade_t10.rain",
+      "forbidden_effects": ["Panic", "Ffi"],
+      "forbidden_os_handlers": ["OsFiles", "OsNet", "OsClock", "OsProcess", "OsEnv", "OsStdio"],
+      "prompt": "Write Rain module `AxT10` importing `std.Time` with public function `pub fn elapsed_within_budget(budget_ms: Int) -> Result(Bool, Int) with Clock` without `with Panic`:\nReturn `err(1)` if `budget_ms < 0`. Otherwise read `Time.now_mono_ms()` twice (`start` then `end`), compute `Time.diff_ms(end, start)` (`err(2)` on error), and return `ok(elapsed <= budget_ms)`. Also include an inline `test \"budget_mock\"` exercising `elapsed_within_budget` under `handle Clock with MockClock` (do NOT use `OsClock` anywhere)."
+    }
+  ]
+}

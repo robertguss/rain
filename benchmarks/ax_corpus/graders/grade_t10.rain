@@ -1,0 +1,18 @@
+module GradeT10
+
+import AxT10
+
+test "t10_mock_clock_budget" {
+    handle Clock with MockClock {
+        let ok1 = try AxT10.elapsed_within_budget(100) else 1
+        expect(ok1)
+        match AxT10.elapsed_within_budget(-1) {
+            ok(_) => {
+                expect(false)
+            }
+            err(c) => {
+                expect_eq(c, 1)
+            }
+        }
+    }
+}

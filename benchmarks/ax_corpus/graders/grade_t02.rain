@@ -1,0 +1,21 @@
+module GradeT02
+
+import AxT02
+
+test "t02_clamp_and_widen" {
+    expect_eq(AxT02.clamp_u16_sum(u16(100), u16(250)), u16(350))
+    expect_eq(AxT02.clamp_u16_sum(u16(60000), u16(10000)), u16(65535))
+    expect_eq(AxT02.clamp_u16_sum(u16(65535), u16(65535)), u16(65535))
+    let d = try AxT02.widen_delta(u32(10), u32(42)) else 1
+    expect_eq(d, 32)
+    let big = try AxT02.widen_delta(u32(0), u32(4000000000)) else 1
+    expect_eq(big, 4000000000)
+    match AxT02.widen_delta(u32(9), u32(4)) {
+        ok(_) => {
+            expect(false)
+        }
+        err(code) => {
+            expect_eq(code, 1)
+        }
+    }
+}

@@ -1,0 +1,12 @@
+module GradeT09
+
+import AxT09
+
+test "t09_regex_digit_runs" {
+    let s1 = try bytes_from_slice(str_slice("a12b345c0d99")) else 1
+    let n1 = try AxT09.count_digit_runs(read s1) else 1
+    expect_eq(n1, 4)
+    let s2 = try bytes_from_slice(str_slice("no digits here")) else 1
+    let n2 = try AxT09.count_digit_runs(read s2) else 1
+    expect_eq(n2, 0)
+}

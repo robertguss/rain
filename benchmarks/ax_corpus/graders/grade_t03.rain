@@ -1,0 +1,15 @@
+module GradeT03
+
+import AxT03
+
+test "t03_ledger_field_ops" {
+    let tag = try bytes_from_slice(str_slice("ops")) else 1
+    var l = try AxT03.ledger_new(take tag) else 1
+    _ = try AxT03.ledger_append_index(inout l) else 1
+    _ = try AxT03.ledger_append_index(inout l) else 1
+    _ = try AxT03.ledger_append_index(inout l) else 1
+    _ = try AxT03.ledger_append_index(inout l) else 1
+    let total = try AxT03.ledger_sum(read l) else 1
+    expect_eq(total, 6)
+    expect_eq(list_len(read l.entries), 4)
+}
