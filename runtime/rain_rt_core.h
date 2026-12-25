@@ -1130,6 +1130,36 @@ static inline uint32_t rain_map_round_cap(int64_t cap) {
     if (want * 8ull > c * 7ull && c < (uint64_t)RAIN_MAP_MAX_CAP) c <<= 1u;
     return (uint32_t)c;
 }
+enum { RAIN_SWISS_EMPTY = 0x80u, RAIN_SWISS_DEL = 0xFEu };
+#define RAIN_SWISS_NONE 0xFFFFFFFFu
+static inline uint64_t rain_swiss_load8(const uint8_t *p) {
+    uint64_t w = 0ull;
+    rain_mem_copy(&w, p, 8u);
+    return w;
+}
+static inline uint64_t rain_swar_match(uint64_t w, uint8_t tag) {
+    uint64_t x = w ^ (0x0101010101010101ull * (uint64_t)tag);
+    return (x - 0x0101010101010101ull) & ~x & 0x8080808080808080ull;
+}
+static inline uint64_t rain_swar_empty(uint64_t w) {
+    return w & ~(w << 1u) & 0x8080808080808080ull;
+}
+static inline uint64_t rain_swar_free(uint64_t w) {
+    return w & 0x8080808080808080ull;
+}
+static inline void rain_swiss_ctrl_set(uint8_t *ctrl, uint32_t cap, uint32_t slot, uint8_t tag) {
+    ctrl[slot] = tag;
+    if (slot < 8u) ctrl[cap + slot] = tag;
+}
+static inline uint8_t *rain_swiss_alloc_table(uint32_t cap, uint32_t **idx_out) {
+    uint64_t bytes = (uint64_t)cap * 5ull + 8ull;
+    if (cap < 8u || bytes > (uint64_t)SIZE_MAX) return NULL;
+    uint8_t *ctrl = (uint8_t *)rain_rt_malloc((size_t)bytes);
+    if (!ctrl) return NULL;
+    rain_mem_set(ctrl, RAIN_SWISS_EMPTY, (size_t)cap + 8u);
+    *idx_out = (uint32_t *)(void *)(ctrl + (size_t)cap + 8u);
+    return ctrl;
+}
 static inline uint16_t rain_rd_u16_le(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8u));
 }

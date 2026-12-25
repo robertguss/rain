@@ -1,6 +1,18 @@
 #include "rainc.h"
 #include <string.h>
 
+typedef struct {
+    const char *type;
+    const char *prefix;
+    const char *suffix;
+    const char *key;
+    const char *key_type;
+    const char *eq;
+    const char *hash;
+    const TypeRef *key_ref;
+    bool key_drop;
+} Table;
+
 static void emit_key_hash_stmt(FILE *o, const TypeRef *kt, const char *hash_sym,
                                const char *kp, const char *seed_expr) {
     assert(o != NULL);
@@ -18,65 +30,117 @@ static void emit_key_hash_stmt(FILE *o, const TypeRef *kt, const char *hash_sym,
     }
 }
 
-static void emit_map_alloc_and_basic(FILE *o, const char *mn, const char *kn, const char *vn,
-                                     bool k_drop, bool v_drop) {
-    fprintf(o, "\nstatic inline RainRes_Map_%s_Int rain_map_new_%s(int64_t cap) {\n", mn, mn);
+static void emit_table_basic(FILE *o, const Table *t, const char *vn, bool v_drop) {
+    const char *tp = t->type;
+    const char *p = t->prefix;
+    const char *s = t->suffix;
+    fprintf(o, "\nstatic inline RainRes_%s_%s_Int rain_%s_new_%s(int64_t cap) {\n", tp, s, p, s);
     fprintf(o, "    uint32_t rc = rain_map_round_cap(cap);\n");
-    fprintf(o, "    if (rc == 0u) return (RainRes_Map_%s_Int){ .is_ok = false, .err = 1 };\n", mn);
-    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"map_new\"))\n");
-    fprintf(o, "        return (RainRes_Map_%s_Int){ .is_ok = false, .err = 2 };\n", mn);
-    fprintf(o, "    Rain_MapSlot_%s *p = (Rain_MapSlot_%s *)rain_rt_calloc("
-               "rc, sizeof(Rain_MapSlot_%s));\n",
-            mn, mn, mn);
-    fprintf(o, "    if (!p) return (RainRes_Map_%s_Int){ .is_ok = false, .err = 2 };\n", mn);
-    fprintf(o, "    rain_alloc_inc();\n");
-    fprintf(o, "    return (RainRes_Map_%s_Int){ .is_ok = true,\n", mn);
-    fprintf(o, "        .ok = { .slots = p, .len = 0u, .cap = rc, "
-               ".seed = rain_map_next_seed() } };\n}\n");
-    fprintf(o, "static inline int rain_map_free_%s(Rain_Map_%s m) {\n", mn, mn);
-    if (k_drop || v_drop) {
-        fprintf(o, "    if (m.slots) { for (uint32_t i = 0u; i < m.cap; i++) {\n");
-        fprintf(o, "        if (m.slots[i].psl) {");
-        if (k_drop) { fprintf(o, " rain_drop_%s(&m.slots[i].key);", kn); }
-        if (v_drop) { fprintf(o, " rain_drop_%s(&m.slots[i].val);", vn); }
-        fprintf(o, " }\n    } }\n");
+    fprintf(o, "    if (rc == 0u) return (RainRes_%s_%s_Int){ .is_ok = false, .err = 1 };\n",
+            tp, s);
+    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"%s_new\"))\n", p);
+    fprintf(o, "        return (RainRes_%s_%s_Int){ .is_ok = false, .err = 2 };\n", tp, s);
+    fprintf(o, "    uint32_t *idx = NULL;\n"
+               "    uint8_t *ctrl = rain_swiss_alloc_table(rc, &idx);\n");
+    fprintf(o, "    if (!ctrl) return (RainRes_%s_%s_Int){ .is_ok = false, .err = 2 };\n", tp, s);
+    fprintf(o, "    rain_alloc_inc();\n"
+               "    uint32_t ecap = cap > 0 ? (uint32_t)cap : 0u;\n"
+               "    Rain_%sEntry_%s *ent = NULL;\n"
+               "    if (ecap > 0u) {\n"
+               "        if ((uint64_t)ecap > SIZE_MAX / sizeof(*ent) ||\n"
+               "            rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"%s_new\") ||\n"
+               "            !(ent = (Rain_%sEntry_%s *)rain_rt_malloc("
+               "(size_t)ecap * sizeof(*ent)))) {\n"
+               "            rain_rt_free(ctrl); rain_alloc_dec();\n"
+               "            return (RainRes_%s_%s_Int){ .is_ok = false, .err = 2 };\n"
+               "        }\n        rain_alloc_inc();\n    }\n",
+            tp, s, p, tp, s, tp, s);
+    fprintf(o, "    return (RainRes_%s_%s_Int){ .is_ok = true,\n"
+               "        .ok = { .ctrl = ctrl, .idx = idx, .entries = ent, .len = 0u,\n"
+               "                .cap = rc, .ecap = ecap, .used = 0u,\n"
+               "                .seed = rain_map_next_seed() } };\n}\n", tp, s);
+    fprintf(o, "static inline int rain_%s_free_%s(Rain_%s_%s m) {\n", p, s, tp, s);
+    if (t->key_drop || v_drop) {
+        fprintf(o, "    if (m.entries) { for (uint32_t i = 0u; i < m.len; i++) {");
+        if (t->key_drop) { fprintf(o, " rain_drop_%s(&m.entries[i].key);", t->key); }
+        if (v_drop) { fprintf(o, " rain_drop_%s(&m.entries[i].val);", vn); }
+        fprintf(o, " } }\n");
     }
-    fprintf(o, "    if (m.slots) rain_alloc_dec();\n");
-    fprintf(o, "    rain_rt_free(m.slots); return 0;\n}\n");
-    fprintf(o, "static inline void rain_drop_Map_%s(Rain_Map_%s *p) {\n"
-               "    (void)rain_map_free_%s(*p); rain_mem_set(p, 0, sizeof(*p));\n}\n", mn, mn, mn);
-    fprintf(o, "static inline void rain_cu_drop_Map_%s(void *p) {\n"
-               "    rain_drop_Map_%s((Rain_Map_%s *)p);\n}\n", mn, mn, mn);
-    fprintf(o, "static inline int64_t rain_map_len_%s(const Rain_Map_%s *m) {\n", mn, mn);
-    fprintf(o, "    return (int64_t)m->len;\n}\n");
-    fprintf(o, "static inline int64_t rain_map_cap_%s(const Rain_Map_%s *m) {\n", mn, mn);
-    fprintf(o, "    return (int64_t)m->cap;\n}\n");
-    fprintf(o, "static inline int rain_map_clear_%s(Rain_Map_%s *m) {\n", mn, mn);
-    fprintf(o, "    if (m->slots && m->cap > 0u) {\n");
-    if (k_drop || v_drop) {
-        fprintf(o, "        for (uint32_t i = 0u; i < m->cap; i++) {\n");
-        fprintf(o, "            if (m->slots[i].psl) {");
-        if (k_drop) { fprintf(o, " rain_drop_%s(&m->slots[i].key);", kn); }
-        if (v_drop) { fprintf(o, " rain_drop_%s(&m->slots[i].val);", vn); }
-        fprintf(o, " }\n        }\n");
+    fprintf(o, "    if (m.entries) { rain_rt_free(m.entries); rain_alloc_dec(); }\n"
+               "    if (m.ctrl) { rain_rt_free(m.ctrl); rain_alloc_dec(); }\n"
+               "    return 0;\n}\n");
+    fprintf(o, "static inline void rain_drop_%s_%s(Rain_%s_%s *p) {\n"
+               "    (void)rain_%s_free_%s(*p); rain_mem_set(p, 0, sizeof(*p));\n}\n",
+            tp, s, tp, s, p, s);
+    fprintf(o, "static inline void rain_cu_drop_%s_%s(void *p) {\n"
+               "    rain_drop_%s_%s((Rain_%s_%s *)p);\n}\n", tp, s, tp, s, tp, s);
+    fprintf(o, "static inline int64_t rain_%s_len_%s(const Rain_%s_%s *m) {\n"
+               "    return (int64_t)m->len;\n}\n", p, s, tp, s);
+    fprintf(o, "static inline int64_t rain_%s_cap_%s(const Rain_%s_%s *m) {\n"
+               "    return (int64_t)m->cap;\n}\n", p, s, tp, s);
+    fprintf(o, "static inline int rain_%s_clear_%s(Rain_%s_%s *m) {\n", p, s, tp, s);
+    if (t->key_drop || v_drop) {
+        fprintf(o, "    if (m->entries) { for (uint32_t i = 0u; i < m->len; i++) {");
+        if (t->key_drop) { fprintf(o, " rain_drop_%s(&m->entries[i].key);", t->key); }
+        if (v_drop) { fprintf(o, " rain_drop_%s(&m->entries[i].val);", vn); }
+        fprintf(o, " } }\n");
     }
-    fprintf(o, "        rain_mem_set(m->slots, 0, (size_t)m->cap * sizeof(Rain_MapSlot_%s));\n"
-               "    }\n",
-            mn);
-    fprintf(o, "    m->len = 0u; return 0;\n}\n");
+    fprintf(o, "    if (m->ctrl && m->cap > 0u)\n"
+               "        rain_mem_set(m->ctrl, RAIN_SWISS_EMPTY, (size_t)m->cap + 8u);\n"
+               "    m->len = 0u; m->used = 0u; return 0;\n}\n");
 }
 
-typedef struct {
-    const char *type;
-    const char *prefix;
-    const char *suffix;
-    const char *key;
-    const char *key_type;
-    const char *eq;
-    const char *hash;
-    const TypeRef *key_ref;
-    bool key_drop;
-} Table;
+static void emit_table_clone(FILE *o, const Table *t, const char *vn, bool v_drop) {
+    const char *tp = t->type;
+    const char *p = t->prefix;
+    const char *s = t->suffix;
+    fprintf(o, "static inline bool rain_clone_try_%s_%s("
+               "const Rain_%s_%s *s, Rain_%s_%s *o) {\n"
+               "    uint32_t rc = s->cap >= 8u ? s->cap : 8u;\n"
+               "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"%s_new\")) {\n"
+               "        rain_mem_set(o, 0, sizeof(*o)); return false;\n    }\n"
+               "    uint32_t *idx = NULL;\n"
+               "    uint8_t *ctrl = rain_swiss_alloc_table(rc, &idx);\n"
+               "    if (!ctrl) { rain_mem_set(o, 0, sizeof(*o)); return false; }\n"
+               "    rain_alloc_inc();\n"
+               "    Rain_%s_%s r = { .ctrl = ctrl, .idx = idx, .entries = NULL, .len = 0u,\n"
+               "        .cap = rc, .ecap = 0u, .used = 0u, .seed = s->seed };\n"
+               "    if (s->len > 0u && s->ctrl && s->entries) {\n"
+               "        if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"%s_new\") ||\n"
+               "            (uint64_t)s->len > SIZE_MAX / sizeof(*r.entries) ||\n"
+               "            !(r.entries = (Rain_%sEntry_%s *)rain_rt_malloc(\n"
+               "                (size_t)s->len * sizeof(*r.entries)))) {\n"
+               "            rain_drop_%s_%s(&r); rain_mem_set(o, 0, sizeof(*o)); return false;\n"
+               "        }\n        rain_alloc_inc(); r.ecap = s->len;\n"
+               "        rain_mem_copy(ctrl, s->ctrl, (size_t)rc * 5u + 8u);\n"
+               "        r.used = s->used;\n",
+            tp, s, tp, s, tp, s, p, tp, s, p, tp, s, tp, s);
+    if (!t->key_drop && !v_drop) {
+        fprintf(o, "        rain_mem_copy(r.entries, s->entries,\n"
+                   "            (size_t)s->len * sizeof(*r.entries));\n"
+                   "        r.len = s->len;\n");
+    } else {
+        fprintf(o, "        for (uint32_t i = 0u; i < s->len; i++) {\n"
+                   "            Rain_%sEntry_%s it; rain_mem_set(&it, 0, sizeof(it));\n", tp, s);
+        if (t->key_drop) {
+            fprintf(o, "            if (!rain_clone_try_%s(&s->entries[i].key, &it.key)) {\n"
+                       "                rain_drop_%s_%s(&r); rain_mem_set(o, 0, sizeof(*o));\n"
+                       "                return false;\n            }\n", t->key, tp, s);
+        } else {
+            fprintf(o, "            it.key = s->entries[i].key;\n");
+        }
+        if (v_drop) {
+            fprintf(o, "            if (!rain_clone_try_%s(&s->entries[i].val, &it.val)) {\n", vn);
+            if (t->key_drop) { fprintf(o, "                rain_drop_%s(&it.key);\n", t->key); }
+            fprintf(o, "                rain_drop_%s_%s(&r); rain_mem_set(o, 0, sizeof(*o));\n"
+                       "                return false;\n            }\n", tp, s);
+        } else if (vn != NULL) {
+            fprintf(o, "            it.val = s->entries[i].val;\n");
+        }
+        fprintf(o, "            r.entries[r.len++] = it;\n        }\n");
+    }
+    fprintf(o, "    }\n    *o = r; return true;\n}\n");
+}
 
 static void emit_probe(FILE *o, const Table *t, bool slice) {
     assert(t != NULL);
@@ -90,55 +154,98 @@ static void emit_probe(FILE *o, const Table *t, bool slice) {
     } else {
         emit_key_hash_stmt(o, t->key_ref, t->hash, "k", "m->seed");
     }
-    fprintf(o, "    uint32_t mask = m->cap - 1u;\n");
-    fprintf(o, "    uint32_t tag = (uint8_t)(h >> 56u);\n");
-    fprintf(o, "    uint32_t hash = (tag << 24u) | ((uint32_t)h & 0xffffffu);\n");
-    fprintf(o, "    uint32_t idx = hash & mask;\n");
-    fprintf(o, "    for (uint32_t d = 1u; d <= m->cap; d++) {\n");
-    fprintf(o, "        const Rain_%sSlot_%s *sl = &m->slots[idx];\n", t->type, t->suffix);
-    fprintf(o, "        if (sl->psl < d) return (RainTableProbe){ hash, idx, d, false };\n");
+    fprintf(o, "    uint32_t mask = m->cap - 1u;\n"
+               "    uint32_t pos = (uint32_t)h & mask;\n"
+               "    uint8_t h2 = (uint8_t)(h >> 57u);\n"
+               "    uint32_t step = 0u, ins = RAIN_SWISS_NONE;\n"
+               "    for (;;) {\n"
+               "        uint64_t w = rain_swiss_load8(m->ctrl + pos);\n"
+               "        uint64_t mm = rain_swar_match(w, h2);\n"
+               "        while (mm != 0ull) {\n"
+               "            uint32_t lane = (uint32_t)__builtin_ctzll(mm) >> 3u;\n"
+               "            uint32_t slot = (pos + lane) & mask;\n"
+               "            uint32_t ei = m->idx[slot];\n");
     if (slice) {
-        fprintf(o, "        if (sl->hash == hash && rain_bytes_raw_len(&sl->key) == k->len &&\n");
-        fprintf(o, "            (!k->len || !rain_mem_cmp("
-                   "rain_bytes_ptr(&sl->key), k->ptr, k->len)))\n");
+        fprintf(o, "            const Rain_Bytes *ek = &m->entries[ei].key;\n"
+                   "            if (rain_bytes_raw_len(ek) == k->len &&\n"
+                   "                (!k->len || !rain_mem_cmp(rain_bytes_ptr(ek),"
+                   " k->ptr, k->len)))\n");
     } else {
-        fprintf(o, "        if (sl->hash == hash && %s(&sl->key, k))\n", t->eq);
+        fprintf(o, "            if (%s(&m->entries[ei].key, k))\n", t->eq);
     }
-    fprintf(o, "            return (RainTableProbe){ hash, idx, d, true };\n");
-    fprintf(o, "        idx = (idx + 1u) & mask;\n    }\n    rain_core_abort();\n}\n");
+    fprintf(o, "                return (RainTableProbe){ slot, ei, h2, true };\n"
+               "            mm &= mm - 1ull;\n        }\n"
+               "        uint64_t em = rain_swar_empty(w);\n"
+               "        if (em != 0ull) {\n"
+               "            if (ins == RAIN_SWISS_NONE) {\n"
+               "                uint32_t lane = (uint32_t)__builtin_ctzll(em) >> 3u;\n"
+               "                ins = (pos + lane) & mask;\n            }\n"
+               "            return (RainTableProbe){ ins, (uint32_t)h, h2, false };\n        }\n"
+               "        if (ins == RAIN_SWISS_NONE) {\n"
+               "            uint64_t dm = rain_swar_free(w);\n"
+               "            if (dm != 0ull) {\n"
+               "                uint32_t lane = (uint32_t)__builtin_ctzll(dm) >> 3u;\n"
+               "                ins = (pos + lane) & mask;\n            }\n        }\n"
+               "        step += 8u; pos = (pos + step) & mask;\n    }\n}\n");
     fprintf(o, "static inline bool rain_%s_has%s_%s(", t->prefix, mode, t->suffix);
     fprintf(o, "const Rain_%s_%s *m, const %s *k) {\n", t->type, t->suffix,
             slice ? "Rain_Slice" : t->key_type);
     fprintf(o, "    return rain_%s_probe%s_%s(m, k).found;\n}\n", t->prefix, mode, t->suffix);
 }
 
-static void emit_place_and_grow(FILE *o, const Table *t) {
+static void emit_rehash_and_grow(FILE *o, const Table *t) {
     assert(o != NULL);
     assert(t != NULL);
     const char *p = t->prefix;
     const char *s = t->suffix;
-    fprintf(o, "static inline void rain_%s_place_%s(Rain_%s_%s *m, ", p, s, t->type, s);
-    fprintf(o, "Rain_%sSlot_%s item) {\n", t->type, s);
-    fprintf(o, "    uint32_t mask = m->cap - 1u;\n");
-    fprintf(o, "    uint32_t idx = (item.hash + item.psl - 1u) & mask;\n");
-    fprintf(o, "    for (uint32_t i = 0u; i < m->cap; i++) {\n");
-    fprintf(o, "        Rain_%sSlot_%s *sl = &m->slots[idx];\n", t->type, s);
-    fprintf(o, "        if (!sl->psl) { *sl = item; m->len++; return; }\n");
-    fprintf(o, "        if (sl->psl < item.psl) {\n");
-    fprintf(o, "            Rain_%sSlot_%s tmp = *sl; *sl = item; item = tmp;\n", t->type, s);
-        fprintf(o, "        }\n        item.psl++; idx = (idx + 1u) & mask;\n"
-                   "    }\n    rain_core_abort();\n}\n");
-    fprintf(o, "static inline bool rain_%s_grow_%s(Rain_%s_%s *m) {\n", p, s, t->type, s);
-    fprintf(o, "    if (m->cap >= RAIN_MAP_MAX_CAP) return false;\n");
-    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"%s_grow\")) return false;\n", p);
-    fprintf(o, "    Rain_%s_%s next = { .cap = m->cap * 2u, .seed = m->seed };\n", t->type, s);
-    fprintf(o, "    next.slots = rain_rt_calloc(next.cap, sizeof(*next.slots));\n");
-    fprintf(o, "    if (!next.slots) return false;\n");
-    fprintf(o, "    for (uint32_t i = 0u; i < m->cap; i++) {\n");
-    fprintf(o, "        if (m->slots[i].psl) {\n");
-    fprintf(o, "            Rain_%sSlot_%s item = m->slots[i];\n", t->type, s);
-    fprintf(o, "            item.psl = 1u; rain_%s_place_%s(&next, item);\n", p, s);
-    fprintf(o, "        }\n    }\n    rain_rt_free(m->slots); *m = next; return true;\n}\n");
+    const char *tp = t->type;
+    fprintf(o, "static inline uint32_t rain_%s_find_empty_%s("
+               "const uint8_t *ctrl, uint32_t cap, uint32_t h1) {\n"
+               "    uint32_t mask = cap - 1u, pos = h1 & mask, step = 0u;\n"
+               "    for (;;) {\n"
+               "        uint64_t em = rain_swar_empty(rain_swiss_load8(ctrl + pos));\n"
+               "        if (em != 0ull)\n"
+               "            return (pos + ((uint32_t)__builtin_ctzll(em) >> 3u)) & mask;\n"
+               "        step += 8u; pos = (pos + step) & mask;\n    }\n}\n", p, s);
+    fprintf(o, "static __attribute__((unused, noinline)) bool rain_%s_rehash_%s("
+               "Rain_%s_%s *m, uint32_t ncap) {\n"
+               "    if (ncap > RAIN_MAP_MAX_CAP) return false;\n"
+               "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"%s_grow\")) return false;\n"
+               "    uint32_t *nidx = NULL;\n"
+               "    uint8_t *nctrl = rain_swiss_alloc_table(ncap, &nidx);\n"
+               "    if (!nctrl) return false;\n"
+               "    for (uint32_t i = 0u; i < m->len; i++) {\n", p, s, tp, s, p);
+    emit_key_hash_stmt(o, t->key_ref, t->hash, "&m->entries[i].key", "m->seed");
+    fprintf(o, "        uint32_t slot = rain_%s_find_empty_%s(nctrl, ncap, (uint32_t)h);\n"
+               "        rain_swiss_ctrl_set(nctrl, ncap, slot, (uint8_t)(h >> 57u));\n"
+               "        nidx[slot] = i;\n    }\n"
+               "    rain_rt_free(m->ctrl);\n"
+               "    m->ctrl = nctrl; m->idx = nidx; m->cap = ncap; m->used = m->len;\n"
+               "    return true;\n}\n", p, s);
+    fprintf(o, "static __attribute__((unused, noinline)) bool rain_%s_grow_entries_%s("
+               "Rain_%s_%s *m) {\n"
+               "    uint64_t nec = m->ecap == 0u ? 8ull : (uint64_t)m->ecap * 2ull;\n"
+               "    if (nec > (uint64_t)RAIN_MAP_MAX_LEN) nec = (uint64_t)RAIN_MAP_MAX_LEN;\n"
+               "    if ((uint64_t)m->len >= nec || nec > SIZE_MAX / sizeof(*m->entries) ||\n"
+               "        rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"%s_grow\")) return false;\n"
+               "    bool was_null = (m->entries == NULL);\n"
+               "    Rain_%sEntry_%s *np = (Rain_%sEntry_%s *)rain_rt_realloc(\n"
+               "        m->entries, (size_t)nec * sizeof(*np));\n"
+               "    if (!np) return false;\n"
+               "    if (was_null) rain_alloc_inc();\n"
+               "    m->entries = np; m->ecap = (uint32_t)nec; return true;\n}\n",
+            p, s, tp, s, p, tp, s, tp, s);
+    fprintf(o, "static inline bool rain_%s_ensure_insert_%s("
+               "Rain_%s_%s *m, RainTableProbe *pr) {\n"
+               "    uint32_t add = m->ctrl[pr->slot] == RAIN_SWISS_EMPTY ? 1u : 0u;\n"
+               "    if ((uint64_t)(m->used + add) * 8ull > (uint64_t)m->cap * 7ull) {\n"
+               "        uint32_t ncap = (uint64_t)(m->len + 1u) * 8ull > (uint64_t)m->cap * 7ull\n"
+               "                            ? (m->cap >= RAIN_MAP_MAX_CAP ? 0u : m->cap * 2u)\n"
+               "                            : m->cap;\n"
+               "        if (ncap == 0u || !rain_%s_rehash_%s(m, ncap)) return false;\n"
+               "        pr->slot = rain_%s_find_empty_%s(m->ctrl, m->cap, pr->idx);\n    }\n"
+               "    if (m->len >= m->ecap && !rain_%s_grow_entries_%s(m)) return false;\n"
+               "    return true;\n}\n", p, s, tp, s, p, s, p, s, p, s);
 }
 
 static void emit_put_take(FILE *o, const Table *t, const char *vn, const char *vct, bool vd) {
@@ -147,16 +254,13 @@ static void emit_put_take(FILE *o, const Table *t, const char *vn, const char *v
     fprintf(o, "Rain_Map_%s *m, const %s *k, %s v) {\n", s, t->key_type, vct);
     fprintf(o, "    RainTableProbe probe = rain_map_probe_%s(m, k);\n", s);
     fprintf(o, "    if (probe.found) {\n");
-    if (vd) { fprintf(o, "        rain_drop_%s(&m->slots[probe.idx].val);\n", vn); }
-    fprintf(o, "        m->slots[probe.idx].val = v;\n");
-    fprintf(o, "        return (RainRes_Bool_Int){ .is_ok = true, .ok = false };\n    }\n");
-    fprintf(o, "    if ((uint64_t)(m->len + 1u) * 8ull > (uint64_t)m->cap * 7ull) {\n");
-    fprintf(o, "        if (!rain_map_grow_%s(m)) {\n", s);
-    if (vd) { fprintf(o, "            rain_drop_%s(&v);\n", vn); }
-    fprintf(o, "            return (RainRes_Bool_Int){ .err = 2 };\n        }\n");
-    fprintf(o, "        probe.psl = 1u;\n    }\n");
-    fprintf(o, "    Rain_MapSlot_%s item;\n", s);
-    fprintf(o, "    item.hash = probe.hash; item.psl = probe.psl;\n");
+    if (vd) { fprintf(o, "        rain_drop_%s(&m->entries[probe.idx].val);\n", vn); }
+    fprintf(o, "        m->entries[probe.idx].val = v;\n"
+               "        return (RainRes_Bool_Int){ .is_ok = true, .ok = false };\n    }\n");
+    fprintf(o, "    if (!rain_map_ensure_insert_%s(m, &probe)) {\n", s);
+    if (vd) { fprintf(o, "        rain_drop_%s(&v);\n", vn); }
+    fprintf(o, "        return (RainRes_Bool_Int){ .err = 2 };\n    }\n"
+               "    Rain_MapEntry_%s item;\n", s);
     if (t->key_drop) {
         fprintf(o, "    if (!rain_clone_try_%s(k, &item.key)) {\n", t->key);
         if (vd) { fprintf(o, "        rain_drop_%s(&v);\n", vn); }
@@ -164,9 +268,12 @@ static void emit_put_take(FILE *o, const Table *t, const char *vn, const char *v
     } else {
         fprintf(o, "    item.key = *k;\n");
     }
-    fprintf(o, "    item.val = v;\n");
-    fprintf(o, "    rain_map_place_%s(m, item);\n", s);
-    fprintf(o, "    return (RainRes_Bool_Int){ .is_ok = true, .ok = true };\n}\n");
+    fprintf(o, "    item.val = v;\n"
+               "    uint32_t ei = m->len++;\n    m->entries[ei] = item;\n"
+               "    if (m->ctrl[probe.slot] == RAIN_SWISS_EMPTY) m->used++;\n"
+               "    rain_swiss_ctrl_set(m->ctrl, m->cap, probe.slot, probe.h2);\n"
+               "    m->idx[probe.slot] = ei;\n"
+               "    return (RainRes_Bool_Int){ .is_ok = true, .ok = true };\n}\n");
 }
 
 static void emit_put(FILE *o, const Table *t, const char *vn, const char *vct, bool vd) {
@@ -181,22 +288,20 @@ static void emit_put(FILE *o, const Table *t, const char *vn, const char *vct, b
     fprintf(o, ") {\n    RainTableProbe probe = rain_%s_probe_%s(m, k);\n", p, s);
     fprintf(o, "    if (probe.found) {\n");
     if (vd) {
-        fprintf(o, "        %s nv; if (!rain_clone_try_%s(v, &nv))\n", vct, vn);
-        fprintf(o, "            return (RainRes_Bool_Int){ .err = 2 };\n");
-        fprintf(o, "        rain_drop_%s(&m->slots[probe.idx].val);\n", vn);
-        fprintf(o, "        m->slots[probe.idx].val = nv;\n");
+        fprintf(o, "        %s nv; if (!rain_clone_try_%s(v, &nv))\n"
+                   "            return (RainRes_Bool_Int){ .err = 2 };\n"
+                   "        rain_drop_%s(&m->entries[probe.idx].val);\n"
+                   "        m->entries[probe.idx].val = nv;\n", vct, vn, vn);
     } else if (map) {
-        fprintf(o, "        m->slots[probe.idx].val = *v;\n");
+        fprintf(o, "        m->entries[probe.idx].val = *v;\n");
     }
-    fprintf(o, "        return (RainRes_Bool_Int){ .is_ok = true, .ok = false };\n    }\n");
-    fprintf(o, "    if ((uint64_t)(m->len + 1u) * 8ull > (uint64_t)m->cap * 7ull) {\n");
-    fprintf(o, "        if (!rain_%s_grow_%s(m)) return (RainRes_Bool_Int){ .err = 2 };\n", p, s);
-    fprintf(o, "        probe.psl = 1u;\n    }\n");
-    fprintf(o, "    Rain_%sSlot_%s item;\n", t->type, s);
-    fprintf(o, "    item.hash = probe.hash; item.psl = probe.psl;\n");
+    fprintf(o, "        return (RainRes_Bool_Int){ .is_ok = true, .ok = false };\n    }\n"
+               "    if (!rain_%s_ensure_insert_%s(m, &probe))\n"
+               "        return (RainRes_Bool_Int){ .err = 2 };\n"
+               "    Rain_%sEntry_%s item;\n", p, s, t->type, s);
     if (t->key_drop) {
-        fprintf(o, "    if (!rain_clone_try_%s(k, &item.key))\n", t->key);
-        fprintf(o, "        return (RainRes_Bool_Int){ .err = 2 };\n");
+        fprintf(o, "    if (!rain_clone_try_%s(k, &item.key))\n"
+                   "        return (RainRes_Bool_Int){ .err = 2 };\n", t->key);
     } else {
         fprintf(o, "    item.key = *k;\n");
     }
@@ -207,8 +312,11 @@ static void emit_put(FILE *o, const Table *t, const char *vn, const char *vct, b
     } else if (map) {
         fprintf(o, "    item.val = *v;\n");
     }
-    fprintf(o, "    rain_%s_place_%s(m, item);\n", p, s);
-    fprintf(o, "    return (RainRes_Bool_Int){ .is_ok = true, .ok = true };\n}\n");
+    fprintf(o, "    uint32_t ei = m->len++;\n    m->entries[ei] = item;\n"
+               "    if (m->ctrl[probe.slot] == RAIN_SWISS_EMPTY) m->used++;\n"
+               "    rain_swiss_ctrl_set(m->ctrl, m->cap, probe.slot, probe.h2);\n"
+               "    m->idx[probe.slot] = ei;\n"
+               "    return (RainRes_Bool_Int){ .is_ok = true, .ok = true };\n}\n");
 }
 
 static void emit_remove(FILE *o, const Table *t, const char *vn, const char *vct) {
@@ -220,20 +328,28 @@ static void emit_remove(FILE *o, const Table *t, const char *vn, const char *vct
             t->prefix, t->suffix, t->type, t->suffix, t->key_type);
     fprintf(o, "    RainTableProbe probe = rain_%s_probe_%s(m, k);\n", t->prefix, t->suffix);
     if (vn) {
-        fprintf(o, "    if (!probe.found) return (RainRes_%s_Int){ .err = 1 };\n", vn);
-        fprintf(o, "    %s out = m->slots[probe.idx].val;\n", vct);
+        fprintf(o, "    if (!probe.found) return (RainRes_%s_Int){ .err = 1 };\n"
+                   "    %s out = m->entries[probe.idx].val;\n", vn, vct);
     } else {
         fprintf(o, "    if (!probe.found) return false;\n");
     }
-    fprintf(o, "    uint32_t idx = probe.idx; m->len--;\n");
-    if (t->key_drop) { fprintf(o, "    rain_drop_%s(&m->slots[idx].key);\n", t->key); }
-    fprintf(o, "    for (uint32_t step = 0u; step < m->cap; step++) {\n");
-    fprintf(o, "        uint32_t next = (idx + 1u) & (m->cap - 1u);\n");
-    fprintf(o, "        if (m->slots[next].psl <= 1u) {\n");
-    fprintf(o, "            rain_mem_set(&m->slots[idx], 0, sizeof(m->slots[idx])); break;\n"
-               "        }\n");
-    fprintf(o, "        m->slots[idx] = m->slots[next];\n");
-    fprintf(o, "        m->slots[idx].psl--; idx = next;\n    }\n");
+    if (t->key_drop) { fprintf(o, "    rain_drop_%s(&m->entries[probe.idx].key);\n", t->key); }
+    fprintf(o, "    rain_swiss_ctrl_set(m->ctrl, m->cap, probe.slot, RAIN_SWISS_DEL);\n"
+               "    uint32_t last = --m->len;\n"
+               "    if (probe.idx != last) {\n"
+               "        m->entries[probe.idx] = m->entries[last];\n");
+    emit_key_hash_stmt(o, t->key_ref, t->hash, "&m->entries[probe.idx].key", "m->seed");
+    fprintf(o, "        uint32_t mask = m->cap - 1u, pos = (uint32_t)h & mask, step = 0u;\n"
+               "        uint8_t h2 = (uint8_t)(h >> 57u);\n"
+               "        for (;;) {\n"
+               "            uint64_t mm = rain_swar_match(rain_swiss_load8(m->ctrl + pos), h2);\n"
+               "            while (mm != 0ull) {\n"
+               "                uint32_t sl = (pos + ((uint32_t)__builtin_ctzll(mm) >> 3u))\n"
+               "                              & mask;\n"
+               "                if (m->idx[sl] == last) { m->idx[sl] = probe.idx; goto done; }\n"
+               "                mm &= mm - 1ull;\n            }\n"
+               "            step += 8u; pos = (pos + step) & mask;\n        }\n"
+               "done: ;\n    }\n");
     if (vn) { fprintf(o, "    return (RainRes_%s_Int){ .is_ok = true, .ok = out };\n}\n", vn); }
     else { fprintf(o, "    return true;\n}\n"); }
 }
@@ -248,11 +364,10 @@ static void emit_get(FILE *o, const Table *t, const char *vn, const char *vct, b
     fprintf(o, "    RainTableProbe probe = rain_map_probe%s_%s(m, k);\n", mode, t->suffix);
     fprintf(o, "    if (!probe.found) return (RainRes_%s_Int){ .err = 1 };\n", vn);
     if (vd) {
-        fprintf(o, "    %s out; if (!rain_clone_try_%s(&m->slots[probe.idx].val, &out))\n",
-                vct, vn);
-        fprintf(o, "        return (RainRes_%s_Int){ .err = 2 };\n", vn);
+        fprintf(o, "    %s out; if (!rain_clone_try_%s(&m->entries[probe.idx].val, &out))\n"
+                   "        return (RainRes_%s_Int){ .err = 2 };\n", vct, vn, vn);
     } else {
-        fprintf(o, "    %s out = m->slots[probe.idx].val;\n", vct);
+        fprintf(o, "    %s out = m->entries[probe.idx].val;\n", vct);
     }
     fprintf(o, "    return (RainRes_%s_Int){ .is_ok = true, .ok = out };\n}\n", vn);
 }
@@ -264,7 +379,7 @@ static void emit_get_view(FILE *o, const char *mn) {
     fprintf(o, "const Rain_Map_%s *m, const Rain_Slice *k) {\n", mn);
     fprintf(o, "    RainTableProbe probe = rain_map_probe_slice_%s(m, k);\n", mn);
     fprintf(o, "    if (!probe.found) return (RainRes_Slice_Int){ .err = 1 };\n");
-    fprintf(o, "    const Rain_Bytes *v = &m->slots[probe.idx].val;\n");
+    fprintf(o, "    const Rain_Bytes *v = &m->entries[probe.idx].val;\n");
     fprintf(o, "    return rain_bytes_slice(v, 0, rain_bytes_raw_len(v));\n}\n");
 }
 
@@ -275,135 +390,21 @@ static void emit_map_keys_fn(FILE *o, const char *mn, const char *kn, const char
     fprintf(o, "    int64_t lc = m->len > 0u ? (int64_t)m->len : 1LL;\n");
     fprintf(o, "    RainRes_List_%s_Int r = rain_list_new_%s(lc);\n", kn, kn);
     fprintf(o, "    if (!r.is_ok) return r;\n");
-    fprintf(o, "    for (uint32_t i = 0u; i < m->cap; i++) {\n");
-    fprintf(o, "        if (m->slots[i].psl) {\n");
+    fprintf(o, "    for (uint32_t i = 0u; i < m->len; i++) {\n");
     if (k_drop) {
-        fprintf(o, "            %s kc; if (!rain_clone_try_%s(&m->slots[i].key, &kc)) {\n",
+        fprintf(o, "        %s kc; if (!rain_clone_try_%s(&m->entries[i].key, &kc)) {\n",
                 kct, kn);
-        fprintf(o, "                (void)rain_list_free_%s(r.ok);\n", kn);
-        fprintf(o, "                return (RainRes_List_%s_Int){ .is_ok = false, .err = 2 }; }\n",
+        fprintf(o, "            (void)rain_list_free_%s(r.ok);\n"
+                   "            return (RainRes_List_%s_Int){ .is_ok = false, .err = 2 }; }\n",
+                kn, kn);
+        fprintf(o, "        RainRes_Int_Int pr = rain_list_push_%s(&r.ok, kc);\n", kn);
+    } else {
+        fprintf(o, "        RainRes_Int_Int pr = rain_list_push_%s(&r.ok, m->entries[i].key);\n",
                 kn);
-        fprintf(o, "            RainRes_Int_Int pr = rain_list_push_%s(&r.ok, kc);\n", kn);
-    } else {
-        fprintf(o, "            RainRes_Int_Int pr = rain_list_push_%s(&r.ok, m->slots[i].key);\n",
-                kn);
     }
-    fprintf(o, "            if (!pr.is_ok) { (void)rain_list_free_%s(r.ok);\n", kn);
-    fprintf(o, "                return (RainRes_List_%s_Int){ .is_ok = false, .err = 2 }; }\n",
-            kn);
-    fprintf(o, "        }\n    }\n    return r;\n}\n");
-}
-
-static void emit_set_basic(FILE *o, const char *kn, bool k_drop) {
-    fprintf(o, "\nstatic inline RainRes_Set_%s_Int rain_set_new_%s(int64_t cap) {\n", kn, kn);
-    fprintf(o, "    uint32_t rc = rain_map_round_cap(cap);\n");
-    fprintf(o, "    if (rc == 0u) return (RainRes_Set_%s_Int){ .is_ok = false, .err = 1 };\n", kn);
-    fprintf(o, "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"set_new\"))\n");
-    fprintf(o, "        return (RainRes_Set_%s_Int){ .is_ok = false, .err = 2 };\n", kn);
-    fprintf(o, "    Rain_SetSlot_%s *p = (Rain_SetSlot_%s *)rain_rt_calloc("
-               "rc, sizeof(Rain_SetSlot_%s));\n",
-            kn, kn, kn);
-    fprintf(o, "    if (!p) return (RainRes_Set_%s_Int){ .is_ok = false, .err = 2 };\n", kn);
-    fprintf(o, "    rain_alloc_inc();\n");
-    fprintf(o, "    return (RainRes_Set_%s_Int){ .is_ok = true,\n", kn);
-    fprintf(o, "        .ok = { .slots = p, .len = 0u, .cap = rc, "
-               ".seed = rain_map_next_seed() } };\n}\n");
-    fprintf(o, "static inline int rain_set_free_%s(Rain_Set_%s s) {\n", kn, kn);
-    if (k_drop) {
-        fprintf(o, "    if (s.slots) { for (uint32_t i = 0u; i < s.cap; i++)\n"
-                   "        if (s.slots[i].psl) rain_drop_%s(&s.slots[i].key); }\n", kn);
-    }
-    fprintf(o, "    if (s.slots) rain_alloc_dec();\n");
-    fprintf(o, "    rain_rt_free(s.slots); return 0;\n}\n");
-    fprintf(o, "static inline void rain_drop_Set_%s(Rain_Set_%s *p) {\n"
-               "    (void)rain_set_free_%s(*p); rain_mem_set(p, 0, sizeof(*p));\n}\n", kn, kn, kn);
-    fprintf(o, "static inline void rain_cu_drop_Set_%s(void *p) {\n"
-               "    rain_drop_Set_%s((Rain_Set_%s *)p);\n}\n", kn, kn, kn);
-    fprintf(o, "static inline int64_t rain_set_len_%s(const Rain_Set_%s *s) {\n", kn, kn);
-    fprintf(o, "    return (int64_t)s->len;\n}\n");
-    fprintf(o, "static inline int64_t rain_set_cap_%s(const Rain_Set_%s *s) {\n", kn, kn);
-    fprintf(o, "    return (int64_t)s->cap;\n}\n");
-    fprintf(o, "static inline int rain_set_clear_%s(Rain_Set_%s *s) {\n", kn, kn);
-    fprintf(o, "    if (s->slots && s->cap > 0u) {\n");
-    if (k_drop) {
-        fprintf(o, "        for (uint32_t i = 0u; i < s->cap; i++)\n"
-                   "            if (s->slots[i].psl) rain_drop_%s(&s->slots[i].key);\n", kn);
-    }
-    fprintf(o, "        rain_mem_set(s->slots, 0, (size_t)s->cap * sizeof(Rain_SetSlot_%s));\n"
-               "    }\n",
-            kn);
-    fprintf(o, "    s->len = 0u; return 0;\n}\n");
-}
-
-static void emit_map_clone(FILE *o, const char *mn, const char *kn, const char *vn,
-                           bool k_drop, bool v_drop) {
-    fprintf(o, "static inline bool rain_clone_try_Map_%s("
-               "const Rain_Map_%s *s, Rain_Map_%s *o) {\n"
-               "    uint32_t rc = s->cap > 0u ? s->cap : 8u;\n"
-               "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"map_new\"))"
-               " { rain_mem_set(o, 0, sizeof(*o)); return false; }\n"
-               "    Rain_MapSlot_%s *p = (Rain_MapSlot_%s *)rain_rt_calloc("
-               "rc, sizeof(Rain_MapSlot_%s));\n"
-               "    if (!p) { rain_mem_set(o, 0, sizeof(*o)); return false; }\n"
-               "    rain_alloc_inc();\n"
-               "    Rain_Map_%s r = { .slots = p, .len = 0u, .cap = rc, .seed = s->seed };\n",
-            mn, mn, mn, mn, mn, mn, mn);
-    if (!k_drop && !v_drop) {
-        fprintf(o, "    if (s->slots && s->cap > 0u) {"
-                   " rain_mem_copy(p, s->slots, (size_t)s->cap * sizeof(*p));"
-                   " r.len = s->len; }\n");
-    } else {
-        fprintf(o, "    for (uint32_t i = 0u; s->slots && i < s->cap; i++) {\n"
-                   "        if (!s->slots[i].psl) continue;\n"
-                   "        Rain_MapSlot_%s it; rain_mem_set(&it, 0, sizeof(it));\n"
-                   "        it.hash = s->slots[i].hash; it.psl = s->slots[i].psl;\n", mn);
-        if (k_drop) {
-            fprintf(o, "        if (!rain_clone_try_%s(&s->slots[i].key, &it.key))"
-                       " { rain_drop_Map_%s(&r); rain_mem_set(o, 0, sizeof(*o));"
-                       " return false; }\n",
-                    kn, mn);
-        } else {
-            fprintf(o, "        it.key = s->slots[i].key;\n");
-        }
-        if (v_drop) {
-            fprintf(o, "        if (!rain_clone_try_%s(&s->slots[i].val, &it.val)) {\n", vn);
-            if (k_drop) { fprintf(o, "            rain_drop_%s(&it.key);\n", kn); }
-            fprintf(o, "            rain_drop_Map_%s(&r); rain_mem_set(o, 0, sizeof(*o));"
-                       " return false;\n        }\n", mn);
-        } else {
-            fprintf(o, "        it.val = s->slots[i].val;\n");
-        }
-        fprintf(o, "        p[i] = it; r.len++;\n    }\n");
-    }
-    fprintf(o, "    *o = r; return true;\n}\n");
-}
-
-static void emit_set_clone(FILE *o, const char *kn, bool k_drop) {
-    fprintf(o, "static inline bool rain_clone_try_Set_%s("
-               "const Rain_Set_%s *s, Rain_Set_%s *o) {\n"
-               "    uint32_t rc = s->cap > 0u ? s->cap : 8u;\n"
-               "    if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"set_new\"))"
-               " { rain_mem_set(o, 0, sizeof(*o)); return false; }\n"
-               "    Rain_SetSlot_%s *p = (Rain_SetSlot_%s *)rain_rt_calloc("
-               "rc, sizeof(Rain_SetSlot_%s));\n"
-               "    if (!p) { rain_mem_set(o, 0, sizeof(*o)); return false; }\n"
-               "    rain_alloc_inc();\n"
-               "    Rain_Set_%s r = { .slots = p, .len = 0u, .cap = rc, .seed = s->seed };\n",
-            kn, kn, kn, kn, kn, kn, kn);
-    if (!k_drop) {
-        fprintf(o, "    if (s->slots && s->cap > 0u) {"
-                   " rain_mem_copy(p, s->slots, (size_t)s->cap * sizeof(*p));"
-                   " r.len = s->len; }\n");
-    } else {
-        fprintf(o, "    for (uint32_t i = 0u; s->slots && i < s->cap; i++) {\n"
-                   "        if (!s->slots[i].psl) continue;\n"
-                   "        Rain_SetSlot_%s it; rain_mem_set(&it, 0, sizeof(it));\n"
-                   "        it.hash = s->slots[i].hash; it.psl = s->slots[i].psl;\n"
-                   "        if (!rain_clone_try_%s(&s->slots[i].key, &it.key))"
-                   " { rain_drop_Set_%s(&r); rain_mem_set(o, 0, sizeof(*o)); return false; }\n"
-                   "        p[i] = it; r.len++;\n    }\n", kn, kn, kn);
-    }
-    fprintf(o, "    *o = r; return true;\n}\n");
+    fprintf(o, "        if (!pr.is_ok) { (void)rain_list_free_%s(r.ok);\n"
+               "            return (RainRes_List_%s_Int){ .is_ok = false, .err = 2 }; }\n"
+               "    }\n    return r;\n}\n", kn, kn);
 }
 
 static void emit_one_set_ops(FILE *o, const Program *prog, const MapSetTable *mst, uint32_t i) {
@@ -413,14 +414,13 @@ static void emit_one_set_ops(FILE *o, const Program *prog, const MapSetTable *ms
     resolve_trait_c_symbol(prog, "Eq", kt, "eq", eq_sym);
     resolve_trait_c_symbol(prog, "Hash", kt, "hash", hash_sym);
     bool kd = type_needs_drop(prog, kt, 0u);
-    fprintf(o, "\nstruct Rain_SetSlot_%s { %s key; uint32_t psl, hash; };\n",
-            mst->set_mangles[i], kct);
     const char *kn = mst->set_mangles[i];
+    fprintf(o, "\nstruct Rain_SetEntry_%s { %s key; };\n", kn, kct);
     Table t = {"Set", "set", kn, kn, kct, eq_sym, hash_sym, kt, kd};
-    emit_set_basic(o, kn, kd);
-    if (!type_is_linear(prog, kt, 0u)) { emit_set_clone(o, kn, kd); }
+    emit_table_basic(o, &t, NULL, false);
+    if (!type_is_linear(prog, kt, 0u)) { emit_table_clone(o, &t, NULL, false); }
     emit_probe(o, &t, false);
-    emit_place_and_grow(o, &t);
+    emit_rehash_and_grow(o, &t);
     emit_put(o, &t, NULL, NULL, false);
     emit_remove(o, &t, NULL, NULL);
     if (strcmp(kt->name, "Bytes") == 0) { emit_probe(o, &t, true); }
@@ -431,7 +431,8 @@ void emit_all_map_set_ops(FILE *o, const Program *prog, const MapSetTable *mst) 
     assert(prog != NULL);
     assert(mst != NULL);
     if (mst->map_count || mst->set_count) {
-        fprintf(o, "typedef struct { uint32_t hash, idx, psl; bool found; } RainTableProbe;\n");
+        fprintf(o, "typedef struct { uint32_t slot, idx; uint8_t h2; bool found; }"
+                   " RainTableProbe;\n");
     }
     for (uint32_t i = 0u; i < mst->map_count; i++) {
         const TypeRef *kt = mst->map_keys[i];
@@ -446,15 +447,17 @@ void emit_all_map_set_ops(FILE *o, const Program *prog, const MapSetTable *mst) 
         bool kd = type_needs_drop(prog, kt, 0u);
         bool vd = type_needs_drop(prog, vt, 0u);
         bool vc = !vd || !type_has_owned_container(prog, vt, 0u);
-        fprintf(o, "\nstruct Rain_MapSlot_%s { %s key; %s val; uint32_t psl, hash; };\n",
+        fprintf(o, "\nstruct Rain_MapEntry_%s { %s key; %s val; };\n",
                 mst->map_mangles[i], kct, vct);
-        emit_map_alloc_and_basic(o, mst->map_mangles[i], kn, vn, kd, vd);
+        Table t = {
+            "Map", "map", mst->map_mangles[i], kn, kct, eq_sym, hash_sym, kt, kd
+        };
+        emit_table_basic(o, &t, vn, vd);
         if (!type_is_linear(prog, kt, 0u) && !type_is_linear(prog, vt, 0u)) {
-            emit_map_clone(o, mst->map_mangles[i], kn, vn, kd, vd);
+            emit_table_clone(o, &t, vn, vd);
         }
-        Table t = {"Map", "map", mst->map_mangles[i], kn, kct, eq_sym, hash_sym, kt, kd};
         emit_probe(o, &t, false);
-        emit_place_and_grow(o, &t);
+        emit_rehash_and_grow(o, &t);
         emit_put_take(o, &t, vn, vct, vd);
         if (vc) {
             emit_put(o, &t, vn, vct, vd);

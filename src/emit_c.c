@@ -601,10 +601,10 @@ static void emit_call_map_access(Emitter *em, const Expr *e, const char *ct, con
     if (direct_clos) {
         char cenv[RAIN_LREF_BUF];
         emit_capture_frame(em, fe->u.closure, cenv);
-        fprintf(o, "        %s.ok = rain_clos_%u(%s, &(%s)->slots[_mp_%u.idx].val);\n",
+        fprintf(o, "        %s.ok = rain_clos_%u(%s, &(%s)->entries[_mp_%u.idx].val);\n",
                 out_var, fe->u.closure->emit_id, cenv, mv, pid);
     } else {
-        fprintf(o, "        %s.ok = (%s).fn((%s).ctx, &(%s)->slots[_mp_%u.idx].val);\n",
+        fprintf(o, "        %s.ok = (%s).fn((%s).ctx, &(%s)->entries[_mp_%u.idx].val);\n",
                 out_var, fvar, fvar, mv, pid);
     }
     fprintf(o, "    }\n");
