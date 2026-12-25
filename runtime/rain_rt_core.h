@@ -929,6 +929,47 @@ static inline RainRes_Int_Int rain_slice_find_byte(Rain_Slice s, int64_t start, 
     if (!hit) return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
     return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)((const uint8_t *)hit - s.ptr) };
 }
+static inline RainRes_Int_Int rain_slice_first_ctrl(Rain_Slice s, int64_t start, bool allow_tab) {
+    if (start < 0 || (uint64_t)start >= (uint64_t)s.len)
+        return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
+    const uint8_t *p = s.ptr;
+    uint32_t i = (uint32_t)start;
+    uint32_t n = s.len;
+    while (i + 8u <= n) {
+        uint64_t w = 0ull;
+        rain_mem_copy(&w, p + i, 8u);
+        uint64_t lt20 = (w - 0x2020202020202020ull) & ~w & 0x8080808080808080ull;
+        uint64_t x7f = w ^ 0x7F7F7F7F7F7F7F7Full;
+        uint64_t eq7f = (x7f - 0x0101010101010101ull) & ~x7f & 0x8080808080808080ull;
+        uint64_t hit = lt20 | eq7f;
+        if (hit == 0ull) {
+            i += 8u;
+            continue;
+        }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        i += (uint32_t)__builtin_ctzll(hit) >> 3u;
+        uint8_t b = p[i];
+        if ((b < 32u && !(allow_tab && b == 9u)) || b == 127u)
+            return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)i };
+        i += 1u;
+#else
+        uint32_t end = i + 8u;
+        while (i < end) {
+            uint8_t b = p[i];
+            if ((b < 32u && !(allow_tab && b == 9u)) || b == 127u)
+                return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)i };
+            i += 1u;
+        }
+#endif
+    }
+    while (i < n) {
+        uint8_t b = p[i];
+        if ((b < 32u && !(allow_tab && b == 9u)) || b == 127u)
+            return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)i };
+        i += 1u;
+    }
+    return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
+}
 static inline RainRes_Int_Int rain_slice_parse_int(Rain_Slice s) {
     if (s.len == 0u) return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
     uint32_t i = 0u; bool neg = false;

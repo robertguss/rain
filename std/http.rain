@@ -92,13 +92,13 @@ fn slice_eq_ci[r, s](a: Slice(r), b: Slice(s)) -> Bool {
 fn slice_eq_ci_at[r, s](a: Slice(r), off: Int, b: Slice(s), m: Int) -> Bool {
     let alen = slice_len(a)
     let blen = slice_len(b)
-    if off < 0 or m < 0 or m > blen or off > alen -% m {
+    let end = off +% m
+    if off < 0 or m < 0 or m > blen or end > alen or end < off {
         return false
     }
     var i = 0
-    while i < m {
-        let idx = off +% i
-        if idx >= 0 and idx < alen and i < blen {
+    for idx in off .. end {
+        if i >= 0 and i < blen {
             if ascii_lower(a[idx]) != ascii_lower(b[i]) {
                 return false
             }
@@ -111,13 +111,13 @@ fn slice_eq_ci_at[r, s](a: Slice(r), off: Int, b: Slice(s), m: Int) -> Bool {
 fn eq_ci_lower_at[r, s](a: Slice(r), off: Int, low: Slice(s), m: Int) -> Bool {
     let alen = slice_len(a)
     let blen = slice_len(low)
-    if off < 0 or m < 0 or m > blen or off > alen -% m {
+    let end = off +% m
+    if off < 0 or m < 0 or m > blen or end > alen or end < off {
         return false
     }
     var i = 0
-    while i < m {
-        let idx = off +% i
-        if idx >= 0 and idx < alen and i < blen {
+    for idx in off .. end {
+        if i >= 0 and i < blen {
             if ascii_lower(a[idx]) != low[i] {
                 return false
             }
@@ -127,15 +127,11 @@ fn eq_ci_lower_at[r, s](a: Slice(r), off: Int, low: Slice(s), m: Int) -> Bool {
     return true
 }
 
-const TCHAR_LO: Int = 288068722172624896
-const TCHAR_HI: Int = 6341068274398134270
+const TCHAR_LUT: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
 fn is_tchar(b: Int) -> Bool {
-    if b >= 64 and b < 128 {
-        return ((TCHAR_HI >> (b -% 64)) & 1) != 0
-    }
-    if b >= 0 and b < 64 {
-        return ((TCHAR_LO >> b) & 1) != 0
+    if b >= 0 and b < 256 {
+        return TCHAR_LUT[b] != 0
     }
     return false
 }
@@ -552,24 +548,23 @@ fn parse_headers_pass[r](raw: Slice(r), start: Int, request_fields: Bool) -> Res
         if col == pos {
             return err(HttpError.Malformed)
         }
-        var le = col +% 1
-        while le >= 0 and le < n and le < MAX_HTTP_HEADERS {
-            let ch = raw[le]
-            if ch >= 32 and ch != 127 {
-                le = le +% 1
-                continue
+        var le = n
+        match slice_first_ctrl(raw, col +% 1, true) {
+            ok(hit) => {
+                if hit >= MAX_HTTP_HEADERS {
+                    return err(HttpError.PayloadTooLarge)
+                }
+                if hit >= 0 and hit < n and raw[hit] != 13 {
+                    return err(HttpError.Malformed)
+                }
+                le = hit
             }
-            if ch == 13 {
-                break
+            err(_) => {
+                if n >= MAX_HTTP_HEADERS {
+                    return err(HttpError.PayloadTooLarge)
+                }
+                return err(HttpError.Incomplete)
             }
-            if ch == 9 {
-                le = le +% 1
-                continue
-            }
-            return err(HttpError.Malformed)
-        }
-        if le >= MAX_HTTP_HEADERS {
-            return err(HttpError.PayloadTooLarge)
         }
         if le >= n or le +% 1 >= n {
             return err(HttpError.Incomplete)
@@ -642,21 +637,29 @@ fn check_partial_tail[r](raw: Slice(r), start: Int) -> HttpError {
         if i >= MAX_HTTP_HEADERS {
             return HttpError.PayloadTooLarge
         }
-        let ch = raw[i]
-        if ch == 13 {
-            if i +% 1 >= n {
+        match slice_first_ctrl(raw, i, true) {
+            ok(hit) => {
+                if hit >= MAX_HTTP_HEADERS {
+                    return HttpError.PayloadTooLarge
+                }
+                if hit < 0 or hit >= n or raw[hit] != 13 {
+                    return HttpError.Malformed
+                }
+                if hit +% 1 >= n {
+                    return HttpError.Incomplete
+                }
+                if sbyte(raw, hit +% 1) != 10 {
+                    return HttpError.Malformed
+                }
+                i = hit +% 2
+            }
+            err(_) => {
+                if n > MAX_HTTP_HEADERS {
+                    return HttpError.PayloadTooLarge
+                }
                 return HttpError.Incomplete
             }
-            if sbyte(raw, i +% 1) != 10 {
-                return HttpError.Malformed
-            }
-            i = i +% 2
-            continue
         }
-        if ch == 10 or (ch < 32 and ch != 9) or ch == 127 {
-            return HttpError.Malformed
-        }
-        i = i +% 1
     }
     return HttpError.Incomplete
 }
@@ -779,24 +782,23 @@ fn response_head_capped[r](raw: Slice(r), head: Bool, max_wire: Int) -> Result(H
     if n == 0 {
         return err(HttpError.Incomplete)
     }
-    var line_end = 0
-    while line_end < n and line_end < MAX_HTTP_HEADERS {
-        let ch = raw[line_end]
-        if ch >= 32 and ch != 127 {
-            line_end = line_end +% 1
-            continue
+    var line_end = n
+    match slice_first_ctrl(raw, 0, true) {
+        ok(hit) => {
+            if hit >= MAX_HTTP_HEADERS {
+                return err(HttpError.PayloadTooLarge)
+            }
+            if hit >= 0 and hit < n and raw[hit] != 13 {
+                return err(HttpError.Malformed)
+            }
+            line_end = hit
         }
-        if ch == 13 {
-            break
+        err(_) => {
+            if n >= MAX_HTTP_HEADERS {
+                return err(HttpError.PayloadTooLarge)
+            }
+            return err(HttpError.Incomplete)
         }
-        if ch == 9 {
-            line_end = line_end +% 1
-            continue
-        }
-        return err(HttpError.Malformed)
-    }
-    if line_end >= MAX_HTTP_HEADERS {
-        return err(HttpError.PayloadTooLarge)
     }
     if line_end >= n or line_end +% 1 >= n {
         return err(HttpError.Incomplete)

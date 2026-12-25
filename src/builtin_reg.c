@@ -107,6 +107,8 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
     {"slice_eq_bytes", 0u, 0u, 2u, {M_R, M_R}, &TY_BOOL, {&TY_ANY_SLICE, &TY_BYTES}, NULL, 0, 0},
     {"slice_find_byte", 0u, F_FALL | F_IV, 3u, {M_R, M_R, M_R}, &TY_INT,
      {&TY_ANY_SLICE, &TY_INT, &TY_INT}, NULL, 0, RAIN_BYTES_MAX_LEN - 1},
+    {"slice_first_ctrl", 0u, F_FALL | F_IV, 3u, {M_R, M_R, M_R}, &TY_INT,
+     {&TY_ANY_SLICE, &TY_INT, &TY_BOOL}, NULL, 0, RAIN_BYTES_MAX_LEN - 1},
     {"slice_parse_int", 0u, F_FALL, 1u, {M_R}, &TY_INT, {&TY_ANY_SLICE}, NULL, 0, 0},
     {"slice_parse_u64", 0u, F_FALL, 1u, {M_R}, &TY_U64, {&TY_ANY_SLICE}, NULL, 0, 0},
     {"slice_parse_float", 0u, F_FALL, 1u, {M_R}, &TY_FLOAT64, {&TY_ANY_SLICE}, NULL, 0, 0},
