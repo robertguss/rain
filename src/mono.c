@@ -935,6 +935,10 @@ static TypeRef *infer_clone_json_mono(MonoCtx *ctx, Expr *e, TypeRef *const *aty
         return type_make(ctx->arena, "Result", type_make(ctx->arena, "Bytes", NULL, NULL),
                          type_make(ctx->arena, "JsonError", NULL, NULL));
     }
+    if (strcmp(c, "__json_to_buf") == 0 && e->u.call.arg_count == 2u) {
+        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Unit", NULL, NULL),
+                         type_make(ctx->arena, "JsonError", NULL, NULL));
+    }
     if (strcmp(c, "__json_from") == 0 && e->u.call.arg_count == 2u) {
         TypeRef *tt = extract_call_type_arg_at(ctx, e, 0u);
         rewrite_type(ctx, tt, e->line, 0u);
@@ -1379,14 +1383,20 @@ static TypeRef *rewrite_json_trait_call(MonoCtx *ctx, Expr *e, MonoEnv *menv, ui
         return NULL;
     }
     TypeRef *jerr = type_make(ctx->arena, "JsonError", NULL, NULL);
-    if (strcmp(name, "to_json") == 0) {
-        if (e->u.call.arg_count != 1u) {
-            diag_add(ctx->dl, "R309", e->line, e->col, "Json.to_json expects 1 argument",
-                     "call Json.to_json(read val)");
+    if (strcmp(name, "to_json") == 0 || strcmp(name, "to_json_buf") == 0) {
+        bool to_buf = strcmp(name, "to_json_buf") == 0;
+        uint32_t want_n = to_buf ? 2u : 1u;
+        if (e->u.call.arg_count != want_n) {
+            diag_add(ctx->dl, "R309", e->line, e->col,
+                     to_buf ? "Json.to_json_buf expects 2 arguments"
+                            : "Json.to_json expects 1 argument",
+                     to_buf ? "call Json.to_json_buf(read val, inout buf)"
+                            : "call Json.to_json(read val)");
             return NULL;
         }
         TypeRef *at = rewrite_expr(ctx, e->u.call.args[0].expr, menv, NULL, d + 1u);
         if (at == NULL) { return NULL; }
+        if (to_buf) { (void)rewrite_expr(ctx, e->u.call.args[1].expr, menv, NULL, d + 1u); }
         if (!type_implements_trait(ctx->prog, "Json", at)) {
             char msg[200];
             snprintf(msg, sizeof(msg), "type '%s' does not implement trait 'Json'", at->name);
@@ -1395,9 +1405,10 @@ static TypeRef *rewrite_json_trait_call(MonoCtx *ctx, Expr *e, MonoEnv *menv, ui
             return NULL;
         }
         e->u.call.callee_mod[0] = '\0';
-        strcpy(e->u.call.callee, "__json_to");
+        strcpy(e->u.call.callee, to_buf ? "__json_to_buf" : "__json_to");
         ctx->changed = true;
-        return type_make(ctx->arena, "Result", type_make(ctx->arena, "Bytes", NULL, NULL), jerr);
+        return type_make(ctx->arena, "Result",
+                         type_make(ctx->arena, to_buf ? "Unit" : "Bytes", NULL, NULL), jerr);
     }
     if (e->u.call.arg_count != 2u) {
         diag_add(ctx->dl, "R309", e->line, e->col, "Json.from_json expects (Type, slice)",
@@ -1436,7 +1447,8 @@ static bool rewrite_clone_or_json_call(MonoCtx *ctx, Expr *e, MonoEnv *menv,
         return true;
     }
     if (strcmp(mod, "Json") == 0 &&
-        (strcmp(name, "to_json") == 0 || strcmp(name, "from_json") == 0)) {
+        (strcmp(name, "to_json") == 0 || strcmp(name, "to_json_buf") == 0 ||
+         strcmp(name, "from_json") == 0)) {
         *out_ret = rewrite_json_trait_call(ctx, e, menv, d);
         return true;
     }

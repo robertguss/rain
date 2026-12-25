@@ -52,6 +52,7 @@ CORE_RUNTIME_HEADERS = [
 CORE_RUNTIME_SRCS = [
     "rain_rt_core.c",
     "rain_rt_float.c",
+    "rain_rt_json.c",
 ]
 
 CORE_RUNTIME_NAMES = CORE_RUNTIME_HEADERS + CORE_RUNTIME_SRCS

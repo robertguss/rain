@@ -1318,6 +1318,14 @@ static bool emit_call_clone_or_json(Emitter *em, const Expr *e, const char *ct,
         fprintf(o, "    %s %s = rain_json_to_%s(%s);\n", ct, out_var, mn, av);
         return true;
     }
+    if (strcmp(c, "__json_to_buf") == 0) {
+        char av[RAIN_LREF_BUF], bv[RAIN_LREF_BUF], mn[128];
+        emit_var_or_addr(em, e->u.call.args[0].expr, av);
+        emit_var_or_addr(em, e->u.call.args[1].expr, bv);
+        c_mangle_name(e->u.call.args[0].expr->resolved_type, mn);
+        fprintf(o, "    %s %s = rain_json_to_buf_%s(%s, %s);\n", ct, out_var, mn, av, bv);
+        return true;
+    }
     if (strcmp(c, "__json_from") == 0) {
         char sv[RAIN_IDENT_LEN_MAX], mn[128];
         emit_expr(em, e->u.call.args[1].expr, sv);
