@@ -1,4 +1,6 @@
 from dataclasses import dataclass, field
+import math
+import struct
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
@@ -6,16 +8,60 @@ I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
 U64_MASK = (1 << 64) - 1
 
+INT_SPECS: Dict[str, Tuple[int, bool]] = {
+    "i8": (8, True),
+    "i16": (16, True),
+    "i32": (32, True),
+    "i64": (64, True),
+    "Int": (64, True),
+    "u8": (8, False),
+    "u16": (16, False),
+    "u32": (32, False),
+    "u64": (64, False),
+}
+
+
+def int_bounds(ty: str) -> Tuple[int, int]:
+    bits, signed = INT_SPECS[ty]
+    if signed:
+        return -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+    return 0, (1 << bits) - 1
+
+
+def int_wrap(ty: str, v: int) -> int:
+    bits, signed = INT_SPECS[ty]
+    u = v & ((1 << bits) - 1)
+    if signed and u >= (1 << (bits - 1)):
+        return u - (1 << bits)
+    return u
+
+
+def int_check(ty: str, v: int) -> int:
+    lo, hi = int_bounds(ty)
+    if v < lo or v > hi:
+        raise RainTrap(91)
+    return v
+
+
+def canon_f64(v: float) -> float:
+    if math.isnan(v):
+        return struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000000))[0]
+    return float(v)
+
+
+def canon_f32(v: float) -> float:
+    b = struct.unpack("<I", struct.pack("<f", v))[0]
+    if (b & 0x7F800000) == 0x7F800000 and (b & 0x007FFFFF) != 0:
+        b = 0x7FC00000
+    return struct.unpack("<f", struct.pack("<I", b))[0]
+
 
 def i64_wrap(v: int) -> int:
-    u = v & U64_MASK
-    return u - (1 << 64) if u >= (1 << 63) else u
+    return int_wrap("Int", v)
 
 
 def i64_check(v: int) -> int:
-    if v < I64_MIN or v > I64_MAX:
-        raise RainTrap(91)
-    return v
+    return int_check("Int", v)
 
 
 def i64_div_trunc(a: int, b: int) -> int:
@@ -85,6 +131,54 @@ class BufVal:
 @dataclass
 class SliceVal:
     data: bytes
+
+
+@dataclass
+class TypedInt:
+    ty: str
+    val: int
+
+
+@dataclass
+class FloatVal:
+    ty: str
+    val: float
+
+
+@dataclass
+class ArrayVal:
+    items: List[Any]
+
+
+def raw_num(v: Any) -> Any:
+    if isinstance(v, (TypedInt, FloatVal)):
+        return v.val
+    return v
+
+
+def num_ty(v: Any) -> str:
+    if isinstance(v, TypedInt):
+        return v.ty
+    if isinstance(v, FloatVal):
+        return v.ty
+    return "Int"
+
+
+def wrap_num(ty: str, v: Any) -> Any:
+    if ty in ("Int", "i64"):
+        return int_wrap("Int", int(v))
+    if ty in INT_SPECS:
+        return TypedInt(ty, int_wrap(ty, int(v)))
+    if ty == "f32":
+        return FloatVal("f32", canon_f32(float(v)))
+    if ty in ("f64", "Float64"):
+        return FloatVal("Float64", canon_f64(float(v)))
+    return v
+
+
+def check_num(ty: str, v: int) -> Any:
+    c = int_check(ty, v)
+    return c if ty in ("Int", "i64") else TypedInt(ty, c)
 
 
 @dataclass
@@ -165,9 +259,24 @@ def tokenize(src: str) -> List[Tok]:
                     i += 1
                     col += 1
             else:
+                is_float = False
                 while i < n and (src[i].isdigit() or src[i] == "_"):
                     i += 1
                     col += 1
+                if (
+                    i + 1 < n
+                    and src[i] == "."
+                    and src[i + 1].isdigit()
+                ):
+                    is_float = True
+                    i += 1
+                    col += 1
+                    while i < n and (src[i].isdigit() or src[i] == "_"):
+                        i += 1
+                        col += 1
+                raw_num_s = src[start:i].replace("_", "")
+                out.append(Tok("FLOAT" if is_float else "INT", raw_num_s, line, start_col))
+                continue
             out.append(Tok("INT", src[start:i].replace("_", ""), line, start_col))
             continue
         if ch.isalpha() or ch == "_":
@@ -255,10 +364,18 @@ class Parser:
             self.skip_nl()
         return {"structs": structs, "enums": enums, "fns": fns}
 
-    def skip_type(self) -> None:
+    def parse_type(self) -> Optional[str]:
         if self.cur().kind in ("read", "inout", "take"):
             self.pos += 1
+        if self.match("["):
+            inner = self.parse_type()
+            self.eat(";")
+            cnt = self.eat("INT").text
+            self.eat("]")
+            return f"[{inner};{cnt}]"
+        tname: Optional[str] = None
         if self.cur().kind == "ID":
+            tname = self.cur().text
             self.pos += 1
         if self.match("("):
             depth = 1
@@ -268,6 +385,10 @@ class Parser:
                 elif self.cur().kind == ")":
                     depth -= 1
                 self.pos += 1
+        return tname
+
+    def skip_type(self) -> None:
+        self.parse_type()
 
     def parse_struct(self) -> Tuple[str, List[str]]:
         self.eat("struct")
@@ -323,8 +444,8 @@ class Parser:
             if self.cur().kind in ("read", "inout", "take"):
                 mode = self.cur().kind
                 self.pos += 1
-            self.skip_type()
-            params.append((pname, mode))
+            pty = self.parse_type()
+            params.append((pname, mode, pty))
             self.match(",")
             self.skip_nl()
         self.eat(")")
@@ -369,11 +490,12 @@ class Parser:
                 expr = self.parse_rhs()
                 return ("destruct", sname, binds, expr)
             name = self.eat("ID").text
+            annot: Optional[str] = None
             if self.match(":"):
-                self.skip_type()
+                annot = self.parse_type()
             self.eat("=")
             expr = self.parse_rhs()
-            return ("bind", k == "var", name, expr)
+            return ("bind", k == "var", name, expr, annot)
         if k == "return":
             self.pos += 1
             if self.cur().kind in ("NL", "}", "EOF"):
@@ -433,6 +555,10 @@ class Parser:
             rhs = self.parse_rhs()
             return ("assign", name, op, rhs)
         expr = self.parse_expr()
+        if expr[0] == "index" and self.cur().kind == "=":
+            self.pos += 1
+            rhs = self.parse_rhs()
+            return ("index_assign", expr[1], expr[2], rhs)
         return ("expr_stmt", expr)
 
     def parse_if(self) -> Tuple[Any, ...]:
@@ -509,6 +635,10 @@ class Parser:
         if self.cur().kind == "isolate":
             self.pos += 1
             return ("isolate", self.parse_block())
+        if self.cur().kind == "if":
+            return ("if_expr", self.parse_if())
+        if self.cur().kind == "match":
+            return ("match_expr", self.parse_match())
         return self.parse_expr()
 
     def parse_expr(self) -> Tuple[Any, ...]:
@@ -638,6 +768,26 @@ class Parser:
         k = self.cur().kind
         if k == "INT":
             return ("int", int(self.eat("INT").text, 0))
+        if k == "FLOAT":
+            return ("float", float(self.eat("FLOAT").text))
+        if k == "[":
+            self.pos += 1
+            elems: List[Tuple[Any, ...]] = []
+            self.skip_nl()
+            if self.cur().kind != "]":
+                first = self.parse_expr()
+                if self.match(";"):
+                    cnt = self.parse_expr()
+                    self.eat("]")
+                    return ("array_repeat", first, cnt)
+                elems.append(first)
+                while self.match(","):
+                    self.skip_nl()
+                    if self.cur().kind == "]":
+                        break
+                    elems.append(self.parse_expr())
+            self.eat("]")
+            return ("array_lit", elems)
         if k == "STR":
             return ("str", self.eat("STR").text)
         if k == "true":
@@ -732,7 +882,9 @@ class Evaluator:
     def call_fn(self, name: str, arg_vals: List[Any]) -> Any:
         fn = self.prog["fns"][name]
         env = Env()
-        for (pname, _mode), aval in zip(fn["params"], arg_vals):
+        for (pname, _mode, pty), aval in zip(fn["params"], arg_vals):
+            if pty in INT_SPECS and isinstance(aval, int) and not isinstance(aval, bool):
+                aval = check_num(pty, aval)
             env.define(pname, aval)
         try:
             self.exec_block(fn["body"], env, is_fn_root=True)
@@ -786,9 +938,37 @@ class Evaluator:
     ) -> None:
         tag = st[0]
         if tag == "bind":
-            _, _is_var, name, expr = st
+            _, _is_var, name, expr, annot = st
             val = self.eval_expr(expr, env)
+            if annot is not None and isinstance(val, int) and not isinstance(val, bool):
+                if annot in INT_SPECS:
+                    val = check_num(annot, val)
+            elif annot is not None and isinstance(val, FloatVal):
+                if annot == "f32":
+                    val = FloatVal("f32", canon_f32(val.val))
+            elif annot is not None and annot.startswith("[") and isinstance(val, ArrayVal):
+                elem_ty = annot[1:].split(";", 1)[0]
+                if elem_ty in INT_SPECS:
+                    val = ArrayVal([
+                        check_num(elem_ty, raw_num(it)) if isinstance(it, (int, TypedInt)) else it
+                        for it in val.items
+                    ])
             env.define(name, val)
+        elif tag == "index_assign":
+            _, base_e, idx_e, rhs_e = st
+            base = self.eval_expr(base_e, env)
+            idx = raw_num(self.eval_expr(idx_e, env))
+            rval = self.eval_expr(rhs_e, env)
+            if isinstance(base, ArrayVal):
+                if idx < 0 or idx >= len(base.items):
+                    raise RainTrap(92)
+                base.items[idx] = rval
+            elif isinstance(base, ListVal):
+                if idx < 0 or idx >= len(base.items):
+                    raise RainTrap(92)
+                base.items[idx] = rval
+            else:
+                raise RainTrap(92)
         elif tag == "destruct":
             _, _sname, binds, expr = st
             sv = self.eval_expr(expr, env)
@@ -881,7 +1061,7 @@ class Evaluator:
         if pk == "wild":
             return True
         if pk == "int_pat":
-            return isinstance(val, int) and not isinstance(val, bool) and val == pat[1]
+            return isinstance(val, (int, TypedInt)) and not isinstance(val, bool) and raw_num(val) == pat[1]
         if pk == "bool_pat":
             return isinstance(val, bool) and val == pat[1]
         if pk == "var_pat":
@@ -906,52 +1086,90 @@ class Evaluator:
     def eval_bin(self, op: str, a: Any, b: Any) -> Any:
         if self.mutate_op is not None and op == self.mutate_op[0]:
             op = self.mutate_op[1]
+        if isinstance(a, FloatVal) or isinstance(b, FloatVal):
+            fty = a.ty if isinstance(a, FloatVal) else b.ty
+            av = raw_num(a)
+            bv = raw_num(b)
+            if op == "==":
+                return av == bv
+            if op == "!=":
+                return av != bv
+            if op == "<":
+                return av < bv
+            if op == "<=":
+                return av <= bv
+            if op == ">":
+                return av > bv
+            if op == ">=":
+                return av >= bv
+            if op == "+":
+                rv = av + bv
+            elif op == "-":
+                rv = av - bv
+            elif op == "*":
+                rv = av * bv
+            elif op == "/":
+                rv = float("nan") if bv == 0.0 and av == 0.0 else (
+                    math.copysign(float("inf"), av * bv) if bv == 0.0 else av / bv
+                )
+            else:
+                raise RuntimeError(f"unknown float binop {op}")
+            return wrap_num(fty, rv)
+        ty = a.ty if isinstance(a, TypedInt) else (b.ty if isinstance(b, TypedInt) else "Int")
+        bits, signed = INT_SPECS[ty]
+        mask = (1 << bits) - 1
+        av = raw_num(a)
+        bv = raw_num(b)
         if op == "+":
-            return i64_check(a + b)
+            return check_num(ty, av + bv)
         if op == "-":
-            return i64_check(a - b)
+            return check_num(ty, av - bv)
         if op == "*":
-            return i64_check(a * b)
+            return check_num(ty, av * bv)
         if op == "+%":
-            return i64_wrap(a + b)
+            return wrap_num(ty, av + bv)
         if op == "-%":
-            return i64_wrap(a - b)
+            return wrap_num(ty, av - bv)
         if op == "*%":
-            return i64_wrap(a * b)
+            return wrap_num(ty, av * bv)
         if op == "/":
-            if b == 0 or (a == I64_MIN and b == -1):
+            lo, _hi = int_bounds(ty)
+            if bv == 0 or (signed and av == lo and bv == -1):
                 raise RainTrap(90)
-            return i64_div_trunc(a, b)
+            q = (av // bv) if not signed else i64_div_trunc(av, bv)
+            return wrap_num(ty, q)
         if op == "%":
-            if b == 0 or (a == I64_MIN and b == -1):
+            lo, _hi = int_bounds(ty)
+            if bv == 0 or (signed and av == lo and bv == -1):
                 raise RainTrap(90)
-            return i64_rem_trunc(a, b)
+            r = (av % bv) if not signed else i64_rem_trunc(av, bv)
+            return wrap_num(ty, r)
         if op == "&":
-            return i64_wrap((a & U64_MASK) & (b & U64_MASK))
+            return wrap_num(ty, (av & mask) & (bv & mask))
         if op == "|":
-            return i64_wrap((a & U64_MASK) | (b & U64_MASK))
+            return wrap_num(ty, (av & mask) | (bv & mask))
         if op == "^":
-            return i64_wrap((a & U64_MASK) ^ (b & U64_MASK))
+            return wrap_num(ty, (av & mask) ^ (bv & mask))
         if op == "<<":
-            if b < 0 or b >= 64:
-                return 0
-            return i64_wrap((a & U64_MASK) << b)
+            if bv < 0 or bv >= bits:
+                return wrap_num(ty, 0)
+            return wrap_num(ty, (av & mask) << bv)
         if op == ">>":
-            if b < 0 or b >= 64:
-                return -1 if a < 0 else 0
-            return a >> b
+            if bv < 0 or bv >= bits:
+                return wrap_num(ty, -1 if (signed and av < 0) else 0)
+            return wrap_num(ty, (av >> bv) if signed else ((av & mask) >> bv))
         if op == "==":
-            return a == b
+            return av == bv
         if op == "!=":
-            return a != b
+            return av != bv
         if op == "<":
-            return a < b
+            return av < bv
         if op == "<=":
-            return a <= b
+            return av <= bv
         if op == ">":
-            return a > b
+            return av > bv
         if op == ">=":
-            return a >= b
+            return av >= bv
         raise RuntimeError(f"unknown binop {op}")
 
     def eval_expr(self, expr: Tuple[Any, ...], env: Env) -> Any:
@@ -959,6 +1177,26 @@ class Evaluator:
         tag = expr[0]
         if tag == "int":
             return expr[1]
+        if tag == "float":
+            return FloatVal("Float64", canon_f64(expr[1]))
+        if tag == "array_lit":
+            return ArrayVal([self.eval_expr(el, env) for el in expr[1]])
+        if tag == "array_repeat":
+            v = self.eval_expr(expr[1], env)
+            cnt = raw_num(self.eval_expr(expr[2], env))
+            return ArrayVal([v for _ in range(cnt)])
+        if tag == "if_expr":
+            try:
+                self.exec_stmt(expr[1], env, [])
+                return None
+            except YieldSignal as y:
+                return y.val
+        if tag == "match_expr":
+            try:
+                self.exec_stmt(expr[1], env, [])
+                return None
+            except YieldSignal as y:
+                return y.val
         if tag == "str":
             return expr[1]
         if tag == "bool":
@@ -983,9 +1221,10 @@ class Evaluator:
             if op == "not":
                 return not inner
             if op == "-":
-                if inner == I64_MIN:
-                    raise RainTrap(91)
-                return -inner
+                if isinstance(inner, FloatVal):
+                    return wrap_num(inner.ty, -inner.val)
+                ty = num_ty(inner)
+                return check_num(ty, -raw_num(inner))
             raise RuntimeError(f"unknown unop {op}")
         if tag == "bin":
             op = expr[1]
@@ -1016,10 +1255,20 @@ class Evaluator:
                 return ResVal(False, tr.code)
         if tag == "index":
             base = self.eval_expr(expr[1], env)
-            idx = self.eval_expr(expr[2], env)
-            if not isinstance(base, SliceVal) or idx < 0 or idx >= len(base.data):
-                raise RainTrap(92)
-            return base.data[idx]
+            idx = raw_num(self.eval_expr(expr[2], env))
+            if isinstance(base, SliceVal):
+                if idx < 0 or idx >= len(base.data):
+                    raise RainTrap(92)
+                return base.data[idx]
+            if isinstance(base, BufVal):
+                if idx < 0 or idx >= len(base.data):
+                    raise RainTrap(92)
+                return base.data[idx]
+            if isinstance(base, (ArrayVal, ListVal)):
+                if idx < 0 or idx >= len(base.items):
+                    raise RainTrap(92)
+                return base.items[idx]
+            raise RainTrap(92)
         if tag == "subslice":
             base = self.eval_expr(expr[1], env)
             lo = self.eval_expr(expr[2], env)
@@ -1037,13 +1286,53 @@ class Evaluator:
         raw_args: List[Tuple[str, Tuple[Any, ...]]],
         env: Env,
     ) -> Any:
+        if name in INT_SPECS:
+            v = raw_num(self.eval_expr(raw_args[0][1], env))
+            return check_num(name, int(v))
+        if name in ("f32", "f64", "Float64"):
+            v = raw_num(self.eval_expr(raw_args[0][1], env))
+            return wrap_num("f32" if name == "f32" else "Float64", float(v))
+        if name == "cast_checked":
+            dst_ty = raw_args[0][1][1]
+            v = raw_num(self.eval_expr(raw_args[1][1], env))
+            lo, hi = int_bounds(dst_ty)
+            if v < lo or v > hi:
+                return ResVal(False, 1)
+            return ResVal(True, check_num(dst_ty, v))
+        if name == "truncate":
+            dst_ty = raw_args[0][1][1]
+            v = raw_num(self.eval_expr(raw_args[1][1], env))
+            return wrap_num(dst_ty, v)
+        if name == "unwrap_or":
+            rv = self.eval_expr(raw_args[0][1], env)
+            dv = self.eval_expr(raw_args[1][1], env)
+            return rv.val if rv.is_ok else dv
+        if name == "array_len":
+            av = self.eval_expr(raw_args[0][1], env)
+            return len(av.items)
+        if name == "float_to_bits":
+            fv = raw_num(self.eval_expr(raw_args[0][1], env))
+            return i64_wrap(struct.unpack("<Q", struct.pack("<d", canon_f64(fv)))[0])
+        if name == "float_from_bits":
+            bits = raw_num(self.eval_expr(raw_args[0][1], env)) & U64_MASK
+            return FloatVal("Float64", canon_f64(struct.unpack("<d", struct.pack("<Q", bits))[0]))
+        if name == "f32_to_bits":
+            fv = raw_num(self.eval_expr(raw_args[0][1], env))
+            return TypedInt("u32", struct.unpack("<I", struct.pack("<f", canon_f32(fv)))[0])
+        if name == "f32_from_bits":
+            bits = raw_num(self.eval_expr(raw_args[0][1], env)) & 0xFFFFFFFF
+            return FloatVal("f32", canon_f32(struct.unpack("<f", struct.pack("<I", bits))[0]))
+        if name == "print_u64":
+            v = raw_num(self.eval_expr(raw_args[0][1], env))
+            self.stdout_lines.append(f"{v}\n")
+            return None
         if name == "list_new":
             cap = self.eval_expr(raw_args[1][1], env)
             if cap < 0:
                 return ResVal(False, 1)
             return ResVal(True, ListVal([]))
         if name == "print_int":
-            v = self.eval_expr(raw_args[0][1], env)
+            v = raw_num(self.eval_expr(raw_args[0][1], env))
             self.stdout_lines.append(f"{v}\n")
             return None
         if name == "panic":
@@ -1125,14 +1414,16 @@ class Evaluator:
             fn = self.prog["fns"][name]
             vals = [self.eval_expr(ae, env) for _m, ae in raw_args]
             fn_env = Env()
-            for (pname, _pm), aval in zip(fn["params"], vals):
+            for (pname, _pm, pty), aval in zip(fn["params"], vals):
+                if pty in INT_SPECS and isinstance(aval, int) and not isinstance(aval, bool):
+                    aval = check_num(pty, aval)
                 fn_env.define(pname, aval)
             ret_val: Any = None
             try:
                 self.exec_block(fn["body"], fn_env, is_fn_root=True)
             except ReturnSignal as ret:
                 ret_val = ret.val
-            for (pname, pmode), (_am, aexpr) in zip(fn["params"], raw_args):
+            for (pname, pmode, _pty), (_am, aexpr) in zip(fn["params"], raw_args):
                 if pmode == "inout" and aexpr[0] == "var":
                     env.set(aexpr[1], fn_env.get(pname))
             return ret_val

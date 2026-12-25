@@ -223,6 +223,10 @@ static Interval iv_type_top(const TypeRef *ty) {
     if (type_int_bounds128(ty, &lo, &hi)) {
         return iv_make(lo, hi);
     }
+    if (ty != NULL && strcmp(ty->name, "Result") == 0 && ty->arg0 != NULL &&
+        type_int_bounds128(ty->arg0, &lo, &hi)) {
+        return iv_make(lo, hi);
+    }
     return iv_top();
 }
 
@@ -2221,12 +2225,12 @@ static Interval eval_unary_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) 
     return safe ? iv_make(lo, hi) : tb;
 }
 
-static Interval eval_const_ref_iv(const Program *prog, const char *name) {
+static Interval eval_const_ref_iv(const Program *prog, const char *name, const TypeRef *ty) {
     const ConstDef *cd = find_const_def(prog, name);
     if (cd != NULL && cd->has_const_val && is_int_scalar_type(cd->type_ref)) {
         return iv_const(cd->int_val);
     }
-    return iv_top();
+    return iv_type_top(ty);
 }
 
 static bool check_iv_block(IChecker *ic, Stmt **stmts, uint32_t count, IState *s);
@@ -2356,11 +2360,18 @@ static Interval eval_call_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
     if (check_ops) { apply_call_side_effects(ic, e, s); }
     if (e->u.call.callee_mod[0] == '\0' && strcmp(c, "unwrap_or") == 0 &&
         e->u.call.arg_count == 2u) {
-        return iv_join(a0_iv, a1_iv);
+        if (is_int_scalar_type(e->resolved_type)) {
+            return iv_join(a0_iv, a1_iv);
+        }
+        return iv_type_top(e->resolved_type);
     }
     if (e->u.call.callee_mod[0] == '\0' && strcmp(c, "map_err") == 0 &&
         e->u.call.arg_count == 2u) {
-        return a0_iv;
+        if (e->resolved_type != NULL && strcmp(e->resolved_type->name, "Result") == 0 &&
+            is_int_scalar_type(e->resolved_type->arg0)) {
+            return a0_iv;
+        }
+        return iv_type_top(e->resolved_type);
     }
     return builtin_return_iv(ic->prog, s, e);
 }
@@ -2401,10 +2412,11 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
         case EX_BOOL:
         case EX_UNIT:
         case EX_STR: return iv_top();
-        case EX_TYPE_ARG: return eval_const_ref_iv(ic->prog, e->u.type_arg_name);
+        case EX_TYPE_ARG: return eval_const_ref_iv(ic->prog, e->u.type_arg_name, e->resolved_type);
         case EX_VAR: {
             const IVar *v = istate_find_c(s, e->u.var_name);
-            return (v != NULL) ? v->range : eval_const_ref_iv(ic->prog, e->u.var_name);
+            return (v != NULL) ? v->range
+                               : eval_const_ref_iv(ic->prog, e->u.var_name, e->resolved_type);
         }
         case EX_FIELD:
             (void)eval_expr_iv(ic, e->u.field.base, s, check_ops);
@@ -2422,12 +2434,23 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
         case EX_BINARY: return eval_binary_iv(ic, e, s, check_ops);
         case EX_TRY: {
             Interval inner = eval_expr_iv(ic, e->u.wrap.inner, s, check_ops);
-            return e->u.wrap.inner->kind == EX_CALL ? inner : iv_type_top(e->resolved_type);
+            const TypeRef *ity = e->u.wrap.inner->resolved_type;
+            if (is_int_scalar_type(e->resolved_type) && ity != NULL &&
+                strcmp(ity->name, "Result") == 0 && type_eq(ity->arg0, e->resolved_type)) {
+                return inner;
+            }
+            return iv_type_top(e->resolved_type);
         }
-        case EX_OK:
+        case EX_OK: {
+            Interval inner = eval_expr_iv(ic, e->u.wrap.inner, s, check_ops);
+            if (is_int_scalar_type(e->u.wrap.inner->resolved_type)) {
+                return iv_clamp_type(e->u.wrap.inner->resolved_type, inner.lo, inner.hi);
+            }
+            return iv_type_top(e->resolved_type);
+        }
         case EX_ERR:
             (void)eval_expr_iv(ic, e->u.wrap.inner, s, check_ops);
-            return iv_top();
+            return iv_type_top(e->resolved_type);
         case EX_STRUCT_LIT: eval_struct_lit_iv(ic, e, s, check_ops); return iv_top();
         case EX_ENUM_LIT:
             for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
