@@ -16,7 +16,8 @@ typedef enum {
     RF_VAR_LT_VAR = 0,
     RF_VAR_LE_VAR,
     RF_VAR_LT_LEN,
-    RF_VAR_LE_LEN
+    RF_VAR_LE_LEN,
+    RF_LEN_GE_CONST
 } RelFactKind;
 
 typedef struct {
@@ -637,9 +638,7 @@ static void istate_pop_to(IState *s, uint32_t base_v) {
     while (s->var_count > base_v) {
         luf_detach(s, s->var_count - 1u);
         s->var_count -= 1u;
-        if (strchr(s->vars[s->var_count].name, '.') == NULL) {
-            istate_invalidate_var(s, s->vars[s->var_count].name, false);
-        }
+        istate_invalidate_var(s, s->vars[s->var_count].name, false);
     }
 }
 
@@ -700,50 +699,36 @@ static bool iv_expr_path(const Expr *e, char out[RAIN_IDENT_LEN_MAX]) {
     return iv_expr_path_depth(e, out, 0u);
 }
 
-static IVar *istate_ensure_path_var(IState *s, const char *path, const TypeRef *ty) {
-    IVar *v = istate_find(s, path);
-    if (v != NULL || strchr(path, '.') == NULL || ty == NULL) { return v; }
-    int64_t cap = container_max_len(ty);
-    if (cap <= 0 || !istate_ensure_var_cap(s, s->var_count + 1u)) { return NULL; }
-    uint32_t idx = s->var_count++;
-    IVar *nv = &s->vars[idx];
-    memset(nv, 0, sizeof(*nv));
-    strncpy(nv->name, path, RAIN_IDENT_LEN_MAX - 1u);
-    nv->var_type = ty;
-    nv->range = iv_type_top(ty);
-    nv->is_container = true;
-    nv->max_len = cap;
-    nv->len_range = container_reset_len(nv);
-    s->luf_parent[idx] = (int32_t)idx;
-    s->luf_delta[idx] = 0;
-    return nv;
+static int64_t fact_len_lo(const IState *s, const char *cpath) {
+    int64_t best = 0;
+    for (uint32_t i = 0u; i < s->fact_count; i++) {
+        const RelFact *f = &s->facts[i];
+        if (f->kind == RF_LEN_GE_CONST && strcmp(f->lhs, cpath) == 0 && f->offset > best) {
+            best = f->offset;
+        }
+    }
+    return best;
 }
 
 static void istate_invalidate_var(IState *s, const char *name, bool keep_lt_len) {
     assert(s != NULL);
     assert(name != NULL);
-    for (uint32_t i = 0u; i < s->var_count; i++) {
-        if (!iv_path_overlaps(s->vars[i].name, name)) { continue; }
-        if (!keep_lt_len) {
-            luf_detach(s, i);
-            s->vars[i].ver += 1u;
-            if (strcmp(s->vars[i].name, name) != 0) {
-                s->vars[i].range = iv_type_top(s->vars[i].var_type);
-                s->vars[i].len_of[0] = '\0';
-                if (s->vars[i].is_container) {
-                    s->vars[i].len_range = container_reset_len(&s->vars[i]);
-                }
-            }
-        } else if (s->vars[i].is_container) {
-            s->vars[i].len_range.hi = s->vars[i].max_len;
-        }
+    int32_t vidx = istate_find_idx(s, name);
+    if (vidx >= 0 && !keep_lt_len) {
+        luf_detach(s, (uint32_t)vidx);
+        s->vars[vidx].ver += 1u;
     }
     uint32_t out = 0u;
     for (uint32_t i = 0u; i < s->fact_count; i++) {
         const RelFact *f = &s->facts[i];
-        bool drop = iv_path_overlaps(f->lhs, name);
-        if (iv_path_overlaps(f->rhs, name)) {
-            if (!keep_lt_len || f->kind != RF_VAR_LT_LEN) { drop = true; }
+        bool drop = false;
+        if (f->kind == RF_LEN_GE_CONST) {
+            if (iv_path_overlaps(f->lhs, name) && !keep_lt_len) { drop = true; }
+        } else {
+            drop = iv_path_overlaps(f->lhs, name);
+            if (iv_path_overlaps(f->rhs, name)) {
+                if (!keep_lt_len || f->kind != RF_VAR_LT_LEN) { drop = true; }
+            }
         }
         if (!drop) { s->facts[out++] = *f; }
     }
@@ -758,9 +743,7 @@ static void istate_invalidate_var(IState *s, const char *name, bool keep_lt_len)
     }
 }
 
-static bool extract_len_target_expr(const IState *s, const Expr *e, char out[RAIN_IDENT_LEN_MAX],
-                                    const TypeRef **out_ty) {
-    if (out_ty != NULL) { *out_ty = NULL; }
+static bool extract_len_target(const IState *s, const Expr *e, char out[RAIN_IDENT_LEN_MAX]) {
     if (e == NULL) { return false; }
     if (e->kind == EX_VAR) {
         const IVar *v = istate_find_c(s, e->u.var_name);
@@ -777,17 +760,10 @@ static bool extract_len_target_expr(const IState *s, const Expr *e, char out[RAI
             strcmp(c, "slice_len") == 0 || strcmp(c, "list_len") == 0 ||
             strcmp(c, "array_len") == 0) {
             const Expr *a0 = e->u.call.args[0].expr;
-            if (iv_expr_path(a0, out)) {
-                if (out_ty != NULL) { *out_ty = a0->resolved_type; }
-                return true;
-            }
+            if (iv_expr_path(a0, out)) { return true; }
         }
     }
     return false;
-}
-
-static bool extract_len_target(const IState *s, const Expr *e, char out[RAIN_IDENT_LEN_MAX]) {
-    return extract_len_target_expr(s, e, out, NULL);
 }
 
 static bool eval_static_const_int(const Program *prog, const IState *s,
@@ -1023,6 +999,11 @@ static Interval builtin_return_iv(const Program *prog, const IState *s, const Ex
         if (iv_expr_path(e->u.call.args[0].expr, cpath)) {
             const IVar *v = istate_find_c(s, cpath);
             if (v != NULL && v->is_container) { return v->len_range; }
+            int64_t flo = fact_len_lo(s, cpath);
+            if (flo > 0) {
+                int64_t cap = container_max_len(e->u.call.args[0].expr->resolved_type);
+                return iv_make(flo, cap > flo ? cap : RAIN_LIST_MAX_LEN);
+            }
         }
     }
     const BuiltinSpec *spec = builtin_spec_find(c);
@@ -1602,6 +1583,8 @@ static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval 
             i128_fits_i64(cv->len_range.lo, cv->len_range.lo)) {
             len_lo = (int64_t)cv->len_range.lo;
         }
+        int64_t flo = fact_len_lo(s, cpath);
+        if (flo > len_lo) { len_lo = flo; }
         if (idx_iv.hi < (rain_i128)len_lo) { ok_hi = true; }
         char ivar[RAIN_IDENT_LEN_MAX];
         if (!ok_hi && extract_var_plus_const(ic->prog, s, idx, ivar, &ioff)) {
@@ -1721,6 +1704,8 @@ static void resolve_subslice_hi(IChecker *ic, const Expr *e, const IState *s,
         i128_fits_i64(cv->len_range.lo, cv->len_range.lo)) {
         d->len_lo = (int64_t)cv->len_range.lo;
     }
+    int64_t flo = fact_len_lo(s, cname);
+    if (flo > d->len_lo) { d->len_lo = flo; }
     if (d->en_iv.hi <= (rain_i128)d->len_lo) {
         d->ok_hi = true;
         d->hi_mode = SUB_HI_INTERVAL;
@@ -2600,12 +2585,13 @@ static void refine_var_bound(IChecker *ic, IState *s, const Expr *e,
         off = 0;
     } else if (!extract_var_plus_const(ic->prog, s, e, vn, &off)) {
         char cname[RAIN_IDENT_LEN_MAX];
-        const TypeRef *cty = NULL;
-        if (extract_len_target_expr(s, e, cname, &cty)) {
-            IVar *cv = istate_ensure_path_var(s, cname, cty);
+        if (extract_len_target(s, e, cname)) {
+            IVar *cv = istate_find(s, cname);
             if (cv != NULL) {
                 Interval cm = iv_meet(cv->len_range, iv_clamp_type(NULL, lo, hi));
                 if (cm.lo <= cm.hi) { cv->len_range = cm; }
+            } else if (strchr(cname, '.') != NULL && lo > 0 && lo <= RAIN_LIST_MAX_LEN) {
+                istate_add_fact(s, RF_LEN_GE_CONST, cname, "", (int64_t)lo);
             }
         }
         return;
@@ -2631,6 +2617,9 @@ static void refine_var_bound(IChecker *ic, IState *s, const Expr *e,
             if (cv != NULL) {
                 Interval cm = iv_meet(cv->len_range, v->range);
                 if (cm.lo <= cm.hi) { cv->len_range = cm; }
+            } else if (strchr(v->len_of, '.') != NULL && v->range.lo > 0 &&
+                       v->range.lo <= RAIN_LIST_MAX_LEN) {
+                istate_add_fact(s, RF_LEN_GE_CONST, v->len_of, "", (int64_t)v->range.lo);
             }
         }
     }

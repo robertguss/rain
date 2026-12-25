@@ -24,6 +24,16 @@ PUB_DECL_RE = re.compile(
 )
 MODULE_RE = re.compile(r"^module\s+([A-Z][A-Za-z0-9_]*)", re.MULTILINE)
 KW_RE = re.compile(r'\{"([a-z]+)",\s*KW_')
+BUILTIN_REG_RE = re.compile(r'^\s*\{"([a-z][a-z0-9_]*)",', re.MULTILINE)
+SPEC_BUILTIN_RE = re.compile(r"`([a-z][a-z0-9_]*)\(")
+KNOWN_SYNTAX_CALLS = {
+    "ok", "err", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
+}
+
+
+def extract_registered_builtins() -> set[str]:
+    reg_src = (REPO_ROOT / "src" / "builtin_reg.c").read_text(encoding="utf-8")
+    return set(BUILTIN_REG_RE.findall(reg_src)) | KNOWN_SYNTAX_CALLS
 
 
 def est_tokens(text: str) -> int:
@@ -90,6 +100,10 @@ def render_agent_spec() -> str:
         "`try`, `ok`, `err`, `and`, `or`, `not`.\n\n"
         "## 3. Core Syntax & Declarations\n\n"
         "- Header: `module Name` (UpperCamelCase), `import std.Str`, `import LocalMod`.\n"
+        "- **Module qualification rule:** Imported **functions** MUST be module-qualified "
+        "(`Str.trim`, `Json.parse`, `Time.add_ms`, `Regex.compile`); imported **types**, "
+        "**constants**, and **builtins** MUST be unqualified "
+        "(`JsonDoc`, `MS_PER_SEC`, `bytes_len`).\n"
         "- Declarations: `pub fn`, `pub struct S { a: Int, b: Bytes }` (**no `pub` on fields!**), "
         "`pub value struct`, `pub linear struct`, `pub enum E { Empty, Val(Int) }`, "
         "`pub const K: Int = 1`, `derive(Eq, Hash, Ord, Clone, Json)`.\n"
@@ -139,13 +153,19 @@ def render_agent_spec() -> str:
         "`bytes_slice(read b, 0, bytes_len(read b))` "
         "(non-literal `Bytes -> Result(Slice, Int)`), "
         "`bytes_from_slice(sl) -> Result(Bytes, Int)`, `bytes_len(read b)`, "
-        "`bytes_get(read b, i)`, `bytes_eq(read a, read b)`, `slice_len(sl)`, `slice_get(sl, i)`, "
+        "`bytes_byte_at(read b, i)` / `b[i]`, `bytes_eq(read a, read b)`, "
+        "`slice_len(sl)`, `slice_byte_at(sl, i)` / `sl[i]`, "
         "`slice_parse_int(sl) -> Result(Int, Int)`.\n"
         "- **Containers (`cap >= 1`! `cap == 0` returns `err(1)`):** `list_new(T, cap)`, "
-        "`list_len(read xs)`, `list_push(inout xs, v)`, `list_set(inout xs, i, v)`, "
-        "`byte_buf_new(cap)`, `byte_buf_push(inout b, u8_v)`, `byte_buf_to_bytes(take b)`, "
+        "`list_len(read xs)`, `list_push(inout xs, v) -> Result(Int, Int)` "
+        "(discard length with `_ = try list_push(...) else 1`), `list_get(read xs, i)` / `xs[i]`, "
+        "`list_set(inout xs, i, v)`, `list_pop(inout xs)`, "
+        "`buf_new(cap)`, `buf_len(read b)`, `buf_push_byte(inout b, v)`, "
+        "`buf_append_slice(inout b, sl)`, `buf_slice(read b, 0, buf_len(read b))`, "
         "`map_new(K, V, cap)`, `map_put(inout m, k, v)`, `map_get(read m, k)`.\n"
-        "- **Result:** `ok(v)`, `err(e)`, `map_err(res, |e| => ...)`.\n\n"
+        "- **Checked Math & Result:** `add_checked(a, b)`, `sub_checked(a, b)`, "
+        "`mul_checked(a, b)`, `div_checked(a, b)`, `rem_checked(a, b)`, "
+        "`ok(v)`, `err(e)`, `map_err(res, |e| => ...)`.\n\n"
         "## 7. Effects & Capability Confinement\n\n"
         "- Effects: `Net`, `Files`, `Clock`, `Env`, `Stdio`, `Entropy`, `Process`, `Signal`, "
         "`Panic`, `Ffi`. Declare with `fn f() -> R with Clock`.\n"
@@ -160,8 +180,9 @@ def render_agent_spec() -> str:
         "5. `match x { A => 1, B => 2 }` -> `match x { A => { yield 1 } B => { yield 2 } }`\n"
         "6. `as_slice(read b)` / `str_slice(b)` -> `bytes_slice(read b, 0, bytes_len(read b))`\n"
         "7. `list_new(Int, 0)` -> `list_new(Int, 1)` (`cap >= 1` required)\n"
-        "8. `Str.bytes_len(read s)` -> `bytes_len(read s)` (builtins are unqualified)\n"
-        "9. `fn f(d: Json.JsonDoc)` -> `fn f(d: JsonDoc)` (imported types are unqualified)\n"
+        "8. `Str.bytes_len(read s)` -> `bytes_len(read s)` "
+        "(builtins unqualified; std fns qualified: `Str.trim(sl)`)\n"
+        "9. `fn f(d: Json.JsonDoc)` / `Time.MS_PER_SEC` -> `fn f(d: JsonDoc)` / `MS_PER_SEC`\n"
         "10. `match borrowed_enum` -> `match read borrowed_enum`\n"
         "11. `a + b` on `u8` with `add_checked` -> widen `u16(a) + u16(b)` or guard bounds\n"
         "12. `handle Net with IoUring` -> `handle Net with Evented`\n\n"
@@ -210,6 +231,15 @@ def main() -> int:
             print(
                 "FAIL: docs/AGENT_SPEC.md is out of sync; run "
                 "python3 -B tools/build_agent_spec.py --write",
+                file=sys.stderr,
+            )
+            return 1
+        sec6 = spec.split("## 6. ", 1)[1].split("## 7. ", 1)[0]
+        known_builtins = extract_registered_builtins()
+        bad_builtins = sorted(set(SPEC_BUILTIN_RE.findall(sec6)) - known_builtins)
+        if bad_builtins:
+            print(
+                f"FAIL: docs/AGENT_SPEC.md section 6 cites unknown builtins: {bad_builtins}",
                 file=sys.stderr,
             )
             return 1

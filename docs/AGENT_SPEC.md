@@ -23,6 +23,7 @@ Avoid naming functions/fields `handle`, `close`, `value`, `linear`, `arena`, `wh
 ## 3. Core Syntax & Declarations
 
 - Header: `module Name` (UpperCamelCase), `import std.Str`, `import LocalMod`.
+- **Module qualification rule:** Imported **functions** MUST be module-qualified (`Str.trim`, `Json.parse`, `Time.add_ms`, `Regex.compile`); imported **types**, **constants**, and **builtins** MUST be unqualified (`JsonDoc`, `MS_PER_SEC`, `bytes_len`).
 - Declarations: `pub fn`, `pub struct S { a: Int, b: Bytes }` (**no `pub` on fields!**), `pub value struct`, `pub linear struct`, `pub enum E { Empty, Val(Int) }`, `pub const K: Int = 1`, `derive(Eq, Hash, Ord, Clone, Json)`.
 - Bindings: `let x = expr` (immutable), `var x = expr` (mutable; **never `let mut`**), `_ = expr` (discard; **never `let _ = expr`**).
 - Struct literals: `S { a: x, b: y }` (**no `take`/`read` prefix inside `{ ... }`**).
@@ -58,9 +59,9 @@ Avoid naming functions/fields `handle`, `close`, `value`, `linear`, `arena`, `wh
 
 ## 6. Essential Builtins (No Import Needed; Never Module-Qualify)
 
-- **Bytes & Slice:** `str_slice("lit")` (string literals ONLY -> `Slice`), `bytes_slice(read b, 0, bytes_len(read b))` (non-literal `Bytes -> Result(Slice, Int)`), `bytes_from_slice(sl) -> Result(Bytes, Int)`, `bytes_len(read b)`, `bytes_get(read b, i)`, `bytes_eq(read a, read b)`, `slice_len(sl)`, `slice_get(sl, i)`, `slice_parse_int(sl) -> Result(Int, Int)`.
-- **Containers (`cap >= 1`! `cap == 0` returns `err(1)`):** `list_new(T, cap)`, `list_len(read xs)`, `list_push(inout xs, v)`, `list_set(inout xs, i, v)`, `byte_buf_new(cap)`, `byte_buf_push(inout b, u8_v)`, `byte_buf_to_bytes(take b)`, `map_new(K, V, cap)`, `map_put(inout m, k, v)`, `map_get(read m, k)`.
-- **Result:** `ok(v)`, `err(e)`, `map_err(res, |e| => ...)`.
+- **Bytes & Slice:** `str_slice("lit")` (string literals ONLY -> `Slice`), `bytes_slice(read b, 0, bytes_len(read b))` (non-literal `Bytes -> Result(Slice, Int)`), `bytes_from_slice(sl) -> Result(Bytes, Int)`, `bytes_len(read b)`, `bytes_byte_at(read b, i)` / `b[i]`, `bytes_eq(read a, read b)`, `slice_len(sl)`, `slice_byte_at(sl, i)` / `sl[i]`, `slice_parse_int(sl) -> Result(Int, Int)`.
+- **Containers (`cap >= 1`! `cap == 0` returns `err(1)`):** `list_new(T, cap)`, `list_len(read xs)`, `list_push(inout xs, v) -> Result(Int, Int)` (discard length with `_ = try list_push(...) else 1`), `list_get(read xs, i)` / `xs[i]`, `list_set(inout xs, i, v)`, `list_pop(inout xs)`, `buf_new(cap)`, `buf_len(read b)`, `buf_push_byte(inout b, v)`, `buf_append_slice(inout b, sl)`, `buf_slice(read b, 0, buf_len(read b))`, `map_new(K, V, cap)`, `map_put(inout m, k, v)`, `map_get(read m, k)`.
+- **Checked Math & Result:** `add_checked(a, b)`, `sub_checked(a, b)`, `mul_checked(a, b)`, `div_checked(a, b)`, `rem_checked(a, b)`, `ok(v)`, `err(e)`, `map_err(res, |e| => ...)`.
 
 ## 7. Effects & Capability Confinement
 
@@ -76,8 +77,8 @@ Avoid naming functions/fields `handle`, `close`, `value`, `linear`, `arena`, `wh
 5. `match x { A => 1, B => 2 }` -> `match x { A => { yield 1 } B => { yield 2 } }`
 6. `as_slice(read b)` / `str_slice(b)` -> `bytes_slice(read b, 0, bytes_len(read b))`
 7. `list_new(Int, 0)` -> `list_new(Int, 1)` (`cap >= 1` required)
-8. `Str.bytes_len(read s)` -> `bytes_len(read s)` (builtins are unqualified)
-9. `fn f(d: Json.JsonDoc)` -> `fn f(d: JsonDoc)` (imported types are unqualified)
+8. `Str.bytes_len(read s)` -> `bytes_len(read s)` (builtins unqualified; std fns qualified: `Str.trim(sl)`)
+9. `fn f(d: Json.JsonDoc)` / `Time.MS_PER_SEC` -> `fn f(d: JsonDoc)` / `MS_PER_SEC`
 10. `match borrowed_enum` -> `match read borrowed_enum`
 11. `a + b` on `u8` with `add_checked` -> widen `u16(a) + u16(b)` or guard bounds
 12. `handle Net with IoUring` -> `handle Net with Evented`
