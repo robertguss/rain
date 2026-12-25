@@ -4,9 +4,9 @@
 
 Rain compiles to C17 via a zero-dependency C17 compiler (`rainc`) and C17 runtime archive (`runtime/`), orchestrated by a Python 3 + Clang CLI driver into a single global cache (`~/.cache/rain`) with zero per-repository build artifacts.
 
-**[Documentation Site](https://robertguss.github.io/rain/)** · **[Quickstart & Known Limits](docs/QUICKSTART.md)** · **[Language Reference](docs/REFERENCE.md)** · **[Charter](docs/CHARTER.md)** · **[Strategic Roadmap](docs/STRATEGIC_ROADMAP.md)** · **[TigerStyle](docs/STYLE.md)**
+**[Documentation Site](https://robertguss.github.io/rain/)** · **[Quickstart & Known Limits](docs/QUICKSTART.md)** · **[Agent Spec](docs/AGENT_SPEC.md)** · **[Language Reference](docs/REFERENCE.md)** · **[Charter](docs/CHARTER.md)** · **[Strategic Roadmap](docs/STRATEGIC_ROADMAP.md)** · **[TigerStyle](docs/STYLE.md)**
 
-> **Status: Experimental Pre-1.0 Alpha (`0.13.0`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Ready for early external developer evaluation on macOS (Apple Silicon & Intel) and Linux (plus `wasm32-wasip1` / `wasm32-unknown-unknown` cross-compilation); syntax and `std/` APIs are not yet frozen for production (`1.0.0`). See **[Known Limits](docs/QUICKSTART.md#7-known-limits)** before evaluating.
+> **Status: Experimental Pre-1.0 Alpha (`0.14.0`, unbounded pre-1.0 SemVer — see [Charter §3](docs/CHARTER.md#3-versioning-policy)).** Ready for early external developer evaluation on macOS (Apple Silicon & Intel) and Linux (plus `wasm32-wasip1` / `wasm32-unknown-unknown` cross-compilation); syntax and `std/` APIs are not yet frozen for production (`1.0.0`). See **[Known Limits](docs/QUICKSTART.md#7-known-limits)** before evaluating.
 
 ---
 
@@ -109,7 +109,7 @@ Measured on a fresh, dedicated **8-vCPU AMD EPYC 9554P** Linux VM (`Ubuntu 24.04
 - **Compiler, WebAssembly targets & toolchain:** Zero-dependency C17 Stage-0 compiler ([`src/`](src/)) + modular C17 runtime ([`runtime/`](runtime/): freestanding `-std=c17 -ffreestanding -nostdinc` `librain_rt_core.a` with pure-C17 IEEE-754 math/locale-independent float codecs, streaming `RainJsonCur` parser/encoder, pluggable `Rain_CoreHooks`, and a 16B-aligned bump arena, paired with POSIX/hosted `librain_rt_os.a` / `librain_rt.a` and zero-sysroot WebAssembly shims `librain_rt_wasi.a` / `librain_rt_wasm.a` for `--target wasm32-wasip1` CLI/tests/reactors and 0-import `--target wasm32-unknown-unknown` browser/edge `--lib` modules), fronted by a fail-closed C17 fast-path launcher ([`tools/rain_fast.c`](tools/rain_fast.c)) and Python 3 CLI driver ([`tools/rain.py`](tools/rain.py)) supporting opt-in `--cpu <generic|native|v3>` and requiring `clang` and `ar` on macOS or Linux (plus `wasm-ld` and `wasmtime` when targeting WebAssembly). All build artifacts live in `$RAIN_CACHE_DIR` (`~/.cache/rain`), leaving `0` bytes in your repo.
 - **Formal models & verification (`formal/`, `grammar/`):**
   - Non-normative GNU Bison 3.8+ IELR(1) conflict-freedom oracle ([`grammar/rain.y`](grammar/rain.y), `0` shift/reduce & `0` reduce/reduce conflicts) cross-checked by differential parse parity against `rainc`'s normative zero-dependency C17 parser (`src/parse.c`).
-  - `38` locked Lean `v4.36.0` theorems (pinned via [`lean-toolchain`](lean-toolchain): `33` core proofs + `5` structural lemmas, `188` SHA-256-locked definitions, `18` tamper checks in [`formal/kernel_check.py`](formal/kernel_check.py), plus additive `OwnedTree`, `checkBoundedArith`, `Ieee32`, and `[T; N]` bounds proofs), 128-bit multi-module `--emit-certs` Wuffs/LUF certificate checking with `R902` site completeness, and two TLA+ TLC models (`RainCownRuntime` ABBA canonical lock sort + `RainFiberScheduler`, `4` negative ablations). Formal proofs verify abstract models and per-site arithmetic deductions; the C17 compiler and runtime remain in the TCB.
+  - `44` locked Lean `v4.36.0` theorems (pinned via [`lean-toolchain`](lean-toolchain): `39` core proofs + `5` structural lemmas, `207` SHA-256-locked definitions, `20` tamper checks in [`formal/kernel_check.py`](formal/kernel_check.py)), 128-bit multi-module `--emit-certs` Wuffs/LUF certificate checking with `R902` site completeness and `5/5` provenance tamper controls, and two TLA+ TLC models (`RainCownRuntime` ABBA canonical lock sort + `RainFiberScheduler`, `4` negative ablations). Formal proofs verify abstract models and per-site arithmetic deductions; the C17 compiler and runtime remain in the TCB.
 - **Reproducible benchmarks (`benchmarks/`, [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)):** Single-command harnesses measuring Rain compiler latency/RSS ([`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py)) and a **7-language head-to-head suite** ([`benchmarks/compare_langs.py`](benchmarks/compare_langs.py): **Rain `0.14.0-dev` vs C17, C++20, Rust + `serde_json`/`tokio`, Zig `0.17.1`, Go `1.27.5`, and Blood `0.0.22`**) across symmetric portable `x86-64` and `x86-64-v3` tiers plus fresh-edit CLI DX (`--dx`), with identical verified 64-bit checksums and `0` bytes repo bloat.
 - **Standard library (`std/`) & examples (`examples/`):** `16` pure-Rain modules (`http` with concurrent `Evented` `serve_concurrent`, Slowloris/idle deadlines, & bounded streaming `HttpConn`, `json`, `str`, `time`, `rand`, `regex`, `crypto`, `sort`, `math`, `url`, `base64`, `utf8`, `path`, `cli`, `fmt`, `log`) and `43` examples including `5` multi-feature workloads (`edge_proxy`, `http_gateway`, `telemetry_node`, `resp_db`, `raft_lite`).
 
@@ -162,19 +162,19 @@ RAIN_CC=clang UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/run_all.py
 
 | Command | What it does |
 | --- | --- |
-| `rain version` | Print toolchain version and host target (`rain 0.13.0 (<os>-<arch>)`) |
+| `rain version` | Print toolchain version and host target (`rain 0.14.0 (<os>-<arch>)`) |
 | `rain new <NAME>` / `rain init [DIR]` | Scaffold a zero-comment Rain project (`rain.toml`, `src/main.rain`, `.gitignore`) |
-| `rain check [--json] [--emit-certs OUT] [FILE]` | Type-, borrow-, bounds-, concurrency-, and effect-check (optionally emitting complete multi-module Wuffs/LUF JSON certificates) |
+| `rain check [--stdin --virtual-path PATH] [--json] [--emit-certs OUT] [FILE]` | Type-, borrow-, bounds-, concurrency-, and effect-check (with speculative stdin checking, exact spans, safe `suggested_edits`, and multi-module Wuffs/LUF JSON certificates) |
 | `rain run [--release] [--sanitize] [--target TRIPLE] [FILE] [-- ARGS...]` | Compile and run a Rain program natively or via `wasmtime` (`--target wasm32-wasip1`) |
 | `rain build [--release] [--lib [--shared]] [--target TRIPLE] [FILE] [-o OUT]` | Build a standalone native/WASI binary, static/shared C library (`.a`/`.so`/`.dylib` + `.h`), or `.wasm` module |
 | `rain test [--json] [--sanitize] [--filter SUB] [--target TRIPLE] [FILE...]` | Execute inline `test "..." { ... }` blocks natively or inside `wasmtime` |
 | `rain sim [--jobs N] [--seeds N] [--shrink] [FILE]` | Run deterministic fault-injection simulation and trace shrinking |
 | `rain format [--check\|--write] [--forbid-comments] [FILE...]` | Format Rain source into canonical style |
-| `rain doc [--json] [--out DIR] FILE_OR_DIR_OR_MODULE` | Generate Markdown or JSON API docs for a path, `std.<Mod>`, or dependency module |
+| `rain doc [--json] [--symbol NAME] [--out DIR] FILE_OR_DIR_OR_MODULE` | Generate Markdown or symbol-scoped JSON API docs for a path, `std.<Mod>`, or dependency module |
 | `rain ffi pin [--check] [MANIFEST_OR_DIR]` | Recompute or verify SHA-256 digests in `rain.ffi.json` |
-| `rain inspect [--json] FILE` / `lsp` | Semantic inspection and stdio Language Server (hover, definition, references, code actions, completions, formatting; VS Code grammar in [`editors/vscode/`](editors/vscode/)) |
-| `rain audit [--json] [--certs] [--verify-lean] [FILE]` | Emit a deterministic Binary Trust Receipt (OS handlers, `with Panic`, pinned `with Ffi` SHA-256s, Wuffs cert counts, and TCB boundary) |
-| `rain lock` / `diff` / `mcp` | Build-inputs-only dependency lockfile (`0644`), compiler-backed semantic/capability diff, and validated stdio MCP server |
+| `rain inspect [--symbol NAME] [--stdin] [--json] FILE` / `lsp` | Shared semantic inspection and stdio Language Server (hover, definition, references, safe code actions, completions, formatting; VS Code grammar in [`editors/vscode/`](editors/vscode/)) |
+| `rain audit [--json] [--certs] [--verify-lean] [--binary PATH] [FILE]` | Emit a deterministic Binary Trust Receipt (OS/FFI/mock/test handlers, `with Panic`, pinned `with Ffi` SHA-256s, Wuffs cert counts, and TCB boundary) |
+| `rain lock` / `diff` / `mcp` | Build-inputs-only dependency lockfile (`0644`), fail-closed semantic/capability diff, and 8-tool validated stdio MCP server |
 
 ---
 
@@ -183,6 +183,7 @@ RAIN_CC=clang UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/run_all.py
 Only essential living documents are kept in this repository (historical logs and archived spikes live in git history):
 
 - [`docs/QUICKSTART.md`](docs/QUICKSTART.md) — 5-minute install, 15-minute walkthrough, FFI/sim guide, and honest Known Limits.
+- [`docs/AGENT_SPEC.md`](docs/AGENT_SPEC.md) — Compact `< 4k`-token CI-compiled Rain authoring specification for AI coding agents.
 - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — Explicit Guarantee-vs-Evidence matrix, Stage-0 TCB boundary, and non-guarantees.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) — 7-language head-to-head benchmarks (Rain vs C17, C++20, Rust, Zig, Go, Blood) on portable `x86-64`, `x86-64-v3`, and CLI DX with full methodology and caveats.
 - [`docs/REFERENCE.md`](docs/REFERENCE.md) — Current Rain syntax, static semantics, runtime capabilities, and `std/` contract.

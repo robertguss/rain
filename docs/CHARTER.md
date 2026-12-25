@@ -48,7 +48,7 @@ Rain is an experimental, pre-1.0 **native systems programming language** targeti
 ### Pillar 6 — Verification Gates & Repository Hygiene
 - **Stage-0 reference compiler (`src/`):** Clean, zero-dependency C17 following [`docs/STYLE.md`](STYLE.md) and tested under ASan + UBSan + TSan.
 - **Syntax oracle (`grammar/rain.y`):** Non-normative GNU Bison 3.8+ IELR(1) conflict-freedom oracle (`%expect 0` shift/reduce and reduce/reduce conflicts) verified via differential parse parity against `rainc`'s normative zero-dependency hand-written C17 parser (`src/parse.c`) in `grammar/check_grammar.py`.
-- **Hardened Lean `v4.36.0` & TLA+ gates (`formal/`):** Zero `sorry`, `-DwarningAsError=true -DautoImplicit=false`, `propext`-only axioms, SHA-256 definition locks and tamper tests in `formal/kernel_check.py` (`38` locked theorems: `33` core proofs + `5` structural lemmas, plus additive Phase 1A/1B proofs), 128-bit multi-module `--emit-certs` (`arith_safe`, `bounded_arith_safe`, `width_fits`, `index_bounds`, `subslice_bounds`) with `R902` site completeness, plus two TLC models with `4` negative ablations in `formal/tla/`. Formal proofs verify abstract models and per-site `--emit-certs` deductions; the C17 compiler and runtime remain in the TCB.
+- **Hardened Lean `v4.36.0` & TLA+ gates (`formal/`):** Zero `sorry`, `-DwarningAsError=true -DautoImplicit=false`, `propext`-only axioms, SHA-256 definition locks and tamper tests in `formal/kernel_check.py` (`44` locked theorems: `39` core proofs + `5` structural lemmas, `207` locked defs, `20` tamper checks), 128-bit multi-module `--emit-certs` (`arith_safe`, `bounded_arith_safe`, `width_fits`, `index_bounds`, `subslice_bounds`) with `R902` site completeness and `5/5` provenance tamper checks, plus two TLC models with `4` negative ablations in `formal/tla/`. Formal proofs verify abstract models and per-site `--emit-certs` deductions; the C17 compiler and runtime remain in the TCB.
 - **Comments policy:** Single-form `//` line comments are valid Rain syntax for external users (`/*`, `#`, `--` are illegal). Passing `--forbid-comments` rejects `//` and is strictly enforced across 100% of this repository (`src/`, `runtime/`, `tools/`, `grammar/`, `formal/`, `examples/`, `std/`, `benchmarks/`, `site/`, `tests/`), keeping rationale in Markdown docs, executable assertions, and git commits.
 
 ---
@@ -61,6 +61,6 @@ Rain uses **unbounded pre-1.0 Semantic Versioning (`0.<minor>.<patch>`)** modele
 - **Release cadence:**
   - `0.<minor>.0` marks major architectural milestones.
   - `0.<minor>.<patch>` covers incremental fixes, soundness patches, tooling updates, and non-milestone slices.
-  - Unreleased development commits carry a `-dev` suffix between tagged releases (current release: `0.13.0`).
+  - Unreleased development commits carry a `-dev` suffix between tagged releases (current release: `0.14.0`).
 - **Single source of truth:** `RAIN_VERSION` in [`tools/rain.py`](../tools/rain.py) is the sole canonical version string shared across `rain version`, `rain lsp`, and `rain mcp`.
 - **`1.0.0` graduation gate:** `1.0.0` is never an automatic bump. It requires explicit human sign-off once soundness, runtime resilience, standard library APIs, and external-user stability are proven over time.

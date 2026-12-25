@@ -51,7 +51,7 @@ def count_tamper_checks() -> int:
 def read_rain_version() -> str:
     txt = (REPO_ROOT / "tools" / "rain.py").read_text(encoding="utf-8")
     m = re.search(r'^RAIN_VERSION\s*=\s*"([^"]+)"', txt, re.MULTILINE)
-    return m.group(1) if m else "0.14.0-dev"
+    return m.group(1) if m else "0.14.0"
 
 
 def collect_metrics() -> Dict[str, str]:

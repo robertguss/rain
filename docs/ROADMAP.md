@@ -1,6 +1,6 @@
 # Rain Roadmap (Completed `0.9`–`0.12` Remediation & Dogfooding Record)
 
-This document records the completed macro remediation and dogfooding roadmap through Rain `0.12.0` (current release `0.13.0`, unbounded pre-1.0 SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). For active `0.13+` general-purpose language, FFI, `std/`, and WASI milestones, see **[`docs/STRATEGIC_ROADMAP.md`](STRATEGIC_ROADMAP.md)**. Historical phase logs, pressure-test reports, and pre-Stage-0 spikes remain available in git history.
+This document records the completed macro remediation and dogfooding roadmap through Rain `0.12.0` (current release `0.14.0`, unbounded pre-1.0 SemVer per [`docs/CHARTER.md`](CHARTER.md#3-versioning-policy)). For active `0.13+` general-purpose language, FFI, `std/`, and WASI milestones, see **[`docs/STRATEGIC_ROADMAP.md`](STRATEGIC_ROADMAP.md)**. Historical phase logs, pressure-test reports, and pre-Stage-0 spikes remain available in git history.
 
 **Execution rule:** Each phase below receives its own deep-dive `/plan` before execution. No phase closes until its exit gates pass with automated positive and negative verification, and living docs (`README.md`, `AGENTS.md`, `docs/CHARTER.md`, `docs/REFERENCE.md`, `docs/STYLE.md`, `docs/ROADMAP.md`) are updated to match the resulting code.
 

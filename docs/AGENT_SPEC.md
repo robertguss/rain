@@ -1,10 +1,10 @@
-# Rain Agent Spec (`0.14.0-dev`)
+# Rain Agent Spec (`0.14.0`)
 
 Compact, CI-compiled authoring contract for AI agents. Do NOT hand-edit; regenerate with `python3 -B tools/build_agent_spec.py --write`.
 
 ## 1. Low-Token Workflow & Toolchain
 
-- **Version / Targets:** `rain 0.14.0-dev`; targets: `native`, `wasm32-wasip1`, `wasm32-unknown-unknown`.
+- **Version / Targets:** `rain 0.14.0`; targets: `native`, `wasm32-wasip1`, `wasm32-unknown-unknown`.
 - **Zero-comment source rule:** Never write `//` or `/*` comments in `.rain` files (`rain format --check --forbid-comments` enforces this).
 - **Discover one API without dumping whole modules:**
   - `rain doc --symbol NAME std.Mod --json` (exact signature, fields, variants, effects)

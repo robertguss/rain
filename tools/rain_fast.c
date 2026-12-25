@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 #ifndef RAIN_FAST_VERSION_STR
-#define RAIN_FAST_VERSION_STR "rain 0.14.0-dev"
+#define RAIN_FAST_VERSION_STR "rain 0.14.0"
 #endif
 
 enum {

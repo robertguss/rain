@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Operational rules for AI agents collaborating on Rain (`0.14.0-dev`).
+Operational rules for AI agents collaborating on Rain (`0.14.0`).
 
 ## Start Here (Low-Token Context)
 
