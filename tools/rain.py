@@ -1,16 +1,13 @@
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import pathlib
 import platform
 import re
-import shlex
 import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 import tomllib
 from typing import Any, Dict, List, Set, Tuple
 
@@ -143,6 +140,8 @@ def resolve_layout() -> Tuple[
 
 PREFIX_ROOT, REPO_ROOT, STD_DIR, SRC_DIR, RUNTIME_DIR = resolve_layout()
 PREBUILT_RAINC = PREFIX_ROOT / "libexec" / "rain" / "rainc"
+PREBUILT_RAIN_FAST = PREFIX_ROOT / "libexec" / "rain" / "rain-fast"
+FAST_CLI_SRC = SRC_DIR / "rain_fast.c"
 PREBUILT_RT_DEV = PREFIX_ROOT / "libexec" / "rain" / "librain_rt_dev.a"
 PREBUILT_RT_REL = PREFIX_ROOT / "libexec" / "rain" / "librain_rt_rel.a"
 PREBUILT_RT_CORE_DEV = PREFIX_ROOT / "libexec" / "rain" / "librain_rt_core_dev.a"
@@ -554,6 +553,8 @@ def _archive_c_units(
             return str(obj)
 
         jobs = max(1, min(len(c_names), os.cpu_count() or 4))
+        from concurrent.futures import ThreadPoolExecutor
+
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             objs = list(pool.map(compile_unit, c_names))
         a_tmp.unlink(missing_ok=True)
@@ -1049,6 +1050,8 @@ def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
                 return str(obj)
 
             jobs = max(1, min(len(c_srcs), os.cpu_count() or 4))
+            from concurrent.futures import ThreadPoolExecutor
+
             with ThreadPoolExecutor(max_workers=jobs) as pool:
                 objs = list(pool.map(compile_src, c_srcs))
             res = subprocess.run(
@@ -1063,8 +1066,192 @@ def ensure_rainc(root: pathlib.Path, sanitize: bool = False) -> pathlib.Path:
         finally:
             tmp.unlink(missing_ok=True)
             shutil.rmtree(obj_dir, ignore_errors=True)
+    if not sanitize:
+        ensure_rain_fast(root)
     enforce_lru(root, {f"toolchain/{bin_path.name}"})
     return bin_path
+
+
+def fast_fnv128_hex(data: bytes) -> str:
+    h1 = 14695981039346656037
+    h2 = 7809847782465536322
+    mask = (1 << 64) - 1
+    for b in data:
+        h1 = ((h1 ^ b) * 1099511628211) & mask
+        h2 = ((h2 ^ (b ^ 0x5A)) * 1099511628211) & mask
+    return f"{h1:016x}{h2:016x}"
+
+
+def fast_imports_hash(path: pathlib.Path) -> str:
+    raw = path.read_bytes()
+    h1 = 14695981039346656037
+    h2 = 7809847782465536322
+    mask = (1 << 64) - 1
+    for line in raw.splitlines():
+        s = line.lstrip(b" \t")
+        if len(s) >= 7 and s[:6] == b"import" and s[6:7] in (b" ", b"\t"):
+            trimmed = s.rstrip(b" \t\r\n") + b"\n"
+            for b in trimmed:
+                h1 = ((h1 ^ b) * 1099511628211) & mask
+                h2 = ((h2 ^ (b ^ 0x5A)) * 1099511628211) & mask
+    return f"{h1:016x}{h2:016x}"
+
+
+def ensure_rain_fast(root: pathlib.Path) -> None:
+    if PREBUILT_RAIN_FAST.is_file() and os.access(PREBUILT_RAIN_FAST, os.X_OK):
+        return
+    if not FAST_CLI_SRC.is_file():
+        return
+    tc_dir = root / "toolchain"
+    tc_dir.mkdir(parents=True, exist_ok=True)
+    out = tc_dir / "rain-fast"
+    self_py = pathlib.Path(__file__).resolve()
+    try:
+        if out.is_file() and os.access(out, os.X_OK):
+            om = out.stat().st_mtime_ns
+            if om >= FAST_CLI_SRC.stat().st_mtime_ns and om >= self_py.stat().st_mtime_ns:
+                return
+    except OSError:
+        pass
+    cc = find_cc()
+    tmp = tc_dir / f".rain-fast.{os.getpid()}.tmp"
+    vstr = version_string()
+    res = subprocess.run(
+        [
+            cc,
+            "-std=c17",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f'-DRAIN_FAST_VERSION_STR="{vstr}"',
+            str(FAST_CLI_SRC),
+            "-o",
+            str(tmp),
+        ],
+        text=True,
+        capture_output=True,
+    )
+    if res.returncode == 0:
+        tmp.replace(out)
+    else:
+        tmp.unlink(missing_ok=True)
+
+
+def _fast_watch_line(p: pathlib.Path) -> str | None:
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    sec = st.st_mtime_ns // 1_000_000_000
+    nsec = st.st_mtime_ns % 1_000_000_000
+    return f"WATCH {sec} {nsec} {st.st_size} {p}"
+
+
+def _fast_manifest_lines(entry_resolved: pathlib.Path) -> List[str]:
+    lines: List[str] = []
+    seen_dirs: Set[pathlib.Path] = set()
+    for base in (entry_resolved.parent, pathlib.Path.cwd().resolve()):
+        cur = base
+        while True:
+            if cur in seen_dirs:
+                break
+            seen_dirs.add(cur)
+            for name in ("rain.toml", "rain.lock", "rain.ffi.json"):
+                cand = cur / name
+                wl = _fast_watch_line(cand)
+                lines.append(wl if wl is not None else f"ABSENT {cand}")
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    return lines
+
+
+def _write_stamp_atomic(path: pathlib.Path, lines: List[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def write_fast_check_stamp(
+    root: pathlib.Path,
+    rainc: pathlib.Path,
+    entry_resolved: pathlib.Path,
+    dep_mods: List[pathlib.Path],
+    iface_paths: List[pathlib.Path],
+    forbid_comments: bool,
+) -> None:
+    cc_env = os.environ.get("RAIN_CC") or "default"
+    fbit = "1" if forbid_comments else "0"
+    key = fast_fnv128_hex(f"chk\n{entry_resolved}\n{fbit}\n{cc_env}".encode())
+    lines = [
+        "V1",
+        "KIND chk",
+        f"PREFIX {PREFIX_ROOT}",
+        f"ENTRY {entry_resolved}",
+        f"FORBID {fbit}",
+        f"CC {cc_env}",
+        f"RAINC {rainc}",
+        f"IMPHASH {fast_imports_hash(entry_resolved)}",
+    ]
+    for ip in iface_paths:
+        lines.append(f"IFACE {ip}")
+    watch_paths: List[pathlib.Path] = [rainc] + dep_mods + iface_paths
+    if SRC_DIR.is_dir():
+        watch_paths.extend(p for p in SRC_FILES if p.is_file())
+    for wp in watch_paths:
+        wl = _fast_watch_line(wp)
+        if wl is None:
+            return
+        lines.append(wl)
+    lines.extend(_fast_manifest_lines(entry_resolved))
+    _write_stamp_atomic(root / "fast_stamps" / f"chk-{key}.stamp", lines)
+
+
+def write_fast_build_stamp(
+    root: pathlib.Path,
+    rainc: pathlib.Path,
+    entry_resolved: pathlib.Path,
+    order: List[pathlib.Path],
+    bin_path: pathlib.Path,
+    out_path: pathlib.Path | None,
+    release: bool,
+    cpu: str,
+    forbid_comments: bool,
+) -> None:
+    cc_env = os.environ.get("RAIN_CC") or "default"
+    rbit = "1" if release else "0"
+    fbit = "1" if forbid_comments else "0"
+    out_real = str(out_path.resolve()) if out_path is not None else "-"
+    key_s = f"bld\n{entry_resolved}\n{rbit}\n{cpu}\n{fbit}\n{out_real}\n{cc_env}"
+    key = fast_fnv128_hex(key_s.encode())
+    lines = [
+        "V1",
+        "KIND bld",
+        f"PREFIX {PREFIX_ROOT}",
+        f"ENTRY {entry_resolved}",
+        f"REL {rbit}",
+        f"CPU {cpu}",
+        f"FORBID {fbit}",
+        f"OUT {out_real}",
+        f"CC {cc_env}",
+        f"BIN {bin_path}",
+    ]
+    watch_paths: List[pathlib.Path] = [rainc, bin_path] + order
+    if out_path is not None:
+        watch_paths.append(out_path.resolve())
+    if SRC_DIR.is_dir():
+        watch_paths.extend(p for p in SRC_FILES if p.is_file())
+    if RUNTIME_DIR.is_dir():
+        watch_paths.extend(p for p in RUNTIME_FILES if p.is_file())
+    for wp in watch_paths:
+        wl = _fast_watch_line(wp)
+        if wl is None:
+            return
+        lines.append(wl)
+    lines.extend(_fast_manifest_lines(entry_resolved))
+    _write_stamp_atomic(root / "fast_stamps" / f"bld-{key}.stamp", lines)
 
 
 def strip_line_comments(text: str) -> str:
@@ -1671,6 +1858,8 @@ def ffi_pkg_options(spec: dict) -> Tuple[List[str], List[str], str]:
     versions: List[str] = []
     if packages:
         try:
+            import shlex
+
             flags = shlex.split(query_pkg_config(["--cflags", "--libs"], packages))
         except ValueError as exc:
             ffi_error(f"invalid FFI pkg-config output: {exc}")
@@ -2852,11 +3041,12 @@ def run_check(
     order, deps_map = collect_module_order(src_path)
     entry_resolved = src_path.resolve()
     iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
-    cert_dir_ctx = (
-        tempfile.TemporaryDirectory(prefix="rain-certs-")
-        if emit_certs is not None
-        else None
-    )
+    if emit_certs is not None:
+        import tempfile
+
+        cert_dir_ctx = tempfile.TemporaryDirectory(prefix="rain-certs-")
+    else:
+        cert_dir_ctx = None
     merged_certs: List[Dict[str, object]] = []
     try:
         cert_tmp = pathlib.Path(cert_dir_ctx.name) if cert_dir_ctx is not None else None
@@ -2889,8 +3079,14 @@ def run_check(
         entry_cert = cert_tmp / "entry.certs.json" if cert_tmp is not None else None
         if entry_cert is not None:
             c_args += ["--emit-certs", str(entry_cert)]
-        for d in transitive_deps(entry_resolved, deps_map):
-            c_args += ["-I", str(iface_cache[d][0])]
+        entry_ifaces = [iface_cache[d][0] for d in transitive_deps(entry_resolved, deps_map)]
+        for ip in entry_ifaces:
+            c_args += ["-I", str(ip)]
+        if emit_certs is None:
+            dep_mods = [m for m in order if m != entry_resolved]
+            write_fast_check_stamp(
+                root, rainc, entry_resolved, dep_mods, entry_ifaces, forbid_comments
+            )
         c_args.append(str(src_path))
         result = subprocess.run(c_args).returncode
         if result == 0 and emit_certs is not None and entry_cert is not None:
@@ -3452,8 +3648,20 @@ def main() -> int:
         if out_path:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(b, out_path)
+            if not sanitize and ffi_manifest is None and target == "native":
+                order, _ = collect_module_order(src_path)
+                write_fast_build_stamp(
+                    root, rainc, src_path.resolve(), order, b, out_path,
+                    release, cpu, forbid_comments,
+                )
             print(f"BUILT {out_path}")
         else:
+            if not sanitize and ffi_manifest is None and target == "native":
+                order, _ = collect_module_order(src_path)
+                write_fast_build_stamp(
+                    root, rainc, src_path.resolve(), order, b, None,
+                    release, cpu, forbid_comments,
+                )
             print(f"BUILT {b}")
         return 0
     if cmd == "run":
@@ -3469,6 +3677,12 @@ def main() -> int:
             target=target,
             cpu=cpu,
         )
+        if not sanitize and ffi_manifest is None and target == "native":
+            order, _ = collect_module_order(src_path)
+            write_fast_build_stamp(
+                root, rainc, src_path.resolve(), order, b, None,
+                release, cpu, forbid_comments,
+            )
         exec_cmd = wasm_exec_cmd(b, prog_args) if is_wasm_target(target) else ([str(b)] + prog_args)
         return subprocess.run(exec_cmd).returncode
     print(f"unknown subcommand '{cmd}'", file=sys.stderr)
