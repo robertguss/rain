@@ -78,9 +78,24 @@ def build_module_doc(
             entry["fields"] = list(sym["fields"])
         if "variants" in sym:
             entry["variants"] = list(sym["variants"])
+        if "methods" in sym:
+            entry["methods"] = list(sym["methods"])
+        if "value" in sym:
+            entry["value"] = sym["value"]
         grouped[bucket].append(entry)
     for bucket in grouped.values():
         bucket.sort(key=lambda item: (item["line"], item["name"]))
+    impls_out: List[Dict[str, Any]] = []
+    for im in info.get("impls", []):
+        if not im.get("exported", False):
+            continue
+        impls_out.append({
+            "trait": im.get("trait", ""),
+            "target": im.get("target", ""),
+            "derived": bool(im.get("derived", False)),
+            "methods": list(im.get("methods", [])),
+        })
+    impls_out.sort(key=lambda item: (item["target"], item["trait"]))
     doc = {
         "module": info.get("module") or src_path.stem,
         "file": str(src_path),
@@ -89,6 +104,7 @@ def build_module_doc(
         "traits": grouped["traits"],
         "consts": grouped["consts"],
         "functions": grouped["functions"],
+        "impls": impls_out,
     }
     return doc, []
 
@@ -106,13 +122,26 @@ def render_module_markdown(doc: Dict[str, Any]) -> str:
         for item in items:
             effs = item["effects"]
             eff_text = f" — effects: `{', '.join(effs)}`" if effs else ""
-            lines.append(f"- `{item['signature']}` (line {item['line']}){eff_text}")
+            val_text = f" = `{item['value']}`" if "value" in item else ""
+            lines.append(f"- `{item['signature']}`{val_text} (line {item['line']}){eff_text}")
             for field in item.get("fields", []):
                 lines.append(f"  - `{field['name']}: {field['type']}`")
             for var in item.get("variants", []):
                 payload = var.get("payload", [])
                 vsig = f"{var['name']}({', '.join(payload)})" if payload else var["name"]
                 lines.append(f"  - `{vsig}`")
+            for meth in item.get("methods", []):
+                lines.append(f"  - `{meth['signature']}`")
+        lines.append("")
+    if doc.get("impls"):
+        any_section = True
+        lines.append("## Implementations")
+        lines.append("")
+        for im in doc["impls"]:
+            tag = " (derived)" if im.get("derived") else ""
+            lines.append(f"- `impl {im['trait']} for {im['target']}`{tag}")
+            for meth in im.get("methods", []):
+                lines.append(f"  - `{meth['signature']}`")
         lines.append("")
     if not any_section:
         lines.append("_No public symbols exported._")

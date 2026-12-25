@@ -55,6 +55,7 @@ typedef struct {
     const EnumDef *ed;
     const TraitDef *td;
     const FnDef *fn;
+    const FnDef *cfn;
     const ConstDef *cd;
 } SymMeta;
 
@@ -72,7 +73,21 @@ static void print_type_ref_chars(const TypeRef *ty, uint32_t depth) {
         }
         fputs(") -> ", stdout);
         print_type_ref_chars(sig->ret_type, depth + 1u);
-        if ((sig->effects & EFF_PANIC) != 0u) { fputs(" with Panic", stdout); }
+        if (sig->effects != 0u || sig->uses_cown_sync) {
+            fputs(" with ", stdout);
+            bool first = true;
+            for (const RainEffect *e = RAIN_EFFECTS; e->name != NULL; e++) {
+                if ((sig->effects & e->bit) != 0u) {
+                    if (!first) { fputs(" + ", stdout); }
+                    json_print_chars(e->name, strlen(e->name));
+                    first = false;
+                }
+            }
+            if (sig->uses_cown_sync) {
+                if (!first) { fputs(" + ", stdout); }
+                fputs("CownSync", stdout);
+            }
+        }
         return;
     }
     if (is_array_type(ty)) {
@@ -95,22 +110,58 @@ static void print_type_ref_chars(const TypeRef *ty, uint32_t depth) {
     }
 }
 
-static void print_fn_sig_chars(const FnDef *fn) {
+static void print_fn_generics_chars(const FnDef *fn) {
+    if (fn->type_param_count == 0u && fn->region_param_count == 0u) { return; }
+    putchar('[');
+    bool first = true;
+    for (uint32_t t = 0u; t < fn->type_param_count; t++) {
+        if (!first) { fputs(", ", stdout); }
+        first = false;
+        json_print_chars(fn->type_params[t], strlen(fn->type_params[t]));
+        if (fn->type_bound_count[t] > 0u) {
+            fputs(": ", stdout);
+            for (uint32_t b = 0u; b < fn->type_bound_count[t]; b++) {
+                if (b > 0u) { fputs(" + ", stdout); }
+                json_print_chars(fn->type_bounds[t][b], strlen(fn->type_bounds[t][b]));
+            }
+        }
+    }
+    for (uint32_t r = 0u; r < fn->region_param_count; r++) {
+        if (!first) { fputs(", ", stdout); }
+        first = false;
+        json_print_chars(fn->region_params[r], strlen(fn->region_params[r]));
+    }
+    putchar(']');
+}
+
+static void print_fn_sig_chars_ext(const FnDef *fn, const FnDef *cfn) {
     assert(fn != NULL);
+    const FnDef *meta = cfn != NULL ? cfn : fn;
+    if (fn->is_export) { fputs("export ", stdout); }
+    else if (fn->is_extern) { fputs("extern ", stdout); }
     fputs("fn ", stdout);
     json_print_chars(fn->name, strlen(fn->name));
+    print_fn_generics_chars(fn);
     putchar('(');
     for (uint32_t k = 0u; k < fn->param_count; k++) {
         if (k > 0u) { fputs(", ", stdout); }
-        if (fn->params[k].mode == MODE_READ) { fputs("read ", stdout); }
-        else if (fn->params[k].mode == MODE_INOUT) { fputs("inout ", stdout); }
-        else if (fn->params[k].mode == MODE_TAKE) { fputs("take ", stdout); }
+        if (fn->params[k].mode == MODE_READ) { fputs("read", stdout); }
+        else if (fn->params[k].mode == MODE_INOUT) { fputs("inout", stdout); }
+        else { fputs("take", stdout); }
+        if (fn->params[k].mode_region[0] != '\0') {
+            putchar('[');
+            json_print_chars(fn->params[k].mode_region, strlen(fn->params[k].mode_region));
+            putchar(']');
+        }
+        putchar(' ');
         print_type_ref_chars(fn->params[k].type_ref, 0u);
     }
     fputs(") -> ", stdout);
     if (fn->ret_type != NULL) { print_type_ref_chars(fn->ret_type, 0u); }
     else { fputs("Unit", stdout); }
-    if (fn->effects != 0u) {
+    bool sync_out = meta->uses_cown_sync || meta->param_sync_mask != 0u;
+    bool esc_out = meta->param_escape_mask != 0u;
+    if (fn->effects != 0u || sync_out || meta->uses_scope || esc_out) {
         fputs(" with ", stdout);
         bool first = true;
         for (const RainEffect *e = RAIN_EFFECTS; e->name != NULL; e++) {
@@ -120,6 +171,51 @@ static void print_fn_sig_chars(const FnDef *fn) {
                 first = false;
             }
         }
+        if (sync_out) {
+            if (!first) { fputs(", ", stdout); }
+            fputs("CownSync", stdout);
+            first = false;
+        }
+        if (meta->uses_scope) {
+            if (!first) { fputs(", ", stdout); }
+            fputs("TaskScope", stdout);
+            first = false;
+        }
+        if (esc_out) {
+            if (!first) { fputs(", ", stdout); }
+            printf("FnEscape_%llx", (unsigned long long)meta->param_escape_mask);
+        }
+    }
+}
+
+static void print_fn_sig_chars(const FnDef *fn) {
+    print_fn_sig_chars_ext(fn, fn);
+}
+
+static const char *const_binop_str(TokKind op) {
+    switch (op) {
+        case TK_PLUS: return "+";
+        case TK_MINUS: return "-";
+        case TK_STAR: return "*";
+        case TK_SLASH: return "/";
+        case TK_PERCENT: return "%";
+        case TK_PLUS_WRAP: return "+%";
+        case TK_MINUS_WRAP: return "-%";
+        case TK_STAR_WRAP: return "*%";
+        case TK_SHL: return "<<";
+        case TK_SHR: return ">>";
+        case TK_AMP: return "&";
+        case TK_PIPE: return "|";
+        case TK_CARET: return "^";
+        case TK_EQEQ: return "==";
+        case TK_BANGEQ: return "!=";
+        case TK_LT: return "<";
+        case TK_LE: return "<=";
+        case TK_GT: return ">";
+        case TK_GE: return ">=";
+        case TK_AND: return "and";
+        case TK_OR: return "or";
+        default: return "?";
     }
 }
 
@@ -156,7 +252,7 @@ static void print_const_expr_chars(const Expr *e, uint32_t d) {
     } else if (e->kind == EX_BINARY) {
         putchar('(');
         print_const_expr_chars(e->u.binary.lhs, d + 1u);
-        printf(" %d ", (int)e->u.binary.op);
+        printf(" %s ", const_binop_str(e->u.binary.op));
         print_const_expr_chars(e->u.binary.rhs, d + 1u);
         putchar(')');
     }
@@ -271,8 +367,15 @@ static void print_symbol(RefWalker *rw, TokKind kw, const char *kind, const char
     fputs("\",\"effects\":", stdout);
     print_effects_array(fn != NULL ? fn->effects : 0u);
     if (fn != NULL) {
-        printf(",\"extern\":%s,\"c_export\":%s",
-               fn->is_extern ? "true" : "false", fn->is_export ? "true" : "false");
+        const FnDef *cfn = meta.cfn != NULL ? meta.cfn : fn;
+        bool csync = cfn->uses_cown_sync || cfn->param_sync_mask != 0u;
+        printf(",\"extern\":%s,\"c_export\":%s,\"cown_sync\":%s,\"uses_scope\":%s"
+               ",\"param_escape_mask\":%llu,\"canonical_sig\":\"",
+               fn->is_extern ? "true" : "false", fn->is_export ? "true" : "false",
+               csync ? "true" : "false", cfn->uses_scope ? "true" : "false",
+               (unsigned long long)cfn->param_escape_mask);
+        print_fn_sig_chars_ext(fn, cfn);
+        putchar('"');
     }
     if (meta.sd != NULL) {
         printf(",\"extern\":%s", meta.sd->kind == SK_EXTERN ? "true" : "false");
@@ -323,23 +426,35 @@ static void print_selected_symbol(RefWalker *rw, bool imported, TokKind kw, cons
     }
 }
 
+static const FnDef *find_checked_fn(const Program *checked, const FnDef *fn) {
+    if (checked == NULL || fn == NULL) { return fn; }
+    for (uint32_t i = 0u; i < checked->fn_count; i++) {
+        const FnDef *cand = &checked->fns[i];
+        if (strcmp(cand->name, fn->name) == 0 &&
+            strcmp(cand->origin_module, fn->origin_module) == 0) {
+            return cand;
+        }
+    }
+    return fn;
+}
+
 static void print_symbols(RefWalker *rw, const Program *checked, bool imported) {
     const Program *p = rw->prog;
     for (uint32_t i = 0u; i < p->struct_count; i++) {
         const StructDef *s = &p->structs[i];
-        SymMeta m = {s, NULL, NULL, NULL, NULL};
+        SymMeta m = {s, NULL, NULL, NULL, NULL, NULL};
         print_selected_symbol(rw, imported, TK_STRUCT, "struct", s->name, s->origin_module,
                               s->line, s->is_pub, m);
     }
     for (uint32_t i = 0u; i < p->enum_count; i++) {
         const EnumDef *e = &p->enums[i];
-        SymMeta m = {NULL, e, NULL, NULL, NULL};
+        SymMeta m = {NULL, e, NULL, NULL, NULL, NULL};
         print_selected_symbol(rw, imported, TK_ENUM, "enum", e->name, e->origin_module,
                               e->line, e->is_pub, m);
     }
     for (uint32_t i = 0u; i < p->trait_count; i++) {
         const TraitDef *t = &p->traits[i];
-        SymMeta m = {NULL, NULL, t, NULL, NULL};
+        SymMeta m = {NULL, NULL, t, NULL, NULL, NULL};
         print_selected_symbol(rw, imported, TK_TRAIT, "trait", t->name, t->origin_module,
                               t->line, t->is_pub, m);
     }
@@ -347,14 +462,14 @@ static void print_symbols(RefWalker *rw, const Program *checked, bool imported) 
         const ConstDef *c = &p->consts[i];
         const ConstDef *ev = (checked != NULL && i < checked->const_count)
             ? &checked->consts[i] : c;
-        SymMeta m = {NULL, NULL, NULL, NULL, ev};
+        SymMeta m = {NULL, NULL, NULL, NULL, NULL, ev};
         print_selected_symbol(rw, imported, TK_CONST, "const", c->name, c->origin_module,
                               c->line, c->is_pub, m);
     }
     for (uint32_t i = 0u; i < p->fn_count; i++) {
         const FnDef *f = &p->fns[i];
         bool exported = f->is_pub && !f->is_extern && strcmp(f->name, "main") != 0;
-        SymMeta m = {NULL, NULL, NULL, f, NULL};
+        SymMeta m = {NULL, NULL, NULL, f, find_checked_fn(checked, f), NULL};
         print_selected_symbol(rw, imported, TK_FN, "function", f->name, f->origin_module,
                               f->line, exported, m);
     }
@@ -740,128 +855,207 @@ static void print_impls_json(const Program *p) {
     print_unexpanded_derives(p, &first);
 }
 
-static void walk_stmts_handlers(Stmt **stmts, uint32_t cnt, const char *owner,
-                                bool *first, uint32_t d);
+typedef struct {
+    const char *owner;
+    bool in_test;
+    bool want_stdout;
+    bool *first;
+} AuditWalk;
 
-static void walk_expr_handlers(const Expr *e, const char *owner, bool *first, uint32_t d) {
-    if (e == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
-    if (e->kind == EX_ISOLATE) {
-        walk_stmts_handlers(e->u.isolate_ex.body, e->u.isolate_ex.body_count,
-                            owner, first, d + 1u);
-    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
-        walk_stmts_handlers(e->u.closure->body, e->u.closure->body_count,
-                            owner, first, d + 1u);
+static bool is_ambient_print_name(const char *s) {
+    return strcmp(s, "print_int") == 0 || strcmp(s, "print_u64") == 0 ||
+           strcmp(s, "print_float") == 0 || strcmp(s, "print_f32") == 0;
+}
+
+static void walk_stmts_audit(Stmt **stmts, uint32_t cnt, const AuditWalk *aw, uint32_t d);
+static void walk_expr_audit(const Expr *e, const AuditWalk *aw, uint32_t d);
+
+static void walk_expr_audit_list(const Expr *e, const AuditWalk *aw, uint32_t d) {
+    if (e->kind == EX_CALL) {
+        if (aw->want_stdout && e->u.call.callee_mod[0] == '\0' &&
+            is_ambient_print_name(e->u.call.callee)) {
+            if (!*aw->first) { putchar(','); }
+            *aw->first = false;
+            fputs("{\"owner\":", stdout);
+            json_print_string(aw->owner);
+            fputs(",\"builtin\":", stdout);
+            json_print_string(e->u.call.callee);
+            printf(",\"line\":%u,\"in_test\":%s}", e->line, aw->in_test ? "true" : "false");
+        }
+        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
+            walk_expr_audit(e->u.call.args[i].expr, aw, d + 1u);
+        }
+    } else if (e->kind == EX_STRUCT_LIT) {
+        for (uint32_t i = 0u; i < e->u.slit.init_count; i++) {
+            walk_expr_audit(e->u.slit.inits[i].value, aw, d + 1u);
+        }
+    } else if (e->kind == EX_ENUM_LIT) {
+        for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
+            walk_expr_audit(e->u.elit.args[i], aw, d + 1u);
+        }
+    } else if (e->kind == EX_ARRAY_LIT) {
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            walk_expr_audit(e->u.array_lit.elems[i], aw, d + 1u);
+        }
     } else if (e->kind == EX_WHEN) {
         for (uint32_t i = 0u; i < e->u.when_ex.arm_count; i++) {
-            walk_stmts_handlers(e->u.when_ex.arms[i].body,
-                                e->u.when_ex.arms[i].body_count, owner, first, d + 1u);
+            walk_stmts_audit(e->u.when_ex.arms[i].body,
+                             e->u.when_ex.arms[i].body_count, aw, d + 1u);
         }
-    } else if (e->kind == EX_CALL) {
-        for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
-            walk_expr_handlers(e->u.call.args[i].expr, owner, first, d + 1u);
-        }
-    } else if (e->kind == EX_TRY || e->kind == EX_OK || e->kind == EX_ERR) {
-        walk_expr_handlers(e->u.wrap.inner, owner, first, d + 1u);
-    } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
-        Stmt *bs = e->u.branch_stmt;
-        walk_stmts_handlers(&bs, 1u, owner, first, d + 1u);
     }
 }
 
-static void walk_stmt_handlers_extra(const Stmt *st, const char *owner,
-                                     bool *first, uint32_t d) {
+static void walk_expr_audit(const Expr *e, const AuditWalk *aw, uint32_t d) {
+    if (e == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
+    switch (e->kind) {
+        case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_UNIT: case EX_STR:
+        case EX_TYPE_ARG: case EX_VAR: case EX_FN_REF:
+            return;
+        case EX_FIELD: walk_expr_audit(e->u.field.base, aw, d + 1u); return;
+        case EX_INDEX:
+            walk_expr_audit(e->u.index_expr.base, aw, d + 1u);
+            walk_expr_audit(e->u.index_expr.index, aw, d + 1u);
+            return;
+        case EX_SUBSLICE:
+            walk_expr_audit(e->u.subslice.base, aw, d + 1u);
+            walk_expr_audit(e->u.subslice.start, aw, d + 1u);
+            walk_expr_audit(e->u.subslice.end, aw, d + 1u);
+            return;
+        case EX_UNARY: walk_expr_audit(e->u.unary.operand, aw, d + 1u); return;
+        case EX_BINARY:
+            walk_expr_audit(e->u.binary.lhs, aw, d + 1u);
+            walk_expr_audit(e->u.binary.rhs, aw, d + 1u);
+            return;
+        case EX_ARRAY_REPEAT:
+            walk_expr_audit(e->u.array_repeat.value, aw, d + 1u);
+            walk_expr_audit(e->u.array_repeat.count_expr, aw, d + 1u);
+            return;
+        case EX_TRY: case EX_OK: case EX_ERR:
+            walk_expr_audit(e->u.wrap.inner, aw, d + 1u);
+            return;
+        case EX_ISOLATE:
+            walk_stmts_audit(e->u.isolate_ex.body, e->u.isolate_ex.body_count, aw, d + 1u);
+            return;
+        case EX_CLOSURE:
+            if (e->u.closure != NULL) {
+                walk_stmts_audit(e->u.closure->body, e->u.closure->body_count, aw, d + 1u);
+            }
+            return;
+        case EX_IF: case EX_MATCH:
+            if (e->u.branch_stmt != NULL) {
+                Stmt *bs = e->u.branch_stmt;
+                walk_stmts_audit(&bs, 1u, aw, d + 1u);
+            }
+            return;
+        case EX_CALL: case EX_STRUCT_LIT: case EX_ENUM_LIT:
+        case EX_ARRAY_LIT: case EX_WHEN:
+            walk_expr_audit_list(e, aw, d);
+            return;
+    }
+}
+
+static void walk_stmt_audit_ctrl(const Stmt *st, const AuditWalk *aw, uint32_t d) {
     if (st->kind == ST_HANDLE) {
-        if (!*first) { putchar(','); }
-        *first = false;
-        fputs("{\"owner\":", stdout);
-        json_print_string(owner);
-        fputs(",\"effect\":", stdout);
-        json_print_string(st->u.handle_st.effect);
-        fputs(",\"handler\":", stdout);
-        json_print_string(st->u.handle_st.handler);
-        printf(",\"line\":%u}", st->line);
-        walk_stmts_handlers(st->u.handle_st.body, st->u.handle_st.body_count,
-                            owner, first, d + 1u);
+        if (!aw->want_stdout) {
+            if (!*aw->first) { putchar(','); }
+            *aw->first = false;
+            fputs("{\"owner\":", stdout);
+            json_print_string(aw->owner);
+            fputs(",\"effect\":", stdout);
+            json_print_string(st->u.handle_st.effect);
+            fputs(",\"handler\":", stdout);
+            json_print_string(st->u.handle_st.handler);
+            printf(",\"line\":%u,\"in_test\":%s}", st->line, aw->in_test ? "true" : "false");
+        }
+        walk_stmts_audit(st->u.handle_st.body, st->u.handle_st.body_count, aw, d + 1u);
     } else if (st->kind == ST_MATCH) {
+        walk_expr_audit(st->u.match_st.scrutinee, aw, d + 1u);
         for (uint32_t i = 0u; i < st->u.match_st.arm_count; i++) {
-            walk_stmts_handlers(st->u.match_st.arms[i].body,
-                                st->u.match_st.arms[i].body_count, owner, first, d + 1u);
+            walk_stmts_audit(st->u.match_st.arms[i].body,
+                             st->u.match_st.arms[i].body_count, aw, d + 1u);
         }
     } else if (st->kind == ST_WITH) {
-        walk_expr_handlers(st->u.with_st.init, owner, first, d + 1u);
-        walk_stmts_handlers(st->u.with_st.body, st->u.with_st.body_count, owner, first, d + 1u);
+        walk_expr_audit(st->u.with_st.init, aw, d + 1u);
+        walk_stmts_audit(st->u.with_st.body, st->u.with_st.body_count, aw, d + 1u);
     } else if (st->kind == ST_WITH_COWN) {
-        walk_expr_handlers(st->u.with_cown_st.init, owner, first, d + 1u);
-        walk_stmts_handlers(st->u.with_cown_st.body, st->u.with_cown_st.body_count,
-                            owner, first, d + 1u);
+        walk_expr_audit(st->u.with_cown_st.init, aw, d + 1u);
+        walk_stmts_audit(st->u.with_cown_st.body, st->u.with_cown_st.body_count, aw, d + 1u);
     } else if (st->kind == ST_WHEN) {
         for (uint32_t i = 0u; i < st->u.when_st.arm_count; i++) {
-            walk_stmts_handlers(st->u.when_st.arms[i].body,
-                                st->u.when_st.arms[i].body_count, owner, first, d + 1u);
+            walk_stmts_audit(st->u.when_st.arms[i].body,
+                             st->u.when_st.arms[i].body_count, aw, d + 1u);
         }
     } else if (st->kind == ST_SCOPE) {
-        walk_stmts_handlers(st->u.scope_st.body, st->u.scope_st.body_count, owner, first, d + 1u);
+        walk_stmts_audit(st->u.scope_st.body, st->u.scope_st.body_count, aw, d + 1u);
     } else if (st->kind == ST_SPAWN) {
-        walk_stmts_handlers(st->u.spawn_st->body, st->u.spawn_st->body_count,
-                            owner, first, d + 1u);
+        walk_stmts_audit(st->u.spawn_st->body, st->u.spawn_st->body_count, aw, d + 1u);
     } else if (st->kind == ST_FOR_RANGE) {
-        walk_stmts_handlers(st->u.for_range_st.body, st->u.for_range_st.body_count,
-                            owner, first, d + 1u);
+        walk_expr_audit(st->u.for_range_st.start, aw, d + 1u);
+        walk_expr_audit(st->u.for_range_st.end, aw, d + 1u);
+        walk_stmts_audit(st->u.for_range_st.body, st->u.for_range_st.body_count, aw, d + 1u);
     } else if (st->kind == ST_FOR_EACH) {
-        walk_stmts_handlers(st->u.for_each_st.body, st->u.for_each_st.body_count,
-                            owner, first, d + 1u);
+        walk_expr_audit(st->u.for_each_st.iter, aw, d + 1u);
+        walk_stmts_audit(st->u.for_each_st.body, st->u.for_each_st.body_count, aw, d + 1u);
     }
 }
 
-static void walk_stmts_handlers(Stmt **stmts, uint32_t cnt, const char *owner,
-                                bool *first, uint32_t d) {
+static void walk_stmt_audit(const Stmt *st, const AuditWalk *aw, uint32_t d) {
+    switch (st->kind) {
+        case ST_LET: walk_expr_audit(st->u.let_st.init, aw, d + 1u); return;
+        case ST_UNPACK: walk_expr_audit(st->u.unpack_st.init, aw, d + 1u); return;
+        case ST_ASSIGN:
+            walk_expr_audit(st->u.assign_st.lhs, aw, d + 1u);
+            walk_expr_audit(st->u.assign_st.value, aw, d + 1u);
+            return;
+        case ST_DISCARD: walk_expr_audit(st->u.discard_st.value, aw, d + 1u); return;
+        case ST_RETURN: walk_expr_audit(st->u.ret_st.value, aw, d + 1u); return;
+        case ST_YIELD: walk_expr_audit(st->u.yield_st.value, aw, d + 1u); return;
+        case ST_CALL: walk_expr_audit(st->u.call_st.call_expr, aw, d + 1u); return;
+        case ST_IF:
+            walk_expr_audit(st->u.if_st.cond, aw, d + 1u);
+            walk_stmts_audit(st->u.if_st.then_stmts, st->u.if_st.then_count, aw, d + 1u);
+            walk_stmts_audit(st->u.if_st.else_stmts, st->u.if_st.else_count, aw, d + 1u);
+            return;
+        case ST_WHILE:
+            walk_expr_audit(st->u.while_st.cond, aw, d + 1u);
+            walk_stmts_audit(st->u.while_st.body, st->u.while_st.body_count, aw, d + 1u);
+            return;
+        case ST_BREAK: case ST_CONTINUE: case ST_DEFER: case ST_RETRY:
+            return;
+        case ST_HANDLE: case ST_MATCH: case ST_WITH: case ST_WITH_COWN: case ST_WHEN:
+        case ST_SCOPE: case ST_SPAWN: case ST_FOR_RANGE: case ST_FOR_EACH:
+            walk_stmt_audit_ctrl(st, aw, d);
+            return;
+    }
+}
+
+static void walk_stmts_audit(Stmt **stmts, uint32_t cnt, const AuditWalk *aw, uint32_t d) {
     if (stmts == NULL || d >= RAIN_AST_DEPTH_MAX) { return; }
     for (uint32_t i = 0u; i < cnt; i++) {
-        const Stmt *st = stmts[i];
-        if (st == NULL) { continue; }
-        if (st->kind == ST_LET) {
-            walk_expr_handlers(st->u.let_st.init, owner, first, d + 1u);
-        } else if (st->kind == ST_ASSIGN) {
-            walk_expr_handlers(st->u.assign_st.value, owner, first, d + 1u);
-        } else if (st->kind == ST_DISCARD) {
-            walk_expr_handlers(st->u.discard_st.value, owner, first, d + 1u);
-        } else if (st->kind == ST_RETURN) {
-            walk_expr_handlers(st->u.ret_st.value, owner, first, d + 1u);
-        } else if (st->kind == ST_CALL) {
-            walk_expr_handlers(st->u.call_st.call_expr, owner, first, d + 1u);
-        } else if (st->kind == ST_IF) {
-            walk_stmts_handlers(st->u.if_st.then_stmts, st->u.if_st.then_count,
-                                owner, first, d + 1u);
-            walk_stmts_handlers(st->u.if_st.else_stmts, st->u.if_st.else_count,
-                                owner, first, d + 1u);
-        } else if (st->kind == ST_WHILE) {
-            walk_stmts_handlers(st->u.while_st.body, st->u.while_st.body_count,
-                                owner, first, d + 1u);
-        } else {
-            walk_stmt_handlers_extra(st, owner, first, d);
-        }
+        if (stmts[i] != NULL) { walk_stmt_audit(stmts[i], aw, d); }
     }
 }
 
-static void print_handlers_json(const Program *p) {
+static void print_program_audit_json(const Program *p, bool want_stdout) {
     bool first = true;
     for (uint32_t i = 0u; i < p->fn_count; i++) {
         const FnDef *fn = &p->fns[i];
         if (!fn->is_extern && strcmp(p->module_name, fn->origin_module) == 0) {
-            walk_stmts_handlers(fn->body, fn->body_count, fn->name, &first, 0u);
+            AuditWalk aw = {fn->name, false, want_stdout, &first};
+            walk_stmts_audit(fn->body, fn->body_count, &aw, 0u);
         }
     }
     for (uint32_t i = 0u; i < p->impl_count; i++) {
         const ImplDef *im = &p->impls[i];
         if (strcmp(p->module_name, im->origin_module) != 0) { continue; }
         for (uint32_t m = 0u; m < im->method_count; m++) {
-            walk_stmts_handlers(im->methods[m].body, im->methods[m].body_count,
-                                im->methods[m].name, &first, 0u);
+            AuditWalk aw = {im->methods[m].name, false, want_stdout, &first};
+            walk_stmts_audit(im->methods[m].body, im->methods[m].body_count, &aw, 0u);
         }
     }
     for (uint32_t t = 0u; t < p->test_count; t++) {
-        walk_stmts_handlers(p->tests[t].body, p->tests[t].body_count,
-                            p->tests[t].name, &first, 0u);
+        AuditWalk aw = {p->tests[t].name, true, want_stdout, &first};
+        walk_stmts_audit(p->tests[t].body, p->tests[t].body_count, &aw, 0u);
     }
 }
 
@@ -885,7 +1079,9 @@ void inspect_print_json(const Program *prog, const Program *checked, const Token
     if (checked != NULL) { print_impls_json(checked); }
     else if (prog != NULL) { print_impls_json(prog); }
     fputs("],\"handlers\":[", stdout);
-    if (prog != NULL) { print_handlers_json(prog); }
+    if (prog != NULL) { print_program_audit_json(prog, false); }
+    fputs("],\"ambient_stdout\":[", stdout);
+    if (prog != NULL) { print_program_audit_json(prog, true); }
     fputs("],\"references\":[", stdout);
     if (prog != NULL) { walk_program_refs(&rw, prog, checked); }
     fputs("]}\n", stdout);

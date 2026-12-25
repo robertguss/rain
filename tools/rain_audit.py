@@ -5,7 +5,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 sys.dont_write_bytecode = True
 
@@ -34,10 +34,13 @@ def run_check_step(
     entry: pathlib.Path,
     emit_certs: bool,
     forbid_comments: bool,
+    target: str = "native",
 ) -> Tuple[bool, int, List[str], Optional[pathlib.Path], Optional[tempfile.TemporaryDirectory]]:
     cert_dir: Optional[tempfile.TemporaryDirectory] = None
     cert_file: Optional[pathlib.Path] = None
     cmd = [sys.executable, "-B", str(TOOLS_DIR / "rain.py"), "check", "--json"]
+    if target != "native":
+        cmd += ["--target", target]
     if forbid_comments:
         cmd.append("--forbid-comments")
     if emit_certs:
@@ -156,21 +159,42 @@ def audit_ffi_manifests(
     return out, errors
 
 
+def runtime_sources_sha256(names: Tuple[str, ...]) -> str:
+    h = hashlib.sha256()
+    for name in sorted(names):
+        p = rain_cli.RUNTIME_DIR / name
+        if p.is_file():
+            h.update(name.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
 def compute_trust_receipt(
     entry_path: pathlib.Path,
     emit_certs: bool = False,
     verify_lean: bool = False,
     forbid_comments: bool = False,
     ffi_manifest: Optional[pathlib.Path] = None,
+    binary_path: Optional[pathlib.Path] = None,
+    target: str = "native",
 ) -> Dict[str, Any]:
+    if target not in rain_cli.VALID_TARGETS:
+        raise ValueError(f"unsupported target '{target}'")
     entry = entry_path.resolve()
     if not entry.is_file():
         raise ValueError(f"Rain source file not found: {entry}")
+    bin_info: Optional[Dict[str, str]] = None
+    if binary_path is not None:
+        bres = binary_path.resolve()
+        if not bres.is_file():
+            raise ValueError(f"Binary artifact not found: {bres}")
+        bin_info = {"path": str(bres), "sha256": file_sha256(bres)}
     need_certs = emit_certs or verify_lean
     rainc = rain_cli.ensure_rainc(rain_cli.cache_root(), sanitize=False)
     order, _ = rain_cli.collect_module_order(entry)
     check_ok, sites_emitted, errors, cert_file, cert_dir = run_check_step(
-        entry, emit_certs=need_certs, forbid_comments=forbid_comments
+        entry, emit_certs=need_certs, forbid_comments=forbid_comments, target=target
     )
     lean_verified = False
     try:
@@ -185,7 +209,11 @@ def compute_trust_receipt(
 
     modules_out: List[Dict[str, Any]] = []
     os_handlers: List[Dict[str, str]] = []
+    ffi_handlers: List[Dict[str, str]] = []
     mock_handlers: List[Dict[str, str]] = []
+    test_handlers: List[Dict[str, str]] = []
+    ambient_stdout: List[Dict[str, Any]] = []
+    ambient_stdout_in_exports: List[Dict[str, Any]] = []
     panic_fns: List[str] = []
     c_exports: List[str] = []
     uncaught_in_exports: List[str] = []
@@ -194,25 +222,38 @@ def compute_trust_receipt(
     all_externs: List[str] = []
 
     for mod in order:
-        surf = rain_diff.extract_module_surface(mod)
+        surf = rain_diff.extract_module_surface(mod, strict=False)
         mname = surf.get("module") or mod.stem
         modules_out.append({
             "name": mname,
             "path": str(mod),
             "sha256": file_sha256(mod),
         })
-        for owner, items in sorted(surf.get("handlers", {}).items()):
-            for item in sorted(items):
-                eff, _, hname = item.partition(":")
-                rec = {"module": mname, "owner": owner, "effect": eff, "handler": hname}
-                if hname in rain_diff.LIVE_HANDLERS:
-                    os_handlers.append(rec)
-                else:
-                    mock_handlers.append(rec)
+        seen_h: Set[Tuple[str, str, str, bool]] = set()
+        for h in surf.get("handler_records", []):
+            owner = str(h.get("owner", ""))
+            eff = str(h.get("effect", ""))
+            hname = str(h.get("handler", ""))
+            in_t = bool(h.get("in_test", False))
+            key = (owner, eff, hname, in_t)
+            if key in seen_h:
+                continue
+            seen_h.add(key)
+            rec = {"module": mname, "owner": owner, "effect": eff, "handler": hname}
+            if in_t:
+                test_handlers.append(rec)
+            elif hname in rain_diff.FFI_HANDLERS:
+                ffi_handlers.append(rec)
+            elif hname in rain_diff.LIVE_HANDLERS:
+                os_handlers.append(rec)
+            else:
+                mock_handlers.append(rec)
+        mod_exports: Set[str] = set()
         for fn_name, meta in sorted(surf.get("fns", {}).items()):
             is_cexp = mod == entry and bool(meta.get("c_export", False))
             if is_cexp:
                 c_exports.append(fn_name)
+                mod_exports.add(fn_name)
             effs = meta.get("effects", [])
             if "Panic" in effs:
                 panic_fns.append(f"{mname}.{fn_name}")
@@ -220,6 +261,19 @@ def compute_trust_receipt(
                     uncaught_in_main = True
                 if is_cexp:
                     uncaught_in_exports.append(fn_name)
+        for ao in surf.get("ambient_stdout", []):
+            if ao.get("in_test", False):
+                continue
+            owner = str(ao.get("owner", ""))
+            arec = {
+                "module": mname,
+                "owner": owner,
+                "builtin": str(ao.get("builtin", "")),
+                "line": int(ao.get("line", 0)),
+            }
+            ambient_stdout.append(arec)
+            if owner in mod_exports:
+                ambient_stdout_in_exports.append(arec)
         syms = rain_cli.scan_ffi_externs(rainc, mod)
         if syms:
             externs_by_mod[mod] = syms
@@ -253,19 +307,38 @@ def compute_trust_receipt(
         names = ", ".join(item["library"] for item in native_init_libs)
         tcb.append(f"pre-main native_init constructors ({names})")
     if verify_lean:
-        tcb.append("Lean v4.36.0 kernel (formal/check_certs.py)")
+        tcb.append(
+            "Lean v4.36.0 evaluator (lean --run via formal/check_certs.py "
+            "over kernel-verified RainCore.olean)"
+        )
 
     ok = check_ok and len(errors) == 0
     return {
         "schema": "rain.trust_receipt.v1",
+        "artifact_scope": "binary_audit" if bin_info is not None else "source_audit",
         "ok": ok,
         "rain_version": rain_cli.RAIN_VERSION,
         "entry": str(entry),
         "entry_sha256": file_sha256(entry),
+        "binary": bin_info,
+        "toolchain": {
+            "target": target,
+            "rainc_sha256": file_sha256(rainc),
+            "runtime_core_sha256": runtime_sources_sha256(rain_cli.CORE_RUNTIME_NAMES),
+            "runtime_os_sha256": runtime_sources_sha256(rain_cli.OS_RUNTIME_NAMES),
+        },
         "c_exports": sorted(c_exports),
         "modules": modules_out,
-        "os_handlers": os_handlers,
-        "mock_handlers": mock_handlers,
+        "os_handlers": sorted(os_handlers, key=lambda r: (r["module"], r["owner"], r["effect"])),
+        "ffi_handlers": sorted(ffi_handlers, key=lambda r: (r["module"], r["owner"], r["effect"])),
+        "mock_handlers": sorted(
+            mock_handlers, key=lambda r: (r["module"], r["owner"], r["effect"])
+        ),
+        "test_handlers": sorted(
+            test_handlers, key=lambda r: (r["module"], r["owner"], r["effect"])
+        ),
+        "ambient_stdout": ambient_stdout,
+        "ambient_stdout_in_exports": ambient_stdout_in_exports,
         "panic_sites": {
             "functions_with_panic": sorted(panic_fns),
             "uncaught_in_main": uncaught_in_main,
@@ -301,6 +374,16 @@ def print_receipt_text(receipt: Dict[str, Any]) -> None:
     else:
         hlist = "none"
     print(f"  os_handlers  : {hlist}")
+    if receipt.get("ffi_handlers"):
+        flist = ", ".join(
+            f"{h['effect']}:{h['handler']}({h['owner']})" for h in receipt["ffi_handlers"]
+        )
+        print(f"  ffi_handlers : {flist}")
+    if receipt.get("ambient_stdout"):
+        print(
+            f"  stdout_calls : {len(receipt['ambient_stdout'])} ambient print_* site(s)"
+            f" (in_exports={len(receipt.get('ambient_stdout_in_exports', []))})"
+        )
     pinfo = receipt["panic_sites"]
     pfns = pinfo["functions_with_panic"]
     print(
@@ -339,6 +422,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     verify_lean = False
     forbid_comments = False
     ffi_manifest: Optional[pathlib.Path] = None
+    binary_path: Optional[pathlib.Path] = None
+    target = "native"
     files: List[str] = []
     i = 0
     while i < len(raw):
@@ -358,6 +443,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif tok == "--ffi" and i + 1 < len(raw):
             ffi_manifest = pathlib.Path(raw[i + 1])
             i += 2
+        elif tok == "--binary" and i + 1 < len(raw):
+            binary_path = pathlib.Path(raw[i + 1])
+            i += 2
+        elif tok == "--target" and i + 1 < len(raw):
+            target = raw[i + 1]
+            i += 2
         elif tok.startswith("--"):
             print(f"rain audit: unknown option '{tok}'", file=sys.stderr)
             return 2
@@ -366,7 +457,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             i += 1
     if len(files) > 1:
         print(
-            "usage: rain audit [--json] [--certs] [--verify-lean] [--ffi FILE] [FILE]",
+            "usage: rain audit [--json] [--certs] [--verify-lean] "
+            "[--ffi FILE] [--binary PATH] [--target TARGET] [FILE]",
             file=sys.stderr,
         )
         return 2
@@ -385,6 +477,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             verify_lean=verify_lean,
             forbid_comments=forbid_comments,
             ffi_manifest=ffi_manifest,
+            binary_path=binary_path,
+            target=target,
         )
     except (OSError, ValueError) as exc:
         print(f"rain audit: {exc}", file=sys.stderr)

@@ -2394,11 +2394,26 @@ static Interval eval_index_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) 
     return iv_type_top(e->resolved_type);
 }
 
+static Interval eval_wrap_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
+    Interval inner = eval_expr_iv(ic, e->u.wrap.inner, s, check_ops);
+    if (e->kind == EX_TRY) {
+        const TypeRef *ity = e->u.wrap.inner->resolved_type;
+        if (is_int_scalar_type(e->resolved_type) && ity != NULL &&
+            strcmp(ity->name, "Result") == 0 && type_eq(ity->arg0, e->resolved_type)) {
+            return inner;
+        }
+        return iv_type_top(e->resolved_type);
+    }
+    if (e->kind == EX_OK && is_int_scalar_type(e->u.wrap.inner->resolved_type)) {
+        return iv_clamp_type(e->u.wrap.inner->resolved_type, inner.lo, inner.hi);
+    }
+    return iv_type_top(e->resolved_type);
+}
+
 static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
     if (e == NULL) { return iv_top(); }
     switch (e->kind) {
-        case EX_INT:
-            return iv_const((rain_i128)e->u.int_value);
+        case EX_INT: return iv_const((rain_i128)e->u.int_value);
         case EX_ARRAY_LIT:
             for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
                 (void)eval_expr_iv(ic, e->u.array_lit.elems[i], s, check_ops);
@@ -2411,7 +2426,8 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
         case EX_FLOAT:
         case EX_BOOL:
         case EX_UNIT:
-        case EX_STR: return iv_top();
+        case EX_STR:
+        case EX_FN_REF: return iv_top();
         case EX_TYPE_ARG: return eval_const_ref_iv(ic->prog, e->u.type_arg_name, e->resolved_type);
         case EX_VAR: {
             const IVar *v = istate_find_c(s, e->u.var_name);
@@ -2421,8 +2437,7 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
         case EX_FIELD:
             (void)eval_expr_iv(ic, e->u.field.base, s, check_ops);
             return iv_type_top(e->resolved_type);
-        case EX_INDEX:
-            return eval_index_iv(ic, e, s, check_ops);
+        case EX_INDEX: return eval_index_iv(ic, e, s, check_ops);
         case EX_SUBSLICE: {
             (void)eval_expr_iv(ic, e->u.subslice.base, s, check_ops);
             Interval st_iv = eval_expr_iv(ic, e->u.subslice.start, s, check_ops);
@@ -2432,25 +2447,9 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
         }
         case EX_UNARY: return eval_unary_iv(ic, e, s, check_ops);
         case EX_BINARY: return eval_binary_iv(ic, e, s, check_ops);
-        case EX_TRY: {
-            Interval inner = eval_expr_iv(ic, e->u.wrap.inner, s, check_ops);
-            const TypeRef *ity = e->u.wrap.inner->resolved_type;
-            if (is_int_scalar_type(e->resolved_type) && ity != NULL &&
-                strcmp(ity->name, "Result") == 0 && type_eq(ity->arg0, e->resolved_type)) {
-                return inner;
-            }
-            return iv_type_top(e->resolved_type);
-        }
-        case EX_OK: {
-            Interval inner = eval_expr_iv(ic, e->u.wrap.inner, s, check_ops);
-            if (is_int_scalar_type(e->u.wrap.inner->resolved_type)) {
-                return iv_clamp_type(e->u.wrap.inner->resolved_type, inner.lo, inner.hi);
-            }
-            return iv_type_top(e->resolved_type);
-        }
-        case EX_ERR:
-            (void)eval_expr_iv(ic, e->u.wrap.inner, s, check_ops);
-            return iv_type_top(e->resolved_type);
+        case EX_TRY:
+        case EX_OK:
+        case EX_ERR: return eval_wrap_iv(ic, e, s, check_ops);
         case EX_STRUCT_LIT: eval_struct_lit_iv(ic, e, s, check_ops); return iv_top();
         case EX_ENUM_LIT:
             for (uint32_t i = 0u; i < e->u.elit.arg_count; i++) {
@@ -2462,7 +2461,6 @@ static Interval eval_expr_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
         case EX_IF:
         case EX_MATCH: return eval_branch_iv(ic, e, s);
         case EX_CLOSURE: return eval_closure_iv(ic, e, s);
-        case EX_FN_REF: return iv_top();
         case EX_CALL: return eval_call_iv(ic, e, s, check_ops);
     }
     return iv_top();

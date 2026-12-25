@@ -187,6 +187,37 @@ static Stmt *clone_stmt_subst(MonoCtx *ctx, const Stmt *st, const TypeSubst *sub
 static Stmt **clone_block_subst(MonoCtx *ctx, Stmt *const *stmts, uint32_t count,
                                 const TypeSubst *sub, uint32_t depth);
 
+static void clone_expr_extra(MonoCtx *ctx, const Expr *e, Expr *out,
+                             const TypeSubst *sub, uint32_t depth) {
+    RainArena *arena = ctx->arena;
+    if (e->kind == EX_ARRAY_LIT && e->u.array_lit.count > 0u) {
+        size_t sz = sizeof(Expr *) * (size_t)e->u.array_lit.count;
+        out->u.array_lit.elems = (Expr **)arena_alloc(arena, sz);
+        for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
+            out->u.array_lit.elems[i] = clone_expr_subst(ctx, e->u.array_lit.elems[i],
+                                                         sub, depth + 1u);
+        }
+    } else if (e->kind == EX_ARRAY_REPEAT) {
+        out->u.array_repeat.value = clone_expr_subst(ctx, e->u.array_repeat.value,
+                                                     sub, depth + 1u);
+        out->u.array_repeat.count_expr = clone_expr_subst(ctx, e->u.array_repeat.count_expr,
+                                                          sub, depth + 1u);
+    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
+        ClosureData *nc = (ClosureData *)arena_alloc(arena, sizeof(ClosureData));
+        *nc = *e->u.closure;
+        for (uint32_t i = 0u; i < nc->param_count; i++) {
+            nc->params[i].type_ref = clone_type_subst(ctx, e->u.closure->params[i].type_ref,
+                                                      sub, e->line, depth + 1u);
+        }
+        nc->ret_annot = clone_type_subst(ctx, e->u.closure->ret_annot, sub, e->line, depth + 1u);
+        nc->resolved_ret = NULL;
+        nc->capture_count = 0u;
+        nc->body = clone_block_subst(ctx, e->u.closure->body, e->u.closure->body_count,
+                                     sub, depth + 1u);
+        out->u.closure = nc;
+    }
+}
+
 static Expr *clone_expr_compound(MonoCtx *ctx, const Expr *e, Expr *out,
                                  const TypeSubst *sub, uint32_t depth) {
     assert(ctx != NULL);
@@ -236,33 +267,8 @@ static Expr *clone_expr_compound(MonoCtx *ctx, const Expr *e, Expr *out,
                                                    e->u.isolate_ex.body_count, sub, depth + 1u);
     } else if ((e->kind == EX_IF || e->kind == EX_MATCH) && e->u.branch_stmt != NULL) {
         out->u.branch_stmt = clone_stmt_subst(ctx, e->u.branch_stmt, sub, depth + 1u);
-    } else if (e->kind == EX_ARRAY_LIT) {
-        if (e->u.array_lit.count > 0u) {
-            size_t sz = sizeof(Expr *) * (size_t)e->u.array_lit.count;
-            out->u.array_lit.elems = (Expr **)arena_alloc(arena, sz);
-            for (uint32_t i = 0u; i < e->u.array_lit.count; i++) {
-                out->u.array_lit.elems[i] = clone_expr_subst(ctx, e->u.array_lit.elems[i],
-                                                             sub, depth + 1u);
-            }
-        }
-    } else if (e->kind == EX_ARRAY_REPEAT) {
-        out->u.array_repeat.value = clone_expr_subst(ctx, e->u.array_repeat.value,
-                                                     sub, depth + 1u);
-        out->u.array_repeat.count_expr = clone_expr_subst(ctx, e->u.array_repeat.count_expr,
-                                                          sub, depth + 1u);
-    } else if (e->kind == EX_CLOSURE && e->u.closure != NULL) {
-        ClosureData *nc = (ClosureData *)arena_alloc(arena, sizeof(ClosureData));
-        *nc = *e->u.closure;
-        for (uint32_t i = 0u; i < nc->param_count; i++) {
-            nc->params[i].type_ref = clone_type_subst(ctx, e->u.closure->params[i].type_ref,
-                                                      sub, e->line, depth + 1u);
-        }
-        nc->ret_annot = clone_type_subst(ctx, e->u.closure->ret_annot, sub, e->line, depth + 1u);
-        nc->resolved_ret = NULL;
-        nc->capture_count = 0u;
-        nc->body = clone_block_subst(ctx, e->u.closure->body, e->u.closure->body_count,
-                                     sub, depth + 1u);
-        out->u.closure = nc;
+    } else {
+        clone_expr_extra(ctx, e, out, sub, depth);
     }
     return out;
 }

@@ -3239,7 +3239,11 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
-        if target == "wasm32-unknown-unknown" and cmd != "check" and (cmd != "build" or not build_lib):
+        if (
+            target == "wasm32-unknown-unknown"
+            and cmd != "check"
+            and (cmd != "build" or not build_lib)
+        ):
             print(
                 f"rain {cmd}: --target wasm32-unknown-unknown has no OS/WASI entrypoint; "
                 "use 'rain build --lib --target wasm32-unknown-unknown' "

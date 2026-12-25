@@ -26,28 +26,73 @@ LIVE_HANDLERS: Set[str] = {
     "Loopback",
 }
 
+FFI_HANDLERS: Set[str] = {
+    "AuditedFfi",
+}
+
+IDENT_RE = re.compile(r"\b[A-Z][A-Za-z0-9_]*\b")
+
 
 def norm_ws(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def inspect_surface(path: pathlib.Path) -> Dict[str, Any]:
+def format_diags(path: pathlib.Path, diags: List[Dict[str, Any]]) -> str:
+    if not diags:
+        return f"failed to inspect {path}"
+    parts: List[str] = []
+    for d in diags[:5]:
+        line = d.get("line", 1)
+        col = d.get("col", 1)
+        code = d.get("code", "R901")
+        msg = d.get("message", "check failed")
+        parts.append(f"{path}:{line}:{col}: {code}: {msg}")
+    return "; ".join(parts)
+
+
+def inspect_surface(path: pathlib.Path, strict: bool = True) -> Dict[str, Any]:
     resolved = path.resolve()
+    if not resolved.is_file():
+        raise ValueError(f"Rain source file not found: {resolved}")
     rainc = rain_cli.ensure_rainc(rain_cli.cache_root(), sanitize=False)
     info = rain_lsp.inspect_project(rain_cli, rainc, resolved)
     if (
         not info.get("module")
         and not info.get("symbols")
         and not info.get("impls")
-        and resolved.is_file()
+        and not info.get("diagnostics")
     ):
         info = rain_lsp.compiler_json([str(rainc), "inspect", "--json", str(resolved)], resolved)
+    if strict and not info.get("ok"):
+        raise ValueError(format_diags(resolved, list(info.get("diagnostics", []))))
     return info
 
 
-def extract_module_surface(path: pathlib.Path) -> Dict[str, Any]:
-    info = inspect_surface(path)
+def extern_struct_closure(sig: str, ext_structs: Dict[str, List[Dict[str, Any]]]) -> str:
+    seen: Set[str] = set()
+    queue = [m.group(0) for m in IDENT_RE.finditer(sig) if m.group(0) in ext_structs]
+    layout: Dict[str, List[Dict[str, Any]]] = {}
+    while queue:
+        name = queue.pop(0)
+        if name in seen:
+            continue
+        seen.add(name)
+        fields = ext_structs[name]
+        layout[name] = fields
+        for fld in fields:
+            ft = str(fld.get("type", ""))
+            for m in IDENT_RE.finditer(ft):
+                if m.group(0) in ext_structs and m.group(0) not in seen:
+                    queue.append(m.group(0))
+    if not layout:
+        return ""
+    return " | extern_layouts=" + json.dumps(layout, sort_keys=True)
+
+
+def extract_module_surface(path: pathlib.Path, strict: bool = True) -> Dict[str, Any]:
+    info = inspect_surface(path, strict=strict)
     pub_structs: Dict[str, str] = {}
+    ext_structs: Dict[str, List[Dict[str, Any]]] = {}
     pub_enums: Dict[str, str] = {}
     pub_consts: Dict[str, str] = {}
     pub_traits: Dict[str, str] = {}
@@ -56,6 +101,15 @@ def extract_module_surface(path: pathlib.Path) -> Dict[str, Any]:
     c_exports: Dict[str, str] = {}
     ffi_externs: Set[str] = set()
     handlers: Dict[str, Set[str]] = {}
+    handler_records: List[Dict[str, Any]] = []
+    ambient_stdout: List[Dict[str, Any]] = list(info.get("ambient_stdout", []))
+
+    for sym in info.get("symbols", []):
+        if sym.get("kind") == "struct" and sym.get("extern"):
+            ext_structs[sym.get("name", "")] = list(sym.get("fields", []))
+    for sym in info.get("imported_symbols", []):
+        if sym.get("kind") == "struct" and sym.get("extern"):
+            ext_structs.setdefault(sym.get("name", ""), list(sym.get("fields", [])))
 
     for sym in info.get("symbols", []):
         kind = sym.get("kind", "")
@@ -82,22 +136,30 @@ def extract_module_surface(path: pathlib.Path) -> Dict[str, Any]:
                     "c_export": False,
                     "in_block": True,
                     "sig": norm_ws(m.get("signature", "")),
+                    "canonical_sig": norm_ws(m.get("signature", "")),
                     "effects": effs,
                 }
         elif kind == "function":
             is_ext = bool(sym.get("extern", False))
             is_cexp = bool(sym.get("c_export", False))
             effs = sorted(set(sym.get("effects", [])))
+            if sym.get("cown_sync"):
+                effs.append("CownSync")
+            if sym.get("uses_scope"):
+                effs.append("TaskScope")
+            effs = sorted(set(effs))
+            csig = norm_ws(sym.get("canonical_sig") or sig)
             if is_ext and "Ffi" in effs:
                 ffi_externs.add(name)
             if is_cexp:
-                c_exports[name] = sig
+                c_exports[name] = csig + extern_struct_closure(csig, ext_structs)
             fns[name] = {
                 "pub": exported,
                 "extern": is_ext,
                 "c_export": is_cexp,
                 "in_block": False,
                 "sig": sig,
+                "canonical_sig": csig,
                 "effects": effs,
             }
 
@@ -114,13 +176,16 @@ def extract_module_surface(path: pathlib.Path) -> Dict[str, Any]:
                 "c_export": False,
                 "in_block": True,
                 "sig": norm_ws(m.get("signature", "")),
+                "canonical_sig": norm_ws(m.get("signature", "")),
                 "effects": effs,
             }
 
     for h in info.get("handlers", []):
         owner = h.get("owner", "")
         entry = f"{h.get('effect', '')}:{h.get('handler', '')}"
-        handlers.setdefault(owner, set()).add(entry)
+        handler_records.append(dict(h))
+        if not h.get("in_test", False):
+            handlers.setdefault(owner, set()).add(entry)
 
     return {
         "module": info.get("module", ""),
@@ -133,6 +198,8 @@ def extract_module_surface(path: pathlib.Path) -> Dict[str, Any]:
         "c_exports": c_exports,
         "ffi_externs": sorted(ffi_externs),
         "handlers": handlers,
+        "handler_records": handler_records,
+        "ambient_stdout": ambient_stdout,
     }
 
 
@@ -168,9 +235,10 @@ def compute_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> Dic
     fn_added = sorted(k for k in new_pub_fns if k not in old_pub_fns)
     fn_removed = sorted(k for k in old_pub_fns if k not in new_pub_fns)
     fn_changed = [
-        {"name": k, "old": old_pub_fns[k]["sig"], "new": new_pub_fns[k]["sig"]}
+        {"name": k, "old": old_pub_fns[k]["canonical_sig"], "new": new_pub_fns[k]["canonical_sig"]}
         for k in sorted(old_pub_fns)
-        if k in new_pub_fns and old_pub_fns[k]["sig"] != new_pub_fns[k]["sig"]
+        if k in new_pub_fns
+        and old_pub_fns[k]["canonical_sig"] != new_pub_fns[k]["canonical_sig"]
     ]
 
     effect_deltas: List[Dict[str, Any]] = []
@@ -210,7 +278,8 @@ def compute_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> Dic
                 }
             )
             for item in added_h:
-                if item.split(":", 1)[-1] in LIVE_HANDLERS:
+                hname = item.split(":", 1)[-1]
+                if hname in LIVE_HANDLERS or hname in FFI_HANDLERS:
                     cap_escalation = True
 
     old_ffi = set(old_s["ffi_externs"])
@@ -220,8 +289,10 @@ def compute_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> Dic
     if ffi_added:
         cap_escalation = True
 
+    module_changed = old_s["module"] != new_s["module"]
     breaking = bool(
-        st_diff["removed"]
+        module_changed
+        or st_diff["removed"]
         or st_diff["changed"]
         or en_diff["removed"]
         or en_diff["changed"]
@@ -236,10 +307,12 @@ def compute_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> Dic
         or fn_changed
     )
     return {
+        "ok": True,
         "old_path": str(old_path),
         "new_path": str(new_path),
         "module_old": old_s["module"],
         "module_new": new_s["module"],
+        "module_changed": module_changed,
         "breaking": breaking,
         "capability_escalation": cap_escalation,
         "pub_structs": st_diff,
@@ -289,7 +362,20 @@ def format_diff_text(report: Dict[str, Any]) -> str:
 
 
 def run_rain_diff(old_path: pathlib.Path, new_path: pathlib.Path, as_json: bool) -> int:
-    report = compute_semantic_diff(old_path, new_path)
+    try:
+        report = compute_semantic_diff(old_path, new_path)
+    except (OSError, ValueError) as exc:
+        if as_json:
+            err_payload = {
+                "ok": False,
+                "old_path": str(old_path),
+                "new_path": str(new_path),
+                "errors": [str(exc)],
+            }
+            sys.stdout.write(json.dumps(err_payload, indent=2) + "\n")
+        else:
+            print(f"rain diff error: {exc}", file=sys.stderr)
+        return 1
     if as_json:
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
     else:
