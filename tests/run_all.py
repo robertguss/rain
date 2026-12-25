@@ -6292,6 +6292,11 @@ def main() -> int:
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr29_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr30_*.py"))
         suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr31_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr32_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr33_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr34_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr35_*.py"))
+        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr36_*.py"))
         serial_suites = ("pr8_phase2_scale.py", "pr28_phase2c_stdlib_and_http.py")
         parallel_suites = [s for s in suites if s not in serial_suites]
         heavy_first = [
@@ -6322,7 +6327,12 @@ def main() -> int:
             "pr28_phase2c_stdlib_and_http.py",
             "pr29_phase3a_core_runtime_split.py",
             "pr30_phase3b_wasm_wasi.py",
-            "pr31_v014_phase0_trust.py",
+            "pr31_phase_a_cown_cpu.py",
+            "pr32_phase_b_streaming_json.py",
+            "pr33_phase_c_swisstable.py",
+            "pr34_phase_d_fast_cli.py",
+            "pr35_phase_e_alloc_count.py",
+            "pr36_v014_phase0_trust.py",
             "pr8_phase3_repair.py",
             "pr8_phase2_certs.py",
             "pr10_phase0_soundness.py",

@@ -1396,6 +1396,7 @@ static bool path_overlaps_list(char list[][128], uint32_t count, const char *tar
 
 ParamMode builtin_param_mode(const char *c, uint32_t idx) {
     assert(c != NULL);
+    if (strcmp(c, "__json_to_buf") == 0) { return idx == 1u ? MODE_INOUT : MODE_READ; }
     const BuiltinSpec *spec = builtin_spec_find(c);
     if (spec == NULL || idx >= 4u) { return MODE_READ; }
     return (ParamMode)spec->param_modes[idx];

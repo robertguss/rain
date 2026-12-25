@@ -119,6 +119,22 @@ Insert `100,000` `"key-N"` string key-value pairs followed by two full lookup-an
 
 ---
 
+## `0.14.0-dev` Performance & DX Sprint (AMD EPYC 9554P, 8 vCPU, `clang 18.1.3`)
+
+Measured across 7 runs with identical verified checksums (portable `--cpu generic` vs opt-in `--cpu v3`, plus `bin/rain` CLI latency via `tools/rain_fast.c`):
+
+| Workload / DX Metric | Before (`0.13.0`) | After (`0.14.0-dev`) | Speedup | Key Mechanism |
+| --- | ---: | ---: | ---: | --- |
+| `json_derive_100k` (100K typed structs) | `68.0 ms` (`78.5 KB`) | **`10.0 ms`** (`42.4 KB`) | **`6.80×`** | Zero-DOM streaming `RainJsonCur`, zero-copy `ByteBuf -> Bytes`, `Json.to_json_buf` |
+| `hashmap_200k` (200K put + 400K view) | `81.0 ms` (`19.73 MiB`) | **`35.0 ms`** (`v3`) / **`36.0 ms`** (`16.73 MiB`) | **`2.31×`** | Keyed 8-way SWAR SwissTable + dense 64B `entries` + parallel `RainSwissMeta` |
+| `mutex_storm_64t` (`Evented` fibers) | `200.0 ms` | **`72.0 ms`** (`v3`) / **`76.0 ms`** | **`2.78×`** | Single-cown inline `when`, waiter-guard notify, exponential spin backoff |
+| `mutex_storm_64t` (`pthread` OS threads) | `196.0 ms` | **`48.0 ms`** (min `27.0 ms`) | **`4.08×`** | Same single-cown fast path without `qsort`/multi-lock overhead |
+| `tcp_conc_50k` (100c × 500 RTTs) | `294.0 ms` | **`262.0 ms`** (`v3`) / **`266.0 ms`** (`50.7 KB`) | **`1.12×`** | Waiter-guarded cown notifications + `--cpu v3` |
+| `rain check` (edited file + `std.Json`) | `101.7 ms` | **`6.09 ms`** (`5.90 ms` no-op) | **`16.7×`** | Fail-closed C17 `rain-fast` launcher with import-hash stamp validation |
+| `rain build --release` (no-op) | `120.7 ms` | **`3.49 ms`** | **`34.6×`** | Stamp-verified `WATCH`/`ABSENT` bypass directly in `rain-fast` |
+
+---
+
 ## Methodology Notes
 
 - **Backend transparency:** Rain Stage-0 lowers to C17 compiled by `clang -O3`. Matching C17/C++20 `-O3` on tight loops demonstrates zero-overhead safety (Wuffs bounds proofs, region inference, linear resources) rather than out-optimizing `clang`.

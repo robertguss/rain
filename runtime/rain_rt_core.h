@@ -213,12 +213,18 @@ static inline int rain_sim_net_heal(void) { return 0; }
 static inline int rain_sim_crash_recover(void) { return 0; }
 #endif
 
-#if defined(RAIN_RELEASE) || RAIN_IS_FREESTANDING
+#if defined(RAIN_RELEASE) || (RAIN_IS_FREESTANDING && !defined(RAIN_WASM_RT))
 static inline void rain_alloc_inc(void) {}
 static inline void rain_alloc_dec(void) {}
+static inline int64_t rain_alloc_count(void) { return 0LL; }
+#elif defined(RAIN_WASM_RT)
+static inline void rain_alloc_inc(void) {}
+static inline void rain_alloc_dec(void) {}
+int64_t rain_alloc_count(void);
 #else
 void rain_alloc_inc(void);
 void rain_alloc_dec(void);
+int64_t rain_alloc_count(void);
 #endif
 
 enum { RAIN_ISOLATE_MAX = 32u, RAIN_CLEANUP_MAX = 512u };
@@ -1130,6 +1136,37 @@ static inline uint32_t rain_map_round_cap(int64_t cap) {
     if (want * 8ull > c * 7ull && c < (uint64_t)RAIN_MAP_MAX_CAP) c <<= 1u;
     return (uint32_t)c;
 }
+enum { RAIN_SWISS_EMPTY = 0x80u, RAIN_SWISS_DEL = 0xFEu };
+#define RAIN_SWISS_NONE 0xFFFFFFFFu
+typedef struct { uint32_t h1; uint32_t slot; } RainSwissMeta;
+static inline uint64_t rain_swiss_load8(const uint8_t *p) {
+    uint64_t w = 0ull;
+    rain_mem_copy(&w, p, 8u);
+    return w;
+}
+static inline uint64_t rain_swar_match(uint64_t w, uint8_t tag) {
+    uint64_t x = w ^ (0x0101010101010101ull * (uint64_t)tag);
+    return (x - 0x0101010101010101ull) & ~x & 0x8080808080808080ull;
+}
+static inline uint64_t rain_swar_empty(uint64_t w) {
+    return w & ~(w << 1u) & 0x8080808080808080ull;
+}
+static inline uint64_t rain_swar_free(uint64_t w) {
+    return w & 0x8080808080808080ull;
+}
+static inline void rain_swiss_ctrl_set(uint8_t *ctrl, uint32_t cap, uint32_t slot, uint8_t tag) {
+    ctrl[slot] = tag;
+    if (slot < 8u) ctrl[cap + slot] = tag;
+}
+static inline uint8_t *rain_swiss_alloc_table(uint32_t cap, uint32_t **idx_out) {
+    uint64_t bytes = (uint64_t)cap * 5ull + 8ull;
+    if (cap < 8u || bytes > (uint64_t)SIZE_MAX) return NULL;
+    uint8_t *ctrl = (uint8_t *)rain_rt_malloc((size_t)bytes);
+    if (!ctrl) return NULL;
+    rain_mem_set(ctrl, RAIN_SWISS_EMPTY, (size_t)cap + 8u);
+    *idx_out = (uint32_t *)(void *)(ctrl + (size_t)cap + 8u);
+    return ctrl;
+}
 static inline uint16_t rain_rd_u16_le(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8u));
 }
@@ -1323,6 +1360,284 @@ static inline RainRes_Bytes_Int rain_list_pop_Bytes(Rain_List_Bytes *xs) {
     Rain_Bytes out = xs->items[xs->len];
     rain_mem_set(&xs->items[xs->len], 0, sizeof(out));
     return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };
+}
+
+static inline bool rain_buf_into_bytes(Rain_ByteBuf *b, Rain_Bytes *out) {
+    rain_mem_set(out, 0, sizeof(*out));
+    if (b->len <= RAIN_BYTES_SSO_MAX) {
+        if (b->len > 0u) rain_mem_copy(out->u.inl, b->data, b->len);
+        out->u.inl[b->len] = 0u;
+        out->tag = (uint8_t)b->len;
+        rain_drop_ByteBuf(b);
+        return true;
+    }
+    if (b->cap <= b->len) {
+        if (!rain_buf_grow(b, 1u)) {
+            rain_drop_ByteBuf(b);
+            return false;
+        }
+    }
+    b->data[b->len] = 0u;
+    out->u.heap.ptr = b->data;
+    out->u.heap.len = b->len;
+    out->u.heap.cap = b->cap - 1u;
+    out->tag = RAIN_BYTES_HEAP_TAG;
+    b->data = NULL;
+    b->len = 0u;
+    b->cap = 0u;
+    return true;
+}
+
+enum {
+    RAIN_JERR_OK = 0u,
+    RAIN_JERR_EOF = 1u,
+    RAIN_JERR_SYNTAX = 2u,
+    RAIN_JERR_UNICODE = 3u,
+    RAIN_JERR_NUMBER = 4u,
+    RAIN_JERR_DEPTH = 5u,
+    RAIN_JERR_NOT_FOUND = 6u,
+    RAIN_JERR_BOUNDS = 7u,
+    RAIN_JERR_TYPE = 8u,
+    RAIN_JERR_OOM = 9u
+};
+
+typedef struct {
+    const uint8_t *p;
+    uint32_t len;
+    uint32_t pos;
+    uint32_t depth;
+} RainJsonCur;
+
+typedef struct {
+    uint64_t hash;
+    const uint8_t *ptr;
+    uint32_t len;
+    bool owned;
+    Rain_Bytes esc;
+} RainJsonKeyEntry;
+
+typedef struct {
+    RainJsonKeyEntry *heap;
+    RainJsonKeyEntry inl[4];
+    uint32_t count;
+    uint32_t cap;
+} RainJsonKeySet;
+
+static inline bool rain_jcur_is_val_start(uint8_t ch) {
+    return ch == (uint8_t)'{' || ch == (uint8_t)'[' || ch == (uint8_t)'"' ||
+           ch == (uint8_t)'t' || ch == (uint8_t)'f' || ch == (uint8_t)'n' ||
+           ch == (uint8_t)'-' || (ch >= (uint8_t)'0' && ch <= (uint8_t)'9');
+}
+
+static inline void rain_jcur_skip_ws(RainJsonCur *c) {
+    while (c->pos < c->len) {
+        uint8_t ch = c->p[c->pos];
+        if (ch == (uint8_t)' ' || ch == (uint8_t)'\t' ||
+            ch == (uint8_t)'\n' || ch == (uint8_t)'\r') {
+            c->pos += 1u;
+        } else {
+            break;
+        }
+    }
+}
+
+static inline bool rain_jcur_expect(RainJsonCur *c, uint8_t ch, uint32_t *err) {
+    rain_jcur_skip_ws(c);
+    if (c->pos >= c->len) { *err = RAIN_JERR_EOF; return false; }
+    if (c->p[c->pos] != ch) { *err = RAIN_JERR_SYNTAX; return false; }
+    c->pos += 1u;
+    return true;
+}
+
+static inline bool rain_jcur_open(RainJsonCur *c, uint8_t ch, uint32_t *err) {
+    if (c->depth >= 64u) { *err = RAIN_JERR_DEPTH; return false; }
+    rain_jcur_skip_ws(c);
+    if (c->pos >= c->len) { *err = RAIN_JERR_EOF; return false; }
+    uint8_t got = c->p[c->pos];
+    if (got != ch) {
+        *err = rain_jcur_is_val_start(got) ? RAIN_JERR_TYPE : RAIN_JERR_SYNTAX;
+        return false;
+    }
+    c->pos += 1u;
+    c->depth += 1u;
+    return true;
+}
+
+static inline int32_t rain_jcur_next_elem(RainJsonCur *c, uint8_t close_ch, bool first,
+                                          uint32_t *err) {
+    rain_jcur_skip_ws(c);
+    if (c->pos >= c->len) { *err = RAIN_JERR_EOF; return -1; }
+    uint8_t ch = c->p[c->pos];
+    if (first) {
+        if (ch == close_ch) { c->pos += 1u; c->depth -= 1u; return 0; }
+        return 1;
+    }
+    if (ch == (uint8_t)',') { c->pos += 1u; return 1; }
+    if (ch == close_ch) { c->pos += 1u; c->depth -= 1u; return 0; }
+    *err = RAIN_JERR_SYNTAX;
+    return -1;
+}
+
+bool rain_jcur_read_key_slow(RainJsonCur *c, uint32_t start, Rain_Slice *raw_out,
+                             Rain_Bytes *esc_out, bool *is_esc, uint32_t *err);
+bool rain_jcur_read_i64_slow(RainJsonCur *c, int64_t *out, uint32_t *err);
+bool rain_jcur_read_u64(RainJsonCur *c, uint64_t *out, uint32_t *err);
+bool rain_jcur_read_f64(RainJsonCur *c, double *out, uint32_t *err);
+bool rain_jcur_read_f32(RainJsonCur *c, float *out, uint32_t *err);
+void rain_jkset_init(RainJsonKeySet *ks);
+void rain_jkset_free(RainJsonKeySet *ks);
+bool rain_jkset_insert(RainJsonKeySet *ks, Rain_Slice raw, Rain_Bytes esc, bool is_esc,
+                       uint32_t *err);
+bool rain_jcur_skip_value(RainJsonCur *c, uint32_t *err);
+uint32_t rain_jenc_write_bytes_slow(Rain_ByteBuf *out, const uint8_t *p, uint32_t n);
+
+static inline bool rain_jcur_read_key(RainJsonCur *c, Rain_Slice *raw_out, Rain_Bytes *esc_out,
+                                      bool *is_esc, uint32_t *err) {
+    rain_jcur_skip_ws(c);
+    if (__builtin_expect(c->pos >= c->len, 0)) { *err = RAIN_JERR_EOF; return false; }
+    uint8_t ch0 = c->p[c->pos];
+    if (__builtin_expect(ch0 != (uint8_t)'"', 0)) {
+        *err = rain_jcur_is_val_start(ch0) ? RAIN_JERR_TYPE : RAIN_JERR_SYNTAX;
+        return false;
+    }
+    uint32_t pos = c->pos + 1u;
+    uint32_t start = pos;
+    const uint8_t *p = c->p;
+    uint32_t len = c->len;
+    while (pos < len) {
+        uint8_t ch = p[pos];
+        if (ch == (uint8_t)'"') {
+            c->pos = pos + 1u;
+            *is_esc = false;
+            raw_out->ptr = p + start;
+            raw_out->len = pos - start;
+            return true;
+        }
+        if (__builtin_expect(ch == (uint8_t)'\\' || ch < 0x20u || ch >= 0x80u, 0)) {
+            c->pos = pos;
+            return rain_jcur_read_key_slow(c, start, raw_out, esc_out, is_esc, err);
+        }
+        pos += 1u;
+    }
+    c->pos = pos;
+    *err = RAIN_JERR_EOF;
+    return false;
+}
+
+static inline bool rain_jcur_read_obj_key(RainJsonCur *c, Rain_Slice *raw_out,
+                                          Rain_Bytes *esc_out, bool *is_esc, uint32_t *err) {
+    if (!rain_jcur_read_key(c, raw_out, esc_out, is_esc, err)) {
+        if (*err == RAIN_JERR_TYPE) *err = RAIN_JERR_SYNTAX;
+        return false;
+    }
+    return true;
+}
+
+static inline bool rain_jcur_read_bytes(RainJsonCur *c, Rain_Bytes *out, uint32_t *err) {
+    Rain_Slice raw = { NULL, 0u };
+    Rain_Bytes esc;
+    bool is_esc = false;
+    if (!rain_jcur_read_key(c, &raw, &esc, &is_esc, err)) return false;
+    if (is_esc) { *out = esc; return true; }
+    if (!rain_bytes_from_raw(raw.ptr, raw.len, out)) { *err = RAIN_JERR_OOM; return false; }
+    return true;
+}
+
+static inline bool rain_jcur_read_obj_key_bytes(RainJsonCur *c, Rain_Bytes *out, uint32_t *err) {
+    if (!rain_jcur_read_bytes(c, out, err)) {
+        if (*err == RAIN_JERR_TYPE) *err = RAIN_JERR_SYNTAX;
+        return false;
+    }
+    return true;
+}
+
+static inline bool rain_jcur_read_bool(RainJsonCur *c, bool *out, uint32_t *err) {
+    rain_jcur_skip_ws(c);
+    if (__builtin_expect(c->pos >= c->len, 0)) { *err = RAIN_JERR_EOF; return false; }
+    uint8_t ch = c->p[c->pos];
+    if (ch == (uint8_t)'t') {
+        if (c->pos + 4u > c->len) { *err = RAIN_JERR_EOF; return false; }
+        if (rain_mem_cmp(c->p + c->pos, "true", 4u) != 0) {
+            *err = RAIN_JERR_SYNTAX; return false;
+        }
+        c->pos += 4u; *out = true; return true;
+    }
+    if (ch == (uint8_t)'f') {
+        if (c->pos + 5u > c->len) { *err = RAIN_JERR_EOF; return false; }
+        if (rain_mem_cmp(c->p + c->pos, "false", 5u) != 0) {
+            *err = RAIN_JERR_SYNTAX; return false;
+        }
+        c->pos += 5u; *out = false; return true;
+    }
+    *err = rain_jcur_is_val_start(ch) ? RAIN_JERR_TYPE : RAIN_JERR_SYNTAX;
+    return false;
+}
+
+static inline bool rain_jcur_read_i64(RainJsonCur *c, int64_t *out, uint32_t *err) {
+    rain_jcur_skip_ws(c);
+    uint32_t pos = c->pos;
+    uint32_t len = c->len;
+    if (__builtin_expect(pos >= len, 0)) { *err = RAIN_JERR_EOF; return false; }
+    const uint8_t *p = c->p;
+    uint32_t saved = pos;
+    bool neg = false;
+    if (p[pos] == (uint8_t)'-') { neg = true; pos += 1u; }
+    if (__builtin_expect(pos >= len, 0)) {
+        c->pos = saved; return rain_jcur_read_i64_slow(c, out, err);
+    }
+    uint8_t d0 = p[pos];
+    if (__builtin_expect(d0 < (uint8_t)'0' || d0 > (uint8_t)'9', 0)) {
+        c->pos = saved; return rain_jcur_read_i64_slow(c, out, err);
+    }
+    uint64_t acc = (uint64_t)(d0 - (uint8_t)'0');
+    pos += 1u;
+    if (d0 == (uint8_t)'0') {
+        if (__builtin_expect(pos < len && p[pos] >= (uint8_t)'0' && p[pos] <= (uint8_t)'9', 0)) {
+            *err = RAIN_JERR_NUMBER; return false;
+        }
+    } else {
+        uint64_t last_d = neg ? 8ull : 7ull;
+        while (pos < len) {
+            uint8_t ch = p[pos];
+            if (ch < (uint8_t)'0' || ch > (uint8_t)'9') break;
+            uint64_t d = (uint64_t)(ch - (uint8_t)'0');
+            if (__builtin_expect(acc > 922337203685477580ull ||
+                                 (acc == 922337203685477580ull && d > last_d), 0)) {
+                c->pos = saved; return rain_jcur_read_i64_slow(c, out, err);
+            }
+            acc = acc * 10ull + d;
+            pos += 1u;
+        }
+    }
+    if (__builtin_expect(pos < len &&
+                         (p[pos] == (uint8_t)'.' || p[pos] == (uint8_t)'e' ||
+                          p[pos] == (uint8_t)'E'), 0)) {
+        c->pos = saved; return rain_jcur_read_i64_slow(c, out, err);
+    }
+    c->pos = pos;
+    *out = neg ? (acc == 9223372036854775808ull ? INT64_MIN : -(int64_t)acc) : (int64_t)acc;
+    return true;
+}
+
+static inline uint32_t rain_jenc_write_bytes(Rain_ByteBuf *out, const Rain_Bytes *s) {
+    const uint8_t *p = rain_bytes_ptr(s);
+    uint32_t n = rain_bytes_raw_len(s);
+    for (uint32_t i = 0u; i < n; i++) {
+        uint8_t ch = p[i];
+        if (__builtin_expect(ch < 0x20u || ch >= 0x80u ||
+                             ch == (uint8_t)'"' || ch == (uint8_t)'\\', 0)) {
+            return rain_jenc_write_bytes_slow(out, p, n);
+        }
+    }
+    if (__builtin_expect(out->cap - out->len < n + 2u, 0)) {
+        if (!rain_buf_grow(out, n + 2u)) return RAIN_JERR_OOM;
+    }
+    uint8_t *dst = out->data + out->len;
+    dst[0] = (uint8_t)'"';
+    if (n > 0u) rain_mem_copy(dst + 1u, p, n);
+    dst[n + 1u] = (uint8_t)'"';
+    out->len += n + 2u;
+    return RAIN_JERR_OK;
 }
 
 #endif

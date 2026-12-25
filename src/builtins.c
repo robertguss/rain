@@ -803,6 +803,31 @@ static bool check_clone_or_json_builtin(Checker *ck, Expr *e, Env *env, TypeRef 
                               type_make(ck->arena, "JsonError", NULL, NULL));
         return true;
     }
+    if (strcmp(c, "__json_to_buf") == 0) {
+        const CallArg *a0 = &e->u.call.args[0];
+        const CallArg *a1 = &e->u.call.args[1];
+        const char *root = is_mut_place_expr(a1->expr, 0u) ? expr_root_var(a1->expr) : NULL;
+        if (root == NULL) {
+            diag_add(ck->dl, "R302", e->line, e->col, "inout argument must be a mutable var",
+                     "bind ByteBuf to 'var' or 'with var'");
+        } else {
+            check_expr_alias_owner(ck, env, root, a0->expr, e->line);
+        }
+        TypeRef *at = check_expr(ck, a0->expr, env, ret_ty, effs, MODE_READ);
+        if (!type_implements_trait(ck->prog, "Json", at)) {
+            diag_add(ck->dl, "R315", e->line, e->col, "type does not implement Json",
+                     "add derive(Json) on struct/enum");
+        }
+        TypeRef *bt = check_expr(ck, a1->expr, env, ret_ty, effs, MODE_INOUT);
+        if (strcmp(bt->name, "ByteBuf") != 0) {
+            diag_add(ck->dl, "R303", a1->line, 1u,
+                     "second argument to Json.to_json_buf must be ByteBuf",
+                     "pass 'inout buf' where buf is a ByteBuf");
+        }
+        *out_type = type_make(ck->arena, "Result", &TY_UNIT,
+                              type_make(ck->arena, "JsonError", NULL, NULL));
+        return true;
+    }
     if (strcmp(c, "__json_from") == 0) {
         TypeRef *tt = coerce_type_arg_expr(ck->arena, ck->prog, e->u.call.args[0].expr, 0u);
         if (tt == NULL) { tt = &TY_INT; }

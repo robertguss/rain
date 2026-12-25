@@ -329,6 +329,7 @@ static inline void rain_fiber_wake_one_idle(unsigned start) {
     }
 }
 static inline void rain_fiber_notify_cowns(void) {
+    if (atomic_load_explicit(&g_rain_fiber_cown_waiters, memory_order_seq_cst) == 0u) return;
     unsigned workers = atomic_load(&g_rain_worker_count);
     for (unsigned i = 0; i < workers; i++) {
         Rain_Worker *w = &g_rain_workers[i];
@@ -425,6 +426,7 @@ static void rain_worker_wake_cowns(Rain_Worker *w) {
         Rain_Fiber *f = *link;
         if (rain_fiber_versions_changed(f->heads, f->versions, f->head_count)) {
             *link = f->next;
+            atomic_fetch_sub(&g_rain_cown_waiters_total, 1u);
             atomic_fetch_sub(&g_rain_fiber_cown_waiters, 1u);
             atomic_fetch_sub(&w->cown_wait_count, 1u);
             f->state = RAIN_RUNNABLE;
@@ -795,7 +797,9 @@ static inline void rain_fiber_wait_versions(Rain_CownHeader **heads,
     Rain_Worker *w = g_rain_worker;
     atomic_fetch_add(&w->cown_wait_count, 1u);
     atomic_fetch_add(&g_rain_fiber_cown_waiters, 1u);
+    atomic_fetch_add(&g_rain_cown_waiters_total, 1u);
     if (rain_fiber_versions_changed(heads, versions, count)) {
+        atomic_fetch_sub(&g_rain_cown_waiters_total, 1u);
         atomic_fetch_sub(&g_rain_fiber_cown_waiters, 1u);
         atomic_fetch_sub(&w->cown_wait_count, 1u);
         return;

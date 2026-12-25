@@ -22,4 +22,12 @@ elif [ -f "$PREFIX/share/rain/tools/rain.py" ]; then
 else
     SCRIPT="$PREFIX/tools/rain.py"
 fi
+if [ "${RAIN_NO_FAST_CLI:-0}" != "1" ]; then
+    CACHE="${RAIN_CACHE_DIR:-$HOME/.cache/rain}"
+    if [ -x "$PREFIX/libexec/rain/rain-fast" ]; then
+        exec "$PREFIX/libexec/rain/rain-fast" "$PREFIX" "$SCRIPT" "$@"
+    elif [ -x "$CACHE/toolchain/rain-fast" ]; then
+        exec "$CACHE/toolchain/rain-fast" "$PREFIX" "$SCRIPT" "$@"
+    fi
+fi
 exec "${RAIN_PYTHON:-python3}" -B "$SCRIPT" "$@"
