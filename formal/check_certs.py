@@ -802,25 +802,38 @@ def verify_cert_file(
         if not prov_ok:
             return False, counts, prov_msg
 
-    lean_lines = [
-        "import RainCore",
-        "",
-        "def certChecks : List (Nat × Bool) := [",
-        ",\n".join(terms),
-        "]",
-        "",
-        "def main : IO UInt32 := do",
-        "  let mut failed : Nat := 0",
-        "  for (idx, ok) in certChecks do",
-        "    if !ok then",
-        '      IO.eprintln s!"FAIL cert #{idx}"',
-        "      failed := failed + 1",
-        "  if failed > 0 then",
-        "    return 1",
-        '  IO.println s!"VERIFIED {certChecks.length}"',
-        "  return 0",
-        "",
-    ]
+    chunk_size = 256
+    lean_lines = ["import RainCore", ""]
+    chunk_names: List[str] = []
+    for ci in range(0, len(terms), chunk_size):
+        cname = f"certChecks_{ci // chunk_size}"
+        chunk_names.append(cname)
+        lean_lines.append(f"def {cname} : List (Nat × Bool) := [")
+        lean_lines.append(",\n".join(terms[ci : ci + chunk_size]))
+        lean_lines.append("]")
+        lean_lines.append("")
+    lean_lines.extend(
+        [
+            "def certChunks : List (List (Nat × Bool)) := [",
+            ",\n".join(f"  {c}" for c in chunk_names),
+            "]",
+            "",
+            "def main : IO UInt32 := do",
+            "  let mut failed : Nat := 0",
+            "  let mut total : Nat := 0",
+            "  for chunk in certChunks do",
+            "    for (idx, ok) in chunk do",
+            "      total := total + 1",
+            "      if !ok then",
+            '        IO.eprintln s!"FAIL cert #{idx}"',
+            "        failed := failed + 1",
+            "  if failed > 0 then",
+            "    return 1",
+            '  IO.println s!"VERIFIED {total}"',
+            "  return 0",
+            "",
+        ]
+    )
     cache_dir = ensure_raincore_olean()
     env = os.environ.copy()
     existing = env.get("LEAN_PATH", "")
