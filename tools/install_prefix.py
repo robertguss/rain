@@ -19,6 +19,7 @@ import rain
 CLI_TOOLS = [
     "rain.py",
     "rain_init.py",
+    "rain_inspect.py",
     "rain_doc.py",
     "rain_ffi.py",
     "rain_format.py",

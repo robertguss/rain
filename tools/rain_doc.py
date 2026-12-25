@@ -52,7 +52,7 @@ def collect_rain_files(target: pathlib.Path) -> List[pathlib.Path]:
 def build_module_doc(
     cli: Any, rainc: pathlib.Path, src_path: pathlib.Path, forbid_comments: bool
 ) -> Tuple[Dict[str, Any] | None, List[Dict[str, Any]]]:
-    from rain_lsp import inspect_project
+    from rain_inspect import inspect_project
 
     info = inspect_project(cli, rainc, src_path, forbid_comments=forbid_comments)
     if not info.get("ok"):
@@ -169,10 +169,47 @@ def render_index_markdown(entries: List[Tuple[Dict[str, Any], str]]) -> str:
     return "\n".join(lines)
 
 
-def parse_args(args: List[str]) -> Tuple[bool, pathlib.Path | None, bool, List[str]]:
+def filter_module_doc_symbol(doc: Dict[str, Any], symbol: str) -> Tuple[Dict[str, Any], bool]:
+    out: Dict[str, Any] = {
+        "module": doc["module"],
+        "file": doc["file"],
+    }
+    found = False
+    for _, key, _ in SECTIONS:
+        matched = [item for item in doc.get(key, []) if item.get("name") == symbol]
+        out[key] = matched
+        if matched:
+            found = True
+    impls = [
+        im
+        for im in doc.get("impls", [])
+        if im.get("target") == symbol
+        or im.get("trait") == symbol
+        or any(m.get("name") == symbol for m in im.get("methods", []))
+    ]
+    out["impls"] = impls
+    if impls:
+        found = True
+    return out, found
+
+
+def available_doc_symbols(modules: List[Dict[str, Any]]) -> List[str]:
+    names = []
+    for doc in modules:
+        for _, key, _ in SECTIONS:
+            for item in doc.get(key, []):
+                if item.get("name"):
+                    names.append(str(item["name"]))
+    return sorted(set(names))
+
+
+def parse_args(
+    args: List[str],
+) -> Tuple[bool, pathlib.Path | None, bool, str | None, List[str]]:
     as_json = False
     out_dir: pathlib.Path | None = None
     forbid_comments = False
+    symbol: str | None = None
     targets: List[str] = []
     i = 0
     while i < len(args):
@@ -182,15 +219,27 @@ def parse_args(args: List[str]) -> Tuple[bool, pathlib.Path | None, bool, List[s
         elif args[i] == "--forbid-comments":
             forbid_comments = True
             i += 1
-        elif args[i] == "--out" and i + 1 < len(args):
+        elif args[i] == "--out":
+            if i + 1 >= len(args) or not args[i + 1]:
+                raise ValueError("--out requires a directory path")
             out_dir = pathlib.Path(args[i + 1])
             i += 2
+        elif args[i] == "--symbol":
+            if i + 1 >= len(args) or not args[i + 1]:
+                raise ValueError("--symbol requires a non-empty symbol name")
+            symbol = args[i + 1]
+            i += 2
+        elif args[i].startswith("--symbol="):
+            symbol = args[i].split("=", 1)[1]
+            if not symbol:
+                raise ValueError("--symbol requires a non-empty symbol name")
+            i += 1
         elif args[i].startswith("--"):
             raise ValueError(f"unknown option '{args[i]}'")
         else:
             targets.append(args[i])
             i += 1
-    return as_json, out_dir, forbid_comments, targets
+    return as_json, out_dir, forbid_comments, symbol, targets
 
 
 def resolve_doc_target(rain: Any, raw: str) -> pathlib.Path | None:
@@ -216,38 +265,45 @@ def resolve_doc_target(rain: Any, raw: str) -> pathlib.Path | None:
     return None
 
 
+def doc_fail(as_json: bool, message: str, rc: int, **extra: Any) -> int:
+    if as_json:
+        payload: Dict[str, Any] = {"ok": False, "error": message, "diagnostics": []}
+        payload.update(extra)
+        print(json.dumps(payload))
+    else:
+        print(message, file=sys.stderr)
+    return rc
+
+
 def main(args: List[str]) -> int:
     import rain
 
+    want_json = "--json" in args
     try:
-        as_json, out_dir, forbid_comments, targets = parse_args(args)
+        as_json, out_dir, forbid_comments, symbol, targets = parse_args(args)
     except ValueError as exc:
-        print(f"rain doc error: {exc}", file=sys.stderr)
-        return 2
+        return doc_fail(want_json, f"rain doc error: {exc}", 2)
     if not targets:
         auto = default_doc_target()
         if auto is None:
-            print(
-                "usage: rain doc [--json] [--out DIR] [--forbid-comments] "
-                "FILE_OR_DIR_OR_MODULE",
-                file=sys.stderr,
+            return doc_fail(
+                as_json,
+                "usage: rain doc [--json] [--symbol NAME] [--out DIR] "
+                "[--forbid-comments] FILE_OR_DIR_OR_MODULE",
+                2,
             )
-            return 2
         target = auto
     elif len(targets) == 1:
         resolved = resolve_doc_target(rain, targets[0])
         if resolved is None:
-            print(f"no .rain files or module found for '{targets[0]}'", file=sys.stderr)
-            return 1
+            return doc_fail(as_json, f"no .rain files or module found for '{targets[0]}'", 1)
         target = resolved
     else:
-        print("rain doc accepts a single FILE_OR_DIR_OR_MODULE target", file=sys.stderr)
-        return 2
+        return doc_fail(as_json, "rain doc accepts a single FILE_OR_DIR_OR_MODULE target", 2)
 
     files = collect_rain_files(target)
     if not files:
-        print(f"no .rain files found at {target}", file=sys.stderr)
-        return 1
+        return doc_fail(as_json, f"no .rain files found at {target}", 1)
 
     root = rain.cache_root()
     rainc = rain.ensure_rainc(root, sanitize=False)
@@ -255,14 +311,42 @@ def main(args: List[str]) -> int:
     for src_path in files:
         doc, diags = build_module_doc(rain, rainc, src_path, forbid_comments)
         if doc is None:
-            for d in diags:
-                line = d.get("line", 1)
-                col = d.get("col", 1)
-                code = d.get("code", "R901")
-                msg = d.get("message", "inspection failed")
-                print(f"{src_path}:{line}:{col}: {code}: {msg}", file=sys.stderr)
+            if as_json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "file": str(src_path),
+                            "error": "documentation inspection failed",
+                            "diagnostics": diags,
+                        }
+                    )
+                )
+            else:
+                for d in diags:
+                    line = d.get("line", 1)
+                    col = d.get("col", 1)
+                    code = d.get("code", "R901")
+                    msg = d.get("message", "inspection failed")
+                    print(f"{src_path}:{line}:{col}: {code}: {msg}", file=sys.stderr)
             return 1
         modules.append(doc)
+
+    if symbol is not None:
+        filtered: List[Dict[str, Any]] = []
+        for doc in modules:
+            fdoc, matched = filter_module_doc_symbol(doc, symbol)
+            if matched:
+                filtered.append(fdoc)
+        if not filtered:
+            return doc_fail(
+                as_json,
+                f"symbol '{symbol}' not found in {target}",
+                1,
+                symbol=symbol,
+                available_symbols=available_doc_symbols(modules)[:40],
+            )
+        modules = filtered
 
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -270,7 +354,7 @@ def main(args: List[str]) -> int:
             payload = {"ok": True, "modules": modules}
             text = json.dumps(payload, indent=2) + "\n"
             (out_dir / "api.json").write_text(text, encoding="utf-8")
-            print(f"DOCS {out_dir / 'api.json'}")
+            print(json.dumps({"ok": True, "output": str(out_dir / "api.json")}))
             return 0
         index_entries: List[Tuple[Dict[str, Any], str]] = []
         base_dir = target if target.is_dir() else target.parent
@@ -285,7 +369,10 @@ def main(args: List[str]) -> int:
         return 0
 
     if as_json:
-        print(json.dumps({"ok": True, "modules": modules}, indent=2))
+        out_obj: Dict[str, Any] = {"ok": True, "modules": modules}
+        if symbol is not None:
+            out_obj["symbol"] = symbol
+        print(json.dumps(out_obj, indent=2))
         return 0
 
     rendered = "\n---\n\n".join(render_module_markdown(doc).rstrip() for doc in modules) + "\n"

@@ -388,7 +388,11 @@ def main() -> int:
     as_json = "--json" in args
     files = [a for a in args if not a.startswith("--")]
     if len(files) != 2:
-        print("usage: rain diff [--json] OLD.rain NEW.rain", file=sys.stderr)
+        msg = "usage: rain diff [--json] OLD.rain NEW.rain"
+        if as_json:
+            sys.stdout.write(json.dumps({"ok": False, "error": msg, "errors": [msg]}) + "\n")
+        else:
+            print(msg, file=sys.stderr)
         return 2
     return run_rain_diff(pathlib.Path(files[0]), pathlib.Path(files[1]), as_json)
 

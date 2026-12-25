@@ -1988,6 +1988,8 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
         tool_names = [t["name"] for t in resps[1]["result"]["tools"]]
         if tool_names != [
             "rain_check",
+            "rain_doc",
+            "rain_inspect",
             "rain_test",
             "rain_sim",
             "rain_diff",

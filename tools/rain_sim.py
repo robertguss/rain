@@ -329,25 +329,39 @@ def extract_stderr_snippet(err_text: str) -> str:
 def main() -> int:
     from rain import build_rain_target, cache_root, default_project_entry, ensure_rainc
 
+    want_json = "--json" in sys.argv[1:]
     try:
         cfg = parse_cli(sys.argv[1:])
     except ValueError as exc:
-        print(f"rain sim error: {exc}", file=sys.stderr)
+        if want_json:
+            print(json.dumps({"ok": False, "error": f"rain sim error: {exc}"}))
+        else:
+            print(f"rain sim error: {exc}", file=sys.stderr)
         return 2
     if not cfg["file"]:
         entry = default_project_entry()
         if entry is not None:
             cfg["file"] = str(entry)
     if not cfg["file"]:
-        print(
+        msg = (
             "usage: rain sim [--seeds N] [--seed HEX] [--mask HEX] [--faults LIST] "
             "[--rate PCT] [--max-events N] [--max-file-bytes N] [--jobs N] "
             "[--mode auto|test|run|bin] [--shrink] [--sanitize] [--json] "
-            "[--ffi MANIFEST] FILE",
-            file=sys.stderr,
+            "[--ffi MANIFEST] FILE"
         )
+        if cfg["as_json"]:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(msg, file=sys.stderr)
         return 2
     src_path = pathlib.Path(cfg["file"])
+    if not src_path.is_file():
+        msg = f"rain sim: file not found: {src_path}"
+        if cfg["as_json"]:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
     if cfg["mode"] == "auto":
         has_tests = bool(TEST_DECL_RE.search(strip_rain_strings_and_comments(src_path.read_text())))
         entry_mode = "test" if has_tests else "bin"

@@ -415,8 +415,17 @@ def print_receipt_text(receipt: Dict[str, Any]) -> None:
         print(f"  error        : {err}", file=sys.stderr)
 
 
+def audit_fail(as_json: bool, message: str, rc: int) -> int:
+    if as_json:
+        print(json.dumps({"ok": False, "error": message, "errors": [message]}))
+    else:
+        print(message, file=sys.stderr)
+    return rc
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     raw = sys.argv[1:] if argv is None else argv
+    want_json = "--json" in raw
     as_json = False
     emit_certs = False
     verify_lean = False
@@ -450,25 +459,23 @@ def main(argv: Optional[List[str]] = None) -> int:
             target = raw[i + 1]
             i += 2
         elif tok.startswith("--"):
-            print(f"rain audit: unknown option '{tok}'", file=sys.stderr)
-            return 2
+            return audit_fail(want_json, f"rain audit: unknown option '{tok}'", 2)
         else:
             files.append(tok)
             i += 1
     if len(files) > 1:
-        print(
+        return audit_fail(
+            as_json,
             "usage: rain audit [--json] [--certs] [--verify-lean] "
             "[--ffi FILE] [--binary PATH] [--target TARGET] [FILE]",
-            file=sys.stderr,
+            2,
         )
-        return 2
     if files:
         entry = pathlib.Path(files[0])
     else:
         default_entry = rain_cli.default_project_entry()
         if default_entry is None:
-            print("rain audit: expected a .rain file or rain.toml project", file=sys.stderr)
-            return 2
+            return audit_fail(as_json, "rain audit: expected a .rain file or rain.toml project", 2)
         entry = default_entry
     try:
         receipt = compute_trust_receipt(
@@ -481,8 +488,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             target=target,
         )
     except (OSError, ValueError) as exc:
-        print(f"rain audit: {exc}", file=sys.stderr)
-        return 1
+        return audit_fail(as_json, f"rain audit: {exc}", 1)
     if as_json:
         print(json.dumps(receipt, indent=2))
     else:

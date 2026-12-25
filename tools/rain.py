@@ -1525,6 +1525,47 @@ def transitive_deps(
     return out
 
 
+def emit_json_error(
+    message: str,
+    *,
+    code: str = "R901",
+    file_path: str = "",
+    diagnostics: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    diags = diagnostics
+    if diags is None:
+        diags = [
+            {
+                "code": code,
+                "line": 1,
+                "col": 1,
+                "end_line": 1,
+                "end_col": 1,
+                "message": message,
+                "fix_hint": "",
+            }
+        ]
+    payload: Dict[str, Any] = {"ok": False, "error": message, "diagnostics": diags}
+    if file_path:
+        payload["file"] = file_path
+    print(json.dumps(payload))
+
+
+def cli_fail(
+    as_json: bool,
+    message: str,
+    rc: int = 2,
+    *,
+    code: str = "R901",
+    file_path: str = "",
+) -> int:
+    if as_json:
+        emit_json_error(message, code=code, file_path=file_path)
+    else:
+        print(message, file=sys.stderr)
+    return rc
+
+
 def ensure_iface(
     rainc: pathlib.Path,
     root: pathlib.Path,
@@ -1533,9 +1574,31 @@ def ensure_iface(
     pinned: Set[str],
     forbid_comments: bool = False,
     debug_lines: bool = False,
+    as_json: bool = False,
 ) -> Tuple[pathlib.Path, str]:
     iface_dir = root / "ifaces"
     iface_dir.mkdir(parents=True, exist_ok=True)
+    mod_bytes = mod_path.read_bytes()
+    rtag = rainc_cache_tag(rainc)
+    skey_parts = [
+        b"iface-map-v1",
+        rtag,
+        b"1" if debug_lines else b"0",
+        b"1" if forbid_comments else b"0",
+        mod_bytes,
+    ]
+    for _, dh in dep_ifaces:
+        skey_parts.append(dh.encode())
+    map_name = f"map_{hash_parts(skey_parts)[:24]}.txt"
+    map_path = iface_dir / map_name
+    if map_path.is_file():
+        cached_hash = map_path.read_text(encoding="utf-8").strip()
+        if len(cached_hash) >= 24:
+            cached_iface = iface_dir / f"{cached_hash[:24]}.raini"
+            if cached_iface.is_file():
+                pinned.add(f"ifaces/{cached_iface.name}")
+                pinned.add(f"ifaces/{map_name}")
+                return cached_iface, cached_hash
     cmd = [str(rainc), "iface"]
     if debug_lines:
         cmd.append("--emit-lines")
@@ -1546,8 +1609,19 @@ def ensure_iface(
     cmd.append(str(mod_path))
     res = subprocess.run(cmd, text=True, capture_output=True)
     if res.returncode != 0:
-        sys.stderr.write(res.stderr)
-        sys.stdout.write(res.stdout)
+        if as_json:
+            jcmd = [cmd[0], cmd[1], "--json", *cmd[2:]]
+            jres = subprocess.run(jcmd, text=True, capture_output=True)
+            if jres.stdout.strip().startswith("{"):
+                sys.stdout.write(jres.stdout)
+            else:
+                emit_json_error(
+                    res.stderr.strip() or f"interface check failed for {mod_path}",
+                    file_path=str(mod_path),
+                )
+        else:
+            sys.stderr.write(res.stderr)
+            sys.stdout.write(res.stdout)
         raise SystemExit(res.returncode)
     data = res.stdout.encode()
     ihash = hash_parts([data])
@@ -1556,8 +1630,35 @@ def ensure_iface(
         tmp = ipath.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_bytes(data)
         tmp.replace(ipath)
+    mtmp = map_path.with_suffix(f".{os.getpid()}.tmp")
+    mtmp.write_text(ihash + "\n", encoding="utf-8")
+    mtmp.replace(map_path)
     pinned.add(f"ifaces/{ipath.name}")
+    pinned.add(f"ifaces/{map_name}")
     return ipath, ihash
+
+
+def dep_check_stamp(
+    rainc: pathlib.Path,
+    root: pathlib.Path,
+    mod_path: pathlib.Path,
+    dep_ifaces: List[Tuple[pathlib.Path, str]],
+    target: str,
+    forbid_comments: bool,
+) -> Tuple[pathlib.Path, str]:
+    cdir = root / "check_stamps"
+    cdir.mkdir(parents=True, exist_ok=True)
+    parts = [
+        b"check-stamp-v1",
+        rainc_cache_tag(rainc),
+        target.encode(),
+        b"1" if forbid_comments else b"0",
+        mod_path.read_bytes(),
+    ]
+    for _, dh in dep_ifaces:
+        parts.append(dh.encode())
+    name = f"{hash_parts(parts)[:24]}.ok"
+    return cdir / name, f"check_stamps/{name}"
 
 
 def build_module_obj(
@@ -3048,6 +3149,13 @@ def run_check(
     emit_certs: pathlib.Path | None = None,
     target: str = "native",
 ) -> int:
+    if not src_path.is_file():
+        return cli_fail(
+            as_json,
+            f"rain check: file not found: {src_path}",
+            1,
+            file_path=str(src_path),
+        )
     pinned: Set[str] = pin_rainc(root, rainc)
     order, deps_map = collect_module_order(src_path)
     entry_resolved = src_path.resolve()
@@ -3072,7 +3180,17 @@ def run_check(
                     pinned,
                     forbid_comments=forbid_comments,
                     debug_lines=(emit_certs is not None),
+                    as_json=as_json,
                 )
+                stamp_p: Optional[pathlib.Path] = None
+                stamp_rel = ""
+                if emit_certs is None:
+                    stamp_p, stamp_rel = dep_check_stamp(
+                        rainc, root, mod, dep_ifaces, target, forbid_comments
+                    )
+                    if stamp_p.is_file():
+                        pinned.add(stamp_rel)
+                        continue
                 m_args = [str(rainc), "check", "--mode", "obj"] + (["--json"] if as_json else [])
                 if target != "native":
                     m_args += ["--target", target]
@@ -3090,6 +3208,11 @@ def run_check(
                     sys.stderr.write(m_res.stderr)
                     enforce_lru(root, pinned)
                     return m_res.returncode
+                if stamp_p is not None:
+                    stmp = stamp_p.with_suffix(f".{os.getpid()}.tmp")
+                    stmp.write_bytes(b"ok\n")
+                    stmp.replace(stamp_p)
+                    pinned.add(stamp_rel)
                 if mod_cert is not None:
                     merged_certs.extend(json.loads(mod_cert.read_text(encoding="utf-8")))
         c_args = [str(rainc), "check"] + (["--json"] if as_json else [])
@@ -3121,6 +3244,98 @@ def run_check(
             cert_dir_ctx.cleanup()
 
 
+def run_check_stdin(
+    rainc: pathlib.Path,
+    root: pathlib.Path,
+    virtual_path: pathlib.Path,
+    source_text: str,
+    as_json: bool,
+    forbid_comments: bool = False,
+    target: str = "native",
+) -> int:
+    import tempfile
+    from rain_inspect import inspection_order
+
+    pinned: Set[str] = pin_rainc(root, rainc)
+    entry_resolved = virtual_path.resolve()
+    buffers = {entry_resolved: source_text}
+    try:
+        order, deps_map = inspection_order(sys.modules[__name__], entry_resolved, buffers, set())
+    except (SystemExit, OSError, ValueError, RecursionError) as exc:
+        return cli_fail(as_json, str(exc), 1, file_path=str(virtual_path))
+    iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
+    for mod in order:
+        if mod == entry_resolved:
+            continue
+        dep_ifaces = [iface_cache[d] for d in transitive_deps(mod, deps_map)]
+        iface_cache[mod] = ensure_iface(
+            rainc,
+            root,
+            mod,
+            dep_ifaces,
+            pinned,
+            forbid_comments=forbid_comments,
+            debug_lines=False,
+            as_json=as_json,
+        )
+        stamp_p, stamp_rel = dep_check_stamp(
+            rainc, root, mod, dep_ifaces, target, forbid_comments
+        )
+        if stamp_p.is_file():
+            pinned.add(stamp_rel)
+            continue
+        m_args = [str(rainc), "check", "--mode", "obj"] + (["--json"] if as_json else [])
+        if target != "native":
+            m_args += ["--target", target]
+        if forbid_comments:
+            m_args.append("--forbid-comments")
+        for ipath, _ in dep_ifaces:
+            m_args += ["-I", str(ipath)]
+        m_args.append(str(mod))
+        m_res = subprocess.run(m_args, capture_output=True, text=True)
+        if m_res.returncode != 0:
+            sys.stdout.write(m_res.stdout)
+            sys.stderr.write(m_res.stderr)
+            enforce_lru(root, pinned)
+            return m_res.returncode
+        stmp = stamp_p.with_suffix(f".{os.getpid()}.tmp")
+        stmp.write_bytes(b"ok\n")
+        stmp.replace(stamp_p)
+        pinned.add(stamp_rel)
+
+    with tempfile.TemporaryDirectory(prefix="rain-stdin-") as td:
+        tmp_name = virtual_path.name if virtual_path.name.endswith(".rain") else "stdin.rain"
+        tmp_file = pathlib.Path(td) / tmp_name
+        tmp_file.write_text(source_text, encoding="utf-8")
+        c_args = [str(rainc), "check"] + (["--json"] if as_json else [])
+        if target != "native":
+            c_args += ["--target", target]
+        if forbid_comments:
+            c_args.append("--forbid-comments")
+        for dep in transitive_deps(entry_resolved, deps_map):
+            c_args += ["-I", str(iface_cache[dep][0])]
+        c_args.append(str(tmp_file))
+        res = subprocess.run(c_args, capture_output=True, text=True)
+        if as_json:
+            try:
+                payload = json.loads(res.stdout)
+                if isinstance(payload, dict):
+                    payload["file"] = str(virtual_path)
+                    print(json.dumps(payload))
+                else:
+                    sys.stdout.write(res.stdout)
+            except ValueError:
+                emit_json_error(
+                    res.stderr.strip() or res.stdout.strip() or "compiler check failed",
+                    file_path=str(virtual_path),
+                )
+        else:
+            sys.stdout.write(res.stdout.replace(str(tmp_file), str(virtual_path)))
+            sys.stderr.write(res.stderr.replace(str(tmp_file), str(virtual_path)))
+    enforce_lru(root, pinned)
+    return res.returncode
+
+
 def run_check_targets(
     rainc: pathlib.Path,
     root: pathlib.Path,
@@ -3141,8 +3356,7 @@ def run_check_targets(
             target=target,
         )
     if emit_certs is not None:
-        print("rain check: --emit-certs requires a single entry file", file=sys.stderr)
-        return 2
+        return cli_fail(as_json, "rain check: --emit-certs requires a single entry file", 2)
     pinned: Set[str] = pin_rainc(root, rainc)
     iface_cache: Dict[pathlib.Path, Tuple[pathlib.Path, str]] = {}
     checked: Set[pathlib.Path] = set()
@@ -3162,7 +3376,16 @@ def run_check_targets(
                     pinned,
                     forbid_comments=forbid_comments,
                     debug_lines=(emit_certs is not None),
+                    as_json=as_json,
                 )
+            stamp_p, stamp_rel = dep_check_stamp(
+                rainc, root, mod, dep_ifaces, target, forbid_comments
+            )
+            if stamp_p.is_file():
+                pinned.add(stamp_rel)
+                checked.add(mod)
+                checked_files.append(str(mod))
+                continue
             m_args = [str(rainc), "check", "--mode", "obj"] + (["--json"] if as_json else [])
             if target != "native":
                 m_args += ["--target", target]
@@ -3177,6 +3400,10 @@ def run_check_targets(
                 sys.stderr.write(m_res.stderr)
                 enforce_lru(root, pinned)
                 return m_res.returncode
+            stmp = stamp_p.with_suffix(f".{os.getpid()}.tmp")
+            stmp.write_bytes(b"ok\n")
+            stmp.replace(stamp_p)
+            pinned.add(stamp_rel)
             checked.add(mod)
             checked_files.append(str(mod))
     if as_json:
@@ -3192,11 +3419,21 @@ def run_inspect(
     root: pathlib.Path,
     src_path: pathlib.Path,
     forbid_comments: bool = False,
+    symbol: Optional[str] = None,
+    code: Optional[str] = None,
 ) -> int:
-    from rain_lsp import inspect_project
+    from rain_inspect import filter_inspection_symbol, inspect_project
 
-    result = inspect_project(sys.modules[__name__], rainc, src_path,
-                             forbid_comments=forbid_comments)
+    buffers = {src_path.resolve(): code} if code is not None else None
+    result = inspect_project(
+        sys.modules[__name__],
+        rainc,
+        src_path,
+        buffers=buffers,
+        forbid_comments=forbid_comments,
+    )
+    if symbol is not None and result.get("ok"):
+        result = filter_inspection_symbol(result, symbol)
     print(json.dumps(result))
     return 0 if result["ok"] else 1
 
@@ -3482,10 +3719,13 @@ def main() -> int:
     forbid_comments = "--forbid-comments" in rest
     build_lib = "--lib" in rest
     build_shared = "--shared" in rest
+    from_stdin = "--stdin" in rest
     out_path = None
     ffi_manifest = None
     emit_certs = None
     test_filter = None
+    virtual_path = None
+    inspect_symbol = None
     target = "native"
     cpu = os.environ.get("RAIN_CPU", "generic") or "generic"
     cpu_explicit = False
@@ -3493,7 +3733,13 @@ def main() -> int:
     i = 0
     while i < len(rest):
         if rest[i] in (
-            "--sanitize", "--release", "--json", "--forbid-comments", "--lib", "--shared"
+            "--sanitize",
+            "--release",
+            "--json",
+            "--forbid-comments",
+            "--lib",
+            "--shared",
+            "--stdin",
         ):
             i += 1
         elif rest[i] == "-o" and i + 1 < len(rest):
@@ -3505,22 +3751,37 @@ def main() -> int:
         elif rest[i] == "--emit-certs" and i + 1 < len(rest):
             emit_certs = pathlib.Path(rest[i + 1])
             i += 2
+        elif rest[i] == "--virtual-path":
+            if i + 1 >= len(rest) or not rest[i + 1]:
+                return cli_fail(as_json, f"rain {cmd}: --virtual-path requires a file path", 2)
+            virtual_path = pathlib.Path(rest[i + 1])
+            i += 2
+        elif rest[i] == "--symbol":
+            if i + 1 >= len(rest) or not rest[i + 1]:
+                return cli_fail(as_json, f"rain {cmd}: --symbol requires a symbol name", 2)
+            inspect_symbol = rest[i + 1]
+            i += 2
+        elif rest[i].startswith("--symbol="):
+            inspect_symbol = rest[i].split("=", 1)[1]
+            if not inspect_symbol:
+                return cli_fail(as_json, f"rain {cmd}: --symbol requires a symbol name", 2)
+            i += 1
         elif rest[i] == "--target":
             if i + 1 >= len(rest) or not rest[i + 1]:
-                print(
+                return cli_fail(
+                    as_json,
                     f"rain {cmd}: --target requires one of {', '.join(VALID_TARGETS)}",
-                    file=sys.stderr,
+                    2,
                 )
-                return 2
             target = rest[i + 1]
             i += 2
         elif rest[i] == "--cpu":
             if i + 1 >= len(rest) or not rest[i + 1]:
-                print(
+                return cli_fail(
+                    as_json,
                     f"rain {cmd}: --cpu requires one of {', '.join(VALID_CPUS)}",
-                    file=sys.stderr,
+                    2,
                 )
-                return 2
             cpu = rest[i + 1]
             cpu_explicit = True
             i += 2
@@ -3530,92 +3791,128 @@ def main() -> int:
             i += 1
         elif rest[i] == "--filter":
             if i + 1 >= len(rest) or not rest[i + 1]:
-                print("rain test: --filter requires a non-empty substring", file=sys.stderr)
-                return 2
+                return cli_fail(as_json, "rain test: --filter requires a non-empty substring", 2)
             test_filter = rest[i + 1]
             i += 2
+        elif rest[i].startswith("--"):
+            return cli_fail(as_json, f"rain {cmd}: unknown option '{rest[i]}'", 2)
         else:
             files.append(rest[i])
             i += 1
+    if inspect_symbol is not None and cmd != "inspect":
+        return cli_fail(as_json, f"rain {cmd}: --symbol is only supported by 'rain inspect'", 2)
+    if (from_stdin or virtual_path is not None) and cmd not in ("check", "inspect"):
+        return cli_fail(
+            as_json,
+            f"rain {cmd}: --stdin/--virtual-path are only supported by 'rain check'/'rain inspect'",
+            2,
+        )
+    if virtual_path is not None and not from_stdin:
+        return cli_fail(as_json, f"rain {cmd}: --virtual-path requires --stdin", 2)
+    if from_stdin and files:
+        return cli_fail(
+            as_json,
+            f"rain {cmd}: pass --virtual-path PATH instead of positional files with --stdin",
+            2,
+        )
     if cpu not in VALID_CPUS:
-        print(
-            f"rain {cmd}: unsupported --cpu '{cpu}' "
-            f"(expected one of {', '.join(VALID_CPUS)})",
-            file=sys.stderr,
+        return cli_fail(
+            as_json,
+            f"rain {cmd}: unsupported --cpu '{cpu}' (expected one of {', '.join(VALID_CPUS)})",
+            2,
         )
-        return 2
     if cpu_explicit and cmd not in ("build", "run", "test"):
-        print(
+        return cli_fail(
+            as_json,
             f"rain {cmd}: --cpu is only supported by 'rain build', 'rain run', and 'rain test'",
-            file=sys.stderr,
+            2,
         )
-        return 2
     if is_wasm_target(target) and cpu != "generic":
         if cpu_explicit:
-            print(
+            return cli_fail(
+                as_json,
                 f"rain {cmd}: --cpu '{cpu}' is not supported on WebAssembly target '{target}'",
-                file=sys.stderr,
+                2,
             )
-            return 2
         cpu = "generic"
     if target not in VALID_TARGETS:
-        print(
+        return cli_fail(
+            as_json,
             f"rain {cmd}: unsupported --target '{target}' "
             f"(expected one of {', '.join(VALID_TARGETS)})",
-            file=sys.stderr,
+            2,
         )
-        return 2
     if target != "native" and cmd not in ("check", "build", "run", "test"):
-        print(
+        return cli_fail(
+            as_json,
             f"rain {cmd}: --target is only supported by 'rain check', 'rain build', "
             "'rain run', and 'rain test'",
-            file=sys.stderr,
+            2,
         )
-        return 2
     if (build_lib or build_shared) and cmd != "build":
-        print(f"rain {cmd}: --lib/--shared are only supported by 'rain build'", file=sys.stderr)
-        return 2
+        return cli_fail(
+            as_json, f"rain {cmd}: --lib/--shared are only supported by 'rain build'", 2
+        )
     if build_shared and not build_lib:
-        print("rain build: --shared requires --lib", file=sys.stderr)
-        return 2
+        return cli_fail(as_json, "rain build: --shared requires --lib", 2)
     if is_wasm_target(target):
         if sanitize:
-            print(
+            return cli_fail(
+                as_json,
                 f"rain {cmd}: --sanitize is not supported on WebAssembly target '{target}'",
-                file=sys.stderr,
+                2,
             )
-            return 2
         if build_shared:
-            print(
+            return cli_fail(
+                as_json,
                 f"rain build: --shared does not apply to WebAssembly target '{target}'; "
                 f"use 'rain build --lib --target {target}' to emit a standalone .wasm library",
-                file=sys.stderr,
+                2,
             )
-            return 2
         if (
             target == "wasm32-unknown-unknown"
             and cmd != "check"
             and (cmd != "build" or not build_lib)
         ):
-            print(
+            return cli_fail(
+                as_json,
                 f"rain {cmd}: --target wasm32-unknown-unknown has no OS/WASI entrypoint; "
                 "use 'rain build --lib --target wasm32-unknown-unknown' "
                 "(or --target wasm32-wasip1)",
-                file=sys.stderr,
+                2,
             )
-            return 2
     if test_filter is not None and cmd != "test":
-        print(f"rain {cmd}: --filter is only supported by 'rain test'", file=sys.stderr)
-        return 2
+        return cli_fail(as_json, f"rain {cmd}: --filter is only supported by 'rain test'", 2)
     if len(files) > 1 and cmd != "test":
-        print(
+        return cli_fail(
+            as_json,
             f"rain {cmd}: expected at most one source file (pass program args after '--')",
-            file=sys.stderr,
+            2,
         )
-        return 2
+    stdin_text: Optional[str] = None
+    if from_stdin:
+        raw_in = sys.stdin.buffer.read(16 * 1024 * 1024 + 1)
+        if len(raw_in) > 16 * 1024 * 1024:
+            return cli_fail(
+                as_json or cmd == "inspect",
+                f"rain {cmd}: --stdin input exceeds 16 MiB limit",
+                2,
+            )
+        try:
+            stdin_text = raw_in.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return cli_fail(
+                as_json or cmd == "inspect",
+                f"rain {cmd}: --stdin input is not valid UTF-8: {exc}",
+                1,
+            )
+        if virtual_path is None:
+            virtual_path = pathlib.Path.cwd() / "stdin.rain"
     test_targets: List[pathlib.Path] = []
     check_targets: List[pathlib.Path] = []
-    if cmd == "test":
+    if from_stdin:
+        check_targets = [virtual_path] if virtual_path is not None else []
+    elif cmd == "test":
         if files:
             for item in files:
                 p = pathlib.Path(item)
@@ -3629,12 +3926,12 @@ def main() -> int:
         else:
             test_targets = discover_project_tests()
         if not test_targets:
-            print(
+            return cli_fail(
+                as_json,
                 "rain test: no Rain source file given and no rain.toml found "
                 "in current or parent directories",
-                file=sys.stderr,
+                2,
             )
-            return 2
     elif not files:
         entry = default_project_entry(prefer_lib=build_lib)
         if entry is not None:
@@ -3643,132 +3940,227 @@ def main() -> int:
         elif cmd == "check":
             check_targets = discover_project_sources()
             if not check_targets:
-                print(
+                return cli_fail(
+                    as_json,
                     "rain check: no Rain source file given and no rain.toml found "
                     "in current or parent directories",
-                    file=sys.stderr,
+                    2,
                 )
-                return 2
         else:
-            print(
+            return cli_fail(
+                as_json or cmd == "inspect",
                 f"rain {cmd}: no Rain source file given and no rain.toml found "
                 "in current or parent directories",
-                file=sys.stderr,
+                2,
             )
-            return 2
     else:
         check_targets = [pathlib.Path(files[0])]
     root = cache_root()
     rainc = ensure_rainc(root, sanitize=sanitize)
-    if cmd == "test":
-        return run_test_targets(
-            rainc,
-            root,
-            test_targets,
-            release=release,
-            sanitize=sanitize,
-            as_json=as_json,
-            ffi_manifest=ffi_manifest,
-            forbid_comments=forbid_comments,
-            test_filter=test_filter,
-            target=target,
-            cpu=cpu,
+    want_json_err = as_json or cmd == "inspect"
+    import contextlib
+    import io
+
+    err_buf = io.StringIO()
+    out_buf = io.StringIO()
+    try:
+        if cmd == "test":
+            with (
+                contextlib.redirect_stderr(err_buf)
+                if want_json_err
+                else contextlib.nullcontext()
+            ):
+                return run_test_targets(
+                    rainc,
+                    root,
+                    test_targets,
+                    release=release,
+                    sanitize=sanitize,
+                    as_json=as_json,
+                    ffi_manifest=ffi_manifest,
+                    forbid_comments=forbid_comments,
+                    test_filter=test_filter,
+                    target=target,
+                    cpu=cpu,
+                )
+        if cmd == "check":
+            if from_stdin and virtual_path is not None and stdin_text is not None:
+                return run_check_stdin(
+                    rainc,
+                    root,
+                    virtual_path,
+                    stdin_text,
+                    as_json,
+                    forbid_comments=forbid_comments,
+                    target=target,
+                )
+            with (
+                contextlib.redirect_stderr(err_buf)
+                if want_json_err
+                else contextlib.nullcontext()
+            ):
+                return run_check_targets(
+                    rainc,
+                    root,
+                    check_targets,
+                    as_json,
+                    forbid_comments=forbid_comments,
+                    emit_certs=emit_certs,
+                    target=target,
+                )
+        src_path = (
+            virtual_path if from_stdin and virtual_path is not None else pathlib.Path(files[0])
         )
-    if cmd == "check":
-        return run_check_targets(
-            rainc,
-            root,
-            check_targets,
-            as_json,
-            forbid_comments=forbid_comments,
-            emit_certs=emit_certs,
-            target=target,
-        )
-    src_path = pathlib.Path(files[0])
-    if cmd == "inspect":
-        return run_inspect(rainc, root, src_path, forbid_comments=forbid_comments)
-    if cmd == "build":
-        if build_lib:
-            lib_p, hdr_p = build_rain_library(
+        if cmd == "inspect":
+            return run_inspect(
                 rainc,
                 root,
                 src_path,
-                shared=build_shared,
+                forbid_comments=forbid_comments,
+                symbol=inspect_symbol,
+                code=stdin_text,
+            )
+        if cmd == "build":
+            with (
+                contextlib.redirect_stderr(err_buf)
+                if want_json_err
+                else contextlib.nullcontext()
+            ):
+                if build_lib:
+                    lib_p, hdr_p = build_rain_library(
+                        rainc,
+                        root,
+                        src_path,
+                        shared=build_shared,
+                        release=release,
+                        sanitize=sanitize,
+                        out_path=out_path,
+                        ffi_manifest=ffi_manifest,
+                        forbid_comments=forbid_comments,
+                        target=target,
+                        cpu=cpu,
+                    )
+                    if out_path is not None:
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        hdr_out = (
+                            out_path.with_suffix(".h")
+                            if out_path.suffix in (".a", ".so", ".dylib", ".wasm")
+                            else pathlib.Path(f"{out_path}.h")
+                        )
+                        shutil.copy2(lib_p, out_path)
+                        shutil.copy2(hdr_p, hdr_out)
+                        if as_json:
+                            print(
+                                json.dumps(
+                                    {"ok": True, "output": str(out_path), "header": str(hdr_out)}
+                                )
+                            )
+                        else:
+                            print(f"BUILT {out_path}")
+                    else:
+                        if as_json:
+                            print(
+                                json.dumps(
+                                    {"ok": True, "output": str(lib_p), "header": str(hdr_p)}
+                                )
+                            )
+                        else:
+                            print(f"BUILT {lib_p}")
+                    return 0
+                b = build_rain_target(
+                    rainc,
+                    root,
+                    src_path,
+                    "bin",
+                    release=release,
+                    sanitize=sanitize,
+                    ffi_manifest=ffi_manifest,
+                    forbid_comments=forbid_comments,
+                    target=target,
+                    cpu=cpu,
+                )
+                if out_path:
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(b, out_path)
+                    if not sanitize and ffi_manifest is None and target == "native":
+                        order, _ = collect_module_order(src_path)
+                        write_fast_build_stamp(
+                            root,
+                            rainc,
+                            src_path.resolve(),
+                            order,
+                            b,
+                            out_path,
+                            release,
+                            cpu,
+                            forbid_comments,
+                        )
+                    if as_json:
+                        print(json.dumps({"ok": True, "output": str(out_path)}))
+                    else:
+                        print(f"BUILT {out_path}")
+                else:
+                    if not sanitize and ffi_manifest is None and target == "native":
+                        order, _ = collect_module_order(src_path)
+                        write_fast_build_stamp(
+                            root,
+                            rainc,
+                            src_path.resolve(),
+                            order,
+                            b,
+                            None,
+                            release,
+                            cpu,
+                            forbid_comments,
+                        )
+                    if as_json:
+                        print(json.dumps({"ok": True, "output": str(b)}))
+                    else:
+                        print(f"BUILT {b}")
+                return 0
+        if cmd == "run":
+            b = build_rain_target(
+                rainc,
+                root,
+                src_path,
+                "bin",
                 release=release,
                 sanitize=sanitize,
-                out_path=out_path,
                 ffi_manifest=ffi_manifest,
                 forbid_comments=forbid_comments,
                 target=target,
                 cpu=cpu,
             )
-            if out_path is not None:
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                hdr_out = (
-                    out_path.with_suffix(".h")
-                    if out_path.suffix in (".a", ".so", ".dylib", ".wasm")
-                    else pathlib.Path(f"{out_path}.h")
-                )
-                shutil.copy2(lib_p, out_path)
-                shutil.copy2(hdr_p, hdr_out)
-                print(f"BUILT {out_path}")
-            else:
-                print(f"BUILT {lib_p}")
-            return 0
-        b = build_rain_target(
-            rainc,
-            root,
-            src_path,
-            "bin",
-            release=release,
-            sanitize=sanitize,
-            ffi_manifest=ffi_manifest,
-            forbid_comments=forbid_comments,
-            target=target,
-            cpu=cpu,
-        )
-        if out_path:
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(b, out_path)
             if not sanitize and ffi_manifest is None and target == "native":
                 order, _ = collect_module_order(src_path)
                 write_fast_build_stamp(
-                    root, rainc, src_path.resolve(), order, b, out_path,
-                    release, cpu, forbid_comments,
+                    root,
+                    rainc,
+                    src_path.resolve(),
+                    order,
+                    b,
+                    None,
+                    release,
+                    cpu,
+                    forbid_comments,
                 )
-            print(f"BUILT {out_path}")
-        else:
-            if not sanitize and ffi_manifest is None and target == "native":
-                order, _ = collect_module_order(src_path)
-                write_fast_build_stamp(
-                    root, rainc, src_path.resolve(), order, b, None,
-                    release, cpu, forbid_comments,
-                )
-            print(f"BUILT {b}")
-        return 0
-    if cmd == "run":
-        b = build_rain_target(
-            rainc,
-            root,
-            src_path,
-            "bin",
-            release=release,
-            sanitize=sanitize,
-            ffi_manifest=ffi_manifest,
-            forbid_comments=forbid_comments,
-            target=target,
-            cpu=cpu,
-        )
-        if not sanitize and ffi_manifest is None and target == "native":
-            order, _ = collect_module_order(src_path)
-            write_fast_build_stamp(
-                root, rainc, src_path.resolve(), order, b, None,
-                release, cpu, forbid_comments,
+            exec_cmd = (
+                wasm_exec_cmd(b, prog_args) if is_wasm_target(target) else ([str(b)] + prog_args)
             )
-        exec_cmd = wasm_exec_cmd(b, prog_args) if is_wasm_target(target) else ([str(b)] + prog_args)
-        return subprocess.run(exec_cmd).returncode
-    print(f"unknown subcommand '{cmd}'", file=sys.stderr)
-    return 2
+            return subprocess.run(exec_cmd).returncode
+    except SystemExit as exc:
+        code_i = exc.code if isinstance(exc.code, int) else 1
+        if want_json_err and code_i != 0:
+            msg = err_buf.getvalue().strip() or out_buf.getvalue().strip() or f"rain {cmd} failed"
+            if not msg.startswith("{"):
+                emit_json_error(msg)
+            else:
+                print(msg)
+            return code_i
+        raise
+    except (OSError, ValueError) as exc:
+        return cli_fail(want_json_err, f"rain {cmd}: {exc}", 1)
+    return cli_fail(as_json, f"unknown subcommand '{cmd}'", 2)
 
 
 if __name__ == "__main__":

@@ -14,8 +14,6 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from rain import RAIN_VERSION
-from rain_audit import compute_trust_receipt
-from rain_diff import compute_semantic_diff
 from rain_format import format_file
 
 VALID_FAULTS: Set[str] = {"net", "files", "clock", "oom", "sched", "crash", "all", "none"}
@@ -25,14 +23,50 @@ TOOL_SPECS: List[Dict[str, Any]] = [
     {
         "name": "rain_check",
         "description": (
-            "Type-check, borrow-check, linear-check, and effect-check a Rain source file."
+            "Type-check, borrow-check, linear-check, and effect-check a Rain source file "
+            "(or virtual buffer via optional code)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
-                "filter": {"type": "string"},
+                "code": {"type": "string"},
                 "sanitize": {"type": "boolean"},
+                "forbid_comments": {"type": "boolean"},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "rain_doc",
+        "description": (
+            "Read public Rain API signatures for a std/local module or file, optionally "
+            "scoped to a single --symbol for low-token lookup."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "symbol": {"type": "string"},
+                "forbid_comments": {"type": "boolean"},
+            },
+            "required": ["target"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "rain_inspect",
+        "description": (
+            "Inspect symbols, impls, references, and diagnostics for a Rain file (or virtual "
+            "code buffer), optionally filtered to one symbol."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "symbol": {"type": "string"},
+                "code": {"type": "string"},
                 "forbid_comments": {"type": "boolean"},
             },
             "required": ["path"],
@@ -162,13 +196,13 @@ def check_keys(name: str, args: Any) -> Optional[str]:
 
 
 def validate_file_path(
-    args: Dict[str, Any], key: str
+    args: Dict[str, Any], key: str, *, must_exist: bool = True
 ) -> Tuple[Optional[pathlib.Path], Optional[str]]:
     val = args.get(key)
     if not isinstance(val, str) or not val or "\x00" in val:
         return None, f"argument '{key}' must be a non-empty file path string"
     p = pathlib.Path(val)
-    if not p.is_file():
+    if must_exist and not p.is_file():
         return None, f"file not found for '{key}': {val}"
     return p, None
 
@@ -205,10 +239,21 @@ def validate_str(
     return val, None
 
 
-def run_subproc(cmd: List[str]) -> Dict[str, Any]:
+def validate_code(args: Dict[str, Any], key: str) -> Tuple[Optional[str], Optional[str]]:
+    if key not in args or args[key] is None:
+        return None, None
+    val = args[key]
+    if not isinstance(val, str) or "\x00" in val or len(val.encode("utf-8")) > 16 * 1024 * 1024:
+        return None, f"argument '{key}' must be a valid UTF-8 source string (<= 16 MiB)"
+    return val, None
+
+
+def run_subproc(cmd: List[str], *, stdin_text: Optional[str] = None) -> Dict[str, Any]:
     timeout = mcp_timeout()
     try:
-        res = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        res = subprocess.run(
+            cmd, input=stdin_text, text=True, capture_output=True, timeout=timeout
+        )
     except subprocess.TimeoutExpired:
         return err_result(f"command timed out after {timeout:g}s")
     out = res.stdout.strip() or json.dumps({"ok": False, "error": res.stderr.strip()})
@@ -292,7 +337,73 @@ def call_tool(name: str, args: Any) -> Dict[str, Any]:
     if err:
         return err_result(err)
 
-    if name in ("rain_check", "rain_test"):
+    if name == "rain_check":
+        code, err = validate_code(args, "code")
+        if err:
+            return err_result(err)
+        path, err = validate_file_path(args, "path", must_exist=(code is None))
+        if err:
+            return err_result(err)
+        sanitize, err = validate_bool(args, "sanitize")
+        if err:
+            return err_result(err)
+        forbid, err = validate_bool(args, "forbid_comments")
+        if err:
+            return err_result(err)
+        cmd = [sys.executable, "-B", str(RAIN_CLI), "check", "--json"]
+        if sanitize:
+            cmd.append("--sanitize")
+        if forbid:
+            cmd.append("--forbid-comments")
+        if code is not None:
+            cmd += ["--stdin", "--virtual-path", str(path)]
+            return run_subproc(cmd, stdin_text=code)
+        cmd.append(str(path))
+        return run_subproc(cmd)
+
+    if name == "rain_doc":
+        target, err = validate_str(args, "target", 512)
+        if err:
+            return err_result(err)
+        symbol, err = validate_str(args, "symbol", 128)
+        if err:
+            return err_result(err)
+        forbid, err = validate_bool(args, "forbid_comments")
+        if err:
+            return err_result(err)
+        cmd = [sys.executable, "-B", str(RAIN_CLI), "doc", "--json"]
+        if symbol is not None:
+            cmd += ["--symbol", symbol]
+        if forbid:
+            cmd.append("--forbid-comments")
+        cmd.append(str(target))
+        return run_subproc(cmd)
+
+    if name == "rain_inspect":
+        code, err = validate_code(args, "code")
+        if err:
+            return err_result(err)
+        path, err = validate_file_path(args, "path", must_exist=(code is None))
+        if err:
+            return err_result(err)
+        symbol, err = validate_str(args, "symbol", 128)
+        if err:
+            return err_result(err)
+        forbid, err = validate_bool(args, "forbid_comments")
+        if err:
+            return err_result(err)
+        cmd = [sys.executable, "-B", str(RAIN_CLI), "inspect"]
+        if symbol is not None:
+            cmd += ["--symbol", symbol]
+        if forbid:
+            cmd.append("--forbid-comments")
+        if code is not None:
+            cmd += ["--stdin", "--virtual-path", str(path)]
+            return run_subproc(cmd, stdin_text=code)
+        cmd.append(str(path))
+        return run_subproc(cmd)
+
+    if name == "rain_test":
         path, err = validate_file_path(args, "path")
         if err:
             return err_result(err)
@@ -302,13 +413,10 @@ def call_tool(name: str, args: Any) -> Dict[str, Any]:
         forbid, err = validate_bool(args, "forbid_comments")
         if err:
             return err_result(err)
-        test_filter = None
-        if name == "rain_test":
-            test_filter, err = validate_str(args, "filter", 128)
-            if err:
-                return err_result(err)
-        sub = "check" if name == "rain_check" else "test"
-        cmd = [sys.executable, "-B", str(RAIN_CLI), sub, "--json"]
+        test_filter, err = validate_str(args, "filter", 128)
+        if err:
+            return err_result(err)
+        cmd = [sys.executable, "-B", str(RAIN_CLI), "test", "--json"]
         if sanitize:
             cmd.append("--sanitize")
         if forbid:
@@ -328,11 +436,8 @@ def call_tool(name: str, args: Any) -> Dict[str, Any]:
         new_p, err = validate_file_path(args, "new_path")
         if err:
             return err_result(err)
-        try:
-            report = compute_semantic_diff(old_p, new_p)
-        except (OSError, ValueError) as exc:
-            return err_result(str(exc))
-        return {"content": [{"type": "text", "text": json.dumps(report)}], "isError": False}
+        cmd = [sys.executable, "-B", str(RAIN_CLI), "diff", "--json", str(old_p), str(new_p)]
+        return run_subproc(cmd)
 
     if name == "rain_format":
         path, err = validate_file_path(args, "path")
@@ -348,7 +453,11 @@ def call_tool(name: str, args: Any) -> Dict[str, Any]:
             formatted, changed = format_file(
                 path, check_only=False, write_in_place=write_flag, forbid_comments=forbid
             )
-            payload = {"path": str(path), "changed": changed, "formatted": formatted}
+            payload: Dict[str, Any] = {"ok": True, "path": str(path), "changed": changed}
+            if write_flag:
+                payload["written"] = True
+            else:
+                payload["formatted"] = formatted
             return {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
         except (OSError, ValueError) as exc:
             return err_result(str(exc))
@@ -366,19 +475,15 @@ def call_tool(name: str, args: Any) -> Dict[str, Any]:
         forbid, err = validate_bool(args, "forbid_comments")
         if err:
             return err_result(err)
-        try:
-            receipt = compute_trust_receipt(
-                path,
-                emit_certs=certs,
-                verify_lean=verify_lean,
-                forbid_comments=forbid,
-            )
-            return {
-                "content": [{"type": "text", "text": json.dumps(receipt)}],
-                "isError": not receipt["ok"],
-            }
-        except (OSError, ValueError) as exc:
-            return err_result(str(exc))
+        cmd = [sys.executable, "-B", str(RAIN_CLI), "audit", "--json"]
+        if certs:
+            cmd.append("--certs")
+        if verify_lean:
+            cmd.append("--verify-lean")
+        if forbid:
+            cmd.append("--forbid-comments")
+        cmd.append(str(path))
+        return run_subproc(cmd)
 
     return err_result(f"unknown tool {name}")
 

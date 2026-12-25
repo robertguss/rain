@@ -487,11 +487,28 @@ def expand_format_targets(
     return out, None
 
 
+def fmt_fail(as_json: bool, message: str, rc: int) -> int:
+    if as_json:
+        import json
+
+        print(json.dumps({"ok": False, "error": message, "diagnostics": []}))
+    else:
+        print(message, file=sys.stderr)
+    return rc
+
+
 def main() -> int:
+    import json
+
     args = sys.argv[1:]
     check_only = "--check" in args
     write_flag = "--write" in args
     forbid_comments = "--forbid-comments" in args
+    as_json = "--json" in args
+    known = {"--check", "--write", "--forbid-comments", "--json"}
+    for a in args:
+        if a.startswith("--") and a not in known:
+            return fmt_fail(as_json, f"rain format: unknown option '{a}'", 2)
     raw_targets = [a for a in args if not a.startswith("--")]
     paths: List[pathlib.Path] = []
     if not raw_targets:
@@ -508,15 +525,15 @@ def main() -> int:
     else:
         paths, err = expand_format_targets(raw_targets)
         if err is not None:
-            print(f"format error: {err}", file=sys.stderr)
-            return 1
+            return fmt_fail(as_json, f"format error: {err}", 1)
     if not paths:
-        print(
-            "usage: rain format [--check] [--write] [--forbid-comments] FILE_OR_DIR...",
-            file=sys.stderr,
+        return fmt_fail(
+            as_json,
+            "usage: rain format [--check] [--write] [--json] [--forbid-comments] FILE_OR_DIR...",
+            2,
         )
-        return 2
     rc = 0
+    records = []
     for p in paths:
         try:
             raw = p.read_text()
@@ -527,18 +544,27 @@ def main() -> int:
                 forbid_comments=forbid_comments,
             )
         except (OSError, ValueError) as exc:
-            print(f"format error in {p}: {exc}", file=sys.stderr)
-            return 1
-        if check_only:
-            if changed:
-                dl = first_diff_line(raw, formatted)
+            return fmt_fail(as_json, f"format error in {p}: {exc}", 1)
+        rec = {"path": str(p), "changed": changed}
+        if check_only and changed:
+            dl = first_diff_line(raw, formatted)
+            rec["diff_line"] = dl
+            if not as_json:
                 print(
                     f"{p}:{dl}: needs formatting (run 'rain format --write {p}')",
                     file=sys.stderr,
                 )
-                rc = 1
-        elif not write_flag:
-            sys.stdout.write(formatted)
+            rc = 1
+        elif not check_only and not write_flag:
+            if as_json:
+                rec["formatted"] = formatted
+            else:
+                sys.stdout.write(formatted)
+        elif write_flag:
+            rec["written"] = True
+        records.append(rec)
+    if as_json:
+        print(json.dumps({"ok": rc == 0, "files": records, "diagnostics": []}))
     return rc
 
 
