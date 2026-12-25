@@ -5,6 +5,7 @@ import os
 import pathlib
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import struct
@@ -448,7 +449,7 @@ def wasm_exec_cmd(
     wt = find_wasmtime()
     cmd = [wt, "run"]
     src_env = env_map if env_map is not None else os.environ
-    for key in ("RAIN_TEST_FILTER", "RAIN_CHECK_LEAKS"):
+    for key in ("RAIN_TEST_FILTER", "RAIN_CHECK_LEAKS", "RAIN_TEST_JSON_MARKER"):
         if key in src_env:
             cmd.extend(["--env", f"{key}={src_env[key]}"])
     cmd.append(str(wasm_path))
@@ -1118,7 +1119,14 @@ def scan_export_symbols(rainc: pathlib.Path, mod_path: pathlib.Path) -> List[str
 
 
 def parse_imports(src_path: pathlib.Path) -> List[str]:
-    return IMPORT_RE.findall(strip_line_comments(src_path.read_text()))
+    try:
+        if not src_path.is_file():
+            raise OSError(f"not a regular file: {src_path}")
+        text = src_path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"rain: cannot read '{src_path}' as UTF-8 Rain source: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    return IMPORT_RE.findall(strip_line_comments(text))
 
 
 def find_mod_in_dir(search_dir: pathlib.Path, mod_name: str) -> pathlib.Path:
@@ -2961,6 +2969,29 @@ def format_test_failures(payload: Dict[str, Any], src_path: pathlib.Path) -> Lis
     return lines
 
 
+def parse_framed_test_json(
+    stdout: str, marker: str
+) -> Tuple[Dict[str, Any] | None, str, str | None]:
+    prefix = f"RAIN_TEST_JSON:{marker}:"
+    lines = stdout.splitlines()
+    hit_idx = -1
+    for i, ln in enumerate(lines):
+        if ln.startswith(prefix):
+            hit_idx = i
+    if hit_idx < 0:
+        return None, stdout, "test runner protocol error: missing test JSON frame"
+    raw_json = lines[hit_idx][len(prefix) :]
+    user_lines = lines[:hit_idx] + lines[hit_idx + 1 :]
+    user_out = "\n".join(user_lines).strip()
+    try:
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        return None, user_out, f"test runner protocol error: malformed test JSON ({exc})"
+    if not isinstance(payload, dict):
+        return None, user_out, "test runner protocol error: test JSON root must be an object"
+    return payload, user_out, None
+
+
 def run_test_targets(
     rainc: pathlib.Path,
     root: pathlib.Path,
@@ -2992,14 +3023,27 @@ def run_test_targets(
             forbid_comments=forbid_comments,
             target=target,
         )
+        marker = secrets.token_hex(16)
+        run_env["RAIN_TEST_JSON_MARKER"] = marker
         exec_cmd = wasm_exec_cmd(b, [], run_env) if wasm_mode else [str(b)]
         res = subprocess.run(exec_cmd, text=True, capture_output=True, env=run_env)
         sys.stderr.write(res.stderr)
-        try:
-            payload = json.loads(res.stdout)
-        except json.JSONDecodeError:
-            sys.stdout.write(res.stdout)
-            return res.returncode
+        payload, user_out, proto_err = parse_framed_test_json(res.stdout, marker)
+        if payload is None:
+            if as_json:
+                print(
+                    json.dumps({
+                        "ok": False,
+                        "error": proto_err,
+                        "exit_code": res.returncode,
+                        "stdout": user_out,
+                    })
+                )
+            else:
+                if user_out:
+                    print(user_out)
+                print(f"FAIL {src_path}: {proto_err}")
+            return 1
         matched = int(payload.get("passed", 0)) + int(payload.get("failed", 0))
         no_match = bool(test_filter) and matched == 0
         if no_match:
@@ -3038,15 +3082,24 @@ def run_test_targets(
             forbid_comments=forbid_comments,
             target=target,
         )
+        marker = secrets.token_hex(16)
+        run_env["RAIN_TEST_JSON_MARKER"] = marker
         exec_cmd = wasm_exec_cmd(b, [], run_env) if wasm_mode else [str(b)]
         res = subprocess.run(exec_cmd, text=True, capture_output=True, env=run_env)
         sys.stderr.write(res.stderr)
-        try:
-            payload = json.loads(res.stdout)
-        except json.JSONDecodeError:
+        payload, user_out, proto_err = parse_framed_test_json(res.stdout, marker)
+        if payload is None:
             all_ok = False
+            modules_out.append({
+                "file": str(src_path),
+                "ok": False,
+                "error": proto_err,
+                "exit_code": res.returncode,
+            })
             if not as_json:
-                sys.stdout.write(res.stdout)
+                if user_out:
+                    print(user_out)
+                print(f"FAIL {src_path}: {proto_err}")
             continue
         payload["file"] = str(src_path)
         modules_out.append(payload)

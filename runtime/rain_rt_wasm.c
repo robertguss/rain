@@ -7,6 +7,7 @@ int64_t g_rain_test_exp = 0LL;
 int64_t g_rain_test_got = 0LL;
 int64_t g_rain_test_fail_line = 0LL;
 bool g_rain_test_has_eq = false;
+bool g_rain_test_eq_unsigned = false;
 Rain_FiberLocals *g_rain_fiber_locals = NULL;
 Rain_Unwind g_rain_thread_unwind;
 Rain_CapCtx g_rain_thread_caps;
@@ -357,6 +358,22 @@ static void wasm_buf_put_i64(Rain_ByteBuf *b, int64_t v) {
     }
 }
 
+static void wasm_buf_put_u64(Rain_ByteBuf *b, uint64_t v) {
+    char rev[24];
+    char tmp[24];
+    uint32_t n = 0u;
+    if (v == 0ull) rev[n++] = '0';
+    while (v > 0ull) {
+        rev[n++] = (char)('0' + (v % 10ull));
+        v /= 10ull;
+    }
+    for (uint32_t i = 0u; i < n; i++) tmp[i] = rev[n - 1u - i];
+    if (rain_buf_grow(b, n)) {
+        rain_mem_copy(b->data + b->len, tmp, n);
+        b->len += n;
+    }
+}
+
 _Noreturn void rain_trap(int64_t code) {
     Rain_Unwind *u = &g_rain_thread_unwind;
     while (u->cleanup_top > u->cu_floor) {
@@ -501,51 +518,60 @@ bool rain_test_should_run(const char *tname) {
     return wasm_cstr_contains(tname, filt);
 }
 
+static Rain_ByteBuf g_wasm_tjson = {0};
+
 void rain_test_json_begin(const char *mod_name) {
-    Rain_ByteBuf b = {0};
-    wasm_buf_puts(&b, "{\"module\":\"");
-    wasm_buf_puts(&b, mod_name);
-    wasm_buf_puts(&b, "\",\"tests\":[");
-    rain_backend_print(b.data, b.len);
-    rain_rt_free(b.data);
+    g_wasm_tjson.len = 0u;
+    wasm_buf_puts(&g_wasm_tjson, "{\"module\":\"");
+    wasm_buf_puts(&g_wasm_tjson, mod_name);
+    wasm_buf_puts(&g_wasm_tjson, "\",\"tests\":[");
 }
 
 void rain_test_json_case(bool first, const char *tname, bool is_ok, int64_t code,
-                         int64_t line, bool has_eq, int64_t exp_v, int64_t got_v) {
-    Rain_ByteBuf b = {0};
-    if (!first) wasm_buf_puts(&b, ",");
-    wasm_buf_puts(&b, "{\"name\":\"");
-    wasm_buf_puts(&b, tname);
-    wasm_buf_puts(&b, "\",\"ok\":");
-    wasm_buf_puts(&b, is_ok ? "true" : "false");
-    wasm_buf_puts(&b, ",\"code\":");
-    wasm_buf_put_i64(&b, code);
+                         int64_t line, bool has_eq, bool eq_unsigned,
+                         int64_t exp_v, int64_t got_v) {
+    if (!first) wasm_buf_puts(&g_wasm_tjson, ",");
+    wasm_buf_puts(&g_wasm_tjson, "{\"name\":\"");
+    wasm_buf_puts(&g_wasm_tjson, tname);
+    wasm_buf_puts(&g_wasm_tjson, "\",\"ok\":");
+    wasm_buf_puts(&g_wasm_tjson, is_ok ? "true" : "false");
+    wasm_buf_puts(&g_wasm_tjson, ",\"code\":");
+    wasm_buf_put_i64(&g_wasm_tjson, code);
     if (!is_ok && line > 0LL) {
-        wasm_buf_puts(&b, ",\"line\":");
-        wasm_buf_put_i64(&b, line);
+        wasm_buf_puts(&g_wasm_tjson, ",\"line\":");
+        wasm_buf_put_i64(&g_wasm_tjson, line);
         if (has_eq) {
-            wasm_buf_puts(&b, ",\"expected\":");
-            wasm_buf_put_i64(&b, exp_v);
-            wasm_buf_puts(&b, ",\"actual\":");
-            wasm_buf_put_i64(&b, got_v);
+            wasm_buf_puts(&g_wasm_tjson, ",\"expected\":");
+            if (eq_unsigned) wasm_buf_put_u64(&g_wasm_tjson, (uint64_t)exp_v);
+            else wasm_buf_put_i64(&g_wasm_tjson, exp_v);
+            wasm_buf_puts(&g_wasm_tjson, ",\"actual\":");
+            if (eq_unsigned) wasm_buf_put_u64(&g_wasm_tjson, (uint64_t)got_v);
+            else wasm_buf_put_i64(&g_wasm_tjson, got_v);
         }
     }
-    wasm_buf_puts(&b, "}");
-    rain_backend_print(b.data, b.len);
-    rain_rt_free(b.data);
+    wasm_buf_puts(&g_wasm_tjson, "}");
 }
 
 void rain_test_json_end(uint32_t passed, uint32_t failed, uint32_t skipped) {
-    Rain_ByteBuf b = {0};
-    wasm_buf_puts(&b, "],\"ok\":");
-    wasm_buf_puts(&b, failed == 0u ? "true" : "false");
-    wasm_buf_puts(&b, ",\"passed\":");
-    wasm_buf_put_i64(&b, (int64_t)passed);
-    wasm_buf_puts(&b, ",\"failed\":");
-    wasm_buf_put_i64(&b, (int64_t)failed);
-    wasm_buf_puts(&b, ",\"skipped\":");
-    wasm_buf_put_i64(&b, (int64_t)skipped);
-    wasm_buf_puts(&b, "}\n");
-    rain_backend_print(b.data, b.len);
-    rain_rt_free(b.data);
+    wasm_buf_puts(&g_wasm_tjson, "],\"ok\":");
+    wasm_buf_puts(&g_wasm_tjson, failed == 0u ? "true" : "false");
+    wasm_buf_puts(&g_wasm_tjson, ",\"passed\":");
+    wasm_buf_put_i64(&g_wasm_tjson, (int64_t)passed);
+    wasm_buf_puts(&g_wasm_tjson, ",\"failed\":");
+    wasm_buf_put_i64(&g_wasm_tjson, (int64_t)failed);
+    wasm_buf_puts(&g_wasm_tjson, ",\"skipped\":");
+    wasm_buf_put_i64(&g_wasm_tjson, (int64_t)skipped);
+    wasm_buf_puts(&g_wasm_tjson, "}\n");
+    const char *marker = rain_wasm_getenv_cstr("RAIN_TEST_JSON_MARKER");
+    if (marker && marker[0]) {
+        Rain_ByteBuf pfx = {0};
+        wasm_buf_puts(&pfx, "\nRAIN_TEST_JSON:");
+        wasm_buf_puts(&pfx, marker);
+        wasm_buf_puts(&pfx, ":");
+        rain_backend_print(pfx.data, pfx.len);
+        rain_rt_free(pfx.data);
+    }
+    rain_backend_print(g_wasm_tjson.data, g_wasm_tjson.len);
+    rain_rt_free(g_wasm_tjson.data);
+    g_wasm_tjson = (Rain_ByteBuf){0};
 }

@@ -5,6 +5,7 @@ _Thread_local int64_t g_rain_test_exp = 0LL;
 _Thread_local int64_t g_rain_test_got = 0LL;
 _Thread_local int64_t g_rain_test_fail_line = 0LL;
 _Thread_local bool g_rain_test_has_eq = false;
+_Thread_local bool g_rain_test_eq_unsigned = false;
 _Thread_local Rain_FiberLocals *g_rain_fiber_locals;
 _Thread_local Rain_Unwind g_rain_thread_unwind;
 _Thread_local Rain_CapCtx g_rain_thread_caps;
@@ -126,27 +127,87 @@ bool rain_test_should_run(const char *tname) {
     return strstr(tname, filt) != NULL;
 }
 
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} Rain_TestJsonBuf;
+
+static Rain_TestJsonBuf g_rain_tjson = {0};
+
+static void rt_tjson_append(const char *s, size_t n) {
+    if (n == 0u) return;
+    if (g_rain_tjson.len + n + 1u > g_rain_tjson.cap) {
+        size_t nc = g_rain_tjson.cap ? g_rain_tjson.cap : 256u;
+        while (nc < g_rain_tjson.len + n + 1u) nc *= 2u;
+        char *p = (char *)realloc(g_rain_tjson.data, nc);
+        if (!p) rain_trap(9LL);
+        g_rain_tjson.data = p;
+        g_rain_tjson.cap = nc;
+    }
+    memcpy(g_rain_tjson.data + g_rain_tjson.len, s, n);
+    g_rain_tjson.len += n;
+    g_rain_tjson.data[g_rain_tjson.len] = '\0';
+}
+
+static void rt_tjson_puts(const char *s) {
+    rt_tjson_append(s, strlen(s));
+}
+
 void rain_test_json_begin(const char *mod_name) {
-    printf("{\"module\":\"%s\",\"tests\":[", mod_name);
+    g_rain_tjson.len = 0u;
+    rt_tjson_puts("{\"module\":\"");
+    rt_tjson_puts(mod_name);
+    rt_tjson_puts("\",\"tests\":[");
 }
 
 void rain_test_json_case(bool first, const char *tname, bool is_ok, int64_t code,
-                         int64_t line, bool has_eq, int64_t exp_v, int64_t got_v) {
-    printf("%s{\"name\":\"%s\",\"ok\":%s,\"code\":%lld",
-           first ? "" : ",", tname, is_ok ? "true" : "false", (long long)code);
+                         int64_t line, bool has_eq, bool eq_unsigned,
+                         int64_t exp_v, int64_t got_v) {
+    char num[128];
+    if (!first) rt_tjson_puts(",");
+    rt_tjson_puts("{\"name\":\"");
+    rt_tjson_puts(tname);
+    int n = snprintf(num, sizeof(num), "\",\"ok\":%s,\"code\":%lld",
+                     is_ok ? "true" : "false", (long long)code);
+    if (n > 0) rt_tjson_append(num, (size_t)n);
     if (!is_ok && line > 0LL) {
-        printf(",\"line\":%lld", (long long)line);
+        n = snprintf(num, sizeof(num), ",\"line\":%lld", (long long)line);
+        if (n > 0) rt_tjson_append(num, (size_t)n);
         if (has_eq) {
-            printf(",\"expected\":%lld,\"actual\":%lld",
-                   (long long)exp_v, (long long)got_v);
+            if (eq_unsigned) {
+                n = snprintf(num, sizeof(num), ",\"expected\":%llu,\"actual\":%llu",
+                             (unsigned long long)(uint64_t)exp_v,
+                             (unsigned long long)(uint64_t)got_v);
+            } else {
+                n = snprintf(num, sizeof(num), ",\"expected\":%lld,\"actual\":%lld",
+                             (long long)exp_v, (long long)got_v);
+            }
+            if (n > 0) rt_tjson_append(num, (size_t)n);
         }
     }
-    printf("}");
+    rt_tjson_puts("}");
 }
 
 void rain_test_json_end(uint32_t passed, uint32_t failed, uint32_t skipped) {
-    printf("],\"ok\":%s,\"passed\":%u,\"failed\":%u,\"skipped\":%u}\n",
-           failed == 0u ? "true" : "false", passed, failed, skipped);
+    char tail[128];
+    int n = snprintf(tail, sizeof(tail),
+                     "],\"ok\":%s,\"passed\":%u,\"failed\":%u,\"skipped\":%u}\n",
+                     failed == 0u ? "true" : "false", passed, failed, skipped);
+    if (n > 0) rt_tjson_append(tail, (size_t)n);
+    fflush(stdout);
+    const char *marker = getenv("RAIN_TEST_JSON_MARKER");
+    if (marker && marker[0]) {
+        fprintf(stdout, "\nRAIN_TEST_JSON:%s:", marker);
+    }
+    if (g_rain_tjson.data && g_rain_tjson.len > 0u) {
+        (void)fwrite(g_rain_tjson.data, 1u, g_rain_tjson.len, stdout);
+    }
+    fflush(stdout);
+    free(g_rain_tjson.data);
+    g_rain_tjson.data = NULL;
+    g_rain_tjson.len = 0u;
+    g_rain_tjson.cap = 0u;
 }
 
 Rain_Unwind *rain_current_unwind(void) {

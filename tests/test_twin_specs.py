@@ -2258,8 +2258,8 @@ def run_regex_twin(exe: pathlib.Path, td: pathlib.Path, env: dict) -> int:
         )
         if dt_ms < elapsed_ms:
             elapsed_ms = dt_ms
-    assert elapsed_ms < 500.0 or not math.isfinite(elapsed_ms), (
-        f"std.Regex 20,000-byte ReDoS check took {elapsed_ms:.1f} ms (>= 500 ms)"
+    assert elapsed_ms < 200.0 or not math.isfinite(elapsed_ms), (
+        f"std.Regex 20,000-byte ReDoS check took {elapsed_ms:.1f} ms (>= 200 ms)"
     )
     return len(items)
 

@@ -250,6 +250,7 @@ extern RAIN_TLS int64_t g_rain_test_exp;
 extern RAIN_TLS int64_t g_rain_test_got;
 extern RAIN_TLS int64_t g_rain_test_fail_line;
 extern RAIN_TLS bool g_rain_test_has_eq;
+extern RAIN_TLS bool g_rain_test_eq_unsigned;
 extern RAIN_TLS Rain_FiberLocals *g_rain_fiber_locals;
 extern RAIN_TLS Rain_Unwind g_rain_thread_unwind;
 extern RAIN_TLS Rain_CapCtx g_rain_thread_caps;
@@ -257,7 +258,7 @@ extern RAIN_TLS Rain_CapCtx g_rain_thread_caps;
 bool rain_test_should_run(const char *tname);
 void rain_test_json_begin(const char *mod_name);
 void rain_test_json_case(bool first, const char *tname, bool is_ok, int64_t code,
-    int64_t line, bool has_eq, int64_t exp_v, int64_t got_v);
+    int64_t line, bool has_eq, bool eq_unsigned, int64_t exp_v, int64_t got_v);
 void rain_test_json_end(uint32_t passed, uint32_t failed, uint32_t skipped);
 
 #if RAIN_IS_FREESTANDING && !defined(RAIN_WASM_RT)

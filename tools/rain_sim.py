@@ -124,6 +124,32 @@ def run_sim_once(
     return ok, res.returncode, res.stdout, res.stderr, trace
 
 
+def failure_signature(
+    rc: int, trace: Dict[str, Any], stdout: str, stderr: str
+) -> Tuple[int, bool, bool, str]:
+    deadlock = bool(trace.get("deadlock", False))
+    overflow = bool(trace.get("overflow", False)) or rc == 98
+    sig_line = ""
+    for ln in stderr.splitlines():
+        s = ln.strip()
+        if "RAIN_PANIC" in s or "FAIL" in s or "AddressSanitizer" in s:
+            sig_line = s
+            break
+    if not sig_line and stdout.strip():
+        try:
+            tj = json.loads(stdout)
+            if isinstance(tj, dict) and isinstance(tj.get("tests"), list):
+                fails = [
+                    f"{t.get('name', '')}:{t.get('line', 0)}:{t.get('code', 0)}"
+                    for t in tj["tests"]
+                    if isinstance(t, dict) and not t.get("ok", True)
+                ]
+                sig_line = ",".join(fails)
+        except json.JSONDecodeError:
+            pass
+    return rc, deadlock, overflow, sig_line
+
+
 def shrink_fault_mask(
     bin_path: pathlib.Path,
     seed: int,
@@ -136,14 +162,22 @@ def shrink_fault_mask(
     cur_mask = init_mask
     best_trace: Dict[str, Any] = {}
     steps = 0
-    ok0, _, _, _, tr0 = run_sim_once(
+    ok0, rc0, out0, err0, tr0 = run_sim_once(
         bin_path, seed, faults, rate, mask=cur_mask,
         max_events=max_events, max_file_bytes=max_file_bytes,
     )
     steps += 1
     if ok0:
         return init_mask, tr0, steps
+    sig0 = failure_signature(rc0, tr0, out0, err0)
     best_trace = tr0
+    ok_z, rc_z, out_z, err_z, tr_z = run_sim_once(
+        bin_path, seed, faults, rate, mask=0,
+        max_events=max_events, max_file_bytes=max_file_bytes,
+    )
+    steps += 1
+    if not ok_z and failure_signature(rc_z, tr_z, out_z, err_z) == sig0:
+        return 0, tr_z, steps
     bits = [b for b in range(cur_mask.bit_length()) if (cur_mask & (1 << b)) != 0]
     n = 2
     while len(bits) > 1:
@@ -156,12 +190,12 @@ def shrink_fault_mask(
             cand = 0
             for b in subset:
                 cand |= 1 << b
-            ok, _, _, _, tr = run_sim_once(
+            ok, rc, out, err, tr = run_sim_once(
                 bin_path, seed, faults, rate, mask=cand,
                 max_events=max_events, max_file_bytes=max_file_bytes,
             )
             steps += 1
-            if not ok:
+            if not ok and failure_signature(rc, tr, out, err) == sig0:
                 bits = subset
                 cur_mask = cand
                 best_trace = tr
@@ -177,12 +211,12 @@ def shrink_fault_mask(
             cand = 0
             for b in comp:
                 cand |= 1 << b
-            ok, _, _, _, tr = run_sim_once(
+            ok, rc, out, err, tr = run_sim_once(
                 bin_path, seed, faults, rate, mask=cand,
                 max_events=max_events, max_file_bytes=max_file_bytes,
             )
             steps += 1
-            if not ok:
+            if not ok and failure_signature(rc, tr, out, err) == sig0:
                 bits = comp
                 cur_mask = cand
                 best_trace = tr

@@ -463,6 +463,23 @@ static void emit_bytes_constants(FILE *o, const Program *prog) {
     }
 }
 
+static void emit_raw_c_str(FILE *o, const char *s, uint32_t raw_len, bool escaped) {
+    assert(o != NULL);
+    fputc('"', o);
+    uint32_t i = 0u;
+    while (i < raw_len) {
+        uint8_t b = escaped ? decode_rain_byte(s, raw_len, &i) : (uint8_t)s[i++];
+        if (b == '\\') { fputs("\\\\", o); }
+        else if (b == '"') { fputs("\\\"", o); }
+        else if (b == '\n') { fputs("\\n", o); }
+        else if (b == '\r') { fputs("\\r", o); }
+        else if (b == '\t') { fputs("\\t", o); }
+        else if (b < 0x20u || b >= 0x7fu || b == '?') { fprintf(o, "\\%03o", (unsigned)b); }
+        else { fputc((int)b, o); }
+    }
+    fputc('"', o);
+}
+
 static void emit_json_c_str(FILE *o, const char *s, uint32_t raw_len, bool escaped) {
     assert(o != NULL);
     fputc('"', o);
@@ -701,10 +718,12 @@ static bool emit_call_expect_or_result(Emitter *em, const Expr *e, const char *c
             char a1[RAIN_IDENT_LEN_MAX];
             emit_expr(em, e->u.call.args[0].expr, a0);
             emit_expr(em, e->u.call.args[1].expr, a1);
+            bool is_u = is_unsigned_int_type(e->u.call.args[0].expr->resolved_type);
             fprintf(o, "    if ((%s) != (%s)) {\n", a0, a1);
             fprintf(o, "        g_rain_test_fail_line = %uLL; g_rain_test_got = (int64_t)(%s); "
-                       "g_rain_test_exp = (int64_t)(%s); g_rain_test_has_eq = true;\n",
-                    e->line, a0, a1);
+                       "g_rain_test_exp = (int64_t)(%s); g_rain_test_has_eq = true; "
+                       "g_rain_test_eq_unsigned = %s;\n",
+                    e->line, a0, a1, is_u ? "true" : "false");
         }
         emit_managed_cleanups_mode(em, true);
         fprintf(o, "        %s _fail = { .is_ok = false, .err = %uLL }; return _fail;\n    }\n",
@@ -3069,16 +3088,19 @@ static void emit_test_runner(Emitter *em, const Program *prog) {
         const TestDef *td = &prog->tests[i];
         const char *nb = td->name_bytes != NULL ? td->name_bytes : td->name;
         uint32_t nl = td->name_bytes != NULL ? td->name_len : (uint32_t)strlen(td->name);
-        fprintf(o, "    {\n        const char *tname = ");
+        fprintf(o, "    {\n        const char *raw_name = ");
+        emit_raw_c_str(o, nb, nl, td->name_bytes != NULL);
+        fprintf(o, ";\n        const char *tname = ");
         emit_json_c_str(o, nb, nl, td->name_bytes != NULL);
-        fprintf(o, ";\n        if (!rain_test_should_run(tname)) {\n");
+        fprintf(o, ";\n        if (!rain_test_should_run(raw_name)) {\n");
         fprintf(o, "            skipped += 1u;\n        } else {\n");
-        fprintf(o, "            g_rain_test_fail_line = 0LL; g_rain_test_has_eq = false;\n"
+        fprintf(o, "            g_rain_test_fail_line = 0LL; g_rain_test_has_eq = false; "
+                   "g_rain_test_eq_unsigned = false;\n"
                    "            RainRes_Unit_Int r = rain_test_%u();\n", i);
         fprintf(o, "            if (r.is_ok) passed += 1u; else failed += 1u;\n");
         fprintf(o, "            rain_test_json_case(first_out, tname, r.is_ok, "
                    "r.is_ok ? 0LL : r.err, g_rain_test_fail_line, g_rain_test_has_eq, "
-                   "g_rain_test_exp, g_rain_test_got);\n");
+                   "g_rain_test_eq_unsigned, g_rain_test_exp, g_rain_test_got);\n");
         fprintf(o, "            first_out = false;\n        }\n    }\n");
     }
     fprintf(o, "    rain_test_json_end(passed, failed, skipped);\n");
