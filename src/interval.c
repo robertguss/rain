@@ -2405,15 +2405,51 @@ static Interval eval_branch_iv(IChecker *ic, const Expr *e, IState *s) {
     return by.reached ? by.val_iv : iv_type_top(e->resolved_type);
 }
 
+static bool is_list_idx_proved(const Program *prog, const IState *s, const Expr *base,
+                               const Expr *idx, Interval idx_iv) {
+    if (base == NULL || idx == NULL || idx_iv.lo < 0) { return false; }
+    if (base->resolved_type == NULL || strcmp(base->resolved_type->name, "List") != 0) {
+        return false;
+    }
+    char cpath[RAIN_IDENT_LEN_MAX];
+    if (!iv_expr_path(base, cpath)) { return false; }
+    int64_t len_lo = 0;
+    const IVar *cv = istate_find_c(s, cpath);
+    if (cv != NULL && cv->len_range.lo > 0 && i128_fits_i64(cv->len_range.lo, cv->len_range.lo)) {
+        len_lo = (int64_t)cv->len_range.lo;
+    }
+    int64_t flo = fact_len_lo(s, cpath);
+    if (flo > len_lo) { len_lo = flo; }
+    if (idx_iv.hi < (rain_i128)len_lo) { return true; }
+    char ivar[RAIN_IDENT_LEN_MAX];
+    int64_t ioff = 0;
+    RelLenWit wit = {0};
+    if (extract_var_plus_const(prog, s, idx, ivar, &ioff)) {
+        if (ioff >= 0 && find_var_lt_len_wit(s, ivar, cpath, ioff, &wit)) { return true; }
+        if (ioff < 0 && find_var_le_len_wit(s, ivar, cpath, 0, &wit)) { return true; }
+    }
+    return false;
+}
+
 static Interval eval_call_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
     Interval a0_iv = iv_top();
     Interval a1_iv = iv_top();
+    Interval a2_iv = iv_top();
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         Interval aiv = eval_expr_iv(ic, e->u.call.args[i].expr, s, check_ops);
         if (i == 0u) { a0_iv = aiv; }
         else if (i == 1u) { a1_iv = aiv; }
+        else if (i == 2u) { a2_iv = aiv; }
     }
     const char *c = e->u.call.callee;
+    if (check_ops && ic->dry_depth == 0u && e->u.call.callee_mod[0] == '\0' &&
+        strcmp(c, "list_swap") == 0 && e->u.call.arg_count == 3u) {
+        bool ok1 = is_list_idx_proved(ic->prog, s, e->u.call.args[0].expr,
+                                      e->u.call.args[1].expr, a1_iv);
+        bool ok2 = is_list_idx_proved(ic->prog, s, e->u.call.args[0].expr,
+                                      e->u.call.args[2].expr, a2_iv);
+        e->u.call.swap_bounds_proved = ok1 && ok2;
+    }
     if (e->u.call.callee_mod[0] == '\0') {
         if (check_ops && strcmp(c, "wire_view") == 0) {
             check_wire_view_len(ic, e, s);
@@ -3129,8 +3165,36 @@ static void capture_loop_edge(IChecker *ic, const IState *s, StmtKind kind) {
     if (istate_all_before(edge->state, mark)) { ic->arena->offset_bytes = mark; }
 }
 
+static void check_if_cswap_safe(IChecker *ic, Stmt *st, IState *s) {
+    if (ic->dry_depth > 0u) { return; }
+    st->u.if_st.cswap_safe = false;
+    if (st->u.if_st.else_count != 0u || st->u.if_st.then_count != 1u) { return; }
+    const Stmt *b0 = st->u.if_st.then_stmts[0];
+    if (b0 == NULL || b0->kind != ST_DISCARD) { return; }
+    const Expr *ce = b0->u.discard_st.value;
+    if (ce == NULL || ce->kind != EX_CALL || ce->u.call.callee_mod[0] != '\0' ||
+        strcmp(ce->u.call.callee, "list_swap") != 0 || ce->u.call.arg_count != 3u) {
+        return;
+    }
+    Expr *a0 = ce->u.call.args[0].expr;
+    Expr *a1 = ce->u.call.args[1].expr;
+    Expr *a2 = ce->u.call.args[2].expr;
+    if (a0 == NULL || a0->kind != EX_VAR || a1 == NULL || a2 == NULL) { return; }
+    if ((a1->kind != EX_VAR && a1->kind != EX_INT) ||
+        (a2->kind != EX_VAR && a2->kind != EX_INT)) {
+        return;
+    }
+    Interval i1 = eval_expr_iv(ic, a1, s, false);
+    Interval i2 = eval_expr_iv(ic, a2, s, false);
+    if (is_list_idx_proved(ic->prog, s, a0, a1, i1) &&
+        is_list_idx_proved(ic->prog, s, a0, a2, i2)) {
+        st->u.if_st.cswap_safe = true;
+    }
+}
+
 static bool check_iv_if(IChecker *ic, Stmt *st, IState *s) {
     (void)eval_expr_iv(ic, st->u.if_st.cond, s, true);
+    check_if_cswap_safe(ic, st, s);
     uint32_t base_vars = s->var_count;
     size_t mark = ic->arena->offset_bytes;
     IState *ts = istate_clone(ic, s);

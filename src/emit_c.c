@@ -823,7 +823,9 @@ static bool emit_call_arena(Emitter *em, const Expr *e, const char *ct, const ch
         for (uint32_t i = 1u; i < e->u.call.arg_count; i++) {
             emit_expr(em, e->u.call.args[i].expr, av[i]);
         }
-        fprintf(o, "    %s %s = rain_%s_%s(", ct, out_var, c, tn);
+        const char *fn_name = (strcmp(c, "list_swap") == 0 && e->u.call.swap_bounds_proved)
+            ? "list_swap_u" : c;
+        fprintf(o, "    %s %s = rain_%s_%s(", ct, out_var, fn_name, tn);
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             fprintf(o, "%s%s", i == 0u ? "" : ", ", av[i]);
         }
@@ -1116,7 +1118,9 @@ static bool emit_call_list(Emitter *em, const Expr *e, const char *ct, const cha
         for (uint32_t i = 1u; i < e->u.call.arg_count; i++) {
             emit_expr(em, e->u.call.args[i].expr, av[i]);
         }
-        fprintf(o, "    %s %s = rain_%s_%s(", ct, out_var, c, tn);
+        const char *fn_name = (strcmp(c, "list_swap") == 0 && e->u.call.swap_bounds_proved)
+            ? "list_swap_u" : c;
+        fprintf(o, "    %s %s = rain_%s_%s(", ct, out_var, fn_name, tn);
         for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
             fprintf(o, "%s%s", i == 0u ? "" : ", ", av[i]);
         }
@@ -2832,6 +2836,22 @@ static void emit_stmt_defer(Emitter *em, const Stmt *st) {
     }
 }
 
+static void emit_stmt_if_cswap(Emitter *em, const Stmt *st, const char *cv) {
+    const Expr *ce = st->u.if_st.then_stmts[0]->u.discard_st.value;
+    const TypeRef *lty = ce->u.call.args[0].expr->resolved_type;
+    assert(lty != NULL);
+    assert(lty->arg0 != NULL);
+    char tn[128];
+    char a0[RAIN_LREF_BUF];
+    char a1[RAIN_IDENT_LEN_MAX];
+    char a2[RAIN_IDENT_LEN_MAX];
+    c_mangle_name(lty->arg0, tn);
+    emit_var_or_addr(em, ce->u.call.args[0].expr, a0);
+    emit_expr(em, ce->u.call.args[1].expr, a1);
+    emit_expr(em, ce->u.call.args[2].expr, a2);
+    fprintf(em->out, "    rain_list_cswap_u_%s(%s, %s, %s, %s);\n", tn, a0, a1, a2, cv);
+}
+
 static void emit_stmt_jump_or_branch(Emitter *em, const Stmt *st) {
     FILE *o = em->out;
     if (st->kind == ST_DEFER) {
@@ -2877,6 +2897,10 @@ static void emit_stmt_jump_or_branch(Emitter *em, const Stmt *st) {
         char cv[RAIN_IDENT_LEN_MAX];
         emit_expr(em, st->u.if_st.cond, cv);
         pop_managed_to(em, tmark);
+        if (st->u.if_st.cswap_safe) {
+            emit_stmt_if_cswap(em, st, cv);
+            return;
+        }
         fprintf(o, "    if (%s) {\n", cv);
         emit_block(em, st->u.if_st.then_stmts, st->u.if_st.then_count);
         fprintf(o, "    }");

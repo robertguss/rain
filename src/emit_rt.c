@@ -1398,6 +1398,14 @@ static void emit_list_access_ops(FILE *o, const char *tn, const char *ct,
     fprintf(o, "        return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };\n");
     fprintf(o, "    %s tmp = xs->items[i]; xs->items[i] = xs->items[j]; xs->items[j] = tmp;\n", ct);
     fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
+    fprintf(o, "static inline RainRes_Unit_Int rain_list_swap_u_%s("
+               "Rain_List_%s *xs, int64_t i, int64_t j) {\n", tn, tn);
+    fprintf(o, "    %s tmp = xs->items[i]; xs->items[i] = xs->items[j]; xs->items[j] = tmp;\n", ct);
+    fprintf(o, "    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };\n}\n");
+    fprintf(o, "static inline void rain_list_cswap_u_%s("
+               "Rain_List_%s *xs, int64_t i, int64_t j, bool cond) {\n", tn, tn);
+    fprintf(o, "    %s a = xs->items[i]; %s b = xs->items[j];\n", ct, ct);
+    fprintf(o, "    xs->items[i] = cond ? b : a; xs->items[j] = cond ? a : b;\n}\n");
     if (!drop || can_clone) {
         fprintf(o, "static inline RainRes_%s_Int rain_list_get_%s("
                    "const Rain_List_%s *xs, int64_t i) {\n", tn, tn, tn);

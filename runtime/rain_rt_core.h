@@ -1337,6 +1337,14 @@ static inline RainRes_Unit_Int rain_list_swap_Bytes(Rain_List_Bytes *xs, int64_t
     Rain_Bytes tmp = xs->items[i]; xs->items[i] = xs->items[j]; xs->items[j] = tmp;
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
 }
+static inline RainRes_Unit_Int rain_list_swap_u_Bytes(Rain_List_Bytes *xs, int64_t i, int64_t j) {
+    Rain_Bytes tmp = xs->items[i]; xs->items[i] = xs->items[j]; xs->items[j] = tmp;
+    return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+static inline void rain_list_cswap_u_Bytes(Rain_List_Bytes *xs, int64_t i, int64_t j, bool cond) {
+    Rain_Bytes a = xs->items[i]; Rain_Bytes b = xs->items[j];
+    xs->items[i] = cond ? b : a; xs->items[j] = cond ? a : b;
+}
 static inline RainRes_Bytes_Int rain_list_get_Bytes(const Rain_List_Bytes *xs, int64_t i) {
     if (i < 0 || (uint64_t)i >= (uint64_t)xs->len)
         return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 };
