@@ -3531,31 +3531,81 @@ static void emit_closure_ctx_and_sig(FILE *o, const ClosureData *cd, uint32_t id
     }
 }
 
-static void emit_c_tramp_param_prep(FILE *o, const FnTypeSig *sig) {
-    for (uint32_t p = 0u; p < sig->param_count; p++) {
-        ParamMode m = sig->param_modes[p];
-        const char *tn = sig->param_types[p]->name;
-        bool is_f64 = strcmp(tn, "Float64") == 0;
-        bool is_f32 = strcmp(tn, "f32") == 0;
-        if (m == MODE_READ || m == MODE_INOUT) {
-            fprintf(o, "    if (_a%u == NULL) rain_trap(93LL);\n", p);
+static bool type_has_float_leaf(const Program *prog, const TypeRef *ty, uint32_t depth) {
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return false; }
+    if (strcmp(ty->name, "Float64") == 0 || strcmp(ty->name, "f32") == 0) { return true; }
+    if (is_array_type(ty)) { return type_has_float_leaf(prog, ty->arg0, depth + 1u); }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd != NULL && sd->kind == SK_EXTERN) {
+        for (uint32_t f = 0u; f < sd->field_count; f++) {
+            if (type_has_float_leaf(prog, sd->fields[f].type_ref, depth + 1u)) { return true; }
         }
-        if (m == MODE_TAKE && (is_f64 || is_f32)) {
-            fprintf(o, "    _a%u = %s(_a%u);\n", p,
-                    is_f64 ? "rain_float_canon" : "rain_f32_canon", p);
-        } else if (m == MODE_INOUT && (is_f64 || is_f32)) {
-            fprintf(o, "    *_a%u = %s(*_a%u);\n", p,
-                    is_f64 ? "rain_float_canon" : "rain_f32_canon", p);
-        } else if (m == MODE_READ && (is_f64 || is_f32)) {
-            fprintf(o, "    const %s _ca%u = %s(*_a%u);\n",
-                    is_f64 ? "double" : "float", p,
-                    is_f64 ? "rain_float_canon" : "rain_f32_canon", p);
+    }
+    return false;
+}
+
+static void emit_canon_lval(FILE *o, const Program *prog, const TypeRef *ty,
+                            const char *lval, uint32_t depth) {
+    if (ty == NULL || depth >= RAIN_AST_DEPTH_MAX) { return; }
+    if (strcmp(ty->name, "Float64") == 0) {
+        fprintf(o, "    %s = rain_float_canon(%s);\n", lval, lval);
+        return;
+    }
+    if (strcmp(ty->name, "f32") == 0) {
+        fprintf(o, "    %s = rain_f32_canon(%s);\n", lval, lval);
+        return;
+    }
+    if (is_array_type(ty) && type_has_float_leaf(prog, ty->arg0, depth + 1u)) {
+        uint32_t n = array_type_len(ty);
+        char sub[256];
+        fprintf(o, "    for (uint32_t _ci_%u = 0u; _ci_%u < %uu; _ci_%u++) {\n",
+                depth, depth, n, depth);
+        snprintf(sub, sizeof(sub), "(%s).data[_ci_%u]", lval, depth);
+        emit_canon_lval(o, prog, ty->arg0, sub, depth + 1u);
+        fprintf(o, "    }\n");
+        return;
+    }
+    const StructDef *sd = find_struct_def(prog, ty->name);
+    if (sd != NULL && sd->kind == SK_EXTERN) {
+        for (uint32_t f = 0u; f < sd->field_count; f++) {
+            if (!type_has_float_leaf(prog, sd->fields[f].type_ref, depth + 1u)) { continue; }
+            char fn[96], sub[256];
+            c_safe_ident(sd->fields[f].name, fn);
+            snprintf(sub, sizeof(sub), "(%s).%s", lval, fn);
+            emit_canon_lval(o, prog, sd->fields[f].type_ref, sub, depth + 1u);
         }
     }
 }
 
-static void emit_c_callback_trampoline(FILE *o, uint32_t tid, const FnTypeSig *sig,
-                                       const char *target_sym, bool pass_null_ctx) {
+static void emit_c_tramp_param_prep(FILE *o, const Program *prog, const FnTypeSig *sig) {
+    for (uint32_t p = 0u; p < sig->param_count; p++) {
+        ParamMode m = sig->param_modes[p];
+        const TypeRef *pty = sig->param_types[p];
+        bool has_flt = type_has_float_leaf(prog, pty, 0u);
+        if (m == MODE_READ || m == MODE_INOUT) {
+            fprintf(o, "    if (_a%u == NULL) rain_trap(93LL);\n", p);
+        }
+        if (!has_flt) { continue; }
+        char lval[32];
+        if (m == MODE_TAKE) {
+            snprintf(lval, sizeof(lval), "_a%u", p);
+            emit_canon_lval(o, prog, pty, lval, 0u);
+        } else if (m == MODE_INOUT) {
+            snprintf(lval, sizeof(lval), "(*_a%u)", p);
+            emit_canon_lval(o, prog, pty, lval, 0u);
+        } else if (m == MODE_READ) {
+            char pct[128];
+            c_type_name(pty, pct);
+            fprintf(o, "    %s _ca%u = *_a%u;\n", pct, p, p);
+            snprintf(lval, sizeof(lval), "_ca%u", p);
+            emit_canon_lval(o, prog, pty, lval, 0u);
+        }
+    }
+}
+
+static void emit_c_callback_trampoline(FILE *o, const Program *prog, uint32_t tid,
+                                       const FnTypeSig *sig, const char *target_sym,
+                                       bool pass_null_ctx) {
     bool is_void = strcmp(sig->ret_type->name, "Unit") == 0;
     char rct[128];
     if (is_void) { strcpy(rct, "void"); }
@@ -3574,7 +3624,7 @@ static void emit_c_callback_trampoline(FILE *o, uint32_t tid, const FnTypeSig *s
         }
     }
     fprintf(o, ") {\n    Rain_ForeignEntryGuard _fg = rain_foreign_enter();\n");
-    emit_c_tramp_param_prep(o, sig);
+    emit_c_tramp_param_prep(o, prog, sig);
     if (is_void) {
         fprintf(o, "    (void)%s(", target_sym);
     } else {
@@ -3583,27 +3633,22 @@ static void emit_c_callback_trampoline(FILE *o, uint32_t tid, const FnTypeSig *s
     if (pass_null_ctx) { fprintf(o, "NULL"); }
     for (uint32_t p = 0u; p < sig->param_count; p++) {
         const char *sep = (pass_null_ctx || p > 0u) ? ", " : "";
-        const char *tn = sig->param_types[p]->name;
         bool rd_flt = sig->param_modes[p] == MODE_READ &&
-                      (strcmp(tn, "Float64") == 0 || strcmp(tn, "f32") == 0);
+                      type_has_float_leaf(prog, sig->param_types[p], 0u);
         if (rd_flt) { fprintf(o, "%s&_ca%u", sep, p); }
         else { fprintf(o, "%s_a%u", sep, p); }
     }
     fprintf(o, ");\n");
     for (uint32_t p = 0u; p < sig->param_count; p++) {
-        if (sig->param_modes[p] == MODE_INOUT) {
-            const char *tn = sig->param_types[p]->name;
-            if (strcmp(tn, "Float64") == 0) {
-                fprintf(o, "    *_a%u = rain_float_canon(*_a%u);\n", p, p);
-            } else if (strcmp(tn, "f32") == 0) {
-                fprintf(o, "    *_a%u = rain_f32_canon(*_a%u);\n", p, p);
-            }
+        if (sig->param_modes[p] == MODE_INOUT &&
+            type_has_float_leaf(prog, sig->param_types[p], 0u)) {
+            char lval[32];
+            snprintf(lval, sizeof(lval), "(*_a%u)", p);
+            emit_canon_lval(o, prog, sig->param_types[p], lval, 0u);
         }
     }
-    if (!is_void && strcmp(sig->ret_type->name, "Float64") == 0) {
-        fprintf(o, "    _ret = rain_float_canon(_ret);\n");
-    } else if (!is_void && strcmp(sig->ret_type->name, "f32") == 0) {
-        fprintf(o, "    _ret = rain_f32_canon(_ret);\n");
+    if (!is_void && type_has_float_leaf(prog, sig->ret_type, 0u)) {
+        emit_canon_lval(o, prog, sig->ret_type, "_ret", 0u);
     }
     fprintf(o, "    rain_foreign_exit(&_fg);\n");
     fprintf(o, is_void ? "    return;\n}\n\n" : "    return _ret;\n}\n\n");
@@ -3661,7 +3706,7 @@ static void emit_one_closure_fn(Emitter *em, Expr *e) {
         cd->c_tramp_id = tid;
         char csym[64];
         snprintf(csym, sizeof(csym), "rain_clos_%u", id);
-        emit_c_callback_trampoline(o, tid, e->resolved_type->fn_sig, csym, true);
+        emit_c_callback_trampoline(o, em->prog, tid, e->resolved_type->fn_sig, csym, true);
     }
 }
 
@@ -3674,7 +3719,7 @@ static void emit_one_fn_ref_wrap(Emitter *em, Expr *e) {
     if (e->u.fn_ref.is_extern_c) {
         uint32_t tid = ++em->closure_seq;
         e->u.fn_ref.c_tramp_id = tid;
-        emit_c_callback_trampoline(em->out, tid, sig, sym, false);
+        emit_c_callback_trampoline(em->out, em->prog, tid, sig, sym, false);
         return;
     }
     uint32_t id = ++em->closure_seq;
@@ -3950,15 +3995,81 @@ static void emit_prototypes(FILE *o, const Program *prog, EmitMode mode) {
     fprintf(o, "\n");
 }
 
-static void emit_export_param_prep(FILE *o, const FnDef *fn) {
+static bool is_extern_ptr_type(const TypeRef *ty) {
+    return ty != NULL && strcmp(ty->name, "ExternPtr") == 0 && ty->arg0 != NULL;
+}
+
+static void emit_export_tag_fwds(Emitter *em, const Program *prog) {
+    if (prog->struct_count == 0u) { return; }
+    bool *emitted = (bool *)arena_alloc(em->arena, sizeof(bool) * (size_t)prog->struct_count);
+    memset(emitted, 0, sizeof(bool) * (size_t)prog->struct_count);
+    bool any = false;
+    for (uint32_t i = 0u; i < prog->fn_count; i++) {
+        const FnDef *fn = &prog->fns[i];
+        if (!fn->is_export || fn->is_extern || fn->gen_base[0] != '\0') { continue; }
+        for (uint32_t p = 0u; p <= fn->param_count; p++) {
+            const TypeRef *ty = (p == fn->param_count) ? fn->ret_type : fn->params[p].type_ref;
+            if (!is_extern_ptr_type(ty)) { continue; }
+            for (uint32_t s = 0u; s < prog->struct_count; s++) {
+                if (!emitted[s] && strcmp(prog->structs[s].name, ty->arg0->name) == 0) {
+                    emitted[s] = true;
+                    fprintf(em->out, "typedef struct %s %s;\n",
+                            prog->structs[s].name, prog->structs[s].name);
+                    any = true;
+                }
+            }
+        }
+    }
+    if (any) { fprintf(em->out, "\n"); }
+}
+
+static void emit_export_c_sig(FILE *o, const FnDef *fn) {
+    assert(fn != NULL);
+    if (strcmp(fn->ret_type->name, "Unit") == 0) {
+        fprintf(o, "void %s(", fn->name);
+    } else if (is_extern_ptr_type(fn->ret_type)) {
+        fprintf(o, "%s *%s(", fn->ret_type->arg0->name, fn->name);
+    } else {
+        char rct[128];
+        c_type_name(fn->ret_type, rct);
+        fprintf(o, "%s %s(", rct, fn->name);
+    }
+    if (fn->param_count == 0u) {
+        fprintf(o, "void");
+    } else {
+        for (uint32_t p = 0u; p < fn->param_count; p++) {
+            const ParamDef *pd = &fn->params[p];
+            const char *sep = (p == 0u) ? "" : ", ";
+            char pn[96];
+            c_safe_ident(pd->name, pn);
+            if (pd->mode == MODE_TAKE && strcmp(pd->type_ref->name, "Slice") == 0) {
+                fprintf(o, "%sconst uint8_t *%s_ptr, uint32_t %s_len", sep, pn, pn);
+                continue;
+            }
+            if (is_extern_ptr_type(pd->type_ref)) {
+                const char *tag = pd->type_ref->arg0->name;
+                const char *qual = pd->mode == MODE_READ ? " *const *"
+                                 : (pd->mode == MODE_INOUT ? " **" : " *");
+                fprintf(o, "%s%s%s%s", sep, tag, qual, pn);
+                continue;
+            }
+            char pct[128];
+            c_type_name(pd->type_ref, pct);
+            if (pd->mode == MODE_READ) { fprintf(o, "%sconst %s *%s", sep, pct, pn); }
+            else if (pd->mode == MODE_INOUT) { fprintf(o, "%s%s *%s", sep, pct, pn); }
+            else { fprintf(o, "%s%s %s", sep, pct, pn); }
+        }
+    }
+    fprintf(o, ")");
+}
+
+static void emit_export_param_prep(FILE *o, const Program *prog, const FnDef *fn) {
     for (uint32_t p = 0u; p < fn->param_count; p++) {
         const ParamDef *pd = &fn->params[p];
         char pn[96];
         c_safe_ident(pd->name, pn);
-        const char *tn = pd->type_ref->name;
-        bool is_f64 = strcmp(tn, "Float64") == 0;
-        bool is_f32 = strcmp(tn, "f32") == 0;
-        if (pd->mode == MODE_TAKE && strcmp(tn, "Slice") == 0) {
+        const TypeRef *pty = pd->type_ref;
+        if (pd->mode == MODE_TAKE && strcmp(pty->name, "Slice") == 0) {
             fprintf(o, "    if (%s_len > 2147483647u) rain_trap(92LL);\n", pn);
             fprintf(o, "    if (%s_len > 0u && %s_ptr == NULL) rain_trap(93LL);\n", pn, pn);
             fprintf(o, "    Rain_Slice _sl_%u = { %s_len == 0u ? (const uint8_t *)\"\" : %s_ptr,"
@@ -3968,16 +4079,25 @@ static void emit_export_param_prep(FILE *o, const FnDef *fn) {
         if (pd->mode == MODE_READ || pd->mode == MODE_INOUT) {
             fprintf(o, "    if (%s == NULL) rain_trap(93LL);\n", pn);
         }
-        if (pd->mode == MODE_TAKE && (is_f64 || is_f32)) {
-            fprintf(o, "    %s = %s(%s);\n", pn,
-                    is_f64 ? "rain_float_canon" : "rain_f32_canon", pn);
-        } else if (pd->mode == MODE_INOUT && (is_f64 || is_f32)) {
-            fprintf(o, "    *%s = %s(*%s);\n", pn,
-                    is_f64 ? "rain_float_canon" : "rain_f32_canon", pn);
-        } else if (pd->mode == MODE_READ && (is_f64 || is_f32)) {
-            fprintf(o, "    const %s _ca_%u = %s(*%s);\n",
-                    is_f64 ? "double" : "float", p,
-                    is_f64 ? "rain_float_canon" : "rain_f32_canon", pn);
+        if (is_extern_ptr_type(pty) && (pd->mode == MODE_READ || pd->mode == MODE_INOUT)) {
+            fprintf(o, "    %sRain_ExternPtr _ep_%u = (Rain_ExternPtr)(*%s);\n",
+                    pd->mode == MODE_READ ? "const " : "", p, pn);
+            continue;
+        }
+        if (!type_has_float_leaf(prog, pty, 0u)) { continue; }
+        char lval[128];
+        if (pd->mode == MODE_TAKE) {
+            snprintf(lval, sizeof(lval), "%s", pn);
+            emit_canon_lval(o, prog, pty, lval, 0u);
+        } else if (pd->mode == MODE_INOUT) {
+            snprintf(lval, sizeof(lval), "(*%s)", pn);
+            emit_canon_lval(o, prog, pty, lval, 0u);
+        } else if (pd->mode == MODE_READ) {
+            char pct[128];
+            c_type_name(pty, pct);
+            fprintf(o, "    %s _ca_%u = *%s;\n", pct, p, pn);
+            snprintf(lval, sizeof(lval), "_ca_%u", p);
+            emit_canon_lval(o, prog, pty, lval, 0u);
         }
     }
 }
@@ -3985,27 +4105,27 @@ static void emit_export_param_prep(FILE *o, const FnDef *fn) {
 static void emit_one_c_export_wrapper(Emitter *em, const Program *prog, const FnDef *fn) {
     FILE *o = em->out;
     bool is_void = strcmp(fn->ret_type->name, "Unit") == 0;
-    char rct[128];
-    char tsym[160];
+    char rct[128], tsym[160];
     if (is_void) { strcpy(rct, "void"); }
     else { c_type_name(fn->ret_type, rct); }
     c_fn_symbol(prog, fn->origin_module, fn->name, tsym);
     emit_line_directive(em, fn->line);
     fprintf(o, "__attribute__((visibility(\"default\"))) ");
-    emit_ffi_sig(o, fn);
+    emit_export_c_sig(o, fn);
     fprintf(o, " {\n    Rain_ForeignEntryGuard _fg = rain_foreign_enter();\n");
-    emit_export_param_prep(o, fn);
+    emit_export_param_prep(o, prog, fn);
     fprintf(o, is_void ? "    (void)%s(" : "    %s _ret = %s(", is_void ? tsym : rct, tsym);
     for (uint32_t p = 0u; p < fn->param_count; p++) {
         const ParamDef *pd = &fn->params[p];
         const char *sep = p == 0u ? "" : ", ";
-        const char *tn = pd->type_ref->name;
         char pn[96];
         c_safe_ident(pd->name, pn);
-        if (pd->mode == MODE_TAKE && strcmp(tn, "Slice") == 0) {
+        if (pd->mode == MODE_TAKE && strcmp(pd->type_ref->name, "Slice") == 0) {
             fprintf(o, "%s_sl_%u", sep, p);
-        } else if (pd->mode == MODE_READ &&
-                   (strcmp(tn, "Float64") == 0 || strcmp(tn, "f32") == 0)) {
+        } else if (is_extern_ptr_type(pd->type_ref)) {
+            if (pd->mode == MODE_TAKE) { fprintf(o, "%s(Rain_ExternPtr)%s", sep, pn); }
+            else { fprintf(o, "%s&_ep_%u", sep, p); }
+        } else if (pd->mode == MODE_READ && type_has_float_leaf(prog, pd->type_ref, 0u)) {
             fprintf(o, "%s&_ca_%u", sep, p);
         } else {
             fprintf(o, "%s%s", sep, pn);
@@ -4014,26 +4134,31 @@ static void emit_one_c_export_wrapper(Emitter *em, const Program *prog, const Fn
     fprintf(o, ");\n");
     for (uint32_t p = 0u; p < fn->param_count; p++) {
         const ParamDef *pd = &fn->params[p];
-        if (pd->mode == MODE_INOUT) {
-            char pn[96];
-            c_safe_ident(pd->name, pn);
-            if (strcmp(pd->type_ref->name, "Float64") == 0) {
-                fprintf(o, "    *%s = rain_float_canon(*%s);\n", pn, pn);
-            } else if (strcmp(pd->type_ref->name, "f32") == 0) {
-                fprintf(o, "    *%s = rain_f32_canon(*%s);\n", pn, pn);
-            }
+        if (pd->mode != MODE_INOUT) { continue; }
+        char pn[96];
+        c_safe_ident(pd->name, pn);
+        if (is_extern_ptr_type(pd->type_ref)) {
+            fprintf(o, "    *%s = (%s *)_ep_%u;\n", pn, pd->type_ref->arg0->name, p);
+        } else if (type_has_float_leaf(prog, pd->type_ref, 0u)) {
+            char lval[128];
+            snprintf(lval, sizeof(lval), "(*%s)", pn);
+            emit_canon_lval(o, prog, pd->type_ref, lval, 0u);
         }
     }
-    if (!is_void && strcmp(fn->ret_type->name, "Float64") == 0) {
-        fprintf(o, "    _ret = rain_float_canon(_ret);\n");
-    } else if (!is_void && strcmp(fn->ret_type->name, "f32") == 0) {
-        fprintf(o, "    _ret = rain_f32_canon(_ret);\n");
+    if (!is_void && type_has_float_leaf(prog, fn->ret_type, 0u)) {
+        emit_canon_lval(o, prog, fn->ret_type, "_ret", 0u);
     }
     fprintf(o, "    rain_foreign_exit(&_fg);\n");
-    fprintf(o, is_void ? "    return;\n}\n\n" : "    return _ret;\n}\n\n");
+    if (is_void) { fprintf(o, "    return;\n}\n\n"); }
+    else if (is_extern_ptr_type(fn->ret_type)) {
+        fprintf(o, "    return (%s *)_ret;\n}\n\n", fn->ret_type->arg0->name);
+    } else {
+        fprintf(o, "    return _ret;\n}\n\n");
+    }
 }
 
 static void emit_lib_exports(Emitter *em, const Program *prog, DiagList *dl) {
+    emit_export_tag_fwds(em, prog);
     uint32_t count = 0u;
     for (uint32_t i = 0u; i < prog->fn_count; i++) {
         const FnDef *fn = &prog->fns[i];
