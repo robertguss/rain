@@ -65,7 +65,7 @@ static bool is_binary_fresh(const char *self_path, const char *prefix) {
     if (stat(self_path, &self_st) != 0) { return false; }
     char p[PATH_MAX];
     struct stat src_st;
-    int n1 = snprintf(p, sizeof(p), "%s/src/rain_fast.c", prefix);
+    int n1 = snprintf(p, sizeof(p), "%s/tools/rain_fast.c", prefix);
     if (n1 > 0 && (size_t)n1 < sizeof(p) && stat(p, &src_st) == 0) {
         if (mtime_newer(&src_st, &self_st)) { return false; }
     }

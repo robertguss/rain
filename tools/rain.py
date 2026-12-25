@@ -141,7 +141,7 @@ def resolve_layout() -> Tuple[
 PREFIX_ROOT, REPO_ROOT, STD_DIR, SRC_DIR, RUNTIME_DIR = resolve_layout()
 PREBUILT_RAINC = PREFIX_ROOT / "libexec" / "rain" / "rainc"
 PREBUILT_RAIN_FAST = PREFIX_ROOT / "libexec" / "rain" / "rain-fast"
-FAST_CLI_SRC = SRC_DIR / "rain_fast.c"
+FAST_CLI_SRC = pathlib.Path(__file__).resolve().parent / "rain_fast.c"
 PREBUILT_RT_DEV = PREFIX_ROOT / "libexec" / "rain" / "librain_rt_dev.a"
 PREBUILT_RT_REL = PREFIX_ROOT / "libexec" / "rain" / "librain_rt_rel.a"
 PREBUILT_RT_CORE_DEV = PREFIX_ROOT / "libexec" / "rain" / "librain_rt_core_dev.a"

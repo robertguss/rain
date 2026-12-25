@@ -1138,6 +1138,7 @@ static inline uint32_t rain_map_round_cap(int64_t cap) {
 }
 enum { RAIN_SWISS_EMPTY = 0x80u, RAIN_SWISS_DEL = 0xFEu };
 #define RAIN_SWISS_NONE 0xFFFFFFFFu
+typedef struct { uint32_t h1; uint32_t slot; } RainSwissMeta;
 static inline uint64_t rain_swiss_load8(const uint8_t *p) {
     uint64_t w = 0ull;
     rain_mem_copy(&w, p, 8u);

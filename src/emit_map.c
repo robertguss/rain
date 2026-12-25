@@ -46,18 +46,26 @@ static void emit_table_basic(FILE *o, const Table *t, const char *vn, bool v_dro
     fprintf(o, "    rain_alloc_inc();\n"
                "    uint32_t ecap = cap > 0 ? (uint32_t)cap : 0u;\n"
                "    Rain_%sEntry_%s *ent = NULL;\n"
+               "    RainSwissMeta *meta = NULL;\n"
                "    if (ecap > 0u) {\n"
                "        if ((uint64_t)ecap > SIZE_MAX / sizeof(*ent) ||\n"
+               "            (uint64_t)ecap > SIZE_MAX / sizeof(*meta) ||\n"
                "            rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"%s_new\") ||\n"
                "            !(ent = (Rain_%sEntry_%s *)rain_rt_malloc("
                "(size_t)ecap * sizeof(*ent)))) {\n"
                "            rain_rt_free(ctrl); rain_alloc_dec();\n"
                "            return (RainRes_%s_%s_Int){ .is_ok = false, .err = 2 };\n"
+               "        }\n        rain_alloc_inc();\n"
+               "        if (!(meta = (RainSwissMeta *)rain_rt_malloc("
+               "(size_t)ecap * sizeof(*meta)))) {\n"
+               "            rain_rt_free(ent); rain_alloc_dec();\n"
+               "            rain_rt_free(ctrl); rain_alloc_dec();\n"
+               "            return (RainRes_%s_%s_Int){ .is_ok = false, .err = 2 };\n"
                "        }\n        rain_alloc_inc();\n    }\n",
-            tp, s, p, tp, s, tp, s);
+            tp, s, p, tp, s, tp, s, tp, s);
     fprintf(o, "    return (RainRes_%s_%s_Int){ .is_ok = true,\n"
-               "        .ok = { .ctrl = ctrl, .idx = idx, .entries = ent, .len = 0u,\n"
-               "                .cap = rc, .ecap = ecap, .used = 0u,\n"
+               "        .ok = { .ctrl = ctrl, .idx = idx, .entries = ent, .meta = meta,\n"
+               "                .len = 0u, .cap = rc, .ecap = ecap, .used = 0u,\n"
                "                .seed = rain_map_next_seed() } };\n}\n", tp, s);
     fprintf(o, "static inline int rain_%s_free_%s(Rain_%s_%s m) {\n", p, s, tp, s);
     if (t->key_drop || v_drop) {
@@ -66,7 +74,8 @@ static void emit_table_basic(FILE *o, const Table *t, const char *vn, bool v_dro
         if (v_drop) { fprintf(o, " rain_drop_%s(&m.entries[i].val);", vn); }
         fprintf(o, " } }\n");
     }
-    fprintf(o, "    if (m.entries) { rain_rt_free(m.entries); rain_alloc_dec(); }\n"
+    fprintf(o, "    if (m.meta) { rain_rt_free(m.meta); rain_alloc_dec(); }\n"
+               "    if (m.entries) { rain_rt_free(m.entries); rain_alloc_dec(); }\n"
                "    if (m.ctrl) { rain_rt_free(m.ctrl); rain_alloc_dec(); }\n"
                "    return 0;\n}\n");
     fprintf(o, "static inline void rain_drop_%s_%s(Rain_%s_%s *p) {\n"
@@ -103,18 +112,24 @@ static void emit_table_clone(FILE *o, const Table *t, const char *vn, bool v_dro
                "    uint8_t *ctrl = rain_swiss_alloc_table(rc, &idx);\n"
                "    if (!ctrl) { rain_mem_set(o, 0, sizeof(*o)); return false; }\n"
                "    rain_alloc_inc();\n"
-               "    Rain_%s_%s r = { .ctrl = ctrl, .idx = idx, .entries = NULL, .len = 0u,\n"
-               "        .cap = rc, .ecap = 0u, .used = 0u, .seed = s->seed };\n"
-               "    if (s->len > 0u && s->ctrl && s->entries) {\n"
+               "    Rain_%s_%s r = { .ctrl = ctrl, .idx = idx, .entries = NULL, .meta = NULL,\n"
+               "        .len = 0u, .cap = rc, .ecap = 0u, .used = 0u, .seed = s->seed };\n"
+               "    if (s->len > 0u && s->ctrl && s->entries && s->meta) {\n"
                "        if (rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"%s_new\") ||\n"
                "            (uint64_t)s->len > SIZE_MAX / sizeof(*r.entries) ||\n"
+               "            (uint64_t)s->len > SIZE_MAX / sizeof(*r.meta) ||\n"
                "            !(r.entries = (Rain_%sEntry_%s *)rain_rt_malloc(\n"
                "                (size_t)s->len * sizeof(*r.entries)))) {\n"
                "            rain_drop_%s_%s(&r); rain_mem_set(o, 0, sizeof(*o)); return false;\n"
+               "        }\n        rain_alloc_inc();\n"
+               "        if (!(r.meta = (RainSwissMeta *)rain_rt_malloc(\n"
+               "                (size_t)s->len * sizeof(*r.meta)))) {\n"
+               "            rain_drop_%s_%s(&r); rain_mem_set(o, 0, sizeof(*o)); return false;\n"
                "        }\n        rain_alloc_inc(); r.ecap = s->len;\n"
                "        rain_mem_copy(ctrl, s->ctrl, (size_t)rc * 5u + 8u);\n"
+               "        rain_mem_copy(r.meta, s->meta, (size_t)s->len * sizeof(*r.meta));\n"
                "        r.used = s->used;\n",
-            tp, s, tp, s, tp, s, p, tp, s, p, tp, s, tp, s);
+            tp, s, tp, s, tp, s, p, tp, s, p, tp, s, tp, s, tp, s);
     if (!t->key_drop && !v_drop) {
         fprintf(o, "        rain_mem_copy(r.entries, s->entries,\n"
                    "            (size_t)s->len * sizeof(*r.entries));\n"
@@ -214,26 +229,33 @@ static void emit_rehash_and_grow(FILE *o, const Table *t) {
                "    uint32_t *nidx = NULL;\n"
                "    uint8_t *nctrl = rain_swiss_alloc_table(ncap, &nidx);\n"
                "    if (!nctrl) return false;\n"
-               "    for (uint32_t i = 0u; i < m->len; i++) {\n", p, s, tp, s, p);
-    emit_key_hash_stmt(o, t->key_ref, t->hash, "&m->entries[i].key", "m->seed");
-    fprintf(o, "        uint32_t slot = rain_%s_find_empty_%s(nctrl, ncap, (uint32_t)h);\n"
-               "        rain_swiss_ctrl_set(nctrl, ncap, slot, (uint8_t)(h >> 57u));\n"
-               "        nidx[slot] = i;\n    }\n"
+               "    for (uint32_t i = 0u; i < m->len; i++) {\n"
+               "        uint32_t h1 = m->meta[i].h1;\n"
+               "        uint8_t h2 = m->ctrl[m->meta[i].slot];\n"
+               "        uint32_t slot = rain_%s_find_empty_%s(nctrl, ncap, h1);\n"
+               "        rain_swiss_ctrl_set(nctrl, ncap, slot, h2);\n"
+               "        nidx[slot] = i;\n        m->meta[i].slot = slot;\n    }\n"
                "    rain_rt_free(m->ctrl);\n"
                "    m->ctrl = nctrl; m->idx = nidx; m->cap = ncap; m->used = m->len;\n"
-               "    return true;\n}\n", p, s);
+               "    return true;\n}\n", p, s, tp, s, p, p, s);
     fprintf(o, "static __attribute__((unused, noinline)) bool rain_%s_grow_entries_%s("
                "Rain_%s_%s *m) {\n"
                "    uint64_t nec = m->ecap == 0u ? 8ull : (uint64_t)m->ecap * 2ull;\n"
                "    if (nec > (uint64_t)RAIN_MAP_MAX_LEN) nec = (uint64_t)RAIN_MAP_MAX_LEN;\n"
                "    if ((uint64_t)m->len >= nec || nec > SIZE_MAX / sizeof(*m->entries) ||\n"
+               "        nec > SIZE_MAX / sizeof(*m->meta) ||\n"
                "        rain_sim_fault(RAIN_SIM_OOM, \"oom\", \"%s_grow\")) return false;\n"
-               "    bool was_null = (m->entries == NULL);\n"
+               "    bool was_e = (m->entries == NULL);\n"
                "    Rain_%sEntry_%s *np = (Rain_%sEntry_%s *)rain_rt_realloc(\n"
                "        m->entries, (size_t)nec * sizeof(*np));\n"
                "    if (!np) return false;\n"
-               "    if (was_null) rain_alloc_inc();\n"
-               "    m->entries = np; m->ecap = (uint32_t)nec; return true;\n}\n",
+               "    if (was_e) rain_alloc_inc();\n    m->entries = np;\n"
+               "    bool was_m = (m->meta == NULL);\n"
+               "    RainSwissMeta *nm = (RainSwissMeta *)rain_rt_realloc(\n"
+               "        m->meta, (size_t)nec * sizeof(*nm));\n"
+               "    if (!nm) return false;\n"
+               "    if (was_m) rain_alloc_inc();\n"
+               "    m->meta = nm; m->ecap = (uint32_t)nec; return true;\n}\n",
             p, s, tp, s, p, tp, s, tp, s);
     fprintf(o, "static inline bool rain_%s_ensure_insert_%s("
                "Rain_%s_%s *m, RainTableProbe *pr) {\n"
@@ -270,6 +292,7 @@ static void emit_put_take(FILE *o, const Table *t, const char *vn, const char *v
     }
     fprintf(o, "    item.val = v;\n"
                "    uint32_t ei = m->len++;\n    m->entries[ei] = item;\n"
+               "    m->meta[ei] = (RainSwissMeta){ .h1 = probe.idx, .slot = probe.slot };\n"
                "    if (m->ctrl[probe.slot] == RAIN_SWISS_EMPTY) m->used++;\n"
                "    rain_swiss_ctrl_set(m->ctrl, m->cap, probe.slot, probe.h2);\n"
                "    m->idx[probe.slot] = ei;\n"
@@ -313,6 +336,7 @@ static void emit_put(FILE *o, const Table *t, const char *vn, const char *vct, b
         fprintf(o, "    item.val = *v;\n");
     }
     fprintf(o, "    uint32_t ei = m->len++;\n    m->entries[ei] = item;\n"
+               "    m->meta[ei] = (RainSwissMeta){ .h1 = probe.idx, .slot = probe.slot };\n"
                "    if (m->ctrl[probe.slot] == RAIN_SWISS_EMPTY) m->used++;\n"
                "    rain_swiss_ctrl_set(m->ctrl, m->cap, probe.slot, probe.h2);\n"
                "    m->idx[probe.slot] = ei;\n"
@@ -337,19 +361,10 @@ static void emit_remove(FILE *o, const Table *t, const char *vn, const char *vct
     fprintf(o, "    rain_swiss_ctrl_set(m->ctrl, m->cap, probe.slot, RAIN_SWISS_DEL);\n"
                "    uint32_t last = --m->len;\n"
                "    if (probe.idx != last) {\n"
-               "        m->entries[probe.idx] = m->entries[last];\n");
-    emit_key_hash_stmt(o, t->key_ref, t->hash, "&m->entries[probe.idx].key", "m->seed");
-    fprintf(o, "        uint32_t mask = m->cap - 1u, pos = (uint32_t)h & mask, step = 0u;\n"
-               "        uint8_t h2 = (uint8_t)(h >> 57u);\n"
-               "        for (;;) {\n"
-               "            uint64_t mm = rain_swar_match(rain_swiss_load8(m->ctrl + pos), h2);\n"
-               "            while (mm != 0ull) {\n"
-               "                uint32_t sl = (pos + ((uint32_t)__builtin_ctzll(mm) >> 3u))\n"
-               "                              & mask;\n"
-               "                if (m->idx[sl] == last) { m->idx[sl] = probe.idx; goto done; }\n"
-               "                mm &= mm - 1ull;\n            }\n"
-               "            step += 8u; pos = (pos + step) & mask;\n        }\n"
-               "done: ;\n    }\n");
+               "        m->entries[probe.idx] = m->entries[last];\n"
+               "        RainSwissMeta mm = m->meta[last];\n"
+               "        m->meta[probe.idx] = mm;\n"
+               "        m->idx[mm.slot] = probe.idx;\n    }\n");
     if (vn) { fprintf(o, "    return (RainRes_%s_Int){ .is_ok = true, .ok = out };\n}\n", vn); }
     else { fprintf(o, "    return true;\n}\n"); }
 }
