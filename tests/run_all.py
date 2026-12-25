@@ -1933,14 +1933,14 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
         old_f = td / "old.rain"
         new_f = td / "new.rain"
         old_f.write_text(
-            "module Api\npub struct Token { id: Int }\npub enum Mode { Fast, Safe }\npub const VER: Int = 1\npub fn calc(x: Int) -> Int { return x + 1 }\nfn helper(x: Int) -> Int { return x }\n"
+            "module Api\npub struct Token { id: Int }\npub enum Mode { Fast, Safe }\npub const VER: Int = 1\npub fn calc(x: Int) -> Int { return x +% 1 }\nfn helper(x: Int) -> Int { return x }\n"
         )
         same_f = td / "same.rain"
         same_f.write_text(
-            "module Api\n// pub fn fake_in_comment() -> Int with Ffi\npub struct Token { id: Int }\npub enum Mode { Fast, Safe }\npub const VER: Int = 1\npub fn calc(x: Int) -> Int { return x + 2 }\nfn helper(x: Int) -> Int { return x }\n"
+            "module Api\n// pub fn fake_in_comment() -> Int with Ffi\npub struct Token { id: Int }\npub enum Mode { Fast, Safe }\npub const VER: Int = 1\npub fn calc(x: Int) -> Int { return x +% 2 }\nfn helper(x: Int) -> Int { return x }\n"
         )
         new_f.write_text(
-            "module Api\nextern fn raw_hash(x: Int) -> Int with Ffi\npub enum Mode { Fast }\npub const VER: Int = 2\npub fn calc(x: Int) -> Int with Net { return x + 1 }\npub fn added() -> Int { return 0 }\nfn helper(x: Int) -> Int with Files { return x }\n"
+            "module Api\nextern fn raw_hash(x: Int) -> Int with Ffi\npub enum Mode { Fast }\npub const VER: Int = 2\npub fn calc(x: Int) -> Int with Net { return x +% 1 }\npub fn added() -> Int { return 0 }\nfn helper(x: Int) -> Int with Files { return x }\n"
         )
         d_same = json.loads(run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(old_f), str(same_f)], env=env).stdout)
         if d_same["breaking"] or d_same["capability_escalation"]:

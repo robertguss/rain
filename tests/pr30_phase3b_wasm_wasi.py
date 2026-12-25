@@ -809,13 +809,55 @@ def test_negative_cli_trap_cleanup_and_prefix(
         (["test", "--target", "wasm32-unknown-unknown", str(dummy)], "wasm32-unknown-unknown"),
         (["test", "--sanitize", "--target", "wasm32-wasip1", str(dummy)], "--sanitize"),
         (["build", "--lib", "--shared", "--target", "wasm32-wasip1", str(dummy)], "--shared"),
-        (["check", "--target", "wasm32-wasip1", str(dummy)], "--target is only supported"),
+        (["inspect", "--target", "wasm32-wasip1", str(dummy)], "--target is only supported"),
     ]
     for args, needle in bad_cases:
         r = run_cmd([sys.executable, "-B", str(RAIN_PY)] + args, env=env)
         assert r.returncode != 0 and needle in r.stderr, (
             f"expected {args} to fail containing {needle!r}, got rc={r.returncode}:\n{r.stderr}"
         )
+
+    r_chk = run_cmd(
+        [sys.executable, "-B", str(RAIN_PY), "check", "--target", "wasm32-wasip1", str(dummy)],
+        env=env,
+    )
+    assert r_chk.returncode == 0, f"expected wasm32 check to pass:\n{r_chk.stderr}"
+
+    iso_mod = td / "wasm_iso.rain"
+    iso_mod.write_text(
+        "module WasmIso\n"
+        "fn main() -> Int {\n"
+        "    let r = isolate { yield 1 }\n"
+        "    return unwrap_or(r, 0)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_iso = run_cmd(
+        [sys.executable, "-B", str(RAIN_PY), "check", "--target", "wasm32-wasip1", str(iso_mod)],
+        env=env,
+    )
+    assert r_iso.returncode != 0 and "R502" in (r_iso.stdout + r_iso.stderr), (
+        r_iso.stdout, r_iso.stderr
+    )
+
+    retry_mod = td / "wasm_retry.rain"
+    retry_mod.write_text(
+        "module WasmRetry\n"
+        "fn main() -> Int {\n"
+        "    with cown c = (0) {\n"
+        "        when (c) { if c < 1 { retry } }\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_ret = run_cmd(
+        [sys.executable, "-B", str(RAIN_PY), "check", "--target", "wasm32-wasip1", str(retry_mod)],
+        env=env,
+    )
+    assert r_ret.returncode != 0 and "R607" in (r_ret.stdout + r_ret.stderr), (
+        r_ret.stdout, r_ret.stderr
+    )
 
     ffi_mod = td / "has_ffi.rain"
     ffi_mod.write_text(
