@@ -17,6 +17,10 @@ on:
           - full
           - fast
 
+concurrency:
+  group: rain-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
     strategy:
@@ -26,9 +30,25 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Identify README-only pull requests
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: sh scripts/ci_scope.sh >> "$GITHUB_OUTPUT"
+
+      - name: Verify README, site, agent spec and quickstart
+        if: steps.scope.outputs.readme_only == 'true'
+        env:
+          RAIN_CC: clang
+          UBSAN_OPTIONS: halt_on_error=1
+        run: python3 -B tests/test_docs_site.py
 
       - name: Install toolchain dependencies (Ubuntu)
-        if: runner.os == 'Linux'
+        if: steps.scope.outputs.readme_only != 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld bison python3 openjdk-21-jre-headless curl libssl-dev pkg-config xz-utils
@@ -37,23 +57,26 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install toolchain dependencies (macOS)
-        if: runner.os == 'macOS'
+        if: steps.scope.outputs.readme_only != 'true' && runner.os == 'macOS'
         run: |
           brew install bison openssl@3 pkg-config llvm lld wasmtime
           openssl_pkgconfig="$(brew --prefix openssl@3)/lib/pkgconfig"
           echo "PKG_CONFIG_PATH=$openssl_pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
 
       - name: Install Lean 4 toolchain
+        if: steps.scope.outputs.readme_only != 'true'
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Download TLA+ TLC tools
+        if: steps.scope.outputs.readme_only != 'true'
         run: |
           mkdir -p "$HOME/.cache/rain"
           curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$HOME/.cache/rain/tla2tools.jar"
 
       - name: Run Rain verification suite
+        if: steps.scope.outputs.readme_only != 'true'
         env:
           RAIN_CC: clang
           RAIN_TEST_TIER: ${{ github.event_name == 'pull_request' && 'fast' || inputs.tier || 'full' }}

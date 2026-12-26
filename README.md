@@ -144,6 +144,10 @@ Rain commit `6217741` was measured on a fresh, dedicated **8-vCPU AMD EPYC 9554P
 ./bin/rain sim --jobs 4 --seeds 100 --faults net,files,clock,oom,sched,crash --rate 15 examples/workloads/resp_db.rain
 ```
 
+### Pull request checks
+
+Rain CI runs the fast tier on Linux and macOS. For changes confined to the root `README.md`, both runners check the generated site, agent spec and executable Quickstart instead. If the merge parents or the file list cannot be verified, both runners use the fast tier. New pushes to the same pull request cancel superseded CI runs. Pushes to main and nightly runs retain the full suite.
+
 ### Run the Verification Suite
 
 *(Optional for the full suite: GNU `bison` 3.8+, Lean `v4.36.0` via `elan` + root `lean-toolchain`, OpenSSL 3 + `pkg-config`, and Java for TLA+.)*
