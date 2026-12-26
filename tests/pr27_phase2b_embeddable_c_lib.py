@@ -1156,7 +1156,8 @@ def test_negative_diagnostics_and_tooling(td: pathlib.Path, env: dict) -> None:
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rain-pr27-") as tmp:
         td = pathlib.Path(tmp)
-        env = make_env(td / "cache")
+        cache = pathlib.Path(os.getenv("RAIN_CACHE_DIR") or td / "cache").absolute()
+        env = make_env(cache)
         test_c_cpp_and_rust_embed_hosts(td, env)
         print("PASS [C17 + C++20 + Rust 2024 static/shared embed hosts + FP/trap guards]")
         test_two_static_rain_libs_in_one_host(td, env)

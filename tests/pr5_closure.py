@@ -216,7 +216,7 @@ def check_generated(checker, tmp, env):
     exe = source.with_suffix("")
     cc = env.get("RAIN_CC", "clang")
     sys.path.insert(0, str(ROOT / "tests")); import _rain_test_util as _rtu; driver = vars(_rtu)
-    inc_flags, rt_arc = driver["runtime_compile_args"](Path(tmp) / "cache", sanitize=True)
+    inc_flags, rt_arc = driver["runtime_compile_args"](Path(env["RAIN_CACHE_DIR"]), sanitize=True)
     for name, expr, expected in [
         ("spawn-capture-forward", "visit()", 3),
         ("copy-None", "test_copy()", 4),

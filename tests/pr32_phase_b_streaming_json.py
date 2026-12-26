@@ -10,7 +10,6 @@ RAIN = [str(REPO / "bin" / "rain")]
 
 def run_rain(args, env_extra=None):
     env = dict(os.environ)
-    env["RAIN_CC"] = env.get("RAIN_CC", "clang")
     env["RAIN_CHECK_LEAKS"] = "1"
     if env_extra:
         env.update(env_extra)

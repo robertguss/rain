@@ -2476,11 +2476,15 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
     with tempfile.TemporaryDirectory(prefix="rain-lean-oracle-") as tmpd:
         td = pathlib.Path(tmpd)
         driver = td / "oracle_driver.lean"
-        core_src = (REPO_ROOT / "formal" / "RainCore.lean").read_text()
-        driver.write_text(core_src + lean_eval_defs + "\ndef main : IO Unit := do\n" + "\n".join(cases_lean) + "\n")
+        olean_dir = rtu.ensure_lean_olean(cache_dir)
+        driver.write_text(
+            "import RainCore\n" + lean_eval_defs + "\ndef main : IO Unit := do\n"
+            + "\n".join(cases_lean) + "\n"
+        )
         lr = subprocess.run(
             ["lean", "-DwarningAsError=true", "-DautoImplicit=false", "--run", str(driver)],
             cwd=REPO_ROOT,
+            env=dict(os.environ, LEAN_PATH=str(olean_dir)),
             text=True,
             capture_output=True,
             timeout=60,
@@ -6008,11 +6012,12 @@ def check_v09_phase0_runtime_archive(cache_dir: pathlib.Path) -> None:
     )
 
 
+SEED_DIRS = ("toolchain", "runtime", "ifaces", "objs", "pch", "probes")
+
+
 def prewarm_seed_cache(seed_cache: pathlib.Path, workers: int) -> None:
-    (seed_cache / "toolchain").mkdir(parents=True, exist_ok=True)
-    (seed_cache / "runtime").mkdir(parents=True, exist_ok=True)
-    (seed_cache / "ifaces").mkdir(parents=True, exist_ok=True)
-    (seed_cache / "objs").mkdir(parents=True, exist_ok=True)
+    for folder in SEED_DIRS:
+        (seed_cache / folder).mkdir(parents=True, exist_ok=True)
 
     stub_dir = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-std-"))
     try:
@@ -6045,7 +6050,7 @@ def prewarm_seed_cache(seed_cache: pathlib.Path, workers: int) -> None:
                 res = run_cmd([str(RAIN_CLI), *args], env=env)
                 if res.returncode != 0:
                     raise RuntimeError(f"prewarm {args} failed:\n{res.stdout}\n{res.stderr}")
-                for folder in ("toolchain", "runtime", "ifaces", "objs"):
+                for folder in SEED_DIRS:
                     sdir = sub / folder
                     if not sdir.is_dir():
                         continue
@@ -6060,23 +6065,15 @@ def prewarm_seed_cache(seed_cache: pathlib.Path, workers: int) -> None:
             finally:
                 shutil.rmtree(sub, ignore_errors=True)
 
-        def warm_tsan() -> None:
-            sub = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-tsan-"))
-            try:
-                built = rtu.ensure_runtime_archive(sub, tsan=True)
-                dst = seed_cache / "runtime" / built.name
-                if not dst.exists():
-                    shutil.copy2(built, dst)
-            finally:
-                shutil.rmtree(sub, ignore_errors=True)
-
         first_tasks: List[Callable[[], object]] = [
             lambda: warm_cli(["check", str(mini)]),
             lambda: warm_cli(["check", "--sanitize", str(mini)]),
             lambda: rtu.ensure_rainc(seed_cache, sanitize=False),
             lambda: rtu.ensure_rainc(seed_cache, sanitize=True),
-            warm_tsan,
-            rtu.ensure_lean_olean,
+            lambda: rtu.ensure_lean_olean(seed_cache),
+            lambda: rtu.ensure_runtime_archive(seed_cache, tsan=True),
+            lambda: rtu.ensure_runtime_archive(seed_cache, sanitize=True),
+            lambda: rtu.ensure_runtime_archive(seed_cache, sanitize=True, sim=True),
         ]
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(first_tasks)))) as pool:
             for fut in [pool.submit(fn) for fn in first_tasks]:
@@ -6096,20 +6093,24 @@ def prewarm_seed_cache(seed_cache: pathlib.Path, workers: int) -> None:
 
 
 def clone_seed_cache(seed_cache: pathlib.Path, worker_dir: pathlib.Path) -> pathlib.Path:
-    for sub in ("toolchain", "runtime", "ifaces", "objs"):
+    def clone(item: pathlib.Path, dst: pathlib.Path) -> None:
+        try:
+            os.link(item, dst)
+        except OSError:
+            shutil.copy2(item, dst)
+
+    for sub in SEED_DIRS:
         src_dir = seed_cache / sub
-        if not src_dir.is_dir():
-            continue
-        dst_dir = worker_dir / sub
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        for item in src_dir.iterdir():
-            if not item.is_file():
-                continue
-            dst = dst_dir / item.name
-            try:
-                os.link(item, dst)
-            except OSError:
-                shutil.copy2(item, dst)
+        if src_dir.is_dir():
+            target = worker_dir / sub
+            target.mkdir(parents=True, exist_ok=True)
+            for item in src_dir.iterdir():
+                if not item.name.endswith(".tmp") and item.is_file():
+                    clone(item, target / item.name)
+    for item in (seed_cache / "lean").glob("*/RainCore.olean"):
+        dst = worker_dir / item.relative_to(seed_cache)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        clone(item, dst)
     return worker_dir
 
 
@@ -6169,6 +6170,7 @@ def run_command_gate(cmd: List[str], cache_dir: pathlib.Path | None, banner: str
 
 def main() -> int:
     t_start = time.monotonic()
+    os.environ["RAIN_TEST_WORKER"] = "1"
     default_tier = os.environ.get("RAIN_TEST_TIER", "full")
     if default_tier not in ("fast", "full"):
         raise ValueError(f"invalid RAIN_TEST_TIER: {default_tier!r}")

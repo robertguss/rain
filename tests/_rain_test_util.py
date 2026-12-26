@@ -95,6 +95,12 @@ def _hash_files(base: pathlib.Path, names: Tuple[str, ...], extra: str = "") -> 
     return h.hexdigest()[:16]
 
 
+def compile_jobs(units: int) -> int:
+    if os.environ.get("RAIN_TEST_WORKER") == "1":
+        return 1
+    return min(units, os.cpu_count() or 4)
+
+
 def ensure_rainc(cache_dir: Optional[pathlib.Path] = None, sanitize: bool = False) -> pathlib.Path:
     root = cache_dir if cache_dir is not None else cache_root()
     cc = find_cc()
@@ -125,7 +131,7 @@ def ensure_rainc(cache_dir: Optional[pathlib.Path] = None, sanitize: bool = Fals
                 raise RuntimeError(f"rainc compile failed for {cname}:\n{res.stderr}")
             return str(obj)
 
-        with ThreadPoolExecutor(max_workers=min(len(c_names), os.cpu_count() or 4)) as pool:
+        with ThreadPoolExecutor(max_workers=compile_jobs(len(c_names))) as pool:
             objs = list(pool.map(comp, c_names))
         tmp_bin = tdir / f".{name}.{os.getpid()}.tmp"
         lres = subprocess.run(
@@ -163,7 +169,7 @@ def _archive_units(
                 raise RuntimeError(f"runtime compile failed for {cname}:\n{res.stderr}")
             return str(obj)
 
-        with ThreadPoolExecutor(max_workers=min(len(c_names), os.cpu_count() or 4)) as pool:
+        with ThreadPoolExecutor(max_workers=compile_jobs(len(c_names))) as pool:
             objs = list(pool.map(comp, c_names))
         tmp_arc = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
         ares = subprocess.run(["ar", "rcs", str(tmp_arc), *objs], text=True, capture_output=True)
@@ -573,13 +579,13 @@ def ensure_iface(
     return out
 
 
-def ensure_lean_olean() -> pathlib.Path:
+def ensure_lean_olean(cache_dir: pathlib.Path) -> pathlib.Path:
     ver = subprocess.run(
         ["lean", "--version"], text=True, capture_output=True, check=True, cwd=FORMAL_DIR
     ).stdout
     core = FORMAL_DIR / "RainCore.lean"
     digest = hashlib.sha256(core.read_bytes() + ver.encode("utf-8")).hexdigest()[:16]
-    cdir = cache_root() / "lean" / digest
+    cdir = cache_dir / "lean" / digest
     olean = cdir / "RainCore.olean"
     if olean.is_file():
         return cdir

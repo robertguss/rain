@@ -520,7 +520,7 @@ def check_pillar2(td: pathlib.Path, env: dict) -> None:
     main_p = pkg / "src" / "main.rain"
     main_p.write_text(PILLAR2_MAIN_RAIN, encoding="utf-8")
 
-    rainc = ensure_rainc(td / "cache")
+    rainc = ensure_rainc(pathlib.Path(env["RAIN_CACHE_DIR"]))
     iface_p = td / "cb_api.raini"
     ir = subprocess.run(
         [str(rainc), "iface", str(pkg / "src" / "cb_api.rain"), "-o", str(iface_p)],
@@ -1072,7 +1072,8 @@ fn main() -> Int { return 0 }
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rain_pr25_phase1d_") as tmp:
         td = pathlib.Path(tmp)
-        env = base_env(td / "cache")
+        cache = pathlib.Path(os.getenv("RAIN_CACHE_DIR") or td / "cache").absolute()
+        env = base_env(cache)
         check_pillar1(td, env)
         check_pillar2(td, env)
         check_pillar3(td, env)

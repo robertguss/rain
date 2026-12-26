@@ -88,7 +88,8 @@ def main() -> int:
         assert len(rain_blocks) >= 1, "expected at least one ```rain block in docs/QUICKSTART.md"
         qs_file = tmp / "quickstart_demo.rain"
         qs_file.write_text(rain_blocks[0], encoding="utf-8")
-        qs_env = dict(os.environ, RAIN_CACHE_DIR=str(tmp / "cache"), RAIN_CHECK_LEAKS="1")
+        cache = pathlib.Path(os.getenv("RAIN_CACHE_DIR") or tmp / "cache").absolute()
+        qs_env = dict(os.environ, RAIN_CACHE_DIR=str(cache), RAIN_CHECK_LEAKS="1")
         cli = [str(REPO_ROOT / "bin" / "rain")]
         f_res = subprocess.run(
             cli + ["format", "--check", "--forbid-comments", str(qs_file)],

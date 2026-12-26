@@ -154,7 +154,7 @@ def main():
         for statement in ("pub fn identity", "spawn [var marker]", "marker = 1", "return x"):
             assert directive(origin, ORIGIN, statement) in code, statement
         assert directive(source, SOURCE, 'test "owner transfer') in code
-        inc_flags, rt_arc = rain.runtime_compile_args(root / "cache", sanitize=True)
+        inc_flags, rt_arc = rain.runtime_compile_args(cache, sanitize=True)
         run(rain.find_cc(), "-std=c17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
             "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-g", "-O1", "-pthread",
             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", *inc_flags, generated,

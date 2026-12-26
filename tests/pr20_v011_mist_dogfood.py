@@ -211,7 +211,8 @@ def test_rf09_library_check_entry_and_git_subdir(tmp):
         "module Main\nimport sublib.Sublib\n"
         "fn main() -> Int { print_int(Sublib.magic())\n return 0 }\n"
     )
-    cache_env = {"RAIN_CACHE_DIR": str(tmp / "cache")}
+    cache = pathlib.Path(os.getenv("RAIN_CACHE_DIR") or tmp / "cache").absolute()
+    cache_env = {"RAIN_CACHE_DIR": str(cache)}
     r_lock = run_rain(["lock"], cwd=app, env=cache_env)
     assert r_lock.returncode == 0, r_lock.stderr
     lock_txt = (app / "rain.lock").read_text()

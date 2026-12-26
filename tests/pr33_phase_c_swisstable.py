@@ -201,7 +201,6 @@ pub fn main() -> Int {
 
 def run_rain(args):
     env = dict(os.environ)
-    env["RAIN_CC"] = env.get("RAIN_CC", "clang")
     env["RAIN_CHECK_LEAKS"] = "1"
     return subprocess.run(RAIN + args, capture_output=True, text=True, env=env, cwd=str(REPO))
 
