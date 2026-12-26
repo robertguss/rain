@@ -6031,6 +6031,12 @@ def prewarm_seed_cache(seed_cache: pathlib.Path, workers: int) -> None:
         mini = stub_dir / "mini.rain"
         mini.write_text("module Mini\nfn main() -> Int { return 0 }\n", encoding="utf-8")
 
+        bootstrap_tmp = stub_dir / "bootstrap temp"
+        bootstrap_tmp.mkdir()
+        boot = run_cmd([str(RAIN_CLI), "version"], env={"TMPDIR": str(bootstrap_tmp)})
+        if boot.returncode != 0:
+            raise AssertionError(f"bootstrap failed: {boot.stderr}")
+
         def warm_cli(args: List[str]) -> None:
             sub = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-sub-"))
             try:
@@ -6219,7 +6225,8 @@ def main() -> int:
             p.name for p in (REPO_ROOT / "tests").glob("pr*_*.py")
             if re.fullmatch(r"pr[0-9]+_.+\.py", p.name)
         )
-        serial_suites = ("pr8_phase2_scale.py", "pr28_phase2c_stdlib_and_http.py")
+        suites.append("test_twin_specs.py")
+        serial_suites = ("pr8_phase2_scale.py", "pr28_phase2c_stdlib_and_http.py", "test_twin_specs.py")
         parallel_suites = [s for s in suites if s not in serial_suites]
         heavy_first = [
             "pr7_edge.py",
@@ -6336,7 +6343,6 @@ def main() -> int:
             ("test_docs_site.py", lambda c: run_subprocess_suite("test_docs_site.py", [], c)),
             ("test_audit.py", lambda c: run_subprocess_suite("test_audit.py", [], c)),
             ("test_proof_diag.py", lambda c: run_subprocess_suite("test_proof_diag.py", [], c)),
-            ("test_twin_specs.py", lambda c: run_subprocess_suite("test_twin_specs.py", [], c)),
             (
                 "test_diff_fuzz.py",
                 lambda c: run_subprocess_suite("test_diff_fuzz.py", ["--count", "30"], c),

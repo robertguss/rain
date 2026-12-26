@@ -7,6 +7,7 @@ import CliLayout
 import CliPkg
 import CliUtil
 import CliVersion
+import std.Crypto
 import std.Json
 import std.Sort
 
@@ -62,8 +63,7 @@ struct DepRec {
 
 struct WsStampRec {
     path: Bytes,
-    mtime_ns: Int,
-    size: Int,
+    digest: Bytes,
     info_json: Bytes
 }
 
@@ -1523,7 +1523,7 @@ fn srv_workspace_files(srv: inout LspServer) -> Result(List(Bytes), Int) with Fi
     i = 0
     while i < list_len(read srv.ws_cache) {
         if CliUtil.list_has(read files, read srv.ws_cache[i].path) and CliUtil.is_file(read srv.ws_cache[i].path) {
-            _ = try list_push(inout next_wsc, WsStampRec { path: try bytes_clone(read srv.ws_cache[i].path), mtime_ns: srv.ws_cache[i].mtime_ns, size: srv.ws_cache[i].size, info_json: try bytes_clone(read srv.ws_cache[i].info_json) })
+            _ = try list_push(inout next_wsc, WsStampRec { path: try bytes_clone(read srv.ws_cache[i].path), digest: try bytes_clone(read srv.ws_cache[i].digest), info_json: try bytes_clone(read srv.ws_cache[i].info_json) })
         }
         i += 1
     }
@@ -1721,7 +1721,7 @@ fn srv_handle_references(srv: inout LspServer, layout: read RainLayout, uri: rea
                 }
             }
         } else {
-            yield match CliInspect.inspect_project(read layout, read srv.rainc, read cand_paths[ci], read bufs, true, false) {
+            yield match CliInspect.inspect_project_with_deps_ex(read layout, read srv.rainc, read cand_paths[ci], read bufs, true, false, true) {
                 ok(v) => {
                     yield v.raw_json
                 }
@@ -2357,71 +2357,39 @@ fn srv_handle_completion(srv: inout LspServer, layout: read RainLayout, uri: rea
     return CliUtil.buf_to_bytes(read b)
 }
 
-fn srv_workspace_module(srv: inout LspServer, path: read Bytes, has_overlay: Bool, overlay: read Bytes) -> Result(Bytes, Int) with Files, Env, Process, Clock {
-    if has_overlay {
-        let td = try CliUtil.make_temp_dir("/tmp", "rain-lsp-symbols")
-        let bn = match CliUtil.path_basename(read path) {
-            ok(v) => {
-                yield v
-            }
-            err(e) => {
-                _ = CliUtil.rm_rf(read td)
-                return err(e)
-            }
-        }
-        let src_p = match CliUtil.path_join(read td, read bn) {
-            ok(v) => {
-                yield v
-            }
-            err(e) => {
-                _ = CliUtil.rm_rf(read td)
-                return err(e)
-            }
-        }
-        match file_write(read src_p, read overlay) {
-            ok(_) => {
-            }
-            err(e) => {
-                _ = CliUtil.rm_rf(read td)
-                return err(e)
-            }
-        }
-        var args = try list_new(Bytes, 4)
-        _ = try list_push(inout args, "inspect")
-        _ = try list_push(inout args, "--json")
-        _ = try list_push(inout args, src_p)
-        let res = CliInspect.compiler_json(read srv.rainc, read args, read path)
-        _ = CliUtil.rm_rf(read td)
-        let out = try res
-        return ok(out.raw_json)
-    }
-    let st = try file_stat(read path)
-    let mt = st.mtime_ms
-    let sz = st.size
+fn inspect_workspace_source(rainc: read Bytes, path: read Bytes, source: read Bytes, dir: read Bytes) -> Result(InspectOut, Int) with Files, Process {
+    let src_p = try CliUtil.path_join(read dir, read try CliUtil.path_basename(read path))
+    _ = try file_write(read src_p, read source)
+    var args = try list_new(Bytes, 3)
+    _ = try list_push(inout args, "inspect")
+    _ = try list_push(inout args, "--json")
+    _ = try list_push(inout args, src_p)
+    return CliInspect.compiler_json(read rainc, read args, read path)
+}
+
+fn srv_workspace_module(srv: inout LspServer, path: read Bytes, source: read Bytes) -> Result(Bytes, Int) with Files, Env, Process, Clock {
+    let sl = try bytes_slice(read source, 0, bytes_len(read source))
+    let digest = try map_err(Crypto.sha256(sl), |_| => 2)
     var i = 0
     while i < list_len(read srv.ws_cache) {
         if bytes_eq(read srv.ws_cache[i].path, read path) {
-            if srv.ws_cache[i].mtime_ns == mt and srv.ws_cache[i].size == sz {
+            if bytes_eq(read srv.ws_cache[i].digest, read digest) {
                 return bytes_clone(read srv.ws_cache[i].info_json)
             }
-            var args = try list_new(Bytes, 4)
-            _ = try list_push(inout args, "inspect")
-            _ = try list_push(inout args, "--json")
-            _ = try list_push(inout args, try bytes_clone(read path))
-            let out = try CliInspect.compiler_json(read srv.rainc, read args, read path)
-            srv.ws_cache[i].mtime_ns = mt
-            srv.ws_cache[i].size = sz
-            srv.ws_cache[i].info_json = try bytes_clone(read out.raw_json)
-            return ok(out.raw_json)
+            break
         }
         i += 1
     }
-    var args = try list_new(Bytes, 4)
-    _ = try list_push(inout args, "inspect")
-    _ = try list_push(inout args, "--json")
-    _ = try list_push(inout args, try bytes_clone(read path))
-    let out = try CliInspect.compiler_json(read srv.rainc, read args, read path)
-    _ = try list_push(inout srv.ws_cache, WsStampRec { path: try bytes_clone(read path), mtime_ns: mt, size: sz, info_json: try bytes_clone(read out.raw_json) })
+    let td = try CliUtil.make_temp_dir("/tmp", "rain-lsp-symbols")
+    let res = inspect_workspace_source(read srv.rainc, read path, read source, read td)
+    _ = CliUtil.rm_rf(read td)
+    let out = try res
+    if i >= 0 and i < list_len(read srv.ws_cache) {
+        srv.ws_cache[i].digest = digest
+        srv.ws_cache[i].info_json = try bytes_clone(read out.raw_json)
+    } else {
+        _ = try list_push(inout srv.ws_cache, WsStampRec { path: try bytes_clone(read path), digest: digest, info_json: try bytes_clone(read out.raw_json) })
+    }
     return ok(out.raw_json)
 }
 
@@ -2459,23 +2427,8 @@ fn srv_handle_workspace_symbol(srv: inout LspServer, query: read Bytes) -> Resul
             }
             wi += 1
         }
-        let has_ov = map_has(read srv.docs, read uri)
-        let ov_txt = if has_ov {
+        let src_txt = if map_has(read srv.docs, read uri) {
             yield try map_get(read srv.docs, read uri)
-        } else {
-            yield ""
-        }
-        let info_j = match srv_workspace_module(inout srv, read files[fi], has_ov, read ov_txt) {
-            ok(v) => {
-                yield v
-            }
-            err(_) => {
-                fi += 1
-                continue
-            }
-        }
-        let src_txt = if has_ov {
-            yield ov_txt
         } else {
             yield match file_read(read files[fi]) {
                 ok(v) => {
@@ -2485,6 +2438,15 @@ fn srv_handle_workspace_symbol(srv: inout LspServer, query: read Bytes) -> Resul
                     fi += 1
                     continue
                 }
+            }
+        }
+        let info_j = match srv_workspace_module(inout srv, read files[fi], read src_txt) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                fi += 1
+                continue
             }
         }
         let lines = try CliUtil.split_byte(read src_txt, 10)

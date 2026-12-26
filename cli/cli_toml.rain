@@ -212,6 +212,67 @@ fn parse_key(src: read Bytes, start: Int) -> Result(StrRes, Int) {
     return ok(StrRes { val: val, next: j })
 }
 
+fn read_line(src: read Bytes, pos: Int) -> Result(StrRes, Int) {
+    let n = bytes_len(read src)
+    if pos < 0 or pos >= n {
+        return err(1)
+    }
+    var end_ln = pos
+    while end_ln < n and src[end_ln] != 10 {
+        end_ln += 1
+    }
+    var next = end_ln
+    if end_ln < n {
+        next = end_ln + 1
+        if end_ln > pos and end_ln > 0 and src[end_ln - 1] == 13 {
+            end_ln -= 1
+        }
+    }
+    return ok(StrRes { val: try CliUtil.bytes_sub(read src, pos, end_ln), next: next })
+}
+
+fn parse_table(line: read Bytes, start: Int, array: Bool) -> Result(List(Bytes), Int) {
+    let n = bytes_len(read line)
+    var parts = try list_new(Bytes, 2)
+    var i = start
+    while i >= 0 and i < n {
+        let key = try parse_key(read line, i)
+        _ = try list_push(inout parts, take key.val)
+        i = skip_ws(read line, key.next)
+        if i < 0 or i >= n {
+            return err(1)
+        }
+        if line[i] == 93 {
+            i += 1
+            if array {
+                if i < 0 or i >= n or line[i] != 93 {
+                    return err(1)
+                }
+                i += 1
+            }
+            if skip_ws_and_comment(read line, i) < n {
+                return err(1)
+            }
+            return ok(parts)
+        }
+        if line[i] != 46 {
+            return err(1)
+        }
+        i += 1
+    }
+    return err(1)
+}
+
+fn table_id(parts: read List(Bytes)) -> Result(Bytes, Int) {
+    var b = try buf_new(32)
+    var i = 0
+    while i < list_len(read parts) {
+        try CliUtil.append_json_str(inout b, read parts[i])
+        i += 1
+    }
+    return CliUtil.buf_to_bytes(read b)
+}
+
 struct InlineTableRes {
     kv: Map(Bytes, Bytes),
     next: Int
@@ -297,41 +358,35 @@ pub fn parse_manifest(src: read Bytes) -> Result(RainManifest, Int) {
     var entry: Bytes = ""
     var deps = try list_new(DepSpec, 4)
     var seen_keys = try set_new(Bytes, 16)
-    var section: Bytes = ""
+    var seen_tables = try set_new(Bytes, 8)
+    var section = try list_new(Bytes, 2)
+    var idx = -1
     let n = bytes_len(read src)
     var pos = 0
     while pos < n {
-        var end_ln = pos
-        while end_ln < n and src[end_ln] != 10 {
-            end_ln += 1
-        }
-        let line = try CliUtil.bytes_sub(read src, pos, end_ln)
-        pos = if end_ln < n {
-            yield end_ln + 1
-        } else {
-            yield n
-        }
+        let lr = try read_line(read src, pos)
+        pos = lr.next
+        let line = lr.val
         let ln_len = bytes_len(read line)
         var i = skip_ws_and_comment(read line, 0)
         if i < 0 or i >= ln_len {
             continue
         }
         if line[i] == 91 {
-            if i + 1 < ln_len and line[i + 1] == 91 {
+            section = try parse_table(read line, i + 1, false)
+            let id = try table_id(read section)
+            if set_has(read seen_tables, read id) {
                 return err(1)
             }
-            var j = i + 1
-            while j >= 0 and j < ln_len and line[j] != 93 {
-                j += 1
-            }
-            if j >= ln_len {
-                return err(1)
-            }
-            let raw_sec = try CliUtil.bytes_sub(read line, i + 1, j)
-            section = try CliUtil.bytes_trim(read raw_sec)
-            let tail = skip_ws_and_comment(read line, j + 1)
-            if tail < ln_len {
-                return err(1)
+            _ = try set_add(inout seen_tables, read id)
+            seen_keys = try set_new(Bytes, 8)
+            idx = -1
+            if list_len(read section) > 1 and bytes_eq(read section[0], "dependencies") {
+                if list_len(read section) != 2 or find_dep_idx(read deps, read section[1]) >= 0 {
+                    return err(1)
+                }
+                let dname = try bytes_clone(read section[1])
+                idx = try list_push(inout deps, DepSpec { name: dname, is_git: false, path: "", git: "", rev: "", has_subdir: false, subdir: "" })
             }
             continue
         }
@@ -344,12 +399,11 @@ pub fn parse_manifest(src: read Bytes) -> Result(RainManifest, Int) {
         if i < 0 {
             return err(1)
         }
-        let full_k = try CliUtil.concat3(read section, ".", read kr.val)
-        if set_has(read seen_keys, read full_k) {
+        if set_has(read seen_keys, read kr.val) {
             return err(1)
         }
-        _ = try set_add(inout seen_keys, read full_k)
-        if bytes_eq(read section, "package") {
+        _ = try set_add(inout seen_keys, read kr.val)
+        if list_len(read section) == 1 and bytes_eq(read section[0], "package") {
             let vr = try parse_string(read line, i)
             if skip_ws_and_comment(read line, vr.next) < ln_len {
                 return err(1)
@@ -366,7 +420,7 @@ pub fn parse_manifest(src: read Bytes) -> Result(RainManifest, Int) {
                 has_entry = true
                 entry = vr.val
             }
-        } else if bytes_eq(read section, "dependencies") {
+        } else if list_len(read section) == 1 and bytes_eq(read section[0], "dependencies") {
             if i < ln_len and line[i] == 123 {
                 let tr = try parse_inline_table(read line, i)
                 if skip_ws_and_comment(read line, tr.next) < ln_len {
@@ -390,32 +444,25 @@ pub fn parse_manifest(src: read Bytes) -> Result(RainManifest, Int) {
                 }
                 _ = try list_push(inout deps, DepSpec { name: kr.val, is_git: false, path: vr.val, git: "", rev: "", has_subdir: false, subdir: "" })
             }
-        } else if CliUtil.bytes_starts_with(read section, "dependencies.") {
-            let dname = try CliUtil.bytes_sub(read section, 13, bytes_len(read section))
+        } else if idx >= 0 and idx < list_len(read deps) {
             let vr = try parse_string(read line, i)
             if skip_ws_and_comment(read line, vr.next) < ln_len {
                 return err(1)
             }
-            var idx = find_dep_idx(read deps, read dname)
-            if idx < 0 {
-                idx = try list_push(inout deps, DepSpec { name: dname, is_git: false, path: "", git: "", rev: "", has_subdir: false, subdir: "" })
-            }
-            if idx >= 0 and idx < list_len(read deps) {
-                if bytes_eq(read kr.val, "path") {
-                    deps[idx].path = vr.val
-                } else if bytes_eq(read kr.val, "git") {
-                    deps[idx].is_git = true
-                    deps[idx].git = vr.val
-                } else if bytes_eq(read kr.val, "rev") {
-                    deps[idx].is_git = true
-                    deps[idx].rev = vr.val
-                } else if bytes_eq(read kr.val, "subdir") {
-                    deps[idx].is_git = true
-                    deps[idx].has_subdir = true
-                    deps[idx].subdir = vr.val
-                } else {
-                    return err(12)
-                }
+            if bytes_eq(read kr.val, "path") {
+                deps[idx].path = vr.val
+            } else if bytes_eq(read kr.val, "git") {
+                deps[idx].is_git = true
+                deps[idx].git = vr.val
+            } else if bytes_eq(read kr.val, "rev") {
+                deps[idx].is_git = true
+                deps[idx].rev = vr.val
+            } else if bytes_eq(read kr.val, "subdir") {
+                deps[idx].is_git = true
+                deps[idx].has_subdir = true
+                deps[idx].subdir = vr.val
+            } else {
+                return err(12)
             }
         }
     }
@@ -448,35 +495,17 @@ pub fn parse_lockfile(src: read Bytes) -> Result(RainLock, Int) {
     let n = bytes_len(read src)
     var pos = 0
     while pos < n {
-        var end_ln = pos
-        while end_ln < n and src[end_ln] != 10 {
-            end_ln += 1
-        }
-        let line = try CliUtil.bytes_sub(read src, pos, end_ln)
-        pos = if end_ln < n {
-            yield end_ln + 1
-        } else {
-            yield n
-        }
+        let lr = try read_line(read src, pos)
+        pos = lr.next
+        let line = lr.val
         let ln_len = bytes_len(read line)
         var i = skip_ws_and_comment(read line, 0)
         if i < 0 or i >= ln_len {
             continue
         }
         if line[i] == 91 and i + 1 < ln_len and line[i + 1] == 91 {
-            var j = i + 2
-            while j >= 0 and j + 1 < ln_len and not (line[j] == 93 and line[j + 1] == 93) {
-                j += 1
-            }
-            if j + 1 >= ln_len {
-                return err(1)
-            }
-            let raw_t = try CliUtil.bytes_sub(read line, i + 2, j)
-            let trimmed = try CliUtil.bytes_trim(read raw_t)
-            if not bytes_eq(read trimmed, "package") {
-                return err(1)
-            }
-            if skip_ws_and_comment(read line, j + 2) < ln_len {
+            let table = try parse_table(read line, i + 2, true)
+            if list_len(read table) != 1 or not bytes_eq(read table[0], "package") {
                 return err(1)
             }
             if in_pkg {

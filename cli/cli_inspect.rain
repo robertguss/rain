@@ -537,7 +537,7 @@ pub fn inspect_project_with_deps_ex(layout: read RainLayout, rainc: read Bytes, 
     let cache_dir = try CliUtil.path_join(read layout.cache_dir, "lsp_ifaces")
     let rtag = try CliCache.rainc_cache_tag(read rainc)
     var deps_out = try list_new(Bytes, 8)
-    let graph = match CliGraph.collect_module_order_ex(read layout, read entry_abs, not has_buffers, read buffers, has_buffers, offline) {
+    let graph = match CliGraph.collect_module_order_ex(read layout, read entry_abs, not has_buffers, read buffers, has_buffers, offline, inout deps_out) {
         ok(v) => {
             yield v
         }
@@ -553,13 +553,6 @@ pub fn inspect_project_with_deps_ex(layout: read RainLayout, rainc: read Bytes, 
             }
             return ok(InspectDepsOut { ok_res: false, raw_json: try inspection_error_json(read entry_abs, read em), deps: deps_out })
         }
-    }
-    var di = 0
-    while di < list_len(read graph.order) {
-        if not bytes_eq(read graph.order[di], read entry_abs) {
-            _ = try list_push(inout deps_out, try bytes_clone(read graph.order[di]))
-        }
-        di += 1
     }
     let work = try CliUtil.make_temp_dir("/tmp", "rain-inspect")
     let entry_direct_deps = try find_edge_deps_copy(read graph, read entry_abs)

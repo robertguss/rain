@@ -540,8 +540,11 @@ Rain_MockEntry *rain_mock_find_in(Rain_MockStore *store,
     if (!create || !vacant) return NULL;
     if (env) vacant->key = rain_clone_Bytes(key);
     else if (!rain_clone_try_Bytes(key, &vacant->key)) return NULL;
-    if (!env) { rain_vdir_note_parent(key, false);
-        vacant->tick = g_rain_mock_clock_ms; }
+    if (!env) {
+        rain_vdir_note_parent(key, false);
+        vacant->tick = g_rain_mock_clock_ms;
+        vacant->mode = 0644u;
+    }
     vacant->used = true; return vacant;
 }
 RainRes_Bytes_Int rain_mock_get(const Rain_Bytes *key, bool env) {
@@ -567,13 +570,18 @@ bool rain_cpath_copy(const Rain_Bytes *p, char out[1025]) {
     uint32_t n = rain_bytes_raw_len(p);
     memcpy(out, rain_bytes_ptr(p), n); out[n] = 0; return true;
 }
-RainRes_Int_Int rain_mock_file_write_raw(const Rain_Bytes *path,
-                                                const uint8_t *buf, uint32_t len) {
-    if (!rain_vdir_file_ok(path, false, false)) return (RainRes_Int_Int){ .err = 1 };
+RainRes_Int_Int rain_mock_file_write_raw(const Rain_Bytes *path, const uint8_t *buf,
+                                         uint32_t len, bool exclusive) {
+    if (!rain_vdir_file_ok(path, false, exclusive)) return (RainRes_Int_Int){ .err = 1 };
     Rain_Bytes data;
     if (!rain_bytes_from_raw(buf, len, &data)) return (RainRes_Int_Int){ .err = 2 };
     Rain_MockStore *store = rain_mock_current(true);
     (void)pthread_mutex_lock(&g_rain_mock_mu);
+    if (exclusive && rain_mock_find_in(store, path, false, false)) {
+        (void)pthread_mutex_unlock(&g_rain_mock_mu);
+        rain_drop_Bytes(&data);
+        return (RainRes_Int_Int){ .err = 1 };
+    }
     Rain_MockEntry *e = rain_mock_find_in(store, path, false, true);
     if (!e) {
         (void)pthread_mutex_unlock(&g_rain_mock_mu);
@@ -603,29 +611,44 @@ RainRes_Unit_Int rain_file_sync(const Rain_Bytes *path) {
     if (rc != 0) return (RainRes_Unit_Int){ .is_ok = false, .err = 2 };
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
 }
-RainRes_Int_Int rain_file_write(const Rain_Bytes *path, const Rain_Bytes *content) {
+static RainRes_Int_Int rain_file_write_impl(const Rain_Bytes *path, const Rain_Bytes *content,
+                                            bool exclusive) {
     if (!rain_valid_path(path)) return (RainRes_Int_Int){ .err = 1 };
-    if (rain_sim_fault(RAIN_SIM_FILES, "files", "file_write"))
+    if (rain_sim_fault(RAIN_SIM_FILES, "files", exclusive ? "file_write_new" : "file_write"))
         return (RainRes_Int_Int){ .is_ok = false, .err = 10 };
     uint32_t clen = rain_bytes_raw_len(content);
     const uint8_t *cp = rain_bytes_ptr(content);
 #ifdef RAIN_SIM_MODE
     if (g_rain_caps.files_h == RAIN_CAP_OS)
-        return rain_sim_vfs_write(path, cp, clen);
+        return rain_sim_vfs_write(path, cp, clen, exclusive);
 #endif
     if (g_rain_caps.files_h == RAIN_CAP_MOCK)
-        return rain_mock_file_write_raw(path, cp, clen);
+        return rain_mock_file_write_raw(path, cp, clen, exclusive);
     if (g_rain_caps.files_h != RAIN_CAP_OS)
         return (RainRes_Int_Int){ .is_ok = false, .err = 9 };
     char pbuf[1025];
     if (!rain_cpath_copy(path, pbuf))
         return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
-    FILE *fp = fopen(pbuf, "wb");
+    FILE *fp;
+    if (exclusive) {
+        int fd = open(pbuf, O_CREAT | O_WRONLY | O_EXCL | O_CLOEXEC, 0666);
+        if (fd < 0) return (RainRes_Int_Int){ .err = 1 };
+        fp = fdopen(fd, "wb");
+        if (!fp) close(fd);
+    } else {
+        fp = fopen(pbuf, "wb");
+    }
     if (!fp) return (RainRes_Int_Int){ .is_ok = false, .err = 1 };
     size_t nw = fwrite(cp, 1, clen, fp);
     if (fclose(fp) != 0 || nw != clen)
         return (RainRes_Int_Int){ .is_ok = false, .err = 2 };
     return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)nw };
+}
+RainRes_Int_Int rain_file_write(const Rain_Bytes *path, const Rain_Bytes *content) {
+    return rain_file_write_impl(path, content, false);
+}
+RainRes_Int_Int rain_file_write_new(const Rain_Bytes *path, const Rain_Bytes *content) {
+    return rain_file_write_impl(path, content, true);
 }
 RainRes_Bytes_Int rain_file_read(const Rain_Bytes *path) {
     if (rain_sim_fault(RAIN_SIM_FILES, "files", "file_read"))

@@ -208,6 +208,18 @@ def main() -> int:
         assert tjson["ok"] is True and tjson["passed"] == 1 and tjson["failed"] == 0
         assert (cache_dir / "toolchain").is_dir(), "expected --sanitize to build rainc into cache"
 
+        sim = [str(launcher), "sim", "--seeds", "2", "--jobs", "2", "--faults", "none",
+               "--json", "src/main.rain"]
+        warm = run(sim, demo_dir, env)
+        assert warm.returncode == 0, warm
+        result = json.loads(warm.stdout)
+        assert result["ok"] and result["seeds_run"] == result["passed"] == 2, result
+        if sys.platform == "linux":
+            limited = run(["sh", "-c", 'ulimit -n 6 && exec "$@"', "sh", *sim], demo_dir, env)
+            assert limited.returncode == 1, limited
+            failure = json.loads(limited.stdout)
+            assert not failure["ok"] and "scheduled seeds" in failure["error"], failure
+
         doc_out = base / "demo_docs"
         rd = run(["rain", "doc", "--out", str(doc_out), "src/main.rain"], demo_dir, env)
         assert rd.returncode == 0, f"rain doc failed: {rd.stdout} {rd.stderr}"
@@ -277,7 +289,7 @@ def main() -> int:
 
     print(
         "PASS [v0.8c relocatable CLI & packaging] prefix install, prebuilt rainc, "
-        "version/new/init/check/test--sanitize/run/format/doc(12 std)/lock/emit-certs, "
+        "version/new/init/check/test--sanitize/sim/run/format/doc(12 std)/lock/emit-certs, "
         "0 prefix & 0 repo bloat"
     )
     return 0

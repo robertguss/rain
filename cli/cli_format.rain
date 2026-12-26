@@ -4,6 +4,7 @@ import CliLayout
 import CliPkg
 import CliUtil
 import std.Sort
+import std.Utf8
 
 pub const TK_NL: Int = 1
 pub const TK_COMMENT: Int = 2
@@ -559,6 +560,10 @@ pub struct FormatRes {
 }
 
 pub fn format_rain(src: read Bytes, forbid_comments: Bool) -> Result(FormatRes, Int) {
+    let sl = try bytes_slice(read src, 0, bytes_len(read src))
+    if not Utf8.is_valid(sl) {
+        return ok(FormatRes { ok_res: false, err_msg: "invalid UTF-8 in Rain source", formatted: "" })
+    }
     let tr = try tokenize_rain(read src, forbid_comments)
     if not tr.ok_res {
         return ok(FormatRes { ok_res: false, err_msg: tr.err_msg, formatted: "" })

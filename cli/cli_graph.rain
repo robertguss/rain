@@ -25,110 +25,38 @@ pub struct IfaceEntry {
     iface_hash: Bytes
 }
 
-fn is_lower_ident_start(c: Int) -> Bool {
-    return c >= 97 and c <= 122
-}
-
-fn is_lower_ident_char(c: Int) -> Bool {
-    return (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
-}
-
-fn is_upper_ident_start(c: Int) -> Bool {
-    return c >= 65 and c <= 90
-}
-
-fn is_ident_char(c: Int) -> Bool {
-    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
-}
-
-fn valid_import_spec(s: read Bytes) -> Bool {
-    let segs = match CliUtil.split_byte(read s, 46) {
-        ok(v) => {
-            yield v
-        }
-        err(_) => {
-            return false
-        }
-    }
-    let cnt = list_len(read segs)
-    if cnt < 1 {
-        return false
-    }
-    var i = 0
-    while i < cnt - 1 and i < list_len(read segs) {
-        let seg = match bytes_clone(read segs[i]) {
-            ok(v) => {
-                yield v
-            }
-            err(_) => {
-                return false
-            }
-        }
-        let sn = bytes_len(read seg)
-        if sn == 0 or not is_lower_ident_start(seg[0]) {
-            return false
-        }
-        var j = 1
-        while j < sn {
-            if not is_lower_ident_char(seg[j]) {
-                return false
-            }
-            j += 1
-        }
-        i += 1
-    }
-    let last_idx = cnt - 1
-    if last_idx < 0 or last_idx >= list_len(read segs) {
-        return false
-    }
-    let last = match bytes_clone(read segs[last_idx]) {
-        ok(v) => {
-            yield v
-        }
-        err(_) => {
-            return false
-        }
-    }
-    let ln = bytes_len(read last)
-    if ln == 0 or not is_upper_ident_start(last[0]) {
-        return false
-    }
-    var k = 1
-    while k < ln {
-        if not is_ident_char(last[k]) {
-            return false
-        }
-        k += 1
-    }
-    return true
-}
-
 pub fn parse_imports_text(text: read Bytes) -> Result(List(Bytes), Int) {
-    let cleaned = try CliUtil.strip_line_comments(read text)
     var out = try list_new(Bytes, 8)
-    let n = bytes_len(read cleaned)
-    var pos = 0
-    while pos < n {
-        var end_ln = pos
-        while end_ln < n and cleaned[end_ln] != 10 {
-            end_ln += 1
-        }
-        let line = try CliUtil.bytes_sub(read cleaned, pos, end_ln)
-        pos = if end_ln < n {
-            yield end_ln + 1
-        } else {
-            yield n
-        }
-        let trimmed = try CliUtil.bytes_trim(read line)
-        let tn = bytes_len(read trimmed)
-        if tn >= 8 and CliUtil.bytes_starts_with(read trimmed, "import") {
-            if trimmed[6] == 32 or trimmed[6] == 9 {
-                let rest = try CliUtil.bytes_sub(read trimmed, 7, tn)
-                let mod_s = try CliUtil.bytes_trim(read rest)
-                if valid_import_spec(read mod_s) {
-                    _ = try list_push(inout out, take mod_s)
-                }
+    var tok = CliUtil.source_token(read text, 0)
+    if CliUtil.token_is(read text, tok, "module") {
+        let mod_name = CliUtil.source_token(read text, tok.end_p)
+        tok = CliUtil.source_token(read text, mod_name.end_p)
+    }
+    while CliUtil.token_is(read text, tok, "import") {
+        var name = try buf_new(32)
+        tok = CliUtil.source_token(read text, tok.end_p)
+        while tok.start < bytes_len(read text) {
+            let start = tok.start
+            if start < 0 or start >= bytes_len(read text) {
+                return err(1)
             }
+            let c = text[start]
+            let upper = c >= 65 and c <= 90
+            if not upper and c != 95 and (c < 97 or c > 122) {
+                return ok(out)
+            }
+            let part = try CliUtil.bytes_sub(read text, tok.start, tok.end_p)
+            try buf_append_bytes(inout name, read part)
+            tok = CliUtil.source_token(read text, tok.end_p)
+            if upper {
+                _ = try list_push(inout out, try CliUtil.buf_to_bytes(read name))
+                break
+            }
+            if not CliUtil.token_is(read text, tok, ".") {
+                return ok(out)
+            }
+            try buf_push_byte(inout name, 46)
+            tok = CliUtil.source_token(read text, tok.end_p)
         }
     }
     return ok(out)
@@ -438,7 +366,7 @@ fn merge_dep_lists(base: read List(DepRecord), extra: read List(DepRecord)) -> R
     return ok(out)
 }
 
-fn visit_module(layout: read RainLayout, p: read Bytes, base_dir: read Bytes, root_manifest: read Bytes, locked: Bool, offline: Bool, root_deps: read List(DepRecord), allow_missing: Bool, buffers: read Map(Bytes, Bytes), has_buffers: Bool, depth: Int, mcache: inout List(ManifestDepsCache), visited: inout Set(Bytes), active: inout Set(Bytes), order: inout List(Bytes), edges: inout List(ModuleEdge)) -> Result(Unit, Int) with Files, Env, Process, Stdio, Clock {
+fn visit_module(layout: read RainLayout, p: read Bytes, base_dir: read Bytes, root_manifest: read Bytes, locked: Bool, offline: Bool, root_deps: read List(DepRecord), allow_missing: Bool, buffers: read Map(Bytes, Bytes), has_buffers: Bool, depth: Int, mcache: inout List(ManifestDepsCache), visited: inout Set(Bytes), active: inout Set(Bytes), order: inout List(Bytes), edges: inout List(ModuleEdge), attempted: inout List(Bytes)) -> Result(Unit, Int) with Files, Env, Process, Stdio, Clock {
     if depth > 64 {
         CliUtil.eprintln("cyclic module import depth exceeded")
         return err(10)
@@ -475,6 +403,9 @@ fn visit_module(layout: read RainLayout, p: read Bytes, base_dir: read Bytes, ro
     while i < list_len(read imps) {
         let dp0 = try resolve_module_path(read layout, read rpar, read imps[i], read local_deps, read mod_src)
         let dp = try CliUtil.path_abs(read dp0)
+        if not set_has(read visited, read dp) and not set_has(read active, read dp) {
+            _ = try list_push(inout attempted, try bytes_clone(read dp))
+        }
         let exists_here = CliUtil.is_file(read dp) or (has_buffers and map_has(read buffers, read dp))
         if not exists_here {
             if not allow_missing {
@@ -492,7 +423,7 @@ fn visit_module(layout: read RainLayout, p: read Bytes, base_dir: read Bytes, ro
             }
         } else {
             _ = try list_push(inout mod_deps, try bytes_clone(read dp))
-            try visit_module(read layout, read dp, read base_dir, read root_manifest, locked, offline, read root_deps, allow_missing, read buffers, has_buffers, depth + 1, inout mcache, inout visited, inout active, inout order, inout edges)
+            try visit_module(read layout, read dp, read base_dir, read root_manifest, locked, offline, read root_deps, allow_missing, read buffers, has_buffers, depth + 1, inout mcache, inout visited, inout active, inout order, inout edges, inout attempted)
         }
         i += 1
     }
@@ -503,7 +434,7 @@ fn visit_module(layout: read RainLayout, p: read Bytes, base_dir: read Bytes, ro
     return ok(())
 }
 
-pub fn collect_module_order_ex(layout: read RainLayout, entry: read Bytes, allow_missing: Bool, buffers: read Map(Bytes, Bytes), has_buffers: Bool, offline: Bool) -> Result(ModuleGraph, Int) with Files, Env, Process, Stdio, Clock {
+pub fn collect_module_order_ex(layout: read RainLayout, entry: read Bytes, allow_missing: Bool, buffers: read Map(Bytes, Bytes), has_buffers: Bool, offline: Bool, attempted: inout List(Bytes)) -> Result(ModuleGraph, Int) with Files, Env, Process, Stdio, Clock {
     let ep = try CliUtil.path_abs(read entry)
     let base_dir = try CliUtil.path_dirname(read ep)
     var root_manifest: Bytes = ""
@@ -523,12 +454,13 @@ pub fn collect_module_order_ex(layout: read RainLayout, entry: read Bytes, allow
     var active = try set_new(Bytes, 8)
     var order = try list_new(Bytes, 16)
     var edges = try list_new(ModuleEdge, 16)
-    try visit_module(read layout, read ep, read base_dir, read root_manifest, locked, offline, read root_deps, allow_missing, read buffers, has_buffers, 0, inout mcache, inout visited, inout active, inout order, inout edges)
+    try visit_module(read layout, read ep, read base_dir, read root_manifest, locked, offline, read root_deps, allow_missing, read buffers, has_buffers, 0, inout mcache, inout visited, inout active, inout order, inout edges, inout attempted)
     return ok(ModuleGraph { order: order, edges: edges })
 }
 
 pub fn collect_module_order_with_buffers(layout: read RainLayout, entry: read Bytes, allow_missing: Bool, buffers: read Map(Bytes, Bytes), has_buffers: Bool) -> Result(ModuleGraph, Int) with Files, Env, Process, Stdio, Clock {
-    return collect_module_order_ex(read layout, read entry, allow_missing, read buffers, has_buffers, false)
+    var attempted = try list_new(Bytes, 1)
+    return collect_module_order_ex(read layout, read entry, allow_missing, read buffers, has_buffers, false, inout attempted)
 }
 
 pub fn collect_module_order(layout: read RainLayout, entry: read Bytes, allow_missing: Bool) -> Result(ModuleGraph, Int) with Files, Env, Process, Stdio, Clock {

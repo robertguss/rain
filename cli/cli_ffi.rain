@@ -2167,6 +2167,52 @@ fn query_pkg_config(opts: read List(Bytes), pkgs: read List(Bytes)) -> Result(By
     return CliUtil.buf_to_bytes(read ob)
 }
 
+fn split_pkg_flags(raw: read Bytes) -> Result(List(Bytes), Int) {
+    var flags = try list_new(Bytes, 8)
+    var token = try buf_new(64)
+    var quote = 0
+    var started = false
+    let n = bytes_len(read raw)
+    var i = 0
+    while i < n {
+        let c = raw[i]
+        i += 1
+        if quote == 0 and (c == 32 or c == 9 or c == 13 or c == 10) {
+            if started {
+                _ = try list_push(inout flags, try CliUtil.buf_to_bytes(read token))
+                buf_clear(inout token)
+                started = false
+            }
+            continue
+        }
+        started = true
+        if quote == 0 and (c == 34 or c == 39) {
+            quote = c
+        } else if quote != 0 and quote == c {
+            quote = 0
+        } else if quote != 39 and c == 92 {
+            if i >= n {
+                return err(1)
+            }
+            let escaped = raw[i]
+            if quote == 34 and escaped != 34 and escaped != 92 {
+                try buf_push_byte(inout token, 92)
+            }
+            try buf_push_byte(inout token, escaped)
+            i += 1
+        } else {
+            try buf_push_byte(inout token, c)
+        }
+    }
+    if quote != 0 {
+        return err(1)
+    }
+    if started {
+        _ = try list_push(inout flags, try CliUtil.buf_to_bytes(read token))
+    }
+    return ok(flags)
+}
+
 fn ffi_pkg_options(doc: read JsonDoc, root: Int) -> Result(PkgOptsRes, Int) with Env, Files, Process, Stdio {
     let packages = try json_str_array(read doc, root, "pkg_config", 1)
     var i = 0
@@ -2191,7 +2237,15 @@ fn ffi_pkg_options(doc: read JsonDoc, root: Int) -> Result(PkgOptsRes, Int) with
         _ = try list_push(inout o1, "--cflags")
         _ = try list_push(inout o1, "--libs")
         let raw_fl = try query_pkg_config(read o1, read packages)
-        let toks = try split_ws(read raw_fl)
+        let toks = match split_pkg_flags(read raw_fl) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                CliUtil.eprintln("invalid FFI pkg-config output")
+                return err(1)
+            }
+        }
         var o2 = try list_new(Bytes, 1)
         _ = try list_push(inout o2, "--modversion")
         let raw_ver = try query_pkg_config(read o2, read packages)

@@ -169,6 +169,8 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
      {&TY_UNIX_STREAM}, "UnixStream", 0, 0},
     {"file_write", EFF_FILES, F_FB | F_IV, 2u, {M_R, M_R}, &TY_INT,
      {&TY_BYTES, &TY_BYTES}, NULL, 0, RAIN_BYTES_MAX_LEN},
+    {"file_write_new", EFF_FILES, F_FB | F_IV, 2u, {M_R, M_R}, &TY_INT,
+     {&TY_BYTES, &TY_BYTES}, NULL, 0, RAIN_BYTES_MAX_LEN},
     {"file_read", EFF_FILES, F_FB, 1u, {M_R}, &TY_BYTES, {&TY_BYTES}, NULL, 0, 0},
     {"file_sync", EFF_FILES, F_FB, 1u, {M_R}, &TY_UNIT, {&TY_BYTES}, NULL, 0, 0},
     {"file_read_buf", EFF_FILES, F_FB, 2u, {M_R, M_R}, &TY_BYTEBUF,

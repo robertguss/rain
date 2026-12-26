@@ -340,97 +340,6 @@ fn bits_to_hex_mask(bits: read List(Int)) -> Result(Bytes, Int) {
     return CliUtil.buf_to_bytes(read out)
 }
 
-fn strip_rain_strings_and_comments(text: read Bytes) -> Result(Bytes, Int) {
-    let n = bytes_len(read text)
-    var out = try buf_new(n + 1)
-    var i = 0
-    var in_str = false
-    var in_chr = false
-    while i < n {
-        let c = text[i]
-        if c == 10 {
-            in_str = false
-            in_chr = false
-            try buf_push_byte(inout out, c)
-            i += 1
-        } else if in_str {
-            if c == 92 and i + 1 < n {
-                i += 2
-            } else if c == 34 {
-                in_str = false
-                try buf_push_byte(inout out, 34)
-                i += 1
-            } else {
-                i += 1
-            }
-        } else if in_chr {
-            if c == 92 and i + 1 < n {
-                i += 2
-            } else if c == 39 {
-                in_chr = false
-                i += 1
-            } else {
-                i += 1
-            }
-        } else if c == 34 {
-            in_str = true
-            try buf_push_byte(inout out, 34)
-            i += 1
-        } else if c == 39 {
-            in_chr = true
-            i += 1
-        } else if c == 47 and i + 1 < n and text[i + 1] == 47 {
-            while i < n and text[i] != 10 {
-                i += 1
-            }
-        } else {
-            try buf_push_byte(inout out, c)
-            i += 1
-        }
-    }
-    return CliUtil.buf_to_bytes(read out)
-}
-
-fn has_test_decl_text(text: read Bytes) -> Bool {
-    let cleaned = match strip_rain_strings_and_comments(read text) {
-        ok(v) => {
-            yield v
-        }
-        err(_) => {
-            return false
-        }
-    }
-    let n = bytes_len(read cleaned)
-    var pos = 0
-    while pos < n {
-        var end_ln = pos
-        while end_ln < n and cleaned[end_ln] != 10 {
-            end_ln += 1
-        }
-        var i = pos
-        while i < end_ln and i < n and (cleaned[i] == 32 or cleaned[i] == 9) {
-            i += 1
-        }
-        if i <= n - 5 and i <= end_ln - 5 and cleaned[i] == 116 and cleaned[i + 1] == 101 and cleaned[i + 2] == 115 and cleaned[i + 3] == 116 {
-            var j = i + 4
-            if j < end_ln and j < n and (cleaned[j] == 32 or cleaned[j] == 9) {
-                while j < end_ln and j < n and (cleaned[j] == 32 or cleaned[j] == 9) {
-                    j += 1
-                }
-                if j < end_ln and j < n and cleaned[j] == 34 {
-                    return true
-                }
-            }
-        }
-        pos = if end_ln < n {
-            yield end_ln + 1
-        } else {
-            yield n
-        }
-    }
-    return false
-}
-
 fn empty_trace() -> SimTrace {
     return SimTrace { events: 0, faults: 0, deadlock: false, overflow: false, mask_str: "0x0", fired_json: "[]" }
 }
@@ -871,6 +780,9 @@ fn run_batch_parallel(bin_path: read Bytes, seeds: read List(u64), batch_start: 
             yield clone_sim_res_list(read results)
         }
         var out = try out_res
+        if list_len(read out) != batch_len {
+            return err(1)
+        }
         Sort.sort_by(inout out, cmp_sim_res)
         return ok(out)
     }
@@ -1138,16 +1050,15 @@ pub fn cmd_sim(layout: read RainLayout, args: read List(Bytes)) -> Int with File
     }
     var entry_mode: Bytes = "bin"
     if bytes_eq(read mode, "auto") {
-        let raw_src = match file_read(read file_arg) {
-            ok(v) => {
-                yield v
+        match CliPkg.has_inline_tests(read file_arg) {
+            ok(has_tests) => {
+                if has_tests {
+                    entry_mode = "test"
+                }
             }
             err(_) => {
-                yield ""
+                return sim_fail(as_json, "rain sim: cannot read source", 1)
             }
-        }
-        if has_test_decl_text(read raw_src) {
-            entry_mode = "test"
         }
     } else if bytes_eq(read mode, "test") {
         entry_mode = "test"
@@ -1215,6 +1126,9 @@ pub fn cmd_sim(layout: read RainLayout, args: read List(Bytes)) -> Int with File
     var sh_fired: Bytes = "[]"
     var sh_replay: Bytes = ""
     let slen = list_len(read seed_list)
+    if (has_seed and slen != 1) or (not has_seed and slen != seeds_cnt) {
+        return sim_fail(as_json, "rain sim: cannot allocate all requested seeds", 1)
+    }
     var pos = 0
     while pos >= 0 and pos < slen and not has_fail {
         if jobs > 1 and slen - pos > 1 {
@@ -1229,7 +1143,7 @@ pub fn cmd_sim(layout: read RainLayout, args: read List(Bytes)) -> Int with File
                     yield v
                 }
                 err(_) => {
-                    return 1
+                    return sim_fail(as_json, "rain sim: failed to run all scheduled seeds", 1)
                 }
             }
             var bi = 0
@@ -1334,7 +1248,7 @@ pub fn cmd_sim(layout: read RainLayout, args: read List(Bytes)) -> Int with File
                     yield v
                 }
                 err(_) => {
-                    return 1
+                    return sim_fail(as_json, "rain sim: failed to run all scheduled seeds", 1)
                 }
             }
             total_events = match add_checked(total_events, r.trace.events) {

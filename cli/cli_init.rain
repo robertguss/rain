@@ -90,17 +90,45 @@ fn render_manifest(pkg_name: read Bytes) -> Result(Bytes, Int) {
     return CliUtil.buf_to_bytes(read b)
 }
 
+fn project_target(raw: read Bytes) -> Result(Bytes, Int) with Files, Env {
+    if bytes_len(read raw) == 0 {
+        return err(1)
+    }
+    var path = if CliUtil.bytes_starts_with(read raw, "/") {
+        yield "/"
+    } else {
+        yield try env_cwd()
+    }
+    let parts = try CliUtil.split_byte(read raw, 47)
+    var i = 0
+    while i < list_len(read parts) {
+        if bytes_len(read parts[i]) > 0 {
+            let next = try CliUtil.path_join(read path, read parts[i])
+            if file_exists(read next) or CliUtil.is_symlink(read next) {
+                if not CliUtil.is_dir(read next) {
+                    return err(1)
+                }
+                path = try file_realpath(read next)
+            } else {
+                path = next
+            }
+        }
+        i += 1
+    }
+    return ok(path)
+}
+
 fn write_project_files(target: read Bytes, pkg_name: read Bytes) -> Result(Unit, Int) with Files, Env, Clock {
     let src_dir = try CliUtil.path_join(read target, "src")
     try CliUtil.mkdir_p(read src_dir)
     let toml_p = try CliUtil.path_join(read target, "rain.toml")
     let man = try render_manifest(read pkg_name)
-    _ = try file_write(read toml_p, read man)
+    _ = try file_write_new(read toml_p, read man)
     let main_p = try CliUtil.path_join(read src_dir, "main.rain")
-    _ = try file_write(read main_p, MAIN_TEMPLATE)
+    _ = try file_write_new(read main_p, MAIN_TEMPLATE)
     let gi_p = try CliUtil.path_join(read target, ".gitignore")
-    if not file_exists(read gi_p) {
-        _ = try file_write(read gi_p, GITIGNORE_TEMPLATE)
+    if not file_exists(read gi_p) and not CliUtil.is_symlink(read gi_p) {
+        _ = try file_write_new(read gi_p, GITIGNORE_TEMPLATE)
     }
     return ok(())
 }
@@ -110,15 +138,16 @@ pub fn cmd_new(args: read List(Bytes)) -> Int with Files, Env, Stdio, Clock {
         CliUtil.eprintln("usage: rain new <NAME>")
         return 2
     }
-    let target = match bytes_clone(read args[0]) {
+    let target = match project_target(read args[0]) {
         ok(v) => {
             yield v
         }
         err(_) => {
+            CliUtil.eprintln("rain new: invalid destination directory")
             return 1
         }
     }
-    let pkg_name = match CliUtil.path_basename(read target) {
+    let pkg_name = match CliUtil.path_basename(read args[0]) {
         ok(v) => {
             yield v
         }
@@ -138,8 +167,17 @@ pub fn cmd_new(args: read List(Bytes)) -> Int with Files, Env, Stdio, Clock {
         return 1
     }
     if file_exists(read target) {
-        if not CliUtil.is_dir(read target) {
-            match CliUtil.concat2("destination already exists and is not empty: ", read target) {
+        let entries = match dir_list(read target) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                CliUtil.eprintln("rain new: cannot list destination directory")
+                return 1
+            }
+        }
+        if list_len(read entries) > 0 {
+            match CliUtil.concat2("destination already exists and is not empty: ", read args[0]) {
                 ok(m) => {
                     CliUtil.eprintln(read m)
                 }
@@ -147,22 +185,6 @@ pub fn cmd_new(args: read List(Bytes)) -> Int with Files, Env, Stdio, Clock {
                 }
             }
             return 1
-        }
-        match dir_list(read target) {
-            ok(ents) => {
-                if list_len(read ents) > 0 {
-                    match CliUtil.concat2("destination already exists and is not empty: ", read target) {
-                        ok(m) => {
-                            CliUtil.eprintln(read m)
-                        }
-                        err(_) => {
-                        }
-                    }
-                    return 1
-                }
-            }
-            err(_) => {
-            }
         }
     }
     let lower_pkg = match CliUtil.bytes_to_lower(read pkg_name) {
@@ -181,7 +203,7 @@ pub fn cmd_new(args: read List(Bytes)) -> Int with Files, Env, Stdio, Clock {
         ok(_) => {
         }
     }
-    match CliUtil.concat2("CREATED ", read target) {
+    match CliUtil.concat2("CREATED ", read args[0]) {
         ok(m) => {
             CliUtil.println(read m)
         }
@@ -197,7 +219,7 @@ pub fn cmd_init(args: read List(Bytes)) -> Int with Files, Env, Stdio, Clock {
         CliUtil.eprintln("usage: rain init [DIR]")
         return 2
     }
-    let target = if argc == 1 {
+    let raw = if argc == 1 {
         match bytes_clone(read args[0]) {
             ok(v) => {
                 yield v
@@ -216,15 +238,14 @@ pub fn cmd_init(args: read List(Bytes)) -> Int with Files, Env, Stdio, Clock {
             }
         }
     }
-    if file_exists(read target) and not CliUtil.is_dir(read target) {
-        match CliUtil.concat2("destination is not a directory: ", read target) {
-            ok(m) => {
-                CliUtil.eprintln(read m)
-            }
-            err(_) => {
-            }
+    let target = match project_target(read raw) {
+        ok(v) => {
+            yield v
         }
-        return 1
+        err(_) => {
+            CliUtil.eprintln("rain init: invalid destination directory")
+            return 1
+        }
     }
     let toml_p = match CliUtil.path_join(read target, "rain.toml") {
         ok(v) => {
@@ -250,7 +271,7 @@ pub fn cmd_init(args: read List(Bytes)) -> Int with Files, Env, Stdio, Clock {
             return 1
         }
     }
-    if file_exists(read toml_p) or file_exists(read main_p) {
+    if file_exists(read toml_p) or CliUtil.is_symlink(read toml_p) or file_exists(read main_p) or CliUtil.is_symlink(read main_p) {
         match CliUtil.concat2("Rain project already exists in ", read target) {
             ok(m) => {
                 CliUtil.eprintln(read m)
@@ -260,15 +281,7 @@ pub fn cmd_init(args: read List(Bytes)) -> Int with Files, Env, Stdio, Clock {
         }
         return 1
     }
-    let resolved = match CliUtil.path_abs(read target) {
-        ok(v) => {
-            yield v
-        }
-        err(_) => {
-            return 1
-        }
-    }
-    let base = match CliUtil.path_basename(read resolved) {
+    let base = match CliUtil.path_basename(read target) {
         ok(v) => {
             yield v
         }
@@ -292,7 +305,7 @@ pub fn cmd_init(args: read List(Bytes)) -> Int with Files, Env, Stdio, Clock {
         ok(_) => {
         }
     }
-    match CliUtil.concat2("INITIALIZED ", read target) {
+    match CliUtil.concat2("INITIALIZED ", read raw) {
         ok(m) => {
             CliUtil.println(read m)
         }

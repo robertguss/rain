@@ -79,6 +79,7 @@ RainRes_Bytes_Int rain_tcp_echo_roundtrip(const Rain_Bytes *in);
 int64_t *rain_current_mock_clock(void);
 RainRes_Unit_Int rain_file_sync(const Rain_Bytes *path);
 RainRes_Int_Int rain_file_write(const Rain_Bytes *path, const Rain_Bytes *content);
+RainRes_Int_Int rain_file_write_new(const Rain_Bytes *path, const Rain_Bytes *content);
 RainRes_Bytes_Int rain_file_read(const Rain_Bytes *path);
 int64_t rain_clock_now_ms(void);
 int64_t rain_clock_now_ns(void);

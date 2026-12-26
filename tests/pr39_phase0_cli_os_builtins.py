@@ -52,6 +52,10 @@ def check_positive_os_builtins(cache_dir: Path, td: Path) -> None:
         "                    let fpath = try args_get(1)\n"
         "                    let lpath = try args_get(2)\n"
         "                    let subdir = try args_get(3)\n"
+        "                    let new_path = try args_get(4)\n"
+        "                    if try file_write_new(read new_path, \"new\") != 3 { return err(21) }\n"
+        "                    if is_ok(read file_write_new(read new_path, \"bad\")) { return err(22) }\n"
+        "                    if is_ok(read file_write_new(read lpath, \"bad\")) { return err(23) }\n"
         "                    if try file_is_symlink(read fpath) { return err(5) }\n"
         "                    if not try file_is_symlink(read lpath) { return err(6) }\n"
         "                    let rf = try file_realpath(read fpath)\n"
@@ -73,6 +77,8 @@ def check_positive_os_builtins(cache_dir: Path, td: Path) -> None:
         "                    let cwd_opt_b = try bytes_from_slice(\n"
         "                        try buf_slice(read cwd_opt, 0, buf_len(read cwd_opt)))\n"
         "                    _ = try list_push(inout opts1, take cwd_opt_b)\n"
+        "                    _ = try list_push(inout opts1, \"env:RAIN_DROP=first\")\n"
+        "                    _ = try list_push(inout opts1, \"unset:RAIN_SET\")\n"
         "                    _ = try list_push(inout opts1, \"env:RAIN_SET=okval\")\n"
         "                    _ = try list_push(inout opts1, \"unset:RAIN_DROP\")\n"
         "                    var ob1 = try buf_new(64)\n"
@@ -130,9 +136,11 @@ def check_positive_os_builtins(cache_dir: Path, td: Path) -> None:
         "                    var inh_args = try list_new(Bytes, 2)\n"
         "                    _ = try list_push(inout inh_args, \"-c\")\n"
         "                    _ = try list_push(inout inh_args,\n"
-        "                        \"printf 'INHERIT:%s' \\\"$INH_V\\\"; exit 7\")\n"
+        "                        \"printf 'INHERIT:%s:%s' \\\"$INH_V\\\" \\\"${INH_DROP:-gone}\\\"; exit 7\")\n"
         "                    var inh_env = try list_new(Bytes, 1)\n"
+        "                    _ = try list_push(inout inh_env, \"INH_DROP=first\")\n"
         "                    _ = try list_push(inout inh_env, \"INH_V=yes\")\n"
+        "                    _ = try list_push(inout inh_env, \"INH_DROP\")\n"
         "                    let rc_inh = try proc_run_inherit(\"/bin/sh\", read inh_args,\n"
         "                        read subdir, read inh_env)\n"
         "                    if rc_inh != 7 { return err(20) }\n"
@@ -150,10 +158,13 @@ def check_positive_os_builtins(cache_dir: Path, td: Path) -> None:
     }
     res = run_cli(
         "run", "--sanitize", str(src), "--", str(target_file), str(link_path), str(sub),
+        str(td / "new-file"),
         env=env,
     )
     assert res.returncode == 0, (res.returncode, res.stdout, res.stderr)
-    assert b"INHERIT:yes" in res.stdout, res.stdout
+    assert b"INHERIT:yes:gone" in res.stdout, res.stdout
+    assert (td / "new-file").read_text() == "new"
+    assert target_file.read_text() == "#!/bin/sh\necho hi\n"
     print("PASS [Phase 0 OS builtins] env/file/proc_run_ex/proc_run_inherit ASan+UBSan+leaks")
 
 
@@ -212,11 +223,22 @@ def check_mock_and_negative_gates(cache_dir: Path, td: Path) -> None:
         "        expect(bytes_len(read env_platform()) > 0)\n"
         "    }\n"
         "    handle Files with MockFiles {\n"
-        "        _ = try file_write(\"a.txt\", \"hi\")\n"
+        "        expect_eq(try file_write_new(\"a.txt\", \"hi\"), 2)\n"
+        "        expect(not is_ok(read file_write_new(\"a.txt\", \"bad\")))\n"
+        "        let original = try file_read(\"a.txt\")\n"
+        "        expect(bytes_eq(read original, \"hi\"))\n"
         "        let rp = try file_realpath(\"a.txt\")\n"
         "        expect(bytes_eq(read rp, \"a.txt\"))\n"
+        "        try file_chmod(\"a.txt\", 493)\n"
+        "        expect(file_is_executable(\"a.txt\"))\n"
         "        try file_chmod(\"a.txt\", 420)\n"
-        "        try file_touch(\"a.txt\")\n"
+        "        handle Clock with MockClock {\n"
+        "            let before = try file_stat(\"a.txt\")\n"
+        "            clock_tick(1000)\n"
+        "            try file_touch(\"a.txt\")\n"
+        "            let after = try file_stat(\"a.txt\")\n"
+        "            expect(after.mtime_ms > before.mtime_ms)\n"
+        "        }\n"
         "        expect(not try file_is_symlink(\"a.txt\"))\n"
         "        expect(not file_is_executable(\"a.txt\"))\n"
         "    }\n"
@@ -247,6 +269,7 @@ def check_mock_and_negative_gates(cache_dir: Path, td: Path) -> None:
     neg_cases = [
         ("R501", "module N\nfn f() -> Result(Bytes, Int) { return env_cwd() }\n"),
         ("R501", "module N\nfn f() -> Result(Unit, Int) { return file_chmod(\"a\", 420) }\n"),
+        ("R501", "module N\nfn f() -> Result(Int, Int) { return file_write_new(\"a\", \"b\") }\n"),
         ("R501", "module N\nfn f() -> Result(Bool, Int) { return stdio_poll_readable(0) }\n"),
         (
             "R501",
@@ -290,6 +313,41 @@ def check_mock_and_negative_gates(cache_dir: Path, td: Path) -> None:
     print("PASS [Phase 0 mocks/negative/wasm] Mock*, R501/R606, and wasm32-wasip1 verified")
 
 
+def check_sim_metadata(cache_dir: Path, td: Path) -> None:
+    src = td / "sim_metadata.rain"
+    src.write_text("""module SimMetadata
+fn main() -> Result(Int, Int) {
+    handle Files with OsFiles {
+        handle Clock with OsClock {
+            expect_eq(try file_write_new("note", "data"), 4)
+            expect(not is_ok(read file_write_new("note", "bad")))
+            let original = try file_read("note")
+            expect(bytes_eq(read original, "data"))
+            let before = try file_stat("note")
+            clock_sleep_ms(10)
+            try file_touch("note")
+            let touched = try file_stat("note")
+            expect(touched.mtime_ms > before.mtime_ms)
+            try file_chmod("note", 493)
+            expect(file_is_executable("note"))
+            try file_sync("note")
+            try file_chmod("note", 420)
+            expect(not file_is_executable("note"))
+            sim_crash_recover()
+            expect(file_is_executable("note"))
+            return ok(0)
+        }
+    }
+}
+""")
+    r = run_cli(
+        "sim", "--seeds", "1", "--faults", "none", "--json", str(src),
+        env={"RAIN_CACHE_DIR": str(cache_dir)},
+    )
+    assert r.returncode == 0 and json.loads(r.stdout)["ok"], (r.stdout, r.stderr)
+    print("PASS [Phase 0 simulated exclusive writes, metadata and recovery]")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="rain-p39-phase0-") as tmp:
         td = Path(tmp)
@@ -298,6 +356,7 @@ def main() -> None:
         check_positive_os_builtins(cache_dir, td)
         check_unbuffered_stdio_interplay(cache_dir, td)
         check_mock_and_negative_gates(cache_dir, td)
+        check_sim_metadata(cache_dir, td)
 
 
 if __name__ == "__main__":

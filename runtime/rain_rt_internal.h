@@ -148,6 +148,7 @@ typedef struct {
     bool used;
     uint32_t refs;
     int64_t tick, durable_tick;
+    uint16_t mode, durable_mode;
 } Rain_SimFile;
 #endif
 #ifdef RAIN_SIM_MODE
@@ -225,7 +226,7 @@ typedef struct {
 } Rain_SimUdpPkt;
 #endif
 typedef struct { Rain_Bytes key, value; int64_t tick; uint32_t refs;
-    bool used; } Rain_MockEntry;
+    uint16_t mode; bool used; } Rain_MockEntry;
 typedef struct { _Atomic uint32_t refs; Rain_MockEntry files[16], env[16]; }
     Rain_MockStore;
 typedef struct { bool used; char path[1025]; uint32_t len; int64_t tick; } Rain_VDir;
@@ -281,7 +282,8 @@ bool rain_sim_path_eq(const uint8_t *a, uint32_t al, const Rain_Bytes *b);
 extern Rain_SimFile g_rain_sim_files[32];
 #endif
 #ifdef RAIN_SIM_MODE
-RainRes_Int_Int rain_sim_vfs_write(const Rain_Bytes *path, const uint8_t *buf, uint32_t len);
+RainRes_Int_Int rain_sim_vfs_write(const Rain_Bytes *path, const uint8_t *buf,
+                                    uint32_t len, bool exclusive);
 #endif
 #ifdef RAIN_SIM_MODE
 int64_t rain_sim_vfs_read(const Rain_Bytes *path, uint8_t *out, uint32_t cap);
@@ -386,7 +388,8 @@ Rain_MockEntry *rain_mock_find_in(Rain_MockStore *store, const Rain_Bytes *key, 
 RainRes_Bytes_Int rain_mock_get(const Rain_Bytes *key, bool env);
 bool rain_valid_path(const Rain_Bytes *p);
 bool rain_cpath_copy(const Rain_Bytes *p, char out[1025]);
-RainRes_Int_Int rain_mock_file_write_raw(const Rain_Bytes *path, const uint8_t *buf, uint32_t len);
+RainRes_Int_Int rain_mock_file_write_raw(const Rain_Bytes *path, const uint8_t *buf,
+                                         uint32_t len, bool exclusive);
 void rain_fd_timeout_set(int fd, int64_t ms);
 int rain_socket_open(int domain, int type, int proto, bool nonblock);
 void rain_tcp_set_nodelay(int fd);

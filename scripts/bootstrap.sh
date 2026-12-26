@@ -68,12 +68,12 @@ for p in $PIDS; do
     wait "$p"
 done
 
-SRC_OBJS=""
+set --
 for f in $SRC_C; do
-    SRC_OBJS="$SRC_OBJS $TMP_DIR/src/$f.o"
+    set -- "$@" "$TMP_DIR/src/$f.o"
 done
 RAINC="$TMP_DIR/rainc"
-"$CC_BIN" -std=c17 "$OPT_FLAG" -Wall -Wextra -Werror $SRC_OBJS -lm -o "$RAINC"
+"$CC_BIN" -std=c17 "$OPT_FLAG" -Wall -Wextra -Werror "$@" -lm -o "$RAINC"
 
 RT_C="rain_rt_core rain_rt_float rain_rt_json rain_rt_cap rain_rt_cown rain_rt_fiber_ctx rain_rt_fiber rain_rt_sim rain_rt_sys rain_rt_os rain_rt_proc rain_rt_signal"
 RT_REL_DEF=""
@@ -89,26 +89,33 @@ for p in $PIDS; do
     wait "$p"
 done
 
-RT_OBJS=""
+set --
 for f in $RT_C; do
-    RT_OBJS="$RT_OBJS $TMP_DIR/rt/$f.o"
+    set -- "$@" "$TMP_DIR/rt/$f.o"
 done
 RT_ARC="$TMP_DIR/librain_rt.a"
-ar rcs "$RT_ARC" $RT_OBJS
+ar rcs "$RT_ARC" "$@"
 
-IFACES=""
-MOD_OBJS=""
+MOD_KEYS=""
 MOD_PIDS=""
 
 build_rain_mod() {
     mod_path="$1"
     mod_key="$2"
-    "$RAINC" iface --forbid-comments $IFACES "$mod_path" -o "$TMP_DIR/iface/$mod_key.raini"
-    "$RAINC" emit-c --mode obj --forbid-comments $IFACES "$mod_path" -o "$TMP_DIR/c/$mod_key.c"
+    set --
+    for key in $MOD_KEYS; do
+        set -- "$@" -I "$TMP_DIR/iface/$key.raini"
+    done
+    if [ "$mod_key" = main ]; then
+        mode=bin
+    else
+        mode=obj
+        "$RAINC" iface --forbid-comments "$@" "$mod_path" -o "$TMP_DIR/iface/$mod_key.raini"
+    fi
+    "$RAINC" emit-c --mode "$mode" --forbid-comments "$@" "$mod_path" -o "$TMP_DIR/c/$mod_key.c"
     "$CC_BIN" -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$TMP_DIR/c/$mod_key.c" -o "$TMP_DIR/obj/$mod_key.o" &
     MOD_PIDS="$MOD_PIDS $!"
-    IFACES="$IFACES -I $TMP_DIR/iface/$mod_key.raini"
-    MOD_OBJS="$MOD_OBJS $TMP_DIR/obj/$mod_key.o"
+    MOD_KEYS="$MOD_KEYS $mod_key"
 }
 
 build_rain_mod "$REPO_ROOT/std/utf8.rain" "std_utf8"
@@ -140,15 +147,17 @@ build_rain_mod "$REPO_ROOT/cli/cli_lsp.rain" "cli_lsp"
 build_rain_mod "$REPO_ROOT/cli/cli_mcp.rain" "cli_mcp"
 build_rain_mod "$REPO_ROOT/cli/cli_install.rain" "cli_install"
 
-"$RAINC" emit-c --mode bin --forbid-comments $IFACES "$REPO_ROOT/cli/main.rain" -o "$TMP_DIR/c/main.c"
-"$CC_BIN" -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$TMP_DIR/c/main.c" -o "$TMP_DIR/obj/main.o" &
-MOD_PIDS="$MOD_PIDS $!"
+build_rain_mod "$REPO_ROOT/cli/main.rain" main
 for p in $MOD_PIDS; do
     wait "$p"
 done
 
 RAIN_BIN="$TMP_DIR/rain"
-"$CC_BIN" -std=c17 "$OPT_FLAG" $MOD_OBJS "$TMP_DIR/obj/main.o" "$RT_ARC" -lpthread -lm -o "$RAIN_BIN"
+set --
+for key in $MOD_KEYS; do
+    set -- "$@" "$TMP_DIR/obj/$key.o"
+done
+"$CC_BIN" -std=c17 "$OPT_FLAG" "$@" "$RT_ARC" -lpthread -lm -o "$RAIN_BIN"
 
 if [ -n "$RAINC_OUT" ]; then
     mkdir -p "$(dirname -- "$RAINC_OUT")"

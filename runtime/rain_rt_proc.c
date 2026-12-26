@@ -119,20 +119,52 @@ RainRes_Bytes_Int rain_file_realpath(const Rain_Bytes *path) {
     return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };
 }
 
+typedef enum { RAIN_CHMOD, RAIN_TOUCH, RAIN_EXECUTABLE } Rain_MetaOp;
+
+static bool rain_virtual_file_op(const Rain_Bytes *path, Rain_MetaOp op, uint16_t mode) {
+#ifdef RAIN_SIM_MODE
+    if (g_rain_caps.files_h == RAIN_CAP_OS) {
+        (void)pthread_mutex_lock(&g_rain_sim_mu);
+        bool ok = false;
+        for (uint32_t i = 0u; i < 32u; i++) {
+            Rain_SimFile *f = &g_rain_sim_files[i];
+            if (!f->used || !rain_sim_path_eq(f->path, f->path_len, path)) continue;
+            if (op == RAIN_CHMOD) f->mode = mode;
+            if (op == RAIN_TOUCH) f->tick = g_rain_sim_clock;
+            if (op != RAIN_EXECUTABLE) f->dirty = true;
+            ok = op != RAIN_EXECUTABLE || (f->mode & 0111u) != 0u;
+            break;
+        }
+        (void)pthread_mutex_unlock(&g_rain_sim_mu);
+        return ok;
+    }
+#endif
+    Rain_MockStore *store = rain_mock_current(false);
+    (void)pthread_mutex_lock(&g_rain_mock_mu);
+    Rain_MockEntry *e = rain_mock_find_in(store, path, false, false);
+    if (e && op == RAIN_CHMOD) e->mode = mode;
+    if (e && op == RAIN_TOUCH) e->tick = g_rain_mock_clock_ms;
+    bool ok = e && (op != RAIN_EXECUTABLE || (e->mode & 0111u) != 0u);
+    (void)pthread_mutex_unlock(&g_rain_mock_mu);
+    return ok;
+}
+
+static bool rain_virtual_files(void) {
+#ifdef RAIN_SIM_MODE
+    if (g_rain_caps.files_h == RAIN_CAP_OS) return true;
+#endif
+    return g_rain_caps.files_h == RAIN_CAP_MOCK;
+}
+
 RainRes_Unit_Int rain_file_chmod(const Rain_Bytes *path, int64_t mode) {
     if (!rain_valid_path(path) || mode < 0 || mode > 07777LL)
         return (RainRes_Unit_Int){ .err = 1 };
     if (rain_sim_fault(RAIN_SIM_FILES, "files", "file_chmod"))
         return (RainRes_Unit_Int){ .err = 10 };
-#ifdef RAIN_SIM_MODE
-    if (g_rain_caps.files_h == RAIN_CAP_OS) {
-        return rain_file_exists(path) ? (RainRes_Unit_Int){ .is_ok = true }
-                                      : (RainRes_Unit_Int){ .err = 1 };
-    }
-#endif
-    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {
-        return rain_file_exists(path) ? (RainRes_Unit_Int){ .is_ok = true }
-                                      : (RainRes_Unit_Int){ .err = 1 };
+    if (rain_virtual_files()) {
+        if (!rain_virtual_file_op(path, RAIN_CHMOD, (uint16_t)mode))
+            return (RainRes_Unit_Int){ .err = 1 };
+        return (RainRes_Unit_Int){ .is_ok = true };
     }
     if (g_rain_caps.files_h != RAIN_CAP_OS) return (RainRes_Unit_Int){ .err = 9 };
     char pbuf[1025];
@@ -145,15 +177,9 @@ RainRes_Unit_Int rain_file_touch(const Rain_Bytes *path) {
     if (!rain_valid_path(path)) return (RainRes_Unit_Int){ .err = 1 };
     if (rain_sim_fault(RAIN_SIM_FILES, "files", "file_touch"))
         return (RainRes_Unit_Int){ .err = 10 };
-#ifdef RAIN_SIM_MODE
-    if (g_rain_caps.files_h == RAIN_CAP_OS) {
-        return rain_file_exists(path) ? (RainRes_Unit_Int){ .is_ok = true }
-                                      : (RainRes_Unit_Int){ .err = 1 };
-    }
-#endif
-    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {
-        return rain_file_exists(path) ? (RainRes_Unit_Int){ .is_ok = true }
-                                      : (RainRes_Unit_Int){ .err = 1 };
+    if (rain_virtual_files()) {
+        if (!rain_virtual_file_op(path, RAIN_TOUCH, 0u)) return (RainRes_Unit_Int){ .err = 1 };
+        return (RainRes_Unit_Int){ .is_ok = true };
     }
     if (g_rain_caps.files_h != RAIN_CAP_OS) return (RainRes_Unit_Int){ .err = 9 };
     char pbuf[1025];
@@ -186,16 +212,13 @@ RainRes_Bool_Int rain_file_is_symlink(const Rain_Bytes *path) {
 
 bool rain_file_is_executable(const Rain_Bytes *path) {
     if (!rain_valid_path(path)) return false;
+    if (rain_virtual_files()) return rain_virtual_file_op(path, RAIN_EXECUTABLE, 0u);
     if (g_rain_caps.files_h != RAIN_CAP_OS) return false;
-#ifdef RAIN_SIM_MODE
-    return false;
-#else
     char pbuf[1025];
     if (!rain_cpath_copy(path, pbuf)) return false;
     struct stat st;
     if (stat(pbuf, &st) != 0 || S_ISDIR(st.st_mode)) return false;
     return access(pbuf, X_OK) == 0;
-#endif
 }
 
 #ifndef RAIN_SIM_MODE
@@ -271,31 +294,27 @@ static char **rain_proc_build_envp(const Rain_EnvMod *mods, uint32_t nmods, int 
         pos += 1u;
     }
     for (uint32_t i = 0u; i < nmods; i++) {
-        if (mods[i].is_unset) continue;
         const uint8_t *p = mods[i].ptr;
         const uint8_t *eq = (const uint8_t *)memchr(p, '=', mods[i].len);
-        assert(eq != NULL);
-        uint32_t klen = (uint32_t)(eq - p);
-        bool replaced = false;
-        for (size_t j = 0u; j < pos; j++) {
-            if (rain_env_key_match(out[j], p, klen)) {
-                char *cp = (char *)malloc((size_t)mods[i].len + 1u);
-                if (!cp) { rain_strv_free(out); *err_out = 2; return NULL; }
-                memcpy(cp, p, mods[i].len);
-                cp[mods[i].len] = '\0';
+        assert((eq == NULL) == mods[i].is_unset);
+        uint32_t klen = eq ? (uint32_t)(eq - p) : mods[i].len;
+        size_t j = 0u;
+        while (j < pos && !rain_env_key_match(out[j], p, klen)) j++;
+        if (mods[i].is_unset) {
+            if (j < pos) {
                 free(out[j]);
-                out[j] = cp;
-                replaced = true;
-                break;
+                memmove(out + j, out + j + 1u, (pos - j) * sizeof(*out));
+                pos--;
             }
+            continue;
         }
-        if (!replaced) {
-            out[pos] = (char *)malloc((size_t)mods[i].len + 1u);
-            if (!out[pos]) { rain_strv_free(out); *err_out = 2; return NULL; }
-            memcpy(out[pos], p, mods[i].len);
-            out[pos][mods[i].len] = '\0';
-            pos += 1u;
-        }
+        char *cp = (char *)malloc((size_t)mods[i].len + 1u);
+        if (!cp) { rain_strv_free(out); *err_out = 2; return NULL; }
+        memcpy(cp, p, mods[i].len);
+        cp[mods[i].len] = '\0';
+        free(out[j]);
+        out[j] = cp;
+        if (j == pos) pos++;
     }
     *err_out = 0;
     return out;

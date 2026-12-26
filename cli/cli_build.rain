@@ -695,7 +695,6 @@ fn link_static_rain_lib(objs: read List(Bytes), rt_lib: read Bytes, ffi_archives
         _ = try file_write(read exp_file, try CliUtil.buf_to_bytes(read eb_txt))
         var largs = try list_new(Bytes, list_len(read objs) + list_len(read ffi_archives) + 10)
         _ = try list_push(inout largs, "-r")
-        _ = try list_push(inout largs, "-d")
         _ = try list_push(inout largs, "-exported_symbols_list")
         _ = try list_push(inout largs, try bytes_clone(read exp_file))
         try push_list_all(inout largs, read objs)
@@ -1003,6 +1002,8 @@ pub fn build_rain_library(layout: read RainLayout, rainc: read Bytes, entry_path
     _ = try list_push(inout bparts, try CliCache.rainc_cache_tag(read rt_lib))
     let sh_s = if shared {
         yield "shared"
+    } else if CliVersion.is_macos() {
+        yield "static_macho_v2"
     } else {
         yield "static_2pass_asan"
     }
@@ -1081,7 +1082,8 @@ pub fn build_rain_library(layout: read RainLayout, rainc: read Bytes, entry_path
     return ok(BuildLibRes { lib_path: lib_path, hdr_path: hdr_path })
 }
 
-fn append_cert_array_items(raw_json: read Bytes, out_items: inout List(Bytes)) -> Result(Unit, Int) {
+fn append_cert_file(path: read Bytes, out_items: inout List(Bytes)) -> Result(Unit, Int) with Files {
+    let raw_json = try file_read(read path)
     let trimmed = try CliUtil.bytes_trim(read raw_json)
     let n = bytes_len(read trimmed)
     if n < 2 or trimmed[0] != 91 or trimmed[n - 1] != 93 {
@@ -1104,10 +1106,6 @@ fn append_cert_array_items(raw_json: read Bytes, out_items: inout List(Bytes)) -
 }
 
 fn write_merged_certs(emit_certs: read Bytes, items: read List(Bytes)) -> Result(Unit, Int) with Files, Env, Clock {
-    let par = try CliUtil.path_dirname(read emit_certs)
-    if bytes_len(read par) > 0 {
-        try CliUtil.mkdir_p(read par)
-    }
     var b = try buf_new(256)
     try buf_push_byte(inout b, 91)
     var i = 0
@@ -1128,6 +1126,23 @@ fn write_merged_certs(emit_certs: read Bytes, items: read List(Bytes)) -> Result
     let out_b = try CliUtil.buf_to_bytes(read b)
     try CliUtil.write_file_atomic(read emit_certs, read out_b, 420)
     return ok(())
+}
+
+fn check_entry(rainc: read Bytes, args: read List(Bytes), entry_cert: read Bytes, emit_certs: read Bytes, merged: inout List(Bytes)) -> Result(Int, Int) with Files, Env, Process, Stdio, Clock {
+    let opts = try list_new(Bytes, 1)
+    if bytes_len(read emit_certs) == 0 {
+        return proc_run_inherit(read rainc, read args, "", read opts)
+    }
+    var ob = try buf_new(256)
+    var eb = try buf_new(256)
+    let rc = try proc_run_ex(read rainc, read args, read opts, "", inout ob, inout eb)
+    CliUtil.eprint_raw(try CliUtil.buf_to_bytes(read eb))
+    if rc == 0 {
+        try append_cert_file(read entry_cert, inout merged)
+        try write_merged_certs(read emit_certs, read merged)
+    }
+    CliUtil.print_raw(try CliUtil.buf_to_bytes(read ob))
+    return ok(rc)
 }
 
 pub fn run_check(layout: read RainLayout, rainc: read Bytes, src_path: read Bytes, as_json: Bool, forbid_comments: Bool, emit_certs: read Bytes, target: read Bytes) -> Int with Files, Env, Process, Stdio, Clock {
@@ -1177,7 +1192,7 @@ pub fn run_check(layout: read RainLayout, rainc: read Bytes, src_path: read Byte
                 yield v
             }
             err(_) => {
-                return 1
+                return cli_fail(as_json, "rain check: failed to create certificate directory", 1, read emit_certs)
             }
         }
     }
@@ -1372,12 +1387,13 @@ pub fn run_check(layout: read RainLayout, rainc: read Bytes, src_path: read Byte
                     _ = CliUtil.write_file_atomic(read stamp_p, "ok\n", 0)
                     push_unique_cloned(inout pinned, read stamp_rel)
                 }
-                if want_certs and CliUtil.is_file(read mod_cert) {
-                    match file_read(read mod_cert) {
-                        ok(rawc) => {
-                            _ = append_cert_array_items(read rawc, inout merged_certs)
+                if want_certs {
+                    match append_cert_file(read mod_cert, inout merged_certs) {
+                        ok(_) => {
                         }
                         err(_) => {
+                            _ = CliUtil.rm_rf(read cert_dir)
+                            return cli_fail(as_json, "rain check: failed to read dependency certificates", 1, read mod_p)
                         }
                     }
                 }
@@ -1435,37 +1451,22 @@ pub fn run_check(layout: read RainLayout, rainc: read Bytes, src_path: read Byte
         di += 1
     }
     push_cloned(inout cargs, read src_path)
-    var empty_env = match list_new(Bytes, 1) {
-        ok(v) => {
-            yield v
-        }
-        err(_) => {
-            return 1
-        }
-    }
-    let rc = match proc_run_inherit(read rainc, read cargs, "", read empty_env) {
-        ok(v) => {
-            yield v
-        }
-        err(_) => {
-            yield 1
-        }
-    }
-    if rc == 0 and want_certs and CliUtil.is_file(read entry_cert) {
-        match file_read(read entry_cert) {
-            ok(rawc) => {
-                _ = append_cert_array_items(read rawc, inout merged_certs)
-                _ = write_merged_certs(read emit_certs, read merged_certs)
-            }
-            err(_) => {
-            }
-        }
-    }
+    let result = check_entry(read rainc, read cargs, read entry_cert, read emit_certs, inout merged_certs)
     if want_certs {
         _ = CliUtil.rm_rf(read cert_dir)
     }
     _ = CliCache.enforce_lru(read layout.cache_dir, read pinned)
-    return rc
+    match result {
+        ok(rc) => {
+            return rc
+        }
+        err(_) => {
+            if want_certs {
+                return cli_fail(as_json, "rain check: failed to emit certificates", 1, read emit_certs)
+            }
+            return cli_fail(as_json, "rain check: failed to run rainc", 1, read src_path)
+        }
+    }
 }
 
 fn rewrite_json_file_field(raw_json: read Bytes, vpath: read Bytes) -> Result(Bytes, Int) {
@@ -1537,7 +1538,7 @@ pub fn run_check_stdin(layout: read RainLayout, rainc: read Bytes, virtual_path:
             return 1
         }
     }
-    let graph = match CliGraph.collect_module_order_with_buffers(read layout, read entry_res, true, read bufs, true) {
+    let graph = match CliGraph.collect_module_order_with_buffers(read layout, read entry_res, false, read bufs, true) {
         ok(v) => {
             yield v
         }
@@ -3124,19 +3125,12 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
         }
         i += 1
     }
+    let as_json = CliUtil.list_has(read rest, "--json")
     if list_len(read prog_args) > 0 and not bytes_eq(read cmd, "run") {
-        match CliUtil.concat3("rain ", read cmd, ": arguments after '--' are only supported by 'rain run'") {
-            ok(m) => {
-                CliUtil.eprintln(read m)
-            }
-            err(_) => {
-            }
-        }
-        return 2
+        return cli_fail(as_json, "arguments after '--' are only supported by 'rain run'", 2, "")
     }
     var sanitize = false
     var release = false
-    var as_json = false
     var forbid_comments = false
     var build_lib = false
     var build_shared = false
@@ -3172,13 +3166,6 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
     }
     i = 0
     while i < list_len(read rest) {
-        if bytes_eq(read rest[i], "--json") {
-            as_json = true
-        }
-        i += 1
-    }
-    i = 0
-    while i < list_len(read rest) {
         let a = match bytes_clone(read rest[i]) {
             ok(v) => {
                 yield v
@@ -3194,7 +3181,6 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
             release = true
             i += 1
         } else if bytes_eq(read a, "--json") {
-            as_json = true
             i += 1
         } else if bytes_eq(read a, "--forbid-comments") {
             forbid_comments = true
@@ -3228,7 +3214,13 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                 }
             }
             i += 2
-        } else if bytes_eq(read a, "--emit-certs") and i + 1 < list_len(read rest) {
+        } else if bytes_eq(read a, "--emit-certs") {
+            if not bytes_eq(read cmd, "check") {
+                return cli_fail(as_json, "--emit-certs is only supported by 'rain check'", 2, "")
+            }
+            if i + 1 >= list_len(read rest) or bytes_len(read rest[i + 1]) == 0 or CliUtil.bytes_starts_with(read rest[i + 1], "--") {
+                return cli_fail(as_json, "rain check: --emit-certs requires an output path", 2, "")
+            }
             emit_certs = match bytes_clone(read rest[i + 1]) {
                 ok(v) => {
                     yield v
@@ -3361,6 +3353,9 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
             }
         }
         return cli_fail(as_json, read m, 2, "")
+    }
+    if from_stdin and bytes_len(read emit_certs) > 0 {
+        return cli_fail(as_json, "rain check: --emit-certs requires an on-disk entry file", 2, read virtual_path)
     }
     if has_vpath and not from_stdin {
         let m = match CliUtil.concat3("rain ", read cmd, ": --virtual-path requires --stdin") {
@@ -3617,17 +3612,18 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                     }
                 }
                 if CliUtil.is_dir(read p) {
-                    match CliPkg.discover_rain_in_dir(read p) {
+                    match CliPkg.discover_tests_in_dir(read p) {
                         ok(found) => {
-                            var j = 0
-                            while j < list_len(read found) {
-                                if CliPkg.has_inline_tests(read found[j]) {
-                                    push_cloned(inout test_targets, read found[j])
+                            match push_list_all(inout test_targets, read found) {
+                                ok(_) => {
                                 }
-                                j += 1
+                                err(_) => {
+                                    return cli_fail(as_json, "rain test: cannot collect tests", 1, read p)
+                                }
                             }
                         }
                         err(_) => {
+                            return cli_fail(as_json, "rain test: cannot discover tests", 1, read p)
                         }
                     }
                 } else {
@@ -3641,6 +3637,7 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                     test_targets = found
                 }
                 err(_) => {
+                    return cli_fail(as_json, "rain test: cannot discover project tests", 1, "")
                 }
             }
         }
@@ -3723,23 +3720,12 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                 }
             }
             if bytes_len(read out_path) > 0 {
-                let opar = match CliUtil.path_dirname(read out_path) {
-                    ok(v) => {
-                        yield v
-                    }
-                    err(_) => {
-                        yield ""
-                    }
-                }
-                if bytes_len(read opar) > 0 {
-                    _ = CliUtil.mkdir_p(read opar)
-                }
                 let hdr_out = match header_out_path(read out_path) {
                     ok(v) => {
                         yield v
                     }
                     err(_) => {
-                        return 1
+                        return cli_fail(as_json, "rain build: invalid header output path", 1, read out_path)
                     }
                 }
                 let lmode = if build_shared {
@@ -3749,14 +3735,14 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                 }
                 match CliUtil.copy_file(read bl.lib_path, read out_path, lmode) {
                     err(_) => {
-                        return 1
+                        return cli_fail(as_json, "rain build: failed to write library", 1, read out_path)
                     }
                     ok(_) => {
                     }
                 }
                 match CliUtil.copy_file(read bl.hdr_path, read hdr_out, 420) {
                     err(_) => {
-                        return 1
+                        return cli_fail(as_json, "rain build: failed to write header", 1, read hdr_out)
                     }
                     ok(_) => {
                     }
@@ -3836,17 +3822,6 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
         }
         var final_out: Bytes = ""
         if bytes_len(read out_path) > 0 {
-            let opar = match CliUtil.path_dirname(read out_path) {
-                ok(v) => {
-                    yield v
-                }
-                err(_) => {
-                    yield ""
-                }
-            }
-            if bytes_len(read opar) > 0 {
-                _ = CliUtil.mkdir_p(read opar)
-            }
             let bmode = if is_wasm_target(read target) {
                 yield 420
             } else {
@@ -3854,7 +3829,7 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
             }
             match CliUtil.copy_file(read b, read out_path, bmode) {
                 err(_) => {
-                    return 1
+                    return cli_fail(as_json, "rain build: failed to write output", 1, read out_path)
                 }
                 ok(_) => {
                 }
@@ -3864,7 +3839,7 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                     yield v
                 }
                 err(_) => {
-                    return 1
+                    return cli_fail(as_json, "rain build: failed to report output", 1, read out_path)
                 }
             }
         } else {
@@ -3905,7 +3880,7 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                 yield v
             }
             err(_) => {
-                return 1
+                return cli_fail(as_json, "rain run: build failed", 1, read src_path)
             }
         }
         var empty_env = match list_new(Bytes, 1) {
@@ -3913,7 +3888,7 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                 yield v
             }
             err(_) => {
-                return 1
+                return cli_fail(as_json, "rain run: failed to prepare environment", 1, read src_path)
             }
         }
         if is_wasm_target(read target) {
@@ -3922,7 +3897,7 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                     yield v
                 }
                 err(_) => {
-                    return 1
+                    return cli_fail(as_json, "rain run: wasmtime unavailable", 1, read src_path)
                 }
             }
             let wargs = match wasm_exec_args(read b, read prog_args, "", "", false) {
@@ -3930,7 +3905,7 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                     yield v
                 }
                 err(_) => {
-                    return 1
+                    return cli_fail(as_json, "rain run: failed to prepare WebAssembly arguments", 1, read src_path)
                 }
             }
             return match proc_run_inherit(read wt, read wargs, "", read empty_env) {
@@ -3938,7 +3913,7 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                     yield v
                 }
                 err(_) => {
-                    yield 1
+                    yield cli_fail(as_json, "rain run: failed to launch program", 1, read src_path)
                 }
             }
         }
@@ -3947,7 +3922,7 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                 yield v
             }
             err(_) => {
-                yield 1
+                yield cli_fail(as_json, "rain run: failed to launch program", 1, read src_path)
             }
         }
     }

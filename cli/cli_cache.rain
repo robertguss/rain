@@ -158,7 +158,11 @@ pub fn candidate_lld() -> Bytes with Env, Files {
 pub fn lld_flags(path: read Bytes, cache_dir: read Bytes) -> Result(List(Bytes), Int) with Files, Env {
     var out = try list_new(Bytes, 4)
     _ = try list_push(inout out, "-fuse-ld=lld")
-    let absp = try CliUtil.path_abs(read path)
+    let absp = if CliUtil.bytes_starts_with(read path, "/") {
+        yield try bytes_clone(read path)
+    } else {
+        yield try CliUtil.concat3(try env_cwd(), "/", read path)
+    }
     let ldp = try CliUtil.concat2("--ld-path=", read absp)
     _ = try list_push(inout out, take ldp)
     if bytes_len(read cache_dir) > 0 {
@@ -274,7 +278,7 @@ pub fn cc_caps(cache_dir: read Bytes, cc: read Bytes) -> Result(CcCaps, Int) wit
         yield "nolld"
     }
     var parts = try list_new(Bytes, 4)
-    _ = try list_push(inout parts, "cc-caps-v2")
+    _ = try list_push(inout parts, "cc-caps-v3")
     let plat = env_platform()
     _ = try list_push(inout parts, take plat)
     _ = try list_push(inout parts, try cc_identity_tag(read cc))

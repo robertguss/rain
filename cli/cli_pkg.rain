@@ -196,7 +196,9 @@ fn walk_pkg_tree(root: read Bytes, cur: read Bytes, depth: Int, raw_files: inout
     while i < list_len(read ents) {
         if not bytes_eq(read ents[i], ".git") {
             let full = try CliUtil.path_join(read cur, read ents[i])
-            if CliUtil.is_symlink(read full) {
+            let symlink = try file_is_symlink(read full)
+            let directory = CliUtil.is_dir(read full)
+            if symlink and (directory or is_build_input_name(read ents[i])) {
                 match CliUtil.concat2("package tree contains a symlink: ", read ents[i]) {
                     ok(m) => {
                         CliUtil.eprintln(read m)
@@ -206,7 +208,7 @@ fn walk_pkg_tree(root: read Bytes, cur: read Bytes, depth: Int, raw_files: inout
                 }
                 return err(1)
             }
-            if CliUtil.is_dir(read full) {
+            if directory {
                 try walk_pkg_tree(read root, read full, depth + 1, inout raw_files, inout refs)
             } else {
                 if bytes_eq(read ents[i], "rain.ffi.json") {
@@ -768,52 +770,33 @@ pub fn discover_project_sources() -> Result(List(Bytes), Int) with Files, Env {
     return discover_rain_in_dir(read src_dir)
 }
 
-pub fn has_inline_tests(src_path: read Bytes) -> Bool with Files {
-    let raw = match file_read(read src_path) {
-        ok(v) => {
-            yield v
-        }
-        err(_) => {
-            return false
-        }
-    }
-    let cleaned = match CliUtil.strip_line_comments(read raw) {
-        ok(v) => {
-            yield v
-        }
-        err(_) => {
-            return false
-        }
-    }
-    let n = bytes_len(read cleaned)
-    var pos = 0
-    while pos < n {
-        var end_ln = pos
-        while end_ln < n and cleaned[end_ln] != 10 {
-            end_ln += 1
-        }
-        var i = pos
-        while i < end_ln and i < n and (cleaned[i] == 32 or cleaned[i] == 9) {
-            i += 1
-        }
-        if i <= n - 5 and i <= end_ln - 5 and cleaned[i] == 116 and cleaned[i + 1] == 101 and cleaned[i + 2] == 115 and cleaned[i + 3] == 116 {
-            var j = i + 4
-            if j < end_ln and j < n and (cleaned[j] == 32 or cleaned[j] == 9) {
-                while j < end_ln and j < n and (cleaned[j] == 32 or cleaned[j] == 9) {
-                    j += 1
-                }
-                if j < end_ln and j < n and cleaned[j] == 34 {
-                    return true
-                }
+pub fn has_inline_tests(src_path: read Bytes) -> Result(Bool, Int) with Files {
+    let raw = try file_read(read src_path)
+    var tok = CliUtil.source_token(read raw, 0)
+    while tok.start < bytes_len(read raw) {
+        if CliUtil.token_is(read raw, tok, "test") {
+            let name = CliUtil.source_token(read raw, tok.end_p)
+            let pos = name.start
+            if pos >= 0 and pos < bytes_len(read raw) and raw[pos] == 34 {
+                return ok(true)
             }
         }
-        pos = if end_ln < n {
-            yield end_ln + 1
-        } else {
-            yield n
-        }
+        tok = CliUtil.source_token(read raw, tok.end_p)
     }
-    return false
+    return ok(false)
+}
+
+pub fn discover_tests_in_dir(src_dir: read Bytes) -> Result(List(Bytes), Int) with Files {
+    let all = try discover_rain_in_dir(read src_dir)
+    var found = try list_new(Bytes, 8)
+    var i = 0
+    while i < list_len(read all) {
+        if try has_inline_tests(read all[i]) {
+            _ = try list_push(inout found, try bytes_clone(read all[i]))
+        }
+        i += 1
+    }
+    return ok(found)
 }
 
 pub fn discover_project_tests() -> Result(List(Bytes), Int) with Files, Env {
@@ -826,15 +809,7 @@ pub fn discover_project_tests() -> Result(List(Bytes), Int) with Files, Env {
         }
     }
     let src_dir = try project_src_dir(read proj)
-    let all = try discover_rain_in_dir(read src_dir)
-    var found = try list_new(Bytes, 8)
-    var i = 0
-    while i < list_len(read all) {
-        if has_inline_tests(read all[i]) {
-            _ = try list_push(inout found, try bytes_clone(read all[i]))
-        }
-        i += 1
-    }
+    var found = try discover_tests_in_dir(read src_dir)
     if list_len(read found) > 0 {
         return ok(found)
     }

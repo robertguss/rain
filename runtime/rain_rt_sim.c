@@ -415,6 +415,7 @@ static void rain_sim_file_reset(Rain_SimFile *f) {
     free(f->pending);
     free(f->durable);
     memset(f, 0, sizeof(*f));
+    f->mode = 0644u;
 }
 static bool rain_sim_buf_ensure(uint8_t **buf, uint32_t *cap, uint32_t need) {
     if (need == 0u || need <= *cap) return true;
@@ -430,14 +431,15 @@ static bool rain_sim_buf_ensure(uint8_t **buf, uint32_t *cap, uint32_t need) {
     *cap = ncap;
     return true;
 }
-RainRes_Int_Int rain_sim_vfs_write(const Rain_Bytes *path, const uint8_t *buf, uint32_t len) {
+RainRes_Int_Int rain_sim_vfs_write(const Rain_Bytes *path, const uint8_t *buf,
+                                    uint32_t len, bool exclusive) {
     (void)pthread_mutex_lock(&g_rain_sim_mu);
     rain_sim_init_locked();
     if (len > g_rain_sim_file_max) {
         (void)pthread_mutex_unlock(&g_rain_sim_mu);
         return (RainRes_Int_Int){ .is_ok = false, .err = 2 };
     }
-    if (!rain_vdir_file_ok(path, true, false)) {
+    if (!rain_vdir_file_ok(path, true, exclusive)) {
         pthread_mutex_unlock(&g_rain_sim_mu);
         return (RainRes_Int_Int){ .err = 1 }; }
     uint32_t n = len;
@@ -453,6 +455,10 @@ RainRes_Int_Int rain_sim_vfs_write(const Rain_Bytes *path, const uint8_t *buf, u
         return (RainRes_Int_Int){ .is_ok = false, .err = 2 };
     }
     Rain_SimFile *f = &g_rain_sim_files[slot];
+    if (exclusive && f->used) {
+        (void)pthread_mutex_unlock(&g_rain_sim_mu);
+        return (RainRes_Int_Int){ .err = 1 };
+    }
     if (!f->used) {
         rain_vdir_note_parent(path, true); rain_sim_file_reset(f);
         rain_sim_path_set(f->path, &f->path_len, path); f->used = true;
@@ -519,6 +525,7 @@ RainRes_Unit_Int rain_sim_vfs_sync(const Rain_Bytes *path) {
             }
             if (f->plen > 0u) memcpy(f->durable, f->pending, f->plen);
             f->dlen = f->plen; f->durable_tick = f->tick;
+            f->durable_mode = f->mode;
             f->has_dur = true; f->dirty = false;
             (void)pthread_mutex_unlock(&g_rain_sim_mu);
             return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
@@ -558,6 +565,7 @@ int rain_sim_crash_recover(void) {
             if (!rain_sim_buf_ensure(&f->durable, &f->dcap, cut)) abort();
             memcpy(f->durable, f->pending, cut);
             f->plen = cut; f->dlen = cut; f->durable_tick = f->tick;
+            f->durable_mode = f->mode;
             f->has_dur = true; f->dirty = false;
         } else if (f->has_dur) {
             if (f->dlen > 0u) {
@@ -565,6 +573,7 @@ int rain_sim_crash_recover(void) {
                 memcpy(f->pending, f->durable, f->dlen);
             }
             f->plen = f->dlen; f->tick = f->durable_tick; f->dirty = false;
+            f->mode = f->durable_mode;
         } else { f->used = false; f->plen = 0u; f->dirty = false; }
     }
     (void)pthread_mutex_unlock(&g_rain_sim_mu); return 0;
@@ -624,6 +633,7 @@ RainRes_Unit_Int rain_sim_vfs_rename(const Rain_Bytes *oldp, const Rain_Bytes *n
                 memcpy(sf->durable, df->durable, df->dlen);
             }
             sf->dlen = df->dlen; sf->durable_tick = df->durable_tick;
+            sf->durable_mode = df->durable_mode;
             sf->has_dur = true; sf->dirty = true;
         }
         rain_sim_file_unlink(df);
@@ -1238,6 +1248,7 @@ RainRes_Unit_Int rain_sim_file_sync_fd(const Rain_File *f) {
         return (RainRes_Unit_Int){ .is_ok = false, .err = 2 }; }
     if (sf->plen > 0u) memcpy(sf->durable, sf->pending, sf->plen);
     sf->dlen = sf->plen; sf->durable_tick = sf->tick;
+    sf->durable_mode = sf->mode;
     sf->has_dur = true; sf->dirty = false;
     (void)pthread_mutex_unlock(&g_rain_sim_mu);
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
