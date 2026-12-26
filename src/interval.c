@@ -78,11 +78,12 @@ typedef struct {
     bool overflowed;
 } ModSet;
 
-typedef struct {
+typedef struct LoopEdge {
     IState *state;
     uint32_t base;
     StmtKind kind;
     bool reached;
+    struct LoopEdge *prev;
 } LoopEdge;
 
 typedef struct {
@@ -96,11 +97,12 @@ typedef struct {
     char len_owner[RAIN_IDENT_LEN_MAX];
 } ILoop;
 
-typedef struct {
+typedef struct BranchYield {
     IState *state;
     uint32_t base;
     Interval val_iv;
     bool reached;
+    struct BranchYield *prev;
 } BranchYield;
 
 typedef struct {
@@ -374,8 +376,9 @@ static bool ptr_before_mark(const RainArena *a, const void *p, size_t mark) {
 
 static bool istate_all_before(const IState *s, size_t mark) {
     const RainArena *a = s->arena;
-    if (!ptr_before_mark(a, s->vars, mark) || !ptr_before_mark(a, s->luf_parent, mark) ||
-        !ptr_before_mark(a, s->luf_delta, mark) || !ptr_before_mark(a, s->facts, mark)) {
+    if (!ptr_before_mark(a, s, mark) || !ptr_before_mark(a, s->vars, mark) ||
+        !ptr_before_mark(a, s->luf_parent, mark) || !ptr_before_mark(a, s->luf_delta, mark) ||
+        !ptr_before_mark(a, s->facts, mark)) {
         return false;
     }
     for (uint32_t i = 0u; i < s->var_count; i++) {
@@ -386,7 +389,12 @@ static bool istate_all_before(const IState *s, size_t mark) {
 
 static bool can_rewind_iv(const IChecker *ic, const IState *s, size_t mark) {
     if (!istate_all_before(s, mark)) { return false; }
-    if (ic->edge != NULL && !istate_all_before(ic->edge->state, mark)) { return false; }
+    for (const LoopEdge *e = ic->edge; e != NULL; e = e->prev) {
+        if (!istate_all_before(e->state, mark)) { return false; }
+    }
+    for (const BranchYield *by = ic->branch_yield; by != NULL; by = by->prev) {
+        if (!istate_all_before(by->state, mark)) { return false; }
+    }
     return true;
 }
 
@@ -2398,8 +2406,8 @@ static bool check_iv_stmt(IChecker *ic, Stmt *st, IState *s);
 static Interval eval_branch_iv(IChecker *ic, const Expr *e, IState *s) {
     uint32_t base_v = s->var_count;
     size_t mark = ic->arena->offset_bytes;
-    BranchYield by = {istate_new(ic->arena), base_v, iv_make(1, 0), false};
     BranchYield *saved_by = ic->branch_yield;
+    BranchYield by = {istate_new(ic->arena), base_v, iv_make(1, 0), false, saved_by};
     ic->branch_yield = &by;
     IState *ws = istate_clone(ic, s);
     if (e->u.branch_stmt != NULL) {
@@ -3160,7 +3168,7 @@ static void capture_loop_edge(IChecker *ic, const IState *s, StmtKind kind) {
     IState *out = istate_clone(ic, s);
     istate_pop_to(out, edge->base);
     istate_join(edge->state, out);
-    if (istate_all_before(edge->state, mark)) { ic->arena->offset_bytes = mark; }
+    if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
 }
 
 static bool check_if_cswap_safe(IChecker *ic, Stmt *st, IState *s) {
@@ -3376,9 +3384,11 @@ static bool check_loop_pass(IChecker *ic, const ILoop *loop, IState *body, LoopE
         seed_for_each_vars(body, loop->st);
     }
     LoopEdge *outer = ic->edge;
+    edge->prev = outer;
     ic->edge = edge;
     bool stopped = check_iv_block(ic, loop->body, loop->count, body);
     ic->edge = outer;
+    edge->prev = NULL;
     istate_pop_to(body, edge->base);
     return stopped;
 }
@@ -3386,13 +3396,16 @@ static bool check_loop_pass(IChecker *ic, const ILoop *loop, IState *body, LoopE
 static bool widen_loop_pass(IChecker *ic, const ILoop *loop, IState *head, const ModSet *ms) {
     size_t mark = ic->arena->offset_bytes;
     IState *body = istate_clone(ic, head);
-    LoopEdge back = {istate_new(ic->arena), head->var_count, ST_CONTINUE, false};
+    LoopEdge back = {istate_new(ic->arena), head->var_count, ST_CONTINUE, false, NULL};
+    BranchYield *saved_by = ic->branch_yield;
+    ic->branch_yield = NULL;
     ic->dry_depth++;
     bool stopped = check_loop_pass(ic, loop, body, &back);
     ic->dry_depth--;
+    ic->branch_yield = saved_by;
     bool widened = !stopped && widen_from_body(head, body, ms);
     if (back.reached && widen_from_body(head, back.state, ms)) { widened = true; }
-    if (istate_all_before(head, mark)) { ic->arena->offset_bytes = mark; }
+    if (can_rewind_iv(ic, head, mark)) { ic->arena->offset_bytes = mark; }
     return widened;
 }
 
@@ -3414,7 +3427,7 @@ static void check_iv_loop(IChecker *ic, Stmt *st, IState *s) {
         if (!widen_loop_pass(ic, &loop, head, &ms)) { break; }
         if (iter == 7u) { widen_modset_top(head, &ms); }
     }
-    LoopEdge exit = {istate_new(ic->arena), head->var_count, ST_BREAK, false};
+    LoopEdge exit = {istate_new(ic->arena), head->var_count, ST_BREAK, false, NULL};
     IState *body = istate_clone(ic, head);
     bool dry = ic->dry_depth != 0u;
     if (dry) { ic->dry_depth++; }
@@ -3506,8 +3519,14 @@ static void check_iv_spawn(IChecker *ic, const SpawnBlock *sb, IState *s) {
     }
     size_t mark = ic->arena->offset_bytes;
     IState *child = istate_clone(ic, s);
+    LoopEdge *saved_edge = ic->edge;
+    BranchYield *saved_by = ic->branch_yield;
+    ic->edge = NULL;
+    ic->branch_yield = NULL;
     (void)check_iv_block(ic, sb->body, sb->body_count, child);
-    ic->arena->offset_bytes = mark;
+    ic->edge = saved_edge;
+    ic->branch_yield = saved_by;
+    if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
 }
 
 static bool check_iv_stmt_block(IChecker *ic, Stmt *st, IState *s) {
@@ -3542,7 +3561,7 @@ static bool check_iv_stmt_block(IChecker *ic, Stmt *st, IState *s) {
             }
             (void)check_iv_block(ic, arm->body, arm->body_count, ws);
         }
-        ic->arena->offset_bytes = mark;
+        if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
         return false;
     }
     if (st->kind == ST_SCOPE) {
@@ -3792,7 +3811,7 @@ static bool check_iv_stmt(IChecker *ic, Stmt *st, IState *s) {
                     IState *out = istate_clone(ic, s);
                     istate_pop_to(out, by->base);
                     istate_join(by->state, out);
-                    if (istate_all_before(by->state, mark)) { ic->arena->offset_bytes = mark; }
+                    if (can_rewind_iv(ic, s, mark)) { ic->arena->offset_bytes = mark; }
                 }
             }
             return true;
