@@ -358,7 +358,8 @@ def test_lean_toolchain_pin() -> None:
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="rain-phase-b2-") as tmp:
         root = pathlib.Path(tmp)
-        env = make_env(root / "cache")
+        cache = pathlib.Path(os.getenv("RAIN_CACHE_DIR") or root / "cache").absolute()
+        env = make_env(cache)
         test_multi_ffi_package_root_and_pin(root, env)
         test_ffi_slice_negative_and_try_else_diags(root, env)
         test_lean_toolchain_pin()

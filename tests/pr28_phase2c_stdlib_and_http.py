@@ -959,7 +959,8 @@ fn main() -> Int {
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rain-pr28-phase2c-") as td_s:
         td = pathlib.Path(td_s)
-        env = make_env(td / "cache")
+        cache = pathlib.Path(os.getenv("RAIN_CACHE_DIR") or td / "cache").absolute()
+        env = make_env(cache)
 
         http_test = td / "http_upgrade_test.rain"
         http_test.write_text(HTTP_SERVER_UPGRADE_RAIN, encoding="utf-8")

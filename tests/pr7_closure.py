@@ -143,7 +143,7 @@ def compile_case(directory, compiler, cc, env, program, interfaces=()):
                    check=True, env=env, timeout=90)
     compiled = generated.read_text()
     sys.path.insert(0, str(ROOT / "tests")); import _rain_test_util as _rtu; driver = vars(_rtu)
-    inc_flags, rt_arc = driver["runtime_compile_args"](directory, sanitize=True)
+    inc_flags, rt_arc = driver["runtime_compile_args"](Path(env["RAIN_CACHE_DIR"]), sanitize=True)
     subprocess.run([cc, "-std=c17", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
                     "-fsanitize=address,undefined", "-pthread", *inc_flags, generated, rt_arc,

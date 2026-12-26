@@ -10,7 +10,6 @@ RAIN_BIN = str(REPO / "bin" / "rain")
 
 def run_cli(args, cwd, cache_dir, extra_env=None, bin_path=None):
     env = dict(os.environ)
-    env["RAIN_CC"] = env.get("RAIN_CC", "clang")
     env["RAIN_CACHE_DIR"] = str(cache_dir)
     env.pop("RAIN_HOME", None)
     if extra_env:
@@ -24,7 +23,7 @@ def run_cli(args, cwd, cache_dir, extra_env=None, bin_path=None):
 def main():
     with tempfile.TemporaryDirectory(prefix="rain_phase_d_") as td:
         root = pathlib.Path(td)
-        cache = root / "cache"
+        cache = pathlib.Path(os.getenv("RAIN_CACHE_DIR") or root / "cache").absolute()
         work = root / "work"
         work.mkdir()
         helper = work / "helper.rain"

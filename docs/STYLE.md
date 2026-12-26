@@ -45,3 +45,7 @@ Rain adapts [TigerBeetle's TigerStyle](https://github.com/tigerbeetle/tigerbeetl
 3. Zero code comments across `src/`, `runtime/`, `cli/`, `tools/`, `grammar/` (excluding `reject/` fixtures), `formal/`, `examples/`, `std/`, `benchmarks/`, `site/`, and `tests/`, plus `rain format --check --forbid-comments` across all tracked `.rain` files.
 4. Zero compiler warnings under `-std=c17 -Wall -Wextra -Werror` and clean execution under ASan + UBSan.
 5. Zero bytes of build artifacts left in the repository.
+
+### Test caches
+
+During verification, use the worker's `RAIN_CACHE_DIR` for normal builds. The runner seeds compiler binaries, runtime archives, interfaces, objects, precompiled headers, compiler probes and the versioned Lean module once per run. Each suite gets a private directory. Treat seeded files as immutable because they can be hard links. Replace entries atomically and let the runner remove its own directories. Keep a fresh temporary cache for tests that depend on a cold build or deliberately modify artifacts.

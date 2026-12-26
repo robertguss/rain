@@ -2,7 +2,6 @@ import hashlib
 import json
 import os
 import pathlib
-import shutil
 import struct
 import subprocess
 import sys
@@ -1325,7 +1324,7 @@ def test_manifests_native_init_macho_and_platforms(td: pathlib.Path, env: dict) 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rain-pr26-phase2a-") as tmp:
         td = pathlib.Path(tmp)
-        cache_dir = td / "cache"
+        cache_dir = pathlib.Path(os.getenv("RAIN_CACHE_DIR") or td / "cache").absolute()
         env = make_env(cache_dir)
         rain_cli.ensure_rainc(cache_dir, sanitize=False)
         test_c_abi_structs_scalars_and_ptrs(td, env)
@@ -1333,7 +1332,6 @@ def main() -> int:
         test_callbacks_null_traps_and_barrier(td, env)
         test_foreign_entry_caps_fp_and_pthreads(td, env, cache_dir)
         test_manifests_native_init_macho_and_platforms(td, env)
-        shutil.rmtree(cache_dir, ignore_errors=True)
     print("PASS [pr26_phase2a_generalized_ffi] all Phase 2A FFI checks passed")
     return 0
 

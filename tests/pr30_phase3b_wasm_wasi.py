@@ -920,7 +920,7 @@ def test_negative_cli_trap_cleanup_and_prefix(
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rain-phase3b-") as tmp:
         td = pathlib.Path(tmp)
-        cache_dir = td / "cache"
+        cache_dir = pathlib.Path(os.getenv("RAIN_CACHE_DIR") or td / "cache").absolute()
         test_stdlib_suites_in_wasmtime(cache_dir)
         test_cross_target_checksum_parity(td, cache_dir)
         test_wasm32_unknown_unknown_zero_imports_and_node(td, cache_dir)

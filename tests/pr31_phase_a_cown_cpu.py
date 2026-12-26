@@ -187,7 +187,6 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rain-pr31-phase-a-") as td:
         tmp = pathlib.Path(td)
         env = os.environ.copy()
-        env["RAIN_CC"] = "clang"
         env["RAIN_CHECK_LEAKS"] = "1"
 
         stress_f = tmp / "cown_stress.rain"

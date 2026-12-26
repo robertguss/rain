@@ -158,7 +158,7 @@ fn main() -> Int {
 """)
     c = temp / "native.c"
     exe = temp / "native"
-    inc_flags, rt_arc = rain.runtime_compile_args(temp / "cache", sanitize=True)
+    inc_flags, rt_arc = rain.runtime_compile_args(Path(env["RAIN_CACHE_DIR"]), sanitize=True)
     commands = [[checker, "emit-c", src, "-o", c],
                 [rain.find_cc(), "-std=c17", "-fsanitize=address,undefined", "-pthread",
                  "-ffp-contract=off", *inc_flags, c, rt_arc, "-lm", "-o", exe], [exe]]
