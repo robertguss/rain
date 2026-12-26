@@ -2,6 +2,8 @@
 
 Head-to-head comparison of **Rain `0.14.0`** (`t3/perf-dx-sprint2`, `6217741`) against **C17**, **C++20**, **Rust** (`stdlib` + `serde_json` / `tokio`), **Zig `0.17.1`** (`-OReleaseFast` & `-OReleaseSafe`), **Go `1.27.5`**, and **Blood `0.0.23`** across **8 checksum-verified runtime workloads** and **2 fresh-edit Developer Experience (`--dx`) suites**, tested symmetrically on **both portable `x86-64` (`--isa generic`) and matched `x86-64-v3` (`--isa v3`)**.
 
+These measurements describe commit `6217741`. Subsequent review changes updated the Linux Cown lock, swap certificates, HTTP scan bounds and build cache behavior. The timings below predate those changes.
+
 Every single number on this page comes from [`benchmarks/compare_langs.py`](../benchmarks/compare_langs.py) and enforces **identical verified 64-bit output checksums** across every language on every run. Nothing is cherry-picked, and every workload where Rain trails or exhibits scheduling variance is highlighted directly alongside where it leads.
 
 ---

@@ -80,7 +80,7 @@ Two concurrent tasks acquire `(alice, bob)` and `(bob, alice)` in opposite order
 
 ## Benchmarks: Rain vs. C17, C++20, Rust, Zig, Go & Blood
 
-Measured on a fresh, dedicated **8-vCPU AMD EPYC 9554P** Linux VM (`Ubuntu 24.04.5`, 15 GiB RAM, **7 interleaved runs**, **sub-ms monotonic clocks**, **identical verified 64-bit checksums** across every language). To avoid ISA bias, every compiler is tested symmetrically on **portable `x86-64`** (Tier 1, default below) and **matched `x86-64-v3`** (Tier 2). Full methodology, Sprint 1 → Sprint 2 deltas, IQRs, peak RSS, and raw reproduction steps live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
+Rain commit `6217741` was measured on a fresh, dedicated **8-vCPU AMD EPYC 9554P** Linux VM (`Ubuntu 24.04.5`, 15 GiB RAM, **7 interleaved runs**, **sub-ms monotonic clocks**, **identical verified 64-bit checksums** across every language). To avoid ISA bias, every compiler is tested symmetrically on **portable `x86-64`** (Tier 1, default below) and **matched `x86-64-v3`** (Tier 2). Full methodology, Sprint 1 → Sprint 2 deltas, IQRs, peak RSS, and raw reproduction steps live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
 
 | Workload | **Rain `0.14.0`** *(generic / v3)* | Fastest Rival *(generic / v3)* | Key Comparisons *(generic)* | Rain Bin |
 | --- | ---: | ---: | --- | ---: |
