@@ -1,0 +1,1641 @@
+module CliSim
+
+import CliBuild
+import CliCache
+import CliLayout
+import CliPkg
+import CliUtil
+import std.Json
+import std.Sort
+
+struct SimTrace {
+    events: Int,
+    faults: Int,
+    deadlock: Bool,
+    overflow: Bool,
+    mask_str: Bytes,
+    fired_json: Bytes
+}
+
+struct SimRunRes {
+    idx: Int,
+    seed: u64,
+    ok_res: Bool,
+    rc: Int,
+    stdout_s: Bytes,
+    stderr_s: Bytes,
+    trace: SimTrace
+}
+
+struct FailSig {
+    rc: Int,
+    deadlock: Bool,
+    overflow: Bool,
+    sig_line: Bytes
+}
+
+fn jstr(doc: read JsonDoc, obj: Int, key: read Bytes, def: read Bytes) -> Result(Bytes, Int) {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JStr(v) => {
+                            return ok(v)
+                        }
+                        _ => {
+                            return bytes_clone(read def)
+                        }
+                    }
+                }
+                err(_) => {
+                    return bytes_clone(read def)
+                }
+            }
+        }
+        err(_) => {
+            return bytes_clone(read def)
+        }
+    }
+}
+
+fn jint(doc: read JsonDoc, obj: Int, key: read Bytes, def: Int) -> Int {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JInt(v) => {
+                            return v
+                        }
+                        _ => {
+                            return def
+                        }
+                    }
+                }
+                err(_) => {
+                    return def
+                }
+            }
+        }
+        err(_) => {
+            return def
+        }
+    }
+}
+
+fn jbool(doc: read JsonDoc, obj: Int, key: read Bytes, def: Bool) -> Bool {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JBool(v) => {
+                            return v
+                        }
+                        _ => {
+                            return def
+                        }
+                    }
+                }
+                err(_) => {
+                    return def
+                }
+            }
+        }
+        err(_) => {
+            return def
+        }
+    }
+}
+
+fn hex_nibble(v: u64) -> Int {
+    let d = Int(v & u64(15))
+    if d < 10 {
+        return 48 + d
+    }
+    return 87 + d
+}
+
+fn u64_to_hex(val: u64) -> Result(Bytes, Int) {
+    var b = try buf_new(20)
+    try buf_append_slice(inout b, str_slice("0x"))
+    if val == u64(0) {
+        try buf_push_byte(inout b, 48)
+        return CliUtil.buf_to_bytes(read b)
+    }
+    var started = false
+    var shift = 60
+    while shift >= 0 {
+        let nib = (val >> u64(shift)) & u64(15)
+        if nib != u64(0) or started {
+            started = true
+            try buf_push_byte(inout b, hex_nibble(nib))
+        }
+        shift -= 4
+    }
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn parse_u64_auto(raw: read Bytes) -> Result(u64, Int) {
+    let s = try CliUtil.bytes_trim(read raw)
+    let n = bytes_len(read s)
+    if n == 0 {
+        return err(1)
+    }
+    if n >= 2 and s[0] == 48 and (s[1] == 120 or s[1] == 88) {
+        if n == 2 or n > 18 {
+            return err(1)
+        }
+        var acc: u64 = u64(0)
+        var i = 2
+        while i < n {
+            let c = s[i]
+            var d = -1
+            if c >= 48 and c <= 57 {
+                d = c - 48
+            } else if c >= 97 and c <= 102 {
+                d = c - 87
+            } else if c >= 65 and c <= 70 {
+                d = c - 55
+            } else {
+                return err(1)
+            }
+            acc = (acc << u64(4)) | u64(d)
+            i += 1
+        }
+        return ok(acc)
+    }
+    let sl = try bytes_slice(read s, 0, n)
+    let iv = try slice_parse_int(sl)
+    if iv < 0 {
+        return err(1)
+    }
+    return ok(u64(iv))
+}
+
+fn parse_int_auto(raw: read Bytes) -> Result(Int, Int) {
+    let s = try CliUtil.bytes_trim(read raw)
+    let n = bytes_len(read s)
+    if n == 0 {
+        return err(1)
+    }
+    if n >= 2 and s[0] == 48 and (s[1] == 120 or s[1] == 88) {
+        let u = try parse_u64_auto(read s)
+        if u > u64(9223372036854775807) {
+            return err(1)
+        }
+        return ok(Int(u))
+    }
+    let sl = try bytes_slice(read s, 0, n)
+    return slice_parse_int(sl)
+}
+
+fn popcount_u64(v0: u64) -> Int {
+    var v = v0
+    var cnt = 0
+    var k = 0
+    while k < 64 {
+        if (v & u64(1)) != u64(0) and cnt < 64 {
+            cnt += 1
+        }
+        v = v >> u64(1)
+        k += 1
+    }
+    return cnt
+}
+
+fn strip_rain_strings_and_comments(text: read Bytes) -> Result(Bytes, Int) {
+    let n = bytes_len(read text)
+    var out = try buf_new(n + 1)
+    var i = 0
+    var in_str = false
+    var in_chr = false
+    while i < n {
+        let c = text[i]
+        if c == 10 {
+            in_str = false
+            in_chr = false
+            try buf_push_byte(inout out, c)
+            i += 1
+        } else if in_str {
+            if c == 92 and i + 1 < n {
+                i += 2
+            } else if c == 34 {
+                in_str = false
+                try buf_push_byte(inout out, 34)
+                i += 1
+            } else {
+                i += 1
+            }
+        } else if in_chr {
+            if c == 92 and i + 1 < n {
+                i += 2
+            } else if c == 39 {
+                in_chr = false
+                i += 1
+            } else {
+                i += 1
+            }
+        } else if c == 34 {
+            in_str = true
+            try buf_push_byte(inout out, 34)
+            i += 1
+        } else if c == 39 {
+            in_chr = true
+            i += 1
+        } else if c == 47 and i + 1 < n and text[i + 1] == 47 {
+            while i < n and text[i] != 10 {
+                i += 1
+            }
+        } else {
+            try buf_push_byte(inout out, c)
+            i += 1
+        }
+    }
+    return CliUtil.buf_to_bytes(read out)
+}
+
+fn has_test_decl_text(text: read Bytes) -> Bool {
+    let cleaned = match strip_rain_strings_and_comments(read text) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return false
+        }
+    }
+    let n = bytes_len(read cleaned)
+    var pos = 0
+    while pos < n {
+        var end_ln = pos
+        while end_ln < n and cleaned[end_ln] != 10 {
+            end_ln += 1
+        }
+        var i = pos
+        while i < end_ln and i < n and (cleaned[i] == 32 or cleaned[i] == 9) {
+            i += 1
+        }
+        if i <= n - 5 and i <= end_ln - 5 and cleaned[i] == 116 and cleaned[i + 1] == 101 and cleaned[i + 2] == 115 and cleaned[i + 3] == 116 {
+            var j = i + 4
+            if j < end_ln and j < n and (cleaned[j] == 32 or cleaned[j] == 9) {
+                while j < end_ln and j < n and (cleaned[j] == 32 or cleaned[j] == 9) {
+                    j += 1
+                }
+                if j < end_ln and j < n and cleaned[j] == 34 {
+                    return true
+                }
+            }
+        }
+        pos = if end_ln < n {
+            yield end_ln + 1
+        } else {
+            yield n
+        }
+    }
+    return false
+}
+
+fn empty_trace() -> SimTrace {
+    return SimTrace { events: 0, faults: 0, deadlock: false, overflow: false, mask_str: "0x0", fired_json: "[]" }
+}
+
+fn clone_trace(t: read SimTrace) -> Result(SimTrace, Int) {
+    return ok(SimTrace { events: t.events, faults: t.faults, deadlock: t.deadlock, overflow: t.overflow, mask_str: try bytes_clone(read t.mask_str), fired_json: try bytes_clone(read t.fired_json) })
+}
+
+fn parse_trace(stderr_b: read Bytes) -> Result(SimTrace, Int) {
+    let lines = try CliUtil.split_byte(read stderr_b, 10)
+    let pfx = "RAIN_SIM_TRACE:"
+    let plen = bytes_len(pfx)
+    var i = list_len(read lines) - 1
+    while i >= 0 and i < list_len(read lines) {
+        let ln0 = try bytes_clone(read lines[i])
+        let l0 = bytes_len(read ln0)
+        let ln = if l0 > 0 and ln0[l0 - 1] == 13 {
+            yield try CliUtil.bytes_sub(read ln0, 0, l0 - 1)
+        } else {
+            yield ln0
+        }
+        if CliUtil.bytes_starts_with(read ln, pfx) {
+            let raw = try CliUtil.bytes_sub(read ln, plen, bytes_len(read ln))
+            let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+            match Json.parse(sl) {
+                err(_) => {
+                    return ok(empty_trace())
+                }
+                ok(doc) => {
+                    defer Json.free_doc(take doc)
+                    let r = Json.root_idx(read doc)
+                    let ev = jint(read doc, r, "events", 0)
+                    let fl = jint(read doc, r, "faults", 0)
+                    let dl = jbool(read doc, r, "deadlock", false)
+                    let ov = jbool(read doc, r, "overflow", false)
+                    let ms = try jstr(read doc, r, "mask", "0x0")
+                    var fj: Bytes = "[]"
+                    match Json.obj_get(read doc, r, "fired") {
+                        ok(fidx) => {
+                            var fb = try buf_new(64)
+                            match Json.stringify(read doc, fidx, inout fb) {
+                                ok(_) => {
+                                    fj = try CliUtil.buf_to_bytes(read fb)
+                                }
+                                err(_) => {
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    return ok(SimTrace { events: ev, faults: fl, deadlock: dl, overflow: ov, mask_str: ms, fired_json: fj })
+                }
+            }
+        }
+        i -= 1
+    }
+    return ok(empty_trace())
+}
+
+fn run_sim_once(bin_path: read Bytes, idx: Int, seed: u64, faults: read Bytes, rate: Int, has_mask: Bool, mask_val: u64, has_me: Bool, max_events: Int, has_mfb: Bool, max_file_bytes: Int) -> Result(SimRunRes, Int) with Process {
+    var popts = try list_new(Bytes, 8)
+    _ = try list_push(inout popts, "timeout_ms=30000")
+    let seed_hex = try u64_to_hex(seed)
+    _ = try list_push(inout popts, try CliUtil.concat2("env:RAIN_SIM_SEED=", read seed_hex))
+    _ = try list_push(inout popts, try CliUtil.concat2("env:RAIN_SIM_FAULTS=", read faults))
+    let rate_s = try CliUtil.int_to_bytes(rate)
+    _ = try list_push(inout popts, try CliUtil.concat2("env:RAIN_SIM_RATE=", read rate_s))
+    if has_mask {
+        let mh = try u64_to_hex(mask_val)
+        _ = try list_push(inout popts, try CliUtil.concat2("env:RAIN_SIM_FAULT_MASK=", read mh))
+    } else {
+        _ = try list_push(inout popts, "unset:RAIN_SIM_FAULT_MASK")
+    }
+    if has_me {
+        let mes = try CliUtil.int_to_bytes(max_events)
+        _ = try list_push(inout popts, try CliUtil.concat2("env:RAIN_SIM_MAX_EVENTS=", read mes))
+    } else {
+        _ = try list_push(inout popts, "unset:RAIN_SIM_MAX_EVENTS")
+    }
+    if has_mfb {
+        let mfbs = try CliUtil.int_to_bytes(max_file_bytes)
+        _ = try list_push(inout popts, try CliUtil.concat2("env:RAIN_SIM_MAX_FILE_BYTES=", read mfbs))
+    } else {
+        _ = try list_push(inout popts, "unset:RAIN_SIM_MAX_FILE_BYTES")
+    }
+    var empty_args = try list_new(Bytes, 1)
+    var ob = try buf_new(256)
+    var eb = try buf_new(256)
+    match proc_run_ex(read bin_path, read empty_args, read popts, "", inout ob, inout eb) {
+        err(e) => {
+            let os = try CliUtil.buf_to_bytes(read ob)
+            let es = try CliUtil.buf_to_bytes(read eb)
+            if e == 11 {
+                var tr = try parse_trace(read es)
+                tr.deadlock = true
+                return ok(SimRunRes { idx: idx, seed: seed, ok_res: false, rc: -9, stdout_s: os, stderr_s: es, trace: tr })
+            }
+            return err(e)
+        }
+        ok(rc) => {
+            let os = try CliUtil.buf_to_bytes(read ob)
+            let es = try CliUtil.buf_to_bytes(read eb)
+            var tr = try parse_trace(read es)
+            let is_ov = tr.overflow or rc == 98
+            if is_ov {
+                tr.overflow = true
+            }
+            let ok_r = rc == 0 and not is_ov
+            return ok(SimRunRes { idx: idx, seed: seed, ok_res: ok_r, rc: rc, stdout_s: os, stderr_s: es, trace: tr })
+        }
+    }
+}
+
+fn failure_signature(r: read SimRunRes) -> Result(FailSig, Int) {
+    let dl = r.trace.deadlock
+    let ov = r.trace.overflow or r.rc == 98
+    var sig_line: Bytes = ""
+    let elines = try CliUtil.split_byte(read r.stderr_s, 10)
+    var i = 0
+    while i < list_len(read elines) {
+        let s = try CliUtil.bytes_trim(read elines[i])
+        if CliUtil.bytes_contains(read s, "RAIN_PANIC") or CliUtil.bytes_contains(read s, "FAIL") or CliUtil.bytes_contains(read s, "AddressSanitizer") {
+            sig_line = s
+            break
+        }
+        i += 1
+    }
+    if bytes_len(read sig_line) == 0 {
+        let otr = try CliUtil.bytes_trim(read r.stdout_s)
+        if bytes_len(read otr) > 0 {
+            let sl = try bytes_slice(read otr, 0, bytes_len(read otr))
+            match Json.parse(sl) {
+                ok(doc) => {
+                    defer Json.free_doc(take doc)
+                    let rt = Json.root_idx(read doc)
+                    match Json.obj_get(read doc, rt, "tests") {
+                        ok(tidx) => {
+                            let nt = match Json.arr_len(read doc, tidx) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield 0
+                                }
+                            }
+                            var fb = try buf_new(128)
+                            var first = true
+                            var ti = 0
+                            while ti < nt {
+                                match Json.arr_get(read doc, tidx, ti) {
+                                    ok(item) => {
+                                        if not jbool(read doc, item, "ok", true) {
+                                            if not first {
+                                                _ = buf_push_byte(inout fb, 44)
+                                            }
+                                            first = false
+                                            let nm = match jstr(read doc, item, "name", "") {
+                                                ok(v) => {
+                                                    yield v
+                                                }
+                                                err(_) => {
+                                                    yield ""
+                                                }
+                                            }
+                                            let ln = jint(read doc, item, "line", 0)
+                                            let cd = jint(read doc, item, "code", 0)
+                                            _ = buf_append_bytes(inout fb, read nm)
+                                            _ = buf_push_byte(inout fb, 58)
+                                            _ = buf_append_int(inout fb, ln)
+                                            _ = buf_push_byte(inout fb, 58)
+                                            _ = buf_append_int(inout fb, cd)
+                                        }
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                                ti += 1
+                            }
+                            sig_line = try CliUtil.buf_to_bytes(read fb)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+    }
+    return ok(FailSig { rc: r.rc, deadlock: dl, overflow: ov, sig_line: sig_line })
+}
+
+fn sig_eq(a: read FailSig, b: read FailSig) -> Bool {
+    return a.rc == b.rc and a.deadlock == b.deadlock and a.overflow == b.overflow and bytes_eq(read a.sig_line, read b.sig_line)
+}
+
+struct ShrinkRes {
+    min_mask: u64,
+    trace: SimTrace,
+    steps: Int
+}
+
+fn bits_to_mask(bits: read List(Int)) -> u64 {
+    var acc = u64(0)
+    var i = 0
+    while i < list_len(read bits) {
+        let b = bits[i]
+        if b >= 0 and b < 64 {
+            acc = acc | (u64(1) << u64(b))
+        }
+        i += 1
+    }
+    return acc
+}
+
+fn shrink_fault_mask(bin_path: read Bytes, seed: u64, faults: read Bytes, rate: Int, init_mask: u64, has_me: Bool, max_events: Int, has_mfb: Bool, max_file_bytes: Int) -> Result(ShrinkRes, Int) with Process {
+    var cur_mask = init_mask
+    var steps = 0
+    let r0 = try run_sim_once(read bin_path, 0, seed, read faults, rate, true, cur_mask, has_me, max_events, has_mfb, max_file_bytes)
+    steps = try add_checked(steps, 1)
+    if r0.ok_res {
+        return ok(ShrinkRes { min_mask: init_mask, trace: r0.trace, steps: steps })
+    }
+    let sig0 = try failure_signature(read r0)
+    var best_trace = try clone_trace(read r0.trace)
+    let rz = try run_sim_once(read bin_path, 0, seed, read faults, rate, true, u64(0), has_me, max_events, has_mfb, max_file_bytes)
+    steps = try add_checked(steps, 1)
+    let sigz = try failure_signature(read rz)
+    if not rz.ok_res and sig_eq(read sigz, read sig0) {
+        return ok(ShrinkRes { min_mask: u64(0), trace: rz.trace, steps: steps })
+    }
+    var bits = try list_new(Int, 64)
+    var bi = 0
+    while bi < 64 {
+        if (cur_mask & (u64(1) << u64(bi))) != u64(0) {
+            _ = try list_push(inout bits, bi)
+        }
+        bi += 1
+    }
+    var n = 2
+    while list_len(read bits) > 1 {
+        if n < 2 {
+            n = 2
+        }
+        let blen = list_len(read bits)
+        var chunk_size = try div_checked(try add_checked(blen, try sub_checked(n, 1)), n)
+        if chunk_size < 1 {
+            chunk_size = 1
+        }
+        var reduced = false
+        var start = 0
+        while start >= 0 and start < blen {
+            let next_p = try add_checked(start, chunk_size)
+            let end_p = if next_p < blen {
+                yield next_p
+            } else {
+                yield blen
+            }
+            if end_p >= start and end_p - start < blen {
+                var sub = try list_new(Int, blen + 1)
+                var k = start
+                while k >= 0 and k < end_p and k < list_len(read bits) {
+                    _ = try list_push(inout sub, bits[k])
+                    k += 1
+                }
+                let cand = bits_to_mask(read sub)
+                let rcand = try run_sim_once(read bin_path, 0, seed, read faults, rate, true, cand, has_me, max_events, has_mfb, max_file_bytes)
+                steps = try add_checked(steps, 1)
+                let csig = try failure_signature(read rcand)
+                if not rcand.ok_res and sig_eq(read csig, read sig0) {
+                    bits = sub
+                    cur_mask = cand
+                    best_trace = rcand.trace
+                    n = 2
+                    reduced = true
+                    break
+                }
+            }
+            start = next_p
+        }
+        if reduced {
+            continue
+        }
+        start = 0
+        while start >= 0 and start < blen {
+            let next_p = try add_checked(start, chunk_size)
+            let end_p = if next_p < blen {
+                yield next_p
+            } else {
+                yield blen
+            }
+            var comp = try list_new(Int, blen + 1)
+            var k = 0
+            while k < list_len(read bits) {
+                if k < start or k >= end_p {
+                    _ = try list_push(inout comp, bits[k])
+                }
+                k += 1
+            }
+            if list_len(read comp) > 0 {
+                let cand = bits_to_mask(read comp)
+                let rcand = try run_sim_once(read bin_path, 0, seed, read faults, rate, true, cand, has_me, max_events, has_mfb, max_file_bytes)
+                steps = try add_checked(steps, 1)
+                let csig = try failure_signature(read rcand)
+                if not rcand.ok_res and sig_eq(read csig, read sig0) {
+                    bits = comp
+                    cur_mask = cand
+                    best_trace = rcand.trace
+                    let n_dec = try sub_checked(n, 1)
+                    n = if n_dec > 2 {
+                        yield n_dec
+                    } else {
+                        yield 2
+                    }
+                    reduced = true
+                    break
+                }
+            }
+            start = next_p
+        }
+        if not reduced {
+            if n >= list_len(read bits) {
+                break
+            }
+            let n2 = try mul_checked(n, 2)
+            n = if n2 < list_len(read bits) {
+                yield n2
+            } else {
+                yield list_len(read bits)
+            }
+        }
+    }
+    return ok(ShrinkRes { min_mask: cur_mask, trace: best_trace, steps: steps })
+}
+
+fn is_valid_fault_tok(t: read Bytes) -> Bool {
+    return bytes_eq(read t, "net") or bytes_eq(read t, "files") or bytes_eq(read t, "clock") or bytes_eq(read t, "oom") or bytes_eq(read t, "sched") or bytes_eq(read t, "crash") or bytes_eq(read t, "all") or bytes_eq(read t, "none")
+}
+
+fn extract_stderr_snippet(err_b: read Bytes) -> Result(Bytes, Int) {
+    let lines = try CliUtil.split_byte(read err_b, 10)
+    var b = try buf_new(256)
+    var first = true
+    var i = 0
+    while i < list_len(read lines) {
+        let tr = try CliUtil.bytes_trim(read lines[i])
+        if bytes_len(read tr) > 0 and not CliUtil.bytes_starts_with(read lines[i], "RAIN_SIM_TRACE:") {
+            if not first {
+                try buf_push_byte(inout b, 10)
+            }
+            first = false
+            try buf_append_bytes(inout b, read lines[i])
+        }
+        i += 1
+    }
+    let j0 = try CliUtil.buf_to_bytes(read b)
+    let j = try CliUtil.bytes_trim(read j0)
+    let jl = bytes_len(read j)
+    let cut = if jl > 500 {
+        yield 500
+    } else {
+        yield jl
+    }
+    return CliUtil.bytes_sub(read j, 0, cut)
+}
+
+fn sim_fail(as_json: Bool, msg: read Bytes, rc: Int) -> Int with Stdio {
+    if as_json {
+        match buf_new(128) {
+            ok(jb0) => {
+                var jb = jb0
+                _ = buf_append_slice(inout jb, str_slice("{\"ok\":false,\"error\":"))
+                _ = CliUtil.append_json_str(inout jb, read msg)
+                _ = buf_push_byte(inout jb, 125)
+                match CliUtil.buf_to_bytes(read jb) {
+                    ok(s) => {
+                        CliUtil.println(read s)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    } else {
+        CliUtil.eprintln(read msg)
+    }
+    return rc
+}
+
+fn cmp_sim_res(a: read SimRunRes, b: read SimRunRes) -> Int {
+    if a.idx < b.idx {
+        return -1
+    }
+    if a.idx > b.idx {
+        return 1
+    }
+    return 0
+}
+
+fn clone_sim_res(src: read SimRunRes) -> Result(SimRunRes, Int) {
+    let tr_cp = try clone_trace(read src.trace)
+    let os_cp = try bytes_clone(read src.stdout_s)
+    let es_cp = try bytes_clone(read src.stderr_s)
+    return ok(SimRunRes { idx: src.idx, seed: src.seed, ok_res: src.ok_res, rc: src.rc, stdout_s: os_cp, stderr_s: es_cp, trace: tr_cp })
+}
+
+fn clone_sim_res_list(src: read List(SimRunRes)) -> Result(List(SimRunRes), Int) {
+    var out = try list_new(SimRunRes, list_len(read src) + 1)
+    var i = 0
+    while i < list_len(read src) {
+        _ = try list_push(inout out, try clone_sim_res(read src[i]))
+        i += 1
+    }
+    return ok(out)
+}
+
+fn run_batch_parallel(bin_path: read Bytes, seeds: read List(u64), batch_start: Int, batch_len: Int, faults: read Bytes, rate: Int, has_mask: Bool, mask_val: u64, has_me: Bool, max_events: Int, has_mfb: Bool, max_file_bytes: Int) -> Result(List(SimRunRes), Int) with Process {
+    let cap = if batch_len > 0 and batch_len < 1000000 {
+        yield batch_len + 1
+    } else {
+        yield 16
+    }
+    with cown results = try list_new(SimRunRes, cap) {
+        scope {
+            var bi = 0
+            while bi < batch_len {
+                let sidx = try add_checked(batch_start, bi)
+                if sidx >= 0 and sidx < list_len(read seeds) {
+                    let s_val = seeds[sidx]
+                    let bp_cp = try bytes_clone(read bin_path)
+                    let fl_cp = try bytes_clone(read faults)
+                    spawn [results, take bp_cp, take fl_cp, sidx, s_val, rate, has_mask, mask_val, has_me, max_events, has_mfb, max_file_bytes] {
+                        match run_sim_once(read bp_cp, sidx, s_val, read fl_cp, rate, has_mask, mask_val, has_me, max_events, has_mfb, max_file_bytes) {
+                            ok(rec) => {
+                                when (inout results) {
+                                    match clone_sim_res(read rec) {
+                                        ok(cp) => {
+                                            _ = list_push(inout results, take cp)
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                }
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                }
+                bi += 1
+            }
+        }
+        let out_res = when (read results) {
+            yield clone_sim_res_list(read results)
+        }
+        var out = try out_res
+        Sort.sort_by(inout out, cmp_sim_res)
+        return ok(out)
+    }
+}
+
+pub fn cmd_sim(layout: read RainLayout, args: read List(Bytes)) -> Int with Files, Env, Process, Stdio, Clock {
+    var as_json = false
+    var i = 0
+    while i < list_len(read args) {
+        if bytes_eq(read args[i], "--json") {
+            as_json = true
+        }
+        i += 1
+    }
+    var seeds_cnt = 50
+    var has_seed = false
+    var seed_val = u64(0)
+    var has_mask = false
+    var mask_val = u64(0)
+    var faults: Bytes = "net,files,clock,oom,sched,crash"
+    var rate = 20
+    var jobs = 1
+    var mode: Bytes = "auto"
+    var do_shrink = false
+    var sanitize = false
+    var file_arg: Bytes = ""
+    var ffi_manifest: Bytes = ""
+    var has_me = false
+    var max_events = 4096
+    var has_mfb = false
+    var max_file_bytes = 65536
+    i = 0
+    while i < list_len(read args) {
+        let a = match bytes_clone(read args[i]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let is_val_flag = bytes_eq(read a, "--seeds") or bytes_eq(read a, "--seed") or bytes_eq(read a, "--mask") or bytes_eq(read a, "--faults") or bytes_eq(read a, "--rate") or bytes_eq(read a, "--jobs") or bytes_eq(read a, "--mode") or bytes_eq(read a, "--ffi") or bytes_eq(read a, "--max-events") or bytes_eq(read a, "--max-file-bytes")
+        if is_val_flag {
+            if i + 1 >= list_len(read args) {
+                let m = match CliUtil.concat2("rain sim error: missing value for ", read a) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield "rain sim error: missing value"
+                    }
+                }
+                return sim_fail(as_json, read m, 2)
+            }
+            let val = match bytes_clone(read args[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            if bytes_eq(read a, "--seeds") {
+                seeds_cnt = match parse_int_auto(read val) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return sim_fail(as_json, "rain sim error: invalid --seeds", 2)
+                    }
+                }
+            } else if bytes_eq(read a, "--seed") {
+                seed_val = match parse_u64_auto(read val) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return sim_fail(as_json, "rain sim error: invalid --seed", 2)
+                    }
+                }
+                has_seed = true
+            } else if bytes_eq(read a, "--mask") {
+                mask_val = match parse_u64_auto(read val) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return sim_fail(as_json, "rain sim error: invalid --mask", 2)
+                    }
+                }
+                has_mask = true
+            } else if bytes_eq(read a, "--faults") {
+                faults = val
+            } else if bytes_eq(read a, "--rate") {
+                rate = match parse_int_auto(read val) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return sim_fail(as_json, "rain sim error: invalid --rate", 2)
+                    }
+                }
+            } else if bytes_eq(read a, "--max-events") {
+                max_events = match parse_int_auto(read val) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return sim_fail(as_json, "rain sim error: invalid --max-events", 2)
+                    }
+                }
+                has_me = true
+            } else if bytes_eq(read a, "--max-file-bytes") {
+                max_file_bytes = match parse_int_auto(read val) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return sim_fail(as_json, "rain sim error: invalid --max-file-bytes", 2)
+                    }
+                }
+                has_mfb = true
+            } else if bytes_eq(read a, "--jobs") {
+                if bytes_eq(read val, "0") or bytes_eq(read val, "auto") {
+                    let cpus = env_cpu_count()
+                    jobs = if cpus > 0 {
+                        yield cpus
+                    } else {
+                        yield 1
+                    }
+                } else {
+                    let jv = match parse_int_auto(read val) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            return sim_fail(as_json, "rain sim error: invalid --jobs", 2)
+                        }
+                    }
+                    if jv < 0 {
+                        return sim_fail(as_json, "rain sim error: --jobs must be >= 0 or 'auto'", 2)
+                    }
+                    jobs = jv
+                }
+            } else if bytes_eq(read a, "--mode") {
+                if not bytes_eq(read val, "auto") and not bytes_eq(read val, "test") and not bytes_eq(read val, "run") and not bytes_eq(read val, "bin") {
+                    let m = match CliUtil.concat3("rain sim error: invalid --mode '", read val, "' (use auto|test|run|bin)") {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "invalid --mode"
+                        }
+                    }
+                    return sim_fail(as_json, read m, 2)
+                }
+                mode = val
+            } else if bytes_eq(read a, "--ffi") {
+                ffi_manifest = val
+            }
+            i += 2
+        } else if bytes_eq(read a, "--shrink") {
+            do_shrink = true
+            i += 1
+        } else if bytes_eq(read a, "--sanitize") {
+            sanitize = true
+            i += 1
+        } else if bytes_eq(read a, "--json") {
+            as_json = true
+            i += 1
+        } else if CliUtil.bytes_starts_with(read a, "--") {
+            let m = match CliUtil.concat2("rain sim error: unknown flag: ", read a) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "unknown flag"
+                }
+            }
+            return sim_fail(as_json, read m, 2)
+        } else {
+            file_arg = a
+            i += 1
+        }
+    }
+    if seeds_cnt <= 0 {
+        return sim_fail(as_json, "rain sim error: --seeds must be >= 1", 2)
+    }
+    if rate < 0 or rate > 100 {
+        return sim_fail(as_json, "rain sim error: --rate must be between 0 and 100", 2)
+    }
+    if has_me and (max_events < 64 or max_events > 262144) {
+        return sim_fail(as_json, "rain sim error: --max-events must be between 64 and 262144", 2)
+    }
+    if has_mfb and (max_file_bytes < 1024 or max_file_bytes > 268435456) {
+        return sim_fail(as_json, "rain sim error: --max-file-bytes must be between 1024 and 268435456", 2)
+    }
+    let ftoks = match CliUtil.split_byte(read faults, 44) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var valid_cnt = 0
+    i = 0
+    while i < list_len(read ftoks) {
+        let t = match CliUtil.bytes_trim(read ftoks[i]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield ""
+            }
+        }
+        if bytes_len(read t) > 0 {
+            if not is_valid_fault_tok(read t) {
+                let m = match CliUtil.concat3("rain sim error: unknown --faults token '", read t, "'") {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield "unknown --faults token"
+                    }
+                }
+                return sim_fail(as_json, read m, 2)
+            }
+            valid_cnt = match add_checked(valid_cnt, 1) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+        }
+        i += 1
+    }
+    if valid_cnt == 0 {
+        return sim_fail(as_json, "rain sim error: --faults cannot be empty", 2)
+    }
+    if bytes_len(read file_arg) == 0 {
+        match CliPkg.default_project_entry(false) {
+            ok(ent) => {
+                file_arg = ent
+            }
+            err(_) => {
+            }
+        }
+    }
+    if bytes_len(read file_arg) == 0 {
+        return sim_fail(as_json, "usage: rain sim [--seeds N] [--seed HEX] [--mask HEX] [--faults LIST] [--rate PCT] [--max-events N] [--max-file-bytes N] [--jobs N] [--mode auto|test|run|bin] [--shrink] [--sanitize] [--json] [--ffi MANIFEST] FILE", 2)
+    }
+    if not CliUtil.is_file(read file_arg) {
+        let m = match CliUtil.concat2("rain sim: file not found: ", read file_arg) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "rain sim: file not found"
+            }
+        }
+        return sim_fail(as_json, read m, 1)
+    }
+    var entry_mode: Bytes = "bin"
+    if bytes_eq(read mode, "auto") {
+        let raw_src = match file_read(read file_arg) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield ""
+            }
+        }
+        if has_test_decl_text(read raw_src) {
+            entry_mode = "test"
+        }
+    } else if bytes_eq(read mode, "test") {
+        entry_mode = "test"
+    }
+    let rainc = match CliCache.ensure_rainc(read layout, sanitize) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return sim_fail(as_json, "rain sim: failed to locate rainc", 1)
+        }
+    }
+    let bin_path = match CliBuild.build_rain_target(read layout, read rainc, read file_arg, read entry_mode, false, sanitize, read ffi_manifest, true, false, "native", "generic") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return sim_fail(as_json, "rain sim: build failed", 1)
+        }
+    }
+    let scap = if has_seed {
+        yield 1
+    } else if seeds_cnt < 10000000 {
+        yield seeds_cnt + 1
+    } else {
+        yield seeds_cnt
+    }
+    var seed_list = match list_new(u64, scap) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if has_seed {
+        _ = list_push(inout seed_list, seed_val)
+    } else {
+        let base = u64(0x5241494e00000001)
+        var si = 0
+        while si < seeds_cnt {
+            _ = list_push(inout seed_list, base +% u64(si))
+            si += 1
+        }
+    }
+    var passed = 0
+    var failed = 0
+    var overflows = 0
+    var total_events = 0
+    var total_faults = 0
+    var has_fail = false
+    var fail_seed = u64(0)
+    var fail_rc = 0
+    var fail_dl = false
+    var fail_ov = false
+    var fail_mask: Bytes = "0x0"
+    var fail_fired: Bytes = "[]"
+    var fail_out: Bytes = ""
+    var fail_err: Bytes = ""
+    var has_shrunk = false
+    var sh_orig_mask: Bytes = "0x0"
+    var sh_min_mask: Bytes = "0x0"
+    var sh_min_cnt = 0
+    var sh_steps = 0
+    var sh_fired: Bytes = "[]"
+    var sh_replay: Bytes = ""
+    let slen = list_len(read seed_list)
+    var pos = 0
+    while pos >= 0 and pos < slen and not has_fail {
+        if jobs > 1 and slen - pos > 1 {
+            let rem = slen - pos
+            let bsz = if rem < jobs {
+                yield rem
+            } else {
+                yield jobs
+            }
+            let batch = match run_batch_parallel(read bin_path, read seed_list, pos, bsz, read faults, rate, has_mask, mask_val, has_me, max_events, has_mfb, max_file_bytes) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            var bi = 0
+            while bi < list_len(read batch) {
+                total_events = match add_checked(total_events, batch[bi].trace.events) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield total_events
+                    }
+                }
+                total_faults = match add_checked(total_faults, batch[bi].trace.faults) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield total_faults
+                    }
+                }
+                if batch[bi].ok_res {
+                    passed = match add_checked(passed, 1) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield passed
+                        }
+                    }
+                } else {
+                    failed = match add_checked(failed, 1) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield failed
+                        }
+                    }
+                    let is_ov = batch[bi].trace.overflow or batch[bi].rc == 98
+                    if is_ov {
+                        overflows = match add_checked(overflows, 1) {
+                            ok(v) => {
+                                yield v
+                            }
+                            err(_) => {
+                                yield overflows
+                            }
+                        }
+                    }
+                    has_fail = true
+                    fail_seed = batch[bi].seed
+                    fail_rc = batch[bi].rc
+                    fail_dl = batch[bi].trace.deadlock
+                    fail_ov = is_ov
+                    fail_mask = match bytes_clone(read batch[bi].trace.mask_str) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "0x0"
+                        }
+                    }
+                    fail_fired = match bytes_clone(read batch[bi].trace.fired_json) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "[]"
+                        }
+                    }
+                    fail_out = match CliUtil.bytes_trim(read batch[bi].stdout_s) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield ""
+                        }
+                    }
+                    fail_err = match extract_stderr_snippet(read batch[bi].stderr_s) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield ""
+                        }
+                    }
+                    break
+                }
+                bi += 1
+            }
+            pos = match add_checked(pos, bsz) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield slen
+                }
+            }
+        } else {
+            let r = match run_sim_once(read bin_path, pos, seed_list[pos], read faults, rate, has_mask, mask_val, has_me, max_events, has_mfb, max_file_bytes) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            total_events = match add_checked(total_events, r.trace.events) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield total_events
+                }
+            }
+            total_faults = match add_checked(total_faults, r.trace.faults) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield total_faults
+                }
+            }
+            if r.ok_res {
+                passed = match add_checked(passed, 1) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield passed
+                    }
+                }
+            } else {
+                failed = match add_checked(failed, 1) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield failed
+                    }
+                }
+                let is_ov = r.trace.overflow or r.rc == 98
+                if is_ov {
+                    overflows = match add_checked(overflows, 1) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield overflows
+                        }
+                    }
+                }
+                has_fail = true
+                fail_seed = r.seed
+                fail_rc = r.rc
+                fail_dl = r.trace.deadlock
+                fail_ov = is_ov
+                fail_mask = r.trace.mask_str
+                fail_fired = r.trace.fired_json
+                fail_out = match CliUtil.bytes_trim(read r.stdout_s) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield ""
+                    }
+                }
+                fail_err = match extract_stderr_snippet(read r.stderr_s) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield ""
+                    }
+                }
+                break
+            }
+            pos += 1
+        }
+    }
+    if has_fail and do_shrink and not has_mask and not fail_ov {
+        let raw_mask = match parse_u64_auto(read fail_mask) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield u64(0)
+            }
+        }
+        if raw_mask != u64(0) {
+            match shrink_fault_mask(read bin_path, fail_seed, read faults, rate, raw_mask, has_me, max_events, has_mfb, max_file_bytes) {
+                ok(sr) => {
+                    has_shrunk = true
+                    sh_orig_mask = match u64_to_hex(raw_mask) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "0x0"
+                        }
+                    }
+                    sh_min_mask = match u64_to_hex(sr.min_mask) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "0x0"
+                        }
+                    }
+                    sh_min_cnt = popcount_u64(sr.min_mask)
+                    sh_steps = sr.steps
+                    sh_fired = sr.trace.fired_json
+                    let fsh = match u64_to_hex(fail_seed) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "0x0"
+                        }
+                    }
+                    match buf_new(256) {
+                        ok(rb0) => {
+                            var rb = rb0
+                            _ = buf_append_slice(inout rb, str_slice("rain sim --seed "))
+                            _ = buf_append_bytes(inout rb, read fsh)
+                            _ = buf_append_slice(inout rb, str_slice(" --mask "))
+                            _ = buf_append_bytes(inout rb, read sh_min_mask)
+                            _ = buf_append_slice(inout rb, str_slice(" --faults "))
+                            _ = buf_append_bytes(inout rb, read faults)
+                            _ = buf_append_slice(inout rb, str_slice(" --rate "))
+                            _ = buf_append_int(inout rb, rate)
+                            if has_me {
+                                _ = buf_append_slice(inout rb, str_slice(" --max-events "))
+                                _ = buf_append_int(inout rb, max_events)
+                            }
+                            if has_mfb {
+                                _ = buf_append_slice(inout rb, str_slice(" --max-file-bytes "))
+                                _ = buf_append_int(inout rb, max_file_bytes)
+                            }
+                            _ = buf_append_slice(inout rb, str_slice(" --mode "))
+                            _ = buf_append_bytes(inout rb, read entry_mode)
+                            if bytes_len(read ffi_manifest) > 0 {
+                                _ = buf_append_slice(inout rb, str_slice(" --ffi "))
+                                _ = buf_append_bytes(inout rb, read ffi_manifest)
+                            }
+                            _ = buf_push_byte(inout rb, 32)
+                            _ = buf_append_bytes(inout rb, read file_arg)
+                            sh_replay = match CliUtil.buf_to_bytes(read rb) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield ""
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+    }
+    let seeds_run = match add_checked(passed, failed) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield 0
+        }
+    }
+    let ok_all = failed == 0
+    if as_json {
+        var jb = match buf_new(512) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let ok_sl = if ok_all {
+            yield str_slice("true")
+        } else {
+            yield str_slice("false")
+        }
+        _ = buf_append_slice(inout jb, str_slice("{\"ok\":"))
+        _ = buf_append_slice(inout jb, ok_sl)
+        _ = buf_append_slice(inout jb, str_slice(",\"file\":"))
+        _ = CliUtil.append_json_str(inout jb, read file_arg)
+        _ = buf_append_slice(inout jb, str_slice(",\"mode\":"))
+        _ = CliUtil.append_json_str(inout jb, read entry_mode)
+        _ = buf_append_slice(inout jb, str_slice(",\"faults\":"))
+        _ = CliUtil.append_json_str(inout jb, read faults)
+        _ = buf_append_slice(inout jb, str_slice(",\"rate\":"))
+        _ = buf_append_int(inout jb, rate)
+        _ = buf_append_slice(inout jb, str_slice(",\"max_events\":"))
+        _ = buf_append_int(inout jb, max_events)
+        _ = buf_append_slice(inout jb, str_slice(",\"max_file_bytes\":"))
+        _ = buf_append_int(inout jb, max_file_bytes)
+        _ = buf_append_slice(inout jb, str_slice(",\"seeds_run\":"))
+        _ = buf_append_int(inout jb, seeds_run)
+        _ = buf_append_slice(inout jb, str_slice(",\"passed\":"))
+        _ = buf_append_int(inout jb, passed)
+        _ = buf_append_slice(inout jb, str_slice(",\"failed\":"))
+        _ = buf_append_int(inout jb, failed)
+        _ = buf_append_slice(inout jb, str_slice(",\"overflows\":"))
+        _ = buf_append_int(inout jb, overflows)
+        _ = buf_append_slice(inout jb, str_slice(",\"events_observed\":"))
+        _ = buf_append_int(inout jb, total_events)
+        _ = buf_append_slice(inout jb, str_slice(",\"faults_injected\":"))
+        _ = buf_append_int(inout jb, total_faults)
+        _ = buf_append_slice(inout jb, str_slice(",\"first_failure\":"))
+        if has_fail {
+            let fsh = match u64_to_hex(fail_seed) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "0x0"
+                }
+            }
+            let dl_sl = if fail_dl {
+                yield str_slice("true")
+            } else {
+                yield str_slice("false")
+            }
+            let ov_sl = if fail_ov {
+                yield str_slice("true")
+            } else {
+                yield str_slice("false")
+            }
+            _ = buf_append_slice(inout jb, str_slice("{\"seed\":"))
+            _ = CliUtil.append_json_str(inout jb, read fsh)
+            _ = buf_append_slice(inout jb, str_slice(",\"rc\":"))
+            _ = buf_append_int(inout jb, fail_rc)
+            _ = buf_append_slice(inout jb, str_slice(",\"deadlock\":"))
+            _ = buf_append_slice(inout jb, dl_sl)
+            _ = buf_append_slice(inout jb, str_slice(",\"overflow\":"))
+            _ = buf_append_slice(inout jb, ov_sl)
+            _ = buf_append_slice(inout jb, str_slice(",\"mask\":"))
+            _ = CliUtil.append_json_str(inout jb, read fail_mask)
+            _ = buf_append_slice(inout jb, str_slice(",\"fired\":"))
+            _ = buf_append_bytes(inout jb, read fail_fired)
+            _ = buf_append_slice(inout jb, str_slice(",\"stdout\":"))
+            _ = CliUtil.append_json_str(inout jb, read fail_out)
+            _ = buf_append_slice(inout jb, str_slice(",\"stderr\":"))
+            _ = CliUtil.append_json_str(inout jb, read fail_err)
+            _ = buf_push_byte(inout jb, 125)
+        } else {
+            _ = buf_append_slice(inout jb, str_slice("null"))
+        }
+        _ = buf_append_slice(inout jb, str_slice(",\"shrunk\":"))
+        if has_shrunk {
+            let fsh = match u64_to_hex(fail_seed) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "0x0"
+                }
+            }
+            _ = buf_append_slice(inout jb, str_slice("{\"seed\":"))
+            _ = CliUtil.append_json_str(inout jb, read fsh)
+            _ = buf_append_slice(inout jb, str_slice(",\"original_mask\":"))
+            _ = CliUtil.append_json_str(inout jb, read sh_orig_mask)
+            _ = buf_append_slice(inout jb, str_slice(",\"minimal_mask\":"))
+            _ = CliUtil.append_json_str(inout jb, read sh_min_mask)
+            _ = buf_append_slice(inout jb, str_slice(",\"minimal_fault_count\":"))
+            _ = buf_append_int(inout jb, sh_min_cnt)
+            _ = buf_append_slice(inout jb, str_slice(",\"shrink_steps\":"))
+            _ = buf_append_int(inout jb, sh_steps)
+            _ = buf_append_slice(inout jb, str_slice(",\"fired\":"))
+            _ = buf_append_bytes(inout jb, read sh_fired)
+            _ = buf_append_slice(inout jb, str_slice(",\"replay_cmd\":"))
+            _ = CliUtil.append_json_str(inout jb, read sh_replay)
+            _ = buf_push_byte(inout jb, 125)
+        } else {
+            _ = buf_append_slice(inout jb, str_slice("null"))
+        }
+        _ = buf_push_byte(inout jb, 125)
+        match CliUtil.buf_to_bytes(read jb) {
+            ok(s) => {
+                CliUtil.println(read s)
+            }
+            err(_) => {
+            }
+        }
+    } else {
+        match buf_new(192) {
+            ok(ob0) => {
+                var ob = ob0
+                let st_sl = if ok_all {
+                    yield str_slice("PASS [rain sim] ")
+                } else {
+                    yield str_slice("FAIL [rain sim] ")
+                }
+                _ = buf_append_slice(inout ob, st_sl)
+                _ = buf_append_bytes(inout ob, read file_arg)
+                _ = buf_append_slice(inout ob, str_slice(": "))
+                _ = buf_append_int(inout ob, passed)
+                _ = buf_push_byte(inout ob, 47)
+                _ = buf_append_int(inout ob, seeds_run)
+                _ = buf_append_slice(inout ob, str_slice(" seeds passed (events="))
+                _ = buf_append_int(inout ob, total_events)
+                _ = buf_append_slice(inout ob, str_slice(", faults_injected="))
+                _ = buf_append_int(inout ob, total_faults)
+                _ = buf_push_byte(inout ob, 41)
+                match CliUtil.buf_to_bytes(read ob) {
+                    ok(s) => {
+                        CliUtil.println(read s)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+        if has_fail {
+            let fsh = match u64_to_hex(fail_seed) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "0x0"
+                }
+            }
+            if fail_dl {
+                match buf_new(96) {
+                    ok(db0) => {
+                        var db = db0
+                        _ = buf_append_slice(inout db, str_slice("DEADLOCK DETECTED on seed "))
+                        _ = buf_append_bytes(inout db, read fsh)
+                        _ = buf_append_slice(inout db, str_slice(" (rc="))
+                        _ = buf_append_int(inout db, fail_rc)
+                        _ = buf_push_byte(inout db, 41)
+                        match CliUtil.buf_to_bytes(read db) {
+                            ok(s) => {
+                                CliUtil.println(read s)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            if fail_ov {
+                match buf_new(96) {
+                    ok(db0) => {
+                        var db = db0
+                        _ = buf_append_slice(inout db, str_slice("SIM EVENT OVERFLOW on seed "))
+                        _ = buf_append_bytes(inout db, read fsh)
+                        _ = buf_append_slice(inout db, str_slice(" (rc="))
+                        _ = buf_append_int(inout db, fail_rc)
+                        _ = buf_push_byte(inout db, 41)
+                        match CliUtil.buf_to_bytes(read db) {
+                            ok(s) => {
+                                CliUtil.println(read s)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            if bytes_len(read fail_err) > 0 {
+                match buf_new(192) {
+                    ok(eb0) => {
+                        var eb = eb0
+                        _ = buf_append_slice(inout eb, str_slice("STDERR ("))
+                        _ = buf_append_bytes(inout eb, read fsh)
+                        _ = buf_append_slice(inout eb, str_slice("): "))
+                        _ = buf_append_bytes(inout eb, read fail_err)
+                        match CliUtil.buf_to_bytes(read eb) {
+                            ok(s) => {
+                                CliUtil.println(read s)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+        }
+        if has_shrunk {
+            match buf_new(256) {
+                ok(sb0) => {
+                    var sb = sb0
+                    _ = buf_append_slice(inout sb, str_slice("SHRUNK "))
+                    _ = buf_append_bytes(inout sb, read sh_orig_mask)
+                    _ = buf_append_slice(inout sb, str_slice(" -> "))
+                    _ = buf_append_bytes(inout sb, read sh_min_mask)
+                    _ = buf_append_slice(inout sb, str_slice(" ("))
+                    _ = buf_append_int(inout sb, sh_min_cnt)
+                    _ = buf_append_slice(inout sb, str_slice(" fault(s) in "))
+                    _ = buf_append_int(inout sb, sh_steps)
+                    _ = buf_append_slice(inout sb, str_slice(" steps): "))
+                    _ = buf_append_bytes(inout sb, read sh_replay)
+                    match CliUtil.buf_to_bytes(read sb) {
+                        ok(s) => {
+                            CliUtil.println(read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+    }
+    if ok_all {
+        return 0
+    }
+    return 1
+}

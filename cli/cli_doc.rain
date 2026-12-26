@@ -1,0 +1,1637 @@
+module CliDoc
+
+import CliCache
+import CliGraph
+import CliInspect
+import CliLayout
+import CliPkg
+import CliToml
+import CliUtil
+import std.Json
+import std.Sort
+
+struct DocField {
+    name: Bytes,
+    typ: Bytes
+}
+
+struct DocVariant {
+    name: Bytes,
+    payload: List(Bytes)
+}
+
+struct DocMethod {
+    name: Bytes,
+    sig: Bytes,
+    has_effects: Bool,
+    effects: List(Bytes)
+}
+
+struct DocItem {
+    name: Bytes,
+    kind: Bytes,
+    line: Int,
+    sig: Bytes,
+    effects: List(Bytes),
+    is_extern: Bool,
+    is_cexp: Bool,
+    has_fields: Bool,
+    fields: List(DocField),
+    has_variants: Bool,
+    variants: List(DocVariant),
+    has_methods: Bool,
+    methods: List(DocMethod),
+    has_value: Bool,
+    value_json: Bytes,
+    value_str: Bytes
+}
+
+struct DocImpl {
+    tr_name: Bytes,
+    target: Bytes,
+    derived: Bool,
+    methods: List(DocMethod)
+}
+
+struct ModuleDoc {
+    mod_name: Bytes,
+    file_path: Bytes,
+    structs: List(DocItem),
+    enums: List(DocItem),
+    traits: List(DocItem),
+    consts: List(DocItem),
+    fns: List(DocItem),
+    impls: List(DocImpl)
+}
+
+fn jstr(doc: read JsonDoc, obj: Int, key: read Bytes) -> Result(Bytes, Int) {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JStr(v) => {
+                            return ok(v)
+                        }
+                        _ => {
+                            return ok("")
+                        }
+                    }
+                }
+                err(_) => {
+                    return ok("")
+                }
+            }
+        }
+        err(_) => {
+            return ok("")
+        }
+    }
+}
+
+fn jint(doc: read JsonDoc, obj: Int, key: read Bytes, def: Int) -> Int {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JInt(v) => {
+                            return v
+                        }
+                        _ => {
+                            return def
+                        }
+                    }
+                }
+                err(_) => {
+                    return def
+                }
+            }
+        }
+        err(_) => {
+            return def
+        }
+    }
+}
+
+fn jbool(doc: read JsonDoc, obj: Int, key: read Bytes, def: Bool) -> Bool {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JBool(v) => {
+                            return v
+                        }
+                        _ => {
+                            return def
+                        }
+                    }
+                }
+                err(_) => {
+                    return def
+                }
+            }
+        }
+        err(_) => {
+            return def
+        }
+    }
+}
+
+fn jstr_list(doc: read JsonDoc, obj: Int, key: read Bytes) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, 4)
+    let aidx = match Json.obj_get(read doc, obj, read key) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(out)
+        }
+    }
+    let n = match Json.arr_len(read doc, aidx) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(out)
+        }
+    }
+    var i = 0
+    while i < n {
+        let e = try map_err(Json.arr_get(read doc, aidx, i), |_| => 1)
+        match Json.get_node(read doc, e) {
+            ok(nv) => {
+                match nv {
+                    JsonVal.JStr(s) => {
+                        _ = try list_push(inout out, take s)
+                    }
+                    _ => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+        i += 1
+    }
+    return ok(out)
+}
+
+fn cmp_bytes(a: read Bytes, b: read Bytes) -> Int {
+    let na = bytes_len(read a)
+    let nb = bytes_len(read b)
+    var i = 0
+    while i < bytes_len(read a) and i < bytes_len(read b) {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+        i += 1
+    }
+    if na < nb {
+        return -1
+    }
+    if na > nb {
+        return 1
+    }
+    return 0
+}
+
+fn cmp_doc_item(a: read DocItem, b: read DocItem) -> Int {
+    if a.line < b.line {
+        return -1
+    }
+    if a.line > b.line {
+        return 1
+    }
+    return cmp_bytes(read a.name, read b.name)
+}
+
+fn cmp_doc_impl(a: read DocImpl, b: read DocImpl) -> Int {
+    let c = cmp_bytes(read a.target, read b.target)
+    if c != 0 {
+        return c
+    }
+    return cmp_bytes(read a.tr_name, read b.tr_name)
+}
+
+fn parse_doc_methods(doc: read JsonDoc, obj: Int) -> Result(List(DocMethod), Int) {
+    var out = try list_new(DocMethod, 4)
+    let midx = match Json.obj_get(read doc, obj, "methods") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(out)
+        }
+    }
+    let n = match Json.arr_len(read doc, midx) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(out)
+        }
+    }
+    var i = 0
+    while i < n {
+        let e = try map_err(Json.arr_get(read doc, midx, i), |_| => 1)
+        let nm = try jstr(read doc, e, "name")
+        let sg = try jstr(read doc, e, "signature")
+        let has_ef = match Json.obj_get(read doc, e, "effects") {
+            ok(_) => {
+                yield true
+            }
+            err(_) => {
+                yield false
+            }
+        }
+        let ef = if has_ef {
+            yield try jstr_list(read doc, e, "effects")
+        } else {
+            yield try list_new(Bytes, 1)
+        }
+        _ = try list_push(inout out, DocMethod { name: nm, sig: sg, has_effects: has_ef, effects: ef })
+        i += 1
+    }
+    return ok(out)
+}
+
+fn clone_str_list(src: read List(Bytes)) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, list_len(read src) + 1)
+    var i = 0
+    while i < list_len(read src) {
+        _ = try list_push(inout out, try bytes_clone(read src[i]))
+        i += 1
+    }
+    return ok(out)
+}
+
+fn clone_doc_methods(src: read List(DocMethod)) -> Result(List(DocMethod), Int) {
+    var out = try list_new(DocMethod, list_len(read src) + 1)
+    var i = 0
+    while i < list_len(read src) {
+        _ = try list_push(inout out, DocMethod { name: try bytes_clone(read src[i].name), sig: try bytes_clone(read src[i].sig), has_effects: src[i].has_effects, effects: try clone_str_list(read src[i].effects) })
+        i += 1
+    }
+    return ok(out)
+}
+
+fn clone_doc_fields(src: read List(DocField)) -> Result(List(DocField), Int) {
+    var out = try list_new(DocField, list_len(read src) + 1)
+    var i = 0
+    while i < list_len(read src) {
+        _ = try list_push(inout out, DocField { name: try bytes_clone(read src[i].name), typ: try bytes_clone(read src[i].typ) })
+        i += 1
+    }
+    return ok(out)
+}
+
+fn clone_doc_variants(src: read List(DocVariant)) -> Result(List(DocVariant), Int) {
+    var out = try list_new(DocVariant, list_len(read src) + 1)
+    var i = 0
+    while i < list_len(read src) {
+        _ = try list_push(inout out, DocVariant { name: try bytes_clone(read src[i].name), payload: try clone_str_list(read src[i].payload) })
+        i += 1
+    }
+    return ok(out)
+}
+
+fn clone_doc_item(it: read DocItem) -> Result(DocItem, Int) {
+    return ok(DocItem { name: try bytes_clone(read it.name), kind: try bytes_clone(read it.kind), line: it.line, sig: try bytes_clone(read it.sig), effects: try clone_str_list(read it.effects), is_extern: it.is_extern, is_cexp: it.is_cexp, has_fields: it.has_fields, fields: try clone_doc_fields(read it.fields), has_variants: it.has_variants, variants: try clone_doc_variants(read it.variants), has_methods: it.has_methods, methods: try clone_doc_methods(read it.methods), has_value: it.has_value, value_json: try bytes_clone(read it.value_json), value_str: try bytes_clone(read it.value_str) })
+}
+
+fn clone_doc_impl(im: read DocImpl) -> Result(DocImpl, Int) {
+    return ok(DocImpl { tr_name: try bytes_clone(read im.tr_name), target: try bytes_clone(read im.target), derived: im.derived, methods: try clone_doc_methods(read im.methods) })
+}
+
+struct BuildDocRes {
+    ok_res: Bool,
+    diags_json: Bytes,
+    raw_info: Bytes
+}
+
+fn build_module_doc(layout: read RainLayout, rainc: read Bytes, src_path: read Bytes, forbid_comments: Bool, out_mods: inout List(ModuleDoc)) -> Result(BuildDocRes, Int) with Files, Env, Process, Stdio, Clock {
+    let empty_bufs = try map_new(Bytes, Bytes, 1)
+    let info = try CliInspect.inspect_project(read layout, read rainc, read src_path, read empty_bufs, false, forbid_comments)
+    let sl = try bytes_slice(read info.raw_json, 0, bytes_len(read info.raw_json))
+    with jdoc = try map_err(Json.parse(sl), |_| => 1) {
+        let r = Json.root_idx(read jdoc)
+        if not info.ok_res {
+            var db = try buf_new(128)
+            match Json.obj_get(read jdoc, r, "diagnostics") {
+                ok(didx) => {
+                    try map_err(Json.stringify(read jdoc, didx, inout db), |_| => 1)
+                }
+                err(_) => {
+                    try buf_append_slice(inout db, str_slice("[]"))
+                }
+            }
+            return ok(BuildDocRes { ok_res: false, diags_json: try CliUtil.buf_to_bytes(read db), raw_info: info.raw_json })
+        }
+        var structs = try list_new(DocItem, 8)
+        var enums = try list_new(DocItem, 8)
+        var traits = try list_new(DocItem, 4)
+        var consts = try list_new(DocItem, 8)
+        var fns = try list_new(DocItem, 16)
+        match Json.obj_get(read jdoc, r, "symbols") {
+            ok(sidx) => {
+                let ns = match Json.arr_len(read jdoc, sidx) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+                var i = 0
+                while i < ns {
+                    let si = try map_err(Json.arr_get(read jdoc, sidx, i), |_| => 1)
+                    if jbool(read jdoc, si, "exported", false) {
+                        let kind = try jstr(read jdoc, si, "kind")
+                        let known_k = bytes_eq(read kind, "struct") or bytes_eq(read kind, "enum") or bytes_eq(read kind, "trait") or bytes_eq(read kind, "const") or bytes_eq(read kind, "function")
+                        if known_k {
+                            let nm = try jstr(read jdoc, si, "name")
+                            let ln = jint(read jdoc, si, "line", 1)
+                            let sg = try jstr(read jdoc, si, "signature")
+                            let effs = try jstr_list(read jdoc, si, "effects")
+                            let is_ext = jbool(read jdoc, si, "extern", false)
+                            let is_cx = jbool(read jdoc, si, "c_export", false)
+                            var has_f = false
+                            var flds = try list_new(DocField, 4)
+                            match Json.obj_get(read jdoc, si, "fields") {
+                                ok(fidx) => {
+                                    has_f = true
+                                    let nf = match Json.arr_len(read jdoc, fidx) {
+                                        ok(v) => {
+                                            yield v
+                                        }
+                                        err(_) => {
+                                            yield 0
+                                        }
+                                    }
+                                    var fi = 0
+                                    while fi < nf {
+                                        let fe = try map_err(Json.arr_get(read jdoc, fidx, fi), |_| => 1)
+                                        let fnm = try jstr(read jdoc, fe, "name")
+                                        let fty = try jstr(read jdoc, fe, "type")
+                                        _ = try list_push(inout flds, DocField { name: fnm, typ: fty })
+                                        fi += 1
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                            var has_v = false
+                            var vars = try list_new(DocVariant, 4)
+                            match Json.obj_get(read jdoc, si, "variants") {
+                                ok(vidx) => {
+                                    has_v = true
+                                    let nv = match Json.arr_len(read jdoc, vidx) {
+                                        ok(v) => {
+                                            yield v
+                                        }
+                                        err(_) => {
+                                            yield 0
+                                        }
+                                    }
+                                    var vi = 0
+                                    while vi < nv {
+                                        let ve = try map_err(Json.arr_get(read jdoc, vidx, vi), |_| => 1)
+                                        let vnm = try jstr(read jdoc, ve, "name")
+                                        let vpl = try jstr_list(read jdoc, ve, "payload")
+                                        _ = try list_push(inout vars, DocVariant { name: vnm, payload: vpl })
+                                        vi += 1
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                            var has_m = false
+                            var meths = try list_new(DocMethod, 4)
+                            match Json.obj_get(read jdoc, si, "methods") {
+                                ok(_) => {
+                                    has_m = true
+                                    meths = try parse_doc_methods(read jdoc, si)
+                                }
+                                err(_) => {
+                                }
+                            }
+                            var has_val = false
+                            var val_j: Bytes = ""
+                            var val_s: Bytes = ""
+                            match Json.obj_get(read jdoc, si, "value") {
+                                ok(validx) => {
+                                    has_val = true
+                                    var vb = try buf_new(32)
+                                    try map_err(Json.stringify(read jdoc, validx, inout vb), |_| => 1)
+                                    val_j = try CliUtil.buf_to_bytes(read vb)
+                                    match Json.get_node(read jdoc, validx) {
+                                        ok(nv) => {
+                                            match nv {
+                                                JsonVal.JStr(sv) => {
+                                                    val_s = sv
+                                                }
+                                                _ => {
+                                                    val_s = try bytes_clone(read val_j)
+                                                }
+                                            }
+                                        }
+                                        err(_) => {
+                                            val_s = try bytes_clone(read val_j)
+                                        }
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                            let item = DocItem { name: nm, kind: try bytes_clone(read kind), line: ln, sig: sg, effects: effs, is_extern: is_ext, is_cexp: is_cx, has_fields: has_f, fields: flds, has_variants: has_v, variants: vars, has_methods: has_m, methods: meths, has_value: has_val, value_json: val_j, value_str: val_s }
+                            if bytes_eq(read kind, "struct") {
+                                _ = try list_push(inout structs, take item)
+                            } else if bytes_eq(read kind, "enum") {
+                                _ = try list_push(inout enums, take item)
+                            } else if bytes_eq(read kind, "trait") {
+                                _ = try list_push(inout traits, take item)
+                            } else if bytes_eq(read kind, "const") {
+                                _ = try list_push(inout consts, take item)
+                            } else {
+                                _ = try list_push(inout fns, take item)
+                            }
+                        }
+                    }
+                    i += 1
+                }
+            }
+            err(_) => {
+            }
+        }
+        Sort.sort_by(inout structs, cmp_doc_item)
+        Sort.sort_by(inout enums, cmp_doc_item)
+        Sort.sort_by(inout traits, cmp_doc_item)
+        Sort.sort_by(inout consts, cmp_doc_item)
+        Sort.sort_by(inout fns, cmp_doc_item)
+        var impls = try list_new(DocImpl, 8)
+        match Json.obj_get(read jdoc, r, "impls") {
+            ok(iidx) => {
+                let ni = match Json.arr_len(read jdoc, iidx) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+                var i = 0
+                while i < ni {
+                    let ie = try map_err(Json.arr_get(read jdoc, iidx, i), |_| => 1)
+                    if jbool(read jdoc, ie, "exported", false) {
+                        let trn = try jstr(read jdoc, ie, "trait")
+                        let tgt = try jstr(read jdoc, ie, "target")
+                        let drv = jbool(read jdoc, ie, "derived", false)
+                        let ims = try parse_doc_methods(read jdoc, ie)
+                        _ = try list_push(inout impls, DocImpl { tr_name: trn, target: tgt, derived: drv, methods: ims })
+                    }
+                    i += 1
+                }
+            }
+            err(_) => {
+            }
+        }
+        Sort.sort_by(inout impls, cmp_doc_impl)
+        var mname = try jstr(read jdoc, r, "module")
+        if bytes_len(read mname) == 0 {
+            let bn = try CliUtil.path_basename(read src_path)
+            let ext = try CliUtil.path_ext(read bn)
+            mname = try CliUtil.bytes_sub(read bn, 0, bytes_len(read bn) - bytes_len(read ext))
+        }
+        _ = try list_push(inout out_mods, ModuleDoc { mod_name: mname, file_path: try bytes_clone(read src_path), structs: structs, enums: enums, traits: traits, consts: consts, fns: fns, impls: impls })
+        return ok(BuildDocRes { ok_res: true, diags_json: "[]", raw_info: "" })
+    } close Json.free_doc(take jdoc)
+}
+
+fn append_doc_item_md(b: inout ByteBuf, it: read DocItem) -> Result(Unit, Int) {
+    try buf_append_slice(inout b, str_slice("- `"))
+    try buf_append_bytes(inout b, read it.sig)
+    try buf_push_byte(inout b, 96)
+    if it.has_value {
+        try buf_append_slice(inout b, str_slice(" = `"))
+        try buf_append_bytes(inout b, read it.value_str)
+        try buf_push_byte(inout b, 96)
+    }
+    try buf_append_slice(inout b, str_slice(" (line "))
+    try buf_append_int(inout b, it.line)
+    try buf_push_byte(inout b, 41)
+    if list_len(read it.effects) > 0 {
+        try buf_append_slice(inout b, str_slice(" — effects: `"))
+        var ei = 0
+        while ei < list_len(read it.effects) {
+            if ei > 0 {
+                try buf_append_slice(inout b, str_slice(", "))
+            }
+            try buf_append_bytes(inout b, read it.effects[ei])
+            ei += 1
+        }
+        try buf_push_byte(inout b, 96)
+    }
+    try buf_push_byte(inout b, 10)
+    var fi = 0
+    while fi < list_len(read it.fields) {
+        try buf_append_slice(inout b, str_slice("  - `"))
+        try buf_append_bytes(inout b, read it.fields[fi].name)
+        try buf_append_slice(inout b, str_slice(": "))
+        try buf_append_bytes(inout b, read it.fields[fi].typ)
+        try buf_append_slice(inout b, str_slice("`\n"))
+        fi += 1
+    }
+    var vi = 0
+    while vi < list_len(read it.variants) {
+        try buf_append_slice(inout b, str_slice("  - `"))
+        try buf_append_bytes(inout b, read it.variants[vi].name)
+        let pl = try clone_str_list(read it.variants[vi].payload)
+        if list_len(read pl) > 0 {
+            try buf_push_byte(inout b, 40)
+            var pi = 0
+            while pi < list_len(read pl) {
+                if pi > 0 {
+                    try buf_append_slice(inout b, str_slice(", "))
+                }
+                try buf_append_bytes(inout b, read pl[pi])
+                pi += 1
+            }
+            try buf_push_byte(inout b, 41)
+        }
+        try buf_append_slice(inout b, str_slice("`\n"))
+        vi += 1
+    }
+    var mi = 0
+    while mi < list_len(read it.methods) {
+        try buf_append_slice(inout b, str_slice("  - `"))
+        try buf_append_bytes(inout b, read it.methods[mi].sig)
+        try buf_append_slice(inout b, str_slice("`\n"))
+        mi += 1
+    }
+    return ok(())
+}
+
+fn append_section_md(b: inout ByteBuf, heading: read Bytes, items: read List(DocItem), any_sec: inout Bool) -> Result(Unit, Int) {
+    if list_len(read items) == 0 {
+        return ok(())
+    }
+    any_sec = true
+    try buf_append_slice(inout b, str_slice("## "))
+    try buf_append_bytes(inout b, read heading)
+    try buf_append_slice(inout b, str_slice("\n\n"))
+    var i = 0
+    while i < list_len(read items) {
+        try append_doc_item_md(inout b, read items[i])
+        i += 1
+    }
+    try buf_push_byte(inout b, 10)
+    return ok(())
+}
+
+fn render_module_markdown(doc: read ModuleDoc) -> Result(Bytes, Int) {
+    var b = try buf_new(512)
+    try buf_append_slice(inout b, str_slice("# Module `"))
+    try buf_append_bytes(inout b, read doc.mod_name)
+    try buf_append_slice(inout b, str_slice("`\n\nSource: `"))
+    try buf_append_bytes(inout b, read doc.file_path)
+    try buf_append_slice(inout b, str_slice("`\n\n"))
+    var any_sec = false
+    try append_section_md(inout b, "Structs", read doc.structs, inout any_sec)
+    try append_section_md(inout b, "Enums", read doc.enums, inout any_sec)
+    try append_section_md(inout b, "Traits", read doc.traits, inout any_sec)
+    try append_section_md(inout b, "Constants", read doc.consts, inout any_sec)
+    try append_section_md(inout b, "Functions", read doc.fns, inout any_sec)
+    if list_len(read doc.impls) > 0 {
+        any_sec = true
+        try buf_append_slice(inout b, str_slice("## Implementations\n\n"))
+        var i = 0
+        while i < list_len(read doc.impls) {
+            try buf_append_slice(inout b, str_slice("- `impl "))
+            try buf_append_bytes(inout b, read doc.impls[i].tr_name)
+            try buf_append_slice(inout b, str_slice(" for "))
+            try buf_append_bytes(inout b, read doc.impls[i].target)
+            try buf_push_byte(inout b, 96)
+            if doc.impls[i].derived {
+                try buf_append_slice(inout b, str_slice(" (derived)"))
+            }
+            try buf_push_byte(inout b, 10)
+            let ms = try clone_doc_methods(read doc.impls[i].methods)
+            var mi = 0
+            while mi < list_len(read ms) {
+                try buf_append_slice(inout b, str_slice("  - `"))
+                try buf_append_bytes(inout b, read ms[mi].sig)
+                try buf_append_slice(inout b, str_slice("`\n"))
+                mi += 1
+            }
+            i += 1
+        }
+        try buf_push_byte(inout b, 10)
+    }
+    if not any_sec {
+        try buf_append_slice(inout b, str_slice("_No public symbols exported._\n\n"))
+    }
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn append_doc_item_json(b: inout ByteBuf, it: read DocItem) -> Result(Unit, Int) {
+    try buf_append_slice(inout b, str_slice("{\"name\":"))
+    try CliUtil.append_json_str(inout b, read it.name)
+    try buf_append_slice(inout b, str_slice(",\"kind\":"))
+    try CliUtil.append_json_str(inout b, read it.kind)
+    try buf_append_slice(inout b, str_slice(",\"line\":"))
+    try buf_append_int(inout b, it.line)
+    try buf_append_slice(inout b, str_slice(",\"signature\":"))
+    try CliUtil.append_json_str(inout b, read it.sig)
+    try buf_append_slice(inout b, str_slice(",\"effects\":"))
+    try buf_append_bytes(inout b, try CliGraph.encode_json_str_list(read it.effects))
+    try buf_append_slice(inout b, str_slice(",\"extern\":"))
+    let esl = if it.is_extern {
+        yield str_slice("true")
+    } else {
+        yield str_slice("false")
+    }
+    try buf_append_slice(inout b, esl)
+    try buf_append_slice(inout b, str_slice(",\"c_export\":"))
+    let csl = if it.is_cexp {
+        yield str_slice("true")
+    } else {
+        yield str_slice("false")
+    }
+    try buf_append_slice(inout b, csl)
+    if it.has_fields {
+        try buf_append_slice(inout b, str_slice(",\"fields\":["))
+        var i = 0
+        while i < list_len(read it.fields) {
+            if i > 0 {
+                try buf_push_byte(inout b, 44)
+            }
+            try buf_append_slice(inout b, str_slice("{\"name\":"))
+            try CliUtil.append_json_str(inout b, read it.fields[i].name)
+            try buf_append_slice(inout b, str_slice(",\"type\":"))
+            try CliUtil.append_json_str(inout b, read it.fields[i].typ)
+            try buf_push_byte(inout b, 125)
+            i += 1
+        }
+        try buf_push_byte(inout b, 93)
+    }
+    if it.has_variants {
+        try buf_append_slice(inout b, str_slice(",\"variants\":["))
+        var i = 0
+        while i < list_len(read it.variants) {
+            if i > 0 {
+                try buf_push_byte(inout b, 44)
+            }
+            try buf_append_slice(inout b, str_slice("{\"name\":"))
+            try CliUtil.append_json_str(inout b, read it.variants[i].name)
+            try buf_append_slice(inout b, str_slice(",\"payload\":"))
+            let pl = try clone_str_list(read it.variants[i].payload)
+            try buf_append_bytes(inout b, try CliGraph.encode_json_str_list(read pl))
+            try buf_push_byte(inout b, 125)
+            i += 1
+        }
+        try buf_push_byte(inout b, 93)
+    }
+    if it.has_methods {
+        try buf_append_slice(inout b, str_slice(",\"methods\":["))
+        var i = 0
+        while i < list_len(read it.methods) {
+            if i > 0 {
+                try buf_push_byte(inout b, 44)
+            }
+            try buf_append_slice(inout b, str_slice("{\"name\":"))
+            try CliUtil.append_json_str(inout b, read it.methods[i].name)
+            try buf_append_slice(inout b, str_slice(",\"signature\":"))
+            try CliUtil.append_json_str(inout b, read it.methods[i].sig)
+            if it.methods[i].has_effects {
+                try buf_append_slice(inout b, str_slice(",\"effects\":"))
+                let ef = try clone_str_list(read it.methods[i].effects)
+                try buf_append_bytes(inout b, try CliGraph.encode_json_str_list(read ef))
+            }
+            try buf_push_byte(inout b, 125)
+            i += 1
+        }
+        try buf_push_byte(inout b, 93)
+    }
+    if it.has_value {
+        try buf_append_slice(inout b, str_slice(",\"value\":"))
+        try buf_append_bytes(inout b, read it.value_json)
+    }
+    try buf_push_byte(inout b, 125)
+    return ok(())
+}
+
+fn append_doc_list_json(b: inout ByteBuf, xs: read List(DocItem)) -> Result(Unit, Int) {
+    try buf_push_byte(inout b, 91)
+    var i = 0
+    while i < list_len(read xs) {
+        if i > 0 {
+            try buf_push_byte(inout b, 44)
+        }
+        try append_doc_item_json(inout b, read xs[i])
+        i += 1
+    }
+    try buf_push_byte(inout b, 93)
+    return ok(())
+}
+
+fn append_mod_doc_json(b: inout ByteBuf, doc: read ModuleDoc) -> Result(Unit, Int) {
+    try buf_append_slice(inout b, str_slice("{\"module\":"))
+    try CliUtil.append_json_str(inout b, read doc.mod_name)
+    try buf_append_slice(inout b, str_slice(",\"file\":"))
+    try CliUtil.append_json_str(inout b, read doc.file_path)
+    try buf_append_slice(inout b, str_slice(",\"structs\":"))
+    try append_doc_list_json(inout b, read doc.structs)
+    try buf_append_slice(inout b, str_slice(",\"enums\":"))
+    try append_doc_list_json(inout b, read doc.enums)
+    try buf_append_slice(inout b, str_slice(",\"traits\":"))
+    try append_doc_list_json(inout b, read doc.traits)
+    try buf_append_slice(inout b, str_slice(",\"consts\":"))
+    try append_doc_list_json(inout b, read doc.consts)
+    try buf_append_slice(inout b, str_slice(",\"functions\":"))
+    try append_doc_list_json(inout b, read doc.fns)
+    try buf_append_slice(inout b, str_slice(",\"impls\":["))
+    var i = 0
+    while i < list_len(read doc.impls) {
+        if i > 0 {
+            try buf_push_byte(inout b, 44)
+        }
+        try buf_append_slice(inout b, str_slice("{\"trait\":"))
+        try CliUtil.append_json_str(inout b, read doc.impls[i].tr_name)
+        try buf_append_slice(inout b, str_slice(",\"target\":"))
+        try CliUtil.append_json_str(inout b, read doc.impls[i].target)
+        try buf_append_slice(inout b, str_slice(",\"derived\":"))
+        let dsl = if doc.impls[i].derived {
+            yield str_slice("true")
+        } else {
+            yield str_slice("false")
+        }
+        try buf_append_slice(inout b, dsl)
+        try buf_append_slice(inout b, str_slice(",\"methods\":["))
+        let ms = try clone_doc_methods(read doc.impls[i].methods)
+        var mi = 0
+        while mi < list_len(read ms) {
+            if mi > 0 {
+                try buf_push_byte(inout b, 44)
+            }
+            try buf_append_slice(inout b, str_slice("{\"name\":"))
+            try CliUtil.append_json_str(inout b, read ms[mi].name)
+            try buf_append_slice(inout b, str_slice(",\"signature\":"))
+            try CliUtil.append_json_str(inout b, read ms[mi].sig)
+            if ms[mi].has_effects {
+                try buf_append_slice(inout b, str_slice(",\"effects\":"))
+                let ef = try clone_str_list(read ms[mi].effects)
+                try buf_append_bytes(inout b, try CliGraph.encode_json_str_list(read ef))
+            }
+            try buf_push_byte(inout b, 125)
+            mi += 1
+        }
+        try buf_append_slice(inout b, str_slice("]}"))
+        i += 1
+    }
+    try buf_append_slice(inout b, str_slice("]}"))
+    return ok(())
+}
+
+fn filter_items_by_sym(xs: read List(DocItem), sym: read Bytes) -> Result(List(DocItem), Int) {
+    var out = try list_new(DocItem, 2)
+    var i = 0
+    while i < list_len(read xs) {
+        if bytes_eq(read xs[i].name, read sym) {
+            _ = try list_push(inout out, try clone_doc_item(read xs[i]))
+        }
+        i += 1
+    }
+    return ok(out)
+}
+
+fn filter_module_doc_symbol(doc: read ModuleDoc, sym: read Bytes, out_filtered: inout List(ModuleDoc)) -> Result(Bool, Int) {
+    let st = try filter_items_by_sym(read doc.structs, read sym)
+    let en = try filter_items_by_sym(read doc.enums, read sym)
+    let tr = try filter_items_by_sym(read doc.traits, read sym)
+    let cn = try filter_items_by_sym(read doc.consts, read sym)
+    let fnl = try filter_items_by_sym(read doc.fns, read sym)
+    var ims = try list_new(DocImpl, 2)
+    var i = 0
+    while i < list_len(read doc.impls) {
+        var hit = bytes_eq(read doc.impls[i].target, read sym) or bytes_eq(read doc.impls[i].tr_name, read sym)
+        if not hit {
+            let ms = try clone_doc_methods(read doc.impls[i].methods)
+            var mi = 0
+            while mi < list_len(read ms) {
+                if bytes_eq(read ms[mi].name, read sym) {
+                    hit = true
+                    break
+                }
+                mi += 1
+            }
+        }
+        if hit {
+            _ = try list_push(inout ims, try clone_doc_impl(read doc.impls[i]))
+        }
+        i += 1
+    }
+    let matched = list_len(read st) > 0 or list_len(read en) > 0 or list_len(read tr) > 0 or list_len(read cn) > 0 or list_len(read fnl) > 0 or list_len(read ims) > 0
+    if matched {
+        _ = try list_push(inout out_filtered, ModuleDoc { mod_name: try bytes_clone(read doc.mod_name), file_path: try bytes_clone(read doc.file_path), structs: st, enums: en, traits: tr, consts: cn, fns: fnl, impls: ims })
+    }
+    return ok(matched)
+}
+
+fn collect_avail_syms_from_list(xs: read List(DocItem), out: inout List(Bytes)) -> Result(Unit, Int) {
+    var i = 0
+    while i < list_len(read xs) {
+        if bytes_len(read xs[i].name) > 0 {
+            _ = try CliUtil.list_push_unique(inout out, try bytes_clone(read xs[i].name))
+        }
+        i += 1
+    }
+    return ok(())
+}
+
+fn available_doc_symbols(mods: read List(ModuleDoc)) -> Result(List(Bytes), Int) {
+    var names = try list_new(Bytes, 32)
+    var i = 0
+    while i < list_len(read mods) {
+        try collect_avail_syms_from_list(read mods[i].structs, inout names)
+        try collect_avail_syms_from_list(read mods[i].enums, inout names)
+        try collect_avail_syms_from_list(read mods[i].traits, inout names)
+        try collect_avail_syms_from_list(read mods[i].consts, inout names)
+        try collect_avail_syms_from_list(read mods[i].fns, inout names)
+        i += 1
+    }
+    Sort.sort_list(inout names)
+    var cap40 = try list_new(Bytes, 40)
+    i = 0
+    while i < list_len(read names) and i < 40 {
+        _ = try list_push(inout cap40, try bytes_clone(read names[i]))
+        i += 1
+    }
+    return ok(cap40)
+}
+
+fn default_doc_target() -> Result(Bytes, Int) with Files, Env {
+    let cw = try env_cwd()
+    let man = try CliUtil.path_join(read cw, "rain.toml")
+    if not CliUtil.is_file(read man) {
+        return err(1)
+    }
+    var src_rel: Bytes = "src"
+    match file_read(read man) {
+        ok(raw) => {
+            match CliToml.parse_manifest(read raw) {
+                ok(m) => {
+                    if bytes_len(read m.src_dir) > 0 {
+                        src_rel = m.src_dir
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+    let cand = try CliUtil.path_join(read cw, read src_rel)
+    if CliUtil.is_dir(read cand) {
+        return ok(cand)
+    }
+    return err(1)
+}
+
+fn resolve_doc_target(layout: read RainLayout, raw: read Bytes) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    if CliUtil.is_file(read raw) or CliUtil.is_dir(read raw) {
+        return bytes_clone(read raw)
+    }
+    if bytes_eq(read raw, "std") {
+        return bytes_clone(read layout.std_dir)
+    }
+    let cw = try env_cwd()
+    var deps = try list_new(DepRecord, 4)
+    var proj_src: Bytes = ""
+    match CliPkg.find_manifest_dir(read cw, read layout.share) {
+        ok(mdir) => {
+            deps = match CliPkg.resolve_manifest_deps(read mdir, read layout.cache_dir, true, false) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield try list_new(DepRecord, 1)
+                }
+            }
+            proj_src = match CliPkg.project_src_dir(read mdir) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield ""
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+    var di = 0
+    while di < list_len(read deps) {
+        if bytes_eq(read deps[di].name, read raw) {
+            return bytes_clone(read deps[di].dir)
+        }
+        di += 1
+    }
+    let cand = try CliGraph.resolve_module_path(read layout, read cw, read raw, read deps, read proj_src)
+    if CliUtil.is_file(read cand) {
+        return ok(cand)
+    }
+    return err(1)
+}
+
+fn collect_rain_files(target: read Bytes) -> Result(List(Bytes), Int) with Files {
+    var out = try list_new(Bytes, 8)
+    if CliUtil.is_file(read target) {
+        _ = try list_push(inout out, try bytes_clone(read target))
+        return ok(out)
+    }
+    if not CliUtil.is_dir(read target) {
+        return ok(out)
+    }
+    return CliPkg.discover_rain_in_dir(read target)
+}
+
+fn doc_fail(as_json: Bool, msg: read Bytes, rc: Int) -> Int with Stdio {
+    if as_json {
+        match buf_new(128) {
+            ok(jb0) => {
+                var jb = jb0
+                _ = buf_append_slice(inout jb, str_slice("{\"ok\":false,\"error\":"))
+                _ = CliUtil.append_json_str(inout jb, read msg)
+                _ = buf_append_slice(inout jb, str_slice(",\"diagnostics\":[]}"))
+                match CliUtil.buf_to_bytes(read jb) {
+                    ok(s) => {
+                        CliUtil.println(read s)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    } else {
+        CliUtil.eprintln(read msg)
+    }
+    return rc
+}
+
+fn print_diags_stderr(src_path: read Bytes, raw_info: read Bytes) -> Unit with Stdio {
+    let sl = match bytes_slice(read raw_info, 0, bytes_len(read raw_info)) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ()
+        }
+    }
+    match Json.parse(sl) {
+        err(_) => {
+            return ()
+        }
+        ok(doc) => {
+            defer Json.free_doc(take doc)
+            let r = Json.root_idx(read doc)
+            let didx = match Json.obj_get(read doc, r, "diagnostics") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return ()
+                }
+            }
+            let n = match Json.arr_len(read doc, didx) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return ()
+                }
+            }
+            var i = 0
+            while i < n {
+                match Json.arr_get(read doc, didx, i) {
+                    ok(e) => {
+                        let ln = jint(read doc, e, "line", 1)
+                        let col = jint(read doc, e, "col", 1)
+                        let code = match jstr(read doc, e, "code") {
+                            ok(v) => {
+                                yield if bytes_len(read v) > 0 {
+                                    yield v
+                                } else {
+                                    yield "R901"
+                                }
+                            }
+                            err(_) => {
+                                yield "R901"
+                            }
+                        }
+                        let msg = match jstr(read doc, e, "message") {
+                            ok(v) => {
+                                yield if bytes_len(read v) > 0 {
+                                    yield v
+                                } else {
+                                    yield "inspection failed"
+                                }
+                            }
+                            err(_) => {
+                                yield "inspection failed"
+                            }
+                        }
+                        match buf_new(128) {
+                            ok(lb0) => {
+                                var lb = lb0
+                                _ = buf_append_bytes(inout lb, read src_path)
+                                _ = buf_push_byte(inout lb, 58)
+                                _ = buf_append_int(inout lb, ln)
+                                _ = buf_push_byte(inout lb, 58)
+                                _ = buf_append_int(inout lb, col)
+                                _ = buf_append_slice(inout lb, str_slice(": "))
+                                _ = buf_append_bytes(inout lb, read code)
+                                _ = buf_append_slice(inout lb, str_slice(": "))
+                                _ = buf_append_bytes(inout lb, read msg)
+                                match CliUtil.buf_to_bytes(read lb) {
+                                    ok(s) => {
+                                        CliUtil.eprintln(read s)
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+pub fn cmd_doc(layout: read RainLayout, args: read List(Bytes)) -> Int with Files, Env, Process, Stdio, Clock {
+    var as_json = false
+    var i = 0
+    while i < list_len(read args) {
+        if bytes_eq(read args[i], "--json") {
+            as_json = true
+        }
+        i += 1
+    }
+    var out_dir: Bytes = ""
+    var has_out = false
+    var forbid_comments = false
+    var symbol: Bytes = ""
+    var has_sym = false
+    var targets = match list_new(Bytes, 2) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    i = 0
+    while i < list_len(read args) {
+        let a = match bytes_clone(read args[i]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        if bytes_eq(read a, "--json") {
+            as_json = true
+            i += 1
+        } else if bytes_eq(read a, "--forbid-comments") {
+            forbid_comments = true
+            i += 1
+        } else if bytes_eq(read a, "--out") {
+            if i + 1 >= list_len(read args) or bytes_len(read args[i + 1]) == 0 {
+                return doc_fail(as_json, "rain doc error: --out requires a directory path", 2)
+            }
+            out_dir = match bytes_clone(read args[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            has_out = true
+            i += 2
+        } else if bytes_eq(read a, "--symbol") {
+            if i + 1 >= list_len(read args) or bytes_len(read args[i + 1]) == 0 {
+                return doc_fail(as_json, "rain doc error: --symbol requires a non-empty symbol name", 2)
+            }
+            symbol = match bytes_clone(read args[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            has_sym = true
+            i += 2
+        } else if CliUtil.bytes_starts_with(read a, "--symbol=") {
+            symbol = match CliUtil.bytes_sub(read a, 9, bytes_len(read a)) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            if bytes_len(read symbol) == 0 {
+                return doc_fail(as_json, "rain doc error: --symbol requires a non-empty symbol name", 2)
+            }
+            has_sym = true
+            i += 1
+        } else if CliUtil.bytes_starts_with(read a, "--") {
+            let m = match CliUtil.concat3("rain doc error: unknown option '", read a, "'") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "unknown option"
+                }
+            }
+            return doc_fail(as_json, read m, 2)
+        } else {
+            _ = list_push(inout targets, take a)
+            i += 1
+        }
+    }
+    var target: Bytes = ""
+    if list_len(read targets) == 0 {
+        target = match default_doc_target() {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return doc_fail(as_json, "usage: rain doc [--json] [--symbol NAME] [--out DIR] [--forbid-comments] FILE_OR_DIR_OR_MODULE", 2)
+            }
+        }
+    } else if list_len(read targets) == 1 {
+        target = match resolve_doc_target(read layout, read targets[0]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                let m = match CliUtil.concat3("no .rain files or module found for '", read targets[0], "'") {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield "module not found"
+                    }
+                }
+                return doc_fail(as_json, read m, 1)
+            }
+        }
+    } else {
+        return doc_fail(as_json, "rain doc accepts a single FILE_OR_DIR_OR_MODULE target", 2)
+    }
+    let files = match collect_rain_files(read target) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if list_len(read files) == 0 {
+        let m = match CliUtil.concat2("no .rain files found at ", read target) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "no .rain files found"
+            }
+        }
+        return doc_fail(as_json, read m, 1)
+    }
+    let rainc = match CliCache.ensure_rainc(read layout, false) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return doc_fail(as_json, "rain doc: failed to locate rainc", 1)
+        }
+    }
+    var mods = match list_new(ModuleDoc, list_len(read files) + 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    i = 0
+    while i < list_len(read files) {
+        let br = match build_module_doc(read layout, read rainc, read files[i], forbid_comments, inout mods) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return doc_fail(as_json, "documentation inspection failed", 1)
+            }
+        }
+        if not br.ok_res {
+            if as_json {
+                match buf_new(256) {
+                    ok(jb0) => {
+                        var jb = jb0
+                        _ = buf_append_slice(inout jb, str_slice("{\"ok\":false,\"file\":"))
+                        _ = CliUtil.append_json_str(inout jb, read files[i])
+                        _ = buf_append_slice(inout jb, str_slice(",\"error\":\"documentation inspection failed\",\"diagnostics\":"))
+                        _ = buf_append_bytes(inout jb, read br.diags_json)
+                        _ = buf_push_byte(inout jb, 125)
+                        match CliUtil.buf_to_bytes(read jb) {
+                            ok(s) => {
+                                CliUtil.println(read s)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            } else {
+                print_diags_stderr(read files[i], read br.raw_info)
+            }
+            return 1
+        }
+        i += 1
+    }
+    if has_sym {
+        var filtered = match list_new(ModuleDoc, list_len(read mods) + 1) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        i = 0
+        while i < list_len(read mods) {
+            match filter_module_doc_symbol(read mods[i], read symbol, inout filtered) {
+                ok(_) => {
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            i += 1
+        }
+        if list_len(read filtered) == 0 {
+            let avail = match available_doc_symbols(read mods) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            let m0 = match CliUtil.concat3("symbol '", read symbol, "' not found in ") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "symbol not found"
+                }
+            }
+            let msg = match CliUtil.concat2(read m0, read target) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "symbol not found"
+                }
+            }
+            if as_json {
+                match buf_new(256) {
+                    ok(jb0) => {
+                        var jb = jb0
+                        _ = buf_append_slice(inout jb, str_slice("{\"ok\":false,\"error\":"))
+                        _ = CliUtil.append_json_str(inout jb, read msg)
+                        _ = buf_append_slice(inout jb, str_slice(",\"diagnostics\":[],\"symbol\":"))
+                        _ = CliUtil.append_json_str(inout jb, read symbol)
+                        _ = buf_append_slice(inout jb, str_slice(",\"available_symbols\":"))
+                        match CliGraph.encode_json_str_list(read avail) {
+                            ok(avj) => {
+                                _ = buf_append_bytes(inout jb, read avj)
+                            }
+                            err(_) => {
+                                _ = buf_append_slice(inout jb, str_slice("[]"))
+                            }
+                        }
+                        _ = buf_push_byte(inout jb, 125)
+                        match CliUtil.buf_to_bytes(read jb) {
+                            ok(s) => {
+                                CliUtil.println(read s)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            } else {
+                CliUtil.eprintln(read msg)
+            }
+            return 1
+        }
+        mods = filtered
+    }
+    if has_out {
+        _ = CliUtil.mkdir_p(read out_dir)
+        if as_json {
+            var pb = match buf_new(512) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            _ = buf_append_slice(inout pb, str_slice("{\"ok\":true,\"modules\":["))
+            i = 0
+            while i < list_len(read mods) {
+                if i > 0 {
+                    _ = buf_push_byte(inout pb, 44)
+                }
+                _ = append_mod_doc_json(inout pb, read mods[i])
+                i += 1
+            }
+            _ = buf_append_slice(inout pb, str_slice("]}\n"))
+            let api_p = match CliUtil.path_join(read out_dir, "api.json") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            match CliUtil.buf_to_bytes(read pb) {
+                ok(pb_b) => {
+                    _ = file_write(read api_p, read pb_b)
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            match buf_new(128) {
+                ok(ob0) => {
+                    var ob = ob0
+                    _ = buf_append_slice(inout ob, str_slice("{\"ok\":true,\"output\":"))
+                    _ = CliUtil.append_json_str(inout ob, read api_p)
+                    _ = buf_push_byte(inout ob, 125)
+                    match CliUtil.buf_to_bytes(read ob) {
+                        ok(s) => {
+                            CliUtil.println(read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            return 0
+        }
+        let base_dir = if CliUtil.is_dir(read target) {
+            match bytes_clone(read target) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+        } else {
+            match CliUtil.path_dirname(read target) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+        }
+        var idx_b = match buf_new(512) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        _ = buf_append_slice(inout idx_b, str_slice("# Rain API Reference\n\n| Module | Structs | Enums | Traits | Consts | Functions |\n| --- | ---: | ---: | ---: | ---: | ---: |\n"))
+        i = 0
+        while i < list_len(read mods) {
+            let rel_r = match CliUtil.path_relative_to(read mods[i].file_path, read base_dir) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    match CliUtil.path_basename(read mods[i].file_path) {
+                        ok(v2) => {
+                            yield v2
+                        }
+                        err(_) => {
+                            yield "mod.rain"
+                        }
+                    }
+                }
+            }
+            let rlen = bytes_len(read rel_r)
+            let rel_md = if CliUtil.bytes_ends_with(read rel_r, ".rain") and rlen >= 5 {
+                let st = match CliUtil.bytes_sub(read rel_r, 0, rlen - 5) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+                match CliUtil.concat2(read st, ".md") {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+            } else {
+                match CliUtil.concat2(read rel_r, ".md") {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+            }
+            let dest = match CliUtil.path_join(read out_dir, read rel_md) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            match CliUtil.path_dirname(read dest) {
+                ok(dp) => {
+                    if bytes_len(read dp) > 0 {
+                        _ = CliUtil.mkdir_p(read dp)
+                    }
+                }
+                err(_) => {
+                }
+            }
+            let md = match render_module_markdown(read mods[i]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            _ = file_write(read dest, read md)
+            _ = buf_append_slice(inout idx_b, str_slice("| [`"))
+            _ = buf_append_bytes(inout idx_b, read mods[i].mod_name)
+            _ = buf_append_slice(inout idx_b, str_slice("`]("))
+            _ = buf_append_bytes(inout idx_b, read rel_md)
+            _ = buf_append_slice(inout idx_b, str_slice(") | "))
+            _ = buf_append_int(inout idx_b, list_len(read mods[i].structs))
+            _ = buf_append_slice(inout idx_b, str_slice(" | "))
+            _ = buf_append_int(inout idx_b, list_len(read mods[i].enums))
+            _ = buf_append_slice(inout idx_b, str_slice(" | "))
+            _ = buf_append_int(inout idx_b, list_len(read mods[i].traits))
+            _ = buf_append_slice(inout idx_b, str_slice(" | "))
+            _ = buf_append_int(inout idx_b, list_len(read mods[i].consts))
+            _ = buf_append_slice(inout idx_b, str_slice(" | "))
+            _ = buf_append_int(inout idx_b, list_len(read mods[i].fns))
+            _ = buf_append_slice(inout idx_b, str_slice(" |\n"))
+            i += 1
+        }
+        let idx_p = match CliUtil.path_join(read out_dir, "INDEX.md") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        match CliUtil.buf_to_bytes(read idx_b) {
+            ok(ib) => {
+                _ = file_write(read idx_p, read ib)
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        match CliUtil.concat2("DOCS ", read out_dir) {
+            ok(s) => {
+                CliUtil.println(read s)
+            }
+            err(_) => {
+            }
+        }
+        return 0
+    }
+    if as_json {
+        var jb = match buf_new(512) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        _ = buf_append_slice(inout jb, str_slice("{\"ok\":true,\"modules\":["))
+        i = 0
+        while i < list_len(read mods) {
+            if i > 0 {
+                _ = buf_push_byte(inout jb, 44)
+            }
+            _ = append_mod_doc_json(inout jb, read mods[i])
+            i += 1
+        }
+        _ = buf_push_byte(inout jb, 93)
+        if has_sym {
+            _ = buf_append_slice(inout jb, str_slice(",\"symbol\":"))
+            _ = CliUtil.append_json_str(inout jb, read symbol)
+        }
+        _ = buf_push_byte(inout jb, 125)
+        match CliUtil.buf_to_bytes(read jb) {
+            ok(s) => {
+                CliUtil.println(read s)
+            }
+            err(_) => {
+            }
+        }
+        return 0
+    }
+    var mb = match buf_new(512) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    i = 0
+    while i < list_len(read mods) {
+        if i > 0 {
+            _ = buf_append_slice(inout mb, str_slice("\n---\n\n"))
+        }
+        let md = match render_module_markdown(read mods[i]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let mlen = bytes_len(read md)
+        var end_m = mlen
+        while end_m > 0 and end_m <= mlen and (md[end_m - 1] == 10 or md[end_m - 1] == 13 or md[end_m - 1] == 32 or md[end_m - 1] == 9) {
+            end_m -= 1
+        }
+        match CliUtil.bytes_sub(read md, 0, end_m) {
+            ok(trimmed) => {
+                _ = buf_append_bytes(inout mb, read trimmed)
+            }
+            err(_) => {
+            }
+        }
+        i += 1
+    }
+    _ = buf_push_byte(inout mb, 10)
+    match CliUtil.buf_to_bytes(read mb) {
+        ok(s) => {
+            CliUtil.print_raw(read s)
+        }
+        err(_) => {
+        }
+    }
+    return 0
+}

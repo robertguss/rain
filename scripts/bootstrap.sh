@@ -129,6 +129,11 @@ build_rain_mod "$REPO_ROOT/cli/cli_pkg.rain" "cli_pkg"
 build_rain_mod "$REPO_ROOT/cli/cli_graph.rain" "cli_graph"
 build_rain_mod "$REPO_ROOT/cli/cli_ffi.rain" "cli_ffi"
 build_rain_mod "$REPO_ROOT/cli/cli_build.rain" "cli_build"
+build_rain_mod "$REPO_ROOT/cli/cli_format.rain" "cli_format"
+build_rain_mod "$REPO_ROOT/cli/cli_inspect.rain" "cli_inspect"
+build_rain_mod "$REPO_ROOT/cli/cli_doc.rain" "cli_doc"
+build_rain_mod "$REPO_ROOT/cli/cli_diff.rain" "cli_diff"
+build_rain_mod "$REPO_ROOT/cli/cli_sim.rain" "cli_sim"
 
 "$RAINC" emit-c --mode bin --forbid-comments $IFACES "$REPO_ROOT/cli/main.rain" -o "$TMP_DIR/c/main.c"
 "$CC_BIN" -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$TMP_DIR/c/main.c" -o "$TMP_DIR/obj/main.o" &

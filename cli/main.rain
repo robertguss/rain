@@ -1,10 +1,15 @@
 module Main
 
 import CliBuild
+import CliDiff
+import CliDoc
 import CliFfi
+import CliFormat
 import CliInit
+import CliInspect
 import CliLayout
 import CliPkg
+import CliSim
 import CliUtil
 import CliVersion
 
@@ -76,6 +81,21 @@ fn dispatch(args: read List(Bytes)) -> Int with Env, Files, Stdio, Process, Cloc
     }
     if bytes_eq(read cmd, "ffi") {
         return CliFfi.cmd_ffi(read layout, read rest)
+    }
+    if bytes_eq(read cmd, "format") {
+        return CliFormat.cmd_format(read layout, read rest)
+    }
+    if bytes_eq(read cmd, "inspect") {
+        return CliInspect.cmd_inspect(read layout, read rest)
+    }
+    if bytes_eq(read cmd, "doc") {
+        return CliDoc.cmd_doc(read layout, read rest)
+    }
+    if bytes_eq(read cmd, "diff") {
+        return CliDiff.cmd_diff(read layout, read rest)
+    }
+    if bytes_eq(read cmd, "sim") {
+        return CliSim.cmd_sim(read layout, read rest)
     }
     if bytes_eq(read cmd, "check") or bytes_eq(read cmd, "build") or bytes_eq(read cmd, "run") or bytes_eq(read cmd, "test") {
         return CliBuild.cmd_check_build_run_test(read layout, read cmd, read rest)
