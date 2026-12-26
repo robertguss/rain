@@ -1,6 +1,8 @@
 module Main
 
+import CliAudit
 import CliBuild
+import CliCerts
 import CliDiff
 import CliDoc
 import CliFfi
@@ -8,6 +10,8 @@ import CliFormat
 import CliInit
 import CliInspect
 import CliLayout
+import CliLsp
+import CliMcp
 import CliPkg
 import CliSim
 import CliUtil
@@ -96,6 +100,18 @@ fn dispatch(args: read List(Bytes)) -> Int with Env, Files, Stdio, Process, Cloc
     }
     if bytes_eq(read cmd, "sim") {
         return CliSim.cmd_sim(read layout, read rest)
+    }
+    if bytes_eq(read cmd, "verify-certs") {
+        return CliCerts.cmd_verify_certs(read layout, read rest)
+    }
+    if bytes_eq(read cmd, "audit") {
+        return CliAudit.cmd_audit(read layout, read rest)
+    }
+    if bytes_eq(read cmd, "lsp") {
+        return CliLsp.cmd_lsp(read layout, read rest)
+    }
+    if bytes_eq(read cmd, "mcp") {
+        return CliMcp.cmd_mcp(read layout, read rest)
     }
     if bytes_eq(read cmd, "check") or bytes_eq(read cmd, "build") or bytes_eq(read cmd, "run") or bytes_eq(read cmd, "test") {
         return CliBuild.cmd_check_build_run_test(read layout, read cmd, read rest)

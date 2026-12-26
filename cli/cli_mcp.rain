@@ -1,0 +1,986 @@
+module CliMcp
+
+import CliFormat
+import CliLayout
+import CliUtil
+import CliVersion
+import std.Json
+import std.Sort
+
+struct StrValRes {
+    ok_res: Bool,
+    present: Bool,
+    val: Bytes,
+    err_msg: Bytes
+}
+
+struct BoolValRes {
+    ok_res: Bool,
+    val: Bool,
+    err_msg: Bytes
+}
+
+struct IntValRes {
+    ok_res: Bool,
+    present: Bool,
+    val: Int,
+    err_msg: Bytes
+}
+
+fn is_valid_fault(s: read Bytes) -> Bool {
+    return bytes_eq(read s, "net") or bytes_eq(read s, "files") or bytes_eq(read s, "clock") or bytes_eq(read s, "oom") or bytes_eq(read s, "sched") or bytes_eq(read s, "crash") or bytes_eq(read s, "all") or bytes_eq(read s, "none")
+}
+
+fn is_valid_mode(s: read Bytes) -> Bool {
+    return bytes_eq(read s, "auto") or bytes_eq(read s, "test") or bytes_eq(read s, "run") or bytes_eq(read s, "bin")
+}
+
+fn is_known_tool(name: read Bytes) -> Bool {
+    return bytes_eq(read name, "rain_check") or bytes_eq(read name, "rain_doc") or bytes_eq(read name, "rain_inspect") or bytes_eq(read name, "rain_test") or bytes_eq(read name, "rain_sim") or bytes_eq(read name, "rain_diff") or bytes_eq(read name, "rain_format") or bytes_eq(read name, "rain_audit")
+}
+
+fn tool_allowed_arg(name: read Bytes, key: read Bytes) -> Bool {
+    if bytes_eq(read name, "rain_check") {
+        return bytes_eq(read key, "path") or bytes_eq(read key, "code") or bytes_eq(read key, "sanitize") or bytes_eq(read key, "forbid_comments")
+    }
+    if bytes_eq(read name, "rain_doc") {
+        return bytes_eq(read key, "target") or bytes_eq(read key, "symbol") or bytes_eq(read key, "forbid_comments")
+    }
+    if bytes_eq(read name, "rain_inspect") {
+        return bytes_eq(read key, "path") or bytes_eq(read key, "symbol") or bytes_eq(read key, "code") or bytes_eq(read key, "forbid_comments")
+    }
+    if bytes_eq(read name, "rain_test") {
+        return bytes_eq(read key, "path") or bytes_eq(read key, "filter") or bytes_eq(read key, "sanitize") or bytes_eq(read key, "forbid_comments")
+    }
+    if bytes_eq(read name, "rain_sim") {
+        return bytes_eq(read key, "path") or bytes_eq(read key, "seeds") or bytes_eq(read key, "seed") or bytes_eq(read key, "mask") or bytes_eq(read key, "faults") or bytes_eq(read key, "rate") or bytes_eq(read key, "max_events") or bytes_eq(read key, "max_file_bytes") or bytes_eq(read key, "mode") or bytes_eq(read key, "jobs") or bytes_eq(read key, "shrink") or bytes_eq(read key, "sanitize")
+    }
+    if bytes_eq(read name, "rain_diff") {
+        return bytes_eq(read key, "old_path") or bytes_eq(read key, "new_path")
+    }
+    if bytes_eq(read name, "rain_format") {
+        return bytes_eq(read key, "path") or bytes_eq(read key, "write") or bytes_eq(read key, "forbid_comments")
+    }
+    if bytes_eq(read name, "rain_audit") {
+        return bytes_eq(read key, "path") or bytes_eq(read key, "certs") or bytes_eq(read key, "verify_lean") or bytes_eq(read key, "forbid_comments")
+    }
+    return false
+}
+
+fn tool_specs_json() -> Bytes {
+    return "[{\"name\":\"rain_check\",\"description\":\"Type-check, borrow-check, linear-check, and effect-check a Rain source file (or virtual buffer via optional code).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"sanitize\":{\"type\":\"boolean\"},\"forbid_comments\":{\"type\":\"boolean\"}},\"required\":[\"path\"],\"additionalProperties\":false}},{\"name\":\"rain_doc\",\"description\":\"Read public Rain API signatures for a std/local module or file, optionally scoped to a single --symbol for low-token lookup.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"forbid_comments\":{\"type\":\"boolean\"}},\"required\":[\"target\"],\"additionalProperties\":false}},{\"name\":\"rain_inspect\",\"description\":\"Inspect symbols, impls, references, and diagnostics for a Rain file (or virtual code buffer), optionally filtered to one symbol.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"forbid_comments\":{\"type\":\"boolean\"}},\"required\":[\"path\"],\"additionalProperties\":false}},{\"name\":\"rain_test\",\"description\":\"Compile and run inline Rain test blocks with structured JSON output.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"filter\":{\"type\":\"string\"},\"sanitize\":{\"type\":\"boolean\"},\"forbid_comments\":{\"type\":\"boolean\"}},\"required\":[\"path\"],\"additionalProperties\":false}},{\"name\":\"rain_sim\",\"description\":\"Run deterministic simulation with virtual clock, fault injection, replay, and trace shrinking.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"seeds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10000},\"seed\":{\"type\":\"string\"},\"mask\":{\"type\":\"string\"},\"faults\":{\"type\":\"string\"},\"rate\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"max_events\":{\"type\":\"integer\",\"minimum\":64,\"maximum\":262144},\"max_file_bytes\":{\"type\":\"integer\",\"minimum\":1024,\"maximum\":268435456},\"mode\":{\"type\":\"string\",\"enum\":[\"auto\",\"bin\",\"run\",\"test\"]},\"jobs\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16},\"shrink\":{\"type\":\"boolean\"},\"sanitize\":{\"type\":\"boolean\"}},\"required\":[\"path\"],\"additionalProperties\":false}},{\"name\":\"rain_diff\",\"description\":\"Audit semantic public-API, capability, effect, handler, and FFI deltas between two Rain files.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"old_path\":{\"type\":\"string\"},\"new_path\":{\"type\":\"string\"}},\"required\":[\"old_path\",\"new_path\"],\"additionalProperties\":false}},{\"name\":\"rain_format\",\"description\":\"Format a Rain source file canonically, optionally rejecting comments.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"write\":{\"type\":\"boolean\"},\"forbid_comments\":{\"type\":\"boolean\"}},\"required\":[\"path\"],\"additionalProperties\":false}},{\"name\":\"rain_audit\",\"description\":\"Generate a deterministic Binary Trust Receipt (OS handlers, with Panic, pinned with Ffi SHA-256s, Wuffs cert counts, and TCB boundary).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"certs\":{\"type\":\"boolean\"},\"verify_lean\":{\"type\":\"boolean\"},\"forbid_comments\":{\"type\":\"boolean\"}},\"required\":[\"path\"],\"additionalProperties\":false}}]"
+}
+
+struct TimeoutCfg {
+    ms: Int,
+    label: Bytes
+}
+
+fn parse_mcp_timeout() -> Result(TimeoutCfg, Int) with Env {
+    let raw = match env_get("RAIN_MCP_TIMEOUT") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(TimeoutCfg { ms: 120000, label: "120" })
+        }
+    }
+    let t = try CliUtil.bytes_trim(read raw)
+    let n = bytes_len(read t)
+    if n == 0 or n > 12 {
+        return ok(TimeoutCfg { ms: 120000, label: "120" })
+    }
+    var dot = -1
+    var i = 0
+    while i < n {
+        let c = t[i]
+        if c == 46 {
+            if dot >= 0 {
+                return ok(TimeoutCfg { ms: 120000, label: "120" })
+            }
+            dot = i
+        } else if c < 48 or c > 57 {
+            return ok(TimeoutCfg { ms: 120000, label: "120" })
+        }
+        i += 1
+    }
+    var whole = 0
+    var frac_ms = 0
+    if dot < 0 {
+        let sl = try bytes_slice(read t, 0, n)
+        whole = match slice_parse_int(sl) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return ok(TimeoutCfg { ms: 120000, label: "120" })
+            }
+        }
+    } else {
+        if dot > 0 {
+            let sl = try bytes_slice(read t, 0, dot)
+            whole = match slice_parse_int(sl) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return ok(TimeoutCfg { ms: 120000, label: "120" })
+                }
+            }
+        }
+        var mult = 100
+        var fi = try add_checked(dot, 1)
+        while fi >= 0 and fi < n and mult >= 1 {
+            let d = t[fi] - 48
+            frac_ms = try add_checked(frac_ms, try mul_checked(d, mult))
+            mult = try div_checked(mult, 10)
+            fi += 1
+        }
+    }
+    if whole > 86400 {
+        whole = 86400
+    }
+    var ms = try add_checked(try mul_checked(whole, 1000), frac_ms)
+    var lbl = t
+    if ms < 50 {
+        ms = 50
+        lbl = "0.05"
+    }
+    return ok(TimeoutCfg { ms: ms, label: lbl })
+}
+
+fn wrap_tool_result(text: read Bytes, is_err: Bool) -> Result(Bytes, Int) {
+    var b = try buf_new(bytes_len(read text) + 64)
+    try buf_append_slice(inout b, str_slice("{\"content\":[{\"type\":\"text\",\"text\":"))
+    try CliUtil.append_json_str(inout b, read text)
+    try buf_append_slice(inout b, str_slice("}],\"isError\":"))
+    let bs = if is_err {
+        yield str_slice("true")
+    } else {
+        yield str_slice("false")
+    }
+    try buf_append_slice(inout b, bs)
+    try buf_push_byte(inout b, 125)
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn err_result(msg: read Bytes) -> Result(Bytes, Int) {
+    var pb = try buf_new(bytes_len(read msg) + 32)
+    try buf_append_slice(inout pb, str_slice("{\"ok\":false,\"error\":"))
+    try CliUtil.append_json_str(inout pb, read msg)
+    try buf_push_byte(inout pb, 125)
+    let p = try CliUtil.buf_to_bytes(read pb)
+    return wrap_tool_result(read p, true)
+}
+
+fn has_nul(s: read Bytes) -> Bool {
+    var i = 0
+    while i < bytes_len(read s) {
+        if s[i] == 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn check_tool_keys(doc: read JsonDoc, name: read Bytes, args_idx: Int) -> Result(Bytes, Int) {
+    let av = try map_err(Json.get_node(read doc, args_idx), |_| => 1)
+    match av {
+        JsonVal.JObj(_, _) => {
+        }
+        _ => {
+            return ok("arguments must be a JSON object")
+        }
+    }
+    let n = try map_err(Json.obj_len(read doc, args_idx), |_| => 1)
+    var unknown = try list_new(Bytes, 4)
+    var i = 0
+    while i < n {
+        let ent = try map_err(Json.obj_entry_at(read doc, args_idx, i), |_| => 1)
+        let k = ent.key
+        if not tool_allowed_arg(read name, read k) {
+            _ = try list_push(inout unknown, take k)
+        }
+        i += 1
+    }
+    if list_len(read unknown) > 0 {
+        Sort.sort_list(inout unknown)
+        var b = try buf_new(128)
+        try buf_append_slice(inout b, str_slice("unknown argument(s) for "))
+        try buf_append_bytes(inout b, read name)
+        try buf_append_slice(inout b, str_slice(": "))
+        var ui = 0
+        while ui < list_len(read unknown) {
+            if ui > 0 {
+                try buf_append_slice(inout b, str_slice(", "))
+            }
+            try buf_append_bytes(inout b, read unknown[ui])
+            ui += 1
+        }
+        return CliUtil.buf_to_bytes(read b)
+    }
+    if bytes_eq(read name, "rain_doc") {
+        match Json.obj_get(read doc, args_idx, "target") {
+            ok(_) => {
+            }
+            err(_) => {
+                return ok("missing required argument 'target'")
+            }
+        }
+    } else if bytes_eq(read name, "rain_diff") {
+        match Json.obj_get(read doc, args_idx, "old_path") {
+            ok(_) => {
+            }
+            err(_) => {
+                return ok("missing required argument 'old_path'")
+            }
+        }
+        match Json.obj_get(read doc, args_idx, "new_path") {
+            ok(_) => {
+            }
+            err(_) => {
+                return ok("missing required argument 'new_path'")
+            }
+        }
+    } else {
+        match Json.obj_get(read doc, args_idx, "path") {
+            ok(_) => {
+            }
+            err(_) => {
+                return ok("missing required argument 'path'")
+            }
+        }
+    }
+    return ok("")
+}
+
+fn validate_file_path(doc: read JsonDoc, args_idx: Int, key: read Bytes, must_exist: Bool) -> Result(StrValRes, Int) with Files {
+    let idx = match Json.obj_get(read doc, args_idx, read key) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(StrValRes { ok_res: false, present: false, val: "", err_msg: try CliUtil.concat3("argument '", read key, "' must be a non-empty file path string") })
+        }
+    }
+    let nv = try map_err(Json.get_node(read doc, idx), |_| => 1)
+    match nv {
+        JsonVal.JStr(v) => {
+            if bytes_len(read v) == 0 or has_nul(read v) {
+                return ok(StrValRes { ok_res: false, present: false, val: "", err_msg: try CliUtil.concat3("argument '", read key, "' must be a non-empty file path string") })
+            }
+            if must_exist and not CliUtil.is_file(read v) {
+                let m1 = try CliUtil.concat3("file not found for '", read key, "': ")
+                return ok(StrValRes { ok_res: false, present: false, val: "", err_msg: try CliUtil.concat2(read m1, read v) })
+            }
+            return ok(StrValRes { ok_res: true, present: true, val: v, err_msg: "" })
+        }
+        _ => {
+            return ok(StrValRes { ok_res: false, present: false, val: "", err_msg: try CliUtil.concat3("argument '", read key, "' must be a non-empty file path string") })
+        }
+    }
+}
+
+fn validate_bool(doc: read JsonDoc, args_idx: Int, key: read Bytes) -> Result(BoolValRes, Int) {
+    let idx = match Json.obj_get(read doc, args_idx, read key) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(BoolValRes { ok_res: true, val: false, err_msg: "" })
+        }
+    }
+    let nv = try map_err(Json.get_node(read doc, idx), |_| => 1)
+    match nv {
+        JsonVal.JNull => {
+            return ok(BoolValRes { ok_res: true, val: false, err_msg: "" })
+        }
+        JsonVal.JBool(v) => {
+            return ok(BoolValRes { ok_res: true, val: v, err_msg: "" })
+        }
+        _ => {
+            return ok(BoolValRes { ok_res: false, val: false, err_msg: try CliUtil.concat3("argument '", read key, "' must be a boolean") })
+        }
+    }
+}
+
+fn validate_int(doc: read JsonDoc, args_idx: Int, key: read Bytes, lo: Int, hi: Int) -> Result(IntValRes, Int) {
+    let idx = match Json.obj_get(read doc, args_idx, read key) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(IntValRes { ok_res: true, present: false, val: 0, err_msg: "" })
+        }
+    }
+    let nv = try map_err(Json.get_node(read doc, idx), |_| => 1)
+    match nv {
+        JsonVal.JNull => {
+            return ok(IntValRes { ok_res: true, present: false, val: 0, err_msg: "" })
+        }
+        JsonVal.JInt(v) => {
+            if v < lo or v > hi {
+                let m1 = try CliUtil.concat3("argument '", read key, "' must be between ")
+                let m2 = try CliUtil.concat3(read try CliUtil.int_to_bytes(lo), " and ", read try CliUtil.int_to_bytes(hi))
+                return ok(IntValRes { ok_res: false, present: false, val: 0, err_msg: try CliUtil.concat2(read m1, read m2) })
+            }
+            return ok(IntValRes { ok_res: true, present: true, val: v, err_msg: "" })
+        }
+        _ => {
+            return ok(IntValRes { ok_res: false, present: false, val: 0, err_msg: try CliUtil.concat3("argument '", read key, "' must be an integer") })
+        }
+    }
+}
+
+fn validate_str(doc: read JsonDoc, args_idx: Int, key: read Bytes, max_len: Int) -> Result(StrValRes, Int) {
+    let idx = match Json.obj_get(read doc, args_idx, read key) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(StrValRes { ok_res: true, present: false, val: "", err_msg: "" })
+        }
+    }
+    let nv = try map_err(Json.get_node(read doc, idx), |_| => 1)
+    match nv {
+        JsonVal.JNull => {
+            return ok(StrValRes { ok_res: true, present: false, val: "", err_msg: "" })
+        }
+        JsonVal.JStr(v) => {
+            if bytes_len(read v) == 0 or has_nul(read v) or bytes_len(read v) > max_len {
+                return ok(StrValRes { ok_res: false, present: false, val: "", err_msg: try CliUtil.concat3("argument '", read key, "' must be a non-empty string") })
+            }
+            return ok(StrValRes { ok_res: true, present: true, val: v, err_msg: "" })
+        }
+        _ => {
+            return ok(StrValRes { ok_res: false, present: false, val: "", err_msg: try CliUtil.concat3("argument '", read key, "' must be a non-empty string") })
+        }
+    }
+}
+
+fn validate_code(doc: read JsonDoc, args_idx: Int, key: read Bytes) -> Result(StrValRes, Int) {
+    let idx = match Json.obj_get(read doc, args_idx, read key) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(StrValRes { ok_res: true, present: false, val: "", err_msg: "" })
+        }
+    }
+    let nv = try map_err(Json.get_node(read doc, idx), |_| => 1)
+    match nv {
+        JsonVal.JNull => {
+            return ok(StrValRes { ok_res: true, present: false, val: "", err_msg: "" })
+        }
+        JsonVal.JStr(v) => {
+            if has_nul(read v) or bytes_len(read v) > 16777216 {
+                return ok(StrValRes { ok_res: false, present: false, val: "", err_msg: try CliUtil.concat3("argument '", read key, "' must be a valid UTF-8 source string (<= 16 MiB)") })
+            }
+            return ok(StrValRes { ok_res: true, present: true, val: v, err_msg: "" })
+        }
+        _ => {
+            return ok(StrValRes { ok_res: false, present: false, val: "", err_msg: try CliUtil.concat3("argument '", read key, "' must be a valid UTF-8 source string (<= 16 MiB)") })
+        }
+    }
+}
+
+fn run_subproc(cmd_args: read List(Bytes), stdin_text: read Bytes) -> Result(Bytes, Int) with Env, Process {
+    let exe = try env_exe_path()
+    let to = try parse_mcp_timeout()
+    var opts = try list_new(Bytes, 2)
+    _ = try list_push(inout opts, try CliUtil.concat2("timeout_ms=", read try CliUtil.int_to_bytes(to.ms)))
+    var ob = try buf_new(1024)
+    var eb = try buf_new(512)
+    let rc = match proc_run_ex(read exe, read cmd_args, read opts, read stdin_text, inout ob, inout eb) {
+        ok(v) => {
+            yield v
+        }
+        err(e) => {
+            if e == 10 {
+                return err_result(read try CliUtil.concat3("command timed out after ", read to.label, "s"))
+            }
+            return err_result("failed to execute rain subprocess")
+        }
+    }
+    let out_s = try CliUtil.bytes_trim(read try CliUtil.buf_to_bytes(read ob))
+    if bytes_len(read out_s) > 0 {
+        return wrap_tool_result(read out_s, rc != 0)
+    }
+    let err_s = try CliUtil.bytes_trim(read try CliUtil.buf_to_bytes(read eb))
+    var fb = try buf_new(bytes_len(read err_s) + 32)
+    try buf_append_slice(inout fb, str_slice("{\"ok\":false,\"error\":"))
+    try CliUtil.append_json_str(inout fb, read err_s)
+    try buf_push_byte(inout fb, 125)
+    return wrap_tool_result(read try CliUtil.buf_to_bytes(read fb), rc != 0)
+}
+
+fn call_sim_tool(doc: read JsonDoc, args_idx: Int) -> Result(Bytes, Int) with Files, Env, Process {
+    let path = try validate_file_path(read doc, args_idx, "path", true)
+    if not path.ok_res {
+        return err_result(read path.err_msg)
+    }
+    let seeds = try validate_int(read doc, args_idx, "seeds", 1, 10000)
+    if not seeds.ok_res {
+        return err_result(read seeds.err_msg)
+    }
+    let rate = try validate_int(read doc, args_idx, "rate", 0, 100)
+    if not rate.ok_res {
+        return err_result(read rate.err_msg)
+    }
+    let max_events = try validate_int(read doc, args_idx, "max_events", 64, 262144)
+    if not max_events.ok_res {
+        return err_result(read max_events.err_msg)
+    }
+    let max_file_bytes = try validate_int(read doc, args_idx, "max_file_bytes", 1024, 268435456)
+    if not max_file_bytes.ok_res {
+        return err_result(read max_file_bytes.err_msg)
+    }
+    let jobs = try validate_int(read doc, args_idx, "jobs", 1, 16)
+    if not jobs.ok_res {
+        return err_result(read jobs.err_msg)
+    }
+    let seed = try validate_str(read doc, args_idx, "seed", 64)
+    if not seed.ok_res {
+        return err_result(read seed.err_msg)
+    }
+    let mask = try validate_str(read doc, args_idx, "mask", 65540)
+    if not mask.ok_res {
+        return err_result(read mask.err_msg)
+    }
+    let faults = try validate_str(read doc, args_idx, "faults", 64)
+    if not faults.ok_res {
+        return err_result(read faults.err_msg)
+    }
+    if faults.present {
+        let parts = try CliUtil.split_byte(read faults.val, 44)
+        var non_empty = 0
+        var pi = 0
+        while pi < list_len(read parts) {
+            let p = try CliUtil.bytes_trim(read parts[pi])
+            if bytes_len(read p) > 0 {
+                non_empty = try add_checked(non_empty, 1)
+                if not is_valid_fault(read p) {
+                    return err_result(read try CliUtil.concat2("invalid faults list: ", read faults.val))
+                }
+            }
+            pi += 1
+        }
+        if non_empty == 0 {
+            return err_result(read try CliUtil.concat2("invalid faults list: ", read faults.val))
+        }
+    }
+    let mode = try validate_str(read doc, args_idx, "mode", 32)
+    if not mode.ok_res {
+        return err_result(read mode.err_msg)
+    }
+    if mode.present and not is_valid_mode(read mode.val) {
+        return err_result(read try CliUtil.concat2("invalid mode: ", read mode.val))
+    }
+    let shrink = try validate_bool(read doc, args_idx, "shrink")
+    if not shrink.ok_res {
+        return err_result(read shrink.err_msg)
+    }
+    let sanitize = try validate_bool(read doc, args_idx, "sanitize")
+    if not sanitize.ok_res {
+        return err_result(read sanitize.err_msg)
+    }
+    var cmd = try list_new(Bytes, 24)
+    _ = try list_push(inout cmd, "sim")
+    _ = try list_push(inout cmd, "--json")
+    if seeds.present {
+        _ = try list_push(inout cmd, "--seeds")
+        _ = try list_push(inout cmd, try CliUtil.int_to_bytes(seeds.val))
+    }
+    if seed.present {
+        _ = try list_push(inout cmd, "--seed")
+        _ = try list_push(inout cmd, seed.val)
+    }
+    if mask.present {
+        _ = try list_push(inout cmd, "--mask")
+        _ = try list_push(inout cmd, mask.val)
+    }
+    if faults.present {
+        _ = try list_push(inout cmd, "--faults")
+        _ = try list_push(inout cmd, faults.val)
+    }
+    if rate.present {
+        _ = try list_push(inout cmd, "--rate")
+        _ = try list_push(inout cmd, try CliUtil.int_to_bytes(rate.val))
+    }
+    if max_events.present {
+        _ = try list_push(inout cmd, "--max-events")
+        _ = try list_push(inout cmd, try CliUtil.int_to_bytes(max_events.val))
+    }
+    if max_file_bytes.present {
+        _ = try list_push(inout cmd, "--max-file-bytes")
+        _ = try list_push(inout cmd, try CliUtil.int_to_bytes(max_file_bytes.val))
+    }
+    if mode.present {
+        _ = try list_push(inout cmd, "--mode")
+        _ = try list_push(inout cmd, mode.val)
+    }
+    if jobs.present {
+        _ = try list_push(inout cmd, "--jobs")
+        _ = try list_push(inout cmd, try CliUtil.int_to_bytes(jobs.val))
+    }
+    if shrink.val {
+        _ = try list_push(inout cmd, "--shrink")
+    }
+    if sanitize.val {
+        _ = try list_push(inout cmd, "--sanitize")
+    }
+    _ = try list_push(inout cmd, path.val)
+    return run_subproc(read cmd, "")
+}
+
+fn call_tool(doc: read JsonDoc, name: read Bytes, args_idx: Int) -> Result(Bytes, Int) with Files, Env, Process {
+    if not is_known_tool(read name) {
+        return err_result(read try CliUtil.concat2("unknown tool ", read name))
+    }
+    let kerr = try check_tool_keys(read doc, read name, args_idx)
+    if bytes_len(read kerr) > 0 {
+        return err_result(read kerr)
+    }
+    if bytes_eq(read name, "rain_check") {
+        let code = try validate_code(read doc, args_idx, "code")
+        if not code.ok_res {
+            return err_result(read code.err_msg)
+        }
+        let path = try validate_file_path(read doc, args_idx, "path", not code.present)
+        if not path.ok_res {
+            return err_result(read path.err_msg)
+        }
+        let sanitize = try validate_bool(read doc, args_idx, "sanitize")
+        if not sanitize.ok_res {
+            return err_result(read sanitize.err_msg)
+        }
+        let forbid = try validate_bool(read doc, args_idx, "forbid_comments")
+        if not forbid.ok_res {
+            return err_result(read forbid.err_msg)
+        }
+        var cmd = try list_new(Bytes, 10)
+        _ = try list_push(inout cmd, "check")
+        _ = try list_push(inout cmd, "--json")
+        if sanitize.val {
+            _ = try list_push(inout cmd, "--sanitize")
+        }
+        if forbid.val {
+            _ = try list_push(inout cmd, "--forbid-comments")
+        }
+        if code.present {
+            _ = try list_push(inout cmd, "--stdin")
+            _ = try list_push(inout cmd, "--virtual-path")
+            _ = try list_push(inout cmd, path.val)
+            return run_subproc(read cmd, read code.val)
+        }
+        _ = try list_push(inout cmd, path.val)
+        return run_subproc(read cmd, "")
+    }
+    if bytes_eq(read name, "rain_doc") {
+        let target = try validate_str(read doc, args_idx, "target", 512)
+        if not target.ok_res {
+            return err_result(read target.err_msg)
+        }
+        let symbol = try validate_str(read doc, args_idx, "symbol", 128)
+        if not symbol.ok_res {
+            return err_result(read symbol.err_msg)
+        }
+        let forbid = try validate_bool(read doc, args_idx, "forbid_comments")
+        if not forbid.ok_res {
+            return err_result(read forbid.err_msg)
+        }
+        var cmd = try list_new(Bytes, 8)
+        _ = try list_push(inout cmd, "doc")
+        _ = try list_push(inout cmd, "--json")
+        if symbol.present {
+            _ = try list_push(inout cmd, "--symbol")
+            _ = try list_push(inout cmd, symbol.val)
+        }
+        if forbid.val {
+            _ = try list_push(inout cmd, "--forbid-comments")
+        }
+        _ = try list_push(inout cmd, target.val)
+        return run_subproc(read cmd, "")
+    }
+    if bytes_eq(read name, "rain_inspect") {
+        let code = try validate_code(read doc, args_idx, "code")
+        if not code.ok_res {
+            return err_result(read code.err_msg)
+        }
+        let path = try validate_file_path(read doc, args_idx, "path", not code.present)
+        if not path.ok_res {
+            return err_result(read path.err_msg)
+        }
+        let symbol = try validate_str(read doc, args_idx, "symbol", 128)
+        if not symbol.ok_res {
+            return err_result(read symbol.err_msg)
+        }
+        let forbid = try validate_bool(read doc, args_idx, "forbid_comments")
+        if not forbid.ok_res {
+            return err_result(read forbid.err_msg)
+        }
+        var cmd = try list_new(Bytes, 10)
+        _ = try list_push(inout cmd, "inspect")
+        if symbol.present {
+            _ = try list_push(inout cmd, "--symbol")
+            _ = try list_push(inout cmd, symbol.val)
+        }
+        if forbid.val {
+            _ = try list_push(inout cmd, "--forbid-comments")
+        }
+        if code.present {
+            _ = try list_push(inout cmd, "--stdin")
+            _ = try list_push(inout cmd, "--virtual-path")
+            _ = try list_push(inout cmd, path.val)
+            return run_subproc(read cmd, read code.val)
+        }
+        _ = try list_push(inout cmd, path.val)
+        return run_subproc(read cmd, "")
+    }
+    if bytes_eq(read name, "rain_test") {
+        let path = try validate_file_path(read doc, args_idx, "path", true)
+        if not path.ok_res {
+            return err_result(read path.err_msg)
+        }
+        let sanitize = try validate_bool(read doc, args_idx, "sanitize")
+        if not sanitize.ok_res {
+            return err_result(read sanitize.err_msg)
+        }
+        let forbid = try validate_bool(read doc, args_idx, "forbid_comments")
+        if not forbid.ok_res {
+            return err_result(read forbid.err_msg)
+        }
+        let filt = try validate_str(read doc, args_idx, "filter", 128)
+        if not filt.ok_res {
+            return err_result(read filt.err_msg)
+        }
+        var cmd = try list_new(Bytes, 10)
+        _ = try list_push(inout cmd, "test")
+        _ = try list_push(inout cmd, "--json")
+        if sanitize.val {
+            _ = try list_push(inout cmd, "--sanitize")
+        }
+        if forbid.val {
+            _ = try list_push(inout cmd, "--forbid-comments")
+        }
+        if filt.present {
+            _ = try list_push(inout cmd, "--filter")
+            _ = try list_push(inout cmd, filt.val)
+        }
+        _ = try list_push(inout cmd, path.val)
+        return run_subproc(read cmd, "")
+    }
+    if bytes_eq(read name, "rain_sim") {
+        return call_sim_tool(read doc, args_idx)
+    }
+    if bytes_eq(read name, "rain_diff") {
+        let old_p = try validate_file_path(read doc, args_idx, "old_path", true)
+        if not old_p.ok_res {
+            return err_result(read old_p.err_msg)
+        }
+        let new_p = try validate_file_path(read doc, args_idx, "new_path", true)
+        if not new_p.ok_res {
+            return err_result(read new_p.err_msg)
+        }
+        var cmd = try list_new(Bytes, 6)
+        _ = try list_push(inout cmd, "diff")
+        _ = try list_push(inout cmd, "--json")
+        _ = try list_push(inout cmd, old_p.val)
+        _ = try list_push(inout cmd, new_p.val)
+        return run_subproc(read cmd, "")
+    }
+    if bytes_eq(read name, "rain_format") {
+        let path = try validate_file_path(read doc, args_idx, "path", true)
+        if not path.ok_res {
+            return err_result(read path.err_msg)
+        }
+        let write_flag = try validate_bool(read doc, args_idx, "write")
+        if not write_flag.ok_res {
+            return err_result(read write_flag.err_msg)
+        }
+        let forbid = try validate_bool(read doc, args_idx, "forbid_comments")
+        if not forbid.ok_res {
+            return err_result(read forbid.err_msg)
+        }
+        let raw = match file_read(read path.val) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return err_result("failed to read file")
+            }
+        }
+        let fr = try CliFormat.format_rain(read raw, forbid.val)
+        if not fr.ok_res {
+            return err_result(read fr.err_msg)
+        }
+        let changed = not bytes_eq(read raw, read fr.formatted)
+        if write_flag.val and changed {
+            match file_write(read path.val, read fr.formatted) {
+                ok(_) => {
+                }
+                err(_) => {
+                    return err_result("failed to write file")
+                }
+            }
+        }
+        var pb = try buf_new(bytes_len(read fr.formatted) + 128)
+        try buf_append_slice(inout pb, str_slice("{\"ok\":true,\"path\":"))
+        try CliUtil.append_json_str(inout pb, read path.val)
+        try buf_append_slice(inout pb, str_slice(",\"changed\":"))
+        let cs = if changed {
+            yield str_slice("true")
+        } else {
+            yield str_slice("false")
+        }
+        try buf_append_slice(inout pb, cs)
+        if write_flag.val {
+            try buf_append_slice(inout pb, str_slice(",\"written\":true}"))
+        } else {
+            try buf_append_slice(inout pb, str_slice(",\"formatted\":"))
+            try CliUtil.append_json_str(inout pb, read fr.formatted)
+            try buf_push_byte(inout pb, 125)
+        }
+        return wrap_tool_result(read try CliUtil.buf_to_bytes(read pb), false)
+    }
+    if bytes_eq(read name, "rain_audit") {
+        let path = try validate_file_path(read doc, args_idx, "path", true)
+        if not path.ok_res {
+            return err_result(read path.err_msg)
+        }
+        let certs = try validate_bool(read doc, args_idx, "certs")
+        if not certs.ok_res {
+            return err_result(read certs.err_msg)
+        }
+        let vlean = try validate_bool(read doc, args_idx, "verify_lean")
+        if not vlean.ok_res {
+            return err_result(read vlean.err_msg)
+        }
+        let forbid = try validate_bool(read doc, args_idx, "forbid_comments")
+        if not forbid.ok_res {
+            return err_result(read forbid.err_msg)
+        }
+        var cmd = try list_new(Bytes, 8)
+        _ = try list_push(inout cmd, "audit")
+        _ = try list_push(inout cmd, "--json")
+        if certs.val {
+            _ = try list_push(inout cmd, "--certs")
+        }
+        if vlean.val {
+            _ = try list_push(inout cmd, "--verify-lean")
+        }
+        if forbid.val {
+            _ = try list_push(inout cmd, "--forbid-comments")
+        }
+        _ = try list_push(inout cmd, path.val)
+        return run_subproc(read cmd, "")
+    }
+    return err_result(read try CliUtil.concat2("unknown tool ", read name))
+}
+
+fn handle_request_line(raw: read Bytes) -> Result(Bytes, Int) with Files, Env, Process {
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    match Json.parse(sl) {
+        err(_) => {
+            return ok("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+        }
+        ok(doc) => {
+            defer Json.free_doc(take doc)
+            let r = Json.root_idx(read doc)
+            let rv = try map_err(Json.get_node(read doc, r), |_| => 1)
+            match rv {
+                JsonVal.JObj(_, _) => {
+                }
+                _ => {
+                    return ok("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}")
+                }
+            }
+            var method: Bytes = ""
+            match Json.obj_get(read doc, r, "method") {
+                ok(midx) => {
+                    let mv = try map_err(Json.get_node(read doc, midx), |_| => 1)
+                    match mv {
+                        JsonVal.JStr(s) => {
+                            method = s
+                        }
+                        _ => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            var has_id = false
+            var id_json: Bytes = "null"
+            match Json.obj_get(read doc, r, "id") {
+                ok(iidx) => {
+                    let iv = try map_err(Json.get_node(read doc, iidx), |_| => 1)
+                    match iv {
+                        JsonVal.JNull => {
+                        }
+                        _ => {
+                            has_id = true
+                            var ib = try buf_new(32)
+                            try map_err(Json.stringify(read doc, iidx, inout ib), |_| => 1)
+                            id_json = try CliUtil.buf_to_bytes(read ib)
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            if bytes_eq(read method, "notifications/initialized") {
+                return ok("")
+            }
+            if bytes_eq(read method, "initialize") {
+                var b = try buf_new(256)
+                try buf_append_slice(inout b, str_slice("{\"jsonrpc\":\"2.0\",\"id\":"))
+                try buf_append_bytes(inout b, read id_json)
+                try buf_append_slice(inout b, str_slice(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"rain-mcp\",\"version\":"))
+                try CliUtil.append_json_str(inout b, read RAIN_VERSION)
+                try buf_append_slice(inout b, str_slice("}}}"))
+                return CliUtil.buf_to_bytes(read b)
+            }
+            if bytes_eq(read method, "ping") {
+                var b = try buf_new(64)
+                try buf_append_slice(inout b, str_slice("{\"jsonrpc\":\"2.0\",\"id\":"))
+                try buf_append_bytes(inout b, read id_json)
+                try buf_append_slice(inout b, str_slice(",\"result\":{}}"))
+                return CliUtil.buf_to_bytes(read b)
+            }
+            if bytes_eq(read method, "tools/list") {
+                let specs = tool_specs_json()
+                var b = try buf_new(bytes_len(read specs) + 64)
+                try buf_append_slice(inout b, str_slice("{\"jsonrpc\":\"2.0\",\"id\":"))
+                try buf_append_bytes(inout b, read id_json)
+                try buf_append_slice(inout b, str_slice(",\"result\":{\"tools\":"))
+                try buf_append_bytes(inout b, read specs)
+                try buf_append_slice(inout b, str_slice("}}"))
+                return CliUtil.buf_to_bytes(read b)
+            }
+            if bytes_eq(read method, "tools/call") {
+                var res_j: Bytes = ""
+                match Json.obj_get(read doc, r, "params") {
+                    err(_) => {
+                        res_j = try err_result("params must be object")
+                    }
+                    ok(pidx) => {
+                        let pv = try map_err(Json.get_node(read doc, pidx), |_| => 1)
+                        var is_obj = false
+                        match pv {
+                            JsonVal.JObj(_, _) => {
+                                is_obj = true
+                            }
+                            _ => {
+                            }
+                        }
+                        if not is_obj {
+                            res_j = try err_result("params must be object")
+                        } else {
+                            var tname: Bytes = ""
+                            match Json.obj_get(read doc, pidx, "name") {
+                                ok(nidx) => {
+                                    let nv = try map_err(Json.get_node(read doc, nidx), |_| => 1)
+                                    match nv {
+                                        JsonVal.JStr(s) => {
+                                            tname = s
+                                        }
+                                        _ => {
+                                        }
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                            match Json.obj_get(read doc, pidx, "arguments") {
+                                ok(aidx) => {
+                                    res_j = try call_tool(read doc, read tname, aidx)
+                                }
+                                err(_) => {
+                                    let esl = str_slice("{}")
+                                    with edoc = try map_err(Json.parse(esl), |_| => 1) {
+                                        res_j = try call_tool(read edoc, read tname, Json.root_idx(read edoc))
+                                    } close Json.free_doc(take edoc)
+                                }
+                            }
+                        }
+                    }
+                }
+                var b = try buf_new(bytes_len(read res_j) + 64)
+                try buf_append_slice(inout b, str_slice("{\"jsonrpc\":\"2.0\",\"id\":"))
+                try buf_append_bytes(inout b, read id_json)
+                try buf_append_slice(inout b, str_slice(",\"result\":"))
+                try buf_append_bytes(inout b, read res_j)
+                try buf_push_byte(inout b, 125)
+                return CliUtil.buf_to_bytes(read b)
+            }
+            if not has_id {
+                return ok("")
+            }
+            var b = try buf_new(128)
+            try buf_append_slice(inout b, str_slice("{\"jsonrpc\":\"2.0\",\"id\":"))
+            try buf_append_bytes(inout b, read id_json)
+            try buf_append_slice(inout b, str_slice(",\"error\":{\"code\":-32601,\"message\":"))
+            let msg = try CliUtil.concat2("Method not found: ", read method)
+            try CliUtil.append_json_str(inout b, read msg)
+            try buf_append_slice(inout b, str_slice("}}"))
+            return CliUtil.buf_to_bytes(read b)
+        }
+    }
+}
+
+pub fn cmd_mcp(layout: read RainLayout, args: read List(Bytes)) -> Int with Files, Env, Process, Stdio {
+    _ = bytes_len(read layout.prefix)
+    _ = list_len(read args)
+    while true {
+        var lb = match buf_new(1024) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let n = match stdio_read_line(inout lb, 16777216) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 0
+            }
+        }
+        if n == 0 {
+            return 0
+        }
+        let line = match CliUtil.buf_to_bytes(read lb) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let trimmed = match CliUtil.bytes_trim(read line) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                continue
+            }
+        }
+        if bytes_len(read trimmed) == 0 {
+            continue
+        }
+        match handle_request_line(read trimmed) {
+            ok(resp) => {
+                if bytes_len(read resp) > 0 {
+                    CliUtil.println(read resp)
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+    return 0
+}

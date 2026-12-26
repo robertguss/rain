@@ -30,6 +30,12 @@ pub struct InspectOut {
     raw_json: Bytes
 }
 
+pub struct InspectDepsOut {
+    ok_res: Bool,
+    raw_json: Bytes,
+    deps: List(Bytes)
+}
+
 fn json_get_str(doc: read JsonDoc, obj: Int, key: read Bytes) -> Result(Bytes, Int) {
     match Json.obj_get(read doc, obj, read key) {
         ok(idx) => {
@@ -522,17 +528,25 @@ fn store_lsp_dep_cache(cache_dir: read Bytes, ckey: read Bytes, tmp_iface: read 
     return ok(iface)
 }
 
-pub fn inspect_project(layout: read RainLayout, rainc: read Bytes, entry: read Bytes, buffers: read Map(Bytes, Bytes), has_buffers: Bool, forbid_comments: Bool) -> Result(InspectOut, Int) with Files, Env, Process, Stdio, Clock {
+pub fn inspect_project_with_deps(layout: read RainLayout, rainc: read Bytes, entry: read Bytes, buffers: read Map(Bytes, Bytes), has_buffers: Bool, forbid_comments: Bool) -> Result(InspectDepsOut, Int) with Files, Env, Process, Stdio, Clock {
     let entry_abs = try CliUtil.path_abs(read entry)
     let cache_dir = try CliUtil.path_join(read layout.cache_dir, "lsp_ifaces")
     let rtag = try CliCache.rainc_cache_tag(read rainc)
+    var deps_out = try list_new(Bytes, 8)
     let graph = match CliGraph.collect_module_order_with_buffers(read layout, read entry_abs, not has_buffers, read buffers, has_buffers) {
         ok(v) => {
             yield v
         }
         err(_) => {
-            return ok(InspectOut { ok_res: false, raw_json: try inspection_error_json(read entry_abs, "module resolution failed") })
+            return ok(InspectDepsOut { ok_res: false, raw_json: try inspection_error_json(read entry_abs, "module resolution failed"), deps: deps_out })
         }
+    }
+    var di = 0
+    while di < list_len(read graph.order) {
+        if not bytes_eq(read graph.order[di], read entry_abs) {
+            _ = try list_push(inout deps_out, try bytes_clone(read graph.order[di]))
+        }
+        di += 1
     }
     let work = try CliUtil.make_temp_dir("/tmp", "rain-inspect")
     let entry_direct_deps = try find_edge_deps_copy(read graph, read entry_abs)
@@ -555,7 +569,7 @@ pub fn inspect_project(layout: read RainLayout, rainc: read Bytes, entry: read B
                     }
                     err(_) => {
                         _ = CliUtil.rm_rf(read work)
-                        return ok(InspectOut { ok_res: false, raw_json: try inspection_error_json(read entry_abs, "failed to read dependency") })
+                        return ok(InspectDepsOut { ok_res: false, raw_json: try inspection_error_json(read entry_abs, "failed to read dependency"), deps: deps_out })
                     }
                 }
             }
@@ -651,11 +665,11 @@ pub fn inspect_project(layout: read RainLayout, rainc: read Bytes, entry: read B
                     yield info.raw_json
                 }
             }
-            return ok(InspectOut { ok_res: info.ok_res, raw_json: resolved_j })
+            return ok(InspectDepsOut { ok_res: info.ok_res, raw_json: resolved_j, deps: deps_out })
         }
         if not info.ok_res {
             _ = CliUtil.rm_rf(read work)
-            return ok(info)
+            return ok(InspectDepsOut { ok_res: info.ok_res, raw_json: info.raw_json, deps: deps_out })
         }
         var mod_name: Bytes = ""
         let exp_list = try extract_exports_from_info(read info.raw_json, read mod_p, inout mod_name)
@@ -674,7 +688,7 @@ pub fn inspect_project(layout: read RainLayout, rainc: read Bytes, entry: read B
         let if_res = try compiler_json(read rainc, read fargs, read mod_p)
         if not if_res.ok_res {
             _ = CliUtil.rm_rf(read work)
-            return ok(if_res)
+            return ok(InspectDepsOut { ok_res: if_res.ok_res, raw_json: if_res.raw_json, deps: deps_out })
         }
         let stored_iface = try store_lsp_dep_cache(read cache_dir, read ckey, read tmp_iface, read mod_name, read exp_list)
         _ = try map_put(inout ifaces, read mod_p, take stored_iface)
@@ -689,7 +703,12 @@ pub fn inspect_project(layout: read RainLayout, rainc: read Bytes, entry: read B
         oi += 1
     }
     _ = CliUtil.rm_rf(read work)
-    return ok(InspectOut { ok_res: false, raw_json: try inspection_error_json(read entry_abs, "missing entry module") })
+    return ok(InspectDepsOut { ok_res: false, raw_json: try inspection_error_json(read entry_abs, "missing entry module"), deps: deps_out })
+}
+
+pub fn inspect_project(layout: read RainLayout, rainc: read Bytes, entry: read Bytes, buffers: read Map(Bytes, Bytes), has_buffers: Bool, forbid_comments: Bool) -> Result(InspectOut, Int) with Files, Env, Process, Stdio, Clock {
+    let r = try inspect_project_with_deps(read layout, read rainc, read entry, read buffers, has_buffers, forbid_comments)
+    return ok(InspectOut { ok_res: r.ok_res, raw_json: r.raw_json })
 }
 
 fn impl_matches_symbol(doc: read JsonDoc, im_idx: Int, symbol: read Bytes) -> Result(Bool, Int) {

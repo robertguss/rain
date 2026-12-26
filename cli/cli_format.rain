@@ -5,19 +5,19 @@ import CliPkg
 import CliUtil
 import std.Sort
 
-const TK_NL: Int = 1
-const TK_COMMENT: Int = 2
-const TK_CHAR: Int = 3
-const TK_STR: Int = 4
-const TK_INT: Int = 5
-const TK_FLOAT: Int = 6
-const TK_KW: Int = 7
-const TK_UPPER: Int = 8
-const TK_LOWER: Int = 9
-const TK_OP: Int = 10
-const TK_PUNCT: Int = 11
+pub const TK_NL: Int = 1
+pub const TK_COMMENT: Int = 2
+pub const TK_CHAR: Int = 3
+pub const TK_STR: Int = 4
+pub const TK_INT: Int = 5
+pub const TK_FLOAT: Int = 6
+pub const TK_KW: Int = 7
+pub const TK_UPPER: Int = 8
+pub const TK_LOWER: Int = 9
+pub const TK_OP: Int = 10
+pub const TK_PUNCT: Int = 11
 
-struct FmtTok {
+pub struct FmtTok {
     kind: Int,
     val: Bytes
 }
@@ -81,7 +81,7 @@ fn is_all_upper_with_underscore(s: read Bytes) -> Bool {
     return has_us and has_alpha
 }
 
-struct TokResult {
+pub struct TokResult {
     ok_res: Bool,
     err_msg: Bytes,
     tokens: List(FmtTok)
@@ -91,7 +91,7 @@ fn tok_err(msg: read Bytes) -> Result(TokResult, Int) {
     return ok(TokResult { ok_res: false, err_msg: try bytes_clone(read msg), tokens: try list_new(FmtTok, 1) })
 }
 
-fn tokenize_rain(src: read Bytes, forbid_comments: Bool) -> Result(TokResult, Int) {
+pub fn tokenize_rain(src: read Bytes, forbid_comments: Bool) -> Result(TokResult, Int) {
     var tokens = try list_new(FmtTok, 64)
     let n = bytes_len(read src)
     var i = 0

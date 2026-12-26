@@ -29,6 +29,7 @@ pub struct HandlerRecord {
 
 pub struct AmbientStdoutRec {
     owner: Bytes,
+    builtin: Bytes,
     line: Int,
     in_test: Bool,
     raw_json: Bytes
@@ -61,11 +62,11 @@ pub struct ModuleSurface {
     ambient_stdout: List(AmbientStdoutRec)
 }
 
-fn is_live_handler(h: read Bytes) -> Bool {
+pub fn is_live_handler(h: read Bytes) -> Bool {
     return bytes_eq(read h, "OsFiles") or bytes_eq(read h, "OsClock") or bytes_eq(read h, "OsEnv") or bytes_eq(read h, "OsStdio") or bytes_eq(read h, "OsEntropy") or bytes_eq(read h, "OsProcess") or bytes_eq(read h, "OsSignal") or bytes_eq(read h, "Blocking") or bytes_eq(read h, "Evented") or bytes_eq(read h, "Loopback")
 }
 
-fn is_ffi_handler(h: read Bytes) -> Bool {
+pub fn is_ffi_handler(h: read Bytes) -> Bool {
     return bytes_eq(read h, "AuditedFfi")
 }
 
@@ -905,11 +906,12 @@ pub fn extract_module_surface(layout: read RainLayout, path: read Bytes, strict:
                 while i < na {
                     let ae = try map_err(Json.arr_get(read doc, aidx, i), |_| => 1)
                     let ow = try jstr(read doc, ae, "owner")
+                    let bi_name = try jstr(read doc, ae, "builtin")
                     let ln = jint(read doc, ae, "line", 0)
                     let in_t = jbool(read doc, ae, "in_test", false)
                     var ab = try buf_new(96)
                     try map_err(Json.stringify(read doc, ae, inout ab), |_| => 1)
-                    _ = try list_push(inout ambient_stdout, AmbientStdoutRec { owner: ow, line: ln, in_test: in_t, raw_json: try CliUtil.buf_to_bytes(read ab) })
+                    _ = try list_push(inout ambient_stdout, AmbientStdoutRec { owner: ow, builtin: bi_name, line: ln, in_test: in_t, raw_json: try CliUtil.buf_to_bytes(read ab) })
                     i += 1
                 }
             }

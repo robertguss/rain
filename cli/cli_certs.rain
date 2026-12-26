@@ -1,0 +1,2635 @@
+module CliCerts
+
+import CliCache
+import CliLayout
+import CliUtil
+import std.Crypto
+import std.Json
+import std.Sort
+
+pub struct CertVerifyRes {
+    ok_res: Bool,
+    detail: Bytes,
+    counts_summary: Bytes,
+    total: Int
+}
+
+struct SrcTok {
+    kind: Bytes,
+    text: Bytes,
+    line: Int,
+    col: Int
+}
+
+struct LineTok {
+    kind: Bytes,
+    text: Bytes,
+    col: Int,
+    depth: Int,
+    blk: Int,
+    excl: List(Int)
+}
+
+struct LineBucket {
+    items: List(LineTok)
+}
+
+struct SiteRec {
+    skind: Bytes,
+    line: Int,
+    col: Int,
+    fn_name: Bytes,
+    is_gen: Bool
+}
+
+struct ScanOut {
+    sites: List(SiteRec),
+    lines: List(LineBucket)
+}
+
+struct BlockExclEntry {
+    excl: List(Int)
+}
+
+struct PendingExclEntry {
+    depth: Int,
+    excl: List(Int)
+}
+
+struct FnHeader {
+    fn_name: Bytes,
+    is_gen: Bool,
+    has_panic: Bool
+}
+
+struct CountPair {
+    key: Bytes,
+    cnt: Int
+}
+
+struct ProvRes {
+    ok_res: Bool,
+    msg: Bytes
+}
+
+struct SwapPair {
+    key: Bytes,
+    other: Bytes,
+    other_line: Int,
+    other_col: Int
+}
+
+fn map_op(op: read Bytes) -> Result(Bytes, Int) {
+    if bytes_eq(read op, "add") {
+        return ok(".add")
+    }
+    if bytes_eq(read op, "sub") {
+        return ok(".sub")
+    }
+    if bytes_eq(read op, "sub_rel") {
+        return ok(".subRel")
+    }
+    if bytes_eq(read op, "sub_luf") {
+        return ok(".subLuf")
+    }
+    if bytes_eq(read op, "mul") {
+        return ok(".mul")
+    }
+    if bytes_eq(read op, "neg") {
+        return ok(".neg")
+    }
+    return err(1)
+}
+
+fn map_index_mode(m: read Bytes) -> Result(Bytes, Int) {
+    if bytes_eq(read m, "interval") {
+        return ok(".interval")
+    }
+    if bytes_eq(read m, "rel_direct") {
+        return ok(".relDirect")
+    }
+    if bytes_eq(read m, "luf_rel") {
+        return ok(".lufRel")
+    }
+    if bytes_eq(read m, "trans_rel") {
+        return ok(".transRel")
+    }
+    return err(1)
+}
+
+fn map_ord_mode(m: read Bytes) -> Result(Bytes, Int) {
+    if bytes_eq(read m, "interval") {
+        return ok(".interval")
+    }
+    if bytes_eq(read m, "same_var") {
+        return ok(".sameVar")
+    }
+    if bytes_eq(read m, "luf") {
+        return ok(".luf")
+    }
+    if bytes_eq(read m, "rel") {
+        return ok(".rel")
+    }
+    if bytes_eq(read m, "end_is_len_direct") {
+        return ok(".endIsLenDirect")
+    }
+    if bytes_eq(read m, "end_is_len_luf") {
+        return ok(".endIsLenLuf")
+    }
+    if bytes_eq(read m, "end_is_len_trans") {
+        return ok(".endIsLenTrans")
+    }
+    return err(1)
+}
+
+fn map_hi_mode(m: read Bytes) -> Result(Bytes, Int) {
+    if bytes_eq(read m, "interval") {
+        return ok(".interval")
+    }
+    if bytes_eq(read m, "end_is_len") {
+        return ok(".endIsLen")
+    }
+    if bytes_eq(read m, "rel_direct") {
+        return ok(".relDirect")
+    }
+    if bytes_eq(read m, "luf_rel") {
+        return ok(".lufRel")
+    }
+    if bytes_eq(read m, "trans_rel") {
+        return ok(".transRel")
+    }
+    return err(1)
+}
+
+fn is_guard_kw(s: read Bytes) -> Bool {
+    return bytes_eq(read s, "if") or bytes_eq(read s, "while") or bytes_eq(read s, "for") or bytes_eq(read s, "else")
+}
+
+fn is_assign_op(s: read Bytes) -> Bool {
+    return bytes_eq(read s, "=") or bytes_eq(read s, "+=") or bytes_eq(read s, "-=") or bytes_eq(read s, "+%=") or bytes_eq(read s, "-%=")
+}
+
+fn is_decl_prefix(s: read Bytes) -> Bool {
+    return bytes_eq(read s, "fn") or bytes_eq(read s, "struct") or bytes_eq(read s, "enum") or bytes_eq(read s, "trait") or bytes_eq(read s, "impl")
+}
+
+fn is_scalar_type_name(s: read Bytes) -> Bool {
+    return bytes_eq(read s, "u8") or bytes_eq(read s, "u16") or bytes_eq(read s, "u32") or bytes_eq(read s, "u64") or bytes_eq(read s, "i8") or bytes_eq(read s, "i16") or bytes_eq(read s, "i32") or bytes_eq(read s, "i64") or bytes_eq(read s, "f32") or bytes_eq(read s, "f64")
+}
+
+fn is_effect_name(s: read Bytes) -> Bool {
+    return bytes_eq(read s, "Net") or bytes_eq(read s, "Clock") or bytes_eq(read s, "Fs") or bytes_eq(read s, "Env") or bytes_eq(read s, "Stdio") or bytes_eq(read s, "Proc") or bytes_eq(read s, "Entropy") or bytes_eq(read s, "Ffi") or bytes_eq(read s, "Signal") or bytes_eq(read s, "Panic") or bytes_eq(read s, "CownSync")
+}
+
+fn is_float_type_name(s: read Bytes) -> Bool {
+    return bytes_eq(read s, "Float64") or bytes_eq(read s, "f64") or bytes_eq(read s, "f32")
+}
+
+fn is_non_index_prev(s: read Bytes) -> Bool {
+    return bytes_eq(read s, "spawn") or bytes_eq(read s, "impl") or bytes_eq(read s, "fn") or bytes_eq(read s, "struct") or bytes_eq(read s, "enum") or bytes_eq(read s, "trait") or bytes_eq(read s, "return") or bytes_eq(read s, "let") or bytes_eq(read s, "var") or bytes_eq(read s, "if") or bytes_eq(read s, "while") or bytes_eq(read s, "for") or bytes_eq(read s, "match") or bytes_eq(read s, "in") or bytes_eq(read s, "else") or bytes_eq(read s, "yield") or bytes_eq(read s, "try") or bytes_eq(read s, "and") or bytes_eq(read s, "or") or bytes_eq(read s, "not") or bytes_eq(read s, "read") or bytes_eq(read s, "inout") or bytes_eq(read s, "take") or bytes_eq(read s, "when") or bytes_eq(read s, "with") or bytes_eq(read s, "close") or bytes_eq(read s, "defer") or bytes_eq(read s, "errdefer")
+}
+
+fn is_alpha(c: Int) -> Bool {
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+}
+
+fn is_digit(c: Int) -> Bool {
+    return c >= 48 and c <= 57
+}
+
+fn is_alnum(c: Int) -> Bool {
+    return is_alpha(c) or is_digit(c)
+}
+
+fn is_upper_first(s: read Bytes) -> Bool {
+    if bytes_len(read s) == 0 {
+        return false
+    }
+    return s[0] >= 65 and s[0] <= 90
+}
+
+fn strict_int(doc: read JsonDoc, idx: Int) -> Result(Int, Int) {
+    let nv = try map_err(Json.get_node(read doc, idx), |_| => 1)
+    match nv {
+        JsonVal.JInt(v) => {
+            return ok(v)
+        }
+        _ => {
+            return err(1)
+        }
+    }
+}
+
+fn strict_str(doc: read JsonDoc, idx: Int) -> Result(Bytes, Int) {
+    let nv = try map_err(Json.get_node(read doc, idx), |_| => 1)
+    match nv {
+        JsonVal.JStr(v) => {
+            return ok(v)
+        }
+        _ => {
+            return err(1)
+        }
+    }
+}
+
+fn obj_req_int(doc: read JsonDoc, obj: Int, key: read Bytes) -> Result(Int, Int) {
+    let idx = try map_err(Json.obj_get(read doc, obj, read key), |_| => 1)
+    return strict_int(read doc, idx)
+}
+
+fn obj_opt_int(doc: read JsonDoc, obj: Int, key: read Bytes, def: Int) -> Result(Int, Int) {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            return strict_int(read doc, idx)
+        }
+        err(_) => {
+            return ok(def)
+        }
+    }
+}
+
+fn obj_req_str(doc: read JsonDoc, obj: Int, key: read Bytes) -> Result(Bytes, Int) {
+    let idx = try map_err(Json.obj_get(read doc, obj, read key), |_| => 1)
+    return strict_str(read doc, idx)
+}
+
+fn obj_opt_str(doc: read JsonDoc, obj: Int, key: read Bytes) -> Result(Bytes, Int) {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            return strict_str(read doc, idx)
+        }
+        err(_) => {
+            return ok("")
+        }
+    }
+}
+
+fn lean_int_fmt(v: Int) -> Result(Bytes, Int) {
+    let s = try CliUtil.int_to_bytes(v)
+    return CliUtil.concat3("(", read s, " : Int)")
+}
+
+fn get_or_add_vid(var_ids: inout Map(Bytes, Int), name: read Bytes) -> Result(Int, Int) {
+    if bytes_len(read name) == 0 {
+        return ok(0)
+    }
+    if map_has(read var_ids, read name) {
+        return map_get(read var_ids, read name)
+    }
+    let next_id = try add_checked(map_len(read var_ids), 1)
+    try map_put(inout var_ids, try bytes_clone(read name), next_id)
+    return ok(next_id)
+}
+
+fn encode_edges(doc: read JsonDoc, obj: Int, key: read Bytes, var_ids: inout Map(Bytes, Int)) -> Result(Bytes, Int) {
+    let eidx = match Json.obj_get(read doc, obj, read key) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok("[]")
+        }
+    }
+    let n = try map_err(Json.arr_len(read doc, eidx), |_| => 1)
+    var b = try buf_new(64)
+    try buf_push_byte(inout b, 91)
+    var i = 0
+    while i < n {
+        if i > 0 {
+            try buf_append_slice(inout b, str_slice(", "))
+        }
+        let ei = try map_err(Json.arr_get(read doc, eidx, i), |_| => 1)
+        let ev = try map_err(Json.get_node(read doc, ei), |_| => 1)
+        match ev {
+            JsonVal.JObj(_, _) => {
+            }
+            _ => {
+                return err(1)
+            }
+        }
+        let lhs_s = try obj_req_str(read doc, ei, "lhs")
+        let rhs_s = try obj_req_str(read doc, ei, "rhs")
+        let delta_i = try obj_req_int(read doc, ei, "delta")
+        let lv = try get_or_add_vid(inout var_ids, read lhs_s)
+        let rv = try get_or_add_vid(inout var_ids, read rhs_s)
+        let lvs = try CliUtil.int_to_bytes(lv)
+        let rvs = try CliUtil.int_to_bytes(rv)
+        let ds = try lean_int_fmt(delta_i)
+        try buf_append_slice(inout b, str_slice("RainCore.LufEdge.mk "))
+        try buf_append_bytes(inout b, read lvs)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read rvs)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read ds)
+        i += 1
+    }
+    try buf_push_byte(inout b, 93)
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn cert_to_lean(doc: read JsonDoc, cidx: Int) -> Result(Bytes, Int) {
+    match Json.obj_get(read doc, cidx, "module") {
+        ok(midx) => {
+            _ = try strict_str(read doc, midx)
+        }
+        err(_) => {
+        }
+    }
+    let kind = try obj_req_str(read doc, cidx, "kind")
+    var var_ids = try map_new(Bytes, Int, 16)
+    if bytes_eq(read kind, "arith_safe") {
+        let op = try map_op(read try obj_req_str(read doc, cidx, "op"))
+        let a_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "a_lo"))
+        let a_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "a_hi"))
+        let b_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "b_lo"))
+        let b_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "b_hi"))
+        let lv = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "lhs_var"))
+        let rv = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "rhs_var"))
+        let edges = try encode_edges(read doc, cidx, "luf_edges", inout var_ids)
+        var b = try buf_new(192)
+        try buf_append_slice(inout b, str_slice("RainCore.WuffsCert.check (RainCore.WuffsCert.arithSafe "))
+        try buf_append_bytes(inout b, read op)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read a_lo)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read a_hi)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read b_lo)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read b_hi)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(lv))
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(rv))
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read edges)
+        try buf_push_byte(inout b, 41)
+        return CliUtil.buf_to_bytes(read b)
+    }
+    if bytes_eq(read kind, "bounded_arith_safe") {
+        let op = try map_op(read try obj_req_str(read doc, cidx, "op"))
+        let a_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "a_lo"))
+        let a_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "a_hi"))
+        let b_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "b_lo"))
+        let b_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "b_hi"))
+        let w_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "w_lo"))
+        let w_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "w_hi"))
+        var b = try buf_new(192)
+        try buf_append_slice(inout b, str_slice("RainCore.checkBoundedArith "))
+        try buf_append_bytes(inout b, read op)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read a_lo)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read a_hi)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read b_lo)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read b_hi)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read w_lo)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read w_hi)
+        return CliUtil.buf_to_bytes(read b)
+    }
+    if bytes_eq(read kind, "width_fits") {
+        let v_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "v_lo"))
+        let v_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "v_hi"))
+        let w_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "w_lo"))
+        let w_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "w_hi"))
+        var b = try buf_new(160)
+        try buf_append_slice(inout b, str_slice("RainCore.WuffsCert.check (RainCore.WuffsCert.widthFits "))
+        try buf_append_bytes(inout b, read v_lo)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read v_hi)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read w_lo)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read w_hi)
+        try buf_push_byte(inout b, 41)
+        return CliUtil.buf_to_bytes(read b)
+    }
+    if bytes_eq(read kind, "index_bounds") {
+        let i_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "i_lo"))
+        let i_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "i_hi"))
+        let len_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "len_lo"))
+        let mode = try map_index_mode(read try obj_req_str(read doc, cidx, "witness_mode"))
+        let iv = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "idx_var"))
+        let av = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "anchor_var"))
+        let eoff = try lean_int_fmt(try obj_opt_int(read doc, cidx, "expr_offset", 0))
+        let roff = try lean_int_fmt(try obj_opt_int(read doc, cidx, "rel_offset", 0))
+        let tgap = try lean_int_fmt(try obj_opt_int(read doc, cidx, "trans_gap", 0))
+        let edges = try encode_edges(read doc, cidx, "luf_edges", inout var_ids)
+        var b = try buf_new(256)
+        try buf_append_slice(inout b, str_slice("RainCore.WuffsCert.check (RainCore.WuffsCert.indexBounds "))
+        try buf_append_bytes(inout b, read i_lo)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read i_hi)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read len_lo)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read mode)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(iv))
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(av))
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read eoff)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read roff)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read tgap)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read edges)
+        try buf_push_byte(inout b, 41)
+        return CliUtil.buf_to_bytes(read b)
+    }
+    if bytes_eq(read kind, "subslice_bounds") {
+        let s_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "s_lo"))
+        let s_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "s_hi"))
+        let e_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "e_lo"))
+        let e_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "e_hi"))
+        let len_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "len_lo"))
+        let need = try lean_int_fmt(try obj_opt_int(read doc, cidx, "need_len", 0))
+        let ord_raw = try obj_req_str(read doc, cidx, "ord_mode")
+        let hi_raw = try obj_req_str(read doc, cidx, "hi_mode")
+        let ord_m = try map_ord_mode(read ord_raw)
+        let hi_m = try map_hi_mode(read hi_raw)
+        let sv = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "s_var"))
+        let ev = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "e_var"))
+        let oa = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "ord_anchor_var"))
+        let ha = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "hi_anchor_var"))
+        let soff = try lean_int_fmt(try obj_opt_int(read doc, cidx, "s_off", 0))
+        let eoff = try lean_int_fmt(try obj_opt_int(read doc, cidx, "e_off", 0))
+        let oro = try lean_int_fmt(try obj_opt_int(read doc, cidx, "ord_rel_offset", 0))
+        let hro = try lean_int_fmt(try obj_opt_int(read doc, cidx, "hi_rel_offset", 0))
+        let ord_uses_luf = bytes_eq(read ord_raw, "luf") or bytes_eq(read ord_raw, "end_is_len_luf")
+        let oe = if ord_uses_luf {
+            yield try encode_edges(read doc, cidx, "luf_edges", inout var_ids)
+        } else {
+            yield "[]"
+        }
+        var he: Bytes = "[]"
+        if bytes_eq(read hi_raw, "luf_rel") {
+            let hkey = if ord_uses_luf {
+                yield "hi_luf_edges"
+            } else {
+                yield "luf_edges"
+            }
+            he = try encode_edges(read doc, cidx, read hkey, inout var_ids)
+        }
+        var b = try buf_new(320)
+        try buf_append_slice(inout b, str_slice("RainCore.WuffsCert.check (RainCore.WuffsCert.subsliceBounds "))
+        try buf_append_bytes(inout b, read s_lo)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read s_hi)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read e_lo)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read e_hi)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read len_lo)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read need)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read ord_m)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read hi_m)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(sv))
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(ev))
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(oa))
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(ha))
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read soff)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read eoff)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read oro)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read hro)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read oe)
+        try buf_push_byte(inout b, 32)
+        try buf_append_bytes(inout b, read he)
+        try buf_push_byte(inout b, 41)
+        return CliUtil.buf_to_bytes(read b)
+    }
+    return err(1)
+}
+
+fn match_at(s: read Bytes, pos: Int, pat: read Bytes) -> Bool {
+    let np = bytes_len(read pat)
+    let ns = bytes_len(read s)
+    if pos < 0 or pos > ns or np > ns - pos {
+        return false
+    }
+    var k = 0
+    while k < np {
+        let p = match add_checked(pos, k) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return false
+            }
+        }
+        if p < 0 or p >= bytes_len(read s) or k >= bytes_len(read pat) {
+            return false
+        }
+        if s[p] != pat[k] {
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+fn lex_rain_source(src: read Bytes) -> Result(List(SrcTok), Int) {
+    var out = try list_new(SrcTok, 128)
+    let n = bytes_len(read src)
+    var i = 0
+    var line = 1
+    var col = 1
+    while i < n {
+        let ch = src[i]
+        if ch == 10 {
+            i += 1
+            line = try add_checked(line, 1)
+            col = 1
+            continue
+        }
+        if ch == 32 or ch == 9 or ch == 13 {
+            i += 1
+            col = try add_checked(col, 1)
+            continue
+        }
+        if ch == 34 {
+            let sc = col
+            i += 1
+            col = try add_checked(col, 1)
+            while i < n and src[i] != 34 {
+                if src[i] == 92 and i + 1 < n {
+                    i += 2
+                    col = try add_checked(col, 2)
+                } else {
+                    if src[i] == 10 {
+                        line = try add_checked(line, 1)
+                        col = 1
+                    } else {
+                        col = try add_checked(col, 1)
+                    }
+                    i += 1
+                }
+            }
+            if i < n {
+                i += 1
+                col = try add_checked(col, 1)
+            }
+            _ = try list_push(inout out, SrcTok { kind: "STR", text: "\"\"", line: line, col: sc })
+            continue
+        }
+        if ch == 39 {
+            let sc = col
+            i += 1
+            col = try add_checked(col, 1)
+            while i < n and src[i] != 39 and src[i] != 10 {
+                if src[i] == 92 and i + 1 < n {
+                    i += 2
+                    col = try add_checked(col, 2)
+                } else {
+                    i += 1
+                    col = try add_checked(col, 1)
+                }
+            }
+            if i < n and src[i] == 39 {
+                i += 1
+                col = try add_checked(col, 1)
+            }
+            _ = try list_push(inout out, SrcTok { kind: "CHAR", text: "''", line: line, col: sc })
+            continue
+        }
+        if is_alpha(ch) or ch == 95 {
+            let st = i
+            let sc = col
+            while i < n and (is_alnum(src[i]) or src[i] == 95) {
+                i += 1
+                col = try add_checked(col, 1)
+            }
+            let txt = try CliUtil.bytes_sub(read src, st, i)
+            _ = try list_push(inout out, SrcTok { kind: "ID", text: txt, line: line, col: sc })
+            continue
+        }
+        if is_digit(ch) {
+            let st = i
+            let sc = col
+            let is_hex = i + 1 < n and src[i] == 48 and (src[i + 1] == 120 or src[i + 1] == 88)
+            while i < n and (is_alnum(src[i]) or src[i] == 95 or src[i] == 46) {
+                if src[i] == 46 and i + 1 < n and src[i + 1] == 46 {
+                    break
+                }
+                if not is_hex and (src[i] == 101 or src[i] == 69) and i + 2 < n and (src[i + 1] == 43 or src[i + 1] == 45) and is_digit(src[i + 2]) {
+                    i += 2
+                    col = try add_checked(col, 2)
+                    continue
+                }
+                i += 1
+                col = try add_checked(col, 1)
+            }
+            let txt = try CliUtil.bytes_sub(read src, st, i)
+            _ = try list_push(inout out, SrcTok { kind: "NUM", text: txt, line: line, col: sc })
+            continue
+        }
+        if match_at(read src, i, "+%=") {
+            _ = try list_push(inout out, SrcTok { kind: "+%=", text: "+%=", line: line, col: col })
+            i += 3
+            col = try add_checked(col, 3)
+            continue
+        }
+        if match_at(read src, i, "-%=") {
+            _ = try list_push(inout out, SrcTok { kind: "-%=", text: "-%=", line: line, col: col })
+            i += 3
+            col = try add_checked(col, 3)
+            continue
+        }
+        var two: Bytes = ""
+        if match_at(read src, i, "+=") {
+            two = "+="
+        } else if match_at(read src, i, "-=") {
+            two = "-="
+        } else if match_at(read src, i, "==") {
+            two = "=="
+        } else if match_at(read src, i, "!=") {
+            two = "!="
+        } else if match_at(read src, i, "<=") {
+            two = "<="
+        } else if match_at(read src, i, ">=") {
+            two = ">="
+        } else if match_at(read src, i, "..") {
+            two = ".."
+        }
+        if bytes_len(read two) == 2 {
+            let tc = try bytes_clone(read two)
+            _ = try list_push(inout out, SrcTok { kind: two, text: tc, line: line, col: col })
+            i += 2
+            col = try add_checked(col, 2)
+            continue
+        }
+        let one = try CliUtil.bytes_sub(read src, i, i + 1)
+        let one2 = try bytes_clone(read one)
+        _ = try list_push(inout out, SrcTok { kind: one, text: one2, line: line, col: col })
+        i += 1
+        col = try add_checked(col, 1)
+    }
+    return ok(out)
+}
+
+fn parse_module_name(toks: read List(SrcTok)) -> Result(Bytes, Int) {
+    if list_len(read toks) >= 2 and bytes_eq(read toks[0].text, "module") and bytes_eq(read toks[1].kind, "ID") {
+        return bytes_clone(read toks[1].text)
+    }
+    return ok("")
+}
+
+fn is_float_lit(kind: read Bytes, text: read Bytes) -> Bool {
+    if not bytes_eq(read kind, "NUM") {
+        return false
+    }
+    if CliUtil.bytes_starts_with(read text, "0x") or CliUtil.bytes_starts_with(read text, "0X") or CliUtil.bytes_starts_with(read text, "0b") or CliUtil.bytes_starts_with(read text, "0B") or CliUtil.bytes_starts_with(read text, "0o") or CliUtil.bytes_starts_with(read text, "0O") {
+        return false
+    }
+    var i = 0
+    while i < bytes_len(read text) {
+        let c = text[i]
+        if c == 46 or c == 101 or c == 69 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn is_float_token(kind: read Bytes, text: read Bytes, float_vars: read Map(Bytes, Bool), float_fns: read Map(Bytes, Bool)) -> Bool {
+    if is_float_lit(read kind, read text) {
+        return true
+    }
+    if not bytes_eq(read kind, "ID") {
+        return false
+    }
+    if map_has(read float_vars, read text) or map_has(read float_fns, read text) or is_float_type_name(read text) {
+        return true
+    }
+    return CliUtil.bytes_starts_with(read text, "float_") or CliUtil.bytes_starts_with(read text, "f32_")
+}
+
+fn prescan_float_decls(toks: read List(SrcTok), float_fns: inout Map(Bytes, Bool), float_consts: inout Map(Bytes, Bool)) -> Result(Unit, Int) {
+    var depth = 0
+    let n = list_len(read toks)
+    var i = 0
+    while i < n {
+        if depth == 0 and bytes_eq(read toks[i].text, "const") and i + 3 < n and bytes_eq(read toks[i + 2].text, ":") {
+            if is_float_type_name(read toks[i + 3].text) {
+                try map_put(inout float_consts, try bytes_clone(read toks[i + 1].text), true)
+            }
+        } else if depth == 0 and bytes_eq(read toks[i].text, "fn") and i + 1 < n and bytes_eq(read toks[i + 1].kind, "ID") {
+            let fname = try bytes_clone(read toks[i + 1].text)
+            var j = i + 2
+            var pdepth = 0
+            while j < n and not bytes_eq(read toks[j].kind, "{") {
+                if bytes_eq(read toks[j].kind, "(") {
+                    pdepth = try add_checked(pdepth, 1)
+                } else if bytes_eq(read toks[j].kind, ")") and pdepth > 0 {
+                    pdepth -= 1
+                } else if pdepth == 0 and bytes_eq(read toks[j].text, "-") and j + 2 < n and bytes_eq(read toks[j + 1].text, ">") {
+                    if is_float_type_name(read toks[j + 2].text) {
+                        try map_put(inout float_fns, fname, true)
+                    }
+                    break
+                }
+                j += 1
+            }
+        }
+        if bytes_eq(read toks[i].kind, "{") {
+            depth = try add_checked(depth, 1)
+        } else if bytes_eq(read toks[i].kind, "}") and depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+    return ok(())
+}
+
+fn parse_fn_header(toks: read List(SrcTok), start: Int) -> Result(FnHeader, Int) {
+    let n = list_len(read toks)
+    var fn_name: Bytes = ""
+    let s1 = try add_checked(start, 1)
+    if start >= 0 and s1 >= 0 and s1 < n and bytes_eq(read toks[s1].kind, "ID") {
+        fn_name = try bytes_clone(read toks[s1].text)
+    }
+    var is_gen = false
+    var has_panic = false
+    var j = try add_checked(start, 2)
+    if j >= 0 and j < n and bytes_eq(read toks[j].kind, "[") {
+        var bdepth = 1
+        j += 1
+        var after_colon = false
+        while j < n and bdepth > 0 {
+            if bytes_eq(read toks[j].kind, "[") {
+                bdepth = try add_checked(bdepth, 1)
+            } else if bytes_eq(read toks[j].kind, "]") {
+                bdepth -= 1
+            } else if bytes_eq(read toks[j].kind, ":") {
+                after_colon = true
+            } else if bytes_eq(read toks[j].kind, ",") {
+                after_colon = false
+            } else if bytes_eq(read toks[j].kind, "ID") and not after_colon and is_upper_first(read toks[j].text) {
+                is_gen = true
+            }
+            j += 1
+        }
+    }
+    var pdepth = 0
+    var in_with = false
+    while j >= 0 and j < n and not bytes_eq(read toks[j].kind, "{") {
+        if bytes_eq(read toks[j].kind, "(") {
+            pdepth = try add_checked(pdepth, 1)
+        } else if bytes_eq(read toks[j].kind, ")") and pdepth > 0 {
+            pdepth -= 1
+        } else if pdepth == 0 {
+            if bytes_eq(read toks[j].text, "with") {
+                in_with = true
+            } else if in_with and bytes_eq(read toks[j].text, "Panic") {
+                has_panic = true
+            }
+        }
+        j += 1
+    }
+    return ok(FnHeader { fn_name: fn_name, is_gen: is_gen, has_panic: has_panic })
+}
+
+fn line_has_float_context(toks: read List(SrcTok), idx: Int, float_vars: read Map(Bytes, Bool), float_fns: read Map(Bytes, Bool)) -> Bool {
+    let n = list_len(read toks)
+    if idx < 0 or idx >= n {
+        return false
+    }
+    let ln = toks[idx].line
+    var k = idx
+    while k > 0 and k <= n and toks[k - 1].line == ln {
+        k -= 1
+    }
+    while k >= 0 and k < n and toks[k].line == ln {
+        if is_float_token(read toks[k].kind, read toks[k].text, read float_vars, read float_fns) {
+            return true
+        }
+        k += 1
+    }
+    return false
+}
+
+fn int_list_has(xs: read List(Int), val: Int) -> Bool {
+    var i = 0
+    while i < list_len(read xs) {
+        if xs[i] == val {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn int_list_clone(xs: read List(Int)) -> Result(List(Int), Int) {
+    var out = try list_new(Int, list_len(read xs) + 1)
+    var i = 0
+    while i < list_len(read xs) {
+        _ = try list_push(inout out, xs[i])
+        i += 1
+    }
+    return ok(out)
+}
+
+fn int_list_union(a: read List(Int), b: read List(Int)) -> Result(List(Int), Int) {
+    var out = try int_list_clone(read a)
+    var i = 0
+    while i < list_len(read b) {
+        if not int_list_has(read out, b[i]) {
+            _ = try list_push(inout out, b[i])
+        }
+        i += 1
+    }
+    return ok(out)
+}
+
+fn get_pending_excl(pend: read List(PendingExclEntry), depth: Int) -> Result(List(Int), Int) {
+    var i = 0
+    while i < list_len(read pend) {
+        if pend[i].depth == depth {
+            return int_list_clone(read pend[i].excl)
+        }
+        i += 1
+    }
+    return list_new(Int, 1)
+}
+
+fn remove_pending_excl(pend: inout List(PendingExclEntry), depth: Int) -> Result(Unit, Int) {
+    var out = try list_new(PendingExclEntry, list_len(read pend) + 1)
+    var i = 0
+    while i < list_len(read pend) {
+        if pend[i].depth != depth {
+            let cp = try int_list_clone(read pend[i].excl)
+            _ = try list_push(inout out, PendingExclEntry { depth: pend[i].depth, excl: cp })
+        }
+        i += 1
+    }
+    pend = out
+    return ok(())
+}
+
+fn set_pending_excl(pend: inout List(PendingExclEntry), depth: Int, excl: take List(Int)) -> Result(Unit, Int) {
+    try remove_pending_excl(inout pend, depth)
+    _ = try list_push(inout pend, PendingExclEntry { depth: depth, excl: excl })
+    return ok(())
+}
+
+fn get_block_excl(bex: read List(BlockExclEntry), blk_id: Int) -> Result(List(Int), Int) {
+    if blk_id >= 0 and blk_id < list_len(read bex) {
+        return int_list_clone(read bex[blk_id].excl)
+    }
+    return list_new(Int, 1)
+}
+
+fn clone_str_bool_map(src: read Map(Bytes, Bool), keys: read List(Bytes)) -> Result(Map(Bytes, Bool), Int) {
+    var out = try map_new(Bytes, Bool, list_len(read keys) + 4)
+    var i = 0
+    while i < list_len(read keys) {
+        if map_has(read src, read keys[i]) {
+            try map_put(inout out, try bytes_clone(read keys[i]), true)
+        }
+        i += 1
+    }
+    return ok(out)
+}
+
+fn push_line_tok(lines: inout List(LineBucket), ln: Int, tok: take LineTok) -> Result(Unit, Int) {
+    if ln >= 0 and ln < list_len(read lines) {
+        _ = try list_push(inout lines[ln].items, tok)
+    }
+    return ok(())
+}
+
+fn scan_source_sites(toks: read List(SrcTok), max_line: Int) -> Result(ScanOut, Int) {
+    var float_fns = try map_new(Bytes, Bool, 16)
+    var float_consts = try map_new(Bytes, Bool, 16)
+    try prescan_float_decls(read toks, inout float_fns, inout float_consts)
+    var float_const_keys = try list_new(Bytes, 8)
+    let n = list_len(read toks)
+    var ki = 0
+    while ki < n {
+        if bytes_eq(read toks[ki].kind, "ID") and map_has(read float_consts, read toks[ki].text) {
+            _ = try CliUtil.list_push_unique(inout float_const_keys, try bytes_clone(read toks[ki].text))
+        }
+        ki += 1
+    }
+    var sites = try list_new(SiteRec, 64)
+    let lcap = if max_line > 0 and max_line < 1000000 {
+        yield max_line + 2
+    } else {
+        yield 16
+    }
+    var lines = try list_new(LineBucket, lcap)
+    var li = 0
+    while li < lcap {
+        _ = try list_push(inout lines, LineBucket { items: try list_new(LineTok, 4) })
+        li += 1
+    }
+    var arena_vars = try map_new(Bytes, Bool, 8)
+    var float_vars = try clone_str_bool_map(read float_consts, read float_const_keys)
+    var brace_depth = 0
+    var block_stack = try list_new(Int, 16)
+    _ = try list_push(inout block_stack, 0)
+    var block_excl = try list_new(BlockExclEntry, 32)
+    _ = try list_push(inout block_excl, BlockExclEntry { excl: try list_new(Int, 1) })
+    var pending_excl = try list_new(PendingExclEntry, 8)
+    var in_exec_body = false
+    var exec_root_depth = 0
+    var pending_exec = false
+    var pending_extern = false
+    var pending_isolate = false
+    var isolate_depths = try list_new(Int, 8)
+    var cur_fn_name: Bytes = ""
+    var cur_fn_is_gen = false
+    var cur_fn_has_panic = false
+    var i = 0
+    while i < n {
+        if brace_depth == 0 {
+            let is_fn_decl = bytes_eq(read toks[i].text, "fn") and i + 1 < n and bytes_eq(read toks[i + 1].kind, "ID")
+            if is_fn_decl or bytes_eq(read toks[i].text, "test") or bytes_eq(read toks[i].text, "struct") or bytes_eq(read toks[i].text, "enum") or bytes_eq(read toks[i].text, "trait") or bytes_eq(read toks[i].text, "impl") or bytes_eq(read toks[i].text, "const") {
+                arena_vars = try map_new(Bytes, Bool, 8)
+                float_vars = try clone_str_bool_map(read float_consts, read float_const_keys)
+            }
+            if bytes_eq(read toks[i].text, "extern") {
+                pending_extern = true
+            } else if is_fn_decl and not pending_extern {
+                pending_exec = true
+                let fh = try parse_fn_header(read toks, i)
+                cur_fn_name = fh.fn_name
+                cur_fn_is_gen = fh.is_gen
+                cur_fn_has_panic = fh.has_panic
+            } else if bytes_eq(read toks[i].text, "test") and not pending_extern {
+                pending_exec = true
+                cur_fn_name = ""
+                cur_fn_is_gen = false
+                cur_fn_has_panic = false
+            } else if bytes_eq(read toks[i].text, "struct") or bytes_eq(read toks[i].text, "enum") or bytes_eq(read toks[i].text, "trait") or bytes_eq(read toks[i].text, "const") {
+                pending_exec = false
+                pending_extern = false
+            }
+        } else if brace_depth == 1 and bytes_eq(read toks[i].text, "fn") and i + 1 < n and bytes_eq(read toks[i + 1].kind, "ID") {
+            arena_vars = try map_new(Bytes, Bool, 8)
+            float_vars = try clone_str_bool_map(read float_consts, read float_const_keys)
+        }
+        if bytes_eq(read toks[i].text, "isolate") and i + 1 < n and bytes_eq(read toks[i + 1].kind, "{") {
+            pending_isolate = true
+        }
+        if bytes_eq(read toks[i].kind, "ID") and i + 2 < n and bytes_eq(read toks[i + 1].text, ":") {
+            var t_idx = i + 2
+            if t_idx < n and (bytes_eq(read toks[t_idx].text, "read") or bytes_eq(read toks[t_idx].text, "inout") or bytes_eq(read toks[t_idx].text, "take")) and t_idx + 1 < n {
+                t_idx += 1
+                if t_idx + 3 < n and bytes_eq(read toks[t_idx].kind, "[") and bytes_eq(read toks[t_idx + 2].kind, "]") {
+                    t_idx += 3
+                }
+            }
+            if t_idx < n {
+                if bytes_eq(read toks[t_idx].text, "Arena") or bytes_eq(read toks[t_idx].text, "FrozenArena") {
+                    try map_put(inout arena_vars, try bytes_clone(read toks[i].text), true)
+                } else if is_float_type_name(read toks[t_idx].text) {
+                    try map_put(inout float_vars, try bytes_clone(read toks[i].text), true)
+                }
+            }
+        }
+        if in_exec_body and (bytes_eq(read toks[i].text, "let") or bytes_eq(read toks[i].text, "var")) and i + 2 < n and bytes_eq(read toks[i + 1].kind, "ID") {
+            if line_has_float_context(read toks, i, read float_vars, read float_fns) {
+                try map_put(inout float_vars, try bytes_clone(read toks[i + 1].text), true)
+            }
+        }
+        if bytes_eq(read toks[i].kind, "{") {
+            let blen = list_len(read block_stack)
+            let parent_blk = if blen > 0 {
+                yield block_stack[blen - 1]
+            } else {
+                yield 0
+            }
+            let p_excl = try get_block_excl(read block_excl, parent_blk)
+            let pend_e = try get_pending_excl(read pending_excl, brace_depth)
+            try remove_pending_excl(inout pending_excl, brace_depth)
+            let cur_excl = try int_list_union(read p_excl, read pend_e)
+            let ce_cp = try int_list_clone(read cur_excl)
+            try push_line_tok(inout lines, toks[i].line, LineTok { kind: try bytes_clone(read toks[i].kind), text: try bytes_clone(read toks[i].text), col: toks[i].col, depth: brace_depth, blk: parent_blk, excl: ce_cp })
+            let blk_id = list_len(read block_excl)
+            _ = try list_push(inout block_excl, BlockExclEntry { excl: cur_excl })
+            brace_depth = try add_checked(brace_depth, 1)
+            _ = try list_push(inout block_stack, blk_id)
+            if brace_depth == 1 and pending_exec {
+                in_exec_body = true
+                exec_root_depth = 1
+                pending_exec = false
+            } else if brace_depth == 1 {
+                pending_extern = false
+            }
+            if pending_isolate {
+                _ = try list_push(inout isolate_depths, brace_depth)
+                pending_isolate = false
+            }
+        } else if bytes_eq(read toks[i].kind, "}") {
+            var closed_blk = 0
+            if list_len(read block_stack) > 1 {
+                closed_blk = try list_pop(inout block_stack)
+            }
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            let nxt_is_else = i + 1 < n and bytes_eq(read toks[i + 1].text, "else")
+            if nxt_is_else {
+                var cb_excl = try get_block_excl(read block_excl, closed_blk)
+                if not int_list_has(read cb_excl, closed_blk) {
+                    _ = try list_push(inout cb_excl, closed_blk)
+                }
+                try set_pending_excl(inout pending_excl, brace_depth, take cb_excl)
+            } else {
+                try remove_pending_excl(inout pending_excl, brace_depth)
+            }
+            let blen2 = list_len(read block_stack)
+            let cur_blk = if blen2 > 0 {
+                yield block_stack[blen2 - 1]
+            } else {
+                yield 0
+            }
+            let cur_excl = try get_block_excl(read block_excl, cur_blk)
+            try push_line_tok(inout lines, toks[i].line, LineTok { kind: try bytes_clone(read toks[i].kind), text: try bytes_clone(read toks[i].text), col: toks[i].col, depth: brace_depth, blk: cur_blk, excl: cur_excl })
+            if in_exec_body and brace_depth < exec_root_depth {
+                in_exec_body = false
+            }
+            let ilen = list_len(read isolate_depths)
+            if ilen > 0 and brace_depth < isolate_depths[ilen - 1] {
+                _ = try list_pop(inout isolate_depths)
+            }
+        } else {
+            let blen3 = list_len(read block_stack)
+            let cur_blk = if blen3 > 0 {
+                yield block_stack[blen3 - 1]
+            } else {
+                yield 0
+            }
+            let b_e = try get_block_excl(read block_excl, cur_blk)
+            let p_e = try get_pending_excl(read pending_excl, brace_depth)
+            let cur_excl = try int_list_union(read b_e, read p_e)
+            try push_line_tok(inout lines, toks[i].line, LineTok { kind: try bytes_clone(read toks[i].kind), text: try bytes_clone(read toks[i].text), col: toks[i].col, depth: brace_depth, blk: cur_blk, excl: cur_excl })
+            if bytes_eq(read toks[i].kind, "[") and in_exec_body {
+                var prev_kind: Bytes = ""
+                var prev_text: Bytes = ""
+                if i > 0 {
+                    prev_kind = try bytes_clone(read toks[i - 1].kind)
+                    prev_text = try bytes_clone(read toks[i - 1].text)
+                }
+                var prev2_text: Bytes = ""
+                if i > 1 {
+                    prev2_text = try bytes_clone(read toks[i - 2].text)
+                }
+                let is_decl_generic = is_decl_prefix(read prev2_text) or is_non_index_prev(read prev_text)
+                let is_base_expr = bytes_eq(read prev_kind, "ID") or bytes_eq(read prev_kind, "STR") or bytes_eq(read prev_text, ")") or bytes_eq(read prev_text, "]")
+                let is_arena = bytes_eq(read prev_kind, "ID") and map_has(read arena_vars, read prev_text)
+                if is_base_expr and not is_decl_generic and not is_arena {
+                    var j = i + 1
+                    var bdepth = 1
+                    var pdepth = 0
+                    var has_dotdot = false
+                    var has_array_sep = false
+                    while j < n and bdepth > 0 {
+                        if bytes_eq(read toks[j].kind, "[") {
+                            bdepth = try add_checked(bdepth, 1)
+                        } else if bytes_eq(read toks[j].kind, "]") {
+                            bdepth -= 1
+                        } else if bytes_eq(read toks[j].kind, "(") {
+                            pdepth = try add_checked(pdepth, 1)
+                        } else if bytes_eq(read toks[j].kind, ")") and pdepth > 0 {
+                            pdepth -= 1
+                        } else if bytes_eq(read toks[j].kind, "..") and bdepth == 1 and pdepth == 0 {
+                            has_dotdot = true
+                        } else if (bytes_eq(read toks[j].kind, ";") or bytes_eq(read toks[j].kind, ",")) and bdepth == 1 and pdepth == 0 {
+                            has_array_sep = true
+                        }
+                        j += 1
+                    }
+                    let after_paren = j < n and bytes_eq(read toks[j].kind, "(")
+                    var first_is_type = false
+                    if i + 1 < n {
+                        if bytes_eq(read toks[i + 1].kind, "[") {
+                            first_is_type = true
+                        } else if bytes_eq(read toks[i + 1].kind, "ID") and (is_upper_first(read toks[i + 1].text) or is_scalar_type_name(read toks[i + 1].text)) {
+                            first_is_type = true
+                        }
+                    }
+                    let is_type_call = not has_dotdot and after_paren and first_is_type
+                    if not is_type_call and not has_array_sep and j > i + 2 {
+                        let sk: Bytes = if has_dotdot {
+                            yield "subslice_bounds"
+                        } else {
+                            yield "index_bounds"
+                        }
+                        _ = try list_push(inout sites, SiteRec { skind: sk, line: toks[i].line, col: toks[i].col, fn_name: try bytes_clone(read cur_fn_name), is_gen: cur_fn_is_gen })
+                    }
+                }
+            } else if in_exec_body and not cur_fn_has_panic and list_len(read isolate_depths) == 0 and (bytes_eq(read toks[i].text, "+") or bytes_eq(read toks[i].text, "-") or bytes_eq(read toks[i].text, "*") or bytes_eq(read toks[i].text, "+=") or bytes_eq(read toks[i].text, "-=")) {
+                let nxt_pct = i + 1 < n and bytes_eq(read toks[i + 1].text, "%")
+                let nxt_gt = i + 1 < n and bytes_eq(read toks[i + 1].text, ">")
+                let is_wrap = (bytes_eq(read toks[i].text, "+") or bytes_eq(read toks[i].text, "-") or bytes_eq(read toks[i].text, "*")) and nxt_pct
+                let is_arrow = bytes_eq(read toks[i].text, "-") and nxt_gt
+                let prv_eff = i > 0 and is_effect_name(read toks[i - 1].text)
+                let nxt_eff = i + 1 < n and is_effect_name(read toks[i + 1].text)
+                let is_eff = bytes_eq(read toks[i].text, "+") and (prv_eff or nxt_eff)
+                if not is_wrap and not is_arrow and not is_eff and not line_has_float_context(read toks, i, read float_vars, read float_fns) {
+                    let ak: Bytes = if bytes_eq(read toks[i].text, "+=") or bytes_eq(read toks[i].text, "-=") {
+                        yield "arith_assign"
+                    } else {
+                        yield "arith_safe"
+                    }
+                    _ = try list_push(inout sites, SiteRec { skind: ak, line: toks[i].line, col: toks[i].col, fn_name: try bytes_clone(read cur_fn_name), is_gen: cur_fn_is_gen })
+                }
+            }
+        }
+        i += 1
+    }
+    return ok(ScanOut { sites: sites, lines: lines })
+}
+
+fn check_line_has_kw(items: read List(LineTok)) -> Bool {
+    var i = 0
+    while i < list_len(read items) {
+        if is_guard_kw(read items[i].text) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn check_line_has_short(items: read List(LineTok)) -> Bool {
+    var i = 0
+    while i < list_len(read items) {
+        if bytes_eq(read items[i].text, "and") or bytes_eq(read items[i].text, "or") {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn collect_cond_ids_line(items: read List(LineTok), ids: inout Map(Bytes, Bool)) -> Result(Bool, Int) {
+    var has_lbrace = false
+    var i = 0
+    while i < list_len(read items) {
+        if bytes_eq(read items[i].kind, "ID") {
+            try map_put(inout ids, try bytes_clone(read items[i].text), true)
+        }
+        if bytes_eq(read items[i].kind, "{") {
+            has_lbrace = true
+        }
+        i += 1
+    }
+    return ok(has_lbrace)
+}
+
+struct SiteInfo {
+    found: Bool,
+    depth: Int,
+    excl: List(Int)
+}
+
+fn get_site_info(items: read List(LineTok), ccol: Int) -> Result(SiteInfo, Int) {
+    if list_len(read items) == 0 {
+        return ok(SiteInfo { found: false, depth: 0, excl: try list_new(Int, 1) })
+    }
+    let st_i = find_site_tok_idx(read items, ccol)
+    if st_i < 0 or st_i >= list_len(read items) {
+        return ok(SiteInfo { found: false, depth: 0, excl: try list_new(Int, 1) })
+    }
+    return ok(SiteInfo { found: true, depth: items[st_i].depth, excl: try int_list_clone(read items[st_i].excl) })
+}
+
+fn find_site_tok_idx(items: read List(LineTok), ccol: Int) -> Int {
+    var i = 0
+    while i < list_len(read items) {
+        if items[i].col == ccol {
+            return i
+        }
+        i += 1
+    }
+    i = 0
+    while i < list_len(read items) {
+        if not bytes_eq(read items[i].kind, "}") {
+            return i
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn check_line_reassign(items: read List(LineTok), var_name: read Bytes, site_depth: Int, site_excl: read List(Int)) -> Bool {
+    let n = list_len(read items)
+    var k = 0
+    while k + 1 < n {
+        if not int_list_has(read site_excl, items[k].blk) {
+            if items[k].depth <= site_depth and bytes_eq(read items[k].kind, "ID") and bytes_eq(read items[k].text, read var_name) and is_assign_op(read items[k + 1].kind) {
+                return true
+            }
+        }
+        k += 1
+    }
+    return false
+}
+
+fn verify_guard_provenance(doc: read JsonDoc, cidx: Int, idx: Int, lines: read List(LineBucket), max_line: Int) -> Result(ProvRes, Int) {
+    let idxs = try CliUtil.int_to_bytes(idx)
+    let pidx = match Json.obj_get(read doc, cidx, "prov") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " missing provenance object") })
+        }
+    }
+    let pv = try map_err(Json.get_node(read doc, pidx), |_| => 1)
+    match pv {
+        JsonVal.JObj(_, _) => {
+        }
+        _ => {
+            return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " missing provenance object") })
+        }
+    }
+    let origin = match obj_req_str(read doc, pidx, "origin") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " malformed provenance fields") })
+        }
+    }
+    let gline = match obj_req_int(read doc, pidx, "guard_line") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " malformed provenance fields") })
+        }
+    }
+    let vname = match obj_req_str(read doc, pidx, "var") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " malformed provenance var/var_ver") })
+        }
+    }
+    let ver = match obj_req_int(read doc, pidx, "var_ver") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " malformed provenance var/var_ver") })
+        }
+    }
+    if ver < 0 {
+        return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " malformed provenance var/var_ver") })
+    }
+    if (not bytes_eq(read origin, "branch_guard") and not bytes_eq(read origin, "loop_cond")) or gline <= 0 {
+        return ok(ProvRes { ok_res: true, msg: "" })
+    }
+    let cline = match obj_opt_int(read doc, cidx, "line", 0) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield 0
+        }
+    }
+    let ccol = match obj_opt_int(read doc, cidx, "col", 0) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield 0
+        }
+    }
+    let gls = try CliUtil.int_to_bytes(gline)
+    let cls = try CliUtil.int_to_bytes(cline)
+    if gline < 1 or gline > cline or gline > max_line {
+        let m1 = try CliUtil.concat3("cert #", read idxs, " fabricated guard_line ")
+        let m2 = try CliUtil.concat3(read gls, " for site at line ", read cls)
+        return ok(ProvRes { ok_res: false, msg: try CliUtil.concat2(read m1, read m2) })
+    }
+    var has_kw = false
+    var has_short = false
+    if gline >= 0 and gline < list_len(read lines) {
+        has_kw = check_line_has_kw(read lines[gline].items)
+        has_short = gline == cline and check_line_has_short(read lines[gline].items)
+    }
+    if not has_kw and not has_short {
+        let m1 = try CliUtil.concat3("cert #", read idxs, " fabricated guard_line ")
+        let m2 = try CliUtil.concat2(read gls, ": no guard keyword (if/while/for) found")
+        return ok(ProvRes { ok_res: false, msg: try CliUtil.concat2(read m1, read m2) })
+    }
+    if bytes_len(read vname) == 0 {
+        return ok(ProvRes { ok_res: true, msg: "" })
+    }
+    var cond_ids = try map_new(Bytes, Bool, 16)
+    var guard_end = gline
+    let lim0 = try add_checked(gline, 4)
+    let lim = if lim0 < max_line {
+        yield lim0
+    } else {
+        yield max_line
+    }
+    var ln = gline
+    while ln <= lim and ln < list_len(read lines) {
+        guard_end = ln
+        if ln >= 0 {
+            let stop = try collect_cond_ids_line(read lines[ln].items, inout cond_ids)
+            if stop {
+                break
+            }
+        }
+        ln = try add_checked(ln, 1)
+    }
+    if not map_has(read cond_ids, read vname) {
+        let m1 = try CliUtil.concat3("cert #", read idxs, " fabricated guard_line ")
+        let m2 = try CliUtil.concat3(read gls, ": guarded var '", read vname)
+        let m3 = try CliUtil.concat2(read m2, "' not present in guard condition")
+        return ok(ProvRes { ok_res: false, msg: try CliUtil.concat2(read m1, read m3) })
+    }
+    if cline < 0 or cline >= list_len(read lines) {
+        return ok(ProvRes { ok_res: true, msg: "" })
+    }
+    let SiteInfo { found: s_found, depth: site_depth, excl: site_excl } = try get_site_info(read lines[cline].items, ccol)
+    if not s_found {
+        return ok(ProvRes { ok_res: true, msg: "" })
+    }
+    var rln = try add_checked(guard_end, 1)
+    while rln < cline and rln < list_len(read lines) {
+        if rln >= 0 and check_line_reassign(read lines[rln].items, read vname, site_depth, read site_excl) {
+            let rlns = try CliUtil.int_to_bytes(rln)
+            let m1 = try CliUtil.concat3("cert #", read idxs, " stale guard after mutation: '")
+            let m2 = try CliUtil.concat3(read vname, "' reassigned at line ", read rlns)
+            let m3 = try CliUtil.concat3(" between guard ", read gls, " and site ")
+            let m4 = try CliUtil.concat2(read m3, read cls)
+            return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3(read m1, read m2, read m4) })
+        }
+        rln = try add_checked(rln, 1)
+    }
+    return ok(ProvRes { ok_res: true, msg: "" })
+}
+
+fn pos3_key(a: read Bytes, b: Int, c: Int) -> Result(Bytes, Int) {
+    let bs = try CliUtil.int_to_bytes(b)
+    let cs = try CliUtil.int_to_bytes(c)
+    let p1 = try CliUtil.concat3(read a, ":", read bs)
+    return CliUtil.concat3(read p1, ":", read cs)
+}
+
+fn pos2_key(a: Int, b: Int) -> Result(Bytes, Int) {
+    let as_ = try CliUtil.int_to_bytes(a)
+    let bs = try CliUtil.int_to_bytes(b)
+    return CliUtil.concat3(read as_, ":", read bs)
+}
+
+fn find_byte_from(s: read Bytes, b: Int, start: Int) -> Int {
+    let n = bytes_len(read s)
+    var i = if start < 0 {
+        yield 0
+    } else {
+        yield start
+    }
+    while i < n {
+        if s[i] == b {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn split_before_dollar(s: read Bytes) -> Result(Bytes, Int) {
+    let idx = find_byte_from(read s, 36, 0)
+    if idx < 0 {
+        return bytes_clone(read s)
+    }
+    return CliUtil.bytes_sub(read s, 0, idx)
+}
+
+fn verify_provenance_doc(doc: read JsonDoc, arr_idx: Int, source_path: read Bytes) -> Result(ProvRes, Int) with Files {
+    let raw_bytes = try file_read(read source_path)
+    let rsl = try bytes_slice(read raw_bytes, 0, bytes_len(read raw_bytes))
+    let actual_sha = try map_err(Crypto.sha256_hex(rsl), |_| => 2)
+    let toks = try lex_rain_source(read raw_bytes)
+    let mod_name = try parse_module_name(read toks)
+    var nl_cnt = 0
+    var bi = 0
+    while bi < bytes_len(read raw_bytes) {
+        if raw_bytes[bi] == 10 {
+            nl_cnt = try add_checked(nl_cnt, 1)
+        }
+        bi += 1
+    }
+    let max_line = try add_checked(nl_cnt, 1)
+    let scan = try scan_source_sites(read toks, max_line)
+    let n_all = try map_err(Json.arr_len(read doc, arr_idx), |_| => 1)
+    var emitted_pos = try map_new(Bytes, Bool, 64)
+    var emitted_arith_pos = try map_new(Bytes, Bool, 64)
+    var emitted_arith_lines = try map_new(Int, Bool, 64)
+    var swap_map = try map_new(Bytes, Bytes, 8)
+    var swap_list = try list_new(SwapPair, 8)
+    var inst_templates = try map_new(Bytes, Bool, 16)
+    var mod_idx = 0
+    var ai = 0
+    while ai < n_all {
+        let cidx = try map_err(Json.arr_get(read doc, arr_idx, ai), |_| => 1)
+        let cmod = match obj_opt_str(read doc, cidx, "module") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield ""
+            }
+        }
+        if not bytes_eq(read cmod, read mod_name) {
+            ai += 1
+            continue
+        }
+        let idxs = try CliUtil.int_to_bytes(mod_idx)
+        let csha = match obj_opt_str(read doc, cidx, "source_sha256") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield ""
+            }
+        }
+        if not bytes_eq(read csha, read actual_sha) {
+            let m1 = try CliUtil.concat3("source_sha256 mismatch on cert #", read idxs, ": expected ")
+            let m2 = try CliUtil.concat3(read actual_sha, ", got '", read csha)
+            let m3 = try CliUtil.concat2(read m2, "'")
+            return ok(ProvRes { ok_res: false, msg: try CliUtil.concat2(read m1, read m3) })
+        }
+        let gp = try verify_guard_provenance(read doc, cidx, mod_idx, read scan.lines, max_line)
+        if not gp.ok_res {
+            return ok(gp)
+        }
+        let ckind = match obj_opt_str(read doc, cidx, "kind") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield ""
+            }
+        }
+        let cline = match obj_opt_int(read doc, cidx, "line", 0) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield 0
+            }
+        }
+        let ccol = match obj_opt_int(read doc, cidx, "col", 0) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield 0
+            }
+        }
+        let cfn = match obj_opt_str(read doc, cidx, "fn") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield ""
+            }
+        }
+        match Json.obj_get(read doc, cidx, "swap_peer") {
+            ok(spidx) => {
+                let spv = try map_err(Json.get_node(read doc, spidx), |_| => 1)
+                var is_obj = false
+                match spv {
+                    JsonVal.JObj(_, _) => {
+                        is_obj = true
+                    }
+                    _ => {
+                    }
+                }
+                if not bytes_eq(read ckind, "index_bounds") or not is_obj {
+                    return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " malformed swap_peer") })
+                }
+                let pline = match obj_req_int(read doc, spidx, "line") {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " malformed swap_peer position") })
+                    }
+                }
+                let pcol = match obj_req_int(read doc, spidx, "col") {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " malformed swap_peer position") })
+                    }
+                }
+                if pline < 1 or pcol < 1 {
+                    return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " malformed swap_peer position") })
+                }
+                let pos_k = try pos3_key(read cfn, cline, ccol)
+                let oth_k = try pos3_key(read cfn, pline, pcol)
+                if bytes_eq(read pos_k, read oth_k) {
+                    return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " conflicting swap_peer") })
+                }
+                if map_has(read swap_map, read pos_k) {
+                    let prev_o = try map_get(read swap_map, read pos_k)
+                    if not bytes_eq(read prev_o, read oth_k) {
+                        return ok(ProvRes { ok_res: false, msg: try CliUtil.concat3("cert #", read idxs, " conflicting swap_peer") })
+                    }
+                } else {
+                    try map_put(inout swap_map, try bytes_clone(read pos_k), try bytes_clone(read oth_k))
+                    _ = try list_push(inout swap_list, SwapPair { key: pos_k, other: oth_k, other_line: pline, other_col: pcol })
+                }
+            }
+            err(_) => {
+            }
+        }
+        if find_byte_from(read cfn, 36, 0) >= 0 {
+            try map_put(inout inst_templates, try split_before_dollar(read cfn), true)
+        }
+        try map_put(inout emitted_pos, try pos3_key(read ckind, cline, ccol), true)
+        if bytes_eq(read ckind, "arith_safe") or bytes_eq(read ckind, "bounded_arith_safe") {
+            try map_put(inout emitted_arith_pos, try pos2_key(cline, ccol), true)
+            try map_put(inout emitted_arith_lines, cline, true)
+        }
+        mod_idx = try add_checked(mod_idx, 1)
+        ai += 1
+    }
+    let sbase = try CliUtil.path_basename(read source_path)
+    var swi = 0
+    while swi < list_len(read swap_list) {
+        var matched = false
+        if map_has(read swap_map, read swap_list[swi].other) {
+            let back = try map_get(read swap_map, read swap_list[swi].other)
+            if bytes_eq(read back, read swap_list[swi].key) {
+                matched = true
+            }
+        }
+        if not matched {
+            let p1 = try CliUtil.concat3("missing paired index_bounds certificate for list_swap at ", read sbase, ":")
+            let p2 = try CliUtil.concat3(read try CliUtil.int_to_bytes(swap_list[swi].other_line), ":", read try CliUtil.int_to_bytes(swap_list[swi].other_col))
+            return ok(ProvRes { ok_res: false, msg: try CliUtil.concat2(read p1, read p2) })
+        }
+        swi += 1
+    }
+    var checked_sites = list_len(read swap_list)
+    var si = 0
+    while si < list_len(read scan.sites) {
+        if scan.sites[si].is_gen and not map_has(read inst_templates, read scan.sites[si].fn_name) {
+            si += 1
+            continue
+        }
+        checked_sites = try add_checked(checked_sites, 1)
+        let sline = scan.sites[si].line
+        let scol = scan.sites[si].col
+        let sls = try CliUtil.int_to_bytes(sline)
+        let scs = try CliUtil.int_to_bytes(scol)
+        let loc = try CliUtil.concat3(read sbase, ":", read sls)
+        let loc2 = try CliUtil.concat3(read loc, ":", read scs)
+        if bytes_eq(read scan.sites[si].skind, "arith_safe") {
+            let k2 = try pos2_key(sline, scol)
+            if not map_has(read emitted_arith_pos, read k2) and not map_has(read emitted_arith_lines, sline) {
+                return ok(ProvRes { ok_res: false, msg: try CliUtil.concat2("missing certificate for arith_safe site at ", read loc2) })
+            }
+        } else if bytes_eq(read scan.sites[si].skind, "arith_assign") {
+            if not map_has(read emitted_arith_lines, sline) {
+                return ok(ProvRes { ok_res: false, msg: try CliUtil.concat2("missing certificate for arith_safe site at ", read loc2) })
+            }
+        } else {
+            let k3 = try pos3_key(read scan.sites[si].skind, sline, scol)
+            if not map_has(read emitted_pos, read k3) {
+                let p1 = try CliUtil.concat3("missing certificate for ", read scan.sites[si].skind, " site at ")
+                return ok(ProvRes { ok_res: false, msg: try CliUtil.concat2(read p1, read loc2) })
+            }
+        }
+        si += 1
+    }
+    let m1 = try CliUtil.concat3("provenance OK (", read try CliUtil.int_to_bytes(mod_idx), " certs, ")
+    let m2 = try CliUtil.concat2(read try CliUtil.int_to_bytes(checked_sites), " checked sites)")
+    return ok(ProvRes { ok_res: true, msg: try CliUtil.concat2(read m1, read m2) })
+}
+
+fn verify_provenance_bytes(raw_json: read Bytes, source_path: read Bytes) -> Result(ProvRes, Int) with Files {
+    let sl = try bytes_slice(read raw_json, 0, bytes_len(read raw_json))
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let r = Json.root_idx(read doc)
+        return verify_provenance_doc(read doc, r, read source_path)
+    } close Json.free_doc(take doc)
+}
+
+fn cmp_count_pair(a: read CountPair, b: read CountPair) -> Int {
+    let na = bytes_len(read a.key)
+    let nb = bytes_len(read b.key)
+    var i = 0
+    while i < bytes_len(read a.key) and i < bytes_len(read b.key) {
+        if a.key[i] < b.key[i] {
+            return -1
+        }
+        if a.key[i] > b.key[i] {
+            return 1
+        }
+        i += 1
+    }
+    if na < nb {
+        return -1
+    }
+    if na > nb {
+        return 1
+    }
+    return 0
+}
+
+fn add_count(counts: inout List(CountPair), key: read Bytes) -> Result(Unit, Int) {
+    var i = 0
+    while i < list_len(read counts) {
+        if bytes_eq(read counts[i].key, read key) {
+            counts[i].cnt = try add_checked(counts[i].cnt, 1)
+            return ok(())
+        }
+        i += 1
+    }
+    _ = try list_push(inout counts, CountPair { key: try bytes_clone(read key), cnt: 1 })
+    return ok(())
+}
+
+fn format_counts_summary(counts: inout List(CountPair)) -> Result(Bytes, Int) {
+    Sort.sort_by(inout counts, cmp_count_pair)
+    var b = try buf_new(128)
+    var i = 0
+    while i < list_len(read counts) {
+        if i > 0 {
+            try buf_append_slice(inout b, str_slice(", "))
+        }
+        try buf_append_bytes(inout b, read counts[i].key)
+        try buf_push_byte(inout b, 61)
+        let cs = try CliUtil.int_to_bytes(counts[i].cnt)
+        try buf_append_bytes(inout b, read cs)
+        i += 1
+    }
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn ensure_raincore_olean(layout: read RainLayout) -> Result(Bytes, Int) with Files, Env, Process {
+    let core_file = try CliUtil.path_join(read layout.formal_dir, "RainCore.lean")
+    if not CliUtil.is_file(read core_file) {
+        return err(1)
+    }
+    var vargs = try list_new(Bytes, 2)
+    _ = try list_push(inout vargs, "--version")
+    var vopts = try list_new(Bytes, 2)
+    _ = try list_push(inout vopts, try CliUtil.concat2("cwd=", read layout.formal_dir))
+    var vob = try buf_new(128)
+    var veb = try buf_new(128)
+    let vrc = try proc_run_ex("lean", read vargs, read vopts, "", inout vob, inout veb)
+    if vrc != 0 {
+        return err(1)
+    }
+    let ver_s = try CliUtil.buf_to_bytes(read vob)
+    let core_raw = try file_read(read core_file)
+    var hbuf = try buf_new(bytes_len(read core_raw) + bytes_len(read ver_s) + 1)
+    try buf_append_bytes(inout hbuf, read core_raw)
+    try buf_append_bytes(inout hbuf, read ver_s)
+    let hall = try CliUtil.buf_to_bytes(read hbuf)
+    let hsl = try bytes_slice(read hall, 0, bytes_len(read hall))
+    let full_hex = try map_err(Crypto.sha256_hex(hsl), |_| => 2)
+    let dig16 = try CliUtil.bytes_sub(read full_hex, 0, 16)
+    let ldir0 = try CliUtil.path_join(read layout.cache_dir, "lean")
+    let cache_dir = try CliUtil.path_join(read ldir0, read dig16)
+    let olean = try CliUtil.path_join(read cache_dir, "RainCore.olean")
+    if CliUtil.is_file(read olean) {
+        return ok(cache_dir)
+    }
+    try CliUtil.mkdir_p(read cache_dir)
+    let pids = try CliUtil.int_to_bytes(process_id())
+    let tmp_name = try CliUtil.concat3("RainCore.", read pids, ".olean")
+    let tmp_olean = try CliUtil.path_join(read cache_dir, read tmp_name)
+    var cargs = try list_new(Bytes, 8)
+    _ = try list_push(inout cargs, "-DwarningAsError=true")
+    _ = try list_push(inout cargs, "-DautoImplicit=false")
+    _ = try list_push(inout cargs, "-Dwarn.sorry=true")
+    _ = try list_push(inout cargs, "-o")
+    _ = try list_push(inout cargs, try bytes_clone(read tmp_olean))
+    _ = try list_push(inout cargs, core_file)
+    var cob = try buf_new(256)
+    var ceb = try buf_new(256)
+    let crc = try proc_run_ex("lean", read cargs, read vopts, "", inout cob, inout ceb)
+    if crc != 0 {
+        _ = file_remove(read tmp_olean)
+        return err(1)
+    }
+    try file_rename(read tmp_olean, read olean)
+    return ok(cache_dir)
+}
+
+pub fn verify_cert_file(layout: read RainLayout, cert_path: read Bytes, has_source: Bool, source_path: read Bytes) -> Result(CertVerifyRes, Int) with Files, Env, Process, Clock {
+    let raw = match file_read(read cert_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(CertVerifyRes { ok_res: false, detail: "failed to read certificate file", counts_summary: "", total: 0 })
+        }
+    }
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    var counts = try list_new(CountPair, 8)
+    var terms = try list_new(Bytes, 64)
+    var total = 0
+    var parse_err: Bytes = ""
+    var parse_ok = true
+    match Json.parse(sl) {
+        err(_) => {
+            return ok(CertVerifyRes { ok_res: false, detail: "invalid certificate JSON", counts_summary: "", total: 0 })
+        }
+        ok(doc) => {
+            defer Json.free_doc(take doc)
+            let r = Json.root_idx(read doc)
+            let n = match Json.arr_len(read doc, r) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return ok(CertVerifyRes { ok_res: false, detail: "certificate JSON root must be a list", counts_summary: "", total: 0 })
+                }
+            }
+            var idx = 0
+            while idx < n {
+                let ci = try map_err(Json.arr_get(read doc, r, idx), |_| => 1)
+                let cv = try map_err(Json.get_node(read doc, ci), |_| => 1)
+                var is_obj = false
+                match cv {
+                    JsonVal.JObj(_, _) => {
+                        is_obj = true
+                    }
+                    _ => {
+                    }
+                }
+                if not is_obj {
+                    let idxs = try CliUtil.int_to_bytes(idx)
+                    parse_err = try CliUtil.concat3("cert #", read idxs, " is not an object")
+                    parse_ok = false
+                    break
+                }
+                let kind = match obj_opt_str(read doc, ci, "kind") {
+                    ok(v) => {
+                        yield if bytes_len(read v) > 0 {
+                            yield v
+                        } else {
+                            yield "unknown"
+                        }
+                    }
+                    err(_) => {
+                        yield "unknown"
+                    }
+                }
+                try add_count(inout counts, read kind)
+                total = try add_checked(total, 1)
+                match cert_to_lean(read doc, ci) {
+                    ok(lt) => {
+                        let idxs = try CliUtil.int_to_bytes(idx)
+                        let p1 = try CliUtil.concat3("  (", read idxs, ", ")
+                        let p2 = try CliUtil.concat3(read p1, read lt, ")")
+                        _ = try list_push(inout terms, take p2)
+                    }
+                    err(_) => {
+                        let idxs = try CliUtil.int_to_bytes(idx)
+                        parse_err = try CliUtil.concat3("cert #", read idxs, " malformed")
+                        parse_ok = false
+                        break
+                    }
+                }
+                idx += 1
+            }
+            if parse_ok and has_source {
+                let pr = try verify_provenance_doc(read doc, r, read source_path)
+                if not pr.ok_res {
+                    parse_ok = false
+                    parse_err = pr.msg
+                }
+            }
+        }
+    }
+    let summary = try format_counts_summary(inout counts)
+    if not parse_ok {
+        return ok(CertVerifyRes { ok_res: false, detail: parse_err, counts_summary: summary, total: total })
+    }
+    var lb = try buf_new(4096)
+    try buf_append_slice(inout lb, str_slice("import RainCore\n\n"))
+    var chunk_names = try list_new(Bytes, 8)
+    let nt = list_len(read terms)
+    var ci = 0
+    var cnum = 0
+    while ci < nt {
+        let cname = try CliUtil.concat2("certChecks_", read try CliUtil.int_to_bytes(cnum))
+        _ = try list_push(inout chunk_names, try bytes_clone(read cname))
+        try buf_append_slice(inout lb, str_slice("def "))
+        try buf_append_bytes(inout lb, read cname)
+        try buf_append_slice(inout lb, str_slice(" : List (Nat × Bool) := [\n"))
+        var j = 0
+        while j < 256 and ci < nt {
+            if j > 0 {
+                try buf_append_slice(inout lb, str_slice(",\n"))
+            }
+            try buf_append_bytes(inout lb, read terms[ci])
+            ci += 1
+            j += 1
+        }
+        try buf_append_slice(inout lb, str_slice("\n]\n\n"))
+        cnum = try add_checked(cnum, 1)
+    }
+    try buf_append_slice(inout lb, str_slice("def certChunks : List (List (Nat × Bool)) := [\n"))
+    var cni = 0
+    while cni < list_len(read chunk_names) {
+        if cni > 0 {
+            try buf_append_slice(inout lb, str_slice(",\n"))
+        }
+        try buf_append_slice(inout lb, str_slice("  "))
+        try buf_append_bytes(inout lb, read chunk_names[cni])
+        cni += 1
+    }
+    try buf_append_slice(inout lb, str_slice("\n]\n\ndef main : IO UInt32 := do\n  let mut failed : Nat := 0\n  let mut total : Nat := 0\n  for chunk in certChunks do\n    for (idx, ok) in chunk do\n      total := total + 1\n      if !ok then\n        IO.eprintln s!\"FAIL cert #{idx}\"\n        failed := failed + 1\n  if failed > 0 then\n    return 1\n  IO.println s!\"VERIFIED {total}\"\n  return 0\n"))
+    let cache_dir = match ensure_raincore_olean(read layout) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(CertVerifyRes { ok_res: false, detail: "failed compiling RainCore.lean", counts_summary: summary, total: total })
+        }
+    }
+    let existing_lp = match env_get("LEAN_PATH") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield ""
+        }
+    }
+    let new_lp = if bytes_len(read existing_lp) > 0 {
+        yield try CliUtil.concat3(read cache_dir, ":", read existing_lp)
+    } else {
+        yield try bytes_clone(read cache_dir)
+    }
+    let pids = try CliUtil.int_to_bytes(process_id())
+    let ns_s = try CliUtil.int_to_bytes(clock_now_ns())
+    let d1 = try CliUtil.concat3("/tmp/rain_cert_check_", read pids, "_")
+    let driver = try CliUtil.concat3(read d1, read ns_s, ".lean")
+    let lsrc = try CliUtil.buf_to_bytes(read lb)
+    try file_write(read driver, read lsrc)
+    var rargs = try list_new(Bytes, 6)
+    _ = try list_push(inout rargs, "-DwarningAsError=true")
+    _ = try list_push(inout rargs, "-DautoImplicit=false")
+    _ = try list_push(inout rargs, "--run")
+    _ = try list_push(inout rargs, try bytes_clone(read driver))
+    var ropts = try list_new(Bytes, 4)
+    _ = try list_push(inout ropts, try CliUtil.concat2("cwd=", read layout.formal_dir))
+    _ = try list_push(inout ropts, try CliUtil.concat2("env:LEAN_PATH=", read new_lp))
+    var rob = try buf_new(256)
+    var reb = try buf_new(256)
+    let rc = match proc_run_ex("lean", read rargs, read ropts, "", inout rob, inout reb) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            _ = file_remove(read driver)
+            return ok(CertVerifyRes { ok_res: false, detail: "failed running lean", counts_summary: summary, total: total })
+        }
+    }
+    _ = file_remove(read driver)
+    let out_s = try CliUtil.buf_to_bytes(read rob)
+    let err_s = try CliUtil.buf_to_bytes(read reb)
+    if rc != 0 {
+        let comb = try CliUtil.concat3(read out_s, "\n", read err_s)
+        let trimmed = try CliUtil.bytes_trim(read comb)
+        return ok(CertVerifyRes { ok_res: false, detail: trimmed, counts_summary: summary, total: total })
+    }
+    let ok_out = try CliUtil.bytes_trim(read out_s)
+    return ok(CertVerifyRes { ok_res: true, detail: ok_out, counts_summary: summary, total: total })
+}
+
+fn replace_first_substr(hay: read Bytes, needle: read Bytes, repl: read Bytes) -> Result(Bytes, Int) {
+    let nh = bytes_len(read hay)
+    let nn = bytes_len(read needle)
+    if nn == 0 or nn > nh {
+        return bytes_clone(read hay)
+    }
+    var i = 0
+    while i <= nh - nn {
+        if match_at(read hay, i, read needle) {
+            var b = try buf_new(nh + bytes_len(read repl) + 1)
+            if i > 0 {
+                let p1 = try CliUtil.bytes_sub(read hay, 0, i)
+                try buf_append_bytes(inout b, read p1)
+            }
+            try buf_append_bytes(inout b, read repl)
+            let tail_s = try add_checked(i, nn)
+            if tail_s < nh {
+                let p2 = try CliUtil.bytes_sub(read hay, tail_s, nh)
+                try buf_append_bytes(inout b, read p2)
+            }
+            return CliUtil.buf_to_bytes(read b)
+        }
+        i += 1
+    }
+    return bytes_clone(read hay)
+}
+
+fn build_tamper_omit_index(raw_json: read Bytes) -> Result(Bytes, Int) {
+    let sl = try bytes_slice(read raw_json, 0, bytes_len(read raw_json))
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let r = Json.root_idx(read doc)
+        let n = try map_err(Json.arr_len(read doc, r), |_| => 1)
+        var b = try buf_new(bytes_len(read raw_json) + 16)
+        try buf_push_byte(inout b, 91)
+        var first = true
+        var i = 0
+        while i < n {
+            let ci = try map_err(Json.arr_get(read doc, r, i), |_| => 1)
+            let k = try obj_opt_str(read doc, ci, "kind")
+            if not bytes_eq(read k, "index_bounds") {
+                if not first {
+                    try buf_push_byte(inout b, 44)
+                }
+                try map_err(Json.stringify(read doc, ci, inout b), |_| => 1)
+                first = false
+            }
+            i += 1
+        }
+        try buf_push_byte(inout b, 93)
+        return CliUtil.buf_to_bytes(read b)
+    } close Json.free_doc(take doc)
+}
+
+fn build_tamper_replace_prov(raw_json: read Bytes, new_guard_line: Int, new_line: Int) -> Result(Bytes, Int) {
+    let sl = try bytes_slice(read raw_json, 0, bytes_len(read raw_json))
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let r = Json.root_idx(read doc)
+        let n = try map_err(Json.arr_len(read doc, r), |_| => 1)
+        var b = try buf_new(bytes_len(read raw_json) + 128)
+        try buf_push_byte(inout b, 91)
+        var i = 0
+        while i < n {
+            if i > 0 {
+                try buf_push_byte(inout b, 44)
+            }
+            let ci = try map_err(Json.arr_get(read doc, r, i), |_| => 1)
+            let k = try obj_opt_str(read doc, ci, "kind")
+            if not bytes_eq(read k, "index_bounds") {
+                try map_err(Json.stringify(read doc, ci, inout b), |_| => 1)
+            } else {
+                let on = try map_err(Json.obj_len(read doc, ci), |_| => 1)
+                try buf_push_byte(inout b, 123)
+                var oi = 0
+                while oi < on {
+                    if oi > 0 {
+                        try buf_push_byte(inout b, 44)
+                    }
+                    let ent = try map_err(Json.obj_entry_at(read doc, ci, oi), |_| => 1)
+                    let ek = ent.key
+                    let ev = ent.val_idx
+                    try CliUtil.append_json_str(inout b, read ek)
+                    try buf_push_byte(inout b, 58)
+                    if bytes_eq(read ek, "prov") {
+                        let gls = try CliUtil.int_to_bytes(new_guard_line)
+                        try buf_append_slice(inout b, str_slice("{\"origin\":\"branch_guard\",\"guard_line\":"))
+                        try buf_append_bytes(inout b, read gls)
+                        try buf_append_slice(inout b, str_slice(",\"var\":\"i\",\"var_ver\":0}"))
+                    } else if new_line > 0 and bytes_eq(read ek, "line") {
+                        let nls = try CliUtil.int_to_bytes(new_line)
+                        try buf_append_bytes(inout b, read nls)
+                    } else {
+                        try map_err(Json.stringify(read doc, ev, inout b), |_| => 1)
+                    }
+                    oi += 1
+                }
+                try buf_push_byte(inout b, 125)
+            }
+            i += 1
+        }
+        try buf_push_byte(inout b, 93)
+        return CliUtil.buf_to_bytes(read b)
+    } close Json.free_doc(take doc)
+}
+
+fn contains_sub(hay: read Bytes, needle: read Bytes) -> Bool {
+    let nh = bytes_len(read hay)
+    let nn = bytes_len(read needle)
+    if nn == 0 {
+        return true
+    }
+    if nn > nh {
+        return false
+    }
+    var i = 0
+    while i <= nh - nn {
+        if match_at(read hay, i, read needle) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn run_provenance_tamper_tests_in(layout: read RainLayout, tdir: read Bytes) -> Int with Files, Env, Process, Stdio, Clock {
+    let rainc = match CliCache.ensure_rainc(read layout, false) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            CliUtil.eprintln("FAIL [ProvTamper] failed to locate rainc")
+            return 1
+        }
+    }
+    let sample_src: Bytes = "module ProvFixture\n\nfn read_at[r](sl: Slice(r), i: Int) -> Int {\n    let n = slice_len(sl)\n    if i >= 0 and i < n {\n        let sub = sl[0 .. n]\n        return sub[i]\n    }\n    return 0\n}\n\nfn main() -> Int {\n    return read_at(str_slice(\"hello\"), 2)\n}\n"
+    let stale_src: Bytes = "module ProvStale\n\nfn read_stale[r](sl: Slice(r), start: Int) -> Int {\n    var i = start\n    let n = slice_len(sl)\n    if i >= 0 and i < n {\n        i = 0\n        if n > 0 {\n            return sl[i]\n        }\n    }\n    return 0\n}\n"
+    let arith_src: Bytes = "module ProvArithOnly\n\nfn add_u8(a: u8, b: u8) -> u8 {\n    if a <= 100 and b <= 100 {\n        return a + b\n    }\n    return 0\n}\n"
+    let src_path = match CliUtil.path_join(read tdir, "fixture.rain") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let cert_path = match CliUtil.path_join(read tdir, "fixture.certs.json") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    match file_write(read src_path, read sample_src) {
+        ok(_) => {
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var a1 = match list_new(Bytes, 6) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    _ = list_push(inout a1, "check")
+    _ = list_push(inout a1, "--emit-certs")
+    let cp1 = match bytes_clone(read cert_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let sp1 = match bytes_clone(read src_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    _ = list_push(inout a1, take cp1)
+    _ = list_push(inout a1, take sp1)
+    let opts = match list_new(Bytes, 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var ob1 = match buf_new(128) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var eb1 = match buf_new(128) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let rc1 = match proc_run_ex(read rainc, read a1, read opts, "", inout ob1, inout eb1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if rc1 != 0 {
+        CliUtil.eprintln("FAIL [ProvTamper] rainc check failed")
+        return 1
+    }
+    let clean = match verify_cert_file(read layout, read cert_path, true, read src_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if not clean.ok_res {
+        let m = match CliUtil.concat2("FAIL [ProvTamper] clean fixture rejected: ", read clean.detail) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "FAIL [ProvTamper]"
+            }
+        }
+        CliUtil.eprintln(read m)
+        return 1
+    }
+    let base_raw = match file_read(read cert_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let s1_sl = match bytes_slice(read sample_src, 0, bytes_len(read sample_src)) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let sha1 = match Crypto.sha256_hex(s1_sl) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let bad_first: Bytes = if bytes_len(read sha1) > 0 and sha1[0] != 48 {
+        yield "0"
+    } else {
+        yield "1"
+    }
+    let sha_tail = match CliUtil.bytes_sub(read sha1, 1, bytes_len(read sha1)) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let bad_sha = match CliUtil.concat2(read bad_first, read sha_tail) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let t1_raw = match replace_first_substr(read base_raw, read sha1, read bad_sha) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let p1 = match verify_provenance_bytes(read t1_raw, read src_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if p1.ok_res or not contains_sub(read p1.msg, "source_sha256 mismatch") {
+        CliUtil.eprintln("FAIL [ProvTamper] #1 wrong sha not rejected")
+        return 1
+    }
+    let t2_raw = match build_tamper_omit_index(read base_raw) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let p2 = match verify_provenance_bytes(read t2_raw, read src_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if p2.ok_res or not contains_sub(read p2.msg, "missing certificate for index_bounds") {
+        CliUtil.eprintln("FAIL [ProvTamper] #2 omitted cert not rejected")
+        return 1
+    }
+    let t3_raw = match build_tamper_replace_prov(read base_raw, 4, 0) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let p3 = match verify_provenance_bytes(read t3_raw, read src_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if p3.ok_res or not contains_sub(read p3.msg, "fabricated guard_line") {
+        CliUtil.eprintln("FAIL [ProvTamper] #3 fabricated guard not rejected")
+        return 1
+    }
+    let stale_path = match CliUtil.path_join(read tdir, "stale.rain") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let stale_cert = match CliUtil.path_join(read tdir, "stale.certs.json") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    match file_write(read stale_path, read stale_src) {
+        ok(_) => {
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var a4 = match list_new(Bytes, 6) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    _ = list_push(inout a4, "check")
+    _ = list_push(inout a4, "--emit-certs")
+    let cp4 = match bytes_clone(read stale_cert) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let sp4 = match bytes_clone(read stale_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    _ = list_push(inout a4, take cp4)
+    _ = list_push(inout a4, take sp4)
+    var ob4 = match buf_new(128) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var eb4 = match buf_new(128) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let rc4 = match proc_run_ex(read rainc, read a4, read opts, "", inout ob4, inout eb4) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if rc4 != 0 {
+        CliUtil.eprintln("FAIL [ProvTamper] stale fixture compile failed")
+        return 1
+    }
+    let stale_raw = match file_read(read stale_cert) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let t4_raw = match build_tamper_replace_prov(read stale_raw, 6, 9) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let p4 = match verify_provenance_bytes(read t4_raw, read stale_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if p4.ok_res or not contains_sub(read p4.msg, "stale guard after mutation") {
+        CliUtil.eprintln("FAIL [ProvTamper] #4 stale guard not rejected")
+        return 1
+    }
+    let arith_path = match CliUtil.path_join(read tdir, "arith_only.rain") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let arith_cert = match CliUtil.path_join(read tdir, "arith_only.certs.json") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    match file_write(read arith_path, read arith_src) {
+        ok(_) => {
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var a5 = match list_new(Bytes, 6) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    _ = list_push(inout a5, "check")
+    _ = list_push(inout a5, "--emit-certs")
+    let cp5 = match bytes_clone(read arith_cert) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let sp5 = match bytes_clone(read arith_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    _ = list_push(inout a5, take cp5)
+    _ = list_push(inout a5, take sp5)
+    var ob5 = match buf_new(128) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var eb5 = match buf_new(128) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let rc5 = match proc_run_ex(read rainc, read a5, read opts, "", inout ob5, inout eb5) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if rc5 != 0 {
+        CliUtil.eprintln("FAIL [ProvTamper] arith fixture compile failed")
+        return 1
+    }
+    let clean5 = match verify_cert_file(read layout, read arith_cert, true, read arith_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if not clean5.ok_res {
+        CliUtil.eprintln("FAIL [ProvTamper] clean arith fixture rejected")
+        return 1
+    }
+    let p5 = match verify_provenance_bytes("[]", read arith_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if p5.ok_res or not contains_sub(read p5.msg, "missing certificate for arith_safe") {
+        CliUtil.eprintln("FAIL [ProvTamper] #5 stripped arith cert not rejected")
+        return 1
+    }
+    let out1 = match CliUtil.concat3("PASS [ProvTamper] clean fixture verified by provenance + Lean 4 (", read clean.counts_summary, "); 5/5 tamper controls rejected (sha256, omitted_site, fabricated_guard, stale_mutation, stripped_arith)") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield "PASS [ProvTamper]"
+        }
+    }
+    CliUtil.println(read out1)
+    return 0
+}
+
+fn run_provenance_tamper_tests(layout: read RainLayout) -> Int with Files, Env, Process, Stdio, Clock {
+    let tdir = match CliUtil.make_temp_dir("/tmp", "rain_prov_tamper") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let rc = run_provenance_tamper_tests_in(read layout, read tdir)
+    _ = CliUtil.rm_rf(read tdir)
+    return rc
+}
+
+pub fn cmd_verify_certs(layout: read RainLayout, args: read List(Bytes)) -> Int with Files, Env, Process, Stdio, Clock {
+    if list_len(read args) == 1 and bytes_eq(read args[0], "--test-provenance-tamper") {
+        return run_provenance_tamper_tests(read layout)
+    }
+    var has_src = false
+    var src_path: Bytes = ""
+    var pos = match list_new(Bytes, 2) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var i = 0
+    while i < list_len(read args) {
+        if bytes_eq(read args[i], "--source") and i + 1 < list_len(read args) {
+            has_src = true
+            src_path = match bytes_clone(read args[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            i += 2
+        } else {
+            let ap = match bytes_clone(read args[i]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            _ = list_push(inout pos, take ap)
+            i += 1
+        }
+    }
+    if list_len(read pos) != 1 {
+        CliUtil.eprintln("usage: rain verify-certs [--source FILE.rain] CERTS.json | --test-provenance-tamper")
+        return 2
+    }
+    let res = match verify_cert_file(read layout, read pos[0], has_src, read src_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            CliUtil.eprintln("FAIL [WuffsCerts] internal verification error")
+            return 1
+        }
+    }
+    if not res.ok_res {
+        let p1 = match CliUtil.concat3("FAIL [WuffsCerts] ", read pos[0], ": ") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "FAIL [WuffsCerts] "
+            }
+        }
+        let p2 = match CliUtil.concat2(read p1, read res.detail) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield p1
+            }
+        }
+        CliUtil.eprintln(read p2)
+        return 1
+    }
+    let ts = match CliUtil.int_to_bytes(res.total) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield "0"
+        }
+    }
+    let prov_note: Bytes = if has_src {
+        yield " + provenance"
+    } else {
+        yield ""
+    }
+    let s1 = match CliUtil.concat3("PASS [WuffsCerts] ", read ts, "/") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield "PASS [WuffsCerts]"
+        }
+    }
+    let s2 = match CliUtil.concat3(read ts, " verified by Lean 4 RainCore.WuffsCert.check", read prov_note) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield ""
+        }
+    }
+    let s3 = match CliUtil.concat3(" (", read res.counts_summary, ")") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield ""
+        }
+    }
+    let line = match CliUtil.concat3(read s1, read s2, read s3) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield s1
+        }
+    }
+    CliUtil.println(read line)
+    return 0
+}

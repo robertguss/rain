@@ -1,0 +1,3233 @@
+module CliLsp
+
+import CliCache
+import CliFormat
+import CliInspect
+import CliLayout
+import CliPkg
+import CliUtil
+import CliVersion
+import std.Json
+import std.Sort
+
+struct LspRange {
+    start_line: Int,
+    start_char: Int,
+    end_line: Int,
+    end_char: Int
+}
+
+struct LspReader {
+    buf: ByteBuf,
+    eof: Bool
+}
+
+struct ReadMsgRes {
+    status: Int,
+    body: Bytes
+}
+
+struct TargetHit {
+    found: Bool,
+    dest_uri: Bytes,
+    item_name: Bytes,
+    item_line: Int,
+    item_col: Int,
+    item_sig: Bytes,
+    item_hover: Bytes
+}
+
+struct LocItem {
+    uri: Bytes,
+    rng: LspRange
+}
+
+struct CompItem {
+    label: Bytes,
+    detail: Bytes,
+    kind: Int
+}
+
+struct CompCtx {
+    found: Bool,
+    is_qualified: Bool,
+    owner: Bytes,
+    prefix: Bytes
+}
+
+struct DepRec {
+    uri: Bytes,
+    deps: List(Bytes)
+}
+
+struct WsStampRec {
+    path: Bytes,
+    mtime_ns: Int,
+    size: Int,
+    info_json: Bytes
+}
+
+struct LspServer {
+    rainc: Bytes,
+    docs: Map(Bytes, Bytes),
+    doc_uris: List(Bytes),
+    cache: Map(Bytes, Bytes),
+    good_cache: Map(Bytes, Bytes),
+    dep_recs: List(DepRec),
+    workspace_roots: List(Bytes),
+    ws_cache: List(WsStampRec),
+    shutdown_req: Bool,
+    debounce_ms: Int
+}
+
+const READ_MSG: Int = 1
+const READ_TIMEOUT: Int = 2
+const READ_EOF: Int = 3
+
+fn kind_to_sym_kind(kind: read Bytes) -> Int {
+    if bytes_eq(read kind, "function") {
+        return 12
+    }
+    if bytes_eq(read kind, "struct") {
+        return 23
+    }
+    if bytes_eq(read kind, "enum") {
+        return 10
+    }
+    if bytes_eq(read kind, "trait") {
+        return 11
+    }
+    if bytes_eq(read kind, "const") {
+        return 14
+    }
+    return 13
+}
+
+fn kind_to_comp_kind(kind: read Bytes) -> Int {
+    if bytes_eq(read kind, "function") {
+        return 3
+    }
+    if bytes_eq(read kind, "struct") {
+        return 22
+    }
+    if bytes_eq(read kind, "enum") {
+        return 13
+    }
+    if bytes_eq(read kind, "trait") {
+        return 8
+    }
+    if bytes_eq(read kind, "const") {
+        return 21
+    }
+    if bytes_eq(read kind, "variant") {
+        return 20
+    }
+    if bytes_eq(read kind, "module") {
+        return 9
+    }
+    if bytes_eq(read kind, "keyword") {
+        return 14
+    }
+    return 1
+}
+
+fn rain_keywords() -> Result(List(Bytes), Int) {
+    var kws = try list_new(Bytes, 48)
+    _ = try list_push(inout kws, "arena")
+    _ = try list_push(inout kws, "break")
+    _ = try list_push(inout kws, "close")
+    _ = try list_push(inout kws, "const")
+    _ = try list_push(inout kws, "continue")
+    _ = try list_push(inout kws, "cown")
+    _ = try list_push(inout kws, "defer")
+    _ = try list_push(inout kws, "derive")
+    _ = try list_push(inout kws, "else")
+    _ = try list_push(inout kws, "enum")
+    _ = try list_push(inout kws, "errdefer")
+    _ = try list_push(inout kws, "extern")
+    _ = try list_push(inout kws, "false")
+    _ = try list_push(inout kws, "fn")
+    _ = try list_push(inout kws, "for")
+    _ = try list_push(inout kws, "handle")
+    _ = try list_push(inout kws, "if")
+    _ = try list_push(inout kws, "impl")
+    _ = try list_push(inout kws, "import")
+    _ = try list_push(inout kws, "in")
+    _ = try list_push(inout kws, "inout")
+    _ = try list_push(inout kws, "isolate")
+    _ = try list_push(inout kws, "let")
+    _ = try list_push(inout kws, "linear")
+    _ = try list_push(inout kws, "match")
+    _ = try list_push(inout kws, "module")
+    _ = try list_push(inout kws, "pub")
+    _ = try list_push(inout kws, "read")
+    _ = try list_push(inout kws, "retry")
+    _ = try list_push(inout kws, "return")
+    _ = try list_push(inout kws, "scope")
+    _ = try list_push(inout kws, "spawn")
+    _ = try list_push(inout kws, "struct")
+    _ = try list_push(inout kws, "take")
+    _ = try list_push(inout kws, "test")
+    _ = try list_push(inout kws, "trait")
+    _ = try list_push(inout kws, "true")
+    _ = try list_push(inout kws, "try")
+    _ = try list_push(inout kws, "value")
+    _ = try list_push(inout kws, "var")
+    _ = try list_push(inout kws, "when")
+    _ = try list_push(inout kws, "while")
+    _ = try list_push(inout kws, "wire")
+    _ = try list_push(inout kws, "with")
+    _ = try list_push(inout kws, "yield")
+    return ok(kws)
+}
+
+fn jstr(doc: read JsonDoc, obj: Int, key: read Bytes) -> Result(Bytes, Int) {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            let nv = try map_err(Json.get_node(read doc, idx), |_| => 1)
+            match nv {
+                JsonVal.JStr(v) => {
+                    return ok(v)
+                }
+                _ => {
+                    return ok("")
+                }
+            }
+        }
+        err(_) => {
+            return ok("")
+        }
+    }
+}
+
+fn jint(doc: read JsonDoc, obj: Int, key: read Bytes, def: Int) -> Int {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JInt(v) => {
+                            return v
+                        }
+                        _ => {
+                            return def
+                        }
+                    }
+                }
+                err(_) => {
+                    return def
+                }
+            }
+        }
+        err(_) => {
+            return def
+        }
+    }
+}
+
+fn jbool(doc: read JsonDoc, obj: Int, key: read Bytes, def: Bool) -> Bool {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JBool(v) => {
+                            return v
+                        }
+                        _ => {
+                            return def
+                        }
+                    }
+                }
+                err(_) => {
+                    return def
+                }
+            }
+        }
+        err(_) => {
+            return def
+        }
+    }
+}
+
+fn hex_val(c: Int) -> Int {
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    if c >= 65 and c <= 70 {
+        return c - 55
+    }
+    if c >= 97 and c <= 102 {
+        return c - 87
+    }
+    return -1
+}
+
+fn hex_upper(n: Int) -> Int {
+    if n >= 0 and n <= 9 {
+        return 48 + n
+    }
+    if n >= 10 and n <= 15 {
+        return 55 + n
+    }
+    return 48
+}
+
+fn percent_decode(s: read Bytes) -> Result(Bytes, Int) {
+    let n = bytes_len(read s)
+    var b = try buf_new(n + 1)
+    var i = 0
+    while i < n {
+        if s[i] == 37 and i + 2 < n {
+            let h1 = hex_val(s[i + 1])
+            let h2 = hex_val(s[i + 2])
+            if h1 >= 0 and h1 <= 15 and h2 >= 0 and h2 <= 15 {
+                try buf_push_byte(inout b, h1 * 16 + h2)
+                i += 3
+                continue
+            }
+        }
+        try buf_push_byte(inout b, s[i])
+        i += 1
+    }
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn is_uri_unreserved(c: Int) -> Bool {
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45 or c == 46 or c == 95 or c == 126 or c == 47
+}
+
+fn path_to_uri(path: read Bytes) -> Result(Bytes, Int) {
+    let n = bytes_len(read path)
+    var b = try buf_new(n + 16)
+    try buf_append_slice(inout b, str_slice("file://"))
+    var i = 0
+    while i < n {
+        let c = path[i]
+        if is_uri_unreserved(c) {
+            try buf_push_byte(inout b, c)
+        } else {
+            try buf_push_byte(inout b, 37)
+            let hi_n = try div_checked(c, 16)
+            let lo_n = try rem_checked(c, 16)
+            try buf_push_byte(inout b, hex_upper(hi_n))
+            try buf_push_byte(inout b, hex_upper(lo_n))
+        }
+        i += 1
+    }
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn uri_to_path(uri: read Bytes) -> Result(Bytes, Int) with Env, Files {
+    if not CliUtil.bytes_starts_with(read uri, "file://") {
+        return err(1)
+    }
+    let n = bytes_len(read uri)
+    var start = 7
+    if CliUtil.bytes_starts_with(read uri, "file://localhost/") {
+        start = 16
+    } else if n <= 7 or uri[7] != 47 {
+        return err(1)
+    }
+    var end_p = n
+    var i = start
+    while i < n {
+        if uri[i] == 63 or uri[i] == 35 {
+            end_p = i
+            break
+        }
+        i += 1
+    }
+    if end_p <= start {
+        return err(1)
+    }
+    let raw_p = try CliUtil.bytes_sub(read uri, start, end_p)
+    let dec = try percent_decode(read raw_p)
+    return CliUtil.path_abs(read dec)
+}
+
+fn utf16_length(s: read Bytes) -> Int {
+    let n = bytes_len(read s)
+    var total = 0
+    var i = 0
+    while i < n {
+        let b = s[i]
+        if b < 128 {
+            total = match add_checked(total, 1) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return total
+                }
+            }
+            i += 1
+        } else if b >= 240 {
+            total = match add_checked(total, 2) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return total
+                }
+            }
+            i += 4
+        } else if b >= 224 {
+            total = match add_checked(total, 1) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return total
+                }
+            }
+            i += 3
+        } else if b >= 192 {
+            total = match add_checked(total, 1) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return total
+                }
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return total
+}
+
+fn utf16_prefix_slice(line: read Bytes, char_col: Int) -> Result(Bytes, Int) {
+    if char_col < 0 {
+        return err(1)
+    }
+    let n = bytes_len(read line)
+    var u16 = 0
+    var i = 0
+    while i < n and u16 < char_col {
+        let b = line[i]
+        if b < 128 {
+            u16 = try add_checked(u16, 1)
+            i += 1
+        } else if b >= 240 {
+            u16 = try add_checked(u16, 2)
+            i += 4
+        } else if b >= 224 {
+            u16 = try add_checked(u16, 1)
+            i += 3
+        } else if b >= 192 {
+            u16 = try add_checked(u16, 1)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if u16 < char_col {
+        return err(1)
+    }
+    let lim = if i <= n {
+        yield i
+    } else {
+        yield n
+    }
+    return CliUtil.bytes_sub(read line, 0, lim)
+}
+
+fn strip_cr_line(line: read Bytes) -> Result(Bytes, Int) {
+    let n = bytes_len(read line)
+    if n > 0 and line[n - 1] == 13 {
+        return CliUtil.bytes_sub(read line, 0, n - 1)
+    }
+    return bytes_clone(read line)
+}
+
+fn first_utf16_width(s: read Bytes, idx: Int) -> Int {
+    let n = bytes_len(read s)
+    if idx < 0 or idx >= n {
+        return 0
+    }
+    let b = s[idx]
+    if b >= 240 {
+        return 2
+    }
+    return 1
+}
+
+fn source_range(lines: read List(Bytes), line_1: Int, byte_col: Int, has_width: Bool, width_val: Int) -> Result(LspRange, Int) {
+    let ln = if line_1 > 0 {
+        yield line_1 - 1
+    } else {
+        yield 0
+    }
+    var raw: Bytes = ""
+    if ln >= 0 and ln < list_len(read lines) {
+        raw = try strip_cr_line(read lines[ln])
+    }
+    let rlen = bytes_len(read raw)
+    var i = if byte_col > 0 {
+        yield byte_col - 1
+    } else {
+        yield 0
+    }
+    if i > rlen {
+        i = rlen
+    }
+    let pre = try CliUtil.bytes_sub(read raw, 0, i)
+    let start_c = utf16_length(read pre)
+    let w = if has_width {
+        yield width_val
+    } else {
+        yield first_utf16_width(read raw, i)
+    }
+    let end_c = try add_checked(start_c, w)
+    return ok(LspRange { start_line: ln, start_char: start_c, end_line: ln, end_char: end_c })
+}
+
+fn append_range_json(b: inout ByteBuf, r: read LspRange) -> Result(Unit, Int) {
+    try buf_append_slice(inout b, str_slice("{\"start\":{\"line\":"))
+    try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(r.start_line))
+    try buf_append_slice(inout b, str_slice(",\"character\":"))
+    try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(r.start_char))
+    try buf_append_slice(inout b, str_slice("},\"end\":{\"line\":"))
+    try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(r.end_line))
+    try buf_append_slice(inout b, str_slice(",\"character\":"))
+    try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(r.end_char))
+    try buf_append_slice(inout b, str_slice("}}"))
+    return ok(())
+}
+
+fn write_lsp_message(payload: read Bytes) -> Result(Unit, Int) with Stdio {
+    let n = bytes_len(read payload)
+    let ns = try CliUtil.int_to_bytes(n)
+    var b = try buf_new(n + 48)
+    try buf_append_slice(inout b, str_slice("Content-Length: "))
+    try buf_append_bytes(inout b, read ns)
+    try buf_append_slice(inout b, str_slice("\r\n\r\n"))
+    try buf_append_bytes(inout b, read payload)
+    let all = try CliUtil.buf_to_bytes(read b)
+    _ = stdio_write_raw(read all)
+    return ok(())
+}
+
+fn find_header_sep(b: read Bytes) -> Int {
+    let n = bytes_len(read b)
+    var i = 0
+    while i + 3 < n {
+        if b[i] == 13 and b[i + 1] == 10 and b[i + 2] == 13 and b[i + 3] == 10 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn find_header_sep_lf(b: read Bytes) -> Int {
+    let n = bytes_len(read b)
+    var i = 0
+    while i + 1 < n {
+        if b[i] == 10 and b[i + 1] == 10 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn to_lower_ascii(s: read Bytes) -> Result(Bytes, Int) {
+    let n = bytes_len(read s)
+    var b = try buf_new(n + 1)
+    var i = 0
+    while i < n {
+        let c = s[i]
+        if c >= 65 and c <= 90 {
+            try buf_push_byte(inout b, c + 32)
+        } else {
+            try buf_push_byte(inout b, c)
+        }
+        i += 1
+    }
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn parse_nonneg_int(s: read Bytes) -> Result(Int, Int) {
+    let t = try CliUtil.bytes_trim(read s)
+    let n = bytes_len(read t)
+    if n == 0 or n > 12 {
+        return err(1)
+    }
+    var i = 0
+    while i < n {
+        if t[i] < 48 or t[i] > 57 {
+            return err(1)
+        }
+        i += 1
+    }
+    let sl = try bytes_slice(read t, 0, n)
+    return slice_parse_int(sl)
+}
+
+fn parse_debounce_ms(s: read Bytes) -> Int {
+    let t = match CliUtil.bytes_trim(read s) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 15
+        }
+    }
+    let n = bytes_len(read t)
+    if n == 0 {
+        return 15
+    }
+    var end_i = n
+    var i = 0
+    while i < n {
+        if t[i] == 46 {
+            end_i = i
+            break
+        }
+        i += 1
+    }
+    if end_i == 0 {
+        return 0
+    }
+    let pre = match CliUtil.bytes_sub(read t, 0, end_i) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 15
+        }
+    }
+    match parse_nonneg_int(read pre) {
+        ok(v) => {
+            return v
+        }
+        err(_) => {
+            return 15
+        }
+    }
+}
+
+fn reader_try_parse(reader: inout LspReader) -> Result(ReadMsgRes, Int) {
+    let raw = try CliUtil.buf_to_bytes(read reader.buf)
+    let n = bytes_len(read raw)
+    var sep = find_header_sep(read raw)
+    var sep_len = 4
+    if sep < 0 {
+        sep = find_header_sep_lf(read raw)
+        sep_len = 2
+    }
+    if sep < 0 {
+        return ok(ReadMsgRes { status: 0, body: "" })
+    }
+    let hdr = try CliUtil.bytes_sub(read raw, 0, sep)
+    let hlines = try CliUtil.split_byte(read hdr, 10)
+    var clen = -1
+    var hi = 0
+    while hi < list_len(read hlines) {
+        let low = try to_lower_ascii(read hlines[hi])
+        if CliUtil.bytes_starts_with(read low, "content-length:") {
+            let val_s = try CliUtil.bytes_sub(read hlines[hi], 15, bytes_len(read hlines[hi]))
+            match parse_nonneg_int(read val_s) {
+                ok(v) => {
+                    clen = v
+                }
+                err(_) => {
+                    reader.eof = true
+                    return ok(ReadMsgRes { status: READ_EOF, body: "" })
+                }
+            }
+        }
+        hi += 1
+    }
+    if clen < 0 or clen > 16777216 {
+        reader.eof = true
+        return ok(ReadMsgRes { status: READ_EOF, body: "" })
+    }
+    let body_start = try add_checked(sep, sep_len)
+    let total = try add_checked(body_start, clen)
+    if n < total {
+        return ok(ReadMsgRes { status: 0, body: "" })
+    }
+    let body = try CliUtil.bytes_sub(read raw, body_start, total)
+    let rem_n = if n > total and total >= 0 {
+        yield try sub_checked(n, total)
+    } else {
+        yield 0
+    }
+    let ncap = if rem_n > 0 {
+        yield try add_checked(rem_n, 64)
+    } else {
+        yield 256
+    }
+    var nb = try buf_new(ncap)
+    if total < n {
+        let tail = try CliUtil.bytes_sub(read raw, total, n)
+        try buf_append_bytes(inout nb, read tail)
+    }
+    reader.buf = nb
+    return ok(ReadMsgRes { status: READ_MSG, body: body })
+}
+
+fn reader_read_message(reader: inout LspReader, has_timeout: Bool, timeout_ms: Int) -> Result(ReadMsgRes, Int) with Stdio, Clock {
+    var deadline_ms = 0
+    if has_timeout {
+        let now_ms = try div_checked(clock_now_ns(), 1000000)
+        deadline_ms = try add_checked(now_ms, timeout_ms)
+    }
+    while true {
+        let p = try reader_try_parse(inout reader)
+        if p.status != 0 {
+            return ok(p)
+        }
+        if reader.eof {
+            return ok(ReadMsgRes { status: READ_EOF, body: "" })
+        }
+        var wait_ms = -1
+        if has_timeout {
+            let cur_ms = try div_checked(clock_now_ns(), 1000000)
+            if cur_ms >= deadline_ms {
+                wait_ms = 0
+            } else {
+                wait_ms = match sub_checked(deadline_ms, cur_ms) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+            }
+        }
+        let ready = match stdio_poll_readable(wait_ms) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                reader.eof = true
+                return ok(ReadMsgRes { status: READ_EOF, body: "" })
+            }
+        }
+        if not ready {
+            return ok(ReadMsgRes { status: READ_TIMEOUT, body: "" })
+        }
+        let got = match stdio_read_bytes(inout reader.buf, 65536) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                reader.eof = true
+                return ok(ReadMsgRes { status: READ_EOF, body: "" })
+            }
+        }
+        if got == 0 {
+            reader.eof = true
+            return ok(ReadMsgRes { status: READ_EOF, body: "" })
+        }
+    }
+    return ok(ReadMsgRes { status: READ_EOF, body: "" })
+}
+
+fn format_hover_item(doc: read JsonDoc, obj: Int) -> Result(Bytes, Int) {
+    let sig = try jstr(read doc, obj, "signature")
+    match Json.obj_get(read doc, obj, "fields") {
+        ok(fidx) => {
+            let nf = match Json.arr_len(read doc, fidx) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield 0
+                }
+            }
+            if nf > 0 {
+                var b = try buf_new(256)
+                try buf_append_bytes(inout b, read sig)
+                try buf_append_slice(inout b, str_slice(" {\n"))
+                var i = 0
+                while i < nf {
+                    let fe = try map_err(Json.arr_get(read doc, fidx, i), |_| => 1)
+                    let fnm = try jstr(read doc, fe, "name")
+                    let fty = try jstr(read doc, fe, "type")
+                    if i > 0 {
+                        try buf_push_byte(inout b, 10)
+                    }
+                    try buf_append_slice(inout b, str_slice("    "))
+                    try buf_append_bytes(inout b, read fnm)
+                    try buf_append_slice(inout b, str_slice(": "))
+                    try buf_append_bytes(inout b, read fty)
+                    try buf_push_byte(inout b, 44)
+                    i += 1
+                }
+                try buf_append_slice(inout b, str_slice("\n}"))
+                return CliUtil.buf_to_bytes(read b)
+            }
+        }
+        err(_) => {
+        }
+    }
+    match Json.obj_get(read doc, obj, "variants") {
+        ok(vidx) => {
+            let nv = match Json.arr_len(read doc, vidx) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield 0
+                }
+            }
+            if nv > 0 {
+                var b = try buf_new(256)
+                try buf_append_bytes(inout b, read sig)
+                try buf_append_slice(inout b, str_slice(" {\n"))
+                var i = 0
+                while i < nv {
+                    let ve = try map_err(Json.arr_get(read doc, vidx, i), |_| => 1)
+                    let vnm = try jstr(read doc, ve, "name")
+                    if i > 0 {
+                        try buf_push_byte(inout b, 10)
+                    }
+                    try buf_append_slice(inout b, str_slice("    "))
+                    try buf_append_bytes(inout b, read vnm)
+                    match Json.obj_get(read doc, ve, "payload") {
+                        ok(pidx) => {
+                            let np = match Json.arr_len(read doc, pidx) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield 0
+                                }
+                            }
+                            if np > 0 {
+                                try buf_push_byte(inout b, 40)
+                                var pi = 0
+                                while pi < np {
+                                    if pi > 0 {
+                                        try buf_append_slice(inout b, str_slice(", "))
+                                    }
+                                    let pe = try map_err(Json.arr_get(read doc, pidx, pi), |_| => 1)
+                                    let pv = try map_err(Json.get_node(read doc, pe), |_| => 1)
+                                    match pv {
+                                        JsonVal.JStr(ps) => {
+                                            try buf_append_bytes(inout b, read ps)
+                                        }
+                                        _ => {
+                                        }
+                                    }
+                                    pi += 1
+                                }
+                                try buf_push_byte(inout b, 41)
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    try buf_push_byte(inout b, 44)
+                    i += 1
+                }
+                try buf_append_slice(inout b, str_slice("\n}"))
+                return CliUtil.buf_to_bytes(read b)
+            }
+        }
+        err(_) => {
+        }
+    }
+    return ok(sig)
+}
+
+fn srv_is_allowed_path(srv: read LspServer, layout: read RainLayout, path: read Bytes) -> Bool with Env, Files {
+    var i = 0
+    while i < list_len(read srv.doc_uris) {
+        match uri_to_path(read srv.doc_uris[i]) {
+            ok(dp) => {
+                if bytes_eq(read dp, read path) {
+                    return true
+                }
+            }
+            err(_) => {
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < list_len(read srv.dep_recs) {
+        if CliUtil.list_has(read srv.dep_recs[i].deps, read path) {
+            return true
+        }
+        i += 1
+    }
+    i = 0
+    while i < list_len(read srv.workspace_roots) {
+        if CliUtil.path_is_relative_to(read path, read srv.workspace_roots[i]) {
+            return true
+        }
+        i += 1
+    }
+    match CliUtil.path_abs(read layout.std_dir) {
+        ok(sr) => {
+            if CliUtil.path_is_relative_to(read path, read sr) {
+                return true
+            }
+        }
+        err(_) => {
+        }
+    }
+    match CliUtil.path_abs(read layout.cache_dir) {
+        ok(cr) => {
+            if CliUtil.path_is_relative_to(read path, read cr) {
+                return true
+            }
+        }
+        err(_) => {
+        }
+    }
+    return false
+}
+
+fn srv_resolve_allowed_uri(srv: read LspServer, layout: read RainLayout, uri: read Bytes) -> Result(Bytes, Int) with Env, Files {
+    let p = try uri_to_path(read uri)
+    if not srv_is_allowed_path(read srv, read layout, read p) {
+        return err(1)
+    }
+    return ok(p)
+}
+
+fn srv_text(srv: read LspServer, layout: read RainLayout, uri: read Bytes) -> Result(Bytes, Int) with Env, Files {
+    if map_has(read srv.docs, read uri) {
+        return map_get(read srv.docs, read uri)
+    }
+    let p = try srv_resolve_allowed_uri(read srv, read layout, read uri)
+    return file_read(read p)
+}
+
+fn srv_set_deps(srv: inout LspServer, uri: read Bytes, deps: take List(Bytes)) -> Result(Unit, Int) {
+    var i = 0
+    while i < list_len(read srv.dep_recs) {
+        if bytes_eq(read srv.dep_recs[i].uri, read uri) {
+            srv.dep_recs[i].deps = deps
+            return ok(())
+        }
+        i += 1
+    }
+    _ = try list_push(inout srv.dep_recs, DepRec { uri: try bytes_clone(read uri), deps: deps })
+    return ok(())
+}
+
+fn srv_has_dep(srv: read LspServer, uri: read Bytes, path: read Bytes) -> Bool {
+    var i = 0
+    while i < list_len(read srv.dep_recs) {
+        if bytes_eq(read srv.dep_recs[i].uri, read uri) {
+            return CliUtil.list_has(read srv.dep_recs[i].deps, read path)
+        }
+        i += 1
+    }
+    return false
+}
+
+fn srv_build_buffers(srv: read LspServer) -> Result(Map(Bytes, Bytes), Int) with Env, Files {
+    var bufs = try map_new(Bytes, Bytes, list_len(read srv.doc_uris) + 4)
+    var i = 0
+    while i < list_len(read srv.doc_uris) {
+        if map_has(read srv.docs, read srv.doc_uris[i]) {
+            match uri_to_path(read srv.doc_uris[i]) {
+                ok(p) => {
+                    let txt = try map_get(read srv.docs, read srv.doc_uris[i])
+                    try map_put(inout bufs, p, txt)
+                }
+                err(_) => {
+                }
+            }
+        }
+        i += 1
+    }
+    return ok(bufs)
+}
+
+fn info_has_good_symbols(raw_json: read Bytes, expect_file: read Bytes) -> Bool {
+    let sl = match bytes_slice(read raw_json, 0, bytes_len(read raw_json)) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return false
+        }
+    }
+    match Json.parse(sl) {
+        err(_) => {
+            return false
+        }
+        ok(doc) => {
+            defer Json.free_doc(take doc)
+            let r = Json.root_idx(read doc)
+            let f = match jstr(read doc, r, "file") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return false
+                }
+            }
+            if not bytes_eq(read f, read expect_file) {
+                return false
+            }
+            match Json.obj_get(read doc, r, "symbols") {
+                ok(idx) => {
+                    match Json.arr_len(read doc, idx) {
+                        ok(n) => {
+                            if n > 0 {
+                                return true
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            match Json.obj_get(read doc, r, "imported_symbols") {
+                ok(idx) => {
+                    match Json.arr_len(read doc, idx) {
+                        ok(n) => {
+                            if n > 0 {
+                                return true
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            match Json.obj_get(read doc, r, "references") {
+                ok(idx) => {
+                    match Json.arr_len(read doc, idx) {
+                        ok(n) => {
+                            if n > 0 {
+                                return true
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            return false
+        }
+    }
+}
+
+fn info_matches_file(raw_json: read Bytes, expect_file: read Bytes) -> Bool {
+    let sl = match bytes_slice(read raw_json, 0, bytes_len(read raw_json)) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return false
+        }
+    }
+    match Json.parse(sl) {
+        err(_) => {
+            return false
+        }
+        ok(doc) => {
+            defer Json.free_doc(take doc)
+            let r = Json.root_idx(read doc)
+            let f = match jstr(read doc, r, "file") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return false
+                }
+            }
+            return bytes_eq(read f, read expect_file)
+        }
+    }
+}
+
+fn srv_inspect_uri(srv: inout LspServer, layout: read RainLayout, uri: read Bytes) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    let path = match srv_resolve_allowed_uri(read srv, read layout, read uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return CliInspect.inspection_error_json(read uri, "disallowed URI")
+        }
+    }
+    let bufs = try srv_build_buffers(read srv)
+    let InspectDepsOut { ok_res: _, raw_json: rj, deps: rdeps } = try CliInspect.inspect_project_with_deps(read layout, read srv.rainc, read path, read bufs, true, false)
+    try srv_set_deps(inout srv, read uri, take rdeps)
+    try map_put(inout srv.cache, try bytes_clone(read uri), try bytes_clone(read rj))
+    if info_has_good_symbols(read rj, read path) {
+        try map_put(inout srv.good_cache, try bytes_clone(read uri), try bytes_clone(read rj))
+    }
+    return ok(rj)
+}
+
+fn srv_cached_info(srv: inout LspServer, layout: read RainLayout, uri: read Bytes) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    let path = try srv_resolve_allowed_uri(read srv, read layout, read uri)
+    var info: Bytes = ""
+    if map_has(read srv.cache, read uri) {
+        info = try map_get(read srv.cache, read uri)
+    } else {
+        info = try srv_inspect_uri(inout srv, read layout, read uri)
+    }
+    if not info_matches_file(read info, read path) {
+        if map_has(read srv.good_cache, read uri) {
+            return map_get(read srv.good_cache, read uri)
+        }
+        return err(1)
+    }
+    return ok(info)
+}
+
+fn build_diagnostics_notif(srv: read LspServer, uri: read Bytes, raw_info: read Bytes) -> Result(Bytes, Int) with Env, Files {
+    let text = if map_has(read srv.docs, read uri) {
+        yield try map_get(read srv.docs, read uri)
+    } else {
+        yield ""
+    }
+    let lines = try CliUtil.split_byte(read text, 10)
+    var has_path = false
+    var path_s: Bytes = ""
+    match uri_to_path(read uri) {
+        ok(p) => {
+            has_path = true
+            path_s = p
+        }
+        err(_) => {
+        }
+    }
+    var b = try buf_new(512)
+    try buf_append_slice(inout b, str_slice("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":"))
+    try CliUtil.append_json_str(inout b, read uri)
+    try buf_append_slice(inout b, str_slice(",\"diagnostics\":["))
+    if bytes_len(read raw_info) > 0 {
+        let sl = try bytes_slice(read raw_info, 0, bytes_len(read raw_info))
+        match Json.parse(sl) {
+            ok(doc) => {
+                defer Json.free_doc(take doc)
+                let r = Json.root_idx(read doc)
+                let info_file = try jstr(read doc, r, "file")
+                let foreign = bytes_len(read info_file) > 0 and has_path and not bytes_eq(read info_file, read path_s)
+                match Json.obj_get(read doc, r, "diagnostics") {
+                    ok(didx) => {
+                        let nd = match Json.arr_len(read doc, didx) {
+                            ok(v) => {
+                                yield v
+                            }
+                            err(_) => {
+                                yield 0
+                            }
+                        }
+                        var i = 0
+                        while i < nd {
+                            if i > 0 {
+                                try buf_push_byte(inout b, 44)
+                            }
+                            let de = try map_err(Json.arr_get(read doc, didx, i), |_| => 1)
+                            var msg = try jstr(read doc, de, "message")
+                            var has_proof = false
+                            var proof_json: Bytes = ""
+                            match Json.obj_get(read doc, de, "proof") {
+                                ok(pidx) => {
+                                    let pv = try map_err(Json.get_node(read doc, pidx), |_| => 1)
+                                    match pv {
+                                        JsonVal.JObj(_, _) => {
+                                            has_proof = true
+                                            var pb = try buf_new(128)
+                                            try map_err(Json.stringify(read doc, pidx, inout pb), |_| => 1)
+                                            proof_json = try CliUtil.buf_to_bytes(read pb)
+                                            match Json.obj_get(read doc, pidx, "missing") {
+                                                ok(midx) => {
+                                                    let nm = match Json.arr_len(read doc, midx) {
+                                                        ok(v) => {
+                                                            yield v
+                                                        }
+                                                        err(_) => {
+                                                            yield 0
+                                                        }
+                                                    }
+                                                    if nm > 0 {
+                                                        var mb = try buf_new(128)
+                                                        try buf_append_bytes(inout mb, read msg)
+                                                        try buf_append_slice(inout mb, str_slice(" [missing: "))
+                                                        var mi = 0
+                                                        while mi < nm {
+                                                            if mi > 0 {
+                                                                try buf_append_slice(inout mb, str_slice(", "))
+                                                            }
+                                                            let me = try map_err(Json.arr_get(read doc, midx, mi), |_| => 1)
+                                                            let mv = try map_err(Json.get_node(read doc, me), |_| => 1)
+                                                            match mv {
+                                                                JsonVal.JStr(ms) => {
+                                                                    try buf_append_bytes(inout mb, read ms)
+                                                                }
+                                                                _ => {
+                                                                    try map_err(Json.stringify(read doc, me, inout mb), |_| => 1)
+                                                                }
+                                                            }
+                                                            mi += 1
+                                                        }
+                                                        try buf_push_byte(inout mb, 93)
+                                                        msg = try CliUtil.buf_to_bytes(read mb)
+                                                    }
+                                                }
+                                                err(_) => {
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                        }
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                            let fh = try jstr(read doc, de, "fix_hint")
+                            if bytes_len(read fh) > 0 {
+                                let m2 = try CliUtil.concat3(read msg, " (hint: ", read fh)
+                                msg = try CliUtil.concat2(read m2, ")")
+                            }
+                            let dline = jint(read doc, de, "line", 1)
+                            let dcol = jint(read doc, de, "col", 1)
+                            if foreign {
+                                let f1 = try CliUtil.concat3(read info_file, ":", read try CliUtil.int_to_bytes(dline))
+                                let f2 = try CliUtil.concat3(":", read try CliUtil.int_to_bytes(dcol), ": ")
+                                msg = try CliUtil.concat3(read f1, read f2, read msg)
+                            }
+                            let rline = if foreign {
+                                yield 1
+                            } else {
+                                yield dline
+                            }
+                            let rcol = if foreign {
+                                yield 1
+                            } else {
+                                yield dcol
+                            }
+                            let rng = try source_range(read lines, rline, rcol, false, 0)
+                            let code = try jstr(read doc, de, "code")
+                            try buf_append_slice(inout b, str_slice("{\"range\":"))
+                            try append_range_json(inout b, read rng)
+                            try buf_append_slice(inout b, str_slice(",\"severity\":1,\"code\":"))
+                            try CliUtil.append_json_str(inout b, read code)
+                            try buf_append_slice(inout b, str_slice(",\"source\":\"rainc\",\"message\":"))
+                            try CliUtil.append_json_str(inout b, read msg)
+                            if has_proof {
+                                try buf_append_slice(inout b, str_slice(",\"data\":{\"proof\":"))
+                                try buf_append_bytes(inout b, read proof_json)
+                                try buf_push_byte(inout b, 125)
+                            }
+                            try buf_push_byte(inout b, 125)
+                            i += 1
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+    try buf_append_slice(inout b, str_slice("]}}"))
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn find_open_uri_for_path(srv: read LspServer, target_p: read Bytes) -> Result(Bytes, Int) with Env, Files {
+    var i = 0
+    while i < list_len(read srv.doc_uris) {
+        match uri_to_path(read srv.doc_uris[i]) {
+            ok(p) => {
+                if bytes_eq(read p, read target_p) {
+                    return bytes_clone(read srv.doc_uris[i])
+                }
+            }
+            err(_) => {
+            }
+        }
+        i += 1
+    }
+    return path_to_uri(read target_p)
+}
+
+fn srv_target(srv: inout LspServer, layout: read RainLayout, uri: read Bytes, line0: Int, character: Int) -> Result(TargetHit, Int) with Files, Env, Process, Stdio, Clock {
+    let empty = TargetHit { found: false, dest_uri: "", item_name: "", item_line: 0, item_col: 0, item_sig: "", item_hover: "" }
+    let path = match srv_resolve_allowed_uri(read srv, read layout, read uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(empty)
+        }
+    }
+    let raw_info = match srv_cached_info(inout srv, read layout, read uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(empty)
+        }
+    }
+    let text = match srv_text(read srv, read layout, read uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(empty)
+        }
+    }
+    let lines = try CliUtil.split_byte(read text, 10)
+    let sl = try bytes_slice(read raw_info, 0, bytes_len(read raw_info))
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let r = Json.root_idx(read doc)
+        let f = try jstr(read doc, r, "file")
+        if not bytes_eq(read f, read path) {
+            return ok(empty)
+        }
+        let target_ln = try add_checked(line0, 1)
+        match Json.obj_get(read doc, r, "references") {
+            ok(ridx) => {
+                let nr = match Json.arr_len(read doc, ridx) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+                var i = 0
+                while i < nr {
+                    let it = try map_err(Json.arr_get(read doc, ridx, i), |_| => 1)
+                    let iln = jint(read doc, it, "line", 0)
+                    if iln == target_ln {
+                        let inm = try jstr(read doc, it, "name")
+                        let icol = jint(read doc, it, "col", 1)
+                        let rng = try source_range(read lines, iln, icol, true, bytes_len(read inm))
+                        if character >= rng.start_char and character < rng.end_char {
+                            let has_dmod = match Json.obj_get(read doc, it, "def_module") {
+                                ok(_) => {
+                                    yield true
+                                }
+                                err(_) => {
+                                    yield false
+                                }
+                            }
+                            if not has_dmod {
+                                return ok(TargetHit { found: true, dest_uri: try bytes_clone(read uri), item_name: inm, item_line: iln, item_col: icol, item_sig: try jstr(read doc, it, "signature"), item_hover: try format_hover_item(read doc, it) })
+                            }
+                            let df = try jstr(read doc, it, "def_file")
+                            let dln = jint(read doc, it, "def_line", 0)
+                            let dcol = jint(read doc, it, "def_col", 0)
+                            if bytes_len(read df) > 0 {
+                                let dest_u = try find_open_uri_for_path(read srv, read df)
+                                return ok(TargetHit { found: true, dest_uri: dest_u, item_name: inm, item_line: dln, item_col: dcol, item_sig: try jstr(read doc, it, "signature"), item_hover: try format_hover_item(read doc, it) })
+                            }
+                            match Json.obj_get(read doc, r, "symbols") {
+                                ok(sidx) => {
+                                    let ns = match Json.arr_len(read doc, sidx) {
+                                        ok(v) => {
+                                            yield v
+                                        }
+                                        err(_) => {
+                                            yield 0
+                                        }
+                                    }
+                                    var si = 0
+                                    while si < ns {
+                                        let sym = try map_err(Json.arr_get(read doc, sidx, si), |_| => 1)
+                                        if jint(read doc, sym, "line", -1) == dln and jint(read doc, sym, "col", -1) == dcol {
+                                            return ok(TargetHit { found: true, dest_uri: try bytes_clone(read uri), item_name: try jstr(read doc, sym, "name"), item_line: dln, item_col: dcol, item_sig: try jstr(read doc, sym, "signature"), item_hover: try format_hover_item(read doc, sym) })
+                                        }
+                                        si += 1
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                        }
+                    }
+                    i += 1
+                }
+            }
+            err(_) => {
+            }
+        }
+        match Json.obj_get(read doc, r, "symbols") {
+            ok(sidx) => {
+                let ns = match Json.arr_len(read doc, sidx) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+                var i = 0
+                while i < ns {
+                    let sym = try map_err(Json.arr_get(read doc, sidx, i), |_| => 1)
+                    let sln = jint(read doc, sym, "line", 0)
+                    if sln == target_ln {
+                        let snm = try jstr(read doc, sym, "name")
+                        let scol = jint(read doc, sym, "col", 1)
+                        let rng = try source_range(read lines, sln, scol, true, bytes_len(read snm))
+                        if character >= rng.start_char and character < rng.end_char {
+                            return ok(TargetHit { found: true, dest_uri: try bytes_clone(read uri), item_name: snm, item_line: sln, item_col: scol, item_sig: try jstr(read doc, sym, "signature"), item_hover: try format_hover_item(read doc, sym) })
+                        }
+                    }
+                    i += 1
+                }
+            }
+            err(_) => {
+            }
+        }
+        return ok(empty)
+    } close Json.free_doc(take doc)
+}
+
+fn srv_handle_hover(srv: inout LspServer, layout: read RainLayout, uri: read Bytes, line0: Int, ch: Int) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    let hit = try srv_target(inout srv, read layout, read uri, line0, ch)
+    if not hit.found {
+        return ok("null")
+    }
+    var b = try buf_new(256)
+    try buf_append_slice(inout b, str_slice("{\"contents\":{\"kind\":\"plaintext\",\"value\":"))
+    try CliUtil.append_json_str(inout b, read hit.item_hover)
+    try buf_append_slice(inout b, str_slice("}}"))
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn srv_handle_definition(srv: inout LspServer, layout: read RainLayout, uri: read Bytes, line0: Int, ch: Int) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    let hit = try srv_target(inout srv, read layout, read uri, line0, ch)
+    if not hit.found {
+        return ok("null")
+    }
+    let text = match srv_text(read srv, read layout, read hit.dest_uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok("null")
+        }
+    }
+    let lines = try CliUtil.split_byte(read text, 10)
+    let rng = try source_range(read lines, hit.item_line, hit.item_col, true, bytes_len(read hit.item_name))
+    var b = try buf_new(256)
+    try buf_append_slice(inout b, str_slice("{\"uri\":"))
+    try CliUtil.append_json_str(inout b, read hit.dest_uri)
+    try buf_append_slice(inout b, str_slice(",\"range\":"))
+    try append_range_json(inout b, read rng)
+    try buf_push_byte(inout b, 125)
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn walk_ws_rain_files(dir: read Bytes, out: inout List(Bytes), depth: Int) -> Result(Unit, Int) with Files, Env {
+    if depth > 32 {
+        return ok(())
+    }
+    let ents = match dir_list(read dir) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(())
+        }
+    }
+    var i = 0
+    while i < list_len(read ents) {
+        let nm = try bytes_clone(read ents[i])
+        if bytes_len(read nm) > 0 and nm[0] != 46 {
+            let full = try CliUtil.path_join(read dir, read nm)
+            if CliUtil.is_dir(read full) and not CliUtil.is_symlink(read full) {
+                try walk_ws_rain_files(read full, inout out, try add_checked(depth, 1))
+            } else if CliUtil.bytes_ends_with(read nm, ".rain") and not CliUtil.is_symlink(read full) {
+                let ab = try CliUtil.path_abs(read full)
+                _ = try CliUtil.list_push_unique(inout out, take ab)
+            }
+        }
+        i += 1
+    }
+    return ok(())
+}
+
+fn srv_workspace_files(srv: inout LspServer) -> Result(List(Bytes), Int) with Files, Env {
+    var files = try list_new(Bytes, 32)
+    var i = 0
+    while i < list_len(read srv.doc_uris) {
+        match uri_to_path(read srv.doc_uris[i]) {
+            ok(p) => {
+                _ = try CliUtil.list_push_unique(inout files, take p)
+            }
+            err(_) => {
+            }
+        }
+        if map_has(read srv.cache, read srv.doc_uris[i]) {
+            let cj = try map_get(read srv.cache, read srv.doc_uris[i])
+            let sl = try bytes_slice(read cj, 0, bytes_len(read cj))
+            match Json.parse(sl) {
+                ok(doc) => {
+                    defer Json.free_doc(take doc)
+                    let r = Json.root_idx(read doc)
+                    match Json.obj_get(read doc, r, "imported_symbols") {
+                        ok(iidx) => {
+                            let ni = match Json.arr_len(read doc, iidx) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield 0
+                                }
+                            }
+                            var ii = 0
+                            while ii < ni {
+                                let ie = try map_err(Json.arr_get(read doc, iidx, ii), |_| => 1)
+                                let of = try jstr(read doc, ie, "origin_file")
+                                if bytes_len(read of) > 0 {
+                                    match CliUtil.path_abs(read of) {
+                                        ok(ap) => {
+                                            _ = try CliUtil.list_push_unique(inout files, take ap)
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                }
+                                ii += 1
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < list_len(read srv.workspace_roots) {
+        try walk_ws_rain_files(read srv.workspace_roots[i], inout files, 0)
+        i += 1
+    }
+    Sort.sort_list(inout files)
+    var next_wsc = try list_new(WsStampRec, list_len(read srv.ws_cache) + 1)
+    i = 0
+    while i < list_len(read srv.ws_cache) {
+        if CliUtil.list_has(read files, read srv.ws_cache[i].path) and CliUtil.is_file(read srv.ws_cache[i].path) {
+            _ = try list_push(inout next_wsc, WsStampRec { path: try bytes_clone(read srv.ws_cache[i].path), mtime_ns: srv.ws_cache[i].mtime_ns, size: srv.ws_cache[i].size, info_json: try bytes_clone(read srv.ws_cache[i].info_json) })
+        }
+        i += 1
+    }
+    srv.ws_cache = next_wsc
+    return ok(files)
+}
+
+fn cmp_bytes(a: read Bytes, b: read Bytes) -> Int {
+    let na = bytes_len(read a)
+    let nb = bytes_len(read b)
+    var i = 0
+    while i < bytes_len(read a) and i < bytes_len(read b) {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+        i += 1
+    }
+    if na < nb {
+        return -1
+    }
+    if na > nb {
+        return 1
+    }
+    return 0
+}
+
+fn cmp_loc_item(a: read LocItem, b: read LocItem) -> Int {
+    let c = cmp_bytes(read a.uri, read b.uri)
+    if c != 0 {
+        return c
+    }
+    if a.rng.start_line < b.rng.start_line {
+        return -1
+    }
+    if a.rng.start_line > b.rng.start_line {
+        return 1
+    }
+    if a.rng.start_char < b.rng.start_char {
+        return -1
+    }
+    if a.rng.start_char > b.rng.start_char {
+        return 1
+    }
+    return 0
+}
+
+fn cmp_comp_item(a: read CompItem, b: read CompItem) -> Int {
+    return cmp_bytes(read a.label, read b.label)
+}
+
+fn loc_key(uri: read Bytes, r: read LspRange) -> Result(Bytes, Int) {
+    var b = try buf_new(bytes_len(read uri) + 32)
+    try buf_append_bytes(inout b, read uri)
+    try buf_push_byte(inout b, 124)
+    try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(r.start_line))
+    try buf_push_byte(inout b, 58)
+    try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(r.start_char))
+    try buf_push_byte(inout b, 45)
+    try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(r.end_line))
+    try buf_push_byte(inout b, 58)
+    try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(r.end_char))
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn add_loc_unique(out: inout List(LocItem), seen: inout Map(Bytes, Bool), uri: read Bytes, lines: read List(Bytes), ln: Int, col: Int, width: Int) -> Result(Unit, Int) {
+    let rng = try source_range(read lines, ln, col, true, width)
+    let k = try loc_key(read uri, read rng)
+    if not map_has(read seen, read k) {
+        try map_put(inout seen, k, true)
+        _ = try list_push(inout out, LocItem { uri: try bytes_clone(read uri), rng: rng })
+    }
+    return ok(())
+}
+
+fn bytes_contains(hay: read Bytes, needle: read Bytes) -> Bool {
+    let nh = bytes_len(read hay)
+    let nn = bytes_len(read needle)
+    if nn == 0 {
+        return true
+    }
+    if nn > nh {
+        return false
+    }
+    var i = 0
+    while i <= nh - nn {
+        var k = 0
+        var eq = true
+        while k < nn {
+            let p = match add_checked(i, k) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return false
+                }
+            }
+            if p < 0 or p >= bytes_len(read hay) or k >= bytes_len(read needle) or hay[p] != needle[k] {
+                eq = false
+                break
+            }
+            k += 1
+        }
+        if eq {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn srv_handle_references(srv: inout LspServer, layout: read RainLayout, uri: read Bytes, line0: Int, ch: Int, include_decl: Bool) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    let hit = try srv_target(inout srv, read layout, read uri, line0, ch)
+    if not hit.found {
+        return ok("[]")
+    }
+    let dest_path = match uri_to_path(read hit.dest_uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok("[]")
+        }
+    }
+    let target_file = try CliUtil.path_abs(read dest_path)
+    var out = try list_new(LocItem, 16)
+    var seen = try map_new(Bytes, Bool, 32)
+    if include_decl {
+        match srv_text(read srv, read layout, read hit.dest_uri) {
+            ok(dt) => {
+                let dlines = try CliUtil.split_byte(read dt, 10)
+                try add_loc_unique(inout out, inout seen, read hit.dest_uri, read dlines, hit.item_line, hit.item_col, bytes_len(read hit.item_name))
+            }
+            err(_) => {
+            }
+        }
+    }
+    let bufs = try srv_build_buffers(read srv)
+    var overlays = try map_new(Bytes, Bytes, list_len(read srv.doc_uris) + 4)
+    var di = 0
+    while di < list_len(read srv.doc_uris) {
+        match uri_to_path(read srv.doc_uris[di]) {
+            ok(dp) => {
+                try map_put(inout overlays, dp, try bytes_clone(read srv.doc_uris[di]))
+            }
+            err(_) => {
+            }
+        }
+        di += 1
+    }
+    var cand_paths = try srv_workspace_files(inout srv)
+    match uri_to_path(read uri) {
+        ok(cp) => {
+            _ = try CliUtil.list_push_unique(inout cand_paths, take cp)
+        }
+        err(_) => {
+        }
+    }
+    Sort.sort_list(inout cand_paths)
+    var ci = 0
+    while ci < list_len(read cand_paths) {
+        let cand_uri = if map_has(read overlays, read cand_paths[ci]) {
+            yield try map_get(read overlays, read cand_paths[ci])
+        } else {
+            yield try path_to_uri(read cand_paths[ci])
+        }
+        let is_open = map_has(read srv.docs, read cand_uri)
+        let src_text = if is_open {
+            yield try map_get(read srv.docs, read cand_uri)
+        } else {
+            yield match file_read(read cand_paths[ci]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    ci += 1
+                    continue
+                }
+            }
+        }
+        if not bytes_contains(read src_text, read hit.item_name) {
+            ci += 1
+            continue
+        }
+        let info_j = if is_open {
+            yield match srv_cached_info(inout srv, read layout, read cand_uri) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    ci += 1
+                    continue
+                }
+            }
+        } else {
+            yield match CliInspect.inspect_project(read layout, read srv.rainc, read cand_paths[ci], read bufs, true, false) {
+                ok(v) => {
+                    yield v.raw_json
+                }
+                err(_) => {
+                    ci += 1
+                    continue
+                }
+            }
+        }
+        if not info_matches_file(read info_j, read cand_paths[ci]) {
+            ci += 1
+            continue
+        }
+        let cand_lines = try CliUtil.split_byte(read src_text, 10)
+        let sl = try bytes_slice(read info_j, 0, bytes_len(read info_j))
+        match Json.parse(sl) {
+            ok(doc) => {
+                defer Json.free_doc(take doc)
+                let r = Json.root_idx(read doc)
+                match Json.obj_get(read doc, r, "references") {
+                    ok(ridx) => {
+                        let nr = match Json.arr_len(read doc, ridx) {
+                            ok(v) => {
+                                yield v
+                            }
+                            err(_) => {
+                                yield 0
+                            }
+                        }
+                        var ri = 0
+                        while ri < nr {
+                            let rf = try map_err(Json.arr_get(read doc, ridx, ri), |_| => 1)
+                            let rnm = try jstr(read doc, rf, "name")
+                            if bytes_eq(read rnm, read hit.item_name) {
+                                let rdf0 = try jstr(read doc, rf, "def_file")
+                                let rdf = if bytes_len(read rdf0) > 0 {
+                                    yield try CliUtil.path_abs(read rdf0)
+                                } else {
+                                    yield try CliUtil.path_abs(read cand_paths[ci])
+                                }
+                                let rdl = jint(read doc, rf, "def_line", -1)
+                                let rdc = jint(read doc, rf, "def_col", -1)
+                                if bytes_eq(read rdf, read target_file) and rdl == hit.item_line and rdc == hit.item_col {
+                                    let rln = jint(read doc, rf, "line", 1)
+                                    let rcol = jint(read doc, rf, "col", 1)
+                                    try add_loc_unique(inout out, inout seen, read cand_uri, read cand_lines, rln, rcol, bytes_len(read rnm))
+                                }
+                            }
+                            ri += 1
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+        ci += 1
+    }
+    Sort.sort_by(inout out, cmp_loc_item)
+    var b = try buf_new(256)
+    try buf_push_byte(inout b, 91)
+    var oi = 0
+    while oi < list_len(read out) {
+        if oi > 0 {
+            try buf_push_byte(inout b, 44)
+        }
+        try buf_append_slice(inout b, str_slice("{\"uri\":"))
+        try CliUtil.append_json_str(inout b, read out[oi].uri)
+        try buf_append_slice(inout b, str_slice(",\"range\":"))
+        try append_range_json(inout b, read out[oi].rng)
+        try buf_push_byte(inout b, 125)
+        oi += 1
+    }
+    try buf_push_byte(inout b, 93)
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn srv_handle_code_action(srv: inout LspServer, layout: read RainLayout, uri: read Bytes, start_ln: Int, end_ln: Int) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    let path = match srv_resolve_allowed_uri(read srv, read layout, read uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok("[]")
+        }
+    }
+    let info_j = match srv_cached_info(inout srv, read layout, read uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok("[]")
+        }
+    }
+    if not info_matches_file(read info_j, read path) {
+        return ok("[]")
+    }
+    let text = match srv_text(read srv, read layout, read uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok("[]")
+        }
+    }
+    let lines = try CliUtil.split_byte(read text, 10)
+    let nlines = list_len(read lines)
+    let sl = try bytes_slice(read info_j, 0, bytes_len(read info_j))
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let r = Json.root_idx(read doc)
+        var b = try buf_new(256)
+        try buf_push_byte(inout b, 91)
+        var seen = try map_new(Bytes, Bool, 16)
+        var out_cnt = 0
+        match Json.obj_get(read doc, r, "diagnostics") {
+            ok(didx) => {
+                let nd = match Json.arr_len(read doc, didx) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+                var di = 0
+                while di < nd {
+                    let diag = try map_err(Json.arr_get(read doc, didx, di), |_| => 1)
+                    let d_ln = try sub_checked(jint(read doc, diag, "line", 0), 1)
+                    if d_ln >= start_ln and d_ln <= end_ln {
+                        match Json.obj_get(read doc, diag, "suggested_edits") {
+                            ok(eidx) => {
+                                let ne = match Json.arr_len(read doc, eidx) {
+                                    ok(v) => {
+                                        yield v
+                                    }
+                                    err(_) => {
+                                        yield 0
+                                    }
+                                }
+                                var ei = 0
+                                while ei < ne {
+                                    let ed = try map_err(Json.arr_get(read doc, eidx, ei), |_| => 1)
+                                    let safety = try jstr(read doc, ed, "safety")
+                                    if bytes_eq(read safety, "behavior_preserving") {
+                                        let sln = jint(read doc, ed, "line", 0)
+                                        let scol = jint(read doc, ed, "col", 0)
+                                        let eln = jint(read doc, ed, "end_line", sln)
+                                        let ecol = jint(read doc, ed, "end_col", scol)
+                                        if sln >= 1 and sln <= nlines and eln >= 1 and eln <= nlines {
+                                            let sraw = try strip_cr_line(read lines[sln - 1])
+                                            let eraw = try strip_cr_line(read lines[eln - 1])
+                                            var si = if scol > 0 {
+                                                yield scol - 1
+                                            } else {
+                                                yield 0
+                                            }
+                                            if si > bytes_len(read sraw) {
+                                                si = bytes_len(read sraw)
+                                            }
+                                            var eci = if ecol > 0 {
+                                                yield ecol - 1
+                                            } else {
+                                                yield 0
+                                            }
+                                            if eci > bytes_len(read eraw) {
+                                                eci = bytes_len(read eraw)
+                                            }
+                                            let schar = utf16_length(read try CliUtil.bytes_sub(read sraw, 0, si))
+                                            let echar = utf16_length(read try CliUtil.bytes_sub(read eraw, 0, eci))
+                                            let title0 = try jstr(read doc, ed, "title")
+                                            let title = if bytes_len(read title0) > 0 {
+                                                yield title0
+                                            } else {
+                                                yield "Apply safe fix"
+                                            }
+                                            let repl = try jstr(read doc, ed, "replacement")
+                                            let akey = try CliUtil.concat3(read title, "|", read try CliUtil.int_to_bytes(d_ln))
+                                            if not map_has(read seen, read akey) {
+                                                try map_put(inout seen, akey, true)
+                                                if out_cnt > 0 {
+                                                    try buf_push_byte(inout b, 44)
+                                                }
+                                                let rng = LspRange { start_line: sln - 1, start_char: schar, end_line: eln - 1, end_char: echar }
+                                                try buf_append_slice(inout b, str_slice("{\"title\":"))
+                                                try CliUtil.append_json_str(inout b, read title)
+                                                try buf_append_slice(inout b, str_slice(",\"kind\":\"quickfix\",\"edit\":{\"changes\":{"))
+                                                try CliUtil.append_json_str(inout b, read uri)
+                                                try buf_append_slice(inout b, str_slice(":[{\"range\":"))
+                                                try append_range_json(inout b, read rng)
+                                                try buf_append_slice(inout b, str_slice(",\"newText\":"))
+                                                try CliUtil.append_json_str(inout b, read repl)
+                                                try buf_append_slice(inout b, str_slice("}]}}}"))
+                                                out_cnt = try add_checked(out_cnt, 1)
+                                            }
+                                            break
+                                        }
+                                    }
+                                    ei += 1
+                                }
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    di += 1
+                }
+            }
+            err(_) => {
+            }
+        }
+        try buf_push_byte(inout b, 93)
+        return CliUtil.buf_to_bytes(read b)
+    } close Json.free_doc(take doc)
+}
+
+fn srv_handle_symbols(srv: inout LspServer, layout: read RainLayout, uri: read Bytes) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    let path = match srv_resolve_allowed_uri(read srv, read layout, read uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok("[]")
+        }
+    }
+    let info_j = match srv_cached_info(inout srv, read layout, read uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok("[]")
+        }
+    }
+    if not info_matches_file(read info_j, read path) {
+        return ok("[]")
+    }
+    let text = match srv_text(read srv, read layout, read uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok("[]")
+        }
+    }
+    let lines = try CliUtil.split_byte(read text, 10)
+    let sl = try bytes_slice(read info_j, 0, bytes_len(read info_j))
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let r = Json.root_idx(read doc)
+        var b = try buf_new(256)
+        try buf_push_byte(inout b, 91)
+        match Json.obj_get(read doc, r, "symbols") {
+            ok(sidx) => {
+                let ns = match Json.arr_len(read doc, sidx) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+                var i = 0
+                while i < ns {
+                    if i > 0 {
+                        try buf_push_byte(inout b, 44)
+                    }
+                    let sym = try map_err(Json.arr_get(read doc, sidx, i), |_| => 1)
+                    let nm = try jstr(read doc, sym, "name")
+                    let sig = try jstr(read doc, sym, "signature")
+                    let kind = try jstr(read doc, sym, "kind")
+                    let sln = jint(read doc, sym, "line", 1)
+                    let scol = jint(read doc, sym, "col", 1)
+                    let rng = try source_range(read lines, sln, scol, true, bytes_len(read nm))
+                    try buf_append_slice(inout b, str_slice("{\"name\":"))
+                    try CliUtil.append_json_str(inout b, read nm)
+                    try buf_append_slice(inout b, str_slice(",\"detail\":"))
+                    try CliUtil.append_json_str(inout b, read sig)
+                    try buf_append_slice(inout b, str_slice(",\"kind\":"))
+                    try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(kind_to_sym_kind(read kind)))
+                    try buf_append_slice(inout b, str_slice(",\"range\":"))
+                    try append_range_json(inout b, read rng)
+                    try buf_append_slice(inout b, str_slice(",\"selectionRange\":"))
+                    try append_range_json(inout b, read rng)
+                    try buf_push_byte(inout b, 125)
+                    i += 1
+                }
+            }
+            err(_) => {
+            }
+        }
+        try buf_push_byte(inout b, 93)
+        return CliUtil.buf_to_bytes(read b)
+    } close Json.free_doc(take doc)
+}
+
+fn is_ascii_space(c: Int) -> Bool {
+    return c == 32 or c == 9 or c == 10 or c == 13 or c == 11 or c == 12
+}
+
+fn completion_context(text: read Bytes, line0: Int, character: Int) -> Result(CompCtx, Int) {
+    let none_ctx = CompCtx { found: false, is_qualified: false, owner: "", prefix: "" }
+    let lines = try CliUtil.split_byte(read text, 10)
+    if line0 < 0 or line0 >= list_len(read lines) or character < 0 {
+        return ok(none_ctx)
+    }
+    let pre = match utf16_prefix_slice(read lines[line0], character) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(none_ctx)
+        }
+    }
+    let plen = bytes_len(read pre)
+    if plen == 0 or is_ascii_space(pre[plen - 1]) {
+        return ok(none_ctx)
+    }
+    let tr = try CliFormat.tokenize_rain(read pre, false)
+    if not tr.ok_res {
+        return ok(none_ctx)
+    }
+    var toks = try list_new(FmtTok, list_len(read tr.tokens) + 1)
+    var i = 0
+    while i < list_len(read tr.tokens) {
+        if tr.tokens[i].kind == TK_COMMENT {
+            return ok(none_ctx)
+        }
+        if tr.tokens[i].kind != TK_NL {
+            _ = try list_push(inout toks, FmtTok { kind: tr.tokens[i].kind, val: try bytes_clone(read tr.tokens[i].val) })
+        }
+        i += 1
+    }
+    let nt = list_len(read toks)
+    if nt == 0 {
+        return ok(none_ctx)
+    }
+    let last_k = toks[nt - 1].kind
+    let last_v = try bytes_clone(read toks[nt - 1].val)
+    if last_k == TK_LOWER or last_k == TK_UPPER or last_k == TK_KW {
+        if nt >= 3 and toks[nt - 2].kind == TK_PUNCT and bytes_eq(read toks[nt - 2].val, ".") and toks[nt - 3].kind == TK_UPPER {
+            if nt >= 4 and ((toks[nt - 4].kind == TK_PUNCT and bytes_eq(read toks[nt - 4].val, ".")) or (toks[nt - 4].kind == TK_KW and bytes_eq(read toks[nt - 4].val, "import"))) {
+                return ok(none_ctx)
+            }
+            return ok(CompCtx { found: true, is_qualified: true, owner: try bytes_clone(read toks[nt - 3].val), prefix: last_v })
+        }
+        if nt >= 2 and toks[nt - 2].kind == TK_PUNCT and bytes_eq(read toks[nt - 2].val, ".") {
+            return ok(none_ctx)
+        }
+        return ok(CompCtx { found: true, is_qualified: false, owner: "", prefix: last_v })
+    }
+    if nt >= 2 and toks[nt - 2].kind == TK_UPPER and last_k == TK_PUNCT and bytes_eq(read last_v, ".") {
+        if nt >= 3 and ((toks[nt - 3].kind == TK_PUNCT and bytes_eq(read toks[nt - 3].val, ".")) or (toks[nt - 3].kind == TK_KW and bytes_eq(read toks[nt - 3].val, "import"))) {
+            return ok(none_ctx)
+        }
+        return ok(CompCtx { found: true, is_qualified: true, owner: try bytes_clone(read toks[nt - 2].val), prefix: "" })
+    }
+    return ok(none_ctx)
+}
+
+fn add_comp_item(items: inout List(CompItem), seen: inout Map(Bytes, Bool), label: read Bytes, detail: read Bytes, kind: Int, prefix: read Bytes) -> Result(Unit, Int) {
+    if not CliUtil.bytes_starts_with(read label, read prefix) {
+        return ok(())
+    }
+    let k = try CliUtil.concat3(read label, "|", read try CliUtil.int_to_bytes(kind))
+    if not map_has(read seen, read k) {
+        try map_put(inout seen, k, true)
+        _ = try list_push(inout items, CompItem { label: try bytes_clone(read label), detail: try bytes_clone(read detail), kind: kind })
+    }
+    return ok(())
+}
+
+fn add_enum_variants_comp(doc: read JsonDoc, arr_idx: Int, owner: read Bytes, prefix: read Bytes, items: inout List(CompItem), seen: inout Map(Bytes, Bool)) -> Result(Unit, Int) {
+    let n = match Json.arr_len(read doc, arr_idx) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(())
+        }
+    }
+    var i = 0
+    while i < n {
+        let sym = try map_err(Json.arr_get(read doc, arr_idx, i), |_| => 1)
+        let kind = try jstr(read doc, sym, "kind")
+        let nm = try jstr(read doc, sym, "name")
+        if bytes_eq(read kind, "enum") and bytes_eq(read nm, read owner) {
+            match Json.obj_get(read doc, sym, "variants") {
+                ok(vidx) => {
+                    let nv = match Json.arr_len(read doc, vidx) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield 0
+                        }
+                    }
+                    var vi = 0
+                    while vi < nv {
+                        let ve = try map_err(Json.arr_get(read doc, vidx, vi), |_| => 1)
+                        let vnm = try jstr(read doc, ve, "name")
+                        if CliUtil.bytes_starts_with(read vnm, read prefix) {
+                            var db = try buf_new(64)
+                            try buf_append_bytes(inout db, read owner)
+                            try buf_push_byte(inout db, 46)
+                            try buf_append_bytes(inout db, read vnm)
+                            match Json.obj_get(read doc, ve, "payload") {
+                                ok(pidx) => {
+                                    let np = match Json.arr_len(read doc, pidx) {
+                                        ok(v) => {
+                                            yield v
+                                        }
+                                        err(_) => {
+                                            yield 0
+                                        }
+                                    }
+                                    if np > 0 {
+                                        try buf_push_byte(inout db, 40)
+                                        var pi = 0
+                                        while pi < np {
+                                            if pi > 0 {
+                                                try buf_append_slice(inout db, str_slice(", "))
+                                            }
+                                            let pe = try map_err(Json.arr_get(read doc, pidx, pi), |_| => 1)
+                                            let pv = try map_err(Json.get_node(read doc, pe), |_| => 1)
+                                            match pv {
+                                                JsonVal.JStr(ps) => {
+                                                    try buf_append_bytes(inout db, read ps)
+                                                }
+                                                _ => {
+                                                }
+                                            }
+                                            pi += 1
+                                        }
+                                        try buf_push_byte(inout db, 41)
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                            let det = try CliUtil.buf_to_bytes(read db)
+                            try add_comp_item(inout items, inout seen, read vnm, read det, 20, read prefix)
+                        }
+                        vi += 1
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+        i += 1
+    }
+    return ok(())
+}
+
+fn srv_handle_completion(srv: inout LspServer, layout: read RainLayout, uri: read Bytes, line0: Int, ch: Int) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    match srv_resolve_allowed_uri(read srv, read layout, read uri) {
+        ok(_) => {
+        }
+        err(_) => {
+            return ok("[]")
+        }
+    }
+    let text = match srv_text(read srv, read layout, read uri) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok("[]")
+        }
+    }
+    let ctx = try completion_context(read text, line0, ch)
+    if not ctx.found {
+        return ok("[]")
+    }
+    var has_info = false
+    var info_j: Bytes = ""
+    match srv_cached_info(inout srv, read layout, read uri) {
+        ok(v) => {
+            has_info = true
+            info_j = v
+        }
+        err(_) => {
+        }
+    }
+    var items = try list_new(CompItem, 32)
+    var seen = try map_new(Bytes, Bool, 64)
+    if ctx.is_qualified {
+        if not has_info {
+            return ok("[]")
+        }
+        let sl = try bytes_slice(read info_j, 0, bytes_len(read info_j))
+        with doc = try map_err(Json.parse(sl), |_| => 1) {
+            let r = Json.root_idx(read doc)
+            match Json.obj_get(read doc, r, "imported_symbols") {
+                ok(iidx) => {
+                    let ni = match Json.arr_len(read doc, iidx) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield 0
+                        }
+                    }
+                    var i = 0
+                    while i < ni {
+                        let sym = try map_err(Json.arr_get(read doc, iidx, i), |_| => 1)
+                        let om = try jstr(read doc, sym, "origin_module")
+                        if bytes_eq(read om, read ctx.owner) {
+                            let nm = try jstr(read doc, sym, "name")
+                            let sig = try jstr(read doc, sym, "signature")
+                            let kind = try jstr(read doc, sym, "kind")
+                            try add_comp_item(inout items, inout seen, read nm, read sig, kind_to_comp_kind(read kind), read ctx.prefix)
+                        }
+                        i += 1
+                    }
+                }
+                err(_) => {
+                }
+            }
+            match Json.obj_get(read doc, r, "symbols") {
+                ok(sidx) => {
+                    try add_enum_variants_comp(read doc, sidx, read ctx.owner, read ctx.prefix, inout items, inout seen)
+                }
+                err(_) => {
+                }
+            }
+            match Json.obj_get(read doc, r, "imported_symbols") {
+                ok(iidx) => {
+                    try add_enum_variants_comp(read doc, iidx, read ctx.owner, read ctx.prefix, inout items, inout seen)
+                }
+                err(_) => {
+                }
+            }
+        } close Json.free_doc(take doc)
+    } else {
+        if has_info {
+            let sl = try bytes_slice(read info_j, 0, bytes_len(read info_j))
+            match Json.parse(sl) {
+                ok(doc) => {
+                    defer Json.free_doc(take doc)
+                    let r = Json.root_idx(read doc)
+                    match Json.obj_get(read doc, r, "symbols") {
+                        ok(sidx) => {
+                            let ns = match Json.arr_len(read doc, sidx) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield 0
+                                }
+                            }
+                            var i = 0
+                            while i < ns {
+                                let sym = try map_err(Json.arr_get(read doc, sidx, i), |_| => 1)
+                                let nm = try jstr(read doc, sym, "name")
+                                let sig = try jstr(read doc, sym, "signature")
+                                let kind = try jstr(read doc, sym, "kind")
+                                try add_comp_item(inout items, inout seen, read nm, read sig, kind_to_comp_kind(read kind), read ctx.prefix)
+                                i += 1
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    var mods = try list_new(Bytes, 8)
+                    match Json.obj_get(read doc, r, "imported_symbols") {
+                        ok(iidx) => {
+                            let ni = match Json.arr_len(read doc, iidx) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield 0
+                                }
+                            }
+                            var i = 0
+                            while i < ni {
+                                let sym = try map_err(Json.arr_get(read doc, iidx, i), |_| => 1)
+                                let om = try jstr(read doc, sym, "origin_module")
+                                if bytes_len(read om) > 0 {
+                                    _ = try CliUtil.list_push_unique(inout mods, try bytes_clone(read om))
+                                }
+                                let kind = try jstr(read doc, sym, "kind")
+                                if bytes_eq(read kind, "struct") or bytes_eq(read kind, "enum") or bytes_eq(read kind, "trait") or bytes_eq(read kind, "const") {
+                                    let nm = try jstr(read doc, sym, "name")
+                                    let sig = try jstr(read doc, sym, "signature")
+                                    let det = try CliUtil.concat3(read om, ".", read sig)
+                                    try add_comp_item(inout items, inout seen, read nm, read det, kind_to_comp_kind(read kind), read ctx.prefix)
+                                }
+                                i += 1
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    Sort.sort_list(inout mods)
+                    var mi = 0
+                    while mi < list_len(read mods) {
+                        let det = try CliUtil.concat2("module ", read mods[mi])
+                        try add_comp_item(inout items, inout seen, read mods[mi], read det, 9, read ctx.prefix)
+                        mi += 1
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+        let kws = try rain_keywords()
+        var ki = 0
+        while ki < list_len(read kws) {
+            try add_comp_item(inout items, inout seen, read kws[ki], "keyword", 14, read ctx.prefix)
+            ki += 1
+        }
+    }
+    Sort.sort_by(inout items, cmp_comp_item)
+    var b = try buf_new(256)
+    try buf_push_byte(inout b, 91)
+    var oi = 0
+    while oi < list_len(read items) {
+        if oi > 0 {
+            try buf_push_byte(inout b, 44)
+        }
+        try buf_append_slice(inout b, str_slice("{\"label\":"))
+        try CliUtil.append_json_str(inout b, read items[oi].label)
+        try buf_append_slice(inout b, str_slice(",\"detail\":"))
+        try CliUtil.append_json_str(inout b, read items[oi].detail)
+        try buf_append_slice(inout b, str_slice(",\"kind\":"))
+        try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(items[oi].kind))
+        try buf_push_byte(inout b, 125)
+        oi += 1
+    }
+    try buf_push_byte(inout b, 93)
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn srv_workspace_module(srv: inout LspServer, path: read Bytes, has_overlay: Bool, overlay: read Bytes) -> Result(Bytes, Int) with Files, Env, Process, Clock {
+    if has_overlay {
+        let td = try CliUtil.make_temp_dir("/tmp", "rain-lsp-symbols")
+        let bn = match CliUtil.path_basename(read path) {
+            ok(v) => {
+                yield v
+            }
+            err(e) => {
+                _ = CliUtil.rm_rf(read td)
+                return err(e)
+            }
+        }
+        let src_p = match CliUtil.path_join(read td, read bn) {
+            ok(v) => {
+                yield v
+            }
+            err(e) => {
+                _ = CliUtil.rm_rf(read td)
+                return err(e)
+            }
+        }
+        match file_write(read src_p, read overlay) {
+            ok(_) => {
+            }
+            err(e) => {
+                _ = CliUtil.rm_rf(read td)
+                return err(e)
+            }
+        }
+        var args = try list_new(Bytes, 4)
+        _ = try list_push(inout args, "inspect")
+        _ = try list_push(inout args, "--json")
+        _ = try list_push(inout args, src_p)
+        let res = CliInspect.compiler_json(read srv.rainc, read args, read path)
+        _ = CliUtil.rm_rf(read td)
+        let out = try res
+        return ok(out.raw_json)
+    }
+    let st = try file_stat(read path)
+    let mt = st.mtime_ms
+    let sz = st.size
+    var i = 0
+    while i < list_len(read srv.ws_cache) {
+        if bytes_eq(read srv.ws_cache[i].path, read path) {
+            if srv.ws_cache[i].mtime_ns == mt and srv.ws_cache[i].size == sz {
+                return bytes_clone(read srv.ws_cache[i].info_json)
+            }
+            var args = try list_new(Bytes, 4)
+            _ = try list_push(inout args, "inspect")
+            _ = try list_push(inout args, "--json")
+            _ = try list_push(inout args, try bytes_clone(read path))
+            let out = try CliInspect.compiler_json(read srv.rainc, read args, read path)
+            srv.ws_cache[i].mtime_ns = mt
+            srv.ws_cache[i].size = sz
+            srv.ws_cache[i].info_json = try bytes_clone(read out.raw_json)
+            return ok(out.raw_json)
+        }
+        i += 1
+    }
+    var args = try list_new(Bytes, 4)
+    _ = try list_push(inout args, "inspect")
+    _ = try list_push(inout args, "--json")
+    _ = try list_push(inout args, try bytes_clone(read path))
+    let out = try CliInspect.compiler_json(read srv.rainc, read args, read path)
+    _ = try list_push(inout srv.ws_cache, WsStampRec { path: try bytes_clone(read path), mtime_ns: mt, size: sz, info_json: try bytes_clone(read out.raw_json) })
+    return ok(out.raw_json)
+}
+
+fn srv_handle_workspace_symbol(srv: inout LspServer, query: read Bytes) -> Result(Bytes, Int) with Files, Env, Process, Clock {
+    let qlow = try to_lower_ascii(read query)
+    var overlays = try map_new(Bytes, Bytes, list_len(read srv.doc_uris) + 4)
+    var i = 0
+    while i < list_len(read srv.doc_uris) {
+        match uri_to_path(read srv.doc_uris[i]) {
+            ok(p) => {
+                try map_put(inout overlays, p, try bytes_clone(read srv.doc_uris[i]))
+            }
+            err(_) => {
+            }
+        }
+        i += 1
+    }
+    let files = try srv_workspace_files(inout srv)
+    var b = try buf_new(512)
+    try buf_push_byte(inout b, 91)
+    var out_cnt = 0
+    var fi = 0
+    while fi < list_len(read files) {
+        let uri = if map_has(read overlays, read files[fi]) {
+            yield try map_get(read overlays, read files[fi])
+        } else {
+            yield try path_to_uri(read files[fi])
+        }
+        var in_ws = false
+        var wi = 0
+        while wi < list_len(read srv.workspace_roots) {
+            if CliUtil.path_is_relative_to(read files[fi], read srv.workspace_roots[wi]) {
+                in_ws = true
+                break
+            }
+            wi += 1
+        }
+        let has_ov = map_has(read srv.docs, read uri)
+        let ov_txt = if has_ov {
+            yield try map_get(read srv.docs, read uri)
+        } else {
+            yield ""
+        }
+        let info_j = match srv_workspace_module(inout srv, read files[fi], has_ov, read ov_txt) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                fi += 1
+                continue
+            }
+        }
+        let src_txt = if has_ov {
+            yield ov_txt
+        } else {
+            yield match file_read(read files[fi]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    fi += 1
+                    continue
+                }
+            }
+        }
+        let lines = try CliUtil.split_byte(read src_txt, 10)
+        let sl = try bytes_slice(read info_j, 0, bytes_len(read info_j))
+        match Json.parse(sl) {
+            ok(doc) => {
+                defer Json.free_doc(take doc)
+                let r = Json.root_idx(read doc)
+                let mod_name = try jstr(read doc, r, "module")
+                match Json.obj_get(read doc, r, "symbols") {
+                    ok(sidx) => {
+                        let ns = match Json.arr_len(read doc, sidx) {
+                            ok(v) => {
+                                yield v
+                            }
+                            err(_) => {
+                                yield 0
+                            }
+                        }
+                        var si = 0
+                        while si < ns {
+                            let sym = try map_err(Json.arr_get(read doc, sidx, si), |_| => 1)
+                            let exp = jbool(read doc, sym, "exported", false)
+                            if in_ws or exp {
+                                let nm = try jstr(read doc, sym, "name")
+                                let full_s = try CliUtil.concat3(read mod_name, ".", read nm)
+                                let full_low = try to_lower_ascii(read full_s)
+                                if bytes_contains(read full_low, read qlow) {
+                                    let kind = try jstr(read doc, sym, "kind")
+                                    let sln = jint(read doc, sym, "line", 1)
+                                    let scol = jint(read doc, sym, "col", 1)
+                                    let rng = try source_range(read lines, sln, scol, true, bytes_len(read nm))
+                                    if out_cnt > 0 {
+                                        try buf_push_byte(inout b, 44)
+                                    }
+                                    try buf_append_slice(inout b, str_slice("{\"name\":"))
+                                    try CliUtil.append_json_str(inout b, read nm)
+                                    try buf_append_slice(inout b, str_slice(",\"kind\":"))
+                                    try buf_append_bytes(inout b, read try CliUtil.int_to_bytes(kind_to_sym_kind(read kind)))
+                                    try buf_append_slice(inout b, str_slice(",\"containerName\":"))
+                                    try CliUtil.append_json_str(inout b, read mod_name)
+                                    try buf_append_slice(inout b, str_slice(",\"location\":{\"uri\":"))
+                                    try CliUtil.append_json_str(inout b, read uri)
+                                    try buf_append_slice(inout b, str_slice(",\"range\":"))
+                                    try append_range_json(inout b, read rng)
+                                    try buf_append_slice(inout b, str_slice("}}"))
+                                    out_cnt = try add_checked(out_cnt, 1)
+                                }
+                            }
+                            si += 1
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+        fi += 1
+    }
+    try buf_push_byte(inout b, 93)
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn srv_handle_formatting(srv: read LspServer, layout: read RainLayout, uri: read Bytes) -> Result(Bytes, Int) with Files, Env {
+    var text: Bytes = ""
+    if map_has(read srv.docs, read uri) {
+        text = try map_get(read srv.docs, read uri)
+    } else {
+        let p = match srv_resolve_allowed_uri(read srv, read layout, read uri) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return ok("[]")
+            }
+        }
+        if not CliUtil.is_file(read p) {
+            return ok("[]")
+        }
+        text = match file_read(read p) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return ok("[]")
+            }
+        }
+    }
+    let fr = try CliFormat.format_rain(read text, false)
+    if not fr.ok_res {
+        return ok("[]")
+    }
+    let lines = try CliUtil.split_byte(read text, 10)
+    let nl = list_len(read lines)
+    let end_ln = if nl > 0 {
+        yield nl - 1
+    } else {
+        yield 0
+    }
+    let end_ch = if nl > 0 {
+        yield utf16_length(read lines[nl - 1])
+    } else {
+        yield 0
+    }
+    let rng = LspRange { start_line: 0, start_char: 0, end_line: end_ln, end_char: end_ch }
+    var b = try buf_new(bytes_len(read fr.formatted) + 128)
+    try buf_append_slice(inout b, str_slice("[{\"range\":"))
+    try append_range_json(inout b, read rng)
+    try buf_append_slice(inout b, str_slice(",\"newText\":"))
+    try CliUtil.append_json_str(inout b, read fr.formatted)
+    try buf_append_slice(inout b, str_slice("}]"))
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn srv_refresh(srv: inout LspServer, layout: read RainLayout, changed: read Bytes) -> Result(Unit, Int) with Files, Env, Process, Stdio, Clock {
+    let path = match uri_to_path(read changed) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(())
+        }
+    }
+    var snapshot = try list_new(Bytes, list_len(read srv.doc_uris) + 1)
+    var i = 0
+    while i < list_len(read srv.doc_uris) {
+        _ = try list_push(inout snapshot, try bytes_clone(read srv.doc_uris[i]))
+        i += 1
+    }
+    i = 0
+    while i < list_len(read snapshot) {
+        if bytes_eq(read snapshot[i], read changed) or srv_has_dep(read srv, read snapshot[i], read path) {
+            let info = try srv_inspect_uri(inout srv, read layout, read snapshot[i])
+            let notif = try build_diagnostics_notif(read srv, read snapshot[i], read info)
+            try write_lsp_message(read notif)
+        }
+        i += 1
+    }
+    return ok(())
+}
+
+fn srv_flush_dirty(srv: inout LspServer, layout: read RainLayout, dirty_uris: inout List(Bytes)) -> Result(Unit, Int) with Files, Env, Process, Stdio, Clock {
+    if list_len(read dirty_uris) == 0 {
+        return ok(())
+    }
+    var todo = try list_new(Bytes, list_len(read dirty_uris) + 1)
+    var i = 0
+    while i < list_len(read dirty_uris) {
+        _ = try list_push(inout todo, try bytes_clone(read dirty_uris[i]))
+        i += 1
+    }
+    dirty_uris = try list_new(Bytes, 8)
+    i = 0
+    while i < list_len(read todo) {
+        try srv_refresh(inout srv, read layout, read todo[i])
+        i += 1
+    }
+    return ok(())
+}
+
+fn srv_set_workspace(srv: inout LspServer, doc: read JsonDoc, params: Int) -> Result(Unit, Int) with Env, Files {
+    var uris = try list_new(Bytes, 4)
+    match Json.obj_get(read doc, params, "workspaceFolders") {
+        ok(fidx) => {
+            let nf = match Json.arr_len(read doc, fidx) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield 0
+                }
+            }
+            var i = 0
+            while i < nf {
+                let fe = try map_err(Json.arr_get(read doc, fidx, i), |_| => 1)
+                let u = try jstr(read doc, fe, "uri")
+                if bytes_len(read u) > 0 {
+                    _ = try list_push(inout uris, take u)
+                }
+                i += 1
+            }
+        }
+        err(_) => {
+        }
+    }
+    if list_len(read uris) == 0 {
+        let ru = try jstr(read doc, params, "rootUri")
+        if bytes_len(read ru) > 0 {
+            _ = try list_push(inout uris, take ru)
+        }
+    }
+    var roots = try list_new(Bytes, 4)
+    var i = 0
+    while i < list_len(read uris) {
+        match uri_to_path(read uris[i]) {
+            ok(p) => {
+                _ = try list_push(inout roots, take p)
+            }
+            err(_) => {
+            }
+        }
+        i += 1
+    }
+    if list_len(read roots) == 0 {
+        let rp = try jstr(read doc, params, "rootPath")
+        if bytes_len(read rp) > 0 {
+            match CliUtil.path_abs(read rp) {
+                ok(ap) => {
+                    _ = try list_push(inout roots, take ap)
+                }
+                err(_) => {
+                }
+            }
+        }
+    }
+    srv.workspace_roots = roots
+    return ok(())
+}
+
+fn write_rpc_result(id_json: read Bytes, result_json: read Bytes) -> Result(Unit, Int) with Stdio {
+    var b = try buf_new(bytes_len(read result_json) + 64)
+    try buf_append_slice(inout b, str_slice("{\"jsonrpc\":\"2.0\",\"id\":"))
+    try buf_append_bytes(inout b, read id_json)
+    try buf_append_slice(inout b, str_slice(",\"result\":"))
+    try buf_append_bytes(inout b, read result_json)
+    try buf_push_byte(inout b, 125)
+    let out = try CliUtil.buf_to_bytes(read b)
+    return write_lsp_message(read out)
+}
+
+fn doc_uri_from_params(doc: read JsonDoc, params: Int) -> Result(Bytes, Int) {
+    match Json.obj_get(read doc, params, "textDocument") {
+        ok(td) => {
+            return jstr(read doc, td, "uri")
+        }
+        err(_) => {
+            return ok("")
+        }
+    }
+}
+
+struct PosRes {
+    ok_res: Bool,
+    line: Int,
+    ch: Int
+}
+
+fn parse_pos_from_params(doc: read JsonDoc, params: Int) -> Result(PosRes, Int) {
+    let bad = PosRes { ok_res: false, line: 0, ch: 0 }
+    let pidx = match Json.obj_get(read doc, params, "position") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(bad)
+        }
+    }
+    let lidx = match Json.obj_get(read doc, pidx, "line") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(bad)
+        }
+    }
+    let cidx = match Json.obj_get(read doc, pidx, "character") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(bad)
+        }
+    }
+    let lv = try map_err(Json.get_node(read doc, lidx), |_| => 1)
+    let cv = try map_err(Json.get_node(read doc, cidx), |_| => 1)
+    var ln = 0
+    var ok_l = false
+    match lv {
+        JsonVal.JInt(v) => {
+            ln = v
+            ok_l = true
+        }
+        _ => {
+        }
+    }
+    var ch = 0
+    var ok_c = false
+    match cv {
+        JsonVal.JInt(v) => {
+            ch = v
+            ok_c = true
+        }
+        _ => {
+        }
+    }
+    if not ok_l or not ok_c {
+        return ok(bad)
+    }
+    return ok(PosRes { ok_res: true, line: ln, ch: ch })
+}
+
+fn remove_uri_from_list(xs: inout List(Bytes), uri: read Bytes) -> Result(Unit, Int) {
+    var out = try list_new(Bytes, list_len(read xs) + 1)
+    var i = 0
+    while i < list_len(read xs) {
+        if not bytes_eq(read xs[i], read uri) {
+            _ = try list_push(inout out, try bytes_clone(read xs[i]))
+        }
+        i += 1
+    }
+    xs = out
+    return ok(())
+}
+
+fn srv_dispatch(srv: inout LspServer, layout: read RainLayout, body: read Bytes, dirty_uris: inout List(Bytes)) -> Result(Int, Int) with Files, Env, Process, Stdio, Clock {
+    let sl = try bytes_slice(read body, 0, bytes_len(read body))
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let r = Json.root_idx(read doc)
+        let rv = try map_err(Json.get_node(read doc, r), |_| => 1)
+        match rv {
+            JsonVal.JObj(_, _) => {
+            }
+            _ => {
+                return ok(-1)
+            }
+        }
+        let method = try jstr(read doc, r, "method")
+        var has_id = false
+        var id_json: Bytes = "null"
+        match Json.obj_get(read doc, r, "id") {
+            ok(iidx) => {
+                let iv = try map_err(Json.get_node(read doc, iidx), |_| => 1)
+                match iv {
+                    JsonVal.JNull => {
+                    }
+                    _ => {
+                        has_id = true
+                        var ib = try buf_new(32)
+                        try map_err(Json.stringify(read doc, iidx, inout ib), |_| => 1)
+                        id_json = try CliUtil.buf_to_bytes(read ib)
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+        var has_params = false
+        var params = -1
+        match Json.obj_get(read doc, r, "params") {
+            ok(pidx) => {
+                let pv = try map_err(Json.get_node(read doc, pidx), |_| => 1)
+                match pv {
+                    JsonVal.JObj(_, _) => {
+                        has_params = true
+                        params = pidx
+                    }
+                    _ => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+        if bytes_eq(read method, "textDocument/didChange") {
+            if has_params {
+                let uri = try doc_uri_from_params(read doc, params)
+                if bytes_len(read uri) > 0 {
+                    match Json.obj_get(read doc, params, "contentChanges") {
+                        ok(cidx) => {
+                            let nc = match Json.arr_len(read doc, cidx) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield 0
+                                }
+                            }
+                            if nc > 0 {
+                                let last = try map_err(Json.arr_get(read doc, cidx, nc - 1), |_| => 1)
+                                match Json.obj_get(read doc, last, "text") {
+                                    ok(tidx) => {
+                                        let tv = try map_err(Json.get_node(read doc, tidx), |_| => 1)
+                                        match tv {
+                                            JsonVal.JStr(nt) => {
+                                                try map_put(inout srv.docs, try bytes_clone(read uri), nt)
+                                                _ = try CliUtil.list_push_unique(inout srv.doc_uris, try bytes_clone(read uri))
+                                            }
+                                            _ => {
+                                            }
+                                        }
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    _ = try CliUtil.list_push_unique(inout dirty_uris, take uri)
+                }
+            }
+            return ok(-2)
+        }
+        try srv_flush_dirty(inout srv, read layout, inout dirty_uris)
+        if bytes_eq(read method, "initialize") {
+            if has_params {
+                try srv_set_workspace(inout srv, read doc, params)
+            }
+            var rb = try buf_new(512)
+            try buf_append_slice(inout rb, str_slice("{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"codeActionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"rain-lsp\",\"version\":"))
+            try CliUtil.append_json_str(inout rb, read RAIN_VERSION)
+            try buf_append_slice(inout rb, str_slice("}}"))
+            try write_rpc_result(read id_json, read try CliUtil.buf_to_bytes(read rb))
+            return ok(-1)
+        }
+        if bytes_eq(read method, "shutdown") {
+            srv.shutdown_req = true
+            try write_rpc_result(read id_json, "null")
+            return ok(-1)
+        }
+        if bytes_eq(read method, "exit") {
+            if srv.shutdown_req {
+                return ok(0)
+            }
+            return ok(1)
+        }
+        if bytes_eq(read method, "textDocument/didOpen") {
+            if has_params {
+                let uri = try doc_uri_from_params(read doc, params)
+                var text: Bytes = ""
+                match Json.obj_get(read doc, params, "textDocument") {
+                    ok(td) => {
+                        text = try jstr(read doc, td, "text")
+                    }
+                    err(_) => {
+                    }
+                }
+                if bytes_len(read uri) > 0 {
+                    match uri_to_path(read uri) {
+                        ok(_) => {
+                            try map_put(inout srv.docs, try bytes_clone(read uri), text)
+                            _ = try CliUtil.list_push_unique(inout srv.doc_uris, try bytes_clone(read uri))
+                            try srv_refresh(inout srv, read layout, read uri)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+            }
+            return ok(-1)
+        }
+        if bytes_eq(read method, "textDocument/didClose") {
+            if has_params {
+                let uri = try doc_uri_from_params(read doc, params)
+                if bytes_len(read uri) > 0 {
+                    _ = map_remove(inout srv.docs, read uri)
+                    _ = map_remove(inout srv.cache, read uri)
+                    _ = map_remove(inout srv.good_cache, read uri)
+                    try remove_uri_from_list(inout srv.doc_uris, read uri)
+                    try srv_set_deps(inout srv, read uri, try list_new(Bytes, 1))
+                    let empty_n = try build_diagnostics_notif(read srv, read uri, "")
+                    try write_lsp_message(read empty_n)
+                    try srv_refresh(inout srv, read layout, read uri)
+                }
+            }
+            return ok(-1)
+        }
+        if bytes_eq(read method, "textDocument/hover") {
+            var res: Bytes = "null"
+            if has_params {
+                let uri = try doc_uri_from_params(read doc, params)
+                let pos = try parse_pos_from_params(read doc, params)
+                if pos.ok_res {
+                    res = try srv_handle_hover(inout srv, read layout, read uri, pos.line, pos.ch)
+                }
+            }
+            try write_rpc_result(read id_json, read res)
+            return ok(-1)
+        }
+        if bytes_eq(read method, "textDocument/definition") {
+            var res: Bytes = "null"
+            if has_params {
+                let uri = try doc_uri_from_params(read doc, params)
+                let pos = try parse_pos_from_params(read doc, params)
+                if pos.ok_res {
+                    res = try srv_handle_definition(inout srv, read layout, read uri, pos.line, pos.ch)
+                }
+            }
+            try write_rpc_result(read id_json, read res)
+            return ok(-1)
+        }
+        if bytes_eq(read method, "textDocument/references") {
+            var res: Bytes = "[]"
+            if has_params {
+                let uri = try doc_uri_from_params(read doc, params)
+                let pos = try parse_pos_from_params(read doc, params)
+                var inc = true
+                match Json.obj_get(read doc, params, "context") {
+                    ok(cidx) => {
+                        inc = jbool(read doc, cidx, "includeDeclaration", true)
+                    }
+                    err(_) => {
+                    }
+                }
+                if pos.ok_res {
+                    res = try srv_handle_references(inout srv, read layout, read uri, pos.line, pos.ch, inc)
+                }
+            }
+            try write_rpc_result(read id_json, read res)
+            return ok(-1)
+        }
+        if bytes_eq(read method, "textDocument/codeAction") {
+            var res: Bytes = "[]"
+            if has_params {
+                let uri = try doc_uri_from_params(read doc, params)
+                match Json.obj_get(read doc, params, "range") {
+                    ok(ridx) => {
+                        var sln = 0
+                        match Json.obj_get(read doc, ridx, "start") {
+                            ok(sidx) => {
+                                sln = jint(read doc, sidx, "line", 0)
+                            }
+                            err(_) => {
+                            }
+                        }
+                        var eln = sln
+                        match Json.obj_get(read doc, ridx, "end") {
+                            ok(eidx) => {
+                                eln = jint(read doc, eidx, "line", sln)
+                            }
+                            err(_) => {
+                            }
+                        }
+                        res = try srv_handle_code_action(inout srv, read layout, read uri, sln, eln)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            try write_rpc_result(read id_json, read res)
+            return ok(-1)
+        }
+        if bytes_eq(read method, "textDocument/documentSymbol") {
+            var res: Bytes = "[]"
+            if has_params {
+                let uri = try doc_uri_from_params(read doc, params)
+                res = try srv_handle_symbols(inout srv, read layout, read uri)
+            }
+            try write_rpc_result(read id_json, read res)
+            return ok(-1)
+        }
+        if bytes_eq(read method, "textDocument/completion") {
+            var res: Bytes = "[]"
+            if has_params {
+                let uri = try doc_uri_from_params(read doc, params)
+                let pos = try parse_pos_from_params(read doc, params)
+                if pos.ok_res {
+                    res = match srv_handle_completion(inout srv, read layout, read uri, pos.line, pos.ch) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "[]"
+                        }
+                    }
+                }
+            }
+            try write_rpc_result(read id_json, read res)
+            return ok(-1)
+        }
+        if bytes_eq(read method, "workspace/symbol") {
+            var q: Bytes = ""
+            if has_params {
+                q = try jstr(read doc, params, "query")
+            }
+            let res = try srv_handle_workspace_symbol(inout srv, read q)
+            try write_rpc_result(read id_json, read res)
+            return ok(-1)
+        }
+        if bytes_eq(read method, "textDocument/formatting") {
+            var res: Bytes = "[]"
+            if has_params {
+                let uri = try doc_uri_from_params(read doc, params)
+                res = try srv_handle_formatting(read srv, read layout, read uri)
+            }
+            try write_rpc_result(read id_json, read res)
+            return ok(-1)
+        }
+        if has_id {
+            var eb = try buf_new(128)
+            try buf_append_slice(inout eb, str_slice("{\"jsonrpc\":\"2.0\",\"id\":"))
+            try buf_append_bytes(inout eb, read id_json)
+            try buf_append_slice(inout eb, str_slice(",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"))
+            try write_lsp_message(read try CliUtil.buf_to_bytes(read eb))
+        }
+        return ok(-1)
+    } close Json.free_doc(take doc)
+}
+
+pub fn cmd_lsp(layout: read RainLayout, args: read List(Bytes)) -> Int with Files, Env, Process, Stdio, Clock {
+    _ = list_len(read args)
+    let rainc = match CliCache.ensure_rainc(read layout, false) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            CliUtil.eprintln("rain lsp: failed to locate rainc")
+            return 1
+        }
+    }
+    let deb_s = match env_get("RAIN_LSP_DEBOUNCE_MS") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield "15"
+        }
+    }
+    let deb_ms = parse_debounce_ms(read deb_s)
+    let docs0 = match map_new(Bytes, Bytes, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let doc_uris0 = match list_new(Bytes, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let cache0 = match map_new(Bytes, Bytes, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let gcache0 = match map_new(Bytes, Bytes, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let drecs0 = match list_new(DepRec, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let wsroots0 = match list_new(Bytes, 4) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let wscache0 = match list_new(WsStampRec, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var srv = LspServer { rainc: rainc, docs: docs0, doc_uris: doc_uris0, cache: cache0, good_cache: gcache0, dep_recs: drecs0, workspace_roots: wsroots0, ws_cache: wscache0, shutdown_req: false, debounce_ms: deb_ms }
+    let rbuf0 = match buf_new(4096) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var reader = LspReader { buf: rbuf0, eof: false }
+    var dirty_uris = match list_new(Bytes, 8) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var burst = 0
+    while true {
+        let has_to = list_len(read dirty_uris) > 0
+        let r = match reader_read_message(inout reader, has_to, srv.debounce_ms) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 0
+            }
+        }
+        if r.status == READ_TIMEOUT {
+            _ = srv_flush_dirty(inout srv, read layout, inout dirty_uris)
+            burst = 0
+            continue
+        }
+        if r.status == READ_EOF {
+            _ = srv_flush_dirty(inout srv, read layout, inout dirty_uris)
+            return 0
+        }
+        let drc = match srv_dispatch(inout srv, read layout, read r.body, inout dirty_uris) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield -1
+            }
+        }
+        if drc >= 0 {
+            return drc
+        }
+        if drc == -2 {
+            burst = match add_checked(burst, 1) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield 64
+                }
+            }
+            if burst >= 64 {
+                _ = srv_flush_dirty(inout srv, read layout, inout dirty_uris)
+                burst = 0
+            }
+        } else {
+            burst = 0
+        }
+    }
+    return 0
+}
