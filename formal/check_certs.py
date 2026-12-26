@@ -701,6 +701,7 @@ def verify_provenance(
     emitted_pos: Set[Tuple[str, int, int]] = set()
     emitted_arith_pos: Set[Tuple[int, int]] = set()
     emitted_arith_lines: Set[int] = set()
+    swap_peers: Dict[Tuple[str, int, int], Tuple[str, int, int]] = {}
     instantiated_templates: Set[str] = set()
     for idx, cert in enumerate(mod_certs):
         csha = cert.get("source_sha256", "")
@@ -717,13 +718,30 @@ def verify_provenance(
         cline = int(cert.get("line", 0))
         ccol = int(cert.get("col", 0))
         cfn = str(cert.get("fn", ""))
+        if "swap_peer" in cert:
+            peer = cert["swap_peer"]
+            if ckind != "index_bounds" or not isinstance(peer, dict):
+                return False, f"cert #{idx} malformed swap_peer"
+            pline, pcol = peer.get("line"), peer.get("col")
+            if type(pline) is not int or type(pcol) is not int or pline < 1 or pcol < 1:
+                return False, f"cert #{idx} malformed swap_peer position"
+            pos, other = (cfn, cline, ccol), (cfn, pline, pcol)
+            if pos == other or swap_peers.get(pos, other) != other:
+                return False, f"cert #{idx} conflicting swap_peer"
+            swap_peers[pos] = other
         if "$" in cfn:
             instantiated_templates.add(cfn.split("$", 1)[0])
         emitted_pos.add((ckind, cline, ccol))
         if ckind in ("arith_safe", "bounded_arith_safe"):
             emitted_arith_pos.add((cline, ccol))
             emitted_arith_lines.add(cline)
-    checked_sites = 0
+    for pos, other in swap_peers.items():
+        if swap_peers.get(other) != pos:
+            return False, (
+                f"missing paired index_bounds certificate for list_swap at "
+                f"{source_path.name}:{other[1]}:{other[2]}"
+            )
+    checked_sites = len(swap_peers)
     for skind, sline, scol, fn_name, is_gen in sites:
         if is_gen and fn_name not in instantiated_templates:
             continue
