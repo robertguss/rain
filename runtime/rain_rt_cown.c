@@ -16,49 +16,29 @@ static inline void rain_cpu_pause(void) {
 #endif
 }
 #if defined(RAIN_COWN_USE_FUTEX)
-static long rain_cown_futex_wait(_Atomic uint32_t *m, uint32_t val) {
-    return syscall(SYS_futex, (uint32_t *)m, FUTEX_WAIT_PRIVATE, val, NULL, NULL, 0);
-}
-void rain_cown_wake_one(_Atomic uint32_t *m) {
-    uint32_t s = atomic_load_explicit(m, memory_order_relaxed);
-    for (;;) {
-        if (s < 4u || (s & 3u) != 0u) return;
-        uint32_t marked = s | 2u;
-        if (atomic_compare_exchange_weak_explicit(
-                m, &s, marked, memory_order_relaxed, memory_order_relaxed)) {
-            long rc = syscall(SYS_futex, (uint32_t *)m, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
-            if (rc > 0) return;
-            uint32_t prev = atomic_fetch_and_explicit(m, ~2u, memory_order_relaxed);
-            if (prev == marked) return;
-            s = prev & ~2u;
-        }
+static uint32_t rain_cown_spin(Rain_CownMutex *m) {
+    uint32_t state = atomic_load_explicit(m, memory_order_relaxed);
+    for (uint32_t spin = 0u; spin < 40u && state == RAIN_COWN_LOCKED; spin++) {
+        rain_cpu_pause();
+        state = atomic_load_explicit(m, memory_order_relaxed);
     }
+    return state;
+}
+void rain_cown_wake_one(Rain_CownMutex *m) {
+    (void)syscall(SYS_futex, (uint32_t *)m, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
 void rain_cown_lock_one(Rain_CownHeader *h) {
-    bool awoke = false;
+    Rain_CownMutex *m = &h->mu;
+    uint32_t state = rain_cown_spin(m);
+    if (state == RAIN_COWN_UNLOCKED && rain_cown_try_lock(m)) return;
     for (;;) {
-        uint32_t s = atomic_load_explicit(&h->mu, memory_order_relaxed);
-        for (uint32_t spin = 0u; spin < 40u && (s & 1u) != 0u; spin++) {
-            rain_cpu_pause();
-            s = atomic_load_explicit(&h->mu, memory_order_relaxed);
+        if (state != RAIN_COWN_CONTENDED) {
+            state = atomic_exchange_explicit(m, RAIN_COWN_CONTENDED, memory_order_acquire);
+            if (state == RAIN_COWN_UNLOCKED) return;
         }
-        if ((s & 1u) == 0u) {
-            uint32_t next = (awoke ? (s & ~2u) : s) | 1u;
-            if (atomic_compare_exchange_weak_explicit(
-                    &h->mu, &s, next, memory_order_acquire, memory_order_relaxed)) {
-                return;
-            }
-            continue;
-        }
-        uint32_t next = (awoke ? (s & ~2u) : s) + 4u;
-        if (!atomic_compare_exchange_weak_explicit(
-                &h->mu, &s, next, memory_order_relaxed, memory_order_relaxed)) {
-            continue;
-        }
-        awoke = false;
-        long rc = rain_cown_futex_wait(&h->mu, next);
-        (void)atomic_fetch_sub_explicit(&h->mu, 4u, memory_order_relaxed);
-        if (rc == 0) awoke = true;
+        (void)syscall(SYS_futex, (uint32_t *)m, FUTEX_WAIT_PRIVATE, RAIN_COWN_CONTENDED,
+                      NULL, NULL, 0);
+        state = rain_cown_spin(m);
     }
 }
 #elif defined(RAIN_COWN_USE_UNFAIR)
