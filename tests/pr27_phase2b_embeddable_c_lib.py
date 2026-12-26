@@ -12,12 +12,12 @@ sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-if str(ROOT / "tools") not in sys.path:
-    sys.path.insert(0, str(ROOT / "tools"))
+if str(ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests"))
 
-import rain as rain_cli
+import _rain_test_util as rain_cli
 
-CLI = [sys.executable, "-B", str(ROOT / "tools" / "rain.py")]
+CLI = [str(ROOT / "bin" / "rain")]
 SHLIB_EXT = ".dylib" if sys.platform == "darwin" else ".so"
 
 

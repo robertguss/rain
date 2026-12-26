@@ -1,0 +1,605 @@
+module CliUtil
+
+import std.Crypto
+import std.Json
+import std.Path
+import std.Str
+
+pub fn buf_to_bytes(b: read ByteBuf) -> Result(Bytes, Int) {
+    let sl = try buf_slice(read b, 0, buf_len(read b))
+    return bytes_from_slice(sl)
+}
+
+pub fn eprintln(s: read Bytes) -> Unit with Stdio {
+    _ = stdio_write_err(read s)
+}
+
+pub fn println(s: read Bytes) -> Unit with Stdio {
+    _ = stdio_write(read s)
+}
+
+pub fn print_raw(s: read Bytes) -> Unit with Stdio {
+    _ = stdio_write_raw(read s)
+}
+
+pub fn eprint_raw(s: read Bytes) -> Unit with Stdio {
+    _ = stdio_write_err_raw(read s)
+}
+
+pub fn concat2(a: read Bytes, b: read Bytes) -> Result(Bytes, Int) {
+    let na = bytes_len(read a)
+    let nb = bytes_len(read b)
+    let cap = if na > 0 {
+        yield na
+    } else {
+        yield 1
+    }
+    var out = try buf_new(cap)
+    try buf_append_bytes(inout out, read a)
+    try buf_append_bytes(inout out, read b)
+    _ = nb
+    return buf_to_bytes(read out)
+}
+
+pub fn concat3(a: read Bytes, b: read Bytes, c: read Bytes) -> Result(Bytes, Int) {
+    var out = try buf_new(64)
+    try buf_append_bytes(inout out, read a)
+    try buf_append_bytes(inout out, read b)
+    try buf_append_bytes(inout out, read c)
+    return buf_to_bytes(read out)
+}
+
+pub fn int_to_bytes(v: Int) -> Result(Bytes, Int) {
+    var b = try buf_new(24)
+    try buf_append_int(inout b, v)
+    return buf_to_bytes(read b)
+}
+
+pub fn bytes_starts_with(hay: read Bytes, pfx: read Bytes) -> Bool {
+    let hs = match bytes_slice(read hay, 0, bytes_len(read hay)) {
+        ok(s) => {
+            yield s
+        }
+        err(_) => {
+            return false
+        }
+    }
+    let ps = match bytes_slice(read pfx, 0, bytes_len(read pfx)) {
+        ok(s) => {
+            yield s
+        }
+        err(_) => {
+            return false
+        }
+    }
+    return Str.starts_with(hs, ps)
+}
+
+pub fn bytes_ends_with(hay: read Bytes, sfx: read Bytes) -> Bool {
+    let hs = match bytes_slice(read hay, 0, bytes_len(read hay)) {
+        ok(s) => {
+            yield s
+        }
+        err(_) => {
+            return false
+        }
+    }
+    let ss = match bytes_slice(read sfx, 0, bytes_len(read sfx)) {
+        ok(s) => {
+            yield s
+        }
+        err(_) => {
+            return false
+        }
+    }
+    return Str.ends_with(hs, ss)
+}
+
+pub fn bytes_contains(hay: read Bytes, needle: read Bytes) -> Bool {
+    let hs = match bytes_slice(read hay, 0, bytes_len(read hay)) {
+        ok(s) => {
+            yield s
+        }
+        err(_) => {
+            return false
+        }
+    }
+    let ns = match bytes_slice(read needle, 0, bytes_len(read needle)) {
+        ok(s) => {
+            yield s
+        }
+        err(_) => {
+            return false
+        }
+    }
+    return Str.contains(hs, ns)
+}
+
+pub fn bytes_trim(s: read Bytes) -> Result(Bytes, Int) {
+    let sl = try bytes_slice(read s, 0, bytes_len(read s))
+    return bytes_from_slice(Str.trim(sl))
+}
+
+pub fn bytes_to_lower(s: read Bytes) -> Result(Bytes, Int) {
+    let sl = try bytes_slice(read s, 0, bytes_len(read s))
+    let cap = if slice_len(sl) > 0 {
+        yield slice_len(sl)
+    } else {
+        yield 1
+    }
+    var b = try buf_new(cap)
+    try map_err(Str.to_lower_buf(sl, inout b), |_| => 2)
+    return buf_to_bytes(read b)
+}
+
+pub fn bytes_sub(s: read Bytes, start: Int, end_pos: Int) -> Result(Bytes, Int) {
+    let n = bytes_len(read s)
+    if start < 0 or end_pos < start or end_pos > n {
+        return err(1)
+    }
+    let sl = try bytes_slice(read s, start, end_pos - start)
+    return bytes_from_slice(sl)
+}
+
+pub fn path_join(a: read Bytes, b: read Bytes) -> Result(Bytes, Int) {
+    return map_err(Path.join(read a, read b), |_| => 1)
+}
+
+pub fn path_clean(p: read Bytes) -> Result(Bytes, Int) {
+    return map_err(Path.clean(read p), |_| => 1)
+}
+
+pub fn path_dirname(p: read Bytes) -> Result(Bytes, Int) {
+    return map_err(Path.dirname(read p), |_| => 1)
+}
+
+pub fn path_basename(p: read Bytes) -> Result(Bytes, Int) {
+    return map_err(Path.basename(read p), |_| => 1)
+}
+
+pub fn path_ext(p: read Bytes) -> Result(Bytes, Int) {
+    let e = try map_err(Path.extension(read p), |_| => 1)
+    if bytes_len(read e) == 0 {
+        return ok("")
+    }
+    return concat2(".", read e)
+}
+
+pub fn path_abs(p: read Bytes) -> Result(Bytes, Int) with Env, Files {
+    if Path.is_abs(read p) {
+        match file_realpath(read p) {
+            ok(r) => {
+                return ok(r)
+            }
+            err(_) => {
+                return path_clean(read p)
+            }
+        }
+    }
+    let cw = try env_cwd()
+    let joined = try path_join(read cw, read p)
+    match file_realpath(read joined) {
+        ok(r) => {
+            return ok(r)
+        }
+        err(_) => {
+            return path_clean(read joined)
+        }
+    }
+}
+
+pub fn path_is_relative_to(path: read Bytes, base: read Bytes) -> Bool {
+    let cp = match path_clean(read path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return false
+        }
+    }
+    let cb = match path_clean(read base) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return false
+        }
+    }
+    if bytes_eq(read cp, read cb) {
+        return true
+    }
+    if bytes_eq(read cb, "/") {
+        return bytes_starts_with(read cp, "/")
+    }
+    let bslash = match concat2(read cb, "/") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return false
+        }
+    }
+    return bytes_starts_with(read cp, read bslash)
+}
+
+pub fn path_relative_to(path: read Bytes, base: read Bytes) -> Result(Bytes, Int) {
+    let cp = try path_clean(read path)
+    let cb = try path_clean(read base)
+    if bytes_eq(read cp, read cb) {
+        return ok(".")
+    }
+    if bytes_eq(read cb, "/") {
+        if not bytes_starts_with(read cp, "/") {
+            return err(1)
+        }
+        return bytes_sub(read cp, 1, bytes_len(read cp))
+    }
+    let bslash = try concat2(read cb, "/")
+    if not bytes_starts_with(read cp, read bslash) {
+        return err(1)
+    }
+    return bytes_sub(read cp, bytes_len(read bslash), bytes_len(read cp))
+}
+
+pub fn is_file(p: read Bytes) -> Bool with Files {
+    match file_stat(read p) {
+        ok(st) => {
+            return not st.is_dir
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+pub fn is_dir(p: read Bytes) -> Bool with Files {
+    match file_stat(read p) {
+        ok(st) => {
+            return st.is_dir
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+pub fn is_symlink(p: read Bytes) -> Bool with Files {
+    match file_is_symlink(read p) {
+        ok(v) => {
+            return v
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+pub fn mkdir_p(path: read Bytes) -> Result(Unit, Int) with Files {
+    let clean = try path_clean(read path)
+    if bytes_len(read clean) == 0 or bytes_eq(read clean, ".") or bytes_eq(read clean, "/") {
+        return ok(())
+    }
+    if is_dir(read clean) {
+        return ok(())
+    }
+    var chain = try list_new(Bytes, 8)
+    var cur = try bytes_clone(read clean)
+    var depth = 0
+    while depth < 64 {
+        if is_dir(read cur) {
+            break
+        }
+        _ = try list_push(inout chain, try bytes_clone(read cur))
+        let parent = try path_dirname(read cur)
+        if bytes_eq(read parent, read cur) or bytes_eq(read parent, ".") or bytes_eq(read parent, "/") {
+            break
+        }
+        cur = parent
+        depth += 1
+    }
+    var idx = list_len(read chain) - 1
+    while idx >= 0 and idx < list_len(read chain) {
+        let dir_p = try bytes_clone(read chain[idx])
+        if not is_dir(read dir_p) {
+            try dir_create(read dir_p)
+        }
+        idx -= 1
+    }
+    return ok(())
+}
+
+fn rm_rf_depth(path: read Bytes, depth: Int) -> Result(Unit, Int) with Files {
+    if depth > 64 {
+        return err(1)
+    }
+    if is_symlink(read path) {
+        return file_remove(read path)
+    }
+    match file_stat(read path) {
+        err(_) => {
+            return ok(())
+        }
+        ok(st) => {
+            if not st.is_dir {
+                return file_remove(read path)
+            }
+        }
+    }
+    let entries = try dir_list(read path)
+    var i = 0
+    while i < list_len(read entries) {
+        let child = try path_join(read path, read entries[i])
+        try rm_rf_depth(read child, depth + 1)
+        i += 1
+    }
+    return dir_remove(read path)
+}
+
+pub fn rm_rf(path: read Bytes) -> Result(Unit, Int) with Files {
+    return rm_rf_depth(read path, 0)
+}
+
+pub fn write_file_atomic(path: read Bytes, data: read Bytes, mode: Int) -> Result(Unit, Int) with Files, Env, Clock {
+    let parent = try path_dirname(read path)
+    if bytes_len(read parent) > 0 and not bytes_eq(read parent, ".") {
+        try mkdir_p(read parent)
+    }
+    var tb = try buf_new(128)
+    try buf_append_bytes(inout tb, read path)
+    try buf_append_slice(inout tb, str_slice("."))
+    try buf_append_int(inout tb, process_id())
+    try buf_append_slice(inout tb, str_slice("."))
+    try buf_append_int(inout tb, clock_now_ns())
+    try buf_append_slice(inout tb, str_slice(".tmp"))
+    let tmp = try buf_to_bytes(read tb)
+    match file_write(read tmp, read data) {
+        err(e) => {
+            _ = file_remove(read tmp)
+            return err(e)
+        }
+        ok(_) => {
+        }
+    }
+    if mode > 0 {
+        match file_chmod(read tmp, mode) {
+            err(e) => {
+                _ = file_remove(read tmp)
+                return err(e)
+            }
+            ok(_) => {
+            }
+        }
+    }
+    match file_rename(read tmp, read path) {
+        err(e) => {
+            _ = file_remove(read tmp)
+            return err(e)
+        }
+        ok(_) => {
+            return ok(())
+        }
+    }
+}
+
+pub fn copy_file(src: read Bytes, dst: read Bytes, mode: Int) -> Result(Unit, Int) with Files, Env, Clock {
+    let data = try file_read(read src)
+    return write_file_atomic(read dst, read data, mode)
+}
+
+pub fn make_temp_dir(base: read Bytes, prefix: read Bytes) -> Result(Bytes, Int) with Files, Env, Clock {
+    try mkdir_p(read base)
+    var attempt = 0
+    while attempt < 64 {
+        var b = try buf_new(128)
+        try buf_append_bytes(inout b, read prefix)
+        try buf_append_int(inout b, process_id())
+        try buf_push_byte(inout b, 45)
+        try buf_append_int(inout b, clock_now_ns())
+        try buf_push_byte(inout b, 45)
+        try buf_append_int(inout b, attempt)
+        let name = try buf_to_bytes(read b)
+        let full = try path_join(read base, read name)
+        if not file_exists(read full) {
+            match dir_create(read full) {
+                ok(_) => {
+                    return ok(full)
+                }
+                err(_) => {
+                }
+            }
+        }
+        attempt += 1
+    }
+    return err(1)
+}
+
+pub fn hash_parts(parts: read List(Bytes)) -> Result(Bytes, Int) {
+    var b = try buf_new(256)
+    var i = 0
+    while i < list_len(read parts) {
+        let plen = bytes_len(read parts[i])
+        var v = u64(plen)
+        var k = 0
+        while k < 8 {
+            try buf_push_byte(inout b, Int(v & 255))
+            v = v >> 8
+            k += 1
+        }
+        try buf_append_bytes(inout b, read parts[i])
+        i += 1
+    }
+    let sl = try buf_slice(read b, 0, buf_len(read b))
+    return map_err(Crypto.sha256_hex(sl), |_| => 2)
+}
+
+pub fn file_sha256(path: read Bytes) -> Result(Bytes, Int) with Files {
+    let raw = try file_read(read path)
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    return map_err(Crypto.sha256_hex(sl), |_| => 2)
+}
+
+pub fn split_byte(s: read Bytes, delim: Int) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, 8)
+    let n = bytes_len(read s)
+    var start = 0
+    var i = 0
+    while i < n {
+        if s[i] == delim {
+            let part = try bytes_sub(read s, start, i)
+            _ = try list_push(inout out, take part)
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = try bytes_sub(read s, start, n)
+    _ = try list_push(inout out, take tail)
+    return ok(out)
+}
+
+pub fn which(name: read Bytes) -> Result(Bytes, Int) with Env, Files {
+    if bytes_len(read name) == 0 {
+        return err(1)
+    }
+    if bytes_contains(read name, "/") {
+        if file_is_executable(read name) {
+            return bytes_clone(read name)
+        }
+        return err(1)
+    }
+    let path_env = match env_get("PATH") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return err(1)
+        }
+    }
+    let dirs = try split_byte(read path_env, 58)
+    var i = 0
+    while i < list_len(read dirs) {
+        if bytes_len(read dirs[i]) > 0 {
+            let cand = try path_join(read dirs[i], read name)
+            if file_is_executable(read cand) {
+                return ok(cand)
+            }
+        }
+        i += 1
+    }
+    return err(1)
+}
+
+pub fn list_has(xs: read List(Bytes), needle: read Bytes) -> Bool {
+    var i = 0
+    while i < list_len(read xs) {
+        if bytes_eq(read xs[i], read needle) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn list_push_unique(xs: inout List(Bytes), val: take Bytes) -> Result(Bool, Int) {
+    if list_has(read xs, read val) {
+        return ok(false)
+    }
+    _ = try list_push(inout xs, take val)
+    return ok(true)
+}
+
+pub fn append_json_str(b: inout ByteBuf, s: read Bytes) -> Result(Unit, Int) {
+    return map_err(Json.encode_str(read s, inout b), |_| => 2)
+}
+
+pub value struct SourceToken {
+    start: Int,
+    end_p: Int
+}
+
+fn source_ident_char(c: Int) -> Bool {
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+}
+
+pub fn source_token(text: read Bytes, pos: Int) -> SourceToken {
+    let n = bytes_len(read text)
+    var i = pos
+    while i >= 0 and i < n {
+        let c = text[i]
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            i += 1
+            continue
+        }
+        if c == 47 and i + 1 < n and text[i + 1] == 47 {
+            while i < n and text[i] != 10 {
+                i += 1
+            }
+            continue
+        }
+        let start = i
+        i += 1
+        if source_ident_char(c) {
+            while i < n and source_ident_char(text[i]) {
+                i += 1
+            }
+        } else if c == 34 or c == 39 {
+            while i < n and text[i] != 10 {
+                let b = text[i]
+                i += 1
+                if b == c {
+                    break
+                }
+                if b == 92 and i < n {
+                    i += 1
+                }
+            }
+        }
+        return SourceToken { start: start, end_p: i }
+    }
+    return SourceToken { start: n, end_p: n }
+}
+
+pub fn token_is(text: read Bytes, tok: SourceToken, word: read Bytes) -> Bool {
+    let start = tok.start
+    let end_p = tok.end_p
+    if start < 0 or end_p < start or end_p > bytes_len(read text) or end_p - start != bytes_len(read word) {
+        return false
+    }
+    var i = start
+    var j = 0
+    while i < end_p and i < bytes_len(read text) and j < bytes_len(read word) {
+        if text[i] != word[j] {
+            return false
+        }
+        i += 1
+        j += 1
+    }
+    return true
+}
+
+pub fn emit_json_error(msg: read Bytes, file_path: read Bytes) -> Unit with Stdio {
+    var b = match buf_new(128) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ()
+        }
+    }
+    _ = buf_append_slice(inout b, str_slice("{\"ok\":false,\"error\":"))
+    _ = append_json_str(inout b, read msg)
+    _ = buf_append_slice(inout b, str_slice(",\"diagnostics\":[{\"code\":\"R901\",\"line\":1,\"col\":1,\"end_line\":1,\"end_col\":1,\"message\":"))
+    _ = append_json_str(inout b, read msg)
+    _ = buf_append_slice(inout b, str_slice(",\"fix_hint\":\"\"}]"))
+    if bytes_len(read file_path) > 0 {
+        _ = buf_append_slice(inout b, str_slice(",\"file\":"))
+        _ = append_json_str(inout b, read file_path)
+    }
+    _ = buf_push_byte(inout b, 125)
+    match buf_to_bytes(read b) {
+        ok(out) => {
+            println(read out)
+        }
+        err(_) => {
+        }
+    }
+}

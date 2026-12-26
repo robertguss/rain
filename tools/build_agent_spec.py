@@ -8,10 +8,10 @@ sys.dont_write_bytecode = True
 
 TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
+if str(REPO_ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
 
-import rain
+import _rain_test_util as rain
 
 AGENTS_MD_MAX_BYTES = 2048
 AGENT_SPEC_MAX_BYTES = 16000

@@ -1,0 +1,316 @@
+module CliInit
+
+import CliUtil
+
+const MAIN_TEMPLATE: Bytes = "module Main\n\npub fn add_bounded(a: Int, b: Int) -> Int {\n    if a >= 0 and a <= 1000000 and b >= 0 and b <= 1000000 {\n        return a + b\n    }\n    return 0\n}\n\nfn main() -> Int {\n    print_int(add_bounded(20, 22))\n    return 0\n}\n\ntest \"add_bounded\" {\n    expect_eq(add_bounded(20, 22), 42)\n    expect_eq(add_bounded(-1, 5), 0)\n}\n"
+const GITIGNORE_TEMPLATE: Bytes = "*.out\n.DS_Store\n"
+
+fn is_alpha(c: Int) -> Bool {
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+}
+
+fn is_name_char(c: Int) -> Bool {
+    return is_alpha(c) or (c >= 48 and c <= 57) or c == 95 or c == 45
+}
+
+fn valid_project_name(name: read Bytes) -> Bool {
+    let n = bytes_len(read name)
+    if n < 1 or n > 64 {
+        return false
+    }
+    if not is_alpha(name[0]) {
+        return false
+    }
+    var i = 1
+    while i < n {
+        if not is_name_char(name[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn sanitize_pkg_name(raw: read Bytes) -> Result(Bytes, Int) {
+    let n = bytes_len(read raw)
+    var b = try buf_new(64)
+    var prev_us = false
+    var i = 0
+    while i < n {
+        let c = raw[i]
+        if is_name_char(c) {
+            try buf_push_byte(inout b, c)
+            prev_us = false
+        } else if not prev_us {
+            try buf_push_byte(inout b, 95)
+            prev_us = true
+        }
+        i += 1
+    }
+    let cleaned = try CliUtil.buf_to_bytes(read b)
+    let cn = bytes_len(read cleaned)
+    var s = 0
+    while s < cn and (cleaned[s] == 95 or cleaned[s] == 45) {
+        s += 1
+    }
+    var e = cn
+    while e > s and e <= cn {
+        let prev = e - 1
+        if prev < 0 or prev >= cn {
+            break
+        }
+        if cleaned[prev] == 95 or cleaned[prev] == 45 {
+            e -= 1
+        } else {
+            break
+        }
+    }
+    var trimmed = try CliUtil.bytes_sub(read cleaned, s, e)
+    let tn = bytes_len(read trimmed)
+    if tn == 0 {
+        trimmed = "rain_app"
+    } else if not is_alpha(trimmed[0]) {
+        trimmed = try CliUtil.concat2("app_", read trimmed)
+    }
+    let fn_len = bytes_len(read trimmed)
+    let cut = if fn_len > 64 {
+        yield 64
+    } else {
+        yield fn_len
+    }
+    let capped = try CliUtil.bytes_sub(read trimmed, 0, cut)
+    return CliUtil.bytes_to_lower(read capped)
+}
+
+fn render_manifest(pkg_name: read Bytes) -> Result(Bytes, Int) {
+    var b = try buf_new(128)
+    try buf_append_slice(inout b, str_slice("[package]\nname = "))
+    try CliUtil.append_json_str(inout b, read pkg_name)
+    try buf_append_slice(inout b, str_slice("\nversion = \"0.1.0\"\nsrc_dir = \"src\"\n\n[dependencies]\n"))
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn project_target(raw: read Bytes) -> Result(Bytes, Int) with Files, Env {
+    if bytes_len(read raw) == 0 {
+        return err(1)
+    }
+    var path = if CliUtil.bytes_starts_with(read raw, "/") {
+        yield "/"
+    } else {
+        yield try env_cwd()
+    }
+    let parts = try CliUtil.split_byte(read raw, 47)
+    var i = 0
+    while i < list_len(read parts) {
+        if bytes_len(read parts[i]) > 0 {
+            let next = try CliUtil.path_join(read path, read parts[i])
+            if file_exists(read next) or CliUtil.is_symlink(read next) {
+                if not CliUtil.is_dir(read next) {
+                    return err(1)
+                }
+                path = try file_realpath(read next)
+            } else {
+                path = next
+            }
+        }
+        i += 1
+    }
+    return ok(path)
+}
+
+fn write_project_files(target: read Bytes, pkg_name: read Bytes) -> Result(Unit, Int) with Files, Env, Clock {
+    let src_dir = try CliUtil.path_join(read target, "src")
+    try CliUtil.mkdir_p(read src_dir)
+    let toml_p = try CliUtil.path_join(read target, "rain.toml")
+    let man = try render_manifest(read pkg_name)
+    _ = try file_write_new(read toml_p, read man)
+    let main_p = try CliUtil.path_join(read src_dir, "main.rain")
+    _ = try file_write_new(read main_p, MAIN_TEMPLATE)
+    let gi_p = try CliUtil.path_join(read target, ".gitignore")
+    if not file_exists(read gi_p) and not CliUtil.is_symlink(read gi_p) {
+        _ = try file_write_new(read gi_p, GITIGNORE_TEMPLATE)
+    }
+    return ok(())
+}
+
+pub fn cmd_new(args: read List(Bytes)) -> Int with Files, Env, Stdio, Clock {
+    if list_len(read args) != 1 or CliUtil.bytes_starts_with(read args[0], "-") {
+        CliUtil.eprintln("usage: rain new <NAME>")
+        return 2
+    }
+    let target = match project_target(read args[0]) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            CliUtil.eprintln("rain new: invalid destination directory")
+            return 1
+        }
+    }
+    let pkg_name = match CliUtil.path_basename(read args[0]) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            CliUtil.eprintln("invalid project name")
+            return 1
+        }
+    }
+    if bytes_eq(read pkg_name, ".") or bytes_eq(read pkg_name, "..") or not valid_project_name(read pkg_name) {
+        match CliUtil.concat3("invalid project name '", read pkg_name, "': use [A-Za-z][A-Za-z0-9_-]*") {
+            ok(m) => {
+                CliUtil.eprintln(read m)
+            }
+            err(_) => {
+            }
+        }
+        return 1
+    }
+    if file_exists(read target) {
+        let entries = match dir_list(read target) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                CliUtil.eprintln("rain new: cannot list destination directory")
+                return 1
+            }
+        }
+        if list_len(read entries) > 0 {
+            match CliUtil.concat2("destination already exists and is not empty: ", read args[0]) {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return 1
+        }
+    }
+    let lower_pkg = match CliUtil.bytes_to_lower(read pkg_name) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    match write_project_files(read target, read lower_pkg) {
+        err(_) => {
+            CliUtil.eprintln("rain new: failed to create project files")
+            return 1
+        }
+        ok(_) => {
+        }
+    }
+    match CliUtil.concat2("CREATED ", read args[0]) {
+        ok(m) => {
+            CliUtil.println(read m)
+        }
+        err(_) => {
+        }
+    }
+    return 0
+}
+
+pub fn cmd_init(args: read List(Bytes)) -> Int with Files, Env, Stdio, Clock {
+    let argc = list_len(read args)
+    if argc > 1 or (argc == 1 and CliUtil.bytes_starts_with(read args[0], "-")) {
+        CliUtil.eprintln("usage: rain init [DIR]")
+        return 2
+    }
+    let raw = if argc == 1 {
+        match bytes_clone(read args[0]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+    } else {
+        match env_cwd() {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+    }
+    let target = match project_target(read raw) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            CliUtil.eprintln("rain init: invalid destination directory")
+            return 1
+        }
+    }
+    let toml_p = match CliUtil.path_join(read target, "rain.toml") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let src_p = match CliUtil.path_join(read target, "src") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let main_p = match CliUtil.path_join(read src_p, "main.rain") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if file_exists(read toml_p) or CliUtil.is_symlink(read toml_p) or file_exists(read main_p) or CliUtil.is_symlink(read main_p) {
+        match CliUtil.concat2("Rain project already exists in ", read target) {
+            ok(m) => {
+                CliUtil.eprintln(read m)
+            }
+            err(_) => {
+            }
+        }
+        return 1
+    }
+    let base = match CliUtil.path_basename(read target) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let pkg = match sanitize_pkg_name(read base) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    match write_project_files(read target, read pkg) {
+        err(_) => {
+            CliUtil.eprintln("rain init: failed to initialize project")
+            return 1
+        }
+        ok(_) => {
+        }
+    }
+    match CliUtil.concat2("INITIALIZED ", read raw) {
+        ok(m) => {
+            CliUtil.println(read m)
+        }
+        err(_) => {
+        }
+    }
+    return 0
+}

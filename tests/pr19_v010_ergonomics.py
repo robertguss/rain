@@ -8,7 +8,7 @@ import tempfile
 sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN = REPO / "tools" / "rain.py"
+RAIN = REPO / "bin" / "rain"
 
 
 def run_rain(args, cwd=None, env=None):
@@ -16,7 +16,7 @@ def run_rain(args, cwd=None, env=None):
     if env:
         full_env.update(env)
     return subprocess.run(
-        [sys.executable, "-B", str(RAIN), *args],
+        [str(RAIN), *args],
         cwd=cwd or REPO,
         env=full_env,
         text=True,
@@ -642,7 +642,7 @@ test "beta item" {
         lsp_encode({"jsonrpc": "2.0", "method": "exit", "params": {}}),
     ])
     lsp_r = subprocess.run(
-        [sys.executable, "-B", str(RAIN), "lsp"],
+        [str(RAIN), "lsp"],
         input=reqs,
         capture_output=True,
         cwd=REPO,
@@ -662,7 +662,7 @@ test "beta item" {
         }),
     ]) + "\n"
     mcp_r = subprocess.run(
-        [sys.executable, "-B", str(RAIN), "mcp"],
+        [str(RAIN), "mcp"],
         input=mcp_in,
         text=True,
         capture_output=True,
@@ -680,7 +680,7 @@ def main():
     tools_dir = str(REPO / "tools")
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
-    import rain
+    import _rain_test_util as rain
     with tempfile.TemporaryDirectory(prefix="rain-pr19-") as td:
         tmp = pathlib.Path(td)
         rainc = rain.ensure_rainc(rain.cache_root())

@@ -8,7 +8,7 @@ import tempfile
 sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN = REPO / "tools" / "rain.py"
+RAIN = REPO / "bin" / "rain"
 
 
 def run_cmd(cmd: list[str], env: dict[str, str], timeout: int = 120) -> subprocess.CompletedProcess:
@@ -307,7 +307,7 @@ def check_stdlib_suite(tmp: pathlib.Path, env: dict[str, str]) -> None:
         "}\n",
         encoding="utf-8",
     )
-    res = run_cmd([sys.executable, "-B", str(RAIN), "test", "--sanitize", str(probe)], env)
+    res = run_cmd([str(RAIN), "test", "--sanitize", str(probe)], env)
     assert res.returncode == 0 and "4 passed, 0 failed" in res.stdout, (res.stdout, res.stderr)
 
 
@@ -337,7 +337,7 @@ def check_oom_and_zero_alloc_sort(tmp: pathlib.Path, env: dict[str, str]) -> Non
     )
     res_fmt = run_cmd(
         [
-            sys.executable, "-B", str(RAIN), "sim", "--seeds", "16",
+            str(RAIN), "sim", "--seeds", "16",
             "--faults", "oom", "--rate", "50", "--sanitize", "--json", str(oom_fmt),
         ],
         env,
@@ -374,7 +374,7 @@ def check_oom_and_zero_alloc_sort(tmp: pathlib.Path, env: dict[str, str]) -> Non
         "}\n",
         encoding="utf-8",
     )
-    res_s = run_cmd([sys.executable, "-B", str(RAIN), "test", "--sanitize", str(zero_sort)], env)
+    res_s = run_cmd([str(RAIN), "test", "--sanitize", str(zero_sort)], env)
     assert res_s.returncode == 0 and "1 passed, 0 failed" in res_s.stdout, (res_s.stdout, res_s.stderr)
 
 

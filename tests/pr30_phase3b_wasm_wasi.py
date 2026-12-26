@@ -11,11 +11,10 @@ from typing import Dict, List, Tuple
 sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN_PY = REPO / "tools" / "rain.py"
-INSTALL_PY = REPO / "tools" / "install_prefix.py"
+RAIN_BIN = REPO / "bin" / "rain"
 
-sys.path.insert(0, str(REPO / "tools"))
-import rain as rain_cli
+sys.path.insert(0, str(REPO / "tests"))
+import _rain_test_util as rain_cli
 
 
 def run_cmd(
@@ -123,7 +122,7 @@ def test_stdlib_suites_in_wasmtime(cache_dir: pathlib.Path) -> None:
     ]
     all_mods = exit_gate_mods + extra_mods
     r_dev = run_cmd(
-        [sys.executable, "-B", str(RAIN_PY), "test", "--json", "--target", "wasm32-wasip1"]
+        [str(RAIN_BIN), "test", "--json", "--target", "wasm32-wasip1"]
         + all_mods,
         env=env,
     )
@@ -133,9 +132,7 @@ def test_stdlib_suites_in_wasmtime(cache_dir: pathlib.Path) -> None:
 
     r_rel = run_cmd(
         [
-            sys.executable,
-            "-B",
-            str(RAIN_PY),
+            str(RAIN_BIN),
             "test",
             "--release",
             "--json",
@@ -153,9 +150,7 @@ def test_stdlib_suites_in_wasmtime(cache_dir: pathlib.Path) -> None:
 
     r_flt = run_cmd(
         [
-            sys.executable,
-            "-B",
-            str(RAIN_PY),
+            str(RAIN_BIN),
             "test",
             "--json",
             "--target",
@@ -457,7 +452,7 @@ def test_cross_target_checksum_parity(td: pathlib.Path, cache_dir: pathlib.Path)
         ),
     ]
     for label, args in configs:
-        res = run_cmd([sys.executable, "-B", str(RAIN_PY)] + args, env=env)
+        res = run_cmd([str(RAIN_BIN)] + args, env=env)
         assert res.returncode == 0, f"{label} failed (rc={res.returncode}):\n{res.stderr}\n{res.stdout}"
         outputs[label] = res.stdout
 
@@ -474,9 +469,7 @@ def test_cross_target_checksum_parity(td: pathlib.Path, cache_dir: pathlib.Path)
     wasi_out = td / "parity_cli.wasm"
     bres = run_cmd(
         [
-            sys.executable,
-            "-B",
-            str(RAIN_PY),
+            str(RAIN_BIN),
             "build",
             "--release",
             "--target",
@@ -628,9 +621,7 @@ def test_wasm32_unknown_unknown_zero_imports_and_node(
     wasm_hdr = td / "pure_plugin.h"
     res = run_cmd(
         [
-            sys.executable,
-            "-B",
-            str(RAIN_PY),
+            str(RAIN_BIN),
             "build",
             "--lib",
             "--release",
@@ -674,9 +665,7 @@ def test_wasm32_unknown_unknown_zero_imports_and_node(
     nat_lib = td / "libpure_plugin.a"
     nres = run_cmd(
         [
-            sys.executable,
-            "-B",
-            str(RAIN_PY),
+            str(RAIN_BIN),
             "build",
             "--lib",
             "--release",
@@ -772,9 +761,7 @@ def test_wasm32_unknown_unknown_zero_imports_and_node(
     wasi_lib = td / "wasi_reactor.wasm"
     wlres = run_cmd(
         [
-            sys.executable,
-            "-B",
-            str(RAIN_PY),
+            str(RAIN_BIN),
             "build",
             "--lib",
             "--release",
@@ -812,13 +799,13 @@ def test_negative_cli_trap_cleanup_and_prefix(
         (["inspect", "--target", "wasm32-wasip1", str(dummy)], "--target is only supported"),
     ]
     for args, needle in bad_cases:
-        r = run_cmd([sys.executable, "-B", str(RAIN_PY)] + args, env=env)
+        r = run_cmd([str(RAIN_BIN)] + args, env=env)
         assert r.returncode != 0 and needle in r.stderr, (
             f"expected {args} to fail containing {needle!r}, got rc={r.returncode}:\n{r.stderr}"
         )
 
     r_chk = run_cmd(
-        [sys.executable, "-B", str(RAIN_PY), "check", "--target", "wasm32-wasip1", str(dummy)],
+        [str(RAIN_BIN), "check", "--target", "wasm32-wasip1", str(dummy)],
         env=env,
     )
     assert r_chk.returncode == 0, f"expected wasm32 check to pass:\n{r_chk.stderr}"
@@ -833,7 +820,7 @@ def test_negative_cli_trap_cleanup_and_prefix(
         encoding="utf-8",
     )
     r_iso = run_cmd(
-        [sys.executable, "-B", str(RAIN_PY), "check", "--target", "wasm32-wasip1", str(iso_mod)],
+        [str(RAIN_BIN), "check", "--target", "wasm32-wasip1", str(iso_mod)],
         env=env,
     )
     assert r_iso.returncode != 0 and "R502" in (r_iso.stdout + r_iso.stderr), (
@@ -852,7 +839,7 @@ def test_negative_cli_trap_cleanup_and_prefix(
         encoding="utf-8",
     )
     r_ret = run_cmd(
-        [sys.executable, "-B", str(RAIN_PY), "check", "--target", "wasm32-wasip1", str(retry_mod)],
+        [str(RAIN_BIN), "check", "--target", "wasm32-wasip1", str(retry_mod)],
         env=env,
     )
     assert r_ret.returncode != 0 and "R607" in (r_ret.stdout + r_ret.stderr), (
@@ -869,7 +856,7 @@ def test_negative_cli_trap_cleanup_and_prefix(
         encoding="utf-8",
     )
     r_ffi = run_cmd(
-        [sys.executable, "-B", str(RAIN_PY), "build", "--target", "wasm32-wasip1", str(ffi_mod)],
+        [str(RAIN_BIN), "build", "--target", "wasm32-wasip1", str(ffi_mod)],
         env=env,
     )
     assert r_ffi.returncode != 0 and "not supported on WebAssembly target" in r_ffi.stderr
@@ -893,7 +880,7 @@ def test_negative_cli_trap_cleanup_and_prefix(
         encoding="utf-8",
     )
     r_trap = run_cmd(
-        [sys.executable, "-B", str(RAIN_PY), "run", "--target", "wasm32-wasip1", str(trap_mod)],
+        [str(RAIN_BIN), "run", "--target", "wasm32-wasip1", str(trap_mod)],
         env=env,
     )
     assert r_trap.returncode != 0
@@ -903,8 +890,8 @@ def test_negative_cli_trap_cleanup_and_prefix(
     )
 
     prefix_dir = td / "installed_prefix"
-    ires = run_cmd([sys.executable, "-B", str(INSTALL_PY), "--prefix", str(prefix_dir)])
-    assert ires.returncode == 0, f"install_prefix failed:\n{ires.stderr}"
+    ires = run_cmd([str(RAIN_BIN), "install", "--prefix", str(prefix_dir)])
+    assert ires.returncode == 0, f"rain install failed:\n{ires.stderr}"
     for wname in ("rain_rt_wasm.h", "rain_rt_wasm.c", "rain_rt_wasm_cap.c"):
         assert (prefix_dir / "share" / "rain" / "runtime" / wname).is_file(), (
             f"installed prefix missing {wname}"

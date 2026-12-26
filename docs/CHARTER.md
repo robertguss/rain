@@ -42,14 +42,14 @@ Rain is an experimental, pre-1.0 **native systems programming language** targeti
 ### Pillar 5 — Compilation Architecture: C17 Backend + Global Content-Addressed LRU Cache
 - **Zero per-repo `target/` directories:** Compiled objects, `-fPIC` `librain_rt` archives, `.raini` interfaces, linked executables, and cached `--lib` libraries/headers live inside `$RAIN_CACHE_DIR` (default `~/.cache/rain`) with LRU eviction.
 - **Interface-hash cutoff:** Module edits that preserve the exported `.raini` interface hash avoid invalidating downstream objects.
-- **Toolchain reality:** `rainc` (`src/`) and `librain_rt` (`runtime/`) are zero-dependency C17 (`-std=c17 -Wall -Wextra -Werror`); the `rain` CLI driver (`tools/rain.py`) is Python 3 invoking `rainc` and `clang` (`-O0` dev, `-O3` / ThinLTO release).
+- **Toolchain reality:** `rainc` (`src/`) and `librain_rt` (`runtime/`) are zero-dependency C17 (`-std=c17 -Wall -Wextra -Werror`); the `rain` CLI driver (`cli/`, bootstrapped via POSIX `sh` in `scripts/bootstrap.sh`) is a native compiled Rain binary invoking `rainc` and `clang` (`-O0` dev, `-O3` / ThinLTO release) with zero Python required in shipped runtime or install paths.
 - **Zero `build.rs` and zero procedural macros.**
 
 ### Pillar 6 — Verification Gates & Repository Hygiene
 - **Stage-0 reference compiler (`src/`):** Clean, zero-dependency C17 following [`docs/STYLE.md`](STYLE.md) and tested under ASan + UBSan + TSan.
 - **Syntax oracle (`grammar/rain.y`):** Non-normative GNU Bison 3.8+ IELR(1) conflict-freedom oracle (`%expect 0` shift/reduce and reduce/reduce conflicts) verified via differential parse parity against `rainc`'s normative zero-dependency hand-written C17 parser (`src/parse.c`) in `grammar/check_grammar.py`.
 - **Hardened Lean `v4.36.0` & TLA+ gates (`formal/`):** Zero `sorry`, `-DwarningAsError=true -DautoImplicit=false`, `propext`-only axioms, SHA-256 definition locks and tamper tests in `formal/kernel_check.py` (`44` locked theorems: `39` core proofs + `5` structural lemmas, `207` locked defs, `20` tamper checks), 128-bit multi-module `--emit-certs` (`arith_safe`, `bounded_arith_safe`, `width_fits`, `index_bounds`, `subslice_bounds`) with `R902` site completeness and `5/5` provenance tamper checks, plus two TLC models with `4` negative ablations in `formal/tla/`. Formal proofs verify abstract models and per-site `--emit-certs` deductions; the C17 compiler and runtime remain in the TCB.
-- **Comments policy:** Single-form `//` line comments are valid Rain syntax for external users (`/*`, `#`, `--` are illegal). Passing `--forbid-comments` rejects `//` and is strictly enforced across 100% of this repository (`src/`, `runtime/`, `tools/`, `grammar/`, `formal/`, `examples/`, `std/`, `benchmarks/`, `site/`, `tests/`), keeping rationale in Markdown docs, executable assertions, and git commits.
+- **Comments policy:** Single-form `//` line comments are valid Rain syntax for external users (`/*`, `#`, `--` are illegal). Passing `--forbid-comments` rejects `//` and is strictly enforced across 100% of this repository (`src/`, `runtime/`, `cli/`, `tools/`, `grammar/`, `formal/`, `examples/`, `std/`, `benchmarks/`, `site/`, `tests/`), keeping rationale in Markdown docs, executable assertions, and git commits.
 
 ---
 
@@ -62,5 +62,5 @@ Rain uses **unbounded pre-1.0 Semantic Versioning (`0.<minor>.<patch>`)** modele
   - `0.<minor>.0` marks major architectural milestones.
   - `0.<minor>.<patch>` covers incremental fixes, soundness patches, tooling updates, and non-milestone slices.
   - Unreleased development commits carry a `-dev` suffix between tagged releases (current release: `0.14.0`).
-- **Single source of truth:** `RAIN_VERSION` in [`tools/rain.py`](../tools/rain.py) is the sole canonical version string shared across `rain version`, `rain lsp`, and `rain mcp`.
+- **Single source of truth:** `RAIN_VERSION` in [`cli/cli_version.rain`](../cli/cli_version.rain) is the sole canonical version string shared across `rain version`, `rain lsp`, and `rain mcp`.
 - **`1.0.0` graduation gate:** `1.0.0` is never an automatic bump. It requires explicit human sign-off once soundness, runtime resilience, standard library APIs, and external-user stability are proven over time.

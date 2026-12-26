@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-import rain
+import _rain_test_util as rain
 
 
 PRELUDE = """module Checks
@@ -135,6 +135,54 @@ test "imported generic" {
         assert any(f'#line {line} "{path}"\n' in helper for helper in helpers), (path, helpers)
 
 
+def nested_branch_yield_rewind(compiler, root):
+    src = root / "nested_yield.rain"
+    src.write_text("""module NestedYield
+
+enum Tag { A(Int), B(Int), C }
+
+fn pick(t: read Tag, flag: Bool, xs: read List(Int)) -> Int {
+    var acc = 0
+    var i = 0
+    while i < list_len(read xs) {
+        let v = if flag {
+            let inner = match read t {
+                Tag.A(n) => {
+                    if n >= 0 and n < 100 {
+                        yield n
+                    } else {
+                        yield 0
+                    }
+                }
+                Tag.B(m) => {
+                    if m >= 0 and m < 50 {
+                        yield m
+                    } else {
+                        yield 1
+                    }
+                }
+                Tag.C => {
+                    yield 2
+                }
+            }
+            yield inner
+        } else {
+            yield match read t {
+                Tag.A(_) => { yield 3 }
+                Tag.B(_) => { yield 4 }
+                Tag.C => { yield 5 }
+            }
+        }
+        acc +%= v +% xs[i]
+        i += 1
+    }
+    return acc
+}
+""")
+    proc = run(compiler, "check", "--json", src)
+    assert proc.returncode == 0 and not proc.stderr, (proc.returncode, proc.stderr, proc.stdout)
+
+
 def main():
     with TemporaryDirectory(prefix="rain-pr5-intervals-", dir="/tmp") as tmp:
         root = Path(tmp)
@@ -155,7 +203,8 @@ def main():
                 assert line.strip() == statement, (name, diags, line)
             count += 1
         debug_lines(compiler, root)
-    print(f"Passed {count} callback interval checks and imported closure source mapping.")
+        nested_branch_yield_rewind(compiler, root)
+    print(f"Passed {count} callback interval checks, nested yield rewind, and closure source mapping.")
 
 
 if __name__ == "__main__":

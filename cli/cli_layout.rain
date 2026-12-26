@@ -1,0 +1,148 @@
+module CliLayout
+
+import CliUtil
+
+pub struct RainLayout {
+    prefix: Bytes,
+    share: Bytes,
+    std_dir: Bytes,
+    src_dir: Bytes,
+    runtime_dir: Bytes,
+    formal_dir: Bytes,
+    libexec_dir: Bytes,
+    cache_dir: Bytes
+}
+
+pub fn cache_root() -> Result(Bytes, Int) with Env {
+    match env_get("RAIN_CACHE_DIR") {
+        ok(v) => {
+            if bytes_len(read v) > 0 {
+                return ok(v)
+            }
+        }
+        err(_) => {
+        }
+    }
+    let home = match env_get("HOME") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok("/tmp/.cache/rain")
+        }
+    }
+    let c1 = try CliUtil.path_join(read home, ".cache")
+    return CliUtil.path_join(read c1, "rain")
+}
+
+pub fn max_cache_bytes() -> Int with Env {
+    match env_get("RAIN_CACHE_MAX_BYTES") {
+        ok(v) => {
+            match bytes_slice(read v, 0, bytes_len(read v)) {
+                ok(sl) => {
+                    match slice_parse_int(sl) {
+                        ok(n) => {
+                            if n >= 0 {
+                                return n
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+    return 268435456
+}
+
+fn check_share_dir(base: read Bytes) -> Result(Bytes, Int) with Files {
+    let sh = try CliUtil.path_join(read base, "share")
+    let sh_rain = try CliUtil.path_join(read sh, "rain")
+    let sh_std = try CliUtil.path_join(read sh_rain, "std")
+    if CliUtil.is_dir(read sh_std) {
+        return ok(sh_rain)
+    }
+    return err(1)
+}
+
+pub fn resolve_layout() -> Result(RainLayout, Int) with Env, Files {
+    var prefix: Bytes = ""
+    var share: Bytes = ""
+    var resolved = false
+    match env_get("RAIN_HOME") {
+        ok(raw_home) => {
+            if bytes_len(read raw_home) > 0 {
+                let home = try CliUtil.path_abs(read raw_home)
+                match check_share_dir(read home) {
+                    ok(sh_rain) => {
+                        prefix = home
+                        share = sh_rain
+                        resolved = true
+                    }
+                    err(_) => {
+                        share = try bytes_clone(read home)
+                        let bn = try CliUtil.path_basename(read home)
+                        let par = try CliUtil.path_dirname(read home)
+                        let pbn = try CliUtil.path_basename(read par)
+                        if bytes_eq(read bn, "rain") and bytes_eq(read pbn, "share") {
+                            prefix = try CliUtil.path_dirname(read par)
+                        } else {
+                            prefix = home
+                        }
+                        resolved = true
+                    }
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+    if not resolved {
+        let exe = try env_exe_path()
+        let exe_dir = try CliUtil.path_dirname(read exe)
+        let parent = try CliUtil.path_dirname(read exe_dir)
+        let grandparent = try CliUtil.path_dirname(read parent)
+        match check_share_dir(read parent) {
+            ok(sh_rain) => {
+                prefix = parent
+                share = sh_rain
+                resolved = true
+            }
+            err(_) => {
+                match check_share_dir(read grandparent) {
+                    ok(sh_rain2) => {
+                        prefix = grandparent
+                        share = sh_rain2
+                        resolved = true
+                    }
+                    err(_) => {
+                        let p_std = try CliUtil.path_join(read parent, "std")
+                        if CliUtil.is_dir(read p_std) {
+                            prefix = try bytes_clone(read parent)
+                            share = parent
+                            resolved = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if not resolved {
+        let cw = try env_cwd()
+        prefix = try bytes_clone(read cw)
+        share = cw
+    }
+    let std_dir = try CliUtil.path_join(read share, "std")
+    let src_dir = try CliUtil.path_join(read share, "src")
+    let runtime_dir = try CliUtil.path_join(read share, "runtime")
+    let formal_dir = try CliUtil.path_join(read share, "formal")
+    let libexec_base = try CliUtil.path_join(read prefix, "libexec")
+    let libexec_dir = try CliUtil.path_join(read libexec_base, "rain")
+    let cdir = try CliUtil.path_abs(read try cache_root())
+    return ok(RainLayout { prefix: prefix, share: share, std_dir: std_dir, src_dir: src_dir, runtime_dir: runtime_dir, formal_dir: formal_dir, libexec_dir: libexec_dir, cache_dir: cdir })
+}

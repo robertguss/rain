@@ -15,7 +15,7 @@ from typing import Any, List, Tuple
 sys.dont_write_bytecode = True
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-RAIN_CLI = REPO_ROOT / "tools" / "rain.py"
+RAIN_CLI = REPO_ROOT / "bin" / "rain"
 
 TCHAR_SET = set(
     b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -935,7 +935,7 @@ def build_sanitized(src_text: str, name: str, td: pathlib.Path) -> pathlib.Path:
     exe = td / f"{name}_bin"
     src.write_text(src_text, encoding="utf-8")
     res = subprocess.run(
-        [sys.executable, "-B", str(RAIN_CLI), "build", "--sanitize", str(src), "-o", str(exe)],
+        [str(RAIN_CLI), "build", "--sanitize", str(src), "-o", str(exe)],
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,

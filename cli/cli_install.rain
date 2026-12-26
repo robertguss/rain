@@ -1,0 +1,271 @@
+module CliInstall
+
+import CliCache
+import CliLayout
+import CliUtil
+import CliVersion
+import std.Sort
+
+fn all_runtime_copy_names() -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, 32)
+    let a1 = try CliVersion.core_runtime_headers()
+    let a2 = try CliVersion.core_runtime_srcs()
+    let a3 = try CliVersion.os_runtime_headers()
+    let a4 = try CliVersion.os_runtime_srcs()
+    let a5 = try CliVersion.wasm_runtime_headers()
+    let a6 = try CliVersion.wasm_runtime_srcs()
+    var i = 0
+    while i < list_len(read a1) {
+        _ = try CliUtil.list_push_unique(inout out, try bytes_clone(read a1[i]))
+        i += 1
+    }
+    i = 0
+    while i < list_len(read a2) {
+        _ = try CliUtil.list_push_unique(inout out, try bytes_clone(read a2[i]))
+        i += 1
+    }
+    i = 0
+    while i < list_len(read a3) {
+        _ = try CliUtil.list_push_unique(inout out, try bytes_clone(read a3[i]))
+        i += 1
+    }
+    i = 0
+    while i < list_len(read a4) {
+        _ = try CliUtil.list_push_unique(inout out, try bytes_clone(read a4[i]))
+        i += 1
+    }
+    i = 0
+    while i < list_len(read a5) {
+        _ = try CliUtil.list_push_unique(inout out, try bytes_clone(read a5[i]))
+        i += 1
+    }
+    i = 0
+    while i < list_len(read a6) {
+        _ = try CliUtil.list_push_unique(inout out, try bytes_clone(read a6[i]))
+        i += 1
+    }
+    return ok(out)
+}
+
+fn clone_layout_with_rt(layout: read RainLayout, rt_dir: read Bytes) -> Result(RainLayout, Int) {
+    return ok(RainLayout { prefix: try bytes_clone(read layout.prefix), share: try bytes_clone(read layout.share), std_dir: try bytes_clone(read layout.std_dir), src_dir: try bytes_clone(read layout.src_dir), runtime_dir: try bytes_clone(read rt_dir), formal_dir: try bytes_clone(read layout.formal_dir), libexec_dir: try bytes_clone(read layout.libexec_dir), cache_dir: try bytes_clone(read layout.cache_dir) })
+}
+
+fn install_prefix_impl(layout: read RainLayout, prefix_raw: read Bytes, cc: read Bytes) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    let resolved = try CliUtil.path_abs(read prefix_raw)
+    let repo_res = try CliUtil.path_abs(read layout.prefix)
+    if bytes_eq(read resolved, read repo_res) or CliUtil.path_is_relative_to(read resolved, read repo_res) {
+        let m = try CliUtil.concat2("refusing to install inside repository checkout: ", read resolved)
+        CliUtil.eprintln(read m)
+        return err(2)
+    }
+    let bin_dir = try CliUtil.path_join(read resolved, "bin")
+    let libexec_base = try CliUtil.path_join(read resolved, "libexec")
+    let libexec_dir = try CliUtil.path_join(read libexec_base, "rain")
+    let share_base = try CliUtil.path_join(read resolved, "share")
+    let share_dir = try CliUtil.path_join(read share_base, "rain")
+    let std_dst = try CliUtil.path_join(read share_dir, "std")
+    let src_dst = try CliUtil.path_join(read share_dir, "src")
+    let runtime_dst = try CliUtil.path_join(read share_dir, "runtime")
+    let formal_dst = try CliUtil.path_join(read share_dir, "formal")
+    try CliUtil.mkdir_p(read bin_dir)
+    try CliUtil.mkdir_p(read libexec_dir)
+    try CliUtil.mkdir_p(read std_dst)
+    try CliUtil.mkdir_p(read src_dst)
+    try CliUtil.mkdir_p(read runtime_dst)
+    try CliUtil.mkdir_p(read formal_dst)
+    let rainc_dst = try CliUtil.path_join(read libexec_dir, "rainc")
+    try CliCache.compile_rainc_to(read layout, read cc, read rainc_dst, "-O3", false)
+    let self_exe = try env_exe_path()
+    let bin_dst = try CliUtil.path_join(read bin_dir, "rain")
+    try CliUtil.copy_file(read self_exe, read bin_dst, 493)
+    var std_ents = try dir_list(read layout.std_dir)
+    Sort.sort_list(inout std_ents)
+    var i = 0
+    while i < list_len(read std_ents) {
+        if CliUtil.bytes_ends_with(read std_ents[i], ".rain") {
+            let s = try CliUtil.path_join(read layout.std_dir, read std_ents[i])
+            let d = try CliUtil.path_join(read std_dst, read std_ents[i])
+            try CliUtil.copy_file(read s, read d, 420)
+        }
+        i += 1
+    }
+    let snames = try CliVersion.src_names()
+    i = 0
+    while i < list_len(read snames) {
+        let s = try CliUtil.path_join(read layout.src_dir, read snames[i])
+        let d = try CliUtil.path_join(read src_dst, read snames[i])
+        try CliUtil.copy_file(read s, read d, 420)
+        i += 1
+    }
+    let rnames = try all_runtime_copy_names()
+    i = 0
+    while i < list_len(read rnames) {
+        let s = try CliUtil.path_join(read layout.runtime_dir, read rnames[i])
+        let d = try CliUtil.path_join(read runtime_dst, read rnames[i])
+        try CliUtil.copy_file(read s, read d, 420)
+        i += 1
+    }
+    let f_core_s = try CliUtil.path_join(read layout.formal_dir, "RainCore.lean")
+    let f_core_d = try CliUtil.path_join(read formal_dst, "RainCore.lean")
+    try CliUtil.copy_file(read f_core_s, read f_core_d, 420)
+    let f_base_s = try CliUtil.path_join(read layout.formal_dir, "baseline.json")
+    let f_base_d = try CliUtil.path_join(read formal_dst, "baseline.json")
+    try CliUtil.copy_file(read f_base_s, read f_base_d, 420)
+    let dst_layout = try clone_layout_with_rt(read layout, read runtime_dst)
+    let a_dev = try CliUtil.path_join(read libexec_dir, "librain_rt_dev.a")
+    let a_rel = try CliUtil.path_join(read libexec_dir, "librain_rt_rel.a")
+    let a_cdev = try CliUtil.path_join(read libexec_dir, "librain_rt_core_dev.a")
+    let a_crel = try CliUtil.path_join(read libexec_dir, "librain_rt_core_rel.a")
+    with cown err_cnt = 0 {
+        scope {
+            let l1 = try clone_layout_with_rt(read dst_layout, read runtime_dst)
+            let c1 = try bytes_clone(read cc)
+            spawn [err_cnt, take l1, take c1, take a_dev] {
+                match CliCache.build_runtime_archive_to(read l1, read a_dev, read c1, false, false, false, "generic") {
+                    ok(_) => {
+                    }
+                    err(_) => {
+                        when (inout err_cnt) {
+                            err_cnt = match add_checked(err_cnt, 1) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let l2 = try clone_layout_with_rt(read dst_layout, read runtime_dst)
+            let c2 = try bytes_clone(read cc)
+            spawn [err_cnt, take l2, take c2, take a_rel] {
+                match CliCache.build_runtime_archive_to(read l2, read a_rel, read c2, true, false, false, "generic") {
+                    ok(_) => {
+                    }
+                    err(_) => {
+                        when (inout err_cnt) {
+                            err_cnt = match add_checked(err_cnt, 1) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let l3 = try clone_layout_with_rt(read dst_layout, read runtime_dst)
+            let c3 = try bytes_clone(read cc)
+            spawn [err_cnt, take l3, take c3, take a_cdev] {
+                match CliCache.build_core_runtime_archive_to(read l3, read a_cdev, read c3, false, false, "generic") {
+                    ok(_) => {
+                    }
+                    err(_) => {
+                        when (inout err_cnt) {
+                            err_cnt = match add_checked(err_cnt, 1) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let l4 = try clone_layout_with_rt(read dst_layout, read runtime_dst)
+            let c4 = try bytes_clone(read cc)
+            spawn [err_cnt, take l4, take c4, take a_crel] {
+                match CliCache.build_core_runtime_archive_to(read l4, read a_crel, read c4, true, false, "generic") {
+                    ok(_) => {
+                    }
+                    err(_) => {
+                        when (inout err_cnt) {
+                            err_cnt = match add_checked(err_cnt, 1) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let fails = when (read err_cnt) {
+            yield err_cnt
+        }
+        if fails > 0 {
+            return err(1)
+        }
+    }
+    return ok(resolved)
+}
+
+pub fn cmd_install(layout: read RainLayout, args: read List(Bytes)) -> Int with Files, Env, Process, Stdio, Clock {
+    var prefix: Bytes = ""
+    var cc: Bytes = ""
+    var i = 0
+    while i < list_len(read args) {
+        if bytes_eq(read args[i], "--prefix") and i + 1 < list_len(read args) {
+            prefix = match bytes_clone(read args[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            i += 2
+        } else if bytes_eq(read args[i], "--cc") and i + 1 < list_len(read args) {
+            cc = match bytes_clone(read args[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            i += 2
+        } else {
+            CliUtil.eprintln("usage: rain install --prefix DIR [--cc CC]")
+            return 2
+        }
+    }
+    if bytes_len(read prefix) == 0 {
+        CliUtil.eprintln("usage: rain install --prefix DIR [--cc CC]")
+        return 2
+    }
+    if bytes_len(read cc) == 0 {
+        cc = CliCache.find_cc()
+    }
+    match install_prefix_impl(read layout, read prefix, read cc) {
+        ok(res) => {
+            let line = match CliUtil.concat2("INSTALLED ", read res) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "INSTALLED"
+                }
+            }
+            CliUtil.println(read line)
+            return 0
+        }
+        err(code) => {
+            if code == 2 {
+                return 2
+            }
+            CliUtil.eprintln("rain install: failed to install prefix")
+            return 1
+        }
+    }
+}

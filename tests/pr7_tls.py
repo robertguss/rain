@@ -10,7 +10,7 @@ import threading
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-RAIN = ROOT / "tools" / "rain.py"
+RAIN = ROOT / "bin" / "rain"
 EXAMPLE = ROOT / "examples" / "v07c_signal_tls.rain"
 
 
@@ -44,7 +44,7 @@ def native_tls(directory, env):
     cert, key = certificate(directory, "rain")
     other_ca, other_key = certificate(directory, "other")
     example = directory / "tls-example"
-    built = run([sys.executable, str(RAIN), "build", "--sanitize", str(EXAMPLE),
+    built = run([str(RAIN), "build", "--sanitize", str(EXAMPLE),
                  "-o", str(example)], env)
     assert built.returncode == 0, (built.stdout, built.stderr)
     material = {**env, "RAIN_TLS_CERT": str(cert), "RAIN_TLS_KEY": str(key),
@@ -70,7 +70,7 @@ def native_tls(directory, env):
     (directory / "rain.toml").write_text(
         f'[package]\nname = "tamper"\n[dependencies]\ntls_kit = {{ path = "{ROOT / "examples" / "tls_kit"}" }}\n'
     )
-    chk = run([sys.executable, "-B", str(RAIN), "check", str(tamper)], env)
+    chk = run([str(RAIN), "check", str(tamper)], env)
     assert chk.returncode != 0 and "R403" in chk.stderr, (chk.stdout, chk.stderr)
     echo_src = directory / "echo.rain"
     echo_src.write_text(
@@ -144,7 +144,7 @@ def native_tls(directory, env):
         "}\n"
     )
     echo_bin = directory / "tls-echo"
-    eb = run([sys.executable, "-B", str(RAIN), "build", "--sanitize", "--ffi",
+    eb = run([str(RAIN), "build", "--sanitize", "--ffi",
               str(ROOT / "examples" / "tls_kit" / "rain.ffi.json"),
               str(echo_src), "-o", str(echo_bin)], env)
     assert eb.returncode == 0, (eb.stdout, eb.stderr)
@@ -225,7 +225,7 @@ def native_tls(directory, env):
 
 
 def simulate_tls(env):
-    simulated = run([sys.executable, str(RAIN), "sim", "--sanitize", "--json",
+    simulated = run([str(RAIN), "sim", "--sanitize", "--json",
                      "--jobs", "4", "--seeds", "50", "--rate", "15",
                      "--faults", "net,files,clock,oom,sched,crash", str(EXAMPLE)], env)
     assert simulated.returncode == 0, (simulated.stdout, simulated.stderr)

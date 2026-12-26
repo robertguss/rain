@@ -18,10 +18,10 @@ RainRes_Int_Int rain_file_write_buf(const Rain_Bytes *path, const Rain_ByteBuf *
         return (RainRes_Int_Int){ .is_ok = false, .err = 10 };
 #ifdef RAIN_SIM_MODE
     if (g_rain_caps.files_h == RAIN_CAP_OS)
-        return rain_sim_vfs_write(path, b->data, b->len);
+        return rain_sim_vfs_write(path, b->data, b->len, false);
 #endif
     if (g_rain_caps.files_h == RAIN_CAP_MOCK)
-        return rain_mock_file_write_raw(path, b->data, b->len);
+        return rain_mock_file_write_raw(path, b->data, b->len, false);
     if (g_rain_caps.files_h != RAIN_CAP_OS)
         return (RainRes_Int_Int){ .is_ok = false, .err = 9 };
     char pbuf[1025];
@@ -85,7 +85,7 @@ RainRes_Int_Int rain_file_append_buf(const Rain_Bytes *path, const Rain_ByteBuf 
         Rain_MockEntry *e = rain_mock_find_in(store, path, false, false);
         if (!e) {
             (void)pthread_mutex_unlock(&g_rain_mock_mu);
-            return rain_mock_file_write_raw(path, b->data, b->len);
+            return rain_mock_file_write_raw(path, b->data, b->len, false);
         }
         uint64_t n64 = (uint64_t)rain_bytes_raw_len(&e->value) + (uint64_t)b->len;
         if (n64 > (uint64_t)RAIN_BYTES_MAX || !rain_bytes_reserve(&e->value, (uint32_t)n64)) {

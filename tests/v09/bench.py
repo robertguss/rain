@@ -16,7 +16,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rain-v09-bench-") as tmp:
         results = {}
         for name, path, _, _, _ in CASES:
-            subprocess.run([sys.executable, "-B", "tools/rain.py", "build", "--release",
+            subprocess.run([str(pathlib.Path(__file__).resolve().parents[2] / "bin" / "rain"), "build", "--release",
                             path, "-o", Path(tmp) / name], cwd=ROOT, check=True, timeout=180)
             results[name] = []
         for i in range(5):

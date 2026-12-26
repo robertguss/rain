@@ -1402,7 +1402,7 @@ ParamMode builtin_param_mode(const char *c, uint32_t idx) {
     assert(c != NULL);
     if (strcmp(c, "__json_to_buf") == 0) { return idx == 1u ? MODE_INOUT : MODE_READ; }
     const BuiltinSpec *spec = builtin_spec_find(c);
-    if (spec == NULL || idx >= 4u) { return MODE_READ; }
+    if (spec == NULL || idx >= RAIN_BUILTIN_ARITY_MAX) { return MODE_READ; }
     return (ParamMode)spec->param_modes[idx];
 }
 
@@ -3715,9 +3715,10 @@ static bool is_sync_builtin_name(const char *c) {
     return strcmp(c, "cown_read") == 0 || strncmp(c, "tcp_", 4u) == 0 ||
            strncmp(c, "udp_", 4u) == 0 || strncmp(c, "unix_", 5u) == 0 ||
            strncmp(c, "dir_", 4u) == 0 || strcmp(c, "dns_resolve") == 0 ||
-           strcmp(c, "proc_run") == 0 || strcmp(c, "clock_sleep_ms") == 0 ||
+           strncmp(c, "proc_run", 8u) == 0 || strcmp(c, "clock_sleep_ms") == 0 ||
            strcmp(c, "signal_wait") == 0 || strcmp(c, "tcp_accept_for") == 0 ||
-           strcmp(c, "stdio_read_line") == 0 ||
+           strcmp(c, "stdio_read_line") == 0 || strcmp(c, "stdio_read_bytes") == 0 ||
+           strcmp(c, "stdio_poll_readable") == 0 ||
            strncmp(c, "net_", 4u) == 0 || strncmp(c, "file_", 5u) == 0 ||
            strcmp(c, "sim_yield") == 0 || strcmp(c, "sim_net_partition") == 0 ||
            strcmp(c, "sim_net_heal") == 0 || strcmp(c, "sim_crash_recover") == 0;

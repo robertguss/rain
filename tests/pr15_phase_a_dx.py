@@ -11,11 +11,9 @@ import tempfile
 sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN = REPO / "tools" / "rain.py"
-sys.path.insert(0, str(REPO / "tools"))
-import rain as rain_cli
-import rain_format
-import rain_mcp
+RAIN = REPO / "bin" / "rain"
+sys.path.insert(0, str(REPO / "tests"))
+import _rain_test_util as rain_cli
 
 
 def run_cmd(
@@ -30,7 +28,7 @@ def lsp_roundtrip(env: dict[str, str], messages: list[dict]) -> list[dict]:
         data = json.dumps({"jsonrpc": "2.0", **msg}).encode("utf-8")
         stream.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
     res = subprocess.run(
-        [sys.executable, "-B", str(RAIN), "lsp"],
+        [str(RAIN), "lsp"],
         cwd=REPO,
         input=stream.getvalue(),
         env=env,
@@ -108,7 +106,7 @@ def check_cli_args_walkup_root_imports_and_tests(tmp: pathlib.Path, env: dict[st
     )
 
     run_res = run_cmd(
-        [sys.executable, "-B", str(RAIN), "run", "--sanitize", "--", "--n", "21"],
+        [str(RAIN), "run", "--sanitize", "--", "--n", "21"],
         env,
         cwd=handlers,
     )
@@ -119,7 +117,7 @@ def check_cli_args_walkup_root_imports_and_tests(tmp: pathlib.Path, env: dict[st
     )
 
     bad_dash = run_cmd(
-        [sys.executable, "-B", str(RAIN), "check", "--", "--n", "21"],
+        [str(RAIN), "check", "--", "--n", "21"],
         env,
         cwd=proj,
     )
@@ -127,17 +125,17 @@ def check_cli_args_walkup_root_imports_and_tests(tmp: pathlib.Path, env: dict[st
 
     empty_dir = tmp / "no_project"
     empty_dir.mkdir()
-    no_proj = run_cmd([sys.executable, "-B", str(RAIN), "run"], env, cwd=empty_dir)
+    no_proj = run_cmd([str(RAIN), "run"], env, cwd=empty_dir)
     assert no_proj.returncode == 2 and "rain.toml" in no_proj.stderr, no_proj
 
-    t_all = run_cmd([sys.executable, "-B", str(RAIN), "test", "--sanitize"], env, cwd=handlers)
+    t_all = run_cmd([str(RAIN), "test", "--sanitize"], env, cwd=handlers)
     assert t_all.returncode == 0, (t_all.stdout, t_all.stderr)
     assert "PASS Models: 1 passed, 0 failed" in t_all.stdout, t_all.stdout
     assert "PASS Api: 1 passed, 0 failed" in t_all.stdout, t_all.stdout
     assert "PASS Main: 1 passed, 0 failed" in t_all.stdout, t_all.stdout
     assert "PASS TOTAL: 3 passed, 0 failed across 3 modules" in t_all.stdout, t_all.stdout
 
-    t_json = run_cmd([sys.executable, "-B", str(RAIN), "test", "--json"], env, cwd=proj)
+    t_json = run_cmd([str(RAIN), "test", "--json"], env, cwd=proj)
     assert t_json.returncode == 0, (t_json.stdout, t_json.stderr)
     tdata = json.loads(t_json.stdout)
     assert tdata["ok"] is True and tdata["passed"] == 3 and tdata["failed"] == 0, tdata
@@ -151,7 +149,7 @@ def check_cli_args_walkup_root_imports_and_tests(tmp: pathlib.Path, env: dict[st
         "}\n",
         encoding="utf-8",
     )
-    tf = run_cmd([sys.executable, "-B", str(RAIN), "test", str(fail_file)], env)
+    tf = run_cmd([str(RAIN), "test", str(fail_file)], env)
     assert tf.returncode != 0, tf.stdout
     assert 'FAIL "bad arithmetic"' in tf.stdout, tf.stdout
     assert ":4): expected 5, got 2" in tf.stdout, tf.stdout
@@ -187,11 +185,11 @@ def check_panic_backtrace_and_closure_line_directives(
         "}\n",
         encoding="utf-8",
     )
-    ok_res = run_cmd([sys.executable, "-B", str(RAIN), "run", str(src)], env)
+    ok_res = run_cmd([str(RAIN), "run", str(src)], env)
     assert ok_res.returncode == 0 and ok_res.stdout.strip() == "77", (ok_res.stdout, ok_res.stderr)
     assert "RAIN_PANIC:" not in ok_res.stderr, ok_res.stderr
 
-    crash_res = run_cmd([sys.executable, "-B", str(RAIN), "run", str(src), "--", "boom"], env)
+    crash_res = run_cmd([str(RAIN), "run", str(src), "--", "boom"], env)
     assert crash_res.returncode != 0, (crash_res.stdout, crash_res.stderr)
     assert "RAIN_PANIC: code=42 (panic)" in crash_res.stderr, crash_res.stderr
     assert "rain_trap" in crash_res.stderr or "blow_up" in crash_res.stderr, crash_res.stderr
@@ -249,7 +247,7 @@ def check_sigmask_sim_env_and_tcp_deadline(tmp: pathlib.Path, env: dict[str, str
         "}\n",
         encoding="utf-8",
     )
-    sr = run_cmd([sys.executable, "-B", str(RAIN), "run", "--sanitize", str(sig_prog)], env)
+    sr = run_cmd([str(RAIN), "run", "--sanitize", str(sig_prog)], env)
     assert sr.returncode == 0 and int(sr.stdout.strip()) != 0, (sr.stdout, sr.stderr)
 
     sim_env_prog = tmp / "sim_env_iso.rain"
@@ -276,7 +274,7 @@ def check_sigmask_sim_env_and_tcp_deadline(tmp: pathlib.Path, env: dict[str, str
     leak_env = dict(env, RAIN_HOST_SECRET_ENV="do-not-leak")
     sim_res = run_cmd(
         [
-            sys.executable, "-B", str(RAIN), "sim",
+            str(RAIN), "sim",
             "--seeds", "3", "--faults", "none", "--json", str(sim_env_prog),
         ],
         leak_env,
@@ -326,7 +324,7 @@ def check_ffi_allow_san_and_mcp_modes(tmp: pathlib.Path, env: dict[str, str]) ->
         encoding="utf-8",
     )
     res_dev = run_cmd(
-        [sys.executable, "-B", str(RAIN), "build", "--ffi", str(manifest), str(app)], env
+        [str(RAIN), "build", "--ffi", str(manifest), str(app)], env
     )
     assert res_dev.returncode != 0 and "unlisted symbol '__asan_spoof_hidden'" in res_dev.stderr, (
         res_dev.returncode,
@@ -334,28 +332,21 @@ def check_ffi_allow_san_and_mcp_modes(tmp: pathlib.Path, env: dict[str, str]) ->
         res_dev.stderr,
     )
 
-    bad_mode = rain_mcp.call_tool(
-        "rain_sim", {"path": "examples/sim_kv_cluster.rain", "mode": "fail-fast"}
+    bad_mode = rain_cli.mcp_call(
+        "rain_sim", {"path": "examples/sim_kv_cluster.rain", "mode": "fail-fast"}, env=env
     )
     assert bad_mode["isError"] is True, bad_mode
 
-    old_env = os.environ.get("RAIN_CACHE_DIR")
-    os.environ["RAIN_CACHE_DIR"] = env["RAIN_CACHE_DIR"]
-    try:
-        ok_sim = rain_mcp.call_tool(
-            "rain_sim",
-            {
-                "path": str(REPO / "examples/sim_kv_cluster.rain"),
-                "seeds": 2,
-                "faults": "crash",
-                "mode": "auto",
-            },
-        )
-    finally:
-        if old_env is None:
-            os.environ.pop("RAIN_CACHE_DIR", None)
-        else:
-            os.environ["RAIN_CACHE_DIR"] = old_env
+    ok_sim = rain_cli.mcp_call(
+        "rain_sim",
+        {
+            "path": str(REPO / "examples/sim_kv_cluster.rain"),
+            "seeds": 2,
+            "faults": "crash",
+            "mode": "auto",
+        },
+        env=env,
+    )
     assert ok_sim["isError"] is False, ok_sim
     assert json.loads(ok_sim["content"][0]["text"])["passed"] == 2, ok_sim
 
@@ -377,9 +368,9 @@ def check_formatter_lsp_and_vscode_grammar(tmp: pathlib.Path, env: dict[str, str
         "    return x +% y\n"
         "}\n"
     )
-    fmt1 = rain_format.format_rain(ml_src)
+    fmt1 = rain_cli.format_text(ml_src, env=env)
     assert fmt1 == ml_src, f"formatter flattened multiline call:\n{fmt1}"
-    assert rain_format.format_rain(fmt1) == fmt1
+    assert rain_cli.format_text(fmt1, env=env) == fmt1
 
     fmt_proj = tmp / "fmt_proj"
     fmt_lib = fmt_proj / "custom_src" / "sub"
@@ -390,7 +381,7 @@ def check_formatter_lsp_and_vscode_grammar(tmp: pathlib.Path, env: dict[str, str
     )
     (fmt_lib / "mod.rain").write_text(ml_src, encoding="utf-8")
     fchk = run_cmd(
-        [sys.executable, "-B", str(RAIN), "format", "--check", "--forbid-comments"],
+        [str(RAIN), "format", "--check", "--forbid-comments"],
         env,
         cwd=fmt_lib,
     )

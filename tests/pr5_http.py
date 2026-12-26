@@ -166,7 +166,7 @@ def main():
         entry.write_text(program(listener.getsockname()[1], cases))
         env = {**os.environ, "RAIN_CHECK_LEAKS": "1"}
         binary = Path(tmp) / "interop"
-        cmd = [sys.executable, "-B", str(ROOT / "tools/rain.py"), "build", "--sanitize",
+        cmd = [str(ROOT / "bin/rain"), "build", "--sanitize",
                "-o", str(binary), str(entry)]
         subprocess.run(cmd, cwd=ROOT, env=env, timeout=120, check=True)
         with ThreadPoolExecutor(max_workers=1) as pool:

@@ -1,0 +1,134 @@
+module CliVersion
+
+pub const RAIN_VERSION: Bytes = "0.14.0"
+
+pub fn src_names() -> Result(List(Bytes), Int) {
+    var xs = try list_new(Bytes, 24)
+    _ = try list_push(inout xs, "rainc.h")
+    _ = try list_push(inout xs, "check_int.h")
+    _ = try list_push(inout xs, "builtin_reg.h")
+    _ = try list_push(inout xs, "base.c")
+    _ = try list_push(inout xs, "region.c")
+    _ = try list_push(inout xs, "lex.c")
+    _ = try list_push(inout xs, "parse.c")
+    _ = try list_push(inout xs, "trait.c")
+    _ = try list_push(inout xs, "mono.c")
+    _ = try list_push(inout xs, "builtin_reg.c")
+    _ = try list_push(inout xs, "builtins.c")
+    _ = try list_push(inout xs, "builtins_containers.c")
+    _ = try list_push(inout xs, "interval.c")
+    _ = try list_push(inout xs, "check_stmt.c")
+    _ = try list_push(inout xs, "closure.c")
+    _ = try list_push(inout xs, "check.c")
+    _ = try list_push(inout xs, "emit_rt.c")
+    _ = try list_push(inout xs, "emit_iface.c")
+    _ = try list_push(inout xs, "emit_map.c")
+    _ = try list_push(inout xs, "emit_json.c")
+    _ = try list_push(inout xs, "emit_c.c")
+    _ = try list_push(inout xs, "emit_hdr.c")
+    _ = try list_push(inout xs, "inspect.c")
+    _ = try list_push(inout xs, "main.c")
+    return ok(xs)
+}
+
+pub fn core_runtime_headers() -> Result(List(Bytes), Int) {
+    var xs = try list_new(Bytes, 1)
+    _ = try list_push(inout xs, "rain_rt_core.h")
+    return ok(xs)
+}
+
+pub fn core_runtime_srcs() -> Result(List(Bytes), Int) {
+    var xs = try list_new(Bytes, 3)
+    _ = try list_push(inout xs, "rain_rt_core.c")
+    _ = try list_push(inout xs, "rain_rt_float.c")
+    _ = try list_push(inout xs, "rain_rt_json.c")
+    return ok(xs)
+}
+
+pub fn os_runtime_headers() -> Result(List(Bytes), Int) {
+    var xs = try list_new(Bytes, 2)
+    _ = try list_push(inout xs, "rain_rt.h")
+    _ = try list_push(inout xs, "rain_rt_internal.h")
+    return ok(xs)
+}
+
+pub fn os_runtime_srcs() -> Result(List(Bytes), Int) {
+    var xs = try list_new(Bytes, 9)
+    _ = try list_push(inout xs, "rain_rt_cap.c")
+    _ = try list_push(inout xs, "rain_rt_cown.c")
+    _ = try list_push(inout xs, "rain_rt_fiber_ctx.c")
+    _ = try list_push(inout xs, "rain_rt_fiber.c")
+    _ = try list_push(inout xs, "rain_rt_sim.c")
+    _ = try list_push(inout xs, "rain_rt_sys.c")
+    _ = try list_push(inout xs, "rain_rt_os.c")
+    _ = try list_push(inout xs, "rain_rt_proc.c")
+    _ = try list_push(inout xs, "rain_rt_signal.c")
+    return ok(xs)
+}
+
+pub fn wasm_runtime_headers() -> Result(List(Bytes), Int) {
+    var xs = try list_new(Bytes, 1)
+    _ = try list_push(inout xs, "rain_rt_wasm.h")
+    return ok(xs)
+}
+
+pub fn wasm_runtime_srcs() -> Result(List(Bytes), Int) {
+    var xs = try list_new(Bytes, 2)
+    _ = try list_push(inout xs, "rain_rt_wasm.c")
+    _ = try list_push(inout xs, "rain_rt_wasm_cap.c")
+    return ok(xs)
+}
+
+pub fn is_valid_target(t: read Bytes) -> Bool {
+    return bytes_eq(read t, "native") or bytes_eq(read t, "wasm32-wasip1") or bytes_eq(read t, "wasm32-unknown-unknown")
+}
+
+pub fn is_wasm_target(t: read Bytes) -> Bool {
+    return bytes_eq(read t, "wasm32-wasip1") or bytes_eq(read t, "wasm32-unknown-unknown")
+}
+
+pub fn is_valid_cpu(c: read Bytes) -> Bool {
+    return bytes_eq(read c, "generic") or bytes_eq(read c, "native") or bytes_eq(read c, "v3")
+}
+
+pub fn platform_display() -> Bytes with Env {
+    let p = env_platform()
+    if bytes_eq(read p, "macos-aarch64") {
+        return "darwin-arm64"
+    }
+    if bytes_eq(read p, "macos-x86_64") {
+        return "darwin-x86_64"
+    }
+    return p
+}
+
+pub fn is_macos() -> Bool with Env {
+    let p = env_platform()
+    return bytes_eq(read p, "macos-aarch64") or bytes_eq(read p, "macos-x86_64")
+}
+
+pub fn is_linux() -> Bool with Env {
+    let p = env_platform()
+    return bytes_eq(read p, "linux-x86_64") or bytes_eq(read p, "linux-aarch64")
+}
+
+pub fn is_x86_64() -> Bool with Env {
+    let p = env_platform()
+    return bytes_eq(read p, "linux-x86_64") or bytes_eq(read p, "macos-x86_64")
+}
+
+pub fn is_arm64() -> Bool with Env {
+    let p = env_platform()
+    return bytes_eq(read p, "macos-aarch64") or bytes_eq(read p, "linux-aarch64")
+}
+
+pub fn version_string() -> Result(Bytes, Int) with Env {
+    var b = try buf_new(48)
+    try buf_append_slice(inout b, str_slice("rain "))
+    try buf_append_bytes(inout b, RAIN_VERSION)
+    try buf_append_slice(inout b, str_slice(" ("))
+    let pd = platform_display()
+    try buf_append_bytes(inout b, read pd)
+    try buf_push_byte(inout b, 41)
+    return bytes_from_slice(try buf_slice(read b, 0, buf_len(read b)))
+}

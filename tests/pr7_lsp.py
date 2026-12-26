@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory
 
 from pr5_lsp import ROOT, event, inspect, request, stdio
 
-sys.path.insert(0, str(ROOT / "tools"))
-import rain
+sys.path.insert(0, str(ROOT / "tests"))
+import _rain_test_util as rain
 
 
 def initialization(workspace):
@@ -263,7 +263,7 @@ def check_members(cli, env, workspace):
 
 
 def main():
-    cli = [sys.executable, "-B", str(ROOT / "tools/rain.py")]
+    cli = [str(ROOT / "bin/rain")]
     with TemporaryDirectory(prefix="rain-pr7-lsp-") as tmp:
         root = Path(tmp).resolve()
         env = dict(os.environ, RAIN_CACHE_DIR=os.getenv("RAIN_CACHE_DIR", str(root / "cache")),

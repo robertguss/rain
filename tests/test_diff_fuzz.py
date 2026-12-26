@@ -9,10 +9,10 @@ import tempfile
 from typing import List, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "tools"))
+sys.path.insert(0, str(REPO_ROOT / "tests"))
 sys.path.insert(0, str(REPO_ROOT / "tests"))
 
-import rain as rain_cli
+import _rain_test_util as rain_cli
 import ref_eval
 
 

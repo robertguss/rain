@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Tuple
 sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN = REPO / "tools" / "rain.py"
+RAIN = REPO / "bin" / "rain"
 
 MEASURE_C_SRC = """#define _DARWIN_C_SOURCE
 #define _DEFAULT_SOURCE
@@ -189,8 +189,8 @@ def bench_compiler(
     env: Dict[str, str],
     runs: int,
 ) -> List[Dict[str, Any]]:
-    sys.path.insert(0, str(REPO / "tools"))
-    import rain
+    sys.path.insert(0, str(REPO / "tests"))
+    import _rain_test_util as rain
 
     results: List[Dict[str, Any]] = []
     for label, rel in [
@@ -199,13 +199,11 @@ def bench_compiler(
     ]:
         src = (REPO / rel).resolve()
         order, deps_map = rain.collect_module_order(src)
-        pinned: set[str] = set()
         ifaces: Dict[pathlib.Path, pathlib.Path] = {}
         for mod in order:
             if mod != src:
                 dep_list = [(ifaces[d], "") for d in deps_map[mod]]
-                ipath, _ = rain.ensure_iface(rainc, cache_dir, mod, dep_list, pinned)
-                ifaces[mod] = ipath
+                ifaces[mod] = rain.ensure_iface(rainc, cache_dir, mod, dep_list)
         cmd = [str(rainc), "check", "--json"]
         for d in deps_map[src]:
             cmd += ["-I", str(ifaces[d])]
@@ -239,7 +237,7 @@ def bench_wuffs_vs_c(
     rain_src.write_text(WUFFS_RAIN_SRC, encoding="utf-8")
     c_src.write_text(WUFFS_C_SRC, encoding="utf-8")
     run_checked(
-        [sys.executable, "-B", str(RAIN), "build", "--release", str(rain_src), "-o", str(rain_bin)],
+        [str(RAIN), "build", "--release", str(rain_src), "-o", str(rain_bin)],
         env,
     )
     cc = os.environ.get("RAIN_CC", "clang")
@@ -292,7 +290,7 @@ def bench_runtime_cases(
     for name, rel, args, want in cases:
         exe = tmp / name
         run_checked(
-            [sys.executable, "-B", str(RAIN), "build", "--release", rel, "-o", str(exe)],
+            [str(RAIN), "build", "--release", rel, "-o", str(exe)],
             env,
         )
         built.append((name, rel, exe, args, want))
@@ -335,8 +333,8 @@ def main() -> int:
         tmp = pathlib.Path(td)
         cache_dir = pathlib.Path(env["RAIN_CACHE_DIR"]) if "RAIN_CACHE_DIR" in env else tmp / "c"
         env["RAIN_CACHE_DIR"] = str(cache_dir)
-        sys.path.insert(0, str(REPO / "tools"))
-        import rain
+        sys.path.insert(0, str(REPO / "tests"))
+        import _rain_test_util as rain
 
         helper = build_measure_helper(tmp, env)
         rainc = rain.ensure_rainc(cache_dir, sanitize=False)

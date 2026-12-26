@@ -133,7 +133,7 @@ int main(void) {
 
 
 def check_native(source, env):
-    driver = runpy.run_path(str(RAIN_CLI))
+    sys.path.insert(0, str(RAIN_CLI.parents[1] / "tests")); import _rain_test_util as _rtu; driver = vars(_rtu)
     compiler = driver["ensure_rainc"](driver["cache_root"]())
     generated = source.with_suffix(".c")
     binary = source.with_suffix("")
@@ -160,7 +160,7 @@ def main():
         source.write_text(MOCK)
         env = {"RAIN_CHECK_LEAKS": "1", "ASAN_OPTIONS": "detect_stack_use_after_return=1",
                "UBSAN_OPTIONS": "halt_on_error=1"}
-        cmd = [sys.executable, str(RAIN_CLI)]
+        cmd = [str(RAIN_CLI)]
         tested = run_cmd(cmd + ["test", "--sanitize", "--json", str(source)], env)
         assert tested.returncode == 0 and json.loads(tested.stdout)["passed"] == 3, tested
         tested = run_cmd(cmd + ["sim", "--seeds", "12", "--sanitize", "--json", str(source)], env)

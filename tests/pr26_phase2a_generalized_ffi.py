@@ -13,13 +13,12 @@ sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-if str(ROOT / "tools") not in sys.path:
-    sys.path.insert(0, str(ROOT / "tools"))
+if str(ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests"))
 
-import rain as rain_cli
-import rain_pkg
+import _rain_test_util as rain_cli
 
-CLI = [sys.executable, "-B", str(ROOT / "tools" / "rain.py")]
+CLI = [str(ROOT / "bin" / "rain")]
 
 
 def make_env(cache_dir: pathlib.Path) -> dict:
@@ -1068,19 +1067,45 @@ def build_synthetic_macho64_with_objc_load() -> bytes:
 
 def test_manifests_native_init_macho_and_platforms(td: pathlib.Path, env: dict) -> None:
     macho_bytes = build_synthetic_macho64_with_objc_load()
-    strict_failed = False
-    try:
-        rain_cli.audit_macho_object(
-            macho_bytes, "objc_shim", {"c_exported"}, allow_san=False, profile="strict"
-        )
-    except SystemExit:
-        strict_failed = True
-    assert strict_failed, "strict profile failed to reject Mach-O __objc_nlclslist (+load)"
-
-    defined = rain_cli.audit_macho_object(
-        macho_bytes, "objc_shim", {"c_exported"}, allow_san=False, profile="native_init"
+    macho_dir = td / "macho_probe"
+    macho_dir.mkdir()
+    ar_name = b"objc.o/".ljust(16, b" ")
+    ar_hdr = (
+        ar_name
+        + b"0".ljust(12, b" ")
+        + b"0".ljust(6, b" ")
+        + b"0".ljust(6, b" ")
+        + b"100644".ljust(8, b" ")
+        + str(len(macho_bytes)).encode("ascii").ljust(10, b" ")
+        + b"`\n"
     )
-    assert "c_exported" in defined
+    ar_bytes = b"!<arch>\n" + ar_hdr + macho_bytes + (b"\n" if len(macho_bytes) % 2 else b"")
+    (macho_dir / "libobjc.a").write_bytes(ar_bytes)
+    (macho_dir / "probe.rain").write_text(
+        "module MachOProbe\n"
+        "extern fn c_exported() -> Int with Ffi\n"
+        "fn main() -> Int { handle Ffi with AuditedFfi { return c_exported() } }\n"
+    )
+    m_spec = {
+        "libraries": [
+            {
+                "name": "objc_shim",
+                "profile": "strict",
+                "archive": "libobjc.a",
+                "sha256": hashlib.sha256(ar_bytes).hexdigest(),
+                "symbols": ["c_exported"],
+            }
+        ]
+    }
+    (macho_dir / "rain.ffi.json").write_text(json.dumps(m_spec, indent=2) + "\n")
+    r_m_strict = run_rain(env, macho_dir, "build", macho_dir / "probe.rain")
+    assert r_m_strict.returncode != 0 and (
+        "__objc_nlclslist" in r_m_strict.stderr or "forbidden" in r_m_strict.stderr
+    ), f"strict profile failed to reject Mach-O __objc_nlclslist (+load): {r_m_strict.stderr}"
+    m_spec["libraries"][0]["profile"] = "native_init"
+    (macho_dir / "rain.ffi.json").write_text(json.dumps(m_spec, indent=2) + "\n")
+    r_m_init = run_rain(env, macho_dir, "build", macho_dir / "probe.rain")
+    assert "__objc_nlclslist" not in r_m_init.stderr, r_m_init.stderr
 
     root_app = td / "root_init_app"
     (root_app / "src").mkdir(parents=True)
@@ -1234,7 +1259,15 @@ def test_manifests_native_init_macho_and_platforms(td: pathlib.Path, env: dict) 
         + "\n"
     )
     assert run_rain(env, objc_pkg, "ffi", "pin").returncode == 0
-    h1 = rain_pkg.hash_pkg_tree(objc_pkg)
+    lock_wrap = td / "objc_lock_wrap"
+    (lock_wrap / "src").mkdir(parents=True)
+    (lock_wrap / "rain.toml").write_text(
+        '[package]\nname = "objc_lock_wrap"\nsrc_dir = "src"\n\n'
+        '[dependencies]\nobjc_pkg = { path = "../objc_pkg" }\n'
+    )
+    (lock_wrap / "src" / "main.rain").write_text("module Main\nfn main() -> Int { return 0 }\n")
+    assert run_rain(env, lock_wrap, "lock").returncode == 0
+    h1 = (lock_wrap / "rain.lock").read_text()
     (objc_pkg / "mac_shim.m").write_text(
         "#include <CoreFoundation/CoreFoundation.h>\n"
         "#include <stdint.h>\n"
@@ -1243,8 +1276,9 @@ def test_manifests_native_init_macho_and_platforms(td: pathlib.Path, env: dict) 
         "    return (int64_t)CFStringGetLength(s);\n"
         "}\n"
     )
-    h2 = rain_pkg.hash_pkg_tree(objc_pkg)
-    assert h1 != h2, "rain_pkg.hash_pkg_tree must track .m Objective-C build inputs"
+    assert run_rain(env, lock_wrap, "lock").returncode == 0
+    h2 = (lock_wrap / "rain.lock").read_text()
+    assert h1 != h2, "rain lock must track .m Objective-C build inputs"
     assert run_rain(env, objc_pkg, "ffi", "pin").returncode == 0
 
     mac_aud = run_rain(env, objc_pkg, "audit", "--json", objc_pkg / "src" / "app.rain")

@@ -1403,7 +1403,7 @@ def render_home_body(
         "and <code>docs/AGENT_SPEC.md</code> for the low-token AI agent contract.</p>"
         '<div class="pillars-grid">'
         '<article class="pillar"><h3>Zero-dependency C17 compiler and runtime</h3>'
-        "<p>Upfront bounded arena compilation via Python 3 + Clang driver into one global "
+        "<p>Upfront bounded arena compilation via native Rain CLI + Clang into one global "
         "content-addressed LRU cache, leaving zero bytes of per-repository build bloat.</p>"
         f'<p class="pillar-metric">{metrics["src_loc"]} LOC across {metrics["src_files"]} '
         "C17 compiler files · 0 Bison conflicts</p></article>"

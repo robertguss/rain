@@ -42,6 +42,6 @@ Rain adapts [TigerBeetle's TigerStyle](https://github.com/tigerbeetle/tigerbeetl
 `tests/run_all.py` (`audit_tiger_style` and `audit_zero_comments`) enforces objective rules automatically:
 1. Every C function in `src/` and `runtime/` is `<= 70` lines.
 2. Every line across `src/`, `runtime/`, `grammar/`, `tools/`, `site/`, and `formal/*.py` is `<= 100` columns, with zero compound `assert(a && b)` statements in `src/` and `runtime/`.
-3. Zero code comments across `src/`, `runtime/`, `tools/`, `grammar/` (excluding `reject/` fixtures), `formal/`, `examples/`, `std/`, `benchmarks/`, `site/`, and `tests/`, plus `rain format --check --forbid-comments` across all tracked `.rain` files.
+3. Zero code comments across `src/`, `runtime/`, `cli/`, `tools/`, `grammar/` (excluding `reject/` fixtures), `formal/`, `examples/`, `std/`, `benchmarks/`, `site/`, and `tests/`, plus `rain format --check --forbid-comments` across all tracked `.rain` files.
 4. Zero compiler warnings under `-std=c17 -Wall -Wextra -Werror` and clean execution under ASan + UBSan.
 5. Zero bytes of build artifacts left in the repository.

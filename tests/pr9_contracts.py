@@ -8,7 +8,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = [sys.executable, "-B", str(ROOT / "tools" / "rain.py")]
+CLI = [str(ROOT / "bin" / "rain")]
 
 
 def run_json(*args):

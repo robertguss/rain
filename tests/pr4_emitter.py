@@ -7,7 +7,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-import rain
+import _rain_test_util as rain
 
 
 SOURCE = r'''module EmitterChecks

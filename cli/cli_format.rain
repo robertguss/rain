@@ -1,0 +1,1126 @@
+module CliFormat
+
+import CliLayout
+import CliPkg
+import CliUtil
+import std.Sort
+import std.Utf8
+
+pub const TK_NL: Int = 1
+pub const TK_COMMENT: Int = 2
+pub const TK_CHAR: Int = 3
+pub const TK_STR: Int = 4
+pub const TK_INT: Int = 5
+pub const TK_FLOAT: Int = 6
+pub const TK_KW: Int = 7
+pub const TK_UPPER: Int = 8
+pub const TK_LOWER: Int = 9
+pub const TK_OP: Int = 10
+pub const TK_PUNCT: Int = 11
+
+pub struct FmtTok {
+    kind: Int,
+    val: Bytes
+}
+
+fn is_keyword(w: read Bytes) -> Bool {
+    return bytes_eq(read w, "module") or bytes_eq(read w, "import") or bytes_eq(read w, "pub") or bytes_eq(read w, "export") or bytes_eq(read w, "value") or bytes_eq(read w, "linear") or bytes_eq(read w, "arena") or bytes_eq(read w, "struct") or bytes_eq(read w, "enum") or bytes_eq(read w, "const") or bytes_eq(read w, "trait") or bytes_eq(read w, "impl") or bytes_eq(read w, "for") or bytes_eq(read w, "in") or bytes_eq(read w, "derive") or bytes_eq(read w, "extern") or bytes_eq(read w, "fn") or bytes_eq(read w, "test") or bytes_eq(read w, "let") or bytes_eq(read w, "var") or bytes_eq(read w, "if") or bytes_eq(read w, "else") or bytes_eq(read w, "while") or bytes_eq(read w, "break") or bytes_eq(read w, "continue") or bytes_eq(read w, "match") or bytes_eq(read w, "return") or bytes_eq(read w, "try") or bytes_eq(read w, "with") or bytes_eq(read w, "close") or bytes_eq(read w, "defer") or bytes_eq(read w, "errdefer") or bytes_eq(read w, "when") or bytes_eq(read w, "cown") or bytes_eq(read w, "retry") or bytes_eq(read w, "yield") or bytes_eq(read w, "isolate") or bytes_eq(read w, "handle") or bytes_eq(read w, "scope") or bytes_eq(read w, "spawn") or bytes_eq(read w, "read") or bytes_eq(read w, "inout") or bytes_eq(read w, "take") or bytes_eq(read w, "ok") or bytes_eq(read w, "err") or bytes_eq(read w, "true") or bytes_eq(read w, "false") or bytes_eq(read w, "and") or bytes_eq(read w, "or") or bytes_eq(read w, "not")
+}
+
+fn is_bin_op(v: read Bytes) -> Bool {
+    return bytes_eq(read v, "->") or bytes_eq(read v, "=>") or bytes_eq(read v, "==") or bytes_eq(read v, "!=") or bytes_eq(read v, "<=") or bytes_eq(read v, ">=") or bytes_eq(read v, "+%") or bytes_eq(read v, "-%") or bytes_eq(read v, "*%") or bytes_eq(read v, "+=") or bytes_eq(read v, "-=") or bytes_eq(read v, "+%=") or bytes_eq(read v, "-%=") or bytes_eq(read v, "<<") or bytes_eq(read v, ">>") or bytes_eq(read v, "..") or bytes_eq(read v, "=") or bytes_eq(read v, "<") or bytes_eq(read v, ">") or bytes_eq(read v, "+") or bytes_eq(read v, "*") or bytes_eq(read v, "/") or bytes_eq(read v, "%") or bytes_eq(read v, "&") or bytes_eq(read v, "|") or bytes_eq(read v, "^") or bytes_eq(read v, "and") or bytes_eq(read v, "or")
+}
+
+fn is_unary_prev(v: read Bytes) -> Bool {
+    return bytes_len(read v) == 0 or bytes_eq(read v, "(") or bytes_eq(read v, "[") or bytes_eq(read v, ",") or bytes_eq(read v, ":") or bytes_eq(read v, ";") or bytes_eq(read v, "=") or bytes_eq(read v, "==") or bytes_eq(read v, "!=") or bytes_eq(read v, "<=") or bytes_eq(read v, ">=") or bytes_eq(read v, "=>") or bytes_eq(read v, "+%") or bytes_eq(read v, "-%") or bytes_eq(read v, "*%") or bytes_eq(read v, "+=") or bytes_eq(read v, "-=") or bytes_eq(read v, "+%=") or bytes_eq(read v, "-%=") or bytes_eq(read v, "<<") or bytes_eq(read v, ">>") or bytes_eq(read v, "..") or bytes_eq(read v, "<") or bytes_eq(read v, ">") or bytes_eq(read v, "+") or bytes_eq(read v, "-") or bytes_eq(read v, "*") or bytes_eq(read v, "/") or bytes_eq(read v, "%") or bytes_eq(read v, "&") or bytes_eq(read v, "|") or bytes_eq(read v, "^") or bytes_eq(read v, "~") or bytes_eq(read v, "return") or bytes_eq(read v, "yield") or bytes_eq(read v, "try") or bytes_eq(read v, "else") or bytes_eq(read v, "and") or bytes_eq(read v, "or") or bytes_eq(read v, "not") or bytes_eq(read v, "{")
+}
+
+fn is_block_kw(v: read Bytes) -> Bool {
+    return bytes_eq(read v, "fn") or bytes_eq(read v, "trait") or bytes_eq(read v, "impl") or bytes_eq(read v, "handle") or bytes_eq(read v, "match") or bytes_eq(read v, "if") or bytes_eq(read v, "while") or bytes_eq(read v, "for") or bytes_eq(read v, "with") or bytes_eq(read v, "when") or bytes_eq(read v, "scope") or bytes_eq(read v, "spawn") or bytes_eq(read v, "defer") or bytes_eq(read v, "errdefer") or bytes_eq(read v, "isolate")
+}
+
+fn is_digit(c: Int) -> Bool {
+    return c >= 48 and c <= 57
+}
+
+fn is_hex(c: Int) -> Bool {
+    return is_digit(c) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+}
+
+fn is_alpha(c: Int) -> Bool {
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+}
+
+fn is_alnum(c: Int) -> Bool {
+    return is_alpha(c) or is_digit(c)
+}
+
+fn is_punct_byte(c: Int) -> Bool {
+    return c == 123 or c == 125 or c == 40 or c == 41 or c == 91 or c == 93 or c == 44 or c == 58 or c == 59 or c == 46 or c == 61 or c == 60 or c == 62 or c == 43 or c == 45 or c == 42 or c == 47 or c == 37 or c == 38 or c == 124 or c == 94 or c == 126
+}
+
+fn is_two_op(a: Int, b: Int) -> Bool {
+    return (a == 45 and b == 62) or (a == 61 and b == 62) or (a == 61 and b == 61) or (a == 33 and b == 61) or (a == 60 and b == 61) or (a == 62 and b == 61) or (a == 43 and b == 37) or (a == 45 and b == 37) or (a == 42 and b == 37) or (a == 43 and b == 61) or (a == 45 and b == 61) or (a == 60 and b == 60) or (a == 62 and b == 62) or (a == 46 and b == 46)
+}
+
+fn is_all_upper_with_underscore(s: read Bytes) -> Bool {
+    let n = bytes_len(read s)
+    var has_us = false
+    var has_alpha = false
+    var i = 0
+    while i < n {
+        let c = s[i]
+        if c == 95 {
+            has_us = true
+        } else if c >= 97 and c <= 122 {
+            return false
+        } else if c >= 65 and c <= 90 {
+            has_alpha = true
+        }
+        i += 1
+    }
+    return has_us and has_alpha
+}
+
+pub struct TokResult {
+    ok_res: Bool,
+    err_msg: Bytes,
+    tokens: List(FmtTok)
+}
+
+fn tok_err(msg: read Bytes) -> Result(TokResult, Int) {
+    return ok(TokResult { ok_res: false, err_msg: try bytes_clone(read msg), tokens: try list_new(FmtTok, 1) })
+}
+
+pub fn tokenize_rain(src: read Bytes, forbid_comments: Bool) -> Result(TokResult, Int) {
+    var tokens = try list_new(FmtTok, 64)
+    let n = bytes_len(read src)
+    var i = 0
+    while i < n {
+        let c = src[i]
+        if c == 32 or c == 9 or c == 13 {
+            i += 1
+            continue
+        }
+        if c == 10 {
+            let tlen = list_len(read tokens)
+            if tlen > 0 and tokens[tlen - 1].kind != TK_NL {
+                _ = try list_push(inout tokens, FmtTok { kind: TK_NL, val: "\n" })
+            }
+            i += 1
+            continue
+        }
+        if c == 35 {
+            return tok_err("Rain forbids '#' comments")
+        }
+        if c == 47 and i + 1 < n and src[i + 1] == 47 {
+            if forbid_comments {
+                return tok_err("comments are forbidden under --forbid-comments")
+            }
+            var j = i
+            while j < n and src[j] != 10 {
+                j += 1
+            }
+            let raw_c0 = try CliUtil.bytes_sub(read src, i + 2, j)
+            let raw_c = try CliUtil.bytes_trim(read raw_c0)
+            let norm_c = if bytes_len(read raw_c) > 0 {
+                yield try CliUtil.concat2("// ", read raw_c)
+            } else {
+                yield "//"
+            }
+            _ = try list_push(inout tokens, FmtTok { kind: TK_COMMENT, val: norm_c })
+            i = j
+            continue
+        }
+        if c == 47 and i + 1 < n and src[i + 1] == 42 {
+            return tok_err("Rain forbids '/*' block comments")
+        }
+        if c == 45 and i + 1 < n and src[i + 1] == 45 {
+            return tok_err("Rain forbids '--' comments")
+        }
+        if c == 39 {
+            var j = i + 1
+            if j < n and src[j] == 92 {
+                j += 2
+            } else if j < n {
+                j += 1
+            }
+            if j >= n or src[j] != 39 {
+                return tok_err("unterminated char literal")
+            }
+            j += 1
+            let lit = try CliUtil.bytes_sub(read src, i, j)
+            _ = try list_push(inout tokens, FmtTok { kind: TK_CHAR, val: lit })
+            i = j
+            continue
+        }
+        if c == 34 {
+            var j = i + 1
+            var closed = false
+            while j < n {
+                if src[j] == 92 and j + 1 < n {
+                    j += 2
+                    continue
+                }
+                if src[j] == 34 {
+                    j += 1
+                    closed = true
+                    break
+                }
+                j += 1
+            }
+            if not closed {
+                return tok_err("unterminated string literal")
+            }
+            let lit = try CliUtil.bytes_sub(read src, i, j)
+            _ = try list_push(inout tokens, FmtTok { kind: TK_STR, val: lit })
+            i = j
+            continue
+        }
+        if is_digit(c) {
+            if c == 48 and i + 1 < n and (src[i + 1] == 120 or src[i + 1] == 88) {
+                var j = i + 2
+                while j < n and is_hex(src[j]) {
+                    j += 1
+                }
+                let lit = try CliUtil.bytes_sub(read src, i, j)
+                _ = try list_push(inout tokens, FmtTok { kind: TK_INT, val: lit })
+                i = j
+                continue
+            }
+            var j = i + 1
+            while j < n and is_digit(src[j]) {
+                j += 1
+            }
+            var is_flt = false
+            if j <= n - 2 and src[j] == 46 and is_digit(src[j + 1]) {
+                is_flt = true
+                j += 1
+                while j < n and is_digit(src[j]) {
+                    j += 1
+                }
+            }
+            if j < n and (src[j] == 101 or src[j] == 69) {
+                is_flt = true
+                j += 1
+                if j < n and (src[j] == 43 or src[j] == 45) {
+                    j += 1
+                }
+                while j < n and is_digit(src[j]) {
+                    j += 1
+                }
+            }
+            let lit = try CliUtil.bytes_sub(read src, i, j)
+            let tk = if is_flt {
+                yield TK_FLOAT
+            } else {
+                yield TK_INT
+            }
+            _ = try list_push(inout tokens, FmtTok { kind: tk, val: lit })
+            i = j
+            continue
+        }
+        if is_alpha(c) or c == 95 {
+            var j = i + 1
+            while j < n and (is_alnum(src[j]) or src[j] == 95) {
+                j += 1
+            }
+            let word = try CliUtil.bytes_sub(read src, i, j)
+            let tk = if is_keyword(read word) {
+                yield TK_KW
+            } else if c >= 65 and c <= 90 {
+                yield TK_UPPER
+            } else {
+                yield TK_LOWER
+            }
+            _ = try list_push(inout tokens, FmtTok { kind: tk, val: word })
+            i = j
+            continue
+        }
+        if i <= n - 3 and (src[i] == 43 or src[i] == 45) and src[i + 1] == 37 and src[i + 2] == 61 {
+            let three = try CliUtil.bytes_sub(read src, i, i + 3)
+            _ = try list_push(inout tokens, FmtTok { kind: TK_OP, val: three })
+            i += 3
+            continue
+        }
+        if i <= n - 2 and is_two_op(src[i], src[i + 1]) {
+            let two = try CliUtil.bytes_sub(read src, i, i + 2)
+            _ = try list_push(inout tokens, FmtTok { kind: TK_OP, val: two })
+            i += 2
+            continue
+        }
+        if is_punct_byte(c) {
+            let one = try CliUtil.bytes_sub(read src, i, i + 1)
+            _ = try list_push(inout tokens, FmtTok { kind: TK_PUNCT, val: one })
+            i += 1
+            continue
+        }
+        return tok_err("illegal character in Rain source")
+    }
+    let fin_len = list_len(read tokens)
+    if fin_len > 0 and tokens[fin_len - 1].kind == TK_NL {
+        _ = list_pop(inout tokens)
+    }
+    return ok(TokResult { ok_res: true, err_msg: "", tokens: tokens })
+}
+
+fn render_inline(toks: read List(FmtTok)) -> Result(Bytes, Int) {
+    var out = try buf_new(128)
+    var prev_prev_val: Bytes = ""
+    var prev_val: Bytes = ""
+    var prev_kind = 0
+    var in_clos_params = false
+    var clos_open_just_now = false
+    let n = list_len(read toks)
+    var idx = 0
+    while idx < n {
+        let kind = toks[idx].kind
+        let val = try bytes_clone(read toks[idx].val)
+        if kind == TK_NL {
+            idx += 1
+            continue
+        }
+        if kind == TK_COMMENT {
+            if buf_len(read out) > 0 {
+                try buf_append_slice(inout out, str_slice("  "))
+            }
+            try buf_append_bytes(inout out, read val)
+            prev_val = val
+            prev_kind = kind
+            idx += 1
+            continue
+        }
+        if buf_len(read out) == 0 {
+            try buf_append_bytes(inout out, read val)
+            if bytes_eq(read val, "|") {
+                var nxt_is_bar = false
+                if idx + 1 < n {
+                    nxt_is_bar = bytes_eq(read toks[idx + 1].val, "|")
+                }
+                if nxt_is_bar {
+                    clos_open_just_now = true
+                } else {
+                    in_clos_params = true
+                    clos_open_just_now = true
+                }
+            }
+            prev_val = val
+            prev_kind = kind
+            idx += 1
+            continue
+        }
+        var need_space = true
+        if clos_open_just_now {
+            need_space = false
+            clos_open_just_now = false
+            if bytes_eq(read val, "|") and not in_clos_params {
+                try buf_append_bytes(inout out, read val)
+                prev_prev_val = prev_val
+                prev_val = val
+                prev_kind = kind
+                idx += 1
+                continue
+            }
+        } else if in_clos_params and bytes_eq(read val, "|") {
+            need_space = false
+            in_clos_params = false
+        } else if not in_clos_params and bytes_eq(read val, "|") and is_unary_prev(read prev_val) {
+            need_space = not bytes_eq(read prev_val, "(") and not bytes_eq(read prev_val, "[")
+            var nxt_is_bar = false
+            if idx + 1 < n {
+                nxt_is_bar = bytes_eq(read toks[idx + 1].val, "|")
+            }
+            if not nxt_is_bar {
+                in_clos_params = true
+            }
+            clos_open_just_now = true
+        } else if bytes_eq(read prev_val, "-") and (bytes_eq(read val, "-") or bytes_eq(read val, "-=") or bytes_eq(read val, "-%") or bytes_eq(read val, "-%=")) {
+            need_space = true
+        } else if bytes_eq(read val, ")") or bytes_eq(read val, "]") or bytes_eq(read val, ",") or bytes_eq(read val, ".") or bytes_eq(read val, ":") or bytes_eq(read val, ";") {
+            need_space = false
+        } else if bytes_eq(read prev_val, "(") or bytes_eq(read prev_val, "[") or bytes_eq(read prev_val, ".") or bytes_eq(read prev_val, "~") {
+            need_space = false
+        } else if bytes_eq(read val, "(") {
+            need_space = bytes_eq(read prev_val, "when") or bytes_eq(read prev_val, "if") or bytes_eq(read prev_val, "while") or bytes_eq(read prev_val, "return") or bytes_eq(read prev_val, "yield") or bytes_eq(read prev_val, "try") or bytes_eq(read prev_val, "else") or bytes_eq(read prev_val, "and") or bytes_eq(read prev_val, "or") or bytes_eq(read prev_val, "not") or bytes_eq(read prev_val, ":") or bytes_eq(read prev_val, ",") or bytes_eq(read prev_val, ";") or is_bin_op(read prev_val) or bytes_eq(read prev_val, "-")
+        } else if bytes_eq(read val, "[") {
+            var is_mode_reg_close = false
+            if bytes_eq(read prev_val, "]") and idx >= 4 {
+                if (bytes_eq(read toks[idx - 4].val, "read") or bytes_eq(read toks[idx - 4].val, "inout")) and bytes_eq(read toks[idx - 3].val, "[") {
+                    is_mode_reg_close = true
+                }
+            }
+            if is_mode_reg_close {
+                need_space = true
+            } else if prev_kind == TK_LOWER or prev_kind == TK_UPPER or prev_kind == TK_STR or bytes_eq(read prev_val, ")") or bytes_eq(read prev_val, "]") or bytes_eq(read prev_val, "(") or bytes_eq(read prev_val, "[") {
+                need_space = false
+            } else if (bytes_eq(read prev_val, "read") or bytes_eq(read prev_val, "inout")) and idx <= n - 4 and toks[idx + 1].kind == TK_LOWER and bytes_eq(read toks[idx + 2].val, "]") and not bytes_eq(read toks[idx + 3].val, ",") and not bytes_eq(read toks[idx + 3].val, ")") {
+                need_space = false
+            } else {
+                need_space = true
+            }
+        } else if bytes_eq(read val, "{") {
+            need_space = true
+        } else if bytes_eq(read prev_val, "{") {
+            need_space = not bytes_eq(read val, "}")
+        } else if bytes_eq(read val, "}") {
+            need_space = not bytes_eq(read prev_val, "{")
+        } else if bytes_eq(read prev_val, "-") and is_unary_prev(read prev_prev_val) {
+            need_space = false
+        } else if bytes_eq(read val, "-") and is_unary_prev(read prev_val) {
+            need_space = not bytes_eq(read prev_val, "(") and not bytes_eq(read prev_val, "[")
+        }
+        if need_space {
+            try buf_push_byte(inout out, 32)
+        }
+        try buf_append_bytes(inout out, read val)
+        prev_prev_val = prev_val
+        prev_val = val
+        prev_kind = kind
+        idx += 1
+    }
+    return CliUtil.buf_to_bytes(read out)
+}
+
+fn buf_has_val(buf: read List(FmtTok), needle: read Bytes) -> Bool {
+    var i = 0
+    while i < list_len(read buf) {
+        if bytes_eq(read buf[i].val, read needle) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn is_inline_brace(buf: read List(FmtTok), depth: Int, paren_depth: Int) -> Bool {
+    let n = list_len(read buf)
+    if depth == 0 or n == 0 {
+        return false
+    }
+    if paren_depth > 0 {
+        return true
+    }
+    if bytes_eq(read buf[0].val, "else") {
+        return false
+    }
+    var i = 0
+    var has_upper = false
+    while i < n {
+        if is_block_kw(read buf[i].val) or bytes_eq(read buf[i].val, "|") {
+            return false
+        }
+        if buf[i].kind == TK_UPPER {
+            has_upper = true
+        }
+        i += 1
+    }
+    if n >= 2 and bytes_eq(read buf[n - 2].val, ".") {
+        return false
+    }
+    let last_kind = buf[n - 1].kind
+    if bytes_eq(read buf[n - 1].val, ")") and has_upper {
+        var bal = 0
+        var idx = n - 1
+        while idx >= 0 and idx < n {
+            if bytes_eq(read buf[idx].val, ")") {
+                bal = match add_checked(bal, 1) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return false
+                    }
+                }
+            } else if bytes_eq(read buf[idx].val, "(") {
+                bal = match sub_checked(bal, 1) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return false
+                    }
+                }
+                if bal == 0 {
+                    return idx > 0 and buf[idx - 1].kind == TK_UPPER
+                }
+            }
+            idx -= 1
+        }
+        return false
+    }
+    if last_kind != TK_UPPER {
+        return false
+    }
+    if is_all_upper_with_underscore(read buf[n - 1].val) {
+        return false
+    }
+    return true
+}
+
+const GRP_NONE: Int = 0
+const GRP_COMMENT: Int = 1
+const GRP_MODULE: Int = 2
+const GRP_IMPORT: Int = 3
+const GRP_CONST: Int = 4
+const GRP_EXTERN: Int = 5
+const GRP_DERIVE: Int = 6
+const GRP_DECL: Int = 7
+
+fn decl_group(first_kind: Int, t0: read Bytes, t1: read Bytes, t2: read Bytes) -> Int {
+    if first_kind == TK_COMMENT {
+        return GRP_COMMENT
+    }
+    if bytes_eq(read t0, "module") {
+        return GRP_MODULE
+    }
+    if bytes_eq(read t0, "import") {
+        return GRP_IMPORT
+    }
+    if bytes_eq(read t0, "const") or (bytes_eq(read t0, "pub") and bytes_eq(read t1, "const")) {
+        return GRP_CONST
+    }
+    if (bytes_eq(read t0, "extern") and bytes_eq(read t1, "fn")) or (bytes_eq(read t0, "pub") and bytes_eq(read t1, "extern") and bytes_eq(read t2, "fn")) {
+        return GRP_EXTERN
+    }
+    if bytes_eq(read t0, "derive") {
+        return GRP_DERIVE
+    }
+    return GRP_DECL
+}
+
+fn push_indented(lines: inout List(Bytes), lvl: Int, text: read Bytes) -> Result(Unit, Int) {
+    var b = try buf_new(bytes_len(read text) + 32)
+    var k = 0
+    while k < lvl and k < 256 {
+        try buf_append_slice(inout b, str_slice("    "))
+        k += 1
+    }
+    try buf_append_bytes(inout b, read text)
+    _ = try list_push(inout lines, try CliUtil.buf_to_bytes(read b))
+    return ok(())
+}
+
+struct FlushState {
+    prev_top_group: Int,
+    line_paren_indent: Int,
+    line_in_paren: Bool
+}
+
+fn flush_fmt_line(buf: inout List(FmtTok), stack: read List(Int), lines: inout List(Bytes), st: inout FlushState, next_indent: Int) -> Result(Unit, Int) {
+    let blen = list_len(read buf)
+    if blen == 0 {
+        st.line_paren_indent = next_indent
+        st.line_in_paren = next_indent > 0
+        return ok(())
+    }
+    let text = try render_inline(read buf)
+    let slen = list_len(read stack)
+    if slen == 0 and st.line_paren_indent == 0 and not st.line_in_paren {
+        let k0 = buf[0].kind
+        let t0 = try bytes_clone(read buf[0].val)
+        var t1: Bytes = ""
+        if blen > 1 {
+            t1 = try bytes_clone(read buf[1].val)
+        }
+        var t2: Bytes = ""
+        if blen > 2 {
+            t2 = try bytes_clone(read buf[2].val)
+        }
+        var grp = decl_group(k0, read t0, read t1, read t2)
+        if list_len(read lines) > 0 {
+            if st.prev_top_group != GRP_COMMENT and st.prev_top_group != GRP_DERIVE {
+                if grp == GRP_COMMENT or grp == GRP_DECL or grp == GRP_DERIVE or grp != st.prev_top_group {
+                    _ = try list_push(inout lines, "")
+                }
+            }
+        }
+        if grp == GRP_DERIVE and not bytes_eq(read buf[blen - 1].val, ")") {
+            grp = GRP_DECL
+        }
+        st.prev_top_group = grp
+    }
+    let lvl = try add_checked(slen, st.line_paren_indent)
+    try push_indented(inout lines, lvl, read text)
+    while list_len(read buf) > 0 {
+        _ = list_pop(inout buf)
+    }
+    st.line_paren_indent = next_indent
+    st.line_in_paren = next_indent > 0
+    return ok(())
+}
+
+const STK_BLOCK: Int = 1
+const STK_STRUCT: Int = 2
+const STK_CLOSURE: Int = 3
+
+pub struct FormatRes {
+    ok_res: Bool,
+    err_msg: Bytes,
+    formatted: Bytes
+}
+
+pub fn format_rain(src: read Bytes, forbid_comments: Bool) -> Result(FormatRes, Int) {
+    let sl = try bytes_slice(read src, 0, bytes_len(read src))
+    if not Utf8.is_valid(sl) {
+        return ok(FormatRes { ok_res: false, err_msg: "invalid UTF-8 in Rain source", formatted: "" })
+    }
+    let tr = try tokenize_rain(read src, forbid_comments)
+    if not tr.ok_res {
+        return ok(FormatRes { ok_res: false, err_msg: tr.err_msg, formatted: "" })
+    }
+    var lines = try list_new(Bytes, 64)
+    var buf = try list_new(FmtTok, 32)
+    var stack = try list_new(Int, 16)
+    var saved_parens = try list_new(Int, 8)
+    var paren_depth = 0
+    var inline_depth = 0
+    var st = FlushState { prev_top_group: GRP_NONE, line_paren_indent: 0, line_in_paren: false }
+    let n = list_len(read tr.tokens)
+    var i = 0
+    while i < n {
+        let kind = tr.tokens[i].kind
+        let val = try bytes_clone(read tr.tokens[i].val)
+        if kind == TK_NL {
+            if inline_depth == 0 and list_len(read buf) > 0 {
+                try flush_fmt_line(inout buf, read stack, inout lines, inout st, paren_depth)
+            }
+            i += 1
+            continue
+        }
+        if kind == TK_COMMENT and (paren_depth > 0 or inline_depth > 0) {
+            if list_len(read buf) == 0 {
+                st.line_paren_indent = paren_depth
+            }
+            _ = try list_push(inout buf, FmtTok { kind: kind, val: val })
+            try flush_fmt_line(inout buf, read stack, inout lines, inout st, paren_depth)
+            i += 1
+            continue
+        }
+        if bytes_eq(read val, "(") or bytes_eq(read val, "[") {
+            paren_depth = try add_checked(paren_depth, 1)
+            _ = try list_push(inout buf, FmtTok { kind: kind, val: val })
+            i += 1
+            continue
+        }
+        if bytes_eq(read val, ")") or bytes_eq(read val, "]") {
+            if paren_depth > 0 {
+                paren_depth -= 1
+            }
+            if list_len(read buf) == 0 {
+                st.line_paren_indent = paren_depth
+            }
+            _ = try list_push(inout buf, FmtTok { kind: kind, val: val })
+            i += 1
+            continue
+        }
+        if bytes_eq(read val, "{") {
+            let is_ml_clos = inline_depth == 0 and paren_depth > 0 and buf_has_val(read buf, "|") and i + 1 < n and tr.tokens[i + 1].kind == TK_NL
+            if is_ml_clos {
+                _ = try list_push(inout buf, FmtTok { kind: kind, val: val })
+                try flush_fmt_line(inout buf, read stack, inout lines, inout st, 0)
+                _ = try list_push(inout saved_parens, paren_depth)
+                paren_depth = 0
+                _ = try list_push(inout stack, STK_CLOSURE)
+                i += 1
+                continue
+            }
+            if inline_depth > 0 or is_inline_brace(read buf, list_len(read stack), paren_depth) {
+                inline_depth = try add_checked(inline_depth, 1)
+                _ = try list_push(inout buf, FmtTok { kind: kind, val: val })
+                i += 1
+                continue
+            }
+            let is_struct = list_len(read stack) == 0 and (buf_has_val(read buf, "struct") or buf_has_val(read buf, "enum"))
+            if is_struct and i + 1 < n and bytes_eq(read tr.tokens[i + 1].val, "}") {
+                inline_depth = try add_checked(inline_depth, 1)
+                _ = try list_push(inout buf, FmtTok { kind: kind, val: val })
+                i += 1
+                continue
+            }
+            _ = try list_push(inout buf, FmtTok { kind: kind, val: val })
+            if i + 1 < n and tr.tokens[i + 1].kind == TK_COMMENT {
+                _ = try list_push(inout buf, FmtTok { kind: tr.tokens[i + 1].kind, val: try bytes_clone(read tr.tokens[i + 1].val) })
+                i += 1
+            }
+            try flush_fmt_line(inout buf, read stack, inout lines, inout st, 0)
+            let sk = if is_struct {
+                yield STK_STRUCT
+            } else {
+                yield STK_BLOCK
+            }
+            _ = try list_push(inout stack, sk)
+            i += 1
+            continue
+        }
+        if bytes_eq(read val, "}") {
+            if inline_depth > 0 {
+                inline_depth -= 1
+                _ = try list_push(inout buf, FmtTok { kind: kind, val: val })
+                i += 1
+                continue
+            }
+            try flush_fmt_line(inout buf, read stack, inout lines, inout st, 0)
+            var popped = 0
+            if list_len(read stack) > 0 {
+                popped = match list_pop(inout stack) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+            }
+            if popped == STK_CLOSURE and list_len(read saved_parens) > 0 {
+                paren_depth = match list_pop(inout saved_parens) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+            }
+            var nxt: Bytes = ""
+            if i + 1 < n {
+                nxt = try bytes_clone(read tr.tokens[i + 1].val)
+            }
+            var nxt2: Bytes = ""
+            if i + 2 < n {
+                nxt2 = try bytes_clone(read tr.tokens[i + 2].val)
+            }
+            let keep_same = bytes_eq(read nxt, "else") or bytes_eq(read nxt, "close") or (bytes_eq(read nxt, "or") and bytes_eq(read nxt2, "when")) or (popped == STK_CLOSURE and (bytes_eq(read nxt, ")") or bytes_eq(read nxt, ",")))
+            if keep_same {
+                st.line_paren_indent = 0
+                _ = try list_push(inout buf, FmtTok { kind: kind, val: val })
+            } else {
+                try push_indented(inout lines, list_len(read stack), "}")
+            }
+            i += 1
+            continue
+        }
+        let slen = list_len(read stack)
+        if bytes_eq(read val, ",") and slen > 0 and stack[slen - 1] == STK_STRUCT and paren_depth == 0 and inline_depth == 0 {
+            _ = try list_push(inout buf, FmtTok { kind: kind, val: val })
+            if i + 1 < n and tr.tokens[i + 1].kind == TK_COMMENT {
+                _ = try list_push(inout buf, FmtTok { kind: tr.tokens[i + 1].kind, val: try bytes_clone(read tr.tokens[i + 1].val) })
+                i += 1
+            }
+            try flush_fmt_line(inout buf, read stack, inout lines, inout st, 0)
+            i += 1
+            continue
+        }
+        _ = try list_push(inout buf, FmtTok { kind: kind, val: val })
+        i += 1
+    }
+    try flush_fmt_line(inout buf, read stack, inout lines, inout st, 0)
+    var out = try buf_new(bytes_len(read src) + 64)
+    var li = 0
+    while li < list_len(read lines) {
+        if li > 0 {
+            try buf_push_byte(inout out, 10)
+        }
+        try buf_append_bytes(inout out, read lines[li])
+        li += 1
+    }
+    if list_len(read lines) > 0 {
+        try buf_push_byte(inout out, 10)
+    }
+    return ok(FormatRes { ok_res: true, err_msg: "", formatted: try CliUtil.buf_to_bytes(read out) })
+}
+
+fn strip_trailing_cr(line: read Bytes) -> Result(Bytes, Int) {
+    let n = bytes_len(read line)
+    if n > 0 and line[n - 1] == 13 {
+        return CliUtil.bytes_sub(read line, 0, n - 1)
+    }
+    return bytes_clone(read line)
+}
+
+fn split_lines_strip_cr(s: read Bytes) -> Result(List(Bytes), Int) {
+    let raw = try CliUtil.split_byte(read s, 10)
+    var out = try list_new(Bytes, list_len(read raw) + 1)
+    var n = list_len(read raw)
+    if n > 0 and bytes_len(read raw[n - 1]) == 0 {
+        n -= 1
+    }
+    var i = 0
+    while i < n and i < list_len(read raw) {
+        _ = try list_push(inout out, try strip_trailing_cr(read raw[i]))
+        i += 1
+    }
+    return ok(out)
+}
+
+fn first_diff_line(raw: read Bytes, formatted: read Bytes) -> Result(Int, Int) {
+    let rl = try split_lines_strip_cr(read raw)
+    let fl = try split_lines_strip_cr(read formatted)
+    let nr = list_len(read rl)
+    let nf = list_len(read fl)
+    let mx = if nr > nf {
+        yield nr
+    } else {
+        yield nf
+    }
+    var idx = 0
+    while idx < mx {
+        if idx >= nr or idx >= nf {
+            return add_checked(idx, 1)
+        }
+        if not bytes_eq(read rl[idx], read fl[idx]) {
+            return add_checked(idx, 1)
+        }
+        idx += 1
+    }
+    return ok(1)
+}
+
+fn fmt_fail(as_json: Bool, msg: read Bytes, rc: Int) -> Int with Stdio {
+    if as_json {
+        match buf_new(128) {
+            ok(jb0) => {
+                var jb = jb0
+                _ = buf_append_slice(inout jb, str_slice("{\"ok\":false,\"error\":"))
+                _ = CliUtil.append_json_str(inout jb, read msg)
+                _ = buf_append_slice(inout jb, str_slice(",\"diagnostics\":[]}"))
+                match CliUtil.buf_to_bytes(read jb) {
+                    ok(s) => {
+                        CliUtil.println(read s)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    } else {
+        CliUtil.eprintln(read msg)
+    }
+    return rc
+}
+
+pub fn cmd_format(layout: read RainLayout, args: read List(Bytes)) -> Int with Files, Env, Stdio {
+    _ = bytes_len(read layout.prefix)
+    var check_only = false
+    var write_flag = false
+    var forbid_comments = false
+    var as_json = false
+    var i = 0
+    while i < list_len(read args) {
+        if bytes_eq(read args[i], "--json") {
+            as_json = true
+        }
+        i += 1
+    }
+    var raw_targets = match list_new(Bytes, 8) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    i = 0
+    while i < list_len(read args) {
+        if bytes_eq(read args[i], "--check") {
+            check_only = true
+        } else if bytes_eq(read args[i], "--write") {
+            write_flag = true
+        } else if bytes_eq(read args[i], "--forbid-comments") {
+            forbid_comments = true
+        } else if bytes_eq(read args[i], "--json") {
+            as_json = true
+        } else if CliUtil.bytes_starts_with(read args[i], "--") {
+            let m = match CliUtil.concat3("rain format: unknown option '", read args[i], "'") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "rain format: unknown option"
+                }
+            }
+            return fmt_fail(as_json, read m, 2)
+        } else {
+            match bytes_clone(read args[i]) {
+                ok(cp) => {
+                    _ = list_push(inout raw_targets, take cp)
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+        }
+        i += 1
+    }
+    var paths = match list_new(Bytes, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if list_len(read raw_targets) == 0 {
+        match CliPkg.find_project_root("") {
+            ok(proj) => {
+                match CliPkg.project_src_dir(read proj) {
+                    ok(sdir) => {
+                        if CliUtil.is_dir(read sdir) {
+                            match CliPkg.discover_rain_in_dir(read sdir) {
+                                ok(found) => {
+                                    paths = found
+                                }
+                                err(_) => {
+                                }
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    } else {
+        i = 0
+        while i < list_len(read raw_targets) {
+            let exists = CliUtil.is_file(read raw_targets[i]) or CliUtil.is_dir(read raw_targets[i])
+            if not exists {
+                let m = match CliUtil.concat2("format error: path not found: ", read raw_targets[i]) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield "format error: path not found"
+                    }
+                }
+                return fmt_fail(as_json, read m, 1)
+            }
+            if CliUtil.is_dir(read raw_targets[i]) {
+                let found = match CliPkg.discover_rain_in_dir(read raw_targets[i]) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return fmt_fail(as_json, "format error: failed listing directory", 1)
+                    }
+                }
+                if list_len(read found) == 0 {
+                    let m = match CliUtil.concat2("format error: no .rain files found in ", read raw_targets[i]) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "format error: no .rain files found"
+                        }
+                    }
+                    return fmt_fail(as_json, read m, 1)
+                }
+                var fi = 0
+                while fi < list_len(read found) {
+                    match bytes_clone(read found[fi]) {
+                        ok(cp) => {
+                            _ = list_push(inout paths, take cp)
+                        }
+                        err(_) => {
+                            return 1
+                        }
+                    }
+                    fi += 1
+                }
+            } else {
+                match bytes_clone(read raw_targets[i]) {
+                    ok(cp) => {
+                        _ = list_push(inout paths, take cp)
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    if list_len(read paths) == 0 {
+        return fmt_fail(as_json, "usage: rain format [--check] [--write] [--json] [--forbid-comments] FILE_OR_DIR...", 2)
+    }
+    var rc = 0
+    var recs = match list_new(Bytes, list_len(read paths) + 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    i = 0
+    while i < list_len(read paths) {
+        let raw = match file_read(read paths[i]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                let m = match CliUtil.concat2("format error in ", read paths[i]) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield "format error"
+                    }
+                }
+                return fmt_fail(as_json, read m, 1)
+            }
+        }
+        let fres = match format_rain(read raw, forbid_comments) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return fmt_fail(as_json, "format error", 1)
+            }
+        }
+        if not fres.ok_res {
+            let m0 = match CliUtil.concat3("format error in ", read paths[i], ": ") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "format error: "
+                }
+            }
+            let m = match CliUtil.concat2(read m0, read fres.err_msg) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "format error"
+                }
+            }
+            return fmt_fail(as_json, read m, 1)
+        }
+        let changed = not bytes_eq(read fres.formatted, read raw)
+        if write_flag and changed and not check_only {
+            match file_write(read paths[i], read fres.formatted) {
+                err(_) => {
+                    let m = match CliUtil.concat2("format error writing ", read paths[i]) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "format error"
+                        }
+                    }
+                    return fmt_fail(as_json, read m, 1)
+                }
+                ok(_) => {
+                }
+            }
+        }
+        var rb = match buf_new(128) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        _ = buf_append_slice(inout rb, str_slice("{\"path\":"))
+        _ = CliUtil.append_json_str(inout rb, read paths[i])
+        _ = buf_append_slice(inout rb, str_slice(",\"changed\":"))
+        let ch_sl = if changed {
+            yield str_slice("true")
+        } else {
+            yield str_slice("false")
+        }
+        _ = buf_append_slice(inout rb, ch_sl)
+        if check_only and changed {
+            let dl = match first_diff_line(read raw, read fres.formatted) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield 1
+                }
+            }
+            _ = buf_append_slice(inout rb, str_slice(",\"diff_line\":"))
+            _ = buf_append_int(inout rb, dl)
+            if not as_json {
+                match buf_new(128) {
+                    ok(eb0) => {
+                        var eb = eb0
+                        _ = buf_append_bytes(inout eb, read paths[i])
+                        _ = buf_push_byte(inout eb, 58)
+                        _ = buf_append_int(inout eb, dl)
+                        _ = buf_append_slice(inout eb, str_slice(": needs formatting (run 'rain format --write "))
+                        _ = buf_append_bytes(inout eb, read paths[i])
+                        _ = buf_append_slice(inout eb, str_slice("')"))
+                        match CliUtil.buf_to_bytes(read eb) {
+                            ok(s) => {
+                                CliUtil.eprintln(read s)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            rc = 1
+        } else if not check_only and not write_flag {
+            if as_json {
+                _ = buf_append_slice(inout rb, str_slice(",\"formatted\":"))
+                _ = CliUtil.append_json_str(inout rb, read fres.formatted)
+            } else {
+                CliUtil.print_raw(read fres.formatted)
+            }
+        } else if write_flag {
+            _ = buf_append_slice(inout rb, str_slice(",\"written\":true"))
+        }
+        _ = buf_push_byte(inout rb, 125)
+        match CliUtil.buf_to_bytes(read rb) {
+            ok(s) => {
+                _ = list_push(inout recs, take s)
+            }
+            err(_) => {
+            }
+        }
+        i += 1
+    }
+    if as_json {
+        match buf_new(256) {
+            ok(jb0) => {
+                var jb = jb0
+                _ = buf_append_slice(inout jb, str_slice("{\"ok\":"))
+                let ok_sl = if rc == 0 {
+                    yield str_slice("true")
+                } else {
+                    yield str_slice("false")
+                }
+                _ = buf_append_slice(inout jb, ok_sl)
+                _ = buf_append_slice(inout jb, str_slice(",\"files\":["))
+                var ri = 0
+                while ri < list_len(read recs) {
+                    if ri > 0 {
+                        _ = buf_push_byte(inout jb, 44)
+                    }
+                    _ = buf_append_bytes(inout jb, read recs[ri])
+                    ri += 1
+                }
+                _ = buf_append_slice(inout jb, str_slice("],\"diagnostics\":[]}"))
+                match CliUtil.buf_to_bytes(read jb) {
+                    ok(s) => {
+                        CliUtil.println(read s)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+    return rc
+}

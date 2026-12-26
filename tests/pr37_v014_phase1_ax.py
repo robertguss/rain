@@ -10,11 +10,12 @@ from typing import Any, Dict, List, Optional
 sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN_PY = REPO / "tools" / "rain.py"
-TOOLS_DIR = REPO / "tools"
-for extra_dir in (str(REPO), str(TOOLS_DIR)):
+RAIN_BIN = REPO / "bin" / "rain"
+TESTS_DIR = REPO / "tests"
+for extra_dir in (str(REPO), str(TESTS_DIR)):
     if extra_dir not in sys.path:
         sys.path.insert(0, extra_dir)
+import _rain_test_util as rtu
 
 
 def run_rain(
@@ -25,7 +26,7 @@ def run_rain(
     stdin_text: Optional[str] = None,
     binary: Optional[pathlib.Path] = None,
 ) -> subprocess.CompletedProcess[str]:
-    cmd = [str(binary), *args] if binary is not None else [sys.executable, "-B", str(RAIN_PY), *args]
+    cmd = [str(binary), *args] if binary is not None else [str(RAIN_BIN), *args]
     return subprocess.run(
         cmd,
         cwd=str(cwd or REPO),
@@ -114,9 +115,7 @@ def test_stdin_virtual_path_and_dep_cache(env: Dict[str, str], tmp: pathlib.Path
 
     raw_proc = subprocess.run(
         [
-            sys.executable,
-            "-B",
-            str(RAIN_PY),
+            str(RAIN_BIN),
             "check",
             "--stdin",
             "--virtual-path",
@@ -133,23 +132,16 @@ def test_stdin_virtual_path_and_dep_cache(env: Dict[str, str], tmp: pathlib.Path
     pu = json.loads(raw_proc.stdout.decode("utf-8"))
     assert pu["ok"] is False and "UTF-8" in pu["error"]
 
-    import rain as rain_cli
-    import rain_inspect
-
-    os.environ["RAIN_CACHE_DIR"] = env["RAIN_CACHE_DIR"]
-    rainc = rain_cli.ensure_rainc(rain_cli.cache_root(), sanitize=False)
-    stats1: Dict[str, int] = {}
-    info1 = rain_inspect.inspect_project(
-        rain_cli, rainc, virt, buffers={virt: code}, stats=stats1
-    )
+    lsp_dir = pathlib.Path(env["RAIN_CACHE_DIR"]) / "lsp_ifaces"
+    info1 = rtu.inspect_file(virt, code=code, env=env)
     assert info1["ok"] is True
-    stats2: Dict[str, int] = {}
+    snap1 = {p.name: p.stat().st_mtime_ns for p in lsp_dir.glob("*")}
     code2 = code.replace("41", "42")
-    info2 = rain_inspect.inspect_project(
-        rain_cli, rainc, virt, buffers={virt: code2}, stats=stats2
-    )
-    assert info2["ok"] is True and stats2.get("rainc_calls") == 1, stats2
-    print("PASS [pr37] --stdin --virtual-path, invalid UTF-8 JSON error, & 1-call warm dep cache")
+    info2 = rtu.inspect_file(virt, code=code2, env=env)
+    assert info2["ok"] is True
+    snap2 = {p.name: p.stat().st_mtime_ns for p in lsp_dir.glob("*")}
+    assert snap2 == snap1, (snap1, snap2)
+    print("PASS [pr37] --stdin --virtual-path, invalid UTF-8 JSON error, & warm dep cache")
 
 
 def test_universal_json_errors(env: Dict[str, str], tmp: pathlib.Path) -> None:
@@ -285,9 +277,7 @@ def test_mcp_hardening_and_readonly_tools(env: Dict[str, str], tmp: pathlib.Path
 
 def test_spans_safe_edits_and_lsp_no_unsafe(env: Dict[str, str], tmp: pathlib.Path) -> None:
     from benchmarks.ax_bench import apply_edits_to_text
-    import rain_lsp
 
-    srv = rain_lsp.RainLspServer()
     unsafe_cases = [
         (
             "unsafe_r207.rain",
@@ -306,7 +296,12 @@ def test_spans_safe_edits_and_lsp_no_unsafe(env: Dict[str, str], tmp: pathlib.Pa
             {"R501"},
         ),
     ]
-    for fname, src, want_codes in unsafe_cases:
+    lsp_msgs: List[Dict[str, Any]] = [
+        {"id": 1, "method": "initialize", "params": {"rootUri": tmp.as_uri()}},
+        {"method": "initialized", "params": {}},
+    ]
+    req_ids: List[int] = []
+    for idx, (fname, src, want_codes) in enumerate(unsafe_cases, start=10):
         up = tmp / fname
         up.write_text(src, encoding="utf-8")
         r_un = run_rain(["check", "--json", str(up)], env)
@@ -317,8 +312,31 @@ def test_spans_safe_edits_and_lsp_no_unsafe(env: Dict[str, str], tmp: pathlib.Pa
         for d in pu["diagnostics"]:
             assert not d.get("suggested_edits"), f"unsafe suggested_edit emitted for {d}"
             assert isinstance(d.get("end_line"), int) and isinstance(d.get("end_col"), int)
-            act = srv.build_quickfix(up.as_uri(), src.split("\n"), d)
-            assert act is None, f"LSP must never emit unsafe quickfix for {d['code']}: {act}"
+        lsp_msgs.append(
+            {
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": up.as_uri(), "languageId": "rain", "version": 1, "text": src}},
+            }
+        )
+        lsp_msgs.append(
+            {
+                "id": idx,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": {"uri": up.as_uri()},
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 20, "character": 0}},
+                    "context": {"diagnostics": []},
+                },
+            }
+        )
+        req_ids.append(idx)
+    lsp_msgs.extend([{"id": 99, "method": "shutdown", "params": None}, {"method": "exit", "params": None}])
+    lsp_rc, lsp_out, lsp_err = rtu.lsp_session(lsp_msgs, env=env)
+    assert lsp_rc == 0, lsp_err
+    lsp_replies = {m["id"]: m for m in lsp_out if "id" in m}
+    for rid in req_ids:
+        acts = lsp_replies[rid].get("result") or []
+        assert acts == [], f"LSP must never emit unsafe quickfix: {acts}"
 
     const_src = (
         "module QConst\n\nimport std.Time\n\n"
@@ -404,7 +422,7 @@ def test_field_path_wuffs_soundness(env: Dict[str, str], tmp: pathlib.Path) -> N
     rc = run_rain(["check", "--emit-certs", str(cert_p), str(good)], env)
     assert rc.returncode == 0, rc.stderr
     cc = subprocess.run(
-        [sys.executable, "-B", str(REPO / "formal" / "check_certs.py"), str(cert_p), "--source", str(good)],
+        [str(RAIN_BIN), "verify-certs", str(cert_p), "--source", str(good)],
         cwd=str(REPO),
         text=True,
         capture_output=True,
@@ -561,15 +579,15 @@ def test_width_hints_casts_and_r107(env: Dict[str, str], tmp: pathlib.Path) -> N
 def test_installed_prefix_and_offline_ax(env: Dict[str, str], tmp: pathlib.Path) -> None:
     prefix = tmp / "prefix"
     inst = subprocess.run(
-        [sys.executable, "-B", str(REPO / "tools" / "install_prefix.py"), "--prefix", str(prefix)],
+        [str(RAIN_BIN), "install", "--prefix", str(prefix)],
         cwd=str(REPO),
         text=True,
         capture_output=True,
         timeout=120,
     )
-    assert inst.returncode == 0, f"install_prefix failed:\n{inst.stdout}\n{inst.stderr}"
+    assert inst.returncode == 0, f"rain install failed:\n{inst.stdout}\n{inst.stderr}"
     rain_bin = prefix / "bin" / "rain"
-    assert (prefix / "share" / "rain" / "tools" / "rain_inspect.py").is_file()
+    assert not list(prefix.rglob("*.py")), f"prefix must contain zero .py files: {list(prefix.rglob('*.py'))}"
     r_doc = run_rain(["doc", "--json", "--symbol", "trim", "std.Str"], env, binary=rain_bin)
     assert r_doc.returncode == 0, r_doc.stderr
     assert json.loads(r_doc.stdout)["symbol"] == "trim"

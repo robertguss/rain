@@ -9,8 +9,8 @@ from typing import Any, Dict, List
 
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN = REPO / "tools" / "rain.py"
-CHECK_CERTS = REPO / "formal" / "check_certs.py"
+RAIN = REPO / "bin" / "rain"
+CHECK_CERTS = [str(REPO / "bin" / "rain"), "verify-certs"]
 
 CORPUS = [
     "examples/wuffs_bounds.rain",
@@ -55,7 +55,7 @@ fn main() -> Int {
 
 def run_emit_only(src: pathlib.Path, out_json: pathlib.Path) -> List[Dict[str, Any]]:
     r = subprocess.run(
-        [sys.executable, "-B", str(RAIN), "check", "--emit-certs", str(out_json), str(src)],
+        [str(RAIN), "check", "--emit-certs", str(out_json), str(src)],
         cwd=REPO,
         text=True,
         capture_output=True,
@@ -68,7 +68,7 @@ def run_emit_only(src: pathlib.Path, out_json: pathlib.Path) -> List[Dict[str, A
 
 def run_verify_certs(certs_json: pathlib.Path, label: str) -> None:
     v = subprocess.run(
-        [sys.executable, "-B", str(CHECK_CERTS), str(certs_json)],
+        [*CHECK_CERTS, str(certs_json)],
         cwd=REPO,
         text=True,
         capture_output=True,
@@ -84,14 +84,14 @@ def assert_tamper_rejected(
     good_p.write_text(json.dumps([base_cert]), encoding="utf-8")
     bad_p.write_text(json.dumps([mutated]), encoding="utf-8")
     rg = subprocess.run(
-        [sys.executable, "-B", str(CHECK_CERTS), str(good_p)],
+        [*CHECK_CERTS, str(good_p)],
         cwd=REPO,
         text=True,
         capture_output=True,
     )
     assert rg.returncode == 0, f"baseline cert for tamper '{name}' failed:\n{rg.stderr}"
     rb = subprocess.run(
-        [sys.executable, "-B", str(CHECK_CERTS), str(bad_p)],
+        [*CHECK_CERTS, str(bad_p)],
         cwd=REPO,
         text=True,
         capture_output=True,

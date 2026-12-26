@@ -215,7 +215,7 @@ def check_generated(checker, tmp, env):
     cfile = source.with_suffix(".c")
     exe = source.with_suffix("")
     cc = env.get("RAIN_CC", "clang")
-    driver = runpy.run_path(str(ROOT / "tools" / "rain.py"))
+    sys.path.insert(0, str(ROOT / "tests")); import _rain_test_util as _rtu; driver = vars(_rtu)
     inc_flags, rt_arc = driver["runtime_compile_args"](Path(tmp) / "cache", sanitize=True)
     for name, expr, expected in [
         ("spawn-capture-forward", "visit()", 3),
@@ -265,7 +265,7 @@ def main():
         if len(sys.argv) == 2:
             checker = [sys.argv[1]]
         else:
-            driver = runpy.run_path(str(ROOT / "tools" / "rain.py"))
+            sys.path.insert(0, str(ROOT / "tests")); import _rain_test_util as _rtu; driver = vars(_rtu)
             checker = [str(driver["ensure_rainc"](cache))]
         count = 0
         for name, body, code in cases():

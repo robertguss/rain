@@ -8,7 +8,10 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = [sys.executable, "-B", str(ROOT / "tools" / "rain.py")]
+CLI = [str(ROOT / "bin" / "rain")]
+if str(ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests"))
+import _rain_test_util as rtu
 
 
 def run_json(*args, env=None):
@@ -40,15 +43,14 @@ def measure_rainc(rainc: str) -> None:
 
 
 def check_arena_high_water(cache_dir: Path, td: Path) -> None:
-    driver = runpy.run_path(str(ROOT / "tools" / "rain.py"))
-    rainc = driver["ensure_rainc"](cache_dir, sanitize=False)
+    rainc = rtu.ensure_rainc(cache_dir, sanitize=False)
     rss_kib, minflt = json.loads(subprocess.check_output(
         [sys.executable, "-B", "-S", __file__, "--measure-rainc", str(rainc)],
     ))
     assert rss_kib < 32768, f"rainc RSS regressed: {rss_kib} KiB >= 32768 KiB"
     assert minflt < 1500, f"rainc minor page faults regressed: {minflt} >= 1500"
 
-    rainc_san = driver["ensure_rainc"](cache_dir, sanitize=True)
+    rainc_san = rtu.ensure_rainc(cache_dir, sanitize=True)
     multi = td / "scratch_reuse.rain"
     lines = ["module ScratchReuse"]
     for i in range(40):
@@ -109,7 +111,7 @@ def check_builtin_registry_parity(cache_dir: Path, td: Path) -> None:
         assert name not in seen, f"duplicate builtin in BUILTIN_SPECS: {name}"
         seen.add(name)
         arity = int(arity_s)
-        assert arity <= 4, (name, arity)
+        assert arity <= 6, (name, arity)
         if "F_POLY" in flags:
             continue
         assert name in rt_sigs, f"monomorphic builtin missing in runtime/rain_rt.h: rain_{name}"
@@ -167,12 +169,11 @@ def check_builtin_registry_parity(cache_dir: Path, td: Path) -> None:
 
 
 def check_module_layout_and_filenames() -> None:
-    driver = runpy.run_path(str(ROOT / "tools" / "rain.py"))
     src_actual = sorted(p.name for p in (ROOT / "src").glob("*.[ch]"))
     rt_actual = sorted(p.name for p in (ROOT / "runtime").glob("*.[ch]"))
-    assert sorted(driver["SRC_NAMES"]) == src_actual, (driver["SRC_NAMES"], src_actual)
-    assert sorted(driver["ALL_RUNTIME_NAMES"]) == rt_actual, (
-        driver["ALL_RUNTIME_NAMES"],
+    assert sorted(rtu.SRC_NAMES) == src_actual, (rtu.SRC_NAMES, src_actual)
+    assert sorted(rtu.ALL_RUNTIME_NAMES) == rt_actual, (
+        rtu.ALL_RUNTIME_NAMES,
         rt_actual,
     )
     assert "emit_iface.c" in src_actual and "builtin_reg.c" in src_actual

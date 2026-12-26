@@ -1,0 +1,1881 @@
+module CliDiff
+
+import CliCache
+import CliGraph
+import CliInspect
+import CliLayout
+import CliUtil
+import std.Json
+import std.Sort
+
+pub struct FnSurface {
+    name: Bytes,
+    is_pub: Bool,
+    is_extern: Bool,
+    is_cexp: Bool,
+    in_block: Bool,
+    sig: Bytes,
+    canonical_sig: Bytes,
+    effects: List(Bytes)
+}
+
+pub struct HandlerRecord {
+    owner: Bytes,
+    effect: Bytes,
+    handler: Bytes,
+    line: Int,
+    in_test: Bool
+}
+
+pub struct AmbientStdoutRec {
+    owner: Bytes,
+    builtin: Bytes,
+    line: Int,
+    in_test: Bool,
+    raw_json: Bytes
+}
+
+pub struct OwnerHandlers {
+    owner: Bytes,
+    entries: List(Bytes)
+}
+
+pub struct KvItem {
+    key: Bytes,
+    val: Bytes
+}
+
+pub struct ModuleSurface {
+    ok_res: Bool,
+    err_msg: Bytes,
+    mod_name: Bytes,
+    pub_structs: List(KvItem),
+    pub_enums: List(KvItem),
+    pub_consts: List(KvItem),
+    pub_traits: List(KvItem),
+    pub_impls: List(KvItem),
+    c_exports: List(KvItem),
+    fns: List(FnSurface),
+    ffi_externs: List(Bytes),
+    handlers: List(OwnerHandlers),
+    handler_records: List(HandlerRecord),
+    ambient_stdout: List(AmbientStdoutRec)
+}
+
+pub fn is_live_handler(h: read Bytes) -> Bool {
+    return bytes_eq(read h, "OsFiles") or bytes_eq(read h, "OsClock") or bytes_eq(read h, "OsEnv") or bytes_eq(read h, "OsStdio") or bytes_eq(read h, "OsEntropy") or bytes_eq(read h, "OsProcess") or bytes_eq(read h, "OsSignal") or bytes_eq(read h, "Blocking") or bytes_eq(read h, "Evented") or bytes_eq(read h, "Loopback")
+}
+
+pub fn is_ffi_handler(h: read Bytes) -> Bool {
+    return bytes_eq(read h, "AuditedFfi")
+}
+
+fn jstr(doc: read JsonDoc, obj: Int, key: read Bytes) -> Result(Bytes, Int) {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JStr(v) => {
+                            return ok(v)
+                        }
+                        _ => {
+                            return ok("")
+                        }
+                    }
+                }
+                err(_) => {
+                    return ok("")
+                }
+            }
+        }
+        err(_) => {
+            return ok("")
+        }
+    }
+}
+
+fn jint(doc: read JsonDoc, obj: Int, key: read Bytes, def: Int) -> Int {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JInt(v) => {
+                            return v
+                        }
+                        _ => {
+                            return def
+                        }
+                    }
+                }
+                err(_) => {
+                    return def
+                }
+            }
+        }
+        err(_) => {
+            return def
+        }
+    }
+}
+
+fn jbool(doc: read JsonDoc, obj: Int, key: read Bytes, def: Bool) -> Bool {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JBool(v) => {
+                            return v
+                        }
+                        _ => {
+                            return def
+                        }
+                    }
+                }
+                err(_) => {
+                    return def
+                }
+            }
+        }
+        err(_) => {
+            return def
+        }
+    }
+}
+
+fn jstr_list_sorted(doc: read JsonDoc, obj: Int, key: read Bytes) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, 4)
+    let aidx = match Json.obj_get(read doc, obj, read key) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(out)
+        }
+    }
+    let n = match Json.arr_len(read doc, aidx) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(out)
+        }
+    }
+    var i = 0
+    while i < n {
+        let e = try map_err(Json.arr_get(read doc, aidx, i), |_| => 1)
+        match Json.get_node(read doc, e) {
+            ok(nv) => {
+                match nv {
+                    JsonVal.JStr(s) => {
+                        _ = try CliUtil.list_push_unique(inout out, take s)
+                    }
+                    _ => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+        i += 1
+    }
+    Sort.sort_list(inout out)
+    return ok(out)
+}
+
+fn norm_ws(s: read Bytes) -> Result(Bytes, Int) {
+    let n = bytes_len(read s)
+    var b = try buf_new(n + 1)
+    var in_ws = false
+    var started = false
+    var i = 0
+    while i < n {
+        let c = s[i]
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            if started {
+                in_ws = true
+            }
+        } else {
+            if in_ws {
+                try buf_push_byte(inout b, 32)
+                in_ws = false
+            }
+            try buf_push_byte(inout b, c)
+            started = true
+        }
+        i += 1
+    }
+    return CliUtil.buf_to_bytes(read b)
+}
+
+struct KeyIdx {
+    key: Bytes,
+    val_idx: Int
+}
+
+fn cmp_bytes(a: read Bytes, b: read Bytes) -> Int {
+    let na = bytes_len(read a)
+    let nb = bytes_len(read b)
+    var i = 0
+    while i < bytes_len(read a) and i < bytes_len(read b) {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+        i += 1
+    }
+    if na < nb {
+        return -1
+    }
+    if na > nb {
+        return 1
+    }
+    return 0
+}
+
+fn cmp_key_idx(a: read KeyIdx, b: read KeyIdx) -> Int {
+    return cmp_bytes(read a.key, read b.key)
+}
+
+fn render_sorted_json(doc: read JsonDoc, idx: Int, depth: Int, out: inout ByteBuf) -> Result(Unit, Int) {
+    if depth > 32 {
+        return err(1)
+    }
+    let nv = try map_err(Json.get_node(read doc, idx), |_| => 1)
+    match nv {
+        JsonVal.JArr(start, len) => {
+            _ = start
+            try buf_push_byte(inout out, 91)
+            var i = 0
+            while i < len {
+                if i > 0 {
+                    try buf_append_slice(inout out, str_slice(", "))
+                }
+                let ci = try map_err(Json.arr_get(read doc, idx, i), |_| => 1)
+                try render_sorted_json(read doc, ci, depth + 1, inout out)
+                i += 1
+            }
+            try buf_push_byte(inout out, 93)
+            return ok(())
+        }
+        JsonVal.JObj(start, len) => {
+            _ = start
+            var ents = try list_new(KeyIdx, 8)
+            var i = 0
+            while i < len {
+                let ent = try map_err(Json.obj_entry_at(read doc, idx, i), |_| => 1)
+                _ = try list_push(inout ents, KeyIdx { key: ent.key, val_idx: ent.val_idx })
+                i += 1
+            }
+            Sort.sort_by(inout ents, cmp_key_idx)
+            try buf_push_byte(inout out, 123)
+            i = 0
+            while i < list_len(read ents) {
+                if i > 0 {
+                    try buf_append_slice(inout out, str_slice(", "))
+                }
+                try CliUtil.append_json_str(inout out, read ents[i].key)
+                try buf_append_slice(inout out, str_slice(": "))
+                try render_sorted_json(read doc, ents[i].val_idx, depth + 1, inout out)
+                i += 1
+            }
+            try buf_push_byte(inout out, 125)
+            return ok(())
+        }
+        _ => {
+            try map_err(Json.stringify(read doc, idx, inout out), |_| => 1)
+            return ok(())
+        }
+    }
+}
+
+fn field_sorted_json(doc: read JsonDoc, obj: Int, key: read Bytes, fallback: read Bytes) -> Result(Bytes, Int) {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            var b = try buf_new(64)
+            try render_sorted_json(read doc, idx, 0, inout b)
+            return CliUtil.buf_to_bytes(read b)
+        }
+        err(_) => {
+            return bytes_clone(read fallback)
+        }
+    }
+}
+
+fn find_kv(xs: read List(KvItem), key: read Bytes) -> Int {
+    var i = 0
+    while i < list_len(read xs) {
+        if bytes_eq(read xs[i].key, read key) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn put_kv(xs: inout List(KvItem), key: take Bytes, val: take Bytes) -> Result(Unit, Int) {
+    let idx = find_kv(read xs, read key)
+    if idx >= 0 and idx < list_len(read xs) {
+        xs[idx].val = val
+    } else {
+        _ = try list_push(inout xs, KvItem { key: key, val: val })
+    }
+    return ok(())
+}
+
+fn find_fn_idx(xs: read List(FnSurface), name: read Bytes) -> Int {
+    var i = 0
+    while i < list_len(read xs) {
+        if bytes_eq(read xs[i].name, read name) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn put_fn_surface(xs: inout List(FnSurface), f: take FnSurface) -> Result(Unit, Int) {
+    let idx = find_fn_idx(read xs, read f.name)
+    if idx >= 0 and idx < list_len(read xs) {
+        xs[idx] = f
+    } else {
+        _ = try list_push(inout xs, take f)
+    }
+    return ok(())
+}
+
+fn add_owner_handler(hs: inout List(OwnerHandlers), owner: read Bytes, entry: take Bytes) -> Result(Unit, Int) {
+    var i = 0
+    while i < list_len(read hs) {
+        if bytes_eq(read hs[i].owner, read owner) {
+            _ = try CliUtil.list_push_unique(inout hs[i].entries, take entry)
+            return ok(())
+        }
+        i += 1
+    }
+    var es = try list_new(Bytes, 4)
+    _ = try list_push(inout es, take entry)
+    _ = try list_push(inout hs, OwnerHandlers { owner: try bytes_clone(read owner), entries: es })
+    return ok(())
+}
+
+struct ExtStructRec {
+    name: Bytes,
+    fields_json: Bytes,
+    field_types: List(Bytes)
+}
+
+fn find_ext_struct(xs: read List(ExtStructRec), name: read Bytes) -> Int {
+    var i = 0
+    while i < list_len(read xs) {
+        if bytes_eq(read xs[i].name, read name) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn extract_upper_idents(text: read Bytes) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, 8)
+    let n = bytes_len(read text)
+    var i = 0
+    while i < n {
+        let c = text[i]
+        let is_id = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+        if is_id {
+            let s = i
+            while i < n {
+                let c2 = text[i]
+                if (c2 >= 65 and c2 <= 90) or (c2 >= 97 and c2 <= 122) or (c2 >= 48 and c2 <= 57) or c2 == 95 {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if text[s] >= 65 and text[s] <= 90 {
+                _ = try list_push(inout out, try CliUtil.bytes_sub(read text, s, i))
+            }
+        } else {
+            i += 1
+        }
+    }
+    return ok(out)
+}
+
+fn clone_str_list(src: read List(Bytes)) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, list_len(read src) + 1)
+    var i = 0
+    while i < list_len(read src) {
+        _ = try list_push(inout out, try bytes_clone(read src[i]))
+        i += 1
+    }
+    return ok(out)
+}
+
+fn cmp_kv(a: read KvItem, b: read KvItem) -> Int {
+    return cmp_bytes(read a.key, read b.key)
+}
+
+fn extern_struct_closure(sig: read Bytes, ext_structs: read List(ExtStructRec)) -> Result(Bytes, Int) {
+    var seen = try set_new(Bytes, 8)
+    var queue = try list_new(Bytes, 8)
+    let idents = try extract_upper_idents(read sig)
+    var i = 0
+    while i < list_len(read idents) {
+        if find_ext_struct(read ext_structs, read idents[i]) >= 0 {
+            _ = try list_push(inout queue, try bytes_clone(read idents[i]))
+        }
+        i += 1
+    }
+    var layout = try list_new(KvItem, 4)
+    var qi = 0
+    while qi < list_len(read queue) {
+        let nm = try bytes_clone(read queue[qi])
+        qi += 1
+        if set_has(read seen, read nm) {
+            continue
+        }
+        _ = try set_add(inout seen, read nm)
+        let eidx = find_ext_struct(read ext_structs, read nm)
+        if eidx >= 0 and eidx < list_len(read ext_structs) {
+            _ = try list_push(inout layout, KvItem { key: try bytes_clone(read nm), val: try bytes_clone(read ext_structs[eidx].fields_json) })
+            let fts = try clone_str_list(read ext_structs[eidx].field_types)
+            var fi = 0
+            while fi < list_len(read fts) {
+                let ids2 = try extract_upper_idents(read fts[fi])
+                var j = 0
+                while j < list_len(read ids2) {
+                    if find_ext_struct(read ext_structs, read ids2[j]) >= 0 and not set_has(read seen, read ids2[j]) {
+                        _ = try list_push(inout queue, try bytes_clone(read ids2[j]))
+                    }
+                    j += 1
+                }
+                fi += 1
+            }
+        }
+    }
+    if list_len(read layout) == 0 {
+        return ok("")
+    }
+    Sort.sort_by(inout layout, cmp_kv)
+    var b = try buf_new(128)
+    try buf_append_slice(inout b, str_slice(" | extern_layouts={"))
+    i = 0
+    while i < list_len(read layout) {
+        if i > 0 {
+            try buf_append_slice(inout b, str_slice(", "))
+        }
+        try CliUtil.append_json_str(inout b, read layout[i].key)
+        try buf_append_slice(inout b, str_slice(": "))
+        try buf_append_bytes(inout b, read layout[i].val)
+        i += 1
+    }
+    try buf_push_byte(inout b, 125)
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn collect_ext_structs(doc: read JsonDoc, arr_idx: Int, only_if_missing: Bool, out: inout List(ExtStructRec)) -> Result(Unit, Int) {
+    let n = match Json.arr_len(read doc, arr_idx) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(())
+        }
+    }
+    var i = 0
+    while i < n {
+        let si = try map_err(Json.arr_get(read doc, arr_idx, i), |_| => 1)
+        let kind = try jstr(read doc, si, "kind")
+        if bytes_eq(read kind, "struct") and jbool(read doc, si, "extern", false) {
+            let nm = try jstr(read doc, si, "name")
+            if not only_if_missing or find_ext_struct(read out, read nm) < 0 {
+                let fj = try field_sorted_json(read doc, si, "fields", "[]")
+                var fts = try list_new(Bytes, 4)
+                match Json.obj_get(read doc, si, "fields") {
+                    ok(fidx) => {
+                        let nf = match Json.arr_len(read doc, fidx) {
+                            ok(v) => {
+                                yield v
+                            }
+                            err(_) => {
+                                yield 0
+                            }
+                        }
+                        var fi = 0
+                        while fi < nf {
+                            let fe = try map_err(Json.arr_get(read doc, fidx, fi), |_| => 1)
+                            _ = try list_push(inout fts, try jstr(read doc, fe, "type"))
+                            fi += 1
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                let pos = find_ext_struct(read out, read nm)
+                let rec = ExtStructRec { name: nm, fields_json: fj, field_types: fts }
+                if pos >= 0 and pos < list_len(read out) {
+                    out[pos] = rec
+                } else {
+                    _ = try list_push(inout out, take rec)
+                }
+            }
+        }
+        i += 1
+    }
+    return ok(())
+}
+
+fn format_diags_summary(doc: read JsonDoc, root: Int, path: read Bytes) -> Result(Bytes, Int) {
+    let didx = match Json.obj_get(read doc, root, "diagnostics") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return CliUtil.concat2("failed to inspect ", read path)
+        }
+    }
+    let n = match Json.arr_len(read doc, didx) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield 0
+        }
+    }
+    if n == 0 {
+        return CliUtil.concat2("failed to inspect ", read path)
+    }
+    var b = try buf_new(256)
+    var i = 0
+    while i < n and i < 5 {
+        if i > 0 {
+            try buf_append_slice(inout b, str_slice("; "))
+        }
+        let d = try map_err(Json.arr_get(read doc, didx, i), |_| => 1)
+        let ln = jint(read doc, d, "line", 1)
+        let col = jint(read doc, d, "col", 1)
+        let c0 = try jstr(read doc, d, "code")
+        let code = if bytes_len(read c0) > 0 {
+            yield c0
+        } else {
+            yield "R901"
+        }
+        let m0 = try jstr(read doc, d, "message")
+        let msg = if bytes_len(read m0) > 0 {
+            yield m0
+        } else {
+            yield "check failed"
+        }
+        try buf_append_bytes(inout b, read path)
+        try buf_push_byte(inout b, 58)
+        try buf_append_int(inout b, ln)
+        try buf_push_byte(inout b, 58)
+        try buf_append_int(inout b, col)
+        try buf_append_slice(inout b, str_slice(": "))
+        try buf_append_bytes(inout b, read code)
+        try buf_append_slice(inout b, str_slice(": "))
+        try buf_append_bytes(inout b, read msg)
+        i += 1
+    }
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn empty_surface(err_msg: read Bytes) -> Result(ModuleSurface, Int) {
+    return ok(ModuleSurface { ok_res: false, err_msg: try bytes_clone(read err_msg), mod_name: "", pub_structs: try list_new(KvItem, 1), pub_enums: try list_new(KvItem, 1), pub_consts: try list_new(KvItem, 1), pub_traits: try list_new(KvItem, 1), pub_impls: try list_new(KvItem, 1), c_exports: try list_new(KvItem, 1), fns: try list_new(FnSurface, 1), ffi_externs: try list_new(Bytes, 1), handlers: try list_new(OwnerHandlers, 1), handler_records: try list_new(HandlerRecord, 1), ambient_stdout: try list_new(AmbientStdoutRec, 1) })
+}
+
+pub fn extract_module_surface(layout: read RainLayout, path: read Bytes, strict: Bool) -> Result(ModuleSurface, Int) with Files, Env, Process, Stdio, Clock {
+    let resolved = try CliUtil.path_abs(read path)
+    if not CliUtil.is_file(read resolved) {
+        return empty_surface(try CliUtil.concat2("Rain source file not found: ", read resolved))
+    }
+    let rainc = try CliCache.ensure_rainc(read layout, false)
+    let empty_bufs = try map_new(Bytes, Bytes, 1)
+    var info = try CliInspect.inspect_project(read layout, read rainc, read resolved, read empty_bufs, false, false)
+    let sl0 = try bytes_slice(read info.raw_json, 0, bytes_len(read info.raw_json))
+    var need_fallback = false
+    match Json.parse(sl0) {
+        ok(d0) => {
+            defer Json.free_doc(take d0)
+            let r0 = Json.root_idx(read d0)
+            let m0 = try jstr(read d0, r0, "module")
+            let s0 = match Json.obj_get(read d0, r0, "symbols") {
+                ok(x) => {
+                    yield match Json.arr_len(read d0, x) {
+                        ok(n) => {
+                            yield n
+                        }
+                        err(_) => {
+                            yield 0
+                        }
+                    }
+                }
+                err(_) => {
+                    yield 0
+                }
+            }
+            let i0 = match Json.obj_get(read d0, r0, "impls") {
+                ok(x) => {
+                    yield match Json.arr_len(read d0, x) {
+                        ok(n) => {
+                            yield n
+                        }
+                        err(_) => {
+                            yield 0
+                        }
+                    }
+                }
+                err(_) => {
+                    yield 0
+                }
+            }
+            let dg0 = match Json.obj_get(read d0, r0, "diagnostics") {
+                ok(x) => {
+                    yield match Json.arr_len(read d0, x) {
+                        ok(n) => {
+                            yield n
+                        }
+                        err(_) => {
+                            yield 0
+                        }
+                    }
+                }
+                err(_) => {
+                    yield 0
+                }
+            }
+            if bytes_len(read m0) == 0 and s0 == 0 and i0 == 0 and dg0 == 0 {
+                need_fallback = true
+            }
+        }
+        err(_) => {
+            need_fallback = true
+        }
+    }
+    if need_fallback {
+        var fargs = try list_new(Bytes, 4)
+        _ = try list_push(inout fargs, "inspect")
+        _ = try list_push(inout fargs, "--json")
+        _ = try list_push(inout fargs, try bytes_clone(read resolved))
+        info = try CliInspect.compiler_json(read rainc, read fargs, read resolved)
+    }
+    let sl = try bytes_slice(read info.raw_json, 0, bytes_len(read info.raw_json))
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let r = Json.root_idx(read doc)
+        if strict and not info.ok_res {
+            let em = try format_diags_summary(read doc, r, read resolved)
+            return empty_surface(read em)
+        }
+        let mod_name = try jstr(read doc, r, "module")
+        var pub_structs = try list_new(KvItem, 8)
+        var pub_enums = try list_new(KvItem, 8)
+        var pub_consts = try list_new(KvItem, 8)
+        var pub_traits = try list_new(KvItem, 4)
+        var pub_impls = try list_new(KvItem, 8)
+        var c_exports = try list_new(KvItem, 4)
+        var fns = try list_new(FnSurface, 16)
+        var ffi_externs = try list_new(Bytes, 4)
+        var handlers = try list_new(OwnerHandlers, 8)
+        var handler_records = try list_new(HandlerRecord, 8)
+        var ambient_stdout = try list_new(AmbientStdoutRec, 4)
+        var ext_structs = try list_new(ExtStructRec, 4)
+        match Json.obj_get(read doc, r, "symbols") {
+            ok(sidx) => {
+                try collect_ext_structs(read doc, sidx, false, inout ext_structs)
+            }
+            err(_) => {
+            }
+        }
+        match Json.obj_get(read doc, r, "imported_symbols") {
+            ok(isidx) => {
+                try collect_ext_structs(read doc, isidx, true, inout ext_structs)
+            }
+            err(_) => {
+            }
+        }
+        match Json.obj_get(read doc, r, "symbols") {
+            ok(sidx) => {
+                let ns = match Json.arr_len(read doc, sidx) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+                var i = 0
+                while i < ns {
+                    let si = try map_err(Json.arr_get(read doc, sidx, i), |_| => 1)
+                    let kind = try jstr(read doc, si, "kind")
+                    let name = try jstr(read doc, si, "name")
+                    let exported = jbool(read doc, si, "exported", false)
+                    let sig0 = try jstr(read doc, si, "signature")
+                    let sig = try norm_ws(read sig0)
+                    if bytes_eq(read kind, "struct") and exported {
+                        let fj = try field_sorted_json(read doc, si, "fields", "[]")
+                        try put_kv(inout pub_structs, take name, try CliUtil.concat3(read sig, " ", read fj))
+                    } else if bytes_eq(read kind, "enum") and exported {
+                        let vj = try field_sorted_json(read doc, si, "variants", "[]")
+                        try put_kv(inout pub_enums, take name, try CliUtil.concat3(read sig, " ", read vj))
+                    } else if bytes_eq(read kind, "const") and exported {
+                        var vs: Bytes = ""
+                        match Json.obj_get(read doc, si, "value") {
+                            ok(vidx) => {
+                                match Json.get_node(read doc, vidx) {
+                                    ok(nv) => {
+                                        match nv {
+                                            JsonVal.JStr(sv) => {
+                                                vs = sv
+                                            }
+                                            _ => {
+                                                var vb = try buf_new(32)
+                                                try map_err(Json.stringify(read doc, vidx, inout vb), |_| => 1)
+                                                vs = try CliUtil.buf_to_bytes(read vb)
+                                            }
+                                        }
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            }
+                            err(_) => {
+                            }
+                        }
+                        try put_kv(inout pub_consts, take name, try CliUtil.concat3(read sig, " = ", read vs))
+                    } else if bytes_eq(read kind, "trait") {
+                        if exported {
+                            let mj = try field_sorted_json(read doc, si, "methods", "[]")
+                            try put_kv(inout pub_traits, try bytes_clone(read name), try CliUtil.concat3(read sig, " ", read mj))
+                        }
+                        match Json.obj_get(read doc, si, "methods") {
+                            ok(midx) => {
+                                let nm = match Json.arr_len(read doc, midx) {
+                                    ok(v) => {
+                                        yield v
+                                    }
+                                    err(_) => {
+                                        yield 0
+                                    }
+                                }
+                                var mi = 0
+                                while mi < nm {
+                                    let me = try map_err(Json.arr_get(read doc, midx, mi), |_| => 1)
+                                    let mname = try jstr(read doc, me, "name")
+                                    let msig0 = try jstr(read doc, me, "signature")
+                                    let msig = try norm_ws(read msig0)
+                                    let meffs = try jstr_list_sorted(read doc, me, "effects")
+                                    let fkey0 = try CliUtil.concat3("trait ", read name, ".")
+                                    let fkey = try CliUtil.concat2(read fkey0, read mname)
+                                    try put_fn_surface(inout fns, FnSurface { name: fkey, is_pub: exported, is_extern: false, is_cexp: false, in_block: true, sig: try bytes_clone(read msig), canonical_sig: msig, effects: meffs })
+                                    mi += 1
+                                }
+                            }
+                            err(_) => {
+                            }
+                        }
+                    } else if bytes_eq(read kind, "function") {
+                        let is_ext = jbool(read doc, si, "extern", false)
+                        let is_cx = jbool(read doc, si, "c_export", false)
+                        var effs = try jstr_list_sorted(read doc, si, "effects")
+                        if jbool(read doc, si, "cown_sync", false) {
+                            _ = try CliUtil.list_push_unique(inout effs, "CownSync")
+                        }
+                        if jbool(read doc, si, "uses_scope", false) {
+                            _ = try CliUtil.list_push_unique(inout effs, "TaskScope")
+                        }
+                        Sort.sort_list(inout effs)
+                        let cs0 = try jstr(read doc, si, "canonical_sig")
+                        let csig = if bytes_len(read cs0) > 0 {
+                            yield try norm_ws(read cs0)
+                        } else {
+                            yield try bytes_clone(read sig)
+                        }
+                        if is_ext and CliUtil.list_has(read effs, "Ffi") {
+                            _ = try CliUtil.list_push_unique(inout ffi_externs, try bytes_clone(read name))
+                        }
+                        if is_cx {
+                            let clos = try extern_struct_closure(read csig, read ext_structs)
+                            try put_kv(inout c_exports, try bytes_clone(read name), try CliUtil.concat2(read csig, read clos))
+                        }
+                        try put_fn_surface(inout fns, FnSurface { name: name, is_pub: exported, is_extern: is_ext, is_cexp: is_cx, in_block: false, sig: sig, canonical_sig: csig, effects: effs })
+                    }
+                    i += 1
+                }
+            }
+            err(_) => {
+            }
+        }
+        match Json.obj_get(read doc, r, "impls") {
+            ok(iidx) => {
+                let ni = match Json.arr_len(read doc, iidx) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+                var i = 0
+                while i < ni {
+                    let im = try map_err(Json.arr_get(read doc, iidx, i), |_| => 1)
+                    let trn = try jstr(read doc, im, "trait")
+                    let tgt = try jstr(read doc, im, "target")
+                    let key = try CliUtil.concat3(read trn, " for ", read tgt)
+                    let exported = jbool(read doc, im, "exported", false)
+                    if exported {
+                        try put_kv(inout pub_impls, try bytes_clone(read key), try CliUtil.concat2("impl ", read key))
+                    }
+                    match Json.obj_get(read doc, im, "methods") {
+                        ok(midx) => {
+                            let nm = match Json.arr_len(read doc, midx) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield 0
+                                }
+                            }
+                            var mi = 0
+                            while mi < nm {
+                                let me = try map_err(Json.arr_get(read doc, midx, mi), |_| => 1)
+                                let mname = try jstr(read doc, me, "name")
+                                let msig0 = try jstr(read doc, me, "signature")
+                                let msig = try norm_ws(read msig0)
+                                let meffs = try jstr_list_sorted(read doc, me, "effects")
+                                let fkey0 = try CliUtil.concat3("impl ", read key, ".")
+                                let fkey = try CliUtil.concat2(read fkey0, read mname)
+                                try put_fn_surface(inout fns, FnSurface { name: fkey, is_pub: exported, is_extern: false, is_cexp: false, in_block: true, sig: try bytes_clone(read msig), canonical_sig: msig, effects: meffs })
+                                mi += 1
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    i += 1
+                }
+            }
+            err(_) => {
+            }
+        }
+        match Json.obj_get(read doc, r, "handlers") {
+            ok(hidx) => {
+                let nh = match Json.arr_len(read doc, hidx) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+                var i = 0
+                while i < nh {
+                    let h = try map_err(Json.arr_get(read doc, hidx, i), |_| => 1)
+                    let owner = try jstr(read doc, h, "owner")
+                    let eff = try jstr(read doc, h, "effect")
+                    let hnd = try jstr(read doc, h, "handler")
+                    let ln = jint(read doc, h, "line", 0)
+                    let in_t = jbool(read doc, h, "in_test", false)
+                    let entry = try CliUtil.concat3(read eff, ":", read hnd)
+                    _ = try list_push(inout handler_records, HandlerRecord { owner: try bytes_clone(read owner), effect: eff, handler: hnd, line: ln, in_test: in_t })
+                    if not in_t {
+                        try add_owner_handler(inout handlers, read owner, take entry)
+                    }
+                    i += 1
+                }
+            }
+            err(_) => {
+            }
+        }
+        match Json.obj_get(read doc, r, "ambient_stdout") {
+            ok(aidx) => {
+                let na = match Json.arr_len(read doc, aidx) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+                var i = 0
+                while i < na {
+                    let ae = try map_err(Json.arr_get(read doc, aidx, i), |_| => 1)
+                    let ow = try jstr(read doc, ae, "owner")
+                    let bi_name = try jstr(read doc, ae, "builtin")
+                    let ln = jint(read doc, ae, "line", 0)
+                    let in_t = jbool(read doc, ae, "in_test", false)
+                    var ab = try buf_new(96)
+                    try map_err(Json.stringify(read doc, ae, inout ab), |_| => 1)
+                    _ = try list_push(inout ambient_stdout, AmbientStdoutRec { owner: ow, builtin: bi_name, line: ln, in_test: in_t, raw_json: try CliUtil.buf_to_bytes(read ab) })
+                    i += 1
+                }
+            }
+            err(_) => {
+            }
+        }
+        Sort.sort_list(inout ffi_externs)
+        return ok(ModuleSurface { ok_res: true, err_msg: "", mod_name: mod_name, pub_structs: pub_structs, pub_enums: pub_enums, pub_consts: pub_consts, pub_traits: pub_traits, pub_impls: pub_impls, c_exports: c_exports, fns: fns, ffi_externs: ffi_externs, handlers: handlers, handler_records: handler_records, ambient_stdout: ambient_stdout })
+    } close Json.free_doc(take doc)
+}
+
+struct DictDiff {
+    added: List(Bytes),
+    removed: List(Bytes),
+    changed: List(Bytes)
+}
+
+fn diff_kv_surface(old_d: read List(KvItem), new_d: read List(KvItem)) -> Result(DictDiff, Int) {
+    var added = try list_new(Bytes, 4)
+    var removed = try list_new(Bytes, 4)
+    var changed = try list_new(Bytes, 4)
+    var i = 0
+    while i < list_len(read new_d) {
+        if find_kv(read old_d, read new_d[i].key) < 0 {
+            _ = try list_push(inout added, try bytes_clone(read new_d[i].key))
+        }
+        i += 1
+    }
+    i = 0
+    while i < list_len(read old_d) {
+        let ni = find_kv(read new_d, read old_d[i].key)
+        if ni < 0 {
+            _ = try list_push(inout removed, try bytes_clone(read old_d[i].key))
+        } else if ni >= 0 and ni < list_len(read new_d) {
+            if not bytes_eq(read old_d[i].val, read new_d[ni].val) {
+                _ = try list_push(inout changed, try bytes_clone(read old_d[i].key))
+            }
+        }
+        i += 1
+    }
+    Sort.sort_list(inout added)
+    Sort.sort_list(inout removed)
+    Sort.sort_list(inout changed)
+    return ok(DictDiff { added: added, removed: removed, changed: changed })
+}
+
+struct FnChange {
+    name: Bytes,
+    old_sig: Bytes,
+    new_sig: Bytes
+}
+
+struct EffDelta {
+    fn_name: Bytes,
+    is_pub: Bool,
+    added: List(Bytes),
+    removed: List(Bytes)
+}
+
+struct HndDelta {
+    owner: Bytes,
+    added: List(Bytes),
+    removed: List(Bytes)
+}
+
+fn set_diff_sorted(a: read List(Bytes), b: read List(Bytes)) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, 4)
+    var i = 0
+    while i < list_len(read a) {
+        if not CliUtil.list_has(read b, read a[i]) {
+            _ = try CliUtil.list_push_unique(inout out, try bytes_clone(read a[i]))
+        }
+        i += 1
+    }
+    Sort.sort_list(inout out)
+    return ok(out)
+}
+
+fn find_owner_handlers(hs: read List(OwnerHandlers), owner: read Bytes) -> Result(List(Bytes), Int) {
+    var i = 0
+    while i < list_len(read hs) {
+        if bytes_eq(read hs[i].owner, read owner) {
+            return clone_str_list(read hs[i].entries)
+        }
+        i += 1
+    }
+    return list_new(Bytes, 1)
+}
+
+fn append_dict_diff_json(b: inout ByteBuf, d: read DictDiff) -> Result(Unit, Int) {
+    try buf_append_slice(inout b, str_slice("{\"added\":"))
+    try buf_append_bytes(inout b, try CliGraph.encode_json_str_list(read d.added))
+    try buf_append_slice(inout b, str_slice(",\"removed\":"))
+    try buf_append_bytes(inout b, try CliGraph.encode_json_str_list(read d.removed))
+    try buf_append_slice(inout b, str_slice(",\"changed\":"))
+    try buf_append_bytes(inout b, try CliGraph.encode_json_str_list(read d.changed))
+    try buf_push_byte(inout b, 125)
+    return ok(())
+}
+
+fn append_py_str_list(b: inout ByteBuf, xs: read List(Bytes)) -> Result(Unit, Int) {
+    try buf_push_byte(inout b, 91)
+    var i = 0
+    while i < list_len(read xs) {
+        if i > 0 {
+            try buf_append_slice(inout b, str_slice(", "))
+        }
+        try buf_push_byte(inout b, 39)
+        try buf_append_bytes(inout b, read xs[i])
+        try buf_push_byte(inout b, 39)
+        i += 1
+    }
+    try buf_push_byte(inout b, 93)
+    return ok(())
+}
+
+fn append_sec_text(b: inout ByteBuf, label: read Bytes, d: read DictDiff) -> Result(Unit, Int) {
+    if list_len(read d.added) == 0 and list_len(read d.removed) == 0 and list_len(read d.changed) == 0 {
+        return ok(())
+    }
+    try buf_append_slice(inout b, str_slice("  "))
+    try buf_append_bytes(inout b, read label)
+    try buf_append_slice(inout b, str_slice(": +"))
+    try append_py_str_list(inout b, read d.added)
+    try buf_append_slice(inout b, str_slice(" -"))
+    try append_py_str_list(inout b, read d.removed)
+    try buf_append_slice(inout b, str_slice(" ~"))
+    try append_py_str_list(inout b, read d.changed)
+    try buf_push_byte(inout b, 10)
+    return ok(())
+}
+
+fn run_rain_diff(layout: read RainLayout, old_path: read Bytes, new_path: read Bytes, as_json: Bool) -> Int with Files, Env, Process, Stdio, Clock {
+    let old_s = match extract_module_surface(read layout, read old_path, true) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if not old_s.ok_res {
+        if as_json {
+            match buf_new(256) {
+                ok(jb0) => {
+                    var jb = jb0
+                    _ = buf_append_slice(inout jb, str_slice("{\"ok\":false,\"old_path\":"))
+                    _ = CliUtil.append_json_str(inout jb, read old_path)
+                    _ = buf_append_slice(inout jb, str_slice(",\"new_path\":"))
+                    _ = CliUtil.append_json_str(inout jb, read new_path)
+                    _ = buf_append_slice(inout jb, str_slice(",\"errors\":["))
+                    _ = CliUtil.append_json_str(inout jb, read old_s.err_msg)
+                    _ = buf_append_slice(inout jb, str_slice("]}"))
+                    match CliUtil.buf_to_bytes(read jb) {
+                        ok(s) => {
+                            CliUtil.println(read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+        } else {
+            match CliUtil.concat2("rain diff error: ", read old_s.err_msg) {
+                ok(s) => {
+                    CliUtil.eprintln(read s)
+                }
+                err(_) => {
+                }
+            }
+        }
+        return 1
+    }
+    let new_s = match extract_module_surface(read layout, read new_path, true) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if not new_s.ok_res {
+        if as_json {
+            match buf_new(256) {
+                ok(jb0) => {
+                    var jb = jb0
+                    _ = buf_append_slice(inout jb, str_slice("{\"ok\":false,\"old_path\":"))
+                    _ = CliUtil.append_json_str(inout jb, read old_path)
+                    _ = buf_append_slice(inout jb, str_slice(",\"new_path\":"))
+                    _ = CliUtil.append_json_str(inout jb, read new_path)
+                    _ = buf_append_slice(inout jb, str_slice(",\"errors\":["))
+                    _ = CliUtil.append_json_str(inout jb, read new_s.err_msg)
+                    _ = buf_append_slice(inout jb, str_slice("]}"))
+                    match CliUtil.buf_to_bytes(read jb) {
+                        ok(s) => {
+                            CliUtil.println(read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+        } else {
+            match CliUtil.concat2("rain diff error: ", read new_s.err_msg) {
+                ok(s) => {
+                    CliUtil.eprintln(read s)
+                }
+                err(_) => {
+                }
+            }
+        }
+        return 1
+    }
+    let st_diff = match diff_kv_surface(read old_s.pub_structs, read new_s.pub_structs) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let en_diff = match diff_kv_surface(read old_s.pub_enums, read new_s.pub_enums) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let cn_diff = match diff_kv_surface(read old_s.pub_consts, read new_s.pub_consts) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let tr_diff = match diff_kv_surface(read old_s.pub_traits, read new_s.pub_traits) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let im_diff = match diff_kv_surface(read old_s.pub_impls, read new_s.pub_impls) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let cexp_diff = match diff_kv_surface(read old_s.c_exports, read new_s.c_exports) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var old_pub_fns = match list_new(KvItem, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var i = 0
+    while i < list_len(read old_s.fns) {
+        if old_s.fns[i].is_pub and not old_s.fns[i].is_extern and not old_s.fns[i].in_block {
+            match bytes_clone(read old_s.fns[i].name) {
+                ok(kn) => {
+                    match bytes_clone(read old_s.fns[i].canonical_sig) {
+                        ok(cs) => {
+                            _ = put_kv(inout old_pub_fns, take kn, take cs)
+                        }
+                        err(_) => {
+                            return 1
+                        }
+                    }
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+        }
+        i += 1
+    }
+    var new_pub_fns = match list_new(KvItem, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    i = 0
+    while i < list_len(read new_s.fns) {
+        if new_s.fns[i].is_pub and not new_s.fns[i].is_extern and not new_s.fns[i].in_block {
+            match bytes_clone(read new_s.fns[i].name) {
+                ok(kn) => {
+                    match bytes_clone(read new_s.fns[i].canonical_sig) {
+                        ok(cs) => {
+                            _ = put_kv(inout new_pub_fns, take kn, take cs)
+                        }
+                        err(_) => {
+                            return 1
+                        }
+                    }
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+        }
+        i += 1
+    }
+    let fn_d = match diff_kv_surface(read old_pub_fns, read new_pub_fns) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var fn_changed = match list_new(FnChange, list_len(read fn_d.changed) + 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    i = 0
+    while i < list_len(read fn_d.changed) {
+        let oi = find_kv(read old_pub_fns, read fn_d.changed[i])
+        let ni = find_kv(read new_pub_fns, read fn_d.changed[i])
+        if oi >= 0 and oi < list_len(read old_pub_fns) and ni >= 0 and ni < list_len(read new_pub_fns) {
+            let kn = match bytes_clone(read fn_d.changed[i]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            let os = match bytes_clone(read old_pub_fns[oi].val) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            let ns = match bytes_clone(read new_pub_fns[ni].val) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            _ = list_push(inout fn_changed, FnChange { name: kn, old_sig: os, new_sig: ns })
+        }
+        i += 1
+    }
+    var all_fn_names = match list_new(Bytes, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    i = 0
+    while i < list_len(read old_s.fns) {
+        match bytes_clone(read old_s.fns[i].name) {
+            ok(v) => {
+                _ = CliUtil.list_push_unique(inout all_fn_names, take v)
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < list_len(read new_s.fns) {
+        match bytes_clone(read new_s.fns[i].name) {
+            ok(v) => {
+                _ = CliUtil.list_push_unique(inout all_fn_names, take v)
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        i += 1
+    }
+    Sort.sort_list(inout all_fn_names)
+    var eff_deltas = match list_new(EffDelta, 8) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var cap_escalation = false
+    i = 0
+    while i < list_len(read all_fn_names) {
+        let oi = find_fn_idx(read old_s.fns, read all_fn_names[i])
+        let ni = find_fn_idx(read new_s.fns, read all_fn_names[i])
+        var oe = match list_new(Bytes, 1) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        var ne = match list_new(Bytes, 1) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        var is_p = false
+        if oi >= 0 and oi < list_len(read old_s.fns) {
+            oe = match clone_str_list(read old_s.fns[oi].effects) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            is_p = old_s.fns[oi].is_pub
+        }
+        if ni >= 0 and ni < list_len(read new_s.fns) {
+            ne = match clone_str_list(read new_s.fns[ni].effects) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            is_p = new_s.fns[ni].is_pub
+        }
+        let add_e = match set_diff_sorted(read ne, read oe) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let rem_e = match set_diff_sorted(read oe, read ne) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        if list_len(read add_e) > 0 or list_len(read rem_e) > 0 {
+            if list_len(read add_e) > 0 {
+                cap_escalation = true
+            }
+            let fnm = match bytes_clone(read all_fn_names[i]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            _ = list_push(inout eff_deltas, EffDelta { fn_name: fnm, is_pub: is_p, added: add_e, removed: rem_e })
+        }
+        i += 1
+    }
+    var all_owners = match list_new(Bytes, 8) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    i = 0
+    while i < list_len(read old_s.handlers) {
+        match bytes_clone(read old_s.handlers[i].owner) {
+            ok(v) => {
+                _ = CliUtil.list_push_unique(inout all_owners, take v)
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < list_len(read new_s.handlers) {
+        match bytes_clone(read new_s.handlers[i].owner) {
+            ok(v) => {
+                _ = CliUtil.list_push_unique(inout all_owners, take v)
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        i += 1
+    }
+    Sort.sort_list(inout all_owners)
+    var hnd_deltas = match list_new(HndDelta, 4) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    i = 0
+    while i < list_len(read all_owners) {
+        let oh = match find_owner_handlers(read old_s.handlers, read all_owners[i]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let nh = match find_owner_handlers(read new_s.handlers, read all_owners[i]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let add_h = match set_diff_sorted(read nh, read oh) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let rem_h = match set_diff_sorted(read oh, read nh) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        if list_len(read add_h) > 0 or list_len(read rem_h) > 0 {
+            var hi = 0
+            while hi < list_len(read add_h) {
+                let parts = match CliUtil.split_byte(read add_h[hi], 58) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+                let plen = list_len(read parts)
+                if plen > 0 {
+                    if is_live_handler(read parts[plen - 1]) or is_ffi_handler(read parts[plen - 1]) {
+                        cap_escalation = true
+                    }
+                }
+                hi += 1
+            }
+            let own = match bytes_clone(read all_owners[i]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            _ = list_push(inout hnd_deltas, HndDelta { owner: own, added: add_h, removed: rem_h })
+        }
+        i += 1
+    }
+    let ffi_added = match set_diff_sorted(read new_s.ffi_externs, read old_s.ffi_externs) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let ffi_removed = match set_diff_sorted(read old_s.ffi_externs, read new_s.ffi_externs) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if list_len(read ffi_added) > 0 {
+        cap_escalation = true
+    }
+    let mod_changed = not bytes_eq(read old_s.mod_name, read new_s.mod_name)
+    let breaking = mod_changed or list_len(read st_diff.removed) > 0 or list_len(read st_diff.changed) > 0 or list_len(read en_diff.removed) > 0 or list_len(read en_diff.changed) > 0 or list_len(read cn_diff.removed) > 0 or list_len(read cn_diff.changed) > 0 or list_len(read tr_diff.removed) > 0 or list_len(read tr_diff.changed) > 0 or list_len(read im_diff.removed) > 0 or list_len(read cexp_diff.removed) > 0 or list_len(read cexp_diff.changed) > 0 or list_len(read fn_d.removed) > 0 or list_len(read fn_changed) > 0
+    if as_json {
+        var jb = match buf_new(512) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        _ = buf_append_slice(inout jb, str_slice("{\"ok\":true,\"old_path\":"))
+        _ = CliUtil.append_json_str(inout jb, read old_path)
+        _ = buf_append_slice(inout jb, str_slice(",\"new_path\":"))
+        _ = CliUtil.append_json_str(inout jb, read new_path)
+        _ = buf_append_slice(inout jb, str_slice(",\"module_old\":"))
+        _ = CliUtil.append_json_str(inout jb, read old_s.mod_name)
+        _ = buf_append_slice(inout jb, str_slice(",\"module_new\":"))
+        _ = CliUtil.append_json_str(inout jb, read new_s.mod_name)
+        let mc_sl = if mod_changed {
+            yield str_slice("true")
+        } else {
+            yield str_slice("false")
+        }
+        let br_sl = if breaking {
+            yield str_slice("true")
+        } else {
+            yield str_slice("false")
+        }
+        let ce_sl = if cap_escalation {
+            yield str_slice("true")
+        } else {
+            yield str_slice("false")
+        }
+        _ = buf_append_slice(inout jb, str_slice(",\"module_changed\":"))
+        _ = buf_append_slice(inout jb, mc_sl)
+        _ = buf_append_slice(inout jb, str_slice(",\"breaking\":"))
+        _ = buf_append_slice(inout jb, br_sl)
+        _ = buf_append_slice(inout jb, str_slice(",\"capability_escalation\":"))
+        _ = buf_append_slice(inout jb, ce_sl)
+        _ = buf_append_slice(inout jb, str_slice(",\"pub_structs\":"))
+        _ = append_dict_diff_json(inout jb, read st_diff)
+        _ = buf_append_slice(inout jb, str_slice(",\"pub_enums\":"))
+        _ = append_dict_diff_json(inout jb, read en_diff)
+        _ = buf_append_slice(inout jb, str_slice(",\"pub_consts\":"))
+        _ = append_dict_diff_json(inout jb, read cn_diff)
+        _ = buf_append_slice(inout jb, str_slice(",\"pub_traits\":"))
+        _ = append_dict_diff_json(inout jb, read tr_diff)
+        _ = buf_append_slice(inout jb, str_slice(",\"pub_impls\":"))
+        _ = append_dict_diff_json(inout jb, read im_diff)
+        _ = buf_append_slice(inout jb, str_slice(",\"c_exports\":"))
+        _ = append_dict_diff_json(inout jb, read cexp_diff)
+        _ = buf_append_slice(inout jb, str_slice(",\"pub_fns\":{\"added\":"))
+        match CliGraph.encode_json_str_list(read fn_d.added) {
+            ok(s) => {
+                _ = buf_append_bytes(inout jb, read s)
+            }
+            err(_) => {
+            }
+        }
+        _ = buf_append_slice(inout jb, str_slice(",\"removed\":"))
+        match CliGraph.encode_json_str_list(read fn_d.removed) {
+            ok(s) => {
+                _ = buf_append_bytes(inout jb, read s)
+            }
+            err(_) => {
+            }
+        }
+        _ = buf_append_slice(inout jb, str_slice(",\"changed\":["))
+        i = 0
+        while i < list_len(read fn_changed) {
+            if i > 0 {
+                _ = buf_push_byte(inout jb, 44)
+            }
+            _ = buf_append_slice(inout jb, str_slice("{\"name\":"))
+            _ = CliUtil.append_json_str(inout jb, read fn_changed[i].name)
+            _ = buf_append_slice(inout jb, str_slice(",\"old\":"))
+            _ = CliUtil.append_json_str(inout jb, read fn_changed[i].old_sig)
+            _ = buf_append_slice(inout jb, str_slice(",\"new\":"))
+            _ = CliUtil.append_json_str(inout jb, read fn_changed[i].new_sig)
+            _ = buf_push_byte(inout jb, 125)
+            i += 1
+        }
+        _ = buf_append_slice(inout jb, str_slice("]},\"effect_deltas\":["))
+        i = 0
+        while i < list_len(read eff_deltas) {
+            if i > 0 {
+                _ = buf_push_byte(inout jb, 44)
+            }
+            _ = buf_append_slice(inout jb, str_slice("{\"fn\":"))
+            _ = CliUtil.append_json_str(inout jb, read eff_deltas[i].fn_name)
+            let psl = if eff_deltas[i].is_pub {
+                yield str_slice("true")
+            } else {
+                yield str_slice("false")
+            }
+            _ = buf_append_slice(inout jb, str_slice(",\"pub\":"))
+            _ = buf_append_slice(inout jb, psl)
+            _ = buf_append_slice(inout jb, str_slice(",\"added_effects\":"))
+            match clone_str_list(read eff_deltas[i].added) {
+                ok(al) => {
+                    match CliGraph.encode_json_str_list(read al) {
+                        ok(s) => {
+                            _ = buf_append_bytes(inout jb, read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            _ = buf_append_slice(inout jb, str_slice(",\"removed_effects\":"))
+            match clone_str_list(read eff_deltas[i].removed) {
+                ok(rl) => {
+                    match CliGraph.encode_json_str_list(read rl) {
+                        ok(s) => {
+                            _ = buf_append_bytes(inout jb, read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            _ = buf_push_byte(inout jb, 125)
+            i += 1
+        }
+        _ = buf_append_slice(inout jb, str_slice("],\"handler_deltas\":["))
+        i = 0
+        while i < list_len(read hnd_deltas) {
+            if i > 0 {
+                _ = buf_push_byte(inout jb, 44)
+            }
+            _ = buf_append_slice(inout jb, str_slice("{\"owner\":"))
+            _ = CliUtil.append_json_str(inout jb, read hnd_deltas[i].owner)
+            _ = buf_append_slice(inout jb, str_slice(",\"added_handlers\":"))
+            match clone_str_list(read hnd_deltas[i].added) {
+                ok(al) => {
+                    match CliGraph.encode_json_str_list(read al) {
+                        ok(s) => {
+                            _ = buf_append_bytes(inout jb, read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            _ = buf_append_slice(inout jb, str_slice(",\"removed_handlers\":"))
+            match clone_str_list(read hnd_deltas[i].removed) {
+                ok(rl) => {
+                    match CliGraph.encode_json_str_list(read rl) {
+                        ok(s) => {
+                            _ = buf_append_bytes(inout jb, read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            _ = buf_push_byte(inout jb, 125)
+            i += 1
+        }
+        _ = buf_append_slice(inout jb, str_slice("],\"ffi_externs\":{\"added\":"))
+        match CliGraph.encode_json_str_list(read ffi_added) {
+            ok(s) => {
+                _ = buf_append_bytes(inout jb, read s)
+            }
+            err(_) => {
+            }
+        }
+        _ = buf_append_slice(inout jb, str_slice(",\"removed\":"))
+        match CliGraph.encode_json_str_list(read ffi_removed) {
+            ok(s) => {
+                _ = buf_append_bytes(inout jb, read s)
+            }
+            err(_) => {
+            }
+        }
+        _ = buf_append_slice(inout jb, str_slice("}}"))
+        match CliUtil.buf_to_bytes(read jb) {
+            ok(s) => {
+                CliUtil.println(read s)
+            }
+            err(_) => {
+            }
+        }
+        return 0
+    }
+    var tb = match buf_new(512) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    _ = buf_append_slice(inout tb, str_slice("Rain Semantic Diff: "))
+    _ = buf_append_bytes(inout tb, read old_path)
+    _ = buf_append_slice(inout tb, str_slice(" -> "))
+    _ = buf_append_bytes(inout tb, read new_path)
+    let br_s = if breaking {
+        yield str_slice("True")
+    } else {
+        yield str_slice("False")
+    }
+    let ce_s = if cap_escalation {
+        yield str_slice("True")
+    } else {
+        yield str_slice("False")
+    }
+    _ = buf_append_slice(inout tb, str_slice("\n  breaking: "))
+    _ = buf_append_slice(inout tb, br_s)
+    _ = buf_append_slice(inout tb, str_slice("\n  capability_escalation: "))
+    _ = buf_append_slice(inout tb, ce_s)
+    _ = buf_push_byte(inout tb, 10)
+    i = 0
+    while i < list_len(read eff_deltas) {
+        _ = buf_append_slice(inout tb, str_slice("  effect "))
+        _ = buf_append_bytes(inout tb, read eff_deltas[i].fn_name)
+        let ps = if eff_deltas[i].is_pub {
+            yield str_slice("True")
+        } else {
+            yield str_slice("False")
+        }
+        _ = buf_append_slice(inout tb, str_slice(" (pub="))
+        _ = buf_append_slice(inout tb, ps)
+        _ = buf_append_slice(inout tb, str_slice("): +"))
+        match clone_str_list(read eff_deltas[i].added) {
+            ok(al) => {
+                _ = append_py_str_list(inout tb, read al)
+            }
+            err(_) => {
+            }
+        }
+        _ = buf_append_slice(inout tb, str_slice(" -"))
+        match clone_str_list(read eff_deltas[i].removed) {
+            ok(rl) => {
+                _ = append_py_str_list(inout tb, read rl)
+            }
+            err(_) => {
+            }
+        }
+        _ = buf_push_byte(inout tb, 10)
+        i += 1
+    }
+    i = 0
+    while i < list_len(read hnd_deltas) {
+        _ = buf_append_slice(inout tb, str_slice("  handler "))
+        _ = buf_append_bytes(inout tb, read hnd_deltas[i].owner)
+        _ = buf_append_slice(inout tb, str_slice(": +"))
+        match clone_str_list(read hnd_deltas[i].added) {
+            ok(al) => {
+                _ = append_py_str_list(inout tb, read al)
+            }
+            err(_) => {
+            }
+        }
+        _ = buf_append_slice(inout tb, str_slice(" -"))
+        match clone_str_list(read hnd_deltas[i].removed) {
+            ok(rl) => {
+                _ = append_py_str_list(inout tb, read rl)
+            }
+            err(_) => {
+            }
+        }
+        _ = buf_push_byte(inout tb, 10)
+        i += 1
+    }
+    if list_len(read ffi_added) > 0 or list_len(read ffi_removed) > 0 {
+        _ = buf_append_slice(inout tb, str_slice("  ffi_externs: +"))
+        _ = append_py_str_list(inout tb, read ffi_added)
+        _ = buf_append_slice(inout tb, str_slice(" -"))
+        _ = append_py_str_list(inout tb, read ffi_removed)
+        _ = buf_push_byte(inout tb, 10)
+    }
+    _ = append_sec_text(inout tb, "pub_fns", read fn_d)
+    _ = append_sec_text(inout tb, "c_exports", read cexp_diff)
+    _ = append_sec_text(inout tb, "pub_structs", read st_diff)
+    _ = append_sec_text(inout tb, "pub_enums", read en_diff)
+    _ = append_sec_text(inout tb, "pub_consts", read cn_diff)
+    _ = append_sec_text(inout tb, "pub_traits", read tr_diff)
+    _ = append_sec_text(inout tb, "pub_impls", read im_diff)
+    match CliUtil.buf_to_bytes(read tb) {
+        ok(s) => {
+            CliUtil.print_raw(read s)
+        }
+        err(_) => {
+        }
+    }
+    return 0
+}
+
+pub fn cmd_diff(layout: read RainLayout, args: read List(Bytes)) -> Int with Files, Env, Process, Stdio, Clock {
+    var as_json = false
+    var files = match list_new(Bytes, 4) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var i = 0
+    while i < list_len(read args) {
+        if bytes_eq(read args[i], "--json") {
+            as_json = true
+        } else if not CliUtil.bytes_starts_with(read args[i], "--") {
+            match bytes_clone(read args[i]) {
+                ok(cp) => {
+                    _ = list_push(inout files, take cp)
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+        }
+        i += 1
+    }
+    if list_len(read files) != 2 {
+        let msg = "usage: rain diff [--json] OLD.rain NEW.rain"
+        if as_json {
+            match buf_new(128) {
+                ok(jb0) => {
+                    var jb = jb0
+                    _ = buf_append_slice(inout jb, str_slice("{\"ok\":false,\"error\":"))
+                    _ = CliUtil.append_json_str(inout jb, msg)
+                    _ = buf_append_slice(inout jb, str_slice(",\"errors\":["))
+                    _ = CliUtil.append_json_str(inout jb, msg)
+                    _ = buf_append_slice(inout jb, str_slice("]}"))
+                    match CliUtil.buf_to_bytes(read jb) {
+                        ok(s) => {
+                            CliUtil.println(read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+        } else {
+            CliUtil.eprintln(msg)
+        }
+        return 2
+    }
+    return run_rain_diff(read layout, read files[0], read files[1], as_json)
+}

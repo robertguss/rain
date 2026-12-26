@@ -142,7 +142,7 @@ def compile_case(directory, compiler, cc, env, program, interfaces=()):
     subprocess.run([compiler, "emit-c", "--emit-lines", *interfaces, source, "-o", generated],
                    check=True, env=env, timeout=90)
     compiled = generated.read_text()
-    driver = runpy.run_path(str(ROOT / "tools" / "rain.py"))
+    sys.path.insert(0, str(ROOT / "tests")); import _rain_test_util as _rtu; driver = vars(_rtu)
     inc_flags, rt_arc = driver["runtime_compile_args"](directory, sanitize=True)
     subprocess.run([cc, "-std=c17", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
@@ -188,12 +188,12 @@ def main():
         env = dict(os.environ, RAIN_CACHE_DIR=str(cache), RAIN_CHECK_LEAKS="1",
                    UBSAN_OPTIONS="halt_on_error=1",
                    ASAN_OPTIONS="detect_stack_use_after_return=1")
-        driver = runpy.run_path(str(ROOT / "tools" / "rain.py"))
+        sys.path.insert(0, str(ROOT / "tests")); import _rain_test_util as _rtu; driver = vars(_rtu)
         compiler = sys.argv[1] if len(sys.argv) == 2 else str(driver["ensure_rainc"](cache))
         cc = driver["find_cc"]()
         check_specializations(directory, compiler, cc, env)
         check_budget(directory, compiler, cc, env)
-        ex = subprocess.run([sys.executable, "-B", str(ROOT / "tools" / "rain.py"),
+        ex = subprocess.run([str(ROOT / "bin" / "rain"),
                              "run", "--sanitize", str(ROOT / "examples" / "v07b_closure_spec.rain")],
                             env=env, capture_output=True, text=True, timeout=90)
         assert ex.returncode == 0 and "8555713254214323752" in ex.stdout, (ex.stdout, ex.stderr)

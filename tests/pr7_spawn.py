@@ -122,7 +122,7 @@ fn main() -> Int {
     return 0
 }
 """)
-        run = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(path)],
+        run = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(path)],
                       {"RAIN_CHECK_LEAKS": "1", "UBSAN_OPTIONS": "halt_on_error=1"})
         assert run.returncode == 0 and run.stdout.strip() == "49", (run.stdout, run.stderr)
         path.write_text("""module ScopeNames
@@ -136,7 +136,7 @@ fn main() -> Int {
     return 0
 }
 """)
-        run = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(path)],
+        run = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(path)],
                       {"RAIN_CHECK_LEAKS": "1", "UBSAN_OPTIONS": "halt_on_error=1"})
         assert run.returncode == 0 and run.stdout.strip() == "10", (run.stdout, run.stderr)
         negatives = [
@@ -156,7 +156,7 @@ fn bad() -> Result(Int, Int) {{
     return ok(0)
 }}
 """)
-            chk = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(path)])
+            chk = run_cmd([str(RAIN_CLI), "check", "--json", str(path)])
             assert chk.returncode != 0, chk.stdout
             assert code in {d["code"] for d in json.loads(chk.stdout)["diagnostics"]}, chk.stdout
         for statements, code in [
@@ -169,7 +169,7 @@ fn bad() -> Result(Int, Int) {{
             ("scope { with cown c = 0 { spawn [c] { _ = c } } }", "R101"),
         ]:
             path.write_text(HEADER + f"\nfn bad() -> Unit {{\n    {statements}\n}}\n")
-            chk = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(path)])
+            chk = run_cmd([str(RAIN_CLI), "check", "--json", str(path)])
             assert chk.returncode != 0, chk.stdout
             assert code in {d["code"] for d in json.loads(chk.stdout)["diagnostics"]}, chk.stdout
         path.write_text(HEADER + """
@@ -186,7 +186,7 @@ fn bad_iso() -> Int {
     return unwrap_or(r, 1)
 }
 """)
-        chk = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(path)])
+        chk = run_cmd([str(RAIN_CLI), "check", "--json", str(path)])
         assert chk.returncode != 0 and "R608" in {
             d["code"] for d in json.loads(chk.stdout)["diagnostics"]
         }, chk.stdout
@@ -285,7 +285,7 @@ fn main() -> Int {
     return 0
 }
 """)
-        run = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(path)],
+        run = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(path)],
                       {"RAIN_CHECK_LEAKS": "1", "UBSAN_OPTIONS": "halt_on_error=1",
                        "ASAN_OPTIONS": "detect_stack_use_after_return=1"})
         assert run.returncode == 0, (run.stdout, run.stderr)
@@ -324,20 +324,20 @@ fn main() -> Int {
     return 0
 }
 """)
-        run = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(path)],
+        run = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(path)],
                       {"RAIN_CHECK_LEAKS": "1", "UBSAN_OPTIONS": "halt_on_error=1"})
         assert run.returncode == 0 and run.stdout.strip() == "21945", (run.stdout, run.stderr)
         path.write_text(BLOCKING)
-        run = subprocess.run([sys.executable, str(RAIN_CLI), "test", "--sanitize", "--json",
+        run = subprocess.run([str(RAIN_CLI), "test", "--sanitize", "--json",
                               str(path)], capture_output=True, text=True, timeout=45,
                              env={**os.environ, "RAIN_CHECK_LEAKS": "1",
                                   "UBSAN_OPTIONS": "halt_on_error=1"})
         assert run.returncode == 0 and json.loads(run.stdout)["passed"] == 2, run
     env = {"RAIN_CHECK_LEAKS": "1", "UBSAN_OPTIONS": "halt_on_error=1",
            "ASAN_OPTIONS": "detect_stack_use_after_return=1"}
-    run = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", WORKLOAD], env)
+    run = run_cmd([str(RAIN_CLI), "run", "--sanitize", WORKLOAD], env)
     assert run.returncode == 0 and run.stdout.strip() == "220", (run.stdout, run.stderr)
-    replay = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seeds", "50", "--jobs", "4",
+    replay = run_cmd([str(RAIN_CLI), "sim", "--seeds", "50", "--jobs", "4",
                       "--rate", "15", "--sanitize", "--json", WORKLOAD], env)
     assert replay.returncode == 0, (replay.stdout, replay.stderr)
     report = json.loads(replay.stdout)

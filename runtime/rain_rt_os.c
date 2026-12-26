@@ -439,6 +439,8 @@ RainRes_FileStat_Int rain_file_stat(const Rain_Bytes *path) {
     char pbuf[1025]; struct stat st;
     if (!rain_cpath_copy(path, pbuf) || stat(pbuf, &st) != 0)
         return (RainRes_FileStat_Int){ .err = 1 };
+    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
+        return (RainRes_FileStat_Int){ .err = 1 };
     return (RainRes_FileStat_Int){ .is_ok = true,
         .ok = { .size = (int64_t)st.st_size, .is_dir = S_ISDIR(st.st_mode),
                 .mtime_ms = rain_stat_mtime_ms(&st) } };
@@ -1250,19 +1252,19 @@ int rain_proc_mock_register(
     if (mp->err_len > 0u) memcpy(mp->err, rain_bytes_ptr(err), mp->err_len);
     return 0;
 }
-static RainRes_Int_Int rain_proc_run_mock(const Rain_Bytes *cmd,
-                                          Rain_ByteBuf *ob, Rain_ByteBuf *eb) {
+RainRes_Int_Int rain_proc_run_mock(const Rain_Bytes *cmd,
+                                   Rain_ByteBuf *ob, Rain_ByteBuf *eb) {
     uint32_t cl = rain_bytes_raw_len(cmd);
     Rain_MockProc *procs = rain_mock_proc_table();
     for (uint32_t i = 0u; i < 16u; i++) {
         Rain_MockProc *mp = &procs[i];
         if (!mp->used || strlen(mp->cmd) != cl ||
             memcmp(mp->cmd, rain_bytes_ptr(cmd), cl) != 0) continue;
-        if (mp->out_len > 0u) {
+        if (ob != NULL && mp->out_len > 0u) {
             if (!rain_buf_grow(ob, mp->out_len)) return (RainRes_Int_Int){ .err = 2 };
             memcpy(ob->data + ob->len, mp->out, mp->out_len); ob->len += mp->out_len;
         }
-        if (mp->err_len > 0u) {
+        if (eb != NULL && mp->err_len > 0u) {
             if (!rain_buf_grow(eb, mp->err_len)) return (RainRes_Int_Int){ .err = 2 };
             memcpy(eb->data + eb->len, mp->err, mp->err_len); eb->len += mp->err_len;
         }
@@ -1298,7 +1300,7 @@ static int rain_proc_drain(int fd_out, int fd_err, Rain_ByteBuf *ob, Rain_ByteBu
     return err;
 }
 #ifndef RAIN_SIM_MODE
-static int rain_proc_pipe(int p[2]) {
+int rain_proc_pipe(int p[2]) {
 #ifdef __linux__
     if (pipe2(p, O_CLOEXEC) != 0) return -1;
 #else
@@ -1315,14 +1317,16 @@ static int rain_proc_pipe(int p[2]) {
 fail:
     close(p[0]); close(p[1]); return -1;
 }
-#if defined(__linux__)
-extern int posix_spawn_file_actions_addclosefrom_np(posix_spawn_file_actions_t *, int)
-    __attribute__((weak));
-static void rain_proc_close_fds_from(int lowfd) {
+void rain_proc_close_fds_from(int lowfd) {
 #ifdef SYS_close_range
     if (syscall(SYS_close_range, (unsigned)lowfd, ~0u, 0u) == 0) return;
 #endif
-    int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#ifdef __APPLE__
+    const char *fd_dir = "/dev/fd";
+#else
+    const char *fd_dir = "/proc/self/fd";
+#endif
+    int dfd = open(fd_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd >= 0) {
         DIR *dir = fdopendir(dfd);
         if (dir) {
@@ -1343,6 +1347,9 @@ static void rain_proc_close_fds_from(int lowfd) {
     if (lim > 65536L) lim = 65536L;
     for (int fd = lowfd; fd < (int)lim; fd++) close(fd);
 }
+#if defined(__linux__)
+extern int posix_spawn_file_actions_addclosefrom_np(posix_spawn_file_actions_t *, int)
+    __attribute__((weak));
 static int rain_proc_spawn_fork(pid_t *pid, char **argv, int out, int err) {
     pid_t child = fork();
     if (child < 0) return errno ? errno : EAGAIN;
@@ -1399,7 +1406,7 @@ RainRes_Int_Int rain_proc_run(
         Rain_ByteBuf *ob, Rain_ByteBuf *eb) {
     if (g_rain_caps.process_h != RAIN_CAP_MOCK && g_rain_caps.process_h != RAIN_CAP_OS)
         return (RainRes_Int_Int){ .err = 9 };
-    if (!rain_valid_path(cmd) || args->len > 256u) return (RainRes_Int_Int){ .err = 1 };
+    if (!rain_valid_path(cmd) || args->len > 4096u) return (RainRes_Int_Int){ .err = 1 };
     for (uint32_t i = 0u; i < args->len; i++) {
         const Rain_Bytes *a = &args->items[i];
         if (memchr(rain_bytes_ptr(a), 0, rain_bytes_raw_len(a)))
@@ -1409,10 +1416,12 @@ RainRes_Int_Int rain_proc_run(
 #ifdef RAIN_SIM_MODE
     return rain_proc_run_mock(cmd, ob, eb);
 #else
-    char *argv[258]; uint32_t ac = 0u;
+    char **argv = (char **)calloc((size_t)args->len + 2u, sizeof(char *));
+    if (!argv) return (RainRes_Int_Int){ .err = 2 };
+    uint32_t ac = 0u;
     uint32_t cl = rain_bytes_raw_len(cmd);
     argv[ac] = (char *)malloc((size_t)cl + 1u);
-    if (!argv[ac]) return (RainRes_Int_Int){ .err = 2 };
+    if (!argv[ac]) { free(argv); return (RainRes_Int_Int){ .err = 2 }; }
     memcpy(argv[ac], rain_bytes_ptr(cmd), cl); argv[ac][cl] = '\0'; ac += 1u;
     bool arg_ok = true;
     for (uint32_t i = 0u; i < args->len; i++) {
@@ -1432,6 +1441,7 @@ RainRes_Int_Int rain_proc_run(
         close(op[1]); if (rc) close(op[0]);
     }
     for (uint32_t i = 0u; i < ac; i++) free(argv[i]);
+    free(argv);
     if (rc != 0) return (RainRes_Int_Int){ .err = arg_ok ? 1 : 2 };
     int derr = rain_proc_drain(op[0], ep[0], ob, eb);
     int st = 0;
@@ -1541,17 +1551,89 @@ RainRes_Int_Int rain_stdio_read_line(Rain_ByteBuf *buf, int64_t max_b) {
 #else
     uint32_t got = 0u;
     while (got < (uint32_t)max_b) {
-        errno = 0;
-        int ch = fgetc(stdin);
-        if (ch == EOF) {
-            if (ferror(stdin) && errno == EINTR) { clearerr(stdin); continue; }
-            if (ferror(stdin)) return (RainRes_Int_Int){ .err = 1 };
-            break;
+        uint8_t ch = 0u;
+        ssize_t nr = read(STDIN_FILENO, &ch, 1u);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            (void)fgetc(stdin);
+            return (RainRes_Int_Int){ .err = 1 };
         }
+        if (nr == 0) break;
         if (!rain_buf_grow(buf, 1u)) return (RainRes_Int_Int){ .err = 2 };
-        buf->data[buf->len++] = (uint8_t)ch; got += 1u;
-        if (ch == '\n') break;
+        buf->data[buf->len++] = ch;
+        got += 1u;
+        if (ch == (uint8_t)'\n') break;
     }
     return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)got };
+#endif
+}
+RainRes_Int_Int rain_stdio_read_bytes(Rain_ByteBuf *buf, int64_t max_b) {
+    if (max_b <= 0 || max_b > (int64_t)RAIN_BYTES_MAX) return (RainRes_Int_Int){ .err = 1 };
+    if (g_rain_caps.stdio_h == RAIN_CAP_MOCK) {
+        Rain_MockInput *input = rain_stdio_mock_input();
+        if (input->head == input->tail)
+            return (RainRes_Int_Int){ .is_ok = true, .ok = 0LL };
+        Rain_MockLine *ml = &input->lines[input->head];
+        uint32_t left = ml->len - ml->pos;
+        uint32_t n = left < (uint32_t)max_b ? left : (uint32_t)max_b;
+        if (!rain_buf_grow(buf, n)) return (RainRes_Int_Int){ .err = 2 };
+        if (n > 0u) memcpy(buf->data + buf->len, ml->data + ml->pos, n);
+        buf->len += n;
+        ml->pos += n;
+        if (ml->pos == ml->len) {
+            free(ml->data);
+            ml->data = NULL;
+            ml->len = 0u;
+            ml->pos = 0u;
+            input->head = (input->head + 1u) % RAIN_MOCK_LINE_CAP;
+        }
+        return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)n };
+    }
+    if (g_rain_caps.stdio_h != RAIN_CAP_OS) return (RainRes_Int_Int){ .err = 9 };
+#ifdef RAIN_SIM_MODE
+    return (RainRes_Int_Int){ .is_ok = true, .ok = 0LL };
+#else
+    uint32_t req = (uint32_t)max_b > 65536u ? 65536u : (uint32_t)max_b;
+    uint8_t tmp[4096];
+    uint32_t chunk = req > (uint32_t)sizeof(tmp) ? (uint32_t)sizeof(tmp) : req;
+    ssize_t nr;
+    do { nr = read(STDIN_FILENO, tmp, chunk); } while (nr < 0 && errno == EINTR);
+    if (nr < 0) return (RainRes_Int_Int){ .err = 1 };
+    if (nr == 0) return (RainRes_Int_Int){ .is_ok = true, .ok = 0LL };
+    if (!rain_buf_grow(buf, (uint32_t)nr)) return (RainRes_Int_Int){ .err = 2 };
+    memcpy(buf->data + buf->len, tmp, (size_t)nr);
+    buf->len += (uint32_t)nr;
+    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)nr };
+#endif
+}
+RainRes_Bool_Int rain_stdio_poll_readable(int64_t timeout_ms) {
+    if (timeout_ms < -1 || timeout_ms > (int64_t)INT_MAX)
+        return (RainRes_Bool_Int){ .err = 1 };
+    if (g_rain_caps.stdio_h == RAIN_CAP_MOCK) {
+        Rain_MockInput *input = rain_stdio_mock_input();
+        return (RainRes_Bool_Int){ .is_ok = true, .ok = input->head != input->tail };
+    }
+    if (g_rain_caps.stdio_h != RAIN_CAP_OS) return (RainRes_Bool_Int){ .err = 9 };
+#ifdef RAIN_SIM_MODE
+    return (RainRes_Bool_Int){ .is_ok = true, .ok = false };
+#else
+    int64_t deadline = timeout_ms > 0 ? rain_time_add(rain_monotonic_ms(), timeout_ms) : 0;
+    for (;;) {
+        int wait_ms = (int)timeout_ms;
+        if (timeout_ms > 0) {
+            int64_t rem = deadline - rain_monotonic_ms();
+            if (rem <= 0) return (RainRes_Bool_Int){ .is_ok = true, .ok = false };
+            wait_ms = rem > (int64_t)INT_MAX ? INT_MAX : (int)rem;
+        }
+        struct pollfd pfd;
+        pfd.fd = STDIN_FILENO;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1u, wait_ms);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr < 0) return (RainRes_Bool_Int){ .err = 1 };
+        bool ready = pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+        return (RainRes_Bool_Int){ .is_ok = true, .ok = ready };
+    }
 #endif
 }

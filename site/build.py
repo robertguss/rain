@@ -49,8 +49,8 @@ def count_tamper_checks() -> int:
 
 
 def read_rain_version() -> str:
-    txt = (REPO_ROOT / "tools" / "rain.py").read_text(encoding="utf-8")
-    m = re.search(r'^RAIN_VERSION\s*=\s*"([^"]+)"', txt, re.MULTILINE)
+    txt = (REPO_ROOT / "cli" / "cli_version.rain").read_text(encoding="utf-8")
+    m = re.search(r'^pub const RAIN_VERSION: Bytes = "([^"]+)"', txt, re.MULTILINE)
     return m.group(1) if m else "0.14.0"
 
 

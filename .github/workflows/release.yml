@@ -31,20 +31,18 @@ jobs:
         env:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          python3 -B - "$TAG" <<'PY'
-          import pathlib, re, sys
-
-          tag = sys.argv[1]
-          if not re.fullmatch(r"v0\.\d+\.\d+(-[a-z0-9.]+)?", tag):
-              raise SystemExit(f"refusing non-pre-1.0 tag: {tag}")
-          want = tag[1:]
-          src = pathlib.Path("tools/rain.py").read_text(encoding="utf-8")
-          m = re.search(r'^RAIN_VERSION\s*=\s*"([^"]+)"', src, re.MULTILINE)
-          if not m or m.group(1) != want:
-              got = m.group(1) if m else "<missing>"
-              raise SystemExit(f"tools/rain.py RAIN_VERSION={got!r} != tag {want!r}")
-          print(f"VERIFIED {tag} == RAIN_VERSION {want}")
-          PY
+          set -eu
+          printf '%s' "$TAG" | grep -Eq '^v0\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$' || {
+            echo "refusing non-pre-1.0 tag: $TAG" >&2
+            exit 1
+          }
+          WANT="${TAG#v}"
+          GOT=$(sed -n 's/^pub const RAIN_VERSION: Bytes = "\([^"]*\)"$/\1/p' cli/cli_version.rain)
+          if [ "$GOT" != "$WANT" ]; then
+            echo "cli/cli_version.rain RAIN_VERSION='$GOT' != tag '$WANT'" >&2
+            exit 1
+          fi
+          echo "VERIFIED ${TAG} == RAIN_VERSION ${WANT}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
   package:
@@ -68,38 +66,53 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang python3
+          sudo apt-get install -y clang
 
-      - name: Build and smoke-test relocatable prefix
+      - name: Build and smoke-test relocatable zero-Python prefix
         env:
           TAG: ${{ needs.verify_tag.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
-          set -euo pipefail
+          set -eu
           STAGE="/tmp/rain-${TAG}-${TARGET}"
           rm -rf "$STAGE"
-          python3 -B tools/install_prefix.py --prefix "$STAGE" --cc clang
+          sh scripts/bootstrap.sh --prefix "$STAGE" --cc clang
+
+          PY_FILES=$(find "$STAGE" -name '*.py')
+          if [ -n "$PY_FILES" ]; then
+            echo "unexpected .py files in shipped prefix: $PY_FILES" >&2
+            exit 1
+          fi
+
+          ZPATH="/tmp/rain-zpath-${TARGET}"
+          rm -rf "$ZPATH"
+          mkdir -p "$ZPATH"
+          for tool in clang ld as ar sh mkdir rm cp mv grep sed nm objdump git; do
+            p=$(command -v "$tool" 2>/dev/null || true)
+            [ -n "$p" ] && ln -sf "$p" "$ZPATH/$tool"
+          done
 
           SMOKE="/tmp/rain-smoke-${TARGET}"
           rm -rf "$SMOKE"
           mkdir -p "$SMOKE"
           export RAIN_CACHE_DIR="$SMOKE/cache"
-          "$STAGE/bin/rain" version | grep -F "rain ${TAG#v} ("
+          unset RAIN_HOME || true
+          PATH="$ZPATH" "$STAGE/bin/rain" version | grep -F "rain ${TAG#v} ("
           (
             cd "$SMOKE"
-            "$STAGE/bin/rain" new demo
+            PATH="$ZPATH" "$STAGE/bin/rain" new demo
             cd demo
-            "$STAGE/bin/rain" check
-            "$STAGE/bin/rain" test
-            OUT=$("$STAGE/bin/rain" run)
+            PATH="$ZPATH" "$STAGE/bin/rain" check
+            PATH="$ZPATH" "$STAGE/bin/rain" test
+            OUT=$(PATH="$ZPATH" "$STAGE/bin/rain" run)
             test "$OUT" = "42"
-            "$STAGE/bin/rain" format --check --forbid-comments
-            "$STAGE/bin/rain" doc std.Json | grep -F "stringify"
+            PATH="$ZPATH" "$STAGE/bin/rain" format --check --forbid-comments
+            PATH="$ZPATH" "$STAGE/bin/rain" doc std.Json | grep -F "stringify"
           )
 
           ARCHIVE="/tmp/rain-${TAG}-${TARGET}.tar.gz"
           tar -C /tmp -czf "$ARCHIVE" "rain-${TAG}-${TARGET}"
-          rm -rf "$SMOKE"
+          rm -rf "$SMOKE" "$ZPATH"
 
       - uses: actions/upload-artifact@v4
         with:

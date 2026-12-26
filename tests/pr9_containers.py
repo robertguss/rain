@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 
 from pr9_contracts import CLI, ROOT, run_json
@@ -36,7 +37,7 @@ def check_map(mode):
 
 
 def check_decimal(td):
-    driver = runpy.run_path(str(ROOT / "tools/rain.py"))
+    sys.path.insert(0, str(ROOT / "tests")); import _rain_test_util as _rtu; driver = vars(_rtu)
     cache = Path(os.environ["RAIN_CACHE_DIR"])
     binary = td / "decimal"
     includes, archive = driver["runtime_compile_args"](cache, sanitize=True)
@@ -49,7 +50,7 @@ def check_decimal(td):
 
 
 def check_hash_count(td):
-    driver = runpy.run_path(str(ROOT / "tools/rain.py"))
+    sys.path.insert(0, str(ROOT / "tests")); import _rain_test_util as _rtu; driver = vars(_rtu)
     cache = Path(os.environ["RAIN_CACHE_DIR"])
     compiler = driver["ensure_rainc"](cache)
     c = td / "count.c"

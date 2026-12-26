@@ -8,18 +8,16 @@ import tempfile
 sys.dont_write_bytecode = True
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-TOOLS_DIR = REPO_ROOT / "tools"
-RAIN_CLI = TOOLS_DIR / "rain.py"
+RAIN_CLI = REPO_ROOT / "bin" / "rain"
+if str(REPO_ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
 
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
-
-import rain_mcp
+import _rain_test_util as rtu
 
 
 def run_audit(args: list[str], cwd: pathlib.Path | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-B", str(RAIN_CLI), "audit", *args],
+        [str(RAIN_CLI), "audit", *args],
         cwd=cwd or REPO_ROOT,
         text=True,
         capture_output=True,
@@ -101,7 +99,7 @@ def test_panic_detection_and_mcp() -> None:
         assert data["panic_sites"]["uncaught_in_main"] is True
         assert "Panicky.risky" in data["panic_sites"]["functions_with_panic"]
 
-        mcp_res = rain_mcp.call_tool("rain_audit", {"path": str(src), "certs": True})
+        mcp_res = rtu.mcp_call("rain_audit", {"path": str(src), "certs": True})
         assert mcp_res["isError"] is False, mcp_res
         mcp_data = json.loads(mcp_res["content"][0]["text"])
         assert mcp_data["schema"] == "rain.trust_receipt.v1"

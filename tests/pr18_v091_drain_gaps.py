@@ -8,7 +8,7 @@ import tempfile
 sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN = REPO / "tools" / "rain.py"
+RAIN = REPO / "bin" / "rain"
 
 
 def run_rain(args, cwd=None, env=None):
@@ -16,7 +16,7 @@ def run_rain(args, cwd=None, env=None):
     if env:
         full_env.update(env)
     return subprocess.run(
-        [sys.executable, "-B", str(RAIN), *args],
+        [str(RAIN), *args],
         cwd=cwd or REPO,
         env=full_env,
         text=True,
@@ -428,8 +428,8 @@ fn bad() -> Int {
 
 
 def main():
-    sys.path.insert(0, str(REPO / "tools"))
-    import rain as rain_cli
+    sys.path.insert(0, str(REPO / "tests"))
+    import _rain_test_util as rain_cli
 
     rainc = rain_cli.ensure_rainc(rain_cli.cache_root())
     with tempfile.TemporaryDirectory(prefix="rain_pr18_") as td:

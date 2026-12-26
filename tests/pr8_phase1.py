@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-RAIN = ROOT / "tools" / "rain.py"
+RAIN = ROOT / "bin" / "rain"
 SAN_ENV = {
     "RAIN_CHECK_LEAKS": "1",
     "UBSAN_OPTIONS": "halt_on_error=1",
@@ -21,7 +21,7 @@ SAN_ENV = {
 
 def run_cli(env, *args, timeout=180):
     return subprocess.run(
-        [sys.executable, "-B", str(RAIN), *[str(a) for a in args]],
+        [str(RAIN), *[str(a) for a in args]],
         cwd=ROOT,
         env=env,
         capture_output=True,

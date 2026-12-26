@@ -127,6 +127,8 @@ typedef struct {
     bool used;
     Rain_Bytes key;
     Rain_Bytes val;
+    uint16_t mode;
+    int64_t tick;
 } Rain_WasmKv;
 
 enum {
@@ -210,6 +212,8 @@ static Rain_WasmKv *wasm_kv_find(Rain_WasmKv *tbl, const Rain_Bytes *k, bool cre
     if (!create || vacant == NULL) return NULL;
     if (!rain_clone_try_Bytes(k, &vacant->key)) return NULL;
     rain_mem_set(&vacant->val, 0, sizeof(vacant->val));
+    vacant->mode = 0644u;
+    vacant->tick = g_wasm_mock_clock_ms;
     vacant->used = true;
     return vacant;
 }
@@ -389,6 +393,79 @@ RainRes_Int_Int rain_stdio_read_line(Rain_ByteBuf *buf, int64_t max_b) {
 #endif
 }
 
+RainRes_Int_Int rain_stdio_read_bytes(Rain_ByteBuf *buf, int64_t max_b) {
+    if (max_b <= 0 || max_b > (int64_t)RAIN_BYTES_MAX) return (RainRes_Int_Int){ .err = 1 };
+    if (g_rain_caps.stdio_h == RAIN_CAP_MOCK) {
+        if (g_wasm_in_head == g_wasm_in_tail) return (RainRes_Int_Int){ .is_ok = true, .ok = 0LL };
+        Rain_WasmLine *ml = &g_wasm_in_lines[g_wasm_in_head];
+        uint32_t left = ml->len - ml->pos;
+        uint32_t n = left < (uint32_t)max_b ? left : (uint32_t)max_b;
+        if (!rain_buf_grow(buf, n)) return (RainRes_Int_Int){ .err = 2 };
+        if (n > 0u) rain_mem_copy(buf->data + buf->len, ml->data + ml->pos, n);
+        buf->len += n;
+        ml->pos += n;
+        if (ml->pos == ml->len) {
+            rain_rt_free(ml->data);
+            ml->data = NULL;
+            ml->len = 0u;
+            ml->pos = 0u;
+            g_wasm_in_head = (g_wasm_in_head + 1u) % RAIN_WASM_LINE_CAP;
+        }
+        return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)n };
+    }
+    if (g_rain_caps.stdio_h != RAIN_CAP_OS) return (RainRes_Int_Int){ .err = 9 };
+#if RAIN_WASM_WASI
+    uint32_t req = (uint32_t)max_b > 4096u ? 4096u : (uint32_t)max_b;
+    uint8_t tmp[4096];
+    Rain_WasiIovec iov = { .buf = tmp, .buf_len = req };
+    uint32_t nr = 0u;
+    if (wasi_fd_read(0, &iov, 1u, &nr) != 0) return (RainRes_Int_Int){ .err = 1 };
+    if (nr == 0u) return (RainRes_Int_Int){ .is_ok = true, .ok = 0LL };
+    if (!rain_buf_grow(buf, nr)) return (RainRes_Int_Int){ .err = 2 };
+    rain_mem_copy(buf->data + buf->len, tmp, nr);
+    buf->len += nr;
+    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)nr };
+#else
+    return (RainRes_Int_Int){ .err = 9 };
+#endif
+}
+
+RainRes_Bool_Int rain_stdio_poll_readable(int64_t timeout_ms) {
+    if (timeout_ms < -1) return (RainRes_Bool_Int){ .err = 1 };
+    if (g_rain_caps.stdio_h == RAIN_CAP_MOCK) {
+        return (RainRes_Bool_Int){ .is_ok = true, .ok = g_wasm_in_head != g_wasm_in_tail };
+    }
+    return (RainRes_Bool_Int){ .err = 9 };
+}
+
+RainRes_Bytes_Int rain_env_cwd(void) {
+    if (g_rain_caps.env_h == RAIN_CAP_MOCK) {
+        Rain_Bytes out;
+        if (!rain_bytes_from_raw((const uint8_t *)".", 1u, &out))
+            return (RainRes_Bytes_Int){ .err = 2 };
+        return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };
+    }
+    return (RainRes_Bytes_Int){ .err = 9 };
+}
+
+RainRes_Bytes_Int rain_env_exe_path(void) {
+    if (g_rain_caps.env_h == RAIN_CAP_MOCK) {
+        Rain_Bytes out;
+        if (!rain_bytes_from_raw((const uint8_t *)"/mock/exe", 9u, &out))
+            return (RainRes_Bytes_Int){ .err = 2 };
+        return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };
+    }
+    return (RainRes_Bytes_Int){ .err = 9 };
+}
+
+int64_t rain_env_cpu_count(void) { return 1LL; }
+
+Rain_Bytes rain_env_platform(void) {
+    Rain_Bytes out = {0};
+    (void)rain_bytes_from_raw((const uint8_t *)"wasm32", 6u, &out);
+    return out;
+}
+
 int64_t rain_process_id(void) { return 1LL; }
 
 int64_t rain_args_count(void) {
@@ -497,9 +574,11 @@ RainRes_Int_Int rain_entropy_fill(Rain_ByteBuf *buf, int64_t len) {
     return (RainRes_Int_Int){ .is_ok = true, .ok = len };
 }
 
-static RainRes_Int_Int wasm_mock_write_file(const Rain_Bytes *path, const uint8_t *p, uint32_t n) {
+static RainRes_Int_Int wasm_mock_write_file(const Rain_Bytes *path, const uint8_t *p,
+                                            uint32_t n, bool exclusive) {
     if (!wasm_valid_path(path)) return (RainRes_Int_Int){ .err = 1 };
     if (g_rain_caps.files_h != RAIN_CAP_MOCK) return (RainRes_Int_Int){ .err = 9 };
+    if (exclusive && rain_file_exists(path)) return (RainRes_Int_Int){ .err = 1 };
     Rain_Bytes data;
     if (!rain_bytes_from_raw(p, n, &data)) return (RainRes_Int_Int){ .err = 2 };
     Rain_WasmKv *e = wasm_kv_find(g_wasm_mock_files, path, true);
@@ -509,6 +588,7 @@ static RainRes_Int_Int wasm_mock_write_file(const Rain_Bytes *path, const uint8_
     }
     rain_drop_Bytes(&e->val);
     e->val = data;
+    e->tick = g_wasm_mock_clock_ms;
     return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)n };
 }
 
@@ -519,11 +599,15 @@ RainRes_Unit_Int rain_file_sync(const Rain_Bytes *path) {
 }
 
 RainRes_Int_Int rain_file_write(const Rain_Bytes *path, const Rain_Bytes *content) {
-    return wasm_mock_write_file(path, rain_bytes_ptr(content), rain_bytes_raw_len(content));
+    return wasm_mock_write_file(path, rain_bytes_ptr(content), rain_bytes_raw_len(content), false);
+}
+
+RainRes_Int_Int rain_file_write_new(const Rain_Bytes *path, const Rain_Bytes *content) {
+    return wasm_mock_write_file(path, rain_bytes_ptr(content), rain_bytes_raw_len(content), true);
 }
 
 RainRes_Int_Int rain_file_write_buf(const Rain_Bytes *path, const Rain_ByteBuf *b) {
-    return wasm_mock_write_file(path, b->data, b->len);
+    return wasm_mock_write_file(path, b->data, b->len, false);
 }
 
 RainRes_Bytes_Int rain_file_read(const Rain_Bytes *path) {
@@ -567,6 +651,7 @@ RainRes_Int_Int rain_file_append_buf(const Rain_Bytes *path, const Rain_ByteBuf 
     dst[tot] = 0u;
     if (e->val.tag == RAIN_BYTES_HEAP_TAG) e->val.u.heap.len = tot;
     else e->val.tag = (uint8_t)tot;
+    e->tick = g_wasm_mock_clock_ms;
     return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)b->len };
 }
 
@@ -580,6 +665,8 @@ RainRes_Unit_Int rain_file_rename(const Rain_Bytes *oldp, const Rain_Bytes *newp
     if (src != dst) {
         rain_drop_Bytes(&dst->val);
         dst->val = src->val;
+        dst->tick = src->tick;
+        dst->mode = src->mode;
         rain_mem_set(&src->val, 0, sizeof(src->val));
         rain_drop_Bytes(&src->key);
         src->used = false;
@@ -643,7 +730,49 @@ RainRes_List_Bytes_Int rain_dir_list(const Rain_Bytes *p) {
     (void)p; return (RainRes_List_Bytes_Int){ .err = 9 };
 }
 RainRes_FileStat_Int rain_file_stat(const Rain_Bytes *p) {
-    (void)p; return (RainRes_FileStat_Int){ .err = 9 };
+    if (g_rain_caps.files_h != RAIN_CAP_MOCK) return (RainRes_FileStat_Int){ .err = 9 };
+    Rain_WasmKv *e = wasm_kv_find(g_wasm_mock_files, p, false);
+    if (!e) return (RainRes_FileStat_Int){ .err = 1 };
+    int64_t base = 1700000000000LL;
+    int64_t mtime = e->tick > INT64_MAX - base ? INT64_MAX : base + e->tick;
+    return (RainRes_FileStat_Int){ .is_ok = true,
+        .ok = { .size = (int64_t)rain_bytes_raw_len(&e->val), .mtime_ms = mtime } };
+}
+RainRes_Bytes_Int rain_file_realpath(const Rain_Bytes *p) {
+    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {
+        if (!rain_file_exists(p)) return (RainRes_Bytes_Int){ .err = 1 };
+        Rain_Bytes cp;
+        if (!rain_clone_try_Bytes(p, &cp)) return (RainRes_Bytes_Int){ .err = 2 };
+        return (RainRes_Bytes_Int){ .is_ok = true, .ok = cp };
+    }
+    return (RainRes_Bytes_Int){ .err = 9 };
+}
+RainRes_Unit_Int rain_file_chmod(const Rain_Bytes *p, int64_t m) {
+    if (m < 0 || m > 07777LL) return (RainRes_Unit_Int){ .err = 1 };
+    if (g_rain_caps.files_h != RAIN_CAP_MOCK) return (RainRes_Unit_Int){ .err = 9 };
+    Rain_WasmKv *e = wasm_kv_find(g_wasm_mock_files, p, false);
+    if (!e) return (RainRes_Unit_Int){ .err = 1 };
+    e->mode = (uint16_t)m;
+    return (RainRes_Unit_Int){ .is_ok = true };
+}
+RainRes_Unit_Int rain_file_touch(const Rain_Bytes *p) {
+    if (g_rain_caps.files_h != RAIN_CAP_MOCK) return (RainRes_Unit_Int){ .err = 9 };
+    Rain_WasmKv *e = wasm_kv_find(g_wasm_mock_files, p, false);
+    if (!e) return (RainRes_Unit_Int){ .err = 1 };
+    e->tick = g_wasm_mock_clock_ms;
+    return (RainRes_Unit_Int){ .is_ok = true };
+}
+RainRes_Bool_Int rain_file_is_symlink(const Rain_Bytes *p) {
+    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {
+        return rain_file_exists(p) ? (RainRes_Bool_Int){ .is_ok = true, .ok = false }
+                                   : (RainRes_Bool_Int){ .err = 1 };
+    }
+    return (RainRes_Bool_Int){ .err = 9 };
+}
+bool rain_file_is_executable(const Rain_Bytes *p) {
+    if (g_rain_caps.files_h != RAIN_CAP_MOCK) return false;
+    Rain_WasmKv *e = wasm_kv_find(g_wasm_mock_files, p, false);
+    return e && (e->mode & 0111u) != 0u;
 }
 RainRes_Dir_Int rain_dir_open(const Rain_Bytes *p) {
     (void)p; return (RainRes_Dir_Int){ .err = 9 };
@@ -815,6 +944,28 @@ RainRes_Int_Int rain_proc_run(const Rain_Bytes *cmd, const Rain_List_Bytes *args
         return (RainRes_Int_Int){ .err = 1 };
     }
     return (RainRes_Int_Int){ .err = 9 };
+}
+
+RainRes_Int_Int rain_proc_run_inherit(const Rain_Bytes *cmd, const Rain_List_Bytes *args,
+                                      const Rain_Bytes *cwd, const Rain_List_Bytes *env) {
+    (void)args; (void)cwd; (void)env;
+    if (g_rain_caps.process_h == RAIN_CAP_MOCK) {
+        for (uint32_t i = 0u; i < 16u; i++) {
+            Rain_WasmMockProc *p = &g_wasm_mock_procs[i];
+            if (p->used && rain_bytes_eq(&p->cmd, cmd)) {
+                return (RainRes_Int_Int){ .is_ok = true, .ok = p->code };
+            }
+        }
+        return (RainRes_Int_Int){ .err = 1 };
+    }
+    return (RainRes_Int_Int){ .err = 9 };
+}
+
+RainRes_Int_Int rain_proc_run_ex(const Rain_Bytes *cmd, const Rain_List_Bytes *args,
+                                 const Rain_List_Bytes *opts, const Rain_Bytes *stdin_data,
+                                 Rain_ByteBuf *ob, Rain_ByteBuf *eb) {
+    (void)opts; (void)stdin_data;
+    return rain_proc_run(cmd, args, ob, eb);
 }
 
 void rain_signal_scope_enter(Rain_SignalFrame *frame, bool is_os) {

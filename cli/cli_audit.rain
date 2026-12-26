@@ -1,0 +1,1281 @@
+module CliAudit
+
+import CliBuild
+import CliCache
+import CliCerts
+import CliDiff
+import CliFfi
+import CliGraph
+import CliLayout
+import CliPkg
+import CliUtil
+import CliVersion
+import std.Crypto
+import std.Json
+import std.Sort
+
+struct ModRec {
+    name: Bytes,
+    path: Bytes,
+    sha256: Bytes
+}
+
+struct HandlerOut {
+    module_name: Bytes,
+    owner: Bytes,
+    effect: Bytes,
+    handler: Bytes
+}
+
+struct AmbientOut {
+    module_name: Bytes,
+    owner: Bytes,
+    builtin: Bytes,
+    line: Int
+}
+
+struct AuditLibRec {
+    name: Bytes,
+    profile: Bytes,
+    artifact: Bytes,
+    sha256: Bytes,
+    headers_json: Bytes
+}
+
+struct AuditManifestRec {
+    path: Bytes,
+    sha256: Bytes,
+    is_root: Bool,
+    symbols: List(Bytes),
+    frameworks: List(Bytes),
+    pinned_ok: Bool,
+    mismatches: List(Bytes),
+    libraries: List(AuditLibRec)
+}
+
+struct NativeInitRec {
+    manifest: Bytes,
+    library: Bytes,
+    artifact: Bytes
+}
+
+struct CheckStepRes {
+    ok_res: Bool,
+    sites: Int,
+    err_msg: Bytes,
+    cert_file: Bytes,
+    cert_dir: Bytes
+}
+
+struct FfiAuditRes {
+    manifests: List(AuditManifestRec),
+    errors: List(Bytes)
+}
+
+struct TrustReceipt {
+    ok_res: Bool,
+    artifact_scope: Bytes,
+    entry: Bytes,
+    entry_sha256: Bytes,
+    has_bin: Bool,
+    bin_path: Bytes,
+    bin_sha256: Bytes,
+    target: Bytes,
+    rainc_sha256: Bytes,
+    rt_core_sha256: Bytes,
+    rt_os_sha256: Bytes,
+    c_exports: List(Bytes),
+    modules: List(ModRec),
+    os_handlers: List(HandlerOut),
+    ffi_handlers: List(HandlerOut),
+    mock_handlers: List(HandlerOut),
+    test_handlers: List(HandlerOut),
+    ambient_stdout: List(AmbientOut),
+    ambient_stdout_in_exports: List(AmbientOut),
+    panic_fns: List(Bytes),
+    uncaught_in_main: Bool,
+    uncaught_in_exports: List(Bytes),
+    extern_symbols: List(Bytes),
+    frameworks: List(Bytes),
+    native_init_libs: List(NativeInitRec),
+    manifests: List(AuditManifestRec),
+    check_ok: Bool,
+    certs_emitted: Bool,
+    sites_emitted: Int,
+    lean_verified: Bool,
+    tcb: List(Bytes),
+    errors: List(Bytes)
+}
+
+fn cmp_bytes(a: read Bytes, b: read Bytes) -> Int {
+    let na = bytes_len(read a)
+    let nb = bytes_len(read b)
+    var i = 0
+    while i < bytes_len(read a) and i < bytes_len(read b) {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+        i += 1
+    }
+    if na < nb {
+        return -1
+    }
+    if na > nb {
+        return 1
+    }
+    return 0
+}
+
+fn cmp_handler_out(a: read HandlerOut, b: read HandlerOut) -> Int {
+    let c1 = cmp_bytes(read a.module_name, read b.module_name)
+    if c1 != 0 {
+        return c1
+    }
+    let c2 = cmp_bytes(read a.owner, read b.owner)
+    if c2 != 0 {
+        return c2
+    }
+    return cmp_bytes(read a.effect, read b.effect)
+}
+
+fn runtime_sources_sha256(rt_dir: read Bytes, names: read List(Bytes)) -> Result(Bytes, Int) with Files {
+    var sorted_names = try list_new(Bytes, list_len(read names) + 1)
+    var i = 0
+    while i < list_len(read names) {
+        _ = try list_push(inout sorted_names, try bytes_clone(read names[i]))
+        i += 1
+    }
+    Sort.sort_list(inout sorted_names)
+    var b = try buf_new(8192)
+    i = 0
+    while i < list_len(read sorted_names) {
+        let p = try CliUtil.path_join(read rt_dir, read sorted_names[i])
+        if CliUtil.is_file(read p) {
+            let raw = try file_read(read p)
+            try buf_append_bytes(inout b, read sorted_names[i])
+            try buf_push_byte(inout b, 0)
+            try buf_append_bytes(inout b, read raw)
+        }
+        i += 1
+    }
+    let all = try CliUtil.buf_to_bytes(read b)
+    let sl = try bytes_slice(read all, 0, bytes_len(read all))
+    return map_err(Crypto.sha256_hex(sl), |_| => 2)
+}
+
+fn all_core_runtime_names() -> Result(List(Bytes), Int) {
+    var out = try CliVersion.core_runtime_headers()
+    let srcs = try CliVersion.core_runtime_srcs()
+    var i = 0
+    while i < list_len(read srcs) {
+        _ = try list_push(inout out, try bytes_clone(read srcs[i]))
+        i += 1
+    }
+    return ok(out)
+}
+
+fn all_os_runtime_names() -> Result(List(Bytes), Int) {
+    var out = try CliVersion.os_runtime_headers()
+    let srcs = try CliVersion.os_runtime_srcs()
+    var i = 0
+    while i < list_len(read srcs) {
+        _ = try list_push(inout out, try bytes_clone(read srcs[i]))
+        i += 1
+    }
+    return ok(out)
+}
+
+fn truncate400(s: read Bytes) -> Result(Bytes, Int) {
+    let n = bytes_len(read s)
+    let lim = if n < 400 {
+        yield n
+    } else {
+        yield 400
+    }
+    return CliUtil.bytes_sub(read s, 0, lim)
+}
+
+fn run_check_step(entry: read Bytes, emit_certs: Bool, forbid_comments: Bool, target: read Bytes) -> Result(CheckStepRes, Int) with Files, Env, Process, Clock {
+    var cert_dir: Bytes = ""
+    var cert_file: Bytes = ""
+    var args = try list_new(Bytes, 10)
+    _ = try list_push(inout args, "check")
+    _ = try list_push(inout args, "--json")
+    if not bytes_eq(read target, "native") {
+        _ = try list_push(inout args, "--target")
+        _ = try list_push(inout args, try bytes_clone(read target))
+    }
+    if forbid_comments {
+        _ = try list_push(inout args, "--forbid-comments")
+    }
+    if emit_certs {
+        cert_dir = try CliUtil.make_temp_dir("/tmp", "rain-audit-certs")
+        cert_file = try CliUtil.path_join(read cert_dir, "audit.certs.json")
+        _ = try list_push(inout args, "--emit-certs")
+        _ = try list_push(inout args, try bytes_clone(read cert_file))
+    }
+    _ = try list_push(inout args, try bytes_clone(read entry))
+    let exe = try env_exe_path()
+    let opts = try list_new(Bytes, 1)
+    var ob = try buf_new(512)
+    var eb = try buf_new(512)
+    let rc = try proc_run_ex(read exe, read args, read opts, "", inout ob, inout eb)
+    if rc != 0 {
+        let out_s = try CliUtil.buf_to_bytes(read ob)
+        let err_s = try CliUtil.buf_to_bytes(read eb)
+        let comb = try CliUtil.concat3(read out_s, "\n", read err_s)
+        let trimmed = try CliUtil.bytes_trim(read comb)
+        let short = try truncate400(read trimmed)
+        let msg = try CliUtil.concat2("rain check failed: ", read short)
+        return ok(CheckStepRes { ok_res: false, sites: 0, err_msg: msg, cert_file: cert_file, cert_dir: cert_dir })
+    }
+    var sites = 0
+    if bytes_len(read cert_file) > 0 and CliUtil.is_file(read cert_file) {
+        let craw = try file_read(read cert_file)
+        let csl = try bytes_slice(read craw, 0, bytes_len(read craw))
+        match Json.parse(csl) {
+            ok(doc) => {
+                defer Json.free_doc(take doc)
+                let r = Json.root_idx(read doc)
+                sites = match Json.arr_len(read doc, r) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+    return ok(CheckStepRes { ok_res: true, sites: sites, err_msg: "", cert_file: cert_file, cert_dir: cert_dir })
+}
+
+fn jstr_or_empty(doc: read JsonDoc, obj: Int, key: read Bytes) -> Result(Bytes, Int) {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            let nv = try map_err(Json.get_node(read doc, idx), |_| => 1)
+            match nv {
+                JsonVal.JStr(v) => {
+                    return ok(v)
+                }
+                _ => {
+                    return ok("")
+                }
+            }
+        }
+        err(_) => {
+            return ok("")
+        }
+    }
+}
+
+fn is_valid_ffi_profile(p: read Bytes) -> Bool {
+    return bytes_eq(read p, "strict") or bytes_eq(read p, "native_init")
+}
+
+fn join_comma_sp(xs: read List(Bytes)) -> Result(Bytes, Int) {
+    var b = try buf_new(128)
+    var i = 0
+    while i < list_len(read xs) {
+        if i > 0 {
+            try buf_append_slice(inout b, str_slice(", "))
+        }
+        try buf_append_bytes(inout b, read xs[i])
+        i += 1
+    }
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn clone_sorted_str_list(src: read List(Bytes)) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, list_len(read src) + 1)
+    var i = 0
+    while i < list_len(read src) {
+        _ = try list_push(inout out, try bytes_clone(read src[i]))
+        i += 1
+    }
+    Sort.sort_list(inout out)
+    return ok(out)
+}
+
+fn push_unique_all(dst: inout List(Bytes), src: read List(Bytes)) -> Result(Unit, Int) {
+    var i = 0
+    while i < list_len(read src) {
+        _ = try CliUtil.list_push_unique(inout dst, try bytes_clone(read src[i]))
+        i += 1
+    }
+    return ok(())
+}
+
+fn collect_native_init_from_libs(mpath: read Bytes, libs: read List(AuditLibRec), dst: inout List(NativeInitRec)) -> Result(Unit, Int) {
+    var i = 0
+    while i < list_len(read libs) {
+        if bytes_eq(read libs[i].profile, "native_init") {
+            _ = try list_push(inout dst, NativeInitRec { manifest: try bytes_clone(read mpath), library: try bytes_clone(read libs[i].name), artifact: try bytes_clone(read libs[i].artifact) })
+        }
+        i += 1
+    }
+    return ok(())
+}
+
+fn audit_ffi_manifests(layout: read RainLayout, entry: read Bytes, externs: read List(ModExterns), needed: read List(Bytes), manifest_arg: read Bytes) -> Result(FfiAuditRes, Int) with Files, Env, Process, Stdio, Clock {
+    var out = try list_new(AuditManifestRec, 4)
+    var errors = try list_new(Bytes, 4)
+    if list_len(read needed) == 0 and bytes_len(read manifest_arg) == 0 {
+        return ok(FfiAuditRes { manifests: out, errors: errors })
+    }
+    let resolved = match CliFfi.resolve_ffi_manifests(read layout, read entry, read externs, read needed, read manifest_arg) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            let ns = try join_comma_sp(read needed)
+            _ = try list_push(inout errors, try CliUtil.concat2("missing or unpinned rain.ffi.json for FFI extern(s): ", read ns))
+            return ok(FfiAuditRes { manifests: out, errors: errors })
+        }
+    }
+    var ri = 0
+    while ri < list_len(read resolved) {
+        let mpath = try bytes_clone(read resolved[ri].manifest)
+        let is_root = try CliFfi.is_root_ffi_manifest(read layout, read entry, read mpath, read manifest_arg)
+        let raw_bytes = match file_read(read mpath) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                _ = try list_push(inout errors, try CliUtil.concat2("invalid FFI manifest ", read mpath))
+                ri += 1
+                continue
+            }
+        }
+        let rsl = try bytes_slice(read raw_bytes, 0, bytes_len(read raw_bytes))
+        var fws = try list_new(Bytes, 4)
+        var libs_out = try list_new(AuditLibRec, 4)
+        var parsed_ok = true
+        match Json.parse(rsl) {
+            err(_) => {
+                _ = try list_push(inout errors, try CliUtil.concat2("invalid FFI manifest ", read mpath))
+                parsed_ok = false
+            }
+            ok(doc) => {
+                defer Json.free_doc(take doc)
+                let r = Json.root_idx(read doc)
+                let rv = try map_err(Json.get_node(read doc, r), |_| => 1)
+                var is_obj = false
+                match rv {
+                    JsonVal.JObj(_, _) => {
+                        is_obj = true
+                    }
+                    _ => {
+                    }
+                }
+                if not is_obj {
+                    _ = try list_push(inout errors, try CliUtil.concat3("invalid FFI manifest ", read mpath, ": expected JSON object"))
+                    parsed_ok = false
+                } else {
+                    match Json.obj_get(read doc, r, "frameworks") {
+                        ok(fidx) => {
+                            match Json.arr_len(read doc, fidx) {
+                                err(_) => {
+                                    _ = try list_push(inout errors, try CliUtil.concat3("invalid FFI frameworks in ", read mpath, ": expected array"))
+                                }
+                                ok(nf) => {
+                                    var fi = 0
+                                    while fi < nf {
+                                        let fe = try map_err(Json.arr_get(read doc, fidx, fi), |_| => 1)
+                                        let fv = try map_err(Json.get_node(read doc, fe), |_| => 1)
+                                        match fv {
+                                            JsonVal.JStr(fw) => {
+                                                if not CliFfi.valid_framework_name(read fw) {
+                                                    let m1 = try CliUtil.concat3("invalid FFI framework '", read fw, "' in ")
+                                                    _ = try list_push(inout errors, try CliUtil.concat2(read m1, read mpath))
+                                                } else {
+                                                    _ = try CliUtil.list_push_unique(inout fws, take fw)
+                                                }
+                                            }
+                                            _ => {
+                                                _ = try list_push(inout errors, try CliUtil.concat2("invalid FFI framework in ", read mpath))
+                                            }
+                                        }
+                                        fi += 1
+                                    }
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    match Json.obj_get(read doc, r, "libraries") {
+                        ok(lidx) => {
+                            let nl = match Json.arr_len(read doc, lidx) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    yield 0
+                                }
+                            }
+                            var li = 0
+                            while li < nl {
+                                let le = try map_err(Json.arr_get(read doc, lidx, li), |_| => 1)
+                                let lv = try map_err(Json.get_node(read doc, le), |_| => 1)
+                                var lib_obj = false
+                                match lv {
+                                    JsonVal.JObj(_, _) => {
+                                        lib_obj = true
+                                    }
+                                    _ => {
+                                    }
+                                }
+                                if lib_obj {
+                                    let lname = try jstr_or_empty(read doc, le, "name")
+                                    var profile: Bytes = "strict"
+                                    match Json.obj_get(read doc, le, "profile") {
+                                        ok(pidx) => {
+                                            let pv = try map_err(Json.get_node(read doc, pidx), |_| => 1)
+                                            match pv {
+                                                JsonVal.JStr(ps) => {
+                                                    profile = ps
+                                                    if not is_valid_ffi_profile(read profile) {
+                                                        let m1 = try CliUtil.concat3("invalid FFI profile '", read profile, "' for '")
+                                                        let m2 = try CliUtil.concat3(read lname, "' in ", read mpath)
+                                                        _ = try list_push(inout errors, try CliUtil.concat2(read m1, read m2))
+                                                    } else if bytes_eq(read profile, "native_init") and not is_root {
+                                                        let m1 = try CliUtil.concat3("FFI dependency manifest ", read mpath, " uses forbidden profile 'native_init' on library '")
+                                                        let m2 = try CliUtil.concat2(read lname, "' (root-only)")
+                                                        _ = try list_push(inout errors, try CliUtil.concat2(read m1, read m2))
+                                                    }
+                                                }
+                                                _ => {
+                                                    let m1 = try CliUtil.concat3("invalid FFI profile for '", read lname, "' in ")
+                                                    _ = try list_push(inout errors, try CliUtil.concat2(read m1, read mpath))
+                                                }
+                                            }
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                    let src_s = try jstr_or_empty(read doc, le, "source")
+                                    let art = if bytes_len(read src_s) > 0 {
+                                        yield src_s
+                                    } else {
+                                        yield try jstr_or_empty(read doc, le, "archive")
+                                    }
+                                    let sha_s = try jstr_or_empty(read doc, le, "sha256")
+                                    var hdrs_j: Bytes = "{}"
+                                    match Json.obj_get(read doc, le, "headers") {
+                                        ok(hidx) => {
+                                            let hv = try map_err(Json.get_node(read doc, hidx), |_| => 1)
+                                            match hv {
+                                                JsonVal.JObj(_, _) => {
+                                                    var hb = try buf_new(128)
+                                                    try map_err(Json.stringify(read doc, hidx, inout hb), |_| => 1)
+                                                    hdrs_j = try CliUtil.buf_to_bytes(read hb)
+                                                }
+                                                _ => {
+                                                }
+                                            }
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                    _ = try list_push(inout libs_out, AuditLibRec { name: lname, profile: profile, artifact: art, sha256: sha_s, headers_json: hdrs_j })
+                                }
+                                li += 1
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+            }
+        }
+        if not parsed_ok {
+            ri += 1
+            continue
+        }
+        let mparent = try CliUtil.path_dirname(read mpath)
+        let pin_res = match CliFfi.pin_manifest_bytes(read mparent, read raw_bytes) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                _ = try list_push(inout errors, try CliUtil.concat2("FFI manifest pin check failed for ", read mpath))
+                ri += 1
+                continue
+            }
+        }
+        let FfiPinRes { lib_count: _, mismatches: pin_mm, updated_json: _ } = pin_res
+        let pinned_ok = list_len(read pin_mm) == 0
+        if not pinned_ok {
+            let mm = try join_comma_sp(read pin_mm)
+            let m1 = try CliUtil.concat3("FFI SHA-256 mismatch in ", read mpath, ": ")
+            _ = try list_push(inout errors, try CliUtil.concat2(read m1, read mm))
+        }
+        let syms_sorted = try clone_sorted_str_list(read resolved[ri].symbols)
+        _ = try list_push(inout out, AuditManifestRec { path: try bytes_clone(read mpath), sha256: try CliUtil.file_sha256(read mpath), is_root: is_root, symbols: syms_sorted, frameworks: fws, pinned_ok: pinned_ok, mismatches: pin_mm, libraries: libs_out })
+        ri += 1
+    }
+    return ok(FfiAuditRes { manifests: out, errors: errors })
+}
+
+fn handler_key(owner: read Bytes, eff: read Bytes, hname: read Bytes, in_t: Bool) -> Result(Bytes, Int) {
+    let t = if in_t {
+        yield "1"
+    } else {
+        yield "0"
+    }
+    let p1 = try CliUtil.concat3(read owner, "|", read eff)
+    let p2 = try CliUtil.concat3(read hname, "|", read t)
+    return CliUtil.concat3(read p1, "|", read p2)
+}
+
+fn compute_trust_receipt(layout: read RainLayout, entry_path: read Bytes, emit_certs: Bool, verify_lean: Bool, forbid_comments: Bool, ffi_manifest: read Bytes, binary_path: read Bytes, target: read Bytes) -> Result(TrustReceipt, Int) with Files, Env, Process, Stdio, Clock {
+    let entry = try CliUtil.path_abs(read entry_path)
+    var has_bin = false
+    var bin_abs: Bytes = ""
+    var bin_sha: Bytes = ""
+    if bytes_len(read binary_path) > 0 {
+        bin_abs = try CliUtil.path_abs(read binary_path)
+        bin_sha = try CliUtil.file_sha256(read bin_abs)
+        has_bin = true
+    }
+    let need_certs = emit_certs or verify_lean
+    let rainc = try CliCache.ensure_rainc(read layout, false)
+    var pinned = try CliCache.pin_rainc(read layout.cache_dir, read rainc)
+    let graph = try CliGraph.collect_module_order(read layout, read entry, false)
+    let chk = try run_check_step(read entry, need_certs, forbid_comments, read target)
+    var errors = try list_new(Bytes, 8)
+    if bytes_len(read chk.err_msg) > 0 {
+        _ = try list_push(inout errors, chk.err_msg)
+    }
+    var lean_verified = false
+    if chk.ok_res and verify_lean and bytes_len(read chk.cert_file) > 0 {
+        let vr = try CliCerts.verify_cert_file(read layout, read chk.cert_file, true, read entry)
+        lean_verified = vr.ok_res
+        if not vr.ok_res {
+            let short = try truncate400(read vr.detail)
+            _ = try list_push(inout errors, try CliUtil.concat2("Lean certificate check failed: ", read short))
+        }
+    }
+    if bytes_len(read chk.cert_dir) > 0 {
+        _ = CliUtil.rm_rf(read chk.cert_dir)
+    }
+    var modules_out = try list_new(ModRec, list_len(read graph.order) + 1)
+    var os_handlers = try list_new(HandlerOut, 8)
+    var ffi_handlers = try list_new(HandlerOut, 4)
+    var mock_handlers = try list_new(HandlerOut, 8)
+    var test_handlers = try list_new(HandlerOut, 8)
+    var ambient_stdout = try list_new(AmbientOut, 8)
+    var ambient_stdout_in_exports = try list_new(AmbientOut, 4)
+    var panic_fns = try list_new(Bytes, 8)
+    var c_exports = try list_new(Bytes, 8)
+    var uncaught_in_exports = try list_new(Bytes, 4)
+    var uncaught_in_main = false
+    var externs_by_mod = try list_new(ModExterns, 4)
+    var all_externs = try list_new(Bytes, 8)
+    var oi = 0
+    while oi < list_len(read graph.order) {
+        let mod_p = try bytes_clone(read graph.order[oi])
+        let is_entry = bytes_eq(read mod_p, read entry)
+        let surf = try CliDiff.extract_module_surface(read layout, read mod_p, false)
+        var mname: Bytes = ""
+        if bytes_len(read surf.mod_name) > 0 {
+            mname = try bytes_clone(read surf.mod_name)
+        } else {
+            let bn = try CliUtil.path_basename(read mod_p)
+            let ext = try CliUtil.path_ext(read bn)
+            let stem_len = bytes_len(read bn) - bytes_len(read ext)
+            if stem_len > 0 {
+                mname = try CliUtil.bytes_sub(read bn, 0, stem_len)
+            } else {
+                mname = bn
+            }
+        }
+        _ = try list_push(inout modules_out, ModRec { name: try bytes_clone(read mname), path: try bytes_clone(read mod_p), sha256: try CliUtil.file_sha256(read mod_p) })
+        var seen_h = try map_new(Bytes, Bool, 16)
+        var hi = 0
+        while hi < list_len(read surf.handler_records) {
+            let hk = try handler_key(read surf.handler_records[hi].owner, read surf.handler_records[hi].effect, read surf.handler_records[hi].handler, surf.handler_records[hi].in_test)
+            if not map_has(read seen_h, read hk) {
+                try map_put(inout seen_h, hk, true)
+                let hrec = HandlerOut { module_name: try bytes_clone(read mname), owner: try bytes_clone(read surf.handler_records[hi].owner), effect: try bytes_clone(read surf.handler_records[hi].effect), handler: try bytes_clone(read surf.handler_records[hi].handler) }
+                if surf.handler_records[hi].in_test {
+                    _ = try list_push(inout test_handlers, hrec)
+                } else if CliDiff.is_ffi_handler(read surf.handler_records[hi].handler) {
+                    _ = try list_push(inout ffi_handlers, hrec)
+                } else if CliDiff.is_live_handler(read surf.handler_records[hi].handler) {
+                    _ = try list_push(inout os_handlers, hrec)
+                } else {
+                    _ = try list_push(inout mock_handlers, hrec)
+                }
+            }
+            hi += 1
+        }
+        var mod_exports = try map_new(Bytes, Bool, 8)
+        var fi = 0
+        while fi < list_len(read surf.fns) {
+            let is_cexp = is_entry and surf.fns[fi].is_cexp
+            if is_cexp {
+                _ = try list_push(inout c_exports, try bytes_clone(read surf.fns[fi].name))
+                try map_put(inout mod_exports, try bytes_clone(read surf.fns[fi].name), true)
+            }
+            if CliUtil.list_has(read surf.fns[fi].effects, "Panic") {
+                _ = try list_push(inout panic_fns, try CliUtil.concat3(read mname, ".", read surf.fns[fi].name))
+                if is_entry and bytes_eq(read surf.fns[fi].name, "main") {
+                    uncaught_in_main = true
+                }
+                if is_cexp {
+                    _ = try list_push(inout uncaught_in_exports, try bytes_clone(read surf.fns[fi].name))
+                }
+            }
+            fi += 1
+        }
+        var ai = 0
+        while ai < list_len(read surf.ambient_stdout) {
+            if not surf.ambient_stdout[ai].in_test {
+                let arec = AmbientOut { module_name: try bytes_clone(read mname), owner: try bytes_clone(read surf.ambient_stdout[ai].owner), builtin: try bytes_clone(read surf.ambient_stdout[ai].builtin), line: surf.ambient_stdout[ai].line }
+                let in_exp = map_has(read mod_exports, read surf.ambient_stdout[ai].owner)
+                if in_exp {
+                    _ = try list_push(inout ambient_stdout_in_exports, AmbientOut { module_name: try bytes_clone(read mname), owner: try bytes_clone(read surf.ambient_stdout[ai].owner), builtin: try bytes_clone(read surf.ambient_stdout[ai].builtin), line: surf.ambient_stdout[ai].line })
+                }
+                _ = try list_push(inout ambient_stdout, arec)
+            }
+            ai += 1
+        }
+        let syms = try CliGraph.scan_ffi_externs(read rainc, read mod_p, read layout.cache_dir, inout pinned)
+        if list_len(read syms) > 0 {
+            var sc = 0
+            while sc < list_len(read syms) {
+                _ = try CliUtil.list_push_unique(inout all_externs, try bytes_clone(read syms[sc]))
+                sc += 1
+            }
+            _ = try list_push(inout externs_by_mod, ModExterns { mod_path: mod_p, symbols: syms })
+        }
+        oi += 1
+    }
+    _ = CliCache.enforce_lru(read layout.cache_dir, read pinned)
+    let FfiAuditRes { manifests: ffi_manifests, errors: ffi_errors } = try audit_ffi_manifests(read layout, read entry, read externs_by_mod, read all_externs, read ffi_manifest)
+    var ei = 0
+    while ei < list_len(read ffi_errors) {
+        _ = try list_push(inout errors, try bytes_clone(read ffi_errors[ei]))
+        ei += 1
+    }
+    var all_frameworks = try list_new(Bytes, 4)
+    var native_init_libs = try list_new(NativeInitRec, 4)
+    var mi = 0
+    while mi < list_len(read ffi_manifests) {
+        try push_unique_all(inout all_frameworks, read ffi_manifests[mi].frameworks)
+        try collect_native_init_from_libs(read ffi_manifests[mi].path, read ffi_manifests[mi].libraries, inout native_init_libs)
+        mi += 1
+    }
+    var tcb = try list_new(Bytes, 8)
+    _ = try list_push(inout tcb, "rainc (C17 Stage-0 compiler: src/)")
+    _ = try list_push(inout tcb, "runtime (C17 archive: runtime/)")
+    _ = try list_push(inout tcb, "host C toolchain (clang, ar, linker)")
+    _ = try list_push(inout tcb, "host libc, OS kernel, and hardware")
+    if list_len(read all_externs) > 0 {
+        let es = try CliUtil.int_to_bytes(list_len(read all_externs))
+        _ = try list_push(inout tcb, try CliUtil.concat3("linked foreign C code (", read es, " extern symbol(s))"))
+    }
+    if list_len(read all_frameworks) > 0 {
+        let fws_s = try join_comma_sp(read all_frameworks)
+        _ = try list_push(inout tcb, try CliUtil.concat3("macOS system frameworks (", read fws_s, ")"))
+    }
+    if list_len(read native_init_libs) > 0 {
+        var nnames = try list_new(Bytes, list_len(read native_init_libs) + 1)
+        var ni = 0
+        while ni < list_len(read native_init_libs) {
+            _ = try list_push(inout nnames, try bytes_clone(read native_init_libs[ni].library))
+            ni += 1
+        }
+        let nns = try join_comma_sp(read nnames)
+        _ = try list_push(inout tcb, try CliUtil.concat3("pre-main native_init constructors (", read nns, ")"))
+    }
+    if verify_lean {
+        _ = try list_push(inout tcb, "Lean v4.36.0 evaluator (lean --run via rain verify-certs over kernel-verified RainCore.olean)")
+    }
+    Sort.sort_list(inout c_exports)
+    Sort.sort_by(inout os_handlers, cmp_handler_out)
+    Sort.sort_by(inout ffi_handlers, cmp_handler_out)
+    Sort.sort_by(inout mock_handlers, cmp_handler_out)
+    Sort.sort_by(inout test_handlers, cmp_handler_out)
+    Sort.sort_list(inout panic_fns)
+    Sort.sort_list(inout uncaught_in_exports)
+    Sort.sort_list(inout all_externs)
+    let core_names = try all_core_runtime_names()
+    let os_names = try all_os_runtime_names()
+    let ok_v = chk.ok_res and list_len(read errors) == 0
+    let scope_s: Bytes = if has_bin {
+        yield "binary_audit"
+    } else {
+        yield "source_audit"
+    }
+    return ok(TrustReceipt { ok_res: ok_v, artifact_scope: scope_s, entry: try bytes_clone(read entry), entry_sha256: try CliUtil.file_sha256(read entry), has_bin: has_bin, bin_path: bin_abs, bin_sha256: bin_sha, target: try bytes_clone(read target), rainc_sha256: try CliUtil.file_sha256(read rainc), rt_core_sha256: try runtime_sources_sha256(read layout.runtime_dir, read core_names), rt_os_sha256: try runtime_sources_sha256(read layout.runtime_dir, read os_names), c_exports: c_exports, modules: modules_out, os_handlers: os_handlers, ffi_handlers: ffi_handlers, mock_handlers: mock_handlers, test_handlers: test_handlers, ambient_stdout: ambient_stdout, ambient_stdout_in_exports: ambient_stdout_in_exports, panic_fns: panic_fns, uncaught_in_main: uncaught_in_main, uncaught_in_exports: uncaught_in_exports, extern_symbols: all_externs, frameworks: all_frameworks, native_init_libs: native_init_libs, manifests: ffi_manifests, check_ok: chk.ok_res, certs_emitted: need_certs and chk.ok_res, sites_emitted: chk.sites, lean_verified: lean_verified, tcb: tcb, errors: errors })
+}
+
+fn append_bool(b: inout ByteBuf, v: Bool) -> Result(Unit, Int) {
+    let s = if v {
+        yield str_slice("true")
+    } else {
+        yield str_slice("false")
+    }
+    return buf_append_slice(inout b, s)
+}
+
+fn append_str_list_json(b: inout ByteBuf, xs: read List(Bytes)) -> Result(Unit, Int) {
+    try buf_push_byte(inout b, 91)
+    var i = 0
+    while i < list_len(read xs) {
+        if i > 0 {
+            try buf_push_byte(inout b, 44)
+        }
+        try CliUtil.append_json_str(inout b, read xs[i])
+        i += 1
+    }
+    try buf_push_byte(inout b, 93)
+    return ok(())
+}
+
+fn append_handlers_json(b: inout ByteBuf, xs: read List(HandlerOut)) -> Result(Unit, Int) {
+    try buf_push_byte(inout b, 91)
+    var i = 0
+    while i < list_len(read xs) {
+        if i > 0 {
+            try buf_push_byte(inout b, 44)
+        }
+        try buf_append_slice(inout b, str_slice("{\"module\":"))
+        try CliUtil.append_json_str(inout b, read xs[i].module_name)
+        try buf_append_slice(inout b, str_slice(",\"owner\":"))
+        try CliUtil.append_json_str(inout b, read xs[i].owner)
+        try buf_append_slice(inout b, str_slice(",\"effect\":"))
+        try CliUtil.append_json_str(inout b, read xs[i].effect)
+        try buf_append_slice(inout b, str_slice(",\"handler\":"))
+        try CliUtil.append_json_str(inout b, read xs[i].handler)
+        try buf_push_byte(inout b, 125)
+        i += 1
+    }
+    try buf_push_byte(inout b, 93)
+    return ok(())
+}
+
+fn append_ambient_json(b: inout ByteBuf, xs: read List(AmbientOut)) -> Result(Unit, Int) {
+    try buf_push_byte(inout b, 91)
+    var i = 0
+    while i < list_len(read xs) {
+        if i > 0 {
+            try buf_push_byte(inout b, 44)
+        }
+        try buf_append_slice(inout b, str_slice("{\"module\":"))
+        try CliUtil.append_json_str(inout b, read xs[i].module_name)
+        try buf_append_slice(inout b, str_slice(",\"owner\":"))
+        try CliUtil.append_json_str(inout b, read xs[i].owner)
+        try buf_append_slice(inout b, str_slice(",\"builtin\":"))
+        try CliUtil.append_json_str(inout b, read xs[i].builtin)
+        try buf_append_slice(inout b, str_slice(",\"line\":"))
+        let ls = try CliUtil.int_to_bytes(xs[i].line)
+        try buf_append_bytes(inout b, read ls)
+        try buf_push_byte(inout b, 125)
+        i += 1
+    }
+    try buf_push_byte(inout b, 93)
+    return ok(())
+}
+
+fn append_audit_libs_json(b: inout ByteBuf, xs: read List(AuditLibRec)) -> Result(Unit, Int) {
+    try buf_push_byte(inout b, 91)
+    var i = 0
+    while i < list_len(read xs) {
+        if i > 0 {
+            try buf_push_byte(inout b, 44)
+        }
+        try buf_append_slice(inout b, str_slice("{\"name\":"))
+        try CliUtil.append_json_str(inout b, read xs[i].name)
+        try buf_append_slice(inout b, str_slice(",\"profile\":"))
+        try CliUtil.append_json_str(inout b, read xs[i].profile)
+        try buf_append_slice(inout b, str_slice(",\"artifact\":"))
+        try CliUtil.append_json_str(inout b, read xs[i].artifact)
+        try buf_append_slice(inout b, str_slice(",\"sha256\":"))
+        try CliUtil.append_json_str(inout b, read xs[i].sha256)
+        try buf_append_slice(inout b, str_slice(",\"headers\":"))
+        try buf_append_bytes(inout b, read xs[i].headers_json)
+        try buf_push_byte(inout b, 125)
+        i += 1
+    }
+    try buf_push_byte(inout b, 93)
+    return ok(())
+}
+
+fn render_receipt_json(r: read TrustReceipt) -> Result(Bytes, Int) {
+    var b = try buf_new(2048)
+    try buf_append_slice(inout b, str_slice("{\"schema\":\"rain.trust_receipt.v1\",\"artifact_scope\":"))
+    try CliUtil.append_json_str(inout b, read r.artifact_scope)
+    try buf_append_slice(inout b, str_slice(",\"ok\":"))
+    try append_bool(inout b, r.ok_res)
+    try buf_append_slice(inout b, str_slice(",\"rain_version\":"))
+    try CliUtil.append_json_str(inout b, read RAIN_VERSION)
+    try buf_append_slice(inout b, str_slice(",\"entry\":"))
+    try CliUtil.append_json_str(inout b, read r.entry)
+    try buf_append_slice(inout b, str_slice(",\"entry_sha256\":"))
+    try CliUtil.append_json_str(inout b, read r.entry_sha256)
+    try buf_append_slice(inout b, str_slice(",\"binary\":"))
+    if r.has_bin {
+        try buf_append_slice(inout b, str_slice("{\"path\":"))
+        try CliUtil.append_json_str(inout b, read r.bin_path)
+        try buf_append_slice(inout b, str_slice(",\"sha256\":"))
+        try CliUtil.append_json_str(inout b, read r.bin_sha256)
+        try buf_push_byte(inout b, 125)
+    } else {
+        try buf_append_slice(inout b, str_slice("null"))
+    }
+    try buf_append_slice(inout b, str_slice(",\"toolchain\":{\"target\":"))
+    try CliUtil.append_json_str(inout b, read r.target)
+    try buf_append_slice(inout b, str_slice(",\"rainc_sha256\":"))
+    try CliUtil.append_json_str(inout b, read r.rainc_sha256)
+    try buf_append_slice(inout b, str_slice(",\"runtime_core_sha256\":"))
+    try CliUtil.append_json_str(inout b, read r.rt_core_sha256)
+    try buf_append_slice(inout b, str_slice(",\"runtime_os_sha256\":"))
+    try CliUtil.append_json_str(inout b, read r.rt_os_sha256)
+    try buf_append_slice(inout b, str_slice("},\"c_exports\":"))
+    try append_str_list_json(inout b, read r.c_exports)
+    try buf_append_slice(inout b, str_slice(",\"modules\":["))
+    var i = 0
+    while i < list_len(read r.modules) {
+        if i > 0 {
+            try buf_push_byte(inout b, 44)
+        }
+        try buf_append_slice(inout b, str_slice("{\"name\":"))
+        try CliUtil.append_json_str(inout b, read r.modules[i].name)
+        try buf_append_slice(inout b, str_slice(",\"path\":"))
+        try CliUtil.append_json_str(inout b, read r.modules[i].path)
+        try buf_append_slice(inout b, str_slice(",\"sha256\":"))
+        try CliUtil.append_json_str(inout b, read r.modules[i].sha256)
+        try buf_push_byte(inout b, 125)
+        i += 1
+    }
+    try buf_append_slice(inout b, str_slice("],\"os_handlers\":"))
+    try append_handlers_json(inout b, read r.os_handlers)
+    try buf_append_slice(inout b, str_slice(",\"ffi_handlers\":"))
+    try append_handlers_json(inout b, read r.ffi_handlers)
+    try buf_append_slice(inout b, str_slice(",\"mock_handlers\":"))
+    try append_handlers_json(inout b, read r.mock_handlers)
+    try buf_append_slice(inout b, str_slice(",\"test_handlers\":"))
+    try append_handlers_json(inout b, read r.test_handlers)
+    try buf_append_slice(inout b, str_slice(",\"ambient_stdout\":"))
+    try append_ambient_json(inout b, read r.ambient_stdout)
+    try buf_append_slice(inout b, str_slice(",\"ambient_stdout_in_exports\":"))
+    try append_ambient_json(inout b, read r.ambient_stdout_in_exports)
+    try buf_append_slice(inout b, str_slice(",\"panic_sites\":{\"functions_with_panic\":"))
+    try append_str_list_json(inout b, read r.panic_fns)
+    try buf_append_slice(inout b, str_slice(",\"uncaught_in_main\":"))
+    try append_bool(inout b, r.uncaught_in_main)
+    try buf_append_slice(inout b, str_slice(",\"uncaught_in_exports\":"))
+    try append_str_list_json(inout b, read r.uncaught_in_exports)
+    try buf_append_slice(inout b, str_slice("},\"ffi\":{\"extern_symbols\":"))
+    try append_str_list_json(inout b, read r.extern_symbols)
+    try buf_append_slice(inout b, str_slice(",\"frameworks\":"))
+    try append_str_list_json(inout b, read r.frameworks)
+    try buf_append_slice(inout b, str_slice(",\"native_init_libraries\":["))
+    i = 0
+    while i < list_len(read r.native_init_libs) {
+        if i > 0 {
+            try buf_push_byte(inout b, 44)
+        }
+        try buf_append_slice(inout b, str_slice("{\"manifest\":"))
+        try CliUtil.append_json_str(inout b, read r.native_init_libs[i].manifest)
+        try buf_append_slice(inout b, str_slice(",\"library\":"))
+        try CliUtil.append_json_str(inout b, read r.native_init_libs[i].library)
+        try buf_append_slice(inout b, str_slice(",\"artifact\":"))
+        try CliUtil.append_json_str(inout b, read r.native_init_libs[i].artifact)
+        try buf_push_byte(inout b, 125)
+        i += 1
+    }
+    try buf_append_slice(inout b, str_slice("],\"manifests\":["))
+    i = 0
+    while i < list_len(read r.manifests) {
+        if i > 0 {
+            try buf_push_byte(inout b, 44)
+        }
+        try buf_append_slice(inout b, str_slice("{\"path\":"))
+        try CliUtil.append_json_str(inout b, read r.manifests[i].path)
+        try buf_append_slice(inout b, str_slice(",\"sha256\":"))
+        try CliUtil.append_json_str(inout b, read r.manifests[i].sha256)
+        try buf_append_slice(inout b, str_slice(",\"is_root\":"))
+        try append_bool(inout b, r.manifests[i].is_root)
+        try buf_append_slice(inout b, str_slice(",\"symbols\":"))
+        try append_str_list_json(inout b, read r.manifests[i].symbols)
+        try buf_append_slice(inout b, str_slice(",\"frameworks\":"))
+        try append_str_list_json(inout b, read r.manifests[i].frameworks)
+        try buf_append_slice(inout b, str_slice(",\"pinned_ok\":"))
+        try append_bool(inout b, r.manifests[i].pinned_ok)
+        try buf_append_slice(inout b, str_slice(",\"mismatches\":"))
+        try append_str_list_json(inout b, read r.manifests[i].mismatches)
+        try buf_append_slice(inout b, str_slice(",\"libraries\":"))
+        try append_audit_libs_json(inout b, read r.manifests[i].libraries)
+        try buf_push_byte(inout b, 125)
+        i += 1
+    }
+    try buf_append_slice(inout b, str_slice("]},\"wuffs_certs\":{\"checked\":"))
+    try append_bool(inout b, r.check_ok)
+    try buf_append_slice(inout b, str_slice(",\"certs_emitted\":"))
+    try append_bool(inout b, r.certs_emitted)
+    try buf_append_slice(inout b, str_slice(",\"sites_emitted\":"))
+    let ss = try CliUtil.int_to_bytes(r.sites_emitted)
+    try buf_append_bytes(inout b, read ss)
+    try buf_append_slice(inout b, str_slice(",\"lean_verified\":"))
+    try append_bool(inout b, r.lean_verified)
+    try buf_append_slice(inout b, str_slice("},\"tcb\":"))
+    try append_str_list_json(inout b, read r.tcb)
+    try buf_append_slice(inout b, str_slice(",\"errors\":"))
+    try append_str_list_json(inout b, read r.errors)
+    try buf_push_byte(inout b, 125)
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn format_handler_list(xs: read List(HandlerOut)) -> Result(Bytes, Int) {
+    if list_len(read xs) == 0 {
+        return ok("none")
+    }
+    var b = try buf_new(128)
+    var i = 0
+    while i < list_len(read xs) {
+        if i > 0 {
+            try buf_append_slice(inout b, str_slice(", "))
+        }
+        try buf_append_bytes(inout b, read xs[i].effect)
+        try buf_push_byte(inout b, 58)
+        try buf_append_bytes(inout b, read xs[i].handler)
+        try buf_push_byte(inout b, 40)
+        try buf_append_bytes(inout b, read xs[i].owner)
+        try buf_push_byte(inout b, 41)
+        i += 1
+    }
+    return CliUtil.buf_to_bytes(read b)
+}
+
+fn print_receipt_text(r: read TrustReceipt) -> Result(Unit, Int) with Stdio {
+    let st: Bytes = if r.ok_res {
+        yield "OK"
+    } else {
+        yield "FAIL"
+    }
+    let h1 = try CliUtil.concat3("AUDIT ", read st, " ")
+    let h2 = try CliUtil.concat3(read r.entry, " (rain ", read RAIN_VERSION)
+    CliUtil.println(read try CliUtil.concat3(read h1, read h2, ")"))
+    let sha16 = if bytes_len(read r.entry_sha256) >= 16 {
+        yield try CliUtil.bytes_sub(read r.entry_sha256, 0, 16)
+    } else {
+        yield try bytes_clone(read r.entry_sha256)
+    }
+    CliUtil.println(read try CliUtil.concat3("  entry_sha256 : ", read sha16, "..."))
+    CliUtil.println(read try CliUtil.concat2("  modules      : ", read try CliUtil.int_to_bytes(list_len(read r.modules))))
+    if list_len(read r.c_exports) > 0 {
+        CliUtil.println(read try CliUtil.concat2("  c_exports    : ", read try join_comma_sp(read r.c_exports)))
+    }
+    CliUtil.println(read try CliUtil.concat2("  os_handlers  : ", read try format_handler_list(read r.os_handlers)))
+    if list_len(read r.ffi_handlers) > 0 {
+        CliUtil.println(read try CliUtil.concat2("  ffi_handlers : ", read try format_handler_list(read r.ffi_handlers)))
+    }
+    if list_len(read r.ambient_stdout) > 0 {
+        let a1 = try CliUtil.concat3("  stdout_calls : ", read try CliUtil.int_to_bytes(list_len(read r.ambient_stdout)), " ambient print_* site(s) (in_exports=")
+        let a2 = try CliUtil.concat2(read try CliUtil.int_to_bytes(list_len(read r.ambient_stdout_in_exports)), ")")
+        CliUtil.println(read try CliUtil.concat2(read a1, read a2))
+    }
+    let um: Bytes = if r.uncaught_in_main {
+        yield "true"
+    } else {
+        yield "false"
+    }
+    let p1 = try CliUtil.concat3("  panic_sites  : ", read try CliUtil.int_to_bytes(list_len(read r.panic_fns)), " function(s) (uncaught_in_main=")
+    CliUtil.println(read try CliUtil.concat3(read p1, read um, ")"))
+    if list_len(read r.extern_symbols) > 0 {
+        var all_pin = list_len(read r.manifests) > 0
+        var mi = 0
+        while mi < list_len(read r.manifests) {
+            if not r.manifests[mi].pinned_ok {
+                all_pin = false
+            }
+            mi += 1
+        }
+        let ap_s: Bytes = if all_pin {
+            yield "true"
+        } else {
+            yield "false"
+        }
+        let e1 = try CliUtil.concat3("  ffi_externs  : ", read try join_comma_sp(read r.extern_symbols), " (pinned_ok=")
+        CliUtil.println(read try CliUtil.concat3(read e1, read ap_s, ")"))
+    } else {
+        CliUtil.println("  ffi_externs  : none")
+    }
+    if list_len(read r.frameworks) > 0 {
+        CliUtil.println(read try CliUtil.concat2("  frameworks   : ", read try join_comma_sp(read r.frameworks)))
+    }
+    if list_len(read r.native_init_libs) > 0 {
+        var nnames = try list_new(Bytes, list_len(read r.native_init_libs) + 1)
+        var ni = 0
+        while ni < list_len(read r.native_init_libs) {
+            _ = try list_push(inout nnames, try bytes_clone(read r.native_init_libs[ni].library))
+            ni += 1
+        }
+        CliUtil.println(read try CliUtil.concat2("  WARNING      : pre-main native_init constructors enabled for root FFI library: ", read try join_comma_sp(read nnames)))
+    }
+    let cs: Bytes = if r.check_ok {
+        yield "true"
+    } else {
+        yield "false"
+    }
+    let ls: Bytes = if r.lean_verified {
+        yield "true"
+    } else {
+        yield "false"
+    }
+    let w1 = try CliUtil.concat3("  wuffs_certs  : checked=", read cs, " sites=")
+    let w2 = try CliUtil.concat3(read try CliUtil.int_to_bytes(r.sites_emitted), " lean_verified=", read ls)
+    CliUtil.println(read try CliUtil.concat2(read w1, read w2))
+    var tb = try buf_new(256)
+    try buf_append_slice(inout tb, str_slice("  tcb          : "))
+    var ti = 0
+    while ti < list_len(read r.tcb) {
+        if ti > 0 {
+            try buf_append_slice(inout tb, str_slice("; "))
+        }
+        try buf_append_bytes(inout tb, read r.tcb[ti])
+        ti += 1
+    }
+    CliUtil.println(read try CliUtil.buf_to_bytes(read tb))
+    var ei = 0
+    while ei < list_len(read r.errors) {
+        CliUtil.eprintln(read try CliUtil.concat2("  error        : ", read r.errors[ei]))
+        ei += 1
+    }
+    return ok(())
+}
+
+fn audit_fail(as_json: Bool, msg: read Bytes, rc: Int) -> Int with Stdio {
+    if as_json {
+        match buf_new(128) {
+            ok(jb0) => {
+                var jb = jb0
+                _ = buf_append_slice(inout jb, str_slice("{\"ok\":false,\"error\":"))
+                _ = CliUtil.append_json_str(inout jb, read msg)
+                _ = buf_append_slice(inout jb, str_slice(",\"errors\":["))
+                _ = CliUtil.append_json_str(inout jb, read msg)
+                _ = buf_append_slice(inout jb, str_slice("]}"))
+                match CliUtil.buf_to_bytes(read jb) {
+                    ok(s) => {
+                        CliUtil.println(read s)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    } else {
+        CliUtil.eprintln(read msg)
+    }
+    return rc
+}
+
+pub fn cmd_audit(layout: read RainLayout, args: read List(Bytes)) -> Int with Files, Env, Process, Stdio, Clock {
+    var want_json = false
+    var i = 0
+    while i < list_len(read args) {
+        if bytes_eq(read args[i], "--json") {
+            want_json = true
+        }
+        i += 1
+    }
+    var as_json = false
+    var emit_certs = false
+    var verify_lean = false
+    var forbid_comments = false
+    var ffi_manifest: Bytes = ""
+    var binary_path: Bytes = ""
+    var target: Bytes = "native"
+    var files = match list_new(Bytes, 4) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    i = 0
+    while i < list_len(read args) {
+        if bytes_eq(read args[i], "--json") {
+            as_json = true
+            i += 1
+        } else if bytes_eq(read args[i], "--certs") {
+            emit_certs = true
+            i += 1
+        } else if bytes_eq(read args[i], "--verify-lean") {
+            verify_lean = true
+            i += 1
+        } else if bytes_eq(read args[i], "--forbid-comments") {
+            forbid_comments = true
+            i += 1
+        } else if bytes_eq(read args[i], "--ffi") and i + 1 < list_len(read args) {
+            ffi_manifest = match bytes_clone(read args[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            i += 2
+        } else if bytes_eq(read args[i], "--binary") and i + 1 < list_len(read args) {
+            binary_path = match bytes_clone(read args[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            i += 2
+        } else if bytes_eq(read args[i], "--target") and i + 1 < list_len(read args) {
+            target = match bytes_clone(read args[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            i += 2
+        } else if CliUtil.bytes_starts_with(read args[i], "--") {
+            let m = match CliUtil.concat3("rain audit: unknown option '", read args[i], "'") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "rain audit: unknown option"
+                }
+            }
+            return audit_fail(want_json, read m, 2)
+        } else {
+            let fp = match bytes_clone(read args[i]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            _ = list_push(inout files, take fp)
+            i += 1
+        }
+    }
+    if list_len(read files) > 1 {
+        return audit_fail(as_json, "usage: rain audit [--json] [--certs] [--verify-lean] [--ffi FILE] [--binary PATH] [--target TARGET] [FILE]", 2)
+    }
+    if not CliBuild.is_valid_target(read target) {
+        let m = match CliUtil.concat3("rain audit: unsupported target '", read target, "'") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "rain audit: unsupported target"
+            }
+        }
+        return audit_fail(as_json, read m, 1)
+    }
+    var entry: Bytes = ""
+    if list_len(read files) == 1 {
+        entry = match bytes_clone(read files[0]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+    } else {
+        entry = match CliPkg.default_project_entry(false) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return audit_fail(as_json, "rain audit: expected a .rain file or rain.toml project", 2)
+            }
+        }
+    }
+    let entry_abs = match CliUtil.path_abs(read entry) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if not CliUtil.is_file(read entry_abs) {
+        let m = match CliUtil.concat2("rain audit: Rain source file not found: ", read entry_abs) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "rain audit: Rain source file not found"
+            }
+        }
+        return audit_fail(as_json, read m, 1)
+    }
+    if bytes_len(read binary_path) > 0 {
+        let babs = match CliUtil.path_abs(read binary_path) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        if not CliUtil.is_file(read babs) {
+            let m = match CliUtil.concat2("rain audit: Binary artifact not found: ", read babs) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "rain audit: Binary artifact not found"
+                }
+            }
+            return audit_fail(as_json, read m, 1)
+        }
+    }
+    let receipt = match compute_trust_receipt(read layout, read entry_abs, emit_certs, verify_lean, forbid_comments, read ffi_manifest, read binary_path, read target) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return audit_fail(as_json, "rain audit: failed to compute trust receipt", 1)
+        }
+    }
+    if as_json {
+        match render_receipt_json(read receipt) {
+            ok(js) => {
+                CliUtil.println(read js)
+            }
+            err(_) => {
+                return 1
+            }
+        }
+    } else {
+        match print_receipt_text(read receipt) {
+            ok(_) => {
+            }
+            err(_) => {
+                return 1
+            }
+        }
+    }
+    if receipt.ok_res {
+        return 0
+    }
+    return 1
+}

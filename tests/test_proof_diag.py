@@ -7,21 +7,18 @@ import tempfile
 sys.dont_write_bytecode = True
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-TOOLS_DIR = REPO_ROOT / "tools"
-RAIN_CLI = TOOLS_DIR / "rain.py"
+RAIN_CLI = REPO_ROOT / "bin" / "rain"
+if str(REPO_ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
 
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
-
-import rain_lsp
-import rain_mcp
+import _rain_test_util as rtu
 
 
 def check_src(src_text: str, as_json: bool = True) -> tuple[int, str, str]:
     with tempfile.TemporaryDirectory(prefix="rain-proof-diag-") as td:
         p = pathlib.Path(td) / "case.rain"
         p.write_text(src_text, encoding="utf-8")
-        cmd = [sys.executable, "-B", str(RAIN_CLI), "check"]
+        cmd = [str(RAIN_CLI), "check"]
         if as_json:
             cmd.append("--json")
         cmd.append(str(p))
@@ -171,16 +168,27 @@ def test_non_proof_compat_lsp_and_mcp() -> None:
             "}\n",
             encoding="utf-8",
         )
-        mcp_out = rain_mcp.call_tool("rain_check", {"path": str(src)})
+        mcp_out = rtu.mcp_call("rain_check", {"path": str(src)})
         assert mcp_out["isError"] is True, mcp_out
         mcp_json = json.loads(mcp_out["content"][0]["text"])
         r504 = next(d for d in mcp_json["diagnostics"] if d["code"] == "R504")
         assert r504["proof"]["missing"] == ["i < slice_len(s)"], r504
 
-        srv = rain_lsp.RainLspServer()
         uri = src.resolve().as_uri()
-        srv.docs[uri] = src.read_text(encoding="utf-8")
-        notif = srv.build_diagnostics_notif(uri, mcp_json)
+        rc, lmsgs, lerr = rtu.lsp_session(
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": pathlib.Path(td_path).resolve().as_uri()}},
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": uri, "languageId": "rain", "version": 1, "text": src.read_text(encoding="utf-8")}},
+                },
+                {"jsonrpc": "2.0", "id": 2, "method": "shutdown"},
+                {"jsonrpc": "2.0", "method": "exit"},
+            ]
+        )
+        assert rc == 0, lerr
+        notif = next(m for m in lmsgs if m.get("method") == "textDocument/publishDiagnostics")
         lsp_d = notif["params"]["diagnostics"][0]
         assert "[missing: i < slice_len(s)]" in lsp_d["message"], lsp_d
         assert lsp_d["data"]["proof"]["obligation"] == "0 <= i && i < slice_len(s)", lsp_d

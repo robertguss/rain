@@ -1,0 +1,3941 @@
+module CliBuild
+
+import CliCache
+import CliFfi
+import CliGraph
+import CliLayout
+import CliPkg
+import CliUtil
+import CliVersion
+import std.Crypto
+import std.Json
+import std.Str
+import std.Utf8
+
+pub struct BuildObjRes {
+    obj_path: Bytes,
+    hdr_path: Bytes,
+    hit: Bool
+}
+
+pub struct BuildLibRes {
+    lib_path: Bytes,
+    hdr_path: Bytes
+}
+
+pub fn is_wasm_target(target: read Bytes) -> Bool {
+    return bytes_eq(read target, "wasm32-wasip1") or bytes_eq(read target, "wasm32-unknown-unknown")
+}
+
+pub fn is_valid_target(target: read Bytes) -> Bool {
+    return bytes_eq(read target, "native") or is_wasm_target(read target)
+}
+
+pub fn is_valid_cpu(cpu: read Bytes) -> Bool {
+    return bytes_eq(read cpu, "generic") or bytes_eq(read cpu, "native") or bytes_eq(read cpu, "v3")
+}
+
+fn cli_fail(as_json: Bool, msg: read Bytes, rc: Int, file_path: read Bytes) -> Int with Stdio {
+    if as_json {
+        CliUtil.emit_json_error(read msg, read file_path)
+    } else {
+        CliUtil.eprintln(read msg)
+    }
+    return rc
+}
+
+fn replace_all_bytes(hay: read Bytes, needle: read Bytes, repl: read Bytes) -> Result(Bytes, Int) {
+    let hlen = bytes_len(read hay)
+    let nlen = bytes_len(read needle)
+    if nlen == 0 or hlen < nlen {
+        return bytes_clone(read hay)
+    }
+    let hsl = try bytes_slice(read hay, 0, hlen)
+    let nsl = try bytes_slice(read needle, 0, nlen)
+    var out = try buf_new(hlen + 32)
+    var pos = 0
+    while pos < hlen {
+        match Str.find(hsl, nsl, pos) {
+            ok(idx) => {
+                if idx < pos or idx > hlen - nlen {
+                    let tail = try CliUtil.bytes_sub(read hay, pos, hlen)
+                    try buf_append_bytes(inout out, read tail)
+                    pos = hlen
+                } else {
+                    if idx > pos {
+                        let seg = try CliUtil.bytes_sub(read hay, pos, idx)
+                        try buf_append_bytes(inout out, read seg)
+                    }
+                    try buf_append_bytes(inout out, read repl)
+                    pos = idx + nlen
+                }
+            }
+            err(_) => {
+                let tail = try CliUtil.bytes_sub(read hay, pos, hlen)
+                try buf_append_bytes(inout out, read tail)
+                pos = hlen
+            }
+        }
+    }
+    return CliUtil.buf_to_bytes(read out)
+}
+
+pub fn wasm_exec_args(wasm_path: read Bytes, prog_args: read List(Bytes), test_filter: read Bytes, marker: read Bytes, has_test_env: Bool) -> Result(List(Bytes), Int) with Env {
+    var args = try list_new(Bytes, list_len(read prog_args) + 12)
+    _ = try list_push(inout args, "run")
+    if has_test_env {
+        if bytes_len(read test_filter) > 0 {
+            _ = try list_push(inout args, "--env")
+            _ = try list_push(inout args, try CliUtil.concat2("RAIN_TEST_FILTER=", read test_filter))
+        }
+        if bytes_len(read marker) > 0 {
+            _ = try list_push(inout args, "--env")
+            _ = try list_push(inout args, try CliUtil.concat2("RAIN_TEST_JSON_MARKER=", read marker))
+        }
+        match env_get("RAIN_CHECK_LEAKS") {
+            ok(v) => {
+                _ = try list_push(inout args, "--env")
+                _ = try list_push(inout args, try CliUtil.concat2("RAIN_CHECK_LEAKS=", read v))
+            }
+            err(_) => {
+            }
+        }
+    } else {
+        match env_get("RAIN_TEST_FILTER") {
+            ok(v) => {
+                _ = try list_push(inout args, "--env")
+                _ = try list_push(inout args, try CliUtil.concat2("RAIN_TEST_FILTER=", read v))
+            }
+            err(_) => {
+            }
+        }
+        match env_get("RAIN_CHECK_LEAKS") {
+            ok(v) => {
+                _ = try list_push(inout args, "--env")
+                _ = try list_push(inout args, try CliUtil.concat2("RAIN_CHECK_LEAKS=", read v))
+            }
+            err(_) => {
+            }
+        }
+        match env_get("RAIN_TEST_JSON_MARKER") {
+            ok(v) => {
+                _ = try list_push(inout args, "--env")
+                _ = try list_push(inout args, try CliUtil.concat2("RAIN_TEST_JSON_MARKER=", read v))
+            }
+            err(_) => {
+            }
+        }
+    }
+    _ = try list_push(inout args, try bytes_clone(read wasm_path))
+    if list_len(read prog_args) > 0 {
+        _ = try list_push(inout args, "--")
+        var i = 0
+        while i < list_len(read prog_args) {
+            _ = try list_push(inout args, try bytes_clone(read prog_args[i]))
+            i += 1
+        }
+    }
+    return ok(args)
+}
+
+fn push_list_all(dst: inout List(Bytes), src: read List(Bytes)) -> Result(Unit, Int) {
+    var i = 0
+    while i < list_len(read src) {
+        _ = try list_push(inout dst, try bytes_clone(read src[i]))
+        i += 1
+    }
+    return ok(())
+}
+
+fn push_cloned(dst: inout List(Bytes), v: read Bytes) -> Unit {
+    match bytes_clone(read v) {
+        ok(cp) => {
+            _ = list_push(inout dst, take cp)
+        }
+        err(_) => {
+        }
+    }
+}
+
+fn push_unique_cloned(dst: inout List(Bytes), v: read Bytes) -> Unit {
+    match bytes_clone(read v) {
+        ok(cp) => {
+            _ = CliUtil.list_push_unique(inout dst, take cp)
+        }
+        err(_) => {
+        }
+    }
+}
+
+pub fn build_module_obj(layout: read RainLayout, rainc: read Bytes, mod_path: read Bytes, dep_ifaces: read List(IfaceEntry), mode: read Bytes, release: Bool, sanitize: Bool, sim: Bool, forbid_comments: Bool, lto: Bool, target: read Bytes, cpu: read Bytes, pinned: inout List(Bytes)) -> Result(BuildObjRes, Int) with Files, Env, Process, Stdio, Clock {
+    let objs_dir = try CliUtil.path_join(read layout.cache_dir, "objs")
+    try CliUtil.mkdir_p(read objs_dir)
+    let opt = if release {
+        yield "-O3"
+    } else if sanitize {
+        yield "-O1"
+    } else {
+        yield "-O0"
+    }
+    let src_bytes = try file_read(read mod_path)
+    let wasm_mode = is_wasm_target(read target)
+    var cc_bin: Bytes = ""
+    var scp = try list_new(Bytes, 2)
+    var cpu_flags = try list_new(Bytes, 4)
+    if wasm_mode {
+        let wt = try CliCache.find_wasm_toolchain()
+        cc_bin = wt.cc
+    } else {
+        cc_bin = CliCache.find_cc()
+        scp = try CliCache.stack_clash_flags(read layout.cache_dir, read cc_bin)
+        cpu_flags = try CliCache.cc_cpu_flags(read cpu)
+    }
+    var kparts = try list_new(Bytes, list_len(read dep_ifaces) + 20)
+    _ = try list_push(inout kparts, try CliCache.rainc_cache_tag(read rainc))
+    _ = try list_push(inout kparts, try CliCache.runtime_header_tag(read layout))
+    _ = try list_push(inout kparts, try bytes_clone(read opt))
+    _ = try list_push(inout kparts, "pic")
+    let lto_s = if lto {
+        yield "lto"
+    } else {
+        yield "nolto"
+    }
+    let san_s = if sanitize {
+        yield "san_nofn"
+    } else {
+        yield "std"
+    }
+    let scp_s = if list_len(read scp) > 0 {
+        yield "scp"
+    } else {
+        yield "noscp"
+    }
+    let sim_s = if sim {
+        yield "sim"
+    } else {
+        yield "real"
+    }
+    let fc_s = if forbid_comments {
+        yield "fc"
+    } else {
+        yield "c_ok"
+    }
+    _ = try list_push(inout kparts, take lto_s)
+    _ = try list_push(inout kparts, take san_s)
+    _ = try list_push(inout kparts, take scp_s)
+    _ = try list_push(inout kparts, take sim_s)
+    _ = try list_push(inout kparts, take fc_s)
+    _ = try list_push(inout kparts, try bytes_clone(read mode))
+    _ = try list_push(inout kparts, take src_bytes)
+    if not wasm_mode and not bytes_eq(read cpu, "generic") {
+        _ = try list_push(inout kparts, try CliUtil.concat2("cpu:", read cpu))
+    }
+    if wasm_mode {
+        _ = try list_push(inout kparts, try bytes_clone(read target))
+        _ = try list_push(inout kparts, try bytes_clone(read cc_bin))
+    } else {
+        _ = try list_push(inout kparts, "-fno-common")
+    }
+    if not release {
+        let mabs = try CliUtil.path_abs(read mod_path)
+        _ = try list_push(inout kparts, take mabs)
+    }
+    var di = 0
+    while di < list_len(read dep_ifaces) {
+        _ = try list_push(inout kparts, try bytes_clone(read dep_ifaces[di].iface_hash))
+        di += 1
+    }
+    let key = try CliUtil.hash_parts(read kparts)
+    let k24 = try CliUtil.bytes_sub(read key, 0, 24)
+    let obj_name = try CliUtil.concat2(read k24, ".o")
+    let hdr_name = try CliUtil.concat2(read k24, ".h")
+    let obj_path = try CliUtil.path_join(read objs_dir, read obj_name)
+    let hdr_path = try CliUtil.path_join(read objs_dir, read hdr_name)
+    let want_hdr = bytes_eq(read mode, "lib")
+    let hit = CliUtil.is_file(read obj_path) and (not want_hdr or CliUtil.is_file(read hdr_path))
+    if not hit {
+        let pid_s = try CliUtil.int_to_bytes(process_id())
+        let tbase = try CliUtil.concat3(read k24, ".", read pid_s)
+        let c_tmp = try CliUtil.path_join(read objs_dir, try CliUtil.concat2(read tbase, ".c"))
+        let o_tmp = try CliUtil.path_join(read objs_dir, try CliUtil.concat2(read tbase, ".o"))
+        let h_tmp = try CliUtil.path_join(read objs_dir, try CliUtil.concat2(read tbase, ".h"))
+        var rargs = try list_new(Bytes, list_len(read dep_ifaces) * 2 + 16)
+        _ = try list_push(inout rargs, "emit-c")
+        _ = try list_push(inout rargs, "--mode")
+        _ = try list_push(inout rargs, try bytes_clone(read mode))
+        if not bytes_eq(read target, "native") {
+            _ = try list_push(inout rargs, "--target")
+            _ = try list_push(inout rargs, try bytes_clone(read target))
+        }
+        if want_hdr {
+            _ = try list_push(inout rargs, "--emit-header")
+            _ = try list_push(inout rargs, try bytes_clone(read h_tmp))
+        }
+        if not release {
+            _ = try list_push(inout rargs, "--emit-lines")
+        }
+        if forbid_comments {
+            _ = try list_push(inout rargs, "--forbid-comments")
+        }
+        di = 0
+        while di < list_len(read dep_ifaces) {
+            _ = try list_push(inout rargs, "-I")
+            _ = try list_push(inout rargs, try bytes_clone(read dep_ifaces[di].iface_path))
+            di += 1
+        }
+        _ = try list_push(inout rargs, try bytes_clone(read mod_path))
+        _ = try list_push(inout rargs, "-o")
+        _ = try list_push(inout rargs, try bytes_clone(read c_tmp))
+        var opts = try list_new(Bytes, 1)
+        var ob = try buf_new(128)
+        var eb = try buf_new(256)
+        let erc = try proc_run_ex(read rainc, read rargs, read opts, "", inout ob, inout eb)
+        if erc != 0 {
+            _ = file_remove(read c_tmp)
+            _ = file_remove(read h_tmp)
+            let es = try CliUtil.buf_to_bytes(read eb)
+            let os = try CliUtil.buf_to_bytes(read ob)
+            CliUtil.eprint_raw(read es)
+            CliUtil.print_raw(read os)
+            return err(erc)
+        }
+        var crc = 0
+        var ceb = try buf_new(256)
+        if wasm_mode {
+            var cargs = try list_new(Bytes, 32)
+            _ = try list_push(inout cargs, try CliUtil.concat2("--target=", read target))
+            _ = try list_push(inout cargs, "-std=c17")
+            _ = try list_push(inout cargs, "-ffreestanding")
+            _ = try list_push(inout cargs, "-DRAIN_FREESTANDING")
+            _ = try list_push(inout cargs, "-DRAIN_WASM_RT")
+            _ = try list_push(inout cargs, "-fno-math-errno")
+            _ = try list_push(inout cargs, "-ffp-contract=off")
+            _ = try list_push(inout cargs, "-ffunction-sections")
+            _ = try list_push(inout cargs, "-fdata-sections")
+            let finc = try CliCache.cc_freestanding_inc_flags(read cc_bin)
+            try push_list_all(inout cargs, read finc)
+            _ = try list_push(inout cargs, "-Wall")
+            _ = try list_push(inout cargs, "-Wextra")
+            _ = try list_push(inout cargs, "-Wno-unused-function")
+            _ = try list_push(inout cargs, "-Wno-unused-variable")
+            _ = try list_push(inout cargs, "-Wno-unused-but-set-variable")
+            _ = try list_push(inout cargs, "-Werror")
+            _ = try list_push(inout cargs, try bytes_clone(read opt))
+            if release {
+                _ = try list_push(inout cargs, "-DRAIN_RELEASE")
+            } else {
+                _ = try list_push(inout cargs, "-g")
+            }
+            _ = try list_push(inout cargs, "-I")
+            _ = try list_push(inout cargs, try bytes_clone(read layout.runtime_dir))
+            _ = try list_push(inout cargs, "-c")
+            _ = try list_push(inout cargs, try bytes_clone(read c_tmp))
+            _ = try list_push(inout cargs, "-o")
+            _ = try list_push(inout cargs, try bytes_clone(read o_tmp))
+            var cob = try buf_new(64)
+            crc = try proc_run_ex(read cc_bin, read cargs, read opts, "", inout cob, inout ceb)
+        } else {
+            var base_flags = try list_new(Bytes, 32)
+            _ = try list_push(inout base_flags, "-std=c17")
+            _ = try list_push(inout base_flags, "-fPIC")
+            _ = try list_push(inout base_flags, "-fno-common")
+            _ = try list_push(inout base_flags, "-ffp-contract=off")
+            _ = try list_push(inout base_flags, "-Wall")
+            _ = try list_push(inout base_flags, "-Wextra")
+            _ = try list_push(inout base_flags, "-Wno-unused-function")
+            _ = try list_push(inout base_flags, "-Wno-unused-variable")
+            _ = try list_push(inout base_flags, "-Wno-unused-but-set-variable")
+            _ = try list_push(inout base_flags, "-Werror")
+            _ = try list_push(inout base_flags, try bytes_clone(read opt))
+            try push_list_all(inout base_flags, read scp)
+            try push_list_all(inout base_flags, read cpu_flags)
+            if release {
+                _ = try list_push(inout base_flags, "-DRAIN_RELEASE")
+                if lto {
+                    _ = try list_push(inout base_flags, "-flto=thin")
+                }
+            } else if sanitize {
+                _ = try list_push(inout base_flags, "-g")
+                _ = try list_push(inout base_flags, "-fsanitize=address,undefined")
+                _ = try list_push(inout base_flags, "-fno-sanitize=function")
+                _ = try list_push(inout base_flags, "-fno-omit-frame-pointer")
+            } else {
+                _ = try list_push(inout base_flags, "-g")
+            }
+            if sim {
+                _ = try list_push(inout base_flags, "-DRAIN_SIM_MODE")
+            }
+            _ = try list_push(inout base_flags, "-I")
+            _ = try list_push(inout base_flags, try bytes_clone(read layout.runtime_dir))
+            let pch_path = try CliCache.ensure_rt_pch(read layout, read cc_bin, read base_flags, inout pinned)
+            var cargs = try list_new(Bytes, list_len(read base_flags) + 8)
+            try push_list_all(inout cargs, read base_flags)
+            if bytes_len(read pch_path) > 0 {
+                _ = try list_push(inout cargs, "-include-pch")
+                _ = try list_push(inout cargs, try bytes_clone(read pch_path))
+            }
+            _ = try list_push(inout cargs, "-c")
+            _ = try list_push(inout cargs, try bytes_clone(read c_tmp))
+            _ = try list_push(inout cargs, "-o")
+            _ = try list_push(inout cargs, try bytes_clone(read o_tmp))
+            var cob = try buf_new(64)
+            crc = try proc_run_ex(read cc_bin, read cargs, read opts, "", inout cob, inout ceb)
+            if crc != 0 and bytes_len(read pch_path) > 0 {
+                let err_raw = try CliUtil.buf_to_bytes(read ceb)
+                let err_low = try CliUtil.bytes_to_lower(read err_raw)
+                if CliUtil.bytes_contains(read err_low, "precompiled header") {
+                    _ = file_remove(read pch_path)
+                    var cargs2 = try list_new(Bytes, list_len(read base_flags) + 4)
+                    try push_list_all(inout cargs2, read base_flags)
+                    _ = try list_push(inout cargs2, "-c")
+                    _ = try list_push(inout cargs2, try bytes_clone(read c_tmp))
+                    _ = try list_push(inout cargs2, "-o")
+                    _ = try list_push(inout cargs2, try bytes_clone(read o_tmp))
+                    buf_clear(inout cob)
+                    buf_clear(inout ceb)
+                    crc = try proc_run_ex(read cc_bin, read cargs2, read opts, "", inout cob, inout ceb)
+                }
+            }
+        }
+        _ = file_remove(read c_tmp)
+        if crc != 0 {
+            _ = file_remove(read h_tmp)
+            _ = file_remove(read o_tmp)
+            let es = try CliUtil.buf_to_bytes(read ceb)
+            CliUtil.eprint_raw(read es)
+            return err(1)
+        }
+        if want_hdr {
+            try file_rename(read h_tmp, read hdr_path)
+        }
+        try file_rename(read o_tmp, read obj_path)
+    }
+    _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("objs/", read obj_name))
+    if want_hdr {
+        _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("objs/", read hdr_name))
+    }
+    return ok(BuildObjRes { obj_path: obj_path, hdr_path: hdr_path, hit: hit })
+}
+
+fn find_iface_in_cache(keys: read List(Bytes), vals: read List(IfaceEntry), mod_p: read Bytes) -> Result(IfaceEntry, Int) {
+    var i = 0
+    while i < list_len(read keys) and i < list_len(read vals) {
+        if bytes_eq(read keys[i], read mod_p) {
+            return ok(IfaceEntry { mod_path: try bytes_clone(read vals[i].mod_path), iface_path: try bytes_clone(read vals[i].iface_path), iface_hash: try bytes_clone(read vals[i].iface_hash) })
+        }
+        i += 1
+    }
+    return err(1)
+}
+
+fn collect_dep_ifaces(graph: read ModuleGraph, mod_p: read Bytes, keys: read List(Bytes), vals: read List(IfaceEntry)) -> Result(List(IfaceEntry), Int) {
+    let deps = try CliGraph.transitive_deps(read graph, read mod_p)
+    var out = try list_new(IfaceEntry, list_len(read deps) + 1)
+    var i = 0
+    while i < list_len(read deps) {
+        let ent = try find_iface_in_cache(read keys, read vals, read deps[i])
+        _ = try list_push(inout out, take ent)
+        i += 1
+    }
+    return ok(out)
+}
+
+fn emit_cache_stats_if_enabled(hits: Int, misses: Int, mods: Int) -> Unit with Env, Stdio {
+    match env_get("RAIN_CACHE_STATS") {
+        ok(v) => {
+            if bytes_eq(read v, "1") {
+                match buf_new(96) {
+                    ok(sb0) => {
+                        var sb = sb0
+                        _ = buf_append_slice(inout sb, str_slice("{\"obj_hits\": "))
+                        _ = buf_append_int(inout sb, hits)
+                        _ = buf_append_slice(inout sb, str_slice(", \"obj_misses\": "))
+                        _ = buf_append_int(inout sb, misses)
+                        _ = buf_append_slice(inout sb, str_slice(", \"modules\": "))
+                        _ = buf_append_int(inout sb, mods)
+                        _ = buf_push_byte(inout sb, 125)
+                        match CliUtil.buf_to_bytes(read sb) {
+                            ok(s) => {
+                                CliUtil.eprintln(read s)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+}
+
+pub fn build_rain_target(layout: read RainLayout, rainc: read Bytes, entry_path: read Bytes, entry_mode: read Bytes, release: Bool, sanitize: Bool, ffi_manifest: read Bytes, sim: Bool, forbid_comments: Bool, target: read Bytes, cpu: read Bytes) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    let bins_dir = try CliUtil.path_join(read layout.cache_dir, "bins")
+    try CliUtil.mkdir_p(read bins_dir)
+    var pinned = try CliCache.pin_rainc(read layout.cache_dir, read rainc)
+    let graph = try CliGraph.collect_module_order(read layout, read entry_path, false)
+    let wasm_mode = is_wasm_target(read target)
+    var ffi_res = FfiResolveResult { archives: try list_new(Bytes, 1), hashes: try list_new(Bytes, 1), link_flags: try list_new(Bytes, 1) }
+    if wasm_mode {
+        try CliFfi.reject_wasm_ffi_if_present(read rainc, read layout.cache_dir, read graph.order, read ffi_manifest, read target, inout pinned)
+    } else {
+        ffi_res = try CliFfi.resolve_ffi_archives(read layout, read rainc, read entry_path, read graph.order, read ffi_manifest, release, sanitize, inout pinned)
+    }
+    var ikeys = try list_new(Bytes, list_len(read graph.order) + 1)
+    var ivals = try list_new(IfaceEntry, list_len(read graph.order) + 1)
+    var objs = try list_new(Bytes, list_len(read graph.order) + 1)
+    var hits = 0
+    var misses = 0
+    let entry_res = try CliUtil.path_abs(read entry_path)
+    let use_lto = (not wasm_mode) and release and list_len(read graph.order) > 1
+    var oi = 0
+    while oi < list_len(read graph.order) {
+        let mod_p = try bytes_clone(read graph.order[oi])
+        let dep_ifaces = try collect_dep_ifaces(read graph, read mod_p, read ikeys, read ivals)
+        let is_entry = bytes_eq(read mod_p, read entry_res)
+        if not is_entry {
+            let ie = try CliGraph.ensure_iface(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, forbid_comments, not release, false, inout pinned)
+            _ = try list_push(inout ikeys, try bytes_clone(read mod_p))
+            _ = try list_push(inout ivals, take ie)
+        }
+        let mstr = if is_entry {
+            yield try bytes_clone(read entry_mode)
+        } else {
+            yield "obj"
+        }
+        let bres = try build_module_obj(read layout, read rainc, read mod_p, read dep_ifaces, read mstr, release, sanitize, sim, forbid_comments, use_lto, read target, read cpu, inout pinned)
+        _ = try list_push(inout objs, bres.obj_path)
+        if bres.hit {
+            hits = try add_checked(hits, 1)
+        } else {
+            misses = try add_checked(misses, 1)
+        }
+        oi += 1
+    }
+    if wasm_mode {
+        let wt = try CliCache.find_wasm_toolchain()
+        let warcs = try CliCache.ensure_wasm_runtime_archives(read layout, read target, release, inout pinned)
+        var lparts = try list_new(Bytes, list_len(read objs) + 10)
+        _ = try list_push(inout lparts, try CliCache.rainc_cache_tag(read rainc))
+        _ = try list_push(inout lparts, try CliCache.rainc_cache_tag(read warcs.core))
+        _ = try list_push(inout lparts, try CliCache.rainc_cache_tag(read warcs.wasm))
+        _ = try list_push(inout lparts, try bytes_clone(read target))
+        _ = try list_push(inout lparts, try bytes_clone(read entry_mode))
+        let wrel_s = if release {
+            yield "rel"
+        } else {
+            yield "dev"
+        }
+        _ = try list_push(inout lparts, take wrel_s)
+        var i = 0
+        while i < list_len(read objs) {
+            _ = try list_push(inout lparts, try CliUtil.path_basename(read objs[i]))
+            i += 1
+        }
+        let lkey = try CliUtil.hash_parts(read lparts)
+        let k24 = try CliUtil.bytes_sub(read lkey, 0, 24)
+        let bname = try CliUtil.concat2(read k24, ".wasm")
+        let bin_path = try CliUtil.path_join(read bins_dir, read bname)
+        if not CliUtil.is_file(read bin_path) {
+            let pid_s = try CliUtil.int_to_bytes(process_id())
+            let btmp_n = try CliUtil.concat3(read k24, ".", read pid_s)
+            let b_tmp = try CliUtil.path_join(read bins_dir, try CliUtil.concat2(read btmp_n, ".wasm"))
+            var largs = try list_new(Bytes, list_len(read objs) + 12)
+            _ = try list_push(inout largs, "--gc-sections")
+            _ = try list_push(inout largs, "--stack-first")
+            _ = try list_push(inout largs, "-z")
+            _ = try list_push(inout largs, "stack-size=1048576")
+            _ = try list_push(inout largs, "--entry=_start")
+            _ = try list_push(inout largs, "--export=_start")
+            try push_list_all(inout largs, read objs)
+            _ = try list_push(inout largs, try bytes_clone(read warcs.wasm))
+            _ = try list_push(inout largs, try bytes_clone(read warcs.core))
+            _ = try list_push(inout largs, "-o")
+            _ = try list_push(inout largs, try bytes_clone(read b_tmp))
+            var opts = try list_new(Bytes, 1)
+            var ob = try buf_new(64)
+            var eb = try buf_new(256)
+            let lrc = try proc_run_ex(read wt.ld, read largs, read opts, "", inout ob, inout eb)
+            if lrc != 0 {
+                _ = file_remove(read b_tmp)
+                let es = try CliUtil.buf_to_bytes(read eb)
+                CliUtil.eprint_raw(read es)
+                return err(1)
+            }
+            try file_rename(read b_tmp, read bin_path)
+        }
+        _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("bins/", read bname))
+        _ = try CliCache.enforce_lru(read layout.cache_dir, read pinned)
+        emit_cache_stats_if_enabled(hits, misses, list_len(read graph.order))
+        return ok(bin_path)
+    }
+    let rt_lib = try CliCache.ensure_runtime_archive(read layout, release, sanitize, sim, read cpu, inout pinned)
+    let use_rdyn = (not release) and CliVersion.is_linux()
+    let cpu_flags = try CliCache.cc_cpu_flags(read cpu)
+    let cc_bin = CliCache.find_cc()
+    let link_flags = try CliCache.link_flags_for_native(read layout.cache_dir, read cc_bin, use_lto)
+    let linker = if CliUtil.list_has(read link_flags, "-fuse-ld=lld") {
+        yield "ld.lld"
+    } else {
+        yield "ld"
+    }
+    var lparts = try list_new(Bytes, list_len(read objs) + list_len(read ffi_res.hashes) + list_len(read ffi_res.link_flags) + 16)
+    _ = try list_push(inout lparts, try CliCache.rainc_cache_tag(read rainc))
+    _ = try list_push(inout lparts, try CliCache.rainc_cache_tag(read rt_lib))
+    _ = try list_push(inout lparts, try CliCache.cc_identity_tag(read cc_bin))
+    _ = try list_push(inout lparts, try CliCache.cc_identity_tag(read linker))
+    _ = try list_push(inout lparts, try bytes_clone(read entry_mode))
+    let rel_s = if release {
+        yield "rel"
+    } else {
+        yield "dev"
+    }
+    let lto_s = if use_lto {
+        yield "lto"
+    } else {
+        yield "nolto"
+    }
+    let san_s = if sanitize {
+        yield "san"
+    } else {
+        yield "std"
+    }
+    let rdyn_s = if use_rdyn {
+        yield "rdyn"
+    } else {
+        yield "nordyn"
+    }
+    let sim_s = if sim {
+        yield "sim"
+    } else {
+        yield "real"
+    }
+    _ = try list_push(inout lparts, take rel_s)
+    _ = try list_push(inout lparts, take lto_s)
+    _ = try list_push(inout lparts, take san_s)
+    _ = try list_push(inout lparts, take rdyn_s)
+    _ = try list_push(inout lparts, take sim_s)
+    if not bytes_eq(read cpu, "generic") {
+        _ = try list_push(inout lparts, try CliUtil.concat2("cpu:", read cpu))
+    }
+    var i = 0
+    while i < list_len(read objs) {
+        _ = try list_push(inout lparts, try CliUtil.path_basename(read objs[i]))
+        i += 1
+    }
+    try push_list_all(inout lparts, read ffi_res.hashes)
+    try push_list_all(inout lparts, read ffi_res.link_flags)
+    let lkey = try CliUtil.hash_parts(read lparts)
+    let bname = try CliUtil.bytes_sub(read lkey, 0, 24)
+    let bin_path = try CliUtil.path_join(read bins_dir, read bname)
+    if not CliUtil.is_file(read bin_path) {
+        let pid_s = try CliUtil.int_to_bytes(process_id())
+        let btmp_n = try CliUtil.concat3(read bname, ".", read pid_s)
+        let b_tmp = try CliUtil.path_join(read bins_dir, try CliUtil.concat2(read btmp_n, ".bin"))
+        var largs = try list_new(Bytes, list_len(read objs) + list_len(read ffi_res.archives) + list_len(read ffi_res.link_flags) + 24)
+        _ = try list_push(inout largs, "-pthread")
+        if release {
+            if use_lto {
+                _ = try list_push(inout largs, "-flto=thin")
+                try push_list_all(inout largs, read cpu_flags)
+            }
+        } else if sanitize {
+            _ = try list_push(inout largs, "-fsanitize=address,undefined")
+            _ = try list_push(inout largs, "-fno-sanitize=function")
+        }
+        if use_rdyn {
+            _ = try list_push(inout largs, "-rdynamic")
+        }
+        try push_list_all(inout largs, read link_flags)
+        let cc_bn = try CliUtil.path_basename(read cc_bin)
+        let cc_low = try CliUtil.bytes_to_lower(read cc_bn)
+        if not sanitize and not CliUtil.bytes_contains(read cc_low, "san") {
+            if CliVersion.is_macos() {
+                _ = try list_push(inout largs, "-Wl,-dead_strip")
+            } else {
+                _ = try list_push(inout largs, "-Wl,--gc-sections")
+            }
+        }
+        try push_list_all(inout largs, read objs)
+        _ = try list_push(inout largs, try bytes_clone(read rt_lib))
+        try push_list_all(inout largs, read ffi_res.archives)
+        try push_list_all(inout largs, read ffi_res.link_flags)
+        _ = try list_push(inout largs, "-lm")
+        _ = try list_push(inout largs, "-o")
+        _ = try list_push(inout largs, try bytes_clone(read b_tmp))
+        var opts = try list_new(Bytes, 1)
+        var ob = try buf_new(64)
+        var eb = try buf_new(256)
+        let lrc = try proc_run_ex(read cc_bin, read largs, read opts, "", inout ob, inout eb)
+        if lrc != 0 {
+            _ = file_remove(read b_tmp)
+            let es = try CliUtil.buf_to_bytes(read eb)
+            CliUtil.eprint_raw(read es)
+            return err(1)
+        }
+        try file_rename(read b_tmp, read bin_path)
+    }
+    _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("bins/", read bname))
+    _ = try CliCache.enforce_lru(read layout.cache_dir, read pinned)
+    emit_cache_stats_if_enabled(hits, misses, list_len(read graph.order))
+    return ok(bin_path)
+}
+
+fn link_static_rain_lib(objs: read List(Bytes), rt_lib: read Bytes, ffi_archives: read List(Bytes), export_syms: read List(Bytes), sanitize: Bool, merged_o: read Bytes, exp_file: read Bytes, lib_tmp: read Bytes) -> Result(Unit, Int) with Files, Env, Process, Stdio {
+    var opts = try list_new(Bytes, 1)
+    if CliVersion.is_macos() {
+        var eb_txt = try buf_new(128)
+        var i = 0
+        while i < list_len(read export_syms) {
+            try buf_push_byte(inout eb_txt, 95)
+            try buf_append_bytes(inout eb_txt, read export_syms[i])
+            try buf_push_byte(inout eb_txt, 10)
+            i += 1
+        }
+        _ = try file_write(read exp_file, try CliUtil.buf_to_bytes(read eb_txt))
+        var largs = try list_new(Bytes, list_len(read objs) + list_len(read ffi_archives) + 10)
+        _ = try list_push(inout largs, "-r")
+        _ = try list_push(inout largs, "-exported_symbols_list")
+        _ = try list_push(inout largs, try bytes_clone(read exp_file))
+        try push_list_all(inout largs, read objs)
+        _ = try list_push(inout largs, try bytes_clone(read rt_lib))
+        try push_list_all(inout largs, read ffi_archives)
+        _ = try list_push(inout largs, "-o")
+        _ = try list_push(inout largs, try bytes_clone(read merged_o))
+        var ob = try buf_new(64)
+        var eb = try buf_new(256)
+        let lrc = try proc_run_ex("/usr/bin/ld", read largs, read opts, "", inout ob, inout eb)
+        if lrc != 0 {
+            let es = try CliUtil.buf_to_bytes(read eb)
+            CliUtil.eprint_raw(read es)
+            return err(1)
+        }
+    } else {
+        let ld_bin = match CliUtil.which("ld") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "ld"
+            }
+        }
+        let objcopy_bin = match CliUtil.which("objcopy") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                match CliUtil.which("llvm-objcopy") {
+                    ok(v2) => {
+                        yield v2
+                    }
+                    err(_) => {
+                        yield "objcopy"
+                    }
+                }
+            }
+        }
+        let step1_o = try CliUtil.concat2(read merged_o, ".step1.o")
+        var l1 = try list_new(Bytes, list_len(read objs) + list_len(read ffi_archives) + 10)
+        _ = try list_push(inout l1, "-r")
+        _ = try list_push(inout l1, "-(")
+        try push_list_all(inout l1, read objs)
+        _ = try list_push(inout l1, try bytes_clone(read rt_lib))
+        try push_list_all(inout l1, read ffi_archives)
+        _ = try list_push(inout l1, "-)")
+        _ = try list_push(inout l1, "-o")
+        _ = try list_push(inout l1, try bytes_clone(read step1_o))
+        var ob = try buf_new(64)
+        var eb = try buf_new(256)
+        let rc1 = try proc_run_ex(read ld_bin, read l1, read opts, "", inout ob, inout eb)
+        if rc1 != 0 {
+            _ = file_remove(read step1_o)
+            let es = try CliUtil.buf_to_bytes(read eb)
+            CliUtil.eprint_raw(read es)
+            return err(1)
+        }
+        var l2 = try list_new(Bytes, 6)
+        _ = try list_push(inout l2, "-r")
+        _ = try list_push(inout l2, "--force-group-allocation")
+        _ = try list_push(inout l2, try bytes_clone(read step1_o))
+        _ = try list_push(inout l2, "-o")
+        _ = try list_push(inout l2, try bytes_clone(read merged_o))
+        buf_clear(inout ob)
+        buf_clear(inout eb)
+        let rc2 = try proc_run_ex(read ld_bin, read l2, read opts, "", inout ob, inout eb)
+        _ = file_remove(read step1_o)
+        if rc2 != 0 {
+            let es = try CliUtil.buf_to_bytes(read eb)
+            CliUtil.eprint_raw(read es)
+            return err(1)
+        }
+        var kb = try buf_new(128)
+        var i = 0
+        while i < list_len(read export_syms) {
+            try buf_append_bytes(inout kb, read export_syms[i])
+            try buf_push_byte(inout kb, 10)
+            i += 1
+        }
+        if sanitize {
+            try buf_append_slice(inout kb, str_slice("___asan_globals_registered\n__asan_globals_registered\n"))
+        }
+        _ = try file_write(read exp_file, try CliUtil.buf_to_bytes(read kb))
+        var oargs = try list_new(Bytes, 3)
+        _ = try list_push(inout oargs, try CliUtil.concat2("--keep-global-symbols=", read exp_file))
+        _ = try list_push(inout oargs, try bytes_clone(read merged_o))
+        buf_clear(inout ob)
+        buf_clear(inout eb)
+        let rc3 = try proc_run_ex(read objcopy_bin, read oargs, read opts, "", inout ob, inout eb)
+        if rc3 != 0 {
+            let es = try CliUtil.buf_to_bytes(read eb)
+            CliUtil.eprint_raw(read es)
+            return err(1)
+        }
+    }
+    var aargs = try list_new(Bytes, 3)
+    _ = try list_push(inout aargs, "rcs")
+    _ = try list_push(inout aargs, try bytes_clone(read lib_tmp))
+    _ = try list_push(inout aargs, try bytes_clone(read merged_o))
+    var aob = try buf_new(64)
+    var aeb = try buf_new(128)
+    let arc_rc = try proc_run_ex("ar", read aargs, read opts, "", inout aob, inout aeb)
+    if arc_rc != 0 {
+        let es = try CliUtil.buf_to_bytes(read aeb)
+        CliUtil.eprint_raw(read es)
+        return err(1)
+    }
+    return ok(())
+}
+
+fn link_shared_rain_lib(objs: read List(Bytes), rt_lib: read Bytes, ffi_archives: read List(Bytes), ffi_flags: read List(Bytes), export_syms: read List(Bytes), soname: read Bytes, release: Bool, sanitize: Bool, exp_file: read Bytes, lib_tmp: read Bytes) -> Result(Unit, Int) with Files, Env, Process, Stdio {
+    let cc_bin = CliCache.find_cc()
+    var extra = try list_new(Bytes, 6)
+    if not release and sanitize {
+        _ = try list_push(inout extra, "-fsanitize=address,undefined")
+        _ = try list_push(inout extra, "-fno-sanitize=function")
+    }
+    let cc_bn = try CliUtil.path_basename(read cc_bin)
+    let cc_low = try CliUtil.bytes_to_lower(read cc_bn)
+    if not sanitize and not CliUtil.bytes_contains(read cc_low, "san") {
+        if CliVersion.is_macos() {
+            _ = try list_push(inout extra, "-Wl,-dead_strip")
+        } else {
+            _ = try list_push(inout extra, "-Wl,--gc-sections")
+        }
+    }
+    var cmd = try list_new(Bytes, list_len(read objs) + list_len(read ffi_archives) + list_len(read ffi_flags) + 16)
+    if CliVersion.is_macos() {
+        var kb = try buf_new(128)
+        var i = 0
+        while i < list_len(read export_syms) {
+            try buf_push_byte(inout kb, 95)
+            try buf_append_bytes(inout kb, read export_syms[i])
+            try buf_push_byte(inout kb, 10)
+            i += 1
+        }
+        _ = try file_write(read exp_file, try CliUtil.buf_to_bytes(read kb))
+        _ = try list_push(inout cmd, "-dynamiclib")
+        _ = try list_push(inout cmd, "-pthread")
+        _ = try list_push(inout cmd, try CliUtil.concat2("-Wl,-install_name,@rpath/", read soname))
+        _ = try list_push(inout cmd, try CliUtil.concat2("-Wl,-exported_symbols_list,", read exp_file))
+    } else {
+        var vb = try buf_new(128)
+        try buf_append_slice(inout vb, str_slice("{\n  global:\n"))
+        var i = 0
+        while i < list_len(read export_syms) {
+            try buf_append_slice(inout vb, str_slice("    "))
+            try buf_append_bytes(inout vb, read export_syms[i])
+            try buf_append_slice(inout vb, str_slice(";\n"))
+            i += 1
+        }
+        try buf_append_slice(inout vb, str_slice("  local:\n    *;\n};\n"))
+        _ = try file_write(read exp_file, try CliUtil.buf_to_bytes(read vb))
+        _ = try list_push(inout cmd, "-shared")
+        _ = try list_push(inout cmd, "-pthread")
+        _ = try list_push(inout cmd, "-fPIC")
+        _ = try list_push(inout cmd, try CliUtil.concat2("-Wl,--version-script=", read exp_file))
+        _ = try list_push(inout cmd, try CliUtil.concat2("-Wl,-soname,", read soname))
+    }
+    try push_list_all(inout cmd, read extra)
+    try push_list_all(inout cmd, read objs)
+    _ = try list_push(inout cmd, try bytes_clone(read rt_lib))
+    try push_list_all(inout cmd, read ffi_archives)
+    try push_list_all(inout cmd, read ffi_flags)
+    _ = try list_push(inout cmd, "-lm")
+    _ = try list_push(inout cmd, "-o")
+    _ = try list_push(inout cmd, try bytes_clone(read lib_tmp))
+    var opts = try list_new(Bytes, 1)
+    var ob = try buf_new(64)
+    var eb = try buf_new(256)
+    let lrc = try proc_run_ex(read cc_bin, read cmd, read opts, "", inout ob, inout eb)
+    if lrc != 0 {
+        let es = try CliUtil.buf_to_bytes(read eb)
+        CliUtil.eprint_raw(read es)
+        return err(1)
+    }
+    return ok(())
+}
+
+pub fn build_rain_library(layout: read RainLayout, rainc: read Bytes, entry_path: read Bytes, shared: Bool, release: Bool, sanitize: Bool, out_path: read Bytes, ffi_manifest: read Bytes, forbid_comments: Bool, target: read Bytes, cpu: read Bytes) -> Result(BuildLibRes, Int) with Files, Env, Process, Stdio, Clock {
+    let libs_dir = try CliUtil.path_join(read layout.cache_dir, "libs")
+    try CliUtil.mkdir_p(read libs_dir)
+    var pinned = try CliCache.pin_rainc(read layout.cache_dir, read rainc)
+    let graph = try CliGraph.collect_module_order(read layout, read entry_path, false)
+    let wasm_mode = is_wasm_target(read target)
+    var ffi_res = FfiResolveResult { archives: try list_new(Bytes, 1), hashes: try list_new(Bytes, 1), link_flags: try list_new(Bytes, 1) }
+    if wasm_mode {
+        try CliFfi.reject_wasm_ffi_if_present(read rainc, read layout.cache_dir, read graph.order, read ffi_manifest, read target, inout pinned)
+    } else {
+        ffi_res = try CliFfi.resolve_ffi_archives(read layout, read rainc, read entry_path, read graph.order, read ffi_manifest, release, sanitize, inout pinned)
+    }
+    var ikeys = try list_new(Bytes, list_len(read graph.order) + 1)
+    var ivals = try list_new(IfaceEntry, list_len(read graph.order) + 1)
+    var objs = try list_new(Bytes, list_len(read graph.order) + 1)
+    let entry_res = try CliUtil.path_abs(read entry_path)
+    var entry_hdr: Bytes = ""
+    var oi = 0
+    while oi < list_len(read graph.order) {
+        let mod_p = try bytes_clone(read graph.order[oi])
+        let dep_ifaces = try collect_dep_ifaces(read graph, read mod_p, read ikeys, read ivals)
+        let is_entry = bytes_eq(read mod_p, read entry_res)
+        if not is_entry {
+            let ie = try CliGraph.ensure_iface(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, forbid_comments, not release, false, inout pinned)
+            _ = try list_push(inout ikeys, try bytes_clone(read mod_p))
+            _ = try list_push(inout ivals, take ie)
+        }
+        let mstr = if is_entry {
+            yield "lib"
+        } else {
+            yield "obj"
+        }
+        let bres = try build_module_obj(read layout, read rainc, read mod_p, read dep_ifaces, read mstr, release, sanitize, false, forbid_comments, false, read target, read cpu, inout pinned)
+        _ = try list_push(inout objs, bres.obj_path)
+        if is_entry {
+            entry_hdr = bres.hdr_path
+        }
+        oi += 1
+    }
+    let export_syms = try CliGraph.scan_export_symbols(read rainc, read entry_res)
+    if wasm_mode {
+        let wt = try CliCache.find_wasm_toolchain()
+        let warcs = try CliCache.ensure_wasm_runtime_archives(read layout, read target, release, inout pinned)
+        var lparts = try list_new(Bytes, list_len(read objs) + list_len(read export_syms) + 10)
+        _ = try list_push(inout lparts, try CliCache.rainc_cache_tag(read rainc))
+        _ = try list_push(inout lparts, try CliCache.rainc_cache_tag(read warcs.core))
+        _ = try list_push(inout lparts, try CliCache.rainc_cache_tag(read warcs.wasm))
+        _ = try list_push(inout lparts, try bytes_clone(read target))
+        _ = try list_push(inout lparts, "wasm_lib_v1")
+        let wl_rel = if release {
+            yield "rel"
+        } else {
+            yield "dev"
+        }
+        _ = try list_push(inout lparts, take wl_rel)
+        var i = 0
+        while i < list_len(read objs) {
+            _ = try list_push(inout lparts, try CliUtil.path_basename(read objs[i]))
+            i += 1
+        }
+        try push_list_all(inout lparts, read export_syms)
+        let lkey = try CliUtil.hash_parts(read lparts)
+        let k24 = try CliUtil.bytes_sub(read lkey, 0, 24)
+        let lname = try CliUtil.concat3("librain_", read k24, ".wasm")
+        let hname = try CliUtil.concat3("librain_", read k24, ".h")
+        let lib_path = try CliUtil.path_join(read libs_dir, read lname)
+        let hdr_path = try CliUtil.path_join(read libs_dir, read hname)
+        if not CliUtil.is_file(read lib_path) or not CliUtil.is_file(read hdr_path) {
+            let k16 = try CliUtil.bytes_sub(read lkey, 0, 16)
+            let pid_s = try CliUtil.int_to_bytes(process_id())
+            let tag = try CliUtil.concat3(read k16, ".", read pid_s)
+            let lib_tmp = try CliUtil.path_join(read libs_dir, try CliUtil.concat3(".lib-", read tag, ".wasm"))
+            let hdr_tmp = try CliUtil.path_join(read libs_dir, try CliUtil.concat3(".hdr-", read tag, ".h"))
+            var largs = try list_new(Bytes, list_len(read objs) + list_len(read export_syms) + 16)
+            _ = try list_push(inout largs, "--gc-sections")
+            _ = try list_push(inout largs, "--stack-first")
+            _ = try list_push(inout largs, "-z")
+            _ = try list_push(inout largs, "stack-size=1048576")
+            _ = try list_push(inout largs, "--no-entry")
+            _ = try list_push(inout largs, "--export=rain_wasm_alloc")
+            _ = try list_push(inout largs, "--export=rain_wasm_free")
+            i = 0
+            while i < list_len(read export_syms) {
+                _ = try list_push(inout largs, try CliUtil.concat2("--export=", read export_syms[i]))
+                i += 1
+            }
+            try push_list_all(inout largs, read objs)
+            _ = try list_push(inout largs, try bytes_clone(read warcs.wasm))
+            _ = try list_push(inout largs, try bytes_clone(read warcs.core))
+            _ = try list_push(inout largs, "-o")
+            _ = try list_push(inout largs, try bytes_clone(read lib_tmp))
+            var opts = try list_new(Bytes, 1)
+            var ob = try buf_new(64)
+            var eb = try buf_new(256)
+            let lrc = try proc_run_ex(read wt.ld, read largs, read opts, "", inout ob, inout eb)
+            if lrc != 0 {
+                _ = file_remove(read lib_tmp)
+                _ = file_remove(read hdr_tmp)
+                let es = try CliUtil.buf_to_bytes(read eb)
+                CliUtil.eprint_raw(read es)
+                return err(1)
+            }
+            let hdata = try file_read(read entry_hdr)
+            _ = try file_write(read hdr_tmp, read hdata)
+            try file_rename(read hdr_tmp, read hdr_path)
+            try file_rename(read lib_tmp, read lib_path)
+        }
+        _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("libs/", read lname))
+        _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("libs/", read hname))
+        _ = try CliCache.enforce_lru(read layout.cache_dir, read pinned)
+        return ok(BuildLibRes { lib_path: lib_path, hdr_path: hdr_path })
+    }
+    let rt_lib = try CliCache.ensure_runtime_archive(read layout, release, sanitize, false, read cpu, inout pinned)
+    let ext = if shared {
+        if CliVersion.is_macos() {
+            yield ".dylib"
+        } else {
+            yield ".so"
+        }
+    } else {
+        yield ".a"
+    }
+    var bparts = try list_new(Bytes, list_len(read objs) + list_len(read ffi_res.hashes) + list_len(read ffi_res.link_flags) + list_len(read export_syms) + 8)
+    _ = try list_push(inout bparts, try CliCache.rainc_cache_tag(read rainc))
+    _ = try list_push(inout bparts, try CliCache.rainc_cache_tag(read rt_lib))
+    let sh_s = if shared {
+        yield "shared"
+    } else if CliVersion.is_macos() {
+        yield "static_macho_v2"
+    } else {
+        yield "static_2pass_asan"
+    }
+    let rel_s = if release {
+        yield "rel"
+    } else {
+        yield "dev"
+    }
+    let san_s = if sanitize {
+        yield "san_nofn"
+    } else {
+        yield "std"
+    }
+    _ = try list_push(inout bparts, take sh_s)
+    _ = try list_push(inout bparts, take rel_s)
+    _ = try list_push(inout bparts, take san_s)
+    var i = 0
+    while i < list_len(read objs) {
+        _ = try list_push(inout bparts, try CliUtil.path_basename(read objs[i]))
+        i += 1
+    }
+    try push_list_all(inout bparts, read ffi_res.hashes)
+    try push_list_all(inout bparts, read ffi_res.link_flags)
+    try push_list_all(inout bparts, read export_syms)
+    let base_key = try CliUtil.hash_parts(read bparts)
+    let bk16 = try CliUtil.bytes_sub(read base_key, 0, 16)
+    let soname = if shared and bytes_len(read out_path) > 0 {
+        yield try CliUtil.path_basename(read out_path)
+    } else {
+        yield try CliUtil.concat3("librain_", read bk16, read ext)
+    }
+    var link_key = try bytes_clone(read base_key)
+    if shared {
+        var sp = try list_new(Bytes, 2)
+        _ = try list_push(inout sp, try bytes_clone(read base_key))
+        _ = try list_push(inout sp, try bytes_clone(read soname))
+        link_key = try CliUtil.hash_parts(read sp)
+    }
+    let k24 = try CliUtil.bytes_sub(read link_key, 0, 24)
+    let lname = try CliUtil.concat3("librain_", read k24, read ext)
+    let hname = try CliUtil.concat3("librain_", read k24, ".h")
+    let lib_path = try CliUtil.path_join(read libs_dir, read lname)
+    let hdr_path = try CliUtil.path_join(read libs_dir, read hname)
+    if not CliUtil.is_file(read lib_path) or not CliUtil.is_file(read hdr_path) {
+        let k16 = try CliUtil.bytes_sub(read link_key, 0, 16)
+        let pid_s = try CliUtil.int_to_bytes(process_id())
+        let tag = try CliUtil.concat3(read k16, ".", read pid_s)
+        let merged_o = try CliUtil.path_join(read libs_dir, try CliUtil.concat3(".merge-", read tag, ".o"))
+        let exp_file = try CliUtil.path_join(read libs_dir, try CliUtil.concat3(".exp-", read tag, ".txt"))
+        let lib_tmp = try CliUtil.path_join(read libs_dir, try CliUtil.concat3(".lib-", read tag, read ext))
+        let hdr_tmp = try CliUtil.path_join(read libs_dir, try CliUtil.concat3(".hdr-", read tag, ".h"))
+        let link_res = if shared {
+            yield link_shared_rain_lib(read objs, read rt_lib, read ffi_res.archives, read ffi_res.link_flags, read export_syms, read soname, release, sanitize, read exp_file, read lib_tmp)
+        } else {
+            yield link_static_rain_lib(read objs, read rt_lib, read ffi_res.archives, read export_syms, sanitize, read merged_o, read exp_file, read lib_tmp)
+        }
+        _ = file_remove(read merged_o)
+        _ = file_remove(read exp_file)
+        match link_res {
+            err(e) => {
+                _ = file_remove(read lib_tmp)
+                _ = file_remove(read hdr_tmp)
+                return err(e)
+            }
+            ok(_) => {
+            }
+        }
+        let hdata = try file_read(read entry_hdr)
+        _ = try file_write(read hdr_tmp, read hdata)
+        try file_rename(read hdr_tmp, read hdr_path)
+        try file_rename(read lib_tmp, read lib_path)
+    }
+    _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("libs/", read lname))
+    _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("libs/", read hname))
+    _ = try CliCache.enforce_lru(read layout.cache_dir, read pinned)
+    return ok(BuildLibRes { lib_path: lib_path, hdr_path: hdr_path })
+}
+
+fn append_cert_file(path: read Bytes, out_items: inout List(Bytes)) -> Result(Unit, Int) with Files {
+    let raw_json = try file_read(read path)
+    let trimmed = try CliUtil.bytes_trim(read raw_json)
+    let n = bytes_len(read trimmed)
+    if n < 2 or trimmed[0] != 91 or trimmed[n - 1] != 93 {
+        return err(1)
+    }
+    let sl = try bytes_slice(read trimmed, 0, n)
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let root = Json.root_idx(read doc)
+        let alen = try map_err(Json.arr_len(read doc, root), |_| => 1)
+        var i = 0
+        while i < alen {
+            let eidx = try map_err(Json.arr_get(read doc, root, i), |_| => 1)
+            var b = try buf_new(128)
+            try map_err(Json.stringify(read doc, eidx, inout b), |_| => 1)
+            _ = try list_push(inout out_items, try CliUtil.buf_to_bytes(read b))
+            i += 1
+        }
+        return ok(())
+    } close Json.free_doc(take doc)
+}
+
+fn write_merged_certs(emit_certs: read Bytes, items: read List(Bytes)) -> Result(Unit, Int) with Files, Env, Clock {
+    var b = try buf_new(256)
+    try buf_push_byte(inout b, 91)
+    var i = 0
+    while i < list_len(read items) {
+        if i > 0 {
+            try buf_append_slice(inout b, str_slice(",\n"))
+        } else {
+            try buf_push_byte(inout b, 10)
+        }
+        try buf_append_slice(inout b, str_slice("  "))
+        try buf_append_bytes(inout b, read items[i])
+        i += 1
+    }
+    if list_len(read items) > 0 {
+        try buf_push_byte(inout b, 10)
+    }
+    try buf_append_slice(inout b, str_slice("]\n"))
+    let out_b = try CliUtil.buf_to_bytes(read b)
+    try CliUtil.write_file_atomic(read emit_certs, read out_b, 420)
+    return ok(())
+}
+
+fn check_entry(rainc: read Bytes, args: read List(Bytes), entry_cert: read Bytes, emit_certs: read Bytes, merged: inout List(Bytes)) -> Result(Int, Int) with Files, Env, Process, Stdio, Clock {
+    let opts = try list_new(Bytes, 1)
+    if bytes_len(read emit_certs) == 0 {
+        return proc_run_inherit(read rainc, read args, "", read opts)
+    }
+    var ob = try buf_new(256)
+    var eb = try buf_new(256)
+    let rc = try proc_run_ex(read rainc, read args, read opts, "", inout ob, inout eb)
+    CliUtil.eprint_raw(try CliUtil.buf_to_bytes(read eb))
+    if rc == 0 {
+        try append_cert_file(read entry_cert, inout merged)
+        try write_merged_certs(read emit_certs, read merged)
+    }
+    CliUtil.print_raw(try CliUtil.buf_to_bytes(read ob))
+    return ok(rc)
+}
+
+pub fn run_check(layout: read RainLayout, rainc: read Bytes, src_path: read Bytes, as_json: Bool, forbid_comments: Bool, emit_certs: read Bytes, target: read Bytes) -> Int with Files, Env, Process, Stdio, Clock {
+    if not CliUtil.is_file(read src_path) {
+        let msg = match CliUtil.concat2("rain check: file not found: ", read src_path) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "rain check: file not found"
+            }
+        }
+        return cli_fail(as_json, read msg, 1, read src_path)
+    }
+    var pinned = match CliCache.pin_rainc(read layout.cache_dir, read rainc) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let graph = match CliGraph.collect_module_order(read layout, read src_path, false) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            if as_json {
+                CliUtil.emit_json_error("rain check: module resolution failed", read src_path)
+            }
+            return 1
+        }
+    }
+    let entry_res = match CliUtil.path_abs(read src_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let want_certs = bytes_len(read emit_certs) > 0
+    var cert_dir: Bytes = ""
+    if want_certs {
+        cert_dir = match CliUtil.make_temp_dir("/tmp", "rain-certs") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return cli_fail(as_json, "rain check: failed to create certificate directory", 1, read emit_certs)
+            }
+        }
+    }
+    var merged_certs = match list_new(Bytes, 8) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var ikeys = match list_new(Bytes, list_len(read graph.order) + 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var ivals = match list_new(IfaceEntry, list_len(read graph.order) + 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var opts = match list_new(Bytes, 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var oi = 0
+    while oi < list_len(read graph.order) {
+        let mod_p = match bytes_clone(read graph.order[oi]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        if not bytes_eq(read mod_p, read entry_res) {
+            let dep_ifaces = match collect_dep_ifaces(read graph, read mod_p, read ikeys, read ivals) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    if want_certs {
+                        _ = CliUtil.rm_rf(read cert_dir)
+                    }
+                    return 1
+                }
+            }
+            let ie = match CliGraph.ensure_iface(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, forbid_comments, want_certs, as_json, inout pinned) {
+                ok(v) => {
+                    yield v
+                }
+                err(e) => {
+                    if want_certs {
+                        _ = CliUtil.rm_rf(read cert_dir)
+                    }
+                    return e
+                }
+            }
+            push_cloned(inout ikeys, read mod_p)
+            _ = list_push(inout ivals, take ie)
+            var stamp_p: Bytes = ""
+            var stamp_rel: Bytes = ""
+            var skip_check = false
+            if not want_certs {
+                match CliGraph.dep_check_stamp(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, read target, forbid_comments) {
+                    ok(st) => {
+                        stamp_p = st.path
+                        stamp_rel = st.rel
+                        if CliUtil.is_file(read stamp_p) {
+                            push_unique_cloned(inout pinned, read stamp_rel)
+                            skip_check = true
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            if not skip_check {
+                var margs = match list_new(Bytes, list_len(read dep_ifaces) * 2 + 12) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+                _ = list_push(inout margs, "check")
+                _ = list_push(inout margs, "--mode")
+                _ = list_push(inout margs, "obj")
+                if as_json {
+                    _ = list_push(inout margs, "--json")
+                }
+                if not bytes_eq(read target, "native") {
+                    _ = list_push(inout margs, "--target")
+                    push_cloned(inout margs, read target)
+                }
+                if forbid_comments {
+                    _ = list_push(inout margs, "--forbid-comments")
+                }
+                var mod_cert: Bytes = ""
+                if want_certs {
+                    let is = match CliUtil.int_to_bytes(oi) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            return 1
+                        }
+                    }
+                    let cn = match CliUtil.concat3("mod_", read is, ".certs.json") {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            return 1
+                        }
+                    }
+                    mod_cert = match CliUtil.path_join(read cert_dir, read cn) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            return 1
+                        }
+                    }
+                    _ = list_push(inout margs, "--emit-certs")
+                    push_cloned(inout margs, read mod_cert)
+                }
+                var di = 0
+                while di < list_len(read dep_ifaces) {
+                    _ = list_push(inout margs, "-I")
+                    push_cloned(inout margs, read dep_ifaces[di].iface_path)
+                    di += 1
+                }
+                push_cloned(inout margs, read mod_p)
+                var ob = match buf_new(256) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+                var eb = match buf_new(256) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+                let mrc = match proc_run_ex(read rainc, read margs, read opts, "", inout ob, inout eb) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+                if mrc != 0 {
+                    match CliUtil.buf_to_bytes(read ob) {
+                        ok(s) => {
+                            CliUtil.print_raw(read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                    match CliUtil.buf_to_bytes(read eb) {
+                        ok(s) => {
+                            CliUtil.eprint_raw(read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                    _ = CliCache.enforce_lru(read layout.cache_dir, read pinned)
+                    if want_certs {
+                        _ = CliUtil.rm_rf(read cert_dir)
+                    }
+                    return mrc
+                }
+                if bytes_len(read stamp_p) > 0 {
+                    _ = CliUtil.write_file_atomic(read stamp_p, "ok\n", 0)
+                    push_unique_cloned(inout pinned, read stamp_rel)
+                }
+                if want_certs {
+                    match append_cert_file(read mod_cert, inout merged_certs) {
+                        ok(_) => {
+                        }
+                        err(_) => {
+                            _ = CliUtil.rm_rf(read cert_dir)
+                            return cli_fail(as_json, "rain check: failed to read dependency certificates", 1, read mod_p)
+                        }
+                    }
+                }
+            }
+        }
+        oi += 1
+    }
+    let entry_deps = match collect_dep_ifaces(read graph, read entry_res, read ikeys, read ivals) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            if want_certs {
+                _ = CliUtil.rm_rf(read cert_dir)
+            }
+            return 1
+        }
+    }
+    var cargs = match list_new(Bytes, list_len(read entry_deps) * 2 + 12) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    _ = list_push(inout cargs, "check")
+    if as_json {
+        _ = list_push(inout cargs, "--json")
+    }
+    if not bytes_eq(read target, "native") {
+        _ = list_push(inout cargs, "--target")
+        push_cloned(inout cargs, read target)
+    }
+    if forbid_comments {
+        _ = list_push(inout cargs, "--forbid-comments")
+    }
+    var entry_cert: Bytes = ""
+    if want_certs {
+        entry_cert = match CliUtil.path_join(read cert_dir, "entry.certs.json") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        _ = list_push(inout cargs, "--emit-certs")
+        push_cloned(inout cargs, read entry_cert)
+    }
+    var di = 0
+    while di < list_len(read entry_deps) {
+        _ = list_push(inout cargs, "-I")
+        push_cloned(inout cargs, read entry_deps[di].iface_path)
+        di += 1
+    }
+    push_cloned(inout cargs, read src_path)
+    let result = check_entry(read rainc, read cargs, read entry_cert, read emit_certs, inout merged_certs)
+    if want_certs {
+        _ = CliUtil.rm_rf(read cert_dir)
+    }
+    _ = CliCache.enforce_lru(read layout.cache_dir, read pinned)
+    match result {
+        ok(rc) => {
+            return rc
+        }
+        err(_) => {
+            if want_certs {
+                return cli_fail(as_json, "rain check: failed to emit certificates", 1, read emit_certs)
+            }
+            return cli_fail(as_json, "rain check: failed to run rainc", 1, read src_path)
+        }
+    }
+}
+
+fn rewrite_json_file_field(raw_json: read Bytes, vpath: read Bytes) -> Result(Bytes, Int) {
+    let sl = try bytes_slice(read raw_json, 0, bytes_len(read raw_json))
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let root = Json.root_idx(read doc)
+        let n = try map_err(Json.obj_len(read doc, root), |_| => 1)
+        var out = try buf_new(bytes_len(read raw_json) + bytes_len(read vpath) + 32)
+        try buf_push_byte(inout out, 123)
+        var saw_file = false
+        var i = 0
+        while i < n {
+            let ent = try map_err(Json.obj_entry_at(read doc, root, i), |_| => 1)
+            if i > 0 {
+                try buf_push_byte(inout out, 44)
+            }
+            try CliUtil.append_json_str(inout out, read ent.key)
+            try buf_push_byte(inout out, 58)
+            if bytes_eq(read ent.key, "file") {
+                saw_file = true
+                try CliUtil.append_json_str(inout out, read vpath)
+            } else {
+                try map_err(Json.stringify(read doc, ent.val_idx, inout out), |_| => 1)
+            }
+            i += 1
+        }
+        if not saw_file {
+            if n > 0 {
+                try buf_push_byte(inout out, 44)
+            }
+            try buf_append_slice(inout out, str_slice("\"file\":"))
+            try CliUtil.append_json_str(inout out, read vpath)
+        }
+        try buf_push_byte(inout out, 125)
+        return CliUtil.buf_to_bytes(read out)
+    } close Json.free_doc(take doc)
+}
+
+pub fn run_check_stdin(layout: read RainLayout, rainc: read Bytes, virtual_path: read Bytes, source_text: read Bytes, as_json: Bool, forbid_comments: Bool, target: read Bytes) -> Int with Files, Env, Process, Stdio, Clock {
+    var pinned = match CliCache.pin_rainc(read layout.cache_dir, read rainc) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let entry_res = match CliUtil.path_abs(read virtual_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var bufs = match map_new(Bytes, Bytes, 4) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    match bytes_clone(read source_text) {
+        ok(cp) => {
+            _ = map_put(inout bufs, read entry_res, take cp)
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let graph = match CliGraph.collect_module_order_with_buffers(read layout, read entry_res, false, read bufs, true) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return cli_fail(as_json, "rain check: module resolution failed", 1, read virtual_path)
+        }
+    }
+    var ikeys = match list_new(Bytes, list_len(read graph.order) + 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var ivals = match list_new(IfaceEntry, list_len(read graph.order) + 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var opts = match list_new(Bytes, 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var oi = 0
+    while oi < list_len(read graph.order) {
+        let mod_p = match bytes_clone(read graph.order[oi]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        if not bytes_eq(read mod_p, read entry_res) {
+            let dep_ifaces = match collect_dep_ifaces(read graph, read mod_p, read ikeys, read ivals) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            let ie = match CliGraph.ensure_iface(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, forbid_comments, false, as_json, inout pinned) {
+                ok(v) => {
+                    yield v
+                }
+                err(e) => {
+                    return e
+                }
+            }
+            push_cloned(inout ikeys, read mod_p)
+            _ = list_push(inout ivals, take ie)
+            var stamp_p: Bytes = ""
+            var stamp_rel: Bytes = ""
+            var skip_c = false
+            match CliGraph.dep_check_stamp(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, read target, forbid_comments) {
+                ok(st) => {
+                    stamp_p = st.path
+                    stamp_rel = st.rel
+                    if CliUtil.is_file(read stamp_p) {
+                        push_unique_cloned(inout pinned, read stamp_rel)
+                        skip_c = true
+                    }
+                }
+                err(_) => {
+                }
+            }
+            if not skip_c {
+                var margs = match list_new(Bytes, list_len(read dep_ifaces) * 2 + 10) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+                _ = list_push(inout margs, "check")
+                _ = list_push(inout margs, "--mode")
+                _ = list_push(inout margs, "obj")
+                if as_json {
+                    _ = list_push(inout margs, "--json")
+                }
+                if not bytes_eq(read target, "native") {
+                    _ = list_push(inout margs, "--target")
+                    push_cloned(inout margs, read target)
+                }
+                if forbid_comments {
+                    _ = list_push(inout margs, "--forbid-comments")
+                }
+                var di = 0
+                while di < list_len(read dep_ifaces) {
+                    _ = list_push(inout margs, "-I")
+                    push_cloned(inout margs, read dep_ifaces[di].iface_path)
+                    di += 1
+                }
+                push_cloned(inout margs, read mod_p)
+                var ob = match buf_new(256) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+                var eb = match buf_new(256) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+                let mrc = match proc_run_ex(read rainc, read margs, read opts, "", inout ob, inout eb) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+                if mrc != 0 {
+                    match CliUtil.buf_to_bytes(read ob) {
+                        ok(s) => {
+                            CliUtil.print_raw(read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                    match CliUtil.buf_to_bytes(read eb) {
+                        ok(s) => {
+                            CliUtil.eprint_raw(read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                    _ = CliCache.enforce_lru(read layout.cache_dir, read pinned)
+                    return mrc
+                }
+                if bytes_len(read stamp_p) > 0 {
+                    _ = CliUtil.write_file_atomic(read stamp_p, "ok\n", 0)
+                    push_unique_cloned(inout pinned, read stamp_rel)
+                }
+            }
+        }
+        oi += 1
+    }
+    let td = match CliUtil.make_temp_dir("/tmp", "rain-stdin") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let vbn = match CliUtil.path_basename(read virtual_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield "stdin.rain"
+        }
+    }
+    let tname = if CliUtil.bytes_ends_with(read vbn, ".rain") {
+        yield vbn
+    } else {
+        yield "stdin.rain"
+    }
+    let tfile = match CliUtil.path_join(read td, read tname) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            _ = CliUtil.rm_rf(read td)
+            return 1
+        }
+    }
+    match file_write(read tfile, read source_text) {
+        err(_) => {
+            _ = CliUtil.rm_rf(read td)
+            return 1
+        }
+        ok(_) => {
+        }
+    }
+    let entry_deps = match collect_dep_ifaces(read graph, read entry_res, read ikeys, read ivals) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            _ = CliUtil.rm_rf(read td)
+            return 1
+        }
+    }
+    var cargs = match list_new(Bytes, list_len(read entry_deps) * 2 + 10) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            _ = CliUtil.rm_rf(read td)
+            return 1
+        }
+    }
+    _ = list_push(inout cargs, "check")
+    if as_json {
+        _ = list_push(inout cargs, "--json")
+    }
+    if not bytes_eq(read target, "native") {
+        _ = list_push(inout cargs, "--target")
+        push_cloned(inout cargs, read target)
+    }
+    if forbid_comments {
+        _ = list_push(inout cargs, "--forbid-comments")
+    }
+    var di = 0
+    while di < list_len(read entry_deps) {
+        _ = list_push(inout cargs, "-I")
+        push_cloned(inout cargs, read entry_deps[di].iface_path)
+        di += 1
+    }
+    push_cloned(inout cargs, read tfile)
+    var ob = match buf_new(256) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            _ = CliUtil.rm_rf(read td)
+            return 1
+        }
+    }
+    var eb = match buf_new(256) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            _ = CliUtil.rm_rf(read td)
+            return 1
+        }
+    }
+    let rc = match proc_run_ex(read rainc, read cargs, read opts, "", inout ob, inout eb) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            _ = CliUtil.rm_rf(read td)
+            return 1
+        }
+    }
+    let os = match CliUtil.buf_to_bytes(read ob) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield ""
+        }
+    }
+    let es = match CliUtil.buf_to_bytes(read eb) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield ""
+        }
+    }
+    if as_json {
+        match rewrite_json_file_field(read os, read virtual_path) {
+            ok(rew) => {
+                CliUtil.println(read rew)
+            }
+            err(_) => {
+                let et = match CliUtil.bytes_trim(read es) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield ""
+                    }
+                }
+                let ot = match CliUtil.bytes_trim(read os) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield ""
+                    }
+                }
+                let msg = if bytes_len(read et) > 0 {
+                    yield et
+                } else if bytes_len(read ot) > 0 {
+                    yield ot
+                } else {
+                    yield "compiler check failed"
+                }
+                CliUtil.emit_json_error(read msg, read virtual_path)
+            }
+        }
+    } else {
+        match replace_all_bytes(read os, read tfile, read virtual_path) {
+            ok(s) => {
+                CliUtil.print_raw(read s)
+            }
+            err(_) => {
+                CliUtil.print_raw(read os)
+            }
+        }
+        match replace_all_bytes(read es, read tfile, read virtual_path) {
+            ok(s) => {
+                CliUtil.eprint_raw(read s)
+            }
+            err(_) => {
+                CliUtil.eprint_raw(read es)
+            }
+        }
+    }
+    _ = CliUtil.rm_rf(read td)
+    _ = CliCache.enforce_lru(read layout.cache_dir, read pinned)
+    return rc
+}
+
+pub fn run_check_targets(layout: read RainLayout, rainc: read Bytes, targets: read List(Bytes), as_json: Bool, forbid_comments: Bool, emit_certs: read Bytes, target: read Bytes) -> Int with Files, Env, Process, Stdio, Clock {
+    if list_len(read targets) == 1 {
+        return run_check(read layout, read rainc, read targets[0], as_json, forbid_comments, read emit_certs, read target)
+    }
+    if bytes_len(read emit_certs) > 0 {
+        return cli_fail(as_json, "rain check: --emit-certs requires a single entry file", 2, "")
+    }
+    var pinned = match CliCache.pin_rainc(read layout.cache_dir, read rainc) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var ikeys = match list_new(Bytes, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var ivals = match list_new(IfaceEntry, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var checked = match set_new(Bytes, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var checked_files = match list_new(Bytes, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var opts = match list_new(Bytes, 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var ti = 0
+    while ti < list_len(read targets) {
+        let graph = match CliGraph.collect_module_order(read layout, read targets[ti], false) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                if as_json {
+                    CliUtil.emit_json_error("rain check: module resolution failed", read targets[ti])
+                }
+                return 1
+            }
+        }
+        var oi = 0
+        while oi < list_len(read graph.order) {
+            let mod_p = match bytes_clone(read graph.order[oi]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            if not set_has(read checked, read mod_p) {
+                let dep_ifaces = match collect_dep_ifaces(read graph, read mod_p, read ikeys, read ivals) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+                match find_iface_in_cache(read ikeys, read ivals, read mod_p) {
+                    ok(_) => {
+                    }
+                    err(_) => {
+                        let ie = match CliGraph.ensure_iface(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, forbid_comments, false, as_json, inout pinned) {
+                            ok(v) => {
+                                yield v
+                            }
+                            err(e) => {
+                                return e
+                            }
+                        }
+                        push_cloned(inout ikeys, read mod_p)
+                        _ = list_push(inout ivals, take ie)
+                    }
+                }
+                var stamp_p: Bytes = ""
+                var stamp_rel: Bytes = ""
+                var skip_c = false
+                match CliGraph.dep_check_stamp(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, read target, forbid_comments) {
+                    ok(st) => {
+                        stamp_p = st.path
+                        stamp_rel = st.rel
+                        if CliUtil.is_file(read stamp_p) {
+                            push_unique_cloned(inout pinned, read stamp_rel)
+                            skip_c = true
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                if not skip_c {
+                    var margs = match list_new(Bytes, list_len(read dep_ifaces) * 2 + 10) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            return 1
+                        }
+                    }
+                    _ = list_push(inout margs, "check")
+                    _ = list_push(inout margs, "--mode")
+                    _ = list_push(inout margs, "obj")
+                    if as_json {
+                        _ = list_push(inout margs, "--json")
+                    }
+                    if not bytes_eq(read target, "native") {
+                        _ = list_push(inout margs, "--target")
+                        push_cloned(inout margs, read target)
+                    }
+                    if forbid_comments {
+                        _ = list_push(inout margs, "--forbid-comments")
+                    }
+                    var di = 0
+                    while di < list_len(read dep_ifaces) {
+                        _ = list_push(inout margs, "-I")
+                        push_cloned(inout margs, read dep_ifaces[di].iface_path)
+                        di += 1
+                    }
+                    push_cloned(inout margs, read mod_p)
+                    var ob = match buf_new(256) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            return 1
+                        }
+                    }
+                    var eb = match buf_new(256) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            return 1
+                        }
+                    }
+                    let mrc = match proc_run_ex(read rainc, read margs, read opts, "", inout ob, inout eb) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            return 1
+                        }
+                    }
+                    if mrc != 0 {
+                        match CliUtil.buf_to_bytes(read ob) {
+                            ok(s) => {
+                                CliUtil.print_raw(read s)
+                            }
+                            err(_) => {
+                            }
+                        }
+                        match CliUtil.buf_to_bytes(read eb) {
+                            ok(s) => {
+                                CliUtil.eprint_raw(read s)
+                            }
+                            err(_) => {
+                            }
+                        }
+                        _ = CliCache.enforce_lru(read layout.cache_dir, read pinned)
+                        return mrc
+                    }
+                    if bytes_len(read stamp_p) > 0 {
+                        _ = CliUtil.write_file_atomic(read stamp_p, "ok\n", 0)
+                        push_unique_cloned(inout pinned, read stamp_rel)
+                    }
+                }
+                _ = set_add(inout checked, read mod_p)
+                push_cloned(inout checked_files, read mod_p)
+            }
+            oi += 1
+        }
+        ti += 1
+    }
+    if as_json {
+        match buf_new(256) {
+            ok(jb0) => {
+                var jb = jb0
+                _ = buf_append_slice(inout jb, str_slice("{\"ok\":true,\"files\":"))
+                match CliGraph.encode_json_str_list(read checked_files) {
+                    ok(fl) => {
+                        _ = buf_append_bytes(inout jb, read fl)
+                    }
+                    err(_) => {
+                        _ = buf_append_slice(inout jb, str_slice("[]"))
+                    }
+                }
+                _ = buf_append_slice(inout jb, str_slice(",\"diagnostics\":[]}"))
+                match CliUtil.buf_to_bytes(read jb) {
+                    ok(s) => {
+                        CliUtil.println(read s)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    } else {
+        match buf_new(64) {
+            ok(ob0) => {
+                var ob = ob0
+                _ = buf_append_slice(inout ob, str_slice("OK ("))
+                _ = buf_append_int(inout ob, list_len(read checked_files))
+                _ = buf_append_slice(inout ob, str_slice(" modules)"))
+                match CliUtil.buf_to_bytes(read ob) {
+                    ok(s) => {
+                        CliUtil.println(read s)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+    _ = CliCache.enforce_lru(read layout.cache_dir, read pinned)
+    return 0
+}
+
+struct FramedTestRes {
+    has_payload: Bool,
+    raw_json: Bytes,
+    user_out: Bytes,
+    proto_err: Bytes
+}
+
+fn parse_framed_test_json(stdout_b: read Bytes, marker: read Bytes) -> Result(FramedTestRes, Int) {
+    let prefix = try CliUtil.concat3("RAIN_TEST_JSON:", read marker, ":")
+    let plen = bytes_len(read prefix)
+    let lines = try CliUtil.split_byte(read stdout_b, 10)
+    var hit_idx = -1
+    var i = 0
+    while i < list_len(read lines) {
+        var lclean = try bytes_clone(read lines[i])
+        let ll = bytes_len(read lclean)
+        if ll > 0 and lclean[ll - 1] == 13 {
+            lclean = try CliUtil.bytes_sub(read lclean, 0, ll - 1)
+        }
+        if CliUtil.bytes_starts_with(read lclean, read prefix) {
+            hit_idx = i
+        }
+        i += 1
+    }
+    if hit_idx < 0 or hit_idx >= list_len(read lines) {
+        return ok(FramedTestRes { has_payload: false, raw_json: "", user_out: try bytes_clone(read stdout_b), proto_err: "test runner protocol error: missing test JSON frame" })
+    }
+    var hit_line = try bytes_clone(read lines[hit_idx])
+    let hl = bytes_len(read hit_line)
+    if hl > 0 and hit_line[hl - 1] == 13 {
+        hit_line = try CliUtil.bytes_sub(read hit_line, 0, hl - 1)
+    }
+    let raw_json = try CliUtil.bytes_sub(read hit_line, plen, bytes_len(read hit_line))
+    var ub = try buf_new(128)
+    var first = true
+    i = 0
+    while i < list_len(read lines) {
+        if i != hit_idx {
+            if not first {
+                try buf_push_byte(inout ub, 10)
+            }
+            try buf_append_bytes(inout ub, read lines[i])
+            first = false
+        }
+        i += 1
+    }
+    let uo0 = try CliUtil.buf_to_bytes(read ub)
+    let user_out = try CliUtil.bytes_trim(read uo0)
+    let jsl = try bytes_slice(read raw_json, 0, bytes_len(read raw_json))
+    match Json.parse(jsl) {
+        err(_) => {
+            return ok(FramedTestRes { has_payload: false, raw_json: "", user_out: user_out, proto_err: "test runner protocol error: malformed test JSON" })
+        }
+        ok(doc) => {
+            defer Json.free_doc(take doc)
+            let r = Json.root_idx(read doc)
+            match Json.obj_len(read doc, r) {
+                err(_) => {
+                    return ok(FramedTestRes { has_payload: false, raw_json: "", user_out: user_out, proto_err: "test runner protocol error: test JSON root must be an object" })
+                }
+                ok(_) => {
+                    return ok(FramedTestRes { has_payload: true, raw_json: raw_json, user_out: user_out, proto_err: "" })
+                }
+            }
+        }
+    }
+}
+
+fn json_get_int_or(doc: read JsonDoc, obj: Int, key: read Bytes, def: Int) -> Int {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JInt(v) => {
+                            return v
+                        }
+                        _ => {
+                            return def
+                        }
+                    }
+                }
+                err(_) => {
+                    return def
+                }
+            }
+        }
+        err(_) => {
+            return def
+        }
+    }
+}
+
+fn json_get_bool_or(doc: read JsonDoc, obj: Int, key: read Bytes, def: Bool) -> Bool {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JBool(v) => {
+                            return v
+                        }
+                        _ => {
+                            return def
+                        }
+                    }
+                }
+                err(_) => {
+                    return def
+                }
+            }
+        }
+        err(_) => {
+            return def
+        }
+    }
+}
+
+fn json_get_str_or(doc: read JsonDoc, obj: Int, key: read Bytes, def: read Bytes) -> Result(Bytes, Int) {
+    match Json.obj_get(read doc, obj, read key) {
+        ok(idx) => {
+            match Json.get_node(read doc, idx) {
+                ok(nv) => {
+                    match nv {
+                        JsonVal.JStr(v) => {
+                            return ok(v)
+                        }
+                        _ => {
+                            return bytes_clone(read def)
+                        }
+                    }
+                }
+                err(_) => {
+                    return bytes_clone(read def)
+                }
+            }
+        }
+        err(_) => {
+            return bytes_clone(read def)
+        }
+    }
+}
+
+fn format_test_failures_doc(doc: read JsonDoc, root: Int, src_path: read Bytes) -> Result(List(Bytes), Int) {
+    var lines = try list_new(Bytes, 4)
+    let tidx = match Json.obj_get(read doc, root, "tests") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(lines)
+        }
+    }
+    let n = match Json.arr_len(read doc, tidx) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(lines)
+        }
+    }
+    var i = 0
+    while i < n {
+        let item = try map_err(Json.arr_get(read doc, tidx, i), |_| => 1)
+        if not json_get_bool_or(read doc, item, "ok", false) {
+            let name = try json_get_str_or(read doc, item, "name", "<unnamed>")
+            let line = json_get_int_or(read doc, item, "line", 0)
+            var lb = try buf_new(128)
+            try buf_append_slice(inout lb, str_slice("  FAIL \""))
+            try buf_append_bytes(inout lb, read name)
+            try buf_append_slice(inout lb, str_slice("\" ("))
+            try buf_append_bytes(inout lb, read src_path)
+            if line > 0 {
+                try buf_push_byte(inout lb, 58)
+                try buf_append_int(inout lb, line)
+            }
+            try buf_append_slice(inout lb, str_slice("): "))
+            let has_exp = match Json.obj_get(read doc, item, "expected") {
+                ok(_) => {
+                    yield true
+                }
+                err(_) => {
+                    yield false
+                }
+            }
+            let has_act = match Json.obj_get(read doc, item, "actual") {
+                ok(_) => {
+                    yield true
+                }
+                err(_) => {
+                    yield false
+                }
+            }
+            if has_exp and has_act {
+                let ei = try map_err(Json.obj_get(read doc, item, "expected"), |_| => 1)
+                let ai = try map_err(Json.obj_get(read doc, item, "actual"), |_| => 1)
+                try buf_append_slice(inout lb, str_slice("expected "))
+                try map_err(Json.stringify(read doc, ei, inout lb), |_| => 1)
+                try buf_append_slice(inout lb, str_slice(", got "))
+                try map_err(Json.stringify(read doc, ai, inout lb), |_| => 1)
+            } else {
+                let code = json_get_int_or(read doc, item, "code", 1)
+                try buf_append_slice(inout lb, str_slice("err("))
+                try buf_append_int(inout lb, code)
+                try buf_push_byte(inout lb, 41)
+            }
+            _ = try list_push(inout lines, try CliUtil.buf_to_bytes(read lb))
+        }
+        i += 1
+    }
+    return ok(lines)
+}
+
+fn gen_test_marker() -> Result(Bytes, Int) with Entropy {
+    var b = try buf_new(16)
+    try entropy_fill(inout b, 16)
+    let raw = try CliUtil.buf_to_bytes(read b)
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    return map_err(Crypto.hex_encode(sl), |_| => 1)
+}
+
+fn inject_test_json_fields(raw_json: read Bytes, file_path: read Bytes, force_fail_err: read Bytes) -> Result(Bytes, Int) {
+    let sl = try bytes_slice(read raw_json, 0, bytes_len(read raw_json))
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let root = Json.root_idx(read doc)
+        let n = try map_err(Json.obj_len(read doc, root), |_| => 1)
+        var out = try buf_new(bytes_len(read raw_json) + 128)
+        try buf_push_byte(inout out, 123)
+        var first = true
+        var i = 0
+        while i < n {
+            let ent = try map_err(Json.obj_entry_at(read doc, root, i), |_| => 1)
+            let skip_ok = bytes_len(read force_fail_err) > 0 and (bytes_eq(read ent.key, "ok") or bytes_eq(read ent.key, "error"))
+            let skip_file = bytes_len(read file_path) > 0 and bytes_eq(read ent.key, "file")
+            if not skip_ok and not skip_file {
+                if not first {
+                    try buf_push_byte(inout out, 44)
+                }
+                first = false
+                try CliUtil.append_json_str(inout out, read ent.key)
+                try buf_push_byte(inout out, 58)
+                try map_err(Json.stringify(read doc, ent.val_idx, inout out), |_| => 1)
+            }
+            i += 1
+        }
+        if bytes_len(read file_path) > 0 {
+            if not first {
+                try buf_push_byte(inout out, 44)
+            }
+            first = false
+            try buf_append_slice(inout out, str_slice("\"file\":"))
+            try CliUtil.append_json_str(inout out, read file_path)
+        }
+        if bytes_len(read force_fail_err) > 0 {
+            if not first {
+                try buf_push_byte(inout out, 44)
+            }
+            try buf_append_slice(inout out, str_slice("\"ok\":false,\"error\":"))
+            try CliUtil.append_json_str(inout out, read force_fail_err)
+        }
+        try buf_push_byte(inout out, 125)
+        return CliUtil.buf_to_bytes(read out)
+    } close Json.free_doc(take doc)
+}
+
+fn append_flat_test_items(doc: read JsonDoc, root: Int, mod_name: read Bytes, src_path: read Bytes, flat: inout List(Bytes)) -> Result(Unit, Int) {
+    let tidx = match Json.obj_get(read doc, root, "tests") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(())
+        }
+    }
+    let n = match Json.arr_len(read doc, tidx) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(())
+        }
+    }
+    var i = 0
+    while i < n {
+        let item = try map_err(Json.arr_get(read doc, tidx, i), |_| => 1)
+        let on = try map_err(Json.obj_len(read doc, item), |_| => 1)
+        var b = try buf_new(128)
+        try buf_push_byte(inout b, 123)
+        var first = true
+        var j = 0
+        while j < on {
+            let ent = try map_err(Json.obj_entry_at(read doc, item, j), |_| => 1)
+            if not bytes_eq(read ent.key, "module") and not bytes_eq(read ent.key, "file") {
+                if not first {
+                    try buf_push_byte(inout b, 44)
+                }
+                first = false
+                try CliUtil.append_json_str(inout b, read ent.key)
+                try buf_push_byte(inout b, 58)
+                try map_err(Json.stringify(read doc, ent.val_idx, inout b), |_| => 1)
+            }
+            j += 1
+        }
+        if not first {
+            try buf_push_byte(inout b, 44)
+        }
+        try buf_append_slice(inout b, str_slice("\"module\":"))
+        try CliUtil.append_json_str(inout b, read mod_name)
+        try buf_append_slice(inout b, str_slice(",\"file\":"))
+        try CliUtil.append_json_str(inout b, read src_path)
+        try buf_push_byte(inout b, 125)
+        _ = try list_push(inout flat, try CliUtil.buf_to_bytes(read b))
+        i += 1
+    }
+    return ok(())
+}
+
+fn run_single_test_bin(bin_path: read Bytes, wasm_mode: Bool, test_filter: read Bytes, marker: read Bytes, ob: inout ByteBuf, eb: inout ByteBuf) -> Result(Int, Int) with Env, Files, Process, Stdio {
+    var popts = try list_new(Bytes, 4)
+    if bytes_len(read test_filter) > 0 {
+        _ = try list_push(inout popts, try CliUtil.concat2("env:RAIN_TEST_FILTER=", read test_filter))
+    } else {
+        _ = try list_push(inout popts, "unset:RAIN_TEST_FILTER")
+    }
+    _ = try list_push(inout popts, try CliUtil.concat2("env:RAIN_TEST_JSON_MARKER=", read marker))
+    if wasm_mode {
+        let wt = try CliCache.find_wasmtime()
+        var empty_pa = try list_new(Bytes, 1)
+        let wargs = try wasm_exec_args(read bin_path, read empty_pa, read test_filter, read marker, true)
+        return proc_run_ex(read wt, read wargs, read popts, "", inout ob, inout eb)
+    }
+    var empty_a = try list_new(Bytes, 1)
+    return proc_run_ex(read bin_path, read empty_a, read popts, "", inout ob, inout eb)
+}
+
+pub fn run_test_targets(layout: read RainLayout, rainc: read Bytes, targets: read List(Bytes), release: Bool, sanitize: Bool, as_json: Bool, ffi_manifest: read Bytes, forbid_comments: Bool, test_filter: read Bytes, target: read Bytes, cpu: read Bytes) -> Int with Files, Env, Process, Stdio, Clock, Entropy {
+    let wasm_mode = is_wasm_target(read target)
+    if list_len(read targets) == 1 {
+        let src_path = match bytes_clone(read targets[0]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let b = match build_rain_target(read layout, read rainc, read src_path, "test", release, sanitize, read ffi_manifest, false, forbid_comments, read target, read cpu) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                if as_json {
+                    CliUtil.emit_json_error("rain test: build failed", read src_path)
+                }
+                return 1
+            }
+        }
+        let marker = match gen_test_marker() {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        var ob = match buf_new(512) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        var eb = match buf_new(256) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let rc = match run_single_test_bin(read b, wasm_mode, read test_filter, read marker, inout ob, inout eb) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        match CliUtil.buf_to_bytes(read eb) {
+            ok(s) => {
+                CliUtil.eprint_raw(read s)
+            }
+            err(_) => {
+            }
+        }
+        let out_b = match CliUtil.buf_to_bytes(read ob) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield ""
+            }
+        }
+        let fr = match parse_framed_test_json(read out_b, read marker) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        if not fr.has_payload {
+            if as_json {
+                match buf_new(256) {
+                    ok(jb0) => {
+                        var jb = jb0
+                        _ = buf_append_slice(inout jb, str_slice("{\"ok\":false,\"error\":"))
+                        _ = CliUtil.append_json_str(inout jb, read fr.proto_err)
+                        _ = buf_append_slice(inout jb, str_slice(",\"exit_code\":"))
+                        _ = buf_append_int(inout jb, rc)
+                        _ = buf_append_slice(inout jb, str_slice(",\"stdout\":"))
+                        _ = CliUtil.append_json_str(inout jb, read fr.user_out)
+                        _ = buf_push_byte(inout jb, 125)
+                        match CliUtil.buf_to_bytes(read jb) {
+                            ok(s) => {
+                                CliUtil.println(read s)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            } else {
+                if bytes_len(read fr.user_out) > 0 {
+                    CliUtil.println(read fr.user_out)
+                }
+                match CliUtil.concat3("FAIL ", read src_path, ": ") {
+                    ok(m) => {
+                        match CliUtil.concat2(read m, read fr.proto_err) {
+                            ok(m2) => {
+                                CliUtil.println(read m2)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            return 1
+        }
+        let jsl = match bytes_slice(read fr.raw_json, 0, bytes_len(read fr.raw_json)) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        match Json.parse(jsl) {
+            err(_) => {
+                return 1
+            }
+            ok(doc) => {
+                defer Json.free_doc(take doc)
+                let root = Json.root_idx(read doc)
+                let passed = json_get_int_or(read doc, root, "passed", 0)
+                let failed = json_get_int_or(read doc, root, "failed", 0)
+                let skipped = json_get_int_or(read doc, root, "skipped", 0)
+                let ok_v = json_get_bool_or(read doc, root, "ok", false)
+                let mod_name = match json_get_str_or(read doc, root, "module", "") {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield ""
+                    }
+                }
+                let matched_cnt = match add_checked(passed, failed) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield 0
+                    }
+                }
+                let no_match = bytes_len(read test_filter) > 0 and matched_cnt == 0
+                let nm_err = if no_match {
+                    match CliUtil.concat3("no tests matched --filter '", read test_filter, "'") {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "no tests matched --filter"
+                        }
+                    }
+                } else {
+                    yield ""
+                }
+                if as_json {
+                    if no_match {
+                        match inject_test_json_fields(read fr.raw_json, "", read nm_err) {
+                            ok(s) => {
+                                CliUtil.println(read s)
+                            }
+                            err(_) => {
+                                CliUtil.println(read fr.raw_json)
+                            }
+                        }
+                    } else {
+                        CliUtil.println(read fr.raw_json)
+                    }
+                } else {
+                    let final_ok = ok_v and not no_match
+                    match buf_new(128) {
+                        ok(lb0) => {
+                            var lb = lb0
+                            let st_sl = if final_ok {
+                                yield str_slice("PASS ")
+                            } else {
+                                yield str_slice("FAIL ")
+                            }
+                            _ = buf_append_slice(inout lb, st_sl)
+                            _ = buf_append_bytes(inout lb, read mod_name)
+                            _ = buf_append_slice(inout lb, str_slice(": "))
+                            _ = buf_append_int(inout lb, passed)
+                            _ = buf_append_slice(inout lb, str_slice(" passed, "))
+                            _ = buf_append_int(inout lb, failed)
+                            _ = buf_append_slice(inout lb, str_slice(" failed"))
+                            if skipped > 0 {
+                                _ = buf_append_slice(inout lb, str_slice(" ("))
+                                _ = buf_append_int(inout lb, skipped)
+                                _ = buf_append_slice(inout lb, str_slice(" filtered)"))
+                            }
+                            match CliUtil.buf_to_bytes(read lb) {
+                                ok(s) => {
+                                    CliUtil.println(read s)
+                                }
+                                err(_) => {
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    if no_match {
+                        match CliUtil.concat2("FAIL: ", read nm_err) {
+                            ok(s) => {
+                                CliUtil.println(read s)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    match format_test_failures_doc(read doc, root, read src_path) {
+                        ok(flines) => {
+                            var fi = 0
+                            while fi < list_len(read flines) {
+                                CliUtil.println(read flines[fi])
+                                fi += 1
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                if ok_v and rc == 0 and not no_match {
+                    return 0
+                }
+                return 1
+            }
+        }
+    }
+    var total_passed = 0
+    var total_failed = 0
+    var total_skipped = 0
+    var all_ok = true
+    var modules_out = match list_new(Bytes, list_len(read targets) + 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var flat_tests = match list_new(Bytes, 16) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var ti = 0
+    while ti < list_len(read targets) {
+        let src_path = match bytes_clone(read targets[ti]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let b = match build_rain_target(read layout, read rainc, read src_path, "test", release, sanitize, read ffi_manifest, false, forbid_comments, read target, read cpu) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                if as_json {
+                    CliUtil.emit_json_error("rain test: build failed", read src_path)
+                }
+                return 1
+            }
+        }
+        let marker = match gen_test_marker() {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        var ob = match buf_new(512) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        var eb = match buf_new(256) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let rc = match run_single_test_bin(read b, wasm_mode, read test_filter, read marker, inout ob, inout eb) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        match CliUtil.buf_to_bytes(read eb) {
+            ok(s) => {
+                CliUtil.eprint_raw(read s)
+            }
+            err(_) => {
+            }
+        }
+        let out_b = match CliUtil.buf_to_bytes(read ob) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield ""
+            }
+        }
+        let fr = match parse_framed_test_json(read out_b, read marker) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        if not fr.has_payload {
+            all_ok = false
+            match buf_new(128) {
+                ok(mb0) => {
+                    var mb = mb0
+                    _ = buf_append_slice(inout mb, str_slice("{\"file\":"))
+                    _ = CliUtil.append_json_str(inout mb, read src_path)
+                    _ = buf_append_slice(inout mb, str_slice(",\"ok\":false,\"error\":"))
+                    _ = CliUtil.append_json_str(inout mb, read fr.proto_err)
+                    _ = buf_append_slice(inout mb, str_slice(",\"exit_code\":"))
+                    _ = buf_append_int(inout mb, rc)
+                    _ = buf_push_byte(inout mb, 125)
+                    match CliUtil.buf_to_bytes(read mb) {
+                        ok(s) => {
+                            _ = list_push(inout modules_out, take s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            if not as_json {
+                if bytes_len(read fr.user_out) > 0 {
+                    CliUtil.println(read fr.user_out)
+                }
+                match CliUtil.concat3("FAIL ", read src_path, ": ") {
+                    ok(m) => {
+                        match CliUtil.concat2(read m, read fr.proto_err) {
+                            ok(m2) => {
+                                CliUtil.println(read m2)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+        } else {
+            match inject_test_json_fields(read fr.raw_json, read src_path, "") {
+                ok(mj) => {
+                    _ = list_push(inout modules_out, take mj)
+                }
+                err(_) => {
+                }
+            }
+            let jsl = match bytes_slice(read fr.raw_json, 0, bytes_len(read fr.raw_json)) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            match Json.parse(jsl) {
+                ok(doc) => {
+                    defer Json.free_doc(take doc)
+                    let root = Json.root_idx(read doc)
+                    let mp = json_get_int_or(read doc, root, "passed", 0)
+                    let mf = json_get_int_or(read doc, root, "failed", 0)
+                    let ms = json_get_int_or(read doc, root, "skipped", 0)
+                    let mok = json_get_bool_or(read doc, root, "ok", false)
+                    let mod_name = match json_get_str_or(read doc, root, "module", "") {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield ""
+                        }
+                    }
+                    total_passed = match add_checked(total_passed, mp) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield total_passed
+                        }
+                    }
+                    total_failed = match add_checked(total_failed, mf) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield total_failed
+                        }
+                    }
+                    total_skipped = match add_checked(total_skipped, ms) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield total_skipped
+                        }
+                    }
+                    if not mok or rc != 0 {
+                        all_ok = false
+                    }
+                    _ = append_flat_test_items(read doc, root, read mod_name, read src_path, inout flat_tests)
+                    let mod_ran = match add_checked(mp, mf) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield 0
+                        }
+                    }
+                    if not as_json and (bytes_len(read test_filter) == 0 or mod_ran > 0) {
+                        match buf_new(128) {
+                            ok(lb0) => {
+                                var lb = lb0
+                                let mst_sl = if mok {
+                                    yield str_slice("PASS ")
+                                } else {
+                                    yield str_slice("FAIL ")
+                                }
+                                _ = buf_append_slice(inout lb, mst_sl)
+                                _ = buf_append_bytes(inout lb, read mod_name)
+                                _ = buf_append_slice(inout lb, str_slice(": "))
+                                _ = buf_append_int(inout lb, mp)
+                                _ = buf_append_slice(inout lb, str_slice(" passed, "))
+                                _ = buf_append_int(inout lb, mf)
+                                _ = buf_append_slice(inout lb, str_slice(" failed"))
+                                if ms > 0 {
+                                    _ = buf_append_slice(inout lb, str_slice(" ("))
+                                    _ = buf_append_int(inout lb, ms)
+                                    _ = buf_append_slice(inout lb, str_slice(" filtered)"))
+                                }
+                                match CliUtil.buf_to_bytes(read lb) {
+                                    ok(s) => {
+                                        CliUtil.println(read s)
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            }
+                            err(_) => {
+                            }
+                        }
+                        match format_test_failures_doc(read doc, root, read src_path) {
+                            ok(flines) => {
+                                var fi = 0
+                                while fi < list_len(read flines) {
+                                    CliUtil.println(read flines[fi])
+                                    fi += 1
+                                }
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                }
+                err(_) => {
+                    all_ok = false
+                }
+            }
+        }
+        ti += 1
+    }
+    let tot_ran = match add_checked(total_passed, total_failed) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield 0
+        }
+    }
+    let no_match = bytes_len(read test_filter) > 0 and tot_ran == 0
+    if no_match {
+        all_ok = false
+    }
+    if as_json {
+        match buf_new(512) {
+            ok(jb0) => {
+                var jb = jb0
+                _ = buf_append_slice(inout jb, str_slice("{\"ok\":"))
+                let ok_sl = if all_ok {
+                    yield str_slice("true")
+                } else {
+                    yield str_slice("false")
+                }
+                _ = buf_append_slice(inout jb, ok_sl)
+                _ = buf_append_slice(inout jb, str_slice(",\"passed\":"))
+                _ = buf_append_int(inout jb, total_passed)
+                _ = buf_append_slice(inout jb, str_slice(",\"failed\":"))
+                _ = buf_append_int(inout jb, total_failed)
+                _ = buf_append_slice(inout jb, str_slice(",\"skipped\":"))
+                _ = buf_append_int(inout jb, total_skipped)
+                _ = buf_append_slice(inout jb, str_slice(",\"modules\":["))
+                var mi = 0
+                while mi < list_len(read modules_out) {
+                    if mi > 0 {
+                        _ = buf_push_byte(inout jb, 44)
+                    }
+                    _ = buf_append_bytes(inout jb, read modules_out[mi])
+                    mi += 1
+                }
+                _ = buf_append_slice(inout jb, str_slice("],\"tests\":["))
+                var fi = 0
+                while fi < list_len(read flat_tests) {
+                    if fi > 0 {
+                        _ = buf_push_byte(inout jb, 44)
+                    }
+                    _ = buf_append_bytes(inout jb, read flat_tests[fi])
+                    fi += 1
+                }
+                _ = buf_push_byte(inout jb, 93)
+                if no_match {
+                    let nm_err = match CliUtil.concat3("no tests matched --filter '", read test_filter, "'") {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "no tests matched --filter"
+                        }
+                    }
+                    _ = buf_append_slice(inout jb, str_slice(",\"error\":"))
+                    _ = CliUtil.append_json_str(inout jb, read nm_err)
+                }
+                _ = buf_push_byte(inout jb, 125)
+                match CliUtil.buf_to_bytes(read jb) {
+                    ok(s) => {
+                        CliUtil.println(read s)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    } else {
+        if no_match {
+            match CliUtil.concat3("FAIL: no tests matched --filter '", read test_filter, "'") {
+                ok(s) => {
+                    CliUtil.println(read s)
+                }
+                err(_) => {
+                }
+            }
+        }
+        match buf_new(128) {
+            ok(tb0) => {
+                var tb = tb0
+                let tot_sl = if all_ok {
+                    yield str_slice("PASS TOTAL: ")
+                } else {
+                    yield str_slice("FAIL TOTAL: ")
+                }
+                _ = buf_append_slice(inout tb, tot_sl)
+                _ = buf_append_int(inout tb, total_passed)
+                _ = buf_append_slice(inout tb, str_slice(" passed, "))
+                _ = buf_append_int(inout tb, total_failed)
+                _ = buf_append_slice(inout tb, str_slice(" failed"))
+                if total_skipped > 0 {
+                    _ = buf_append_slice(inout tb, str_slice(" ("))
+                    _ = buf_append_int(inout tb, total_skipped)
+                    _ = buf_append_slice(inout tb, str_slice(" filtered)"))
+                }
+                _ = buf_append_slice(inout tb, str_slice(" across "))
+                _ = buf_append_int(inout tb, list_len(read targets))
+                _ = buf_append_slice(inout tb, str_slice(" modules"))
+                match CliUtil.buf_to_bytes(read tb) {
+                    ok(s) => {
+                        CliUtil.println(read s)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+    if all_ok {
+        return 0
+    }
+    return 1
+}
+
+fn read_all_stdin_bounded(limit: Int) -> Result(Bytes, Int) with Stdio {
+    var out = try buf_new(4096)
+    var chunk = try buf_new(65536)
+    while true {
+        buf_clear(inout chunk)
+        let n = try stdio_read_bytes(inout chunk, 65536)
+        if n == 0 {
+            break
+        }
+        let cb = try CliUtil.buf_to_bytes(read chunk)
+        try buf_append_bytes(inout out, read cb)
+        if buf_len(read out) > limit {
+            return err(27)
+        }
+    }
+    return CliUtil.buf_to_bytes(read out)
+}
+
+fn header_out_path(out_path: read Bytes) -> Result(Bytes, Int) {
+    let ext = try CliUtil.path_ext(read out_path)
+    if bytes_eq(read ext, ".a") or bytes_eq(read ext, ".so") or bytes_eq(read ext, ".dylib") or bytes_eq(read ext, ".wasm") {
+        let stem = try CliUtil.bytes_sub(read out_path, 0, bytes_len(read out_path) - bytes_len(read ext))
+        return CliUtil.concat2(read stem, ".h")
+    }
+    return CliUtil.concat2(read out_path, ".h")
+}
+
+pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_rest: read List(Bytes)) -> Int with Files, Env, Process, Stdio, Clock, Entropy {
+    var rest = match list_new(Bytes, list_len(read raw_rest) + 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var prog_args = match list_new(Bytes, 4) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var in_prog = false
+    var i = 0
+    while i < list_len(read raw_rest) {
+        if not in_prog and bytes_eq(read raw_rest[i], "--") {
+            in_prog = true
+        } else if in_prog {
+            push_cloned(inout prog_args, read raw_rest[i])
+        } else {
+            push_cloned(inout rest, read raw_rest[i])
+        }
+        i += 1
+    }
+    let as_json = CliUtil.list_has(read rest, "--json")
+    if list_len(read prog_args) > 0 and not bytes_eq(read cmd, "run") {
+        return cli_fail(as_json, "arguments after '--' are only supported by 'rain run'", 2, "")
+    }
+    var sanitize = false
+    var release = false
+    var forbid_comments = false
+    var build_lib = false
+    var build_shared = false
+    var from_stdin = false
+    var out_path: Bytes = ""
+    var ffi_manifest: Bytes = ""
+    var emit_certs: Bytes = ""
+    var test_filter: Bytes = ""
+    var has_filter = false
+    var virtual_path: Bytes = ""
+    var has_vpath = false
+    var target: Bytes = "native"
+    var cpu: Bytes = match env_get("RAIN_CPU") {
+        ok(v) => {
+            yield if bytes_len(read v) > 0 {
+                yield v
+            } else {
+                yield "generic"
+            }
+        }
+        err(_) => {
+            yield "generic"
+        }
+    }
+    var cpu_explicit = false
+    var files = match list_new(Bytes, 4) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    i = 0
+    while i < list_len(read rest) {
+        let a = match bytes_clone(read rest[i]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        if bytes_eq(read a, "--sanitize") {
+            sanitize = true
+            i += 1
+        } else if bytes_eq(read a, "--release") {
+            release = true
+            i += 1
+        } else if bytes_eq(read a, "--json") {
+            i += 1
+        } else if bytes_eq(read a, "--forbid-comments") {
+            forbid_comments = true
+            i += 1
+        } else if bytes_eq(read a, "--lib") {
+            build_lib = true
+            i += 1
+        } else if bytes_eq(read a, "--shared") {
+            build_shared = true
+            i += 1
+        } else if bytes_eq(read a, "--stdin") {
+            from_stdin = true
+            i += 1
+        } else if bytes_eq(read a, "-o") and i + 1 < list_len(read rest) {
+            out_path = match bytes_clone(read rest[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            i += 2
+        } else if bytes_eq(read a, "--ffi") and i + 1 < list_len(read rest) {
+            ffi_manifest = match bytes_clone(read rest[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            i += 2
+        } else if bytes_eq(read a, "--emit-certs") {
+            if not bytes_eq(read cmd, "check") {
+                return cli_fail(as_json, "--emit-certs is only supported by 'rain check'", 2, "")
+            }
+            if i + 1 >= list_len(read rest) or bytes_len(read rest[i + 1]) == 0 or CliUtil.bytes_starts_with(read rest[i + 1], "--") {
+                return cli_fail(as_json, "rain check: --emit-certs requires an output path", 2, "")
+            }
+            emit_certs = match bytes_clone(read rest[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            i += 2
+        } else if bytes_eq(read a, "--virtual-path") {
+            if i + 1 >= list_len(read rest) or bytes_len(read rest[i + 1]) == 0 {
+                let m = match CliUtil.concat3("rain ", read cmd, ": --virtual-path requires a file path") {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield "invalid --virtual-path"
+                    }
+                }
+                return cli_fail(as_json, read m, 2, "")
+            }
+            virtual_path = match bytes_clone(read rest[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            has_vpath = true
+            i += 2
+        } else if bytes_eq(read a, "--target") {
+            if i + 1 >= list_len(read rest) or bytes_len(read rest[i + 1]) == 0 {
+                let m = match CliUtil.concat3("rain ", read cmd, ": --target requires one of native, wasm32-wasip1, wasm32-unknown-unknown") {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield "invalid --target"
+                    }
+                }
+                return cli_fail(as_json, read m, 2, "")
+            }
+            target = match bytes_clone(read rest[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            i += 2
+        } else if bytes_eq(read a, "--cpu") {
+            if i + 1 >= list_len(read rest) or bytes_len(read rest[i + 1]) == 0 {
+                let m = match CliUtil.concat3("rain ", read cmd, ": --cpu requires one of generic, native, v3") {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        yield "invalid --cpu"
+                    }
+                }
+                return cli_fail(as_json, read m, 2, "")
+            }
+            cpu = match bytes_clone(read rest[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            cpu_explicit = true
+            i += 2
+        } else if CliUtil.bytes_starts_with(read a, "--cpu=") {
+            cpu = match CliUtil.bytes_sub(read a, 6, bytes_len(read a)) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            cpu_explicit = true
+            i += 1
+        } else if bytes_eq(read a, "--filter") {
+            if i + 1 >= list_len(read rest) or bytes_len(read rest[i + 1]) == 0 {
+                return cli_fail(as_json, "rain test: --filter requires a non-empty substring", 2, "")
+            }
+            test_filter = match bytes_clone(read rest[i + 1]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            has_filter = true
+            i += 2
+        } else if CliUtil.bytes_starts_with(read a, "--") {
+            let m0 = match CliUtil.concat3("rain ", read cmd, ": unknown option '") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "unknown option '"
+                }
+            }
+            let m = match CliUtil.concat3(read m0, read a, "'") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "unknown option"
+                }
+            }
+            return cli_fail(as_json, read m, 2, "")
+        } else {
+            push_cloned(inout files, read a)
+            i += 1
+        }
+    }
+    if (from_stdin or has_vpath) and not bytes_eq(read cmd, "check") {
+        let m = match CliUtil.concat3("rain ", read cmd, ": --stdin/--virtual-path are only supported by 'rain check'/'rain inspect'") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "unsupported --stdin"
+            }
+        }
+        return cli_fail(as_json, read m, 2, "")
+    }
+    if from_stdin and bytes_len(read emit_certs) > 0 {
+        return cli_fail(as_json, "rain check: --emit-certs requires an on-disk entry file", 2, read virtual_path)
+    }
+    if has_vpath and not from_stdin {
+        let m = match CliUtil.concat3("rain ", read cmd, ": --virtual-path requires --stdin") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "--virtual-path requires --stdin"
+            }
+        }
+        return cli_fail(as_json, read m, 2, "")
+    }
+    if from_stdin and list_len(read files) > 0 {
+        let m = match CliUtil.concat3("rain ", read cmd, ": pass --virtual-path PATH instead of positional files with --stdin") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "positional files with --stdin"
+            }
+        }
+        return cli_fail(as_json, read m, 2, "")
+    }
+    if not is_valid_cpu(read cpu) {
+        let m0 = match CliUtil.concat3("rain ", read cmd, ": unsupported --cpu '") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "unsupported --cpu '"
+            }
+        }
+        let m = match CliUtil.concat3(read m0, read cpu, "' (expected one of generic, native, v3)") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "unsupported --cpu"
+            }
+        }
+        return cli_fail(as_json, read m, 2, "")
+    }
+    if cpu_explicit and not (bytes_eq(read cmd, "build") or bytes_eq(read cmd, "run") or bytes_eq(read cmd, "test")) {
+        let m = match CliUtil.concat3("rain ", read cmd, ": --cpu is only supported by 'rain build', 'rain run', and 'rain test'") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "unsupported --cpu"
+            }
+        }
+        return cli_fail(as_json, read m, 2, "")
+    }
+    if is_wasm_target(read target) and not bytes_eq(read cpu, "generic") {
+        if cpu_explicit {
+            let m0 = match CliUtil.concat3("rain ", read cmd, ": --cpu '") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "unsupported --cpu"
+                }
+            }
+            let m = match CliUtil.concat3(read m0, read cpu, "' is not supported on WebAssembly target") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "unsupported --cpu"
+                }
+            }
+            return cli_fail(as_json, read m, 2, "")
+        }
+        cpu = "generic"
+    }
+    if not is_valid_target(read target) {
+        let m0 = match CliUtil.concat3("rain ", read cmd, ": unsupported --target '") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "unsupported --target"
+            }
+        }
+        let m = match CliUtil.concat3(read m0, read target, "' (expected one of native, wasm32-wasip1, wasm32-unknown-unknown)") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "unsupported --target"
+            }
+        }
+        return cli_fail(as_json, read m, 2, "")
+    }
+    if (build_lib or build_shared) and not bytes_eq(read cmd, "build") {
+        let m = match CliUtil.concat3("rain ", read cmd, ": --lib/--shared are only supported by 'rain build'") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "unsupported --lib"
+            }
+        }
+        return cli_fail(as_json, read m, 2, "")
+    }
+    if build_shared and not build_lib {
+        return cli_fail(as_json, "rain build: --shared requires --lib", 2, "")
+    }
+    if is_wasm_target(read target) {
+        if sanitize {
+            let m = match CliUtil.concat3("rain ", read cmd, ": --sanitize is not supported on WebAssembly target") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "unsupported --sanitize"
+                }
+            }
+            return cli_fail(as_json, read m, 2, "")
+        }
+        if build_shared {
+            let m = match CliUtil.concat3("rain build: --shared does not apply to WebAssembly target '", read target, "'; use 'rain build --lib --target ...'") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "unsupported --shared"
+                }
+            }
+            return cli_fail(as_json, read m, 2, "")
+        }
+        if bytes_eq(read target, "wasm32-unknown-unknown") and not bytes_eq(read cmd, "check") and (not bytes_eq(read cmd, "build") or not build_lib) {
+            let m = match CliUtil.concat3("rain ", read cmd, ": --target wasm32-unknown-unknown has no OS/WASI entrypoint; use 'rain build --lib --target wasm32-unknown-unknown' (or --target wasm32-wasip1)") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "unsupported wasm target"
+                }
+            }
+            return cli_fail(as_json, read m, 2, "")
+        }
+    }
+    if has_filter and not bytes_eq(read cmd, "test") {
+        let m = match CliUtil.concat3("rain ", read cmd, ": --filter is only supported by 'rain test'") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "unsupported --filter"
+            }
+        }
+        return cli_fail(as_json, read m, 2, "")
+    }
+    if list_len(read files) > 1 and not bytes_eq(read cmd, "test") {
+        let m = match CliUtil.concat3("rain ", read cmd, ": expected at most one source file (pass program args after '--')") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield "too many source files"
+            }
+        }
+        return cli_fail(as_json, read m, 2, "")
+    }
+    var stdin_text: Bytes = ""
+    if from_stdin {
+        let raw_in = match read_all_stdin_bounded(16777216) {
+            ok(v) => {
+                yield v
+            }
+            err(e) => {
+                if e == 27 {
+                    let m = match CliUtil.concat3("rain ", read cmd, ": --stdin input exceeds 16 MiB limit") {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "stdin too large"
+                        }
+                    }
+                    return cli_fail(as_json, read m, 2, "")
+                }
+                return cli_fail(as_json, "rain check: failed reading stdin", 1, "")
+            }
+        }
+        let rsl = match bytes_slice(read raw_in, 0, bytes_len(read raw_in)) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        if not Utf8.is_valid(rsl) {
+            let m = match CliUtil.concat3("rain ", read cmd, ": --stdin input is not valid UTF-8") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "invalid UTF-8"
+                }
+            }
+            return cli_fail(as_json, read m, 1, "")
+        }
+        stdin_text = raw_in
+        if not has_vpath {
+            let cw = match env_cwd() {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "."
+                }
+            }
+            virtual_path = match CliUtil.path_join(read cw, "stdin.rain") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield "stdin.rain"
+                }
+            }
+        }
+    }
+    var test_targets = match list_new(Bytes, 4) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var check_targets = match list_new(Bytes, 4) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if from_stdin {
+        push_cloned(inout check_targets, read virtual_path)
+    } else if bytes_eq(read cmd, "test") {
+        if list_len(read files) > 0 {
+            var fi = 0
+            while fi < list_len(read files) {
+                let p = match bytes_clone(read files[fi]) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return 1
+                    }
+                }
+                if CliUtil.is_dir(read p) {
+                    match CliPkg.discover_tests_in_dir(read p) {
+                        ok(found) => {
+                            match push_list_all(inout test_targets, read found) {
+                                ok(_) => {
+                                }
+                                err(_) => {
+                                    return cli_fail(as_json, "rain test: cannot collect tests", 1, read p)
+                                }
+                            }
+                        }
+                        err(_) => {
+                            return cli_fail(as_json, "rain test: cannot discover tests", 1, read p)
+                        }
+                    }
+                } else {
+                    push_cloned(inout test_targets, read p)
+                }
+                fi += 1
+            }
+        } else {
+            match CliPkg.discover_project_tests() {
+                ok(found) => {
+                    test_targets = found
+                }
+                err(_) => {
+                    return cli_fail(as_json, "rain test: cannot discover project tests", 1, "")
+                }
+            }
+        }
+        if list_len(read test_targets) == 0 {
+            return cli_fail(as_json, "rain test: no Rain source file given and no rain.toml found in current or parent directories", 2, "")
+        }
+    } else if list_len(read files) == 0 {
+        match CliPkg.default_project_entry(build_lib) {
+            ok(ent) => {
+                push_cloned(inout files, read ent)
+                _ = list_push(inout check_targets, take ent)
+            }
+            err(_) => {
+                if bytes_eq(read cmd, "check") {
+                    match CliPkg.discover_project_sources() {
+                        ok(found) => {
+                            check_targets = found
+                        }
+                        err(_) => {
+                        }
+                    }
+                    if list_len(read check_targets) == 0 {
+                        return cli_fail(as_json, "rain check: no Rain source file given and no rain.toml found in current or parent directories", 2, "")
+                    }
+                } else {
+                    let m = match CliUtil.concat3("rain ", read cmd, ": no Rain source file given and no rain.toml found in current or parent directories") {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield "no Rain source file given"
+                        }
+                    }
+                    return cli_fail(as_json, read m, 2, "")
+                }
+            }
+        }
+    } else {
+        push_cloned(inout check_targets, read files[0])
+    }
+    let rainc = match CliCache.ensure_rainc(read layout, sanitize) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return cli_fail(as_json, "rain: failed to build or locate rainc", 1, "")
+        }
+    }
+    if bytes_eq(read cmd, "test") {
+        return run_test_targets(read layout, read rainc, read test_targets, release, sanitize, as_json, read ffi_manifest, forbid_comments, read test_filter, read target, read cpu)
+    }
+    if bytes_eq(read cmd, "check") {
+        if from_stdin {
+            return run_check_stdin(read layout, read rainc, read virtual_path, read stdin_text, as_json, forbid_comments, read target)
+        }
+        return run_check_targets(read layout, read rainc, read check_targets, as_json, forbid_comments, read emit_certs, read target)
+    }
+    if list_len(read check_targets) == 0 {
+        return cli_fail(as_json, "rain: missing source file", 2, "")
+    }
+    let src_path = match bytes_clone(read check_targets[0]) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if bytes_eq(read cmd, "build") {
+        if build_lib {
+            let bl = match build_rain_library(read layout, read rainc, read src_path, build_shared, release, sanitize, read out_path, read ffi_manifest, forbid_comments, read target, read cpu) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    if as_json {
+                        CliUtil.emit_json_error("rain build: library build failed", read src_path)
+                    }
+                    return 1
+                }
+            }
+            if bytes_len(read out_path) > 0 {
+                let hdr_out = match header_out_path(read out_path) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return cli_fail(as_json, "rain build: invalid header output path", 1, read out_path)
+                    }
+                }
+                let lmode = if build_shared {
+                    yield 493
+                } else {
+                    yield 420
+                }
+                match CliUtil.copy_file(read bl.lib_path, read out_path, lmode) {
+                    err(_) => {
+                        return cli_fail(as_json, "rain build: failed to write library", 1, read out_path)
+                    }
+                    ok(_) => {
+                    }
+                }
+                match CliUtil.copy_file(read bl.hdr_path, read hdr_out, 420) {
+                    err(_) => {
+                        return cli_fail(as_json, "rain build: failed to write header", 1, read hdr_out)
+                    }
+                    ok(_) => {
+                    }
+                }
+                if as_json {
+                    match buf_new(256) {
+                        ok(jb0) => {
+                            var jb = jb0
+                            _ = buf_append_slice(inout jb, str_slice("{\"ok\":true,\"output\":"))
+                            _ = CliUtil.append_json_str(inout jb, read out_path)
+                            _ = buf_append_slice(inout jb, str_slice(",\"header\":"))
+                            _ = CliUtil.append_json_str(inout jb, read hdr_out)
+                            _ = buf_push_byte(inout jb, 125)
+                            match CliUtil.buf_to_bytes(read jb) {
+                                ok(s) => {
+                                    CliUtil.println(read s)
+                                }
+                                err(_) => {
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                } else {
+                    match CliUtil.concat2("BUILT ", read out_path) {
+                        ok(s) => {
+                            CliUtil.println(read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+            } else {
+                if as_json {
+                    match buf_new(256) {
+                        ok(jb0) => {
+                            var jb = jb0
+                            _ = buf_append_slice(inout jb, str_slice("{\"ok\":true,\"output\":"))
+                            _ = CliUtil.append_json_str(inout jb, read bl.lib_path)
+                            _ = buf_append_slice(inout jb, str_slice(",\"header\":"))
+                            _ = CliUtil.append_json_str(inout jb, read bl.hdr_path)
+                            _ = buf_push_byte(inout jb, 125)
+                            match CliUtil.buf_to_bytes(read jb) {
+                                ok(s) => {
+                                    CliUtil.println(read s)
+                                }
+                                err(_) => {
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                } else {
+                    match CliUtil.concat2("BUILT ", read bl.lib_path) {
+                        ok(s) => {
+                            CliUtil.println(read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+            }
+            return 0
+        }
+        let b = match build_rain_target(read layout, read rainc, read src_path, "bin", release, sanitize, read ffi_manifest, false, forbid_comments, read target, read cpu) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                if as_json {
+                    CliUtil.emit_json_error("rain build: build failed", read src_path)
+                }
+                return 1
+            }
+        }
+        var final_out: Bytes = ""
+        if bytes_len(read out_path) > 0 {
+            let bmode = if is_wasm_target(read target) {
+                yield 420
+            } else {
+                yield 493
+            }
+            match CliUtil.copy_file(read b, read out_path, bmode) {
+                err(_) => {
+                    return cli_fail(as_json, "rain build: failed to write output", 1, read out_path)
+                }
+                ok(_) => {
+                }
+            }
+            final_out = match bytes_clone(read out_path) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return cli_fail(as_json, "rain build: failed to report output", 1, read out_path)
+                }
+            }
+        } else {
+            final_out = b
+        }
+        if as_json {
+            match buf_new(256) {
+                ok(jb0) => {
+                    var jb = jb0
+                    _ = buf_append_slice(inout jb, str_slice("{\"ok\":true,\"output\":"))
+                    _ = CliUtil.append_json_str(inout jb, read final_out)
+                    _ = buf_push_byte(inout jb, 125)
+                    match CliUtil.buf_to_bytes(read jb) {
+                        ok(s) => {
+                            CliUtil.println(read s)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+        } else {
+            match CliUtil.concat2("BUILT ", read final_out) {
+                ok(s) => {
+                    CliUtil.println(read s)
+                }
+                err(_) => {
+                }
+            }
+        }
+        return 0
+    }
+    if bytes_eq(read cmd, "run") {
+        let b = match build_rain_target(read layout, read rainc, read src_path, "bin", release, sanitize, read ffi_manifest, false, forbid_comments, read target, read cpu) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return cli_fail(as_json, "rain run: build failed", 1, read src_path)
+            }
+        }
+        var empty_env = match list_new(Bytes, 1) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return cli_fail(as_json, "rain run: failed to prepare environment", 1, read src_path)
+            }
+        }
+        if is_wasm_target(read target) {
+            let wt = match CliCache.find_wasmtime() {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return cli_fail(as_json, "rain run: wasmtime unavailable", 1, read src_path)
+                }
+            }
+            let wargs = match wasm_exec_args(read b, read prog_args, "", "", false) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return cli_fail(as_json, "rain run: failed to prepare WebAssembly arguments", 1, read src_path)
+                }
+            }
+            return match proc_run_inherit(read wt, read wargs, "", read empty_env) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield cli_fail(as_json, "rain run: failed to launch program", 1, read src_path)
+                }
+            }
+        }
+        return match proc_run_inherit(read b, read prog_args, "", read empty_env) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                yield cli_fail(as_json, "rain run: failed to launch program", 1, read src_path)
+            }
+        }
+    }
+    let um = match CliUtil.concat3("unknown subcommand '", read cmd, "'") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield "unknown subcommand"
+        }
+    }
+    return cli_fail(as_json, read um, 2, "")
+}

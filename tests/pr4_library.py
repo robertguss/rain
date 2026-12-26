@@ -11,8 +11,8 @@ import tempfile
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
-import rain
+sys.path.insert(0, str(ROOT / "tests"))
+import _rain_test_util as rain
 
 
 def checked(args, timeout=120):
@@ -23,7 +23,7 @@ def checked(args, timeout=120):
 
 
 def cli(*args):
-    return checked([sys.executable, "-B", ROOT / "tools/rain.py", *args])
+    return checked([ROOT / "bin/rain", *args])
 
 
 def crypto_bounds(td):

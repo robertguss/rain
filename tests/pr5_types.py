@@ -8,8 +8,8 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(ROOT / "tools"))
-import rain
+sys.path.insert(0, str(ROOT / "tests"))
+import _rain_test_util as rain
 
 
 IDENTITY = "fn identity[T](x: T) -> T { return x }\n"

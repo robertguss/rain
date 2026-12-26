@@ -11,23 +11,30 @@ while [ -L "$SELF" ]; do
 done
 BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd -P)
 PREFIX=$(CDPATH= cd -- "$BIN_DIR/.." && pwd -P)
-if [ -n "${RAIN_HOME:-}" ]; then
-    if [ -f "$RAIN_HOME/share/rain/tools/rain.py" ]; then
-        SCRIPT="$RAIN_HOME/share/rain/tools/rain.py"
-    else
-        SCRIPT="$RAIN_HOME/tools/rain.py"
-    fi
-elif [ -f "$PREFIX/share/rain/tools/rain.py" ]; then
-    SCRIPT="$PREFIX/share/rain/tools/rain.py"
+if [ -n "${RAIN_BOOTSTRAP_BIN:-}" ] && [ -x "${RAIN_BOOTSTRAP_BIN:-}" ]; then
+    export RAIN_HOME="${RAIN_HOME:-$PREFIX}"
+    exec "$RAIN_BOOTSTRAP_BIN" "$@"
+fi
+BOOT_ROOT="${RAIN_BOOTSTRAP_CACHE:-${HOME:-/tmp}/.cache/rain}/toolchain"
+if ! mkdir -p "$BOOT_ROOT" 2>/dev/null; then
+    BOOT_ROOT="${TMPDIR:-/tmp}/rain-bootstrap-cache/toolchain"
+    mkdir -p "$BOOT_ROOT"
+fi
+CC_TAG="${RAIN_BOOTSTRAP_CC:-default}"
+if command -v sha256sum >/dev/null 2>&1; then
+    HASH=$({ printf '%s\n' "$CC_TAG"; cat "$PREFIX"/src/*.c "$PREFIX"/src/*.h "$PREFIX"/runtime/*.c "$PREFIX"/runtime/*.h "$PREFIX"/std/*.rain "$PREFIX"/cli/*.rain "$PREFIX"/scripts/bootstrap.sh; } | sha256sum | cut -c1-16)
+elif command -v shasum >/dev/null 2>&1; then
+    HASH=$({ printf '%s\n' "$CC_TAG"; cat "$PREFIX"/src/*.c "$PREFIX"/src/*.h "$PREFIX"/runtime/*.c "$PREFIX"/runtime/*.h "$PREFIX"/std/*.rain "$PREFIX"/cli/*.rain "$PREFIX"/scripts/bootstrap.sh; } | shasum -a 256 | cut -c1-16)
 else
-    SCRIPT="$PREFIX/tools/rain.py"
+    HASH=$({ printf '%s\n' "$CC_TAG"; cat "$PREFIX"/src/*.c "$PREFIX"/src/*.h "$PREFIX"/runtime/*.c "$PREFIX"/runtime/*.h "$PREFIX"/std/*.rain "$PREFIX"/cli/*.rain "$PREFIX"/scripts/bootstrap.sh; } | cksum | awk '{print $1"-"$2}')
 fi
-if [ "${RAIN_NO_FAST_CLI:-0}" != "1" ]; then
-    CACHE="${RAIN_CACHE_DIR:-$HOME/.cache/rain}"
-    if [ -x "$PREFIX/libexec/rain/rain-fast" ]; then
-        exec "$PREFIX/libexec/rain/rain-fast" "$PREFIX" "$SCRIPT" "$@"
-    elif [ -x "$CACHE/toolchain/rain-fast" ]; then
-        exec "$CACHE/toolchain/rain-fast" "$PREFIX" "$SCRIPT" "$@"
+BIN="$BOOT_ROOT/rain-$HASH"
+if [ ! -x "$BIN" ]; then
+    if [ -n "${RAIN_BOOTSTRAP_CC:-}" ]; then
+        RAIN_CC="$RAIN_BOOTSTRAP_CC" sh "$PREFIX/scripts/bootstrap.sh" --out "$BIN" >&2
+    else
+        env -u RAIN_CC sh "$PREFIX/scripts/bootstrap.sh" --out "$BIN" >&2
     fi
 fi
-exec "${RAIN_PYTHON:-python3}" -B "$SCRIPT" "$@"
+export RAIN_HOME="${RAIN_HOME:-$PREFIX}"
+exec "$BIN" "$@"
