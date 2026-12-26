@@ -191,7 +191,9 @@ def compute_trust_receipt(
             raise ValueError(f"Binary artifact not found: {bres}")
         bin_info = {"path": str(bres), "sha256": file_sha256(bres)}
     need_certs = emit_certs or verify_lean
-    rainc = rain_cli.ensure_rainc(rain_cli.cache_root(), sanitize=False)
+    root = rain_cli.cache_root()
+    rainc = rain_cli.ensure_rainc(root, sanitize=False)
+    pinned = rain_cli.pin_rainc(root, rainc)
     order, _ = rain_cli.collect_module_order(entry)
     check_ok, sites_emitted, errors, cert_file, cert_dir = run_check_step(
         entry, emit_certs=need_certs, forbid_comments=forbid_comments, target=target
@@ -274,13 +276,14 @@ def compute_trust_receipt(
             ambient_stdout.append(arec)
             if owner in mod_exports:
                 ambient_stdout_in_exports.append(arec)
-        syms = rain_cli.scan_ffi_externs(rainc, mod)
+        syms = rain_cli.scan_ffi_externs(rainc, mod, root, pinned)
         if syms:
             externs_by_mod[mod] = syms
             for s in syms:
                 if s not in all_externs:
                     all_externs.append(s)
 
+    rain_cli.enforce_lru(root, pinned)
     ffi_manifests, ffi_errors = audit_ffi_manifests(entry, externs_by_mod, ffi_manifest)
     errors.extend(ffi_errors)
 

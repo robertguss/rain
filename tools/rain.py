@@ -197,6 +197,42 @@ def hash_parts(parts: List[bytes]) -> str:
     return h.hexdigest()
 
 
+def track_cache_files(
+    root: pathlib.Path, meta: Dict[str, Dict[str, int]], tick: int
+) -> int:
+    updates = []
+    for subdir, pattern in (
+        ("lsp_ifaces", r".+"),
+        ("ifaces", r"ffi_[0-9a-f]{24}\.json"),
+        ("pch", r"rt_[0-9a-f]{24}\.pch"),
+        ("probes", r"cc_[0-9a-f]{20}\.json"),
+        ("thinlto", r"llvmcache-.+"),
+    ):
+        directory = root / subdir
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not re.fullmatch(pattern, entry.name) or entry.name.endswith(".tmp"):
+                    continue
+                rel = f"{subdir}/{entry.name}"
+                if subdir in ("ifaces", "pch") and rel in meta:
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                stamp = max(st.st_atime_ns, st.st_mtime_ns)
+                if meta.get(rel, {}).get("stamp") != stamp:
+                    updates.append((stamp, rel, st.st_size))
+    for stamp, rel, size in sorted(updates):
+        tick += 1
+        meta[rel] = {"tick": tick, "size": size, "stamp": stamp}
+    return tick
+
+
 def enforce_lru(root: pathlib.Path, pinned: Set[str]) -> None:
     if not pinned and not root.exists():
         return
@@ -220,36 +256,26 @@ def enforce_lru(root: pathlib.Path, pinned: Set[str]) -> None:
                 size = sum(f.lstat().st_size for f in p.rglob("*") if not f.is_dir())
             tick += 1
             meta[rel] = {"tick": tick, "size": size, "stamp": stamp}
-    lsp_ifaces = root / "lsp_ifaces"
-    if lsp_ifaces.is_dir():
-        for p in sorted(lsp_ifaces.iterdir(), key=lambda p: p.lstat().st_mtime_ns):
-            if not p.is_file() or p.is_symlink():
-                continue
-            rel = f"lsp_ifaces/{p.name}"
-            stamp = p.lstat().st_mtime_ns
-            if meta.get(rel, {}).get("stamp") == stamp:
-                continue
-            tick += 1
-            meta[rel] = {"tick": tick, "size": p.lstat().st_size, "stamp": stamp}
+    tick = track_cache_files(root, meta, tick)
     for rel in pinned:
         p = root / rel
         if p.is_file():
             tick += 1
             meta[rel] = {"tick": tick, "size": p.stat().st_size}
     cap = max_cache_bytes()
-    while sum(v["size"] for v in meta.values()) > cap:
-        cands = [(v["tick"], k) for k, v in meta.items() if k not in pinned]
-        if not cands:
-            break
-        cands.sort()
-        _, victim = cands[0]
-        vp = root / victim
-        if vp.parent == pkgs and re.fullmatch(r"[0-9a-f]{64}", vp.name) and not vp.is_symlink():
-            if vp.is_dir():
-                shutil.rmtree(vp)
-        elif vp.exists():
-            vp.unlink()
-        del meta[victim]
+    total = sum(v["size"] for v in meta.values())
+    if total > cap:
+        candidates = sorted((v["tick"], k) for k, v in meta.items() if k not in pinned)
+        for _, victim in candidates:
+            vp = root / victim
+            if vp.parent == pkgs and re.fullmatch(r"[0-9a-f]{64}", vp.name) and vp.is_dir():
+                if not vp.is_symlink():
+                    shutil.rmtree(vp)
+            else:
+                vp.unlink(missing_ok=True)
+            total -= meta.pop(victim)["size"]
+            if total <= cap:
+                break
     tmp = meta_path.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(meta))
     tmp.replace(meta_path)
@@ -270,22 +296,56 @@ def cc_identity_tag(cc: str) -> bytes:
         return resolved.encode()
 
 
+def candidate_lld() -> str:
+    if sys.platform != "linux" or os.environ.get("RAIN_NO_LLD") == "1":
+        return ""
+    return shutil.which("ld.lld") or ""
+
+
+def lld_flags(path: str, cache_dir: pathlib.Path | None) -> List[str]:
+    flags = ["-fuse-ld=lld", f"--ld-path={os.path.abspath(path)}"]
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        flags.extend(["-Xlinker", f"--thinlto-cache-dir={cache_dir}"])
+    return flags
+
+
+def probe_lld(cc: str, path: str, thin: bool) -> bool:
+    import tempfile
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="rain-lld-") as td:
+            root = pathlib.Path(td)
+            flags = lld_flags(path, root / "thinlto" if thin else None)
+            if thin:
+                flags.append("-flto=thin")
+            res = subprocess.run(
+                [cc, *flags, "-x", "c", "-", "-o", str(root / "probe")],
+                input="int main(void){return 0;}\n",
+                text=True,
+                capture_output=True,
+            )
+            return res.returncode == 0
+    except OSError:
+        return False
+
+
 def cc_caps(cc: str) -> Dict[str, bool]:
-    cached = _CC_CAPS_CACHE.get(cc)
+    lld_path = candidate_lld()
+    lld_tag = cc_identity_tag(lld_path) if lld_path else b"nolld"
+    key = hash_parts([b"cc-caps-v2", sys.platform.encode(), cc_identity_tag(cc), lld_tag])[:20]
+    cached = _CC_CAPS_CACHE.get(key)
     if cached is not None:
         return dict(cached)
-    lld_path = shutil.which("ld.lld") or ""
-    lld_tag = cc_identity_tag(lld_path) if lld_path else b"nolld"
-    key = hash_parts([b"cc-caps-v1", sys.platform.encode(), cc_identity_tag(cc), lld_tag])[:20]
     pdir = cache_root() / "probes"
     ppath = pdir / f"cc_{key}.json"
     if ppath.is_file():
         try:
             data = json.loads(ppath.read_text(encoding="utf-8"))
             if isinstance(data, dict) and all(
-                isinstance(data.get(k), bool) for k in ("is_clang", "scp", "lld")
+                isinstance(data.get(k), bool) for k in ("is_clang", "scp", "lld", "lld_thin")
             ):
-                _CC_CAPS_CACHE[cc] = data
+                _CC_CAPS_CACHE[key] = data
                 return dict(data)
         except (OSError, ValueError):
             pass
@@ -306,23 +366,9 @@ def cc_caps(cc: str) -> Dict[str, bool]:
             scp = sres.returncode == 0
         except OSError:
             scp = False
-    has_lld = False
-    if sys.platform == "linux" and is_clang and lld_path:
-        pdir.mkdir(parents=True, exist_ok=True)
-        probe_out = pdir / f"lld_{os.getpid()}.bin"
-        try:
-            lres = subprocess.run(
-                [cc, "-fuse-ld=lld", "-x", "c", "-", "-o", str(probe_out)],
-                input="int main(void){return 0;}\n",
-                text=True,
-                capture_output=True,
-            )
-            has_lld = lres.returncode == 0
-        except OSError:
-            has_lld = False
-        finally:
-            probe_out.unlink(missing_ok=True)
-    caps = {"is_clang": is_clang, "scp": scp, "lld": has_lld}
+    has_lld = is_clang and bool(lld_path) and probe_lld(cc, lld_path, thin=False)
+    lld_thin = has_lld and probe_lld(cc, lld_path, thin=True)
+    caps = {"is_clang": is_clang, "scp": scp, "lld": has_lld, "lld_thin": lld_thin}
     try:
         pdir.mkdir(parents=True, exist_ok=True)
         ptmp = ppath.with_suffix(f".{os.getpid()}.tmp")
@@ -330,7 +376,7 @@ def cc_caps(cc: str) -> Dict[str, bool]:
         ptmp.replace(ppath)
     except OSError:
         pass
-    _CC_CAPS_CACHE[cc] = caps
+    _CC_CAPS_CACHE[key] = caps
     return dict(caps)
 
 
@@ -382,20 +428,14 @@ def stack_clash_flags(cc: str) -> List[str]:
 
 
 def link_flags_for_native(root: pathlib.Path, cc_bin: str, use_lto: bool) -> List[str]:
-    flags: List[str] = []
-    if sys.platform == "linux":
-        if os.environ.get("RAIN_NO_LLD") != "1" and cc_caps(cc_bin)["lld"]:
-            flags.append("-fuse-ld=lld")
-            if use_lto:
-                tdir = root / "thinlto"
-                tdir.mkdir(parents=True, exist_ok=True)
-                flags.append(f"-Wl,--thinlto-cache-dir={tdir}")
-                flags.append("-Wl,--thinlto-cache-policy=cache_size_bytes=256m")
-    elif sys.platform == "darwin" and use_lto:
-        tdir = root / "thinlto"
+    tdir = root / "thinlto"
+    lld_path = candidate_lld()
+    if lld_path and cc_caps(cc_bin)["lld_thin" if use_lto else "lld"]:
+        return lld_flags(lld_path, tdir if use_lto else None)
+    if sys.platform == "darwin" and use_lto:
         tdir.mkdir(parents=True, exist_ok=True)
-        flags.append(f"-Wl,-cache_path_lto,{tdir}")
-    return flags
+        return ["-Xlinker", "-cache_path_lto", "-Xlinker", str(tdir)]
+    return []
 
 
 def ensure_rt_pch(
@@ -1338,6 +1378,10 @@ def write_fast_build_stamp(
     forbid_comments: bool,
 ) -> None:
     cc_env = os.environ.get("RAIN_CC") or "default"
+    cc_path = shutil.which(find_cc())
+    ld_path = shutil.which("ld")
+    lld_path = candidate_lld()
+    lld_choice = "off" if os.environ.get("RAIN_NO_LLD") == "1" else (lld_path or "-")
     rbit = "1" if release else "0"
     fbit = "1" if forbid_comments else "0"
     out_real = str(out_path.resolve()) if out_path is not None else "-"
@@ -1353,9 +1397,15 @@ def write_fast_build_stamp(
         f"FORBID {fbit}",
         f"OUT {out_real}",
         f"CC {cc_env}",
+        f"CC_PATH {cc_path or '-'}",
+        f"LD_PATH {ld_path or '-'}",
+        f"LLD {lld_choice}",
         f"BIN {bin_path}",
     ]
     watch_paths: List[pathlib.Path] = [rainc, bin_path] + order
+    for path in (cc_path, lld_path, ld_path):
+        if path:
+            watch_paths.append(pathlib.Path(path))
     if out_path is not None:
         watch_paths.append(out_path.resolve())
     if SRC_DIR.is_dir():
@@ -1427,20 +1477,18 @@ def strip_line_comments(text: str) -> str:
 def scan_ffi_externs(
     rainc: pathlib.Path,
     mod_path: pathlib.Path,
-    root: pathlib.Path | None = None,
-    pinned: Set[str] | None = None,
+    root: pathlib.Path,
+    pinned: Set[str],
 ) -> List[str]:
-    croot = root if root is not None else cache_root()
-    iface_dir = croot / "ifaces"
+    iface_dir = root / "ifaces"
     iface_dir.mkdir(parents=True, exist_ok=True)
     fkey = hash_parts([b"ffi-syms-v1", rainc_cache_tag(rainc), mod_path.read_bytes()])[:24]
     fpath = iface_dir / f"ffi_{fkey}.json"
+    pinned.add(f"ifaces/{fpath.name}")
     if fpath.is_file():
         try:
             cached = json.loads(fpath.read_text(encoding="utf-8"))
             if isinstance(cached, list) and all(isinstance(s, str) for s in cached):
-                if pinned is not None:
-                    pinned.add(f"ifaces/{fpath.name}")
                 return cached
         except (OSError, ValueError):
             pass
@@ -1461,8 +1509,6 @@ def scan_ffi_externs(
     ftmp = fpath.with_suffix(f".{os.getpid()}.tmp")
     ftmp.write_text(json.dumps(out), encoding="utf-8")
     ftmp.replace(fpath)
-    if pinned is not None:
-        pinned.add(f"ifaces/{fpath.name}")
     return out
 
 
@@ -1728,6 +1774,8 @@ def ensure_iface(
         b"1" if forbid_comments else b"0",
         mod_bytes,
     ]
+    if debug_lines:
+        skey_parts.append(os.fsencode(mod_path.resolve()))
     for _, dh in dep_ifaces:
         skey_parts.append(dh.encode())
     map_name = f"map_{hash_parts(skey_parts)[:24]}.txt"
@@ -2824,6 +2872,8 @@ def resolve_ffi_archives(
 
 def reject_wasm_ffi_if_present(
     rainc: pathlib.Path,
+    root: pathlib.Path,
+    pinned: Set[str],
     mods: List[pathlib.Path],
     manifest_arg: pathlib.Path | None,
     target: str,
@@ -2831,7 +2881,7 @@ def reject_wasm_ffi_if_present(
     if manifest_arg is not None:
         ffi_error(f"C FFI manifests (--ffi) are not supported on WebAssembly target '{target}'")
     for p in mods:
-        syms = scan_ffi_externs(rainc, p)
+        syms = scan_ffi_externs(rainc, p, root, pinned)
         if syms:
             ffi_error(
                 f"C FFI extern(s) {syms} in {p.name} are not supported "
@@ -2858,7 +2908,7 @@ def build_rain_target(
     order, deps_map = collect_module_order(entry_path)
     wasm_mode = is_wasm_target(target)
     if wasm_mode:
-        reject_wasm_ffi_if_present(rainc, order, ffi_manifest, target)
+        reject_wasm_ffi_if_present(rainc, root, pinned, order, ffi_manifest, target)
         ffi_archives: List[pathlib.Path] = []
         ffi_hashes: List[str] = []
         ffi_flags: List[str] = []
@@ -2950,9 +3000,14 @@ def build_rain_target(
     )
     use_rdyn = (not release) and (sys.platform == "linux")
     cpu_flags = cc_cpu_flags(cpu)
+    cc_bin = find_cc()
+    link_flags = link_flags_for_native(root, cc_bin, use_lto)
+    linker = "ld.lld" if "-fuse-ld=lld" in link_flags else "ld"
     link_parts = [
         rainc_cache_tag(rainc),
         rainc_cache_tag(rt_lib),
+        cc_identity_tag(cc_bin),
+        cc_identity_tag(linker),
         entry_mode.encode(),
         b"rel" if release else b"dev",
         b"lto" if use_lto else b"nolto",
@@ -2979,8 +3034,7 @@ def build_rain_target(
         )
         if use_rdyn:
             extra = extra + ["-rdynamic"]
-        cc_bin = find_cc()
-        extra = extra + link_flags_for_native(root, cc_bin, use_lto)
+        extra = extra + link_flags
         if not sanitize and "san" not in pathlib.Path(cc_bin).name.lower():
             extra = extra + (
                 ["-Wl,-dead_strip"] if sys.platform == "darwin" else ["-Wl,--gc-sections"]
@@ -3164,7 +3218,7 @@ def build_rain_library(
     order, deps_map = collect_module_order(entry_path)
     wasm_mode = is_wasm_target(target)
     if wasm_mode:
-        reject_wasm_ffi_if_present(rainc, order, ffi_manifest, target)
+        reject_wasm_ffi_if_present(rainc, root, pinned, order, ffi_manifest, target)
         ffi_archives: List[pathlib.Path] = []
         ffi_hashes: List[str] = []
         ffi_flags: List[str] = []

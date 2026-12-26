@@ -542,10 +542,17 @@ def test_tsan_cown(tmp: pathlib.Path, env: dict) -> None:
 
 
 def test_dx_caches(tmp: pathlib.Path) -> None:
+    import json
+
     dx_dir = tmp / "dx_proj"
     dx_dir.mkdir()
-    cache_dir = tmp / "dx_cache"
+    cache_dir = tmp / "dx,cache"
     env = os.environ.copy()
+    for name in (
+        "RAIN_NO_LLD", "RAIN_NO_PCH", "RAIN_NO_FAST_CLI", "RAIN_CACHE_STATS", "RAIN_HOME",
+    ):
+        env.pop(name, None)
+    env["RAIN_PYTHON"] = sys.executable
     env["RAIN_CC"] = "clang"
     env["RAIN_CACHE_DIR"] = str(cache_dir)
     (dx_dir / "dx_helper.rain").write_text(DX_CACHE_MOD)
@@ -570,11 +577,50 @@ def test_dx_caches(tmp: pathlib.Path) -> None:
     assert r3.returncode == 0, r3.stderr
     pchs_after = list((cache_dir / "pch").glob("rt_*.pch"))
     assert len(pchs_after) == 2, f"expected distinct release PCH, got {pchs_after}"
-    if sys.platform == "linux" and shutil.which("ld.lld"):
-        assert (cache_dir / "thinlto").is_dir(), "expected thinlto cache dir on Linux with lld"
     env_no = dict(env)
     env_no["RAIN_NO_PCH"] = "1"
     env_no["RAIN_NO_LLD"] = "1"
+    probe = next((cache_dir / "probes").glob("cc_*.json"))
+    caps = json.loads(probe.read_text())
+    meta = json.loads((cache_dir / "lru.json").read_text())
+    assert str(probe.relative_to(cache_dir)) in meta
+    for path in (cache_dir / "thinlto").glob("llvmcache-*"):
+        assert str(path.relative_to(cache_dir)) in meta, path
+    if sys.platform == "linux":
+        assert (cache_dir / "thinlto").is_dir() == caps["lld_thin"]
+    if caps["lld"]:
+        def fast_build(build_env: dict, *flags: str) -> str:
+            res = subprocess.run(
+                [str(REPO / "bin" / "rain"), "build", *flags, str(main_f)],
+                env=build_env, capture_output=True, text=True, timeout=30,
+            )
+            assert res.returncode == 0 and res.stdout.startswith("BUILT "), res.stderr
+            return res.stdout.strip()
+
+        default_dev = fast_build(env)
+        assert fast_build(dict(env, RAIN_PYTHON="/bin/false")) == default_dev
+        no_lld_dev = fast_build(env_no)
+        assert no_lld_dev != default_dev
+        assert fast_build(env) == default_dev
+        disabled_rel = fast_build(env_no, "--release")
+        default_rel = fast_build(env, "--release")
+        assert (disabled_rel != default_rel) == caps["lld_thin"]
+
+        wrapper = tmp / "ld.lld"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "for arg; do\n"
+            "    case \"$arg\" in --thinlto-cache-dir=*) exit 1 ;; esac\n"
+            "done\n"
+            "exec \"$RAIN_TEST_LLD\" \"$@\"\n"
+        )
+        wrapper.chmod(0o755)
+        mixed = dict(env, RAIN_TEST_LLD=shutil.which("ld.lld"), PATH=f"{tmp}:{env['PATH']}")
+        assert fast_build(mixed) not in (default_dev, no_lld_dev)
+        assert fast_build(mixed, "--release") == disabled_rel
+        assert fast_build(env, "--release") == default_rel
+        wrapper.write_text("#!/bin/sh\nexit 1\n")
+        assert fast_build(mixed) == no_lld_dev
     main_f.write_text(DX_CACHE_MAIN.replace("41", "43"))
     r4 = run_rain(["build", str(main_f), "-o", str(out_dev)], env=env_no)
     assert r4.returncode == 0, r4.stderr
