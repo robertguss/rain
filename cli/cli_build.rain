@@ -233,6 +233,8 @@ pub fn build_module_obj(layout: read RainLayout, rainc: read Bytes, mod_path: re
     if wasm_mode {
         _ = try list_push(inout kparts, try bytes_clone(read target))
         _ = try list_push(inout kparts, try bytes_clone(read cc_bin))
+    } else {
+        _ = try list_push(inout kparts, "-fno-common")
     }
     if not release {
         let mabs = try CliUtil.path_abs(read mod_path)
@@ -336,6 +338,7 @@ pub fn build_module_obj(layout: read RainLayout, rainc: read Bytes, mod_path: re
             var base_flags = try list_new(Bytes, 32)
             _ = try list_push(inout base_flags, "-std=c17")
             _ = try list_push(inout base_flags, "-fPIC")
+            _ = try list_push(inout base_flags, "-fno-common")
             _ = try list_push(inout base_flags, "-ffp-contract=off")
             _ = try list_push(inout base_flags, "-Wall")
             _ = try list_push(inout base_flags, "-Wextra")

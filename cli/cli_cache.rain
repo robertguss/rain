@@ -1497,6 +1497,7 @@ fn hosted_rt_flags(layout: read RainLayout, cc: read Bytes, release: Bool, sanit
     var flags = try list_new(Bytes, 24)
     _ = try list_push(inout flags, "-std=c17")
     _ = try list_push(inout flags, "-fPIC")
+    _ = try list_push(inout flags, "-fno-common")
     _ = try list_push(inout flags, "-fno-math-errno")
     _ = try list_push(inout flags, "-ffp-contract=off")
     _ = try list_push(inout flags, "-Wall")
@@ -1630,7 +1631,7 @@ pub fn ensure_runtime_archive(layout: read RainLayout, release: Bool, sanitize: 
     var parts = try list_new(Bytes, list_len(read rnames) + 8)
     _ = try list_push(inout parts, try bytes_clone(read cc))
     _ = try list_push(inout parts, take opt)
-    _ = try list_push(inout parts, "pic")
+    _ = try list_push(inout parts, "pic_no_common")
     _ = try list_push(inout parts, take san_tag)
     _ = try list_push(inout parts, take scp_tag)
     let sim_tag = if sim {

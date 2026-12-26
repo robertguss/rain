@@ -2367,6 +2367,7 @@ fn build_ffi_archive(layout: read RainLayout, name: read Bytes, raw_bytes: read 
     }
     _ = try list_push(inout args, "-std=c17")
     _ = try list_push(inout args, "-fPIC")
+    _ = try list_push(inout args, "-fno-common")
     _ = try list_push(inout args, "-Wall")
     _ = try list_push(inout args, "-Wextra")
     _ = try list_push(inout args, "-Werror")
@@ -2736,7 +2737,7 @@ fn build_manifest_ffi_archives(layout: read RainLayout, manifest: read Bytes, mo
                     var kparts = try list_new(Bytes, list_len(read popts.cflags) + 10)
                     _ = try list_push(inout kparts, try bytes_clone(read cc))
                     _ = try list_push(inout kparts, try bytes_clone(read opt))
-                    _ = try list_push(inout kparts, "pic_nofn")
+                    _ = try list_push(inout kparts, "pic_nofn_no_common")
                     let san_s = if sanitize {
                         yield "True"
                     } else {

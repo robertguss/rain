@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -5,6 +6,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+from pr27_phase2b_embeddable_c_lib import defined_global_symbols
 
 
 RAIN = Path(__file__).resolve().parents[1] / "bin" / "rain"
@@ -84,6 +87,31 @@ def check_build_errors(root, env):
     assert "header" in failed["error"], failed
 
 
+def check_static_exports(root, env):
+    work = root / "exports"
+    work.mkdir()
+    cc = work / "cc"
+    cc.write_text('#!/bin/sh\nexec "$TEST_CC" -fcommon "$@"\n')
+    cc.chmod(0o755)
+    compiler_env = dict(env, RAIN_CC=str(cc), TEST_CC=env.get("RAIN_CC") or "clang")
+    shim = work / "tiny.c"
+    shim.write_text("int answer_offset;\nint c_answer(void) { return 42 + answer_offset; }\n")
+    library = {
+        "name": "tiny", "source": shim.name, "sha256": hashlib.sha256(shim.read_bytes()).hexdigest(),
+        "symbols": ["c_answer", "answer_offset"],
+    }
+    (work / "rain.ffi.json").write_text(json.dumps({"libraries": [library]}))
+    (work / "lib.rain").write_text(
+        "module Lib\nextern fn c_answer() -> i32 with Ffi\n"
+        "export fn answer() -> i32 {\n"
+        "    handle Ffi with AuditedFfi {\n        return c_answer()\n    }\n}\n"
+    )
+    archive = work / "libanswer.a"
+    run(work, compiler_env, "build", "--lib", "lib.rain", "-o", archive)
+    symbols = defined_global_symbols(archive, shared=False)
+    assert symbols == {"answer"}, symbols
+
+
 def check_pkg_config(root, env):
     tool = root / "pkg-config"
     tool.write_text(
@@ -127,9 +155,10 @@ def main():
         check_imports_and_certs(root, env)
         check_missing_certs(root, env)
         check_build_errors(root, env)
+        check_static_exports(root, env)
         check_pkg_config(root, env)
         check_lld(root, env)
-    print("PASS [PR39 speculative checks, certificate output, JSON errors, pkg-config, lld]")
+    print("PASS [PR39 speculative checks, certificates, JSON errors, static exports, pkg-config, lld]")
 
 
 if __name__ == "__main__":
