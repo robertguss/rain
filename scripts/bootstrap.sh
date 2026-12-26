@@ -1,0 +1,148 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
+
+CC_BIN="${RAIN_CC:-}"
+OUT_BIN=""
+RAINC_OUT=""
+PREFIX_DIR=""
+OPT_FLAG="-O2"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --cc)
+            CC_BIN="$2"
+            shift 2
+            ;;
+        --out)
+            OUT_BIN="$2"
+            shift 2
+            ;;
+        --rainc-out)
+            RAINC_OUT="$2"
+            shift 2
+            ;;
+        --prefix)
+            PREFIX_DIR="$2"
+            OPT_FLAG="-O3"
+            shift 2
+            ;;
+        --release)
+            OPT_FLAG="-O3"
+            shift 1
+            ;;
+        *)
+            echo "usage: bootstrap.sh [--cc CC] [--out BIN] [--rainc-out BIN] [--prefix DIR] [--release]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -z "$CC_BIN" ]; then
+    if [ "$(uname -s)" = "Darwin" ] && [ -x /usr/bin/clang ]; then
+        CC_BIN=/usr/bin/clang
+    else
+        CC_BIN=clang
+    fi
+fi
+
+if [ -z "$OUT_BIN" ] && [ -z "$PREFIX_DIR" ]; then
+    echo "bootstrap.sh: specify --out BIN or --prefix DIR" >&2
+    exit 2
+fi
+
+TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/rain-bootstrap-XXXXXX")
+trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+
+mkdir -p "$TMP_DIR/src" "$TMP_DIR/rt" "$TMP_DIR/iface" "$TMP_DIR/c" "$TMP_DIR/obj"
+
+SRC_C="base region lex parse trait mono builtin_reg builtins builtins_containers interval check_stmt closure check emit_rt emit_iface emit_map emit_json emit_c emit_hdr inspect main"
+PIDS=""
+for f in $SRC_C; do
+    "$CC_BIN" -std=c17 "$OPT_FLAG" -Wall -Wextra -Werror -c "$REPO_ROOT/src/$f.c" -o "$TMP_DIR/src/$f.o" &
+    PIDS="$PIDS $!"
+done
+for p in $PIDS; do
+    wait "$p"
+done
+
+SRC_OBJS=""
+for f in $SRC_C; do
+    SRC_OBJS="$SRC_OBJS $TMP_DIR/src/$f.o"
+done
+RAINC="$TMP_DIR/rainc"
+"$CC_BIN" -std=c17 "$OPT_FLAG" -Wall -Wextra -Werror $SRC_OBJS -lm -o "$RAINC"
+
+RT_C="rain_rt_core rain_rt_float rain_rt_json rain_rt_cap rain_rt_cown rain_rt_fiber_ctx rain_rt_fiber rain_rt_sim rain_rt_sys rain_rt_os rain_rt_proc rain_rt_signal"
+RT_REL_DEF=""
+if [ "$OPT_FLAG" = "-O3" ]; then
+    RT_REL_DEF="-DRAIN_RELEASE"
+fi
+PIDS=""
+for f in $RT_C; do
+    "$CC_BIN" -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$REPO_ROOT/runtime/$f.c" -o "$TMP_DIR/rt/$f.o" &
+    PIDS="$PIDS $!"
+done
+for p in $PIDS; do
+    wait "$p"
+done
+
+RT_OBJS=""
+for f in $RT_C; do
+    RT_OBJS="$RT_OBJS $TMP_DIR/rt/$f.o"
+done
+RT_ARC="$TMP_DIR/librain_rt.a"
+ar rcs "$RT_ARC" $RT_OBJS
+
+IFACES=""
+MOD_OBJS=""
+
+build_rain_mod() {
+    mod_path="$1"
+    mod_key="$2"
+    "$RAINC" iface --forbid-comments $IFACES "$mod_path" -o "$TMP_DIR/iface/$mod_key.raini"
+    "$RAINC" emit-c --mode obj --forbid-comments $IFACES "$mod_path" -o "$TMP_DIR/c/$mod_key.c"
+    "$CC_BIN" -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$TMP_DIR/c/$mod_key.c" -o "$TMP_DIR/obj/$mod_key.o"
+    IFACES="$IFACES -I $TMP_DIR/iface/$mod_key.raini"
+    MOD_OBJS="$MOD_OBJS $TMP_DIR/obj/$mod_key.o"
+}
+
+build_rain_mod "$REPO_ROOT/std/utf8.rain" "std_utf8"
+build_rain_mod "$REPO_ROOT/std/str.rain" "std_str"
+build_rain_mod "$REPO_ROOT/std/path.rain" "std_path"
+build_rain_mod "$REPO_ROOT/std/crypto.rain" "std_crypto"
+build_rain_mod "$REPO_ROOT/std/json.rain" "std_json"
+build_rain_mod "$REPO_ROOT/std/sort.rain" "std_sort"
+build_rain_mod "$REPO_ROOT/std/fmt.rain" "std_fmt"
+
+build_rain_mod "$REPO_ROOT/cli/cli_version.rain" "cli_version"
+build_rain_mod "$REPO_ROOT/cli/cli_util.rain" "cli_util"
+build_rain_mod "$REPO_ROOT/cli/cli_toml.rain" "cli_toml"
+build_rain_mod "$REPO_ROOT/cli/cli_layout.rain" "cli_layout"
+build_rain_mod "$REPO_ROOT/cli/cli_init.rain" "cli_init"
+
+"$RAINC" emit-c --mode bin --forbid-comments $IFACES "$REPO_ROOT/cli/main.rain" -o "$TMP_DIR/c/main.c"
+"$CC_BIN" -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$TMP_DIR/c/main.c" -o "$TMP_DIR/obj/main.o"
+
+RAIN_BIN="$TMP_DIR/rain"
+"$CC_BIN" -std=c17 "$OPT_FLAG" $MOD_OBJS "$TMP_DIR/obj/main.o" "$RT_ARC" -lpthread -lm -o "$RAIN_BIN"
+
+if [ -n "$RAINC_OUT" ]; then
+    mkdir -p "$(dirname -- "$RAINC_OUT")"
+    cp "$RAINC" "$RAINC_OUT.tmp.$$"
+    chmod 755 "$RAINC_OUT.tmp.$$"
+    mv "$RAINC_OUT.tmp.$$" "$RAINC_OUT"
+fi
+
+if [ -n "$OUT_BIN" ]; then
+    mkdir -p "$(dirname -- "$OUT_BIN")"
+    cp "$RAIN_BIN" "$OUT_BIN.tmp.$$"
+    chmod 755 "$OUT_BIN.tmp.$$"
+    mv "$OUT_BIN.tmp.$$" "$OUT_BIN"
+fi
+
+if [ -n "$PREFIX_DIR" ]; then
+    RAIN_HOME="$REPO_ROOT" "$RAIN_BIN" install --prefix "$PREFIX_DIR" --cc "$CC_BIN"
+fi
