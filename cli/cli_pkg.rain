@@ -1,0 +1,1254 @@
+module CliPkg
+
+import CliCache
+import CliLayout
+import CliToml
+import CliUtil
+import std.Crypto
+import std.Json
+import std.Path
+import std.Sort
+import std.Str
+
+pub struct DepRecord {
+    name: Bytes,
+    dir: Bytes,
+    source: Bytes,
+    sha256: Bytes
+}
+
+fn is_hex_str(s: read Bytes, want_len: Int, allow_upper: Bool) -> Bool {
+    let n = bytes_len(read s)
+    if n != want_len {
+        return false
+    }
+    var i = 0
+    while i < n {
+        let c = s[i]
+        let ok_l = (c >= 48 and c <= 57) or (c >= 97 and c <= 102)
+        let ok_u = allow_upper and c >= 65 and c <= 70
+        if not ok_l and not ok_u {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn is_build_input_name(name: read Bytes) -> Bool {
+    if bytes_eq(read name, "rain.toml") or bytes_eq(read name, "rain.lock") or bytes_eq(read name, "rain.ffi.json") {
+        return true
+    }
+    return CliUtil.bytes_ends_with(read name, ".rain") or CliUtil.bytes_ends_with(read name, ".c") or CliUtil.bytes_ends_with(read name, ".m") or CliUtil.bytes_ends_with(read name, ".h") or CliUtil.bytes_ends_with(read name, ".a")
+}
+
+fn collect_ffi_refs(root: read Bytes, manifest_path: read Bytes, refs: inout Set(Bytes)) -> Unit with Files {
+    let raw = match file_read(read manifest_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ()
+        }
+    }
+    let sl = match bytes_slice(read raw, 0, bytes_len(read raw)) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ()
+        }
+    }
+    let base = match CliUtil.path_dirname(read manifest_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ()
+        }
+    }
+    match Json.parse(sl) {
+        err(_) => {
+            return ()
+        }
+        ok(doc) => {
+            defer Json.free_doc(take doc)
+            let r = Json.root_idx(read doc)
+            let libs_idx = match Json.obj_get(read doc, r, "libraries") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return ()
+                }
+            }
+            let nlibs = match Json.arr_len(read doc, libs_idx) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return ()
+                }
+            }
+            var i = 0
+            while i < nlibs {
+                match Json.arr_get(read doc, libs_idx, i) {
+                    ok(lidx) => {
+                        var ki = 0
+                        while ki < 2 {
+                            let kname = if ki == 0 {
+                                yield "source"
+                            } else {
+                                yield "archive"
+                            }
+                            match Json.obj_get(read doc, lidx, read kname) {
+                                ok(vidx) => {
+                                    match Json.get_node(read doc, vidx) {
+                                        ok(nv) => {
+                                            match nv {
+                                                JsonVal.JStr(rel) => {
+                                                    if bytes_len(read rel) > 0 {
+                                                        match CliUtil.path_join(read base, read rel) {
+                                                            ok(j) => {
+                                                                match CliUtil.path_clean(read j) {
+                                                                    ok(c) => {
+                                                                        if CliUtil.path_is_relative_to(read c, read root) {
+                                                                            _ = set_add(inout refs, read c)
+                                                                        }
+                                                                    }
+                                                                    err(_) => {
+                                                                    }
+                                                                }
+                                                            }
+                                                            err(_) => {
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                _ => {
+                                                }
+                                            }
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                            ki += 1
+                        }
+                        match Json.obj_get(read doc, lidx, "headers") {
+                            ok(hidx) => {
+                                match Json.obj_len(read doc, hidx) {
+                                    ok(nh) => {
+                                        var hi = 0
+                                        while hi < nh {
+                                            match Json.obj_entry_at(read doc, hidx, hi) {
+                                                ok(ent) => {
+                                                    if bytes_len(read ent.key) > 0 {
+                                                        match CliUtil.path_join(read base, read ent.key) {
+                                                            ok(j) => {
+                                                                match CliUtil.path_clean(read j) {
+                                                                    ok(c) => {
+                                                                        if CliUtil.path_is_relative_to(read c, read root) {
+                                                                            _ = set_add(inout refs, read c)
+                                                                        }
+                                                                    }
+                                                                    err(_) => {
+                                                                    }
+                                                                }
+                                                            }
+                                                            err(_) => {
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                err(_) => {
+                                                }
+                                            }
+                                            hi += 1
+                                        }
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+fn walk_pkg_tree(root: read Bytes, cur: read Bytes, depth: Int, raw_files: inout List(Bytes), refs: inout Set(Bytes)) -> Result(Unit, Int) with Files, Stdio {
+    if depth > 64 {
+        return err(1)
+    }
+    let ents = try dir_list(read cur)
+    var i = 0
+    while i < list_len(read ents) {
+        if not bytes_eq(read ents[i], ".git") {
+            let full = try CliUtil.path_join(read cur, read ents[i])
+            if CliUtil.is_symlink(read full) {
+                match CliUtil.concat2("package tree contains a symlink: ", read ents[i]) {
+                    ok(m) => {
+                        CliUtil.eprintln(read m)
+                    }
+                    err(_) => {
+                    }
+                }
+                return err(1)
+            }
+            if CliUtil.is_dir(read full) {
+                try walk_pkg_tree(read root, read full, depth + 1, inout raw_files, inout refs)
+            } else {
+                if bytes_eq(read ents[i], "rain.ffi.json") {
+                    collect_ffi_refs(read root, read full, inout refs)
+                }
+                _ = try list_push(inout raw_files, take full)
+            }
+        }
+        i += 1
+    }
+    return ok(())
+}
+
+struct RelFile {
+    rel: Bytes,
+    full: Bytes
+}
+
+fn cmp_rel_file(a: read RelFile, b: read RelFile) -> Int {
+    let na = bytes_len(read a.rel)
+    let nb = bytes_len(read b.rel)
+    var i = 0
+    while i < bytes_len(read a.rel) and i < bytes_len(read b.rel) {
+        if a.rel[i] < b.rel[i] {
+            return -1
+        }
+        if a.rel[i] > b.rel[i] {
+            return 1
+        }
+        i += 1
+    }
+    if na < nb {
+        return -1
+    }
+    if na > nb {
+        return 1
+    }
+    return 0
+}
+
+fn append_u64_le(b: inout ByteBuf, val: Int) -> Result(Unit, Int) {
+    if val < 0 {
+        return err(1)
+    }
+    var v = u64(val)
+    var k = 0
+    while k < 8 {
+        try buf_push_byte(inout b, Int(v & 255))
+        v = v >> 8
+        k += 1
+    }
+    return ok(())
+}
+
+pub fn hash_pkg_tree(pkg_dir: read Bytes) -> Result(Bytes, Int) with Files, Env, Stdio {
+    let root = try CliUtil.path_abs(read pkg_dir)
+    if not CliUtil.is_dir(read root) {
+        match CliUtil.concat2("package directory not found: ", read root) {
+            ok(m) => {
+                CliUtil.eprintln(read m)
+            }
+            err(_) => {
+            }
+        }
+        return err(1)
+    }
+    var raw_files = try list_new(Bytes, 16)
+    var refs = try set_new(Bytes, 8)
+    try walk_pkg_tree(read root, read root, 0, inout raw_files, inout refs)
+    var files = try list_new(RelFile, list_len(read raw_files) + 1)
+    var i = 0
+    while i < list_len(read raw_files) {
+        let bn = try CliUtil.path_basename(read raw_files[i])
+        let cleaned = try CliUtil.path_clean(read raw_files[i])
+        if is_build_input_name(read bn) or set_has(read refs, read cleaned) {
+            if CliUtil.is_symlink(read raw_files[i]) or CliUtil.is_dir(read raw_files[i]) {
+                match CliUtil.concat2("package tree contains a non-regular file: ", read raw_files[i]) {
+                    ok(m) => {
+                        CliUtil.eprintln(read m)
+                    }
+                    err(_) => {
+                    }
+                }
+                return err(1)
+            }
+            let rel = try CliUtil.path_relative_to(read cleaned, read root)
+            _ = try list_push(inout files, RelFile { rel: rel, full: try bytes_clone(read raw_files[i]) })
+        }
+        i += 1
+    }
+    Sort.sort_by(inout files, cmp_rel_file)
+    var hbuf = try buf_new(1024)
+    i = 0
+    while i < list_len(read files) {
+        try append_u64_le(inout hbuf, bytes_len(read files[i].rel))
+        try buf_append_bytes(inout hbuf, read files[i].rel)
+        let data = try file_read(read files[i].full)
+        try append_u64_le(inout hbuf, bytes_len(read data))
+        try buf_append_bytes(inout hbuf, read data)
+        i += 1
+    }
+    let sl = try buf_slice(read hbuf, 0, buf_len(read hbuf))
+    return map_err(Crypto.sha256_hex(sl), |_| => 2)
+}
+
+fn validate_git_url(url: read Bytes) -> Result(Unit, Int) with Stdio {
+    if CliUtil.bytes_contains(read url, "?") or CliUtil.bytes_contains(read url, "#") {
+        CliUtil.eprintln("use a Git credential helper, not credentials in the dependency URL")
+        return err(1)
+    }
+    if CliUtil.bytes_starts_with(read url, "http://") or CliUtil.bytes_starts_with(read url, "https://") {
+        let scheme_end = if CliUtil.bytes_starts_with(read url, "https://") {
+            yield 8
+        } else {
+            yield 7
+        }
+        let n = bytes_len(read url)
+        var slash = n
+        var i = scheme_end
+        while i < n {
+            if url[i] == 47 {
+                slash = i
+                break
+            }
+            i += 1
+        }
+        var j = scheme_end
+        while j < slash and j < n {
+            if url[j] == 64 {
+                CliUtil.eprintln("use a Git credential helper, not credentials in the dependency URL")
+                return err(1)
+            }
+            j += 1
+        }
+    } else if CliUtil.bytes_contains(read url, "://") {
+        let sl = try bytes_slice(read url, 0, bytes_len(read url))
+        match Str.find(sl, str_slice("://"), 0) {
+            ok(pos) => {
+                let n = bytes_len(read url)
+                if pos < 0 or pos > n - 3 {
+                    return ok(())
+                }
+                let auth_start = pos + 3
+                var slash = n
+                var i = auth_start
+                while i >= 0 and i < n {
+                    if url[i] == 47 {
+                        slash = i
+                        break
+                    }
+                    i += 1
+                }
+                var at = -1
+                var j = auth_start
+                while j >= 0 and j < slash and j < n {
+                    if url[j] == 64 {
+                        at = j
+                        break
+                    }
+                    j += 1
+                }
+                if at >= 0 {
+                    var k = auth_start
+                    while k >= 0 and k < at and k < n {
+                        if url[k] == 58 {
+                            CliUtil.eprintln("use a Git credential helper, not credentials in the dependency URL")
+                            return err(1)
+                        }
+                        k += 1
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+    return ok(())
+}
+
+pub struct GitPkgRes {
+    dir: Bytes,
+    sha256: Bytes
+}
+
+fn run_git_in(cwd: read Bytes, extra: read List(Bytes)) -> Result(Int, Int) with Process {
+    var args = try list_new(Bytes, list_len(read extra) + 16)
+    _ = try list_push(inout args, "-c")
+    _ = try list_push(inout args, "protocol.allow=never")
+    _ = try list_push(inout args, "-c")
+    _ = try list_push(inout args, "core.hooksPath=/dev/null")
+    _ = try list_push(inout args, "-c")
+    _ = try list_push(inout args, "protocol.https.allow=always")
+    _ = try list_push(inout args, "-c")
+    _ = try list_push(inout args, "protocol.http.allow=always")
+    _ = try list_push(inout args, "-c")
+    _ = try list_push(inout args, "protocol.ssh.allow=always")
+    _ = try list_push(inout args, "-c")
+    _ = try list_push(inout args, "protocol.git.allow=always")
+    _ = try list_push(inout args, "-c")
+    _ = try list_push(inout args, "protocol.file.allow=always")
+    var i = 0
+    while i < list_len(read extra) {
+        _ = try list_push(inout args, try bytes_clone(read extra[i]))
+        i += 1
+    }
+    var opts = try list_new(Bytes, 1)
+    _ = try list_push(inout opts, try CliUtil.concat2("cwd=", read cwd))
+    var ob = try buf_new(64)
+    var eb = try buf_new(128)
+    return proc_run_ex("git", read args, read opts, "", inout ob, inout eb)
+}
+
+pub fn fetch_git_pkg(git_url: read Bytes, rev: read Bytes, root_cache: read Bytes) -> Result(GitPkgRes, Int) with Files, Env, Process, Stdio, Clock {
+    try validate_git_url(read git_url)
+    if not is_hex_str(read rev, 40, true) {
+        match CliUtil.concat3("git dependency rev must be a full 40-hex commit SHA, got '", read rev, "'") {
+            ok(m) => {
+                CliUtil.eprintln(read m)
+            }
+            err(_) => {
+            }
+        }
+        return err(1)
+    }
+    let rev_low = try CliUtil.bytes_to_lower(read rev)
+    let pkgs_dir = try CliUtil.path_join(read root_cache, "pkgs")
+    try CliUtil.mkdir_p(read pkgs_dir)
+    let idx_name = try CliUtil.concat3("rev-", read rev_low, ".txt")
+    let idx_file = try CliUtil.path_join(read pkgs_dir, read idx_name)
+    if CliUtil.is_symlink(read idx_file) {
+        CliUtil.eprintln("invalid package cache revision index")
+        return err(1)
+    }
+    if CliUtil.is_file(read idx_file) {
+        let raw = try file_read(read idx_file)
+        let cached_sha = try CliUtil.bytes_trim(read raw)
+        if not is_hex_str(read cached_sha, 64, false) {
+            CliUtil.eprintln("invalid package cache tree digest")
+            return err(1)
+        }
+        let cand = try CliUtil.path_join(read pkgs_dir, read cached_sha)
+        if CliUtil.is_symlink(read cand) {
+            CliUtil.eprintln("invalid package cache tree")
+            return err(1)
+        }
+        if CliUtil.is_dir(read cand) {
+            let got = try hash_pkg_tree(read cand)
+            if not bytes_eq(read got, read cached_sha) {
+                match CliUtil.concat2("lockfile integrity mismatch for cached revision ", read rev) {
+                    ok(m) => {
+                        CliUtil.eprintln(read m)
+                    }
+                    err(_) => {
+                    }
+                }
+                return err(1)
+            }
+            _ = file_touch(read cand)
+            _ = file_touch(read idx_file)
+            return ok(GitPkgRes { dir: cand, sha256: cached_sha })
+        }
+    }
+    match env_get("RAIN_PKG_OFFLINE") {
+        ok(v) => {
+            if bytes_eq(read v, "1") {
+                CliUtil.eprintln("git dependency is not cached; run rain lock in a trusted workspace")
+                return err(1)
+            }
+        }
+        err(_) => {
+        }
+    }
+    let tmp = try CliUtil.make_temp_dir(read pkgs_dir, "rain-git-")
+    var a1 = try list_new(Bytes, 2)
+    _ = try list_push(inout a1, "init")
+    _ = try list_push(inout a1, "-q")
+    match run_git_in(read tmp, read a1) {
+        ok(rc) => {
+            if rc != 0 {
+                _ = CliUtil.rm_rf(read tmp)
+                return err(1)
+            }
+        }
+        err(e) => {
+            _ = CliUtil.rm_rf(read tmp)
+            return err(e)
+        }
+    }
+    var a2 = try list_new(Bytes, 5)
+    _ = try list_push(inout a2, "fetch")
+    _ = try list_push(inout a2, "--depth=1")
+    _ = try list_push(inout a2, "--")
+    _ = try list_push(inout a2, try bytes_clone(read git_url))
+    _ = try list_push(inout a2, try bytes_clone(read rev))
+    match run_git_in(read tmp, read a2) {
+        ok(rc) => {
+            if rc != 0 {
+                _ = CliUtil.rm_rf(read tmp)
+                match CliUtil.concat2("failed to fetch pinned git dependency at ", read rev) {
+                    ok(m) => {
+                        CliUtil.eprintln(read m)
+                    }
+                    err(_) => {
+                    }
+                }
+                return err(1)
+            }
+        }
+        err(e) => {
+            _ = CliUtil.rm_rf(read tmp)
+            return err(e)
+        }
+    }
+    var a3 = try list_new(Bytes, 4)
+    _ = try list_push(inout a3, "checkout")
+    _ = try list_push(inout a3, "--detach")
+    _ = try list_push(inout a3, "-q")
+    _ = try list_push(inout a3, try bytes_clone(read rev))
+    match run_git_in(read tmp, read a3) {
+        ok(rc) => {
+            if rc != 0 {
+                _ = CliUtil.rm_rf(read tmp)
+                match CliUtil.concat2("failed to check out pinned git dependency at ", read rev) {
+                    ok(m) => {
+                        CliUtil.eprintln(read m)
+                    }
+                    err(_) => {
+                    }
+                }
+                return err(1)
+            }
+        }
+        err(e) => {
+            _ = CliUtil.rm_rf(read tmp)
+            return err(e)
+        }
+    }
+    let dotgit = try CliUtil.path_join(read tmp, ".git")
+    _ = CliUtil.rm_rf(read dotgit)
+    let tree_sha = match hash_pkg_tree(read tmp) {
+        ok(s) => {
+            yield s
+        }
+        err(e) => {
+            _ = CliUtil.rm_rf(read tmp)
+            return err(e)
+        }
+    }
+    let dest = try CliUtil.path_join(read pkgs_dir, read tree_sha)
+    match file_rename(read tmp, read dest) {
+        ok(_) => {
+        }
+        err(_) => {
+            _ = CliUtil.rm_rf(read tmp)
+            if CliUtil.is_symlink(read dest) or not CliUtil.is_dir(read dest) {
+                CliUtil.eprintln("lockfile integrity mismatch for cached revision")
+                return err(1)
+            }
+            let dsha = try hash_pkg_tree(read dest)
+            if not bytes_eq(read dsha, read tree_sha) {
+                CliUtil.eprintln("lockfile integrity mismatch for cached revision")
+                return err(1)
+            }
+        }
+    }
+    let idx_txt = try CliUtil.concat2(read tree_sha, "\n")
+    try CliUtil.write_file_atomic(read idx_file, read idx_txt, 0)
+    return ok(GitPkgRes { dir: dest, sha256: tree_sha })
+}
+
+pub fn find_manifest_dir(start_dir: read Bytes, repo_root: read Bytes) -> Result(Bytes, Int) with Files, Env {
+    var cur = try CliUtil.path_abs(read start_dir)
+    if CliUtil.is_file(read cur) {
+        cur = try CliUtil.path_dirname(read cur)
+    }
+    let tmp_real = match file_realpath("/tmp") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield "/tmp"
+        }
+    }
+    let repo_real = try CliUtil.path_abs(read repo_root)
+    var depth = 0
+    while depth < 128 {
+        let cand = try CliUtil.path_join(read cur, "rain.toml")
+        if CliUtil.is_file(read cand) {
+            return ok(cur)
+        }
+        let git_p = try CliUtil.path_join(read cur, ".git")
+        if bytes_eq(read cur, read repo_real) or file_exists(read git_p) or bytes_eq(read cur, read tmp_real) or bytes_eq(read cur, "/") {
+            return err(1)
+        }
+        let par = try CliUtil.path_dirname(read cur)
+        if bytes_eq(read par, read cur) {
+            return err(1)
+        }
+        cur = par
+        depth += 1
+    }
+    return err(1)
+}
+
+pub fn find_project_root(start: read Bytes) -> Result(Bytes, Int) with Files, Env {
+    var cur: Bytes = ""
+    if bytes_len(read start) > 0 {
+        cur = try CliUtil.path_abs(read start)
+    } else {
+        cur = try env_cwd()
+    }
+    if CliUtil.is_file(read cur) {
+        cur = try CliUtil.path_dirname(read cur)
+    }
+    var depth = 0
+    while depth < 128 {
+        let cand = try CliUtil.path_join(read cur, "rain.toml")
+        if CliUtil.is_file(read cand) {
+            return ok(cur)
+        }
+        let par = try CliUtil.path_dirname(read cur)
+        if bytes_eq(read par, read cur) {
+            return err(1)
+        }
+        cur = par
+        depth += 1
+    }
+    return err(1)
+}
+
+pub fn project_src_dir(manifest_dir: read Bytes) -> Result(Bytes, Int) with Files, Env {
+    let base = try CliUtil.path_abs(read manifest_dir)
+    let man_p = try CliUtil.path_join(read base, "rain.toml")
+    var src_rel: Bytes = "src"
+    match file_read(read man_p) {
+        ok(raw) => {
+            match CliToml.parse_manifest(read raw) {
+                ok(m) => {
+                    if bytes_len(read m.src_dir) > 0 {
+                        src_rel = m.src_dir
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+    let joined = try CliUtil.path_join(read base, read src_rel)
+    let cand = try CliUtil.path_abs(read joined)
+    if CliUtil.path_is_relative_to(read cand, read base) {
+        return ok(cand)
+    }
+    let def_src = try CliUtil.path_join(read base, "src")
+    return CliUtil.path_abs(read def_src)
+}
+
+pub fn default_project_entry(prefer_lib: Bool) -> Result(Bytes, Int) with Files, Env {
+    let proj = try find_project_root("")
+    let base = try CliUtil.path_abs(read proj)
+    let src_dir = try project_src_dir(read base)
+    let man_p = try CliUtil.path_join(read base, "rain.toml")
+    match file_read(read man_p) {
+        ok(raw) => {
+            match CliToml.parse_manifest(read raw) {
+                ok(m) => {
+                    if m.has_entry and bytes_len(read m.entry) > 0 {
+                        let r1 = try CliUtil.path_join(read base, read m.entry)
+                        if not CliUtil.is_symlink(read r1) {
+                            let c1 = try CliUtil.path_abs(read r1)
+                            if CliUtil.path_is_relative_to(read c1, read base) and CliUtil.is_file(read c1) {
+                                return ok(c1)
+                            }
+                        }
+                        let r2 = try CliUtil.path_join(read src_dir, read m.entry)
+                        if not CliUtil.is_symlink(read r2) {
+                            let c2 = try CliUtil.path_abs(read r2)
+                            if CliUtil.path_is_relative_to(read c2, read base) and CliUtil.is_file(read c2) {
+                                return ok(c2)
+                            }
+                        }
+                        return err(1)
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+    let first = if prefer_lib {
+        yield "lib.rain"
+    } else {
+        yield "main.rain"
+    }
+    let second = if prefer_lib {
+        yield "main.rain"
+    } else {
+        yield "lib.rain"
+    }
+    let p1 = try CliUtil.path_join(read src_dir, read first)
+    if CliUtil.is_file(read p1) {
+        return ok(p1)
+    }
+    let p2 = try CliUtil.path_join(read src_dir, read second)
+    if CliUtil.is_file(read p2) {
+        return ok(p2)
+    }
+    return err(1)
+}
+
+fn collect_rain_rec(dir: read Bytes, depth: Int, out: inout List(Bytes)) -> Result(Unit, Int) with Files {
+    if depth > 64 or CliUtil.is_symlink(read dir) {
+        return ok(())
+    }
+    let ents = try dir_list(read dir)
+    var i = 0
+    while i < list_len(read ents) {
+        let full = try CliUtil.path_join(read dir, read ents[i])
+        if not CliUtil.is_symlink(read full) {
+            if CliUtil.is_dir(read full) {
+                try collect_rain_rec(read full, depth + 1, inout out)
+            } else if CliUtil.bytes_ends_with(read ents[i], ".rain") {
+                _ = try list_push(inout out, take full)
+            }
+        }
+        i += 1
+    }
+    return ok(())
+}
+
+pub fn discover_rain_in_dir(dir: read Bytes) -> Result(List(Bytes), Int) with Files {
+    var out = try list_new(Bytes, 16)
+    if CliUtil.is_dir(read dir) {
+        try collect_rain_rec(read dir, 0, inout out)
+        Sort.sort_list(inout out)
+    }
+    return ok(out)
+}
+
+pub fn discover_project_sources() -> Result(List(Bytes), Int) with Files, Env {
+    let proj = match find_project_root("") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return list_new(Bytes, 1)
+        }
+    }
+    let src_dir = try project_src_dir(read proj)
+    return discover_rain_in_dir(read src_dir)
+}
+
+pub fn has_inline_tests(src_path: read Bytes) -> Bool with Files {
+    let raw = match file_read(read src_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return false
+        }
+    }
+    let cleaned = match CliUtil.strip_line_comments(read raw) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return false
+        }
+    }
+    let n = bytes_len(read cleaned)
+    var pos = 0
+    while pos < n {
+        var end_ln = pos
+        while end_ln < n and cleaned[end_ln] != 10 {
+            end_ln += 1
+        }
+        var i = pos
+        while i < end_ln and i < n and (cleaned[i] == 32 or cleaned[i] == 9) {
+            i += 1
+        }
+        if i <= n - 5 and i <= end_ln - 5 and cleaned[i] == 116 and cleaned[i + 1] == 101 and cleaned[i + 2] == 115 and cleaned[i + 3] == 116 {
+            var j = i + 4
+            if j < end_ln and j < n and (cleaned[j] == 32 or cleaned[j] == 9) {
+                while j < end_ln and j < n and (cleaned[j] == 32 or cleaned[j] == 9) {
+                    j += 1
+                }
+                if j < end_ln and j < n and cleaned[j] == 34 {
+                    return true
+                }
+            }
+        }
+        pos = if end_ln < n {
+            yield end_ln + 1
+        } else {
+            yield n
+        }
+    }
+    return false
+}
+
+pub fn discover_project_tests() -> Result(List(Bytes), Int) with Files, Env {
+    let proj = match find_project_root("") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return list_new(Bytes, 1)
+        }
+    }
+    let src_dir = try project_src_dir(read proj)
+    let all = try discover_rain_in_dir(read src_dir)
+    var found = try list_new(Bytes, 8)
+    var i = 0
+    while i < list_len(read all) {
+        if has_inline_tests(read all[i]) {
+            _ = try list_push(inout found, try bytes_clone(read all[i]))
+        }
+        i += 1
+    }
+    if list_len(read found) > 0 {
+        return ok(found)
+    }
+    let p1 = try CliUtil.path_join(read src_dir, "main.rain")
+    if CliUtil.is_file(read p1) {
+        _ = try list_push(inout found, take p1)
+        return ok(found)
+    }
+    let p2 = try CliUtil.path_join(read src_dir, "lib.rain")
+    if CliUtil.is_file(read p2) {
+        _ = try list_push(inout found, take p2)
+        return ok(found)
+    }
+    return ok(found)
+}
+
+fn validate_pkg_subdir(pkg: read Bytes, raw: read Bytes) -> Result(Bytes, Int) with Stdio {
+    let n = bytes_len(read raw)
+    if n == 0 or CliUtil.bytes_contains(read raw, "\\") or CliUtil.bytes_starts_with(read raw, "/") {
+        match CliUtil.concat3("git dependency '", read pkg, "' has invalid subdir") {
+            ok(m) => {
+                CliUtil.eprintln(read m)
+            }
+            err(_) => {
+            }
+        }
+        return err(1)
+    }
+    let trimmed = if n > 1 and raw[n - 1] == 47 {
+        yield try CliUtil.bytes_sub(read raw, 0, n - 1)
+    } else {
+        yield try bytes_clone(read raw)
+    }
+    let segs = try CliUtil.split_byte(read trimmed, 47)
+    if list_len(read segs) == 0 {
+        return err(1)
+    }
+    var i = 0
+    while i < list_len(read segs) {
+        if bytes_len(read segs[i]) == 0 or bytes_eq(read segs[i], ".") or bytes_eq(read segs[i], "..") {
+            match CliUtil.concat3("git dependency '", read pkg, "' subdir contains invalid path segment") {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return err(1)
+        }
+        i += 1
+    }
+    return ok(trimmed)
+}
+
+fn resolve_pkg_subdir(repo_dir: read Bytes, pkg: read Bytes, subdir: read Bytes) -> Result(Bytes, Int) with Files, Env, Stdio {
+    let root = try CliUtil.path_abs(read repo_dir)
+    let segs = try CliUtil.split_byte(read subdir, 47)
+    var cur = try bytes_clone(read root)
+    var i = 0
+    while i < list_len(read segs) {
+        cur = try CliUtil.path_join(read cur, read segs[i])
+        if CliUtil.is_symlink(read cur) {
+            match CliUtil.concat3("git dependency '", read pkg, "' subdir traverses symlink") {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return err(1)
+        }
+        i += 1
+    }
+    let dep_dir = try CliUtil.path_abs(read cur)
+    if not CliUtil.path_is_relative_to(read dep_dir, read root) or not CliUtil.is_dir(read dep_dir) {
+        match CliUtil.concat3("git dependency '", read pkg, "' subdir not found") {
+            ok(m) => {
+                CliUtil.eprintln(read m)
+            }
+            err(_) => {
+            }
+        }
+        return err(1)
+    }
+    return ok(dep_dir)
+}
+
+fn cmp_dep_spec(a: read DepSpec, b: read DepSpec) -> Int {
+    let na = bytes_len(read a.name)
+    let nb = bytes_len(read b.name)
+    var i = 0
+    while i < bytes_len(read a.name) and i < bytes_len(read b.name) {
+        if a.name[i] < b.name[i] {
+            return -1
+        }
+        if a.name[i] > b.name[i] {
+            return 1
+        }
+        i += 1
+    }
+    if na < nb {
+        return -1
+    }
+    if na > nb {
+        return 1
+    }
+    return 0
+}
+
+fn find_lock_entry(pkgs: read List(LockEntry), name: read Bytes) -> Int {
+    var i = 0
+    while i < list_len(read pkgs) {
+        if bytes_eq(read pkgs[i].name, read name) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn resolve_manifest_deps(manifest_dir: read Bytes, root_cache: read Bytes, verify_lock: Bool, require_lock: Bool) -> Result(List(DepRecord), Int) with Files, Env, Process, Stdio, Clock {
+    let mdir_abs = try CliUtil.path_abs(read manifest_dir)
+    let man_path = try CliUtil.path_join(read mdir_abs, "rain.toml")
+    let raw_man = match file_read(read man_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            match CliUtil.concat2("invalid rain.toml at ", read man_path) {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return err(1)
+        }
+    }
+    var man = match CliToml.parse_manifest(read raw_man) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            match CliUtil.concat2("invalid rain.toml at ", read man_path) {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return err(1)
+        }
+    }
+    let lock_path = try CliUtil.path_join(read mdir_abs, "rain.lock")
+    var has_lock = false
+    var lock_pkgs = try list_new(LockEntry, 4)
+    if verify_lock and CliUtil.is_file(read lock_path) {
+        let lraw = try file_read(read lock_path)
+        let lk = match CliToml.parse_lockfile(read lraw) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                match CliUtil.concat2("invalid rain.lock at ", read lock_path) {
+                    ok(m) => {
+                        CliUtil.eprintln(read m)
+                    }
+                    err(_) => {
+                    }
+                }
+                return err(1)
+            }
+        }
+        var seen_l = try set_new(Bytes, 8)
+        var li = 0
+        while li < list_len(read lk.packages) {
+            if set_has(read seen_l, read lk.packages[li].name) {
+                CliUtil.eprintln("invalid or duplicate rain.lock package")
+                return err(1)
+            }
+            if not is_hex_str(read lk.packages[li].sha256, 64, false) {
+                CliUtil.eprintln("lockfile integrity mismatch: invalid package digest")
+                return err(1)
+            }
+            _ = try set_add(inout seen_l, read lk.packages[li].name)
+            _ = try list_push(inout lock_pkgs, LockEntry { name: try bytes_clone(read lk.packages[li].name), source: try bytes_clone(read lk.packages[li].source), sha256: try bytes_clone(read lk.packages[li].sha256) })
+            li += 1
+        }
+        has_lock = true
+    }
+    if list_len(read man.deps) > 0 and require_lock and not has_lock {
+        match CliUtil.concat2("transitive dependencies must be locked: run rain lock in ", read mdir_abs) {
+            ok(m) => {
+                CliUtil.eprintln(read m)
+            }
+            err(_) => {
+            }
+        }
+        return err(1)
+    }
+    Sort.sort_by(inout man.deps, cmp_dep_spec)
+    if has_lock {
+        if list_len(read lock_pkgs) != list_len(read man.deps) {
+            CliUtil.eprintln("lockfile integrity mismatch: dependencies changed; run rain lock")
+            return err(1)
+        }
+        var ci = 0
+        while ci < list_len(read man.deps) {
+            if find_lock_entry(read lock_pkgs, read man.deps[ci].name) < 0 {
+                CliUtil.eprintln("lockfile integrity mismatch: dependencies changed; run rain lock")
+                return err(1)
+            }
+            ci += 1
+        }
+    }
+    var out = try list_new(DepRecord, list_len(read man.deps) + 1)
+    var i = 0
+    while i < list_len(read man.deps) {
+        let dname = try bytes_clone(read man.deps[i].name)
+        var source: Bytes = ""
+        var dep_dir: Bytes = ""
+        var sha: Bytes = ""
+        if not man.deps[i].is_git {
+            source = try CliUtil.concat2("path:", read man.deps[i].path)
+            if has_lock {
+                let lidx = find_lock_entry(read lock_pkgs, read dname)
+                if lidx < 0 or lidx >= list_len(read lock_pkgs) or not bytes_eq(read source, read lock_pkgs[lidx].source) {
+                    match CliUtil.concat3("lockfile integrity mismatch for dependency '", read dname, "'") {
+                        ok(m) => {
+                            CliUtil.eprintln(read m)
+                        }
+                        err(_) => {
+                        }
+                    }
+                    return err(1)
+                }
+            }
+            let joined = try CliUtil.path_join(read mdir_abs, read man.deps[i].path)
+            dep_dir = try CliUtil.path_abs(read joined)
+            if CliUtil.path_is_relative_to(read mdir_abs, read dep_dir) {
+                match CliUtil.concat3("dependency '", read dname, "' cannot contain its own consumer") {
+                    ok(m) => {
+                        CliUtil.eprintln(read m)
+                    }
+                    err(_) => {
+                    }
+                }
+                return err(1)
+            }
+            sha = try hash_pkg_tree(read dep_dir)
+        } else {
+            let rev_low = try CliUtil.bytes_to_lower(read man.deps[i].rev)
+            let base_src = try CliUtil.concat3("git:", read man.deps[i].git, "#")
+            let s1 = try CliUtil.concat2(read base_src, read rev_low)
+            var sub_clean: Bytes = ""
+            if man.deps[i].has_subdir {
+                sub_clean = try validate_pkg_subdir(read dname, read man.deps[i].subdir)
+                source = try CliUtil.concat3(read s1, ":", read sub_clean)
+            } else {
+                source = s1
+            }
+            if has_lock {
+                let lidx = find_lock_entry(read lock_pkgs, read dname)
+                if lidx < 0 or lidx >= list_len(read lock_pkgs) or not bytes_eq(read source, read lock_pkgs[lidx].source) {
+                    match CliUtil.concat3("lockfile integrity mismatch for dependency '", read dname, "'") {
+                        ok(m) => {
+                            CliUtil.eprintln(read m)
+                        }
+                        err(_) => {
+                        }
+                    }
+                    return err(1)
+                }
+            }
+            let fetched = try fetch_git_pkg(read man.deps[i].git, read man.deps[i].rev, read root_cache)
+            if man.deps[i].has_subdir {
+                dep_dir = try resolve_pkg_subdir(read fetched.dir, read dname, read sub_clean)
+                sha = try hash_pkg_tree(read dep_dir)
+            } else {
+                dep_dir = fetched.dir
+                sha = fetched.sha256
+            }
+        }
+        if has_lock {
+            let lidx = find_lock_entry(read lock_pkgs, read dname)
+            if lidx < 0 or lidx >= list_len(read lock_pkgs) or not bytes_eq(read sha, read lock_pkgs[lidx].sha256) {
+                match CliUtil.concat3("lockfile integrity mismatch for dependency '", read dname, "'") {
+                    ok(m) => {
+                        CliUtil.eprintln(read m)
+                    }
+                    err(_) => {
+                    }
+                }
+                return err(1)
+            }
+        }
+        _ = try list_push(inout out, DepRecord { name: dname, dir: dep_dir, source: source, sha256: sha })
+        i += 1
+    }
+    return ok(out)
+}
+
+pub fn write_lockfile(manifest_dir: read Bytes, root_cache: read Bytes) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    let mdir_abs = try CliUtil.path_abs(read manifest_dir)
+    let recs = try resolve_manifest_deps(read mdir_abs, read root_cache, false, false)
+    var pending = try list_new(Bytes, 8)
+    var seen = try set_new(Bytes, 8)
+    _ = try set_add(inout seen, read mdir_abs)
+    var i = 0
+    while i < list_len(read recs) {
+        _ = try list_push(inout pending, try bytes_clone(read recs[i].dir))
+        i += 1
+    }
+    var pi = 0
+    while pi < list_len(read pending) {
+        let dep = try bytes_clone(read pending[pi])
+        pi += 1
+        let dtoml = try CliUtil.path_join(read dep, "rain.toml")
+        if not set_has(read seen, read dep) and CliUtil.is_file(read dtoml) {
+            _ = try set_add(inout seen, read dep)
+            let children = try resolve_manifest_deps(read dep, read root_cache, true, true)
+            var ci = 0
+            while ci < list_len(read children) {
+                _ = try list_push(inout pending, try bytes_clone(read children[ci].dir))
+                ci += 1
+            }
+        }
+    }
+    var b = try buf_new(256)
+    try buf_append_slice(inout b, str_slice("version = 1\n\n"))
+    i = 0
+    while i < list_len(read recs) {
+        try buf_append_slice(inout b, str_slice("[[package]]\nname = "))
+        try CliUtil.append_json_str(inout b, read recs[i].name)
+        try buf_append_slice(inout b, str_slice("\nsource = "))
+        try CliUtil.append_json_str(inout b, read recs[i].source)
+        try buf_append_slice(inout b, str_slice("\nsha256 = \""))
+        try buf_append_bytes(inout b, read recs[i].sha256)
+        try buf_append_slice(inout b, str_slice("\"\n\n"))
+        i += 1
+    }
+    let lock_path = try CliUtil.path_join(read mdir_abs, "rain.lock")
+    let out_b = try CliUtil.buf_to_bytes(read b)
+    try CliUtil.write_file_atomic(read lock_path, read out_b, 420)
+    return ok(lock_path)
+}
+
+pub fn cmd_lock(layout: read RainLayout, args: read List(Bytes)) -> Int with Files, Env, Process, Stdio, Clock {
+    var target: Bytes = ""
+    if list_len(read args) > 0 {
+        target = match bytes_clone(read args[0]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+    } else {
+        target = match env_cwd() {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+    }
+    let direct_toml = match CliUtil.path_join(read target, "rain.toml") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var mdir: Bytes = ""
+    if CliUtil.is_file(read direct_toml) {
+        mdir = target
+    } else {
+        mdir = match find_manifest_dir(read target, read layout.share) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                match CliUtil.concat2("no rain.toml found near ", read target) {
+                    ok(m) => {
+                        CliUtil.eprintln(read m)
+                    }
+                    err(_) => {
+                    }
+                }
+                return 1
+            }
+        }
+    }
+    let lp = match write_lockfile(read mdir, read layout.cache_dir) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    _ = CliUtil.mkdir_p(read layout.cache_dir)
+    var empty_pin = match list_new(Bytes, 1) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    _ = CliCache.enforce_lru(read layout.cache_dir, read empty_pin)
+    match CliUtil.concat2("LOCKED ", read lp) {
+        ok(m) => {
+            CliUtil.println(read m)
+        }
+        err(_) => {
+        }
+    }
+    return 0
+}

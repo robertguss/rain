@@ -34,7 +34,11 @@ pub struct RainLock {
 
 fn skip_ws(src: read Bytes, pos: Int) -> Int {
     let n = bytes_len(read src)
-    var i = if pos < 0 { yield 0 } else { yield pos }
+    var i = if pos < 0 {
+        yield 0
+    } else {
+        yield pos
+    }
     while i >= 0 and i < n and (src[i] == 32 or src[i] == 9) {
         i += 1
     }
@@ -255,15 +259,7 @@ fn dep_from_inline(name: read Bytes, kv: read Map(Bytes, Bytes)) -> Result(DepSp
         if bytes_len(read p) == 0 {
             return err(1)
         }
-        return ok(DepSpec {
-            name: try bytes_clone(read name),
-            is_git: false,
-            path: p,
-            git: "",
-            rev: "",
-            has_subdir: false,
-            subdir: ""
-        })
+        return ok(DepSpec { name: try bytes_clone(read name), is_git: false, path: p, git: "", rev: "", has_subdir: false, subdir: "" })
     }
     if (cnt == 2 or cnt == 3) and map_has(read kv, "git") and map_has(read kv, "rev") {
         let g = try map_get(read kv, "git")
@@ -277,15 +273,7 @@ fn dep_from_inline(name: read Bytes, kv: read Map(Bytes, Bytes)) -> Result(DepSp
             sub = try map_get(read kv, "subdir")
             has_sub = true
         }
-        return ok(DepSpec {
-            name: try bytes_clone(read name),
-            is_git: true,
-            path: "",
-            git: g,
-            rev: r,
-            has_subdir: has_sub,
-            subdir: sub
-        })
+        return ok(DepSpec { name: try bytes_clone(read name), is_git: true, path: "", git: g, rev: r, has_subdir: has_sub, subdir: sub })
     }
     return err(1)
 }
@@ -318,7 +306,11 @@ pub fn parse_manifest(src: read Bytes) -> Result(RainManifest, Int) {
             end_ln += 1
         }
         let line = try CliUtil.bytes_sub(read src, pos, end_ln)
-        pos = if end_ln < n { yield end_ln + 1 } else { yield n }
+        pos = if end_ln < n {
+            yield end_ln + 1
+        } else {
+            yield n
+        }
         let ln_len = bytes_len(read line)
         var i = skip_ws_and_comment(read line, 0)
         if i < 0 or i >= ln_len {
@@ -396,15 +388,7 @@ pub fn parse_manifest(src: read Bytes) -> Result(RainManifest, Int) {
                 if find_dep_idx(read deps, read kr.val) >= 0 {
                     return err(1)
                 }
-                _ = try list_push(inout deps, DepSpec {
-                    name: kr.val,
-                    is_git: false,
-                    path: vr.val,
-                    git: "",
-                    rev: "",
-                    has_subdir: false,
-                    subdir: ""
-                })
+                _ = try list_push(inout deps, DepSpec { name: kr.val, is_git: false, path: vr.val, git: "", rev: "", has_subdir: false, subdir: "" })
             }
         } else if CliUtil.bytes_starts_with(read section, "dependencies.") {
             let dname = try CliUtil.bytes_sub(read section, 13, bytes_len(read section))
@@ -414,15 +398,7 @@ pub fn parse_manifest(src: read Bytes) -> Result(RainManifest, Int) {
             }
             var idx = find_dep_idx(read deps, read dname)
             if idx < 0 {
-                idx = try list_push(inout deps, DepSpec {
-                    name: dname,
-                    is_git: false,
-                    path: "",
-                    git: "",
-                    rev: "",
-                    has_subdir: false,
-                    subdir: ""
-                })
+                idx = try list_push(inout deps, DepSpec { name: dname, is_git: false, path: "", git: "", rev: "", has_subdir: false, subdir: "" })
             }
             if idx >= 0 and idx < list_len(read deps) {
                 if bytes_eq(read kr.val, "path") {
@@ -456,14 +432,7 @@ pub fn parse_manifest(src: read Bytes) -> Result(RainManifest, Int) {
         }
         di += 1
     }
-    return ok(RainManifest {
-        name: name,
-        version: version,
-        src_dir: src_dir,
-        has_entry: has_entry,
-        entry: entry,
-        deps: deps
-    })
+    return ok(RainManifest { name: name, version: version, src_dir: src_dir, has_entry: has_entry, entry: entry, deps: deps })
 }
 
 pub fn parse_lockfile(src: read Bytes) -> Result(RainLock, Int) {
@@ -484,7 +453,11 @@ pub fn parse_lockfile(src: read Bytes) -> Result(RainLock, Int) {
             end_ln += 1
         }
         let line = try CliUtil.bytes_sub(read src, pos, end_ln)
-        pos = if end_ln < n { yield end_ln + 1 } else { yield n }
+        pos = if end_ln < n {
+            yield end_ln + 1
+        } else {
+            yield n
+        }
         let ln_len = bytes_len(read line)
         var i = skip_ws_and_comment(read line, 0)
         if i < 0 or i >= ln_len {
@@ -510,11 +483,7 @@ pub fn parse_lockfile(src: read Bytes) -> Result(RainLock, Int) {
                 if not has_n or not has_s or not has_h {
                     return err(1)
                 }
-                _ = try list_push(inout pkgs, LockEntry {
-                    name: cur_name,
-                    source: cur_source,
-                    sha256: cur_sha
-                })
+                _ = try list_push(inout pkgs, LockEntry { name: cur_name, source: cur_source, sha256: cur_sha })
                 cur_name = ""
                 cur_source = ""
                 cur_sha = ""
@@ -538,15 +507,14 @@ pub fn parse_lockfile(src: read Bytes) -> Result(RainLock, Int) {
             if not bytes_eq(read kr.val, "version") {
                 return err(1)
             }
-            let end_val = skip_ws_and_comment(read line, i)
             var j = i
-            while j >= 0 and j < ln_len and j < end_val and line[j] >= 48 and line[j] <= 57 {
+            while j >= 0 and j < ln_len and line[j] >= 48 and line[j] <= 57 {
                 j += 1
             }
-            if j == i or skip_ws_and_comment(read line, j) < ln_len {
+            if j <= i or skip_ws_and_comment(read line, j) < ln_len {
                 return err(1)
             }
-            let vs = try bytes_slice(read line, i, j)
+            let vs = try bytes_slice(read line, i, j - i)
             version = try slice_parse_int(vs)
         } else {
             let vr = try parse_string(read line, i)
@@ -580,11 +548,7 @@ pub fn parse_lockfile(src: read Bytes) -> Result(RainLock, Int) {
         if not has_n or not has_s or not has_h {
             return err(1)
         }
-        _ = try list_push(inout pkgs, LockEntry {
-            name: cur_name,
-            source: cur_source,
-            sha256: cur_sha
-        })
+        _ = try list_push(inout pkgs, LockEntry { name: cur_name, source: cur_source, sha256: cur_sha })
     }
     if version != 1 {
         return err(1)

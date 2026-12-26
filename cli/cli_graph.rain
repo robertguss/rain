@@ -1,0 +1,827 @@
+module CliGraph
+
+import CliCache
+import CliLayout
+import CliPkg
+import CliToml
+import CliUtil
+import std.Json
+import std.Str
+
+pub struct ModuleEdge {
+    mod_path: Bytes,
+    deps: List(Bytes)
+}
+
+pub struct ModuleGraph {
+    order: List(Bytes),
+    edges: List(ModuleEdge)
+}
+
+pub struct IfaceEntry {
+    mod_path: Bytes,
+    iface_path: Bytes,
+    iface_hash: Bytes
+}
+
+fn is_lower_ident_start(c: Int) -> Bool {
+    return c >= 97 and c <= 122
+}
+
+fn is_lower_ident_char(c: Int) -> Bool {
+    return (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+}
+
+fn is_upper_ident_start(c: Int) -> Bool {
+    return c >= 65 and c <= 90
+}
+
+fn is_ident_char(c: Int) -> Bool {
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+}
+
+fn valid_import_spec(s: read Bytes) -> Bool {
+    let segs = match CliUtil.split_byte(read s, 46) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return false
+        }
+    }
+    let cnt = list_len(read segs)
+    if cnt < 1 {
+        return false
+    }
+    var i = 0
+    while i < cnt - 1 and i < list_len(read segs) {
+        let seg = match bytes_clone(read segs[i]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return false
+            }
+        }
+        let sn = bytes_len(read seg)
+        if sn == 0 or not is_lower_ident_start(seg[0]) {
+            return false
+        }
+        var j = 1
+        while j < sn {
+            if not is_lower_ident_char(seg[j]) {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let last_idx = cnt - 1
+    if last_idx < 0 or last_idx >= list_len(read segs) {
+        return false
+    }
+    let last = match bytes_clone(read segs[last_idx]) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return false
+        }
+    }
+    let ln = bytes_len(read last)
+    if ln == 0 or not is_upper_ident_start(last[0]) {
+        return false
+    }
+    var k = 1
+    while k < ln {
+        if not is_ident_char(last[k]) {
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+pub fn parse_imports_text(text: read Bytes) -> Result(List(Bytes), Int) {
+    let cleaned = try CliUtil.strip_line_comments(read text)
+    var out = try list_new(Bytes, 8)
+    let n = bytes_len(read cleaned)
+    var pos = 0
+    while pos < n {
+        var end_ln = pos
+        while end_ln < n and cleaned[end_ln] != 10 {
+            end_ln += 1
+        }
+        let line = try CliUtil.bytes_sub(read cleaned, pos, end_ln)
+        pos = if end_ln < n {
+            yield end_ln + 1
+        } else {
+            yield n
+        }
+        let trimmed = try CliUtil.bytes_trim(read line)
+        let tn = bytes_len(read trimmed)
+        if tn >= 8 and CliUtil.bytes_starts_with(read trimmed, "import") {
+            if trimmed[6] == 32 or trimmed[6] == 9 {
+                let rest = try CliUtil.bytes_sub(read trimmed, 7, tn)
+                let mod_s = try CliUtil.bytes_trim(read rest)
+                if valid_import_spec(read mod_s) {
+                    _ = try list_push(inout out, take mod_s)
+                }
+            }
+        }
+    }
+    return ok(out)
+}
+
+pub fn parse_imports(src_path: read Bytes) -> Result(List(Bytes), Int) with Files, Stdio {
+    if not CliUtil.is_file(read src_path) {
+        match CliUtil.concat3("rain: cannot read '", read src_path, "' as UTF-8 Rain source: not a regular file") {
+            ok(m) => {
+                CliUtil.eprintln(read m)
+            }
+            err(_) => {
+            }
+        }
+        return err(1)
+    }
+    let raw = match file_read(read src_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            match CliUtil.concat3("rain: cannot read '", read src_path, "' as UTF-8 Rain source") {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return err(1)
+        }
+    }
+    return parse_imports_text(read raw)
+}
+
+fn camel_to_snake(name: read Bytes) -> Result(Bytes, Int) {
+    let n = bytes_len(read name)
+    var b = try buf_new(n + 8)
+    var i = 0
+    while i < n {
+        let c = name[i]
+        if c >= 65 and c <= 90 {
+            if i > 0 {
+                try buf_push_byte(inout b, 95)
+            }
+            try buf_push_byte(inout b, c + 32)
+        } else {
+            try buf_push_byte(inout b, c)
+        }
+        i += 1
+    }
+    return CliUtil.buf_to_bytes(read b)
+}
+
+pub fn find_mod_in_dir(search_dir: read Bytes, mod_name: read Bytes) -> Result(Bytes, Int) with Files {
+    let snake = try camel_to_snake(read mod_name)
+    let c1_nm = try CliUtil.concat2(read snake, ".rain")
+    let c1 = try CliUtil.path_join(read search_dir, read c1_nm)
+    if CliUtil.is_file(read c1) {
+        return ok(c1)
+    }
+    let low = try CliUtil.bytes_to_lower(read mod_name)
+    let c2_nm = try CliUtil.concat2(read low, ".rain")
+    let c2 = try CliUtil.path_join(read search_dir, read c2_nm)
+    if CliUtil.is_file(read c2) {
+        return ok(c2)
+    }
+    let c3_nm = try CliUtil.concat2(read mod_name, ".rain")
+    let c3 = try CliUtil.path_join(read search_dir, read c3_nm)
+    if CliUtil.is_file(read c3) {
+        return ok(c3)
+    }
+    return ok(c1)
+}
+
+fn find_dep_dir(deps: read List(DepRecord), pkg: read Bytes) -> Result(Bytes, Int) {
+    var i = 0
+    while i < list_len(read deps) {
+        if bytes_eq(read deps[i].name, read pkg) {
+            return bytes_clone(read deps[i].dir)
+        }
+        i += 1
+    }
+    return err(1)
+}
+
+pub fn resolve_module_path(layout: read RainLayout, base_dir: read Bytes, raw_imp: read Bytes, deps: read List(DepRecord), project_src: read Bytes) -> Result(Bytes, Int) with Files, Env, Stdio {
+    if not CliUtil.bytes_contains(read raw_imp, ".") {
+        let cand = try find_mod_in_dir(read base_dir, read raw_imp)
+        if CliUtil.is_file(read cand) or bytes_len(read project_src) == 0 {
+            return ok(cand)
+        }
+        let rcand = try find_mod_in_dir(read project_src, read raw_imp)
+        if CliUtil.is_file(read rcand) {
+            return ok(rcand)
+        }
+        return ok(cand)
+    }
+    let parts = try CliUtil.split_byte(read raw_imp, 46)
+    let plen = list_len(read parts)
+    if plen < 2 {
+        return err(1)
+    }
+    let last_i = plen - 1
+    if last_i < 0 or last_i >= list_len(read parts) {
+        return err(1)
+    }
+    let pkg = try bytes_clone(read parts[0])
+    let mod_name = try bytes_clone(read parts[last_i])
+    if bytes_eq(read pkg, "std") {
+        var rdir = try bytes_clone(read layout.std_dir)
+        var i = 1
+        while i < last_i {
+            rdir = try CliUtil.path_join(read rdir, read parts[i])
+            i += 1
+        }
+        return find_mod_in_dir(read rdir, read mod_name)
+    }
+    match find_dep_dir(read deps, read pkg) {
+        ok(dep_root) => {
+            var cand_roots = try list_new(Bytes, 4)
+            _ = try list_push(inout cand_roots, try bytes_clone(read dep_root))
+            let dep_toml = try CliUtil.path_join(read dep_root, "rain.toml")
+            if CliUtil.is_file(read dep_toml) {
+                let raw_t = try file_read(read dep_toml)
+                let dm = match CliToml.parse_manifest(read raw_t) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        match CliUtil.concat2("invalid rain.toml at ", read dep_toml) {
+                            ok(m) => {
+                                CliUtil.eprintln(read m)
+                            }
+                            err(_) => {
+                            }
+                        }
+                        return err(1)
+                    }
+                }
+                if bytes_len(read dm.src_dir) > 0 {
+                    let s1 = try CliUtil.path_join(read dep_root, read dm.src_dir)
+                    let sdir = try CliUtil.path_abs(read s1)
+                    if not CliUtil.path_is_relative_to(read sdir, read dep_root) {
+                        CliUtil.eprintln("package src_dir must be inside the dependency")
+                        return err(1)
+                    }
+                    _ = try list_push(inout cand_roots, take sdir)
+                }
+            }
+            _ = try list_push(inout cand_roots, try CliUtil.path_join(read dep_root, "src"))
+            var ri = 0
+            while ri < list_len(read cand_roots) {
+                var cdir = try bytes_clone(read cand_roots[ri])
+                var si = 1
+                while si < last_i {
+                    cdir = try CliUtil.path_join(read cdir, read parts[si])
+                    si += 1
+                }
+                let hit = try find_mod_in_dir(read cdir, read mod_name)
+                if CliUtil.is_file(read hit) {
+                    return ok(hit)
+                }
+                ri += 1
+            }
+            let last_r = list_len(read cand_roots) - 1
+            if last_r >= 0 and last_r < list_len(read cand_roots) {
+                var ldir = try bytes_clone(read cand_roots[last_r])
+                var si = 1
+                while si < last_i {
+                    ldir = try CliUtil.path_join(read ldir, read parts[si])
+                    si += 1
+                }
+                return find_mod_in_dir(read ldir, read mod_name)
+            }
+            return err(1)
+        }
+        err(_) => {
+        }
+    }
+    var rdir = try bytes_clone(read base_dir)
+    var i = 0
+    while i < last_i {
+        rdir = try CliUtil.path_join(read rdir, read parts[i])
+        i += 1
+    }
+    let cand = try find_mod_in_dir(read rdir, read mod_name)
+    if CliUtil.is_file(read cand) or bytes_len(read project_src) == 0 {
+        return ok(cand)
+    }
+    var pdir = try bytes_clone(read project_src)
+    i = 0
+    while i < last_i {
+        pdir = try CliUtil.path_join(read pdir, read parts[i])
+        i += 1
+    }
+    let rcand = try find_mod_in_dir(read pdir, read mod_name)
+    if CliUtil.is_file(read rcand) {
+        return ok(rcand)
+    }
+    return ok(cand)
+}
+
+pub fn module_project_src(layout: read RainLayout, mod_path: read Bytes, entry_dir: read Bytes) -> Result(Bytes, Int) with Files, Env {
+    let rp = try CliUtil.path_abs(read mod_path)
+    let rpar = try CliUtil.path_dirname(read rp)
+    match CliPkg.find_manifest_dir(read rpar, read layout.share) {
+        ok(mdir) => {
+            let ps = try CliPkg.project_src_dir(read mdir)
+            if CliUtil.path_is_relative_to(read rp, read ps) {
+                return ok(ps)
+            }
+            let mabs = try CliUtil.path_abs(read mdir)
+            if CliUtil.path_is_relative_to(read rp, read mabs) {
+                return ok(mabs)
+            }
+        }
+        err(_) => {
+        }
+    }
+    let ed = try CliUtil.path_abs(read entry_dir)
+    if CliUtil.path_is_relative_to(read rp, read ed) {
+        return ok(ed)
+    }
+    return ok("")
+}
+
+struct ManifestDepsCache {
+    mdir: Bytes,
+    deps: List(DepRecord)
+}
+
+fn clone_dep_records(src: read List(DepRecord)) -> Result(List(DepRecord), Int) {
+    var cp = try list_new(DepRecord, list_len(read src) + 1)
+    var j = 0
+    while j < list_len(read src) {
+        _ = try list_push(inout cp, DepRecord { name: try bytes_clone(read src[j].name), dir: try bytes_clone(read src[j].dir), source: try bytes_clone(read src[j].source), sha256: try bytes_clone(read src[j].sha256) })
+        j += 1
+    }
+    return ok(cp)
+}
+
+fn load_dir_deps(layout: read RainLayout, directory: read Bytes, root_manifest: read Bytes, locked: Bool, cache: inout List(ManifestDepsCache)) -> Result(List(DepRecord), Int) with Files, Env, Process, Stdio, Clock {
+    let mdir = match CliPkg.find_manifest_dir(read directory, read layout.share) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return list_new(DepRecord, 1)
+        }
+    }
+    var i = 0
+    while i < list_len(read cache) {
+        if bytes_eq(read cache[i].mdir, read mdir) {
+            return clone_dep_records(read cache[i].deps)
+        }
+        i += 1
+    }
+    let req_lock = locked and not bytes_eq(read mdir, read root_manifest)
+    let recs = try CliPkg.resolve_manifest_deps(read mdir, read layout.cache_dir, true, req_lock)
+    var stored = try list_new(DepRecord, list_len(read recs) + 1)
+    i = 0
+    while i < list_len(read recs) {
+        _ = try list_push(inout stored, DepRecord { name: try bytes_clone(read recs[i].name), dir: try bytes_clone(read recs[i].dir), source: try bytes_clone(read recs[i].source), sha256: try bytes_clone(read recs[i].sha256) })
+        i += 1
+    }
+    _ = try list_push(inout cache, ManifestDepsCache { mdir: mdir, deps: stored })
+    return ok(recs)
+}
+
+fn merge_dep_lists(base: read List(DepRecord), extra: read List(DepRecord)) -> Result(List(DepRecord), Int) {
+    var out = try list_new(DepRecord, list_len(read base) + list_len(read extra) + 1)
+    var i = 0
+    while i < list_len(read base) {
+        _ = try list_push(inout out, DepRecord { name: try bytes_clone(read base[i].name), dir: try bytes_clone(read base[i].dir), source: try bytes_clone(read base[i].source), sha256: try bytes_clone(read base[i].sha256) })
+        i += 1
+    }
+    i = 0
+    while i < list_len(read extra) {
+        var found = false
+        var j = 0
+        while j < list_len(read out) {
+            if bytes_eq(read out[j].name, read extra[i].name) {
+                out[j].dir = try bytes_clone(read extra[i].dir)
+                out[j].source = try bytes_clone(read extra[i].source)
+                out[j].sha256 = try bytes_clone(read extra[i].sha256)
+                found = true
+                break
+            }
+            j += 1
+        }
+        if not found {
+            _ = try list_push(inout out, DepRecord { name: try bytes_clone(read extra[i].name), dir: try bytes_clone(read extra[i].dir), source: try bytes_clone(read extra[i].source), sha256: try bytes_clone(read extra[i].sha256) })
+        }
+        i += 1
+    }
+    return ok(out)
+}
+
+fn visit_module(layout: read RainLayout, p: read Bytes, base_dir: read Bytes, root_manifest: read Bytes, locked: Bool, root_deps: read List(DepRecord), allow_missing: Bool, buffers: read Map(Bytes, Bytes), has_buffers: Bool, depth: Int, mcache: inout List(ManifestDepsCache), visited: inout Set(Bytes), active: inout Set(Bytes), order: inout List(Bytes), edges: inout List(ModuleEdge)) -> Result(Unit, Int) with Files, Env, Process, Stdio, Clock {
+    if depth > 64 {
+        CliUtil.eprintln("cyclic module import depth exceeded")
+        return err(1)
+    }
+    let rp = try CliUtil.path_abs(read p)
+    if set_has(read active, read rp) {
+        let bn = try CliUtil.path_basename(read rp)
+        match CliUtil.concat2("cyclic module import involving ", read bn) {
+            ok(m) => {
+                CliUtil.eprintln(read m)
+            }
+            err(_) => {
+            }
+        }
+        return err(1)
+    }
+    if set_has(read visited, read rp) {
+        return ok(())
+    }
+    _ = try set_add(inout active, read rp)
+    let rpar = try CliUtil.path_dirname(read rp)
+    let dir_deps = try load_dir_deps(read layout, read rpar, read root_manifest, locked, inout mcache)
+    let local_deps = try merge_dep_lists(read root_deps, read dir_deps)
+    var imps = try list_new(Bytes, 1)
+    if has_buffers and map_has(read buffers, read rp) {
+        let txt = try map_get(read buffers, read rp)
+        imps = try parse_imports_text(read txt)
+    } else {
+        imps = try parse_imports(read rp)
+    }
+    let mod_src = try module_project_src(read layout, read rp, read base_dir)
+    var mod_deps = try list_new(Bytes, list_len(read imps) + 1)
+    var i = 0
+    while i < list_len(read imps) {
+        let dp0 = try resolve_module_path(read layout, read rpar, read imps[i], read local_deps, read mod_src)
+        let dp = try CliUtil.path_abs(read dp0)
+        let exists_here = CliUtil.is_file(read dp) or (has_buffers and map_has(read buffers, read dp))
+        if not exists_here {
+            if not allow_missing {
+                var b = try buf_new(128)
+                try buf_append_bytes(inout b, read rp)
+                try buf_append_slice(inout b, str_slice(": import error: module '"))
+                try buf_append_bytes(inout b, read imps[i])
+                try buf_append_slice(inout b, str_slice("' not found (expected "))
+                try buf_append_bytes(inout b, read dp)
+                try buf_push_byte(inout b, 41)
+                let msg = try CliUtil.buf_to_bytes(read b)
+                CliUtil.eprintln(read msg)
+                _ = set_remove(inout active, read rp)
+                return err(1)
+            }
+        } else {
+            _ = try list_push(inout mod_deps, try bytes_clone(read dp))
+            try visit_module(read layout, read dp, read base_dir, read root_manifest, locked, read root_deps, allow_missing, read buffers, has_buffers, depth + 1, inout mcache, inout visited, inout active, inout order, inout edges)
+        }
+        i += 1
+    }
+    _ = set_remove(inout active, read rp)
+    _ = try set_add(inout visited, read rp)
+    _ = try list_push(inout edges, ModuleEdge { mod_path: try bytes_clone(read rp), deps: mod_deps })
+    _ = try list_push(inout order, take rp)
+    return ok(())
+}
+
+pub fn collect_module_order_with_buffers(layout: read RainLayout, entry: read Bytes, allow_missing: Bool, buffers: read Map(Bytes, Bytes), has_buffers: Bool) -> Result(ModuleGraph, Int) with Files, Env, Process, Stdio, Clock {
+    let ep = try CliUtil.path_abs(read entry)
+    let base_dir = try CliUtil.path_dirname(read ep)
+    var root_manifest: Bytes = ""
+    var locked = false
+    match CliPkg.find_manifest_dir(read base_dir, read layout.share) {
+        ok(rm) => {
+            let lkp = try CliUtil.path_join(read rm, "rain.lock")
+            locked = CliUtil.is_file(read lkp)
+            root_manifest = rm
+        }
+        err(_) => {
+        }
+    }
+    var mcache = try list_new(ManifestDepsCache, 8)
+    let root_deps = try load_dir_deps(read layout, read base_dir, read root_manifest, locked, inout mcache)
+    var visited = try set_new(Bytes, 16)
+    var active = try set_new(Bytes, 8)
+    var order = try list_new(Bytes, 16)
+    var edges = try list_new(ModuleEdge, 16)
+    try visit_module(read layout, read ep, read base_dir, read root_manifest, locked, read root_deps, allow_missing, read buffers, has_buffers, 0, inout mcache, inout visited, inout active, inout order, inout edges)
+    return ok(ModuleGraph { order: order, edges: edges })
+}
+
+pub fn collect_module_order(layout: read RainLayout, entry: read Bytes, allow_missing: Bool) -> Result(ModuleGraph, Int) with Files, Env, Process, Stdio, Clock {
+    let empty_bufs = try map_new(Bytes, Bytes, 1)
+    return collect_module_order_with_buffers(read layout, read entry, allow_missing, read empty_bufs, false)
+}
+
+fn find_edge_idx(edges: read List(ModuleEdge), mod_path: read Bytes) -> Int {
+    var i = 0
+    while i < list_len(read edges) {
+        if bytes_eq(read edges[i].mod_path, read mod_path) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn clone_bytes_list(src: read List(Bytes)) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, list_len(read src) + 1)
+    var i = 0
+    while i < list_len(read src) {
+        _ = try list_push(inout out, try bytes_clone(read src[i]))
+        i += 1
+    }
+    return ok(out)
+}
+
+fn walk_trans_deps(edges: read List(ModuleEdge), cur: read Bytes, depth: Int, seen: inout Set(Bytes), out: inout List(Bytes)) -> Result(Unit, Int) {
+    if depth > 64 {
+        return ok(())
+    }
+    let idx = find_edge_idx(read edges, read cur)
+    if idx < 0 or idx >= list_len(read edges) {
+        return ok(())
+    }
+    let cur_deps = try clone_bytes_list(read edges[idx].deps)
+    var i = 0
+    while i < list_len(read cur_deps) {
+        let d = try bytes_clone(read cur_deps[i])
+        if not set_has(read seen, read d) {
+            _ = try set_add(inout seen, read d)
+            try walk_trans_deps(read edges, read d, depth + 1, inout seen, inout out)
+            _ = try list_push(inout out, take d)
+        }
+        i += 1
+    }
+    return ok(())
+}
+
+pub fn transitive_deps(graph: read ModuleGraph, mod_path: read Bytes) -> Result(List(Bytes), Int) {
+    var seen = try set_new(Bytes, 16)
+    var out = try list_new(Bytes, 16)
+    try walk_trans_deps(read graph.edges, read mod_path, 0, inout seen, inout out)
+    return ok(out)
+}
+
+pub fn parse_json_str_list(raw: read Bytes) -> Result(List(Bytes), Int) {
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let r = Json.root_idx(read doc)
+        let n = try map_err(Json.arr_len(read doc, r), |_| => 1)
+        if n < 0 or n > 1000000 {
+            return err(1)
+        }
+        var out = try list_new(Bytes, n + 1)
+        var i = 0
+        while i < n {
+            let eidx = try map_err(Json.arr_get(read doc, r, i), |_| => 1)
+            match try map_err(Json.get_node(read doc, eidx), |_| => 1) {
+                JsonVal.JStr(s) => {
+                    _ = try list_push(inout out, take s)
+                }
+                _ => {
+                    return err(1)
+                }
+            }
+            i += 1
+        }
+        return ok(out)
+    } close Json.free_doc(take doc)
+}
+
+pub fn encode_json_str_list(xs: read List(Bytes)) -> Result(Bytes, Int) {
+    var b = try buf_new(128)
+    try buf_push_byte(inout b, 91)
+    var i = 0
+    while i < list_len(read xs) {
+        if i > 0 {
+            try buf_push_byte(inout b, 44)
+        }
+        try CliUtil.append_json_str(inout b, read xs[i])
+        i += 1
+    }
+    try buf_push_byte(inout b, 93)
+    return CliUtil.buf_to_bytes(read b)
+}
+
+pub fn scan_ffi_externs(rainc: read Bytes, mod_path: read Bytes, cache_dir: read Bytes, pinned: inout List(Bytes)) -> Result(List(Bytes), Int) with Files, Env, Process, Stdio, Clock {
+    let iface_dir = try CliUtil.path_join(read cache_dir, "ifaces")
+    try CliUtil.mkdir_p(read iface_dir)
+    var parts = try list_new(Bytes, 3)
+    _ = try list_push(inout parts, "ffi-syms-v1")
+    _ = try list_push(inout parts, try CliCache.rainc_cache_tag(read rainc))
+    _ = try list_push(inout parts, try file_read(read mod_path))
+    let h = try CliUtil.hash_parts(read parts)
+    let fkey = try CliUtil.bytes_sub(read h, 0, 24)
+    let fname = try CliUtil.concat3("ffi_", read fkey, ".json")
+    let fpath = try CliUtil.path_join(read iface_dir, read fname)
+    _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("ifaces/", read fname))
+    if CliUtil.is_file(read fpath) {
+        match file_read(read fpath) {
+            ok(raw) => {
+                match parse_json_str_list(read raw) {
+                    ok(syms) => {
+                        return ok(syms)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+    var args = try list_new(Bytes, 2)
+    _ = try list_push(inout args, "ffi-symbols")
+    _ = try list_push(inout args, try bytes_clone(read mod_path))
+    var opts = try list_new(Bytes, 1)
+    var ob = try buf_new(128)
+    var eb = try buf_new(128)
+    let rc = try proc_run_ex(read rainc, read args, read opts, "", inout ob, inout eb)
+    if rc != 0 {
+        let es = try CliUtil.buf_to_bytes(read eb)
+        let os = try CliUtil.buf_to_bytes(read ob)
+        CliUtil.eprint_raw(read es)
+        CliUtil.print_raw(read os)
+        return err(rc)
+    }
+    let out_raw = try CliUtil.buf_to_bytes(read ob)
+    let syms = try parse_json_str_list(read out_raw)
+    let enc = try encode_json_str_list(read syms)
+    try CliUtil.write_file_atomic(read fpath, read enc, 0)
+    return ok(syms)
+}
+
+pub fn scan_export_symbols(rainc: read Bytes, mod_path: read Bytes) -> Result(List(Bytes), Int) with Process, Stdio {
+    var args = try list_new(Bytes, 2)
+    _ = try list_push(inout args, "export-symbols")
+    _ = try list_push(inout args, try bytes_clone(read mod_path))
+    var opts = try list_new(Bytes, 1)
+    var ob = try buf_new(128)
+    var eb = try buf_new(128)
+    let rc = try proc_run_ex(read rainc, read args, read opts, "", inout ob, inout eb)
+    if rc != 0 {
+        let es = try CliUtil.buf_to_bytes(read eb)
+        let os = try CliUtil.buf_to_bytes(read ob)
+        CliUtil.eprint_raw(read es)
+        CliUtil.print_raw(read os)
+        return err(rc)
+    }
+    let out_raw = try CliUtil.buf_to_bytes(read ob)
+    return parse_json_str_list(read out_raw)
+}
+
+pub fn ensure_iface(rainc: read Bytes, cache_dir: read Bytes, mod_path: read Bytes, dep_ifaces: read List(IfaceEntry), forbid_comments: Bool, debug_lines: Bool, as_json: Bool, pinned: inout List(Bytes)) -> Result(IfaceEntry, Int) with Files, Env, Process, Stdio, Clock {
+    let iface_dir = try CliUtil.path_join(read cache_dir, "ifaces")
+    try CliUtil.mkdir_p(read iface_dir)
+    let mod_bytes = try file_read(read mod_path)
+    let rtag = try CliCache.rainc_cache_tag(read rainc)
+    var sparts = try list_new(Bytes, list_len(read dep_ifaces) + 6)
+    _ = try list_push(inout sparts, "iface-map-v1")
+    _ = try list_push(inout sparts, take rtag)
+    let dl_tag = if debug_lines {
+        yield "1"
+    } else {
+        yield "0"
+    }
+    let fc_tag = if forbid_comments {
+        yield "1"
+    } else {
+        yield "0"
+    }
+    _ = try list_push(inout sparts, take dl_tag)
+    _ = try list_push(inout sparts, take fc_tag)
+    _ = try list_push(inout sparts, take mod_bytes)
+    if debug_lines {
+        _ = try list_push(inout sparts, try CliUtil.path_abs(read mod_path))
+    }
+    var i = 0
+    while i < list_len(read dep_ifaces) {
+        _ = try list_push(inout sparts, try bytes_clone(read dep_ifaces[i].iface_hash))
+        i += 1
+    }
+    let mh = try CliUtil.hash_parts(read sparts)
+    let m24 = try CliUtil.bytes_sub(read mh, 0, 24)
+    let map_name = try CliUtil.concat3("map_", read m24, ".txt")
+    let map_path = try CliUtil.path_join(read iface_dir, read map_name)
+    if CliUtil.is_file(read map_path) {
+        let craw = try file_read(read map_path)
+        let chash = try CliUtil.bytes_trim(read craw)
+        if bytes_len(read chash) >= 24 {
+            let c24 = try CliUtil.bytes_sub(read chash, 0, 24)
+            let cname = try CliUtil.concat2(read c24, ".raini")
+            let ciface = try CliUtil.path_join(read iface_dir, read cname)
+            if CliUtil.is_file(read ciface) {
+                _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("ifaces/", read cname))
+                _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("ifaces/", read map_name))
+                return ok(IfaceEntry { mod_path: try bytes_clone(read mod_path), iface_path: ciface, iface_hash: chash })
+            }
+        }
+    }
+    var cmd = try list_new(Bytes, list_len(read dep_ifaces) * 2 + 6)
+    _ = try list_push(inout cmd, "iface")
+    if debug_lines {
+        _ = try list_push(inout cmd, "--emit-lines")
+    }
+    if forbid_comments {
+        _ = try list_push(inout cmd, "--forbid-comments")
+    }
+    i = 0
+    while i < list_len(read dep_ifaces) {
+        _ = try list_push(inout cmd, "-I")
+        _ = try list_push(inout cmd, try bytes_clone(read dep_ifaces[i].iface_path))
+        i += 1
+    }
+    _ = try list_push(inout cmd, try bytes_clone(read mod_path))
+    var opts = try list_new(Bytes, 1)
+    var ob = try buf_new(512)
+    var eb = try buf_new(256)
+    let rc = try proc_run_ex(read rainc, read cmd, read opts, "", inout ob, inout eb)
+    if rc != 0 {
+        if as_json {
+            var jcmd = try list_new(Bytes, list_len(read cmd) + 2)
+            _ = try list_push(inout jcmd, "iface")
+            _ = try list_push(inout jcmd, "--json")
+            var ji = 1
+            while ji < list_len(read cmd) {
+                _ = try list_push(inout jcmd, try bytes_clone(read cmd[ji]))
+                ji += 1
+            }
+            var job = try buf_new(256)
+            var jeb = try buf_new(256)
+            _ = proc_run_ex(read rainc, read jcmd, read opts, "", inout job, inout jeb)
+            let jos = try CliUtil.buf_to_bytes(read job)
+            let jtr = try CliUtil.bytes_trim(read jos)
+            if CliUtil.bytes_starts_with(read jtr, "{") {
+                CliUtil.print_raw(read jos)
+            } else {
+                let es = try CliUtil.buf_to_bytes(read eb)
+                let estr = try CliUtil.bytes_trim(read es)
+                let msg = if bytes_len(read estr) > 0 {
+                    yield estr
+                } else {
+                    yield try CliUtil.concat2("interface check failed for ", read mod_path)
+                }
+                CliUtil.emit_json_error(read msg, read mod_path)
+            }
+        } else {
+            let es = try CliUtil.buf_to_bytes(read eb)
+            let os = try CliUtil.buf_to_bytes(read ob)
+            CliUtil.eprint_raw(read es)
+            CliUtil.print_raw(read os)
+        }
+        return err(rc)
+    }
+    let data = try CliUtil.buf_to_bytes(read ob)
+    var dparts = try list_new(Bytes, 1)
+    _ = try list_push(inout dparts, try bytes_clone(read data))
+    let ihash = try CliUtil.hash_parts(read dparts)
+    let i24 = try CliUtil.bytes_sub(read ihash, 0, 24)
+    let iname = try CliUtil.concat2(read i24, ".raini")
+    let ipath = try CliUtil.path_join(read iface_dir, read iname)
+    if not CliUtil.is_file(read ipath) {
+        try CliUtil.write_file_atomic(read ipath, read data, 0)
+    }
+    let mtxt = try CliUtil.concat2(read ihash, "\n")
+    try CliUtil.write_file_atomic(read map_path, read mtxt, 0)
+    _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("ifaces/", read iname))
+    _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("ifaces/", read map_name))
+    return ok(IfaceEntry { mod_path: try bytes_clone(read mod_path), iface_path: ipath, iface_hash: ihash })
+}
+
+pub struct StampInfo {
+    path: Bytes,
+    rel: Bytes
+}
+
+pub fn dep_check_stamp(rainc: read Bytes, cache_dir: read Bytes, mod_path: read Bytes, dep_ifaces: read List(IfaceEntry), target: read Bytes, forbid_comments: Bool) -> Result(StampInfo, Int) with Files {
+    let cdir = try CliUtil.path_join(read cache_dir, "check_stamps")
+    try CliUtil.mkdir_p(read cdir)
+    var parts = try list_new(Bytes, list_len(read dep_ifaces) + 5)
+    _ = try list_push(inout parts, "check-stamp-v1")
+    _ = try list_push(inout parts, try CliCache.rainc_cache_tag(read rainc))
+    _ = try list_push(inout parts, try bytes_clone(read target))
+    let fc_tag = if forbid_comments {
+        yield "1"
+    } else {
+        yield "0"
+    }
+    _ = try list_push(inout parts, take fc_tag)
+    _ = try list_push(inout parts, try file_read(read mod_path))
+    var i = 0
+    while i < list_len(read dep_ifaces) {
+        _ = try list_push(inout parts, try bytes_clone(read dep_ifaces[i].iface_hash))
+        i += 1
+    }
+    let h = try CliUtil.hash_parts(read parts)
+    let k24 = try CliUtil.bytes_sub(read h, 0, 24)
+    let name = try CliUtil.concat2(read k24, ".ok")
+    return ok(StampInfo { path: try CliUtil.path_join(read cdir, read name), rel: try CliUtil.concat2("check_stamps/", read name) })
+}

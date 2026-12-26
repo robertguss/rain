@@ -1,8 +1,10 @@
 module Main
 
+import CliBuild
+import CliFfi
 import CliInit
 import CliLayout
-import CliToml
+import CliPkg
 import CliUtil
 import CliVersion
 
@@ -10,24 +12,36 @@ fn usage() -> Unit with Stdio {
     CliUtil.eprintln("usage: rain version|init|new|doc|ffi|audit|check|inspect|build|run|test|sim|format|diff|lock|lsp|mcp|install [--json] [--release] [--sanitize] [--lib] [--shared] [--target TRIPLE] [--ffi MANIFEST] [FILE] [-o OUT] [-- ARGS...]")
 }
 
-fn dispatch(args: read List(Bytes)) -> Int with Env, Files, Stdio, Process, Clock {
+fn dispatch(args: read List(Bytes)) -> Int with Env, Files, Stdio, Process, Clock, Entropy {
     if list_len(read args) == 0 {
         usage()
         return 2
     }
     let cmd = match bytes_clone(read args[0]) {
-        ok(v) => { yield v }
-        err(_) => { return 1 }
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
     }
     var rest = match list_new(Bytes, 8) {
-        ok(v) => { yield v }
-        err(_) => { return 1 }
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
     }
     var i = 1
     while i < list_len(read args) {
         match bytes_clone(read args[i]) {
-            ok(cp) => { _ = list_push(inout rest, take cp) }
-            err(_) => { return 1 }
+            ok(cp) => {
+                _ = list_push(inout rest, take cp)
+            }
+            err(_) => {
+                return 1
+            }
         }
         i += 1
     }
@@ -37,7 +51,9 @@ fn dispatch(args: read List(Bytes)) -> Int with Env, Files, Stdio, Process, Cloc
                 CliUtil.println(read v)
                 return 0
             }
-            err(_) => { return 1 }
+            err(_) => {
+                return 1
+            }
         }
     }
     if bytes_eq(read cmd, "new") {
@@ -46,8 +62,28 @@ fn dispatch(args: read List(Bytes)) -> Int with Env, Files, Stdio, Process, Cloc
     if bytes_eq(read cmd, "init") {
         return CliInit.cmd_init(read rest)
     }
+    let layout = match CliLayout.resolve_layout() {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            CliUtil.eprintln("rain: failed to resolve installation layout")
+            return 1
+        }
+    }
+    if bytes_eq(read cmd, "lock") {
+        return CliPkg.cmd_lock(read layout, read rest)
+    }
+    if bytes_eq(read cmd, "ffi") {
+        return CliFfi.cmd_ffi(read layout, read rest)
+    }
+    if bytes_eq(read cmd, "check") or bytes_eq(read cmd, "build") or bytes_eq(read cmd, "run") or bytes_eq(read cmd, "test") {
+        return CliBuild.cmd_check_build_run_test(read layout, read cmd, read rest)
+    }
     match CliUtil.concat3("unknown subcommand '", read cmd, "'") {
-        ok(m) => { CliUtil.eprintln(read m) }
+        ok(m) => {
+            CliUtil.eprintln(read m)
+        }
         err(_) => {
         }
     }
@@ -60,20 +96,30 @@ fn main() -> Int {
             handle Stdio with OsStdio {
                 handle Process with OsProcess {
                     handle Clock with OsClock {
-                        let argc = args_count()
-                        var args = match list_new(Bytes, 8) {
-                            ok(v) => { yield v }
-                            err(_) => { return 1 }
-                        }
-                        var i = 1
-                        while i < argc {
-                            match args_get(i) {
-                                ok(a) => { _ = list_push(inout args, take a) }
-                                err(_) => { return 1 }
+                        handle Entropy with OsEntropy {
+                            let argc = args_count()
+                            var args = match list_new(Bytes, 8) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    return 1
+                                }
                             }
-                            i += 1
+                            var i = 1
+                            while i < argc {
+                                match args_get(i) {
+                                    ok(a) => {
+                                        _ = list_push(inout args, take a)
+                                    }
+                                    err(_) => {
+                                        return 1
+                                    }
+                                }
+                                i += 1
+                            }
+                            return dispatch(read args)
                         }
-                        return dispatch(read args)
                     }
                 }
             }

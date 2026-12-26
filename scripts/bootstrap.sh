@@ -98,13 +98,15 @@ ar rcs "$RT_ARC" $RT_OBJS
 
 IFACES=""
 MOD_OBJS=""
+MOD_PIDS=""
 
 build_rain_mod() {
     mod_path="$1"
     mod_key="$2"
     "$RAINC" iface --forbid-comments $IFACES "$mod_path" -o "$TMP_DIR/iface/$mod_key.raini"
     "$RAINC" emit-c --mode obj --forbid-comments $IFACES "$mod_path" -o "$TMP_DIR/c/$mod_key.c"
-    "$CC_BIN" -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$TMP_DIR/c/$mod_key.c" -o "$TMP_DIR/obj/$mod_key.o"
+    "$CC_BIN" -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$TMP_DIR/c/$mod_key.c" -o "$TMP_DIR/obj/$mod_key.o" &
+    MOD_PIDS="$MOD_PIDS $!"
     IFACES="$IFACES -I $TMP_DIR/iface/$mod_key.raini"
     MOD_OBJS="$MOD_OBJS $TMP_DIR/obj/$mod_key.o"
 }
@@ -122,9 +124,18 @@ build_rain_mod "$REPO_ROOT/cli/cli_util.rain" "cli_util"
 build_rain_mod "$REPO_ROOT/cli/cli_toml.rain" "cli_toml"
 build_rain_mod "$REPO_ROOT/cli/cli_layout.rain" "cli_layout"
 build_rain_mod "$REPO_ROOT/cli/cli_init.rain" "cli_init"
+build_rain_mod "$REPO_ROOT/cli/cli_cache.rain" "cli_cache"
+build_rain_mod "$REPO_ROOT/cli/cli_pkg.rain" "cli_pkg"
+build_rain_mod "$REPO_ROOT/cli/cli_graph.rain" "cli_graph"
+build_rain_mod "$REPO_ROOT/cli/cli_ffi.rain" "cli_ffi"
+build_rain_mod "$REPO_ROOT/cli/cli_build.rain" "cli_build"
 
 "$RAINC" emit-c --mode bin --forbid-comments $IFACES "$REPO_ROOT/cli/main.rain" -o "$TMP_DIR/c/main.c"
-"$CC_BIN" -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$TMP_DIR/c/main.c" -o "$TMP_DIR/obj/main.o"
+"$CC_BIN" -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$TMP_DIR/c/main.c" -o "$TMP_DIR/obj/main.o" &
+MOD_PIDS="$MOD_PIDS $!"
+for p in $MOD_PIDS; do
+    wait "$p"
+done
 
 RAIN_BIN="$TMP_DIR/rain"
 "$CC_BIN" -std=c17 "$OPT_FLAG" $MOD_OBJS "$TMP_DIR/obj/main.o" "$RT_ARC" -lpthread -lm -o "$RAIN_BIN"

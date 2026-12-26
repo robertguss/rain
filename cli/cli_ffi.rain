@@ -1,0 +1,2694 @@
+module CliFfi
+
+import CliCache
+import CliGraph
+import CliLayout
+import CliPkg
+import CliUtil
+import CliVersion
+import std.Crypto
+import std.Json
+import std.Sort
+import std.Str
+
+pub struct FfiManifestGroup {
+    manifest: Bytes,
+    symbols: List(Bytes)
+}
+
+pub struct FfiResolveResult {
+    archives: List(Bytes),
+    hashes: List(Bytes),
+    link_flags: List(Bytes)
+}
+
+pub struct FfiLibAudit {
+    name: Bytes,
+    profile: Bytes,
+    artifact: Bytes,
+    sha256: Bytes,
+    header_keys: List(Bytes),
+    header_shas: List(Bytes)
+}
+
+pub struct FfiManifestAudit {
+    path: Bytes,
+    sha256: Bytes,
+    is_root: Bool,
+    symbols: List(Bytes),
+    frameworks: List(Bytes),
+    pinned_ok: Bool,
+    mismatches: List(Bytes),
+    libraries: List(FfiLibAudit)
+}
+
+pub struct FfiPinRes {
+    lib_count: Int,
+    mismatches: List(Bytes),
+    updated_json: Bytes
+}
+
+fn valid_ffi_name(s: read Bytes) -> Bool {
+    let n = bytes_len(read s)
+    if n < 1 or n > 128 {
+        return false
+    }
+    let c0 = s[0]
+    let ok0 = (c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122) or (c0 >= 48 and c0 <= 57) or c0 == 95
+    if not ok0 {
+        return false
+    }
+    var i = 1
+    while i < n {
+        let c = s[i]
+        let okc = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 46 or c == 43 or c == 45
+        if not okc {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn valid_framework_name(s: read Bytes) -> Bool {
+    let n = bytes_len(read s)
+    if n < 1 or n > 128 {
+        return false
+    }
+    let c0 = s[0]
+    if not ((c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122)) {
+        return false
+    }
+    var i = 1
+    while i < n {
+        let c = s[i]
+        let okc = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+        if not okc {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn valid_symbol_name(s: read Bytes) -> Bool {
+    let n = bytes_len(read s)
+    if n < 1 {
+        return false
+    }
+    let c0 = s[0]
+    if not ((c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122) or c0 == 95) {
+        return false
+    }
+    var i = 1
+    while i < n {
+        let c = s[i]
+        let okc = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+        if not okc {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn is_hex64(s: read Bytes) -> Bool {
+    let n = bytes_len(read s)
+    if n != 64 {
+        return false
+    }
+    var i = 0
+    while i < n {
+        let c = s[i]
+        let okc = (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+        if not okc {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn is_valid_profile(s: read Bytes) -> Bool {
+    return bytes_eq(read s, "strict") or bytes_eq(read s, "native_init")
+}
+
+fn safe_rel_file(base_dir: read Bytes, rel: read Bytes, label: read Bytes) -> Result(Bytes, Int) with Files, Env, Stdio {
+    if bytes_len(read rel) == 0 {
+        match CliUtil.concat3("invalid FFI ", read label, " path") {
+            ok(m) => {
+                CliUtil.eprintln(read m)
+            }
+            err(_) => {
+            }
+        }
+        return err(1)
+    }
+    let joined = try CliUtil.path_join(read base_dir, read rel)
+    let resolved = try CliUtil.path_abs(read joined)
+    let babs = try CliUtil.path_abs(read base_dir)
+    if not CliUtil.path_is_relative_to(read resolved, read babs) {
+        match CliUtil.concat3("FFI ", read label, " path escapes manifest directory: ") {
+            ok(m) => {
+                match CliUtil.concat2(read m, read rel) {
+                    ok(m2) => {
+                        CliUtil.eprintln(read m2)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+        return err(1)
+    }
+    if not CliUtil.is_file(read resolved) {
+        match CliUtil.concat3("FFI ", read label, " file not found: ") {
+            ok(m) => {
+                match CliUtil.concat2(read m, read resolved) {
+                    ok(m2) => {
+                        CliUtil.eprintln(read m2)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+        return err(1)
+    }
+    return ok(resolved)
+}
+
+fn json_str_or_empty(doc: read JsonDoc, obj_idx: Int, key: read Bytes) -> Result(Bytes, Int) {
+    match Json.obj_get(read doc, obj_idx, read key) {
+        err(_) => {
+            return ok("")
+        }
+        ok(idx) => {
+            match try map_err(Json.get_node(read doc, idx), |_| => 1) {
+                JsonVal.JStr(s) => {
+                    return ok(s)
+                }
+                JsonVal.JNull => {
+                    return ok("")
+                }
+                _ => {
+                    return err(1)
+                }
+            }
+        }
+    }
+}
+
+fn json_str_array(doc: read JsonDoc, obj_idx: Int, key: read Bytes, kind_check: Int) -> Result(List(Bytes), Int) with Stdio {
+    var out = try list_new(Bytes, 4)
+    let aidx = match Json.obj_get(read doc, obj_idx, read key) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(out)
+        }
+    }
+    let n = match Json.arr_len(read doc, aidx) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            match CliUtil.concat3("FFI ", read key, " must be an array of names") {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return err(1)
+        }
+    }
+    var i = 0
+    while i < n {
+        let eidx = try map_err(Json.arr_get(read doc, aidx, i), |_| => 1)
+        let s = match try map_err(Json.get_node(read doc, eidx), |_| => 1) {
+            JsonVal.JStr(v) => {
+                yield v
+            }
+            _ => {
+                match CliUtil.concat3("invalid FFI ", read key, " name") {
+                    ok(m) => {
+                        CliUtil.eprintln(read m)
+                    }
+                    err(_) => {
+                    }
+                }
+                return err(1)
+            }
+        }
+        var ok_nm = true
+        if kind_check == 1 {
+            ok_nm = valid_ffi_name(read s)
+        } else if kind_check == 2 {
+            ok_nm = valid_framework_name(read s)
+        } else if kind_check == 3 {
+            ok_nm = valid_symbol_name(read s)
+        }
+        if not ok_nm {
+            match CliUtil.concat3("invalid FFI ", read key, " name ") {
+                ok(m) => {
+                    match CliUtil.concat2(read m, read s) {
+                        ok(m2) => {
+                            CliUtil.eprintln(read m2)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+            return err(1)
+        }
+        _ = try list_push(inout out, take s)
+        i += 1
+    }
+    return ok(out)
+}
+
+fn append_indent(b: inout ByteBuf, spaces: Int) -> Result(Unit, Int) {
+    var i = 0
+    while i < spaces {
+        try buf_push_byte(inout b, 32)
+        i += 1
+    }
+    return ok(())
+}
+
+fn render_pretty_json_node(doc: read JsonDoc, idx: Int, indent: Int, depth: Int, out: inout ByteBuf) -> Result(Unit, Int) {
+    if depth > 32 or indent < 0 or indent > 1000 {
+        return err(1)
+    }
+    let nv = try map_err(Json.get_node(read doc, idx), |_| => 1)
+    match nv {
+        JsonVal.JArr(start, len) => {
+            _ = start
+            if len == 0 {
+                try buf_append_slice(inout out, str_slice("[]"))
+                return ok(())
+            }
+            try buf_append_slice(inout out, str_slice("[\n"))
+            var i = 0
+            while i < len {
+                if i > 0 {
+                    try buf_append_slice(inout out, str_slice(",\n"))
+                }
+                try append_indent(inout out, indent + 2)
+                let cidx = try map_err(Json.arr_get(read doc, idx, i), |_| => 1)
+                try render_pretty_json_node(read doc, cidx, indent + 2, depth + 1, inout out)
+                i += 1
+            }
+            try buf_push_byte(inout out, 10)
+            try append_indent(inout out, indent)
+            try buf_push_byte(inout out, 93)
+            return ok(())
+        }
+        JsonVal.JObj(start, len) => {
+            _ = start
+            if len == 0 {
+                try buf_append_slice(inout out, str_slice("{}"))
+                return ok(())
+            }
+            try buf_append_slice(inout out, str_slice("{\n"))
+            var i = 0
+            while i < len {
+                if i > 0 {
+                    try buf_append_slice(inout out, str_slice(",\n"))
+                }
+                try append_indent(inout out, indent + 2)
+                let ent = try map_err(Json.obj_entry_at(read doc, idx, i), |_| => 1)
+                try CliUtil.append_json_str(inout out, read ent.key)
+                try buf_append_slice(inout out, str_slice(": "))
+                try render_pretty_json_node(read doc, ent.val_idx, indent + 2, depth + 1, inout out)
+                i += 1
+            }
+            try buf_push_byte(inout out, 10)
+            try append_indent(inout out, indent)
+            try buf_push_byte(inout out, 125)
+            return ok(())
+        }
+        _ => {
+            try map_err(Json.stringify(read doc, idx, inout out), |_| => 1)
+            return ok(())
+        }
+    }
+}
+
+pub fn pin_manifest_bytes(base_dir: read Bytes, raw_json: read Bytes) -> Result(FfiPinRes, Int) with Files, Env, Stdio {
+    let sl = try bytes_slice(read raw_json, 0, bytes_len(read raw_json))
+    with doc = try map_err(Json.parse(sl), |_| => 1) {
+        let root = Json.root_idx(read doc)
+        let _root_len = try map_err(Json.obj_len(read doc, root), |_| => 1)
+        _ = try json_str_array(read doc, root, "frameworks", 2)
+        var mismatches = try list_new(Bytes, 4)
+        var lib_count = 0
+        var out_doc = try map_err(Json.new_doc(), |_| => 2)
+        defer Json.free_doc(take out_doc)
+        var root_entries = try list_new(JsonEntry, 8)
+        let nroot = try map_err(Json.obj_len(read doc, root), |_| => 1)
+        var ri = 0
+        while ri < nroot {
+            let rent = try map_err(Json.obj_entry_at(read doc, root, ri), |_| => 1)
+            if bytes_eq(read rent.key, "libraries") {
+                let nlibs = match Json.arr_len(read doc, rent.val_idx) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        CliUtil.eprintln("FFI libraries must be an array")
+                        return err(1)
+                    }
+                }
+                lib_count = nlibs
+                var new_lib_idxs = try list_new(Int, 4)
+                var li = 0
+                while li < nlibs {
+                    let lidx = try map_err(Json.arr_get(read doc, rent.val_idx, li), |_| => 1)
+                    let ln = match Json.obj_len(read doc, lidx) {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            CliUtil.eprintln("FFI libraries entries must be objects")
+                            return err(1)
+                        }
+                    }
+                    let name = match json_str_or_empty(read doc, lidx, "name") {
+                        ok(v) => {
+                            yield if bytes_len(read v) > 0 {
+                                yield v
+                            } else {
+                                yield "<unnamed>"
+                            }
+                        }
+                        err(_) => {
+                            yield "<unnamed>"
+                        }
+                    }
+                    let prof = match json_str_or_empty(read doc, lidx, "profile") {
+                        ok(v) => {
+                            yield if bytes_len(read v) > 0 {
+                                yield v
+                            } else {
+                                yield "strict"
+                            }
+                        }
+                        err(_) => {
+                            CliUtil.eprintln("FFI library has invalid profile")
+                            return err(1)
+                        }
+                    }
+                    if not is_valid_profile(read prof) {
+                        CliUtil.eprintln("FFI library has invalid profile")
+                        return err(1)
+                    }
+                    let src_v = try json_str_or_empty(read doc, lidx, "source")
+                    let arc_v = try json_str_or_empty(read doc, lidx, "archive")
+                    let has_src = bytes_len(read src_v) > 0
+                    let has_arc = bytes_len(read arc_v) > 0
+                    if (has_src and has_arc) or (not has_src and not has_arc) {
+                        CliUtil.eprintln("FFI library must specify one 'source' or 'archive' path")
+                        return err(1)
+                    }
+                    let rel_art = if has_src {
+                        yield try bytes_clone(read src_v)
+                    } else {
+                        yield try bytes_clone(read arc_v)
+                    }
+                    let kind_s = if has_src {
+                        yield "source"
+                    } else {
+                        yield "archive"
+                    }
+                    let art_p = try safe_rel_file(read base_dir, read rel_art, read kind_s)
+                    if has_src and not CliUtil.bytes_ends_with(read art_p, ".c") and not CliUtil.bytes_ends_with(read art_p, ".m") {
+                        CliUtil.eprintln("FFI library source must end in .c or .m")
+                        return err(1)
+                    }
+                    let got_sha = try CliUtil.file_sha256(read art_p)
+                    let old_sha = match json_str_or_empty(read doc, lidx, "sha256") {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            yield ""
+                        }
+                    }
+                    let old_low = try CliUtil.bytes_to_lower(read old_sha)
+                    if not bytes_eq(read old_low, read got_sha) {
+                        var mb = try buf_new(64)
+                        try buf_append_bytes(inout mb, read name)
+                        try buf_append_slice(inout mb, str_slice(" ("))
+                        try buf_append_bytes(inout mb, read rel_art)
+                        try buf_push_byte(inout mb, 41)
+                        _ = try list_push(inout mismatches, try CliUtil.buf_to_bytes(read mb))
+                    }
+                    var lib_entries = try list_new(JsonEntry, 8)
+                    var saw_sha = false
+                    var fi = 0
+                    while fi < ln {
+                        let fent = try map_err(Json.obj_entry_at(read doc, lidx, fi), |_| => 1)
+                        if bytes_eq(read fent.key, "sha256") {
+                            saw_sha = true
+                            let sidx = try map_err(Json.add_str(inout out_doc, read got_sha), |_| => 2)
+                            _ = try list_push(inout lib_entries, JsonEntry { key: fent.key, val_idx: sidx })
+                        } else if bytes_eq(read fent.key, "headers") {
+                            let hn = match Json.obj_len(read doc, fent.val_idx) {
+                                ok(v) => {
+                                    yield v
+                                }
+                                err(_) => {
+                                    CliUtil.eprintln("FFI library headers must be an object of path: sha256")
+                                    return err(1)
+                                }
+                            }
+                            var hentries = try list_new(JsonEntry, 4)
+                            var hi = 0
+                            while hi < hn {
+                                let hent = try map_err(Json.obj_entry_at(read doc, fent.val_idx, hi), |_| => 1)
+                                let hp = try safe_rel_file(read base_dir, read hent.key, "header")
+                                let hgot = try CliUtil.file_sha256(read hp)
+                                let hold = match Json.get_node(read doc, hent.val_idx) {
+                                    ok(nv) => {
+                                        let hs = match nv {
+                                            JsonVal.JStr(v) => {
+                                                yield v
+                                            }
+                                            _ => {
+                                                yield ""
+                                            }
+                                        }
+                                        yield hs
+                                    }
+                                    err(_) => {
+                                        yield ""
+                                    }
+                                }
+                                let hold_l = try CliUtil.bytes_to_lower(read hold)
+                                if not bytes_eq(read hold_l, read hgot) {
+                                    var hmb = try buf_new(64)
+                                    try buf_append_bytes(inout hmb, read name)
+                                    try buf_append_slice(inout hmb, str_slice(" header "))
+                                    try buf_append_bytes(inout hmb, read hent.key)
+                                    _ = try list_push(inout mismatches, try CliUtil.buf_to_bytes(read hmb))
+                                }
+                                let hsidx = try map_err(Json.add_str(inout out_doc, read hgot), |_| => 2)
+                                _ = try list_push(inout hentries, JsonEntry { key: hent.key, val_idx: hsidx })
+                                hi += 1
+                            }
+                            let hoidx = try map_err(Json.add_obj(inout out_doc, read hentries), |_| => 2)
+                            _ = try list_push(inout lib_entries, JsonEntry { key: fent.key, val_idx: hoidx })
+                        } else {
+                            let cidx = try copy_json_node(read doc, fent.val_idx, inout out_doc, 0)
+                            _ = try list_push(inout lib_entries, JsonEntry { key: fent.key, val_idx: cidx })
+                        }
+                        fi += 1
+                    }
+                    if not saw_sha {
+                        let sidx = try map_err(Json.add_str(inout out_doc, read got_sha), |_| => 2)
+                        _ = try list_push(inout lib_entries, JsonEntry { key: "sha256", val_idx: sidx })
+                    }
+                    let lo_idx = try map_err(Json.add_obj(inout out_doc, read lib_entries), |_| => 2)
+                    _ = try list_push(inout new_lib_idxs, lo_idx)
+                    li += 1
+                }
+                let aidx = try map_err(Json.add_arr(inout out_doc, read new_lib_idxs), |_| => 2)
+                _ = try list_push(inout root_entries, JsonEntry { key: rent.key, val_idx: aidx })
+            } else {
+                let cidx = try copy_json_node(read doc, rent.val_idx, inout out_doc, 0)
+                _ = try list_push(inout root_entries, JsonEntry { key: rent.key, val_idx: cidx })
+            }
+            ri += 1
+        }
+        let new_root = try map_err(Json.add_obj(inout out_doc, read root_entries), |_| => 2)
+        try map_err(Json.set_root(inout out_doc, new_root), |_| => 2)
+        var pb = try buf_new(512)
+        try render_pretty_json_node(read out_doc, new_root, 0, 0, inout pb)
+        try buf_push_byte(inout pb, 10)
+        let upd = try CliUtil.buf_to_bytes(read pb)
+        return ok(FfiPinRes { lib_count: lib_count, mismatches: mismatches, updated_json: upd })
+    } close Json.free_doc(take doc)
+}
+
+fn copy_json_node(src: read JsonDoc, idx: Int, dst: inout JsonDoc, depth: Int) -> Result(Int, Int) {
+    if depth > 32 {
+        return err(1)
+    }
+    let nv = try map_err(Json.get_node(read src, idx), |_| => 1)
+    match nv {
+        JsonVal.JNull => {
+            return map_err(Json.add_null(inout dst), |_| => 2)
+        }
+        JsonVal.JBool(b) => {
+            return map_err(Json.add_bool(inout dst, b), |_| => 2)
+        }
+        JsonVal.JInt(v) => {
+            return map_err(Json.add_int(inout dst, v), |_| => 2)
+        }
+        JsonVal.JNum(f) => {
+            return map_err(Json.add_num(inout dst, f), |_| => 2)
+        }
+        JsonVal.JStr(s) => {
+            return map_err(Json.add_str(inout dst, read s), |_| => 2)
+        }
+        JsonVal.JArr(start, len) => {
+            _ = start
+            var items = try list_new(Int, 4)
+            var i = 0
+            while i < len {
+                let cidx = try map_err(Json.arr_get(read src, idx, i), |_| => 1)
+                let ni = try copy_json_node(read src, cidx, inout dst, depth + 1)
+                _ = try list_push(inout items, ni)
+                i += 1
+            }
+            return map_err(Json.add_arr(inout dst, read items), |_| => 2)
+        }
+        JsonVal.JObj(start, len) => {
+            _ = start
+            var ents = try list_new(JsonEntry, 4)
+            var i = 0
+            while i < len {
+                let ent = try map_err(Json.obj_entry_at(read src, idx, i), |_| => 1)
+                let ni = try copy_json_node(read src, ent.val_idx, inout dst, depth + 1)
+                _ = try list_push(inout ents, JsonEntry { key: ent.key, val_idx: ni })
+                i += 1
+            }
+            return map_err(Json.add_obj(inout dst, read ents), |_| => 2)
+        }
+    }
+}
+
+pub fn cmd_ffi(layout: read RainLayout, args: read List(Bytes)) -> Int with Files, Env, Stdio, Clock {
+    if list_len(read args) == 0 or not bytes_eq(read args[0], "pin") {
+        CliUtil.eprintln("usage: rain ffi pin [--check] [MANIFEST_OR_DIR]")
+        return 2
+    }
+    var check_only = false
+    var targets = match list_new(Bytes, 2) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    var i = 1
+    while i < list_len(read args) {
+        if bytes_eq(read args[i], "--check") {
+            check_only = true
+        } else if CliUtil.bytes_starts_with(read args[i], "--") {
+            match CliUtil.concat3("rain ffi pin: unknown option '", read args[i], "'") {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return 2
+        } else {
+            match bytes_clone(read args[i]) {
+                ok(cp) => {
+                    _ = list_push(inout targets, take cp)
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+        }
+        i += 1
+    }
+    if list_len(read targets) > 1 {
+        CliUtil.eprintln("rain ffi pin: expected at most one MANIFEST_OR_DIR")
+        return 2
+    }
+    var mpath: Bytes = ""
+    if list_len(read targets) == 0 {
+        let cw = match env_cwd() {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        let direct = match CliUtil.path_join(read cw, "rain.ffi.json") {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        if CliUtil.is_file(read direct) {
+            mpath = match CliUtil.path_abs(read direct) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+        } else {
+            match CliPkg.find_manifest_dir(read cw, read layout.share) {
+                ok(mdir) => {
+                    let cand = match CliUtil.path_join(read mdir, "rain.ffi.json") {
+                        ok(v) => {
+                            yield v
+                        }
+                        err(_) => {
+                            return 1
+                        }
+                    }
+                    if CliUtil.is_file(read cand) {
+                        mpath = match CliUtil.path_abs(read cand) {
+                            ok(v) => {
+                                yield v
+                            }
+                            err(_) => {
+                                return 1
+                            }
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+        if bytes_len(read mpath) == 0 {
+            match CliUtil.concat2("no rain.ffi.json found near ", read cw) {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return 1
+        }
+    } else {
+        let t0 = match bytes_clone(read targets[0]) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        if CliUtil.is_dir(read t0) {
+            let cand = match CliUtil.path_join(read t0, "rain.ffi.json") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            if not CliUtil.is_file(read cand) {
+                match CliUtil.concat2("no rain.ffi.json found in ", read t0) {
+                    ok(m) => {
+                        CliUtil.eprintln(read m)
+                    }
+                    err(_) => {
+                    }
+                }
+                return 1
+            }
+            mpath = match CliUtil.path_abs(read cand) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+        } else if CliUtil.is_file(read t0) {
+            mpath = match CliUtil.path_abs(read t0) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+        } else {
+            match CliUtil.concat2("FFI manifest not found: ", read t0) {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return 1
+        }
+    }
+    let raw = match file_read(read mpath) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            match CliUtil.concat2("invalid FFI manifest ", read mpath) {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return 1
+        }
+    }
+    let mdir = match CliUtil.path_dirname(read mpath) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    let pr = match pin_manifest_bytes(read mdir, read raw) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    if check_only {
+        if list_len(read pr.mismatches) > 0 {
+            var eb = match buf_new(128) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return 1
+                }
+            }
+            _ = buf_append_slice(inout eb, str_slice("FFI SHA-256 out of date in "))
+            _ = buf_append_bytes(inout eb, read mpath)
+            _ = buf_append_slice(inout eb, str_slice(": "))
+            var mi = 0
+            while mi < list_len(read pr.mismatches) {
+                if mi > 0 {
+                    _ = buf_append_slice(inout eb, str_slice(", "))
+                }
+                _ = buf_append_bytes(inout eb, read pr.mismatches[mi])
+                mi += 1
+            }
+            match CliUtil.buf_to_bytes(read eb) {
+                ok(msg) => {
+                    CliUtil.eprintln(read msg)
+                }
+                err(_) => {
+                }
+            }
+            return 1
+        }
+        var ob = match buf_new(96) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return 1
+            }
+        }
+        _ = buf_append_slice(inout ob, str_slice("OK "))
+        _ = buf_append_bytes(inout ob, read mpath)
+        _ = buf_append_slice(inout ob, str_slice(" ("))
+        _ = buf_append_int(inout ob, pr.lib_count)
+        _ = buf_append_slice(inout ob, str_slice(" libraries)"))
+        match CliUtil.buf_to_bytes(read ob) {
+            ok(msg) => {
+                CliUtil.println(read msg)
+            }
+            err(_) => {
+            }
+        }
+        return 0
+    }
+    match CliUtil.write_file_atomic(read mpath, read pr.updated_json, 420) {
+        err(_) => {
+            return 1
+        }
+        ok(_) => {
+        }
+    }
+    var ob = match buf_new(96) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return 1
+        }
+    }
+    _ = buf_append_slice(inout ob, str_slice("PINNED "))
+    _ = buf_append_bytes(inout ob, read mpath)
+    _ = buf_append_slice(inout ob, str_slice(" ("))
+    _ = buf_append_int(inout ob, pr.lib_count)
+    _ = buf_append_slice(inout ob, str_slice(" libraries)"))
+    match CliUtil.buf_to_bytes(read ob) {
+        ok(msg) => {
+            CliUtil.println(read msg)
+        }
+        err(_) => {
+        }
+    }
+    return 0
+}
+
+pub fn collect_locked_pkg_roots(layout: read RainLayout, entry_pkg_root: read Bytes) -> Result(List(Bytes), Int) with Files, Env, Process, Stdio, Clock {
+    var roots = try list_new(Bytes, 4)
+    if bytes_len(read entry_pkg_root) == 0 {
+        return ok(roots)
+    }
+    let lkp = try CliUtil.path_join(read entry_pkg_root, "rain.lock")
+    if not CliUtil.is_file(read lkp) {
+        return ok(roots)
+    }
+    let eabs = try CliUtil.path_abs(read entry_pkg_root)
+    var seen = try set_new(Bytes, 8)
+    _ = try set_add(inout seen, read eabs)
+    var queue = try list_new(Bytes, 8)
+    _ = try list_push(inout queue, take eabs)
+    var qi = 0
+    while qi < list_len(read queue) {
+        let cur = try bytes_clone(read queue[qi])
+        qi += 1
+        let deps = try CliPkg.resolve_manifest_deps(read cur, read layout.cache_dir, true, true)
+        var di = 0
+        while di < list_len(read deps) {
+            let rd = try CliUtil.path_abs(read deps[di].dir)
+            if not set_has(read seen, read rd) {
+                _ = try set_add(inout seen, read rd)
+                _ = try list_push(inout roots, try bytes_clone(read rd))
+                let dt = try CliUtil.path_join(read rd, "rain.toml")
+                if CliUtil.is_file(read dt) {
+                    _ = try list_push(inout queue, take rd)
+                }
+            }
+            di += 1
+        }
+    }
+    return ok(roots)
+}
+
+fn find_module_ffi_manifest(layout: read RainLayout, mod_path: read Bytes, entry_dir: read Bytes, local_root: read Bytes) -> Result(Bytes, Int) with Files, Env {
+    let rp = try CliUtil.path_abs(read mod_path)
+    let rpar = try CliUtil.path_dirname(read rp)
+    let direct = try CliUtil.path_join(read rpar, "rain.ffi.json")
+    if CliUtil.is_file(read direct) {
+        return CliUtil.path_abs(read direct)
+    }
+    match CliPkg.find_manifest_dir(read rpar, read layout.share) {
+        ok(mpkg) => {
+            let pffi = try CliUtil.path_join(read mpkg, "rain.ffi.json")
+            if CliUtil.is_file(read pffi) {
+                return CliUtil.path_abs(read pffi)
+            }
+        }
+        err(_) => {
+        }
+    }
+    if CliUtil.path_is_relative_to(read rp, read local_root) {
+        let c1 = try CliUtil.path_join(read local_root, "rain.ffi.json")
+        if CliUtil.is_file(read c1) {
+            return CliUtil.path_abs(read c1)
+        }
+        let c2 = try CliUtil.path_join(read entry_dir, "rain.ffi.json")
+        if CliUtil.is_file(read c2) {
+            return CliUtil.path_abs(read c2)
+        }
+    }
+    return err(1)
+}
+
+fn cmp_ffi_group(a: read FfiManifestGroup, b: read FfiManifestGroup) -> Int {
+    let na = bytes_len(read a.manifest)
+    let nb = bytes_len(read b.manifest)
+    var i = 0
+    while i < bytes_len(read a.manifest) and i < bytes_len(read b.manifest) {
+        if a.manifest[i] < b.manifest[i] {
+            return -1
+        }
+        if a.manifest[i] > b.manifest[i] {
+            return 1
+        }
+        i += 1
+    }
+    if na < nb {
+        return -1
+    }
+    if na > nb {
+        return 1
+    }
+    return 0
+}
+
+pub struct ModExterns {
+    mod_path: Bytes,
+    symbols: List(Bytes)
+}
+
+fn clone_sym_list(src: read List(Bytes)) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, list_len(read src) + 1)
+    var i = 0
+    while i < list_len(read src) {
+        _ = try list_push(inout out, try bytes_clone(read src[i]))
+        i += 1
+    }
+    return ok(out)
+}
+
+pub fn resolve_ffi_manifests(layout: read RainLayout, entry_path: read Bytes, externs: read List(ModExterns), needed: read List(Bytes), manifest_arg: read Bytes) -> Result(List(FfiManifestGroup), Int) with Files, Env, Process, Stdio, Clock {
+    var out = try list_new(FfiManifestGroup, 4)
+    if bytes_len(read manifest_arg) > 0 {
+        let mp = try CliUtil.path_abs(read manifest_arg)
+        if not CliUtil.is_file(read mp) {
+            CliUtil.eprintln("FFI extern(s) require a SHA-256-pinned rain.ffi.json manifest")
+            return err(1)
+        }
+        var sc = try list_new(Bytes, list_len(read needed) + 1)
+        var i = 0
+        while i < list_len(read needed) {
+            _ = try list_push(inout sc, try bytes_clone(read needed[i]))
+            i += 1
+        }
+        _ = try list_push(inout out, FfiManifestGroup { manifest: mp, symbols: sc })
+        return ok(out)
+    }
+    let eabs = try CliUtil.path_abs(read entry_path)
+    let entry_dir = try CliUtil.path_dirname(read eabs)
+    let entry_pkg = match CliPkg.find_manifest_dir(read entry_dir, read layout.share) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield ""
+        }
+    }
+    let local_root = if bytes_len(read entry_pkg) > 0 {
+        yield try CliUtil.path_abs(read entry_pkg)
+    } else {
+        yield try bytes_clone(read entry_dir)
+    }
+    let locked_roots = try collect_locked_pkg_roots(read layout, read entry_pkg)
+    var i = 0
+    while i < list_len(read externs) {
+        let cand = match find_module_ffi_manifest(read layout, read externs[i].mod_path, read entry_dir, read local_root) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                CliUtil.eprintln("FFI extern(s) require a SHA-256-pinned rain.ffi.json manifest")
+                return err(1)
+            }
+        }
+        var trusted = CliUtil.path_is_relative_to(read cand, read local_root)
+        if not trusted {
+            var li = 0
+            while li < list_len(read locked_roots) {
+                if CliUtil.path_is_relative_to(read cand, read locked_roots[li]) {
+                    trusted = true
+                    break
+                }
+                li += 1
+            }
+        }
+        if not trusted {
+            match CliUtil.concat3("unpinned external FFI manifest ", read cand, " requires rain.lock or explicit --ffi") {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return err(1)
+        }
+        var gidx = -1
+        var gi = 0
+        while gi < list_len(read out) {
+            if bytes_eq(read out[gi].manifest, read cand) {
+                gidx = gi
+                break
+            }
+            gi += 1
+        }
+        let mod_syms = try clone_sym_list(read externs[i].symbols)
+        if gidx < 0 {
+            var syms = try list_new(Bytes, list_len(read mod_syms) + 1)
+            var si = 0
+            while si < list_len(read mod_syms) {
+                _ = try CliUtil.list_push_unique(inout syms, try bytes_clone(read mod_syms[si]))
+                si += 1
+            }
+            _ = try list_push(inout out, FfiManifestGroup { manifest: cand, symbols: syms })
+        } else if gidx >= 0 and gidx < list_len(read out) {
+            var si = 0
+            while si < list_len(read mod_syms) {
+                _ = try CliUtil.list_push_unique(inout out[gidx].symbols, try bytes_clone(read mod_syms[si]))
+                si += 1
+            }
+        }
+        i += 1
+    }
+    Sort.sort_by(inout out, cmp_ffi_group)
+    return ok(out)
+}
+
+pub fn is_root_ffi_manifest(layout: read RainLayout, entry_path: read Bytes, manifest: read Bytes, manifest_arg: read Bytes) -> Result(Bool, Int) with Files, Env, Process, Stdio, Clock {
+    let mp = try CliUtil.path_abs(read manifest)
+    if bytes_len(read manifest_arg) > 0 {
+        let ma = try CliUtil.path_abs(read manifest_arg)
+        return ok(bytes_eq(read mp, read ma))
+    }
+    let eabs = try CliUtil.path_abs(read entry_path)
+    let entry_dir = try CliUtil.path_dirname(read eabs)
+    let entry_pkg = match CliPkg.find_manifest_dir(read entry_dir, read layout.share) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            yield ""
+        }
+    }
+    let local_root = if bytes_len(read entry_pkg) > 0 {
+        yield try CliUtil.path_abs(read entry_pkg)
+    } else {
+        yield try bytes_clone(read entry_dir)
+    }
+    let locked_roots = try collect_locked_pkg_roots(read layout, read entry_pkg)
+    var i = 0
+    while i < list_len(read locked_roots) {
+        if not bytes_eq(read locked_roots[i], read local_root) and CliUtil.path_is_relative_to(read mp, read locked_roots[i]) {
+            return ok(false)
+        }
+        i += 1
+    }
+    return ok(CliUtil.path_is_relative_to(read mp, read local_root))
+}
+
+fn is_sanitizer_sym(sym: read Bytes) -> Bool {
+    return CliUtil.bytes_starts_with(read sym, "___asan") or CliUtil.bytes_starts_with(read sym, "__asan") or CliUtil.bytes_starts_with(read sym, "asan.") or CliUtil.bytes_starts_with(read sym, "__ubsan") or CliUtil.bytes_starts_with(read sym, "ubsan.") or CliUtil.bytes_starts_with(read sym, "__tsan") or CliUtil.bytes_starts_with(read sym, "tsan.") or CliUtil.bytes_starts_with(read sym, "__sancov") or CliUtil.bytes_starts_with(read sym, "sancov.") or CliUtil.bytes_starts_with(read sym, "__odr_asan") or CliUtil.bytes_starts_with(read sym, "___odr_asan") or CliUtil.bytes_starts_with(read sym, "lprof") or CliUtil.bytes_starts_with(read sym, "__llvm_profile") or CliUtil.bytes_starts_with(read sym, "_llvm_profile") or CliUtil.bytes_starts_with(read sym, "__start_asan") or CliUtil.bytes_starts_with(read sym, "__stop_asan") or CliUtil.bytes_starts_with(read sym, "___start_asan") or CliUtil.bytes_starts_with(read sym, "___stop_asan")
+}
+
+fn is_init_sec(sec: read Bytes) -> Bool {
+    return CliUtil.bytes_starts_with(read sec, ".init_array") or CliUtil.bytes_starts_with(read sec, ".ctors") or CliUtil.bytes_starts_with(read sec, ".preinit_array") or CliUtil.bytes_starts_with(read sec, ".fini_array") or CliUtil.bytes_starts_with(read sec, ".dtors")
+}
+
+fn is_sanitizer_ctor_target(target: read Bytes) -> Bool {
+    var cleaned: Bytes = ""
+    if CliUtil.bytes_starts_with(read target, ".text.") {
+        cleaned = match CliUtil.bytes_sub(read target, 6, bytes_len(read target)) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return false
+            }
+        }
+    } else {
+        let n = bytes_len(read target)
+        var s = 0
+        while s < n and target[s] == 95 {
+            s += 1
+        }
+        cleaned = match CliUtil.bytes_sub(read target, s, n) {
+            ok(v) => {
+                yield v
+            }
+            err(_) => {
+                return false
+            }
+        }
+    }
+    if CliUtil.bytes_contains(read cleaned, "+") or CliUtil.bytes_contains(read cleaned, "-") {
+        return false
+    }
+    return CliUtil.bytes_starts_with(read cleaned, "asan.module_") or CliUtil.bytes_starts_with(read cleaned, "tsan.module_") or CliUtil.bytes_starts_with(read cleaned, "sancov.module_") or CliUtil.bytes_starts_with(read cleaned, "ubsan.module_")
+}
+
+fn split_ws(line: read Bytes) -> Result(List(Bytes), Int) {
+    var out = try list_new(Bytes, 8)
+    let n = bytes_len(read line)
+    var i = 0
+    while i < n {
+        while i < n and (line[i] == 32 or line[i] == 9 or line[i] == 13) {
+            i += 1
+        }
+        let s = i
+        while i < n and line[i] != 32 and line[i] != 9 and line[i] != 13 {
+            i += 1
+        }
+        if i > s {
+            _ = try list_push(inout out, try CliUtil.bytes_sub(read line, s, i))
+        }
+    }
+    return ok(out)
+}
+
+fn parse_hex_int(s: read Bytes) -> Result(Int, Int) {
+    let n = bytes_len(read s)
+    if n == 0 or n > 15 {
+        return err(1)
+    }
+    var acc = 0
+    var i = 0
+    while i < n {
+        let c = s[i]
+        var d = -1
+        if c >= 48 and c <= 57 {
+            d = c - 48
+        } else if c >= 97 and c <= 102 {
+            d = c - 87
+        } else if c >= 65 and c <= 70 {
+            d = c - 55
+        }
+        if d < 0 {
+            return err(1)
+        }
+        let m = try mul_checked(acc, 16)
+        acc = try add_checked(m, d)
+        i += 1
+    }
+    return ok(acc)
+}
+
+fn audit_ffi_constructors_elf(path: read Bytes, lib_name: read Bytes, allow_san: Bool) -> Result(Unit, Int) with Env, Files, Process, Stdio {
+    let tool = match CliUtil.which("objdump") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            match CliUtil.which("llvm-objdump") {
+                ok(v2) => {
+                    yield v2
+                }
+                err(_) => {
+                    CliUtil.eprintln("FFI audit requires objdump or llvm-objdump")
+                    return err(1)
+                }
+            }
+        }
+    }
+    var rargs = try list_new(Bytes, 2)
+    _ = try list_push(inout rargs, "-r")
+    _ = try list_push(inout rargs, try bytes_clone(read path))
+    var opts = try list_new(Bytes, 1)
+    var ob = try buf_new(512)
+    var eb = try buf_new(128)
+    let rrc = try proc_run_ex(read tool, read rargs, read opts, "", inout ob, inout eb)
+    if rrc != 0 {
+        CliUtil.eprintln("FFI audit failed reading relocations")
+        return err(1)
+    }
+    let rout = try CliUtil.buf_to_bytes(read ob)
+    let rlines = try CliUtil.split_byte(read rout, 10)
+    var cur_sec: Bytes = ""
+    var seen_relocs = try set_new(Bytes, 8)
+    var i = 0
+    while i < list_len(read rlines) {
+        let ln = try CliUtil.bytes_trim(read rlines[i])
+        if CliUtil.bytes_starts_with(read ln, "RELOCATION RECORDS FOR [") {
+            let lnn = bytes_len(read ln)
+            var rb = -1
+            var k = 24
+            while k < lnn {
+                if ln[k] == 93 {
+                    rb = k
+                    break
+                }
+                k += 1
+            }
+            if rb > 24 {
+                cur_sec = try CliUtil.bytes_sub(read ln, 24, rb)
+            }
+        } else if is_init_sec(read cur_sec) {
+            let parts = try split_ws(read ln)
+            if list_len(read parts) >= 3 and not bytes_eq(read parts[0], "OFFSET") {
+                _ = try set_add(inout seen_relocs, read cur_sec)
+                if not allow_san or not is_sanitizer_ctor_target(read parts[2]) {
+                    match CliUtil.concat3("FFI library '", read lib_name, "' contains forbidden constructor in ") {
+                        ok(m) => {
+                            match CliUtil.concat2(read m, read cur_sec) {
+                                ok(m2) => {
+                                    CliUtil.eprintln(read m2)
+                                }
+                                err(_) => {
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    return err(1)
+                }
+            }
+        }
+        i += 1
+    }
+    var hargs = try list_new(Bytes, 2)
+    _ = try list_push(inout hargs, "-h")
+    _ = try list_push(inout hargs, try bytes_clone(read path))
+    var hob = try buf_new(512)
+    var heb = try buf_new(128)
+    let hrc = try proc_run_ex(read tool, read hargs, read opts, "", inout hob, inout heb)
+    if hrc != 0 {
+        CliUtil.eprintln("FFI audit failed reading sections")
+        return err(1)
+    }
+    let hout = try CliUtil.buf_to_bytes(read hob)
+    let hlines = try CliUtil.split_byte(read hout, 10)
+    i = 0
+    while i < list_len(read hlines) {
+        let parts = try split_ws(read hlines[i])
+        if list_len(read parts) >= 3 and is_init_sec(read parts[1]) {
+            let sz = match parse_hex_int(read parts[2]) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    yield 1
+                }
+            }
+            if sz > 0 and not set_has(read seen_relocs, read parts[1]) {
+                match CliUtil.concat3("FFI library '", read lib_name, "' has opaque constructor section ") {
+                    ok(m) => {
+                        match CliUtil.concat2(read m, read parts[1]) {
+                            ok(m2) => {
+                                CliUtil.eprintln(read m2)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                return err(1)
+            }
+        }
+        i += 1
+    }
+    return ok(())
+}
+
+fn read_u32_le(data: read Bytes, off: Int) -> Result(Int, Int) {
+    let n = bytes_len(read data)
+    if off < 0 or n < 4 or off > n - 4 {
+        return err(1)
+    }
+    let b0 = data[off]
+    let b1 = data[off + 1]
+    let b2 = data[off + 2]
+    let b3 = data[off + 3]
+    return ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+fn read_u32_be(data: read Bytes, off: Int) -> Result(Int, Int) {
+    let n = bytes_len(read data)
+    if off < 0 or n < 4 or off > n - 4 {
+        return err(1)
+    }
+    let b0 = data[off]
+    let b1 = data[off + 1]
+    let b2 = data[off + 2]
+    let b3 = data[off + 3]
+    return ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+fn read_u64_le(data: read Bytes, off: Int) -> Result(Int, Int) {
+    let n = bytes_len(read data)
+    if off < 0 or n < 8 or off > n - 8 {
+        return err(1)
+    }
+    let lo = try read_u32_le(read data, off)
+    let hi = try read_u32_le(read data, off + 4)
+    if hi > 2147483647 {
+        return ok(lo)
+    }
+    return ok(lo | (hi << 32))
+}
+
+fn read_cstr16(data: read Bytes, off: Int) -> Result(Bytes, Int) {
+    let n = bytes_len(read data)
+    if off < 0 or n < 16 or off > n - 16 {
+        return err(1)
+    }
+    var end_p = off
+    while end_p < off + 16 and end_p < n and data[end_p] != 0 {
+        end_p += 1
+    }
+    return CliUtil.bytes_sub(read data, off, end_p)
+}
+
+struct MachoSec {
+    seg: Bytes,
+    sname: Bytes,
+    size: Int,
+    reloff: Int,
+    nreloc: Int,
+    sflags: Int
+}
+
+struct MachoSym {
+    name: Bytes,
+    n_type: Int,
+    n_sect: Int,
+    n_val: Int
+}
+
+fn audit_macho_object(data: read Bytes, lib_name: read Bytes, expected: read Set(Bytes), allow_san: Bool, profile: read Bytes) -> Result(List(Bytes), Int) with Stdio {
+    let dlen = bytes_len(read data)
+    if dlen < 32 {
+        CliUtil.eprintln("FFI library has truncated Mach-O header")
+        return err(1)
+    }
+    let ncmds = try read_u32_le(read data, 16)
+    var off = 32
+    var secs = try list_new(MachoSec, 16)
+    var has_sym = false
+    var symoff = 0
+    var nsyms = 0
+    var stroff = 0
+    var strsize = 0
+    var ci = 0
+    while ci < ncmds {
+        if off < 0 or off > dlen - 8 {
+            CliUtil.eprintln("FFI library has truncated Mach-O load command")
+            return err(1)
+        }
+        let cmd = try read_u32_le(read data, off)
+        let cmdsize = try read_u32_le(read data, off + 4)
+        if cmdsize < 8 or cmdsize > dlen - off {
+            CliUtil.eprintln("FFI library has invalid Mach-O load command")
+            return err(1)
+        }
+        if cmd == 25 and cmdsize >= 72 {
+            let nsects = try read_u32_le(read data, off + 64)
+            var soff = off + 72
+            var si = 0
+            while si < nsects {
+                if soff < 0 or soff > off + cmdsize - 80 {
+                    CliUtil.eprintln("FFI library has truncated Mach-O section")
+                    return err(1)
+                }
+                let sname = try read_cstr16(read data, soff)
+                let seg = try read_cstr16(read data, soff + 16)
+                let size = try read_u64_le(read data, soff + 40)
+                let reloff = try read_u32_le(read data, soff + 56)
+                let nreloc = try read_u32_le(read data, soff + 60)
+                let sflags = try read_u32_le(read data, soff + 64)
+                _ = try list_push(inout secs, MachoSec { seg: seg, sname: sname, size: size, reloff: reloff, nreloc: nreloc, sflags: sflags })
+                soff += 80
+                si += 1
+            }
+        } else if cmd == 2 and cmdsize >= 24 {
+            symoff = try read_u32_le(read data, off + 8)
+            nsyms = try read_u32_le(read data, off + 12)
+            stroff = try read_u32_le(read data, off + 16)
+            strsize = try read_u32_le(read data, off + 20)
+            has_sym = true
+        }
+        off += cmdsize
+        ci += 1
+    }
+    var syms = try list_new(MachoSym, 16)
+    if has_sym {
+        let sym_bytes = try mul_checked(nsyms, 16)
+        if symoff < 0 or symoff > dlen or sym_bytes > dlen - symoff or stroff < 0 or stroff > dlen or strsize < 0 or strsize > dlen - stroff {
+            CliUtil.eprintln("FFI library has truncated Mach-O symbol table")
+            return err(1)
+        }
+        var si = 0
+        while si < nsyms {
+            let so = try add_checked(symoff, try mul_checked(si, 16))
+            let n_strx = try read_u32_le(read data, so)
+            if so < 0 or so > dlen - 16 or n_strx < 0 or n_strx >= strsize {
+                CliUtil.eprintln("FFI library has invalid Mach-O symbol")
+                return err(1)
+            }
+            let n_type = data[so + 4]
+            let n_sect = data[so + 5]
+            let n_val = try read_u64_le(read data, so + 8)
+            let sstart = try add_checked(stroff, n_strx)
+            var send_p = sstart
+            let slim = try add_checked(stroff, strsize)
+            while send_p >= 0 and send_p < slim and send_p < dlen and data[send_p] != 0 {
+                send_p += 1
+            }
+            let nm = try CliUtil.bytes_sub(read data, sstart, send_p)
+            _ = try list_push(inout syms, MachoSym { name: nm, n_type: n_type, n_sect: n_sect, n_val: n_val })
+            si += 1
+        }
+    }
+    if bytes_eq(read profile, "strict") {
+        var si = 0
+        while si < list_len(read secs) {
+            let stype = secs[si].sflags & 255
+            let sn = try bytes_clone(read secs[si].sname)
+            let is_ctor = stype == 9 or stype == 10 or stype == 22 or bytes_eq(read sn, "__mod_init_func") or bytes_eq(read sn, "__mod_term_func") or bytes_eq(read sn, "__init_offsets") or bytes_eq(read sn, "__objc_nlclslist") or bytes_eq(read sn, "__objc_nlcatlist")
+            if is_ctor and secs[si].size > 0 {
+                let width = if stype == 22 or bytes_eq(read sn, "__init_offsets") {
+                    yield 4
+                } else {
+                    yield 8
+                }
+                let need = try div_checked(try add_checked(secs[si].size, width - 1), width)
+                let nrel = secs[si].nreloc
+                let roff = secs[si].reloff
+                let rel_bytes = try mul_checked(nrel, 8)
+                if nrel < need or roff < 0 or roff > dlen or rel_bytes > dlen - roff {
+                    CliUtil.eprintln("FFI library has opaque Mach-O constructor section")
+                    return err(1)
+                }
+                var covered = try set_new(Int, 8)
+                var ri = 0
+                while ri < nrel {
+                    let ro = try add_checked(roff, try mul_checked(ri, 8))
+                    let ro4 = try add_checked(ro, 4)
+                    let r_addr = try read_u32_le(read data, ro)
+                    let r_word = try read_u32_le(read data, ro4)
+                    let r_sym = r_word & 16777215
+                    let r_ext = (r_word >> 27) & 1
+                    if not allow_san or r_ext == 0 or r_sym < 0 or r_sym >= list_len(read syms) {
+                        CliUtil.eprintln("FFI library contains forbidden Mach-O constructor")
+                        return err(1)
+                    }
+                    if not is_sanitizer_ctor_target(read syms[r_sym].name) {
+                        CliUtil.eprintln("FFI library contains forbidden Mach-O constructor")
+                        return err(1)
+                    }
+                    _ = try set_add(inout covered, r_addr)
+                    ri += 1
+                }
+                if set_len(read covered) < need {
+                    CliUtil.eprintln("FFI library has opaque Mach-O constructor section")
+                    return err(1)
+                }
+            }
+            si += 1
+        }
+    }
+    var defined = try list_new(Bytes, 16)
+    var i = 0
+    while i < list_len(read syms) {
+        let nt = syms[i].n_type
+        if (nt & 224) == 0 and (nt & 1) != 0 {
+            let kind = nt & 14
+            if not (kind == 0 and syms[i].n_val == 0) {
+                let raw_n = try bytes_clone(read syms[i].name)
+                let sym = if CliUtil.bytes_starts_with(read raw_n, "_") {
+                    yield try CliUtil.bytes_sub(read raw_n, 1, bytes_len(read raw_n))
+                } else {
+                    yield try bytes_clone(read raw_n)
+                }
+                if not (allow_san and is_sanitizer_sym(read sym)) {
+                    if bytes_eq(read profile, "strict") and not set_has(read expected, read sym) {
+                        match CliUtil.concat3("FFI library '", read lib_name, "' exports unlisted symbol '") {
+                            ok(m) => {
+                                match CliUtil.concat3(read m, read sym, "'") {
+                                    ok(m2) => {
+                                        CliUtil.eprintln(read m2)
+                                    }
+                                    err(_) => {
+                                    }
+                                }
+                            }
+                            err(_) => {
+                            }
+                        }
+                        return err(1)
+                    }
+                    let nsect_v = syms[i].n_sect
+                    if kind == 14 and nsect_v >= 1 and nsect_v <= list_len(read secs) {
+                        let sidx = nsect_v - 1
+                        if sidx >= 0 and sidx < list_len(read secs) {
+                            if bytes_eq(read secs[sidx].seg, "__TEXT") and (secs[sidx].sflags & 1024) != 0 {
+                                _ = try CliUtil.list_push_unique(inout defined, try bytes_clone(read sym))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return ok(defined)
+}
+
+fn audit_macho_bytes(data: read Bytes, lib_name: read Bytes, expected: read Set(Bytes), allow_san: Bool, profile: read Bytes, depth: Int) -> Result(List(Bytes), Int) with Stdio {
+    if depth > 4 {
+        return err(1)
+    }
+    let dlen = bytes_len(read data)
+    if CliUtil.bytes_starts_with(read data, "!<arch>\n") {
+        var pos = 8
+        var defined = try list_new(Bytes, 16)
+        var seen_obj = false
+        while pos < dlen {
+            if pos > dlen - 60 {
+                CliUtil.eprintln("FFI library has truncated archive header")
+                return err(1)
+            }
+            if data[pos + 58] != 96 or data[pos + 59] != 10 {
+                CliUtil.eprintln("FFI library has invalid archive member")
+                return err(1)
+            }
+            let raw_name = try CliUtil.bytes_sub(read data, pos, pos + 16)
+            let sz_s0 = try CliUtil.bytes_sub(read data, pos + 48, pos + 58)
+            let sz_s = try CliUtil.bytes_trim(read sz_s0)
+            let sz_sl = try bytes_slice(read sz_s, 0, bytes_len(read sz_s))
+            let sz = try slice_parse_int(sz_sl)
+            let bstart = pos + 60
+            if sz < 0 or sz > dlen - bstart {
+                CliUtil.eprintln("FFI library has truncated archive member")
+                return err(1)
+            }
+            var body = try CliUtil.bytes_sub(read data, bstart, bstart + sz)
+            pos = bstart + sz + (sz & 1)
+            var mname: Bytes = ""
+            if CliUtil.bytes_starts_with(read raw_name, "#1/") {
+                let nl0 = try CliUtil.bytes_sub(read raw_name, 3, bytes_len(read raw_name))
+                let nl1 = try CliUtil.bytes_trim(read nl0)
+                let nl_sl = try bytes_slice(read nl1, 0, bytes_len(read nl1))
+                let nlen = try slice_parse_int(nl_sl)
+                if nlen < 0 or nlen > bytes_len(read body) {
+                    CliUtil.eprintln("FFI library has truncated BSD archive name")
+                    return err(1)
+                }
+                var zend = 0
+                while zend < nlen and zend < bytes_len(read body) and body[zend] != 0 {
+                    zend += 1
+                }
+                mname = try CliUtil.bytes_sub(read body, 0, zend)
+                body = try CliUtil.bytes_sub(read body, nlen, bytes_len(read body))
+            } else {
+                let rn_len = bytes_len(read raw_name)
+                var e = rn_len
+                while e > 0 and e <= rn_len and (raw_name[e - 1] == 32 or raw_name[e - 1] == 47) {
+                    e -= 1
+                }
+                mname = try CliUtil.bytes_sub(read raw_name, 0, e)
+            }
+            let skip_m = bytes_len(read mname) == 0 or bytes_eq(read mname, "/") or bytes_eq(read mname, "//") or bytes_eq(read mname, "__.SYMDEF") or bytes_eq(read mname, "__.SYMDEF SORTED") or bytes_eq(read mname, "__.SYMDEF_64") or bytes_eq(read mname, "__.SYMDEF_64 SORTED")
+            if not skip_m {
+                seen_obj = true
+                let sub_defs = try audit_macho_bytes(read body, read lib_name, read expected, allow_san, read profile, depth + 1)
+                var sdi = 0
+                while sdi < list_len(read sub_defs) {
+                    _ = try CliUtil.list_push_unique(inout defined, try bytes_clone(read sub_defs[sdi]))
+                    sdi += 1
+                }
+            }
+        }
+        if not seen_obj {
+            CliUtil.eprintln("FFI library archive contains no object members")
+            return err(1)
+        }
+        return ok(defined)
+    }
+    if dlen >= 4 {
+        let le_magic = try read_u32_le(read data, 0)
+        if le_magic == 4277009103 {
+            return audit_macho_object(read data, read lib_name, read expected, allow_san, read profile)
+        }
+        let be_magic = try read_u32_be(read data, 0)
+        if be_magic == 3405691582 {
+            if dlen < 8 {
+                return err(1)
+            }
+            let nfat = try read_u32_be(read data, 4)
+            if nfat <= 0 or nfat > 16 or 8 + nfat * 20 > dlen {
+                return err(1)
+            }
+            var common_defs = try list_new(Bytes, 16)
+            var fi = 0
+            while fi < nfat {
+                let eoff = 8 + fi * 20
+                let sl_off = try read_u32_be(read data, eoff + 8)
+                let sl_sz = try read_u32_be(read data, eoff + 12)
+                if sl_off < 0 or sl_off > dlen or sl_sz < 0 or sl_sz > dlen - sl_off {
+                    return err(1)
+                }
+                let sl_end = try add_checked(sl_off, sl_sz)
+                let slice_b = try CliUtil.bytes_sub(read data, sl_off, sl_end)
+                let sd = try audit_macho_bytes(read slice_b, read lib_name, read expected, allow_san, read profile, depth + 1)
+                if fi == 0 {
+                    common_defs = sd
+                } else {
+                    var next_common = try list_new(Bytes, list_len(read common_defs) + 1)
+                    var ci = 0
+                    while ci < list_len(read common_defs) {
+                        if CliUtil.list_has(read sd, read common_defs[ci]) {
+                            _ = try list_push(inout next_common, try bytes_clone(read common_defs[ci]))
+                        }
+                        ci += 1
+                    }
+                    common_defs = next_common
+                }
+                fi += 1
+            }
+            return ok(common_defs)
+        }
+    }
+    CliUtil.eprintln("FFI library has unsupported Mach-O object format")
+    return err(1)
+}
+
+pub fn audit_ffi_artifact(path: read Bytes, expected_syms: read List(Bytes), lib_name: read Bytes, allow_san: Bool, profile: read Bytes) -> Result(List(Bytes), Int) with Env, Files, Process, Stdio {
+    var exp_set = try set_new(Bytes, list_len(read expected_syms) + 4)
+    var i = 0
+    while i < list_len(read expected_syms) {
+        _ = try set_add(inout exp_set, read expected_syms[i])
+        i += 1
+    }
+    if CliVersion.is_macos() {
+        let raw = try file_read(read path)
+        var defs = try audit_macho_bytes(read raw, read lib_name, read exp_set, allow_san, read profile, 0)
+        Sort.sort_list(inout defs)
+        return ok(defs)
+    }
+    if bytes_eq(read profile, "strict") {
+        try audit_ffi_constructors_elf(read path, read lib_name, allow_san)
+    }
+    let nm = match CliUtil.which("nm") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            CliUtil.eprintln("FFI audit requires nm on PATH")
+            return err(1)
+        }
+    }
+    var nargs = try list_new(Bytes, 3)
+    _ = try list_push(inout nargs, "-P")
+    _ = try list_push(inout nargs, "-g")
+    _ = try list_push(inout nargs, try bytes_clone(read path))
+    var opts = try list_new(Bytes, 1)
+    var ob = try buf_new(512)
+    var eb = try buf_new(128)
+    let rc = try proc_run_ex(read nm, read nargs, read opts, "", inout ob, inout eb)
+    if rc != 0 {
+        CliUtil.eprintln("FFI symbol audit failed")
+        return err(1)
+    }
+    let out_raw = try CliUtil.buf_to_bytes(read ob)
+    let lines = try CliUtil.split_byte(read out_raw, 10)
+    var defined = try list_new(Bytes, 16)
+    i = 0
+    while i < list_len(read lines) {
+        let s = try CliUtil.bytes_trim(read lines[i])
+        if bytes_len(read s) > 0 and not CliUtil.bytes_ends_with(read s, ":") {
+            let parts = try split_ws(read s)
+            if list_len(read parts) >= 2 {
+                let sym = try bytes_clone(read parts[0])
+                let stype = try bytes_clone(read parts[1])
+                if not bytes_eq(read stype, "U") {
+                    if not (allow_san and is_sanitizer_sym(read sym)) {
+                        if bytes_eq(read profile, "strict") and not set_has(read exp_set, read sym) {
+                            match CliUtil.concat3("FFI library '", read lib_name, "' exports unlisted symbol '") {
+                                ok(m) => {
+                                    match CliUtil.concat3(read m, read sym, "'") {
+                                        ok(m2) => {
+                                            CliUtil.eprintln(read m2)
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                            return err(1)
+                        }
+                        if bytes_eq(read stype, "T") or bytes_eq(read stype, "W") {
+                            _ = try CliUtil.list_push_unique(inout defined, try bytes_clone(read sym))
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    Sort.sort_list(inout defined)
+    return ok(defined)
+}
+
+fn parse_depfile_headers(dep_text: read Bytes, staged_src: read Bytes) -> Result(List(Bytes), Int) with Files, Env {
+    let n = bytes_len(read dep_text)
+    var joined = try buf_new(n + 16)
+    var i = 0
+    while i < n {
+        if dep_text[i] == 92 and i + 1 < n and dep_text[i + 1] == 10 {
+            try buf_push_byte(inout joined, 32)
+            i += 2
+        } else {
+            try buf_push_byte(inout joined, dep_text[i])
+            i += 1
+        }
+    }
+    let jb = try CliUtil.buf_to_bytes(read joined)
+    let jsl = try bytes_slice(read jb, 0, bytes_len(read jb))
+    let colon = match Str.find(jsl, str_slice(": "), 0) {
+        ok(p) => {
+            yield p
+        }
+        err(_) => {
+            return list_new(Bytes, 1)
+        }
+    }
+    let jlen = bytes_len(read jb)
+    if colon < 0 or colon > jlen - 2 {
+        return list_new(Bytes, 1)
+    }
+    let rhs = try CliUtil.bytes_sub(read jb, colon + 2, jlen)
+    let rn = bytes_len(read rhs)
+    var toks = try list_new(Bytes, 16)
+    var cur = try buf_new(64)
+    i = 0
+    while i < rn {
+        let c = rhs[i]
+        if c == 92 and i + 1 < rn and rhs[i + 1] == 32 {
+            try buf_push_byte(inout cur, 32)
+            i += 2
+        } else if c == 32 or c == 9 or c == 10 or c == 13 {
+            if buf_len(read cur) > 0 {
+                _ = try list_push(inout toks, try CliUtil.buf_to_bytes(read cur))
+                buf_clear(inout cur)
+            }
+            i += 1
+        } else {
+            try buf_push_byte(inout cur, c)
+            i += 1
+        }
+    }
+    if buf_len(read cur) > 0 {
+        _ = try list_push(inout toks, try CliUtil.buf_to_bytes(read cur))
+    }
+    let src_res = try CliUtil.path_abs(read staged_src)
+    var out = try list_new(Bytes, list_len(read toks) + 1)
+    i = 0
+    while i < list_len(read toks) {
+        let p = try CliUtil.path_abs(read toks[i])
+        if not bytes_eq(read p, read src_res) {
+            _ = try CliUtil.list_push_unique(inout out, take p)
+        }
+        i += 1
+    }
+    return ok(out)
+}
+
+struct DepCacheRes {
+    hit: Bool,
+    defined: List(Bytes),
+    hdr_hash: Bytes
+}
+
+fn verify_dep_cache(deps_path: read Bytes, base_dir: read Bytes, pinned_hdrs: read Map(Bytes, Bytes)) -> Result(DepCacheRes, Int) with Files {
+    let empty = try list_new(Bytes, 1)
+    if not CliUtil.is_file(read deps_path) {
+        return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+    }
+    let raw = match file_read(read deps_path) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+        }
+    }
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    match Json.parse(sl) {
+        err(_) => {
+            return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+        }
+        ok(doc) => {
+            defer Json.free_doc(take doc)
+            let r = Json.root_idx(read doc)
+            let hidx = match Json.obj_get(read doc, r, "headers") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+                }
+            }
+            let didx = match Json.obj_get(read doc, r, "defined") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+                }
+            }
+            let nh = match Json.arr_len(read doc, hidx) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+                }
+            }
+            let nd = match Json.arr_len(read doc, didx) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+                }
+            }
+            var parts = try list_new(Bytes, 8)
+            var i = 0
+            while i < nh {
+                let pair_idx = try map_err(Json.arr_get(read doc, hidx, i), |_| => 1)
+                let p0_idx = try map_err(Json.arr_get(read doc, pair_idx, 0), |_| => 1)
+                let p1_idx = try map_err(Json.arr_get(read doc, pair_idx, 1), |_| => 1)
+                let hp = match try map_err(Json.get_node(read doc, p0_idx), |_| => 1) {
+                    JsonVal.JStr(v) => {
+                        yield v
+                    }
+                    _ => {
+                        return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+                    }
+                }
+                let want_sha = match try map_err(Json.get_node(read doc, p1_idx), |_| => 1) {
+                    JsonVal.JStr(v) => {
+                        yield v
+                    }
+                    _ => {
+                        return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+                    }
+                }
+                if not CliUtil.is_file(read hp) {
+                    return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+                }
+                let got = try CliUtil.file_sha256(read hp)
+                if not bytes_eq(read got, read want_sha) {
+                    return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+                }
+                if CliUtil.path_is_relative_to(read hp, read base_dir) {
+                    if not map_has(read pinned_hdrs, read hp) {
+                        return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+                    }
+                    let exp = try map_get(read pinned_hdrs, read hp)
+                    if not bytes_eq(read exp, read got) {
+                        return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+                    }
+                }
+                _ = try list_push(inout parts, try CliUtil.concat3(read hp, ":", read got))
+                i += 1
+            }
+            var defs = try list_new(Bytes, 8)
+            i = 0
+            while i < nd {
+                let di = try map_err(Json.arr_get(read doc, didx, i), |_| => 1)
+                match try map_err(Json.get_node(read doc, di), |_| => 1) {
+                    JsonVal.JStr(v) => {
+                        _ = try list_push(inout defs, take v)
+                    }
+                    _ => {
+                        return ok(DepCacheRes { hit: false, defined: empty, hdr_hash: "" })
+                    }
+                }
+                i += 1
+            }
+            let hh = try CliUtil.hash_parts(read parts)
+            return ok(DepCacheRes { hit: true, defined: defs, hdr_hash: hh })
+        }
+    }
+}
+
+struct PkgOptsRes {
+    cflags: List(Bytes),
+    link_flags: List(Bytes),
+    package_key: Bytes
+}
+
+fn has_fw_flag(flags: read List(Bytes), fw: read Bytes) -> Bool {
+    var i = 0
+    while i + 1 < list_len(read flags) {
+        if bytes_eq(read flags[i], "-framework") and bytes_eq(read flags[i + 1], read fw) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn query_pkg_config(opts: read List(Bytes), pkgs: read List(Bytes)) -> Result(Bytes, Int) with Env, Files, Process, Stdio {
+    let tool = match CliUtil.which("pkg-config") {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            CliUtil.eprintln("FFI pkg_config requires pkg-config on PATH")
+            return err(1)
+        }
+    }
+    var args = try list_new(Bytes, list_len(read opts) + list_len(read pkgs) + 1)
+    var i = 0
+    while i < list_len(read opts) {
+        _ = try list_push(inout args, try bytes_clone(read opts[i]))
+        i += 1
+    }
+    i = 0
+    while i < list_len(read pkgs) {
+        _ = try list_push(inout args, try bytes_clone(read pkgs[i]))
+        i += 1
+    }
+    var popts = try list_new(Bytes, 1)
+    var ob = try buf_new(256)
+    var eb = try buf_new(128)
+    let rc = try proc_run_ex(read tool, read args, read popts, "", inout ob, inout eb)
+    if rc != 0 {
+        CliUtil.eprintln("FFI pkg-config failed")
+        return err(1)
+    }
+    return CliUtil.buf_to_bytes(read ob)
+}
+
+fn ffi_pkg_options(doc: read JsonDoc, root: Int) -> Result(PkgOptsRes, Int) with Env, Files, Process, Stdio {
+    let packages = try json_str_array(read doc, root, "pkg_config", 1)
+    var i = 0
+    while i < list_len(read packages) {
+        if CliUtil.bytes_ends_with(read packages[i], ".pc") {
+            CliUtil.eprintln("FFI pkg_config requires package names without the .pc extension")
+            return err(1)
+        }
+        i += 1
+    }
+    let sys_libs = try json_str_array(read doc, root, "system_libs", 1)
+    let fws = try json_str_array(read doc, root, "frameworks", 2)
+    if list_len(read fws) > 0 and not CliVersion.is_macos() {
+        CliUtil.eprintln("FFI frameworks are only supported on macOS (darwin)")
+        return err(1)
+    }
+    var cflags = try list_new(Bytes, 8)
+    var lflags = try list_new(Bytes, 8)
+    var versions = try list_new(Bytes, 4)
+    if list_len(read packages) > 0 {
+        var o1 = try list_new(Bytes, 2)
+        _ = try list_push(inout o1, "--cflags")
+        _ = try list_push(inout o1, "--libs")
+        let raw_fl = try query_pkg_config(read o1, read packages)
+        let toks = try split_ws(read raw_fl)
+        var o2 = try list_new(Bytes, 1)
+        _ = try list_push(inout o2, "--modversion")
+        let raw_ver = try query_pkg_config(read o2, read packages)
+        versions = try CliUtil.split_byte(read raw_ver, 10)
+        var ti = 0
+        while ti < list_len(read toks) {
+            let tok = try bytes_clone(read toks[ti])
+            let tlen = bytes_len(read tok)
+            if CliUtil.bytes_starts_with(read tok, "-I") or CliUtil.bytes_starts_with(read tok, "-L") or (CliUtil.bytes_starts_with(read tok, "-F") and CliVersion.is_macos()) {
+                let fl = try CliUtil.bytes_sub(read tok, 0, 2)
+                var dir_s: Bytes = ""
+                if tlen > 2 {
+                    dir_s = try CliUtil.bytes_sub(read tok, 2, tlen)
+                    ti += 1
+                } else if ti + 1 < list_len(read toks) {
+                    dir_s = try bytes_clone(read toks[ti + 1])
+                    ti += 2
+                } else {
+                    CliUtil.eprintln("FFI pkg-config search dir missing")
+                    return err(1)
+                }
+                if not CliUtil.bytes_starts_with(read dir_s, "/") or not CliUtil.is_dir(read dir_s) {
+                    CliUtil.eprintln("FFI pkg-config directory requires an existing absolute directory")
+                    return err(1)
+                }
+                let rdir = try CliUtil.path_abs(read dir_s)
+                let combined = try CliUtil.concat2(read fl, read rdir)
+                if bytes_eq(read fl, "-I") {
+                    _ = try list_push(inout cflags, take combined)
+                } else if bytes_eq(read fl, "-L") {
+                    _ = try list_push(inout lflags, take combined)
+                } else {
+                    _ = try list_push(inout cflags, try bytes_clone(read combined))
+                    _ = try list_push(inout lflags, take combined)
+                }
+            } else if CliUtil.bytes_starts_with(read tok, "-l") {
+                var nm: Bytes = ""
+                if tlen > 2 {
+                    nm = try CliUtil.bytes_sub(read tok, 2, tlen)
+                    ti += 1
+                } else if ti + 1 < list_len(read toks) {
+                    nm = try bytes_clone(read toks[ti + 1])
+                    ti += 2
+                } else {
+                    return err(1)
+                }
+                if not CliUtil.list_has(read sys_libs, read nm) {
+                    CliUtil.eprintln("pkg-config returned unlisted system library")
+                    return err(1)
+                }
+                _ = try list_push(inout lflags, try CliUtil.concat2("-l", read nm))
+            } else if bytes_eq(read tok, "-framework") or CliUtil.bytes_starts_with(read tok, "-Wl,-framework,") {
+                var fw: Bytes = ""
+                if bytes_eq(read tok, "-framework") {
+                    if ti + 1 < list_len(read toks) {
+                        fw = try bytes_clone(read toks[ti + 1])
+                        ti += 2
+                    } else {
+                        return err(1)
+                    }
+                } else {
+                    fw = try CliUtil.bytes_sub(read tok, 15, tlen)
+                    ti += 1
+                }
+                if not CliVersion.is_macos() or not CliUtil.list_has(read fws, read fw) {
+                    CliUtil.eprintln("pkg-config returned unlisted macOS framework")
+                    return err(1)
+                }
+                if not has_fw_flag(read lflags, read fw) {
+                    _ = try list_push(inout lflags, "-framework")
+                    _ = try list_push(inout lflags, take fw)
+                }
+            } else {
+                CliUtil.eprintln("unsupported pkg-config flag in FFI manifest")
+                return err(1)
+            }
+        }
+    }
+    i = 0
+    while i < list_len(read sys_libs) {
+        let lf = try CliUtil.concat2("-l", read sys_libs[i])
+        if not CliUtil.list_has(read lflags, read lf) {
+            _ = try list_push(inout lflags, take lf)
+        }
+        i += 1
+    }
+    i = 0
+    while i < list_len(read fws) {
+        if not has_fw_flag(read lflags, read fws[i]) {
+            _ = try list_push(inout lflags, "-framework")
+            _ = try list_push(inout lflags, try bytes_clone(read fws[i]))
+        }
+        i += 1
+    }
+    var kb = try buf_new(128)
+    try buf_push_byte(inout kb, 91)
+    try buf_append_bytes(inout kb, try CliGraph.encode_json_str_list(read packages))
+    try buf_push_byte(inout kb, 44)
+    try buf_append_bytes(inout kb, try CliGraph.encode_json_str_list(read versions))
+    try buf_push_byte(inout kb, 44)
+    try buf_append_bytes(inout kb, try CliGraph.encode_json_str_list(read fws))
+    try buf_push_byte(inout kb, 93)
+    return ok(PkgOptsRes { cflags: cflags, link_flags: lflags, package_key: try CliUtil.buf_to_bytes(read kb) })
+}
+
+fn build_ffi_archive(layout: read RainLayout, name: read Bytes, raw_bytes: read Bytes, base_dir: read Bytes, pinned_hdrs: read Map(Bytes, Bytes), sym_list: read List(Bytes), arc_path: read Bytes, deps_path: read Bytes, cc: read Bytes, opt: read Bytes, cflags: read List(Bytes), sanitize: Bool, src_ext: read Bytes, profile: read Bytes) -> Result(DepCacheRes, Int) with Files, Env, Process, Stdio, Clock {
+    let pid_s = try CliUtil.int_to_bytes(process_id())
+    let pfx = try CliUtil.concat3(read arc_path, ".", read pid_s)
+    let c_tmp = try CliUtil.concat2(read pfx, read src_ext)
+    let o_tmp = try CliUtil.concat2(read pfx, ".o")
+    let d_tmp = try CliUtil.concat2(read pfx, ".d")
+    let a_tmp = try CliUtil.concat2(read pfx, ".a")
+    let m_tmp = try CliUtil.concat2(read pfx, ".deps.tmp")
+    _ = try file_write(read c_tmp, read raw_bytes)
+    var args = try list_new(Bytes, list_len(read cflags) + 20)
+    if bytes_eq(read src_ext, ".m") {
+        _ = try list_push(inout args, "-ObjC")
+        _ = try list_push(inout args, "-fobjc-arc")
+    }
+    _ = try list_push(inout args, "-std=c17")
+    _ = try list_push(inout args, "-fPIC")
+    _ = try list_push(inout args, "-Wall")
+    _ = try list_push(inout args, "-Wextra")
+    _ = try list_push(inout args, "-Werror")
+    _ = try list_push(inout args, try bytes_clone(read opt))
+    let scp = try CliCache.stack_clash_flags(read layout.cache_dir, read cc)
+    var i = 0
+    while i < list_len(read scp) {
+        _ = try list_push(inout args, try bytes_clone(read scp[i]))
+        i += 1
+    }
+    if sanitize {
+        _ = try list_push(inout args, "-fsanitize=address,undefined")
+        _ = try list_push(inout args, "-fno-sanitize=function")
+        _ = try list_push(inout args, "-fno-omit-frame-pointer")
+    }
+    _ = try list_push(inout args, "-iquote")
+    _ = try list_push(inout args, try bytes_clone(read base_dir))
+    _ = try list_push(inout args, "-MMD")
+    _ = try list_push(inout args, "-MF")
+    _ = try list_push(inout args, try bytes_clone(read d_tmp))
+    i = 0
+    while i < list_len(read cflags) {
+        _ = try list_push(inout args, try bytes_clone(read cflags[i]))
+        i += 1
+    }
+    _ = try list_push(inout args, "-c")
+    _ = try list_push(inout args, try bytes_clone(read c_tmp))
+    _ = try list_push(inout args, "-o")
+    _ = try list_push(inout args, try bytes_clone(read o_tmp))
+    var opts = try list_new(Bytes, 1)
+    var ob = try buf_new(64)
+    var eb = try buf_new(256)
+    let crc = match proc_run_ex(read cc, read args, read opts, "", inout ob, inout eb) {
+        ok(v) => {
+            yield v
+        }
+        err(e) => {
+            _ = file_remove(read c_tmp)
+            _ = file_remove(read o_tmp)
+            _ = file_remove(read d_tmp)
+            return err(e)
+        }
+    }
+    if crc != 0 {
+        let es = try CliUtil.buf_to_bytes(read eb)
+        CliUtil.eprint_raw(read es)
+        _ = file_remove(read c_tmp)
+        _ = file_remove(read o_tmp)
+        _ = file_remove(read d_tmp)
+        return err(1)
+    }
+    var hdrs = try list_new(Bytes, 8)
+    if CliUtil.is_file(read d_tmp) {
+        let dtxt = try file_read(read d_tmp)
+        hdrs = try parse_depfile_headers(read dtxt, read c_tmp)
+    }
+    var hdr_parts = try list_new(Bytes, list_len(read hdrs) + 1)
+    var mb = try buf_new(256)
+    try buf_append_slice(inout mb, str_slice("{\"headers\":["))
+    i = 0
+    while i < list_len(read hdrs) {
+        let hp = try bytes_clone(read hdrs[i])
+        let got = try CliUtil.file_sha256(read hp)
+        if CliUtil.path_is_relative_to(read hp, read base_dir) {
+            if not map_has(read pinned_hdrs, read hp) {
+                let rel = try CliUtil.path_relative_to(read hp, read base_dir)
+                match CliUtil.concat3("FFI library '", read name, "' includes unpinned local header '") {
+                    ok(m) => {
+                        match CliUtil.concat3(read m, read rel, "'") {
+                            ok(m2) => {
+                                CliUtil.eprintln(read m2)
+                            }
+                            err(_) => {
+                            }
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                _ = file_remove(read c_tmp)
+                _ = file_remove(read o_tmp)
+                _ = file_remove(read d_tmp)
+                return err(1)
+            }
+            let want = try map_get(read pinned_hdrs, read hp)
+            if not bytes_eq(read want, read got) {
+                CliUtil.eprintln("FFI header SHA-256 mismatch")
+                _ = file_remove(read c_tmp)
+                _ = file_remove(read o_tmp)
+                _ = file_remove(read d_tmp)
+                return err(1)
+            }
+        }
+        if i > 0 {
+            try buf_push_byte(inout mb, 44)
+        }
+        try buf_push_byte(inout mb, 91)
+        try CliUtil.append_json_str(inout mb, read hp)
+        try buf_push_byte(inout mb, 44)
+        try CliUtil.append_json_str(inout mb, read got)
+        try buf_push_byte(inout mb, 93)
+        _ = try list_push(inout hdr_parts, try CliUtil.concat3(read hp, ":", read got))
+        i += 1
+    }
+    let cc_bn = try CliUtil.path_basename(read cc)
+    let cc_low = try CliUtil.bytes_to_lower(read cc_bn)
+    let allow_san = sanitize or CliUtil.bytes_contains(read cc_low, "san")
+    let defs = match audit_ffi_artifact(read o_tmp, read sym_list, read name, allow_san, read profile) {
+        ok(v) => {
+            yield v
+        }
+        err(e) => {
+            _ = file_remove(read c_tmp)
+            _ = file_remove(read o_tmp)
+            _ = file_remove(read d_tmp)
+            return err(e)
+        }
+    }
+    var aargs = try list_new(Bytes, 3)
+    _ = try list_push(inout aargs, "rcs")
+    _ = try list_push(inout aargs, try bytes_clone(read a_tmp))
+    _ = try list_push(inout aargs, try bytes_clone(read o_tmp))
+    var aob = try buf_new(64)
+    var aeb = try buf_new(128)
+    let arc_rc = try proc_run_ex("ar", read aargs, read opts, "", inout aob, inout aeb)
+    if arc_rc != 0 {
+        let es = try CliUtil.buf_to_bytes(read aeb)
+        CliUtil.eprint_raw(read es)
+        _ = file_remove(read c_tmp)
+        _ = file_remove(read o_tmp)
+        _ = file_remove(read d_tmp)
+        _ = file_remove(read a_tmp)
+        return err(1)
+    }
+    try buf_append_slice(inout mb, str_slice("],\"defined\":"))
+    try buf_append_bytes(inout mb, try CliGraph.encode_json_str_list(read defs))
+    try buf_push_byte(inout mb, 125)
+    let mb_b = try CliUtil.buf_to_bytes(read mb)
+    _ = try file_write(read m_tmp, read mb_b)
+    try file_rename(read a_tmp, read arc_path)
+    try file_rename(read m_tmp, read deps_path)
+    _ = file_remove(read c_tmp)
+    _ = file_remove(read o_tmp)
+    _ = file_remove(read d_tmp)
+    let hh = try CliUtil.hash_parts(read hdr_parts)
+    return ok(DepCacheRes { hit: true, defined: defs, hdr_hash: hh })
+}
+
+fn build_manifest_ffi_archives(layout: read RainLayout, manifest: read Bytes, mod_needed: read List(Bytes), ffi_dir: read Bytes, cc: read Bytes, opt: read Bytes, sanitize: Bool, is_root: Bool, pinned: inout List(Bytes), global_allowed: inout Set(Bytes), out_res: inout FfiResolveResult) -> Result(Unit, Int) with Files, Env, Process, Stdio, Clock {
+    let raw = match file_read(read manifest) {
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            match CliUtil.concat2("invalid FFI manifest ", read manifest) {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return err(1)
+        }
+    }
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    match Json.parse(sl) {
+        err(_) => {
+            match CliUtil.concat2("invalid FFI manifest ", read manifest) {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return err(1)
+        }
+        ok(doc) => {
+            defer Json.free_doc(take doc)
+            let root = Json.root_idx(read doc)
+            let _rl = match Json.obj_len(read doc, root) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    CliUtil.eprintln("FFI manifest must be a JSON object")
+                    return err(1)
+                }
+            }
+            let base_dir = try CliUtil.path_dirname(read manifest)
+            let popts = try ffi_pkg_options(read doc, root)
+            let libs_idx = match Json.obj_get(read doc, root, "libraries") {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    if list_len(read mod_needed) > 0 {
+                        CliUtil.eprintln("FFI symbol(s) not audited/pinned in manifest")
+                        return err(1)
+                    }
+                    return ok(())
+                }
+            }
+            let nlibs = match Json.arr_len(read doc, libs_idx) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    CliUtil.eprintln("FFI libraries must be an array")
+                    return err(1)
+                }
+            }
+            var allowed_here = try set_new(Bytes, 16)
+            var defined_here = try set_new(Bytes, 16)
+            var li = 0
+            while li < nlibs {
+                let lidx = try map_err(Json.arr_get(read doc, libs_idx, li), |_| => 1)
+                let name = try json_str_or_empty(read doc, lidx, "name")
+                if not valid_ffi_name(read name) {
+                    CliUtil.eprintln("invalid FFI library name")
+                    return err(1)
+                }
+                let prof0 = try json_str_or_empty(read doc, lidx, "profile")
+                let profile = if bytes_len(read prof0) > 0 {
+                    yield prof0
+                } else {
+                    yield "strict"
+                }
+                if not is_valid_profile(read profile) {
+                    CliUtil.eprintln("FFI library has invalid profile")
+                    return err(1)
+                }
+                if bytes_eq(read profile, "native_init") and not is_root {
+                    CliUtil.eprintln("FFI library uses profile 'native_init', which is forbidden in dependency manifests")
+                    return err(1)
+                }
+                let sha = try json_str_or_empty(read doc, lidx, "sha256")
+                if not is_hex64(read sha) {
+                    CliUtil.eprintln("FFI library requires a valid SHA-256")
+                    return err(1)
+                }
+                let src_v = try json_str_or_empty(read doc, lidx, "source")
+                let arc_v = try json_str_or_empty(read doc, lidx, "archive")
+                let has_src = bytes_len(read src_v) > 0
+                let has_arc = bytes_len(read arc_v) > 0
+                if (has_src and has_arc) or (not has_src and not has_arc) {
+                    CliUtil.eprintln("FFI library must specify one 'source' or 'archive' path")
+                    return err(1)
+                }
+                let rel_p = if has_src {
+                    yield try bytes_clone(read src_v)
+                } else {
+                    yield try bytes_clone(read arc_v)
+                }
+                let lbl_p = if has_src {
+                    yield "source"
+                } else {
+                    yield "archive"
+                }
+                let target = try safe_rel_file(read base_dir, read rel_p, read lbl_p)
+                let src_ext = try CliUtil.path_ext(read target)
+                if has_src {
+                    if not bytes_eq(read src_ext, ".c") and not bytes_eq(read src_ext, ".m") {
+                        CliUtil.eprintln("FFI library source must end in .c or .m")
+                        return err(1)
+                    }
+                    if bytes_eq(read src_ext, ".m") and not CliVersion.is_macos() {
+                        CliUtil.eprintln("FFI library Objective-C source is only supported on macOS (darwin)")
+                        return err(1)
+                    }
+                }
+                let raw_bytes = try file_read(read target)
+                let rsl = try bytes_slice(read raw_bytes, 0, bytes_len(read raw_bytes))
+                let got_sha = try map_err(Crypto.sha256_hex(rsl), |_| => 2)
+                let sha_low = try CliUtil.bytes_to_lower(read sha)
+                if not bytes_eq(read got_sha, read sha_low) {
+                    CliUtil.eprintln("FFI SHA-256 mismatch")
+                    return err(1)
+                }
+                let sym_list = try json_str_array(read doc, lidx, "symbols", 3)
+                var si = 0
+                while si < list_len(read sym_list) {
+                    if set_has(read global_allowed, read sym_list[si]) {
+                        CliUtil.eprintln("duplicate FFI symbol(s) across FFI manifests")
+                        return err(1)
+                    }
+                    _ = try set_add(inout allowed_here, read sym_list[si])
+                    _ = try set_add(inout global_allowed, read sym_list[si])
+                    si += 1
+                }
+                var pinned_hdrs = try map_new(Bytes, Bytes, 4)
+                match Json.obj_get(read doc, lidx, "headers") {
+                    ok(hidx) => {
+                        let hn = match Json.obj_len(read doc, hidx) {
+                            ok(v) => {
+                                yield v
+                            }
+                            err(_) => {
+                                CliUtil.eprintln("FFI library headers must be an object of path: sha256")
+                                return err(1)
+                            }
+                        }
+                        var hi = 0
+                        while hi < hn {
+                            let hent = try map_err(Json.obj_entry_at(read doc, hidx, hi), |_| => 1)
+                            let hsha = match try map_err(Json.get_node(read doc, hent.val_idx), |_| => 1) {
+                                JsonVal.JStr(v) => {
+                                    yield v
+                                }
+                                _ => {
+                                    CliUtil.eprintln("FFI header requires a valid SHA-256")
+                                    return err(1)
+                                }
+                            }
+                            if not is_hex64(read hsha) {
+                                CliUtil.eprintln("FFI header requires a valid SHA-256")
+                                return err(1)
+                            }
+                            let hp = try safe_rel_file(read base_dir, read hent.key, "header")
+                            let hgot = try CliUtil.file_sha256(read hp)
+                            let hlow = try CliUtil.bytes_to_lower(read hsha)
+                            if not bytes_eq(read hgot, read hlow) {
+                                CliUtil.eprintln("FFI header SHA-256 mismatch")
+                                return err(1)
+                            }
+                            _ = try map_put(inout pinned_hdrs, read hp, take hgot)
+                            hi += 1
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                if has_arc {
+                    let k16 = try CliUtil.bytes_sub(read got_sha, 0, 16)
+                    let sname = try CliUtil.concat3(read name, "-", read k16)
+                    let sname2 = try CliUtil.concat2(read sname, ".a")
+                    let staged = try CliUtil.path_join(read ffi_dir, read sname2)
+                    if not CliUtil.is_file(read staged) {
+                        try CliUtil.write_file_atomic(read staged, read raw_bytes, 0)
+                    }
+                    let ldefs = try audit_ffi_artifact(read staged, read sym_list, read name, false, read profile)
+                    if bytes_eq(read profile, "native_init") {
+                        si = 0
+                        while si < list_len(read sym_list) {
+                            if not CliUtil.list_has(read ldefs, read sym_list[si]) {
+                                CliUtil.eprintln("FFI library does not define declared symbol(s)")
+                                return err(1)
+                            }
+                            si += 1
+                        }
+                    }
+                    si = 0
+                    while si < list_len(read ldefs) {
+                        _ = try set_add(inout defined_here, read ldefs[si])
+                        si += 1
+                    }
+                    _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("ffi/", read sname2))
+                    _ = try list_push(inout out_res.archives, take staged)
+                    _ = try list_push(inout out_res.hashes, take got_sha)
+                } else {
+                    var kparts = try list_new(Bytes, list_len(read popts.cflags) + 10)
+                    _ = try list_push(inout kparts, try bytes_clone(read cc))
+                    _ = try list_push(inout kparts, try bytes_clone(read opt))
+                    _ = try list_push(inout kparts, "pic_nofn")
+                    let san_s = if sanitize {
+                        yield "True"
+                    } else {
+                        yield "False"
+                    }
+                    _ = try list_push(inout kparts, take san_s)
+                    _ = try list_push(inout kparts, try bytes_clone(read got_sha))
+                    _ = try list_push(inout kparts, try bytes_clone(read popts.package_key))
+                    _ = try list_push(inout kparts, try bytes_clone(read src_ext))
+                    _ = try list_push(inout kparts, try bytes_clone(read profile))
+                    var ci = 0
+                    while ci < list_len(read popts.cflags) {
+                        _ = try list_push(inout kparts, try bytes_clone(read popts.cflags[ci]))
+                        ci += 1
+                    }
+                    let akey = try CliUtil.hash_parts(read kparts)
+                    let a16 = try CliUtil.bytes_sub(read akey, 0, 16)
+                    let aname = try CliUtil.concat3(read name, "-", read a16)
+                    let aname_a = try CliUtil.concat2(read aname, ".a")
+                    let aname_d = try CliUtil.concat2(read aname, ".deps.json")
+                    let arc_path = try CliUtil.path_join(read ffi_dir, read aname_a)
+                    let deps_path = try CliUtil.path_join(read ffi_dir, read aname_d)
+                    var dres = DepCacheRes { hit: false, defined: try list_new(Bytes, 1), hdr_hash: "" }
+                    if CliUtil.is_file(read arc_path) {
+                        dres = try verify_dep_cache(read deps_path, read base_dir, read pinned_hdrs)
+                    }
+                    if not dres.hit {
+                        dres = try build_ffi_archive(read layout, read name, read raw_bytes, read base_dir, read pinned_hdrs, read sym_list, read arc_path, read deps_path, read cc, read opt, read popts.cflags, sanitize, read src_ext, read profile)
+                    }
+                    if bytes_eq(read profile, "native_init") {
+                        si = 0
+                        while si < list_len(read sym_list) {
+                            if not CliUtil.list_has(read dres.defined, read sym_list[si]) {
+                                CliUtil.eprintln("FFI library does not define declared symbol(s)")
+                                return err(1)
+                            }
+                            si += 1
+                        }
+                    }
+                    si = 0
+                    while si < list_len(read dres.defined) {
+                        _ = try set_add(inout defined_here, read dres.defined[si])
+                        si += 1
+                    }
+                    _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("ffi/", read aname_a))
+                    _ = try CliUtil.list_push_unique(inout pinned, try CliUtil.concat2("ffi/", read aname_d))
+                    _ = try list_push(inout out_res.archives, take arc_path)
+                    _ = try list_push(inout out_res.hashes, take akey)
+                    _ = try list_push(inout out_res.hashes, dres.hdr_hash)
+                }
+                li += 1
+            }
+            var ni = 0
+            while ni < list_len(read mod_needed) {
+                if not set_has(read allowed_here, read mod_needed[ni]) {
+                    CliUtil.eprintln("FFI symbol(s) not audited/pinned in manifest")
+                    return err(1)
+                }
+                if not set_has(read defined_here, read mod_needed[ni]) {
+                    CliUtil.eprintln("FFI symbol(s) not defined by any audited FFI library")
+                    return err(1)
+                }
+                ni += 1
+            }
+            _ = try list_push(inout out_res.hashes, popts.package_key)
+            var fi = 0
+            while fi < list_len(read popts.link_flags) {
+                if bytes_eq(read popts.link_flags[fi], "-framework") and fi + 1 < list_len(read popts.link_flags) {
+                    let fw = try bytes_clone(read popts.link_flags[fi + 1])
+                    if not has_fw_flag(read out_res.link_flags, read fw) {
+                        _ = try list_push(inout out_res.link_flags, "-framework")
+                        _ = try list_push(inout out_res.link_flags, try bytes_clone(read fw))
+                    }
+                    fi += 2
+                } else {
+                    _ = try CliUtil.list_push_unique(inout out_res.link_flags, try bytes_clone(read popts.link_flags[fi]))
+                    fi += 1
+                }
+            }
+            return ok(())
+        }
+    }
+}
+
+fn ffi_link_lib_hashes(link_flags: read List(Bytes)) -> Result(List(Bytes), Int) with Files, Env {
+    var search_dirs = try list_new(Bytes, 4)
+    var lib_names = try list_new(Bytes, 4)
+    var i = 0
+    while i < list_len(read link_flags) {
+        let fl = try bytes_clone(read link_flags[i])
+        let flen = bytes_len(read fl)
+        if CliUtil.bytes_starts_with(read fl, "-L") and flen > 2 {
+            _ = try list_push(inout search_dirs, try CliUtil.bytes_sub(read fl, 2, flen))
+        } else if CliUtil.bytes_starts_with(read fl, "-l") and flen > 2 {
+            _ = try list_push(inout lib_names, try CliUtil.bytes_sub(read fl, 2, flen))
+        }
+        i += 1
+    }
+    var exts = try list_new(Bytes, 3)
+    if CliVersion.is_macos() {
+        _ = try list_push(inout exts, ".a")
+        _ = try list_push(inout exts, ".dylib")
+        _ = try list_push(inout exts, ".so")
+    } else {
+        _ = try list_push(inout exts, ".a")
+        _ = try list_push(inout exts, ".so")
+        _ = try list_push(inout exts, ".dylib")
+    }
+    var out = try list_new(Bytes, 4)
+    var ni = 0
+    while ni < list_len(read lib_names) {
+        let lname = try bytes_clone(read lib_names[ni])
+        var di = 0
+        var matched = false
+        while di < list_len(read search_dirs) and not matched {
+            var ei = 0
+            while ei < list_len(read exts) and not matched {
+                let fnm = try CliUtil.concat3("lib", read lname, read exts[ei])
+                let cand = try CliUtil.path_join(read search_dirs[di], read fnm)
+                if CliUtil.is_file(read cand) {
+                    let dig = try CliUtil.file_sha256(read cand)
+                    let entry = try CliUtil.concat3("lib:", read cand, ":")
+                    _ = try list_push(inout out, try CliUtil.concat2(read entry, read dig))
+                    matched = true
+                }
+                ei += 1
+            }
+            di += 1
+        }
+        ni += 1
+    }
+    return ok(out)
+}
+
+pub fn resolve_ffi_archives(layout: read RainLayout, rainc: read Bytes, entry_path: read Bytes, mods: read List(Bytes), manifest_arg: read Bytes, release: Bool, sanitize: Bool, pinned: inout List(Bytes)) -> Result(FfiResolveResult, Int) with Files, Env, Process, Stdio, Clock {
+    var out = FfiResolveResult { archives: try list_new(Bytes, 4), hashes: try list_new(Bytes, 8), link_flags: try list_new(Bytes, 8) }
+    var externs = try list_new(ModExterns, 4)
+    var needed = try list_new(Bytes, 8)
+    var i = 0
+    while i < list_len(read mods) {
+        let syms = try CliGraph.scan_ffi_externs(read rainc, read mods[i], read layout.cache_dir, inout pinned)
+        if list_len(read syms) > 0 {
+            var si = 0
+            while si < list_len(read syms) {
+                _ = try CliUtil.list_push_unique(inout needed, try bytes_clone(read syms[si]))
+                si += 1
+            }
+            _ = try list_push(inout externs, ModExterns { mod_path: try bytes_clone(read mods[i]), symbols: syms })
+        }
+        i += 1
+    }
+    if list_len(read needed) == 0 and bytes_len(read manifest_arg) == 0 {
+        return ok(out)
+    }
+    let groups = try resolve_ffi_manifests(read layout, read entry_path, read externs, read needed, read manifest_arg)
+    let ffi_dir = try CliUtil.path_join(read layout.cache_dir, "ffi")
+    try CliUtil.mkdir_p(read ffi_dir)
+    let cc = CliCache.find_cc()
+    let opt = if release {
+        yield "-O3"
+    } else if sanitize {
+        yield "-O1"
+    } else {
+        yield "-O0"
+    }
+    var global_allowed = try set_new(Bytes, 16)
+    i = 0
+    while i < list_len(read groups) {
+        let is_root = try is_root_ffi_manifest(read layout, read entry_path, read groups[i].manifest, read manifest_arg)
+        try build_manifest_ffi_archives(read layout, read groups[i].manifest, read groups[i].symbols, read ffi_dir, read cc, read opt, sanitize, is_root, inout pinned, inout global_allowed, inout out)
+        i += 1
+    }
+    let lib_hs = try ffi_link_lib_hashes(read out.link_flags)
+    i = 0
+    while i < list_len(read lib_hs) {
+        _ = try list_push(inout out.hashes, try bytes_clone(read lib_hs[i]))
+        i += 1
+    }
+    return ok(out)
+}
+
+pub fn reject_wasm_ffi_if_present(rainc: read Bytes, cache_dir: read Bytes, mods: read List(Bytes), manifest_arg: read Bytes, target: read Bytes, pinned: inout List(Bytes)) -> Result(Unit, Int) with Files, Env, Process, Stdio, Clock {
+    if bytes_len(read manifest_arg) > 0 {
+        match CliUtil.concat3("C FFI manifests (--ffi) are not supported on WebAssembly target '", read target, "'") {
+            ok(m) => {
+                CliUtil.eprintln(read m)
+            }
+            err(_) => {
+            }
+        }
+        return err(1)
+    }
+    var i = 0
+    while i < list_len(read mods) {
+        let syms = try CliGraph.scan_ffi_externs(read rainc, read mods[i], read cache_dir, inout pinned)
+        if list_len(read syms) > 0 {
+            match CliUtil.concat3("C FFI extern(s) are not supported on WebAssembly target '", read target, "'") {
+                ok(m) => {
+                    CliUtil.eprintln(read m)
+                }
+                err(_) => {
+                }
+            }
+            return err(1)
+        }
+        i += 1
+    }
+    return ok(())
+}

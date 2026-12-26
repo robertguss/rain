@@ -24,8 +24,12 @@ pub fn cache_root() -> Result(Bytes, Int) with Env {
         }
     }
     let home = match env_get("HOME") {
-        ok(v) => { yield v }
-        err(_) => { return ok("/tmp/.cache/rain") }
+        ok(v) => {
+            yield v
+        }
+        err(_) => {
+            return ok("/tmp/.cache/rain")
+        }
     }
     let c1 = try CliUtil.path_join(read home, ".cache")
     return CliUtil.path_join(read c1, "rain")
@@ -130,14 +134,5 @@ pub fn resolve_layout() -> Result(RainLayout, Int) with Env, Files {
     let libexec_base = try CliUtil.path_join(read prefix, "libexec")
     let libexec_dir = try CliUtil.path_join(read libexec_base, "rain")
     let cdir = try cache_root()
-    return ok(RainLayout {
-        prefix: prefix,
-        share: share,
-        std_dir: std_dir,
-        src_dir: src_dir,
-        runtime_dir: runtime_dir,
-        formal_dir: formal_dir,
-        libexec_dir: libexec_dir,
-        cache_dir: cdir
-    })
+    return ok(RainLayout { prefix: prefix, share: share, std_dir: std_dir, src_dir: src_dir, runtime_dir: runtime_dir, formal_dir: formal_dir, libexec_dir: libexec_dir, cache_dir: cdir })
 }
