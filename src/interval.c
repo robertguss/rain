@@ -136,6 +136,13 @@ typedef struct {
     int64_t trans_gap;
 } RelLenWit;
 
+typedef struct {
+    int64_t len_lo;
+    int64_t expr_off;
+    RelLenWit wit;
+    const CallArg *swap_peer;
+} IndexCertData;
+
 typedef enum {
     SUB_ORD_NONE = 0,
     SUB_ORD_INTERVAL,
@@ -1279,10 +1286,11 @@ static void cert_emit_width(IChecker *ic, uint32_t line, uint32_t col,
 }
 
 static void cert_emit_index(IChecker *ic, const IState *s, uint32_t line, uint32_t col,
-                            Interval idx_iv, int64_t len_lo, int64_t expr_off,
-                            const RelLenWit *wit, int32_t prov_var) {
+                            const Expr *idx, Interval idx_iv, const IndexCertData *d) {
     if (ic->cert_out == NULL || ic->dry_depth > 0u) { return; }
     (*ic->proved_count)++;
+    const RelLenWit *wit = &d->wit;
+    int32_t prov_var = idx->kind == EX_VAR ? istate_find_idx(s, idx->u.var_name) : -1;
     const char *mode = "interval";
     int32_t iv = -1;
     int32_t av = -1;
@@ -1291,7 +1299,7 @@ static void cert_emit_index(IChecker *ic, const IState *s, uint32_t line, uint32
     size_t emark = ic->arena->offset_bytes;
     CertLufEdge *edges = NULL;
     uint32_t ecount = 0u;
-    if (wit != NULL && wit->ok) {
+    if (wit->ok) {
         iv = wit->var_idx;
         av = wit->anchor_idx;
         rel_off = wit->rel_off;
@@ -1308,17 +1316,21 @@ static void cert_emit_index(IChecker *ic, const IState *s, uint32_t line, uint32
         } else if (wit->kind == 3u) { mode = "trans_rel"; }
     }
     cert_begin(ic, "index_bounds", line, col);
+    if (d->swap_peer != NULL) {
+        fprintf(ic->cert_out, ",\"swap_peer\":{\"line\":%u,\"col\":%u}",
+                d->swap_peer->line, d->swap_peer->col);
+    }
     fputs(",\"i_lo\":", ic->cert_out);
     cert_fprint_i128(ic->cert_out, idx_iv.lo);
     fputs(",\"i_hi\":", ic->cert_out);
     cert_fprint_i128(ic->cert_out, idx_iv.hi);
-    fprintf(ic->cert_out, ",\"len_lo\":%lld,\"witness_mode\":", (long long)len_lo);
+    fprintf(ic->cert_out, ",\"len_lo\":%lld,\"witness_mode\":", (long long)d->len_lo);
     cert_fprint_json_str(ic->cert_out, mode);
     fputs(",\"idx_var\":", ic->cert_out);
     cert_fprint_var(ic->cert_out, s, iv);
     fputs(",\"anchor_var\":", ic->cert_out);
     cert_fprint_var(ic->cert_out, s, av);
-    fprintf(ic->cert_out, ",\"expr_offset\":%lld,\"rel_offset\":", (long long)expr_off);
+    fprintf(ic->cert_out, ",\"expr_offset\":%lld,\"rel_offset\":", (long long)d->expr_off);
     cert_fprint_i128(ic->cert_out, rel_off);
     fprintf(ic->cert_out, ",\"trans_gap\":%lld,\"luf_edges\":", (long long)tgap);
     cert_fprint_luf_edges(ic->cert_out, s, edges, ecount);
@@ -1553,6 +1565,22 @@ static void build_arith_proof_goal(const char *lhs, const char *sym, const char 
     }
 }
 
+static bool prove_index_upper(const Program *prog, const IState *s, const char *cpath,
+                              const Expr *idx, Interval idx_iv, IndexCertData *d) {
+    const IVar *cv = istate_find_c(s, cpath);
+    if (cv != NULL && cv->len_range.lo > (rain_i128)d->len_lo &&
+        i128_fits_i64(cv->len_range.lo, cv->len_range.lo)) {
+        d->len_lo = (int64_t)cv->len_range.lo;
+    }
+    int64_t flo = fact_len_lo(s, cpath);
+    if (flo > d->len_lo) { d->len_lo = flo; }
+    if (idx_iv.hi < (rain_i128)d->len_lo) { return true; }
+    char ivar[RAIN_IDENT_LEN_MAX];
+    if (!extract_var_plus_const(prog, s, idx, ivar, &d->expr_off)) { return false; }
+    if (d->expr_off < 0) { return find_var_le_len_wit(s, ivar, cpath, 0, &d->wit); }
+    return find_var_lt_len_wit(s, ivar, cpath, d->expr_off, &d->wit);
+}
+
 static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval idx_iv) {
     if (ic->dry_depth > 0u) { return; }
     const Expr *base = e->u.index_expr.base;
@@ -1563,37 +1591,19 @@ static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval 
     }
     bool ok_lo = (idx_iv.lo >= 0);
     bool ok_hi = false;
-    int64_t len_lo = 0;
-    int64_t ioff = 0;
-    RelLenWit wit = {0};
+    IndexCertData d = {0};
     const Expr *idx = e->u.index_expr.index;
     if (is_array_type(base->resolved_type)) {
-        len_lo = (int64_t)array_type_len(base->resolved_type);
-        if (idx_iv.hi < (rain_i128)len_lo) { ok_hi = true; }
+        d.len_lo = (int64_t)array_type_len(base->resolved_type);
+        ok_hi = idx_iv.hi < (rain_i128)d.len_lo;
     }
     char cpath[RAIN_IDENT_LEN_MAX];
     bool has_cp = iv_expr_path(base, cpath);
     if (base->kind == EX_STR) {
-        uint32_t dlen = decoded_str_len_iv(base->u.str_lit.bytes, base->u.str_lit.length);
-        len_lo = (int64_t)dlen;
-        if (idx_iv.hi < (rain_i128)len_lo) { ok_hi = true; }
+        d.len_lo = (int64_t)decoded_str_len_iv(base->u.str_lit.bytes, base->u.str_lit.length);
+        ok_hi = idx_iv.hi < (rain_i128)d.len_lo;
     } else if (has_cp) {
-        const IVar *cv = istate_find_c(s, cpath);
-        if (cv != NULL && cv->len_range.lo > (rain_i128)len_lo &&
-            i128_fits_i64(cv->len_range.lo, cv->len_range.lo)) {
-            len_lo = (int64_t)cv->len_range.lo;
-        }
-        int64_t flo = fact_len_lo(s, cpath);
-        if (flo > len_lo) { len_lo = flo; }
-        if (idx_iv.hi < (rain_i128)len_lo) { ok_hi = true; }
-        char ivar[RAIN_IDENT_LEN_MAX];
-        if (!ok_hi && extract_var_plus_const(ic->prog, s, idx, ivar, &ioff)) {
-            if (ioff >= 0 && find_var_lt_len_wit(s, ivar, cpath, ioff, &wit)) {
-                ok_hi = true;
-            } else if (ioff < 0 && find_var_le_len_wit(s, ivar, cpath, 0, &wit)) {
-                ok_hi = true;
-            }
-        }
+        ok_hi = prove_index_upper(ic->prog, s, cpath, idx, idx_iv, &d);
     }
     if (!ok_lo || !ok_hi) {
         const char *bn = has_cp ? cpath : "expr";
@@ -1605,12 +1615,11 @@ static void check_index_bounds(IChecker *ic, Expr *e, const IState *s, Interval 
                  "guard with 'if %s >= 0 and %s < %s(%s%s)' before indexing %s[%s]",
                  in, in, lf, lp, bn, bn, in);
         ProofGoal goal;
-        build_index_proof_goal(s, base, idx, idx_iv, len_lo, ok_lo, ok_hi, &goal);
+        build_index_proof_goal(s, base, idx, idx_iv, d.len_lo, ok_lo, ok_hi, &goal);
         diag_add_proof(ic->dl, "R504", e->line, e->col,
                        "cannot prove index is within bounds [0, len)", hint, &goal);
     } else {
-        int32_t pv = (idx->kind == EX_VAR) ? istate_find_idx(s, idx->u.var_name) : -1;
-        cert_emit_index(ic, s, e->line, e->col, idx_iv, len_lo, ioff, wit.ok ? &wit : NULL, pv);
+        cert_emit_index(ic, s, e->line, e->col, idx, idx_iv, &d);
     }
 }
 
@@ -2405,15 +2414,40 @@ static Interval eval_branch_iv(IChecker *ic, const Expr *e, IState *s) {
     return by.reached ? by.val_iv : iv_type_top(e->resolved_type);
 }
 
+static bool prove_list_swap(IChecker *ic, const IState *s, const Expr *e,
+                            Interval i, Interval j) {
+    assert(e->u.call.arg_count == 3u);
+    assert(e->u.call.is_builtin);
+    const CallArg *args = e->u.call.args;
+    const Expr *base = args[0].expr;
+    char cpath[RAIN_IDENT_LEN_MAX];
+    if (i.lo < 0 || j.lo < 0 || !iv_expr_path(base, cpath)) { return false; }
+    IndexCertData a = {.swap_peer = &args[2]};
+    IndexCertData b = {.swap_peer = &args[1]};
+    if (!prove_index_upper(ic->prog, s, cpath, args[1].expr, i, &a) ||
+        !prove_index_upper(ic->prog, s, cpath, args[2].expr, j, &b)) {
+        return false;
+    }
+    cert_emit_index(ic, s, args[1].line, args[1].col, args[1].expr, i, &a);
+    cert_emit_index(ic, s, args[2].line, args[2].col, args[2].expr, j, &b);
+    return true;
+}
+
 static Interval eval_call_iv(IChecker *ic, Expr *e, IState *s, bool check_ops) {
     Interval a0_iv = iv_top();
     Interval a1_iv = iv_top();
+    Interval a2_iv = iv_top();
     for (uint32_t i = 0u; i < e->u.call.arg_count; i++) {
         Interval aiv = eval_expr_iv(ic, e->u.call.args[i].expr, s, check_ops);
         if (i == 0u) { a0_iv = aiv; }
         else if (i == 1u) { a1_iv = aiv; }
+        else if (i == 2u) { a2_iv = aiv; }
     }
     const char *c = e->u.call.callee;
+    if (check_ops && ic->dry_depth == 0u && e->u.call.is_builtin &&
+        strcmp(c, "list_swap") == 0 && e->u.call.arg_count == 3u) {
+        e->u.call.swap_bounds_proved = prove_list_swap(ic, s, e, a1_iv, a2_iv);
+    }
     if (e->u.call.callee_mod[0] == '\0') {
         if (check_ops && strcmp(c, "wire_view") == 0) {
             check_wire_view_len(ic, e, s);
@@ -3129,8 +3163,34 @@ static void capture_loop_edge(IChecker *ic, const IState *s, StmtKind kind) {
     if (istate_all_before(edge->state, mark)) { ic->arena->offset_bytes = mark; }
 }
 
+static bool check_if_cswap_safe(IChecker *ic, Stmt *st, IState *s) {
+    if (st->u.if_st.else_count != 0u || st->u.if_st.then_count != 1u) { return false; }
+    const Stmt *b0 = st->u.if_st.then_stmts[0];
+    if (b0 == NULL || b0->kind != ST_DISCARD) { return false; }
+    const Expr *ce = b0->u.discard_st.value;
+    if (ce == NULL || ce->kind != EX_CALL || !ce->u.call.is_builtin ||
+        strcmp(ce->u.call.callee, "list_swap") != 0 || ce->u.call.arg_count != 3u) {
+        return false;
+    }
+    Expr *a0 = ce->u.call.args[0].expr;
+    Expr *a1 = ce->u.call.args[1].expr;
+    Expr *a2 = ce->u.call.args[2].expr;
+    if (a0 == NULL || a0->kind != EX_VAR || a1 == NULL || a2 == NULL) { return false; }
+    if ((a1->kind != EX_VAR && a1->kind != EX_INT) ||
+        (a2->kind != EX_VAR && a2->kind != EX_INT)) {
+        return false;
+    }
+    Interval i1 = eval_expr_iv(ic, a1, s, false);
+    Interval i2 = eval_expr_iv(ic, a2, s, false);
+    return prove_list_swap(ic, s, ce, i1, i2);
+}
+
 static bool check_iv_if(IChecker *ic, Stmt *st, IState *s) {
     (void)eval_expr_iv(ic, st->u.if_st.cond, s, true);
+    if (ic->dry_depth == 0u) {
+        st->u.if_st.cswap_safe = check_if_cswap_safe(ic, st, s);
+        if (st->u.if_st.cswap_safe) { return false; }
+    }
     uint32_t base_vars = s->var_count;
     size_t mark = ic->arena->offset_bytes;
     IState *ts = istate_clone(ic, s);

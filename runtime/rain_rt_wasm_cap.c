@@ -232,6 +232,22 @@ int64_t rain_clock_now_ms(void) {
     return 0LL;
 }
 
+int64_t rain_clock_now_ns(void) {
+    if (g_rain_caps.clock_h == RAIN_CAP_MOCK) {
+        int64_t ms = g_wasm_mock_clock_ms;
+        if (ms <= 0LL) return 0LL;
+        return ms > INT64_MAX / 1000000LL ? INT64_MAX : ms * 1000000LL;
+    }
+#if RAIN_WASM_WASI
+    if (g_rain_caps.clock_h == RAIN_CAP_OS) {
+        uint64_t ns = 0ull;
+        if (wasi_clock_time_get(1u, 1ull, &ns) != 0) return 0LL;
+        return ns > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)ns;
+    }
+#endif
+    return 0LL;
+}
+
 int64_t rain_clock_wall_ms(void) {
     if (g_rain_caps.clock_h == RAIN_CAP_MOCK) {
         int64_t base = 1700000000000LL;

@@ -701,6 +701,7 @@ def verify_provenance(
     emitted_pos: Set[Tuple[str, int, int]] = set()
     emitted_arith_pos: Set[Tuple[int, int]] = set()
     emitted_arith_lines: Set[int] = set()
+    swap_peers: Dict[Tuple[str, int, int], Tuple[str, int, int]] = {}
     instantiated_templates: Set[str] = set()
     for idx, cert in enumerate(mod_certs):
         csha = cert.get("source_sha256", "")
@@ -717,13 +718,30 @@ def verify_provenance(
         cline = int(cert.get("line", 0))
         ccol = int(cert.get("col", 0))
         cfn = str(cert.get("fn", ""))
+        if "swap_peer" in cert:
+            peer = cert["swap_peer"]
+            if ckind != "index_bounds" or not isinstance(peer, dict):
+                return False, f"cert #{idx} malformed swap_peer"
+            pline, pcol = peer.get("line"), peer.get("col")
+            if type(pline) is not int or type(pcol) is not int or pline < 1 or pcol < 1:
+                return False, f"cert #{idx} malformed swap_peer position"
+            pos, other = (cfn, cline, ccol), (cfn, pline, pcol)
+            if pos == other or swap_peers.get(pos, other) != other:
+                return False, f"cert #{idx} conflicting swap_peer"
+            swap_peers[pos] = other
         if "$" in cfn:
             instantiated_templates.add(cfn.split("$", 1)[0])
         emitted_pos.add((ckind, cline, ccol))
         if ckind in ("arith_safe", "bounded_arith_safe"):
             emitted_arith_pos.add((cline, ccol))
             emitted_arith_lines.add(cline)
-    checked_sites = 0
+    for pos, other in swap_peers.items():
+        if swap_peers.get(other) != pos:
+            return False, (
+                f"missing paired index_bounds certificate for list_swap at "
+                f"{source_path.name}:{other[1]}:{other[2]}"
+            )
+    checked_sites = len(swap_peers)
     for skind, sline, scol, fn_name, is_gen in sites:
         if is_gen and fn_name not in instantiated_templates:
             continue
@@ -802,25 +820,38 @@ def verify_cert_file(
         if not prov_ok:
             return False, counts, prov_msg
 
-    lean_lines = [
-        "import RainCore",
-        "",
-        "def certChecks : List (Nat × Bool) := [",
-        ",\n".join(terms),
-        "]",
-        "",
-        "def main : IO UInt32 := do",
-        "  let mut failed : Nat := 0",
-        "  for (idx, ok) in certChecks do",
-        "    if !ok then",
-        '      IO.eprintln s!"FAIL cert #{idx}"',
-        "      failed := failed + 1",
-        "  if failed > 0 then",
-        "    return 1",
-        '  IO.println s!"VERIFIED {certChecks.length}"',
-        "  return 0",
-        "",
-    ]
+    chunk_size = 256
+    lean_lines = ["import RainCore", ""]
+    chunk_names: List[str] = []
+    for ci in range(0, len(terms), chunk_size):
+        cname = f"certChecks_{ci // chunk_size}"
+        chunk_names.append(cname)
+        lean_lines.append(f"def {cname} : List (Nat × Bool) := [")
+        lean_lines.append(",\n".join(terms[ci : ci + chunk_size]))
+        lean_lines.append("]")
+        lean_lines.append("")
+    lean_lines.extend(
+        [
+            "def certChunks : List (List (Nat × Bool)) := [",
+            ",\n".join(f"  {c}" for c in chunk_names),
+            "]",
+            "",
+            "def main : IO UInt32 := do",
+            "  let mut failed : Nat := 0",
+            "  let mut total : Nat := 0",
+            "  for chunk in certChunks do",
+            "    for (idx, ok) in chunk do",
+            "      total := total + 1",
+            "      if !ok then",
+            '        IO.eprintln s!"FAIL cert #{idx}"',
+            "        failed := failed + 1",
+            "  if failed > 0 then",
+            "    return 1",
+            '  IO.println s!"VERIFIED {total}"',
+            "  return 0",
+            "",
+        ]
+    )
     cache_dir = ensure_raincore_olean()
     env = os.environ.copy()
     existing = env.get("LEAN_PATH", "")

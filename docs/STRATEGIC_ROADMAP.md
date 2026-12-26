@@ -217,6 +217,7 @@ Work strictly one sub-phase at a time, starting each with `/plan`:
 10. **Phase 4 (`rain-web` `v0.1.0` shipped):** External domain ecosystems built *in* Rain (`rain-web` `v0.1.0` live at `github.com/robertguss/rain-web`).
 11. **`v0.14.0` Phase 0 (Complete):** Trustworthy Compilation, Review Tools & Differential Fuzzing (`tests/pr36_v014_phase0_trust.py`, `44/44` locked Lean theorems / `207/207` locked defs / `20/20` tamper checks, `16/16` `std/*.rain` + installed-prefix `--verify-lean`).
 12. **`v0.14.0` Phase 1 (Complete):** Measured Agent Experience & Low-Token Tooling (`tests/pr37_v014_phase1_ax.py`, `benchmarks/ax_bench.py`, `docs/AGENT_SPEC.md`, `5/10 -> 9/10` first-attempt pass, `-42.3%` fresh input tokens, `0` capability escalations).
+13. **Performance & DX Sprint 2 (`0.14.0-dev`, Complete):** Contended `Cown` three-state Linux futex / macOS `os_unfair_lock` fast path with lock-held non-RMW version bump, Wuffs-proven unchecked `list_swap` + exclusive-borrow branchless `cswap` sorting networks in `std.Sort`, cached Clang PCH + disk-memoized toolchain probes/`ffi-symbols` + `lld`/ThinLTO cache in `tools/rain.py`, freestanding SWAR `slice_first_ctrl` + `.rodata` `TCHAR_LUT` in `std.Http`, and SWAR JSON codecs + canonical field-order fast-path struct decoding + `clock_now_ns()` (`tests/pr38_perf_dx_sprint2.py`).
 
 ---
 

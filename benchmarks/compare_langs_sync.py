@@ -16,7 +16,7 @@ value struct Counter {
 
 fn run_mutex() -> Int with Clock, Net {
     let c0 = Counter { n: 0, acc: 0 }
-    let t0 = clock_now_ms()
+    let t0 = clock_now_ns()
     var checksum: u64 = 0
     with cown ctr = c0 {
         scope {
@@ -38,8 +38,8 @@ fn run_mutex() -> Int with Clock, Net {
             yield mix(ctr.acc ^ ctr.n)
         }
     }
-    let dt = clock_now_ms() -% t0
-    print_int(dt)
+    let dt = clock_now_ns() -% t0
+    print_float(Float64(dt) / 1000000.0)
     print_int(truncate(Int, checksum))
     return 0
 }
@@ -70,7 +70,7 @@ value struct Counter {
 
 fn run_mutex() -> Int with Clock {
     let c0 = Counter { n: 0, acc: 0 }
-    let t0 = clock_now_ms()
+    let t0 = clock_now_ns()
     var checksum: u64 = 0
     with cown ctr = c0 {
         scope {
@@ -92,8 +92,8 @@ fn run_mutex() -> Int with Clock {
             yield mix(ctr.acc ^ ctr.n)
         }
     }
-    let dt = clock_now_ms() -% t0
-    print_int(dt)
+    let dt = clock_now_ns() -% t0
+    print_float(Float64(dt) / 1000000.0)
     print_int(truncate(Int, checksum))
     return 0
 }

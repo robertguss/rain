@@ -31,15 +31,19 @@ def verify_debug_objects(td, cache):
         cmd = (["xcrun", "dwarfdump", "--debug-line"] if sys.platform == "darwin"
                else ["readelf", "--debug-dump=rawline"])
         table = subprocess.check_output([*cmd, str(obj)], text=True)
-        assert str(mod.parent) in table and mod.name in table, table[:2000]
-    lib = td / "lib.rain"
-    lib.write_text("module Lib\n\n\npub fn pick[T](x: read T) -> Int {\n    return 17\n}\n")
+        assert mod.name in table and any(
+            str(directory) in table and str(mod.parent.relative_to(directory)) in table
+            for directory in mod.parent.parents
+        ), table[:2000]
     app = td / "app.rain"
     app.write_text("module App\nimport Lib\nfn main() -> Int { return Lib.pick(1) }\n")
-    iface, _ = rain.ensure_iface(compiler, cache, lib, [], pinned, debug_lines=True)
     out = td / "out.c"
-    subprocess.run([compiler, "emit-c", "--emit-lines", "-I", iface, app, "-o", out], check=True)
-    assert f'#line 5 "{lib}"' in out.read_text(), "generic statements need defining source locations"
+    for mod in modules:
+        lib = mod.with_name("lib.rain")
+        lib.write_text("module Lib\n\n\npub fn pick[T](x: read T) -> Int {\n    return 17\n}\n")
+        iface, _ = rain.ensure_iface(compiler, cache, lib, [], pinned, debug_lines=True)
+        subprocess.run([compiler, "emit-c", "--emit-lines", "-I", iface, app, "-o", out], check=True)
+        assert f'#line 5 "{lib}"' in out.read_text(), "generic needs its defining source location"
 
 
 def verify_private_impls(td):

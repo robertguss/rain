@@ -22,14 +22,12 @@ def run_json(*args, env=None):
     return data
 
 
-def check_arena_high_water(cache_dir: Path, td: Path) -> None:
-    driver = runpy.run_path(str(ROOT / "tools" / "rain.py"))
-    rainc = driver["ensure_rainc"](cache_dir, sanitize=False)
+def measure_rainc(rainc: str) -> None:
     devnull = os.open(os.devnull, os.O_WRONLY)
     try:
         pid = os.posix_spawn(
-            str(rainc),
-            [str(rainc), "check", str(ROOT / "examples" / "fibonacci.rain")],
+            rainc,
+            [rainc, "check", str(ROOT / "examples" / "fibonacci.rain")],
             os.environ,
             file_actions=[(os.POSIX_SPAWN_DUP2, devnull, 1), (os.POSIX_SPAWN_DUP2, devnull, 2)],
         )
@@ -38,8 +36,17 @@ def check_arena_high_water(cache_dir: Path, td: Path) -> None:
     _, status, ru = os.wait4(pid, 0)
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
     rss_kib = ru.ru_maxrss // 1024 if sys.platform == "darwin" else ru.ru_maxrss
+    print(json.dumps([rss_kib, ru.ru_minflt]))
+
+
+def check_arena_high_water(cache_dir: Path, td: Path) -> None:
+    driver = runpy.run_path(str(ROOT / "tools" / "rain.py"))
+    rainc = driver["ensure_rainc"](cache_dir, sanitize=False)
+    rss_kib, minflt = json.loads(subprocess.check_output(
+        [sys.executable, "-B", "-S", __file__, "--measure-rainc", str(rainc)],
+    ))
     assert rss_kib < 32768, f"rainc RSS regressed: {rss_kib} KiB >= 32768 KiB"
-    assert ru.ru_minflt < 1500, f"rainc minor page faults regressed: {ru.ru_minflt} >= 1500"
+    assert minflt < 1500, f"rainc minor page faults regressed: {minflt} >= 1500"
 
     rainc_san = driver["ensure_rainc"](cache_dir, sanitize=True)
     multi = td / "scratch_reuse.rain"
@@ -70,7 +77,7 @@ def check_arena_high_water(cache_dir: Path, td: Path) -> None:
     ):
         r = subprocess.run(args, cwd=ROOT, env=san_env, text=True, capture_output=True, timeout=60)
         assert r.returncode == 0, (args, r.stdout, r.stderr)
-    print(f"PASS [Phase 1 arena high-water] rainc RSS={rss_kib} KiB, minflt={ru.ru_minflt} + ASan reuse")
+    print(f"PASS [Phase 1 arena high-water] rainc RSS={rss_kib} KiB, minflt={minflt} + ASan reuse")
 
 
 def check_builtin_registry_parity(cache_dir: Path, td: Path) -> None:
@@ -186,4 +193,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--measure-rainc":
+        measure_rainc(sys.argv[2])
+    else:
+        main()

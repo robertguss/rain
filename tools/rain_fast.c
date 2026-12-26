@@ -308,6 +308,38 @@ static bool parse_build_or_run_args(int uargc, char **uargv, BuildArgs *ba) {
     return ba->file_arg != NULL;
 }
 
+static bool check_tool_path(const char *tool, const char *want) {
+    assert(tool != NULL);
+    assert(want != NULL);
+    if (strchr(tool, '/') != NULL) { return strcmp(tool, want) == 0; }
+    const char *dir = getenv("PATH");
+    if (dir == NULL || dir[0] == '\0') { return false; }
+    for (;;) {
+        size_t len = strcspn(dir, ":");
+        if (len >= PATH_MAX) { return false; }
+        const char *sep = len == 0u || dir[len - 1u] == '/' ? "" : "/";
+        char cand[PATH_MAX];
+        int n = snprintf(cand, sizeof(cand), "%.*s%s%s", (int)len, dir, sep, tool);
+        if (n <= 0 || (size_t)n >= sizeof(cand)) { return false; }
+        struct stat st;
+        if (access(cand, X_OK) == 0 && stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+            return strcmp(cand, want) == 0;
+        }
+        if (dir[len] == '\0') { return strcmp(want, "-") == 0; }
+        dir += len + 1u;
+    }
+}
+
+static bool check_lld_choice(const char *want) {
+    const char *no_lld = getenv("RAIN_NO_LLD");
+    if (no_lld != NULL && strcmp(no_lld, "1") == 0) { return strcmp(want, "off") == 0; }
+#if defined(__linux__)
+    return check_tool_path("ld.lld", want);
+#else
+    return strcmp(want, "-") == 0;
+#endif
+}
+
 static bool parse_bld_stamp(const char *stamp_path, const char *prefix,
                             const char *entry_real, const BuildArgs *ba,
                             const char *cpu, const char *out_real,
@@ -318,6 +350,12 @@ static bool parse_bld_stamp(const char *stamp_path, const char *prefix,
     uint32_t seen = 0u;
     const char *want_rel = ba->release ? "1" : "0";
     const char *want_forbid = ba->forbid_comments ? "1" : "0";
+    const char *cc = strcmp(cc_env, "default") == 0 ? "clang" : cc_env;
+#if defined(__APPLE__)
+    if (strcmp(cc_env, "default") == 0 && access("/usr/bin/clang", X_OK) == 0) {
+        cc = "/usr/bin/clang";
+    }
+#endif
     bool ok = true;
     while (ok && fgets(line, sizeof(line), fp) != NULL) {
         strip_eol(line);
@@ -330,7 +368,16 @@ static bool parse_bld_stamp(const char *stamp_path, const char *prefix,
         else if (check_stamp_prefix_ok(line, "FORBID", want_forbid)) { seen |= 64u; }
         else if (check_stamp_prefix_ok(line, "OUT", out_real)) { seen |= 128u; }
         else if (check_stamp_prefix_ok(line, "CC", cc_env)) { seen |= 256u; }
-        else if (strncmp(line, "BIN ", 4u) == 0) {
+        else if (strncmp(line, "CC_PATH ", 8u) == 0) {
+            ok = check_tool_path(cc, line + 8u);
+            seen |= 1024u;
+        } else if (strncmp(line, "LLD ", 4u) == 0) {
+            ok = check_lld_choice(line + 4u);
+            seen |= 2048u;
+        } else if (strncmp(line, "LD_PATH ", 8u) == 0) {
+            ok = check_tool_path("ld", line + 8u);
+            seen |= 4096u;
+        } else if (strncmp(line, "BIN ", 4u) == 0) {
             int n = snprintf(bin_out, PATH_MAX, "%s", line + 4u);
             ok = n > 0 && (size_t)n < PATH_MAX && access(bin_out, X_OK) == 0;
             seen |= 512u;
@@ -344,7 +391,7 @@ static bool parse_bld_stamp(const char *stamp_path, const char *prefix,
         }
     }
     (void)fclose(fp);
-    return ok && seen == 1023u;
+    return ok && seen == 8191u;
 }
 
 static bool try_fast_build_or_run(const char *prefix, int uargc, char **uargv) {

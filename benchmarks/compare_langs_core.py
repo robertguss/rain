@@ -77,7 +77,7 @@ fn sum_bytes(n: Int) -> Result(Int, Int) with Clock {
         }
         let data = try buf_slice(read buf, 0, 4096)
         let len = slice_len(data)
-        let t0 = clock_now_ms()
+        let t0 = clock_now_ns()
         var acc = 1469598103934665603
         var i = 0
         while i < n {
@@ -87,7 +87,7 @@ fn sum_bytes(n: Int) -> Result(Int, Int) with Clock {
             }
             i = i +% 1
         }
-        print_int(clock_now_ms() -% t0)
+        print_float(Float64(clock_now_ns() -% t0) / 1000000.0)
         return ok(acc)
     } close buf_free(take buf)
 }
@@ -255,6 +255,67 @@ func main() {
     }
     dt := float64(time.Since(t0).Nanoseconds()) / 1e6
     fmt.Printf("%.2f\\n%d\\n", dt, acc)
+}
+"""
+
+SORT_RAIN = """module BenchSort
+
+import std.Sort
+
+fn run_sort(count: Int) -> Result(Int, Int) with Clock {
+    with var numbers = try list_new(Int, count) {
+        var seed = 123456789
+        for i in 0 .. count {
+            _ = i
+            seed = (seed *% 6364136223846793005) +% 1442695040888963407
+            _ = try list_push(inout numbers, seed)
+        }
+        let mask = 1431655765
+        let t0 = clock_now_ns()
+        Sort.sort_by(inout numbers, |a, b| {
+            let left = a ^ mask
+            let right = b ^ mask
+            if left < right {
+                return -1
+            }
+            if left > right {
+                return 1
+            }
+            return 0
+        })
+        print_float(Float64(clock_now_ns() -% t0) / 1000000.0)
+        var checksum = 0
+        for n in read numbers {
+            checksum = (checksum *% 1099511628211) ^ n
+        }
+        return ok(checksum)
+    } close list_free(take numbers)
+}
+
+fn main() -> Int {
+    var count = 2000000
+    handle Env with OsEnv {
+        if args_count() == 2 {
+            match args_get(1) {
+                ok(arg) => {
+                    match bytes_slice(read arg, 0, bytes_len(read arg)) {
+                        ok(sl) => { count = unwrap_or(slice_parse_int(sl), 2000000) }
+                        err(_) => {}
+                    }
+                }
+                err(_) => {}
+            }
+        }
+    }
+    handle Clock with OsClock {
+        match run_sort(count) {
+            ok(chk) => {
+                print_int(chk)
+                return 0
+            }
+            err(code) => { return code }
+        }
+    }
 }
 """
 
@@ -435,7 +496,7 @@ fn benchmark(count: Int) -> Result(Int, Int) with Clock {
     var m = try map_new(Bytes, Bytes, count)
     defer map_free(take m)
     var checksum = 0
-    let start = clock_now_ms()
+    let start = clock_now_ns()
     for i in 0 .. count {
         var key = "key-"
         try bytes_append_int(inout key, i)
@@ -454,7 +515,7 @@ fn benchmark(count: Int) -> Result(Int, Int) with Clock {
             checksum +%= slice_len(found)
         }
     }
-    print_int(clock_now_ms() -% start)
+    print_float(Float64(clock_now_ns() -% start) / 1000000.0)
     return ok(checksum)
 }
 

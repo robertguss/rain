@@ -449,6 +449,7 @@ struct Expr {
             bool closure_is_unsync;
             bool is_builtin;
             bool is_try_else;
+            bool swap_bounds_proved;
             TypeRef *closure_type;
         } call;
         struct {
@@ -617,6 +618,7 @@ struct Stmt {
             uint32_t then_count;
             Stmt **else_stmts;
             uint32_t else_count;
+            bool cswap_safe;
         } if_st;
         struct {
             Expr *cond;
