@@ -27,6 +27,7 @@ def run_tlc(
     spec = f"{model}.tla"
     cmd = [
         "java",
+        "-Xmx256m",
         "-XX:+UseParallelGC",
         "-cp",
         str(jar),
@@ -78,8 +79,8 @@ def check_ablation_case(
     model: str,
     replacements: list[tuple[str, str]],
     label: str,
+    expect_token: str,
     cfg_drop: str | None = None,
-    expect_token: str | None = None,
 ) -> int:
     cfg_text = (ROOT / f"{model}.cfg").read_text()
     if cfg_drop is not None:
@@ -99,7 +100,7 @@ def check_ablation_case(
             f"FAIL [TLA+ TLC] ablated {model} ({label}) was NOT caught!\n"
         )
         return 1
-    if expect_token is not None and expect_token not in (res.stdout + res.stderr):
+    if expect_token not in (res.stdout + res.stderr):
         sys.stderr.write(
             f"FAIL [TLA+ TLC] ablated {model} ({label}) did not report {expect_token!r}\n"
             + res.stdout
@@ -162,12 +163,14 @@ def main() -> int:
             "RainFiberScheduler",
             [('THEN IF version # snapshot[f] THEN "ready" ELSE state[f]', "THEN state[f]")],
             "dropped post-drain recheck",
+            expect_token="Invariant NoLostWake is violated.",
         ),
         lambda: check_ablation_case(
             jar,
             "RainFiberScheduler",
             [("IF TotalQueued > 0 \\/ cownDirty[w] THEN", "IF cownDirty[w] THEN")],
             "missed steal / lost submit wakeup",
+            expect_token="Invariant NoLostWake is violated.",
         ),
     ]
     with ThreadPoolExecutor(max_workers=3) as pool:

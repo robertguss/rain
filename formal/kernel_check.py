@@ -240,6 +240,8 @@ def audit_source(source: str, baseline: Dict[str, Any]) -> List[str]:
     if forbidden:
         errs.append(f"forbidden constructs detected: {forbidden}")
     errs.extend(scan_structure(source))
+    if errs:
+        return errs
     expected_theorems: Dict[str, str] = baseline.get("theorems", {})
     expected_defs: Dict[str, str] = baseline.get("definitions", {})
     if not expected_theorems or not expected_defs:

@@ -148,6 +148,8 @@ Rain commit `6217741` was measured on a fresh, dedicated **8-vCPU AMD EPYC 9554P
 
 *(Optional for the full suite: GNU `bison` 3.8+, Lean `v4.36.0` via `elan` + root `lean-toolchain`, OpenSSL 3 + `pkg-config`, and Java for TLA+.)*
 
+The formal checks cap each TLC JVM's heap at 256 MiB. Each mutated model must report its expected deadlock or invariant violation. The Lean audit rejects forbidden syntax and malformed namespaces before launching Lean. Proof mutations still go through the kernel.
+
 ```bash
 # Fast CI tier (scales the 5 heavy VOPR soaks to 100 seeds each)
 RAIN_CC=clang UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/run_all.py --tier fast
