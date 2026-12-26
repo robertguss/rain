@@ -496,7 +496,38 @@ value struct HeaderPass {
     conn_keep: Bool
 }
 
-fn parse_headers_pass[r](raw: Slice(r), start: Int, request_fields: Bool) -> Result(HeaderPass, HttpError) {
+fn header_window[r](raw: Slice(r)) -> Slice(r) {
+    if slice_len(raw) > MAX_HTTP_HEADERS {
+        return raw[0 .. MAX_HTTP_HEADERS]
+    }
+    return raw
+}
+
+fn header_line_end[r](raw: Slice(r), start: Int) -> Result(Int, HttpError) {
+    let n = slice_len(raw)
+    match slice_first_ctrl(raw, start, true) {
+        ok(hit) => {
+            if sbyte(raw, hit) != 13 {
+                return err(HttpError.Malformed)
+            }
+            if hit +% 1 < n {
+                if sbyte(raw, hit +% 1) != 10 {
+                    return err(HttpError.Malformed)
+                }
+                return ok(hit)
+            }
+        }
+        err(_) => {
+        }
+    }
+    if n >= MAX_HTTP_HEADERS {
+        return err(HttpError.PayloadTooLarge)
+    }
+    return err(HttpError.Incomplete)
+}
+
+fn parse_headers_pass[r](wire: Slice(r), start: Int, request_fields: Bool) -> Result(HeaderPass, HttpError) {
+    let raw = header_window(wire)
     let n = slice_len(raw)
     var has_cl = false
     var cl: Int = 0
@@ -506,16 +537,13 @@ fn parse_headers_pass[r](raw: Slice(r), start: Int, request_fields: Bool) -> Res
     var conn_keep = false
     var pos = start
     while pos >= 0 and pos < n {
-        if pos >= MAX_HTTP_HEADERS {
-            return err(HttpError.PayloadTooLarge)
-        }
         let first = raw[pos]
         if first == 13 {
-            if pos +% 1 >= n {
-                return err(HttpError.Incomplete)
-            }
             if pos +% 2 > MAX_HTTP_HEADERS {
                 return err(HttpError.PayloadTooLarge)
+            }
+            if pos +% 1 >= n {
+                return err(HttpError.Incomplete)
             }
             if sbyte(raw, pos +% 1) != 10 {
                 return err(HttpError.Malformed)
@@ -529,7 +557,7 @@ fn parse_headers_pass[r](raw: Slice(r), start: Int, request_fields: Bool) -> Res
             return err(HttpError.Smuggling)
         }
         var col = pos
-        while col >= 0 and col < n and col < MAX_HTTP_HEADERS {
+        while col >= 0 and col < n {
             let b = raw[col]
             if b == 58 {
                 break
@@ -548,30 +576,7 @@ fn parse_headers_pass[r](raw: Slice(r), start: Int, request_fields: Bool) -> Res
         if col == pos {
             return err(HttpError.Malformed)
         }
-        var le = n
-        match slice_first_ctrl(raw, col +% 1, true) {
-            ok(hit) => {
-                if hit >= MAX_HTTP_HEADERS {
-                    return err(HttpError.PayloadTooLarge)
-                }
-                if hit >= 0 and hit < n and raw[hit] != 13 {
-                    return err(HttpError.Malformed)
-                }
-                le = hit
-            }
-            err(_) => {
-                if n >= MAX_HTTP_HEADERS {
-                    return err(HttpError.PayloadTooLarge)
-                }
-                return err(HttpError.Incomplete)
-            }
-        }
-        if le >= n or le +% 1 >= n {
-            return err(HttpError.Incomplete)
-        }
-        if sbyte(raw, le +% 1) != 10 {
-            return err(HttpError.Malformed)
-        }
+        let le = try header_line_end(raw, col +% 1)
         let klen = col -% pos
         let f_low = ascii_lower(first)
         if klen == 4 and request_fields and f_low == 104 {
@@ -627,37 +632,22 @@ fn parse_headers_pass[r](raw: Slice(r), start: Int, request_fields: Bool) -> Res
         }
         pos = le +% 2
     }
+    if n >= MAX_HTTP_HEADERS {
+        return err(HttpError.PayloadTooLarge)
+    }
     return err(HttpError.Incomplete)
 }
 
-fn check_partial_tail[r](raw: Slice(r), start: Int) -> HttpError {
-    let n = slice_len(raw)
+fn check_partial_tail[r](wire: Slice(r), start: Int) -> HttpError {
+    let raw = header_window(wire)
     var i = start
-    while i >= 0 and i < n {
-        if i >= MAX_HTTP_HEADERS {
-            return HttpError.PayloadTooLarge
-        }
-        match slice_first_ctrl(raw, i, true) {
+    while i >= 0 and i < slice_len(raw) {
+        match header_line_end(raw, i) {
             ok(hit) => {
-                if hit >= MAX_HTTP_HEADERS {
-                    return HttpError.PayloadTooLarge
-                }
-                if hit < 0 or hit >= n or raw[hit] != 13 {
-                    return HttpError.Malformed
-                }
-                if hit +% 1 >= n {
-                    return HttpError.Incomplete
-                }
-                if sbyte(raw, hit +% 1) != 10 {
-                    return HttpError.Malformed
-                }
                 i = hit +% 2
             }
-            err(_) => {
-                if n > MAX_HTTP_HEADERS {
-                    return HttpError.PayloadTooLarge
-                }
-                return HttpError.Incomplete
+            err(e) => {
+                return e
             }
         }
     }
@@ -778,34 +768,7 @@ fn body_allowed(status: Int) -> Bool {
 }
 
 fn response_head_capped[r](raw: Slice(r), head: Bool, max_wire: Int) -> Result(HttpResView(r), HttpError) {
-    let n = slice_len(raw)
-    if n == 0 {
-        return err(HttpError.Incomplete)
-    }
-    var line_end = n
-    match slice_first_ctrl(raw, 0, true) {
-        ok(hit) => {
-            if hit >= MAX_HTTP_HEADERS {
-                return err(HttpError.PayloadTooLarge)
-            }
-            if hit >= 0 and hit < n and raw[hit] != 13 {
-                return err(HttpError.Malformed)
-            }
-            line_end = hit
-        }
-        err(_) => {
-            if n >= MAX_HTTP_HEADERS {
-                return err(HttpError.PayloadTooLarge)
-            }
-            return err(HttpError.Incomplete)
-        }
-    }
-    if line_end >= n or line_end +% 1 >= n {
-        return err(HttpError.Incomplete)
-    }
-    if sbyte(raw, line_end +% 1) != 10 {
-        return err(HttpError.Malformed)
-    }
+    let line_end = try header_line_end(header_window(raw), 0)
     if line_end < 13 or sbyte(raw, 12) != 32 {
         return err(HttpError.Malformed)
     }
@@ -2571,6 +2534,38 @@ test "http_rfc9112_smuggling_and_chunked" {
             expect(false)
         }
     }
+}
+
+test "http_header_scan_ceiling" {
+    with var buf = try buf_new(65540) {
+        try buf_append_bytes(inout buf, "GET / HTTP/1.1\r\nHost: h\r\nX: ")
+        while buf_len(read buf) < MAX_HTTP_HEADERS - 4 {
+            try buf_push_byte(inout buf, 65)
+        }
+        try buf_append_bytes(inout buf, "\r\n\r\nbody")
+        let valid = try buf_slice(read buf, 0, buf_len(read buf))
+        expect_eq(slice_len(header_window(valid)), MAX_HTTP_HEADERS)
+        let req = try map_err(parse_request_head(valid), http_err_code)
+        expect_eq(req.body_offset, MAX_HTTP_HEADERS)
+        buf_clear(inout buf)
+        try buf_append_bytes(inout buf, "GET / HTTP/1.1\r\nHost: h\r\nX: ")
+        while buf_len(read buf) < MAX_HTTP_HEADERS - 1 {
+            try buf_push_byte(inout buf, 65)
+        }
+        let partial = try buf_slice(read buf, 0, buf_len(read buf))
+        expect(Eq.eq(read unwrap_err_or(parse_request_head(partial), HttpError.Oom), read HttpError.Incomplete))
+        try buf_append_bytes(inout buf, "\rX")
+        let over = try buf_slice(read buf, 0, buf_len(read buf))
+        expect(Eq.eq(read unwrap_err_or(parse_request_head(over), HttpError.Oom), read HttpError.PayloadTooLarge))
+        buf_clear(inout buf)
+        try buf_append_bytes(inout buf, "HTTP/1.1 200 ")
+        while buf_len(read buf) < MAX_HTTP_HEADERS - 1 {
+            try buf_push_byte(inout buf, 65)
+        }
+        try buf_append_bytes(inout buf, "\rX")
+        let response = try buf_slice(read buf, 0, buf_len(read buf))
+        expect(Eq.eq(read unwrap_err_or(parse_response(response), HttpError.Oom), read HttpError.PayloadTooLarge))
+    } close buf_free(take buf)
 }
 
 test "http_server_config_headers_and_timeout_helpers" {

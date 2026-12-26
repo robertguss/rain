@@ -5517,7 +5517,7 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
             [sys.executable, str(RAIN_CLI), "test", "--sanitize", mod_path],
             env=env,
         )
-        want_pass = "2 passed, 0 failed" if mod_path == "std/http.rain" else "1 passed, 0 failed"
+        want_pass = "3 passed, 0 failed" if mod_path == "std/http.rain" else "1 passed, 0 failed"
         if tr.returncode != 0 or want_pass not in tr.stdout:
             raise AssertionError(f"v06c test {mod_path} failed: {tr.stdout}\n{tr.stderr}")
 
@@ -6267,39 +6267,10 @@ def main() -> int:
         ]
         ex_chunks = [set(pure_examples[i::3]) for i in range(3)]
 
-        suites = [f"pr4_{s}.py" for s in ("loops", "emitter", "traits", "io", "library", "tooling")]
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr5_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr7_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr8_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr9_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr10_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr11_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr12_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr13_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr14_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr15_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr16_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr17_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr18_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr19_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr20_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr21_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr22_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr23_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr24_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr25_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr26_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr27_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr28_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr29_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr30_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr31_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr32_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr33_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr34_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr35_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr36_*.py"))
-        suites += sorted(p.name for p in (REPO_ROOT / "tests").glob("pr37_*.py"))
+        suites = sorted(
+            p.name for p in (REPO_ROOT / "tests").glob("pr*_*.py")
+            if re.fullmatch(r"pr[0-9]+_.+\.py", p.name)
+        )
         serial_suites = ("pr8_phase2_scale.py", "pr28_phase2c_stdlib_and_http.py")
         parallel_suites = [s for s in suites if s not in serial_suites]
         heavy_first = [

@@ -439,7 +439,7 @@ bool rain_jcur_skip_value(RainJsonCur *c, uint32_t *err) {
 }
 
 uint32_t rain_jenc_write_bytes_slow(Rain_ByteBuf *out, const uint8_t *p, uint32_t n) {
-    static const uint8_t hx[16] = "0123456789abcdef";
+    static const uint8_t hx[] = "0123456789abcdef";
     uint8_t hi = 0u;
     for (uint32_t i = 0u; i < n; i++) hi |= p[i];
     if ((hi & 0x80u) != 0u && !rain_utf8_valid_raw(p, n)) return RAIN_JERR_UNICODE;
