@@ -401,7 +401,8 @@ def vopr(seeds):
                            "--faults", "net,files,clock,oom,sched,crash", "--rate", "0",
                            "--sanitize", "--json", str(SOURCE), env={**os.environ, **SAN_ENV}))
     assert clean["passed"] == 5 and clean["failed"] == 0 and clean["faults_injected"] == 0, clean
-    output = run(str(RAIN), "sim", "--jobs", "8", "--seeds", str(seeds),
+    output = run(str(RAIN), "sim", "--jobs", os.getenv("RAIN_TEST_INNER_JOBS", "8"),
+                 "--seeds", str(seeds),
                  "--faults", "net,files,clock,oom,sched,crash", "--rate", "15", "--sanitize",
                  "--json", str(SOURCE), env={**os.environ, **SAN_ENV})
     result = json.loads(output)

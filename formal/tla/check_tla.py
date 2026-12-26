@@ -170,7 +170,8 @@ def main() -> int:
             "missed steal / lost submit wakeup",
         ),
     ]
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    workers = int(os.getenv("RAIN_TEST_INNER_JOBS", "3"))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(lambda fn: fn(), tasks))
     rc = 0
     for code in results:
