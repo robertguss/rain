@@ -12,14 +12,16 @@ enum {
     BF_HAS_IV = 1u << 5
 };
 
+enum { RAIN_BUILTIN_ARITY_MAX = 6u };
+
 typedef struct {
     const char *name;
     uint32_t effect;
     uint16_t flags;
     uint8_t arity;
-    uint8_t param_modes[4];
+    uint8_t param_modes[RAIN_BUILTIN_ARITY_MAX];
     TypeRef *ret_type;
-    TypeRef *arg_types[4];
+    TypeRef *arg_types[RAIN_BUILTIN_ARITY_MAX];
     const char *closer_type;
     int64_t iv_lo;
     int64_t iv_hi;

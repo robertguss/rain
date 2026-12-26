@@ -109,7 +109,7 @@ def check_builtin_registry_parity(cache_dir: Path, td: Path) -> None:
         assert name not in seen, f"duplicate builtin in BUILTIN_SPECS: {name}"
         seen.add(name)
         arity = int(arity_s)
-        assert arity <= 4, (name, arity)
+        assert arity <= 6, (name, arity)
         if "F_POLY" in flags:
             continue
         assert name in rt_sigs, f"monomorphic builtin missing in runtime/rain_rt.h: rain_{name}"

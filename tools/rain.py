@@ -68,6 +68,7 @@ OS_RUNTIME_SRCS = [
     "rain_rt_sim.c",
     "rain_rt_sys.c",
     "rain_rt_os.c",
+    "rain_rt_proc.c",
     "rain_rt_signal.c",
 ]
 

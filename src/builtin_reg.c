@@ -191,6 +191,11 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
     {"file_sync_fd", EFF_FILES, F_FB, 1u, {M_R}, &TY_UNIT, {&TY_FILE}, NULL, 0, 0},
     {"file_close", EFF_FILES, F_BLK, 1u, {M_T}, &TY_UNIT, {&TY_FILE}, "File", 0, 0},
     {"file_stat", EFF_FILES, F_FB, 1u, {M_R}, &TY_FILE_STAT, {&TY_BYTES}, NULL, 0, 0},
+    {"file_realpath", EFF_FILES, F_FB, 1u, {M_R}, &TY_BYTES, {&TY_BYTES}, NULL, 0, 0},
+    {"file_chmod", EFF_FILES, F_FB, 2u, {M_R, M_R}, &TY_UNIT, {&TY_BYTES, &TY_INT}, NULL, 0, 0},
+    {"file_touch", EFF_FILES, F_FB, 1u, {M_R}, &TY_UNIT, {&TY_BYTES}, NULL, 0, 0},
+    {"file_is_symlink", EFF_FILES, F_FB, 1u, {M_R}, &TY_BOOL, {&TY_BYTES}, NULL, 0, 0},
+    {"file_is_executable", EFF_FILES, F_BLK, 1u, {M_R}, &TY_BOOL, {&TY_BYTES}, NULL, 0, 0},
     {"dir_create", EFF_FILES, F_FB, 1u, {M_R}, &TY_UNIT, {&TY_BYTES}, NULL, 0, 0},
     {"dir_temp", EFF_FILES, F_FB, 0u, {0}, &TY_BYTES, {NULL}, NULL, 0, 0},
     {"dir_remove", EFF_FILES, F_FB, 1u, {M_R}, &TY_UNIT, {&TY_BYTES}, NULL, 0, 0},
@@ -212,6 +217,10 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
     {"clock_wall_ms", EFF_CLOCK, 0u, 0u, {0}, &TY_INT, {NULL}, NULL, 0, 0},
     {"clock_sleep_ms", EFF_CLOCK, F_BLK, 1u, {M_R}, &TY_UNIT, {&TY_INT}, NULL, 0, 0},
     {"env_get", EFF_ENV, F_FALL, 1u, {M_R}, &TY_BYTES, {&TY_BYTES}, NULL, 0, 0},
+    {"env_cwd", EFF_ENV, F_FALL, 0u, {0}, &TY_BYTES, {NULL}, NULL, 0, 0},
+    {"env_exe_path", EFF_ENV, F_FALL, 0u, {0}, &TY_BYTES, {NULL}, NULL, 0, 0},
+    {"env_cpu_count", EFF_ENV, F_IV, 0u, {0}, &TY_INT, {NULL}, NULL, 1, 1024},
+    {"env_platform", EFF_ENV, 0u, 0u, {0}, &TY_BYTES, {NULL}, NULL, 0, 0},
     {"env_mock_set", EFF_ENV, 0u, 2u, {M_R, M_R}, &TY_UNIT, {&TY_BYTES, &TY_BYTES}, NULL, 0, 0},
     {"process_id", EFF_ENV, 0u, 0u, {0}, &TY_INT, {NULL}, NULL, 0, 0},
     {"args_count", EFF_ENV, F_IV, 0u, {0}, &TY_INT, {NULL}, NULL, 0, 2147483647},
@@ -227,6 +236,9 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
     {"stdio_mock_len", EFF_STDIO, F_IV, 0u, {0}, &TY_INT, {NULL}, NULL, 0, INT64_MAX},
     {"stdio_read_line", EFF_STDIO, F_FB, 2u, {M_I, M_R}, &TY_INT,
      {&TY_BYTEBUF, &TY_INT}, NULL, 0, 0},
+    {"stdio_read_bytes", EFF_STDIO, F_FB | F_APP | F_IV, 2u, {M_I, M_R}, &TY_INT,
+     {&TY_BYTEBUF, &TY_INT}, NULL, 0, RAIN_BYTES_MAX_LEN},
+    {"stdio_poll_readable", EFF_STDIO, F_FB, 1u, {M_R}, &TY_BOOL, {&TY_INT}, NULL, 0, 0},
     {"stdio_mock_push_input", EFF_STDIO, 0u, 1u, {M_R}, &TY_UNIT, {&TY_BYTES}, NULL, 0, 0},
     {"entropy_fill", EFF_ENTROPY, F_FALL, 2u, {M_I, M_R}, &TY_INT,
      {&TY_BYTEBUF, &TY_INT}, NULL, 0, 0},
@@ -234,6 +246,11 @@ static const BuiltinSpec BUILTIN_SPECS[] = {
     {"entropy_mock_seed", EFF_ENTROPY, 0u, 1u, {M_R}, &TY_UNIT, {&TY_INT}, NULL, 0, 0},
     {"proc_run", EFF_PROCESS, F_FB, 4u, {M_R, M_R, M_I, M_I}, &TY_INT,
      {&TY_BYTES, &TY_LIST_BYTES, &TY_BYTEBUF, &TY_BYTEBUF}, NULL, 0, 0},
+    {"proc_run_inherit", EFF_PROCESS, F_FB, 4u, {M_R, M_R, M_R, M_R}, &TY_INT,
+     {&TY_BYTES, &TY_LIST_BYTES, &TY_BYTES, &TY_LIST_BYTES}, NULL, 0, 0},
+    {"proc_run_ex", EFF_PROCESS, F_FB, 6u, {M_R, M_R, M_R, M_R, M_I, M_I}, &TY_INT,
+     {&TY_BYTES, &TY_LIST_BYTES, &TY_LIST_BYTES, &TY_BYTES, &TY_BYTEBUF, &TY_BYTEBUF},
+     NULL, 0, 0},
     {"proc_mock_register", EFF_PROCESS, 0u, 4u, {M_R, M_R, M_R, M_R}, &TY_UNIT,
      {&TY_BYTES, &TY_INT, &TY_BYTES, &TY_BYTES}, NULL, 0, 0},
     {"signal_listen", EFF_SIGNAL, F_FALL, 1u, {M_R}, &TY_UNIT, {&TY_INT}, NULL, 0, 0},
@@ -365,7 +382,7 @@ TypeRef *builtin_spec_result(RainArena *arena, const BuiltinSpec *spec) {
 
 bool builtin_spec_arg_needs_ptr(const BuiltinSpec *spec, uint32_t idx) {
     assert(spec != NULL);
-    if (idx >= spec->arity || idx >= 4u) { return false; }
+    if (idx >= spec->arity || idx >= RAIN_BUILTIN_ARITY_MAX) { return false; }
     if (spec->param_modes[idx] == MODE_TAKE) { return false; }
     const TypeRef *ty = spec->arg_types[idx];
     if (ty == NULL) { return false; }

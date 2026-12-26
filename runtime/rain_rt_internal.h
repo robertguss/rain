@@ -25,6 +25,7 @@
 #endif
 #ifdef __APPLE__
 #include <sys/event.h>
+#include <mach-o/dyld.h>
 #elif defined(__linux__)
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -403,4 +404,7 @@ RainRes_Int_Int rain_udp_send_addr(int fd, const Rain_ByteBuf *buf,
 bool rain_vdir_file_ok(const Rain_Bytes *path, bool sim, bool scoped);
 bool rain_vdir_exists(const Rain_Bytes *path, bool sim);
 void rain_vdir_note_parent(const Rain_Bytes *path, bool sim);
+RainRes_Int_Int rain_proc_run_mock(const Rain_Bytes *cmd, Rain_ByteBuf *ob, Rain_ByteBuf *eb);
+int rain_proc_pipe(int p[2]);
+void rain_proc_close_fds_from(int lowfd);
 #endif

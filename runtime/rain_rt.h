@@ -86,6 +86,10 @@ int rain_clock_tick(int64_t delta_ms);
 int64_t rain_process_id(void);
 int rain_env_mock_set(const Rain_Bytes *k, const Rain_Bytes *v);
 RainRes_Bytes_Int rain_env_get(const Rain_Bytes *k);
+RainRes_Bytes_Int rain_env_cwd(void);
+RainRes_Bytes_Int rain_env_exe_path(void);
+int64_t rain_env_cpu_count(void);
+Rain_Bytes rain_env_platform(void);
 int64_t rain_stdio_write(const Rain_Bytes *msg);
 int64_t rain_stdio_write_raw(const Rain_Bytes *msg);
 int64_t rain_stdio_write_err(const Rain_Bytes *msg);
@@ -131,6 +135,11 @@ RainRes_Bytes_Int rain_dir_temp(void);
 RainRes_Unit_Int rain_dir_remove(const Rain_Bytes *path);
 RainRes_List_Bytes_Int rain_dir_list(const Rain_Bytes *path);
 RainRes_FileStat_Int rain_file_stat(const Rain_Bytes *path);
+RainRes_Bytes_Int rain_file_realpath(const Rain_Bytes *path);
+RainRes_Unit_Int rain_file_chmod(const Rain_Bytes *path, int64_t mode);
+RainRes_Unit_Int rain_file_touch(const Rain_Bytes *path);
+RainRes_Bool_Int rain_file_is_symlink(const Rain_Bytes *path);
+bool rain_file_is_executable(const Rain_Bytes *path);
 RainRes_Dir_Int rain_dir_open(const Rain_Bytes *path);
 int rain_dir_close(Rain_Dir d);
 RainRes_File_Int rain_dir_open_file(const Rain_Dir *d, const Rain_Bytes *rel, int64_t mode);
@@ -161,8 +170,15 @@ int rain_proc_mock_register(const Rain_Bytes *cmd, int64_t code, const Rain_Byte
     const Rain_Bytes *err);
 RainRes_Int_Int rain_proc_run(const Rain_Bytes *cmd, const Rain_List_Bytes *args,
     Rain_ByteBuf *ob, Rain_ByteBuf *eb);
+RainRes_Int_Int rain_proc_run_inherit(const Rain_Bytes *cmd, const Rain_List_Bytes *args,
+    const Rain_Bytes *cwd, const Rain_List_Bytes *env);
+RainRes_Int_Int rain_proc_run_ex(const Rain_Bytes *cmd, const Rain_List_Bytes *args,
+    const Rain_List_Bytes *opts, const Rain_Bytes *stdin_data,
+    Rain_ByteBuf *ob, Rain_ByteBuf *eb);
 int rain_stdio_mock_push_input(const Rain_Bytes *line);
 RainRes_Int_Int rain_stdio_read_line(Rain_ByteBuf *buf, int64_t max_b);
+RainRes_Int_Int rain_stdio_read_bytes(Rain_ByteBuf *buf, int64_t max_b);
+RainRes_Bool_Int rain_stdio_poll_readable(int64_t timeout_ms);
 void rain_signal_scope_enter(Rain_SignalFrame *frame, bool is_os);
 void rain_signal_scope_exit(void *raw);
 RainRes_Unit_Int rain_signal_listen(int64_t sig);

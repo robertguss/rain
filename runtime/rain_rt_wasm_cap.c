@@ -389,6 +389,79 @@ RainRes_Int_Int rain_stdio_read_line(Rain_ByteBuf *buf, int64_t max_b) {
 #endif
 }
 
+RainRes_Int_Int rain_stdio_read_bytes(Rain_ByteBuf *buf, int64_t max_b) {
+    if (max_b <= 0 || max_b > (int64_t)RAIN_BYTES_MAX) return (RainRes_Int_Int){ .err = 1 };
+    if (g_rain_caps.stdio_h == RAIN_CAP_MOCK) {
+        if (g_wasm_in_head == g_wasm_in_tail) return (RainRes_Int_Int){ .is_ok = true, .ok = 0LL };
+        Rain_WasmLine *ml = &g_wasm_in_lines[g_wasm_in_head];
+        uint32_t left = ml->len - ml->pos;
+        uint32_t n = left < (uint32_t)max_b ? left : (uint32_t)max_b;
+        if (!rain_buf_grow(buf, n)) return (RainRes_Int_Int){ .err = 2 };
+        if (n > 0u) rain_mem_copy(buf->data + buf->len, ml->data + ml->pos, n);
+        buf->len += n;
+        ml->pos += n;
+        if (ml->pos == ml->len) {
+            rain_rt_free(ml->data);
+            ml->data = NULL;
+            ml->len = 0u;
+            ml->pos = 0u;
+            g_wasm_in_head = (g_wasm_in_head + 1u) % RAIN_WASM_LINE_CAP;
+        }
+        return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)n };
+    }
+    if (g_rain_caps.stdio_h != RAIN_CAP_OS) return (RainRes_Int_Int){ .err = 9 };
+#if RAIN_WASM_WASI
+    uint32_t req = (uint32_t)max_b > 4096u ? 4096u : (uint32_t)max_b;
+    uint8_t tmp[4096];
+    Rain_WasiIovec iov = { .buf = tmp, .buf_len = req };
+    uint32_t nr = 0u;
+    if (wasi_fd_read(0, &iov, 1u, &nr) != 0) return (RainRes_Int_Int){ .err = 1 };
+    if (nr == 0u) return (RainRes_Int_Int){ .is_ok = true, .ok = 0LL };
+    if (!rain_buf_grow(buf, nr)) return (RainRes_Int_Int){ .err = 2 };
+    rain_mem_copy(buf->data + buf->len, tmp, nr);
+    buf->len += nr;
+    return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)nr };
+#else
+    return (RainRes_Int_Int){ .err = 9 };
+#endif
+}
+
+RainRes_Bool_Int rain_stdio_poll_readable(int64_t timeout_ms) {
+    if (timeout_ms < -1) return (RainRes_Bool_Int){ .err = 1 };
+    if (g_rain_caps.stdio_h == RAIN_CAP_MOCK) {
+        return (RainRes_Bool_Int){ .is_ok = true, .ok = g_wasm_in_head != g_wasm_in_tail };
+    }
+    return (RainRes_Bool_Int){ .err = 9 };
+}
+
+RainRes_Bytes_Int rain_env_cwd(void) {
+    if (g_rain_caps.env_h == RAIN_CAP_MOCK) {
+        Rain_Bytes out;
+        if (!rain_bytes_from_raw((const uint8_t *)".", 1u, &out))
+            return (RainRes_Bytes_Int){ .err = 2 };
+        return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };
+    }
+    return (RainRes_Bytes_Int){ .err = 9 };
+}
+
+RainRes_Bytes_Int rain_env_exe_path(void) {
+    if (g_rain_caps.env_h == RAIN_CAP_MOCK) {
+        Rain_Bytes out;
+        if (!rain_bytes_from_raw((const uint8_t *)"/mock/exe", 9u, &out))
+            return (RainRes_Bytes_Int){ .err = 2 };
+        return (RainRes_Bytes_Int){ .is_ok = true, .ok = out };
+    }
+    return (RainRes_Bytes_Int){ .err = 9 };
+}
+
+int64_t rain_env_cpu_count(void) { return 1LL; }
+
+Rain_Bytes rain_env_platform(void) {
+    Rain_Bytes out = {0};
+    (void)rain_bytes_from_raw((const uint8_t *)"wasm32", 6u, &out);
+    return out;
+}
+
 int64_t rain_process_id(void) { return 1LL; }
 
 int64_t rain_args_count(void) {
@@ -645,6 +718,40 @@ RainRes_List_Bytes_Int rain_dir_list(const Rain_Bytes *p) {
 RainRes_FileStat_Int rain_file_stat(const Rain_Bytes *p) {
     (void)p; return (RainRes_FileStat_Int){ .err = 9 };
 }
+RainRes_Bytes_Int rain_file_realpath(const Rain_Bytes *p) {
+    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {
+        if (!rain_file_exists(p)) return (RainRes_Bytes_Int){ .err = 1 };
+        Rain_Bytes cp;
+        if (!rain_clone_try_Bytes(p, &cp)) return (RainRes_Bytes_Int){ .err = 2 };
+        return (RainRes_Bytes_Int){ .is_ok = true, .ok = cp };
+    }
+    return (RainRes_Bytes_Int){ .err = 9 };
+}
+RainRes_Unit_Int rain_file_chmod(const Rain_Bytes *p, int64_t m) {
+    if (m < 0 || m > 07777LL) return (RainRes_Unit_Int){ .err = 1 };
+    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {
+        return rain_file_exists(p) ? (RainRes_Unit_Int){ .is_ok = true }
+                                   : (RainRes_Unit_Int){ .err = 1 };
+    }
+    return (RainRes_Unit_Int){ .err = 9 };
+}
+RainRes_Unit_Int rain_file_touch(const Rain_Bytes *p) {
+    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {
+        return rain_file_exists(p) ? (RainRes_Unit_Int){ .is_ok = true }
+                                   : (RainRes_Unit_Int){ .err = 1 };
+    }
+    return (RainRes_Unit_Int){ .err = 9 };
+}
+RainRes_Bool_Int rain_file_is_symlink(const Rain_Bytes *p) {
+    if (g_rain_caps.files_h == RAIN_CAP_MOCK) {
+        return rain_file_exists(p) ? (RainRes_Bool_Int){ .is_ok = true, .ok = false }
+                                   : (RainRes_Bool_Int){ .err = 1 };
+    }
+    return (RainRes_Bool_Int){ .err = 9 };
+}
+bool rain_file_is_executable(const Rain_Bytes *p) {
+    (void)p; return false;
+}
 RainRes_Dir_Int rain_dir_open(const Rain_Bytes *p) {
     (void)p; return (RainRes_Dir_Int){ .err = 9 };
 }
@@ -815,6 +922,28 @@ RainRes_Int_Int rain_proc_run(const Rain_Bytes *cmd, const Rain_List_Bytes *args
         return (RainRes_Int_Int){ .err = 1 };
     }
     return (RainRes_Int_Int){ .err = 9 };
+}
+
+RainRes_Int_Int rain_proc_run_inherit(const Rain_Bytes *cmd, const Rain_List_Bytes *args,
+                                      const Rain_Bytes *cwd, const Rain_List_Bytes *env) {
+    (void)args; (void)cwd; (void)env;
+    if (g_rain_caps.process_h == RAIN_CAP_MOCK) {
+        for (uint32_t i = 0u; i < 16u; i++) {
+            Rain_WasmMockProc *p = &g_wasm_mock_procs[i];
+            if (p->used && rain_bytes_eq(&p->cmd, cmd)) {
+                return (RainRes_Int_Int){ .is_ok = true, .ok = p->code };
+            }
+        }
+        return (RainRes_Int_Int){ .err = 1 };
+    }
+    return (RainRes_Int_Int){ .err = 9 };
+}
+
+RainRes_Int_Int rain_proc_run_ex(const Rain_Bytes *cmd, const Rain_List_Bytes *args,
+                                 const Rain_List_Bytes *opts, const Rain_Bytes *stdin_data,
+                                 Rain_ByteBuf *ob, Rain_ByteBuf *eb) {
+    (void)opts; (void)stdin_data;
+    return rain_proc_run(cmd, args, ob, eb);
 }
 
 void rain_signal_scope_enter(Rain_SignalFrame *frame, bool is_os) {
