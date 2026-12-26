@@ -696,7 +696,8 @@ def main() -> int:
 
             rain.ensure_rainc(pathlib.Path(env["RAIN_CACHE_DIR"]), sanitize=False)
             rain.ensure_rainc(pathlib.Path(env["RAIN_CACHE_DIR"]), sanitize=True)
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        workers = int(os.getenv("RAIN_TEST_INNER_JOBS", "4"))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [pool.submit(run_case, c, tmp, env) for c in all_cases]
             for fut in futs:
                 fut.result()

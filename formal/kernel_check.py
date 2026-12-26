@@ -196,6 +196,8 @@ def query_lean_kernel(
         "-Dlinter.unusedVariables=true",
         "--stdin",
     ]
+    if os.getenv("RAIN_TEST_INNER_JOBS"):
+        cmd.insert(1, "-j1")
     res = subprocess.run(cmd, input=script, text=True, capture_output=True, cwd=ROOT)
     if res.returncode != 0:
         return res.returncode, {}, {}, (res.stdout + "\n" + res.stderr).strip()

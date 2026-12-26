@@ -134,7 +134,7 @@ def check_workload_mutations(tmp: pathlib.Path, env: dict[str, str]) -> None:
             tls_ffi,
         ),
     ]
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=int(os.getenv("RAIN_TEST_INNER_JOBS", "3"))) as pool:
         futs = [
             pool.submit(run_mutated_sim, src, lbl, old, new, tmp, env, toml, ffi)
             for src, lbl, old, new, toml, ffi in mutations

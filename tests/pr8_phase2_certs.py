@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -212,7 +213,7 @@ def main() -> int:
             ("luf_broken_chain", luf_sub, bad_luf_link),
             ("wire_view_need_exceeds", luf_sub, bad_need),
         ]
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=int(os.getenv("RAIN_TEST_INNER_JOBS", "4"))) as pool:
             futs = [
                 pool.submit(assert_tamper_rejected, tmp, nm, base, bad)
                 for nm, base, bad in tamper_cases

@@ -1821,7 +1821,8 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path, only_wal: bool) -> None:
                             "-pthread", *inc_flags, *compiled, str(tsan_rt), "-o", exe, "-lm"], check=True)
             return name, [expected], exe
 
-        with ThreadPoolExecutor(max_workers=4) as tpool:
+        workers = int(os.getenv("RAIN_TEST_INNER_JOBS", "4"))
+        with ThreadPoolExecutor(max_workers=workers) as tpool:
             sfuts = [tpool.submit(compile_single, it) for it in single_workloads]
             mfuts = [tpool.submit(compile_multi, it) for it in multi_workloads]
             built = [f.result() for f in sfuts] + [f.result() for f in mfuts]
@@ -2332,7 +2333,9 @@ def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None
     raft_seeds = 100 if tier == "fast" else 1000
     raft_min_faults = 2000 if tier == "fast" else 20000
     r_raft = run_cmd(
-        [str(RAIN_CLI), "sim", "--jobs", "8", "--seeds", str(raft_seeds), "--faults", "net,files,clock,oom,sched,crash", "--rate", "15", "--sanitize", "--json", "examples/workloads/raft_lite.rain"],
+        [str(RAIN_CLI), "sim", "--jobs", os.getenv("RAIN_TEST_INNER_JOBS", "8"),
+         "--seeds", str(raft_seeds), "--faults", "net,files,clock,oom,sched,crash",
+         "--rate", "15", "--sanitize", "--json", "examples/workloads/raft_lite.rain"],
         env=env,
     )
     p_raft = json.loads(r_raft.stdout)
@@ -3753,7 +3756,7 @@ def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full") 
             str(RAIN_CLI),
             "sim",
             "--jobs",
-            "8",
+            os.getenv("RAIN_TEST_INNER_JOBS", "8"),
             "--seeds",
             str(resp_seeds),
             "--faults",
@@ -4906,7 +4909,7 @@ def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full"
             str(RAIN_CLI),
             "sim",
             "--jobs",
-            "8",
+            os.getenv("RAIN_TEST_INNER_JOBS", "8"),
             "--seeds",
             str(tel_seeds),
             "--faults",
@@ -5860,7 +5863,7 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path, tier: str = "full")
             str(RAIN_CLI),
             "sim",
             "--jobs",
-            "8",
+            os.getenv("RAIN_TEST_INNER_JOBS", "8"),
             "--seeds",
             str(gw_seeds),
             "--faults",
@@ -6167,18 +6170,32 @@ def run_command_gate(cmd: List[str], cache_dir: pathlib.Path | None, banner: str
             print(out, flush=True)
 
 
+def default_jobs() -> int:
+    cpus = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        cpus = min(cpus, len(os.sched_getaffinity(0)))
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        return max(1, min(8, cpus))
+    return max(1, min(6, cpus - (2 if cpus > 4 else 1)))
+
+
 def main() -> int:
     t_start = time.monotonic()
     default_tier = os.environ.get("RAIN_TEST_TIER", "full")
     if default_tier not in ("fast", "full"):
         raise ValueError(f"invalid RAIN_TEST_TIER: {default_tier!r}")
-    default_jobs = max(1, min(8, os.cpu_count() or 4))
     parser = argparse.ArgumentParser()
     parser.add_argument("--tier", choices=("fast", "full"), default=default_tier)
-    parser.add_argument("--jobs", type=int, default=default_jobs)
+    parser.add_argument("--jobs", type=int, default=os.getenv("RAIN_JOBS") or default_jobs(),
+                        help="parallel suites (overrides RAIN_JOBS)")
     args = parser.parse_args()
     tier = args.tier
-    workers = max(1, args.jobs)
+    if args.jobs < 1:
+        parser.error("--jobs and RAIN_JOBS must be positive")
+    workers = args.jobs
+    inner_jobs = str(min(2, workers))
+    os.environ["RAIN_JOBS"] = str(min(4, workers))
+    os.environ["RAIN_TEST_INNER_JOBS"] = inner_jobs
     before = snapshot_repo_files()
 
     seed_cache = pathlib.Path(tempfile.mkdtemp(prefix="rain-seed-cache-"))
@@ -6276,7 +6293,7 @@ def main() -> int:
         def run_kernel_check(_c: pathlib.Path) -> None:
             res = run_cmd(
                 [sys.executable, "formal/kernel_check.py", "--test-tamper"],
-                env={"RAIN_LEAN_JOBS": str(max(1, min(4, workers)))},
+                env={"RAIN_LEAN_JOBS": inner_jobs},
             )
             if res.returncode != 0:
                 raise AssertionError(f"formal/kernel_check.py failed:\n{res.stdout}\n{res.stderr}")
@@ -6345,7 +6362,9 @@ def main() -> int:
             ("test_proof_diag.py", lambda c: run_subprocess_suite("test_proof_diag.py", [], c)),
             (
                 "test_diff_fuzz.py",
-                lambda c: run_subprocess_suite("test_diff_fuzz.py", ["--count", "30"], c),
+                lambda c: run_subprocess_suite(
+                    "test_diff_fuzz.py", ["--count", "30", "--workers", inner_jobs], c
+                ),
             ),
             ("cert_provenance_tamper", check_cert_provenance_tamper),
             ("lru_cache_eviction", lambda _c: check_lru_cache_eviction()),

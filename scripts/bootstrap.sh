@@ -58,20 +58,49 @@ if [ -z "$OUT_BIN" ] && [ -z "$PREFIX_DIR" ]; then
     exit 2
 fi
 
+JOBS="${RAIN_JOBS:-}"
+if [ -z "$JOBS" ]; then
+    JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '2')
+    if [ "$JOBS" -gt 4 ]; then JOBS=4; fi
+fi
+case "$JOBS" in
+    *[!0-9]*|0*|'') echo "bootstrap.sh: RAIN_JOBS must be a positive integer" >&2; exit 2 ;;
+esac
+if ! [ "$JOBS" -gt 0 ] 2>/dev/null; then
+    echo "bootstrap.sh: invalid RAIN_JOBS" >&2
+    exit 2
+fi
+
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/rain-bootstrap-XXXXXX")
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+trap 'wait; rm -rf "$TMP_DIR"' EXIT INT TERM
+PIDS=""
+
+compile() {
+    "$CC_BIN" "$@" &
+    PIDS="$PIDS $!"
+    set -- $PIDS
+    if [ "$#" -ge "$JOBS" ]; then
+        wait "$1"
+        shift
+        PIDS="$*"
+    fi
+}
+
+finish_compiles() {
+    for p in $PIDS; do
+        wait "$p"
+    done
+    PIDS=""
+}
 
 mkdir -p "$TMP_DIR/src" "$TMP_DIR/rt" "$TMP_DIR/iface" "$TMP_DIR/c" "$TMP_DIR/obj"
 
 SRC_C="base region lex parse trait mono builtin_reg builtins builtins_containers interval check_stmt closure check emit_rt emit_iface emit_map emit_json emit_c emit_hdr inspect main"
-PIDS=""
 for f in $SRC_C; do
-    "$CC_BIN" -std=c17 "$OPT_FLAG" -Wall -Wextra -Werror -c "$REPO_ROOT/src/$f.c" -o "$TMP_DIR/src/$f.o" &
-    PIDS="$PIDS $!"
+    compile -std=c17 "$OPT_FLAG" -Wall -Wextra -Werror \
+        -c "$REPO_ROOT/src/$f.c" -o "$TMP_DIR/src/$f.o"
 done
-for p in $PIDS; do
-    wait "$p"
-done
+finish_compiles
 
 set --
 for f in $SRC_C; do
@@ -85,14 +114,12 @@ RT_REL_DEF=""
 if [ "$OPT_FLAG" = "-O3" ]; then
     RT_REL_DEF="-DRAIN_RELEASE"
 fi
-PIDS=""
 for f in $RT_C; do
-    "$CC_BIN" -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$REPO_ROOT/runtime/$f.c" -o "$TMP_DIR/rt/$f.o" &
-    PIDS="$PIDS $!"
+    compile -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra \
+        -Werror -Wno-unused-function $RT_REL_DEF -I"$REPO_ROOT/runtime" \
+        -c "$REPO_ROOT/runtime/$f.c" -o "$TMP_DIR/rt/$f.o"
 done
-for p in $PIDS; do
-    wait "$p"
-done
+finish_compiles
 
 set --
 for f in $RT_C; do
@@ -102,7 +129,6 @@ RT_ARC="$TMP_DIR/librain_rt.a"
 ar rcs "$RT_ARC" "$@"
 
 MOD_KEYS=""
-MOD_PIDS=""
 
 build_rain_mod() {
     mod_path="$1"
@@ -118,8 +144,9 @@ build_rain_mod() {
         "$RAINC" iface --forbid-comments "$@" "$mod_path" -o "$TMP_DIR/iface/$mod_key.raini"
     fi
     "$RAINC" emit-c --mode "$mode" --forbid-comments "$@" "$mod_path" -o "$TMP_DIR/c/$mod_key.c"
-    "$CC_BIN" -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$TMP_DIR/c/$mod_key.c" -o "$TMP_DIR/obj/$mod_key.o" &
-    MOD_PIDS="$MOD_PIDS $!"
+    compile -std=c17 "$OPT_FLAG" -fPIC -fno-math-errno -ffp-contract=off -Wall -Wextra \
+        -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable \
+        $RT_REL_DEF -I"$REPO_ROOT/runtime" -c "$TMP_DIR/c/$mod_key.c" -o "$TMP_DIR/obj/$mod_key.o"
     MOD_KEYS="$MOD_KEYS $mod_key"
 }
 
@@ -153,9 +180,7 @@ build_rain_mod "$REPO_ROOT/cli/cli_mcp.rain" "cli_mcp"
 build_rain_mod "$REPO_ROOT/cli/cli_install.rain" "cli_install"
 
 build_rain_mod "$REPO_ROOT/cli/main.rain" main
-for p in $MOD_PIDS; do
-    wait "$p"
-done
+finish_compiles
 
 RAIN_BIN="$TMP_DIR/rain"
 set --

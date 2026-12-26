@@ -155,6 +155,9 @@ RAIN_CC=clang UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/run_all.py --tier f
 # Full CI tier (5,000-seed VOPR soaks on resp_db, telemetry_node, http_gateway, edge_proxy; 1,000 on raft_lite)
 RAIN_CC=clang UBSAN_OPTIONS=halt_on_error=1 python3 -B tests/run_all.py
 ```
+On a shared VM, set `RAIN_JOBS=3` for each of two agents sharing eight CPUs. The local suite defaults to six workers on eight CPUs and respects Linux CPU affinity. GitHub Actions uses up to eight workers. The runner's `--jobs` overrides `RAIN_JOBS`. The runner limits the large simulation batches, formal checks, sanitizer builds and differential fuzzing to at most two workers each. Each kernel check uses one Lean thread. Explicit parallelism tests still exercise their requested widths, so the total process count can exceed the worker count.
+
+A standalone cold checkout bootstrap runs up to four C compilers by default. Set `RAIN_JOBS` to a positive integer to adjust it. The suite caps its own bootstrap at four or the suite worker count, whichever is smaller.
 
 ---
 
