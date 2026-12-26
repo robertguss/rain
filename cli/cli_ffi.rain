@@ -2892,7 +2892,7 @@ pub fn resolve_ffi_archives(layout: read RainLayout, rainc: read Bytes, entry_pa
     var needed = try list_new(Bytes, 8)
     var i = 0
     while i < list_len(read mods) {
-        let syms = try CliGraph.scan_ffi_externs(read rainc, read mods[i], read layout.cache_dir, inout pinned)
+        let syms = try CliGraph.scan_ffi_externs(read rainc, read mods[i], read layout, inout pinned)
         if list_len(read syms) > 0 {
             var si = 0
             while si < list_len(read syms) {
@@ -2933,7 +2933,7 @@ pub fn resolve_ffi_archives(layout: read RainLayout, rainc: read Bytes, entry_pa
     return ok(out)
 }
 
-pub fn reject_wasm_ffi_if_present(rainc: read Bytes, cache_dir: read Bytes, mods: read List(Bytes), manifest_arg: read Bytes, target: read Bytes, pinned: inout List(Bytes)) -> Result(Unit, Int) with Files, Env, Process, Stdio, Clock {
+pub fn reject_wasm_ffi_if_present(rainc: read Bytes, layout: read RainLayout, mods: read List(Bytes), manifest_arg: read Bytes, target: read Bytes, pinned: inout List(Bytes)) -> Result(Unit, Int) with Files, Env, Process, Stdio, Clock {
     if bytes_len(read manifest_arg) > 0 {
         match CliUtil.concat3("C FFI manifests (--ffi) are not supported on WebAssembly target '", read target, "'") {
             ok(m) => {
@@ -2946,7 +2946,7 @@ pub fn reject_wasm_ffi_if_present(rainc: read Bytes, cache_dir: read Bytes, mods
     }
     var i = 0
     while i < list_len(read mods) {
-        let syms = try CliGraph.scan_ffi_externs(read rainc, read mods[i], read cache_dir, inout pinned)
+        let syms = try CliGraph.scan_ffi_externs(read rainc, read mods[i], read layout, inout pinned)
         if list_len(read syms) > 0 {
             match CliUtil.concat3("C FFI extern(s) are not supported on WebAssembly target '", read target, "'") {
                 ok(m) => {

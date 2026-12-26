@@ -776,9 +776,10 @@ pub fn runtime_header_tag(layout: read RainLayout) -> Result(Bytes, Int) with Fi
         }
         return err(1)
     }
-    var parts = try list_new(Bytes, 2)
-    _ = try list_push(inout parts, try file_read(read chdr))
-    _ = try list_push(inout parts, try file_read(read hdr))
+    var parts = try list_new(Bytes, 3)
+    _ = try list_push(inout parts, "runtime-headers-sha256-v1")
+    _ = try list_push(inout parts, try CliLayout.toolchain_hash(read layout, read chdr))
+    _ = try list_push(inout parts, try CliLayout.toolchain_hash(read layout, read hdr))
     let h = try CliUtil.hash_parts(read parts)
     return CliUtil.bytes_sub(read h, 0, 16)
 }
@@ -1017,7 +1018,7 @@ fn load_lru_items(meta_path: read Bytes) -> Result(List(LruItem), Int) with File
     return ok(items)
 }
 
-fn save_lru_items(meta_path: read Bytes, items: read List(LruItem)) -> Result(Unit, Int) with Files, Env, Clock {
+fn save_lru_items(meta_path: read Bytes, items: read List(LruItem), sync_parent: Bool) -> Result(Unit, Int) with Files, Env, Clock {
     var b = try buf_new(256)
     try buf_push_byte(inout b, 123)
     var i = 0
@@ -1039,7 +1040,7 @@ fn save_lru_items(meta_path: read Bytes, items: read List(LruItem)) -> Result(Un
     }
     try buf_push_byte(inout b, 125)
     let raw = try CliUtil.buf_to_bytes(read b)
-    return CliUtil.write_file_atomic(read meta_path, read raw, 0)
+    return CliUtil.write_file_atomic_with_sync(read meta_path, read raw, 0, sync_parent)
 }
 
 pub fn enforce_lru(root: read Bytes, pinned: read List(Bytes)) -> Result(Unit, Int) with Files, Env, Clock {
@@ -1057,6 +1058,7 @@ pub fn enforce_lru(root: read Bytes, pinned: read List(Bytes)) -> Result(Unit, I
         }
         i += 1
     }
+    let prior_tick = tick
     let pkgs = try CliUtil.path_join(read root, "pkgs")
     if CliUtil.is_dir(read pkgs) {
         match dir_list(read pkgs) {
@@ -1184,6 +1186,10 @@ pub fn enforce_lru(root: read Bytes, pinned: read List(Bytes)) -> Result(Unit, I
         }
         ui += 1
     }
+    let pin_count = list_len(read pinned)
+    let prior_floor = try sub_checked(prior_tick, pin_count)
+    var recency_only = pin_count > 0 and tick == prior_tick
+    var same_order = prior_floor >= 0
     var pni = 0
     while pni < list_len(read pinned) {
         let full = try CliUtil.path_join(read root, read pinned[pni])
@@ -1193,15 +1199,26 @@ pub fn enforce_lru(root: read Bytes, pinned: read List(Bytes)) -> Result(Unit, I
                     tick = try add_checked(tick, 1)
                     let idx = find_lru_idx(read items, read pinned[pni])
                     if idx >= 0 and idx < list_len(read items) {
+                        let expected = try sub_checked(tick, pin_count)
+                        if items[idx].tick != expected {
+                            same_order = false
+                        }
+                        if items[idx].size != st.size or items[idx].has_stamp {
+                            recency_only = false
+                        }
                         items[idx].tick = tick
                         items[idx].size = st.size
                         items[idx].has_stamp = false
                     } else {
+                        recency_only = false
                         _ = try list_push(inout items, LruItem { key: try bytes_clone(read pinned[pni]), tick: tick, size: st.size, stamp: 0, has_stamp: false })
                     }
+                } else {
+                    recency_only = false
                 }
             }
             err(_) => {
+                recency_only = false
             }
         }
         pni += 1
@@ -1210,6 +1227,9 @@ pub fn enforce_lru(root: read Bytes, pinned: read List(Bytes)) -> Result(Unit, I
     var total = 0
     i = 0
     while i < list_len(read items) {
+        if items[i].tick > prior_floor and items[i].tick <= prior_tick {
+            same_order = false
+        }
         total = match add_checked(total, items[i].size) {
             ok(s) => {
                 yield s
@@ -1219,6 +1239,14 @@ pub fn enforce_lru(root: read Bytes, pinned: read List(Bytes)) -> Result(Unit, I
             }
         }
         i += 1
+    }
+    if recency_only and total <= cap and not CliUtil.is_symlink(read meta_path) {
+        if same_order {
+            return ok(())
+        }
+        if not is_ok(read env_get("RAIN_CACHE_MAX_BYTES")) {
+            return save_lru_items(read meta_path, read items, false)
+        }
     }
     if total > cap {
         Sort.sort_by(inout items, cmp_lru_item)
@@ -1250,7 +1278,7 @@ pub fn enforce_lru(root: read Bytes, pinned: read List(Bytes)) -> Result(Unit, I
         }
         items = kept
     }
-    return save_lru_items(read meta_path, read items)
+    return save_lru_items(read meta_path, read items, true)
 }
 
 pub fn ensure_rt_pch(layout: read RainLayout, cc: read Bytes, pch_base: read List(Bytes), pinned: inout List(Bytes)) -> Result(Bytes, Int) with Env, Files, Process, Clock, Stdio {
@@ -1629,6 +1657,7 @@ pub fn ensure_runtime_archive(layout: read RainLayout, release: Bool, sanitize: 
         yield "noscp"
     }
     var parts = try list_new(Bytes, list_len(read rnames) + 8)
+    _ = try list_push(inout parts, "runtime-sha256-v1")
     _ = try list_push(inout parts, try bytes_clone(read cc))
     _ = try list_push(inout parts, take opt)
     _ = try list_push(inout parts, "pic_no_common")
@@ -1662,7 +1691,7 @@ pub fn ensure_runtime_archive(layout: read RainLayout, release: Bool, sanitize: 
             }
             return err(1)
         }
-        _ = try list_push(inout parts, try file_read(read fp))
+        _ = try list_push(inout parts, try CliLayout.toolchain_hash(read layout, read fp))
         i += 1
     }
     let h = try CliUtil.hash_parts(read parts)
@@ -1877,6 +1906,10 @@ pub fn compile_rainc_to(layout: read RainLayout, cc: read Bytes, out_bin: read B
 }
 
 pub fn ensure_rainc(layout: read RainLayout, sanitize: Bool) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
+    return ensure_rainc_for_build(read layout, sanitize, false)
+}
+
+pub fn ensure_rainc_for_build(layout: read RainLayout, sanitize: Bool, will_repin: Bool) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
     if not sanitize {
         let prebuilt = try CliUtil.path_join(read layout.libexec_dir, "rainc")
         if file_is_executable(read prebuilt) {
@@ -1888,6 +1921,7 @@ pub fn ensure_rainc(layout: read RainLayout, sanitize: Bool) -> Result(Bytes, In
     try CliUtil.mkdir_p(read tc_dir)
     let cc = find_cc()
     var parts = try list_new(Bytes, list_len(read snames) + 3)
+    _ = try list_push(inout parts, "rainc-sha256-v1")
     _ = try list_push(inout parts, try bytes_clone(read cc))
     let san_mode = if sanitize {
         yield "san"
@@ -1914,7 +1948,7 @@ pub fn ensure_rainc(layout: read RainLayout, sanitize: Bool) -> Result(Bytes, In
             }
             return err(1)
         }
-        _ = try list_push(inout parts, try file_read(read sp))
+        _ = try list_push(inout parts, try CliLayout.toolchain_hash(read layout, read sp))
         i += 1
     }
     let h = try CliUtil.hash_parts(read parts)
@@ -1928,6 +1962,14 @@ pub fn ensure_rainc(layout: read RainLayout, sanitize: Bool) -> Result(Bytes, In
             yield "-O2"
         }
         try compile_rainc_to(read layout, read cc, read bin_path, read opt, sanitize)
+    } else if will_repin and not CliUtil.is_symlink(read bin_path) {
+        match env_get("RAIN_CACHE_MAX_BYTES") {
+            err(_) => {
+                return ok(bin_path)
+            }
+            ok(_) => {
+            }
+        }
     }
     var pin = try list_new(Bytes, 1)
     _ = try list_push(inout pin, try CliUtil.concat2("toolchain/", read bname))

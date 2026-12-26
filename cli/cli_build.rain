@@ -177,7 +177,7 @@ pub fn build_module_obj(layout: read RainLayout, rainc: read Bytes, mod_path: re
     } else {
         yield "-O0"
     }
-    let src_bytes = try file_read(read mod_path)
+    let src_hash = try CliLayout.toolchain_hash(read layout, read mod_path)
     let wasm_mode = is_wasm_target(read target)
     var cc_bin: Bytes = ""
     var scp = try list_new(Bytes, 2)
@@ -194,7 +194,7 @@ pub fn build_module_obj(layout: read RainLayout, rainc: read Bytes, mod_path: re
     _ = try list_push(inout kparts, try CliCache.rainc_cache_tag(read rainc))
     _ = try list_push(inout kparts, try CliCache.runtime_header_tag(read layout))
     _ = try list_push(inout kparts, try bytes_clone(read opt))
-    _ = try list_push(inout kparts, "pic")
+    _ = try list_push(inout kparts, "pic-source-sha256-v1")
     let lto_s = if lto {
         yield "lto"
     } else {
@@ -226,7 +226,7 @@ pub fn build_module_obj(layout: read RainLayout, rainc: read Bytes, mod_path: re
     _ = try list_push(inout kparts, take sim_s)
     _ = try list_push(inout kparts, take fc_s)
     _ = try list_push(inout kparts, try bytes_clone(read mode))
-    _ = try list_push(inout kparts, take src_bytes)
+    _ = try list_push(inout kparts, take src_hash)
     if not wasm_mode and not bytes_eq(read cpu, "generic") {
         _ = try list_push(inout kparts, try CliUtil.concat2("cpu:", read cpu))
     }
@@ -480,7 +480,7 @@ pub fn build_rain_target(layout: read RainLayout, rainc: read Bytes, entry_path:
     let wasm_mode = is_wasm_target(read target)
     var ffi_res = FfiResolveResult { archives: try list_new(Bytes, 1), hashes: try list_new(Bytes, 1), link_flags: try list_new(Bytes, 1) }
     if wasm_mode {
-        try CliFfi.reject_wasm_ffi_if_present(read rainc, read layout.cache_dir, read graph.order, read ffi_manifest, read target, inout pinned)
+        try CliFfi.reject_wasm_ffi_if_present(read rainc, read layout, read graph.order, read ffi_manifest, read target, inout pinned)
     } else {
         ffi_res = try CliFfi.resolve_ffi_archives(read layout, read rainc, read entry_path, read graph.order, read ffi_manifest, release, sanitize, inout pinned)
     }
@@ -497,7 +497,7 @@ pub fn build_rain_target(layout: read RainLayout, rainc: read Bytes, entry_path:
         let dep_ifaces = try collect_dep_ifaces(read graph, read mod_p, read ikeys, read ivals)
         let is_entry = bytes_eq(read mod_p, read entry_res)
         if not is_entry {
-            let ie = try CliGraph.ensure_iface(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, forbid_comments, not release, false, inout pinned)
+            let ie = try CliGraph.ensure_iface(read rainc, read layout, read mod_p, read dep_ifaces, forbid_comments, not release, false, inout pinned)
             _ = try list_push(inout ikeys, try bytes_clone(read mod_p))
             _ = try list_push(inout ivals, take ie)
         }
@@ -886,7 +886,7 @@ pub fn build_rain_library(layout: read RainLayout, rainc: read Bytes, entry_path
     let wasm_mode = is_wasm_target(read target)
     var ffi_res = FfiResolveResult { archives: try list_new(Bytes, 1), hashes: try list_new(Bytes, 1), link_flags: try list_new(Bytes, 1) }
     if wasm_mode {
-        try CliFfi.reject_wasm_ffi_if_present(read rainc, read layout.cache_dir, read graph.order, read ffi_manifest, read target, inout pinned)
+        try CliFfi.reject_wasm_ffi_if_present(read rainc, read layout, read graph.order, read ffi_manifest, read target, inout pinned)
     } else {
         ffi_res = try CliFfi.resolve_ffi_archives(read layout, read rainc, read entry_path, read graph.order, read ffi_manifest, release, sanitize, inout pinned)
     }
@@ -901,7 +901,7 @@ pub fn build_rain_library(layout: read RainLayout, rainc: read Bytes, entry_path
         let dep_ifaces = try collect_dep_ifaces(read graph, read mod_p, read ikeys, read ivals)
         let is_entry = bytes_eq(read mod_p, read entry_res)
         if not is_entry {
-            let ie = try CliGraph.ensure_iface(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, forbid_comments, not release, false, inout pinned)
+            let ie = try CliGraph.ensure_iface(read rainc, read layout, read mod_p, read dep_ifaces, forbid_comments, not release, false, inout pinned)
             _ = try list_push(inout ikeys, try bytes_clone(read mod_p))
             _ = try list_push(inout ivals, take ie)
         }
@@ -1253,7 +1253,7 @@ pub fn run_check(layout: read RainLayout, rainc: read Bytes, src_path: read Byte
                     return 1
                 }
             }
-            let ie = match CliGraph.ensure_iface(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, forbid_comments, want_certs, as_json, inout pinned) {
+            let ie = match CliGraph.ensure_iface(read rainc, read layout, read mod_p, read dep_ifaces, forbid_comments, want_certs, as_json, inout pinned) {
                 ok(v) => {
                     yield v
                 }
@@ -1270,7 +1270,7 @@ pub fn run_check(layout: read RainLayout, rainc: read Bytes, src_path: read Byte
             var stamp_rel: Bytes = ""
             var skip_check = false
             if not want_certs {
-                match CliGraph.dep_check_stamp(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, read target, forbid_comments) {
+                match CliGraph.dep_check_stamp(read rainc, read layout, read mod_p, read dep_ifaces, read target, forbid_comments) {
                     ok(st) => {
                         stamp_p = st.path
                         stamp_rel = st.rel
@@ -1592,7 +1592,7 @@ pub fn run_check_stdin(layout: read RainLayout, rainc: read Bytes, virtual_path:
                     return 1
                 }
             }
-            let ie = match CliGraph.ensure_iface(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, forbid_comments, false, as_json, inout pinned) {
+            let ie = match CliGraph.ensure_iface(read rainc, read layout, read mod_p, read dep_ifaces, forbid_comments, false, as_json, inout pinned) {
                 ok(v) => {
                     yield v
                 }
@@ -1605,7 +1605,7 @@ pub fn run_check_stdin(layout: read RainLayout, rainc: read Bytes, virtual_path:
             var stamp_p: Bytes = ""
             var stamp_rel: Bytes = ""
             var skip_c = false
-            match CliGraph.dep_check_stamp(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, read target, forbid_comments) {
+            match CliGraph.dep_check_stamp(read rainc, read layout, read mod_p, read dep_ifaces, read target, forbid_comments) {
                 ok(st) => {
                     stamp_p = st.path
                     stamp_rel = st.rel
@@ -1959,7 +1959,7 @@ pub fn run_check_targets(layout: read RainLayout, rainc: read Bytes, targets: re
                     ok(_) => {
                     }
                     err(_) => {
-                        let ie = match CliGraph.ensure_iface(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, forbid_comments, false, as_json, inout pinned) {
+                        let ie = match CliGraph.ensure_iface(read rainc, read layout, read mod_p, read dep_ifaces, forbid_comments, false, as_json, inout pinned) {
                             ok(v) => {
                                 yield v
                             }
@@ -1974,7 +1974,7 @@ pub fn run_check_targets(layout: read RainLayout, rainc: read Bytes, targets: re
                 var stamp_p: Bytes = ""
                 var stamp_rel: Bytes = ""
                 var skip_c = false
-                match CliGraph.dep_check_stamp(read rainc, read layout.cache_dir, read mod_p, read dep_ifaces, read target, forbid_comments) {
+                match CliGraph.dep_check_stamp(read rainc, read layout, read mod_p, read dep_ifaces, read target, forbid_comments) {
                     ok(st) => {
                         stamp_p = st.path
                         stamp_rel = st.rel
@@ -3099,6 +3099,26 @@ fn header_out_path(out_path: read Bytes) -> Result(Bytes, Int) {
     return CliUtil.concat2(read out_path, ".h")
 }
 
+fn pin_after_error(layout: read RainLayout, rainc: read Bytes) -> Unit with Files, Env, Clock {
+    match CliCache.pin_rainc(read layout.cache_dir, read rainc) {
+        ok(pin) => {
+            if list_len(read pin) > 0 {
+                _ = CliCache.enforce_lru(read layout.cache_dir, read pin)
+            }
+        }
+        err(_) => {
+        }
+    }
+}
+
+fn publish_binary(src: read Bytes, dst: read Bytes, mode: Int) -> Result(Unit, Int) with Files, Env, Clock {
+    let data = try file_read(read src)
+    if file_matches_regular(read dst, read data, mode) {
+        return ok(())
+    }
+    return CliUtil.write_file_atomic(read dst, read data, mode)
+}
+
 pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_rest: read List(Bytes)) -> Int with Files, Env, Process, Stdio, Clock, Entropy {
     var rest = match list_new(Bytes, list_len(read raw_rest) + 1) {
         ok(v) => {
@@ -3681,7 +3701,8 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
     } else {
         push_cloned(inout check_targets, read files[0])
     }
-    let rainc = match CliCache.ensure_rainc(read layout, sanitize) {
+    let will_repin = (bytes_eq(read cmd, "check") and not from_stdin) or (bytes_eq(read cmd, "build") and not build_lib)
+    let rainc = match CliCache.ensure_rainc_for_build(read layout, sanitize, will_repin) {
         ok(v) => {
             yield v
         }
@@ -3696,7 +3717,11 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
         if from_stdin {
             return run_check_stdin(read layout, read rainc, read virtual_path, read stdin_text, as_json, forbid_comments, read target)
         }
-        return run_check_targets(read layout, read rainc, read check_targets, as_json, forbid_comments, read emit_certs, read target)
+        let rc = run_check_targets(read layout, read rainc, read check_targets, as_json, forbid_comments, read emit_certs, read target)
+        if rc != 0 {
+            pin_after_error(read layout, read rainc)
+        }
+        return rc
     }
     if list_len(read check_targets) == 0 {
         return cli_fail(as_json, "rain: missing source file", 2, "")
@@ -3817,6 +3842,7 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
                 yield v
             }
             err(_) => {
+                pin_after_error(read layout, read rainc)
                 if as_json {
                     CliUtil.emit_json_error("rain build: build failed", read src_path)
                 }
@@ -3830,7 +3856,7 @@ pub fn cmd_check_build_run_test(layout: read RainLayout, cmd: read Bytes, raw_re
             } else {
                 yield 493
             }
-            match CliUtil.copy_file(read b, read out_path, bmode) {
+            match publish_binary(read b, read out_path, bmode) {
                 err(_) => {
                     return cli_fail(as_json, "rain build: failed to write output", 1, read out_path)
                 }

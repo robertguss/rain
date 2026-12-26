@@ -102,6 +102,7 @@ RainRes_Int_Int rain_file_write_buf(const Rain_Bytes *path, const Rain_ByteBuf *
 RainRes_ByteBuf_Int rain_file_read_buf(const Rain_Bytes *path, int64_t cap);
 RainRes_Int_Int rain_file_append_buf(const Rain_Bytes *path, const Rain_ByteBuf *b);
 RainRes_Unit_Int rain_file_rename(const Rain_Bytes *oldp, const Rain_Bytes *newp);
+RainRes_Unit_Int rain_file_rename_unsynced(const Rain_Bytes *oldp, const Rain_Bytes *newp);
 RainRes_Unit_Int rain_file_remove(const Rain_Bytes *path);
 bool rain_file_exists(const Rain_Bytes *path);
 RainRes_TcpListener_Int rain_tcp_listen(int64_t port);
@@ -141,6 +142,7 @@ RainRes_Unit_Int rain_file_chmod(const Rain_Bytes *path, int64_t mode);
 RainRes_Unit_Int rain_file_touch(const Rain_Bytes *path);
 RainRes_Bool_Int rain_file_is_symlink(const Rain_Bytes *path);
 bool rain_file_is_executable(const Rain_Bytes *path);
+bool rain_file_matches_regular(const Rain_Bytes *path, const Rain_Bytes *data, int64_t mode);
 RainRes_Dir_Int rain_dir_open(const Rain_Bytes *path);
 int rain_dir_close(Rain_Dir d);
 RainRes_File_Int rain_dir_open_file(const Rain_Dir *d, const Rain_Bytes *rel, int64_t mode);

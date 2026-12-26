@@ -340,6 +340,10 @@ pub fn rm_rf(path: read Bytes) -> Result(Unit, Int) with Files {
 }
 
 pub fn write_file_atomic(path: read Bytes, data: read Bytes, mode: Int) -> Result(Unit, Int) with Files, Env, Clock {
+    return write_file_atomic_with_sync(read path, read data, mode, true)
+}
+
+pub fn write_file_atomic_with_sync(path: read Bytes, data: read Bytes, mode: Int, sync_parent: Bool) -> Result(Unit, Int) with Files, Env, Clock {
     let parent = try path_dirname(read path)
     if bytes_len(read parent) > 0 and not bytes_eq(read parent, ".") {
         try mkdir_p(read parent)
@@ -370,7 +374,12 @@ pub fn write_file_atomic(path: read Bytes, data: read Bytes, mode: Int) -> Resul
             }
         }
     }
-    match file_rename(read tmp, read path) {
+    let renamed = if sync_parent {
+        yield file_rename(read tmp, read path)
+    } else {
+        yield file_rename_unsynced(read tmp, read path)
+    }
+    match renamed {
         err(e) => {
             _ = file_remove(read tmp)
             return err(e)

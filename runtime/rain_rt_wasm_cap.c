@@ -655,6 +655,9 @@ RainRes_Int_Int rain_file_append_buf(const Rain_Bytes *path, const Rain_ByteBuf 
     return (RainRes_Int_Int){ .is_ok = true, .ok = (int64_t)b->len };
 }
 
+RainRes_Unit_Int rain_file_rename_unsynced(const Rain_Bytes *oldp, const Rain_Bytes *newp) {
+    return rain_file_rename(oldp, newp);
+}
 RainRes_Unit_Int rain_file_rename(const Rain_Bytes *oldp, const Rain_Bytes *newp) {
     if (!wasm_valid_path(oldp) || !wasm_valid_path(newp)) return (RainRes_Unit_Int){ .err = 1 };
     if (g_rain_caps.files_h != RAIN_CAP_MOCK) return (RainRes_Unit_Int){ .err = 9 };
@@ -773,6 +776,11 @@ bool rain_file_is_executable(const Rain_Bytes *p) {
     if (g_rain_caps.files_h != RAIN_CAP_MOCK) return false;
     Rain_WasmKv *e = wasm_kv_find(g_wasm_mock_files, p, false);
     return e && (e->mode & 0111u) != 0u;
+}
+bool rain_file_matches_regular(const Rain_Bytes *path, const Rain_Bytes *data, int64_t mode) {
+    if (g_rain_caps.files_h != RAIN_CAP_MOCK || mode < 0 || mode > 07777) return false;
+    Rain_WasmKv *e = wasm_kv_find(g_wasm_mock_files, path, false);
+    return e && e->mode == mode && rain_bytes_eq(&e->val, data);
 }
 RainRes_Dir_Int rain_dir_open(const Rain_Bytes *p) {
     (void)p; return (RainRes_Dir_Int){ .err = 9 };
