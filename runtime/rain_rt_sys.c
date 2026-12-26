@@ -123,9 +123,11 @@ static inline void rain_fsync_parent_dir(const char *path) {
     int dfd = open(dir, O_RDONLY);
     if (dfd >= 0) { (void)fsync(dfd); close(dfd); }
 }
-RainRes_Unit_Int rain_file_rename(const Rain_Bytes *oldp, const Rain_Bytes *newp) {
+static RainRes_Unit_Int rain_file_rename_impl(const Rain_Bytes *oldp, const Rain_Bytes *newp,
+                                              bool sync_parent) {
     if (!rain_valid_path(oldp) || !rain_valid_path(newp)) return (RainRes_Unit_Int){ .err = 1 };
-    if (rain_sim_fault(RAIN_SIM_FILES, "files", "file_rename"))
+    const char *op = sync_parent ? "file_rename" : "file_rename_unsynced";
+    if (rain_sim_fault(RAIN_SIM_FILES, "files", op))
         return (RainRes_Unit_Int){ .is_ok = false, .err = 10 };
 #ifdef RAIN_SIM_MODE
     if (g_rain_caps.files_h == RAIN_CAP_OS)
@@ -160,8 +162,14 @@ RainRes_Unit_Int rain_file_rename(const Rain_Bytes *oldp, const Rain_Bytes *newp
         return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
     if (rename(ob, nb) != 0)
         return (RainRes_Unit_Int){ .is_ok = false, .err = 1 };
-    rain_fsync_parent_dir(nb);
+    if (sync_parent) rain_fsync_parent_dir(nb);
     return (RainRes_Unit_Int){ .is_ok = true, .ok = 0 };
+}
+RainRes_Unit_Int rain_file_rename(const Rain_Bytes *oldp, const Rain_Bytes *newp) {
+    return rain_file_rename_impl(oldp, newp, true);
+}
+RainRes_Unit_Int rain_file_rename_unsynced(const Rain_Bytes *oldp, const Rain_Bytes *newp) {
+    return rain_file_rename_impl(oldp, newp, false);
 }
 RainRes_Unit_Int rain_file_remove(const Rain_Bytes *path) {
     if (rain_sim_fault(RAIN_SIM_FILES, "files", "file_remove"))

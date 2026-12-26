@@ -1,40 +1,94 @@
 #!/bin/sh
 set -eu
 SELF="$0"
+case "$SELF" in
+    */*) ;;
+    *) SELF="./$SELF" ;;
+esac
 while [ -L "$SELF" ]; do
-    DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd -P)
     LINK=$(readlink "$SELF")
     case "$LINK" in
         /*) SELF="$LINK" ;;
-        *) SELF="$DIR/$LINK" ;;
+        *) SELF="${SELF%/*}/$LINK" ;;
     esac
 done
-BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd -P)
-PREFIX=$(CDPATH= cd -- "$BIN_DIR/.." && pwd -P)
-if [ -n "${RAIN_BOOTSTRAP_BIN:-}" ] && [ -x "${RAIN_BOOTSTRAP_BIN:-}" ]; then
-    export RAIN_HOME="${RAIN_HOME:-$PREFIX}"
+PREFIX=$(CDPATH= cd -P -- "${SELF%/*}/.." && pwd -P)
+unset _RAIN_BOOTSTRAP_OWNER
+export RAIN_HOME="${RAIN_HOME:-$PREFIX}"
+if [ -n "${RAIN_BOOTSTRAP_BIN:-}" ] && [ -x "$RAIN_BOOTSTRAP_BIN" ]; then
     exec "$RAIN_BOOTSTRAP_BIN" "$@"
 fi
 BOOT_ROOT="${RAIN_BOOTSTRAP_CACHE:-${HOME:-/tmp}/.cache/rain}/toolchain"
-if ! mkdir -p "$BOOT_ROOT" 2>/dev/null; then
+if [ ! -d "$BOOT_ROOT" ] && ! mkdir -p "$BOOT_ROOT" 2>/dev/null; then
     BOOT_ROOT="${TMPDIR:-/tmp}/rain-bootstrap-cache/toolchain"
     mkdir -p "$BOOT_ROOT"
 fi
+case "$BOOT_ROOT" in
+    /*) ;;
+    *) BOOT_ROOT="$PWD/$BOOT_ROOT" ;;
+esac
 CC_TAG="${RAIN_BOOTSTRAP_CC:-default}"
+SNAP="$BOOT_ROOT/checkout-v1"
+inputs() {
+    CDPATH= cd -- "$PREFIX" || return 1
+    export LC_ALL=C
+    "$@" src/*.c src/*.h runtime/*.c runtime/*.h std/*.rain cli/*.rain scripts/bootstrap.sh scripts/checkout.c
+}
+launch() {
+    if [ "${#HASH}" -eq 64 ] && [ "$RAIN_HOME" = "$PREFIX" ]; then
+        export _RAIN_BOOTSTRAP_OWNER="$$:$PREFIX"
+    fi
+    exec "$BIN" "$@"
+}
+if [ -f "$SNAP" ] && IFS= read -r HASH < "$SNAP" && [ "${#HASH}" -eq 64 ]; then
+    case "$HASH" in
+        *[!0123456789abcdef]*) ;;
+        *)
+            BIN="$BOOT_ROOT/rain-$HASH"
+            GUARD="$BOOT_ROOT/compare-$HASH"
+            if [ -x "$BIN" ] && [ -x "$GUARD" ] && [ -f "$BOOT_ROOT/inputs-$HASH" ] &&
+                (inputs exec "$GUARD" check "$SNAP" "$HASH" "$CC_TAG"); then
+                launch "$@"
+            fi
+            ;;
+    esac
+fi
 if command -v sha256sum >/dev/null 2>&1; then
-    HASH=$({ printf '%s\n' "$CC_TAG"; cat "$PREFIX"/src/*.c "$PREFIX"/src/*.h "$PREFIX"/runtime/*.c "$PREFIX"/runtime/*.h "$PREFIX"/std/*.rain "$PREFIX"/cli/*.rain "$PREFIX"/scripts/bootstrap.sh; } | sha256sum | cut -c1-16)
+    digest() { sha256sum "$@"; }
 elif command -v shasum >/dev/null 2>&1; then
-    HASH=$({ printf '%s\n' "$CC_TAG"; cat "$PREFIX"/src/*.c "$PREFIX"/src/*.h "$PREFIX"/runtime/*.c "$PREFIX"/runtime/*.h "$PREFIX"/std/*.rain "$PREFIX"/cli/*.rain "$PREFIX"/scripts/bootstrap.sh; } | shasum -a 256 | cut -c1-16)
+    digest() { shasum -a 256 "$@"; }
 else
-    HASH=$({ printf '%s\n' "$CC_TAG"; cat "$PREFIX"/src/*.c "$PREFIX"/src/*.h "$PREFIX"/runtime/*.c "$PREFIX"/runtime/*.h "$PREFIX"/std/*.rain "$PREFIX"/cli/*.rain "$PREFIX"/scripts/bootstrap.sh; } | cksum | awk '{print $1"-"$2}')
+    digest() { cksum "$@"; }
+fi
+INPUTS=$(inputs digest)
+manifest() {
+    printf '%s\n\n%s\n' "$INPUTS" "$CC_TAG"
+}
+SUM=$(manifest | digest)
+HASH=${SUM%% *}
+if [ "${#HASH}" -ne 64 ]; then
+    HASH="$HASH-${SUM#* }"
 fi
 BIN="$BOOT_ROOT/rain-$HASH"
+GUARD="$BOOT_ROOT/compare-$HASH"
 if [ ! -x "$BIN" ]; then
     if [ -n "${RAIN_BOOTSTRAP_CC:-}" ]; then
-        RAIN_CC="$RAIN_BOOTSTRAP_CC" sh "$PREFIX/scripts/bootstrap.sh" --out "$BIN" >&2
+        RAIN_CC="$RAIN_BOOTSTRAP_CC" sh "$PREFIX/scripts/bootstrap.sh" --out "$BIN" --checkout-helper "$GUARD" >&2
     else
-        env -u RAIN_CC sh "$PREFIX/scripts/bootstrap.sh" --out "$BIN" >&2
+        env -u RAIN_CC sh "$PREFIX/scripts/bootstrap.sh" --out "$BIN" --checkout-helper "$GUARD" >&2
     fi
 fi
-export RAIN_HOME="${RAIN_HOME:-$PREFIX}"
-exec "$BIN" "$@"
+if [ "${#HASH}" -eq 64 ] && [ "$RAIN_HOME" = "$PREFIX" ]; then
+    INDEX="$BOOT_ROOT/inputs-$HASH"
+    if [ ! -f "$INDEX" ] && TMP=$(mktemp "$BOOT_ROOT/inputs.XXXXXXXX" 2>/dev/null); then
+        (manifest > "$TMP" && mv -f "$TMP" "$INDEX") || rm -f "$TMP"
+    fi
+    if [ -x "$GUARD" ] && TMP=$(mktemp "$BOOT_ROOT/snapshot.XXXXXXXX" 2>/dev/null); then
+        if (inputs exec "$GUARD" save "$TMP" "$HASH" "$CC_TAG"); then
+            mv -f "$TMP" "$SNAP" || rm -f "$TMP"
+        else
+            rm -f "$TMP"
+        fi
+    fi
+fi
+launch "$@"

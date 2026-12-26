@@ -1,4 +1,7 @@
 #include "rain_rt_internal.h"
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/xattr.h>
+#endif
 
 extern char **environ;
 
@@ -219,6 +222,86 @@ bool rain_file_is_executable(const Rain_Bytes *path) {
     struct stat st;
     if (stat(pbuf, &st) != 0 || S_ISDIR(st.st_mode)) return false;
     return access(pbuf, X_OK) == 0;
+}
+
+static bool rain_virtual_file_matches(const Rain_Bytes *path, const Rain_Bytes *data,
+                                      uint16_t mode) {
+#ifdef RAIN_SIM_MODE
+    if (g_rain_caps.files_h == RAIN_CAP_OS) {
+        bool ok = false;
+        (void)pthread_mutex_lock(&g_rain_sim_mu);
+        for (uint32_t i = 0; i < 32u; i++) {
+            Rain_SimFile *f = &g_rain_sim_files[i];
+            if (!f->used || !rain_sim_path_eq(f->path, f->path_len, path)) continue;
+            ok = f->mode == mode && f->plen == rain_bytes_raw_len(data) &&
+                 (!f->plen || memcmp(f->pending, rain_bytes_ptr(data), f->plen) == 0);
+            break;
+        }
+        (void)pthread_mutex_unlock(&g_rain_sim_mu);
+        return ok;
+    }
+#endif
+    assert(g_rain_caps.files_h == RAIN_CAP_MOCK);
+    Rain_MockStore *store = rain_mock_current(false);
+    (void)pthread_mutex_lock(&g_rain_mock_mu);
+    Rain_MockEntry *e = rain_mock_find_in(store, path, false, false);
+    bool ok = e && e->mode == mode && rain_bytes_eq(&e->value, data);
+    (void)pthread_mutex_unlock(&g_rain_mock_mu);
+    return ok;
+}
+
+static bool rain_file_unchanged(const struct stat *a, const struct stat *b) {
+    if (a->st_dev != b->st_dev || a->st_ino != b->st_ino || a->st_size != b->st_size ||
+        a->st_uid != b->st_uid || a->st_gid != b->st_gid || a->st_mode != b->st_mode ||
+        a->st_nlink != b->st_nlink) return false;
+#ifdef __APPLE__
+    return a->st_flags == 0 && b->st_flags == 0 &&
+           a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec &&
+           a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;
+#else
+    return a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+#endif
+}
+
+static bool rain_plain_file_bytes(int fd, const Rain_Bytes *data) {
+    assert(fd >= 0);
+#if defined(__linux__)
+    if (flistxattr(fd, NULL, 0) != 0) return false;
+#elif defined(__APPLE__)
+    if (flistxattr(fd, NULL, 0, 0) != 0) return false;
+#else
+    return false;
+#endif
+    uint8_t block[8192];
+    const uint8_t *bytes = rain_bytes_ptr(data);
+    uint32_t count = rain_bytes_raw_len(data);
+    for (uint32_t offset = 0; offset < count;) {
+        size_t n = count - offset;
+        if (n > sizeof(block)) n = sizeof(block);
+        ssize_t got = read(fd, block, n);
+        if (got <= 0 || memcmp(block, bytes + offset, (size_t)got) != 0) return false;
+        assert((size_t)got <= n);
+        offset += (uint32_t)got;
+    }
+    return read(fd, block, 1) == 0;
+}
+
+bool rain_file_matches_regular(const Rain_Bytes *path, const Rain_Bytes *data, int64_t mode) {
+    if (!rain_valid_path(path) || mode < 0 || mode > 07777) return false;
+    if (rain_virtual_files()) return rain_virtual_file_matches(path, data, (uint16_t)mode);
+    if (g_rain_caps.files_h != RAIN_CAP_OS) return false;
+    char pbuf[1025];
+    struct stat before, opened, after;
+    if (!rain_cpath_copy(path, pbuf) || lstat(pbuf, &before) != 0) return false;
+    if (!S_ISREG(before.st_mode) || before.st_nlink != 1 || (before.st_mode & 07777) != mode ||
+        before.st_uid != geteuid() || before.st_gid != getegid() ||
+        before.st_size != rain_bytes_raw_len(data)) return false;
+    int fd = open(pbuf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    if (fd < 0) return false;
+    bool ok = fstat(fd, &opened) == 0 && rain_file_unchanged(&before, &opened) &&
+              rain_plain_file_bytes(fd, data) && lstat(pbuf, &after) == 0 &&
+              rain_file_unchanged(&opened, &after);
+    return close(fd) == 0 && ok;
 }
 
 #ifndef RAIN_SIM_MODE

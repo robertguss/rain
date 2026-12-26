@@ -7,6 +7,7 @@ REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
 CC_BIN="${RAIN_CC:-}"
 OUT_BIN=""
 RAINC_OUT=""
+CHECKOUT_HELPER=""
 PREFIX_DIR=""
 OPT_FLAG="-O2"
 
@@ -18,6 +19,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --out)
             OUT_BIN="$2"
+            shift 2
+            ;;
+        --checkout-helper)
+            CHECKOUT_HELPER="$2"
             shift 2
             ;;
         --rainc-out)
@@ -34,7 +39,7 @@ while [ "$#" -gt 0 ]; do
             shift 1
             ;;
         *)
-            echo "usage: bootstrap.sh [--cc CC] [--out BIN] [--rainc-out BIN] [--prefix DIR] [--release]" >&2
+            echo "usage: bootstrap.sh [--cc CC] [--out BIN] [--rainc-out BIN] [--checkout-helper BIN] [--prefix DIR] [--release]" >&2
             exit 2
             ;;
     esac
@@ -164,6 +169,20 @@ if [ -n "$RAINC_OUT" ]; then
     cp "$RAINC" "$RAINC_OUT.tmp.$$"
     chmod 755 "$RAINC_OUT.tmp.$$"
     mv "$RAINC_OUT.tmp.$$" "$RAINC_OUT"
+fi
+
+if [ -n "$CHECKOUT_HELPER" ]; then
+    case "$(uname -s)" in
+        Darwin) STRIP_UNUSED=-Wl,-dead_strip ;;
+        *) STRIP_UNUSED=-Wl,--gc-sections ;;
+    esac
+    if "$CC_BIN" -std=c17 -O2 -Wall -Wextra -Werror -ffunction-sections "$STRIP_UNUSED" \
+        -I"$REPO_ROOT/src" "$REPO_ROOT/src/base.c" "$REPO_ROOT/scripts/checkout.c" \
+        -o "$TMP_DIR/checkout"; then
+        cp "$TMP_DIR/checkout" "$CHECKOUT_HELPER.tmp.$$"
+        chmod 755 "$CHECKOUT_HELPER.tmp.$$"
+        mv "$CHECKOUT_HELPER.tmp.$$" "$CHECKOUT_HELPER"
+    fi
 fi
 
 if [ -n "$OUT_BIN" ]; then

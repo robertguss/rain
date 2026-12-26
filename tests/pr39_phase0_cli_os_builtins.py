@@ -66,6 +66,11 @@ def check_positive_os_builtins(cache_dir: Path, td: Path) -> None:
         "                    try file_chmod(read fpath, 493)\n"
         "                    try file_touch(read fpath)\n"
         "                    if not file_is_executable(read fpath) { return err(10) }\n"
+        "                    let raw = try file_read(read fpath)\n"
+        "                    if file_matches_regular(read lpath, read raw, 493) { return err(24) }\n"
+        "                    if file_matches_regular(read fpath, read raw, 420) { return err(25) }\n"
+        "                    if file_matches_regular(read fpath, read raw, 4096) { return err(26) }\n"
+        "                    if file_matches_regular(read subdir, \"\", 493) { return err(27) }\n"
         "                    var args1 = try list_new(Bytes, 4)\n"
         "                    _ = try list_push(inout args1, \"-c\")\n"
         "                    _ = try list_push(inout args1,\n"
@@ -231,6 +236,15 @@ def check_mock_and_negative_gates(cache_dir: Path, td: Path) -> None:
         "        expect(bytes_eq(read rp, \"a.txt\"))\n"
         "        try file_chmod(\"a.txt\", 493)\n"
         "        expect(file_is_executable(\"a.txt\"))\n"
+        "        expect(file_matches_regular(\"a.txt\", \"hi\", 493))\n"
+        "        expect(not file_matches_regular(\"a.txt\", \"ho\", 493))\n"
+        "        expect(not file_matches_regular(\"a.txt\", \"hi\", 420))\n"
+        "        expect(not file_matches_regular(\"a.txt\", \"hi\", -1))\n"
+        "        try file_rename_unsynced(\"a.txt\", \"b.txt\")\n"
+        "        expect(not file_matches_regular(\"a.txt\", \"hi\", 493))\n"
+        "        expect(file_matches_regular(\"b.txt\", \"hi\", 493))\n"
+        "        expect(not is_ok(read file_rename_unsynced(\"a.txt\", \"b.txt\")))\n"
+        "        try file_rename(\"b.txt\", \"a.txt\")\n"
         "        try file_chmod(\"a.txt\", 420)\n"
         "        handle Clock with MockClock {\n"
         "            let before = try file_stat(\"a.txt\")\n"
@@ -267,6 +281,8 @@ def check_mock_and_negative_gates(cache_dir: Path, td: Path) -> None:
     assert t_res.returncode == 0, (t_res.stdout, t_res.stderr)
 
     neg_cases = [
+        ("R501", 'module N\nfn f() -> Bool { return file_matches_regular("a", "b", 420) }\n'),
+        ("R501", 'module N\nfn f() -> Result(Unit, Int) { return file_rename_unsynced("a", "b") }\n'),
         ("R501", "module N\nfn f() -> Result(Bytes, Int) { return env_cwd() }\n"),
         ("R501", "module N\nfn f() -> Result(Unit, Int) { return file_chmod(\"a\", 420) }\n"),
         ("R501", "module N\nfn f() -> Result(Int, Int) { return file_write_new(\"a\", \"b\") }\n"),
@@ -330,6 +346,11 @@ fn main() -> Result(Int, Int) {
             expect(touched.mtime_ms > before.mtime_ms)
             try file_chmod("note", 493)
             expect(file_is_executable("note"))
+            expect(file_matches_regular("note", "data", 493))
+            expect(not file_matches_regular("note", "Data", 493))
+            try file_rename_unsynced("note", "other")
+            expect(file_matches_regular("other", "data", 493))
+            try file_rename("other", "note")
             try file_sync("note")
             try file_chmod("note", 420)
             expect(not file_is_executable("note"))

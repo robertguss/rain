@@ -1,6 +1,7 @@
 module CliLayout
 
 import CliUtil
+import std.Crypto
 
 pub struct RainLayout {
     prefix: Bytes,
@@ -10,7 +11,8 @@ pub struct RainLayout {
     runtime_dir: Bytes,
     formal_dir: Bytes,
     libexec_dir: Bytes,
-    cache_dir: Bytes
+    cache_dir: Bytes,
+    bootstrap_hashes: Map(Bytes, Bytes)
 }
 
 pub fn cache_root() -> Result(Bytes, Int) with Env {
@@ -68,6 +70,58 @@ fn check_share_dir(base: read Bytes) -> Result(Bytes, Int) with Files {
         return ok(sh_rain)
     }
     return err(1)
+}
+
+fn load_bootstrap_hashes(share: read Bytes) -> Result(Map(Bytes, Bytes), Int) with Env, Files {
+    let owner = try env_get("_RAIN_BOOTSTRAP_OWNER")
+    let pid = try CliUtil.int_to_bytes(process_id())
+    let expected = try CliUtil.concat3(read pid, ":", read share)
+    if not bytes_eq(read owner, read expected) {
+        return err(1)
+    }
+    let exe = try env_exe_path()
+    let name = try CliUtil.path_basename(read exe)
+    if bytes_len(read name) != 69 or not CliUtil.bytes_starts_with(read name, "rain-") {
+        return err(1)
+    }
+    let key = try CliUtil.bytes_sub(read name, 5, 69)
+    let index = try CliUtil.concat2("inputs-", read key)
+    let path = try CliUtil.path_join(try CliUtil.path_dirname(read exe), read index)
+    let st = try file_stat(read path)
+    if st.is_dir or st.size > 1048576 {
+        return err(1)
+    }
+    let raw = try file_read(read path)
+    let sl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    let digest = try map_err(Crypto.sha256_hex(sl), |_| => 1)
+    if not bytes_eq(read digest, read key) {
+        return err(1)
+    }
+    let lines = try CliUtil.split_byte(read raw, 10)
+    var hashes = try map_new(Bytes, Bytes, 64)
+    for line in read lines {
+        let n = bytes_len(read line)
+        if n == 0 {
+            break
+        }
+        if n <= 66 or line[64] != 32 or line[65] != 32 {
+            return err(1)
+        }
+        let rel = try CliUtil.bytes_sub(read line, 66, n)
+        if CliUtil.bytes_starts_with(read rel, "src/") or CliUtil.bytes_starts_with(read rel, "runtime/") or CliUtil.bytes_starts_with(read rel, "std/") {
+            let h = try CliUtil.bytes_sub(read line, 0, 64)
+            let full = try CliUtil.path_join(read share, read rel)
+            _ = try map_put(inout hashes, read full, take h)
+        }
+    }
+    return ok(hashes)
+}
+
+pub fn toolchain_hash(layout: read RainLayout, path: read Bytes) -> Result(Bytes, Int) with Files {
+    if map_has(read layout.bootstrap_hashes, read path) {
+        return map_get(read layout.bootstrap_hashes, read path)
+    }
+    return CliUtil.file_sha256(read path)
 }
 
 pub fn resolve_layout() -> Result(RainLayout, Int) with Env, Files {
@@ -144,5 +198,13 @@ pub fn resolve_layout() -> Result(RainLayout, Int) with Env, Files {
     let libexec_base = try CliUtil.path_join(read prefix, "libexec")
     let libexec_dir = try CliUtil.path_join(read libexec_base, "rain")
     let cdir = try CliUtil.path_abs(read try cache_root())
-    return ok(RainLayout { prefix: prefix, share: share, std_dir: std_dir, src_dir: src_dir, runtime_dir: runtime_dir, formal_dir: formal_dir, libexec_dir: libexec_dir, cache_dir: cdir })
+    let hashes = match load_bootstrap_hashes(read share) {
+        ok(found) => {
+            yield found
+        }
+        err(_) => {
+            yield try map_new(Bytes, Bytes, 1)
+        }
+    }
+    return ok(RainLayout { prefix: prefix, share: share, std_dir: std_dir, src_dir: src_dir, runtime_dir: runtime_dir, formal_dir: formal_dir, libexec_dir: libexec_dir, cache_dir: cdir, bootstrap_hashes: hashes })
 }

@@ -559,13 +559,13 @@ pub fn encode_json_str_list(xs: read List(Bytes)) -> Result(Bytes, Int) {
     return CliUtil.buf_to_bytes(read b)
 }
 
-pub fn scan_ffi_externs(rainc: read Bytes, mod_path: read Bytes, cache_dir: read Bytes, pinned: inout List(Bytes)) -> Result(List(Bytes), Int) with Files, Env, Process, Stdio, Clock {
-    let iface_dir = try CliUtil.path_join(read cache_dir, "ifaces")
+pub fn scan_ffi_externs(rainc: read Bytes, mod_path: read Bytes, layout: read RainLayout, pinned: inout List(Bytes)) -> Result(List(Bytes), Int) with Files, Env, Process, Stdio, Clock {
+    let iface_dir = try CliUtil.path_join(read layout.cache_dir, "ifaces")
     try CliUtil.mkdir_p(read iface_dir)
     var parts = try list_new(Bytes, 3)
-    _ = try list_push(inout parts, "ffi-syms-v1")
+    _ = try list_push(inout parts, "ffi-syms-v2")
     _ = try list_push(inout parts, try CliCache.rainc_cache_tag(read rainc))
-    _ = try list_push(inout parts, try file_read(read mod_path))
+    _ = try list_push(inout parts, try CliLayout.toolchain_hash(read layout, read mod_path))
     let h = try CliUtil.hash_parts(read parts)
     let fkey = try CliUtil.bytes_sub(read h, 0, 24)
     let fname = try CliUtil.concat3("ffi_", read fkey, ".json")
@@ -626,13 +626,13 @@ pub fn scan_export_symbols(rainc: read Bytes, mod_path: read Bytes) -> Result(Li
     return parse_json_str_list(read out_raw)
 }
 
-pub fn ensure_iface(rainc: read Bytes, cache_dir: read Bytes, mod_path: read Bytes, dep_ifaces: read List(IfaceEntry), forbid_comments: Bool, debug_lines: Bool, as_json: Bool, pinned: inout List(Bytes)) -> Result(IfaceEntry, Int) with Files, Env, Process, Stdio, Clock {
-    let iface_dir = try CliUtil.path_join(read cache_dir, "ifaces")
+pub fn ensure_iface(rainc: read Bytes, layout: read RainLayout, mod_path: read Bytes, dep_ifaces: read List(IfaceEntry), forbid_comments: Bool, debug_lines: Bool, as_json: Bool, pinned: inout List(Bytes)) -> Result(IfaceEntry, Int) with Files, Env, Process, Stdio, Clock {
+    let iface_dir = try CliUtil.path_join(read layout.cache_dir, "ifaces")
     try CliUtil.mkdir_p(read iface_dir)
-    let mod_bytes = try file_read(read mod_path)
+    let mod_hash = try CliLayout.toolchain_hash(read layout, read mod_path)
     let rtag = try CliCache.rainc_cache_tag(read rainc)
     var sparts = try list_new(Bytes, list_len(read dep_ifaces) + 6)
-    _ = try list_push(inout sparts, "iface-map-v1")
+    _ = try list_push(inout sparts, "iface-map-v2")
     _ = try list_push(inout sparts, take rtag)
     let dl_tag = if debug_lines {
         yield "1"
@@ -646,7 +646,7 @@ pub fn ensure_iface(rainc: read Bytes, cache_dir: read Bytes, mod_path: read Byt
     }
     _ = try list_push(inout sparts, take dl_tag)
     _ = try list_push(inout sparts, take fc_tag)
-    _ = try list_push(inout sparts, take mod_bytes)
+    _ = try list_push(inout sparts, take mod_hash)
     if debug_lines {
         _ = try list_push(inout sparts, try CliUtil.path_abs(read mod_path))
     }
@@ -749,11 +749,11 @@ pub struct StampInfo {
     rel: Bytes
 }
 
-pub fn dep_check_stamp(rainc: read Bytes, cache_dir: read Bytes, mod_path: read Bytes, dep_ifaces: read List(IfaceEntry), target: read Bytes, forbid_comments: Bool) -> Result(StampInfo, Int) with Files {
-    let cdir = try CliUtil.path_join(read cache_dir, "check_stamps")
+pub fn dep_check_stamp(rainc: read Bytes, layout: read RainLayout, mod_path: read Bytes, dep_ifaces: read List(IfaceEntry), target: read Bytes, forbid_comments: Bool) -> Result(StampInfo, Int) with Files {
+    let cdir = try CliUtil.path_join(read layout.cache_dir, "check_stamps")
     try CliUtil.mkdir_p(read cdir)
     var parts = try list_new(Bytes, list_len(read dep_ifaces) + 5)
-    _ = try list_push(inout parts, "check-stamp-v1")
+    _ = try list_push(inout parts, "check-stamp-v2")
     _ = try list_push(inout parts, try CliCache.rainc_cache_tag(read rainc))
     _ = try list_push(inout parts, try bytes_clone(read target))
     let fc_tag = if forbid_comments {
@@ -762,7 +762,7 @@ pub fn dep_check_stamp(rainc: read Bytes, cache_dir: read Bytes, mod_path: read 
         yield "0"
     }
     _ = try list_push(inout parts, take fc_tag)
-    _ = try list_push(inout parts, try file_read(read mod_path))
+    _ = try list_push(inout parts, try CliLayout.toolchain_hash(read layout, read mod_path))
     var i = 0
     while i < list_len(read dep_ifaces) {
         _ = try list_push(inout parts, try bytes_clone(read dep_ifaces[i].iface_hash))

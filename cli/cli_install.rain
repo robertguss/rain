@@ -48,7 +48,7 @@ fn all_runtime_copy_names() -> Result(List(Bytes), Int) {
 }
 
 fn clone_layout_with_rt(layout: read RainLayout, rt_dir: read Bytes) -> Result(RainLayout, Int) {
-    return ok(RainLayout { prefix: try bytes_clone(read layout.prefix), share: try bytes_clone(read layout.share), std_dir: try bytes_clone(read layout.std_dir), src_dir: try bytes_clone(read layout.src_dir), runtime_dir: try bytes_clone(read rt_dir), formal_dir: try bytes_clone(read layout.formal_dir), libexec_dir: try bytes_clone(read layout.libexec_dir), cache_dir: try bytes_clone(read layout.cache_dir) })
+    return ok(RainLayout { prefix: try bytes_clone(read layout.prefix), share: try bytes_clone(read layout.share), std_dir: try bytes_clone(read layout.std_dir), src_dir: try bytes_clone(read layout.src_dir), runtime_dir: try bytes_clone(read rt_dir), formal_dir: try bytes_clone(read layout.formal_dir), libexec_dir: try bytes_clone(read layout.libexec_dir), cache_dir: try bytes_clone(read layout.cache_dir), bootstrap_hashes: try map_new(Bytes, Bytes, 1) })
 }
 
 fn install_prefix_impl(layout: read RainLayout, prefix_raw: read Bytes, cc: read Bytes) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {

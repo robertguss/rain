@@ -648,7 +648,7 @@ fn compute_trust_receipt(layout: read RainLayout, entry_path: read Bytes, emit_c
             }
             ai += 1
         }
-        let syms = try CliGraph.scan_ffi_externs(read rainc, read mod_p, read layout.cache_dir, inout pinned)
+        let syms = try CliGraph.scan_ffi_externs(read rainc, read mod_p, read layout, inout pinned)
         if list_len(read syms) > 0 {
             var sc = 0
             while sc < list_len(read syms) {
