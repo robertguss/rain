@@ -529,16 +529,29 @@ fn store_lsp_dep_cache(cache_dir: read Bytes, ckey: read Bytes, tmp_iface: read 
 }
 
 pub fn inspect_project_with_deps(layout: read RainLayout, rainc: read Bytes, entry: read Bytes, buffers: read Map(Bytes, Bytes), has_buffers: Bool, forbid_comments: Bool) -> Result(InspectDepsOut, Int) with Files, Env, Process, Stdio, Clock {
+    return inspect_project_with_deps_ex(read layout, read rainc, read entry, read buffers, has_buffers, forbid_comments, false)
+}
+
+pub fn inspect_project_with_deps_ex(layout: read RainLayout, rainc: read Bytes, entry: read Bytes, buffers: read Map(Bytes, Bytes), has_buffers: Bool, forbid_comments: Bool, offline: Bool) -> Result(InspectDepsOut, Int) with Files, Env, Process, Stdio, Clock {
     let entry_abs = try CliUtil.path_abs(read entry)
     let cache_dir = try CliUtil.path_join(read layout.cache_dir, "lsp_ifaces")
     let rtag = try CliCache.rainc_cache_tag(read rainc)
     var deps_out = try list_new(Bytes, 8)
-    let graph = match CliGraph.collect_module_order_with_buffers(read layout, read entry_abs, not has_buffers, read buffers, has_buffers) {
+    let graph = match CliGraph.collect_module_order_ex(read layout, read entry_abs, not has_buffers, read buffers, has_buffers, offline) {
         ok(v) => {
             yield v
         }
-        err(_) => {
-            return ok(InspectDepsOut { ok_res: false, raw_json: try inspection_error_json(read entry_abs, "module resolution failed"), deps: deps_out })
+        err(e) => {
+            let em = if e == 10 {
+                yield "cyclic module import"
+            } else if e == 11 {
+                yield "lockfile integrity mismatch"
+            } else if e == 13 {
+                yield "git dependency is not cached; run rain lock in a trusted workspace"
+            } else {
+                yield "module resolution failed"
+            }
+            return ok(InspectDepsOut { ok_res: false, raw_json: try inspection_error_json(read entry_abs, read em), deps: deps_out })
         }
     }
     var di = 0
@@ -1029,6 +1042,9 @@ pub fn cmd_inspect(layout: read RainLayout, args: read List(Bytes)) -> Int with 
             }
             has_sym = true
             i += 1
+        } else if bytes_eq(read a, "--target") or CliUtil.bytes_starts_with(read a, "--target=") {
+            CliUtil.eprintln("rain inspect: --target is only supported by 'rain check', 'rain build', 'rain run', and 'rain test'")
+            return 2
         } else if CliUtil.bytes_starts_with(read a, "--") {
             let m = match CliUtil.concat3("rain inspect: unknown option '", read a, "'") {
                 ok(v) => {

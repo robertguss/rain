@@ -55,7 +55,7 @@ test "an allocation failure leaves the destination untouched" {
 
 
 def main():
-    command = [sys.executable, str(RAIN_CLI)]
+    command = [str(RAIN_CLI)]
     env = {**os.environ, "RAIN_CHECK_LEAKS": "1", "UBSAN_OPTIONS": "halt_on_error=1"}
     for module in ("url", "base64", "log"):
         tested = run_cmd(command + ["test", "--sanitize", "--json", f"std/{module}.rain"], env)

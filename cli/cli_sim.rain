@@ -191,18 +191,153 @@ fn parse_int_auto(raw: read Bytes) -> Result(Int, Int) {
     return slice_parse_int(sl)
 }
 
-fn popcount_u64(v0: u64) -> Int {
-    var v = v0
-    var cnt = 0
-    var k = 0
-    while k < 64 {
-        if (v & u64(1)) != u64(0) and cnt < 64 {
-            cnt += 1
-        }
-        v = v >> u64(1)
-        k += 1
+fn hex_char_val(c: Int) -> Int {
+    if c >= 48 and c <= 57 {
+        return c - 48
     }
-    return cnt
+    if c >= 97 and c <= 102 {
+        return c - 87
+    }
+    if c >= 65 and c <= 70 {
+        return c - 55
+    }
+    return -1
+}
+
+fn normalize_hex_mask(raw: read Bytes) -> Result(Bytes, Int) {
+    let s = try CliUtil.bytes_trim(read raw)
+    let n = bytes_len(read s)
+    if n == 0 {
+        return err(1)
+    }
+    if n >= 2 and s[0] == 48 and (s[1] == 120 or s[1] == 88) {
+        if n == 2 {
+            return err(1)
+        }
+        var b = try buf_new(n + 2)
+        try buf_append_slice(inout b, str_slice("0x"))
+        var started = false
+        var i = 2
+        while i < n {
+            let d = hex_char_val(s[i])
+            if d < 0 or d > 15 {
+                return err(1)
+            }
+            if d != 0 or started {
+                started = true
+                let ch = if d < 10 {
+                    yield 48 + d
+                } else {
+                    yield 87 + d
+                }
+                try buf_push_byte(inout b, ch)
+            }
+            i += 1
+        }
+        if not started {
+            try buf_push_byte(inout b, 48)
+        }
+        return CliUtil.buf_to_bytes(read b)
+    }
+    let u = try parse_u64_auto(read s)
+    return u64_to_hex(u)
+}
+
+fn hex_mask_is_zero(m: read Bytes) -> Bool {
+    return bytes_len(read m) == 0 or bytes_eq(read m, "0x0")
+}
+
+fn hex_mask_to_bits(m: read Bytes) -> Result(List(Int), Int) {
+    let n = bytes_len(read m)
+    var bits = try list_new(Int, 64)
+    if n < 3 or m[0] != 48 or (m[1] != 120 and m[1] != 88) {
+        return ok(bits)
+    }
+    var pos = n - 1
+    var nib_idx = 0
+    while pos >= 2 and pos < n {
+        let d = hex_char_val(m[pos])
+        if d < 0 {
+            return err(1)
+        }
+        let base = try mul_checked(nib_idx, 4)
+        if (d & 1) != 0 {
+            _ = try list_push(inout bits, base)
+        }
+        if (d & 2) != 0 {
+            _ = try list_push(inout bits, try add_checked(base, 1))
+        }
+        if (d & 4) != 0 {
+            _ = try list_push(inout bits, try add_checked(base, 2))
+        }
+        if (d & 8) != 0 {
+            _ = try list_push(inout bits, try add_checked(base, 3))
+        }
+        nib_idx = try add_checked(nib_idx, 1)
+        pos -= 1
+    }
+    return ok(bits)
+}
+
+fn bits_to_hex_mask(bits: read List(Int)) -> Result(Bytes, Int) {
+    let blen = list_len(read bits)
+    if blen == 0 {
+        return ok("0x0")
+    }
+    var max_b = -1
+    var i = 0
+    while i < blen {
+        if bits[i] > max_b {
+            max_b = bits[i]
+        }
+        i += 1
+    }
+    if max_b < 0 {
+        return ok("0x0")
+    }
+    let nnib = try add_checked(try div_checked(max_b, 4), 1)
+    if nnib <= 0 or nnib > 131072 {
+        return err(1)
+    }
+    var nibs = try list_new(Int, nnib + 1)
+    i = 0
+    while i < nnib {
+        _ = try list_push(inout nibs, 0)
+        i += 1
+    }
+    i = 0
+    while i < blen {
+        let b = bits[i]
+        if b >= 0 {
+            let ni = try div_checked(b, 4)
+            let sh = try rem_checked(b, 4)
+            if ni >= 0 and ni < list_len(read nibs) and sh >= 0 and sh < 4 {
+                nibs[ni] = nibs[ni] | (1 << sh)
+            }
+        }
+        i += 1
+    }
+    var out = try buf_new(nnib + 3)
+    try buf_append_slice(inout out, str_slice("0x"))
+    var started = false
+    var k = list_len(read nibs) - 1
+    while k >= 0 and k < list_len(read nibs) {
+        let d = nibs[k] & 15
+        if d != 0 or started {
+            started = true
+            let ch = if d < 10 {
+                yield 48 + d
+            } else {
+                yield 87 + d
+            }
+            try buf_push_byte(inout out, ch)
+        }
+        k -= 1
+    }
+    if not started {
+        try buf_push_byte(inout out, 48)
+    }
+    return CliUtil.buf_to_bytes(read out)
 }
 
 fn strip_rain_strings_and_comments(text: read Bytes) -> Result(Bytes, Int) {
@@ -356,7 +491,7 @@ fn parse_trace(stderr_b: read Bytes) -> Result(SimTrace, Int) {
     return ok(empty_trace())
 }
 
-fn run_sim_once(bin_path: read Bytes, idx: Int, seed: u64, faults: read Bytes, rate: Int, has_mask: Bool, mask_val: u64, has_me: Bool, max_events: Int, has_mfb: Bool, max_file_bytes: Int) -> Result(SimRunRes, Int) with Process {
+fn run_sim_once(bin_path: read Bytes, idx: Int, seed: u64, faults: read Bytes, rate: Int, has_mask: Bool, mask_hex: read Bytes, has_me: Bool, max_events: Int, has_mfb: Bool, max_file_bytes: Int) -> Result(SimRunRes, Int) with Process {
     var popts = try list_new(Bytes, 8)
     _ = try list_push(inout popts, "timeout_ms=30000")
     let seed_hex = try u64_to_hex(seed)
@@ -365,8 +500,7 @@ fn run_sim_once(bin_path: read Bytes, idx: Int, seed: u64, faults: read Bytes, r
     let rate_s = try CliUtil.int_to_bytes(rate)
     _ = try list_push(inout popts, try CliUtil.concat2("env:RAIN_SIM_RATE=", read rate_s))
     if has_mask {
-        let mh = try u64_to_hex(mask_val)
-        _ = try list_push(inout popts, try CliUtil.concat2("env:RAIN_SIM_FAULT_MASK=", read mh))
+        _ = try list_push(inout popts, try CliUtil.concat2("env:RAIN_SIM_FAULT_MASK=", read mask_hex))
     } else {
         _ = try list_push(inout popts, "unset:RAIN_SIM_FAULT_MASK")
     }
@@ -494,47 +628,28 @@ fn sig_eq(a: read FailSig, b: read FailSig) -> Bool {
 }
 
 struct ShrinkRes {
-    min_mask: u64,
+    min_mask: Bytes,
+    min_cnt: Int,
     trace: SimTrace,
     steps: Int
 }
 
-fn bits_to_mask(bits: read List(Int)) -> u64 {
-    var acc = u64(0)
-    var i = 0
-    while i < list_len(read bits) {
-        let b = bits[i]
-        if b >= 0 and b < 64 {
-            acc = acc | (u64(1) << u64(b))
-        }
-        i += 1
-    }
-    return acc
-}
-
-fn shrink_fault_mask(bin_path: read Bytes, seed: u64, faults: read Bytes, rate: Int, init_mask: u64, has_me: Bool, max_events: Int, has_mfb: Bool, max_file_bytes: Int) -> Result(ShrinkRes, Int) with Process {
-    var cur_mask = init_mask
+fn shrink_fault_mask(bin_path: read Bytes, seed: u64, faults: read Bytes, rate: Int, init_mask: read Bytes, has_me: Bool, max_events: Int, has_mfb: Bool, max_file_bytes: Int) -> Result(ShrinkRes, Int) with Process {
+    var cur_mask = try bytes_clone(read init_mask)
     var steps = 0
-    let r0 = try run_sim_once(read bin_path, 0, seed, read faults, rate, true, cur_mask, has_me, max_events, has_mfb, max_file_bytes)
+    let r0 = try run_sim_once(read bin_path, 0, seed, read faults, rate, true, read cur_mask, has_me, max_events, has_mfb, max_file_bytes)
     steps = try add_checked(steps, 1)
+    var bits = try hex_mask_to_bits(read cur_mask)
     if r0.ok_res {
-        return ok(ShrinkRes { min_mask: init_mask, trace: r0.trace, steps: steps })
+        return ok(ShrinkRes { min_mask: cur_mask, min_cnt: list_len(read bits), trace: r0.trace, steps: steps })
     }
     let sig0 = try failure_signature(read r0)
     var best_trace = try clone_trace(read r0.trace)
-    let rz = try run_sim_once(read bin_path, 0, seed, read faults, rate, true, u64(0), has_me, max_events, has_mfb, max_file_bytes)
+    let rz = try run_sim_once(read bin_path, 0, seed, read faults, rate, true, "0x0", has_me, max_events, has_mfb, max_file_bytes)
     steps = try add_checked(steps, 1)
     let sigz = try failure_signature(read rz)
     if not rz.ok_res and sig_eq(read sigz, read sig0) {
-        return ok(ShrinkRes { min_mask: u64(0), trace: rz.trace, steps: steps })
-    }
-    var bits = try list_new(Int, 64)
-    var bi = 0
-    while bi < 64 {
-        if (cur_mask & (u64(1) << u64(bi))) != u64(0) {
-            _ = try list_push(inout bits, bi)
-        }
-        bi += 1
+        return ok(ShrinkRes { min_mask: "0x0", min_cnt: 0, trace: rz.trace, steps: steps })
     }
     var n = 2
     while list_len(read bits) > 1 {
@@ -562,8 +677,8 @@ fn shrink_fault_mask(bin_path: read Bytes, seed: u64, faults: read Bytes, rate: 
                     _ = try list_push(inout sub, bits[k])
                     k += 1
                 }
-                let cand = bits_to_mask(read sub)
-                let rcand = try run_sim_once(read bin_path, 0, seed, read faults, rate, true, cand, has_me, max_events, has_mfb, max_file_bytes)
+                let cand = try bits_to_hex_mask(read sub)
+                let rcand = try run_sim_once(read bin_path, 0, seed, read faults, rate, true, read cand, has_me, max_events, has_mfb, max_file_bytes)
                 steps = try add_checked(steps, 1)
                 let csig = try failure_signature(read rcand)
                 if not rcand.ok_res and sig_eq(read csig, read sig0) {
@@ -597,8 +712,8 @@ fn shrink_fault_mask(bin_path: read Bytes, seed: u64, faults: read Bytes, rate: 
                 k += 1
             }
             if list_len(read comp) > 0 {
-                let cand = bits_to_mask(read comp)
-                let rcand = try run_sim_once(read bin_path, 0, seed, read faults, rate, true, cand, has_me, max_events, has_mfb, max_file_bytes)
+                let cand = try bits_to_hex_mask(read comp)
+                let rcand = try run_sim_once(read bin_path, 0, seed, read faults, rate, true, read cand, has_me, max_events, has_mfb, max_file_bytes)
                 steps = try add_checked(steps, 1)
                 let csig = try failure_signature(read rcand)
                 if not rcand.ok_res and sig_eq(read csig, read sig0) {
@@ -629,7 +744,7 @@ fn shrink_fault_mask(bin_path: read Bytes, seed: u64, faults: read Bytes, rate: 
             }
         }
     }
-    return ok(ShrinkRes { min_mask: cur_mask, trace: best_trace, steps: steps })
+    return ok(ShrinkRes { min_mask: cur_mask, min_cnt: list_len(read bits), trace: best_trace, steps: steps })
 }
 
 fn is_valid_fault_tok(t: read Bytes) -> Bool {
@@ -715,7 +830,7 @@ fn clone_sim_res_list(src: read List(SimRunRes)) -> Result(List(SimRunRes), Int)
     return ok(out)
 }
 
-fn run_batch_parallel(bin_path: read Bytes, seeds: read List(u64), batch_start: Int, batch_len: Int, faults: read Bytes, rate: Int, has_mask: Bool, mask_val: u64, has_me: Bool, max_events: Int, has_mfb: Bool, max_file_bytes: Int) -> Result(List(SimRunRes), Int) with Process {
+fn run_batch_parallel(bin_path: read Bytes, seeds: read List(u64), batch_start: Int, batch_len: Int, faults: read Bytes, rate: Int, has_mask: Bool, mask_hex: read Bytes, has_me: Bool, max_events: Int, has_mfb: Bool, max_file_bytes: Int) -> Result(List(SimRunRes), Int) with Process {
     let cap = if batch_len > 0 and batch_len < 1000000 {
         yield batch_len + 1
     } else {
@@ -730,8 +845,9 @@ fn run_batch_parallel(bin_path: read Bytes, seeds: read List(u64), batch_start: 
                     let s_val = seeds[sidx]
                     let bp_cp = try bytes_clone(read bin_path)
                     let fl_cp = try bytes_clone(read faults)
-                    spawn [results, take bp_cp, take fl_cp, sidx, s_val, rate, has_mask, mask_val, has_me, max_events, has_mfb, max_file_bytes] {
-                        match run_sim_once(read bp_cp, sidx, s_val, read fl_cp, rate, has_mask, mask_val, has_me, max_events, has_mfb, max_file_bytes) {
+                    let mh_cp = try bytes_clone(read mask_hex)
+                    spawn [results, take bp_cp, take fl_cp, take mh_cp, sidx, s_val, rate, has_mask, has_me, max_events, has_mfb, max_file_bytes] {
+                        match run_sim_once(read bp_cp, sidx, s_val, read fl_cp, rate, has_mask, read mh_cp, has_me, max_events, has_mfb, max_file_bytes) {
                             ok(rec) => {
                                 when (inout results) {
                                     match clone_sim_res(read rec) {
@@ -773,7 +889,7 @@ pub fn cmd_sim(layout: read RainLayout, args: read List(Bytes)) -> Int with File
     var has_seed = false
     var seed_val = u64(0)
     var has_mask = false
-    var mask_val = u64(0)
+    var mask_hex: Bytes = "0x0"
     var faults: Bytes = "net,files,clock,oom,sched,crash"
     var rate = 20
     var jobs = 1
@@ -837,7 +953,7 @@ pub fn cmd_sim(layout: read RainLayout, args: read List(Bytes)) -> Int with File
                 }
                 has_seed = true
             } else if bytes_eq(read a, "--mask") {
-                mask_val = match parse_u64_auto(read val) {
+                mask_hex = match normalize_hex_mask(read val) {
                     ok(v) => {
                         yield v
                     }
@@ -1108,7 +1224,7 @@ pub fn cmd_sim(layout: read RainLayout, args: read List(Bytes)) -> Int with File
             } else {
                 yield jobs
             }
-            let batch = match run_batch_parallel(read bin_path, read seed_list, pos, bsz, read faults, rate, has_mask, mask_val, has_me, max_events, has_mfb, max_file_bytes) {
+            let batch = match run_batch_parallel(read bin_path, read seed_list, pos, bsz, read faults, rate, has_mask, read mask_hex, has_me, max_events, has_mfb, max_file_bytes) {
                 ok(v) => {
                     yield v
                 }
@@ -1213,7 +1329,7 @@ pub fn cmd_sim(layout: read RainLayout, args: read List(Bytes)) -> Int with File
                 }
             }
         } else {
-            let r = match run_sim_once(read bin_path, pos, seed_list[pos], read faults, rate, has_mask, mask_val, has_me, max_events, has_mfb, max_file_bytes) {
+            let r = match run_sim_once(read bin_path, pos, seed_list[pos], read faults, rate, has_mask, read mask_hex, has_me, max_events, has_mfb, max_file_bytes) {
                 ok(v) => {
                     yield v
                 }
@@ -1295,35 +1411,21 @@ pub fn cmd_sim(layout: read RainLayout, args: read List(Bytes)) -> Int with File
         }
     }
     if has_fail and do_shrink and not has_mask and not fail_ov {
-        let raw_mask = match parse_u64_auto(read fail_mask) {
+        let raw_mask = match normalize_hex_mask(read fail_mask) {
             ok(v) => {
                 yield v
             }
             err(_) => {
-                yield u64(0)
+                yield "0x0"
             }
         }
-        if raw_mask != u64(0) {
-            match shrink_fault_mask(read bin_path, fail_seed, read faults, rate, raw_mask, has_me, max_events, has_mfb, max_file_bytes) {
+        if not hex_mask_is_zero(read raw_mask) {
+            match shrink_fault_mask(read bin_path, fail_seed, read faults, rate, read raw_mask, has_me, max_events, has_mfb, max_file_bytes) {
                 ok(sr) => {
                     has_shrunk = true
-                    sh_orig_mask = match u64_to_hex(raw_mask) {
-                        ok(v) => {
-                            yield v
-                        }
-                        err(_) => {
-                            yield "0x0"
-                        }
-                    }
-                    sh_min_mask = match u64_to_hex(sr.min_mask) {
-                        ok(v) => {
-                            yield v
-                        }
-                        err(_) => {
-                            yield "0x0"
-                        }
-                    }
-                    sh_min_cnt = popcount_u64(sr.min_mask)
+                    sh_orig_mask = raw_mask
+                    sh_min_mask = sr.min_mask
+                    sh_min_cnt = sr.min_cnt
                     sh_steps = sr.steps
                     sh_fired = sr.trace.fired_json
                     let fsh = match u64_to_hex(fail_seed) {

@@ -419,7 +419,7 @@ fn run_git_in(cwd: read Bytes, extra: read List(Bytes)) -> Result(Int, Int) with
     return proc_run_ex("git", read args, read opts, "", inout ob, inout eb)
 }
 
-pub fn fetch_git_pkg(git_url: read Bytes, rev: read Bytes, root_cache: read Bytes) -> Result(GitPkgRes, Int) with Files, Env, Process, Stdio, Clock {
+pub fn fetch_git_pkg_ex(git_url: read Bytes, rev: read Bytes, root_cache: read Bytes, offline: Bool) -> Result(GitPkgRes, Int) with Files, Env, Process, Stdio, Clock {
     try validate_git_url(read git_url)
     if not is_hex_str(read rev, 40, true) {
         match CliUtil.concat3("git dependency rev must be a full 40-hex commit SHA, got '", read rev, "'") {
@@ -462,22 +462,28 @@ pub fn fetch_git_pkg(git_url: read Bytes, rev: read Bytes, root_cache: read Byte
                     err(_) => {
                     }
                 }
-                return err(1)
+                return err(11)
             }
             _ = file_touch(read cand)
             _ = file_touch(read idx_file)
             return ok(GitPkgRes { dir: cand, sha256: cached_sha })
         }
     }
-    match env_get("RAIN_PKG_OFFLINE") {
-        ok(v) => {
-            if bytes_eq(read v, "1") {
-                CliUtil.eprintln("git dependency is not cached; run rain lock in a trusted workspace")
-                return err(1)
+    var is_off = offline
+    if not is_off {
+        match env_get("RAIN_PKG_OFFLINE") {
+            ok(v) => {
+                if bytes_eq(read v, "1") {
+                    is_off = true
+                }
+            }
+            err(_) => {
             }
         }
-        err(_) => {
-        }
+    }
+    if is_off {
+        CliUtil.eprintln("git dependency is not cached; run rain lock in a trusted workspace")
+        return err(13)
     }
     let tmp = try CliUtil.make_temp_dir(read pkgs_dir, "rain-git-")
     var a1 = try list_new(Bytes, 2)
@@ -563,12 +569,12 @@ pub fn fetch_git_pkg(git_url: read Bytes, rev: read Bytes, root_cache: read Byte
             _ = CliUtil.rm_rf(read tmp)
             if CliUtil.is_symlink(read dest) or not CliUtil.is_dir(read dest) {
                 CliUtil.eprintln("lockfile integrity mismatch for cached revision")
-                return err(1)
+                return err(11)
             }
             let dsha = try hash_pkg_tree(read dest)
             if not bytes_eq(read dsha, read tree_sha) {
                 CliUtil.eprintln("lockfile integrity mismatch for cached revision")
-                return err(1)
+                return err(11)
             }
         }
     }
@@ -949,7 +955,15 @@ fn find_lock_entry(pkgs: read List(LockEntry), name: read Bytes) -> Int {
     return -1
 }
 
+pub fn fetch_git_pkg(git_url: read Bytes, rev: read Bytes, root_cache: read Bytes) -> Result(GitPkgRes, Int) with Files, Env, Process, Stdio, Clock {
+    return fetch_git_pkg_ex(read git_url, read rev, read root_cache, false)
+}
+
 pub fn resolve_manifest_deps(manifest_dir: read Bytes, root_cache: read Bytes, verify_lock: Bool, require_lock: Bool) -> Result(List(DepRecord), Int) with Files, Env, Process, Stdio, Clock {
+    return resolve_manifest_deps_ex(read manifest_dir, read root_cache, verify_lock, require_lock, false)
+}
+
+pub fn resolve_manifest_deps_ex(manifest_dir: read Bytes, root_cache: read Bytes, verify_lock: Bool, require_lock: Bool, offline: Bool) -> Result(List(DepRecord), Int) with Files, Env, Process, Stdio, Clock {
     let mdir_abs = try CliUtil.path_abs(read manifest_dir)
     let man_path = try CliUtil.path_join(read mdir_abs, "rain.toml")
     let raw_man = match file_read(read man_path) {
@@ -971,8 +985,13 @@ pub fn resolve_manifest_deps(manifest_dir: read Bytes, root_cache: read Bytes, v
         ok(v) => {
             yield v
         }
-        err(_) => {
-            match CliUtil.concat2("invalid rain.toml at ", read man_path) {
+        err(e) => {
+            let pfx = if e == 12 {
+                yield "invalid dependency in rain.toml at "
+            } else {
+                yield "invalid rain.toml at "
+            }
+            match CliUtil.concat2(read pfx, read man_path) {
                 ok(m) => {
                     CliUtil.eprintln(read m)
                 }
@@ -1011,7 +1030,7 @@ pub fn resolve_manifest_deps(manifest_dir: read Bytes, root_cache: read Bytes, v
             }
             if not is_hex_str(read lk.packages[li].sha256, 64, false) {
                 CliUtil.eprintln("lockfile integrity mismatch: invalid package digest")
-                return err(1)
+                return err(11)
             }
             _ = try set_add(inout seen_l, read lk.packages[li].name)
             _ = try list_push(inout lock_pkgs, LockEntry { name: try bytes_clone(read lk.packages[li].name), source: try bytes_clone(read lk.packages[li].source), sha256: try bytes_clone(read lk.packages[li].sha256) })
@@ -1033,13 +1052,13 @@ pub fn resolve_manifest_deps(manifest_dir: read Bytes, root_cache: read Bytes, v
     if has_lock {
         if list_len(read lock_pkgs) != list_len(read man.deps) {
             CliUtil.eprintln("lockfile integrity mismatch: dependencies changed; run rain lock")
-            return err(1)
+            return err(11)
         }
         var ci = 0
         while ci < list_len(read man.deps) {
             if find_lock_entry(read lock_pkgs, read man.deps[ci].name) < 0 {
                 CliUtil.eprintln("lockfile integrity mismatch: dependencies changed; run rain lock")
-                return err(1)
+                return err(11)
             }
             ci += 1
         }
@@ -1063,7 +1082,7 @@ pub fn resolve_manifest_deps(manifest_dir: read Bytes, root_cache: read Bytes, v
                         err(_) => {
                         }
                     }
-                    return err(1)
+                    return err(11)
                 }
             }
             let joined = try CliUtil.path_join(read mdir_abs, read man.deps[i].path)
@@ -1100,10 +1119,10 @@ pub fn resolve_manifest_deps(manifest_dir: read Bytes, root_cache: read Bytes, v
                         err(_) => {
                         }
                     }
-                    return err(1)
+                    return err(11)
                 }
             }
-            let fetched = try fetch_git_pkg(read man.deps[i].git, read man.deps[i].rev, read root_cache)
+            let fetched = try fetch_git_pkg_ex(read man.deps[i].git, read man.deps[i].rev, read root_cache, offline)
             if man.deps[i].has_subdir {
                 dep_dir = try resolve_pkg_subdir(read fetched.dir, read dname, read sub_clean)
                 sha = try hash_pkg_tree(read dep_dir)
@@ -1122,7 +1141,7 @@ pub fn resolve_manifest_deps(manifest_dir: read Bytes, root_cache: read Bytes, v
                     err(_) => {
                     }
                 }
-                return err(1)
+                return err(11)
             }
         }
         _ = try list_push(inout out, DepRecord { name: dname, dir: dep_dir, source: source, sha256: sha })

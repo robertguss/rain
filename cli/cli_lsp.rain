@@ -1063,7 +1063,7 @@ fn srv_inspect_uri(srv: inout LspServer, layout: read RainLayout, uri: read Byte
         }
     }
     let bufs = try srv_build_buffers(read srv)
-    let InspectDepsOut { ok_res: _, raw_json: rj, deps: rdeps } = try CliInspect.inspect_project_with_deps(read layout, read srv.rainc, read path, read bufs, true, false)
+    let InspectDepsOut { ok_res: _, raw_json: rj, deps: rdeps } = try CliInspect.inspect_project_with_deps_ex(read layout, read srv.rainc, read path, read bufs, true, false, true)
     try srv_set_deps(inout srv, read uri, take rdeps)
     try map_put(inout srv.cache, try bytes_clone(read uri), try bytes_clone(read rj))
     if info_has_good_symbols(read rj, read path) {

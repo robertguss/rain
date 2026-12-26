@@ -149,7 +149,7 @@ def check_editor_errors(cli, env, root, init, stop):
 
 
 def main():
-    cli = sys.argv[1:] or [sys.executable, "-B", str(ROOT / "tools/rain.py")]
+    cli = sys.argv[1:] or [str(ROOT / "bin/rain")]
     with TemporaryDirectory(prefix="rain-pr5-lsp-") as tmp:
         root = Path(tmp).resolve()
         env = dict(

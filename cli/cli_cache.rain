@@ -729,9 +729,22 @@ pub fn rainc_cache_tag(bin_p: read Bytes) -> Result(Bytes, Int) with Files {
             return ok(name)
         }
     }
-    let sha = try CliUtil.file_sha256(read bin_p)
-    let sub = try CliUtil.bytes_sub(read sha, 0, 16)
-    return CliUtil.concat2("prebuilt-", read sub)
+    match file_stat(read bin_p) {
+        ok(st) => {
+            var sp = try list_new(Bytes, 3)
+            _ = try list_push(inout sp, try bytes_clone(read bin_p))
+            _ = try list_push(inout sp, try CliUtil.int_to_bytes(st.size))
+            _ = try list_push(inout sp, try CliUtil.int_to_bytes(st.mtime_ms))
+            let sha = try CliUtil.hash_parts(read sp)
+            let sub = try CliUtil.bytes_sub(read sha, 0, 16)
+            return CliUtil.concat2("prebuilt-", read sub)
+        }
+        err(_) => {
+            let sha = try CliUtil.file_sha256(read bin_p)
+            let sub = try CliUtil.bytes_sub(read sha, 0, 16)
+            return CliUtil.concat2("prebuilt-", read sub)
+        }
+    }
 }
 
 pub fn pin_rainc(cache_dir: read Bytes, rainc: read Bytes) -> Result(List(Bytes), Int) {
@@ -1333,7 +1346,9 @@ fn compile_c_unit(cc: read Bytes, flags: read List(Bytes), src: read Bytes, obj:
 pub fn archive_c_units(out_path: read Bytes, rt_dir: read Bytes, cc: read Bytes, c_names: read List(Bytes), flags: read List(Bytes), ar_bin: read Bytes) -> Result(Unit, Int) with Files, Env, Process, Stdio, Clock {
     let parent = try CliUtil.path_dirname(read out_path)
     try CliUtil.mkdir_p(read parent)
-    let tmp_dir = try CliUtil.make_temp_dir(read parent, ".rt-objs-")
+    let out_bn = try CliUtil.path_basename(read out_path)
+    let td_pfx = try CliUtil.concat3(".rt-objs-", read out_bn, "-")
+    let tmp_dir = try CliUtil.make_temp_dir(read parent, read td_pfx)
     let pid_s = try CliUtil.int_to_bytes(process_id())
     let a_tmp = try CliUtil.concat3(read out_path, ".", read pid_s)
     let a_tmp2 = try CliUtil.concat2(read a_tmp, ".tmp.a")
@@ -1567,15 +1582,15 @@ fn all_hosted_rt_names() -> Result(List(Bytes), Int) {
 }
 
 pub fn ensure_runtime_archive(layout: read RainLayout, release: Bool, sanitize: Bool, sim: Bool, cpu: read Bytes, pinned: inout List(Bytes)) -> Result(Bytes, Int) with Files, Env, Process, Stdio, Clock {
-    let has_env_cc = match env_get("RAIN_CC") {
+    let allow_prebuilt_cc = match env_get("RAIN_CC") {
         ok(v) => {
-            yield bytes_len(read v) > 0
+            yield bytes_len(read v) == 0 or bytes_eq(read v, "clang") or bytes_eq(read v, "/usr/bin/clang")
         }
         err(_) => {
-            yield false
+            yield true
         }
     }
-    if bytes_eq(read cpu, "generic") and not sanitize and not sim and not has_env_cc {
+    if bytes_eq(read cpu, "generic") and not sanitize and not sim and allow_prebuilt_cc {
         let pbn = if release {
             yield "librain_rt_rel.a"
         } else {

@@ -6,7 +6,7 @@ import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-CLI = ROOT / "tools" / "rain.py"
+CLI = ROOT / "bin" / "rain"
 
 
 def main() -> None:
@@ -19,7 +19,7 @@ def main() -> None:
         env = {**os.environ, "RAIN_CACHE_DIR": str(cache)}
 
         def rain(command: str, path: pathlib.Path, error: str = "") -> str:
-            result = subprocess.run([sys.executable, "-B", CLI, command, path],
+            result = subprocess.run([CLI, command, path],
                                     capture_output=True, text=True, env=env)
             if error:
                 assert result.returncode and error in result.stderr, result

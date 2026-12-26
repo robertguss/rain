@@ -439,6 +439,8 @@ RainRes_FileStat_Int rain_file_stat(const Rain_Bytes *path) {
     char pbuf[1025]; struct stat st;
     if (!rain_cpath_copy(path, pbuf) || stat(pbuf, &st) != 0)
         return (RainRes_FileStat_Int){ .err = 1 };
+    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
+        return (RainRes_FileStat_Int){ .err = 1 };
     return (RainRes_FileStat_Int){ .is_ok = true,
         .ok = { .size = (int64_t)st.st_size, .is_dir = S_ISDIR(st.st_mode),
                 .mtime_ms = rain_stat_mtime_ms(&st) } };
@@ -1553,6 +1555,7 @@ RainRes_Int_Int rain_stdio_read_line(Rain_ByteBuf *buf, int64_t max_b) {
         ssize_t nr = read(STDIN_FILENO, &ch, 1u);
         if (nr < 0) {
             if (errno == EINTR) continue;
+            (void)fgetc(stdin);
             return (RainRes_Int_Int){ .err = 1 };
         }
         if (nr == 0) break;

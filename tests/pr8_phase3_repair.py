@@ -12,7 +12,7 @@ from typing import Callable, List
 sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN = REPO / "tools" / "rain.py"
+RAIN = REPO / "bin" / "rain"
 
 
 @dataclass
@@ -614,7 +614,7 @@ GUIDANCE_CASES: List[RepairCase] = [
 
 def check_json(src_path: pathlib.Path, env: dict[str, str]) -> dict:
     res = subprocess.run(
-        [sys.executable, "-B", str(RAIN), "check", "--json", "--forbid-comments", str(src_path)],
+        [str(RAIN), "check", "--json", "--forbid-comments", str(src_path)],
         cwd=REPO,
         env=env,
         text=True,
@@ -653,7 +653,7 @@ def run_case(case: RepairCase, tmp: pathlib.Path, env: dict[str, str]) -> None:
         f"{case.name}: repaired snippet failed: {good['diagnostics']}\nrepaired:\n{fixed_src}"
     )
     run_res = subprocess.run(
-        [sys.executable, "-B", str(RAIN), "run", "--sanitize", str(fixed_path)],
+        [str(RAIN), "run", "--sanitize", str(fixed_path)],
         cwd=REPO,
         env={**env, "RAIN_CHECK_LEAKS": "1"},
         text=True,
@@ -691,8 +691,8 @@ def main() -> int:
         tmp = pathlib.Path(td)
         if "RAIN_CACHE_DIR" not in env:
             env["RAIN_CACHE_DIR"] = str(tmp / "cache")
-            sys.path.insert(0, str(REPO / "tools"))
-            import rain
+            sys.path.insert(0, str(REPO / "tests"))
+            import _rain_test_util as rain
 
             rain.ensure_rainc(pathlib.Path(env["RAIN_CACHE_DIR"]), sanitize=False)
             rain.ensure_rainc(pathlib.Path(env["RAIN_CACHE_DIR"]), sanitize=True)

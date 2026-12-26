@@ -264,8 +264,236 @@ fn obj_opt_str(doc: read JsonDoc, obj: Int, key: read Bytes) -> Result(Bytes, In
     }
 }
 
-fn lean_int_fmt(v: Int) -> Result(Bytes, Int) {
-    let s = try CliUtil.int_to_bytes(v)
+value struct RawSpan {
+    start: Int,
+    end_p: Int
+}
+
+fn skip_jws(raw: read Bytes, pos0: Int, end_p: Int) -> Int {
+    let n = bytes_len(read raw)
+    let lim = if end_p < n {
+        yield end_p
+    } else {
+        yield n
+    }
+    var i = if pos0 < 0 {
+        yield 0
+    } else {
+        yield pos0
+    }
+    while i >= 0 and i < lim and i < n {
+        let c = raw[i]
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+fn skip_jstr(raw: read Bytes, pos0: Int, end_p: Int) -> Result(Int, Int) {
+    let n = bytes_len(read raw)
+    let lim = if end_p < n {
+        yield end_p
+    } else {
+        yield n
+    }
+    if pos0 < 0 or pos0 >= lim or pos0 >= n or raw[pos0] != 34 {
+        return err(1)
+    }
+    var i = pos0 + 1
+    while i >= 0 and i < lim and i < n {
+        let c = raw[i]
+        if c == 92 {
+            i += 2
+        } else if c == 34 {
+            return ok(i + 1)
+        } else {
+            i += 1
+        }
+    }
+    return err(1)
+}
+
+fn skip_jval(raw: read Bytes, pos0: Int, end_p: Int) -> Result(Int, Int) {
+    let n = bytes_len(read raw)
+    let lim = if end_p < n {
+        yield end_p
+    } else {
+        yield n
+    }
+    let pos = skip_jws(read raw, pos0, lim)
+    if pos < 0 or pos >= lim or pos >= n {
+        return err(1)
+    }
+    let c0 = raw[pos]
+    if c0 == 34 {
+        return skip_jstr(read raw, pos, lim)
+    }
+    if c0 == 123 or c0 == 91 {
+        var depth = 0
+        var i = pos
+        while i >= 0 and i < lim and i < n {
+            let c = raw[i]
+            if c == 34 {
+                i = try skip_jstr(read raw, i, lim)
+            } else if c == 123 or c == 91 {
+                depth = try add_checked(depth, 1)
+                i += 1
+            } else if c == 125 or c == 93 {
+                depth = try sub_checked(depth, 1)
+                i += 1
+                if depth == 0 {
+                    return ok(i)
+                }
+            } else {
+                i += 1
+            }
+        }
+        return err(1)
+    }
+    var i = pos
+    while i >= 0 and i < lim and i < n {
+        let c = raw[i]
+        if c == 32 or c == 9 or c == 10 or c == 13 or c == 44 or c == 125 or c == 93 {
+            break
+        }
+        i += 1
+    }
+    if i <= pos {
+        return err(1)
+    }
+    return ok(i)
+}
+
+fn scan_array_spans(raw: read Bytes, arr_start: Int, arr_end: Int) -> Result(List(RawSpan), Int) {
+    let n = bytes_len(read raw)
+    let lim = if arr_end < n {
+        yield arr_end
+    } else {
+        yield n
+    }
+    var out = try list_new(RawSpan, 16)
+    var i = skip_jws(read raw, arr_start, lim)
+    if i < 0 or i >= lim or i >= n or raw[i] != 91 {
+        return err(1)
+    }
+    i = skip_jws(read raw, i + 1, lim)
+    if i >= 0 and i < lim and i < n and raw[i] == 93 {
+        return ok(out)
+    }
+    while i >= 0 and i < lim and i < n {
+        let vs = skip_jws(read raw, i, lim)
+        let ve = try skip_jval(read raw, vs, lim)
+        _ = try list_push(inout out, RawSpan { start: vs, end_p: ve })
+        i = skip_jws(read raw, ve, lim)
+        if i >= 0 and i < lim and i < n and raw[i] == 44 {
+            i = skip_jws(read raw, i + 1, lim)
+        } else if i >= 0 and i < lim and i < n and raw[i] == 93 {
+            return ok(out)
+        } else {
+            return err(1)
+        }
+    }
+    return err(1)
+}
+
+fn raw_obj_find_val(raw: read Bytes, sp_start: Int, sp_end: Int, want_key: read Bytes) -> Result(RawSpan, Int) {
+    let n = bytes_len(read raw)
+    let lim = if sp_end < n {
+        yield sp_end
+    } else {
+        yield n
+    }
+    var i = skip_jws(read raw, sp_start, lim)
+    if i < 0 or i >= lim or i >= n or raw[i] != 123 {
+        return err(1)
+    }
+    i = skip_jws(read raw, i + 1, lim)
+    if i >= 0 and i < lim and i < n and raw[i] == 125 {
+        return err(1)
+    }
+    var found = false
+    var ans = RawSpan { start: 0, end_p: 0 }
+    while i >= 0 and i < lim and i < n {
+        if raw[i] != 34 {
+            return err(1)
+        }
+        let ke = try skip_jstr(read raw, i, lim)
+        let ks = try add_checked(i, 1)
+        let klast = try sub_checked(ke, 1)
+        let kraw = try CliUtil.bytes_sub(read raw, ks, klast)
+        i = skip_jws(read raw, ke, lim)
+        if i < 0 or i >= lim or i >= n or raw[i] != 58 {
+            return err(1)
+        }
+        let vs = skip_jws(read raw, i + 1, lim)
+        let ve = try skip_jval(read raw, vs, lim)
+        if bytes_eq(read kraw, read want_key) {
+            found = true
+            ans = RawSpan { start: vs, end_p: ve }
+        }
+        i = skip_jws(read raw, ve, lim)
+        if i >= 0 and i < lim and i < n and raw[i] == 44 {
+            i = skip_jws(read raw, i + 1, lim)
+        } else if i >= 0 and i < lim and i < n and raw[i] == 125 {
+            if found {
+                return ok(ans)
+            }
+            return err(1)
+        } else {
+            return err(1)
+        }
+    }
+    return err(1)
+}
+
+fn is_strict_int_token(raw: read Bytes, s: Int, e: Int) -> Bool {
+    let n = bytes_len(read raw)
+    if s < 0 or e <= s or e > n {
+        return false
+    }
+    var i = s
+    if i < n and raw[i] == 45 {
+        i += 1
+    }
+    if i >= e {
+        return false
+    }
+    while i >= 0 and i < e and i < n {
+        let c = raw[i]
+        if c < 48 or c > 57 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn raw_req_bigint_str(raw: read Bytes, sp_start: Int, sp_end: Int, key: read Bytes) -> Result(Bytes, Int) {
+    let vs = try raw_obj_find_val(read raw, sp_start, sp_end, read key)
+    if not is_strict_int_token(read raw, vs.start, vs.end_p) {
+        return err(1)
+    }
+    return CliUtil.bytes_sub(read raw, vs.start, vs.end_p)
+}
+
+fn raw_opt_bigint_str(raw: read Bytes, sp_start: Int, sp_end: Int, key: read Bytes, def: read Bytes) -> Result(Bytes, Int) {
+    match raw_obj_find_val(read raw, sp_start, sp_end, read key) {
+        ok(vs) => {
+            if not is_strict_int_token(read raw, vs.start, vs.end_p) {
+                return err(1)
+            }
+            return CliUtil.bytes_sub(read raw, vs.start, vs.end_p)
+        }
+        err(_) => {
+            return bytes_clone(read def)
+        }
+    }
+}
+
+fn lean_bigint_fmt(s: read Bytes) -> Result(Bytes, Int) {
     return CliUtil.concat3("(", read s, " : Int)")
 }
 
@@ -281,7 +509,7 @@ fn get_or_add_vid(var_ids: inout Map(Bytes, Int), name: read Bytes) -> Result(In
     return ok(next_id)
 }
 
-fn encode_edges(doc: read JsonDoc, obj: Int, key: read Bytes, var_ids: inout Map(Bytes, Int)) -> Result(Bytes, Int) {
+fn encode_edges(raw: read Bytes, sp_start: Int, sp_end: Int, doc: read JsonDoc, obj: Int, key: read Bytes, var_ids: inout Map(Bytes, Int)) -> Result(Bytes, Int) {
     let eidx = match Json.obj_get(read doc, obj, read key) {
         ok(v) => {
             yield v
@@ -290,11 +518,16 @@ fn encode_edges(doc: read JsonDoc, obj: Int, key: read Bytes, var_ids: inout Map
             return ok("[]")
         }
     }
+    let esp = try raw_obj_find_val(read raw, sp_start, sp_end, read key)
+    let espans = try scan_array_spans(read raw, esp.start, esp.end_p)
     let n = try map_err(Json.arr_len(read doc, eidx), |_| => 1)
+    if list_len(read espans) != n {
+        return err(1)
+    }
     var b = try buf_new(64)
     try buf_push_byte(inout b, 91)
     var i = 0
-    while i < n {
+    while i < n and i < list_len(read espans) {
         if i > 0 {
             try buf_append_slice(inout b, str_slice(", "))
         }
@@ -309,12 +542,12 @@ fn encode_edges(doc: read JsonDoc, obj: Int, key: read Bytes, var_ids: inout Map
         }
         let lhs_s = try obj_req_str(read doc, ei, "lhs")
         let rhs_s = try obj_req_str(read doc, ei, "rhs")
-        let delta_i = try obj_req_int(read doc, ei, "delta")
+        let delta_s = try raw_req_bigint_str(read raw, espans[i].start, espans[i].end_p, "delta")
         let lv = try get_or_add_vid(inout var_ids, read lhs_s)
         let rv = try get_or_add_vid(inout var_ids, read rhs_s)
         let lvs = try CliUtil.int_to_bytes(lv)
         let rvs = try CliUtil.int_to_bytes(rv)
-        let ds = try lean_int_fmt(delta_i)
+        let ds = try lean_bigint_fmt(read delta_s)
         try buf_append_slice(inout b, str_slice("RainCore.LufEdge.mk "))
         try buf_append_bytes(inout b, read lvs)
         try buf_push_byte(inout b, 32)
@@ -327,7 +560,7 @@ fn encode_edges(doc: read JsonDoc, obj: Int, key: read Bytes, var_ids: inout Map
     return CliUtil.buf_to_bytes(read b)
 }
 
-fn cert_to_lean(doc: read JsonDoc, cidx: Int) -> Result(Bytes, Int) {
+fn cert_to_lean(raw: read Bytes, sp_start: Int, sp_end: Int, doc: read JsonDoc, cidx: Int) -> Result(Bytes, Int) {
     match Json.obj_get(read doc, cidx, "module") {
         ok(midx) => {
             _ = try strict_str(read doc, midx)
@@ -339,13 +572,13 @@ fn cert_to_lean(doc: read JsonDoc, cidx: Int) -> Result(Bytes, Int) {
     var var_ids = try map_new(Bytes, Int, 16)
     if bytes_eq(read kind, "arith_safe") {
         let op = try map_op(read try obj_req_str(read doc, cidx, "op"))
-        let a_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "a_lo"))
-        let a_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "a_hi"))
-        let b_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "b_lo"))
-        let b_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "b_hi"))
+        let a_lo = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "a_lo"))
+        let a_hi = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "a_hi"))
+        let b_lo = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "b_lo"))
+        let b_hi = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "b_hi"))
         let lv = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "lhs_var"))
         let rv = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "rhs_var"))
-        let edges = try encode_edges(read doc, cidx, "luf_edges", inout var_ids)
+        let edges = try encode_edges(read raw, sp_start, sp_end, read doc, cidx, "luf_edges", inout var_ids)
         var b = try buf_new(192)
         try buf_append_slice(inout b, str_slice("RainCore.WuffsCert.check (RainCore.WuffsCert.arithSafe "))
         try buf_append_bytes(inout b, read op)
@@ -368,12 +601,12 @@ fn cert_to_lean(doc: read JsonDoc, cidx: Int) -> Result(Bytes, Int) {
     }
     if bytes_eq(read kind, "bounded_arith_safe") {
         let op = try map_op(read try obj_req_str(read doc, cidx, "op"))
-        let a_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "a_lo"))
-        let a_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "a_hi"))
-        let b_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "b_lo"))
-        let b_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "b_hi"))
-        let w_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "w_lo"))
-        let w_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "w_hi"))
+        let a_lo = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "a_lo"))
+        let a_hi = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "a_hi"))
+        let b_lo = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "b_lo"))
+        let b_hi = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "b_hi"))
+        let w_lo = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "w_lo"))
+        let w_hi = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "w_hi"))
         var b = try buf_new(192)
         try buf_append_slice(inout b, str_slice("RainCore.checkBoundedArith "))
         try buf_append_bytes(inout b, read op)
@@ -392,10 +625,10 @@ fn cert_to_lean(doc: read JsonDoc, cidx: Int) -> Result(Bytes, Int) {
         return CliUtil.buf_to_bytes(read b)
     }
     if bytes_eq(read kind, "width_fits") {
-        let v_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "v_lo"))
-        let v_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "v_hi"))
-        let w_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "w_lo"))
-        let w_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "w_hi"))
+        let v_lo = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "v_lo"))
+        let v_hi = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "v_hi"))
+        let w_lo = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "w_lo"))
+        let w_hi = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "w_hi"))
         var b = try buf_new(160)
         try buf_append_slice(inout b, str_slice("RainCore.WuffsCert.check (RainCore.WuffsCert.widthFits "))
         try buf_append_bytes(inout b, read v_lo)
@@ -409,16 +642,16 @@ fn cert_to_lean(doc: read JsonDoc, cidx: Int) -> Result(Bytes, Int) {
         return CliUtil.buf_to_bytes(read b)
     }
     if bytes_eq(read kind, "index_bounds") {
-        let i_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "i_lo"))
-        let i_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "i_hi"))
-        let len_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "len_lo"))
+        let i_lo = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "i_lo"))
+        let i_hi = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "i_hi"))
+        let len_lo = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "len_lo"))
         let mode = try map_index_mode(read try obj_req_str(read doc, cidx, "witness_mode"))
         let iv = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "idx_var"))
         let av = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "anchor_var"))
-        let eoff = try lean_int_fmt(try obj_opt_int(read doc, cidx, "expr_offset", 0))
-        let roff = try lean_int_fmt(try obj_opt_int(read doc, cidx, "rel_offset", 0))
-        let tgap = try lean_int_fmt(try obj_opt_int(read doc, cidx, "trans_gap", 0))
-        let edges = try encode_edges(read doc, cidx, "luf_edges", inout var_ids)
+        let eoff = try lean_bigint_fmt(read try raw_opt_bigint_str(read raw, sp_start, sp_end, "expr_offset", "0"))
+        let roff = try lean_bigint_fmt(read try raw_opt_bigint_str(read raw, sp_start, sp_end, "rel_offset", "0"))
+        let tgap = try lean_bigint_fmt(read try raw_opt_bigint_str(read raw, sp_start, sp_end, "trans_gap", "0"))
+        let edges = try encode_edges(read raw, sp_start, sp_end, read doc, cidx, "luf_edges", inout var_ids)
         var b = try buf_new(256)
         try buf_append_slice(inout b, str_slice("RainCore.WuffsCert.check (RainCore.WuffsCert.indexBounds "))
         try buf_append_bytes(inout b, read i_lo)
@@ -444,12 +677,12 @@ fn cert_to_lean(doc: read JsonDoc, cidx: Int) -> Result(Bytes, Int) {
         return CliUtil.buf_to_bytes(read b)
     }
     if bytes_eq(read kind, "subslice_bounds") {
-        let s_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "s_lo"))
-        let s_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "s_hi"))
-        let e_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "e_lo"))
-        let e_hi = try lean_int_fmt(try obj_req_int(read doc, cidx, "e_hi"))
-        let len_lo = try lean_int_fmt(try obj_req_int(read doc, cidx, "len_lo"))
-        let need = try lean_int_fmt(try obj_opt_int(read doc, cidx, "need_len", 0))
+        let s_lo = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "s_lo"))
+        let s_hi = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "s_hi"))
+        let e_lo = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "e_lo"))
+        let e_hi = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "e_hi"))
+        let len_lo = try lean_bigint_fmt(read try raw_req_bigint_str(read raw, sp_start, sp_end, "len_lo"))
+        let need = try lean_bigint_fmt(read try raw_opt_bigint_str(read raw, sp_start, sp_end, "need_len", "0"))
         let ord_raw = try obj_req_str(read doc, cidx, "ord_mode")
         let hi_raw = try obj_req_str(read doc, cidx, "hi_mode")
         let ord_m = try map_ord_mode(read ord_raw)
@@ -458,13 +691,13 @@ fn cert_to_lean(doc: read JsonDoc, cidx: Int) -> Result(Bytes, Int) {
         let ev = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "e_var"))
         let oa = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "ord_anchor_var"))
         let ha = try get_or_add_vid(inout var_ids, read try obj_opt_str(read doc, cidx, "hi_anchor_var"))
-        let soff = try lean_int_fmt(try obj_opt_int(read doc, cidx, "s_off", 0))
-        let eoff = try lean_int_fmt(try obj_opt_int(read doc, cidx, "e_off", 0))
-        let oro = try lean_int_fmt(try obj_opt_int(read doc, cidx, "ord_rel_offset", 0))
-        let hro = try lean_int_fmt(try obj_opt_int(read doc, cidx, "hi_rel_offset", 0))
+        let soff = try lean_bigint_fmt(read try raw_opt_bigint_str(read raw, sp_start, sp_end, "s_off", "0"))
+        let eoff = try lean_bigint_fmt(read try raw_opt_bigint_str(read raw, sp_start, sp_end, "e_off", "0"))
+        let oro = try lean_bigint_fmt(read try raw_opt_bigint_str(read raw, sp_start, sp_end, "ord_rel_offset", "0"))
+        let hro = try lean_bigint_fmt(read try raw_opt_bigint_str(read raw, sp_start, sp_end, "hi_rel_offset", "0"))
         let ord_uses_luf = bytes_eq(read ord_raw, "luf") or bytes_eq(read ord_raw, "end_is_len_luf")
         let oe = if ord_uses_luf {
-            yield try encode_edges(read doc, cidx, "luf_edges", inout var_ids)
+            yield try encode_edges(read raw, sp_start, sp_end, read doc, cidx, "luf_edges", inout var_ids)
         } else {
             yield "[]"
         }
@@ -475,7 +708,7 @@ fn cert_to_lean(doc: read JsonDoc, cidx: Int) -> Result(Bytes, Int) {
             } else {
                 yield "luf_edges"
             }
-            he = try encode_edges(read doc, cidx, read hkey, inout var_ids)
+            he = try encode_edges(read raw, sp_start, sp_end, read doc, cidx, read hkey, inout var_ids)
         }
         var b = try buf_new(320)
         try buf_append_slice(inout b, str_slice("RainCore.WuffsCert.check (RainCore.WuffsCert.subsliceBounds "))
@@ -1774,8 +2007,19 @@ pub fn verify_cert_file(layout: read RainLayout, cert_path: read Bytes, has_sour
                     return ok(CertVerifyRes { ok_res: false, detail: "certificate JSON root must be a list", counts_summary: "", total: 0 })
                 }
             }
+            let spans = match scan_array_spans(read raw, 0, bytes_len(read raw)) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return ok(CertVerifyRes { ok_res: false, detail: "certificate JSON root must be a list", counts_summary: "", total: 0 })
+                }
+            }
+            if list_len(read spans) != n {
+                return ok(CertVerifyRes { ok_res: false, detail: "invalid certificate JSON", counts_summary: "", total: 0 })
+            }
             var idx = 0
-            while idx < n {
+            while idx < n and idx < list_len(read spans) {
                 let ci = try map_err(Json.arr_get(read doc, r, idx), |_| => 1)
                 let cv = try map_err(Json.get_node(read doc, ci), |_| => 1)
                 var is_obj = false
@@ -1806,7 +2050,7 @@ pub fn verify_cert_file(layout: read RainLayout, cert_path: read Bytes, has_sour
                 }
                 try add_count(inout counts, read kind)
                 total = try add_checked(total, 1)
-                match cert_to_lean(read doc, ci) {
+                match cert_to_lean(read raw, spans[idx].start, spans[idx].end_p, read doc, ci) {
                     ok(lt) => {
                         let idxs = try CliUtil.int_to_bytes(idx)
                         let p1 = try CliUtil.concat3("  (", read idxs, ", ")

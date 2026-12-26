@@ -5,7 +5,7 @@ import sys
 import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN = [sys.executable, "-B", str(REPO / "tools" / "rain.py")]
+RAIN = [str(REPO / "bin" / "rain")]
 
 ALLOC_TEST_SRC = """module PhaseEAllocCount
 

@@ -7,7 +7,7 @@ import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-CLI = [sys.executable, str(ROOT / "tools/rain.py")]
+CLI = [str(ROOT / "bin/rain")]
 
 
 def run(args, env, expect=0, contains=None):

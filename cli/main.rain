@@ -9,6 +9,7 @@ import CliFfi
 import CliFormat
 import CliInit
 import CliInspect
+import CliInstall
 import CliLayout
 import CliLsp
 import CliMcp
@@ -112,6 +113,9 @@ fn dispatch(args: read List(Bytes)) -> Int with Env, Files, Stdio, Process, Cloc
     }
     if bytes_eq(read cmd, "mcp") {
         return CliMcp.cmd_mcp(read layout, read rest)
+    }
+    if bytes_eq(read cmd, "install") {
+        return CliInstall.cmd_install(read layout, read rest)
     }
     if bytes_eq(read cmd, "check") or bytes_eq(read cmd, "build") or bytes_eq(read cmd, "run") or bytes_eq(read cmd, "test") {
         return CliBuild.cmd_check_build_run_test(read layout, read cmd, read rest)

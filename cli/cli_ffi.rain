@@ -1139,11 +1139,11 @@ fn split_ws(line: read Bytes) -> Result(List(Bytes), Int) {
     let n = bytes_len(read line)
     var i = 0
     while i < n {
-        while i < n and (line[i] == 32 or line[i] == 9 or line[i] == 13) {
+        while i < n and (line[i] == 32 or line[i] == 9 or line[i] == 13 or line[i] == 10) {
             i += 1
         }
         let s = i
-        while i < n and line[i] != 32 and line[i] != 9 and line[i] != 13 {
+        while i < n and line[i] != 32 and line[i] != 9 and line[i] != 13 and line[i] != 10 {
             i += 1
         }
         if i > s {
@@ -1465,7 +1465,14 @@ fn audit_macho_object(data: read Bytes, lib_name: read Bytes, expected: read Set
                 let roff = secs[si].reloff
                 let rel_bytes = try mul_checked(nrel, 8)
                 if nrel < need or roff < 0 or roff > dlen or rel_bytes > dlen - roff {
-                    CliUtil.eprintln("FFI library has opaque Mach-O constructor section")
+                    match CliUtil.concat3("FFI library contains forbidden opaque Mach-O constructor section '", read sn, "'") {
+                        ok(m) => {
+                            CliUtil.eprintln(read m)
+                        }
+                        err(_) => {
+                            CliUtil.eprintln("FFI library contains forbidden opaque Mach-O constructor section")
+                        }
+                    }
                     return err(1)
                 }
                 var covered = try set_new(Int, 8)
@@ -1478,18 +1485,39 @@ fn audit_macho_object(data: read Bytes, lib_name: read Bytes, expected: read Set
                     let r_sym = r_word & 16777215
                     let r_ext = (r_word >> 27) & 1
                     if not allow_san or r_ext == 0 or r_sym < 0 or r_sym >= list_len(read syms) {
-                        CliUtil.eprintln("FFI library contains forbidden Mach-O constructor")
+                        match CliUtil.concat3("FFI library contains forbidden Mach-O constructor section '", read sn, "'") {
+                            ok(m) => {
+                                CliUtil.eprintln(read m)
+                            }
+                            err(_) => {
+                                CliUtil.eprintln("FFI library contains forbidden Mach-O constructor")
+                            }
+                        }
                         return err(1)
                     }
                     if not is_sanitizer_ctor_target(read syms[r_sym].name) {
-                        CliUtil.eprintln("FFI library contains forbidden Mach-O constructor")
+                        match CliUtil.concat3("FFI library contains forbidden Mach-O constructor section '", read sn, "'") {
+                            ok(m) => {
+                                CliUtil.eprintln(read m)
+                            }
+                            err(_) => {
+                                CliUtil.eprintln("FFI library contains forbidden Mach-O constructor")
+                            }
+                        }
                         return err(1)
                     }
                     _ = try set_add(inout covered, r_addr)
                     ri += 1
                 }
                 if set_len(read covered) < need {
-                    CliUtil.eprintln("FFI library has opaque Mach-O constructor section")
+                    match CliUtil.concat3("FFI library contains forbidden opaque Mach-O constructor section '", read sn, "'") {
+                        ok(m) => {
+                            CliUtil.eprintln(read m)
+                        }
+                        err(_) => {
+                            CliUtil.eprintln("FFI library contains forbidden opaque Mach-O constructor section")
+                        }
+                    }
                     return err(1)
                 }
             }
@@ -1662,6 +1690,171 @@ fn audit_macho_bytes(data: read Bytes, lib_name: read Bytes, expected: read Set(
     return err(1)
 }
 
+fn is_macho_bytes(data: read Bytes, depth: Int) -> Bool {
+    if depth > 3 {
+        return false
+    }
+    let dlen = bytes_len(read data)
+    if dlen >= 4 {
+        match read_u32_le(read data, 0) {
+            ok(le_magic) => {
+                if le_magic == 4277009103 {
+                    return true
+                }
+            }
+            err(_) => {
+            }
+        }
+        match read_u32_be(read data, 0) {
+            ok(be_magic) => {
+                if be_magic == 3405691582 {
+                    return true
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+    if CliUtil.bytes_starts_with(read data, "!<arch>\n") {
+        var pos = 8
+        while pos <= dlen - 60 {
+            if data[pos + 58] != 96 or data[pos + 59] != 10 {
+                return false
+            }
+            let raw_name = match CliUtil.bytes_sub(read data, pos, pos + 16) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return false
+                }
+            }
+            let sz_s0 = match CliUtil.bytes_sub(read data, pos + 48, pos + 58) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return false
+                }
+            }
+            let sz_s = match CliUtil.bytes_trim(read sz_s0) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return false
+                }
+            }
+            let sz_sl = match bytes_slice(read sz_s, 0, bytes_len(read sz_s)) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return false
+                }
+            }
+            let sz = match slice_parse_int(sz_sl) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return false
+                }
+            }
+            let bstart = pos + 60
+            if sz < 0 or sz > dlen - bstart {
+                return false
+            }
+            var body = match CliUtil.bytes_sub(read data, bstart, bstart + sz) {
+                ok(v) => {
+                    yield v
+                }
+                err(_) => {
+                    return false
+                }
+            }
+            pos = bstart + sz + (sz & 1)
+            var mname: Bytes = ""
+            if CliUtil.bytes_starts_with(read raw_name, "#1/") {
+                let nl0 = match CliUtil.bytes_sub(read raw_name, 3, bytes_len(read raw_name)) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return false
+                    }
+                }
+                let nl1 = match CliUtil.bytes_trim(read nl0) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return false
+                    }
+                }
+                let nl_sl = match bytes_slice(read nl1, 0, bytes_len(read nl1)) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return false
+                    }
+                }
+                let nlen = match slice_parse_int(nl_sl) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return false
+                    }
+                }
+                if nlen < 0 or nlen > bytes_len(read body) {
+                    return false
+                }
+                var zend = 0
+                while zend < nlen and zend < bytes_len(read body) and body[zend] != 0 {
+                    zend += 1
+                }
+                mname = match CliUtil.bytes_sub(read body, 0, zend) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return false
+                    }
+                }
+                body = match CliUtil.bytes_sub(read body, nlen, bytes_len(read body)) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return false
+                    }
+                }
+            } else {
+                let rn_len = bytes_len(read raw_name)
+                var e = rn_len
+                while e > 0 and e <= rn_len and (raw_name[e - 1] == 32 or raw_name[e - 1] == 47) {
+                    e -= 1
+                }
+                mname = match CliUtil.bytes_sub(read raw_name, 0, e) {
+                    ok(v) => {
+                        yield v
+                    }
+                    err(_) => {
+                        return false
+                    }
+                }
+            }
+            let skip_m = bytes_len(read mname) == 0 or bytes_eq(read mname, "/") or bytes_eq(read mname, "//") or bytes_eq(read mname, "__.SYMDEF") or bytes_eq(read mname, "__.SYMDEF SORTED") or bytes_eq(read mname, "__.SYMDEF_64") or bytes_eq(read mname, "__.SYMDEF_64 SORTED")
+            if not skip_m {
+                return is_macho_bytes(read body, depth + 1)
+            }
+        }
+    }
+    return false
+}
+
 pub fn audit_ffi_artifact(path: read Bytes, expected_syms: read List(Bytes), lib_name: read Bytes, allow_san: Bool, profile: read Bytes) -> Result(List(Bytes), Int) with Env, Files, Process, Stdio {
     var exp_set = try set_new(Bytes, list_len(read expected_syms) + 4)
     var i = 0
@@ -1669,9 +1862,9 @@ pub fn audit_ffi_artifact(path: read Bytes, expected_syms: read List(Bytes), lib
         _ = try set_add(inout exp_set, read expected_syms[i])
         i += 1
     }
-    if CliVersion.is_macos() {
-        let raw = try file_read(read path)
-        var defs = try audit_macho_bytes(read raw, read lib_name, read exp_set, allow_san, read profile, 0)
+    let raw_bin = try file_read(read path)
+    if CliVersion.is_macos() or is_macho_bytes(read raw_bin, 0) {
+        var defs = try audit_macho_bytes(read raw_bin, read lib_name, read exp_set, allow_san, read profile, 0)
         Sort.sort_list(inout defs)
         return ok(defs)
     }
@@ -2316,7 +2509,14 @@ fn build_manifest_ffi_archives(layout: read RainLayout, manifest: read Bytes, mo
                 }
                 err(_) => {
                     if list_len(read mod_needed) > 0 {
-                        CliUtil.eprintln("FFI symbol(s) not audited/pinned in manifest")
+                        match CliUtil.concat2("FFI symbol(s) not audited/pinned in manifest: ", read mod_needed[0]) {
+                            ok(m) => {
+                                CliUtil.eprintln(read m)
+                            }
+                            err(_) => {
+                                CliUtil.eprintln("FFI symbol(s) not audited/pinned in manifest")
+                            }
+                        }
                         return err(1)
                     }
                     return ok(())
@@ -2538,11 +2738,25 @@ fn build_manifest_ffi_archives(layout: read RainLayout, manifest: read Bytes, mo
             var ni = 0
             while ni < list_len(read mod_needed) {
                 if not set_has(read allowed_here, read mod_needed[ni]) {
-                    CliUtil.eprintln("FFI symbol(s) not audited/pinned in manifest")
+                    match CliUtil.concat2("FFI symbol(s) not audited/pinned in manifest: ", read mod_needed[ni]) {
+                        ok(m) => {
+                            CliUtil.eprintln(read m)
+                        }
+                        err(_) => {
+                            CliUtil.eprintln("FFI symbol(s) not audited/pinned in manifest")
+                        }
+                    }
                     return err(1)
                 }
                 if not set_has(read defined_here, read mod_needed[ni]) {
-                    CliUtil.eprintln("FFI symbol(s) not defined by any audited FFI library")
+                    match CliUtil.concat2("FFI symbol(s) not defined by any audited FFI library: ", read mod_needed[ni]) {
+                        ok(m) => {
+                            CliUtil.eprintln(read m)
+                        }
+                        err(_) => {
+                            CliUtil.eprintln("FFI symbol(s) not defined by any audited FFI library")
+                        }
+                    }
                     return err(1)
                 }
                 ni += 1

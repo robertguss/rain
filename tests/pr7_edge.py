@@ -20,7 +20,7 @@ from pr7_tls import certificate
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RAIN = ROOT / "tools" / "rain.py"
+RAIN = ROOT / "bin" / "rain"
 SOURCE = ROOT / "examples" / "workloads" / "edge_proxy.rain"
 CLIENTS = 1050
 TOKEN = b"rain-test-token-012345"
@@ -41,7 +41,7 @@ def run(*args, env=None, timeout=600):
 
 
 def build(target, flags=(), env=None):
-    run(sys.executable, "-B", str(RAIN), "build", *flags, str(SOURCE), "-o", str(target),
+    run(str(RAIN), "build", *flags, str(SOURCE), "-o", str(target),
         env=env if env is not None else os.environ)
 
 
@@ -397,11 +397,11 @@ def threaded_compiler(directory):
 
 
 def vopr(seeds):
-    clean = json.loads(run(sys.executable, "-B", str(RAIN), "sim", "--jobs", "2", "--seeds", "5",
+    clean = json.loads(run(str(RAIN), "sim", "--jobs", "2", "--seeds", "5",
                            "--faults", "net,files,clock,oom,sched,crash", "--rate", "0",
                            "--sanitize", "--json", str(SOURCE), env={**os.environ, **SAN_ENV}))
     assert clean["passed"] == 5 and clean["failed"] == 0 and clean["faults_injected"] == 0, clean
-    output = run(sys.executable, "-B", str(RAIN), "sim", "--jobs", "8", "--seeds", str(seeds),
+    output = run(str(RAIN), "sim", "--jobs", "8", "--seeds", str(seeds),
                  "--faults", "net,files,clock,oom,sched,crash", "--rate", "15", "--sanitize",
                  "--json", str(SOURCE), env={**os.environ, **SAN_ENV})
     result = json.loads(output)

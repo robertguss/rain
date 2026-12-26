@@ -397,7 +397,7 @@ fn run_subproc(cmd_args: read List(Bytes), stdin_text: read Bytes) -> Result(Byt
             yield v
         }
         err(e) => {
-            if e == 10 {
+            if e == 11 {
                 return err_result(read try CliUtil.concat3("command timed out after ", read to.label, "s"))
             }
             return err_result("failed to execute rain subprocess")

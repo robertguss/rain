@@ -16,7 +16,7 @@ sys.dont_write_bytecode = True
 
 BENCH_DIR = pathlib.Path(__file__).resolve().parent
 REPO = BENCH_DIR.parent
-RAIN_PY = REPO / "tools" / "rain.py"
+RAIN_PY = REPO / "bin" / "rain"
 RAIN_BIN = REPO / "bin" / "rain"
 
 sys.path.insert(0, str(BENCH_DIR))
@@ -112,7 +112,7 @@ def measure_rss(
 def rain_cli() -> List[str]:
     if RAIN_BIN.is_file() and os.access(RAIN_BIN, os.X_OK):
         return [str(RAIN_BIN)]
-    return [sys.executable, "-B", str(RAIN_PY)]
+    return [str(RAIN_PY)]
 
 
 def isa_flags_summary(isa: str) -> Dict[str, str]:
@@ -446,8 +446,8 @@ def main() -> int:
         "blood": find_bin("blood", ("~/.blood/bin/blood", "/tmp/blood-home/bin/blood")),
         "strip": find_bin("strip"),
     }
-    sys.path.insert(0, str(REPO / "tools"))
-    import rain
+    sys.path.insert(0, str(REPO / "tests"))
+    import _rain_test_util as rain
 
     versions = {
         "rain": f"rain {rain.RAIN_VERSION}",

@@ -10,10 +10,10 @@ from typing import Dict, Set
 sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-INSTALLER = REPO / "tools" / "install_prefix.py"
-if str(REPO / "tools") not in sys.path:
-    sys.path.insert(0, str(REPO / "tools"))
-import rain as rain_cli
+RAIN_BIN = REPO / "bin" / "rain"
+if str(REPO / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO / "tests"))
+import _rain_test_util as rain_cli
 
 STD_CONSUMER_RAIN = """module StdConsumer
 
@@ -68,7 +68,7 @@ def main() -> int:
     repo_before = snapshot_tree(REPO)
 
     bad_install = subprocess.run(
-        [sys.executable, "-B", str(INSTALLER), "--prefix", str(REPO / "bad_prefix")],
+        [str(RAIN_BIN), "install", "--prefix", str(REPO / "bad_prefix")],
         cwd=REPO,
         text=True,
         capture_output=True,
@@ -84,12 +84,14 @@ def main() -> int:
         work_dir.mkdir()
 
         inst = subprocess.run(
-            [sys.executable, "-B", str(INSTALLER), "--prefix", str(prefix)],
+            [str(RAIN_BIN), "install", "--prefix", str(prefix)],
             cwd=REPO,
             text=True,
             capture_output=True,
         )
-        assert inst.returncode == 0, f"install_prefix failed:\n{inst.stdout}\n{inst.stderr}"
+        assert inst.returncode == 0, f"rain install failed:\n{inst.stdout}\n{inst.stderr}"
+        py_files = list(prefix.rglob("*.py"))
+        assert not py_files, f"shipped prefix must contain zero .py files: {py_files}"
 
         launcher = prefix / "bin" / "rain"
         prebuilt = prefix / "libexec" / "rain" / "rainc"
@@ -179,11 +181,7 @@ def main() -> int:
 
         env_home = env.copy()
         env_home["RAIN_HOME"] = str(prefix)
-        home_ver = run(
-            [sys.executable, "-B", str(prefix / "share" / "rain" / "tools" / "rain.py"), "version"],
-            work_dir,
-            env_home,
-        )
+        home_ver = run([str(launcher), "version"], work_dir, env_home)
         assert home_ver.returncode == 0 and home_ver.stdout.strip() == vtxt, home_ver.stderr
 
         rn = run(["rain", "new", "demo"], work_dir, env)

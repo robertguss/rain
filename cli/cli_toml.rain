@@ -257,7 +257,7 @@ fn dep_from_inline(name: read Bytes, kv: read Map(Bytes, Bytes)) -> Result(DepSp
     if cnt == 1 and map_has(read kv, "path") {
         let p = try map_get(read kv, "path")
         if bytes_len(read p) == 0 {
-            return err(1)
+            return err(12)
         }
         return ok(DepSpec { name: try bytes_clone(read name), is_git: false, path: p, git: "", rev: "", has_subdir: false, subdir: "" })
     }
@@ -268,14 +268,14 @@ fn dep_from_inline(name: read Bytes, kv: read Map(Bytes, Bytes)) -> Result(DepSp
         var sub: Bytes = ""
         if cnt == 3 {
             if not map_has(read kv, "subdir") {
-                return err(1)
+                return err(12)
             }
             sub = try map_get(read kv, "subdir")
             has_sub = true
         }
         return ok(DepSpec { name: try bytes_clone(read name), is_git: true, path: "", git: g, rev: r, has_subdir: has_sub, subdir: sub })
     }
-    return err(1)
+    return err(12)
 }
 
 fn find_dep_idx(deps: read List(DepSpec), name: read Bytes) -> Int {
@@ -414,7 +414,7 @@ pub fn parse_manifest(src: read Bytes) -> Result(RainManifest, Int) {
                     deps[idx].has_subdir = true
                     deps[idx].subdir = vr.val
                 } else {
-                    return err(1)
+                    return err(12)
                 }
             }
         }

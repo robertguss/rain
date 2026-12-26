@@ -5,23 +5,26 @@ class Rain < Formula
   sha256 "9803211064de1d2fb3fe8a3579e05c39acfcc9633af8d52fc46ad208a1b1949b"
   head "https://github.com/robertguss/rain.git", branch: "main"
 
-  depends_on "python@3.13"
-
   on_linux do
     depends_on "llvm"
   end
 
   def install
-    python = Formula["python@3.13"].opt_bin/"python3.13"
     cc = OS.mac? ? ENV.cc : Formula["llvm"].opt_bin/"clang"
-    system python, "-B", "tools/install_prefix.py", "--prefix", prefix, "--cc", cc
-    inreplace bin/"rain", '"${RAIN_PYTHON:-python3}"', "\"${RAIN_PYTHON:-#{python}}\""
+    system "sh", "scripts/bootstrap.sh", "--prefix", prefix, "--cc", cc
     if OS.linux?
-      inreplace bin/"rain", 'exec "${RAIN_PYTHON', "export RAIN_CC=\"${RAIN_CC:-#{cc}}\"\nexec \"${RAIN_PYTHON"
+      (libexec/"bin").install bin/"rain"
+      (bin/"rain").write <<~SH
+        #!/bin/sh
+        export RAIN_CC="${RAIN_CC:-#{cc}}"
+        exec "#{libexec}/bin/rain" "$@"
+      SH
+      chmod 0755, bin/"rain"
     end
   end
 
   test do
+    assert_empty Dir.glob("#{prefix}/**/*.py")
     ENV["RAIN_CACHE_DIR"] = (testpath/"cache").to_s
     if build.head?
       assert_match(/rain 0\.\d+\.\d+/, shell_output("#{bin}/rain version"))

@@ -7,6 +7,7 @@ import CliToml
 import CliUtil
 import std.Json
 import std.Str
+import std.Utf8
 
 pub struct ModuleEdge {
     mod_path: Bytes,
@@ -158,6 +159,17 @@ pub fn parse_imports(src_path: read Bytes) -> Result(List(Bytes), Int) with File
             }
             return err(1)
         }
+    }
+    let rsl = try bytes_slice(read raw, 0, bytes_len(read raw))
+    if not Utf8.is_valid(rsl) {
+        match CliUtil.concat3("rain: cannot read '", read src_path, "' as UTF-8 Rain source") {
+            ok(m) => {
+                CliUtil.eprintln(read m)
+            }
+            err(_) => {
+            }
+        }
+        return err(1)
     }
     return parse_imports_text(read raw)
 }
@@ -369,7 +381,7 @@ fn clone_dep_records(src: read List(DepRecord)) -> Result(List(DepRecord), Int) 
     return ok(cp)
 }
 
-fn load_dir_deps(layout: read RainLayout, directory: read Bytes, root_manifest: read Bytes, locked: Bool, cache: inout List(ManifestDepsCache)) -> Result(List(DepRecord), Int) with Files, Env, Process, Stdio, Clock {
+fn load_dir_deps(layout: read RainLayout, directory: read Bytes, root_manifest: read Bytes, locked: Bool, offline: Bool, cache: inout List(ManifestDepsCache)) -> Result(List(DepRecord), Int) with Files, Env, Process, Stdio, Clock {
     let mdir = match CliPkg.find_manifest_dir(read directory, read layout.share) {
         ok(v) => {
             yield v
@@ -386,7 +398,7 @@ fn load_dir_deps(layout: read RainLayout, directory: read Bytes, root_manifest: 
         i += 1
     }
     let req_lock = locked and not bytes_eq(read mdir, read root_manifest)
-    let recs = try CliPkg.resolve_manifest_deps(read mdir, read layout.cache_dir, true, req_lock)
+    let recs = try CliPkg.resolve_manifest_deps_ex(read mdir, read layout.cache_dir, true, req_lock, offline)
     var stored = try list_new(DepRecord, list_len(read recs) + 1)
     i = 0
     while i < list_len(read recs) {
@@ -426,10 +438,10 @@ fn merge_dep_lists(base: read List(DepRecord), extra: read List(DepRecord)) -> R
     return ok(out)
 }
 
-fn visit_module(layout: read RainLayout, p: read Bytes, base_dir: read Bytes, root_manifest: read Bytes, locked: Bool, root_deps: read List(DepRecord), allow_missing: Bool, buffers: read Map(Bytes, Bytes), has_buffers: Bool, depth: Int, mcache: inout List(ManifestDepsCache), visited: inout Set(Bytes), active: inout Set(Bytes), order: inout List(Bytes), edges: inout List(ModuleEdge)) -> Result(Unit, Int) with Files, Env, Process, Stdio, Clock {
+fn visit_module(layout: read RainLayout, p: read Bytes, base_dir: read Bytes, root_manifest: read Bytes, locked: Bool, offline: Bool, root_deps: read List(DepRecord), allow_missing: Bool, buffers: read Map(Bytes, Bytes), has_buffers: Bool, depth: Int, mcache: inout List(ManifestDepsCache), visited: inout Set(Bytes), active: inout Set(Bytes), order: inout List(Bytes), edges: inout List(ModuleEdge)) -> Result(Unit, Int) with Files, Env, Process, Stdio, Clock {
     if depth > 64 {
         CliUtil.eprintln("cyclic module import depth exceeded")
-        return err(1)
+        return err(10)
     }
     let rp = try CliUtil.path_abs(read p)
     if set_has(read active, read rp) {
@@ -441,14 +453,14 @@ fn visit_module(layout: read RainLayout, p: read Bytes, base_dir: read Bytes, ro
             err(_) => {
             }
         }
-        return err(1)
+        return err(10)
     }
     if set_has(read visited, read rp) {
         return ok(())
     }
     _ = try set_add(inout active, read rp)
     let rpar = try CliUtil.path_dirname(read rp)
-    let dir_deps = try load_dir_deps(read layout, read rpar, read root_manifest, locked, inout mcache)
+    let dir_deps = try load_dir_deps(read layout, read rpar, read root_manifest, locked, offline, inout mcache)
     let local_deps = try merge_dep_lists(read root_deps, read dir_deps)
     var imps = try list_new(Bytes, 1)
     if has_buffers and map_has(read buffers, read rp) {
@@ -480,7 +492,7 @@ fn visit_module(layout: read RainLayout, p: read Bytes, base_dir: read Bytes, ro
             }
         } else {
             _ = try list_push(inout mod_deps, try bytes_clone(read dp))
-            try visit_module(read layout, read dp, read base_dir, read root_manifest, locked, read root_deps, allow_missing, read buffers, has_buffers, depth + 1, inout mcache, inout visited, inout active, inout order, inout edges)
+            try visit_module(read layout, read dp, read base_dir, read root_manifest, locked, offline, read root_deps, allow_missing, read buffers, has_buffers, depth + 1, inout mcache, inout visited, inout active, inout order, inout edges)
         }
         i += 1
     }
@@ -491,7 +503,7 @@ fn visit_module(layout: read RainLayout, p: read Bytes, base_dir: read Bytes, ro
     return ok(())
 }
 
-pub fn collect_module_order_with_buffers(layout: read RainLayout, entry: read Bytes, allow_missing: Bool, buffers: read Map(Bytes, Bytes), has_buffers: Bool) -> Result(ModuleGraph, Int) with Files, Env, Process, Stdio, Clock {
+pub fn collect_module_order_ex(layout: read RainLayout, entry: read Bytes, allow_missing: Bool, buffers: read Map(Bytes, Bytes), has_buffers: Bool, offline: Bool) -> Result(ModuleGraph, Int) with Files, Env, Process, Stdio, Clock {
     let ep = try CliUtil.path_abs(read entry)
     let base_dir = try CliUtil.path_dirname(read ep)
     var root_manifest: Bytes = ""
@@ -506,13 +518,17 @@ pub fn collect_module_order_with_buffers(layout: read RainLayout, entry: read By
         }
     }
     var mcache = try list_new(ManifestDepsCache, 8)
-    let root_deps = try load_dir_deps(read layout, read base_dir, read root_manifest, locked, inout mcache)
+    let root_deps = try load_dir_deps(read layout, read base_dir, read root_manifest, locked, offline, inout mcache)
     var visited = try set_new(Bytes, 16)
     var active = try set_new(Bytes, 8)
     var order = try list_new(Bytes, 16)
     var edges = try list_new(ModuleEdge, 16)
-    try visit_module(read layout, read ep, read base_dir, read root_manifest, locked, read root_deps, allow_missing, read buffers, has_buffers, 0, inout mcache, inout visited, inout active, inout order, inout edges)
+    try visit_module(read layout, read ep, read base_dir, read root_manifest, locked, offline, read root_deps, allow_missing, read buffers, has_buffers, 0, inout mcache, inout visited, inout active, inout order, inout edges)
     return ok(ModuleGraph { order: order, edges: edges })
+}
+
+pub fn collect_module_order_with_buffers(layout: read RainLayout, entry: read Bytes, allow_missing: Bool, buffers: read Map(Bytes, Bytes), has_buffers: Bool) -> Result(ModuleGraph, Int) with Files, Env, Process, Stdio, Clock {
+    return collect_module_order_ex(read layout, read entry, allow_missing, read buffers, has_buffers, false)
 }
 
 pub fn collect_module_order(layout: read RainLayout, entry: read Bytes, allow_missing: Bool) -> Result(ModuleGraph, Int) with Files, Env, Process, Stdio, Clock {

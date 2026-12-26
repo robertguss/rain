@@ -6,8 +6,8 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "tools"))
-import rain
+sys.path.insert(0, str(ROOT / "tests"))
+import _rain_test_util as rain
 
 PROGRAM = """module SwapCert
 
@@ -54,7 +54,7 @@ fn main() -> Int {
 
 def verify(src, certs):
     return subprocess.run(
-        [sys.executable, "-B", ROOT / "formal/check_certs.py", "--source", src, certs],
+        [ROOT / "bin/rain", "verify-certs", "--source", src, certs],
         cwd=ROOT, capture_output=True, text=True, timeout=90,
     )
 

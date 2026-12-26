@@ -6,7 +6,7 @@ Get from zero to a statically checked native binary with mechanized core models,
 
 ## 1. Install Rain
 
-**Requirements:** `clang`, `ar`, and `python3` (3.11+) on macOS (Apple Silicon or Intel) or Linux.
+**Requirements:** `clang` and `ar` on macOS (Apple Silicon or Intel) or Linux (zero Python required).
 
 ### Homebrew (Recommended)
 
@@ -37,7 +37,7 @@ rain version
 ```bash
 git clone https://github.com/robertguss/rain.git
 cd rain
-python3 -B tools/install_prefix.py --prefix "$HOME/.local"
+sh scripts/bootstrap.sh --prefix "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 rain version
 ```

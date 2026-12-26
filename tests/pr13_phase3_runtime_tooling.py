@@ -9,13 +9,10 @@ import tempfile
 sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN = REPO / "tools" / "rain.py"
+RAIN = REPO / "bin" / "rain"
 RUNTIME = REPO / "runtime"
-sys.path.insert(0, str(REPO / "tools"))
-import rain as rain_cli
-import rain_diff
-import rain_lsp
-import rain_mcp
+sys.path.insert(0, str(REPO / "tests"))
+import _rain_test_util as rtu
 
 
 def run_cmd(cmd: list[str], env: dict[str, str], timeout: int = 120) -> subprocess.CompletedProcess:
@@ -33,7 +30,7 @@ def check_evented_and_rejected_iouring(tmp: pathlib.Path, env: dict[str, str]) -
         "}\n",
         encoding="utf-8",
     )
-    res = run_cmd([sys.executable, "-B", str(RAIN), "check", "--json", str(bad)], env)
+    res = run_cmd([str(RAIN), "check", "--json", str(bad)], env)
     assert res.returncode != 0, (res.stdout, res.stderr)
     payload = json.loads(res.stdout)
     diags = [d for d in payload["diagnostics"] if d["code"] == "R501"]
@@ -80,7 +77,7 @@ def check_evented_and_rejected_iouring(tmp: pathlib.Path, env: dict[str, str]) -
         "}\n",
         encoding="utf-8",
     )
-    ok_res = run_cmd([sys.executable, "-B", str(RAIN), "run", "--sanitize", str(good)], env)
+    ok_res = run_cmd([str(RAIN), "run", "--sanitize", str(good)], env)
     assert ok_res.returncode == 0 and ok_res.stdout.strip() == "1", (ok_res.stdout, ok_res.stderr)
 
 
@@ -103,12 +100,12 @@ def check_release_zero_alloc_atomics(tmp: pathlib.Path, env: dict[str, str]) -> 
     rel_bin = tmp / "alloc_rel_bin"
     dev_bin = tmp / "alloc_dev_bin"
     r1 = run_cmd(
-        [sys.executable, "-B", str(RAIN), "build", "--release", str(src), "-o", str(rel_bin)],
+        [str(RAIN), "build", "--release", str(src), "-o", str(rel_bin)],
         env,
     )
     assert r1.returncode == 0, (r1.stdout, r1.stderr)
     r2 = run_cmd(
-        [sys.executable, "-B", str(RAIN), "build", str(src), "-o", str(dev_bin)],
+        [str(RAIN), "build", str(src), "-o", str(dev_bin)],
         env,
     )
     assert r2.returncode == 0, (r2.stdout, r2.stderr)
@@ -203,7 +200,7 @@ def lsp_roundtrip(env: dict[str, str], messages: list[dict]) -> list[dict]:
         data = json.dumps({"jsonrpc": "2.0", **msg}).encode("utf-8")
         stream.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
     res = subprocess.run(
-        [sys.executable, "-B", str(RAIN), "lsp"],
+        [str(RAIN), "lsp"],
         cwd=REPO,
         input=stream.getvalue(),
         env=env,
@@ -235,40 +232,26 @@ def check_lsp_cache_coalesce_and_completions(tmp: pathlib.Path, env: dict[str, s
     )
     app.write_text(base, encoding="utf-8")
 
-    old_cache_env = os.environ.get("RAIN_CACHE_DIR")
-    os.environ["RAIN_CACHE_DIR"] = env["RAIN_CACHE_DIR"]
-    try:
-        rainc = rain_cli.ensure_rainc(rain_cli.cache_root(), sanitize=False)
-        dep_cache: dict = {}
-        cold_stats: dict = {}
-        info1 = rain_lsp.inspect_project(
-            rain_cli, rainc, app, {app: base}, dep_cache=dep_cache, stats=cold_stats
-        )
-        assert info1["ok"], info1
-        assert cold_stats["rainc_calls"] >= 3, cold_stats
+    lsp_dir = pathlib.Path(env["RAIN_CACHE_DIR"]) / "lsp_ifaces"
+    info1 = rtu.inspect_file(app, code=base, env=env)
+    assert info1["ok"], info1
+    snap1 = {p.name: p.stat().st_mtime_ns for p in lsp_dir.glob("*")}
+    assert len(snap1) >= 2, snap1
 
-        warm_stats: dict = {}
-        edited = base.replace("x +% 1", "x +% 2")
-        info2 = rain_lsp.inspect_project(
-            rain_cli, rainc, app, {app: edited}, dep_cache=dep_cache, stats=warm_stats
-        )
-        assert info2["ok"], info2
-        assert warm_stats["rainc_calls"] == 1, warm_stats
+    edited = base.replace("x +% 1", "x +% 2")
+    info2 = rtu.inspect_file(app, code=edited, env=env)
+    assert info2["ok"], info2
+    snap2 = {p.name: p.stat().st_mtime_ns for p in lsp_dir.glob("*")}
+    assert snap2 == snap1, f"warm inspect unexpectedly rebuilt dep cache: {snap1} -> {snap2}"
 
-        inv_stats: dict = {}
-        new_helper = "module Helper\npub fn answer() -> Int { return 99 }\npub fn extra() -> Int { return 1 }\n"
-        info3 = rain_lsp.inspect_project(
-            rain_cli, rainc, app, {app: edited, helper: new_helper},
-            dep_cache=dep_cache, stats=inv_stats,
-        )
-        assert info3["ok"], info3
-        assert inv_stats["rainc_calls"] == 3, inv_stats
-        assert any(s["name"] == "extra" for s in info3["imported_symbols"]), info3
-    finally:
-        if old_cache_env is None:
-            os.environ.pop("RAIN_CACHE_DIR", None)
-        else:
-            os.environ["RAIN_CACHE_DIR"] = old_cache_env
+    new_helper = "module Helper\npub fn answer() -> Int { return 99 }\npub fn extra() -> Int { return 1 }\n"
+    helper.write_text(new_helper, encoding="utf-8")
+    info3 = rtu.inspect_file(app, code=edited, env=env)
+    assert info3["ok"], info3
+    snap3 = {p.name: p.stat().st_mtime_ns for p in lsp_dir.glob("*")}
+    assert len(snap3) > len(snap2), (snap2, snap3)
+    assert any(s["name"] == "extra" for s in info3["imported_symbols"]), info3
+    helper.write_text("module Helper\npub fn answer() -> Int { return 42 }\n", encoding="utf-8")
 
     uri = app.as_uri()
     msgs = [
@@ -335,9 +318,9 @@ def check_compiler_backed_diff_and_mcp(tmp: pathlib.Path, env: dict[str, str]) -
         "module Cap\nfn run() -> Int {\n    handle Files with OsFiles {\n        return 0\n    }\n}\n",
         encoding="utf-8",
     )
-    r_mock = rain_diff.compute_semantic_diff(d_mock, d_mock2)
+    r_mock = rtu.diff_files(d_mock, d_mock2, env=env)
     assert not r_mock["capability_escalation"] and r_mock["handler_deltas"], r_mock
-    r_esc = rain_diff.compute_semantic_diff(d_mock, d_os)
+    r_esc = rtu.diff_files(d_mock, d_os, env=env)
     assert r_esc["capability_escalation"], r_esc
     assert r_esc["handler_deltas"] == [
         {"owner": "run", "added_handlers": ["Files:OsFiles"], "removed_handlers": ["Files:MockFiles"]}
@@ -354,7 +337,7 @@ def check_compiler_backed_diff_and_mcp(tmp: pathlib.Path, env: dict[str, str]) -
         ("rain_check", ["not-a-dict"]),
     ]
     for tname, targs in bad_calls:
-        out = rain_mcp.call_tool(tname, targs)
+        out = rtu.mcp_call(tname, targs, env=env)
         assert out["isError"], (tname, targs, out)
         payload = json.loads(out["content"][0]["text"])
         assert payload["ok"] is False and payload["error"], payload
@@ -368,7 +351,7 @@ def check_compiler_backed_diff_and_mcp(tmp: pathlib.Path, env: dict[str, str]) -
         }},
     ]
     mcp_res = subprocess.run(
-        [sys.executable, "-B", str(RAIN), "mcp"],
+        [str(RAIN), "mcp"],
         cwd=REPO,
         input="\n".join(json.dumps(r) for r in reqs) + "\n",
         env=timeout_env,
@@ -548,7 +531,7 @@ def check_epollet_fd_reuse_and_timeout(tmp: pathlib.Path, env: dict[str, str]) -
         "}\n",
         encoding="utf-8",
     )
-    res = run_cmd([sys.executable, "-B", str(RAIN), "run", "--sanitize", str(prog)], env)
+    res = run_cmd([str(RAIN), "run", "--sanitize", str(prog)], env)
     assert res.returncode == 0, (res.stdout, res.stderr)
     assert res.stdout.strip().splitlines() == ["1920", "116"], res.stdout
 

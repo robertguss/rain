@@ -22,10 +22,10 @@ def find_bison() -> str:
 
 
 def ensure_stage0_rainc() -> pathlib.Path:
-    tools_dir = str(REPO / "tools")
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
-    import rain
+    tests_dir = str(REPO / "tests")
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    import _rain_test_util as rain
     cache_env = os.environ.get("RAIN_CACHE_DIR")
     cache_root = pathlib.Path(cache_env) if cache_env else (BUILD / "cache")
     cache_root.mkdir(parents=True, exist_ok=True)

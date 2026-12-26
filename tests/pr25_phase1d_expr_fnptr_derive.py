@@ -8,12 +8,12 @@ import tempfile
 sys.dont_write_bytecode = True
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-from tools.rain import ensure_rainc
+if str(ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests"))
+from _rain_test_util import ensure_rainc
 
-CLI = [sys.executable, "-B", str(ROOT / "tools" / "rain.py")]
-CHECK_CERTS = [sys.executable, "-B", str(ROOT / "formal" / "check_certs.py")]
+CLI = [str(ROOT / "bin" / "rain")]
+CHECK_CERTS = [str(ROOT / "bin" / "rain"), "verify-certs"]
 
 
 def base_env(cache_dir: pathlib.Path) -> dict:

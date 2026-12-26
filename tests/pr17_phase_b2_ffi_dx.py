@@ -9,12 +9,12 @@ import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-CLI = ROOT / "tools" / "rain.py"
+CLI = ROOT / "bin" / "rain"
 
 
 def run_rain(env: dict, cwd: pathlib.Path, *args: object) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "-B", str(CLI), *(str(a) for a in args)],
+        [str(CLI), *(str(a) for a in args)],
         cwd=cwd,
         env=env,
         text=True,

@@ -10,9 +10,10 @@ from typing import Any, List
 sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN = REPO / "tools" / "rain.py"
-INSTALL_PREFIX = REPO / "tools" / "install_prefix.py"
-CHECK_CERTS = REPO / "formal" / "check_certs.py"
+RAIN = REPO / "bin" / "rain"
+if str(REPO / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO / "tests"))
+import _rain_test_util as rtu
 
 
 def run_rain(
@@ -21,7 +22,7 @@ def run_rain(
     cwd: pathlib.Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-B", str(RAIN), *args],
+        [str(RAIN), *args],
         text=True,
         capture_output=True,
         env=env,
@@ -123,9 +124,7 @@ def test_w02_diff_audit_doc_truth(tmp: pathlib.Path, env: dict[str, str]) -> Non
     assert rbad.returncode == 1, rbad.stdout
     assert json.loads(rbad.stdout)["ok"] is False
 
-    sys.path.insert(0, str(REPO / "tools"))
-    import rain_mcp
-    mres = rain_mcp.call_tool("rain_diff", {"old_path": str(good), "new_path": str(broken)})
+    mres = rtu.mcp_call("rain_diff", {"old_path": str(good), "new_path": str(broken)}, env=env)
     assert mres["isError"] is True, mres
 
     renamed = tmp / "w02_renamed.rain"
@@ -360,7 +359,7 @@ def test_w05_stdlib_certs_and_installed_prefix(tmp: pathlib.Path, env: dict[str,
         r = run_rain(["check", "--emit-certs", str(cf), str(p)], env)
         assert r.returncode == 0, (p.name, r.stderr)
         vr = subprocess.run(
-            [sys.executable, "-B", str(CHECK_CERTS), "--source", str(p), str(cf)],
+            [str(RAIN), "verify-certs", "--source", str(p), str(cf)],
             text=True,
             capture_output=True,
             env=env,
@@ -369,7 +368,7 @@ def test_w05_stdlib_certs_and_installed_prefix(tmp: pathlib.Path, env: dict[str,
 
     pfx = tmp / "installed_prefix"
     ri = subprocess.run(
-        [sys.executable, "-B", str(INSTALL_PREFIX), "--prefix", str(pfx)],
+        [str(RAIN), "install", "--prefix", str(pfx)],
         text=True,
         capture_output=True,
         env=env,

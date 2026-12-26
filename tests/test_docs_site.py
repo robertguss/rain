@@ -89,7 +89,7 @@ def main() -> int:
         qs_file = tmp / "quickstart_demo.rain"
         qs_file.write_text(rain_blocks[0], encoding="utf-8")
         qs_env = dict(os.environ, RAIN_CACHE_DIR=str(tmp / "cache"), RAIN_CHECK_LEAKS="1")
-        cli = [sys.executable, "-B", str(REPO_ROOT / "tools" / "rain.py")]
+        cli = [str(REPO_ROOT / "bin" / "rain")]
         f_res = subprocess.run(
             cli + ["format", "--check", "--forbid-comments", str(qs_file)],
             cwd=REPO_ROOT,

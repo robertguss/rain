@@ -15,7 +15,6 @@ sys.dont_write_bytecode = True
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CORPUS_DIR = REPO_ROOT / "benchmarks" / "ax_corpus"
 TASKS_PATH = CORPUS_DIR / "tasks.json"
-RAIN_PY = REPO_ROOT / "tools" / "rain.py"
 RAIN_BIN = REPO_ROOT / "bin" / "rain"
 
 
@@ -31,7 +30,8 @@ def run_cli(
     stdin_text: Optional[str] = None,
     cwd: Optional[pathlib.Path] = None,
 ) -> Tuple[int, str, str, float]:
-    cmd = [str(RAIN_BIN), *args] if use_bin else [sys.executable, "-B", str(RAIN_PY), *args]
+    _ = use_bin
+    cmd = [str(RAIN_BIN), *args]
     t0 = time.perf_counter()
     res = subprocess.run(
         cmd,

@@ -18,7 +18,10 @@ sys.dont_write_bytecode = True
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-RAIN_CLI = REPO_ROOT / "tools" / "rain.py"
+RAIN_CLI = REPO_ROOT / "bin" / "rain"
+if str(REPO_ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
+import _rain_test_util as rtu
 
 
 def run_cmd(cmd: List[str], env: dict | None = None) -> subprocess.CompletedProcess[str]:
@@ -133,6 +136,7 @@ def audit_zero_comments() -> None:
     roots = [
         REPO_ROOT / "src",
         REPO_ROOT / "runtime",
+        REPO_ROOT / "cli",
         REPO_ROOT / "tools",
         REPO_ROOT / "grammar",
         REPO_ROOT / "formal",
@@ -170,7 +174,7 @@ def audit_zero_comments() -> None:
                 violations.append(f"{rel}: comment token at line(s) {sorted(set(lines))}")
     if violations:
         raise AssertionError("Zero-comment audit failed:\n" + "\n".join(violations))
-    print("PASS [zero-comment audit] 0 comments across src/ runtime/ tools/ grammar/ formal/ examples/ std/ benchmarks/ site/ tests/")
+    print("PASS [zero-comment audit] 0 comments across src/ runtime/ cli/ tools/ grammar/ formal/ examples/ std/ benchmarks/ site/ tests/")
 
 
 WAL_EXAMPLES = {
@@ -228,7 +232,7 @@ def check_examples(cache_dir: pathlib.Path, only: Set[str] | None = None) -> Non
         if only is not None and rel not in only:
             continue
         for mode_name, extra in [("dev+sanitize", ["--sanitize"]), ("release", ["--release"])]:
-            res = run_cmd([sys.executable, str(RAIN_CLI), "run"] + extra + [rel], env=env)
+            res = run_cmd([str(RAIN_CLI), "run"] + extra + [rel], env=env)
             if res.returncode != 0:
                 raise AssertionError(f"{rel} ({mode_name}) failed rc={res.returncode}\nstdout={res.stdout}\nstderr={res.stderr}")
             got = [ln.strip() for ln in res.stdout.strip().splitlines() if ln.strip()]
@@ -1353,7 +1357,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
         for name, code, expect_code in cases:
             p = td / f"{name}.rain"
             p.write_text(code)
-            res = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", "--sanitize", str(p)], env=env)
+            res = run_cmd([str(RAIN_CLI), "check", "--json", "--sanitize", str(p)], env=env)
             try:
                 payload = json.loads(res.stdout)
             except json.JSONDecodeError as exc:
@@ -1371,12 +1375,12 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
                             raise AssertionError(f"case {name}: missing JSON field {field} in {d}")
         fc = td / "forbid_cmt.rain"
         fc.write_text("module T\n// blocked under --forbid-comments\nfn main() -> Int { return 0 }\n")
-        fcr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", "--sanitize", "--forbid-comments", str(fc)], env=env)
+        fcr = run_cmd([str(RAIN_CLI), "check", "--json", "--sanitize", "--forbid-comments", str(fc)], env=env)
         fcp = json.loads(fcr.stdout)
         if fcr.returncode == 0 or "R001" not in [d["code"] for d in fcp.get("diagnostics", [])]:
             raise AssertionError(f"--forbid-comments failed to reject '//': {fcp}")
         for subcmd in ("build", "run", "test"):
-            fcs = run_cmd([sys.executable, str(RAIN_CLI), subcmd, "--forbid-comments", str(fc)], env=env)
+            fcs = run_cmd([str(RAIN_CLI), subcmd, "--forbid-comments", str(fc)], env=env)
             if fcs.returncode == 0:
                 raise AssertionError(f"expected rain {subcmd} --forbid-comments to reject '//' comment")
 
@@ -1454,7 +1458,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        scr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(sc_src)], env=env)
+        scr = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(sc_src)], env=env)
         want_sc = ["0", "11", "1", "0", "42", "6", "22"]
         if scr.returncode != 0 or [ln.strip() for ln in scr.stdout.strip().splitlines()] != want_sc:
             raise AssertionError(f"short_circuit_and_types failed rc={scr.returncode} out={scr.stdout!r} err={scr.stderr!r}")
@@ -1465,7 +1469,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "fn inner() -> Int { handle Stdio with MockStdio { let log = Audit { tag: 1 }\n defer flush_audit(take log)\n return 7 } }\n"
             "fn main() -> Int { handle Stdio with MockStdio { print_int(inner())\n print_int(stdio_mock_len()) }\n return 0 }\n"
         )
-        r15 = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(p15)], env=env)
+        r15 = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(p15)], env=env)
         if r15.returncode != 0 or [ln.strip() for ln in r15.stdout.strip().splitlines()] != ["7", "7"]:
             raise AssertionError(f"defer-in-handle LIFO failed: rc={r15.returncode} out={r15.stdout!r} err={r15.stderr!r}")
         pcs = td / "cown_struct_ok.rain"
@@ -1474,13 +1478,13 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "fn use_holder(c: Cown(Int)) -> Int { let h = Holder { c: c }\n return cown_read(h.c) }\n"
             "fn main() -> Int { with cown x = 42 { print_int(use_holder(x)) }\n return 0 }\n"
         )
-        rcs = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(pcs)], env=env)
+        rcs = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(pcs)], env=env)
         if rcs.returncode != 0 or rcs.stdout.strip() != "42":
             raise AssertionError(f"valid Cown struct field failed: rc={rcs.returncode} out={rcs.stdout!r} err={rcs.stderr!r}")
 
         rcn = td / "reject_cown_new_removed.rain"
         rcn.write_text("module RemovedCown\nfn bad() -> Int { let c = cown_new(1)\n return cown_read(c) }\n")
-        rcnr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(rcn)], env=env)
+        rcnr = run_cmd([str(RAIN_CLI), "check", "--json", str(rcn)], env=env)
         if rcnr.returncode == 0:
             raise AssertionError("removed cown_new unexpectedly accepted")
         rcn_diags = json.loads(rcnr.stdout).get("diagnostics", [])
@@ -1546,7 +1550,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        rlifo = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(lifo_f)], env=env)
+        rlifo = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(lifo_f)], env=env)
         if rlifo.returncode != 0 or [ln.strip() for ln in rlifo.stdout.strip().splitlines()] != ["3", "2", "1", "55", "16500"]:
             raise AssertionError(f"isolate LIFO unwind / 500-trap stress failed: rc={rlifo.returncode} out={rlifo.stdout!r} err={rlifo.stderr!r}")
 
@@ -1582,7 +1586,7 @@ def check_negative_and_positive_cases(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        rie = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(iso_edge)], env=env)
+        rie = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(iso_edge)], env=env)
         if rie.returncode != 0 or rie.stdout.strip() != "26":
             raise AssertionError(f"isolate always-panic/dead-stmt/handle-restore check failed: rc={rie.returncode} out={rie.stdout!r} err={rie.stderr!r}")
     print(f"PASS [checker + JSON diagnostics + ASan/UBSan] {len(cases) + 6}/{len(cases) + 6} safety cases")
@@ -1631,7 +1635,7 @@ def check_inline_tests(cache_dir: pathlib.Path, only_wal: bool) -> None:
     ]
     passed_total = 0
     for rel, want_passed in selected:
-        res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
+        res = run_cmd([str(RAIN_CLI), "test", "--json", "--sanitize", rel], env=env)
         if only_wal:
             pathlib.Path("/tmp/rain_m41_probe.txt").unlink(missing_ok=True)
             pathlib.Path("/tmp/rain_m51_kv.wal").unlink(missing_ok=True)
@@ -1656,7 +1660,7 @@ def check_cutoff_and_encapsulation(cache_dir: pathlib.Path) -> None:
     with tempfile.TemporaryDirectory(prefix="rain-fail-test-") as tmpd:
         fp = pathlib.Path(tmpd) / "fail_case.rain"
         fp.write_text("module FailCase\ntest \"should fail\" {\n    expect_eq(1, 2)\n}\n")
-        res = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", str(fp)], env=env)
+        res = run_cmd([str(RAIN_CLI), "test", "--json", "--sanitize", str(fp)], env=env)
         if res.returncode == 0:
             raise AssertionError("expected failing test to exit non-zero")
         payload = json.loads(res.stdout)
@@ -1684,24 +1688,24 @@ def check_cutoff_and_encapsulation(cache_dir: pathlib.Path) -> None:
         app = proj / "app.rain"
         mops = proj / "math_ops.rain"
 
-        r1 = run_cmd([sys.executable, str(RAIN_CLI), "run", str(app)], env=cenv)
+        r1 = run_cmd([str(RAIN_CLI), "run", str(app)], env=cenv)
         s1 = json.loads(r1.stderr.strip().splitlines()[-1])
         if r1.returncode != 0 or r1.stdout.strip() != "225" or s1 != {"obj_hits": 0, "obj_misses": 3, "modules": 3}:
             raise AssertionError(f"cold multi-module build mismatch: out={r1.stdout!r} stats={s1}")
 
-        r2 = run_cmd([sys.executable, str(RAIN_CLI), "run", str(app)], env=cenv)
+        r2 = run_cmd([str(RAIN_CLI), "run", str(app)], env=cenv)
         s2 = json.loads(r2.stderr.strip().splitlines()[-1])
         if r2.returncode != 0 or s2 != {"obj_hits": 3, "obj_misses": 0, "modules": 3}:
             raise AssertionError(f"warm multi-module build mismatch: stats={s2}")
 
         mops.write_text(mops.read_text().replace("return 3", "return 4"))
-        r3 = run_cmd([sys.executable, str(RAIN_CLI), "run", str(app)], env=cenv)
+        r3 = run_cmd([str(RAIN_CLI), "run", str(app)], env=cenv)
         s3 = json.loads(r3.stderr.strip().splitlines()[-1])
         if r3.returncode != 0 or r3.stdout.strip() != "235" or s3 != {"obj_hits": 2, "obj_misses": 1, "modules": 3}:
             raise AssertionError(f"interface-hash cutoff failed on body edit: out={r3.stdout!r} stats={s3}")
 
         mops.write_text(mops.read_text() + "\npub fn bonus() -> Int {\n    return 1\n}\n")
-        r4 = run_cmd([sys.executable, str(RAIN_CLI), "run", str(app)], env=cenv)
+        r4 = run_cmd([str(RAIN_CLI), "run", str(app)], env=cenv)
         s4 = json.loads(r4.stderr.strip().splitlines()[-1])
         if r4.returncode != 0 or s4 != {"obj_hits": 1, "obj_misses": 2, "modules": 3}:
             raise AssertionError(f"interface invalidation failed on pub signature change: stats={s4}")
@@ -1713,7 +1717,7 @@ def check_cutoff_and_encapsulation(cache_dir: pathlib.Path) -> None:
         ]:
             bp = proj / f"{name}.rain"
             bp.write_text(bad_code)
-            br = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", "--sanitize", str(bp)], env=env)
+            br = run_cmd([str(RAIN_CLI), "check", "--json", "--sanitize", str(bp)], env=env)
             bpayload = json.loads(br.stdout)
             codes = [d["code"] for d in bpayload.get("diagnostics", [])]
             if br.returncode == 0 or want_code not in codes:
@@ -1742,7 +1746,7 @@ def check_cutoff_and_encapsulation(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        rcm = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(use_m)], env=env)
+        rcm = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(use_m)], env=env)
         if rcm.returncode != 0 or [ln.strip() for ln in rcm.stdout.strip().splitlines()] != ["8080", "1", "1", "3", "2"]:
             raise AssertionError(f"cross-module pub const export failed: out={rcm.stdout!r} err={rcm.stderr!r}")
         print("PASS [interface-hash cutoff & module encapsulation] body edit 2/3 hits, iface edit 1/3 hit, R402/R403 enforced")
@@ -1752,12 +1756,10 @@ def check_cutoff_and_encapsulation(cache_dir: pathlib.Path) -> None:
 
 
 def check_boc_multithread_tsan(cache_dir: pathlib.Path, only_wal: bool) -> None:
-    cc = "/usr/bin/clang" if (sys.platform == "darwin" and pathlib.Path("/usr/bin/clang").is_file()) else "clang"
-    rainc = next((cache_dir / "toolchain").glob("rainc-*"))
-    sys.path.insert(0, str(RAIN_CLI.parent))
-    import rain
-    inc_flags, tsan_rt = rain.runtime_compile_args(cache_dir, tsan=True)
-    _, san_rt = rain.runtime_compile_args(cache_dir, sanitize=True)
+    cc = rtu.find_cc()
+    rainc = rtu.ensure_rainc(cache_dir, sanitize=False)
+    inc_flags, tsan_rt = rtu.runtime_compile_args(cache_dir, tsan=True)
+    _, san_rt = rtu.runtime_compile_args(cache_dir, sanitize=True)
     with tempfile.TemporaryDirectory(prefix="rain-boc-tsan-") as tmpd:
         td = pathlib.Path(tmpd)
         if only_wal:
@@ -1800,7 +1802,7 @@ def check_boc_multithread_tsan(cache_dir: pathlib.Path, only_wal: bool) -> None:
         def compile_multi(item: Tuple[str, str]) -> Tuple[str, List[str], pathlib.Path]:
             name, expected = item
             source = (REPO_ROOT / "examples" / "workloads" / f"{name}.rain").resolve()
-            order, deps = rain.collect_module_order(source)
+            order, deps = rtu.collect_module_order(source)
             interfaces = {}
             compiled = []
             for idx, module in enumerate(order):
@@ -1852,7 +1854,7 @@ def check_ffi_security_gates(cache_dir: pathlib.Path) -> None:
 
         orig_c = c_src.read_text()
         c_src.write_text(orig_c + "\n")
-        tamper = run_cmd([sys.executable, str(RAIN_CLI), "build", str(app)], env=env)
+        tamper = run_cmd([str(RAIN_CLI), "build", str(app)], env=env)
         if tamper.returncode == 0 or "FFI SHA-256 mismatch" not in tamper.stderr:
             raise AssertionError(f"expected SHA-256 tamper rejection, got rc={tamper.returncode} err={tamper.stderr!r}")
         c_src.write_text(orig_c)
@@ -1862,13 +1864,13 @@ def check_ffi_security_gates(cache_dir: pathlib.Path) -> None:
             "extern fn rain_native_popcount(x: Int) -> Int with Ffi",
             "extern fn rain_native_popcount(x: Int) -> Int with Ffi\nextern fn rain_unlisted_fn(x: Int) -> Int with Ffi",
         ))
-        unlisted = run_cmd([sys.executable, str(RAIN_CLI), "build", str(app)], env=env)
+        unlisted = run_cmd([str(RAIN_CLI), "build", str(app)], env=env)
         if unlisted.returncode == 0 or "not audited/pinned" not in unlisted.stderr:
             raise AssertionError(f"expected unlisted FFI symbol rejection, got rc={unlisted.returncode} err={unlisted.stderr!r}")
         app.write_text(orig_app)
 
         manifest.unlink()
-        missing = run_cmd([sys.executable, str(RAIN_CLI), "build", str(app)], env=env)
+        missing = run_cmd([str(RAIN_CLI), "build", str(app)], env=env)
         if missing.returncode == 0 or "require a SHA-256-pinned" not in missing.stderr:
             raise AssertionError(f"expected missing manifest rejection, got rc={missing.returncode} err={missing.stderr!r}")
     print("PASS [M4.2 audited FFI security gates] SHA-256 tamper, unlisted symbol, and missing manifest rejected")
@@ -1881,35 +1883,35 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
         shutil.copytree(REPO_ROOT / "examples", td / "examples")
         all_examples = sorted((REPO_ROOT / "examples").rglob("*.rain"))
         for ex in all_examples:
-            r1 = run_cmd([sys.executable, str(RAIN_CLI), "format", str(ex)], env=env)
+            r1 = run_cmd([str(RAIN_CLI), "format", str(ex)], env=env)
             if r1.returncode != 0:
                 raise AssertionError(f"rain format failed on {ex}: {r1.stderr}")
             tmp_f = td / ex.relative_to(REPO_ROOT)
             tmp_f.write_text(r1.stdout)
-            r2 = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(tmp_f)], env=env)
+            r2 = run_cmd([str(RAIN_CLI), "format", "--check", str(tmp_f)], env=env)
             if r2.returncode != 0:
                 raise AssertionError(f"rain format not idempotent on {ex}")
             if ex.parent == REPO_ROOT / "examples":
-                chk = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(tmp_f)], env=env)
+                chk = run_cmd([str(RAIN_CLI), "check", "--json", str(tmp_f)], env=env)
                 if chk.returncode != 0 or not json.loads(chk.stdout).get("ok"):
                     raise AssertionError(f"formatted {ex} failed rain check: {chk.stdout}")
-        ll_fmt = run_cmd([sys.executable, str(RAIN_CLI), "format", "examples/linear_ledger.rain"], env=env).stdout
-        wb_fmt = run_cmd([sys.executable, str(RAIN_CLI), "format", "examples/wuffs_bounds.rain"], env=env).stdout
+        ll_fmt = run_cmd([str(RAIN_CLI), "format", "examples/linear_ledger.rain"], env=env).stdout
+        wb_fmt = run_cmd([str(RAIN_CLI), "format", "examples/wuffs_bounds.rain"], env=env).stdout
         if "a * b + a - b" not in wb_fmt or "xs[n - 1]" not in wb_fmt or "unwrap_or(a1, -1)" not in ll_fmt:
             raise AssertionError("binary/unary minus spacing regression in rain format")
 
         ugly = td / "ugly.rain"
         ugly.write_text("module   Demo\nstruct  Point{x:Int,y:Int}\nfn   add(a:Int,b:Int)->Int{let s=a+b\nreturn   s}\n")
-        chk_ugly = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(ugly)], env=env)
+        chk_ugly = run_cmd([str(RAIN_CLI), "format", "--check", str(ugly)], env=env)
         if chk_ugly.returncode == 0:
             raise AssertionError("expected --check to exit non-zero on unformatted file")
-        wr = run_cmd([sys.executable, str(RAIN_CLI), "format", "--write", str(ugly)], env=env)
+        wr = run_cmd([str(RAIN_CLI), "format", "--write", str(ugly)], env=env)
         if wr.returncode != 0:
             raise AssertionError(f"format --write failed: {wr.stderr}")
         want_clean = "module Demo\n\nstruct Point {\n    x: Int,\n    y: Int\n}\n\nfn add(a: Int, b: Int) -> Int {\n    let s = a + b\n    return s\n}\n"
         if ugly.read_text() != want_clean:
             raise AssertionError(f"unexpected formatted output:\n{ugly.read_text()!r}")
-        chk_clean = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(ugly)], env=env)
+        chk_clean = run_cmd([str(RAIN_CLI), "format", "--check", str(ugly)], env=env)
         if chk_clean.returncode != 0:
             raise AssertionError("expected --check to pass after --write")
 
@@ -1917,7 +1919,7 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
         bad_cmt.write_text(
             "module C\n// header comment\nconst MAX_VAL: Int = 9\nfn f(x: Int) -> Int {\n    if x == 0 {\n        return 0\n    } else if x == MAX_VAL {\n        let y = 1  // keep me\n        return y\n    }\n    return 2\n}\n"
         )
-        fmt_cmt = run_cmd([sys.executable, str(RAIN_CLI), "format", str(bad_cmt)], env=env)
+        fmt_cmt = run_cmd([str(RAIN_CLI), "format", str(bad_cmt)], env=env)
         if fmt_cmt.returncode != 0:
             raise AssertionError("expected rain format to accept '//' comment by default")
         if "// header comment" not in fmt_cmt.stdout or "// keep me" not in fmt_cmt.stdout:
@@ -1925,9 +1927,9 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
         if "} else if x == MAX_VAL {\n        let y = 1" not in fmt_cmt.stdout:
             raise AssertionError(f"rain format collapsed else-if UPPER block:\n{fmt_cmt.stdout!r}")
         bad_cmt.write_text(fmt_cmt.stdout)
-        if run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(bad_cmt)], env=env).returncode != 0:
+        if run_cmd([str(RAIN_CLI), "format", "--check", str(bad_cmt)], env=env).returncode != 0:
             raise AssertionError("rain format with comments is not idempotent")
-        if run_cmd([sys.executable, str(RAIN_CLI), "format", "--forbid-comments", str(bad_cmt)], env=env).returncode == 0:
+        if run_cmd([str(RAIN_CLI), "format", "--forbid-comments", str(bad_cmt)], env=env).returncode == 0:
             raise AssertionError("expected rain format --forbid-comments to reject '//' comment")
 
         old_f = td / "old.rain"
@@ -1942,10 +1944,10 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
         new_f.write_text(
             "module Api\nextern fn raw_hash(x: Int) -> Int with Ffi\npub enum Mode { Fast }\npub const VER: Int = 2\npub fn calc(x: Int) -> Int with Net { return x +% 1 }\npub fn added() -> Int { return 0 }\nfn helper(x: Int) -> Int with Files { return x }\n"
         )
-        d_same = json.loads(run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(old_f), str(same_f)], env=env).stdout)
+        d_same = json.loads(run_cmd([str(RAIN_CLI), "diff", "--json", str(old_f), str(same_f)], env=env).stdout)
         if d_same["breaking"] or d_same["capability_escalation"]:
             raise AssertionError(f"body/comment-only edit should not be breaking/escalation: {d_same}")
-        d_esc = json.loads(run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(old_f), str(new_f)], env=env).stdout)
+        d_esc = json.loads(run_cmd([str(RAIN_CLI), "diff", "--json", str(old_f), str(new_f)], env=env).stdout)
         if (
             not d_esc["breaking"]
             or not d_esc["capability_escalation"]
@@ -1972,7 +1974,7 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
         merged_env = os.environ.copy()
         merged_env.update(env)
         mcp = subprocess.run(
-            [sys.executable, str(RAIN_CLI), "mcp"],
+            [str(RAIN_CLI), "mcp"],
             cwd=REPO_ROOT,
             input=stdin_blob,
             text=True,
@@ -2010,7 +2012,7 @@ def check_agent_tooling(cache_dir: pathlib.Path) -> None:
 def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir)}
     r1 = run_cmd(
-        [sys.executable, str(RAIN_CLI), "sim", "--seeds", "100", "--faults", "net,files,clock,oom,sched", "--rate", "25", "--sanitize", "--json", "examples/sim_kv_cluster.rain"],
+        [str(RAIN_CLI), "sim", "--seeds", "100", "--faults", "net,files,clock,oom,sched", "--rate", "25", "--sanitize", "--json", "examples/sim_kv_cluster.rain"],
         env=env,
     )
     if r1.returncode != 0:
@@ -2020,7 +2022,7 @@ def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None
         raise AssertionError(f"unexpected sim_kv_cluster report: {p1}")
 
     r_brk = run_cmd(
-        [sys.executable, str(RAIN_CLI), "sim", "--seeds", "250", "--faults", "net,files,clock,oom,sched", "--rate", "20", "--sanitize", "--json", "examples/workloads/event_broker.rain"],
+        [str(RAIN_CLI), "sim", "--seeds", "250", "--faults", "net,files,clock,oom,sched", "--rate", "20", "--sanitize", "--json", "examples/workloads/event_broker.rain"],
         env=env,
     )
     if r_brk.returncode != 0:
@@ -2034,7 +2036,7 @@ def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None
         ("examples/boc_retry_or.rain", "sched"),
     ]:
         rw = run_cmd(
-            [sys.executable, str(RAIN_CLI), "sim", "--seeds", "25", "--faults", flt, "--sanitize", "--json", wrel],
+            [str(RAIN_CLI), "sim", "--seeds", "25", "--faults", flt, "--sanitize", "--json", wrel],
             env=env,
         )
         pw = json.loads(rw.stdout)
@@ -2062,7 +2064,7 @@ def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None
             "}\n"
         )
         fb = run_cmd(
-            [sys.executable, str(RAIN_CLI), "sim", "--seeds", "50", "--faults", "files,net", "--rate", "40", "--shrink", "--sanitize", "--json", str(buggy)],
+            [str(RAIN_CLI), "sim", "--seeds", "50", "--faults", "files,net", "--rate", "40", "--shrink", "--sanitize", "--json", str(buggy)],
             env=env,
         )
         pb = json.loads(fb.stdout)
@@ -2071,14 +2073,14 @@ def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None
         seed_hex = pb["shrunk"]["seed"]
         min_mask = pb["shrunk"]["minimal_mask"]
         rep = run_cmd(
-            [sys.executable, str(RAIN_CLI), "sim", "--seed", seed_hex, "--mask", min_mask, "--faults", "files,net", "--sanitize", "--json", str(buggy)],
+            [str(RAIN_CLI), "sim", "--seed", seed_hex, "--mask", min_mask, "--faults", "files,net", "--sanitize", "--json", str(buggy)],
             env=env,
         )
         prep = json.loads(rep.stdout)
         if rep.returncode == 0 or prep["ok"] or prep["first_failure"]["mask"] != min_mask:
             raise AssertionError(f"exact seed+mask replay did not reproduce deterministically: {prep}")
         clean = run_cmd(
-            [sys.executable, str(RAIN_CLI), "sim", "--seed", seed_hex, "--mask", "0x0", "--faults", "files,net", "--sanitize", "--json", str(buggy)],
+            [str(RAIN_CLI), "sim", "--seed", seed_hex, "--mask", "0x0", "--faults", "files,net", "--sanitize", "--json", str(buggy)],
             env=env,
         )
         if clean.returncode != 0 or not json.loads(clean.stdout)["ok"]:
@@ -2101,16 +2103,15 @@ def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None
             "}\n"
         )
         bs_unmasked = json.loads(
-            run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seed", "0x1234", "--rate", "0", "--faults", "files", "--json", str(bin_sim)], env=env).stdout
+            run_cmd([str(RAIN_CLI), "sim", "--seed", "0x1234", "--rate", "0", "--faults", "files", "--json", str(bin_sim)], env=env).stdout
         )
         bs_masked = json.loads(
-            run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seed", "0x1234", "--mask", "0x0", "--faults", "files", "--json", str(bin_sim)], env=env).stdout
+            run_cmd([str(RAIN_CLI), "sim", "--seed", "0x1234", "--mask", "0x0", "--faults", "files", "--json", str(bin_sim)], env=env).stdout
         )
         if bs_unmasked["mode"] != "bin" or not bs_masked["ok"] or bs_unmasked["events_observed"] < 1:
             raise AssertionError(f"expected auto bin mode with >=1 event: {bs_unmasked} {bs_masked}")
-        if str(REPO_ROOT / "tools") not in sys.path:
-            sys.path.insert(0, str(REPO_ROOT / "tools"))
-        from rain import build_rain_target, ensure_rainc
+        build_rain_target = rtu.build_rain_target
+        ensure_rainc = rtu.ensure_rainc
         b_exe = build_rain_target(ensure_rainc(cache_dir, False), cache_dir, bin_sim, "bin", False, False, sim=True)
         r_u = subprocess.run([str(b_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0x1234", "RAIN_SIM_FAULTS": "files", "RAIN_SIM_RATE": "0"})
         r_m = subprocess.run([str(b_exe)], text=True, capture_output=True, env={**os.environ, "RAIN_SIM_SEED": "0x1234", "RAIN_SIM_FAULTS": "files", "RAIN_SIM_FAULT_MASK": "0x0"})
@@ -2138,13 +2139,13 @@ def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None
             "}\n"
         )
         fd75 = json.loads(
-            run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seeds", "50", "--faults", "files", "--rate", "50", "--shrink", "--json", str(deep_ev)], env=env).stdout
+            run_cmd([str(RAIN_CLI), "sim", "--seeds", "50", "--faults", "files", "--rate", "50", "--shrink", "--json", str(deep_ev)], env=env).stdout
         )
         if fd75["ok"] or fd75["shrunk"] is None or fd75["shrunk"]["minimal_fault_count"] != 1:
             raise AssertionError(f"expected >64-event fault to shrink to 1 fault: {fd75}")
         rep75 = json.loads(
             run_cmd(
-                [sys.executable, str(RAIN_CLI), "sim", "--seed", fd75["shrunk"]["seed"], "--mask", fd75["shrunk"]["minimal_mask"], "--faults", "files", "--json", str(deep_ev)],
+                [str(RAIN_CLI), "sim", "--seed", fd75["shrunk"]["seed"], "--mask", fd75["shrunk"]["minimal_mask"], "--faults", "files", "--json", str(deep_ev)],
                 env=env,
             ).stdout
         )
@@ -2152,7 +2153,7 @@ def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None
             raise AssertionError(f"expected >64-event replay to reproduce failure: {rep75}")
 
         r_v03b = run_cmd(
-            [sys.executable, str(RAIN_CLI), "sim", "--seeds", "50", "--faults", "net,files,clock,oom,sched,crash", "--rate", "25", "--sanitize", "--json", "examples/v03b_vopr_sim.rain"],
+            [str(RAIN_CLI), "sim", "--seeds", "50", "--faults", "net,files,clock,oom,sched,crash", "--rate", "25", "--sanitize", "--json", "examples/v03b_vopr_sim.rain"],
             env=env,
         )
         p_v03b = json.loads(r_v03b.stdout)
@@ -2229,7 +2230,7 @@ def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None
             "    return 0\n"
             "}\n"
         )
-        dl_res = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seed", "0x1", "--faults", "sched", "--rate", "0", "--json", str(dl_f)], env=env)
+        dl_res = run_cmd([str(RAIN_CLI), "sim", "--seed", "0x1", "--faults", "sched", "--rate", "0", "--json", str(dl_f)], env=env)
         dl_pay = json.loads(dl_res.stdout)
         if dl_res.returncode == 0 or dl_pay["ok"] or not dl_pay["first_failure"]["deadlock"] or dl_pay["first_failure"]["rc"] != 99:
             raise AssertionError(f"expected instant deterministic deadlock detection (rc=99, deadlock=true): {dl_pay}")
@@ -2292,7 +2293,7 @@ def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None
             "    }\n"
             "}\n"
         )
-        part_res = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seeds", "10", "--faults", "sched", "--rate", "0", "--sanitize", "--json", str(part_f)], env=env)
+        part_res = run_cmd([str(RAIN_CLI), "sim", "--seeds", "10", "--faults", "sched", "--rate", "0", "--sanitize", "--json", str(part_f)], env=env)
         if part_res.returncode != 0 or not json.loads(part_res.stdout)["ok"]:
             raise AssertionError(f"TCP asymmetric partition/heal test failed: {part_res.stdout} {part_res.stderr}")
 
@@ -2331,7 +2332,7 @@ def check_deterministic_sim(cache_dir: pathlib.Path, tier: str = "full") -> None
     raft_seeds = 100 if tier == "fast" else 1000
     raft_min_faults = 2000 if tier == "fast" else 20000
     r_raft = run_cmd(
-        [sys.executable, str(RAIN_CLI), "sim", "--jobs", "8", "--seeds", str(raft_seeds), "--faults", "net,files,clock,oom,sched,crash", "--rate", "15", "--sanitize", "--json", "examples/workloads/raft_lite.rain"],
+        [str(RAIN_CLI), "sim", "--jobs", "8", "--seeds", str(raft_seeds), "--faults", "net,files,clock,oom,sched,crash", "--rate", "15", "--sanitize", "--json", "examples/workloads/raft_lite.rain"],
         env=env,
     )
     p_raft = json.loads(r_raft.stdout)
@@ -2513,7 +2514,7 @@ def check_lean_differential_oracle(cache_dir: pathlib.Path) -> None:
                         call_s = f"handle Net with MockNet {{ {call_s} }}"
                     run_p = td / f"run_{idx}.rain"
                     run_p.write_text(rain_src + f"fn main() -> Int{mw} {{\n    {call_s}\n    return 0\n}}\n")
-                    rr = run_cmd([sys.executable, str(RAIN_CLI), "run", str(run_p)], env=env)
+                    rr = run_cmd([str(RAIN_CLI), "run", str(run_p)], env=env)
                     if out_s == "trapped":
                         if rr.returncode == 0:
                             raise AssertionError(f"Lean Eval expected trap on case {idx}, got ok {rr.stdout!r}")
@@ -2538,7 +2539,7 @@ def check_lru_cache_eviction() -> None:
     try:
         env = {"RAIN_CACHE_DIR": str(lru_dir), "RAIN_CACHE_MAX_BYTES": "65536"}
         for rel in ("examples/fibonacci.rain", "examples/linear_ledger.rain", "examples/panic_free_math.rain"):
-            res = run_cmd([sys.executable, str(RAIN_CLI), "build", rel], env=env)
+            res = run_cmd([str(RAIN_CLI), "build", rel], env=env)
             if res.returncode != 0:
                 raise AssertionError(f"LRU build {rel} failed: {res.stderr}")
         bins = list((lru_dir / "bins").glob("*"))
@@ -2594,10 +2595,9 @@ def strip_c_line_literals(line: str) -> str:
 
 def check_v03_adversarial_regressions(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
-    rainc = next((cache_dir / "toolchain").glob("rainc-*"))
-    if str(REPO_ROOT / "tools") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "tools"))
-    from rain import build_rain_target, ensure_rainc
+    rainc = rtu.ensure_rainc(cache_dir, sanitize=False)
+    build_rain_target = rtu.build_rain_target
+    ensure_rainc = rtu.ensure_rainc
 
     wide_wire = "\n".join(
         ["wire(le) struct W0 { a: i64, b: i64 }"]
@@ -2778,7 +2778,7 @@ def check_v03_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             "    expect_eq(try run_combo(), 721)\n"
             "}\n"
         )
-        tc = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", str(combo)], env=env)
+        tc = run_cmd([str(RAIN_CLI), "test", "--json", "--sanitize", str(combo)], env=env)
         if tc.returncode != 0:
             raise AssertionError(f"combo_runtime test failed: {tc.stdout} {tc.stderr}")
         tpay = json.loads(tc.stdout)
@@ -2828,7 +2828,7 @@ def check_v03_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        rmm = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(app_ok)], env=env)
+        rmm = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(app_ok)], env=env)
         if rmm.returncode != 0 or rmm.stdout.strip() != "155":
             raise AssertionError(f"multi-module isolate/handle/generic failed: rc={rmm.returncode} out={rmm.stdout!r} err={rmm.stderr!r}")
 
@@ -2845,7 +2845,7 @@ def check_v03_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        bs_r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_sync)], env=env)
+        bs_r = run_cmd([str(RAIN_CLI), "check", "--json", str(bad_sync)], env=env)
         if bs_r.returncode == 0 or "R606" not in bs_r.stdout:
             raise AssertionError(f"expected cross-module .raini CownSync R606 rejection: {bs_r.stdout} {bs_r.stderr}")
 
@@ -2858,7 +2858,7 @@ def check_v03_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        bp_r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_par)], env=env)
+        bp_r = run_cmd([str(RAIN_CLI), "check", "--json", str(bad_par)], env=env)
         if bp_r.returncode == 0 or "R608" not in bp_r.stdout:
             raise AssertionError(f"expected cross-module .raini TaskScope R608 rejection: {bp_r.stdout} {bp_r.stderr}")
 
@@ -2870,7 +2870,7 @@ def check_v03_adversarial_regressions(cache_dir: pathlib.Path) -> None:
                 "extern fn rain_native_popcount(x: Int) -> Int with Ffi\nextern fn _unlisted_under(xs: read List(Int)) -> Int with Ffi",
             )
         )
-        ffi_ur = run_cmd([sys.executable, str(RAIN_CLI), "build", str(ffi_adv / "app.rain")], env=env)
+        ffi_ur = run_cmd([str(RAIN_CLI), "build", str(ffi_adv / "app.rain")], env=env)
         if ffi_ur.returncode == 0 or "_unlisted_under" not in ffi_ur.stderr:
             raise AssertionError(f"expected leading-underscore parameterized extern fn rejection: {ffi_ur.stderr}")
 
@@ -2966,18 +2966,18 @@ def check_v03_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             "pub enum Opt[T] { None }\n"
             "pub fn parse[r](s: Slice(r), xs: read List(Int)) -> Int with Files, Panic { return slice_len(s) }\n"
         )
-        dr = json.loads(run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(d_old), str(d_new)], env=env).stdout)
+        dr = json.loads(run_cmd([str(RAIN_CLI), "diff", "--json", str(d_old), str(d_new)], env=env).stdout)
         if not dr["breaking"] or not dr["capability_escalation"] or dr["pub_structs"]["changed"] != ["Hdr"] or dr["pub_enums"]["changed"] != ["Opt"]:
             raise AssertionError(f"rain diff missed wire(le/be), generic enum, or Slice(r)/List(Int) effect escalation: {dr}")
 
         fmt_in = td / "inline_cmt_paren.rain"
         fmt_in.write_text("module F\nfn f(a: Int, // inline arg note\nb: Int) -> Int {\n    return - -1 +% a +% b\n}\n")
-        f1 = run_cmd([sys.executable, str(RAIN_CLI), "format", str(fmt_in)], env=env)
+        f1 = run_cmd([str(RAIN_CLI), "format", str(fmt_in)], env=env)
         if f1.returncode != 0 or "--1" in f1.stdout:
             raise AssertionError(f"rain format corrupted paren comment or double unary minus: {f1.stdout!r} {f1.stderr!r}")
         fmt_in.write_text(f1.stdout)
-        f2 = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", str(fmt_in)], env=env)
-        c_chk = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(fmt_in)], env=env)
+        f2 = run_cmd([str(RAIN_CLI), "format", "--check", str(fmt_in)], env=env)
+        c_chk = run_cmd([str(RAIN_CLI), "check", "--json", str(fmt_in)], env=env)
         if f2.returncode != 0 or c_chk.returncode != 0 or not json.loads(c_chk.stdout).get("ok"):
             raise AssertionError(f"formatted paren-comment file not idempotent or invalid Rain: {fmt_in.read_text()!r}")
 
@@ -3060,11 +3060,12 @@ def audit_tiger_style() -> None:
     rain_targets = (
         sorted((REPO_ROOT / "examples").rglob("*.rain"))
         + sorted((REPO_ROOT / "std").rglob("*.rain"))
+        + sorted((REPO_ROOT / "cli").rglob("*.rain"))
     )
     fmt_violations: List[str] = []
     for rf in rain_targets:
         rrel = rf.relative_to(REPO_ROOT).as_posix()
-        fr = run_cmd([sys.executable, str(RAIN_CLI), "format", "--check", "--forbid-comments", rrel])
+        fr = run_cmd([str(RAIN_CLI), "format", "--check", "--forbid-comments", rrel])
         if fr.returncode != 0:
             fmt_violations.append(f"{rrel}: not canonically formatted or contains comments")
 
@@ -3082,7 +3083,7 @@ def audit_tiger_style() -> None:
 
 def check_v04a_traits_and_luf(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
-    tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v04a_traits_luf.rain"], env=env)
+    tr = run_cmd([str(RAIN_CLI), "test", "--sanitize", "examples/v04a_traits_luf.rain"], env=env)
     if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
         raise AssertionError(f"v04a inline test failed: {tr.stdout} {tr.stderr}")
 
@@ -3127,7 +3128,7 @@ def check_v04a_traits_and_luf(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        xr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(app)], env=env)
+        xr = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(app)], env=env)
         if xr.returncode != 0 or xr.stdout.strip() != "42":
             raise AssertionError(f"v04a cross-module trait run failed: rc={xr.returncode} out={xr.stdout} err={xr.stderr}")
 
@@ -3142,7 +3143,7 @@ def check_v04a_traits_and_luf(cache_dir: pathlib.Path) -> None:
             "}\n"
             "fn main() -> Int { return 0 }\n"
         )
-        orp = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(orphan_app)], env=env)
+        orp = run_cmd([str(RAIN_CLI), "check", "--json", str(orphan_app)], env=env)
         if orp.returncode == 0 or "R315" not in orp.stdout:
             raise AssertionError(f"v04a orphan impl should fail with R315: {orp.stdout} {orp.stderr}")
 
@@ -3288,7 +3289,7 @@ def check_v04a_traits_and_luf(cache_dir: pathlib.Path) -> None:
         for cname, src, want_code in neg_cases:
             p = td / f"{cname}.rain"
             p.write_text(src)
-            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            r = run_cmd([str(RAIN_CLI), "check", "--json", str(p)], env=env)
             if r.returncode == 0 or want_code not in r.stdout:
                 raise AssertionError(
                     f"v04a negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
@@ -3303,7 +3304,7 @@ def check_v04a_traits_and_luf(cache_dir: pathlib.Path) -> None:
             "impl T for S { fn f(x: read S) -> Int { return x.a } }\n"
         )
         new_f.write_text("module D\npub value struct S { a: Int }\n")
-        dr = run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(old_f), str(new_f)], env=env)
+        dr = run_cmd([str(RAIN_CLI), "diff", "--json", str(old_f), str(new_f)], env=env)
         if dr.returncode != 0:
             raise AssertionError(f"v04a rain diff failed: {dr.stderr}")
         dobj = json.loads(dr.stdout)
@@ -3314,13 +3315,12 @@ def check_v04a_traits_and_luf(cache_dir: pathlib.Path) -> None:
 
 def check_v04b_map_and_set(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
-    tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v04b_map_set.rain"], env=env)
+    tr = run_cmd([str(RAIN_CLI), "test", "--sanitize", "examples/v04b_map_set.rain"], env=env)
     if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
         raise AssertionError(f"v04b inline test failed: {tr.stdout} {tr.stderr}")
 
     sr = run_cmd(
         [
-            sys.executable,
             str(RAIN_CLI),
             "sim",
             "--faults",
@@ -3381,7 +3381,7 @@ def check_v04b_map_and_set(cache_dir: pathlib.Path) -> None:
             "    } close map_free(take m)\n"
             "}\n"
         )
-        cr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--release", str(churn)], env=env)
+        cr = run_cmd([str(RAIN_CLI), "run", "--release", str(churn)], env=env)
         if cr.returncode != 0 or cr.stdout.strip() != "149998":
             raise AssertionError(f"v04b 50k churn failed: rc={cr.returncode} out={cr.stdout} err={cr.stderr}")
 
@@ -3480,7 +3480,7 @@ def check_v04b_map_and_set(cache_dir: pathlib.Path) -> None:
         for cname, src, want_code in neg_cases:
             p = td / f"{cname}.rain"
             p.write_text(src)
-            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            r = run_cmd([str(RAIN_CLI), "check", "--json", str(p)], env=env)
             if r.returncode == 0 or want_code not in r.stdout:
                 raise AssertionError(
                     f"v04b negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
@@ -3494,13 +3494,12 @@ def check_v04b_map_and_set(cache_dir: pathlib.Path) -> None:
 def check_v04c_io_std_parallel_vopr(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for std_f in ("std/sort.rain", "std/fmt.rain"):
-        tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", std_f], env=env)
+        tr = run_cmd([str(RAIN_CLI), "test", "--sanitize", std_f], env=env)
         if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
             raise AssertionError(f"v04c std test failed on {std_f}: {tr.stdout} {tr.stderr}")
 
     s1 = run_cmd(
         [
-            sys.executable,
             str(RAIN_CLI),
             "sim",
             "--jobs",
@@ -3520,7 +3519,6 @@ def check_v04c_io_std_parallel_vopr(cache_dir: pathlib.Path) -> None:
     )
     s4 = run_cmd(
         [
-            sys.executable,
             str(RAIN_CLI),
             "sim",
             "--jobs",
@@ -3584,7 +3582,7 @@ def check_v04c_io_std_parallel_vopr(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        pr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(app_src)], env=env)
+        pr = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(app_src)], env=env)
         if pr.returncode != 0 or [ln.strip() for ln in pr.stdout.strip().splitlines()] != ["13", "37"]:
             raise AssertionError(f"v04c rain.toml pkg run failed: rc={pr.returncode} out={pr.stdout} err={pr.stderr}")
 
@@ -3594,7 +3592,7 @@ def check_v04c_io_std_parallel_vopr(cache_dir: pathlib.Path) -> None:
             "    expect_eq(2 + 2, 5)\n"
             "}\n"
         )
-        fr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", str(fail_t)], env=env)
+        fr = run_cmd([str(RAIN_CLI), "test", "--json", str(fail_t)], env=env)
         if fr.returncode == 0:
             raise AssertionError("rich_fail test should have failed")
         fobj = json.loads(fr.stdout.strip())
@@ -3681,7 +3679,6 @@ def check_v04c_io_std_parallel_vopr(cache_dir: pathlib.Path) -> None:
         )
         tsr = run_cmd(
             [
-                sys.executable,
                 str(RAIN_CLI),
                 "sim",
                 "--jobs",
@@ -3736,7 +3733,7 @@ def check_v04c_io_std_parallel_vopr(cache_dir: pathlib.Path) -> None:
         for cname, src, want_code in neg_cases:
             p = td / f"{cname}.rain"
             p.write_text(src)
-            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            r = run_cmd([str(RAIN_CLI), "check", "--json", str(p)], env=env)
             if r.returncode == 0 or want_code not in r.stdout:
                 raise AssertionError(f"v04c negative {cname} expected {want_code}, got {r.stdout}")
 
@@ -3753,7 +3750,6 @@ def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full") 
     resp_min_faults = 20 if tier == "fast" else 1000
     r = run_cmd(
         [
-            sys.executable,
             str(RAIN_CLI),
             "sim",
             "--jobs",
@@ -3801,7 +3797,7 @@ def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full") 
             "}\n"
             "fn main() -> Int { return 0 }\n"
         )
-        sr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(sub_ok)], env=env)
+        sr = run_cmd([str(RAIN_CLI), "check", "--json", str(sub_ok)], env=env)
         if sr.returncode != 0:
             raise AssertionError(f"v04d subslice LUF propagation regression failed: {sr.stdout}")
         bad_diag = td / "bad_diag.rain"
@@ -3813,7 +3809,7 @@ def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full") 
             "}\n"
             "fn main() -> Int { return 0 }\n"
         )
-        dr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_diag)], env=env)
+        dr = run_cmd([str(RAIN_CLI), "check", "--json", str(bad_diag)], env=env)
         if dr.returncode == 0 or "buf_len(read mybuf)" not in dr.stdout or "mybuf[start_pos .. end_pos]" not in dr.stdout:
             raise AssertionError(f"v04d concrete R504 fix_hint regression failed: {dr.stdout}")
         bad_ty = td / "bad_ty.rain"
@@ -3826,7 +3822,7 @@ def check_v04d_resp_db_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full") 
             "}\n"
             "fn main() -> Int { return 0 }\n"
         )
-        tr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_ty)], env=env)
+        tr = run_cmd([str(RAIN_CLI), "check", "--json", str(bad_ty)], env=env)
         if tr.returncode == 0 or "Result(Int, Int)" not in tr.stdout or "got Int" not in tr.stdout:
             raise AssertionError(f"v04d parameterized type diagnostic regression failed: {tr.stdout}")
     print(
@@ -4062,7 +4058,7 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
         for cname, src, want_code in reject_cases:
             p = td / f"{cname}.rain"
             p.write_text(src)
-            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            r = run_cmd([str(RAIN_CLI), "check", "--json", str(p)], env=env)
             if r.returncode == 0 or want_code not in r.stdout:
                 raise AssertionError(
                     f"v04 adversarial {cname} expected {want_code}, rc={r.returncode} out={r.stdout} err={r.stderr}"
@@ -4095,7 +4091,7 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        xr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(sync_app)], env=env)
+        xr = run_cmd([str(RAIN_CLI), "check", "--json", str(sync_app)], env=env)
         if xr.returncode == 0 or "R606" not in xr.stdout:
             raise AssertionError(f"cross-module impl R606 bypass not caught: {xr.stdout} {xr.stderr}")
 
@@ -4158,10 +4154,10 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             "    _ = try r\n"
             "}\n"
         )
-        rr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(rt_prog)], env=env)
+        rr = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(rt_prog)], env=env)
         if rr.returncode != 0:
             raise AssertionError(f"v04 runtime adversarial checks failed: rc={rr.returncode} out={rr.stdout} err={rr.stderr}")
-        tj = run_cmd([sys.executable, str(RAIN_CLI), "test", "--json", "--sanitize", str(rt_prog)], env=env)
+        tj = run_cmd([str(RAIN_CLI), "test", "--json", "--sanitize", str(rt_prog)], env=env)
         tjd = json.loads(tj.stdout)
         t0 = tjd["tests"][0]
         if t0["name"] != "café try err" or t0["code"] != 42 or "line" in t0:
@@ -4179,7 +4175,7 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             "pub value struct S { a: Int }\n"
             "impl T for S { fn f(x: Int) -> Int with Files { return x } }\n"
         )
-        idiff = json.loads(run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(imp_old), str(imp_new)], env=env).stdout)
+        idiff = json.loads(run_cmd([str(RAIN_CLI), "diff", "--json", str(imp_old), str(imp_new)], env=env).stdout)
         if not idiff["capability_escalation"] or not idiff["effect_deltas"]:
             raise AssertionError(f"rain diff missed impl/trait capability escalation: {idiff}")
 
@@ -4192,13 +4188,13 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             "    } close buf_free(take b)\n"
             "}\n"
         )
-        s1 = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--jobs", "1", "--seeds", "20", "--faults", "oom", "--rate", "40", "--json", str(fail_sim)], env=env)
-        s4 = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--jobs", "4", "--seeds", "20", "--faults", "oom", "--rate", "40", "--json", str(fail_sim)], env=env)
+        s1 = run_cmd([str(RAIN_CLI), "sim", "--jobs", "1", "--seeds", "20", "--faults", "oom", "--rate", "40", "--json", str(fail_sim)], env=env)
+        s4 = run_cmd([str(RAIN_CLI), "sim", "--jobs", "4", "--seeds", "20", "--faults", "oom", "--rate", "40", "--json", str(fail_sim)], env=env)
         p1 = json.loads(s1.stdout)
         p4 = json.loads(s4.stdout)
         if p1["ok"] or p4["ok"] or p1["first_failure"]["seed"] != p4["first_failure"]["seed"] or "stderr" not in p1["first_failure"]:
             raise AssertionError(f"parallel VOPR failing-seed parity failed: p1={p1} p4={p4}")
-        bad_arg = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seeds", "0", str(fail_sim)], env=env)
+        bad_arg = run_cmd([str(RAIN_CLI), "sim", "--seeds", "0", str(fail_sim)], env=env)
         if bad_arg.returncode != 2:
             raise AssertionError(f"rain sim --seeds 0 should exit 2, got {bad_arg.returncode}")
 
@@ -4219,7 +4215,7 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
             "    }\n"
             "}\n"
         )
-        vr = run_cmd([sys.executable, str(RAIN_CLI), "sim", "--seeds", "5", "--faults", "crash", "--rate", "0", "--json", str(vfs_ren)], env=env)
+        vr = run_cmd([str(RAIN_CLI), "sim", "--seeds", "5", "--faults", "crash", "--rate", "0", "--json", str(vfs_ren)], env=env)
         if vr.returncode != 0 or not json.loads(vr.stdout).get("ok"):
             raise AssertionError(f"unsynced rename crash recovery failed: {vr.stdout} {vr.stderr}")
 
@@ -4232,13 +4228,12 @@ def check_v04_adversarial_regressions(cache_dir: pathlib.Path) -> None:
 
 def check_v05a_sso_and_for(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
-    tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v05a_sso_for.rain"], env=env)
+    tr = run_cmd([str(RAIN_CLI), "test", "--sanitize", "examples/v05a_sso_for.rain"], env=env)
     if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
         raise AssertionError(f"v05a inline test failed: {tr.stdout} {tr.stderr}")
 
     sr = run_cmd(
         [
-            sys.executable,
             str(RAIN_CLI),
             "sim",
             "--seeds",
@@ -4404,7 +4399,7 @@ def check_v05a_sso_and_for(cache_dir: pathlib.Path) -> None:
         for cname, src, want_code in neg_cases:
             p = td / f"{cname}.rain"
             p.write_text(src)
-            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            r = run_cmd([str(RAIN_CLI), "check", "--json", str(p)], env=env)
             if r.returncode == 0 or want_code not in r.stdout:
                 raise AssertionError(
                     f"v05a negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
@@ -4418,7 +4413,7 @@ def check_v05a_sso_and_for(cache_dir: pathlib.Path) -> None:
 def check_v05b_float_and_derive(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     tr = run_cmd(
-        [sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v05b_float_derive.rain"],
+        [str(RAIN_CLI), "test", "--sanitize", "examples/v05b_float_derive.rain"],
         env=env,
     )
     if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
@@ -4426,7 +4421,6 @@ def check_v05b_float_and_derive(cache_dir: pathlib.Path) -> None:
 
     sr = run_cmd(
         [
-            sys.executable,
             str(RAIN_CLI),
             "sim",
             "--faults",
@@ -4508,7 +4502,7 @@ def check_v05b_float_and_derive(cache_dir: pathlib.Path) -> None:
             "    }\n"
             "}\n"
         )
-        xr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(app)], env=env)
+        xr = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(app)], env=env)
         if xr.returncode != 0 or xr.stdout.strip() != "10":
             raise AssertionError(
                 f"v05b cross-module derive run failed: rc={xr.returncode} out={xr.stdout} err={xr.stderr}"
@@ -4526,17 +4520,17 @@ def check_v05b_float_and_derive(cache_dir: pathlib.Path) -> None:
             "impl Eq for P { fn eq(a: read P, b: read P) -> Bool { return Eq.eq(a.x, b.x) } }\n"
         )
         r_add = json.loads(
-            run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(d1), str(d2)], env=env).stdout
+            run_cmd([str(RAIN_CLI), "diff", "--json", str(d1), str(d2)], env=env).stdout
         )
         if r_add["breaking"] or "Ord for P" not in r_add["pub_impls"]["added"]:
             raise AssertionError(f"v05b rain diff add derive unexpected: {r_add}")
         r_rem = json.loads(
-            run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(d1), str(d3)], env=env).stdout
+            run_cmd([str(RAIN_CLI), "diff", "--json", str(d1), str(d3)], env=env).stdout
         )
         if not r_rem["breaking"] or "Hash for P" not in r_rem["pub_impls"]["removed"]:
             raise AssertionError(f"v05b rain diff remove derive unexpected: {r_rem}")
         r_eqv = json.loads(
-            run_cmd([sys.executable, str(RAIN_CLI), "diff", "--json", str(d3), str(d4)], env=env).stdout
+            run_cmd([str(RAIN_CLI), "diff", "--json", str(d3), str(d4)], env=env).stdout
         )
         if r_eqv["breaking"]:
             raise AssertionError(f"v05b rain diff derive->manual should not break: {r_eqv}")
@@ -4621,7 +4615,7 @@ def check_v05b_float_and_derive(cache_dir: pathlib.Path) -> None:
         for cname, src, want_code in neg_cases:
             p = td / f"{cname}.rain"
             p.write_text(src)
-            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            r = run_cmd([str(RAIN_CLI), "check", "--json", str(p)], env=env)
             if r.returncode == 0 or want_code not in r.stdout:
                 raise AssertionError(
                     f"v05b negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
@@ -4636,14 +4630,14 @@ def check_v05b_float_and_derive(cache_dir: pathlib.Path) -> None:
 def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     for mod in ("std/utf8.rain", "std/crypto.rain", "std/json.rain", "std/sort.rain"):
-        tr = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "--json", mod], env=env)
+        tr = run_cmd([str(RAIN_CLI), "test", "--sanitize", "--json", mod], env=env)
         wanted = 2 if mod == "std/json.rain" else 1
         data = json.loads(tr.stdout) if tr.returncode == 0 else {}
         if not data.get("ok") or data.get("passed") != wanted or data.get("failed") != 0:
             raise AssertionError(f"v05c std test failed for {mod}: {tr.stdout} {tr.stderr}")
 
     tr = run_cmd(
-        [sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v05c_io_std.rain"],
+        [str(RAIN_CLI), "test", "--sanitize", "examples/v05c_io_std.rain"],
         env=env,
     )
     if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
@@ -4651,7 +4645,6 @@ def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
 
     sr = run_cmd(
         [
-            sys.executable,
             str(RAIN_CLI),
             "sim",
             "--faults",
@@ -4712,7 +4705,6 @@ def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
         )
         cr = run_cmd(
             [
-                sys.executable,
                 str(RAIN_CLI),
                 "sim",
                 "--faults",
@@ -4752,7 +4744,6 @@ def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
         )
         ur = run_cmd(
             [
-                sys.executable,
                 str(RAIN_CLI),
                 "sim",
                 "--faults",
@@ -4769,9 +4760,7 @@ def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
         if ur.returncode != 0 or not json.loads(ur.stdout).get("ok"):
             raise AssertionError(f"v05c UDP virtual-clock timeout failed: {ur.stdout} {ur.stderr}")
 
-        sys.path.insert(0, str(REPO_ROOT / "tools"))
-        import rain as rain_tool
-        rainc_bin = rain_tool.ensure_rainc(cache_dir, sanitize=False)
+        rainc_bin = rtu.ensure_rainc(cache_dir, sanitize=False)
         line_src = td / "line_probe.rain"
         line_src.write_text(
             "fn helper(x: Int) -> Int {\n"
@@ -4790,7 +4779,7 @@ def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
         if ec.returncode != 0 or '#line 2 "' not in c_file.read_text():
             raise AssertionError(f"v05c #line emission failed: {ec.stderr}")
         cc_r = run_cmd(
-            [rain_tool.find_cc(), "-std=c17", "-g", "-O0", "-I", str(REPO_ROOT / "runtime"), "-c", str(c_file), "-o", str(o_file)],
+            [rtu.find_cc(), "-std=c17", "-g", "-O0", "-I", str(REPO_ROOT / "runtime"), "-c", str(c_file), "-o", str(o_file)],
             env=env,
         )
         if cc_r.returncode != 0:
@@ -4889,7 +4878,7 @@ def check_v05c_io_std_and_dwarf(cache_dir: pathlib.Path) -> None:
         for cname, src, want_code in neg_cases:
             p = td / f"{cname}.rain"
             p.write_text(src)
-            r = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            r = run_cmd([str(RAIN_CLI), "check", "--json", str(p)], env=env)
             if r.returncode == 0 or want_code not in r.stdout:
                 raise AssertionError(
                     f"v05c negative case {cname} expected {want_code}, got rc={r.returncode} out={r.stdout} err={r.stderr}"
@@ -4914,7 +4903,6 @@ def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full"
     tel_min_faults = 20 if tier == "fast" else 1000
     r = run_cmd(
         [
-            sys.executable,
             str(RAIN_CLI),
             "sim",
             "--jobs",
@@ -4949,7 +4937,7 @@ def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full"
             "}\n"
             "fn main() -> Int { return 0 }\n"
         )
-        ar = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_arg)], env=env)
+        ar = run_cmd([str(RAIN_CLI), "check", "--json", str(bad_arg)], env=env)
         if ar.returncode == 0:
             raise AssertionError("expected R303 on bad_arg_col.rain")
         ap = json.loads(ar.stdout)
@@ -4965,7 +4953,7 @@ def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full"
             "}\n"
             "fn main() -> Int { return 0 }\n"
         )
-        mr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_match_expr)], env=env)
+        mr = run_cmd([str(RAIN_CLI), "check", "--json", str(bad_match_expr)], env=env)
         if mr.returncode == 0 or "must yield a value" not in mr.stdout:
             raise AssertionError(f"v05d match-in-expr hint regression failed: {mr.stdout}")
         bad_when_expr = td / "bad_when_expr.rain"
@@ -4976,7 +4964,7 @@ def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full"
             "}\n"
             "fn main() -> Int { return 0 }\n"
         )
-        wr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(bad_when_expr)], env=env)
+        wr = run_cmd([str(RAIN_CLI), "check", "--json", str(bad_when_expr)], env=env)
         if wr.returncode == 0 or "cannot be nested inside expressions" not in wr.stdout:
             raise AssertionError(f"v05d when-in-expr hint regression failed: {wr.stdout}")
     print(
@@ -4989,13 +4977,13 @@ def check_v05d_telemetry_vopr_hammer(cache_dir: pathlib.Path, tier: str = "full"
 def check_v06a_closures(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     r = run_cmd(
-        [sys.executable, str(RAIN_CLI), "test", "--sanitize", "--json", "examples/v06a_closures.rain"],
+        [str(RAIN_CLI), "test", "--sanitize", "--json", "examples/v06a_closures.rain"],
         env=env,
     )
     if r.returncode != 0:
         raise AssertionError(f"v06a_closures.rain test failed: {r.stdout} {r.stderr}")
     r_sort = run_cmd(
-        [sys.executable, str(RAIN_CLI), "test", "--sanitize", "--json", "std/sort.rain"],
+        [str(RAIN_CLI), "test", "--sanitize", "--json", "std/sort.rain"],
         env=env,
     )
     if r_sort.returncode != 0:
@@ -5200,7 +5188,7 @@ def check_v06a_closures(cache_dir: pathlib.Path) -> None:
         for name, want_code, src in neg_cases:
             p = td / f"{name}.rain"
             p.write_text(src)
-            cr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            cr = run_cmd([str(RAIN_CLI), "check", "--json", str(p)], env=env)
             if cr.returncode == 0:
                 raise AssertionError(f"v06a negative {name} unexpectedly succeeded")
             payload = json.loads(cr.stdout)
@@ -5218,7 +5206,7 @@ def check_v06a_closures(cache_dir: pathlib.Path) -> None:
 def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
     tr = run_cmd(
-        [sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/v06b_os_caps.rain"],
+        [str(RAIN_CLI), "test", "--sanitize", "examples/v06b_os_caps.rain"],
         env=env,
     )
     if tr.returncode != 0 or "1 passed, 0 failed" not in tr.stdout:
@@ -5226,7 +5214,6 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
 
     sr = run_cmd(
         [
-            sys.executable,
             str(RAIN_CLI),
             "sim",
             "--seeds",
@@ -5290,7 +5277,7 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        sym_r = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(sym_prog)], env=env)
+        sym_r = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(sym_prog)], env=env)
         if sym_r.returncode != 0 or sym_r.stdout.strip() != "31":
             raise AssertionError(
                 f"v06b symlink CWE-22 escape check failed: rc={sym_r.returncode} "
@@ -5315,11 +5302,8 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        sys.path.insert(0, str(RAIN_CLI.parent))
-        from rain import build_rain_target, ensure_rainc
-
-        rainc = ensure_rainc(cache_dir, sanitize=True)
-        det_exe = build_rain_target(rainc, cache_dir, det_prog, "bin", False, True, sim=True)
+        rainc = rtu.ensure_rainc(cache_dir, sanitize=True)
+        det_exe = rtu.build_rain_target(rainc, cache_dir, det_prog, "bin", False, True, sim=True)
         samples = []
         for seed in (777, 777, 778):
             replay_env = {**os.environ, **env, "RAIN_SIM_SEED": str(seed), "RAIN_SIM_RATE": "0",
@@ -5375,7 +5359,7 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        ev_r = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(ev_prog)], env=env)
+        ev_r = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(ev_prog)], env=env)
         if ev_r.returncode != 0 or ev_r.stdout.strip() != "2":
             raise AssertionError(f"v06b Evented net test failed: {ev_r.stdout} {ev_r.stderr}")
 
@@ -5489,7 +5473,7 @@ def check_v06b_os_caps(cache_dir: pathlib.Path) -> None:
         for name, want_code, src in neg_cases:
             p = td / f"{name}.rain"
             p.write_text(src)
-            cr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(p)], env=env)
+            cr = run_cmd([str(RAIN_CLI), "check", "--json", str(p)], env=env)
             if cr.returncode == 0:
                 raise AssertionError(f"v06b negative {name} unexpectedly succeeded")
             payload = json.loads(cr.stdout)
@@ -5514,7 +5498,7 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
         "examples/v06c_std_http_math.rain",
     ):
         tr = run_cmd(
-            [sys.executable, str(RAIN_CLI), "test", "--sanitize", mod_path],
+            [str(RAIN_CLI), "test", "--sanitize", mod_path],
             env=env,
         )
         want_pass = "3 passed, 0 failed" if mod_path == "std/http.rain" else "1 passed, 0 failed"
@@ -5523,7 +5507,6 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
 
     sr = run_cmd(
         [
-            sys.executable,
             str(RAIN_CLI),
             "sim",
             "--seeds",
@@ -5556,17 +5539,14 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        rr = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(fp_prog)], env=env)
+        rr = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(fp_prog)], env=env)
         if rr.returncode != 0:
             raise AssertionError(f"v06c fp_fast run failed: {rr.stderr}")
         lines = [ln.strip() for ln in rr.stdout.strip().splitlines() if ln.strip()]
         if lines != ["9221120237041090560"]:
             raise AssertionError(f"v06c canonical NaN boundary mismatch: {lines}")
 
-        sys.path.insert(0, str(RAIN_CLI.parent))
-        from rain import ensure_rainc
-
-        rainc = ensure_rainc(cache_dir, sanitize=True)
+        rainc = rtu.ensure_rainc(cache_dir, sanitize=True)
         er = run_cmd([str(rainc), "emit-c", "--mode", "bin", str(fp_prog), "-o", str(fp_c)], env)
         if er.returncode != 0:
             raise AssertionError(f"v06c fp_fast emit-c failed: {er.stderr}")
@@ -5659,7 +5639,7 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
             "    return 0\n"
             "}\n"
         )
-        kar = run_cmd([sys.executable, str(RAIN_CLI), "run", "--sanitize", str(ka_prog)], env=env)
+        kar = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(ka_prog)], env=env)
         if kar.returncode != 0 or kar.stdout.strip() != "22":
             raise AssertionError(f"v06c HTTP keep-alive pipelining failed: {kar.stdout} {kar.stderr}")
     print(
@@ -5671,7 +5651,7 @@ def check_v06c_float_and_std(cache_dir: pathlib.Path) -> None:
 def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path, tier: str = "full") -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
 
-    ir = run_cmd([sys.executable, str(RAIN_CLI), "inspect", "--json", "examples/v06a_closures.rain"], env=env)
+    ir = run_cmd([str(RAIN_CLI), "inspect", "--json", "examples/v06a_closures.rain"], env=env)
     if ir.returncode != 0:
         raise AssertionError(f"rain inspect failed: {ir.stdout}\n{ir.stderr}")
     ipay = json.loads(ir.stdout)
@@ -5714,7 +5694,7 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path, tier: str = "full")
         lsp_env = os.environ.copy()
         lsp_env.update(env)
         lp = subprocess.run(
-            [sys.executable, str(RAIN_CLI), "lsp"],
+            [str(RAIN_CLI), "lsp"],
             cwd=REPO_ROOT,
             input=b"".join(frame(r) for r in reqs),
             capture_output=True,
@@ -5793,7 +5773,7 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path, tier: str = "full")
             "}\n"
         )
         lk = subprocess.run(
-            [sys.executable, str(RAIN_CLI), "lock", str(app_dir / "rain.toml")],
+            [str(RAIN_CLI), "lock", str(app_dir / "rain.toml")],
             cwd=app_dir,
             text=True,
             capture_output=True,
@@ -5806,7 +5786,7 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path, tier: str = "full")
             raise AssertionError(f"rain.lock missing dependencies:\n{orig_lock}")
 
         ar = subprocess.run(
-            [sys.executable, str(RAIN_CLI), "run", "--sanitize", str(app_dir / "main.rain")],
+            [str(RAIN_CLI), "run", "--sanitize", str(app_dir / "main.rain")],
             cwd=app_dir,
             text=True,
             capture_output=True,
@@ -5820,7 +5800,7 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path, tier: str = "full")
         cached = pkgs / digest / "mul.rain"
         original = cached.read_bytes()
         cached.write_bytes(original + b"\n")
-        changed = run_cmd([sys.executable, str(RAIN_CLI), "check", str(app_dir / "main.rain")],
+        changed = run_cmd([str(RAIN_CLI), "check", str(app_dir / "main.rain")],
                           env=lsp_env)
         cached.write_bytes(original)
         if changed.returncode == 0 or "lockfile integrity mismatch" not in changed.stderr:
@@ -5828,7 +5808,7 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path, tier: str = "full")
 
         (local_lib / "add.rain").write_text("module Add\npub fn add_ten(x: Int) -> Int { return x +% 99 }\n")
         tm = subprocess.run(
-            [sys.executable, str(RAIN_CLI), "check", str(app_dir / "main.rain")],
+            [str(RAIN_CLI), "check", str(app_dir / "main.rain")],
             cwd=app_dir,
             text=True,
             capture_output=True,
@@ -5840,7 +5820,7 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path, tier: str = "full")
 
         (app_dir / "rain.lock").write_text(orig_lock.replace('sha256 = "', 'sha256 = "0000', 1))
         tm2 = subprocess.run(
-            [sys.executable, str(RAIN_CLI), "check", str(app_dir / "main.rain")],
+            [str(RAIN_CLI), "check", str(app_dir / "main.rain")],
             cwd=app_dir,
             text=True,
             capture_output=True,
@@ -5851,19 +5831,19 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path, tier: str = "full")
 
         qconst = td / "qual_const.rain"
         qconst.write_text("module QConst\nimport std.Math\nfn main() -> Int {\n    let x = Math.E\n    print_float(x)\n    return 0\n}\n")
-        qcr = run_cmd([sys.executable, str(RAIN_CLI), "check", "--json", str(qconst)], env=env)
+        qcr = run_cmd([str(RAIN_CLI), "check", "--json", str(qconst)], env=env)
         if qcr.returncode == 0:
             raise AssertionError("expected Math.E qualified const to fail")
         qdiags = json.loads(qcr.stdout).get("diagnostics", [])
         if len(qdiags) != 1 or qdiags[0].get("code") != "R307" or "unqualified: write 'E'" not in qdiags[0].get("fix_hint", ""):
             raise AssertionError(f"expected single targeted R307 hint for Math.E, got: {qdiags}")
 
-    gt = run_cmd([sys.executable, str(RAIN_CLI), "test", "--sanitize", "examples/workloads/http_gateway.rain"], env=env)
+    gt = run_cmd([str(RAIN_CLI), "test", "--sanitize", "examples/workloads/http_gateway.rain"], env=env)
     if gt.returncode != 0 or "1 passed, 0 failed" not in gt.stdout:
         raise AssertionError(f"http_gateway test failed: {gt.stdout}\n{gt.stderr}")
 
     zero = run_cmd(
-        [sys.executable, str(RAIN_CLI), "sim", "--mode", "test", "--seeds", "32", "--jobs", "8",
+        [str(RAIN_CLI), "sim", "--mode", "test", "--seeds", "32", "--jobs", "8",
          "--rate", "0", "--sanitize", "--json", "examples/workloads/http_gateway.rain"],
         env=env,
     )
@@ -5877,7 +5857,6 @@ def check_v06d_lsp_lock_and_gateway(cache_dir: pathlib.Path, tier: str = "full")
     gw_min_faults = 400 if tier == "fast" else 20000
     gs = run_cmd(
         [
-            sys.executable,
             str(RAIN_CLI),
             "sim",
             "--jobs",
@@ -5974,7 +5953,7 @@ def check_phase2_typed_errors_and_map_err(cache_dir: pathlib.Path) -> None:
             "}\n",
             encoding="utf-8",
         )
-        run_pos = run_cmd([sys.executable, "-B", str(RAIN_CLI), "run", "--sanitize", str(pos)], env=env)
+        run_pos = run_cmd([str(RAIN_CLI), "run", "--sanitize", str(pos)], env=env)
         if run_pos.returncode != 0 or run_pos.stdout.strip() != "153":
             raise AssertionError(f"map_err positive run failed: {run_pos.stdout} {run_pos.stderr}")
         neg_cases = [
@@ -5988,7 +5967,7 @@ def check_phase2_typed_errors_and_map_err(cache_dir: pathlib.Path) -> None:
         for label, code, src_txt in neg_cases:
             np = td / f"neg_{label}.rain"
             np.write_text(src_txt, encoding="utf-8")
-            nr = run_cmd([sys.executable, "-B", str(RAIN_CLI), "check", "--json", str(np)], env=env)
+            nr = run_cmd([str(RAIN_CLI), "check", "--json", str(np)], env=env)
             if nr.returncode == 0 or code not in {d["code"] for d in json.loads(nr.stdout)["diagnostics"]}:
                 raise AssertionError(f"map_err negative {label} expected {code}: {nr.stdout} {nr.stderr}")
     print("PASS [v0.8b typed std/Tls errors + map_err] 0 Result(_, Int) in std/, 11 derive(Eq) error enums, linear-safe map_err + 6 negative gates")
@@ -5996,9 +5975,7 @@ def check_phase2_typed_errors_and_map_err(cache_dir: pathlib.Path) -> None:
 
 def check_v09_phase0_runtime_archive(cache_dir: pathlib.Path) -> None:
     env = {"RAIN_CACHE_DIR": str(cache_dir), "RAIN_CHECK_LEAKS": "1"}
-    sys.path.insert(0, str(RAIN_CLI.parent))
-    import rain
-    rainc = rain.ensure_rainc(cache_dir)
+    rainc = rtu.ensure_rainc(cache_dir)
     with tempfile.TemporaryDirectory(prefix="rain-v09-p0-") as tmpd:
         td = pathlib.Path(tmpd)
         fib_c = td / "fib.c"
@@ -6009,7 +5986,7 @@ def check_v09_phase0_runtime_archive(cache_dir: pathlib.Path) -> None:
         clines = ctext.splitlines()
         if '#include "rain_rt.h"' not in ctext or len(clines) > 200:
             raise AssertionError(f"v0.9-0 expected compact emitted C <= 200 lines, got {len(clines)}")
-        br = run_cmd([sys.executable, "-B", str(RAIN_CLI), "build", "--release", "examples/fibonacci.rain"], env=env)
+        br = run_cmd([str(RAIN_CLI), "build", "--release", "examples/fibonacci.rain"], env=env)
         if br.returncode != 0:
             raise AssertionError(f"v0.9-0 release build fibonacci failed: {br.stderr}")
         bin_p = pathlib.Path(br.stdout.strip().splitlines()[-1].removeprefix("BUILT "))
@@ -6032,65 +6009,18 @@ def check_v09_phase0_runtime_archive(cache_dir: pathlib.Path) -> None:
 
 
 def prewarm_seed_cache(seed_cache: pathlib.Path, workers: int) -> None:
-    tools_dir = str(RAIN_CLI.parent)
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
-    import rain
-    formal_dir = str(REPO_ROOT / "formal")
-    if formal_dir not in sys.path:
-        sys.path.insert(0, formal_dir)
-    import check_certs
-
     (seed_cache / "toolchain").mkdir(parents=True, exist_ok=True)
     (seed_cache / "runtime").mkdir(parents=True, exist_ok=True)
     (seed_cache / "ifaces").mkdir(parents=True, exist_ok=True)
     (seed_cache / "objs").mkdir(parents=True, exist_ok=True)
 
-    def build_compiler(sanitize: bool) -> pathlib.Path:
-        sub = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-cc-"))
-        try:
-            built = rain.ensure_rainc(sub, sanitize=sanitize)
-            dst = seed_cache / "toolchain" / built.name
-            shutil.copy2(built, dst)
-            return dst
-        finally:
-            shutil.rmtree(sub, ignore_errors=True)
-
-    def build_rt(release: bool, sanitize: bool, sim: bool, tsan: bool) -> pathlib.Path:
-        sub = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-rt-"))
-        try:
-            built = rain.ensure_runtime_archive(
-                sub, release=release, sanitize=sanitize, sim=sim, tsan=tsan, pinned=set()
-            )
-            dst = seed_cache / "runtime" / built.name
-            shutil.copy2(built, dst)
-            return dst
-        finally:
-            shutil.rmtree(sub, ignore_errors=True)
-
-    tasks: List[Callable[[], object]] = [
-        lambda: build_compiler(False),
-        lambda: build_compiler(True),
-        lambda: build_rt(False, False, False, False),
-        lambda: build_rt(True, False, False, False),
-        lambda: build_rt(False, True, False, False),
-        lambda: build_rt(False, True, True, False),
-        lambda: build_rt(False, False, False, True),
-        check_certs.ensure_raincore_olean,
-    ]
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(tasks)))) as pool:
-        futs = [pool.submit(fn) for fn in tasks]
-        rainc_std = futs[0].result()
-        for fut in futs[1:]:
-            fut.result()
-
-    std_mods = [
-        "Base64", "Cli", "Crypto", "Fmt", "Http", "Json",
-        "Log", "Math", "Path", "Rand", "Regex", "Sort",
-        "Str", "Time", "Url", "Utf8",
-    ]
     stub_dir = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-std-"))
     try:
+        std_mods = [
+            "Base64", "Cli", "Crypto", "Fmt", "Http", "Json",
+            "Log", "Math", "Path", "Rand", "Regex", "Sort",
+            "Str", "Time", "Url", "Utf8",
+        ]
         stub = stub_dir / "prewarm_std.rain"
         stub.write_text(
             "module PrewarmStd\n"
@@ -6098,21 +6028,18 @@ def prewarm_seed_cache(seed_cache: pathlib.Path, workers: int) -> None:
             + "fn main() -> Int { return 0 }\n",
             encoding="utf-8",
         )
+        mini = stub_dir / "mini.rain"
+        mini.write_text("module Mini\nfn main() -> Int { return 0 }\n", encoding="utf-8")
 
-        def build_std_mode(release: bool, sanitize: bool, sim: bool) -> None:
-            sub = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-std-cache-"))
+        def warm_cli(args: List[str]) -> None:
+            sub = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-sub-"))
             try:
                 clone_seed_cache(seed_cache, sub)
-                rain.build_rain_target(
-                    rainc_std,
-                    sub,
-                    stub,
-                    "bin",
-                    release=release,
-                    sanitize=sanitize,
-                    sim=sim,
-                )
-                for folder in ("ifaces", "objs"):
+                env = {"RAIN_CACHE_DIR": str(sub)}
+                res = run_cmd([str(RAIN_CLI), *args], env=env)
+                if res.returncode != 0:
+                    raise RuntimeError(f"prewarm {args} failed:\n{res.stdout}\n{res.stderr}")
+                for folder in ("toolchain", "runtime", "ifaces", "objs"):
                     sdir = sub / folder
                     if not sdir.is_dir():
                         continue
@@ -6127,15 +6054,36 @@ def prewarm_seed_cache(seed_cache: pathlib.Path, workers: int) -> None:
             finally:
                 shutil.rmtree(sub, ignore_errors=True)
 
-        std_modes = [
-            (False, False, False),
-            (False, True, False),
-            (True, False, False),
-            (False, True, True),
+        def warm_tsan() -> None:
+            sub = pathlib.Path(tempfile.mkdtemp(prefix="rain-prewarm-tsan-"))
+            try:
+                built = rtu.ensure_runtime_archive(sub, tsan=True)
+                dst = seed_cache / "runtime" / built.name
+                if not dst.exists():
+                    shutil.copy2(built, dst)
+            finally:
+                shutil.rmtree(sub, ignore_errors=True)
+
+        first_tasks: List[Callable[[], object]] = [
+            lambda: warm_cli(["check", str(mini)]),
+            lambda: warm_cli(["check", "--sanitize", str(mini)]),
+            lambda: rtu.ensure_rainc(seed_cache, sanitize=False),
+            lambda: rtu.ensure_rainc(seed_cache, sanitize=True),
+            warm_tsan,
+            rtu.ensure_lean_olean,
         ]
-        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(std_modes)))) as pool:
-            sfuts = [pool.submit(build_std_mode, rel, san, sim) for rel, san, sim in std_modes]
-            for fut in sfuts:
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(first_tasks)))) as pool:
+            for fut in [pool.submit(fn) for fn in first_tasks]:
+                fut.result()
+
+        std_tasks: List[List[str]] = [
+            ["build", str(stub), "-o", str(stub_dir / "s_dev")],
+            ["build", "--sanitize", str(stub), "-o", str(stub_dir / "s_san")],
+            ["build", "--release", str(stub), "-o", str(stub_dir / "s_rel")],
+            ["sim", "--seeds", "1", "--sanitize", str(stub)],
+        ]
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(std_tasks)))) as pool:
+            for fut in [pool.submit(warm_cli, cmd) for cmd in std_tasks]:
                 fut.result()
     finally:
         shutil.rmtree(stub_dir, ignore_errors=True)
@@ -6176,7 +6124,7 @@ def run_isolated_job(
 
 def check_cert_provenance_tamper(cache_dir: pathlib.Path) -> None:
     result = run_cmd(
-        [sys.executable, "-B", "formal/check_certs.py", "--test-provenance-tamper"],
+        [str(RAIN_CLI), "verify-certs", "--test-provenance-tamper"],
         env={"RAIN_CACHE_DIR": str(cache_dir)},
     )
     if result.returncode != 0:

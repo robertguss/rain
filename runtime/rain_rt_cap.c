@@ -639,6 +639,9 @@ RainRes_Bytes_Int rain_file_read(const Rain_Bytes *path) {
     char pbuf[1025];
     if (!rain_cpath_copy(path, pbuf))
         return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 };
+    struct stat st;
+    if (stat(pbuf, &st) != 0 || !S_ISREG(st.st_mode))
+        return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 };
     FILE *fp = fopen(pbuf, "rb");
     if (!fp) return (RainRes_Bytes_Int){ .is_ok = false, .err = 1 };
     Rain_Bytes out; memset(&out, 0, sizeof(out)); uint8_t ch[4096];

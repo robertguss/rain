@@ -6,10 +6,10 @@ import sys
 import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO / "tools"))
-import rain as rain_cli
+sys.path.insert(0, str(REPO / "tests"))
+import _rain_test_util as rain_cli
 
-RAIN = [sys.executable, "-B", str(REPO / "tools" / "rain.py")]
+RAIN = [str(REPO / "bin" / "rain")]
 
 COWN_DEKKER_ABBA_SRC = """module Sprint2CownStress
 

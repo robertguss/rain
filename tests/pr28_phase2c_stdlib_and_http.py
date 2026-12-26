@@ -9,7 +9,7 @@ import time
 sys.dont_write_bytecode = True
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-CLI = [sys.executable, "-B", str(ROOT / "tools" / "rain.py")]
+CLI = [str(ROOT / "bin" / "rain")]
 
 
 def make_env(cache_dir: pathlib.Path) -> dict:

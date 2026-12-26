@@ -9,9 +9,9 @@ import tempfile
 sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-RAIN = REPO / "tools" / "rain.py"
+RAIN = REPO / "bin" / "rain"
 BENCH = REPO / "benchmarks" / "run_benchmarks.py"
-CHECK_CERTS = REPO / "formal" / "check_certs.py"
+CHECK_CERTS = [str(REPO / "bin" / "rain"), "verify-certs"]
 
 
 def run_cmd(cmd: list[str], env: dict[str, str], timeout: int = 120) -> subprocess.CompletedProcess:
@@ -35,7 +35,7 @@ def check_sim_event_overflow(tmp: pathlib.Path, env: dict[str, str]) -> None:
     )
     res = run_cmd(
         [
-            sys.executable, "-B", str(RAIN), "sim",
+            str(RAIN), "sim",
             "--seeds", "1", "--faults", "clock", "--rate", "10", "--shrink", "--json", str(src),
         ],
         env,
@@ -67,7 +67,7 @@ def run_mutated_sim(
     mut = mdir / src_path.name
     mut.write_text(text.replace(old, new, 1), encoding="utf-8")
     cmd = [
-        sys.executable, "-B", str(RAIN), "sim",
+        str(RAIN), "sim",
         "--jobs", "4", "--seeds", "20",
         "--faults", "net,files,clock,oom,sched,crash", "--rate", "10",
         "--json",
@@ -147,7 +147,7 @@ def check_multimodule_certs(tmp: pathlib.Path, env: dict[str, str]) -> None:
     out_json = tmp / "gw.certs.json"
     res = run_cmd(
         [
-            sys.executable, "-B", str(RAIN), "check",
+            str(RAIN), "check",
             "--emit-certs", str(out_json), "examples/workloads/http_gateway.rain",
         ],
         env,
@@ -156,7 +156,7 @@ def check_multimodule_certs(tmp: pathlib.Path, env: dict[str, str]) -> None:
     certs = json.loads(out_json.read_text(encoding="utf-8"))
     mods = {c.get("module") for c in certs}
     assert "HttpGateway" in mods and "Http" in mods and "Sort" in mods, mods
-    v = run_cmd([sys.executable, "-B", str(CHECK_CERTS), str(out_json)], env)
+    v = run_cmd([*CHECK_CERTS, str(out_json)], env)
     assert v.returncode == 0, (v.stdout, v.stderr)
     empty_shas = [c for c in certs if not c.get("source_sha256")]
     assert not empty_shas, f"imported certs missing source_sha256: {empty_shas[:2]}"
@@ -215,8 +215,8 @@ def check_r902_live_drop(tmp: pathlib.Path, env: dict[str, str]) -> None:
         '}\n',
         encoding="utf-8",
     )
-    sys.path.insert(0, str(REPO / "tools"))
-    import rain as rain_cli
+    sys.path.insert(0, str(REPO / "tests"))
+    import _rain_test_util as rain_cli
     cc = os.environ.get("CC", "clang")
     c_srcs = [
         str(REPO / "src" / name)
